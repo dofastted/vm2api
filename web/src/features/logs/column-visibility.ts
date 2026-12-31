@@ -1,4 +1,3 @@
-/** 可隐藏列，顺序 = 下拉菜单顺序（hub `DEFAULT_VISIBLE_COLUMNS`）。时间/模型/状态恒显示。 */
 export const LOGS_TABLE_COLUMNS = [
   { id: 'user', label: '用户' },
   { id: 'key', label: '密钥' },
@@ -20,7 +19,6 @@ const VALID: Record<string, true> = Object.fromEntries(
   LOGS_TABLE_COLUMNS.map((col) => [col.id, true])
 )
 
-/** 按面板用户分键，同一浏览器切换账号互不串。 */
 function storageKey(user: string): string {
   return `vm2api-columns:usage-logs:${user}`
 }
@@ -46,6 +44,6 @@ export function writeHiddenColumns(
   try {
     localStorage.setItem(storageKey(user), JSON.stringify(hidden))
   } catch {
-    // 隐私模式 / 配额满：本次会话内仍按内存状态生效。
+    // ignore
   }
 }

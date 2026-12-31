@@ -5,10 +5,6 @@ import { QueryGate } from '@/components/query-gate'
 import { twoFactorQueryOptions } from './queries'
 import { TwoFactorPane } from './two-factor-pane'
 
-/**
- * 账号安全页。路由在 `ROUTE_VIEWS` 里映射为 `null`，
- * 所以任何角色都能管理自己的登录鉴权，不需要 settings 视图权限。
- */
 export function AccountPage() {
   const user = useAuthStore((s) => s.user) || ''
   const { data, isPending, error, refetch } = useQuery(twoFactorQueryOptions())

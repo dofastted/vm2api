@@ -34,7 +34,6 @@ def optional_phase(values):
             continue
         accepted.append(value)
     counts = {"valid": len(accepted), "missing": missing, "invalid": invalid}
-    # Do not present a provider subset as latency or total time for the whole cohort.
     if missing or invalid or not accepted:
         return None, None, counts
     return quantiles(accepted), round(sum(accepted), 3), counts
@@ -48,7 +47,6 @@ def unique(table):
 
 
 def owner_lifetimes(ledger, grants):
-    # A queued release is not yet Redis-visible. Replay HSET/HDEL in AOF order.
     owner_key = {}
     for rid, g in grants.items():
         owners, endpoints = g["owners"].split(), g["endpoints"].split()
@@ -98,7 +96,6 @@ def summarize(folder):
         if row["id"] != phase[rid]["id"] or abs(float(row["dispatch_ms"]) - float(phase[rid]["dispatch"])) > 0.01:
             raise ValueError(f"handoff mismatch for {rid}")
 
-    # Board debug lines lack request IDs. Count busy responses by clock only.
     claims = []
     for log in sorted((out / "gw").glob("gw-*.log")):
         with log.open() as src:

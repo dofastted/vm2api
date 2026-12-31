@@ -6,7 +6,6 @@ const MorePage = lazy(() =>
   import('@/features/mobile/more-page').then((m) => ({ default: m.MorePage }))
 )
 
-/** 全部页面的清单只有手机版；电脑上有侧栏，回默认首页。 */
 function MoreRoute() {
   if (!useIsMobile()) return <Navigate to='/' replace />
   return (

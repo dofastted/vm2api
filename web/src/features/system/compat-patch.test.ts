@@ -294,7 +294,6 @@ describe('system prompt save body', () => {
       ],
     })
 
-    // Unchanged rules are omitted from diff-only patch
     expect(compatibilityPatch(server, server).compatibility).toEqual({
       persona_preset: 'official_full',
       persona_inject: 'official_full',
@@ -332,13 +331,11 @@ describe('system prompt save body', () => {
       craggemini_system_placement: 'system_prompt_append',
     }
 
-    // Unchanged default placement is omitted from diff-only patch
     expect(compatibilityPatch(server, server).compatibility).toEqual({
       persona_preset: 'official_full',
       persona_inject: 'official_full',
     })
 
-    // Custom agent profile diff-only serialization: trims, restores default on blank, omits unchanged
     const serverZero = {
       persona_preset: 'official_full',
       craggemini_persona_preset: 'zero',
@@ -373,7 +370,6 @@ describe('system prompt save body', () => {
       craggemini_custom_agent_profile: 'coding-agent',
     })
 
-    // Switching system_prompt_append -> contents sends only the changed placement key
     expect(
       compatibilityPatch(
         { ...server, craggemini_system_placement: 'contents' },
@@ -385,7 +381,6 @@ describe('system prompt save body', () => {
       craggemini_system_placement: 'contents',
     })
 
-    // Switching contents -> system_prompt_append sends system_prompt_append
     const serverContents = {
       ...server,
       craggemini_system_placement: 'contents',
@@ -404,7 +399,6 @@ describe('system prompt save body', () => {
       craggemini_system_placement: 'system_prompt_append',
     })
 
-    // Switching inbound mode to strict_pure preserves unchanged contents placement on server
     expect(
       compatibilityPatch(
         { ...serverContents, craggemini_inbound_system_mode: 'strict_pure' },
@@ -416,7 +410,6 @@ describe('system prompt save body', () => {
       craggemini_inbound_system_mode: 'strict_pure',
     })
 
-    // Legacy alias in draft normalizes to canonical 'contents'
     expect(
       compatibilityPatch(
         { ...server, craggemini_system_placement: 'user_attachment' },
@@ -448,7 +441,6 @@ describe('system prompt save body', () => {
     )
     expect(contentsKeywordToast).not.toMatch(/crag|antigravity|agy/i)
 
-    // Zero mode ignores inbound mode & placement in save toast
     const zeroIgnoredToast = systemPromptSaveToast('google', {
       craggemini_persona_preset: 'zero',
       craggemini_inbound_system_mode: 'keyword_replace',
@@ -456,7 +448,6 @@ describe('system prompt save body', () => {
     })
     expect(zeroIgnoredToast).toBe('已保存 · Google · 零注入')
 
-    // strict_pure overrides contents so toast omits placement suffix
     const strictOverriddenToast = systemPromptSaveToast('google', {
       craggemini_persona_preset: 'official_full',
       craggemini_inbound_system_mode: 'strict_pure',
@@ -468,7 +459,6 @@ describe('system prompt save body', () => {
   })
 
   it('links craggemini_persona_preset to zero when global persona_preset transitions to zero, without clobbering Google tab overrides', () => {
-    // 1. Transitioning global persona_preset official_full -> zero without craggemini_persona_preset sets zero
     const linked = compatibilityPatch(
       { persona_preset: 'zero' },
       {
@@ -479,7 +469,6 @@ describe('system prompt save body', () => {
     expect(linked.compatibility.persona_preset).toBe('zero')
     expect(linked.compatibility.craggemini_persona_preset).toBe('zero')
 
-    // 2. Transitioning to zero while explicitly keeping Google on official_full preserves official_full
     const explicitOfficial = compatibilityPatch(
       {
         persona_preset: 'zero',
@@ -495,7 +484,6 @@ describe('system prompt save body', () => {
       'official_full'
     )
 
-    // 3. When server is already on zero, toggling Google tab to official_full is not overwritten
     const googleToggle = compatibilityPatch(
       {
         persona_preset: 'zero',
@@ -534,7 +522,6 @@ describe('system prompt save body', () => {
       },
     }
 
-    // 1. User did not edit during save -> canonical tag `'audit_tag'` replaces `'<audit_tag>'`, clearing dirty diff.
     const synced = mergeRoutingDraftFromServer({
       prevDraft: submittedDraft,
       prevServer,
@@ -543,7 +530,6 @@ describe('system prompt save body', () => {
     })
     expect(synced).toEqual(nextServer)
 
-    // 2. User typed a concurrent edit while save was in-flight -> saved key syncs, concurrently edited field is kept.
     const withConcurrentEdit = mergeRoutingDraftFromServer({
       prevDraft: {
         compatibility: {
@@ -562,7 +548,6 @@ describe('system prompt save body', () => {
       craggemini_system_prompt: 'Edited mid-flight',
     })
 
-    // 3. Background refresh (`submittedDraft == null`): preserves dirty field, adopts updated server value for clean fields.
     const afterBgRefresh = mergeRoutingDraftFromServer({
       prevDraft: {
         compatibility: {

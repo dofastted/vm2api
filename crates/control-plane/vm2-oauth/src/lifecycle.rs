@@ -1,12 +1,3 @@
-//! Credential lifecycle tracking: data structures and the write interface.
-//!
-//! Ports the credential half of stats/credential-lifecycle-tracker.mjs: `deriveCredentialKey` (:139),
-//! `eventTypeForTerminalStatus` (:108), and the state transitions `onCredentialLoaded` (:856),
-//! `onCredentialRefresh` (:1133), `onCredentialEnded` (:1152), `recordEvent` (:807). Request accounting,
-//! the panel overlays and the PG aggregation stay with the stats/store packages; rows and events go out
-//! through [`LifecycleStore`] (implemented by vm2-store once it lands; same tables `credential_lifecycles`,
-//! `credential_lifecycle_events`).
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -17,7 +8,6 @@ use sha2::{Digest, Sha256};
 
 use crate::js;
 
-/// Std mutex with a poison-free `lock()` (no extra dependency).
 mod parking_lot_like {
     #[derive(Default)]
     pub struct Mutex<T>(std::sync::Mutex<T>);
@@ -35,7 +25,6 @@ pub const TERMINAL_STATUSES: [&str; 7] = [
     "swapped", "revoked", "banned", "unloaded", "disabled", "deleted", "migrated",
 ];
 
-/// `end_reason` / `event_type` of a lifecycle that ended because the slot went to another tenant.
 pub const OWNER_CHANGED: &str = "owner_changed";
 
 fn clean(v: Option<&str>) -> Option<String> {
@@ -49,7 +38,6 @@ fn hash_secret16(secret: Option<&str>) -> Option<String> {
     Some(hex::encode(Sha256::digest(s.as_bytes()))[..16].to_string())
 }
 
-/// `deriveCredentialKey` (Claude and Gemini; Codex/OpenAI is not part of vm2d).
 pub fn derive_credential_key(
     provider: &str,
     account_uuid: Option<&str>,
@@ -94,7 +82,6 @@ pub fn derive_credential_key(
     }
 }
 
-/// `eventTypeForTerminalStatus`.
 pub fn event_type_for_terminal_status(status: &str, reason: &str) -> &'static str {
     match status.to_lowercase().as_str() {
         "revoked" => "revoked",
@@ -108,7 +95,6 @@ pub fn event_type_for_terminal_status(status: &str, reason: &str) -> &'static st
     }
 }
 
-/// `credential_lifecycles` row (credential columns; request counters are owned by the stats writer).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LifecycleRow {
     pub lifecycle_id: String,
@@ -137,7 +123,6 @@ pub struct LifecycleRow {
     pub updated_at: String,
 }
 
-/// `credential_lifecycle_events` row input (`recordEvent`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LifecycleEvent {
     pub slot_id: String,
@@ -153,7 +138,6 @@ pub struct LifecycleEvent {
     pub idempotency_key: String,
 }
 
-/// `onCredentialEnded` input.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CredentialEnded {
     pub slot_id: String,
@@ -164,7 +148,6 @@ pub struct CredentialEnded {
     pub actor: String,
 }
 
-/// `onCredentialLoaded` input.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CredentialLoaded {
     pub slot_id: String,
@@ -180,8 +163,6 @@ pub struct CredentialLoaded {
     pub healthy: bool,
 }
 
-/// [`LifecycleTracker::owner_changed`] input: the slot moved from `prev` to `next` (`None` = the
-/// platform pool). The caller compared the two; `provider` is only used while no row is known.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OwnerChanged {
     pub slot_id: String,
@@ -191,7 +172,6 @@ pub struct OwnerChanged {
     pub actor: String,
 }
 
-/// One call into the tracker, as the OAuth code asks for it.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TrackerCall {
@@ -205,16 +185,13 @@ pub enum TrackerCall {
     RecordEvent(LifecycleEvent),
 }
 
-/// Where the tracker's writes go (vm2-store implements it over the existing tables).
 #[async_trait::async_trait]
 pub trait LifecycleStore: Send + Sync {
     async fn upsert_lifecycles(&self, rows: Vec<LifecycleRow>) -> Result<(), String>;
     async fn insert_events(&self, events: Vec<Value>) -> Result<(), String>;
-    /// The active row of a slot, for a cold start without the in-memory index.
     async fn active_by_slot(&self, slot_id: &str) -> Result<Option<LifecycleRow>, String>;
 }
 
-/// The OAuth side's view of the tracker.
 pub trait LifecycleSink: Send + Sync {
     fn call(&self, call: TrackerCall);
 }
@@ -225,13 +202,11 @@ struct State {
     dirty: Vec<LifecycleRow>,
     events: Vec<Value>,
     idem: HashSet<String>,
-    /// Lifecycle ids that ended in this process: the end may still be on its way to the store,
-    /// so a load must not take that row back. Another row of the same slot stays readable.
+    /// Lifecycle ids ended in this process so a cold load cannot resurrect an un-flushed row.
     ended: HashSet<String>,
 }
 
-/// A batch on its way to the store. Whatever was not handed over when the flush fails or is
-/// cancelled goes back in front of the buffer, so the next flush writes it.
+/// Re-queues unsent rows/events at the front of the buffer if a flush fails or is cancelled.
 struct Unsent<'a> {
     state: &'a Mutex<State>,
     rows: Vec<LifecycleRow>,
@@ -249,16 +224,13 @@ impl Drop for Unsent<'_> {
     }
 }
 
-/// The stored active row of the slot a credential is loaded into.
 pub type ColdLookup = Arc<dyn Fn(&CredentialLoaded) -> Option<LifecycleRow> + Send + Sync>;
 
-/// In-memory active index + write-behind buffers (flushed by the owner's periodic task).
 pub struct LifecycleTracker {
     state: Mutex<State>,
     now_iso: Arc<dyn Fn() -> String + Send + Sync>,
     cold: Option<ColdLookup>,
-    /// One hand-over to the store at a time: two of them could deliver a row's end before its
-    /// older, still active version.
+    /// Serializes store flushes so an ended row cannot be delivered ahead of its active version.
     flushing: tokio::sync::Mutex<()>,
 }
 
@@ -278,8 +250,6 @@ impl LifecycleTracker {
         }
     }
 
-    /// Rows this process never saw (written before a restart, or auto-opened by the gateway) are
-    /// read through `cold` before a load decides between continuing and swapping.
     pub fn with_cold_lookup(mut self, cold: ColdLookup) -> Self {
         self.cold = Some(cold);
         self
@@ -338,7 +308,6 @@ impl LifecycleTracker {
         row.active_since = None;
     }
 
-    /// Hands the buffered rows and events to the store. Cancel safe: see [`Unsent`].
     pub async fn flush(&self, store: &dyn LifecycleStore) -> Result<(), String> {
         let _flushing = self.flushing.lock().await;
         let mut unsent = {
@@ -360,9 +329,6 @@ impl LifecycleTracker {
         Ok(())
     }
 
-    /// The account part of a lifecycle key. The gateway auto-opens rows under the usage account id
-    /// (bare for Claude, `gemini:sub:` / `gemini:email:` for Gemini), a load reports
-    /// `claude:<uuid>` and the bare Gemini id.
     fn bare_credential_key(key: &str) -> &str {
         ["claude:", "gemini:sub:", "gemini:email:"]
             .iter()
@@ -370,8 +336,7 @@ impl LifecycleTracker {
             .unwrap_or(key)
     }
 
-    /// Same account: the lifecycle continues. A Business organization's members share one Codex
-    /// `chatgpt_account_id`, so two different known emails are two accounts.
+    /// Business org members share one Codex `chatgpt_account_id`, so differing known emails are distinct accounts.
     fn same_account(row: &LifecycleRow, c: &CredentialLoaded) -> bool {
         let other_member = c.provider == "openai"
             && matches!((&row.email, &c.email), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b));
@@ -382,7 +347,6 @@ impl LifecycleTracker {
         same_key && !other_member
     }
 
-    /// The state with the slot's stored active row taken in, when this process never saw it.
     fn state_with_stored(&self, c: &CredentialLoaded) -> std::sync::MutexGuard<'_, State> {
         let unseen = !self.state.lock().active.contains_key(&c.slot_id);
         let stored = self
@@ -391,8 +355,7 @@ impl LifecycleTracker {
             .filter(|_| unseen)
             .and_then(|cold| cold(c));
         let mut st = self.state.lock();
-        // The read ran without the lock: another load may have filled the slot meanwhile, and the
-        // row itself may have ended here with the end not stored yet.
+        // Re-check under the lock: another load or local end may have raced the cold read.
         if let Some(row) = stored
             && !st.active.contains_key(&c.slot_id)
             && !st.ended.contains(&row.lifecycle_id)
@@ -402,8 +365,6 @@ impl LifecycleTracker {
         st
     }
 
-    /// The slot went to another tenant with its account unchanged: the current lifecycle ends
-    /// under `prev`, a new one starts from zero under `next`. Returns the ended row's id.
     fn hand_over(st: &mut State, c: &OwnerChanged, at: &str) -> Option<String> {
         let ended = st.active.remove(&c.slot_id).map(|mut prev| {
             let healthy = prev.active_since.is_some();
@@ -436,8 +397,7 @@ impl LifecycleTracker {
             st.active.insert(c.slot_id.clone(), next);
             prev
         });
-        // Written without a row too: the account may have older, already ended spend that the new
-        // tenant must not be shown. It belongs to the previous tenant and names nobody else.
+        // Emit even without an active row so the new tenant never sees prior ended spend.
         let ev = LifecycleEvent {
             slot_id: c.slot_id.clone(),
             provider: ended
@@ -469,7 +429,6 @@ impl LifecycleTracker {
         ended.map(|r| r.lifecycle_id)
     }
 
-    /// See [`OwnerChanged`]. Returns when it happened and the lifecycle it ended, if there was one.
     pub fn owner_changed(&self, c: &OwnerChanged) -> (String, Option<String>) {
         let mut st = self.state_with_stored(&CredentialLoaded {
             slot_id: c.slot_id.clone(),
@@ -492,8 +451,7 @@ impl LifecycleTracker {
     fn loaded(&self, c: CredentialLoaded) {
         let mut st = self.state_with_stored(&c);
         let at = (self.now_iso)();
-        // The slot changed tenants without this tracker hearing of it. A row that never had an
-        // owner is only filled in below, and a load that names none says nothing about it.
+        // Detect silent tenant swaps; only fill a missing owner below, never overwrite from an ownerless load.
         let missed = st
             .active
             .get(&c.slot_id)
@@ -738,14 +696,12 @@ impl LifecycleSink for LifecycleTracker {
     }
 }
 
-/// Sink that drops every call (tests, or before the tracker is wired).
 pub struct NoLifecycle;
 
 impl LifecycleSink for NoLifecycle {
     fn call(&self, _call: TrackerCall) {}
 }
 
-/// Sink that records calls (tests).
 #[derive(Default)]
 pub struct RecordingSink(pub Mutex<Vec<TrackerCall>>);
 

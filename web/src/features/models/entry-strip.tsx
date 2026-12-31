@@ -9,7 +9,6 @@ import { CopyChip } from '@/components/copy-chip'
 import { modelsQueryOptions } from '@/features/models/queries'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 
-/** Client-facing entry: the base URLs keys call, and every model id they may send. */
 export function EntryStrip() {
   const dash = useQuery(dashboardQueryOptions())
   const models = useQuery(modelsQueryOptions())

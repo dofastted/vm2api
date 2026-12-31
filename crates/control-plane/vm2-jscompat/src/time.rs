@@ -1,10 +1,5 @@
-//! `Date.prototype.toISOString()`: `YYYY-MM-DDTHH:mm:ss.sssZ`, with `±YYYYYY` years outside
-//! 0000–9999, for a time value in milliseconds since the epoch.
-
-/// Largest absolute time value a JS `Date` holds (±100,000,000 days).
 pub const MAX_TIME_MS: f64 = 8.64e15;
 
-/// Days since 1970-01-01 → (year, month 1–12, day 1–31). Proleptic Gregorian, any range.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
@@ -18,8 +13,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// `new Date(ms).toISOString()`; `None` where JS throws RangeError (NaN, out of range).
-/// Fractional milliseconds are truncated toward zero first, as `TimeClip` does.
 pub fn iso_millis(ms: f64) -> Option<String> {
     if !ms.is_finite() || ms.abs() > MAX_TIME_MS {
         return None;
@@ -46,14 +39,12 @@ pub fn iso_millis(ms: f64) -> Option<String> {
     ))
 }
 
-/// `Date.now()`.
 pub fn now_millis() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |d| d.as_millis() as f64)
 }
 
-/// `new Date().toISOString()`.
 pub fn now_iso() -> String {
     iso_millis(now_millis()).unwrap_or_default()
 }

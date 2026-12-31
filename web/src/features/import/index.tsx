@@ -10,7 +10,6 @@ import { meQueryOptions } from '@/features/auth/queries'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { VmPackageImportCard } from './vm-package-card'
 
-// 两个页签各自很大，只下载当前打开的那个。
 const OnboardFlow = lazy(() =>
   import('./onboard-flow').then((m) => ({ default: m.OnboardFlow }))
 )
@@ -60,7 +59,6 @@ export function ImportPage() {
     }
   }, [onboardActive, onboardVisited])
   const onboardMounted = onboardVisited || onboardActive
-  // 打开过就不卸载：切走再回来，已生成的授权链接还在。
   const siwcActive = activeTab === 'siwc'
   const [siwcVisited, setSiwcVisited] = useState(siwcActive)
   useEffect(() => {
@@ -106,8 +104,6 @@ export function ImportPage() {
           ) : null}
           {isAdmin ? <TabsTrigger value='gemini'>Gemini</TabsTrigger> : null}
         </TabsList>
-        {/* 粘性 forceMount：直达 /import?tab=gemini 时不挂载也不拉取 dashboard；
-            进入过「上线一台」后切走再切回保持原生授权终端与流程状态不断联（PR #3416）。 */}
         <TabsContent
           value='onboard'
           forceMount={onboardMounted || undefined}

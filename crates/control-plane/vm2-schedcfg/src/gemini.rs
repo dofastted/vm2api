@@ -1,20 +1,11 @@
-//! One `gemini_env` node + its virtual-pool member (scheduler-runtime.mjs:3225-3279).
-//!
-//! The node key is `gemini_env:<id>` (`formatNodeKey('gemini_env', id)`), the form vm2-gemini's
-//! dispatch (G3, `dispatch.rs` `format!("gemini_env:{id}")`) puts in `allowed_node_keys` /
-//! `exclude_nodes`; an environment without an owner gets the `__platform__` owner, the sentinel
-//! G3's `owner_id_for_rust_scope(OwnerScope::Platform)` sends for platform keys.
-
 use crate::claude::format_node_key;
 use crate::js::{Js, clamp_int, coalesce, is_nullish, n, opt_num, prop, to_js_string, truthy};
 use crate::tier::gemini_schedule_level_at;
 use serde_json::{Map, Value, json};
 use vm2_core::jscompat_local::string::js_trim;
 
-/// `DEFAULT_GEMINI_WEIGHT` (gemini/slot-prefs.mjs:19).
 pub const DEFAULT_GEMINI_WEIGHT: f64 = 10.0;
 
-/// `String(env?.id ?? env?.env_id ?? env?.name ?? '').trim()`.
 pub fn env_node_id(env: &Value) -> String {
     let e = Some(env);
     let raw = coalesce(&[prop(e, "id"), prop(e, "env_id"), prop(e, "name")]);
@@ -25,7 +16,6 @@ pub fn env_node_id(env: &Value) -> String {
     }
 }
 
-/// `env?.enabled !== false && env?.disabled !== true && env?.auth_state !== 'disabled'`.
 pub fn env_enabled(env: &Value) -> bool {
     let e = Some(env);
     prop(e, "enabled") != Some(&Value::Bool(false))
@@ -33,8 +23,6 @@ pub fn env_enabled(env: &Value) -> bool {
         && prop(e, "auth_state").and_then(Value::as_str) != Some("disabled")
 }
 
-/// `#geminiTurnBinding(env)` (scheduler-runtime.mjs:2865): `{ api_key: true, resources: [] }` for
-/// an API-key environment, else `{ resources: [] }`.
 pub fn gemini_turn_binding(env: &Value) -> Value {
     let mut binding = json!({ "resources": [] });
     if env.get("auth_method").and_then(Value::as_str) == Some("api_key") {
@@ -62,7 +50,6 @@ pub struct EnvOut {
     pub auto_tier_part: Option<String>,
 }
 
-/// `normalizeOwnerId(id)`: `String(id || '').trim() || null`.
 fn normalize_owner_id(v: Js<'_>) -> Option<String> {
     if !truthy(v) {
         return None;
@@ -71,8 +58,6 @@ fn normalize_owner_id(v: Js<'_>) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// The loop body for `geminiEnvs[i]`. `allowlist` = `geminiEnvModelAllowlists(geminiEnvs).get(id)`
-/// (`None` = the environment stays a wildcard).
 pub fn build_gemini_node(
     env: &Value,
     i: usize,
@@ -87,7 +72,6 @@ pub fn build_gemini_node(
     let e = Some(env);
     let node_key = format_node_key("gemini_env", &node_id);
     let pref = ctx.prefs.get(&node_id).filter(|p| truthy(Some(p)));
-    // `env?.owner_user_id ?? geminiOwnerMap?.get?.(node_id)`; the map keeps the last row per id.
     let mapped = ctx.owners.and_then(|o| {
         o.iter()
             .rev()
@@ -164,7 +148,6 @@ pub fn build_gemini_node(
     );
     node.insert("sub_weight".into(), n(sub_weight));
     node.insert("supported_models".into(), json!([]));
-    // v203: `...(geminiAllowlists.has(node_id) ? { model_allowlist } : {})` (:3411).
     if let Some(list) = allowlist {
         node.insert("model_allowlist".into(), json!(list));
     }

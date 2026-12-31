@@ -29,7 +29,6 @@ function OptionSelect({
   onChange: (value: string | undefined) => void
 }) {
   const selectId = useId()
-  // 当前值可能来自深链、不在近期选项里：补进列表，免得 Select 显示空白。
   const items = value && !values.includes(value) ? [value, ...values] : values
   return (
     <div className='space-y-2'>

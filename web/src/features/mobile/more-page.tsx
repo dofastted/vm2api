@@ -28,7 +28,6 @@ const THEMES = [
 
 type Me = ReturnType<typeof useAuthStore.getState>['me']
 
-/** 侧栏清单，加上电脑版放在账号菜单里的几页。 */
 function pageGroups(me: Me): NavGroup[] {
   if (!me) return []
   return [
@@ -48,7 +47,6 @@ function pageGroups(me: Me): NavGroup[] {
   ]
 }
 
-/** 当前账号能打开的全部页面，以及账号和外观。 */
 export function MorePage() {
   const me = useAuthStore((s) => s.me)
   const user = useAuthStore((s) => s.user) || me?.user || ''

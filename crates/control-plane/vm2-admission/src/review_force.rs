@@ -1,12 +1,4 @@
-//! `x-vm2-review-force` HMAC verification (user decision A3):
-//! a trusted gateway (e.g. Sub2) requests full review of a request whose key's pool is
-//! `jev_profile = bypass_trusted`.
-//!
-//! Header `x-vm2-review-force: <64 hex>`, where the value is:
-//! `HMAC-SHA256(key = raw managed API key, message = "vm2-review-force-v1\n" + request_id)`.
-//!
-//! Constant-time verification; invalid, malformed, empty, or master/panel-token values are
-//! silently ignored (never rejects; can only tighten review, never weaken trust).
+//! Invalid, malformed, or master/panel-token values are silently ignored; can only tighten review.
 
 use crate::headers::NodeHeaders;
 use hmac::{Hmac, Mac};
@@ -14,9 +6,7 @@ use http::HeaderMap;
 use sha2::Sha256;
 use std::collections::BTreeMap;
 
-/// The request header Sub2 sets on a customer request.
 pub const REVIEW_FORCE_HEADER: &str = "x-vm2-review-force";
-/// Domain separation for the HMAC message.
 pub const REVIEW_FORCE_CONTEXT: &str = "vm2-review-force-v1";
 
 fn decode_hex32(raw: &str) -> Option<[u8; 32]> {
@@ -29,7 +19,6 @@ fn decode_hex32(raw: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Constant-time verification given the header value, raw managed API key, and request ID.
 pub fn verify_review_force(header_value: &str, api_key: &str, request_id: &str) -> bool {
     if api_key.is_empty() || request_id.is_empty() {
         return false;
@@ -45,8 +34,6 @@ pub fn verify_review_force(header_value: &str, api_key: &str, request_id: &str) 
     mac.verify_slice(&sig).is_ok()
 }
 
-/// Extract raw managed API key from HTTP headers (`x-api-key`, `x-goog-api-key`, or
-/// `authorization: Bearer <key>`), rejecting panel session tokens (`kin-panel-*`).
 pub fn extract_raw_managed_api_key_from_map(headers: &BTreeMap<String, String>) -> Option<String> {
     let lookup = |name: &str| {
         headers
@@ -71,7 +58,6 @@ pub fn extract_raw_managed_api_key_from_map(headers: &BTreeMap<String, String>) 
     Some(raw.to_owned())
 }
 
-/// Verify `x-vm2-review-force` against an `http::HeaderMap` and raw managed API key.
 pub fn review_forced_for(headers: &HeaderMap, api_key: &str, request_id: &str) -> bool {
     let nh = NodeHeaders::from_header_map(headers);
     let Some(raw) = nh.get(REVIEW_FORCE_HEADER) else {
@@ -80,7 +66,6 @@ pub fn review_forced_for(headers: &HeaderMap, api_key: &str, request_id: &str) -
     verify_review_force(raw, api_key, request_id)
 }
 
-/// Verify `x-vm2-review-force` against lower-cased header map (extracting the managed API key).
 pub fn review_forced_from_map(headers: &BTreeMap<String, String>, request_id: &str) -> bool {
     let Some(header_val) = headers
         .iter()

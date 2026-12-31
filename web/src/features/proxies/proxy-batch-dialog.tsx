@@ -80,7 +80,6 @@ const ACTION_META: Record<
   },
 }
 
-/** 写成字符串而不是 JSX 文本：JSX 折行会在中文中间塞进空格。 */
 const ANTHROPIC_NOTE =
   '经各代理连接 api.anthropic.com:443，只做 TLS 握手，不发送任何请求内容；结果不影响代理的健康状态，失败也不会让代理下线。'
 
@@ -101,7 +100,6 @@ export function ProxyBatchDialog({
   loadingInventory?: boolean
   selectedProxies: readonly ProxyPoolRow[]
   onOpenChange: (open: boolean) => void
-  /** 仅移除成功项，失败与未执行项保留勾选以便重试或直接后续处理。 */
   onFinished: (succeededIds: string[]) => void
 }) {
   const refresh = useRefreshProxies()

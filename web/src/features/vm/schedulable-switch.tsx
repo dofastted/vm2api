@@ -41,7 +41,6 @@ export function vmSchedulableProps(vm: Vm) {
       Boolean(vm.siwc) ||
       vm.gemini?.auth_state === 'disabled' ||
       vm.gemini?.auth_method === 'api_key',
-    // 二态口径：available（含受限）开关为开；unavailable 中 off/unschedulable 为关。
     schedulable: available
       ? true
       : scheduleState
@@ -80,7 +79,6 @@ export function SchedulableSwitch({
   restrictionReason?: string | null
   unschedulableText?: string | null
   className?: string
-  /** 只读视图不出现开关。列表行从 VmActionsContext 传入；不传时读页面能力。 */
   readOnly?: boolean
 }) {
   const caps = usePanelCapabilities()

@@ -1,4 +1,3 @@
-// Local synthetic lab only. Both the sender and the replay upstream load the same plan.
 const { performance } = require("node:perf_hooks");
 const { setTimeout: sleep } = require("node:timers/promises");
 
@@ -12,7 +11,6 @@ function plan(mode) {
     };
   }
   if (mode === "burst" || mode === "windows" || mode === "minutes" || mode === "steady") {
-    // One ramp only. Never pause to drain between adjacent six-second windows.
     return {
       count: mode === "steady" ? 30100 : mode === "minutes" ? 15100 : mode === "windows" ? 5100 : 600,
       id: i => i, offset: i => i < 100 ? i * 120 : 12000 + (i - 100) * 12,
@@ -22,7 +20,6 @@ function plan(mode) {
   throw new Error("unknown replay plan");
 }
 
-// Reuse the serialized history as immutable slices. Never share mutable request headers.
 function templates(fixture) {
   const bodies = profiles.map((name, i) => {
     const sample = fixture(90000 + i, 100, true);
@@ -45,8 +42,6 @@ function templates(fixture) {
   return i => bodies[i % bodies.length](i);
 }
 
-// WSL wall time can drift relative to performance.now(). Absolute deadlines
-// must be reached on both clocks to avoid a send just before a minute boundary.
 function delayUntil(wallDeadline, monoDeadline, wall, mono) {
   return Math.max(0, Math.ceil(wallDeadline - wall), Math.ceil(monoDeadline - mono));
 }
@@ -75,8 +70,6 @@ async function schedule(mode, fire, stopped, log) {
     }
     const pending = fire(spec.id(i), t0 + offset, start + offset);
     if (pending === null) {
-      // No request has been issued. A wall clock step between the deadline
-      // check and body assembly must never create a fabricated timestamp.
       log({ ev: "clock-recheck", i, mono: performance.now(), due: t0 + offset });
       if (++changed > 8) {
         log({ ev: "safety-stop", i, reason: "unstable send clock" });

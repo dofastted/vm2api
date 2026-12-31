@@ -167,10 +167,8 @@ def test_a_umask_0077_dir_creation_onboarding_call_models_and_self_heal():
                 patch.object(FixtureHost, "_schedule_warm_locked"),
             ):
                 host = FixtureHost(_make_args(state_dir))
-                # Startup self-heals state_dir from 0o700 -> 0o711
                 assert (state_dir.stat().st_mode & 0o7777) == 0o711
 
-                # File 2 RT import payload under UMask=0077
                 view2 = host._request(
                     "create",
                     {
@@ -218,7 +216,6 @@ def test_a_umask_0077_dir_creation_onboarding_call_models_and_self_heal():
                     == "aicode-consumers"
                 )
 
-                # File 1 bare RT import payload ({ email, refresh_token })
                 view1 = host._request(
                     "create",
                     {
@@ -238,14 +235,12 @@ def test_a_umask_0077_dir_creation_onboarding_call_models_and_self_heal():
                 }
                 assert (state_dir / view1["id"]).stat().st_mode & 0o7777 == 0o711
 
-                # Self-heal 1: host restart repairs broken 0700 env & profile dirs
                 os.chmod(env_dir, 0o700)
                 os.chmod(profile_dir, 0o700)
                 restarted = FixtureHost(_make_args(state_dir))
                 assert (env_dir.stat().st_mode & 0o7777) == 0o711
                 assert (profile_dir.stat().st_mode & 0o7777) == 0o711
 
-                # Self-heal 2: refresh_account repairs broken 0700 dirs before read_account
                 os.chmod(env_dir, 0o700)
                 os.chmod(profile_dir, 0o700)
                 restarted.refresh_account(
@@ -254,7 +249,6 @@ def test_a_umask_0077_dir_creation_onboarding_call_models_and_self_heal():
                 assert (env_dir.stat().st_mode & 0o7777) == 0o711
                 assert (profile_dir.stat().st_mode & 0o7777) == 0o711
 
-                # Self-heal 3: pull_models repairs broken 0700 dirs (via native agy models Headless)
                 os.chmod(env_dir, 0o700)
                 os.chmod(profile_dir, 0o700)
                 fake_run = Mock()
@@ -273,7 +267,6 @@ def test_a_umask_0077_dir_creation_onboarding_call_models_and_self_heal():
                 assert (env_dir.stat().st_mode & 0o7777) == 0o711
                 assert (profile_dir.stat().st_mode & 0o7777) == 0o711
 
-                # Self-heal 4: Agy.start repairs broken 0700 profile dir before bwrap launch
                 os.chmod(env_dir, 0o700)
                 os.chmod(profile_dir, 0o700)
                 fake_agy = host_mod.Agy.__new__(host_mod.Agy)
@@ -309,7 +302,6 @@ def test_a_umask_0077_dir_creation_onboarding_call_models_and_self_heal():
 
 
 def test_b_oauth_clients_extraction_multi_fallback_and_read_account_forwarding():
-    # 1. All 3 embedded agy clients (consumer, cloud, enterprise 1098991175725-...) extracted on x86_64
     consumer_id = host_mod._AGY_DEFAULT_OAUTH_CLIENT_IDS["consumer"].encode("ascii")
     cloud_id = host_mod._AGY_DEFAULT_OAUTH_CLIENT_IDS["cloud"].encode("ascii")
     ent_id = host_mod._AGY_DEFAULT_OAUTH_CLIENT_IDS["enterprise"].encode("ascii")
@@ -361,8 +353,6 @@ def test_b_oauth_clients_extraction_multi_fallback_and_read_account_forwarding()
             assert resolved_arm["KIN_GEMINI_OAUTH_CLOUD_CLIENT_SECRET"] == sec_g.decode()
             assert resolved_arm["KIN_GEMINI_OAUTH_ENTERPRISE_CLIENT_SECRET"] == sec_e.decode()
 
-    # 2. oauth_client_key="antigravity_enterprise" orders enterprise -> consumer -> cloud -> geminicli
-    #    and retries on invalid_grant, unauthorized_client, AND invalid_client across all clients!
     all_clients = {
         "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_ID": "cid-consumer",
         "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_SECRET": "sec-consumer",
@@ -401,8 +391,6 @@ def test_b_oauth_clients_extraction_multi_fallback_and_read_account_forwarding()
     assert tried == ["cid-enterprise", "cid-consumer", "cid-cloud", "cid-geminicli"]
     assert res["token_doc"]["token"]["access_token"] == "ya29.matched-on-4th-client"
 
-    # Only the import and model helpers exchange tokens. Profile reads use the
-    # credential already written by agy, so they need no client secrets.
     for method in ("oauth_refresh_import", "oauth", "oauth-models"):
         captured = {}
 
@@ -424,8 +412,6 @@ def test_b_oauth_clients_extraction_multi_fallback_and_read_account_forwarding()
 
 
 def test_c_direct_oauth_pull_models_and_accurate_error_status_codes():
-    # 1. fetch_oauth_models: refreshes expired token, calls daily-cloudcode-pa with {},
-    #    falls back to cloudcode-pa on 503, and falls back to {"project": ...} if {} returns empty.
     with tempfile.TemporaryDirectory(prefix="gemini-oauth-models-") as tmp:
         profile = Path(tmp)
         cli = profile / "home" / ".gemini" / "antigravity-cli"
@@ -465,17 +451,14 @@ def test_c_direct_oauth_pull_models_and_accurate_error_status_codes():
             seen_model_calls.append((url, list(header), dict(body)))
             assert any(h == "Authorization: Bearer ya29.refreshed-fresh" for h in header)
             assert any(h.startswith("User-Agent: antigravity/hub/") for h in header)
-            # 1st call: daily with {} -> 503 -> triggers fallback to cloudcode-pa
             if len(seen_model_calls) == 1:
                 assert url == account_mod.CODE_ASSIST_DAILY + "fetchAvailableModels"
                 assert body == {}
                 return 503, {"error": {"message": "daily temporarily unavailable"}}
-            # 2nd call: production with {} -> 200 empty -> triggers {"project": "proj-cached"} retry
             if len(seen_model_calls) == 2:
                 assert url == account_mod.CODE_ASSIST + "fetchAvailableModels"
                 assert body == {}
                 return 200, {"models": {}}
-            # 3rd call: production with {"project": "proj-cached"} -> returns models
             assert url == account_mod.CODE_ASSIST + "fetchAvailableModels"
             assert body == {"project": "proj-cached"}
             return 200, {
@@ -494,14 +477,10 @@ def test_c_direct_oauth_pull_models_and_accurate_error_status_codes():
             )
         assert out["state"] == "ok"
         assert out["models"] == ["claude-sonnet-4-6-high", "gemini-3-pro"]
-        # Refreshed token persisted on disk with 0600
         persisted = json.loads(token_path.read_text(encoding="utf-8"))
         assert persisted["token"]["access_token"] == "ya29.refreshed-fresh"
         assert (token_path.stat().st_mode & 0o7777) == 0o600
 
-    # 2. Host.pull_models for OAuth invokes native `agy models` via Headless (NEVER read_account("oauth-models")),
-    #    persists call_models + account.models + model_catalog + models_source="agy_models",
-    #    preserves existing quotas, syncs refreshed profile tokens, and propagates 401/403/429/504 accurately.
     with tempfile.TemporaryDirectory(prefix="gemini-pull-models-") as tmp:
         state_dir = Path(tmp)
         env_id = "gemini-" + "d" * 24
@@ -627,7 +606,6 @@ def test_c_direct_oauth_pull_models_and_accurate_error_status_codes():
 
 
 def test_d_bind_proxy_shard_egress_options_and_domain_proxy_safety():
-    # 1. bind_proxy preserves _runtime_proxies and egress_options (and restarts session on egress change)
     with tempfile.TemporaryDirectory(prefix="gemini-proxy-bind-") as tmp:
         state_dir = Path(tmp)
         env_id = "gemini-" + "9" * 24
@@ -666,7 +644,6 @@ def test_d_bind_proxy_shard_egress_options_and_domain_proxy_safety():
             assert entry[1] == PROXY2
             assert entry[3] == egress_opts
 
-            # Updating egress_options on the same proxy_id stops stale native session & updates cache
             fake_session = Mock()
             host.native_sessions[env_id] = fake_session
             new_opts = {"domain_forward": True, "dns_empty_types": [65]}
@@ -684,7 +661,6 @@ def test_d_bind_proxy_shard_egress_options_and_domain_proxy_safety():
             assert env_id not in host.native_sessions
             assert host._runtime_proxy_entry(env_id)[3] == new_opts
 
-    # 2. CragDaemonShard keys members by egress_key (including egress_options) & rebinds on change
     shard = host_mod.CragDaemonShard.__new__(host_mod.CragDaemonShard)
     shard._lock = threading.RLock()
     shard.uid = os.getuid()
@@ -719,19 +695,16 @@ def test_d_bind_proxy_shard_egress_options_and_domain_proxy_safety():
         assert shard.members[env_shard["id"]]["egress_key"] == host_mod.egress_fingerprint(
             PROXY2, opts_a
         )
-        # Same proxy_url + same egress_options -> no proxy rebind request
         worker_calls.clear()
         shard.sync_account(
             env_shard, PROXY2, (("tok",), b"{}"), model="gemini-3-pro", egress_options=opts_a
         )
         assert worker_calls == []
-        # Same proxy_url + changed egress_options -> triggers proxy rebind & updates shard member key
         shard.sync_account(
             env_shard, PROXY2, (("tok",), b"{}"), model="gemini-3-pro", egress_options=opts_b
         )
         assert len(worker_calls) == 1
         assert worker_calls[0][1] == f"/internal/v1/accounts/{env_shard['id']}/proxy"
-        # Ensure no unknown fields that would fail craggemini's #[serde(deny_unknown_fields)]
         assert set(worker_calls[0][2].keys()) == {
             "proxy_id",
             "proxy_url",
@@ -740,7 +713,6 @@ def test_d_bind_proxy_shard_egress_options_and_domain_proxy_safety():
         }
         assert shard.members[env_shard["id"]]["egress_options"] == opts_b
 
-    # 3. Domain-name proxy in Agy.start non-relay fallback resolves/relays to IPv4 before start_network
     with tempfile.TemporaryDirectory(prefix="gemini-domain-proxy-") as tmp:
         root = Path(tmp)
         env_id = "gemini-" + "7" * 24
@@ -781,7 +753,6 @@ def test_d_bind_proxy_shard_egress_options_and_domain_proxy_safety():
         egress_cfg = json.loads((agy.directory / "egress.json").read_text(encoding="utf-8"))
         assert "198.51.100.42:8080" in egress_cfg["proxy_url"]
 
-    # 4. gemini-host-egress.sh rejects domain host on 'start' cleanly (exit != 0)
     res = subprocess.run(
         ["bash", str(ROOT / "scripts/gemini-host-egress.sh"), "start", "0", "1008", "proxy.example.com", "8080"],
         capture_output=True,
@@ -792,7 +763,6 @@ def test_d_bind_proxy_shard_egress_options_and_domain_proxy_safety():
 def test_e_default_session_model_prefers_supported_gemini_and_skips_blocked_3p():
     assert host_mod.NATIVE_DEFAULT_MODEL == "gemini-3.8-flash-medium"
     pick = host_mod.Host._initial_session_model
-    # Prefers gemini-3.8-flash-medium over alphabetically earlier claude-* / *-disabled / tab_*
     assert (
         pick(
             {
@@ -809,7 +779,6 @@ def test_e_default_session_model_prefers_supported_gemini_and_skips_blocked_3p()
         )
         == "gemini-3.8-flash-medium"
     )
-    # Falls back to Gemini 4 when 3.8-flash absent, skipping *-disabled / 3p
     assert (
         pick(
             {
@@ -823,7 +792,6 @@ def test_e_default_session_model_prefers_supported_gemini_and_skips_blocked_3p()
         )
         == "gemini-4-hydrogen-medium"
     )
-    # Never returns blocked requested_model
     assert (
         pick({"call_models": ["gemini-3.1-flash-image"]}, requested_model="gemini-4-neon-disabled")
         == "gemini-3.1-flash-image"
@@ -835,7 +803,6 @@ def test_e_default_session_model_prefers_supported_gemini_and_skips_blocked_3p()
         pick({"call_models": ["gemini-nano-banana-3"]}, requested_model="gemini-4-neon-disabled")
         == "gemini-nano-banana-3"
     )
-    # Empty call_models falls back to NATIVE_DEFAULT_MODEL
     assert pick({"call_models": []}) == "gemini-3.8-flash-medium"
 
 
@@ -848,14 +815,9 @@ def test_f_read_computer_system_files_counts_json_encoded_bytes():
         for d in (etc_dir, dmi_dir, hw_dir):
             d.mkdir(parents=True, exist_ok=True)
         (etc_dir / "hostname").write_text("WIN-BUDGET\n", encoding="utf-8")
-        # Each control char `\x01` is 1 raw UTF-8 byte but 6 bytes (`\u0001`) in json.dumps().
-        # 20 files * 16 KiB raw (<= _MAX_SYSFILE_BYTES) = 320 KiB raw (< 384 KiB),
-        # yet ~1.92 MiB JSON-encoded (> 512 KiB MAX_RESPONSE_BYTES).
         heavy_ctrl = "\x01" * (16 * 1024)
         for i in range(20):
             (dmi_dir / f"field_{i:03d}_{'k' * 40}").write_text(heavy_ctrl, encoding="utf-8")
-        # 6 bytes raw per repeat (`"` `\` `\n` + 3-byte `\u4e2d`) * 2000 = 12000 raw bytes,
-        # expanding to 12 bytes per repeat (`\"` `\\` `\n` `\u4e2d`) = 24000 JSON bytes.
         heavy_esc = '"\\\n\u4e2d' * 2000
         for i in range(10):
             (hw_dir / f"hw_{i:03d}_{'n' * 40}").write_text(heavy_esc, encoding="utf-8")

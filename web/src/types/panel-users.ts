@@ -6,9 +6,7 @@ export type PanelUser = {
   role: PanelRole
   enabled: boolean
   vm_create_quota?: number
-  /** 该用户所有 Key 的在途请求合计上限；管理员不受限。 */
   concurrency?: number
-  /** 该账号是否已开启两步验证（只读，管理员可重置）。 */
   two_factor?: boolean
   created_at?: string
   last_login_at?: string
@@ -18,7 +16,6 @@ export type PanelUsersPayload = {
   items?: PanelUser[]
 }
 
-/** A VM or owned Gemini environment inside a row of `GET /api/panel/users/vms`. */
 export type UserVmEntry = {
   kind: 'vm' | 'gemini'
   id: string
@@ -42,7 +39,6 @@ export type UserVmEntry = {
   chatgpt_plan_type?: string | null
 }
 
-/** One user and every VM they own. `missing_user`: owner id no longer exists; `platform`: unowned VMs. */
 export type UserVmRow = {
   user_id: string
   username: string | null
@@ -54,7 +50,6 @@ export type UserVmRow = {
   vms: UserVmEntry[]
 }
 
-/** `GET /api/panel/users/vms`: paged by user. */
 export type UserVmDirectoryPayload = {
   items: UserVmRow[]
   total: number

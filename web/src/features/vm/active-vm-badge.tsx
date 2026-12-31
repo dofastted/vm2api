@@ -2,7 +2,6 @@ import type { Vm } from '@/types/panel-vm'
 import { cn } from '@/lib/utils'
 import { isActiveVmPointer } from '@/features/vm/active-vm'
 
-/** 全局活跃槽（`vms/active.json`）标记，与调度/运行状态无关。 */
 export function ActiveVmBadge({
   vm,
   className,

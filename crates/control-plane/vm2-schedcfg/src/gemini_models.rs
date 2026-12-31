@@ -1,14 +1,4 @@
-//! `geminiEnvModelAllowlists(envs)` (gemini/model-catalog.mjs:657) and the slice of the model
-//! catalog it reads: blocked-slug filtering, `ag-` / `anti-` prefix handling, the Google Gemini /
-//! Antigravity Claude base-id abstraction and `collapseAntigravityModels` reduced to what the
-//! allowlist reads of each collapsed entry (`provider`, `publicId`), in JS Map insertion order.
-//!
-//! The quota-group / effort / raw-model bookkeeping of `collapseAntigravityModels` and
-//! `classifyAntigravityModel` is not computed: the allowlist never reads it, and none of it feeds
-//! back into `provider` or `publicId`.
-//!
-//! Regex notes: JS `/i` without `u` folds only ASCII letters, so every case-insensitive pattern
-//! here is ASCII-only (`(?i-u)`); JS `\d` is ASCII (`[0-9]`).
+//! Patterns use ASCII-only case folding (`(?i-u)`) and `[0-9]` to match JS `/i` without `u`.
 
 use crate::js::{coalesce, is_nullish, path, prop, to_js_string};
 use serde_json::Value;
@@ -16,11 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use vm2_core::jscompat_local::string::{js_trim, utf16_len};
 
-/// `ANTIGRAVITY_PREFIX` (:13).
 const ANTIGRAVITY_PREFIX: &str = "ag-";
-/// `ANTIGRAVITY_CLAUDE_PREFIX` (:14).
 const ANTIGRAVITY_CLAUDE_PREFIX: &str = "anti-";
-/// `GEMINI_MODEL_ALIASES` (:31), JS object key order.
 const GEMINI_MODEL_ALIASES: &[(&str, &str)] = &[
     ("nano-banana-3", "gemini-nano-banana-3"),
     ("nano-banana-2", "gemini-3.1-flash-image"),
@@ -35,52 +22,35 @@ fn re(pattern: &str) -> regex::Regex {
     regex::Regex::new(pattern).unwrap_or_else(|e| panic!("gemini_models re {pattern}: {e}"))
 }
 
-/// `MODEL_SLUG_RE` (:29).
 static MODEL_SLUG_RE: LazyLock<regex::Regex> = LazyLock::new(|| re(r"^[a-z0-9][a-z0-9._-]{0,99}$"));
-/// `BLOCKED_UPSTREAM_MODEL_RE` (:30).
 static BLOCKED_UPSTREAM_MODEL_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| re(r"(?i-u)(?:^tab_|(?:-disabled)$)"));
-/// `EFFORT_SUFFIX_RE` (:35).
 static EFFORT_SUFFIX_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     re(r"(?i-u)-(minimal|low|medium|high|xhigh|extra-high|extra_high|max|ultra)$")
 });
-/// `PAREN_EFFORT_RE` (:36).
 static PAREN_EFFORT_RE: LazyLock<regex::Regex> = LazyLock::new(|| re(r"\(([^()]+)\)$"));
-/// `GEMINI_PAREN_TIER_RE` (:37).
 static GEMINI_PAREN_TIER_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     re(r"(?i-u)\((minimal|min|low|medium|med|high|xhigh|extra-high|extra_high|max|ultra)\)$")
 });
-/// `/^models\//i`.
 static MODELS_PREFIX_RE: LazyLock<regex::Regex> = LazyLock::new(|| re(r"(?i-u)^models/"));
-/// `/\[1m\]$/i`.
 static ONE_M_SUFFIX_RE: LazyLock<regex::Regex> = LazyLock::new(|| re(r"(?i-u)\[1m\]$"));
-/// `/^gemini-[a-z0-9]/i` (`isGoogleGeminiBase`).
 static GEMINI_BASE_RE: LazyLock<regex::Regex> = LazyLock::new(|| re(r"(?i-u)^gemini-[a-z0-9]"));
-/// `/^(?:anti-)?claude-[a-z0-9]/i` (`isAntigravityClaudeBase`).
 static CLAUDE_BASE_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| re(r"(?i-u)^(?:anti-)?claude-[a-z0-9]"));
-/// `/^claude-[a-z0-9]/i` (`abstractGeminiModelId`).
 static CLAUDE_SLUG_RE: LazyLock<regex::Regex> = LazyLock::new(|| re(r"(?i-u)^claude-[a-z0-9]"));
-/// `/(\d)\.(\d)/g` (`canonicalizeAntigravityClaudeSlug`).
 static DOTTED_VERSION_RE: LazyLock<regex::Regex> = LazyLock::new(|| re(r"([0-9])\.([0-9])"));
-/// `/^(gpt-|o[1-9]|chatgpt|codex-)/` (`inferProviderFromSlug`, over the lower-cased slug).
 static OPENAI_SLUG_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| re(r"^(gpt-|o[1-9]|chatgpt|codex-)"));
-/// `/-thinking$/i`.
 static THINKING_SUFFIX_RE: LazyLock<regex::Regex> = LazyLock::new(|| re(r"(?i-u)-thinking$"));
 
 const THINKING_SUFFIX_LEN: usize = "-thinking".len();
 
-/// `s.toLowerCase().startsWith(prefix)` for the ASCII prefixes used here (`ag-`, `anti-`,
-/// `claude-`): no non-ASCII character lower-cases into one of their letters, so the match is an
-/// ASCII case-insensitive comparison of the first bytes (which are then a char boundary).
 fn starts_with_ci(s: &str, prefix: &str) -> bool {
     s.as_bytes()
         .get(..prefix.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
-/// `normalizeGeminiEffortToken(raw)` (:39).
 fn normalize_gemini_effort_token(raw: &str) -> &'static str {
     let lower = js_trim(raw).to_lowercase();
     let s = lower.strip_prefix("thinking_level_").unwrap_or(&lower);
@@ -94,7 +64,6 @@ fn normalize_gemini_effort_token(raw: &str) -> &'static str {
     }
 }
 
-/// `canonicalizeAntigravityClaudeSlug(rawId)` (:211).
 fn canonicalize_antigravity_claude_slug(raw_id: &str) -> String {
     let s = js_trim(raw_id);
     if s.is_empty() {
@@ -115,24 +84,20 @@ fn canonicalize_antigravity_claude_slug(raw_id: &str) -> String {
     format!("{}{normalized}", &s[..prefix_len])
 }
 
-/// `stripped = modelId.trim().replace(/^models\//i, '')` of the two base checks.
 fn strip_models_prefix(model_id: &str) -> std::borrow::Cow<'_, str> {
     MODELS_PREFIX_RE.replace(js_trim(model_id), "")
 }
 
-/// `isGoogleGeminiBase(modelId)` (:226) for a string.
 fn is_google_gemini_base(model_id: &str) -> bool {
     let stripped = strip_models_prefix(model_id);
     !stripped.is_empty() && GEMINI_BASE_RE.is_match(&stripped)
 }
 
-/// `isAntigravityClaudeBase(modelId)` (:233) for a string.
 fn is_antigravity_claude_base(model_id: &str) -> bool {
     let stripped = strip_models_prefix(model_id);
     !stripped.is_empty() && CLAUDE_BASE_RE.is_match(&stripped)
 }
 
-/// `re.exec(work)` of a tier-suffix regex: the match index and the normalized captured tier.
 fn suffix_tier(re: &regex::Regex, work: &str) -> Option<(usize, &'static str)> {
     let caps = re.captures(work)?;
     let start = caps.get(0)?.start();
@@ -140,9 +105,6 @@ fn suffix_tier(re: &regex::Regex, work: &str) -> Option<(usize, &'static str)> {
     Some((start, normalize_gemini_effort_token(token)))
 }
 
-/// Removes a trailing effort tier the way `abstractGeminiModelId` / the Claude stripper do:
-/// a `(tier)` suffix at index > 0, else (no paren match, or one at index 0) a `-tier` suffix at
-/// index > 0. Returns whether a tier was stripped.
 fn strip_effort_tier(work: &mut String) -> bool {
     match suffix_tier(&GEMINI_PAREN_TIER_RE, work.as_str()) {
         Some((start, norm)) if start > 0 => {
@@ -156,7 +118,6 @@ fn strip_effort_tier(work: &mut String) -> bool {
     }
 }
 
-/// The `EFFORT_SUFFIX_RE` branch: a `-tier` suffix at index > 0.
 fn strip_dash_effort(work: &mut String) -> bool {
     match suffix_tier(&EFFORT_SUFFIX_RE, work.as_str()) {
         Some((start, norm)) if start > 0 && !norm.is_empty() => {
@@ -167,7 +128,6 @@ fn strip_dash_effort(work: &mut String) -> bool {
     }
 }
 
-/// `stripAntigravityClaudeTierAndThinking(coreSlug).baseCore` (:240).
 fn strip_antigravity_claude_tier_and_thinking(core_slug: &str) -> String {
     let mut work = canonicalize_antigravity_claude_slug(core_slug);
     let is_tiered = strip_effort_tier(&mut work);
@@ -180,7 +140,6 @@ fn strip_antigravity_claude_tier_and_thinking(core_slug: &str) -> String {
     work
 }
 
-/// `normalizeProvider(value)` (:419) for `typeof value === 'string'` (`None` otherwise).
 fn normalize_provider(value: Option<&str>) -> Option<&'static str> {
     let lower = js_trim(value?).to_lowercase();
     match lower.as_str() {
@@ -191,7 +150,6 @@ fn normalize_provider(value: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// `inferProviderFromSlug(rawId)` (:428).
 fn infer_provider_from_slug(raw_id: &str) -> &'static str {
     let lower = js_trim(raw_id).to_lowercase();
     if lower.starts_with("claude-") {
@@ -203,7 +161,6 @@ fn infer_provider_from_slug(raw_id: &str) -> &'static str {
     }
 }
 
-/// `stripAntigravityPrefix(model)` (:437).
 fn strip_antigravity_prefix(model: &str) -> &str {
     let s = js_trim(model);
     if starts_with_ci(s, ANTIGRAVITY_CLAUDE_PREFIX) {
@@ -225,9 +182,7 @@ fn strip_antigravity_prefix(model: &str) -> &str {
     s
 }
 
-/// `isBlockedUpstreamGeminiModel(rawId)` (:457) for a string.
 fn is_blocked_upstream_gemini_model(raw_id: &str) -> bool {
-    // `rawId.trim().split('/').filter(Boolean).pop() || ''`
     let stripped = js_trim(raw_id)
         .split('/')
         .rfind(|part| !part.is_empty())
@@ -242,7 +197,6 @@ fn is_blocked_upstream_gemini_model(raw_id: &str) -> bool {
     BLOCKED_UPSTREAM_MODEL_RE.is_match(cleaned) || BLOCKED_UPSTREAM_MODEL_RE.is_match(unprefixed)
 }
 
-/// `abstractGeminiModelId(rawId, providerHint).baseId` (:293).
 fn abstract_gemini_base_id(raw_id: &str, provider_hint: Option<&str>) -> String {
     let raw = js_trim(raw_id);
     if raw.is_empty() {
@@ -273,7 +227,6 @@ fn abstract_gemini_base_id(raw_id: &str, provider_hint: Option<&str>) -> String 
     base_id
 }
 
-/// `classifyAntigravityModel(rawId, providerHint)` (:509): `(public_id, provider)`.
 fn classify_antigravity_model(raw_id: &str, provider_hint: Option<&str>) -> (String, &'static str) {
     let id = js_trim(raw_id);
     let base = strip_antigravity_prefix(id);
@@ -294,7 +247,6 @@ fn classify_antigravity_model(raw_id: &str, provider_hint: Option<&str>) -> (Str
         if starts_with_ci(&folded, ANTIGRAVITY_CLAUDE_PREFIX) {
             folded
         } else {
-            // `folded.replace(/^ag-/i, '')`
             let rest = if starts_with_ci(&folded, ANTIGRAVITY_PREFIX) {
                 &folded[ANTIGRAVITY_PREFIX.len()..]
             } else {
@@ -310,14 +262,12 @@ fn classify_antigravity_model(raw_id: &str, provider_hint: Option<&str>) -> (Str
     (public_id, provider)
 }
 
-/// `indexAccountModelCatalog(account)` (:539): raw model id -> provider.
 fn index_account_model_catalog(account: Option<&Value>) -> HashMap<String, &'static str> {
     let mut map = HashMap::new();
     let Some(Value::Array(entries)) = prop(account, "model_catalog") else {
         return map;
     };
     for item in entries {
-        // `!item || typeof item !== 'object'` skips primitives; an array item has no `id`.
         let Value::Object(obj) = item else {
             continue;
         };
@@ -335,8 +285,6 @@ fn index_account_model_catalog(account: Option<&Value>) -> HashMap<String, &'sta
     map
 }
 
-/// `collapseAntigravityModels(rawModels, { catalogIndex })` (:564): one `(publicId, provider)`
-/// per lower-cased public id, in first-seen order (the first raw model fixes the bucket).
 fn collapse_antigravity_models(
     raw_models: &[String],
     catalog_index: &HashMap<String, &'static str>,
@@ -368,7 +316,6 @@ fn image_aliases_follow_only_their_own_environment_model() {
     assert_eq!(lists[1].1, ["gemini-nano-banana-3", "nano-banana-3"]);
 }
 
-/// `set.add(s)` over an insertion-ordered set.
 fn push_unique(seen: &mut HashSet<String>, ordered: &mut Vec<String>, s: &str) {
     if seen.insert(s.to_owned()) {
         ordered.push(s.to_owned());
@@ -381,14 +328,11 @@ struct EnvModels {
     google_public: HashSet<String>,
 }
 
-/// `geminiEnvModelAllowlists(envs)` (gemini/model-catalog.mjs:657): env id -> allowlist, in JS Map insertion order.
 pub fn gemini_env_model_allowlists(envs: &[Value]) -> Vec<(String, Vec<String>)> {
-    // `perEnv` Map: a repeated id overwrites the value and keeps its first position.
     let mut per_env: Vec<(String, EnvModels)> = Vec::new();
     let mut google_union: HashSet<String> = HashSet::new();
     for env in envs {
         let e = Some(env);
-        // `String(env?.id ?? env?.env_id ?? env?.name ?? '').trim()`
         let id_v = coalesce(&[prop(e, "id"), prop(e, "env_id"), prop(e, "name")]);
         let id = if is_nullish(id_v) {
             String::new()
@@ -444,7 +388,6 @@ pub fn gemini_env_model_allowlists(envs: &[Value]) -> Vec<(String, Vec<String>)>
         if google_union.iter().all(|p| env.google_public.contains(p)) {
             continue;
         }
-        // `new Set(models)`, then the public ids, then the aliases whose target is in the set.
         let mut seen: HashSet<String> = HashSet::new();
         let mut allow: Vec<String> = Vec::new();
         for m in &env.models {

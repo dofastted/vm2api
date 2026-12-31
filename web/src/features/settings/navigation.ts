@@ -1,7 +1,6 @@
-/** 设置页地址。这个文件会进首屏包，不要引入登记表。 */
+// 会进首屏包，不要引入登记表。
 export const DEFAULT_SETTINGS_TAB = 'anthropic-scheduler'
 
-/** 旧页签跳到新位置；没列出的（通知、日志等）地址不变。 */
 const MOVED_TABS: Record<string, string> = {
   sticky: 'anthropic-session',
   pool: 'anthropic-scheduler',

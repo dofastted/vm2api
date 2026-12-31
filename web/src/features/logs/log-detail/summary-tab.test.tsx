@@ -491,7 +491,6 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     expect(summaryHtml).toContain('safety_buffering=缺失')
     expect(summaryHtml).toContain('top_p=0.98')
     expect(summaryHtml).not.toContain('错误信息')
-    // Without a live slot reading (non-Codex / unreadable), the signal line stays hidden.
     expect(summaryHtml).not.toContain('codex-degradation-signal')
 
     const withSignalHtml = renderToStaticMarkup(
@@ -513,11 +512,9 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     expect(withSignalHtml).toContain('不是这条日志写入时的计数')
     expect(withSignalHtml).toContain('查看槽位')
     expect(withSignalHtml).not.toContain('已受限')
-    // A request carries a signal, while the account verdict depends on the streak.
     expect(withSignalHtml).not.toContain('命中降级')
     expect(withSignalHtml).toMatch(/title="degraded[^"]*"[^>]*>降级信号</)
 
-    // Suggestion A: restricted slots append 「· 已受限」 after the signal line.
     const restrictedSignalHtml = renderToStaticMarkup(
       <TooltipProvider>
         <SummaryTab
@@ -547,7 +544,6 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     )
     expect(cellHtml).toContain('data-codex-degraded="true"')
     expect(cellHtml).toContain('降级信号')
-    // Suggestion C: amber-800 text on amber-500/15 for contrast at 10px.
     expect(cellHtml).toMatch(
       /class="[^"]*text-amber-800[^"]*" data-codex-degraded="true"|data-codex-degraded="true"[^>]*text-amber-800/
     )

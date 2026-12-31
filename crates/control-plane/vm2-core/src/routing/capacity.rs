@@ -1,4 +1,3 @@
-//! Execution slots are the concurrent requests a node can accept. Session limits are independent.
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -20,15 +19,13 @@ pub static STANDARD: LazyLock<Value> = LazyLock::new(|| {
     rows
 });
 
-/// Premium seats used to share these rows. A saved table keeps their limits.
 const SPLIT_ROWS: [(&str, &str); 3] = [
     ("anthropic_team_premium", "anthropic_pro"),
     ("openai_business_premium", "openai_plus"),
     ("gemini_teams_premium", "gemini_starter"),
 ];
 
-/// Add missing rows and per-plan fields. Never distribute an old shared WS target.
-/// Saved numbers never change, so loading twice gives the same table.
+/// Fill missing rows/fields idempotently; never overwrite saved numbers or split old WS targets.
 pub fn upgrade(table: &mut Value) {
     let Some(rows) = table.as_object_mut() else {
         return;
@@ -55,7 +52,6 @@ pub fn upgrade(table: &mut Value) {
     }
 }
 
-/// Highest main session limit, subagent limit and `sticky_overflow` a vendor accepts.
 pub fn session_limit_max(vendor: &str) -> u64 {
     if vendor == "openai" { 256 } else { 20 }
 }
@@ -148,7 +144,6 @@ pub fn table(routing: &Value) -> &Value {
     routing.get("capacity_defaults").unwrap_or(&STANDARD)
 }
 
-/// One plan row of `routing`, see [`plan_row`].
 pub fn row<'a>(routing: &'a Value, key: &str) -> Cow<'a, Value> {
     match table(routing).get(key) {
         Some(row)
@@ -161,8 +156,6 @@ pub fn row<'a>(routing: &'a Value, key: &str) -> Cow<'a, Value> {
     }
 }
 
-/// One plan row of a routing document that may not have been loaded through
-/// `normalize_routing`, with the fields older versions lack filled in.
 pub fn plan_row(table: Option<&Value>, key: &str) -> Value {
     let mut table = table.cloned().unwrap_or(Value::Null);
     upgrade(&mut table);
@@ -172,7 +165,6 @@ pub fn plan_row(table: Option<&Value>, key: &str) -> Value {
         .unwrap_or_else(|| STANDARD[key].clone())
 }
 
-/// `sticky_overflow` of one plan row.
 pub fn overflow(row: &Value) -> u32 {
     row["sticky_overflow"].as_f64().unwrap_or(0.) as u32
 }
@@ -190,7 +182,7 @@ fn first(v: &Value, keys: &[&str]) -> String {
         .replace(['-', ' '], "_")
 }
 
-/// A Premium seat of a Claude Team plan. Keep in sync with `teamSeat` in web/src/lib/vm-status.ts.
+/// Keep in sync with `teamSeat` in web/src/lib/vm-status.ts.
 pub fn premium_seat(seat: &str) -> bool {
     let mut parts = seat.split('_');
     seat == "team_tier_1"
@@ -204,7 +196,6 @@ pub fn premium_seat(seat: &str) -> bool {
             }))
 }
 
-/// A Team Premium seat on the verified profile of a raw record or a summary.
 fn team_premium(vm: &Value) -> bool {
     let claude = &vm["claude"];
     let verified = vm
@@ -300,8 +291,7 @@ pub fn gemini_key(env: &Value) -> &'static str {
     }
 }
 
-/// A false marker identifies a cached default. Older unmarked explicit numbers are
-/// conservatively pinned, even when equal to today's default.
+/// False marker means cached default; older unmarked explicit numbers stay pinned.
 fn pinned<'a>(
     vm: &'a Value,
     field: &str,
@@ -337,8 +327,7 @@ pub struct Capacity<'a> {
     pub subagents: Option<&'a Value>,
 }
 
-/// Older scheduler inputs used the OpenAI spelling for Claude session seats.
-/// An explicit return to inheritance on the canonical field supersedes that alias.
+/// Explicit return to inheritance on the canonical field supersedes the legacy OpenAI alias.
 pub fn claude_sessions(vm: &Value) -> Option<&Value> {
     let canonical = pinned(
         vm,
@@ -404,7 +393,6 @@ impl<'a> Capacity<'a> {
         }
     }
 
-    /// Requests that returning sessions may run above the node's own limit.
     pub fn sticky_overflow(&self) -> u32 {
         overflow(&self.defaults)
     }
@@ -479,7 +467,6 @@ mod tests {
             (seat("team_tier_1"), 2, 3),
             (seat("team_premium"), 2, 3),
             (seat("team_annual_premium"), 2, 3),
-            // Not named by the rule: one extra seat.
             (seat("team_standard"), 2, 1),
             (json!({"claude":{"subscription_type":"enterprise"}}), 2, 1),
             (json!({"claude":{"subscription_type":"new_plan"}}), 2, 1),
@@ -517,14 +504,12 @@ mod tests {
             assert_eq!(row["max_concurrency"], limit, "{id}");
             assert_eq!(overflow(&row), extra, "{id}");
         }
-        // An account's own limit keeps its plan's extra seats.
         let own =
             json!({"plan_type":"promax","policy":{"maxConcurrency":2,"concurrencyOverride":true}});
         let c = Capacity::resolve(&Value::Null, &own, None, true);
         assert_eq!((c.max_concurrency(), c.sticky_overflow()), (&json!(2), 5));
     }
 
-    /// The table as saved before `sticky_overflow` and the Premium rows existed.
     fn older_table() -> Value {
         let mut table = STANDARD.clone();
         let rows = table.as_object_mut().unwrap();
@@ -556,7 +541,6 @@ mod tests {
         for (key, row) in STANDARD.as_object().unwrap() {
             assert_eq!(new[key]["sticky_overflow"], row["sticky_overflow"], "{key}");
         }
-        // A split row starts from the numbers its accounts already had.
         assert_eq!(new["anthropic_team_premium"]["session_slots"], 5);
         assert_eq!(new["openai_business_premium"]["max_concurrency"], 9);
         assert_eq!(new["openai_business_premium"]["ws_warm_target"], 0);
@@ -565,12 +549,10 @@ mod tests {
         crate::routing::normalize::normalize_routing(&mut again).unwrap();
         assert_eq!(again, doc);
 
-        // Readers of the raw file see the same rows.
         let raw = json!({"capacity_defaults":old});
         for key in STANDARD.as_object().unwrap().keys() {
             assert_eq!(*row(&raw, key), new[key], "{key}");
         }
-        // 0 is a choice, not a missing field.
         let mut table = new;
         table["anthropic_pro"]["sticky_overflow"] = json!(0);
         validate(&table).unwrap();

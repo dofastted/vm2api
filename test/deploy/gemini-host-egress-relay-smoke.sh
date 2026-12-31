@@ -1,11 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# End-to-end Linux netfilter smoke test for #1622:
-# Proves that Gemini's isolated netns + host-side single-target relay traverses
-# a host transparent proxy (PREROUTING REDIRECT + OUTPUT REDIRECT) AND survives
-# a strict iptables INPUT DROP policy, while keeping host_input DROP for all
-# other host ports and cleaning up every namespace/nft/iptables resource.
 [[ $# == 1 || $# == 2 ]]
 slot=${2:-0}
 [[ $slot =~ ^(0|[1-9][0-9]{0,2})$ ]]

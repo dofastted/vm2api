@@ -1,13 +1,3 @@
-//! `RiskWriter`: every risk-table write goes through one of 16 serial lanes, chosen by the
-//! subject (device id, fingerprint, session id), so writes to one subject are applied — in
-//! PostgreSQL and then in the [`RiskIndex`] — strictly one after another and in submission
-//! order (architecture.md §4.4). The SQL itself is vm2-store's: one statement, or one
-//! transaction holding the per-subject advisory lock, so two processes (blue/green overlap) can
-//! not lose an update either.
-//!
-//! After each commit the lane re-reads the touched rows and patches the index, then publishes
-//! the table's cache prefix so a peer process reloads it.
-
 use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
@@ -31,27 +21,22 @@ use tokio::sync::{mpsc, oneshot};
 use crate::index::{DeviceRow, GUARD_SELECT, RiskIndex};
 
 pub const LANES: usize = 16;
-/// Cache prefix the writer publishes after a cooldown write (Node never cached cooldowns, so no
-/// Node process listens for it; a Rust peer reloads the table).
 pub const RISK_COOLDOWNS_PREFIX: &str = STORE_RISK_COOLDOWNS_PREFIX;
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 type Job = Box<dyn FnOnce(Arc<Ctx>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
-/// What every lane job sees.
 pub struct Ctx {
     pub store: Vm2RiskStore,
     pub index: Arc<RiskIndex>,
 }
 
-/// Cheap to clone; dropping the last clone stops the lanes after their queued jobs.
 #[derive(Clone)]
 pub struct RiskWriter {
     lanes: Arc<Vec<mpsc::UnboundedSender<Job>>>,
     ctx: Arc<Ctx>,
 }
 
-/// Lane of a subject (stable for the process).
 pub fn lane_of(subject: &str) -> usize {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     subject.hash(&mut h);
@@ -67,7 +52,6 @@ fn trim(s: &str) -> &str {
 }
 
 impl RiskWriter {
-    /// Spawn the lanes on the current tokio runtime.
     pub fn start(store: Vm2RiskStore, index: Arc<RiskIndex>) -> RiskWriter {
         let ctx = Arc::new(Ctx { store, index });
         let mut lanes = Vec::with_capacity(LANES);
@@ -95,7 +79,6 @@ impl RiskWriter {
         &self.ctx.store
     }
 
-    /// Queue `f` on the subject's lane; resolves with its result.
     pub async fn run<T, F, Fut>(&self, subject: &str, f: F) -> Result<T>
     where
         T: Send + 'static,
@@ -114,7 +97,6 @@ impl RiskWriter {
         rx.await.map_err(|_| closed())?
     }
 
-    /// Queue without waiting (best-effort counters, like Node's ignored `hit()` errors).
     pub fn spawn<F, Fut>(&self, subject: &str, f: F)
     where
         F: FnOnce(Arc<Ctx>) -> Fut + Send + 'static,
@@ -130,7 +112,6 @@ impl RiskWriter {
         let _ = self.lanes[lane_of(subject)].send(job);
     }
 
-    /// Wait until every job queued so far on every lane has finished.
     pub async fn flush(&self) {
         let mut waits = Vec::with_capacity(LANES);
         for lane in self.lanes.iter() {
@@ -149,15 +130,6 @@ impl RiskWriter {
         }
     }
 
-    // ------------------------------------------------------------------ policy_device_cooldowns
-
-    /// `PolicyDeviceCooldownsRepo.recordViolation(...)`.
-    ///
-    /// The transaction's answer is what Node's synchronous call returned; once it committed, the
-    /// strike is real. A failure of the follow-up index sync (the re-read on another connection)
-    /// therefore neither turns the answer into an error (the gate would report `reject` for a
-    /// device whose cooldown is already running) nor leaves the index without it: the committed
-    /// row the transaction returned is applied instead (SLOTRISK R5).
     pub async fn cooldown_record_violation(
         &self,
         input: CooldownViolation,
@@ -178,8 +150,6 @@ impl RiskWriter {
         .await
     }
 
-    /// `PolicyDeviceCooldownsRepo.startUpstreamCooldown({ deviceId, fingerprint })` (a committed
-    /// cooldown takes effect in memory even when the index sync fails, as above).
     pub async fn cooldown_start_upstream(
         &self,
         device_id: &str,
@@ -201,7 +171,6 @@ impl RiskWriter {
         .await
     }
 
-    /// `PolicyDeviceCooldownsRepo.hit(deviceId)` (queued, not awaited).
     pub fn cooldown_hit(&self, device_id: &str) {
         let id = trim(device_id).to_string();
         if id.is_empty() {
@@ -235,10 +204,6 @@ impl RiskWriter {
         Ok(n)
     }
 
-    // ------------------------------------------------------------------ refusal_device_blocks
-
-    /// `RefusalDeviceBlocksRepo.block(...)`: timed ban on a raw device id. A committed ban takes
-    /// effect in memory even when the index re-read fails (the row the transaction returned).
     pub async fn device_block(&self, input: TimedBlockInput) -> Result<Option<DeviceBanRecord>> {
         let id = trim(&input.device_id).to_string();
         self.run(&format!("device:{id}"), move |c| async move {
@@ -257,7 +222,6 @@ impl RiskWriter {
         .await
     }
 
-    /// `RefusalDeviceBlocksRepo.hit(deviceId)` (queued, not awaited).
     pub fn device_hit(&self, device_id: &str) {
         let id = trim(device_id).to_string();
         if id.is_empty() {
@@ -287,10 +251,6 @@ impl RiskWriter {
         Ok(n)
     }
 
-    // ------------------------------------------------------------------ refusal_guards
-
-    /// `RefusalGuardsRepo.remember(...)`. A committed fingerprint takes effect in memory even when
-    /// the index re-read fails (the `RETURNING` row; its signature from the input).
     pub async fn guard_remember(&self, input: RememberInput) -> Result<Option<GuardRecord>> {
         let fp = trim(&input.fingerprint).to_string();
         self.run(&format!("guard:{fp}"), move |c| async move {
@@ -308,7 +268,6 @@ impl RiskWriter {
         .await
     }
 
-    /// `RefusalGuardsRepo.hit(fp)` (queued, not awaited).
     pub fn guard_hit(&self, fingerprint: &str) {
         let fp = trim(fingerprint).to_string();
         if fp.is_empty() {
@@ -323,7 +282,6 @@ impl RiskWriter {
         });
     }
 
-    /// `RefusalGuardsRepo.remove(fp)`.
     pub async fn guard_remove(&self, fingerprint: &str) -> Result<bool> {
         let fp = trim(fingerprint).to_string();
         self.run(&format!("guard:{fp}"), move |c| async move {
@@ -341,8 +299,6 @@ impl RiskWriter {
         self.ctx.index.clear_guards();
         Ok(n)
     }
-
-    // ------------------------------------------------------------------ refusal_session_blocks
 
     pub async fn session_block(
         &self,
@@ -386,8 +342,6 @@ impl RiskWriter {
         Ok(n)
     }
 
-    /// Subscribe the index to invalidations from peer processes (NOTIFY): a risk prefix from a
-    /// peer reloads that table. Local invalidations are ignored (the lane already patched it).
     pub fn listen_for_peers(&self) {
         use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
         use std::time::Duration;
@@ -532,9 +486,6 @@ fn publish(c: &Ctx, prefix: &str) {
     c.store.notify_risk_prefixes(&[prefix]);
 }
 
-/// A cooldown write committed but [`sync_cooldown`] failed: apply the row the transaction
-/// returned (`record` = the committed row, active or raw) so the cooldown blocks the device's
-/// next request, and still tell peers (they reload from PG).
 fn committed_cooldown(c: &Ctx, id: &str, record: Option<CooldownRecord>, err: &StoreError) {
     if let Some(rec) = record {
         c.index.apply_cooldown(id, Some(rec));

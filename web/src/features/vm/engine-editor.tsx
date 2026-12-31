@@ -359,7 +359,6 @@ function SlotKernelSwitch({
       showSwitchError(error)
       setPending(null)
     },
-    // A failed restart can still persist the new policy. Refresh both outcomes.
     onSettled: (_data, error) => {
       if (!remote || error) return refreshVmState()
     },
@@ -447,7 +446,6 @@ function SlotKernelSwitch({
           variant='outline'
           disabled={jobQuery.isFetching}
           onClick={async () => {
-            // Explicitly acknowledge an interrupted observation before checking again.
             // Only GET is retried here; never repeat the POST automatically.
             qc.setQueryData(vmKernelSwitchQueryOptions(id).queryKey, null)
             const result = await jobQuery.refetch()

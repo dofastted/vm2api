@@ -1,21 +1,3 @@
-/**
- * #4669 gate v3 addendum — 17 cases, independent of the immutable v2 file.
- * Place at web/src/features/logs/item62-4669-gate-v3-addendum.test.tsx
- * From web/ run ./node_modules/.bin/vitest run src/features/logs/item62-4669-gate-v3-addendum.test.tsx
- *
- * Public hook contract in addition to v2:
- * - Option allowTrim?: boolean (default true) applies to single-page live writes.
- * - The table and this host can share the result action
- *   retryLogs({ refetch, fetchNextPage }): void. Without it the host reproduces
- *   the Round-4 table's hasNextPage fallback, including its wrong-page retry.
- * - Badge resume uses the existing setPaused(false). Count buttons use flush().
- * - No headerTimeoutMs option needed. The existing 40s no-byte watchdog must
- *   cover pending response headers too. All timings use virtual milliseconds.
- *
- * Real React parent/child, QueryClient, useInfiniteQuery and global fetch mock.
- * Like v2 this models user actions at the hook boundary. It does not mount the
- * production table. Only cache rows and HTTP requests/abort signals are asserted.
- */
 import { act, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
@@ -126,7 +108,6 @@ function row(name: string, time = 1): UsageLogRow {
 }
 
 function page(logs: UsageLogRow[], hasMore = false): Page {
-  // An empty post-filter page can still have a scan cursor.
   const last = logs[logs.length - 1] ?? history
   return {
     logs,
@@ -172,8 +153,6 @@ type Reply = (signal?: AbortSignal) => Promise<Response>
 const json = (data: Page) => Response.json({ ok: true, data })
 const failed = () => Response.json({ ok: false }, { status: 500 })
 
-// Late delivery is deliberate. Resolving or rejecting this Promise after abort
-// models work already queued in the transport when the generation changed.
 function deferredResponse() {
   let resolve!: (value: Response) => void
   let reject!: (error: Error) => void
@@ -263,7 +242,6 @@ class Backend {
   }
 }
 
-// Vitest runs in Node. This null-rendering root needs an event target but no DOM renderer mocks.
 const serverEnvironment = environmentManager.isServer()
 const wasOnline = onlineManager.isOnline()
 let dispose: (() => void) | undefined
@@ -309,7 +287,6 @@ async function tick(ms = 0, action?: () => void) {
     action?.()
     await vi.advanceTimersByTimeAsync(ms)
   })
-  // Let React effects and TanStack's scheduled observer notifications both commit.
   await act(async () => {
     await vi.advanceTimersByTimeAsync(1)
   })
@@ -341,8 +318,6 @@ async function mount(options: Options = {}) {
   let refresh!: () => void
   let retry!: () => void
 
-  // As in index.tsx the parent owns SSE. The child owns the query and receives
-  // the current render's polling guard, even when no query data has changed.
   function Table({
     active,
     ready,
@@ -390,8 +365,6 @@ async function mount(options: Options = {}) {
           live.retryLogs({ refetch: refresh, fetchNextPage: next })
           return
         }
-        // Mirror the existing populated table's Retry button. Choosing by
-        // live.paginationError here would silently fix the defect in the test.
         if (query.hasNextPage) next()
         else refresh()
       }
@@ -466,8 +439,6 @@ async function mount(options: Options = {}) {
       tick(50, () => {
         if (live.status === 'paused') live.setPaused(false)
       }),
-    // A subsequent user action is gated on the count disappearing. Its GET
-    // gives us an observable check without asserting the hook's internal state.
     refreshAfterDismissal: () =>
       tick(10, () => {
         if (live.pendingCount === 0) refresh()
@@ -516,8 +487,6 @@ describe('#4669 v3 addendum', () => {
         await tick(50, () => onlineManager.setOnline(true))
       }
       if (phase !== 'idle') {
-        // Cancelling the old forward request also returns TanStack to idle.
-        // An outstanding, uncancelled forward request must finish first.
         const forward = h.api.nextCalls[0]
         if (forward && !forward.signal?.aborted) {
           expect
@@ -557,9 +526,6 @@ describe('#4669 v3 addendum', () => {
       h.api.slowFirstMs = 6500
       await h.send(': connected\n\n' + log(1, row('buffered', 3)), 5)
       const start = Date.now()
-      // Keep all first-page requests slow, including any accidental poll. A
-      // healthy stream pings every 15s and 6.5s is below the 30s snapshot timeout.
-      // Bound: one initial subscription and zero resubscriptions in 90s.
       for (let second = 1; second <= 90; second++) {
         const until = start + second * 1000
         await tick(until - Date.now() - 1, () => {
@@ -703,8 +669,6 @@ describe('#4669 v3 addendum', () => {
     await h.disconnect()
     expect(h.api.cursors).toEqual([null, 'ul-a:1'])
     const hung = h.api.streams[1]
-    // 40s from fetch start, then up to 2.4s jittered backoff + scheduling slack.
-    // No response headers or bytes are delivered until the following attempt.
     await tick(45_000)
     expect.soft(hung.signal?.aborted).toBe(true)
     expect(h.api.cursors).toEqual([null, 'ul-a:1', 'ul-a:1'])
@@ -717,7 +681,6 @@ describe('#4669 v3 addendum', () => {
     'P2-5: single-page allowTrim=%s with 501 distinct settled rows',
     async (allowTrim) => {
       const h = await mount({ allowTrim, burstThreshold: 300 })
-      // Two batches below the 300-key buffer limit isolate the 500-row cache cap.
       const incoming = Array.from({ length: 500 }, (_, i) =>
         row(`new-${i + 1}`, i + 1)
       )

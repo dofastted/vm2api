@@ -1,14 +1,3 @@
-//! The Gemini / Antigravity model policy document (protocol/gemini-model-policy.mjs).
-//!
-//! Ports `seedGeminiPolicy` (:559, the embedded `gemini_seed.json` dumped from Node), `entry`
-//! (:494), `policyModelProviderOf` (:442), `defaultCapabilitiesForPolicyModel` (:452),
-//! `cleanAliases` (:427), `stripStaleNestedCaps` (:748), `normalizeEffortOverrides` (:754),
-//! `normalizeStoredModels` (:768), `migratePreferredDefaults` (:871), `loadGeminiModelPolicy`
-//! (:896), `saveGeminiModelPolicy` (:1002), `resetGeminiModelPolicy` (:1129),
-//! `listGeminiPolicyModels` (:1136), `getGeminiPolicyCatalogIds` (:1154),
-//! `isDefaultSupportedGeminiModel` (:369), `isSyncableGeminiCatalogId` (:382),
-//! `syncGeminiIdsIntoPolicy` (:1467). The id helpers are vm2-gemini's ports.
-
 use crate::gemini_policy::catalog::{collapse_antigravity_models, is_gemini_catalog_model_enabled};
 use crate::gemini_policy::jsre::LazyJsRegex;
 use crate::gemini_policy::model_ids::{
@@ -30,8 +19,7 @@ pub const SEED_VERSION: i64 = 7;
 const DEFAULT_EFFORT: &str = "medium";
 const EFFORT_VALUES: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-/// Seed v6 models that were retired/broken (404/502) in seed v7, paired with their v6 display names
-/// so the v6→v7 migration only removes untouched default rows and preserves any admin edits.
+/// Retired v6 models with default display names so v6->v7 migration preserves admin edits.
 const V6_DEPRECATED_ROWS: [(&str, &str); 9] = [
     ("gemini-4-argon", "Gemini 4 Argon"),
     ("gemini-3.8-flash", "Gemini 3.8 Flash"),
@@ -44,7 +32,6 @@ const V6_DEPRECATED_ROWS: [(&str, &str); 9] = [
     ("ag-gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"),
 ];
 
-/// Models that were enabled by default in seed v6 and remain enabled in seed v7.
 const V6_RETAINED_ENABLED_IDS: [&str; 5] = [
     "gemini-4-neon",
     "gemini-helium",
@@ -53,7 +40,6 @@ const V6_RETAINED_ENABLED_IDS: [&str; 5] = [
     "gemini-3.1-flash-image",
 ];
 
-/// Models that were disabled by default in seed v6.
 const V6_DEFAULT_DISABLED_IDS: [&str; 4] = [
     "gemini-nano-banana-3",
     "gemini-2.5-pro",
@@ -61,7 +47,6 @@ const V6_DEFAULT_DISABLED_IDS: [&str; 4] = [
     "gemini-2.5-flash-lite",
 ];
 
-/// Newly added active models in seed v7 (did not exist in seed v6).
 const V7_NEW_SEED_IDS: [&str; 7] = [
     "gemini-pro-orchestrator",
     "gemini-pro-orchestrator-neon",
@@ -106,7 +91,6 @@ static TIER_DN_RE: LazyJsRegex = js_re!(r"\s*\((?:Minimal|Low|Medium|High|XHigh|
 
 const SEED: &str = include_str!("gemini_seed.json");
 
-/// `seedGeminiPolicy()` stamped `now_iso`.
 pub fn seed(now_iso: &str) -> Value {
     let mut doc: Value = serde_json::from_str(SEED).expect("gemini seed json");
     doc["updated_at"] = json!(now_iso);
@@ -124,12 +108,10 @@ fn str_list(v: Option<&Value>) -> Vec<String> {
     }
 }
 
-/// `sortEfforts(list || [])` → JSON array.
 fn sorted(list: &[String]) -> Vec<&'static str> {
     sort_efforts(list)
 }
 
-/// `normalizeGeminiDefaultEffort(value, fallback)`.
 fn normalize_default_effort(value: Option<&Value>, fallback: &str) -> String {
     match value {
         None | Some(Value::Null) => fallback.to_owned(),
@@ -145,7 +127,6 @@ fn normalize_default_effort(value: Option<&Value>, fallback: &str) -> String {
     }
 }
 
-/// `policyModelProviderOf(id)`.
 pub fn provider_of(id: &str) -> &'static str {
     let lower = vm2_core::jscompat_local::string::js_trim(id).to_lowercase();
     let core = lower.strip_prefix("ag-").unwrap_or(&lower);
@@ -172,7 +153,6 @@ fn cap_gemini() -> Value {
     })
 }
 
-/// `defaultCapabilitiesForPolicyModel(id)`.
 fn default_caps(id: &str) -> Value {
     match provider_of(id) {
         "anthropic" => {
@@ -210,7 +190,6 @@ fn default_caps(id: &str) -> Value {
     }
 }
 
-/// `cleanAliases(list)`.
 fn clean_aliases(v: Option<&Value>) -> Value {
     let Some(Value::Array(a)) = v else {
         return json!([]);
@@ -235,7 +214,6 @@ fn clean_aliases(v: Option<&Value>) -> Value {
     Value::Array(out)
 }
 
-/// `stripStaleNestedCaps(rawCaps)`.
 fn strip_stale(v: Option<&Value>) -> Map<String, Value> {
     let mut m = obj(v);
     m.shift_remove("thinking");
@@ -243,7 +221,6 @@ fn strip_stale(v: Option<&Value>) -> Map<String, Value> {
     m
 }
 
-/// `normalizeEffortOverrides(baseRow, tieredRows)`.
 fn normalize_effort_overrides(base_row: Option<&Value>, tiered: &[(String, Value)]) -> Value {
     let mut out = Map::new();
     for (raw, row) in entries(&obj(base_row.and_then(|b| b.get("effort_overrides")))) {
@@ -264,7 +241,6 @@ fn normalize_effort_overrides(base_row: Option<&Value>, tiered: &[(String, Value
     Value::Object(out)
 }
 
-/// `formatAnthropicParityCapabilities(baseCaps, { supportedEfforts, defaultEffort, thinkingTypes })`.
 fn parity(base: &Value, efforts: &[&str], thinking_types: &Value) -> Value {
     let list: Vec<Value> = efforts.iter().map(|e| json!(e)).collect();
     vm2_sched_helpers::dataplane::catalog::format_parity_capabilities(
@@ -274,7 +250,6 @@ fn parity(base: &Value, efforts: &[&str], thinking_types: &Value) -> Value {
     )
 }
 
-/// `entry(id, extra)`.
 pub fn entry(id: &str, extra: &Value) -> Value {
     let raw_caps = extra.get("capabilities").filter(|v| is_obj(v));
     let raw_params = extra.get("params").filter(|v| is_obj(v));
@@ -404,12 +379,10 @@ pub fn entry(id: &str, extra: &Value) -> Value {
     Value::Object(out)
 }
 
-/// `isAntigravityPolicyModelId(id)`.
 pub fn is_policy_model_id(id: &str) -> bool {
     crate::gemini_policy::catalog::is_antigravity_policy_model_id(id)
 }
 
-/// `isDefaultSupportedGeminiModel(modelId)`.
 pub fn is_default_supported(model_id: &str) -> bool {
     let bare = bare_model_id(model_id).to_lowercase();
     if bare.is_empty() || is_blocked_upstream_id(&bare) {
@@ -428,7 +401,6 @@ pub fn is_default_supported(model_id: &str) -> bool {
         || AG_CLAUDE_RE.test(&bare)
 }
 
-/// `isSyncableGeminiCatalogId(id)`.
 pub fn is_syncable(id: &str) -> bool {
     let raw = vm2_core::jscompat_local::string::js_trim(id);
     if raw.contains('/') && !MODELS_PREFIX_RE.test(raw) {
@@ -444,7 +416,6 @@ pub fn is_syncable(id: &str) -> bool {
     is_antigravity_third_party_id(raw)
 }
 
-/// `abstractGeminiModelId(bare, 'google' | 'anthropic')` for a policy key: `(isTiered, effort)`.
 fn tier_of(bare: &str) -> Option<(bool, &'static str)> {
     if is_google_gemini_base(bare) {
         let a = abstract_google_model_id(bare);
@@ -464,7 +435,6 @@ struct Group {
     efforts: Vec<String>,
 }
 
-/// Group raw policy rows by canonical base id (shared by normalize / save).
 fn group_rows(raw: &Map<String, Value>, id_of: &dyn Fn(&str) -> String) -> Vec<Group> {
     let mut groups: Vec<(String, Group)> = Vec::new();
     for (raw_id, row) in entries(raw) {
@@ -529,7 +499,6 @@ fn spread(parts: &[Option<&Value>]) -> Map<String, Value> {
     m
 }
 
-/// `normalizeStoredModels(rawModels, { mergeSeed, preserveSavedDefaults })`.
 pub fn normalize_stored_models(
     raw: Option<&Value>,
     merge_seed: bool,
@@ -667,7 +636,6 @@ pub fn normalize_stored_models(
     out
 }
 
-/// `migratePreferredDefaults(models)`.
 fn migrate_preferred_defaults(models: &mut Map<String, Value>) {
     let ids: Vec<String> = models.keys().cloned().collect();
     for id in ids {
@@ -700,8 +668,6 @@ fn migrate_preferred_defaults(models: &mut Map<String, Value>) {
     }
 }
 
-/// Returns true when a v6 deprecated model row still matches the unmodified v6 seed defaults
-/// and can be safely removed during the v6→v7 seed migration.
 fn is_untouched_v6_deprecated_row(row: &Value, default_display_name: &str) -> bool {
     if row.get("enabled") == Some(&json!(false)) || row.get("enabled_pinned") == Some(&json!(true))
     {
@@ -732,14 +698,11 @@ fn is_untouched_v6_deprecated_row(row: &Value, default_display_name: &str) -> bo
     true
 }
 
-/// Migrate a `seed_version < 7` policy map to seed v7 without overwriting any explicit admin
-/// toggle or customization.
 fn migrate_v6_to_v7(
     normalized: &mut Map<String, Value>,
     seed_models: &Map<String, Value>,
     panel: bool,
 ) {
-    // 1. Pin any switch that already diverged from v6 defaults so future migrations preserve it.
     for id in V6_RETAINED_ENABLED_IDS
         .iter()
         .copied()
@@ -759,7 +722,6 @@ fn migrate_v6_to_v7(
         }
     }
 
-    // 2. Drop untouched v6 deprecated rows (404/502); keep rows an admin explicitly disabled or edited.
     for (id, default_dn) in V6_DEPRECATED_ROWS {
         if let Some(row) = normalized.get(id) {
             if is_untouched_v6_deprecated_row(row, default_dn) {
@@ -768,8 +730,7 @@ fn migrate_v6_to_v7(
         }
     }
 
-    // 3. Promote untouched `gemini-nano-banana-3` from v6 default-off to v7 default-on, while
-    //    honoring explicit `enabled_pinned: true` and panel deletions.
+    // Promote untouched `gemini-nano-banana-3` to v7 default-on while honoring `enabled_pinned`.
     if let Some(seed_row) = seed_models.get("gemini-nano-banana-3") {
         if let Some(existing) = normalized.get_mut("gemini-nano-banana-3") {
             if existing.get("enabled") == Some(&json!(false))
@@ -792,7 +753,6 @@ fn migrate_v6_to_v7(
         }
     }
 
-    // 4. Add brand-new v7 active models if not yet present in the stored policy.
     for id in V7_NEW_SEED_IDS {
         if let Some(seed_row) = seed_models.get(id) {
             if !normalized.contains_key(id) {
@@ -802,7 +762,6 @@ fn migrate_v6_to_v7(
     }
 }
 
-/// `{ ...a, ...b, ...rest }` builder for the policy documents.
 fn doc(parts: &[&Value], tail: &[(&str, Value)]) -> Value {
     let mut m = Map::new();
     for p in parts {
@@ -816,7 +775,6 @@ fn doc(parts: &[&Value], tail: &[(&str, Value)]) -> Value {
     Value::Object(m)
 }
 
-/// `loadGeminiModelPolicy({ force: true })` → `(policy, write?)`.
 pub fn load(stored: Option<&Value>, now_iso: &str) -> (Value, Option<Value>) {
     let Some(stored) = stored.filter(|s| is_obj(s) && s.get("models").is_some_and(is_obj)) else {
         let p = seed(now_iso);
@@ -979,7 +937,6 @@ pub fn load(stored: Option<&Value>, now_iso: &str) -> (Value, Option<Value>) {
     (p, None)
 }
 
-/// `saveGeminiModelPolicy(next)` over the current policy `cur`.
 pub fn save(cur: &Value, next: &Value, now_iso: &str) -> Value {
     let seed_doc = seed(now_iso);
     let seed_models = obj(seed_doc.get("models"));
@@ -1173,7 +1130,6 @@ pub fn save(cur: &Value, next: &Value, now_iso: &str) -> Value {
     )
 }
 
-/// `listGeminiPolicyModels()`.
 pub fn list_models(policy: &Value) -> Value {
     let snap = ModelPolicy::from_json(policy);
     let mut rows: Vec<Value> = entries(&obj(policy.get("models")))
@@ -1214,7 +1170,6 @@ pub fn list_models(policy: &Value) -> Value {
     Value::Array(rows)
 }
 
-/// `getGeminiPolicyCatalogIds({ enabledOnly })`.
 pub fn catalog_ids(policy: &Value, enabled_only: bool) -> Vec<String> {
     let snap = ModelPolicy::from_json(policy);
     entries(&obj(policy.get("models")))
@@ -1228,11 +1183,8 @@ pub fn catalog_ids(policy: &Value, enabled_only: bool) -> Vec<String> {
         .collect()
 }
 
-/// One discovered model for [`sync_ids`] (a string id or the object form).
 pub type SyncItem = Value;
 
-/// `syncGeminiIdsIntoPolicy(items, { displayNameOf, contextOf, source })` →
-/// `(next policy or None when nothing incoming, { ok, synced, added, ids })`.
 pub fn sync_ids(
     cur: &Value,
     items: &[SyncItem],
@@ -1559,16 +1511,12 @@ pub fn sync_ids(
     )
 }
 
-/// The policy laid over what the accounts were probed to offer.
 pub struct ProbedCatalog {
-    /// The policy plus an enabled row for every probed model it has no row for. Never persisted.
     pub policy: Value,
-    /// Policy ids each account offers, switched off ones included, in input order.
     pub accounts: Vec<Vec<String>>,
 }
 
 impl ProbedCatalog {
-    /// [`list_models`] limited to what at least one account offers.
     pub fn list_models(&self) -> Value {
         let mut rows = list_models(&self.policy);
         if let Some(rows) = rows.as_array_mut() {
@@ -1578,9 +1526,6 @@ impl ProbedCatalog {
     }
 }
 
-/// Lay the raw probed models of each account over `policy`: tiers collapse to one id, an existing
-/// row wins as it is, and a model without a row is treated as switched on. `None` when no account
-/// has a usable model, so the caller can fall back to the policy alone.
 pub fn probed_catalog(policy: &Value, accounts: &[Vec<String>]) -> Option<ProbedCatalog> {
     let snap = ModelPolicy::from_json(policy);
     let row_of = |public_id: &str| snap.find_row(public_id).map(|r| r.id.clone());
@@ -1743,22 +1688,14 @@ mod tests {
             "platform": "google",
             "allow_third_party_models": true,
             "models": {
-                // Admin manually disabled a v6 default-enabled active model.
                 "gemini-4-neon": { "id": "gemini-4-neon", "display_name": "Gemini 4 Neon", "enabled": false },
-                // Untouched v6 active model stays enabled.
                 "gemini-4-carbon": { "id": "gemini-4-carbon", "display_name": "Gemini 4 Carbon", "enabled": true },
-                // Untouched v6 deprecated model should be removed on v6->v7 upgrade.
                 "gemini-4-argon": { "id": "gemini-4-argon", "display_name": "Gemini 4 Argon", "enabled": true },
                 "anti-claude-opus-4-6": { "id": "anti-claude-opus-4-6", "display_name": "Claude Opus 4.6", "enabled": true },
-                // Admin manually disabled a v6 deprecated model -> must stay disabled & pinned.
                 "gemini-3.8-flash": { "id": "gemini-3.8-flash", "display_name": "Gemini 3.8 Flash", "enabled": false },
-                // Admin customized a v6 deprecated model's display name -> must be preserved.
                 "gemini-3.1-pro": { "id": "gemini-3.1-pro", "display_name": "My Custom Pro", "enabled": true },
-                // Untouched v6 default-off nano-banana-3 -> promoted to enabled in v7.
                 "gemini-nano-banana-3": { "id": "gemini-nano-banana-3", "display_name": "Nano Banana 3", "enabled": false, "aliases": ["nano-banana-3"] },
-                // Admin manually enabled gemini-2.5-flash -> must stay enabled & pinned.
                 "gemini-2.5-flash": { "id": "gemini-2.5-flash", "display_name": "Gemini 2.5 Flash", "enabled": true },
-                // Untouched v6 default-off gemini-2.5-pro -> stays disabled.
                 "gemini-2.5-pro": { "id": "gemini-2.5-pro", "display_name": "Gemini 2.5 Pro", "enabled": false }
             }
         });
@@ -1767,34 +1704,27 @@ mod tests {
         assert_eq!(migrated["seed_version"], json!(SEED_VERSION));
         let models = &migrated["models"];
 
-        // Admin manual disable on active model preserved & pinned.
         assert_eq!(models["gemini-4-neon"]["enabled"], json!(false));
         assert_eq!(models["gemini-4-neon"]["enabled_pinned"], json!(true));
 
-        // Untouched deprecated v6 models cleaned up.
         assert!(models.get("gemini-4-argon").is_none());
         assert!(models.get("anti-claude-opus-4-6").is_none());
 
-        // Admin manual disable on deprecated model preserved & pinned (so probes cannot re-enable).
         assert_eq!(models["gemini-3.8-flash"]["enabled"], json!(false));
         assert_eq!(models["gemini-3.8-flash"]["enabled_pinned"], json!(true));
 
-        // Admin-customized deprecated row preserved.
         assert_eq!(models["gemini-3.1-pro"]["enabled"], json!(true));
         assert_eq!(
             models["gemini-3.1-pro"]["display_name"],
             json!("My Custom Pro")
         );
 
-        // Untouched nano-banana-3 upgraded to enabled.
         assert_eq!(models["gemini-nano-banana-3"]["enabled"], json!(true));
 
-        // Admin manual enable on 2.5-flash preserved & pinned; untouched 2.5-pro stays off.
         assert_eq!(models["gemini-2.5-flash"]["enabled"], json!(true));
         assert_eq!(models["gemini-2.5-flash"]["enabled_pinned"], json!(true));
         assert_eq!(models["gemini-2.5-pro"]["enabled"], json!(false));
 
-        // Newly added v7 models backfilled.
         for id in V7_NEW_SEED_IDS {
             assert_eq!(models[id]["enabled"], json!(true), "missing v7 model {id}");
         }
@@ -1821,14 +1751,12 @@ mod tests {
             saved["models"]["gemini-2.5-flash"]["enabled_pinned"],
             json!(true)
         );
-        // Untouched models stay unpinned.
         assert!(
             saved["models"]["gemini-4-neon"]
                 .get("enabled_pinned")
                 .is_none()
         );
 
-        // Even if a future seed migration re-runs (simulated via seed_version=6), pinned toggles win.
         let mut downgraded = saved.clone();
         downgraded["seed_version"] = json!(6);
         let (reloaded, _) = load(Some(&downgraded), now);
@@ -1845,7 +1773,6 @@ mod tests {
             json!(true)
         );
 
-        // Probed accounts offering nano-banana-3 and 2.5-flash cannot override admin switches.
         let raw = |ids: &[&str]| ids.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         let probed = probed_catalog(
             &reloaded,
@@ -1909,7 +1836,6 @@ mod tests {
                 .collect()
         };
         let probed = probed_catalog(&policy, &accounts).unwrap();
-        // One id per model, new/probed ones included, unprobed and switched off ones gone.
         assert_eq!(
             ids(&probed.list_models()),
             [
@@ -1929,7 +1855,6 @@ mod tests {
             probed.accounts[1],
             ["anti-claude-opus-5-5", "gemini-3.1-pro", "gemini-2.5-flash"]
         );
-        // The admin's rows stay as they are; a probed model without a policy row gets an editable row.
         for id in ["gemini-4-neon", "gemini-3.8-flash", "gemini-2.5-flash"] {
             assert_eq!(probed.policy["models"][id], policy["models"][id], "{id}");
         }
@@ -1947,7 +1872,6 @@ mod tests {
                 .map(str::to_owned)
                 .into()
         );
-        // No probe data: nothing to lay over the policy.
         assert!(probed_catalog(&policy, &[]).is_none());
         assert!(probed_catalog(&policy, &[raw(&["tab_flash_lite_preview"])]).is_none());
     }
@@ -1957,7 +1881,6 @@ mod tests {
         use crate::gemini_policy::catalog::gemini_model_switch;
         let now = "2026-12-26T00:00:00Z";
         let id = "gemini-4-neon";
-        // What the panel sends back for an old deployment: its own switch plus the folded tier.
         let saved = |model: bool, high: bool| {
             let (mut policy, _) = load(None, now);
             let row = &mut policy["models"][id];
@@ -2001,7 +1924,6 @@ mod tests {
         }
         assert!(listed(&one_tier));
 
-        // Old rows that only exist per tier: the model is on while one of them is.
         for (low, high, on) in [(false, true, true), (false, false, false)] {
             let tiers = json!({
                 "gemini-4-neon-low": {"id": "gemini-4-neon-low", "enabled": low},
@@ -2079,7 +2001,6 @@ mod tests {
             json!(["gemini-4-helium"])
         );
 
-        // Existing synced gemini-helium with empty aliases gets gemini-4-helium backfilled.
         let synced_v5 = json!({
             "version": 1,
             "seed_version": 5,
@@ -2160,7 +2081,6 @@ mod tests {
         assert_eq!(resolved.resolved_effort, "high");
         assert_eq!(resolved.quota_group, "gemini");
 
-        // Minimal clamps to lowest available upstream tier on agy accounts lacking minimal.
         let resolved_min = resolve_upstream_model(
             "gemini-4-helium-minimal",
             &available,
@@ -2174,7 +2094,6 @@ mod tests {
         .expect("gemini-4-helium-minimal should clamp to gemini-helium-low");
         assert_eq!(resolved_min.upstream_model, "gemini-helium-low");
 
-        // Thinking profile supports level mode and falls back to seed's 5 efforts when no custom row exists.
         let empty_policy = ModelPolicy {
             allow_third_party_models: true,
             rows: Vec::new(),
@@ -2188,7 +2107,6 @@ mod tests {
         );
         assert_eq!(tp.default_effort, "medium");
 
-        // When an account also exposes `gemini-helium-minimal`, minimal resolves directly without clamping.
         let mut available_with_min = available.clone();
         available_with_min.push("gemini-helium-minimal".to_owned());
         let resolved_exact_min = resolve_upstream_model(

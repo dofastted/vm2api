@@ -34,7 +34,6 @@ const MobileNav = lazy(() =>
   }))
 )
 
-/** 手机上换成精简顶栏和底部导航；电脑上不下载这部分代码。 */
 function PanelLayout({
   actions,
   children,
@@ -88,11 +87,9 @@ function AuthenticatedPending() {
 export const Route = createFileRoute('/_authenticated')({
   beforeLoad: async ({ context, location, preload }) => {
     if (!hasSession()) {
-      // Bare console entry is the public welcome; deep links go to the sign-in page.
       if (location.pathname === '/') throw redirect({ to: '/welcome' })
       throw redirect({ to: '/login', search: { redirect: location.href } })
     }
-    // 静态图表分包不含敏感数据，可在 ACL 校验（me）期间并行预热，不绕过任何接口权限检查。
     if (location.pathname === '/statistics') {
       void import('@/features/statistics/statistics-area-chart-loader')
         .then((m) => m.warmStatisticsAreaChart())

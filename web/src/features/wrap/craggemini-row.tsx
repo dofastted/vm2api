@@ -131,7 +131,6 @@ export function CragGeminiKernelRow({
   const [copiedBootstrap, setCopiedBootstrap] = useState(false)
   const trackedJobId = useRef<string | null>(null)
   const announcedJobId = useRef<string | null>(null)
-  // An accepted update that waits for the host sync has no job of its own yet.
   const updateQueued = useRef(false)
 
   const submit = useMutation({
@@ -297,8 +296,6 @@ export function CragGeminiKernelRow({
   const maintenanceIdleWithoutData =
     canEdit && maintenance.isPending && maintenance.fetchStatus === 'idle'
   useEffect(() => {
-    // A cancelled first read (e.g. cancelQueries with revert) leaves the query
-    // pending but idle, and nothing would ever fetch it again.
     if (maintenanceIdleWithoutData) void refetchMaintenance()
   }, [maintenanceIdleWithoutData, refetchMaintenance])
 

@@ -42,7 +42,6 @@ export function useResetMutations(vm: Vm) {
   return { queryCredits, refreshAll }
 }
 
-/** 列表 / 卡片 / 统计弹窗：只显示总张数，点「限额重置」去详情页选卡。 */
 export function CompactResetActions({ vm }: { vm: Vm }) {
   return useVmPerms().credential ? <CompactResetButtons vm={vm} /> : null
 }

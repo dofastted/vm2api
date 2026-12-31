@@ -137,7 +137,6 @@ function sourceTag(source: string | undefined): string {
   return '周期统计'
 }
 
-/** 仅当上一周期完整覆盖、已用 >= 5%、无未计价请求且有真实花费时才推算满额容量。 */
 function previousEstimatedTotalUsd(
   prev: VmClosedWindow | null | undefined
 ): number | null {
@@ -402,7 +401,6 @@ function buildOneCycle(
       }
 }
 
-/** 构建单凭证 5H / 7D 周期统计对比视图模型（纯函数，便于单测）。 */
 export function buildCycleComparisonView(
   vm: Vm,
   billing: VmDetailPayload['billing'] | null | undefined,

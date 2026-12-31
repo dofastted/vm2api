@@ -84,7 +84,6 @@ describe('credEndpointOf', () => {
     ...over,
   })
 
-  // 刷新走 OAuth 接口，但推理都是 Authorization: Bearer 调 Console。
   it('files full OAuth and Setup Token slots under Console', () => {
     expect(credEndpointOf(claude({ credential_mode: 'oauth' }))).toBe('console')
     expect(

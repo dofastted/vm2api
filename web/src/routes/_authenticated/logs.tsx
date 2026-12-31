@@ -42,8 +42,6 @@ export const Route = createFileRoute('/_authenticated/logs')({
       return
     }
     if (preload) {
-      // 悬停预取在后台等 stats 解析完 muted_error_classes 后再链式预取首屏列表，
-      // 不 await 网络请求，避免预取进行中点击链接阻塞路由切换。
       void statsPromise
         .then((stats) => prefetchBatch(stats?.muted_error_classes))
         .catch(() => {})

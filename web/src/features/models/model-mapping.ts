@@ -1,11 +1,4 @@
-/**
- * Codex model mappings (routing `codex.model_mappings`). The panel always PUTs the whole table:
- * the server replaces it, so every row the operator keeps must be sent back.
- */
-
 export const AUTO_REVIEW_ALIAS = 'codex-auto-review'
-// Mirrors DEFAULT_CODEX_MODEL_MAPPINGS on the server. GET returns the merged default, so a row
-// equal to it is left out of the PUT and keeps following the product default.
 export const AUTO_REVIEW_DEFAULT = 'gpt-6-luna'
 
 export type MappingRow = { alias: string; target: string; fixed: boolean }
@@ -21,7 +14,6 @@ export const ALIAS_PROBLEM_TEXT: Record<AliasProblem, string> = {
   image_tool: '图像模型不能映射',
 }
 
-/** codex-auto-review first and fixed; the rest in stored order. */
 export function mappingRows(
   map: Record<string, string> | null | undefined
 ): MappingRow[] {
@@ -81,7 +73,6 @@ export function mappingProblem(target: string, enabled: string[]) {
   return enabled.includes(target) ? null : 'disabled'
 }
 
-/** Same rules the server applies (`validateCodexModelMappingsPatch`); the server stays authoritative. */
 export function aliasProblem(
   alias: string,
   rows: MappingRow[],

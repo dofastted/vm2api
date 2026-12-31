@@ -11,8 +11,6 @@ from verify import rows
 
 
 def server_stats(start, end):
-    # Commandstats include calls made inside Lua. Never add them to EVAL,
-    # or attribute a whole server's EVAL time to an individual request.
     def read(path):
         values = {}
         for line in path.read_text().splitlines():
@@ -58,8 +56,6 @@ def commands(path):
 
 
 def slot_audit(path, prefix, bindings=None):
-    # Concurrency tokens share a key and user lifetime. They are independent
-    # of the execution-board owner and the PG billing operation.
     keys = {prefix + b"conc:slot:" + role + b":lab1": role.decode()
             for role in (b"key", b"user")}
     counts = Counter()
@@ -95,8 +91,6 @@ def slot_audit(path, prefix, bindings=None):
                     leases[hashlib.sha256(token).hexdigest()].append(index)
         if cmd == b"ZADD":
             if len(args) == 3 and args[0].upper() == b"XX":
-                # Only a confirmed, previously live token can be refreshed.
-                # A plain ZADD of a previously issued token is still a failure.
                 _, score, token = args
                 stamp = int(score)
                 if token not in live or not 0 < stamp - live[token] < 300:

@@ -50,7 +50,6 @@ function render(caps: PanelCapabilities, node: ReactElement) {
   )
 }
 
-/** 新界面的三处：详细表（可选列全开）、简明列表、抽屉。 */
 function Table({ vms, scope = 'all' }: { vms: Vm[]; scope?: string }) {
   const columns = useTableColumns(scope)
   return (
@@ -103,7 +102,6 @@ describe('P2-2 revealNode=false never renders node names or ids', () => {
     const admin = render(ADMIN, layout())
     expect(hidden).not.toContain(NODE_NAME)
     expect(hidden).not.toContain(NODE_ID)
-    // 同一份数据在允许看节点时确实会显示，断言不是空过。
     expect(admin).toMatch(new RegExp(`${NODE_NAME}|${NODE_ID}`))
   })
 })
@@ -125,7 +123,6 @@ function geminiVm(planHidden: boolean): Vm {
     models: ['gemini-4-flash'],
     created_at: '2026-12-02T00:00:00Z',
     updated_at: '2026-12-02T00:00:00Z',
-    // 服务端隐藏了订阅类型，但账号快照里还残留原始档位：前端不能读它。
     account: {
       plan: PLAN,
       plan_id: 'g1-ultra-tier',
@@ -141,7 +138,6 @@ describe('P2-3 plan_hidden cannot be bypassed by raw plan fields', () => {
     expect(isPlanHidden(hidden)).toBe(true)
     expect(slotGeminiPlanLabel(hidden)).toBeNull()
     expect(tierVisual(hidden).label).not.toContain('Ultra')
-    // 只在 gemini 环境上标记，没被拷到槽位上也算隐藏。
     const envOnly = { ...hidden, plan_hidden: undefined }
     expect(isPlanHidden(envOnly)).toBe(true)
     expect(slotGeminiPlanLabel(envOnly)).toBeNull()

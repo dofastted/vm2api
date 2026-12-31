@@ -1,5 +1,3 @@
-# Native ARM64 control plane and local CRAG Docker guests.
-# docker compose -f docker-compose.yml -f docker-compose.arm64.yml up -d --build
 services:
   postgres:
     platform: linux/arm64
@@ -19,7 +17,6 @@ services:
     environment:
       HOST: ${VM2API_BIND_HOST:-127.0.0.1}
     volumes:
-      # Keep native runtime helpers out of the repository's amd64 bin/ assets.
       - ./.local/arm64/vms:/opt/vm2api/vms
       - ./.local/arm64/data:/opt/vm2api/data
       - ./.local/arm64/bin:/opt/vm2api/bin

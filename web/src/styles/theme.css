@@ -19,10 +19,6 @@
   --input: oklch(0.916 0.005 258);
   --ring: oklch(0.52 0.115 157);
 
-  /*
-   * 语义色板。每族 5 档：1 surface · 2 muted · 3 fg · 4 solid · 5 ink。
-   * 绿 a–e 是健康基准的 5 个青绿（默认 c），不是第二套状态轴。
-   */
   --ok-1: oklch(0.94 0.045 157);
   --ok-2: oklch(0.78 0.07 157);
   --ok-3: oklch(0.47 0.101 157);
@@ -58,18 +54,11 @@
   --red-4: oklch(0.58 0.22 27);
   --red-5: oklch(0.34 0.17 27);
 
-  /* 状态轴：色盲安全（绿偏青 / 警告琥珀 / 受限橙 / 坏态玫红 / 无态中性灰）。
-     色相不变，饱和整体提了 17–38%。之前「不够艳」不是 C 给小了——在原来的
-     亮度上 C 已经用到 sRGB 上限的 92–98%，没空间了。真正的杠杆是亮度：
-     每个色相移到自己的色度峰值区，C 的天花板才抬得起来。
-     四档两两感知距离 ΔE 全部 > 0.11（caution 88→95、warn 52→42 拉开了
-     原本只有 0.09 的黄橙撞车）。 */
   --status-ok: var(--ok-3);
   --status-caution: var(--caution-3);
   --status-warn: var(--warn-3);
   --status-bad: var(--pink-3);
   --status-none: oklch(0.47 0.016 258);
-  /* 标尺填充/图形用的实色版：比文字版更亮更艳，用在非文本处（3:1 即可）。 */
   --status-ok-solid: var(--ok-4);
   --status-caution-solid: var(--caution-4);
   --status-warn-solid: var(--warn-4);
@@ -80,14 +69,10 @@
   --status-bad-bg: var(--pink-1);
   --status-none-bg: oklch(0.932 0.007 258);
 
-  /* 账号等级轴：与状态轴正交。蓝 = Pro，紫 = Max。
-     border 只做 1px 行首色条；fg 给数字与 badge 文字；实测最低 5.47:1。 */
   --tier-pro-surface-hover: oklch(0.952 0.02 252);
   --tier-pro-border: oklch(0.8 0.075 252);
   --tier-pro-fg: oklch(0.475 0.142 252);
   --tier-pro-badge-bg: oklch(0.93 0.03 252);
-  /* 实心身份 badge。淡底淡字的 pill 在一屏 12 张卡里根本认不出来，
-     等级是分类信息，得能被扫到。 */
   --tier-pro-solid: oklch(0.645 0.183 252);
   --tier-pro-solid-fg: oklch(0.16 0.03 252);
   --tier-max-surface-hover: oklch(0.953 0.024 308);
@@ -96,54 +81,37 @@
   --tier-max-badge-bg: oklch(0.934 0.036 308);
   --tier-max-solid: oklch(0.585 0.284 308);
   --tier-max-solid-fg: oklch(0.99 0.005 308);
-  /* GPT / Codex：绿相，和 Pro 蓝 / Max 紫正交。 */
   --tier-codex-surface-hover: oklch(0.952 0.026 155);
   --tier-codex-border: oklch(0.78 0.09 155);
   --tier-codex-fg: oklch(0.42 0.12 155);
   --tier-codex-solid: oklch(0.62 0.16 155);
   --tier-codex-solid-fg: oklch(0.16 0.03 155);
-  /* Gemini：青蓝相，和 Pro 蓝 / Max 紫 / Codex 绿正交。 */
   --tier-gemini-surface-hover: oklch(0.952 0.024 215);
   --tier-gemini-border: oklch(0.76 0.095 215);
   --tier-gemini-fg: oklch(0.42 0.13 215);
   --tier-gemini-solid: oklch(0.58 0.145 215);
   --tier-gemini-solid-fg: oklch(0.99 0.005 215);
-  /* 调用形式标签（类型列）。Console 用 Anthropic 品牌的陶土橙实心块——它是
-     线上绝大多数槽的形式，也是要被一眼认出来的那一类；深色字压在橙底上 6:1。
-     OAuth 复用 tier-pro 蓝；API 是白：浅色主题下白底需要描边才成立。 */
   --lane-console-bg: oklch(0.68 0.13 41);
   --lane-console-fg: oklch(0.2 0.03 41);
   --lane-api-bg: oklch(1 0 0);
   --lane-api-border: oklch(0.78 0.006 258);
   --lane-api-fg: oklch(0.2 0.01 258);
-  /* Anthropic 品牌块（代理行的「Anthropic 可达」徽章）。底是陶土橙（≈ #db7a56），
-     深色字压上去 6.4:1；白字只有 3.0:1，不过 AA，所以不用白字。
-     实心品牌块不随主题翻转，浅 / 深主题同值，只在这里定义一次。 */
   --brand-anthropic: oklch(0.68 0.13 41);
   --brand-anthropic-fg: oklch(0.16 0.03 41);
-  /* 厂牌图形色：只给图标、色条和图形用，不当文字色。 */
   --vendor-anthropic: #d06c4b;
   --vendor-openai: #0e9a78;
   --vendor-google: #3e6fd9;
 
-  /* 三级文字：用于「累计消耗」这类字段标签。比 muted-foreground 再退一档，
-     但仍是正文尺寸，所以照样守 4.5:1（实测 4.95）。 */
   --text-tertiary: oklch(0.545 0.013 258);
-  /* 卡内分组线。发丝级——可见但不切割版面（实测 1.27，刻意低于常规 border）。 */
   --hairline: oklch(0 0 0 / 10%);
-  /* 量表槽。用前景色低 alpha 叠加而非实色，这样它跟着等级底色走，
-     在中性/Pro/Max 三种卡面上都保持同样的凹陷深度。 */
   --track: oklch(0 0 0 / 8.5%);
 
-  /* 选择轴：表单里「当前选中 / 正在进行」的冷蓝。青绿只留给提交动作，
-     Pro 等级是 252°，这里偏青到 228° 并降饱和，免得被读成等级色。 */
   --select-surface: oklch(0.966 0.018 228);
   --select-border: oklch(0.6 0.11 228);
   --select-fg: oklch(0.44 0.11 228);
   --select-solid: oklch(0.56 0.12 228);
   --select-solid-fg: oklch(0.99 0.005 228);
 
-  /* 浏览器自带表面 */
   --selection: oklch(0.52 0.115 157 / 22%);
   --scrollbar-thumb: oklch(0.5 0.014 258 / 40%);
 
@@ -227,7 +195,6 @@
   --status-warn: var(--warn-3);
   --status-bad: var(--pink-3);
   --status-none: oklch(0.775 0.015 258);
-  /* 标尺填充/图形用的实色版。暗色端提升最大：ok +40%、bad +59% 饱和。 */
   --status-ok-solid: var(--ok-4);
   --status-caution-solid: var(--caution-4);
   --status-warn-solid: var(--warn-4);

@@ -1,7 +1,6 @@
 import { isMobileViewport } from '@/lib/mobile-viewport'
 import { storedUser } from '@/lib/session'
 
-/** 路由和详情页都要用，单独成文件，免得把整张列表带进它们的首屏。 */
 export const VM_PLATFORMS = ['claude', 'gpt', 'gemini'] as const
 export type VmPlatform = (typeof VM_PLATFORMS)[number]
 export const PLATFORM_LABELS: Record<VmPlatform, string> = {
@@ -19,21 +18,16 @@ function platformKey(): string {
   return name ? `kin.vm.list-platform:${name}` : 'kin.vm.list-platform'
 }
 
-/**
- * 记下列表页当前选中的平台，槽位详情的「列表」据此回到同一个平台。
- * 本标签页一份，另存一份给刷新和新开的标签页。
- */
 export function rememberListPlatform(platform: VmPlatform | undefined) {
   for (const area of ['sessionStorage', 'localStorage'] as const) {
     try {
       window[area].setItem(platformKey(), platform ?? '')
     } catch {
-      // 写不进去时「列表」回到主列表
+      // ignore
     }
   }
 }
 
-/** 手机版的平台存在它自己的偏好里，这里不给值。 */
 export function readListPlatform(): VmPlatform | undefined {
   if (isMobileViewport()) return undefined
   try {

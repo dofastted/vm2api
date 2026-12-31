@@ -34,7 +34,6 @@ export function preloadStatisticsAreaChart(): Promise<AreaChartModule> {
   return areaChartPromise
 }
 
-/** Silent background warm-up so preload failures never cause unhandled rejections. */
 export function warmStatisticsAreaChart(): Promise<void> {
   return preloadStatisticsAreaChart()
     .then(() => undefined)

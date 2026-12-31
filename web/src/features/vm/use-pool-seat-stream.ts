@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import {
   useQueryClient,
   type Query,
@@ -56,6 +56,7 @@ export function mergeQuotaVm(vm: Vm, changes: Record<string, QuotaDelta>): Vm {
 }
 
 const RETRY_MS = 5000
+export const POOL_STREAM_WATCHDOG_MS = 40_000
 
 /** 列表和总览在服务端最多缓存这么久，读到的可能比推送旧。 */
 const SNAPSHOT_MAX_AGE_MS = 15_000
@@ -665,14 +666,36 @@ export function patchDashboardVms(
  * 总览和详情缓存。EventSource 不能带 Bearer，所以用 fetch 读流；断线期间
  * 各页照常靠轮询刷新。
  */
-export function usePoolSeatStream(enabled = true) {
+export function usePoolSeatStream(
+  enabled = true,
+  onStatusChange?: (connected: boolean) => void
+) {
   const qc = useQueryClient()
+  const onStatusChangeRef = useRef(onStatusChange)
+  onStatusChangeRef.current = onStatusChange
   useEffect(() => {
-    if (!enabled) return
+    if (!enabled) {
+      onStatusChangeRef.current?.(false)
+      return
+    }
     const listKey = vmsListQueryOptions().queryKey
     const ctrl = new AbortController()
-    let retry: number | undefined
+    let retry: ReturnType<typeof setTimeout> | undefined
+    let watchdogTimer: ReturnType<typeof setTimeout> | undefined
+    let activeAttemptCtrl: AbortController | null = null
+    let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null
     let streamOpen = false
+    const clearWatchdog = () => {
+      if (watchdogTimer !== undefined) {
+        clearTimeout(watchdogTimer)
+        watchdogTimer = undefined
+      }
+    }
+    const setStreamOpen = (next: boolean) => {
+      if (streamOpen === next) return
+      streamOpen = next
+      onStatusChangeRef.current?.(next)
+    }
     let liveSnap: PoolSeatSnapshot | undefined
     // 推送过的额度和代理状态，带收到的时间。
     const quotaSeen = new Map<string, { at: number; delta: QuotaDelta }>()
@@ -767,23 +790,46 @@ export function usePoolSeatStream(enabled = true) {
     })
 
     const connect = async () => {
-      if (!hasSession()) return
+      if (!hasSession() || ctrl.signal.aborted) return
       let fatal = false
+      const attemptCtrl = new AbortController()
+      activeAttemptCtrl = attemptCtrl
+      let localReader: ReadableStreamDefaultReader<Uint8Array> | null = null
+      const resetWatchdog = () => {
+        clearWatchdog()
+        watchdogTimer = setTimeout(() => {
+          watchdogTimer = undefined
+          attemptCtrl.abort()
+          if (localReader) {
+            void localReader.cancel().catch(() => {})
+          }
+        }, POOL_STREAM_WATCHDOG_MS)
+      }
       try {
+        resetWatchdog()
         const res = await panelFetch('/api/panel/pool/stream', {
-          signal: ctrl.signal,
+          signal: attemptCtrl.signal,
           headers: { Accept: 'text/event-stream' },
         })
+        if (ctrl.signal.aborted) return
         // 鉴权失败不重连：等下次挂载（重新登录后）再订阅。
         if (res.status === 401 || res.status === 403) fatal = true
         if (!res.ok || !res.body) return
-        streamOpen = true
-        const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
+        const reader = res.body.getReader()
+        localReader = reader
+        activeReader = reader
+        resetWatchdog()
+        const decoder = new TextDecoder()
         let buffer = ''
         for (;;) {
           const { value, done } = await reader.read()
-          if (done) break
-          const parsed = parseSseFrames(buffer + value)
+          if (done || ctrl.signal.aborted) break
+          if (!value || value.byteLength === 0) continue
+          resetWatchdog()
+          setStreamOpen(true)
+          const parsed = parseSseFrames(
+            buffer + decoder.decode(value, { stream: true })
+          )
           buffer = parsed.rest
           for (const frame of parsed.frames) {
             try {
@@ -813,11 +859,17 @@ export function usePoolSeatStream(enabled = true) {
       } catch {
         // 网络中断或 abort：abort 由 finally 判定，不重连。
       } finally {
+        clearWatchdog()
+        if (activeAttemptCtrl === attemptCtrl) activeAttemptCtrl = null
+        if (activeReader === localReader) activeReader = null
+        if (localReader) {
+          void localReader.cancel().catch(() => {})
+        }
         forget()
         liveSnap = undefined
-        streamOpen = false
+        setStreamOpen(false)
         if (!ctrl.signal.aborted && !fatal) {
-          retry = window.setTimeout(() => void connect(), RETRY_MS)
+          retry = setTimeout(() => void connect(), RETRY_MS)
         }
       }
     }
@@ -825,9 +877,14 @@ export function usePoolSeatStream(enabled = true) {
     void connect()
     return () => {
       unsubscribe()
-      streamOpen = false
+      clearWatchdog()
+      setStreamOpen(false)
       ctrl.abort()
-      clearTimeout(retry)
+      activeAttemptCtrl?.abort()
+      if (activeReader) {
+        void activeReader.cancel().catch(() => {})
+      }
+      if (retry !== undefined) clearTimeout(retry)
     }
   }, [qc, enabled])
 }

@@ -1,66 +1,3 @@
-/**
- * Run each Node test file in its own process.
- * `--test-isolation=process` is Node 24+; CI stays on Node 22 to match prod.
- *
- * Each file runs in its own process group with a wall-clock and resident-memory
- * budget, and is SIGKILLed when it exceeds either. A file stuck in native code
- * never runs node:test's SIGTERM handler, so a plain `timeout` cannot stop it,
- * and a runaway allocation can exhaust host memory within minutes.
- *   VM2API_TEST_FILE_TIMEOUT_MS     default 300000
- *   VM2API_TEST_FILE_MAX_RSS_MB     default 4096 (Linux only; 0 disables)
- * A budgets.json next to the test files replaces both defaults file by file, so a file
- * that turns twice as slow, or starts hanging, fails here instead of quietly stretching
- * every run: {"default": {"ms", "rssMb"}, "files": {"<name>.test.mjs": {"ms", "rssMb"}}}.
- * tools/test/test-budgets.mjs writes it from the saved timings. Either environment variable,
- * when set, still overrides every file.
- *   VM2API_TEST_CONCURRENCY         default auto (1 when CI is set); an integer pins it, and it
- *                                   overrides a suite's --concurrency=<n|auto> argument
- *   VM2API_TEST_FILE_RSS_BUDGET_MB  default 512, memory reserved per worker by auto
- *   VM2API_TEST_MEM_RESERVE_MB      default min(4096, 10% of RAM)
- *   VM2API_TEST_TIMINGS_FILE        default node_modules/.cache/vm2api/test-timings.json; 0 disables
- *
- * Auto concurrency is min(half the cores, half of the memory available right now divided
- * by the per-worker budget). Half, because other jobs share the host and its
- * memory: a full run once took a 62G box down. The budget is a typical file's
- * footprint, not the kill limit above -- most files stay under 200MB -- so on
- * top of it no new file starts while available memory is under the reserve.
- * availableParallelism() already honours a cgroup CPU quota (docker --cpus). CI
- * keeps its explicit setting, and stays serial without one. test:e2e passes
- * --concurrency=1: each of its files boots a whole gateway, and dozens booting
- * at once overrun the harness's 8s readiness wait.
- *
- * Temporary files. Each file gets its own TMPDIR, <tmp>/vt-<random>/<n>, removed
- * when the file ends, and the whole run directory goes when the run ends. The runner
- * holds an flock on <run directory>/.lock for its whole life (through a `flock … cat`
- * helper that exits when the runner's pipe closes, however the runner died). A runner
- * killed outright leaves its directory behind; the next run kills the processes still
- * tagged with it and removes every run directory whose lock is free. Liveness is the
- * lock, never a pid: a runner in a container is pid 1 there, and the host and the
- * container cannot see each other's pids. A directory without a lock file (no flock
- * binary, or one being set up right now) is left alone. Tests create well over a
- * thousand temporary directories and most never remove them: before this, runs on a
- * shared host left thousands of them in /dev/shm.
- *
- * Leftovers. A file fails when, after its test process exits,
- *   - a process it started is still running (found by the VM2API_TEST_FILE tag in
- *     its environment, so a daemon that left the process group is found too), or
- *   - it created something directly in /tmp, /dev/shm or the outer TMPDIR instead of
- *     under its own TMPDIR (an entry created while the file ran whose name stem
- *     appears in the file's source).
- * Leftover processes are killed. Stray entries are only reported, and removed only
- * when CI is set: on a shared host another job may be running the same test by hand
- * and using an entry of the same name, so the check can blame the wrong file for it,
- * and must not delete it. CI owns its machine and is exact. A container whose mounts
- * point into the run's temporary directory is reported at the end.
- *
- * Every file ends with one line: its wall time, CPU time (user+sys of the file and
- * everything it waited for), the peak resident memory of its process group, and its
- * exit status. Those figures are saved, and with more than one worker the next run
- * starts the slowest files first, so a three-minute file is not the last one to
- * begin. Files with no saved duration go first. Above one worker each file's output
- * is buffered and printed when that file exits, so a run stays readable instead of
- * interleaving reporters.
- */
 import { execFileSync, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import {
@@ -78,7 +15,6 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 
-// --concurrency=<n|auto> sets the default for one suite; VM2API_TEST_CONCURRENCY still wins.
 const concurrencyFlag = process.argv.find((arg) => arg.startsWith('--concurrency='))?.slice('--concurrency='.length)
 const args = process.argv.slice(2).filter((arg) => !arg.startsWith('--concurrency='))
 const dir = args[0]
@@ -106,9 +42,6 @@ if (!files.length) {
   process.exit(2)
 }
 
-// A full run takes one of the machine-wide check slots shared with other checkouts and
-// repositories (tools/test/check-slot.sh), and queues for it when they are all in use. A few
-// named files go straight through. CI owns its machine and never queues.
 const SLOT_MIN_FILES = 50
 if (
   files.length >= SLOT_MIN_FILES &&
@@ -116,9 +49,6 @@ if (
   !process.env.VM2API_CHECK_SLOT_HELD &&
   process.platform === 'linux'
 ) {
-  // The queue and the run it starts are their own process group, so a signal to this
-  // process reaches all of it. A SIGKILL cannot be passed on: the run also holds the read
-  // end of a pipe from this process (fd 3), and stops when that closes.
   const status = await new Promise((resolve) => {
     const gate = spawn(
       'bash',
@@ -141,7 +71,6 @@ if (
       } catch {}
     }
     for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, forward)
-    // No bash, or it could not start: run without a slot, as check-slot.sh does without flock.
     gate.on('error', (error) => {
       console.error(`could not queue for a check slot (${error.message}); running without one`)
       for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.off(signal, forward)
@@ -152,7 +81,6 @@ if (
   if (status !== null) process.exit(status)
 }
 
-// Started by the queue above: stop, as on SIGTERM, when the process that queued goes away.
 if (process.env.VM2API_CHECK_SLOT_PARENT_FD) {
   const fd = Number(process.env.VM2API_CHECK_SLOT_PARENT_FD)
   delete process.env.VM2API_CHECK_SLOT_PARENT_FD
@@ -166,7 +94,6 @@ if (process.env.VM2API_CHECK_SLOT_PARENT_FD) {
 }
 
 const repoRoot = path.resolve(import.meta.dirname, '../..')
-// Saved durations are keyed by path from the repository root, however the directory was spelled.
 const timingKey = (file) => path.relative(repoRoot, path.resolve(file))
 const timeoutMs = positiveInt(process.env.VM2API_TEST_FILE_TIMEOUT_MS, 300_000)
 const maxRssMb = positiveInt(process.env.VM2API_TEST_FILE_MAX_RSS_MB, 4096)
@@ -177,7 +104,6 @@ const totalMb = Math.min(os.totalmem(), process.constrainedMemory?.() || Number.
 const reserveMb = positiveInt(process.env.VM2API_TEST_MEM_RESERVE_MB, Math.round(Math.min(4096, totalMb / 10)))
 const concurrency = Math.min(files.length, resolveConcurrency(process.env.VM2API_TEST_CONCURRENCY || concurrencyFlag))
 const timingsFile = resolveTimingsFile(process.env.VM2API_TEST_TIMINGS_FILE)
-// One /proc walk costs tens of ms on a busy host: sample faster only when files share the machine.
 const pollMs = concurrency > 1 ? 250 : 500
 const uid = process.getuid?.()
 
@@ -196,7 +122,6 @@ function loadBudgets() {
     throw error
   }
   const parsed = JSON.parse(raw)
-  // A budget for a file that no longer exists is a stale entry: say so rather than carry it.
   const stale = Object.keys(parsed.files ?? {}).filter((name) => !available.includes(name))
   if (stale.length) {
     console.error(`${budgetsFile} lists files that do not exist: ${stale.join(', ')}`)
@@ -205,8 +130,6 @@ function loadBudgets() {
   return parsed
 }
 
-// The wall-clock and memory limits for one file: an environment override, else its own budget,
-// else the budget file's default, else the global defaults.
 function budgetOf(file) {
   const own = budgets?.files?.[path.basename(file)] ?? {}
   const fallback = budgets?.default ?? {}
@@ -220,9 +143,6 @@ function resolveConcurrency(raw) {
   if (raw !== undefined && raw !== '' && raw !== 'auto') return Math.max(1, positiveInt(raw, 1))
   if (!raw && process.env.CI) return 1
   const byMemory = Math.floor(memAvailableMb() / 2 / budgetMb)
-  // Half the cores: past that the full suite barely gets faster (on 64 cores, 4 workers 302s,
-  // 8 212s, 16 208s, 32 157s, bounded by the slowest file), and two runs holding the two
-  // machine-wide check slots then fit in the machine together.
   return Math.max(1, Math.min(Math.floor(os.availableParallelism() / 2), byMemory))
 }
 
@@ -232,7 +152,6 @@ function resolveTimingsFile(raw) {
   return path.join(repoRoot, 'node_modules', '.cache', 'vm2api', 'test-timings.json')
 }
 
-// MemAvailable on Linux, capped by a cgroup memory limit when the runner is in one.
 function memAvailableMb() {
   return (process.availableMemory?.() ?? os.freemem()) / 2 ** 20
 }
@@ -267,8 +186,6 @@ function procPids() {
   }
 }
 
-// One pass over /proc per tick for every running file: process group -> resident MiB.
-// Null where /proc is unavailable.
 function groupRssMb(pgids) {
   const pids = procPids()
   if (!pids) return null
@@ -285,8 +202,6 @@ function groupRssMb(pgids) {
   return new Map([...kb].map(([pgid, value]) => [pgid, value / 1024]))
 }
 
-// Live processes carrying VM2API_TEST_FILE=<tag> in their environment, zombies excluded.
-// Only our own processes' environments are readable, and only ours can carry the tag.
 function taggedProcesses(tag) {
   const needle = `\0VM2API_TEST_FILE=${tag}\0`
   const found = []
@@ -303,16 +218,10 @@ function taggedProcesses(tag) {
   return found
 }
 
-// ── temporary directories ────────────────────────────────────────────────────────────
-// Short on purpose: tests put Unix sockets below it, and those paths are capped at 107 bytes.
 const outerTmp = os.tmpdir()
-// No pid in the name: it is not needed to tell a live run, and every byte counts here
-// (gemini-host keeps its socket paths under 96 bytes). The name is claimed by mkdir.
 const RUN_DIR = /^vt-[0-9a-f]{6}$/
 let runRoot
 
-// True only when the run directory's lock file exists and nobody holds it. No lock file,
-// no flock binary, or any other doubt: treat the runner as alive and leave it be.
 function runnerGone(runDir) {
   const lock = path.join(runDir, '.lock')
   if (!existsSync(lock)) return false
@@ -324,8 +233,6 @@ function runnerGone(runDir) {
   }
 }
 
-// Hold <runRoot>/.lock until this process dies, however it dies: the helper's stdin is our
-// pipe, so `cat` sees end of file and exits when we do, and the lock goes with it.
 async function holdRunLock() {
   return new Promise((resolve) => {
     let holder
@@ -347,12 +254,6 @@ async function holdRunLock() {
   })
 }
 
-// Test processes left by runners that were killed outright. Each is tagged with its TMPDIR,
-// <run directory>/<n>; it is an orphan when that run directory is gone or its lock is free.
-// Only processes in our own mount namespace count: for those "gone" means gone for them too,
-// whereas a run in a container with its own /tmp may still be live. A runner in a container
-// that sweeps a dead host run's directory cannot see the host's processes, so this does not
-// depend on the directory still being there.
 function sweepOrphanProcesses() {
   let ownNs
   try {
@@ -373,7 +274,6 @@ function sweepOrphanProcesses() {
   }
 }
 
-// Directories of runners that were killed outright: nothing else removes them.
 function sweepStaleRunRoots() {
   let names = []
   try {
@@ -400,7 +300,6 @@ function removeTree(target) {
   }
 }
 
-// Where a test that ignores TMPDIR could still leave things.
 const watchedDirs = [...new Set([outerTmp, '/tmp', '/dev/shm'].map((d) => path.resolve(d)))].filter((d) => {
   try {
     return lstatSync(d).isDirectory()
@@ -416,13 +315,11 @@ function listNames(d) {
   }
 }
 const before = new Map(watchedDirs.map((d) => [d, new Set(listNames(d))]))
-// "kin-sticky-Ab12Cd" -> "kin-sticky-": the part a test writes literally.
 function nameStem(name) {
   const cut = Math.max(name.lastIndexOf('-'), name.lastIndexOf('_'), name.lastIndexOf('.'))
   return cut >= 3 ? name.slice(0, cut + 1) : null
 }
 
-// Entries that appeared in a watched directory during [from, to], with their owner and time.
 function newOuterEntries(from, to) {
   const found = []
   for (const d of watchedDirs) {
@@ -455,7 +352,6 @@ function strayEntriesOf(file, from, to) {
   })
 }
 
-// Containers whose mounts point into this run's temporary directory. Best effort: no docker, no check.
 function strayContainers() {
   try {
     const ids = execFileSync('docker', ['ps', '-aq', '--no-trunc'], { encoding: 'utf8', timeout: 5000 })
@@ -492,7 +388,6 @@ if (!(await holdRunLock())) {
   console.error(`could not hold ${runRoot}/.lock (no flock?): a run killed outright will leave its directory behind`)
 }
 
-// ── running files ────────────────────────────────────────────────────────────────────
 const inFlight = new Map()
 function killGroup(child) {
   try {
@@ -535,8 +430,6 @@ const sampler = setInterval(() => {
 }, pollMs)
 sampler.unref()
 
-// `times` from the shell that waited for node: user and system CPU of node and of
-// every process it waited for, which is all of a well-behaved test file.
 function parseTimes(text) {
   const line = text.trim().split('\n')[1]
   const parts = [...(line ?? '').matchAll(/(\d+)m([\d.]+)s/g)].map((m) => Number(m[1]) * 60 + Number(m[2]))
@@ -547,8 +440,6 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 let fileIndex = 0
 function runFile(file) {
   return new Promise((resolve) => {
-    // Serial runs keep streaming straight through, so an interrupted run still
-    // shows how far the current file got. Concurrent ones cannot.
     const buffered = concurrency > 1
     const tmp = path.join(runRoot, String(fileIndex++))
     mkdirSync(tmp, { mode: 0o700 })
@@ -574,13 +465,10 @@ function runFile(file) {
     child.stdio[3].on('data', (chunk) => {
       times += chunk
     })
-    // 'exit', not 'close': a stray process holding our pipes would hold 'close' forever.
     child.on('exit', async (code, signal) => {
       const ended = Date.now()
       const ms = ended - run.started
       inFlight.delete(child.pid)
-      // Whatever is still tagged after the file's own process exited was left behind.
-      // A moment's grace for processes that were already on their way out.
       let left = taggedProcesses(tag)
       if (left.length) {
         await sleep(300)
@@ -594,7 +482,6 @@ function runFile(file) {
       }
       const stray = strayEntriesOf(file, run.started, ended)
       if (process.env.CI) for (const entry of stray) removeTree(entry)
-      // Give the pipes a moment to drain now that nothing can hold them.
       await Promise.race([
         Promise.all(
           [child.stdout, child.stderr, child.stdio[3]]
@@ -626,9 +513,6 @@ function runFile(file) {
   })
 }
 
-// Wait for memory to come back before adding another file, unless nothing of ours is running.
-// Check and claim in one synchronous step: a file only enters inFlight after the caller's await,
-// so every worker would otherwise take the "nothing running" exemption at once.
 let admitted = 0
 async function admit() {
   while (admitted && memAvailableMb() < reserveMb) {
@@ -664,8 +548,6 @@ clearInterval(sampler)
 const containers = strayContainers()
 removeTree(runRoot)
 
-// A killed file's figures say where it was stopped, not what it needs: marked, so
-// tools/test/test-budgets.mjs never derives a budget from them.
 for (const { file, ms, cpuMs, peakMb, killed } of results) {
   timings[timingKey(file)] = killed ? { ms, cpuMs, peakMb, killed } : { ms, cpuMs, peakMb }
 }
@@ -689,8 +571,6 @@ const failures = results
   .map(({ file }) => file)
   .sort()
 if (failures.length) {
-  // Every file above prints its own output, so the per-file stdio is far more than
-  // one CI screen. List the failing files at the end to make the log actionable.
   console.error(`\n${failures.length}/${files.length} isolated test file(s) failed:`)
   for (const file of failures) console.error(`  - ${file}`)
 }

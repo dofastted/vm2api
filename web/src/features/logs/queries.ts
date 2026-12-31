@@ -24,18 +24,12 @@ import { usageLogFiltersQuery } from './search'
 
 export { USAGE_LOGS_BATCH_SIZE } from './live-merge'
 
-/** 滚动日志页全部查询的前缀：屏蔽集或手动刷新时，batch 重置回第 1 页、其余子查询失效。 */
 export const USAGE_LOGS_QUERY_KEY = ['panel', 'usage-logs'] as const
 export const USAGE_LOGS_BATCH_QUERY_KEY = [
   ...USAGE_LOGS_QUERY_KEY,
   'batch',
 ] as const
 
-/**
- * 刷新滚动日志页查询：仅对无限列表 `batch` 调用 `resetQueries` 回到第 1 页，
- * 避免 TanStack Query 对已翻多页的 infinite query 串行重拉全部历史页；
- * 其余子 key（summary / overview / active-sessions / filter-options 等）保持 `invalidateQueries`。
- */
 export function refreshUsageLogsQueries(qc: QueryClient) {
   return Promise.all([
     qc.resetQueries({ queryKey: USAGE_LOGS_BATCH_QUERY_KEY }),
@@ -74,7 +68,6 @@ export async function fetchUsageLogsPage(
   return result
 }
 
-/** 构造实时日志 SSE 端点路径：与列表共用筛选参数，不包含分页参数。 */
 export function usageLogsStreamQuery(
   filters: UsageLogFilters,
   after?: string
@@ -87,10 +80,6 @@ export function usageLogsStreamQuery(
     : '/api/panel/usage-logs/stream'
 }
 
-/**
- * 将后台静默拉取到的第 1 页（无游标）合并进已缓存的无限列表，避免多页加载后
- * 滚回顶部轮询触发全量历史页级联重拉。
- */
 export function mergeFirstUsageLogsPage<TPageParam = UsageLogCursor | null>(
   prev: InfiniteData<UsageLogsBatchResult, TPageParam> | undefined,
   freshFirstPage: UsageLogsBatchResult
@@ -107,7 +96,6 @@ export function mergeFirstUsageLogsPage<TPageParam = UsageLogCursor | null>(
       pageParams: [null as TPageParam],
     }
   }
-  // 后端错误类后过滤命中扫描上限返回空首页时，保留已加载页避免反复触发重扫。
   if (
     normalizedFreshFirstPage.logs.length === 0 &&
     normalizedFreshFirstPage.hasMore
@@ -129,14 +117,12 @@ export function mergeFirstUsageLogsPage<TPageParam = UsageLogCursor | null>(
     const key = logRowKey(row)
     return key !== '' && prevSettledTailKeys.has(key)
   })
-  // 新日志超过一整页、首页已与后续缓存页断档时，直接重置为最新首页避免跳行/缺行。
   if (hadSettledInFirst && !hasOverlap) {
     return {
       pages: [normalizedFreshFirstPage],
       pageParams: [null as TPageParam],
     }
   }
-  // 丢弃已不在最新首页中的旧在飞态（防残留），仅桥接被挤出最新 50 条的已终态旧行。
   const bumpedSettled = prevFirst.logs.filter((row) => {
     if (isInFlightLog(row)) return false
     const key = logRowKey(row)
@@ -195,11 +181,6 @@ export function logStatsQueryOptions(since: string, refetchInterval?: number) {
   })
 }
 
-/**
- * 键集游标无限列表。`shouldPoll` 由表格按滚动位置给出：用户往下翻时停止轮询；
- * 仅在单页状态下由 TanStack Query 原生 `refetchInterval` 驱动，已翻多页（`pages.length > 1`）
- * 滚回顶部时由表格只静默拉取第 1 页并原地合并，避免串行重拉全部历史页。
- */
 export function usageLogsBatchQueryOptions({
   filters,
   pollMs,
@@ -211,7 +192,6 @@ export function usageLogsBatchQueryOptions({
   pollMs: number
   shouldPoll: () => boolean
   liveActive?: boolean
-  /** 明确降级为轮询时才开启周期 GET；传入后优先生效，隔离 SSE 建连/重连/握手重试。 */
   pollingFallback?: boolean
 }) {
   const pollingAllowed =
@@ -254,7 +234,6 @@ export function usageLogsBatchQueryOptions({
   })
 }
 
-/** 筛选统计汇总：与 5s 列表轮询严格解耦，仅在筛选变化或手动刷新时重算。 */
 export function usageLogsSummaryQueryOptions(filters: UsageLogFilters) {
   return queryOptions({
     queryKey: [...USAGE_LOGS_QUERY_KEY, 'summary', filters] as const,

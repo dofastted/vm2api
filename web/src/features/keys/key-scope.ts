@@ -16,7 +16,6 @@ export const KEY_PLATFORM_LABELS: Record<KeyPlatform, string> = {
   google: 'Google',
 }
 
-/** 旧配置现在能用什么，以及为什么不能直接按新规则显示。 */
 const LEGACY_TEXT: Record<KeyConversionReason, [now: string, why: string]> = {
   channel_only: ['只用 API 渠道', '新规则按平台只给账号，渠道要通过分组池选。'],
   pinned_resources: [
@@ -55,15 +54,10 @@ export type KeyScopeView =
       all: boolean
       platforms: KeyPlatform[]
       pools: { id: string; name: string }[]
-      /** 新规则下渠道只可能来自分组池。 */
       hasChannels: boolean
     }
   | { kind: 'legacy'; text: string; why: string }
 
-/**
- * 普通用户的「全部可用」由后端存成 Anthropic 加 OpenAI 两个平台，给本人看时还原。
- * 管理员的「全部可用」还包含 Google，两者不同，所以不还原。
- */
 function isUserAll(s: KeyScopeSummary, isAdmin: boolean): boolean {
   return (
     !isAdmin &&
@@ -73,7 +67,6 @@ function isUserAll(s: KeyScopeSummary, isAdmin: boolean): boolean {
   )
 }
 
-/** 一把密钥该怎么显示。与新规则完全一致的旧密钥按新样式显示。 */
 export function keyScopeView(k: ApiKeyItem, isAdmin = true): KeyScopeView {
   if (k.key_mode === 'image_only') return { kind: 'image' }
   const s = k.scope_summary
@@ -115,7 +108,6 @@ export function keyScopeView(k: ApiKeyItem, isAdmin = true): KeyScopeView {
   }
 }
 
-/** 编辑窗口的初始范围。null = 旧配置，点「改用新规则」之前不动范围。 */
 export function keyScopeOf(k: ApiKeyItem, isAdmin = true): KeyScope | null {
   const s = k.scope_summary
   if (!s || s.kind === 'image_only') return null
@@ -131,7 +123,6 @@ export function keyScopeOf(k: ApiKeyItem, isAdmin = true): KeyScope | null {
   }
 }
 
-/** 「改用新规则」的起点，由后端给出；没有建议时返回空选择，让用户自己选。 */
 export function convertedScope(k: ApiKeyItem): KeyScope {
   const c = k.scope_summary?.conversion
   return {
@@ -154,7 +145,6 @@ export function scopeIsEmpty(scope: KeyScope): boolean {
   )
 }
 
-/** 账号和渠道分开写；数量未知时不写成 0。 */
 export function resourceCountText(
   accounts: number | null | undefined,
   channels: number | null | undefined
@@ -165,7 +155,6 @@ export function resourceCountText(
     : `${accounts} 个账号，没有 API 渠道`
 }
 
-/** 「多 2 个账号，少 1 个 API 渠道」；没有增减时返回空串。 */
 export function scopeChangeText(change: KeyScopeChange): string {
   const part = (verb: string, accounts: number, channels: number) => {
     const items = [
@@ -182,7 +171,6 @@ export function scopeChangeText(change: KeyScopeChange): string {
     .join('，')
 }
 
-/** 编辑窗口底部的一句话。 */
 export function scopeSentence(
   scope: KeyScope,
   options: {

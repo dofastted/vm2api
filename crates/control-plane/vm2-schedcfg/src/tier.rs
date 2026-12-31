@@ -1,11 +1,3 @@
-//! Plan tier and schedule level of a Claude slot / Gemini environment.
-//!
-//! - `resolveClaudePlanTier` (scheduler-runtime.mjs:731) over `resolveAnthropicSessionTier`
-//!   (pool/daily-session-gate.mjs:175) and `resolveSlotTier` (pool/slot-model-gate.mjs:115).
-//! - `resolveCredentialScheduleLevel` (pool/credential-weight.mjs:88): [`crate::credential_weight`].
-//! - `resolveGeminiNodeScheduleLevel` (:1029) and `resolveGeminiAutoResetAtMs` (:1004) with
-//!   `buildGeminiModelGroupQuotas` (:886).
-
 use crate::js::{Js, coalesce, is_nullish, or, path, prop, to_js_string, to_number, truthy};
 use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
@@ -33,13 +25,11 @@ static ENTERPRISE: LazyLock<regex::Regex> =
     LazyLock::new(|| re(r"(?i)(?:^|_)claude_enterprise(?:_|$)"));
 static TEAM: LazyLock<regex::Regex> = LazyLock::new(|| re(r"(?i)(?:^|_)claude_team(?:_|$)"));
 
-/// `normalizeSubscriptionType(v)` (oauth/oauth-identity.mjs:26).
 fn normalize_subscription_type(v: Js<'_>) -> Option<String> {
     let k = lower_trim_or(v);
     matches!(k.as_str(), "free" | "pro" | "max" | "team" | "enterprise").then_some(k)
 }
 
-/// `resolveAnthropicSessionTier(vm)` (pool/daily-session-gate.mjs:175).
 pub fn resolve_anthropic_session_tier(vm: &Value) -> &'static str {
     if !vm.is_object() {
         return "default";
@@ -110,14 +100,12 @@ fn profile_tier(r: &Value) -> Option<&'static str> {
     }
 }
 
-/// `undefined` stays absent; a present value (null included) is copied.
 fn put(m: &mut Map<String, Value>, k: &str, v: Js<'_>) {
     if let Some(x) = v {
         m.insert(k.into(), x.clone());
     }
 }
 
-/// `resolveSlotTier(vm, account)` (pool/slot-model-gate.mjs:115, with its `quotaView` :86).
 pub fn resolve_slot_tier(vm: &Value, account: Option<&Value>) -> &'static str {
     let v = Some(vm);
     let vm_plan = if truthy(path(v, &["claude", "account_tier"])) {
@@ -134,7 +122,6 @@ pub fn resolve_slot_tier(vm: &Value, account: Option<&Value>) -> &'static str {
         _ => &empty,
     };
     let u = Some(unified);
-    // quotaView(vm, account)
     let fable = or(
         or(prop(u, "fable"), path(v, &["claude", "fable"])),
         prop(v, "fable"),
@@ -243,7 +230,6 @@ pub fn resolve_slot_tier(vm: &Value, account: Option<&Value>) -> &'static str {
     infer_claude_tier(&Value::Object(probe), &quota)
 }
 
-/// `resolveClaudePlanTier(vm, acct)` (scheduler-runtime.mjs:731).
 pub fn resolve_claude_plan_tier(vm: &Value, acct: Option<&Value>) -> &'static str {
     let session = match acct {
         Some(a) => {
@@ -286,8 +272,6 @@ pub fn resolve_claude_plan_tier(vm: &Value, acct: Option<&Value>) -> &'static st
     }
 }
 
-/// `{ ...vm, key: expr }` where `expr` may be `undefined` (the key then exists with undefined,
-/// which every reader here treats like absent).
 fn set_or_undefined(m: &mut Map<String, Value>, k: &str, v: Js<'_>) {
     match v {
         Some(x) => {
@@ -299,13 +283,6 @@ fn set_or_undefined(m: &mut Map<String, Value>, k: &str, v: Js<'_>) {
     }
 }
 
-/// The Claude branch of the `buildConfigSnapshot` / `#computeAutoTierSignature` loop (v2.0.203,
-/// scheduler-runtime.mjs:3253-3268 / :4608-4623) → `(level, auto)`:
-/// `resolveCredentialScheduleLevel({ vm, ...(manualLevel !== undefined ? { manualLevel } : {}),
-/// resetAt: resolveVmWeeklyResetAt({ vm, unified: acct?.unified || vm?.unified || {},
-/// liveReset7dMs, now }), now, resetPriority })` with
-/// `manualLevel = vm?.policy?.priority ?? vm?.schedule_level_manual`.
-/// `live_reset_7d_ms` = `liveResetByKey.get(node_key)` (the engine's live `quota_reset_7d_at_ms`).
 pub fn claude_schedule_level_at(
     vm: &Value,
     acct: Option<&Value>,
@@ -336,14 +313,11 @@ pub fn claude_schedule_level_at(
     )
 }
 
-// ------------------------------------------------------------------------------------- Gemini
-
 static GROUP_WINDOW_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| re(r"^(gemini-argon-wtu|gemini|3p)-(5h|weekly)$"));
 static MODELS_PREFIX: LazyLock<regex::Regex> = LazyLock::new(|| re(r"(?i)^models/"));
 static OPENAI_SLUG: LazyLock<regex::Regex> = LazyLock::new(|| re(r"^(gpt-|o[1-9]|chatgpt|codex-)"));
 
-/// `stripAntigravityPrefix(model)` (gemini/model-catalog.mjs:421).
 fn strip_antigravity_prefix(s: &str) -> String {
     let t = js_trim(s);
     if t.is_empty() {
@@ -356,7 +330,6 @@ fn strip_antigravity_prefix(s: &str) -> String {
     }
 }
 
-/// `quotaGroupForModel(rawId)` (gemini/model-catalog.mjs:472) without a provider hint.
 fn quota_group_for_model(raw: &str) -> &'static str {
     let base = strip_antigravity_prefix(raw).to_lowercase();
     let lower = js_trim(&base).to_lowercase();
@@ -384,7 +357,6 @@ struct QuotaEntry {
     exhausted: bool,
 }
 
-/// Ordered map (insertion order, like a JS object with non-index keys).
 #[derive(Default)]
 struct Entries(Vec<(String, QuotaEntry)>);
 
@@ -448,7 +420,6 @@ fn merge_entry(
     );
 }
 
-/// `Date.parse(s)` for a non-empty string, else `Number(v)`; positive finite floored or `None`.
 fn reset_of(raw: Js<'_>) -> Option<f64> {
     let parsed = match raw {
         Some(Value::String(s)) if !s.is_empty() => date_parse(s).unwrap_or(f64::NAN),
@@ -499,9 +470,6 @@ fn is_aux_tab_quota_model(model: &str) -> bool {
         .is_some_and(|b| b.eq_ignore_ascii_case(b"tab_"))
 }
 
-/// `buildGeminiModelGroupQuotas(account, now, { models })` (scheduler-runtime.mjs:954): per-group
-/// and per-model quota telemetry entries (`remaining_fraction`, optional `reset_at_ms`, `exhausted`)
-/// plus explicit recovery entries `{ remaining_fraction: 1, exhausted: false }` for expired windows.
 pub fn build_gemini_model_group_quotas(
     account: Js<'_>,
     models: Js<'_>,
@@ -620,8 +588,6 @@ pub fn build_gemini_model_group_quotas(
     map
 }
 
-/// The reset times of `buildGeminiModelGroupQuotas(account, now, { models })` (:886): the only part
-/// of the map the builder reads (`resolveGeminiAutoResetAtMs`).
 fn gemini_quota_resets(account: Js<'_>, models: Js<'_>, now: f64) -> Vec<f64> {
     build_gemini_model_group_quotas(account, models, now)
         .values()
@@ -674,8 +640,6 @@ fn is_shared_gemini_window(id: &str, group_name: &str, period: &str) -> bool {
     !DEDICATED_QUOTA_RE.is_match(group_name) && !DEDICATED_QUOTA_RE.is_match(id)
 }
 
-/// `geminiSharedQuotaUtilPcts(account, now)` (scheduler-runtime.mjs:1999): shared Gemini 5h / 7d
-/// utilization percentages (`0..=100`), never folding dedicated `3p-*` or Argon buckets.
 pub fn gemini_shared_quota_util_pcts(account: Js<'_>, now: f64) -> (Option<f64>, Option<f64>) {
     let Some(Value::Object(_)) = account else {
         return (None, None);
@@ -881,12 +845,6 @@ fn to_js_string_or_empty(v: Js<'_>) -> String {
     }
 }
 
-/// `resolveGeminiAutoResetAtMs(env, now)` (:1004).
-///
-/// Prefers weekly / long-horizon (> 6h) future resets so automatic weight allocation (`P1–P7`)
-/// differentiates Gemini accounts by their weekly reset countdown instead of collapsing every
-/// account with a 5h window onto P7. Falls back to the earliest future quota reset when only
-/// single-window / short-horizon resets are present.
 pub fn resolve_gemini_auto_reset_at_ms(env: Js<'_>, now: f64) -> Option<f64> {
     let Some(Value::Object(_)) = env else {
         return None;
@@ -902,8 +860,6 @@ pub fn resolve_gemini_auto_reset_at_ms(env: Js<'_>, now: f64) -> Option<f64> {
         }
     };
 
-    // 1. Explicit weekly reset field or weekly quota windows.
-    // 2. Long-horizon (> 6h) resets inside `quota_groups` (when period/id omits "weekly") or `quotas`.
     let mut weekly_shared: Option<f64> = None;
     let mut weekly_any: Option<f64> = None;
     let mut long_shared: Option<f64> = None;
@@ -972,7 +928,6 @@ pub fn resolve_gemini_auto_reset_at_ms(env: Js<'_>, now: f64) -> Option<f64> {
         return Some(ms);
     }
 
-    // 2. Long-horizon (> 6h) per-model quota resets when structured `quota_groups` lacks weekly.
     if let Some(Value::Array(qs)) = prop(account, "quotas") {
         for q in qs {
             let model = q.get("model").and_then(Value::as_str).unwrap_or_default();
@@ -994,7 +949,6 @@ pub fn resolve_gemini_auto_reset_at_ms(env: Js<'_>, now: f64) -> Option<f64> {
         return Some(ms);
     }
 
-    // 3. Fallback: earliest future reset across all quota entries and legacy single-reset fields.
     let mut earliest: Option<f64> = None;
     let models = prop(env, "models").filter(|m| truthy(Some(m)));
     let empty = json!([]);
@@ -1010,7 +964,6 @@ pub fn resolve_gemini_auto_reset_at_ms(env: Js<'_>, now: f64) -> Option<f64> {
     earliest
 }
 
-/// `resolveGeminiNodeScheduleLevel({ env, pref, now, resetPriority })` (:1029) → `(level, auto)`.
 pub fn gemini_schedule_level(
     env: Js<'_>,
     pref: Js<'_>,
@@ -1020,7 +973,6 @@ pub fn gemini_schedule_level(
     gemini_schedule_level_at(env, pref, None, now, reset_priority)
 }
 
-/// [`gemini_schedule_level`] with optional engine-live `quota_reset_7d_at_ms` fallback.
 pub fn gemini_schedule_level_at(
     env: Js<'_>,
     pref: Js<'_>,
@@ -1055,7 +1007,6 @@ pub fn gemini_schedule_level_at(
     if mode == "manual" {
         return (level, false);
     }
-    // automaticScheduleLevel(resetAt, now, { resetPriority })
     if !reset_priority {
         return (1.0, true);
     }
@@ -1091,20 +1042,17 @@ mod tab_quota_exclusion_tests {
         });
         let models = json!(["gemini-4-neon", "gemini-4-hydrogen"]);
 
-        // Exhausted tab_* model must NEVER populate model_group_quotas (would falsely trigger QuotaGateReached).
         let mgq = build_gemini_model_group_quotas(Some(&ws_account), Some(&models), now);
         assert!(
             mgq.is_empty(),
             "expected empty model_group_quotas, got {mgq:?}"
         );
 
-        // tab_* models must NOT synthesize shared 5h/7d utilization percentages.
         assert_eq!(
             gemini_shared_quota_util_pcts(Some(&ws_account), now),
             (None, None)
         );
 
-        // tab_* models must NOT synthesize auto-tier reset timestamps.
         let env = json!({ "account": ws_account, "models": models });
         assert_eq!(resolve_gemini_auto_reset_at_ms(Some(&env), now), None);
     }

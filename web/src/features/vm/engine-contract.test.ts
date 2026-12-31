@@ -219,7 +219,6 @@ describe('remote VM kernel switch contract', () => {
           ([, init]) => !init?.method || init.method === 'GET'
         )
       ).toBe(true)
-      // The explicit UI state check acknowledges the interrupted task before GET.
       client.setQueryData(options.queryKey, null)
       await expect(client.fetchQuery(options)).resolves.toBeNull()
       expect(fetchMock).toHaveBeenCalledTimes(4)

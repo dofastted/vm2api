@@ -1,9 +1,3 @@
-//! Model policy lookups the body transforms need (model-policy.mjs:582-854, context-1m.mjs).
-//!
-//! Node keeps the normalised policy document (`settings.model_policy`, seeded by `seedDefaultPolicy`)
-//! in a module global. Here the document is a snapshot handed in by the data layer; lookups follow
-//! `resolvePolicyModelId` / `getModelEntry` / `heuristicCapabilities` exactly.
-
 use serde_json::{Value, json};
 use vm2_core::jscompat_local::json::num as js_num;
 use vm2_core::jscompat_local::string::{js_lower as lower, js_trim};
@@ -24,7 +18,6 @@ pub const CONTEXT_1M_BETA: &str = "context-1m-2025-08-07";
 pub const CLAUDE_CODE_1M_SUFFIX: &str = "[1m]";
 pub const FALLBACK_MAX_TOKENS: f64 = 4096.0;
 
-/// context-1m.mjs `stripClaudeCode1mSuffix`.
 pub fn strip_claude_code_1m_suffix(model: &str) -> &str {
     let mut out = model;
     while out.len() > CLAUDE_CODE_1M_SUFFIX.len()
@@ -37,7 +30,6 @@ pub fn strip_claude_code_1m_suffix(model: &str) -> &str {
     out
 }
 
-/// The normalised model policy document.
 #[derive(Debug, Clone)]
 pub struct ModelPolicy {
     doc: Value,
@@ -74,7 +66,6 @@ fn cap(
     })
 }
 
-/// model-policy.mjs:593 `heuristicCapabilities`.
 pub fn heuristic_capabilities(model_id: &str) -> Value {
     let m = lower(model_id);
     let starts = |p: &str| m.starts_with(p);
@@ -161,7 +152,6 @@ pub fn heuristic_capabilities(model_id: &str) -> Value {
 }
 
 fn sonnet45() -> Value {
-    // CAP_SONNET45 (model-policy.mjs:74).
     cap(
         200_000,
         false,
@@ -174,7 +164,6 @@ fn sonnet45() -> Value {
     )
 }
 
-/// `/claude-(?:opus|sonnet)-5[-.][56](?![0-9])/`.
 fn adaptive_only_opus_sonnet(m: &str) -> bool {
     for fam in ["claude-opus-5", "claude-sonnet-5"] {
         let mut from = 0;
@@ -193,9 +182,6 @@ fn adaptive_only_opus_sonnet(m: &str) -> bool {
     false
 }
 
-/// model-policy.mjs:155 `seedDefaultPolicy()` as Node returns it on a store without a
-/// `settings.model_policy` row (the D2 golden `d2-model-policy` `seed` case; `updated_at` is the
-/// wall clock there and is set by [`ModelPolicy::seed_default`]).
 const SEED_DOC: &str = include_str!("model_policy_seed.json");
 
 impl ModelPolicy {
@@ -203,8 +189,6 @@ impl ModelPolicy {
         Self { doc }
     }
 
-    /// model-policy.mjs:609 `loadModelPolicy` without a stored row: `seedDefaultPolicy()`
-    /// (`updated_at` = `now_iso`).
     pub fn seed_default(now_iso: &str) -> Self {
         let mut doc: Value = serde_json::from_str(SEED_DOC).unwrap_or(Value::Null);
         if let Some(o) = doc.as_object_mut() {
@@ -221,7 +205,6 @@ impl ModelPolicy {
         self.doc.get("models").and_then(Value::as_object)
     }
 
-    /// model-policy.mjs:725 `resolvePolicyModelId`.
     pub fn resolve_id(&self, raw: &str) -> Option<String> {
         let m = js_trim(raw);
         if m.is_empty() {
@@ -270,7 +253,6 @@ impl ModelPolicy {
         Some(bare.to_owned())
     }
 
-    /// model-policy.mjs:749 `getModelEntry`.
     pub fn entry(&self, model_id: &str) -> Value {
         let key = self.resolve_id(model_id);
         if let Some(k) = &key {
@@ -336,7 +318,6 @@ impl ModelPolicy {
             .unwrap_or(Value::Null)
     }
 
-    /// model-policy.mjs:1204 `defaultMaxTokensForModel`.
     pub fn default_max_tokens(&self, model_id: &str) -> f64 {
         let params = self.params(model_id);
         let num = |k: &str| to_number_opt(params.get(k));
@@ -354,7 +335,6 @@ impl ModelPolicy {
     }
 }
 
-/// context-1m.mjs `matchContext1mPattern(pattern, model)`.
 pub fn match_context_1m_pattern(pattern: &str, model: &str) -> bool {
     let p = lower(js_trim(pattern));
     if p.is_empty() {
@@ -373,7 +353,6 @@ pub fn match_context_1m_pattern(pattern: &str, model: &str) -> bool {
 }
 
 impl ModelPolicy {
-    /// `getContext1mWhitelist()` (`normalizeContext1mWhitelist(defaults.context_1m_whitelist, DEFAULT)`).
     pub fn context_1m_whitelist(&self) -> Vec<String> {
         match self
             .doc
@@ -395,7 +374,6 @@ impl ModelPolicy {
         }
     }
 
-    /// `shouldPassContext1mByPolicy(modelId)`.
     pub fn should_pass_context_1m(&self, model: &str) -> bool {
         let strip = self
             .doc

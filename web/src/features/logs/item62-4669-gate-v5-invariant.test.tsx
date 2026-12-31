@@ -1,26 +1,3 @@
-/**
- * #4669 gate v5 — 326 tests. Copy to web/src/features/logs/item62-4669-gate-v5-invariant.test.tsx
- * From web/ run ./node_modules/.bin/vitest run src/features/logs/item62-4669-gate-v5-invariant.test.tsx
- * Public contract: no new exports or options. Default visibility threshold T = 45s.
- * A: a new row must reach page one within T + pollMs (3s/5s) + 1.5s scheduling slack.
- * B: after fault removal allow 70s (503 probes take 60s). Require a useful connection,
- *    its snapshot or resumed replay, no more periodic GETs, and exact applied cursors.
- * C: normal recovery consumes no list polls, including the 30s snapshot timeout +
- *    1.2s retry + 6.5s GET (37.711s observed). The slowest valid v4 connection was
- *    1.2s backoff + 38s headers + 4s first frame (43.250s observed), leaving 1.75s.
- *    v2/v3 normal paths are shorter. v4's deliberate 40s body silence after 38s
- *    headers is a transport failure (80.549s through retry, polling disabled).
- *    T enables fallback reads independently of transport deadlines; preserve both
- *    watchdog windows and the resume cursor while the probe is pending.
- *
- * 14 faults × 3 seeds + C(14,2) staggered pairs × 3 seeds = 315 matrix cases.
- * Each pair shares one mounted host and cache. Revisit page one for a second GET
- * fault. Switch stream failures without a healthy interval; a short-lived
- * connected comment alone cannot reset the accumulated outage indefinitely.
- * 10 normal controls + one manual Retry control. Real VirtualizedLogsTable owns
- * usageLogsBatchQueryOptions, refetchInterval, and the Retry action. Only the
- * presentation layer and HTTP transport are stubbed. All time is virtual.
- */
 import { act, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
@@ -36,8 +13,6 @@ import { USAGE_LOGS_BATCH_QUERY_KEY } from './queries'
 import { useLiveUsageLogs } from './use-live-usage-logs'
 import { VirtualizedLogsTable } from './virtualized-logs-table'
 
-// Capture only the currently mounted, enabled Retry control. Never choose a
-// request direction here: a spinner or a missing button cannot issue a GET.
 let retryClick: (() => void) | undefined
 vi.mock('@/components/ui/button', () => ({
   Button({
@@ -295,7 +270,6 @@ class Backend {
   restore() {
     this.fault = undefined
     this.remaining = 0
-    // Do not close the socket or force a refetch: recovery is the client's job.
   }
   disconnect() {
     this.healthy = false
@@ -348,7 +322,6 @@ class Backend {
           .slice(index + 1)
           .forEach((value, i) => stream.push(log(index + i + 2, value)))
       } else {
-        // Only an HTTP snapshot can supply this row. It predates registration.
         this.rows.unshift(row(`snapshot-${this.streams.length}`, ++this.clock))
       }
     }
@@ -380,8 +353,6 @@ class Backend {
       this.injected.push(call)
       if (fault === 'snapshot-timeout') return waitForAbort(signal)
       if (fault === 'first-timeout') {
-        // The native query uses the transport's deadline. The independent SSE
-        // snapshot above must instead be cancelled by its own AbortController.
         await delay(30_000, signal)
         throw new DOMException('Transport timed out', 'TimeoutError')
       }
@@ -392,8 +363,6 @@ class Backend {
   }
 }
 
-// Minimal DOM surface for ReactDOM in the repository's Node Vitest environment.
-// No event dispatch or layout emulation is needed for the button callback.
 function node(tag: string) {
   return Object.assign(new EventTarget(), {
     nodeType: tag === '#text' ? 3 : 1,
@@ -466,13 +435,11 @@ async function tick(ms = 0, action?: () => void) {
     action?.()
     await vi.advanceTimersByTimeAsync(ms)
   })
-  // Let React effects and TanStack's scheduled observer notifications both commit.
   await act(async () => {
     await vi.advanceTimersByTimeAsync(1)
   })
 }
 
-// Let committed renders reconfigure the real query observer between timers.
 async function advance(ms: number) {
   const end = Date.now() + ms
   while (Date.now() < end) await tick(Math.min(250, end - Date.now()) - 1)
@@ -561,7 +528,6 @@ async function mount(api: Backend, fullscreen: boolean, autoRefresh = true) {
     rows,
     pollMs: fullscreen ? 3000 : 5000,
     retry: () => tick(5, () => retryClick?.()),
-    // Exercise a new native read on the same mounted page, as after a reset.
     reset: () =>
       tick(10, () => {
         void qc.resetQueries({ queryKey: key, exact: true })
@@ -577,8 +543,6 @@ type Host = Awaited<ReturnType<typeof mount>>
 
 async function checkVisibility(h: Host, fault: Fault, random: () => number) {
   const { api } = h
-  // A previous 503 can leave a 60s probe pending. Start A at insertion after
-  // the new transport fault has actually been exercised, not during that wait.
   const until = Date.now() + 65_000
   while (!api.injected.length && Date.now() < until) await advance(100)
   expect(
@@ -595,7 +559,6 @@ async function checkVisibility(h: Host, fault: Fault, random: () => number) {
       .soft(h.rows(), `A: ${name} invisible at T + ${h.pollMs}ms + 1500ms`)
       .toContain(name)
   }
-  // First marker during a finite fault, before even the fastest 800ms retry.
   await advance(20 + Math.floor(random() * 420))
   await measure(`${fault}-early`)
   if (isRead(fault)) {
@@ -604,8 +567,6 @@ async function checkVisibility(h: Host, fault: Fault, random: () => number) {
     if (fault === 'snapshot-timeout')
       expect(api.injected[0].signal?.aborted).toBe(true)
   } else {
-    // The second insertion samples a different phase of the polling interval.
-    // Keep the fault active across both deadlines, including repeated EOFs.
     await advance(1 + Math.floor(random() * h.pollMs * 2))
     await measure(`${fault}-late`)
   }
@@ -615,8 +576,6 @@ async function checkRecovery(h: Host) {
   const { api } = h
   api.restore()
   await advance(recoveryMs)
-  // A healthy subscription must both deliver a new SSE-only observation and
-  // have applied the current generation. Ordinary polling cannot pass this.
   const before = api.lists.length
   const subscriptions = api.streams.length
   await h.insert('live-proof')
@@ -629,8 +588,6 @@ async function checkRecovery(h: Host) {
     before
   )
   expect(api.streams).toHaveLength(subscriptions)
-  // Check two successive applied IDs through real reconnect URLs. A stale id
-  // would silently replay old rows even if row-key dedup hid the regression.
   for (const name of ['first-resume', 'second-resume']) {
     const cursor = api.cursor
     const count = api.streams.length
@@ -662,8 +619,6 @@ describe('#4669 v5', () => {
       if (isRead(first)) api.begin(first)
       const h = await mount(api, seed === 4671)
       if (!isRead(first)) {
-        // Force the resumed path. A cursorless short stream can mask lost
-        // visibility by reloading page one on every connected comment.
         await h.insert('anchor')
         expect(h.rows()).toContain('anchor')
         api.begin(first)
@@ -672,8 +627,6 @@ describe('#4669 v5', () => {
       if (second !== 'single') {
         await advance(350 + Math.floor(random() * 2600))
         if (isRead(first) && !isRead(second)) {
-          // A failed bootstrap otherwise masks the second transport fault. Only
-          // after recording A as failed, let a manual retry unblock the next phase.
           if (!h.rows().length) {
             await h.retry()
             await advance(2500)

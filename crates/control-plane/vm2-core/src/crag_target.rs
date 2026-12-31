@@ -1,4 +1,3 @@
-//! Local CRAG Docker platform. ARM hosts can retain a legacy x86 wrap default.
 pub fn local_arch(host: &str, platform: &str) -> &'static str {
     let platform = platform.trim().to_ascii_lowercase();
     let arch = platform

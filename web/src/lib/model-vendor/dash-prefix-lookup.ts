@@ -1,6 +1,5 @@
 const hasOwn = Object.prototype.hasOwnProperty
 
-/** slug 精确命中 -> 逐段剥离末尾 dash 前缀回退(alibaba-coding-plan-cn -> alibaba);图标组件与云端 SVG 映射共用同一规则 */
 export function resolveByDashPrefix<T>(
   slug: string,
   map: Record<string, T>

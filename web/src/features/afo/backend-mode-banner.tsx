@@ -3,10 +3,6 @@ import { ExternalLink, Layers, FlaskConical } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { meQueryOptions } from '@/features/auth/queries'
 
-/**
- * Rendered inside AuthenticatedLayout when vm2api runs in `afo` backend mode.
- * Completely hidden in default `standalone` mode.
- */
 export function BackendModeBanner() {
   const me = useQuery(meQueryOptions())
   const afoMode = me.data?.afo_mode

@@ -1,11 +1,7 @@
 import { cn } from '@/lib/utils'
 
-/** 内核固定预开的 native 位，也是会话占位上限的硬上限。 */
 export const SEAT_CAP_MAX = 20
 
-/**
- * 会话占位格：实心 = 请求进行中，绿虚线 = 优先分配，空格 = 空闲可用会话占位。请求结束后不占格。
- */
 export function SeatCells({
   used,
   max,
@@ -15,7 +11,6 @@ export function SeatCells({
 }: {
   used: number
   max: number
-  /** 在第一个空格上画出「优先分配」标记。 */
   next?: boolean
   size?: 'sm' | 'md'
   className?: string

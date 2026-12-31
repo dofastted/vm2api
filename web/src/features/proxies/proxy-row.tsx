@@ -1,4 +1,10 @@
-import { type ComponentProps, type ReactNode, useRef, useState } from 'react'
+import {
+  type ComponentProps,
+  type ReactNode,
+  memo,
+  useRef,
+  useState,
+} from 'react'
 import { Link } from '@tanstack/react-router'
 import type { ProxyPoolRow } from '@/types/panel-proxy'
 import type { Vm, VmProxySnap } from '@/types/panel-vm'
@@ -152,7 +158,7 @@ function TooltipActionButton({
  * 一条代理一行：只放找节点时要扫的东西（名称、地区、状态、延迟、槽位绑定、绑了谁），
  * 单行约 40px。地址细节、错误、地理全文、全部操作在点名称展开的详情里。
  */
-export function ProxyRow({
+export const ProxyRow = memo(function ProxyRow({
   gemini,
   proxy,
   vms,
@@ -165,7 +171,9 @@ export function ProxyRow({
   actions,
   selected,
   onToggleSelect,
-  deferRender = false,
+  rowRef,
+  dataIndex,
+  rowIndex,
 }: {
   proxy: ProxyPoolRow
   vms: Vm[]
@@ -180,7 +188,9 @@ export function ProxyRow({
   selected?: boolean
   onToggleSelect?: (id: string, shiftKey?: boolean) => void
   gemini?: GeminiSeats | null
-  deferRender?: boolean
+  rowRef?: (el: HTMLLIElement | null) => void
+  dataIndex?: number
+  rowIndex?: number
 }) {
   const id = proxy.id || ''
   const { onBind, onUnbind, onProbe } = actions
@@ -225,8 +235,10 @@ export function ProxyRow({
 
   return (
     <li
+      ref={rowRef}
       id={`proxy-row-${id}`}
       role='none'
+      data-index={dataIndex}
       data-selected={selectable && selected ? 'true' : undefined}
       onMouseEnter={() => hover.set(id)}
       onMouseLeave={() => hover.set('')}
@@ -243,6 +255,7 @@ export function ProxyRow({
       }}
       onDrop={(e) => {
         setOver(false)
+        actions.onVmDragChange('')
         const vmId = e.dataTransfer.getData(VM_DRAG_TYPE)
         if (!accepts || !vmId || !onBind) return
         e.preventDefault()
@@ -250,8 +263,6 @@ export function ProxyRow({
       }}
       className={cn(
         'scroll-mt-24 transition-[background-color,opacity,box-shadow] duration-200',
-        deferRender &&
-          '[contain-intrinsic-size:auto_48px] [content-visibility:auto]',
         dead && 'bg-red-1/60',
         lit && !dragVm && 'bg-accent/40',
         open && !lit && 'bg-muted/25',
@@ -267,6 +278,7 @@ export function ProxyRow({
     >
       <div
         role='row'
+        aria-rowindex={rowIndex}
         className={cn(
           'flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-1.5 pointer-coarse:min-h-12 pointer-coarse:py-2.5',
           selectable ? PROXY_ROW_GRID_SELECT : PROXY_ROW_GRID
@@ -521,7 +533,7 @@ export function ProxyRow({
       ) : null}
     </li>
   )
-}
+})
 
 function ProxyMenuItems({
   proxy,

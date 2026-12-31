@@ -135,7 +135,6 @@ import {
 } from './gemini-operations'
 import { GeminiProxyPanel } from './gemini-proxy-panel'
 
-// 这几块只在打开某个环境后才用到，不进导入页和环境弹窗的首次下载。
 const GoogleAiPlanAccountCard = lazy(() =>
   import('@/features/settings/google-ai-plan-section').then((m) => ({
     default: m.GoogleAiPlanAccountCard,
@@ -297,9 +296,7 @@ export type GeminiComputerProfile = {
 }
 
 export type GeminiEnvironment = GeminiPanelEvidence & {
-  /** 服务端隐藏了订阅类型（受限视图）。 */
   plan_hidden?: boolean
-  /** 服务端附带的代理快照（受限视图没有代理池可查时用）。 */
   proxy_view?: VmProxySnap | null
   id: string
   slot_code?: string | null
@@ -383,7 +380,6 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   >
   last_inference?: GeminiInferenceStatus | null
   crag_license?: GeminiCragLicense | null
-  /** Post-login onboarding (absent on environments authorized before it existed). */
   onboarding?: GeminiOnboarding | null
   account: {
     state: 'ok' | 'partial' | 'error' | 'reauth_required'
@@ -454,7 +450,6 @@ const CRAG_LICENSE_SANDBOX_CODES = new Set([
   'gemini_crag_host_dir_missing',
 ])
 
-/** Host FD exhaustion (EMFILE/ENFILE) — not a seat/license binding problem. */
 const CRAG_LICENSE_HOST_RESOURCE_CODES = new Set([
   'gemini_host_resource_exhausted',
 ])
@@ -1562,7 +1557,6 @@ function GeminiDetails({
           <TabsTrigger value='test'>测试</TabsTrigger>
         ) : null}
       </TabsList>
-      {/* Keep the terminal and the active test attached when inspecting another tab. */}
       <TabsContent
         forceMount
         value='account'
@@ -1623,7 +1617,6 @@ export function GeminiLogin({
   const [loggedIn, setLoggedIn] = useState(false)
   const [credentialStepStarted, setCredentialStepStarted] = useState(false)
   const [authWaitTimedOut, setAuthWaitTimedOut] = useState(false)
-  // After the login frame the panel shows the onboarding progress instead of the terminal.
   const [onboarding, setOnboarding] = useState<{
     initial: GeminiOnboarding | null
   } | null>(null)
@@ -1942,7 +1935,6 @@ export function GeminiLogin({
                 'id' in result.environment
                   ? (result.environment as GeminiEnvironment)
                   : null
-              // Not released yet: init -> probe models -> first chat run before scheduling.
               setOnboarding({ initial: updated?.onboarding ?? null })
             }}
           />
@@ -2265,8 +2257,6 @@ export function GeminiEnvironments({
     () => proxyPool.filter((proxy) => isGeminiProxy(proxy)),
     [proxyPool]
   )
-  // Gemini seats per row (`bind_limit`), counted from this inventory.
-  // A new environment is only offered rows with a free seat.
   const seats = useMemo(
     () =>
       geminiSeats(
@@ -2294,7 +2284,6 @@ export function GeminiEnvironments({
   )
   const [accountImportParsedAt, setAccountImportParsedAt] = useState(0)
   const [reauthOpen, setReauthOpen] = useState(initialReauthOpen)
-  // Environment whose agy CLI login terminal is open inside the import flow.
   const [loginEnvId, setLoginEnvId] = useState<string | null>(null)
   const [deleteId, setDeleteId] = useState<string | null>(null)
   const [deleteInput, setDeleteInput] = useState('')
@@ -2323,8 +2312,6 @@ export function GeminiEnvironments({
         : null,
     [environment, proxyPool]
   )
-  // While an OAuth import is mid-flight/retrying, keep its own seat selectable so
-  // retrying with the same proxy or switching to another free proxy both work.
   const retrySeatEnvId =
     isImport && createdDraft && environment?.auth_state !== 'authorized'
       ? createdDraft.id
@@ -2392,8 +2379,6 @@ export function GeminiEnvironments({
   const handleSelectProxy = (nextProxyId: string) => {
     setProxyId(nextProxyId)
     setProxyPasteText('')
-    // The open terminal is bound to the old proxy; close it so the next
-    // start rebinds the environment before a new terminal opens.
     if (
       loginEnvId &&
       createdDraftRef.current &&
@@ -2765,8 +2750,6 @@ export function GeminiEnvironments({
     : !canInstall
       ? '请先安装并激活 Gemini 载荷后再使用 agy CLI 终端授权。'
       : null
-  // Keep the login terminal mounted until the authorized environment is in the
-  // cache, so the import summary replaces it without flashing the start form.
   const handleLoggedIn = (updated?: GeminiEnvironment | null) => {
     if (
       updated?.onboarding?.status !== 'completed' ||

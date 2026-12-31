@@ -169,13 +169,11 @@ describe('TimezonePicker custom mode transitions', () => {
       value = next
     })
 
-    // 1. Preset UTC starts collapsed with select showing UTC
     let html = renderPicker(value, onChange)
     expect(captured.select?.value).toBe('UTC')
     expect(captured.input).toBeNull()
     expect(html).not.toContain('aria-label="自定义时区"')
 
-    // 2. Selecting 自定义… from preset UTC reveals the custom input immediately
     captured.select?.onValueChange?.(VM_TIMEZONE_CUSTOM)
     expect(onChange).not.toHaveBeenCalled()
     html = renderPicker(value, onChange)
@@ -183,7 +181,6 @@ describe('TimezonePicker custom mode transitions', () => {
     expect(captured.input?.value).toBe('UTC')
     expect(html).toContain('aria-label="自定义时区"')
 
-    // 3. Typing a custom IANA zone keeps custom mode open with valid live clock
     captured.input?.onChange?.({ target: { value: 'Pacific/Auckland' } })
     expect(value).toBe('Pacific/Auckland')
     html = renderPicker(value, onChange)
@@ -192,7 +189,6 @@ describe('TimezonePicker custom mode transitions', () => {
     expect(html).toContain('aria-label="自定义时区"')
     expect(html).not.toContain('无效时区')
 
-    // 4. Clearing the custom input stays in custom mode and surfaces 无效时区
     captured.input?.onChange?.({ target: { value: '' } })
     expect(value).toBe('')
     html = renderPicker(value, onChange)
@@ -200,7 +196,6 @@ describe('TimezonePicker custom mode transitions', () => {
     expect(html).toContain('aria-label="自定义时区"')
     expect(html).toContain('无效时区')
 
-    // 5. Switching back to a preset clears custom mode and hides the input
     captured.select?.onValueChange?.('Asia/Shanghai')
     expect(value).toBe('Asia/Shanghai')
     html = renderPicker(value, onChange)
@@ -208,7 +203,6 @@ describe('TimezonePicker custom mode transitions', () => {
     expect(captured.input).toBeNull()
     expect(html).not.toContain('aria-label="自定义时区"')
 
-    // 6. Entering custom mode from Asia/Shanghai and returning to the same preset hides it again
     captured.select?.onValueChange?.(VM_TIMEZONE_CUSTOM)
     html = renderPicker(value, onChange)
     expect(captured.select?.value).toBe(VM_TIMEZONE_CUSTOM)

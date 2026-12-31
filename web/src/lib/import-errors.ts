@@ -1,14 +1,6 @@
 import { isApiError } from '@/lib/api'
 
-/**
- * 错误码 → 补充引导。只收录那些 gateway 原文不足以指导下一步的码。
- *
- * ⚠️ 故意**不收** `credential_mode_unsupported`：它是跨语义复用码，
- * 在「手动初装 400」「刷新凭证 400」下含义完全不同
- * （`官方初装只支持完整 OAuth` vs `Console API Key 不能刷新`），
- * 套一句固定文案必然在其中一处说错。这个码一律透传 gateway 的 message，
- * 并在 UI 上按来源提前禁用按钮，让用户根本触发不到。
- */
+// Do not map credential_mode_unsupported: reused across incompatible endpoints; pass gateway message through.
 const HINTS: Record<string, string> = {
   session_stale_relogin:
     'sessionKey 已失效：请重新登录 claude.ai 取新的 sessionKey 再导入。',

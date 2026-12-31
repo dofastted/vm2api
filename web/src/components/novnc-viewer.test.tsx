@@ -110,7 +110,6 @@ describe('NoVncViewer active-tab scoping and paste status', () => {
     )
   }
 
-  /** 画完的覆盖层上所有的「重新连接」按钮（hooks 已被替身接管，组件可以直接当函数调）。 */
   function reconnectButtons() {
     const out: Array<{ onClick?: () => void }> = []
     const walk = (node: unknown) => {
@@ -127,7 +126,6 @@ describe('NoVncViewer active-tab scoping and paste status', () => {
         out.push(element.props as { onClick?: () => void })
       walk(element.props?.children)
     }
-    // 当成一次渲染：游标从头数，副作用照 renderViewer 那样收集完再放回去，别重复登记
     state.cursor = 0
     state.refCursor = 0
     const effects = state.effects
@@ -191,13 +189,11 @@ describe('NoVncViewer active-tab scoping and paste status', () => {
     expect(state.rfb).not.toBeNull()
     expect(handleRef.current?.paste('before-connect')).toBe(false)
 
-    // Switch away from Desktop tab BEFORE VNC finishes connecting: connect must not steal focus.
     renderViewer({ active: false, handleRef, onClipboard })
     state.effects[0]?.()
     state.rfb?.listeners.get('connect')?.({})
     expect(state.rfb?.focus).not.toHaveBeenCalled()
 
-    // Hidden Desktop tab must not intercept paste on other tabs (e.g. Account / Terminal).
     const pastePrevent = vi.fn()
     docListeners.get('paste')?.({
       target: { tagName: 'DIV', isContentEditable: false },
@@ -207,13 +203,11 @@ describe('NoVncViewer active-tab scoping and paste status', () => {
     expect(pastePrevent).not.toHaveBeenCalled()
     expect(state.rfb?.clipboardPasteFrom).not.toHaveBeenCalled()
 
-    // Hidden Desktop ServerCutText updates preview state but does NOT overwrite local clipboard or toast.
     state.rfb?.listeners.get('clipboard')?.({ detail: { text: 'remote-x11' } })
     expect(onClipboard).toHaveBeenCalledWith('remote-x11')
     expect(writeText).not.toHaveBeenCalled()
     expect(toast.success).not.toHaveBeenCalled()
 
-    // Hidden Desktop tab must not intercept Cmd+C on other tabs (e.g. xterm canvas).
     const copyPrevent = vi.fn()
     const setData = vi.fn()
     docListeners.get('copy')?.({
@@ -224,7 +218,6 @@ describe('NoVncViewer active-tab scoping and paste status', () => {
     expect(copyPrevent).not.toHaveBeenCalled()
     expect(setData).not.toHaveBeenCalled()
 
-    // Switching back to active Desktop tab re-enables paste, copy, and live clipboard sync.
     renderViewer({ active: true, handleRef, onClipboard })
     state.effects[0]?.()
 
@@ -251,7 +244,6 @@ describe('NoVncViewer active-tab scoping and paste status', () => {
   })
 
   describe('first-connect retries', () => {
-    // 连接副作用用 window.setTimeout 排重连；这里把回调收进来手动触发，不依赖真实计时。
     const timers: Array<() => void> = []
     const onPhase = vi.fn()
     let lastCleanup: (() => void) | undefined
@@ -302,7 +294,6 @@ describe('NoVncViewer active-tab scoping and paste status', () => {
       expect(state.rfb).not.toBeNull()
       const first = state.rfb
 
-      // 伴生容器刚启动，VNC 套接字还没出现：对端在握手前直接关掉连接。
       first?.listeners.get('disconnect')?.({ detail: { clean: false } })
       expect(errors()).toEqual([])
       expect(onPhase).toHaveBeenLastCalledWith(
@@ -318,7 +309,6 @@ describe('NoVncViewer active-tab scoping and paste status', () => {
       state.rfb?.listeners.get('connect')?.({})
       expect(onPhase).toHaveBeenLastCalledWith('open', '')
 
-      // 连上之后再断开不重连：沿用原来的「桌面不可用：连接中断」。
       state.rfb?.listeners.get('disconnect')?.({ detail: { clean: false } })
       expect(errors()).toEqual([['error', '连接中断']])
       expect(timers).toHaveLength(1)
@@ -381,23 +371,19 @@ describe('NoVncViewer active-tab scoping and paste status', () => {
     first?.listeners.get('connect')?.({})
     expect(renderViewer({})).not.toContain('重新连接')
 
-    // 连上之后对端把连接掐了（不是正常断开）：报错，并给出重连入口
     first?.listeners.get('disconnect')?.({ detail: { clean: false } })
     const failed = renderViewer({})
     expect(failed).toContain('桌面不可用：连接中断')
     expect(failed).toContain('重新连接')
-    // 重连靠的是这个计数进了连接副作用的依赖项：点了之后依赖项变了，副作用才会重跑
     expect(state.effectDeps[1]).toContain(0)
     const [button] = reconnectButtons()
     button.onClick?.()
     renderViewer({})
     expect(state.effectDeps[1]).toContain(1)
 
-    // 旧连接收掉，重新申请票据、新建连接
     for (const cleanup of cleanups) cleanup?.()
     expect(first?.disconnect).toHaveBeenCalledTimes(1)
     cleanups = state.effects.map((effect) => effect())
-    // 新一轮连接刚起步时画面回到「正在连接」，上一轮的报错撤掉
     const connecting = renderViewer({})
     expect(connecting).toContain('正在连接桌面')
     expect(connecting).not.toContain('重新连接')

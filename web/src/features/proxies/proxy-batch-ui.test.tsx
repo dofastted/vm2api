@@ -9,7 +9,13 @@ import { ProxyBatchDialog } from './proxy-batch-dialog'
 import { proxyBatchPermissions } from './proxy-batch-model'
 import { ProxyEditDialog } from './proxy-edit-dialog'
 import { proxyMatchesAccount } from './proxy-gemini-seats'
-import { createProxyHover } from './proxy-hover'
+import {
+  bindVmDragCleanup,
+  createProxyHover,
+  findLocateTargetIndex,
+  PROXY_DESKTOP_ROW_HEIGHT,
+  scheduleLocateRequest,
+} from './proxy-hover'
 import { ProxyList } from './proxy-list'
 import {
   ANTHROPIC_TEXT_CLS,
@@ -940,5 +946,191 @@ describe('Round-2 proxy UX and a11y fixes', () => {
     )
     expect(editHtml).toContain('编辑代理')
     expect(editHtml).toContain('保存修改')
+  })
+
+  it('virtualizes large proxy lists instead of mounting all 1000 rows into DOM', () => {
+    const many: VmProxySnap[] = Array.from({ length: 1000 }, (_, i) => ({
+      id: `px-scale-${String(i).padStart(4, '0')}`,
+      label: `US-${i}`,
+      host: `198.51.${Math.floor(i / 250)}.${(i % 250) + 1}`,
+      port: 1080,
+      status: 'ok',
+      enabled: true,
+      bound_vm_ids: [],
+    }))
+    const html = wrap(
+      <ProxyList
+        all={many}
+        rows={many}
+        vms={[]}
+        vmById={new Map()}
+        ownerOf={new Map()}
+        poolLimit={5}
+        query=''
+        onQuery={() => undefined}
+        filter='all'
+        onFilter={() => undefined}
+        regionText=''
+        onClearRegion={() => undefined}
+        sortKey='status'
+        sortDir='asc'
+        onSort={() => undefined}
+        onSortKey={() => undefined}
+        onSortDir={() => undefined}
+        hover={createProxyHover()}
+        dragVm=''
+        pending={emptyPending}
+        actions={noopActions}
+      />
+    )
+    const mountedRows = html.match(/id="proxy-row-px-scale-/g)?.length ?? 0
+    expect(mountedRows).toBeGreaterThan(0)
+    expect(mountedRows).toBeLessThan(80)
+    expect(html).toContain('1000 条')
+    expect(html).toContain(
+      'role="table" aria-label="代理列表" aria-rowcount="1001"'
+    )
+    expect(html).toContain('role="row" aria-rowindex="1"')
+    expect(html).toContain('role="row" aria-rowindex="2"')
+    expect(html).toContain('role="row" aria-rowindex="3"')
+
+    const small = many.slice(0, 12)
+    const smallHtml = wrap(
+      <ProxyList
+        all={small}
+        rows={small}
+        vms={[]}
+        vmById={new Map()}
+        ownerOf={new Map()}
+        poolLimit={5}
+        query=''
+        onQuery={() => undefined}
+        filter='all'
+        onFilter={() => undefined}
+        regionText=''
+        onClearRegion={() => undefined}
+        sortKey='status'
+        sortDir='asc'
+        onSort={() => undefined}
+        onSortKey={() => undefined}
+        onSortDir={() => undefined}
+        hover={createProxyHover()}
+        dragVm=''
+        pending={emptyPending}
+        actions={noopActions}
+      />
+    )
+    expect(smallHtml.match(/id="proxy-row-px-scale-/g)?.length).toBe(12)
+    expect(smallHtml).toContain('aria-rowcount="13"')
+    expect(smallHtml).toContain('aria-rowindex="13"')
+  })
+
+  it('waits for deferred rows, survives canceled rAF, and deduplicates only after scrolling runs', () => {
+    const handledSeq = { current: 0 }
+    const req = { id: 'px-target', seq: 1 }
+    const filtered: VmProxySnap[] = [{ id: 'px-other' } as VmProxySnap]
+    const full: VmProxySnap[] = [
+      { id: 'px-other' } as VmProxySnap,
+      { id: 'px-target' } as VmProxySnap,
+    ]
+    const frames = new Map<number, () => void>()
+    let nextFrameId = 1
+    const scheduleFrame = (cb: () => void) => {
+      const id = nextFrameId++
+      frames.set(id, cb)
+      return id
+    }
+    const cancelFrame = (id: number) => {
+      frames.delete(id)
+    }
+    const onLocate = vi.fn()
+
+    expect(findLocateTargetIndex(req, filtered, handledSeq.current)).toBe(-1)
+    expect(
+      scheduleLocateRequest(
+        req,
+        filtered,
+        handledSeq,
+        onLocate,
+        scheduleFrame,
+        cancelFrame
+      )
+    ).toBeUndefined()
+    expect(handledSeq.current).toBe(0)
+
+    const cancelFirst = scheduleLocateRequest(
+      req,
+      full,
+      handledSeq,
+      onLocate,
+      scheduleFrame,
+      cancelFrame
+    )
+    expect(cancelFirst).toBeTypeOf('function')
+    expect(handledSeq.current).toBe(0)
+    cancelFirst?.()
+    expect(frames.size).toBe(0)
+    expect(onLocate).not.toHaveBeenCalled()
+
+    const cancelSecond = scheduleLocateRequest(
+      req,
+      full,
+      handledSeq,
+      onLocate,
+      scheduleFrame,
+      cancelFrame
+    )
+    expect(cancelSecond).toBeTypeOf('function')
+    expect(handledSeq.current).toBe(0)
+    for (const cb of Array.from(frames.values())) cb()
+    expect(onLocate).toHaveBeenCalledTimes(1)
+    expect(onLocate).toHaveBeenCalledWith(1, 'px-target')
+    expect(handledSeq.current).toBe(1)
+
+    expect(
+      scheduleLocateRequest(
+        req,
+        full,
+        handledSeq,
+        onLocate,
+        scheduleFrame,
+        cancelFrame
+      )
+    ).toBeUndefined()
+    expect(onLocate).toHaveBeenCalledTimes(1)
+    expect(PROXY_DESKTOP_ROW_HEIGHT).toBeGreaterThanOrEqual(52)
+  })
+
+  it('clears dragged VM on dragend, drop, Escape, and button-released pointermove', () => {
+    const listeners = new Map<string, Set<(e: Event) => void>>()
+    const target = {
+      addEventListener: (type: string, fn: (e: Event) => void) => {
+        const set = listeners.get(type) ?? new Set()
+        set.add(fn)
+        listeners.set(type, set)
+      },
+      removeEventListener: (type: string, fn: (e: Event) => void) => {
+        listeners.get(type)?.delete(fn)
+      },
+    }
+    const emit = (type: string, init: Record<string, unknown> = {}) => {
+      for (const fn of listeners.get(type) ?? []) fn(init as unknown as Event)
+    }
+    const onClear = vi.fn()
+    const detach = bindVmDragCleanup(target, onClear)
+
+    emit('pointermove', { buttons: 1 })
+    emit('keydown', { key: 'a' })
+    expect(onClear).not.toHaveBeenCalled()
+
+    emit('pointermove', { buttons: 0 })
+    emit('keydown', { key: 'Escape' })
+    emit('dragend')
+    emit('drop')
+    expect(onClear).toHaveBeenCalledTimes(4)
+
+    detach()
+    emit('dragend')
+    expect(onClear).toHaveBeenCalledTimes(4)
   })
 })

@@ -27,7 +27,6 @@ export type ExportWindow = '' | '1h' | '6h' | '24h' | '7d'
 export type ExportOptions = {
   format: 'jsonl' | 'csv'
   scope: ExportScope
-  /** 仅 scope='errors' 时生效；空 = 全部错误类。 */
   errorClass: string
   window: ExportWindow
   includeMuted: boolean
@@ -79,10 +78,6 @@ function ScopeOption({
   )
 }
 
-/**
- * 导出筛选对话框：JSONL/CSV 共用一套范围选择。
- * 后端 `GET /request-logs/export` 上限 5000 条，超出按最新截断（响应头回报）。
- */
 export function ExportDialog({
   currentErrorClass,
   open,
@@ -92,9 +87,7 @@ export function ExportDialog({
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
-  /** 「跟随当前筛选」的说明文案，由页面根据当前筛选态拼出。 */
   currentSummary: string
-  /** 当前筛选已选定的错误类，由页面传入；没有选定时为 undefined。 */
   currentErrorClass?: string
   onExport: (opts: ExportOptions) => Promise<void>
 }) {

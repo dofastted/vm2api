@@ -97,7 +97,6 @@ describe('resolveSubscriptionExpiry', () => {
     expect(stale?.tone).toBe('caution')
     expect(stale?.badgeText).toBe('11-26 · 待刷新')
 
-    // Additional paid OpenAI plans (go/prolite/business/enterprise/edu variants) remain live.
     for (const planType of [
       'go',
       'prolite',
@@ -111,7 +110,6 @@ describe('resolveSubscriptionExpiry', () => {
       expect(res?.badgeText).toBe('11-26 · 待刷新')
     }
 
-    // Downgraded to free tiers, missing token, dead cred, or manual expiry remains hard expired.
     for (const planType of ['free', 'free_workspace', 'guest']) {
       expect(
         resolveSubscriptionExpiry({ ...vm, plan_type: planType }, NOW)

@@ -27,8 +27,6 @@ import {
 import { isMobileViewport } from '@/lib/mobile-viewport'
 import type { NavGroup, SidebarData } from '../types'
 
-// 监控组对应 claude-code-hub 的 仪表盘 / 使用记录：
-// 总览看集群健康，统计看趋势与排行，日志看逐条请求。账号限额在虚拟机列表的用量窗口。
 const ALL_GROUPS: NavGroup[] = [
   {
     title: '监控',
@@ -77,7 +75,6 @@ const ALL_GROUPS: NavGroup[] = [
   },
 ]
 
-/** 主干分组加上扩展的侧栏条目：同名分组追加到末尾，没有时新建分组。 */
 export function allNavGroups(
   exts: readonly WebExtension[] = extensions
 ): NavGroup[] {
@@ -111,10 +108,6 @@ export function navGroupsFor(
     .filter((group) => group.items.length > 0)
 }
 
-/**
- * 当前账号的侧栏 / 命令菜单。`me` 为空表示 `/api/panel/me` 还没返回：什么都不显示，
- * 而不是先闪出全部分组；角色不明时同样是空表（见 `normalizeMeViews`）。
- */
 export function visibleNavGroups(
   me:
     | { role?: string | null; views?: readonly string[] | null }
@@ -125,10 +118,6 @@ export function visibleNavGroups(
   return navGroupsFor(normalizeMeViews(me.role, me.views))
 }
 
-/**
- * Landing page for a role: 总览, else 虚拟机, else its first sidebar page.
- * On a phone 待办 comes first.
- */
 export function homePathFor(
   views?: readonly string[] | null,
   mobile = isMobileViewport()

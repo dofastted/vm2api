@@ -1,19 +1,4 @@
 #!/usr/bin/env node
-/**
- * Fail-closed secret, plaintext-core, and managed-settings gate for custom Debian 13 OS
- * rootfs directories and OCI tar / tar.gz layer archives.
- *
- * Enforces:
- *   1. Zero plaintext crag-v2-core / craggemini-core ELF binaries (by name, hash, or CRAG dir whitelist).
- *   2. Zero private keys / payload keys / master keys (PEM private blocks, payload-key.json, crag-master.code, CRAGK1).
- *   3. Zero slot credentials / device licenses (.credentials.json, .claude.json, device.json, crag-host-machine-id).
- *   4. Zero loose .mjs/.cjs/.js/.rs/.ts source files or unauthorized symlinks inside CRAG package directories.
- *   5. Zero legacy glibc239/ private dynamic-linker bundles in Debian 13 custom OS images.
- *   6. Self-Probe-safe /etc/claude-code/managed-settings.json & managed-settings.d/*.json
- *      (forbids all 13 FORBIDDEN_PRESET_ENV_KEYS and non-empty /etc/claude-code/CLAUDE.md).
- *   7. Zero baked SSH host keys (etc/ssh/ssh_host_*_key*); read-only etc/ssh/sshd_config.kin
- *      and non-CRAG usr/local/bin/claude symlink are permitted.
- */
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -23,9 +8,6 @@ import { fileURLToPath } from 'node:url'
 const ELF_MAGIC = Buffer.from([0x7f, 0x45, 0x4c, 0x46])
 const MAX_TEXT_SCAN_BYTES = 512 * 1024
 
-// Must stay 1:1 aligned with `FORBIDDEN_PRESET_ENV_KEYS` in
-// `crates/control-plane/vm2-slot/src/identity/projection.rs` and
-// `local-src/kin-computer/pc_profile_engine.py`.
 export const FORBIDDEN_MANAGED_ENV_KEYS = Object.freeze([
   'CLAUDE_CODE_ATTRIBUTION_HEADER',
   'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST',

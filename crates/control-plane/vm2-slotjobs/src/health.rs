@@ -1,22 +1,14 @@
-//! Kernel health predicates over the kernel's `/health` JSON:
-//! transport/rust-kernel-client.mjs `rustKernelProcessUp` :1058, `rustKernelCliReady` :1066,
-//! `rustKernelBusy` :1079, `rustKernelNeedsRestart` :1103; protocol/crag-print-prompt.mjs
-//! `namedKernel` :45 / `cragV2KernelActive` :67 (health only); transport/kernel-watchdog.mjs
-//! `rustKernelPrincipalDrifted` :160; transport/rust-kernel-supervisor.mjs `kernelJobsRunning` :715.
-
 use serde_json::Value;
 use vm2_slot::engine::{normalize_crag_kernel_version, normalize_kernel_dataplane};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue, js_string_to_number, js_trim};
 use vm2_slot::json_bridge::from_serde;
 
-/// `WRAP_SLOT_MAX` (`KERNEL_NATIVE_SLOT_COUNT`).
 pub const WRAP_SLOT_MAX: f64 = 20.0;
 
 fn get<'a>(h: Option<&'a Value>, k: &str) -> Option<&'a Value> {
     h.and_then(|v| v.get(k))
 }
 
-/// JS truthiness of a JSON value (`undefined` = `None`).
 pub fn truthy(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => false,
@@ -27,7 +19,6 @@ pub fn truthy(v: Option<&Value>) -> bool {
     }
 }
 
-/// `Number(v)` (`undefined` → NaN).
 pub fn num(v: Option<&Value>) -> f64 {
     match v {
         None => f64::NAN,
@@ -41,7 +32,6 @@ pub fn num(v: Option<&Value>) -> f64 {
     }
 }
 
-/// `Number.isInteger(v)`.
 fn is_integer(v: Option<&Value>) -> bool {
     matches!(v, Some(Value::Number(n)) if n.as_f64().is_some_and(|x| x.is_finite() && x.fract() == 0.0))
 }
@@ -53,7 +43,6 @@ fn is_false(v: Option<&Value>) -> bool {
     matches!(v, Some(Value::Bool(false)))
 }
 
-/// `String(v ?? '')` for a truthy-or-not JSON value.
 pub fn js_string(v: Option<&Value>) -> String {
     match v {
         None | Some(Value::Null) => String::new(),
@@ -62,7 +51,6 @@ pub fn js_string(v: Option<&Value>) -> String {
     }
 }
 
-/// `rustKernelProcessUp(health)`.
 pub fn process_up(h: Option<&Value>) -> bool {
     let Some(h) = h.filter(|h| !h.is_null()) else {
         return false;
@@ -76,7 +64,6 @@ pub fn process_up(h: Option<&Value>) -> bool {
     h.get("engine").and_then(Value::as_str) == Some("rust") || truthy(h.get("worker_version"))
 }
 
-/// `rustKernelCliReady(health)`.
 pub fn cli_ready(h: Option<&Value>) -> bool {
     if is_false(get(h, "ready")) || is_false(get(h, "license_valid")) {
         return false;
@@ -90,7 +77,6 @@ pub fn cli_ready(h: Option<&Value>) -> bool {
     }
 }
 
-/// `namedKernel(health)`: `"crag-v2"`, `"cli-node"` or `""`.
 fn named_kernel(h: Option<&Value>) -> &'static str {
     let Some(h @ Value::Object(_)) = h else {
         return "";
@@ -120,12 +106,10 @@ fn named_kernel(h: Option<&Value>) -> &'static str {
     }
 }
 
-/// `cragV2KernelActive({ health })`.
 pub fn crag_v2_active(h: Option<&Value>) -> bool {
     named_kernel(h) == "crag-v2"
 }
 
-/// `rustKernelBusy(health)`.
 pub fn busy(h: Option<&Value>) -> bool {
     if !process_up(h) {
         return false;
@@ -158,7 +142,6 @@ fn finite_number(v: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// `rustKernelNeedsRestart(health)`.
 pub fn needs_restart(h: Option<&Value>) -> bool {
     if !process_up(h) || is_false(get(h, "healthy")) {
         return true;
@@ -167,7 +150,6 @@ pub fn needs_restart(h: Option<&Value>) -> bool {
         && num(get(h, "closed_slots")) > 0.0
 }
 
-/// `rustKernelPrincipalDrifted(vm, health)`.
 pub fn principal_drifted(vm: &JsObject, h: Option<&Value>) -> bool {
     if !process_up(h) {
         return false;
@@ -187,7 +169,6 @@ pub fn principal_drifted(vm: &JsObject, h: Option<&Value>) -> bool {
     !expected.is_empty() && !locked.is_empty() && expected != locked
 }
 
-/// The locked principal for the drift reason text (`'unknown'` when absent).
 pub fn locked_principal(h: Option<&Value>) -> String {
     let v = get(h, "principal_account_uuid")
         .filter(|v| truthy(Some(v)))
@@ -199,7 +180,6 @@ pub fn locked_principal(h: Option<&Value>) -> String {
     }
 }
 
-/// The slot count the running kernel reports: `capacity` (crag) or its native host's `slots` (wrap).
 pub fn running_slots(h: Option<&Value>) -> Option<f64> {
     let slots = num(match get(h, "capacity") {
         None | Some(Value::Null) => h?.pointer("/memory/native_host/slots"),
@@ -208,8 +188,6 @@ pub fn running_slots(h: Option<&Value>) -> Option<f64> {
     (process_up(h) && slots > 0.0 && slots.fract() == 0.0).then_some(slots)
 }
 
-/// `kernelJobsRunning(exec, health)`; `configured` = kernel.json `slots_per_worker`, for a kernel
-/// that does not report its own count (the file may already hold the count of the next start).
 pub fn jobs_running(h: Option<&Value>, configured: Option<f64>) -> f64 {
     if !process_up(h) {
         return 0.0;
@@ -248,7 +226,6 @@ pub fn jobs_running(h: Option<&Value>, configured: Option<f64>) -> f64 {
     (total - ready - closed).max(0.0)
 }
 
-/// `Number(current?.active || 0) + Number(current?.waiting || 0) + Number(current?.active_requests || 0)`.
 pub fn active_jobs(h: Option<&Value>) -> f64 {
     ["active", "waiting", "active_requests"]
         .iter()
@@ -259,7 +236,6 @@ pub fn active_jobs(h: Option<&Value>) -> f64 {
         .sum()
 }
 
-/// The kernel answered, so a missing explanation is not evidence that it exited.
 pub fn unhealthy_reason(h: Option<&Value>) -> String {
     for k in ["unhealthy_reason", "error"] {
         let v = get(h, k);

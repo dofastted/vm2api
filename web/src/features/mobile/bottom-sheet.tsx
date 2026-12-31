@@ -8,13 +8,8 @@ import * as Dialog from '@radix-ui/react-dialog'
 import { X } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
-/** 往下拖过这么多就关。 */
 const CLOSE_AT = 90
 
-/**
- * 从下方升起的面板。拖动条和标题行都能往下拉来关闭；关闭一律走 `onOpenChange`，
- * 调用方用 `useCloseGuard` 拦下时面板会弹回原位。
- */
 export function BottomSheet({
   open,
   onOpenChange,
@@ -60,7 +55,6 @@ export function BottomSheet({
       return
     }
     onOpenChange(false)
-    // 真关上了就从手指松开的位置接着滑走；被拦下的弹回去。
     requestAnimationFrame(() => {
       if (ref.current?.dataset.state === 'open') shift(0)
     })
@@ -75,7 +69,6 @@ export function BottomSheet({
           data-dragging={dragging ? '' : undefined}
           className={cn('vm-ed m-sheet', className)}
           {...(description ? {} : { 'aria-describedby': undefined })}
-          // 聚焦面板本身，免得一打开就停在某个按钮上。
           onOpenAutoFocus={(e) => {
             e.preventDefault()
             ref.current?.focus({ preventScroll: true })

@@ -7,7 +7,6 @@ type Authorization = {
     'unverified' | 'authorizing' | 'authorized' | 'reauth_required' | 'disabled'
   auth_method: 'oauth' | 'api_key'
   oauth_imported?: boolean
-  /** Post-login onboarding; absent on environments authorized before it existed. */
   onboarding?: { status: 'pending' | 'running' | 'completed' | 'failed' } | null
 }
 
@@ -57,10 +56,6 @@ export function isGeminiAuxTabModel(model?: string | null): boolean {
   return /^tab_/i.test(String(model || '').trim())
 }
 
-/**
- * Business / Workspace Team plans (e.g. `ws-gemini-teams-premium-tier`) do not expose
- * proactive quota buckets; availability is determined reactively from actual upstream responses.
- */
 export function isGeminiQuotaUnprobeable(
   environment?: {
     auth_method?: 'oauth' | 'api_key'
@@ -424,9 +419,6 @@ const INFERENCE_ERROR_LABELS: Readonly<Record<string, string>> = {
   license_payload_key_mismatch: 'CRAGGemini 许可与当前载荷版本不匹配',
   license_unconfigured: 'CRAGGemini 订阅未配置',
   gemini_subscription_sync_pending: 'CRAGGemini 宿主订阅同步中',
-  // Rust 健康状态管理原样写进 account_health.reason / runtime_fault 的代码：
-  // reauth_required、model_test_pending、transport_error 由 credential-health 写入；
-  // 大写代码是模型测试失败时的 upstream_reason（gateway quota_headers 提取）。
   QUOTA_EXHAUSTED: '模型额度已用完',
   RESOURCE_EXHAUSTED: '模型额度已用完',
   MODEL_CAPACITY_EXHAUSTED: 'Google 模型容量不足（503）',
@@ -843,10 +835,6 @@ function isFutureOrOpenReset(
   return !Number.isFinite(ms) || ms > now
 }
 
-/**
- * Single source of truth for per-model availability & tightest quota reading across
- * VM list cells and Gemini environment detail drawers.
- */
 export function geminiModelAvailability(
   environment: {
     models?: readonly string[]
@@ -1557,7 +1545,6 @@ export function geminiAccountStatus(
   const availability: PoolAvailabilityState =
     environment.availability_state ?? 'unavailable'
   const restricted = environment.restricted === true
-  // 只翻译显示用的原因，判断仍读原始代码；查不到中文就显示原始代码。
   const reasonLabel = (code?: string | null) =>
     code && Object.prototype.hasOwnProperty.call(INFERENCE_ERROR_LABELS, code)
       ? INFERENCE_ERROR_LABELS[code]

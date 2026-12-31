@@ -7,11 +7,6 @@ function num(v: unknown): number {
 
 export type VmTodayCounts = { requests: number; input: number; output: number }
 
-/**
- * 今日请求 / 入 / 出。槽位上的 today_* 与详情 billing.today 同源；
- * 槽位没带出 token 时退回 billing.today，再退回 today_tokens 减其余三项。
- * 不读 requests / tokens_in（那是累计计数）或 window_5h_requests。
- */
 export function vmTodayCounts(
   vm: Vm,
   billing?: Record<string, unknown> | null
@@ -42,10 +37,6 @@ type StartResponse = {
   }
 }
 
-/**
- * POST /start 的结果。容器起来但内核没就绪时后端仍回 200、boot.rust_ok=false，
- * 不能报成功。开机会按有无凭证重开调度，一并说明。
- */
 export function bootOutcome(data: unknown): { ok: boolean; message: string } {
   const res = (data || {}) as StartResponse
   if (res.boot?.rust_ok === false) {

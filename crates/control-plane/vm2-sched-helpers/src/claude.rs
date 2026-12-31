@@ -1,5 +1,3 @@
-//! Claude quota rows, probe flights and new-session limits belong to a subscription.
-
 use serde_json::{Map, Value};
 use std::borrow::Borrow;
 
@@ -10,7 +8,6 @@ fn text(value: Option<&Value>) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Accept both the raw slot and the flattened panel/scheduler summary. UUIDs contain no colon.
 pub fn account_session_key_for_vm(vm: &Value) -> String {
     let field = |key: &str| text(vm["claude"].get(key)).or_else(|| text(vm.get(key)));
     let Some(account) = field("account_uuid") else {

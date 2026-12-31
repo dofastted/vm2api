@@ -1,11 +1,3 @@
-//! crs-persona.mjs:1006 `personaPreviewVars({ timezone, model })` and the official-prompt helpers
-//! it reaches (official-profiles.mjs `officialPromptShape`, `officialModelLine`,
-//! `renderOfficial303Guidance`, `buildOfficial303Environment`; official-cc-system-2.1.241.mjs
-//! `buildOverwriteEnvironmentSection` with the preview's facts only), lifted byte for byte out of
-//! vm2-dataplane `kernel::persona_hide` so the panel's `GET /api/panel/persona/preview-vars` does
-//! not need vm2-dataplane. The prompt texts are the same two embedded assets
-//! (`assets/persona-texts.json.gz`, `assets/persona-preview-texts.json.gz`).
-
 use serde_json::{Map, Value, json};
 use std::io::Read;
 use std::sync::LazyLock;
@@ -16,7 +8,6 @@ use vm2_jscompat::string::{lossy, w};
 
 type Lazy = LazyLock<JsRe>;
 
-/// A static ECMAScript regex copied from Node; a parse failure is a build-time bug.
 fn re(p: &str, f: &str) -> JsRe {
     match JsRe::new(p, f) {
         Ok(r) => r,
@@ -24,11 +15,8 @@ fn re(p: &str, f: &str) -> JsRe {
     }
 }
 
-// ----------------------------------------------------------------------------- texts
-
 static TEXTS_GZ: &[u8] = include_bytes!("../../assets/persona-texts.json.gz");
 
-/// The official prompt constants the preview reads (tests/golden/gen/extract-persona-texts.mjs).
 struct Texts {
     official_cli_version: String,
     cli_system: String,
@@ -80,7 +68,6 @@ const DYNAMIC_BOUNDARY: &str = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__";
 const INTERACTIVE_GUIDANCE_BULLET: &str = " - If you need the user to run a shell command themselves (e.g., an interactive login like `gcloud auth login`), suggest they type `! <command>` in the prompt \u{2014} the `!` prefix runs the command in this session so its output lands directly in the conversation.\n";
 const CONFIRM_ANCHOR: &str = "use a generic client name or ask the user.";
 
-/// official-profiles.mjs `MODEL_SENTENCE_CATALOG`.
 const MODEL_SENTENCE_CATALOG: &[(&str, &str, &str)] = &[
     ("claude-3-5-haiku", "Haiku 3.5", "February 2025"),
     ("claude-haiku-4", "Haiku 4.5", "February 2025"),
@@ -111,8 +98,6 @@ const MODEL_SENTENCE_CATALOG: &[(&str, &str, &str)] = &[
     ("claude-mythos-5-2", "Mythos 5.2", "June 2026"),
 ];
 
-// ----------------------------------------------------------------------------- regexes
-
 static BRACKET_TAIL: Lazy = Lazy::new(|| re(r"\[[^\]]*\]$", ""));
 static DATE_TAIL: Lazy = Lazy::new(|| re(r"-\d{8}$", ""));
 static ONE_M: Lazy = Lazy::new(|| re(r"\[1m\]$", "i"));
@@ -134,7 +119,6 @@ fn test(r: &Lazy, s: &str) -> bool {
     r.test(&w(s))
 }
 
-/// `String(v || '')`.
 fn s_or(v: Option<&Value>) -> String {
     if truthy(v) {
         to_js_string(v)
@@ -147,9 +131,6 @@ fn get<'a>(v: Option<&'a Value>, k: &str) -> Option<&'a Value> {
     v.and_then(|x| x.as_object()).and_then(|m| m.get(k))
 }
 
-// ----------------------------------------------------------------------------- official texts
-
-/// `parseCliVersion(input)`.
 fn parse_cli_version(input: Option<&Value>) -> String {
     match input {
         None | Some(Value::Null) => return T.official_cli_version.clone(),
@@ -163,13 +144,11 @@ fn parse_cli_version(input: Option<&Value>) -> String {
         .unwrap_or_else(|| T.official_cli_version.clone())
 }
 
-/// `sanitizeInboundCwd(raw)`.
 fn sanitize_inbound_cwd(raw: Option<&Value>) -> String {
     let mut v = trim(&s_or(raw)).to_owned();
     if (v.starts_with('\'') && v.ends_with('\'') || v.starts_with('"') && v.ends_with('"'))
         && !v.is_empty()
     {
-        // `value.slice(1, -1)`: a single quote character slices to ''.
         let inner = if v.len() >= 2 { &v[1..v.len() - 1] } else { "" };
         v = trim(inner).to_owned();
     }
@@ -182,7 +161,6 @@ fn sanitize_inbound_cwd(raw: Option<&Value>) -> String {
     v
 }
 
-/// `officialProjectSlug(cwd)`.
 fn official_project_slug(cwd: &str) -> String {
     let n = replace(&TRAIL_SLASH, &replace(&BACKSLASH, cwd, "/"), "");
     let s = replace(
@@ -200,7 +178,6 @@ fn official_project_slug(cwd: &str) -> String {
     }
 }
 
-/// `canonicalPromptModel(model)`.
 fn canonical_prompt_model(model: &str) -> String {
     let mut id = trim(model).to_lowercase();
     if let Some(i) = id.rfind('/') {
@@ -214,7 +191,6 @@ fn canonical_prompt_model(model: &str) -> String {
     }
 }
 
-/// `officialModelLine(model, { oneM })`.
 fn official_model_line(model: &str, one_m: bool) -> String {
     let raw = canonical_prompt_model(model);
     if raw == "auto" {
@@ -230,7 +206,6 @@ fn official_model_line(model: &str, one_m: bool) -> String {
     }
 }
 
-/// `resolveGuidanceTemplate(model)`.
 fn resolve_guidance_template(model: &str) -> String {
     let id = if model.is_empty() {
         String::new()
@@ -265,7 +240,6 @@ fn resolve_guidance_template(model: &str) -> String {
     text
 }
 
-/// `renderOfficial303Guidance({ cwd, entrypoint, model })`.
 fn render_official_303_guidance(cwd: Option<&Value>, entrypoint: &str, model: &str) -> String {
     let home = sanitize_inbound_cwd(cwd);
     let slug = official_project_slug(&home);
@@ -286,7 +260,6 @@ fn render_official_303_guidance(cwd: Option<&Value>, entrypoint: &str, model: &s
     text
 }
 
-/// `buildOfficial303Environment(env)`.
 fn build_official_303_environment(env: Option<&Value>) -> String {
     let cwd = sanitize_inbound_cwd(get(env, "cwd"));
     let os_v = trim(&s_or(get(env, "osVersion"))).to_owned();
@@ -318,11 +291,8 @@ fn build_official_303_environment(env: Option<&Value>) -> String {
     lines.join("\n")
 }
 
-// ----------------------------------------------------------------------------- persona preview
-
 static PREVIEW_GZ: &[u8] = include_bytes!("../../assets/persona-preview-texts.json.gz");
 
-/// The two constants only the console preview needs (tests/golden/gen/extract-preview-texts.mjs).
 struct PreviewTexts {
     full_agent_prompt_321: String,
     context_management: String,
@@ -339,7 +309,6 @@ static PT: LazyLock<PreviewTexts> = LazyLock::new(|| {
     }
 });
 
-/// official-profiles.mjs:128 / :137.
 const FULL_PROMPT_OPUS: [&str; 5] = [
     "claude-opus-4-0",
     "claude-opus-4-1",
@@ -349,7 +318,6 @@ const FULL_PROMPT_OPUS: [&str; 5] = [
 ];
 const LEAN_5_5_MODELS: [&str; 3] = ["claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"];
 
-/// `officialPromptShape(model)` (official-profiles.mjs:145): `full` or `lean`.
 pub fn official_prompt_shape(model: &str) -> &'static str {
     let id = canonical_prompt_model(model);
     if id.is_empty() {
@@ -386,7 +354,6 @@ static DN_HAIKU: Lazy = Lazy::new(|| re(r"haiku", "i"));
 static CUTOFF_56: Lazy = Lazy::new(|| re(r"(?:opus-5[-.]6|sonnet-5[-.]6)(?=-|$)", "i"));
 static CUTOFF_55: Lazy = Lazy::new(|| re(r"(?:sonnet-5-5|haiku-5-5)(?:-|$)", "i"));
 
-/// official-cc-system-2.1.241.mjs:97 `sanitizeEnvToken(raw, max)`.
 fn sanitize_env_token(raw: &str, max: usize) -> String {
     let v = trim(raw).to_owned();
     if v.is_empty() || len16(&v) > max || test(&CTRL, &v) || !test(&ENV_TOKEN, &v) {
@@ -395,7 +362,6 @@ fn sanitize_env_token(raw: &str, max: usize) -> String {
     v
 }
 
-/// official-cc-system-2.1.241.mjs:166 `displayNameForModel(modelId)`.
 fn display_name_for_model(model_id: &str) -> String {
     let id = model_id.split('[').next().unwrap_or("");
     for (r, name) in [
@@ -425,9 +391,6 @@ fn display_name_for_model(model_id: &str) -> String {
     }
 }
 
-/// official-cc-system-2.1.241.mjs:242 `buildOverwriteEnvironmentSection({ modelId, timezone, cwd: '' })`
-/// with the preview's facts only (no cwd / kernel / OS / platform / locale; git false; shell
-/// `unknown`).
 fn build_overwrite_environment_preview(model_id: &str, timezone: &str) -> String {
     let tz_value = sanitize_env_token(timezone, 64);
     let model_name = display_name_for_model(model_id);
@@ -453,9 +416,6 @@ fn build_overwrite_environment_preview(model_id: &str, timezone: &str) -> String
     )
 }
 
-/// crs-persona.mjs:1006 `personaPreviewVars({ timezone, model })`: the real template values of the
-/// console's system prompt preview (billing left out; request-scoped values stay placeholders).
-/// `timezone` / `model` are the route's validated values.
 pub fn persona_preview_vars(timezone: &str, model: &str) -> Value {
     let eff = trim(model).to_owned();
     let eff = if eff.is_empty() {
@@ -466,12 +426,9 @@ pub fn persona_preview_vars(timezone: &str, model: &str) -> Value {
     let shape = official_prompt_shape(&eff);
     let full = shape == "full";
     let empty_cwd = json!("");
-    // `buildOfficialEnvironmentSection(env, { sourceTexts: [], contextManagement: false })` with
-    // `env = { timezone, modelId }`: the timezone is a fact → `buildEnvironmentFromFacts`.
     let tz = sanitize_env_token(timezone, 64);
     let tz = if tz.is_empty() { "UTC".to_owned() } else { tz };
     let env_timezone_only = format!("# Environment\n - Timezone: {tz}");
-    // `buildOfficialContinuationText(env, [], { overwrite: true })`: no cwd, so no memory dir.
     let env_official = format!(
         "{}\n\n{}",
         T.continuation,

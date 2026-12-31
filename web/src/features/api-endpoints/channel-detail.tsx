@@ -98,15 +98,12 @@ export function ChannelDetail({
 }: {
   ep: ApiEndpoint
   proxies: VmProxySnap[] | undefined
-  /** 还没读到时为空，不能说「没有」。 */
   callers: ApiKeyItem[] | undefined
   inflight: number | undefined
   gateway: string
   tests: KeyTests
   ctx: StatusContext
-  /** 打开时直接展开这把的「换密钥」。 */
   openReplace?: string
-  /** 从引导过来修问题，修完要能回去。 */
   returnToGuide?: boolean
   onResume: () => void
   onDirty: (dirty: boolean) => void
@@ -124,7 +121,6 @@ export function ChannelDetail({
     models: modelNames(ep),
     screening: ep.risk_review_enabled === true,
   }
-  // 只记改过的，后台刷新回来的新值不会被旧草稿盖住。
   const [edit, setEdit] = useState<Edit>({})
   const form = { ...saved, ...edit }
   const connDirty =
@@ -169,7 +165,6 @@ export function ChannelDetail({
       ...('max' in patch ? { max: undefined } : {}),
       ...('models' in patch ? { models: undefined } : {}),
     }))
-    // 换了地址或认证，之前试的结果就不是这一套的了。
     if ('base_url' in patch || 'auth' in patch) clearTrials()
   }
 
@@ -328,7 +323,6 @@ export function ChannelDetail({
     setErrors((e) => ({ ...e, base_url: err.base_url }))
     return false
   }
-  // 行里显示的是当前地址的结果：试过没保存的就用试的。
   const rowCtx = connDirty
     ? { ...ctx, results: { ...ctx.results, ...tests.trials } }
     : ctx
@@ -475,7 +469,6 @@ export function ChannelDetail({
             try {
               await withKey(key.id, async () => {
                 await patchKey(ep.id, key.id, { proxy_id: proxyId })
-                // 换了出口，旧的测试结果作废。
                 tests.forget([key.id])
                 await refresh()
               })

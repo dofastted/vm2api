@@ -1,10 +1,3 @@
-//! Gateway OAuth: in-process refresh and queries, kin-oauth-auth login, panel-owned `credentials.json`,
-//! the single-writer credential refresh, the OAuth import flows, usage / reset-credit probes and the
-//! credential lifecycle write interface.
-//!
-//! [`refresh::RefreshCoordinator`] owns the slot serializer and host lock. The executor holds
-//! `credentials.json.lock` across the exchange and maintains the Go-compatible `.refresh-attempt` journal.
-
 pub mod auth_url;
 pub mod client_sync;
 pub mod contract;

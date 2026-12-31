@@ -57,7 +57,6 @@ const LAYER_BADGE_STYLE: Record<PromptLayerCategory, string> = {
   custom: 'bg-secondary text-secondary-foreground border-border/60',
 }
 
-/** 调用方占位高亮，其余原样。 */
 function highlight(text: string, marks: string[]): ReactNode[] {
   const needles = marks.filter(Boolean)
   const out: ReactNode[] = []
@@ -269,14 +268,12 @@ export function SystemPreview({
     return () => window.clearTimeout(timer)
   }, [copied])
 
-  // 等槽位列表回来再取常量，否则 env_official 会先按 UTC 渲染一遍。
   const vars = useQuery({
     ...personaPreviewVarsQueryOptions(timezone, previewModel),
     enabled: !dash.isLoading,
   })
 
   const envOn = isPresetEnvEnabled(compat, preset)
-  // 自定义档只有调用方内容和计费头，没有可扣除的注入段。
   const blocksMasked =
     preset !== 'custom' &&
     presetFlagEnabled(compat, 'usage_passthrough_presets', preset)

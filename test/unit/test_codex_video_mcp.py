@@ -165,7 +165,6 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
         )
         async with stdio_client(params) as pipes, ClientSession(*pipes) as client:
             await client.initialize()
-            # A child thread shares the session of its root conversation.
             for meta in ({'sessionId': 'root', 'threadId': 'child'}, {'threadId': 'only'}, None):
                 refused = await client.call_tool('get_metadata', {'path': str(self.clip)}, meta=meta)
                 self.assertTrue(refused.isError)

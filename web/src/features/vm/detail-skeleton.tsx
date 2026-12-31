@@ -1,7 +1,6 @@
 import { Skeleton } from '@/components/ui/skeleton'
 import { CardGridSkeleton } from '@/components/page-skeletons'
 
-/** 对应：操作条 → 6 个 tab → 概览 KPI 卡 + 两列分区卡。 */
 export function VmDetailSkeleton() {
   return (
     <div className='space-y-4'>

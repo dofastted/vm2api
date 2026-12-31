@@ -217,7 +217,6 @@ describe('/overview route loader', () => {
       '/api/panel/dashboard'
     )
 
-    // 仍在请求中时再次触发 loader，应复用在途请求而不重发。
     await runOverviewLoader(queryClient)
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
@@ -278,7 +277,6 @@ describe('/overview route loader', () => {
       views: ['overview', 'vm'],
     })
 
-    // 旧会话首次进入总览触发 401，session 被清理。
     overviewState.current = null
     runOverviewLoader(client)
     await client
@@ -287,7 +285,6 @@ describe('/overview route loader', () => {
       ?.promise?.catch(() => undefined)
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
-    // 模拟在登录页完成重新登录：写入新会话 token，清理并刷新 me 缓存，未手动清理 dashboard 缓存。
     stubSession(true)
     client.removeQueries({ queryKey: ['panel', 'me'] })
     client.setQueryData(['panel', 'me'], {
@@ -296,7 +293,6 @@ describe('/overview route loader', () => {
       views: ['overview', 'vm'],
     })
 
-    // 重新进入总览：loader 立即重发 dashboard 请求，页面自动恢复渲染。
     runOverviewLoader(client)
     renderToStaticMarkup(
       <QueryClientProvider client={client}>

@@ -1,14 +1,5 @@
-/**
- * Guest OS catalog. Images are pulled from a registry; the Dockerfiles under
- * docker/kin-os are the offline fallback and are tagged with the same ref.
- * KIN_OS_REGISTRY lets a self-hoster mirror them.
- *
- * kvm.image is the qemu runner; kvm.cloud_image is the official guest disk
- * baked into that runner at docker/kin-kvm build time (ARG CLOUD_IMAGE_URL).
- */
 export const OS_REGISTRY = String(process.env.KIN_OS_REGISTRY || 'ghcr.io/dofastted').replace(/\/+$/, '')
 
-/** Build context for kin-kvm runners (single Dockerfile + ARG CLOUD_IMAGE_URL). */
 export const KVM_BUILD_DIR = 'docker/kin-kvm'
 
 const CRAG_DEBIAN13_SPEC = {
@@ -47,9 +38,6 @@ export const OS_CATALOG = {
     dir: 'debian-12',
     kvm: {
       image: `${OS_REGISTRY}/kin-kvm-debian:12`,
-      // genericcloud's linux-image-cloud-amd64 omits 9p/9pnet_virtio. generic
-      // ships linux-image-amd64 with those modules, so first boot does not
-      // need a kernel swap + reboot (that path also broke sshd under TCG).
       cloud_image: 'https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-generic-amd64.qcow2',
     },
   },
@@ -77,7 +65,6 @@ export const OS_CATALOG = {
   },
 }
 
-// Keep `debian-13` lookup-compatible without duplicating `Object.keys(OS_CATALOG)` loops.
 Object.defineProperty(OS_CATALOG, 'debian-13', {
   value: CRAG_DEBIAN13_SPEC,
   enumerable: false,
@@ -108,7 +95,6 @@ export function kvmImageForKernel(kernel) {
   return (lookupOsSpec(kernel) || OS_CATALOG['ubuntu-24.04']).kvm.image
 }
 
-/** Build context dir name under docker/kin-os for the offline fallback. */
 export function buildDirForKernel(kernel) {
   return (lookupOsSpec(kernel) || OS_CATALOG['ubuntu-24.04']).dir
 }

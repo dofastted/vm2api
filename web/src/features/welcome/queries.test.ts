@@ -20,7 +20,6 @@ beforeEach(() => {
 
 const keys = [routingQueryOptions().queryKey, ...ACCOUNT_KEYS]
 
-/** 保存成功后，哪些已经读过的数据要重新读。 */
 async function staleAfter(input: OnboardingActionInput) {
   for (const key of keys) client.setQueryData(key, {})
   // eslint-disable-next-line react-hooks/rules-of-hooks

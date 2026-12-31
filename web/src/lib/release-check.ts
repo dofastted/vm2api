@@ -6,7 +6,6 @@ export interface LatestRelease {
   url: string
 }
 
-/** 取主版本号段比较；预发布/构建后缀不参与，避免把 1.4.9-rc 误判为新版。 */
 export function compareVersions(a: string, b: string): number {
   const parts = (v: string) =>
     v

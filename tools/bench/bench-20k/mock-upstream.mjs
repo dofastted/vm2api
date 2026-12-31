@@ -1,22 +1,4 @@
 #!/usr/bin/env node
-/**
- * High-throughput Anthropic / vm2api slot-kernel Mock Upstream Pool.
- *
- * Designed to sustain 20,000+ RPM × 400KB request bodies (~133 MB/s) without
- * becoming a bottleneck:
- *   - Multi-worker Node.js `cluster` mode (`--workers 4` default) + HTTP/1.1 keep-alive
- *   - Serves BOTH TCP (`http://127.0.0.1:<port>`) AND per-worker Unix domain sockets
- *     (`<sock-dir>/mock-w<i>.sock`) so vm2api's real `streamRustKernel` / `workerRequest`
- *     dataplane hits this mock over authentic HTTP-over-UDS without `KIN_CRS_MOCK=1`
- *   - Consumes full request body stream (counting bytesIn, zero full-JSON deep parse)
- *   - Streams real Anthropic SSE (`message_start` -> `content_block_start/delta/stop`
- *     -> `message_delta` with usage -> `message_stop`) with realistic unified rate-limit
- *     headers and `x-mock-upstream-ms` / `x-mock-ttft-ms`
- *   - Parameterized `--ttft-ms`, `--stream-ms`, `--fault-rate` (real 429 RPM / 502)
- *   - Exposes `GET /__stats`, `POST /__reset`, `POST /__config`, `GET /health`,
- *     `GET /internal/health`, `POST /internal/v1/cancel`, `POST /internal/v1/messages`,
- *     `POST /v1/messages`
- */
 import cluster from 'node:cluster'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -86,7 +68,6 @@ export function parseMockArgs(argv = []) {
   return opts
 }
 
-/** Deterministic, realistic Anthropic token usage derived from request byte size (no JSON parse). */
 function synthesizeUsage(bytesIn) {
   if (bytesIn >= 50_000) {
     const approxTokens = Math.max(10_000, Math.round(bytesIn / 4))
@@ -178,10 +159,6 @@ function readSmallBody(req, maxBytes = 64 * 1024) {
   })
 }
 
-/**
- * Drain an arbitrarily large request body stream without full JSON parsing.
- * Captures only the first 4 KiB to cheaply sniff `"model"` and `"stream":false`.
- */
 function drainRequestStream(req) {
   return new Promise((resolve, reject) => {
     let bytesIn = 0
@@ -206,10 +183,6 @@ function drainRequestStream(req) {
   })
 }
 
-/**
- * Create a self-contained mock upstream HTTP handler + state controller.
- * Used directly by single-process tests and inside every cluster worker.
- */
 export function createMockUpstreamController(options = {}) {
   const config = {
     nodes: clampInt(options.nodes, 200, 1, 2000),
@@ -419,7 +392,6 @@ export function createMockUpstreamController(options = {}) {
         return
       }
 
-      // Streaming Anthropic SSE response (used by both /internal/v1/messages and /v1/messages)
       const advertisedTotalMs = round2(ttftActual + streamTarget)
       res.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
@@ -646,10 +618,6 @@ function closeServer(server) {
   })
 }
 
-/**
- * Start a single-process mock upstream server (TCP + optional Unix domain socket).
- * For multi-worker cluster execution, launch this file as a CLI process with `--workers N`.
- */
 export async function startMockUpstream(options = {}) {
   const host = options.host || '127.0.0.1'
   const port = options.port ?? 0
@@ -696,7 +664,6 @@ export async function startMockUpstream(options = {}) {
 async function runCli() {
   const opts = parseMockArgs(process.argv.slice(2))
 
-  // Single-worker fast path (no cluster fork needed)
   if (opts.workers <= 1) {
     const handle = await startMockUpstream({
       host: opts.host,
@@ -731,7 +698,6 @@ async function runCli() {
     return
   }
 
-  // Multi-worker cluster mode
   if (cluster.isPrimary) {
     if (opts.sockDir) {
       fs.mkdirSync(opts.sockDir, { recursive: true })
@@ -741,7 +707,7 @@ async function runCli() {
       : []
 
     let reqSeq = 0
-    const pendingAgg = new Map() // aggId -> { resolve, replies: Map<wid, data>, timer, expected }
+    const pendingAgg = new Map()
     const readyWorkers = new Map()
     let boundPort = opts.port
     let announced = false
@@ -834,7 +800,6 @@ async function runCli() {
         }
         if (msg.type === 'config_req') {
           const patch = msg.patch || {}
-          // Split forceNextFaults so deterministic forced faults trigger exact total count across workers.
           const workers = liveWorkers()
           const forceList = Array.isArray(patch.forceNextFaults) ? patch.forceNextFaults : null
           const basePatch = { ...patch }
@@ -903,7 +868,6 @@ async function runCli() {
     return
   }
 
-  // Cluster worker
   const workerIdx = clampInt(process.env.MOCK_WORKER_IDX, 0, 0, 1024)
   const sockPath = String(process.env.MOCK_WORKER_SOCK || '')
   let ipcSeq = 0

@@ -1,12 +1,4 @@
-//! Account warm-up: the state machine of pool/account-warmup.mjs and the periodic engine of
-//! pool/warmup-monitor.mjs (`createWarmupMonitor`), behind [`WarmupWorld`].
-//!
-//! Each tick (Node `tick()`): the warming slots (`policy.warmup.started_at` truthy), one
-//! `scheduler_pools` read (+ members), then per slot the fatal / success counts from `usage_logs`,
-//! the decision, and the action under the slot lock (load → mutate → save → inherit RPM on
-//! graduation), the scheduler sync after a graduation and Node's log lines. The monitor only
-//! manages state it created: an operator clearing or retuning the pin wins. `warmup.enabled` gates
-//! new onboarding only (panel route); the monitor runs every warming slot regardless.
+//! `warmup.enabled` gates new onboarding only; the monitor drives all warming slots regardless.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -20,10 +12,8 @@ use crate::js::{
     trim, truthy,
 };
 
-/// `DEFAULT_WARMUP` (account-warmup.mjs:20).
 pub const DEFAULT_TARGET_RPM: f64 = 30.0;
 
-/// `normalizeWarmupConfig(raw)` (account-warmup.mjs:45).
 #[derive(Clone, Debug, PartialEq)]
 pub struct WarmupConfig {
     pub enabled: bool,
@@ -68,26 +58,21 @@ impl WarmupConfig {
         })
     }
 
-    /// `clampNum(config.interval_sec, 60, 3600, 600) * 1000` (the timer period).
     pub fn interval_ms(&self) -> f64 {
         clamp_num_f(self.interval_sec, 60.0, 3600.0, 600.0) * 1000.0
     }
 }
 
-/// `FATAL_ERROR_SQL` (account-warmup.mjs:59).
 pub const FATAL_ERROR_SQL: &str = "(error_code LIKE 'upstream_auth%' OR error_code LIKE 'oauth%'
   OR error_code IN ('refusal_guard','kernel_unavailable','upstream_forbidden')
   OR error_message LIKE '%organization%')";
 
-/// `warmupOf(vm)`: `policy.warmup` when it is an object with a truthy `started_at`.
 pub fn warmup_of(vm: &Value) -> Option<&Value> {
     let w = path(Some(vm), &["policy", "warmup"])?;
     (matches!(w, Value::Object(_) | Value::Array(_)) && truthy(at(Some(w), "started_at")))
         .then_some(w)
 }
 
-/// `pinnedRpmOf(vm)` (warmup-monitor.mjs:123): `policy.rpmOverride === true` with a positive
-/// finite `maxRpm`.
 pub fn pinned_rpm_of(vm: &Value) -> Option<f64> {
     let p = at(Some(vm), "policy").filter(|p| truthy(Some(p)))?;
     if at(Some(p), "rpmOverride") != Some(&Value::Bool(true)) {
@@ -97,7 +82,6 @@ pub fn pinned_rpm_of(vm: &Value) -> Option<f64> {
     (n.is_finite() && n > 0.0).then_some(n)
 }
 
-/// The world outside vm.json (`evaluateWarmup`'s snapshot).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     pub pinned_rpm: Option<f64>,
@@ -144,7 +128,6 @@ impl Decision {
     }
 }
 
-/// `evaluateWarmup(vm, snapshot, config)` (account-warmup.mjs:148).
 pub fn evaluate_warmup(vm: &Value, snap: &Snapshot, cfg: &WarmupConfig) -> Decision {
     let Some(w) = warmup_of(vm) else {
         return Decision::None;
@@ -152,7 +135,7 @@ pub fn evaluate_warmup(vm: &Value, snap: &Snapshot, cfg: &WarmupConfig) -> Decis
     let Some(pinned) = snap.pinned_rpm else {
         return Decision::Exit("operator_override");
     };
-    // `Number(pinnedRpm) !== Number(w.target_rpm)` (NaN never equals).
+    // NaN never equals, so missing `target_rpm` triggers Follow.
     if pinned != number(at(Some(w), "target_rpm")) {
         return Decision::Follow(pinned);
     }
@@ -169,7 +152,6 @@ pub fn evaluate_warmup(vm: &Value, snap: &Snapshot, cfg: &WarmupConfig) -> Decis
     Decision::Accumulate
 }
 
-/// `{ ...w }` mutable view of `vm.policy.warmup` (present: the caller checked `warmup_of`).
 fn warmup_mut(vm: &mut Value) -> &mut Map<String, Value> {
     match vm.pointer_mut("/policy/warmup") {
         Some(Value::Object(m)) => m,
@@ -184,7 +166,6 @@ fn policy_mut(vm: &mut Value) -> &mut Map<String, Value> {
     }
 }
 
-/// `pushEvent(w, event, now, maxEvents)`.
 fn push_event(w: &mut Map<String, Value>, event: Vec<(&str, Value)>, now: &str, max_events: f64) {
     let mut events = match w.get("events") {
         Some(Value::Array(a)) => a.clone(),
@@ -196,7 +177,6 @@ fn push_event(w: &mut Map<String, Value>, event: Vec<(&str, Value)>, now: &str, 
         e.insert(k.into(), v);
     }
     events.push(Value::Object(e));
-    // `events.length > maxEvents` → `slice(-maxEvents)` (maxEvents is an integer-valued clamp).
     if (events.len() as f64) > max_events {
         let keep = max_events.max(0.0) as usize;
         events = events.split_off(events.len() - keep.min(events.len()));
@@ -204,7 +184,6 @@ fn push_event(w: &mut Map<String, Value>, event: Vec<(&str, Value)>, now: &str, 
     w.insert("events".into(), Value::Array(events));
 }
 
-/// The outcome of `applyWarmupAction` (`result.applied` and the fields the monitor logs).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Applied {
     SkipMissing,
@@ -217,8 +196,6 @@ pub enum Applied {
     HoldFatal { deduped: bool },
 }
 
-/// `applyWarmupAction` steps between load and save on one record; returns what to save.
-/// `stamp` is `now` as ISO; `interval_minutes` the rounded tick length.
 pub fn apply_to_record(
     vm: &mut Value,
     decision: &Decision,
@@ -245,7 +222,6 @@ pub fn apply_to_record(
             (Applied::Follow(*t), true)
         }
         Decision::Exit(reason) => {
-            // clearWarmup: the exit event is computed for the caller only; the segment goes.
             policy_mut(vm).shift_remove("warmup");
             (Applied::Exit(reason), true)
         }
@@ -283,7 +259,6 @@ pub fn apply_to_record(
     }
 }
 
-/// `toIsoCutoff(value)` (warmup-monitor.mjs:34): `Err` is Node's `RangeError: Invalid time value`.
 pub fn to_iso_cutoff(v: Option<&Value>) -> Result<Option<String>, String> {
     match v {
         None | Some(Value::Null) => Ok(None),
@@ -314,7 +289,6 @@ pub fn to_iso_cutoff(v: Option<&Value>) -> Result<Option<String>, String> {
 
 const NON_CLAUDE_POOL_SCOPES: [&str; 4] = ["openai", "google", "gemini", "api"];
 
-/// `poolMemberVmIds(db)` over the two row sets (`members` is only read when needed, as in Node).
 pub async fn pool_member_vm_ids(
     world: &dyn WarmupWorld,
 ) -> Result<Option<HashSet<String>>, String> {
@@ -346,7 +320,6 @@ pub async fn pool_member_vm_ids(
     Ok(Some(out))
 }
 
-/// `isEnabledClaudeVm(vm)`.
 fn is_enabled_claude_vm(vm: &Value) -> bool {
     if vm2_slot::kind::is_codex_vm(&vm2_slot::json_bridge::from_serde(vm)) {
         return false;
@@ -360,42 +333,29 @@ fn is_enabled_claude_vm(vm: &Value) -> bool {
     st != "deleted" && st != "disabled"
 }
 
-/// `Math.max(0, x)` with JS NaN propagation.
 fn js_max0(x: f64) -> f64 {
     if x.is_nan() { f64::NAN } else { x.max(0.0) }
 }
 
-/// Everything the monitor touches (production: vm2d over the slot files, the slot queue, PG; tests:
-/// a scripted fake).
 pub trait WarmupWorld: Send + Sync {
-    /// `listVms` → `getVm(id) || vm` (full records).
     fn list(&self) -> Vec<Value>;
-    /// `SELECT id, COALESCE(enabled, 1) AS enabled, COALESCE(provider_scope, 'mixed') AS provider_scope FROM scheduler_pools`.
     fn pool_rows(&self) -> BoxFut<'_, Result<Vec<Value>, String>>;
-    /// `SELECT pool_id, node_id FROM scheduler_pool_members WHERE node_type = 'claude_vm' AND COALESCE(enabled, 1) = 1`.
     fn member_rows(&self) -> BoxFut<'_, Result<Vec<Value>, String>>;
-    /// `fatalCountSince` count (`created_at >= since AND FATAL_ERROR_SQL`).
     fn fatal_count<'a>(&'a self, vm_id: &'a str, since: &'a str)
     -> BoxFut<'a, Result<f64, String>>;
-    /// `successCountSince` count (`created_at >= cutoff AND SUCCESS_PRED`).
     fn success_count<'a>(
         &'a self,
         vm_id: &'a str,
         cutoff: &'a str,
     ) -> BoxFut<'a, Result<f64, String>>;
-    /// `withVmLock(vmPath, job)`: run `job` as the slot's single writer.
     fn locked<'a>(
         &'a self,
         vm_id: &'a str,
         job: BoxFut<'static, LockedOut>,
     ) -> BoxFut<'a, LockedOut>;
-    /// `loadVm(id)` (inside the lock).
     fn load<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, Option<Value>>;
-    /// `saveVm(vm)` (inside the lock).
     fn save<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Result<(), String>>;
-    /// `inheritRpm(id)` = `inheritVmScheduling(id, { rpm: true })` (inside the lock).
     fn inherit_rpm<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, ()>;
-    /// `syncScheduler(reason)` (`schedulerRuntime.syncConfigNow`).
     fn sync_scheduler<'a>(&'a self, reason: &'a str) -> BoxFut<'a, Result<(), String>>;
     fn log(&self, line: &str);
     fn warn(&self, payload: Value);
@@ -403,7 +363,6 @@ pub trait WarmupWorld: Send + Sync {
 
 pub type LockedOut = Result<Applied, String>;
 
-/// `createWarmupMonitor(opts)`: config + single flight; the period is the JobRunner's.
 pub struct WarmupMonitor {
     pub world: Arc<dyn WarmupWorld>,
     config: Mutex<WarmupConfig>,
@@ -429,12 +388,10 @@ impl WarmupMonitor {
         self.config.lock().clone()
     }
 
-    /// `setConfig(next)`.
     pub fn set_config(&self, next: Option<&Value>) {
         *self.config.lock() = normalize_warmup_config(next);
     }
 
-    /// `run()`: one tick, skipped while another is running (Node returns the running promise).
     pub async fn tick_now(&self) {
         let Ok(_g) = self.running.try_lock() else {
             return;
@@ -585,7 +542,6 @@ impl WarmupMonitor {
     }
 }
 
-/// `${result.accumulated_minutes || w.accumulated_minutes || 0}`.
 fn or_minutes(result: Option<f64>, w: &Value) -> String {
     if let Some(m) = result.filter(|m| *m != 0.0 && !m.is_nan()) {
         return crate::js::num_to_string(m);
@@ -596,8 +552,6 @@ fn or_minutes(result: Option<f64>, w: &Value) -> String {
     }
 }
 
-/// The S9 port: the loop asks for the live period (`setConfig` re-arms Node's timer) and runs one
-/// tick when it is due.
 impl vm2_slotjobs::misc::WarmupPort for WarmupMonitor {
     fn interval_ms(&self) -> i64 {
         self.config().interval_ms() as i64

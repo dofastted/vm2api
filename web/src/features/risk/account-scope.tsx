@@ -90,10 +90,6 @@ function Chip({
   )
 }
 
-/**
- * 风控的账号范围，独立于当前关卡。按平台+套餐收窄，可收起。
- * 全空 = 只有 Anthropic 账号进关卡（另看两个平台开关）。指定账号和勾选是并集。
- */
 export function AccountScopeSettings({
   onDirtyChange,
 }: {

@@ -408,7 +408,6 @@ function SpecEditor({
   )
 }
 
-/** 全员共享的自定义规格：列表 + 新建 / 编辑 / 删除，所有成员都能改。 */
 export function CustomSpecManager() {
   const qc = useQueryClient()
   const specs = useQuery(customSpecsQueryOptions())

@@ -22,10 +22,8 @@ export function Header({ className, fixed, children, ...props }: HeaderProps) {
     }
 
     onScroll()
-    // Add scroll listener to the body
     document.addEventListener('scroll', onScroll, { passive: true })
 
-    // Clean up the event listener on unmount
     return () => document.removeEventListener('scroll', onScroll)
   }, [])
 

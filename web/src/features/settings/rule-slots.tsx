@@ -70,7 +70,6 @@ export function RedactionRules({ path, disabled }: RuleListProps) {
   const store = useSettings()
   const saved = store.value(path) as RedactionRule[]
   const [items, setItems] = useState(() => saved.map(toRuleItem))
-  // 放弃改动或读到新值时，换成新的内容；自己刚改的不会走到这里。
   if (!sameValue(items.map(toRedactionRule), saved)) {
     setItems(saved.map(toRuleItem))
   }
@@ -274,7 +273,6 @@ const PREVIEW_FIELDS = [
   ['tool_description', '工具说明'],
 ] as const
 
-/** 试一段文本：用页面上的设置跑一遍，原文和结果并排。 */
 function SanitizerPreview({
   kind,
   blocked,

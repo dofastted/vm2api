@@ -21,8 +21,6 @@ import { useRefreshProxies } from './queries'
 
 const BIND_LIMITS = [1, 2, 3, 4, 5, 8, 10, 16, 20, 32]
 const PROBE_MINS = [5, 10, 30, 60]
-// 选中的那个排第一，其余内置上游仍按原顺序排在后面做 fallback；
-// 选域名或自定义 HTTPS 时这个 fallback 顺序也不变。
 const DNS_CHOICES = [
   { value: 'auto', label: '自动挑最快的' },
   { value: 'https://1.1.1.1/dns-query', label: 'Cloudflare（加密）' },
@@ -39,7 +37,6 @@ type ConfigResult = {
   egress?: { proxy_id: string; ok: boolean; error?: string | null }[]
 }
 
-/** 本次能改的池级字段。DNS 屏蔽开关不在其中：它是逐条写入的批量动作。 */
 type Draft = {
   bind_limit: number
   probe_interval_min: number
@@ -76,7 +73,6 @@ export function ProxyManagePanel({
   probeMin: number
   dnsPrimary: string
   followProxyTimezone: boolean
-  /** 有未保存改动时上报，抽屉据此拦住关闭。 */
   onDirtyChange?: (dirty: boolean) => void
   seatCells: ComponentType<{
     used: number
@@ -96,8 +92,6 @@ export function ProxyManagePanel({
     [bindLimit, probeMin, dnsPrimary, followProxyTimezone]
   )
   const [draft, setDraft] = useState<Draft>(saved)
-  // 自定义 DoH 的输入框是否展开。null = 跟随 draft 判断，避免一边输入一边
-  // 被「这个值不在预设里」的推断反复开合。
   const [customOpen, setCustomOpen] = useState<boolean | null>(null)
   const [dnsTouched, setDnsTouched] = useState(false)
   const dnsInputRef = useRef<HTMLInputElement>(null)
@@ -115,15 +109,12 @@ export function ProxyManagePanel({
     onDirtyChange?.(dirty)
   }, [dirty, onDirtyChange])
 
-  // 外部值变了（别处保存、后台刷新）且本地没在改，就跟上。
   useEffect(() => {
     if (!dirty) setDraft(saved)
     // dirty 变化本身不该触发同步：只在 saved 变动时对齐。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [saved])
 
-  // 本地代理没有自己的 kin-egress helper，带不了这个开关。判定与后端
-  // isLocalEgressProxy 对齐：节点那几条 px-local-<node> 也要排除。
   const outlets = useMemo(
     () => proxies.filter((p) => !proxyIsLocal(p)),
     [proxies]
@@ -155,7 +146,6 @@ export function ProxyManagePanel({
     onError: (error: Error) => toast.error(error.message),
   })
 
-  // 批量动作不进草稿：它逐条写入每个代理，确认后立即执行。
   const applyAll = useMutation({
     mutationFn: (value: boolean) =>
       api<ConfigResult>('/api/panel/proxies/config', {
@@ -463,7 +453,6 @@ export function ProxyManagePanel({
   )
 }
 
-/** 未保存标记：圆点之外还有文字，不靠颜色单独承载信息。 */
 function Unsaved({ on }: { on: boolean }) {
   if (!on) return null
   return (

@@ -698,7 +698,6 @@ describe('CragGeminiKernelRow', () => {
     const busyHtml = renderRow()
     expect(busyHtml).toContain('强制更新（5–10s 排空后中断在途请求并无损恢复）')
 
-    // Open update confirmation: force switch defaults to off.
     const latestButton = state.buttons.find(
       (btn) => btn['aria-label'] === '一键将 CRAGGemini 更新到最新版本 0.4.6'
     )
@@ -712,7 +711,6 @@ describe('CragGeminiKernelRow', () => {
     )
     expect(forceSwitch?.checked).toBe(false)
 
-    // Enable force switch and confirm -> submits force: true.
     forceSwitch?.onCheckedChange?.(true)
     renderRow()
     expect(
@@ -725,7 +723,6 @@ describe('CragGeminiKernelRow', () => {
       force: true,
     })
 
-    // Open rollback confirmation: force switch resets to off, then toggle on -> sends { action: 'rollback', force: true }.
     vi.mocked(startMaintenance).mockClear()
     renderRow()
     const rollbackBtn = state.buttons.find(
@@ -761,7 +758,6 @@ describe('CragGeminiKernelRow', () => {
     const html = renderRow({
       remoteVersions: undefined,
     })
-    // >3 actions (latest, selected, pin, rollback): top-level shows overflow trigger button instead of crowded rollback button.
     expect(html).toContain('aria-label="更多 CRAGGemini 操作"')
 
     vi.mocked(startMaintenance).mockRejectedValueOnce(new Error('后端维护忙'))
@@ -781,7 +777,6 @@ describe('CragGeminiKernelRow', () => {
       expect(state.confirm?.open).toBe(true)
     })
 
-    // Retrying and succeeding closes ConfirmDialog cleanly.
     vi.mocked(startMaintenance).mockResolvedValueOnce(baseSnapshot())
     state.confirm?.handleConfirm?.()
     await vi.waitFor(() => {
