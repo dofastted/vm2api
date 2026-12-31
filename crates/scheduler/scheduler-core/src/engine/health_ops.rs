@@ -111,7 +111,8 @@ impl SchedulerEngine {
         {
             if let Some(rt) = self.nodes.get(node_key) {
                 let mut st = rt.inner.lock();
-                if st.dataplane_locked_unschedulable
+                if !st.permanent_unschedulable
+                    && st.dataplane_locked_unschedulable
                     && st.unschedulable_reason.as_deref() == Some("identity_drift")
                 {
                     st.clear_credential_lock();
@@ -488,14 +489,6 @@ impl SchedulerEngine {
             .credential_health
             .mode_for_node_type(lease.node_type);
         let eff_class = health::infer_error_class(failure);
-        let drift = matches!(lease.node_type, NodeType::ClaudeVm | NodeType::CodexVm)
-            && credential_health::adapters::is_identity_drift(
-                Some(failure.http_status),
-                failure.error_signature.as_deref(),
-            );
-        if drift && mode == CredentialHealthMode::Off {
-            return FailureVerdict::Recorded;
-        }
         if mode == CredentialHealthMode::Off
             || health::is_request_scoped_failure(lease.node_type, failure)
             || health::is_c_class_soft_backoff_failure(lease.node_type, failure)
@@ -517,7 +510,7 @@ impl SchedulerEngine {
             );
         }
 
-        if mode == CredentialHealthMode::Shadow && !drift {
+        if mode == CredentialHealthMode::Shadow {
             let fv = health::apply_failure(
                 lease,
                 failure,
@@ -584,16 +577,6 @@ impl SchedulerEngine {
             legacy_sched,
             legacy_reason,
         );
-
-        if drift {
-            if mode == CredentialHealthMode::Enforce
-                && !outcome.breaker_tripped
-                && let Some(v) = outcome.verdict.as_ref().filter(|v| v.has_identity_drift())
-            {
-                self.apply_health_verdict_to_node(&lease.node_key, v);
-            }
-            return FailureVerdict::Recorded;
-        }
 
         if eff_class == ErrorClass::PermanentBan && outcome.breaker_tripped {
             // Fleet breaker tripped: downgrade ban signal to sink-only `Transport` (no 30s transient ban).

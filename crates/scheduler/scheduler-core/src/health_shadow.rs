@@ -1476,7 +1476,10 @@ mod tests {
             assert!(!node.permanent_unschedulable);
             let drain = engine.drain_persistence(DrainRequest::default()).unwrap();
             let rows = &drain.credential_health_upserts;
-            assert_eq!(engine.acquire(acq_req("next")).await.is_err(), enforce);
+            assert!(engine.acquire(acq_req("next")).await.is_err(), "{mode:?}");
+            if enforce {
+                assert_eq!(node.node_cooldown_until_ms, 0);
+            }
             if mode == CredentialHealthMode::Off {
                 assert!(rows.is_empty());
                 continue;
@@ -1619,6 +1622,143 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn identity_drift_keeps_auth_cooldown_and_lock_when_quarantine_is_inactive() {
+        for mode in [
+            CredentialHealthMode::Shadow,
+            CredentialHealthMode::Off,
+            CredentialHealthMode::Enforce,
+        ] {
+            let clock = Arc::new(ManualClock::new(10_000));
+            let engine = setup_engine(
+                clock.clone(),
+                CredentialHealthPolicy {
+                    claude: mode,
+                    ..Default::default()
+                },
+                (0..7)
+                    .map(|i| test_node(&format!("vm{i}"), NodeType::ClaudeVm, Provider::Anthropic))
+                    .collect(),
+            );
+            if mode == CredentialHealthMode::Enforce {
+                for i in 0..6 {
+                    let response = engine.observe_health(HealthObserveRequest {
+                        node_key: format!("claude_vm:vm{i}").into(),
+                        source: "inference".into(),
+                        http_status: Some(403),
+                        wording_only_ban: true,
+                        ..Default::default()
+                    });
+                    assert_eq!(response.breaker_tripped, i == 5);
+                }
+            }
+            let request = |id: &str| {
+                let mut req = acq_req(id);
+                req.exclude_nodes = (0..6).map(|i| format!("claude_vm:vm{i}").into()).collect();
+                req
+            };
+            for (i, delay) in [30_000, 60_000, 0].into_iter().enumerate() {
+                let lease = engine
+                    .acquire(request(&format!("attempt-{i}")))
+                    .await
+                    .unwrap();
+                assert_eq!(lease.selected_node.node_key, "claude_vm:vm6");
+                engine.release(ReleaseRequest {
+                    lease_id: lease.lease_id,
+                    outcome: ReleaseOutcome::Error,
+                    http_status: Some(409),
+                    error_class: Some(ErrorClass::AuthError),
+                    error_signature: Some("principal_identity_drift".into()),
+                    ..Default::default()
+                });
+                let live = engine.live_snapshot();
+                let node = live
+                    .nodes
+                    .iter()
+                    .find(|n| n.node_key == "claude_vm:vm6")
+                    .unwrap();
+                assert!(
+                    engine
+                        .acquire(request(&format!("immediate-{i}")))
+                        .await
+                        .is_err(),
+                    "{mode:?} {i}"
+                );
+                assert_eq!(
+                    node.node_cooldown_until_ms.saturating_sub(engine.now_ms()),
+                    delay,
+                    "{mode:?} {i}"
+                );
+                assert_eq!(
+                    node.unschedulable_reason.as_deref(),
+                    (delay == 0).then_some("auth_dead")
+                );
+                if delay > 0 {
+                    assert_eq!(node.node_cooldown_reason.as_deref(), Some("auth_error"));
+                    clock.advance_ms(delay);
+                }
+            }
+            let mut config_snapshot = engine.config_snapshot().raw.clone();
+            config_snapshot.credential_health.claude = CredentialHealthMode::Shadow;
+            engine.sync_config(scheduler_proto::ConfigSyncRequest {
+                config_version: 2,
+                config_snapshot,
+            });
+            assert!(engine.acquire(request("after-switch")).await.is_err());
+            let live = engine.live_snapshot();
+            let node = live
+                .nodes
+                .iter()
+                .find(|n| n.node_key == "claude_vm:vm6")
+                .unwrap();
+            assert_eq!(node.unschedulable_reason.as_deref(), Some("auth_dead"));
+        }
+    }
+
+    #[test]
+    fn identity_drift_mode_change_preserves_a_separate_permanent_ban() {
+        let engine = setup_engine(
+            Arc::new(ManualClock::new(10_000)),
+            CredentialHealthPolicy::default(),
+            vec![test_node("vm1", NodeType::ClaudeVm, Provider::Anthropic)],
+        );
+        let key = NodeKey::from("claude_vm:vm1");
+        engine.observe_health(HealthObserveRequest {
+            node_key: key.clone(),
+            source: "inference".into(),
+            http_status: Some(409),
+            error_code: Some("principal_identity_drift".into()),
+            ..Default::default()
+        });
+        assert!(engine.identity_drift_locked(&key));
+        engine.hydrate_persisted_state(
+            &[],
+            &[scheduler_proto::NodePenaltyDto {
+                node_type: NodeType::ClaudeVm,
+                node_key: key.clone(),
+                node_id: "vm1".into(),
+                permanent: true,
+                reason: "permanent_ban".into(),
+                model_scope: "*".into(),
+                ladder_step: 0,
+                cooldown_until_ms: 0,
+                updated_at_ms: 10_000,
+                codex_grant: Default::default(),
+            }],
+            &[],
+        );
+        let mut config_snapshot = engine.config_snapshot().raw.clone();
+        config_snapshot.credential_health.claude = CredentialHealthMode::Shadow;
+        engine.sync_config(scheduler_proto::ConfigSyncRequest {
+            config_version: 2,
+            config_snapshot,
+        });
+        let live = engine.live_snapshot();
+        assert!(live.nodes[0].permanent_unschedulable);
+        assert!(!live.nodes[0].schedulable);
+        assert!(!engine.is_node_effectively_schedulable(&key));
     }
 
     #[tokio::test]
