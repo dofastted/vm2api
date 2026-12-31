@@ -1,16 +1,3 @@
-//! Google AI Ultra Plan OAuth 2.0 + PKCE (S256) + ES256 DPoP (RFC 9449) implementation.
-//!
-//! Aligned 1:1 with `earendil-works/pi#12614` (`packages/ai/src/auth/oauth/google-ai-plan.ts`):
-//! - P-256 ECDSA key generation & raw 64-byte `R||S` (`ECDSA_P256_SHA256_FIXED_SIGNING`) DPoP JWTs.
-//! - Public-only JWK in DPoP header (`kty`, `crv`, `x`, `y` — never `d`, `ext`, or `key_ops`).
-//! - Code exchange uses `jti = base64url(SHA-256(code))` so single-use codes are never burned.
-//! - Verifies granted `generative-language.peruserquota` scope and OIDC ID token claims
-//!   (`iss`, `aud`, `nonce`, `exp`).
-//! - Refresh uses fresh random 24-byte `jti` and a 2-retry loop handling both `use_dpop_nonce`
-//!   (`DPoP-Nonce` header) and `invalid_dpop_proof` (clock-skew retry once from HTTP `Date` header).
-//! - Supports both loopback `127.0.0.1:0` `/oauth2callback` and remote manual pasted-URL completion
-//!   (with strict pre-exchange `state` verification).
-
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::DateTime;
@@ -52,7 +39,6 @@ impl GoogleAiPlanOAuthError {
     }
 }
 
-/// P-256 private key stored in JWK format (`kty`, `crv`, `x`, `y`, `d`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct EcPrivateJwk {
     pub kty: String,
@@ -86,7 +72,6 @@ impl EcPrivateJwk {
         Ok(())
     }
 
-    /// Encodes this P-256 JWK into RFC 5958 PKCS#8 v1 DER accepted by `ring::signature::EcdsaKeyPair`.
     pub fn to_pkcs8_der(&self) -> Result<Vec<u8>, GoogleAiPlanOAuthError> {
         self.validate()?;
         let x = URL_SAFE_NO_PAD
@@ -104,12 +89,7 @@ impl EcPrivateJwk {
             ));
         }
 
-        // RFC 5915 ECPrivateKey (no redundant [0] parameters since PKCS#8 AlgId carries prime256v1):
-        //   30 6b (SEQUENCE len 107)
-        //     02 01 01 (version = 1)
-        //     04 20 <32-byte d>
-        //     a1 44 (context-specific [1] EXPLICIT len 68)
-        //       03 42 00 04 <32-byte x> <32-byte y>
+        // RFC 5915 ECPrivateKey DER without [0] params (PKCS#8 AlgId carries prime256v1).
         let mut ec_priv = Vec::with_capacity(109);
         ec_priv.extend_from_slice(&[0x30, 0x6b, 0x02, 0x01, 0x01, 0x04, 0x20]);
         ec_priv.extend_from_slice(&d);
@@ -118,11 +98,6 @@ impl EcPrivateJwk {
         ec_priv.extend_from_slice(&y);
         debug_assert_eq!(ec_priv.len(), 109);
 
-        // RFC 5958 PrivateKeyInfo (PKCS#8 v1):
-        //   30 81 87 (SEQUENCE len 135)
-        //     02 01 00 (version = 0)
-        //     30 13 06 07 2a 86 48 ce 3d 02 01 06 08 2a 86 48 ce 3d 03 01 07 (ecPublicKey + prime256v1)
-        //     04 6d <109-byte ECPrivateKey>
         let mut pkcs8 = Vec::with_capacity(138);
         pkcs8.extend_from_slice(&[
             0x30, 0x81, 0x87, // SEQUENCE (135 bytes)
@@ -136,7 +111,7 @@ impl EcPrivateJwk {
         Ok(pkcs8)
     }
 
-    /// Public-only JWK JSON object for DPoP JWT headers (strictly `kty`, `crv`, `x`, `y`).
+    /// Public-only JWK for DPoP JWT headers (strictly `kty`, `crv`, `x`, `y` — never `d`).
     pub fn public_jwk_json(&self) -> Value {
         json!({
             "kty": self.kty,
@@ -147,7 +122,6 @@ impl EcPrivateJwk {
     }
 }
 
-/// Generates a fresh P-256 ECDSA DPoP keypair and exports it as [`EcPrivateJwk`].
 pub fn generate_dpop_key() -> Result<EcPrivateJwk, GoogleAiPlanOAuthError> {
     let rng = SystemRandom::new();
     let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
@@ -174,7 +148,6 @@ pub fn generate_dpop_key() -> Result<EcPrivateJwk, GoogleAiPlanOAuthError> {
     })
 }
 
-/// Minimal DER TLV reader to extract the 32-byte private scalar `d` from PKCS#8 P-256 bytes.
 fn extract_p256_private_scalar_from_pkcs8(der: &[u8]) -> Result<[u8; 32], GoogleAiPlanOAuthError> {
     fn read_tlv(buf: &[u8]) -> Option<(u8, &[u8], &[u8])> {
         let &tag = buf.first()?;
@@ -206,7 +179,6 @@ fn extract_p256_private_scalar_from_pkcs8(der: &[u8]) -> Result<[u8; 32], Google
             "PKCS#8 outer tag is not SEQUENCE".to_owned(),
         ));
     }
-    // Skip version INTEGER, AlgorithmIdentifier SEQUENCE, then read privateKey OCTET STRING.
     let (v_tag, _, rest) = read_tlv(outer_val)
         .ok_or_else(|| GoogleAiPlanOAuthError::Crypto("missing PKCS#8 version".to_owned()))?;
     if v_tag != 0x02 {
@@ -257,7 +229,6 @@ fn extract_p256_private_scalar_from_pkcs8(der: &[u8]) -> Result<[u8; 32], Google
     Ok(scalar)
 }
 
-/// Generates a URL-safe base64url random token of `num_bytes` cryptographic random bytes.
 pub fn random_base64url_token(num_bytes: usize) -> Result<String, GoogleAiPlanOAuthError> {
     let rng = SystemRandom::new();
     let mut buf = vec![0u8; num_bytes];
@@ -272,7 +243,6 @@ pub struct PkcePair {
     pub challenge: String,
 }
 
-/// Generates an RFC 7636 PKCE S256 verifier + challenge pair.
 pub fn generate_pkce() -> Result<PkcePair, GoogleAiPlanOAuthError> {
     let verifier = random_base64url_token(32)?;
     let digest = Sha256::digest(verifier.as_bytes());
@@ -283,14 +253,10 @@ pub fn generate_pkce() -> Result<PkcePair, GoogleAiPlanOAuthError> {
     })
 }
 
-/// Computes `base64url(SHA-256(code))` used as the required `jti` on authorization_code DPoP proofs.
 pub fn code_exchange_dpop_jti(code: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(code.as_bytes()))
 }
 
-/// Builds and ES256-signs an RFC 9449 DPoP proof JWT using fixed 64-byte `R||S` signature encoding.
-///
-/// Header strictly contains public JWK fields only (`kty`, `crv`, `x`, `y`).
 pub fn create_dpop_proof(
     dpop_key: &EcPrivateJwk,
     token_url: &str,
@@ -341,7 +307,6 @@ pub fn create_dpop_proof(
     Ok(format!("{signing_input}.{sig_b64}"))
 }
 
-/// Builds the Google OAuth 2.0 authorization URL with PKCE S256, `state`, `nonce`, and required scopes.
 pub fn build_authorize_url(
     client_id: &str,
     redirect_uri: &str,
@@ -363,7 +328,6 @@ pub fn build_authorize_url(
     Ok(url.to_string())
 }
 
-/// Parses and validates a pasted callback URL (remote-host Option B) BEFORE exchanging the code.
 pub fn parse_and_validate_callback_url(
     pasted_input: &str,
     expected_state: &str,
@@ -413,7 +377,6 @@ pub struct ValidatedIdToken {
     pub sub: Option<String>,
 }
 
-/// Validates OIDC ID token claims (`iss`, `aud`, `nonce`, `exp`) per OpenID Connect Core 3.1.3.7.
 pub fn validate_id_token(
     id_token: Option<&str>,
     expected_nonce: &str,
@@ -632,7 +595,6 @@ fn describe_token_error(prefix: &str, status: u16, body: &TokenEndpointBody) -> 
     parts.join(" ")
 }
 
-/// Exchanges a Google OAuth authorization code for access + refresh tokens with PKCE + DPoP.
 pub async fn exchange_authorization_code(
     http_client: &reqwest::Client,
     creds: &OAuthClientCredentials,
@@ -642,7 +604,7 @@ pub async fn exchange_authorization_code(
     expected_nonce: &str,
     dpop_key: &EcPrivateJwk,
 ) -> Result<OAuthExchangedToken, GoogleAiPlanOAuthError> {
-    // Required by Google partner docs: code exchange DPoP jti MUST be base64url(SHA-256(code)).
+    // Required by Google: code-exchange DPoP `jti` must be `base64url(SHA-256(code))`.
     let jti = code_exchange_dpop_jti(code);
     let dpop_proof = create_dpop_proof(dpop_key, &creds.token_url, &jti, None, None)?;
 
@@ -716,7 +678,7 @@ pub async fn exchange_authorization_code(
         refresh_token: refresh_token.to_owned(),
         expires_at_ms: now_ms.saturating_add(expires_in_secs.saturating_mul(1000)),
         dpop_key: dpop_key.clone(),
-        // Refreshes use a separate DPoP nonce from code exchange per pi#12614.
+        // Refreshes use a separate DPoP nonce from code exchange.
         dpop_nonce: None,
         granted_scopes,
         email: id_info.email,
@@ -724,8 +686,6 @@ pub async fn exchange_authorization_code(
     })
 }
 
-/// Refreshes an access token using DPoP with exact 2-retry handling for `use_dpop_nonce` and
-/// clock-skew `invalid_dpop_proof` (`Date` header).
 pub async fn refresh_oauth_token(
     http_client: &reqwest::Client,
     creds: &OAuthClientCredentials,
@@ -829,7 +789,6 @@ pub async fn refresh_oauth_token(
     let access_token = result.body.access_token.unwrap_or_default();
     let expires_in_secs = result.body.expires_in.unwrap_or(3599);
     let now_ms = current_time_ms();
-    // Keep Google's newest DPoP nonce, else preserve the one that just succeeded.
     let persisted_nonce = result.dpop_nonce.or(active_nonce);
 
     Ok(OAuthRefreshedToken {
@@ -888,7 +847,6 @@ mod tests {
         let parts: Vec<&str> = proof.split('.').collect();
         assert_eq!(parts.len(), 3);
 
-        // Verify header has public JWK fields ONLY (never `d`, `ext`, `key_ops`).
         let header: Value =
             serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
         assert_eq!(header["typ"], "dpop+jwt");
@@ -899,7 +857,6 @@ mod tests {
         assert!(jwk_obj.get("ext").is_none());
         assert!(jwk_obj.get("key_ops").is_none());
 
-        // Verify payload claims.
         let payload: Value =
             serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
         assert_eq!(payload["htm"], "POST");
@@ -908,7 +865,6 @@ mod tests {
         assert_eq!(payload["nonce"], "nonce-abc");
         assert_eq!(payload["iat"], 1_764_072_000);
 
-        // Verify raw 64-byte R||S signature cryptographically using public coordinates (0x04||x||y)!
         let sig_bytes = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
         assert_eq!(
             sig_bytes.len(),
@@ -978,9 +934,7 @@ mod tests {
         assert_eq!(info.email.as_deref(), Some("ultra@example.com"));
         assert_eq!(info.sub.as_deref(), Some("sub-42"));
 
-        // Wrong nonce fails
         assert!(validate_id_token(Some(&valid), "nonce-other", "cid-1", now_ms).is_err());
-        // Expired > 60s ago fails
         let expired = mk_jwt(json!({
             "iss": "https://accounts.google.com",
             "aud": "cid-1",
@@ -1104,7 +1058,6 @@ mod tests {
             assert_ne!(calls[1].1["jti"], calls[2].1["jti"]);
         }
 
-        // Test terminal `invalid_grant` -> ReauthRequired
         let (url2, _) = spawn_mock_token_server(vec![(
             StatusCode::BAD_REQUEST,
             vec![],
@@ -1182,7 +1135,6 @@ mod tests {
 
         let calls = captured.lock().unwrap();
         assert_eq!(calls.len(), 1);
-        // Independently precomputed base64url(SHA-256("4/0Acode")).
         assert_eq!(
             calls[0].1["jti"],
             "jG1YvHsoTdLxg58L0e2KdHCQvf3qh3h2eQXMx4FtSKU"

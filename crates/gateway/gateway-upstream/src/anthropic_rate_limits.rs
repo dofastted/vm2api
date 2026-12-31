@@ -1,58 +1,28 @@
-//! In-stream Anthropic quota headers (#4590).
-//!
-//! `wrap` Claude slots (`kin-kernel` + `cli-node`, `TargetChannel::CcNativeCrag`) answer the UDS
-//! hop with HTTP headers that carry no `anthropic-ratelimit-unified-*` reading: `cli-node`
-//! captures the upstream response headers and `kin-kernel` forwards them inside the SSE body as an
-//! internal frame, at the end of the stream (after `message_stop`):
-//!
-//! ```text
-//! event: response_headers
-//! data: {"type":"response_headers","headers":{"anthropic-ratelimit-unified-5h-utilization":"0.4",...}}
-//! ```
-//!
-//! [`AnthropicResponseHeadersTap`] observes the raw upstream bytes without altering them, turns
-//! those frames back into an allowlisted [`HeaderMap`] (the same response-header allowlist the
-//! HTTP path uses), and hands it to a callback. That keeps every downstream consumer (scheduler
-//! telemetry, lease release quota, `accounts.extra` write-behind) on the single existing header
-//! parser. The frame itself stays internal: every SSE consumer already strips it.
-
 use bytes::{Bytes, BytesMut};
 use gateway_proto::extract_official_response_headers_from_json;
 use gateway_proto::sse::parse_sse_frame_event;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 
-/// Internal SSE event (and JSON `type`) carrying the upstream response headers.
 pub const RESPONSE_HEADERS_EVENT: &str = "response_headers";
 
-/// Only headers with this prefix make a frame a quota reading. A frame carrying nothing but
-/// diagnostics (`request-id`, `x-device-id`) must not displace the dispatch-time reading.
+/// Diagnostic-only `response_headers` frames without this prefix must not displace dispatch-time quota readings.
 const UNIFIED_QUOTA_PREFIX: &str = "anthropic-ratelimit-unified-";
 
-/// Rate-limit header prefix used for deduplicating repeated `response_headers` frames.
 const RATELIMIT_PREFIX: &str = "anthropic-ratelimit-";
 
-/// Upper bound for buffering one SSE frame inside the tap. Header frames are tiny (~1 KiB);
-/// any event exceeding this cap (e.g. a multi-MiB `content_block_delta`) is discarded in O(1)
-/// memory until its blank-line delimiter, after which the tap immediately resumes observing
-/// subsequent events so a trailing `event: response_headers` is never lost (#4590).
 const MAX_TAP_FRAME_BYTES: usize = 256 * 1024;
 
-/// Upper bound on parsed allowlisted headers per `response_headers` frame so malformed or
-/// adversarial JSON payloads can never panic `http::HeaderMap::insert` (`MAX_SIZE = 32_768`).
+/// Cap headers per frame so adversarial JSON cannot panic `http::HeaderMap::insert`.
 const MAX_RESPONSE_HEADERS: usize = 64;
 const MAX_HEADER_NAME_BYTES: usize = 256;
 const MAX_HEADER_VALUE_BYTES: usize = 4 * 1024;
 
-/// Cheap pre-filter: every accepted frame contains this substring.
 const NEEDLE: &[u8] = RESPONSE_HEADERS_EVENT.as_bytes();
 
-/// Callback receiving the allowlisted upstream headers of one `response_headers` frame.
 pub type AnthropicResponseHeadersCallback = Box<dyn FnMut(&HeaderMap) + Send + Sync>;
 
-/// Whether a response head already carries a unified quota reading. The in-stream frame repeats
-/// the same upstream response, so a hop whose head has one (`crag-v2`) needs no tap: one
-/// reading per hop, no duplicate `accounts.extra` write.
+/// Skip the tap when response head already carries unified quota so we never double-write `accounts.extra`.
 pub fn has_unified_quota_headers(headers: &HeaderMap) -> bool {
     headers
         .keys()
@@ -93,10 +63,6 @@ fn quota_fingerprint(headers: &HeaderMap) -> Vec<(String, String)> {
     pairs
 }
 
-/// Parse one SSE event into the allowlisted upstream response headers it carries. Returns `None`
-/// unless it is a `response_headers` frame with at least one `anthropic-ratelimit-unified-*`
-/// header. Enforces strict header count and key/value size limits so `HeaderMap::insert` can
-/// never panic on malformed payloads.
 pub fn parse_response_headers_frame(event: Option<&str>, data: &str) -> Option<HeaderMap> {
     let body: Value = serde_json::from_str(data).ok()?;
     let is_frame = event == Some(RESPONSE_HEADERS_EVENT)
@@ -121,8 +87,7 @@ pub fn parse_response_headers_frame(event: Option<&str>, data: &str) -> Option<H
             headers.insert(name, value);
         }
     };
-    // Insert unified quota and retry-after headers first so noisy allowlisted headers cannot
-    // crowd them out when the header count cap is reached.
+    // Insert unified quota and retry-after headers first so noisy headers cannot crowd them out at the cap.
     for (name, value) in &extracted {
         if headers.len() >= MAX_RESPONSE_HEADERS {
             break;
@@ -146,13 +111,10 @@ pub fn parse_response_headers_frame(event: Option<&str>, data: &str) -> Option<H
 enum DelimState {
     #[default]
     None,
-    /// Saw `\n`: another `\n` finishes `\n\n`; `\r` advances to `LfCr`.
     Lf,
-    /// Saw `\n\r`: `\n` finishes `\n\r\n`.
     LfCr,
 }
 
-/// Locate the byte offset immediately after the first SSE blank-line delimiter (`\n\n` or `\n\r\n`).
 fn find_frame_delimiter(buf: &[u8]) -> Option<usize> {
     let mut i = 0usize;
     while let Some(rel) = buf[i..].iter().position(|&b| b == b'\n') {
@@ -168,8 +130,7 @@ fn find_frame_delimiter(buf: &[u8]) -> Option<usize> {
     None
 }
 
-/// Bounded SSE framer that skips oversized events in O(1) memory instead of permanently disabling
-/// observation on large content frames (>8 MiB).
+/// Skips oversized events in O(1) memory while tracking SSE boundaries so trailing `response_headers` are never lost.
 struct SkippingSseFramer {
     buf: BytesMut,
     max_frame_bytes: usize,
@@ -274,10 +235,6 @@ impl SkippingSseFramer {
     }
 }
 
-/// Passive observer of a Claude dataplane byte stream. Never modifies or fails the stream:
-/// oversized non-header events are discarded in O(1) memory while tracking SSE event boundaries
-/// so trailing `event: response_headers` frames are always captured, and duplicate frames within
-/// the same attempt are deduplicated.
 pub struct AnthropicResponseHeadersTap {
     framer: SkippingSseFramer,
     last_quota_fingerprint: Option<Vec<(String, String)>>,
@@ -301,7 +258,6 @@ impl AnthropicResponseHeadersTap {
         });
     }
 
-    /// End of stream: an unterminated trailing frame may still be a complete event.
     pub fn finish(&mut self) {
         if let Some(tail) = self.framer.finish() {
             Self::observe_frame_inner(
@@ -340,7 +296,6 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    /// The frame `kin-kernel` writes for `cli-node`'s trailing `response_headers` stream event.
     const KERNEL_FRAME: &str = concat!(
         "event: response_headers\n",
         "data: {\"type\":\"response_headers\",\"headers\":{",
@@ -442,7 +397,6 @@ mod tests {
     #[test]
     fn excessive_allowlisted_headers_are_capped_without_panicking() {
         let mut obj = serde_json::Map::new();
-        // Exceeds http::HeaderMap's internal 32,768-entry panic limit if uncapped.
         for i in 0..35_000 {
             obj.insert(
                 format!("anthropic-ratelimit-noise-{i:05}"),
@@ -482,7 +436,6 @@ mod tests {
         let stream = format!(
             "{big_event}event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n{KERNEL_FRAME}"
         );
-        // Feed across arbitrary chunk sizes (including splitting the CRLF delimiter after >8 MiB).
         for chunk in stream.as_bytes().chunks(65_537) {
             tap.observe(chunk);
         }
@@ -498,8 +451,6 @@ mod tests {
             "0.42"
         );
 
-        // Also verify a single giant >8 MiB chunk containing both the oversized content frame and
-        // the trailing response_headers frame still captures the trailing frame.
         let (mut tap_one_chunk, seen_one_chunk) = recording_tap();
         tap_one_chunk.observe(stream.as_bytes());
         tap_one_chunk.finish();

@@ -1,14 +1,3 @@
-//! Unified zero-IO protocol conversion facade (`gateway-proto::convert`).
-//!
-//! Consolidates:
-//! - [`InboundEndpointKind`]: SSOT endpoint flavor classifier shared across proto, upstream, and CLI bridges.
-//! - [`ParsedInbound`]: Single-parse request envelope holding [`RoutingFacts`], a lazily-populated
-//!   `OnceLock<Option<Arc<Value>>>` DOM cache (eliminating redundant `serde_json::from_slice` parses),
-//!   cached CCH verification state, and a lazily-normalized `Arc<NormalizedFlatRequest>`.
-//! - [`ClientWireOptions`] + [`build_client_stream_encoder`] / [`build_client_response_renderer`]:
-//!   Step 5 client wire output (keepalive flavor, `service_tier`, Responses custom/namespaced tools,
-//!   `/v1/responses/compact` compaction rendering).
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
@@ -35,7 +24,6 @@ use crate::wire::{
     ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse, WireError,
 };
 
-/// Specific inbound endpoint flavor driving wire parsing, token counting, and stream framing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InboundEndpointKind {
     AnthropicMessages,
@@ -61,8 +49,6 @@ impl InboundEndpointKind {
         }
     }
 
-    /// Canonical `usage_logs.protocol` value matching Node SSOT (`anthropic.messages`,
-    /// `openai.chat`, `openai.responses`, `google.gemini`).
     pub fn log_protocol(&self) -> &'static str {
         match self {
             Self::AnthropicMessages | Self::AnthropicCountTokens => "anthropic.messages",
@@ -97,7 +83,6 @@ impl InboundEndpointKind {
     }
 }
 
-/// Step 1 [`RoutingFacts`] extraction for an inbound endpoint flavor (no full DOM / normalization).
 pub fn extract_inbound_facts(
     endpoint_kind: &InboundEndpointKind,
     raw: &[u8],
@@ -124,8 +109,6 @@ pub fn extract_inbound_facts(
     }
 }
 
-/// Step 2 raw inbound normalization prior to `after_parse()` invariants (e.g. before
-/// `previous_response_id` history expansion).
 pub fn parse_inbound(
     endpoint_kind: &InboundEndpointKind,
     raw: &[u8],
@@ -154,7 +137,6 @@ pub fn parse_inbound(
     Ok(req)
 }
 
-/// Step 2 full normalization (`after_parse()` invariants enforced) for an inbound endpoint flavor.
 pub fn parse_inbound_normalized(
     endpoint_kind: &InboundEndpointKind,
     raw: &[u8],
@@ -168,8 +150,6 @@ pub fn parse_inbound_normalized(
     Ok(req)
 }
 
-/// Single-DOM-cached inbound request facade shared across routing, policy checks,
-/// and Step 2 normalization.
 #[derive(Debug)]
 pub struct ParsedInbound {
     pub endpoint_kind: InboundEndpointKind,
@@ -181,8 +161,6 @@ pub struct ParsedInbound {
 }
 
 impl ParsedInbound {
-    /// Extracts Step 1 [`RoutingFacts`] without eagerly building a full `serde_json::Value` DOM
-    /// or `NormalizedFlatRequest`.
     pub fn from_raw(
         endpoint_kind: InboundEndpointKind,
         raw_body: Bytes,
@@ -220,18 +198,15 @@ impl ParsedInbound {
             .1
     }
 
-    /// Parses the raw JSON body into an `Arc<Value>` at most once per request.
     pub fn raw_json_arc(&self) -> Option<Arc<Value>> {
         self.dom().clone()
     }
 
-    /// Borrows the single cached `serde_json::Value` DOM, parsing it on first access.
     pub fn raw_json(&self) -> Option<&Value> {
         self.dom().as_deref()
     }
 
-    /// Only reuse a DOM for the exact byte slice it came from. Attempts
-    /// with rewritten payloads must estimate their own request budget.
+    /// Only reuse a DOM for the exact byte slice it came from; rewritten attempts must re-parse.
     pub fn cached_json_for(&self, raw: &[u8]) -> Option<&Value> {
         let (source, dom) = self.dom_cache.get()?;
         if !std::ptr::eq(source.as_ref(), raw) {
@@ -240,12 +215,10 @@ impl ParsedInbound {
         dom.as_deref()
     }
 
-    /// CCH evidence from the original bytes, independent of the client classification.
     pub fn cch_verified(&self) -> Option<bool> {
         self.cch_verified
     }
 
-    /// Lazily normalizes the inbound request into `Arc<NormalizedFlatRequest>` (cached via `OnceLock`).
     pub fn normalized(&self, headers: &HeaderMap) -> Result<Arc<NormalizedFlatRequest>, WireError> {
         if let Some(existing) = self.normalized.get() {
             return Ok(Arc::clone(existing));
@@ -261,9 +234,6 @@ impl ParsedInbound {
     }
 
     #[cfg(test)]
-    /// Owned normalized request for callers that mutate it (e.g. `previous_response_id` expansion,
-    /// image materialization): clones the cached [`Self::normalized`] result when present, otherwise
-    /// parses fresh without populating the cache (no parse + clone on the single-consumer path).
     pub fn normalized_owned(
         &self,
         headers: &HeaderMap,
@@ -281,11 +251,8 @@ impl ParsedInbound {
         }
     }
 
-    /// Owned pre-`after_parse()` normalized request for callers that expand stateful history
-    /// (such as `previous_response_id`) before enforcing `after_parse()` invariants.
     pub fn parse_owned(&self, headers: &HeaderMap) -> Result<NormalizedFlatRequest, WireError> {
-        // Reuse the routing DOM only for the exact original buffer. Keep the
-        // unnormalized representation for previous-response expansion.
+        // Keep unnormalized IR before previous_response_id expansion; only reuse DOM for exact original bytes.
         let Some((raw, Some(body))) = self.dom_cache.get().filter(|(raw, _)| {
             raw.as_ptr() == self.raw_body.as_ptr() && raw.len() == self.raw_body.len()
         }) else {
@@ -325,17 +292,11 @@ impl ParsedInbound {
 static NO_CUSTOM_TOOL_NAMES: BTreeSet<String> = BTreeSet::new();
 static NO_NAMESPACED_TOOLS: BTreeMap<String, (CompactString, String)> = BTreeMap::new();
 
-/// Step 5 client wire output options shared by [`build_client_stream_encoder`] and
-/// [`build_client_response_renderer`].
 #[derive(Clone, Copy, Debug)]
 pub struct ClientWireOptions<'a> {
-    /// Inbound `User-Agent` selecting Claude Code no-op delta / Codex Responses keepalive flavors.
     pub user_agent: &'a str,
-    /// Upstream `service_tier` echoed to the client (Anthropic / OpenAI Chat / Responses).
     pub service_tier: Option<&'a str>,
-    /// Responses `custom` tool names (rendered as `custom_tool_call`).
     pub custom_tool_names: &'a BTreeSet<String>,
-    /// Responses namespaced tool reverse map (`flat name -> (namespace, original name)`).
     pub namespaced_tools: &'a BTreeMap<String, (CompactString, String)>,
 }
 
@@ -350,7 +311,6 @@ impl Default for ClientWireOptions<'_> {
     }
 }
 
-/// Builds the matching Step 5 [`ClientStreamEncoder`] for an inbound endpoint flavor.
 pub fn build_client_stream_encoder(
     endpoint_kind: &InboundEndpointKind,
     opts: ClientWireOptions<'_>,
@@ -385,7 +345,6 @@ pub fn build_client_stream_encoder(
     encoder
 }
 
-/// Step 5 non-streaming renderer bound to an inbound endpoint flavor and its [`ClientWireOptions`].
 #[derive(Clone, Copy, Debug)]
 pub struct EndpointResponseRenderer<'a> {
     flavor: RendererFlavor,
@@ -434,7 +393,6 @@ impl ClientResponseRenderer for EndpointResponseRenderer<'_> {
     }
 }
 
-/// Builds the matching Step 5 non-streaming [`ClientResponseRenderer`] for an inbound endpoint flavor.
 pub fn build_client_response_renderer<'a>(
     endpoint_kind: &InboundEndpointKind,
     opts: ClientWireOptions<'a>,
@@ -579,16 +537,12 @@ mod tests {
             ParsedInbound::from_raw(InboundEndpointKind::OpenAiResponsesHttp, raw, &headers)
                 .unwrap();
 
-        // Populate `normalized` cache first (simulating pre-dispatch `vm2_engine` inspection),
-        // which runs `after_parse()` and downgrades the unpaired result inside the cached copy.
         let cached = parsed.normalized(&headers).unwrap();
         assert!(matches!(
             &cached.items[0].block,
             gateway_ir::FlatBlock::Text { text, .. } if text == "[tool_result (call_ctc_1)]: ok"
         ));
 
-        // `parse_owned` MUST still return the un-downgraded `FlatBlock::ToolResult` prior to
-        // `PreviousResponseStore::expand_into_request`.
         let unnormalized = parsed.parse_owned(&headers).unwrap();
         assert!(matches!(
             &unnormalized.items[0].block,

@@ -32,9 +32,7 @@ impl Drop for SeatProbe<'_> {
     }
 }
 
-// The ranked pass first tries free seats, then allows eviction in the same tier.
-// A Redis permit cannot make an idle sticky seat free in the first pass. Leave
-// the candidate in the second pass, where the live check still owns eviction.
+// A Redis permit cannot free an idle sticky seat in pass 1; leave eviction to pass 2's live check.
 fn seat_probe<'a>(
     cand: &AdmittedCandidate<'_>,
     rt: &'a NodeRuntimeState,
@@ -46,22 +44,17 @@ fn seat_probe<'a>(
 ) -> SeatProbe<'a> {
     let cap = &cand.node_cfg.capacity;
     let (max_sessions, max_primary) = seat_limits(cand.node_cfg, overflow);
-    // Ranking may have happened before another task committed a session.
-    // Never use the ranking snapshot as proof of a free local seat.
+    // Never trust the ranking snapshot as proof of a free local seat; recheck under node lock.
     if cap.max_sessions == 0 && cap.max_primary_sessions.is_none() {
         return SeatProbe::Proceed;
     }
     let st = rt.inner.lock();
-    // Resuming an idle sticky session still consumes an online root. Only a
-    // root that is already online can bypass the pending admission count.
     if st.has_online_root(session_key) {
         return SeatProbe::Proceed;
     }
     let online = st.online_root_count();
     let full =
         |n| (max_sessions > 0 && n >= max_sessions) || max_primary.is_some_and(|limit| n >= limit);
-    // Even the eviction pass cannot evict an online root. Wait on the
-    // existing capacity queue before spending a Redis grant on the last seat.
     let mut pending = rt.pending_new_roots.load(Ordering::Acquire);
     if full(online) {
         return SeatProbe::Blocked;
@@ -69,17 +62,13 @@ fn seat_probe<'a>(
     if full(online.saturating_add(pending)) {
         let wake = rt.pending_root_wake.get_or_init(Default::default);
         let changed = wake.clone().notified_owned();
-        // A probe may drop without taking the node lock. Subscribe first,
-        // then recheck so cancellation cannot strand the next request.
+        // Subscribe before rechecking `pending_new_roots` so a dropped probe cannot strand the next waiter.
         pending = rt.pending_new_roots.load(Ordering::Acquire);
         if full(online.saturating_add(pending)) {
             budget.pending_roots.push(Box::pin(changed));
             return SeatProbe::Blocked;
         }
     }
-    // An LRU replacement can still be in flight when the idle seat expires.
-    // Make that probe visible to the free pass until the live check finishes.
-    // The online-root check above is still valid under the same node lock.
     if !allow_lru_evict
         && max_sessions > 0
         && st.occupied_seat_count_at(now).saturating_add(pending) >= max_sessions
@@ -91,25 +80,19 @@ fn seat_probe<'a>(
     SeatProbe::Probing(rt)
 }
 
-/// Who is asking: a waiting request also has a place in the shared line.
 pub(super) struct Claimant<'a> {
     pub request_id: &'a str,
-    /// Zero without a line.
     pub ticket: u64,
-    /// The line just reached this request at this node.
     pub offered: bool,
 }
 
 pub(super) enum Authorization {
     Local,
     Busy,
-    /// Full by the local count, without asking the board.
     LocalBusy,
     Shared(Box<dyn crate::execution::ExecutionPermit>, u32),
 }
 
-/// Unbound capacity belongs only to this request's immediate replan. The
-/// next round still has to authorize the caller and select a live candidate.
 pub(super) struct ReplanPermit {
     node: scheduler_proto::NodeKey,
     generation: Option<u64>,
@@ -119,8 +102,7 @@ pub(super) struct ReplanPermit {
 
 impl Drop for ReplanPermit {
     fn drop(&mut self) {
-        // No upstream execution is possible before binding. Cancellation and
-        // policy errors must explicitly return even an already granted permit.
+        // Unbound permit cannot run upstream; explicitly release it on cancellation or policy error.
         if let Some(permit) = self.permit.take() {
             permit.release();
         }
@@ -144,8 +126,6 @@ impl SelectionProbeBudget {
     }
 }
 
-/// Session limits for one request. A returning session may exceed each of them,
-/// including the Codex conversation window, by the same `overflow`. 0 stays unlimited.
 fn seat_limits(node: &BackendNodeConfig, overflow: u32) -> (u32, Option<u32>) {
     let cap = &node.capacity;
     let max_sessions = if cap.max_sessions == 0 {
@@ -170,7 +150,6 @@ fn available_capacity(node: &BackendNodeConfig, rt: &NodeRuntimeState) -> (u32, 
 }
 
 impl SchedulerEngine {
-    /// Install once during gateway startup, before accepting any requests.
     pub fn install_execution_board(
         &self,
         board: Arc<dyn crate::execution::ExecutionBoard>,
@@ -183,9 +162,7 @@ impl SchedulerEngine {
             .map_err(|_| "execution board already installed")
     }
 
-    /// Requests this session may run above the limits of `node`: zero unless its
-    /// own live sticky record names the node.
-    /// Child agents follow the ordinary limits. Never call under a node lock.
+    /// Child agents follow ordinary limits. Never call under a node lock.
     pub(super) fn returning_overflow(
         &self,
         pool: &PoolConfig,
@@ -238,8 +215,6 @@ impl SchedulerEngine {
         let Some(board) = self.execution.get().filter(|_| !dry_run) else {
             return Ok(Authorization::Local);
         };
-        // The limit of this request, so a permit granted to a returning session
-        // is given back once the session has lost that status.
         let limit = |cap: u32| {
             if cap == 0 {
                 0
@@ -254,8 +229,7 @@ impl SchedulerEngine {
                     tracing::debug!(target: "gateway_execution::reuse", %request_id, node = %node.node_key);
                     return Ok(Authorization::Shared(permit, limit(cap)));
                 }
-                // A different destination or limit requires an acknowledged
-                // release before any further claim, including on a busy board.
+                // A different destination or limit requires an acknowledged release before any further claim.
                 permit.release_unbound().await?;
             }
         }
@@ -280,13 +254,10 @@ impl SchedulerEngine {
         slot: Option<ReservedSlot>,
     ) -> Result<Option<ReservedSlot>, crate::execution::ExecutionUnavailable> {
         if let Authorization::Shared(permit, _) = auth {
-            // Recheck live health and session gates after I/O. Never wait for
-            // another slot while holding this grant.
             if let Some(s) = &slot {
                 self.execution_permits.insert(s.lease_id.clone(), permit);
             } else {
-                // A batch queued for release can still own its Redis slot.
-                // Do not probe the next candidate until Redis has acknowledged it.
+                // Wait for Redis release ACK before probing the next candidate.
                 permit.release_unbound().await?;
             }
         }
@@ -300,11 +271,6 @@ impl SchedulerEngine {
             .filter(|&ts| ts > 0)
     }
 
-    /// Lock-free CAS claim for the pool-level probeOne throttle window (zero nested locks).
-    /// When no failed probe has armed the pool window (`cur == 0`), returns a no-op guard so
-    /// concurrent head-of-line unlock across distinct cooled nodes remains intact. Once armed,
-    /// strictly one probe can claim the post-1000ms wake-up slot; any reservation failure rolls
-    /// back via `Drop`.
     fn try_claim_pool_probe_slot(&self, pool_id: &PoolId, now: u64) -> Option<PoolProbeClaimGuard> {
         let Some(slot) = self
             .pool_last_probe_at_ms
@@ -367,8 +333,6 @@ impl SchedulerEngine {
         dry_run: bool,
         now: u64,
     ) -> Result<Option<ReservedSlot>, scheduler_proto::ScheduleError> {
-        // Child sessions may share a verified root. Leave them to the full
-        // lineage check, and never take a node lock across board I/O.
         if budget.is_blocked(&cand.node_key) {
             return Ok(None);
         }
@@ -377,7 +341,6 @@ impl SchedulerEngine {
             && (held.generation.is_none()
                 || held.generation != snap.node_generation(&cand.node_key))
         {
-            // Never bind the retired generation or issue a duplicate claim.
             budget.snapshot_changed = true;
             return Err(scheduler_proto::ScheduleError::PoolExhausted {
                 retry_after_sec: Some(1),
@@ -421,10 +384,7 @@ impl SchedulerEngine {
             budget.deferred_seats += 1;
             return Ok(None);
         }
-        // A turn is worth one command, whatever the hints and the probe limit say.
         let offered = !dry_run && budget.turns.contains(&cand.node_key);
-        // Avoid contending on the shared hint map for every idle sticky seat
-        // in the free pass. Recheck hints only when this candidate can proceed.
         if !dry_run
             && overflow == 0
             && !offered
@@ -443,8 +403,6 @@ impl SchedulerEngine {
                 return Ok(None);
             }
         }
-        // Ranking and seat scans can already have crossed a sync. If so,
-        // restart before spending a grant against a retired candidate.
         if !dry_run
             && self.execution.get().is_some()
             && self.config.load().config_version() != snap.config_version()
@@ -481,7 +439,6 @@ impl SchedulerEngine {
             )
             .await
             .map_err(|_| {
-                // Loss of authority must never wait on an unrelated busy node.
                 budget.clear_blocked();
                 scheduler_proto::ScheduleError::PoolExhausted {
                     retry_after_sec: Some(1),
@@ -499,12 +456,16 @@ impl SchedulerEngine {
             }
             Authorization::Local | Authorization::Shared(..) => {}
         }
-        let member = pool
-            .members
-            .iter()
-            .find(|m| m.node_key == cand.node_key)
-            .cloned()
-            .unwrap_or(PoolMemberConfig {
+        let fallback_member;
+        let member = if let Some(m) = cand
+            .member_index
+            .and_then(|i| pool.members.get(i))
+            .filter(|m| m.node_key == cand.node_key)
+            .or_else(|| pool.members.iter().find(|m| m.node_key == cand.node_key))
+        {
+            m
+        } else {
+            fallback_member = PoolMemberConfig {
                 node_key: cand.node_key.clone(),
                 node_type: cand.node_type,
                 node_id: cand.node_id.clone(),
@@ -514,12 +475,14 @@ impl SchedulerEngine {
                 sub_weight_override: Some(cand.sub_weight),
                 prompt_mask_override: None,
                 member_order: cand.member_order,
-            });
+            };
+            &fallback_member
+        };
         let mut deferred_idle = false;
         let slot = self.try_reserve_slot(
             snap,
             pool,
-            &member,
+            member,
             cand.node_cfg,
             rt,
             req,
@@ -545,8 +508,6 @@ impl SchedulerEngine {
             && slot.is_none()
             && self.config.load().config_version() != snap.config_version()
         {
-            // After both local replans, leave this candidate unreserved. The
-            // normal pool queue scans the current snapshot on entry and wake.
             if budget.queue_on_snapshot_change && matches!(auth, Authorization::Local) {
                 return Ok(None);
             }
@@ -564,10 +525,7 @@ impl SchedulerEngine {
                 explain: Box::new(explain.clone()),
             });
         }
-        // During the Redis round trip another turn can leave an idle sticky
-        // seat. Keep this unbound permit through the same tier's free scan.
-        // The eviction pass must still revalidate the node and all live gates.
-        // Switching candidates requires an acknowledged release as usual.
+        // Carry unbound permit through this tier's free scan if an idle seat appeared during Redis I/O; revalidate on eviction.
         if deferred_idle && let Authorization::Shared(permit, capacity) = auth {
             tracing::debug!(target:"gateway_execution::carry_idle", request_id = %req.request_id, node = %cand.node_key);
             budget.carried = Some(ReplanPermit {
@@ -588,8 +546,7 @@ impl SchedulerEngine {
         Ok(slot)
     }
 
-    /// Atomic CAS fast-path + live cold gate verification + atomic daily session gate reservation.
-    /// NEVER nests `NodeMutable` with `DailySessionLedger`, `PoolAdmissionQueue`, or `SessionGate`.
+    /// Lock order: never nests `NodeMutable` with `DailySessionLedger`, `PoolAdmissionQueue`, or `SessionGate`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_reserve_slot(
         &self,
@@ -630,7 +587,6 @@ impl SchedulerEngine {
         let overflow = self.returning_overflow(pool, node, rt, req, session_key, now);
         let (max_sessions, max_primary_sessions) = seat_limits(node, overflow);
 
-        // 1. Lock-free single-word CAS reservation on `AtomicNodeFast::packed_cap` (zero lock if full/busy!).
         let mut cas_guard = if !dry_run {
             if !rt
                 .fast
@@ -639,11 +595,7 @@ impl SchedulerEngine {
                 return None;
             }
             let mut guard = InflightCasGuard::new(rt);
-            // 1b. Optional account-level cap: one atomic check-and-increment on the shared
-            // account counter, taken BEFORE `NodeMutable` (never nested). A node that loses this
-            // race is refused exactly like a node that raced full on its own CAS: the guard
-            // drops the node reservation on the way out. Admin pins bypass it like they bypass
-            // the per-node cap.
+            // Take account-level cap BEFORE `NodeMutable` (never nested); `InflightCasGuard` rolls back on early return.
             if !is_admin_pin {
                 let account_cap = snap.raw.codex_quota.account_max_concurrency;
                 if let Some(key) = AccountConcurrency::shared_key(node).filter(|_| account_cap > 0)
@@ -673,7 +625,6 @@ impl SchedulerEngine {
             None
         };
 
-        // A fallback pool has its own caller namespace. Recheck before charging a child.
         let (parent_key, ancestors) = self.verified_lineage(req, pool, now).unzip();
         // A repeated ID must not grow a cycle of retained C -> G -> C paths.
         let mut ancestors = ancestors.flatten();
@@ -684,8 +635,7 @@ impl SchedulerEngine {
             ancestors = prior.parent.clone();
         }
 
-        // Claim the pool-level probeOne throttle slot BEFORE taking `NodeMutable` (zero nested
-        // locks). Automatically rolls back via `Drop` if node/daily reservation fails below.
+        // Claim pool probeOne slot BEFORE `NodeMutable` (no nested locks); rolls back via Drop on failure.
         let mut pool_probe_claim = if is_probe_one && !dry_run {
             Some(self.try_claim_pool_probe_slot(&pool.id, now)?)
         } else {
@@ -701,7 +651,6 @@ impl SchedulerEngine {
 
         let (lease_id, daily_check_info, root_online) = {
             let mut st = rt.inner.lock();
-            // The kernel limit may have changed since `overflow` was read.
             let overflow = overflow.min(st.usable_overflow_at(node, now));
             // Read before this lease marks the root online itself.
             let root_online = DailySessionLedger::codex_child_root(req).is_some()
@@ -709,13 +658,11 @@ impl SchedulerEngine {
                     .as_ref()
                     .is_some_and(|pk| st.has_seat_for(pk, now));
 
-            // Selection, the CAS and queue handoff may all precede a sync.
-            // Only charge the selected capacity while its version is current.
+            // Revalidate snapshot version under lock; selection/CAS/handoff may have preceded a sync.
             if self.config.load().config_version() != snap.config_version() {
                 return None;
             }
 
-            // Also covers pinned diagnostics, queue handoff and marks learned since selection.
             if req.input_audio
                 && node.node_type == NodeType::CodexVm
                 && st.audio_unsupported(&req.model, now)
@@ -737,8 +684,7 @@ impl SchedulerEngine {
                 node.quota_override.clone()
             };
 
-            // Before the seat, RPM and eviction side effects below: a queued image request is
-            // retried on every wakeup and must not spend this account's text capacity.
+            // Check daily image limit before seat/RPM/eviction side effects so queued image retries don't spend text capacity.
             let daily_image_limit = DailyImageLedger::resolve_limit(
                 &snap.raw.codex_quota,
                 node,
@@ -755,12 +701,10 @@ impl SchedulerEngine {
                 return None;
             }
 
-            // Live gate re-check atomically inside `NodeMutable` lock (covers queued wakeups & races!)
             let group_keys = admission::applicable_gemini_group_keys(
                 req.model_group.as_deref(),
                 req.quota_group.as_deref(),
             );
-            // A pinned model test spends the same weekly quota as a regular turn.
             if is_admin_pin
                 && admission::codex_week_spent(node, st.effective_quota_7d_pct(now))
                 && !admission::codex_has_spendable_credits(node, Some(&st), now)
@@ -848,11 +792,7 @@ impl SchedulerEngine {
                 return None;
             }
 
-            // Concurrency & kernel-saturation limit (SSOT: `node.capacity` already resolves
-            // inherited tier defaults vs. per-slot overrides, matching `admission` / `live_snapshot`).
             let eff_max_concurrency = st.effective_max_concurrency_at(cap, now);
-            // `ready_slots == 0` means every kernel slot ran a request when the kernel was
-            // sampled. The end of any request here discards that sample.
             let kernel_slots_full =
                 !is_admin_pin && !continuing_own_session && now < st.kernel_full_until_ms();
             if (!is_admin_pin && st.kernel_busy)
@@ -863,7 +803,6 @@ impl SchedulerEngine {
                 return None;
             }
 
-            // Non-ephemeral session, held-seat, primary-session, subagent, and RPM checks
             if !req.is_ephemeral_probe {
                 if !dry_run && st.prune_expired_held_seats(now) {
                     st.sync_fast(&rt.fast);
@@ -921,7 +860,7 @@ impl SchedulerEngine {
                     }
                 }
 
-                // Perform LRU idle held-seat eviction only AFTER all admission checks (including RPM) passed.
+                // Perform LRU idle held-seat eviction only AFTER all admission checks (including RPM) pass.
                 if !dry_run && need_evict {
                     while st.occupied_seat_count_at(now) >= max_sessions {
                         st.evict_oldest_idle_held_seat(now)?;
@@ -958,7 +897,6 @@ impl SchedulerEngine {
                     st.probe_in_flight = true;
                     st.last_probe_at_ms = now.max(1);
                 }
-                // Q1 = B: claim the single half-open probe atomically with the reservation.
                 st.note_reserved_for_transient_ban(&id, now);
                 if !req.is_ephemeral_probe {
                     st.begin_root_turn(parent_key.as_ref().unwrap_or(session_key));
@@ -973,8 +911,6 @@ impl SchedulerEngine {
                             .insert(session_key.clone(), pk.clone())
                             .is_none()
                         {
-                            // Hide the old independent seat with the child reservation. Keep
-                            // its original expiry until daily admission and handoff succeed.
                             st.set_idle(session_key, false);
                             *st.active_subagents.entry(pk.clone()).or_insert(0) += 1;
                         }
@@ -996,10 +932,7 @@ impl SchedulerEngine {
             )
         }; // `NodeMutable` lock released!
 
-        // Disarm the raw CAS guard now that `st` and `rt.fast` are in lockstep;
-        // if daily ledger fails below, we roll back BOTH `st` and `rt.fast` cleanly.
-        // The account-level reservation moves onto the slot, so every later rollback path
-        // releases it together with the node slot.
+        // Disarm CAS guard now that `st` and `rt.fast` match; later daily-gate failures roll back both plus `account_key`.
         let reserved_account_key = cas_guard
             .as_ref()
             .and_then(InflightCasGuard::account_key)
@@ -1008,7 +941,6 @@ impl SchedulerEngine {
             g.disarm();
         }
 
-        // 2. Atomic daily session creation gate check/reservation (outside `NodeMutable` lock!)
         let (daily_limit, node_daily_used, daily_image_limit) = daily_check_info;
         let mut reserved_daily_account: Option<CompactString> = None;
         if !daily_limit.is_off() {
@@ -1026,9 +958,6 @@ impl SchedulerEngine {
                 || root_online
                 || is_summary_fork
                 || (node.node_type == NodeType::CodexVm && req.is_ephemeral_probe);
-            // A Codex child thread is charged to its root only when the server knows that root:
-            // a live lineage or the root's own daily entry on this account. Otherwise it is an
-            // ordinary new session.
             let own_sid = DailySessionLedger::session_key(
                 node.node_type,
                 &req.api_key_scope.api_key_id,
@@ -1088,7 +1017,6 @@ impl SchedulerEngine {
             }
         }
 
-        // 2b. Atomic daily image generation quota gate (Codex only, outside `NodeMutable` lock!)
         let mut reserved_daily_image_account: Option<CompactString> = None;
         if daily_image_limit > 0 && req.requested_image_count > 0 {
             let tz = snap
@@ -1171,11 +1099,8 @@ impl SchedulerEngine {
         })
     }
 
-    /// Releases the node slot of `lease_id`. `account_key` is the shared upstream account whose
-    /// `AccountConcurrency` slot was reserved with it; it is released here, and only here,
-    /// under the same `live_leases.remove` idempotency guard as the node counters, so no
-    /// release path can double-decrement or miss it. The account counter is touched only after
-    /// `NodeMutable` is dropped (lock order: account shard locks are never held under it).
+    /// Releases `account_key` here only, under `live_leases.remove` idempotency guard (no double-release),
+    /// strictly after dropping `NodeMutable` (lock order).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn rollback_node_slot_raw(
         &self,
@@ -1238,8 +1163,7 @@ impl SchedulerEngine {
         }
     }
 
-    /// A reservation that never became a dispatched lease must not consume the half-open probe
-    /// turn (it would otherwise throttle the next probe by `BAN_PROBE_MIN_INTERVAL_MS`).
+    /// An undispatched reservation must not consume the half-open probe turn (avoids `BAN_PROBE_MIN_INTERVAL_MS` throttle).
     pub(super) fn undo_ban_probe_claim(rt: &NodeRuntimeState, lease_id: &LeaseId) {
         let mut st = rt.inner.lock();
         if st.ban_probe_lease.as_ref() == Some(lease_id) {
@@ -1267,8 +1191,6 @@ impl SchedulerEngine {
             );
             Self::undo_ban_probe_claim(&rt, &slot.lease_id);
         } else if let Some(key) = slot.account_key.as_ref() {
-            // Defensive: the node slot could not be rolled back without its runtime state, but
-            // the account reservation is engine-global and must never be left behind.
             self.account_caps.release(key);
         }
         if let Some((_, permit)) = self.execution_permits.remove(&slot.lease_id) {

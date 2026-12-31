@@ -15,12 +15,8 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
-/// Upper bound on HTTP/1.1 CONNECT response header size (exact parity with Go `maxConnectResponse`).
 pub const MAX_CONNECT_HEAD_BYTES: usize = 16 * 1024;
 
-/// A connected TCP stream carrying optional unread bytes already buffered after
-/// a protocol handshake (e.g. early tunnel payload immediately following HTTP
-/// CONNECT `\r\n\r\n`, or non-`KIN-BLOCK\n` sniffed prefix on TCP/443).
 #[derive(Debug)]
 pub struct TunnelStream {
     inner: TcpStream,
@@ -51,12 +47,10 @@ impl TunnelStream {
         &self.read_prefix
     }
 
-    /// Take and clear any unread buffered bytes currently held in `read_prefix`.
     pub fn take_prefix(&mut self) -> Bytes {
         std::mem::take(&mut self.read_prefix)
     }
 
-    /// Prepend `head` ahead of any unread buffered bytes in `read_prefix`.
     pub fn prepend_prefix(&mut self, head: Bytes) {
         if head.is_empty() {
             return;
@@ -106,8 +100,6 @@ impl AsyncWrite for TunnelStream {
     }
 }
 
-/// Build a pure-Rust `rustls::ClientConfig` backed by `ring` + Mozilla `webpki-roots`
-/// (with optional extra root certs for deterministic local TLS tests).
 pub fn build_tls_client_config(
     custom_roots: Option<rustls::RootCertStore>,
 ) -> Arc<rustls::ClientConfig> {
@@ -126,7 +118,6 @@ pub fn build_tls_client_config(
     Arc::new(cfg)
 }
 
-/// Upstream SOCKS5 / SOCKS5h / HTTP CONNECT dialer.
 #[derive(Clone, Debug)]
 pub struct ProxyDialer {
     pub url: ParsedProxyUrl,
@@ -170,13 +161,8 @@ impl ProxyDialer {
         }
     }
 
-    /// Dial `target` (`host:port`) through the configured upstream proxy.
-    ///
-    /// **Strict retry redline**:
-    /// - Once ANY byte has been sent on the upstream TCP socket: **0 retries**.
-    /// - On HTTP `407` or SOCKS5 auth failure (`0x02` / `0xff`): **0 retries**.
-    /// - Only on a 0-byte pre-connect TCP transport error (`DialTransport` before
-    ///   connection establishment): at most **1 retry** within the dial deadline.
+    /// Strict retry redline: at most 1 retry on 0-byte pre-connect TCP error; 0 retries once any byte is sent
+    /// or on HTTP 407 / SOCKS5 auth failure.
     pub async fn dial(
         &self,
         target: &str,
@@ -195,7 +181,6 @@ impl ProxyDialer {
 
         let proxy_addr = self.resolve_proxy_addr(deadline).await?;
 
-        // Phase 1: 0-byte pre-connect TCP dial (at most 1 retry on transient transport error).
         let mut attempt = 0u8;
         let stream = loop {
             attempt += 1;
@@ -215,8 +200,6 @@ impl ProxyDialer {
             match connect_tcp_addr(proxy_addr, self.bind_source_ip, remaining).await {
                 Ok(s) => break s,
                 Err(ProxyError::DialTransport(msg)) if attempt == 1 => {
-                    // Strictly 0 bytes have been written; allow 1 immediate pre-connect retry
-                    // if meaningful budget remains.
                     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                     if left <= Duration::from_millis(20) {
                         return Err(ProxyError::DialTransport(msg));
@@ -236,7 +219,6 @@ impl ProxyDialer {
             }
         };
 
-        // Phase 2: Protocol handshake — bytes WILL be sent; strictly 0 retries from here on.
         let handshake_res = tokio::time::timeout_at(deadline, async move {
             match self.url.scheme {
                 ProxyScheme::Http => {
@@ -488,9 +470,7 @@ impl ProxyDialer {
     }
 }
 
-/// Buffered reader for HTTP/1.1 response head (eliminates Go's 1-byte `ReadFull` syscall loop).
-/// Strictly enforces `max_bytes` (16 KiB) for the header up to and including `\r\n\r\n`,
-/// while preserving any extra tunnel bytes read after `\r\n\r\n` inside the returned `Bytes`.
+/// Caps header at `max_bytes` through `\r\n\r\n` and preserves any extra tunnel bytes read after it.
 pub async fn read_http_head_buffered<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
@@ -549,11 +529,6 @@ pub fn find_crlfcrlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-/// Validate target address before dialing upstream.
-/// - Always rejects malformed host:port, port 0, control chars/CRLF/whitespace.
-/// - Always rejects unspecified IP (`0.0.0.0`, `::`).
-/// - Always rejects dialing the proxy's own host:port (anti-recursion).
-/// - Rejects loopback target IPs (`127.0.0.0/8`, `::1`, `localhost`) unless `allow_loopback_targets`.
 pub fn validate_dial_target(
     target: &str,
     proxy_host: &str,

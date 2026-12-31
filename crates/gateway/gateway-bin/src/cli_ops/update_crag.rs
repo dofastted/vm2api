@@ -1,9 +1,3 @@
-//! `kin-gateway update-crag`: the CRAG kernel and native Claude Code across slots, the port of
-//! `legacy/scripts/update-crag.mjs` (run inside the control-plane container).
-//!
-//! The running control plane installs into slots; this command picks the package, asks for the
-//! install and then checks each slot itself.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
@@ -40,7 +34,6 @@ plane, and refreshes the dormant package copies and the host shared store.
 Run it inside the control-plane container.
 ";
 
-/// Read besides the slot keys.
 const ENV_KEYS: [&str; 14] = [
     "HOST",
     "PORT",
@@ -109,12 +102,10 @@ fn process_env() -> SlotEnv {
 #[derive(Debug, PartialEq)]
 struct Cli {
     root: PathBuf,
-    /// Empty: the pinned release, without rolling newer slots back.
     tag: String,
     latest: bool,
 }
 
-/// `parseUpdateCragArgs`: `--latest` anywhere, then `[root] [tag]`; an empty word is absent.
 fn parse(args: &[String], env: &SlotEnv) -> Cli {
     let positional: Vec<&str> = args
         .iter()
@@ -133,15 +124,12 @@ fn parse(args: &[String], env: &SlotEnv) -> Cli {
     }
 }
 
-/// What the command looks at inside a running local slot.
 #[async_trait::async_trait]
 trait Slots: Sync {
-    /// SHA-256 of every running `crag-v2-core`; empty when none has spawned yet.
     async fn core_hashes(&self, vm: &Value) -> Result<Vec<String>, String>;
     async fn health(&self, vm: &Value) -> Value;
 }
 
-/// The release download for an architecture the panel's pull does not cover.
 #[async_trait::async_trait]
 trait ArchPull: Sync {
     async fn pull(&self, arch: &str, tag: &str, latest: bool) -> Value;
@@ -179,8 +167,7 @@ impl Slots for DockerSlots {
     async fn core_hashes(&self, vm: &Value) -> Result<Vec<String>, String> {
         let record = jsjson::parse(&vm.to_string()).map_err(|_| "vm_record_invalid".to_owned())?;
         let engine = Engine::unix(&self.socket, "127.0.0.1");
-        // Guest root can inspect memfds across guest users. A capability-dropped Docker root
-        // cannot inspect kincli's processes, so that container keeps its default user.
+        // Use uid 0 only on KVM; capability-dropped Docker root cannot inspect kincli processes.
         let user = is_kvm_runtime(&record).then(|| "0".to_owned());
         let run = SlotRun {
             argv: ["sh", "-c", CORE_HASH_COMMAND].map(str::to_owned).to_vec(),
@@ -272,11 +259,8 @@ fn is_sha256(text: &str) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
-    /// A CRAG slot: its package, kernel and store follow the release.
     Sync,
-    /// Another slot still holding a package copy: only the copy follows.
     Cache,
-    /// The installer would preserve this slot without installing the pinned package.
     Defer,
     Skip,
 }
@@ -320,7 +304,6 @@ fn js(vm: &Value) -> JsValue {
     jsjson::parse(&vm.to_string()).unwrap_or(JsValue::Null)
 }
 
-/// `.update-lock`, removed on every way out.
 struct Lock(PathBuf);
 
 impl Lock {
@@ -393,8 +376,6 @@ impl Ctx {
         })
     }
 
-    /// `matchLocalPinnedCrag`: the package the image shipped or an earlier pull left, when it
-    /// is byte for byte the release the payload manifest pins.
     fn local_pinned(&self, arch: &str, tag: &str) -> Option<Value> {
         let doc: Value =
             serde_json::from_slice(&fs::read(self.root.join("deploy/payload.json")).ok()?).ok()?;
@@ -554,7 +535,6 @@ impl Ctx {
         )
     }
 
-    /// Only the package directory of a slot that does not run CRAG; its owner stays the slot's.
     fn refresh_copy(&self, entry: &Entry, package: &Package) -> Result<(), String> {
         let arch = self.env.slot_arch(&entry.vm);
         let parent = entry.installed.parent().ok_or("crag_cache_path_invalid")?;
@@ -634,7 +614,6 @@ async fn update(
     let routing = routing(&cli.root, env)?;
     let mut inventory = ctx.inventory(&routing)?;
 
-    // Main package: the pinned one already on disk, else the panel downloads it.
     let local = (!cli.latest)
         .then(|| ctx.local_pinned(&ctx.target_arch, &cli.tag))
         .flatten();
@@ -689,8 +668,7 @@ async fn update(
     };
     let primary = &packages[&ctx.target_arch];
 
-    // A panel upgrade may have advanced individual slots beyond the app pin. Only an explicit
-    // version request authorizes rolling those slots back.
+    // Never roll back slots ahead of the app pin unless an explicit tag was requested.
     if cli.tag.is_empty() {
         for entry in &mut inventory {
             if !entry.action.needs_package() {
@@ -726,7 +704,6 @@ async fn update(
         if !vm_is_remote(&entry.vm)
             && ctx.matching_tree(&entry.installed, &entry.vm, package)
             && ctx.matching_store(&entry.vm, package)
-            // A running slot must have exactly one core, and it must be this one.
             && (entry.status() == "stopped"
                 || slots.core_hashes(&entry.vm).await?.as_slice() == [package.core.clone()])
         {
@@ -801,7 +778,6 @@ async fn update(
         items.push(item);
     }
 
-    // The host shared store follows even with no custom-OS CRAG slot, when it already exists.
     let mut store_synced = false;
     let store = ctx.env.store_for_arch(&ctx.target_arch);
     let store_in_use = inventory
@@ -883,7 +859,6 @@ async fn pull_through_panel(
     let path = "/api/panel/kernels/pull";
     match gateway.post(path, &body, timeout).await {
         Ok(data) => Ok(data["release"].clone()),
-        // This refusal's text says which asset the release lacks.
         Err(ApiError::Refused { code, message, .. }) if code == "crag_v2_asset_missing" => {
             Err(message)
         }
@@ -891,7 +866,6 @@ async fn pull_through_panel(
     }
 }
 
-/// `crag-update` in the background, then its job until it finishes (at most 15 minutes).
 async fn install(
     gateway: &Gateway,
     env: &SlotEnv,
@@ -972,7 +946,6 @@ async fn install(
     Ok(results)
 }
 
-/// A running slot: no core from another tree, and an authenticated healthy CRAG v2 kernel.
 async fn check_running(
     cli: &Cli,
     env: &SlotEnv,
@@ -982,7 +955,6 @@ async fn check_running(
     item: &mut Value,
 ) -> Result<(), String> {
     let id = &entry.id;
-    // The install may have moved the slot: probe the record as it is now.
     let text = fs::read_to_string(cli.root.join("vms").join(format!("{id}.json")))
         .map_err(|e| e.to_string())?;
     let vm: Value = serde_json::from_str(&text).map_err(|_| "vm_record_invalid")?;
@@ -992,7 +964,6 @@ async fn check_running(
     if !is_sha256(&package.core) {
         return Err(format!("crag_core_expected_invalid:{id}"));
     }
-    // Cores spawn lazily: none up yet is pending, one from another tree is a fault.
     let deadline = tokio::time::Instant::now()
         + millis(
             env,

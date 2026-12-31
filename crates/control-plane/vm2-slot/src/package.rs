@@ -1,16 +1,4 @@
-//! The single-slot package (`vm2api-vm-package`) — export of a Claude slot:
-//! `exportVmPackage` (vm/vm-package.mjs:2224), `buildVmPackage` (:1147) and
-//! their helpers (`collectSlotComputerFiles` :253, `readSlotClaudeProfileSafe`
-//! :696, `readGuestMachineIdSafe` :760, `backfillMachineSpec` :772,
-//! `policyFromVm` :999, `proxyDocument` :1046, `buildAnthropicAccountMeta`
-//! :1093, `portableSlotName` :178, `sanitizeProxyGeo` :184), plus
-//! `oauthToSub2apiExport` (oauth/sub2api-account.mjs:280),
-//! `exportPortableSlotMachineProfile` (identity/slot-machine-profile.mjs:1751)
-//! and `activeHoursOf` (pool/active-hours.mjs:68).
-//!
-//! The document carries the slot's secrets (the credential, the proxy
-//! password); callers must never log it. Export is read-only: nothing on disk
-//! changes. Golden-tested against `exportVmPackage` (`golden_s6b_package`).
+//! Exported packages contain slot secrets (credentials, proxy password) and must never be logged; export is read-only.
 
 use std::fs;
 use std::path::Path;
@@ -64,7 +52,6 @@ fn plain(v: Option<&JsValue>) -> Option<&JsObject> {
     }
 }
 
-/// `String(value ?? '').trim().slice(0, max)` (UTF-16 units; ASCII-safe here).
 fn clean_text(v: Option<&JsValue>, max: usize) -> String {
     let s = match v {
         None | Some(JsValue::Null) => String::new(),
@@ -84,7 +71,6 @@ fn clean_text(v: Option<&JsValue>, max: usize) -> String {
     out
 }
 
-/// `||` chain over JS values (first truthy, else the last operand).
 fn or<'a>(vals: &[Option<&'a JsValue>]) -> Option<&'a JsValue> {
     for v in vals {
         if v.is_some_and(JsValue::truthy) {
@@ -98,7 +84,6 @@ fn integer(v: Option<&JsValue>, min: f64, max: f64) -> bool {
     matches!(v, Some(JsValue::Number(n)) if n.fract() == 0.0 && *n >= min && *n <= max)
 }
 
-/// `cloneSafeValue(value)` (depth ≤ 8, drops `__proto__`/`constructor`/`prototype`).
 pub fn clone_safe(v: &JsValue, depth: usize) -> Option<JsValue> {
     if depth > 8 {
         return None;
@@ -123,9 +108,6 @@ pub fn clone_safe(v: &JsValue, depth: usize) -> Option<JsValue> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Names
-
 static AUTO_SLOT_NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(
         r"(?i)^(?:(?:gemini:)?(?:g|gemini)-0*\d+|(?:gemini:)?gemini-[0-9a-f]{12,}|vm-(?:[ac]-|codex-)?0*\d+)$",
@@ -133,7 +115,6 @@ static AUTO_SLOT_NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::
     .expect("re")
 });
 
-/// `isAutoSlotDisplayName(name, id, slotCode)`.
 pub fn is_auto_slot_display_name(name: &str, id: &str, slot_code: Option<&str>) -> bool {
     let t = js_trim(name);
     if t.is_empty() || crate::slot_code::is_legacy_default_vm_name(t, id) {
@@ -145,7 +126,6 @@ pub fn is_auto_slot_display_name(name: &str, id: &str, slot_code: Option<&str>) 
     slot_code.is_some_and(|c| t.to_lowercase() == js_trim(c).to_lowercase())
 }
 
-/// `portableSlotName(name, id, slotCode)`.
 fn portable_slot_name(vm: &JsObject) -> Option<String> {
     let t = clean_text(vm.get("name"), 80);
     let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
@@ -160,10 +140,6 @@ fn portable_slot_name(vm: &JsObject) -> Option<String> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Policy / proxy / account
-
-/// `activeHoursOf({ policy })`.
 pub fn active_hours_of(policy: &JsObject) -> JsValue {
     let Some(raw) = plain(policy.get("active_hours")) else {
         return JsValue::Null;
@@ -341,7 +317,6 @@ fn policy_from_vm_kind(vm: &JsObject, codex: bool) -> JsObject {
     out
 }
 
-/// `sanitizeProxyGeo(proxy)`.
 fn sanitize_proxy_geo(proxy: &JsObject) -> Option<JsObject> {
     let src = plain(proxy.get("geo"));
     let flat = |k: &str| -> Option<&JsValue> {
@@ -380,7 +355,6 @@ fn sanitize_proxy_geo(proxy: &JsObject) -> Option<JsObject> {
     (!out.is_empty()).then_some(out)
 }
 
-/// `proxyDocument(proxy, label)`.
 pub fn proxy_document(proxy: Option<&JsValue>, label: Option<&str>) -> JsValue {
     let Some(p) = plain(proxy) else {
         return JsValue::Null;
@@ -440,14 +414,10 @@ pub fn proxy_document(proxy: Option<&JsValue>, label: Option<&str>) -> JsValue {
     JsValue::Object(out)
 }
 
-/// `resolveCredObject(raw)` (oauth/sub2api-account.mjs:52) on a credential view.
 fn resolve_cred_object(raw: &JsObject) -> JsObject {
-    // readWorkerCredentialFile already returns the flat view; neither
-    // `claudeAiOauth` nor `anthropicApiKey` is present there.
     raw.clone()
 }
 
-/// `buildAnthropicAccountMeta(vm, claudeCred)`.
 fn anthropic_account_meta(vm: &JsObject, cred: Option<&JsObject>) -> Option<JsObject> {
     let empty = JsObject::new();
     let c = plain(vm.get("claude")).unwrap_or(&empty);
@@ -584,7 +554,6 @@ fn anthropic_account_meta(vm: &JsObject, cred: Option<&JsObject>) -> Option<JsOb
     (!out.is_empty()).then_some(out)
 }
 
-/// `oauthToSub2apiExport(vm, cred, { now, accountName })`.
 pub fn oauth_to_sub2api_export(
     vm: &JsObject,
     cred: &JsObject,
@@ -834,9 +803,6 @@ pub fn oauth_to_sub2api_export(
     doc
 }
 
-// ---------------------------------------------------------------------------
-// Environment (files in the slot)
-
 fn segment_ok(name: &str) -> bool {
     let b = name.as_bytes();
     !b.is_empty()
@@ -870,7 +836,6 @@ fn strip_vm_id_rel(rel: &str) -> bool {
         || matches!(base, "identity.json" | "pc_identity.json")
 }
 
-/// `stripVmIdFromJsonText(text)`.
 fn strip_vm_id_text(text: &str) -> String {
     match jsjson::parse(text) {
         Ok(JsValue::Object(o)) if o.contains_key("vm_id") => {
@@ -904,7 +869,6 @@ fn encode_file(rel: &str, buf: &[u8]) -> JsValue {
     JsValue::Object(o)
 }
 
-/// `collectSlotComputerFiles(fpDir)`.
 pub fn collect_slot_computer_files(fp_dir: &Path) -> Option<JsObject> {
     let root = fs::symlink_metadata(fp_dir).ok()?;
     if !root.is_dir() {
@@ -979,7 +943,6 @@ pub fn collect_slot_computer_files(fp_dir: &Path) -> Option<JsObject> {
     (!out.is_empty()).then_some(out)
 }
 
-/// `sanitizeClaudeProfile(raw)`.
 pub fn sanitize_claude_profile(raw: &JsValue) -> Option<JsObject> {
     let o = raw.as_object()?;
     let mut out = JsObject::new();
@@ -1012,7 +975,6 @@ pub fn sanitize_claude_profile(raw: &JsValue) -> Option<JsObject> {
     (!out.is_empty()).then_some(out)
 }
 
-/// `readSlotClaudeProfileSafe(homeDir)`.
 fn read_slot_claude_profile(home: &Path) -> Option<JsObject> {
     for rel in [".claude.json", ".claude/.claude.json"] {
         let f = home.join(rel);
@@ -1038,7 +1000,6 @@ fn is_machine_id(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// `readGuestMachineIdSafe(projectRoot, id)`.
 fn read_guest_machine_id(project_root: &str, id: &str) -> Option<String> {
     let f = Path::new(project_root)
         .join("vms")
@@ -1059,7 +1020,6 @@ fn mac_ok(s: &str) -> bool {
             .all(|x| x.len() == 2 && x.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// `backfillMachineSpec(vm, computerFiles)`.
 fn backfill_machine_spec(vm: &JsObject, files: Option<&JsObject>) -> Option<JsObject> {
     let mut base = match vm.get("machine") {
         Some(m @ JsValue::Object(_)) => clone_safe(m, 0)
@@ -1105,7 +1065,6 @@ fn backfill_machine_spec(vm: &JsObject, files: Option<&JsObject>) -> Option<JsOb
     (!base.is_empty()).then_some(base)
 }
 
-/// `exportPortableSlotMachineProfile(profile)` — coerced to Linux.
 fn export_portable_profile(profile: Option<&JsValue>) -> Option<JsObject> {
     let p = profile.filter(|p| matches!(p, JsValue::Object(_)))?;
     let c = clone_safe(p, 0)?.as_object()?.clone();
@@ -1114,7 +1073,6 @@ fn export_portable_profile(profile: Option<&JsValue>) -> Option<JsObject> {
     Some(c)
 }
 
-/// The proxy pool reads the export needs (`getProxyByIdWithAuth`, `labelOf`).
 pub trait PackageProxies {
     fn with_auth(&self, proxy_id: &str) -> Option<JsObject>;
     fn label_of(&self, proxy_id: &str) -> Option<String>;
@@ -1145,7 +1103,6 @@ fn read_codex_accounts_js(project_root: &str, id: &str) -> Vec<JsObject> {
     Vec::new()
 }
 
-/// `exportPortableComputerProfile(profile)` (`vm-package.mjs`): strips host-local `env_id`.
 fn export_portable_computer_profile(profile: Option<JsObject>) -> Option<JsObject> {
     let p = profile?;
     let mut c = clone_safe(&JsValue::Object(p), 0)?.as_object()?.clone();
@@ -1259,8 +1216,6 @@ fn codex_account_meta(vm: &JsObject, accounts: &[JsObject]) -> Option<JsObject> 
     (!out.is_empty()).then_some(out)
 }
 
-/// `exportVmPackage(projectRoot, id, proxyPool, now)`:
-/// `Err((status, code, message))` like Node's `fail(...)`.
 pub fn export_vm_package(
     project_root: &str,
     env: &crate::env::SlotEnv,
@@ -1413,8 +1368,7 @@ pub fn export_vm_package(
     let proxy_v = proxy
         .map(JsValue::Object)
         .or_else(|| vm.get("proxy").cloned());
-    // A custom spec / shared-database slot carries its pinned copy (validated again on import),
-    // so it rebuilds from the same source elsewhere (Codex round 1 P2-7). Builtin: unchanged.
+    // Custom-spec slots carry a pinned copy (re-validated on import) so they rebuild identically elsewhere.
     let computer_spec = if is_codex {
         None
     } else {
@@ -1443,7 +1397,6 @@ pub fn export_vm_package(
     Ok(doc)
 }
 
-/// `buildVmPackage({ vm, proxy, proxyLabel, claudeCred, environment, stateless: true, version: 2, now })`.
 pub fn build_vm_package(
     vm: &JsObject,
     proxy: Option<&JsValue>,
@@ -1565,8 +1518,6 @@ fn build_vm_package_full(
         },
     };
     sec.set("inference_engine", engine);
-    // The slot's computer system choice (Claude slots created with one); retired 3-OS
-    // values coerce to `"linux"`.
     if !is_codex {
         for k in ["computer_os", "target_computer_os"] {
             if let Some(os) =

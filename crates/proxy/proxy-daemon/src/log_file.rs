@@ -14,7 +14,6 @@ struct RotatingLogInner {
     size: u64,
 }
 
-/// Thread-safe, size-bounded rotating file writer (`egress.log` -> `.1` .. `.N`).
 #[derive(Clone)]
 pub struct RotatingLogWriter {
     inner: Arc<Mutex<RotatingLogInner>>,

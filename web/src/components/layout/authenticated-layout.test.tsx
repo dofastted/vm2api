@@ -321,9 +321,24 @@ describe('mobile shell primitives', () => {
     expect(defaultClasses).toEqual(
       expect.arrayContaining([
         'max-h-[90dvh]',
-        'overflow-y-auto',
+        'flex-col',
+        'overflow-hidden',
         'p-4',
         'sm:p-6',
+      ])
+    )
+    expect(defaultClasses).not.toContain('overflow-y-auto')
+
+    const bodyClasses =
+      defaultHtml
+        .match(/data-slot="dialog-body" class="([^"]+)"/)?.[1]
+        ?.split(/\s+/) ?? []
+    expect(bodyClasses).toEqual(
+      expect.arrayContaining([
+        'min-h-0',
+        'flex-1',
+        'overflow-y-auto',
+        'overscroll-contain',
       ])
     )
 

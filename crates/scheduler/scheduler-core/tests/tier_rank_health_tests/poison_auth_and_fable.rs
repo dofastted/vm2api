@@ -1,5 +1,3 @@
-//! Poison request detection/normalization/rollback, auth/403/OAuth-revoked/verification-required handling, and Fable family quota/429 scoping.
-
 use super::fixtures::{boot_pool, member, node_cfg, release_ok, req};
 use compact_str::CompactString;
 use scheduler_core::{EngineOptions, SchedulerEngine};
@@ -29,14 +27,12 @@ pub(super) async fn poison_request_rollback_across_two_healthy_nodes_and_release
     );
 
     let sid = "550e8400-e29b-41d4-a716-446655440099";
-    // Attempt 1 on n1
     let r1 = eng
         .acquire(req("req_poison", "p1", "m", sid))
         .await
         .unwrap();
     assert_eq!(r1.selected_node.node_key, "claude_vm:n1");
 
-    // Enqueue R2 on same session to verify PoisonAbort wakes R2!
     let eng_r2 = Arc::clone(&eng);
     let h_r2 = tokio::spawn(async move { eng_r2.acquire(req("req_follow", "p1", "m", sid)).await });
     let gk = ScopedSessionKey::for_api_key("p1", ModelFamily::Claude, "k1", sid);
@@ -44,7 +40,6 @@ pub(super) async fn poison_request_rollback_across_two_healthy_nodes_and_release
         tokio::task::yield_now().await;
     }
 
-    // Switch #1: n1 fails with 500 + volatile UUID/timestamp/email -> cools n1, moves to n2!
     let mut a2 = req("req_poison", "p1", "m", sid);
     a2.attempt_no = 2;
     let r2 = eng
@@ -73,7 +68,6 @@ pub(super) async fn poison_request_rollback_across_two_healthy_nodes_and_release
         "n1 cooled after 1st hit"
     );
 
-    // Switch #2: n2 fails with SAME normalized 500 signature (different UUID/req_id/email/timestamp)!
     let mut a3 = req("req_poison", "p1", "m", sid);
     a3.attempt_no = 3;
     let err = eng
@@ -101,7 +95,6 @@ pub(super) async fn poison_request_rollback_across_two_healthy_nodes_and_release
     assert_eq!(err.code(), ErrorCode::PoisonAbort);
     assert_eq!(err.http_status_code(), 422);
 
-    // BOTH n1 and n2 MUST have their cooldowns, 30s transient bans & failure counts rolled back!
     assert_eq!(eng.node_health_snapshot("claude_vm:n1").0, 0);
     assert_eq!(eng.node_health_snapshot("claude_vm:n1").3, 0);
     assert_eq!(eng.node_health_snapshot("claude_vm:n2").0, 0);
@@ -109,7 +102,6 @@ pub(super) async fn poison_request_rollback_across_two_healthy_nodes_and_release
     assert_eq!(eng.transient_ban_snapshot("claude_vm:n1"), (0, None, None));
     assert_eq!(eng.transient_ban_snapshot("claude_vm:n2"), (0, None, None));
 
-    // And queued R2 MUST wake immediately because PoisonAbort dropped GateHoldGuard!
     let r_follow = tokio::time::timeout(Duration::from_secs(1), h_r2)
         .await
         .expect("R2 must wake on PoisonAbort")
@@ -370,7 +362,6 @@ pub(super) async fn google_auth_dead_node_never_probes_and_evicts_sticky_session
         r
     };
 
-    // 1. Bind & commit sticky session on g1.
     let l1 = eng.acquire(gem_req("ga_1", "sess_ga")).await.unwrap();
     assert_eq!(l1.selected_node.node_key, "gemini_env:g1");
     eng.commit(CommitRequest {
@@ -378,7 +369,6 @@ pub(super) async fn google_auth_dead_node_never_probes_and_evicts_sticky_session
     });
     release_ok(&eng, &l1.lease_id);
 
-    // 2. Subsequent turn hits HTTP 403 AuthError on g1 -> sticky must disconnect immediately.
     let l2 = eng.acquire(gem_req("ga_2", "sess_ga")).await.unwrap();
     assert_eq!(l2.selected_node.node_key, "gemini_env:g1");
     eng.commit(CommitRequest {
@@ -411,8 +401,6 @@ pub(super) async fn google_auth_dead_node_never_probes_and_evicts_sticky_session
         "auth_error on g1 must disconnect sticky sessions pinned to g1"
     );
 
-    // 3. Even when g2 is also unschedulable (all nodes down -> probeOne path),
-    //    AuthDead g1 MUST NEVER be dispatched via probeOne!
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -465,7 +453,6 @@ pub(super) async fn auth_error_403_across_two_healthy_google_nodes_never_trigger
         r
     };
 
-    // Prime provider health via a real 200 on one request so poison_tracker is armed.
     let ok_lease = eng
         .acquire(make_gem_req("prime_ok", "sess_prime", 1))
         .await
@@ -475,8 +462,6 @@ pub(super) async fn auth_error_403_across_two_healthy_google_nodes_never_trigger
     });
     release_ok(&eng, &ok_lease.lease_id);
 
-    // Request hits two distinct Google nodes returning identical 403 AuthError bodies:
-    // MUST NOT PoisonAbort, MUST keep cooldowns on both failed nodes, and MUST fail over to 3rd node!
     let r1 = eng
         .acquire(make_gem_req("req_auth_403", "sess_failover", 1))
         .await
@@ -551,7 +536,6 @@ pub(super) async fn non_account_403_auth_error_across_two_healthy_nodes_triggers
         vec![],
     );
 
-    // Prime provider health so poison_tracker is armed.
     let prime = eng
         .acquire(req(
             "req_prime_403",
@@ -799,7 +783,6 @@ pub(super) async fn control_plane_oauth_revoked_recovers_via_telemetry_and_unres
     });
     eng.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
 
-    // 1. ControlPlane reports `oauth_revoked` (e.g. OAuth refresh failed in Node).
     eng.update_telemetry_from(
         TelemetrySource::ControlPlane,
         TelemetryBatchRequest {
@@ -827,8 +810,6 @@ pub(super) async fn control_plane_oauth_revoked_recovers_via_telemetry_and_unres
         n_revoked.unavailable_reasons
     );
 
-    // 2. Operator re-authorizes slot; ControlPlane reports `schedulable=true, unschedulable_reason=null`.
-    //    Because ControlPlane (not DataPlane) set `oauth_revoked`, it must immediately recover.
     eng.update_telemetry_from(
         TelemetrySource::ControlPlane,
         TelemetryBatchRequest {
@@ -858,7 +839,6 @@ pub(super) async fn control_plane_oauth_revoked_recovers_via_telemetry_and_unres
         n_reauthed.unavailable_reasons
     );
 
-    // 3. Explicit `/internal/v1/admin/unrest` also clears ControlPlane-written `oauth_revoked`.
     eng.update_telemetry_from(
         TelemetrySource::ControlPlane,
         TelemetryBatchRequest {
@@ -891,7 +871,6 @@ pub(super) async fn control_plane_oauth_revoked_recovers_via_telemetry_and_unres
     );
     assert_eq!(n_unrested.unschedulable_reason, None);
 
-    // 4. Guard: manual `disabled` must NOT be flipped open by `/internal/v1/admin/unrest`.
     eng.update_telemetry_from(
         TelemetrySource::ControlPlane,
         TelemetryBatchRequest {
@@ -961,7 +940,6 @@ pub(super) async fn fable_7d_oi_quota_exhausted_cools_only_fable_family_and_keep
         ..Default::default()
     });
 
-    // 1. Acquire `claude-fable-5-2` on primary tier-1 `vm1` and report 7d_oi Fable weekly limit 429.
     let mut r_fable = req(
         "r_fable_1",
         "p_claude_fable_oi",
@@ -1012,8 +990,6 @@ pub(super) async fn fable_7d_oi_quota_exhausted_cools_only_fable_family_and_keep
     assert_eq!(drained.penalty_upserts[0].model_scope, "group:fable");
     assert!(!drained.penalty_upserts.iter().any(|p| p.model_scope == "*"));
 
-    // 2. Opus, Sonnet, and Haiku remain immediately schedulable on `vm1` and completing them
-    //    must NOT clear `vm1`'s Fable family cooldown.
     for (idx, regular_model) in ["claude-opus-5-5", "claude-sonnet-4-6", "claude-haiku-5-5"]
         .into_iter()
         .enumerate()
@@ -1034,7 +1010,6 @@ pub(super) async fn fable_7d_oi_quota_exhausted_cools_only_fable_family_and_keep
         release_ok(&eng, &acq.lease_id);
     }
 
-    // 3. Any Fable variant (`claude-fable-5-2` or `claude-fable-5-5`) skips `vm1` and routes to `vm2`.
     for (idx, fable_variant) in ["claude-fable-5-2", "claude-fable-5-5"]
         .into_iter()
         .enumerate()
@@ -1054,8 +1029,6 @@ pub(super) async fn fable_7d_oi_quota_exhausted_cools_only_fable_family_and_keep
         release_ok(&eng, &acq_f.lease_id);
     }
 
-    // 4. Restart hydration from persisted `scheduler_node_penalties` (`model_scope = "group:fable"`)
-    //    keeps `vm1` open for Haiku while blocking Fable.
     let eng_restarted = SchedulerEngine::with_clock(EngineOptions::default(), clock);
     eng_restarted.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep_fable_oi_2"),
@@ -1099,7 +1072,6 @@ pub(super) async fn fable_7d_oi_quota_exhausted_cools_only_fable_family_and_keep
     release_ok(&eng_restarted, &fable_after.lease_id);
 }
 
-/// Two-node Claude pool with a manual clock, used by the Fable `7d_oi` cooldown-scope tests.
 fn boot_fable_scope_engine(
     controller_epoch: &'static str,
     now_ms: u64,
@@ -1141,9 +1113,6 @@ fn boot_fable_scope_engine(
     (eng, clock)
 }
 
-/// Acquire a Fable request on `vm1`, fail it with a 429 `quota_exhausted` carrying the given
-/// `cooldown_scope` / `error_signature`, and return `vm1`'s node-wide cooldown deadline plus the
-/// model scopes it now holds an active cooldown for.
 async fn fable_429_on_vm1(
     eng: &Arc<SchedulerEngine>,
     req_id: &str,
@@ -1194,8 +1163,6 @@ pub(super) async fn fable_429_scope_comes_from_signature_or_explicit_fable_alias
 {
     let now_ms = 1_700_000_000_000;
 
-    // The unified dataplane path reports no `cooldown_scope`, only the classified signature:
-    // `fable_rate_limited` alone must be enough to confine the cooldown to the Fable family.
     let (eng, _) = boot_fable_scope_engine("ep_fable_sig", now_ms);
     let (node_cd, scopes) = fable_429_on_vm1(&eng, "sig", None, "fable_rate_limited", now_ms).await;
     assert_eq!(node_cd, 0, "signature alone must not lock the node");
@@ -1204,7 +1171,6 @@ pub(super) async fn fable_429_scope_comes_from_signature_or_explicit_fable_alias
     assert_eq!(drained.penalty_upserts.len(), 1);
     assert_eq!(drained.penalty_upserts[0].model_scope, "group:fable");
 
-    // Any other 429 reason with no scope keeps the node-wide default.
     let (eng, _) = boot_fable_scope_engine("ep_fable_default", now_ms);
     let (node_cd, scopes) =
         fable_429_on_vm1(&eng, "default", None, "account_quota_exhausted", now_ms).await;
@@ -1214,8 +1180,6 @@ pub(super) async fn fable_429_scope_comes_from_signature_or_explicit_fable_alias
     );
     assert!(scopes.is_empty());
 
-    // An explicit `fable` / `group:fable` scope (any case) is normalised to the family key,
-    // which is what admission matches; an arbitrary explicit scope is kept as given.
     for (i, alias) in ["fable", "FABLE", "group:fable"].into_iter().enumerate() {
         let (eng, _) = boot_fable_scope_engine("ep_fable_alias", now_ms);
         let (node_cd, scopes) = fable_429_on_vm1(
@@ -1229,8 +1193,6 @@ pub(super) async fn fable_429_scope_comes_from_signature_or_explicit_fable_alias
         assert_eq!(node_cd, 0, "{alias}");
         assert_eq!(scopes, vec!["group:fable".to_owned()], "{alias}");
     }
-    // Admission matches the Fable family case-insensitively: a mixed-case model name is still
-    // blocked by a `group:fable` cooldown, while a non-Fable model on the same node is not.
     let (eng, _) = boot_fable_scope_engine("ep_fable_case", now_ms);
     let (node_cd, scopes) =
         fable_429_on_vm1(&eng, "case", None, "fable_rate_limited", now_ms).await;
@@ -1274,7 +1236,6 @@ pub(super) async fn fable_family_cooldown_is_cleared_by_a_later_successful_fable
     assert_eq!(first.penalty_upserts.len(), 1);
     assert!(first.penalty_deletes.is_empty());
 
-    // While active, a successful Opus request does not clear the Fable family cooldown.
     let opus = eng
         .acquire(req("opus", "p_fable_scope", "claude-opus-5-5", "s_opus"))
         .await
@@ -1292,8 +1253,6 @@ pub(super) async fn fable_family_cooldown_is_cleared_by_a_later_successful_fable
         .unwrap();
     assert_eq!(n1.active_model_cooldowns, 1);
 
-    // Once the window has passed, the next committed Fable request removes the expired
-    // `group:fable` entry and queues the matching persisted-penalty delete.
     clock.advance_ms(100_249_000 + 1_000);
     let mut r = req("fable_after", "p_fable_scope", "claude-fable-5-2", "s_fa");
     r.is_fable_model = true;
@@ -1348,7 +1307,6 @@ pub(super) async fn verification_required_dataplane_lock_survives_control_plane_
         },
     );
 
-    // ControlPlane sync attempts to flip `schedulable = true` back -> DataPlane lock must hold!
     eng.update_telemetry_from(
         TelemetrySource::ControlPlane,
         TelemetryBatchRequest {

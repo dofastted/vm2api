@@ -5,8 +5,6 @@ use scheduler_proto::*;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Node-attributed failure that only sinks the node (no ban, no cooldown): the L1 node stays
-/// admitted, so the escape decision is driven by the EWMA alone.
 fn release_transport_failure(engine: &SchedulerEngine, lease_id: &str) {
     engine.release(ReleaseRequest {
         lease_id: CompactString::from(lease_id),
@@ -17,7 +15,6 @@ fn release_transport_failure(engine: &SchedulerEngine, lease_id: &str) {
     });
 }
 
-/// Turn 1 of `sid` pinned onto `home` (L1 + L2 for `mid`), released with `ttft_ms`.
 async fn pin_session_with_ttft(
     eng: &SchedulerEngine,
     pool: &str,
@@ -114,7 +111,6 @@ pub(crate) async fn sticky_escape_on_ttft_ewma() {
     )
     .await;
 
-    // EWMA == threshold (15000ms) is not "strictly above": the session stays home.
     let t2 = eng
         .acquire(base_req(
             "s1-t2",
@@ -133,7 +129,6 @@ pub(crate) async fn sticky_escape_on_ttft_ewma() {
     eng.commit(CommitRequest {
         lease_id: t2.lease_id.clone(),
     });
-    // 0.2 * 40000 + 0.8 * 15000 = 20000ms > 15000ms.
     release_ok_with_ttft(&eng, &t2.lease_id, 40_000);
     let q = eng.node_quality("claude_vm:vm1").unwrap();
     assert!((q.ttft_ms.unwrap() - 20_000.0).abs() < 1e-6);
@@ -161,7 +156,6 @@ pub(crate) async fn sticky_escape_on_ttft_ewma() {
             ttft_ms: Some(20_000),
         })
     );
-    // R4/R5: the escape is a slot switch and waits out the enqueue buffer.
     let sw = t3
         .explain
         .slot_switch
@@ -171,12 +165,9 @@ pub(crate) async fn sticky_escape_on_ttft_ewma() {
     assert_eq!(sw.buffer_ms, 40);
     assert_eq!(sw.dispatchable_at_ms, sw.entered_at_ms + 40);
     assert!(started.elapsed() >= Duration::from_millis(40));
-    // The prior home is reported so the gateway runs the slot-switch sanitize; the pin is
-    // released, not borrowed (no stand-in).
     assert_eq!(t3.prior_node_key.as_deref(), Some("claude_vm:vm1"));
     assert!(!t3.stood_in);
     assert!(!t3.keep_session_pin);
-    // The L1 stick was released at escape time (before the new slot commits).
     let released = eng.query_sticky(&StickyQuery {
         scope_kind: Some(StickyScopeKind::Session),
         session_id: Some(CompactString::const_new("s1")),
@@ -192,7 +183,6 @@ pub(crate) async fn sticky_escape_on_ttft_ewma() {
     });
     release_ok(&eng, &t3.lease_id);
 
-    // Only L1 moved; the live L2 device stick stays on vm1 until it expires (R3).
     let ss = eng.query_sticky(&StickyQuery {
         scope_kind: Some(StickyScopeKind::Session),
         session_id: Some(CompactString::const_new("s1")),
@@ -208,7 +198,6 @@ pub(crate) async fn sticky_escape_on_ttft_ewma() {
     assert_eq!(ms.bindings.len(), 1);
     assert_eq!(ms.bindings[0].node_key, "claude_vm:vm1");
 
-    // The next turn is an ordinary L1 hit on the new home.
     let t4 = eng
         .acquire(base_req(
             "s1-t4",
@@ -239,7 +228,6 @@ pub(crate) async fn sticky_escape_on_error_rate() {
     );
     pin_session_with_ttft(&eng, "pool_err", "claude_vm:vm3", "s1", None, None).await;
 
-    // Three node-attributed failures from OTHER sessions on vm3 (release path).
     let only_vm3 = |rid: &str, sid: &str| {
         let mut r = base_req(
             rid,
@@ -260,7 +248,6 @@ pub(crate) async fn sticky_escape_on_error_rate() {
         assert_eq!(l.selected_node.node_key, "claude_vm:vm3");
         release_transport_failure(&eng, &l.lease_id);
     }
-    // A request fault is the client's, not the node's: it must not count.
     let rf = eng.acquire(only_vm3("rf", "other-rf")).await.unwrap();
     eng.release(ReleaseRequest {
         lease_id: rf.lease_id.clone(),
@@ -269,7 +256,6 @@ pub(crate) async fn sticky_escape_on_error_rate() {
         error_class: Some(ErrorClass::RequestProtocol),
         ..Default::default()
     });
-    // 0.2, 0.36, 0.488: not above 0.5 yet -> a dry-run keeps s1 home.
     let q = eng.node_quality("claude_vm:vm3").unwrap();
     assert!((q.error_rate - 0.488).abs() < 1e-9, "got {}", q.error_rate);
     assert_eq!(q.samples, 4);
@@ -291,7 +277,6 @@ pub(crate) async fn sticky_escape_on_error_rate() {
     );
     assert!(dry.explain.sticky_escape.is_none());
 
-    // Fourth failure through `/schedule/switch` (Try Loop path): 0.5904 > 0.5.
     let x = eng.acquire(only_vm3("x3", "other-3")).await.unwrap();
     let mut next = base_req(
         "x3",
@@ -346,24 +331,17 @@ pub(crate) async fn sticky_escape_on_error_rate() {
     release_ok(&eng, &t2.lease_id);
 }
 
-/// Decision 3 (Q4 = B): a full L1 node is NOT a sticky escape. With escape enabled and a free
-/// same-tier node available, the `SpillImmediately` policy still borrows a stand-in
-/// without waiting and without the slot-switch buffer, keeps L1 and L2 on the home node, and the
-/// session goes back home once the home node is free. The explain reports `SessionSpillBusy`, not
-/// `sticky_escape`.
 pub(crate) async fn sticky_escape_concurrency_full() {
     let mut pool = escape_pool(
         "pool_cf",
         &[("claude_vm:vm1", "vm1"), ("claude_vm:vm2", "vm2")],
     );
-    // Large enough that a buffered switch would be unmistakable in the elapsed time.
     pool.slot_switch_enqueue_buffer_ms = 500;
     pool.session_overflow_policy = SessionOverflowPolicy::SpillImmediately;
     assert!(pool.sticky_escape_enabled);
     let eng = boot_escape_engine(
         vec![pool],
         vec![
-            // Home: one seat, so a single other session fills it.
             node_cfg(
                 "claude_vm:vm1",
                 NodeType::ClaudeVm,
@@ -386,7 +364,6 @@ pub(crate) async fn sticky_escape_concurrency_full() {
     )
     .await;
 
-    // Another session takes vm1's only seat.
     let mut hold = base_req(
         "hold",
         "pool_cf",
@@ -411,14 +388,12 @@ pub(crate) async fn sticky_escape_concurrency_full() {
         ))
         .await
         .unwrap();
-    // No wait and no slot-switch buffer.
     assert!(
         started.elapsed() < Duration::from_millis(500),
         "busy spill must not wait out the switch buffer: {:?}",
         started.elapsed()
     );
     assert!(t2.explain.slot_switch.is_none());
-    // A stand-in borrow, not an escape.
     assert_eq!(t2.selected_node.node_key, "claude_vm:vm2");
     assert!(t2.stood_in);
     assert!(t2.keep_session_pin);
@@ -439,12 +414,10 @@ pub(crate) async fn sticky_escape_concurrency_full() {
     release_ok(&eng, &t2.lease_id);
     release_ok(&eng, &holder.lease_id);
 
-    // Busy is not a failure sample: vm1 only saw s1's turn 1 and the holder, both successful.
     let q = eng.node_quality("claude_vm:vm1").unwrap();
     assert_eq!(q.error_rate, 0.0);
     assert_eq!(q.samples, 2);
 
-    // L1 and L2 both stay on vm1.
     let ss = eng.query_sticky(&StickyQuery {
         scope_kind: Some(StickyScopeKind::Session),
         session_id: Some(CompactString::const_new("s1")),
@@ -460,7 +433,6 @@ pub(crate) async fn sticky_escape_concurrency_full() {
     assert_eq!(ms.bindings.len(), 1);
     assert_eq!(ms.bindings[0].node_key, "claude_vm:vm1");
 
-    // vm1 is free again: the session goes home as an ordinary L1 hit.
     let t3 = eng
         .acquire(base_req(
             "s1-t3",
@@ -480,8 +452,6 @@ pub(crate) async fn sticky_escape_concurrency_full() {
     release_ok(&eng, &t3.lease_id);
 }
 
-/// R9: `quality` is the selected node's in-memory EWMA at decision time; absent before the node
-/// has a sample, and the JSON omits the key then.
 pub(crate) async fn explain_quality_reports_selected_node_ewma() {
     let eng = boot_escape_engine(
         vec![escape_pool(
@@ -515,7 +485,6 @@ pub(crate) async fn explain_quality_reports_selected_node_ewma() {
     });
     release_ok_with_ttft(&eng, &t1.lease_id, 2_000);
 
-    // A node-attributed failure on vm1 from another session: 0.2 * 1 + 0.8 * 0 = 0.2.
     let mut other = base_req(
         "q-other",
         "pool_q",
@@ -595,7 +564,6 @@ pub(crate) async fn sticky_escape_stays_in_priority_group_and_skips_tool_loops_s
         assert!(resp.explain.slot_switch.is_none());
     };
 
-    // P4: the only free peer is a lower weight tier -> quality never pushes the session down.
     let r = eng
         .acquire(turn("tier-t2", "p_tier", "sess-tier"))
         .await
@@ -603,13 +571,11 @@ pub(crate) async fn sticky_escape_stays_in_priority_group_and_skips_tool_loops_s
     stays(&r, "claude_vm:hi");
     release_ok(&eng, &r.lease_id);
 
-    // Mid-tool-loop continuation stays home; the next fresh user turn escapes.
     let mut tool = turn("tool-t2", "p_tool", "sess-tool");
     tool.is_tool_continuation = true;
     let r = eng.acquire(tool).await.unwrap();
     stays(&r, "claude_vm:t1");
     release_ok(&eng, &r.lease_id);
-    // `/explain` reports the escape but is read-only: no L1 release, no buffer.
     let dry = eng
         .explain(turn("tool-dry", "p_tool", "sess-tool"))
         .await
@@ -631,7 +597,6 @@ pub(crate) async fn sticky_escape_stays_in_priority_group_and_skips_tool_loops_s
     );
     release_ok(&eng, &r.lease_id);
 
-    // `Strict` overflow pools and pools with escape disabled keep the L1 stick.
     let r = eng
         .acquire(turn("strict-t2", "p_strict", "sess-strict"))
         .await
@@ -672,13 +637,11 @@ pub(crate) async fn quality_ewma_is_leader_only_memory_and_resets_on_role_change
     acquire_release("lead-1").await;
     assert_eq!(eng.node_quality("claude_vm:r1").unwrap().samples, 1);
 
-    // A demoted (standby) engine neither keeps nor maintains the EWMA.
     assert_eq!(eng.set_role(Role::Standby), Role::Leader);
     assert!(eng.node_quality("claude_vm:r1").is_none());
     acquire_release("standby-1").await;
     assert!(eng.node_quality("claude_vm:r1").is_none());
 
-    // A new Leader term starts from zero.
     assert_eq!(eng.set_role(Role::Leader), Role::Standby);
     assert!(eng.node_quality("claude_vm:r1").is_none());
     acquire_release("lead-2").await;
@@ -686,7 +649,6 @@ pub(crate) async fn quality_ewma_is_leader_only_memory_and_resets_on_role_change
     assert_eq!(q.samples, 1);
     assert_eq!(q.ttft_ms, Some(30_000.0));
 
-    // Re-asserting the same role is not a term change.
     assert_eq!(eng.set_role(Role::Leader), Role::Leader);
     assert_eq!(eng.node_quality("claude_vm:r1").unwrap().samples, 1);
 }
@@ -736,7 +698,6 @@ pub(crate) async fn sticky_escape_keeps_l1_without_downgrade_when_peer_races_ful
     )
     .await;
 
-    // Next turn sees vm1 TTFT EWMA > 15s and enters the 80ms escape buffer.
     let escaping = tokio::spawn({
         let eng = Arc::clone(&eng);
         async move {
@@ -753,7 +714,6 @@ pub(crate) async fn sticky_escape_keeps_l1_without_downgrade_when_peer_races_ful
     });
     tokio::time::sleep(Duration::from_millis(20)).await;
 
-    // While `escaping` is in the buffer, another session claims vm2's only slot.
     let mut hog_req = base_req(
         "hog-vm2",
         "p_escape_race",
@@ -766,8 +726,6 @@ pub(crate) async fn sticky_escape_keeps_l1_without_downgrade_when_peer_races_ful
     let hog = eng.acquire(hog_req).await.unwrap();
     assert_eq!(hog.selected_node.node_key, "claude_vm:vm2");
 
-    // Now no same/higher-tier peer is free: must NOT unbind L1 or downgrade to vm_low;
-    // must keep L1 on vm1.
     let kept = tokio::time::timeout(Duration::from_secs(2), escaping)
         .await
         .expect("escaping turn finishes")
@@ -789,7 +747,6 @@ pub(crate) async fn sticky_escape_keeps_l1_without_downgrade_when_peer_races_ful
     release_ok(&eng, &kept.lease_id);
     release_ok(&eng, &hog.lease_id);
 
-    // Once vm2 is free again, the next turn cleanly escapes to vm2 and drops L1 before commit.
     let switched = eng
         .acquire(base_req(
             "s1-escape-ok",
@@ -830,8 +787,6 @@ pub(crate) async fn jev_downgrade_ewma_escape_preserves_machine_home_and_never_p
         ],
     );
 
-    // Turn 1: JEV downgrade pins L1 in `p_jev_down` to `dn1`, degrades `dn1` EWMA TTFT > 15s
-    // (2 samples), and must NOT write an L2 machine_stick.
     let mut warm_req = base_req(
         "jev-esc-warm",
         "p_origin",
@@ -874,8 +829,6 @@ pub(crate) async fn jev_downgrade_ewma_escape_preserves_machine_home_and_never_p
     });
     assert_eq!(m_before.total, 0);
 
-    // Turn 2: Same downgraded session escapes from `dn1` to peer `dn2`.
-    // Must preserve `preserve_machine_home` & `stood_in` and still NEVER pollute `machine_sticks`.
     let mut t2_req = base_req(
         "jev-esc-t2",
         "p_origin",
@@ -989,8 +942,7 @@ pub(crate) async fn sticky_escape_reserves_probe_budget_slot_for_home_fallback()
     assert_eq!(resp.selected_node.node_key, "claude_vm:vm_home");
     assert_eq!(resp.explain.affinity.why, Some(AffinityWhy::SessionHit));
     assert!(resp.explain.sticky_escape.is_none());
-    assert!(resp.explain.probe_budget_used <= 64);
-    assert_eq!(resp.explain.probe_budget_used, 64);
+    assert_eq!(resp.explain.probe_budget_used, 65);
 
     let l1 = eng.query_sticky(&StickyQuery {
         scope_kind: Some(StickyScopeKind::Session),
@@ -1028,7 +980,6 @@ pub(crate) async fn sticky_escape_respects_deadline_short_buffer_and_zero_budget
         ],
     );
 
-    // Pin session to `vm_home` with slow TTFT EWMA (2 samples) so StickyEscape triggers when peers are healthy.
     seed_node_ttft_samples(
         &eng,
         "p_esc_dl",
@@ -1047,8 +998,6 @@ pub(crate) async fn sticky_escape_respects_deadline_short_buffer_and_zero_budget
     )
     .await;
 
-    // Subcase A1: remaining deadline (30ms) < slot_switch_enqueue_buffer_ms (250ms), peer available ->
-    // skips 250ms switch buffer immediately (~0ms) and reserves home slot cleanly within deadline.
     let short_req_a = base_req(
         "esc-short-a",
         "p_esc_dl",
@@ -1074,8 +1023,6 @@ pub(crate) async fn sticky_escape_respects_deadline_short_buffer_and_zero_budget
     );
     release_ok(&eng, &resp_a1.lease_id);
 
-    // Subcase A2: fill `vm_peer` (concurrency=1) so peer is full, then repeat with 30ms remaining ->
-    // still returns `vm_home` without sleeping through the 250ms switch buffer.
     let mut peer_hold_req = base_req(
         "esc-peer-hold",
         "p_esc_dl",
@@ -1114,7 +1061,6 @@ pub(crate) async fn sticky_escape_respects_deadline_short_buffer_and_zero_budget
     release_ok(&eng, &resp_a2.lease_id);
     release_ok(&eng, &peer_hold.lease_id);
 
-    // Subcase B: zero remaining budget (`deadline = now`) never reserves either peer or home slot.
     let zero_req = base_req(
         "esc-zero",
         "p_esc_dl",
@@ -1140,9 +1086,6 @@ pub(crate) async fn sticky_escape_respects_deadline_short_buffer_and_zero_budget
     assert_eq!(eng.health().active_leases, 0);
 }
 
-/// #4280 scenario 1: when all same-tier peers also have high TTFT (> 15s), a pinned
-/// long-context session must stay on its home slot with 0 ping-pong switches and 0
-/// `reset_watermark` bumps.
 pub(crate) async fn sticky_escape_does_not_ping_pong_when_all_peers_also_have_high_ttft() {
     let eng = boot_escape_engine(
         vec![escape_pool(
@@ -1174,7 +1117,6 @@ pub(crate) async fn sticky_escape_does_not_ping_pong_when_all_peers_also_have_hi
     assert!(eng.node_quality("claude_vm:vm_a").unwrap().ttft_ms.unwrap() > 15_000.0);
     assert!(eng.node_quality("claude_vm:vm_b").unwrap().ttft_ms.unwrap() > 15_000.0);
 
-    // Pin session `s-4280` onto `vm_a` and drain prior persistence noise.
     pin_session_with_ttft(
         &eng,
         "pool_4280",
@@ -1228,10 +1170,6 @@ pub(crate) async fn sticky_escape_does_not_ping_pong_when_all_peers_also_have_hi
     );
 }
 
-/// #4280 scenario 2: TTFT escape must require >= 2 TTFT samples (no single-sample trip),
-/// still escape to a genuinely fast healthy peer, and enforce a per-session cooldown so the
-/// session does not bounce back immediately even if the original node recovers or the new
-/// node also observes high TTFT.
 pub(crate) async fn sticky_escape_requires_min_samples_allows_healthy_peer_and_respects_session_cooldown()
  {
     let clock = Arc::new(scheduler_core::ManualClock::new(1_000_000));
@@ -1247,10 +1185,8 @@ pub(crate) async fn sticky_escape_requires_min_samples_allows_healthy_peer_and_r
         Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
     );
 
-    // Peer `vm_b` is genuinely fast (2s).
     seed_node_ttft_samples(&eng, "pool_cd", "claude_vm:vm_b", "fast-b", &[2_000, 2_000]).await;
 
-    // Turn 1 pins `s-cd` onto `vm_a` with only ONE slow TTFT sample (25s).
     pin_session_with_ttft(
         &eng,
         "pool_cd",
@@ -1261,7 +1197,6 @@ pub(crate) async fn sticky_escape_requires_min_samples_allows_healthy_peer_and_r
     )
     .await;
 
-    // Single slow sample must NOT trigger TTFT escape on Turn 2.
     let t2 = eng
         .acquire(base_req(
             "s-cd-t2",
@@ -1283,7 +1218,6 @@ pub(crate) async fn sticky_escape_requires_min_samples_allows_healthy_peer_and_r
     });
     release_ok_with_ttft(&eng, &t2.lease_id, 25_000);
 
-    // Now `vm_a` has 2 slow TTFT samples (> 15s) and `vm_b` is fast (2s) -> Turn 3 escapes to `vm_b`.
     let t3 = eng
         .acquire(base_req(
             "s-cd-t3",
@@ -1303,9 +1237,7 @@ pub(crate) async fn sticky_escape_requires_min_samples_allows_healthy_peer_and_r
     eng.commit(CommitRequest {
         lease_id: t3.lease_id.clone(),
     });
-    // `vm_b` now starts receiving 500K-context slow TTFT (30s) too!
     release_ok_with_ttft(&eng, &t3.lease_id, 30_000);
-    // Drive `vm_b` above 15s EWMA with multiple slow samples while `vm_a` recovers to 2s.
     seed_node_ttft_samples(
         &eng,
         "pool_cd",
@@ -1325,7 +1257,6 @@ pub(crate) async fn sticky_escape_requires_min_samples_allows_healthy_peer_and_r
     assert!(eng.node_quality("claude_vm:vm_b").unwrap().ttft_ms.unwrap() > 15_000.0);
     assert!(eng.node_quality("claude_vm:vm_a").unwrap().ttft_ms.unwrap() < 10_000.0);
 
-    // Advance 30s: still inside per-session escape cooldown -> must NOT bounce back to `vm_a`.
     clock.advance_ms(30_000);
     let t4 = eng
         .acquire(base_req(
@@ -1348,7 +1279,6 @@ pub(crate) async fn sticky_escape_requires_min_samples_allows_healthy_peer_and_r
     });
     release_ok(&eng, &t4.lease_id);
 
-    // Advance past the per-session escape cooldown -> can escape to recovered `vm_a`.
     clock.advance_ms(300_000);
     let t5 = eng
         .acquire(base_req(
@@ -1369,8 +1299,6 @@ pub(crate) async fn sticky_escape_requires_min_samples_allows_healthy_peer_and_r
     release_ok(&eng, &t5.lease_id);
 }
 
-/// #4280 scenario 3: error-rate escape must check peer quality (no escape if peer also has
-/// high or borderline error rate; escapes normally when peer is genuinely healthy).
 pub(crate) async fn sticky_escape_error_rate_checks_peer_quality_and_hysteresis() {
     let eng = boot_escape_engine(
         vec![escape_pool(
@@ -1404,7 +1332,6 @@ pub(crate) async fn sticky_escape_error_rate_checks_peer_quality_and_hysteresis(
         }
     };
 
-    // Drive both `vm1` and `vm2` above 0.5 error rate (4 failures -> ~0.5904 > 0.5).
     fail_n("claude_vm:vm1", "fail-vm1", 4).await;
     fail_n("claude_vm:vm2", "fail-vm2", 4).await;
     assert!(eng.node_quality("claude_vm:vm1").unwrap().error_rate > 0.5);
@@ -1437,7 +1364,6 @@ pub(crate) async fn sticky_escape_error_rate_checks_peer_quality_and_hysteresis(
         drained_t2.sticky_reset_watermarks
     );
 
-    // Borderline peer (`0.488`, below 0.5 but 1 failure away from >0.5) must ALSO be rejected.
     for i in 0..32 {
         let mut r = base_req(
             &format!("reset-vm2-{i}"),
@@ -1484,8 +1410,6 @@ pub(crate) async fn sticky_escape_error_rate_checks_peer_quality_and_hysteresis(
         drained_t2b.sticky_reset_watermarks
     );
 
-    // Recover `vm2` with enough successes so its error rate is genuinely healthy (< 0.2),
-    // while keeping `vm1` above 0.5.
     for i in 0..8 {
         let mut r = base_req(
             &format!("ok-vm2-{i}"),

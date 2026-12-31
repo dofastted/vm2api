@@ -1,13 +1,3 @@
-//! Gemini panel test-chat in-process loopback (`InProcessGeminiLoopback`), ported from
-//! `vm2d/src/wire/gemini_loopback.rs` onto `kin-gateway`'s own internal dataplane Axum router
-//! and `vm2_catalog::gemini_policy::policy::ModelPolicy` (zero `vm2-gemini` dependency).
-//!
-//! Every Gemini panel test run (`POST /api/panel/gemini/environments/:id/test-chat`) POSTs
-//! `/v1beta/models/<model>:streamGenerateContent?alt=sse` with the master key and `x-kin-pin-vm` /
-//! `x-kin-vm` straight into `kin-gateway`'s internal Axum router (`oneshot`). The response body is
-//! streamed frame-by-frame into [`LoopbackResponse::chunks`] so `vm2_gemini_admin::testchat`
-//! parses SSE incrementally and dropping the receiver cancels the turn.
-
 use axum::Router;
 use axum::body::Body;
 use http_body_util::BodyExt as _;
@@ -16,7 +6,6 @@ use tower::ServiceExt as _;
 use vm2_catalog::gemini_policy::{js, policy::ModelPolicy};
 use vm2_gemini_admin::testchat::{LoopbackPost, LoopbackResponse, LoopbackTarget};
 
-/// `resolveSelfLoopbackBaseUrl(cfg)`: wildcard or empty `HOST` → `127.0.0.1`, IPv6 in brackets.
 pub fn self_loopback_base_url(listen_host: &str, listen_port: u16) -> String {
     let port = listen_port.to_string();
     let host = js::trim(listen_host);
@@ -29,8 +18,6 @@ pub fn self_loopback_base_url(listen_host: &str, listen_port: u16) -> String {
     format!("http://{host}:{port}")
 }
 
-/// `resolveTestChatLoopback()`: `None` without a master key (the route answers 503
-/// `gemini_loopback_unavailable`, matching Node when `cfg.api_key` is empty).
 pub fn loopback_target(
     listen_host: &str,
     listen_port: u16,
@@ -44,11 +31,8 @@ pub fn loopback_target(
     (!api_key.is_empty() && !base_url.is_empty()).then_some(LoopbackTarget { base_url, api_key })
 }
 
-/// Live Gemini model policy (`PolicyStore::gemini`).
 pub type LivePolicy = Arc<vm2_catalog::Live<ModelPolicy>>;
 
-/// In-process Gemini loopback over `kin-gateway`'s internal dataplane Axum router and live
-/// `vm2_catalog::gemini_policy::policy::ModelPolicy`.
 #[derive(Default)]
 pub struct InProcessGeminiLoopback {
     pub router: OnceLock<Router>,
@@ -61,7 +45,6 @@ impl InProcessGeminiLoopback {
         let _ = self.policy.set(policy);
     }
 
-    /// Current Gemini model policy snapshot (seed before [`Self::bind`]).
     pub fn policy(&self) -> Arc<ModelPolicy> {
         match self.policy.get() {
             Some(p) => p.load(),
@@ -131,9 +114,8 @@ impl LoopbackPost for InProcessGeminiLoopback {
                 [127, 0, 0, 1],
                 0,
             ))));
-        // Spawn onto a fresh Tokio task so the inner dataplane Router::oneshot call does not nest
-        // its stack frame on top of the caller's stack.
-        // Dropping a JoinSet aborts the inner request on cancellation or demotion.
+        // Spawn on a fresh task to avoid nesting `Router::oneshot` on the caller's stack;
+        // dropping the `JoinSet` aborts the inner request on cancellation or demotion.
         let mut request_task = tokio::task::JoinSet::new();
         request_task.spawn(gateway_upstream::GEMINI_MODEL_TEST.scope(
             Default::default(),

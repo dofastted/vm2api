@@ -1,15 +1,3 @@
-//! Files projected into a slot's computer directory that the earlier
-//! packages left open — identity/slot-computer.mjs:
-//! `sanitizeSlotPresetObject` (:537) + `syncSlotIdentityTimezoneAndPreset`
-//! (:624: `system/etc/claude-code/managed-settings.d/10-slot-preset.json`,
-//! `system/etc/{timezone,localtime}`), `renderSlotPasswdGroupContent` (:343) +
-//! `ensureDockerSlotPasswdFiles` (:484: `runtime-etc/{passwd,group}` of a
-//! custom-username Docker slot, bound `:ro` over `/etc/passwd` / `/etc/group`).
-//!
-//! Every file is written the Node way: temp + rename, mode 0644, directories
-//! 0755 (an existing timezone / localtime file is rewritten in place so a
-//! single-file bind mount keeps its inode).
-
 use std::fs;
 use std::path::Path;
 
@@ -48,7 +36,6 @@ pub const FORBIDDEN_PRESET_ENV_KEYS: [&str; 13] = [
 const ALLOWED_PRESET_ENV_KEYS: [&str; 5] =
     ["TZ", "LANG", "LC_ALL", "DISABLE_TELEMETRY", "DO_NOT_TRACK"];
 
-/// `sanitizeSlotPresetObject(existing, { timezone, locale, telemetryEnabled })`.
 pub fn sanitize_slot_preset_object(
     existing: Option<&JsValue>,
     timezone: &str,
@@ -119,17 +106,14 @@ fn safe_tz(zone: &str) -> bool {
         })
 }
 
-/// Options of [`sync_slot_identity_timezone_and_preset`] (`opts` in Node).
 #[derive(Clone, Debug, Default)]
 pub struct PresetOpts<'a> {
     pub timezone: Option<&'a JsValue>,
     pub locale: Option<&'a JsValue>,
     pub telemetry_enabled: Option<bool>,
-    /// `opts.zoneinfoRoot || '/usr/share/zoneinfo'`.
     pub zoneinfo_root: Option<String>,
 }
 
-/// `syncSlotIdentityTimezoneAndPreset(projectRoot, vm, opts)`.
 pub fn sync_slot_identity_timezone_and_preset(
     project_root: &str,
     vm: &JsValue,
@@ -190,8 +174,7 @@ pub fn sync_slot_identity_timezone_and_preset(
             _ => None,
         }
     });
-    // The preset's `LANG` / `LC_ALL` override the guest process env, so they carry the
-    // locale the guest image can load; `locale` (returned below) stays the slot's tag.
+    // Use guest-safe locale for LANG/LC_ALL env overrides while keeping the slot's original locale tag.
     let env_locale = guest_safe_locale(&str_or_empty(vm.get("kernel")), &locale);
     let next = sanitize_slot_preset_object(existing.as_ref(), &zone, &env_locale, telemetry);
     let next_raw = format!("{}\n", jsjson::stringify_pretty(&JsValue::Object(next)));
@@ -301,7 +284,6 @@ const DEFAULT_DEBIAN_GROUP_LINES: [&str; 39] = [
     "nogroup:x:65534:",
 ];
 
-/// `Number(v)` as an id: integer in `1..=0x7fffffff`.
 fn id_number(v: &JsValue) -> Option<String> {
     let n = crate::engine::js_number(Some(v));
     (n.is_finite() && n.fract() == 0.0 && n > 0.0 && n <= 2_147_483_647.0)
@@ -319,8 +301,6 @@ fn base_lines(text: &str, default: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// `renderSlotPasswdGroupContent({ username, uid, gid, homeDir, basePasswd, baseGroup })`
-/// → `(passwd, group)`; `Err` = Node's thrown message.
 pub fn render_slot_passwd_group_content(
     username: &str,
     uid: &JsValue,
@@ -387,8 +367,6 @@ pub fn render_slot_passwd_group_content(
     ))
 }
 
-/// `ensureDockerSlotPasswdFiles(projectRoot, vm, { uid, gid, basePasswd, baseGroup })`:
-/// `vms/<id>/kvm/fingerprint/runtime-etc/{passwd,group}` (dir 0755, files 0644).
 pub fn ensure_docker_slot_passwd_files(
     project_root: &str,
     vm: &JsValue,
@@ -416,10 +394,7 @@ pub fn ensure_docker_slot_passwd_files(
         .map_err(|e| e.to_string())?;
     let passwd_path = jspath::join(&[&dir, "passwd"]);
     let group_path = jspath::join(&[&dir, "group"]);
-    // Docker bind-mounts these as `/etc/passwd` / `/etc/group`. A path that is missing at
-    // `docker run` time is created as a *directory* by the daemon, and an interrupted creator can
-    // leave one behind: replace any non-regular file instead of failing the rename, so the slot
-    // does not stay offline (`runtime_start_failed`).
+    // Replace non-regular files: Docker creates a directory if a bind-mount source was missing at `docker run`.
     overwrite_in_place_or_create(&passwd_path, passwd.as_bytes()).map_err(|e| e.to_string())?;
     overwrite_in_place_or_create(&group_path, group.as_bytes()).map_err(|e| e.to_string())?;
     let mut out = JsObject::new();
@@ -437,9 +412,6 @@ pub fn ensure_docker_slot_passwd_files(
 mod runtime_etc_tests {
     use super::*;
 
-    /// A directory left at `runtime-etc/passwd` / `group` (Docker creates one when the bind
-    /// source is missing at `docker run`) must be replaced by the regular file, not fail the
-    /// write and keep the slot offline.
     #[test]
     fn passwd_files_replace_a_stale_directory() {
         let root = std::env::temp_dir().join(format!(
@@ -477,7 +449,6 @@ mod runtime_etc_tests {
         }
         let passwd = fs::read_to_string(Path::new(&etc).join("passwd")).unwrap();
         assert!(passwd.contains("alice:x:10007:987:"), "{passwd}");
-        // A second run keeps it a regular file (inode-preserving overwrite).
         ensure_docker_slot_passwd_files(
             &root_s,
             &vm,
@@ -496,8 +467,6 @@ mod runtime_etc_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// The preset's `LANG` / `LC_ALL` follow what the guest image can load (bash warns
-    /// `setlocale: LC_ALL: cannot change locale` otherwise); the slot's locale tag is kept.
     #[test]
     fn preset_locale_env_is_guest_safe_and_slot_locale_is_kept() {
         let root = std::env::temp_dir().join(format!(
@@ -550,9 +519,6 @@ mod runtime_etc_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// 3-OS retirement: the slot preset is written only under `system/etc/claude-code`,
-    /// never mirrored into `system/Library/Application Support/ClaudeCode` even if a
-    /// leftover `macos_persona.json` exists on disk.
     #[test]
     fn slot_preset_writes_only_linux_etc_never_macos_library() {
         let root = std::env::temp_dir().join(format!(

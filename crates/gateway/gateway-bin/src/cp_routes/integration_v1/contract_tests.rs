@@ -648,7 +648,6 @@ async fn inventory_lists_serve_panel_swr_during_integration_rebuild() {
         let (status, body) = send(&rt, "GET", path, Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{path}: {body}");
     }
-    // A cold integration reader shares the panel's still-usable 6-second-old snapshots.
     rt.invalidate_read_cache();
     now.fetch_add(6_000, Ordering::Relaxed);
     let (gemini_status, envs) = send(&rt, "GET", "gemini/environments", Value::Null).await;
@@ -662,8 +661,6 @@ async fn inventory_lists_serve_panel_swr_during_integration_rebuild() {
     assert_eq!(vms["data"]["items"][0]["id"], "a");
     assert!(rt.read_cache.lock().entries.is_empty());
 
-    // Detached panel builds retain their permits until completion. Fail the next refresh
-    // and check both the still-in-window read and the hard-expired read.
     let permits = rt.read_cache.lock().permits.clone();
     let drain = || async {
         let pending: Vec<_> = rt
@@ -684,8 +681,6 @@ async fn inventory_lists_serve_panel_swr_during_integration_rebuild() {
         );
     };
     drain().await;
-    // Rebuild over existing integration entries this time. The next reader must see
-    // the outcome of the panel refresh even though the original copies are retained.
     for path in ["gemini/environments", "vms"] {
         assert_eq!(send(&rt, "GET", path, Value::Null).await.0, StatusCode::OK);
     }
@@ -708,7 +703,6 @@ async fn inventory_lists_serve_panel_swr_during_integration_rebuild() {
         }
         drain().await;
     }
-    // At hard expiry both panels return HTTP 200 with explicit degradation metadata.
     for key in ["/api/panel/gemini", "/api/panel/vms"] {
         let request = Request::builder()
             .uri(key)
@@ -985,7 +979,6 @@ async fn incomplete_vm_file_scan_is_never_cached_or_replayed() {
         send(&rt, "PATCH", "vms/b", json!({"id":"b"})).await.0,
         StatusCode::NOT_FOUND
     );
-    // Simulate a failed runtime read in the isolated test schema, with healthy VM files.
     let conn = pool.get().await.unwrap();
     conn.batch_execute("ALTER TABLE account_runtime RENAME TO unavailable_runtime")
         .await
@@ -1005,7 +998,6 @@ async fn incomplete_vm_file_scan_is_never_cached_or_replayed() {
     cleanup.await;
 }
 
-/// The slot list and drawer over a live database: a tenant's figures start at the change of tenant.
 #[tokio::test]
 async fn tenant_is_shown_only_their_own_usage_of_a_reassigned_slot() {
     use crate::cp_wire::panel::FileSlotData;
@@ -1024,7 +1016,6 @@ async fn tenant_is_shown_only_their_own_usage_of_a_reassigned_slot() {
         std::fs::write(dir.join(format!("{id}.json")), vm.to_string()).unwrap();
     }
     let at = |hours: i64| vm2_oauth::js::iso_from_ms(now_ms() - hours * 3_600_000);
-    // "sold" changed hands three hours ago; "taken" did too, but that is not recorded yet.
     pool.get()
         .await
         .unwrap()
@@ -1108,7 +1099,6 @@ async fn tenant_is_shown_only_their_own_usage_of_a_reassigned_slot() {
     for (role, costs) in [
         ("admin", [7.0, 7.0, 7.0]),
         ("super", [7.0, 7.0, 7.0]),
-        // Of the three requests, "sold" ran the second for the previous tenant.
         ("user", [7.0, 4.0, 0.0]),
     ] {
         let list = get(role, None).await;
@@ -1461,7 +1451,6 @@ async fn settlement_between_snapshot_and_edit_preserves_usage_without_conflict()
     pool.get().await.unwrap().batch_execute("INSERT INTO api_keys(id,name,key,key_hash,status,updated_at) VALUES ('k','before','hmac:fixture','fixture','active','2020-01-01T00:00:00.000Z')").await.unwrap();
     let original = store.api_keys().get_by_id("k").await.unwrap().unwrap();
     let edit = store.with_key_edit_snapshot(original.clone(), vec![]);
-    // A settlement between the snapshot and the edit: usage counters and `updated_at` move.
     pool.get()
         .await
         .unwrap()
@@ -1521,7 +1510,6 @@ async fn rename_cannot_undo_disable_or_model_restriction() {
 
 #[tokio::test]
 async fn priority_edit_cannot_restore_a_revoked_intermediate_binding() {
-    // A at approval, A+B while normalizing panel inputs, A again when the write locks the row.
     struct Revoke(Vm2Store);
     #[async_trait::async_trait]
     impl vm2_panel::services::SlotDirectory for Revoke {

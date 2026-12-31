@@ -1,8 +1,3 @@
-//! Shared `/v1/responses` WebSocket and Codex upstream transport resolution.
-//!
-//! Single source of truth consumed by `gateway-bin` (WS upgrade/session/supervisor) and
-//! `gateway-upstream` (per-hop `CodexKernelOptions`).
-
 use serde_json::Value;
 
 fn unwrap_routing_root(routing_raw: &Value) -> &Value {
@@ -12,11 +7,6 @@ fn unwrap_routing_root(routing_raw: &Value) -> &Value {
         .unwrap_or(routing_raw)
 }
 
-/// Returns whether `/v1/responses` WebSocket is enabled.
-///
-/// Post-migration (`vendors` object present), only `vendors.openai.scheduler.websocket_enabled`
-/// governs `/v1/responses` WebSocket (default `true` when omitted).
-/// Pre-migration configs fall back to `websocket.enabled && codex.websocket.enabled`.
 pub fn is_responses_websocket_enabled(routing_raw: &Value) -> bool {
     let root = unwrap_routing_root(routing_raw);
     if root.get("vendors").is_some_and(Value::is_object) {
@@ -39,7 +29,6 @@ pub fn is_responses_websocket_enabled(routing_raw: &Value) -> bool {
     ws_ok && codex_ws_ok
 }
 
-/// Resolves Codex upstream transport (`"http"` or `"prefer_websocket"`).
 pub fn resolve_codex_upstream_transport(routing_raw: &Value) -> &'static str {
     if !is_responses_websocket_enabled(routing_raw) {
         return "http";
@@ -57,12 +46,10 @@ pub fn resolve_codex_upstream_transport(routing_raw: &Value) -> &'static str {
     }
 }
 
-/// Returns `true` when Codex upstream transport resolves to HTTP.
 pub fn codex_upstream_transport_is_http(routing_raw: &Value) -> bool {
     resolve_codex_upstream_transport(routing_raw) == "http"
 }
 
-/// Returns `true` when `codex.workspace_privacy.enabled` is on (default off).
 pub fn is_codex_workspace_privacy_enabled(routing_raw: &Value) -> bool {
     unwrap_routing_root(routing_raw)
         .pointer("/codex/workspace_privacy/enabled")

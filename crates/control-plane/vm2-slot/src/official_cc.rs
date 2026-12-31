@@ -1,22 +1,3 @@
-//! Official Claude Code first install in a slot (oauth/official-cc-bootstrap.mjs):
-//! `GET/POST /vms/:id/official-cc-bootstrap` (admin/panel-routes.mjs:8599/:8612),
-//! `scheduleOfficialCcBootstrap` (:1683), `runOfficialCcBootstrap` (:1240) and
-//! the file-level helpers it needs: `normalizeOfficialCcConfig` (:72),
-//! `writeOfficialCcStatus` / `readOfficialCcStatus` (:695/:703, the
-//! `.claude/kin-official-bootstrap.json` status every panel reads),
-//! `wipeOfficialFirstUseHome` (:803, `FIRST_USE_WIPE_RELATIVE` :619),
-//! `officialCcNativeReady` (:847), `officialCcShouldForceRefresh` (:880),
-//! `officialCcShouldSkipAutoInit` (:775) with `readOfficialCcIdentity`
-//! (identity/official-fingerprint.mjs:24), `applyOfficialFingerprintToVm`
-//! (:94) with `reconcileFingerprint` (:40), and `inferTierFromOfficialStats` /
-//! `guardUsageTier`.
-//!
-//! In-slot work (memory raise and restore, the native CLI hello/version turns,
-//! the in-slot OAuth usage/profile/models calls, the forced refresh through
-//! kin-worker, seed files, identity collection, resident CLI) is behind
-//! [`OfficialCcExec`]. The credential alias is vm2-oauth's
-//! `ensure_official_credential_link` (never adopts a slot-written file).
-
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,7 +14,6 @@ use crate::lifecycle::BoxFut;
 pub const STATUS_FILE: &str = "kin-official-bootstrap.json";
 const REFRESH_SKEW_MS: f64 = 5.0 * 60.0 * 1000.0;
 
-/// `FIRST_USE_WIPE_RELATIVE`.
 pub const FIRST_USE_WIPE_RELATIVE: [&str; 20] = [
     ".claude/.last-cleanup",
     ".claude/projects",
@@ -58,7 +38,6 @@ pub const FIRST_USE_WIPE_RELATIVE: [&str; 20] = [
 ];
 const KEEP_CREDENTIAL_NAMES: [&str; 2] = ["credentials.json", "credentials.json.lock"];
 
-/// `normalizeOfficialCcConfig(raw)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OfficialCcConfig {
     pub enabled: bool,
@@ -132,7 +111,6 @@ pub fn status_path(home: &Path) -> PathBuf {
     home.join(".claude").join(STATUS_FILE)
 }
 
-/// `readOfficialCcStatus(homeDir)`.
 pub fn read_status(home: &Path) -> Option<JsObject> {
     match jsjson::parse(&fs::read_to_string(status_path(home)).ok()?).ok()? {
         JsValue::Object(o) => Some(o),
@@ -140,12 +118,10 @@ pub fn read_status(home: &Path) -> Option<JsObject> {
     }
 }
 
-/// `x || null` (the value itself when truthy).
 fn or_null(v: Option<&JsValue>) -> JsValue {
     v.filter(|v| v.truthy()).cloned().unwrap_or(JsValue::Null)
 }
 
-/// `x ? String(x).slice(0, max) : null` (UTF-16 units).
 fn text_or_null(v: Option<&JsValue>, max: usize) -> JsValue {
     match v.filter(|v| v.truthy()) {
         None => JsValue::Null,
@@ -156,8 +132,7 @@ fn text_or_null(v: Option<&JsValue>, max: usize) -> JsValue {
     }
 }
 
-/// `Number.isFinite(Number(x)) ? Number(x) : null` — `null` reads as 0 (Node
-/// turns a re-written `resident_pid: null` into 0), a missing key as null.
+/// `null` coerces to 0 (matching rewritten `resident_pid: null`), while missing keys yield `null`.
 fn num_or_null(v: Option<&JsValue>) -> JsValue {
     let n = crate::engine::js_number(v);
     if n.is_finite() {
@@ -167,7 +142,6 @@ fn num_or_null(v: Option<&JsValue>) -> JsValue {
     }
 }
 
-/// `writeOfficialCcStatus(homeDir, status)` → the written (safe) status.
 pub fn write_status(home: &Path, status: &JsObject) -> std::io::Result<JsObject> {
     let dir = home.join(".claude");
     fs::create_dir_all(&dir)?;
@@ -291,7 +265,6 @@ pub fn write_status(home: &Path, status: &JsObject) -> std::io::Result<JsObject>
     Ok(o)
 }
 
-/// `wipeOfficialFirstUseHome(homeDir, { uid, gid })`.
 pub fn wipe_first_use_home(home: &Path, owner: Option<(u32, u32)>) -> bool {
     let _ = fs::create_dir_all(home);
     for rel in FIRST_USE_WIPE_RELATIVE {
@@ -340,7 +313,6 @@ fn expires_ms(v: Option<&JsValue>) -> f64 {
     if n < 10_000_000_000.0 { n * 1000.0 } else { n }
 }
 
-/// `needsRefresh(expiresAt, now, skew)`.
 fn needs_refresh(v: Option<&JsValue>, now_ms: f64, skew: f64) -> bool {
     let ms = expires_ms(v);
     ms == 0.0 || ms - now_ms <= skew
@@ -350,7 +322,6 @@ fn worker_cred(home: &Path) -> Option<JsObject> {
     read_worker_credential_file(home).and_then(|v| from_serde(&v).as_object().cloned())
 }
 
-/// `officialCcNativeReady(homeDir)` → `Err(message)` when not ready.
 pub fn native_ready(home: &Path, now_ms: f64) -> Result<(), String> {
     let msg = "official Claude Code init requires an unexpired OAuth grant".to_string();
     let cred = worker_cred(home).ok_or_else(|| msg.clone())?;
@@ -390,7 +361,6 @@ pub fn native_ready(home: &Path, now_ms: f64) -> Result<(), String> {
     Ok(())
 }
 
-/// `officialCcShouldForceRefresh(homeDir, vm)`.
 pub fn should_force_refresh(home: &Path, vm: &JsObject, now_ms: f64) -> bool {
     if let Some(c) = worker_cred(home) {
         if c.get("expires_at").is_some_and(JsValue::truthy) {
@@ -407,7 +377,6 @@ pub fn should_force_refresh(home: &Path, vm: &JsObject, now_ms: f64) -> bool {
     }
 }
 
-/// `readOfficialCcIdentity(homeDir)` → (user_id, machine_id, account_uuid, email).
 pub fn read_official_identity(home: &Path) -> JsObject {
     let mut user_only: Option<JsObject> = None;
     let mut doc: Option<JsObject> = None;
@@ -457,7 +426,6 @@ pub fn read_official_identity(home: &Path) -> JsObject {
     o
 }
 
-/// `officialCcShouldSkipAutoInit(projectRoot, vmId, { incoming })` → `(skip, reason)`.
 pub fn should_skip_auto_init(
     home: &Path,
     incoming: &JsObject,
@@ -500,7 +468,6 @@ pub fn should_skip_auto_init(
     (true, "already_initialized")
 }
 
-/// `reconcileFingerprint(prev, official, { machineProfile })`.
 pub fn reconcile_fingerprint(
     prev: &JsObject,
     official: &JsObject,
@@ -557,7 +524,6 @@ pub fn reconcile_fingerprint(
     next
 }
 
-/// `inferTierFromOfficialStats('', stats)`.
 pub fn infer_tier(stats: &JsObject) -> Option<&'static str> {
     let fable_ok = stats
         .get("fable")
@@ -595,9 +561,8 @@ pub fn infer_tier(stats: &JsObject) -> Option<&'static str> {
     None
 }
 
-/// `guardUsageTier(tier, rateLimitTier)`: a Max reading on a Pro rate tier stays Pro.
+/// A Max reading on a Pro rate tier stays Pro.
 pub fn guard_usage_tier(tier: &str, rate_limit_tier: Option<&str>) -> String {
-    // isProRateLimitTier: exactly `default_claude_ai`.
     let pro_rate =
         rate_limit_tier.is_some_and(|r| js_trim(r).to_lowercase() == "default_claude_ai");
     if tier == "max" && pro_rate {
@@ -607,58 +572,38 @@ pub fn guard_usage_tier(tier: &str, rate_limit_tier: Option<&str>) -> String {
     }
 }
 
-/// The in-slot side of a bootstrap (rust/slotexec + vm2-oauth's kin-worker).
 pub trait OfficialCcExec: Send + Sync {
-    /// The slot's host does official init (`slotHost(vm).supports('official_cc')`).
     fn supported(&self, vm: &JsObject) -> bool;
-    /// `officialCcArchMismatch(...)` → `Some((reason, error))`.
     fn arch_mismatch(&self, vm: &JsObject) -> Option<(String, String)>;
-    /// `slotIdleMemory` / `inspectContainerMemory` → the idle limit to restore.
     fn idle_memory<'a>(
         &'a self,
         vm: &'a JsObject,
         init: &'a str,
         resident: bool,
     ) -> BoxFut<'a, String>;
-    /// `stopOfficialCcResident` + `applyContainerMemory(init)` (Docker only).
     fn raise_memory<'a>(&'a self, vm: &'a JsObject, init: &'a str) -> BoxFut<'a, ()>;
-    /// `restoreSlotMemoryAfterOfficialCc(vm, idle)` → restored.
     fn restore_memory<'a>(&'a self, vm: &'a JsObject, idle: &'a str) -> BoxFut<'a, bool>;
-    /// Proxy desync → `reloadSlotReady`.
     fn reload_if_desynced<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, ()>;
-    /// `ensureWorkerCredential({ force: true })` (kin-worker refresh) → `Err(message)`.
     fn force_refresh<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Result<(), String>>;
-    /// Stage the native CLI (`ensureOfficialCcNativeCli`) → present.
     fn stage_native_cli<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, bool>;
-    /// `claude --version` in the slot.
     fn version<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Option<String>>;
-    /// The hello turn → `{ ok, code, timed_out, error }`.
     fn hello<'a>(
         &'a self,
         vm: &'a JsObject,
         prompt: &'a str,
         timeout_ms: f64,
     ) -> BoxFut<'a, JsObject>;
-    /// In-slot `/api/oauth/usage` → `{ ok, body }` (parsed stats in `stats`).
     fn usage<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, JsObject>;
-    /// `collectOfficialCcAccount` → profile / models summary.
     fn account<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, JsObject>;
-    /// `onStats(stats)` (tier, subscription, quota ingestion — pool package).
     fn on_stats<'a>(&'a self, vm_id: &'a str, stats: &'a JsObject) -> BoxFut<'a, ()>;
-    /// `applySeedAfterOfficialInit` → wrote.
     fn apply_seed<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, bool>;
-    /// `collectSlotIdentity(projectRoot, vm)`.
     fn collect_identity<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, ()>;
-    /// `keepOfficialCcResidentAfterHello` → `{ ok, guest_pid, bridge_port }`.
     fn keep_resident<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, JsObject>;
-    /// `finalizeOfficialCcTelemetry(projectRoot, vmId, { publish: true, routing })` when
-    /// `routing.official_cc.sync_telemetry == true`. Returns `None` when not wired.
     fn finalize_telemetry<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Option<JsObject>> {
         Box::pin(async { None })
     }
 }
 
-/// Running bootstraps (`running` map of the Node module).
 #[derive(Default)]
 pub struct OfficialCcJobs(Mutex<BTreeSet<String>>);
 
@@ -674,7 +619,6 @@ impl OfficialCcJobs {
     }
 }
 
-/// `credentialModeOfVm(vm)` → can run official init (full OAuth only).
 pub fn can_official_cc(vm: &JsObject) -> bool {
     let raw = vm
         .get("credential_mode")
@@ -686,7 +630,6 @@ pub fn can_official_cc(vm: &JsObject) -> bool {
     vm2_oauth::mode::normalize_credential_mode(&raw) == "oauth"
 }
 
-/// What `scheduleOfficialCcBootstrap` decided.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Scheduled {
     Yes,
@@ -696,14 +639,12 @@ pub enum Scheduled {
     },
 }
 
-/// One bootstrap request (route or import).
 #[derive(Clone, Debug)]
 pub struct BootstrapReq {
     pub vm_id: String,
     pub force: bool,
     pub manual: bool,
     pub config: OfficialCcConfig,
-    /// `incomingOauth` of an import (account check of the skip gate).
     pub incoming: JsObject,
 }
 
@@ -715,7 +656,6 @@ impl crate::lifecycle::SlotLifecycle {
             .join("cli-home")
     }
 
-    /// `GET /vms/:id/official-cc-bootstrap` → `{ vm_id, status }`.
     pub fn official_cc_status(&self, id: &str) -> Result<JsObject, crate::lifecycle::StepError> {
         if self.read(id).is_none() {
             return Err(crate::lifecycle::StepError::new(404, "", "vm not found"));
@@ -731,9 +671,6 @@ impl crate::lifecycle::SlotLifecycle {
         Ok(o)
     }
 
-    /// `scheduleOfficialCcBootstrap(opts)`: the gate and the `queued` status;
-    /// the caller then runs [`Self::run_official_cc_bootstrap`] in the
-    /// background (`Scheduled::Yes`).
     pub fn schedule_official_cc(
         &self,
         req: &BootstrapReq,
@@ -809,8 +746,6 @@ impl crate::lifecycle::SlotLifecycle {
         Scheduled::Yes
     }
 
-    /// `runOfficialCcBootstrap(opts)` (after [`Self::schedule_official_cc`]); always
-    /// clears the running mark and records an error status if it fails.
     pub async fn run_official_cc_bootstrap(
         &self,
         req: &BootstrapReq,
@@ -831,7 +766,6 @@ impl crate::lifecycle::SlotLifecycle {
         };
         let home = self.home_of(id);
         let owner = {
-            // officialCcUidGid(vmId): 10000 + parseVmIndex(id) (1 for named ids), gid 987.
             let o = vm2_oauth::credfile::slot_runtime_owner(id, None);
             (o.uid, o.gid)
         };
@@ -1227,8 +1161,6 @@ impl crate::lifecycle::SlotLifecycle {
                         ))
                     })
             };
-            // `hello.ok ? (statsTurn.code ?? …) : hello.code`; the native usage
-            // turn's code is 0 when the call succeeded, whatever the quota said.
             let exit_code = if hello_ok {
                 JsValue::Number(if usage_turn_ok { 0.0 } else { 1.0 })
             } else {
@@ -1317,8 +1249,7 @@ impl crate::lifecycle::SlotLifecycle {
                 );
                 fin.set("seed_aligned", seed_ok);
             }
-            // Node reads `fingerprint?.identity_wrote`, a key
-            // applyOfficialFingerprintToVm never returns: always false (S6-16).
+            // Matches legacy response shape where `identity_wrote` is always false.
             let _ = identity_wrote;
             fin.set("identity_wrote", false);
             fin.assign(&home_after);
@@ -1380,7 +1311,6 @@ impl crate::lifecycle::SlotLifecycle {
         result
     }
 
-    /// `applyOfficialFingerprintToVm(vmPath, homeDir)` → identity file rewritten.
     async fn apply_official_fingerprint(&self, id: &str, home: &Path) -> bool {
         let official = read_official_identity(home);
         let Some(vm) = self.read(id) else {
@@ -1462,7 +1392,6 @@ impl crate::lifecycle::SlotLifecycle {
             jsjson::stringify(&JsValue::Object(x))
         };
         if pick(&prev) != pick(&next) {
-            // `vm.fingerprint = next; vm.updated_at = now; atomicWriteJson(vmPath, vm)`.
             if let Some(mut cur) = self.read(id) {
                 cur.set("fingerprint", next);
                 cur.set("updated_at", self.iso_now());
@@ -1473,7 +1402,6 @@ impl crate::lifecycle::SlotLifecycle {
     }
 }
 
-/// `summarizeOfficialCcHome(homeDir)` (the native CLI check is the exec's).
 fn official_home_summary(home: &Path) -> JsObject {
     let ident = read_official_identity(home);
     let mut doc = JsObject::new();

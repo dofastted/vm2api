@@ -366,9 +366,21 @@ pub async fn local_docker_status<C: DockerConnector>(docker: &Engine<C>) -> Valu
         // Node's JSON) and counts as no slots.
         let rows: Vec<JsValue> = slots.as_array().cloned().unwrap_or_default();
         let mem = slot_containers_memory(docker, &rows).await;
+        let managed_filter = encode_uri_component(r#"{"label":["vm2api.cluster=1"]}"#);
+        let managed_containers: usize = docker_json(
+            docker,
+            &format!("/containers/json?all=1&filters={managed_filter}"),
+            Duration::from_secs(10),
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|arr| arr.as_array().map(Vec::len))
+        .unwrap_or(0);
         let mut v = json!({
             "ok": true, "version": info["version"], "running": info["running"],
-            "containers": info["containers"], "slots": rows.len(), "slots_mem": mem, "error": null,
+            "containers": info["containers"], "slots": rows.len(), "slots_mem": mem,
+            "managed_containers": managed_containers, "error": null,
         });
         if slots.as_array().is_none() {
             if let Some(o) = v.as_object_mut() {
@@ -381,7 +393,7 @@ pub async fn local_docker_status<C: DockerConnector>(docker: &Engine<C>) -> Valu
         Ok(v) => v,
         Err(e) => json!({
             "ok": false, "version": null, "running": null, "containers": null, "slots": null,
-            "slots_mem": null, "error": e.message,
+            "slots_mem": null, "managed_containers": null, "error": e.message,
         }),
     }
 }
@@ -795,5 +807,64 @@ mod nat_probe_security_tests {
                 "must reject invalid port: {bad_port}"
             );
         }
+    }
+
+    struct FakeDocker {
+        responses: Arc<dyn Fn(&str) -> String + Send + Sync>,
+    }
+
+    impl DockerConnector for FakeDocker {
+        type Io = tokio::io::DuplexStream;
+
+        async fn connect(&self) -> Result<Self::Io, vm2_slot::docker_engine::EngineError> {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (client, mut server) = tokio::io::duplex(64 * 1024);
+            let responder = Arc::clone(&self.responses);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = server.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let body = (responder)(path);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = server.write_all(resp.as_bytes()).await;
+                let _ = server.shutdown().await;
+            });
+            Ok(client)
+        }
+    }
+
+    #[tokio::test]
+    async fn local_docker_status_counts_managed_cluster_containers() {
+        let docker = Engine::new(
+            FakeDocker {
+                responses: Arc::new(|path| {
+                    if path == "/info" {
+                        r#"{"ServerVersion":"27.0.0","Containers":3,"ContainersRunning":2}"#.into()
+                    } else if path.contains("vm2api.cluster") {
+                        r#"[{"Id":"c1"},{"Id":"c2"}]"#.into()
+                    } else if path.starts_with("/containers/json") {
+                        r#"[{"Id":"s1"}]"#.into()
+                    } else if path.contains("/stats") {
+                        r#"{"memory_stats":{"usage":1024,"stats":{"inactive_file":24}}}"#.into()
+                    } else {
+                        "{}".into()
+                    }
+                }),
+            },
+            "127.0.0.1",
+        );
+        let status = local_docker_status(&docker).await;
+        assert_eq!(status["ok"], json!(true));
+        assert_eq!(status["slots"], json!(1));
+        assert_eq!(status["managed_containers"], json!(2));
     }
 }

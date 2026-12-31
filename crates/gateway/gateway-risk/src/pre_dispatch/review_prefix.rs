@@ -5,12 +5,10 @@ use serde_json::{Map, Value};
 // A shared budget for the entire request, never a per-turn or per-field allowance.
 pub(super) const LIMIT: usize = 100_000;
 
-/// The part of `LIMIT` that user text may claim before system prompts, tools and tool output.
-/// System prompts and tools keep at least the other half.
 const USER_RESERVE: usize = LIMIT / 2;
 
-/// Characters already charged for each reserved text. Its containers are present with 0, so the
-/// walk still reaches the text once the shared budget is spent.
+/// Characters charged for each reserved text. Containers are stored as 0 so the walk
+/// still reaches reserved text after the shared budget is spent.
 type Reserved = HashMap<*const Value, usize>;
 
 const CONTEXT: &[&str] = &[
@@ -26,8 +24,6 @@ const CONTEXT: &[&str] = &[
     "request",
 ];
 
-/// Build a separate review document. Do not mutate the body sent to the model,
-/// used to establish identity, or hashed to distinguish exact retransmissions.
 pub(super) fn limited(body: &Value) -> Option<Value> {
     if !would_clip(body) {
         return None;
@@ -43,8 +39,6 @@ pub(super) fn limited(body: &Value) -> Option<Value> {
     ))
 }
 
-// The OpenAI bridge needs only the clipping decision. Walk the same fields and
-// Unicode budget without constructing a second review document.
 pub(super) fn would_clip(body: &Value) -> bool {
     let mut remaining = LIMIT;
     let mut clipped = false;
@@ -52,7 +46,6 @@ pub(super) fn would_clip(body: &Value) -> bool {
     clipped
 }
 
-/// The first `max` characters of `s`: byte length and character count.
 fn head(s: &str, max: usize) -> (usize, usize) {
     let end = s.len().min(max);
     if s.as_bytes()[..end].is_ascii() {
@@ -64,8 +57,6 @@ fn head(s: &str, max: usize) -> (usize, usize) {
     (s.len() - chars.as_str().len(), used)
 }
 
-/// Claim budget for what the user typed, newest turn first. Tool output and attachments share
-/// the user role but not this budget, and neither do texts that hold only system reminders.
 fn reserve_user_text(body: &Value) -> Reserved {
     let mut reserved = Reserved::new();
     let mut left = USER_RESERVE;

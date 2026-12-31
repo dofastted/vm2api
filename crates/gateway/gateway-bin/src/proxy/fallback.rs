@@ -7,7 +7,6 @@ use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
-/// Standard 404 for a request no Rust handler answered.
 fn route_not_found() -> Response {
     (
         StatusCode::NOT_FOUND,
@@ -22,8 +21,6 @@ fn route_not_found() -> Response {
         .into_response()
 }
 
-/// The fallback for an HTTP request no handler answered: check the credentials, count the
-/// request against the route manifest, then answer 404.
 pub(crate) async fn answer_unhandled(
     state: &GatewayHttpState,
     req: Request,
@@ -46,7 +43,6 @@ pub(crate) async fn answer_unhandled(
     route_not_found()
 }
 
-/// Same as [`answer_unhandled`] for a WebSocket upgrade, counted as `WS <path>`.
 pub(super) async fn answer_unhandled_websocket(
     state: &GatewayHttpState,
     req: Request,

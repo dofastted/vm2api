@@ -1,7 +1,3 @@
-//! Keepalive of streaming image requests, on the plan and the settings of text streams.
-//! A request without `stream: true` gets none: its first byte would commit a 200 and hide
-//! the status of a later failure.
-
 use crate::proxy::{
     PreCommitRace, PreCommitTail, canonical_from_rendered, localized_error_response,
     race_pre_commit_keepalive,
@@ -21,15 +17,11 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 
 const MAX_ERROR_BODY_BYTES: usize = 65_536;
 
-/// The Images endpoints' error event.
 pub(super) fn error_event(code: &str, message: &str) -> Bytes {
     let data = json!({"type": "error", "code": code, "message": message});
     format!("event: error\ndata: {data}\n\n").into()
 }
 
-/// Answers with the response of `run`. If that takes longer than the plan's delay, a 200 event
-/// stream starts, and the response follows its heartbeats. `bridge` is the endpoint of a Chat
-/// or Responses turn, `None` for the Images endpoints. A client which leaves ends `run`.
 pub(crate) async fn respond(
     plan: Option<PreCommitKeepalivePlan>,
     bridge: Option<InboundEndpointKind>,
@@ -89,7 +81,6 @@ fn task_failed() -> Response {
     )
 }
 
-/// The rest of a stream whose 200 is already sent.
 async fn committed_tail(
     response: Response,
     bridge: Option<InboundEndpointKind>,
@@ -113,7 +104,6 @@ async fn committed_tail(
     })
 }
 
-/// Heartbeats between the batches of a stream which has already started.
 pub(super) struct Heartbeat(Option<(Interval, Bytes)>);
 
 impl Heartbeat {
@@ -126,15 +116,12 @@ impl Heartbeat {
         }))
     }
 
-    /// Output was sent, so the next heartbeat is a whole interval away.
     pub(super) fn reset(&mut self) {
         if let Some((ticker, _)) = &mut self.0 {
             ticker.reset();
         }
     }
 
-    /// Waits for `read` without restarting it, so its idle timeout still counts. Heartbeats go
-    /// only `between_frames`, never queue up, and never report that the client left.
     pub(super) async fn during<T>(
         &mut self,
         read: impl Future<Output = T>,
@@ -205,7 +192,6 @@ mod tests {
         let slow = respond(plan(None), None, String::new(), slow).await;
         assert_eq!(start.elapsed().as_secs(), 50);
         assert_eq!(slow.status(), 200);
-        // 50 s, then every 15 s until 275 s.
         assert_eq!(text(slow).await, format!("{}{IMAGE}", BEAT.repeat(16)));
         assert_eq!(start.elapsed().as_secs(), 280);
 

@@ -430,7 +430,10 @@ impl HostSubscription {
             return Err(CragError::unavailable());
         }
         self.storage(true)?;
-        let previous = self.load(&self.paths.host_file, Some(0o644), 64, None)?;
+        let previous = match self.load(&self.paths.host_file, Some(0o644), 64, None)? {
+            Some(saved) => Some(saved),
+            None => self.device_identity().ok().map(|id| id.host_id),
+        };
         let mut picked: Option<(&'static str, String)> = None;
         let mut fallback: Option<(&'static str, String)> = None;
         for (kind, f) in self.candidate_raws() {

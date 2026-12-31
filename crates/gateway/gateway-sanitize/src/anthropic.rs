@@ -1,36 +1,3 @@
-//! Anthropic / Claude Code slot pre-sanitizer (`AnthropicPreSanitizer`).
-//!
-//! Enforces Phase 1 production invariants on a per-attempt [`AttemptDraft`]:
-//! 1. **Hard exemptions (C1/C2/C4)**:
-//!    - `ctx.is_exempt_api_direct()` immediately bypasses brand scrubbing, persona rewrite,
-//!      session-switch purification, and slot boundary mapping (only stripping cross-vendor
-//!      incompatible signatures/sealed blobs).
-//!    - `ctx.is_exempt_official_cc_passthrough()` bypasses third-party brand scrubbing and persona
-//!      rewrite, while STILL running `session_switch_purify` and cross-account signature filtering
-//!      whenever `slot_switched` or `attempt > 1` or account mismatch occurs (C1).
-//! 2. **Three-track competitor brand & open-source model scrubbing**:
-//!    - Uses [`FlatTextVisitor`] (with fenced + inline code and `<pasted_content id="...">`
-//!      protection) across `Leading` `CustomSystem` directives, `Leading` conversation blocks
-//!      (with anchored-tag scoping on the final leading user text), and `Tools` descriptions
-//!      (plus inline `tool_addition` descriptions), strictly inside identity/provenance sentences.
-//! 3. **Session-switch purification (`c09a05fc2`)**:
-//!    - Strips stateful cross-slot handles (`thread`, `thread_id`, `diagnostics`, `_kinAccountId`,
-//!      `extension`) from `passthrough`;
-//!    - Scrubs internal `/shm-*` and `.crag-sessions/` paths;
-//!    - Scrubs bare `# userEmail` sections strictly within [`TextVisitorScope::system_context_only`]
-//!      (covering top-level `system`, bare `role: "system" | "developer"`, and `<system-reminder>`),
-//!      removing emptied blocks unless `TurnControls::is_pure_output_control` holds, while NEVER
-//!      touching ordinary `user` or `assistant` prose.
-//! 4. **Cross-account `Thinking` signature & `SealedBlob` filtering**:
-//!    - Strips foreign `VendorSignature`s and foreign `SealedBlob`s; if an open tool-call loop
-//!      loses signed thinking continuity, wipes unsigned open-loop thinking blocks and safely
-//!      downgrades `params.thinking` to `ThinkingMode::Disabled` to prevent upstream 400s.
-//! 5. **Slot boundary bidirectional mapping**:
-//!    - 8-round Feistel `toolu_*` ID mapping, virtual CWD path rewrite, 40-hex (and git-context
-//!      7..40-hex) Feistel Git SHA masking, and `mcp__*` tool-name rewriting (exempting verified
-//!      `OfficialDirect` / `OfficialAuxiliary` passthrough tools per `ClaudeCodeSpec`), recording
-//!      every reverse mapping into `draft.id_map`.
-
 use crate::{PlatformPreSanitizer, SanitizeError};
 mod line_glob;
 use self::line_glob::{apply_single_line_glob, parse_line_glob_pattern};
@@ -58,7 +25,6 @@ fn default_true() -> bool {
     true
 }
 
-/// Replacement mode for competitor brand and open-source model declarations.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrandReplacementMode {
@@ -67,7 +33,6 @@ pub enum BrandReplacementMode {
     Blank,
 }
 
-/// Target scope for an inline line-glob rule in `routing.anthropic.brand_sanitizer.custom_rules`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AnthropicCustomRuleScope {
@@ -87,8 +52,6 @@ impl AnthropicCustomRuleScope {
     }
 }
 
-/// User-configured line-glob replacement rule under `routing.anthropic.brand_sanitizer.custom_rules`
-/// (`src/lib/protocol/anthropic-brand-sanitizer.mjs:337-407`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AnthropicCustomRule {
     #[serde(default)]
@@ -168,16 +131,11 @@ fn normalize_thinking_signature_account_ids(
     Arc::from(out)
 }
 
-/// Replacement strategy for [`AnthropicThinkingSignaturePool`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThinkingSignaturePoolMode {
-    /// Replace every non-empty inbound Anthropic `thinking.signature` unconditionally.
     #[default]
     Always,
-    /// Preserve genuine signatures issued by the target account (and unverified signatures on
-    /// normal unswitched turns); proactively replace only foreign-account or switched-session
-    /// signatures, relying on same-slot 400 pool re-sign fallback for unrecorded external resumes.
     Compat,
 }
 
@@ -201,15 +159,12 @@ impl ThinkingSignaturePoolMode {
     }
 }
 
-/// Optional Anthropic thinking-signature replacement pool (`routing.anthropic.thinking_signature_pool`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AnthropicThinkingSignaturePool {
     pub enabled: bool,
     pub mode: ThinkingSignaturePoolMode,
-    /// When true, restrict pool replacement to zero-injection slots (`ctx.persona_preset == Some("zero")`).
     pub zero_inject_only: bool,
     pub signatures: Arc<[String]>,
-    /// Optional allowlist of VM/slot IDs or Anthropic account IDs. Empty applies to all matching accounts.
     pub account_ids: Arc<[String]>,
 }
 
@@ -299,8 +254,6 @@ impl AnthropicThinkingSignaturePool {
         }
     }
 
-    /// Determines whether an individual Anthropic `thinking.signature` block should be replaced
-    /// from the pool on `ctx`.
     pub fn should_replace_signature(
         &self,
         sig: &gateway_ir::VendorSignature,
@@ -379,23 +332,16 @@ impl<'de> Deserialize<'de> for AnthropicThinkingSignaturePool {
     }
 }
 
-/// Production configuration for [`AnthropicPreSanitizer`], aligned 1:1 with
-/// `routing.anthropic.brand_sanitizer` (`anthropic-brand-sanitizer.mjs:58-65`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ThinkingSignaturePolicy {
-    /// Preserve all non-empty Anthropic thinking signatures and `redacted_thinking`.
     PreserveAll,
-    /// Post-switch purified follow-up turn: strip prior-slot/unknown-owner signatures while
-    /// preserving signatures verified as belonging to the current target account.
     PreserveTargetAccountOnly,
-    /// Strip all thinking signatures and `redacted_thinking`.
     StripAll,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AnthropicSanitizerConfig {
-    /// Master opt-in switch for third-party brand/model scrubbing (`routing.anthropic.brand_sanitizer.enabled`).
-    /// Strictly defaults to `false` so brand scrubbing never activates unless explicitly enabled.
+    /// Defaults to false so third-party brand scrubbing only runs when explicitly opted in.
     #[serde(default, alias = "brand_enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -406,11 +352,6 @@ pub struct AnthropicSanitizerConfig {
     pub clean_open_source_models: bool,
     #[serde(default = "default_true")]
     pub sanitize_tools_description: bool,
-    /// Opt-in switch for WAF-style third-party coding agent system-header scrubbing & official
-    /// Claude Code replacement (`routing.anthropic.third_party_system_prompt_scrub` /
-    /// `routing.anthropic.brand_sanitizer.scrub_third_party_agent_headers`). Strictly defaults to
-    /// `false` and only activates when BOTH the model is an Anthropic/Claude model AND the target
-    /// slot is an Anthropic managed slot (`CcNativeCrag` / `CcNativeShm`).
     #[serde(default)]
     pub scrub_third_party_agent_headers: bool,
     #[serde(default)]
@@ -446,9 +387,6 @@ impl Default for AnthropicSanitizerConfig {
     }
 }
 
-/// True iff `ctx` targets a managed Anthropic Claude slot (`CcNativeCrag` or `CcNativeShm`).
-/// Non-Anthropic slots (`CodexOAuth`, `GeminiCrag`, `GoogleAiPlan`) and API-Direct endpoints
-/// NEVER run third-party brand or system-prompt scrubbing.
 #[inline]
 pub fn is_anthropic_managed_slot(ctx: &SlotContext) -> bool {
     matches!(
@@ -457,9 +395,6 @@ pub fn is_anthropic_managed_slot(ctx: &SlotContext) -> bool {
     )
 }
 
-/// True iff the draft unambiguously selects an Anthropic / Claude model (never `gpt-*`, `codex*`,
-/// `o1`/`o3`/`o4`, `gemini-*`, `ag-*`, `anti-claude-*`, or non-Anthropic vendor prefixes, even
-/// when sent on `/v1/messages`).
 #[inline]
 pub fn draft_targets_anthropic_model(draft: &AttemptDraft) -> bool {
     let effective = draft.effective_model().trim();
@@ -471,8 +406,6 @@ pub fn draft_targets_anthropic_model(draft: &AttemptDraft) -> bool {
 }
 
 impl AnthropicSanitizerConfig {
-    /// Parses `routing.anthropic.brand_sanitizer` from the live `routing.json` SSOT object
-    /// (also accepting a direct `brand_sanitizer` object for unit/integration callers).
     pub fn from_routing_json(routing: &Value) -> Self {
         let Some(root) = routing.as_object() else {
             return Self::default();
@@ -542,16 +475,13 @@ impl AnthropicSanitizerConfig {
         self.thinking_signature_pool.is_active()
     }
 
-    /// True when inbound Anthropic thinking signatures should be replaced from the pool on `ctx`.
-    /// Respects explicit forced-strip retries (`ctx.needs_signature_strip` on non-switch/non-purified
-    /// turns) so direct callers setting `needs_signature_strip = true` never re-inject pool entries.
+    /// Never re-inject pool signatures on explicit forced-strip retries outside switch/purified turns.
     pub fn should_replace_thinking_signatures(&self, ctx: &SlotContext) -> bool {
         self.thinking_signature_pool.is_active_for_slot(ctx)
             && !(ctx.needs_signature_strip && !ctx.slot_switched && !ctx.session_purified)
     }
 
-    /// Compact policy projection for sanitizer prefix cache digests (avoids serializing a large
-    /// thinking-signature pool on every request; signatures are always re-randomized per request).
+    /// Omits the signature pool from prefix-cache digests; signatures are re-randomized per request.
     pub fn prefix_cache_policy_value(&self) -> Value {
         json!({
             "enabled": self.enabled,
@@ -571,14 +501,6 @@ impl AnthropicSanitizerConfig {
         })
     }
 
-    /// Resolves the effective Anthropic thinking-signature policy for this attempt:
-    /// - Switch turn (`ctx.slot_switched`): Stage 2 (`preserve_thinking_signatures_on_switch`).
-    /// - Post-switch purified follow-up (`!ctx.slot_switched && ctx.session_purified`):
-    ///   `PreserveAll` when Stage 2 is enabled; `PreserveTargetAccountOnly` when Stage 2 is off
-    ///   and Stage 1 is on (stripping residual prior-slot/unknown signatures while keeping
-    ///   signatures verified as issued by `ctx.account_id`); `StripAll` when both are off.
-    /// - Forced non-switch strip (`ctx.needs_signature_strip`): `StripAll`.
-    /// - Normal turn: Stage 1 (`preserve_thinking_signatures`).
     pub fn thinking_signature_policy(&self, ctx: &SlotContext) -> ThinkingSignaturePolicy {
         if ctx.slot_switched {
             if self.preserve_thinking_signatures_on_switch {
@@ -603,8 +525,6 @@ impl AnthropicSanitizerConfig {
         }
     }
 
-    /// Normalizes a `brand_sanitizer` JSON map (`enabled` and `scrub_third_party_agent_headers`
-    /// both strictly default to `false` unless explicitly opted in).
     pub fn from_brand_sanitizer_map(src: &Map<String, Value>) -> Self {
         let enabled = src.get("enabled").and_then(Value::as_bool) == Some(true);
         let replacement_mode = match src
@@ -773,7 +693,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Configured wrapper around [`AnthropicPreSanitizer`] when non-default brand/tool toggles are needed.
 #[derive(Clone, Debug, Default)]
 pub struct ConfiguredAnthropicPreSanitizer {
     pub config: AnthropicSanitizerConfig,
@@ -795,13 +714,8 @@ impl PlatformPreSanitizer for ConfiguredAnthropicPreSanitizer {
     }
 }
 
-/// Zero-IO Anthropic / Claude Code slot pre-sanitizer.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AnthropicPreSanitizer;
-
-// ============================================================================
-// ReDoS-Free Brand, CWD & Git SHA Regular Expressions (100% pure Rust `regex`)
-// ============================================================================
 
 static RE_STRUCTURED_DECL_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -838,8 +752,7 @@ static RE_CJK_IDENTITY_OR_PROVENANCE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// Chinese domestic coding harnesses / shells ONLY (non-domestic tools such as Codex, Gemini,
-/// OpenCode, Cursor, Windsurf, Antigravity, Alma, Copilot, etc. are intentionally excluded).
+/// Chinese domestic harnesses only; non-domestic tools (Codex, Cursor, Gemini, etc.) are intentionally excluded.
 static RE_COMPETITOR_HARNESS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(?:",
@@ -883,7 +796,6 @@ static RE_THIRD_PARTY_HARNESS_REFS: LazyLock<Regex> = LazyLock::new(|| {
 static RE_SILLYTAVERN_BRACKET_HEADER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?im)^[ \t]*\[SillyTavern([^\r\n\]]*)\]").unwrap());
 
-/// Chinese domestic AI vendors / labs ONLY.
 static RE_EXPLICIT_HARNESS_VENDOR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(?:\bbytedance\b|\bmoonshot(?:[ \t]+ai)?\b|\bzhipu(?:[ \t]*ai)?\b|\bstepfun\b|\bbaichuan\b|\bminimax[ \t]+ai\b|\biflytek\b|\b(?:01\.ai|z\.ai)\b|\bbaidu\b|字节跳动|月之暗面|智谱清言|智谱华章|智谱[ \t]*ai|智谱|稀宇科技|稀宇|海螺[ \t]*ai|零一万物|阶跃星辰|百川智能|百川大模型|百川|科大讯飞|百度)",
@@ -891,7 +803,6 @@ static RE_EXPLICIT_HARNESS_VENDOR: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// Compound Chinese domestic vendor + model expressions.
 static RE_COMPOUND_VENDOR_MODEL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(?:\bmoonshot(?:[ \t]+ai)?[ \t]+kimi(?:[ \t]+k[0-9]+(?:\.[0-9]+)?|-(?:k[0-9]+(?:\.[0-9]+)?|vl|dev|research|audio|instruct)(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2})?\b|\bzhipu(?:[ \t]*ai)?[ \t]+(?:chat)?glm(?:-?[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}\b|\balibaba(?:[ \t]+cloud)?[ \t]+(?:qwen(?:[0-9]+(?:\.[0-9]+)?)?(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}|qwq(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){1,2})\b|\bbytedance[ \t]+(?:doubao(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}|seed(?:[ \t-]?[a-z0-9]+(?:\.[a-z0-9]+)?){1,3})\b|\btencent[ \t]+(?:hunyuan(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}|yuanbao)\b|\bxiaomi[ \t]+mimo(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bhuawei[ \t]+pangu(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bbaidu[ \t]+(?:ernie(?:[ \t]+bot|[ \t-][0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+)?)?|wenxin(?:-[a-z0-9]+)?|qianfan)\b|\biflytek[ \t]+spark(?:desk)?(?:-[a-z0-9]+)?\b|\b01\.ai[ \t]+yi(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bstepfun[ \t]+step-[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+)?\b|深度求索[ \t]*deepseek(?:-(?:r[0-9]+|v[0-9]+|coder|chat|reasoner)(?:\.[0-9]+)?)?|月之暗面[ \t]*kimi(?:[ \t-]*k[0-9]+(?:\.[0-9]+)?)?|智谱(?:清言|华章|[ \t]*ai)?[ \t]*(?:chat)?glm(?:-?[0-9]+(?:\.[0-9]+)?)?|稀宇科技[ \t]*minimax(?:-[a-z0-9]+(?:\.[a-z0-9]+)?)?|阿里(?:云|巴巴)?[ \t]*(?:通义千问|通义|千问)(?:[ \t]*qwen(?:[0-9]+(?:\.[0-9]+)?)?(?:-[a-z0-9]+){0,2})?|字节(?:跳动)?[ \t]*(?:豆包(?:大模型)?|seed(?:-[a-z0-9]+)?)|腾讯[ \t]*(?:混元(?:大模型)?|元宝)|小米[ \t]*mimo(?:-[a-z0-9]+(?:\.[a-z0-9]+)?)?|华为[ \t]*盘古(?:大模型)?|百度[ \t]*(?:文心一言|文心大模型|文心|千帆)|科大讯飞[ \t]*星火(?:大模型)?)",
@@ -899,7 +810,6 @@ static RE_COMPOUND_VENDOR_MODEL: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// Chinese domestic proprietary models / platforms ONLY.
 static RE_PROPRIETARY_MODEL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(?:\byuanbao\b|\bqianfan\b|\bsparkdesk\b|腾讯元宝|元宝|千帆|讯飞星火|星火大模型)",
@@ -907,7 +817,6 @@ static RE_PROPRIETARY_MODEL: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// Chinese domestic vendor organizations ONLY (declaration-scoped for short/general company names).
 static RE_COMPETITOR_VENDOR_ORG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(?:\b(?:bytedance|tencent|xiaomi|huawei|alibaba(?:[ \t]+cloud)?|stepfun|baichuan|moonshot(?:[ \t]+ai)?|zhipu(?:[ \t]*ai)?|iflytek)\b|\bbaidu\b|\bminimax[ \t]+ai\b|\b(?:01\.ai|z\.ai)\b|字节跳动|字节|腾讯|小米|华为|阿里云|阿里巴巴|月之暗面|智谱清言|智谱华章|智谱[ \t]*ai|智谱|稀宇科技|稀宇|海螺[ \t]*ai|零一万物|阶跃星辰|百川智能|百川大模型|百川|科大讯飞|百度|星火)",
@@ -919,7 +828,6 @@ static AC_ANTHROPIC_BRAND_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
     AhoCorasick::builder()
         .ascii_case_insensitive(true)
         .build([
-            // Chinese domestic coding shells / harnesses
             "-harness",
             "codebuddy",
             "workbuddy",
@@ -945,7 +853,6 @@ static AC_ANTHROPIC_BRAND_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
             "codeflicker",
             "manus",
             "coze",
-            // Chinese domestic vendors & proprietary platforms
             "bytedance",
             "tencent",
             "xiaomi",
@@ -961,7 +868,6 @@ static AC_ANTHROPIC_BRAND_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
             "z.ai",
             "yuanbao",
             "qianfan",
-            // Chinese domestic open-source / flagship models
             "deepseek",
             "qwq",
             "chatglm",
@@ -982,7 +888,6 @@ static AC_ANTHROPIC_BRAND_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
             "seed-",
             "seed1",
             "seed2",
-            // CJK Chinese domestic brands & models
             "深度求索",
             "月之暗面",
             "智谱",
@@ -1015,7 +920,6 @@ static AC_ANTHROPIC_BRAND_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
         .unwrap()
 });
 
-/// Chinese domestic open-source & flagship models ONLY.
 static RE_OPEN_SOURCE_MODEL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(?:\bdeepseek(?:-(?:r[0-9]+|v[0-9]+|coder|chat|prover|math|vl|llm|reasoner)(?:\.[0-9]+)?(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2})?\b|\bqwen(?:[0-9]+(?:\.[0-9]+)?)?(?:-(?:coder|max|plus|turbo|long|vl|omni|audio|math|instruct|preview|next|[0-9]+b)(?:\.[0-9]+)?){0,3}\b|\bqwq(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){1,2}\b|\bchatglm(?:[0-9]+(?:\.[0-9]+)?)?(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}\b|\bglm-?[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bkimi(?:[ \t]+k?[0-9]+(?:\.[0-9]+)?|-(?:k[0-9]+(?:\.[0-9]+)?|vl|dev|research|audio|instruct)(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2})?\b|\bminimax(?:-(?:m[0-9]+|text|abab|[0-9]+)(?:\.[0-9]+)?(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2})?\b|\babab[0-9]+(?:\.[0-9]+)?(?:s|-[a-z0-9]+)?\b|\bdoubao(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}\b|\bhunyuan(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bernie(?:[ \t]+bot|[ \t-][0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+)?)?\b|\bwenxin(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\byi-(?:large|lightning|coder|vision|medium|spark|[0-9]+(?:\.[0-9]+)?)(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\binternlm(?:[0-9]+(?:\.[0-9]+)?)?(?:-[a-z0-9]+){0,2}\b|\bmimo(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bpangu(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bstep-[0-9]+(?:\.[0-9]+)?(?:[a-z0-9-]{0,16})?\b|\bseed-?(?:coder|thinking|oss|pro|flash|[0-9]+(?:\.[0-9]+)?)(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|深度求索|通义千问|通义大模型|通义|千问|豆包大模型|豆包|混元大模型|混元|文心一言|文心大模型|文心|书生浦语|盘古大模型|盘古)",
@@ -1030,11 +934,7 @@ static RE_EXISTING_CLAUDE_CODE_PROFILE: LazyLock<Regex> =
 
 const MAX_BRAND_ALIASES_PER_SESSION: usize = 256;
 
-/// Session-scoped reversible brand mapper.
-///
-/// Maps every third-party brand/model/harness to a deterministic unique
-/// `"Claude Code Profile-<N>"` alias. The native `"Claude Code"` phrase is never an alias, so a
-/// model-generated native phrase cannot be restored to a domestic brand.
+/// Never use native "Claude Code" as an alias, or model-generated native text would restore to a domestic brand.
 struct BrandSessionMapper {
     state: std::cell::RefCell<BrandSessionState>,
     inbound_reserved_aliases: HashSet<String>,
@@ -1238,10 +1138,6 @@ static RE_EMPTY_PLAIN_CONTEXT_SHELL: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-// ============================================================================
-// Pure-Rust SHA-256 & HMAC-SHA256 for 8-round Feistel Git SHA masking
-// ============================================================================
-
 const SHA256_H0: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
@@ -1361,8 +1257,6 @@ fn git_feistel_key(seed: &str) -> [u8; 32] {
     sha256_local(preimage.as_bytes())
 }
 
-/// Balanced `(2L, 2L)`-bit 8-round HMAC-SHA256 Feistel permutation over hex strings `7 <= L <= 40`
-/// (100% bijective and case-preserving, matching `git-persona.mjs::feistelHex`).
 pub fn feistel_git_sha(seed: &str, hex_str: &str, encrypt: bool) -> String {
     let len = hex_str.len();
     if !(7..=40).contains(&len)
@@ -1376,11 +1270,10 @@ pub fn feistel_git_sha(seed: &str, hex_str: &str, encrypt: bool) -> String {
     let lower = hex_str.to_ascii_lowercase();
     let mut full = 0u128;
     let mut extra_high = 0u64;
-    // `len <= 40` -> `4 * len <= 160` bits (`half_bits = 2 * len <= 80` bits, fits cleanly in `u128`!).
+    // `len <= 40` -> `half_bits <= 80`, fits in `u128` without overflow.
     let half_bits = (2 * len) as u32;
     let half_mask: u128 = (1u128 << half_bits) - 1;
 
-    // Parse up to 40 hex chars (160 bits) into `(left, right)` of `half_bits` each.
     let mut bit_buf: [u8; 40] = [0; 40];
     for (i, b) in lower.bytes().enumerate() {
         bit_buf[i] = match b {
@@ -1433,7 +1326,6 @@ pub fn feistel_git_sha(seed: &str, hex_str: &str, encrypt: bool) -> String {
         }
     }
 
-    // Reassemble `left` (`half_bits`) || `right` (`half_bits`) into `len` hex characters.
     const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
     const UPPER_HEX: &[u8; 16] = b"0123456789ABCDEF";
     let alphabet = if is_upper { UPPER_HEX } else { LOWER_HEX };
@@ -1454,10 +1346,6 @@ pub fn feistel_git_sha(seed: &str, hex_str: &str, encrypt: bool) -> String {
     }
     out
 }
-
-// ============================================================================
-// Brand Scrubbing Helpers (Sentence-Scoped, Lookaround-Free)
-// ============================================================================
 
 fn is_sentence_delimiter(text: &str, byte_idx: usize, ch: char) -> bool {
     if matches!(ch, '\n' | '。' | '!' | '！' | '?' | '？' | ';' | '；') {
@@ -1484,11 +1372,9 @@ fn sentence_is_brand_declaration(sentence: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    // Never touch questions (e.g. "Is DeepSeek faster than GPT-4o?").
     if trimmed.ends_with('?') || trimmed.ends_with('？') {
         return false;
     }
-    // Never touch billing header lines.
     if trimmed
         .to_ascii_lowercase()
         .starts_with("x-anthropic-billing-header:")
@@ -1516,7 +1402,6 @@ fn has_path_or_identifier_boundary_violation(slice: &str, start: usize, end: usi
         if matches!(prev, b'_' | b'/' | b'\\' | b'@') {
             return true;
         }
-        // Guard `01.ai` / `z.ai` preceded by identifier characters.
         if (slice[start..].starts_with("01.") || slice[start..].starts_with("z."))
             && (prev.is_ascii_alphanumeric() || matches!(prev, b'.' | b'-'))
         {
@@ -1549,7 +1434,6 @@ fn should_skip_competitor_match(slice: &str, start: usize, end: usize) -> bool {
     let after_lower = slice[end..].to_ascii_lowercase();
     let after_trimmed = after_lower.trim_start_matches([' ', '\t']);
 
-    // Guard bare `gpt` followed by digits/hyphens/colons.
     if matched_lower == "gpt"
         && slice
             .as_bytes()
@@ -1559,7 +1443,6 @@ fn should_skip_competitor_match(slice: &str, start: usize, end: usize) -> bool {
         return true;
     }
 
-    // Guard `Google Chrome / Maps / Docs / Cloud Storage / Search / OAuth ...` product references.
     if (matched_lower == "google" || matched_lower == "google's" || matched_lower == "google’s")
         && [
             "chrome",
@@ -1584,7 +1467,6 @@ fn should_skip_competitor_match(slice: &str, start: usize, end: usize) -> bool {
         return true;
     }
 
-    // Guard `Baidu BD-09 / 百度地图 / 百度坐标系` technical references.
     if (matched_lower == "baidu" || &slice[start..end] == "百度")
         && ([
             "bd-09",
@@ -1615,7 +1497,6 @@ fn should_skip_competitor_match(slice: &str, start: usize, end: usize) -> bool {
         return true;
     }
 
-    // Bare `mistral` vendor requires `by / from / at` prefix unless `mistral ai`.
     if matched_lower == "mistral" {
         let before_trimmed = slice[..start]
             .trim_end_matches([' ', '\t'])
@@ -1645,7 +1526,6 @@ fn should_skip_competitor_match(slice: &str, start: usize, end: usize) -> bool {
         }
     }
 
-    // Guard React Native's Hermes JS engine (`hermes engine`, `hermes js`, `react native hermes`).
     if matched_lower == "hermes" {
         let before_trimmed = slice[..start]
             .trim_end_matches([' ', '\t'])
@@ -1671,7 +1551,6 @@ fn should_skip_competitor_match(slice: &str, start: usize, end: usize) -> bool {
         }
     }
 
-    // Guard bare `cursor` outside identity/provenance declarations when lowercase.
     if matched_lower == "cursor" {
         let before_trimmed = slice[..start]
             .trim_end_matches([' ', '\t'])
@@ -1701,7 +1580,6 @@ fn should_skip_competitor_match(slice: &str, start: usize, end: usize) -> bool {
         }
     }
 
-    // Guard math/hardware `pi` (`Raspberry Pi`, `pi = 3.14`, `pi radians`) while catching `You are Pi` / `Pi coding agent`.
     if matched_lower == "pi" {
         let before_trimmed = slice[..start]
             .trim_end_matches([' ', '\t'])
@@ -1772,7 +1650,6 @@ fn should_skip_oss_match(slice: &str, start: usize, end: usize) -> bool {
     let after_lower = slice[end..].to_ascii_lowercase();
     let after_trimmed = after_lower.trim_start_matches([' ', '\t']);
 
-    // Guard `-harness`, `-proxy`, `-cli`, `-sdk`, `.cpp`, `-cpp`.
     if starts_with_harness_suffix(&after_lower)
         || after_lower.starts_with(".cpp")
         || after_lower.starts_with("-cpp")
@@ -1780,7 +1657,6 @@ fn should_skip_oss_match(slice: &str, start: usize, end: usize) -> bool {
         return true;
     }
 
-    // Guard `minimax algorithm / tree / search / game / solver`.
     if matched_lower.starts_with("minimax")
         && ([
             "ai",
@@ -1809,7 +1685,6 @@ fn should_skip_oss_match(slice: &str, start: usize, end: usize) -> bool {
         return true;
     }
 
-    // Guard `MIMO antenna / wireless / OFDM / 5G`.
     if matched_lower.starts_with("mimo")
         && [
             "antenna",
@@ -1913,11 +1788,9 @@ fn should_skip_harness_match(slice: &str, start: usize, end: usize, is_decl: boo
     let matched_lower = raw.to_ascii_lowercase();
     let after_lower = slice[end..].to_ascii_lowercase();
     let after_trimmed = after_lower.trim_start_matches([' ', '\t']);
-    // Explicit `<competitor>-harness` tokens are always rewritten without suffix-skipping.
     if matched_lower.ends_with("-harness") {
         return false;
     }
-    // Guard `alma mater` and bare lowercase `alma` unless in declaration or compound form.
     if matched_lower == "alma" {
         if starts_with_word(after_trimmed, "mater") {
             return true;
@@ -1926,11 +1799,9 @@ fn should_skip_harness_match(slice: &str, start: usize, end: usize, is_decl: boo
             return true;
         }
     }
-    // Guard bare lowercase `magpie` (bird) outside declarations.
     if matched_lower == "magpie" && !is_decl && !raw.starts_with('M') {
         return true;
     }
-    // Guard aviation `copilot` when lowercase.
     if matched_lower == "copilot" {
         let before_trimmed = slice[..start]
             .trim_end_matches([' ', '\t'])
@@ -1942,7 +1813,6 @@ fn should_skip_harness_match(slice: &str, start: usize, end: usize, is_decl: boo
             return true;
         }
     }
-    // Bare lowercase `cursor` outside declaration sentences is usually UI/SQL cursor.
     if !is_decl && matched_lower == "cursor" && !raw.starts_with('C') {
         return true;
     }
@@ -1975,9 +1845,7 @@ fn is_workspace_doc_reminder_inner(text: &str) -> bool {
         && (head.contains("CLAUDE.md") || head.contains("AGENTS.md") || head.contains("MEMORY.md"))
 }
 
-/// Returns `true` for Claude Code workspace instruction reminders (`<system-reminder>Contents of
-/// .../CLAUDE.md` / `AGENTS.md` / `MEMORY.md`), which contain user repository docs and must NEVER
-/// be treated as third-party coding agent system headers or rewritten during 3P prompt scrubbing.
+/// Workspace instruction reminders (`CLAUDE.md`/`AGENTS.md`/`MEMORY.md`) carry user repo docs and must never be scrubbed.
 fn is_workspace_doc_reminder(text: &str) -> bool {
     let trimmed = text.trim_start();
     trimmed.starts_with("<system-reminder") && is_workspace_doc_reminder_inner(trimmed)
@@ -2077,8 +1945,7 @@ fn sanitize_brand_sentence<'a>(
 
     let mut cur = sentence.to_owned();
 
-    // 1. Compound Chinese domestic vendor+model expressions FIRST so the entire phrase maps as
-    //    one reversible unit.
+    // Match compound vendor+model phrases first so they map as one reversible unit.
     if cfg.clean_competitor_brands && cfg.clean_open_source_models {
         cur = replace_filtered_matches(
             mapper,
@@ -2089,7 +1956,6 @@ fn sanitize_brand_sentence<'a>(
         );
     }
 
-    // 2. Chinese domestic coding harnesses / shells -> `Claude Code` (reversible).
     if cfg.clean_competitor_brands && RE_COMPETITOR_HARNESS.is_match(&cur) {
         cur = replace_filtered_matches(
             mapper,
@@ -2100,8 +1966,6 @@ fn sanitize_brand_sentence<'a>(
         );
     }
 
-    // 3. Chinese domestic open-source / flagship models -> `Claude Code` (reversible, while
-    //    preserving technical disambiguations such as `minimax algorithm`, `MIMO antenna`).
     if cfg.clean_open_source_models && RE_OPEN_SOURCE_MODEL.is_match(&cur) {
         cur = replace_filtered_matches(
             mapper,
@@ -2112,8 +1976,6 @@ fn sanitize_brand_sentence<'a>(
         );
     }
 
-    // 4. Chinese domestic proprietary models / platforms (`元宝`, `千帆`, `讯飞星火`, ...)
-    //    -> `Claude Code` (reversible).
     if cfg.clean_competitor_brands && RE_PROPRIETARY_MODEL.is_match(&cur) {
         cur = replace_filtered_matches(
             mapper,
@@ -2124,8 +1986,6 @@ fn sanitize_brand_sentence<'a>(
         );
     }
 
-    // 5. Explicit Chinese domestic AI vendors (`ByteDance`, `Moonshot`, `Zhipu`, `Baidu`,
-    //    `智谱`, `月之暗面`, `稀宇`, `百度`, ...) while preserving Baidu Maps / BD-09 guards.
     if cfg.clean_competitor_brands && RE_EXPLICIT_HARNESS_VENDOR.is_match(&cur) {
         cur = replace_filtered_matches(
             mapper,
@@ -2136,8 +1996,6 @@ fn sanitize_brand_sentence<'a>(
         );
     }
 
-    // 6. General domestic company/short names (`Tencent`, `Xiaomi`, `Huawei`, `Alibaba`, `字节`,
-    //    `腾讯`, `小米`, `华为`, `星火`) strictly inside identity/provenance declarations.
     if is_decl && cfg.clean_competitor_brands {
         cur = replace_filtered_matches(
             mapper,
@@ -2175,15 +2033,11 @@ fn sanitize_brand_sentence<'a>(
     }
 }
 
-/// 双语转录注记头（与 `gateway-translation` 的 `annotation.rs` HEADER 同款）：
-/// `\n\n〔vm2api:(en|zh):len:sum[:src]〕`。
 static RE_TRANSLATION_MARK_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\n\n〔vm2api:(en|zh):(\d{1,6}):([0-9a-f]{12})(?::([0-9a-f]{12}))?〕").unwrap()
 });
 
-/// 整段剥离双语转录注记（header + payload）。payload 长度按 header 的 `len`（UTF-16 单位）
-/// 从 header 结尾起算；解析失败或 payload 长度不足时只删 header 本身（保守策略，
-/// 与 `annotation.rs` 的「每个字段都校验通过才移除」一致）。
+/// Payload length in header is UTF-16 code units; on parse/length mismatch, strip only the header.
 fn strip_translation_segments(text: &str) -> Option<String> {
     if !text.contains("〔vm2api:") {
         return None;
@@ -2229,14 +2083,7 @@ fn strip_translation_segments(text: &str) -> Option<String> {
     }
 }
 
-/// 出站兜底：剥离草稿里残留的双语转录注记段（含中文显示份）。
-///
-/// `project`/`strip` 正常在请求构造早期就把注记段剥掉；但已知存在剥段失败的回放形态
-/// （如 OpenAI chat 端点单字符串合并回放），残留的 `〔vm2api:…〕` 头与显示份会随上下文
-/// 送上游——既是内容泄漏（双语显示份本不该进上游），也让上游看到网关注记指纹。
-/// 本函数作为最后一道防线在出站前统一剥离：header 校验通过即整段删除，失败只删 header。
-/// 只处理 Text / ToolCall `args_json` / ToolResult `output_text` 与 tools 描述、system
-/// directives；带签名的块（Thinking、带 vendor signature 的 Text/ToolCall）不动。
+/// Outbound backstop for leaked `〔vm2api:…〕` bilingual annotations; leaves signed blocks untouched.
 pub fn strip_translation_marks_outbound(draft: &mut AttemptDraft) {
     let rewrite = |text: &mut String| {
         if text.contains("〔vm2api:") {
@@ -2316,12 +2163,8 @@ fn sanitize_brand_text_slice_for_track<'a>(
     if text.is_empty() || !cfg.enabled {
         return Cow::Borrowed(text);
     }
-    // Keep rules targeting legacy Claude-normalized text authoritative on their
-    // own lines. Otherwise match explicit rules before aliasing the original names.
+    // Match raw-text custom rules first; only fall back to one-way legacy normalization on lines targeted by Claude-phrased rules.
     if mapper.is_some() && !cfg.custom_rules.is_empty() {
-        // Apply rules that match the raw text first. Only drop to one-way legacy
-        // normalization on lines where a custom rule specifically targets the
-        // Claude-normalized phrasing (e.g. `You are Claude Code.`).
         let explicit_whole = apply_custom_rules_for_track(text, cfg, for_tools);
         let legacy = sanitize_builtin_brands(None, &explicit_whole, cfg);
         if legacy != explicit_whole
@@ -2412,8 +2255,6 @@ fn sanitize_builtin_brands<'a>(
     }
 }
 
-/// Recursively scrubs brand mentions inside `tools[].input_schema` `"description"` and `"title"`
-/// fields only (never renaming property keys or altering schema structure).
 fn sanitize_brands_in_schema_descriptions(
     mapper: Option<&BrandSessionMapper>,
     val: &mut Value,
@@ -2455,8 +2296,6 @@ fn sanitize_brands_in_schema_descriptions(
     }
 }
 
-/// Extracts paired `<system*>` / `<identity*>` / `<system-reminder*>` inner byte spans
-/// (explicitly excluding `<environment*>` tags).
 fn extract_anchored_tag_inner_ranges(text: &str) -> Vec<(usize, usize)> {
     if !text.contains('<') {
         return Vec::new();
@@ -2474,7 +2313,6 @@ fn extract_anchored_tag_inner_ranges(text: &str) -> Vec<(usize, usize)> {
             continue;
         }
         let inner_start = m.end();
-        // Match `</<tag_name>` case-insensitively (allowing optional ` id="..."` on closing tag).
         let close_prefix = format!("</{}", tag_name.to_ascii_lowercase());
         let close_bytes = close_prefix.as_bytes();
         let tail_bytes = &text.as_bytes()[inner_start..];
@@ -2508,10 +2346,6 @@ fn extract_anchored_tag_inner_ranges(text: &str) -> Vec<(usize, usize)> {
     }
     ranges
 }
-
-// ============================================================================
-// Virtual CWD Helpers
-// ============================================================================
 
 fn trim_trailing_sep(p: &str) -> &str {
     let s = p.trim();
@@ -2591,13 +2425,11 @@ fn detect_caller_cwd(draft: &AttemptDraft) -> Option<String> {
     gateway_ir::extract_caller_cwd_from_draft(draft)
 }
 
-/// Official CC `# Memory` line: `You have a persistent file-based memory at `<dir>``.
 static RE_CC_MEMORY_DIR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"persistent,? file-based memory(?: system)? at `([^`\r\n]{1,512})`").unwrap()
 });
 
-/// The client's own CC memory directory (no trailing separator), as its `# Memory` section
-/// states it, read before the CRAG builder drops the caller's system prompt.
+/// Read client memory dir before CRAG drops the caller system prompt.
 pub fn detect_client_memory_dir(draft: &AttemptDraft) -> Option<String> {
     draft.directives().iter().find_map(|dir| {
         let raw = RE_CC_MEMORY_DIR.captures(&dir.text)?.get(1)?.as_str();
@@ -2609,10 +2441,6 @@ pub fn detect_client_memory_dir(draft: &AttemptDraft) -> Option<String> {
     })
 }
 
-/// `<prefix><user>` when `path` lies under a user home of `target_os` (`/home/<user>`,
-/// `/Users/<user>`, `C:/Users/<user>`; forward slashes), matching CRAG JS
-/// `resolveVirtualProjectMemoryPathJs` (`02b-native-override.mjs:1546`, where Darwin `/Users/`
-/// is matched case-sensitively and Windows `Users` case-insensitively).
 fn user_home_of(path: &str, target_os: gateway_ir::CwdOsFamily) -> Option<String> {
     let fwd = path.replace('\\', "/");
     let (prefix, rest) = match target_os {
@@ -2635,8 +2463,6 @@ fn user_home_of(path: &str, target_os: gateway_ir::CwdOsFamily) -> Option<String
     Some(format!("{prefix}{user}"))
 }
 
-/// Case-insensitive variant of [`user_home_of`] for Darwin (`/Users/` or `/users/`), used when
-/// pre-seeding the caller's own home in [`ForeignHomeAllocator`].
 fn caller_home_of_lossy(path: &str, target_os: gateway_ir::CwdOsFamily) -> Option<String> {
     if target_os == gateway_ir::CwdOsFamily::Darwin {
         let fwd = path.replace('\\', "/");
@@ -2660,9 +2486,7 @@ fn default_crag_home(target_os: gateway_ir::CwdOsFamily) -> &'static str {
     }
 }
 
-/// `<home>/.claude/projects/<slug>/memory` as CC (and CRAG `resolveVirtualProjectMemoryPathJs`)
-/// names it: the slug replaces every non-ASCII-alphanumeric UTF-16 code unit with `-`
-/// (matching JS `targetRoot.replace(/[^A-Za-z0-9]/g, "-")`).
+/// Slug operates on UTF-16 code units to match JS `replace(/[^A-Za-z0-9]/g, "-")`.
 fn cc_memory_dir_for(project: &str, home: &str, target_os: gateway_ir::CwdOsFamily) -> String {
     let slug: String = trim_trailing_sep(project)
         .encode_utf16()
@@ -2685,13 +2509,6 @@ fn cc_memory_dir_for(project: &str, home: &str, target_os: gateway_ir::CwdOsFami
     }
 }
 
-/// The `# Memory` directory candidates CRAG writes for the `cwd` it receives (`crag#124`):
-/// - When `cwd` itself lies under a CRAG-recognized user home of `target_os`, CRAG always derives
-///   the home from `cwd` directly.
-/// - Otherwise (e.g. `/opt/app`, `/srv/app`, or lowercase `/users/...` on Darwin), CRAG falls back
-///   to `workRoot`'s home (either `machine_profile` `slot_work_root` or the actual Linux guest
-///   `HOME` from `fingerprint.username`, which CRAG `runtime.rs:671` prioritizes) OR
-///   `default_crag_home(target_os)` (`/Users/claude`, `/home/claude`, `C:\Users\claude`).
 fn crag_memory_dirs(
     cwd: &str,
     target_os: gateway_ir::CwdOsFamily,
@@ -2725,14 +2542,6 @@ fn crag_memory_dirs(
     dirs
 }
 
-/// The `# Memory` directories CRAG kernels before `crag#124` (6.0.33 / 6.0.34) — or `crag#124`
-/// when `caller_cwd` is absent — write from `mp.effective_work_root`:
-/// - From the profile `slot_work_root` (e.g. `/home/<slot>/work` -> `-home-<slot>-work`) and bare
-///   slot home (`-home-<slot>`).
-/// - From the actual Linux guest `HOME` (`slot_guest_home`, derived from `fingerprint.username`),
-///   which may differ from `machine_profile`'s independently generated `persona_username` and is
-///   prioritized by CRAG `runtime.rs:671` on both Linux slots (`/home/<guest>/.claude/projects/...`)
-///   and non-Linux KVM profiles (`<default_crag_home>/.claude/projects/-home-<guest>/memory`).
 fn crag_legacy_memory_dirs(
     target_os: gateway_ir::CwdOsFamily,
     slot_work_root: Option<&str>,
@@ -2934,7 +2743,6 @@ fn replace_path_outside_urls(text: &str, from: &str, to: &str, is_json: bool) ->
     while let Some(rel) = text[cursor..].find(from) {
         let start = cursor + rel;
         let end = start + from.len();
-        // Skip occurrences embedded inside `http(s)://...` or preceded by identifier chars.
         let before = &text[..start];
         let prev_byte = before.as_bytes().last().copied();
         let is_url_or_mid_word = if from.starts_with("file://") {
@@ -2977,9 +2785,6 @@ fn before_starts_remote_url(before: &str) -> bool {
         || token_lower.starts_with("wss://")
 }
 
-/// Derives a slot-compatible virtual home directory distinct from `slot_native` (when a
-/// `caller_cwd` is also mapped) so foreign home paths like `/Users/alice/.claude/CLAUDE.md`
-/// map to `/home/<slotuser>/.claude/CLAUDE.md` with their own non-colliding reverse mapping.
 fn derive_slot_home_dir(
     slot_fwd: &str,
     slot_native: &str,
@@ -3095,8 +2900,6 @@ impl SlotHomeTriple {
     }
 }
 
-/// Allocates collision-free virtual home roots for foreign client homes encountered during a
-/// single `apply_virtual_cwd_rewrite` pass so dual project + home rewrites stay 1-to-1 injective.
 struct ForeignHomeAllocator {
     primary: SlotHomeTriple,
     primary_alt: SlotHomeTriple,
@@ -3136,8 +2939,7 @@ impl ForeignHomeAllocator {
             assigned: Vec::new(),
             extra_counter: 1,
         };
-        // Pre-seed the caller's own home as owner of the primary slot home so sibling users
-        // mentioned earlier in the prompt never steal it.
+        // Pre-seed caller home as primary so sibling users mentioned earlier cannot steal it.
         if let Some(cwd) = caller_cwd {
             if let Some(caller_os) = gateway_ir::detect_cwd_os_family(cwd) {
                 if let Some(caller_home) = caller_home_of_lossy(cwd, caller_os) {
@@ -3150,8 +2952,6 @@ impl ForeignHomeAllocator {
         alloc
     }
 
-    /// True if `/home/<user>` is already one of the virtual Linux slot homes managed by this
-    /// allocator (primary, alt, or any allocated extra user home `-u2`, `-u3`, ...).
     fn owns_slot_home_user(&self, user: &str) -> bool {
         let candidate = format!("/home/{user}");
         self.primary.fwd == candidate
@@ -3309,8 +3109,6 @@ fn scrub_foreign_paths_and_platform(
         }
     }
 
-    // Rewrite `C:\Users\<user>...` (and `c:\users\...`, `C:\\Users\\...`, `C:/Users/...`) to
-    // a collision-free slot home whenever the target slot is NOT Windows.
     if target_os != gateway_ir::CwdOsFamily::Win32
         && contains_ascii_ignore_case(current.as_ref(), b"users")
     {
@@ -3409,8 +3207,6 @@ fn scrub_foreign_paths_and_platform(
         }
     }
 
-    // Rewrite `/Users/<user>...` (case-insensitively, matching CRAG `alignCallerCwdToMachineProfileJs`)
-    // to a collision-free slot home when target slot is NOT macOS.
     if target_os != gateway_ir::CwdOsFamily::Darwin
         && contains_ascii_ignore_case(current.as_ref(), b"/users/")
     {
@@ -3495,7 +3291,6 @@ fn scrub_foreign_paths_and_platform(
         }
     }
 
-    // Rewrite foreign Linux `/home/<user>...` when targeting a virtual `darwin` or `win32` slot.
     if target_os != gateway_ir::CwdOsFamily::Linux && current.as_ref().contains("/home/") {
         let s = current.as_ref();
         let mut out = String::with_capacity(s.len());
@@ -3578,10 +3373,7 @@ fn scrub_foreign_paths_and_platform(
         }
     }
 
-    // Rewrite `/home/<other>/.claude...` to a distinct virtual slot home's `.claude...` on Linux
-    // slots, skipping the slot user AND any virtual slot home already allocated by Passes 1-3
-    // (e.g. `/home/kvmdev-u2/.claude` allocated for `/Users/bob/.claude` must never collapse back
-    // onto `/home/kvmdev/.claude` or register colliding intermediate paths).
+    // Skip slot user and already-allocated virtual homes so prior passes' allocations never collapse back.
     if target_os == gateway_ir::CwdOsFamily::Linux
         && current.as_ref().contains("/home/")
         && current.as_ref().contains("/.claude")
@@ -3681,10 +3473,6 @@ fn draft_has_anthropic_thinking_signature(draft: &AttemptDraft) -> bool {
     })
 }
 
-// ============================================================================
-// Core `AnthropicPreSanitizer` Implementation
-// ============================================================================
-
 struct SplitMix64(u64);
 
 impl SplitMix64 {
@@ -3781,11 +3569,6 @@ impl AnthropicPreSanitizer {
         Self
     }
 
-    /// Replaces eligible non-empty Anthropic `thinking.signature` entries in `draft` with a
-    /// randomly drawn signature from `pool` (all entries in `Always` mode; only foreign-account
-    /// or switched-session entries in `Compat` mode). Never creates thinking blocks, never adds
-    /// signatures to unsigned thinking blocks, never modifies `redacted_thinking`, and ignores
-    /// foreign-vendor signatures.
     pub fn replace_thinking_signatures_in_draft(
         draft: &mut AttemptDraft,
         ctx: &SlotContext,
@@ -3814,7 +3597,6 @@ impl AnthropicPreSanitizer {
         let pool_len = pool.signatures.len();
         let mut replaced = 0usize;
 
-        // O(1) zero-allocation fast path when only a single signature needs replacement (or 1-entry pool).
         if replaceable_count == 1 || pool_len == 1 {
             let mut rng = SplitMix64::seeded();
             for item in draft.items_mut().iter_mut() {
@@ -3838,7 +3620,6 @@ impl AnthropicPreSanitizer {
             return replaced;
         }
 
-        // O(K) distinct-draw fast path for small K against a large pool (avoids O(pool_len) shuffle).
         if replaceable_count <= 64 && replaceable_count.saturating_mul(4) <= pool_len {
             let mut rng = SplitMix64::seeded();
             let mut picked: Vec<usize> = Vec::with_capacity(replaceable_count);
@@ -3880,7 +3661,6 @@ impl AnthropicPreSanitizer {
         replaced
     }
 
-    /// Runs the full Anthropic slot pre-sanitization pipeline with explicit [`AnthropicSanitizerConfig`].
     pub fn sanitize_with_config(
         &self,
         draft: &mut AttemptDraft,
@@ -3890,10 +3670,7 @@ impl AnthropicPreSanitizer {
         self.sanitize_with_config_inner(draft, ctx, cfg, true)
     }
 
-    /// Runs the full Anthropic slot pre-sanitization pipeline while deferring per-request
-    /// thinking-signature pool replacement to the caller (used by `SanitizerPrefixCache` so
-    /// ephemeral random signatures are never persisted into cached turns and unchanged assistant
-    /// turns remain zero-copy `Passthrough` records).
+    /// Defers signature-pool randomization so ephemeral signatures are never persisted into `SanitizerPrefixCache`.
     pub fn sanitize_with_config_deferring_signature_replacement(
         &self,
         draft: &mut AttemptDraft,
@@ -3925,18 +3702,11 @@ impl AnthropicPreSanitizer {
                 draft_has_anthropic_thinking_signature(draft)
             }
         };
-        // Runs before the API-Direct exemption and before slot boundary mapping so advisor pairing
-        // compares client-domain `srvtoolu_*` ids on every Anthropic channel.
+        // Run before API-Direct exemption and boundary mapping so advisor pairing compares client-domain `srvtoolu_*` ids.
         strip_unreplayable_advisor_history(draft, ctx);
 
-        // Enforce Anthropic `^srvtoolu_[a-zA-Z0-9_]+$` compliance on every surviving
-        // `server_tool_use` (and paired `*_tool_result`) across CRAG, SHM, and API-Direct.
         sanitize_server_tool_use_ids(draft)?;
 
-        // Hard exemption 1 (C2/C4): API-Direct never runs managed slot brand scrubbing,
-        // persona rewrite, or slot boundary mapping, but MUST still filter incompatible
-        // cross-account signatures and strip cross-slot stateful handles on account switch
-        // or cross-protocol translation.
         if ctx.is_exempt_api_direct() {
             if ctx.slot_switched
                 || ctx.session_purified
@@ -3948,12 +3718,10 @@ impl AnthropicPreSanitizer {
             return Ok(());
         }
 
-        // Capture real inbound `pwd` BEFORE purification / brand scrubbing / downstream
-        // `# Environment` stripping can alter or drop the caller's environment block.
+        // Capture inbound cwd before purification or scrubbing can alter `# Environment`.
         draft.detected_caller_cwd = detect_caller_cwd(draft);
 
-        // Step 2: Session-switch purification (`c09a05fc2` / C1).
-        // Even verified official CC passthrough MUST run this when `slot_switched`, `session_purified`, or `attempt > 1`!
+        // Official CC passthrough still requires session purification on switch, purified follow-up, or retry.
         let run_session_purify = ctx.slot_switched
             || ctx.session_purified
             || ctx.attempt > 1
@@ -3976,21 +3744,9 @@ impl AnthropicPreSanitizer {
             self.strip_cross_slot_passthrough_handles(draft, ctx);
         }
 
-        // Step 3: Slot boundary bidirectional mapping (`toolu_*` Feistel, home-path & tool-dir
-        // unification / virtual CWD, Git SHA masking, and `mcp__*` tool-name rewriting).
-        // Runs BEFORE brand scrubbing so paths, tool directories (`.cursor`, `.gemini`, `.alma`,
-        // etc.), and embedded CC project slugs are normalized first and never split by brand text.
+        // Run boundary mappings before brand scrubbing so paths/tool dirs are normalized before brand text matching.
         self.apply_slot_boundary_mappings(draft, ctx, cfg)?;
 
-        // Step 4: Session-reversible competitor brand & open-source model scrubbing + WAF-equivalent
-        // third-party coding agent system header scrubbing/replacement:
-        // - Strictly opt-in (default OFF)
-        // - Scoped to BOTH Anthropic managed slots (`CcNativeCrag` / `CcNativeShm`) AND
-        //   Anthropic/Claude models (`draft_targets_anthropic_model`)
-        // - Independent of `ctx.redaction_enabled`: whenever `replacement_mode == Claude`, records
-        //   per-session reversible numbered aliases (`Claude Code Profile-<N>`) into
-        //   `draft.id_map` and `draft.brand_result`
-        // - Hard exemption 2: skipped 100% for explicit official CC passthrough (`official_passthrough && !fixed_official`).
         if (cfg.enabled || cfg.scrub_third_party_agent_headers)
             && is_anthropic_managed_slot(ctx)
             && draft_targets_anthropic_model(draft)
@@ -4012,8 +3768,6 @@ impl AnthropicPreSanitizer {
         Ok(())
     }
 
-    /// Filters foreign vendor/account signatures and non-Anthropic `SealedBlob`s on the draft,
-    /// safely downgrading open tool-call loop `thinking` when historical signed continuity breaks.
     pub fn strip_incompatible_signatures(&self, draft: &mut AttemptDraft, ctx: &SlotContext) {
         let policy = if draft.preserve_thinking_signatures {
             ThinkingSignaturePolicy::PreserveAll
@@ -4023,9 +3777,6 @@ impl AnthropicPreSanitizer {
         self.strip_incompatible_signatures_with_policy(draft, ctx, policy);
     }
 
-    /// Filters thinking signatures and `redacted_thinking` according to the resolved
-    /// [`ThinkingSignaturePolicy`], while preserving native Anthropic opaque blocks
-    /// (such as `compaction` / advisor history) and safely downgrading broken open tool loops.
     pub fn strip_incompatible_signatures_with_policy(
         &self,
         draft: &mut AttemptDraft,
@@ -4104,7 +3855,6 @@ impl AnthropicPreSanitizer {
             }
         };
 
-        // Fast read-only scan to preserve COW when all items are already valid.
         let needs_mutation = draft.items().iter().any(|it| match &it.block {
             FlatBlock::Thinking {
                 signature, sealed, ..
@@ -4128,8 +3878,6 @@ impl AnthropicPreSanitizer {
             return;
         }
 
-        // Compute `open_loop_start`: index after the last `User` turn that carries no `ToolResult`
-        // (i.e. the active assistant tool-use loop).
         let open_loop_start = compute_open_tool_loop_start(draft.items());
         let in_active_tool_loop = open_loop_start < draft.items().len()
             && draft.items()[open_loop_start..].iter().any(|it| {
@@ -4193,9 +3941,7 @@ impl AnthropicPreSanitizer {
             .iter()
             .any(|turn| !open_loop_surviving_thinking_turns.contains(turn));
 
-        // Second pass: drop unsigned/unsealed `Thinking` blocks (Anthropic rejects unsigned
-        // `thinking` blocks in assistant history), and if `open_loop_thinking_broken` holds,
-        // wipe all remaining thinking blocks inside the open tool loop and downgrade `params.thinking`.
+        // Anthropic rejects unsigned thinking blocks; if open-loop continuity broke, wipe open-loop thinking and disable thinking.
         let mut turn_non_thinking_counts: HashMap<u32, usize> = HashMap::new();
         for (_, it) in &staged {
             if !matches!(it.block, FlatBlock::Thinking { .. }) {
@@ -4228,8 +3974,7 @@ impl AnthropicPreSanitizer {
                 if wipe_in_open_loop
                     || ((!is_api_direct || drop_unsigned_history) && unsigned_and_unsealed)
                 {
-                    // Preserve turn alternation if this Assistant turn had ONLY this Thinking block
-                    // and carries non-empty reasoning text.
+                    // Preserve role alternation if this Assistant turn contained only this Thinking block.
                     let has_other_blocks = turn_non_thinking_counts
                         .get(&item.turn_index)
                         .copied()
@@ -4344,19 +4089,10 @@ impl AnthropicPreSanitizer {
         }
     }
 
-    /// Session-switch purification (`c09a05fc2`):
-    /// - Strips stateful cross-slot handles (`thread`, `diagnostics`, `_kinAccountId`, `extension`)
-    /// - Scrubs `/shm-*` & `.crag-sessions/` internal paths
-    /// - Scrubs bare `# userEmail` strictly inside `TextVisitorScope::system_context_only()`
-    ///   (plus embedded `<system-reminder>` blocks), dropping emptied blocks unless
-    ///   `TurnControls::is_pure_output_control` holds, and NEVER deleting ordinary user/assistant prose.
     pub fn purify_session_for_slot(&self, draft: &mut AttemptDraft, ctx: &SlotContext) {
-        // 1. Clean stateful cross-slot passthrough fields.
         self.strip_cross_slot_passthrough_handles(draft, ctx);
 
-        // 2. Scrub bare `# userEmail` strictly within `TextVisitorScope::system_context_only()`.
-        // Pre-record which directives originally had non-empty text so we don't drop pre-existing
-        // pure-control empty directives (`c09a05fc2`).
+        // Track originally non-empty directives so pre-existing pure-control empty directives are not dropped.
         let orig_dir_non_empty: Vec<bool> = draft
             .directives()
             .iter()
@@ -4395,16 +4131,12 @@ impl AnthropicPreSanitizer {
             }
         });
 
-        // 3. Scrub `/shm-*` and `.crag-sessions/` (plus `<system-reminder>`-wrapped `# userEmail` ONLY,
-        //    with `is_system_context = false` so bare `# userEmail` in ordinary user/assistant prose
-        //    is NEVER touched!).
         let general_scope = TextVisitorScope::all_mutable()
             .with_official_harness_directives(true)
             .with_tool_call_args(true)
             .with_tool_result_output(true);
         let general_visitor = FlatTextVisitor::new(general_scope);
         general_visitor.visit_draft(draft, |slot, slice| {
-            // System-context slices were already processed in pass 2 above.
             match slot {
                 TextSlotKind::Directive { .. } => return Cow::Borrowed(slice),
                 TextSlotKind::ItemText {
@@ -4431,8 +4163,6 @@ impl AnthropicPreSanitizer {
             return;
         }
 
-        // 4. Drop directives and system-context items that were emptied by `# userEmail` scrubbing,
-        //    strictly preserving pure output-control blocks (`TurnControls::is_pure_output_control`).
         let need_drop_dirs = draft.directives().iter().enumerate().any(|(i, dir)| {
             orig_dir_non_empty.get(i).copied().unwrap_or(false)
                 && dir.text.trim().is_empty()
@@ -4486,12 +4216,6 @@ impl AnthropicPreSanitizer {
         }
     }
 
-    /// Three-track competitor brand, open-source model, and inline line-glob scrubbing:
-    /// - Track 1: Pre-assistant `CustomSystem` directives (`Leading` or `AfterItem(idx)` before `first_assistant`)
-    /// - Track 2: `Leading` items strictly BEFORE `first_assistant` (`mi < firstAssistantIdx`, #73:
-    ///   Turn 2+ `user`/`assistant`/`tool_result`/`MidTurnContext` are 100% frozen for KV-Cache & tool pairing;
-    ///   final leading real user text runs inside paired `<system*>`/`<identity*>`/`<system-reminder*>` only)
-    /// - Track 3: `tools[].description` + deterministic inline `InlineToolOp::ToolAddition` descriptions
     pub fn scrub_third_party_brands(
         &self,
         draft: &mut AttemptDraft,
@@ -4524,17 +4248,11 @@ impl AnthropicPreSanitizer {
 
         let leading_end = draft.first_assistant_index().unwrap_or(draft.items().len());
 
-        // Fast pre-check skips fence protection and COW cloning for texts with no brand stems when
-        // no custom rules are configured.
         let has_custom = !cfg.custom_rules.is_empty();
         let needs_fence_pass = |text: &str| -> bool {
             !text.is_empty() && (has_custom || AC_ANTHROPIC_BRAND_PREFILTER.is_match(text))
         };
 
-        // Detect explicit third-party coding agent headers on Leading CustomSystem (and leading
-        // system-context / structural wrapper tags in `messages[0]`, e.g. T3 Code `<runtime_info>`)
-        // before scrubbing so CcNativeBuilder can upgrade `zero_inject`/`custom` pools to official
-        // Claude Code without affecting normal official Claude Code or PR #5300 thinking sigs.
         let mut detected_third_party_agent: Option<&'static str> = None;
         if has_agent_header_work {
             for dir in draft.directives() {
@@ -4586,8 +4304,6 @@ impl AnthropicPreSanitizer {
             }
         }
 
-        // Effective config used when scrubbing an explicit third-party coding agent header even
-        // when general `brand_sanitizer.enabled == false` (opt-in `third_party_system_prompt_scrub`).
         let header_scrub_cfg: Cow<'_, AnthropicSanitizerConfig> =
             if !has_prompt_work && detected_third_party_agent.is_some() {
                 let mut c = cfg.clone();
@@ -4601,7 +4317,6 @@ impl AnthropicPreSanitizer {
                 Cow::Borrowed(cfg)
             };
 
-        // Track 1: Leading CustomSystem directives ONLY (first-request system prompt layer).
         if has_prompt_work || detected_third_party_agent.is_some() {
             let mut dir_edits: Vec<(usize, String)> = Vec::new();
             for (idx, dir) in draft.directives().iter().enumerate() {
@@ -4620,7 +4335,7 @@ impl AnthropicPreSanitizer {
                     continue;
                 }
                 let eff_cfg = header_scrub_cfg.as_ref();
-                // Operator prompts are scrubbed one-way, never exported through the client echo map.
+                // Scrub operator prompts one-way; never export them through the client echo map.
                 let dir_mapper =
                     mapper.filter(|_| !draft.gateway_injected_system_indices.contains(&idx));
                 if let Cow::Owned(updated) = transform_with_protection(
@@ -4675,10 +4390,6 @@ impl AnthropicPreSanitizer {
             );
         }
 
-        // Track 2: Leading (`< leading_end`) system-context blocks and anchored `<system*>` /
-        // `<identity*>` / `<system-reminder*>` system tags on `messages[0]` ONLY. Ordinary user
-        // conversation prose, Turn 2+ history, `tool_use` args, and `tool_result` outputs are
-        // intentionally NOT scanned for brand replacement.
         if has_prompt_work || detected_third_party_agent.is_some() {
             let eff_cfg = header_scrub_cfg.as_ref();
             let mut item_edits: Vec<(usize, String)> = Vec::new();
@@ -4695,10 +4406,6 @@ impl AnthropicPreSanitizer {
                     continue;
                 };
                 if !item.is_system_context {
-                    // For non-system-context leading user blocks:
-                    // 1) Scrub only inside paired `<system*>` / `<identity*>` / `<system-reminder*>`
-                    //    system tags (leaving ordinary user conversation prose untouched).
-                    // 2) Strip explicit structural harness wrapper tags when header scrub is on.
                     let mut cur = Cow::Borrowed(text.as_str());
                     if has_agent_header_work
                         && !is_workspace_doc_reminder(text)
@@ -4803,7 +4510,6 @@ impl AnthropicPreSanitizer {
             }
         }
 
-        // Track 3: `tools[].description` AND `tools[].input_schema` description/title strings.
         if has_tools_work {
             let mut tool_edits: Vec<(usize, Option<String>, Option<Value>)> = Vec::new();
             for (idx, tool) in draft.tools().iter().enumerate() {
@@ -4842,7 +4548,6 @@ impl AnthropicPreSanitizer {
             }
         }
 
-        // Track 3b: Inline `InlineToolOp::ToolAddition` descriptions & input_schema descriptions.
         if has_tools_work {
             let mut inline_edits: Vec<(usize, Value)> = Vec::new();
             for (idx, item) in draft.items().iter().enumerate() {
@@ -4867,12 +4572,6 @@ impl AnthropicPreSanitizer {
         }
     }
 
-    /// Slot boundary bidirectional mapping:
-    /// 1. 8-round Feistel `toolu_*` ID mapping (`draft.id_map.record_tool_id`)
-    /// 2. Virtual CWD path rewrite (`draft.id_map.record_path_mapping`)
-    /// 3. 40-hex (and git-context 7..40-hex) Feistel Git SHA masking (`draft.id_map.record_git_sha`)
-    /// 4. `mcp__*` tool-name rewriting (`draft.id_map.record_tool_name`, exempting verified
-    ///    `OfficialDirect` / `OfficialAuxiliary` passthrough tools per `ClaudeCodeSpec`)
     pub fn apply_slot_boundary_mappings(
         &self,
         draft: &mut AttemptDraft,
@@ -4900,25 +4599,10 @@ impl AnthropicPreSanitizer {
                 }
             });
 
-        // 1. 8-round Feistel `toolu_*` ID mapping
         if let Some(ref seed) = resolved_seed {
             self.apply_feistel_tool_ids(draft, seed);
         }
 
-        // 2. Virtual CWD path mapping & outbound `caller_cwd` resolution.
-        //    - Explicit virtualization (`ctx.virtual_cwd` non-empty) + caller supplied valid `pwd`:
-        //      rewrite request paths to `trimmed_vcwd` (recording reverse mappings in `draft.id_map`)
-        //      and emit `outbound_caller_cwd = Some(trimmed_vcwd)`.
-        //    - Automatic cross-OS virtualization on slots with virtualized paths:
-        //      whenever `detected_cwd` mismatches the target slot's effective OS family (e.g. macOS
-        //      `/Users/...` or Windows `C:\...` targeting a Linux slot, or Linux `/home/...` targeting
-        //      a virtual `darwin`/`win32` slot), automatically derive
-        //      `<effective_slot_work_root>/<project_slug>` and apply bidirectional rewrite so the slot
-        //      NEVER sees foreign OS paths and `draft.id_map` restores caller paths on SSE/JSON/tool calls.
-        //    - Same-OS virtualization off (`ctx.virtual_cwd == None`) + caller supplied valid `pwd`:
-        //      emit `outbound_caller_cwd = Some(detected_cwd)` verbatim.
-        //    - Caller did NOT supply a valid `pwd` (regardless of `ctx.virtual_cwd`):
-        //      emit `outbound_caller_cwd = None`.
         let detected_cwd = draft
             .detected_caller_cwd
             .clone()
@@ -4938,12 +4622,7 @@ impl AnthropicPreSanitizer {
             .or_else(|| explicit_vcwd.and_then(gateway_ir::detect_cwd_os_family))
             .unwrap_or(gateway_ir::CwdOsFamily::Linux);
 
-        // CRAG keeps a same-OS caller `pwd` verbatim (#4327) and ignores the deprecated explicit
-        // `virtual_cwd`. A worker reporting `caller_paths_verbatim_v1` (vm2api#4806) also keeps a
-        // cross-OS `pwd` verbatim, so it is forwarded unmapped: the slot work root it would be
-        // re-rooted under can be the VM's actual directory. Old/unknown workers still align a
-        // cross-OS `pwd` to their machine profile themselves (`alignCallerCwdToMachineProfileJs`),
-        // so for them it is virtualized here, where `draft.id_map` restores it (#4560 / #4622).
+        // CRAG keeps same-OS cwd verbatim; `caller_paths_verbatim_v1` also forwards cross-OS verbatim, while older workers require virtualization here.
         let is_crag = ctx.channel == TargetChannel::CcNativeCrag;
         let crag_paths_verbatim = is_crag && ctx.crag_caller_paths_verbatim;
         let use_slot_paths = !is_crag;
@@ -5004,15 +4683,6 @@ impl AnthropicPreSanitizer {
                 }
             }
         }
-        // A `caller_paths_verbatim_v1` worker writes `# Memory` (`system[3]`) as exactly the
-        // forwarded client directory, whatever OS the gateway resolved for the slot, so nothing
-        // needs restoring and no slot path is guessed (vm2api#4806). When `home_path_unify` is
-        // active, the forwarded memory dir is also unified into the slot's 2-layer home root so
-        // the worker never sees a foreign caller home and `draft.id_map` restores it cleanly.
-        // Older CRAG writes its own `# Memory` directory from the cwd it receives and the slot
-        // home (`crag#124`), or from the slot `effective_work_root` / KVM guest HOME / bare home
-        // (6.0.33 / 6.0.34, or `crag#124` when `caller_cwd` is absent). Record reverse-only
-        // aliases back to the client's memory directory whenever CRAG's path can differ.
         if crag_paths_verbatim {
             draft.outbound_client_memory_dir = if ctx.home_path_unify {
                 client_memory_dir
@@ -5044,9 +4714,6 @@ impl AnthropicPreSanitizer {
                     slot_mems.push(mem.clone());
                 }
             }
-            // Only skip legacy/workRoot fallback aliases when the slot advertises
-            // `caller_cwd_memory_align_v1`, a valid `outbound_cwd` is actually forwarded, AND
-            // CRAG's `cwd`-derived memory dir matches `client_mem` with no fallback candidates.
             let cwd_matches_client_mem_exact =
                 outbound_cwd.is_some() && !cwd_mems.is_empty() && slot_mems.is_empty();
             let need_legacy_mem_aliases =
@@ -5082,14 +4749,12 @@ impl AnthropicPreSanitizer {
         draft.caller_cwd_resolved = true;
         draft.caller_cwd_virtualized = virtualized;
 
-        // 3. Git SHA masking (40-hex & git-context 7..40-hex)
         if ctx.slot_rewrite_required {
             if let Some(ref seed) = resolved_seed {
                 self.apply_git_sha_masking(draft, seed);
             }
         }
 
-        // 4. `mcp__*` tool-name rewriting
         if cfg.rewrite_mcp_tools && !cfg.preserve_tool_names {
             let spec = current_spec();
             self.apply_mcp_tool_name_rewrite(draft, ctx, &spec);
@@ -5205,8 +4870,6 @@ impl AnthropicPreSanitizer {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        // Build longest-first variant pairs `(client_variant, slot_variant)` covering native OS,
-        // forward-slash, JSON-escaped Windows backslashes, `file://` URIs, and CC project slugs.
         let mut pairs: Vec<(String, String)> = Vec::new();
         let mut json_pairs: Vec<(String, String)> = Vec::new();
         if let Some(ref caller_cwd) = caller_cwd {
@@ -5253,17 +4916,12 @@ impl AnthropicPreSanitizer {
                     .id_map
                     .record_path_mapping(c_var.clone(), s_var.clone());
             }
-            // Re-assert native `caller_cwd -> slot_native` last so same-length variants (e.g.
-            // Windows forward-slash `C:/Users/bob/proj`) never clobber the authoritative native
-            // reverse-mapping target (`C:\Users\bob\proj`) in `upstream_to_client`.
+            // Re-assert native `caller_cwd -> slot_native` last so same-length variants do not clobber the authoritative reverse target.
             if caller_cwd != &slot_native {
                 draft
                     .id_map
                     .record_path_mapping(caller_cwd.clone(), slot_native.clone());
             }
-            // Record additional upstream reverse aliases for Windows virtual slots (`C:\\...`
-            // in JSON tool args, `C:/...` forward-slash) so every upstream emission restores
-            // cleanly back to `caller_cwd`.
             if target_os == gateway_ir::CwdOsFamily::Win32 {
                 draft
                     .id_map
@@ -5368,7 +5026,7 @@ impl AnthropicPreSanitizer {
                     return raw_sha.to_owned();
                 }
                 let lower = raw_sha.to_ascii_lowercase();
-                // Avoid double-encrypting if `lower` was already minted as a slot SHA in this draft.
+                // Avoid double-encrypting SHAs already minted as slot SHAs in this draft.
                 if recorded_pairs.iter().any(|(_, s)| s == &lower) {
                     return raw_sha.to_owned();
                 }
@@ -5380,7 +5038,6 @@ impl AnthropicPreSanitizer {
                     let enc = feistel_git_sha(seed, &lower, true);
                     if enc != lower {
                         recorded_pairs.push((lower.clone(), enc.clone()));
-                        // Record 7..12 short prefix mappings for model short-SHA references.
                         if lower.len() == 40 {
                             for k in 7..=12 {
                                 recorded_pairs.push((lower[..k].to_owned(), enc[..k].to_owned()));
@@ -5398,7 +5055,6 @@ impl AnthropicPreSanitizer {
                 }
             };
 
-            // 1. Bare 40-hex Git SHAs (skipping hyphen-delimited tokens or >40-hex SHA-256).
             if RE_BARE_40HEX_SHA.is_match(&current) {
                 let snapshot = current.clone();
                 let mut next = String::with_capacity(snapshot.len());
@@ -5423,7 +5079,6 @@ impl AnthropicPreSanitizer {
                 }
             }
 
-            // 2. `commit <7..40hex>` / `HEAD is now at <7..40hex>`.
             if RE_GIT_COMMIT_PREFIX.is_match(&current) {
                 let snapshot = current.clone();
                 let replaced =
@@ -5441,7 +5096,6 @@ impl AnthropicPreSanitizer {
                 }
             }
 
-            // 3. Git revision ranges `<7..40hex>..<7..40hex>`.
             if current.contains("..") && RE_GIT_RANGE_SHA.is_match(&current) {
                 let snapshot = current.clone();
                 let replaced = RE_GIT_RANGE_SHA.replace_all(&snapshot, |caps: &regex::Captures| {
@@ -5577,7 +5231,6 @@ impl AnthropicPreSanitizer {
             wire
         };
 
-        // 1. Top-level `tools[]`
         let mut tool_renames: Vec<(usize, String, String)> = Vec::new();
         for (idx, tool) in draft.tools().iter().enumerate() {
             if tool.server_tool_type.is_some() {
@@ -5600,7 +5253,6 @@ impl AnthropicPreSanitizer {
             }
         }
 
-        // 2. `items[]` (`ToolCall`, `ToolResult`, `InlineToolOp`)
         let need_item_tool_scan = draft.items().iter().any(|it| {
             matches!(
                 it.block,
@@ -5673,7 +5325,6 @@ impl AnthropicPreSanitizer {
             }
         }
 
-        // 3. `tool_choice`
         match draft.tool_choice().clone() {
             ToolChoice::Tool { name } => {
                 let wire = compute_wire(&name, None);
@@ -5716,10 +5367,6 @@ impl PlatformPreSanitizer for AnthropicPreSanitizer {
         Ok(())
     }
 }
-
-// ============================================================================
-// Internal Structural Utilities
-// ============================================================================
 
 fn map_anthropic_opaque_tool_ids_in_place(
     val: &mut Value,
@@ -5816,14 +5463,6 @@ fn classify_advisor_history_block<'a>(item: &'a FlatItem) -> Option<AdvisorHisto
     }
 }
 
-/// Computes which advisor history items must be dropped for `ctx` (`None` when nothing to drop).
-///
-/// An `advisor_tool_result` / `advisor_redacted_result` is dropped when the retry forces it
-/// (`needs_advisor_strip`), its `encrypted_content` is invalid / foreign / of unknown lineage
-/// after a switch or purify, its shape is malformed, or it has no preceding same-message
-/// `server_tool_use(name="advisor")`. Drops always remove the whole `srvtoolu_*` pair, and an
-/// advisor `server_tool_use` left without any result is dropped too (except inside a trailing
-/// assistant prefill, where `pause_turn` continuation can legitimately end on it).
 fn plan_advisor_history_strip(items: &[FlatItem], ctx: &SlotContext) -> Option<Vec<bool>> {
     if !items
         .iter()
@@ -5901,9 +5540,7 @@ fn plan_advisor_history_strip(items: &[FlatItem], ctx: &SlotContext) -> Option<V
     drop.iter().any(|&d| d).then_some(drop)
 }
 
-/// True when [`AnthropicPreSanitizer`] would drop advisor history from `draft` on `ctx`.
-/// Callers holding sanitized-prefix caches must bypass them in that case, otherwise a cached
-/// pre-strip turn would silently restore the dropped (invalid / foreign) advisor blob.
+/// Prefix caches must bypass when true so a cached pre-strip turn cannot resurrect dropped advisor blobs.
 pub fn advisor_history_needs_strip(draft: &AttemptDraft, ctx: &SlotContext) -> bool {
     plan_advisor_history_strip(draft.items(), ctx).is_some()
 }
@@ -5913,9 +5550,6 @@ pub use gateway_proto::{
     is_valid_anthropic_server_tool_use_id, normalize_anthropic_server_tool_use_id,
 };
 
-/// Validates and deterministically sanitizes Anthropic `server_tool_use.id` (and paired
-/// `*_tool_result.tool_use_id`) so invalid proxy-rewritten IDs never trigger upstream HTTP 400s.
-/// Missing or empty `server_tool_use.id` is rejected locally with [`SanitizeError::InvalidRequest`].
 fn sanitize_server_tool_use_ids(draft: &mut AttemptDraft) -> Result<(), SanitizeError> {
     let mut use_rewrites: Vec<(usize, String, String)> = Vec::new();
     let mut id_remap: HashMap<String, String> = HashMap::new();
@@ -6040,7 +5674,6 @@ fn compute_open_tool_loop_start(items: &[FlatItem]) -> usize {
     if items.is_empty() {
         return 0;
     }
-    // Walk turns from the tail to find the last `User` turn that does NOT carry any `ToolResult`.
     let mut cursor = items.len();
     while cursor > 0 {
         let seg_role = items[cursor - 1].role;
@@ -6065,7 +5698,6 @@ fn compute_open_tool_loop_start(items: &[FlatItem]) -> usize {
 }
 
 fn remap_draft_after_item_removal(draft: &mut AttemptDraft, old_to_new_last: &[Option<usize>]) {
-    // Recompute monotonic `turn_index` across surviving items.
     let mut current_turn = 0u32;
     let mut prev_role: Option<FlatRole> = None;
     for item in draft.items_mut() {
@@ -6078,7 +5710,6 @@ fn remap_draft_after_item_removal(draft: &mut AttemptDraft, old_to_new_last: &[O
         prev_role = Some(item.role);
     }
 
-    // Remap `DirectivePos::AfterItem(old_idx)` only if any directive holds `AfterItem`.
     let has_after_item = draft
         .directives()
         .iter()
@@ -6107,9 +5738,6 @@ fn remap_draft_after_item_removal(draft: &mut AttemptDraft, old_to_new_last: &[O
 }
 
 fn scrub_user_text_wrapped_reminders_and_paths(slice: &str) -> String {
-    // Also supports CC `2.1.337` `<system-reminder id="<hex>">...</system-reminder id="<hex>">`
-    // embedded inside a composite `User` text block, while leaving bare `# userEmail` outside
-    // `<system-reminder>` completely untouched!
     let mut current = slice.to_owned();
     if current.contains("<system-reminder") && current.contains("# userEmail") {
         let ranges = extract_anchored_tag_inner_ranges(&current);

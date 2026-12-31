@@ -6,24 +6,24 @@ use super::{
     ClaudeUpstreamEventDecoder, ClientOrigin, CodexKernelEnvelopeConfig, CodexOAuthBuilder,
     CompactString, CragDispatchRequest, CragPromptSpec, DEFAULT_CRAG_MESSAGES_PATH,
     DebugOutboundCapture, DispatchedAttemptMeta, Duration, FailoverConfig, FailoverRunner,
-    GatewayError, GeminiApiDirectBuilder, GeminiNativeBuilder, GeminiUpstreamEventDecoder,
-    GoogleAiPlanConfig, GoogleInteractionsBuilder, GoogleInteractionsUpstreamEventDecoder,
-    HeaderMap, Instant, OfficialCcOriginTier, OpenAiApiDirectBuilder, OpenAiApiDirectPayload,
-    OpenAiChatUpstreamEventDecoder, OpenAiDirectWireMode, OutboundSessionInput, ParsedInbound,
-    PersonaHideConfig, PlatformBuilder, PromptPolicySource, ProtoCacheTtl, ResolvedPromptPolicy,
-    ResponsesUpstreamEventDecoder, SelectedSubKey, SlotContext, StatusCode, SystemPromptMode,
-    TargetChannel, UnifiedRawStream, UnifiedRequestContext, UpstreamStreamError, Value,
-    WireProtocol, build_cc_persona_mask_audit, build_unified_outbound_epoch,
-    codex_kernel_options_from_routing, correlation_id, draft_has_video,
-    eager_tool_streaming_enabled, effective_api_direct_cache_ttl, ensure_uuid_v4_installation_id,
-    extract_session_id_from_anthropic_body, extract_session_id_from_metadata,
-    flatten_headers_lowercase, normalize_reasoning_effort, outbound_session_mode_from_routing,
-    parse_gemini_endpoint_path, proto_to_ir_cache_ttl, resolve_anthropic_logged_reasoning_effort,
-    resolve_codex_logged_reasoning_effort, resolve_effective_prompt_mask_enabled,
-    resolve_gemini_default_google_search, resolve_gemini_logged_reasoning_effort,
-    resolve_outbound_session_id, resolve_proto_cache_ttl, session_context_discriminator,
-    session_id_for_log, third_party_request_has_zero_cache_signals, uuid_from_seed,
-    vm_accepts_caller_cwd, vm_crag_body_caps, vm_supports_count_tokens_prompt_spec,
+    FlatBlock, GatewayError, GeminiApiDirectBuilder, GeminiNativeBuilder,
+    GeminiUpstreamEventDecoder, GoogleAiPlanConfig, GoogleInteractionsBuilder,
+    GoogleInteractionsUpstreamEventDecoder, HeaderMap, Instant, OfficialCcOriginTier,
+    OpenAiApiDirectBuilder, OpenAiApiDirectPayload, OpenAiChatUpstreamEventDecoder,
+    OpenAiDirectWireMode, OutboundSessionInput, ParsedInbound, PersonaHideConfig, PlatformBuilder,
+    PromptPolicySource, ProtoCacheTtl, ResolvedPromptPolicy, ResponsesUpstreamEventDecoder,
+    SelectedSubKey, SlotContext, StatusCode, SystemPromptMode, TargetChannel, UnifiedRawStream,
+    UnifiedRequestContext, UpstreamStreamError, Value, WireProtocol, build_cc_persona_mask_audit,
+    build_unified_outbound_epoch, codex_kernel_options_from_routing, correlation_id,
+    draft_has_video, eager_tool_streaming_enabled, effective_api_direct_cache_ttl,
+    ensure_uuid_v4_installation_id, extract_session_id_from_anthropic_body,
+    extract_session_id_from_metadata, flatten_headers_lowercase, normalize_reasoning_effort,
+    outbound_session_mode_from_routing, parse_gemini_endpoint_path, proto_to_ir_cache_ttl,
+    resolve_anthropic_logged_reasoning_effort, resolve_codex_logged_reasoning_effort,
+    resolve_effective_prompt_mask_enabled, resolve_gemini_default_google_search,
+    resolve_gemini_logged_reasoning_effort, resolve_outbound_session_id, resolve_proto_cache_ttl,
+    session_context_discriminator, session_id_for_log, third_party_request_has_zero_cache_signals,
+    uuid_from_seed, vm_accepts_caller_cwd, vm_crag_body_caps, vm_supports_count_tokens_prompt_spec,
     vm_supports_request_cache_ttl_none,
 };
 use gateway_platform::codex_oauth::CodexKeyScope;
@@ -36,6 +36,241 @@ pub(super) fn uses_caller_body(ep: &ApiEndpointRecord) -> bool {
         .as_ref()
         .and_then(|v| v.as_str().or_else(|| v.get("mode").and_then(Value::as_str)))
         .is_some_and(|p| p.trim().eq_ignore_ascii_case("caller"))
+}
+
+const SIWC_UNSUPPORTED_FIELDS: [&str; 22] = [
+    "background",
+    "conversation",
+    "max_output_tokens",
+    "max_tool_calls",
+    "metadata",
+    "moderation",
+    "multi_agent",
+    "prompt",
+    "prompt_cache_retention",
+    "safety_identifier",
+    "temperature",
+    "top_logprobs",
+    "top_p",
+    "truncation",
+    "user",
+    "audio",
+    "video",
+    "computer_use_preview",
+    "file_search",
+    "programmatic_tool_calling",
+    // OpenAI Chat-compatible aliases are converted before Responses serialization. Reject them
+    // here so a translation cannot silently change the caller's requested behavior.
+    "max_tokens",
+    "max_completion_tokens",
+];
+
+fn siwc_unsupported_media(draft: &AttemptDraft) -> Option<String> {
+    for item in draft.items() {
+        match &item.block {
+            FlatBlock::Media(media) => match media.kind {
+                gateway_ir::MediaKind::Audio => return Some("input.audio".to_owned()),
+                gateway_ir::MediaKind::Video => return Some("input.video".to_owned()),
+                gateway_ir::MediaKind::Image | gateway_ir::MediaKind::Document => {}
+            },
+            FlatBlock::ToolResult { attachments, .. } => {
+                for media in attachments {
+                    match media.kind {
+                        gateway_ir::MediaKind::Audio => {
+                            return Some("input.audio".to_owned());
+                        }
+                        gateway_ir::MediaKind::Video => {
+                            return Some("input.video".to_owned());
+                        }
+                        gateway_ir::MediaKind::Image | gateway_ir::MediaKind::Document => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn siwc_unsupported_tool_type(tool: &Value) -> Option<String> {
+    let tool_type = tool.get("type").and_then(Value::as_str).unwrap_or("");
+    if tool_type == "namespace" {
+        return tool
+            .get("tools")
+            .and_then(Value::as_array)
+            .and_then(|tools| tools.iter().find_map(siwc_unsupported_tool_type));
+    }
+    if matches!(tool_type, "function" | "custom" | "web_search")
+        || tool_type.starts_with("web_search_")
+    {
+        return None;
+    }
+    matches!(
+        tool_type,
+        "image_generation"
+            | "file_search"
+            | "code_interpreter"
+            | "computer_use_preview"
+            | "computer_use"
+            | "mcp"
+            | "hosted_mcp"
+            | "tool_search"
+            | "programmatic_tool_calling"
+    )
+    .then(|| format!("tools.{tool_type}"))
+}
+
+fn siwc_unsupported_capability(inbound: Option<&Value>, draft: &AttemptDraft) -> Option<String> {
+    if let Some(media) = siwc_unsupported_media(draft) {
+        return Some(media);
+    }
+    siwc_request_capability_error(inbound?, false, draft.passthrough().responses_prev_expanded)
+}
+
+fn siwc_input_contains_video(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(siwc_input_contains_video),
+        Value::Object(object) => {
+            object
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| matches!(kind, "input_video" | "video" | "video_url"))
+                || object.contains_key("video_url")
+                || object.values().any(siwc_input_contains_video)
+        }
+        _ => false,
+    }
+}
+
+fn siwc_unsupported_body_field(body: &Value) -> Option<String> {
+    let body = body.as_object()?;
+    SIWC_UNSUPPORTED_FIELDS
+        .iter()
+        .find(|field| body.contains_key(**field))
+        .map(|field| (*field).to_owned())
+        .or_else(|| {
+            body.get("tools")
+                .and_then(Value::as_array)
+                .and_then(|tools| tools.iter().find_map(siwc_unsupported_tool_type))
+        })
+        .or_else(|| {
+            body.get("input")
+                .and_then(Value::as_array)
+                .and_then(|items| {
+                    items.iter().find_map(|item| {
+                        (item.get("type").and_then(Value::as_str) == Some("additional_tools"))
+                            .then(|| {
+                                item.get("tools")
+                                    .and_then(Value::as_array)
+                                    .and_then(|tools| {
+                                        tools.iter().find_map(siwc_unsupported_tool_type)
+                                    })
+                            })
+                            .flatten()
+                    })
+                })
+        })
+        .or_else(|| {
+            body.get("input")
+                .is_some_and(siwc_input_contains_video)
+                .then(|| "input.video".to_owned())
+        })
+}
+
+pub(super) fn siwc_request_requires_ordinary_codex(
+    body: &Value,
+    input_audio: bool,
+    previous_response_expanded: bool,
+) -> bool {
+    input_audio
+        || (!previous_response_expanded && body.get("previous_response_id").is_some())
+        || siwc_unsupported_body_field(body).is_some()
+}
+
+pub(super) fn siwc_request_capability_error(
+    body: &Value,
+    input_audio: bool,
+    previous_response_expanded: bool,
+) -> Option<String> {
+    if input_audio {
+        return Some("input.audio".to_owned());
+    }
+    if !previous_response_expanded && body.get("previous_response_id").is_some() {
+        return Some("previous_response_id".to_owned());
+    }
+    siwc_unsupported_body_field(body)
+}
+
+fn normalize_siwc_tool_transport(body: &mut Value) -> Result<(), String> {
+    if !body.is_object() {
+        return Err("SIWC request must be a JSON object".to_owned());
+    }
+    if let Some(field) = siwc_unsupported_body_field(body) {
+        return Err(format!("siwc_unsupported_capability:{field}"));
+    }
+    let Some(body_object) = body.as_object_mut() else {
+        return Err("SIWC request must be a JSON object".to_owned());
+    };
+    let mut additional_tools = Vec::new();
+    if let Some(tools) = body_object.get_mut("tools").and_then(Value::as_array_mut) {
+        tools.retain(|tool| {
+            let move_to_additional = matches!(
+                tool.get("type").and_then(Value::as_str),
+                Some("function" | "custom")
+            );
+            if move_to_additional {
+                additional_tools.push(tool.clone());
+            }
+            !move_to_additional
+        });
+    }
+    if body_object
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        body_object.remove("tools");
+    }
+    if let Some(input) = body_object.get_mut("input").and_then(Value::as_array_mut) {
+        let mut had_additional_tools = false;
+        let mut stable_input =
+            Vec::with_capacity(input.len() + usize::from(!additional_tools.is_empty()));
+        let mut client_additional_tools = Vec::new();
+        for mut item in input.drain(..) {
+            if item.get("type").and_then(Value::as_str) == Some("additional_tools") {
+                had_additional_tools = true;
+                let Some(existing_tools) = item.get("tools").and_then(Value::as_array) else {
+                    return Err("SIWC additional_tools must contain a tools array".to_owned());
+                };
+                client_additional_tools.extend(existing_tools.iter().cloned());
+                continue;
+            }
+            if item.get("role").and_then(Value::as_str) == Some("system") {
+                if let Some(object) = item.as_object_mut() {
+                    object.insert("role".to_owned(), Value::String("developer".to_owned()));
+                }
+            }
+            stable_input.push(item);
+        }
+        if had_additional_tools || !additional_tools.is_empty() {
+            client_additional_tools.extend(additional_tools);
+            let insert_at = stable_input
+                .iter()
+                .position(|item| item.get("role").and_then(Value::as_str) != Some("developer"))
+                .unwrap_or(stable_input.len());
+            stable_input.insert(
+                insert_at,
+                serde_json::json!({
+                    "type": "additional_tools",
+                    "tools": client_additional_tools,
+                }),
+            );
+        }
+        *input = stable_input;
+    } else if !additional_tools.is_empty() {
+        return Err("SIWC request input must be an array".to_owned());
+    }
+    Ok(())
 }
 
 // Only relay fields actually present on this request. The admission verdict, scheduler
@@ -1137,6 +1372,129 @@ impl FailoverRunner {
                     attempt_meta,
                 ))
             }
+            TargetChannel::Siwc => {
+                if let Some(field) = siwc_unsupported_capability(inbound_val, draft) {
+                    return Err(GatewayError::Proto(
+                        gateway_proto::ProtoError::InvalidRequest(format!(
+                            "siwc_unsupported_capability:{field}"
+                        )),
+                    ));
+                }
+                let provider = self.siwc_provider().ok_or_else(|| GatewayError::Blocked {
+                    http_status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                    code: "siwc_unavailable".into(),
+                    message: "SIWC credential provider is unavailable".to_owned(),
+                })?;
+                let credential = match provider.credential(slot_ctx.slot_id.as_str()).await {
+                    Ok(credential) => credential,
+                    Err(error) => {
+                        if matches!(error, crate::siwc::SiwcCredentialError::ReauthRequired) {
+                            provider.report_error(
+                                slot_ctx.slot_id.as_str(),
+                                StatusCode::UNAUTHORIZED,
+                                Some("subscription_sharing_invalid_user"),
+                                None,
+                            );
+                        }
+                        return Err(GatewayError::Blocked {
+                            http_status: error.status().as_u16(),
+                            code: error.code().into(),
+                            message: "SIWC slot is not ready for inference".to_owned(),
+                        });
+                    }
+                };
+                let builder = CodexOAuthBuilder::new()
+                    .with_instructions_kept(
+                        gateway_platform::codex_oauth::should_keep_responses_instructions(draft),
+                    )
+                    .with_unfit_cache(Arc::clone(self.unfit_cache()));
+                let payload = builder.fill_payload(draft, slot_ctx).map_err(|error| {
+                    GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
+                        error.to_string(),
+                    ))
+                })?;
+                let mut body = serde_json::to_value(&payload).map_err(|error| {
+                    GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(format!(
+                        "SIWC request serialization failed: {error}"
+                    )))
+                })?;
+                normalize_siwc_tool_transport(&mut body).map_err(|message| {
+                    GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(message))
+                })?;
+                let Some(body_object) = body.as_object_mut() else {
+                    return Err(GatewayError::Proto(
+                        gateway_proto::ProtoError::InvalidRequest(
+                            "SIWC request must be a JSON object".to_owned(),
+                        ),
+                    ));
+                };
+                body_object.remove("previous_response_id");
+                body_object.remove("conversation_id");
+                body_object.remove("session_id");
+                body_object.insert("store".to_owned(), Value::Bool(false));
+                // SIWC's HTTP contract is SSE for every request. The gateway still honors the
+                // caller's non-streaming preference while aggregating this upstream stream.
+                body_object.insert("stream".to_owned(), Value::Bool(true));
+                let upstream_model = body_object
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                *hop_request_id = Some(ctx.request_id.to_string());
+                let outbound_session_id = draft
+                    .passthrough()
+                    .prompt_cache_key
+                    .as_deref()
+                    .or(draft.facts().session_key.as_deref())
+                    .and_then(|value| session_id_for_log(Some(value)));
+                if let Some(session_id) = outbound_session_id.as_deref() {
+                    publish_session(Some(session_id));
+                }
+                let reasoning_effort =
+                    resolve_codex_logged_reasoning_effort(body.get("reasoning"), None);
+                let attempt_meta = DispatchedAttemptMeta {
+                    upstream_model: upstream_model.clone(),
+                    outbound_session_id,
+                    actual_reasoning_effort: reasoning_effort,
+                    has_tools: !draft.tools().is_empty(),
+                    outbound_capture: capture_outbound.then(|| DebugOutboundCapture {
+                        body: Some(body.clone()),
+                        body_source: Some("gateway"),
+                        headers: None,
+                        cli_final_headers: None,
+                    }),
+                    effective_cache_ttl: None,
+                    outbound_max_tokens: None,
+                    persona_hide: None,
+                    persona_mask: None,
+                    codex_kernel_account: None,
+                    codex_interrupt_transport: None,
+                };
+                let resp = self
+                    .api_direct_client()
+                    .dispatch_siwc_http(
+                        &credential.proxy_url,
+                        &credential.access_token,
+                        upstream_model,
+                        Bytes::from(serde_json::to_vec(&body).map_err(|error| {
+                            GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(format!(
+                                "SIWC request serialization failed: {error}"
+                            )))
+                        })?),
+                        fb_timeout,
+                        idle_timeout,
+                    )
+                    .await?;
+                Ok((
+                    resp.status,
+                    resp.headers,
+                    UnifiedRawStream::ApiDirect(resp.body),
+                    AnyUpstreamDecoder::Responses(ResponsesUpstreamEventDecoder::for_codex(
+                        slot_ctx.account_id.clone(),
+                    )),
+                    attempt_meta,
+                ))
+            }
             TargetChannel::GeminiCrag => {
                 use gateway_platform::gemini_native::KERNEL_PROMPT_MASK_HEADER;
                 let default_google_search = resolve_gemini_default_google_search(routing_raw);
@@ -1775,6 +2133,196 @@ impl FailoverRunner {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod siwc_capability_tests {
+    use super::{
+        normalize_siwc_tool_transport, siwc_request_requires_ordinary_codex,
+        siwc_unsupported_body_field,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn rejects_officially_unsupported_siwc_fields_and_hosted_tools() {
+        for field in [
+            "background",
+            "conversation",
+            "max_output_tokens",
+            "max_tool_calls",
+            "metadata",
+            "moderation",
+            "multi_agent",
+            "prompt",
+            "prompt_cache_retention",
+            "safety_identifier",
+            "temperature",
+            "top_logprobs",
+            "top_p",
+            "truncation",
+            "user",
+            "max_tokens",
+            "max_completion_tokens",
+        ] {
+            assert_eq!(
+                siwc_unsupported_body_field(&json!({ field: true })),
+                Some(field.to_owned()),
+                "field {field}"
+            );
+        }
+        assert_eq!(
+            siwc_unsupported_body_field(&json!({
+                "tools": [{ "type": "file_search" }]
+            })),
+            Some("tools.file_search".to_owned())
+        );
+        assert_eq!(
+            siwc_unsupported_body_field(&json!({
+                "tools": [{ "type": "function", "name": "ok" }]
+            })),
+            None
+        );
+        assert_eq!(
+            siwc_unsupported_body_field(&json!({
+                "tools": [{ "type": "custom", "name": "shell" }]
+            })),
+            None
+        );
+        assert_eq!(
+            siwc_unsupported_body_field(&json!({
+                "tools": [{ "type": "namespace", "name": "local", "tools": [] }]
+            })),
+            None
+        );
+        assert_eq!(
+            siwc_unsupported_body_field(&json!({
+                "tools": [{ "type": "web_search" }]
+            })),
+            None
+        );
+        assert_eq!(
+            siwc_unsupported_body_field(&json!({
+                "input": [{
+                    "type": "additional_tools",
+                    "tools": [{ "type": "function", "name": "ok" }]
+                }]
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn requires_ordinary_codex_for_video_input_and_unexpanded_previous_response() {
+        let video = json!({
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_video", "video_url": "https://example.test/v.mp4"}]
+            }]
+        });
+        assert!(siwc_request_requires_ordinary_codex(&video, false, false));
+        assert!(siwc_request_requires_ordinary_codex(
+            &json!({"previous_response_id":"resp_123"}),
+            false,
+            false,
+        ));
+        assert!(!siwc_request_requires_ordinary_codex(
+            &json!({"previous_response_id":"resp_123"}),
+            false,
+            true,
+        ));
+    }
+
+    #[test]
+    fn moves_top_level_function_and_custom_tools_into_additional_tools() {
+        let mut body = json!({
+            "input": [
+                { "type": "message", "role": "developer", "content": "stable context" },
+                { "type": "additional_tools", "tools": [{ "type": "function", "name": "existing" }] },
+                { "type": "message", "role": "user", "content": "turn one" },
+                { "type": "message", "role": "user", "content": "turn two" }
+            ],
+            "tools": [
+                { "type": "function", "name": "lookup", "parameters": { "type": "object" } },
+                { "type": "custom", "name": "shell" },
+                { "type": "web_search" }
+            ],
+            "tool_choice": { "type": "function", "name": "lookup" }
+        });
+
+        normalize_siwc_tool_transport(&mut body).unwrap();
+
+        assert_eq!(body["tools"], json!([{ "type": "web_search" }]));
+        assert_eq!(body["input"].as_array().unwrap().len(), 4);
+        assert_eq!(body["input"][1]["type"], "additional_tools");
+        assert_eq!(body["input"][1]["tools"][0]["name"], "existing");
+        assert_eq!(body["input"][1]["tools"][1]["name"], "lookup");
+        assert_eq!(body["input"][1]["tools"][2]["name"], "shell");
+        assert_eq!(body["tool_choice"]["name"], "lookup");
+    }
+
+    #[test]
+    fn converts_siwc_system_input_messages_to_developer_messages() {
+        let mut body = json!({
+            "input": [
+                { "type": "message", "role": "system", "content": "system context" },
+                { "type": "message", "role": "user", "content": "question" }
+            ]
+        });
+
+        normalize_siwc_tool_transport(&mut body).unwrap();
+
+        assert_eq!(body["input"][0]["role"], "developer");
+    }
+
+    #[test]
+    fn moves_client_additional_tools_to_the_stable_developer_prefix() {
+        let mut body = json!({
+            "input": [
+                { "type": "message", "role": "developer", "content": "stable context" },
+                { "type": "message", "role": "user", "content": "old turn" },
+                { "type": "additional_tools", "tools": [{ "type": "custom", "name": "client_shell" }] },
+                { "type": "message", "role": "user", "content": "new turn" }
+            ],
+            "tools": [{ "type": "function", "name": "lookup", "parameters": { "type": "object" } }],
+            "tool_choice": { "type": "function", "name": "lookup" }
+        });
+
+        normalize_siwc_tool_transport(&mut body).unwrap();
+
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[1]["type"], "additional_tools");
+        assert_eq!(input[1]["tools"][0]["name"], "client_shell");
+        assert_eq!(input[1]["tools"][1]["name"], "lookup");
+        assert_eq!(input[2]["role"], "user");
+        assert_eq!(input[3]["role"], "user");
+        assert_eq!(
+            body["tool_choice"],
+            json!({ "type": "function", "name": "lookup" })
+        );
+    }
+
+    #[test]
+    fn rejects_only_the_documented_hosted_and_media_tool_types() {
+        for tool_type in [
+            "image_generation",
+            "file_search",
+            "code_interpreter",
+            "computer_use_preview",
+            "mcp",
+            "tool_search",
+            "programmatic_tool_calling",
+        ] {
+            assert_eq!(
+                siwc_unsupported_body_field(&json!({
+                    "tools": [{ "type": tool_type }]
+                })),
+                Some(format!("tools.{tool_type}")),
+                "tool type {tool_type}"
+            );
         }
     }
 }

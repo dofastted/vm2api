@@ -1,15 +1,4 @@
-//! Optional TOTP two-factor sign-in, a port of `src/lib/core/panel-2fa.mjs` (lines 23-456:
-//! `twoFactorKey`, `isTwoFactorEnabled`, `twoFactorStatus`, `normalizeRecoveryCode`,
-//! `beginTwoFactorSetup`, `confirmTwoFactorSetup`, `disableTwoFactor`, `regenerateRecoveryCodes`,
-//! the attempt throttle, `verifyTwoFactorCode`, `issueTwoFactorChallenge`, `consumeTwoFactorChallenge`).
-//!
-//! State lives in `settings` under `panel_2fa:<lower(trim(username))>`; secret and recovery-code
-//! hashes are `enc:v1` strings ([`crate::password::encrypt_string`]). The sign-in challenge is
-//! `base64url(JSON{u,exp,n,c}).base64url(HMAC-SHA256(settings.panel_2fa_challenge_secret, payload))`,
-//! so Node- and Rust-issued challenges are interchangeable.
-//!
-//! Node runs these read-modify-write sequences inside one event-loop turn; here every operation on
-//! one account is serialized by a per-account async lock so replay protection keeps holding.
+//! Per-account async lock serializes read-modify-write so TOTP replay protection holds.
 
 use crate::jscompat_local::{
     iso_from_ms, js_string, js_trim, node_base64_decode, random_below, random_bytes,
@@ -36,7 +25,6 @@ const MAX_ATTEMPTS: u32 = 5;
 const ATTEMPT_WINDOW_MS: i64 = 15 * 60 * 1000;
 const RECOVERY_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
-/// `TwoFactorError` (and the `totp_failed` fallback the panel route uses for any other error).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TwoFactorError {
     pub message: String,
@@ -53,7 +41,6 @@ impl TwoFactorError {
         }
     }
 
-    /// Any non-`TwoFactorError` (TOTP option errors, storage failures) as `twoFactorFailure` renders it.
     pub fn foreign(message: impl Into<String>) -> Self {
         Self::new(message, "totp_failed", 400)
     }
@@ -79,12 +66,10 @@ impl std::fmt::Display for TwoFactorError {
 
 impl std::error::Error for TwoFactorError {}
 
-/// `twoFactorKey(username)`.
 pub fn two_factor_key(username: &str) -> String {
     format!("{KEY_PREFIX}{}", js_trim(username).to_lowercase())
 }
 
-/// `normalizeRecoveryCode(code)`.
 pub fn normalize_recovery_code(code: &str) -> String {
     code.to_uppercase()
         .chars()
@@ -96,7 +81,6 @@ fn sha256_hex(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
 
-/// `twoFactorStatus(username)`.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct TwoFactorStatus {
     pub enabled: bool,
@@ -108,7 +92,6 @@ pub struct TwoFactorStatus {
     pub period: Value,
 }
 
-/// `beginTwoFactorSetup` result.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct TwoFactorSetup {
     pub secret: String,
@@ -118,7 +101,6 @@ pub struct TwoFactorSetup {
     pub algorithm: &'static str,
 }
 
-/// `verifyTwoFactorCode` result.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct VerifiedCode {
     pub ok: bool,
@@ -127,14 +109,12 @@ pub struct VerifiedCode {
     pub recovery_remaining: Option<usize>,
 }
 
-/// `issueTwoFactorChallenge` result.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Challenge {
     pub challenge: String,
     pub expires_in: i64,
 }
 
-/// `consumeTwoFactorChallenge` result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpenedChallenge {
     pub username: String,
@@ -147,7 +127,6 @@ struct Attempt {
     first: i64,
 }
 
-/// The 2FA service. Clock values are passed in (ms since epoch).
 pub struct TwoFactorService {
     settings: Arc<dyn SettingsStore>,
     db_secret: String,
@@ -233,7 +212,6 @@ fn invalid_challenge() -> TwoFactorError {
 }
 
 impl TwoFactorService {
-    /// `db_secret`: `VM2API_DB_SECRET || KIN_DB_SECRET`, or `"undefined"` like Node.
     pub fn new(settings: Arc<dyn SettingsStore>, db_secret: impl Into<String>) -> Self {
         Self {
             settings,
@@ -262,7 +240,7 @@ impl TwoFactorService {
         }
         match self.settings.get(&two_factor_key(name)).await? {
             Some(Value::Object(map)) => Ok(Some(map)),
-            // `typeof rec === 'object'` also admits arrays; they carry no fields, like an empty record.
+            // Treat JSON arrays as empty objects for legacy record compatibility.
             Some(Value::Array(_)) => Ok(Some(Map::new())),
             _ => Ok(None),
         }
@@ -325,19 +303,16 @@ impl TwoFactorService {
         decrypt_string(&js_string(h), &self.db_secret).unwrap_or_default()
     }
 
-    /// `isTwoFactorEnabled(username)`.
     pub async fn is_enabled(&self, username: &str) -> Result<bool, TwoFactorError> {
         let rec = self.load_record(username).await?;
         Ok(rec.is_some_and(|r| truthy(r.get("enabled")) && truthy(r.get("secret"))))
     }
 
-    /// `twoFactorStatus(username)`.
     pub async fn status(&self, username: &str) -> Result<TwoFactorStatus, TwoFactorError> {
         let rec = self.load_record(username).await?;
         Ok(status_of(rec.as_ref()))
     }
 
-    /// `beginTwoFactorSetup(username, { issuer, account })`.
     pub async fn begin_setup(
         &self,
         username: &str,
@@ -386,7 +361,6 @@ impl TwoFactorService {
         })
     }
 
-    /// `confirmTwoFactorSetup(username, code)` -> recovery codes.
     pub async fn confirm_setup(
         &self,
         username: &str,
@@ -430,7 +404,6 @@ impl TwoFactorService {
         Ok(plain)
     }
 
-    /// `disableTwoFactor(username)`.
     pub async fn disable(&self, username: &str) -> Result<bool, TwoFactorError> {
         let name = js_trim(username);
         let lock = self.account_lock(name);
@@ -443,7 +416,6 @@ impl TwoFactorService {
         Ok(true)
     }
 
-    /// `regenerateRecoveryCodes(username)`.
     pub async fn regenerate_recovery_codes(
         &self,
         username: &str,
@@ -467,7 +439,6 @@ impl TwoFactorService {
         Ok(plain)
     }
 
-    /// `clearAttempts(username)`.
     pub fn clear_attempts(&self, username: &str) {
         self.attempts
             .lock()
@@ -512,7 +483,6 @@ impl TwoFactorService {
         Ok(())
     }
 
-    /// `verifyTwoFactorCode(username, code)`; `code` is `String(code || '')` from the caller.
     pub async fn verify_code(
         &self,
         username: &str,
@@ -622,7 +592,6 @@ impl TwoFactorService {
         Ok(secret)
     }
 
-    /// `issueTwoFactorChallenge(username, { ttlMs, claims })`.
     pub async fn issue_challenge(
         &self,
         username: &str,
@@ -645,7 +614,6 @@ impl TwoFactorService {
         })
     }
 
-    /// `consumeTwoFactorChallenge(challenge)`.
     pub async fn consume_challenge(
         &self,
         challenge: &str,

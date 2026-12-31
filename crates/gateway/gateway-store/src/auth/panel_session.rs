@@ -13,15 +13,12 @@ pub const MASTER_API_KEY_ID: &str = "__master__";
 pub const PANEL_SESSION_KEY_PREFIX: &str = "__panel:";
 pub const PANEL_TOKEN_PREFIX: &str = "kin-panel-";
 
-/// Returns `true` for synthetic non-DB authentication records (Master Key or Panel sessions)
-/// that must never write billing deltas into the `api_keys` table.
 pub fn is_synthetic_auth_key_id(key_id: &str) -> bool {
     key_id == MASTER_API_KEY_ID || key_id.starts_with(PANEL_SESSION_KEY_PREFIX)
 }
 
 const PANEL_SESSION_REDIS_KEY_PREFIX: &str = "session:panel:";
 
-/// Resolve the Master API Key matching `src/lib/core/config.mjs` (`VM2API_API_KEY` / `KIN_API_KEY`).
 pub fn resolve_master_api_key(explicit: Option<&str>) -> Option<String> {
     if let Some(s) = explicit {
         let trimmed = s.trim();
@@ -100,9 +97,7 @@ enum PanelSessionLookup {
     Miss,
 }
 
-/// Fail-closed validation matching `src/lib/core/security.mjs` (`resolveActivePanelSessionSubject`).
-/// Rejects deleted/disabled DB users and username delete+recreate `user_id` mismatches.
-/// Permits `user_row == None` only for a live configured env-admin session with no bound user id.
+/// Fail-closed: rejects deleted/disabled users and user_id mismatches; allows None only for unbound env-admin.
 pub(super) fn resolve_active_panel_session_subject(
     entry: &PanelSessionEntry,
     user_row: Option<&PanelUserRow>,
@@ -200,7 +195,6 @@ pub(super) struct PanelSessionsCache {
     entries: HashMap<String, PanelSessionEntry>,
 }
 
-/// Resolve the HMAC-SHA256 API key hash secret matching `src/lib/admin/api-keys.mjs`.
 pub fn resolve_api_key_hash_secret(explicit: Option<&str>) -> String {
     if let Some(s) = explicit.filter(|s| !s.is_empty()) {
         return s.to_string();
@@ -295,7 +289,6 @@ impl GatewayAuthStore {
         token_hash: &str,
         now_ms: u64,
     ) -> PanelSessionLookup {
-        // Strictly routed to `redis-state` (aliases primary only in single-Redis mode).
         let Some(mut conn) = self.cache.state_redis_connection() else {
             return PanelSessionLookup::Miss;
         };
@@ -453,7 +446,6 @@ impl GatewayAuthStore {
         if user_trimmed.is_empty() {
             return None;
         }
-        // Fail-closed active user verification (F01 parity with `server.mjs` `requireAuthAsync`).
         let user_row = match self.load_panel_user_from_pg(user_trimmed).await {
             Ok(row) => row,
             Err(err) => {

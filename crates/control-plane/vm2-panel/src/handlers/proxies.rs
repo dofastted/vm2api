@@ -1,16 +1,5 @@
-//! Proxy pool routes (`/api/panel/proxies*`, `POST /api/panel/vms/:id/allocate-proxy`,
-//! `GET /api/panel/outbound-profile`), `panel-routes.mjs:11139-11142,11595-12137`.
-//!
-//! **Exit rule.** Every change of a slot's `vm.proxy` goes through the vm2-slot exit controller
-//! ([`vm2_slot::exit_control::ExitController`]): `bind`, `unbind`, `allocate-proxy`, a connection
-//! edit (`PUT /proxies/:id`) and `import` with `bind_vm_id` are its explicit doors and each writes
-//! an [`ExitAudit`]. Nothing here writes `vm.proxy` itself. Deleting a proxy keeps `vm.proxy` and
-//! marks the slot `proxy_required` (D14); unbinding marks `exit_released` (D15); a probe-dead proxy
-//! keeps its binding (D13). These are the approved differences from Node
-//! (vm2-slot `DIFFERENCES.md` D1/D13–D16, vm2-panel `DIFFERENCES.md` P7-*).
-//!
-//! Host-side follow-ups (`ensureProxyEgress` / `stopProxyEgress` / reload) are handed to the
-//! [`EgressRunner`] port; probes / geo / anthropic checks to the [`ProxyNet`] port.
+//! Every change to a slot's vm.proxy must go through ExitController (audited); never write vm.proxy directly.
+//! Deleting a proxy keeps vm.proxy and marks proxy_required; unbinding marks exit_released; dead probes keep bindings.
 
 use super::RequestMeta;
 use super::p7util::{decoded_segment, deps_or_500, raw_segment};
@@ -98,10 +87,6 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     ]
 }
 
-// ----------------------------------------------------------------------------- ports
-
-/// Slot records the exit controller reads and writes (`vms/<id>.json`; vm2d passes the slot
-/// package's file store, tests an in-memory map).
 pub struct SharedSlots {
     inner: Box<dyn SlotRecords + Send + Sync>,
     now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
@@ -123,8 +108,6 @@ impl SlotRecords for SharedSlots {
     fn ids(&self) -> Vec<String> {
         self.inner.ids()
     }
-    /// Every record write gets `updated_at` like Node's `patchVmRecord` (`bindVmProxy` stamps it
-    /// even when the binding is unchanged).
     fn put(&mut self, id: &str, mut vm: JsObject) {
         vm.set(
             "updated_at",
@@ -137,44 +120,26 @@ impl SlotRecords for SharedSlots {
     }
 }
 
-/// Persistence of the pool (`proxies` rows + `settings.proxy_pool_config`).
 #[async_trait]
 pub trait ProxyPersistence: Send + Sync {
-    /// Write rows that changed since the last save and delete rows that are gone (Node
-    /// `_flushPgDiff`), then the config when it changed.
     async fn save(&self, rows: &[JsObject], config: &JsObject) -> Result<(), String>;
 }
 
-/// The host side of an exit (vm2-slot `egress::ops`: kin-egress networks / helpers, slot reloads).
 #[async_trait]
 pub trait EgressRunner: Send + Sync {
-    /// `false` = test mode (Node `KIN_CRS_MOCK=1`): no slot reloads and no helper restarts for
-    /// edits / DNS changes. Production is always live.
     fn live(&self) -> bool;
-    /// `ensureProxyEgress(proxy)`; `Err(error)` on failure.
     async fn ensure(&self, proxy_id: &str) -> Result<(), String>;
-    /// Rebuild the helpers that run an older program, one at a time (vm2-hostports
-    /// `egress::replace`); its report.
     async fn refresh_helpers(&self) -> Value {
         json!({ "ok": true, "items": [] })
     }
-    /// `stopProxyEgress(proxyId)`.
     async fn stop(&self, proxy_id: &str);
-    /// For a running slot: `setScheduleHold(maintenance, { tag: hold_tag })` → `reloadSlotReady` →
-    /// on success `restoreSchedulableIfReady(vmId, { by: 'proxy_rebind' })`; `{ ok, error }`.
     async fn reload_slot(&self, vm_id: &str, hold_tag: &str) -> Value;
-    /// `slotEgressFollowsProxy(vmId, proxyId)` (puts a maintenance hold when the container stayed
-    /// on its old network).
     async fn follows(&self, vm_id: &str, proxy_id: &str) -> Value;
-    /// `slotsStillOnEgress(proxyId)`: slot ids whose container is still attached to the exit network.
     async fn slots_still_on(&self, network: &str) -> Vec<String>;
-    /// Shared-egress reload after a DNS change; `None` when skipped.
     async fn reload_shared(&self, dns_primary: &Value) -> Option<Value>;
-    /// `syncIpv6ProxyEgress` after `ipv6_enabled` changed.
     async fn sync_ipv6(&self) -> Vec<Value>;
 }
 
-/// Runs `Ensure` / `Stop` (Node calls these with `egressEnabled()`, which is always true).
 async fn run_exit_actions(egress: &dyn EgressRunner, actions: &[EgressAction]) {
     for a in actions {
         match a {
@@ -187,11 +152,8 @@ async fn run_exit_actions(egress: &dyn EgressRunner, actions: &[EgressAction]) {
     }
 }
 
-/// The maintenance-hold tag of a rebind / allocate / import-bind reload (Node
-/// panel-routes.mjs:11694, :12027, :12132; a proxy edit uses `proxy_edit_worker_reload`, :11839).
 const HOLD_TAG_REBIND: &str = "proxy_rebind_worker_reload";
 
-/// `vm?.status === 'running' && KIN_CRS_MOCK !== '1'` → reload; `None` otherwise.
 async fn reload_if_running(
     svc: &ProxyService,
     status: Option<String>,
@@ -227,8 +189,6 @@ fn edit_workers(
         .collect()
 }
 
-/// Network checks through a proxy (probe, geo, api.anthropic.com). The production implementation
-/// lives with the probe loop; the answers are Node's result objects.
 #[async_trait]
 pub trait ProxyNet: Send + Sync {
     async fn probe(&self, svc: &ProxyService, id: &str) -> Value;
@@ -238,32 +198,24 @@ pub trait ProxyNet: Send + Sync {
     async fn geo_all(&self, svc: &ProxyService, only_enabled: bool, force: bool) -> Value;
 }
 
-/// Cluster nodes for the proxy views (`clusterManager.list()`: `{ id, label, ... }`).
 pub trait NodeList: Send + Sync {
     fn nodes(&self) -> Vec<Value>;
 }
 
-/// The proxy pool + exit controller, one writer at a time (Node's single proxy-pool owner).
 pub struct ProxyService {
     pub ctl: Mutex<ExitController<SharedSlots>>,
     pub persistence: Arc<dyn ProxyPersistence>,
     pub egress: Arc<dyn EgressRunner>,
     pub net: Arc<dyn ProxyNet>,
     pub nodes: Arc<dyn NodeList>,
-    /// In-memory api.anthropic.com results (`_anthropicResults`), never persisted.
     pub anthropic: parking_lot::Mutex<HashMap<String, Value>>,
-    /// Exit audit sink (lifecycle events); every explicit command lands here.
     pub audit: Arc<dyn Fn(&ExitAudit) + Send + Sync>,
-    /// The newest rows + config a reader copied ([`ProxyService::pool_copy`]).
     last_copy: parking_lot::Mutex<Arc<PoolRowsCopy>>,
-    /// Revision of the last copy taken; only advanced under `ctl`.
     copy_revision: std::sync::atomic::AtomicU64,
     list_copy_gate: Mutex<()>,
     writing: tokio::sync::watch::Sender<Option<Arc<PoolRowsCopy>>>,
 }
 
-/// Lists overlapping a slow save may read the state immediately before the write.
-/// The snapshot belongs to this guard only, including on cancellation or error.
 pub struct PoolWrite<'a> {
     ctl: tokio::sync::MutexGuard<'a, ExitController<SharedSlots>>,
     service: &'a ProxyService,
@@ -297,16 +249,12 @@ impl Drop for PoolWrite<'_> {
     }
 }
 
-/// A point-in-time copy of the pool rows + config, taken under one short `ctl` lock. Read-only
-/// views (the `/vms` pool phase, slot diagnose, the Gemini inventory) build from it off the lock.
 pub struct PoolRowsCopy {
     pub rows: Vec<JsObject>,
     pub config: JsObject,
-    /// Taken under `ctl`, so a higher revision is always the later pool state.
     revision: u64,
 }
 
-/// How long a read-only view waits for `ctl` before it answers from the last copy.
 pub const POOL_READ_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl ProxyService {
@@ -338,15 +286,12 @@ impl ProxyService {
         }
     }
 
-    /// Non-blocking snapshot of the latest published pool rows + config for synchronous hooks.
     pub fn cached_copy(&self) -> Arc<PoolRowsCopy> {
         self.last_copy.lock().clone()
     }
 
-    /// The pool rows + config for a read-only view. `ctl` is a FIFO lock that the prober and the
-    /// exit writes hold across their PostgreSQL save, so a reader waits at most `wait` and then
-    /// answers from the last copy instead of queueing behind the save (2.0.233 cutover: the
-    /// `/vms` pool phase took 1.1-17.8 s and a slot diagnose 5.5-6 s waiting here).
+    /// Read-only snapshot; `ctl` is held across PG saves, so readers wait at most `wait`
+    /// before falling back to the last published copy.
     pub async fn pool_copy(&self, wait: std::time::Duration) -> Arc<PoolRowsCopy> {
         let Ok(ctl) = tokio::time::timeout(wait, self.ctl.lock()).await else {
             return self.last_copy.lock().clone();
@@ -409,7 +354,6 @@ impl ProxyService {
         copy
     }
 
-    /// A copy of the pool under the caller's `ctl` guard, stamped with the next revision.
     pub fn copy_locked(&self, ctl: &ExitController<SharedSlots>) -> Arc<PoolRowsCopy> {
         use std::sync::atomic::Ordering;
         Arc::new(PoolRowsCopy {
@@ -419,8 +363,7 @@ impl ProxyService {
         })
     }
 
-    /// Make `copy` the fallback answer unless a later copy is already published: a reader
-    /// preempted between its copy and this call must not bring back an older pool.
+    /// Publish `copy` only if newer than current, so a preempted reader cannot restore stale state.
     pub fn publish_copy(&self, copy: Arc<PoolRowsCopy>) -> bool {
         let mut last = self.last_copy.lock();
         if copy.revision <= last.revision {
@@ -436,12 +379,7 @@ impl ProxyService {
             .await
     }
 
-    /// vm2d activation (server.mjs:941-951 + `syncNodeLocalEgress` :1870-1881): an empty pool gets
-    /// `px-local` (first install: a slot needs an exit to boot), then one local row per cluster
-    /// node. Node also runs `adoptNodeLocalBindings()` here, which moves slots off another
-    /// machine's local row and rewrites their `vm.proxy`; that is an automatic exit change and is
-    /// **not** done (user rule: never auto-rebind; vm2-panel DIFFERENCES P7-4). Returns whether
-    /// `px-local` was created (the caller then ensures its egress).
+    /// Never auto-rebind existing slots off another node's local row during bootstrap.
     pub async fn bootstrap(&self) -> Result<bool, String> {
         let nodes = self.nodes.nodes();
         let mut ctl = self.write_pool().await;
@@ -465,8 +403,6 @@ impl ProxyService {
     }
 }
 
-// ----------------------------------------------------------------------------- helpers
-
 fn not_found(code: &str) -> Response {
     json(
         StatusCode::NOT_FOUND,
@@ -485,7 +421,6 @@ fn service(deps: &P7Deps) -> Option<Arc<ProxyService>> {
     deps.proxies.clone()
 }
 
-/// The identity as `panelIdentity(req)` sees it.
 fn role_of(auth: &AuthContext) -> String {
     auth.identity().role.as_str().to_owned()
 }
@@ -530,7 +465,6 @@ fn public_row(
     )
 }
 
-/// `_anthropicResultOf(p)`: only while the row's endpoint is the one that was checked.
 fn anthropic_of(svc: &ProxyService, row: &JsObject) -> Option<Value> {
     let id = row.get("id").map(JsValue::to_js_string).unwrap_or_default();
     let hit = svc.anthropic.lock().get(&id).cloned()?;
@@ -548,14 +482,12 @@ fn endpoint_key(row: &JsObject) -> String {
         .unwrap_or_default()
 }
 
-/// `readBody(req, max)` → the handler's Node error on failure.
 async fn body_or_error(body: Body, max: usize) -> Result<Value, Box<Response>> {
     read_json_body(body, max)
         .await
         .map_err(|e| Box::new(e.into_response()))
 }
 
-/// `readBody(req, max).catch(() => ({}))`.
 async fn body_or_empty(body: Body, max: usize) -> Value {
     read_json_body(body, max)
         .await
@@ -566,9 +498,6 @@ fn row_by_id<'a>(ctl: &'a ExitController<SharedSlots>, id: &str) -> Option<&'a J
     ctl.pool.pool.row(id)
 }
 
-/// `syncVmTimezoneFromProxy(..)` answer when following is off (`follow_proxy_timezone === false`).
-/// With following on, the zone is applied by the slot package (`SlotTimezone` in vm2-slot's
-/// identity sync, S2) — the panel reports what the pool knows.
 fn timezone_sync(ctl: &ExitController<SharedSlots>, vm_id: &str, proxy_id: Option<&str>) -> Value {
     let skip = |reason: &str| json!({ "ok": false, "applied": false, "timezone": Value::Null, "reason": reason });
     if vm_id.is_empty() {
@@ -601,8 +530,6 @@ fn timezone_sync(ctl: &ExitController<SharedSlots>, vm_id: &str, proxy_id: Optio
     if vm.get("timezone").and_then(JsValue::as_str) == Some(zone.as_str()) {
         return json!({ "ok": true, "applied": false, "timezone": zone, "reason": "already_current" });
     }
-    // Writing the zone is the slot package's (identity files + running worker); the panel answer
-    // reports the decision.
     json!({ "ok": true, "applied": true, "timezone": zone, "reason": Value::Null })
 }
 
@@ -619,9 +546,6 @@ fn pool_error_response(e: &ControlError) -> Response {
     }
 }
 
-// ----------------------------------------------------------------------------- routes
-
-/// `GET /api/panel/outbound-profile` (`admin/outbound-profile.mjs`).
 async fn outbound_profile(State(state): State<PanelState>) -> Response {
     let Some(deps) = deps_or_500(&state) else {
         return crate::p7::missing();
@@ -632,7 +556,6 @@ async fn outbound_profile(State(state): State<PanelState>) -> Response {
     )
 }
 
-/// `GET /api/panel/client-releases` — cached official Claude CLI & Desktop latest releases + gate config.
 async fn client_releases(State(state): State<PanelState>) -> Response {
     let Some(deps) = deps_or_500(&state) else {
         return crate::p7::missing();
@@ -640,7 +563,6 @@ async fn client_releases(State(state): State<PanelState>) -> Response {
     json(StatusCode::OK, &ok(deps.routing.client_releases().await))
 }
 
-/// `POST /api/panel/client-releases/refresh` — trigger an immediate upstream release check.
 async fn refresh_client_releases(State(state): State<PanelState>) -> Response {
     let Some(deps) = deps_or_500(&state) else {
         return crate::p7::missing();
@@ -651,7 +573,6 @@ async fn refresh_client_releases(State(state): State<PanelState>) -> Response {
     )
 }
 
-/// `GET /api/panel/proxies`.
 async fn list(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -686,9 +607,6 @@ async fn list(
     json(StatusCode::OK, &ok(Value::Object(snap)))
 }
 
-/// Search terms of a query, by the same rules as `normalizeProxySearchTerms` (web). A recognized
-/// proxy URI, import line or IP (also as `user:pass@IP`) is reduced to its address, and only then
-/// are credentials dropped; anything else stays one keyword, whatever it contains.
 fn normalize_proxy_query_terms(raw: &str) -> Vec<String> {
     let q = js_trim(raw).to_ascii_lowercase();
     if q.is_empty() {
@@ -713,13 +631,10 @@ fn normalize_proxy_query_terms(raw: &str) -> Vec<String> {
     }
     let candidate = uri_host.unwrap_or(text);
 
-    // `user:pass@IP` without a port: an IP is never the domain of an e-mail address.
     let host = candidate.rsplit_once('@').map_or(candidate, |(_, h)| h);
     if ip_family(host) == 4 {
         return vec![host.to_string()];
     }
-    // Without a port, IPv6 searches by address, as typed or as stored; with one, the endpoint has
-    // to match. After `@` it needs brackets, or its port would be ambiguous.
     let bare = host
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
@@ -733,7 +648,6 @@ fn normalize_proxy_query_terms(raw: &str) -> Vec<String> {
     vec![term.unwrap_or(q)]
 }
 
-/// `host:port` of a line the importer accepts ([`parse_socks5_line`]).
 fn import_line_endpoint(line: &str) -> Option<String> {
     // A partly typed IPv6 (`2001:db8:cafe:1234`) also reads as `user:pass:host:port`.
     if line
@@ -828,7 +742,6 @@ fn proxy_matches_query_filter(row: &Value, terms: &[String]) -> bool {
     value_matches_any_term(&hay, terms)
 }
 
-/// Config keys only an administrator sees.
 fn hide_admin_config(cfg: &mut Map<String, Value>) {
     cfg.remove("dns_primary");
     cfg.remove("degraded_pool_ids");
@@ -1056,9 +969,7 @@ fn proxy_search_keeps_the_port_and_discards_import_credentials() {
 #[cfg(test)]
 #[test]
 fn proxy_query_terms_follow_the_importer() {
-    // Same cases as the `reads %s as %j` table in `proxy-sort.test.ts` (web).
     let cases: &[(&str, &[&str])] = &[
-        // An IPv6 address without a port searches by host, also in the stored spelling.
         ("[2001:db8::1]", &["2001:db8::1"]),
         ("socks5://alice:secret@[2001:db8::1]", &["2001:db8::1"]),
         ("2001:0db8::1", &["2001:0db8::1", "2001:db8::1"]),
@@ -1067,14 +978,12 @@ fn proxy_query_terms_follow_the_importer() {
             "socks5://alice:secret@[2001:0db8::1]",
             &["2001:0db8::1", "2001:db8::1"],
         ),
-        // `user:pass@IP` without a port: an IP is never the domain of an e-mail address.
         ("alice:secret@198.51.100.11", &["198.51.100.11"]),
         (
             "alice:secret@[2001:0db8::1]",
             &["2001:0db8::1", "2001:db8::1"],
         ),
         ("\"198.51.100.11\"", &["198.51.100.11"]),
-        // With a port only the endpoint matches.
         ("[2001:db8::1]:10808", &["[2001:db8::1]:10808"]),
         ("[2001:0db8::1]:10808", &["[2001:db8::1]:10808"]),
         (
@@ -1085,7 +994,6 @@ fn proxy_query_terms_follow_the_importer() {
             "socks5://alice:secret@[2001:0db8::1]:10808",
             &["[2001:db8::1]:10808"],
         ),
-        // Import lines.
         ("[2001:db8::1]:10808:alice:secret", &["[2001:db8::1]:10808"]),
         (
             "[2001:0DB8:0::1]:10808:alice:secret",
@@ -1111,10 +1019,8 @@ fn proxy_query_terms_follow_the_importer() {
             "\"[2001:0db8::1]:10808:alice:secret\"",
             &["[2001:db8::1]:10808"],
         ),
-        // `host:port:user:pass` wins when both ends fit, as in the importer.
         ("198.51.100.11:1080:relay:9999", &["198.51.100.11:1080"]),
         ("alice:1234:198.51.100.11:1080", &["alice:1234"]),
-        // Not importable: stays a keyword.
         (
             "[2001:db8::1]:0:alice:secret",
             &["[2001:db8::1]:0:alice:secret"],
@@ -1146,7 +1052,6 @@ fn proxy_query_terms_follow_the_importer() {
         ("[jp] tokyo", &["[jp] tokyo"]),
         ("ops@tokyo", &["ops@tokyo"]),
         ("tom@example.com", &["tom@example.com"]),
-        // No address left: the input itself, never an empty term that matches every row.
         ("alice:secret@", &["alice:secret@"]),
         ("socks5://", &["socks5://"]),
         ("socks5://alice:secret@", &["socks5://alice:secret@"]),
@@ -1182,7 +1087,6 @@ fn proxy_list_search_finds_the_pasted_proxy() {
             .map(|row| row["id"].as_str().unwrap().to_string())
             .collect::<Vec<_>>()
     };
-    // Same cases as the `search %s finds %s` table in `proxy-sort.test.ts` (web).
     let cases: &[(&str, Option<&str>)] = &[
         ("2001:0db8::1", Some("px-2")),
         ("[2001:db8::1]", Some("px-2")),
@@ -1212,7 +1116,6 @@ fn proxy_list_search_finds_the_pasted_proxy() {
     for (query, id) in cases {
         let found: Vec<&str> = id.iter().copied().collect();
         assert_eq!(ids("q", query), found, "q={query}");
-        // `ip` does not search names.
         if !query.ends_with("@example.com") {
             assert_eq!(ids("ip", query), found, "ip={query}");
         }
@@ -1279,7 +1182,6 @@ fn p1_proxy_list_filters_by_ip_and_q_before_pagination() {
     assert_eq!(by_q_paged["proxies"][0]["id"], "px-2");
 }
 
-/// `POST /api/panel/proxies/local`: `ensureLocal()` + `syncLocalNodes(nodes)`.
 async fn ensure_local(State(state): State<PanelState>) -> Response {
     let c = match ctx(&state) {
         Ok(c) => c,
@@ -1311,8 +1213,6 @@ async fn ensure_local(State(state): State<PanelState>) -> Response {
     )
 }
 
-/// `syncLocalNodes(nodeIds)`: a local row per node once `px-local` exists; rows of removed nodes
-/// that hold no slot are dropped.
 fn sync_local_nodes(ctl: &mut ExitController<SharedSlots>, nodes: &[Value]) {
     if ctl.pool.pool.row(LOCAL_EGRESS_ID).is_none() {
         return;
@@ -1399,7 +1299,6 @@ fn degraded_pool_stays_with_administrators_and_raw_lines_stay_out() {
     );
 }
 
-/// `POST /api/panel/proxies/import`.
 async fn import(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -1414,7 +1313,6 @@ async fn import(
         Err(r) => return *r,
     };
     let role = role_of(&auth);
-    // `body.text || body.lines || (Array.isArray(body) ? body.join('\n') : '')`
     let text = {
         let pick = |k: &str| body.get(k).filter(|v| vm2_store::jscompat_local::truthy(v));
         match pick("text").or_else(|| pick("lines")) {
@@ -1480,7 +1378,6 @@ async fn import(
         ("username", &["username", "user"][..]),
         ("password", &["password", "pass"][..]),
     ] {
-        // `body.username ?? body.user`
         let v = srcs
             .iter()
             .find_map(|k| field(k).filter(|v| !v.is_null()))
@@ -1605,7 +1502,6 @@ async fn import(
         return crate::response::internal_error();
     }
     drop(ctl);
-    // Node does not ensure the exit on import-bind; a running slot is reloaded onto it.
     if let Some(status) = reload_vm {
         if let Some(w) = reload_if_running(&c.svc, status, &bind_vm_id, HOLD_TAG_REBIND).await {
             data["worker"] = w;
@@ -1615,7 +1511,6 @@ async fn import(
     json(StatusCode::OK, &ok(data))
 }
 
-/// `POST /api/panel/proxies/geo`.
 async fn geo_all(State(state): State<PanelState>, body: Body) -> Response {
     let c = match ctx(&state) {
         Ok(c) => c,
@@ -1629,7 +1524,6 @@ async fn geo_all(State(state): State<PanelState>, body: Body) -> Response {
     json(StatusCode::OK, &ok(r))
 }
 
-/// `POST /api/panel/proxies/probe`.
 async fn probe_all(State(state): State<PanelState>) -> Response {
     let c = match ctx(&state) {
         Ok(c) => c,
@@ -1640,8 +1534,6 @@ async fn probe_all(State(state): State<PanelState>) -> Response {
     json(StatusCode::OK, &ok(r))
 }
 
-/// `POST /api/panel/proxies/refresh-helpers`: rebuild the exit helpers that run an older program
-/// (`fleet-services` calls it after an upgrade).
 async fn refresh(State(state): State<PanelState>) -> Response {
     let c = match ctx(&state) {
         Ok(c) => c,
@@ -1656,7 +1548,6 @@ async fn refresh(State(state): State<PanelState>) -> Response {
     json(StatusCode::OK, &ok(report))
 }
 
-/// `GET /api/panel/proxies/config`.
 async fn get_config(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -1671,7 +1562,6 @@ async fn get_config(
     json(StatusCode::OK, &ok(Value::Object(cfg)))
 }
 
-/// `PUT /api/panel/proxies/config`.
 async fn put_config(State(state): State<PanelState>, body: Body) -> Response {
     let c = match ctx(&state) {
         Ok(c) => c,
@@ -1701,7 +1591,6 @@ async fn put_config(State(state): State<PanelState>, body: Body) -> Response {
                     details.insert(k, v);
                 }
             }
-            // vm2-slot reports the code only for these two; Node adds the allowed values.
             match code.as_str() {
                 "invalid_interval" => {
                     details.insert("allowed".into(), json!([5, 10, 30, 60]));
@@ -1731,8 +1620,6 @@ async fn put_config(State(state): State<PanelState>, body: Body) -> Response {
         return crate::response::internal_error();
     }
     let mut cfg = obj_to_serde(&ctl.pool.config);
-    // DNS changes reach the running egress helpers (slots stay intact). Node skips this whole
-    // block under `KIN_CRS_MOCK`; the actions are handed to the egress port.
     let upstream_changed = patch.get("dns_primary").is_some_and(|v| !v.is_null())
         && patch.get("dns_primary") != previous_dns.as_ref();
     let mut actions = Vec::new();
@@ -1773,7 +1660,6 @@ async fn put_config(State(state): State<PanelState>, body: Body) -> Response {
     json(StatusCode::OK, &ok(Value::Object(cfg)))
 }
 
-/// `PUT /api/panel/proxies/:id` (the `(?!config$)` lookahead is the route table's job here).
 async fn update(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -1894,7 +1780,6 @@ async fn update(
     )
 }
 
-/// `POST /api/panel/proxies/:id/reveal` — the one endpoint that returns credentials (URI only).
 async fn reveal(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -1919,7 +1804,6 @@ async fn reveal(
     )
 }
 
-/// `POST /api/panel/proxies/:id/probe`.
 async fn probe_one(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -1940,7 +1824,6 @@ async fn probe_one(
     json(StatusCode::OK, &ok(r))
 }
 
-/// `POST /api/panel/proxies/:id/anthropic-probe` (informational; a failed check is a 200).
 async fn anthropic_probe(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -1965,7 +1848,6 @@ async fn anthropic_probe(
     )
 }
 
-/// `POST /api/panel/proxies/:id/geo`.
 async fn geo_one(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -2000,7 +1882,6 @@ async fn geo_one(
             &json!({ "ok": false, "error": { "type": "upstream_error", "code": "geo_lookup_failed", "message": msg, "details": { "proxy": r.get("proxy").cloned().filter(vm2_store::jscompat_local::truthy).unwrap_or(Value::Null) } } }),
         );
     }
-    // A slot already bound to this proxy adopts the freshly learned zone (no new lookup).
     let ctl = c.svc.ctl.lock().await;
     let mut timezones = Vec::new();
     for vm in r
@@ -2020,7 +1901,6 @@ async fn geo_one(
     json(StatusCode::OK, &ok(Value::Object(data)))
 }
 
-/// `POST /api/panel/proxies/:id/enable` (lifts only the hold this proxy put on its slots).
 async fn enable(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -2028,7 +1908,6 @@ async fn enable(
     set_enabled(state, meta, true).await
 }
 
-/// `POST /api/panel/proxies/:id/disable` (bindings stay; slots get a `proxy_cooldown` hold).
 async fn disable(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -2058,11 +1937,9 @@ async fn set_enabled(state: PanelState, meta: RequestMeta, on: bool) -> Response
     json(StatusCode::OK, &ok(proxy))
 }
 
-/// `(pool_id, pool_name, peer_vm_id, peer_proxy_id, peer_subnet)`
 type PeerEntry = (String, String, String, Option<String>, String);
 
-/// Collect same-pool `/24` peer subnets and zero-inject status for `vm_id` without holding any
-/// async lock across DB I/O (`pools` must be loaded before locking `ctl`).
+/// `pools` must be loaded before locking `ctl` so no async lock is held across DB I/O.
 fn proxy_risk_context_for_vm(
     pools: &[vm2_store::repos::scheduler_pools::SchedulerPool],
     ctl: &ExitController<SharedSlots>,
@@ -2128,15 +2005,10 @@ fn parse_proxy_risk_enforce(raw: Option<&str>) -> bool {
     })
 }
 
-/// Whether same-`/24` subnet collision and datacenter ISP proxy risk checks reject requests
-/// with HTTP 409 (`KIN_PROXY_RISK_ENFORCE=true|1|yes|on`). Defaults to `false` (warn-only:
-/// allow the operation and return structured `risk_warnings` for downstream UI highlighting).
 pub(crate) fn proxy_risk_enforce_enabled() -> bool {
     parse_proxy_risk_enforce(std::env::var("KIN_PROXY_RISK_ENFORCE").ok().as_deref())
 }
 
-/// Assess `/24` same-pool collision and high-risk datacenter ISP risks for binding/updating
-/// `row` on `vm_id`. Returns structured danger warnings (`code`, `severity`, `message`, `details`).
 fn assess_proxy_row_risk(
     proxy_id: &str,
     row: &JsObject,
@@ -2186,9 +2058,6 @@ fn assess_proxy_row_risk(
     warnings
 }
 
-/// Evaluate proxy `/24` and datacenter ISP risk:
-/// - When `enforce == false` (default): logs `[proxy-risk-warn]` structured warnings and returns `Ok(warnings)`.
-/// - When `enforce == true`: rejects with HTTP 409 CONFLICT for the first detected risk.
 fn enforce_or_warn_proxy_risk(
     proxy_id: &str,
     row: &JsObject,
@@ -2274,7 +2143,6 @@ fn non_empty_owner(obj: &JsObject) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// Reject cross-tenant proxy binding when both proxy and VM carry non-empty, differing `owner_user_id`.
 fn check_proxy_owner_match(
     proxy_id: &str,
     row: &JsObject,
@@ -2309,9 +2177,6 @@ fn check_proxy_owner_match(
     Ok(())
 }
 
-/// Enforce tenant isolation on `PUT /proxies/:id`:
-/// 1. A non-admin tenant user may only update proxies owned by themselves.
-/// 2. Every VM currently bound to the proxy must match the proxy's tenant owner.
 fn check_proxy_update_owner(
     auth: &AuthContext,
     proxy_id: &str,
@@ -2360,8 +2225,6 @@ fn check_proxy_update_owner(
     Ok(())
 }
 
-/// Build the prospective proxy row after applying a `PUT /proxies/:id` patch and evaluate
-/// `/24` collision + datacenter ISP risk for every currently bound VM.
 fn check_proxy_update_against_risk(
     pools: &[vm2_store::repos::scheduler_pools::SchedulerPool],
     ctl: &ExitController<SharedSlots>,
@@ -2423,7 +2286,6 @@ fn check_proxy_update_against_risk(
     Ok(warnings)
 }
 
-/// `POST /api/panel/proxies/:id/bind { vm_id }` — explicit operator rebind (audited).
 async fn bind(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -2509,7 +2371,6 @@ async fn bind(
     )
 }
 
-/// Node's 400 for a refused bind (`{ ok:false, error, ...details }`).
 fn bind_error(
     ctl: &ExitController<SharedSlots>,
     proxy_id: &str,
@@ -2522,8 +2383,7 @@ fn bind_error(
     details.insert("ok".into(), json!(false));
     let (code, message) = match &e {
         ControlError::VmNotFound => {
-            // Node binds rows to unknown slot ids as well (bindVmProxy is then a no-op); the
-            // Rust controller refuses: there is no record to write.
+            // Refuse binding to unknown slot ids (no record to write).
             ("vm_not_found".to_owned(), "vm_not_found".to_owned())
         }
         ControlError::Pool(code) => {
@@ -2580,8 +2440,6 @@ fn bind_error(
     )
 }
 
-/// `POST /api/panel/proxies/:id/unbind { vm_id? }` — explicit release (slots become
-/// `proxy_required` with `exit_released:<id>`; boot will not pick another exit).
 async fn unbind(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -2624,8 +2482,6 @@ async fn unbind(
     json(StatusCode::OK, &ok(proxy))
 }
 
-/// `DELETE /api/panel/proxies/:id`: refused while a running slot is still attached to the exit;
-/// bound slots keep `vm.proxy` and become `proxy_required` (D14).
 async fn remove(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -2669,7 +2525,6 @@ async fn remove(
     json(StatusCode::OK, &ok(removed))
 }
 
-/// `POST /api/panel/vms/:id/allocate-proxy` — explicit allocate (audited).
 async fn allocate(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -2731,21 +2586,13 @@ async fn allocate(
     )
 }
 
-// ----------------------------------------------------------------------------- PG persistence
-
-/// [`ProxyPersistence`] on vm2-store (`ProxyPool._flushPgDiff`, proxy-pool.mjs:787-835): config
-/// first when its JSON changed, then deletes of rows that are gone, then upserts of rows whose
-/// column values changed (`encodeProxyRow` → `proxyColumnValues`).
-/// Persisted config JSON + column fingerprints by row id.
 type Baseline = (String, Vec<(String, Vec<Option<String>>)>);
 
 pub struct PgProxyPersistence {
     store: vm2_store::Store,
-    /// Last persisted state: config JSON + column fingerprints by id.
     baseline: Mutex<Baseline>,
 }
 
-/// `encodeProxyRow(p)`: `{ ...p, bound_vm_id: encodeBoundVmIds(boundVmIdsOf(p)) }` as a serde row.
 fn encode_row(p: &JsObject) -> Map<String, Value> {
     let mut m = obj_to_serde(p);
     let ids = vm2_slot::exit::bound_vm_ids_of(p);
@@ -2761,7 +2608,6 @@ fn config_key(config: &JsObject) -> String {
 }
 
 impl PgProxyPersistence {
-    /// `_resetPersistedBaseline()` after `loadAsync()`.
     pub fn new(store: vm2_store::Store, rows: &[JsObject], config: &JsObject) -> Self {
         let fps = rows
             .iter()
@@ -2778,8 +2624,6 @@ impl PgProxyPersistence {
         }
     }
 
-    /// `loadAsync()`: `{ ...DEFAULT_CONFIG, ...stored }` and the rows (`hydrateProxy` is applied
-    /// by `Pool::load`).
     pub async fn load(
         store: &vm2_store::Store,
     ) -> Result<(Vec<JsObject>, Option<JsObject>), String> {
@@ -3007,7 +2851,6 @@ mod proxy_risk_guard_tests {
         )];
         let existing = ctl.pool.pool.row("px-1").unwrap().clone();
 
-        // Default mode (enforce=false): /24 collision & datacenter ISP warn instead of blocking.
         let patch_conflict = js_obj(json!({ "host": "203.0.113.99" }));
         let warn_conflict = check_proxy_update_against_risk(
             &pools,
@@ -3030,7 +2873,6 @@ mod proxy_risk_guard_tests {
         assert_eq!(warn_dc[0]["code"], json!("proxy_datacenter_isp_risk"));
         assert_eq!(warn_dc[0]["severity"], json!("danger"));
 
-        // Explicit enforce=true blocks with 409 CONFLICT.
         let err =
             check_proxy_update_against_risk(&pools, &ctl, "px-1", &existing, &patch_conflict, true)
                 .expect_err("enforce=true must block same-pool /24 conflict on update");
@@ -3041,7 +2883,6 @@ mod proxy_risk_guard_tests {
                 .expect_err("enforce=true must block datacenter host for zero_inject slot");
         assert_eq!(err_dc.status(), StatusCode::CONFLICT);
 
-        // Bind/import row risk assessment also returns warnings by default and 409 only on enforce.
         let dc_row = js_obj(json!({
             "id": "px-dc",
             "host": "203.0.113.55",
@@ -3064,7 +2905,6 @@ mod proxy_risk_guard_tests {
                 .expect_err("enforce=true rejects risky bind/import with 409");
         assert_eq!(enforced_err.status(), StatusCode::CONFLICT);
 
-        // Changing px-1 host to an unrelated clean IPv4 produces zero warnings in either mode.
         let patch_ok = js_obj(json!({ "host": "198.51.100.42" }));
         assert!(
             check_proxy_update_against_risk(&pools, &ctl, "px-1", &existing, &patch_ok, false)

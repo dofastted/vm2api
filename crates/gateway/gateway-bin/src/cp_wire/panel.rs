@@ -1,23 +1,3 @@
-//! Full control-plane panel assembly (`/api/panel/*`, `/admin/*`), ported from
-//! `vm2d/src/wire/panel.rs` onto `kin-gateway`'s shared `GatewayStore`, `SchedulerEngine`,
-//! `PriceCatalog`, `SpecRegistry`, `HostCredentialsService`, `CodexKernelSupervisor`, and
-//! `cp_routes/*`.
-//!
-//! Key adaptations for `vm2api`:
-//! - Preserves outer `cp_routes/*` override routes via `vm2_panel::app::panel_app_with` +
-//!   Extensions (`Arc<GeminiPanel>`, `Arc<CpRoutesState>`);
-//! - Preserves PR #4294 Codex runtime merge in [`FileSlotData::records`] and `GptPolicyCache` in
-//!   `PanelModelCatalog` + `HostPatchRuntime` + `P6Runtime`;
-//! - Wires `GatewayCatalogSyncs` into `PanelModelCatalog` so Claude & Gemini `/model-policy/sync*`
-//!   work end-to-end;
-//! - Wires `GitHubReleaseSource` into `ReleaseDeps` and mounts `.release(...)`;
-//! - Wires `GatewayCacheMetricsProvider` into `usage.cache.set_metrics_provider(...)` and
-//!   `GatewayPriceEngine` into `UsageDeps` for real dual-Redis `dbmetrics` and `/pricing/reprice`;
-//! - Sets `ManagerApi.creator_columns = true` (PG migration `030`) and full `RoutingRuntime`
-//!   limits (`max_body_bytes` 128 MiB, `stream_idle_fallback_ms`, `slot_capacity_default_enabled`,
-//!   `usage`, `notify`, `apply_boot_logging`);
-//! - Zero `vm2-dataplane` imports and zero `#[cfg(test)]` blocks.
-
 use crate::cp_routes::CpRoutesState;
 use crate::cp_routes::codex_cred_runtime::GptPolicyCache;
 use crate::cp_wire::catalog::{GatewayCatalogSyncs, PanelModelCatalog, kernel_sync};
@@ -59,8 +39,6 @@ use vm2_panel::{Env as PanelEnv, PanelConfig, PanelState, PanelStateBuilder};
 use vm2_sched_helpers::dataplane::uds::KernelClient;
 use vm2_slot::jscompat_local::json::JsValue;
 use vm2_slotjobs::host_memory::HostMemoryPressure;
-
-// ----------------------------------------------------------------------------- helpers
 
 pub fn active_vm_id(project_root: &Path) -> Option<String> {
     let p = project_root.join("vms").join("active.json");
@@ -134,9 +112,6 @@ pub fn panel_env(env: &vm2_core::EnvMap) -> PanelEnv {
     PanelEnv::from_pairs(env.iter())
 }
 
-// ----------------------------------------------------------------------------- slot directory & data
-
-/// `listVms(projectRoot)` credential-free summaries from the slot records.
 pub struct SlotRecordsDirectory {
     pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
@@ -217,7 +192,6 @@ impl vm2_panel::p7::SlotViews for SlotRecordsDirectory {
     }
 }
 
-/// P10's legacy slot registry for `/admin/vms*` and the dashboard.
 pub struct FileLegacySlots {
     pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
     pub project_root: PathBuf,
@@ -318,8 +292,6 @@ impl vm2_panel::p10::LegacySlots for FileLegacySlots {
     }
 }
 
-/// P6's slot data source over `vm.json` files + Codex runtime merge + live list inputs + billing +
-/// supplier tags + drawer kernel probes.
 pub struct FileSlotData {
     pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
     pub project_root: PathBuf,
@@ -331,7 +303,6 @@ pub struct FileSlotData {
     pub detail: Option<Arc<SlotDetailKernel>>,
 }
 
-/// Drawer kernel probes (`rustKernelHealth` + `/internal/v1/telemetry/apply` via UDS).
 pub struct SlotDetailKernel {
     pub host: Arc<HostPlane>,
     pub project_root: PathBuf,
@@ -450,9 +421,6 @@ impl SlotDetailKernel {
     }
 }
 
-/// `readSanitizedCodexComputerProfile(projectRoot, vm)` of every Codex record (panel-api.mjs:308).
-/// `openai_degradation` for every Codex VM row (never-probed slots as `unknown`), with the
-/// plugin's scheduled-round eligibility and next-check time. Non-Codex rows get no entry.
 fn openai_degradation_views(
     records: &[Value],
     states: &HashMap<String, vm2_store::repos::plugins::PluginSlotStateRecord>,
@@ -507,7 +475,6 @@ impl FileSlotData {
         live_cache_ms: f64,
     ) -> vm2_panel::handlers::slots::ListInputs {
         let mut phases: Vec<(&'static str, u64)> = Vec::new();
-        // Lifecycles, identities and the degradation plugin state are independent reads.
         let (lifecycles, slot_identities, degraded) = match &self.store {
             Some(st) => {
                 let lifecycles = async {
@@ -558,8 +525,6 @@ impl FileSlotData {
         }
         inputs.codex_computer_profiles = codex_computer_profiles(&self.project_root, records);
         if let Some((states, plugin_rec)) = degraded {
-            // Every Codex slot gets a view (never-probed ones as `unknown`) carrying the same
-            // scheduled-round eligibility / next-check time the plugin page shows.
             let sched = vm2_monitors::openai_degraded::ScheduleContext::from_record(
                 plugin_rec.as_ref(),
                 vm2_jscompat::time::now_millis() as i64,
@@ -580,7 +545,6 @@ impl FileSlotData {
     }
 }
 
-/// The quota windows `records` are billed over.
 fn billing_windows(
     records: &[Value],
     inputs: &vm2_panel::handlers::slots::ListInputs,
@@ -710,7 +674,6 @@ pub(crate) fn apply_codex_samples(
 
 #[async_trait::async_trait]
 impl vm2_panel::handlers::slots::SlotDataSource for FileSlotData {
-    /// Scan slot records and merge live Codex slot runtime (PR #4294) into Codex slots.
     async fn records(&self) -> Vec<Value> {
         self.records_snapshot().await.0
     }
@@ -729,7 +692,6 @@ impl vm2_panel::handlers::slots::SlotDataSource for FileSlotData {
             .into_iter()
             .map(|(id, vm)| (id, vm_value(&vm)))
             .collect();
-        // One statement for every Codex slot's runtime instead of one round trip per slot.
         let codex_ids: Vec<String> = values
             .iter()
             .filter(|(_, v)| vm2_schedcfg::codex::is_codex_vm(v))
@@ -908,9 +870,6 @@ impl vm2_panel::handlers::slots::SlotDataSource for FileSlotData {
     }
 }
 
-// ----------------------------------------------------------------------------- P7/P8/P3 helpers
-
-/// P7 Gemini inventory backed by `HostApi::call("list", {})`.
 pub struct HostGeminiInventory(
     pub Arc<std::sync::OnceLock<Arc<dyn vm2_gemini_admin::host_api::HostApi>>>,
 );
@@ -930,7 +889,6 @@ impl vm2_panel::p7::GeminiInventory for HostGeminiInventory {
     }
 }
 
-/// Scheduler side effects of pool writes.
 pub struct ResyncHooks {
     pub on_resync: ResyncCallback,
     pub engine: Arc<SchedulerEngine>,
@@ -965,7 +923,6 @@ impl vm2_panel::p7::SchedulerHooks for ResyncHooks {
     }
 }
 
-/// Fallback migration runner when `HostPlane.node_runtime` is not initialized.
 pub struct UnwiredMigrations {
     pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
 }
@@ -992,8 +949,7 @@ impl vm2_panel::handlers::cluster_manager::MigrationRunner for UnwiredMigrations
     }
 }
 
-/// Managed API key classifier for `/api/panel/*` & `/admin/*` backed by `GatewayStore::auth`:
-/// valid client keys answer 403 `forbidden` on panel routes instead of 401 `invalid_api_key`.
+/// Valid client keys return 403 `forbidden` on panel routes instead of 401 `invalid_api_key`.
 pub struct DataPlaneManagedKeys(pub Arc<GatewayStore>);
 
 #[async_trait::async_trait]
@@ -1017,7 +973,6 @@ impl vm2_panel::services::ManagedKeyAuth for DataPlaneManagedKeys {
     }
 }
 
-/// Per-key inflight counts from `GatewayStore::auth` + live panel request logs.
 pub struct PanelKeyInflight {
     pub gateway_store: Arc<GatewayStore>,
     pub live: Arc<vm2_panel::live_logs::LiveLogs>,
@@ -1034,7 +989,6 @@ impl vm2_panel::services::KeyInflight for PanelKeyInflight {
     }
 }
 
-/// P8 slot records (`getVm` / `listVms`).
 pub struct P8Slots(pub Arc<vm2_slot::vm_file::VmStore>);
 
 impl P8Slots {
@@ -1056,7 +1010,6 @@ impl vm2_panel::p8::SlotRecords for P8Slots {
     }
 }
 
-/// Sync user lookup for P6 owner checks & P8 shop auth.
 pub struct ShopPgUsers(pub deadpool_postgres::Pool);
 
 fn block_on_cp<T: Send>(f: impl std::future::Future<Output = T> + Send) -> Option<T> {
@@ -1116,7 +1069,6 @@ impl vm2_panel::p8::wiring::ShopUsers for ShopPgUsers {
     }
 }
 
-/// Apply boot-time `logging` block from `routing.json` (`KIN_REQUEST_LOG_MODE` overrides `mode`).
 pub fn apply_boot_logging(
     env: &vm2_core::EnvMap,
     routing: &Value,
@@ -1141,8 +1093,6 @@ pub fn apply_boot_logging(
     }
 }
 
-/// Resolve default per-key concurrency from live `routing.json` (`default_key_concurrency` →
-/// `default_max_per_account` → `20.0`).
 pub fn resolve_default_key_concurrency(routing: &Value) -> f64 {
     for ptr in [
         "/concurrency/default_key_concurrency",
@@ -1158,8 +1108,6 @@ pub fn resolve_default_key_concurrency(routing: &Value) -> f64 {
     20.0
 }
 
-/// Resolve `max_body_bytes` (default 128 MiB matching Node / `KIN_MAX_BODY`, falling back to
-/// `cfg_max_body_bytes` when larger or explicitly configured).
 pub fn resolve_panel_max_body_bytes(env: &vm2_core::EnvMap, cfg_max_body_bytes: usize) -> f64 {
     const DEFAULT_128_MIB: f64 = 128.0 * 1024.0 * 1024.0;
     if let Some(raw) = env
@@ -1181,9 +1129,6 @@ pub fn resolve_panel_max_body_bytes(env: &vm2_core::EnvMap, cfg_max_body_bytes: 
     }
 }
 
-// ----------------------------------------------------------------------------- assembly
-
-/// Inputs of [`build`].
 pub struct PanelInputs<'a> {
     pub extension: Option<Arc<dyn vm2_panel::ext::PanelExtension>>,
     pub image_keys: Option<crate::proxy::GatewayDataPlane>,
@@ -1238,7 +1183,6 @@ pub struct PanelInputs<'a> {
         Option<Arc<dyn vm2_panel::handlers::remediation::RemediationRecoveryHook>>,
 }
 
-/// The assembled panel and companion services.
 pub struct PanelParts {
     pub state: PanelState,
     pub router: axum::Router,
@@ -1246,7 +1190,6 @@ pub struct PanelParts {
     pub shop: Option<Arc<vm2_crag::shop::ShopService>>,
 }
 
-/// Shared `PanelShopAuth` for both the Claude CRAG shop and the Gemini CRAG shop.
 pub fn build_shop_auth(
     env: &vm2_core::EnvMap,
     store: &vm2_store::Store,
@@ -1337,8 +1280,6 @@ fn build_p8_deps(
     (p8, shop)
 }
 
-/// Assemble the full Rust control-plane `PanelState` + outer Axum router (preserving Gemini and
-/// `cp_routes/*` overrides).
 pub fn build(i: PanelInputs<'_>) -> PanelParts {
     let write = i.store.db().pool(vm2_store::pool::PoolRole::Write).clone();
     let config = PanelConfig::from_env(panel_env(i.env));
@@ -1349,7 +1290,6 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     });
     let usage = i.usage.clone();
 
-    // Wire real dual-Redis L2 cache metrics into `usage.cache` (`GET /api/panel/database/metrics`).
     usage
         .cache
         .set_metrics_provider(Arc::new(GatewayCacheMetricsProvider {
@@ -1357,10 +1297,8 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
             pg_notify_active: i.pg_notify_active,
         }));
 
-    // Apply boot-time request-log configuration (`logging.mode` / `KIN_REQUEST_LOG_MODE` / muted).
     apply_boot_logging(i.env, &i.routing_doc, &usage);
 
-    // Online GitHub release & changelog source + Docker Compose one-click self-upgrade.
     let release = Arc::new(ReleaseDeps::new(
         i.project_root.clone(),
         i.project_root.clone(),
@@ -1368,7 +1306,6 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         GitHubReleaseSource::from_env(i.env, i.project_root.clone()),
     ));
 
-    // P5 BackupService.
     let mut backup_svc =
         vm2_panel::backup::BackupService::new(i.store.clone(), &i.data_dir, i.database_url.clone());
     backup_svc.project_root = Some(i.project_root.clone());
@@ -1441,7 +1378,6 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
                 i.host.env.clone(),
                 Arc::clone(&migration_registry),
             ),
-            // Aligned with PG migration 030 (`created_by`, `created_by_role`).
             creator_columns: true,
         })),
         cluster_cache: Default::default(),
@@ -1452,7 +1388,6 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         )),
     });
 
-    // P10 full assembly.
     let mut p10 = vm2_panel::p10::P10Deps::new(&i.config_root);
     if let Some(dp) = &i.image_keys {
         p10.image_keys = Some(Arc::new(dp.clone()));
@@ -1519,7 +1454,6 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         i.on_resync.clone(),
     ));
 
-    // Shared BillingStats for dashboard, usage, Gemini panel, and slot list.
     let billing = i.billing.clone();
     p10.usage_totals = Arc::new(vm2_panel::p10::dashboard::P4Totals {
         usage: usage.clone(),
@@ -1563,7 +1497,6 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     let _ = i.p6r.gemini_host.set(i.gemini_host.clone());
     let _ = i.p6r.gemini_panel.set(i.gemini_panel.clone());
 
-    // P6 SlotsService (with full HostPatchRuntime + HostSwitchRuntime + P6Runtime).
     let mut slots_svc = vm2_panel::handlers::slots::SlotsService::new(
         Arc::new(FileSlotData {
             vm_store: i.slots.vm_store.clone(),
@@ -1600,7 +1533,6 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     }));
     i.p6r.attach(&mut slots_svc);
     slots_svc.monitor_runtime = Some(i.monitors.clone());
-    // `/specs` user specs and databases: the same directory the create path pins from.
     slots_svc.computer_specs = Some(Arc::new(
         vm2_slot::identity::custom_spec::ComputerSpecStore::new(
             vm2_slot::identity::custom_spec::computer_specs_root(
@@ -1611,10 +1543,8 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     ));
     let slots_svc = Arc::new(slots_svc);
 
-    // P8 CRAG subscription, licenses, kernels, and shop (Claude + Gemini).
     let (p8, shop) = build_p8_deps(&i);
 
-    // P2 terminal consoles (slot shell, remote desktop, cluster node shell).
     let consoles = crate::cp_wire::console::consoles(&i.slots, &i.host, Some(i.p6r.clone()));
 
     let state = PanelStateBuilder::new(
@@ -1691,7 +1621,6 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     let _ = scope_slots.state.set(state.clone());
     let _ = i.panel_state_slot.set(state.clone());
 
-    // Keep Gemini + outer `cp_routes/*` overrides intact (PR #4293 / #4294 / #4288 / Integration v1).
     let mut extra_routes = gemini_axum_routes::handlers();
     extra_routes.extend(gemini_axum_routes::crag_handlers());
     extra_routes.extend(crate::cp_routes::all_extra_routes());
@@ -1880,7 +1809,6 @@ mod quota_tests {
                 .expect("upsert")
                 .publish(store.cache().as_ref());
         }
-        // Padded, duplicated, blank and unknown ids are all tolerated.
         let ids: Vec<String> = [
             " codex-1 ",
             "codex-3",
@@ -1957,7 +1885,6 @@ mod openai_degradation_view_tests {
                 ..Default::default()
             },
         );
-        // A state row for a Claude slot must never surface on it.
         states.insert(
             "vm-a-1".to_owned(),
             PluginSlotStateRecord {

@@ -1,8 +1,3 @@
-//! 机器 (`/api/panel/machines/*`, admin only by the ACL's default): plain Docker and KVM machines over
-//! [`vm2_cluster::machines::Machines`]. Slow operations answer 202 with their background job; the
-//! list reports its progress. Failures use the cluster routes' envelope (never the session-expiry
-//! status).
-
 use super::RequestMeta;
 use super::cluster::{ClusterFailure, body, clamp_int, fail, query};
 use super::p7util::deps_or_500;

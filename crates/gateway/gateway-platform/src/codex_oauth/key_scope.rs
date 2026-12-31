@@ -1,7 +1,3 @@
-//! `routing.codex.session_isolation_by_key`: rewrites caller-supplied session IDs to
-//! per-API-key ones before any outbound Codex request is built, so every later step
-//! (rebuild, passthrough, slot switch, WS) runs unchanged on IDs no other key can produce.
-
 use gateway_ir::AttemptDraft;
 use gateway_proto::wire::openai_responses::serialize_ascii_json_string;
 use http::{HeaderMap, HeaderValue};
@@ -10,9 +6,7 @@ use serde_json::{Map, Value};
 /// Must not collide with the `*_SESSION_SEED` prefixes in `gateway_proto::session_identity`.
 const KEY_SCOPED_SESSION_SEED: &str = "kin-key-scoped-session:";
 
-/// `voice-session-id` is absent on purpose, and `x-codex-turn-state` is an opaque token issued by
-/// the upstream. A Live sideband may carry an upstream call ID in `x-session-id`; its caller
-/// restores that one.
+/// Omits `voice-session-id` and opaque upstream `x-codex-turn-state`; Live sideband callers restore `x-session-id`.
 const SESSION_HEADERS: [&str; 7] = [
     "session-id",
     "session_id",
@@ -29,14 +23,10 @@ pub struct CodexKeyScope<'a> {
 }
 
 impl<'a> CodexKeyScope<'a> {
-    /// `None` when the switch is off, which leaves requests untouched.
     pub fn from_routing(routing: &Value, api_key_id: &'a str) -> Option<Self> {
         (routing["codex"]["session_isolation_by_key"] == true).then_some(Self { api_key_id })
     }
 
-    /// Stable UUID for one caller session ID under this key. A UUIDv7 (official threads) keeps
-    /// its timestamp and version, and a guardian child its `guardian:<root>` form; anything else
-    /// becomes a v4-shaped UUID.
     pub fn id(&self, raw: &str) -> String {
         let raw = raw.trim();
         if let Some(root) = raw.strip_prefix("guardian:") {
@@ -96,7 +86,6 @@ impl<'a> CodexKeyScope<'a> {
         }
     }
 
-    /// Scopes the session fields of a metadata object, or of one encoded as a JSON string.
     pub fn metadata(&self, value: &mut Value) {
         match value {
             Value::Object(obj) => self.fields(obj),
@@ -115,8 +104,6 @@ impl<'a> CodexKeyScope<'a> {
         }
     }
 
-    /// Scopes a request body: top-level fields, `client_metadata`, `metadata`, and the
-    /// `response` object of a WS `response.create` frame.
     pub fn body(&self, body: &mut Value) {
         let Some(obj) = body.as_object_mut() else {
             return;
@@ -152,7 +139,6 @@ impl<'a> CodexKeyScope<'a> {
             if matches!(key.as_str(), "turnmetadata" | "xcodexturnmetadata") {
                 self.metadata(value);
             } else if is_session_field(&key) {
-                // `conversation` may be `{"id": "..."}`.
                 let id = match value {
                     Value::Object(inner) => inner.get_mut("id"),
                     other => Some(other),
@@ -169,7 +155,6 @@ impl<'a> CodexKeyScope<'a> {
     }
 }
 
-/// `ws_request_header_x_codex_window_id`, `x-codex-window-id` and `xCodexWindowId` are one key.
 fn normalize_key(key: &str) -> String {
     let lower = key.trim().to_ascii_lowercase();
     lower
@@ -179,7 +164,6 @@ fn normalize_key(key: &str) -> String {
 }
 
 fn is_session_field(key: &str) -> bool {
-    // Left alone like the `voice-session-id` header.
     if key == "voicesessionid" {
         return false;
     }

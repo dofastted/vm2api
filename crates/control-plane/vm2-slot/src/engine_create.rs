@@ -1,33 +1,9 @@
-//! `docker run` argv → Engine API `POST /containers/create` body.
-//!
-//! Node starts slot containers with the docker CLI (`vm-runtime.mjs`
-//! `startVmRuntimeAdmitted` / `buildKvmRunArgs`, argv = [`ContainerSpec`]);
-//! the Rust control plane talks to the Engine API, so the container must come
-//! out exactly as the CLI would have created it — `docker inspect` of it is
-//! what the rebuild decision ([`crate::recreate`]) reads back. This is the
-//! docker CLI's own translation (`cli/command/container/opts.go` `parse`) for
-//! the flags the slot specs use:
-//!
-//! * `--memory` / `--memory-swap` / `--memory-reservation`: `units.RAMInBytes`;
-//!   `--cpus`: exact decimal × 10⁹ (`NanoCPUs`, "too precise" refused);
-//! * `--cap-add` / `--cap-drop`: `opts.EffectiveCapAddCapDrop` (upper case,
-//!   `CAP_` prefix, `ALL` kept, de-duplicated, sorted);
-//! * `--security-opt seccomp=<file>`: the file's compact JSON
-//!   ([`crate::spec::SecurityOpt::engine_value`]);
-//! * `--tmpfs p:opts` → `HostConfig.Tmpfs`, `-v` → `Binds` (verbatim),
-//!   `--mount type=bind` → `Mounts`, `--device p` → `rwm`;
-//! * `--network` / `--ip` / `--mac-address` → `NetworkMode` and the
-//!   network's `EndpointsConfig` (`IPAMConfig.IPv4Address`, `MacAddress`), as
-//!   the CLI sends them to a daemon with API ≥ 1.44. The MAC is **also** put in
-//!   the deprecated `Config.MacAddress` (DIFFERENCES.md X14): requests carry no
-//!   API version, so a daemon older than 1.44 would ignore the endpoint field
-//!   and give a Docker slot a random MAC; newer daemons accept the equal value
-//!   (deprecation warning only) or ignore the field.
+//! Also sets deprecated `Config.MacAddress` alongside `EndpointsConfig` so daemons older than
+//! API 1.44 (no versioned path) do not assign a random MAC.
 
 use crate::jscompat_local::json::{JsObject, JsValue};
 use crate::spec::{ContainerSpec, RunArg};
 
-/// A `docker run` value the CLI would refuse.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CreateBodyError {
     #[error("invalid size: '{0}'")]
@@ -40,8 +16,6 @@ pub enum CreateBodyError {
     InvalidStopTimeout(String),
 }
 
-/// `units.RAMInBytes`: `^(\d+(\.\d+)*) ?([kKmMgGtTpP])?[iI]?[bB]?$`, binary multiples,
-/// `int64(size * multiplier)`. `-1` (unlimited swap) is accepted as -1.
 pub fn ram_in_bytes(s: &str) -> Option<i64> {
     if s == "-1" {
         return Some(-1);
@@ -97,7 +71,6 @@ pub fn ram_in_bytes(s: &str) -> Option<i64> {
     Some((num * mult) as i64)
 }
 
-/// `opts.NanoCPUs.Set`: the decimal value × 10⁹, which must be an integer.
 pub fn nano_cpus(s: &str) -> Option<i64> {
     let (int, frac) = s.split_once('.').unwrap_or((s, ""));
     if int.is_empty() && frac.is_empty() {
@@ -128,8 +101,6 @@ fn normalize_cap(c: &str) -> String {
     }
 }
 
-/// `opts.EffectiveCapAddCapDrop(add, drop)`: normalized sets, `ALL` trumps the rest of
-/// its list, a capability in both lists is removed from both; sorted.
 pub fn effective_caps(add: &[String], drop: &[String]) -> (Vec<String>, Vec<String>) {
     let norm = |caps: &[String]| {
         let mut out: std::collections::BTreeSet<String> =
@@ -153,7 +124,6 @@ fn strings(v: &[String]) -> JsValue {
     JsValue::Array(v.iter().cloned().map(JsValue::from).collect())
 }
 
-/// The create body for `spec` (the name goes in the `?name=` query).
 pub fn create_body(spec: &ContainerSpec) -> Result<JsValue, CreateBodyError> {
     let mut hostname = None;
     let mut user = None;
@@ -361,7 +331,6 @@ pub fn create_body(spec: &ContainerSpec) -> Result<JsValue, CreateBodyError> {
     }
     cfg.set("HostConfig", hc);
 
-    // The CLI adds an endpoint for the network only when `--ip` / `--mac-address` set one.
     let mut endpoints = JsObject::new();
     if let Some(net) = network.filter(|n| !matches!(n.as_str(), "" | "default")) {
         let mut ep = JsObject::new();

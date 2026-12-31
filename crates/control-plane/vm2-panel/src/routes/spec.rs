@@ -1,14 +1,3 @@
-//! Declarative route table entries.
-//!
-//! Every `/api/panel/*` and `/admin/*` endpoint that the Rust panel keeps (inventory/panel-api.json,
-//! `scope: keep`, 388 entries) is listed once in its group module as `get("/path/:id")` & co.
-//!
-//! Flags document cross-cutting behavior the handler must honor:
-//! * `.done()`        — a Rust handler is registered (otherwise the endpoint answers 501);
-//! * `.sse()` / `.ws()` / `.download()` — streaming kind (`panel-api.json` `streaming`);
-//! * `.same_origin()` — the Node handler consults `sameOriginPost` (crag-shop.mjs:194);
-//! * `.public()`      — reachable without a panel session (login, logout, device checkout, ...).
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Method {
     Get,
@@ -52,7 +41,6 @@ pub enum Streaming {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RouteSpec {
     pub method: Method,
-    /// Path pattern with `:param` segments (inventory notation).
     pub path: &'static str,
     pub streaming: Streaming,
     pub same_origin: bool,
@@ -113,7 +101,6 @@ impl RouteSpec {
         self
     }
 
-    /// `/api/panel/vms/:id` -> `/api/panel/vms/{id}` (axum 0.8 syntax).
     pub fn axum_path(&self) -> String {
         self.path
             .split('/')

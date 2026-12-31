@@ -1,20 +1,11 @@
-//! Calibrated `count_tokens` estimation, mode configuration, and upstream overhead calibration.
-
 use gateway_ir::{FlatBlock, NormalizedFlatRequest, SealedBlob, VendorProto};
 use serde_json::Value;
 
-/// Execution mode for `count_tokens` endpoints.
-///
-/// Always resolves to [`Self::Local`]: missing values as well as legacy `"calibrated"`,
-/// `"passthrough"`, and any other stored values are accepted and forced to local estimation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CountTokensMode {
-    /// Compute locally using the CJK-aware calibrated estimator without dialing upstream.
     #[default]
     Local,
-    /// Legacy variant kept for compatibility; forced to [`Self::Local`] at runtime.
     Calibrated,
-    /// Legacy variant kept for compatibility; forced to [`Self::Local`] at runtime.
     Passthrough,
 }
 
@@ -32,9 +23,6 @@ impl CountTokensMode {
     }
 }
 
-/// Returns whether the `count_tokens` endpoints are enabled.
-///
-/// Default is `true` (open) unless `routing.compatibility.count_tokens` is explicitly `false`.
 pub fn is_count_tokens_enabled(routing_raw: &Value) -> bool {
     routing_raw
         .get("compatibility")
@@ -53,8 +41,6 @@ fn is_cjk_char(ch: char) -> bool {
         || (0x20000..=0x2FA1F).contains(&cp)
 }
 
-/// CJK-aware token count estimate matching Anthropic / Gemini BPE density
-/// (~1.5 tokens per CJK char, ~3.5 non-CJK chars per token).
 pub fn estimate_calibrated_text_tokens(text: &str) -> u64 {
     if text.is_empty() {
         return 0;
@@ -71,7 +57,6 @@ pub fn estimate_calibrated_text_tokens(text: &str) -> u64 {
     ((cjk as f64) * 1.5 + (non_cjk as f64) / 3.5).ceil() as u64
 }
 
-/// Calibrated local token estimation for a normalized inbound request.
 pub fn estimate_calibrated_flat_input_tokens(req: &NormalizedFlatRequest, is_gemini: bool) -> u64 {
     let media_tokens: u64 = if is_gemini { 258 } else { 1_600 };
     let mut total = 0u64;
@@ -170,9 +155,6 @@ pub fn estimate_calibrated_flat_input_tokens(req: &NormalizedFlatRequest, is_gem
     total.max(1)
 }
 
-/// Calibrates upstream `input_tokens` by subtracting gateway-injected net overhead tokens,
-/// floored at a conservative fraction of the inbound local estimate so estimation jitter never
-/// collapses valid caller tokens to zero.
 pub fn calibrate_upstream_count_tokens(
     upstream_tokens: u64,
     inbound_estimate: u64,
@@ -264,21 +246,15 @@ mod tests {
     fn calibrated_text_estimator_handles_cjk_and_ascii_accurately() {
         assert_eq!(estimate_calibrated_text_tokens(""), 0);
         assert_eq!(estimate_calibrated_text_tokens("hi"), 1);
-        // 4 CJK chars -> 6 tokens (vs 12 bytes / 4 = 3 previously)
         assert_eq!(estimate_calibrated_text_tokens("你好世界"), 6);
-        // Mixed CJK + ASCII
         assert_eq!(estimate_calibrated_text_tokens("你好hello"), 5);
     }
 
     #[test]
     fn calibrate_upstream_subtracts_net_overhead_and_respects_floor() {
-        // Zero overhead preserves exact upstream count
         assert_eq!(calibrate_upstream_count_tokens(4242, 12, 0), 4242);
-        // Normal calibration: 4182 upstream - 4170 injected = 12
         assert_eq!(calibrate_upstream_count_tokens(4182, 10, 4170), 12);
-        // Overestimated overhead clamps cleanly at 60% inbound floor
         assert_eq!(calibrate_upstream_count_tokens(4150, 10, 4170), 6);
-        // Never exceeds upstream
         assert_eq!(calibrate_upstream_count_tokens(5, 100, 10), 5);
     }
 }

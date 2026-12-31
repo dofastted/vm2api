@@ -31,7 +31,6 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{info, warn};
 
-/// Deduplicated upstream exit shared by all routes pointing at the same normalized proxy.
 pub struct ExitState {
     pub exit_id: CompactString,
     pub canonical_key: CompactString,
@@ -101,13 +100,12 @@ pub struct RouteEntry {
     pub entity_sem: Arc<Semaphore>,
 }
 
-/// Immutable routing snapshot swapped atomically via `ArcSwap`.
 pub struct RoutingSnapshot {
     pub cfg: Config,
     pub config_epoch: u64,
     pub route_rev: u64,
     pub lease_epoch: u64,
-    /// Always `None` whenever `routes` is non-empty (fail-closed structural guarantee).
+    /// Always `None` whenever `routes` is non-empty (fail-closed).
     pub default_exit: Option<Arc<ExitState>>,
     pub by_ip: HashMap<IpAddr, Arc<RouteEntry>>,
     pub by_key: HashMap<CompactString, Arc<RouteEntry>>,
@@ -119,7 +117,6 @@ pub struct RoutingSnapshot {
     pub dns_cache_disabled: bool,
     pub has_routes: bool,
     pub restored_from_snapshot: bool,
-    /// O(1) maintained count of active exits (`!manually_disabled && !policy_blocked`).
     active_exits: AtomicUsize,
 }
 
@@ -132,7 +129,6 @@ struct ReuseKey {
 }
 
 impl RoutingSnapshot {
-    /// Resolve route for transparent traffic by source IP (fail-closed).
     pub fn route_for_ip(&self, src: IpAddr) -> Result<ResolvedTarget, ProxyError> {
         let ip = unmap_ip(src);
         if self.has_routes {
@@ -163,14 +159,7 @@ impl RoutingSnapshot {
         })
     }
 
-    /// Resolve and authenticate a route for explicit SOCKS5 / HTTP CONNECT listeners (fail-closed).
-    ///
-    /// - In multi-route mode (`has_routes == true`), lookup is strictly confined to `by_key`
-    ///   (NEVER falls back to raw `self.exits`, preventing bypass of `policy_blocked` and `entity_sem`),
-    ///   and requires a non-empty password matching `route.explicit_password` (if set) or
-    ///   `cfg.explicit_auth_password` in constant time (`subtle`).
-    /// - In single-exit mode (`has_routes == false`), if `cfg.explicit_auth_password` is configured,
-    ///   constant-time password verification is also enforced.
+    /// Multi-route mode looks up `by_key` only (never `self.exits`) so `policy_blocked`/`entity_sem` cannot be bypassed.
     pub fn authenticate_explicit_route(
         &self,
         key: Option<&str>,
@@ -248,8 +237,6 @@ impl RoutingSnapshot {
         })
     }
 
-    /// Resolve route metadata by key without password check (internal/read-only inspection).
-    /// Strictly refuses falling back to bare `self.exits` when `has_routes == true`.
     pub fn route_for_key(&self, key: Option<&str>) -> Result<ResolvedTarget, ProxyError> {
         let clean = key.map(str::trim).filter(|s| !s.is_empty());
         if self.has_routes {
@@ -296,7 +283,6 @@ impl RoutingSnapshot {
                 .is_some_and(|s| !s.is_empty())
     }
 
-    /// O(1) active exit count (no full-table traversal or per-exit Mutex lock on hot paths).
     pub fn active_exit_count(&self) -> usize {
         self.active_exits.load(Ordering::Acquire)
     }
@@ -337,7 +323,6 @@ pub struct ResolvedTarget {
 }
 
 impl ResolvedTarget {
-    /// Effective `dns_empty_types` for this route (`Some(&[])` overrides non-empty top-level list).
     pub fn effective_dns_empty_types<'a>(&'a self, fallback: &'a [u16]) -> &'a [u16] {
         self.dns_empty_types
             .as_deref()
@@ -372,8 +357,6 @@ pub struct RouteRemoveSelector {
 pub struct RouteDeltaRequest {
     pub config_epoch: u64,
     pub lease_epoch: u64,
-    /// Marks this delta as coming from an authoritative control-plane sync,
-    /// lifting `restored_from_snapshot` renew-only mode.
     pub authoritative_sync: bool,
     pub upserts: Vec<Route>,
     pub removes: Vec<RouteRemoveSelector>,
@@ -410,7 +393,6 @@ pub struct StatsPayload {
     pub exits: Vec<ExitStats>,
 }
 
-/// Optional engine tuning / dependency injection for tests.
 pub struct EngineOptions {
     pub clock: Arc<dyn Clock>,
     pub snapshot_path: Option<PathBuf>,
@@ -431,8 +413,6 @@ impl Default for EngineOptions {
     }
 }
 
-/// Core multi-entity proxy engine holding lock-free `ArcSwap<RoutingSnapshot>`,
-/// shared buffer pool, DNS inflight semaphore, fleet circuit breaker, and events.
 pub struct ProxyEngine {
     snapshot: ArcSwap<RoutingSnapshot>,
     reload_mu: Mutex<()>,
@@ -464,7 +444,6 @@ impl ProxyEngine {
         Self::with_options(cfg, EngineOptions::default())
     }
 
-    /// Boot from a persisted `0600` `last_known_good` snapshot (sets `restored_from_snapshot=true`).
     pub fn from_snapshot_file(
         path: &Path,
         mut opts: EngineOptions,
@@ -560,9 +539,6 @@ impl ProxyEngine {
         self.snapshot.load_full()
     }
 
-    /// Atomically replace full config while preserving unchanged `ExitState`s
-    /// (DNS cache, `domain_table`, FSM health, counters, sticky DNS upstream).
-    /// On validation error, leaves the live `ArcSwap` untouched (fail-closed).
     pub fn apply_full_config(&self, cfg: Config) -> Result<ReloadReceipt, ProxyError> {
         let _guard = self.reload_mu.lock();
         let old = self.snapshot.load_full();
@@ -635,8 +611,7 @@ impl ProxyEngine {
             self.metrics.reloads_failed.fetch_add(1, Ordering::Relaxed);
             return Err(e);
         }
-        // Transactional commit: only mutate reused live ExitStates and fleet config
-        // AFTER full validation AND durable snapshot write have both succeeded.
+        // Mutate reused live exits only after both validation and durable snapshot write succeed.
         commit_pending_exit_mutations(pending, now_ms);
         next.recompute_active_exits();
         self.fleet.update_config(&next.cfg.fsm);
@@ -660,8 +635,6 @@ impl ProxyEngine {
         Ok(receipt)
     }
 
-    /// Incrementally upsert/remove routes with `config_epoch` and `lease_epoch` fencing.
-    /// Untouched `ExitState`s keep their full DNS cache, FSM health, and counters.
     pub fn apply_delta(&self, req: RouteDeltaRequest) -> Result<ReloadReceipt, ProxyError> {
         let _guard = self.reload_mu.lock();
         let old = self.snapshot.load_full();
@@ -686,7 +659,6 @@ impl ProxyEngine {
 
         let mut next_routes = old.cfg.routes.clone();
 
-        // Apply removes with per-route lease_epoch fencing.
         for rem in &req.removes {
             let rem_ip = match rem
                 .vm_ip
@@ -733,7 +705,6 @@ impl ProxyEngine {
             next_routes.retain(|r| !route_matches_selector(r, rem_ip, rem_key, rem_entity));
         }
 
-        // Apply upserts with per-route lease_epoch fencing and offline renew-only guard.
         for mut incoming in req.upserts {
             let inc_ip = if incoming.vm_ip.trim().is_empty() {
                 None
@@ -809,7 +780,6 @@ impl ProxyEngine {
 
         let mut next_cfg = old.cfg.clone();
         next_cfg.routes = next_routes;
-        // Delta removing the last route transitions cleanly to fail-closed empty state.
         if next_cfg.routes.is_empty() && next_cfg.proxy_url.trim().is_empty() {
             next_cfg.allow_empty_routes = true;
         }
@@ -957,8 +927,6 @@ impl ProxyEngine {
         Ok(exit.fsm.snapshot())
     }
 
-    /// Record passive or probe success against `exit`, emitting state transition events.
-    /// `MANUALLY_DISABLED` exits are NEVER resurrected.
     pub fn record_exit_success(&self, exit: &ExitState, allow_quarantine_recovery: bool) {
         let now_ms = self.clock.now_ms();
         let outcome = exit.fsm.record_success(now_ms, allow_quarantine_recovery);
@@ -986,12 +954,10 @@ impl ProxyEngine {
         }
     }
 
-    /// Record passive or probe failure against `exit`, coordinating `FleetCircuitBreaker`.
     pub fn record_exit_failure(&self, exit: &ExitState, kind: FailureKind, message: &str) {
         self.record_admitted_failure(exit, None, kind, message);
     }
 
-    /// `record_exit_failure` for a request admitted at `ExitFsm::round`.
     pub(crate) fn record_admitted_failure(
         &self,
         exit: &ExitState,
@@ -1089,8 +1055,6 @@ impl ProxyEngine {
         })
     }
 
-    /// Resolve a DNS query from `src_ip` (or default exit when single-exit mode).
-    /// Fail-closed when routes are configured and `src_ip` is unknown or exit unavailable.
     pub async fn resolve_dns(
         self: &Arc<Self>,
         query: &[u8],
@@ -1147,8 +1111,7 @@ impl ProxyEngine {
         };
         let mut half_open_guard = HalfOpenGuard::new(&target.exit, admission.acquired_half_open);
 
-        // Evaluated BEFORE `dns_cache.lookup` so routes sharing the same `exit_id`
-        // never contaminate each other's per-route `dns_empty_types` policy.
+        // Evaluate before `dns_cache.lookup` so routes sharing an `exit_id` keep isolated `dns_empty_types`.
         let empty_types = target.effective_dns_empty_types(&snap.dns_empty_types);
         if let Some(reply) = maybe_empty_type_override(query, empty_types)? {
             self.metrics
@@ -1193,7 +1156,6 @@ impl ProxyEngine {
                 .dns_cache_misses
                 .fetch_add(1, Ordering::Relaxed);
 
-            // Cold-miss singleflight: coalesce concurrent identical queries on the same exit.
             let engine_ref = Arc::clone(self);
             let exit_ref = Arc::clone(&target.exit);
             let q_vec = query.to_vec();
@@ -1293,7 +1255,6 @@ impl ProxyEngine {
             });
         }
 
-        // Non-cacheable query shape (e.g. non-standard EDNS options, multiple questions).
         self.metrics
             .dns_cache_misses
             .fetch_add(1, Ordering::Relaxed);
@@ -1567,11 +1528,9 @@ fn build_snapshot(
 
         if let Some(existing) = exits_by_reuse_key.get(&reuse_key) {
             if let Some(pm) = pending_mutations.get_mut(&reuse_key) {
-                // Stage OR'd flags on reused live exit without touching it before commit.
                 pm.tls_probe_required |= tls_probe;
                 pm.manual_disable |= manually_disabled;
             } else {
-                // Brand-new unexposed ExitState built during this snapshot only.
                 if tls_probe {
                     existing.tls_probe_required.store(true, Ordering::Relaxed);
                 }
@@ -1765,7 +1724,6 @@ fn build_snapshot(
         }
     }
 
-    // Fail-closed structural rule: default_exit is ONLY created when `routes` is empty.
     let default_exit = if !has_routes && !cfg.proxy_url.trim().is_empty() {
         let explicit = if cfg.proxy_id.trim().is_empty() {
             Some("default")
@@ -1780,7 +1738,6 @@ fn build_snapshot(
             cfg.manually_disabled,
         )?)
     } else {
-        // Still validate proxy_url if supplied alongside routes so malformed configs never slip through.
         if !cfg.proxy_url.trim().is_empty() {
             let _ = ParsedProxyUrl::parse(&cfg.proxy_url)?;
         }
@@ -1841,8 +1798,6 @@ fn commit_pending_exit_mutations(mutations: Vec<PendingExitMutation>, now_ms: u6
     }
 }
 
-/// RAII guard ensuring a single-flight `HALF_OPEN` trial ticket is always released
-/// if the caller exits early (e.g. cache hit, cancellation, capacity error, ambiguous domain).
 pub struct HalfOpenGuard<'a> {
     exit: &'a ExitState,
     armed: bool,
@@ -1860,8 +1815,7 @@ impl<'a> HalfOpenGuard<'a> {
         self.armed = false;
     }
 
-    /// The attempt went upstream. On a sole exit the retry slot is then spent even if no
-    /// result gets recorded (DNS does not record transport failures).
+    /// Once upstream is attempted on a sole exit, the retry slot is spent even if DNS does not record failures.
     fn upstream_tried(&mut self) {
         if self.exit.fsm.is_sole_exit() {
             self.armed = false;
@@ -1877,9 +1831,6 @@ impl Drop for HalfOpenGuard<'_> {
     }
 }
 
-/// Owned variant of `HalfOpenGuard` that can be constructed synchronously upon ticket
-/// acquisition, held across `.await` points, and moved into a spawned `async move` task
-/// so cancellation before first poll still releases `half_open_probe_in_flight`.
 pub struct OwnedHalfOpenGuard {
     exit: Arc<ExitState>,
     armed: bool,

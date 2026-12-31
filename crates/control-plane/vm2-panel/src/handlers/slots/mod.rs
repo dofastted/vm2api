@@ -108,6 +108,11 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
         ),
         (
             Method::Post,
+            "/api/panel/vms/:id/siwc/enabled",
+            post(sched::siwc_enabled),
+        ),
+        (
+            Method::Post,
             "/api/panel/vms/schedule/hold",
             post(sched::schedule_hold),
         ),

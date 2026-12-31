@@ -201,8 +201,6 @@ impl CcIdentity {
             || changed
     }
 
-    /// The flat IR intentionally drops vendor extensions. Carry only identity
-    /// fields actually present on this attempt's message through that conversion.
     pub fn project(&self, message: &Map<String, Value>) -> Option<CcMessageEcho> {
         let mut fields = select_fields(message);
         if let Some(meta) = message.get("metadata").and_then(Value::as_object) {

@@ -1,21 +1,3 @@
-//! Slot engine policy changes — the kernel switch wrap ↔ CRAG.
-//!
-//! * `POST /vms/:id/kernel-switch` (admin/panel-routes.mjs:3273): the job
-//!   record (`kernelSwitchJobs`: one running job per slot, 202 with the job,
-//!   `GET` returns the last job) around
-//! * `applySlotPolicyWithRuntime` / `…Locked` (:1991-2338): parse
-//!   (`parseSlotEnginePolicyPatch`, vm/slot-engine.mjs:820), maintenance when
-//!   the slot runs (`withSlotMaintenance`), CRAG licence projection for KVM,
-//!   seed files, persist (`persistSlotEnginePolicy`), CRAG subscription
-//!   release when leaving CRAG, lay out the dataplane, write the kernel
-//!   config, restart (Docker recreate / KVM kernel restart), the deferred-CRAG
-//!   path (licence not yet granted → stopped, not an error), watchdog and
-//!   circuit reset, `runtime_start_failed` on failures with rollback of the
-//!   policy when the new dataplane cannot be laid out.
-//! * `POST /vms/slot-policy` (:6057): the same operation over many slots.
-//!
-//! The exit is never touched: no step here reads or writes `vm.proxy`.
-
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -30,7 +12,6 @@ use crate::vm_file::Patch;
 
 use super::{BoxFut, SlotLifecycle, StartOpts, StepError};
 
-/// The parsed policy patch (`parseSlotEnginePolicyPatch(...).patch`), in Node's key order.
 pub type PolicyPatch = JsObject;
 
 fn lower_trim(v: Option<&JsValue>) -> String {
@@ -40,7 +21,6 @@ fn lower_trim(v: Option<&JsValue>) -> String {
     }
 }
 
-/// `parseSlotEnginePolicyPatch(body)`.
 pub fn parse_slot_engine_policy_patch(body: &JsObject) -> Result<PolicyPatch, String> {
     let keys = [
         "inference_engine",
@@ -125,7 +105,6 @@ pub fn parse_slot_engine_policy_patch(body: &JsObject) -> Result<PolicyPatch, St
     Ok(patch)
 }
 
-/// `applySlotEnginePatch(vm, patch)` (vm-registry.mjs:704).
 pub fn apply_slot_engine_patch(vm: &mut JsObject, patch: &PolicyPatch) {
     for k in [
         "inference_engine",
@@ -144,44 +123,31 @@ pub fn apply_slot_engine_patch(vm: &mut JsObject, patch: &PolicyPatch) {
     }
 }
 
-/// `resolveInferenceEngine(vm, routing)` for a Claude slot (always `rust`).
 fn engine_of(vm: &JsValue, routing: &JsValue) -> &'static str {
     let _ = (vm, routing);
     "rust"
 }
 
-/// A failed layout: `(code, message)` as Node's `{ code, error }`.
 pub type LayoutFailure = (Option<String>, Option<String>);
-/// `restartRustKernel` result: `(ok, code, error)`.
 pub type KernelRestart = (bool, Option<String>, Option<String>);
 
-/// What `materializeSlotDataplane` / `restartRustKernel` / the CRAG subscription
-/// report (the execution layer: rust/slotexec, S8).
 pub trait KernelSwitchRuntime: Send + Sync {
-    /// `projectCragUniversalVm(project, desired)` for a KVM slot switching to (another) CRAG.
     fn project_crag_license<'a>(&'a self, desired: &'a JsObject) -> BoxFut<'a, Result<(), String>>;
-    /// `initializeSlotSeedFiles(project, desired, slotHost(desired), { routing })`.
     fn initialize_seed<'a>(&'a self, desired: &'a JsObject) -> BoxFut<'a, Result<(), ()>>;
-    /// `materializeSlotDataplane(project, saved, dataplane, { routing })` → `Err((code, message))`.
     fn materialize_dataplane<'a>(
         &'a self,
         saved: &'a JsObject,
         dataplane: &'a str,
     ) -> BoxFut<'a, Result<(), LayoutFailure>>;
-    /// `writeKernelConfig(project, saved, { routing })`.
     fn write_kernel_config<'a>(&'a self, saved: &'a JsObject) -> BoxFut<'a, ()>;
-    /// `restartRustKernel(slotExec(...), { bindSubscription })` → `(ok, code, error)`.
     fn restart_kernel<'a>(
         &'a self,
         saved: &'a JsObject,
         bind_subscription: bool,
     ) -> BoxFut<'a, KernelRestart>;
-    /// `cragSubscription.releaseStoppedBinding` is configured.
     fn release_supported(&self) -> bool {
         false
     }
-    /// `cragSubscription.releaseStoppedBinding(saved, { stop })`; the stop
-    /// callback is the orchestrator's. `Err(code)` on refusal.
     fn release_stopped_binding<'a>(
         &'a self,
         saved: &'a JsObject,
@@ -191,16 +157,13 @@ pub trait KernelSwitchRuntime: Send + Sync {
     }
 }
 
-/// `releaseStoppedBinding` result.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReleaseOutcome {
     pub released: bool,
-    /// The subscription asked the caller to stop the slot first (it did).
     pub needs_stop: bool,
     pub reclaim_pending: bool,
 }
 
-/// The switch jobs of a control plane (`kernelSwitchJobs`).
 #[derive(Default)]
 pub struct SwitchJobs(Mutex<BTreeMap<String, JsObject>>);
 
@@ -223,7 +186,6 @@ impl SwitchJobs {
     }
 }
 
-/// Result of `applySlotPolicyWithRuntime` (the fields the routes read).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PolicyResult {
     pub ok: bool,
@@ -260,28 +222,19 @@ fn deferred_code(code: &str) -> bool {
         )
 }
 
-/// Inputs of one switch (the panel resolves them).
 #[derive(Clone)]
 pub struct SwitchCtx {
     pub runtime: std::sync::Arc<dyn KernelSwitchRuntime>,
-    /// The routing before and after (equal for a per-slot switch).
     pub previous_routing: JsValue,
     pub routing: JsValue,
     pub bind_subscription: bool,
-    /// `releaseBinding` (default: the patch carries `dataplane`).
     pub release_binding: Option<bool>,
-    /// `maintenance: true`: the caller already holds the slot under maintenance (the batch
-    /// dataplane switch nests `withSlotMaintenance` over every running slot), so the switch
-    /// does not take its own hold.
+    /// True when caller already holds maintenance (batch switch); avoids taking a nested hold.
     pub maintenance: bool,
-    /// `cragLicenseProjected: true`: the caller already projected the KVM CRAG license
-    /// (`projectKvmCragSwitchLicense` before changing the routing).
     pub crag_license_projected: bool,
 }
 
 impl SlotLifecycle {
-    /// `POST /vms/:id/kernel-switch`: validate, record a running job, run it.
-    /// Returns the job as answered (202); `run` completes the job record.
     pub async fn kernel_switch(
         self: &std::sync::Arc<Self>,
         id: &str,
@@ -397,7 +350,6 @@ impl SlotLifecycle {
         Ok(answered)
     }
 
-    /// `POST /vms/slot-policy` over `ids` (or every slot): one result per slot.
     pub async fn apply_slot_policy_many(
         self: &std::sync::Arc<Self>,
         ids: &[String],
@@ -421,7 +373,6 @@ impl SlotLifecycle {
         out
     }
 
-    /// `applySlotPolicyWithRuntime(id, patch, options)` (the caller holds the slot queue).
     pub async fn apply_slot_policy(
         &self,
         id: &str,
@@ -521,7 +472,6 @@ impl SlotLifecycle {
             .unwrap_or("")
             .to_string();
         let was_running = current.get("status").and_then(JsValue::as_str) == Some("running");
-        // projectKvmCragSwitchLicense
         if !ctx.crag_license_projected
             && is_kvm_runtime(&des_v)
             && target_dp == "crag"
@@ -559,7 +509,7 @@ impl SlotLifecycle {
         let mut reclaim_pending = false;
         if release_requested {
             let mut release = ctx.runtime.release_stopped_binding(&saved).await;
-            // A running slot keeps its seat until it is confirmed stopped: stop it, then release.
+            // Running CRAG slots hold their seat until confirmed stopped; stop first, then retry release.
             if was_running
                 && matches!(&release, Err(c) if c == "crag_subscription_stop_unconfirmed")
             {
@@ -611,7 +561,7 @@ impl SlotLifecycle {
                 };
                 if let Err((code, err)) = ctx.runtime.materialize_dataplane(&saved, &dp).await {
                     if !stopped_for_release && !released {
-                        // Pin the previous effective kernel and park the slot.
+                        // Pin previous effective kernel and park the slot on unconfirmed release.
                         let mut back = JsObject::new();
                         back.set(
                             "dataplane",
@@ -721,7 +671,6 @@ impl SlotLifecycle {
                 }
             }
             self.deps.watchdog.reset(id);
-            // resetVmCircuit
             self.deps.scheduler.unrest_node(&format!("claude_vm:{id}"));
             let key = saved
                 .get("claude")
@@ -803,7 +752,6 @@ impl SlotLifecycle {
         .unwrap_or_else(|| saved.clone())
     }
 
-    /// `restartFailed(result)`: `markUnschedulable(..., 'runtime_start_failed', { code })`.
     async fn restart_failed(
         &self,
         id: &str,
@@ -869,9 +817,6 @@ fn obj_to_policy(id: &str, o: &JsObject) -> PolicyResult {
     }
 }
 
-/// `redactSecrets(text)` of vm/slot-recovery.mjs:90 (the one the kernel-switch
-/// and migration routes import): URL credentials, bearer tokens, `key=value`
-/// secrets and `sk-…` keys masked.
 pub fn redact_secrets(text: &str) -> String {
     use std::sync::LazyLock;
     static URL_CRED: LazyLock<regex::Regex> =

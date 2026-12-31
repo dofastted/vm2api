@@ -61,8 +61,7 @@ pub(super) fn resolve_ws_turn_replay(
     api_key_id: &str,
     account_for_vm: impl FnOnce(&str) -> Option<CompactString>,
 ) -> Result<WsTurnReplayResolution, serde_json::Value> {
-    // Fall back only on a connection miss. A rejected snapshot must never
-    // resolve to a different process-wide turn with the same response ID.
+    // Only fall back to global store on a connection miss, never after rejecting a local snapshot.
     let implicit = replay.implicit_global(body_map, is_warmup);
     if let Some(id) = body_map
         .get("previous_response_id")
@@ -72,7 +71,6 @@ pub(super) fn resolve_ws_turn_replay(
         .or_else(|| implicit.map(|(id, _)| id))
     {
         let metadata = prev_store.metadata(id).ok_or_else(ws_previous_not_found)?;
-        // The store derives input_audio from expanded items, including new warmup audio.
         if implicit.is_some_and(|(_, expected)| {
             expected.api_key_id != metadata.api_key_id
                 || expected.root_session_id != metadata.root_session_id
@@ -85,8 +83,6 @@ pub(super) fn resolve_ws_turn_replay(
         {
             return Err(ws_previous_not_found());
         }
-        // A replacement is complete in this frame. Do not ask the global store to
-        // prepend the old turn, and record the new response as a local snapshot.
         let replacement = implicit.is_some() && replay.is_codex_replacement(body_map);
         if implicit.is_some() && !replacement {
             body_map.insert("previous_response_id".into(), json!(id));
@@ -131,11 +127,8 @@ pub(super) fn remember_ws_turn_replay(
 ) {
     // Commit the window only when its response is recorded, never on a failed request.
     replay.last_codex_window = if is_warmup { None } else { window };
-    // A turn admitted via `PreviousResponseStore` fallback keeps its raw delta `input` and
-    // omits prior defaults (`tools`, etc.) in `body_map` because `execute_unified` expands them
-    // in Flat IR. Recording that unexpanded delta into `WsConnectionReplay` would cause Turn 3
-    // to hit the truncated connection snapshot, strip `previous_response_id`, and silently drop
-    // Turn 1 history/defaults. Advance the implicit chain using only the global reference.
+    // Never record an unexpanded PreviousResponseStore fallback delta into local replay:
+    // Turn 3 would hit the truncated local snapshot and silently drop Turn 1 history/defaults.
     if used_prev_store_fallback {
         replay.remember_global(id.into(), metadata);
         return;
@@ -181,8 +174,7 @@ async fn handle_ws_incoming_message(
         }
         Some(Ok(WsMessage::Pong(_))) => WsIngressAction::Continue,
         Some(Ok(WsMessage::Close(_))) => {
-            // Tungstenite queued the reply while reading Close. Dropping the
-            // socket here without driving the sink makes peers observe 1006.
+            // Flush queued Close reply before dropping the socket so peers do not observe 1006.
             let _ = tokio::time::timeout(std::time::Duration::from_secs(1), socket.flush()).await;
             WsIngressAction::Closed
         }
@@ -729,9 +721,6 @@ async fn run_responses_ws_session(
             }
         };
 
-        // Handle `"generate": false` warmup frame (`store !== true`): synthesize bare JSON warmup
-        // events and store warmup directives/items in both `PreviousResponseStore` and connection
-        // `WsConnectionReplay` for Turn 2 continuation.
         if is_warmup {
             let mut parsed = match OpenAiResponsesWireParser.parse(&normalized_bytes, &turn_headers)
             {
@@ -991,8 +980,6 @@ async fn run_responses_ws_session(
                                             && let Some(tok) = stream_resp.cancel_token.as_ref()
                                         {
                                             tok.cancel();
-                                            // Keep reading upstream terminal frame (with real usage)
-                                            // until the pump finishes or our safety ceiling expires.
                                             cancel_deadline = Some(
                                                 tokio::time::Instant::now()
                                                     + std::time::Duration::from_millis(

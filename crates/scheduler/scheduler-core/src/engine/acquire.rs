@@ -1,6 +1,6 @@
 use super::{
-    CodexTurn, SELECTION_PROBE_LIMIT, SchedulerEngine, SelectionProbeBudget, WaitablePoolPlan,
-    combine_req_deadline, compute_dynamic_retry_after, remaining_deadline_ms,
+    CodexTurn, SchedulerEngine, SelectionProbeBudget, WaitablePoolPlan, combine_req_deadline,
+    compute_dynamic_retry_after, remaining_deadline_ms,
 };
 use crate::admission::{self, AdmittedCandidate};
 use crate::affinity;
@@ -78,9 +78,6 @@ impl SchedulerEngine {
         }
     }
 
-    /// Turn the rows loaded at startup back into this session's sticky records.
-    /// They carry no caller, so the first authorized session with that ID takes
-    /// each row once. Child agents need a verified parent and stay on hints.
     fn restore_session_sticks(&self, snap: &IndexedSnapshot, req: &AcquireRequest, now: u64) {
         if self.route_hints.is_empty()
             || req.is_ephemeral_probe
@@ -142,12 +139,10 @@ impl SchedulerEngine {
         Ok(())
     }
 
-    /// `/internal/v1/schedule/acquire`
     pub async fn acquire(&self, req: AcquireRequest) -> Result<AcquireResponse, ScheduleError> {
         self.acquire_with_deadline(req, None).await
     }
 
-    /// `/internal/v1/schedule/acquire` bounded by an explicit caller deadline.
     pub async fn acquire_with_deadline(
         &self,
         req: AcquireRequest,
@@ -166,7 +161,6 @@ impl SchedulerEngine {
         self.acquire_inner(req, false, Some(deadline), turn).await
     }
 
-    /// `/internal/v1/schedule/explain` (strictly read-only dry-run; never blocks SessionGate).
     pub async fn explain(&self, req: AcquireRequest) -> Result<ExplainResponse, ScheduleError> {
         match self.acquire_inner(req, true, None, None).await {
             Ok(resp) => Ok(ExplainResponse {
@@ -323,7 +317,6 @@ impl SchedulerEngine {
             &req.api_key_scope.api_key_id,
             parent,
         );
-        // Removed VMs can still have draining leases, but no longer own parents in this pool.
         let config = self.config.load();
         // Before commit only the lease can link the caller's raw ID to a derived ID.
         for lease in self.leases.iter() {
@@ -349,15 +342,12 @@ impl SchedulerEngine {
                     parent: lease.ancestors.clone(),
                 }))
             } else if let Some(ancestor) = lease.ancestors.as_ref().and_then(|p| p.find(parent)) {
-                // A sibling inherits only the path up from its declared parent.
                 Some(ancestor)
             } else {
                 continue;
             };
             return (root.session_id != req.session_id).then(|| (root.clone(), path));
         }
-        // A completed intermediate is only a link. Authority comes from the
-        // root's live leases (including descendants) or its recently finished turn.
         let (root, path) = self
             .session_links
             .get(&key)
@@ -390,8 +380,7 @@ impl SchedulerEngine {
         retained.then_some((root, path))
     }
 
-    // Consume even on an uncontended retry. Another turn with the same session
-    // but different history cannot take this one-shot hint.
+    // Consume even on uncontended retry so a different history cannot reuse this one-shot hint.
     fn take_cancelled_turn(&self, key: &ScopedSessionKey, turn: Option<CodexTurn>) -> bool {
         let Some(CodexTurn::Text { current, previous }) = turn else {
             return false;
@@ -411,8 +400,6 @@ impl SchedulerEngine {
         live
     }
 
-    // Message IDs can name server output. The only parallel destination is the
-    // very same grant, on a separate kernel connection, with ordinary capacity.
     #[allow(clippy::too_many_arguments)]
     async fn try_codex_branch(
         &self,
@@ -441,7 +428,6 @@ impl SchedulerEngine {
             if saved.history != prefix || saved.holder.is_none() != interrupted {
                 return Ok(None);
             }
-            // A matching uncontended request consumes the proof as well.
             turns
                 .remove(key)
                 .expect("entry checked under the same lock")
@@ -513,8 +499,7 @@ impl SchedulerEngine {
         else {
             return Ok(None);
         };
-        // The board and local CAS both consult this limit. A parallel branch
-        // cannot spend sticky overflow, evict seats, or join a capacity queue.
+        // A parallel branch cannot spend sticky overflow, evict seats, or join a capacity queue.
         let mut node = candidate.node_cfg.clone();
         node.capacity.sticky_overflow = 0;
         let cand = AdmittedCandidate {
@@ -531,7 +516,10 @@ impl SchedulerEngine {
             req.machine_id.is_some(),
             req.session_id_source.clone(),
         );
-        let mut budget = SelectionProbeBudget::default();
+        let mut budget = SelectionProbeBudget {
+            limit: 1,
+            ..Default::default()
+        };
         let reserve = self.try_reserve_candidate(
             &mut budget,
             &mut explain,
@@ -609,7 +597,6 @@ impl SchedulerEngine {
             .ensure_fresh_snapshot(req.min_config_version, req_deadline)
             .await?;
 
-        // 1. Fail-Closed authorization on origin_pool_id + trusted JEV downgrade pool check.
         let origin_pool = snap.resolve_authorized_pool(&req.origin_pool_id, &req.api_key_scope)?;
         let (start_pool, is_downgraded) = match req
             .jev_downgrade_pool_id
@@ -624,13 +611,11 @@ impl SchedulerEngine {
         };
 
         let start_pool = snap.request_pool(start_pool, &req);
-        // The gate is scoped to the entry pool. Preserve the declared ID for every
-        // fallback, switch and queue handoff to verify in its own namespace.
+        // SessionGate is scoped to the entry pool; keep declared parent ID for fallback/switch/handoff to verify.
         let gate_parent = self
             .verified_parent(&req, start_pool, self.now_ms())
             .map(|key| key.session_id);
 
-        // 2. Admin diagnostic pin_node_key bypass (strictly requires is_admin_diagnostic=true).
         if let Some(pin_key) = req.pin_node_key.as_deref().filter(|s| !s.is_empty()) {
             if !req.is_admin_diagnostic {
                 return Err(ScheduleError::Forbidden(
@@ -642,9 +627,7 @@ impl SchedulerEngine {
                 .await;
         }
 
-        // 3. Entry Atomic FIFO SessionGate (before any slot reservation).
-        //    Empty/whitespace `session_id` bypasses SessionGate (matching sticky/recent-session
-        //    guards) so sessionless requests never serialize an entire `(pool, model_family)`.
+        // Empty/whitespace session_id bypasses SessionGate so sessionless requests never serialize a pool.
         let has_session_id = !req.session_id.trim().is_empty();
         let gate_key = ScopedSessionKey::for_api_key(
             &start_pool.id,
@@ -737,7 +720,6 @@ impl SchedulerEngine {
                 let first_wait_ms = self
                     .early_spill_wait_ms(&snap, start_pool, &gate_key, &req)
                     .filter(|_| allow_gate_overflow)
-                    // Keep the normal FIFO enqueue and the mandatory switch buffer.
                     .map(|wait| if resuming { 1 } else { wait })
                     .filter(|wait| {
                         wait.saturating_add(start_pool.slot_switch_enqueue_buffer_ms.max(1))
@@ -845,8 +827,6 @@ impl SchedulerEngine {
             None
         };
 
-        // R5: a SessionGate overflow moves the turn onto a stand-in slot, so it is a slot switch
-        // and waits out the enqueue buffer before it may be dispatched.
         if let Some(holder_node) = session_gate_overflow_node {
             let Some(sw) = self
                 .enter_slot_switch(
@@ -884,9 +864,6 @@ impl SchedulerEngine {
                 return overflow;
             }
 
-            // A statically eligible stand-in can still be rejected at runtime. Resume the
-            // original FIFO wait with the remaining budget (caller deadline for Claude tool
-            // continuations when set, otherwise the SessionGate budget).
             let wait_deadline = if is_claude_tool_continuation {
                 req_deadline.or(gate_deadline)
             } else {
@@ -927,14 +904,11 @@ impl SchedulerEngine {
         .await
     }
 
-    /// `/internal/v1/schedule/switch`: Single-RTT atomic slot switch during Try Loop.
-    /// Releases ONLY the old VM slot, records error / runs poison detection, triggers O(1) handoff,
-    /// and inherits the exact immutable `(gate_key, gate_token)` WITHOUT releasing SessionGate!
+    /// Single-RTT slot switch: releases only the old VM slot and inherits `(gate_key, gate_token)` without releasing SessionGate.
     pub async fn switch(&self, req: SwitchRequest) -> Result<AcquireResponse, ScheduleError> {
         self.switch_with_deadline(req, None).await
     }
 
-    /// `/internal/v1/schedule/switch` bounded by an explicit caller deadline.
     pub async fn switch_with_deadline(
         &self,
         req: SwitchRequest,
@@ -944,8 +918,6 @@ impl SchedulerEngine {
             .await
     }
 
-    /// Snapshot attempt diagnostics after attribution, before the next lease may wait
-    /// for the very cooldown that the failed attempt created.
     pub async fn switch_with_observer(
         &self,
         mut req: SwitchRequest,
@@ -963,7 +935,6 @@ impl SchedulerEngine {
             return Ok(reply);
         }
 
-        // 1. Pop old lease, free ONLY its node slot, and re-arm its immutable GateHoldGuard.
         let (old_lease, gate_guard) = self.release_node_slot_keeping_gate(&req.release_lease_id)?;
         if matches!(
             *old_lease.lifecycle.lock(),
@@ -973,8 +944,7 @@ impl SchedulerEngine {
             return Err(ScheduleError::SessionInFlight);
         }
 
-        // 2. Apply failure attribution & poison detection BEFORE waking waiters on the failed node
-        //    so any new cooldown/sink is already visible to woken waiters!
+        // Apply failure attribution BEFORE waking waiters on the failed node so cooldown/sink is visible.
         let failure_snap = self.config.load();
         if let FailureVerdict::PoisonAbort(reason) =
             self.apply_failure_with_health(&old_lease, &req.failure, failure_snap.as_ref(), now)
@@ -984,15 +954,10 @@ impl SchedulerEngine {
         }
 
         after_attribution();
-        // Now schedule any new cooldown wakeup & trigger O(1) handoff for the freed node.
         self.schedule_node_wakeup_if_needed(&old_lease.node_key, now);
         self.try_handoff_for_node(&old_lease.node_key);
 
-        // If failure made the node permanently/auth-unavailable (permanent ban / auth_error /
-        // unschedulable), disconnect all sticky sessions and machine bindings pinned to it
-        // immediately. A transient ban (30s on 5xx) is a slot switch for *this* request only: the
-        // node comes back by itself, so the other sessions pinned to it keep their affinity. Same
-        // rule as the release path (#4495); the switching lease's own pins are unbound below.
+        // Evict all pins on permanent/auth unavailability only; a 30s transient ban keeps other sessions' affinity.
         let hard_unavail = self.is_node_hard_exclude_unavailable(
             &old_lease.node_key,
             Some(failure_snap.as_ref()),
@@ -1002,40 +967,28 @@ impl SchedulerEngine {
             self.unbind_sticks_for_unavailable_node(None, &old_lease.node_key);
         }
 
-        // Transient ban is read before any later bookkeeping so the switch cause reflects the
-        // failure that was just applied (R4: ban-triggered switches go through the switch queue).
         let old_node_banned = self
             .nodes
             .get(&old_lease.node_key)
             .is_some_and(|rt| rt.inner.lock().has_transient_ban());
 
-        // 4-in-1 atomic sticky unbind (L1 session + held_seats + L2 machine) + watermark bump on node faults.
         let eff_class = health::infer_error_class(&req.failure);
         let is_c_class_soft =
             health::is_c_class_soft_backoff_failure(old_lease.node_type, &req.failure);
         let node_fault = !health::is_request_scoped_failure(old_lease.node_type, &req.failure)
-            // A 401 from a lease that began before the slot's latest OAuth rotation reports the
-            // token that rotation replaced (#4740), so it is not a fault of this node.
             && !self.is_stale_rotation_credential_rejection(&old_lease, &req.failure, now);
-        // A slot that is only parked or in C-class soft backoff keeps its quality score and sticky pins.
         let penalise = node_fault
             && !is_c_class_soft
             && !health::is_kernel_local_cooldown(old_lease.node_type, &req.failure);
         if penalise {
-            // R7: the failed attempt counts against the old node's quality EWMA.
             self.record_quality(&old_lease.node_key, false, None);
         }
         if penalise && !old_lease.strict_session_overflow && !old_lease.is_ephemeral_probe {
             self.unbind_lease_sticks_on_fault(&old_lease, now);
         }
 
-        // Exclude the failed node on the next attempt:
-        // - Hard faults (`PermanentBan`, `AuthError`, hard-unschedulable, or request/model mismatch)
-        //   go into permanent `exclude_nodes`.
-        // - Transient faults (429/529/503/timeout/quota, including R1 30s transient bans) go into
-        //   `transient_tried_nodes` so Pass 1 skips them across all pools, while Pass 2
-        //   (`PoolAdmissionQueue` wait) clears `transient_tried_nodes` to allow cooled/unbanned
-        //   accounts to wake and serve the request!
+        // Hard faults go into permanent `exclude_nodes`; transient faults go into `transient_tried_nodes`
+        // (skipped in Pass 1, cleared in Pass 2 queue wait so cooled/unbanned accounts can wake).
         let hard_exclude_unavail = self.is_node_hard_exclude_unavailable(
             &old_lease.node_key,
             Some(failure_snap.as_ref()),
@@ -1064,7 +1017,6 @@ impl SchedulerEngine {
                 .push(old_lease.node_key.clone());
         }
 
-        // 3. Plan & reserve holding the EXACT same SessionGate!
         let snap = self
             .ensure_fresh_snapshot(req.next_attempt.min_config_version, req_deadline)
             .await?;
@@ -1139,8 +1091,6 @@ impl SchedulerEngine {
                 .await;
         }
 
-        // R4/R5: the switch ticket waits out the enqueue buffer (after the 4-in-1 reset above)
-        // before it may be dispatched to a new slot.
         let cause = if old_node_banned {
             SlotSwitchCause::TransientBan
         } else if eff_class == scheduler_proto::ErrorClass::RateLimit429
@@ -1188,9 +1138,7 @@ impl SchedulerEngine {
         .await
     }
 
-    /// R5 enqueue buffer: a slot-switch ticket is not dispatchable until
-    /// `slot_switch_enqueue_buffer_ms` (never less than 1ms) has passed. The ticket sits in no
-    /// queue while buffering, so no handoff can pick it up early.
+    /// Slot-switch enqueue buffer (>= 1ms); sits outside any queue so no handoff can pick it up early.
     async fn enter_slot_switch(
         &self,
         pool: &PoolConfig,
@@ -1304,8 +1252,6 @@ impl SchedulerEngine {
             Some(&self.account_caps),
         );
         if codex {
-            // Same-session FIFO, not Scenario C (other sessions occupying a sticky node).
-            // Only a matched cancellation can shorten this grace period.
             return admitted
                 .iter()
                 .any(|candidate| {
@@ -1555,9 +1501,6 @@ impl SchedulerEngine {
         }
     }
 
-    /// The daily image limit is what keeps every account in `pools` from taking `req`, so neither
-    /// a queue nor a retry before the day resets can help. False while any account is usable,
-    /// cooling down, or blocked by something that lifts on its own.
     fn daily_image_limit_exhausted(
         &self,
         snap: &IndexedSnapshot,
@@ -1626,8 +1569,7 @@ impl SchedulerEngine {
         slot_switch: Option<SlotSwitchExplain>,
         req_deadline: Option<tokio::time::Instant>,
     ) -> Result<AcquireResponse, ScheduleError> {
-        // With a shared board only one queue may grant capacity. Keep the session
-        // gate across wakeups, but never hold a node slot while asleep.
+        // Shared board: keep SessionGate across wakeups, but never hold a node slot while asleep.
         let board = self.execution.get().filter(|_| !dry_run);
         let mut events = board.map(|b| b.listen());
         let mut immediate;
@@ -1703,8 +1645,6 @@ impl SchedulerEngine {
                     let budget = queue_deadline.or(req_deadline);
                     let end = tokio::time::Instant::now() + Duration::from_secs(3);
                     let deadline = budget.map_or(end, |d| d.min(end));
-                    // Even a negative, closed or timed-out read must restore the recovery
-                    // queue skipped on the first pass. Admission checks the live balance.
                     let _ = tokio::time::timeout_at(deadline, check.changed()).await;
                     if budget.is_some_and(|d| tokio::time::Instant::now() >= d) {
                         return result;
@@ -1716,8 +1656,6 @@ impl SchedulerEngine {
                 tracing::debug!(target: "gateway_execution::deferred_seats",
                     request_id = %req.request_id, count = probes.deferred_seats);
             }
-            // The local home wait can span many syncs. Replan once after that
-            // wait, keeping the ordinary single refresh for a race during selection.
             let just_waited = probes.spill_waited && !spill_waited;
             if probes.snapshot_changed
                 && (just_waited || !refreshed)
@@ -1731,7 +1669,6 @@ impl SchedulerEngine {
                 }
                 spill_waited = probes.spill_waited;
                 carried = probes.carried.take();
-                // The replan may still use them, and nobody offers them again soon.
                 turns = std::mem::take(&mut probes.turns);
                 tracing::debug!(target: "gateway_execution::replan", request_id = %req.request_id);
                 continue;
@@ -1764,8 +1701,7 @@ impl SchedulerEngine {
                     tokio::time::Instant::now() + Duration::from_millis(start_pool.queue_wait_ms);
                 req_deadline.map_or(end, |d| d.min(end))
             });
-            // A replan can find only blocked nodes. Return the unbound slot
-            // before sleeping, within the same deadline as the next claim.
+            // Return any carried unbound permit before sleeping if replan found only blocked nodes.
             if probes.carried.is_some()
                 && !matches!(
                     tokio::time::timeout_at(deadline, probes.release_carried()).await,
@@ -1786,15 +1722,12 @@ impl SchedulerEngine {
                 waiter = board.and_then(|b| b.waiter());
             }
             if let Some(w) = waiter.as_mut() {
-                // Joining the line checks the board again, so an unprobed node
-                // with a free unit is offered at once.
                 for key in std::mem::take(&mut probes.unprobed) {
                     probes.block_full(&key);
                 }
                 w.update_full(&probes.blocked, &probes.full);
             }
-            // Subscribe before probing. A release between the last failed
-            // command and recv remains queued. Lag requires one fresh scan.
+            // Subscribe before probing so releases between the last failed claim and recv stay queued.
             let began = Instant::now();
             let (mut unrelated, mut deferred) = (0_u64, 0_u64);
             let cause = loop {
@@ -1802,9 +1735,7 @@ impl SchedulerEngine {
                     return Err(failure);
                 }
                 use tokio::sync::broadcast::error::RecvError;
-                // Pending local probes have no Redis owner yet. Cancellation
-                // must wake only requests waiting on a relevant node, without
-                // consuming a second queue position or extending the deadline.
+                // Pending local probes have no Redis owner yet; cancellation wakes relevant waiters without consuming a queue turn.
                 let notice = if probes.pending_roots.is_empty() {
                     tokio::time::timeout_at(deadline, rx.recv()).await
                 } else {
@@ -1823,8 +1754,6 @@ impl SchedulerEngine {
                     Ok(Ok(key)) if !key.is_empty() && !probes.is_blocked(&key) => {
                         unrelated += 1;
                     }
-                    // A returning session may fit where the waiter chosen for this
-                    // release cannot, so it does not wait for its turn.
                     Ok(Ok(key))
                         if !key.is_empty()
                             && !probes.returning.contains(&key)
@@ -1863,8 +1792,6 @@ impl SchedulerEngine {
         req_deadline: Option<tokio::time::Instant>,
         probe_budget: &mut SelectionProbeBudget,
     ) -> Result<AcquireResponse, ScheduleError> {
-        // A gate or spill wait can span a control-plane sync. Keep the gate's
-        // namespace, but re-authorize and plan against the published snapshot.
         let current = self.config_snapshot();
         let (snap, start_pool) = if snap.config_version() == current.config_version() {
             (snap, start_pool)
@@ -1881,6 +1808,7 @@ impl SchedulerEngine {
             };
             (current.as_ref(), current.request_pool(pool, req))
         };
+        probe_budget.limit = snap.raw.nodes.len();
         let is_slot_switch = slot_switch.is_some();
         let mut explain = DecisionExplain::new(
             &req.request_id,
@@ -1917,9 +1845,7 @@ impl SchedulerEngine {
         if !dry_run {
             self.restore_session_sticks(snap, req, now);
         }
-        // The issuing slot can be in an authorized fallback pool even after the
-        // parent's seat expires. Use the declared parent for routing only, and
-        // keep the independently verified root for admission and queue counts.
+        // Use declared parent for routing only; keep independently verified root for admission and queue counts.
         let continuation_home = req.codex_response_node.clone().or_else(|| {
             req.parent_session_id
                 .as_deref()
@@ -1938,13 +1864,9 @@ impl SchedulerEngine {
                     self.resolve_parent_node_key(Some(&key), &req.origin_pool_id, now)
                 })
         });
-        // Keep the actual pool's admission, model and prompt policy on every pass.
-        // Never follow a configured fallback outside this key's explicit union.
         let routes = &req.api_key_scope.resource_routes;
         let mut passes = Vec::with_capacity(routes.len());
         if is_downgraded && !routes.is_empty() {
-            // Only the independently verified JEV pool participates. Admission checks
-            // channel grants, owner and model for both initial selection and queue wakes.
             for channel in [false, true] {
                 let mut pass = start_pool.clone();
                 pass.members
@@ -2108,8 +2030,7 @@ impl SchedulerEngine {
                         }
                     },
                 );
-            // Recheck after the FIFO grace period and switch buffer. Losing a free seat
-            // must resume FIFO, not select a degraded account or a fallback pool early.
+            // Recheck after FIFO grace/switch buffer; losing a free seat resumes FIFO rather than falling back early.
             if let Some(holder) = &session_gate_overflow_node
                 && req.self_contained_responses
             {
@@ -2120,8 +2041,7 @@ impl SchedulerEngine {
                         .is_some_and(|(_, _, node, committed, _, _)| committed && node == *holder);
                 admitted.retain(|candidate| still_busy && Self::healthy_codex_stand_in(candidate));
             }
-            // Exempt the request's own (or parent's) already-held idle seat from its per-request
-            // `occupied_seats` view so a session family never treats its own seat as foreign-full.
+            // Exempt own/parent held idle seat from `occupied_seats` so a session family never sees itself as foreign-full.
             if !req.is_ephemeral_probe && !admitted.is_empty() {
                 for cand in &mut admitted {
                     if cand.metrics.occupied_seats > 0 {
@@ -2165,8 +2085,6 @@ impl SchedulerEngine {
                 explain.excluded.extend(excluded);
             }
             explain.admitted_before_rank |= !admitted.is_empty();
-            // With no live binding (e.g. after a restart), an audio exclusion cannot
-            // establish that a different slot owns the continuation.
             if req.input_audio
                 && req.is_tool_continuation
                 && continuing_node.is_none()
@@ -2212,15 +2130,11 @@ impl SchedulerEngine {
                     explain.note(AffinityWhy::SessionSpillBusy, holder_nk);
                 }
 
-                // Derived stateless sessions (`derived_*`) may skip FIFO `SessionGate` queuing
-                // without sacrificing Stage 1 L1 prompt-cache stickiness under `CacheFirst`.
                 let skip_gate_is_batch_like = req.skip_session_gate
                     && !matches!(
                         req.session_id_source.as_deref(),
                         Some("derived_first_turn" | "derived_multi_turn" | "derived_digest")
                     );
-                // O(1) occupancy check ONLY for `CacheFirst` intra-tier idle preference!
-                // Never hijacks `Balanced` weight ratios or `Fill` packing, and never inverts priority tiers.
                 let occupancy = if !req.is_ephemeral_probe
                     && strategy == IntraTierStrategy::CacheFirst
                     && cur_pool.unbound_idle_first_window_seconds > 0
@@ -2241,12 +2155,6 @@ impl SchedulerEngine {
                     Occupancy::none()
                 };
 
-                // Ephemeral (auxiliary/summary fork, seatless probe): read-only follow of session's
-                // (or parent's) pinned slot. Inherit the followed stick's `stood_in` flag (normally
-                // `false`) so auxiliary requests on the same pinned slot keep `outbound_epoch = vm:...`
-                // and share the main session's rebuilt `X-Claude-Code-Session-Id` instead of splitting
-                // onto `standin:...`, while `preserve_machine_home = true` & `is_ephemeral_probe = true`
-                // still guarantee zero sticky/machine-stick mutation.
                 if req.is_ephemeral_probe && cur_pool.session_sticky_enabled {
                     if let Some(cand) = continuing_node
                         .as_ref()
@@ -2300,7 +2208,6 @@ impl SchedulerEngine {
                     }
                 }
 
-                // Stage 1: L1 session_id 1:1 stickiness
                 if cur_pool.session_sticky_enabled && !req.is_ephemeral_probe {
                     let stage1_stick = match own_stick.clone() {
                         Some(stick)
@@ -2335,10 +2242,6 @@ impl SchedulerEngine {
                                         && p.restricted_band == 0
                                         && p.metrics.has_free_slot()
                                 });
-                            // R7: quality escape (voluntary, checked before trying the L1 node,
-                            // like sub2api) unless an existing migration or session-gate overflow
-                            // already leaves/borrows it, the session is in escape cooldown, or the
-                            // caller's remaining deadline cannot cover the switch enqueue buffer.
                             let quality_escape = if migrate_off_429_sink
                                 || migrate_off_standby
                                 || borrow_session_pin
@@ -2559,8 +2462,6 @@ impl SchedulerEngine {
                                             }
                                         }
                                     }
-                                    // Escape peers raced full or unavailable during buffer wait:
-                                    // keep L1 stick intact and fall through to normal sticky path.
                                 }
                                 if !dry_run && remaining_deadline_ms(req_deadline) == Some(0) {
                                     return Err(ScheduleError::PoolExhausted {
@@ -2610,7 +2511,6 @@ impl SchedulerEngine {
                                     ));
                                 }
 
-                                // Scenario C: bound node busy by other sessions
                                 let wait_ms = if req.no_queue {
                                     0
                                 } else {
@@ -2667,7 +2567,6 @@ impl SchedulerEngine {
                                                 ));
                                             }
                                             probe_budget.spill_waited = true;
-                                            // Even a pool with no previous peers may now have one.
                                             probe_budget.snapshot_changed =
                                                 req.api_key_scope.image_model_ids.is_none()
                                                     && self.config.load().config_version()
@@ -2739,8 +2638,6 @@ impl SchedulerEngine {
                                     }
                                 }
 
-                                // Reuse remembered stand-in node across consecutive transient busy turns
-                                // while preserving `pinned_node` so the session returns home once free.
                                 if borrow_session_pin {
                                     if let Some(stand_cand) = stick
                                         .stand_in_node
@@ -2935,9 +2832,6 @@ impl SchedulerEngine {
                     }
                 }
 
-                // Stage 2 (Intra-Tier L2 machine_id affinity — ONLY for `CacheFirst`!):
-                // Never hijacks `Balanced` weight ratios, never overrides `Fill` weight packing,
-                // and strictly respects priority tiers (cannot invert Tier 7 over Tier 9!).
                 let mut machine_home_was_full = false;
                 if !skip_machine_stage
                     && strategy == IntraTierStrategy::CacheFirst
@@ -2994,7 +2888,6 @@ impl SchedulerEngine {
                     }
                 }
 
-                // Stage 3: Global restricted_band sink + strict role + strict priority tier DESC + intra-tier strategy
                 let eligible: Vec<&AdmittedCandidate<'_>> = admitted
                     .iter()
                     .filter(|c| !spill_exclude.contains(&c.node_key))
@@ -3008,8 +2901,6 @@ impl SchedulerEngine {
                     Some(&mut explain),
                 );
 
-                // An unscoped 008 hint can only break ties among eligible peers.
-                // It cannot select a pool, create a wait, or bypass a reservation.
                 let hint = if cur_pool.session_sticky_enabled
                     && own_stick.is_none()
                     && parent_key.is_none()
@@ -3025,13 +2916,7 @@ impl SchedulerEngine {
                     None
                 };
 
-                // Tier-preserving two-pass reservation:
-                // Within each contiguous `(restricted_band, member_role, effective_weight_tier)` group
-                // (highest priority tier first):
-                // - Pass 1 (`allow_lru_evict = false`): strictly prefer genuinely free execution seats.
-                // - Pass 2 (`allow_lru_evict = true`): when every peer in this tier has all seats held
-                //   by idle sticky sessions, evict this tier's LRU idle held seat BEFORE spilling to
-                //   a lower priority tier (preserving strict priority tiers).
+                // Two-pass per tier: try free seats first, then evict this tier's LRU idle seat before spilling to a lower tier.
                 let mut tier_start = 0usize;
                 while tier_start < ranked.len() {
                     let first = ranked[tier_start];
@@ -3060,9 +2945,7 @@ impl SchedulerEngine {
                     tier_start = tier_end;
 
                     for allow_lru_evict in [false, true] {
-                        // Only after all free peers have had their chance. An
-                        // earlier deferred peer must not displace a live grant
-                        // merely because it precedes its owner in this tier.
+                        // Only after free peers tried: an earlier deferred peer must not displace a live grant in this tier.
                         if allow_lru_evict
                             && let Some(node) = probe_budget.carried_node()
                             && let Some(pos) = ranked[tier_first..tier_end]
@@ -3091,8 +2974,6 @@ impl SchedulerEngine {
                                 None
                             };
                             let cand = ranked[index];
-                            // Only the ranked pass knows whether there is a
-                            // later compatible candidate to try in this pool.
                             probe_budget.has_alternative = index + 1 < ranked.len();
                             let is_machine_home_hit = machine_home_node_key
                                 .as_ref()
@@ -3184,7 +3065,6 @@ impl SchedulerEngine {
                                     event_kind,
                                 ));
                             } else if !allow_lru_evict && is_machine_home_hit {
-                                // Home node raced full right at CAS -> spill immediately with zero wait!
                                 machine_home_was_full = true;
                                 preserve_machine_home = true;
                                 explain.note(AffinityWhy::MachineHomeCapacitySpill, &cand.node_key);
@@ -3194,8 +3074,6 @@ impl SchedulerEngine {
                 }
 
                 probe_budget.has_alternative = false;
-                // A running request can finish before any excluded peer's reset.
-                // Remember this across fallback pools without changing queue eligibility.
                 waiting_on_in_flight |= admitted.iter().any(|c| {
                     c.waitable_seats
                         && !c.is_probe_one
@@ -3204,8 +3082,6 @@ impl SchedulerEngine {
                         && c.metrics.idle_copy().has_free_slot()
                 });
 
-                // Record dual-mode (`SeatWaitable` + `RecoveryWaitable`) queue eligibility for Pass 2
-                // AFTER scanning all authorized fallback pools non-blockingly!
                 if !dry_run && !req.no_queue && cur_pool.queue_wait_ms > 0 {
                     let has_seat_waitable = admitted
                         .iter()
@@ -3218,8 +3094,6 @@ impl SchedulerEngine {
                                 .min(cur_pool.recovery_wait_ms)
                         })
                         .unwrap_or(0);
-                    // No admitted candidate could be reserved: wait the configured queue
-                    // time whatever the reason was.
                     for m in &cur_pool.members {
                         if m.enabled {
                             self.schedule_node_wakeup_if_needed(&m.node_key, now);
@@ -3243,10 +3117,6 @@ impl SchedulerEngine {
                     });
                 }
             } else if !dry_run && !req.no_queue && cur_pool.queue_wait_ms > 0 {
-                // `admitted` is empty. Wait if a member can come back (cooldown, quota window,
-                // daily limit) or clearing `transient_tried_nodes` yields a seat. Static
-                // exclusions (model, key scope, disabled, request too large) carry no
-                // recovery time and are rejected right away.
                 let mut eff_earliest = pool_earliest_until;
                 let mut seat_waitable_after_reset = false;
                 if eff_earliest.is_none() && !req.transient_tried_nodes.is_empty() {
@@ -3318,7 +3188,6 @@ impl SchedulerEngine {
                 }
             }
 
-            // Stage 4: Pool-level ordered fallback chain (max depth 3, cycle-safe, auth + prompt guard)
             if !bound_here && let Some(next) = passes.next() {
                 explain.record_fallback(&next.id);
                 cur_pool = next;
@@ -3355,16 +3224,12 @@ impl SchedulerEngine {
                 tracing::info!(
                     request_id = %req.request_id,
                     probed = probe_budget.used(),
-                    limit = SELECTION_PROBE_LIMIT,
+                    limit = probe_budget.limit,
                     "selection probe budget exhausted; remaining candidates count as none this round"
                 );
             }
 
-            // Pass 2: All pools in the chain scanned non-blockingly with 0 free slots ->
-            // enter joint dual-mode (`SeatWaitable` + `RecoveryWaitable`) queue wait!
             let mut image_limited = self.daily_image_limit_exhausted(snap, &scanned_pools, req);
-            // Return to the caller to join the credit check before the recovery queue
-            // spends the request budget waiting for a distant plan reset.
             let checking_credits =
                 probe_budget.credit_check.is_some() && should_wait_for_credit_check(req, &explain);
             if !waitable_pools.is_empty() && !image_limited && !checking_credits {
@@ -3423,9 +3288,6 @@ impl SchedulerEngine {
                 && explain.excluded.is_empty()
                 && !admitted.is_empty()
                 && admitted.iter().all(|candidate| {
-                    // Saturation split: pure concurrency saturation now reports
-                    // `ConcurrencyFull` (was the collapsed `SeatsFull` before the split),
-                    // so accept exactly that single reason.
                     !candidate.is_probe_one
                         && !candidate.is_ban_probe
                         && candidate.restrict_reasons.as_slice()
@@ -3510,11 +3372,6 @@ impl SchedulerEngine {
     }
 }
 
-/// The session's pinned node was excluded only because it cannot serve this
-/// model: either the caller reported it as model-gated, or Rust admission
-/// dropped it for a model reason (and for nothing else).
-/// `(restricted_band, member_role, weight_tier)` priority group key in ranking order
-/// (smaller sorts first, see `tier_rank::rank_candidates_with_context`).
 #[inline]
 fn priority_group_key(c: &AdmittedCandidate<'_>) -> (u8, u8, std::cmp::Reverse<u16>) {
     (
@@ -3524,9 +3381,6 @@ fn priority_group_key(c: &AdmittedCandidate<'_>) -> (u8, u8, std::cmp::Reverse<u
     )
 }
 
-/// R7 escape route: another admitted, non-probe candidate with a free slot right now, in the
-/// L1 node's priority group or a better one (P4: quality must never move a session to a
-/// lower tier), and strictly healthier than the pinned node per R7 hysteresis rules.
 fn sticky_escape_route_exists(
     pool: &PoolConfig,
     cand: &AdmittedCandidate<'_>,
@@ -3566,9 +3420,6 @@ fn sticky_escape_explain(
     }
 }
 
-/// R7 quality escape (TTFT / error-rate EWMA) for a live L1 hit on `cand`. Voluntary, like the
-/// standby migration: never mid-tool-loop, never in `Strict` overflow pools, and only when a
-/// free healthier slot exists in the same or a better priority group.
 fn quality_sticky_escape(
     pool: &PoolConfig,
     req: &AcquireRequest,
@@ -3634,6 +3485,7 @@ mod headroom_tests {
             sub_weight: 100,
             member_role: MemberRole::Active,
             member_order: 0,
+            member_index: None,
             is_probe_one: false,
             is_ban_probe: false,
             node_cfg: cfg,
@@ -3696,23 +3548,19 @@ mod headroom_tests {
         let mut req = AcquireRequest::default();
         req.api_key_scope.api_key_id = CompactString::const_new("key_yield");
 
-        // 10 healthy slots -> reserve ceil(10 * 30%) = 3 slots.
         let free_4 = vec![make_cand(&cfg, 10, 6, 0)];
         assert!(!engine.reserved_headroom_blocks_request(&req, &free_4, false));
 
         let free_3 = vec![make_cand(&cfg, 10, 7, 0)];
         assert!(engine.reserved_headroom_blocks_request(&req, &free_3, false));
 
-        // Band-2 cooling slot is excluded from dynamic healthy capacity.
         let with_cooling = vec![make_cand(&cfg, 10, 6, 0), make_cand(&cfg, 10, 10, 2)];
         assert!(!engine.reserved_headroom_blocks_request(&req, &with_cooling, false));
 
-        // Tool continuations bypass the reservation so running turns finish.
         req.is_tool_continuation = true;
         assert!(!engine.reserved_headroom_blocks_request(&req, &free_3, false));
         req.is_tool_continuation = false;
 
-        // A non-yielding key can use the reserved 30%.
         req.api_key_scope.api_key_id = CompactString::const_new("key_primary");
         assert!(!engine.reserved_headroom_blocks_request(&req, &free_3, false));
     }

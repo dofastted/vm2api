@@ -35,7 +35,8 @@ use super::{
     resolve_gemini_transport_override, resolve_google_ai_plan_model,
     resolve_legacy_allowed_node_keys_for_request, resolve_pinned_node_key, resolve_request_log,
     resolve_unified_scheduler_identity, session_affinity_first_enabled,
-    tool_continuation_session_scope, warmup_mock_message, with_no_retry_header, write_error_as,
+    tool_continuation_session_scope, trailing_turn_has_new_user_content, warmup_mock_message,
+    with_no_retry_header, write_error_as,
 };
 use scheduler_core::admission::tenant_owner_mismatch;
 
@@ -1857,12 +1858,13 @@ impl FailoverRunner {
         }
 
         // Local circuit-breaker for non-authorized Claude tool continuations (stops client retry
-        // storms after a refusal / non-tool stop or `"provider stop did not authorize tool continuation"`
-        // 400 before spamming CRAG / Anthropic; normal non-tool-result user turns remain unaffected).
+        // storms after a refusal or `"provider stop did not authorize tool continuation"` 400 before
+        // spamming CRAG / Anthropic; any turn carrying new user content passes).
         if model_family == ModelFamily::Claude
             && !panel_diagnostics
             && !ctx.endpoint_kind.is_count_tokens()
             && has_trailing_tool_results
+            && !trailing_turn_has_new_user_content(inbound_proto, inbound_body_json)
         {
             let cont_scope = tool_continuation_session_scope(
                 ctx.api_key.id.as_str(),

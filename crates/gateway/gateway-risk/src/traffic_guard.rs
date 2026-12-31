@@ -27,8 +27,6 @@ const MAX_CONCURRENCY_KEYS: usize = 16_384;
 const MAX_DUPLICATE_BUCKETS: usize = 32_768;
 const MAX_DUPLICATE_HASH_DEPTH: usize = 32;
 
-/// Fine-grained configuration for Tier-2 preflight hard rules (`risk_audit_policy.hard_rules`
-/// + top-level `risk_audit_policy.hard_rules_enabled`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HardRulesPolicy {
     pub hard_rules_enabled: bool,
@@ -214,7 +212,6 @@ fn parse_u64_like(v: &serde_json::Value) -> Option<u64> {
     }
 }
 
-/// RAII concurrency guard held across the request / streaming lifecycle and decremented on Drop.
 #[derive(Debug)]
 pub struct PreflightConcurrencyGuard {
     counter: Arc<AtomicUsize>,
@@ -253,10 +250,6 @@ struct ConcurrencyEntry {
     last_seen_ms: AtomicU64,
 }
 
-/// Process-local bounded traffic guard implementing Tier-2 preflight controls:
-/// - 60s sliding-window RPM limiting (`429 rate_limit_exceeded`)
-/// - Atomic in-flight concurrency limiting with RAII [`PreflightConcurrencyGuard`] (`429 concurrency_limit_exceeded`)
-/// - Duplicate request flood detection over `(principal, device/key, model_family, canonical_request_sha256)` (`400 duplicate_request_blocked`)
 pub struct TrafficGuard {
     rpm_windows: DashMap<String, SlidingWindowBucket>,
     high_risk_rpm_windows: DashMap<String, SlidingWindowBucket>,
@@ -349,13 +342,7 @@ impl TrafficGuard {
         Ok(())
     }
 
-    /// Cluster-scoped sliding-window RPM limiter for repeating high-risk AI-lab / RE /
-    /// distillation-eval pipeline bursts.
-    ///
-    /// Keyed per `(canonical_principal, api_key_id || owner_id || client_ip, bucket, cluster_key)`
-    /// WITHOUT Device ID so shared multi-user API keys (e.g. relay pools) never suffer whole-key
-    /// false throttling from one isolated hit, while repeating automated pipeline clusters are
-    /// cleanly rate-limited.
+    /// Keyed by template cluster without Device ID so shared relay API keys aren't whole-key throttled.
     pub fn check_high_risk_rpm_at(
         &self,
         principal: &RiskPrincipal,
@@ -557,19 +544,8 @@ impl TrafficGuard {
     }
 }
 
-/// Compute the canonical SHA-256 fingerprint for duplicate request flood detection.
-///
-/// Unlike `refusal_user_text` / `tail_text_8kb` (which intentionally strip assistant turns,
-/// `tool_use`/`tool_result`, `function_call`/`function_call_output`, `functionResponse`,
-/// multimodal attachments, and `previous_response_id` for content-safety matching), duplicate
-/// request detection fingerprints the full semantic conversation state so that:
-/// - Legitimate multi-step agentic tool loops (Anthropic `tool_use`/`tool_result`, OpenAI Chat
-///   `tool_calls`/`role:"tool"`, OpenAI Responses `function_call`/`function_call_output` +
-///   `previous_response_id`, Gemini `functionCall`/`functionResponse`), advancing multi-turn
-///   chats, and distinct multimodal attachments with the same prompt never collide.
-/// - Repeated floods of the exact same logical request (even while varying `session_id`,
-///   `metadata`, `temperature`, `max_tokens`, `stream`, `cache_control`, `system`/`instructions`,
-///   JSON key order, or user-text whitespace/casing) still hash identically and get blocked.
+/// Fingerprints full semantic conversation state (incl. tool loops and attachments) so multi-step
+/// agents never collide, while ignoring volatile fields like temperature, stream, and key order.
 pub fn duplicate_request_fingerprint(
     inbound_body: Option<&serde_json::Value>,
     fallback_text: &str,
@@ -875,12 +851,7 @@ fn hash_len_bytes(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-/// Stream lowercase + whitespace-collapsed normalization (matching `text_prepare::normalize_text`)
-/// directly into `Sha256` without allocating a heap `String`. Returns `true` if any non-whitespace
-/// character was emitted.
 fn hash_normalized_text_streaming(hasher: &mut Sha256, input: &str) -> bool {
-    // Long transcripts often arrive already normalized. Hash the original
-    // bytes in one call only when the normalizer would be the identity.
     if is_normalized_ascii(input.as_bytes()) {
         hasher.update(input.as_bytes());
         return !input.is_empty();
@@ -908,8 +879,7 @@ fn hash_normalized_text_streaming(hasher: &mut Sha256, input: &str) -> bool {
             pending_ws = false;
         }
         saw_non_ws = true;
-        // ASCII lowercasing always emits exactly one byte. Keep the same
-        // whitespace and escape state across ASCII and Unicode runs.
+        // Keep whitespace and escape state identical across ASCII and Unicode runs.
         if ch.is_ascii() {
             if len == buf.len() {
                 hasher.update(buf.as_slice());
@@ -938,9 +908,7 @@ fn hash_normalized_text_streaming(hasher: &mut Sha256, input: &str) -> bool {
 }
 
 fn is_normalized_ascii(bytes: &[u8]) -> bool {
-    // Sixteen lanes at a time. Only printable lowercase ASCII can bypass
-    // normalization. Reject high bytes before doing per-lane arithmetic so
-    // addition never carries into an adjacent byte.
+    // 16-lane SWAR: reject high bytes before per-lane arithmetic so carries never bleed across lanes.
     const ONES: u128 = u128::from_le_bytes([1; 16]);
     const HIGH: u128 = ONES * 128;
     fn in_range(word: u128, lo: u8, hi: u8) -> u128 {
@@ -955,8 +923,7 @@ fn is_normalized_ascii(bytes: &[u8]) -> bool {
             return false;
         }
         let prev = (word << 8) | u128::from(previous);
-        // Printable input is already >= 0x20, so the high bit of each
-        // byte plus 0x5f distinguishes space from every other byte.
+        // Printable bytes are >= 0x20, so (byte + 0x5f) high bit isolates spaces.
         let spaces = !(word + ONES * 0x5f) & HIGH;
         if spaces & (!(prev + ONES * 0x5f) | in_range(prev, b'\\', b'\\')) != 0 {
             return false;
@@ -1036,10 +1003,6 @@ fn short_sha256_hex_16(text: &str) -> String {
     hex::encode(&digest[..8])
 }
 
-/// Normalize a prompt prefix into a stable template signature by lowercasing, collapsing
-/// whitespace, and masking variable numeric / hex / `sub_<hex>` identifiers so repeating
-/// pipeline tasks (`challenge_01`, `challenge_02`, `sub_4012a0`, `0xdeadbeef`) map to the
-/// same cluster while unrelated prompts on the same shared API key stay isolated.
 fn normalize_cluster_template(input: &str, max_chars: usize) -> String {
     if input.is_empty() || max_chars == 0 {
         return String::new();
@@ -1068,7 +1031,6 @@ fn normalize_cluster_template(input: &str, max_chars: usize) -> String {
         }
         prev_space = false;
 
-        // `0x<hex>` -> `#`
         if ch == '0'
             && i + 2 < chars.len()
             && chars[i + 1] == 'x'
@@ -1083,7 +1045,6 @@ fn normalize_cluster_template(input: &str, max_chars: usize) -> String {
             continue;
         }
 
-        // `sub_<4+ hex>` -> `sub_#`
         if ch == 's'
             && i + 8 <= chars.len()
             && chars[i + 1] == 'u'
@@ -1105,7 +1066,6 @@ fn normalize_cluster_template(input: &str, max_chars: usize) -> String {
             continue;
         }
 
-        // Contiguous ASCII digits -> `#`
         if ch.is_ascii_digit() {
             out.push('#');
             out_chars += 1;
@@ -1195,16 +1155,7 @@ fn extract_system_harness_seed(inbound_json: &serde_json::Value) -> String {
     seed
 }
 
-/// Derive a fine-grained cluster key identifying a specific repeating high-risk prompt template
-/// or pipeline on a shared API key (without using Device ID):
-/// - Always prefers `tpl:<system_harness_hash16>:<normalized_user_template_prefix_hash16>` when
-///   either a system/tool harness seed or normalized user template prefix is available, because
-///   live `kin-gateway` always populates `PreDispatchInput.session_id` (via derived first-turn
-///   hash or fresh UUID) — keying by template ensures repeating batch tasks (`challenge_01`..`50`),
-///   stateless bots, rotating-session bots, and multi-turn loops map to one cluster while
-///   unrelated users and normal traffic on the same shared API key remain 100% isolated.
-/// - Falls back to `sess:<sha256_16(session_id)>` only when both system harness and user text
-///   are empty, or `"empty"` if neither is available.
+/// Prefer `tpl:` over `sess:` because `kin-gateway` always sets `session_id`; `sess:` is empty fallback.
 pub fn derive_high_risk_cluster_key(
     principal: &RiskPrincipal,
     inbound_json: Option<&serde_json::Value>,
@@ -1352,7 +1303,6 @@ mod tests {
         assert_eq!(rej.code.as_str(), "rate_limit_exceeded");
         assert_eq!(rej.retry_after_sec, Some(30));
 
-        // After oldest timestamp (10_000) ages past 60s window at 70_001, one slot frees up.
         assert!(guard.check_rpm_at(&p, &policy, 70_001).is_ok());
     }
 
@@ -1415,7 +1365,6 @@ mod tests {
             assert!(rej.no_retry);
         }
 
-        // Different model family or different prompt is unaffected.
         assert!(
             guard
                 .check_duplicate_at(&p, "openai", "repeat same prompt", &policy, 2_000)
@@ -1427,7 +1376,6 @@ mod tests {
                 .is_ok()
         );
 
-        // Window expires after 60s -> allowed again.
         assert!(
             guard
                 .check_duplicate_at(&p, "claude", "repeat same prompt", &policy, 62_000)
@@ -1546,7 +1494,6 @@ mod tests {
         let policy = HardRulesPolicy::default(); // duplicate_max_repeats = 5
         let p = test_principal("dev-agent", "ak-agent");
 
-        // 1. Anthropic Messages: 1 user prompt + 10 tool_use/tool_result steps in 60s (PH24 claude-cli)
         let mut anth_msgs = vec![serde_json::json!({
             "role": "user",
             "content": [{"type": "text", "text": "Fix the production duplicate bug"}]
@@ -1588,7 +1535,6 @@ mod tests {
             }));
         }
 
-        // Stuck runaway retry of the EXACT same tool_result step 6 times MUST still be blocked.
         let stuck_body = serde_json::json!({
             "model": "claude-opus-5-5",
             "messages": anth_msgs,
@@ -1619,7 +1565,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(stuck_rej.code.as_str(), "duplicate_request_blocked");
 
-        // 2. OpenAI Responses full-history + WebSocket `previous_response_id` delta (PH24 orca_desktop)
         let mut resp_input = vec![serde_json::json!({
             "role": "user",
             "content": [{"type": "input_text", "text": "Inspect repo and run tests"}]
@@ -1679,7 +1624,6 @@ mod tests {
             );
         }
 
-        // 3. OpenAI Chat `tool_calls` / `role: "tool"`
         let mut chat_msgs = vec![serde_json::json!({"role": "user", "content": "Analyze logs"})];
         for step in 0..10u64 {
             let body = serde_json::json!({"model": "gpt-5.4", "messages": chat_msgs});
@@ -1712,7 +1656,6 @@ mod tests {
             }));
         }
 
-        // 4. Gemini `functionCall` / `functionResponse` (wrapped `request.contents`)
         let mut gem_contents = vec![serde_json::json!({
             "role": "user",
             "parts": [{"text": "Refactor module"}]
@@ -1749,7 +1692,6 @@ mod tests {
         let policy = HardRulesPolicy::default();
         let p = test_principal("dev-multi", "ak-multi");
 
-        // 1. Growing multi-turn conversation where user repeatedly types "继续"
         let mut msgs = Vec::new();
         for turn in 0..10u64 {
             msgs.push(serde_json::json!({"role": "user", "content": "继续"}));
@@ -1773,7 +1715,6 @@ mod tests {
             }));
         }
 
-        // 2. Identical text prompt with 8 distinct base64 images -> all allowed
         for img_idx in 0..8u64 {
             let body = serde_json::json!({
                 "model": "claude-sonnet-5",
@@ -1807,7 +1748,6 @@ mod tests {
             );
         }
 
-        // 3. Same image + same prompt repeated 6 times -> 6th blocked
         let repeated_img = serde_json::json!({
             "model": "claude-sonnet-5",
             "messages": [{
@@ -1859,8 +1799,6 @@ mod tests {
         let p = test_principal("dev-spam", "ak-spam");
 
         for i in 0..20u64 {
-            // Rotate temperature, max_tokens, stream, system, cache_control,
-            // string vs pure text block, JSON key ordering, and whitespace/casing.
             let body = if i % 2 == 0 {
                 serde_json::json!({
                     "model": "claude-opus-5-5",
@@ -1934,7 +1872,6 @@ mod tests {
 
     #[test]
     fn high_risk_rpm_defaults_off_and_keys_by_cluster_without_device_id() {
-        // 1. Default policy has high_risk_rpm OFF and default per-cluster limit = 20.
         let default_policy = HardRulesPolicy::from_settings(&BTreeMap::new());
         assert!(!default_policy.high_risk_rpm_enabled);
         assert!(!default_policy.is_high_risk_rpm_active());
@@ -1960,9 +1897,6 @@ mod tests {
         assert!(policy.is_high_risk_rpm_active());
         assert_eq!(policy.high_risk_max_rpm, 3);
 
-        // 2. Repeating pipeline template across rotating/distinct session_ids (mirroring live
-        //    `kin-gateway`'s always-present `effective_pre_session_id`) AND rotating/missing
-        //    Device IDs still shares ONE `tpl:` cluster key.
         let mut p_none = test_principal("", "ak-shared-relay");
         p_none.session_id = Some(CompactString::const_new("derived-sess-01"));
         let mut p_dev1 = test_principal("dev-rot-1", "ak-shared-relay");
@@ -2011,9 +1945,6 @@ mod tests {
         assert_eq!(rej.retry_after_sec, Some(30));
         assert!(rej.message.contains("请 30 秒后重试"));
 
-        // 3. Another user on the SAME shared API key with a different template (even with a
-        //    session_id) gets a distinct `tpl:` cluster and is NEVER throttled; `sess:` fallback
-        //    is used only when both system harness and user text are empty.
         let other_user_body = serde_json::json!({
             "messages": [{ "role": "user", "content": "Help audit this legacy ELF binary from IDA Pro; write solve.py to verify checksum." }]
         });
@@ -2036,7 +1967,6 @@ mod tests {
                 .is_ok()
         );
 
-        // 4. Different bucket or different API key is isolated; window recovers at 70_001.
         assert!(
             guard
                 .check_high_risk_rpm_at(&p_dev3, "distill_eval_pipeline", &c1, &policy, 40_000)

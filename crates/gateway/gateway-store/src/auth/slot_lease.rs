@@ -1,5 +1,3 @@
-//! Redis admission leases follow the lifetime of the response, including quiet streams.
-//! These keys never authorize an outbound execution or reserve PG quota.
 use super::concurrency_rpm::release_redis_slot;
 use super::{GatewayCache, admission::cached_command};
 use redis::aio::ConnectionManager;
@@ -12,8 +10,7 @@ use std::{
 };
 use tokio::runtime::Handle;
 
-// Scores are last-confirmed Redis seconds. Check every scope before changing any.
-// XX alone would incorrectly revive an expired member that hasn't been swept yet.
+// Check every scope before renewing; XX alone would revive expired unswept members.
 const RENEW: &str = r#"
 local now = tonumber(redis.call('TIME')[1])
 local ttl = tonumber(ARGV[2])
@@ -76,7 +73,7 @@ pub(super) struct SlotLease<const N: usize> {
 }
 
 impl<const N: usize> SlotLease<N> {
-    // Arm cleanup before sending the acquire command. A timeout can race a commit.
+    // Arm cleanup before sending acquire; timeout can race a commit.
     pub(super) fn pending(
         cache: &Arc<GatewayCache>,
         conn: ConnectionManager,
@@ -114,8 +111,6 @@ impl<const N: usize> SlotLease<N> {
             cmd.arg(&keys[..]).arg(&token).arg(ttl);
             cmd
         };
-        // No self-reference: dropping the permit always stops the timer. One timer
-        // per live permit, not per frame. Sleep after each reply to avoid catch-up bursts.
         self.heartbeat = Some(self.runtime.spawn(async move {
             let period = Duration::from_secs(ttl / 3);
             let mut delay = period;
@@ -134,7 +129,6 @@ impl<const N: usize> SlotLease<N> {
                         return;
                     }
                     None => {
-                        // Retrying only refreshes a still-live token. Never re-acquire.
                         tracing::warn!(target:"gateway_dispatch::lease", scopes=N, "renewal unconfirmed");
                         delay = Duration::from_secs((ttl / 12).clamp(1, 5));
                     }
@@ -156,8 +150,6 @@ impl<const N: usize> Drop for SlotLease<N> {
         let scopes = self.scopes.each_mut().map(std::mem::take);
         let active = std::mem::take(&mut self.active);
         let token = std::mem::take(&mut self.token);
-        // Same digest as admission, so an unconfirmed grant can be matched to
-        // its release. Never log the token itself.
         let lease_digest =
             tracing::enabled!(target:"gateway_dispatch::lease_release", tracing::Level::DEBUG)
                 .then(|| crate::crypto::sha256_hex(token.as_bytes()));
@@ -167,7 +159,7 @@ impl<const N: usize> Drop for SlotLease<N> {
             cmd
         };
         let cache = self.cache.clone();
-        // Capture the original runtime since response disposal may occur off-thread.
+        // Capture original runtime because drop may run off-thread.
         self.runtime.spawn(async move {
             let replied = AtomicBool::new(false);
             release_redis_slot(&cache, || async {

@@ -21,7 +21,6 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
-    /// The pinned 5.0.3 package on disk; `vms` hold no copy until `install` gives them one.
     fn new(vms: &[Value]) -> Self {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
@@ -66,7 +65,6 @@ impl Fixture {
         self.0.join("vms").join(id).join("cli-home/.kin/crag-v2")
     }
 
-    /// A slot copy at `version`.
     fn install(&self, id: &str, version: &str) {
         let dir = self.installed(id);
         let _ = fs::remove_dir_all(&dir);
@@ -87,7 +85,6 @@ impl Fixture {
     }
 }
 
-/// The signatures do not cover `software_version`.
 fn set_version(dir: &Path, version: &str) {
     let file = dir.join("manifest.json");
     let mut manifest: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
@@ -105,13 +102,11 @@ fn wrap(id: &str) -> Value {
 
 struct Panel {
     root: PathBuf,
-    /// Per slot: what the job reports instead of installing.
     replies: Mutex<BTreeMap<String, Value>>,
     calls: Mutex<Vec<(String, Value)>>,
     items: Mutex<Vec<Value>>,
 }
 
-/// Like the server: the job copies the package into each slot it accepts.
 async fn serve(fixture: &Fixture) -> (Arc<Panel>, SlotEnv) {
     let panel = Arc::new(Panel {
         root: fixture.0.clone(),
@@ -147,7 +142,6 @@ async fn serve(fixture: &Fixture) -> (Arc<Panel>, SlotEnv) {
                     })
                     .collect();
                 *p.items.lock() = items;
-                // The server answers 202 for a background job.
                 (StatusCode::ACCEPTED, Json(json!({ "data": { "job_id": "job-1" } })))
             }),
         )
@@ -173,7 +167,6 @@ async fn serve(fixture: &Fixture) -> (Arc<Panel>, SlotEnv) {
     (panel, env)
 }
 
-/// Every slot runs `cores` and answers a healthy, authenticated probe.
 struct Fake {
     cores: Vec<String>,
     pulled: Mutex<Vec<String>>,
@@ -253,7 +246,6 @@ fn the_arguments_of_the_old_scripts_are_accepted() {
     };
     let owned = |root: &str, tag: &str, latest| (root.to_owned(), tag.to_owned(), latest);
     assert_eq!(words(&[]), owned("/opt/vm2api", "", false));
-    // install.sh passes an empty word when no version was asked for.
     assert_eq!(words(&["/opt/vm2api", ""]), owned("/opt/vm2api", "", false));
     assert_eq!(
         words(&["--latest", "/srv/x", "v5.0.0"]),
@@ -309,7 +301,6 @@ async fn crag_slots_install_and_dormant_copies_follow() {
     assert!(!fixture.installed("vm-bare").exists());
     assert!(!fixture.locked());
 
-    // Everything current: nothing is submitted again.
     panel.calls.lock().clear();
     run_update(&fixture, &env, &[], &running(&[CORE]))
         .await
@@ -421,14 +412,12 @@ async fn running_cores_are_compared_with_the_installed_tree() {
     fixture.install("vm-live", "5.0.3");
     let (panel, env) = serve(&fixture).await;
     let stale = "0".repeat(64);
-    // A matching tree cannot hide an old core: it is installed again and then fails.
     let error = run_update(&fixture, &env, &[], &running(&[&stale]))
         .await
         .unwrap_err();
     assert_eq!(error, "crag_running_core_mismatch:vm-live");
     assert_eq!(targets(&panel), ["vm-live"]);
 
-    // Cores spawn lazily: none yet is pending.
     let report = run_update(&fixture, &env, &[], &running(&[]))
         .await
         .unwrap();
@@ -454,7 +443,6 @@ async fn a_cluster_slot_is_attested_by_the_install_and_never_probed() {
     remote["node_id"] = json!("node-one");
     let fixture = Fixture::new(&[remote]);
     let (panel, env) = serve(&fixture).await;
-    // A probe would report a foreign core and fail the update.
     let report = run_update(&fixture, &env, &[], &running(&[&"0".repeat(64)]))
         .await
         .unwrap();

@@ -1,11 +1,3 @@
-//! P2 Native Public Routes & Parity Helpers:
-//! - RFC-4648 Base64URL cursor & IANA TZif v1/v2/v3 midnight math (`GET /v1/me/usage`)
-//! - Self-service `GET /v1/me/quota` & `GET /v1/me/usage`
-//! - Model catalog `GET /v1/models`, `GET /models`, `GET /v1beta/models`, and single-model `GET`
-//! - Account quota peek `GET /v1/usage`
-//! - RFC-2046 `multipart/form-data` normalizer for `POST /v1/images/edits`
-//! - Native action routes (`POST /v1/alpha/search`, `POST /v1/images/*`, and image-model bridge)
-
 mod action_common;
 mod codex_ops;
 mod image_bridge;

@@ -1,26 +1,9 @@
-//! In-stream Codex rate-limit frames (#4496).
-//!
-//! WebSocket turns carry no per-turn HTTP response headers: the direct WS transport only has the
-//! handshake headers of a possibly reused socket, and `kin-codex-kernel` returns its opening
-//! headers on the first turn of a connection only. Upstream instead reports the account windows
-//! in the event stream (`{"type":"codex.rate_limits","rate_limits":{"primary":{..}}}`, the shape
-//! parsed by codex-rs `parse_rate_limit_event`), which the kernel forwards verbatim as
-//! `event: response` SSE frames.
-//!
-//! [`CodexRateLimitTap`] observes the raw upstream bytes without altering them, parses those
-//! frames, merges them per turn, and hands the merged reading to a callback as synthesized
-//! `x-codex-*` headers. That keeps every downstream consumer (scheduler telemetry, lease release
-//! quota headers, `codex_slot_runtime` persistence) on the single existing header parser.
-
 use gateway_proto::sse::{Utf8SseFrameDecoder, parse_sse_frame_event};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use scheduler_proto::QuotaHeaders;
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
-/// Frame types that carry the Codex account rate-limit snapshot. Only `codex.rate_limits` is
-/// emitted by the current upstream; the others share the payload shape and are accepted so a
-/// rename does not silently drop the signal again.
 pub const CODEX_RATE_LIMIT_FRAME_TYPES: [&str; 4] = [
     "codex.rate_limits",
     "response.rate_limits",
@@ -28,19 +11,10 @@ pub const CODEX_RATE_LIMIT_FRAME_TYPES: [&str; 4] = [
     "rate_limits.updated",
 ];
 
-/// Upper bound for buffering one SSE frame inside the tap. Rate-limit frames are tiny; a larger
-/// pending frame only means a big content frame is in flight, so the tap stops observing instead
-/// of growing its buffer (the stream itself is never affected).
 const MAX_TAP_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
-/// Cheap pre-filter: every accepted frame type and payload contains this substring.
 const RATE_LIMITS_NEEDLE: &[u8] = b"rate_limits";
 
-/// Latest frame-derived quota and retry-after observation for the current attempt, shared
-/// between the stream tap and the attempt's [`crate::lease_guard::LeaseGuard`]. Live quota
-/// telemetry is already pushed immediately by the tap; this cell carries failure-classification
-/// metadata (rejected windows, resets, `Retry-After`) for failure/switch attribution without
-/// replaying stale live telemetry over concurrent turns (#4496, #4590).
 #[derive(Clone, Debug, Default)]
 pub struct FrameQuotaObservation {
     pub quota: Option<QuotaHeaders>,
@@ -49,12 +23,9 @@ pub struct FrameQuotaObservation {
 
 pub type FrameQuotaCell = Arc<parking_lot::Mutex<Option<FrameQuotaObservation>>>;
 
-/// Callback receiving the merged reading of the turn as synthesized `x-codex-*` headers.
 pub type CodexRateLimitCallback = Box<dyn FnMut(&HeaderMap) + Send + Sync>;
 type FrameCallback = Box<dyn FnMut(&HeaderMap, &HeaderMap, u64) + Send + Sync>;
 
-/// `x-codex-*` headers that carry an account quota reading (windows, credits, limit state),
-/// including named metered-limit families such as `x-codex-other-primary-used-percent`.
 pub fn is_codex_quota_header_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("x-codex-") else {
         return false;
@@ -67,7 +38,6 @@ pub fn is_codex_quota_header_name(name: &str) -> bool {
         || rest.contains("-secondary-")
 }
 
-/// Drop every quota-bearing `x-codex-*` header (see [`is_codex_quota_header_name`]).
 pub fn strip_codex_quota_headers(headers: &mut HeaderMap) {
     let stale: Vec<HeaderName> = headers
         .keys()
@@ -86,13 +56,10 @@ pub fn is_codex_rate_limit_frame_type(kind: &str) -> bool {
         .any(|name| kind.eq_ignore_ascii_case(name))
 }
 
-/// One rate-limit window as reported in a frame. Every field is optional so partial frames can be
-/// merged into an earlier reading without clobbering what they do not carry.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CodexRateLimitWindow {
     pub used_percent: Option<f64>,
     pub window_minutes: Option<i64>,
-    /// Unix seconds (or milliseconds; the header parser accepts both).
     pub reset_at: Option<i64>,
     pub reset_after_seconds: Option<i64>,
 }
@@ -105,8 +72,7 @@ impl CodexRateLimitWindow {
             && self.reset_after_seconds.is_none()
     }
 
-    /// Later values win field by field. A window whose duration changed is a different window,
-    /// so it replaces the earlier one instead of mixing fields of both.
+    /// A window whose duration changed is a different window and replaces rather than merges.
     fn merge(self, newer: Self) -> Self {
         if self
             .window_minutes
@@ -135,7 +101,6 @@ pub struct CodexRateLimitCredits {
     pub balance: Option<String>,
 }
 
-/// Merged Codex rate-limit reading of one turn.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CodexRateLimitSnapshot {
     pub primary: Option<CodexRateLimitWindow>,
@@ -148,7 +113,6 @@ impl CodexRateLimitSnapshot {
         self.primary.is_none() && self.secondary.is_none() && self.credits.is_none()
     }
 
-    /// Merge a newer frame into this reading (latest valid sample wins per field).
     pub fn merge(&mut self, newer: Self) {
         fn merge_window(
             old: Option<CodexRateLimitWindow>,
@@ -159,8 +123,7 @@ impl CodexRateLimitSnapshot {
                 (o, n) => n.or(o),
             }
         }
-        // A role change moves the other window too. Otherwise a 7d-only frame switching
-        // to primary would evict 5h and leave two different 7d readings in the turn.
+        // Swap both roles when a window changes slot so a 7d-only frame moving to primary does not evict 5h.
         let moves = |new: Option<CodexRateLimitWindow>, other: Option<CodexRateLimitWindow>| {
             new.and_then(|w| w.window_minutes)
                 .zip(other.and_then(|w| w.window_minutes))
@@ -176,8 +139,6 @@ impl CodexRateLimitSnapshot {
         }
     }
 
-    /// Render the reading as the `x-codex-*` header family the HTTP transport carries, so the
-    /// existing header parsers stay the single source of truth for window classification.
     pub fn to_headers(&self) -> HeaderMap {
         let mut headers = HeaderMap::new();
         let mut put = |name: String, value: String| {
@@ -285,13 +246,7 @@ fn parse_credits(v: Option<&Value>) -> Option<CodexRateLimitCredits> {
     })
 }
 
-/// Parse one upstream event (`event:` name + `data:` payload) into a rate-limit snapshot.
-///
-/// The type comes from the JSON `type` field (the kernel names every frame `event: response`)
-/// and falls back to the SSE event name (the direct WS bridge uses the type as event name).
-/// Returns `None` for non-rate-limit events, malformed payloads, frames without any usable
-/// window or credits, and named metered limits other than the default `codex` family: those
-/// (e.g. a reserve pool) have their own windows and must not overwrite the 5h/7d reading.
+/// Ignores named metered limits other than default `codex` so reserve pools never overwrite 5h/7d readings.
 pub fn parse_codex_rate_limit_frame(
     event_name: Option<&str>,
     data: &str,
@@ -332,8 +287,6 @@ pub fn parse_codex_rate_limit_frame(
     (!snapshot.is_empty()).then_some(snapshot)
 }
 
-/// Passive observer of a Codex upstream byte stream. Never modifies or fails the stream: framing
-/// errors only disable the tap.
 pub struct CodexRateLimitTap {
     framer: Option<Utf8SseFrameDecoder>,
     merged: CodexRateLimitSnapshot,
@@ -375,7 +328,6 @@ impl CodexRateLimitTap {
         self
     }
 
-    /// Merged reading observed so far in this turn.
     pub fn snapshot(&self) -> &CodexRateLimitSnapshot {
         &self.merged
     }
@@ -394,7 +346,6 @@ impl CodexRateLimitTap {
         }
     }
 
-    /// End of stream: an unterminated trailing frame may still be a complete event.
     pub fn finish(&mut self) {
         if let Some(tail) = self.framer.take().and_then(|mut f| f.finish()) {
             self.observe_frame(&tail);
@@ -419,9 +370,7 @@ impl CodexRateLimitTap {
         let Some(mut snapshot) = parse_codex_rate_limit_frame(event.as_deref(), &data) else {
             return;
         };
-        // A relative reset belongs to this frame, even when a later partial frame
-        // carries the window forward. Freeze it before building either view.
-        // The sample clock and the synchronous observer must see the same slot order.
+        // Freeze relative reset against this frame's clock under `order` so sample time matches observer order.
         let _order = self.order.map(|order| order.lock());
         let now_ms = (self.clock)();
         for window in [&mut snapshot.primary, &mut snapshot.secondary]
@@ -439,9 +388,7 @@ impl CodexRateLimitTap {
         }
         let mut delta = snapshot.clone();
         self.merged.merge(snapshot);
-        // Only the fields in this frame were sampled now. A partial window recovers its
-        // identity (the length) from the turn, never an earlier utilization or reset: those
-        // keep their own sample time in the merged reading (#4680 review P1-1).
+        // Partial frames inherit only window length from the turn, never an earlier utilization or reset.
         let primary = self.merged.primary.and_then(|w| w.window_minutes);
         let secondary = self.merged.secondary.and_then(|w| w.window_minutes);
         for (frame, merged, sibling, fallback) in [
@@ -459,7 +406,7 @@ impl CodexRateLimitTap {
             ),
         ] {
             if let (Some(w), Some(held)) = (frame, merged) {
-                // Freeze the inferred role too. A later partial frame may omit its sibling.
+                // Freeze inferred role too; a later partial frame may omit its sibling.
                 use scheduler_proto::codex_quota::QuotaField;
                 held.window_minutes.get_or_insert_with(|| {
                     match sibling.and_then(QuotaField::window_from_minutes) {
@@ -475,11 +422,6 @@ impl CodexRateLimitTap {
     }
 }
 
-/// Overlay the frame-derived reading of a turn on the response-header reading: frame values win
-/// per window (they were observed later in the same turn), header values fill what frames lack.
-///
-/// Only rejected windows contribute to `resets_at_ms`; allowed 5h/7d window resets stay in
-/// `reset_5h_at_ms` / `reset_7d_at_ms` without becoming rate-limit cooldown targets (#4590).
 pub fn overlay_frame_quota(
     base: Option<QuotaHeaders>,
     frame: Option<&QuotaHeaders>,
@@ -553,11 +495,7 @@ pub fn overlay_frame_quota(
     Some(out)
 }
 
-/// Strip live utilization/non-rejected-window telemetry from an overlaid `QuotaHeaders` when the
-/// tap has already ingested live quota in real time. Preserves only failure-classification
-/// metadata (`resets_at_ms`, `rejected_*`, and rejected windows' reset timestamps) with
-/// `skip_live_telemetry = true` so late failure/switch releases can never overwrite newer
-/// concurrent readings in scheduler state (#4590).
+/// Sets `skip_live_telemetry = true` so late failure/switch releases never overwrite newer concurrent readings.
 pub fn failure_classification_quota(merged: QuotaHeaders) -> Option<QuotaHeaders> {
     let q = QuotaHeaders {
         quota_util_5h_pct: None,
@@ -593,7 +531,6 @@ mod tests {
     use http::StatusCode;
     use std::sync::Mutex;
 
-    /// The `codex.rate_limits` payload from codex-rs `client_websockets.rs`.
     const CODEX_RS_FRAME: &str = r#"{"type":"codex.rate_limits","plan_type":"plus","rate_limits":{"allowed":true,"limit_reached":false,"primary":{"used_percent":42,"window_minutes":60,"reset_at":1700000000},"secondary":null},"code_review_rate_limits":null,"credits":{"has_credits":true,"unlimited":false,"balance":"123"},"promo":null}"#;
 
     fn full_frame(p5: f64, p7: f64) -> String {
@@ -640,7 +577,6 @@ mod tests {
 
     #[test]
     fn parses_the_kernel_minimal_frame_and_named_variants() {
-        // `kin-codex-kernel` responses_websocket.rs forwards exactly this frame.
         let minimal =
             r#"{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":37}}}"#;
         let snap = parse_codex_rate_limit_frame(Some("response"), minimal).unwrap();
@@ -652,7 +588,6 @@ mod tests {
                 "{kind}"
             );
         }
-        // Direct WS bridge: type only in the event name.
         let untyped =
             r#"{"rate_limits":{"secondary":{"used_percent":"12.5","reset_after_seconds":60}}}"#;
         let snap = parse_codex_rate_limit_frame(Some("codex.rate_limits"), untyped).unwrap();
@@ -702,7 +637,6 @@ mod tests {
                 None,
                 r#"{"type":"codex.rate_limits","limit_name":"codex-luna-reserve","rate_limits":{"primary":{"used_percent":99}}}"#,
             ),
-            // A null `metered_limit_name` is absent: `limit_name` still names the family.
             (
                 None,
                 r#"{"type":"codex.rate_limits","metered_limit_name":null,"limit_name":"codex_other","rate_limits":{"primary":{"used_percent":99}}}"#,
@@ -797,7 +731,6 @@ mod tests {
         );
         assert_eq!(snap.primary.unwrap().used_percent, Some(20.0));
 
-        // A window whose length changed is replaced, not mixed.
         snap.merge(
             parse_codex_rate_limit_frame(
                 None,
@@ -823,7 +756,6 @@ mod tests {
              event: response\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r1\"}}}}\n\n",
             full_frame(10.0, 20.0)
         );
-        // Byte-by-byte delivery: frames and UTF-8 split across arbitrary chunk boundaries.
         for b in stream.as_bytes().chunks(7) {
             tap.observe(b);
         }
@@ -918,7 +850,6 @@ mod tests {
         }
         let base = to_scheduler_quota_headers_with_context(&stale, None, 0);
         assert!(base.as_ref().unwrap().rejected_7d);
-        // The turn's frame only reports the 7d window (now reset to 4%).
         let frame_headers = parse_codex_rate_limit_frame(
             None,
             r#"{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":4,"window_minutes":10080,"reset_at":1950000000}}}"#,
@@ -954,7 +885,6 @@ mod tests {
 
     #[test]
     fn overlay_preserves_rejected_without_utilization_and_7d_oi_and_ignores_allowed_resets() {
-        // 1. Allowed 5h/7d windows must NOT turn their normal future resets into `resets_at_ms`.
         let mut allowed = HeaderMap::new();
         for (k, v) in [
             ("anthropic-ratelimit-unified-status", "allowed"),
@@ -978,7 +908,6 @@ mod tests {
         let overlaid_allowed = overlay_frame_quota(None, Some(&allowed_q)).unwrap();
         assert_eq!(overlaid_allowed.resets_at_ms, None);
 
-        // 2. Rejected without utilization must survive both header parsing and overlay.
         let mut rejected_no_util = HeaderMap::new();
         rejected_no_util.insert(
             HeaderName::from_static("anthropic-ratelimit-unified-5h-status"),
@@ -991,7 +920,6 @@ mod tests {
         let merged_no_util = overlay_frame_quota(None, Some(&q_no_util)).unwrap();
         assert!(merged_no_util.rejected_5h);
 
-        // 3. 7d_oi (Fable) fields and reset must survive overlay without being clobbered by allowed 5h reset.
         let mut fable = HeaderMap::new();
         for (k, v) in [
             ("anthropic-ratelimit-unified-5h-status", "allowed"),
@@ -1015,7 +943,6 @@ mod tests {
         assert_eq!(overlaid_fable.reset_fable_7d_at_ms, Some(1_900_200_000_000));
         assert_eq!(overlaid_fable.resets_at_ms, Some(1_900_200_000_000));
 
-        // 4. 7d_oi rejected without utilization must also survive overlay.
         let mut fable_no_util = HeaderMap::new();
         fable_no_util.insert(
             HeaderName::from_static("anthropic-ratelimit-unified-7d_oi-status"),
@@ -1036,9 +963,6 @@ mod tests {
         assert_eq!(overlaid_fable_no_util.resets_at_ms, Some(1_900_300_000_000));
     }
 
-    /// Round 2 P1: when 5h is rejected WITHOUT its own reset while 7d is allowed WITH a 6-day
-    /// reset and `retry-after: 60` is present, `resets_at_ms` must stay `None` (NEVER fall back
-    /// to the allowed 7d 6-day reset) so `Retry-After` (60s) governs cooldown.
     #[test]
     fn rejected_5h_without_reset_never_falls_back_to_allowed_7d_reset() {
         let mut mixed = HeaderMap::new();

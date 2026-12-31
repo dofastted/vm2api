@@ -145,10 +145,6 @@ pub(super) fn turn2_dynamic_tool_headers_beta_variants_sticky_rejection_and_crag
 
     let draft = AttemptDraft::from_shared(Arc::new(req));
 
-    // 1. `CcNativeCrag` ALWAYS rebuilds (`official_passthrough = false`): strips inbound
-    //    boilerplate/env/attribution, delegates system[] to CRAG (`payload.system = None`,
-    //    `crag_prompt_spec.passthrough = false`), positions `claude-code-20250219` at index 4
-    //    for `haiku-5-5`, and atomically strips sticky-rejected betas!
     let mut crag_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-crag");
     crag_ctx.official_passthrough = true;
     crag_ctx.sticky_rejected_betas = vec![
@@ -186,12 +182,10 @@ pub(super) fn turn2_dynamic_tool_headers_beta_variants_sticky_rejection_and_crag
         .to_str()
         .unwrap();
     let betas: Vec<&str> = beta_str.split(',').collect();
-    // 16 haiku interactive betas - 2 sticky rejected = 14; `claude-code-20250219` remains at index 4!
     assert_eq!(betas.len(), 14);
     assert_eq!(betas[4], "claude-code-20250219");
     assert!(!betas.contains(&"cache-diagnosis-2026-04-07"));
 
-    // Dynamic Turn 2 tool telemetry headers
     assert!(
         crag_out
             .headers
@@ -211,7 +205,6 @@ pub(super) fn turn2_dynamic_tool_headers_beta_variants_sticky_rejection_and_crag
         r#"[{"name":"Read"}]"#
     );
 
-    // 2. `CcNativeShm` strips `OfficialEnvBlock` & `OfficialAttributionBlock` to prevent SHM duplication!
     let mut shm_ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-shm");
     shm_ctx.official_passthrough = true;
     let shm_out = CcNativeBuilder.fill(&draft, &shm_ctx).unwrap();
@@ -228,7 +221,6 @@ pub(super) fn turn2_dynamic_tool_headers_beta_variants_sticky_rejection_and_crag
             .contains("Attribution for git commits")
     );
 
-    // 3. `auto` model emits 14 betas (omitting `per-turn-control-2026-07-01`)
     let auto_betas =
         build_ordered_anthropic_betas("auto", true, false, false, false, false, &HashSet::new());
     assert_eq!(auto_betas.len(), 14);
@@ -237,8 +229,6 @@ pub(super) fn turn2_dynamic_tool_headers_beta_variants_sticky_rejection_and_crag
 
 pub(super) fn outbound_parity_haiku_4_5_11_betas_13_wire_fields_conditional_betas_and_eager_streaming()
  {
-    // 1. `claude-haiku-4-5` with tools emits exact 11 base betas + `thinking-display-updates-2026-08-18`
-    //    (no 5.5-only betas, no `output_config`), and omits `advanced-tool-use-2025-11-20` when tools is empty.
     let mut req_h45 = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-haiku-4-5-20251001",
@@ -272,7 +262,6 @@ pub(super) fn outbound_parity_haiku_4_5_11_betas_13_wire_fields_conditional_beta
     assert_eq!(h45_betas, expected_h45);
     assert!(out_h45.payload.output_config.is_none());
 
-    // 1b. Zero-tool mode (`tools: []`) omits `advanced-tool-use-2025-11-20`.
     let mut req_zero_tools = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-5-5",
@@ -294,9 +283,6 @@ pub(super) fn outbound_parity_haiku_4_5_11_betas_13_wire_fields_conditional_beta
         "zero-tool mode must omit advanced-tool-use-2025-11-20: {zt_betas}"
     );
 
-    // 2. Preserve all 13+ optional wire fields when present, conditional betas
-    //    (`structured-outputs-2025-12-15`, `compact-2026-09-04`), and `eager_input_streaming`
-    //    default `false` (absent on tools).
     let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-5-5",
@@ -386,7 +372,6 @@ pub(super) fn outbound_parity_haiku_4_5_11_betas_13_wire_fields_conditional_beta
     assert!(speed_pos < thread_pos);
     assert!(thread_pos < diag_pos);
     assert!(diag_pos < stream_pos);
-    // Default `eager_input_streaming` is `false` (not stamped onto tools).
     assert!(body["tools"][0].get("eager_input_streaming").is_none());
 
     let beta_hdr = out.headers.get("anthropic-beta").unwrap().to_str().unwrap();
@@ -397,7 +382,6 @@ pub(super) fn outbound_parity_haiku_4_5_11_betas_13_wire_fields_conditional_beta
 
 pub(super) fn claude_4_5_does_not_inject_adaptive_thinking_or_clear_thinking_while_4_8_and_5_x_do()
 {
-    // 1. Version classification guards: 4-5 / 3-5 must NEVER match Claude 5.x+.
     for non_adaptive in [
         "claude-haiku-4-5-20251001",
         "claude-sonnet-4-5-20250929",
@@ -439,9 +423,6 @@ pub(super) fn claude_4_5_does_not_inject_adaptive_thinking_or_clear_thinking_whi
         );
     }
 
-    // 2. End-to-end CcNativeBuilder on claude-haiku-4-5-20251001 (CC 2.1.337 live ground truth):
-    //    injects `enabled` thinking `{budget_tokens: 31999, type: "enabled", display: "updates"}`
-    //    (NEVER `adaptive`) + `clear_thinking_20251015`; explicit `thinking: disabled` omits both.
     use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
     let headers = HeaderMap::new();
     let raw_haiku = serde_json::to_vec(&json!({
@@ -486,7 +467,6 @@ pub(super) fn claude_4_5_does_not_inject_adaptive_thinking_or_clear_thinking_whi
     assert!(out_off.payload.thinking.is_none());
     assert!(out_off.payload.context_management.is_none());
 
-    // 2b. `claude-sonnet-4-5` (non-adaptive, non-haiku-4-5) omits thinking when unspecified.
     let raw_s45 = serde_json::to_vec(&json!({
         "model": "claude-sonnet-4-5-20250929",
         "max_tokens": 16,
@@ -501,7 +481,6 @@ pub(super) fn claude_4_5_does_not_inject_adaptive_thinking_or_clear_thinking_whi
     assert!(out_s45.payload.thinking.is_none());
     assert!(out_s45.payload.context_management.is_none());
 
-    // 3. End-to-end CcNativeBuilder on claude-opus-4-8: injects adaptive thinking + clear_thinking_20251015.
     let raw_48 = serde_json::to_vec(&json!({
         "model": "claude-opus-4-8",
         "max_tokens": 16,
@@ -616,7 +595,6 @@ pub(super) fn cc_native_strips_top_p_temperature_top_k_when_thinking_active_acro
         );
     }
 
-    // Negative control: when thinking is explicitly disabled, sampling params are preserved.
     let mut disabled_req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Gemini,
         "claude-sonnet-4-6",
@@ -674,9 +652,6 @@ pub(super) fn cc_2_1_337_outbound_parity_1m_order_non_main_classes_and_enabled_t
     let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-parity");
     let empty_hdrs = HeaderMap::new();
 
-    // 1. `[1m]` on 5.x strips suffix and omits `context-1m-2025-08-07`;
-    //    on 4.x (`opus-4-6[1m]`) strips suffix, sets max_tokens=64000, and places `context-1m-2025-08-07`
-    //    at index 2 (immediately after `oauth-2025-04-20`, before `interleaved-thinking-2025-05-14`).
     let raw_s55_1m = serde_json::to_vec(&json!({
         "model": "claude-sonnet-5-5[1m]",
         "max_tokens": 1024,
@@ -733,8 +708,6 @@ pub(super) fn cc_2_1_337_outbound_parity_1m_order_non_main_classes_and_enabled_t
                 .position(|&b| b == BETA_INTERLEAVED_THINKING)
     );
 
-    // 2. `claude-sonnet-4-6` defaults `max_tokens` to 32_000 (matching live CC 2.1.337);
-    //    explicit `enabled` thinking defaults `display: "updates"` with `budget_tokens` first.
     let raw_s46 = serde_json::to_vec(&json!({
         "model": "claude-sonnet-4-6",
         "max_tokens": 1024,
@@ -759,11 +732,6 @@ pub(super) fn cc_2_1_337_outbound_parity_1m_order_non_main_classes_and_enabled_t
     assert_eq!(thinking_keys, vec!["budget_tokens", "type", "display"]);
     assert_eq!(thinking_obj["display"], json!("updates"));
 
-    // 3a. Verified pure `/compact` built-in fixed task emits `builtin_task_kind = "compact"`
-    //     and `compaction_trigger`, aligns `x-claude-1p-request-class` to `main` (per live
-    //     CC 2.1.337), sets `code=compaction`, omits `x-claude-code-prompt-id`, and propagates
-    //     validated dual compaction headers; forged caller compaction headers without a verified
-    //     pure `/compact` prompt stay `main`/`main` with compaction headers stripped.
     let mut cmp_hdrs = HeaderMap::new();
     cmp_hdrs.insert("x-claude-code-request-class", "compaction".parse().unwrap());
     cmp_hdrs.insert("x-claude-code-compaction", "true".parse().unwrap());
@@ -854,8 +822,6 @@ pub(super) fn cc_2_1_337_outbound_parity_1m_order_non_main_classes_and_enabled_t
             .is_none()
     );
 
-    // 3b. `auxiliary` (verified `title` task) defaults `x-claude-1p-request-class` to
-    //     `summary-extraction`, omits `x-claude-code-prompt-id`, and omits thinking.
     let mut aux_hdrs = HeaderMap::new();
     aux_hdrs.insert("x-claude-code-request-class", "auxiliary".parse().unwrap());
     let raw_aux = serde_json::to_vec(&json!({
@@ -908,8 +874,6 @@ pub(super) fn cc_native_fallback_betas_distinguish_default_vs_array_and_gate_cre
             .collect()
     };
 
-    // 1. Non-compaction with `fallbacks: "default"` and no `fallback_credit_token`:
-    //    emits ONLY `server-side-fallback-2026-07-01` right after `effort-2025-11-24`.
     let raw_default = serde_json::to_vec(&json!({
         "model": "claude-opus-5-5",
         "max_tokens": 4096,
@@ -935,8 +899,6 @@ pub(super) fn cc_native_fallback_betas_distinguish_default_vs_array_and_gate_cre
     assert!(!betas_default.iter().any(|b| b == BETA_SERVER_SIDE_FALLBACK));
     assert!(!betas_default.iter().any(|b| b == BETA_FALLBACK_CREDIT));
 
-    // 2. Non-compaction with non-empty array `fallbacks` and no `fallback_credit_token`:
-    //    emits ONLY `server-side-fallback-2026-06-01` right after `effort-2025-11-24`.
     let raw_arr = serde_json::to_vec(&json!({
         "model": "claude-opus-5-5",
         "max_tokens": 4096,
@@ -963,8 +925,6 @@ pub(super) fn cc_native_fallback_betas_distinguish_default_vs_array_and_gate_cre
     );
     assert!(!betas_arr.iter().any(|b| b == BETA_FALLBACK_CREDIT));
 
-    // 3. Non-compaction with empty array `fallbacks: []` and empty `fallback_credit_token: ""`:
-    //    emits NO fallback betas.
     let raw_empty = serde_json::to_vec(&json!({
         "model": "claude-opus-5-5",
         "max_tokens": 4096,
@@ -991,8 +951,6 @@ pub(super) fn cc_native_fallback_betas_distinguish_default_vs_array_and_gate_cre
     );
     assert!(!betas_empty.iter().any(|b| b == BETA_FALLBACK_CREDIT));
 
-    // 4. Non-compaction with `fallbacks: "default"` + non-empty `fallback_credit_token`:
-    //    emits `server-side-fallback-2026-07-01,fallback-credit-2026-06-01` after `effort`.
     let raw_credit = serde_json::to_vec(&json!({
         "model": "claude-opus-5-5",
         "max_tokens": 4096,
@@ -1019,8 +977,6 @@ pub(super) fn cc_native_fallback_betas_distinguish_default_vs_array_and_gate_cre
     assert_eq!(betas_credit[effort_idx + 2], BETA_FALLBACK_CREDIT);
     assert!(!betas_credit.iter().any(|b| b == BETA_SERVER_SIDE_FALLBACK));
 
-    // 5. Compaction with `fallbacks: "default"` emits `07-01` + `fallback-credit-2026-06-01`
-    //    and NEVER emits `06-01`.
     let raw_compact_default = serde_json::to_vec(&json!({
         "model": "claude-opus-5-5",
         "max_tokens": 4096,
@@ -1087,7 +1043,6 @@ pub(super) fn cc_native_standard_builtin_bash_never_leaks_mcp_ext_in_sandy_plove
     }))
     .unwrap();
 
-    // 1. Non-CRAG channel caller-duration mapping (`Bash=36;my_custom_tool=42` -> `Bash=36;mcp__ext__my_custom_tool=42`).
     let non_crag_ctx = SlotContext::new(
         TargetChannel::ApiDirect(WireProtocol::Anthropic),
         "acc-non-crag",
@@ -1138,8 +1093,6 @@ pub(super) fn cc_native_standard_builtin_bash_never_leaks_mcp_ext_in_sandy_plove
         "got: {non_crag_durations}"
     );
 
-    // 2. Managed `CcNativeCrag` slot strips caller durations and synthesizes slot-local
-    //    `Bash=<ms>;mcp__ext__my_custom_tool=<ms>` parity without `mcp__ext__Bash`.
     let crag_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "acc-a");
     let mut crag_hdrs = HeaderMap::new();
     crag_hdrs.insert(
@@ -1236,9 +1189,6 @@ pub(super) fn cc_native_normalizes_between_tools_thinking_and_dotted_claude_mode
     let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-cc348");
     let headers = HeaderMap::new();
 
-    // 1. `thinking: {"type": "between_tools"}` on `claude-sonnet-5-5` normalizes
-    //    to CC native `adaptive` thinking so `clear_thinking_20251015` and strict CC/Anthropic
-    //    wire parity both hold while preserving explicit `output_config.effort`.
     for (model, effort, expected_effort) in [
         ("claude-sonnet-5-5", Some("low"), "low"),
         ("claude-sonnet-5-5", None, "medium"),
@@ -1281,7 +1231,6 @@ pub(super) fn cc_native_normalizes_between_tools_thinking_and_dotted_claude_mode
         assert!(betas.contains(BETA_THINKING_DISPLAY_UPDATES));
     }
 
-    // 1b. Non-adaptive model (`claude-sonnet-4-5`) with `between_tools` downgrades to `enabled`.
     let raw_45 = serde_json::to_vec(&json!({
         "model": "claude-sonnet-4-5",
         "max_tokens": 4096,
@@ -1306,8 +1255,6 @@ pub(super) fn cc_native_normalizes_between_tools_thinking_and_dotted_claude_mode
     );
     assert!(out_45.payload.context_management.is_some());
 
-    // 1c. Unknown `thinking.type` + `thinking: disabled` with caller `clear_thinking_20251015`:
-    //     disabled drops `clear_thinking_20251015`; unknown falls back to `Unspecified` -> adaptive on 5.5.
     let raw_disabled_cm = serde_json::to_vec(&json!({
         "model": "claude-sonnet-5-5",
         "max_tokens": 4096,
@@ -1343,7 +1290,6 @@ pub(super) fn cc_native_normalizes_between_tools_thinking_and_dotted_claude_mode
         Some(json!({ "type": "adaptive", "display": "updates" }))
     );
 
-    // 2. Dotted Claude model aliases normalize to canonical hyphenated IDs on wire.
     for (raw_model, expected_model, expected_max_tokens) in [
         ("claude-opus-5.5", "claude-opus-5-5", 128_000),
         ("claude-sonnet-5.5", "claude-sonnet-5-5", 128_000),

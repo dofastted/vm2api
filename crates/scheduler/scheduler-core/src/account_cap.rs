@@ -1,19 +1,5 @@
-//! Optional account-level concurrency cap for Codex slots sharing one upstream account.
-//!
-//! Several Codex slots can run on the same upstream ChatGPT account (same org / workspace).
-//! `vm2-schedcfg` gives those nodes one shared `account_session_key` (`openai:<sha256(account)>`)
-//! and falls back to a per-slot `codex_vm:<id>` key when the slot does not know its account.
-//! Per-node capacity alone lets N slots on one account send up to N x the per-slot concurrency
-//! upstream, which is how a shared account gets pushed into upstream rate limits.
-//!
-//! [`AccountConcurrency`] is the live counter behind `codex.quota.account_max_concurrency`:
-//! the sum of in-flight leases across every node with the same shared key never exceeds the cap.
-//! A cap of `0` (the default) disables the whole mechanism.
-//!
-//! Lock order: an account counter shard lock is NEVER held while taking `NodeMutable`,
-//! `DailySessionLedger`, `PoolAdmissionQueue` or `SessionGate`. Reservation takes the account
-//! counter before `NodeMutable` (and releases it before taking it), classification reads it while
-//! `NodeMutable` is held, and rollback releases it only after dropping `NodeMutable`.
+//! Lock order: never hold an account shard lock while taking `NodeMutable`,
+//! `DailySessionLedger`, `PoolAdmissionQueue`, or `SessionGate`. Acquire/release outside `NodeMutable`.
 
 use compact_str::CompactString;
 use dashmap::DashMap;
@@ -21,19 +7,14 @@ use dashmap::mapref::entry::Entry;
 use scheduler_proto::{BackendNodeConfig, NodeType};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// Prefix of the shared `account_session_key` written by `vm2-schedcfg` for Codex slots that
-/// know their upstream ChatGPT account. Per-slot fallback keys never aggregate.
 pub const SHARED_ACCOUNT_KEY_PREFIX: &str = "openai:";
 
-/// Live per-account in-flight counters. Keyed by `BackendNodeConfig::account_session_key`.
 #[derive(Debug, Default)]
 pub struct AccountConcurrency {
     in_flight: DashMap<CompactString, AtomicU32>,
 }
 
 impl AccountConcurrency {
-    /// The shared account key this node aggregates on, or `None` when the node must never be
-    /// aggregated (non-Codex node, or the per-slot `codex_vm:<id>` fallback key).
     pub fn shared_key(node: &BackendNodeConfig) -> Option<CompactString> {
         if node.node_type != NodeType::CodexVm {
             return None;
@@ -44,7 +25,6 @@ impl AccountConcurrency {
             .cloned()
     }
 
-    /// Current number of in-flight leases across every node of `key` (`0` when never reserved).
     pub fn in_flight(&self, key: &str) -> u32 {
         self.in_flight
             .get(key)
@@ -52,10 +32,6 @@ impl AccountConcurrency {
             .unwrap_or(0)
     }
 
-    /// Atomically reserve one account-level slot when `key` is below `cap`.
-    ///
-    /// Check and increment happen under one shard write lock, so two nodes of the same account
-    /// can never both pass at the boundary. `cap == 0` means "off" and never reserves.
     pub fn try_acquire(&self, key: &CompactString, cap: u32) -> bool {
         if cap == 0 {
             return false;
@@ -72,8 +48,6 @@ impl AccountConcurrency {
         true
     }
 
-    /// Release one account-level slot. Saturates at zero and drops the counter at zero so the
-    /// map stays bounded; the removal happens under the same shard write lock as the decrement.
     pub fn release(&self, key: &CompactString) {
         if let Entry::Occupied(entry) = self.in_flight.entry(key.clone()) {
             let counter = entry.get();

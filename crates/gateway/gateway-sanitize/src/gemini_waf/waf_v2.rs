@@ -1,7 +1,3 @@
-//! Step D: WAF 429 v2 three-track engine (`Header` / `System` / `Anchored` + `Tools`),
-//! code-block shielding, Aho-Corasick prefilters, and FNV-128 bounded caches
-//! (`GEMINI_WAF_TOOL_CACHE` and `GEMINI_WAF_SYSTEM_TRACK_CACHE`).
-
 use super::agy_strip::{
     mentions_system_prompt_tag, retain_items_with_remap, system_prompt_block_captures,
     system_prompt_block_re,
@@ -38,7 +34,6 @@ pub(super) fn apply_waf_v2_internal(
     had_caller_leading_system: bool,
     mut global_prompt_flags: Option<&mut Vec<bool>>,
 ) -> Result<(), SanitizeError> {
-    // Respect `waf_sanitizer.enabled = false` hard switch (#68 #1 / #75 #1).
     if !cfg.waf_enabled {
         return Ok(());
     }
@@ -55,8 +50,7 @@ pub(super) fn apply_waf_v2_internal(
         .iter()
         .any(|r| matches!(r.scope, WafCustomRuleScope::All | WafCustomRuleScope::Tools));
 
-    // Step D.0: Physically drop standalone single-line `x-anthropic-billing-header:` blocks
-    // BEFORE locking track indices so part indices never drift mid-pass.
+    // Drop standalone billing-header blocks before locking track indices so part indices do not drift.
     if header_opts.strip_billing_headers {
         if draft
             .directives()
@@ -105,16 +99,11 @@ pub(super) fn apply_waf_v2_internal(
     } else {
         0
     };
-    // #73 Iron Law: Host-reserved XML tag deconfliction (`<caller_*>`) runs on
-    // `Leading` directives (both `global_prompt` and caller system) in `official_full` mode OR
-    // whenever `acp_admission_v1` is supported — closing `craggemini` `session/prompt` host-tag
-    // injection gap when caller system is later relocated to `contents[]`!
     let deconflict_system_host_tags = compute_deconflict_system_host_tags(draft, ctx, cfg);
 
     let norm_mode = cfg.prompt_normalization;
     let rewrite_harness = cfg.rewrite_agent_guidelines;
 
-    // Step D.1: Directives — System Track (never deduplicating neutral identity across parts)
     let mut dir_updates: Vec<(usize, String)> = Vec::new();
     for (idx, dir) in draft.directives().iter().enumerate() {
         let mut current =
@@ -154,7 +143,7 @@ pub(super) fn apply_waf_v2_internal(
         }
     }
 
-    // Step D.2: Conversation Items — KV-Cache prefix boundary frozen strictly at `first_assistant`
+    // Freeze KV-cache prefix boundary strictly at `first_assistant`.
     let items_len = draft.items().len();
     let first_assistant = draft.first_assistant_index().unwrap_or(items_len);
     let cur_text_idx = draft.items()[..first_assistant].iter().rposition(|it| {
@@ -177,7 +166,7 @@ pub(super) fn apply_waf_v2_internal(
             continue;
         }
         match &item.block {
-            // `Thinking` (signed or unsigned), `Media`, `ToolCall`, and signed `Text` are 100% immutable!
+            // Thinking, Media, ToolCall, and signed Text blocks are immutable.
             FlatBlock::Thinking { .. } | FlatBlock::Media(_) | FlatBlock::InlineToolOp(_) => {}
             FlatBlock::ToolCall { .. } => {}
             FlatBlock::ToolResult { output_text, .. } => {
@@ -194,9 +183,7 @@ pub(super) fn apply_waf_v2_internal(
                 ..
             } => {
                 if item.role != FlatRole::User {
-                    // `model` (`Assistant`) unsigned text: Header track + custom rules, plus an
-                    // explicit self-introduction opening the block; NEVER System/Anchored/Envelope
-                    // rules (#73 Iron Law).
+                    // Assistant text runs Header/custom rules and leading self-intro only, never System/Anchored/Envelope rules.
                     let mut next_model =
                         clean_header_text(text, &mut prompt_codemode_budget, true, header_opts);
                     if has_prompt_custom && !next_model.is_empty() {
@@ -239,8 +226,7 @@ pub(super) fn apply_waf_v2_internal(
 
                 if norm_mode != PromptNormalizationMode::Off && !skip_contents_system_waf {
                     if is_turn1_preceding {
-                        // Turn 1 preceding user item (`<system_prompt>` wrapper or leading system part):
-                        // Never deconflicts `<USER_REQUEST>`/`<identity>` in `contents[]` (#73).
+                        // Never deconflict `<USER_REQUEST>`/`<identity>` inside `contents[]`.
                         current = scrub_system_item_preserving_attachment_envelope(
                             &current,
                             false,
@@ -249,8 +235,6 @@ pub(super) fn apply_waf_v2_internal(
                             &cfg.system_prompt_tag,
                         );
                     } else if is_turn1_anchored {
-                        // Turn 1 final user item: Anchored tags (`<environment*>` excluded) +
-                        // relocated-system fallback when no caller system + user envelope guards.
                         current = scrub_anchored_track_with_options(
                             &current,
                             allow_leading_persona_fallback,
@@ -265,14 +249,7 @@ pub(super) fn apply_waf_v2_internal(
                             &cfg.system_prompt_tag,
                         );
                     } else {
-                        // Turn 2+ (`idx >= first_assistant`) `User` turn (#73 Multi-Turn Iron Law):
-                        // ONLY scrubs `<system-reminder>`/`<system_instruction>`/`<instructions>`/
-                        // `<user_instructions>`/`<permissions instructions>`/`<agent_instructions>`
-                        // envelopes, `[System Context]`, `[System Instructions]`, and
-                        // `USER_TURN_REJECTED_IDENTITY_RE` (plus `Strict`-only prose scan), and the
-                        // identity declaration opening the block (below).
-                        // Ordinary user prose, `<environment*>`, `<identity>`, and `<USER_REQUEST>`
-                        // remain 100% untouched!
+                        // Turn 2+ user text scrubs only system envelopes and explicit identity guards; leave `<environment*>`, `<identity>`, `<USER_REQUEST>`, and prose untouched.
                         current = scrub_user_turn_envelopes_and_guards(
                             &current,
                             true,
@@ -307,9 +284,6 @@ pub(super) fn apply_waf_v2_internal(
         }
     }
 
-    // Step D.3: Tools Track — independent 20K `codemode` budget; runs Header + Custom +
-    // System/CLI-harness identity scrub on BOTH `tools[].description` AND nested schema
-    // property `description`s (#68 #5 / #70 A1 / #75 #1). Never mutates `name` or schema keys/types!
     if cfg.sanitize_tools_description
         && (norm_mode != PromptNormalizationMode::Off || has_tool_custom)
     {
@@ -450,7 +424,7 @@ pub(super) fn apply_waf_v2_internal(
             }
 
             if let Some(flags) = tool_cache_flags {
-                // Cache when neither budget ran out mid-tool (so budget truncation isn't frozen).
+                // Skip caching if codemode budget exhausted mid-tool so truncated output is never frozen.
                 let desc_ok = !header_opts.rewrite_codemode || tools_codemode_budget > 0;
                 let schema_ok = !header_opts.rewrite_codemode || schema_codemode_budget > 0;
                 if desc_ok && schema_ok {
@@ -725,10 +699,6 @@ static RE_OPENCLAW_HERMES_IDENTITY_CJK: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// Competitor / third-party model & CLI `*-harness` slug pattern (hyphen or underscore separated,
-/// case-insensitive, e.g. `deepseek-harness`, `DeepSeek-Harness`, `DEEPSEEK-HARNESS`, `deepseek_harness`).
-/// Strictly scoped to known competitor/model/CLI prefixes so generic engineering terms like
-/// `test-harness`, `eval-harness`, or `benchmark-harness` are never touched.
 const COMPETITOR_HARNESS_PREFIX_PATTERN: &str = concat!(
     r"(?:deepseek|claude|anthropic|codex|openai|opencode|openclaw|clawdbot|moltbot|hermes|",
     r"cursor|cline|roo[-_ ]?code|kilo[-_ ]?code|kilocode|windsurf|aider|workbuddy|codebuddy|trae|t3[-_ ]?code|zcode|",
@@ -850,8 +820,6 @@ static RE_STRUCTURAL_PROPER_PERSONA_EN: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// Claude / GPT model names, model IDs, and Claude Code, optionally wrapped in quotes, bold, or
-/// backticks. Only used inside the self-identity patterns below, never as a standalone brand match.
 fn explicit_identity_name_pattern() -> String {
     let name = concat!(
         r"(?:(?:anthropic[/.])?claude-(?:opus|sonnet|haiku|fable|mythos|instant|code|v?[0-9]+)(?:[.-][a-z0-9]+)*(?:\[1m\])?",
@@ -865,8 +833,6 @@ fn explicit_identity_name_pattern() -> String {
     format!(r#"(?:[`*"'“]{{1,2}}{name}[`*"'”]{{1,2}}|{name})"#)
 }
 
-/// Explicit model / agent self-identity (`You are claude-sonnet-4-5`, `Your model is ...`, and the
-/// paired `You are powered by the model named X. The exact model ID is Y` line).
 static RE_EXPLICIT_IDENTITY_EN: LazyLock<Regex> = LazyLock::new(|| {
     let name = explicit_identity_name_pattern();
     let noun = r"(?:[a-z-]+[ \t]+){0,4}(?:assistant|agent|model|chatbot|ai)";
@@ -931,13 +897,11 @@ static AC_EXPLICIT_IDENTITY_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| 
         .expect("valid explicit identity prefilter")
 });
 
-/// Greeting that commonly precedes a model self-introduction in assistant history.
 static RE_ASSISTANT_GREETING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:(?:hi|hello|hey)(?:[ \t]+there)?|你好|您好)[ \t]*[.!,，。！～~][ \t]*")
         .unwrap()
 });
 
-/// Role description after a client name (`You are Cursor, an AI coding assistant`).
 static RE_IDENTITY_APPOSITIVE_TAIL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)^[ \t]*(?:an?|the)[ \t]+[^.!?。！？\r\n]{0,100}?\b(?:assistant|agent|cli|tool|engineer|programmer|editor|ide|harness)\b[^.!?。！？\r\n]{0,60}",
@@ -957,7 +921,7 @@ static RE_USER_TURN_REJECTED_IDENTITY: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
-/// System-carrier XML tags inside user turns (`<environment*>` AND `<identity*>` strictly excluded!).
+/// Strictly excludes `<environment*>` and `<identity*>`.
 static RE_USER_SYSTEM_ENVELOPE_TAG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)<(/?)(system-reminder|system_reminder|system|system_instruction|instructions|user_instructions|permissions[ \t]+instructions|agent_instructions)(\b[^<>]*)?>",
@@ -1148,7 +1112,7 @@ static RE_NEUTRAL_IDENTITY_APPOSITIVE: LazyLock<Regex> = LazyLock::new(|| {
 static RE_MALFORMED_PUNCTUATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([.。])[ \t]*([,，])[ \t]*").unwrap());
 
-/// Paired anchor tags in the first-turn final user message (`<environment*>` is strictly excluded!).
+/// Strictly excludes `<environment*>`.
 static RE_ANCHOR_TAG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)<(/?)((?:system|identity)(?:[-_.][a-z0-9_.\-]*|[0-9]+)?|attached_system_prompt|product_identity|handoff|instructions|user_instructions|agent_instructions|permissions[ \t]+instructions)(?:\s[^<>]*)?>",
@@ -1286,8 +1250,6 @@ fn identity_with_verb_and_tail(verb: &str, base_sentence: &str, tail: &str) -> S
     }
 }
 
-/// Case-adaptive replacement algorithm mapping `<competitor>-harness` tokens (e.g. `deepseek-harness`,
-/// `DeepSeek-Harness`, `DEEPSEEK-HARNESS`) to `antigravity` / `Antigravity` / `ANTIGRAVITY`.
 fn antigravity_case_matched(raw: &str) -> &'static str {
     let mut has_alpha = false;
     let mut all_upper = true;
@@ -1712,13 +1674,10 @@ fn apply_ctf_policy_strip_mode(protected_text: &str, mode: CtfPolicyStripMode) -
     current
 }
 
-/// Header-track scrubber: shields fenced code blocks (plus `<pasted_content>`), exposes inline
-/// backticks so `` `codemode` `` and `` `tools.opencode.session_move` `` are neutralized.
 static AC_HEADER_SUSPECT: LazyLock<AhoCorasick> = LazyLock::new(|| {
     AhoCorasick::builder()
         .ascii_case_insensitive(true)
         .build([
-            // 0..=11: strip_billing_headers
             "billing",
             "cc_version",
             "cc_entrypoint",
@@ -1731,16 +1690,13 @@ static AC_HEADER_SUSPECT: LazyLock<AhoCorasick> = LazyLock::new(|| {
             "telemetry",
             "attribution",
             "session-meta",
-            // 12..=15: strip_sdk_intro
             "claude agent sdk",
             "claude code",
             "interactive agent",
             "software engineering tasks",
-            // 16..=18: strip_ctf_policy
             "security testing",
             "ctf challenges",
             "destructive techniques",
-            // 19..=29: rewrite_agent_guidelines
             "read_file",
             "edit_file",
             "operational directives",
@@ -1760,7 +1716,6 @@ static AC_SYSTEM_TRACK_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
     AhoCorasick::builder()
         .ascii_case_insensitive(true)
         .build([
-            // Structural / tags / markers / preambles
             "<",
             "[system",
             "---",
@@ -1769,7 +1724,6 @@ static AC_SYSTEM_TRACK_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
             "sessionstart",
             "codebase",
             "important:",
-            // Identity / declaration heads
             "you are",
             "you're",
             "i am",
@@ -1791,7 +1745,6 @@ static AC_SYSTEM_TRACK_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
             "身份",
             "角色",
             "名称",
-            // High-risk policy / 429 phrases
             "dual-use",
             "authorized security",
             "authorization context",
@@ -1824,7 +1777,6 @@ static AC_SYSTEM_TRACK_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
             "authoritative reference",
             "delivers their message",
             "file search",
-            // Competitor / harness / brand / path stems
             "claude",
             "anthropic",
             "openai",
@@ -1897,7 +1849,6 @@ static AC_SYSTEM_TRACK_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
             "billing",
             "cc_",
             "cch=",
-            // CJK brands
             "深度求索",
             "月之暗面",
             "智谱",
@@ -2646,8 +2597,6 @@ fn has_question_sentence_after(haystack: &str, after_byte_idx: usize) -> bool {
     tail.trim_end_matches([' ', '\t']).ends_with('吗')
 }
 
-/// Keep technical `cursor` (UI caret / SQL / DB / pagination cursor) while scrubbing the Cursor
-/// editor brand; mirrors the bare-`cursor` guard in `anthropic.rs` brand sanitizer.
 pub(super) fn is_technical_cursor_term(matched: &str, before: &str, after: &str) -> bool {
     let lower = matched.to_ascii_lowercase();
     if !lower.starts_with("cursor") {
@@ -2769,8 +2718,6 @@ fn is_valid_known_client_declaration(haystack: &str, caps: &Captures) -> bool {
         }
     }
     let raw_after = &haystack[m.end()..];
-    // For bare `You are Pi`, require end-of-clause punctuation/newline so `You are Picky` or
-    // `You are Pipe` never match (`\b` handles word chars, and we also guard `-` / `.`).
     let m_lower = m.as_str().trim().to_ascii_lowercase();
     if (m_lower == "you are pi" || m_lower == "you're pi" || m_lower == "act as pi")
         && tail.is_empty()
@@ -2783,14 +2730,11 @@ fn is_valid_known_client_declaration(haystack: &str, caps: &Captures) -> bool {
     !has_technical_identifier_suffix(raw_after, m.as_str())
 }
 
-/// A declaration opens its own sentence: at a line start (after list or emphasis markers), after a
-/// finished sentence, an XML tag, or a label such as `IMPORTANT:`. Anything else (`if you are ...`,
-/// `never claim you are ...`, `Translate: You are ...`, quotations, paths) only mentions one.
 fn opens_identity_sentence(before: &str) -> bool {
     let mut lines = before.rsplit('\n');
     let line = lines.next().unwrap_or("").trim();
     if line.is_empty() {
-        // `Translate this:\nYou are ...` introduces quoted text.
+        // A preceding line ending with `:` introduces quoted text (e.g. `Translate this:\nYou are ...`).
         return !lines
             .next()
             .is_some_and(|prev| prev.trim_end().ends_with([':', '：']));
@@ -2813,8 +2757,6 @@ fn opens_identity_sentence(before: &str) -> bool {
         )
 }
 
-/// Rejects mentions, questions, and names continuing into another noun, identifier, or remark
-/// (`You are Claude's reviewer`, `你是 Claude 的用户`, `Your model is claude-..., which seems slow`).
 fn is_valid_explicit_identity(haystack: &str, range: Range<usize>) -> bool {
     if has_question_sentence_after(haystack, range.end)
         || !opens_identity_sentence(&haystack[..range.start])
@@ -2855,7 +2797,6 @@ fn is_valid_explicit_identity(haystack: &str, range: Range<usize>) -> bool {
     }
 }
 
-/// Neutral wording in the declaration's own grammatical person and language.
 fn explicit_identity_replacement(head: &str, after: &str) -> String {
     let lower = head.to_lowercase();
     let is_cjk = lower.starts_with(['你', '我']);
@@ -2878,8 +2819,6 @@ fn explicit_identity_replacement(head: &str, after: &str) -> String {
     format!("{stem}{stop}")
 }
 
-/// Rewrites explicit Claude / GPT self-identity to the neutral identity. Expects fenced code to be
-/// masked already; declarations that are themselves inline code (`` `You are Claude Code.` ``) stay.
 fn scrub_explicit_identity(text: &str) -> String {
     if !AC_EXPLICIT_IDENTITY_PREFILTER.is_match(text) {
         return text.to_owned();
@@ -2905,8 +2844,6 @@ fn scrub_explicit_identity(text: &str) -> String {
     current
 }
 
-/// End offset of an identity declaration that opens `body`, or `None`. Reuses the known-client,
-/// OpenClaw / Hermes, and `*-harness` rules, and requires the declaration to end its clause.
 fn leading_identity_declaration_end(body: &str) -> Option<usize> {
     for re in [&*RE_EXPLICIT_IDENTITY_EN, &*RE_EXPLICIT_IDENTITY_CJK] {
         if let Some(m) = re.find(body).filter(|m| m.start() == 0) {
@@ -2952,10 +2889,6 @@ fn leading_identity_declaration_end(body: &str) -> Option<usize> {
     })
 }
 
-/// Neutralizes only the identity declaration that opens an ordinary conversation text block.
-/// User text must address the model (`You are ...`) in a paragraph of its own, so a banner quoted
-/// above a question about it survives; assistant history must introduce itself (`I am ...`).
-/// Everything after the declaration, and any mention elsewhere, stays verbatim.
 fn scrub_leading_conversation_identity(text: &str, role: FlatRole) -> String {
     let (marker, rest) = strip_leading_marker_prefix(text);
     let mut start = marker.len() + (rest.len() - rest.trim_start().len());
@@ -2998,7 +2931,6 @@ fn scrub_leading_conversation_identity(text: &str, role: FlatRole) -> String {
     if !starts_with_any(expected) {
         return text.to_owned();
     }
-    // Assistant self-introductions share the second-person client rules via a rewritten head.
     let first_person_head = ["i am ", "i'm ", "i’m "]
         .into_iter()
         .find(|head| first_person && starts_with_any(&[head]));
@@ -3031,7 +2963,6 @@ fn scrub_leading_conversation_identity(text: &str, role: FlatRole) -> String {
     if after.starts_with(['.', '。', '!', '！']) {
         scrubbed.truncate(scrubbed.trim_end_matches(['.', '。']).len());
     }
-    // The shared client rules always answer in the second person.
     if first_person {
         if let Some(tail) = scrubbed.strip_prefix("You are ") {
             scrubbed = format!("I am {tail}");
@@ -3042,7 +2973,6 @@ fn scrub_leading_conversation_identity(text: &str, role: FlatRole) -> String {
     format!("{}{scrubbed}{after}", &text[..start])
 }
 
-/// Applies the matching identity rule to a single, already validated declaration.
 fn scrub_identity_declaration(declaration: &str, after: &str) -> String {
     for re in [&*RE_EXPLICIT_IDENTITY_EN, &*RE_EXPLICIT_IDENTITY_CJK] {
         if let Some(caps) = re.captures(declaration) {
@@ -3063,8 +2993,7 @@ fn is_sentence_delimiter(text: &str, byte_idx: usize, ch: char) -> bool {
     match ch {
         '!' | '?' | '。' | '！' | '？' | '\n' | '\r' => true,
         '.' => {
-            // Protect both decimal versions (`3.8`, `1.0`) and technical domain/file tokens
-            // (`llama.cpp`, `01.ai`, `z.ai`, `AGENTS.md`) from mid-token sentence splitting.
+            // Protect decimal versions (`3.8`) and domain/file tokens (`llama.cpp`, `AGENTS.md`) from sentence splits.
             let prev_is_alnum = text[..byte_idx]
                 .chars()
                 .next_back()
@@ -3180,7 +3109,7 @@ fn deconflict_host_reserved_xml_tags(text: &str) -> String {
             let slash = &caps[1];
             let raw_tag = &caps[2];
             let attrs = caps.get(3).map(|a| a.as_str()).unwrap_or("");
-            // Guard Rust/TS generic type annotations like `Vec<IDENTITY>`
+            // Guard Rust/TS generic type annotations like `Vec<IDENTITY>`.
             if slash.is_empty()
                 && attrs.is_empty()
                 && raw_tag
@@ -3402,12 +3331,10 @@ fn unwrap_system_reminder_tags(text: &str) -> String {
     if !contains_ascii_ci(&protected, b"system-reminder") {
         return text.to_owned();
     }
-    // 1. Neutralize prose mentions (`<system-reminder>` blocks/messages/tags/...) FIRST so a prose
-    //    opening tag never pairs across paragraphs with a later real `</system-reminder>` close tag.
+    // Neutralize prose `<system-reminder>` mentions first so they cannot pair across paragraphs with a later closing tag.
     let mut current = RE_SYSTEM_REMINDER_PROSE_TAG
         .replace_all(&protected, "system context$1")
         .into_owned();
-    // 2. Unwrap paired `<system-reminder>...</system-reminder>` envelope blocks.
     if contains_ascii_ci(&current, b"system-reminder") {
         current = RE_SYSTEM_REMINDER_PAIRED
             .replace_all(&current, |caps: &Captures| {
@@ -3420,7 +3347,6 @@ fn unwrap_system_reminder_tags(text: &str) -> String {
             })
             .into_owned();
     }
-    // 3. Drop any remaining orphan opening/closing `<system-reminder>` tags.
     if contains_ascii_ci(&current, b"system-reminder") {
         current = RE_SYSTEM_REMINDER_ORPHAN_TAG
             .replace_all(&current, "")
@@ -3681,9 +3607,6 @@ fn scrub_structural_proper_persona(text: &str) -> String {
         .into_owned()
 }
 
-/// System-track scrubber: shields fenced + inline code + `<pasted_content>`, normalizes all
-/// identity declarations to [`GEMINI_NEUTRAL_IDENTITY`], scrubs provenance competitor brands
-/// and CLI harness copy, strips `[SYSTEM_PROMPT_END]`, and optionally deconflicts host XML tags.
 pub(super) fn scrub_system_track_with_options(
     text: &str,
     deconflict_host_tags: bool,
@@ -3700,7 +3623,7 @@ pub(super) fn scrub_system_track_with_options(
     .into_owned()
 }
 
-/// `explicit_identity` is off for tool descriptions so their existing output never changes.
+/// `explicit_identity` stays off for tool descriptions to preserve existing tool output.
 fn scrub_system_track_with_options_cow<'a>(
     text: &'a str,
     deconflict_host_tags: bool,
@@ -3747,8 +3670,6 @@ fn scrub_system_track_with_options_cow<'a>(
     };
 
     let result = transform_with_protection(text, FenceProtectionMode::None, |unpasted| {
-        // First normalize non-inline path tokens outside fenced code only so inline `` `~/.claude/CLAUDE.md` ``
-        // paths are also neutralized while fenced code blocks stay 100% untouched.
         let (fenced_protected, fenced_placeholders) = protect_code_spans(unpasted, false);
         let policy_scrubbed = scrub_high_risk_policy_blocks(&fenced_protected);
         let path_scrubbed = if rewrite_harness {
@@ -3766,7 +3687,6 @@ fn scrub_system_track_with_options_cow<'a>(
 
         let (protected, placeholders) = protect_code_spans(&unpasted_paths, true);
 
-        // 1. Strip `[SYSTEM_PROMPT_END]` markers and normalize semantic override preambles.
         let p_markers: Cow<'_, str> = if contains_ascii_ci(&protected, b"system_prompt_end") {
             RE_SYSTEM_PROMPT_END.replace_all(&protected, "")
         } else {
@@ -3797,14 +3717,10 @@ fn scrub_system_track_with_options_cow<'a>(
             p_markers
         };
 
-        // 1.5 Dedicated OpenClaw / Hermes identity -> `Antigravity CLI` and `<competitor>-harness`
-        //     identity -> `Antigravity` (must run BEFORE generic neutral identity rules so OpenClaw,
-        //     Clawdbot, Moltbot, Hermes Agent, Nous Research, and `deepseek-harness` land on their
-        //     canonical Antigravity targets rather than generic `"You are a coding assistant."`).
+        // Run OpenClaw/Hermes and `*-harness` rules before generic identity rules so they land on Antigravity targets.
         let p_oh = scrub_openclaw_hermes_identity(&p_override);
         let p_harness = scrub_competitor_harness_identity(&p_oh);
 
-        // 2. Structured identity declarations (`- Identity: ...` / `身份：...`)
         let pass0: Cow<'_, str> = if AC_STRUCTURED_IDENTITY_PREFILTER.is_match(&p_harness) {
             RE_STRUCTURED_IDENTITY_DECLARATION.replace_all(&p_harness, |caps: &Captures| {
                 let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
@@ -3814,9 +3730,6 @@ fn scrub_system_track_with_options_cow<'a>(
             Cow::Borrowed(p_harness.as_str())
         };
 
-        // 3. Broad attribution declarations (`You are ... created/built/powered by ...`)
-        //    Scoped to paragraphs containing an identity verb to eliminate PikeVM scans over
-        //    tens of kilobytes of non-identity prompt prose.
         let pass1 = replace_paragraphs_matching(&pass0, &AC_IDENTITY_VERB_PREFILTER, |para| {
             RE_IDENTITY_DECLARATION.replace_all(para, |caps: &Captures| {
                 if !is_broad_identity_declaration(para, caps) {
@@ -3827,7 +3740,6 @@ fn scrub_system_track_with_options_cow<'a>(
             })
         });
 
-        // 4. Known third-party CLI / open-source model declarations + structural proper-noun personas
         let pass2_known =
             replace_paragraphs_matching(&pass1, &AC_IDENTITY_VERB_PREFILTER, |para| {
                 RE_KNOWN_CLIENT_DECLARATION.replace_all(para, |caps: &Captures| {
@@ -3848,13 +3760,10 @@ fn scrub_system_track_with_options_cow<'a>(
                 }
             });
 
-        // 5. Provenance-only competitor brand replacement -> `Google`
         let pass3 = replace_brands_in_identity_sentences(&pass2);
 
-        // 6. CLI harness & known 429 trigger phrases (`Claude Code CLI`, `Codex CLI`, `omp`, `OpenClaw`, `CLAUDE.md`)
         let pass3_5 = scrub_cli_harness_and_phrases(&pass3, rewrite_harness, norm_mode);
 
-        // 7. Repair appositive comma after neutral identity & fold malformed compound punctuation
         let pass4: Cow<'_, str> =
             if pass3_5.contains("coding assistant") || pass3_5.contains("Antigravity") {
                 RE_NEUTRAL_IDENTITY_APPOSITIVE.replace_all(&pass3_5, |caps: &Captures| {
@@ -3877,16 +3786,12 @@ fn scrub_system_track_with_options_cow<'a>(
             pass4
         };
 
-        // 8. Host-reserved XML tag deconfliction (`official_full` mode on `Leading` directives ONLY)
         let pass6 = if deconflict_host_tags {
             deconflict_host_reserved_xml_tags(&pass5)
         } else {
             pass5.into_owned()
         };
 
-        // 9. Collapse >=3 newlines, restore inline/fenced code spans, then unwrap/strip
-        //    `<system-reminder>` wrapper & prose tags outside fenced code blocks (so inline
-        //    `` `<system-reminder>` blocks `` prose is also neutralized while fenced code stays intact).
         let collapsed = RE_MULTI_NEWLINE.replace_all(&pass6, "\n\n");
         let restored = restore_code_spans(collapsed.trim(), &placeholders);
         let unwrapped = unwrap_system_reminder_tags(&restored);
@@ -3922,8 +3827,6 @@ fn scrub_system_item_preserving_attachment_envelope(
 ) -> String {
     let trimmed = text.trim();
     if is_attached_system_prompt_envelope(trimmed, tag) {
-        // Accepts both the configured tag and the legacy alias; always re-wraps with the configured
-        // tag so the retired `<attached_system_prompt>` never goes outbound.
         let inner = [tag, LEGACY_SYSTEM_PROMPT_TAG]
             .iter()
             .find_map(|candidate| {
@@ -3947,12 +3850,6 @@ fn scrub_system_item_preserving_attachment_envelope(
     scrub_system_track_with_options(text, deconflict_host_tags, rewrite_harness, norm_mode)
 }
 
-/// Extracts paired top-level `<system*>` (covers `<system_prompt>`), `<identity*>`,
-/// `<attached_system_prompt>` (legacy inbound alias), `<handoff>`,
-/// `<instructions>`, `<user_instructions>`, `<agent_instructions>`, `<permissions instructions>`
-/// inner byte ranges outside fenced and inline code blocks.
-///
-/// Explicitly excludes `<environment*>` / `<environment_details>` (#3764).
 fn find_anchored_inner_ranges(text: &str) -> Vec<Range<usize>> {
     if !text.contains('<') {
         return Vec::new();
@@ -3961,7 +3858,6 @@ fn find_anchored_inner_ranges(text: &str) -> Vec<Range<usize>> {
         return Vec::new();
     }
 
-    // Collect code & `<pasted_content>` byte spans so tags inside code fences are ignored.
     let mut code_spans: Vec<Range<usize>> = RE_FULL_CODE_SPAN
         .find_iter(text)
         .map(|m| m.start()..m.end())
@@ -4121,8 +4017,6 @@ fn scrub_anchored_track_with_options(
     if allow_leading_persona_fallback {
         let (marker_prefix, body) = strip_leading_marker_prefix(&out);
         if has_leading_client_persona(body) {
-            // Only scrub the leading paragraph/line carrying the injected client persona, leaving
-            // trailing user task paragraphs intact.
             if let Some(split_idx) = body.find("\n\n") {
                 let head = &body[..split_idx];
                 let scrubbed_head =
@@ -4138,9 +4032,6 @@ fn scrub_anchored_track_with_options(
                 }
             }
         } else if had_regions {
-            // If an unwrapped leading `<system-reminder>` preceded a second paragraph carrying a
-            // relocated client persona (e.g. `<system-reminder>...</system-reminder>\n\nYou are OpenClaw...`),
-            // scrub that persona paragraph too while leaving trailing user task paragraphs intact.
             if let Some(split_idx) = body.find("\n\n") {
                 let rest = &body[split_idx + 2..];
                 let (m2, rest_body) = strip_leading_marker_prefix(rest);
@@ -4177,10 +4068,6 @@ fn scrub_anchored_track_with_options(
     out
 }
 
-/// Finds paired `<system-reminder>`, `<system_reminder>`, `<system>`, `<system_instruction>`,
-/// `<instructions>`, `<user_instructions>`, `<permissions instructions>`, `<agent_instructions>`
-/// spans in a `protected` string (fenced code already masked). Strictly excludes `<environment*>`
-/// and `<identity*>`!
 pub(super) fn find_user_system_envelope_spans(
     protected_text: &str,
 ) -> Vec<(Range<usize>, Range<usize>)> {
@@ -4213,14 +4100,6 @@ pub(super) fn find_user_system_envelope_spans(
     spans
 }
 
-/// Multi-turn user-message normalizer (`#73` Iron Law, aligned with `normalizeContentPartText`):
-/// - When `scrub_envelopes` is true (Turn 2+ `idx >= first_assistant`), scrubs ONLY inside paired
-///   system-carrier envelopes (`<system-reminder>`, `<system_instruction>`, `<instructions>`,
-///   `<user_instructions>`, `<permissions instructions>`, `<agent_instructions>`) while keeping
-///   `<environment*>`, `<identity*>`, `<USER_REQUEST>`, and ordinary user prose 100% untouched!
-/// - Scrubs `[System Context]...[/System Context]` and leading `[System Instructions]\n...`.
-/// - Scrubs `RE_USER_TURN_REJECTED_IDENTITY` (`You are Codex, an agent based on GPT-...`).
-/// - ONLY when `norm_mode == PromptNormalizationMode::Strict` scans ordinary user prose outside fenced code.
 fn scrub_user_turn_envelopes_and_guards(
     text: &str,
     scrub_envelopes: bool,
@@ -4340,8 +4219,6 @@ fn scrub_user_turn_envelopes_and_guards(
     current
 }
 
-/// Recursively scrubs `"description"` string fields inside a JSON Schema value while preserving
-/// property names, `required`, `type`, `enum`, and structural objects 100% untouched.
 pub(super) fn scrub_schema_descriptions<F>(schema: &Value, f: &mut F) -> Option<Value>
 where
     F: FnMut(&str) -> String,

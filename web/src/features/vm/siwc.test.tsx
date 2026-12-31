@@ -89,6 +89,7 @@ const signedIn = {
   email: 'siwc@example.invalid',
   credential_mode: 'siwc',
   siwc: {
+    enabled: false,
     email: 'siwc@example.invalid',
     expires_at: NOW + 3_600_000,
     refreshed_at: '2027-01-15T08:00:00.000Z',
@@ -290,7 +291,7 @@ describe('SIWC 槽的标识', () => {
 
   it('状态、类型和操作', () => {
     for (const status of [accountStatus, poolStatus]) {
-      expect(status(signedIn).text).toBe('SIWC · 已上号，不参与调度')
+      expect(status(signedIn).text).toBe('SIWC · 已上号，未加入推理号池')
       expect(status(ended)).toMatchObject({ key: 'bad', cls: 'bad' })
     }
     expect(credentialStatus(signedIn).text).toBe('有效')
@@ -310,12 +311,18 @@ describe('SIWC 槽的标识', () => {
 
   it('面板显示账号和刷新按钮，收起其他添加方式', () => {
     const html = render(<CodexCredentialPanel vm={signedIn} />)
-    expect(html).toContain('SIWC · 已上号，不参与调度')
+    expect(html).toContain('SIWC · 已上号，未加入推理号池')
     expect(html).toContain('siwc@example.invalid')
     expect(html).toContain('刷新凭证')
     expect(html).toContain('ChatGPT 设置')
     expect(html).not.toContain('role="tab"')
     expect(render(<CodexCredentialPanel vm={empty} />)).toContain('SIWC')
+  })
+
+  it('管理员在槽位详情的 SIWC 面板看到单槽推理开关', () => {
+    const html = render(<SiwcPanel vm={signedIn} canToggle />)
+    expect(html).toContain('加入 SIWC 推理号池')
+    expect(html).toContain('role="switch"')
   })
 })
 

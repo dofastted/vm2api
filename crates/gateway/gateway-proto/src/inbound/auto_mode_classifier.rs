@@ -1,5 +1,3 @@
-//! Official Claude Code security-monitor and `auto_mode_classifier` side-request verification.
-
 use super::extract_system_block_texts;
 use regex::Regex;
 use serde_json::Value;
@@ -144,12 +142,6 @@ fn is_classify_result_contract(body: &Value) -> bool {
         .all(|k| req_arr.iter().any(|v| v.as_str() == Some(*k)))
 }
 
-/// Strictly verifies Claude Code's built-in `auto_mode_classifier` security-monitor side-request,
-/// matching `classifyClaudeRequestPurpose(body, { officialTraffic })` (`src/lib/protocol/request-purpose.mjs:56-81`).
-///
-/// Requires cryptographic/structural official Claude Code verification (`is_official_cc == true`),
-/// full security-monitor system boilerplate (`>= 10_000` chars + all 6 markers), trailing `user` message,
-/// and exact XML `<transcript>...</transcript>` or forced `classify_result` tool contract.
 pub fn is_verified_auto_mode_classifier(body: &Value, is_official_cc: bool) -> bool {
     if !is_official_cc {
         return false;

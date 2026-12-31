@@ -645,6 +645,87 @@ async fn admitted<F: std::future::Future<Output = Value>>(
     sub.with_runtime_admission(vm, false, bind, || run).await
 }
 
+async fn destroy_with_subscription<D, Fut>(
+    sub: Option<&vm2_crag::subscription::HostSubscription>,
+    reclaim_seat: bool,
+    v: &Value,
+    run_destroy: D,
+) -> Destroy
+where
+    D: FnOnce(bool) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Destroy> + Send + 'static,
+{
+    let Some(sub) = sub.filter(|_| reclaim_seat) else {
+        return run_destroy(reclaim_seat).await;
+    };
+    let cb = move |reclaim: bool| -> vm2_crag::subscription::BoxFut<
+        'static,
+        vm2_crag::CragResult<vm2_crag::subscription::roster::TeardownResult>,
+    > {
+        Box::pin(async move {
+            let d = run_destroy(reclaim).await;
+            let mut extra = serde_json::Map::new();
+            if let Some(st) = d.http_status {
+                extra.insert("http_status".into(), json!(st));
+            }
+            if let Some(code) = d.code {
+                extra.insert("code".into(), Value::String(code));
+            }
+            if let Some(error) = d.error {
+                extra.insert("error".into(), Value::String(error));
+            }
+            extra.insert("action".into(), Value::String(d.action));
+            Ok(vm2_crag::subscription::roster::TeardownResult {
+                ok: d.ok,
+                teardown_confirmed: d.ok,
+                reclaim_pending: d.reclaim_pending,
+                extra,
+            })
+        })
+    };
+    match sub.teardown(v, cb).await {
+        Ok(r) => {
+            let ok = r.ok && r.teardown_confirmed;
+            let http_status = (!ok).then(|| {
+                r.extra
+                    .get("http_status")
+                    .and_then(Value::as_u64)
+                    .map(|st| st as u16)
+                    .unwrap_or(500)
+            });
+            Destroy {
+                ok,
+                http_status,
+                code: r
+                    .extra
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                error: r
+                    .extra
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                action: r
+                    .extra
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                reclaim_pending: r.reclaim_pending,
+            }
+        }
+        Err(e) => Destroy {
+            ok: false,
+            http_status: Some(e.status.unwrap_or(500)),
+            code: Some(e.code),
+            error: Some(e.message),
+            action: String::new(),
+            reclaim_pending: false,
+        },
+    }
+}
+
 impl SlotRuntime for EngineSlotRuntime {
     fn start_ready<'a>(&'a self, vm: &'a JsObject, opts: StartOpts) -> BoxFut<'a, Boot> {
         Box::pin(async move {
@@ -898,7 +979,15 @@ impl SlotRuntime for EngineSlotRuntime {
             }
             if Self::is_node(&v) {
                 if let Some(n) = self.node.get() {
-                    return n.destroy(vm, reclaim_seat).await;
+                    let n = Arc::clone(n);
+                    let vm_owned = vm.clone();
+                    return destroy_with_subscription(
+                        self.host.get().map(|h| h.subscription.as_ref()),
+                        reclaim_seat,
+                        &v,
+                        move |reclaim| async move { n.destroy(&vm_owned, reclaim).await },
+                    )
+                    .await;
                 }
             }
             let r = match (reclaim_seat, self.host.get()) {
@@ -1403,6 +1492,278 @@ mod tests {
         let missing_vm = from_serde(&json!({ "id": "vm-tz-missing" }));
         sync_slot_timezone_identity_files(&dir, &missing_vm, "America/New_York");
         assert!(!dir.join("vms").join("vm-tz-missing").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn destroy_with_subscription_releases_remote_seat_and_preserves_failure_status() {
+        use std::sync::Mutex;
+        use vm2_crag::error::CragResult;
+        use vm2_crag::fetch::{Fetch, FetchRequest, FetchResponse};
+        use vm2_crag::license::{
+            ActivateOpts, HostClaims, LicenseBackend, LicenseError, LicenseView, RosterEntry,
+            SlotLimit, TargetIds,
+        };
+        use vm2_crag::subscription::{
+            BoxFut, HostSubscription, ReadyOpts, RuntimeSnapshot, SnapshotArgs, SubscriptionConfig,
+            SubscriptionHost,
+        };
+
+        let permit = "a".repeat(64);
+        let dir = std::env::temp_dir().join(format!(
+            "kin-slotexec-node-teardown-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        struct MockAuth {
+            actions: Mutex<Vec<String>>,
+        }
+        impl Fetch for MockAuth {
+            fn fetch(
+                &self,
+                req: FetchRequest,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<FetchResponse, vm2_crag::fetch::FetchError>,
+                        > + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async move {
+                    let action = req.url.rsplit('/').next().unwrap_or("").to_string();
+                    self.actions.lock().unwrap().push(action);
+                    Ok(FetchResponse {
+                        status: 200,
+                        headers: vec![("content-type".into(), "application/json".into())],
+                        body: br#"{"ok":true,"data":{"entitlement":"ENT-EMPTY","revision":2,"expires_at":4102444800,"slot_limit":2}}"#.to_vec(),
+                    })
+                })
+            }
+        }
+
+        struct MockHost;
+        impl SubscriptionHost for MockHost {
+            fn list_targets(&self) -> BoxFut<'_, CragResult<Vec<Value>>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn assert_ready<'a>(
+                &'a self,
+                _: &'a Value,
+                _: ReadyOpts,
+            ) -> BoxFut<'a, CragResult<bool>> {
+                Box::pin(async { Ok(true) })
+            }
+            fn publish_kvm_binding<'a>(
+                &'a self,
+                _: &'a Value,
+                _: bool,
+            ) -> BoxFut<'a, CragResult<bool>> {
+                Box::pin(async { Ok(true) })
+            }
+            fn block_kvm_binding<'a>(&'a self, _: &'a Value) -> BoxFut<'a, CragResult<bool>> {
+                Box::pin(async { Ok(true) })
+            }
+            fn publish_cluster_binding<'a>(
+                &'a self,
+                _: &'a Value,
+                _: bool,
+            ) -> BoxFut<'a, CragResult<bool>> {
+                Box::pin(async { Ok(true) })
+            }
+            fn hold_publications(&self) -> Box<dyn FnOnce() + Send> {
+                Box::new(|| {})
+            }
+            fn forget_kvm_publications(&self) {}
+            fn vm_lock_busy(&self, _: &str) -> bool {
+                false
+            }
+            fn resolve_dataplane(&self, _: &Value) -> String {
+                "crag".into()
+            }
+            fn runtime_snapshot(&self, _: SnapshotArgs) -> BoxFut<'_, CragResult<RuntimeSnapshot>> {
+                Box::pin(async { Ok(RuntimeSnapshot::default()) })
+            }
+            fn confirm_reclaimable_stop<'a>(&'a self, _: &'a Value) -> BoxFut<'a, bool> {
+                Box::pin(async { true })
+            }
+        }
+
+        struct MockLicense {
+            permit: String,
+        }
+        impl LicenseBackend for MockLicense {
+            fn verify_host_entitlement(
+                &self,
+                code: &str,
+                host_id: &str,
+                _allow_expired: bool,
+                _vm: Option<&Value>,
+            ) -> Result<HostClaims, LicenseError> {
+                let roster = if code == "ENT-EMPTY" {
+                    vec![]
+                } else {
+                    vec![RosterEntry {
+                        seat: 1,
+                        permit_sha256: self.permit.clone(),
+                    }]
+                };
+                Ok(HostClaims {
+                    version: 2,
+                    product: "crag-v2".into(),
+                    host_id: host_id.to_string(),
+                    revision: if code == "ENT-EMPTY" { 2 } else { 1 },
+                    issued_at: 1_700_000_000,
+                    expires_at: 4_102_444_800,
+                    slot_limit: SlotLimit::Count(2),
+                    roster: Some(roster),
+                })
+            }
+            fn target_ids(
+                &self,
+                _vm: Option<&Value>,
+                _prefer_installed: bool,
+            ) -> Result<TargetIds, LicenseError> {
+                Ok(TargetIds {
+                    payload_key_id: "pk1".into(),
+                    issuer_id: "iss1".into(),
+                })
+            }
+            fn get_license(&self, _: &Value, _: bool) -> LicenseView {
+                LicenseView::failure("remote-1", "license_required")
+            }
+            fn prepare_binding(&self, _: &Value, _: bool) -> Result<String, LicenseError> {
+                Ok("mc".into())
+            }
+            fn activate_binding(
+                &self,
+                _: &Value,
+                _: &str,
+                _: &ActivateOpts,
+            ) -> Result<LicenseView, LicenseError> {
+                Ok(LicenseView::failure("remote-1", "license_required"))
+            }
+            fn release_candidate(
+                &self,
+                _: &Value,
+                _: Option<&str>,
+                _: bool,
+            ) -> Result<Option<String>, LicenseError> {
+                Ok(Some(self.permit.clone()))
+            }
+            fn remove_reclaimed_permit(&self, _: &Value, _: &str) -> CragResult<bool> {
+                Ok(true)
+            }
+            fn host_package_digest(&self) -> CragResult<String> {
+                Ok("0".repeat(64))
+            }
+            fn standard_enrollment(
+                &self,
+                _: &TargetIds,
+                _: bool,
+            ) -> CragResult<serde_json::Map<String, Value>> {
+                Ok(serde_json::Map::new())
+            }
+        }
+
+        let auth = Arc::new(MockAuth {
+            actions: Mutex::new(vec![]),
+        });
+        let mut env = vm2_crag::env::HostEnv::system();
+        env.linux = true;
+        env.fs_magic = Arc::new(|_| Some(0xef53));
+        let mid_file = dir.join("machine-id");
+        std::fs::write(&mid_file, "11111111111111111111111111111111\n").unwrap();
+        let host_id = vm2_crag::host_id::host_id_from_raw("11111111111111111111111111111111");
+        let mut sources = vm2_crag::host_id::IdentitySources::system();
+        sources.machine_id_files = Some(vec![mid_file.clone()]);
+        let sub = HostSubscription::new(
+            SubscriptionConfig {
+                project_root: dir.clone(),
+                kin_data_dir: None,
+                origin: "http://127.0.0.1:1".into(),
+                sources,
+            },
+            env,
+            auth.clone(),
+            Arc::new(MockHost),
+            Arc::new(MockLicense {
+                permit: permit.clone(),
+            }),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::set_permissions(&mid_file, std::fs::Permissions::from_mode(0o644));
+            for p in [
+                dir.join("src"),
+                sub.paths().data_dir.clone(),
+                sub.paths().base.clone(),
+                sub.paths().public_dir.clone(),
+            ] {
+                std::fs::create_dir_all(&p).unwrap();
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
+            }
+            std::fs::create_dir_all(&sub.paths().private_dir).unwrap();
+            let _ = std::fs::set_permissions(
+                &sub.paths().private_dir,
+                std::fs::Permissions::from_mode(0o700),
+            );
+            std::fs::write(&sub.paths().host_file, &host_id).unwrap();
+            std::fs::write(&sub.paths().key_file, "A".repeat(43)).unwrap();
+            std::fs::write(&sub.paths().entitlement_file, "ENT-FULL").unwrap();
+            let _ = std::fs::set_permissions(
+                &sub.paths().key_file,
+                std::fs::Permissions::from_mode(0o600),
+            );
+            let _ = std::fs::set_permissions(
+                &sub.paths().host_file,
+                std::fs::Permissions::from_mode(0o644),
+            );
+            let _ = std::fs::set_permissions(
+                &sub.paths().entitlement_file,
+                std::fs::Permissions::from_mode(0o644),
+            );
+        }
+
+        let remote_vm = json!({ "id": "remote-1", "node_id": "node-1", "status": "running" });
+
+        // 1. Failed remote destroy must NOT release the seat and must preserve 502 + code/error.
+        let failed = destroy_with_subscription(Some(&sub), true, &remote_vm, |_| async {
+            Destroy {
+                ok: false,
+                http_status: Some(502),
+                code: Some("node_unreachable".into()),
+                error: Some("ssh offline".into()),
+                action: "failed".into(),
+                reclaim_pending: false,
+            }
+        })
+        .await;
+        assert!(!failed.ok);
+        assert_eq!(failed.http_status, Some(502));
+        assert_eq!(failed.code.as_deref(), Some("node_unreachable"));
+        assert_eq!(failed.error.as_deref(), Some("ssh offline"));
+        assert!(auth.actions.lock().unwrap().is_empty());
+
+        // 2. Confirmed remote destroy must release the H2 seat at the Authority.
+        let ok = destroy_with_subscription(Some(&sub), true, &remote_vm, |_| async {
+            Destroy {
+                ok: true,
+                http_status: None,
+                code: None,
+                error: None,
+                action: "removed".into(),
+                reclaim_pending: false,
+            }
+        })
+        .await;
+        assert!(ok.ok, "expected ok destroy, got {ok:?}");
+        assert_eq!(ok.action, "removed");
+        assert_eq!(auth.actions.lock().unwrap().as_slice(), &["release"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

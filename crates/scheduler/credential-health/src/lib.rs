@@ -1,5 +1,3 @@
-//! Pure account-channel health reducer; no scheduling or persistence side effects.
-
 pub mod adapters;
 pub mod breaker;
 mod model;
@@ -293,8 +291,7 @@ pub fn apply(mut state: HealthState, observation: Observation, now_ms: u64) -> T
             .iter()
             .all(|s| s.code == InferenceSucceeded)
     {
-        // Inference success on GeminiHost never validates an untested credential,
-        // but it does reset the consecutive non-edge 403 strike counter.
+        // Inference success on GeminiHost never validates an untested credential, only clears 403 strikes.
         state.auth_403_strikes.clear();
         return Transition { state, events };
     }
@@ -308,7 +305,6 @@ pub fn apply(mut state: HealthState, observation: Observation, now_ms: u64) -> T
         return Transition { state, events };
     }
     for signal in observation.signals {
-        // A local binding check can only clear the missing binding it retried.
         if state.channel == Channel::GeminiHost
             && source == Source::Refresh
             && signal.code == PathRestored
@@ -327,8 +323,7 @@ pub fn apply(mut state: HealthState, observation: Observation, now_ms: u64) -> T
             && source == Source::Refresh
             && signal.code == ProxyEgress
         {
-            // A manual retry or a concurrent onboarding step can hit the same
-            // missing binding. Keep the original deadline and any reauth verdict.
+            // Keep original deadline and reauth verdict if manual retry/onboarding hits the same missing binding.
             if state
                 .entries
                 .get(&(Axis::Credential, Scope::Account))
@@ -383,8 +378,7 @@ pub fn apply(mut state: HealthState, observation: Observation, now_ms: u64) -> T
     Transition { state, events }
 }
 
-// A later scoped 429 replaces the account failure's retry deadline. It cannot
-// restore the validation that preceded that failure. Also reconcile old PG rows.
+// Scoped 429 replaces the account retry deadline without restoring prior validation.
 fn reconcile_gemini_limit(state: &mut HealthState) {
     let account = (Axis::Capacity, Scope::Account);
     let Some(failure) = state.entries.get(&account) else {
@@ -411,7 +405,6 @@ fn reconcile_gemini_limit(state: &mut HealthState) {
     }
 }
 
-/// Reset state for a newly imported/replaced credential, clearing prior credential faults and capacity windows.
 pub fn reset_for_new_credential(
     channel: Channel,
     source: Source,
@@ -440,7 +433,6 @@ pub fn reset_for_new_credential(
     )
 }
 
-/// Explicit operator unban clearing `AccountBanned` or `BanSuspected` (ordinary inference/refresh cannot).
 pub fn manual_unban(mut state: HealthState, observed_at_ms: u64, now_ms: u64) -> Transition {
     let mut events = Vec::new();
     if observed_at_ms > now_ms || now_ms > MAX_WIRE_MS {
@@ -494,7 +486,6 @@ pub fn manual_unban(mut state: HealthState, observed_at_ms: u64, now_ms: u64) ->
     Transition { state, events }
 }
 
-/// Operator unrest clears capacity, path and recoverable faults. Other action-required and banned/revoked states need `clear_ban`.
 pub fn clear_recoverable(
     mut state: HealthState,
     clear_ban: bool,
@@ -555,7 +546,6 @@ pub fn clear_recoverable(
     Transition { state, events }
 }
 
-/// Quarantine guard: refuse control-plane re-enable while quarantined.
 pub fn can_accept_control_plane_enable(state: &HealthState, now_ms: u64) -> bool {
     !verdict(state, now_ms).quarantined
 }
@@ -590,9 +580,6 @@ fn accept(
     ) {
         state.auth_403_strikes.clear();
     }
-    // Consecutive non-edge 403 strike tracking (Claude + Gemini): 1..threshold-1 hits
-    // do not quarantine or clobber a valid credential; reaching threshold within the
-    // sliding window escalates to B-class `Reauth` (`NeedsUserAction`, quarantined=true).
     if signal.code == AuthRejected
         && let Some(threshold) = signal.strike_threshold.filter(|&t| t >= 2)
     {
@@ -861,9 +848,7 @@ fn accept(
             0,
         )
     };
-    // A newer report never shortens a capacity window already held for the same scope: a late or already-expired
-    // report must not release a slot that an earlier report says is still limited. (A window that already ended
-    // stays ended either way, because the verdict skips expired windows.)
+    // Never shorten an existing capacity window for the same scope on a late/expired report.
     if source != Source::ModelTest && matches!(effect, Effect::Capacity) {
         if let Some(held) = state.entries.get(&key) {
             if matches!(self::effect(held.current.code), Some(Effect::Capacity)) {
@@ -985,7 +970,6 @@ pub fn hydrate_from_persisted(
             continue;
         }
         if channel == Channel::GeminiHost {
-            // Rows of an earlier build. Without them the account is simply tested again.
             if adapters::gemini::is_retested_rejection(slot.code) {
                 continue;
             }
@@ -1253,11 +1237,9 @@ pub fn verdict(state: &HealthState, now_ms: u64) -> Verdict {
             Recovery::Probe { next_probe_at_ms } => Some(next_probe_at_ms),
             _ => None,
         };
-        // A group cannot be retested until both the account and the path permit it.
-        // Banned, revoked and re-login accounts must not loop probes.
+        // Wait for both account and path before retesting; banned/revoked/reauth accounts never loop probes.
         let blocked_until = account.into_iter().chain(path).filter_map(probe_at).max();
         let next_probe_at_ms = if let CredentialState::SuspectedBan { until_ms, .. } = credential {
-            // A recovery test that failed for another reason sets a later time.
             Some(until_ms).max(blocked_until)
         } else if matches!(
             credential,

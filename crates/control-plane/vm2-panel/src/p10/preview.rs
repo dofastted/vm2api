@@ -1,13 +1,3 @@
-//! Read-only previews of the 设置 page.
-//!
-//! * `GET /api/panel/persona/preview-vars` (panel-routes.mjs:11143-11149): query validation here,
-//!   the template constants from the [`super::PersonaPreview`] port.
-//! * `POST /api/panel/anthropic/brand-sanitizer/preview` (panel-routes.mjs:11150-11176 +
-//!   anthropic-brand-sanitizer.mjs:1298-1422 `previewAnthropicBrandSanitizer`): validation, config
-//!   merge and the invariants here; the sanitiser itself is the authoritative upstream
-//!   `gateway_sanitize::anthropic::AnthropicPreSanitizer::scrub_third_party_brands`, so the
-//!   preview runs the exact same rules (including `custom_rules`) as live inference.
-
 use super::deps;
 use crate::response::{json, ok};
 use crate::routes::spec::Method;
@@ -44,14 +34,12 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     ]
 }
 
-/// `url.searchParams.get(name)`.
 fn query(meta: &crate::handlers::RequestMeta, name: &str) -> Option<String> {
     url::form_urlencoded::parse(meta.search.trim_start_matches('?').as_bytes())
         .find(|(k, _)| k == name)
         .map(|(_, v)| v.into_owned())
 }
 
-/// `/^[a-z0-9][a-z0-9._:/\[\]-]{0,127}$/i`.
 fn preview_model_ok(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
@@ -62,7 +50,6 @@ fn preview_model_ok(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._:/[]-".contains(c))
 }
 
-/// `GET /api/panel/persona/preview-vars?timezone=&model=`.
 async fn persona_preview_vars(
     State(state): State<PanelState>,
     Extension(meta): Extension<crate::handlers::RequestMeta>,
@@ -103,7 +90,6 @@ fn brand_err(message: impl Into<String>) -> Bad {
     crate::routing::validate::bad("invalid_anthropic_brand_sanitizer", message)
 }
 
-/// A string input (`undefined` → default; non-string → `<name> 必须是字符串`; UTF-16 length cap).
 fn text_field(
     input: &Map<String, Value>,
     name: &str,
@@ -120,7 +106,6 @@ fn text_field(
     }
 }
 
-/// `/\b(?:Anthropic|Claude(?:\s+Code)?)\b/i` (ASCII word boundaries, ASCII case folding).
 fn mentions_brand(text: &str) -> bool {
     let b = text.as_bytes();
     let word = |i: usize| {
@@ -142,7 +127,6 @@ fn mentions_brand(text: &str) -> bool {
     false
 }
 
-/// `previewAnthropicBrandSanitizer(input, savedRouting)`; `Err` = the thrown `TypeError`.
 pub fn preview(input: &Map<String, Value>, saved_routing: &Value) -> Result<Value, Bad> {
     let channel = match input.get("channel") {
         None => "managed_third_party".to_owned(),
@@ -172,7 +156,6 @@ pub fn preview(input: &Map<String, Value>, saved_routing: &Value) -> Result<Valu
     let effective = match input.get("config") {
         Some(patch) => {
             crate::routing::validate::brand_sanitizer_patch(patch, "config")?;
-            // mergeAnthropicBrandSanitizerConfig(previous, patch)
             let base =
                 vm2_core::routing::normalize::normalize_anthropic_brand_sanitizer_config(saved);
             let mut m = base.as_object().cloned().unwrap_or_default();
@@ -336,7 +319,6 @@ pub fn preview(input: &Map<String, Value>, saved_routing: &Value) -> Result<Valu
     }))
 }
 
-/// `POST /api/panel/anthropic/brand-sanitizer/preview` (body ≤ 512 KiB; unreadable → 400).
 async fn brand_preview(State(state): State<PanelState>, body: Body) -> Response {
     let d = match deps(&state) {
         Ok(d) => d,

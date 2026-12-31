@@ -1,16 +1,5 @@
-//! `repairClaudeConfigFromBackup` (vm/claude-config-repair.mjs, 2.0.148.2):
-//! an empty or unparsable `~/.claude/.claude.json` makes every Claude Code
-//! start throw `ConfigParseError`, so the slot kernel restarts the CLI
-//! forever. Before the kernel config is written for a local slot
-//! (`writeKernelConfig`, rust-kernel-supervisor.mjs:1523), restore the newest
-//! parsable backup the CLI wrote itself (`.claude/backups/.claude.json.backup.<epoch ms>`).
-//!
-//! The home is shared with the guest: every file is opened with
-//! `O_NOFOLLOW | O_NONBLOCK` and checked on the descriptor, so a swapped-in
-//! link can never make the host read or replace its own files. A healthy,
-//! missing, linked, still-settling (< 30 s old) file is left alone; without a
-//! usable backup nothing is written. Golden-tested against the Node function
-//! (`tests/golden_s6b.rs`, section `repair`).
+//! Home dir is guest-shared: open with `O_NOFOLLOW | O_NONBLOCK` and validate the fd
+//! so a swapped symlink cannot make the host read or overwrite its own files.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -18,16 +7,12 @@ use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
 const MAX_BACKUP_BYTES: u64 = 4 * 1024 * 1024;
-/// A writer that truncates before it writes leaves a fresh mtime; never race it.
+/// Avoid racing a writer that truncates before writing (fresh mtime).
 pub const SETTLE_MS: f64 = 30_000.0;
 
-/// Result of [`repair_claude_config_from_backup`] (Node's return object).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Repair {
-    /// `{ repaired: true, backup: <name> }`.
     Repaired { backup: String },
-    /// `{ repaired: false, reason }`: `missing`, `ok`, `not_regular`,
-    /// `too_large`, `settling`, `no_backup`.
     Skipped { reason: &'static str },
 }
 
@@ -62,7 +47,6 @@ fn open_nofollow(file: &Path) -> std::io::Result<File> {
         .open(file)
 }
 
-/// `JSON.parse(raw.toString('utf8'))` is a non-array object.
 fn parses_to_object(raw: &[u8]) -> bool {
     let text = String::from_utf8_lossy(raw);
     matches!(
@@ -104,13 +88,11 @@ fn mtime_ms(st: &fs::Metadata) -> f64 {
     st.mtime() as f64 * 1000.0 + st.mtime_nsec() as f64 / 1_000_000.0
 }
 
-/// `/^\.claude\.json\.backup\.(\d{10,16})$/` → the stamp.
 fn backup_stamp(name: &str) -> Option<&str> {
     let stamp = name.strip_prefix(".claude.json.backup.")?;
     ((10..=16).contains(&stamp.len()) && stamp.bytes().all(|b| b.is_ascii_digit())).then_some(stamp)
 }
 
-/// `repairClaudeConfigFromBackup(homeDir, { now, settleMs })`.
 pub fn repair_claude_config_from_backup(
     home_dir: &Path,
     now_ms: f64,
@@ -147,7 +129,6 @@ pub fn repair_claude_config_from_backup(
             Some((name, n))
         })
         .collect();
-    // `sort((a, b) => Number(b) - Number(a))` (stable; readdir order for ties).
     candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     for (name, _) in candidates {
         let Inspect::Ok(raw) = inspect(&backups.join(&name), Some(MAX_BACKUP_BYTES)) else {
@@ -167,7 +148,6 @@ pub fn repair_claude_config_from_backup(
             .custom_flags(libc::O_NOFOLLOW)
             .mode(st.mode() & 0o777)
             .open(&tmp)?;
-        // `fs.openSync(tmp, flags, mode)` is subject to the umask; Node keeps that.
         let _ = std::os::unix::fs::fchown(&f, Some(st.uid()), Some(st.gid()));
         f.write_all(&raw)?;
         f.sync_all()?;

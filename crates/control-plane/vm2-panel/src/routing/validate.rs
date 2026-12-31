@@ -277,6 +277,9 @@ pub fn websocket(body: &Value) -> VResult {
             "invalid_codex_analytics",
         )?;
     }
+    if codex.contains_key("siwc") {
+        validate_enabled_toggle(codex.get("siwc"), "codex.siwc", "invalid_codex_siwc")?;
+    }
     if codex.contains_key("media") {
         let code = "invalid_codex_media";
         let Some(media) = plain_object(codex.get("media")) else {

@@ -205,7 +205,6 @@ fn reset_for_new_credential_clears_all_faults_and_capacity() {
     assert_eq!(v.capacity, vec![CapacityState::Ok]);
     assert_eq!(v.schedulability, Schedulability::Eligible);
 
-    // Invalid source (e.g. UsageProbe) returns clean state with no events
     let t_noop = reset_for_new_credential(Channel::ClaudeNode, Source::UsageProbe, 5_000, 5_000);
     assert!(t_noop.events.is_empty());
     assert_eq!(
@@ -227,7 +226,6 @@ fn manual_unban_clears_banned_and_suspected_but_refuses_stale_and_revoked() {
         1_000,
     )
     .state;
-    // Older timestamp is ignored
     let stale = manual_unban(banned.clone(), 900, 1_500);
     assert!(stale.events.is_empty());
     assert_eq!(
@@ -259,7 +257,6 @@ fn manual_unban_clears_banned_and_suspected_but_refuses_stale_and_revoked() {
         CredentialState::Valid
     );
 
-    // Revoked requires CredentialReplaced, manual_unban does not touch it
     let revoked = apply(
         HealthState::new(Channel::CodexKernel),
         Observation {
@@ -302,7 +299,6 @@ fn can_accept_control_plane_enable_blocks_only_when_quarantined() {
         );
     }
 
-    // Transient 429 capacity limit is NOT credential quarantine
     let limited = apply(
         HealthState::new(Channel::ClaudeNode),
         Observation {
@@ -366,7 +362,6 @@ fn fleet_breaker_thresholds_dedup_isolation_window_and_reset() {
     use crate::breaker::{BREAKER_WINDOW_MS, FleetBreaker};
 
     let mut b = FleetBreaker::new();
-    // total_nodes=20 -> threshold = max(5, ceil(20/10)=2) = 5; trips strictly above 5 (at 6)
     for i in 0..5 {
         assert!(!b.record_incident(
             Platform::Claude,
@@ -375,27 +370,22 @@ fn fleet_breaker_thresholds_dedup_isolation_window_and_reset() {
             20
         ));
     }
-    // Duplicate node does not count twice
     assert!(!b.record_incident(Platform::Claude, "claude_vm:n0", 1_500, 20));
-    // Other platforms remain isolated
     assert!(!b.record_incident(Platform::Gemini, "gemini_env:g0", 1_500, 20));
     assert!(!b.is_tripped(Platform::Claude));
     assert!(b.record_incident(Platform::Claude, "claude_vm:n5", 2_000, 20));
     assert!(b.is_tripped(Platform::Claude));
     assert!(!b.is_tripped(Platform::Gemini));
 
-    // total_nodes=100 -> threshold = max(5, 10) = 10; trips at 11
     for i in 0..10 {
         assert!(!b.record_incident(Platform::Codex, &format!("codex_vm:c{i}"), 1_000, 100));
     }
     assert!(b.record_incident(Platform::Codex, "codex_vm:c10", 2_000, 100));
 
-    // Reset clears Claude tripped status
     b.reset(Platform::Claude, 3_000);
     assert!(!b.is_tripped(Platform::Claude));
     assert!(b.is_tripped(Platform::Codex));
 
-    // Sliding 1h window pruning prevents ancient incidents from tripping
     assert!(!b.record_incident(
         Platform::Gemini,
         "gemini_env:g1",
@@ -459,7 +449,6 @@ fn claude_400_classifications_and_fable_window_recovery() {
         assert_recovery_contract(&v);
     }
 
-    // Fable 7d_oi limit is model-scoped and clears automatically on recovered <95% header
     let rejected = claude::observe(
         origin(2_000),
         &claude::Evidence {
@@ -513,7 +502,6 @@ fn codex_401_402_403_strikes_and_transient_429_alignment() {
         observed_at_ms: ms,
     };
 
-    // 1. 402 deactivated_workspace -> permanent AccountBanned with http_status=402
     let banned_402 = codex::observe(
         origin(1_000),
         &codex::Evidence {
@@ -535,7 +523,6 @@ fn codex_401_402_403_strikes_and_transient_429_alignment() {
     assert_eq!(v402.credential, CredentialState::Banned);
     assert_eq!(v402.findings[0].http_status, Some(402));
 
-    // 2. 401 token_invalidated -> CredentialRevoked; generic 401 -> AuthRejected 10m
     for code in ["token_invalidated", "unauthorized_detail"] {
         let obs = codex::observe(
             origin(1_000),
@@ -581,7 +568,6 @@ fn codex_401_402_403_strikes_and_transient_429_alignment() {
         }
     );
 
-    // 3. HTML/Edge 403 -> Path::ProxyEgress only (never penalizes credential)
     let html_403 = codex::observe(
         origin(1_000),
         &codex::Evidence {
@@ -607,7 +593,6 @@ fn codex_401_402_403_strikes_and_transient_429_alignment() {
         }
     );
 
-    // 4. Structured 403 sliding-window 3-strike escalation (10m cooldown -> 3/3 permanent ban)
     let mk_403 = |ms| {
         codex::observe(
             origin(ms),
@@ -656,7 +641,6 @@ fn codex_401_402_403_strikes_and_transient_429_alignment() {
     assert_eq!(v3.findings[0].strikes.unwrap().count, 3);
     assert_recovery_contract(&v3);
 
-    // Strike pruning outside 180m window does not escalate on 2nd strike
     let s_old = apply(HealthState::new(Channel::CodexKernel), mk_403(1_000), 1_000).state;
     let late_ms = 1_000 + codex::OPENAI_403_STRIKE_WINDOW_MS + 1;
     let s_late = apply(s_old, mk_403(late_ms), late_ms).state;
@@ -667,7 +651,6 @@ fn codex_401_402_403_strikes_and_transient_429_alignment() {
     ));
     assert_eq!(v_late.findings[0].strikes.unwrap().count, 1);
 
-    // 5. Codex 429 transient (used_percent < 100) uses short cooldown even if resets_at is huge
     let transient_429 = codex::observe(
         origin(10_000),
         &codex::Evidence {
@@ -811,8 +794,6 @@ fn gemini_only_model_tests_admit_and_deadlines_never_auto_release() {
             action: UserAction::Reauth
         }
     );
-    // Regression: OAuth refresh HTTP 401 returning `oauth_reauth_required` during model_test
-    // must transition to `reauth_required` instead of spinning in 60s Overloaded.
     let reauth = step(
         valid.clone(),
         test,
@@ -834,7 +815,6 @@ fn gemini_only_model_tests_admit_and_deadlines_never_auto_release() {
         verdict(&restored, 5).gemini.unwrap().status,
         "reauth_required"
     );
-    // These codes label any 401, so on their own they keep the 300s retry.
     for code in ["gemini_oauth_required", "gemini_auth_failed"] {
         let held = step(
             valid.clone(),
@@ -885,8 +865,6 @@ fn gemini_scoped_limit_and_verification_retain_upstream_facts() {
             "retry_at_ms":456, "quota_scope":{"kind":"quota_group","id":"pro"}
         }),
     );
-    // An account-level failure invalidates the older success. A subsequent
-    // quota group failure supplies the new retry deadline, not a new success.
     for status in [404, 503] {
         let mut blocked = test(
             HealthState::new(channel),
@@ -1043,7 +1021,6 @@ fn gemini_host_classifies_ab_errors_on_model_test_and_inference_and_persists() {
         json!({"http_status": 200, "model": "gemini-2.5-pro"}),
     );
 
-    // 1. A-class: TOS_VIOLATION / gemini_account_suspended -> AccountBanned (persisted, no 1h Overloaded loop)
     for (source, raw) in [
         (
             Source::ModelTest,
@@ -1076,7 +1053,6 @@ fn gemini_host_classifies_ab_errors_on_model_test_and_inference_and_persists() {
         );
     }
 
-    // 2. B-class: definitive reauth markers (401) -> Reauth / NeedsUserAction (persisted)
     for (source, raw) in [
         (
             Source::ModelTest,
@@ -1119,8 +1095,6 @@ fn gemini_host_classifies_ab_errors_on_model_test_and_inference_and_persists() {
         );
     }
 
-    // 3. Google can lift these without a new login: a failed model test is repeated an hour
-    //    later, a business request changes nothing, and nothing quarantines the account.
     for (raw, reason, code) in [
         (
             json!({"http_status": 403, "error_code": "permission_denied", "upstream_reason": "VALIDATION_REQUIRED"}),
@@ -1143,7 +1117,6 @@ fn gemini_host_classifies_ab_errors_on_model_test_and_inference_and_persists() {
             AccountIneligible,
         ),
     ] {
-        // More failures than the 403 strike limit.
         let mut st = valid.clone();
         for at in 2_000..2_004 {
             st = run(st, Source::Inference, at, raw.clone());
@@ -1167,7 +1140,6 @@ fn gemini_host_classifies_ab_errors_on_model_test_and_inference_and_persists() {
             assert_eq!(verdict(&ok, 9_000).gemini.unwrap().status, "available");
         }
 
-        // A quarantine an earlier build saved is dropped: the account is tested again.
         let mut old = export_long_lived_slots(&valid, 1_000);
         old[0].code = code;
         let g = verdict(&hydrate_from_persisted(channel, &old, 3_000), 3_000)
@@ -1179,7 +1151,6 @@ fn gemini_host_classifies_ab_errors_on_model_test_and_inference_and_persists() {
 
 #[test]
 fn consecutive_non_edge_upstream_403_escalates_on_third_hit_and_resets_on_success() {
-    // Test Claude, GeminiNative, and GeminiHost
     for channel in [
         Channel::ClaudeNode,
         Channel::GeminiNative,
@@ -1246,7 +1217,6 @@ fn consecutive_non_edge_upstream_403_escalates_on_third_hit_and_resets_on_succes
             signals: vec![Signal::account(InferenceSucceeded)],
         };
 
-        // Edge 403 must never count toward 403 strikes
         for i in 0..4u64 {
             let at = 1_000 + i * 1_000;
             st = apply(st, obs_403(at, true, "upstream_403"), at).state;
@@ -1256,7 +1226,6 @@ fn consecutive_non_edge_upstream_403_escalates_on_third_hit_and_resets_on_succes
             );
         }
 
-        // 2 consecutive non-edge 403 hits -> NOT quarantined
         st = apply(st, obs_403(10_000, false, "upstream_403"), 10_000).state;
         assert!(
             !verdict(&st, 10_000).quarantined,
@@ -1268,11 +1237,9 @@ fn consecutive_non_edge_upstream_403_escalates_on_third_hit_and_resets_on_succes
             "channel={channel:?} hit 2"
         );
 
-        // InferenceSucceeded resets the counter
         st = apply(st, obs_ok(25_000), 25_000).state;
         assert!(!verdict(&st, 25_000).quarantined);
 
-        // Next 2 hits after reset -> still NOT quarantined
         st = apply(st, obs_403(30_000, false, "upstream_403"), 30_000).state;
         st = apply(st, obs_403(40_000, false, "upstream_403"), 40_000).state;
         assert!(
@@ -1280,7 +1247,6 @@ fn consecutive_non_edge_upstream_403_escalates_on_third_hit_and_resets_on_succes
             "channel={channel:?} post-reset hit 2"
         );
 
-        // 3rd hit OUTSIDE 10-minute window (from hit 1 at 30_000) prunes hit 1 -> still 2 hits, no quarantine
         let outside = 30_000 + CONSECUTIVE_403_STRIKE_WINDOW_MS + 1;
         st = apply(st, obs_403(outside, false, "upstream_403"), outside).state;
         assert!(
@@ -1288,7 +1254,6 @@ fn consecutive_non_edge_upstream_403_escalates_on_third_hit_and_resets_on_succes
             "channel={channel:?} pruned hit outside 10m"
         );
 
-        // 3rd hit WITHIN 10-minute window -> escalates to NeedsUserAction (Reauth), quarantined & persisted!
         let escalate_at = outside + 1_000;
         st = apply(st, obs_403(escalate_at, false, "upstream_403"), escalate_at).state;
         let v = verdict(&st, escalate_at);
@@ -1396,7 +1361,6 @@ fn gemini_host_manual_unban_and_clear_recoverable_unquarantine() {
     )
     .state;
 
-    // 1. AccountBanned cleared by manual_unban
     let banned = apply(
         valid.clone(),
         gemini::observe(
@@ -1423,7 +1387,6 @@ fn gemini_host_manual_unban_and_clear_recoverable_unquarantine() {
     assert!(!v.quarantined);
     assert_eq!(v.gemini.unwrap().status, "available");
 
-    // 2. clear_recoverable(clear_ban=false) keeps AccountBanned, clear_ban=true clears it
     let kept = clear_recoverable(banned.clone(), false, 2_000, 2_000);
     assert_eq!(
         verdict(&kept.state, 2_000).credential,
@@ -1455,7 +1418,6 @@ fn gemini_host_accepts_ban_suspected_and_model_test_403_strikes() {
     )
     .state;
 
-    // 1. BanSuspected accepted on GeminiHost Inference
     let suspected = apply(
         valid.clone(),
         gemini::observe(
@@ -1482,7 +1444,6 @@ fn gemini_host_accepts_ban_suspected_and_model_test_403_strikes() {
     assert_eq!(g_susp.status, "ban_suspected");
     assert_eq!(g_susp.next_probe_at_ms, Some(until_ms));
 
-    // 2. A recovery test Google rejects for a pending verification waits an hour, not one tick.
     let verify = apply(
         suspected,
         gemini::observe(
@@ -1505,7 +1466,6 @@ fn gemini_host_accepts_ban_suspected_and_model_test_403_strikes() {
         Some(until_ms + 3_600_000)
     );
 
-    // 3. ModelTest non-edge 403 accumulates 3 strikes -> Reauth (not Overloaded on strike 1)
     let mut st = valid;
     for i in 0..2u64 {
         let at = 2_000 + i * 1_000;
@@ -1600,12 +1560,10 @@ fn auth_403_strikes_preserved_across_capacity_and_path_signals() {
             }
         };
 
-        // 2 non-edge 403 strikes
         st = apply(st, obs_403(1_000), 1_000).state;
         st = apply(st, obs_403(2_000), 2_000).state;
         assert!(!verdict(&st, 2_000).quarantined);
 
-        // Interleaved Axis::Capacity (429, 529) and Axis::Path (Timeout, Transport) must NOT clear strikes
         for (idx, sig) in [
             Signal::scoped(RateLimited, Scope::Account, Some(5_000)),
             Signal::scoped(Overloaded, Scope::Account, Some(6_000)),
@@ -1629,7 +1587,6 @@ fn auth_403_strikes_preserved_across_capacity_and_path_signals() {
             .state;
         }
 
-        // 3rd non-edge 403 must still escalate to Reauth!
         st = apply(st, obs_403(4_000), 4_000).state;
         let v = verdict(&st, 4_000);
         assert!(
@@ -1647,7 +1604,6 @@ fn auth_403_strikes_preserved_across_capacity_and_path_signals() {
 
 #[test]
 fn claude_account_on_hold_maps_to_banned_and_403_forbidden_uses_three_strikes() {
-    // 1. Explicit `account_on_hold` error_code on 400/401/403 -> immediate AccountBanned.
     for status in [400u16, 401, 403] {
         let st = HealthState::new(Channel::ClaudeNode);
         let obs = claude::observe(
@@ -1674,7 +1630,6 @@ fn claude_account_on_hold_maps_to_banned_and_403_forbidden_uses_three_strikes() 
         assert_eq!(v.credential, CredentialState::Banned);
     }
 
-    // 2. Prose-only "account is on hold" in message on 403 -> immediate AccountBanned.
     let st_msg = HealthState::new(Channel::ClaudeNode);
     let obs_msg = claude::observe(
         Origin {
@@ -1698,7 +1653,6 @@ fn claude_account_on_hold_maps_to_banned_and_403_forbidden_uses_three_strikes() 
         CredentialState::Banned
     );
 
-    // 3. Non-edge 403 with `forbidden` / `access_denied` escalates on 3rd strike.
     let mut st_403 = HealthState::new(Channel::ClaudeNode);
     for (i, code) in ["forbidden", "access_denied", "forbidden"]
         .into_iter()

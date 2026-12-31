@@ -1,29 +1,3 @@
-//! The PG `vms` mirror of slot records (vm/vm-db-sync.mjs write-through and
-//! `removeVmFromDb`; row shape `buildSafeVmRowParams`, db/repos/vms-repo.mjs:88).
-//!
-//! * [`safe_vm_row`] builds the row Node writes for a record (no token ever
-//!   reaches a column or `vm_json`; presence flags only), byte-identical
-//!   `vm_json` (`JSON.stringify(safeVm)`) — golden-tested;
-//! * [`PgVmMirror`] upserts rows and deletes them. A delete that fails is put
-//!   into a **persistent** queue (`data/run/vm-pg-pending-deletes.json`) and
-//!   retried by [`PgVmMirror::retry_pending`]; Node keeps that queue in memory
-//!   only, so a crash between "file deleted" and "row deleted" resurrected the
-//!   slot on the next reconcile (DIFFERENCES.md S6-2). The startup reconcile
-//!   (S1) must skip ids in [`PgVmMirror::pending_deletes`].
-//!
-//! Encryption of `vm_json` (`maybeEncrypt`, `enc:v1`) is the store's
-//! `SecretBox`; it is injected as [`VmJsonSealer`] so this crate does not
-//! depend on vm2-store.
-//!
-//! H11 write-through ([`PgVmMirror::start_write_through`]): Node's `initVmDbSync` installs
-//! `setVmWriteHook` so **every** `vms/<id>.json` write is queued for a PG upsert
-//! (`syncVmFile` → `_pgPendingVms` → `flushVmDbSyncAsync`, vm-db-sync.mjs:328-388, :227-311) and each
-//! flush ends with `notifyDbTablesMutated(['vms'])`. The hook only snapshots the written record into
-//! a per-id queue (no I/O besides one `stat`, no vm.json access) and wakes one flusher task; the
-//! flusher and [`PgVmMirror`]'s row delete share one async lock, and a delete drops the id's queued
-//! upsert (`removeVmFromDb`: `_pgPendingVms.delete(key)`), so a late flush never brings a deleted
-//! slot's row back.
-
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -48,7 +22,6 @@ const SENSITIVE_KEYS: [&str; 10] = [
     "apiKey",
 ];
 
-/// One `vms` row (`buildSafeVmRowParams`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct VmRow {
     pub id: String,
@@ -75,44 +48,28 @@ pub struct VmRow {
     pub prompt_mask_override: Option<String>,
 }
 
-/// `maybeEncrypt` of the store (`None` = encryption off).
 pub trait VmJsonSealer: Send + Sync {
     fn seal(&self, plain: &str) -> Option<String>;
-    /// `maybeDecrypt` of a stored `vm_json` (`None` = cannot open it; such a
-    /// row is not rebuilt, like Node's `_decode` returning `vm: null`).
     fn open(&self, stored: &str) -> Option<String> {
         (!stored.starts_with("enc:")).then(|| stored.to_string())
     }
 }
 
-/// One `vms` row as the startup reconcile reads it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoredRow {
     pub id: String,
-    /// `Number(file_mtime_ms) || 0`.
     pub file_mtime_ms: f64,
-    /// Decoded `vm_json` (`None` when it does not decode to an object).
     pub vm: Option<JsObject>,
 }
 
-/// What the startup reconcile does (`reconcileVms`, vm-db-sync.mjs:455).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReconcilePlan {
-    /// Records whose file is newer than the row (or have no row): upsert from file.
     pub upsert: Vec<String>,
-    /// Rows without a file: rebuild `vms/<id>.json` from `vm_json`.
     pub rebuild: Vec<String>,
-    /// Ids with a queued PG delete: neither upserted nor rebuilt (Rust only —
-    /// Node's queue lives in memory and is gone after a restart, S6-2).
     pub skipped_pending: Vec<String>,
-    /// Files under `vms/` that are not slots (active.json is never listed;
-    /// id ≠ file name, unreadable, no id — S6-11).
     pub skipped_files: Vec<crate::vm_file::SkippedRecord>,
 }
 
-/// The reconcile decision of `reconcileVms` over a scan of `vms/` (only real
-/// slot records: [`crate::vm_file::scan_vm_records`]) with each file's
-/// `mtimeMs`, the rows of `vms`, and the persistent pending-delete queue.
 pub fn plan_startup_reconcile(
     files: &[(String, f64)],
     skipped_files: Vec<crate::vm_file::SkippedRecord>,
@@ -149,14 +106,12 @@ pub fn plan_startup_reconcile(
     plan
 }
 
-/// Outcome of [`PgVmMirror::reconcile_startup`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReconcileReport {
     pub plan: ReconcilePlan,
     pub upserted: usize,
     pub rebuilt: usize,
     pub failures: usize,
-    /// Queued deletes still pending after the retry at the end.
     pub still_pending: Vec<String>,
 }
 
@@ -164,7 +119,6 @@ fn truthy(v: Option<&JsValue>) -> bool {
     v.is_some_and(JsValue::truthy)
 }
 
-/// `?? null` as text: `undefined`/`null` → None, else `String(v)`.
 fn nn_str(v: Option<&JsValue>) -> Option<String> {
     match v {
         None | Some(JsValue::Null) => None,
@@ -185,7 +139,6 @@ const CODEX_SECRET_KEYS: [&str; 10] = [
     "apiKey",
 ];
 
-/// `sanitizeCodexNode(val, flags, active, depth)` (vms-repo.mjs:41); JSON has no cycles.
 fn sanitize_codex_node(v: &JsValue, flags: &mut (bool, bool), depth: usize) -> JsValue {
     if depth > 16 {
         return JsValue::Null;
@@ -215,7 +168,6 @@ fn sanitize_codex_node(v: &JsValue, flags: &mut (bool, bool), depth: usize) -> J
     }
 }
 
-/// `stripCodexSecrets(codex)` (vms-repo.mjs:70) for an object `codex`.
 fn strip_codex_secrets(codex: &JsObject) -> JsObject {
     let mut flags = (
         codex.get("has_access").is_some_and(JsValue::truthy),
@@ -230,7 +182,6 @@ fn strip_codex_secrets(codex: &JsObject) -> JsObject {
     out
 }
 
-/// `buildSafeVmRowParams(vm, mtimeMs, now)` for Claude and Codex slot records.
 pub fn safe_vm_row(
     vm: &JsObject,
     mtime_ms: Option<f64>,
@@ -268,9 +219,6 @@ pub fn safe_vm_row(
     };
     let mut safe_vm = vm.clone();
     safe_vm.set("claude", safe_claude.clone());
-    // `stripCodexSecrets(vm.codex)` (vms-repo.mjs:70): an object `codex` (Claude slots keep
-    // `codex: {}` / `{ installation_id }` after a credential clear) loses its token keys and gains
-    // the presence flags; any other value is copied as is.
     if let Some(sc) = &safe_codex {
         safe_vm.set("codex", sc.clone());
     }
@@ -389,10 +337,8 @@ const UPSERT_SQL: &str = "INSERT INTO vms (
     file_mtime_ms = EXCLUDED.file_mtime_ms, synced_at = EXCLUDED.synced_at,
     updated_at = EXCLUDED.updated_at, prompt_mask_override = EXCLUDED.prompt_mask_override";
 
-/// Relative path of the persistent pending-delete queue.
 pub const PENDING_DELETES_REL: &str = "data/run/vm-pg-pending-deletes.json";
 
-/// PostgreSQL implementation of [`crate::lifecycle::VmPgMirror`].
 pub struct PgVmMirror {
     pool: Pool,
     project_root: String,
@@ -403,19 +349,14 @@ pub struct PgVmMirror {
     wt: WriteThrough,
 }
 
-/// The host supplies the transactional slot and scheduler cleanup from vm2-store.
 pub type RemoveRows = Arc<dyn Fn(String) -> BoxFut<'static, Result<(), String>> + Send + Sync>;
 
-/// Table-mutation callback (`notifyDbTablesMutated(tables)`; store cache routing).
 pub type TablesMutated = Arc<dyn Fn(&[&str]) + Send + Sync>;
 
-/// State of the write-through (see module docs).
 #[derive(Default)]
 struct WriteThrough {
-    /// `_pgPendingVms`: the last written record (+ file mtime) per slot id.
     pending: Mutex<BTreeMap<String, (JsObject, Option<f64>)>>,
     wake: tokio::sync::Notify,
-    /// Held by a flush batch and by a row delete (no flush lands after a delete).
     flush: tokio::sync::Mutex<()>,
     started: std::sync::atomic::AtomicBool,
     on_mutated: OnceLock<TablesMutated>,
@@ -423,13 +364,9 @@ struct WriteThrough {
     failures: AtomicU64,
 }
 
-/// The [`crate::vm_file::VmWriteHook`] of [`PgVmMirror::start_write_through`].
 pub struct PgWriteHook(Arc<PgVmMirror>);
 
 impl crate::vm_file::VmWriteHook for PgWriteHook {
-    /// `isVmJsonPath(filePath) && syncVmFile(filePath, parsedOrData)` for slot records of this
-    /// mirror's project (`<root>/vms/<id>.json`, content id = file name, S6-11). Runs inside the
-    /// writer's record lock: queue + wake only.
     fn on_vm_write(&self, path: &str, record: &JsValue) -> Result<(), String> {
         use crate::jscompat_local::path as jspath;
         let m = &self.0;
@@ -481,10 +418,6 @@ impl PgVmMirror {
         }
     }
 
-    /// Start the write-through (Node `initVmDbSync` → `setVmWriteHook`): spawns the flusher on
-    /// the current tokio runtime and answers the hook to install on the slot stores
-    /// ([`crate::vm_file::VmStore::with_write_hook`], [`crate::vm_file::set_process_write_hook`]).
-    /// `on_mutated` gets `["vms"]` after every flush that wrote a row (`notifyDbTablesMutated`).
     pub fn start_write_through(
         self: &Arc<Self>,
         on_mutated: Option<TablesMutated>,
@@ -505,9 +438,6 @@ impl PgVmMirror {
         Arc::new(PgWriteHook(Arc::clone(self)))
     }
 
-    /// One flush of the queued writes (`flushVmDbSyncAsync`): upserts every queued record whose
-    /// id has no queued row delete; a failed upsert stays queued (unless a newer write replaced
-    /// it) for the next flush. Answers the rows written.
     pub async fn flush_write_through(&self) -> usize {
         let _flush = self.wt.flush.lock().await;
         let batch = std::mem::take(&mut *self.wt.pending.lock().unwrap_or_else(|p| p.into_inner()));
@@ -517,9 +447,8 @@ impl PgVmMirror {
         let deleted = self.pending_deletes();
         let mut wrote = 0;
         for (id, (vm, mtime)) in batch {
-            // A record that left `vms/` (moved to the recycle bin, the row delete comes after the
-            // move under this same lock) is not written back: a write queued a moment before the
-            // move must not leave a row that the startup reconcile would rebuild the slot from.
+            // Skip records already moved out of `vms/` (e.g. trashed) so a write queued right before
+            // deletion cannot resurrect the slot during startup reconcile.
             let file = crate::jscompat_local::path::join(&[
                 &self.project_root,
                 "vms",
@@ -557,7 +486,6 @@ impl PgVmMirror {
             .insert(id.to_string(), (vm, mtime));
     }
 
-    /// The slot record as on disk now (`None`: gone, unreadable, or its id is not its name).
     fn disk_record(&self, id: &str) -> Option<(JsObject, Option<f64>)> {
         if !crate::vm_file::is_valid_vm_id(id) {
             return None;
@@ -571,7 +499,6 @@ impl PgVmMirror {
             .then(|| (vm, file_mtime_ms(&path)))
     }
 
-    /// Ids with a write queued for the next flush.
     pub fn write_through_pending(&self) -> Vec<String> {
         self.wt
             .pending
@@ -586,7 +513,6 @@ impl PgVmMirror {
         crate::jscompat_local::path::join(&[&self.project_root, PENDING_DELETES_REL])
     }
 
-    /// Ids whose PG row still has to be deleted (startup reconcile must not rebuild them).
     pub fn pending_deletes(&self) -> Vec<String> {
         let _g = self.queue_lock.lock().expect("queue lock");
         self.read_queue()
@@ -680,7 +606,7 @@ impl PgVmMirror {
     }
 
     async fn delete_row(&self, id: &str) -> Result<(), String> {
-        // The store releases its write connection before the optional Codex cleanup.
+        // Release the store write connection before optional Codex cleanup.
         (self.remove_rows)(id.to_owned()).await?;
         let client = self.pool.get().await.map_err(|e| e.to_string())?;
         match client
@@ -695,7 +621,6 @@ impl PgVmMirror {
 }
 
 impl PgVmMirror {
-    /// Read every row for the reconcile (`SELECT … FROM vms`, decoded like `_decode`).
     pub async fn stored_rows(&self) -> Result<Vec<StoredRow>, String> {
         let client = self.pool.get().await.map_err(|e| e.to_string())?;
         let rows = client
@@ -730,10 +655,6 @@ impl PgVmMirror {
             .collect())
     }
 
-    /// Startup reconcile (`reconcileVms` file ↔ row part; the `active.json` ↔
-    /// `settings.active_vm` part and pool pruning belong to the panel/store
-    /// packages). Slots with a queued PG delete are never rebuilt or
-    /// upserted; the queue is retried at the end.
     pub async fn reconcile_startup(
         &self,
         store: &crate::vm_file::VmStore,
@@ -751,11 +672,8 @@ impl PgVmMirror {
         }
         let rows = self.stored_rows().await?;
         let mut pending = self.pending_deletes();
-        // A slot in the recycle bin (deleted) with no record file but a PG row left: the process
-        // died between moving it to the bin and queueing the PG delete (`forget_after_trash`).
-        // It is deleted, never rebuilt from the row (V4c: SIGKILL + restart). Restored / reset /
-        // re-created slots have their file back and are not touched. Entries that hold nothing
-        // (`meta_only`: a delete that never moved anything) prove nothing and are skipped.
+        // Trashed slot missing its file but still in PG means a crash before `forget_after_trash`;
+        // delete the row instead of rebuilding (skip `meta_only` entries that moved nothing).
         let bin = crate::trash::SlotTrash::new(self.project_root.clone(), self.clock.clone());
         for l in bin.list_all().unwrap_or_default() {
             let Some(e) = l.meta.filter(|_| !l.meta_only) else {
@@ -798,7 +716,6 @@ impl PgVmMirror {
         Ok(report)
     }
 
-    /// Retry queued deletes (periodic job; returns the ids still pending).
     pub async fn retry_pending(&self) -> Vec<String> {
         let _flush = self.wt.flush.lock().await;
         for id in self.pending_deletes() {
@@ -814,14 +731,11 @@ impl crate::lifecycle::VmPgMirror for PgVmMirror {
     fn upsert<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
             let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
-            // A slot whose row is queued for deletion is gone; never re-insert it.
+            // Never re-insert a slot whose row is queued for deletion.
             if self.pending_deletes().contains(&id) {
                 return Err("pending_delete".into());
             }
             if self.wt.started.load(Ordering::Acquire) {
-                // H11: with the write-through on, an explicit upsert (a writer mirroring what it
-                // just wrote) goes through the same queue and flush lock, with the record as on
-                // disk now: it can not land after a newer write's row, nor after a row delete.
                 if let Some((cur, mtime)) = self.disk_record(&id) {
                     self.queue(&id, cur, mtime);
                 }
@@ -842,15 +756,13 @@ impl crate::lifecycle::VmPgMirror for PgVmMirror {
 
     fn delete<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
-            // H11: no write-through flush runs while the row goes, and a write queued before the
-            // record left `vms/` is dropped (`removeVmFromDb`: `_pgPendingVms.delete(key)`).
             let _flush = self.wt.flush.lock().await;
             self.wt
                 .pending
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(vm_id);
-            // Queue first: a crash between here and the DELETE still leaves the intent on disk.
+            // Persist delete intent before issuing DELETE so a crash cannot lose it.
             self.enqueue(vm_id);
             match self.delete_row(vm_id).await {
                 Ok(()) => {

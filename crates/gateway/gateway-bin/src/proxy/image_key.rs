@@ -1,4 +1,3 @@
-//! Image-only credentials terminate here, before ordinary inference or proxy dispatch.
 use super::{GatewayHttpState, extract_api_key_token_with_uri, localized_error_response};
 use crate::p2_routes;
 use axum::Json;
@@ -25,8 +24,7 @@ impl KeyOperation {
     pub(super) fn classify(req: &Request) -> Self {
         let headers = req.headers();
         let path = req.uri().path();
-        // Reverse proxies may set Connection: upgrade on ordinary HTTP requests.
-        // Only the Upgrade header names a requested protocol switch.
+        // Reverse proxies may send Connection: upgrade on plain HTTP; only Upgrade requests a protocol switch.
         if [
             "upgrade",
             "sec-websocket-key",
@@ -100,7 +98,6 @@ fn conflict() -> Response {
     )
 }
 
-// Inspect duplicates as well as the credential selected by the ordinary precedence rules.
 fn credentials(headers: &HeaderMap, uri: &Uri) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut push = |token: &str| {
@@ -158,9 +155,6 @@ fn credentials(headers: &HeaderMap, uri: &Uri) -> Vec<String> {
     tokens
 }
 
-// Keep the original list for the raw count limit and image-only conflict checks.
-// At most eight entries reach this loop. Compare exact bytes in first-seen order
-// without allocating another collection or caching authority across requests.
 fn distinct_credentials(tokens: &[String]) -> impl Iterator<Item = &String> {
     tokens
         .iter()
@@ -341,8 +335,7 @@ pub(super) async fn dispatch(
         Ok(request) => request,
         Err(response) => return response,
     };
-    // Hyper can coalesce HTTP/2 DATA frames. Reject before RPM or a lease
-    // until the transport can confirm individual writes for each stream.
+    // Reject non-HTTP/1.1 before RPM/lease: Hyper can coalesce HTTP/2 DATA frames without per-write confirmation.
     if parts.version != http::Version::HTTP_11 {
         return error(
             StatusCode::HTTP_VERSION_NOT_SUPPORTED,

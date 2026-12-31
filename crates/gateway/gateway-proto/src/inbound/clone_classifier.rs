@@ -1,5 +1,3 @@
-//! Clone-harness signature matching and `blocked_clients` classification.
-
 use super::{
     BlockedClientMatch, contains_ignore_ascii_case, extract_system_block_texts,
     has_verified_desktop_headers_map, header_str, is_verified_direct_cowork_local_agent,
@@ -14,7 +12,6 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-// Clone signature regexes (OpenClaw also used directly by cowork verifier; full set unified in CLONE_SIGNATURE_SET).
 static CLONE_OPENCLAW_1: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\brunning inside OpenClaw\b").unwrap());
 static CLONE_OPENCLAW_2: LazyLock<Regex> =
@@ -24,8 +21,6 @@ static CLONE_OPENCLAW_3: LazyLock<Regex> =
 static CLONE_OPENCLAW_4: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bdocs\.openclaw\.ai\b").unwrap());
 
-/// SIMD Aho-Corasick pre-filter covering every literal stem required by `text_matches_clone_signature`.
-/// Only patterns whose stem hits are checked with their exact regex, avoiding PikeVM scans on 40KB prompts.
 static AC_CLONE_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
     AhoCorasick::builder()
         .ascii_case_insensitive(true)
@@ -129,7 +124,6 @@ static CLONE_CODEBUDDY_3: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:@tencent-ai/codebuddy-code|cnb\.cool/codebuddy/codebuddy-code)").unwrap()
 });
 
-// Header clone detection regexes
 static UA_OMP_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:oh-my-pi|omp/|pi-coding-agent|pi-ai)\b").unwrap());
 static UA_OPENCODE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bopencode\b").unwrap());
@@ -146,7 +140,6 @@ static UA_CODEBUDDY_RE: LazyLock<Regex> =
 static LOCAL_AGENT_EP_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bcc_entrypoint\s*=\s*local-agent\b").unwrap());
 
-// Blocked clients regexes
 static T3_CODE_MARKER_1: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)<runtime_info>\s*In case you['’]re asked:\s*you are running in T3 Code through the Claude Code harness\.").unwrap()
 });
@@ -165,7 +158,6 @@ pub fn text_matches_clone_signature(raw_text: &str) -> Option<&'static str> {
         mask |= 1u64 << m.pattern().as_usize();
     }
 
-    // Check case-sensitive ROLE/PROJECT headings only when both uppercase words appear.
     let has_role_project = memchr::memmem::find(s.as_bytes(), b"ROLE").is_some()
         && memchr::memmem::find(s.as_bytes(), b"PROJECT").is_some();
 
@@ -173,7 +165,7 @@ pub fn text_matches_clone_signature(raw_text: &str) -> Option<&'static str> {
         return None;
     }
 
-    // Priority order matches original `text_matches_clone_signature` verbatim.
+    // Keep priority order fixed when multiple clone signatures match.
     if ((mask & (1 << 0)) != 0 && CLONE_OMP_1.is_match(s))
         || ((mask & (1 << 1)) != 0 && CLONE_OMP_2.is_match(s))
         || ((mask & ((1 << 2) | (1 << 4))) == ((1 << 2) | (1 << 4)) && CLONE_OMP_3.is_match(s))
@@ -247,11 +239,6 @@ pub fn text_matches_clone_signature(raw_text: &str) -> Option<&'static str> {
     None
 }
 
-/// Strict anchored matcher for third-party coding agent **system headers** (used by opt-in
-/// WAF-style third-party system-prompt scrubbing). Unlike [`text_matches_clone_signature`], this
-/// excludes loose documentation/reference stems (`Nous Research`, `oh my pi`, `RFC 2119 keywords`,
-/// `docs.openclaw.ai`, bare `Keli Agent`) so ordinary workspace `CLAUDE.md`/`AGENTS.md` docs and
-/// PR discussions never false-trigger system-prompt scrubbing or `zero_inject -> official` upgrade.
 pub fn text_matches_third_party_agent_system_header(raw_text: &str) -> Option<&'static str> {
     let text = strip_invisible_unicode_cow(raw_text);
     if text.trim().is_empty() {
@@ -439,8 +426,7 @@ pub fn detect_clone_harness(headers: &HeaderMap, body: &Value) -> Option<&'stati
     detect_clone_harness_map(&normalize_headers(headers), body)
 }
 
-/// Check `routing.compatibility.blocked_clients` (`blocked-clients.mjs`).
-/// Reads ONLY Anthropic `system` and `tools`, never user conversation messages.
+/// Reads only Anthropic `system` and `tools`, never user messages.
 pub fn blocked_client_for(body: &Value, routing: &Value) -> Option<BlockedClientMatch> {
     let map = routing
         .get("compatibility")

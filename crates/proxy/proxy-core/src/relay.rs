@@ -16,9 +16,7 @@ use tokio::sync::Notify;
 
 const MAX_READ_BURST_PER_CHECKOUT: usize = 4;
 
-/// Bounded reusable byte-buffer pool for readiness-driven L4 forwarding.
-/// Idle connections hold **zero** relay buffers (`readable().await` checks out a
-/// buffer only when data is ready and returns it immediately on `WouldBlock`/EOF).
+/// Idle connections hold zero buffers; check out only on `readable().await` and return on `WouldBlock`/EOF.
 pub struct BufferPool {
     buf_size: usize,
     max_pooled: usize,
@@ -89,7 +87,6 @@ impl BufferPool {
     }
 }
 
-/// RAII checked-out buffer; automatically returned to `BufferPool` on drop.
 pub struct PooledBuf {
     pool: Arc<BufferPool>,
     buf: Option<Vec<u8>>,
@@ -124,7 +121,6 @@ impl Drop for PooledBuf {
     }
 }
 
-/// RAII tracker for graceful connection draining on `SIGTERM`/`SIGINT`.
 #[derive(Debug, Default)]
 pub struct InflightTracker {
     active: AtomicUsize,
@@ -147,8 +143,6 @@ impl InflightTracker {
         self.active.load(Ordering::Acquire)
     }
 
-    /// Wait until all `InflightGuard`s drop or `timeout` elapses.
-    /// Returns remaining active count (`0` means clean drain).
     pub async fn drain(&self, timeout: Duration) -> usize {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -182,13 +176,6 @@ pub struct RelayStats {
     pub upstream_to_client: u64,
 }
 
-/// Bidirectional readiness-driven pooled TCP relay.
-///
-/// - **Zero idle buffer footprint**: buffers are checked out from `pool` only after
-///   `readable().await` returns and released immediately on `WouldBlock`, EOF, or
-///   after a small fairness burst (`MAX_READ_BURST_PER_CHECKOUT`).
-/// - **Idle close only** (`idle_close`, default 7m): sliding window reset on bytes
-///   in either direction; **intentionally NO total stream duration cap**.
 pub async fn relay_tcp_bidirectional(
     client: TunnelStream,
     upstream: TunnelStream,

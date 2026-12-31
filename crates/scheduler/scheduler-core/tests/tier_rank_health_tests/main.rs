@@ -542,8 +542,8 @@ async fn fast_path_decays_expired_quota_before_ranking() {
 }
 
 #[tokio::test]
-async fn selection_probe_budget_caps_at_64() {
-    ranking_and_swrr::selection_probe_budget_caps_at_64().await;
+async fn selection_probe_budget_covers_each_distinct_candidate() {
+    ranking_and_swrr::selection_probe_budget_covers_each_distinct_candidate().await;
 }
 
 #[tokio::test]

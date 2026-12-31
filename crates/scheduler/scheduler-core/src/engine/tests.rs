@@ -193,7 +193,6 @@ async fn hydrate_topology_from_db_enables_acquire_and_yields_to_control_plane_bo
         ..Default::default()
     });
 
-    // Hosted Node bootstrap supersedes DB hydration and blocks subsequent DB overwrites.
     let cp_snap = ConfigSnapshot {
         config_version: 1,
         pools: vec![PoolConfig {
@@ -230,7 +229,6 @@ async fn set_role_gates_persistence_drain_and_admin_mutations_wake_flusher() {
     let engine = SchedulerEngine::new(EngineOptions::default());
     assert_eq!(engine.role(), Role::Leader);
 
-    // Switching to Standby must immediately block persistence drain even without Node bootstrap.
     assert_eq!(engine.set_role(Role::Standby), Role::Leader);
     assert_eq!(engine.role(), Role::Standby);
     assert!(matches!(
@@ -242,7 +240,6 @@ async fn set_role_gates_persistence_drain_and_admin_mutations_wake_flusher() {
         Err(ScheduleError::StandbyDrainForbidden)
     ));
 
-    // Promoting back to Leader re-enables persistence drain.
     assert_eq!(engine.set_role(Role::Leader), Role::Standby);
     assert!(
         engine
@@ -254,7 +251,6 @@ async fn set_role_gates_persistence_drain_and_admin_mutations_wake_flusher() {
             .is_ok()
     );
 
-    // Seed a sticky binding and a penalty via hydrate, then verify delete_sticky & unrest wake persistence_wake.
     let now = engine.now_ms();
     let node_key = NodeKey::from("claude_vm:vm-wake");
     engine.hydrate_persisted_state(
@@ -415,7 +411,6 @@ async fn codex_live_snapshot_tracks_recent_sessions_separate_from_inflight_and_r
     let lease_a = engine.acquire(req_a).await.expect("acquire sess-alpha");
     let lease_b = engine.acquire(req_b).await.expect("acquire sess-beta");
 
-    // Both requests in flight -> 2 in_flight, 2 active_sessions, 2 recent_rpm, 2 pending daily sessions.
     let live1 = engine.live_snapshot();
     let n1 = live1
         .nodes
@@ -430,7 +425,6 @@ async fn codex_live_snapshot_tracks_recent_sessions_separate_from_inflight_and_r
         (0, 2)
     );
 
-    // A zero idle window disables recent-session retention on Codex too.
     let ca = engine.commit(scheduler_proto::CommitRequest {
         lease_id: lease_a.lease_id.clone(),
     });
@@ -460,7 +454,6 @@ async fn codex_live_snapshot_tracks_recent_sessions_separate_from_inflight_and_r
         (1, 1)
     );
 
-    // Accounting survives seat release.
     let cb = engine.commit(scheduler_proto::CommitRequest {
         lease_id: lease_b.lease_id.clone(),
     });
@@ -483,7 +476,6 @@ async fn codex_live_snapshot_tracks_recent_sessions_separate_from_inflight_and_r
         (2, 0)
     );
 
-    // Advance past the RPM window.
     clock.advance_ms(5 * 60 * 1_000 + 1);
     let live4 = engine.live_snapshot();
     let n4 = live4
@@ -600,7 +592,6 @@ async fn codex_live_snapshot_does_not_double_count_stand_in_session() {
         },
     );
 
-    // Pin sess-standin to c-a first.
     let mut req1 = minimal_acquire_req("__virtual_codex__", "gpt-5.4");
     req1.request_id = CompactString::const_new("req-si-1");
     req1.model_family = ModelFamily::Openai;
@@ -623,7 +614,6 @@ async fn codex_live_snapshot_does_not_double_count_stand_in_session() {
         ..Default::default()
     });
 
-    // Put c-a into temporary node cooldown so the next turn stands in on c-b while keeping pin on c-a.
     {
         let rt_a = engine.nodes.get(&key_a).expect("node a");
         let mut st = rt_a.inner.lock();
@@ -743,7 +733,6 @@ async fn codex_live_snapshot_retains_uncommitted_ok_release_and_non_sticky_sessi
         },
     );
 
-    // Release with Ok WITHOUT calling commit() and with session_sticky_enabled == false.
     let mut req = minimal_acquire_req("__virtual_codex__", "gpt-5.4");
     req.request_id = CompactString::const_new("req-ns-1");
     req.model_family = ModelFamily::Openai;
@@ -771,7 +760,6 @@ async fn codex_live_snapshot_retains_uncommitted_ok_release_and_non_sticky_sessi
         Some(clock.current_ms() + 15_000)
     );
 
-    // delete_sticky by node_key clears retained Codex sessions too.
     engine.delete_sticky(&scheduler_proto::StickyQuery {
         node_key: Some(key.clone()),
         ..Default::default()
@@ -862,8 +850,6 @@ async fn codex_recent_sessions_excludes_synthetic_one_shot_ids_and_retains_stabl
         },
     );
 
-    // 1. Synthetic one-shot sources (`generated_random`, `derived_ephemeral`) appear in
-    //    `in_flight` while executing, but are NOT retained in `codex_recent_sessions` after release.
     for (idx, source) in ["generated_random", "derived_ephemeral"].iter().enumerate() {
         let mut req = minimal_acquire_req("__virtual_codex__", "gpt-5.4");
         req.request_id = CompactString::from(format!("req-oneshot-{idx}"));
@@ -900,7 +886,6 @@ async fn codex_recent_sessions_excludes_synthetic_one_shot_ids_and_retains_stabl
         assert!(na.sessions.is_empty());
     }
 
-    // 2. Genuine/sticky sessions (`explicit`, `derived_multi_turn`) ARE retained for 5 minutes.
     for (idx, (sid, source)) in [
         ("sess-explicit-1", "explicit"),
         ("sess-derived-2", "derived_multi_turn"),
@@ -941,8 +926,6 @@ async fn codex_recent_sessions_excludes_synthetic_one_shot_ids_and_retains_stabl
     assert!(sids.contains(&"sess-explicit-1"));
     assert!(sids.contains(&"sess-derived-2"));
 
-    // 3. Even when a custom OpenAI pool configures `unbound_idle_first_window_seconds > 0`,
-    //    synthetic one-shot IDs must NOT leak into `held_seats` / `live_snapshot().sessions`.
     let mut snap_hold = engine.config_snapshot().raw.clone();
     snap_hold.config_version = 2;
     snap_hold.pools[0].unbound_idle_first_window_seconds = 300;
@@ -1143,8 +1126,6 @@ async fn codex_stateless_requests_honor_balanced_fill_and_cache_first_strategies
         req
     };
 
-    // 1. `Balanced` distributes stateless requests smoothly across all 3 same-tier Codex VMs
-    //    with zero seat leakage and zero false `PoolExhausted` errors.
     let balanced = make_engine(IntraTierStrategy::Balanced);
     let mut balanced_counts: std::collections::BTreeMap<String, usize> = Default::default();
     for i in 0..9 {
@@ -1168,7 +1149,6 @@ async fn codex_stateless_requests_honor_balanced_fill_and_cache_first_strategies
     assert_eq!(balanced_counts.get("vm-b").copied(), Some(3));
     assert_eq!(balanced_counts.get("vm-c").copied(), Some(3));
 
-    // 2. `Fill` deterministically packs sequential stateless requests onto the first top-tier node.
     let fill = make_engine(IntraTierStrategy::Fill);
     let mut fill_counts: std::collections::BTreeMap<String, usize> = Default::default();
     for i in 0..6 {
@@ -1192,7 +1172,6 @@ async fn codex_stateless_requests_honor_balanced_fill_and_cache_first_strategies
     assert_eq!(fill_counts.get("vm-b").copied(), None);
     assert_eq!(fill_counts.get("vm-c").copied(), None);
 
-    // 3. `CacheFirst` rotates across tied idle Codex VMs for stateless requests.
     let cache_first = make_engine(IntraTierStrategy::CacheFirst);
     let mut cf_counts: std::collections::BTreeMap<String, usize> = Default::default();
     for i in 0..6 {
@@ -1312,7 +1291,6 @@ async fn kernel_local_cooldown_parks_the_slot_for_every_model_until_it_expires()
         );
     };
 
-    // A session already pinned to vm-a that never meets the cooldown itself.
     let pinned = engine.acquire(req("r0", "claude-opus-5-5")).await.unwrap();
     assert_eq!(pinned.selected_node.node_id, "vm-a");
     succeed(pinned.lease_id);
@@ -1331,7 +1309,6 @@ async fn kernel_local_cooldown_parks_the_slot_for_every_model_until_it_expires()
     assert_eq!(parked.sink_seq, 0);
     assert_eq!(parked.consecutive_failures, 0);
 
-    // Later turns of sessions pinned to the parked slot move at once, without queueing.
     for session in ["r0", "r2"] {
         let mut next = req(session, "claude-opus-5-5");
         next.request_id = CompactString::from(format!("{session}-next"));
@@ -1340,8 +1317,6 @@ async fn kernel_local_cooldown_parks_the_slot_for_every_model_until_it_expires()
         succeed(moved.lease_id);
     }
 
-    // A real Fable 429 on the parked slot leaves a model cooldown, which would otherwise make
-    // the slot eligible for a probe.
     fail(first.lease_id, 200, "rate_limit_error");
 
     let other = engine.acquire(req("r3", "claude-opus-5-5")).await.unwrap();
@@ -1369,11 +1344,9 @@ async fn kernel_local_cooldown_parks_the_slot_for_every_model_until_it_expires()
     assert_eq!(back.selected_node.node_id, "vm-b");
     succeed(back.lease_id);
 
-    // The elapsed park must not shield itself from a later control-plane park.
     control_plane_park("claude_vm:vm-b", 100_000, Some("verification_required"));
     assert!(engine.acquire(req("r8", "claude-opus-5-5")).await.is_err());
 
-    // A slot kernel restart drops the kernel's in-memory cooldown, so unrest drops the park.
     engine.unrest(UnrestRequest {
         node_key: NodeKey::from("claude_vm:vm-a"),
         model_scope: None,
@@ -1436,7 +1409,6 @@ async fn codex_single_model_turn_rate_limit_cools_only_that_model_while_real_quo
         config_snapshot: snap,
         ..Default::default()
     });
-    // Seed both Pro Lite slots with healthy 7d usage (5%), matching PH24.
     engine.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: ["codex_vm:vm-04", "codex_vm:vm-06"]
@@ -1475,9 +1447,6 @@ async fn codex_single_model_turn_rate_limit_cools_only_that_model_while_real_quo
             .expect("node present")
     };
 
-    // 1. Single-model capacity 429 (`turn_rate_limit_exceeded` / `"Codex is at capacity"`)
-    //    on `gpt-6-astra` MUST cool only `gpt-6-astra` — never `node_cooldown:quota_exhausted`
-    //    or whole-slot restriction, even under CredentialHealthMode::Enforce.
     let l1 = engine
         .acquire(req("r-astra-1", "gpt-6-astra"))
         .await
@@ -1529,8 +1498,6 @@ async fn codex_single_model_turn_rate_limit_cools_only_that_model_while_real_quo
         "single-model capacity 429 must not persist whole-node penalty"
     );
 
-    // 2. Another `gpt-6-astra` request skips cooled `vm-04` and dispatches to `vm-06`,
-    //    while healthy `gpt-6.3-astra` STILL dispatches immediately to higher-tier `vm-04`!
     let l_astra_2 = engine
         .acquire(req("r-astra-2", "gpt-6-astra"))
         .await
@@ -1555,7 +1522,6 @@ async fn codex_single_model_turn_rate_limit_cools_only_that_model_while_real_quo
         ..Default::default()
     });
 
-    // 3. After the short model cooldown elapses, `gpt-6-astra` automatically resumes on `vm-04`.
     clock.advance_ms(16_000);
     let l_astra_back = engine
         .acquire(req("r-astra-3", "gpt-6-astra"))
@@ -1568,9 +1534,6 @@ async fn codex_single_model_turn_rate_limit_cools_only_that_model_while_real_quo
         ..Default::default()
     });
 
-    // 4. Control: genuine whole-account quota exhaustion (`usage_limit_reached`) on `vm-04`
-    //    MUST still trigger whole-node `node_cooldown:quota_exhausted` and block every model
-    //    on `vm-04` (routing both `gpt-6-astra` and `gpt-6.3-astra` to `vm-06`).
     let l_quota = engine
         .acquire(req("r-quota-1", "gpt-6-astra"))
         .await

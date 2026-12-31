@@ -112,7 +112,6 @@ async fn rfc6455_read_server_text(stream: &mut TcpStream) -> String {
             }
         }
         if opcode == 0x9 {
-            // Reply pong
             let mut pong = vec![0x8A, 0x80 | (payload.len() as u8), 0, 0, 0, 0];
             pong.extend_from_slice(&payload);
             let _ = stream.write_all(&pong).await;
@@ -557,7 +556,6 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_native_c
     let routing_path = config_dir.join("routing.json");
     fs::write(&routing_path, r#"{"websocket":{"enabled":true}}"#).unwrap();
 
-    // 1. Mock UDS `kin-codex-kernel` returning large token usage so Turn 1 exhausts the $0.01 quota.
     let codex_sock = run_dir.join("codex-kernel.sock");
     let codex_hits = Arc::new(AtomicUsize::new(0));
     let codex_hits_srv = Arc::clone(&codex_hits);
@@ -617,7 +615,6 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_native_c
         external_topology: true,
         ..Default::default()
     };
-    // Seed key with tight $0.01 quota so Turn 1 ($0.10+) pushes it over quota!
     seed_minimal_pg(&pg.pool, raw_key, 0.01).await;
     let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
         .await
@@ -688,7 +685,6 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_native_c
 
     let app = build_gateway_router(ws_state);
 
-    // Open real TCP WebSocket `GET /v1/responses` while key still has $0.01 remaining quota.
     let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gw_addr = gw_listener.local_addr().unwrap();
     let ws_app = app.clone();
@@ -709,7 +705,6 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_native_c
         "expected WS 101 upgrade, got: {hs_str}"
     );
 
-    // Turn 1 succeeds and consumes > $0.01 USD (triggering sync quota-cap billing flush + cache invalidation).
     let turn_msg =
         r#"{"type":"response.create","response":{"model":"gpt-5.4","input":"Turn one"}}"#;
     rfc6455_write_masked_text(&mut tcp, turn_msg).await;
@@ -728,7 +723,6 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_native_c
         .cache
         .invalidate_prefixes(&["apikey:".into()], Some("test"));
 
-    // Turn 2 on the SAME already-open WebSocket MUST be rejected with `quota_exhausted` (zero upstream hits)!
     rfc6455_write_masked_text(&mut tcp, turn_msg).await;
     let t2_frame = rfc6455_read_server_text(&mut tcp).await;
     let t2_json: Value = serde_json::from_str(&t2_frame).unwrap();
@@ -741,7 +735,6 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_native_c
         "exhausted key must not dispatch Turn 2 upstream over open WebSocket"
     );
 
-    // Restore quota, then disable key mid-session -> Turn 3 rejected with `api_key_disabled`.
     pg.pool
         .get()
         .await
@@ -765,7 +758,6 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_native_c
     assert_eq!(t3_json["error"]["code"], "api_key_disabled");
     assert_eq!(codex_hits.load(Ordering::SeqCst), 1);
 
-    // Re-enable key, set `codex.upstream_transport = "http"` -> `generate: false` warmup rejected with `unsupported_prewarm`.
     pg.pool
         .get()
         .await
@@ -795,8 +787,6 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_native_c
     assert_eq!(t4_json["status"], 400);
     assert_eq!(t4_json["error"]["code"], "unsupported_prewarm");
 
-    // Disable WebSocket in live `routing.json` -> open connection rejects Turn 5 with `websocket_disabled`,
-    //    AND new HTTP WebSocket handshake fails with HTTP 403 `websocket_disabled`!
     fs::write(&routing_path, r#"{"websocket":{"enabled":false}}"#).unwrap();
     wired.store.runtime_view.refresh_files_now();
 
@@ -817,8 +807,6 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_native_c
         "expected HTTP 403 websocket_disabled on new handshake, got: {hs2_str}"
     );
 
-    // Rust owns /v1/completions (contracts/routes.json). It bills the same key, so run it
-    // after the WS quota checks and quota increase. Only the first WS turn reached Codex.
     assert_eq!(codex_hits.load(Ordering::SeqCst), 1);
     let legacy_resp = app
         .oneshot(

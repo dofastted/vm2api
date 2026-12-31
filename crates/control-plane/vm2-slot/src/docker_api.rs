@@ -1,13 +1,3 @@
-//! The Docker Engine operations the slot driver needs (S3/S4 execution layer).
-//!
-//! The trait and an in-memory fake live here; the Engine API client on the
-//! daemon's Unix socket is [`crate::docker_engine::Engine`] (cluster nodes plug
-//! an SSH streamlocal [`crate::docker_engine::DockerConnector`] into the same
-//! client). Error semantics are the contract that matters:
-//! [`DockerError::NotFound`] is an Engine **404** and nothing else — a daemon
-//! that cannot be reached is [`DockerError::Unreachable`], never "gone"
-//! (teardown confirmation, CRAG seat reclaim and the recycle bin depend on it).
-
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Mutex;
@@ -17,43 +7,33 @@ use crate::naming::InspectInfo;
 use crate::recreate::InspectedContainer;
 use crate::spec::ContainerSpec;
 
-/// Engine API failure.
+/// `NotFound` is strictly HTTP 404; transport/daemon failures must be `Unreachable`, never "gone".
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DockerError {
-    /// HTTP 404: no such container / image / network.
     #[error("not found")]
     NotFound,
-    /// The daemon could not be reached (socket missing, refused, timeout, SSH down).
     #[error("docker unreachable: {0}")]
     Unreachable(String),
-    /// Any other Engine answer.
     #[error("docker error {status}: {message}")]
     Api { status: u16, message: String },
 }
 
-/// `GET /containers/{id}/json`, reduced to what the slot layer reads.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContainerDetails {
-    /// Full 64-hex container ID.
     pub id: String,
     pub inspected: InspectedContainer,
 }
 
-/// `POST /containers/{id}/update` fields the slot layer changes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UpdateRequest {
-    /// `RestartPolicy.Name` (`no` / `unless-stopped`).
     pub restart_policy: Option<String>,
-    /// `Memory` / `MemorySwap` in bytes (Docker slot online memory raise).
     pub memory_bytes: Option<i64>,
     pub memory_swap_bytes: Option<i64>,
 }
 
-/// `POST /containers/{id}/exec` + start (attached).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExecRequest {
     pub cmd: Vec<String>,
-    /// Empty = image default (KVM runners: `kin-guest-exec` takes `-u`).
     pub user: String,
     pub env: Vec<String>,
     pub workdir: Option<String>,
@@ -68,7 +48,6 @@ pub struct ExecOutput {
     pub stderr: Vec<u8>,
 }
 
-/// One Docker network (`GET /networks`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkInfo {
     pub id: String,
@@ -76,13 +55,11 @@ pub struct NetworkInfo {
     pub driver: String,
 }
 
-/// Engine operations on one host.
 pub trait DockerApi: Send + Sync {
     fn inspect(
         &self,
         name_or_id: &str,
     ) -> impl Future<Output = Result<ContainerDetails, DockerError>> + Send;
-    /// `POST /containers/create` + returns the new ID (does not start).
     fn create(
         &self,
         spec: &ContainerSpec,
@@ -105,7 +82,6 @@ pub trait DockerApi: Send + Sync {
         id: &str,
         req: &UpdateRequest,
     ) -> impl Future<Output = Result<(), DockerError>> + Send;
-    /// Local image ID of a reference (`resolveLocalImageId`); `Ok(None)` = 404.
     fn image_id(
         &self,
         reference: &str,
@@ -113,10 +89,6 @@ pub trait DockerApi: Send + Sync {
     fn networks(&self) -> impl Future<Output = Result<Vec<NetworkInfo>, DockerError>> + Send;
 }
 
-// ---------------------------------------------------------------------------
-// In-memory fake (tests of this crate and of the driver packages)
-
-/// A container held by [`MemoryDocker`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct FakeContainer {
     pub id: String,
@@ -126,22 +98,15 @@ pub struct FakeContainer {
     pub spec: Option<ContainerSpec>,
 }
 
-/// Failure injection for [`MemoryDocker`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Faults {
-    /// Every call fails with `Unreachable`.
     pub daemon_down: bool,
-    /// `remove` fails with this status (the container stays).
     pub remove_fails: Option<u16>,
-    /// `remove` succeeds but the container is still there afterwards.
     pub remove_ignored: bool,
-    /// The daemon goes down right after the first successful `remove`.
     pub down_after_remove: bool,
-    /// `stop` fails with this status.
     pub stop_fails: Option<u16>,
 }
 
-/// An in-memory Docker daemon. Records every call as a short string.
 #[derive(Debug, Default)]
 pub struct MemoryDocker {
     state: Mutex<MemoryState>,

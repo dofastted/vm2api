@@ -1,9 +1,3 @@
-//! Number / quantity fidelity check for a translated prompt. Ported line by line from upstream
-//! PR #4058 `src/lib/translation/quantities.mjs` (`compareQuantities`): every counted number in
-//! the source turn must come back with the same value, sign, unit, bound and range, and the
-//! uncouted ("strict") tokens must stay identical and in the same number. Text is UTF-16 code
-//! units and every regex keeps its JavaScript semantics through [`vm2_jscompat`], as in Node.
-
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -13,7 +7,6 @@ use vm2_jscompat::string::{
     JsString, concat, eq_str, last_index_of, slice, to_lower, trim, trim_start, w,
 };
 
-/// `small` (`zero` … `nineteen`).
 const SMALL: [&str; 20] = [
     "zero",
     "one",
@@ -36,17 +29,12 @@ const SMALL: [&str; 20] = [
     "eighteen",
     "nineteen",
 ];
-/// `tens` (`twenty` … `ninety`).
 const TENS: [&str; 8] = [
     "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
 ];
-/// `han` (one code unit per digit).
 const HAN: &str = "零一二三四五六七八九";
-/// `['ms', 'second', 'minute', 'hour', 'percent'].includes(unit)` of `scan`.
 const COUNTED_UNITS: [&str; 5] = ["ms", "second", "minute", "hour", "percent"];
 
-/// `cardinal`: the Han and English cardinals `零`/`zero` … `九十九`/`ninety nine` (and `两`) →
-/// value.
 fn cardinal() -> &'static HashMap<JsString, u32> {
     static CARDINAL: OnceLock<HashMap<JsString, u32>> = OnceLock::new();
     CARDINAL.get_or_init(|| {
@@ -80,7 +68,6 @@ fn cardinal() -> &'static HashMap<JsString, u32> {
     })
 }
 
-/// `token.source`: the number token pattern, assembled from `tens` and `small` like the source.
 fn token_source() -> String {
     format!(
         "[0-9０-９]+(?:[.,][0-9０-９]+)*(?:[eE][+-]?[0-9]+)?|[零〇一二两三四五六七八九十百千万亿]+|\\b(?:{})(?:[ -](?:{}))?\\b|\\b(?:{})\\b",
@@ -90,15 +77,11 @@ fn token_source() -> String {
     )
 }
 
-/// `token` = `new RegExp(…, 'gi')`; assembled, so it is compiled on first use instead of being a
-/// `static Re`.
 fn token() -> &'static Regex {
     static TOKEN: OnceLock<Regex> = OnceLock::new();
     TOKEN.get_or_init(|| Regex::new(&token_source(), "gi").expect("token pattern compiles"))
 }
 
-/// `new RegExp('^(?:' + token.source + ')', 'i')` of `scan`. The source is constant, so the
-/// pattern is compiled once rather than per token.
 fn token_head() -> &'static Regex {
     static TOKEN_HEAD: OnceLock<Regex> = OnceLock::new();
     TOKEN_HEAD.get_or_init(|| {
@@ -108,7 +91,6 @@ fn token_head() -> &'static Regex {
 
 type Unit = (&'static str, Re);
 
-/// `units` (`[name, /^(?:…)/]`), in the order `units.find` tries them.
 static UNITS: [Unit; 10] = [
     ("percent", Re::new(r"^(?:[%％]|percent\b)", "")),
     ("row", Re::new(r"^(?:行|(?:row|line)s?\b)", "")),
@@ -167,7 +149,7 @@ static RETRY_RIGHT: Re = Re::new(r"^retr(?:y|ies)\b", "");
 static SIGN_MINUS: Re = Re::new("负|−|minus|negative", "");
 static SIGN_PLUS: Re = Re::new("正|plus|positive", "");
 
-/// `bound(left, right)`: the limit wording around a token → `'max' | 'min' | 'gt' | 'lt' | ''`.
+/// Check `MAX` before `GT` so "no more than" is not misclassified as `gt`.
 fn bound(left: &[u16], right: &[u16]) -> &'static str {
     if MAX_LEFT.test(left) || MAX_RIGHT.test(right) {
         return "max";
@@ -184,7 +166,6 @@ fn bound(left: &[u16], right: &[u16]) -> &'static str {
     ""
 }
 
-/// `s.replace(from, to)` with single-unit string patterns (the first occurrence only).
 fn replace_unit(s: &[u16], from: u16, to: u16) -> JsString {
     match s.iter().position(|&c| c == from) {
         Some(i) => concat(&[&s[..i], &[to], &s[i + 1..]]),
@@ -192,7 +173,6 @@ fn replace_unit(s: &[u16], from: u16, to: u16) -> JsString {
     }
 }
 
-/// One entry of the list `scan` returns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Record {
     value: JsString,
@@ -203,7 +183,6 @@ struct Record {
     strict: bool,
 }
 
-/// `scan(text)`: the quantity tokens of one (source or translated) turn, in order.
 fn scan(original: &[u16]) -> Vec<Record> {
     let mut records: Vec<Record> = Vec::new();
     let text = UPPER.replace_with(original, |m| to_lower(m.text(original)));
@@ -238,7 +217,6 @@ fn scan(original: &[u16]) -> Vec<Record> {
         let mut unit: JsString = unit_match.map_or(Vec::new(), |(name, _)| w(name));
         if eq_str(&unit, "size") {
             let (_, regex) = unit_match.expect("`size` only comes from a matched unit");
-            // `suffix.match(unitMatch[1])[0]`: the regex has just matched, so this cannot fail.
             unit = regex
                 .find(suffix)
                 .map(|m| m.text(suffix))
@@ -308,18 +286,13 @@ fn scan(original: &[u16]) -> Vec<Record> {
     records
 }
 
-/// `compareQuantities` result: `{ count }`, or `{ count, reason: 'translation_number_<field>',
-/// index }` for the first token that differs (or for a token the translation dropped / added).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QuantityComparison {
     pub count: usize,
-    /// `translation_number_value | range | sign | unit | bound | format | missing | added`.
     pub reason: Option<&'static str>,
-    /// Index of the first differing token (the JS object has no `index` on success; `0` here).
     pub index: usize,
 }
 
-/// `compareQuantities(before, after)`.
 pub fn compare_quantities(before: &[u16], after: &[u16]) -> QuantityComparison {
     let a = scan(before);
     let b = scan(after);
@@ -359,7 +332,6 @@ pub fn compare_quantities(before: &[u16], after: &[u16]) -> QuantityComparison {
     }
 }
 
-/// The digit runs of `text`, thousands separators removed.
 fn literals(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
@@ -388,7 +360,6 @@ fn literals(text: &str) -> Vec<String> {
     out
 }
 
-/// The numbers `text` spells in Han characters, as digits.
 fn spelled(text: &str) -> Vec<String> {
     let digit = |c: char| match c {
         '〇' => Some(0),
@@ -409,7 +380,6 @@ fn spelled(text: &str) -> Vec<String> {
             continue;
         }
         if run.chars().all(|c| digit(c).is_some()) {
-            // A year or a code read digit by digit, or separate numbers side by side.
             let digits: Vec<String> = run
                 .chars()
                 .filter_map(digit)
@@ -444,8 +414,6 @@ fn spelled(text: &str) -> Vec<String> {
     out
 }
 
-/// Whether every digit run of `after` comes from `before`: the literals of `before` in their
-/// order, and beyond them only numbers `before` spells in Han characters, each used once.
 pub fn digits_accounted_for(before: &[u16], after: &[u16]) -> bool {
     let (before, after) = (
         vm2_jscompat::string::lossy(before),
@@ -485,9 +453,6 @@ mod tests {
         }
     }
 
-    /// The cases of `claude-translation.test.mjs` "count validator compares the same candidate
-    /// under both policies, including strict tokens", as `[input, output, reason]`: `reason` is
-    /// the `translation_number_` suffix the `v2` validator reports, or none when it accepts.
     const CASES: &[(&str, &str, Option<&str>)] = &[
         (
             "请导出三行订单数据，不要改动源文件。",
@@ -568,7 +533,6 @@ mod tests {
                 index: 0,
             }
         );
-        // Two counted tokens (the range endpoints), both accepted.
         assert_eq!(
             compare("导出2到3行", "Export 2 to 3 rows"),
             QuantityComparison {
@@ -589,7 +553,6 @@ mod tests {
 
     #[test]
     fn mismatches_point_at_the_first_differing_token() {
-        // Dropped token: the translation has no token at all, so the index is `Math.min(1, 0)`.
         assert_eq!(
             compare("导出三行", "Export rows"),
             QuantityComparison {
@@ -598,7 +561,6 @@ mod tests {
                 index: 0,
             }
         );
-        // A token dropped after a shared one: the index is the common length.
         assert_eq!(
             compare("导出三行和两行", "Export three rows"),
             QuantityComparison {
@@ -607,7 +569,6 @@ mod tests {
                 index: 1,
             }
         );
-        // Added tokens: the shared prefix matches, so the index is the common length again.
         assert_eq!(
             compare("导出三行", "Export three rows twice and one line"),
             QuantityComparison {
@@ -616,7 +577,6 @@ mod tests {
                 index: 1,
             }
         );
-        // The second token differs, the first one does not.
         assert_eq!(
             compare("导出2到3行", "导出2到4行"),
             QuantityComparison {
@@ -629,7 +589,6 @@ mod tests {
 
     #[test]
     fn assembled_token_patterns_compile() {
-        // `token` and `token.source`: the pattern is built from `tens` / `small` like the source.
         assert_eq!(token().source(), w(&token_source()).as_slice());
         assert_eq!(
             token_source(),
@@ -638,7 +597,6 @@ mod tests {
         let text = w("Retry at most twenty-three times, 3.5 ｖ１０ 二十 K");
         let tokens: Vec<String> = token().iter(&text).map(|m| lossy(m.text(&text))).collect();
         assert_eq!(tokens, ["twenty-three", "3.5", "１０", "二十"]);
-        // `new RegExp('^(?:' + token.source + ')', 'i')`: anchored head of the second endpoint.
         assert!(token_head().test(&w("three rows")));
         assert!(token_head().test(&w("Twenty")));
         assert!(!token_head().test(&w(" rows")));
@@ -646,22 +604,16 @@ mod tests {
 
     #[test]
     fn scan_classifies_counted_retry_and_strict_tokens() {
-        // A counted number: value normalized, unit resolved, nothing strict.
         assert_eq!(scan(&w("导出3行")), [record("3", "row", "", false, false)]);
-        // `重试` + `次` → unit `retry`, and `最多` before it → bound `max`.
         assert_eq!(
             scan(&w("最多重试3次")),
             [record("3", "retry", "max", false, false)]
         );
-        // A percent is never counted: strict token keeping its literal text.
         assert_eq!(
             scan(&w("保留3%")),
             [record("3", "percent", "", false, true)]
         );
-        // A zero-padded identifier is strict and keeps its literal text; the Han text around it
-        // produces no token.
         assert_eq!(scan(&w("编号001")), [record("001", "", "", false, true)]);
-        // A range: the first endpoint shares the second endpoint's unit, both flagged `range`.
         assert_eq!(
             scan(&w("导出2到3行")),
             [
@@ -669,7 +621,6 @@ mod tests {
                 record("3", "row", "", true, false),
             ]
         );
-        // Nothing numeric at all.
         assert!(scan(&w("请导出订单数据")).is_empty());
     }
 
@@ -685,7 +636,6 @@ mod tests {
         assert_eq!(bound(&w("less than "), &w("")), lt);
         assert_eq!(bound(&w("retry "), &w("times")), "");
         assert_eq!(bound(&w("retry "), &w("3 times")), "");
-        // `max` is checked before `gt`: a phrase that contains "more than" still reads as `max`.
         assert_eq!(bound(&w("no more than "), &w("")), "max");
     }
 }

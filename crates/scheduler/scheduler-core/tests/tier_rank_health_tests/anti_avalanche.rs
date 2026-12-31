@@ -1,18 +1,9 @@
-//! Bounded anti-avalanche break on the last dispatchable node in a pool.
-
 use super::fixtures::{member, node_cfg, release_ok, req};
 use compact_str::CompactString;
 use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
 use scheduler_proto::*;
 use std::sync::Arc;
 
-// ---------------------------------------------------------------------------
-// Bounded anti-avalanche break on the last dispatchable node in a pool.
-// The pool-wide guard downgrades a hard cooldown to a soft sink so the pool never deadlocks;
-// after ANTI_AVALANCHE_SOFT_SINK_BREAK_THRESHOLD consecutive downgrades the next
-// non-deterministic 429/529 takes one short real cooldown (<= 15s) instead of absorbing
-// rate limits forever.
-// ---------------------------------------------------------------------------
 fn boot_pool_with_clock(
     opts: EngineOptions,
     pool: PoolConfig,
@@ -48,7 +39,6 @@ fn last_node_pool() -> PoolConfig {
     }
 }
 
-/// Acquire one lease on pool `p1` / model `m` and release it as a failure. Returns the node key.
 async fn fail_once(
     eng: &SchedulerEngine,
     rid: &str,
@@ -135,7 +125,6 @@ pub(super) async fn anti_avalanche_break_respects_node_scope_and_caps_retry_afte
         clock.clone(),
     );
 
-    // Explicit `*` scope: the break uses the first 429 node ladder step (8s).
     for i in 0..3 {
         fail_once(
             &eng,
@@ -157,7 +146,6 @@ pub(super) async fn anti_avalanche_break_respects_node_scope_and_caps_retry_afte
         "node-scoped break = first 429 ladder step"
     );
 
-    // The break restarts the counter: three more soft sinks, then a break again.
     clock.advance_ms(20_000);
     let now = clock.current_ms();
     for i in 0..3 {
@@ -176,7 +164,6 @@ pub(super) async fn anti_avalanche_break_respects_node_scope_and_caps_retry_afte
             "post-break 429 #{i} must stay sink-only (no new cooldown)"
         );
     }
-    // Non-deterministic Retry-After (20s < 30s) is capped at the 15s break.
     fail_once(
         &eng,
         "m3",
@@ -258,7 +245,6 @@ pub(super) async fn anti_avalanche_deterministic_429_still_cools_down_immediatel
         clock.clone(),
     );
 
-    // Retry-After >= 30s is deterministic: the guard never downgrades it.
     fail_once(&eng, "d0", 429, ErrorClass::RateLimit429, Some(60), None).await;
     assert_eq!(
         eng.model_cooldown_until_ms("claude_vm:n1", "m"),
@@ -356,8 +342,6 @@ pub(super) async fn anti_avalanche_downgrades_a_wanted_cooldown_for_the_first_th
         clock.clone(),
     );
 
-    // Retry-After 5s wants a cooldown; on the last dispatchable node the guard downgrades the
-    // first three to sink-only, and the fourth takes the bounded break (min(5s, 15s) = 5s).
     for i in 0..3u32 {
         fail_once(
             &eng,
@@ -397,8 +381,6 @@ pub(super) async fn bounded_break_cooldown_is_recovery_waitable_not_pool_exhaust
         clock.clone(),
     );
 
-    // Three soft sinks, then the bounded break with an explicit node scope (529 first ladder
-    // step = 15s) so the last node sits in a ~15s node cooldown.
     for i in 0..3 {
         fail_once(
             &eng,
@@ -418,10 +400,6 @@ pub(super) async fn bounded_break_cooldown_is_recovery_waitable_not_pool_exhaust
         "bounded break must cool the node for 15s"
     );
 
-    // Admission as engine Pass 2 runs it: `suppress_short_probe_window_ms` is the pool
-    // `recovery_wait_ms` (default 30s). The cooled node must neither dispatch nor be probed,
-    // and must expose a recovery deadline inside the window so Pass 2 waits instead of
-    // returning `pool_exhausted`.
     let snap = eng.config_snapshot();
     let nodes: DashMap<NodeKey, Arc<NodeRuntimeState>> = DashMap::new();
     let r = req("wait_probe", "p1", "m", "sess_wait");

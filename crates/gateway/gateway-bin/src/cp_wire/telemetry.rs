@@ -1,20 +1,3 @@
-//! TELEM: the live inputs of `buildTelemetryBatch` (scheduler-runtime.mjs:3630) over the
-//! assembled process, and the scheduler's worker health cache (pool-scheduler.mjs
-//! `healthCache` / `workerUnreachable`, refreshed by `pool-maintenance`).
-//!
-//! Where each live input comes from:
-//! - **238 node gate** (`claudeNodeGate`): raw vm.json (the slot files), the PG scheduling snapshot
-//!   (`accounts FULL JOIN account_runtime`, vm2-store `list_all_snapshots`), the worker health
-//!   cache below, the watchdog's `KernelFaults` (S9, one table shared with the zombie guard),
-//!   worker.json (`read_worker_files`), the cluster's `slotDataPath` for node slots, and the
-//!   pool settings from routing.json;
-//! - **host memory pressure**: S9b's `HostMemoryPressure` (`levelForVm === 'critical'`);
-//! - **CRAG license** (`crag_license_ok`): Node's `cragSubscription.isSlotAdmitted` does not exist
-//!   (crag-subscription.mjs:2520-2600 exports no such method), so Node always sends `true`; so do we;
-//! - **external in-flight**: handover `ForeignLoad` (`foreign.snapshot().vms`) while a reader runs.
-//!
-//! Nothing here writes a record, a binding, a container or a PG row: health probes are reads.
-
 use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{NodeTelemetryUpdate, TelemetryBatchRequest, TelemetrySource};
@@ -28,14 +11,10 @@ use vm2_schedcfg::telemetry::{BatchLive, LiveCtx, ProxyView, SlotGate, SlotLive}
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::lifecycle::BoxFut;
 
-/// `WORKER_HEALTH_TIMEOUT_MS` (pool-scheduler.mjs:48) for local / ssh probes.
 pub const WORKER_HEALTH_TIMEOUT_MS: u64 = 3_000;
-/// `GATE_DIAL_TIMEOUT_MS + 1500` (direct-link.mjs:36) for direct probes.
 pub const DIRECT_HEALTH_TIMEOUT_MS: u64 = 4_500;
-/// `WORKER_HEALTH_STALL_SLACK_MS` / `WORKER_HEALTH_MISS_GRACE` (pool-scheduler.mjs:51-53).
 pub const WORKER_HEALTH_STALL_SLACK_MS: u64 = 1_000;
 pub const WORKER_HEALTH_MISS_GRACE: u32 = 1;
-/// In-process field of a probe answer: how long its worker capability decisions stay live.
 const WORKER_CAPABILITY_TTL_KEY: &str = "worker_capability_ttl_ms";
 
 #[derive(Clone, Debug)]
@@ -45,9 +24,6 @@ struct HealthEntry {
     data_path: DataPath,
 }
 
-/// `poolScheduler.healthCache` + `workerUnreachable` + `healthMisses` (pool-scheduler.mjs
-/// :438-443). The scheduler's view of each slot's kernel: written by `pool-maintenance`, read by
-/// the 238 gate and the `kernel_busy` / `runtime_max_concurrency` telemetry.
 #[derive(Default)]
 pub struct WorkerHealthCache {
     health: Mutex<HashMap<String, HealthEntry>>,
@@ -55,7 +31,6 @@ pub struct WorkerHealthCache {
     misses: Mutex<HashMap<String, u32>>,
 }
 
-/// `directWorkerAnswered(value)`.
 fn direct_worker_answered(v: &Value) -> bool {
     v.get("ok") == Some(&Value::Bool(true))
         || v.get("engine").and_then(Value::as_str) == Some("rust")
@@ -69,7 +44,6 @@ fn probe_missed(value: &Value) -> bool {
 }
 
 impl WorkerHealthCache {
-    /// `healthCache.get(id)`.
     pub fn get(&self, id: &str) -> Option<CachedHealth> {
         self.health.lock().get(id).map(|e| CachedHealth {
             at_ms: e.at_ms,
@@ -77,8 +51,6 @@ impl WorkerHealthCache {
         })
     }
 
-    /// Snapshot of all cached kernel health documents (`None` when empty) for
-    /// `TopologyInput.kernel_health`.
     pub fn snapshot_map_nonempty(&self) -> Option<Map<String, Value>> {
         let g = self.health.lock();
         if g.is_empty() {
@@ -91,19 +63,14 @@ impl WorkerHealthCache {
         Some(out)
     }
 
-    /// `workerUnreachable.get(id)?.at`.
     pub fn unreachable_at(&self, id: &str) -> Option<f64> {
         self.unreachable.lock().get(id).map(|(at, _)| *at)
     }
 
-    /// `healthCache.delete(id)` (`clearRustHealthCache` / kernel switch / maintenance hold).
     pub fn forget(&self, id: &str) {
         self.health.lock().remove(id);
     }
 
-    /// Record one probe's answer (`refreshWorkerHealth` after the probe, :846-920).
-    /// `started_ms` / `timeout_ms` feed `_holdHealthThroughMiss`. Returns the reading the
-    /// scheduler keeps.
     #[allow(clippy::too_many_arguments)]
     pub fn record(
         &self,
@@ -147,7 +114,6 @@ impl WorkerHealthCache {
         value
     }
 
-    /// `_holdHealthThroughMiss` (pool-scheduler.mjs:938).
     #[allow(clippy::too_many_arguments)]
     fn hold_through_miss(
         &self,
@@ -187,7 +153,6 @@ impl WorkerHealthCache {
     }
 }
 
-/// `vmNodeDataPath(vm)` over the cluster manager (placement.mjs:83).
 pub fn data_path_of(cluster: &vm2_cluster::manager::ClusterManager, vm: &Value) -> DataPath {
     let node = vm
         .get("node_id")
@@ -204,8 +169,6 @@ pub fn data_path_of(cluster: &vm2_cluster::manager::ClusterManager, vm: &Value) 
     }
 }
 
-/// A node slot's kernel is reached through its relay sockets (remote-slot.mjs:1590 writes them
-/// into `runtime.kernel_socket` / `worker_socket`); a local slot is probed as recorded.
 pub fn node_probe_target(cluster: &vm2_cluster::manager::ClusterManager, vm: &Value) -> Value {
     let node = vm
         .get("node_id")
@@ -235,24 +198,17 @@ pub fn node_probe_target(cluster: &vm2_cluster::manager::ClusterManager, vm: &Va
     t
 }
 
-/// The kernel probe `pool-maintenance` runs (`workerHealth: rustKernelHealth`).
 pub type HealthProbe = Arc<dyn Fn(Value, u64) -> BoxFut<'static, Value> + Send + Sync>;
 
-/// `pool-maintenance` (pool-scheduler.mjs:1360 `maintain()`): probe every running, schedulable,
-/// non-Codex, not-offline slot's kernel every `max(1 s, worker_health_ttl_ms)` and keep the
-/// answers in [`WorkerHealthCache`]. Reads only.
 pub struct PoolHealth {
     pub cache: Arc<WorkerHealthCache>,
     pub probe: HealthProbe,
     pub data_path: Arc<dyn Fn(&Value) -> DataPath + Send + Sync>,
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
     pub now: Arc<dyn Fn() -> f64 + Send + Sync>,
-    /// After each answer: the scheduler's `enqueueTelemetry` (pool-scheduler.mjs:857/:914).
     pub on_answer: Arc<dyn Fn(Value) + Send + Sync>,
 }
 
-/// Build the production [`PoolHealth`] over [`LiveSources`], pushing immediate kernel health
-/// updates directly into the shared embedded [`SchedulerEngine`].
 pub fn build_pool_health(
     project_root: PathBuf,
     live: &LiveSources,
@@ -308,8 +264,7 @@ fn apply_probe_answer(engine: &SchedulerEngine, mut update: Value) {
             return;
         }
     };
-    // Only these gates require the running worker's answer, including withdrawals. Keep
-    // all other probe capabilities additive under the same node lock (#4560).
+    // Withdrawals apply only to `CRAG_WORKER_CAPS`; keep all other probe capabilities additive under the node lock.
     if let Some(mut live) = health.runtime_capabilities.take() {
         for key in vm2_schedcfg::claude::CRAG_WORKER_CAPS {
             health
@@ -320,9 +275,7 @@ fn apply_probe_answer(engine: &SchedulerEngine, mut update: Value) {
             health.runtime_capabilities_add = Some(live);
         }
     }
-    // vm2api#4806: verbatim caller paths need an answered, fresh, `ok == true` report listing the
-    // bit (`health_probe_update` / `refresh` drop it otherwise). Anything else, including an
-    // answer without `capabilities`, writes an explicit false.
+    // Verbatim caller paths require a fresh `ok == true` report listing the bit; otherwise write explicit false.
     let verbatim = vm2_schedcfg::claude::CAP_CALLER_PATHS_VERBATIM_V1;
     let supported = health.worker_capability_overrides.get(verbatim) == Some(&true);
     health
@@ -335,8 +288,7 @@ fn apply_probe_answer(engine: &SchedulerEngine, mut update: Value) {
             nodes: vec![node],
         });
     };
-    // Only the measured capacity belongs to the data plane. Install a zero before
-    // clearing busy, and install health failures before releasing a capacity gate:
+    // Install zero capacity before clearing busy, and health failures before releasing a capacity gate:
     // either update can synchronously hand a queued request to this node.
     let Some(slots) = health.kernel_ready_slots.take() else {
         send(TelemetrySource::ControlPlane, health);
@@ -357,7 +309,6 @@ fn apply_probe_answer(engine: &SchedulerEngine, mut update: Value) {
     }
 }
 
-/// The capabilities a kernel `/internal/health` answer advertises (`capabilities: [...]`).
 fn health_runtime_capabilities(kept: &Value) -> Option<Map<String, Value>> {
     let caps: Map<String, Value> = kept
         .get("capabilities")?
@@ -385,7 +336,6 @@ impl PoolHealth {
     }
 }
 
-/// Build the telemetry update for one kernel health answer (`refresh` → `on_answer`).
 fn health_probe_update(key: &str, dp: DataPath, kept: &Value) -> Value {
     let unanswered = (dp == DataPath::Direct && !direct_worker_answered(kept))
         || (dp == DataPath::Ssh
@@ -405,8 +355,7 @@ fn health_probe_update(key: &str, dp: DataPath, kept: &Value) -> Value {
         "runtime_max_concurrency": vm2_schedcfg::gate::extract_kernel_max_concurrency(Some(kept)),
     });
     if let Some(mut caps) = health_runtime_capabilities(kept) {
-        // vm2api#4806: only an `ok == true` answer may advertise verbatim caller paths. A busy
-        // `!ok` answer stays schedulable through `kernel_busy` but is not a healthy report.
+        // Only `ok == true` may advertise verbatim caller paths; busy `!ok` stays schedulable via `kernel_busy`.
         if kept.get("ok") != Some(&Value::Bool(true)) {
             caps.remove(vm2_schedcfg::claude::CAP_CALLER_PATHS_VERBATIM_V1);
         }
@@ -415,8 +364,6 @@ fn health_probe_update(key: &str, dp: DataPath, kept: &Value) -> Value {
     update
 }
 
-/// The slot count of the running kernel, and the one its next reload gives it. A
-/// kernel that reports no count is taken to run with the latter.
 fn kernel_slots(vm: &Value, routing: &Value, health: &Value) -> Option<Value> {
     use vm2_slot::engine::{CragOpts, resolve_kernel_dataplane};
     if !vm2_kernelops::health::process_up(health) {
@@ -468,8 +415,7 @@ impl vm2_slotjobs::misc::PoolHealthPort for PoolHealth {
                 return;
             }
             let now = (self.now)();
-            // A timeout can replay the last good answer via hold_through_miss.
-            // It provides no new sample, even when the retained answer says zero.
+            // A missed probe may replay the last good answer via `hold_through_miss`; treat it as no new sample.
             let missed = probe_missed(&value);
             let kept = self
                 .cache
@@ -484,7 +430,7 @@ impl vm2_slotjobs::misc::PoolHealthPort for PoolHealth {
                 if let Some(fields) = update.as_object_mut() {
                     fields.remove("kernel_ready_slots");
                 }
-                // A replayed answer is not the worker's report (vm2api#4806).
+                // Replayed answers must not advertise verbatim caller paths.
                 if let Some(Value::Object(caps)) = update.get_mut("runtime_capabilities") {
                     caps.remove(vm2_schedcfg::claude::CAP_CALLER_PATHS_VERBATIM_V1);
                 }
@@ -506,21 +452,14 @@ impl vm2_slotjobs::misc::PoolHealthPort for PoolHealth {
     }
 }
 
-/// One tick's live state, gathered once (async reads done), then used synchronously by the
-/// pure builder.
 pub struct LiveBatch {
     pub ctx: LiveCtx,
-    /// vm.json by id (`schedSnap.byVmId`).
     pub raw: HashMap<String, Value>,
-    /// `schedSnap.byAccountId` in PG order (`None` = the snapshot read failed: no gate entry,
-    /// the gate still runs with `account = state = null` like Node's empty snapshot).
     pub by_account: Vec<(String, SnapEntry)>,
     pub per_slot: HashMap<String, SlotLiveParts>,
-    /// `foreign.snapshot().vms` while a handover reader runs.
     pub external: Map<String, Value>,
 }
 
-/// Per-slot live parts not derived from the snapshot.
 #[derive(Clone, Debug, Default)]
 pub struct SlotLiveParts {
     pub gate_live: GateLive,
@@ -529,7 +468,6 @@ pub struct SlotLiveParts {
 }
 
 impl LiveBatch {
-    /// `buildTelemetryBatch` over the gathered state.
     pub fn build(
         &self,
         input: &vm2_schedcfg::TopologyInput,
@@ -569,7 +507,6 @@ impl LiveBatch {
                 kernel_health: parts.gate_live.health.as_ref().map(|h| h.value.clone()),
                 gate,
                 host_memory_critical: parts.host_memory_critical,
-                // crag-subscription.mjs has no `isSlotAdmitted` (Node sends `true`).
                 crag_admitted: None,
                 external_in_flight: ext,
                 daily_sessions_used: None,
@@ -595,7 +532,6 @@ impl LiveBatch {
     }
 }
 
-/// The live sources of the assembled gateway control-plane process.
 pub struct LiveSources {
     pub store: vm2_store::Store,
     pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
@@ -603,13 +539,11 @@ pub struct LiveSources {
     pub faults: Arc<vm2_slotjobs::common::KernelFaults>,
     pub host_memory: std::sync::OnceLock<Arc<vm2_slotjobs::host_memory::HostMemoryPressure>>,
     pub cluster: Arc<vm2_cluster::manager::ClusterManager>,
-    /// Handover `ForeignLoad` while a handover reader runs (`setExternalLoadProvider`).
     pub foreign: Arc<dyn Fn() -> Option<Value> + Send + Sync>,
     pub run_root: String,
 }
 
 impl LiveSources {
-    /// Whether `HostMemoryPressure::level_for_vm` reports `Critical` for this VM record.
     pub fn host_memory_critical_for_value(&self, vm: &Value) -> bool {
         let Some(hm) = self.host_memory.get() else {
             return false;
@@ -622,11 +556,9 @@ impl LiveSources {
         }
     }
 
-    /// Gather one tick's live state for `input`.
     pub async fn gather(&self, input: &vm2_schedcfg::TopologyInput) -> LiveBatch {
         let project_root = input.project_root.clone();
         let pool = (!project_root.is_empty()).then(|| PoolCfg::from_routing(&input.routing));
-        // `schedSnap`: PG `accounts FULL JOIN account_runtime` (`listAllSnapshotsAsync`).
         let by_account: Vec<(String, SnapEntry)> =
             match self.store.account_runtime().list_all_snapshots().await {
                 Ok(m) => m
@@ -719,7 +651,6 @@ mod health_probe_update_tests {
         let routing = json!({"slot_capacity":{"enabled":true}});
         let slots = |vm: Value, health: Value| kernel_slots(&vm, &routing, &health);
         let up = |capacity: Value| json!({"ok":true,"cli_pid":7,"pids":[7],"capacity":capacity});
-        // Pro: limit 2, one extra.
         let wrap = json!({"id":"a","claude":{"subscription_type":"pro"},
             "machine":{"memory":"1g","pids_limit":256}});
         assert_eq!(
@@ -741,24 +672,20 @@ mod health_probe_update_tests {
             health_probe_update("claude_vm:vm1", DataPath::Direct, &health)["runtime_max_concurrency"]
                 .clone()
         };
-        // kin-kernel runs one request per slot and reports no limit of its own.
         assert_eq!(
             limit(json!({"ok":true,"ready_slots":2,"memory":{"native_host":{"slots":3}}})),
             json!(3)
         );
-        // CRAG lowers its own limit under memory pressure.
         assert_eq!(
             limit(
                 json!({"ok":true,"ready_slots":2,"runnable_capacity":3,"effective_max_builders":1})
             ),
             json!(1)
         );
-        // CRAG before 6.0.3 has no such limit, only how many requests it can run now.
         assert_eq!(
             limit(json!({"ok":true,"ready_slots":2,"capacity":4,"runnable_capacity":3})),
             json!(3)
         );
-        // The CLI is restarting: its slots are not known.
         assert_eq!(
             limit(json!({"ok":true,"ready_slots":0,"memory":{"ready_slots":0}})),
             Value::Null
@@ -767,7 +694,6 @@ mod health_probe_update_tests {
 
     #[test]
     fn pure_capacity_exhaustion_is_not_kernel_busy_but_is_reported_as_ready_slots() {
-        // Full kernel: healthy, not recovering, cli process alive, zero free slots.
         let kept = json!({
             "ok": true, "healthy": true, "ready": true, "ready_slots": 0, "cli_pid": 1234
         });
@@ -815,7 +741,6 @@ mod health_probe_update_tests {
         engine
     }
 
-    /// The production gate (`request_prep::vm_supports_caller_paths_verbatim`) over `claude_vm:vm1`.
     fn verbatim_now(engine: &SchedulerEngine, vm: &gateway_store::VmRuntimeRecord) -> bool {
         let snap = engine.config_snapshot();
         let st = snap.get_node_rt("claude_vm:vm1").unwrap().inner.lock();
@@ -904,10 +829,6 @@ mod health_probe_update_tests {
         check(false);
     }
 
-    /// vm2api#4806: `caller_paths_verbatim_v1` switches the gateway from cross-OS cwd mapping to
-    /// verbatim forwarding, which an old worker would mis-handle. It therefore counts only when the
-    /// running worker itself reports it: never from the installed manifest (install ahead of the
-    /// worker, #4718), and a later report without it withdraws it.
     #[test]
     fn crag_caller_paths_verbatim_requires_live_worker_report() {
         let engine = crag_engine();
@@ -923,20 +844,16 @@ mod health_probe_update_tests {
                 health_probe_update("claude_vm:vm1", DataPath::Direct, &health),
             );
         };
-        // Installed but never reported by the worker: old/unknown.
         assert!(!verbatim_now(&engine, &vm));
         assert!(!vm.supports_caller_paths_verbatim_with_runtime(&Default::default()));
         probe(json!(["request_cache_ttl"]));
         assert!(!verbatim_now(&engine, &vm));
         probe(json!([gateway_store::CAP_CALLER_PATHS_VERBATIM_V1]));
         assert!(verbatim_now(&engine, &vm));
-        // Rolled back to an old worker: withdrawn by its next report.
         probe(json!(["request_cache_ttl"]));
         assert!(!verbatim_now(&engine, &vm));
     }
 
-    /// vm2api#4806 re-review: a cold scheduler fed only topology (install record, persisted
-    /// capability lists, explicit boolean table) has no worker report, so the gate stays off.
     #[test]
     fn crag_caller_paths_verbatim_never_comes_from_topology_on_cold_start() {
         let cap = gateway_store::CAP_CALLER_PATHS_VERBATIM_V1;
@@ -953,7 +870,6 @@ mod health_probe_update_tests {
             (json!({"runtime": {"capabilities": [cap]}}), None),
             (json!({"workerStatus": {"capabilities": [cap]}}), None),
             (json!({"runtime_capabilities": {cap: true}}), None),
-            // A cached health document replayed by a later topology refresh is not a new report.
             (json!({}), Some(json!({"ok": true, "capabilities": [cap]}))),
         ] {
             let mut raw = json!({"id": "s1", "status": "running", "dataplane": "crag"});
@@ -987,8 +903,6 @@ mod health_probe_update_tests {
         }
     }
 
-    /// An answer arrives a little after the tick that asked for it, so at the next tick it is not
-    /// yet one whole interval old.
     #[tokio::test]
     async fn every_maintenance_tick_probes_the_kernel() {
         use vm2_slotjobs::misc::PoolHealthPort;
@@ -1024,9 +938,6 @@ mod health_probe_update_tests {
         assert_eq!(*probes.lock(), ticks);
     }
 
-    /// vm2api#4806 re-review: the gate is the running worker's fresh answer only. A missed probe
-    /// (even when the last good answer is replayed), an unhealthy answer, an answer without the
-    /// bit, and a report older than the health window all leave it off.
     #[tokio::test]
     async fn crag_caller_paths_verbatim_needs_a_fresh_healthy_worker_answer() {
         use vm2_slotjobs::misc::PoolHealthPort;
@@ -1084,8 +995,6 @@ mod health_probe_update_tests {
         assert!(!fresh_at(now()), "unhealthy answer");
         step(json!({"ok": true, "capabilities": ["request_cache_ttl"]})).await;
         assert!(!fresh_at(now()), "answer without the bit");
-        // Answered but busy (`!ok`, still schedulable through `kernel_busy`): never the bit, both
-        // withdrawing an earlier true and not turning a false on (r3 review).
         for busy in [
             json!({"ok": false, "status": 503, "engine": "rust", "recovering": true,
                    "capabilities": [cap]}),
@@ -1101,9 +1010,6 @@ mod health_probe_update_tests {
         }
     }
 
-    /// vm2api#4806: the explicit `caller_paths_verbatim_v1 = false` a probe now writes must not
-    /// change the other worker gates. An unanswered probe keeps the node unschedulable, and the
-    /// next CRAG 6.0.42-style answer (always with `capabilities`) yields the same gates as before.
     #[test]
     fn crag_verbatim_withdrawal_leaves_other_worker_gates_as_before() {
         let engine = crag_engine();
@@ -1140,8 +1046,6 @@ mod health_probe_update_tests {
         assert!(!verbatim_now(&engine, &vm));
     }
 
-    /// vm2api#4806 re-review: a successful answer without a `capabilities` field is still the
-    /// worker's report, and it does not advertise the bit: withdraw an earlier `true`.
     #[test]
     fn crag_caller_paths_verbatim_withdrawn_when_report_omits_capabilities() {
         let engine = crag_engine();
@@ -1161,10 +1065,6 @@ mod health_probe_update_tests {
         assert!(!verbatim_now(&engine, &vm));
     }
 
-    /// dofastted/vm2api#4560: CRAG 6.0.33 / 6.0.34 ship a `manifest.json` without `caller_cwd*`,
-    /// while their `/internal/health` already advertises `caller_cwd_env_passthrough_v1`. The
-    /// probe answer must reach the scheduler's live capabilities right away, merged with (never
-    /// replacing) the topology-owned ones.
     #[test]
     fn health_probe_capabilities_reach_live_runtime_capabilities_without_dropping_topology_caps() {
         let engine = crag_engine();
@@ -1203,7 +1103,6 @@ mod health_probe_update_tests {
         assert!(vm.supports_request_cache_ttl_none_with_runtime(&caps));
         assert_eq!(caps.get("os_custom_erofs"), Some(&true));
         assert_eq!(caps.get("prompt_spec_v1"), Some(&true));
-        // An explicit record override (`false`) is not flipped back by the probe.
         assert_eq!(caps.get("request_model"), Some(&false));
         assert_eq!(
             u["runtime_capabilities"],
@@ -1213,7 +1112,6 @@ mod health_probe_update_tests {
             })
         );
 
-        // A later answer without `capabilities` (or advertising nothing new) keeps the set.
         apply_probe_answer(
             &engine,
             health_probe_update(
@@ -1224,7 +1122,6 @@ mod health_probe_update_tests {
         );
         assert_eq!(live_caps(&engine), caps);
 
-        // Non-CRAG slots never accept `caller_cwd`, whatever the kernel advertises.
         let wrap = gateway_store::VmRuntimeRecord {
             dataplane: "wrap".into(),
             ..vm
@@ -1232,8 +1129,6 @@ mod health_probe_update_tests {
         assert!(!wrap.accepts_caller_cwd_with_runtime(&caps));
     }
 
-    /// P2-1 regression: concurrent health probes and topology pushes must never clobber newly
-    /// pushed topology `false` entries or newly added topology capabilities with stale snapshots.
     #[test]
     fn health_probe_atomic_delta_never_clobbers_concurrent_topology_updates() {
         let engine = Arc::new(crag_engine());
@@ -1285,8 +1180,6 @@ mod health_probe_update_tests {
         probe_thread.join().unwrap();
         topo_thread.join().unwrap();
 
-        // Final probe after topology settles must add probe caps while preserving topology caps
-        // and explicit `false` overrides.
         let kept = json!({
             "ok": true, "healthy": true, "ready": true, "ready_slots": 2,
             "capabilities": ["caller_cwd_env_passthrough_v1", "request_model"]
@@ -1302,12 +1195,6 @@ mod health_probe_update_tests {
         assert_eq!(caps.get("caller_cwd_env_passthrough_v1"), Some(&true));
     }
 
-    /// P2-3 E2E regression: exercise the real `health_probe_update` -> `apply_probe_answer`
-    /// pipeline end-to-end into `FailoverRunner::execute_unified` on a CRAG slot whose record
-    /// lacks `caller_cwd*`, asserting both `stream: false` and `stream: true` preserve `caller_cwd`,
-    /// restore legacy `workRoot` memory + chunked `input_json_delta` tool calls, emit canonical
-    /// SSE event types, and preserve native Anthropic fields (`caller`, `container`,
-    /// `context_management`, `stop_details`).
     #[tokio::test]
     async fn health_probe_update_enables_caller_cwd_end_to_end_through_failover_runner() {
         use bytes::Bytes;
@@ -1542,7 +1429,6 @@ mod health_probe_update_tests {
             ..Default::default()
         });
 
-        // Apply the REAL `health_probe_update` -> `apply_probe_answer` pipeline.
         let kept = json!({
             "ok": true, "healthy": true, "ready": true, "ready_slots": 4,
             "capabilities": ["caller_cwd", "caller_cwd_env_passthrough_v1"]
@@ -1550,7 +1436,6 @@ mod health_probe_update_tests {
         let probe_upd = health_probe_update("claude_vm:vm-pe2e", DataPath::Direct, &kept);
         apply_probe_answer(&engine, probe_upd);
 
-        // Slot record intentionally omits `caller_cwd*` (stale 6.0.33/6.0.34 manifest).
         let vm = gateway_store::VmRuntimeRecord {
             vm_id: CompactString::const_new("vm-pe2e"),
             node_key: CompactString::const_new("claude_vm:vm-pe2e"),
@@ -1567,7 +1452,6 @@ mod health_probe_update_tests {
             kernel_capabilities: vec![
                 CompactString::const_new("headless_claude_bridge_v1"),
                 CompactString::const_new("prompt_spec_v1"),
-                // #4718: installation is ahead of the running worker.
                 CompactString::const_new(gateway_store::CAP_REQUEST_CACHE_TTL_NONE),
                 CompactString::const_new(gateway_store::CAP_CALLER_CWD_MEMORY_ALIGN_V1),
             ],
@@ -1697,7 +1581,6 @@ mod health_probe_update_tests {
                 UnifiedExecutionOutcome::FallbackToNode => panic!("unexpected fallback"),
             }
         }
-        // Identical 400 bodies, only the provider response carries CRAG's upstream evidence.
         for (id, from_provider) in [("local-400", false), ("provider-400", true)] {
             let mut headers = HeaderMap::new();
             headers.insert("x-claude-code-session-id", "sess-4718".parse().unwrap());
@@ -1722,7 +1605,6 @@ mod health_probe_update_tests {
                 panic!("expected HTTP 400")
             };
             assert_eq!(resp.status, StatusCode::BAD_REQUEST);
-            // The gate blocked nothing, so neither answer may claim `refusal_guard`.
             let text = String::from_utf8_lossy(&resp.body);
             assert!(!text.contains("refusal_guard"), "{id}: {text}");
             assert!(text.contains("cache_ttl must be 5m or 1h"), "{id}: {text}");
@@ -1750,10 +1632,6 @@ mod health_probe_update_tests {
 
     #[test]
     fn unhealthy_is_left_to_schedulable_not_busy() {
-        // `health::busy` returns false for `healthy: false` (its early exit), so the
-        // worker is NOT reported busy; with `ok: true` it stays schedulable here and
-        // the unhealthy signal travels through other paths (probe/watchdog), matching
-        // the pre-PR behavior we did not change.
         let kept = json!({
             "ok": true, "healthy": false, "ready": true, "ready_slots": 0, "cli_pid": 1234
         });
@@ -2122,7 +2000,6 @@ mod health_probe_update_tests {
                 .to_owned()
         };
 
-        // 1. Default ON
         assert_eq!(
             rt.view().await["data"]["compatibility"]["home_path_unify"],
             json!(true)
@@ -2134,7 +2011,6 @@ mod health_probe_update_tests {
             json!("Echo Inspect /Users/alice/app/main.rs")
         );
 
-        // 2. Toggle OFF via PUT /api/panel/routing -> hot-reloads without restarting FailoverRunner
         let off_receipt = rt
             .put(json!({ "compatibility": { "home_path_unify": false } }))
             .await
@@ -2162,7 +2038,6 @@ mod health_probe_update_tests {
             json!("Echo Inspect /Users/alice/app/main.rs")
         );
 
-        // 3. Toggle ON via PUT /api/panel/routing -> resumes unification without restart
         let on_receipt = rt
             .put(json!({ "compatibility": { "home_path_unify": true } }))
             .await

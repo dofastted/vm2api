@@ -1,24 +1,14 @@
-//! Single-pass, non-recursive code-fence and `<pasted_content id="...">` span protector.
-//!
-//! Shared SSOT engine backing both `NormalizedFlatRequest::after_parse` (Invariant 4 & 5)
-//! and `FlatTextVisitor` so code blocks and pasted user blobs are never corrupted or
-//! recursively expanded.
-
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 const PLACEHOLDER_PREFIX: &str = "__GWIR_PROT_";
 const PLACEHOLDER_SUFFIX: &str = "__";
 
-/// Controls which Markdown code constructs are shielded during text transformation.
-/// Note: `<pasted_content id="...">...</pasted_content>` is **always** shielded regardless of mode.
+/// `<pasted_content id="...">` is always shielded regardless of mode.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum FenceProtectionMode {
-    /// Shield only `<pasted_content id="...">` blocks.
     None,
-    /// Shield triple-or-longer fenced code blocks (```` ```...``` ````) + `<pasted_content>`.
     FencedOnly,
-    /// Shield both fenced code blocks and single-line inline backticks (`` `...` ``) + `<pasted_content>`.
     #[default]
     FencedAndInline,
 }
@@ -34,8 +24,7 @@ impl ProtectedText {
         !self.placeholders.is_empty()
     }
 
-    /// Single-pass linear restoration. Never rescans restored span contents, preventing
-    /// recursive expansion bombs even when code blocks contain placeholder-like literals.
+    /// Single-pass restore: never rescans restored spans to prevent recursive expansion.
     pub fn restore(&self, transformed: &str) -> String {
         if self.placeholders.is_empty() {
             return transformed.to_owned();
@@ -58,7 +47,6 @@ impl ProtectedText {
                     }
                 }
             }
-            // Literal collision or untouched pre-existing text: emit prefix and advance safely.
             out.push_str(PLACEHOLDER_PREFIX);
             cursor = num_start;
         }
@@ -67,9 +55,6 @@ impl ProtectedText {
     }
 }
 
-/// Applies `transform` to `text` while shielding `<pasted_content id="...">` and code fences
-/// according to `mode`. Returns `Cow::Borrowed(text)` with zero allocation on the restore path
-/// if `transform` produces no changes.
 pub fn transform_with_protection<F>(
     text: &str,
     mode: FenceProtectionMode,
@@ -116,7 +101,6 @@ where
     }
 }
 
-/// Single-pass scanner extracting protected byte ranges without regex backtracking.
 pub fn shield_protected_spans(text: &str, mode: FenceProtectionMode) -> ProtectedText {
     let spans = find_protected_byte_ranges(text, mode);
     if spans.is_empty() {
@@ -179,7 +163,6 @@ fn find_protected_byte_ranges(text: &str, mode: FenceProtectionMode) -> Vec<(usi
     let mut i = 0usize;
 
     while i < len {
-        // 1. Always protect paired `<pasted_content id="<hex>">...</pasted_content...>`.
         if bytes[i] == b'<' && text[i..].starts_with("<pasted_content") {
             if let Some(end) = match_pasted_content_span(text, i) {
                 ranges.push((i, end));
@@ -188,7 +171,6 @@ fn find_protected_byte_ranges(text: &str, mode: FenceProtectionMode) -> Vec<(usi
             }
         }
 
-        // 2. Protect fenced or inline backtick code spans according to `mode`.
         if mode != FenceProtectionMode::None && bytes[i] == b'`' {
             let mut tick_count = 0usize;
             while i + tick_count < len && bytes[i + tick_count] == b'`' {
@@ -197,8 +179,7 @@ fn find_protected_byte_ranges(text: &str, mode: FenceProtectionMode) -> Vec<(usi
             if tick_count >= 3 {
                 let line_end = find_line_content_end(bytes, i + tick_count);
                 if bytes[i + tick_count..line_end].contains(&b'`') {
-                    // CommonMark backtick fence info strings cannot contain backticks;
-                    // pair same-line multi-backtick code spans (e.g. ```` ```code``` ````).
+                    // CommonMark fence info strings cannot contain backticks; treat as inline code span.
                     if let Some(end) = find_closing_inline_ticks(bytes, i + tick_count, tick_count)
                     {
                         ranges.push((i, end));
@@ -222,7 +203,6 @@ fn find_protected_byte_ranges(text: &str, mode: FenceProtectionMode) -> Vec<(usi
                 i += tick_count;
                 continue;
             } else if mode == FenceProtectionMode::FencedAndInline {
-                // Inline code span: must close with an exact `tick_count` run on the SAME line.
                 if let Some(end) = find_closing_inline_ticks(bytes, i + tick_count, tick_count) {
                     ranges.push((i, end));
                     i = end;

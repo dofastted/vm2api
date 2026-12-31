@@ -2,11 +2,8 @@ use super::GatewayCache;
 use std::time::Duration;
 
 const PREFIX: &str = "claude-translation:sent:";
-/// Restarted by every read from Redis; a conversation idle for longer has no prompt cache to lose.
 const TTL: Duration = Duration::from_secs(14 * 24 * 3600);
 
-/// The text `claude-translation` sent in place of a prompt, in cache Redis. The key is a digest.
-/// A lost record only costs prompt cache, so a Redis that cannot answer reads as "no record".
 impl GatewayCache {
     pub async fn sent_translations(&self, keys: &[String]) -> Vec<Option<String>> {
         let none = vec![None; keys.len()];

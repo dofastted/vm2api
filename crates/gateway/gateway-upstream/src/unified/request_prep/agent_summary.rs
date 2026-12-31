@@ -1,5 +1,3 @@
-//! Scheduler-only recognition of Claude Code's one-shot progress labels.
-//! Keep the transcript form in sync with legacy/node/src/lib/protocol/agent-summary.mjs.
 use super::{HeaderMap, Value};
 use gateway_proto::body_prep::{is_standalone_total_tokens_reminder, is_wrapped_system_reminder};
 
@@ -29,8 +27,7 @@ fn budget_reminder(block: &Value) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-// Claude Code may coalesce tool results and reminders with the label. A second
-// instruction would exempt real work from the subagent's session queue.
+// Reject if a second instruction is present so real work cannot bypass the subagent's session queue.
 fn user_instruction(blocks: &[Value]) -> Option<&str> {
     let mut instruction = None;
     for block in blocks {
@@ -81,7 +78,6 @@ fn is_summary(text: &str) -> bool {
             .is_some_and(|s| !s.is_empty() && !s.contains(['\r', '\n']))
 }
 
-/// The current instruction is the whole action-summary template and nothing else.
 pub(super) fn is_action_summary(body: &Value) -> bool {
     body.get("messages")
         .and_then(Value::as_array)
@@ -100,7 +96,6 @@ pub(super) fn is_progress_label(headers: &HeaderMap, body: &Value, verified: boo
     let Some(messages) = body.get("messages").and_then(Value::as_array) else {
         return false;
     };
-    // Admission looks at the first content block. Don't exempt additional work.
     if let [message] = messages.as_slice()
         && message
             .get("content")

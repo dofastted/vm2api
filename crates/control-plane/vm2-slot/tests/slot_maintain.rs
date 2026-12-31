@@ -1,5 +1,3 @@
-//! Maintenance and power cycles: record updates and the order of runner and disk operations.
-
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -29,7 +27,6 @@ use vm2_slot::vm_file::{Patch, VmStore};
 const GIB: u64 = 1 << 30;
 const ID: &str = "vm-a-01";
 
-/// What the fake host did, in order.
 type Log = Arc<Mutex<Vec<String>>>;
 
 struct Host {
@@ -39,17 +36,11 @@ struct Host {
     start_ok: bool,
     needs_binding: bool,
     resize_ok: bool,
-    /// The runner expands `slot-state.ext4` while booting (as `kin-kvm-entry` does).
     boot_expands: bool,
-    /// An operator write landing while the slot is stopped for maintenance.
     during_stop: Mutex<Option<Arc<VmStore>>>,
-    /// In-flight requests never finish.
     drain_stuck: bool,
-    /// The daemon stops answering inspects once the runner is down.
     inspect_fails_when_stopped: bool,
-    /// The runner was created without its KVM machine identity: maintenance rebuilds it.
     outdated: bool,
-    /// What the check of the image the next boot would use answers.
     runner_check: Result<Option<String>, String>,
 }
 
@@ -373,8 +364,6 @@ impl Default for Setup {
     }
 }
 
-/// A legacy KVM slot with a 4G overlay (floor 10G), or a custom-erofs one with a 1G state
-/// disk and `disk_gb` 2.
 fn fixture(tag: &str, setup: Setup) -> Fixture {
     let root = std::env::temp_dir().join(format!("vm2-maintain-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -637,7 +626,6 @@ async fn unconfirmed_expansion_is_reported_and_a_rerun_boots_the_slot_again() {
         "{error}"
     );
 
-    // The runner died: the record still says running, so the rerun boots it again.
     *f.host.running.lock().unwrap() = false;
     f.host.log.lock().unwrap().clear();
     f.maintain(true).await;
@@ -719,7 +707,6 @@ async fn manual_restart_can_bind_a_missing_subscription_during_start() {
     assert_eq!(f.log(), ["stop", "start disk_gb=4 recreate=false"]);
 }
 
-/// A stop gives the seat back once the slot is recorded stopped. A restart keeps it.
 #[tokio::test]
 async fn stop_releases_the_seat_and_restart_does_not() {
     let f = fixture("stop-release", Setup::default());
@@ -734,8 +721,6 @@ async fn stop_releases_the_seat_and_restart_does_not() {
     assert_eq!(f.log(), ["stop", "release seat status=stopped"]);
 }
 
-/// The host subscription as the kernel switch sees it: it releases the seat of a slot that is
-/// confirmed stopped only.
 struct Switch(Arc<Host>);
 
 impl KernelSwitchRuntime for Switch {
@@ -781,8 +766,6 @@ impl KernelSwitchRuntime for Switch {
     }
 }
 
-/// Leaving CRAG frees the seat of a running slot too: it is stopped, released, then started on
-/// `cli-node`.
 #[tokio::test]
 async fn running_crag_slot_switched_to_cli_node_releases_its_seat() {
     let f = fixture("switch-release", Setup::default());
@@ -951,7 +934,7 @@ async fn a_record_that_cannot_be_written_stops_everything_and_reports_it() {
     let f = fixture("readonly", Setup::default());
     let vms = f.root.join("vms");
     fs::set_permissions(&vms, fs::Permissions::from_mode(0o555)).unwrap();
-    // Permissions do not stop root: nothing to test then.
+    // Skip when running as root (chmod 0555 does not block writes).
     if fs::write(vms.join(".probe"), "x").is_ok() {
         fs::set_permissions(&vms, fs::Permissions::from_mode(0o755)).unwrap();
         return;

@@ -103,7 +103,6 @@ async fn handle_agent_sessions_http_inner(
             }
         };
 
-    // Routing opt-out check (`routing.agent_sessions.enabled === false`).
     if routing
         .raw
         .get("agent_sessions")
@@ -193,7 +192,6 @@ async fn handle_agent_sessions_http_inner(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    // `req_id` is resolved once at `handle_agent_sessions_http` entry (RFC 4122 UUID v4 fallback).
 
     let public_session_id = body_json
         .get("session_id")
@@ -232,7 +230,6 @@ async fn handle_agent_sessions_http_inner(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
-    // Filter eligible CRAG v2 slots (respecting api_key.allowed_vms when set).
     let overlay = dp
         .fleet_store
         .scope_overlay()
@@ -757,12 +754,8 @@ async fn handle_agent_sessions_http_inner(
                     .and_then(|e| e.get("code"))
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned);
-                // Only responses carrying an explicit `x-crag-execution-phase: pre_execution`
-                // kernel header AND a strict pre-execution error envelope on retryable statuses may
-                // fail over across slots (or map 429/529 to 503 `pool_capacity_exhausted`);
-                // generic non-2xx errors without that marker, responses carrying terminal usage,
-                // execution artifacts, non-JSON bodies, `license_*` denials, or 500/502/504 must
-                // never be replayed.
+                // Only replay across slots on explicit pre_execution rejection with no terminal usage or artifacts;
+                // never replay generic non-2xx, license denials, or 500/502/504.
                 let retryable_err = non_stream.pre_execution_rejection
                     && non_stream.terminal_usage.is_none()
                     && matches!(fail_status, 401 | 402 | 403 | 429 | 503 | 529);
@@ -1230,8 +1223,7 @@ async fn handle_agent_sessions_http_inner(
                             || http_status < 500;
                         if let Some(guard) = active_lease.take() {
                             if is_non_slot_blocked {
-                                // Local validation (e.g. 413 body_too_large) and license/client 4xx
-                                // must never penalize or cool down slot health.
+                                // Local validation and license/client 4xx must never penalize slot health.
                                 let _ = guard.release_aborted(Some(code.to_string()));
                             } else {
                                 let blocked_error_class = if http_status == 504 {

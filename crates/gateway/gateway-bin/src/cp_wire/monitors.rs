@@ -1,18 +1,3 @@
-//! Account warm-up monitor, VM test schedule runner, health probe monitor (`vm2-monitors`),
-//! and panel test-chat / count-tokens in-process loopback over `kin-gateway`'s own Axum router.
-//!
-//! Ported from `vm2d/src/wire/monitors.rs` onto `kin-gateway`'s shared runtime:
-//! - [`InProcessChat`]: sends `POST /v1/messages` and `POST /v1/messages/count_tokens` directly
-//!   into `kin-gateway`'s internal dataplane Axum router (`oneshot`) — no loopback socket and no
-//!   second gateway process;
-//! - [`Shared`]: reuses `AccountQuotaBook` (`cp_wire::p6r`), `PolicyStore` (`vm2-catalog` /
-//!   `vm2_sched_helpers::dataplane::model_policy::ModelPolicy`), `SchedulerEngine`, `SlotPlane`,
-//!   and `vm2_store::Store` (zero `vm2-dataplane` dependency);
-//! - [`WarmupWorldImpl`], [`ScheduleRows`], [`ScheduleWorldImpl`], [`HealthWorldImpl`],
-//!   [`PanelMonitors`], and [`LateMonitors`] back `warmup-monitor`, `vm-test-schedule`,
-//!   `health-probe`, `health-probe:google`, `POST /api/panel/vms/:id/test-chat`,
-//!   `POST /api/panel/vms/:id/count-tokens`, and `/api/panel/health-probe`.
-
 use crate::cp_routes::codex_cred_runtime::GptPolicyCache;
 use crate::cp_wire::p6r::AccountQuotaBook;
 use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
@@ -31,14 +16,10 @@ use vm2_sched_helpers::dataplane::model_policy::ModelPolicy;
 use vm2_slot::jscompat_local::json::JsValue;
 use vm2_slotjobs::world::BoxFut;
 
-/// `runVmTestChat` / `count_tokens` request → `kin-gateway`'s own internal dataplane Axum router
-/// (in-process `oneshot`, no socket and no second gateway).
 pub struct InProcessChat {
     pub router: Router,
 }
 
-/// The Rust dataplane honors master-key + `x-kin-vm` / `x-kin-pin-vm` pinning
-/// (`is_panel_diagnostics_request`) and `x-kin-health-real: 1`.
 pub const DATAPLANE_PIN_READY: bool = true;
 
 impl ChatTransport for InProcessChat {
@@ -90,8 +71,7 @@ impl ChatTransport for InProcessChat {
                 std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
             ));
             let router = self.router.clone();
-            // Spawn onto a fresh Tokio task so the inner dataplane Router::oneshot call does not
-            // nest its stack frame on top of the outer control-plane HTTP handler stack.
+            // Spawn onto a fresh task to avoid nesting the dataplane router stack onto the control-plane handler.
             enum BodyOutcome {
                 Data(Vec<u8>),
                 IdleTimeout,
@@ -199,8 +179,6 @@ impl ChatTransport for InProcessChat {
     }
 }
 
-/// What the three monitors (`WarmupMonitor`, `VmTestScheduleRunner`, `HealthProbeMonitor`) and
-/// the panel's test-chat / count-tokens handlers share.
 #[derive(Clone)]
 pub struct Shared {
     pub plane: Arc<SlotPlane>,
@@ -236,7 +214,6 @@ impl Shared {
             .map(|o| vm2_slot::json_bridge::to_serde(&JsValue::Object(o)))
     }
 
-    /// The account row of a slot in the shared `AccountQuotaBook` (`accountQuota` L1).
     fn account_of(&self, vm: &Value) -> Option<Value> {
         let key = vm2_schedcfg::claude::resolve_account_session_key(vm);
         if vm2_sched_helpers::claude::scoped_identity(&key).is_some() {
@@ -256,8 +233,6 @@ impl Shared {
             .map(Value::Object)
     }
 
-    /// Panel `POST /api/panel/vms/:id/test-chat`: executes `runVmTestChat` over the in-process
-    /// gateway dataplane router with `node_cooldown` rewrite and 401 revoked-token probe recording.
     pub async fn panel_test_chat(&self, vm_id: &str, args: &Value) -> Value {
         if args["fingerprint"].is_object() {
             return self.fingerprint_sample(vm_id, args).await;
@@ -287,8 +262,6 @@ impl Shared {
         out
     }
 
-    /// Audio and follow-up probes reuse the in-process `run_vm_test_chat`
-    /// `/v1/responses` slot test interface with an isolated throwaway `x-session-id`.
     pub async fn probe_codex_degradation(
         &self,
         vm_id: &str,
@@ -352,8 +325,6 @@ impl Shared {
         .await
     }
 
-    /// One Dubias sample (`dubias-v1`), for the panel and the scheduled plugin. The binding ties
-    /// the samples of a round to one credential of the slot.
     pub async fn fingerprint_sample(&self, id: &str, args: &Value) -> Value {
         let failure = |code: &str| json!({"ok": false, "vm_id": id, "error": {"code": code}});
         let field = |k: &str| args.get(k).and_then(Value::as_str);
@@ -413,7 +384,6 @@ impl Shared {
         vm2_monitors::dubias_fingerprint::sample_reply(id, out, round, &binding)
     }
 
-    /// Opaque digest of the slot's account identity and credential generation.
     fn fingerprint_binding(&self, id: &str) -> Option<String> {
         use sha2::Digest as _;
         let (identity, version) = super::plugins::probe_binding(&self.record(id)?)?;
@@ -421,10 +391,6 @@ impl Shared {
         Some(digest.iter().map(|b| format!("{b:02x}")).collect())
     }
 
-    /// Post-request panel steps of `runVmTestChat`:
-    /// 1. Refused pin while the slot sits in a scheduler cooldown (`opts.nodePenalty`) is reported
-    ///    as `node_cooldown`;
-    /// 2. 401 naming a revoked token records `last_probe` (`source: 'test-chat'`) in `AccountQuotaBook`.
     async fn panel_test_chat_after(&self, vm_id: &str, out: &mut Value) {
         let cred = out
             .get("credential_mode")
@@ -498,8 +464,6 @@ impl Shared {
         }
     }
 
-    /// `poolScheduler.nodePenalties().get(vmId)`: active rows of `scheduler_node_penalties`
-    /// overlaid with the live `SchedulerEngine` snapshot.
     async fn node_penalty(&self, vm_id: &str) -> Option<NodePenalty> {
         let now = (self.now)();
         let rows = self
@@ -535,8 +499,6 @@ impl Shared {
         active_node_penalties(&rows, Some(&live), now as f64).remove(vm_id)
     }
 
-    /// `runVmCountTokensLoopback({ vmId, body, timeoutMs })`: sends `POST /v1/messages/count_tokens`
-    /// with the master key and `x-kin-pin-vm` / `x-kin-vm` through the in-process dataplane router.
     pub async fn count_tokens_loopback(&self, vm_id: &str, body: &Value, timeout_ms: f64) -> Value {
         let key = trim_js(&self.api_key);
         let id = trim_js(vm_id);
@@ -674,7 +636,6 @@ impl Shared {
     }
 }
 
-/// One `scheduler_node_penalties` row as `activeNodePenalties` reads it.
 pub struct PenaltyRow {
     pub node_type: String,
     pub node_id: String,
@@ -684,7 +645,6 @@ pub struct PenaltyRow {
     pub ladder_step: f64,
 }
 
-/// The live snapshot fields `activeNodePenalties`' overlay reads.
 pub struct LivePenaltyNode {
     pub node_type: String,
     pub node_id: String,
@@ -694,7 +654,6 @@ pub struct LivePenaltyNode {
     pub consecutive_failures: f64,
 }
 
-/// `{ until, reason, ladder_step, node_type }`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodePenalty {
     pub until: f64,
@@ -705,8 +664,6 @@ pub struct NodePenalty {
 
 const PERMANENT_PENALTY_THRESHOLD_MS: f64 = 8e15;
 
-/// `activeNodePenalties(nowMs)` (default node types, PG branch): persisted cooldowns overlaid
-/// with the live `SchedulerEngine` snapshot, keyed by VM id.
 pub fn active_node_penalties(
     rows: &[PenaltyRow],
     live: Option<&[LivePenaltyNode]>,
@@ -836,8 +793,6 @@ struct TestArgs<'a> {
     skip_model_policy_check: bool,
     max_text_chars: Option<usize>,
 }
-
-// ---- warm-up ---------------------------------------------------------------------------------
 
 pub struct WarmupWorldImpl(pub Shared);
 
@@ -1018,9 +973,6 @@ async fn count(
     Ok(row.get::<_, i64>(0) as f64)
 }
 
-// ---- test schedule -----------------------------------------------------------------------------
-
-/// The `vm_test_schedule*` settings rows in memory, written through to PG in order.
 pub struct ScheduleRows {
     rows: Mutex<BTreeMap<String, Value>>,
     tx: tokio::sync::mpsc::UnboundedSender<(String, Option<Value>)>,
@@ -1171,11 +1123,8 @@ impl vm2_monitors::test_schedule::ScheduleWorld for ScheduleWorldImpl {
     }
 }
 
-// ---- health probe ------------------------------------------------------------------------------
-
 pub struct HealthWorldImpl {
     pub shared: Shared,
-    /// Live Claude model policy snapshot (`PolicyStore::claude`).
     pub policy: Arc<vm2_catalog::Live<ModelPolicy>>,
 }
 
@@ -1250,7 +1199,6 @@ impl vm2_monitors::health_probe::HealthWorld for HealthWorldImpl {
     }
 }
 
-/// Inputs of [`build`].
 pub struct MonitorInputs {
     pub plane: Arc<SlotPlane>,
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
@@ -1266,12 +1214,10 @@ pub struct MonitorInputs {
     pub http_client: reqwest::Client,
 }
 
-/// The three monitors (`warmup`, `schedule`, `health`) and the shared loopback runner.
 pub struct Monitors {
     pub warmup: Arc<vm2_monitors::warmup::WarmupMonitor>,
     pub schedule: Arc<vm2_monitors::test_schedule::VmTestScheduleRunner>,
     pub health: Arc<vm2_monitors::health_probe::HealthProbeMonitor>,
-    /// Shared `runVmTestChat` / `count_tokens_loopback` runner backing panel slot routes.
     pub shared: Shared,
 }
 
@@ -1324,7 +1270,6 @@ pub async fn build(i: MonitorInputs) -> Monitors {
     }
 }
 
-/// Panel test-schedule and health-probe routes backed by [`Monitors`] + live catalogs.
 pub struct PanelMonitors {
     pub monitors: Arc<Monitors>,
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
@@ -1461,7 +1406,6 @@ impl vm2_panel::handlers::slots::ops::MonitorRuntime for PanelMonitors {
     }
 }
 
-/// Late-bound monitors holder attached to `SlotsService.monitor_runtime` and `ProcessRoutingHooks`.
 #[derive(Default)]
 pub struct LateMonitors {
     inner: std::sync::OnceLock<Arc<PanelMonitors>>,

@@ -1,6 +1,3 @@
-//! Persona usage hiding and streaming response masking
-//! (`src/lib/identity/crs-persona-usage.mjs`).
-
 use crate::body_prep::{is_wrapped_system_reminder, strip_billing_lines_from_text};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
@@ -8,7 +5,6 @@ use std::collections::{BTreeSet, HashSet};
 const BILLING_LINE_PREFIX: &str = "x-anthropic-billing-header:";
 const MAX_STREAM_MASK_HOLD: usize = 65_536;
 
-/// Token hiding configuration for client-facing usage adjustments.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PersonaHideConfig {
     pub official: u64,
@@ -21,7 +17,6 @@ pub struct PersonaHideConfig {
     pub wipe_cache: bool,
     pub input_hide: u64,
     pub min_input_tokens: u64,
-    /// `"5m"` or `"1h"` (default `"1h"`).
     pub cache_ttl: String,
 }
 
@@ -172,7 +167,6 @@ fn deduct_cache_tokens(
     rem
 }
 
-/// Apply persona usage hiding in-place to a usage JSON object.
 pub fn hide_persona_usage_in_place(usage: &mut Value, cfg: &PersonaHideConfig) -> bool {
     if !cfg.is_active() {
         return false;
@@ -227,8 +221,7 @@ pub fn hide_persona_usage_in_place(usage: &mut Value, cfg: &PersonaHideConfig) -
             } else {
                 cfg.cache_ttl.as_str()
             };
-            // Cached injected blocks were accounted in cache buckets; never overflow
-            // estimation overshoot remainder into caller's uncached `input_tokens`.
+            // Never overflow cached-block estimation overshoot into caller's uncached `input_tokens`.
             let _ = deduct_cache_tokens(obj, amount, ttl);
         } else {
             total_input_hide += cfg.cache_hide;
@@ -288,7 +281,6 @@ pub fn hide_persona_usage_in_place(usage: &mut Value, cfg: &PersonaHideConfig) -
     true
 }
 
-/// Apply persona usage hiding in-place to an SSE event (`message_start` or `message_delta`).
 pub fn hide_persona_usage_in_event(event: &mut Value, cfg: &PersonaHideConfig) -> bool {
     if !cfg.is_active() {
         return false;
@@ -310,7 +302,6 @@ pub fn hide_persona_usage_in_event(event: &mut Value, cfg: &PersonaHideConfig) -
     changed
 }
 
-/// Streaming response mask configuration (longest-first targets + optional billing-line stripping).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PersonaResponseMaskConfig {
     pub targets: Vec<String>,
@@ -595,9 +586,6 @@ fn build_caller_relocated_known_set(before: &Value) -> HashSet<String> {
     known
 }
 
-/// Extract truly gateway-injected `<system-reminder>` blocks from `after.messages[firstUser]`,
-/// explicitly excluding both pre-existing reminders and caller-migrated `<system-reminder>` blocks
-/// relocated from `before.system` or `before.messages[].role == "system" | "developer"` (`#3057`).
 pub fn extract_injected_parked_reminders(before: Option<&Value>, after: &Value) -> Vec<String> {
     let after_reminders = extract_parked_reminders_from_messages(after.get("messages"));
     if after_reminders.is_empty() {
@@ -651,8 +639,7 @@ impl PersonaResponseMaskConfig {
         zero_replacement: impl Into<String>,
         include_billing_regex: bool,
     ) -> Option<Self> {
-        // Normalize caller texts (including unwrapped `<system-reminder>` inner text and
-        // billing-stripped variants) so caller-migrated `<system-reminder>` blocks are NEVER masked.
+        // Normalize unwrapped `<system-reminder>` and billing-stripped variants so migrated caller reminders are never masked.
         let mut caller_normalized: HashSet<String> = HashSet::with_capacity(caller_texts.len() * 2);
         for c in caller_texts {
             let ct = c.trim();
@@ -695,8 +682,6 @@ impl PersonaResponseMaskConfig {
             if is_caller_text(raw) {
                 continue;
             }
-            // Literal-only masks receive verified operator text, including short CJK rules.
-            // The CC billing/identity heuristic retains its minimum matching length.
             if !include_billing_regex || raw.chars().count() >= 12 {
                 target_set.insert(raw.to_owned());
             }
@@ -804,7 +789,6 @@ fn match_target_at(
     None
 }
 
-/// Incremental UTF-8-safe text stream masker matching `createPersonaResponseTextStreamMasker`.
 #[derive(Clone, Debug)]
 pub struct PersonaTextStreamMasker {
     cfg: PersonaResponseMaskConfig,
@@ -836,10 +820,7 @@ impl PersonaTextStreamMasker {
         self.buffer.len()
     }
 
-    /// Translate ordered byte positions of intervening metadata without terminating a
-    /// possible match. The first returned-count markers now point into the visible output,
-    /// the rest remain relative to the unconsumed prefix. A marker inside a removed span
-    /// follows its replacement. Positions are obtained with `pending_bytes`.
+    /// Translates ordered byte markers across replacements without breaking pending matches.
     pub fn process_marked<T>(
         &mut self,
         chunk: &str,
@@ -851,8 +832,6 @@ impl PersonaTextStreamMasker {
         let buf = std::mem::take(&mut self.buffer);
         let mut pos = 0usize;
         let mut ready = 0;
-        // Between replacements the mapping is linear, including any whitespace retained
-        // after the previous match. Inside a replacement the output position is fixed.
         let mut map_span = |start: usize, end: usize, before: usize, after: usize| {
             while let Some((at, _)) = markers.get_mut(ready) {
                 if *at > end {
@@ -948,8 +927,7 @@ impl PersonaTextStreamMasker {
         }
 
         let mut remaining = buf[pos..].to_owned();
-        // The configured length is in characters, so a legitimate multibyte target
-        // can span more than the default byte limit. Targets are longest first.
+        // Targets are longest-first; hold enough bytes for multibyte targets exceeding MAX_STREAM_MASK_HOLD.
         let hold = MAX_STREAM_MASK_HOLD.max(self.cfg.targets.first().map_or(0, String::len));
         if !final_flush && remaining.len() > hold {
             let mut cut = remaining.len() - hold;
@@ -984,7 +962,6 @@ pub fn mask_persona_response_text(text: &str, cfg: &PersonaResponseMaskConfig) -
     (masked, changed)
 }
 
-/// Mask gateway-injected prompt fragments in a buffered Anthropic `/v1/messages` JSON body.
 pub fn mask_persona_response_message_in_place(
     body: &mut Value,
     cfg: &PersonaResponseMaskConfig,
@@ -1095,7 +1072,6 @@ mod tests {
         assert_eq!(standard["prompt_tokens"], 380);
         assert_eq!(standard["total_tokens"], 480);
 
-        // Extra 50 reasoning/thought tokens included in `total_tokens` must not be wiped.
         let mut with_thoughts = json!({
             "input_tokens": 500,
             "output_tokens": 100,
@@ -1143,7 +1119,6 @@ mod tests {
 
     #[test]
     fn hide_persona_usage_never_overflows_cache_hide_into_input_tokens_and_respects_floor() {
-        // Guard 1: cache_hide overshoot must NOT spill into uncached input_tokens (even with floor=0)
         let cfg_no_overflow = PersonaHideConfig {
             official: 1745,
             uncached: 10,
@@ -1163,7 +1138,6 @@ mod tests {
         assert_eq!(cached["cache_read_input_tokens"], 0);
         assert_eq!(cached["input_tokens"], 90);
 
-        // Guard 2: min_input_tokens floor prevents wiping caller input_tokens to 0
         let cfg_floor = PersonaHideConfig {
             official: 46,
             uncached: 46,

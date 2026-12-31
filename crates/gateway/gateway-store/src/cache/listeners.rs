@@ -23,11 +23,6 @@ async fn sleep_or_shutdown(
     }
 }
 
-/// Spawn a dedicated auto-reconnecting PostgreSQL `LISTEN vm2api_cache_invalidate` background task.
-///
-/// Uses its own `tokio-postgres` connection with TCP keepalives, periodic `SELECT 1` heartbeat,
-/// and exponential backoff (`250ms..=30s`). On reconnect after any drop, purges all local L1
-/// prefixes so no invalidation missed during a partition can leave stale entries behind.
 pub fn spawn_pg_notify_listener(
     database_url: String,
     cache: Arc<GatewayCache>,
@@ -153,7 +148,6 @@ pub fn spawn_pg_notify_listener(
                                 }
                             }
                             None => {
-                                // Underlying connection task exited.
                                 break;
                             }
                         }
@@ -186,14 +180,10 @@ pub fn spawn_pg_notify_listener(
 }
 
 fn extract_push_message_payload(data: &[redis::Value]) -> Option<String> {
-    // RESP3 PubSub PushKind::Message carries [channel, payload] (or [pattern, channel, payload]).
     let val = data.last()?;
     String::from_redis_value(val).ok()
 }
 
-/// Spawn a dedicated auto-reconnecting Redis Pub/Sub subscriber on `{key_prefix}invalidation`
-/// (RESP3 push channel, zero polling). Reconnects with exponential backoff (`250ms..=30s`) and
-/// purges all L1 prefixes after reconnection.
 pub fn spawn_redis_invalidation_subscriber(
     redis_url: String,
     cache: Arc<GatewayCache>,
@@ -364,8 +354,7 @@ async fn supervise_redis_role(
             break;
         };
 
-        // A metrics read or command may already have transitioned open -> half-open.
-        // Keep probing until a successful operation actually confirms recovery.
+        // Keep probing until a real success confirms recovery (metrics/commands only enter half-open).
         if slot.is_raw_connected() && !slot.recovery_pending() {
             backoff_ms = 500;
             if sleep_or_shutdown(Duration::from_secs(2), &mut shutdown).await {
@@ -435,12 +424,6 @@ async fn supervise_redis_role(
     }
 }
 
-/// Spawn a background Redis reconnect & circuit-breaker recovery supervisor covering both
-/// the primary cache Redis and (when configured separately) the stateful `redis-state` instance.
-///
-/// - If initial startup failed to connect to Redis, periodically reconnects with backoff (`500ms..=30s`).
-/// - If the fail-open circuit breaker tripped, waits for its cooldown, probes `PING` (or rebuilds
-///   `ConnectionManager`), closes the circuit on recovery, and invalidates local L1 caches (for cache Redis).
 pub fn spawn_redis_reconnect_supervisor(
     cache: Arc<GatewayCache>,
     shutdown: tokio::sync::watch::Receiver<bool>,
@@ -476,18 +459,14 @@ fn approx_push_bytes(info: &redis::PushInfo) -> usize {
     64 + info.data.iter().map(val_bytes).sum::<usize>()
 }
 
-/// Lifecycle and hint events emitted by the shared per-process Redis Pub/Sub subscriber for
-/// `{key_prefix}usage_logs:committed`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RedisUsageLogsEvent {
-    /// Subscription is active on `{key_prefix}usage_logs:committed`. Fired *after* `SUBSCRIBE`
-    /// succeeds so any concurrent hints are already buffered before ZSET backfill begins.
+    /// Fired after `SUBSCRIBE` succeeds so concurrent hints buffer before ZSET backfill.
     Connected { reconnected: bool },
     /// Pub/Sub connection dropped or failed to establish.
     Disconnected,
-    /// Bounded push queue or single-frame byte budget overflowed; continuity cannot be proven.
+    /// Push queue or frame budget overflowed; continuity cannot be proven.
     Overflow,
-    /// Batch of committed / live-recent request IDs published by some gateway instance.
     Hint {
         source: String,
         generation: Option<String>,
@@ -520,8 +499,6 @@ struct UsageLogsHintPayload {
     gap: bool,
 }
 
-/// Spawn a dedicated auto-reconnecting Redis Pub/Sub subscriber on
-/// `{key_prefix}usage_logs:committed` (RESP3 push channel, shared per process).
 pub fn spawn_redis_usage_logs_subscriber(
     redis_url: String,
     cache: Arc<GatewayCache>,

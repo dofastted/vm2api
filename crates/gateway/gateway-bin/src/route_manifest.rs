@@ -694,6 +694,18 @@ mod tests {
     }
 
     #[test]
+    fn siwc_slot_enablement_is_owned_by_the_gateway_control_plane() {
+        let ownership = RouteOwnership::embedded_default();
+        let path = "/api/panel/vms/vm-siwc/siwc/enabled";
+        assert!(ownership.should_serve_control_plane_http_in_rust("POST", path));
+        assert!(!ownership.should_serve_control_plane_http_in_rust("GET", path));
+        assert!(matches!(
+            ownership.manifest().classify("POST", path),
+            RouteClass::Registered(_)
+        ));
+    }
+
+    #[test]
     fn ownership_settings_accept_only_rust() {
         let m = RouteManifest::embedded();
         for env in [

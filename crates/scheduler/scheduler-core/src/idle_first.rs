@@ -1,11 +1,4 @@
-//! O(1) per-node foreign-session occupancy check for intra-tier `cache_first` idle preference.
-//!
-//! Eliminates the previous O(|session_sticks|) full-table scan (which scanned 6k-12k+ bindings
-//! on every unbound request) by checking each candidate's `AtomicNodeFast::last_recent_session_ms`
-//! and bounded top-4 `NodeMutable::recent_sessions` ring in O(1).
-//!
-//! Strictly intra-tier: `Occupancy` NEVER promotes a lower priority tier ahead of a higher tier
-//! (tier partitioning in `tier_rank.rs` always dominates).
+//! Strictly intra-tier: occupancy never promotes a lower priority tier ahead of a higher tier.
 
 use crate::admission::AdmittedCandidate;
 use crate::node_state::NodeRuntimeState;
@@ -15,7 +8,6 @@ use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-/// Lightweight O(1) occupancy bitmap/list for a single unbound acquire.
 #[derive(Debug, Default)]
 pub struct Occupancy {
     occupied: SmallVec<[NodeKey; 8]>,
@@ -53,7 +45,6 @@ fn same_conversation_id(
         || parent.is_some_and(|p| !p.session_id.is_empty() && key == p)
 }
 
-/// Compute per-candidate foreign occupancy in O(N_candidates) with ZERO `session_sticks` scan.
 pub fn compute(
     admitted: &[AdmittedCandidate<'_>],
     nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
@@ -86,7 +77,6 @@ pub fn compute(
             },
         };
 
-        // Fast lock-free check first:
         let (in_f, ext, _, flags) = rt.fast.load_packed();
         let last_recent = rt.fast.last_recent_session_ms.load(Ordering::Acquire);
         let kernel_busy = (flags & crate::node_state::FLAG_KERNEL_BUSY) != 0;
@@ -99,11 +89,9 @@ pub fn compute(
         let recent_possibly_warm =
             last_recent > 0 && now_ms.saturating_sub(last_recent) <= window_ms;
         if in_f == 0 && !recent_possibly_warm {
-            // Fast path: 0 in-flight AND no recent sticky session within window -> guaranteed idle!
             continue;
         }
 
-        // Only inspect bounded cold maps/top-4 recent slots when active or recently warm.
         let st = rt.inner.lock();
         if st.in_flight > 0 {
             let own_in_flight: u32 = st

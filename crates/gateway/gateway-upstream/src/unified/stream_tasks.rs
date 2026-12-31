@@ -26,8 +26,9 @@ use super::{
     enqueue_client_cancelled_usage_log, evaluate_gemini_tool_continuation, flush_stream_tail,
     is_valid_gemini_conversation_id, json, mpsc, observe_stream_events_for_log,
     prepare_stream_terminal_frame, quota_reads, record_session_last_message_id,
-    record_usage_and_billing_standalone, session_id_for_log, stop_reason_denies_tool_continuation,
-    target_channel_via, tool_continuation_session_scope, valid_utf8_prefix_len,
+    record_usage_and_billing_standalone, refusal_recovery_grace, session_id_for_log,
+    stop_reason_denies_tool_continuation, target_channel_via, tool_continuation_session_scope,
+    valid_utf8_prefix_len,
 };
 
 fn restore_claude_client_tool_use_id(id_map: &AttemptIdMap, raw: &str) -> String {
@@ -52,26 +53,33 @@ fn collect_claude_stream_tool_use_ids(
     events: &[FlatStreamEvent],
     id_map: &AttemptIdMap,
     out: &mut Vec<String>,
+    open_tool_indices: &mut BTreeSet<u32>,
 ) {
     if !matches!(
         target_channel,
         TargetChannel::CcNativeCrag
             | TargetChannel::CcNativeShm
             | TargetChannel::ApiDirect(WireProtocol::Anthropic)
-    ) || out.len() >= 64
-    {
+    ) {
         return;
     }
     for ev in events {
-        if out.len() >= 64 {
-            break;
-        }
-        if let FlatStreamEvent::ToolCallStart { call_id, .. } = ev {
-            let restored = restore_claude_client_tool_use_id(id_map, call_id);
-            let client_id = restored.trim();
-            if !client_id.is_empty() && !out.iter().any(|seen| seen == client_id) {
-                out.push(client_id.to_owned());
+        match ev {
+            FlatStreamEvent::ToolCallStart { index, call_id, .. } => {
+                open_tool_indices.insert(*index);
+                if out.len() >= 64 {
+                    continue;
+                }
+                let restored = restore_claude_client_tool_use_id(id_map, call_id);
+                let client_id = restored.trim();
+                if !client_id.is_empty() && !out.iter().any(|seen| seen == client_id) {
+                    out.push(client_id.to_owned());
+                }
             }
+            FlatStreamEvent::ToolCallEnd { index, .. } => {
+                open_tool_indices.remove(index);
+            }
+            _ => {}
         }
     }
 }
@@ -686,6 +694,13 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         non_resumable_tool_continuations.record_non_resumable_tool_ids(
             ctx_clone.api_key.id.as_str(),
             cont_scope.as_deref(),
+            refusal_recovery_grace(
+                outcome
+                    .as_ref()
+                    .and_then(|o| o.stop_details_category.as_deref())
+                    .or(extra_billing.stop_details_category.as_deref()),
+                outcome.as_ref().is_some_and(|o| o.has_incomplete_tool_use),
+            ),
             blocked_ids,
         );
     }
@@ -1401,12 +1416,14 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let mut hop_first_token_ms: Option<i64> = None;
     let mut observed_stop_reason: Option<String> = None;
     let mut observed_claude_tool_use_ids: Vec<String> = Vec::new();
+    let mut open_claude_tool_indices: BTreeSet<u32> = BTreeSet::new();
 
     collect_claude_stream_tool_use_ids(
         target_channel,
         &initial_events,
         &id_map,
         &mut observed_claude_tool_use_ids,
+        &mut open_claude_tool_indices,
     );
     observe_stream_events_for_log(
         &initial_events,
@@ -1558,8 +1575,10 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         loop {
             // A Codex turn can end in the initial batch or a later chunk. Waiting for
             // transport EOF after its terminal event delays logging and lease release.
-            if target_channel == TargetChannel::CodexOAuth
-                && (decoder.responses_has_emitted_stop() || saw_error_event)
+            if matches!(
+                target_channel,
+                TargetChannel::CodexOAuth | TargetChannel::Siwc
+            ) && (decoder.responses_has_emitted_stop() || saw_error_event)
             {
                 break;
             }
@@ -1735,6 +1754,7 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         &raw_evs,
                         &id_map,
                         &mut observed_claude_tool_use_ids,
+                        &mut open_claude_tool_indices,
                     );
                     observe_stream_events_for_log(
                         &raw_evs,
@@ -2002,6 +2022,7 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             &tail_evs,
             &id_map,
             &mut observed_claude_tool_use_ids,
+            &mut open_claude_tool_indices,
         );
         observe_stream_events_for_log(
             &tail_evs,
@@ -2360,6 +2381,29 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 quota_hdrs,
                 exit_id,
             )
+        } else if target_channel == TargetChannel::Siwc
+            && let Some(error) = stream_error.as_ref()
+            && matches!(
+                error.code.as_str(),
+                "subscription_sharing_usage_limit_exceeded"
+                    | "subscription_sharing_usage_unavailable"
+            )
+        {
+            let (http_status, error_class, retry_after_sec) =
+                if error.code == "subscription_sharing_usage_limit_exceeded" {
+                    (429, ErrorClass::QuotaExhausted, None)
+                } else {
+                    (503, ErrorClass::Server5xx, Some(1))
+                };
+            FailureReport {
+                http_status,
+                error_class,
+                error_message: Some(error.message.clone()),
+                retry_after_sec,
+                quota_headers: quota_hdrs,
+                exit_id,
+                ..FailureReport::default()
+            }
         } else if target_channel == TargetChannel::CodexOAuth
             && let Some(error) = stream_error
             && (matches!(error.status, 400 | 413 | 415 | 422)
@@ -2447,6 +2491,19 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 .map(str::to_owned)
                 .or_else(|| Some("refusal".to_owned())),
         )
+    } else if target_channel == TargetChannel::Siwc
+        && matches!(
+            stream_error_code.as_deref(),
+            Some(
+                "subscription_sharing_usage_limit_exceeded"
+                    | "subscription_sharing_usage_unavailable"
+            )
+        )
+    {
+        (
+            "incomplete",
+            stream_error_code.as_deref().map(str::to_owned),
+        )
     } else {
         committed_stream_log_outcome(
             truncated || saw_error_event,
@@ -2478,6 +2535,13 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         non_resumable_tool_continuations.record_non_resumable_tool_ids(
             ctx_clone.api_key.id.as_str(),
             cont_scope.as_deref(),
+            refusal_recovery_grace(
+                decoder
+                    .stop_details_category()
+                    .as_deref()
+                    .or(extra_billing.stop_details_category.as_deref()),
+                !open_claude_tool_indices.is_empty(),
+            ),
             observed_claude_tool_use_ids,
         );
     }
@@ -2596,7 +2660,7 @@ fn is_codex_responses_stream(
     headers: &HeaderMap,
 ) -> bool {
     use super::InboundEndpointKind::{OpenAiResponsesHttp, OpenAiResponsesWs};
-    channel == TargetChannel::CodexOAuth
+    matches!(channel, TargetChannel::CodexOAuth | TargetChannel::Siwc)
         && matches!(endpoint, OpenAiResponsesHttp | OpenAiResponsesWs)
         && headers
             .get(http::header::USER_AGENT)

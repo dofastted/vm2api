@@ -15,7 +15,6 @@ use std::time::Duration;
 
 #[async_trait]
 pub trait AuthStore: Send + Sync {
-    /// Only successful, locally started Claude conversations establish trust.
     async fn claude_session_known(&self, _digest: &str, _days: i32) -> Result<bool, StoreError> {
         Err(StoreError::NotImplemented("Claude session trust"))
     }
@@ -28,7 +27,6 @@ pub trait AuthStore: Send + Sync {
         key.needs_request_hold()
     }
 
-    /// The outcome of this handle's own reserved request, for as long as it is billed.
     fn settlement_receipt(
         &self,
     ) -> Option<tokio::sync::watch::Receiver<crate::auth::SettlementOutcome>> {
@@ -50,7 +48,6 @@ pub trait AuthStore: Send + Sync {
             .await
     }
 
-    /// A request-scoped billing handle. None means the last unit is already held or used.
     /// Implementations without a durable arbiter must not grant a capped request.
     async fn reserve_request_quota(
         &self,
@@ -64,7 +61,6 @@ pub trait AuthStore: Send + Sync {
         None
     }
 
-    /// A clear Redis hint can save a read, never the durable reservation.
     async fn reserve_after_admission(
         &self,
         key_id: &str,
@@ -74,7 +70,6 @@ pub trait AuthStore: Send + Sync {
         self.reserve_request_quota(key_id, request_id).await
     }
 
-    /// Only a returned permit replaces the ordinary concurrency step.
     async fn admit_ingress(
         &self,
         key: &ApiKeyAuthRecord,
@@ -218,18 +213,13 @@ pub trait AuthStore: Send + Sync {
         Ok(None)
     }
 
-    /// Synchronously stage a completed request's billing delta into the local quota overlay
-    /// BEFORE releasing concurrency permits or returning the HTTP response, so subsequent
-    /// `authenticate_api_key` calls immediately observe cap/window consumption even while
-    /// async DB persistence is still in flight. Returns `true` when staged locally.
+    /// Stage billing delta into local overlay before releasing concurrency/responding so caps apply immediately.
     fn stage_billing_overlay(&self, _delta: &BillingDelta) -> bool {
         false
     }
 
     async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError>;
 
-    /// Persist a billing delta whose local quota overlay may already have been staged
-    /// synchronously via [`Self::stage_billing_overlay`] (`already_staged == true`).
     async fn record_billing_delta_with_stage(
         &self,
         delta: BillingDelta,
@@ -239,7 +229,6 @@ pub trait AuthStore: Send + Sync {
     }
 }
 
-/// Resolve from a live snapshot; a missing overlay preserves normal authorization.
 pub trait KeyScopeOverlay: Send + Sync {
     fn resolve(
         &self,
@@ -272,11 +261,9 @@ pub trait FleetSnapshotStore: Send + Sync {
     ) -> Arc<RoutingSnapshot> {
         snapshot.for_vendor(vendor)
     }
-    /// Authoritative path to the live `routing.json` watched by this store (SSOT).
     fn routing_file_path(&self) -> Option<std::path::PathBuf> {
         None
     }
-    /// Immediate forced reload of `routing.json` after local control-plane writes.
     fn reload_routing_now(&self) {}
     fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>>;
     fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>>;
@@ -291,19 +278,12 @@ pub trait FleetSnapshotStore: Send + Sync {
         Vec::new()
     }
     fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError>;
-    /// Identity and plan of the account behind a node, as the panel's risk scope shows it
-    /// (`id`, `account_id`, `email`, `name`, `platform`, plan). `None` before the first topology
-    /// sync and for nodes without a slot.
     fn scope_account(&self, _node_key: &str) -> Option<Arc<serde_json::Value>> {
         None
     }
-    /// Raw model ids the last probe of a Google account returned (`gemini_env:*`). `None` when it
-    /// has not been probed or the operator switched the account off.
     fn gemini_models(&self, _node_key: &str) -> Option<Arc<Vec<String>>> {
         None
     }
-    /// Runtime OS family and guest home/work paths reported by the Gemini host (`POST /list`)
-    /// for a `gemini_env:*` node. `None` before the first host sync or for non-Gemini nodes.
     fn gemini_host_profile(&self, _node_key: &str) -> Option<Arc<GeminiEnvHostProfile>> {
         None
     }
@@ -312,14 +292,9 @@ pub trait FleetSnapshotStore: Send + Sync {
 #[async_trait]
 pub trait LogSink: Send + Sync {
     fn enqueue_usage(&self, row: UsageLogRow);
-    /// Bridge a completed request summary directly into Redis `live:recent` without
-    /// enqueueing a DB `usage_logs` row (for non-persisted terminal error paths).
     fn record_live_recent(&self, _row: &UsageLogRow, _completed_at_ms: u64) {}
     fn enqueue_attempt(&self, row: RequestAttemptRow);
     fn enqueue_debug(&self, row: RequestDebugRow);
-    /// Fold a zero-token Gemini local tool-continuation drain turn into its parent
-    /// token-bearing request (`usage_logs.duration_ms += duration_ms` and append to
-    /// `request_log_debug.hop_meta.tool_continuations`).
     fn merge_tool_continuation(
         &self,
         _parent_request_id: &str,
@@ -330,9 +305,7 @@ pub trait LogSink: Send + Sync {
     fn mark_inflight(&self, req_id: &str, meta: &InflightMeta);
     fn clear_inflight(&self, req_id: &str);
     async fn drain(&self, timeout: Duration) -> Result<DrainStats, StoreError>;
-    /// Flush everything queued so far but keep accepting rows. Blue/green handover (`SIGUSR1`)
-    /// uses this: the draining instance still finishes in-flight streams and must log them;
-    /// only the final `SIGTERM` path closes the sink with [`LogSink::drain`].
+    /// Flushes queued rows without closing the sink (used by SIGUSR1 handover; SIGTERM calls `drain`).
     async fn flush_pending(&self, _timeout: Duration) -> Result<DrainStats, StoreError> {
         Ok(DrainStats::default())
     }
@@ -342,7 +315,7 @@ pub trait LogSink: Send + Sync {
 pub trait RiskDataStore: Send + Sync {
     fn refusal_policy_snapshot(&self) -> Arc<RefusalPolicySnapshot>;
 
-    /// A cached match alone cannot authorize skipping review after a revocation.
+    /// Cached match alone cannot authorize skipping review after revocation.
     async fn confirm_jev_only_exemption(&self, _key_id: &str) -> bool {
         false
     }
@@ -357,8 +330,6 @@ pub trait RiskDataStore: Send + Sync {
         event: ViolationEvent,
     ) -> Result<Option<BanRecord>, StoreError>;
 
-    /// Take back what the refusal of `request_id` cost its sender, once it is judged a false
-    /// positive: the identity bans and the device cooldown `cooldown` stands for.
     async fn lift_refusal_penalties(
         &self,
         _request_id: &str,
@@ -409,29 +380,23 @@ pub trait RiskDataStore: Send + Sync {
         Ok(())
     }
 
-    /// Delete a provisional `refusal_guards` record (e.g., after an LLM judge adjudicates an
-    /// upstream `stop_reason="refusal"` as a benign false positive).
     async fn remove_refusal_guard(&self, _fingerprint: &str) -> Result<bool, StoreError> {
         Ok(false)
     }
 
-    /// Delete a `refusal_session_blocks` row associated with a false-positive refusal.
     async fn remove_refusal_session_block(&self, _session_id: &str) -> Result<bool, StoreError> {
         Ok(false)
     }
 
-    /// Delete a `policy_device_cooldowns` row associated with a false-positive refusal.
     async fn remove_policy_device_cooldown(&self, _device_id: &str) -> Result<bool, StoreError> {
         Ok(false)
     }
 
-    /// Whether an unexpired `refusal_guards` row exists under `fingerprint`. A store that cannot
-    /// tell answers yes, so that nothing of someone else's gets deleted.
+    /// Fail-closed (`Ok(true)`) when uncertain so another user's guard is never deleted.
     async fn has_live_guard(&self, _fingerprint: &str) -> Result<bool, StoreError> {
         Ok(true)
     }
 
-    /// Delete the chunk row `request_id` wrote, unless a later refusal has written it again.
     async fn remove_chunk_guard(
         &self,
         _fingerprint: &str,

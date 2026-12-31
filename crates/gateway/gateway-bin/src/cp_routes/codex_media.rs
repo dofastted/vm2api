@@ -1,8 +1,4 @@
-//! Usage rows and per-call charges of the Codex media routes: video, Sound, `/v1/files` and live
-//! calls.
-//!
-//! Bodies on these routes carry signed upload and download URLs, so a row gets the operation, the
-//! account and an error code, never a body or an upstream message.
+//! Never log media request/error bodies: they carry signed upload and download URLs.
 
 use crate::handover::{HandoverCoordinator, InflightGuard};
 use crate::p2_routes::{
@@ -24,30 +20,24 @@ use std::sync::Arc;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-/// Error envelopes are small; anything larger is not one.
 const MAX_ERROR_BODY_BYTES: u64 = 256 * 1024;
 
 pub(super) struct MediaOperation {
     pub(super) protocol: &'static str,
     pub(super) via: &'static str,
-    /// What the row shows as its model: the tool, or the live model.
     pub(super) name: String,
     pub(super) billing: MediaBilling,
 }
 
-/// One admitted media request, from the moment its operation is known.
 pub(super) struct MediaCall {
     pub(super) dp: GatewayDataPlane,
     pub(super) api_key: ApiKeyAuthRecord,
     pub(super) headers: HeaderMap,
     pub(super) req_id: CompactString,
     pub(super) deadline: Instant,
-    /// Slot and account of the latest attempt.
     pub(super) served_by: Option<(String, String)>,
     pub(super) attempts: usize,
-    /// Set when the upstream answered 2xx but the operation itself failed.
     pub(super) failure: Option<&'static str>,
-    /// Ownership record to put back if the client leaves before it is charged.
     pub(super) unpaid: Option<(String, CodexFileOwnership)>,
     operation: MediaOperation,
     method: &'static str,
@@ -86,9 +76,7 @@ impl MediaCall {
         }
     }
 
-    /// Runs `work` in its own task and writes the row once it ends, so a client that leaves early
-    /// still gets one: 499 at no charge. A charged operation then runs to its end, since the
-    /// upstream is already working on it; any other stops with the client, as it always did.
+    /// Run in a detached task so early client disconnects still record 499; charged ops run to completion.
     pub(super) async fn run<F>(mut self, work: F) -> Response
     where
         F: for<'a> FnOnce(&'a mut MediaCall) -> BoxFuture<'a, Result<Response, Response>>
@@ -130,8 +118,6 @@ impl MediaCall {
         })
     }
 
-    /// Holds the request a charged call is about to use. Unless the call is charged, dropping it
-    /// gives the unit back.
     pub(super) async fn reserve(
         &mut self,
         handover: &Arc<HandoverCoordinator>,
@@ -164,13 +150,11 @@ impl MediaCall {
         }
     }
 
-    /// Moves the row to another media channel, once the file shows which one it belongs to.
     pub(super) fn set_channel(&mut self, protocol: &'static str, via: &'static str) {
         self.operation.protocol = protocol;
         self.operation.via = via;
     }
 
-    /// The key has paid for this result before, so the call only leaves a row.
     pub(super) fn waive_charge(&mut self) {
         self.operation.billing = MediaBilling::LogOnly;
     }
@@ -233,8 +217,6 @@ impl MediaCall {
     }
 }
 
-/// The `error.code` of a failed reply. Some replies are the upstream's own, so only something
-/// shaped like a code is kept.
 async fn error_code(resp: Response) -> (Response, String) {
     let mut code = "upstream_error".to_owned();
     if resp
@@ -261,7 +243,6 @@ async fn error_code(resp: Response) -> (Response, String) {
     (Response::from_parts(parts, Body::from(raw)), code)
 }
 
-/// Why a 2xx JSON-RPC reply is no success. Tool results run to 64 MiB, so nothing is copied out.
 pub(super) fn json_rpc_failure(raw: &[u8]) -> Option<&'static str> {
     #[derive(Deserialize)]
     struct Reply {

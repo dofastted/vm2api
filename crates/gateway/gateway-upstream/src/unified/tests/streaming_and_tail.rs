@@ -1,5 +1,3 @@
-//! Scenario tests for `unified::tests` (streaming_and_tail).
-
 use super::super::*;
 use super::support::{
     QaAllowAllGate, QaTestAuthStore, QaTestFleetStore, QaTestLogSink, TailOutput, completed_tail,
@@ -80,7 +78,6 @@ fn ingress_deadline_uses_full_body_and_keeps_wire_errors() {
 
 #[test]
 fn committed_stream_releases_wire_bytes_and_keeps_billing_input() {
-    // Static Bytes are never unique. Model the owned wire buffer from HTTP.
     let raw_body = Bytes::copy_from_slice(
         br#"{"model":"claude-sonnet-4-6","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
     );
@@ -145,7 +142,6 @@ async fn responses_failure_with_usage_does_not_commit_before_content() {
 }
 
 pub(super) async fn responses_hosted_tools_commit_on_progress_before_any_flat_output() {
-    // One frame, then EOF. Reading again would fail as a truncated stream.
     for frame in [
         "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"image_generation_call\"}}\n\n",
         "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"web_search_call\"}}\n\n",
@@ -171,9 +167,6 @@ pub(super) async fn responses_hosted_tools_commit_on_progress_before_any_flat_ou
     }
 }
 
-/// The conversion encoder is the path a Responses stream actually takes today (the raw
-/// stream fast path is Anthropic-gated), so the inbound User-Agent must reach it for both
-/// the HTTP SSE and the WebSocket flavour.
 pub(super) fn non_stream_collection_does_not_extend_for_transport_metadata() {
     for payload in [
         r#"{"type":"response.queued"}"#,
@@ -239,7 +232,6 @@ pub(super) fn non_stream_collection_ignores_ping_and_malformed_starts() {
     assert_eq!(effective_pre_commit_deadline_ms(120_000, true), 120_000);
     assert_eq!(effective_pre_commit_deadline_ms(150, false), 150);
 
-    // Images get 300s, and no default upstream timeout ends them earlier.
     assert_eq!(crate::effective_image_deadline_ms(120_000), 300_000);
     assert_eq!(crate::effective_image_deadline_ms(150), 150);
     for (configured, expected) in [(180, 300), (600, 600), (5, 5)] {
@@ -255,8 +247,6 @@ pub(super) fn keepalive_pre_commit_deadline_covers_the_whole_gemini_first_byte_b
         "failover": { "total_retry_deadline_ms": 120_000 }
     }));
     let routing = json!({});
-    // Silent client: 55s cap. Keepalive client: no 55s cap, and Gemini gets its full 180s
-    // first-byte budget + 5s kernel grace + 10s head-room even past the 120s retry budget.
     assert_eq!(effective_pre_commit_deadline_ms(120_000, false), 55_000);
     assert_eq!(
         keepalive_pre_commit_deadline_ms(&cfg, &routing, false, b"{}"),
@@ -281,8 +271,6 @@ pub(super) fn keepalive_pre_commit_deadline_covers_openai_first_byte_budget_and_
         }
     }));
     let routing = json!({});
-    // OpenAI streaming with active keepalive honors `first_byte_timeout_ms + 10s` margin
-    // rather than truncating to `total_retry_deadline_ms` (120s).
     assert_eq!(
         keepalive_pre_commit_deadline_ms_for_family(&cfg, &routing, ModelFamily::Openai, b"{}"),
         610_000
@@ -302,7 +290,6 @@ pub(super) fn keepalive_pre_commit_deadline_covers_openai_first_byte_budget_and_
         120_000
     );
 
-    // UnifiedIngress on `/v1/responses` also widens its outer deadline to cover OpenAI's 600s budget.
     let mut ingress = UnifiedIngress::from(UnifiedRequestContext {
         request_id: "openai-ingress-dl".into(),
         method: "POST".into(),
@@ -399,7 +386,6 @@ impl crate::prompt_translation::ReplyInjection for BilingualReply {
     }
 }
 
-/// 永远等不到结果的翻译服务。
 struct StalledReply;
 
 #[async_trait::async_trait]
@@ -417,7 +403,6 @@ impl crate::prompt_translation::ReplyInjection for StalledReply {
     }
 }
 
-/// 翻译等待期间占着执行位：客户端断开后必须马上返回，同批用量仍要记下供取消计费。
 #[tokio::test]
 async fn reply_translation_stops_when_the_client_disconnects_and_keeps_usage() {
     for by_token in [false, true] {
@@ -482,7 +467,6 @@ async fn reply_display_keeps_tool_and_stop_in_order_without_recording_injections
     }));
     events.push(stop);
 
-    // 两个停止词只出现在展示段里，同时让限额器跨帧暂存英文尾字。
     let mut limiter = ClientOutputLimiter::new(&["回显".into(), "译文".into()], None, None, false);
     let (client, _connected) = mpsc::channel(1);
     let mut reply =
@@ -492,7 +476,6 @@ async fn reply_display_keeps_tool_and_stop_in_order_without_recording_injections
         .id_map
         .record_path_mapping("/Users/alice/project", "/home/slot/workspace");
     let mut encoder = gateway_proto::wire::anthropic::AnthropicStreamEncoder::new();
-    // 真正的遮罩前缀在工具/Stop 到来时才确定不匹配，不能被译文提前冲掉。
     let cfg = PersonaResponseMaskConfig::build(
         &["project.more".into(), "textbook".into()],
         &Default::default(),
@@ -518,7 +501,6 @@ async fn reply_display_keeps_tool_and_stop_in_order_without_recording_injections
     )
     .await;
     let wire = std::str::from_utf8(&bytes).unwrap();
-    // 合并同块的增量，不依赖路径还原和停止词缓冲分别拆出多少帧。
     let mut transcript = String::new();
     for data in wire.lines().filter_map(|line| line.strip_prefix("data: ")) {
         let frame: Value = serde_json::from_str(data).unwrap();
@@ -586,7 +568,6 @@ async fn reply_display_does_not_bypass_a_real_stop_sequence() {
 
 #[tokio::test]
 async fn reply_display_eof_handles_real_tail_and_translation_only_tail() {
-    // 分别覆盖整批在 EOF 到达、正文在 EOF 续写、只有译文待发（无 Stop）。
     for split in [0, 2, 3] {
         let mut events = completed_tail();
         events[1] = FlatStreamEvent::TextDelta {
@@ -618,7 +599,6 @@ async fn reply_display_eof_handles_real_tail_and_translation_only_tail() {
             crate::reply_injection::ReplyStream::new(Arc::new(BilingualReply), client, None);
         let mut mask = GenericStreamMaskState::default();
         let mut reason = None;
-        // 两个 token 刚好容纳八个英文字节，回显和译文都不能占用额度。
         let mut limiter = ClientOutputLimiter::new(&[], Some(2), Some(100), false);
         let mut bytes = encode_stream_events(
             events,
@@ -714,7 +694,6 @@ pub(super) async fn streaming_encode_entry_emits_text_tail_before_tool_use_block
     .await;
     let wire = String::from_utf8(bytes.to_vec()).unwrap();
 
-    // The client path must be restored, and the sentence-ending `.` must stay with it.
     assert!(
         wire.contains("/Users/alice/project."),
         "restored client path with its trailing period must reach the wire: {wire}"
@@ -724,8 +703,6 @@ pub(super) async fn streaming_encode_entry_emits_text_tail_before_tool_use_block
         "slot-side virtual path must not leak: {wire}"
     );
 
-    // Ordering: the text block closes before the tool_use block opens, and no text
-    // `content_block_start` may appear after the tool_use block starts (#4434).
     let text_stop = wire.find(r#""type":"content_block_stop","index":0"#);
     let tool_start = wire.find(r#""type":"tool_use""#);
     let (text_stop, tool_start) = (
@@ -746,7 +723,6 @@ pub(super) fn aggregate_collect_entry_keeps_text_tail_inside_its_own_block() {
     let mut id_map = AttemptIdMap::default();
     id_map.record_path_mapping("/Users/alice/project", "/home/slot/workspace");
 
-    // Mirrors `collect_full_response_from_upstream`'s per-event restore-then-collect order.
     let mut restorer = SseRedactionRestorer::new();
     let mut collector = FlatResultCollector::new();
     for mut ev in sse_tail_before_tool_use_events() {
@@ -920,8 +896,6 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
         thinking_signature_replace_mode: Default::default(),
     };
 
-    // 1. Config 1 (`official`) & Config 2 (`official_full`): ALWAYS lock (`official_passthrough=false`,
-    //    `fixed_official=true`) even for verified Official CC with `official_cc_passthrough=true`!
     for preset in ["official", "official_full"] {
         let (p, pt, fixed) = resolve_slot_prompt_flags(
             TargetChannel::CcNativeCrag,
@@ -943,7 +917,6 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
         );
     }
 
-    // 2. Per-VM `vm.persona_preset` overrides global preset (`official` AND single-VM `zero`)!
     let (p_vm, pt_vm, fixed_vm) = resolve_slot_prompt_flags(
         TargetChannel::CcNativeShm,
         true,
@@ -976,8 +949,6 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
     assert!(!pt_vm_zero);
     assert!(!fixed_vm_zero);
 
-    // 3. Explicit pool `SystemPromptMode::Passthrough` on CRAG CC native enforces ZERO
-    //    passthrough (`official_passthrough=false`, `fixed_official=true`, preset="official_full").
     let pool_pt = ResolvedPromptPolicy {
         mode: SystemPromptMode::Passthrough,
         source: PromptPolicySource::Pool,
@@ -1003,7 +974,6 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
     assert!(!pt_flag);
     assert!(fixed_pt);
 
-    // 4. `OfficialAuxiliary` on CRAG CC native also rebuilds (`official_passthrough=false`).
     let (p_aux, pt_aux, fixed_aux) = resolve_slot_prompt_flags(
         TargetChannel::CcNativeCrag,
         true,
@@ -1020,8 +990,6 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
     assert!(!pt_aux);
     assert!(fixed_aux);
 
-    // 4b. `PromptPolicySource::Global` with `ZeroInject` / `Override` / `Passthrough` is honored
-    //     when `vm_persona_preset` is `None`, with `official_passthrough=false` on CC native.
     for (mode, exp_preset, exp_fixed) in [
         (SystemPromptMode::ZeroInject, "zero", false),
         (SystemPromptMode::Override, "zero", false),
@@ -1052,7 +1020,6 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
         assert!(!pt_g);
         assert_eq!(fixed_g, exp_fixed);
 
-        // Per-VM `official` overrides global `ZeroInject`/`Override`/`Passthrough` and locks!
         let (p_vm_ov, pt_vm_ov, fixed_vm_ov) = resolve_slot_prompt_flags(
             TargetChannel::CcNativeCrag,
             true,
@@ -1070,7 +1037,6 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
         assert!(fixed_vm_ov);
     }
 
-    // 4c. `TargetChannel::GeminiCrag` wires `gemini.official_passthrough` cleanly!
     let (pg_on, pt_g_on, fixed_g_on) = resolve_slot_prompt_flags(
         TargetChannel::GeminiCrag,
         false,
@@ -1168,7 +1134,6 @@ pub(super) async fn unified_subagent_parent_session_nonstreaming_compaction_advi
     );
     assert!(codex_parent(&invalid, &nested).is_none());
     assert!(cc_parent(&invalid, &json!({"parent_thread_id":"fake-parent"})).is_none());
-    // 1. Subagent `parent_session_id` extraction from header and JSON body fallback.
     let mut hdrs = HeaderMap::new();
     hdrs.insert(
         "x-claude-code-parent-session-id",
@@ -1186,7 +1151,6 @@ pub(super) async fn unified_subagent_parent_session_nonstreaming_compaction_advi
         .as_deref(),
         Some("22222222-2222-4222-8222-222222222222")
     );
-    // CC Desktop 3P JSON object & stringified `metadata.user_id` parent/root fields
     assert_eq!(
         cc_parent(
             &HeaderMap::new(),
@@ -1214,7 +1178,6 @@ pub(super) async fn unified_subagent_parent_session_nonstreaming_compaction_advi
         .as_deref(),
         Some("44444444-4444-4444-8444-444444444444")
     );
-    // Codex parent thread header and body/client_metadata fields
     let mut codex_hdrs = HeaderMap::new();
     codex_hdrs.insert(
         "x-codex-parent-thread-id",
@@ -1240,7 +1203,6 @@ pub(super) async fn unified_subagent_parent_session_nonstreaming_compaction_advi
         .as_deref(),
         Some("thread-parent-3")
     );
-    // Explicit parent_session_id must win over child session_id even when cc_is_subagent=true.
     let sub_body = json!({
         "model": "claude-sonnet-4-6",
         "system": "x-anthropic-billing-header: cc_version=2.1.345.abc; cc_entrypoint=local-agent; cc_is_subagent=true;",
@@ -1273,8 +1235,6 @@ pub(super) async fn unified_subagent_parent_session_nonstreaming_compaction_advi
         "explicit parent_session_id must not be overwritten with child session_id"
     );
 
-    // 2. Non-streaming JSON decoding preserves `compaction`, `server_tool_use`,
-    //    `advisor_tool_result`, and `stop_reason: "compaction"`.
     let adv_enc = "enc_adv_nonstream_decode_owner_0001";
     let raw_json = json!({
         "id": "msg_ns_1",
@@ -1303,7 +1263,6 @@ pub(super) async fn unified_subagent_parent_session_nonstreaming_compaction_advi
         Some(1),
         "non-streaming decode must capture usage.iterations"
     );
-    // #4337: the non-streaming decode path binds advisor `encrypted_content` to its issuer.
     assert!(
         gateway_proto::wire::anthropic::advisor_encrypted_content_allowed_on_account(
             adv_enc, "acct-ns", true
@@ -1330,8 +1289,6 @@ pub(super) async fn unified_subagent_parent_session_nonstreaming_compaction_advi
     );
     assert_eq!(collected.blocks.len(), 3);
 
-    // 3. Raw SSE passthrough `SseStreamProcessor` extracts `usage.iterations` & `web_search_requests`
-    //    into `StreamOutcome` -> `ExtraBillingUsage`!
     let (tx, mut rx) = mpsc::channel(16);
     let mut proc = gateway_proto::sse::SseStreamProcessor::new(
         gateway_proto::SseMode::Realtime,
@@ -1786,7 +1743,6 @@ pub(super) async fn cc_native_stop_sequences_and_max_tokens_enforced_downstream_
         ..Default::default()
     };
 
-    // 1. Streaming `stop_sequences`: outbound has NO `stop_sequences`, downstream SSE stops cleanly
     let out_stop_sse = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req-stop-sse"),
@@ -1847,7 +1803,6 @@ pub(super) async fn cc_native_stop_sequences_and_max_tokens_enforced_downstream_
         "missing message_stop: {sse_text}"
     );
 
-    // 2. Streaming `max_tokens: 6`: outbound STILL sends 128000, downstream truncates with `max_tokens`
     let out_max_sse = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req-max-sse"),
@@ -1890,7 +1845,6 @@ pub(super) async fn cc_native_stop_sequences_and_max_tokens_enforced_downstream_
         "missing message_stop: {max_sse_text}"
     );
 
-    // 3. Non-streaming `stop_sequences` & `max_tokens`
     let out_stop_json = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req-stop-json"),
@@ -1957,7 +1911,6 @@ pub(super) async fn cc_native_stop_sequences_and_max_tokens_enforced_downstream_
             .contains("sigma tau")
     );
 
-    // Verify ALL 4 outbound requests preserved official 2.1.337 CLI structure!
     let outs = captured_outbound.lock().unwrap();
     assert_eq!(outs.len(), 4);
     for body in outs.iter() {
@@ -2055,7 +2008,6 @@ pub(super) fn resolve_effective_prompt_mask_enabled_precedence_and_exemptions() 
     slot.channel = TargetChannel::ApiDirect(WireProtocol::Gemini);
     assert!(!enabled(&slot, On, Some(&vm_on), &google));
 
-    // Official CC / aux / effective passthrough are always exempt even when pool says On.
     assert!(!resolve_effective_prompt_mask_enabled(
         true,
         false,
@@ -2084,7 +2036,6 @@ pub(super) fn resolve_effective_prompt_mask_enabled_precedence_and_exemptions() 
         &routing_true,
     ));
 
-    // Pool On overrides VM Off; Pool Off overrides VM On and global true.
     assert!(resolve_effective_prompt_mask_enabled(
         false,
         false,
@@ -2105,7 +2056,6 @@ pub(super) fn resolve_effective_prompt_mask_enabled_precedence_and_exemptions() 
         &routing_true,
     ));
 
-    // Pool Inherit delegates to VM override first, then global preset (with official_303 fallback).
     policy.prompt_mask_mode = PromptMaskMode::Inherit;
     assert!(resolve_effective_prompt_mask_enabled(
         false,
@@ -2219,8 +2169,6 @@ pub(super) fn cc_persona_mask_audit_and_generic_stream_mask_state_deduct_once_an
     use gateway_proto::wire::InboundParser;
     use gateway_proto::wire::anthropic::AnthropicWireParser;
 
-    // Config 1 (`official`, 最简提示词) defaults to minimal (all sections false);
-    // Config 2 (`official_full`, 完整版) defaults to full 4-block CC 2.1.337 sections.
     let cfg1 = CcPromptSectionsConfig::default_for_preset("official");
     assert!(!cfg1.core_prompt && !cfg1.behavior_guidance && !cfg1.environment.enabled);
     let cfg2 = CcPromptSectionsConfig::default_for_preset("official_full");
@@ -2239,7 +2187,6 @@ pub(super) fn cc_persona_mask_audit_and_generic_stream_mask_state_deduct_once_an
     parsed.after_parse();
     let draft = AttemptDraft::from_shared(Arc::new(parsed));
 
-    // 1) Fixed-system build with OfficialFull sections (payload.system.is_some()).
     let mut crag_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-mask-test");
     crag_ctx.persona_preset = Some("official_full".into());
     let fixed_opts = CcNativeBuildOptions {
@@ -2265,7 +2212,6 @@ pub(super) fn cc_persona_mask_audit_and_generic_stream_mask_state_deduct_once_an
         .clone()
         .expect("persona_mask generated");
 
-    // 2) CRAG dynamic envelope build (payload.system == None, crag_prompt_spec).
     let dyn_opts = CcNativeBuildOptions {
         emit_fixed_system_on_crag: false,
         prompt_sections: Some(cfg2),
@@ -2286,7 +2232,6 @@ pub(super) fn cc_persona_mask_audit_and_generic_stream_mask_state_deduct_once_an
     assert!(audit_dyn.hide_tokens > 0);
     assert!(audit_dyn.persona_mask.is_some());
 
-    // 3) Non-streaming response JSON masking in text and thinking blocks.
     let snippet = mask_cfg
         .targets
         .iter()
@@ -2314,7 +2259,6 @@ pub(super) fn cc_persona_mask_audit_and_generic_stream_mask_state_deduct_once_an
             .contains(&snippet)
     );
 
-    // 4) GenericStreamMaskState single-deduct across start+delta usage & split delta masking.
     let hide_for_stream = PersonaHideConfig {
         input_hide: 40,
         ..Default::default()

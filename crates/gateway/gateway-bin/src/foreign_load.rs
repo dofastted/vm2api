@@ -1,9 +1,3 @@
-//! Blue/green overlap: the draining controller's live load as seen by the new leader
-//! (`pool/foreign-load.mjs`). The draining side rewrites `<data>/run/handover-load.json`
-//! (`{"at":<ms>,"load":{accounts,families,vms,quota,keys,seats}}`) every second when the load changes
-//! and every 5 s as a heartbeat; the leader folds the difference into its own counters and takes it out
-//! again when the peer is gone. Same file, same timings, same fresh/stale/gone rules as Node.
-
 use crate::events::{self, EventSink};
 use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
@@ -17,12 +11,10 @@ use vm2_core::jscompat_local::json::{js_keys, parse, stringify};
 use vm2_core::jscompat_local::time::now_millis;
 use vm2_core::jscompat_local::value::to_number;
 
-/// `foreignLoadPath(dataDir)`.
 pub fn foreign_load_path(data_dir: &Path) -> PathBuf {
     data_dir.join("run").join("handover-load.json")
 }
 
-/// `count(n)`: positive finite → floor, else 0.
 fn count(v: Option<&Value>) -> i64 {
     let n = to_number(v);
     if n.is_finite() && n > 0.0 {
@@ -32,12 +24,10 @@ fn count(v: Option<&Value>) -> i64 {
     }
 }
 
-/// The empty load (`EMPTY`).
 pub fn empty_load() -> Value {
     json!({ "accounts": {}, "families": {}, "vms": {}, "quota": {}, "keys": {}, "seats": [] })
 }
 
-/// Live counters of this controller, in Node's `exportLiveLoad` shape. Counts ≤ 0 are left out.
 #[derive(Debug, Clone, Default)]
 pub struct LiveLoad {
     pub accounts: Vec<(String, u64)>,
@@ -49,7 +39,6 @@ pub struct LiveLoad {
 }
 
 impl LiveLoad {
-    /// Export live in-flight load from the embedded `SchedulerEngine` snapshot.
     pub fn from_scheduler_engine(engine: &SchedulerEngine) -> Self {
         let snap = engine.live_snapshot();
         let mut out = Self::default();
@@ -116,7 +105,6 @@ pub enum LoadKind {
     Keys,
 }
 
-/// The leader's in-memory counters the peer's load is folded into.
 pub trait LoadSink: Send + Sync {
     fn adjust(&self, kind: LoadKind, key: &str, delta: i64);
     fn adjust_family(&self, account: &str, family: &str, delta: i64);
@@ -124,14 +112,12 @@ pub trait LoadSink: Send + Sync {
     fn signal_change(&self) {}
 }
 
-/// A sink that ignores everything (no counters wired yet).
 pub struct NoLoadSink;
 impl LoadSink for NoLoadSink {
     fn adjust(&self, _kind: LoadKind, _key: &str, _delta: i64) {}
     fn adjust_family(&self, _account: &str, _family: &str, _delta: i64) {}
 }
 
-/// `createForeignLoad(...)`.
 pub struct ForeignLoad {
     applied: Mutex<Value>,
     sink: Arc<dyn LoadSink>,
@@ -190,7 +176,6 @@ impl ForeignLoad {
         touched
     }
 
-    /// `apply(snapshot)`; `None` (or a non-object) is the empty load.
     pub fn apply(&self, snapshot: Option<&Value>) {
         let mut next = empty_load();
         if let Some(Value::Object(src)) = snapshot {
@@ -201,8 +186,7 @@ impl ForeignLoad {
             }
         }
         let mut applied = self.applied.lock();
-        // Heartbeats keep advertising the same pending test until the peer exits.
-        // Only the first appearance or a change of model should schedule work.
+        // Heartbeats repeat pending rechecks; schedule only on first appearance or model change.
         if let Some(requests) = next["gemini_rechecks"].as_object()
             && let Some(engine) = self.scheduler.upgrade()
         {
@@ -263,7 +247,6 @@ impl ForeignLoad {
     }
 }
 
-/// Draining side: `startLoadWriter`. Stop with [`LoadWriter::stop`] (removes the file by default).
 pub struct LoadWriter {
     file: PathBuf,
     task: tokio::task::JoinHandle<()>,
@@ -327,7 +310,6 @@ fn write_atomic(file: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, file)
 }
 
-/// Reader timings (`startLoadReader` defaults).
 #[derive(Debug, Clone, Copy)]
 pub struct ReaderTimings {
     pub interval: Duration,
@@ -345,7 +327,6 @@ impl Default for ReaderTimings {
     }
 }
 
-/// Leader side: `startLoadReader`. `on_gone` fires once when the peer evidently exited.
 pub struct LoadReader {
     task: tokio::task::JoinHandle<()>,
     foreign: Arc<ForeignLoad>,
@@ -362,8 +343,7 @@ impl LoadReader {
         let fl = foreign.clone();
         let task = tokio::spawn(async move {
             let (mut seen, mut stale, mut last_fresh) = (false, false, 0f64);
-            // A live peer rewrites the file at least every heartbeat. Judge "gone" by that, on the
-            // monotonic clock: `at` may be unreadable, or in the future after a clock change.
+            // Judge "gone" by monotonic heartbeat changes, not wall-clock `at`, which can jump.
             let (mut last_body, mut last_change) = (Vec::new(), Instant::now());
             let mut on_gone = on_gone;
             let stale_ms = timings.stale.as_millis() as f64;
@@ -431,8 +411,6 @@ impl LoadReader {
         self.foreign.clear();
     }
 
-    /// The peer's applied load (`foreign.snapshot()`), for the scheduler's external in-flight
-    /// (`server.mjs:364` `setExternalLoadProvider(() => foreign.snapshot()?.vms || {})`).
     pub fn snapshot(&self) -> Value {
         self.foreign.snapshot()
     }

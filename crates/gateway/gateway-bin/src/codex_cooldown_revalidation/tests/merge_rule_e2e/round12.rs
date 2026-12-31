@@ -4,8 +4,6 @@ use round11::{health_batch, persistence, revoke};
 use scheduler_proto::{ErrorClass, FailureReport, ReleaseOutcome};
 use vm2_schedcfg::codex::quota_grant;
 
-// Reuse the model's pool. Opening another gateway per operation leaves its
-// background services holding connections through the entire seed run.
 async fn fixture(db: Option<&vm2_store::Store>, now: u64) -> Option<vm2_store::Store> {
     let Some(db) = db else {
         return fresh_database(now).await;
@@ -245,8 +243,6 @@ pub(super) async fn mixed_batch(
     assert_eq!(disk, a);
     std::fs::remove_dir_all(root).unwrap();
     let mut lost = 0;
-    // Both revocations share the credential key. A model 429 has independent
-    // penalty and capacity keys, even while a permanent ban masks them.
     let scopes = 1 + usize::from(first.is_some());
     for _ in 0..repeats {
         pg.db().write().await.unwrap().batch_execute("DELETE FROM scheduler_node_penalties WHERE node_id='vm-test'; DELETE FROM scheduler_credential_health_states WHERE node_id='vm-test'; DELETE FROM codex_drain_order WHERE vm_id='vm-test'").await.unwrap();

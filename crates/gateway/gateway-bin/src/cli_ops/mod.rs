@@ -1,7 +1,4 @@
-//! Native CLI subcommands for zero-Node production boot and blue-green migration guard.
-//!
-//! Dispatched at the very top of `main()` before `tracing_subscriber` or `GatewayConfig::from_env()`
-//! so stdout remains pure JSON / CLI output with zero log noise.
+//! Dispatched before tracing/config init so CLI subcommands emit clean stdout with no log noise.
 
 pub mod codex_kernel_owner;
 pub mod crag_os_sync;
@@ -19,10 +16,6 @@ pub mod vm_maintain;
 
 use std::io::Write;
 
-/// Inspect `std::env::args()` and execute a CLI subcommand when requested.
-///
-/// Returns `Some(exit_code)` when a recognized subcommand ran (the caller should exit with that
-/// code without booting the HTTP gateway), or `None` to continue normal `kin-gateway` startup.
 pub fn maybe_run_from_args() -> Option<i32> {
     let mut args = std::env::args().skip(1);
     let subcommand = args.next()?;

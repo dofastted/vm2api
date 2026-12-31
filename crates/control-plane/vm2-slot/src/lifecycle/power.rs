@@ -1,16 +1,3 @@
-//! Start, stop, recover, reload.
-//!
-//! * start — `POST /vms/:id/start` (panel-routes.mjs:9629) around
-//!   `powerOnSlot` (slot-recovery.mjs:451);
-//! * stop — `POST /vms/:id/stop` (:9781);
-//! * recover — `POST /vms/:id/recover` (:9738) around `recoverSlot`
-//!   (slot-recovery.mjs:562) and `withSlotMaintenance` (slot-maintenance.mjs:70);
-//! * reload — `POST /vms/:id/reload` (:6205).
-//!
-//! The only change against Node is the exit rule: a boot keeps the recorded
-//! exit or stops with `proxy_unavailable` (DIFFERENCES.md D1/D13); Node's
-//! `ensureBoundToVm` may move the slot to another proxy.
-
 use crate::exit::ExitError;
 use crate::exit_control::{BootKind, ControlError};
 use crate::jscompat_local::json::{JsObject, JsValue};
@@ -24,36 +11,25 @@ use crate::vm_file::Patch;
 
 use super::{Done, SlotLifecycle, StartBy, StartOpts, StepError, pending_auto_stop};
 
-/// What `powerOnSlot` returns on success.
 pub struct PoweredOn {
     pub vm: JsObject,
     pub boot: super::Boot,
 }
 
-/// `beforeStop(getVm(projectRoot, id))` of `recoverSlot` (slot-recovery.mjs:600): runs under the
-/// maintenance hold, after the drain, before anything is stopped. `Err` aborts the recover with
-/// that error (Node's `{ ok: false, status, code, error }`; nothing was stopped).
 pub type RecoverBeforeStop =
     Box<dyn FnOnce(Option<JsObject>) -> super::BoxFut<'static, Result<(), StepError>> + Send>;
 
-/// `verifyAfter(getVm(projectRoot, id) || current)` (slot-recovery.mjs:699): only after a fully
-/// successful recover; its value is the result's `post_verify`.
 pub type RecoverVerifyAfter =
     Box<dyn FnOnce(Option<JsObject>) -> super::BoxFut<'static, JsValue> + Send>;
 
-/// `recoverSlot({ internal, clearUnschedulable, beforeStop, verifyAfter })` options. The panel route
-/// uses the defaults (`clearUnschedulable: true`, no hooks); the CRAG zombie guard (vm2-slotjobs)
-/// passes `internal`, `keep_unschedulable` and both hooks.
 #[derive(Default)]
 pub struct RecoverOpts {
     pub internal: bool,
-    /// `clearUnschedulable: false`: a successful recover leaves 不可调度 as it was.
     pub keep_unschedulable: bool,
     pub before_stop: Option<RecoverBeforeStop>,
     pub verify_after: Option<RecoverVerifyAfter>,
 }
 
-/// `{ ok: true, report, post_verify? }` of `recoverSlot`.
 pub struct Recovered {
     pub report: JsObject,
     pub post_verify: Option<JsValue>,
@@ -84,8 +60,6 @@ fn boot_kind(by: StartBy) -> BootKind {
     }
 }
 
-/// Map an exit refusal to Node's response (`proxy_required`) or the Rust-only
-/// `proxy_unavailable` (bound exit unusable, never replaced).
 pub fn exit_error(e: ControlError) -> StepError {
     match e {
         ControlError::VmNotFound => StepError::new(404, "vm_not_found", "vm not found"),
@@ -117,8 +91,6 @@ fn manual_boot_error(mut error: StepError, internal: bool) -> StepError {
     error
 }
 
-/// Keys of the runtime object that changed between two snapshots
-/// (`isDeepStrictEqual` per key, insertion order of `new Set([...a, ...b])`).
 fn runtime_keys(a: &JsObject, b: &JsObject) -> Vec<String> {
     let mut keys: Vec<String> = Vec::new();
     for k in a.keys().chain(b.keys()) {
@@ -130,7 +102,6 @@ fn runtime_keys(a: &JsObject, b: &JsObject) -> Vec<String> {
 }
 
 impl SlotLifecycle {
-    /// `powerOnSlot({ projectRoot, id, proxyPool, routing, fillTimezone, by, runtimeOptions })`.
     pub async fn power_on(
         &self,
         id: &str,
@@ -140,8 +111,6 @@ impl SlotLifecycle {
         self.power_on_with(id, by, bind_subscription, None).await
     }
 
-    /// `powerOnSlot({ ..., runtimeOptions: { pinnedImageId } })`: a cold migration boots the
-    /// node slot on the exact image id it was checked against (vm2-cluster S10b).
     pub async fn power_on_with(
         &self,
         id: &str,
@@ -153,7 +122,6 @@ impl SlotLifecycle {
             .await
     }
 
-    /// [`Self::power_on`] with a forced container rebuild (slot maintenance).
     pub(crate) async fn power_on_rebuilt(
         &self,
         id: &str,
@@ -186,13 +154,12 @@ impl SlotLifecycle {
             .filter(|v| v.truthy())
             .map(JsValue::to_js_string);
         if let Err(e) = self.deps.exit.boot(id, boot_kind(by), owner.as_deref()) {
-            // The controller may have marked `proxy_required`; mirror it to PG as is.
+            // ExitController may have written `proxy_required` to disk; mirror that change to PG.
             if let Some(cur) = self.read(id) {
                 self.mirror_upsert(&cur).await;
             }
             return Err(exit_error(e));
         }
-        // Node `bindVmProxy` always rewrites the record (same exit → same fields).
         self.patch(id, |record| {
             if recovery.is_some_and(|old| !same_owner(old, record)) {
                 return Patch::Skip;
@@ -302,7 +269,6 @@ impl SlotLifecycle {
         Ok(PoweredOn { vm: updated, boot })
     }
 
-    /// `POST /vms/:id/start`.
     pub(crate) async fn start_route(
         &self,
         id: &str,
@@ -310,11 +276,7 @@ impl SlotLifecycle {
         bind_subscription: bool,
         actor: &str,
     ) -> Result<Done, StepError> {
-        // H11-WDSTALE: an automatic boot (watchdog / activation revive) decides from a record
-        // snapshot taken before it queued; an operator stop that ran on this queue in between has
-        // already recorded `stopped`. Re-read here, on the slot's queue, and boot only a slot that
-        // is still recorded `running`. Recover's own power-on calls `power_on` directly and is not
-        // affected.
+        // Re-read on the slot queue for Auto boots so a queued watchdog revive cannot override an operator stop.
         if by == StartBy::Auto {
             let status = self
                 .read(id)
@@ -331,7 +293,6 @@ impl SlotLifecycle {
         let started = self.power_on(id, by, bind_subscription).await?;
         self.deps.watchdog.release_install_hold(id);
         if let Some(pending) = pending_auto_stop(&started.vm) {
-            // deadSlotReaper.cancelVmAutoStop({ clear: true }) / the inline fallback.
             if let Some(mut cur) = self.read(id) {
                 if pending_auto_stop(&cur).is_some() {
                     cur.remove("auto_stop");
@@ -366,7 +327,6 @@ impl SlotLifecycle {
         })
     }
 
-    /// `POST /vms/:id/stop`.
     pub(crate) async fn stop_route(&self, id: &str, actor: &str) -> Result<Done, StepError> {
         let initial = self
             .read(id)
@@ -379,7 +339,7 @@ impl SlotLifecycle {
                 halt.error.as_deref().unwrap_or("runtime stop failed"),
             ));
         }
-        // Re-read after the await: hot-path writes during the stop are kept.
+        // Re-read after await so hot-path record writes during stop are preserved.
         let mut vm = self.read(id).unwrap_or(initial);
         vm.set("status", "stopped");
         let have_rt = matches!(vm.get("runtime"), Some(JsValue::Object(_)));
@@ -449,17 +409,13 @@ impl SlotLifecycle {
         if !is_kvm_runtime(&value) && !is_host_runtime(&value) {
             self.deps.runtime.validate_machine(vm)?;
         }
-        // Runtime admission can bind a missing CRAG license during an authorized restart.
+        // Authorized restart (`bind_subscription`) can bind a missing CRAG license during admission.
         if !bind_subscription && !is_codex_vm(&value) {
             self.deps.runtime.check_crag_license(vm)?;
         }
         self.check_boot_exit(id, vm)
     }
 
-    /// `POST /vms/:id/restart` (afo/integration-ext.mjs:610-690): stop, record 关机
-    /// (`status: stopped`, runtime stopped, `schedule_off` reason `stopped` unless already
-    /// manually off), then `powerOnSlot({ by: 'restart' })` and release the kernel-install safety
-    /// hold. Unlike `/stop` it leaves a pending auto-stop and the lifecycle events alone.
     pub(crate) async fn restart_route(
         &self,
         id: &str,
@@ -498,9 +454,7 @@ impl SlotLifecycle {
                 record.set("runtime", rt);
             }
             migrate_schedule_record(record);
-            // Preserve an existing manual `schedule_off` (e.g. `manual` or default `disabled`)
-            // so the subsequent `power_on(StartBy::Restart)` does not mistake it for a transient
-            // restart-induced `stopped` off-state and silently re-enable scheduling.
+            // Preserve existing manual `schedule_off` so `power_on(Restart)` does not treat it as transient `stopped`.
             if record.get("schedule_off") != Some(&JsValue::Bool(true)) {
                 apply_schedule_off(record, true, Some("stopped"), now, true);
             } else {
@@ -525,22 +479,8 @@ impl SlotLifecycle {
         })
     }
 
-    /// H12-KVMREBOOT: the kernel watchdog's full VM reboot of a local KVM slot whose container runs
-    /// but whose guest kernel did not come back from a kernel restart (Node has no such step; its
-    /// watchdog only boots a slot whose container is gone). On the slot's queue:
-    ///
-    /// * re-read the record; not recorded `running` (an operator stop got in first) → 409
-    ///   `revive_not_running`, nothing touched (same rule as H11-WDSTALE);
-    /// * run the same read-only boot check as maintenance. If it refuses, keep the VM running
-    ///   and return the original error so the watchdog can log it and retry later;
-    /// * runtime stop (fails → 500 `runtime_stop_failed`). Unlike [`Self::restart_route`] the record
-    ///   is not marked `stopped` and `schedule_off` is left alone;
-    /// * `power_on(StartBy::Auto)`: the exit port's `boot(BootKind::Revive)` keeps the bound exit or
-    ///   refuses the boot, never rebinds; on success the kernel-install safety hold is released
-    ///   like a start;
-    /// * a failed check or power-on leaves the slot 不可调度 `runtime_start_failed` (detail: error code)
-    ///   unless it already carries a reason, so no traffic goes to a dead slot; the watchdog's
-    ///   healthy branch lifts that lock once the kernel answers again (`STALE_RUNTIME_LOCK_MS`).
+    /// Watchdog KVM reboot: aborts if not recorded `running` or boot-check fails; unlike `restart_route`,
+    /// leaves `status`/`schedule_off` untouched and marks `runtime_start_failed` on failure.
     pub(crate) async fn reboot_route(&self, id: &str) -> Result<Done, StepError> {
         let existing = self.read(id);
         let status = existing
@@ -605,8 +545,6 @@ impl SlotLifecycle {
         .await;
     }
 
-    /// `POST /vms/:id/reload` — the execution layer rewrites worker/kernel
-    /// configs and bounces the kernel; no record write here.
     pub(crate) async fn reload_route(&self, id: &str) -> Result<Done, StepError> {
         let vm = self
             .read(id)
@@ -622,7 +560,6 @@ impl SlotLifecycle {
         let mut extra = JsObject::new();
         extra.set("id", id);
         extra.set("action", r.action.clone());
-        // `reloadSlotReady`'s runtime view, for the panel's `{ id, reload }` answer.
         if let Some(rt) = &r.runtime {
             extra.set("runtime", rt.clone());
         }
@@ -633,8 +570,6 @@ impl SlotLifecycle {
         })
     }
 
-    /// `POST /vms/:id/recover`: stop → boot under a maintenance hold, then
-    /// diagnose, reset the watchdog budget and reopen 不可调度.
     pub(crate) async fn recover_route(&self, id: &str, internal: bool) -> Result<Done, StepError> {
         let r = self
             .recover_with(
@@ -652,10 +587,6 @@ impl SlotLifecycle {
         })
     }
 
-    /// `recoverSlot` with its options (call it on the slot's queue, like `withVmLock`). After a
-    /// successful report whose `post_verify` is not `{ ok: false }`, the scheduler is told and the
-    /// kernel-install safety hold released (the route's `resetVmCircuit` /
-    /// `releaseKernelInstallSafetyHold`, server.mjs:2056-2059).
     pub async fn recover_with(&self, id: &str, opts: RecoverOpts) -> Result<Recovered, StepError> {
         let RecoverOpts {
             internal,
@@ -745,8 +676,6 @@ impl SlotLifecycle {
         })
     }
 
-    /// `withSlotMaintenance`: maintenance hold with a unique tag, watchdog
-    /// hold, drain, the operation, then the previous hold restored.
     pub(crate) async fn with_maintenance<'a, F, Fut, T>(
         &'a self,
         id: &'a str,
@@ -768,8 +697,6 @@ impl SlotLifecycle {
         result
     }
 
-    /// First half of `withSlotMaintenance`: the tagged maintenance hold and the
-    /// watchdog hold. Returns the tag and the hold it replaced.
     pub async fn maintenance_enter(
         &self,
         id: &str,
@@ -789,7 +716,7 @@ impl SlotLifecycle {
                 } else {
                     current.cloned()
                 };
-                // Cancellation must be able to revoke this snapshot, even across restart.
+                // Persist suspended panel hold so cancellation can revoke it across restarts.
                 if let Some(hold) = previous.as_ref().filter(|h| panel_hold_id(h).is_some()) {
                     record.set(
                         "suspended_panel_hold",
@@ -811,8 +738,6 @@ impl SlotLifecycle {
         Ok((tag, previous))
     }
 
-    /// Second half: restore the previous hold (only if ours is still there) and
-    /// release the watchdog.
     pub async fn maintenance_leave(&self, id: &str, tag: &str, previous: Option<JsValue>) {
         let held = self.read(id).and_then(|v| {
             v.get("schedule_hold")
@@ -850,7 +775,7 @@ impl SlotLifecycle {
         self.deps.watchdog.release(id, tag);
     }
 
-    /// Leave nested maintenance in reverse order (innermost first, like Node's nesting).
+    /// Releases nested holds in reverse (innermost-first) order.
     pub(crate) async fn maintenance_leave_all(&self, held: Vec<(String, String, Option<JsValue>)>) {
         for (id, tag, prev) in held.into_iter().rev() {
             self.maintenance_leave(&id, &tag, prev).await;
@@ -870,12 +795,10 @@ impl SlotLifecycle {
             before_stop,
             verify_after,
         } = hooks;
-        // `beforeStop(getVm(projectRoot, id))` before the node / stop / start steps.
         if let Some(guard) = before_stop {
             guard(self.read(id)).await?;
         }
         let mut steps: Vec<JsObject> = Vec::new();
-        // `started` / per-step `ms` / `duration_ms` of the report (slot-recovery.mjs:575-704).
         let started = self.now();
         let mut step_t0 = started;
         let step = |steps: &mut Vec<JsObject>,
@@ -909,8 +832,6 @@ impl SlotLifecycle {
             steps.push(s);
             ok
         };
-        // Node slots (`vm.node_id`, never a host Codex slot): reconnect the link and rebuild the
-        // node's Docker bridge and this slot's relays first (`slot-recovery.mjs:636-651`).
         let mut proceed = true;
         let node_id = if is_host_codex_slot(&JsValue::Object(vm.clone())) {
             None
@@ -1020,10 +941,6 @@ impl SlotLifecycle {
             .await
     }
 
-    /// Settle, diagnose, watchdog reset and the report (`recoverSlot` after the steps).
-    /// `started` carries the report's `duration_ms` (P6); the one step added here is timed
-    /// from just before the watchdog reset, as Node does. `after` = (`!clearUnschedulable`,
-    /// `verifyAfter`).
     async fn recover_report(
         &self,
         id: &str,
@@ -1077,7 +994,6 @@ impl SlotLifecycle {
             } else {
                 "重启计数已清零"
             };
-            // Node times the watchdog step from just before the reset (P6), not from the settle.
             let mut step_t0 = self.now();
             if step(
                 &mut steps,
@@ -1086,7 +1002,7 @@ impl SlotLifecycle {
                 "重置自动恢复",
                 msg.into(),
             ) {
-                // The watchdog check is re-read after the reset; the old fault marker is gone.
+                // Re-read watchdog check after reset so the cleared fault marker is reflected.
                 diag_ok = !diagnosis
                     .checks
                     .iter()
@@ -1109,7 +1025,6 @@ impl SlotLifecycle {
             })
             .await;
         }
-        // `verifyAfter(getVm(projectRoot, id) || current)` only after a fully successful recover.
         let post_verify = match verify_after {
             Some(verify) if ok => Some(verify(Some(self.read(id).unwrap_or(current))).await),
             _ => None,
@@ -1122,8 +1037,6 @@ impl SlotLifecycle {
             JsValue::Array(steps.into_iter().map(JsValue::Object).collect()),
         );
         report.set("diagnosis_ok", diag_ok);
-        // The panel answers Node's `{ vm_id, ok, duration_ms, steps, diagnosis }`: after a watchdog
-        // reset Node re-derives `ok` / `first_failure` (`{ ...diagnosis, checks, ok, first_failure }`).
         report.set("duration_ms", (self.now() - started) as f64);
         let mut diag = diagnosis.raw.as_object().cloned().unwrap_or_default();
         if watchdog_reset {
@@ -1141,14 +1054,12 @@ impl SlotLifecycle {
     }
 }
 
-/// The recover options that travel into the operation (everything but `internal`).
 struct RecoverHooks {
     keep_unschedulable: bool,
     before_stop: Option<RecoverBeforeStop>,
     verify_after: Option<RecoverVerifyAfter>,
 }
 
-/// RFC 4122 v4 UUID text (`crypto.randomUUID()`).
 pub fn uuid_v4() -> String {
     let mut b = crate::util::random_bytes(16).unwrap_or_else(|_| vec![0u8; 16]);
     b[6] = (b[6] & 0x0f) | 0x40;

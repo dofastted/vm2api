@@ -1,13 +1,7 @@
-//! Pure-Rust zero-dependency cryptographic & hashing utilities matching Node's
-//! `node:crypto` (SHA-256, HMAC-SHA256, HKDF-SHA256), `xxh64.mjs` (XXH64),
-//! and arbitrary-precision unsigned arithmetic for 8-round Feistel Base62 IDs.
-
-/// FIPS 180-4 SHA-256 initial hash values.
 const SHA256_H0: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
-/// FIPS 180-4 SHA-256 round constants.
 const SHA256_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -122,7 +116,6 @@ pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     sha256(&outer)
 }
 
-/// RFC 5869 HKDF-SHA256 producing 32 bytes (matches `crypto.hkdfSync('sha256', ikm, salt, info, 32)`).
 pub(crate) fn hkdf_sha256_32(ikm: &[u8], salt: &[u8], info: &[u8]) -> [u8; 32] {
     let actual_salt = if salt.is_empty() {
         &[0u8; 32][..]
@@ -170,7 +163,6 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// XXH64 matching `src/lib/identity/xxh64.mjs` and Python `xxhash.xxh64(data, seed=...).intdigest()`.
 const PRIME64_1: u64 = 0x9e3779b185ebca87;
 const PRIME64_2: u64 = 0xc2b2ae3d27d4eb4f;
 const PRIME64_3: u64 = 0x165667b19e3779f9;
@@ -215,7 +207,6 @@ fn read_u32_le(buf: &[u8], offset: usize) -> u32 {
     ])
 }
 
-/// Streaming XXH64 hasher producing bit-identical results to [`xxh64`] with zero copies.
 pub(crate) struct Xxh64Hasher {
     seed: u64,
     total_len: u64,
@@ -401,8 +392,6 @@ pub(crate) fn xxh64(buf: &[u8], seed: u64) -> u64 {
     h64
 }
 
-/// Minimal arbitrary-precision unsigned integer (little-endian `u32` limbs)
-/// for exact `BigInt` parity on long fallback tool IDs in `tool-id-mapping`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct BigUint {
     limbs: Vec<u32>,

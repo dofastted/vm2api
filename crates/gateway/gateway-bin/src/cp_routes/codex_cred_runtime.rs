@@ -1423,7 +1423,7 @@ impl GatewaySlotCredRuntime {
         topology_resync(self.resync_wake.as_ref(), &self.gateway_store, reason);
     }
 
-    pub(super) fn siwc(&self) -> SiwcRuntime {
+    pub(crate) fn siwc(&self) -> SiwcRuntime {
         SiwcRuntime {
             project_root: self.project_root.clone(),
             vm_store: Arc::clone(&self.vm_store),

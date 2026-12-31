@@ -26,14 +26,12 @@ pub const DNS_RCODE_FORMERR: u8 = 1;
 pub const DNS_RCODE_SERVFAIL: u8 = 2;
 pub const DNS_RCODE_NXDOMAIN: u8 = 3;
 
-/// TTL clamping constants (exact parity with Go `worker/internal/egress/dns_cache.go`).
 pub const DNS_CACHE_MAX_FRESH_MS: u64 = 10 * 60 * 1000;
 pub const DNS_CACHE_STALE_FOR_MS: u64 = 60 * 60 * 1000;
 pub const DNS_CACHE_STALE_TTL_SEC: u32 = 30;
 pub const DNS_CACHE_MAX_NEGATIVE_MS: u64 = 60 * 1000;
 pub const DNS_REFRESH_TIMEOUT_MS: u64 = 15_000;
 
-/// Per-exit `domain_forward` association bounds (parity with Go `domain_forward.go`).
 pub const DOMAIN_ASSOC_FLOOR_MS: u64 = 5 * 1000;
 pub const DOMAIN_ASSOC_CAP_MS: u64 = 60 * 60 * 1000;
 
@@ -88,7 +86,6 @@ pub struct ParsedDnsMessage {
     pub additionals: Vec<DnsRecordMeta>,
 }
 
-/// Safe RFC 1035 wire parser with pointer-loop and bounds protection.
 pub fn parse_dns_message(pkt: &[u8]) -> Result<ParsedDnsMessage, ProxyError> {
     if pkt.len() < 12 {
         return Err(ProxyError::Dns(format!(
@@ -186,7 +183,6 @@ pub fn parse_dns_message(pkt: &[u8]) -> Result<ParsedDnsMessage, ProxyError> {
     })
 }
 
-/// Decode a compressed or uncompressed DNS name into lowercase FQDN with trailing `.` (or `.` for root).
 pub fn decode_dns_name(pkt: &[u8], start: usize) -> Result<(String, usize), ProxyError> {
     let mut labels = String::new();
     let mut pos = start;
@@ -251,7 +247,6 @@ pub fn decode_dns_name(pkt: &[u8], start: usize) -> Result<(String, usize), Prox
     Ok((labels, next_after_name.unwrap_or(pos + 1)))
 }
 
-/// Encode an uncompressed DNS domain name onto `out`.
 pub fn encode_dns_name(name: &str, out: &mut Vec<u8>) -> Result<(), ProxyError> {
     let trimmed = name.trim().trim_end_matches('.');
     if trimmed.is_empty() {
@@ -274,7 +269,6 @@ pub fn encode_dns_name(name: &str, out: &mut Vec<u8>) -> Result<(), ProxyError> 
     Ok(())
 }
 
-/// Build a `SERVFAIL` response mirroring header ID, OpCode, RD, and Questions.
 pub fn build_servfail(query: &[u8]) -> Option<Vec<u8>> {
     let parsed = parse_dns_message(query).ok()?;
     let mut out = Vec::with_capacity(query.len().min(512));
@@ -292,7 +286,6 @@ pub fn build_servfail(query: &[u8]) -> Option<Vec<u8>> {
     out.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
     out.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
     for q in &parsed.questions {
-        // Re-encode uncompressed name in case question used compression pointers.
         if encode_dns_name(&q.name_lower, &mut out).is_err() {
             return None;
         }
@@ -302,10 +295,7 @@ pub fn build_servfail(query: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Evaluate `dns_empty_types` override (exact parity with Go `server.go:739-767`).
-/// - All questions in `empty_types` -> `NOERROR` empty reply (`AD=0`, `RA=1`, preserving `RD`/`CD`).
-/// - Mixed questions (some in `empty_types`, some not) -> `FORMERR` empty reply so no overridden
-///   type leaks upstream.
+/// Returns `NOERROR` if all questions match `empty_types`, or `FORMERR` on mixed queries so nothing leaks upstream.
 pub fn maybe_empty_type_override(
     query: &[u8],
     empty_types: &[u16],
@@ -347,7 +337,6 @@ pub fn maybe_empty_type_override(
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
-    // Copy raw question bytes when safe (single/uncompressed questions preserve caller casing).
     for q in &parsed.questions {
         if has_pointer(&query[q.wire_start..q.name_wire_end]) {
             encode_dns_name(&q.name_lower, &mut out)?;
@@ -375,7 +364,6 @@ fn has_pointer(name_wire: &[u8]) -> bool {
     false
 }
 
-/// Cache and cold-miss singleflight key inside one `ExitState`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DnsCacheKey {
     pub name_lower: CompactString,
@@ -389,7 +377,6 @@ pub struct DnsCacheKey {
     pub opt_flags: u32,
 }
 
-/// Extract cache key for a plain single-question standard query (parity with Go `dnsQueryKey`).
 pub fn extract_query_key(query: &[u8]) -> Option<(ParsedDnsMessage, DnsCacheKey)> {
     let parsed = parse_dns_message(query).ok()?;
     if parsed.header.qr
@@ -423,7 +410,6 @@ pub fn extract_query_key(query: &[u8]) -> Option<(ParsedDnsMessage, DnsCacheKey)
     Some((parsed, key))
 }
 
-/// Stamp caller query ID and RD bit onto a DNS reply packet (and copy question casing if same length).
 pub fn restamp_reply_for_query(
     reply: &[u8],
     query: &[u8],
@@ -454,8 +440,6 @@ pub fn restamp_reply_for_query(
 #[derive(Clone)]
 struct CachedReply {
     wire: Vec<u8>,
-    /// `(ttl_offset, original_ttl)` for every non-OPT RR so TTL clamping is O(rr_count)
-    /// without re-serializing arbitrary record types.
     ttl_slots: Vec<(usize, u32)>,
     expires_ms: u64,
     stale_until_ms: u64,
@@ -469,9 +453,7 @@ struct LruCacheInner {
     entries: HashMap<DnsCacheKey, CachedReply>,
 }
 
-/// Per-exit bounded LRU DNS cache coordinated with a node-global entry cap.
-/// **Never calls `clear()`** — strictly evicts expired entries first, then the single
-/// least-recently-used entry.
+/// Bounded per-exit LRU + global cap; never calls `clear()`, evicting expired then single LRU entry.
 pub struct DnsCache {
     inner: Mutex<LruCacheInner>,
     global_count: Arc<AtomicUsize>,
@@ -499,7 +481,6 @@ impl DnsCache {
         self.len() == 0
     }
 
-    /// Look up a cached reply. Returns `(wire_reply, is_stale)`.
     pub fn lookup(
         &self,
         key: &DnsCacheKey,
@@ -564,7 +545,6 @@ impl DnsCache {
         }
     }
 
-    /// Store a validated upstream response if cacheable. Returns number of evictions performed.
     pub fn store(&self, key: DnsCacheKey, query_id: u16, reply: &[u8], now_ms: u64) -> u64 {
         let Ok(parsed) = parse_dns_message(reply) else {
             return 0;
@@ -640,7 +620,6 @@ impl DnsCache {
         }
 
         let mut evicted = 0u64;
-        // Evict expired entries first before touching live LRU entries.
         if inner.entries.len() >= inner.max_entries
             || self.global_count.load(Ordering::Relaxed) >= self.global_max
         {
@@ -653,7 +632,6 @@ impl DnsCache {
             }
         }
 
-        // Evict strictly the single least-recently-used entry (never clear()!).
         while inner.entries.len() >= inner.max_entries {
             if let Some(oldest_key) = inner
                 .entries
@@ -669,7 +647,6 @@ impl DnsCache {
             }
         }
 
-        // Enforce node-global cap across all exits.
         if self.global_count.load(Ordering::Relaxed) >= self.global_max {
             if let Some(oldest_key) = inner
                 .entries
@@ -681,7 +658,6 @@ impl DnsCache {
                 self.global_count.fetch_sub(1, Ordering::Relaxed);
                 evicted += 1;
             } else {
-                // Global cap reached solely by other exits; skip storing cleanly.
                 return evicted;
             }
         }
@@ -708,7 +684,6 @@ fn min_rr_ttl(rrs: &[DnsRecordMeta]) -> Option<u32> {
         .min()
 }
 
-/// RFC 2308 negative TTL: `min(SOA RR TTL, SOA.MINIMUM)`.
 fn negative_soa_ttl(pkt: &[u8], authorities: &[DnsRecordMeta]) -> Option<u32> {
     for rr in authorities {
         if rr.rtype != DNS_TYPE_SOA {
@@ -721,7 +696,6 @@ fn negative_soa_ttl(pkt: &[u8], authorities: &[DnsRecordMeta]) -> Option<u32> {
         let Ok((_, after_rname)) = decode_dns_name(pkt, after_mname) else {
             continue;
         };
-        // SOA fixed fields: SERIAL(4), REFRESH(4), RETRY(4), EXPIRE(4), MINIMUM(4) = 20 bytes.
         if after_rname + 20 > end {
             continue;
         }
@@ -744,7 +718,6 @@ struct FlightSlot {
     result: Mutex<Option<FlightResult>>,
 }
 
-/// Per-exit cold-miss singleflight keyed by `(qname_lower, qtype, qclass, flags)`.
 #[derive(Default)]
 pub struct DnsSingleflight {
     inflight: Mutex<HashMap<DnsCacheKey, Arc<FlightSlot>>>,
@@ -781,8 +754,6 @@ impl DnsSingleflight {
         Self::default()
     }
 
-    /// Run `f` once for concurrent callers sharing `key`.
-    /// Returns `(result, was_coalesced)`.
     pub async fn execute<F, Fut>(
         &self,
         key: DnsCacheKey,
@@ -847,7 +818,6 @@ struct DomainTableInner {
     by_ip: HashMap<IpAddr, DomainSlot>,
 }
 
-/// Outcome of looking up an observed `IP -> hostname` mapping for `domain_forward`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DomainRewrite {
     Literal(String),
@@ -860,12 +830,6 @@ pub enum DomainRewrite {
     },
 }
 
-/// Per-exit bounded LRU observed DNS `IP -> hostname` table for `domain_forward`.
-///
-/// Lifts Go's shared-mode ban by living strictly inside each `ExitState`.
-/// Unique mappings rewrite directly; shared/ambiguous IPs return all observed
-/// candidate hostnames so the TCP path can disambiguate via TLS SNI / HTTP Host
-/// or fall back cleanly to the literal IP instead of failing closed with RST.
 pub struct DomainTable {
     inner: Mutex<DomainTableInner>,
 }
@@ -971,11 +935,6 @@ impl DomainTable {
         }
     }
 
-    /// Resolve `ip:port` against this exit's observed DNS associations.
-    /// Lazily prunes only the matched `ip` slot (O(1) hot path; full-table prune runs only on capacity).
-    /// - 0 names or non-IP -> `DomainRewrite::Literal(dest)`
-    /// - 1 name -> `DomainRewrite::Unique(hostname:port)`
-    /// - >=2 distinct fresh names -> `DomainRewrite::Ambiguous { candidates, .. }`
     pub fn resolve(&self, dest: &str, now_ms: u64) -> DomainRewrite {
         let Ok((host, port)) = crate::config::split_host_port(dest) else {
             return DomainRewrite::Literal(dest.to_owned());
@@ -1013,8 +972,6 @@ impl DomainTable {
         }
     }
 
-    /// Rewrite `ip:port` to `hostname:port` when uniquely associated within this exit.
-    /// Returns `Err(ProxyError::AmbiguousDomain)` when >=2 distinct fresh names map to the IP.
     pub fn rewrite(&self, dest: &str, now_ms: u64) -> Result<String, ProxyError> {
         match self.resolve(dest, now_ms) {
             DomainRewrite::Literal(d) | DomainRewrite::Unique(d) => Ok(d),
@@ -1072,8 +1029,6 @@ fn normalize_domain_name(name: &str) -> String {
     s.to_owned()
 }
 
-/// Resolve a raw DNS query through `dialer` using the exit's sticky preferred upstream
-/// chain (DoH via `rustls` + DNS-over-TCP fallback; NEVER direct plaintext UDP).
 pub async fn resolve_upstream_chain(
     dialer: &ProxyDialer,
     tls_config: &Arc<rustls::ClientConfig>,
@@ -1118,8 +1073,7 @@ pub async fn resolve_upstream_chain(
                 return Ok(reply);
             }
             Ok(Err(ProxyError::TlsVerifyFailed(msg))) => {
-                // Fail closed immediately on suspected TLS MITM — NEVER silently
-                // downgrade to plaintext DNS-over-TCP fallback upstreams!
+                // Fail closed on suspected TLS MITM — never downgrade to plaintext DNS-over-TCP.
                 return Err(ProxyError::TlsVerifyFailed(msg));
             }
             Ok(Err(ProxyError::AuthFailed(msg))) => {
@@ -1428,8 +1382,6 @@ fn try_decode_chunked(buf: &[u8], max_bytes: usize) -> Result<Option<Vec<u8>>, P
     }
 }
 
-/// Determine maximum UDP DNS response size advertised by `query`
-/// (512 bytes for plain RFC 1035, or `max(512, OPT.rclass)` per RFC 6891 §6.2.3).
 pub fn udp_max_payload_size(query: &[u8]) -> usize {
     let Ok(parsed) = parse_dns_message(query) else {
         return 512;
@@ -1442,9 +1394,6 @@ pub fn udp_max_payload_size(query: &[u8]) -> usize {
         .unwrap_or(512)
 }
 
-/// If a UDP DNS response exceeds `max_len`, emit a minimal RFC 1035 truncated reply
-/// with `TC=1` (`0x0200`) and zero answer/authority/additional sections so the client
-/// retries cleanly over DNS-over-TCP.
 pub fn truncate_dns_udp(reply: Vec<u8>, max_len: usize) -> Vec<u8> {
     let cap = max_len.max(512);
     if reply.len() <= cap || reply.len() < 12 {
@@ -1480,8 +1429,6 @@ pub fn truncate_dns_udp(reply: Vec<u8>, max_len: usize) -> Vec<u8> {
     out
 }
 
-/// Classify `rustls` handshake errors so certificate / MITM failures surface as
-/// `ProxyError::TlsVerifyFailed` (driving immediate `QUARANTINED`).
 pub fn classify_tls_io_error(err: std::io::Error, host: &str) -> ProxyError {
     let is_cert_err = err
         .get_ref()

@@ -276,14 +276,12 @@ fn responses_video_callbacks_survive_json_sse_and_websocket_once_in_order() {
                 let read_done = if mode == "compact" {
                     read.clone()
                 } else {
-                    // The terminal envelope supplies the missing call_id and read options.
                     json!({"type":"video_read_call","status":"completed"})
                 };
                 frames.extend([
                     json!({"type":"response.output_item.added","output_index":0,"item":metadata}),
                     json!({"type":"response.output_item.added","output_index":1,
                         "item":{"type":"video_read_call","id":"vr_1","status":"in_progress"}}),
-                    // A later message can arrive before either video callback completes.
                     json!({"type":"response.output_item.done","output_index":2,"item":message}),
                     json!({"type":"response.output_item.done","item_id":"vr_1","item":read_done}),
                     json!({"type":"response.output_item.done","output_index":0,
@@ -748,7 +746,6 @@ fn codex_oauth_builder_enforces_c2_field_omissions_fast_alias_mid_turn_developer
         },
     ];
 
-    // User -> Assistant (sealed reasoning + text + tool_call) -> User (tool_result with image!) -> MidTurn -> User
     req.items = vec![
         FlatItem::user_text(0, "Take screenshot and check status"),
         FlatItem {
@@ -817,7 +814,6 @@ fn codex_oauth_builder_enforces_c2_field_omissions_fast_alias_mid_turn_developer
         FlatItem::user_text(2, "What is on the screen?"),
     ];
 
-    // Caller set sampling & token limits that Codex OAuth MUST hard-omit (C2)
     req.params.temperature = Some(0.7);
     req.params.max_tokens = Some(16384);
     req.params.effort = Some(CompactString::const_new("xhigh"));
@@ -831,7 +827,6 @@ fn codex_oauth_builder_enforces_c2_field_omissions_fast_alias_mid_turn_developer
     req.passthrough.previous_response_id = Some("resp_prev_1".to_owned());
     req.after_parse();
 
-    // Mark `screenshot` schema as unsatisfiable in `UnfitFeatureCache` -> must downgrade to `strict: false`
     let cache = Arc::new(UnfitFeatureCache::default());
     mark_unsatisfiable_tool_schema(
         &cache,
@@ -878,7 +873,6 @@ fn codex_oauth_builder_enforces_c2_field_omissions_fast_alias_mid_turn_developer
     let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-7");
     let outbound = builder.fill(&draft, &ctx).unwrap();
 
-    // 1) Fast alias mapped to base model + `service_tier: "priority"`, stream=true, store=false
     assert_eq!(outbound.payload.model, "openai/gpt-5.4");
     assert_eq!(outbound.payload.service_tier.as_deref(), Some("priority"));
     assert!(outbound.payload.stream);
@@ -891,14 +885,11 @@ fn codex_oauth_builder_enforces_c2_field_omissions_fast_alias_mid_turn_developer
     assert_eq!(outbound.payload.tool_choice, Some(json!("required")));
     assert_eq!(outbound.payload.tools[0]["strict"], json!(false));
 
-    // 2) Serialized JSON strictly omits temperature & max_*tokens
     let serialized = serde_json::to_string(&outbound.payload).unwrap();
     assert!(!serialized.contains("temperature"));
     assert!(!serialized.contains("max_tokens"));
     assert!(!serialized.contains("max_output_tokens"));
 
-    // 3) `input` is a flat array preserving reasoning encrypted_content, function_call,
-    //    mid-turn developer item, function_call_output, and promoted image in following user message!
     assert_eq!(outbound.payload.input[0]["role"], "user");
     assert_eq!(outbound.payload.input[1]["type"], "reasoning");
     assert_eq!(
@@ -918,7 +909,6 @@ fn codex_oauth_builder_enforces_c2_field_omissions_fast_alias_mid_turn_developer
         "What is on the screen?"
     );
 
-    // 4) `kin-codex-kernel` UDS envelope contract verified
     assert_eq!(
         outbound.endpoint_path.as_str(),
         "/internal/v1/codex/responses"
@@ -975,9 +965,6 @@ fn native_responses_preserves_persistent_effort_in_codex_kernel_envelope() {
 
 #[test]
 fn converted_dialects_still_omit_reasoning_when_thinking_is_disabled() {
-    // Only the native Responses dialect carries the persistent tier. A converted request
-    // whose thinking is disabled must keep omitting `reasoning` even when a stray
-    // `reasoning.effort: "disabled"` rides along in the passthrough extras.
     let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-8");
     for proto in [
         WireProtocol::Anthropic,
@@ -1077,7 +1064,6 @@ fn responses_generated_artifacts_survive_stream_and_aggregate() {
                 .count(),
             1
         );
-        // Cross-protocol safety: OpenAI Responses annotations must not leak into Anthropic wire output.
         use gateway_proto::wire::ClientStreamEncoder;
         use gateway_proto::wire::anthropic::{AnthropicResponseRenderer, AnthropicStreamEncoder};
         let mut ant_enc = AnthropicStreamEncoder::new();
@@ -1198,12 +1184,10 @@ fn responses_decoder_streams_sealed_reasoning_tools_usage_and_guards_mismatch() 
 
     assert_eq!(collected.message_id, "resp_abc");
     assert_eq!(collected.stop_reason, FlatStopReason::ToolUse);
-    // Iron Rule 6: 500 inclusive input - 300 cached = 200 uncached input_tokens!
     assert_eq!(collected.usage.input_tokens, Some(200));
     assert_eq!(collected.usage.cache_read_input_tokens, Some(300));
     assert_eq!(collected.usage.output_tokens, Some(80));
     assert_eq!(collected.usage.reasoning_tokens, Some(30));
-    // Visible thinking + sealed encrypted_content merged into one block, plus text and tool_call!
     assert_eq!(collected.blocks.len(), 3);
     assert!(matches!(
         &collected.blocks[0],
@@ -1218,7 +1202,6 @@ fn responses_decoder_streams_sealed_reasoning_tools_usage_and_guards_mismatch() 
         } if t == "Step 1" && id == "rs_1" && enc == "cipher_xyz"
     ));
 
-    // Now test `tool_arguments_mismatch` protocol guard!
     let mut bad_dec = ResponsesUpstreamEventDecoder::new();
     let mut bad_events = Vec::new();
     bad_dec
@@ -1248,8 +1231,6 @@ fn responses_decoder_streams_sealed_reasoning_tools_usage_and_guards_mismatch() 
         FlatStreamEvent::Error(err) if err.code == "tool_arguments_mismatch"
     )));
 
-    // Regression (#41 P0-1): `response.output_item.added` carrying non-empty `arguments` followed
-    // by `.delta` + `.done` MUST NOT double-emit arguments or trigger `tool_arguments_mismatch`!
     let mut replay_dec = ResponsesUpstreamEventDecoder::new();
     let mut replay_events = Vec::new();
     for ev_json in [
@@ -1279,9 +1260,6 @@ fn responses_decoder_streams_sealed_reasoning_tools_usage_and_guards_mismatch() 
         gateway_ir::FlatBlock::ToolCall { args_json, .. } if args_json == "{\"cmd\":\"pwd\"}"
     ));
 
-    // Regression (#43 P0-1 & P1-2): User-side `SealedBlob::Opaque(OpenAiResponses)` (`tool_search_output`,
-    // `item_reference`) round-trips intact in `build_responses_instructions_and_input`, and `serde_json`
-    // `preserve_order` retains non-alphabetical JSON object key ordering!
     let ordered_val: Value =
         serde_json::from_str(r#"{"success":true,"repositories":[{"z":1,"a":2}]}"#).unwrap();
     assert_eq!(
@@ -1433,8 +1411,6 @@ fn responses_decoder_streams_sequential_multi_tool_calls_immediately_after_outpu
             "item_id": "fc_0",
             "arguments": "{\"path\":\"a.rs\"}"
         }),
-        // OpenAI emits `output_item.done` immediately after `function_call_arguments.done`;
-        // this must NOT re-pin `open_tool_slot` to the already-closed slot 0.
         json!({
             "type": "response.output_item.done",
             "output_index": 0,
@@ -1460,7 +1436,6 @@ fn responses_decoder_streams_sequential_multi_tool_calls_immediately_after_outpu
     );
 
     out.clear();
-    // Second tool call must stream immediately BEFORE `response.completed` arrives.
     for chunk in [
         json!({
             "type": "response.output_item.added",
@@ -1510,7 +1485,6 @@ fn responses_decoder_streams_sequential_multi_tool_calls_immediately_after_outpu
 
 #[test]
 fn resolve_codex_fast_alias_handles_multibyte_utf8_without_panicking() {
-    // `'型'` spans bytes 7..10 in `"gpt-模型abc"` (len = 13 -> 13 - 5 = 8 mid-codepoint).
     assert_eq!(
         resolve_codex_fast_alias("openai/gpt-模型abc"),
         ("openai/gpt-模型abc".to_owned(), None)
@@ -1521,10 +1495,6 @@ fn resolve_codex_fast_alias_handles_multibyte_utf8_without_panicking() {
     );
 }
 
-/// Issue #4128 + official Codex `AudioReference` (`codex-rs/protocol/src/models.rs`):
-/// inline audio is `{type: input_audio, audio_url: data:<canonical>;base64,..}` and uploaded
-/// audio is `{type: input_audio, file_id}`; the Chat-style `{input_audio: {data, format}}`
-/// shape is not what Codex Responses accepts.
 #[test]
 fn flat_media_audio_renders_as_official_codex_input_audio() {
     let audio = |media_type: &str, source: MediaSource| FlatMedia {
@@ -1540,7 +1510,6 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
         media_options: None,
     };
 
-    // 1) Inline base64 WAV -> canonical `audio_url` data URL; no Chat-style nested object.
     let wav = flat_media_to_responses_part(&audio(
         "audio/x-wav",
         MediaSource::Base64 {
@@ -1551,7 +1520,6 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
     assert_eq!(wav["audio_url"], "data:audio/wav;base64,UklGRg==");
     assert!(wav.get("input_audio").is_none());
 
-    // 2) The `data:` header MIME wins and is canonicalized (`audio/mp3` -> `audio/mpeg`).
     let mp3 = flat_media_to_responses_part(&audio(
         "application/octet-stream",
         MediaSource::Base64 {
@@ -1573,7 +1541,6 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
         assert_eq!(part["audio_url"], format!("data:{canonical};base64,AAAA"));
     }
 
-    // 3) Formats outside the official five become the official text placeholder.
     let flac = flat_media_to_responses_part(&audio(
         "audio/flac",
         MediaSource::Base64 {
@@ -1582,7 +1549,6 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
     ));
     assert_eq!(flac["type"], "input_text");
     assert_eq!(flac["text"], CODEX_UNSUPPORTED_AUDIO_FORMAT_PLACEHOLDER);
-    // ...and a malformed base64 payload never reaches upstream as `input_audio`.
     let broken = flat_media_to_responses_part(&audio(
         "audio/wav",
         MediaSource::Base64 {
@@ -1591,7 +1557,6 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
     ));
     assert_eq!(broken["text"], CODEX_AUDIO_PROCESSING_ERROR_PLACEHOLDER);
 
-    // 4) Uploaded audio keeps `input_audio` with `file_id` (not the `input_file` fallback).
     let uploaded = flat_media_to_responses_part(&audio(
         "audio/wav",
         MediaSource::FileId {
@@ -1603,7 +1568,6 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
         json!({"type": "input_audio", "file_id": "file_abc"})
     );
 
-    // 5) Remote audio URLs have no `input_audio` form; they keep the `input_file` shape.
     let remote = flat_media_to_responses_part(&audio(
         "audio/wav",
         MediaSource::Url {
@@ -1613,7 +1577,6 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
     assert_eq!(remote["type"], "input_file");
     assert_eq!(remote["file_url"], "https://e.test/a.wav");
 
-    // 6) Video has no Responses `input_video`; inline video rides `input_file` with a name.
     let video = flat_media_to_responses_part(&FlatMedia {
         kind: MediaKind::Video,
         ..audio(
@@ -1627,7 +1590,6 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
     assert_eq!(video["filename"], "video.mov");
     assert_eq!(video["file_data"], "data:video/quicktime;base64,AAAA");
 
-    // 5) Images and documents are untouched by this arm.
     let img = flat_media_to_responses_part(&FlatMedia {
         kind: MediaKind::Image,
         media_type: CompactString::const_new("image/png"),
@@ -1660,10 +1622,6 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
     assert_eq!(doc["type"], "input_file");
 }
 
-/// Production entry (wire parser -> `CodexOAuthBuilder::fill`) for every inbound audio form:
-/// official Codex Responses `{audio_url}` / `{file_id}` in a user message and inside
-/// `function_call_output`, legacy Chat-style `{input_audio: {data, format}}`, and OpenAI Chat
-/// `input_audio` / `audio` alias / `file` audio attachments.
 #[test]
 fn codex_oauth_audio_round_trips_official_shapes_from_responses_and_chat_wire() {
     use gateway_proto::wire::InboundParser;
@@ -1776,7 +1734,6 @@ fn codex_oauth_preserves_parallel_tool_calls_false_for_responses_lite_without_to
     let draft = AttemptDraft::from_shared(Arc::new(req));
     let ctx = SlotContext::new(TargetChannel::CodexOAuth, "vm-1");
 
-    // Header supplied via `extra_fields["inbound_headers"]` preserves explicit `false`.
     let builder = CodexOAuthBuilder::new();
     let out = builder.fill(&draft, &ctx).unwrap();
     assert_eq!(out.payload.tools.len(), 0);
@@ -1788,7 +1745,6 @@ fn codex_oauth_preserves_parallel_tool_calls_false_for_responses_lite_without_to
         Some("true")
     );
 
-    // Header supplied via `envelope_config.inbound_headers` also preserves explicit `false`.
     let mut req_http = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::OpenAiResponses,
         "gpt-5.4",
@@ -1807,7 +1763,6 @@ fn codex_oauth_preserves_parallel_tool_calls_false_for_responses_lite_without_to
         .unwrap();
     assert_eq!(out_http.payload.parallel_tool_calls, Some(false));
 
-    // Without the lite header (or when `parallel_tool_calls: true`), empty tools still omits it.
     let mut req_plain = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::OpenAiResponses,
         "gpt-5.4",
@@ -1919,8 +1874,6 @@ fn codex_response_failed_classifies_input_codes_without_message_matching() {
 
 #[test]
 fn responses_decoder_finish_fails_closed_on_truncated_stream_without_terminal_event() {
-    // Clean EOF after partial output without `response.completed` / `incomplete` / `failed`
-    // must return `Err(DecodeError::MalformedFrame(_))` without fabricating `Stop`.
     let mut trunc = ResponsesUpstreamEventDecoder::new();
     let mut events = Vec::new();
     trunc
@@ -1948,12 +1901,10 @@ fn responses_decoder_finish_fails_closed_on_truncated_stream_without_terminal_ev
             .any(|e| matches!(e, FlatStreamEvent::Stop { .. }))
     );
 
-    // Empty stream with no activity returns `Ok(())`.
     let mut empty = ResponsesUpstreamEventDecoder::new();
     let mut empty_events = Vec::new();
     empty.finish(&mut empty_events).unwrap();
 
-    // Stream terminated by `response.failed` returns `Ok(())` (error already emitted).
     let mut failed = ResponsesUpstreamEventDecoder::new();
     let mut failed_events = Vec::new();
     failed
@@ -2048,7 +1999,6 @@ fn codex_oauth_preserves_custom_tools_tool_choice_history_and_decodes_custom_too
     let draft = AttemptDraft::from_shared(Arc::new(norm.clone()));
     let outbound = builder.fill(&draft, &ctx).unwrap();
 
-    // 1. Outbound tools preserve freeform `"type": "custom"` (without bogus `parameters` / `strict`).
     assert_eq!(
         outbound.payload.tools[0],
         json!({ "type": "custom", "name": "exec" })
@@ -2064,7 +2014,6 @@ fn codex_oauth_preserves_custom_tools_tool_choice_history_and_decodes_custom_too
     );
     assert_eq!(outbound.payload.tools[2]["type"], "function");
 
-    // 2. Outbound `tool_choice` preserves `"type": "custom"` (and inside `allowed_tools`).
     assert_eq!(
         outbound.payload.tool_choice,
         Some(json!({ "type": "custom", "name": "exec" }))
@@ -2089,8 +2038,6 @@ fn codex_oauth_preserves_custom_tools_tool_choice_history_and_decodes_custom_too
         }))
     );
 
-    // 3. Outbound `input` history preserves `custom_tool_call` + `custom_tool_call_output`,
-    // even on a later turn where `tools` is omitted.
     assert_eq!(
         outbound.payload.input[1],
         json!({
@@ -2126,8 +2073,6 @@ fn codex_oauth_preserves_custom_tools_tool_choice_history_and_decodes_custom_too
         "custom_tool_call_output"
     );
 
-    // 4. End-to-end upstream Codex SSE `custom_tool_call` -> `ResponsesUpstreamEventDecoder`
-    // -> `OpenAiResponsesStreamEncoder` & `OpenAiResponsesResponseRenderer`.
     let upstream_frames = [
         json!({
             "type": "response.created",
@@ -2368,7 +2313,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
     let norm = OpenAiResponsesWireParser
         .parse_normalized(&raw_req, &HeaderMap::new())
         .unwrap();
-    // Flat qualified tool names remain intact for cross-protocol upstreams (Anthropic/Chat/Gemini).
     assert_eq!(norm.tools[0].name, "collaboration__spawn_agent");
     assert_eq!(norm.tools[1].name, "collaboration__list_agents");
     assert_eq!(norm.tools[2].name, "clock__sleep");
@@ -2396,7 +2340,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
         .fill(&AttemptDraft::from_shared(Arc::new(norm.clone())), &ctx)
         .unwrap();
 
-    // 1. Outbound `text` config preserves both `verbosity` and `format` (`json_schema`).
     let text_cfg = outbound
         .payload
         .text
@@ -2407,7 +2350,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
     assert_eq!(text_cfg["format"]["name"], "risk_verdict");
     assert_eq!(text_cfg["format"]["strict"], true);
 
-    // 2. Outbound `tools` preserves `type: "namespace"` grouping + `description` + unqualified inner names.
     assert_eq!(outbound.payload.tools.len(), 3);
     assert_eq!(outbound.payload.tools[0]["type"], "namespace");
     assert_eq!(outbound.payload.tools[0]["name"], "collaboration");
@@ -2428,7 +2370,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
     assert_eq!(outbound.payload.tools[2]["type"], "function");
     assert_eq!(outbound.payload.tools[2]["name"], "read_file");
 
-    // 3. Outbound `tool_choice` preserves `namespace` + unqualified `name` (direct and allowed_tools).
     assert_eq!(
         outbound.payload.tool_choice,
         Some(json!({
@@ -2460,8 +2401,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
         }))
     );
 
-    // 4. Outbound `input` preserves `message.phase`, keeps distinct phases separate, and
-    // preserves `function_call.namespace` even when `tools` is omitted on follow-up turns.
     assert_eq!(outbound.payload.input[1]["type"], "message");
     assert_eq!(outbound.payload.input[1]["phase"], "commentary");
     assert_eq!(outbound.payload.input[2]["type"], "function_call");
@@ -2481,7 +2420,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
     assert_eq!(toolless_out.payload.input[2]["name"], "spawn_agent");
     assert_eq!(toolless_out.payload.input[2]["namespace"], "collaboration");
 
-    // 5. Upstream Responses SSE -> decoder -> downstream SSE/WS/JSON + cross-protocol renderers.
     let real_rs_id = "rs_0a1b2c3d4e5f67890123456789abcdef0123456789abcdef01";
     let upstream_frames = [
         json!({
@@ -2567,7 +2505,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
             "item_id": "fc_up_1",
             "delta": "{\"message\":\"run\"}"
         }),
-        // Intentionally omit `namespace` on `.done` to verify it does not clobber qualified slot name.
         json!({
             "type": "response.function_call_arguments.done",
             "output_index": 2,
@@ -2588,7 +2525,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
                 "status": "completed"
             }
         }),
-        // Phase delivered only on `output_item.done` (not `output_item.added`).
         json!({
             "type": "response.output_item.added",
             "output_index": 3,
@@ -2650,7 +2586,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
         }
     }
 
-    // Single merged reasoning item with real upstream `rs_*` ID on added + done + completed!
     let reasoning_added: Vec<&Value> = frames
         .iter()
         .filter(|f| f["type"] == "response.output_item.added" && f["item"]["type"] == "reasoning")
@@ -2690,14 +2625,12 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
     assert_eq!(out_items[3]["type"], "message");
     assert_eq!(out_items[3]["phase"], "final_answer");
 
-    // Commentary phase also present on `output_item.added`.
     let msg_added: Vec<&Value> = frames
         .iter()
         .filter(|f| f["type"] == "response.output_item.added" && f["item"]["type"] == "message")
         .collect();
     assert_eq!(msg_added[0]["item"]["phase"], "commentary");
 
-    // Function call namespace also present on `output_item.added`.
     let fc_added = frames
         .iter()
         .find(|f| f["type"] == "response.output_item.added" && f["item"]["type"] == "function_call")
@@ -2705,7 +2638,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
     assert_eq!(fc_added["item"]["name"], "spawn_agent");
     assert_eq!(fc_added["item"]["namespace"], "collaboration");
 
-    // Non-streaming Responses renderer preserves all 4 items identically.
     let collected = col.finish().unwrap();
     let rendered = OpenAiResponsesResponseRenderer
         .render_with_responses_context(&collected, &BTreeSet::new(), &ns_map)
@@ -2725,8 +2657,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
     assert_eq!(r_out[3]["type"], "message");
     assert_eq!(r_out[3]["phase"], "final_answer");
 
-    // Cross-protocol Anthropic & Gemini non-streaming renderers still keep visible thinking
-    // summary text when `FlatBlock::Thinking` merges `text` + `ResponsesEncryptedContent`.
     let anth_rendered = AnthropicResponseRenderer.render(&collected).unwrap();
     let anth_body: Value = serde_json::from_slice(&anth_rendered.body).unwrap();
     assert_eq!(anth_body["content"][0]["type"], "thinking");
@@ -2743,8 +2673,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
         "Step 1. Step 2."
     );
 
-    // Cross-protocol upstream (e.g. Claude/Gemini returning flat `collaboration__spawn_agent`
-    // without `namespace`) still restores `name` + `namespace` on Responses downstream!
     let mut cross_enc = OpenAiResponsesStreamEncoder::new_websocket().with_namespaced_tools(ns_map);
     let mut cross_frames: Vec<Value> = Vec::new();
     for ev in [
@@ -2829,7 +2757,6 @@ fn unsatisfiable_schema_mark_and_lookup_use_matching_normalized_per_tool_hash() 
     let cache = Arc::new(UnfitFeatureCache::default());
     let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-slot-9");
 
-    // Targeted error mentioning `bad_tool` must downgrade ONLY `bad_tool` to `strict: false`.
     let marked = mark_unsatisfiable_tools_for_draft(
         &cache,
         "codex-slot-9",
@@ -2841,7 +2768,6 @@ fn unsatisfiable_schema_mark_and_lookup_use_matching_normalized_per_tool_hash() 
     let builder = CodexOAuthBuilder::new().with_unfit_cache(Arc::clone(&cache));
     let outbound = builder.fill(&draft, &ctx).unwrap();
     assert_eq!(outbound.payload.tools.len(), 2);
-    // P0-10: normalized parameters (no root `allOf`) must be emitted!
     assert!(
         outbound.payload.tools[0]["parameters"]
             .get("allOf")
@@ -2852,11 +2778,9 @@ fn unsatisfiable_schema_mark_and_lookup_use_matching_normalized_per_tool_hash() 
         outbound.payload.tools[0]["parameters"]["properties"]["q"]["type"],
         "string"
     );
-    // P0-9: `bad_tool` downgraded to `strict: false`, `good_tool` remains `strict: true`.
     assert_eq!(outbound.payload.tools[0]["strict"], json!(false));
     assert_eq!(outbound.payload.tools[1]["strict"], json!(true));
 
-    // Generic error without tool name marks all strict tools.
     let marked_all = mark_unsatisfiable_tools_for_draft(
         &cache,
         "codex-slot-9",
@@ -2909,7 +2833,6 @@ fn codex_kernel_options_runtime_policy_fields_and_empty_omission() {
     let draft = AttemptDraft::from_shared(Arc::new(req));
     let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-opt");
 
-    // Empty options must serialize as `None` (omitted from envelope JSON).
     let empty_builder = CodexOAuthBuilder::new();
     let empty_payload = empty_builder.fill(&draft, &ctx).unwrap().payload;
     let empty_env = empty_builder.build_kernel_envelope(&draft, &ctx, empty_payload);
@@ -2917,7 +2840,6 @@ fn codex_kernel_options_runtime_policy_fields_and_empty_omission() {
     let empty_json = serde_json::to_value(&empty_env).unwrap();
     assert!(empty_json.get("options").is_none());
 
-    // Populated runtime policy options serialize accurately.
     let policy_builder = CodexOAuthBuilder::new().with_envelope_config(CodexKernelEnvelopeConfig {
         options: CodexKernelOptions {
             upstream_transport: Some("http".to_owned()),
@@ -2995,7 +2917,6 @@ fn responses_instructions_kept_preserves_leading_developer_without_folding() {
     );
     assert_eq!(outbound.payload.input[1]["role"], "user");
 
-    // When only top-level `instructions` is present (no leading developer), keep it in `instructions`.
     let solo_body = json!({
         "model": "gpt-5.4",
         "instructions": "Only top-level.",
@@ -3016,8 +2937,6 @@ fn responses_instructions_kept_preserves_leading_developer_without_folding() {
     );
     assert_eq!(solo_out.payload.input[0]["role"], "user");
 
-    // Consecutive leading `developer` messages without top-level `instructions` must remain
-    // separate items in wire order (matching Codex CLI 0.178.0 input shape).
     let multi_dev_body = json!({
         "model": "gpt-5.4",
         "input": [
@@ -3096,7 +3015,6 @@ fn codex_native_compat_telemetry_headers_and_image_generation_call_stream() {
         ..CodexKernelEnvelopeConfig::default()
     });
     let out = builder.fill(&draft, &slot_ctx).unwrap();
-    // Translated Chat -> Codex omits service_tier="auto".
     assert!(out.payload.service_tier.is_none());
     let env: CodexKernelEnvelope =
         serde_json::from_value(out.transport_envelope.expect("codex envelope")).unwrap();
@@ -3115,7 +3033,6 @@ fn codex_native_compat_telemetry_headers_and_image_generation_call_stream() {
             .and_then(Value::as_str),
         Some("x86_64")
     );
-    // Managed downstream headers stripped, x-codex-turn-metadata installation_id rewritten.
     assert!(!env.headers.contains_key("x-codex-installation-id"));
     assert!(!env.headers.contains_key("chatgpt-account-id"));
     assert!(!env.headers.contains_key("cookie"));
@@ -3148,7 +3065,6 @@ fn codex_native_compat_telemetry_headers_and_image_generation_call_stream() {
     );
     assert!(!ws_hdrs.iter().any(|(_, v)| v == "caller-spoofed-id"));
 
-    // Compatibility normalizer strips unreferenced item_ id and reasoning.status/content.
     let mut items = vec![
         json!({"type": "message", "id": "item_unreferenced", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]}),
         json!({"type": "reasoning", "status": "completed", "encrypted_content": "enc", "content": [{"type": "reasoning_text", "text": "redundant"}]}),
@@ -3158,7 +3074,6 @@ fn codex_native_compat_telemetry_headers_and_image_generation_call_stream() {
     assert!(items[1].get("status").is_none());
     assert!(items[1].get("content").is_none());
 
-    // Decoder handles image_generation_call events and image input/output tokens.
     let mut dec = ResponsesUpstreamEventDecoder::default();
     let mut events = Vec::new();
     dec.decode_chunk(
@@ -3304,7 +3219,6 @@ fn responses_lite_astra_native_passthrough_preserves_wire_layout_and_header_cons
         serde_json::to_vec(&typed.body).unwrap(),
         serde_json::to_vec(&out.payload).unwrap()
     );
-    // Compare the former two-pass dispatch with the typed path after slot isolation.
     let mut legacy = out.payload;
     let mut direct = builder.fill_payload(&draft, &ctx).unwrap();
     for payload in [&mut legacy, &mut direct] {
@@ -3315,8 +3229,6 @@ fn responses_lite_astra_native_passthrough_preserves_wire_layout_and_header_cons
     };
     assert_eq!(wire(direct), wire(legacy));
     let body = &env_json["body"];
-    // Native passthrough preserves 4 separate developer messages, additional_tools,
-    // configuration_update, 2 unmerged user messages, top-level tools: [], and tool_choice: "auto".
     assert!(body.get("instructions").is_none());
     assert_eq!(body["tools"], json!([]));
     assert_eq!(body["tool_choice"], json!("auto"));
@@ -3330,7 +3242,6 @@ fn responses_lite_astra_native_passthrough_preserves_wire_layout_and_header_cons
     assert_eq!(input[6]["role"], "user");
     assert_eq!(input[7]["role"], "user");
 
-    // client_metadata preserved, cross-account key scrubbed, installation IDs rewritten.
     let cm = body["client_metadata"].as_object().unwrap();
     assert!(!cm.contains_key("chatgpt-account-id"));
     assert_eq!(cm["x-codex-installation-id"], slot_uuid);
@@ -3344,8 +3255,6 @@ fn responses_lite_astra_native_passthrough_preserves_wire_layout_and_header_cons
     assert!(nested_tm.contains(slot_uuid));
     assert!(!nested_tm.contains(down_uuid));
 
-    // Headers: Responses Lite preserved, empty x-codex-exclude opt-out preserved,
-    // x-codex-turn-metadata ASCII-escaped, subagent promoted, options.client_environment not stomped.
     let hdrs = env_json["headers"].as_object().unwrap();
     assert_eq!(hdrs["x-openai-internal-codex-responses-lite"], "true");
     assert_eq!(hdrs["x-codex-exclude"], "");
@@ -3361,7 +3270,6 @@ fn responses_lite_astra_native_passthrough_preserves_wire_layout_and_header_cons
     assert!(env_json["options"].get("telemetry_runtime").is_none());
     assert!(env_json["options"].get("user_agent").is_none());
 
-    // Outbound header assembly respects explicit empty x-codex-exclude opt-out.
     let env: CodexKernelEnvelope = serde_json::from_value(env_json).unwrap();
     let assembled = assemble_codex_outbound_headers(&env, Some("tok"), Some("acct"), false);
     assert!(!assembled.iter().any(|(k, _)| k == "x-codex-exclude"));
@@ -3377,7 +3285,6 @@ fn responses_lite_astra_native_passthrough_preserves_wire_layout_and_header_cons
             .any(|(k, v)| k == "version" && v == "0.180.0")
     );
 
-    // On slot_switched, traceparent/x-codex-turn-id are stripped and x-codex-guardian omits routing hint.
     let mut sw_ctx = ctx.clone();
     sw_ctx.slot_switched = true;
     let mut guardian_headers = inbound_headers.clone();
@@ -3457,9 +3364,6 @@ fn ir_rebuilt_body_strips_contradictory_responses_lite_header_and_preserves_tool
     let draft = AttemptDraft::from_shared(Arc::new(req));
     let ctx = SlotContext::new(TargetChannel::CodexOAuth, "vm-ir");
 
-    // No raw_inbound_body -> IR rebuild hoists tools and sets top-level instructions, so
-    // `x-openai-internal-codex-responses-lite` MUST be stripped to avoid header-body mismatch,
-    // while explicit `tool_choice: "auto"` and `client_metadata` are preserved!
     let out = CodexOAuthBuilder::new()
         .with_envelope_config(CodexKernelEnvelopeConfig {
             inbound_headers,
@@ -3646,8 +3550,6 @@ fn native_passthrough_strips_reserved_internal_and_spoof_keys_from_raw_body() {
     assert!(!cm.contains_key("ws_request_header_authorization"));
     assert_eq!(cm.get("x-openai-subagent"), Some(&json!("review")));
 
-    // Contradictory responses-lite header stripped when raw_passthrough carries instructions/tools;
-    // x-codex-parent-thread-id stripped on slot switch.
     let out_hdrs = env["headers"].as_object().unwrap();
     assert!(!out_hdrs.contains_key("x-openai-internal-codex-responses-lite"));
     assert!(!out_hdrs.contains_key("x-codex-parent-thread-id"));
@@ -3658,7 +3560,6 @@ fn workspace_privacy_strips_every_turn_metadata_copy_and_keeps_native_passthroug
     use gateway_proto::wire::InboundParser as _;
     use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
 
-    // Shape sent by official Codex (`core/src/responses_metadata.rs`), non-ASCII path included.
     let turn = json!({
         "turn_id": "turn-1",
         "workspaces": {
@@ -3720,7 +3621,6 @@ fn workspace_privacy_strips_every_turn_metadata_copy_and_keeps_native_passthroug
         .collect::<Vec<_>>()
     };
 
-    // Off: every copy goes out exactly as the client wrote it.
     let off = build(false, false);
     assert!(off.payload.is_raw_passthrough());
     assert_eq!(off.headers["x-codex-turn-metadata"], turn_text);
@@ -3729,7 +3629,6 @@ fn workspace_privacy_strips_every_turn_metadata_copy_and_keeps_native_passthroug
         assert_eq!(off["body"][field], raw[field]);
     }
 
-    // On: the native passthrough stays, and so does everything that is not workspace metadata.
     let on = build(true, false);
     assert!(on.payload.is_raw_passthrough());
     let env = on.transport_envelope.unwrap();
@@ -3751,12 +3650,10 @@ fn workspace_privacy_strips_every_turn_metadata_copy_and_keeps_native_passthroug
             "x-openai-subagent": "review"
         })
     );
-    // The gateway's own upstream WebSocket handshake reads the same envelope.
     let env: CodexKernelEnvelope = serde_json::from_value(env).unwrap();
     let handshake = assemble_codex_outbound_headers(&env, None, None, true);
     assert!(handshake.contains(&("x-codex-turn-metadata".to_owned(), clean_text.clone())));
 
-    // Redaction rebuilds the request instead of passing it through; the switch works there too.
     let rebuilt = build(true, true);
     assert!(!rebuilt.payload.is_raw_passthrough());
     let rebuilt = rebuilt.transport_envelope.unwrap();
@@ -3915,7 +3812,6 @@ fn responses_decoder_to_encoder_preserves_upstream_item_ids_logprobs_and_summary
     }
     decoder.finish(&mut events).unwrap();
 
-    // 1) Streaming SSE encoder preserves all 5 real item IDs, output_text.logprobs, revised_prompt, and summary parts.
     let mut sse_enc = OpenAiResponsesStreamEncoder::new_sse();
     let mut sse_buf = BytesMut::new();
     let mut collector = FlatResultCollector::new();
@@ -3950,7 +3846,6 @@ fn responses_decoder_to_encoder_preserves_upstream_item_ids_logprobs_and_summary
     assert_eq!(out[4]["id"], ig_id);
     assert_eq!(out[4]["revised_prompt"], "a clean diagram");
 
-    // 2) Non-streaming renderer preserves the exact same IDs, logprobs, revised_prompt, and summary parts.
     let rendered = OpenAiResponsesResponseRenderer
         .render(&collector.finish().unwrap())
         .unwrap();
@@ -3989,8 +3884,6 @@ fn quota_and_metadata_frames_leave_the_responses_stream_replayable() {
     assert!(decoder.has_started_output());
 }
 
-/// `ResponseItem` as official Codex (`rust-v0.174.0`, `protocol/src/models.rs`) deserializes and
-/// replays it: anything not listed here never comes back on the next turn.
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum CodexClientItem {
@@ -4063,8 +3956,6 @@ enum CodexClientReasoningPart {
     ReasoningText { text: String },
 }
 
-/// What the Codex kernel compares before it sends only the increment
-/// (`kin-codex-kernel`, `continuation/history.rs::fields`), with the same normalization.
 fn codex_history_fields(item: &Value) -> Value {
     let kind = item["type"].as_str().unwrap();
     let fields: &[&str] = match kind {
@@ -4126,7 +4017,6 @@ fn codex_history_fields(item: &Value) -> Value {
     out
 }
 
-/// The frames Codex sends for one finished output item, deltas split so nothing arrives whole.
 fn codex_item_frames(index: usize, item: &Value) -> Vec<Value> {
     let id = &item["id"];
     let mut added = item.clone();
@@ -4230,7 +4120,6 @@ fn codex_turn_frames(items: &[Value], terminal_output: Value) -> Vec<Value> {
     frames
 }
 
-/// Parallel calls: the second one runs between the first one's arguments and its finished item.
 fn overlap_codex_calls(frames: &mut [Value]) {
     let done = |id: &str| {
         frames
@@ -4242,7 +4131,6 @@ fn overlap_codex_calls(frames: &mut [Value]) {
     frames[first..second].rotate_left(1);
 }
 
-/// Decodes upstream frames and returns, per upstream frame, the Responses frames the client got.
 fn codex_responses_client_frames(account: &str, frames: &[Value]) -> Vec<Vec<Value>> {
     use gateway_proto::wire::{
         ClientStreamEncoder as _, openai_responses::OpenAiResponsesStreamEncoder,
@@ -4270,7 +4158,6 @@ fn codex_responses_client_frames(account: &str, frames: &[Value]) -> Vec<Vec<Val
         .collect()
 }
 
-/// Official Codex builds its history from `output_item.done` only.
 fn codex_client_history(client_frames: &[Vec<Value>]) -> Vec<Value> {
     client_frames
         .iter()
@@ -4283,8 +4170,6 @@ fn codex_client_history(client_frames: &[Vec<Value>]) -> Vec<Value> {
         .collect()
 }
 
-/// Sends `history` as the next turn and returns the whole envelope the gateway puts on the wire.
-/// Redaction is one of the settings that make the gateway rebuild `input` instead of passing it on.
 fn codex_next_turn(history: &[Value], ctx: &SlotContext) -> Result<Value, BuildError> {
     codex_next_turn_with_tools(history, ctx, json!([]))
 }
@@ -4324,7 +4209,6 @@ fn codex_next_turn_with_tools(
     Ok(out.transport_envelope.unwrap())
 }
 
-/// The `input` of [`codex_next_turn`].
 fn codex_next_turn_input(history: &[Value], ctx: &SlotContext) -> Vec<Value> {
     let sent = codex_next_turn(history, ctx).unwrap();
     sent["body"]["input"].as_array().unwrap().clone()
@@ -4435,8 +4319,6 @@ fn codex_output_items_replay_unusual_but_valid_shapes() {
     assert_codex_history_matches(&items, &replayed, "unusual shapes");
 }
 
-/// The upstream takes reasoning input only with an empty `content`. A client that is handed the raw
-/// text replays it, and once the sealed blob is stripped nothing downstream removes it any more.
 #[test]
 fn codex_raw_reasoning_text_never_returns_as_reasoning_content() {
     let raw = json!({"type": "reasoning", "id": "rs_raw", "encrypted_content": "gAAAAA-raw-reasoning",
@@ -4452,7 +4334,6 @@ fn codex_raw_reasoning_text_never_returns_as_reasoning_content() {
     for item in [raw, unsealed] {
         let frames = codex_turn_frames(std::slice::from_ref(&item), json!([]));
         let history = codex_client_history(&codex_responses_client_frames("acct-raw", &frames));
-        // Still visible to the user, as summary text.
         assert_eq!(
             history[0]["summary"],
             json!([{"type": "summary_text", "text": "LongShort"}])
@@ -4465,8 +4346,6 @@ fn codex_raw_reasoning_text_never_returns_as_reasoning_content() {
     }
 }
 
-/// Masking, redaction or truncation may change the text on its way out. The upstream original must
-/// not bring the hidden text back, nor may a sealed field be paired with text it does not cover.
 #[test]
 fn codex_items_whose_text_changed_on_the_way_out_keep_the_rebuilt_shape() {
     use gateway_proto::wire::{
@@ -4494,7 +4373,6 @@ fn codex_items_whose_text_changed_on_the_way_out_keep_the_rebuilt_shape() {
         ],
         json!([]),
     );
-    // Raw reasoning that never streamed was never masked either.
     let unseen = json!({"type": "response.output_item.done", "output_index": 3, "item": {
         "type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Plan"}],
         "content": [{"type": "reasoning_text", "text": "secret"}]}});
@@ -4503,7 +4381,6 @@ fn codex_items_whose_text_changed_on_the_way_out_keep_the_rebuilt_shape() {
     let mut decoder = ResponsesUpstreamEventDecoder::for_codex("acct-masked");
     let mut events = Vec::new();
     for frame in &frames {
-        // Whole words per delta, so the stand-in mask below sees them.
         let mut frame = frame.clone();
         if frame["type"].as_str().unwrap().ends_with(".delta") {
             continue;
@@ -4579,7 +4456,6 @@ fn codex_deltas_reach_the_client_before_their_item_is_done() {
         let first_delta = (index..)
             .find(|&at| frames[at]["type"].as_str().unwrap().ends_with(".delta"))
             .unwrap();
-        // The delta leaves with the very upstream frame that carried it.
         let live = client[first_delta].last().unwrap();
         assert_eq!(
             live["delta"], frames[first_delta]["delta"],
@@ -4602,7 +4478,6 @@ fn codex_deltas_reach_the_client_before_their_item_is_done() {
     }
 }
 
-/// When each item opens, finishes its arguments and closes, in the order the frames say so.
 fn codex_item_lifecycle<'a>(frames: impl IntoIterator<Item = &'a Value>) -> Vec<(String, String)> {
     frames
         .into_iter()
@@ -4637,12 +4512,10 @@ fn codex_items_open_and_close_in_upstream_order() {
 #[test]
 fn codex_terminal_replay_neither_repeats_nor_replaces_finished_items() {
     let mut items = codex_replay_items("terminal");
-    // A closing message stays open on the client side until the terminal event itself.
     items.push(
         json!({"type": "message", "id": "msg_last", "role": "assistant", "status": "completed",
         "phase": "final_answer", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}),
     );
-    // The gateway has no Responses output for this item, so client indexes run behind upstream ones.
     let skipped = json!({"type": "code_interpreter_call", "id": "ci_1", "status": "completed"});
     let mut upstream = items.clone();
     upstream.insert(2, skipped);
@@ -4670,7 +4543,6 @@ fn codex_terminal_replay_neither_repeats_nor_replaces_finished_items() {
     assert_codex_history_matches(&items, &history, "terminal replay");
 }
 
-/// Histories whose ciphertext cannot be taken out without changing what an item says.
 fn codex_inseparable_ciphertext(tag: &str) -> Vec<(&'static str, String, Vec<Value>)> {
     let call = |kind: &str| {
         json!({"type": kind, "id": "call_item", "call_id": "call_1", "name": "lookup",
@@ -4713,7 +4585,6 @@ fn codex_inseparable_ciphertext(tag: &str) -> Vec<(&'static str, String, Vec<Val
     .collect()
 }
 
-/// `account` as the scheduler can hand it to the builder.
 fn codex_slots(account: &str, rebuilt: bool) -> [(&'static str, SlotContext); 3] {
     ["same session", "switched slot", "purified session"].map(|case| {
         let mut ctx = codex_slot(account);
@@ -4753,7 +4624,6 @@ fn codex_compaction_trigger_does_not_carry_replay_state_across_sessions() {
     assert_eq!(sent[0]["role"], "user");
 }
 
-/// `None` when `history` went out unchanged, else what happened to it.
 fn codex_replay_fault(history: &[Value], sent: Result<Value, BuildError>) -> Option<String> {
     let sent = match sent {
         Ok(sent) => sent,
@@ -4786,7 +4656,6 @@ fn codex_inseparable_ciphertext_reaches_only_the_account_that_issued_it() {
     let mut faults = Vec::new();
     for (kind, blob, history) in codex_inseparable_ciphertext("known") {
         record_codex_encrypted_content_owner(&blob, "acct-cipher-a");
-        // Official Codex clears the label, not the ciphertext, for a provider not named "OpenAI".
         let mut bare = history.clone();
         bare[0]
             .as_object_mut()
@@ -4802,7 +4671,6 @@ fn codex_inseparable_ciphertext_reaches_only_the_account_that_issued_it() {
                 let case = format!("{kind}{label}, other account, {session}");
                 assert_codex_refusal(codex_next_turn(history, &ctx), &case, &mut faults);
             }
-            // The rebuilt shape has no place for ciphertext other than arguments and compactions.
             for (session, ctx) in codex_slots("acct-cipher-b", true) {
                 let case = format!("{kind}{label}, rebuilt, other account, {session}");
                 let sent = codex_next_turn(history, &ctx);
@@ -4814,7 +4682,6 @@ fn codex_inseparable_ciphertext_reaches_only_the_account_that_issued_it() {
             }
         }
     }
-    // The rebuilt shape keeps the arguments byte for byte, without the label it never carried.
     let (_, _, history) = codex_inseparable_ciphertext("known").remove(0);
     for (session, ctx) in codex_slots("acct-cipher-a", true) {
         let sent = codex_next_turn_input(&history, &ctx);
@@ -4825,7 +4692,6 @@ fn codex_inseparable_ciphertext_reaches_only_the_account_that_issued_it() {
     assert!(faults.is_empty(), "\n{}", faults.join("\n"));
 }
 
-/// Nobody recorded who issued these, as after a gateway restart.
 #[test]
 fn codex_inseparable_ciphertext_with_unknown_owner_does_not_follow_a_switch() {
     let mut faults = Vec::new();
@@ -4851,9 +4717,6 @@ fn codex_inseparable_ciphertext_with_unknown_owner_does_not_follow_a_switch() {
     assert!(faults.is_empty(), "\n{}", faults.join("\n"));
 }
 
-/// The account a session lived on keeps serving it after another one had to turn it down, although
-/// a retry counts as a switch and the scheduler marks the session for good. Nobody had recorded the
-/// owner before, as after a gateway restart.
 #[test]
 fn codex_refused_history_continues_on_the_account_it_came_from() {
     for (kind, _, history) in codex_inseparable_ciphertext("recover") {
@@ -4874,7 +4737,6 @@ fn codex_refused_history_continues_on_the_account_it_came_from() {
             );
         }
         assert_eq!(history, before, "{kind}");
-        // Nothing sticks to the account that refused.
         let fresh = [json!({"type": "message", "id": "msg_new", "role": "user",
             "content": [{"type": "input_text", "text": "new conversation"}]})];
         let sent = codex_next_turn(&fresh, &others[1].1);
@@ -4882,9 +4744,6 @@ fn codex_refused_history_continues_on_the_account_it_came_from() {
     }
 }
 
-/// A session that moved is marked for good, and the servers behind a tool issue ciphertext nobody
-/// records. Whoever issued the latest item on record was sent everything before it, so the session
-/// lives there; with nothing on record there is no telling.
 #[test]
 fn codex_moved_session_keeps_working_on_its_new_account() {
     use gateway_proto::wire::openai_responses::record_codex_encrypted_content_owner;
@@ -4927,8 +4786,6 @@ fn codex_moved_session_keeps_working_on_its_new_account() {
     assert!(faults.is_empty(), "\n{}", faults.join("\n"));
 }
 
-/// The label of a client is its own claim. It ties that ciphertext to an account, but must not turn
-/// the same words elsewhere into ciphertext, and a refusal by the upstream withdraws it.
 #[test]
 fn codex_ciphertext_claims_stay_within_marked_items() {
     use gateway_proto::wire::openai_responses::mark_codex_encrypted_content_invalid;
@@ -4954,8 +4811,6 @@ fn codex_ciphertext_claims_stay_within_marked_items() {
     assert!(codex_next_turn(&compaction, &second).is_ok());
 }
 
-/// Which account a request has to go to comes from the gateway's records. The session's last account
-/// only counts when there are none, and a history of two accounts names neither.
 #[test]
 fn codex_ciphertext_names_the_one_account_on_record() {
     use gateway_proto::wire::openai_responses::record_codex_encrypted_content_owner;
@@ -4975,12 +4830,9 @@ fn codex_ciphertext_names_the_one_account_on_record() {
     assert_eq!(ask(&[&a, &b], Some("acct-b")), Some(None));
     assert_eq!(ask(&[&new], None), Some(None));
     assert_eq!(ask(&[&new], Some("acct-b")), Some(Some("acct-b".into())));
-    // Tied from then on.
     assert_eq!(ask(&[&new], None), Some(Some("acct-b".into())));
 }
 
-/// A rebuilt request drops a compaction it may not send, so nothing refuses it: the account it is tied
-/// to has to keep getting it, however the session is marked, and no other one ever.
 #[test]
 fn codex_rebuilt_compactions_stay_with_the_account_they_were_sent_to() {
     let holds = |blob: &str, ctx: &SlotContext| {
@@ -4990,7 +4842,6 @@ fn codex_rebuilt_compactions_stay_with_the_account_they_were_sent_to() {
     };
     let own = codex_slots("acct-rebuilt-a", true);
     let other = codex_slots("acct-rebuilt-b", true);
-    // Not sent, not tied: the switched attempt must not take what it dropped.
     assert!(!holds("gAAAAA-rebuilt-1", &other[1].1));
     for (session, ctx) in &own {
         assert!(holds("gAAAAA-rebuilt-1", ctx), "{session}");
@@ -5000,8 +4851,6 @@ fn codex_rebuilt_compactions_stay_with_the_account_they_were_sent_to() {
     }
 }
 
-/// The upstream names no blob when it refuses a history, so every compaction in it gets marked. That
-/// says nothing about accounts and must not lock the session out of its own.
 #[test]
 fn codex_upstream_refusal_does_not_make_a_history_foreign() {
     use gateway_proto::wire::openai_responses::mark_codex_encrypted_content_invalid;
@@ -5012,8 +4861,6 @@ fn codex_upstream_refusal_does_not_make_a_history_foreign() {
     }
 }
 
-/// With the label gone and the owner forgotten, the tool list still says which parameter is sealed:
-/// official Codex treats such a call as encrypted unless its label is an empty list.
 #[test]
 fn codex_declared_encrypted_parameters_do_not_follow_a_switch() {
     let send_message = json!({"type": "function", "name": "send_message", "parameters": {
@@ -5065,7 +4912,6 @@ fn codex_declared_encrypted_parameters_do_not_follow_a_switch() {
     assert!(faults.is_empty(), "\n{}", faults.join("\n"));
 }
 
-/// A label that points at nothing leaves ciphertext somewhere in `arguments`, nobody knows where.
 #[test]
 fn codex_sealed_arguments_that_cannot_be_located_stay_with_their_account() {
     let mut faults = Vec::new();
@@ -5098,7 +4944,6 @@ fn codex_sealed_arguments_that_cannot_be_located_stay_with_their_account() {
     assert!(faults.is_empty(), "\n{}", faults.join("\n"));
 }
 
-/// A label naming the wrong parameter must not hide a value that is on record.
 #[test]
 fn codex_recorded_argument_is_found_under_a_wrong_label() {
     use gateway_proto::wire::openai_responses::record_codex_encrypted_content_owner;
@@ -5118,8 +4963,6 @@ fn codex_recorded_argument_is_found_under_a_wrong_label() {
     assert!(faults.is_empty(), "\n{}", faults.join("\n"));
 }
 
-/// One item another account issued makes the whole history foreign, so an unrecorded one is refused
-/// even though nobody marked the session as switched.
 #[test]
 fn codex_unrecorded_ciphertext_follows_the_rest_of_its_history() {
     use gateway_proto::wire::openai_responses::record_codex_encrypted_content_owner;
@@ -5145,21 +4988,18 @@ fn codex_unrecorded_ciphertext_follows_the_rest_of_its_history() {
     assert!(faults.is_empty(), "\n{}", faults.join("\n"));
 }
 
-/// A summary this gateway wrote itself is readable text under a prefix of its own.
 #[test]
 fn codex_summaries_written_by_the_gateway_are_no_ciphertext() {
     use gateway_proto::wire::openai_responses::encode_compaction_summary;
     let history = [json!({"type": "compaction", "id": "cmp_own",
         "encrypted_content": encode_compaction_summary("Checkpoint")})];
     for (session, mut ctx) in codex_slots("acct-own-summary", false) {
-        // An account each, so none of them passes on what an earlier one was sent.
         ctx.account_id = format!("acct-own-summary, {session}").into();
         let sent = codex_next_turn(&history, &ctx);
         assert_eq!(codex_replay_fault(&history, sent), None, "{session}");
     }
 }
 
-/// Items with an `encrypted_content` of their own, which official Codex itself leaves out at times.
 fn codex_separable_ciphertext(tag: &str) -> Vec<Value> {
     let mut items = codex_replay_items(tag);
     items.retain(|item| item["type"] != "reasoning" && item.get("encrypted_content").is_some());
@@ -5189,7 +5029,6 @@ fn codex_separable_ciphertext_is_all_a_foreign_account_misses() {
         let items = codex_separable_ciphertext(tag);
         assert_eq!(items.len(), 7);
         if owner == "recorded" {
-            // Seen on their way out, so the decoder has to have noted who issued them.
             let mut decoder = ResponsesUpstreamEventDecoder::for_codex("acct-sep-a");
             for (index, item) in items.iter().enumerate() {
                 let done = json!({"type": "response.output_item.done", "output_index": index, "item": item});
@@ -5214,7 +5053,6 @@ fn codex_separable_ciphertext_is_all_a_foreign_account_misses() {
                 "recorded" => account == "acct-sep-a",
                 _ => session == "same session",
             };
-            // One at a time: no neighbour gives the history away.
             for (item, bare) in items.iter().zip(&bare) {
                 let sent = codex_next_turn_input(std::slice::from_ref(item), &ctx);
                 if !sent.contains(if kept { item } else { bare }) {
@@ -5226,7 +5064,6 @@ fn codex_separable_ciphertext_is_all_a_foreign_account_misses() {
             }
         }
     }
-    // A sealed message without text has nothing left to send.
     let mut empty = json!({"type": "message", "id": "msg_empty", "role": "assistant",
         "content": [], "encrypted_content": "gAAAAA-unknown-empty"});
     let [_, (_, switched), _] = codex_slots("acct-sep-b", false);
@@ -5238,8 +5075,6 @@ fn codex_separable_ciphertext_is_all_a_foreign_account_misses() {
     assert!(faults.is_empty(), "\n{}", faults.join("\n"));
 }
 
-/// A finished turn as the client replays it: the account it came from gets every field back, another
-/// one gets nothing at all while a sealed argument is in it.
 #[test]
 fn codex_finished_turn_returns_whole_or_not_at_all() {
     let items = codex_replay_items("owner");
@@ -5257,7 +5092,6 @@ fn codex_finished_turn_returns_whole_or_not_at_all() {
         let sent = codex_next_turn_input(&history, &ctx);
         assert!(!json!(sent).to_string().contains("gAAAAA-"), "{session}");
         let find = |id: &str| sent.iter().find(|item| item["id"] == id).unwrap();
-        // An empty list seals nothing; it only says the message was sent in the clear.
         assert_eq!(find("fc_plain_args")["encrypted_function_args"], json!([]));
         assert_eq!(find("msg_parts")["content"], history[1]["content"]);
         for call in ["call_2", "call_3", "call_4"] {
@@ -5278,7 +5112,6 @@ fn codex_item_fidelity_leaves_other_client_protocols_unchanged() {
     let mut frames = codex_turn_frames(&items, json!(items));
     overlap_codex_calls(&mut frames);
 
-    // `new()` is the API-direct decoder, which this path never touches.
     let run = |mut decoder: ResponsesUpstreamEventDecoder,
                encoder: &mut dyn ClientStreamEncoder|
      -> Vec<Vec<Value>> {
@@ -5321,7 +5154,6 @@ fn codex_item_fidelity_leaves_other_client_protocols_unchanged() {
         assert_eq!(codex, direct);
     }
 
-    // The API-direct decoder hands no original to the Responses encoder either.
     let mut direct = ResponsesUpstreamEventDecoder::new().with_account_id("acct-protocols");
     let mut events = Vec::new();
     for frame in &frames {
@@ -5387,7 +5219,6 @@ fn responses_local_tool_callbacks_promote_stop_reason_to_tool_use_unless_answere
             "unanswered {call_type} must promote stop_reason to ToolUse"
         );
 
-        // When paired with its matching `*_output` in the same response, stop_reason stays EndTurn.
         let mut paired = completed.clone();
         paired["response"]["output"]
             .as_array_mut()
@@ -5412,8 +5243,6 @@ fn responses_local_tool_callbacks_promote_stop_reason_to_tool_use_unless_answere
         );
     }
 
-    // Terminal `response.completed` replay must neither repeat nor replace an already-finished
-    // local_shell_call callback item.
     let orig = json!({
         "type": "local_shell_call",
         "id": "lsh_orig",

@@ -1,8 +1,5 @@
-//! Unified 3-platform credential-health shadow/enforce tracker layered cleanly beside `SchedulerEngine`.
-//!
-//! Strict lock-order invariant:
-//! - Never acquire any `CredentialHealthTracker` lock while holding `NodeMutable::inner`.
-//! - When `CredentialHealthMode::Off` or `Shadow`, zero mutations occur on `NodeMutable`.
+//! Lock order: never acquire any `CredentialHealthTracker` lock while holding `NodeMutable::inner`.
+//! `Off` and `Shadow` modes never mutate `NodeMutable`.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -61,8 +58,7 @@ pub struct CredentialHealthTracker {
 }
 
 impl CredentialHealthTracker {
-    // Serialize topology rebinding with observation through node application. The stripe
-    // precedes both tracker and node locks and is never held during handoff or I/O.
+    // Stripe lock precedes both tracker and node locks; never held during handoff or I/O.
     pub(crate) fn lock_codex(&self, key: &str) -> Option<parking_lot::MutexGuard<'_, ()>> {
         (key.starts_with("codex_vm:") || key.starts_with("gemini_env:")).then(|| {
             let mut hash = DefaultHasher::new();
@@ -195,11 +191,8 @@ impl CredentialHealthTracker {
         }
     }
 
-    /// Hydrate persisted long-lived slots at startup/bootstrap without emitting deltas or
-    /// recording historical incidents into the live `FleetBreaker`.
     pub fn hydrate(&self, rows: &[PersistedCredentialHealthDto], now_ms: u64) -> usize {
         let mut grouped: BTreeMap<NodeKey, Vec<_>> = BTreeMap::new();
-        // The database snapshot is complete, including deletions since standby boot.
         for binding in &self.gemini_generations {
             grouped.entry(binding.key().clone()).or_default();
         }
@@ -241,8 +234,6 @@ impl CredentialHealthTracker {
         loaded
     }
 
-    // The presence of the turn binding, including a host without a generation,
-    // identifies which Gemini accounts can be tested through the host.
     pub(crate) fn bind_gemini(
         &self,
         key: &NodeKey,
@@ -500,8 +491,7 @@ impl CredentialHealthTracker {
                     _ => Some("quota_exhausted".to_owned()),
                 },
                 ErrorClass::KernelBusy => Some("runtime_queue_full".to_owned()),
-                // The gateway masks host configuration errors with the same public
-                // code as an invalid seat. Only the latter is an AuthError.
+                // Gateway masks host config errors with the same public code as invalid seats; only the latter is AuthError.
                 ErrorClass::Client4xx
                     if node_type == NodeType::GeminiEnv
                         && sig.as_deref() == Some("crag_license_denied") =>
@@ -956,17 +946,13 @@ impl CredentialHealthTracker {
     ) -> ObserveOutcome {
         let platform = channel.platform();
         self.count_obs(platform);
-        // Serialize read/reduce/persist for the same node: a recheck must not
-        // publish a stale clone over a concurrent inference rejection.
+        // Serialize read/reduce/persist per node so a recheck never overwrites a concurrent inference rejection.
         let entry = self.states.entry(node_key.clone());
         let prev = match &entry {
             dashmap::mapref::entry::Entry::Occupied(e) => e.get().clone(),
             dashmap::mapref::entry::Entry::Vacant(_) => HealthState::new(channel),
         };
-        // Binding transports existing restrictions. Only evidence from the
-        // identified account should be emitted as a new observation. A second
-        // revocation confirms the inherited terminal state without clearing it
-        // or counting a second incident against the fleet breaker.
+        // Re-confirming an inherited revocation keeps terminal state without double-counting the fleet breaker.
         let inherited = node_type == NodeType::CodexVm && self.inherited.contains(node_key);
         let confirmed = inherited
             && observation
@@ -1025,8 +1011,7 @@ impl CredentialHealthTracker {
             if inherited && accepted > 0 {
                 self.inherited.remove(node_key);
             }
-            // Host path faults are transient. Renewing their probe deadline must not
-            // rewrite an earlier successful test or a held quota window.
+            // Host path faults are transient; renewing their probe must not overwrite an earlier test or held quota.
             let path_only =
                 channel == Channel::GeminiHost && tr.events.iter().all(|e| e.axis == Axis::Path);
             self.sync_persisted_slots(
@@ -1464,7 +1449,6 @@ mod tests {
             ..Default::default()
         });
 
-        // Legacy behavior unchanged: `permanent_unschedulable` is set, NOT 5m `ban_suspected`
         let live = engine.live_snapshot();
         let node = &live.nodes[0];
         assert!(node.permanent_unschedulable);
@@ -1475,7 +1459,6 @@ mod tests {
         assert_eq!(node.health_mode, Some(CredentialHealthMode::Shadow));
         assert!(node.health_verdict.is_some());
 
-        // Drain emits persisted long-lived BanSuspected slot
         let drain = engine.drain_persistence(DrainRequest::default()).unwrap();
         assert_eq!(drain.credential_health_upserts.len(), 1);
         assert_eq!(drain.credential_health_upserts[0].code, "ban_suspected");
@@ -1506,7 +1489,6 @@ mod tests {
             ..Default::default()
         });
 
-        // Wording-only ban enters 5m `BanSuspected` instead of permanent ban
         let live1 = engine.live_snapshot();
         let node1 = &live1.nodes[0];
         assert!(!node1.permanent_unschedulable);
@@ -1518,8 +1500,6 @@ mod tests {
                 .contains(&UnavailableReason::BanSuspected)
         );
 
-        // During 5m quarantine, ControlPlane `schedulable = true` keeps node schedulable for recheck
-        // AND keeps `BanSuspected` active instead of flipping schedulable=false permanently.
         engine.update_telemetry_from(
             TelemetrySource::ControlPlane,
             TelemetryBatchRequest {
@@ -1539,7 +1519,6 @@ mod tests {
                 .contains(&UnavailableReason::BanSuspected)
         );
 
-        // Repeat wording-only ban AFTER 5m cooldown expires upgrades to PermanentBan
         clock.advance_ms(305_000);
         let acq2 = engine.acquire(acq_req("r2")).await.unwrap();
         engine.release(ReleaseRequest {
@@ -1558,7 +1537,6 @@ mod tests {
                 .contains(&UnavailableReason::PermanentBan)
         );
 
-        // ControlPlane disable followed by stale ControlPlane `schedulable = true` is blocked by quarantine guard
         engine.update_telemetry_from(
             TelemetrySource::ControlPlane,
             TelemetryBatchRequest {
@@ -1584,7 +1562,6 @@ mod tests {
         let live_after_cp_blocked = engine.live_snapshot();
         assert!(!live_after_cp_blocked.nodes[0].schedulable);
 
-        // CredentialReplaced clears ban + emits DB delete + lifts ControlPlane enable guard
         engine.drain_persistence(DrainRequest::default()).unwrap();
         let cr = engine.credential_replaced(HealthCredentialReplacedRequest {
             node_key: NodeKey::from("claude_vm:vm1"),
@@ -1624,7 +1601,6 @@ mod tests {
             nodes,
         );
 
-        // 5 nodes can quarantine (threshold=5 for 6 nodes); 6th trips FleetBreaker and halts auto-quarantine
         for i in 0..5 {
             let r = engine.observe_health(HealthObserveRequest {
                 node_key: NodeKey::from(format!("claude_vm:vm{i}")),
@@ -1645,13 +1621,11 @@ mod tests {
         assert!(r6.breaker_tripped);
         assert_eq!(r6.accepted, 0);
 
-        // Reset breaker restores incident acceptance
         let reset = engine.reset_health_breaker(HealthBreakerResetRequest {
             platform: CompactString::const_new("claude"),
         });
         assert!(reset.ok);
 
-        // Verify vm0 post-quarantine committed ReleaseOutcome::Ok after 5m clears BanSuspected
         clock.advance_ms(305_000);
         let mut pin_req = acq_req("post-quarantine-ok");
         pin_req.is_admin_diagnostic = true;
@@ -1681,7 +1655,6 @@ mod tests {
                 .is_some_and(|v| v["quarantined"] == false)
         );
 
-        // Unrest clears quarantine cleanly and keeps breaker untripped
         engine.unrest(UnrestRequest {
             node_key: NodeKey::from("claude_vm:vm1"),
             clear_ban: true,
@@ -1706,7 +1679,6 @@ mod tests {
                 test_node("g1", NodeType::GeminiEnv, Provider::Google),
             ],
         );
-        // Re-bootstrap with ProviderScope::Mixed + members for all 3 platforms in one test pool
         engine.bootstrap(BootstrapRequest {
             controller_epoch: CompactString::const_new("ep1"),
             role: Role::Leader,
@@ -1765,7 +1737,6 @@ mod tests {
             ..Default::default()
         });
 
-        // 1. Codex 402 deactivated_workspace -> PermanentBan (via shadow observation or Enforce failure)
         let r402 = engine.observe_health(HealthObserveRequest {
             node_key: NodeKey::from("codex_vm:x1"),
             source: CompactString::const_new("inference"),
@@ -1779,7 +1750,6 @@ mod tests {
             r402.verdict.as_ref().unwrap()["credential"]["kind"],
             "banned"
         );
-        // unrest(clear_ban=false) keeps AccountBanned
         engine.unrest(UnrestRequest {
             node_key: NodeKey::from("codex_vm:x1"),
             clear_ban: false,
@@ -1797,7 +1767,6 @@ mod tests {
                 .unwrap()["credential"]["kind"],
             "banned"
         );
-        // unrest(clear_ban=true) clears it
         engine.unrest(UnrestRequest {
             node_key: NodeKey::from("codex_vm:x1"),
             clear_ban: true,
@@ -1816,7 +1785,6 @@ mod tests {
             "valid"
         );
 
-        // 2. Codex 403 structured 3-strike cooldown -> permanent ban in Enforce
         for strike in 1..=3u64 {
             let mut req = acq_req(&format!("codex-strike-{strike}"));
             req.model = CompactString::const_new("gpt-5.3-codex");
@@ -1858,7 +1826,6 @@ mod tests {
             }
         }
 
-        // A business failure is not a model-test observation.
         let req = HealthObserveRequest {
             node_key: "gemini_env:g1".into(),
             source: "inference".into(),
@@ -1868,7 +1835,6 @@ mod tests {
         };
         assert_eq!(engine.observe_health(req).accepted, 0);
 
-        // 4. Claude Fable 7d_oi 429 records scoped capacity cooldown
         let cl_acq = engine.acquire(acq_req("cl-fable")).await.unwrap();
         engine.release(ReleaseRequest {
             lease_id: cl_acq.lease_id,
@@ -2117,7 +2083,6 @@ mod tests {
         acq.protocol = CompactString::const_new("gemini");
         assert!(engine.acquire(acq.clone()).await.is_err());
 
-        // Hydrating a fresh engine with the persisted delta must also lock `g_verify` immediately.
         let persisted = engine
             .drain_persistence(DrainRequest::default())
             .unwrap()

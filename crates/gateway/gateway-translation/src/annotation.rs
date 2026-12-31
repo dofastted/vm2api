@@ -1,26 +1,3 @@
-//! Bilingual transcript annotations, ported line by line from upstream PR #4058
-//! (`src/lib/translation/annotation.mjs`): the pure-string part `MAX_PAYLOAD`, `HEADER`, `digest`,
-//! `clean`, `segment` and `strip`, plus the message navigation built on top of it
-//! (`stripAssistant`, `slots`, `binding`, `replaceUser`, `project`, `echoText`, `lastPromptForeign`),
-//! mapped onto the gateway's flat IR items.
-//!
-//! The client stores every assistant text block byte-for-byte and resends it.
-//! vm2api therefore keeps the Chinese a human reads inside the transcript and
-//! projects the English Claude produced back out on the next request, with no
-//! server-side state:
-//!
-//!   segment = "\n\n〔vm2api:<kind>:<len>:<sum>[:<src>]〕" + payload
-//!
-//! <len> is the payload length in UTF-16 code units, <sum> binds kind, src and
-//! payload, and <src> (echo only) is the digest of the original user text the
-//! English replaces. A segment is removed only when every field verifies, so
-//! removal restores the exact original bytes. Anything else passes through.
-//!
-//! The Node gateway walked Claude message JSON; here a "message" is a run of consecutive
-//! items with the same role (like [`crate::prompt`]), a text block is a `FlatBlock::Text`
-//! item without a signature, and a `ToolCall`+`ToolResult` pair maps to the `AskUserQuestion`
-//! answer slots of #4058's `typedAnswers`.
-
 use gateway_ir::{FlatBlock, FlatItem, FlatRole};
 use vm2_jscompat::number::string_to_number;
 use vm2_jscompat::regexp::Re;
@@ -30,6 +7,7 @@ use vm2_jscompat::string::{
 
 pub const MAX_PAYLOAD: usize = 256_000;
 
+/// Wire format: `\n\n〔vm2api:<kind>:<utf16_len>:<sum>[:<src>]〕\n<payload>`.
 static HEADER: Re = Re::new(
     r"\n\n〔vm2api:(en|zh):(\d{1,6}):([0-9a-f]{12})(?::([0-9a-f]{12}))?〕",
     "g",
@@ -38,8 +16,6 @@ static HEADER: Re = Re::new(
 const COLON: u16 = b':' as u16;
 const NEWLINE: u16 = b'\n' as u16;
 
-/// The `kind` field of a segment: `En` (`'en'`) is an echoed English block, `Zh` (`'zh'`) the
-/// display copy a human reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegmentKind {
     En,
@@ -47,7 +23,6 @@ pub enum SegmentKind {
 }
 
 impl SegmentKind {
-    /// The `${kind}` of the header.
     fn as_str(self) -> &'static str {
         match self {
             Self::En => "en",
@@ -56,14 +31,12 @@ impl SegmentKind {
     }
 }
 
-/// An echoed English block: the digest of the user text it replaces, and the English.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Echo {
     pub src: JsString,
     pub text: JsString,
 }
 
-/// What [`strip`] returns: the original text, the number of segments removed and their echoes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stripped {
     pub text: JsString,
@@ -71,12 +44,10 @@ pub struct Stripped {
     pub echoes: Vec<Echo>,
 }
 
-/// `createHash('sha256').update(text).digest('hex').slice(0, 12)`.
 pub fn digest(text: &[u16]) -> String {
     sha256_hex(text)[..12].to_string()
 }
 
-/// `digest(`${kind}:${src}:${payload}`)`.
 fn checksum(kind: &[u16], src: &[u16], payload: &[u16]) -> String {
     let mut text = JsString::with_capacity(kind.len() + src.len() + payload.len() + 2);
     text.extend_from_slice(kind);
@@ -87,27 +58,19 @@ fn checksum(kind: &[u16], src: &[u16], payload: &[u16]) -> String {
     digest(&text)
 }
 
-/// A header inside a payload would still be skipped by length, but keep the
-/// visible text unambiguous for humans and other tools.
-///
-/// `String(text).replaceAll('〔vm2api:', '〔vm2api ')`.
 pub fn clean(text: &[u16]) -> JsString {
     join(&split_str(text, &w("〔vm2api:")), &w("〔vm2api "))
 }
 
-/// Append a Rust string to a JS string.
 fn push_str(out: &mut JsString, s: &str) {
     out.extend(s.encode_utf16());
 }
 
-/// `segment(kind, text, src = '')`: `text` wrapped in a verified segment, or `''` when the payload
-/// would exceed [`MAX_PAYLOAD`]. An empty `src` omits the `<src>` field.
 pub fn segment(kind: SegmentKind, text: &[u16], src: &[u16]) -> JsString {
-    let payload = concat(&[&[NEWLINE], &clean(text)]); // '\n' + clean(text)
+    let payload = concat(&[&[NEWLINE], &clean(text)]);
     if payload.len() > MAX_PAYLOAD {
         return Vec::new();
     }
-    // `\n\n〔vm2api:${kind}:${payload.length}:${checksum}${src ? ':' + src : ''}〕${payload}`
     let kind = w(kind.as_str());
     let mut out = w("\n\n〔vm2api:");
     out.extend_from_slice(&kind);
@@ -124,9 +87,7 @@ pub fn segment(kind: SegmentKind, text: &[u16], src: &[u16]) -> JsString {
     out
 }
 
-/// Remove verified segments. Returns the original text and any echoed English.
 pub fn strip(text: &[u16]) -> Stripped {
-    // `typeof text !== 'string'` has no counterpart: `text` is always a JS string here.
     if !contains(text, &w("〔vm2api:")) {
         return untouched(text);
     }
@@ -134,18 +95,14 @@ pub fn strip(text: &[u16]) -> Stripped {
     let mut echoes = Vec::new();
     let mut found = 0;
     let mut from = 0;
-    // HEADER.lastIndex = 0. `exec_at(text, last_index)` is `HEADER.exec(text)` with that
-    // `lastIndex`, and the loop advances it exactly where the source does.
     let mut last_index = 0;
     while let Some(m) = HEADER.exec_at(text, last_index) {
-        // const [header, kind, len, sum, src = ''] = m
         let header = m.text(text);
         let kind = m.get(text, 1).unwrap_or(&[]);
         let len = m.get(text, 2).unwrap_or(&[]);
         let sum = m.get(text, 3).unwrap_or(&[]);
         let src = m.get(text, 4).unwrap_or(&[]);
         let start = m.start() + header.len();
-        // `Number(len)` of a `\d{1,6}` group: an exact non-negative integer.
         let end = start + string_to_number(len) as usize;
         let payload = slice(text, start as i64, Some(end as i64));
         if end > text.len()
@@ -155,24 +112,24 @@ pub fn strip(text: &[u16]) -> Stripped {
                 && if src.is_empty() {
                     end != text.len()
                 } else {
-                    // OpenAI Chat 把回显和各文本块拼成一个字符串，`src` 只绑定上一段之后的正文。
+                    // OpenAI Chat concatenates blocks; `src` binds only to text since the prior segment.
                     !eq_str(src, &digest(&text[from..m.start()]))
                 })
             || !starts_with(payload, &[NEWLINE])
         {
-            last_index = m.start() + 1; // HEADER.lastIndex = m.index + 1
+            last_index = m.start() + 1;
             continue;
         }
         out.push(slice(text, from as i64, Some(m.start() as i64)));
         if eq_str(kind, "en") {
             echoes.push(Echo {
                 src: src.to_vec(),
-                text: slice(payload, 1, None).to_vec(), // payload.slice(1)
+                text: slice(payload, 1, None).to_vec(),
             });
         }
         found += 1;
         from = end;
-        last_index = end; // HEADER.lastIndex = end
+        last_index = end;
     }
     if found == 0 {
         return untouched(text);
@@ -185,7 +142,6 @@ pub fn strip(text: &[u16]) -> Stripped {
     }
 }
 
-/// `{ text, found: 0, echoes: [] }`: the input passed through.
 fn untouched(text: &[u16]) -> Stripped {
     Stripped {
         text: text.to_vec(),
@@ -194,25 +150,10 @@ fn untouched(text: &[u16]) -> Stripped {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Message navigation (`stripAssistant` … `lastPromptForeign`), on flat IR items.
-// ---------------------------------------------------------------------------
-
-/// `digest(JSON.stringify([slot.path, slot.value]))`: a text slot's address in a turn,
-/// binding the position of the block to its value. The Node path arrays become stable
-/// `(kind, index[, tool_id, is_result, key])` tuples; `text` slots have two fields,
-/// `answer` slots five, exactly like the originals.
-/// `binding = digest(JSON.stringify([slot.path, slot.value]))`: the address of a slot in a
-/// turn. The JS path arrays become stable JSON: `['text', i]` and the five-field answer
-/// path; the value is JSON-encoded as the string it is (a `TypedAnswer`'s value is the
-/// answer text, like #4058's `typedAnswers` values).
 fn binding(path: &SlotPath, value: &[u16]) -> String {
-    // `JSON.stringify([slot.path, slot.value])` — built with a real serialiser so every
-    // quote, newline or control code in the value escapes exactly like the original.
     let value = string::lossy(value);
     let path_json = match path {
         SlotPath::Text { index } => serde_json::json!(["text", index]),
-        // `['answer', a.index, content[a.index].tool_use_id, a.field === a.result, a.key]`
         SlotPath::Answer {
             index,
             tool_id,
@@ -223,7 +164,6 @@ fn binding(path: &SlotPath, value: &[u16]) -> String {
     digest(&w(&serde_json::json!([path_json, value]).to_string()))
 }
 
-/// A slot of [`strip_assistant`]'s message: the text of one block, or a typed answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SlotPath {
     Text {
@@ -244,8 +184,6 @@ struct Slot {
     answer: Option<TypedAnswerRef>,
 }
 
-/// `slots(message, previous)` over flat items: every text block and every typed
-/// `AskUserQuestion` answer in the run, in content order.
 fn slots(items: &[FlatItem], start: usize, end: usize, prev: (usize, usize)) -> Vec<Slot> {
     let mut list = Vec::new();
     for (i, item) in items[start..end].iter().enumerate() {
@@ -262,10 +200,6 @@ fn slots(items: &[FlatItem], start: usize, end: usize, prev: (usize, usize)) -> 
             _ => {}
         }
     }
-    // The typed answers of `typedAnswers({ messages: [previous, message] })`: #4058 looks
-    // at the last run of the two-message body. Reuse the prompt side's extractor — it
-    // pairs by `call_id`, matches the question definitions and never treats a chosen
-    // option as free text — over the two runs spliced together.
     let (p_start, p_end) = prev;
     let mut body: Vec<FlatItem> = items[p_start..p_end].to_vec();
     body.extend_from_slice(&items[start..end]);
@@ -285,13 +219,9 @@ fn slots(items: &[FlatItem], start: usize, end: usize, prev: (usize, usize)) -> 
     list
 }
 
-/// Marks a slot as a typed answer inside [`slots`]; the rewritten `ToolResult` body is
-/// written back by [`replace_user`] from the slot's path alone.
 #[derive(Clone, Copy, Debug)]
 struct TypedAnswerRef {}
 
-/// Chat 可把整轮拼成一个字符串；分块客户端还需把独立末段与之前实际展示的正文一起校验。
-/// 校验通过时返回末块去掉译文段后的正文：Responses 可把末块正文与译文合并在同一个字符串里。
 fn strip_whole_answer_tail(content: &[FlatItem], tail: &[u16]) -> Option<JsString> {
     let mut shown = JsString::new();
     for prior in content {
@@ -306,9 +236,6 @@ fn strip_whole_answer_tail(content: &[FlatItem], tail: &[u16]) -> Option<JsStrin
         .then(|| whole.text[n..].to_vec())
 }
 
-/// `stripAssistant(message)`: remove verified segments from a text-block run. Returns the
-/// rewritten run and any echoed English. The IR has no string `content`; string and array
-/// forms share this path.
 fn strip_assistant(
     items: &[FlatItem],
     start: usize,
@@ -331,7 +258,6 @@ fn strip_assistant(
             continue;
         }
         let units = w(text);
-        // An exact duplicate immediately after a verified display block is redundant.
         let is_duplicate = match &first_echo {
             Some(echo) => eq_str(echo, text),
             None => false,
@@ -364,10 +290,7 @@ fn strip_assistant(
         }
         found += r.found;
         echoes.extend(r.echoes);
-        // An injected echo block disappears; the flat-item interface cannot shorten the
-        // array, so the block keeps its place as an empty text item (#4058 deletes it from
-        // the message content — on the wire an empty text block is the same silence). A
-        // display segment leaves the original text behind.
+        // Keep array length unchanged so flat-item indices stay valid; empty text is silent on the wire.
         let text = if r.text.is_empty() {
             JsString::new()
         } else {
@@ -391,12 +314,7 @@ fn strip_assistant(
     ))
 }
 
-/// `project(body)`: project the transcript onto the language Claude worked in — strip
-/// annotations from assistant turns, and replace each user text whose digest matches an
-/// echo in the immediately following assistant turn. Returns the rewritten items, or `None`
-/// when nothing verified.
 pub fn project(items: &[FlatItem]) -> Option<(Vec<FlatItem>, usize, usize)> {
-    // `JSON.stringify(messages).includes('〔vm2api:')` — a cheap gate over the whole transcript.
     if !items.iter().any(|it| match &it.block {
         FlatBlock::Text { text, .. } => text.contains("〔vm2api:"),
         _ => false,
@@ -421,8 +339,6 @@ pub fn project(items: &[FlatItem]) -> Option<(Vec<FlatItem>, usize, usize)> {
             i = end;
             continue;
         };
-        // `replaceUser(prev, r.echoes, next[i-2])`: the user turn keeps its length (only
-        // block text changes), so both rewrites are in-place and the indexes hold.
         if !r.echoes.is_empty() {
             let (p_start, p_end) = run_bounds(&next, start.saturating_sub(1));
             if p_start < p_end && next[p_start].role == FlatRole::User {
@@ -430,7 +346,6 @@ pub fn project(items: &[FlatItem]) -> Option<(Vec<FlatItem>, usize, usize)> {
                 if let Some((message, replaced)) =
                     replace_user(&next, p_start, p_end, (pp_start, pp_end), &r.echoes)
                 {
-                    // The rewrite keeps the run's item count; write blocks in place.
                     if message.len() == p_end - p_start {
                         for (item, rewritten) in next[p_start..p_end].iter_mut().zip(message) {
                             item.block = rewritten.block;
@@ -440,8 +355,6 @@ pub fn project(items: &[FlatItem]) -> Option<(Vec<FlatItem>, usize, usize)> {
                 }
             }
         }
-        // The assistant run keeps its length too (an echo block stays as an empty text
-        // item), so this too is an in-place block swap.
         if content.len() == end - start {
             for (item, rewritten) in next[start..end].iter_mut().zip(content) {
                 item.block = rewritten.block;
@@ -453,7 +366,6 @@ pub fn project(items: &[FlatItem]) -> Option<(Vec<FlatItem>, usize, usize)> {
     Some((next, segments, prompts))
 }
 
-/// The bounds of the run `at` sits in.
 fn run_bounds(items: &[FlatItem], at: usize) -> (usize, usize) {
     if at >= items.len() {
         return (0, 0);
@@ -470,8 +382,6 @@ fn run_bounds(items: &[FlatItem], at: usize) -> (usize, usize) {
     (start, end)
 }
 
-/// `replaceUser(message, echoes, previous)`: put the echoed English back into the user turn
-/// it replaced. Returns the rewritten run and how many slots were replaced.
 fn replace_user(
     items: &[FlatItem],
     start: usize,
@@ -499,7 +409,6 @@ fn replace_user(
     let mut content: Vec<FlatItem> = items[start..end].to_vec();
     let mut replaced = 0;
     for slot in &fields {
-        // `bySource.get(binding(slot)) ?? (!answer && !ambiguous.has(old) && bySource.get(old))`
         let old = digest(&slot.value);
         let text = by_source
             .get(&binding(&slot.path, &slot.value))
@@ -523,8 +432,6 @@ fn replace_user(
             continue;
         };
         if slot.answer.is_some() {
-            // `answer.field[answer.key] = text` then `JSON.stringify(answer.result)`: the
-            // answer slot replaces one field of the result object, never the whole body.
             if let FlatBlock::ToolResult { output_text, .. } = &mut item.block
                 && let Ok(vm2_jscompat::json::Value::Object(mut result)) =
                     vm2_jscompat::json::parse(output_text)
@@ -546,10 +453,7 @@ fn replace_user(
     (replaced > 0).then_some((content, replaced))
 }
 
-/// `echoText(before, after)`: the echo block for the translated current prompt — one
-/// segment per text block that translation changed, keyed by the digest of the original.
 pub fn echo_text(before: &[FlatItem], after: &[FlatItem]) -> JsString {
-    // `before?.messages?.at(-1)` / `after?.messages?.at(-1)` — the trailing user turn of each.
     let run = |items: &[FlatItem]| -> Option<(usize, usize)> {
         let last = items.last()?;
         if last.role != FlatRole::User {
@@ -563,7 +467,6 @@ pub fn echo_text(before: &[FlatItem], after: &[FlatItem]) -> JsString {
     let Some((b_start, b_end)) = run(after) else {
         return JsString::new();
     };
-    // `before.messages.at(-2)` — the run before the trailing user turn.
     let (p_start, p_end) = run_bounds(before, a_start.saturating_sub(1));
     let from = slots(before, a_start, a_end, (p_start, p_end));
     let to = slots(after, b_start, b_end, (p_start, p_end));
@@ -572,9 +475,6 @@ pub fn echo_text(before: &[FlatItem], after: &[FlatItem]) -> JsString {
     }
     let mut out = JsString::new();
     for (slot, to_slot) in from.iter().zip(&to) {
-        // #4058 compares the path only (`JSON.stringify(slot.path) === JSON.stringify(to[i].path)`)
-        // and requires the value to have changed; the echo is keyed by the binding of the
-        // *original* (Chinese) slot, so the next request finds the English by that address.
         let changed = slot.value != to_slot.value && slot.path == to_slot.path;
         if changed {
             out.extend_from_slice(&segment(
@@ -587,14 +487,9 @@ pub fn echo_text(before: &[FlatItem], after: &[FlatItem]) -> JsString {
     out
 }
 
-/// `FOREIGN` — `(?=[^\x00-\x7f])\p{L}`: a letter outside ASCII.
 static FOREIGN: Re = Re::new(r"(?=[^\x00-\x7f])\p{L}", "u");
-/// `REMINDER` — injected `<system-reminder>` envelopes.
 static REMINDER: Re = Re::new(r"<system-reminder>[\s\S]*?<\/system-reminder>", "g");
 
-/// `lastPromptForeign(body)`: the language of the last prompt the human typed, ignoring tool
-/// results and injected reminders. Keeps reply translation on through tool loops and off for
-/// clients that already send English.
 pub fn last_prompt_foreign(items: &[FlatItem]) -> bool {
     for (i, _) in items.iter().enumerate().rev() {
         if items[i].role != FlatRole::User {
@@ -627,7 +522,6 @@ mod tests {
     use vm2_jscompat::regexp::Regex;
     use vm2_jscompat::string::lossy;
 
-    /// `tricky` from `claude-translation-bilingual.test.mjs`.
     const TRICKY: [&str; 4] = [
         "Plain.",
         "Trailing spaces   \n\n```py\nx = 1\n```\r\n- ⟦x⟧ 〔not ours〕\t",
@@ -635,7 +529,6 @@ mod tests {
         "",
     ];
 
-    /// `s.replace(pattern, replacement)` for a non-global pattern: the first occurrence.
     fn replace_first(s: &[u16], pattern: &str, replacement: &str) -> JsString {
         Regex::new(pattern, "").unwrap().replace(s, &w(replacement))
     }
@@ -656,7 +549,6 @@ mod tests {
             assert_eq!(r.text, original, "{}", lossy(&original));
             assert_eq!(r.found, 1);
         }
-        // A forged header in Claude's own text never verifies.
         assert_eq!(
             strip(&w(TRICKY[2])),
             Stripped {
@@ -674,7 +566,6 @@ mod tests {
             replace_first(&good, "你好", "您好"),
             slice(&good, 0, Some(-1)).to_vec(),
             replace_first(&good, ":zh:", ":en:"),
-            // an echo must name its source
             concat(&[&w("Hi"), &segment(SegmentKind::En, &w("Hello"), &[])]),
         ];
         for text in &cases {
@@ -693,7 +584,6 @@ mod tests {
 
     #[test]
     fn digest_is_the_first_twelve_hex_digits_of_sha256() {
-        // `printf 'abc' | shasum -a 256` → ba7816bf8f01…; text is fed as UTF-8.
         assert_eq!(digest(&w("abc")), "ba7816bf8f01");
         assert_eq!(digest(&w("你好")), "670d9743542c");
     }
@@ -709,8 +599,6 @@ mod tests {
 
     #[test]
     fn segment_lays_out_the_header_exactly() {
-        // Same bytes as the Node implementation; the sums agree with
-        // `printf 'zh::\n你好' | shasum -a 256` (5fc1cd2b…) and `printf 'en:670d9743542c:\nHello'`.
         assert_eq!(
             segment(SegmentKind::Zh, &w("你好"), &[]),
             w("\n\n〔vm2api:zh:3:5fc1cd2b426c〕\n你好")
@@ -720,7 +608,6 @@ mod tests {
             segment(SegmentKind::En, &w("Hello"), &w(&nihao)),
             w("\n\n〔vm2api:en:6:453873e45356:670d9743542c〕\nHello")
         );
-        // Lengths are UTF-16 code units: a surrogate pair counts as two, a lone unit as one.
         assert_eq!(
             segment(SegmentKind::Zh, &w("😀"), &[]),
             w("\n\n〔vm2api:zh:3:1a54edaed208〕\n😀")
@@ -738,7 +625,6 @@ mod tests {
 
     #[test]
     fn segment_refuses_payloads_longer_than_max_payload() {
-        // The payload is '\n' + cleaned text, in UTF-16 code units.
         let fits = segment(SegmentKind::Zh, &vec![b'x' as u16; MAX_PAYLOAD - 1], &[]);
         assert_eq!(strip(&fits).found, 1);
         assert_eq!(
@@ -746,17 +632,7 @@ mod tests {
             JsString::new()
         );
     }
-    // ------------------------------------------------------------------
-    // Message navigation: project / echo_text / last_prompt_foreign
-    // ------------------------------------------------------------------
 
-    /// A bilingual transcript turn, as #4058's `appendMessage` writes it: the human's
-    /// Chinese user turn (unchanged — the echo rides the reply), then the assistant turn
-    /// whose first block is the injected echo (the English of the user turn, keyed by the
-    /// digest of the binding) followed by the answer.
-    ///
-    /// The binding of `slots(user, previous)` for one text block is
-    /// `digest(JSON.stringify([['text', 0], value]))`.
     fn bilingual_turn(user_zh: &str, echo_en: &str) -> Vec<FlatItem> {
         let binding = digest(&w(&format!("[[\"text\",0],\"{user_zh}\"]")));
         let echo_block = concat(&[&segment(SegmentKind::En, &w(echo_en), &w(&binding))]);
@@ -775,10 +651,7 @@ mod tests {
         let (next, segments, prompts) = stripped.unwrap();
         assert_eq!(segments, 1);
         assert_eq!(prompts, 1, "the user turn gets its English back");
-        // The user turn now reads the English Claude worked in.
         assert_eq!(text_of(&next[0]), "Hello");
-        // The echo block keeps its place as an empty text item (the flat-item interface
-        // cannot shorten the array); the answer stayed.
         assert_eq!(text_of(&next[1]), "");
         assert_eq!(text_of(&next[2]), "The answer.");
     }
@@ -826,7 +699,6 @@ mod tests {
                 "First.Second."
             );
         }
-        // 合并末块里，校验段前后的正文都要原样保留。
         let merged = [
             FlatItem::assistant_text(1, "First."),
             FlatItem::assistant_text(1, format!("Second.{tail}After.")),
@@ -866,7 +738,7 @@ mod tests {
         ];
         assert!(last_prompt_foreign(&items));
         let english = vec![
-            FlatItem::user_text(0, "继续吧"), // single Chinese-looking? no: ASCII only
+            FlatItem::user_text(0, "继续吧"),
             FlatItem::assistant_text(1, "ok"),
             FlatItem::user_text(2, "keep going"),
         ];
@@ -879,11 +751,9 @@ mod tests {
             _ => panic!("text block"),
         }
     }
+
     #[test]
     fn echo_text_keys_the_segment_by_the_original_binding() {
-        // The trailing user turn: Chinese before, English after. `echoText` produces one
-        // `en` segment keyed by the *original* slot's binding — the same address the next
-        // request's `replaceUser` looks the English up by.
         let before = vec![FlatItem::user_text(0, "你好")];
         let after = vec![FlatItem::user_text(0, "Hello")];
         let echo = echo_text(&before, &after);
@@ -892,8 +762,6 @@ mod tests {
             echo.starts_with("\n\n〔vm2api:en:"),
             "an echo segment: {echo}"
         );
-        // Round trip: the transcript the client would store (user Chinese, assistant echo)
-        // projects back to the English.
         let binding = digest(&w("[[\"text\",0],\"你好\"]"));
         let items = vec![
             FlatItem::user_text(0, "你好"),
