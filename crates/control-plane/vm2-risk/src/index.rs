@@ -23,7 +23,7 @@ use gateway_store::vm2_risk_repo::refusal_device_blocks::{
 use gateway_store::vm2_risk_repo::refusal_guards::GuardRecord;
 use gateway_store::vm2_risk_repo::refusal_session_blocks::SessionBlockRecord;
 use gateway_store::vm2_risk_repo::similarity::signature_similarity;
-use gateway_store::vm2_risk_repo::{Vm2Result, Vm2RiskStore};
+use gateway_store::vm2_risk_repo::{RISK_RELOAD_TIMEOUT, Vm2Result, Vm2RiskStore};
 use parking_lot::RwLock;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
@@ -394,15 +394,23 @@ impl RiskIndex {
 
     pub async fn reload_devices(&self, store: &Vm2RiskStore) -> Vm2Result<()> {
         let _guard = self.reload_lock.lock().await;
-        let c = store.get_conn().await?;
-        let rows = c
-            .query("SELECT * FROM refusal_device_blocks", &[])
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-        let aliases = c
-            .query("SELECT alias_key, device_key FROM risk_device_aliases", &[])
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let deadline = tokio::time::Instant::now() + RISK_RELOAD_TIMEOUT;
+        let c = store.get_conn_before(deadline).await?;
+        let rows = tokio::time::timeout_at(
+            deadline,
+            c.query("SELECT * FROM refusal_device_blocks", &[]),
+        )
+        .await
+        .map_err(|_| StoreError::Timeout("reload_devices timed out".to_owned()))?
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        let aliases = tokio::time::timeout_at(
+            deadline,
+            c.query("SELECT alias_key, device_key FROM risk_device_aliases", &[]),
+        )
+        .await
+        .map_err(|_| StoreError::Timeout("reload_devices aliases timed out".to_owned()))?
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        let _ = c.release();
         let devices: HashMap<String, DeviceRow> = rows
             .iter()
             .map(|r| {
@@ -419,11 +427,16 @@ impl RiskIndex {
 
     pub async fn reload_sessions(&self, store: &Vm2RiskStore) -> Vm2Result<()> {
         let _guard = self.reload_lock.lock().await;
-        let c = store.get_conn().await?;
-        let rows = c
-            .query("SELECT * FROM refusal_session_blocks", &[])
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let deadline = tokio::time::Instant::now() + RISK_RELOAD_TIMEOUT;
+        let c = store.get_conn_before(deadline).await?;
+        let rows = tokio::time::timeout_at(
+            deadline,
+            c.query("SELECT * FROM refusal_session_blocks", &[]),
+        )
+        .await
+        .map_err(|_| StoreError::Timeout("reload_sessions timed out".to_owned()))?
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        let _ = c.release();
         *self.sessions.write() = rows
             .iter()
             .map(|r| {
@@ -436,11 +449,16 @@ impl RiskIndex {
 
     pub async fn reload_cooldowns(&self, store: &Vm2RiskStore) -> Vm2Result<()> {
         let _guard = self.reload_lock.lock().await;
-        let c = store.get_conn().await?;
-        let rows = c
-            .query("SELECT * FROM policy_device_cooldowns", &[])
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let deadline = tokio::time::Instant::now() + RISK_RELOAD_TIMEOUT;
+        let c = store.get_conn_before(deadline).await?;
+        let rows = tokio::time::timeout_at(
+            deadline,
+            c.query("SELECT * FROM policy_device_cooldowns", &[]),
+        )
+        .await
+        .map_err(|_| StoreError::Timeout("reload_cooldowns timed out".to_owned()))?
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        let _ = c.release();
         *self.cooldowns.write() = rows
             .iter()
             .map(|r| {
@@ -455,14 +473,19 @@ impl RiskIndex {
     pub async fn reload_guards(&self, store: &Vm2RiskStore) -> Vm2Result<()> {
         let _guard = self.reload_lock.lock().await;
         let now = store.now_ms();
-        let c = store.get_conn().await?;
-        let rows = c
-            .query(
+        let deadline = tokio::time::Instant::now() + RISK_RELOAD_TIMEOUT;
+        let c = store.get_conn_before(deadline).await?;
+        let rows = tokio::time::timeout_at(
+            deadline,
+            c.query(
                 &format!("{GUARD_SELECT} WHERE expires_at IS NULL OR expires_at > $1"),
                 &[&iso_from_ms(now)],
-            )
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
+            ),
+        )
+        .await
+        .map_err(|_| StoreError::Timeout("reload_guards timed out".to_owned()))?
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        let _ = c.release();
         let mut g = Guards::default();
         for r in &rows {
             let (rec, sig) = guard_from_row(r);

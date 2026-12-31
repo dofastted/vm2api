@@ -21,6 +21,7 @@ pub const RISK_BANS_SESSION_PREFIX: &str = "risk:bans:session:";
 pub const RISK_GUARDS_PREFIX: &str = "risk:guards:";
 pub const RISK_COOLDOWNS_PREFIX: &str = "risk:cooldowns:";
 pub const LOCAL_RISK_WRITE_REASON: &str = "vm2_risk_local";
+pub const RISK_RELOAD_TIMEOUT: std::time::Duration = crate::db::LOCKED_QUERY_TIMEOUT;
 
 pub type Vm2Result<T> = std::result::Result<T, StoreError>;
 
@@ -148,6 +149,26 @@ impl Vm2RiskStore {
         self.inner.db.pool().get().await.map_err(map_pool_err)
     }
 
+    pub async fn get_conn_before(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Vm2Result<crate::db::InUse> {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(StoreError::Timeout("pg pool get timed out".to_owned()));
+        }
+        let timeouts = deadpool_postgres::Timeouts {
+            wait: Some(remaining),
+            create: Some(remaining),
+            recycle: Some(remaining),
+        };
+        let client = tokio::time::timeout_at(deadline, self.inner.db.pool().timeout_get(&timeouts))
+            .await
+            .map_err(|_| StoreError::Timeout("pg pool get timed out".to_owned()))?
+            .map_err(map_pool_err)?;
+        Ok(crate::db::InUse::new(client))
+    }
+
     pub fn now_ms(&self) -> i64 {
         system_now_ms()
     }
@@ -180,7 +201,8 @@ impl Vm2RiskStore {
 
     pub async fn refresh_pool_client_policies(&self) -> Vm2Result<usize> {
         let _refresh_guard = self.inner.pool_policies_refresh_lock.lock().await;
-        let conn = crate::db::InUse::new(self.get_conn().await?);
+        let deadline = tokio::time::Instant::now() + RISK_RELOAD_TIMEOUT;
+        let conn = self.get_conn_before(deadline).await?;
         let query = conn.query(
             "SELECT COALESCE(sp.id, vp.id) AS id,
                     COALESCE(sp.claude_client_policy, vp.claude_client_policy) AS claude_client_policy
@@ -188,11 +210,8 @@ impl Vm2RiskStore {
              FULL OUTER JOIN vm_pools vp ON vp.id = sp.id",
             &[],
         );
-        let res = match tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, query).await {
-            Ok(res) => {
-                let _ = conn.release();
-                res
-            }
+        let res = match tokio::time::timeout_at(deadline, query).await {
+            Ok(res) => res,
             Err(_) => {
                 return Err(StoreError::Timeout(
                     "refresh_pool_client_policies timed out".to_owned(),
@@ -201,6 +220,7 @@ impl Vm2RiskStore {
         };
         match res {
             Ok(rows) => {
+                let _ = conn.release();
                 let mut map = HashMap::with_capacity(rows.len());
                 for r in rows {
                     let id: String = r.get(0);
@@ -215,6 +235,9 @@ impl Vm2RiskStore {
                 Ok(len)
             }
             Err(e) => {
+                if e.code().is_some() {
+                    let _ = conn.release();
+                }
                 if e.code().map(|c| c.code()) == Some("42703") {
                     if !self
                         .inner
