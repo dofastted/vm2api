@@ -4839,6 +4839,20 @@ mod tests {
             recovered,
             "background refresh must automatically recover latest settings and bans after DB unlocks"
         );
+        store.close();
+
+        let cache_no_ticker = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store_no_ticker = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            Arc::clone(&cache_no_ticker),
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                refresh_timeout: Duration::from_millis(300),
+                refresh_failure_cooldown: Duration::from_secs(10),
+                ..RiskStoreConfig::default()
+            },
+        );
+        store_no_ticker.refresh_all().await.unwrap();
 
         let mut locker = pg.pool.get().await.unwrap();
         let lock_tx = locker.transaction().await.unwrap();
@@ -4846,7 +4860,7 @@ mod tests {
             .batch_execute("LOCK TABLE refusal_device_blocks IN ACCESS EXCLUSIVE MODE")
             .await
             .unwrap();
-        assert!(store.refresh_all().await.is_err());
+        assert!(store_no_ticker.refresh_all().await.is_err());
         lock_tx.rollback().await.unwrap();
         drop(locker);
 
@@ -4855,7 +4869,7 @@ mod tests {
             device_id: Some(CompactString::const_new("dev-cd-new")),
             ..Default::default()
         };
-        store
+        store_no_ticker
             .record_violation(ViolationEvent {
                 principal: new_p.clone(),
                 request_id: CompactString::const_new("req-cd-new"),
@@ -4867,7 +4881,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            store
+            store_no_ticker
                 .find_device_or_session_ban(&new_p)
                 .await
                 .unwrap()
@@ -4875,13 +4889,13 @@ mod tests {
             "newly written ban must take effect immediately even during cooldown"
         );
         assert!(
-            store
+            store_no_ticker
                 .lift_refusal_penalties("req-cd-new", None)
                 .await
                 .unwrap()
         );
         assert!(
-            store
+            store_no_ticker
                 .find_device_or_session_ban(&new_p)
                 .await
                 .unwrap()
@@ -4895,7 +4909,7 @@ mod tests {
             .batch_execute("LOCK TABLE refusal_device_blocks IN ACCESS EXCLUSIVE MODE")
             .await
             .unwrap();
-        assert!(store.refresh_all().await.is_err());
+        assert!(store_no_ticker.refresh_all().await.is_err());
         lock_tx.rollback().await.unwrap();
         drop(locker);
 
@@ -4917,9 +4931,10 @@ mod tests {
             .await
             .unwrap();
         drop(client);
-        cache.invalidate_prefixes(&["risk:bans:device:".to_string()], Some("local_risk_write"));
+        cache_no_ticker
+            .invalidate_prefixes(&["risk:bans:device:".to_string()], Some("local_risk_write"));
         assert!(
-            store
+            store_no_ticker
                 .find_device_or_session_ban(&ext_p)
                 .await
                 .unwrap()
@@ -4936,9 +4951,10 @@ mod tests {
             .await
             .unwrap();
         drop(client);
-        cache.invalidate_prefixes(&["risk:bans:device:".to_string()], Some("local_risk_write"));
+        cache_no_ticker
+            .invalidate_prefixes(&["risk:bans:device:".to_string()], Some("local_risk_write"));
         assert!(
-            store
+            store_no_ticker
                 .find_device_or_session_ban(&ext_p)
                 .await
                 .unwrap()
@@ -4946,7 +4962,7 @@ mod tests {
             "external admin unban + invalidation must not be delayed by cooldown"
         );
 
-        store.close();
+        store_no_ticker.close();
         pg.cleanup().await;
     }
 
