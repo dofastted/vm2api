@@ -39,7 +39,6 @@ describe('槽位摘要', () => {
       free: 1,
     })
     expect(cragSlotsSummary(host)).toMatchObject({ capacity: 5, free: 4 })
-    // available_seats 为 null 表示未知，不能当成 0。
     expect(
       cragSlotsSummary(host, { ...slots, available_seats: null }).free
     ).toBe(4)

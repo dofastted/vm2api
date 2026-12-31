@@ -1,14 +1,3 @@
-//! Seats kept in step with the slots, without anyone opening the panel:
-//!
-//! * a purchase credited to the host is fetched and confirmed ([`HostSubscription::sync_credit`]);
-//! * a stopped CRAG slot gives its H2 seat back at once
-//!   ([`HostSubscription::release_stopped_seat`]), and may take a seat again when it is started;
-//! * new or renewed rights are given to running CRAG slots that hold no license, longest running
-//!   first ([`HostSubscription::settle_seats`], the 15 s leader pass).
-//!
-//! Only slots whose resolved data plane is CRAG are ever touched: nothing here changes a slot's
-//! kernel, and a `cli-node` slot is neither bound nor released.
-
 use super::rights::Confirmed;
 use super::{BoxFut, HostSubscription, fail, is_valid_vm_id, vm_id, vm_status};
 use crate::error::{CragError, CragResult};
@@ -19,23 +8,17 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap};
 
 const MAX_RELEASED_BYTES: u64 = 1024 * 1024;
-/// Stopped slots one pass releases (each is one Authority call).
 const RELEASES_PER_PASS: usize = 5;
-/// A running slot that could not be bound is tried again after this long, this many times.
 const MATCH_RETRY_MS: i64 = 60_000;
 const MATCH_ATTEMPTS: u32 = 10;
 
-/// Progress of handing the current rights to running slots.
 #[derive(Debug, Default)]
 pub(crate) struct SeatMatch {
-    /// The `(slot_limit, expires_at)` being handed out.
     rights: Option<(SlotLimit, u64)>,
     done: bool,
-    /// Per slot: failed attempts and the time of the next one.
     failed: HashMap<String, (u32, i64)>,
 }
 
-/// The license states a new seat repairs. A slot over the quota already holds a seat.
 fn lacks_seat(license: &LicenseView) -> bool {
     !license.valid()
         && matches!(
@@ -44,7 +27,6 @@ fn lacks_seat(license: &LicenseView) -> bool {
         )
 }
 
-/// A kernel change or a migration is using the slot.
 pub(crate) fn in_transition(vm: &Value) -> bool {
     vm.pointer("/kernel_operation/phase")
         .and_then(Value::as_str)
@@ -57,10 +39,6 @@ pub(crate) fn in_transition(vm: &Value) -> bool {
 }
 
 impl HostSubscription {
-    // ------------------------------------------------------------------ credit
-
-    /// Fetch the host's rights from the Authority and store them. `Ok` = the Authority answered
-    /// and this host holds its unexpired rights.
     pub async fn sync_credit(&self) -> CragResult<()> {
         let synced = self
             .exclusive(false, || async {
@@ -79,13 +57,11 @@ impl HostSubscription {
             })
             .await;
         match synced {
-            // The rights are stored; the 15 s job re-delivers them to the guests that missed them.
             Err(e) if e.code == "license_crag_kvm_sync_failed" => Ok(()),
             other => other,
         }
     }
 
-    /// First rights of a host without any: whatever the Authority holds for this device.
     async fn adopt_credit(&self, host_id: &str) -> CragResult<Option<Confirmed>> {
         let key = self.optional_credential(host_id)?;
         let remote = self
@@ -102,7 +78,6 @@ impl HostSubscription {
         Ok(Some(next))
     }
 
-    /// Store the first entitlement of a host, with its identity and credential.
     pub(crate) fn store_adopted(&self, host_id: &str, next: &Confirmed) -> CragResult<()> {
         self.storage(true)?;
         if !self.host_file_present()? && !self.key_file_present()? {
@@ -126,10 +101,6 @@ impl HostSubscription {
         Ok(())
     }
 
-    // ------------------------------------------------------------------ released by a stop
-
-    /// Slots that gave their seat back when they stopped. They held one, so starting them may
-    /// take a free seat again without an administrator.
     fn read_released(&self, host_id: &str) -> CragResult<BTreeSet<String>> {
         let raw = self.load(
             &self.paths.released_file,
@@ -177,7 +148,6 @@ impl HostSubscription {
         Ok(())
     }
 
-    /// Whether the slot gave its seat back by stopping and has not taken one since.
     pub fn released_by_stop(&self, id: &str) -> bool {
         fsx::exists(&self.paths.released_file)
             && self
@@ -186,7 +156,6 @@ impl HostSubscription {
                 .is_ok_and(|s| s.contains(id))
     }
 
-    /// The slot holds a seat again, or is gone.
     pub(crate) fn forget_released(&self, id: &str) {
         if !fsx::exists(&self.paths.released_file) {
             return;
@@ -201,10 +170,6 @@ impl HostSubscription {
         }
     }
 
-    /// A CRAG slot recorded and confirmed stopped gives its H2 seat back, so another slot can
-    /// use it. `Ok(false)` = it held none. (With an H1 entitlement only running slots count, so
-    /// there is nothing to release.) Starts are held off meanwhile: one that comes later sees the
-    /// slot without a license and takes a seat again.
     pub async fn release_stopped_seat(&self, id: &str) -> CragResult<bool> {
         if !self.env.linux || !fsx::exists(&self.paths.entitlement_file) {
             return Ok(false);
@@ -227,7 +192,6 @@ impl HostSubscription {
         };
         let permit = match self.license.release_candidate(&vm, Some(&host_id), true) {
             Ok(p) => p,
-            // Foreign-controller permit does not hold a seat on this host.
             Err(e) if e.code == "license_binding_mismatch" => return Ok(false),
             Err(e) => return Err(e.into()),
         };
@@ -245,16 +209,11 @@ impl HostSubscription {
             .await;
         match r {
             Ok(r) => Ok(r.released),
-            // Other guests missed the new grant; the 15 s job re-delivers it.
             Err(e) if e.code == "license_crag_kvm_sync_failed" => Ok(true),
             Err(e) => Err(e),
         }
     }
 
-    // ------------------------------------------------------------------ the 15 s pass
-
-    /// Finish an interrupted seat release, release the seats of stopped slots, then hand new
-    /// rights to running CRAG slots without a license.
     pub async fn settle_seats(&self) -> CragResult<()> {
         if !self.env.linux || !fsx::exists(&self.paths.entitlement_file) {
             return Ok(());
@@ -266,8 +225,6 @@ impl HostSubscription {
         Ok(())
     }
 
-    /// A roster change nobody is running any more: the Authority was unreachable, or the process
-    /// died. A teardown that is not proven stays with the delete that resumes it.
     async fn resume_roster_intent(&self) -> CragResult<()> {
         let stale = |i: &Map<String, Value>| match i.get("action").and_then(Value::as_str) {
             Some("bind") => !i.contains_key("reissue"),
@@ -293,14 +250,12 @@ impl HostSubscription {
         .await
     }
 
-    /// `false` = more stopped slots are left for the next pass.
     async fn release_stopped_seats(&self) -> CragResult<bool> {
         let rights = self.read_local_rights()?;
         if rights.pending || !rights.claims.as_ref().is_some_and(|c| c.version == 2) {
             return Ok(true);
         }
         let targets = self.host.list_targets().await?;
-        // A slot that was deleted or left CRAG no longer takes a seat back by starting.
         self.update_released(&rights.host_id, |s| {
             s.retain(|id| {
                 targets
@@ -322,16 +277,12 @@ impl HostSubscription {
                 Ok(false) => {}
                 Err(e) => {
                     tracing::warn!(target: "crag-subscription", vm = %id, code = %e.code, "stopped slot seat not released");
-                    // An unfinished roster change blocks every further one.
                     if self.exclusive_active() || self.check_no_intent().is_err() {
                         return Err(e);
                     }
                 }
             }
         }
-        // Reclaim orphaned H2 roster entries whose slot no longer exists locally (for example,
-        // after a force-delete while its remote node was offline). Preserve C-01: any unreadable
-        // permit (other than a foreign-controller mismatch) aborts orphan cleanup.
         loop {
             if self.exclusive_active() || !self.lock().runtime_reservations.is_empty() {
                 break;
@@ -430,9 +381,6 @@ impl HostSubscription {
         (live, false)
     }
 
-    /// Give running CRAG slots without a license a seat of the current rights, longest running
-    /// first. Runs once per rights change (and after a start of this process) until every such
-    /// slot is served or the seats are used up.
     async fn match_running_slots(&self) -> CragResult<()> {
         let rights = self.read_local_rights()?;
         let now = self.env.now_ms();
@@ -480,7 +428,6 @@ impl HostSubscription {
         }
         waiting.sort();
         for (_, id) in waiting {
-            // The slot may have been stopped, licensed or switched since it was listed.
             let Some(vm) = self.find_target(&id).await?.filter(|v| self.wants_seat(v)) else {
                 continue;
             };
@@ -514,8 +461,6 @@ impl HostSubscription {
         Ok(())
     }
 
-    /// The running slots as the shop shows them: CRAG slots with and without a valid license, and
-    /// `cli-node` slots the operator may choose to switch. Read only.
     pub async fn slots_summary(&self) -> CragResult<Value> {
         let targets = self.host.list_targets().await?;
         let mut slots = Vec::new();
@@ -603,7 +548,6 @@ impl HostSubscription {
         *e = (e.0 + 1, now + MATCH_RETRY_MS);
     }
 
-    /// A running CRAG slot whose license a seat would repair. Never a `cli-node` slot.
     fn wants_seat(&self, vm: &Value) -> bool {
         vm_status(vm) == "running"
             && self.host.resolve_dataplane(vm) == "crag"
@@ -613,7 +557,6 @@ impl HostSubscription {
     }
 }
 
-/// Failures of the subscription itself: trying the next slot would meet the same one.
 fn stops_matching(e: &CragError) -> bool {
     matches!(
         e.code.as_str(),
@@ -629,8 +572,6 @@ mod tests {
     use super::super::testkit::{World, node_slot, slot};
     use serde_json::json;
 
-    /// A credit counts only once the Authority confirmed it: unreachable, or not credited yet,
-    /// is a failure that leaves the stored rights alone; the next attempt succeeds.
     #[tokio::test]
     async fn credit_sync_reports_failure_until_the_rights_are_stored() {
         let (world, sub, _, dir) = World::new("credit", vec![]);
@@ -658,8 +599,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// New rights go to running CRAG slots without a license, longest running first. A `cli-node`
-    /// slot is never bound and never changed, however long it runs and however many seats are free.
     #[tokio::test]
     async fn credited_seats_go_to_the_longest_running_crag_slots_and_never_to_cli_node() {
         let (world, sub, _, dir) = World::new(
@@ -684,7 +623,6 @@ mod tests {
             .collect();
         assert_eq!(bound[..2], ["bind:oldest", "bind:middle"]);
 
-        // The seats are used up: the next pass does not ask again.
         let calls = world.calls().len();
         sub.settle_seats().await.unwrap();
         assert_eq!(world.calls().len(), calls);
@@ -715,8 +653,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Stopping a slot frees its seat for another slot at once; the stopped slot takes a free
-    /// seat again when it is started, a slot that never held one does not.
     #[tokio::test]
     async fn stopped_slot_gives_its_seat_back_and_takes_one_again_on_start() {
         let (world, sub, _, dir) = World::new(
@@ -738,7 +674,6 @@ mod tests {
             .release_stopped_binding::<fn() -> super::BoxFut<'static, bool>>(&running, None)
             .await
             .unwrap_err();
-        // The kernel switch stops the slot on this code, then releases again.
         assert_eq!(e.code, "crag_subscription_stop_unconfirmed");
         assert_eq!(world.seated(), ["a"], "a running slot keeps its seat");
         world.set_status("a", "stopped");
@@ -751,7 +686,6 @@ mod tests {
             let (world, sub) = (&world, &sub);
             async move {
                 sub.with_runtime_admission(&world.vm(id), false, bind, || async {
-                    // Still recorded stopped while it starts: the seat must stay.
                     assert!(!sub.release_stopped_seat(id).await.unwrap());
                     world.set_status(id, "running");
                     json!({ "ok": true })
@@ -772,8 +706,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// The Authority was unreachable while a stopped slot gave its seat back: the 15 s pass
-    /// finishes the release, also in a new process, and other slots keep their seats.
     #[tokio::test]
     async fn interrupted_release_is_finished_by_the_next_pass() {
         let (world, sub, clock, dir) = World::new(
@@ -801,9 +733,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Controller local + remote Docker + remote KVM slots share one host subscription quota:
-    /// bind, push to each runtime transport, enforce full quota, release on stop/teardown, and
-    /// recover across a controller restart.
     #[tokio::test]
     async fn cluster_docker_and_kvm_slots_bind_release_recover_and_enforce_quota() {
         let (world, sub, clock, dir) = World::new(
@@ -834,7 +763,6 @@ mod tests {
             "remote kvm slot must receive kvm license projection"
         );
 
-        // Quota full: starting the 4th remote slot fails with clear over-quota refusal.
         let denied = sub
             .with_runtime_admission(&world.vm("n2-docker"), false, true, || async {
                 json!({ "ok": true })
@@ -849,7 +777,6 @@ mod tests {
             "got: {denied:?}"
         );
 
-        // Stop remote KVM slot -> seat released immediately; 4th remote Docker slot can now bind.
         world.set_status("n1-kvm", "stopped");
         assert!(sub.release_stopped_seat("n1-kvm").await.unwrap());
         assert_eq!(world.seated(), ["local-1", "n1-docker"]);
@@ -862,7 +789,6 @@ mod tests {
         assert_eq!(started["ok"], true);
         assert_eq!(world.seated(), ["local-1", "n1-docker", "n2-docker"]);
 
-        // Teardown remote Docker slot releases its H2 seat cleanly.
         let n2 = world.vm("n2-docker");
         let td = sub
             .teardown(&n2, |_| {
@@ -894,7 +820,6 @@ mod tests {
                 .any(|(kind, vm, _)| kind == "cluster" && vm == "n1-docker"),
             "new controller process must reconcile running remote slot bindings"
         );
-        // Stopped remote KVM slot can re-acquire the freed seat after restart.
         let kvm_restart = sub
             .with_runtime_admission(&world.vm("n1-kvm"), false, false, || async {
                 world.set_status("n1-kvm", "running");
@@ -906,9 +831,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Node offline stays fail-closed (never over-allocates), queues missed remote entitlement
-    /// pushes until the node returns, and force-deleting a slot on an offline node reclaims its
-    /// orphaned H2 seat without violating C-01 when another slot has an unreadable permit.
     #[tokio::test]
     async fn node_offline_and_force_delete_never_over_allocates_or_leaks_seats() {
         let (world, sub, _, dir) = World::new(
@@ -924,7 +846,6 @@ mod tests {
         sub.settle_seats().await.unwrap();
         assert_eq!(world.seated(), ["n1-docker", "n1-kvm"]);
 
-        // Node 1 goes offline: starting local-extra must fail-closed (usage_unverified, not over-alloc).
         world.set_node_offline("node-1", true);
         let denied = sub
             .with_runtime_admission(&world.vm("local-extra"), false, true, || async {
@@ -934,13 +855,11 @@ mod tests {
         assert_eq!(denied["ok"], false);
         assert_eq!(denied["code"], "license_crag_host_usage_unverified");
 
-        // Quota increases while node-1 is offline -> remote push fails and is queued for retry.
         world.clear_published();
         world.credit(3);
         sub.sync_credit().await.unwrap();
         assert!(world.published().is_empty());
 
-        // Node 1 comes back online -> retry pass delivers updated entitlement to both Docker & KVM.
         world.set_node_offline("node-1", false);
         sub.retry_failed_remote_bindings().await.unwrap();
         let pubs = world.published();
@@ -955,9 +874,6 @@ mod tests {
             "expected retry push to n1-kvm, got {pubs:?}"
         );
 
-        // Force-delete n1-kvm while node-1 is offline (removed from targets without teardown):
-        // if another live slot has an unreadable permit, C-01 prevents orphan reclaim; once readable,
-        // settle_seats reclaims the orphaned H2 seat automatically.
         world.set_node_offline("node-1", true);
         world.remove_slot("n1-kvm");
         world.set_unreadable_permit("n1-docker", true);
@@ -977,9 +893,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Migrating slots keep their seats, and slots carrying a stale permit from a previous
-    /// controller (`license_binding_mismatch`) never block stop/delete/orphan-reclaim and rebind
-    /// cleanly to the new controller.
     #[tokio::test]
     async fn slot_migration_and_controller_change_preserve_quota_integrity() {
         let (world, sub, _, dir) = World::new(
@@ -1004,14 +917,11 @@ mod tests {
         world.set_foreign_permit("old-ctrl-stopped");
         world.set_foreign_permit("old-ctrl-running");
 
-        // During migration (slot stopped + slot_migration=running), neither release_stopped_seat
-        // nor reclaim_stopped_seat may steal its seat.
         world.set_status("mig-kvm", "stopped");
         world.set_migrating("mig-kvm", true);
         assert!(!sub.release_stopped_seat("mig-kvm").await.unwrap());
         assert_eq!(world.seated(), ["mig-kvm"]);
 
-        // Foreign-controller stopped slot does not error on release_stopped_seat and can be deleted.
         assert!(!sub.release_stopped_seat("old-ctrl-stopped").await.unwrap());
         let old_stopped = world.vm("old-ctrl-stopped");
         let td = sub
@@ -1031,7 +941,6 @@ mod tests {
             .unwrap();
         assert!(td.ok);
 
-        // Running remote KVM slot from old controller automatically rebinds to new controller.
         world.clear_published();
         sub.settle_seats().await.unwrap();
         assert_eq!(world.seated(), ["mig-kvm", "old-ctrl-running"]);
@@ -1042,8 +951,6 @@ mod tests {
                 .any(|(kind, vm, _)| kind == "kvm" && vm == "old-ctrl-running")
         );
 
-        // With both seats held (mig-kvm migrating + old-ctrl-running), starting new-slot must NOT
-        // steal mig-kvm's seat during migration.
         let denied = sub
             .with_runtime_admission(&world.vm("new-slot"), false, true, || async {
                 json!({ "ok": true })
@@ -1054,8 +961,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// `slots_summary` exposes per-slot `node_id` / `runtime_type` and aggregated `by_host` counts
-    /// for controller local vs each cluster node.
     #[tokio::test]
     async fn slots_summary_reports_per_host_usage_breakdown() {
         let (world, sub, _, dir) = World::new(

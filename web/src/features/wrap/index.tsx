@@ -97,12 +97,6 @@ type InstallProgress = {
   results: Record<string, KernelInstallItem>
 }
 
-/**
- * `crag-update` swaps the payload on slots that already run CRAG to the pinned
- * release; `latest-update` pulls the newest release for a kernel and upgrades
- * every eligible slot running that kernel in one click; `install` is the
- * ordinary path that can also switch a slot's kernel type.
- */
 type InstallMode = 'install' | 'crag-update' | 'latest-update'
 type ConfirmState = { targets: KernelTarget[]; mode: InstallMode }
 
@@ -112,8 +106,6 @@ export function formatCragReleaseLabel(
 ) {
   if (!tag) return tag
   const named = cragOptions?.find((option) => option.tag === tag)?.label
-  // A payload tag carries a date before its version, so read the version out
-  // of the `-crag-` segment rather than letting unrelated tags (e.g. codex-kernel-0.4.10) match.
   const pinned = /-crag-(\d+\.\d+\.\d+(?:-legacy)?)(?:-|$)/.exec(tag)?.[1]
   if (pinned) return pinned
   const fromOption = named
@@ -295,11 +287,6 @@ export function WrapSamplePage() {
     setConfirm({ targets: pinned, mode: 'install' })
   }
 
-  /**
-   * One click upgrades every CRAG slot to the payload this deployment pins,
-   * skipping the slots already on it. Unlike the two-step flow above this does
-   * not consult the version selector: the pin is the target by definition.
-   */
   function requestCragUpgrade() {
     if (!canEdit || busy) return
     const pin = catalog.data?.crag_pin?.tag
@@ -332,11 +319,6 @@ export function WrapSamplePage() {
     setConfirm({ targets, mode: 'crag-update' })
   }
 
-  /**
-   * One click pulls the latest release for the chosen kernel and upgrades
-   * every eligible slot currently running that kernel, skipping slots already
-   * on the pulled version.
-   */
   function requestLatestUpgrade(kernel: KernelId) {
     if (!canEdit || busy) return
     const targets = eligible
@@ -399,8 +381,6 @@ export function WrapSamplePage() {
     let reclaimPending = 0
     let effectiveTargets = targets
     try {
-      // The install reads the cached package, so the target release has to be
-      // local before the first slot stops. A failed download must never touch a slot.
       if (mode === 'latest-update') {
         const kernel = targets[0].kernel
         let pulledTag: string | undefined

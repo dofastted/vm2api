@@ -1,7 +1,3 @@
-//! `status()` (crag-subscription.mjs:1340-1520): the panel's view of the host subscription —
-//! identity, signed rights, Authority metadata, seat counts, slot readiness and the runtime
-//! inventory — degrading to an `unavailable` shape that still shows the device identity.
-
 use super::rights::{Confirmed, LocalRights, available_seats, projection};
 use super::{HostSubscription, ReadyOpts, SnapshotArgs, vm_id};
 use crate::error::CragResult;
@@ -13,7 +9,6 @@ fn put(m: &mut Map<String, Value>, k: &str, v: Value) {
     m.insert(k.into(), v);
 }
 
-/// Collation of `a.localeCompare(b)` approximated for slot ids (case-insensitive first).
 fn locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     a.to_lowercase()
         .cmp(&b.to_lowercase())
@@ -21,7 +16,6 @@ fn locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 impl HostSubscription {
-    /// `ready(opts, targets)`.
     pub(crate) async fn ready(&self, opts: ReadyOpts, targets: &[Value]) -> CragResult<bool> {
         for vm in targets {
             match self.host.assert_ready(vm, opts).await {
@@ -46,7 +40,6 @@ impl HostSubscription {
             .map(Some)
     }
 
-    /// `runtimeStatus(rights)`: `Ok(None)` = the rights moved while probing (retry).
     async fn runtime_status(
         &self,
         rights: Option<&LocalRights>,
@@ -78,7 +71,6 @@ impl HostSubscription {
         Ok(Some(result))
     }
 
-    /// `status()`.
     pub async fn status(&self) -> Value {
         self.status_with(None, true).await
     }
