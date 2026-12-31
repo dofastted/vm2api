@@ -8,6 +8,18 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test, vi } from 'vitest'
 import { api } from '@/lib/api'
+import {
+  PROXY_RANDOM,
+  geminiProxyChoices,
+  vmProxyOptions,
+  randomProxyIds,
+  resolveAccountProxy,
+} from '@/features/proxies/account-proxy'
+import { AccountProxySelect } from '@/features/proxies/account-proxy-select'
+import {
+  summarizeProxyBatchImpact,
+  quickSelectProxyIds,
+} from '@/features/proxies/proxy-batch-model'
 import { GeminiEnvironments } from './gemini-environments'
 import {
   geminiBatchProxyIds,
@@ -87,20 +99,6 @@ vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children: ReactNode }) => <a>{children}</a>,
 }))
 
-// Radix Select renders its items only while open; a plain stand-in shows them in static markup.
-vi.mock('@/components/ui/select', () => {
-  type P = { children?: ReactNode; value?: string; placeholder?: string }
-  return {
-    Select: ({ children }: P) => <div>{children}</div>,
-    SelectTrigger: ({ children }: P) => <div>{children}</div>,
-    SelectValue: ({ placeholder }: P) => <span>{placeholder}</span>,
-    SelectContent: ({ children }: P) => <div>{children}</div>,
-    SelectItem: ({ children, value }: P) => (
-      <div data-item={value}>{children}</div>
-    ),
-  }
-})
-
 function row(id: string): GeminiProxy {
   return {
     id,
@@ -113,6 +111,98 @@ function row(id: string): GeminiProxy {
 }
 
 const env = (id: string, proxy_id: string) => ({ id, name: id, proxy_id })
+
+test('one selector uses the account platform allowance, retains the current binding and never allocates direct', () => {
+  const a = {
+    ...row('a'),
+    host: 'a.example.org',
+    port: 1080,
+    bound_vm_ids: ['claude-a', 'codex-a'],
+    kind: 'socks5',
+  } as const
+  const b = {
+    ...row('b'),
+    host: 'b.example.org',
+    port: 1080,
+    bound_vm_ids: ['codex-b'],
+  }
+  const accounts = [
+    env('one', 'b'),
+    env('two', 'b'),
+    { ...env('old', 'a'), auth_state: 'disabled' },
+  ]
+  const c = client([a, b], accounts, 2)
+  const html = renderCreateForm(c)
+  expect(html).toContain('value="__random__"')
+  expect(html).toContain('Gemini 0/2 · 余 2 · a.example.org:1080 · a')
+  expect(html).not.toContain('value="b"')
+  const rows = [
+    { id: 'a', enabled: true, bound_vm_ids: ['claude-a', 'codex-a'] },
+    { id: 'b', enabled: true, bound_vm_ids: ['codex-b'] },
+    { id: 'px-local', kind: 'local', enabled: true },
+  ]
+  const options = vmProxyOptions(rows, 2)
+  const vmHtml = renderToStaticMarkup(
+    <AccountProxySelect
+      value={PROXY_RANDOM}
+      options={options}
+      onChange={() => {}}
+    />
+  )
+  expect(vmHtml).toContain('Claude / Codex 1/2 · 余 1')
+  expect(vmHtml).not.toContain('value="a"')
+  expect(
+    vmProxyOptions(rows, 2, { vmId: 'claude-a' }).map((p) => p.id)
+  ).toContain('a')
+  expect(randomProxyIds(options, 2)).toEqual(['b', null])
+  expect(() =>
+    resolveAccountProxy(
+      PROXY_RANDOM,
+      vmProxyOptions(rows, 2, { dedicated: new Set(['b']) })
+    )
+  ).toThrow('不会自动直连')
+  expect(resolveAccountProxy('px-local', options)).toBe('px-local')
+})
+
+test('random dispersal respects independent seats, reserved exits, IPv6 policy and inactive references', () => {
+  const seats = geminiSeats(2, [
+    env('g', 'one'),
+    { ...env('kept', 'two'), auth_state: 'disabled' },
+  ])!
+  const options = geminiProxyChoices(
+    [row('one'), row('two'), row('reserved')],
+    seats,
+    ['reserved']
+  )
+  expect(randomProxyIds(options, 4, () => 0)).toEqual([
+    'two',
+    'one',
+    'two',
+    null,
+  ])
+  expect(
+    quickSelectProxyIds(
+      [{ id: 'one' }, { id: 'two' }, { id: 'three' }],
+      'idle',
+      seats
+    )
+  ).toEqual(['three'])
+  expect(summarizeProxyBatchImpact([{ id: 'two' }], seats).accounts).toEqual([
+    'Gemini · kept（已停用，保留绑定）',
+  ])
+  const v6 = {
+    id: 'v6',
+    kind: 'socks5',
+    address_family: 6 as const,
+    enabled: true,
+    status: 'ok',
+  }
+  expect(vmProxyOptions([v6], 2)).toHaveLength(1)
+  expect(
+    vmProxyOptions([{ ...v6, blocked_reason: 'ipv6_disabled' }], 2)
+  ).toEqual([])
+  expect(renderCreateForm(client([v6], [], 2))).not.toContain('value="v6"')
+})
 
 test('seats count the environments on each row; the one already there keeps its row', () => {
   const seats = geminiSeats(1, [env('gemini-a', 'px-full')])
@@ -183,7 +273,12 @@ test('batch import gives each account its own seat, chosen row first, and marks 
 
 function client(
   proxies: GeminiProxy[],
-  environments: { id: string; name: string; proxy_id: string }[],
+  environments: {
+    id: string
+    name: string
+    proxy_id: string
+    auth_state?: string
+  }[],
   /** null = an older server that does not report the cap */
   bindLimit: number | null = 1
 ) {
@@ -195,7 +290,7 @@ function client(
     environments: environments.map((e) => ({
       ...e,
       auth_method: 'oauth',
-      auth_state: 'authorized',
+      auth_state: e.auth_state ?? 'authorized',
       models: [],
     })),
   })
@@ -220,7 +315,9 @@ test('the create form only offers rows with a free Gemini seat', () => {
   const html = renderCreateForm(
     client([row('px-full'), row('px-free')], [env('gemini-a', 'px-full')])
   )
-  expect(html).toContain('<option value="px-free">px-free</option>')
+  expect(html).toContain(
+    '<option value="px-free">Gemini 0/1 · 余 1 · px-free</option>'
+  )
   expect(html).not.toContain('value="px-full"')
   expect(html).not.toContain('Gemini 环境名额都已占用')
 
@@ -282,10 +379,12 @@ test('the change-proxy picker only offers other rows with a free Gemini seat', (
       />
     </QueryClientProvider>
   )
-  expect(html).toContain('<div data-item="px-free">px-free</div>')
-  expect(html).not.toContain('data-item="px-full"')
+  expect(html).toContain(
+    '<option value="px-free">Gemini 0/1 · 余 1 · px-free</option>'
+  )
+  expect(html).not.toContain('value="px-full"')
   // The row it already uses is the bound one, not a candidate.
-  expect(html).not.toContain('data-item="px-mine"')
+  expect(html).not.toContain('value="px-mine"')
 })
 
 test('the change-proxy picker says so when every other row is taken', () => {
@@ -304,7 +403,7 @@ test('the change-proxy picker says so when every other row is taken', () => {
       />
     </QueryClientProvider>
   )
-  expect(html).not.toContain('data-item="px-full"')
+  expect(html).not.toContain('value="px-full"')
   expect(html).toContain('每条代理的 Gemini 环境名额都已占用（每条 1 个）。')
   // Without seats (older server) the other row is offered as before.
   const unknown = renderToStaticMarkup(
@@ -314,7 +413,7 @@ test('the change-proxy picker says so when every other row is taken', () => {
       <GeminiProxyPanel environment={me} active seats={null} />
     </QueryClientProvider>
   )
-  expect(unknown).toContain('data-item="px-full"')
+  expect(unknown).toContain('value="px-full"')
 })
 
 test('ImportProxyStep saves only on explicit primary button click, not on textarea blur', async () => {

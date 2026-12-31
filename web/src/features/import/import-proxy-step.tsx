@@ -5,27 +5,22 @@ import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { importErrorMessage } from '@/lib/import-errors'
 import { Button } from '@/components/ui/button'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
 import { StatusMark } from '@/components/status-mark'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import {
-  localProxyFitsNode,
-  proxyBindLimit,
+  vmProxyOptions,
+  PROXY_RANDOM,
+  resolveAccountProxy,
+} from '@/features/proxies/account-proxy'
+import { AccountProxySelect } from '@/features/proxies/account-proxy-select'
+import {
   proxyBoundIds,
   proxyIsInvalid,
   proxyIsLocal,
-  proxyOptionLabel,
   proxyStatusLabel,
   proxyLabel,
   readPositive,
-  sortedProxiesByAvailability,
 } from '@/features/proxies/proxy-sort'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { useLocalProxyLabelOpts } from '@/features/proxies/use-vps-ip'
@@ -101,16 +96,17 @@ export function ImportProxyStep({
     'bind_limit',
     readPositive(cfg, 'bind_limit', 5)
   )
-  // 「马上能用的排前面」——健康 → 有余位 → 余位多 → 延迟低。原始顺序是后端
-  // 的入库序，直接铺出来会把失效和绑满的混在中间，选起来要靠眼睛筛。
-  // 本地代理每台 VPS 一条，只列本槽所在机器的那条（绑错机器网关会拒）。
-  const options = sortedProxiesByAvailability(proxies, vmId, poolLimit).filter(
-    (p) =>
-      localProxyFitsNode(p, nodeId === undefined ? undefined : nodeId || null)
-  )
+  const [choice, setChoice] = useState(PROXY_RANDOM)
   const bound = proxies.find((p) => proxyBoundIds(p).includes(vmId)) || null
   const labelOpts = useLocalProxyLabelOpts(nodeId)
 
+  const options = vmProxyOptions(proxies, poolLimit, {
+    vmId,
+    nodeId,
+    labelOpts,
+    dedicated: new Set(px.data?.config?.degraded_pool_ids),
+    excludeId: bound?.id,
+  })
   const refresh = () =>
     Promise.all([
       qc.invalidateQueries({ queryKey: proxiesQueryOptions().queryKey }),
@@ -124,6 +120,7 @@ export function ImportProxyStep({
         body: JSON.stringify({ vm_id: vmId }),
       }),
     onSuccess: async () => {
+      setChoice(PROXY_RANDOM)
       toast.success('已绑到本槽')
       await refresh()
     },
@@ -193,41 +190,28 @@ export function ImportProxyStep({
   return (
     <div className='space-y-3'>
       <div className='flex flex-wrap items-center gap-2'>
-        <Select
-          value={bound?.id || ''}
-          onValueChange={(id) => bindOne.mutate(id)}
-          disabled={pending || !proxies.length}
+        <AccountProxySelect
+          className='min-w-0 flex-1'
+          options={options}
+          value={choice}
+          onChange={setChoice}
+          ariaLabel='选择出口'
+          disabled={pending}
+        />
+        <Button
+          type='button'
+          variant='outline'
+          size='sm'
+          disabled={
+            pending ||
+            (choice === PROXY_RANDOM
+              ? !options.some((p) => p.random)
+              : !options.some((p) => p.id === choice))
+          }
+          onClick={() => bindOne.mutate(resolveAccountProxy(choice, options))}
         >
-          <SelectTrigger className='min-w-[220px] flex-1' aria-label='选择出口'>
-            <SelectValue
-              placeholder={
-                proxies.length
-                  ? bound
-                    ? '已绑定，可改选'
-                    : '选择出口（本地代理 / SOCKS5）'
-                  : '代理池为空'
-              }
-            />
-          </SelectTrigger>
-          <SelectContent>
-            {options.map((p) => {
-              const here = proxyBoundIds(p).includes(vmId)
-              const full =
-                !here && proxyBoundIds(p).length >= proxyBindLimit(p, poolLimit)
-              const bad = proxyIsInvalid(p)
-              return (
-                <SelectItem
-                  key={p.id}
-                  value={p.id || ''}
-                  disabled={!here && (full || bad)}
-                >
-                  {proxyOptionLabel(p, poolLimit, labelOpts)}
-                  {full ? ' · 已绑满' : ''}
-                </SelectItem>
-              )
-            })}
-          </SelectContent>
-        </Select>
+          {bound ? `为 ${vmId} 换绑` : '绑定代理'}
+        </Button>
         {bound ? (
           <StatusMark
             tone={{
@@ -270,7 +254,10 @@ export function ImportProxyStep({
       </div>
 
       <p className='text-xs text-muted-foreground'>
-        账密只入库不回显。粘贴代理配置后请点击「保存代理配置」导入并绑定到本槽。
+        {bound
+          ? `换绑或保存配置将更换 ${vmId} 的当前出口，连接可能中断。`
+          : '保存代理配置后将绑定到本槽。'}
+        账密只入库不回显。
       </p>
     </div>
   )

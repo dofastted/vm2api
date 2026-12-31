@@ -263,7 +263,8 @@ const labelOrder = new Intl.Collator('zh-CN', {
 export function sortedProxies(
   list: VmProxySnap[],
   key: ProxySortKey,
-  dir: 'asc' | 'desc'
+  dir: 'asc' | 'desc',
+  seatCount = (row: VmProxySnap) => proxyBoundIds(row).length
 ): VmProxySnap[] {
   const rows = list.slice()
   rows.sort((a, b) => {
@@ -299,8 +300,8 @@ export function sortedProxies(
     }
     if (key === 'latency') return byLatency(dir) || byHost
     if (key === 'seats') {
-      const sa = proxyBoundIds(a).length
-      const sb = proxyBoundIds(b).length
+      const sa = seatCount(a)
+      const sb = seatCount(b)
       return cmp(sa, sb, dir) || byHost
     }
     // 未检测的排在最后：它们是「待办」，不是某个国家。
