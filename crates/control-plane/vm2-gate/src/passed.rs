@@ -1,5 +1,4 @@
-//! intercept-gate.mjs:61-80 `passedAsks`: human asks the judge passed, per device, for one strike
-//! window (a later block of the same ask is the judge changing its mind, not a new offence).
+//! Passed asks per device for one strike window so a later judge reversal is not a new offence.
 
 use std::collections::VecDeque;
 
@@ -9,17 +8,14 @@ use vm2_review::jev::strike::local_cooldown::WINDOW_MS;
 const MAX_DEVICES: usize = 2000;
 const MAX_PER_DEVICE: usize = 32;
 
-/// One device's remembered asks: `(fingerprint, passed at ms)`, oldest first.
 type Asks = VecDeque<(String, i64)>;
 
-/// Insertion-ordered maps (Node `Map` semantics: re-set moves to the end).
 #[derive(Default)]
 pub struct PassedAsks {
     inner: Mutex<VecDeque<(String, Asks)>>,
 }
 
 impl PassedAsks {
-    /// `rememberPassedAsk(deviceId, fingerprint, now)`.
     pub fn remember(&self, device_id: &str, fingerprint: &str, now_ms: i64) {
         if device_id.is_empty() || fingerprint.is_empty() {
             return;
@@ -42,7 +38,6 @@ impl PassedAsks {
         }
     }
 
-    /// `askPassedBefore(deviceId, fingerprint, now)`.
     pub fn passed_before(&self, device_id: &str, fingerprint: &str, now_ms: i64) -> bool {
         if fingerprint.is_empty() {
             return false;
@@ -55,7 +50,6 @@ impl PassedAsks {
             .is_some_and(|(_, at)| now_ms - at <= WINDOW_MS)
     }
 
-    /// `resetPassedAsks()` (tests).
     pub fn clear(&self) {
         self.inner.lock().clear();
     }

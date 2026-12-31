@@ -1,8 +1,3 @@
-//! Setup Token: the official one-year `claude setup-token` (inference only, no refresh) and the pasted token.
-//!
-//! The slot package owns the PTY session. The panel's 「转为 Setup Token」 uses
-//! [`crate::mode::live_oauth_to_setup_token`].
-
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -33,13 +28,11 @@ fn compact(s: &str) -> String {
         .to_string()
 }
 
-/// `looksLikeOfficialSetupToken`: `sk-ant-oat01-` and at least 100 chars.
 pub fn looks_like_official_setup_token(value: &str) -> bool {
     let s = compact(value);
     OAT_PREFIX.is_match(&s) && s.encode_utf16().count() >= 100
 }
 
-/// `officialSetupTokenToOauth(token, extra)`.
 pub fn official_setup_token_to_oauth(
     token: &str,
     extra: Option<&Value>,

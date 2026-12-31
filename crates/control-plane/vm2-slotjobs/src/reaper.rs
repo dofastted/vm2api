@@ -1,16 +1,3 @@
-//! Dead-slot reaper, VM half (vm/dead-slot-reaper.mjs `createDeadSlotReaper` :493, `reapVm` :838-1037,
-//! `runOnce` :1210-1263; leader-only, `scan_interval_sec` 30 s, concurrency 2). A slot whose account died
-//! for a terminal reason (`oauth_revoked`, `oauth_invalid_grant`, `organization_disabled`,
-//! `oauth_no_refresh`) carries a pending `auto_stop`; once it is due the slot is drained and stopped
-//! (never deleted). A failed stop is retried with 60/300/900/1800 s back-off. The Gemini environment half
-//! belongs to G4.
-//!
-//! Each slot is processed on its serial queue (`withVmLock`). The stop port must therefore stop the
-//! runtime directly (vm2-slot `SlotRuntime::stop`), not submit a `SlotCmd::Stop` to the same queue.
-//!
-//! Skips: not due / in back-off; migrating, `needs_attention` or a maintenance hold (Node); held by the
-//! watchdog or queued for PG deletion (Rust additions, DIFFERENCES S9-1).
-
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -29,17 +16,16 @@ use vm2_slot::vm_file::Patch;
 use crate::common::{ActionLog, Holds, hard_down, migrating, owner_tag, vm_id};
 use crate::world::{BoxFut, SchedulerHooks, SlotRecords};
 
-/// `DEAD_SLOT_RETRY_BACKOFF_SEC`.
 pub const RETRY_BACKOFF_SEC: [i64; 4] = [60, 300, 900, 1800];
 pub const CONCURRENCY: usize = 2;
 pub const DRAIN_TIMEOUT_MS: u64 = 15_000;
 
-/// Stops a slot's runtime (already on the slot's queue).
+/// Stops a slot's runtime directly; caller already holds the slot's serial queue
+/// (do not re-enqueue `SlotCmd::Stop`).
 pub trait StopPort: Send + Sync {
     fn stop<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Halt>;
 }
 
-/// `watchdog.reset(id)` after a completed stop.
 pub trait WatchdogReset: Send + Sync {
     fn reset(&self, vm_id: &str);
 }
@@ -60,7 +46,6 @@ pub struct ReaperDeps {
     pub holds: Arc<Holds>,
     pub log: Arc<dyn ActionLog>,
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
-    /// Slots reaped at once (Node `concurrency`, default [`CONCURRENCY`]).
     pub concurrency: usize,
 }
 
@@ -87,7 +72,6 @@ fn retry_backoff_ms(attempts: f64) -> i64 {
     RETRY_BACKOFF_SEC[idx] * 1000
 }
 
-/// `inRetryBackoff(autoStop, nowMs)`.
 fn in_retry_backoff(a: &JsObject, now: i64) -> bool {
     let attempts = a.get("attempts").and_then(JsValue::as_f64).unwrap_or(0.0);
     if attempts <= 0.0 {
@@ -183,7 +167,6 @@ impl DeadSlotReaper {
         self.d.events.record_event(ev);
     }
 
-    /// `reapVm(stub)` (the part on the slot's queue).
     async fn reap_locked(self: Arc<Self>, id: String) -> ReapResult {
         let r = |status, reason: &str| ReapResult {
             id: id.clone(),
@@ -455,7 +438,6 @@ impl DeadSlotReaper {
         }
     }
 
-    /// `reapVm(stub)`: cheap pre-checks on the listed record, then the queued part.
     async fn reap(self: Arc<Self>, stub: Arc<JsObject>) -> ReapResult {
         let id = vm_id(&stub);
         let pending = self.d.records.pending_deletes();
@@ -500,7 +482,6 @@ impl DeadSlotReaper {
         })
     }
 
-    /// `runOnce()`.
     pub async fn run_once(self: &Arc<Self>) -> Vec<ReapResult> {
         let routing = self.d.records.routing();
         let cfg_raw = routing
@@ -546,7 +527,6 @@ impl DeadSlotReaper {
         out.into_iter().map(|(_, r)| r).collect()
     }
 
-    /// `normalizeDeadSlotReapConfig(routing.dead_slot_reap).scan_interval_sec`.
     pub fn scan_interval_sec(routing: &JsValue) -> f64 {
         let raw = routing
             .get("dead_slot_reap")
@@ -556,7 +536,6 @@ impl DeadSlotReaper {
     }
 }
 
-/// `normalizeOwnerId` re-exported for the event shape tests.
 pub fn owner_id(v: Option<&JsValue>) -> JsValue {
     normalize_owner_id(v)
 }

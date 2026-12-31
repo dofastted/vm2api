@@ -7,12 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# No new third-party crates: everything below is already in the workspace / Cargo.lock.
-# - hyper / hyper-util / http / http-body-util / bytes: HTTP/1.1 over the slot kernel's Unix socket
-#   (`workerRequest` of go-worker-client.mjs), as vm2-dataplane's kernel client.
-# - flate2: gunzip of the CRAG release archive (`pullKernelRelease`).
-# - vm2-panel: the P8 traits implemented here (`KernelInstaller`, `KernelHealth`, `RemoteGrant`).
-# - vm2-crag / vm2-slot / vm2-oauth: the CRAG, slot and credential layers driven.
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true

@@ -1,12 +1,3 @@
-//! `JSON.parse` / `JSON.stringify` with V8 semantics over `serde_json::Value`.
-//!
-//! - Numbers are JS doubles: parsed with correct rounding, stored canonically (integral values with
-//!   |x| <= 2^53 as integers, others as f64), printed with `Number.prototype.toString`.
-//! - Object keys print in JS own-property order: array-index keys ("0".."4294967294") ascending first,
-//!   then the rest in insertion order. Duplicate keys keep the first position and the last value.
-//! - Lone surrogate escapes (`"\ud800"`) become U+FFFD (a Rust `String` cannot hold them).
-//! - `1e400` (Infinity in JS) parses to `null` (serde_json cannot hold non-finite numbers).
-
 use super::number::number_to_string;
 use serde_json::{Map, Number, Value};
 use std::fmt::Write as _;
@@ -18,7 +9,6 @@ pub struct JsonError {
     pub position: usize,
 }
 
-/// A JS double as a canonical `serde_json::Value`.
 pub fn num(x: f64) -> Value {
     if !x.is_finite() {
         return Value::Null;
@@ -34,7 +24,6 @@ pub fn num(x: f64) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// Array-index key per ECMAScript (canonical numeric string below 2^32 - 1).
 pub fn array_index(key: &str) -> Option<u32> {
     let b = key.as_bytes();
     if b.is_empty() || b.len() > 10 || !b.iter().all(u8::is_ascii_digit) {
@@ -51,7 +40,6 @@ pub fn array_index(key: &str) -> Option<u32> {
     }
 }
 
-/// Keys in JS own-property order.
 pub fn js_keys(map: &Map<String, Value>) -> Vec<&String> {
     let mut idx: Vec<(u32, &String)> = Vec::new();
     let mut rest: Vec<&String> = Vec::new();
@@ -74,7 +62,6 @@ pub fn parse(text: &str) -> Result<Value, JsonError> {
     parse_inner(text, false)
 }
 
-/// For patches where an explicit `null` resets a setting, overflow must stay distinguishable.
 pub fn parse_finite(text: &str) -> Result<Value, JsonError> {
     parse_inner(text, true)
 }
@@ -171,7 +158,6 @@ impl Parser<'_> {
             self.i += 1;
             self.ws();
             let v = self.value(depth + 1)?;
-            // IndexMap insert keeps the first position and stores the last value, like JS.
             map.insert(key, v);
             self.ws();
             match self.s.get(self.i) {
@@ -325,21 +311,18 @@ impl Parser<'_> {
     }
 }
 
-/// `JSON.stringify(v)`.
 pub fn stringify(v: &Value) -> String {
     let mut out = String::new();
     write_value(&mut out, v, None, 0);
     out
 }
 
-/// `JSON.stringify(v, null, 2)`.
 pub fn stringify_pretty(v: &Value) -> String {
     let mut out = String::new();
     write_value(&mut out, v, Some("  "), 0);
     out
 }
 
-/// QuoteJSONString.
 pub fn quote(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {

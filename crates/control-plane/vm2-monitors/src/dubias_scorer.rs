@@ -1,5 +1,4 @@
-//! Scheduled Dubias checks reuse the same in-process Responses transport as the panel.
-//! Nothing from a model turn goes into the record or the tracing layer.
+//! Nothing from a model turn may enter the record or the tracing layer.
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -50,7 +49,6 @@ fn parse_value(digits: &[u8]) -> i32 {
     val
 }
 
-/// Deterministic Rust port of `lmfpd/_features.py::parse_numbers`.
 pub(crate) fn parse_numbers(text: &str) -> Vec<u16> {
     let bytes = text.as_bytes();
     let mut best: Vec<u16> = Vec::new();
@@ -156,14 +154,10 @@ pub(crate) struct Round {
     samples: Vec<Value>,
 }
 
-/// Whether this host can run the server-side scorer at all.
 pub(crate) fn installed() -> bool {
     std::path::Path::new(PYTHON).is_file() && worker_path().is_some()
 }
 
-/// Shape one panel test-chat result as the fingerprint sample that [`Round`] and the browser
-/// scorer accept: echo the round, prove the slot's credential binding, and report failures by
-/// stable `fingerprint_*` codes.
 pub fn sample_reply(slot: &str, mut out: Value, round: &str, binding: &str) -> Value {
     if out["ok"] != true {
         let code = match out["error"]["code"]
@@ -406,8 +400,7 @@ pub(crate) fn empty(code: &'static str) -> Value {
     json!({"bank":BANK,"candidates":SIZE,"valid":0,"code":code})
 }
 
-// Persist only allowlisted fields from the fixed local reference bank. The
-// confidence describes a closed set, not a server-supplied routing identifier.
+// Persist only allowlisted fields from the fixed local bank, never server-supplied routing ids.
 pub(crate) fn model_meta(id: &str) -> Option<(String, String)> {
     static MODELS: OnceLock<HashMap<String, (String, String)>> = OnceLock::new();
     let map = MODELS.get_or_init(|| {
@@ -462,7 +455,6 @@ mod tests {
         let binding = "a".repeat(64);
         let reply = sample_reply("vm-1", chat.clone(), echoed, &binding);
         assert_eq!(round.accept_checked("vm-1", "gpt-6.3-astra", reply), Ok(()));
-        // The next request pins the binding; another credential invalidates the round.
         let next = round.request("gpt-6.3-astra");
         assert_eq!(next["fingerprint"]["binding"], json!(binding));
         let other = sample_reply("vm-1", chat, echoed, &"b".repeat(64));

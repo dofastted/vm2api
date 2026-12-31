@@ -1,8 +1,3 @@
-//! The panel refusal policy (core/refusal-guard.mjs): `refusalGuardPolicy` :1064,
-//! `isRefusalGuardEnabled` :287, `timedBanSteps` :1092, `banMinutesFor` :1107,
-//! `validateRiskPolicy` :1113, `normalizeRefusalSimilarity` :1186, `applyRefusalGuardPatch` :1192,
-//! and intercept-gate.mjs:196 `similarityRatio`.
-
 use crate::js::{Obj, vs};
 use vm2_jscompat::json::{Object, Value, to_number};
 use vm2_jscompat::regexp::Re;
@@ -26,7 +21,6 @@ const COPY_PRESETS: &[&str] = &[
     "bilingual",
 ];
 
-/// `DEFAULT_RISK_POLICY` (:273), in key order.
 pub fn default_risk_policy() -> Object {
     let Value::Object(o) = Obj::new()
         .set(
@@ -59,9 +53,6 @@ pub fn default_risk_policy() -> Object {
     o
 }
 
-/// `timedBanSteps(steps)` over JS values: a non-array / empty list is the default ladder
-/// `[10, 30, 1440, 0]`; a trailing `0` denotes permanent ban and is preserved, while other
-/// non-positive or non-integer steps become the longest earlier step (or 60).
 pub fn timed_ban_steps(steps: Option<&Value>) -> Vec<i64> {
     let list: Vec<f64> = match steps {
         Some(Value::Array(a)) if !a.is_empty() => a.iter().map(to_number).collect(),
@@ -87,7 +78,6 @@ pub fn timed_ban_steps(steps: Option<&Value>) -> Vec<i64> {
         .collect()
 }
 
-/// `banMinutesFor(steps, violations)` (1-based; `0` means permanent ban).
 pub fn ban_minutes_for(steps: Option<&Value>, violations: f64) -> i64 {
     let timed = timed_ban_steps(steps);
     let v = if violations.is_nan() || violations == 0.0 {
@@ -99,21 +89,17 @@ pub fn ban_minutes_for(steps: Option<&Value>, violations: f64) -> i64 {
     timed[idx]
 }
 
-/// What the gate reads from `refusalGuardPolicy(readSetting)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RefusalPolicy {
     pub enabled: bool,
     pub similarity_enabled: bool,
-    /// 80 / 85 / 90 / 95.
     pub similarity: f64,
     pub device_block_enabled: bool,
-    /// The normalized `risk_audit` object (ban steps already timed).
     pub risk_audit: Object,
     pub session_block_enabled: bool,
 }
 
 impl RefusalPolicy {
-    /// `policy.risk_audit.ban_steps` as numbers.
     pub fn ban_steps(&self) -> Vec<f64> {
         match self.risk_audit.get("ban_steps") {
             Some(Value::Array(a)) => a.iter().map(to_number).collect(),
@@ -121,7 +107,6 @@ impl RefusalPolicy {
         }
     }
 
-    /// The Node object, in key order.
     pub fn to_value(&self) -> Value {
         Obj::new()
             .bool("enabled", self.enabled)
@@ -134,7 +119,6 @@ impl RefusalPolicy {
     }
 }
 
-/// `flagOn(value)`: everything except `false`, `0`, `'0'`, `'false'`.
 fn flag_on(v: Option<&Value>) -> bool {
     !matches!(v, Some(Value::Bool(false)))
         && !matches!(v, Some(Value::Number(n)) if *n == 0.0)
@@ -142,8 +126,6 @@ fn flag_on(v: Option<&Value>) -> bool {
         && !crate::js::is_str(v, "false")
 }
 
-/// `isRefusalGuardEnabled(readSetting)`: `VM2API_REFUSAL_GUARD || REFUSAL_GUARD || KIN_REFUSAL_GUARD`
-/// of `0` / `false` turns it off, then the `refusal_guard_enabled` setting.
 pub fn is_refusal_guard_enabled(
     env_flag: Option<&str>,
     read: &dyn Fn(&str) -> Option<Value>,
@@ -158,7 +140,6 @@ pub fn is_refusal_guard_enabled(
         || crate::js::is_str(Some(&v), "false"))
 }
 
-/// `process.env.VM2API_REFUSAL_GUARD || process.env.REFUSAL_GUARD || process.env.KIN_REFUSAL_GUARD`.
 pub fn refusal_guard_env_flag() -> Option<String> {
     ["VM2API_REFUSAL_GUARD", "REFUSAL_GUARD", "KIN_REFUSAL_GUARD"]
         .iter()
@@ -166,8 +147,6 @@ pub fn refusal_guard_env_flag() -> Option<String> {
         .find(|v| !v.is_empty())
 }
 
-/// `refusalGuardPolicy(readSetting)`. `read(key)` returns the stored setting (`None` when the key
-/// is missing, so the Node fallback applies).
 pub fn refusal_guard_policy(
     env_flag: Option<&str>,
     read: &dyn Fn(&str) -> Option<Value>,
@@ -220,7 +199,6 @@ pub fn refusal_guard_policy(
     }
 }
 
-/// intercept-gate.mjs:196 `similarityRatio(value)`.
 pub fn similarity_ratio(value: f64) -> f64 {
     if !value.is_finite() || value <= 0.0 {
         0.9
@@ -231,13 +209,11 @@ pub fn similarity_ratio(value: f64) -> f64 {
     }
 }
 
-/// `normalizeRefusalSimilarity(value)`.
 pub fn normalize_refusal_similarity(value: Option<&Value>) -> Option<f64> {
     let n = value.map_or(f64::NAN, to_number);
     REFUSAL_SIMILARITY_CHOICES.contains(&n).then_some(n)
 }
 
-/// `normalizeSessionBlockCopyPreset(value)`.
 pub fn normalize_session_block_copy_preset(value: Option<&Value>) -> Option<&'static str> {
     let s = value.and_then(Value::as_str)?;
     let t = crate::js::rs(trim(s));
@@ -256,7 +232,6 @@ fn is_int(v: &Value) -> Option<f64> {
     }
 }
 
-/// `validateRiskPolicy(policy)`: the list of problems (empty when valid).
 pub fn validate_risk_policy(policy: &Value) -> Vec<String> {
     let Value::Object(p) = policy else {
         return vec!["risk_audit 必须是对象".into()];
@@ -417,7 +392,6 @@ pub fn validate_risk_policy(policy: &Value) -> Vec<String> {
     problems
 }
 
-/// `applyRefusalGuardPatch(settings, body)`: the settings writes in Node order, or the problems.
 pub fn apply_refusal_guard_patch(body: &Value) -> Result<Vec<(&'static str, Value)>, Vec<String>> {
     let b = body.as_object().cloned().unwrap_or_default();
     let mut problems = Vec::new();
@@ -601,7 +575,6 @@ mod tests {
             Some(&Value::Number(60.0))
         );
 
-        // Single-violation negative checks for every new rule.
         for (field, bad_val) in [
             ("upstream_400_similarity_enabled", vs("true")),
             ("upstream_400_similarity_threshold", Value::Number(59.0)),
@@ -691,7 +664,6 @@ mod tests {
         );
         assert!(loaded.risk_audit.get("hard_rules").is_some());
 
-        // Reject invalid hard_rules_enabled, auto_backfill_enabled, and invalid pool id
         let mut bad = default_risk_policy();
         bad.set("hard_rules_enabled", vs("yes"));
         bad.set("auto_backfill_enabled", vs("no"));

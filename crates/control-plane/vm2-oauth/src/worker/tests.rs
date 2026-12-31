@@ -836,7 +836,6 @@ async fn duplicate_refresh_token_across_slots_refuses_before_network_and_marks_d
     executor.test_addr = fx.executor.test_addr;
     let coord = RefreshCoordinator::new(&fx.root, Arc::new(executor));
 
-    // Seed vm-1 ownership via import, then attempt vm-2 refresh with the exact same RT.
     coord
         .import_credential(
             &fx.target,
@@ -863,7 +862,6 @@ async fn duplicate_refresh_token_across_slots_refuses_before_network_and_marks_d
     );
     fx.assert_idle().await;
 
-    // Now test grant_rejected from external export source surfaces upstream_error + dual-write alert.
     let force_opts = EnsureOptions {
         force: true,
         ..Default::default()
@@ -900,8 +898,6 @@ async fn duplicate_refresh_token_across_slots_refuses_before_network_and_marks_d
         true
     );
 
-    // Once vm-1's credential file is removed (slot deleted/migrated), vm-2 must reclaim ownership
-    // cleanly on disk revalidation without getting stuck on a stale in-memory owner entry.
     fs::remove_file(&fx.file).unwrap();
     let (reclaimed, _) = tokio::join!(
         coord.ensure(&slot2, &force_opts),
@@ -969,12 +965,10 @@ async fn usage_probe_routes_profile_via_crag_kernel_with_fallback() {
     assert_eq!(via_fallback["body"]["account"]["uuid"], "from-fallback");
 }
 
-/// Reset-card redeems of one slot against the fixture's upstream.
 struct ResetRig {
     fx: Fixture,
     vm_id: String,
     org: String,
-    /// The exit the redeem call finds instead of the slot's own.
     redeem_exit: parking_lot::Mutex<Option<EgressView>>,
 }
 
@@ -1011,7 +1005,6 @@ impl ResetHost for ResetRig {
 }
 
 impl ResetRig {
-    /// The redeem leases are process-wide: every rig has its own slot and organization.
     async fn new() -> Self {
         Self {
             fx: Fixture::new().await,
@@ -1046,7 +1039,6 @@ impl ResetRig {
     }
 }
 
-/// The exit goes away between the queries and the redeem: nothing was sent, so nothing is locked.
 #[tokio::test]
 async fn redeem_without_an_exit_can_be_retried_at_once() {
     let rig = ResetRig::new().await;
@@ -1083,7 +1075,6 @@ async fn redeem_without_an_exit_can_be_retried_at_once() {
     assert_eq!(out["outcome"], "reset", "{out}");
     assert_eq!(out["replayed"], false, "{out}");
 
-    // The fence of the earlier redeem comes back, not an empty place.
     let before = rig.fences();
     *rig.redeem_exit.lock() = Some(blocked);
     let (out, ()) = tokio::join!(rig.redeem("key-3"), queries());
@@ -1092,7 +1083,6 @@ async fn redeem_without_an_exit_can_be_retried_at_once() {
     rig.fx.assert_idle().await;
 }
 
-/// A redeem that went out may have used the card: no second one, whatever the answer looked like.
 #[tokio::test]
 async fn redeem_with_a_lost_answer_stays_fenced() {
     for answer in [None, Some(r#"{"error":{"code":"proxy_required"}}"#)] {

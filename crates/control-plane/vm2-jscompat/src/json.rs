@@ -1,11 +1,3 @@
-//! JSON values with JavaScript semantics: `JSON.parse` / `JSON.stringify` byte-for-byte as V8.
-//!
-//! - strings are UTF-16 (`\ud800` escapes survive; `JSON.stringify` writes lone surrogates as
-//!   lowercase `\udXXX`, everything else from U+0020 up raw);
-//! - objects keep JS own-property order: array-index keys ascending first, then the other keys in
-//!   insertion order; a duplicate key in `JSON.parse` keeps its first position and the last value;
-//! - numbers are `f64`, printed with `Number.prototype.toString`.
-
 use crate::number::number_to_string;
 use crate::string::{JsString, w};
 
@@ -24,7 +16,6 @@ pub struct Object {
     entries: Vec<(JsString, Value)>,
 }
 
-/// Canonical array index (`"0"`, `"17"`, ≤ 2^32 − 2): JS orders these keys first, ascending.
 fn array_index(key: &[u16]) -> Option<u32> {
     if key.is_empty() || key.len() > 10 {
         return None;
@@ -89,7 +80,6 @@ impl Object {
         self.get(key).is_some()
     }
 
-    /// `obj[key] = value`: replaces in place, or inserts at the JS property-order position.
     pub fn set_units(&mut self, key: JsString, value: Value) {
         if let Some(i) = self.position(&key) {
             self.entries[i].1 = value;
@@ -111,7 +101,6 @@ impl Object {
         self.set_units(w(key), value);
     }
 
-    /// `delete obj[key]`.
     pub fn remove(&mut self, key: &str) -> Option<Value> {
         let i = self
             .entries
@@ -151,7 +140,6 @@ impl Value {
         matches!(self, Value::Null)
     }
 
-    /// JS truthiness.
     pub fn truthy(&self) -> bool {
         match self {
             Value::Null => false,
@@ -162,13 +150,10 @@ impl Value {
         }
     }
 
-    /// `value && typeof value === 'object'` (arrays included, null excluded).
     pub fn is_object_like(&self) -> bool {
         matches!(self, Value::Array(_) | Value::Object(_))
     }
 
-    /// Property read `value?.[key]` (only plain objects have named properties here; `length`
-    /// and indices on arrays/strings are not used through this helper).
     pub fn get(&self, key: &str) -> Option<&Value> {
         match self {
             Value::Object(o) => o.get(key),
@@ -176,7 +161,6 @@ impl Value {
         }
     }
 
-    /// `typeof value[key] === 'string'`.
     pub fn get_str(&self, key: &str) -> Option<&[u16]> {
         self.get(key).and_then(Value::as_str)
     }
@@ -186,11 +170,6 @@ impl Value {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// ToString / Number::toString
-
-/// JS `ToString(value)` for JSON values (`String(v)`, template literals, `Array.prototype.join`
-/// elements). `null` gives `"null"`; inside `join` callers map null to `""` themselves.
 pub fn to_js_string(v: &Value) -> JsString {
     match v {
         Value::Null => w("null"),
@@ -214,8 +193,6 @@ pub fn to_js_string(v: &Value) -> JsString {
     }
 }
 
-/// JS `ToNumber` of a JSON value (`Number(v)`): null 0, booleans 0/1, strings by
-/// `StringToNumber`, arrays through `join` (`[]` 0, `[5]` 5), objects NaN.
 pub fn to_number(v: &Value) -> f64 {
     match v {
         Value::Null => 0.0,
@@ -227,9 +204,6 @@ pub fn to_number(v: &Value) -> f64 {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// stringify
-
 fn hex4(out: &mut JsString, c: u16) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.extend_from_slice(&[b'\\' as u16, b'u' as u16]);
@@ -238,20 +212,17 @@ fn hex4(out: &mut JsString, c: u16) {
     }
 }
 
-/// Units `JSON.stringify` copies unchanged (no escape, not a surrogate).
 #[inline(always)]
 fn plain_unit(c: u16) -> bool {
     c >= 0x20 && c != 0x22 && c != 0x5C && !(0xD800..=0xDFFF).contains(&c)
 }
 
-/// JSON-quote a string exactly like `JSON.stringify(s)` (well-formed variant, ES2019+).
 pub fn quote_into(out: &mut JsString, s: &[u16]) {
     out.push(b'"' as u16);
     out.reserve(s.len() + 1);
     let n = s.len();
     let mut i = 0;
     while i < n {
-        // Copy the run of plain units in one go.
         let run = s[i..].iter().position(|&c| !plain_unit(c)).unwrap_or(n - i);
         out.extend_from_slice(&s[i..i + run]);
         i += run;
@@ -295,7 +266,6 @@ pub fn quote(s: &[u16]) -> JsString {
     out
 }
 
-/// JSON-escaped width of one UTF-16 unit (policy-document.mjs `unitCost`).
 pub fn unit_cost(s: &[u16], i: usize) -> usize {
     let c = s[i];
     match c {
@@ -319,7 +289,6 @@ pub fn unit_cost(s: &[u16], i: usize) -> usize {
     }
 }
 
-/// `JSON.stringify(s).length` without building the string.
 pub fn json_string_len(s: &[u16]) -> usize {
     let mut len = 2 + s.len();
     for i in 0..s.len() {
@@ -367,15 +336,12 @@ pub fn stringify_into(out: &mut JsString, v: &Value) {
     }
 }
 
-/// `JSON.stringify(value)`.
 pub fn stringify(v: &Value) -> JsString {
     let mut out = Vec::new();
     stringify_into(&mut out, v);
     out
 }
 
-/// `JSON.stringify(value, null, indent)`: `indent` is the gap string (a number `n` in JS means
-/// `min(n, 10)` spaces; a string gap is cut to 10 units — pass it already cut).
 pub fn stringify_pretty(v: &Value, indent: &str) -> JsString {
     let gap: Vec<u16> = indent.encode_utf16().take(10).collect();
     let mut out = Vec::new();
@@ -426,7 +392,6 @@ fn pretty_into(out: &mut JsString, v: &Value, gap: &[u16], level: usize) {
     }
 }
 
-/// `JSON.stringify(value).length`.
 pub fn stringify_len(v: &Value) -> usize {
     match v {
         Value::Null => 4,
@@ -459,9 +424,6 @@ pub fn stringify_len(v: &Value) -> usize {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// parse
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError;
 
@@ -473,7 +435,6 @@ impl std::fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-/// Nesting deeper than this is rejected (V8 overflows its stack somewhere above ~10^4).
 const MAX_DEPTH: usize = 4096;
 
 struct Parser<'a> {
@@ -571,7 +532,6 @@ impl Parser<'_> {
 
     fn string(&mut self) -> Result<JsString, ParseError> {
         self.i += 1; // opening quote
-        // Plain run up to the first quote / backslash / control character, copied in one go.
         let rest = &self.s[self.i..];
         let plain = rest
             .iter()
@@ -665,7 +625,6 @@ impl Parser<'_> {
     }
 }
 
-/// `JSON.parse(text)` over a JS string.
 pub fn parse_units(s: &[u16]) -> Result<Value, ParseError> {
     let mut p = Parser { s, i: 0 };
     let v = p.value(0)?;
@@ -676,7 +635,6 @@ pub fn parse_units(s: &[u16]) -> Result<Value, ParseError> {
     Ok(v)
 }
 
-/// `JSON.parse(text)` over UTF-8 text.
 pub fn parse(s: &str) -> Result<Value, ParseError> {
     parse_units(&w(s))
 }

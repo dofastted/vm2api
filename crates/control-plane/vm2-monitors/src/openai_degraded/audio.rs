@@ -1,5 +1,3 @@
-//! The clip the audio probe sends, how its reply is graded, and the one uploaded clip.
-
 use std::sync::OnceLock;
 
 use base64::Engine as _;
@@ -9,10 +7,8 @@ use serde_json::{Value, json};
 
 use super::{DEFAULT_MODEL, ProbeOutcome, char_prefix, heard_probe_digits};
 
-/// `plugins` row holding the uploaded clip, apart from the config that every tick reads.
 pub const CUSTOM_AUDIO_ID: &str = "openai-degraded/custom-audio";
 
-/// Upload limits. ph24 upstream heard a 21 s, 4.03 MB 48 kHz stereo WAV in full.
 pub const MAX_CUSTOM_AUDIO_BYTES: usize = 4_000_000;
 const MIN_CUSTOM_AUDIO_MS: u64 = 500;
 pub const MAX_CUSTOM_AUDIO_MS: u64 = 20_000;
@@ -25,12 +21,9 @@ pub const DIGITS_PROMPT: &str =
 const DIGITS_WAV: &[u8] = include_bytes!("digits742.wav");
 /// The token counts below hold for this prompt, this clip and [`DEFAULT_MODEL`] only.
 pub const MINIMAL_PROMPT: &str = "Reply OK";
-/// Input tokens of the silent probe on ph24: 23 from healthy accounts (the clip was counted),
-/// 8 from degraded ones (the clip was dropped), matching the gateway's `top_p` verdict on every
-/// record. Any other count is not evidence either way.
+/// Silent probe input tokens: 23 = audio counted (healthy), 8 = dropped (degraded); other counts inconclusive.
 const MINIMAL_HEARD_TOKENS: u64 = 23;
 const MINIMAL_DROPPED_TOKENS: u64 = 8;
-/// Used when the upload carries no prompt of its own.
 pub const DICTATION_PROMPT: &str = "写出音频里说的话，只回复原话，不要解释。听不到就回复 none。";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,14 +45,11 @@ impl AudioKind {
     }
 }
 
-/// What one probe round sends. Taken once when the round starts, so switching or replacing the
-/// clip never mixes two of them inside a round.
 #[derive(Clone, Debug)]
 pub(super) struct ProbeAudio {
     pub kind: AudioKind,
     pub block: Value,
     pub prompt: String,
-    /// Expected transcript of an uploaded clip.
     answer: String,
 }
 
@@ -71,7 +61,6 @@ fn block(url: &str) -> Value {
     json!({ "type": "input_audio", "audio_url": url })
 }
 
-/// 0.1 s of 16 kHz 16-bit mono PCM silence.
 fn silent_wav() -> Vec<u8> {
     const DATA: u32 = 3_200;
     let mut out = Vec::with_capacity(44 + DATA as usize);
@@ -91,7 +80,6 @@ fn silent_wav() -> Vec<u8> {
     out
 }
 
-/// `data:` URL of a built-in clip.
 pub(super) fn builtin_url(kind: AudioKind) -> Option<&'static str> {
     static MINIMAL: OnceLock<String> = OnceLock::new();
     static DIGITS: OnceLock<String> = OnceLock::new();
@@ -126,8 +114,6 @@ impl ProbeAudio {
         }
     }
 
-    /// Grade a completed 2xx reply. The status code alone proves nothing: a degraded account
-    /// answers 200 and drops the audio.
     pub fn grade_reply(&self, res: &Value, ms: i64) -> ProbeOutcome {
         let reply = res.get("text").and_then(Value::as_str).unwrap_or("").trim();
         let tokens = res.pointer("/usage/input_tokens").and_then(Value::as_u64);
@@ -180,7 +166,6 @@ impl ProbeAudio {
     }
 }
 
-/// Transcripts differ from what was typed in punctuation, spacing, case and character width.
 fn normalize(text: &str) -> String {
     text.chars()
         .map(|c| match c {
@@ -200,10 +185,8 @@ fn effective_prompt(own: &str) -> &str {
     }
 }
 
-/// The one uploaded clip, as stored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomAudio {
-    /// Base64 of the WAV file.
     pub data: String,
     pub answer: String,
     #[serde(default)]
@@ -225,7 +208,6 @@ impl CustomAudio {
         format!("data:audio/wav;base64,{}", self.data)
     }
 
-    /// Everything the panel shows; the audio itself is fetched separately.
     pub(super) fn meta(&self) -> Value {
         json!({
             "filename": self.filename,
@@ -237,8 +219,6 @@ impl CustomAudio {
         })
     }
 
-    /// Build the next stored clip from an upload request. Without `data` the current file is kept
-    /// and only its answer and prompt change.
     pub(super) fn from_request(
         body: &Value,
         current: Option<Self>,
@@ -298,8 +278,6 @@ impl CustomAudio {
     }
 }
 
-/// Check the file's own contents (not its name) and return its duration: a 16-bit PCM WAV, mono
-/// or stereo, 8–48 kHz, within the size and length limits.
 pub fn wav_duration_ms(wav: &[u8]) -> Result<u64, String> {
     const UNSUPPORTED: &str = "仅支持 16-bit PCM WAV（单声道或双声道，8–48 kHz）";
     if wav.len() > MAX_CUSTOM_AUDIO_BYTES {
@@ -339,7 +317,7 @@ pub fn wav_duration_ms(wav: &[u8]) -> Result<u64, String> {
             b"data" => data_len = Some(size as u64),
             _ => {}
         }
-        // Chunks are padded to even sizes.
+        // WAV chunks are padded to even sizes.
         at += 8 + size + (size & 1);
     }
     let (Some(byte_rate), Some(data_len)) = (byte_rate, data_len) else {
@@ -360,7 +338,6 @@ pub fn wav_duration_ms(wav: &[u8]) -> Result<u64, String> {
 mod tests {
     use super::*;
 
-    /// A PCM WAV with an extra leading chunk, as macOS `afconvert` writes them.
     pub(crate) fn wav(seconds: f64, channels: u16, rate: u32, bits: u16) -> Vec<u8> {
         let align = channels * bits / 8;
         let data = (f64::from(rate) * seconds) as usize * usize::from(align);
@@ -397,7 +374,6 @@ mod tests {
     #[test]
     fn minimal_clip_is_graded_by_counted_tokens_and_never_by_status() {
         let audio = ProbeAudio::builtin(AudioKind::Minimal).unwrap();
-        // The baseline only holds for exactly this request.
         assert_eq!(audio.prompt, "Reply OK");
         assert_eq!(silent_wav().len(), 3_244);
         assert!(silent_wav()[44..].iter().all(|&b| b == 0));
@@ -481,7 +457,6 @@ mod tests {
 
         let data = BASE64.encode(wav(1.0, 1, 16_000, 16));
         let request = |body: Value| CustomAudio::from_request(&body, None, "t".into());
-        // "one" is a substring of the built-in prompt's "none", which gives nothing away.
         for answer in ["苹果", "one"] {
             assert!(request(json!({"data": data, "answer": answer})).is_ok());
         }
@@ -496,7 +471,6 @@ mod tests {
             assert!(request(body.clone()).is_err(), "{body}");
         }
 
-        // Editing the answer keeps the stored file.
         let first = request(json!({"data": data, "answer": "苹果"})).unwrap();
         let edited =
             CustomAudio::from_request(&json!({"answer": "香蕉"}), Some(first.clone()), "u".into())

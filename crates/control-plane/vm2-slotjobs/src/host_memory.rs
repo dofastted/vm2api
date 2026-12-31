@@ -1,7 +1,3 @@
-//! Host memory pressure (cluster/host-memory-pressure.mjs, leader-only, `interval_ms` 15 s; the timer runs
-//! even when `enabled=false`, but a disabled refresh does nothing). Levels `ok` / `tight` / `critical` per
-//! machine key (`local` or a node id) with hysteresis; node figures come from S10's health probe.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -29,7 +25,6 @@ impl Level {
     }
 }
 
-/// `normalizeHostMemoryPressure(raw)`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PressureConfig {
     pub enabled: bool,
@@ -79,7 +74,6 @@ impl PressureConfig {
     }
 }
 
-/// `nextPressureLevel(prev, ratio, cfg)`.
 pub fn next_level(prev: Level, ratio: f64, cfg: &PressureConfig) -> Level {
     if !ratio.is_finite() {
         return Level::Ok;
@@ -136,7 +130,6 @@ impl HostMemoryPressure {
         PressureConfig::normalize((self.routing)().get("host_memory_pressure"))
     }
 
-    /// `sample(key, figures, { at })`.
     pub fn sample(
         &self,
         key: &str,
@@ -171,7 +164,6 @@ impl HostMemoryPressure {
         Some(entry)
     }
 
-    /// `refresh()`.
     pub fn refresh(&self) {
         let cfg = self.config();
         if !cfg.enabled {
@@ -188,7 +180,6 @@ impl HostMemoryPressure {
         }
     }
 
-    /// `levelOf(key)`: disabled, unknown and stale count as ok.
     pub fn level_of(&self, key: &str) -> Level {
         let cfg = self.config();
         if !cfg.enabled {
@@ -200,8 +191,6 @@ impl HostMemoryPressure {
         }
     }
 
-    /// `hostMemoryPressureOf(key)`: `{ level, ratio }` of a sampled machine (`level` as
-    /// [`Self::level_of`] reports it), `None` when it was never sampled.
     pub fn pressure_of(&self, key: &str) -> Option<(Level, f64)> {
         let ratio = self.hosts.lock().get(key)?.ratio;
         Some((self.level_of(key), ratio))
@@ -212,7 +201,6 @@ impl HostMemoryPressure {
     }
 }
 
-/// `readLocalMemory()`: `/proc/meminfo` MemTotal / MemAvailable in bytes.
 pub fn read_local_meminfo() -> Option<(f64, f64)> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let kb = |key: &str| -> Option<f64> {

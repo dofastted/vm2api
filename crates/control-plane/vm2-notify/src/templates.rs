@@ -1,6 +1,3 @@
-//! notify/templates.mjs: report / incident / recovery cards (Telegram HTML + stripped text) and
-//! the panel dry-run preview; notify/report-scheduler.mjs `periodKeyFor`.
-
 use crate::js::*;
 use crate::snapshot::{
     day_start_iso_in_tz, format_compact_account_label, summarize_pool_overview_text,
@@ -85,13 +82,11 @@ fn fmt_duration_min(ms: f64) -> String {
     }
 }
 
-/// `formatTimeInTz(now, tz)` (zh-CN, hour12 false, `HH:mm`).
 fn time_in_tz(now: f64, tz: &str) -> String {
     let (_, _, _, h, mi, _) = zoned(tz, now);
     format!("{h:02}:{mi:02}")
 }
 
-/// `buildNotifyDashboardLink(cfg, baseUrl)`.
 pub fn build_dashboard_link(cfg: &Value, base_url: &str) -> String {
     let raw = if truthy(cfg.get("console_url")) {
         to_js_string(cfg.get("console_url"))
@@ -260,7 +255,6 @@ fn message(event_type: &str, category: &str, severity: &str, title: &str, html: 
     })
 }
 
-/// `renderReportMessage(reportType, snapshot, cfg, { baseUrl, now, efficiency24h })`.
 pub fn render_report_message(
     report_type: &str,
     snap: &Value,
@@ -519,7 +513,6 @@ fn incident_details(ev: &Value) -> Vec<String> {
     out
 }
 
-/// `renderIncidentMessage(events, snapshot, cfg, { baseUrl })`.
 pub fn render_incident_message(events: &[Value], cfg: &Value, base_url: &str) -> Value {
     let events: Vec<&Value> = events.iter().filter(|e| truthy(Some(e))).collect();
     let has = |s: &str| {
@@ -588,7 +581,6 @@ pub fn render_incident_message(events: &[Value], cfg: &Value, base_url: &str) ->
     message(&et, "incident", highest, &head, lines.join("\n"))
 }
 
-/// `renderRecoveryMessage(event, snapshot, cfg, { baseUrl })`.
 pub fn render_recovery_message(ev: &Value, cfg: &Value, base_url: &str) -> Value {
     let label = [ev.get("title"), ev.get("event_type")]
         .into_iter()
@@ -633,7 +625,6 @@ pub fn render_recovery_message(ev: &Value, cfg: &Value, base_url: &str) -> Value
     )
 }
 
-/// `renderNotifyPreview(type, snapshot, cfg, { baseUrl, now, efficiency24h })`.
 pub fn render_notify_preview(
     kind: &str,
     snap: &Value,
@@ -700,7 +691,6 @@ pub fn render_notify_preview(
     })
 }
 
-/// report-scheduler.mjs `periodKeyFor(type, nowMs, tz)`.
 pub fn period_key_for(kind: &str, now: f64, tz: &str) -> String {
     let (y, m, d, ..) = zoned(tz, now);
     match kind {
@@ -719,7 +709,6 @@ pub fn period_key_for(kind: &str, now: f64, tz: &str) -> String {
     }
 }
 
-/// Structured account remediation item for Telegram alert & batch summary cards.
 #[derive(Clone, Debug, Default)]
 pub struct RemediationAlertItem {
     pub platform: String,
@@ -756,7 +745,6 @@ fn format_ownership_label(ownership_type: &str, supplier_name: Option<&str>) -> 
     }
 }
 
-/// Render a single structured remediation alert message (HTML + stripped text).
 pub fn render_remediation_alert_message(
     item: &RemediationAlertItem,
     cfg: &Value,
@@ -839,7 +827,6 @@ pub fn render_remediation_alert_message(
     })
 }
 
-/// Render a batch summary card for multiple account remediation actions.
 pub fn render_remediation_batch_summary(
     items: &[RemediationAlertItem],
     cfg: &Value,

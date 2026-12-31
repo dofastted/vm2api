@@ -1,11 +1,4 @@
-//! The part of croner 10 (`new Cron(pattern, { timezone, mode: '5-part' })`, `nextRun()`) the VM test
-//! schedule uses: 5-field patterns (second fixed at 0) with numbers, `*`, lists, ranges and steps;
-//! day-of-month / day-of-week OR-ed when both are restricted (croner's default `domAndDow: false`);
-//! the next run is the first matching wall time strictly after `from` (whole seconds, `+1 s`), turned
-//! into an instant with croner's `fromTZ` rules (ambiguous → the earlier instant, one hour back;
-//! skipped → the later candidate). Offsets come from the system zone files (vm2-panel `tz`).
-//! Not supported (never written by the runner, which compiles structured schedules): `L`, `W`, `#`,
-//! `?`, month / weekday names, nicknames — they are rejected as invalid.
+//! DST wall-time mapping: ambiguous -> earlier instant, skipped -> later candidate.
 
 use std::sync::Arc;
 
@@ -48,7 +41,6 @@ fn set_field(arr: &mut [bool], name: &str, raw: &str, offset: i64) -> Result<(),
         Ok(())
     };
     let num = |s: &str| -> Result<i64, String> {
-        // parseInt: leading digits.
         let d: String = s.chars().take_while(char::is_ascii_digit).collect();
         d.parse::<i64>()
             .map_err(|_| format!("CronPattern: {name} is not a number: '{s}'"))
@@ -96,7 +88,6 @@ fn set_field(arr: &mut [bool], name: &str, raw: &str, offset: i64) -> Result<(),
 }
 
 impl CronSpec {
-    /// `new CronPattern(pattern, tz, { mode: '5-part' })`.
     pub fn parse(pattern: &str) -> Result<Self, String> {
         let parts: Vec<&str> = pattern.split_whitespace().collect();
         if parts.len() < 5 || parts.len() > 7 {
@@ -148,14 +139,12 @@ impl CronSpec {
         if self.star_dom { dm && dw } else { dm || dw }
     }
 
-    /// The first matching wall second `>= start` (wall epoch seconds), searching ~30 years.
     fn next_wall(&self, start: i64) -> Option<i64> {
         let first_day = start.div_euclid(86_400);
         let mut from_sec = start.rem_euclid(86_400);
         for day in first_day..first_day + 366 * 30 {
             let (y, m, d) = civil_from_days(day);
             if self.month[(m - 1) as usize] && self.day_matches(y, m, d) {
-                // first hh:mm:00 >= from_sec
                 let first_min = (from_sec + 59) / 60;
                 for mins in first_min..1440 {
                     let (h, mi) = (mins / 60, mins % 60);
@@ -193,12 +182,10 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// 0 = Sunday.
 fn weekday(y: i64, m: i64, d: i64) -> i64 {
     (days_from_civil(y, m, d) + 4).rem_euclid(7)
 }
 
-/// A zone's offsets (seconds east of UTC at a unix second).
 pub trait Offsets: Send + Sync {
     fn offset_at(&self, unix_secs: i64) -> i64;
 }
@@ -209,18 +196,15 @@ impl Offsets for vm2_panel::tz::Zone {
     }
 }
 
-/// The zone of an IANA name (system zone files; unknown → UTC, logged once by vm2-panel).
 pub fn zone(name: &str) -> Arc<vm2_panel::tz::Zone> {
     vm2_panel::tz::zone(name)
 }
 
-/// Wall clock second (as an epoch second) of the instant `ms` (`toTZ`, sub-second dropped).
 fn wall_of(z: &dyn Offsets, ms: i64) -> i64 {
     let s = ms.div_euclid(1000);
     s + z.offset_at(s)
 }
 
-/// croner `fromTZ(wall, false)`: the instant (ms) of a wall second.
 fn from_tz(z: &dyn Offsets, wall: i64) -> i64 {
     let t = wall * 1000;
     let a = (wall - wall_of(z, t)) * 1000;
@@ -237,14 +221,12 @@ fn from_tz(z: &dyn Offsets, wall: i64) -> i64 {
     o.max(l)
 }
 
-/// `cron.nextRun(from)` in milliseconds (`None`: no upcoming run).
 pub fn next_run(spec: &CronSpec, z: &dyn Offsets, from_ms: i64) -> Option<i64> {
     let start = wall_of(z, from_ms) + 1;
     let wall = spec.next_wall(start)?;
     Some(from_tz(z, wall))
 }
 
-/// `new Cron(pattern, { timezone, mode: '5-part', paused: true }).nextRun()` (the validator).
 pub fn validate(pattern: &str, timezone: &str, now_ms: i64) -> Result<i64, String> {
     let spec = CronSpec::parse(pattern)?;
     let z = zone(timezone);

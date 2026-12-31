@@ -1,7 +1,3 @@
-//! notify.mjs:561-1146: account classification (`classifyAccount`), the pool summary
-//! (`summarizePoolAvailability`), event detection (`detectPoolNotifyEvents`) and the legacy
-//! message format (`formatNotifyMessage`, `buildNotifyConsoleLink`).
-
 use crate::js::*;
 use crate::snapshot::{
     CREDENTIAL_REFRESH_FAIL, REVOKE_WORD, format_compact_account_label, js_s,
@@ -12,7 +8,6 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
 
-/// notify.mjs:153 `EVENT_TITLES`.
 pub fn event_title(t: &str) -> Option<&'static str> {
     Some(match t {
         "pool_empty" => "账号池无可用账号",
@@ -96,7 +91,6 @@ static RE_5H: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)5h").unwrap())
 static RE_7D: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)7d").unwrap());
 static RE_SAFETY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)safety").unwrap());
 
-/// `classifyAccount(v, now)`.
 pub fn classify_account(v: &Value, now: f64) -> Value {
     let empty = json!({});
     let av = v
@@ -229,8 +223,7 @@ pub fn classify_account(v: &Value, now: f64) -> Value {
     with_p.insert("platform".into(), json!(platform));
     let plan = resolve_account_plan_label(&Value::Object(with_p));
     let (issue_at, when) = match &health {
-        // A live row without a known start stays undated: probes and refreshes keep moving, so
-        // using them would report the same dead account as new every day.
+        // Keep undated if start time is unknown; moving probe timestamps would re-alert daily.
         Some(h) => (
             h.since.clone().filter(|_| revoked || invalid),
             h.since.clone(),
@@ -324,7 +317,6 @@ fn count(accts: &[Value], k: &str) -> usize {
     accts.iter().filter(|a| truthy(a.get(k))).count()
 }
 
-/// `summarizePoolAvailability(vms, now, { billing, today })`.
 pub fn summarize_pool_availability(
     vms: &[Value],
     now: f64,
@@ -395,7 +387,6 @@ pub fn summarize_pool_availability(
     })
 }
 
-/// Ordered id → account map (`accountMap`, later rows win but keep the first slot).
 fn account_map(snap: Option<&Value>) -> Vec<(String, Value)> {
     let mut out: Vec<(String, Value)> = Vec::new();
     for row in arr(snap.and_then(|s| s.get("accounts"))) {
@@ -409,7 +400,6 @@ fn account_map(snap: Option<&Value>) -> Vec<(String, Value)> {
     out
 }
 
-/// A Map key for a JS value (strings and numbers kept distinct like `Map`).
 pub fn id_key(v: Js<'_>) -> String {
     match v {
         None => "u:".into(),
@@ -458,7 +448,6 @@ fn evt(t: &str) -> Map<String, Value> {
     m
 }
 
-/// `detectPoolNotifyEvents(prev, next, cfg)`.
 pub fn detect_pool_notify_events(
     prev: Option<&Value>,
     next: Option<&Value>,
@@ -512,7 +501,6 @@ pub fn detect_pool_notify_events(
         push(&mut events, m);
     }
     if on("pool_recovered") && prev.is_some() {
-        // `undefined < min` is false; `undefined === 0` is false.
         let was_bad = prev_avail.is_some_and(|p| p == 0.0 || p < min);
         let now_ok = next_avail > 0.0 && next_avail >= min;
         if was_bad && now_ok {
@@ -835,7 +823,6 @@ pub fn detect_pool_notify_events(
     events
 }
 
-/// `buildNotifyConsoleLink(rawUrl)`.
 pub fn build_notify_console_link(raw: &str) -> String {
     let t = raw.trim();
     if t.is_empty() {
@@ -853,7 +840,6 @@ pub fn build_notify_console_link(raw: &str) -> String {
 }
 
 fn shanghai_clock(v: Js<'_>, now: f64) -> String {
-    // `new Date(iso || Date.now())`: a number is epoch ms, a string is parsed (invalid → Invalid Date).
     let ms = match v {
         Some(Value::Number(n)) if truthy(v) => n.as_f64().unwrap_or(f64::NAN),
         _ if truthy(v) => date_parse(&to_js_string(v)),
@@ -894,15 +880,12 @@ fn today_issue_accounts(snap: Option<&Value>) -> Vec<Value> {
         rank(a).cmp(&rank(b)).then_with(|| {
             let ia = to_js_string_or_empty(a.get("id"));
             let ib = to_js_string_or_empty(b.get("id"));
-            // localeCompare on ids: plain ASCII ids compare like ICU root collation for our inputs.
             locale_compare(&ia, &ib)
         })
     });
     rows
 }
 
-/// `String.prototype.localeCompare` approximation for slot ids (ICU root: case-insensitive first,
-/// then lowercase before uppercase).
 pub fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
     let la = a.to_lowercase();
     let lb = b.to_lowercase();
@@ -935,7 +918,6 @@ fn or_s(v: Js<'_>, d: &str) -> String {
     if truthy(v) { to_js_string(v) } else { d.into() }
 }
 
-/// `formatNotifyMessage(event, snap, cfg, baseUrl)`; `now` stands in for `Date.now()`.
 pub fn format_notify_message(
     event: &Value,
     snap: Option<&Value>,
@@ -972,7 +954,6 @@ pub fn format_notify_message(
             nn_s(s.get("invalid"), "0"),
             nn_s(s.get("today_invalid"), "0")
         )];
-        // `snap.limited || 0 || snap.warned || 0 || snap.no_token || 0`
         if truthy(s.get("limited")) || truthy(s.get("warned")) || truthy(s.get("no_token")) {
             summary.push(format!(
                 "限制 {} · 警告 {} · 无凭证 {} · 槽 {}",
@@ -1143,7 +1124,6 @@ pub fn format_notify_message(
         pools
             .iter()
             .filter_map(|pool| {
-                // `all_members` is non-enumerable in Node: present only on in-process pool rows.
                 let ids: Vec<&Value> = match pool.get("all_members") {
                     Some(Value::Array(a)) => a.iter().filter_map(|m| m.get("id")).collect(),
                     _ => arr(pool.get("member_ids")).iter().collect(),

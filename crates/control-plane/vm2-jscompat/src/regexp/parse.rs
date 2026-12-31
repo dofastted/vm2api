@@ -1,8 +1,3 @@
-//! ECMAScript RegExp pattern parser: the Annex B (web-compatibility) grammar for patterns without
-//! the `u` flag, which is what `new RegExp(source, 'i')` accepts in V8, and the strict grammar
-//! with `\p{…}` / `\u{…}` for `u` patterns. Also accepts ES2025 modifiers `(?ims-ims:…)` and
-//! duplicate named groups in different alternatives (both shipped in Node 24).
-
 use super::charset::{CharSet, unicode_property};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +27,6 @@ pub enum Node {
     Dot,
     Seq(Vec<Node>),
     Alt(Vec<Node>),
-    /// `cap` is the 1-based group number for capturing groups.
     Group {
         cap: Option<usize>,
         node: Box<Node>,
@@ -42,7 +36,6 @@ pub enum Node {
         remove: u8,
         node: Box<Node>,
     },
-    /// Captures defined inside the atom are `cap_lo..cap_hi` (group numbers).
     Repeat {
         node: Box<Node>,
         min: u32,
@@ -159,7 +152,6 @@ fn is_id_part(c: u32) -> bool {
         || (c > 0x7F && char::from_u32(c).is_some_and(char::is_alphanumeric))
 }
 
-/// Count capturing groups and detect named groups, skipping escapes and classes.
 fn prescan(src: &[u32]) -> (usize, bool) {
     let mut i = 0;
     let mut caps = 0;
@@ -289,7 +281,6 @@ impl Parser<'_> {
                     }
                     return Ok(node);
                 }
-                // Annex B: a lookahead is a quantifiable assertion without the u flag.
                 return self.quantify(node, cap_lo);
             }
             _ => {}
@@ -297,7 +288,6 @@ impl Parser<'_> {
         self.quantified_atom()
     }
 
-    /// Would the next characters parse as a quantifier?
     fn quantifier_ahead(&self) -> bool {
         match self.peek() {
             Some(0x2A) | Some(0x2B) | Some(0x3F) => true,
@@ -306,7 +296,6 @@ impl Parser<'_> {
         }
     }
 
-    /// Parse `{n}`, `{n,}`, `{n,m}` starting at `at`; returns (min, max, end position).
     fn braced_at(&self, at: usize) -> Option<(u32, Option<u32>, usize)> {
         let mut i = at + 1;
         let digits = |i: &mut usize| -> Option<u32> {
@@ -528,7 +517,6 @@ impl Parser<'_> {
             }
             self.pos += 1;
             if c == 0x5C {
-                // \uXXXX or \u{…} inside a name.
                 if !self.eat(0x75) {
                     return err("Invalid capture group name");
                 }
@@ -563,7 +551,6 @@ impl Parser<'_> {
             if g.name != name {
                 continue;
             }
-            // Allowed only when the two groups sit in different alternatives of one disjunction.
             let mut disjoint = false;
             for (a, b) in g.path.iter().zip(path.iter()) {
                 if a.0 != b.0 {
@@ -582,8 +569,6 @@ impl Parser<'_> {
         Ok(())
     }
 
-    /// After `\u`: `XXXX` (joined with a following `\uXXXX` low surrogate in unicode mode) or,
-    /// in unicode mode (or group names), `{…}`.
     fn unicode_escape_value(&mut self, braces_ok: bool) -> Option<u32> {
         if (self.unicode || braces_ok) && self.peek() == Some(0x7B) {
             let save = self.pos;
@@ -628,7 +613,6 @@ impl Parser<'_> {
         Some(v)
     }
 
-    /// Annex B LegacyOctalEscapeSequence starting at the current digit.
     fn legacy_octal(&mut self) -> u32 {
         let d0 = self.peek().expect("octal digit") - 0x30;
         self.pos += 1;
@@ -694,7 +678,6 @@ impl Parser<'_> {
         unicode_property(&name, negated).ok_or_else(|| SyntaxError("Invalid property name".into()))
     }
 
-    /// After a backslash outside a class.
     fn atom_escape(&mut self) -> PResult<Node> {
         let Some(c) = self.peek() else {
             return err("\\ at end of pattern");
@@ -712,7 +695,6 @@ impl Parser<'_> {
         }
         match c {
             0x63 => {
-                // \cX
                 if let Some(l) = self
                     .peek_at(1)
                     .filter(|l| matches!(l, 0x41..=0x5A | 0x61..=0x7A))
@@ -723,7 +705,6 @@ impl Parser<'_> {
                 if self.unicode {
                     return err("Invalid unicode escape");
                 }
-                // Annex B: the backslash is literal and `c` is parsed next.
                 Ok(Node::Char(0x5C))
             }
             0x30 if !is_digit(self.peek_at(1)) => {
@@ -882,7 +863,6 @@ impl Parser<'_> {
                 if self.unicode {
                     return err("Invalid class escape");
                 }
-                // The backslash itself; `c` is the next atom.
                 Ok(ClassAtom::Char(0x5C))
             }
             0x30..=0x39 => {

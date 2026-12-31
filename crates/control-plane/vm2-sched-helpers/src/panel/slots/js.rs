@@ -1,19 +1,11 @@
-//! JavaScript value semantics over `serde_json::Value`, for the slot views ported from
-//! `panel-api.mjs` (`Number(x)`, truthiness, `String(x)`, `a || b`, `a ?? b`, `Date.parse`).
-//!
-//! `undefined` is modelled as `None` (`Option<&Value>`), `null` as `Some(Value::Null)`; output
-//! objects skip `None` the way `JSON.stringify` drops `undefined` properties.
-
 use serde_json::{Map, Number, Value};
 
 pub const NULL: Value = Value::Null;
 
-/// `v?.[k]` (`None` = undefined).
 pub fn at<'a>(v: Option<&'a Value>, k: &str) -> Option<&'a Value> {
     v.and_then(|v| v.as_object()).and_then(|o| o.get(k))
 }
 
-/// `v?.a?.b?...`.
 pub fn path<'a>(v: Option<&'a Value>, keys: &[&str]) -> Option<&'a Value> {
     let mut cur = v;
     for k in keys {
@@ -22,7 +14,6 @@ pub fn path<'a>(v: Option<&'a Value>, keys: &[&str]) -> Option<&'a Value> {
     cur
 }
 
-/// JS truthiness (`undefined`/`null`/`false`/`0`/`NaN`/`''` are falsy).
 pub fn truthy(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => false,
@@ -33,12 +24,10 @@ pub fn truthy(v: Option<&Value>) -> bool {
     }
 }
 
-/// `x != null` (neither undefined nor null).
 pub fn present(v: Option<&Value>) -> bool {
     !matches!(v, None | Some(Value::Null))
 }
 
-/// `a || b || ...` → the first truthy operand, else the last one.
 pub fn or<'a>(vals: &[Option<&'a Value>]) -> Option<&'a Value> {
     for v in vals {
         if truthy(*v) {
@@ -48,7 +37,6 @@ pub fn or<'a>(vals: &[Option<&'a Value>]) -> Option<&'a Value> {
     vals.last().copied().flatten()
 }
 
-/// `a || b || ... || null` as an owned value.
 pub fn or_null(vals: &[Option<&Value>]) -> Value {
     vals.iter()
         .find(|v| truthy(**v))
@@ -56,8 +44,6 @@ pub fn or_null(vals: &[Option<&Value>]) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// `a ?? b ?? ...` → the first operand that is neither null nor undefined, else the last one
-/// (which may itself be `null` or `undefined`).
 pub fn coalesce<'a>(vals: &[Option<&'a Value>]) -> Option<&'a Value> {
     for v in vals {
         if present(*v) {
@@ -67,7 +53,6 @@ pub fn coalesce<'a>(vals: &[Option<&'a Value>]) -> Option<&'a Value> {
     vals.last().copied().flatten()
 }
 
-/// `a ?? b ?? ... ?? null` as an owned value.
 pub fn coalesce_null(vals: &[Option<&Value>]) -> Value {
     coalesce(vals).cloned().unwrap_or(Value::Null)
 }
@@ -86,12 +71,10 @@ pub fn is_js_space(c: char) -> bool {
     )
 }
 
-/// `String.prototype.trim`.
 pub fn trim(s: &str) -> &str {
     s.trim_matches(is_js_space)
 }
 
-/// `String(x)`.
 pub fn string(v: Option<&Value>) -> String {
     match v {
         None => "undefined".into(),
@@ -111,22 +94,18 @@ pub fn string(v: Option<&Value>) -> String {
     }
 }
 
-/// `String(x || '')`.
 pub fn string_or_empty(v: Option<&Value>) -> String {
     if truthy(v) { string(v) } else { String::new() }
 }
 
-/// `String(x || '').trim()`.
 pub fn trimmed(v: Option<&Value>) -> String {
     trim(&string_or_empty(v)).to_owned()
 }
 
-/// `String(x ?? '')`.
 pub fn string_nullish(v: Option<&Value>) -> String {
     if present(v) { string(v) } else { String::new() }
 }
 
-/// `Number(string)`.
 pub fn str_to_number(raw: &str) -> f64 {
     let s = trim(raw);
     if s.is_empty() {
@@ -157,7 +136,6 @@ pub fn str_to_number(raw: &str) -> f64 {
     s.parse::<f64>().unwrap_or(f64::NAN)
 }
 
-/// `Number(x)` (`undefined` → NaN, `null` → 0).
 pub fn number(v: Option<&Value>) -> f64 {
     match v {
         None => f64::NAN,
@@ -180,24 +158,19 @@ pub fn number(v: Option<&Value>) -> f64 {
     }
 }
 
-/// `Number(x) || 0`.
 pub fn number_or0(v: Option<&Value>) -> f64 {
     let n = number(v);
     if n.is_nan() { 0.0 } else { n }
 }
 
-/// `Number.isFinite(x)` on an already-converted number.
 pub fn finite(n: f64) -> bool {
     n.is_finite()
 }
 
-/// `Number.isInteger(v)` (no coercion).
 pub fn is_integer(v: Option<&Value>) -> bool {
     matches!(v, Some(Value::Number(n)) if n.as_f64().is_some_and(|f| f.is_finite() && f.fract() == 0.0))
 }
 
-/// A JS number as JSON, printed the way `JSON.stringify` prints it (integers without `.0`;
-/// NaN / ±Infinity as `null`).
 pub fn num(n: f64) -> Value {
     if !n.is_finite() {
         return Value::Null;
@@ -210,12 +183,10 @@ pub fn num(n: f64) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// `String(number)` (ECMAScript Number#toString).
 pub fn num_to_string(n: f64) -> String {
     crate::slot::jscompat_local::json::js_number_to_string(n)
 }
 
-/// `Math.round(x)`.
 pub fn round(x: f64) -> f64 {
     if !x.is_finite() {
         return x;
@@ -223,8 +194,6 @@ pub fn round(x: f64) -> f64 {
     (x + 0.5).floor()
 }
 
-/// `Date.parse(s)` for the shapes vm2 writes (ISO with `Z` / offset / no offset = UTC,
-/// date-only); anything else → `None` (NaN).
 pub fn date_parse(s: &str) -> Option<f64> {
     let s = trim(s);
     if s.is_empty() {
@@ -233,7 +202,6 @@ pub fn date_parse(s: &str) -> Option<f64> {
     if let Some(ms) = crate::slot::time::parse_iso_ms(s) {
         return Some(ms as f64);
     }
-    // Local-time form without an offset: the production process runs with TZ=UTC.
     let b = s.as_bytes();
     if b.len() >= 16 && b.get(10) == Some(&b'T') && !s.ends_with('Z') {
         let tail = &s[16..];
@@ -244,12 +212,10 @@ pub fn date_parse(s: &str) -> Option<f64> {
     None
 }
 
-/// `Date.parse(String(v ?? ''))` / `Date.parse(v || '')` → NaN when missing.
 pub fn date_parse_v(v: Option<&Value>) -> f64 {
     match v {
         Some(Value::String(s)) => date_parse(s).unwrap_or(f64::NAN),
         Some(Value::Number(n)) => {
-            // Date.parse(String(n)) — numbers are not dates for the shapes we see.
             let _ = n;
             f64::NAN
         }
@@ -257,12 +223,10 @@ pub fn date_parse_v(v: Option<&Value>) -> f64 {
     }
 }
 
-/// `new Date(ms).toISOString()`.
 pub fn iso(ms: f64) -> String {
     crate::slot::time::iso_from_ms(ms.floor() as i64)
 }
 
-/// Object builder skipping `undefined` properties.
 #[derive(Default)]
 pub struct Obj(pub Map<String, Value>);
 
@@ -274,14 +238,12 @@ impl Obj {
         self.0.insert(k.to_owned(), v.into());
         self
     }
-    /// `{ k: v }` where `v` may be `undefined` (then the key is absent).
     pub fn opt(&mut self, k: &str, v: Option<Value>) -> &mut Self {
         if let Some(v) = v {
             self.0.insert(k.to_owned(), v);
         }
         self
     }
-    /// `{ ...src }` (shallow copy of own enumerable props, in order; existing keys keep position).
     pub fn spread(&mut self, src: Option<&Value>) -> &mut Self {
         if let Some(Value::Object(m)) = src {
             for (k, v) in m {
@@ -295,7 +257,6 @@ impl Obj {
     }
 }
 
-/// Shallow `{ ...a }` of an object value (non-objects → `{}`).
 pub fn clone_obj(v: Option<&Value>) -> Map<String, Value> {
     match v {
         Some(Value::Object(m)) => m.clone(),
@@ -303,7 +264,6 @@ pub fn clone_obj(v: Option<&Value>) -> Map<String, Value> {
     }
 }
 
-/// `v && typeof v === 'object' ? v : {}` as a borrowed map view.
 pub fn obj_or_empty(v: Option<&Value>) -> Option<&Value> {
     match v {
         Some(x @ Value::Object(_)) => Some(x),

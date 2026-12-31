@@ -1,8 +1,3 @@
-//! `projectRemoteGrant(vm, code)` (vm/crag-license.mjs:1183): copy the installation grant
-//! (`CRAGU1.…`) into a cluster slot's `run/crag-license/registration.code` over the node's SSH
-//! session — skipped when the node already holds an offline license, a subscription permit or
-//! the same grant. The production [`vm2_panel::p8::wiring::RemoteGrant`].
-
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,12 +9,9 @@ use vm2_cluster::remote_fs::{
 use vm2_cluster::ssh::session::{SshSession, shell_quote};
 use vm2_crag::subscription::BoxFut;
 
-/// `(session, remoteSlotDir(host, vmId), owner when the SSH user is root)`.
 pub type NodeSession = (Arc<dyn SshSession>, String, Option<Owner>);
 
-/// The node side the grant writer needs (a seam so tests can use a fake session).
 pub trait NodeSessions: Send + Sync {
-    /// `nodeSession(nodeId)` → (session, `remoteSlotDir(host, vmId)`, owner when the SSH user is root).
     fn session<'a>(
         &'a self,
         node_id: &'a str,
@@ -27,7 +19,6 @@ pub trait NodeSessions: Send + Sync {
     ) -> BoxFut<'a, Result<NodeSession, String>>;
 }
 
-/// [`NodeSessions`] over the cluster manager.
 pub struct ManagerSessions {
     pub mgr: Arc<ClusterManager>,
     pub env: vm2_slot::env::SlotEnv,
@@ -75,7 +66,6 @@ impl ClusterRemoteGrant {
         }
     }
 
-    /// `projectRemoteGrant(vm, code)` → whether a file was written.
     pub async fn project_grant(&self, vm: &Value, code: &str) -> Result<bool, String> {
         let node = vm
             .get("node_id")

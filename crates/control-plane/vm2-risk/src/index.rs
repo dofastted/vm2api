@@ -1,17 +1,3 @@
-//! `RiskIndex`: every risk table in memory, so the request path never queries PostgreSQL
-//! (architecture.md §7.3). Loaded in full at start; after each committed write the
-//! [`crate::writer::RiskWriter`] re-reads the touched rows and applies them here, so a write is
-//! visible to the next request at once (Node: device bans and cooldowns were read from PG per
-//! request — same answers; refusal fingerprints came from a 60 s per-process snapshot that its
-//! own writes patched — also the same in one process, fresher across processes).
-//!
-//! Reads mirror the Node repositories exactly:
-//! - devices: `RefusalDeviceBlocksRepo.get` / `findBan` / `deviceSubjects` (refusal-device-blocks-repo.mjs:94-120);
-//! - cooldowns: `PolicyDeviceCooldownsRepo.get` (policy-device-cooldowns-repo.mjs:99), string compare
-//!   of ISO times;
-//! - fingerprints: `RefusalGuardsRepo.get` / `nearest` (refusal-guards-repo.mjs:200, :345), the
-//!   signature list in load order, re-remembered rows keeping their place.
-
 use gateway_store::StoreError;
 use gateway_store::vm2_risk_repo::js_compat::{iso_from_ms, js_trim, parse_date_ms};
 use gateway_store::vm2_risk_repo::policy_device_cooldowns::{
@@ -33,7 +19,6 @@ use crate::fingerprint::decode_signature;
 use crate::js::{Obj, vs_opt};
 use vm2_jscompat::json::Value;
 
-/// A raw `refusal_device_blocks` row (the index keeps raw `identity_value` / `expires_at`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeviceRow {
     pub device_id: String,
@@ -68,9 +53,6 @@ impl DeviceRow {
         }
     }
 
-    /// The raw row behind a record a write returned (the index re-read failed). `rowToRec` filled
-    /// `identity_value` with the device id and `expires_at` with the computed end; the raw columns
-    /// of `prev` (the row the index already had) are kept where the record can not tell them.
     pub fn from_record(r: &DeviceBanRecord, prev: Option<&DeviceRow>) -> Self {
         DeviceRow {
             device_id: r.device_id.clone(),
@@ -90,7 +72,6 @@ impl DeviceRow {
         }
     }
 
-    /// `banExpiry(row)`: stored end, or first_seen + 60 min for rows saved without one.
     pub fn expiry(&self) -> String {
         if let Some(e) = self.expires_at.as_ref().filter(|e| !e.is_empty()) {
             return e.clone();
@@ -99,12 +80,10 @@ impl DeviceRow {
         iso_from_ms(since + MAX_TIMED_BAN_MINUTES * 60_000)
     }
 
-    /// `banActive(row, now)`.
     pub fn active(&self, now_ms: i64) -> bool {
         parse_date_ms(&self.expiry()).is_some_and(|t| t > now_ms)
     }
 
-    /// `rowToRec(row)` as the store record.
     pub fn to_record(&self) -> DeviceBanRecord {
         DeviceBanRecord {
             device_id: self.device_id.clone(),
@@ -128,7 +107,6 @@ impl DeviceRow {
     }
 }
 
-/// `rowToRec` of a device ban as the Node object (`match.row`).
 pub fn device_record_value(r: &DeviceBanRecord) -> Value {
     Obj::new()
         .str("device_id", &r.device_id)
@@ -146,7 +124,6 @@ pub fn device_record_value(r: &DeviceBanRecord) -> Value {
         .done()
 }
 
-/// `rowToRec` of a refusal fingerprint as the Node object.
 pub fn guard_record_value(r: &GuardRecord) -> Value {
     Obj::new()
         .str("fingerprint", &r.fingerprint)
@@ -161,12 +138,10 @@ pub fn guard_record_value(r: &GuardRecord) -> Value {
         .done()
 }
 
-/// serde_json → JS value model (cooldown entries are stored as JSON text).
 pub fn from_json(v: &JsonValue) -> Value {
     vm2_jscompat::json::parse(&v.to_string()).unwrap_or(Value::Null)
 }
 
-/// `rowToRec` of a cooldown as the Node object.
 pub fn cooldown_record_value(r: &CooldownRecord) -> Value {
     Obj::new()
         .str("device_id", &r.device_id)
@@ -240,7 +215,6 @@ fn guard_from_row(r: &Row) -> (GuardRecord, Option<Vec<u32>>) {
     (rec, sig)
 }
 
-/// End of a stored guard. Rows older gateways wrote without one get the default TTL.
 fn guard_expiry(rec: &GuardRecord) -> Option<i64> {
     rec.expires_at
         .as_deref()
@@ -252,7 +226,6 @@ fn expired(exp: Option<i64>, now: i64) -> bool {
     exp.is_some_and(|e| e <= now)
 }
 
-/// `cooldown_expires_at` passed / strike threshold not met → not cooling down.
 fn cooldown_active(rec: &CooldownRecord, now_iso: &str) -> bool {
     if !rec.cooldown_expires_at.is_empty() && rec.cooldown_expires_at.as_str() <= now_iso {
         return false;
@@ -263,20 +236,16 @@ fn cooldown_active(rec: &CooldownRecord, now_iso: &str) -> bool {
 #[derive(Default)]
 struct Guards {
     by_fp: HashMap<String, (GuardRecord, Option<i64>)>,
-    /// `(fingerprint, signature, expires_ms)` in snapshot order.
     signatures: Vec<(String, Vec<u32>, Option<i64>)>,
 }
 
-/// `RefusalGuardsRepo.get` outcome.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GuardLookup {
     Miss,
-    /// Found but past `expires_at` (treated as a miss; see `gate::match_stored_refusal`).
     Expired,
     Hit(GuardRecord),
 }
 
-/// The in-memory risk state. Cheap reads behind short `RwLock`s; writes only from the writer.
 #[derive(Default)]
 pub struct RiskIndex {
     devices: RwLock<HashMap<String, DeviceRow>>,
@@ -285,12 +254,9 @@ pub struct RiskIndex {
     cooldowns: RwLock<HashMap<String, CooldownRecord>>,
     guards: RwLock<Guards>,
     reload_lock: tokio::sync::Mutex<()>,
-    /// Every table loaded in full at least once ([`Self::load`]).
     loaded: std::sync::atomic::AtomicBool,
 }
 
-/// Schedule of [`load_until_ready`]: wait `first`, doubling up to `max_delay`, at most
-/// `max_attempts` loads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadRetry {
     pub first: std::time::Duration,
@@ -299,8 +265,6 @@ pub struct LoadRetry {
 }
 
 impl Default for LoadRetry {
-    /// 1 s, 2 s, 4 s, 8 s, 16 s, then every 30 s; 720 loads (about 6 hours). Each load is four
-    /// `SELECT *` on the heavy pool.
     fn default() -> Self {
         LoadRetry {
             first: std::time::Duration::from_secs(1),
@@ -310,9 +274,6 @@ impl Default for LoadRetry {
     }
 }
 
-/// The start-up load (vm2d `review::assemble`): load now; when that fails the index starts empty
-/// and [`load_until_ready`] keeps loading in the background (spawned on the current runtime;
-/// the handle is returned). `None` = loaded now.
 pub async fn load_at_start(
     index: &std::sync::Arc<RiskIndex>,
     store: &Vm2RiskStore,
@@ -331,11 +292,6 @@ pub async fn load_at_start(
     }
 }
 
-/// Load `index` until it is loaded: the start-up load failed (PostgreSQL down or slow), and until
-/// a load succeeds no banned device, cooldown or refusal fingerprint is in memory (Node read
-/// device bans and cooldowns from PG per request, so a ban was enforced again as soon as PG
-/// answered). Stops early when another path loaded it (a peer / reconnect reload). Answers the
-/// number of loads it ran, or the last error once `max_attempts` loads failed.
 pub async fn load_until_ready(
     index: std::sync::Arc<RiskIndex>,
     store: Vm2RiskStore,
@@ -376,7 +332,6 @@ impl RiskIndex {
         Self::default()
     }
 
-    /// Load every table (start, backup restore, NOTIFY from a peer). Replaces the whole state.
     pub async fn load(&self, store: &Vm2RiskStore) -> Vm2Result<()> {
         self.reload_devices(store).await?;
         self.reload_sessions(store).await?;
@@ -387,7 +342,6 @@ impl RiskIndex {
         Ok(())
     }
 
-    /// Whether a full [`Self::load`] succeeded (start-up, retry, or a peer / reconnect reload).
     pub fn is_loaded(&self) -> bool {
         self.loaded.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -469,7 +423,6 @@ impl RiskIndex {
         Ok(())
     }
 
-    /// The Node snapshot query: rows not yet expired at `now`, in table order.
     pub async fn reload_guards(&self, store: &Vm2RiskStore) -> Vm2Result<()> {
         let _guard = self.reload_lock.lock().await;
         let now = store.now_ms();
@@ -502,9 +455,6 @@ impl RiskIndex {
         Ok(())
     }
 
-    // ------------------------------------------------------------------ device bans
-
-    /// `RefusalDeviceBlocksRepo.get(id, now)`: the ban while it runs.
     pub fn device_get(&self, device_id: &str, now_ms: i64) -> Option<DeviceBanRecord> {
         let id = js_trim(device_id);
         if id.is_empty() {
@@ -517,12 +467,10 @@ impl RiskIndex {
             .map(DeviceRow::to_record)
     }
 
-    /// The raw row (ended bans included).
     pub fn device_row(&self, device_id: &str) -> Option<DeviceRow> {
         self.devices.read().get(device_id).cloned()
     }
 
-    /// `deviceSubjects(identity)`.
     pub fn device_subjects(&self, identity: &BanIdentity) -> Vec<DeviceSubject> {
         let nz = |v: &Option<String>| v.clone().filter(|s| !s.is_empty());
         let mut values: Vec<String> = Vec::new();
@@ -549,7 +497,6 @@ impl RiskIndex {
             .collect()
     }
 
-    /// `findBan(identity, now, accepts)` (session subject first, then device subjects and legacy rows).
     pub fn find_ban(
         &self,
         identity: &BanIdentity,
@@ -606,8 +553,6 @@ impl RiskIndex {
         self.devices.write().clear();
     }
 
-    // ------------------------------------------------------------------ sessions
-
     pub fn session_count(&self) -> usize {
         self.sessions.read().len()
     }
@@ -628,9 +573,6 @@ impl RiskIndex {
         self.sessions.write().clear();
     }
 
-    // ------------------------------------------------------------------ cooldowns
-
-    /// `PolicyDeviceCooldownsRepo.get(id, nowIso)`: the record only while cooling down.
     pub fn cooldown_get(&self, device_id: &str, now_iso: &str) -> Option<CooldownRecord> {
         let id = js_trim(device_id);
         if id.is_empty() {
@@ -643,7 +585,6 @@ impl RiskIndex {
             .cloned()
     }
 
-    /// The raw row (`getRaw`).
     pub fn cooldown_raw(&self, device_id: &str) -> Option<CooldownRecord> {
         self.cooldowns.read().get(js_trim(device_id)).cloned()
     }
@@ -664,7 +605,6 @@ impl RiskIndex {
         }
     }
 
-    /// Drop the rows `prune(nowIso, windowMs)` deletes by its first predicate (ended and idle).
     pub(crate) fn prune_cooldowns(&self, now_iso: &str, window_ms: i64) {
         let cutoff = iso_from_ms(parse_date_ms(now_iso).unwrap_or(0) - window_ms);
         self.cooldowns.write().retain(|_, r| {
@@ -677,8 +617,6 @@ impl RiskIndex {
         self.cooldowns.write().clear();
     }
 
-    // ------------------------------------------------------------------ refusal fingerprints
-
     // A read under the same lock as reload and incremental changes. Do not
     // memoize an empty index across requests or scan expiration times here.
     pub(crate) fn has_guard_records(&self) -> bool {
@@ -689,7 +627,6 @@ impl RiskIndex {
         !self.guards.read().signatures.is_empty()
     }
 
-    /// `RefusalGuardsRepo.get(fp)`.
     pub fn guard_get(&self, fingerprint: &str, now_ms: i64) -> GuardLookup {
         if fingerprint.is_empty() {
             return GuardLookup::Miss;
@@ -701,8 +638,6 @@ impl RiskIndex {
         }
     }
 
-    /// `RefusalGuardsRepo.nearest(signature, threshold)`: the highest stored signature at or above
-    /// the threshold (first one wins a tie, an exact 1 stops the scan).
     pub fn guard_nearest(
         &self,
         signature: &[u32],
@@ -736,8 +671,6 @@ impl RiskIndex {
         }
     }
 
-    /// Patch after a committed write: `row = None` drops it. A re-remembered fingerprint keeps
-    /// its place in the signature list (refusal-guards-repo.mjs:277-288).
     pub(crate) fn apply_guard(
         &self,
         fp: &str,
@@ -766,7 +699,6 @@ impl RiskIndex {
         }
     }
 
-    /// Patch only the counters (`hit`) when the record is warm.
     pub(crate) fn apply_guard_hit(&self, rec: &GuardRecord) {
         if let Some(entry) = self.guards.write().by_fp.get_mut(&rec.fingerprint) {
             entry.0.hit_count = rec.hit_count;

@@ -1,8 +1,3 @@
-//! `enc:v1` at-rest encryption, interchangeable with Node db/secure.mjs:
-//! AES-256-GCM, key = SHA-256(secret), `enc:v1:<iv b64>:<tag b64>:<ciphertext b64>`, 12-byte IV, 16-byte tag.
-//! The secret is `VM2API_DB_SECRET || KIN_DB_SECRET`; without one Node still derives a key from the
-//! string `"undefined"` when asked to decrypt, and so does this module.
-
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
@@ -22,14 +17,12 @@ fn derive_key(secret: Option<&str>) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// `encryptString(plain, secret)` with a fresh random IV.
 pub fn encrypt_string(plain: &str, secret: Option<&str>) -> String {
     let mut iv = [0u8; IV_BYTES];
     fill_random(&mut iv);
     encrypt_with_iv(plain, secret, &iv)
 }
 
-/// Deterministic form used by tests (same output as Node for the same IV).
 pub fn encrypt_with_iv(plain: &str, secret: Option<&str>, iv: &[u8; IV_BYTES]) -> String {
     let key = derive_key(secret);
     let cipher = Aes256Gcm::new_from_slice(&key).unwrap_or_else(|_| unreachable!("32-byte key"));
@@ -53,7 +46,6 @@ pub fn encrypt_with_iv(plain: &str, secret: Option<&str>, iv: &[u8; IV_BYTES]) -
     )
 }
 
-/// `decryptString(value, secret)`: values without the prefix come back unchanged.
 pub fn decrypt_string(value: &str, secret: Option<&str>) -> Result<String, DecryptError> {
     let Some(rest) = value.strip_prefix(PREFIX) else {
         return Ok(value.to_owned());
@@ -89,7 +81,6 @@ pub fn decrypt_string(value: &str, secret: Option<&str>) -> Result<String, Decry
             },
         )
         .map_err(|_| DecryptError("Unsupported state or unable to authenticate data".to_owned()))?;
-    // Buffer#toString('utf8') replaces invalid sequences with U+FFFD (maximal subparts), as does this.
     Ok(String::from_utf8_lossy(&plain).into_owned())
 }
 
@@ -97,7 +88,6 @@ pub fn is_encrypted(value: &str) -> bool {
     value.starts_with(PREFIX)
 }
 
-/// `maybeEncrypt`: encrypt when a secret is configured.
 pub fn maybe_encrypt(plain: &str, secret: Option<&str>) -> String {
     match secret.filter(|s| !s.is_empty()) {
         Some(s) => encrypt_string(plain, Some(s)),
@@ -105,7 +95,6 @@ pub fn maybe_encrypt(plain: &str, secret: Option<&str>) -> String {
     }
 }
 
-/// `maybeDecrypt`: decrypt values that carry the prefix.
 pub fn maybe_decrypt(value: &str, secret: Option<&str>) -> Result<String, DecryptError> {
     if is_encrypted(value) {
         decrypt_string(value, secret)
@@ -114,7 +103,6 @@ pub fn maybe_decrypt(value: &str, secret: Option<&str>) -> Result<String, Decryp
     }
 }
 
-/// `Buffer.from(s, 'base64')`: accepts both alphabets, skips characters outside them, stops at '='.
 pub fn node_base64_decode(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
     let mut acc = 0u32;

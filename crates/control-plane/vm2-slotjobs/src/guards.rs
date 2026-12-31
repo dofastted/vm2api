@@ -1,8 +1,3 @@
-//! In-slot guards: the cli-node guard (vm/cli-node-guard.mjs, leader-only, 15 s) and the CRAG zombie
-//! guard (vm/crag-zombie-guard.mjs, leader-only, 600 s, default off). Both run a shell script inside the
-//! slot through the normal exec path (`slotExecCmd`: Docker exec, or kin-guest-exec on KVM); the scripts
-//! are byte-identical to Node's (golden `units.json`).
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -17,7 +12,6 @@ use crate::common::{ActionLog, KernelFaults, hard_down, migrating, status_of, vm
 use crate::world::{BoxFut, SchedulerHooks, SlotRecords};
 pub const NODE_SETUP_INTERVAL_MS: i64 = 60_000;
 
-/// `GUARD_SCRIPT` (cli-node-guard.mjs:44).
 pub const GUARD_SCRIPT: &str = concat!(
     "\nproc=${KIN_GUARD_PROC:-/proc}\nkeep=\nprefer=\nfor d in \"$proc\"/[0-9]*; do\n  pid=${d##*/}\n",
     "  cmd=$(tr '\\0' ' ' < \"$d/cmdline\" 2>/dev/null || true)\n  case \"$cmd\" in *cli-node*) ;; *) continue ;; esac\n",
@@ -37,7 +31,6 @@ pub const GUARD_SCRIPT: &str = concat!(
     "  kill -KILL \"$pid\" 2>/dev/null || true\ndone\nexit 0\n",
 );
 
-/// `ZOMBIE_SCAN_SCRIPT` (crag-zombie-guard.mjs:57).
 pub const ZOMBIE_SCAN_SCRIPT: &str = concat!(
     "\nproc=${KIN_GUARD_PROC:-/proc}\n",
     "# Built at runtime: this script's own argv (sh -c, kin-guest-exec) carries the\n",
@@ -53,16 +46,13 @@ pub const ZOMBIE_SCAN_SCRIPT: &str = concat!(
     "printf 'kin-zombie-scan gateway=%s zombies=%s total=%s comms=%s\\n' \"$gwn\" \"$z\" \"$zt\" \"$comms\"\n",
 );
 
-/// One in-slot exec (Engine API exec on the slot's host; S10 routes node slots).
 pub trait SlotShell: Send + Sync {
-    /// Detached exec (`execDetached`).
     fn exec_detached<'a>(
         &'a self,
         vm: &'a JsObject,
         cmd: Vec<String>,
         user: String,
     ) -> BoxFut<'a, Result<(), String>>;
-    /// Captured exec (`execCapture`): `(exit_code, stdout)`.
     fn exec_capture<'a>(
         &'a self,
         vm: &'a JsObject,
@@ -70,15 +60,12 @@ pub trait SlotShell: Send + Sync {
         user: String,
         timeout_ms: u64,
     ) -> BoxFut<'a, Result<(i64, String), String>>;
-    /// `host.native` (a macOS node: no /proc).
     fn native_host(&self, _vm: &JsObject) -> bool {
         false
     }
-    /// `host.bakedKernel && !kvm` → re-assert the onboarding flags (`NODE_CLAUDE_SETUP_PY`) every 60 s.
     fn baked_kernel_setup(&self, _vm: &JsObject) -> Option<(Vec<String>, String)> {
         None
     }
-    /// Live panel shell tokens (`slotShell.liveShellTokens()`).
     fn live_tokens(&self) -> Vec<String> {
         Vec::new()
     }
@@ -104,7 +91,6 @@ fn is_crag_v2_slot(vm: &JsObject, routing: &JsValue) -> bool {
     resolve_kernel_dataplane(&JsValue::Object(vm.clone()), routing) == Some("crag")
 }
 
-/// `isCliNodeGuardTarget(vm, routing)`.
 pub fn is_cli_node_guard_target(vm: &JsObject, routing: &JsValue) -> bool {
     if vm.get("id").is_none_or(|v| !v.truthy()) || is_codex_vm(&JsValue::Object(vm.clone())) {
         return false;
@@ -139,7 +125,6 @@ impl CliNodeGuard {
         })
     }
 
-    /// `tick()`.
     pub async fn tick(&self) {
         let tokens: Vec<String> = self
             .shell
@@ -194,9 +179,6 @@ impl CliNodeGuard {
     }
 }
 
-// ---- CRAG zombie guard ---------------------------------------------------------------------------
-
-/// `normalizeCragZombieGuardConfig(raw)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZombieConfig {
     pub enabled: bool,
@@ -230,7 +212,6 @@ impl ZombieConfig {
     }
 }
 
-/// `parseZombieScan(stdout)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZombieScan {
     pub gateway: u64,
@@ -292,7 +273,6 @@ fn safe_int(v: Option<&Value>) -> Option<i64> {
     }
 }
 
-/// `nativeKernelBusy(report)`: `Some(true)` busy, `Some(false)` proven idle, `None` unknown.
 pub fn native_kernel_busy(report: Option<&Value>) -> Option<bool> {
     let r = report.filter(|r| !r.is_null())?;
     if r.get("ok") == Some(&Value::Bool(false)) {
@@ -338,7 +318,6 @@ pub fn native_kernel_busy(report: Option<&Value>) -> Option<bool> {
     Some(pids.is_some_and(|p| p > 0))
 }
 
-/// `isCragZombieGuardTarget(vm, routing)`.
 pub fn is_zombie_guard_target(vm: &JsObject, routing: &JsValue) -> bool {
     let jv = JsValue::Object(vm.clone());
     if vm.get("id").is_none_or(|v| !v.truthy()) || is_codex_vm(&jv) {
@@ -354,7 +333,6 @@ pub fn is_zombie_guard_target(vm: &JsObject, routing: &JsValue) -> bool {
         && resolve_crag_kernel_version(&jv, routing) == Some("v2")
 }
 
-/// `isCragZombieGuardSchedulable(vm, { ignoreMaintenanceHold })`.
 pub fn is_zombie_guard_schedulable(vm: &JsObject, ignore_maintenance_hold: bool) -> bool {
     if vm.get("schedule_off") == Some(&JsValue::Bool(true))
         || vm.get("unschedulable").is_some_and(JsValue::truthy)
@@ -378,28 +356,21 @@ fn egress_fingerprint(vm: &JsObject) -> Option<String> {
     )))
 }
 
-/// What the recover path reports (`recoverSlot` result fields the guard reads).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecoverOutcome {
     pub ok: bool,
     pub code: Option<String>,
-    /// `report.ok === true`.
     pub report_ok: bool,
-    /// First failed step `(id, code)`.
     pub failed_step: Option<(String, Option<String>)>,
     pub first_failure: Option<String>,
-    /// `verifyAfter` ran inside the recover (with this result).
     pub post_verify: Option<Result<u64, String>>,
 }
 
-/// Pre-stop / post-check callbacks handed to the recover path.
 pub type BeforeStop =
     Box<dyn FnOnce(Option<JsObject>) -> BoxFut<'static, Result<(), String>> + Send>;
 pub type VerifyAfter =
     Box<dyn FnOnce(Option<JsObject>) -> BoxFut<'static, Result<u64, String>> + Send>;
 
-/// The 恢复服务 path for a guard cycle (vm2-slot `SlotCmd::Recover { internal: true }` with
-/// `clearUnschedulable: false`, on the slot queue, re-checking target and schedulability).
 pub trait GuardRecover: Send + Sync {
     fn recover<'a>(
         &'a self,
@@ -408,15 +379,11 @@ pub trait GuardRecover: Send + Sync {
         before_stop: BeforeStop,
         verify_after: VerifyAfter,
     ) -> BoxFut<'a, RecoverOutcome>;
-    /// `markUnschedulable(id, 'maintenance_failed', detail)`.
     fn park(&self, vm_id: &str, code: &str, detail: Value);
-    /// `dispatchNotify(...)` when notifications are on.
     fn notify(&self, _title: String, _text: String) {}
-    /// `vmLockBusy(path)`: the slot queue is busy.
     fn lock_busy(&self, _vm_id: &str) -> bool {
         false
     }
-    /// `rustKernelHealth(slotExec(...), { timeoutMs: 2000 })`.
     fn native_health<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Option<Value>>;
 }
 
@@ -428,12 +395,10 @@ pub struct ZombieGuard {
     pub faults: Arc<KernelFaults>,
     pub log: Arc<dyn ActionLog>,
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
-    /// `postScanRetryDelayMs`.
     pub post_scan_retry_ms: u64,
     last_cycle_at: Mutex<HashMap<String, i64>>,
 }
 
-/// One tick row (`{ id, action, reason, ok, code }`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZombieRow {
     pub id: String,
@@ -486,7 +451,6 @@ impl ZombieGuard {
         ZombieConfig::normalize(self.records.routing().get("crag_zombie_guard"))
     }
 
-    /// `scanSlotZombies(vm, { timeoutMs })`.
     pub async fn scan(&self, vm: &JsObject, timeout_ms: u64) -> Option<ZombieScan> {
         let id = vm_id(vm);
         let r = self.scan_inner(vm, timeout_ms).await;
@@ -743,7 +707,6 @@ impl ZombieGuard {
         }
     }
 
-    /// `tick()`: at most one slot is cycled per tick.
     pub async fn tick(self: &Arc<Self>) -> Vec<ZombieRow> {
         let cfg = self.config();
         if !cfg.enabled {

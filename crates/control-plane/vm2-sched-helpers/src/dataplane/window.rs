@@ -1,7 +1,3 @@
-//! Quota window helpers on the account JSON (Node's `acc` object): the parts of
-//! pool/quota-window.mjs, pool/window-history.mjs and pool/quota-observation.mjs that header
-//! ingestion uses. Values keep JS semantics (truthiness, `Number()`, `Date.parse`, key order).
-
 use serde_json::{Map, Value, json};
 use vm2_core::jscompat_local::json::num;
 use vm2_core::jscompat_local::number::math_round;
@@ -27,17 +23,14 @@ pub fn iso(ms: f64) -> String {
     iso_millis(ms).unwrap_or_default()
 }
 
-/// `v?.[k]` on a JSON value.
 pub fn at<'a>(v: Option<&'a Value>, k: &str) -> Option<&'a Value> {
     v.and_then(|x| x.as_object()).and_then(|m| m.get(k))
 }
 
-/// `a ?? b`.
 pub fn nn(v: Option<&Value>) -> Option<&Value> {
     v.filter(|x| !x.is_null())
 }
 
-/// `x || null` as a value.
 pub fn or_null(v: Option<&Value>) -> Value {
     match v {
         Some(x) if truthy(Some(x)) => x.clone(),
@@ -45,7 +38,6 @@ pub fn or_null(v: Option<&Value>) -> Value {
     }
 }
 
-/// `String(v || '').toLowerCase()`.
 pub fn lower_or_empty(v: Option<&Value>) -> String {
     if truthy(v) {
         to_js_string(v).to_lowercase()
@@ -55,7 +47,6 @@ pub fn lower_or_empty(v: Option<&Value>) -> String {
 }
 
 fn is_digits_dec(s: &str) -> bool {
-    // /^\d+(\.\d+)?$/
     let (a, b) = match s.split_once('.') {
         Some((a, b)) => (a, Some(b)),
         None => (s, None),
@@ -65,7 +56,6 @@ fn is_digits_dec(s: &str) -> bool {
         && b.is_none_or(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit()))
 }
 
-/// `parseResetMs(reset)` (NaN when unparsable).
 pub fn parse_reset_ms(reset: Option<&Value>) -> f64 {
     match reset {
         None | Some(Value::Null) => f64::NAN,
@@ -96,7 +86,6 @@ pub fn parse_reset_ms(reset: Option<&Value>) -> f64 {
     }
 }
 
-/// `parseTimestampMs(value)` (account-quota.mjs:2929).
 pub fn parse_timestamp_ms(v: Option<&Value>) -> Option<f64> {
     match v {
         None | Some(Value::Null) => None,
@@ -106,7 +95,6 @@ pub fn parse_timestamp_ms(v: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// `windowHasData(window)`.
 pub fn window_has_data(w: Option<&Value>) -> bool {
     let Some(Value::Object(m)) = w else {
         return false;
@@ -121,7 +109,6 @@ fn empty_window(util: Value, status: Value) -> Value {
     json!({"utilization": util, "reset": null, "status": status})
 }
 
-/// `officialWindow(unified, key)`.
 pub fn official_window(unified: Option<&Value>, key: &str) -> Value {
     let off = at(at(unified, "official"), key);
     if window_has_data(off) {
@@ -135,7 +122,6 @@ pub fn official_window(unified: Option<&Value>, key: &str) -> Value {
     empty_window(json!(0), json!("active"))
 }
 
-/// `String(v || '')`.
 fn to_js_string_or_empty(v: Option<&Value>) -> String {
     if truthy(v) {
         to_js_string(v)
@@ -144,7 +130,6 @@ fn to_js_string_or_empty(v: Option<&Value>) -> String {
     }
 }
 
-/// `headerWindow(unified, key)`.
 pub fn header_window(unified: Option<&Value>, key: &str) -> Value {
     let h = at(at(unified, "headers"), key);
     if window_has_data(h) {
@@ -153,12 +138,10 @@ pub fn header_window(unified: Option<&Value>, key: &str) -> Value {
     empty_window(Value::Null, Value::Null)
 }
 
-/// `isLiftedNoResetReject(window)`.
 pub fn is_lifted_no_reset_reject(w: Option<&Value>) -> bool {
     at(w, "stale_reason").and_then(Value::as_str) == Some(REJECT_WITHOUT_RESET_EXPIRED)
 }
 
-/// `headerWindowOrEmpty(unified, key, {now})`.
 pub fn header_window_or_empty(unified: Option<&Value>, key: &str, now: f64) -> Value {
     let raw = header_window(unified, key);
     if !window_has_data(Some(&raw)) {
@@ -178,7 +161,6 @@ pub fn header_window_or_empty(unified: Option<&Value>, key: &str, now: f64) -> V
     })
 }
 
-/// `wipeElapsedWindow(window, now)`.
 pub fn wipe_elapsed_window(w: Option<&Value>, now: f64) -> Option<Value> {
     if !window_has_data(w) {
         return None;
@@ -225,7 +207,6 @@ fn is_percent_reading(v: Option<&Value>) -> bool {
     n.is_finite() && n > 1.5
 }
 
-/// quota-window.mjs `isLimited(status, utilization)`.
 pub fn is_limited(status: Option<&Value>, util: Option<&Value>) -> bool {
     let ratio = util_ratio(util);
     if is_percent_reading(util) && ratio.is_some_and(|r| r < 1.0) {
@@ -238,7 +219,6 @@ pub fn is_limited(status: Option<&Value>, util: Option<&Value>) -> bool {
     ratio.is_some_and(|r| r >= 1.0)
 }
 
-/// `isOfficialWindowLimited(window, {now})`.
 pub fn is_official_window_limited(w: &Value, now: f64) -> bool {
     if !is_limited(w.get("status"), w.get("utilization")) {
         return false;
@@ -247,7 +227,6 @@ pub fn is_official_window_limited(w: &Value, now: f64) -> bool {
     !(reset_ms.is_finite() && reset_ms <= now)
 }
 
-/// `toPercentUsed(value)`.
 pub fn to_percent_used(v: Option<&Value>) -> Option<f64> {
     match v {
         None | Some(Value::Null) => None,
@@ -269,7 +248,6 @@ pub fn to_percent_used(v: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// `rollWindowHistory(history, readings, now)`; `readings[key]` = `None` for a null reading.
 pub fn roll_window_history(
     history: Option<&Value>,
     readings: &[(&str, Option<Value>)],
@@ -324,9 +302,6 @@ pub fn roll_window_history(
     Value::Object(out)
 }
 
-/// Rolls Codex 5H / 7D `window_history` from merged quota readings (`used_*_pct` in 0–100 and
-/// `reset_*_at` ISO strings). Preserves `existing` untouched when no active future window reading
-/// is present, and transitions `current -> prev` when either cycle rolls over.
 pub fn roll_codex_window_history(
     existing: Option<&Value>,
     used_5h_pct: Option<f64>,
@@ -335,9 +310,8 @@ pub fn roll_codex_window_history(
     reset_7d_at: Option<&str>,
     now_ms: f64,
 ) -> Option<Value> {
-    // Convert Codex 0–100 percentages to [0.0, 1.0] ratios before handing to `roll_window_history`
-    // because `to_percent_used` treats any value `<= 1.0` as a ratio and multiplies by 100
-    // (which would otherwise turn 0.5% / 1% into 50% / 100% and trigger false rollovers).
+    // Convert 0-100 percentages to [0.0, 1.0] ratios because `to_percent_used` treats
+    // values <= 1.0 as ratios and multiplies by 100 (turning 0.5%/1% into 50%/100%).
     let reading = |pct: Option<f64>, reset: Option<&str>| -> Option<Value> {
         let u = pct.filter(|v| v.is_finite())?.clamp(0.0, 100.0) / 100.0;
         let r = reset.map(str::trim).filter(|s| !s.is_empty())?;
@@ -357,10 +331,6 @@ pub fn roll_codex_window_history(
     }
 }
 
-/// Detects `"5h"` / `"7d"` quota windows whose `prev` entry was newly created or advanced by
-/// [`roll_window_history`] / [`roll_codex_window_history`]. Used to trigger best-effort async
-/// sealing into `credential_window_summaries` only on real cycle rollovers (zero overhead on
-/// steady-state quota ticks).
 pub fn rolled_prev_windows(before: Option<&Value>, after: Option<&Value>) -> Vec<&'static str> {
     let mut rolled = Vec::new();
     for key in ["5h", "7d"] {
@@ -401,8 +371,7 @@ pub fn rolled_prev_windows(before: Option<&Value>, after: Option<&Value>) -> Vec
 const LABELS: [&str; 2] = ["5h", "7d"];
 const SOURCES: [(&str, &str); 2] = [("headers", "sampled_at"), ("official", "updated_at")];
 
-/// `(m[k] ||= {})` (a missing key is appended; an existing falsy one keeps its position). A truthy
-/// non-object is replaced too — in JS the writes into it would be lost; never seen in data.
+/// Preserves key position when replacing an existing falsy entry.
 pub fn obj_mut<'a>(m: &'a mut Map<String, Value>, k: &str) -> &'a mut Map<String, Value> {
     let slot = m.entry(k.to_string()).or_insert(Value::Null);
     if !slot.is_object() {
@@ -414,12 +383,10 @@ pub fn obj_mut<'a>(m: &'a mut Map<String, Value>, k: &str) -> &'a mut Map<String
     o
 }
 
-/// `unified(acc)`: `acc.unified ||= {}`.
 pub fn unified_mut(acc: &mut Map<String, Value>) -> &mut Map<String, Value> {
     obj_mut(acc, "unified")
 }
 
-/// `preserveQuotaObservationTimes(acc)`.
 pub fn preserve_quota_observation_times(acc: &mut Map<String, Value>) {
     let unified = unified_mut(acc);
     let snapshot = Value::Object(unified.clone());
@@ -443,7 +410,6 @@ pub fn preserve_quota_observation_times(acc: &mut Map<String, Value>) {
     }
 }
 
-/// `recordQuotaObservation(acc, source, label, at)`.
 pub fn record_quota_observation(
     acc: &mut Map<String, Value>,
     source: &str,
@@ -477,7 +443,6 @@ mod tests {
         assert_eq!(h1["7d"]["current"]["used_ratio"], json!(0.45));
         assert!(h1["5h"].get("prev").is_none());
 
-        // Same 5h window with 30s upstream jitter stays in `current` and updates ratio.
         let t1 = date_parse("2026-12-20T12:00:00.000Z").unwrap();
         let h2 = roll_codex_window_history(
             Some(&h1),
@@ -491,7 +456,6 @@ mod tests {
         assert_eq!(h2["5h"]["current"]["used_ratio"], json!(0.88));
         assert!(h2["5h"].get("prev").is_none());
 
-        // Next 5h cycle rolls previous into `prev`, while 7d stays current.
         let t2 = date_parse("2026-12-20T15:00:00.000Z").unwrap();
         let h3 = roll_codex_window_history(
             Some(&h2),
@@ -508,7 +472,6 @@ mod tests {
         assert_eq!(h3["5h"]["prev"]["end"], json!("2026-12-20T14:00:00.000Z"));
         assert!(h3["7d"].get("prev").is_none());
 
-        // Next 7d cycle rolls 7d previous into `prev`.
         let t3 = date_parse("2026-12-26T02:00:00.000Z").unwrap();
         let h4 = roll_codex_window_history(
             Some(&h3),
@@ -541,7 +504,6 @@ mod tests {
         assert!(h0["5h"].get("prev").is_none());
         assert!(h0["7d"].get("prev").is_none());
 
-        // Moving from 0.5% -> 2.0% and 1.0% -> 2.5% with slight reset jitter MUST NOT roll over.
         let t1 = date_parse("2026-12-20T10:15:00.000Z").unwrap();
         let h1 = roll_codex_window_history(
             Some(&h0),
@@ -557,7 +519,6 @@ mod tests {
         assert!(h1["5h"].get("prev").is_none());
         assert!(h1["7d"].get("prev").is_none());
 
-        // 100% still maps cleanly to 1.0.
         let t2 = date_parse("2026-12-20T12:00:00.000Z").unwrap();
         let h2 = roll_codex_window_history(
             Some(&h1),
