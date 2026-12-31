@@ -77,19 +77,16 @@ test('scripts/docker-entrypoint.sh fails closed with exit 78 for SQLite or unmig
     return spawnSync('sh', ['-c', snippet], { env: baseEnv, encoding: 'utf8', timeout: 5000 })
   }
 
-  // 1. Explicit VM2API_DB_DRIVER=sqlite in env -> exit 78
   const rExplicitEnv = runGuard(() => {}, { VM2API_DB_DRIVER: 'sqlite' })
   assert.equal(rExplicitEnv.status, 78, rExplicitEnv.stdout + rExplicitEnv.stderr)
   assert.match(rExplicitEnv.stderr, /upgrade --migrate-pg/)
   assert.match(rExplicitEnv.stderr, /upgrade --keep-sqlite/)
 
-  // 2. Explicit VM2API_DB_DRIVER=sqlite in .env -> exit 78
   const rExplicitFile = runGuard((d) => {
     fs.writeFileSync(path.join(d, '.env'), 'VM2API_DB_DRIVER=sqlite\n')
   })
   assert.equal(rExplicitFile.status, 78, rExplicitFile.stdout + rExplicitFile.stderr)
 
-  // 3. Unmigrated data/kin.db + compose default VM2API_DB_DRIVER=postgres with empty .env -> exit 78
   const rUnmigrated = runGuard(
     (d) => {
       fs.mkdirSync(path.join(d, 'data'), { recursive: true })
@@ -101,14 +98,12 @@ test('scripts/docker-entrypoint.sh fails closed with exit 78 for SQLite or unmig
   assert.equal(rUnmigrated.status, 78, rUnmigrated.stdout + rUnmigrated.stderr)
   assert.match(rUnmigrated.stderr, /unmigrated SQLite database detected/)
 
-  // 4. Unmigrated ARM64 .local/arm64/data/kin.db with empty .env -> exit 78
   const rArm64 = runGuard((d) => {
     fs.mkdirSync(path.join(d, '.local/arm64/data'), { recursive: true })
     fs.writeFileSync(path.join(d, '.local/arm64/data/kin.db'), 'sqlite')
   })
   assert.equal(rArm64.status, 78, rArm64.stdout + rArm64.stderr)
 
-  // 5. Migrated .env with VM2API_DB_DRIVER=postgres passes even if archived data/kin.db exists -> exit 0
   const rMigrated = runGuard(
     (d) => {
       fs.mkdirSync(path.join(d, 'data'), { recursive: true })
@@ -120,7 +115,6 @@ test('scripts/docker-entrypoint.sh fails closed with exit 78 for SQLite or unmig
   assert.equal(rMigrated.status, 0, rMigrated.stdout + rMigrated.stderr)
   assert.match(rMigrated.stdout, /GUARD_OK/)
 
-  // 6. Cloud PG DATABASE_URL in .env passes even if old data/kin.db exists -> exit 0
   const rCloud = runGuard((d) => {
     fs.mkdirSync(path.join(d, 'data'), { recursive: true })
     fs.writeFileSync(path.join(d, 'data/kin.db'), 'sqlite')
@@ -177,7 +171,6 @@ test('deploy/bluegreen/bg-deploy.sh guards PG migrations, uses --no-deps, and pr
   const script = fs.readFileSync(path.join(ROOT, 'deploy/bluegreen/bg-deploy.sh'), 'utf8')
   assert.match(script, /\/opt\/vm2api\/migrations/)
   assert.match(script, /--no-deps/)
-  // Must stop only the single vm2api container during bootstrap, never `docker compose down` (which stops postgres/redis)
   assert.doesNotMatch(script, /docker compose down --timeout 100/)
   assert.match(script, /docker stop -t 100 "\$BG_NAME"/)
 })

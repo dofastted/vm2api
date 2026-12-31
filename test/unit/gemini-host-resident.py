@@ -117,7 +117,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
     ):
         host = FixtureHost(args)
 
-        # 1. Unified pool_mode: max_concurrency == 1 MUST still enable pool_mode for NativeSession.
         probe_obj = impl.NativeAgy.__new__(impl.NativeAgy)
         probe_obj.max_concurrency = 1
         assert (None is None) is True
@@ -131,12 +130,10 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             )
             assert na_oneshot.pool_mode is False
 
-        # 2. Warm RPC starts background NativeSession and populates runtime_ready=True.
         warmed_evt = threading.Event()
         created_sessions = []
 
         def fake_native_session(h, env, purl, auth, model, **kwargs):
-            # One seat plus the extra one the plan gives returning sessions.
             s = make_fake_session(concurrency=2)
             s.model = model
             created_sessions.append(s)
@@ -155,7 +152,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             )
             assert res["warming"] is True
             assert warmed_evt.wait(timeout=3.0), "background warm worker did not start session"
-            # Wait briefly for worker to install into host.native_sessions under lock.
             deadline = time.monotonic() + 2.0
             while ENV_ID not in host.native_sessions and time.monotonic() < deadline:
                 time.sleep(0.01)
@@ -163,7 +159,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             first_session = host.native_sessions[ENV_ID]
             assert host.view(host.environments[ENV_ID])["runtime_ready"] is True
 
-            # Calling warm again while healthy is an instant no-op.
             res2 = host._request(
                 "warm",
                 {
@@ -176,14 +171,12 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             assert res2 == {"warmed": True, "runtime_ready": True, "warming": False}
             assert len(created_sessions) == 1
 
-            # 3. Idle survival: even if last_used is 10 hours ago, cleanup() NEVER kills NativeSession!
             first_session.last_used = time.monotonic() - 36000
             first_session._last_health_at = time.monotonic() - 30
             host.cleanup()
             assert host.native_sessions.get(ENV_ID) is first_session
             first_session.close.assert_not_called()
 
-            # 4. Model switch reuses the EXACT SAME NativeSession without tearing it down!
             ctx_b = {
                 "identifier": ENV_ID,
                 "env": dict(host.environments[ENV_ID]),
@@ -195,7 +188,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             assert acquired is first_session
             assert len(created_sessions) == 1
 
-            # 5. Single transient health failure does NOT kill NativeSession; only >=3 misses or exit does!
             first_session._fail_next_health = True
             first_session._last_health_at = 0.0
             host.cleanup()
@@ -204,7 +196,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             first_session.close.assert_not_called()
             first_session._fail_next_health = False
 
-            # 6. test-chat reuses resident NativeSession and does NOT stop it!
             fake_run = Mock()
             fake_run.poll.return_value = {
                 "state": "completed",
@@ -234,7 +225,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
                 assert host.native_sessions.get(ENV_ID) is first_session
                 first_session.close.assert_not_called()
 
-            # 7. Crash auto-heal: when resident session dies, cleanup() stops it and auto-warms a replacement!
             warmed_evt.clear()
             first_session._alive = False
             host.cleanup()
@@ -250,7 +240,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             assert healed is not None and healed is not first_session
             assert len(created_sessions) == 2
 
-        # Saving a plan without applying it must preserve in-flight turns on the next acquire.
         env = {**host.environments[ENV_ID], "concurrency_override": False}
         resident = make_fake_session(concurrency=3)
         ctx = {**ctx_b, "env": dict(env)}
@@ -281,7 +270,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
                 assert body["runnable_slots"] == body["max_concurrency"] == resident.max_concurrency == desired
                 scale.reset_mock()
 
-            # Returning sessions can use one extra seat without raising the plan limit.
             sticky = {**table, "gemini_pro": {**table["gemini_pro"], "sticky_overflow": 1}}
             host._request("apply-policy", {"policy": {"capacity_defaults": sticky}, "apply_capacity": False})
             assert host._acquire_native_session(ctx) is resident
@@ -291,7 +279,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             view = host.view(env)
             assert view["max_concurrency"] == 2 and view["runtime_max_concurrency"] == 3
 
-            # Direct turns have no host entry. A failed scale leaves the worker available for retry.
             host.active_infers.pop(ENV_ID)
             host._request("apply-policy", {"policy": {"capacity_defaults": table}, "apply_capacity": False})
             scale.side_effect = [(0, None), (200, {})]
@@ -306,7 +293,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             assert host._acquire_native_session(ctx) is start.return_value
             resident.close.assert_called_once()
 
-        # 8. SlotNetworkLease refcounting: sharing vm2agy<slot> + host relay + kin-egress across NativeSession & Headless.
         assert (
             impl.rewrite_proxy_endpoint("socks5h://u%401:p%3A2@192.0.2.15:1080", "198.18.252.1", 41080)
             == "socks5h://u%401:p%3A2@198.18.252.1:41080"
@@ -352,14 +338,12 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             )
             assert lease1["refcount"] == 1
             assert len(start_calls) == 1
-            # Relay mode configures netns toward the slot gateway IP (198.18.252.1:<ephemeral>).
             assert start_calls[0][1][2] == "198.18.252.1", start_calls[0][1]
             assert seen_egress_cfg[0]["proxy_url"].startswith("socks5h://")
             assert "@198.18.252.1:" in seen_egress_cfg[0]["proxy_url"] or seen_egress_cfg[0]["proxy_url"].startswith(
                 "socks5h://198.18.252.1:"
             )
 
-            # Second holder (e.g. Headless `agy models`) borrows the SAME netns + relay + egress without colliding!
             lease2 = host.acquire_slot_network(
                 0, env_dir, net, "px-1", PROXY, PROXY_DIGEST, lambda u: ["true"]
             )
@@ -367,21 +351,18 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             assert lease1["refcount"] == 2
             assert len(start_calls) == 1
 
-            # Closing Headless decrements refcount -> relay, egress & netns stay alive!
             host.release_slot_network(0, lease2)
             assert lease1["refcount"] == 1
             assert len(stop_calls) == 0
             fake_relay.kill.assert_not_called()
             fake_egress.kill.assert_not_called()
 
-            # Closing last holder tears down relay, egress & netns cleanly!
             host.release_slot_network(0, lease1)
             assert lease1["refcount"] == 0
             assert len(stop_calls) == 1
             fake_relay.kill.assert_called_once()
             fake_egress.kill.assert_called_once()
 
-        # 8b. #1622 terminal login failing-stage reporting & redaction (no proxy secrets leaked to stderr).
         import io
         prev_auth_state = host.environments[ENV_ID]["auth_state"]
         auth_secret_proxy = "socks5h://authuser:supersecretpass@192.0.2.15:1080"
@@ -422,7 +403,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             assert "192.0.2.15" not in stderr_text
         host.environments[ENV_ID]["auth_state"] = prev_auth_state
 
-        # 9. Unready NativeSession crash records exponential backoff (no 32s tight loop).
         unready = make_fake_session()
         unready._ever_ready = False
         unready._health_failures = impl.NATIVE_HEALTH_FAIL_THRESHOLD
@@ -437,11 +417,9 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             assert host._warm_backoff[ENV_ID][0] == 1
             assert host._warm_backoff[ENV_ID][1] > time.monotonic()
             spawned_names = [call.kwargs.get("name", "") for call in thread_cls.call_args_list]
-            # A worker crash does not start an independent account probe.
             assert not any(n.startswith("gemini-warm-") for n in spawned_names), spawned_names
             assert not any(n.startswith("gemini-reauth-") for n in spawned_names), spawned_names
 
-        # 10. Old account metadata must not block warmup before a pinned model test.
         host.environments[ENV_ID]["account"] = {
             "state": "ok",
             "eligibility": "verification_required",
@@ -450,7 +428,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
         host._warm_backoff = {}
         assert host._can_keep_resident(host.environments[ENV_ID]) is True
 
-        # 11. Poisoned native_diagnostic marks live session not ready and cleanup() stops it without re-warming.
         poisoned_diag = SimpleNamespace(
             poll=lambda *, final=False: "gemini_account_verification_required"
         )
@@ -468,7 +445,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             spawned_names = [call.kwargs.get("name", "") for call in thread_cls.call_args_list]
             assert not any(n.startswith("gemini-warm-") for n in spawned_names), spawned_names
 
-        # 12. refresh_account() recycles a stale/poisoned NativeSession when eligibility clears and re-warms.
         stale = make_fake_session()
         stale.native_diagnostic = poisoned_diag
         host.environments[ENV_ID]["account"] = {
@@ -486,7 +462,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             assert ENV_ID not in host.native_sessions
             sched_warm.assert_called_once_with(ENV_ID, force=True)
 
-        # 13. Terminal.relay() method must NOT be shadowed by Agy's egress_relay handle.
         fake_term_egress = Mock()
         fake_term_egress.poll.return_value = None
         fake_term_relay = Mock()
@@ -522,7 +497,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             fake_term_relay.poll.return_value = 1
             assert term.alive() is False
 
-        # NativeSession.is_alive() also tracks egress_relay.
         ns_probe = impl.NativeSession.__new__(impl.NativeSession)
         ns_probe.egress = fake_term_egress
         ns_probe.native_tui = Mock()
@@ -533,12 +507,10 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
         fake_term_relay.poll.return_value = 1
         assert ns_probe.is_alive() is False
 
-        # 14. ThreadingUnixStreamServer must configure a large listen backlog (>= 128) for burst concurrency.
         assert impl.ThreadingUnixStreamServer.request_queue_size >= 128, (
             impl.ThreadingUnixStreamServer.request_queue_size
         )
 
-        # 15. _stream_native_infer handles http.client.IncompleteRead cleanly as 502 gemini_inference_failed.
         from http.client import IncompleteRead
 
         bad_sess = make_fake_session()
@@ -566,7 +538,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
         fake_handler.send_json_error.assert_called_once_with(502, "gemini_inference_failed")
         bad_conn.close.assert_called_once()
 
-        # 16. proxy_config accepts HTTP + domain proxies while rejecting localhost/loopback/IPv6/numeric-TLD.
         assert impl.proxy_config("http://user:pw@192.0.2.20:8080") == ("192.0.2.20", "8080")
         assert impl.proxy_config("http://proxy.example.com") == ("proxy.example.com", "80")
         assert impl.proxy_config("socks5://proxy.example.com:1080") == ("proxy.example.com", "1080")
@@ -589,8 +560,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             except impl.Failure as err:
                 assert err.status == 400
 
-        # 17. acquire_slot_network writes egress_options (domain_forward/dns_empty_types/dns_upstream)
-        #     into egress.json and recycles the lease when egress_options change.
         egress_cfgs = []
 
         def fake_start_net_opts(lease_dir, network):
@@ -632,21 +601,18 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             assert egress_cfgs[0]["dns_empty_types"] == [64, 65]
             assert egress_cfgs[0]["dns_upstream"] == "https://8.8.8.8/dns-query"
             assert egress_cfgs[0]["proxy_url"].startswith("http://u:p@198.18.252.5:")
-            # Matching egress_options reuses existing lease.
             l1_reuse = host.acquire_slot_network(
                 1, env_dir, net, "px-http", http_proxy, http_hash, lambda u: ["true"], egress_options=opts_a
             )
             assert l1_reuse is l1
             host.release_slot_network(1, l1_reuse)
             host.release_slot_network(1, l1)
-            # Different egress_options creates fresh lease with updated egress.json.
             l2 = host.acquire_slot_network(
                 1, env_dir, net, "px-http", http_proxy, http_hash, lambda u: ["true"], egress_options=opts_b
             )
             assert l2 is not l1
             assert "domain_forward" not in egress_cfgs[1]
             assert egress_cfgs[1]["dns_empty_types"] == [64, 65]
-            # Persistent per-environment egress.log is wired into egress.json & persists after lease release.
             expected_log = env_dir / "egress-logs" / "egress.log"
             assert egress_cfgs[0]["log_file"] == str(expected_log)
             assert egress_cfgs[0]["log_max_bytes"] == impl.EGRESS_LOG_MAX_BYTES
@@ -656,8 +622,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             host.release_slot_network(1, l2)
             assert expected_log.is_file(), "egress.log must persist after ephemeral lease_dir teardown"
 
-        # 18. kin-egress stdout/stderr routed to persistent egress.log (never DEVNULL),
-        #     upgrade-safe on existing slot dirs, and size-bounded rotation works cleanly.
         existing_slot_dir = directory / ("gemini-" + "b" * 24)
         existing_slot_dir.mkdir(mode=0o711)
         assert not (existing_slot_dir / "egress-logs").exists()
@@ -665,7 +629,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
 
         def capture_popen(*args, **kwargs):
             popen_kwargs_seen.append(dict(kwargs))
-            # Verify the fd passed to kin-egress is genuinely writable (not DEVNULL).
             if len(popen_kwargs_seen) == 2:
                 assert isinstance(kwargs["stderr"], int) and kwargs["stderr"] >= 0
                 assert kwargs["stdout"] == kwargs["stderr"]
@@ -689,7 +652,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             assert log_file.read_text(encoding="utf-8") == "kin-egress test error line\n"
             host.release_slot_network(2, l_log)
 
-        # Rotation when existing egress.log exceeds max_bytes on next launch.
         with patch.object(impl.os, "chown"):
             log_file.write_bytes(b"a" * 128)
             fd1 = impl._open_egress_log_fd(log_file, 2016, max_bytes=64, max_backups=2)
@@ -706,7 +668,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             assert (existing_slot_dir / "egress-logs" / "egress.log.2").read_bytes() == b"a" * 128
             assert not (existing_slot_dir / "egress-logs" / "egress.log.3").exists()
 
-            # Symlinked egress.log is rejected fail-closed.
             sym_env = directory / ("gemini-" + "c" * 24)
             (sym_env / "egress-logs").mkdir(parents=True)
             (sym_env / "egress-logs" / "egress.log").symlink_to(directory / "outside.log")
@@ -716,7 +677,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             except OSError:
                 pass
 
-        # 19. terminal-start enforces proxy_sha256 when provided, and commit_login_terminal drops shard & backoff state.
         try:
             host._request(
                 "terminal-start",

@@ -1,6 +1,3 @@
-// `install.sh prepare-gemini` and the exit helper of the Gemini host: the copy under
-// /usr/local/lib/vm2api-gemini/bin follows the release pin, and the unit keeps pointing where
-// it pointed. Runs prepare_gemini_host itself with systemd and downloads stubbed (Linux).
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'

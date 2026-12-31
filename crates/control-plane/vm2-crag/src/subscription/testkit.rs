@@ -1,6 +1,3 @@
-//! A host for tests, in memory: its slots, their license directories and a CRAG Authority that
-//! signs an H2 roster (credit, bind, release). Nothing here decides what the subscription does.
-
 use super::{
     BoxFut, HostSubscription, ReadyOpts, RuntimeEntry, RuntimeSnapshot, SnapshotArgs,
     SubscriptionConfig, SubscriptionHost,
@@ -33,15 +30,10 @@ pub(crate) enum MockFault {
 #[derive(Default)]
 struct State {
     slots: Vec<Value>,
-    /// Slot license directories: vm id → permit.
     permits: BTreeMap<String, String>,
-    /// Slots holding a permit issued for a different controller (`license_binding_mismatch`).
     foreign_permits: std::collections::BTreeSet<String>,
-    /// Slots whose permit directory is temporarily unreadable (C-01 guard).
     unreadable_permits: std::collections::BTreeSet<String>,
-    /// Remote nodes currently unreachable.
     offline_nodes: std::collections::BTreeSet<String>,
-    /// Published remote grants: `(kind, vm_id, force)` where kind is `"cluster"` or `"kvm"`.
     published: Vec<(String, String, bool)>,
     offline: bool,
     slot_limit: u64,
@@ -50,13 +42,9 @@ struct State {
     roster: Vec<(String, RosterEntry)>,
     issued: u64,
     calls: Vec<String>,
-    /// `(action, host_id)` of every Authority call in order.
     call_hosts: Vec<(String, String)>,
-    /// Host IDs owned by another machine: Authority rejects any request for them with 403 `auth_forbidden`.
     forbidden_hosts: std::collections::HashSet<String>,
-    /// When true, every Authority call returns 403 `auth_forbidden` regardless of `host_id`.
     reject_all_forbidden: bool,
-    /// Optional fault injected for all Authority calls (takes precedence over normal answer).
     fault: Option<MockFault>,
 }
 
@@ -73,12 +61,10 @@ fn id(vm: &Value) -> String {
     vm["id"].as_str().unwrap().to_string()
 }
 
-/// `dataplane` is what the production host resolves: `crag`, or `wrap` for `cli-node`.
 pub(crate) fn slot(id: &str, dataplane: &str, status: &str, since: i64) -> Value {
     json!({ "id": id, "status": status, "dataplane": dataplane, "since": since })
 }
 
-/// A remote cluster node slot (`runtime_type`: `"docker"` or `"kvm"`).
 pub(crate) fn node_slot(
     id: &str,
     node_id: &str,
@@ -98,7 +84,6 @@ pub(crate) fn node_slot(
 }
 
 impl World {
-    /// A fresh host with a machine id and no rights, and its subscription.
     pub(crate) fn new(
         name: &str,
         slots: Vec<Value>,
@@ -123,7 +108,6 @@ impl World {
         (world, sub, clock, dir)
     }
 
-    /// One control-plane process over `dir`.
     pub(crate) fn process(
         self: &Arc<Self>,
         dir: &Path,
@@ -159,7 +143,6 @@ impl World {
         self.state.lock().unwrap()
     }
 
-    /// The Authority now holds rights for `limit` slots of this host.
     pub(crate) fn credit(&self, limit: u64) {
         let mut s = self.state();
         s.slot_limit = limit;
@@ -260,14 +243,12 @@ impl World {
         self.slots().into_iter().find(|v| v["id"] == vm).unwrap()
     }
 
-    /// The slots the Authority has a seat for.
     pub(crate) fn seated(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.state().roster.iter().map(|r| r.0.clone()).collect();
         ids.sort();
         ids
     }
 
-    /// `action` or `action:<machine code>` of every Authority call so far.
     pub(crate) fn calls(&self) -> Vec<String> {
         self.state().calls.clone()
     }
@@ -544,7 +525,6 @@ impl LicenseBackend for World {
             issuer_id: "b".repeat(64),
         })
     }
-    /// Valid while the stored roster names the slot's permit.
     fn get_license(&self, vm: &Value, _: bool) -> LicenseView {
         let vm_id = id(vm);
         let (permit, foreign) = {

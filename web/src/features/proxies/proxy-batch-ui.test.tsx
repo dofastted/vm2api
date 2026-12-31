@@ -9,7 +9,13 @@ import { ProxyBatchDialog } from './proxy-batch-dialog'
 import { proxyBatchPermissions } from './proxy-batch-model'
 import { ProxyEditDialog } from './proxy-edit-dialog'
 import { proxyMatchesAccount } from './proxy-gemini-seats'
-import { createProxyHover } from './proxy-hover'
+import {
+  bindVmDragCleanup,
+  createProxyHover,
+  findLocateTargetIndex,
+  PROXY_DESKTOP_ROW_HEIGHT,
+  scheduleLocateRequest,
+} from './proxy-hover'
 import { ProxyList } from './proxy-list'
 import {
   ANTHROPIC_TEXT_CLS,
@@ -369,7 +375,6 @@ describe('Anthropic batch bar button', () => {
       expect(button?.props.disabled).toBe(true)
     }
     expect(barTree([v6Row]).button?.props.title).toContain('策略限制')
-    // 节点本机行不再是不能检测的原因，禁用提示里不该再出现它。
     expect(barTree([v6Row]).button?.props.title).not.toContain('节点')
     expect(barTree([]).button?.props.title).toContain('请先选择')
   })
@@ -453,7 +458,6 @@ describe('Anthropic batch dialog (confirm phase)', () => {
       />
     )
     expect(html).toContain('批量检测 Anthropic 连通性')
-    // 节点本机行与普通代理一样被检测，只有策略屏蔽的 IPv6 行被跳过。
     expect(html).toContain('本次将对 2 条代理执行')
     expect(html).toContain('已自动跳过 1 条')
     expect(html).toContain('IPv6 出口已关闭')
@@ -498,7 +502,6 @@ describe('Anthropic action in the expanded row detail', () => {
         actions={{ ...noopActions, onAnthropicProbe: () => undefined }}
       />
     )
-  // 按按钮逐个切开，再取含「测 Anthropic」的那一个的开标签。
   const buttonTag = (html: string) =>
     html
       .split('<button')
@@ -601,22 +604,18 @@ describe('Anthropic badge in the proxy list', () => {
 
   it('renders one badge per row in the right state, with a slow marker only past 1000ms', () => {
     const html = wrap(<ProxyList {...props} />)
-    // fast、slow、edge、mid、节点本机行：都是检测结果。
     expect(count(html, 'data-anthropic-state="ok"')).toBe(5)
     expect(count(html, 'data-anthropic-state="failed"')).toBe(1)
     expect(count(html, 'data-anthropic-state="idle"')).toBe(1)
     expect(count(html, 'data-anthropic-state="unsupported"')).toBe(1)
-    // 只有 1500ms 的那一行标慢；1000ms（边界）与 490ms（真实常态）不标。
     expect(count(html, 'data-slow="true"')).toBe(1)
     expect(html).toContain('120ms')
     expect(html).toContain('1500ms')
     expect(html).toContain('1000ms')
     expect(html).toContain('490ms')
     expect(html).toContain('证书')
-    // 节点本机行显示自己的读数；被策略屏蔽的行不显示旧结果。
     expect(html).toContain('>50ms<')
     expect(html).not.toContain('>60ms<')
-    // 「暂不支持」只给被策略屏蔽的那一行；节点本机行不再有这类字样。
     expect(count(html, '暂不支持检测：')).toBe(1)
     expect(count(html, '连通性：暂不支持，')).toBe(1)
     expect(html).toContain('暂不支持检测：IPv6 出口已关闭')
@@ -651,7 +650,6 @@ describe('Anthropic badge in the proxy list', () => {
         pending={{ ...emptyPending, anthropic: 'px-slow' }}
       />
     )
-    // 触发按钮上 aria-busy 与 aria-label 的先后随渲染顺序变，所以按标签整体判。
     const busyMenus = html
       .split('<li id="proxy-row-')
       .slice(1)
@@ -668,7 +666,6 @@ describe('Anthropic badge in the proxy list', () => {
 
   it('adds a header cell and a grid track together, at both widths', () => {
     const html = wrap(<ProxyList {...props} />)
-    // 图标自带 <title>Anthropic</title>，所以认表头的 <span>。
     expect(html).toMatch(/<span[^>]*>Anthropic<\/span>/)
     const templates = (cls: string) =>
       [...cls.matchAll(/grid-cols-\[(.*?)\]/g)].map((m) => {
@@ -688,13 +685,10 @@ describe('Anthropic badge in the proxy list', () => {
       const [narrow, wide] = templates(cls)
       expect(narrow.n).toBe(n)
       expect(wide.n).toBe(n)
-      // 只有 Anthropic 列在两档之间变宽，其余列保持不动。
       const diff = narrow.cols.flatMap((c, i) =>
         c === wide.cols[i] ? [] : [[c, wide.cols[i]]]
       )
       expect(diff).toEqual([['36px', '80px']])
-      // Header and rows are separate grids: an `auto` track is 0px in the header and
-      // ~56px in a row, so the fr tracks differ and rows drift left of the header.
       expect(narrow.cols.some((c) => c === 'auto')).toBe(false)
       expect(wide.cols.some((c) => c === 'auto')).toBe(false)
     }
@@ -702,12 +696,9 @@ describe('Anthropic badge in the proxy list', () => {
 
   it('keeps the Anthropic header cell in the grid flow while its text is screen-reader only', () => {
     const html = wrap(<ProxyList {...props} />)
-    // `sr-only` is absolutely positioned: as a direct grid child it would drop out of
-    // the grid and shift every later header one track left (席位 wrapping at ~1180px).
     const tag = (html.match(/<span[^>]*data-anthropic-head[^>]*>/) ?? [''])[0]
     expect(tag).not.toBe('')
     expect(tag).not.toContain('sr-only')
-    // The demoted text sits inside that in-flow cell, not beside it.
     expect(html).toMatch(
       new RegExp(
         `data-anthropic-head[^>]*>(?:(?!</span></span>).)*<span class="${ANTHROPIC_TEXT_CLS.replace(/[/@:]/g, '\\$&')}">Anthropic</span></span>`
@@ -718,7 +709,6 @@ describe('Anthropic badge in the proxy list', () => {
   it('shows the badge text in card layout and below @5xl only for screen readers', () => {
     const html = wrap(<ProxyList {...props} />)
     expect(ANTHROPIC_TEXT_CLS).toBe('@3xl/plist:@max-5xl/plist:sr-only')
-    // 表头与徽章读数共用同一个降级类，宽屏与卡片排布不受影响。
     expect(
       html.split(`class="${ANTHROPIC_TEXT_CLS}"`).length - 1
     ).toBeGreaterThanOrEqual(1 + rows.length)
@@ -784,7 +774,6 @@ describe('Round-2 proxy UX and a11y fixes', () => {
         }}
       />
     )
-    // 行容器不再整体可点，折叠时 aria-controls 不指向未挂载节点，且槽位格不裁剪触控热区
     const rowTags = [...listHtml.matchAll(/<div role="row"[^>]*>/g)].map(
       (m) => m[0]
     )
@@ -800,7 +789,6 @@ describe('Round-2 proxy UX and a11y fixes', () => {
     expect(chipCell).toContain('flex-wrap')
     expect(chipCell).toContain('pointer-coarse:gap-5')
 
-    // 多绑定（1、2、3 个槽位，long-slot-name-*）渲染独立可截断链接、+N 与绑定按钮且不压塌链接热区
     const multiVms = [1, 2, 3, 4].map((n) => ({
       id: `vm-${n}`,
       name: `long-slot-name-${n}`,
@@ -859,7 +847,6 @@ describe('Round-2 proxy UX and a11y fixes', () => {
         actions={{ ...noopActions, onAnthropicProbe: () => undefined }}
       />
     )
-    // 禁用态测通（行内）和测 Anthropic（详情）外层均带 tabindex="0" 以支持键盘聚焦阅读 Tooltip 原因
     expect(blockedDetail).toMatch(
       /<span[^>]*tabindex="0"[^>]*>[\s\S]*?<button[^>]*disabled=""[^>]*>[\s\S]*?测 Anthropic/
     )
@@ -940,5 +927,191 @@ describe('Round-2 proxy UX and a11y fixes', () => {
     )
     expect(editHtml).toContain('编辑代理')
     expect(editHtml).toContain('保存修改')
+  })
+
+  it('virtualizes large proxy lists instead of mounting all 1000 rows into DOM', () => {
+    const many: VmProxySnap[] = Array.from({ length: 1000 }, (_, i) => ({
+      id: `px-scale-${String(i).padStart(4, '0')}`,
+      label: `US-${i}`,
+      host: `198.51.${Math.floor(i / 250)}.${(i % 250) + 1}`,
+      port: 1080,
+      status: 'ok',
+      enabled: true,
+      bound_vm_ids: [],
+    }))
+    const html = wrap(
+      <ProxyList
+        all={many}
+        rows={many}
+        vms={[]}
+        vmById={new Map()}
+        ownerOf={new Map()}
+        poolLimit={5}
+        query=''
+        onQuery={() => undefined}
+        filter='all'
+        onFilter={() => undefined}
+        regionText=''
+        onClearRegion={() => undefined}
+        sortKey='status'
+        sortDir='asc'
+        onSort={() => undefined}
+        onSortKey={() => undefined}
+        onSortDir={() => undefined}
+        hover={createProxyHover()}
+        dragVm=''
+        pending={emptyPending}
+        actions={noopActions}
+      />
+    )
+    const mountedRows = html.match(/id="proxy-row-px-scale-/g)?.length ?? 0
+    expect(mountedRows).toBeGreaterThan(0)
+    expect(mountedRows).toBeLessThan(80)
+    expect(html).toContain('1000 条')
+    expect(html).toContain(
+      'role="table" aria-label="代理列表" aria-rowcount="1001"'
+    )
+    expect(html).toContain('role="row" aria-rowindex="1"')
+    expect(html).toContain('role="row" aria-rowindex="2"')
+    expect(html).toContain('role="row" aria-rowindex="3"')
+
+    const small = many.slice(0, 12)
+    const smallHtml = wrap(
+      <ProxyList
+        all={small}
+        rows={small}
+        vms={[]}
+        vmById={new Map()}
+        ownerOf={new Map()}
+        poolLimit={5}
+        query=''
+        onQuery={() => undefined}
+        filter='all'
+        onFilter={() => undefined}
+        regionText=''
+        onClearRegion={() => undefined}
+        sortKey='status'
+        sortDir='asc'
+        onSort={() => undefined}
+        onSortKey={() => undefined}
+        onSortDir={() => undefined}
+        hover={createProxyHover()}
+        dragVm=''
+        pending={emptyPending}
+        actions={noopActions}
+      />
+    )
+    expect(smallHtml.match(/id="proxy-row-px-scale-/g)?.length).toBe(12)
+    expect(smallHtml).toContain('aria-rowcount="13"')
+    expect(smallHtml).toContain('aria-rowindex="13"')
+  })
+
+  it('waits for deferred rows, survives canceled rAF, and deduplicates only after scrolling runs', () => {
+    const handledSeq = { current: 0 }
+    const req = { id: 'px-target', seq: 1 }
+    const filtered: VmProxySnap[] = [{ id: 'px-other' } as VmProxySnap]
+    const full: VmProxySnap[] = [
+      { id: 'px-other' } as VmProxySnap,
+      { id: 'px-target' } as VmProxySnap,
+    ]
+    const frames = new Map<number, () => void>()
+    let nextFrameId = 1
+    const scheduleFrame = (cb: () => void) => {
+      const id = nextFrameId++
+      frames.set(id, cb)
+      return id
+    }
+    const cancelFrame = (id: number) => {
+      frames.delete(id)
+    }
+    const onLocate = vi.fn()
+
+    expect(findLocateTargetIndex(req, filtered, handledSeq.current)).toBe(-1)
+    expect(
+      scheduleLocateRequest(
+        req,
+        filtered,
+        handledSeq,
+        onLocate,
+        scheduleFrame,
+        cancelFrame
+      )
+    ).toBeUndefined()
+    expect(handledSeq.current).toBe(0)
+
+    const cancelFirst = scheduleLocateRequest(
+      req,
+      full,
+      handledSeq,
+      onLocate,
+      scheduleFrame,
+      cancelFrame
+    )
+    expect(cancelFirst).toBeTypeOf('function')
+    expect(handledSeq.current).toBe(0)
+    cancelFirst?.()
+    expect(frames.size).toBe(0)
+    expect(onLocate).not.toHaveBeenCalled()
+
+    const cancelSecond = scheduleLocateRequest(
+      req,
+      full,
+      handledSeq,
+      onLocate,
+      scheduleFrame,
+      cancelFrame
+    )
+    expect(cancelSecond).toBeTypeOf('function')
+    expect(handledSeq.current).toBe(0)
+    for (const cb of Array.from(frames.values())) cb()
+    expect(onLocate).toHaveBeenCalledTimes(1)
+    expect(onLocate).toHaveBeenCalledWith(1, 'px-target')
+    expect(handledSeq.current).toBe(1)
+
+    expect(
+      scheduleLocateRequest(
+        req,
+        full,
+        handledSeq,
+        onLocate,
+        scheduleFrame,
+        cancelFrame
+      )
+    ).toBeUndefined()
+    expect(onLocate).toHaveBeenCalledTimes(1)
+    expect(PROXY_DESKTOP_ROW_HEIGHT).toBeGreaterThanOrEqual(52)
+  })
+
+  it('clears dragged VM on dragend, drop, Escape, and button-released pointermove', () => {
+    const listeners = new Map<string, Set<(e: Event) => void>>()
+    const target = {
+      addEventListener: (type: string, fn: (e: Event) => void) => {
+        const set = listeners.get(type) ?? new Set()
+        set.add(fn)
+        listeners.set(type, set)
+      },
+      removeEventListener: (type: string, fn: (e: Event) => void) => {
+        listeners.get(type)?.delete(fn)
+      },
+    }
+    const emit = (type: string, init: Record<string, unknown> = {}) => {
+      for (const fn of listeners.get(type) ?? []) fn(init as unknown as Event)
+    }
+    const onClear = vi.fn()
+    const detach = bindVmDragCleanup(target, onClear)
+
+    emit('pointermove', { buttons: 1 })
+    emit('keydown', { key: 'a' })
+    expect(onClear).not.toHaveBeenCalled()
+
+    emit('pointermove', { buttons: 0 })
+    emit('keydown', { key: 'Escape' })
+    emit('dragend')
+    emit('drop')
+    expect(onClear).toHaveBeenCalledTimes(4)
+
+    detach()
+    emit('dragend')
+    expect(onClear).toHaveBeenCalledTimes(4)
   })
 })

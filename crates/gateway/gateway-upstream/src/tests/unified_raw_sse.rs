@@ -355,8 +355,6 @@ async fn converted_stream_keepalive_survives_empty_events() {
     check_stream_keepalive(true).await;
 }
 
-/// The upstream connection drops after content went out. A Chat client gets one explicit error;
-/// an Anthropic client gets a plain EOF, which Claude Code retries by itself. Neither may look done.
 #[tokio::test]
 async fn upstream_cut_after_content_never_looks_complete() {
     for (convert, cut) in [(false, true), (true, true), (true, false)] {
@@ -378,7 +376,6 @@ async fn upstream_cut_after_content_never_looks_complete() {
                 }
             }
             if cut {
-                // Closes the socket inside the chunked body: a transport error, not a clean EOF.
                 server.abort();
             } else {
                 chunks.send(Bytes::from_static(b"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")).await.unwrap();
@@ -456,7 +453,6 @@ async fn raw_sse_malformed_first_frame_is_upstream_502() {
 
 #[tokio::test]
 async fn converted_stream_logs_content_and_timeout_seen_only_at_eof() {
-    // 最后一帧故意不发空行，只有 EOF 才会解码。不开翻译也必须记录原事件。
     for timeout in [false, true] {
         let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
         let (runner, _engine, _auth, logs) = raw_sse_runner(url, SseMode::Realtime, false);
@@ -470,7 +466,6 @@ async fn converted_stream_logs_content_and_timeout_seen_only_at_eof() {
         let UnifiedExecutionOutcome::Stream(response) = response else {
             panic!("expected converted SSE");
         };
-        // 拉开首字节和首个正文事件的时间，避免首字节兜底值也能通过。
         tokio::time::sleep(Duration::from_millis(20)).await;
         let tail = if timeout {
             "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"stream_timeout\",\"message\":\"timeout\"}}"
@@ -509,7 +504,6 @@ async fn raw_sse_finish_disconnect_logs_cancelled_and_bills_only_observed_usage(
     assert_raw_first_frame(&mut response).await;
     drop(response.body_rx);
 
-    // No blank delimiter: push_chunk buffers this valid frame; only finish tries to send it.
     chunks
         .send(Bytes::from_static(
             b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}",
@@ -536,8 +530,6 @@ async fn raw_sse_finish_disconnect_logs_cancelled_and_bills_only_observed_usage(
     assert_eq!(attempt.upstream_status, Some(200));
     assert_eq!(attempt.ttft_ms, usage[0].first_byte_ms);
     assert!(attempt.usage_json.is_none());
-    // #4497: a client disconnect is logged as cancelled (never success) and bills only the
-    // usage the upstream already reported (message_start input_tokens=100); nothing is invented.
     assert_eq!(usage[0].input_tokens, 100);
     assert_eq!(usage[0].output_tokens, 0);
     let deltas = auth.deltas.lock().unwrap();
@@ -564,8 +556,6 @@ async fn raw_sse_finish_malformed_tail_penalizes_upstream_and_logs_incomplete() 
 
     assert_eq!(engine.health().active_leases, 0);
     assert_eq!(engine.node_health_snapshot("api_endpoint:ep1").3, 1);
-    // #4497: a malformed tail is an incomplete stream (never verified success); only the usage
-    // the upstream already reported is retained and billed.
     let usage = logs.usage.lock().unwrap();
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].final_state.as_deref(), Some("incomplete"));
@@ -742,7 +732,6 @@ async fn sse_guard_after_commit_respects_reasoning_extraction_device_threshold()
                     .unwrap();
             assert_eq!(*gate.bans.lock().unwrap(), [400]);
             assert_eq!(*gate.replay.lock().unwrap(), [400]);
-            // A session-only record must not bypass the distinct-session threshold.
             assert_eq!(
                 *gate.device_trusted.lock().unwrap(),
                 [message == POLICY_MESSAGE]
@@ -807,8 +796,6 @@ async fn raw_sse_verified_failed_completion_sends_error_without_success_or_billi
             );
         }
         if native_handoff {
-            // Validation can accept the terminal metadata even though a public error
-            // caused the Verified processor to discard all buffered output.
             first_chunk.extend_from_slice(MESSAGE_END);
             first_chunk.extend_from_slice(
                 b"event: kin_provider_result\ndata: {\"type\":\"kin_provider_result\",\"schema_version\":2,\"provider_complete\":true,\"usage_complete\":true,\"http_status\":200,\"message_id\":\"msg_raw\",\"model\":\"claude-sonnet-4-6\",\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":100,\"output_tokens\":2}}\n\n",
@@ -1150,7 +1137,6 @@ async fn claude_native_fidelity_public_frames_only() {
         false,
     );
     let response = raw_response(&runner, "native-fields").await;
-    // The fixture injects heartbeats every 120 ms on ordinary streams.
     tokio::time::sleep(Duration::from_millis(300)).await;
     chunks.send(Bytes::from_static(MESSAGE_END)).await.unwrap();
     drop(chunks);
@@ -1186,7 +1172,6 @@ async fn claude_native_boundary_recorded_unknown_events() {
 #[tokio::test]
 async fn claude_native_boundary_transport_cut_keeps_public_prefix_incomplete() {
     let fragment = b"data: {\"type\":\"content_block_";
-    // Keep the chunked response open until the client sees the committed frame.
     let (url, _chunks, server) =
         gated_endpoint(Bytes::from([MESSAGE_START, fragment].concat())).await;
     let (runner, engine, auth, logs) = endpoint_runner(
@@ -1255,7 +1240,6 @@ async fn claude_native_boundary_trailing_data_fragment() {
 #[tokio::test]
 async fn claude_native_boundary_gzip() {
     use base64::Engine as _;
-    // gzip.compress(MESSAGE_START + MESSAGE_END, mtime=0), split inside the gzip header.
     let encoded = base64::engine::general_purpose::STANDARD
         .decode("H4sIAAAAAAAC/3WQwWrDMAyG73mKonMM6Sg9+FXGMKIWITS1giS3lJJ3n9yx0m70ZKTffPokOlOxuDmRKo6U1FCsy2gYNzew60IQ4SWE/reGeIMpt1zHJHhpCWeavXOYsWYKyqWQhV3YeyY8NxiqTg4qDXTgYj4e4udXD/XBLEu1ZHykohC3w9ADV3vuDevqPLykE8qRxKleBFUKQqO43cQF1q6j1+XczfDdcvfQnX5e11DjJQmhL+HfqORkVRz7ZPpH62P9P7NR3t+Tl6b5DZeA5k+EAQAA")
         .unwrap();
@@ -1316,7 +1300,6 @@ async fn assert_caller_entity(expected: Vec<u8>, gzip: Option<Vec<u8>>) {
     } else {
         &expected[split..]
     };
-    // Do not print a 17 MiB assertion diff on failure.
     assert_eq!(body.len(), expected.len(), "bytes after the initial read");
     assert!(
         body == expected,
@@ -1546,7 +1529,6 @@ async fn check_verified_quota_read(account_key: &str) {
         "{outcome:?}"
     );
     body["messages"][0]["content"] = json!("b".repeat(360_000));
-    // The only slot is guarded: PANEL_API answers a local 429 `quota_guard_request_too_large`.
     let outcome = runner
         .execute_unified(request("changed", &body))
         .await
@@ -1561,7 +1543,6 @@ async fn check_verified_quota_read(account_key: &str) {
     server.abort();
 }
 
-/// Two Claude slots in the critical band (5h / 7d) plus a member whose node left the snapshot.
 fn large_cold_guard_engine(vm1_max_concurrency: u32) -> Arc<SchedulerEngine> {
     let engine = sample_engine_with_claude_vm();
     let mut config = engine.config_snapshot().raw.clone();
@@ -1669,7 +1650,6 @@ async fn large_cold_guard_on_every_live_slot_returns_local_429_and_logs_it() {
 #[tokio::test]
 async fn large_cold_guard_with_busy_machine_home_stays_retryable_pool_exhausted() {
     let engine = large_cold_guard_engine(1);
-    // Bind machine m1 to vm1 and keep vm1 at 1/1 so it spills out of `order`.
     let held = engine
         .acquire(AcquireRequest {
             request_id: "hold-vm1".into(),

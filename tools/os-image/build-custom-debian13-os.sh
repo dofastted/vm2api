@@ -1,14 +1,4 @@
 #!/usr/bin/env bash
-# Deterministic dual-track builder for the Custom Debian 13 (Trixie) OS rootfs.
-# Produces:
-#   1. OCI image tarball / tag: kin-os-debian:13-baked (lean, kernel-free)
-#   2. Read-only compressed KVM rootfs + bootable 6.12 LTS kernel/initrd:
-#      kin-kvm-debian-13.erofs + vmlinuz + initrd.img
-#
-# Intended to run inside a debian:trixie-slim build container (or auto-delegated
-# into one via --docker-wrap). Uses mmdebstrap for reproducible builds, eliminates
-# glibc239/, bakes the Self-Probe-safe /etc/claude-code/managed-settings.json, and
-# runs tools/os-image/verify-os-image-secrets.mjs as a mandatory fail-closed gate.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -237,7 +227,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Dual-track shared baseline package list (must stay aligned with docker/kin-os/debian-13/Dockerfile).
 BASE_PKGS="bash,bubblewrap,ca-certificates,curl,file,git,iproute2,jq,less,locales,ncurses-term,nftables,openssh-client,procps,python3,ripgrep,socat,tzdata,util-linux"
 
 log "bootstrapping deterministic Debian 13 (${SUITE}/${ARCH}) rootfs via mmdebstrap..."
@@ -258,17 +247,13 @@ mmdebstrap \
   "${ROOTFS_DIR}" \
   "${MIRROR}"
 
-# Install Self-Probe-safe read-only managed-settings baseline and OS identity markers.
 install -m 0644 -o root -g root "$MANAGED_SETTINGS_SRC" "${ROOTFS_DIR}/etc/claude-code/managed-settings.json"
 printf '%s\n' 'debian-13' > "${ROOTFS_DIR}/etc/kin-os"
-# Claude Code version dynamically follows the active CRAG release via /opt/kin/store/claude/current.
 printf '%s\n' 'claude-code=store-managed' > "${ROOTFS_DIR}/etc/kin-claude"
 rm -f "${ROOTFS_DIR}/etc/claude-code/CLAUDE.md"
 
 ensure_regular_etc_targets() {
   local root=$1
-  # Replace Debian symlinks (/etc/os-release, /etc/localtime) with regular 0644 placeholder files
-  # so Docker :ro bind mounts and RO EROFS guest bind mounts never follow symlinks or pollute tzdata.
   if [ -e "${root}/usr/lib/os-release" ]; then
     cp -L "${root}/usr/lib/os-release" "${root}/etc/.os-release.reg"
     rm -f "${root}/etc/os-release"
@@ -314,7 +299,6 @@ if [ "$TARGET" = "erofs" ] || [ "$TARGET" = "both" ]; then
     EROFS_EXTRA_PKGS+=(initramfs-tools "linux-image-${ARCH}")
   fi
   log "installing EROFS KVM packages (${EROFS_EXTRA_PKGS[*]}) inside chroot..."
-  # Ensure APT resolves DNS inside chroot and prevent services (e.g. sshd) from starting during package postinst.
   if [ -r /etc/resolv.conf ]; then
     cp -L /etc/resolv.conf "${ROOTFS_DIR}/etc/resolv.conf"
   fi
@@ -350,7 +334,6 @@ EOF
   umount -l "${ROOTFS_DIR}/dev" "${ROOTFS_DIR}/sys" "${ROOTFS_DIR}/proc"
   rm -f "${ROOTFS_DIR}/usr/sbin/policy-rc.d"
 
-  # Security redline: NEVER bake static SSH host private keys into the read-only EROFS image.
   rm -f "${ROOTFS_DIR}"/etc/ssh/ssh_host_*_key* "${ROOTFS_DIR}"/etc/ssh/ssh_host_*
   if [ -n "$(find "${ROOTFS_DIR}/etc/ssh" -maxdepth 1 -name 'ssh_host_*' -print -quit 2>/dev/null)" ]; then
     die "failed to scrub /etc/ssh/ssh_host_* from EROFS rootfs"
@@ -397,13 +380,11 @@ EOF
     done
     log "exported kernel (${VMLINUZ_SRC##*/}) -> ${KERNEL_OUT} and verified initrd -> ${INITRD_OUT}"
 
-    # Trim /boot kernel/initrd copies from EROFS (QEMU loads -kernel/-initrd from host; /usr/lib/modules stays).
     rm -f "${ROOTFS_DIR}"/boot/vmlinuz-* "${ROOTFS_DIR}"/boot/initrd.img-* "${ROOTFS_DIR}"/boot/System.map-* "${ROOTFS_DIR}"/boot/config-*
   fi
 
   rm -rf "${ROOTFS_DIR}/var/lib/apt/lists/"* "${ROOTFS_DIR}/var/cache/apt/archives/"* "${ROOTFS_DIR}/usr/share/doc/"* "${ROOTFS_DIR}/usr/share/man/"*
 
-  # Stage lightweight PID 1 init + authenticated RPC agent + fallback TCP relay + RO EROFS mountpoints.
   install -d -m 0755 -o root -g root \
     "${ROOTFS_DIR}/usr/local/sbin" \
     "${ROOTFS_DIR}/usr/local/bin" \
@@ -416,9 +397,7 @@ EOF
   install -m 0755 -o root -g root "$GUEST_INIT_SRC" "${ROOTFS_DIR}/usr/local/sbin/kin-guest-init"
   install -m 0755 -o root -g root "$SLOT_AGENT_SRC" "${ROOTFS_DIR}/usr/local/sbin/kin-slot-agent"
   install -m 0755 -o root -g root "$KERNEL_RELAY_SRC" "${ROOTFS_DIR}/usr/local/sbin/kin-kernel-relay"
-  # Delegate the Guest OAuth helper binary to the read-only shared store (zero 9p, zero baked ELF).
   ln -sfn /opt/kin/store/bin/kin-oauth-auth "${ROOTFS_DIR}/usr/local/bin/kin-oauth-auth"
-  # Zero-byte mountpoint placeholders so read-only EROFS rootfs can bind-mount immutable machine-id, resolv.conf & hosts.
   : > "${ROOTFS_DIR}/etc/machine-id"
   : > "${ROOTFS_DIR}/var/lib/dbus/machine-id"
   rm -f "${ROOTFS_DIR}/etc/resolv.conf" "${ROOTFS_DIR}/etc/hosts"

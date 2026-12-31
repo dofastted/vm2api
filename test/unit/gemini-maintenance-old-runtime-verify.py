@@ -20,7 +20,6 @@ assert spec and spec.loader
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
-# What an argparse CLI without the action does: exit 2.
 OLD_VERIFIER = """import argparse
 parser = argparse.ArgumentParser()
 parser.add_argument("action", choices=("status", "patch", "restore"))

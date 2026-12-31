@@ -65,7 +65,6 @@ class InstallerGeminiAppArmorTests(unittest.TestCase):
         parser_path = fake_bin / "apparmor_parser"
         if missing_parser:
             parser_path.unlink(missing_ok=True)
-            # Restrict PATH so real host apparmor_parser cannot leak in.
             safe_bin = self.root / "safe-bin"
             safe_bin.mkdir(exist_ok=True)
             for cmd in ("tr", "head", "mktemp", "chmod", "mv", "rm", "cat", "grep", "sed", "dirname", "basename"):
@@ -136,7 +135,6 @@ class InstallerGeminiAppArmorTests(unittest.TestCase):
             (self.root / "parser.calls").read_text(encoding="utf-8").splitlines(),
             ["-Q -K", "-r -K", "-Q -K", "-r -K"],
         )
-        # Never relaxes host sysctl or attaches to /usr/bin/bwrap.
         self.assertEqual(
             (self.root / "proc/sys/kernel/apparmor_restrict_unprivileged_userns").read_text(encoding="utf-8"),
             "1\n",
@@ -272,7 +270,6 @@ class InstallerGeminiAppArmorTests(unittest.TestCase):
         self.assertFalse(self.profile.exists())
         self.assertFalse((self.root / "parser.calls").exists())
 
-        # Also fail closed if systemd reports a different active AppArmorProfile=.
         self.unit.unlink()
         res = self.run_bash(
             'prepare_gemini_apparmor "$TEST_ROOT" "$TEST_UNIT"',
@@ -282,7 +279,6 @@ class InstallerGeminiAppArmorTests(unittest.TestCase):
         self.assertFalse(self.profile.exists())
 
     def test_missing_abi_missing_parser_and_unloaded_service_fail_closed(self):
-        # Missing ABI 4.0
         abi = self.root / "etc/apparmor.d/abi/4.0"
         abi.unlink()
         res = self.run_bash('prepare_gemini_apparmor "$TEST_ROOT" "$TEST_UNIT"')
@@ -291,14 +287,12 @@ class InstallerGeminiAppArmorTests(unittest.TestCase):
         self.assertFalse((self.root / "parser.calls").exists())
         abi.write_text("fixture ABI\n", encoding="utf-8")
 
-        # Missing apparmor_parser
         res = self.run_bash(
             'prepare_gemini_apparmor "$TEST_ROOT" "$TEST_UNIT"', missing_parser=True
         )
         self.assertNotEqual(res.returncode, 0)
         self.assertFalse(self.profile.exists())
 
-        # apparmor.service LoadState != loaded
         for state in ("not-found", "masked", "error", ""):
             with self.subTest(load_state=state):
                 res = self.run_bash(
@@ -332,19 +326,16 @@ class InstallerGeminiAppArmorTests(unittest.TestCase):
         self.assertIn("After=apparmor.service\n", rendered_once)
         self.assertIn("Requires=apparmor.service\n", rendered_once)
         self.assertIn("AppArmorProfile=vm2api-gemini\n", rendered_once)
-        # Ensure directives land in their proper sections.
         unit_section = rendered_once.split("[Service]")[0]
         service_section = rendered_once.split("[Service]")[1].split("[Install]")[0]
         self.assertIn("After=apparmor.service", unit_section)
         self.assertIn("Requires=apparmor.service", unit_section)
         self.assertIn("AppArmorProfile=vm2api-gemini", service_section)
 
-        # Second pass is byte-for-byte idempotent.
         res2 = self.run_bash('render_gemini_unit_apparmor "$TEST_UNIT"')
         self.assertEqual(res2.returncode, 0, res2.stderr)
         self.assertEqual(self.unit.read_text(encoding="utf-8"), rendered_once)
 
-        # Operator custom AppArmorProfile= in unit fails closed.
         self.unit.write_text(
             rendered_once.replace("AppArmorProfile=vm2api-gemini", "AppArmorProfile=other-profile"),
             encoding="utf-8",
@@ -353,7 +344,6 @@ class InstallerGeminiAppArmorTests(unittest.TestCase):
         self.assertNotEqual(res3.returncode, 0)
 
     def test_installer_failure_semantics_prepare_gemini_fails_loudly_full_stack_warns(self):
-        # prepare_gemini_host returns non-zero when prepare_gemini_apparmor fails.
         body = r'''
 NO_START=0
 HOST_ARCH=amd64
@@ -377,7 +367,6 @@ prepare_gemini_host v1.4.220 source required
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("synthetic apparmor failure", res.stderr + res.stdout)
 
-        # Full-stack install/upgrade continues with warning rather than exiting non-zero.
         install_text = INSTALLER.read_text(encoding="utf-8")
         self.assertIn(
             'prepare_gemini_host "$tag" "$mode" install || warn "Gemini 宿主服务未就绪；控制面继续安装，请修复后单独执行 prepare-gemini"',
@@ -524,10 +513,8 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
                 ],
             )
 
-            # Re-run is idempotent.
             self.assertTrue(self.m.prepare_apparmor(self.service_info, None))
 
-            # write_unit renders inline directives without drop-ins.
             unit_bytes = self.m.write_unit(None, apparmor=True)
             text = unit_bytes.decode("utf-8")
             self.assertIn("After=apparmor.service\n", text)
@@ -539,13 +526,11 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
         profile = self.host_root / "etc/apparmor.d/vm2api-gemini"
 
         with self._mock_root_trust():
-            # 1. Missing apparmor_parser
             with patch.object(self.mod.shutil, "which", return_value=None):
                 with self.assertRaises(self.mod.Failure) as ctx:
                     self.m.prepare_apparmor(self.service_info, None)
                 self.assertEqual(ctx.exception.code, "gemini_maintenance_apparmor_unavailable")
 
-            # 2. Missing abi/4.0
             abi = self.host_root / "etc/apparmor.d/abi/4.0"
             abi.unlink()
             with patch.object(self.mod.shutil, "which", return_value="/usr/sbin/apparmor_parser"):
@@ -554,7 +539,6 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, "gemini_maintenance_apparmor_unavailable")
             abi.write_text("fixture ABI\n", encoding="utf-8")
 
-            # 3. Unloaded apparmor.service
             self.apparmor_state = "not-found"
             with patch.object(self.mod.shutil, "which", return_value="/usr/sbin/apparmor_parser"):
                 with self.assertRaises(self.mod.Failure) as ctx:
@@ -562,14 +546,12 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, "gemini_maintenance_apparmor_unavailable")
             self.apparmor_state = "loaded"
 
-            # 4. Operator-configured AppArmorProfile= in unit file
             custom_unit = (UNIT_EXAMPLE + "\nAppArmorProfile=operator-custom\n").encode("utf-8")
             with patch.object(self.mod.shutil, "which", return_value="/usr/sbin/apparmor_parser"):
                 with self.assertRaises(self.mod.Failure) as ctx:
                     self.m.prepare_apparmor(self.service_info, custom_unit)
                 self.assertEqual(ctx.exception.code, "gemini_maintenance_unsupported_service_config")
 
-            # 5. Operator-configured AppArmorProfile= in live systemd properties
             self.service_info["AppArmorProfile"] = "operator-live"
             with patch.object(self.mod.shutil, "which", return_value="/usr/sbin/apparmor_parser"):
                 with self.assertRaises(self.mod.Failure) as ctx:
@@ -577,14 +559,12 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, "gemini_maintenance_unsupported_service_config")
             self.service_info["AppArmorProfile"] = ""
 
-            # 6. Operator-owned profile (no managed marker)
             profile.write_text("# operator policy\nprofile vm2api-gemini {}\n", encoding="utf-8")
             with patch.object(self.mod.shutil, "which", return_value="/usr/sbin/apparmor_parser"):
                 with self.assertRaises(self.mod.Failure) as ctx:
                     self.m.prepare_apparmor(self.service_info, None)
                 self.assertEqual(ctx.exception.code, "gemini_maintenance_apparmor_policy_conflict")
 
-            # 7. Symlink profile
             target = profile.with_name("other-policy")
             profile.rename(target)
             profile.symlink_to(target)
@@ -594,7 +574,6 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, "gemini_maintenance_apparmor_policy_conflict")
             profile.unlink()
 
-            # 8. Parser -Q / -r failure preserves existing profile
             profile.write_bytes(self.mod.APPARMOR_PROFILE_CONTENT)
             for fail_flag in ("-Q", "-r"):
                 with self.subTest(fail_flag=fail_flag):
@@ -613,7 +592,6 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
                         self.assertEqual(profile.read_bytes(), self.mod.APPARMOR_PROFILE_CONTENT)
 
     def test_operate_preserves_dropin_rejection_and_fails_loudly_on_apparmor_error(self):
-        # DropInPaths rejection must still fire first.
         with self.assertRaises(self.mod.Failure) as ctx:
             self.m.operate(
                 "repair",
@@ -622,7 +600,6 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "gemini_maintenance_unsupported_service_config")
 
-        # Missing apparmor_parser during repair fails loudly before touching payload/unit.
         with (
             self._mock_root_trust(),
             patch.object(self.m, "prepare_dependencies"),
@@ -647,8 +624,6 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
             "/etc/systemd/system/vm2api-gemini.service.d/nofile.conf "
             "/etc/systemd/system/vm2api-gemini.service.d/20-apparmor.conf"
         )
-        # Benign drop-ins pass DropInPaths check and reach downstream operate() checks
-        # without touching or deleting the drop-in files.
         with (
             self._mock_root_trust(),
             patch.object(self.m, "prepare_dependencies"),
@@ -663,7 +638,6 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "gemini_maintenance_apparmor_unavailable")
             self.assertEqual(nofile.read_text(encoding="utf-8"), nofile_content)
 
-        # Conflicting drop-in directives must still be rejected fail-closed.
         bad_cases = [
             ("execstart_reset", "[Service]\nExecStart=\n"),
             ("execstart_override", "[Service]\nExecStart = /usr/bin/true\n"),
@@ -691,7 +665,6 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
                     )
                     bad.unlink()
 
-            # Non-UTF-8 drop-in fails closed.
             non_utf8 = dropin_dir / "99-bad.conf"
             non_utf8.write_bytes(b"[Service]\n#\xff\n")
             with self.assertRaises(self.mod.Failure) as ctx:
@@ -714,13 +687,11 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
             patch.object(self.mod.subprocess, "Popen", side_effect=AssertionError("no subprocess allowed")),
             patch.object(self.mod.shutil, "which", return_value="/usr/bin/tool"),
         ):
-            # Restricted host, profile NOT loaded and unit NOT attached -> fail AppArmor restricted
             self.assertEqual(
                 self.m.assess_sandbox(self.service_info),
                 ("fail", "gemini_sandbox_apparmor_restricted"),
             )
 
-            # Profile loaded in kernel, but unit still lacks AppArmorProfile=vm2api-gemini -> still fail
             (self.host_root / "sys/kernel/security/apparmor/profiles").write_text(
                 "default (enforce)\nvm2api-gemini (unconfined)\n", encoding="utf-8"
             )
@@ -729,11 +700,9 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
                 ("fail", "gemini_sandbox_apparmor_restricted"),
             )
 
-            # Both profile loaded AND unit attached -> pass
             self.service_info["AppArmorProfile"] = "vm2api-gemini"
             self.assertEqual(self.m.assess_sandbox(self.service_info), ("pass", None))
 
-            # Ubuntu 26 bwrap-userns-restrict requires managed entry + profile rule
             (self.host_root / "etc/apparmor.d/bwrap-userns-restrict").write_text(
                 "profile bwrap /usr/bin/bwrap {}\n", encoding="utf-8"
             )
@@ -746,7 +715,6 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
                 ("fail", "gemini_sandbox_apparmor_restricted"),
             )
 
-            # Unrestricted host -> pass without requiring profile
             (self.host_root / "proc/sys/kernel/apparmor_restrict_unprivileged_userns").write_text(
                 "0\n", encoding="utf-8"
             )
@@ -754,7 +722,6 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
             self.assertEqual(self.m.assess_sandbox(self.service_info), ("pass", None))
 
     def test_host_path_accepts_path_constants_and_strings(self):
-        # GEMINI_BWRAP_ENTRY is a Path constant while every other caller passes a str.
         self.assertEqual(self.m._host_path("/etc/vm2api"), self.host_root / "etc/vm2api")
         self.assertEqual(
             self.m._host_path(self.mod.GEMINI_BWRAP_ENTRY),
@@ -762,9 +729,6 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
         )
 
     def test_static_sandbox_inspection_survives_bwrap_missing_from_path(self):
-        # With bwrap absent from PATH the managed-entry fallback is evaluated. It used to raise
-        # AttributeError ('PosixPath' has no 'lstrip') and kill the maintenance thread, which is
-        # exactly the host state (dependencies not installed yet) that diagnosis must report.
         (self.host_root / "proc/sys/kernel/apparmor_restrict_unprivileged_userns").write_text(
             "0\n", encoding="utf-8"
         )

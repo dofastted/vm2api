@@ -1,36 +1,3 @@
-//! 槽/虚拟机 routes (package P6; the directory is `slots/` because the repo .gitignore ignores `vms/`): `/api/panel/vms*` and the slot-scoped helpers of the same
-//! inventory group (`panel-api.json` `group = 槽/虚拟机`, 84 kept endpoints).
-//!
-//! Node sources (2.0.148.2): `src/lib/admin/panel-routes.mjs` (the `/vms` branches),
-//! `src/lib/admin/panel-api.mjs` (`buildVmList` / `buildVmDetail` / `enrichVm` and helpers),
-//! `src/lib/admin/panel-live-credentials.mjs`, `src/lib/admin/user-vm-directory.mjs`.
-//!
-//! Write routes never touch slot files themselves: lifecycle, create, import/export, fleet and
-//! kernel switch go through the vm2-slot service layer (S6/S6b), exits through the S5 exit
-//! controller. The gate in [`crate::app`] has already applied RBAC, the tenant 404 (a user only
-//! reaches their own slots) and the migration 409 before any handler here runs.
-//!
-//! Route checklist (P6, 84 endpoints). `owned by X` = registered in this group's table but
-//! implemented by another package; `remaining` = answers 501 until ported.
-//!
-//! | route | status |
-//! |---|---|
-//! | `GET /vms` | done (SWR + ETag, panel-routes.mjs:5390, panel-api.mjs:1126) |
-//! | `GET /vms/:id` | done (panel-routes.mjs:6416, panel-api.mjs:1229 `buildVmDetail`) |
-//! | `POST /vms/:id/{start,stop,reload,recover,reset}`, `DELETE /vms/:id` | done (S6 `SlotLifecycle`) |
-//! | `POST /vms/:id/restart` | done (vm2-slot `SlotCmd::Restart`) |
-//! | `PATCH /vms/:id` | done (id → 400 `slot_id_immutable`; all other fields, panel-routes.mjs:6443) |
-//! | `POST /vms/create` | done (create.rs over S6b `SlotLifecycle::create`) |
-//! | `POST /vms/:id/schedulable`, `/vms/schedule/{hold,resume}`, `/vms/:id/auto-stop/cancel`, `PATCH /vms/:id/owner`, `/vms/:id/{activate,deactivate}`, `/vms/:id/cooldown/clear`, `/vms/:id/circuit/reset`, `/vms/:id/maintain`, `GET /vms/fleet-status` | done (sched.rs) |
-//! | `GET/PUT /vms/:id/package`, `POST /vms/package`, `POST /vms/fleet-update`, `POST /fleet/reconcile`, `POST /vms/slot-policy`, `POST /vms/reconcile-fingerprints` | done (fleet.rs over S6b) |
-//! | `GET/PUT/PATCH /afo/mode`, `GET /suppliers`, `PUT/PATCH /vms/:id/supplier`, `POST /vms/:id/{warmup,warmup/graduate}`, `GET/PUT/DELETE /vms/:id/test-schedule`, `GET/PUT /test-schedule/default`, `POST /test-schedule/sync`, `GET /credentials/lifecycles(/events)`, `GET /vms/:id/{health,diagnose,desktop}`, `POST /vms/:id/{exit-probe,credentials/sync,collect-identity,usage/query,probe,claude-reset/query,claude-reset/redeem,reconcile-fingerprint,test-chat,count-tokens,desktop}`, `POST /probe`, `GET /test-models`, `GET/POST /health-probe`, `GET/POST /usage-probe`, `GET /lifecycle/reconcile`, `POST /vms/pool-policy`, `GET /vms/create-options` | done (ops.rs over `SlotOpsRuntime`) |
-//! | `POST /vms/:id/update-claude-code` | done (fixed 410, panel-routes.mjs:7480) |
-//! | `GET/POST /vms/:id/shell-ticket`, `desktop-ticket`, `GET /vms/:id/shell`, `/desktop/ws` | owned by P2 (done) |
-//! | `GET /vms/:id/oauth/credential`, `GET /vms/:id/oauth/setup-token-session` | done (cred.rs, file reads) |
-//! | `PUT /vms/:id/oauth/credential`, `POST /vms/:id/oauth/{exchange-code,generate-auth-url,refresh,to-setup-token}`, `POST /vms/:id/credential/clear`, `POST /vms/:id/reset-fingerprint`, `GET/PUT /vms/:id/seed-settings`, `POST /vms/import` | done (P6b, credw/ over `SlotCredRuntime` + vm2-oauth's single writer; golden tests/p6b_golden.rs) |
-
-// The handlers answer early with an axum `Response` as their error value (`Result<_, Response>`,
-// `?` on helpers); boxing it would only add an allocation per error path.
 #![allow(clippy::result_large_err)]
 
 pub mod availability;
@@ -392,7 +359,6 @@ fn ops_handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     ]
 }
 
-/// P6b: the credential-writing and seed routes (credw/).
 fn credw_handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     use axum::routing::put;
     vec![

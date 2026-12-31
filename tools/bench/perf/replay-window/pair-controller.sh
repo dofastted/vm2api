@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# One reservation for the short dispatch test and the subsequent long-stream run.
 set -euo pipefail
 export CARGO_NET_OFFLINE=true RUSTUP_AUTO_INSTALL=0 MISE_OFFLINE=1 MISE_AUTO_INSTALL=false npm_config_offline=true PIP_NO_INDEX=1
 root=$PWD
@@ -32,7 +31,6 @@ run_group() (
     awk '/MemAvailable:/ {exit $2 < 12950*1024}' /proc/meminfo
     kill -0 "$monitor"
     (cd "$root"; sha256sum -c gateway.sha256; python3 -B -c 'from reserve_window import probe_lock; from park import owns; import sys; sys.exit(0 if probe_lock()[0] and owns() else 75)')
-    # Leave time for the 15-minute sender, slowest stream and final evidence.
     if test "$group" = "$LONG_GROUP"; then
         elapsed=$(( $(date +%s%3N) - $(cat "$root/reserve.begin") ))
         test "$elapsed" -lt 250000 || exit 74

@@ -46,7 +46,6 @@ def coverage(rows):
 
 
 def storage_window(rows, last):
-    # The sampler can fail after the board read, before either PG or Redis INFO.
     return dict(sample_count=len(rows),
                 peak_redis_kib=peak(rows, "redis_kib"),
                 redis_seats_sample_peak=peak(rows, "board", "total"),
@@ -81,7 +80,6 @@ def window(host, memory, lo, hi):
             if lo <= int(row["unix_ms"]) < hi:
                 rss.append((int(row["gateway_a_kib"]) + int(row["gateway_b_kib"])) / 1024)
         except (KeyError, TypeError, ValueError):
-            # A partially written probe has no usable combined RSS.
             continue
     proc = [r["procs"] for r in local if isinstance(r.get("procs"), dict)]
     result = storage_window(local, last)

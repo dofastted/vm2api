@@ -1,9 +1,4 @@
 #!/usr/bin/env node
-/**
- * Guest image provisioning: pull the prebuilt kin-os images, fall back to the
- * in-repo Dockerfiles. `--pull-only` never builds (boot prewarm must not block
- * on apt; the slot start path builds lazily).
- */
 import { spawnSync } from 'node:child_process'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -22,7 +17,6 @@ function imageExists(tag) {
 
 for (const [kernel, meta] of Object.entries(OS_CATALOG)) {
   if (only.length && !only.some((arg) => kernel.includes(arg) || meta.dir.includes(arg) || meta.family === arg)) continue
-  // Tags are mutable: --pull refreshes an existing image so guest fixes reach cached hosts.
   if (pull && spawnSync('docker', ['pull', meta.image], { stdio: 'inherit' }).status === 0) continue
   if (!force && imageExists(meta.image)) {
     console.log(`vm2api: keep existing ${meta.image}`)

@@ -1,16 +1,10 @@
 #!/usr/bin/env bash
-# Start kin-gateway on loopback, probe it, stop it.
-#   run.sh <default|all|node>
-# Needs: a built kin-gateway (GATEWAY_BIN), PG18, Redis, and node (with dependencies installed). The
-# gateway applies the migrations at startup; seed.mjs then adds the probe API key.
 set -euo pipefail
 MODE=${1:?default|all|node}
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../../.." && pwd)
 : "${GATEWAY_BIN:?path to kin-gateway}" "${DATABASE_URL:?}" "${REDIS_URL:?}" "${PROBE_KEY:?}" "${PROBE_SECRET:?}"
 PORT=${PROBE_PORT:-18787}; INTERNAL_TOKEN=route-ownership-probe
 WORK=$(mktemp -d); mkdir -p "$WORK/config" "$WORK/data/run"; cp "$REPO"/config/*.json "$WORK/config/" 2>/dev/null || true
-# default = no ownership env at all; all = a leftover KIN_RUST_DATAPLANE_MODE=all in an old .env still
-# starts and serves; node = KIN_CONTROL_PLANE=node is refused at startup.
 extra=()
 case "$MODE" in
   default) ;;
