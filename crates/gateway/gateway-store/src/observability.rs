@@ -1389,14 +1389,53 @@ pub fn is_upstream_refusal_evidence(
     }
     if let Some(raw_details) = error_details_json.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(val) = serde_json::from_str::<Value>(raw_details) {
-            if let Some(blocked_by) = val.get("blocked_by").and_then(Value::as_str) {
-                if matches!(blocked_by, "exact" | "similar" | "device" | "session") {
-                    return false;
+            // A genuine upstream refusal that records a device/session ban also writes
+            // `blocked_by: "device"|"session"` alongside upstream markers (`is_policy_refusal`,
+            // `upstream_status`, or `ban_reason: "upstream:..."`). Only exclude gateway-local
+            // pre-dispatch blocks that have no upstream refusal signal.
+            let has_upstream_signal = val.get("is_policy_refusal") == Some(&Value::Bool(true))
+                || val
+                    .get("upstream_status")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|s| s >= 200)
+                || val
+                    .get("ban_reason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| r.starts_with("upstream:"));
+            if !has_upstream_signal {
+                if let Some(blocked_by) = val.get("blocked_by").and_then(Value::as_str) {
+                    if matches!(blocked_by, "exact" | "similar" | "device" | "session") {
+                        return false;
+                    }
                 }
             }
         }
     }
     true
+}
+
+/// Row-level wrapper around `is_upstream_refusal_evidence` that explicitly excludes gateway-local
+/// pre-dispatch blocks (`via == "refusal-guard"`, `final_state == "refusal_device"|"refusal_session"`,
+/// or `attempt_count == Some(0)`) even when their block metadata mentions `"upstream:..."`.
+pub fn is_upstream_refusal_usage_row(row: &UsageLogRow, error_class: Option<&str>) -> bool {
+    if row.via.as_deref().map(str::trim) == Some("refusal-guard") {
+        return false;
+    }
+    if matches!(
+        row.final_state.as_deref().map(str::trim),
+        Some("refusal_device" | "refusal_session")
+    ) {
+        return false;
+    }
+    if row.attempt_count == Some(0) {
+        return false;
+    }
+    is_upstream_refusal_evidence(
+        row.status,
+        row.error_code.as_deref(),
+        error_class,
+        row.error_details.as_deref(),
+    )
 }
 
 /// True when an upstream 401/403 indicates an account-level revocation, suspension, or ban
@@ -2713,6 +2752,54 @@ mod tests {
             Some("refusal_guard"),
             Some("refusal"),
             Some(r#"{"blocked_by":"upstream"}"#)
+        ));
+        // Genuine upstream 200 stream refusal that triggered a permanent device ban must still be captured.
+        assert!(is_upstream_refusal_evidence(
+            Some(200),
+            Some("refusal_guard"),
+            Some("refusal"),
+            Some(
+                r#"{"blocked_by":"device","ban_scope":"device","ban_reason":"upstream:unable_to_respond","category":"policy_refusal","is_policy_refusal":true,"upstream_status":400,"expires_at_ms":null}"#
+            )
+        ));
+        // Genuine upstream refusal that recorded a session ban must also be captured.
+        assert!(is_upstream_refusal_evidence(
+            Some(400),
+            Some("refusal_guard"),
+            Some("refusal"),
+            Some(r#"{"blocked_by":"session","is_policy_refusal":true,"upstream_status":400}"#)
+        ));
+        // Row-level guard: genuine upstream refusal (via=crag-uds, attempt_count=1) is captured,
+        // whereas local pre-dispatch device/session blocks (via=refusal-guard, final_state=refusal_device) are excluded.
+        let mut upstream_ban_row = UsageLogRow::default();
+        upstream_ban_row.status = Some(200);
+        upstream_ban_row.via = Some("crag-uds".to_string());
+        upstream_ban_row.final_state = Some("refusal".to_string());
+        upstream_ban_row.stop_reason = Some("refusal".to_string());
+        upstream_ban_row.error_code = Some("refusal_guard".to_string());
+        upstream_ban_row.attempt_count = Some(1);
+        upstream_ban_row.error_details = Some(
+            r#"{"blocked_by":"device","ban_reason":"upstream:unable_to_respond","is_policy_refusal":true,"upstream_status":400}"#
+                .to_string(),
+        );
+        assert!(is_upstream_refusal_usage_row(
+            &upstream_ban_row,
+            Some("refusal")
+        ));
+
+        let mut local_device_block_row = UsageLogRow::default();
+        local_device_block_row.status = Some(400);
+        local_device_block_row.via = Some("refusal-guard".to_string());
+        local_device_block_row.final_state = Some("refusal_device".to_string());
+        local_device_block_row.stop_reason = Some("refusal".to_string());
+        local_device_block_row.error_code = Some("refusal_guard".to_string());
+        local_device_block_row.attempt_count = Some(0);
+        local_device_block_row.error_details = Some(
+            r#"{"blocked_by":"device","ban_reason":"upstream:unable_to_respond"}"#.to_string(),
+        );
+        assert!(!is_upstream_refusal_usage_row(
+            &local_device_block_row,
+            Some("refusal")
         ));
         assert!(is_account_auth_event_evidence(
             Some("acc-ban-1"),

@@ -23,7 +23,7 @@ use gateway_store::{
     AuthStore, CredentialLifecycleDelta, EVIDENCE_KIND_AUTH_EVENT, EVIDENCE_KIND_REFUSAL,
     EVIDENCE_KIND_SESSION_SNAPSHOT, EvidenceCaptureInput, FleetSnapshotStore, LogSink,
     SidebandObservabilitySink, UsageLogRow, is_account_auth_event_evidence,
-    is_upstream_refusal_evidence,
+    is_upstream_refusal_usage_row,
 };
 use http::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER};
 use http::{HeaderMap, StatusCode};
@@ -1533,12 +1533,7 @@ pub fn emit_sideband_observability(
         .as_deref()
         .or(row.outbound_session_id.as_deref());
 
-    let capture_kind = if is_upstream_refusal_evidence(
-        row.status,
-        row.error_code.as_deref(),
-        error_class,
-        row.error_details.as_deref(),
-    ) {
+    let capture_kind = if is_upstream_refusal_usage_row(row, error_class) {
         Some(EVIDENCE_KIND_REFUSAL)
     } else if is_account_auth_event_evidence(
         account_id,
