@@ -249,6 +249,9 @@ export type OpenAiDegradationState = {
   degraded_threshold?: number
   /** 受限期间生图专属密钥仍可调用该槽位。 */
   image_key_available?: boolean
+  warmup_max_concurrency?: number | null
+  warmup_until?: string | null
+  warmup_until_ms?: number | null
   manual_hold?: boolean | null
 }
 
