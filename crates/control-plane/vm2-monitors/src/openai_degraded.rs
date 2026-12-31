@@ -4670,11 +4670,14 @@ mod tests {
             .unwrap();
         assert_eq!(slot_after_zero["warmup_max_concurrency"], Value::Null);
         assert_eq!(slot_after_zero["warmup_until"], Value::Null);
-        let vm_view_after_zero = ScheduleContext::from_record(
-            world.st.lock().plugin.as_ref(),
-            clock.load(std::sync::atomic::Ordering::Relaxed),
-        )
-        .vm_view("running", world.st.lock().slot_states.get("vm-warm"));
+        let vm_view_after_zero = {
+            let st = world.st.lock();
+            ScheduleContext::from_record(
+                st.plugin.as_ref(),
+                clock.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .vm_view("running", st.slot_states.get("vm-warm"))
+        };
         assert_eq!(vm_view_after_zero["warmup_max_concurrency"], Value::Null);
         assert!(world.st.lock().restrict_calls.len() > publish_before_zero);
 
