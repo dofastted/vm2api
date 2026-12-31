@@ -20,6 +20,7 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
+import { Textarea } from '@/components/ui/textarea'
 import { maskApiKeyItem } from '@/features/keys/key-format'
 import { apiKeysQueryOptions } from '@/features/keys/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
@@ -42,16 +43,38 @@ const directions = {
     translationModeLabels['en-zh'],
     'Improve the login API without changing the database.',
   ],
+  'zh-zh': [
+    translationModeLabels['zh-zh'],
+    '打开空调后再叫一辆出租车去巴士站。',
+  ],
   s2t: [translationModeLabels.s2t, '检查软件的运行时错误和内存使用情况。'],
   t2s: [translationModeLabels.t2s, '檢查軟體的執行階段錯誤與記憶體用量。'],
 } as const satisfies Record<ClaudeTranslationMode, readonly [string, string]>
 
+/** The Chinese vocabulary a translation into Chinese aims at. */
+const zhStyleLabels = {
+  default: '默认（跟随模型）',
+  mainland: '中国大陆',
+  sg_my: '新加坡 / 马来西亚',
+} as const satisfies Record<ClaudeTranslationConfig['zh_style'], string>
+
 const isLocal = (mode: ClaudeTranslationMode) =>
   mode === 's2t' || mode === 't2s'
 
+/** Whether a preview of `mode` calls the provider: previews use the global direction only. */
+const previewNeedsProvider = (
+  mode: ClaudeTranslationMode,
+  style: ClaudeTranslationConfig['zh_style']
+) => (mode === 'zh-zh' ? style !== 'default' : !isLocal(mode))
+
 type RuleSettings = Pick<
   ClaudeTranslationConfig,
-  'mode' | 'rule_scope' | 'rule_fallback' | 'api_key_rules' | 'account_rules'
+  | 'mode'
+  | 'zh_style'
+  | 'rule_scope'
+  | 'rule_fallback'
+  | 'api_key_rules'
+  | 'account_rules'
 >
 
 /** Every direction a request can take under these settings. */
@@ -65,8 +88,11 @@ function modesInUse(c: RuleSettings): ClaudeTranslationMode[] {
 const needsProvider = (
   c: RuleSettings & Pick<Draft, 'translate_replies' | 'english_fallback'>
 ) =>
-  modesInUse(c).some(
-    (mode) => !isLocal(mode) || (c.translate_replies && c.english_fallback)
+  modesInUse(c).some((mode) =>
+    mode === 'zh-zh'
+      ? // A rewrite without a regional style has no target and goes out as typed.
+        c.zh_style !== 'default'
+      : !isLocal(mode) || (c.translate_replies && c.english_fallback)
   )
 
 /** `[field, label, min, max]`; a price takes any value, the others whole numbers. */
@@ -86,6 +112,8 @@ type BudgetField = (typeof budgetFields)[number][0]
 
 type Draft = {
   mode: ClaudeTranslationMode
+  zh_style: ClaudeTranslationConfig['zh_style']
+  custom_prompt: string
   on_failure: ClaudeTranslationConfig['on_failure']
   model: string
   api_base: string
@@ -104,6 +132,8 @@ type Draft = {
 function toDraft(config: ClaudeTranslationConfig): Draft {
   return {
     mode: config.mode,
+    zh_style: config.zh_style ?? 'default',
+    custom_prompt: config.custom_prompt ?? '',
     on_failure: config.on_failure,
     model: config.model,
     api_base: config.api_base,
@@ -130,6 +160,8 @@ function toDraft(config: ClaudeTranslationConfig): Draft {
 function toPatch(draft: Draft): ClaudeTranslationPatch {
   return {
     mode: draft.mode,
+    zh_style: draft.zh_style,
+    custom_prompt: draft.custom_prompt.trim(),
     on_failure: draft.on_failure,
     model: draft.model.trim(),
     api_base: draft.api_base.trim(),
@@ -182,6 +214,28 @@ function Stat({
         <div className='text-xs text-muted-foreground'>{hint}</div>
       ) : null}
     </div>
+  )
+}
+
+function Section({
+  title,
+  description,
+  children,
+}: {
+  title: string
+  description?: ReactNode
+  children: ReactNode
+}) {
+  return (
+    <section className='space-y-3 border-t pt-4 first:border-t-0 first:pt-0'>
+      <div className='space-y-0.5'>
+        <h3 className='text-sm font-medium'>{title}</h3>
+        {description ? (
+          <p className='text-xs text-muted-foreground'>{description}</p>
+        ) : null}
+      </div>
+      {children}
+    </section>
   )
 }
 
@@ -408,16 +462,34 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
   const canStore = config.can_store ?? false
   const local = isLocal(draft.mode)
   const cloud = needsProvider(draft)
-  const zhEn = modesInUse(draft).includes('zh-en')
+  const modes = modesInUse(draft)
+  const zhEn = modes.includes('zh-en')
+  // The style reaches the model whenever something is translated into Simplified Chinese:
+  // the prompt half of `en-zh`, any `zh-zh` rewrite (it is the target there), the reply half of
+  // `zh-en`, and the reply half of `s2t` when `english_fallback` is on. Replies of `t2s` become
+  // Taiwan Traditional through the local converter, whose vocabulary the style would fight.
+  // The preview runs `draft.mode` alone, so a Chinese target there needs the selector even when
+  // no production route uses it.
+  const previewZhStyle = draft.mode === 'en-zh' || draft.mode === 'zh-zh'
+  const showZhStyle =
+    previewZhStyle ||
+    modes.includes('en-zh') ||
+    modes.includes('zh-zh') ||
+    (draft.translate_replies &&
+      (zhEn || (draft.english_fallback && modes.includes('s2t'))))
   const adaptive = draft.adaptive_prompt
   const example = text ?? directions[draft.mode][1]
+  // The production routes decide whether a stored key is required; the preview follows
+  // only `draft.mode`. Either makes the provider section visible, so a key or a clear-key
+  // action is never submitted from behind a hidden section.
+  const previewCloud = previewNeedsProvider(draft.mode, draft.zh_style)
+  const provider = cloud || previewCloud
   const form: ClaudeTranslationPatch = {
     ...toPatch(draft),
-    ...(key && (cloud || !local) ? { api_key: key } : {}),
+    ...(key && provider ? { api_key: key } : {}),
   }
-  const savePatch: ClaudeTranslationPatch = clearKey
-    ? { ...form, clear_key: true }
-    : form
+  const savePatch: ClaudeTranslationPatch =
+    clearKey && provider ? { ...form, clear_key: true } : form
   const priced = config.input_price > 0 || config.output_price > 0
   const skipped =
     stats.no_input + stats.tool_result + stats.english + stats.unchanged
@@ -535,24 +607,72 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
         </CardHeader>
         <CardContent>
           <fieldset disabled={busy} className='space-y-4 text-sm'>
-            <div className='grid gap-4 sm:grid-cols-2'>
-              <div className='space-y-1.5'>
-                <Label htmlFor='claude-translation-mode'>本轮输入方向</Label>
-                <select
-                  id='claude-translation-mode'
-                  className='h-9 w-full rounded-md border bg-background px-3 text-sm'
-                  value={draft.mode}
-                  onChange={(e) =>
-                    changeMode(e.target.value as ClaudeTranslationMode)
-                  }
-                >
-                  {Object.entries(directions).map(([value, [label]]) => (
-                    <option key={value} value={value}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
+            <Section
+              title='方向与用语'
+              description='决定本轮输入去哪里；中文 → 中文按所选地区用语改写。'
+            >
+              <div
+                className={
+                  showZhStyle ? 'grid gap-4 sm:grid-cols-2' : 'space-y-1.5'
+                }
+              >
+                <div className='space-y-1.5'>
+                  <Label htmlFor='claude-translation-mode'>本轮输入方向</Label>
+                  <select
+                    id='claude-translation-mode'
+                    className='h-9 w-full rounded-md border bg-background px-3 text-sm'
+                    value={draft.mode}
+                    onChange={(e) =>
+                      changeMode(e.target.value as ClaudeTranslationMode)
+                    }
+                  >
+                    {Object.entries(directions).map(([value, [label]]) => (
+                      <option key={value} value={value}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {showZhStyle ? (
+                  <div className='space-y-1.5'>
+                    <Label htmlFor='claude-translation-zh-style'>
+                      中文用语风格
+                    </Label>
+                    <select
+                      id='claude-translation-zh-style'
+                      className={selectClass}
+                      value={draft.zh_style}
+                      onChange={(e) => {
+                        setDraft((d) => ({
+                          ...d,
+                          zh_style: e.target.value as Draft['zh_style'],
+                        }))
+                        // The last result was produced in the previous style; keep the sample
+                        // text so the next test compares the two styles directly.
+                        setResult('')
+                      }}
+                    >
+                      {Object.entries(zhStyleLabels).map(([value, label]) => (
+                        <option key={value} value={value}>
+                          {label}
+                        </option>
+                      ))}
+                    </select>
+                    <p className='text-xs text-muted-foreground'>
+                      仅影响模型把文本翻成中文时的用语；本地简繁转换不受影响。
+                    </p>
+                  </div>
+                ) : null}
               </div>
+              {(modes.includes('zh-zh') || draft.mode === 'zh-zh') &&
+              draft.zh_style === 'default' ? (
+                <p className='rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400'>
+                  未选择地区用语时，中文 → 中文不会改写，本轮输入按原文发送。
+                </p>
+              ) : null}
+            </Section>
+
+            <Section title='失败处理'>
               <div className='space-y-1.5'>
                 <Label htmlFor='claude-translation-on-failure'>
                   翻译失败时
@@ -572,9 +692,43 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
                   <option value='reject'>拒绝本次请求</option>
                 </select>
               </div>
-            </div>
+            </Section>
 
-            <section className='space-y-3 rounded-lg border p-3'>
+            {provider ? (
+              <Section
+                title='人工提示词'
+                description='随每次模型请求发送，只补充用语偏好；保留代码、字面量、数字与否定等内置规则始终优先。'
+              >
+                <div className='space-y-1.5'>
+                  <div className='flex items-center justify-between gap-3'>
+                    <Label htmlFor='claude-translation-custom-prompt'>
+                      提示词（可留空）
+                    </Label>
+                    <span className='font-mono text-xs text-muted-foreground'>
+                      {Array.from(draft.custom_prompt).length} / 2000
+                      {/* 后端按 Unicode 标量计数，这里保持一致。 */}
+                    </span>
+                  </div>
+                  <Textarea
+                    id='claude-translation-custom-prompt'
+                    rows={3}
+                    placeholder='例如：使用中国大陆常见的开发术语，代码注释保持中文。'
+                    value={draft.custom_prompt}
+                    onChange={(e) => {
+                      const value = Array.from(e.target.value)
+                        .slice(0, 2000)
+                        .join('')
+                      setDraft((d) => ({ ...d, custom_prompt: value }))
+                    }}
+                  />
+                </div>
+              </Section>
+            ) : null}
+
+            <Section
+              title='路由规则'
+              description='默认全部请求都用上面的方向；也可以按 Claude 账号或 API Key 单独指定。'
+            >
               <div className='grid gap-4 sm:grid-cols-2'>
                 <div className='space-y-1.5'>
                   <Label htmlFor='claude-translation-rule-scope'>
@@ -637,7 +791,7 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
                   }
                 />
               ) : null}
-            </section>
+            </Section>
 
             {config.key_locked ? (
               <p className='text-destructive'>
@@ -649,12 +803,17 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
               </p>
             ) : null}
 
-            {!cloud ? (
-              <p className='text-muted-foreground'>
-                简繁转换在网关本地完成，不调用 DeepSeek，无需密钥。
-              </p>
+            {!provider ? (
+              <Section title='服务商'>
+                <p className='text-muted-foreground'>
+                  当前方向不调用 DeepSeek，无需密钥。
+                </p>
+              </Section>
             ) : (
-              <>
+              <Section
+                title='服务商连接'
+                description='需要模型改写或翻译时才调用；密钥只保存在网关。'
+              >
                 <p>
                   {draft.api_base
                     ? `本轮待译文本会发送至自定义端点（${draft.api_base}），可能产生费用。`
@@ -841,142 +1000,150 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
                     />
                   </div>
                 ) : null}
-              </>
+              </Section>
             )}
 
             {zhEn || modesInUse(draft).some(isLocal) ? (
-              <div className='space-y-2'>
-                <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5'>
-                  <div className='space-y-0.5'>
-                    <Label htmlFor='claude-translation-replies'>
-                      回复翻译（双语转录）
-                    </Label>
-                    <p className='text-xs text-muted-foreground'>
-                      Claude
-                      的英文回复附一段可校验的中文；英文原文不动，客户端存的还是英文，下一轮请求自动剥段还原纯英文
-                    </p>
-                  </div>
-                  <Switch
-                    id='claude-translation-replies'
-                    checked={draft.translate_replies}
-                    onCheckedChange={(translate_replies) =>
-                      setDraft((d) => ({ ...d, translate_replies }))
-                    }
-                  />
-                </div>
-                <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5'>
-                  <div className='space-y-0.5'>
-                    <Label htmlFor='claude-translation-final-only'>
-                      只翻译最终答复
-                    </Label>
-                    <p className='text-xs text-muted-foreground'>
-                      跳过工具调用轮。英文照常输出，正常结束后一次翻译整轮正文。关闭时逐段翻译。
-                    </p>
-                  </div>
-                  <Switch
-                    id='claude-translation-final-only'
-                    disabled={!draft.translate_replies}
-                    checked={draft.final_only}
-                    onCheckedChange={(final_only) =>
-                      setDraft((d) => ({ ...d, final_only }))
-                    }
-                  />
-                </div>
-                {modesInUse(draft).some(isLocal) ? (
+              <Section title='回复翻译'>
+                <div className='space-y-2'>
                   <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5'>
                     <div className='space-y-0.5'>
-                      <Label htmlFor='claude-translation-english-fallback'>
-                        简繁模式先译英文
+                      <Label htmlFor='claude-translation-replies'>
+                        回复翻译（双语转录）
                       </Label>
                       <p className='text-xs text-muted-foreground'>
-                        简繁转换前先把英文回复翻成简体中文
+                        Claude
+                        的英文回复附一段可校验的中文；英文原文不动，客户端存的还是英文，下一轮请求自动剥段还原纯英文
                       </p>
                     </div>
                     <Switch
-                      id='claude-translation-english-fallback'
-                      disabled={!draft.translate_replies}
-                      checked={draft.english_fallback}
-                      onCheckedChange={(english_fallback) =>
-                        setDraft((d) => ({ ...d, english_fallback }))
+                      id='claude-translation-replies'
+                      checked={draft.translate_replies}
+                      onCheckedChange={(translate_replies) =>
+                        setDraft((d) => ({ ...d, translate_replies }))
                       }
                     />
                   </div>
-                ) : null}
-              </div>
+                  <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5'>
+                    <div className='space-y-0.5'>
+                      <Label htmlFor='claude-translation-final-only'>
+                        只翻译最终答复
+                      </Label>
+                      <p className='text-xs text-muted-foreground'>
+                        跳过工具调用轮。英文照常输出，正常结束后一次翻译整轮正文。关闭时逐段翻译。
+                      </p>
+                    </div>
+                    <Switch
+                      id='claude-translation-final-only'
+                      disabled={!draft.translate_replies}
+                      checked={draft.final_only}
+                      onCheckedChange={(final_only) =>
+                        setDraft((d) => ({ ...d, final_only }))
+                      }
+                    />
+                  </div>
+                  {modesInUse(draft).some(isLocal) ? (
+                    <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5'>
+                      <div className='space-y-0.5'>
+                        <Label htmlFor='claude-translation-english-fallback'>
+                          简繁模式先译英文
+                        </Label>
+                        <p className='text-xs text-muted-foreground'>
+                          简繁转换前先把英文回复翻成简体中文
+                        </p>
+                      </div>
+                      <Switch
+                        id='claude-translation-english-fallback'
+                        disabled={!draft.translate_replies}
+                        checked={draft.english_fallback}
+                        onCheckedChange={(english_fallback) =>
+                          setDraft((d) => ({ ...d, english_fallback }))
+                        }
+                      />
+                    </div>
+                  ) : null}
+                </div>
+              </Section>
             ) : null}
 
-            <div className='space-y-1.5 border-t pt-4'>
-              <Label htmlFor='claude-translation-text'>测试文本</Label>
-              <Input
-                id='claude-translation-text'
-                maxLength={4000}
-                value={example}
-                onChange={(e) => setText(e.target.value)}
-              />
-              <p className='text-xs text-muted-foreground'>
-                {local
-                  ? '测试只在本地运行。'
-                  : (draft.api_base
-                      ? `测试会调用自定义端点（${draft.api_base}）`
-                      : '测试会调用 DeepSeek') +
-                    '，可能产生费用：用上面填写的密钥，留空则用当前生效的密钥。换端点后密钥留空，会把现有密钥（含环境变量 DEEPSEEK_API_KEY）发给新端点。'}
-                测试不保存设置。
-              </p>
-            </div>
+            <Section title='翻译测试' description='只试当前表单，不保存设置。'>
+              <div className='space-y-1.5'>
+                <Label htmlFor='claude-translation-text'>测试文本</Label>
+                <Input
+                  id='claude-translation-text'
+                  maxLength={4000}
+                  value={example}
+                  onChange={(e) => setText(e.target.value)}
+                />
+                <p className='text-xs text-muted-foreground'>
+                  {local
+                    ? '测试只在本地运行。'
+                    : previewCloud
+                      ? (draft.api_base
+                          ? `测试会调用自定义端点（${draft.api_base}）`
+                          : '测试会调用 DeepSeek') +
+                        '，可能产生费用：用上面填写的密钥，留空则用当前生效的密钥。换端点后密钥留空，会把现有密钥（含环境变量 DEEPSEEK_API_KEY）发给新端点。'
+                      : '当前全局方向无需模型，测试按原文放行。'}
+                  测试只按「本轮输入方向」运行，不套用路由规则，也不保存设置。
+                </p>
+              </div>
 
-            <div className='flex flex-wrap gap-2'>
-              {cloud ? (
+              <div className='flex flex-wrap gap-2'>
+                {provider ? (
+                  <Button
+                    type='button'
+                    variant='outline'
+                    onClick={() =>
+                      previewMutation.mutate({ ...form, action: 'connect' })
+                    }
+                  >
+                    测试连接
+                  </Button>
+                ) : null}
                 <Button
                   type='button'
                   variant='outline'
                   onClick={() =>
-                    previewMutation.mutate({ ...form, action: 'connect' })
+                    previewMutation.mutate({
+                      ...form,
+                      action: 'preview',
+                      text: example,
+                    })
                   }
                 >
-                  测试连接
+                  测试翻译
                 </Button>
-              ) : null}
-              <Button
-                type='button'
-                variant='outline'
-                onClick={() =>
-                  previewMutation.mutate({
-                    ...form,
-                    action: 'preview',
-                    text: example,
-                  })
+                <Button
+                  type='button'
+                  onClick={() => saveMutation.mutate(savePatch)}
+                >
+                  <Save className='size-3.5' />
+                  {saveMutation.isPending ? '保存中...' : '保存翻译设置'}
+                </Button>
+                <Button
+                  type='button'
+                  variant='outline'
+                  onClick={() => {
+                    setDraft(toDraft(plugin.default_config))
+                    setText(undefined)
+                  }}
+                >
+                  <RotateCcw className='size-3.5' />
+                  恢复默认值
+                </Button>
+              </div>
+
+              <p
+                role='status'
+                className={
+                  failed
+                    ? 'text-destructive'
+                    : 'break-words whitespace-pre-wrap'
                 }
               >
-                测试翻译
-              </Button>
-              <Button
-                type='button'
-                onClick={() => saveMutation.mutate(savePatch)}
-              >
-                <Save className='size-3.5' />
-                {saveMutation.isPending ? '保存中...' : '保存翻译设置'}
-              </Button>
-              <Button
-                type='button'
-                variant='outline'
-                onClick={() => {
-                  setDraft(toDraft(plugin.default_config))
-                  setText(undefined)
-                }}
-              >
-                <RotateCcw className='size-3.5' />
-                恢复默认值
-              </Button>
-            </div>
-
-            <p
-              role='status'
-              className={
-                failed ? 'text-destructive' : 'break-words whitespace-pre-wrap'
-              }
-            >
-              {previewMutation.isPending ? '处理中…' : result}
-            </p>
+                {previewMutation.isPending ? '处理中…' : result}
+              </p>
+            </Section>
           </fieldset>
         </CardContent>
       </Card>

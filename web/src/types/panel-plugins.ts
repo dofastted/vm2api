@@ -158,7 +158,10 @@ export type PluginSummary<
   stats: Stats
 }
 
-export type ClaudeTranslationMode = 'zh-en' | 'en-zh' | 's2t' | 't2s'
+export type ClaudeTranslationMode = 'zh-en' | 'en-zh' | 'zh-zh' | 's2t' | 't2s'
+
+/** Chinese vocabulary the provider aims at; `default` leaves the prompt untouched. */
+export type ClaudeTranslationStyle = 'default' | 'mainland' | 'sg_my'
 
 /** Counters since the gateway process started. */
 export type ClaudeTranslationStats = {
@@ -202,8 +205,15 @@ export type ClaudeTranslationRules = Record<
 
 export type ClaudeTranslationConfig = {
   enabled: boolean
-  /** `zh-en` and `en-zh` call DeepSeek; `s2t` and `t2s` are converted locally. */
+  /**
+   * `zh-en` and `en-zh` call DeepSeek; `zh-zh` calls it only with a regional `zh_style`;
+   * `s2t` and `t2s` are converted locally.
+   */
   mode: ClaudeTranslationMode
+  /** Wording of translations into Chinese; a no-op in every other direction. */
+  zh_style: ClaudeTranslationStyle
+  /** Extra wording guidance sent with every provider request (empty = none). */
+  custom_prompt: string
   /** `forward`: send the original text when the translation fails; `reject`: fail the request. */
   on_failure: 'forward' | 'reject'
   model: string
