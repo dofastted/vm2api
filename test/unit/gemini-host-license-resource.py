@@ -103,7 +103,6 @@ def test_license_fingerprint_tracks_every_payload_member():
             (host.payload / name).write_bytes(b"v1")
         seen = host._license_status_fingerprint(env)
         for name in members:
-            # An in-place swap of one member must not be hidden by a cached license status.
             (host.payload / name).write_bytes(b"replaced in place")
             changed = host._license_status_fingerprint(env)
             assert changed != seen, name

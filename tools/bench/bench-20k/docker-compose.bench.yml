@@ -1,10 +1,3 @@
-# Isolated PostgreSQL 18 + Redis 8 topology for vm2api 20K RPM replay benchmark.
-# Project name is fixed to `vm2api-bench` and ports bind strictly to 127.0.0.1:55432 / 127.0.0.1:56379
-# so existing host containers (e.g. afo-postgres on 5432) are never touched.
-#
-# Usage:
-#   docker compose -p vm2api-bench -f tools/bench/bench-20k/docker-compose.bench.yml up -d --wait
-#   docker compose -p vm2api-bench -f tools/bench/bench-20k/docker-compose.bench.yml down -v
 name: vm2api-bench
 
 services:
@@ -19,7 +12,6 @@ services:
       POSTGRES_USER: ${BENCH_POSTGRES_USER:-vm2api}
       POSTGRES_PASSWORD: ${BENCH_POSTGRES_PASSWORD:-vm2api_bench_pass}
       POSTGRES_DB: ${BENCH_POSTGRES_DB:-vm2api_bench}
-      # Pin PGDATA explicitly on PostgreSQL 18 to avoid anonymous volume drift
       PGDATA: /var/lib/postgresql/data
       TZ: ${TZ:-UTC}
     command:

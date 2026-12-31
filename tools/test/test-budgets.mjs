@@ -1,21 +1,3 @@
-/**
- * Write <dir>/budgets.json for tools/test/run-isolated-tests.mjs from saved timings.
- *
- *   node tools/test/test-budgets.mjs test/unit [timings.json]
- *
- * Timings default to node_modules/.cache/vm2api/test-timings.json, which every run of the
- * runner updates; take them from a full run on an otherwise quiet machine. A file gets its
- * own entry only when its headroom does not fit the default: wall time x5 rounded up to
- * 10s, peak memory x2 rounded up to 128MB, never above the old 300s / 4096MB limits. Five times, because CI runs on four vCPUs and a
- * shared host may be loaded; the budget is there to catch a file that hangs or doubles,
- * not to time it. A file the runner killed (over its time or memory budget: hanging, or
- * broken) has its timing marked "killed"; it stays on the default and is listed, since its
- * figures only say where it was stopped. So does a file timed near the old 300s limit by a
- * runner that did not mark kills yet.
- *
- * Take the timings from a run on the current base branch and look at the failures first:
- * a file that fails early is timed short, and gets a budget that fits its failing run.
- */
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
@@ -49,7 +31,6 @@ for (const name of readdirSync(dir)
     continue
   }
   const entry = {}
-  // Never looser than the runner's old global limits.
   const ms = Math.min(OLD_LIMIT_MS, roundUp(t.ms * 5, 10_000))
   if (ms > DEFAULT.ms) entry.ms = ms
   const rssMb = Math.min(4096, roundUp((t.peakMb || 0) * 2, 128))

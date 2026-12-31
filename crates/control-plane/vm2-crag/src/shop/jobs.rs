@@ -1,12 +1,3 @@
-//! The shop's leader-only polling loops (server.mjs:3475-3510) as vm2-jobs tasks, with Node's
-//! cadence: activation every 2 s (only while auto-activation is on), order expiry every 60 s
-//! (CRAG and Gemini shops), catalog warm-up every 5 minutes (not under `KIN_CRS_MOCK=1`), each
-//! first run immediately. Unpinned orders are followed every 3 s until the credit is on this host
-//! (CRAG and Gemini shops). One order per tick, single-flight (a tick during a run is dropped, as
-//! Node's `processing` / `expiring` flags do), and the activation lease (120 s) bounds a run.
-//! The host-subscription expiry refresh (15 s, `refreshExpiredEntitlement`) is registered here
-//! too because Node starts it in the same block.
-
 use super::ShopService;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +9,6 @@ pub const EXPIRY_EVERY: Duration = Duration::from_secs(60);
 pub const WARM_EVERY: Duration = Duration::from_secs(5 * 60);
 pub const SUBSCRIPTION_REFRESH_EVERY: Duration = Duration::from_secs(15);
 
-/// Register the shop loops. `gemini` is the Gemini shop (credit sync, expiry and warm-up).
 pub fn register(
     runner: &Arc<JobRunner>,
     crag: Arc<ShopService>,
@@ -55,7 +45,6 @@ pub fn register(
             move |_ctx: JobCtx| -> JobFuture {
                 let shops = shops.clone();
                 Box::pin(async move {
-                    // Both shops each tick; one failing does not skip the other (Node fires both).
                     let mut failed = None;
                     for s in &shops {
                         if let Err(e) = s.poll_order_expiry().await {
@@ -113,8 +102,6 @@ pub fn register(
     }
 }
 
-/// `setInterval(refresh, 15_000)` of `cragSubscription.refreshExpiredEntitlement()`, plus the
-/// re-delivery of the host grant to KVM guests whose last delivery failed (#4793).
 pub fn register_subscription_refresh(
     runner: &Arc<JobRunner>,
     sub: Arc<crate::subscription::HostSubscription>,
@@ -143,9 +130,6 @@ pub fn register_subscription_refresh(
     );
 }
 
-/// Seats follow the slots without anyone opening the panel: stopped CRAG slots give theirs back,
-/// new rights go to running CRAG slots without a license. The pass runs detached: cutting a
-/// rights change short (leader handover) would leave the subscription marked busy.
 pub fn register_seat_settlement(
     runner: &Arc<JobRunner>,
     sub: Arc<crate::subscription::HostSubscription>,
@@ -187,7 +171,6 @@ mod tests {
     use std::time::Duration;
     use vm2_jobs::{JobRunner, TriggerResult};
 
-    /// What one delivery into a guest does.
     #[derive(Clone, Copy)]
     enum Outcome {
         Fail,
@@ -196,7 +179,6 @@ mod tests {
         DeliverAfter(u64),
     }
 
-    /// Running local KVM slots; each delivery takes the next scripted outcome, then succeeds.
     struct Host {
         targets: Vec<&'static str>,
         script: Mutex<HashMap<String, VecDeque<Outcome>>>,
@@ -304,7 +286,6 @@ mod tests {
         }
     }
 
-    /// Every slot holds a valid host-subscription permit.
     struct License;
 
     impl LicenseBackend for License {
@@ -408,7 +389,6 @@ mod tests {
         dir
     }
 
-    /// One control-plane process: the subscription over `dir` and its 15 s job.
     fn process(dir: &Path, host: &Arc<Host>) -> (Arc<HostSubscription>, Arc<JobRunner>) {
         let none = PathBuf::from("/nonexistent");
         let sub = Arc::new(
@@ -470,7 +450,6 @@ mod tests {
             ],
         );
         let (sub, runner) = process(&dir, &host);
-        // The subscription checks exact directory modes even with a group-writable umask.
         for path in [&dir, &sub.paths().base, &sub.paths().public_dir] {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
@@ -547,10 +526,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// #4793: a host-rights change re-delivers the grant to every running guest; a guest whose
-    /// delivery failed was left fenced on the old grant and nothing touched it again. The slot
-    /// must stay reported, and the 15 s job must re-deliver to it, until a delivery is confirmed:
-    /// one that did not reach the guest (`Ok(false)`) is not a recovery.
     #[tokio::test]
     async fn failed_kvm_guest_delivery_is_reported_and_retried_by_the_refresh_job() {
         let dir = host_dir("kvm-retry");
@@ -589,10 +564,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #4793: the failures one process recorded are gone after a restart or a leader takeover,
-    /// so the new leader checks every running guest (bounded, the projection re-reads the guest's
-    /// fence and digests). A pass gives each slot a bounded budget so guests that hang cannot
-    /// keep the ones behind them from being retried.
     #[tokio::test(start_paused = true)]
     async fn new_leader_reconciles_guests_and_slow_guests_do_not_starve_the_rest() {
         let dir = host_dir("kvm-takeover");
@@ -660,13 +631,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The CRAG shop over a real order table and a host whose Authority the test controls.
     struct Shop {
         shop: Arc<crate::shop::ShopService>,
         runner: Arc<JobRunner>,
         world: Arc<crate::subscription::testkit::World>,
         clock: Arc<crate::env::ManualClock>,
-        /// Order status at the supplier.
         paid: Arc<Mutex<&'static str>>,
         admin: deadpool_postgres::Pool,
         schema: String,
@@ -750,7 +719,6 @@ mod tests {
             .await
             .unwrap();
             let (world, sub, clock, dir) = crate::subscription::testkit::World::new(name, vec![]);
-            // Checkout makes the receipt key before it stores an order.
             crate::shop::receipt::load_order_receipt_key(&dir, sub.env(), async { false })
                 .await
                 .unwrap();
@@ -848,9 +816,6 @@ mod tests {
 
     const ORDER: &str = "11111111-1111-4111-8111-111111111111";
 
-    /// A paid direct-credit order lands without anyone opening the page. While the Authority does
-    /// not confirm the credit the order is not `active`: it shows why and when it is tried again,
-    /// and the job retries until the rights are on this host.
     #[tokio::test]
     async fn paid_direct_credit_lands_in_the_background_and_a_failed_sync_is_not_active() {
         let Some(s) = Shop::open("credit_job").await else {
@@ -892,8 +857,6 @@ mod tests {
         s.close().await;
     }
 
-    /// `retry-activation` retries a failed credit at once, for the buyer too; the running-slot
-    /// summary is for administrators.
     #[tokio::test]
     async fn failed_direct_credit_is_retried_by_hand() {
         let Some(s) = Shop::open("credit_retry").await else {

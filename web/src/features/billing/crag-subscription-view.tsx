@@ -36,7 +36,6 @@ import {
   geminiSlotsSummary,
 } from './crag-shop-slots'
 
-// 折叠区展开后才下载，首屏不带槽位表、工具表单和内核下载。
 const CragSlotsPanel = lazy(() => import('./crag-slots-panel'))
 const CragShopTools = lazy(() => import('./crag-shop-tools'))
 
@@ -114,7 +113,6 @@ function Alert({
   )
 }
 
-/** 本机订阅异常。正常时什么都不显示，首屏只留选购。 */
 function HostAlerts({
   host,
   geminiHost,
@@ -217,7 +215,6 @@ function useGeminiHostStatus(enabled: boolean) {
 let selectedProductState: ShopProduct | null = null
 const productListeners = new Set<() => void>()
 
-/** 面板用 hash 路由：站内链接的参数在 # 后面，旧书签的在 # 前面，两种都认。 */
 function productInHash(): string | null {
   const hash = window.location?.hash ?? ''
   const start = hash.indexOf('?')
@@ -277,7 +274,6 @@ function subscribeSelectedProduct(listener: () => void) {
     typeof window !== 'undefined' &&
     typeof window.addEventListener === 'function'
   ) {
-    // 从带参数的站内链接进来时以链接为准，不沿用上次选的产品。
     if (productInHash()) selectedProductState = null
     const onPopState = () => {
       selectedProductState = null

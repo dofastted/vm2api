@@ -43,8 +43,6 @@ def send(root, end, seconds):
 
 
 def check_prefix(previous, root, manifest):
-    # The original receipt may have been interrupted after any complete frame.
-    # Never append to that copy or certify a different capture with the same filenames.
     if not previous.is_dir():
         raise ValueError("missing interrupted capture")
     compared = 0

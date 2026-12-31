@@ -190,7 +190,6 @@ exec ${realGit} "$@"
       await git('config', 'user.name', 'Fixture')
       await git('config', 'user.email', 'fixture@invalid')
       if (originRemote) {
-        // A mirror install: the official URL is unreachable and only `origin` works.
         await git('remote', 'add', 'origin', root)
         await git('config', 'url./nonexistent/.insteadOf', 'https://github.com/dofastted/vm2api.git')
       } else {
@@ -218,7 +217,6 @@ exec ${realGit} "$@"
       fs.writeFileSync(path.join(root, 'config/agy-acp-spec.json'), 'new Gemini protocol\n')
       fs.writeFileSync(path.join(root, 'config/claude-code-spec.json'), '{"claude_version":"2.1.337"}\n')
       fs.writeFileSync(path.join(root, 'docker-compose.build.yml'), 'new compose\n')
-      // Keep the routing file unchanged so an ordinary operator edit can carry.
       if (cleanRouting || routingConflict) fs.writeFileSync(path.join(root, 'config/routing.json'), 'new routing\n')
       if (linkedEnvChange) {
         fs.unlinkSync(path.join(root, 'active'))
@@ -269,10 +267,6 @@ exec ${realGit} "$@"
             BOOT_VERSION: bootVersion,
             PORT: String(server.address().port),
             VM2API_API_KEY: 'test-key',
-            // The probe paces itself to `KIN_RATE_REFILL` requests per second,
-            // one by default. The fake-bin `sleep` shim only removes the retry
-            // loop's own wait, so a verification that exhausts all 45 attempts
-            // spent ~52s inside that pacing alone and blew the timeout below.
             KIN_RATE_REFILL: '1000',
             ...env,
           },
@@ -697,7 +691,6 @@ test('panel upgrade refreshes claude-code-spec.json while preserving routing.jso
     '/opt/vm2api',
   ])
 
-  // Fault tolerance: a non-zero update-crag.mjs warning must not abort an already-verified panel upgrade.
   const warnRun = await runUpgrade({
     source: false,
     arch: 'amd64',
@@ -774,7 +767,6 @@ test('docker-compose.yml and panel-upgrade.sh align stop grace period with the g
   const match = vm2apiBlock.match(/^\s+stop_grace_period:\s*\$\{VM2API_STOP_GRACE_PERIOD:-(\d+)s\}/m)
   assert.ok(match, 'expected vm2api stop_grace_period default in docker-compose.yml')
   const defaultStopGraceSec = Number(match[1])
-  // kin-gateway waits for requests (KIN_SHUTDOWN_DRAIN_TIMEOUT_MS), then settles and exits (FINISH_BUDGET).
   const gatewayConfig = fs.readFileSync(
     path.resolve(import.meta.dirname, '../../crates/gateway/gateway-bin/src/config.rs'),
     'utf8',

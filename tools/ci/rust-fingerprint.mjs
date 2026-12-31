@@ -1,23 +1,4 @@
 #!/usr/bin/env node
-/**
- * Content-addressed input fingerprints for vm2api Rust CI jobs, plus verified pass
- * reuse lookup against same-repository GitHub Actions runs.
- *
- * Usage:
- *   node tools/ci/rust-fingerprint.mjs                  # print JSON fingerprints
- *   node tools/ci/rust-fingerprint.mjs --check-reuse    # query GitHub API for verified passes
- *   node tools/ci/rust-fingerprint.mjs --check-reuse --github-output "$GITHUB_OUTPUT"
- *
- * Security / integrity invariants:
- *   - Only reuses runs from the SAME repository (head_repository.id === repository.id).
- *     Fork PR runs are never trusted or accepted.
- *   - Only reuses runs from `.github/workflows/test.yml` (which is itself hashed into the
- *     fingerprint, so any workflow modification invalidates reuse).
- *   - Only reuses jobs whose GitHub server-side status is `completed` and conclusion is
- *     `success`; for matrix job `rust-test`, ALL required shards must be `success` and no
- *     shard may have a non-success conclusion.
- *   - Fails open to running the job on any lookup miss, timeout, rate limit, or API error.
- */
 import { execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -30,8 +11,6 @@ export const FINGERPRINT_VERSION = 'rust-fp-v1'
 export const ARTIFACT_PREFIX = 'rust-pass-v1'
 export const WORKFLOW_PATH = '.github/workflows/test.yml'
 
-// Files outside crates/ that are compiled in via include_str!/include_bytes!, read at test
-// runtime via CARGO_MANIFEST_DIR, read by build.rs, or define toolchain/CI execution semantics.
 export const CORE_EXACT_FILES = new Set([
   'Cargo.toml',
   'Cargo.lock',
@@ -55,7 +34,6 @@ export const CORE_DIR_PREFIXES = [
   '.cargo/',
 ]
 
-// Additional files read only by the `rust-gateway` job (check-contracts, check-surfaces, npm ci).
 const GATEWAY_EXTRA_EXACT_FILES = new Set([
   'Dockerfile',
   'deploy/Dockerfile.arm64-control',
@@ -101,7 +79,6 @@ export function isWsDepsInput(relPath) {
   if (!isCoreRustInput(p)) return false
   if (p.startsWith('crates/gateway/gateway-bin/')) return false
   if (p === WORKFLOW_PATH || p.startsWith('tools/ci/')) return false
-  // Runtime-only or gateway-bin-only inputs do not affect upstream crate `.rlib`s.
   if (
     p === 'VERSION' ||
     p === 'scripts/docker-entrypoint.sh' ||
@@ -192,7 +169,6 @@ export function computeFingerprints(root = REPO_ROOT) {
     }
   }
 
-  // check-surfaces.mjs checks the set of feature directory names under web/src/features/.
   const webFeatures = listWebFeatureDirs(root)
   gwExtraHash.update(`D web/src/features\0${webFeatures.join(',')}\n`)
 
@@ -279,7 +255,6 @@ export async function findVerifiedPass({
     const wr = art.workflow_run
     if (!wr || !wr.id) continue
     if (currentRunId && String(wr.id) === String(currentRunId)) continue
-    // Reject forks immediately at the artifact metadata level.
     if (wr.repository_id == null || wr.head_repository_id !== wr.repository_id) continue
 
     checked++

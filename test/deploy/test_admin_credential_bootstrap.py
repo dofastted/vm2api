@@ -186,7 +186,6 @@ class InstallerSeedTests(unittest.TestCase):
             self.assertIn("SEEDED=1", proc.stdout)
             self.assertNotIn(value, proc.stdout, "must not be printed to stdout")
             self.assertNotIn(value, proc.stderr, "must not be printed to stderr")
-            # Idempotent: a second upgrade keeps the rotated value.
             run_installer_env_seed(install_dir, seed_lines=(install_dir / ".env").read_text())
             self.assertEqual(_env_value(install_dir / ".env", "VM2API_ADMIN_PASSWORD"), value)
 
@@ -197,7 +196,6 @@ class InstallerSeedTests(unittest.TestCase):
             envf = install_dir / ".env"
             first = _env_value(envf, "VM2API_ADMIN_PASSWORD")
             self.assertTrue(first, "first run must seed a password")
-            # Re-run the same real entry point: an upgrade/restart must be idempotent.
             run_installer_env_seed(install_dir, seed_lines=envf.read_text())
             self.assertEqual(
                 _env_value(envf, "VM2API_ADMIN_PASSWORD"),

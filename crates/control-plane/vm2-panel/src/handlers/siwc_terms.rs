@@ -1,5 +1,3 @@
-//! SIWC risk terms and the server-side consent gate.
-
 use crate::auth::{AuthContext, AuthKind};
 use crate::body::read_json_body;
 use crate::jscompat_local::iso_from_ms;
@@ -47,7 +45,6 @@ pub(crate) fn is_siwc_request(body: &Value) -> bool {
         .is_some_and(|flavor| flavor.trim().eq_ignore_ascii_case("siwc"))
 }
 
-/// Check the current panel principal before generating the SIWC authorization URL.
 pub(crate) async fn require_current_terms(
     state: &PanelState,
     auth: &AuthContext,

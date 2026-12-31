@@ -42,9 +42,6 @@ def env_has(path: Path, key: str) -> bool:
     return any(line.startswith(f"{key}=") and line[len(key) + 1:].strip() for line in lines)
 
 
-# Bare `docker compose` (including the panel's one-click upgrade helper) reads
-# COMPOSE_FILE from .env; without it the base service would start on ./vms and
-# ./data instead of .local/arm64. The helper mounts VM2API_HOST_ROOT.
 COMPOSE_FILE = "docker-compose.yml:docker-compose.arm64.yml"
 
 
