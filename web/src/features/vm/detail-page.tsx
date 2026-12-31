@@ -693,7 +693,10 @@ export function VmDetailBody({
                       body: JSON.stringify({ vm_id: id }),
                     }
                   ),
-                done: () => toast.success('已绑定'),
+                done: () => {
+                  setBindId('')
+                  toast.success('已绑定')
+                },
               })
             }
             onProbe={() =>

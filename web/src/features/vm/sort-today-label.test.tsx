@@ -14,6 +14,7 @@ import { TodoPage } from '@/features/mobile/todo-page'
 import { MobileVmPage } from '@/features/mobile/vm-page'
 import { useCreateExit } from './create-exit-field'
 import { VmDetailBody, VmDetailPage } from './detail-page'
+import * as proxyTab from './detail-proxy-tab'
 import { VmListEmptyState, VmListPage } from './list-page'
 import {
   geminiCragSubscriptionQueryOptions,
@@ -910,6 +911,48 @@ describe('VM today sort wording and query convergence', () => {
       )
     } finally {
       detailHarness.hooks = null
+      client.clear()
+    }
+  })
+
+  it('keeps the chosen exit on bind failure and resets it after a successful bind', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client.setQueryData(['panel', 'vm', 'vm-01'], {
+      vm: { id: 'vm-01', proxy_id: 'px-old' },
+    })
+    const apiMock = vi.mocked(api)
+    apiMock
+      .mockReset()
+      .mockRejectedValueOnce(new Error('bind failed'))
+      .mockResolvedValueOnce({ ok: true })
+    detailHarness.hooks = { values: [], cursor: 0 }
+    const tab = vi.spyOn(proxyTab, 'VmProxyTab')
+    const renderProxy = () => {
+      detailHarness.hooks!.cursor = 0
+      tab.mockClear()
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <VmDetailBody id='vm-01' tab='proxy' onTabChange={() => {}} />
+        </QueryClientProvider>
+      )
+      return tab.mock.calls[0][0]
+    }
+    try {
+      renderProxy().onBindIdChange('px-new')
+      const selected = renderProxy()
+      expect(selected.bindId).toBe('px-new')
+      await selected.onBind('px-new')
+      const retry = renderProxy()
+      expect(retry.bindId).toBe('px-new')
+      await retry.onBind('px-new')
+      expect(apiMock).toHaveBeenCalledTimes(2)
+      expect(renderProxy().bindId).toBe('')
+    } finally {
+      detailHarness.hooks = null
+      tab.mockRestore()
       client.clear()
     }
   })
