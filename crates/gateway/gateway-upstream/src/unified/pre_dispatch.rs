@@ -20,8 +20,7 @@ use super::{
     decide_health_probe_intercept, derive_gemini_prefix_seed_from_json,
     derive_gemini_stateless_session_id, derive_scoped_gemini_conversation_id,
     detect_warmup_intercept, effective_pre_commit_deadline_ms, effective_target_model_family,
-    estimate_anthropic_large_cold, estimate_calibrated_flat_input_tokens,
-    evaluate_inbound_gates_from_parts, extract_device_id_from_body,
+    estimate_anthropic_large_cold, evaluate_inbound_gates_from_parts, extract_device_id_from_body,
     extract_inbound_parent_session_id, extract_trailing_tool_result_call_ids,
     flatten_headers_lowercase, format_warmup_sse, has_compact_header, is_count_tokens_enabled,
     is_gemini_scope_model, is_google_ai_plan_model, is_panel_diagnostics_request,
@@ -1440,6 +1439,7 @@ impl FailoverRunner {
                 .unwrap_or(facts.requested_model.as_str());
             match crate::context_limit::evaluate_pre_dispatch_context_limit(
                 crate::context_limit::ContextLimitEvalInput {
+                    endpoint_kind: &ctx.endpoint_kind,
                     family: model_family,
                     raw_model: effective_ctx_model,
                     headers: &ctx.headers,
@@ -1452,6 +1452,7 @@ impl FailoverRunner {
                     live_resolver: self.model_context_window.get().map(Arc::as_ref),
                     routing_raw: &routing_snap.raw,
                     usage_store: self.session_context_usage(),
+                    calibration_store: self.context_calibration(),
                 },
             ) {
                 crate::context_limit::ContextLimitDecision::Allow { pending_baseline } => {
@@ -1479,9 +1480,12 @@ impl FailoverRunner {
                         model = %rej.canonical_model,
                         decision_method = rej.decision_method,
                         estimated_tokens = rej.reported_tokens,
-                        lower_bound_tokens = rej.lower_bound_tokens,
+                        raw_estimated_tokens = rej.raw_estimated_tokens,
                         calibrated_tokens = rej.calibrated_tokens,
+                        threshold_tokens = rej.threshold_tokens,
                         max_context_tokens = rej.max_context_tokens,
+                        calibration_factor = rej.calibration_factor,
+                        calibration_samples = rej.calibration_samples,
                         limit_source = rej.limit_source,
                         "local pre-dispatch context limit guard rejected oversized request"
                     );
@@ -1961,9 +1965,31 @@ impl FailoverRunner {
             }
         };
         self.previous_responses().expand_and_finalize(&mut parsed);
-        let is_gemini_ct = model_family == ModelFamily::Gemini
-            || matches!(ctx.endpoint_kind, InboundEndpointKind::Gemini { .. });
-        let tokens = estimate_calibrated_flat_input_tokens(&parsed, is_gemini_ct);
+        let est_family = if model_family == ModelFamily::Gemini
+            || matches!(ctx.endpoint_kind, InboundEndpointKind::Gemini { .. })
+        {
+            gateway_proto::TokenEstimatorFamily::Gemini
+        } else if model_family == ModelFamily::Openai {
+            gateway_proto::TokenEstimatorFamily::OpenAi
+        } else {
+            gateway_proto::TokenEstimatorFamily::Claude
+        };
+        let raw_tokens =
+            gateway_proto::estimate_calibrated_flat_input_tokens_for_family(&parsed, est_family);
+        let canonical = crate::context_limit::resolve_canonical_model_for_calibration(
+            model_family,
+            parsed.facts.requested_model.as_str(),
+            &ctx.headers,
+            self.model_context_window.get().map(Arc::as_ref),
+        );
+        let cal = self
+            .context_calibration()
+            .lookup(canonical.as_str(), ctx.api_key.id.as_str());
+        let tokens = if cal.ready {
+            ((raw_tokens as f64) * cal.factor).round().max(1.0) as u64
+        } else {
+            raw_tokens
+        };
         let rendered = match ctx.endpoint_kind {
             InboundEndpointKind::AnthropicCountTokens => render_anthropic_count_tokens(tokens),
             InboundEndpointKind::OpenAiResponsesInputTokens => {
@@ -2949,11 +2975,9 @@ mod tests {
         );
 
         let limit = DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS;
-        let est = |body: &Value| {
-            estimate_request_context_tokens(body, ModelFamily::Claude, limit).lower_bound
-        };
+        let est =
+            |body: &Value| estimate_request_context_tokens(body, ModelFamily::Claude).raw_tokens;
 
-        // 1. Valid 200k and ~900k prompts must NOT be false-rejected.
         let ok_200k = json!({
             "model": "claude-sonnet-5-5",
             "messages": [{ "role": "user", "content": "hello world ".repeat(100_000) }]
@@ -2962,36 +2986,27 @@ mod tests {
 
         let ok_900k = json!({
             "model": "claude-sonnet-5-5",
-            "messages": [{ "role": "user", "content": "The quick brown fox jumps over the lazy dog. ".repeat(90_000) }]
+            "messages": [{ "role": "user", "content": "The quick brown fox jumps over the lazy dog. ".repeat(85_000) }]
         });
         let est_900k = est(&ok_900k);
         assert!(
-            est_900k <= limit && est_900k > 250_000,
-            "~900k English prompt should estimate safely below limit without false rejection, got {est_900k}"
+            est_900k <= limit && est_900k > 650_000,
+            "~900k English prompt should estimate near real count below limit, got {est_900k}"
         );
 
-        // 2. Clearly over-1M multi-word ASCII prompt is rejected locally.
         let over_1m_ascii = json!({
             "model": "claude-sonnet-5-5",
-            "messages": [{ "role": "user", "content": "alpha beta gamma delta 12345 ".repeat(360_000) }]
+            "messages": [{ "role": "user", "content": "alpha beta gamma delta 12345 ".repeat(200_000) }]
         });
-        assert!(
-            est(&over_1m_ascii) > limit,
-            ">1M ASCII prompt must exceed 1,000,000 token threshold"
-        );
+        assert!(est(&over_1m_ascii) > limit);
 
-        // 3. Clearly over-1M CJK prompt is rejected locally (not bytes/4).
         let over_1m_cjk = json!({
             "model": "claude-sonnet-5-5",
-            "messages": [{ "role": "user", "content": "中文测试".repeat(700_000) }]
+            "messages": [{ "role": "user", "content": "中文测试".repeat(250_000) }]
         });
-        assert!(
-            est(&over_1m_cjk) > limit,
-            ">1M CJK prompt must exceed 1,000,000 token threshold"
-        );
+        assert!(est(&over_1m_cjk) > limit);
 
-        // 4. Huge base64 PNG/PDF + large thinking/signature blobs do NOT cause false rejection!
-        let huge_base64 = "QUFB".repeat(2_000_000); // 8 MB base64 image (~2M bytes/4 if wrongly counted as text)
+        let huge_base64 = "QUFB".repeat(2_000_000);
         let huge_sig = "S".repeat(5_000_000);
         let media_and_thinking = json!({
             "model": "claude-opus-5-5",
@@ -3014,15 +3029,10 @@ mod tests {
                 }
             ]
         });
-        let est_media = est(&media_and_thinking);
-        assert!(
-            est_media < 10_000,
-            "base64 media + prior thinking/signatures must not inflate context estimate: {est_media}"
-        );
+        assert!(est(&media_and_thinking) < 10_000);
 
-        // 5. Large tool definitions + tool_result text combined over 1M triggers rejection.
-        let large_tool_desc = "tool param spec 12345 ".repeat(220_000);
-        let large_tool_result = "result line ok 67890 ".repeat(220_000);
+        let large_tool_desc = "tool param spec 12345 ".repeat(140_000);
+        let large_tool_result = "result line ok 67890 ".repeat(140_000);
         let over_1m_tools = json!({
             "model": "claude-sonnet-5-5",
             "tools": [{
@@ -3036,22 +3046,14 @@ mod tests {
                 { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_1", "content": large_tool_result }] }
             ]
         });
-        assert!(
-            est(&over_1m_tools) > limit,
-            "combined tools + tool_result exceeding 1M must trigger guard"
-        );
+        assert!(est(&over_1m_tools) > limit);
 
-        // 6. Long whitespace-free strings in `instructions` / `tool_use.input` are NOT misclassified
-        //    as base64 blobs, while `data:*;base64,...` data URIs and `b64_json` fields ARE capped.
         let minified_over_1m = json!({
             "model": "claude-sonnet-5-5",
-            "instructions": "a1b2c3d4e5f6g7h8".repeat(400_000),
+            "instructions": "a1b2c3d4e5f6g7h8".repeat(120_000),
             "messages": [{ "role": "user", "content": "ok" }]
         });
-        assert!(
-            est(&minified_over_1m) > limit,
-            "whitespace-free instructions over 1M must not bypass guard as base64"
-        );
+        assert!(est(&minified_over_1m) > limit);
         let mime_wrapped_b64 = format!("{}\r\n", "QUFB".repeat(19)).repeat(80_000);
         let data_uri_media = json!({
             "model": "claude-sonnet-5-5",

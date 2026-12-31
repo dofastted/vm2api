@@ -630,12 +630,16 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                     || o.usage_iterations.as_ref().is_some_and(|i| !i.is_empty())
             }) || telemetry.observed_extra_billing.web_search_requests > 0
                 || !telemetry.observed_extra_billing.advisor_usage.is_empty();
-            ctx_base.commit(
+            if let Some(obs) = ctx_base.commit(
                 raw_history_usage,
                 outcome.as_ref().and_then(|o| o.message_id.as_deref()),
                 has_multi_iter,
                 history_restored,
-            );
+            ) {
+                stream_diagnostics
+                    .error_details
+                    .insert("context_limit_observe".into(), obs);
+            }
         }
         let _ = lease_guard.release_ok(Some(raw_hop_first_byte_ms.max(0) as u64), None, quota_hdrs);
     }
@@ -2150,12 +2154,16 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             .as_ref()
             .map(|c| c.message_id.as_str())
             .filter(|s| !s.is_empty());
-        ctx_base.commit(
+        if let Some(obs) = ctx_base.commit(
             raw_history_usage,
             resp_id,
             extra_billing.web_search_requests > 0 || !extra_billing.advisor_usage.is_empty(),
             history_restored,
-        );
+        ) {
+            stream_diagnostics
+                .error_details
+                .insert("context_limit_observe".into(), obs);
+        }
     }
     // Recorded before the client sees the error event: its own retry can arrive right after.
     let mut codex_stall_cooldown_sec = None;

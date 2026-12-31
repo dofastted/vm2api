@@ -495,6 +495,7 @@ pub struct FailoverRunner {
     session_home_paths: Arc<crate::unified::SessionHomePathStore>,
     session_brands: Arc<crate::unified::SessionBrandStore>,
     session_context_usage: Arc<crate::context_limit::SessionContextUsageStore>,
+    context_calibration: Arc<crate::context_limit::ContextCalibrationStore>,
     codex_files: Arc<crate::codex_uds::CodexFileOwnershipRegistry>,
     codex_realtime: Arc<crate::codex_uds::CodexRealtimeCallRegistry>,
     codex_runtime_persist_hook: Option<CodexRuntimePersistHook>,
@@ -728,6 +729,7 @@ impl FailoverRunner {
             session_home_paths: Arc::new(crate::unified::SessionHomePathStore::new()),
             session_brands: Arc::new(crate::unified::SessionBrandStore::new()),
             session_context_usage: Arc::new(crate::context_limit::SessionContextUsageStore::new()),
+            context_calibration: Arc::new(crate::context_limit::ContextCalibrationStore::new()),
             codex_files: Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default()),
             codex_realtime: Arc::new(crate::codex_uds::CodexRealtimeCallRegistry::default()),
             codex_runtime_persist_hook: None,
@@ -1240,6 +1242,10 @@ impl FailoverRunner {
         &self,
     ) -> &Arc<crate::context_limit::SessionContextUsageStore> {
         &self.session_context_usage
+    }
+
+    pub fn context_calibration(&self) -> &Arc<crate::context_limit::ContextCalibrationStore> {
+        &self.context_calibration
     }
 
     pub fn gemini_session_presets(&self) -> &Arc<crate::unified::GeminiSessionPresetStore> {

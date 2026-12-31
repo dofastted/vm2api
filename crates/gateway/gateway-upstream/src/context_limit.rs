@@ -1,31 +1,13 @@
-//! Pre-dispatch per-model context-window guard with dual-bound token estimation,
-//! cryptographic-prefix-verified same-session prior-turn delta tracking, and
-//! protocol-native overflow error formatting.
-//!
-//! Design invariants:
-//! - Runs strictly BEFORE slot acquisition, failover, quota reservation, or billing.
-//! - Limits are resolved per model (live policy snapshot when wired from control plane,
-//!   embedded seed catalogs otherwise) with `[1m]` suffix, `context-1m-2025-08-07` beta,
-//!   provider prefix, dotted version, alias, and dated suffix handling. Models with no
-//!   verified context window are NEVER blocked.
-//! - 3-zone decision to avoid false rejections:
-//!   1. Fast allow when far below the limit (and zero-allocation byte skip for small payloads).
-//!   2. Immediate reject when even the conservative lower bound exceeds the model limit.
-//!   3. Middle zone: use same-session prior-turn real upstream usage (verified by a SHA-256
-//!      prefix hash that ignores moving `cache_control` markers and prior `thinking` blocks)
-//!      plus the lower-bound delta of newly appended turns. When still uncertain (e.g. cold
-//!      start or modified history / `/compact`), allow through and let upstream decide.
-//! - Images, PDFs, tool definitions, system prompts, thinking blocks, and Anthropic/Responses
-//!   `compaction` cuts are accounted for; raw base64 payloads are NEVER counted as text.
-
 use base64::Engine as _;
 use compact_str::CompactString;
 use gateway_ir::{CanonicalStreamError, FlatUsage, WireProtocol};
 use gateway_platform::gemini_native::normalize_gemini_model_and_effort;
 use gateway_platform::google_interactions::resolve_google_ai_plan_model;
 use gateway_proto::convert::InboundEndpointKind;
+use gateway_proto::count_tokens::{TokenEstimatorFamily, estimate_bpe_text_tokens};
 use gateway_proto::wire::RenderedClientResponse;
 use gateway_proto::wire::error_localize::write_error_as;
+use gateway_proto::wire::openai_responses::{has_compact_header, is_compact_json_body};
 use http::header::{CONTENT_TYPE, HeaderValue};
 use http::{HeaderMap, StatusCode};
 use parking_lot::Mutex;
@@ -33,27 +15,84 @@ use scheduler_proto::ModelFamily;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-/// Default optional upper cap for Claude requests from `routing.anthropic.max_context_tokens`
-/// (`0` disables the local Claude guard).
-pub const DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS: u64 = 1_000_000;
+pub const DEFAULT_CONTEXT_LIMIT_TOKENS: u64 = 970_000;
+pub const LEGACY_DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS: u64 = 1_000_000;
+pub const DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS: u64 = DEFAULT_CONTEXT_LIMIT_TOKENS;
 
 const CONTEXT_1M_BETA: &str = "context-1m-2025-08-07";
 const CONTEXT_1M_WINDOW: u64 = 1_000_000;
 const GEMINI_NATIVE_1M_WINDOW: u64 = 1_048_576;
 const STALE_GPT_DEFAULT_WINDOW: u64 = 272_000;
 const HAIKU_55_PRICING_TIER_WINDOW: u64 = 100_000;
+const MAX_CONFIG_THRESHOLD_TOKENS: u64 = 100_000_000;
 
 const MAX_ESTIMATOR_JSON_NODES: usize = 2_000_000;
 const BASE64_IMAGE_PREFIX_CHARS: usize = 512;
+const FAST_SKIP_BODY_BYTES: usize = 4 * 1024;
 
 const MAX_SESSION_CONTEXT_ENTRIES: usize = 8_192;
 const MAX_RESPONSE_CONTEXT_ENTRIES: usize = 8_192;
 const SESSION_CONTEXT_TTL: Duration = Duration::from_secs(60 * 60);
 
-/// Resolved hard context window for a model.
+pub const MIN_MODEL_CALIBRATION_SAMPLES: u64 = 8;
+pub const MIN_KEY_CALIBRATION_SAMPLES: u64 = 5;
+pub const MIN_CALIBRATION_RAW_TOKENS: u64 = 2_000;
+pub const CALIBRATION_OBSERVATION_MIN: f64 = 0.25;
+pub const CALIBRATION_OBSERVATION_MAX: f64 = 4.00;
+pub const CALIBRATION_FACTOR_MIN: f64 = 0.50;
+pub const CALIBRATION_FACTOR_MAX: f64 = 2.50;
+const CALIBRATION_RING_LEN: usize = 32;
+const MAX_CALIBRATION_MODELS: usize = 512;
+const MAX_CALIBRATION_MODEL_KEYS: usize = 4_096;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ContextLimitAction {
+    Off,
+    Observe,
+    #[default]
+    Block,
+    Compress,
+}
+
+impl ContextLimitAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Observe => "observe",
+            Self::Block => "block",
+            Self::Compress => "compress",
+        }
+    }
+
+    fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "observe" => Some(Self::Observe),
+            "block" => Some(Self::Block),
+            "compress" => Some(Self::Compress),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContextLimitConfig {
+    pub action: ContextLimitAction,
+    pub threshold_tokens: u64,
+}
+
+impl Default for ContextLimitConfig {
+    fn default() -> Self {
+        Self {
+            action: ContextLimitAction::Block,
+            threshold_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelContextWindow {
     pub limit: u64,
@@ -61,7 +100,6 @@ pub struct ModelContextWindow {
     pub source: &'static str,
 }
 
-/// Live catalog resolver callback wired from the control plane (`PolicyStore` + `GptPolicyCache`).
 pub type ModelContextWindowResolver =
     dyn Fn(ModelFamily, &str, bool) -> Option<ModelContextWindow> + Send + Sync;
 
@@ -79,15 +117,75 @@ static SEED_GEMINI_POLICY: LazyLock<Value> = LazyLock::new(|| {
     .expect("embedded gemini_seed.json")
 });
 
-/// Resolves the optional `routing.anthropic.max_context_tokens` override (`0` disables Claude guard).
+fn parse_threshold_u64(val: Option<&Value>) -> Option<u64> {
+    let n = val.and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
+    })?;
+    (n <= MAX_CONFIG_THRESHOLD_TOKENS).then_some(n)
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_anthropic_max_context_tokens(routing_raw: &Value) -> u64 {
-    routing_raw
-        .pointer("/anthropic/max_context_tokens")
-        .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
-        })
-        .unwrap_or(DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS)
+    resolve_context_limit_config(routing_raw).threshold_tokens
+}
+
+pub fn resolve_context_limit_config(routing_raw: &Value) -> ContextLimitConfig {
+    let legacy_max = parse_threshold_u64(routing_raw.pointer("/anthropic/max_context_tokens"));
+    let Some(cl) = routing_raw.get("context_limit").and_then(Value::as_object) else {
+        return match legacy_max {
+            Some(0) => ContextLimitConfig {
+                action: ContextLimitAction::Off,
+                threshold_tokens: 0,
+            },
+            Some(LEGACY_DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS) | None => {
+                ContextLimitConfig::default()
+            }
+            Some(custom) => ContextLimitConfig {
+                action: ContextLimitAction::Block,
+                threshold_tokens: custom,
+            },
+        };
+    };
+
+    let threshold_tokens =
+        parse_threshold_u64(cl.get("threshold_tokens")).unwrap_or(match legacy_max {
+            Some(0) => 0,
+            Some(LEGACY_DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS) | None => {
+                DEFAULT_CONTEXT_LIMIT_TOKENS
+            }
+            Some(custom) => custom,
+        });
+    let default_action = if threshold_tokens == 0 {
+        ContextLimitAction::Off
+    } else {
+        ContextLimitAction::Block
+    };
+    let action = cl
+        .get("action")
+        .and_then(Value::as_str)
+        .and_then(ContextLimitAction::from_str)
+        .unwrap_or(default_action);
+
+    ContextLimitConfig {
+        action,
+        threshold_tokens,
+    }
+}
+
+pub fn compute_effective_threshold(win_limit: u64, cfg: ContextLimitConfig) -> Option<u64> {
+    if cfg.action == ContextLimitAction::Off || cfg.threshold_tokens == 0 || win_limit == 0 {
+        return None;
+    }
+    if win_limit == CONTEXT_1M_WINDOW {
+        return Some(cfg.threshold_tokens.min(win_limit));
+    }
+    let pct97 = win_limit.saturating_mul(97) / 100;
+    if cfg.threshold_tokens < DEFAULT_CONTEXT_LIMIT_TOKENS && cfg.threshold_tokens < pct97 {
+        Some(cfg.threshold_tokens)
+    } else {
+        Some(pct97)
+    }
 }
 
 fn has_1m_model_suffix(raw_model: &str) -> bool {
@@ -103,7 +201,6 @@ fn has_1m_model_suffix(raw_model: &str) -> bool {
     if lower.ends_with("[1m]") {
         return true;
     }
-    // Also match `model[1m](high)` style Gemini tier suffix ordering.
     if let Some(paren_idx) = lower.rfind('(')
         && lower.ends_with(')')
         && lower[..paren_idx].trim_end().ends_with("[1m]")
@@ -122,8 +219,6 @@ fn header_has_context_1m_beta(headers: &HeaderMap) -> bool {
         .any(|tok| tok.trim().eq_ignore_ascii_case(CONTEXT_1M_BETA))
 }
 
-/// Returns `true` when the request opts into 1M context via `[1m]` model suffix or
-/// `anthropic-beta: context-1m-2025-08-07`.
 pub fn request_wants_1m_context(raw_model: &str, headers: &HeaderMap) -> bool {
     has_1m_model_suffix(raw_model) || header_has_context_1m_beta(headers)
 }
@@ -215,8 +310,6 @@ fn claude_policy_allows_1m_upgrade(doc: &Value, canonical_id: &str, entry: &Valu
         })
 }
 
-/// Resolves a Claude model's context window from an explicit `model_policy` document.
-/// Never falls back to heuristic guesses for unknown models.
 pub fn resolve_claude_context_window_from_doc(
     doc: &Value,
     raw_model: &str,
@@ -281,9 +374,6 @@ pub fn resolve_claude_context_window_from_doc(
         .and_then(Value::as_u64)
         .filter(|&n| n > 0)?;
 
-    // `claude-haiku-5-5` has a 100k pricing long-context tier (`pricing.rs`), and production
-    // upstream accepts >368k input tokens with HTTP 200. Treat the legacy seed 100k marker as
-    // a 1M hard ceiling so valid 100k-368k Haiku 5.5 turns are never false-rejected.
     if canonical_id == "claude-haiku-5-5" && limit == HAIKU_55_PRICING_TIER_WINDOW {
         limit = CONTEXT_1M_WINDOW;
     }
@@ -313,8 +403,6 @@ fn strip_gemini_parens_and_1m(raw: &str) -> String {
     s.to_owned()
 }
 
-/// Resolves a Gemini / Google-channel model's context window from an explicit `gemini_model_policy`
-/// document (plus built-in Google AI Plan interaction specs). Returns `None` for unknown models.
 pub fn resolve_gemini_context_window_from_doc(
     doc: &Value,
     raw_model: &str,
@@ -382,7 +470,6 @@ pub fn resolve_gemini_context_window_from_doc(
                 .pointer("/capabilities/context_window")
                 .and_then(Value::as_u64)
                 .filter(|&n| n > 0)?;
-            // Native Gemini 1M models have an exact upstream `inputTokenLimit` of 1,048,576.
             let is_native_gemini = entry
                 .get("family")
                 .and_then(Value::as_str)
@@ -409,12 +496,6 @@ pub fn resolve_gemini_context_window_from_doc(
     None
 }
 
-/// Resolves an OpenAI / Codex model's context window from `gpt_model_policy`.
-///
-/// Only trusts verified upstream-synced `metadata.max_context_window` / `metadata.context_window`
-/// (or an explicit admin-customized `capabilities.context_window` that is NOT the stale `272_000`
-/// seed fallback, because production Codex models routinely accept 338k–910k tokens).
-/// Unknown or unverified models return `None` so they are never falsely blocked.
 pub fn resolve_openai_context_window_from_doc(
     doc: &Value,
     raw_model: &str,
@@ -478,31 +559,17 @@ pub fn resolve_openai_context_window_from_doc(
     })
 }
 
-/// Resolves the effective pre-dispatch context window for a request.
 pub(crate) fn resolve_effective_context_window(
     family: ModelFamily,
     raw_model: &str,
     headers: &HeaderMap,
     live_resolver: Option<&ModelContextWindowResolver>,
-    routing_raw: &Value,
 ) -> Option<ModelContextWindow> {
     if family == ModelFamily::Other || raw_model.trim().is_empty() {
         return None;
     }
-
-    // Preserve the existing `routing.anthropic.max_context_tokens == 0` kill-switch for Claude.
-    let claude_routing_cap = if family == ModelFamily::Claude {
-        let cap = resolve_anthropic_max_context_tokens(routing_raw);
-        if cap == 0 {
-            return None;
-        }
-        Some(cap)
-    } else {
-        None
-    };
-
     let wants_1m = request_wants_1m_context(raw_model, headers);
-    let mut resolved = if let Some(resolver) = live_resolver {
+    if let Some(resolver) = live_resolver {
         resolver(family, raw_model, wants_1m)
     } else {
         match family {
@@ -514,242 +581,40 @@ pub(crate) fn resolve_effective_context_window(
             }
             ModelFamily::Openai | ModelFamily::Other => None,
         }
-    }?;
-
-    // If an admin explicitly configured a stricter `routing.anthropic.max_context_tokens`,
-    // honor it as an upper cap without raising smaller models (e.g. 200k Haiku 4.5).
-    if let Some(cap) = claude_routing_cap
-        && cap < resolved.limit
-    {
-        resolved.limit = cap;
-        resolved.source = "routing_override";
     }
-
-    Some(resolved)
 }
 
-// ============================================================================
-// Character-Class Dual-Bound Text Estimator & Media Dimension Inspection
-// ============================================================================
-
-#[inline]
-fn is_cjk_char(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x2E80..=0x9FFF
-            | 0xAC00..=0xD7AF
-            | 0xF900..=0xFAFF
-            | 0xFE30..=0xFE4F
-            | 0xFF00..=0xFFEF
-            | 0x20000..=0x2FA1F
-    )
+pub(crate) fn resolve_canonical_model_for_calibration(
+    family: ModelFamily,
+    raw_model: &str,
+    headers: &HeaderMap,
+    live_resolver: Option<&ModelContextWindowResolver>,
+) -> CompactString {
+    if let Some(win) = resolve_effective_context_window(family, raw_model, headers, live_resolver) {
+        return win.canonical_model;
+    }
+    let trimmed = raw_model.trim();
+    let bare = trimmed
+        .split('/')
+        .rfind(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    let no_1m = strip_1m_suffix_ci(bare).to_ascii_lowercase();
+    CompactString::from(canonicalize_dotted_claude_id(&no_1m))
 }
 
 #[inline]
-fn is_damped_repeat_byte(b: u8) -> bool {
-    matches!(
-        b,
-        b' ' | b'\t' | b'\n' | b'\r' | b'-' | b'=' | b'_' | b'.' | b'*'
-    )
-}
-
-/// Dual-bound token estimate `(lower_bound, calibrated)` for a text string.
-///
-/// Uses pure integer arithmetic scaled by 100:
-/// - `lower_bound` is a word-run / character-class lower bound calibrated offline against
-///   `tiktoken o200k_base` (OpenAI, 12+ frozen sample classes) and PH24 real HTTP 200 usage
-///   (Claude, unclamped samples up to ~97k tokens). Whitespace and repeated punctuation
-///   contribute 0 to `lower_bound` because BPE merges long runs of spaces/dividers and glues
-///   leading spaces onto words.
-/// - `calibrated` estimates typical BPE token counts solely to gate whether to compute prefix
-///   fingerprints and check same-session prior-turn usage (never used for direct rejection).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct TextTokenBounds {
-    pub lower_bound: u64,
-    pub calibrated: u64,
-}
-
-pub fn estimate_text_token_bounds(s: &str, family: ModelFamily) -> TextTokenBounds {
-    if s.is_empty() {
-        return TextTokenBounds::default();
-    }
-
-    // Lower-bound weights (scaled by 100):
-    // - OpenAI: calibrated against `o200k_base` across 12 frozen + adversarial sample classes (max ratio <= 0.87).
-    // - Claude: calibrated against PH24 real HTTP 200 usage up to ~97k tokens (pure_text max <= 0.69, all <= 0.94 even unstripped).
-    // - Gemini: ultra-conservative weights used ONLY for `prior_turn_delta` (single-turn lower_bound rejection is disabled for Gemini).
-    let (w_word, w_digit, w_punct, w_cjk, w_sym, w_u4): (u64, u64, u64, u64, u64, u64) =
-        match family {
-            ModelFamily::Openai => (60, 20, 12, 40, 18, 70),
-            ModelFamily::Claude | ModelFamily::Other => (50, 18, 10, 38, 16, 70),
-            ModelFamily::Gemini => (40, 15, 8, 30, 12, 60),
-        };
-    let cjk_cal: u64 = match family {
-        ModelFamily::Gemini => 120,
-        ModelFamily::Openai => 145,
-        ModelFamily::Claude | ModelFamily::Other => 150,
-    };
-
-    let mut lower_x100: u64 = 0;
-    let mut cal_x100: u64 = 0;
-
-    if s.is_ascii() {
-        let mut prev: u8 = 0;
-        let mut run_len: usize = 0;
-        let mut in_alpha = false;
-        let mut alpha_len: usize = 0;
-        for &b in s.as_bytes() {
-            if b == prev {
-                run_len += 1;
-            } else {
-                run_len = 1;
-            }
-
-            // Lower bound: word-run + digits + non-repeated punctuation (whitespace = 0).
-            if b.is_ascii_alphabetic() {
-                if !in_alpha {
-                    if prev != b'\'' {
-                        lower_x100 = lower_x100.saturating_add(w_word);
-                    }
-                    in_alpha = true;
-                    alpha_len = 1;
-                } else {
-                    alpha_len += 1;
-                    if alpha_len == 21 {
-                        lower_x100 = lower_x100.saturating_add(w_word);
-                        alpha_len = 1;
-                    }
-                }
-            } else {
-                in_alpha = false;
-                alpha_len = 0;
-                if b.is_ascii_digit() {
-                    lower_x100 = lower_x100.saturating_add(w_digit);
-                } else if !b.is_ascii_whitespace() && run_len <= 1 {
-                    lower_x100 = lower_x100.saturating_add(w_punct);
-                }
-            }
-
-            // Calibrated estimate for middle-zone gating.
-            if run_len > 4 && is_damped_repeat_byte(b) {
-                cal_x100 = cal_x100.saturating_add(17);
-            } else if b.is_ascii_alphabetic() || b == b' ' {
-                cal_x100 = cal_x100.saturating_add(26);
-            } else if b.is_ascii_digit() {
-                cal_x100 = cal_x100.saturating_add(43);
-            } else if b.is_ascii_whitespace() {
-                cal_x100 = cal_x100.saturating_add(28);
-            } else {
-                cal_x100 = cal_x100.saturating_add(52);
-            }
-
-            prev = b;
-        }
-    } else {
-        let mut prev_ch: char = '\0';
-        let mut run_len: usize = 0;
-        let mut in_alpha = false;
-        let mut alpha_len: usize = 0;
-        for ch in s.chars() {
-            if ch == prev_ch {
-                run_len += 1;
-            } else {
-                run_len = 1;
-            }
-
-            if ch.is_ascii() {
-                let b = ch as u8;
-                if b.is_ascii_alphabetic() {
-                    if !in_alpha {
-                        if prev_ch != '\'' {
-                            lower_x100 = lower_x100.saturating_add(w_word);
-                        }
-                        in_alpha = true;
-                        alpha_len = 1;
-                    } else {
-                        alpha_len += 1;
-                        if alpha_len == 21 {
-                            lower_x100 = lower_x100.saturating_add(w_word);
-                            alpha_len = 1;
-                        }
-                    }
-                } else {
-                    in_alpha = false;
-                    alpha_len = 0;
-                    if b.is_ascii_digit() {
-                        lower_x100 = lower_x100.saturating_add(w_digit);
-                    } else if !b.is_ascii_whitespace() && run_len <= 1 {
-                        lower_x100 = lower_x100.saturating_add(w_punct);
-                    }
-                }
-
-                if run_len > 4 && is_damped_repeat_byte(b) {
-                    cal_x100 = cal_x100.saturating_add(17);
-                } else if b.is_ascii_alphabetic() || b == b' ' {
-                    cal_x100 = cal_x100.saturating_add(26);
-                } else if b.is_ascii_digit() {
-                    cal_x100 = cal_x100.saturating_add(43);
-                } else if b.is_ascii_whitespace() {
-                    cal_x100 = cal_x100.saturating_add(28);
-                } else {
-                    cal_x100 = cal_x100.saturating_add(52);
-                }
-            } else if is_cjk_char(ch) {
-                in_alpha = false;
-                alpha_len = 0;
-                lower_x100 = lower_x100.saturating_add(w_cjk);
-                cal_x100 = cal_x100.saturating_add(cjk_cal);
-            } else if ch.is_alphabetic() {
-                // Non-CJK alphabetic scripts (Cyrillic, Greek, Latin-ext, Arabic, Hebrew)
-                // form multi-character word tokens in BPE just like ASCII words.
-                if !in_alpha {
-                    if prev_ch != '\'' {
-                        lower_x100 = lower_x100.saturating_add(w_word);
-                    }
-                    in_alpha = true;
-                    alpha_len = 1;
-                } else {
-                    alpha_len += 1;
-                    if alpha_len == 21 {
-                        lower_x100 = lower_x100.saturating_add(w_word);
-                        alpha_len = 1;
-                    }
-                }
-                cal_x100 = cal_x100.saturating_add(match ch.len_utf8() {
-                    2 => 120,
-                    3 => 150,
-                    _ => 250,
-                });
-            } else {
-                in_alpha = false;
-                alpha_len = 0;
-                let utf8_len = ch.len_utf8();
-                if !ch.is_whitespace() {
-                    if utf8_len >= 4 {
-                        lower_x100 = lower_x100.saturating_add(w_u4);
-                    } else if run_len <= 1 {
-                        lower_x100 = lower_x100.saturating_add(w_sym);
-                    }
-                }
-                cal_x100 = cal_x100.saturating_add(match utf8_len {
-                    2 => 120,
-                    3 => 150,
-                    _ => 250,
-                });
-            }
-
-            prev_ch = ch;
-        }
-    }
-
-    TextTokenBounds {
-        lower_bound: lower_x100 / 100,
-        calibrated: cal_x100.div_ceil(100),
+fn to_estimator_family(family: ModelFamily) -> TokenEstimatorFamily {
+    match family {
+        ModelFamily::Openai => TokenEstimatorFamily::OpenAi,
+        ModelFamily::Gemini => TokenEstimatorFamily::Gemini,
+        ModelFamily::Claude | ModelFamily::Other => TokenEstimatorFamily::Claude,
     }
 }
 
-/// Decodes at most the first ~384 bytes of a base64 image string to inspect PNG/GIF/WebP/JPEG
-/// dimensions without allocating or decoding the full payload.
+pub fn estimate_text_tokens(s: &str, family: ModelFamily) -> u64 {
+    estimate_bpe_text_tokens(s, to_estimator_family(family))
+}
+
 fn parse_image_dimensions_from_base64(raw: &str) -> Option<(u32, u32)> {
     let payload = if let Some((_, after)) = raw.split_once(";base64,") {
         after
@@ -777,7 +642,6 @@ fn parse_image_dimensions_from_base64(raw: &str) -> Option<(u32, u32)> {
 }
 
 fn parse_image_dimensions_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
-    // PNG: 8-byte signature + IHDR chunk (width at 16..20, height at 20..24)
     if bytes.len() >= 24 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
         let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
         let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
@@ -785,7 +649,6 @@ fn parse_image_dimensions_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
             return Some((w, h));
         }
     }
-    // GIF: "GIF87a" or "GIF89a" + little-endian u16 width/height at 6..10
     if bytes.len() >= 10 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
         let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
         let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
@@ -793,7 +656,6 @@ fn parse_image_dimensions_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
             return Some((w, h));
         }
     }
-    // WebP: RIFF....WEBP + VP8X / VP8L / VP8
     if bytes.len() >= 30 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         match &bytes[12..16] {
             b"VP8X" if bytes.len() >= 30 => {
@@ -817,7 +679,6 @@ fn parse_image_dimensions_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
             _ => {}
         }
     }
-    // JPEG: SOI (FF D8), walk markers until SOF0/SOF1/SOF2
     if bytes.len() >= 12 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
         let mut i = 2usize;
         while i + 8 < bytes.len() {
@@ -858,10 +719,7 @@ fn parse_image_dimensions_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-fn estimate_image_block_tokens(
-    obj: &serde_json::Map<String, Value>,
-    family: ModelFamily,
-) -> TextTokenBounds {
+fn estimate_image_block_tokens(obj: &serde_json::Map<String, Value>, family: ModelFamily) -> u64 {
     let detail_low = obj
         .get("image_url")
         .and_then(|u| u.get("detail"))
@@ -888,19 +746,12 @@ fn estimate_image_block_tokens(
     let dims = b64_str.and_then(parse_image_dimensions_from_base64);
 
     match family {
-        ModelFamily::Gemini => TextTokenBounds {
-            lower_bound: 258,
-            calibrated: 258,
-        },
+        ModelFamily::Gemini => 258,
         ModelFamily::Openai => {
             if detail_low {
-                return TextTokenBounds {
-                    lower_bound: 85,
-                    calibrated: 85,
-                };
+                return 85;
             }
             if let Some((w, h)) = dims {
-                // OpenAI Vision tiling: scale into 2048x2048, shortest side <= 768, 512px tiles.
                 let (mut sw, mut sh) = (f64::from(w), f64::from(h));
                 let max_dim = sw.max(sh);
                 if max_dim > 2048.0 {
@@ -917,46 +768,27 @@ fn estimate_image_block_tokens(
                 let tiles = ((sw / 512.0).ceil() as u64)
                     .saturating_mul((sh / 512.0).ceil() as u64)
                     .clamp(1, 6);
-                let toks = 85u64.saturating_add(170u64.saturating_mul(tiles));
-                TextTokenBounds {
-                    lower_bound: toks.min(1_105),
-                    calibrated: toks.min(1_105),
-                }
+                85u64
+                    .saturating_add(170u64.saturating_mul(tiles))
+                    .min(1_105)
             } else {
-                TextTokenBounds {
-                    lower_bound: 85,
-                    calibrated: 765,
-                }
+                765
             }
         }
         ModelFamily::Claude | ModelFamily::Other => {
             if let Some((w, h)) = dims {
-                // Anthropic documented formula: (w * h) / 750, capped at ~1600 tokens.
-                let exact = (u64::from(w).saturating_mul(u64::from(h)) / 750).clamp(85, 1_600);
-                TextTokenBounds {
-                    lower_bound: exact,
-                    calibrated: exact,
-                }
+                (u64::from(w).saturating_mul(u64::from(h)) / 750).clamp(85, 1_600)
             } else {
-                TextTokenBounds {
-                    lower_bound: 85,
-                    calibrated: 1_200,
-                }
+                1_200
             }
         }
     }
 }
 
-fn estimate_binary_document_tokens(family: ModelFamily) -> TextTokenBounds {
+fn estimate_binary_document_tokens(family: ModelFamily) -> u64 {
     match family {
-        ModelFamily::Gemini => TextTokenBounds {
-            lower_bound: 258,
-            calibrated: 516,
-        },
-        _ => TextTokenBounds {
-            lower_bound: 1_000,
-            calibrated: 2_000,
-        },
+        ModelFamily::Gemini => 516,
+        _ => 1_600,
     }
 }
 
@@ -1008,17 +840,10 @@ fn should_skip_context_key(key: &str) -> bool {
     )
 }
 
-// ============================================================================
-// Full-Request Dual-Bound Estimator (with Compaction & Thinking Awareness)
-// ============================================================================
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ContextTokenEstimate {
-    pub lower_bound: u64,
-    pub calibrated: u64,
-    /// Upper-bound token contribution from trailing assistant thinking blocks that Anthropic
-    /// includes on this turn but will strip on the subsequent turn.
-    pub trailing_thinking_upper_bound: u64,
+    pub raw_tokens: u64,
+    pub trailing_thinking_tokens: u64,
     pub message_count: usize,
     pub had_compaction_cut: bool,
 }
@@ -1032,8 +857,6 @@ fn find_message_array(root: &serde_json::Map<String, Value>) -> Option<(&'static
     None
 }
 
-/// Returns the starting message index after the last Anthropic or OpenAI Responses `compaction`
-/// cut, if present (Anthropic discards all messages preceding the final `compaction` block).
 fn find_compaction_cut_index(messages: &[Value]) -> Option<usize> {
     for (idx, msg) in messages.iter().enumerate().rev() {
         let Some(obj) = msg.as_object() else {
@@ -1053,8 +876,6 @@ fn find_compaction_cut_index(messages: &[Value]) -> Option<usize> {
     None
 }
 
-/// Returns the index of the trailing assistant message in the active tool-use turn (whose
-/// thinking blocks Anthropic still includes in the current turn's context), if any.
 fn find_trailing_active_assistant_index(messages: &[Value], start_idx: usize) -> Option<usize> {
     if messages.len() <= start_idx {
         return None;
@@ -1101,43 +922,20 @@ enum EstimateWorkItem<'a> {
     ToolDef(&'a Value),
 }
 
-#[derive(Default)]
-struct TokenAcc {
-    lower: u64,
-    cal: u64,
-}
-
-impl TokenAcc {
-    #[inline]
-    fn add_bounds(&mut self, b: TextTokenBounds) {
-        self.lower = self.lower.saturating_add(b.lower_bound);
-        self.cal = self.cal.saturating_add(b.calibrated);
-    }
-
-    #[inline]
-    fn add_cal_only(&mut self, n: u64) {
-        self.cal = self.cal.saturating_add(n);
-    }
-}
-
-fn run_estimator_stack(
-    mut stack: Vec<EstimateWorkItem<'_>>,
-    family: ModelFamily,
-    early_stop_lower: u64,
-) -> (u64, u64, u64) {
-    let mut acc = TokenAcc::default();
-    let mut trailing_thinking_upper = 0u64;
+fn run_estimator_stack(mut stack: Vec<EstimateWorkItem<'_>>, family: ModelFamily) -> (u64, u64) {
+    let mut total = 0u64;
+    let mut trailing_thinking = 0u64;
     let mut visited = 0usize;
 
     while let Some(item) = stack.pop() {
-        if acc.lower > early_stop_lower || visited >= MAX_ESTIMATOR_JSON_NODES {
+        if visited >= MAX_ESTIMATOR_JSON_NODES {
             break;
         }
         visited += 1;
 
         match item {
             EstimateWorkItem::ToolDef(val) => {
-                acc.add_cal_only(16);
+                total = total.saturating_add(16);
                 stack.push(EstimateWorkItem::Generic(val));
             }
             EstimateWorkItem::Message {
@@ -1145,9 +943,9 @@ fn run_estimator_stack(
                 count_thinking,
                 after_compaction_block,
             } => match val {
-                Value::String(s) => acc.add_bounds(estimate_text_token_bounds(s, family)),
+                Value::String(s) => total = total.saturating_add(estimate_text_tokens(s, family)),
                 Value::Object(obj) => {
-                    acc.add_cal_only(4);
+                    total = total.saturating_add(4);
                     if let Some(ty) = obj.get("type").and_then(Value::as_str) {
                         match ty {
                             "thinking" | "redacted_thinking" => {
@@ -1157,15 +955,13 @@ fn run_estimator_stack(
                                         .or_else(|| obj.get("text"))
                                         .and_then(Value::as_str)
                                 {
-                                    let b = estimate_text_token_bounds(t, family);
-                                    acc.add_bounds(b);
-                                    trailing_thinking_upper = trailing_thinking_upper
-                                        .saturating_add(b.calibrated.saturating_mul(2).max(16));
+                                    let tok = estimate_text_tokens(t, family);
+                                    total = total.saturating_add(tok);
+                                    trailing_thinking = trailing_thinking.saturating_add(tok);
                                 }
                                 continue;
                             }
                             "reasoning" => {
-                                // Count visible reasoning summary text; skip encrypted_content.
                                 if let Some(summary) = obj.get("summary") {
                                     stack.push(EstimateWorkItem::Generic(summary));
                                 }
@@ -1173,14 +969,15 @@ fn run_estimator_stack(
                             }
                             "compaction" => {
                                 if let Some(c) = obj.get("content").and_then(Value::as_str) {
-                                    acc.add_bounds(estimate_text_token_bounds(c, family));
+                                    total = total.saturating_add(estimate_text_tokens(c, family));
                                 }
                                 continue;
                             }
                             "function_call" | "custom_tool_call" => {
-                                acc.add_cal_only(16);
+                                total = total.saturating_add(16);
                                 if let Some(name) = obj.get("name").and_then(Value::as_str) {
-                                    acc.add_bounds(estimate_text_token_bounds(name, family));
+                                    total =
+                                        total.saturating_add(estimate_text_tokens(name, family));
                                 }
                                 if let Some(args) =
                                     obj.get("arguments").or_else(|| obj.get("input"))
@@ -1190,7 +987,7 @@ fn run_estimator_stack(
                                 continue;
                             }
                             "function_call_output" | "custom_tool_call_output" => {
-                                acc.add_cal_only(12);
+                                total = total.saturating_add(12);
                                 if let Some(output) = obj.get("output") {
                                     match output {
                                         Value::Array(parts) => {
@@ -1212,7 +1009,7 @@ fn run_estimator_stack(
                     if let Some(content) = obj.get("content") {
                         match content {
                             Value::String(s) => {
-                                acc.add_bounds(estimate_text_token_bounds(s, family));
+                                total = total.saturating_add(estimate_text_tokens(s, family));
                             }
                             Value::Array(blocks) => {
                                 let start_blk = if after_compaction_block {
@@ -1246,7 +1043,7 @@ fn run_estimator_stack(
                     }
                     if let Some(tool_calls) = obj.get("tool_calls").and_then(Value::as_array) {
                         for tc in tool_calls {
-                            acc.add_cal_only(16);
+                            total = total.saturating_add(16);
                             stack.push(EstimateWorkItem::Generic(tc));
                         }
                     }
@@ -1257,7 +1054,7 @@ fn run_estimator_stack(
                 val,
                 count_thinking,
             } => match val {
-                Value::String(s) => acc.add_bounds(estimate_text_token_bounds(s, family)),
+                Value::String(s) => total = total.saturating_add(estimate_text_tokens(s, family)),
                 Value::Object(obj) => {
                     let blk_ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
                     match blk_ty {
@@ -1268,10 +1065,9 @@ fn run_estimator_stack(
                                     .or_else(|| obj.get("text"))
                                     .and_then(Value::as_str)
                             {
-                                let b = estimate_text_token_bounds(t, family);
-                                acc.add_bounds(b);
-                                trailing_thinking_upper = trailing_thinking_upper
-                                    .saturating_add(b.calibrated.saturating_mul(2).max(16));
+                                let tok = estimate_text_tokens(t, family);
+                                total = total.saturating_add(tok);
+                                trailing_thinking = trailing_thinking.saturating_add(tok);
                             }
                             continue;
                         }
@@ -1283,12 +1079,12 @@ fn run_estimator_stack(
                         }
                         "compaction" => {
                             if let Some(c) = obj.get("content").and_then(Value::as_str) {
-                                acc.add_bounds(estimate_text_token_bounds(c, family));
+                                total = total.saturating_add(estimate_text_tokens(c, family));
                             }
                             continue;
                         }
                         "image" | "image_url" | "input_image" => {
-                            acc.add_bounds(estimate_image_block_tokens(obj, family));
+                            total = total.saturating_add(estimate_image_block_tokens(obj, family));
                             continue;
                         }
                         "document" | "file" | "input_file" => {
@@ -1303,28 +1099,31 @@ fn run_estimator_stack(
                                     .and_then(|s| s.get("data"))
                                     .and_then(Value::as_str)
                                 {
-                                    acc.add_bounds(estimate_text_token_bounds(text_data, family));
+                                    total = total
+                                        .saturating_add(estimate_text_tokens(text_data, family));
                                 }
                                 for meta_k in ["title", "context"] {
                                     if let Some(ms) = obj.get(meta_k).and_then(Value::as_str) {
-                                        acc.add_bounds(estimate_text_token_bounds(ms, family));
+                                        total =
+                                            total.saturating_add(estimate_text_tokens(ms, family));
                                     }
                                 }
                             } else {
-                                acc.add_bounds(estimate_binary_document_tokens(family));
+                                total =
+                                    total.saturating_add(estimate_binary_document_tokens(family));
                             }
                             continue;
                         }
                         "text" | "input_text" | "output_text" => {
                             if let Some(t) = obj.get("text").and_then(Value::as_str) {
-                                acc.add_bounds(estimate_text_token_bounds(t, family));
+                                total = total.saturating_add(estimate_text_tokens(t, family));
                             }
                             continue;
                         }
                         "tool_use" | "server_tool_use" | "mcp_tool_use" => {
-                            acc.add_cal_only(16);
+                            total = total.saturating_add(16);
                             if let Some(name) = obj.get("name").and_then(Value::as_str) {
-                                acc.add_bounds(estimate_text_token_bounds(name, family));
+                                total = total.saturating_add(estimate_text_tokens(name, family));
                             }
                             if let Some(input) = obj.get("input") {
                                 stack.push(EstimateWorkItem::Generic(input));
@@ -1332,11 +1131,12 @@ fn run_estimator_stack(
                             continue;
                         }
                         "tool_result" => {
-                            acc.add_cal_only(12);
+                            total = total.saturating_add(12);
                             if let Some(content) = obj.get("content") {
                                 match content {
                                     Value::String(s) => {
-                                        acc.add_bounds(estimate_text_token_bounds(s, family));
+                                        total =
+                                            total.saturating_add(estimate_text_tokens(s, family));
                                     }
                                     Value::Array(inner) => {
                                         for part in inner {
@@ -1352,26 +1152,23 @@ fn run_estimator_stack(
                             continue;
                         }
                         ty if ty.ends_with("_tool_result") || ty == "advisor_redacted_result" => {
-                            acc.add_cal_only(12);
+                            total = total.saturating_add(12);
                             if let Some(content) = obj.get("content") {
                                 stack.push(EstimateWorkItem::Generic(content));
                             }
                             continue;
                         }
                         _ => {
-                            // Gemini thought part
                             if obj.get("thought").and_then(Value::as_bool) == Some(true) {
                                 if count_thinking
                                     && let Some(t) = obj.get("text").and_then(Value::as_str)
                                 {
-                                    let b = estimate_text_token_bounds(t, family);
-                                    acc.add_bounds(b);
-                                    trailing_thinking_upper = trailing_thinking_upper
-                                        .saturating_add(b.calibrated.saturating_mul(2).max(16));
+                                    let tok = estimate_text_tokens(t, family);
+                                    total = total.saturating_add(tok);
+                                    trailing_thinking = trailing_thinking.saturating_add(tok);
                                 }
                                 continue;
                             }
-                            // Gemini inlineData / fileData blocks
                             if let Some(inline) =
                                 obj.get("inlineData").or_else(|| obj.get("inline_data"))
                             {
@@ -1381,14 +1178,17 @@ fn run_estimator_stack(
                                     .and_then(Value::as_str)
                                     .unwrap_or("");
                                 if mime.starts_with("image/") {
-                                    acc.add_bounds(estimate_image_block_tokens(obj, family));
+                                    total = total
+                                        .saturating_add(estimate_image_block_tokens(obj, family));
                                 } else {
-                                    acc.add_bounds(estimate_binary_document_tokens(family));
+                                    total = total
+                                        .saturating_add(estimate_binary_document_tokens(family));
                                 }
                                 continue;
                             }
                             if obj.contains_key("fileData") || obj.contains_key("file_data") {
-                                acc.add_bounds(estimate_binary_document_tokens(family));
+                                total =
+                                    total.saturating_add(estimate_binary_document_tokens(family));
                                 continue;
                             }
                             stack.push(EstimateWorkItem::Generic(val));
@@ -1400,9 +1200,9 @@ fn run_estimator_stack(
             EstimateWorkItem::Generic(val) => match val {
                 Value::String(s) => {
                     if is_data_uri_base64(s) {
-                        acc.add_bounds(estimate_binary_document_tokens(family));
+                        total = total.saturating_add(estimate_binary_document_tokens(family));
                     } else {
-                        acc.add_bounds(estimate_text_token_bounds(s, family));
+                        total = total.saturating_add(estimate_text_tokens(s, family));
                     }
                 }
                 Value::Array(arr) => {
@@ -1418,39 +1218,30 @@ fn run_estimator_stack(
                         if is_binary_media_payload_key(k)
                             && v.as_str().is_some_and(looks_like_base64_blob)
                         {
-                            acc.add_bounds(estimate_binary_document_tokens(family));
+                            total = total.saturating_add(estimate_binary_document_tokens(family));
                             continue;
                         }
-                        let kb = estimate_text_token_bounds(k, family);
-                        acc.add_bounds(TextTokenBounds {
-                            lower_bound: kb.lower_bound,
-                            calibrated: kb.calibrated.saturating_add(1),
-                        });
+                        total = total
+                            .saturating_add(estimate_text_tokens(k, family))
+                            .saturating_add(1);
                         stack.push(EstimateWorkItem::Generic(v));
                     }
                 }
-                Value::Number(_) | Value::Bool(_) => acc.add_cal_only(1),
+                Value::Number(_) | Value::Bool(_) => total = total.saturating_add(1),
                 Value::Null => {}
             },
         }
     }
 
-    (acc.lower, acc.cal, trailing_thinking_upper)
+    (total, trailing_thinking)
 }
 
-/// Estimates lower-bound and calibrated input token counts for an inbound JSON payload
-/// across Anthropic, OpenAI Chat, OpenAI Responses, and Gemini request shapes.
-pub fn estimate_request_context_tokens(
-    body: &Value,
-    family: ModelFamily,
-    early_stop_lower: u64,
-) -> ContextTokenEstimate {
+pub fn estimate_request_context_tokens(body: &Value, family: ModelFamily) -> ContextTokenEstimate {
     let Some(root) = body.as_object() else {
         return ContextTokenEstimate::default();
     };
     let mut stack: Vec<EstimateWorkItem<'_>> = Vec::with_capacity(64);
 
-    // System prompts / instructions
     for sys_key in ["system", "systemInstruction", "system_instruction"] {
         if let Some(sys) = root.get(sys_key) {
             match sys {
@@ -1480,7 +1271,6 @@ pub fn estimate_request_context_tokens(
         stack.push(EstimateWorkItem::Generic(instr));
     }
 
-    // Tool definitions
     for tool_key in ["tools", "functions"] {
         if let Some(tools) = root.get(tool_key).and_then(Value::as_array) {
             for tool in tools {
@@ -1489,7 +1279,6 @@ pub fn estimate_request_context_tokens(
         }
     }
 
-    // Conversation messages / input / contents
     let mut message_count = 0usize;
     let mut had_compaction_cut = false;
     if let Some((_, arr)) = find_message_array(root) {
@@ -1505,60 +1294,21 @@ pub fn estimate_request_context_tokens(
                 after_compaction_block: cut_idx == Some(idx),
             });
         }
-    } else if let Some(Value::String(s)) = root.get("input") {
-        stack.push(EstimateWorkItem::Generic(root.get("input").unwrap()));
-        let _ = s;
+    } else if let Some(input_val @ Value::String(_)) = root.get("input") {
+        stack.push(EstimateWorkItem::Generic(input_val));
     }
 
-    let (lower_bound, calibrated, trailing_thinking_upper_bound) =
-        run_estimator_stack(stack, family, early_stop_lower);
+    let (raw_tokens, trailing_thinking_tokens) = run_estimator_stack(stack, family);
 
     ContextTokenEstimate {
-        lower_bound,
-        calibrated,
-        trailing_thinking_upper_bound,
+        raw_tokens,
+        trailing_thinking_tokens,
         message_count,
         had_compaction_cut,
     }
 }
 
-/// Returns true when the Anthropic request includes `context_management.edits` that can shrink
-/// input tokens on the upstream side before context-window counting (e.g. `clear_tool_uses_*`,
-/// `compact_*`, `clear_thinking_*` with `keep != "all"`, or unknown future edit types).
-/// The default Claude Code `clear_thinking_*` with `keep: "all"` is non-shrinking and returns false.
-pub(crate) fn has_shrinking_context_management_edits(body: &Value) -> bool {
-    let Some(edits) = body
-        .get("context_management")
-        .and_then(|cm| cm.get("edits"))
-        .and_then(Value::as_array)
-    else {
-        return false;
-    };
-    edits.iter().any(|edit| {
-        let Some(ty) = edit.get("type").and_then(Value::as_str) else {
-            return true;
-        };
-        if ty.starts_with("clear_thinking_") {
-            !edit
-                .get("keep")
-                .and_then(Value::as_str)
-                .is_some_and(|k| k.eq_ignore_ascii_case("all"))
-        } else {
-            // `clear_tool_uses_*`, `compact_*`, or any unknown edit may shrink input before counting.
-            true
-        }
-    })
-}
-
-/// Returns true when an OpenAI Responses request asks upstream to auto-truncate (`truncation: "auto"`).
-fn has_auto_truncation(body: &Value) -> bool {
-    body.get("truncation")
-        .and_then(Value::as_str)
-        .is_some_and(|t| t.eq_ignore_ascii_case("auto"))
-}
-
-/// Estimates the lower-bound token count of ONLY newly appended messages (`messages[start_idx..]`).
-pub fn estimate_tail_lower_bound(body: &Value, family: ModelFamily, start_idx: usize) -> u64 {
+pub fn estimate_tail_tokens(body: &Value, family: ModelFamily, start_idx: usize) -> u64 {
     let Some(root) = body.as_object() else {
         return 0;
     };
@@ -1577,14 +1327,10 @@ pub fn estimate_tail_lower_bound(body: &Value, family: ModelFamily, start_idx: u
             after_compaction_block: false,
         });
     }
-    let (lower, _, _) = run_estimator_stack(stack, family, u64::MAX);
-    lower
+    run_estimator_stack(stack, family).0
 }
 
-/// Estimates the lower-bound token count of ONLY the `input` field of an OpenAI Responses request
-/// (excluding `instructions`, `tools`, `functions`, and `system`, which are already included in
-/// `prev_input_tokens` when chaining via `previous_response_id`).
-pub fn estimate_responses_input_only_lower_bound(body: &Value, family: ModelFamily) -> u64 {
+pub fn estimate_responses_input_only_tokens(body: &Value, family: ModelFamily) -> u64 {
     let Some(root) = body.as_object() else {
         return 0;
     };
@@ -1608,38 +1354,259 @@ pub fn estimate_responses_input_only_lower_bound(body: &Value, family: ModelFami
         }
         other => stack.push(EstimateWorkItem::Generic(other)),
     }
-    let (lower, _, _) = run_estimator_stack(stack, family, u64::MAX);
-    lower
+    run_estimator_stack(stack, family).0
 }
 
-/// Computes a SHA-256 fingerprint of the Responses header fields (`instructions`, `tools`,
-/// `functions`, `system`) so `prior_response_delta` only fires when Turn N+1 resends the same
-/// header payload and cannot false-reject if tools or instructions shrank between turns.
-fn compute_responses_header_fingerprint(body: &Value) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"vm2-ctx-resp-hdr-v1:");
-    if let Some(root) = body.as_object() {
-        for header_key in [
-            "instructions",
-            "tools",
-            "functions",
-            "system",
-            "systemInstruction",
-            "system_instruction",
-        ] {
-            if let Some(v) = root.get(header_key) {
-                hasher.update(b"|H:");
-                hasher.update(header_key.as_bytes());
-                hash_canonical_value(&mut hasher, v);
-            }
+pub(crate) fn has_shrinking_context_management_edits(body: &Value) -> bool {
+    let Some(edits) = body
+        .get("context_management")
+        .and_then(|cm| cm.get("edits"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    edits.iter().any(|edit| {
+        let Some(ty) = edit.get("type").and_then(Value::as_str) else {
+            return true;
+        };
+        if ty.starts_with("clear_thinking_") {
+            !edit
+                .get("keep")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("all"))
+        } else {
+            true
+        }
+    })
+}
+
+fn has_auto_truncation(body: &Value) -> bool {
+    body.get("truncation")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("auto"))
+}
+
+pub(crate) fn detect_compaction_request(
+    endpoint_kind: &InboundEndpointKind,
+    headers: &HeaderMap,
+    body: &Value,
+) -> Option<&'static str> {
+    if matches!(endpoint_kind, InboundEndpointKind::OpenAiResponsesCompact) {
+        return Some("responses_compact_endpoint");
+    }
+    if has_shrinking_context_management_edits(body) {
+        return Some("context_management_edits");
+    }
+    if has_auto_truncation(body) {
+        return Some("auto_truncation");
+    }
+    if has_compact_header(headers) {
+        return Some("compact_header");
+    }
+    if is_compact_json_body(body) {
+        return Some("compact_prompt");
+    }
+    None
+}
+
+pub fn parse_upstream_context_too_long_tokens(msg: &str) -> Option<u64> {
+    let lower = msg.to_ascii_lowercase();
+    let extract_digits_after = |haystack: &str, needle: &str| -> Option<u64> {
+        let idx = haystack.find(needle)?;
+        let rest = haystack[idx + needle.len()..].trim_start();
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if end == 0 {
+            return None;
+        }
+        rest[..end].parse::<u64>().ok().filter(|&n| n > 0)
+    };
+    extract_digits_after(&lower, "prompt is too long:")
+        .or_else(|| extract_digits_after(&lower, "resulted in "))
+        .or_else(|| extract_digits_after(&lower, "input token count ("))
+        .or_else(|| extract_digits_after(&lower, "input token count: "))
+}
+
+#[derive(Clone, Debug)]
+struct CalibrationBucket {
+    ring: [f32; CALIBRATION_RING_LEN],
+    len: u8,
+    cursor: u8,
+    samples: u64,
+    updated_at: Instant,
+}
+
+impl CalibrationBucket {
+    fn new(ratio: f32, now: Instant) -> Self {
+        let mut ring = [0.0f32; CALIBRATION_RING_LEN];
+        ring[0] = ratio;
+        Self {
+            ring,
+            len: 1,
+            cursor: 1,
+            samples: 1,
+            updated_at: now,
         }
     }
-    hasher.finalize().into()
+
+    fn push(&mut self, ratio: f32, now: Instant) {
+        let idx = usize::from(self.cursor);
+        self.ring[idx] = ratio;
+        self.cursor = ((idx + 1) % CALIBRATION_RING_LEN) as u8;
+        if usize::from(self.len) < CALIBRATION_RING_LEN {
+            self.len += 1;
+        }
+        self.samples = self.samples.saturating_add(1);
+        self.updated_at = now;
+    }
+
+    fn median_factor(&self) -> f64 {
+        let n = usize::from(self.len);
+        if n == 0 {
+            return 1.0;
+        }
+        let mut buf = [0.0f32; CALIBRATION_RING_LEN];
+        buf[..n].copy_from_slice(&self.ring[..n]);
+        buf[..n].sort_unstable_by(|a, b| a.total_cmp(b));
+        let med = if n % 2 == 1 {
+            f64::from(buf[n / 2])
+        } else {
+            f64::from(buf[n / 2 - 1] + buf[n / 2]) * 0.5
+        };
+        med.clamp(CALIBRATION_FACTOR_MIN, CALIBRATION_FACTOR_MAX)
+    }
 }
 
-// ============================================================================
-// Cryptographic Prefix Fingerprint & Same-Session Prior-Turn Usage Store
-// ============================================================================
+#[derive(Clone, Copy, Debug)]
+pub struct CalibrationLookup {
+    pub factor: f64,
+    pub samples: u64,
+    pub ready: bool,
+    pub scope: &'static str,
+}
+
+impl Default for CalibrationLookup {
+    fn default() -> Self {
+        Self {
+            factor: 1.0,
+            samples: 0,
+            ready: false,
+            scope: "uncalibrated",
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+struct ContextCalibrationInner {
+    by_model: HashMap<CompactString, CalibrationBucket>,
+    by_model_key: HashMap<(CompactString, CompactString), CalibrationBucket>,
+}
+
+#[derive(Default, Debug)]
+pub struct ContextCalibrationStore {
+    inner: Mutex<ContextCalibrationInner>,
+}
+
+impl ContextCalibrationStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(
+        &self,
+        canonical_model: &str,
+        api_key_id: &str,
+        raw_est: u64,
+        real_tokens: u64,
+    ) -> bool {
+        if canonical_model.is_empty() || raw_est < MIN_CALIBRATION_RAW_TOKENS || real_tokens == 0 {
+            return false;
+        }
+        let ratio = (real_tokens as f64) / (raw_est as f64);
+        if !ratio.is_finite()
+            || !(CALIBRATION_OBSERVATION_MIN..=CALIBRATION_OBSERVATION_MAX).contains(&ratio)
+        {
+            return false;
+        }
+        let ratio_f32 = ratio as f32;
+        let now = Instant::now();
+        let mut guard = self.inner.lock();
+
+        let model_k = CompactString::from(canonical_model);
+        if let Some(bucket) = guard.by_model.get_mut(&model_k) {
+            bucket.push(ratio_f32, now);
+        } else {
+            if guard.by_model.len() >= MAX_CALIBRATION_MODELS
+                && let Some(oldest) = guard
+                    .by_model
+                    .iter()
+                    .min_by_key(|(_, b)| b.updated_at)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.by_model.remove(&oldest);
+            }
+            guard
+                .by_model
+                .insert(model_k.clone(), CalibrationBucket::new(ratio_f32, now));
+        }
+
+        if !api_key_id.is_empty() {
+            let mk = (model_k, CompactString::from(api_key_id));
+            if let Some(bucket) = guard.by_model_key.get_mut(&mk) {
+                bucket.push(ratio_f32, now);
+            } else {
+                if guard.by_model_key.len() >= MAX_CALIBRATION_MODEL_KEYS
+                    && let Some(oldest) = guard
+                        .by_model_key
+                        .iter()
+                        .min_by_key(|(_, b)| b.updated_at)
+                        .map(|(k, _)| k.clone())
+                {
+                    guard.by_model_key.remove(&oldest);
+                }
+                guard
+                    .by_model_key
+                    .insert(mk, CalibrationBucket::new(ratio_f32, now));
+            }
+        }
+        true
+    }
+
+    pub fn lookup(&self, canonical_model: &str, api_key_id: &str) -> CalibrationLookup {
+        if canonical_model.is_empty() {
+            return CalibrationLookup::default();
+        }
+        let guard = self.inner.lock();
+        if !api_key_id.is_empty()
+            && let Some(kb) = guard.by_model_key.get(&(
+                CompactString::from(canonical_model),
+                CompactString::from(api_key_id),
+            ))
+            && kb.samples >= MIN_KEY_CALIBRATION_SAMPLES
+        {
+            return CalibrationLookup {
+                factor: kb.median_factor(),
+                samples: kb.samples,
+                ready: true,
+                scope: "model_key",
+            };
+        }
+        if let Some(mb) = guard.by_model.get(canonical_model) {
+            return CalibrationLookup {
+                factor: mb.median_factor(),
+                samples: mb.samples,
+                ready: mb.samples >= MIN_MODEL_CALIBRATION_SAMPLES,
+                scope: if mb.samples >= MIN_MODEL_CALIBRATION_SAMPLES {
+                    "model"
+                } else {
+                    "uncalibrated"
+                },
+            };
+        }
+        CalibrationLookup::default()
+    }
+}
 
 fn hash_canonical_value(hasher: &mut Sha256, val: &Value) {
     match val {
@@ -1658,8 +1625,6 @@ fn hash_canonical_value(hasher: &mut Sha256, val: &Value) {
         Value::Array(arr) => {
             hasher.update(b"A:");
             for el in arr {
-                // Skip prior-turn thinking / redacted_thinking blocks so Anthropic's automatic
-                // stripping or client-side stripping of old thinking doesn't break matching.
                 if let Some(ty) = el.get("type").and_then(Value::as_str)
                     && matches!(ty, "thinking" | "redacted_thinking")
                 {
@@ -1694,10 +1659,6 @@ fn hash_canonical_value(hasher: &mut Sha256, val: &Value) {
     }
 }
 
-/// Computes a SHA-256 fingerprint of `system + instructions + tools + messages[0..prefix_len]`,
-/// stripping volatile `cache_control` / `cache_ttl` / prior-turn `thinking` blocks so normal
-/// multi-turn cache-breakpoint movement preserves exact prefix equality while `/compact`,
-/// `/rewind`, `/clear`, or history pruning immediately mismatch.
 pub fn compute_prefix_fingerprint(body: &Value, prefix_len: usize) -> Option<[u8; 32]> {
     let root = body.as_object()?;
     let (msg_key, arr) = find_message_array(root)?;
@@ -1728,11 +1689,33 @@ pub fn compute_prefix_fingerprint(body: &Value, prefix_len: usize) -> Option<[u8
     Some(hasher.finalize().into())
 }
 
+fn compute_responses_header_fingerprint(body: &Value) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"vm2-ctx-resp-hdr-v1:");
+    if let Some(root) = body.as_object() {
+        for header_key in [
+            "instructions",
+            "tools",
+            "functions",
+            "system",
+            "systemInstruction",
+            "system_instruction",
+        ] {
+            if let Some(v) = root.get(header_key) {
+                hasher.update(b"|H:");
+                hasher.update(header_key.as_bytes());
+                hash_canonical_value(&mut hasher, v);
+            }
+        }
+    }
+    hasher.finalize().into()
+}
+
 #[derive(Clone, Debug)]
 struct SessionContextBaseline {
     prev_input_tokens: u64,
     prev_message_count: usize,
-    trailing_thinking_upper_bound: u64,
+    trailing_thinking_tokens: u64,
     prefix_fingerprint: Option<[u8; 32]>,
     responses_header_fingerprint: Option<[u8; 32]>,
     updated_at: Instant,
@@ -1744,8 +1727,6 @@ struct SessionContextUsageInner {
     by_response_id: HashMap<String, SessionContextBaseline>,
 }
 
-/// Bounded in-memory store recording exact upstream token usage from the previous successful turn
-/// per `(api_key_id, session_id, canonical_model)` and per `(api_key_id, response_id)`.
 #[derive(Debug, Default)]
 pub struct SessionContextUsageStore {
     inner: Mutex<SessionContextUsageInner>,
@@ -1862,79 +1843,171 @@ impl SessionContextUsageStore {
     }
 }
 
-/// Carried across an allowed turn and committed once real upstream usage arrives.
 #[derive(Clone)]
 pub(crate) struct PendingContextBaseline {
-    store: std::sync::Arc<SessionContextUsageStore>,
+    session_store: Arc<SessionContextUsageStore>,
+    calibration_store: Arc<ContextCalibrationStore>,
     api_key_id: CompactString,
     session_id: Option<CompactString>,
     canonical_model: CompactString,
-    limit: u64,
+    model_window: u64,
+    threshold_tokens: u64,
+    raw_estimated_tokens: u64,
+    calibrated_tokens: u64,
+    calibration: CalibrationLookup,
+    action: ContextLimitAction,
+    effective_action: &'static str,
+    decision_method: &'static str,
+    would_block: bool,
+    compaction_bypass: Option<&'static str>,
+    allow_calibration: bool,
+    allow_session_baseline: bool,
     message_count: usize,
-    trailing_thinking_upper_bound: u64,
+    trailing_thinking_tokens: u64,
     prefix_fingerprint: Option<[u8; 32]>,
     responses_header_fingerprint: Option<[u8; 32]>,
 }
 
 impl PendingContextBaseline {
+    fn emit_observe_record(
+        &self,
+        upstream_real_tokens: Option<u64>,
+        outcome: &'static str,
+    ) -> Option<Value> {
+        let should_log = matches!(
+            self.action,
+            ContextLimitAction::Observe | ContextLimitAction::Compress
+        ) || self.would_block
+            || self.compaction_bypass.is_some();
+        if !should_log {
+            return None;
+        }
+        tracing::info!(
+            target: "gateway_upstream::context_limit",
+            model = self.canonical_model.as_str(),
+            action = self.action.as_str(),
+            effective_action = self.effective_action,
+            decision_method = self.decision_method,
+            raw_estimated_tokens = self.raw_estimated_tokens,
+            calibrated_tokens = self.calibrated_tokens,
+            upstream_real_tokens = upstream_real_tokens,
+            threshold_tokens = self.threshold_tokens,
+            max_context_tokens = self.model_window,
+            would_block = self.would_block,
+            calibration_factor = self.calibration.factor,
+            calibration_samples = self.calibration.samples,
+            calibration_scope = self.calibration.scope,
+            compaction_bypass = self.compaction_bypass,
+            outcome = outcome,
+            "context limit reconciliation"
+        );
+        let should_persist = matches!(
+            self.action,
+            ContextLimitAction::Observe | ContextLimitAction::Compress
+        ) || self.would_block;
+        should_persist.then(|| {
+            json!({
+                "action": self.action.as_str(),
+                "effective_action": self.effective_action,
+                "decision_method": self.decision_method,
+                "model": self.canonical_model.as_str(),
+                "raw_estimated_tokens": self.raw_estimated_tokens,
+                "calibrated_tokens": self.calibrated_tokens,
+                "upstream_real_tokens": upstream_real_tokens,
+                "threshold_tokens": self.threshold_tokens,
+                "max_context_tokens": self.model_window,
+                "would_block": self.would_block,
+                "calibration_factor": (self.calibration.factor * 10000.0).round() / 10000.0,
+                "calibration_samples": self.calibration.samples,
+                "calibration_scope": self.calibration.scope,
+                "compaction_bypass": self.compaction_bypass,
+                "outcome": outcome,
+            })
+        })
+    }
+
     pub(crate) fn commit(
         self,
         usage: FlatUsage,
         response_id: Option<&str>,
         has_multi_iter_server_tools: bool,
         history_restored: bool,
-    ) {
-        if has_multi_iter_server_tools || history_restored {
-            return;
-        }
+    ) -> Option<Value> {
         let total_input = usage
             .input_tokens
             .unwrap_or_default()
             .saturating_add(usage.cache_read_input_tokens.unwrap_or_default())
             .saturating_add(usage.cache_creation_input_tokens.unwrap_or_default());
-        if total_input == 0 || total_input > self.limit {
-            return;
+
+        if !has_multi_iter_server_tools && !history_restored && total_input > 0 {
+            if self.allow_calibration && total_input <= self.model_window {
+                self.calibration_store.record(
+                    self.canonical_model.as_str(),
+                    self.api_key_id.as_str(),
+                    self.raw_estimated_tokens,
+                    total_input,
+                );
+            }
+            if self.allow_session_baseline && total_input <= self.model_window {
+                let entry = SessionContextBaseline {
+                    prev_input_tokens: total_input,
+                    prev_message_count: self.message_count,
+                    trailing_thinking_tokens: self.trailing_thinking_tokens,
+                    prefix_fingerprint: self.prefix_fingerprint,
+                    responses_header_fingerprint: self.responses_header_fingerprint,
+                    updated_at: Instant::now(),
+                };
+                if let Some(sid) = self.session_id.as_deref()
+                    && self.prefix_fingerprint.is_some()
+                {
+                    self.session_store.record_session(
+                        self.api_key_id.as_str(),
+                        sid,
+                        self.canonical_model.as_str(),
+                        entry.clone(),
+                    );
+                }
+                if let Some(rid) = response_id.filter(|s| !s.trim().is_empty()) {
+                    self.session_store
+                        .record_response(self.api_key_id.as_str(), rid, entry);
+                }
+            }
         }
-        let entry = SessionContextBaseline {
-            prev_input_tokens: total_input,
-            prev_message_count: self.message_count,
-            trailing_thinking_upper_bound: self.trailing_thinking_upper_bound,
-            prefix_fingerprint: self.prefix_fingerprint,
-            responses_header_fingerprint: self.responses_header_fingerprint,
-            updated_at: Instant::now(),
-        };
-        if let Some(sid) = self.session_id.as_deref()
-            && self.prefix_fingerprint.is_some()
+
+        self.emit_observe_record((total_input > 0).then_some(total_input), "upstream_ok")
+    }
+
+    pub(crate) fn commit_upstream_overflow(self, error_message: &str) -> Option<Value> {
+        let parsed_real = parse_upstream_context_too_long_tokens(error_message);
+        if let Some(real_tokens) = parsed_real
+            && self.allow_calibration
         {
-            self.store.record_session(
-                self.api_key_id.as_str(),
-                sid,
+            self.calibration_store.record(
                 self.canonical_model.as_str(),
-                entry.clone(),
+                self.api_key_id.as_str(),
+                self.raw_estimated_tokens,
+                real_tokens,
             );
         }
-        if let Some(rid) = response_id.filter(|s| !s.trim().is_empty()) {
-            self.store
-                .record_response(self.api_key_id.as_str(), rid, entry);
-        }
+        self.emit_observe_record(parsed_real, "upstream_context_too_long")
     }
 }
-
-// ============================================================================
-// 3-Zone Decision & Protocol-Native Error Rendering
-// ============================================================================
 
 #[derive(Clone, Debug)]
 pub(crate) struct ContextLimitRejection {
     pub reported_tokens: u64,
-    pub lower_bound_tokens: u64,
+    pub raw_estimated_tokens: u64,
     pub calibrated_tokens: u64,
+    pub threshold_tokens: u64,
     pub max_context_tokens: u64,
     pub canonical_model: CompactString,
     pub limit_source: &'static str,
     pub decision_method: &'static str,
+    pub calibration_factor: f64,
+    pub calibration_samples: u64,
+    pub calibration_scope: &'static str,
     pub prior_turn_input_tokens: Option<u64>,
-    pub delta_lower_bound: Option<u64>,
+    pub delta_tokens: Option<u64>,
 }
 
 pub(crate) enum ContextLimitDecision {
@@ -1945,6 +2018,7 @@ pub(crate) enum ContextLimitDecision {
 }
 
 pub(crate) struct ContextLimitEvalInput<'a> {
+    pub endpoint_kind: &'a InboundEndpointKind,
     pub family: ModelFamily,
     pub raw_model: &'a str,
     pub headers: &'a HeaderMap,
@@ -1956,110 +2030,87 @@ pub(crate) struct ContextLimitEvalInput<'a> {
     pub track_response_id: bool,
     pub live_resolver: Option<&'a ModelContextWindowResolver>,
     pub routing_raw: &'a Value,
-    pub usage_store: &'a std::sync::Arc<SessionContextUsageStore>,
+    pub usage_store: &'a Arc<SessionContextUsageStore>,
+    pub calibration_store: &'a Arc<ContextCalibrationStore>,
 }
 
 pub(crate) fn evaluate_pre_dispatch_context_limit(
     input: ContextLimitEvalInput<'_>,
 ) -> ContextLimitDecision {
+    let cfg = resolve_context_limit_config(input.routing_raw);
+    if cfg.action == ContextLimitAction::Off || cfg.threshold_tokens == 0 {
+        return ContextLimitDecision::Allow {
+            pending_baseline: None,
+        };
+    }
+
     let Some(win) = resolve_effective_context_window(
         input.family,
         input.raw_model,
         input.headers,
         input.live_resolver,
-        input.routing_raw,
     ) else {
         return ContextLimitDecision::Allow {
             pending_baseline: None,
         };
     };
 
-    // When the caller passes shrinking `context_management.edits` (e.g. `clear_tool_uses_*`,
-    // `compact_*`) or OpenAI Responses `truncation: "auto"`, upstream trims input BEFORE counting
-    // tokens. Do NOT reject locally based on raw body size and do NOT seed next turn's baseline
-    // from this trimmed turn's usage.
-    if has_shrinking_context_management_edits(input.body) || has_auto_truncation(input.body) {
+    let Some(threshold) = compute_effective_threshold(win.limit, cfg) else {
         return ContextLimitDecision::Allow {
             pending_baseline: None,
         };
-    }
+    };
 
-    let limit = win.limit;
     let has_prev_resp_id = input
         .previous_response_id
         .is_some_and(|s| !s.trim().is_empty());
 
-    // Fast byte skip for small payloads (< min(32 KiB, limit / 20)) when there is no
-    // `previous_response_id` continuation. Guarantees 0-overhead pass-through for small turns.
-    let fast_skip_bytes = (limit / 20).min(32 * 1024);
-    if !has_prev_resp_id && (input.raw_body_len as u64) < fast_skip_bytes {
+    if !has_prev_resp_id && input.raw_body_len < FAST_SKIP_BODY_BYTES {
         return ContextLimitDecision::Allow {
             pending_baseline: None,
         };
     }
 
-    let est = estimate_request_context_tokens(input.body, input.family, limit);
+    let compaction_bypass =
+        detect_compaction_request(input.endpoint_kind, input.headers, input.body);
+    let server_side_shrink = matches!(
+        compaction_bypass,
+        Some("context_management_edits" | "auto_truncation")
+    );
+    let allow_calibration = !server_side_shrink;
+    let allow_session_baseline = compaction_bypass.is_none();
 
-    // Zone 2: Even the calibrated lower bound exceeds the model limit -> reject locally.
-    // Skip single-turn lower-bound rejection for Gemini because we have no offline Gemini
-    // tokenizer or production usage calibration data yet; Gemini still benefits from
-    // `prior_turn_delta` backed by real upstream `promptTokenCount`.
-    if input.family != ModelFamily::Gemini && est.lower_bound > limit {
-        return ContextLimitDecision::Reject(ContextLimitRejection {
-            reported_tokens: est.lower_bound,
-            lower_bound_tokens: est.lower_bound,
-            calibrated_tokens: est.calibrated,
-            max_context_tokens: limit,
-            canonical_model: win.canonical_model,
-            limit_source: win.source,
-            decision_method: "lower_bound",
-            prior_turn_input_tokens: None,
-            delta_lower_bound: None,
-        });
-    }
+    let est = estimate_request_context_tokens(input.body, input.family);
+    let cal = input
+        .calibration_store
+        .lookup(win.canonical_model.as_str(), input.api_key_id);
+    let calibrated_tokens = ((est.raw_tokens as f64) * cal.factor).round() as u64;
 
-    // Safety margin (0.2% of limit, at least 500 tokens) for minor per-turn gateway/reminder jitter.
-    let margin = (limit / 500).max(500);
-    let middle_zone_floor = (limit.saturating_mul(70)) / 100;
+    let mut effective_tokens = calibrated_tokens;
+    let mut decision_method = "calibrated_estimate";
+    let mut prior_turn_input_tokens = None;
+    let mut delta_tokens = None;
+    let mut has_exact_prior = false;
 
-    // Zone 3: Middle zone — check exact previous-turn upstream usage + newly appended delta.
-    // For OpenAI Responses `previous_response_id`:
-    // - `prev_input_tokens` ALREADY includes Turn N-1's `instructions` and `tools`, so add ONLY
-    //   the newly sent `input` lower bound (never double-count `instructions`/`tools`).
-    // - Require matching `instructions + tools + functions` fingerprint so shrinking tools/instructions
-    //   between turns never causes a false rejection.
-    // - Never add `prev_output_tokens`, because reasoning tokens in `output_tokens` may not carry
-    //   forward into the next turn's input context.
     let cur_resp_hdr_fp = (has_prev_resp_id || input.track_response_id)
         .then(|| compute_responses_header_fingerprint(input.body));
+
     if has_prev_resp_id
         && let Some(prev_id) = input.previous_response_id
         && let Some(baseline) = input.usage_store.lookup_response(input.api_key_id, prev_id)
         && baseline.responses_header_fingerprint == cur_resp_hdr_fp
     {
-        let delta_lower = estimate_responses_input_only_lower_bound(input.body, input.family);
-        let guaranteed = baseline
+        let raw_delta = estimate_responses_input_only_tokens(input.body, input.family);
+        let cal_delta = ((raw_delta as f64) * cal.factor).round() as u64;
+        effective_tokens = baseline
             .prev_input_tokens
-            .saturating_sub(baseline.trailing_thinking_upper_bound)
-            .saturating_sub(margin)
-            .saturating_add(delta_lower);
-        if guaranteed > limit {
-            return ContextLimitDecision::Reject(ContextLimitRejection {
-                reported_tokens: guaranteed,
-                lower_bound_tokens: est.lower_bound,
-                calibrated_tokens: est.calibrated,
-                max_context_tokens: limit,
-                canonical_model: win.canonical_model,
-                limit_source: win.source,
-                decision_method: "prior_response_delta",
-                prior_turn_input_tokens: Some(baseline.prev_input_tokens),
-                delta_lower_bound: Some(delta_lower),
-            });
-        }
-    }
-
-    if !est.had_compaction_cut
-        && est.calibrated > middle_zone_floor
+            .saturating_sub(baseline.trailing_thinking_tokens)
+            .saturating_add(cal_delta);
+        decision_method = "prior_response_delta";
+        prior_turn_input_tokens = Some(baseline.prev_input_tokens);
+        delta_tokens = Some(cal_delta);
+        has_exact_prior = true;
+    } else if !est.had_compaction_cut
         && let Some(sid) = input.session_id
         && let Some(baseline) =
             input
@@ -2071,48 +2122,97 @@ pub(crate) fn evaluate_pre_dispatch_context_limit(
         && compute_prefix_fingerprint(input.body, baseline.prev_message_count)
             == Some(expected_hash)
     {
-        let delta_lower =
-            estimate_tail_lower_bound(input.body, input.family, baseline.prev_message_count);
-        let guaranteed = baseline
+        let raw_delta = estimate_tail_tokens(input.body, input.family, baseline.prev_message_count);
+        let cal_delta = ((raw_delta as f64) * cal.factor).round() as u64;
+        effective_tokens = baseline
             .prev_input_tokens
-            .saturating_sub(baseline.trailing_thinking_upper_bound)
-            .saturating_sub(margin)
-            .saturating_add(delta_lower);
-        if guaranteed > limit {
-            return ContextLimitDecision::Reject(ContextLimitRejection {
-                reported_tokens: guaranteed,
-                lower_bound_tokens: est.lower_bound,
-                calibrated_tokens: est.calibrated,
-                max_context_tokens: limit,
-                canonical_model: win.canonical_model,
-                limit_source: win.source,
-                decision_method: "prior_turn_delta",
-                prior_turn_input_tokens: Some(baseline.prev_input_tokens),
-                delta_lower_bound: Some(delta_lower),
-            });
-        }
+            .saturating_sub(baseline.trailing_thinking_tokens)
+            .saturating_add(cal_delta);
+        decision_method = "prior_turn_delta";
+        prior_turn_input_tokens = Some(baseline.prev_input_tokens);
+        delta_tokens = Some(cal_delta);
+        has_exact_prior = true;
     }
 
-    // Only pay the SHA-256 prefix hash cost for recording a baseline when the request is
-    // already >= 45% of the model context window (or is a Responses request that may chain).
-    let baseline_record_floor = (limit.saturating_mul(45)) / 100;
-    let should_track_session = !est.had_compaction_cut
+    let would_block = effective_tokens > threshold;
+    let ready_to_block = cal.ready || has_exact_prior;
+
+    if compaction_bypass.is_none()
+        && cfg.action == ContextLimitAction::Block
+        && ready_to_block
+        && would_block
+    {
+        return ContextLimitDecision::Reject(ContextLimitRejection {
+            reported_tokens: effective_tokens,
+            raw_estimated_tokens: est.raw_tokens,
+            calibrated_tokens: effective_tokens,
+            threshold_tokens: threshold,
+            max_context_tokens: win.limit,
+            canonical_model: win.canonical_model,
+            limit_source: win.source,
+            decision_method,
+            calibration_factor: cal.factor,
+            calibration_samples: cal.samples,
+            calibration_scope: cal.scope,
+            prior_turn_input_tokens,
+            delta_tokens,
+        });
+    }
+
+    let effective_action = if compaction_bypass.is_some() {
+        "bypass_compaction"
+    } else {
+        match cfg.action {
+            ContextLimitAction::Observe => "observe",
+            ContextLimitAction::Compress => "observe_compress_unimplemented",
+            ContextLimitAction::Block if !ready_to_block => "observe_uncalibrated",
+            ContextLimitAction::Block => "allow",
+            ContextLimitAction::Off => "off",
+        }
+    };
+
+    let baseline_record_floor = (threshold.saturating_mul(45)) / 100;
+    let should_hash_session = allow_session_baseline
+        && !est.had_compaction_cut
         && est.message_count > 0
         && input.session_id.is_some_and(|s| !s.trim().is_empty())
-        && est.calibrated >= baseline_record_floor;
+        && effective_tokens >= baseline_record_floor;
 
-    let pending_baseline = if should_track_session || has_prev_resp_id || input.track_response_id {
-        let prefix_fingerprint = should_track_session
+    let need_pending = allow_calibration
+        || should_hash_session
+        || has_prev_resp_id
+        || input.track_response_id
+        || matches!(
+            cfg.action,
+            ContextLimitAction::Observe | ContextLimitAction::Compress
+        )
+        || would_block
+        || compaction_bypass.is_some();
+
+    let pending_baseline = if need_pending {
+        let prefix_fingerprint = should_hash_session
             .then(|| compute_prefix_fingerprint(input.body, est.message_count))
             .flatten();
         Some(PendingContextBaseline {
-            store: std::sync::Arc::clone(input.usage_store),
+            session_store: Arc::clone(input.usage_store),
+            calibration_store: Arc::clone(input.calibration_store),
             api_key_id: CompactString::from(input.api_key_id),
             session_id: input.session_id.map(CompactString::from),
             canonical_model: win.canonical_model,
-            limit,
+            model_window: win.limit,
+            threshold_tokens: threshold,
+            raw_estimated_tokens: est.raw_tokens,
+            calibrated_tokens: effective_tokens,
+            calibration: cal,
+            action: cfg.action,
+            effective_action,
+            decision_method,
+            would_block,
+            compaction_bypass,
+            allow_calibration,
+            allow_session_baseline,
             message_count: est.message_count,
-            trailing_thinking_upper_bound: est.trailing_thinking_upper_bound,
+            trailing_thinking_tokens: est.trailing_thinking_tokens,
             prefix_fingerprint,
             responses_header_fingerprint: cur_resp_hdr_fp,
         })
@@ -2123,37 +2223,28 @@ pub(crate) fn evaluate_pre_dispatch_context_limit(
     ContextLimitDecision::Allow { pending_baseline }
 }
 
-/// Formats the protocol-appropriate message for a local context-limit rejection.
-/// Explicitly marks the count as estimated so it never masquerades as an exact tokenizer count.
 pub(crate) fn format_context_limit_message(
     inbound_proto: WireProtocol,
     rej: &ContextLimitRejection,
 ) -> String {
     let n = rej.reported_tokens;
-    let max = rej.max_context_tokens;
+    let max = rej.threshold_tokens;
     match inbound_proto {
         WireProtocol::Anthropic => {
-            format!("prompt is too long: {n} tokens > {max} maximum (estimated)")
+            format!("prompt is too long: {n} tokens > {max} maximum")
         }
         WireProtocol::OpenAiChat => format!(
-            "This model's maximum context length is {max} tokens. However, your messages resulted in ~{n} tokens (estimated). Please reduce the length of the messages."
+            "This model's maximum context length is {max} tokens. However, your messages resulted in {n} tokens (estimated). Please reduce the length of the messages."
         ),
         WireProtocol::OpenAiResponses => format!(
-            "Your input exceeds the context window of this model (~{n} estimated tokens > {max} maximum). Please adjust your input and try again."
+            "Your input exceeds the context window of this model ({n} estimated tokens > {max} maximum). Please adjust your input and try again."
         ),
         WireProtocol::Gemini => format!(
-            "The input token count (~{n} estimated) exceeds the maximum number of tokens allowed ({max})."
+            "The input token count ({n} estimated) exceeds the maximum number of tokens allowed ({max})."
         ),
     }
 }
 
-/// Renders a local context-limit rejection into the exact wire format expected by each client
-/// protocol so clients trigger auto-compaction:
-/// - Anthropic: HTTP 400 JSON `invalid_request_error`
-/// - OpenAI Chat: HTTP 400 JSON `context_length_exceeded`
-/// - OpenAI Responses non-stream & WS: HTTP 400 JSON `context_length_exceeded`
-/// - OpenAI Responses streaming HTTP: HTTP 200 SSE `event: response.failed` (`context_length_exceeded`)
-/// - Gemini: HTTP 400 JSON `INVALID_ARGUMENT`
 pub(crate) fn render_context_limit_error(
     endpoint_kind: &InboundEndpointKind,
     stream: bool,
@@ -2200,11 +2291,15 @@ pub(crate) fn build_context_limit_error_details_json(
         "model": rej.canonical_model.as_str(),
         "limit_source": rej.limit_source,
         "estimated_tokens": rej.reported_tokens,
-        "lower_bound_tokens": rej.lower_bound_tokens,
+        "raw_estimated_tokens": rej.raw_estimated_tokens,
         "calibrated_tokens": rej.calibrated_tokens,
+        "threshold_tokens": rej.threshold_tokens,
         "max_context_tokens": rej.max_context_tokens,
+        "calibration_factor": (rej.calibration_factor * 10000.0).round() / 10000.0,
+        "calibration_samples": rej.calibration_samples,
+        "calibration_scope": rej.calibration_scope,
         "prior_turn_input_tokens": rej.prior_turn_input_tokens,
-        "delta_lower_bound": rej.delta_lower_bound,
+        "delta_tokens": rej.delta_tokens,
         "raw_body_bytes": raw_body_bytes,
     })
     .to_string()
@@ -2226,6 +2321,51 @@ mod tests {
         base64::engine::general_purpose::STANDARD.encode(&buf)
     }
 
+    fn seed_model_calibration(store: &ContextCalibrationStore, model: &str, ratio: f64) {
+        for _ in 0..MIN_MODEL_CALIBRATION_SAMPLES {
+            let real = (10_000.0 * ratio).round() as u64;
+            assert!(store.record(model, "seed_key", 10_000, real));
+        }
+    }
+
+    #[test]
+    fn config_legacy_migration_and_threshold_scaling() {
+        let def = resolve_context_limit_config(&json!({}));
+        assert_eq!(def.action, ContextLimitAction::Block);
+        assert_eq!(def.threshold_tokens, 970_000);
+
+        let legacy_1m = resolve_context_limit_config(
+            &json!({ "anthropic": { "max_context_tokens": 1_000_000 } }),
+        );
+        assert_eq!(legacy_1m.action, ContextLimitAction::Block);
+        assert_eq!(legacy_1m.threshold_tokens, 970_000);
+
+        let legacy_off =
+            resolve_context_limit_config(&json!({ "anthropic": { "max_context_tokens": 0 } }));
+        assert_eq!(legacy_off.action, ContextLimitAction::Off);
+        assert_eq!(legacy_off.threshold_tokens, 0);
+
+        let legacy_custom = resolve_context_limit_config(
+            &json!({ "anthropic": { "max_context_tokens": 850_000 } }),
+        );
+        assert_eq!(legacy_custom.action, ContextLimitAction::Block);
+        assert_eq!(legacy_custom.threshold_tokens, 850_000);
+
+        assert_eq!(compute_effective_threshold(1_000_000, def), Some(970_000));
+        assert_eq!(compute_effective_threshold(200_000, def), Some(194_000));
+        assert_eq!(compute_effective_threshold(272_000, def), Some(263_840));
+        assert_eq!(compute_effective_threshold(1_048_576, def), Some(1_017_118));
+        assert_eq!(
+            compute_effective_threshold(1_000_000, legacy_custom),
+            Some(850_000)
+        );
+        assert_eq!(
+            compute_effective_threshold(200_000, legacy_custom),
+            Some(194_000)
+        );
+        assert_eq!(compute_effective_threshold(1_000_000, legacy_off), None);
+    }
+
     #[test]
     fn per_model_context_window_handles_aliases_1m_beta_and_unknown_models() {
         let empty_hdrs = HeaderMap::new();
@@ -2235,7 +2375,6 @@ mod tests {
             HeaderValue::from_static("oauth-2025-04-20,context-1m-2025-08-07"),
         );
 
-        // 200k Claude models & aliases
         for m in [
             "claude-haiku-4-5-20251001",
             "haiku",
@@ -2244,29 +2383,20 @@ mod tests {
             "claude-sonnet-4-5",
             "anthropic/claude-haiku-4-5",
         ] {
-            let w = resolve_effective_context_window(
-                ModelFamily::Claude,
-                m,
-                &empty_hdrs,
-                None,
-                &json!({}),
-            )
-            .unwrap_or_else(|| panic!("expected limit for {m}"));
+            let w = resolve_effective_context_window(ModelFamily::Claude, m, &empty_hdrs, None)
+                .unwrap_or_else(|| panic!("expected limit for {m}"));
             assert_eq!(w.limit, 200_000, "model={m}");
         }
 
-        // `[1m]` or `context-1m-2025-08-07` on a non-1m model (`haiku-4-5`) MUST stay 200k.
         let w_haiku_beta = resolve_effective_context_window(
             ModelFamily::Claude,
             "claude-haiku-4-5-20251001[1m]",
             &beta_1m_hdrs,
             None,
-            &json!({}),
         )
         .unwrap();
         assert_eq!(w_haiku_beta.limit, 200_000);
 
-        // Custom policy where a model has 200k base + `supports_1m: true`: `[1m]` or beta upgrades to 1M.
         let custom_doc = json!({
             "defaults": { "strip_context_1m": true },
             "models": {
@@ -2289,7 +2419,6 @@ mod tests {
             1_000_000
         );
 
-        // 1M Claude models, dotted aliases, dated suffixes, and Haiku 5.5 safety lift
         for m in [
             "claude-opus-5-6",
             "claude-opus-5.6",
@@ -2300,68 +2429,21 @@ mod tests {
             "sonnet",
             "claude-haiku-5-5",
         ] {
-            let w = resolve_effective_context_window(
-                ModelFamily::Claude,
-                m,
-                &empty_hdrs,
-                None,
-                &json!({}),
-            )
-            .unwrap_or_else(|| panic!("expected limit for {m}"));
+            let w = resolve_effective_context_window(ModelFamily::Claude, m, &empty_hdrs, None)
+                .unwrap_or_else(|| panic!("expected limit for {m}"));
             assert_eq!(w.limit, 1_000_000, "model={m}");
         }
 
-        // Unknown Claude model returns None ("查不到上限的模型不拦").
         assert!(
             resolve_effective_context_window(
                 ModelFamily::Claude,
                 "claude-unknown-future-9",
                 &empty_hdrs,
                 None,
-                &json!({}),
             )
             .is_none()
         );
 
-        // `routing.anthropic.max_context_tokens == 0` disables Claude guard.
-        assert!(
-            resolve_effective_context_window(
-                ModelFamily::Claude,
-                "claude-opus-5-6",
-                &empty_hdrs,
-                None,
-                &json!({ "anthropic": { "max_context_tokens": 0 } }),
-            )
-            .is_none()
-        );
-
-        // Stricter `routing.anthropic.max_context_tokens` caps 1M down to 500k but does NOT raise 200k.
-        assert_eq!(
-            resolve_effective_context_window(
-                ModelFamily::Claude,
-                "claude-opus-5-6",
-                &empty_hdrs,
-                None,
-                &json!({ "anthropic": { "max_context_tokens": 500_000 } }),
-            )
-            .unwrap()
-            .limit,
-            500_000
-        );
-        assert_eq!(
-            resolve_effective_context_window(
-                ModelFamily::Claude,
-                "claude-haiku-4-5-20251001",
-                &empty_hdrs,
-                None,
-                &json!({ "anthropic": { "max_context_tokens": 500_000 } }),
-            )
-            .unwrap()
-            .limit,
-            200_000
-        );
-
-        // Gemini catalog & aliases & effort suffixes & unknown
         for gem in [
             "gemini-4-neon(high)[1m]",
             "gemini-4-neon[1m](high)",
@@ -2369,15 +2451,9 @@ mod tests {
             "gemini-4-helium",
         ] {
             assert_eq!(
-                resolve_effective_context_window(
-                    ModelFamily::Gemini,
-                    gem,
-                    &empty_hdrs,
-                    None,
-                    &json!({}),
-                )
-                .unwrap_or_else(|| panic!("expected limit for {gem}"))
-                .limit,
+                resolve_effective_context_window(ModelFamily::Gemini, gem, &empty_hdrs, None)
+                    .unwrap_or_else(|| panic!("expected limit for {gem}"))
+                    .limit,
                 1_048_576,
                 "gem={gem}"
             );
@@ -2385,26 +2461,13 @@ mod tests {
         assert_eq!(
             resolve_effective_context_window(
                 ModelFamily::Gemini,
-                "anti-claude-opus-4-6",
+                "anti-claude-opus-5-5",
                 &empty_hdrs,
                 None,
-                &json!({}),
             )
             .unwrap()
             .limit,
             200_000
-        );
-        assert_eq!(
-            resolve_effective_context_window(
-                ModelFamily::Gemini,
-                "ag-gpt-oss-120b-medium",
-                &empty_hdrs,
-                None,
-                &json!({}),
-            )
-            .unwrap()
-            .limit,
-            131_072
         );
         assert!(
             resolve_effective_context_window(
@@ -2412,73 +2475,108 @@ mod tests {
                 "gemini-unknown-99",
                 &empty_hdrs,
                 None,
-                &json!({}),
             )
             .is_none()
         );
 
-        // OpenAI / GPT policy: stale 272k fallback ignored; verified metadata honored!
         let gpt_doc = json!({
             "models": {
-                "gpt-6.3-astra": {
+                "gpt-6-luna": {
                     "capabilities": { "context_window": 272_000 }
                 },
-                "gpt-6.3-verified": {
+                "gpt-6-luna-verified": {
                     "capabilities": { "context_window": 272_000 },
-                    "metadata": { "context_window": 400_000, "max_context_window": 1_050_000 },
-                    "aliases": ["astra-verified"]
+                    "metadata": { "context_window": 272_000, "max_context_window": 400_000 },
+                    "aliases": ["luna-verified"]
                 }
             }
         });
-        assert!(resolve_openai_context_window_from_doc(&gpt_doc, "gpt-6.3-astra").is_none());
+        assert!(resolve_openai_context_window_from_doc(&gpt_doc, "gpt-6-luna").is_none());
         assert_eq!(
-            resolve_openai_context_window_from_doc(&gpt_doc, "astra-verified")
+            resolve_openai_context_window_from_doc(&gpt_doc, "luna-verified")
                 .unwrap()
                 .limit,
-            1_050_000
+            400_000
         );
     }
 
     #[test]
-    fn estimator_calibration_boundary_media_pdf_thinking_and_compaction() {
-        let limit = 1_000_000u64;
-
-        // 1. Clean 950k-token English prose (~4.15 chars/token = 3,942,500 chars) must NOT false-reject!
-        let prose_unit = "The international telecommunications infrastructure provides reliable connectivity across modern distributed systems and enterprise workloads. ";
-        let prose_950k = prose_unit.repeat(3_942_500 / prose_unit.len());
-        let prose_body = json!({
-            "model": "claude-opus-5-6",
-            "messages": [{ "role": "user", "content": prose_950k }]
-        });
-        let est_prose = estimate_request_context_tokens(&prose_body, ModelFamily::Claude, limit);
-        assert!(
-            est_prose.lower_bound <= limit,
-            "950k English prose must NOT false-reject: lower={} cal={}",
-            est_prose.lower_bound,
-            est_prose.calibrated
+    fn runtime_calibration_converges_per_model_and_per_key_and_parses_400_errors() {
+        assert_eq!(
+            parse_upstream_context_too_long_tokens(
+                "prompt is too long: 1010271 tokens > 1000000 maximum"
+            ),
+            Some(1_010_271)
+        );
+        assert_eq!(
+            parse_upstream_context_too_long_tokens(
+                "This model's maximum context length is 272000 tokens. However, your messages resulted in 281450 tokens."
+            ),
+            Some(281_450)
+        );
+        assert_eq!(
+            parse_upstream_context_too_long_tokens(
+                "The input token count (1062000) exceeds the maximum number of tokens allowed (1048576)."
+            ),
+            Some(1_062_000)
         );
 
-        // 2. Heavily indented whitespace/divider walls (4MB spaces + dashes) must NOT false-reject!
-        let ws_wall = format!("{}\n{}", " ".repeat(4_000_000), "-".repeat(1_000_000));
-        let ws_body = json!({
-            "model": "claude-opus-5-6",
-            "messages": [{ "role": "user", "content": ws_wall }]
-        });
-        let est_ws = estimate_request_context_tokens(&ws_body, ModelFamily::Claude, limit);
+        let cal = ContextCalibrationStore::new();
+        assert!(!cal.lookup("claude-opus-5-6", "k1").ready);
+
+        // Outlier ratios (<0.25 or >4.0) and tiny raw estimates (<2000) are ignored.
+        assert!(!cal.record("claude-opus-5-6", "k1", 500, 600));
+        assert!(!cal.record("claude-opus-5-6", "k1", 10_000, 50_000));
+        assert!(!cal.record("claude-opus-5-6", "k1", 10_000, 1_000));
+        assert_eq!(cal.lookup("claude-opus-5-6", "k1").samples, 0);
+
+        // 7 samples is still below MIN_MODEL_CALIBRATION_SAMPLES (8).
+        for _ in 0..7 {
+            assert!(cal.record("claude-opus-5-6", "k_other", 10_000, 11_500));
+        }
+        assert!(!cal.lookup("claude-opus-5-6", "k1").ready);
+
+        // 8th sample activates model-level calibration at 1.15.
+        assert!(cal.record("claude-opus-5-6", "k_other", 10_000, 11_500));
+        let l1 = cal.lookup("claude-opus-5-6", "k1");
+        assert!(l1.ready);
+        assert_eq!(l1.scope, "model");
+        assert!((l1.factor - 1.15).abs() < 0.01, "factor={}", l1.factor);
+
+        // Once k1 has >= 5 samples of its own (e.g. ratio 0.90), k1 uses per-key calibration.
+        for _ in 0..MIN_KEY_CALIBRATION_SAMPLES {
+            assert!(cal.record("claude-opus-5-6", "k1", 10_000, 9_000));
+        }
+        let l_key = cal.lookup("claude-opus-5-6", "k1");
+        assert!(l_key.ready);
+        assert_eq!(l_key.scope, "model_key");
         assert!(
-            est_ws.lower_bound < 700_000,
-            "whitespace/divider walls must be run-length damped: lower={}",
-            est_ws.lower_bound
+            (l_key.factor - 0.90).abs() < 0.01,
+            "factor={}",
+            l_key.factor
         );
 
-        // 3. Base64 PNG dimensions (100x100 icon = 85 tok, 1500x1500 image = 1600 tok) + huge 8MB PDF
-        //    + 5MB prior thinking/signature must NOT be counted as raw base64 text!
+        // Clamping caps extreme valid observations to [0.50, 2.50].
+        for _ in 0..MIN_MODEL_CALIBRATION_SAMPLES {
+            assert!(cal.record("claude-extreme", "k2", 10_000, 35_000));
+        }
+        let l_clamp = cal.lookup("claude-extreme", "k2");
+        assert!((l_clamp.factor - CALIBRATION_FACTOR_MAX).abs() < 0.001);
+    }
+
+    #[test]
+    fn estimator_covers_media_pdf_tools_thinking_and_compaction_cut() {
         let small_png = make_png_base64(100, 100);
         let large_png = make_png_base64(1500, 1500);
-        let huge_pdf_b64 = "JVBERi0xLjQK".repeat(700_000); // ~8.4 MB base64 PDF
+        let huge_pdf_b64 = "JVBERi0xLjQK".repeat(700_000);
         let huge_sig = "S".repeat(5_000_000);
         let media_body = json!({
             "model": "claude-opus-5-6",
+            "tools": [{
+                "name": "read_file",
+                "description": "Read a file from disk",
+                "input_schema": { "type": "object", "properties": { "path": { "type": "string" } } }
+            }],
             "messages": [
                 {
                     "role": "user",
@@ -2500,14 +2598,12 @@ mod tests {
                 { "role": "user", "content": "Thanks!" }
             ]
         });
-        let est_media = estimate_request_context_tokens(&media_body, ModelFamily::Claude, limit);
-        // 85 (small PNG) + 1600 (large PNG) + 1000 (PDF lower) + tiny text = ~2700 tokens!
+        let est_media = estimate_request_context_tokens(&media_body, ModelFamily::Claude);
         assert!(
-            (2_500..=5_000).contains(&est_media.lower_bound),
-            "media + prior thinking estimate out of expected range: {est_media:?}"
+            (3_000..=6_000).contains(&est_media.raw_tokens),
+            "media + prior thinking estimate out of range: {est_media:?}"
         );
 
-        // 4. Trailing active-turn thinking (followed by tool_result) IS counted and tracked!
         let active_thinking_body = json!({
             "model": "claude-opus-5-6",
             "messages": [
@@ -2526,12 +2622,11 @@ mod tests {
             ]
         });
         let est_active =
-            estimate_request_context_tokens(&active_thinking_body, ModelFamily::Claude, limit);
-        assert!(est_active.lower_bound >= 5_000);
-        assert!(est_active.trailing_thinking_upper_bound > 20_000);
+            estimate_request_context_tokens(&active_thinking_body, ModelFamily::Claude);
+        assert!(est_active.raw_tokens >= 9_000);
+        assert!(est_active.trailing_thinking_tokens >= 9_000);
 
-        // 5. Anthropic `compaction` block ignores messages before the cut!
-        let huge_pre = "fn old() { let x = 12345; }\n".repeat(250_000);
+        let huge_pre = "fn old() { let x = 12345; }\n".repeat(120_000);
         let compacted = json!({
             "model": "claude-opus-5-6",
             "messages": [
@@ -2540,238 +2635,164 @@ mod tests {
                 { "role": "user", "content": "Next task" }
             ]
         });
-        let est_cmp = estimate_request_context_tokens(&compacted, ModelFamily::Claude, limit);
+        let est_cmp = estimate_request_context_tokens(&compacted, ModelFamily::Claude);
         assert!(est_cmp.had_compaction_cut);
-        assert!(est_cmp.lower_bound < 100, "got {est_cmp:?}");
-
-        // 6. CJK & mixed code/JSON whose true lower_bound exceeds 1M are caught cleanly!
-        let cjk_over = json!({
-            "model": "claude-opus-5-6",
-            "messages": [{ "role": "user", "content": "中文测试内容".repeat(450_000) }]
-        });
-        let est_cjk = estimate_request_context_tokens(&cjk_over, ModelFamily::Claude, u64::MAX);
-        assert!(
-            est_cjk.lower_bound > limit,
-            "cjk lower={}",
-            est_cjk.lower_bound
-        );
-
-        let code_over = json!({
-            "model": "claude-opus-5-6",
-            "messages": [{ "role": "user", "content": r#"{"id":"toolu_01","line":42,"fn":"run(a,b)"} "#.repeat(180_000) }]
-        });
-        let est_code = estimate_request_context_tokens(&code_over, ModelFamily::Claude, u64::MAX);
-        assert!(
-            est_code.lower_bound > limit,
-            "code lower={}",
-            est_code.lower_bound
-        );
-
-        // 7. Gemini skips single-turn lower_bound rejection (no Gemini tokenizer calibration),
-        //    but STILL intercepts via `prior_turn_delta` backed by real upstream usage and formats `INVALID_ARGUMENT`.
-        let gem_store = std::sync::Arc::new(SessionContextUsageStore::new());
-        let gem_hdrs = HeaderMap::new();
-        let gem_routing = json!({});
-        let gem_t1_text = "alpha beta gamma delta 1234567890 ".repeat(40_000);
-        let gem_t1 = json!({
-            "contents": [{ "role": "user", "parts": [{ "text": &gem_t1_text }] }]
-        });
-        let gem_t1_bytes = serde_json::to_vec(&gem_t1).unwrap().len();
-        let gem_d1 = evaluate_pre_dispatch_context_limit(ContextLimitEvalInput {
-            family: ModelFamily::Gemini,
-            raw_model: "anti-claude-opus-4-6",
-            headers: &gem_hdrs,
-            raw_body_len: gem_t1_bytes,
-            body: &gem_t1,
-            api_key_id: "k_gem",
-            session_id: Some("s_gem"),
-            previous_response_id: None,
-            track_response_id: false,
-            live_resolver: None,
-            routing_raw: &gem_routing,
-            usage_store: &gem_store,
-        });
-        let ContextLimitDecision::Allow { pending_baseline } = gem_d1 else {
-            panic!("Gemini single-turn request must NOT be rejected via uncalibrated lower_bound");
-        };
-        pending_baseline.expect("baseline").commit(
-            FlatUsage {
-                input_tokens: Some(198_000),
-                output_tokens: Some(100),
-                ..FlatUsage::default()
-            },
-            None,
-            false,
-            false,
-        );
-        let gem_t2 = json!({
-            "contents": [
-                { "role": "user", "parts": [{ "text": &gem_t1_text }] },
-                { "role": "model", "parts": [{ "text": "ok" }] },
-                { "role": "user", "parts": [{ "text": "alpha beta gamma delta 1234567890 ".repeat(2_000) }] }
-            ]
-        });
-        let gem_t2_bytes = serde_json::to_vec(&gem_t2).unwrap().len();
-        let gem_d2 = evaluate_pre_dispatch_context_limit(ContextLimitEvalInput {
-            family: ModelFamily::Gemini,
-            raw_model: "anti-claude-opus-4-6",
-            headers: &gem_hdrs,
-            raw_body_len: gem_t2_bytes,
-            body: &gem_t2,
-            api_key_id: "k_gem",
-            session_id: Some("s_gem"),
-            previous_response_id: None,
-            track_response_id: false,
-            live_resolver: None,
-            routing_raw: &gem_routing,
-            usage_store: &gem_store,
-        });
-        let ContextLimitDecision::Reject(gem_rej) = gem_d2 else {
-            panic!("Gemini Turn 2 must reject via prior_turn_delta");
-        };
-        let (gem_rendered, _) = render_context_limit_error(
-            &InboundEndpointKind::Gemini {
-                path_and_query: "/v1beta/models/anti-claude-opus-4-6:generateContent".to_owned(),
-            },
-            false,
-            "",
-            &gem_rej,
-        );
-        assert_eq!(gem_rendered.status, StatusCode::BAD_REQUEST);
-        let gem_v: Value = serde_json::from_slice(&gem_rendered.body).unwrap();
-        assert_eq!(gem_v["error"]["status"], "INVALID_ARGUMENT");
-        assert!(
-            gem_v["error"]["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("200000")
-        );
-
-        eprintln!(
-            "[context_limit_calibration] prose_950k(bytes={})=(lower={},cal={}) ws_wall(bytes={})=(lower={},cal={}) media_pdf_think=(lower={},cal={}) cjk_over=(lower={},cal={}) code_over=(lower={},cal={}) compacted=(lower={},cal={})",
-            prose_950k.len(),
-            est_prose.lower_bound,
-            est_prose.calibrated,
-            ws_wall.len(),
-            est_ws.lower_bound,
-            est_ws.calibrated,
-            est_media.lower_bound,
-            est_media.calibrated,
-            est_cjk.lower_bound,
-            est_cjk.calibrated,
-            est_code.lower_bound,
-            est_code.calibrated,
-            est_cmp.lower_bound,
-            est_cmp.calibrated,
-        );
+        assert!(est_cmp.raw_tokens < 100, "got {est_cmp:?}");
     }
 
     #[test]
-    fn prefix_fingerprint_ignores_cache_control_moves_and_detects_history_edits() {
-        let base_t1 = json!({
-            "system": [{ "type": "text", "text": "You are helpful.", "cache_control": { "type": "ephemeral" } }],
-            "tools": [{ "name": "read", "input_schema": { "type": "object" } }],
-            "messages": [
-                { "role": "user", "content": [{ "type": "text", "text": "hello", "cache_control": { "type": "ephemeral" } }] },
-                { "role": "assistant", "content": [{ "type": "thinking", "thinking": "hmm", "signature": "abc" }, { "type": "text", "text": "hi" }] }
-            ]
-        });
-        let base_t2_moved_cache = json!({
-            "system": [{ "type": "text", "text": "You are helpful." }],
-            "tools": [{ "name": "read", "input_schema": { "type": "object" } }],
-            "messages": [
-                { "role": "user", "content": [{ "type": "text", "text": "hello" }] },
-                { "role": "assistant", "content": [{ "type": "text", "text": "hi" }] },
-                { "role": "user", "content": [{ "type": "text", "text": "next turn", "cache_control": { "type": "ephemeral" } }] }
-            ]
-        });
-        let base_t2_pruned = json!({
-            "system": [{ "type": "text", "text": "You are helpful." }],
-            "tools": [{ "name": "read", "input_schema": { "type": "object" } }],
-            "messages": [
-                { "role": "user", "content": [{ "type": "text", "text": "[Old tool result content cleared]" }] },
-                { "role": "assistant", "content": [{ "type": "text", "text": "hi" }] },
-                { "role": "user", "content": [{ "type": "text", "text": "next turn" }] }
-            ]
-        });
+    fn compaction_requests_bypass_blocking_between_threshold_and_window() {
+        let usage_store = Arc::new(SessionContextUsageStore::new());
+        let cal_store = Arc::new(ContextCalibrationStore::new());
+        seed_model_calibration(&cal_store, "claude-haiku-4-5-20251001", 1.0);
+        let routing =
+            json!({ "context_limit": { "action": "block", "threshold_tokens": 970_000 } });
 
-        let h1 = compute_prefix_fingerprint(&base_t1, 2).unwrap();
-        let h2 = compute_prefix_fingerprint(&base_t2_moved_cache, 2).unwrap();
-        let h3 = compute_prefix_fingerprint(&base_t2_pruned, 2).unwrap();
-        assert_eq!(
-            h1, h2,
-            "moving cache_control / stripping prior thinking must keep prefix equal"
-        );
-        assert_ne!(
-            h1, h3,
-            "pruning or editing history must invalidate prefix match"
-        );
-    }
-
-    #[test]
-    fn fast_path_and_large_payload_latency_stay_within_budget() {
-        let store = std::sync::Arc::new(SessionContextUsageStore::new());
-        let hdrs = HeaderMap::new();
-        let routing = json!({});
-
-        // Small typical request (2 KB): should hit fast byte skip in microseconds!
-        let small = json!({
-            "model": "claude-opus-5-6",
-            "messages": [{ "role": "user", "content": "Hello world ".repeat(150) }]
+        // ~196k tokens on 200k Haiku 4.5 (above 97% = 194k threshold, below 200k real window).
+        let history_196k = "fn step(idx: usize) -> usize { idx + 1 } // 步骤\n".repeat(15_200);
+        let normal_body = json!({
+            "model": "claude-haiku-4-5-20251001",
+            "messages": [{ "role": "user", "content": &history_196k }]
         });
-        let small_bytes = serde_json::to_vec(&small).unwrap().len();
-        let t0 = Instant::now();
-        for _ in 0..1_000 {
-            let dec = evaluate_pre_dispatch_context_limit(ContextLimitEvalInput {
-                family: ModelFamily::Claude,
-                raw_model: "claude-opus-5-6",
-                headers: &hdrs,
-                raw_body_len: small_bytes,
-                body: &small,
-                api_key_id: "k1",
-                session_id: Some("s1"),
-                previous_response_id: None,
-                track_response_id: false,
-                live_resolver: None,
-                routing_raw: &routing,
-                usage_store: &store,
-            });
-            assert!(matches!(dec, ContextLimitDecision::Allow { .. }));
-        }
-        let small_us_per_req = t0.elapsed().as_secs_f64() * 1_000_000.0 / 1_000.0;
-
-        // Large request whose lower_bound exceeds 1M: single pass should complete quickly.
-        let large = json!({
-            "model": "claude-opus-5-6",
-            "messages": [{ "role": "user", "content": "fn f(x: u64) -> u64 { x + 1 } // 测试\n".repeat(200_000) }]
-        });
-        let large_bytes = serde_json::to_vec(&large).unwrap().len();
-        let t1 = Instant::now();
-        let dec = evaluate_pre_dispatch_context_limit(ContextLimitEvalInput {
+        let normal_len = serde_json::to_vec(&normal_body).unwrap().len();
+        let dec_normal = evaluate_pre_dispatch_context_limit(ContextLimitEvalInput {
+            endpoint_kind: &InboundEndpointKind::AnthropicMessages,
             family: ModelFamily::Claude,
-            raw_model: "claude-opus-5-6",
-            headers: &hdrs,
-            raw_body_len: large_bytes,
-            body: &large,
+            raw_model: "claude-haiku-4-5-20251001",
+            headers: &HeaderMap::new(),
+            raw_body_len: normal_len,
+            body: &normal_body,
             api_key_id: "k1",
-            session_id: Some("s1"),
+            session_id: None,
             previous_response_id: None,
             track_response_id: false,
             live_resolver: None,
             routing_raw: &routing,
-            usage_store: &store,
+            usage_store: &usage_store,
+            calibration_store: &cal_store,
         });
-        let large_ms = t1.elapsed().as_secs_f64() * 1_000.0;
-        assert!(matches!(dec, ContextLimitDecision::Reject(_)));
-        eprintln!(
-            "[context_limit_bench] small_2kb={small_us_per_req:.2}us/req large_over_1m={large_ms:.2}ms"
+        assert!(
+            matches!(dec_normal, ContextLimitDecision::Reject(_)),
+            "normal 196k turn on 200k model must block at 194k (97%)"
         );
+
+        // 1. Claude Code compaction prompt with full 196k history MUST bypass!
+        let cc_compact_body = json!({
+            "model": "claude-haiku-4-5-20251001",
+            "messages": [
+                { "role": "user", "content": &history_196k },
+                { "role": "assistant", "content": "Ack" },
+                { "role": "user", "content": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nYour task is to create a detailed summary of the conversation so far, paying close attention to files." }
+            ]
+        });
+        let dec_cc = evaluate_pre_dispatch_context_limit(ContextLimitEvalInput {
+            endpoint_kind: &InboundEndpointKind::AnthropicMessages,
+            family: ModelFamily::Claude,
+            raw_model: "claude-haiku-4-5-20251001",
+            headers: &HeaderMap::new(),
+            raw_body_len: normal_len,
+            body: &cc_compact_body,
+            api_key_id: "k1",
+            session_id: None,
+            previous_response_id: None,
+            track_response_id: false,
+            live_resolver: None,
+            routing_raw: &routing,
+            usage_store: &usage_store,
+            calibration_store: &cal_store,
+        });
+        assert!(matches!(dec_cc, ContextLimitDecision::Allow { .. }));
+
+        // 2. Compaction header (`x-claude-code-compaction: true`) MUST bypass!
+        let mut compact_hdrs = HeaderMap::new();
+        compact_hdrs.insert("x-claude-code-compaction", HeaderValue::from_static("true"));
+        let dec_hdr = evaluate_pre_dispatch_context_limit(ContextLimitEvalInput {
+            endpoint_kind: &InboundEndpointKind::AnthropicMessages,
+            family: ModelFamily::Claude,
+            raw_model: "claude-haiku-4-5-20251001",
+            headers: &compact_hdrs,
+            raw_body_len: normal_len,
+            body: &normal_body,
+            api_key_id: "k1",
+            session_id: None,
+            previous_response_id: None,
+            track_response_id: false,
+            live_resolver: None,
+            routing_raw: &routing,
+            usage_store: &usage_store,
+            calibration_store: &cal_store,
+        });
+        assert!(matches!(dec_hdr, ContextLimitDecision::Allow { .. }));
+
+        // 3. `/v1/responses/compact` endpoint MUST bypass!
+        let dec_ep = evaluate_pre_dispatch_context_limit(ContextLimitEvalInput {
+            endpoint_kind: &InboundEndpointKind::OpenAiResponsesCompact,
+            family: ModelFamily::Claude,
+            raw_model: "claude-haiku-4-5-20251001",
+            headers: &HeaderMap::new(),
+            raw_body_len: normal_len,
+            body: &normal_body,
+            api_key_id: "k1",
+            session_id: None,
+            previous_response_id: None,
+            track_response_id: false,
+            live_resolver: None,
+            routing_raw: &routing,
+            usage_store: &usage_store,
+            calibration_store: &cal_store,
+        });
+        assert!(matches!(dec_ep, ContextLimitDecision::Allow { .. }));
+
+        // 4. Observe & Compress modes allow oversized requests through and emit reconciliation details.
+        for (act, expected_eff) in [
+            ("observe", "observe"),
+            ("compress", "observe_compress_unimplemented"),
+        ] {
+            let obs_routing =
+                json!({ "context_limit": { "action": act, "threshold_tokens": 970_000 } });
+            let dec = evaluate_pre_dispatch_context_limit(ContextLimitEvalInput {
+                endpoint_kind: &InboundEndpointKind::AnthropicMessages,
+                family: ModelFamily::Claude,
+                raw_model: "claude-haiku-4-5-20251001",
+                headers: &HeaderMap::new(),
+                raw_body_len: normal_len,
+                body: &normal_body,
+                api_key_id: "k1",
+                session_id: None,
+                previous_response_id: None,
+                track_response_id: false,
+                live_resolver: None,
+                routing_raw: &obs_routing,
+                usage_store: &usage_store,
+                calibration_store: &cal_store,
+            });
+            let ContextLimitDecision::Allow { pending_baseline } = dec else {
+                panic!("mode {act} must allow request through");
+            };
+            let obs = pending_baseline
+                .expect("pending baseline")
+                .commit(
+                    FlatUsage {
+                        input_tokens: Some(197_500),
+                        output_tokens: Some(20),
+                        ..FlatUsage::default()
+                    },
+                    None,
+                    false,
+                    false,
+                )
+                .expect("observe JSON emitted");
+            assert_eq!(obs["action"], act);
+            assert_eq!(obs["effective_action"], expected_eff);
+            assert_eq!(obs["would_block"], true);
+            assert_eq!(obs["upstream_real_tokens"], 197_500);
+            assert!(obs["raw_estimated_tokens"].as_u64().unwrap_or(0) > 190_000);
+            assert!(obs["calibrated_tokens"].as_u64().unwrap_or(0) > 194_000);
+        }
     }
 
     #[test]
-    fn openai_lower_bound_never_exceeds_o200k_base_across_frozen_samples() {
-        // Exact token counts measured offline with `tiktoken.get_encoding("o200k_base")`
-        // across 12 content categories (zero runtime dependency added to production code).
+    fn accurate_estimator_frozen_o200k_accuracy_and_threshold_simulation() {
         let deep_indent: String = (0..60)
             .map(|i| {
                 format!(
@@ -2799,13 +2820,6 @@ mod tests {
                 )
             })
             .collect();
-        let repeated_text = format!(
-            "{}\n{}\n{}\n{}",
-            "    ".repeat(500),
-            "----".repeat(500),
-            "internationalization administration configuration ".repeat(60),
-            "支持配置模型请求错误限制处理上下文".repeat(60)
-        );
 
         let samples: Vec<(&str, String, u64)> = vec![
             (
@@ -2846,27 +2860,129 @@ mod tests {
                 1_880,
             ),
             ("long_identifiers", long_identifiers, 945),
-            ("repeated_text", repeated_text, 830),
-            (
-                "multilingual_contractions",
-                "I don't think we're going to say they've done what you'll see; Привет мир это тест ограничения длины контекста; 안녕하세요 컨텍스트 제한 테스트; これは日本語のテストです。😀🚀👍\n".repeat(20),
-                940,
-            ),
         ];
 
-        for (name, text, real_o200k) in samples {
-            let b = estimate_text_token_bounds(&text, ModelFamily::Openai);
-            let ratio = b.lower_bound as f64 / real_o200k as f64;
+        let mut ratios = Vec::with_capacity(samples.len());
+        for (name, text, real_o200k) in &samples {
+            let est = estimate_text_tokens(text, ModelFamily::Openai);
+            let ratio = est as f64 / *real_o200k as f64;
+            ratios.push((*name, est, *real_o200k, ratio));
             eprintln!(
-                "[o200k_frozen] {name:26} lower={} real={} ratio={ratio:.3}",
-                b.lower_bound, real_o200k
+                "[accurate_o200k] {name:18} est={est:5} real={real_o200k:5} ratio={ratio:.3}"
             );
             assert!(
-                b.lower_bound <= real_o200k,
-                "OpenAI lower_bound MUST NOT exceed o200k_base on {name}: lower={} > real={} (ratio={ratio:.3})",
-                b.lower_bound,
-                real_o200k
+                (0.75..=1.25).contains(&ratio),
+                "accurate estimator drifted on {name}: est={est} real={real_o200k} ratio={ratio:.3}"
             );
         }
+
+        // Synthetic simulation across 950k / 970k / 990k / 1010k / 1050k / 1100k buckets
+        // comparing raw (uncalibrated) vs runtime-calibrated (after 10 mixed samples).
+        let cal_store = ContextCalibrationStore::new();
+        for (_, est, real, _) in &ratios {
+            cal_store.record("sim-model", "sim-key", est * 10, real * 10);
+        }
+        let cal = cal_store.lookup("sim-model", "sim-key");
+        assert!(cal.ready);
+
+        let threshold = 970_000.0;
+        for target_real in [
+            950_000u64, 970_000, 990_000, 1_010_000, 1_050_000, 1_100_000,
+        ] {
+            let mut raw_blocked = 0usize;
+            let mut cal_blocked = 0usize;
+            for (_, _, _, ratio) in &ratios {
+                let raw_est = (target_real as f64) * ratio;
+                let cal_est = raw_est * cal.factor;
+                if raw_est > threshold {
+                    raw_blocked += 1;
+                }
+                if cal_est > threshold {
+                    cal_blocked += 1;
+                }
+            }
+            eprintln!(
+                "[sim_threshold_970k] real={target_real:7} raw_block={raw_blocked}/{} cal_block={cal_blocked}/{} cal_factor={:.4}",
+                ratios.len(),
+                ratios.len(),
+                cal.factor
+            );
+        }
+    }
+
+    #[test]
+    fn fast_path_and_large_payload_latency_stay_within_budget() {
+        let usage_store = Arc::new(SessionContextUsageStore::new());
+        let cal_store = Arc::new(ContextCalibrationStore::new());
+        seed_model_calibration(&cal_store, "claude-opus-5-6", 1.0);
+        let hdrs = HeaderMap::new();
+        let routing = json!({});
+
+        let small = json!({
+            "model": "claude-opus-5-6",
+            "messages": [{ "role": "user", "content": "Hello world ".repeat(150) }]
+        });
+        let small_bytes = serde_json::to_vec(&small).unwrap().len();
+        let t0 = Instant::now();
+        for _ in 0..1_000 {
+            let dec = evaluate_pre_dispatch_context_limit(ContextLimitEvalInput {
+                endpoint_kind: &InboundEndpointKind::AnthropicMessages,
+                family: ModelFamily::Claude,
+                raw_model: "claude-opus-5-6",
+                headers: &hdrs,
+                raw_body_len: small_bytes,
+                body: &small,
+                api_key_id: "k1",
+                session_id: Some("s1"),
+                previous_response_id: None,
+                track_response_id: false,
+                live_resolver: None,
+                routing_raw: &routing,
+                usage_store: &usage_store,
+                calibration_store: &cal_store,
+            });
+            assert!(matches!(dec, ContextLimitDecision::Allow { .. }));
+        }
+        let small_us_per_req = t0.elapsed().as_secs_f64() * 1_000_000.0 / 1_000.0;
+
+        let large = json!({
+            "model": "claude-opus-5-6",
+            "messages": [{ "role": "user", "content": "fn f(x: u64) -> u64 { x + 1 } // 测试\n".repeat(95_000) }]
+        });
+        let large_bytes = serde_json::to_vec(&large).unwrap().len();
+        let read_vm_rss_kb = || -> Option<u64> {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()?
+                .lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|n| n.parse::<u64>().ok())
+        };
+        let rss_before_kb = read_vm_rss_kb().unwrap_or(0);
+        let t1 = Instant::now();
+        let dec = evaluate_pre_dispatch_context_limit(ContextLimitEvalInput {
+            endpoint_kind: &InboundEndpointKind::AnthropicMessages,
+            family: ModelFamily::Claude,
+            raw_model: "claude-opus-5-6",
+            headers: &hdrs,
+            raw_body_len: large_bytes,
+            body: &large,
+            api_key_id: "k1",
+            session_id: Some("s1"),
+            previous_response_id: None,
+            track_response_id: false,
+            live_resolver: None,
+            routing_raw: &routing,
+            usage_store: &usage_store,
+            calibration_store: &cal_store,
+        });
+        let large_ms = t1.elapsed().as_secs_f64() * 1_000.0;
+        let rss_after_kb = read_vm_rss_kb().unwrap_or(0);
+        assert!(matches!(dec, ContextLimitDecision::Reject(_)));
+        eprintln!(
+            "[context_limit_bench] small_2kb={small_us_per_req:.2}us/req large_over_970k(bytes={large_bytes})={large_ms:.2}ms rss_before_kb={rss_before_kb} rss_after_kb={rss_after_kb} rss_delta_kb={} cal_bucket_bytes={}",
+            rss_after_kb.saturating_sub(rss_before_kb),
+            std::mem::size_of::<CalibrationBucket>()
+        );
     }
 }

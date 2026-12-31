@@ -414,9 +414,8 @@ pub(super) async fn wave3_sticky_beta_retry_prefix_cache_and_count_tokens_gates(
     };
     assert_eq!(ct_master_resp.status, StatusCode::OK);
     let ct_json: serde_json::Value = serde_json::from_slice(&ct_master_resp.body).unwrap();
-    // `"hello"`: 4 (msg) + ceil(5/3.5)=2 + 3 (reply) = 9
     assert_eq!(
-        ct_json["input_tokens"], 9,
+        ct_json["input_tokens"], 8,
         "count_tokens must use local estimator even under legacy passthrough mode"
     );
     let result = runner
@@ -428,7 +427,7 @@ pub(super) async fn wave3_sticky_beta_retry_prefix_cache_and_count_tokens_gates(
     };
     assert_eq!(ct_pass_resp.status, StatusCode::OK);
     let ct_pass_json: serde_json::Value = serde_json::from_slice(&ct_pass_resp.body).unwrap();
-    assert_eq!(ct_pass_json["input_tokens"], 9);
+    assert_eq!(ct_pass_json["input_tokens"], 8);
     assert!(runner.sticky_rejected_betas_for("acct-vm1").is_empty());
     assert!(
         count_headers.lock().unwrap().is_empty(),
@@ -674,7 +673,7 @@ pub(super) async fn count_tokens_modes_all_force_local_with_zero_upstream_hits()
         let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(
             body["input_tokens"].as_u64(),
-            Some(13),
+            Some(12),
             "mode={mode:?} must return local CJK estimate"
         );
         assert!(
@@ -750,7 +749,7 @@ pub(super) async fn count_tokens_local_burst_never_acquires_leases_or_hits_upstr
             };
             assert_eq!(response.status, StatusCode::OK);
             let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-            assert_eq!(body, serde_json::json!({"input_tokens": 13}));
+            assert_eq!(body, serde_json::json!({"input_tokens": 12}));
         }
     })
     .await
@@ -799,7 +798,7 @@ pub(super) async fn count_tokens_returns_200_locally_even_when_no_accounts_are_a
         };
         assert_eq!(resp.status, StatusCode::OK);
         let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-        assert_eq!(body, serde_json::json!({"input_tokens": 13}));
+        assert_eq!(body, serde_json::json!({"input_tokens": 12}));
         assert!(logs.usage.lock().unwrap().is_empty());
         assert_eq!(engine.health().active_leases, 0);
     }
@@ -884,12 +883,17 @@ pub(super) async fn anthropic_over_1m_context_rejected_locally_before_dispatch_w
         rate_multiplier: 1.0,
         ..ApiKeyAuthRecord::default()
     };
+    for _ in 0..crate::context_limit::MIN_MODEL_CALIBRATION_SAMPLES {
+        runner
+            .context_calibration()
+            .record("claude-sonnet-5-5", "seed", 10_000, 10_000);
+    }
 
     let huge_body = Bytes::from(
         serde_json::to_vec(&serde_json::json!({
             "model": "claude-sonnet-5-5",
             "max_tokens": 1024,
-            "messages": [{ "role": "user", "content": "alpha beta gamma delta 12345 ".repeat(360_000) }]
+            "messages": [{ "role": "user", "content": "alpha beta gamma delta 12345 ".repeat(200_000) }]
         }))
         .unwrap(),
     );
@@ -1035,14 +1039,24 @@ pub(super) async fn pre_dispatch_context_limit_uses_per_model_window_and_formats
         rate_multiplier: 1.0,
         ..ApiKeyAuthRecord::default()
     };
+    for model_id in [
+        "claude-haiku-4-5-20251001",
+        "claude-opus-5-6",
+        "claude-haiku-5-5",
+        "gpt-6.3-verified",
+    ] {
+        for _ in 0..crate::context_limit::MIN_MODEL_CALIBRATION_SAMPLES {
+            runner
+                .context_calibration()
+                .record(model_id, "seed", 10_000, 10_000);
+        }
+    }
 
-    // Mixed code/JSON text whose conservative lower bound exceeds 200k (Haiku 4.5)
-    // while remaining well below 1,000,000 (Opus 5.6).
     let medium_300k_text =
         "fn check_token_budget(idx: usize, val: u64) -> bool { val > 200_000 } // 检查\n"
-            .repeat(32_000);
+            .repeat(18_000);
 
-    // 1. Anthropic `claude-haiku-4-5-20251001` (200k window) AND alias `haiku` are rejected locally.
+    // 1. Anthropic `claude-haiku-4-5-20251001` (200k window -> 97% = 194k threshold) AND alias `haiku` are rejected locally.
     for model in ["claude-haiku-4-5-20251001", "haiku"] {
         let body = Bytes::from(
             serde_json::to_vec(&serde_json::json!({
@@ -1067,7 +1081,7 @@ pub(super) async fn pre_dispatch_context_limit_uses_per_model_window_and_formats
             .await
             .unwrap();
         let UnifiedExecutionOutcome::Immediate(resp) = out else {
-            panic!("expected immediate 400 for {model} >200k");
+            panic!("expected immediate 400 for {model} >194k");
         };
         assert_eq!(resp.status, StatusCode::BAD_REQUEST, "model={model}");
         assert_eq!(
@@ -1081,9 +1095,7 @@ pub(super) async fn pre_dispatch_context_limit_uses_per_model_window_and_formats
         assert_eq!(v["error"]["type"], "invalid_request_error");
         let msg = v["error"]["message"].as_str().unwrap_or("");
         assert!(
-            msg.starts_with("prompt is too long: ")
-                && msg.contains(" tokens > 200000 maximum")
-                && msg.contains("estimated"),
+            msg.starts_with("prompt is too long: ") && msg.contains(" tokens > 194000 maximum"),
             "unexpected Anthropic message for {model}: {msg}"
         );
     }
@@ -1103,7 +1115,8 @@ pub(super) async fn pre_dispatch_context_limit_uses_per_model_window_and_formats
         let details: serde_json::Value =
             serde_json::from_str(last.error_details.as_deref().unwrap_or("{}")).unwrap();
         assert_eq!(details["max_context_tokens"], 200_000);
-        assert!(details["estimated_tokens"].as_u64().unwrap_or(0) > 200_000);
+        assert_eq!(details["threshold_tokens"], 194_000);
+        assert!(details["estimated_tokens"].as_u64().unwrap_or(0) > 194_000);
     }
 
     // 2. Same ~300k prompt on `claude-opus-5-6` (1M window) MUST pass to upstream.
@@ -1493,7 +1506,7 @@ pub(super) async fn pre_dispatch_context_limit_middle_zone_prior_turn_delta_and_
     // Turn 1: ~860k calibrated / ~720k lower_bound (middle zone, below 1M lower bound) -> passes to upstream,
     // upstream reports real usage = 998,000 input tokens.
     let base_chunk =
-        "The quick brown fox jumps over the lazy dog in production logs. ".repeat(52_000);
+        "The quick brown fox jumps over the lazy dog in production logs. ".repeat(48_000);
     let turn1_body = Bytes::from(
         serde_json::to_vec(&serde_json::json!({
             "model": "claude-opus-5-6",
@@ -1566,7 +1579,7 @@ pub(super) async fn pre_dispatch_context_limit_middle_zone_prior_turn_delta_and_
     let r2_v: serde_json::Value = serde_json::from_slice(&r2.body).unwrap();
     let r2_msg = r2_v["error"]["message"].as_str().unwrap_or("");
     assert!(
-        r2_msg.starts_with("prompt is too long: ") && r2_msg.contains(" > 1000000 maximum"),
+        r2_msg.starts_with("prompt is too long: ") && r2_msg.contains(" > 970000 maximum"),
         "unexpected turn 2 message: {r2_msg}"
     );
     assert_eq!(
@@ -1722,9 +1735,13 @@ pub(super) async fn pre_dispatch_context_limit_bypasses_shrinking_context_manage
     };
     let mut headers = HeaderMap::new();
     headers.insert("x-session-id", HeaderValue::from_static("sess-ctx-mgmt"));
+    for _ in 0..crate::context_limit::MIN_MODEL_CALIBRATION_SAMPLES {
+        runner
+            .context_calibration()
+            .record("claude-haiku-4-5-20251001", "seed", 10_000, 10_000);
+    }
 
-    // Huge payload whose raw text easily exceeds 200k lower bound on `claude-haiku-4-5-20251001`.
-    let huge_over_200k = "alpha beta gamma delta 1234567890 中文测试 ".repeat(50_000);
+    let huge_over_200k = "alpha beta gamma delta 1234567890 中文测试 ".repeat(28_000);
 
     // 1. With `clear_tool_uses_20250919`, upstream trims tool uses before counting -> MUST NOT reject locally!
     let clear_tools_body = Bytes::from(
@@ -2004,13 +2021,12 @@ pub(super) async fn pre_dispatch_context_limit_prior_response_delta_no_double_co
         ..ApiKeyAuthRecord::default()
     };
 
-    // Large instructions + tools (~80k lower-bound tokens on a 200k model).
-    let big_instructions = "alpha beta gamma delta 1234567890 ".repeat(12_000);
+    let big_instructions = "alpha beta gamma delta 1234567890 ".repeat(8_000);
     let big_tools = serde_json::json!([
         {
             "type": "function",
             "name": "workspace_tool",
-            "description": "alpha beta gamma delta 1234567890 ".repeat(10_000),
+            "description": "alpha beta gamma delta 1234567890 ".repeat(6_000),
             "parameters": { "type": "object", "properties": { "q": { "type": "string" } } }
         }
     ]);
@@ -2158,6 +2174,307 @@ pub(super) async fn pre_dispatch_context_limit_prior_response_delta_no_double_co
     };
     assert_eq!(r4.status, StatusCode::OK);
     assert_eq!(hits.load(Ordering::SeqCst), 3);
+    srv.abort();
+}
+
+pub(super) async fn pre_dispatch_context_limit_runtime_calibration_observe_mode_and_compaction_bypass()
+ {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let hits = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let _ = hyper_http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |req: Request<Incoming>| {
+                            let hits = Arc::clone(&hits);
+                            async move {
+                                let body_bytes =
+                                    req.into_body().collect().await.unwrap().to_bytes();
+                                let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                                let body_str = String::from_utf8_lossy(&body_bytes);
+                                // Simulate an upstream 400 overflow on request #8 to verify 400-based calibration.
+                                let (status, resp_bytes) = if n == 8 {
+                                    (
+                                        StatusCode::BAD_REQUEST,
+                                        Bytes::from_static(
+                                            br#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 215000 tokens > 200000 maximum"}}"#,
+                                        ),
+                                    )
+                                } else {
+                                    // Real token count is ~1.2x the raw estimate (~12,000 for our 10k calibration prompt,
+                                    // or 196,000 for our large prompt).
+                                    let real_in = if body_str.len() > 200_000 {
+                                        196_000u64
+                                    } else {
+                                        12_000u64
+                                    };
+                                    let json_body = format!(
+                                        r#"{{"id":"msg_cal_{n}","type":"message","role":"assistant","model":"claude-haiku-4-5-20251001","content":[{{"type":"text","text":"ok"}}],"stop_reason":"end_turn","usage":{{"input_tokens":{real_in},"output_tokens":16}}}}"#
+                                    );
+                                    (StatusCode::OK, Bytes::from(json_body))
+                                };
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(status)
+                                        .header("content-type", "application/json")
+                                        .body(StreamBody::new(futures_util::stream::once(
+                                            async move {
+                                                Ok::<_, Infallible>(Frame::data(resp_bytes))
+                                            },
+                                        )))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let engine = sample_engine_with_claude_vm();
+    let mut fleet = MockFleetStore {
+        routing_raw: serde_json::json!({
+            "compatibility": { "count_tokens": true },
+            "context_limit": { "action": "block", "threshold_tokens": 970_000 }
+        }),
+        ..MockFleetStore::default()
+    };
+    fleet.vms.insert(
+        "vm1".to_owned(),
+        Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm1"),
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            dataplane: CompactString::const_new("http_mock"),
+            account_id: Some(CompactString::const_new("acct-vm1")),
+            proxy_url: Some(format!("http://{addr}")),
+            schedulable: true,
+            ..VmRuntimeRecord::default()
+        }),
+    );
+    let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+    let logs = Arc::new(MockLogSink::default());
+    let runner = FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::new(MockAuthStore::default()),
+        Arc::clone(&fleet_arc),
+        logs.clone(),
+        Arc::new(NoopPreDispatchGate),
+        Arc::new(CragUdsClient::new(
+            PathBuf::from("/virtual"),
+            Arc::clone(&fleet_arc),
+            Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+        )),
+        Arc::new(ApiDirectClient::default()),
+    );
+    let key = ApiKeyAuthRecord {
+        id: CompactString::const_new("k_cal_live"),
+        role: CompactString::const_new("user"),
+        rate_multiplier: 1.0,
+        ..ApiKeyAuthRecord::default()
+    };
+
+    // ~170k raw tokens: under 194k raw, but after 1.2x calibration -> ~204k > 194k!
+    let borderline_text = "alpha beta gamma delta 12345 ".repeat(28_000);
+    let large_over_raw = "alpha beta gamma delta 12345 ".repeat(34_000); // ~205k raw
+
+    // 1. Before calibration reaches 8 samples, even a ~205k request on 200k model MUST NOT block
+    //    (auto-downgrades to observe-only and logs reconciliation details!).
+    let uncal_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-haiku-4-5-20251001",
+            "max_tokens": 1024,
+            "messages": [{ "role": "user", "content": &large_over_raw }]
+        }))
+        .unwrap(),
+    );
+    let out_uncal = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_uncal_1"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: uncal_body.clone(),
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(r_uncal) = out_uncal else {
+        panic!("expected uncalibrated request to pass through");
+    };
+    assert_eq!(r_uncal.status, StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    {
+        let u = logs.usage.lock().unwrap();
+        let last = u.last().unwrap();
+        let ed: serde_json::Value =
+            serde_json::from_str(last.error_details.as_deref().unwrap_or("{}")).unwrap();
+        assert_eq!(
+            ed["context_limit_observe"]["effective_action"],
+            "observe_uncalibrated"
+        );
+        assert_eq!(ed["context_limit_observe"]["would_block"], true);
+        assert_eq!(ed["context_limit_observe"]["upstream_real_tokens"], 196_000);
+    }
+
+    // 2. Feed 6 more 200s (~10k raw -> 12k real = 1.2x) + 1 upstream 400 (#8, ~170k raw -> 215k real = ~1.26x).
+    let cal_text = "alpha beta gamma delta 12345 ".repeat(1_650); // ~10k raw tokens
+    let cal_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-haiku-4-5-20251001",
+            "max_tokens": 1024,
+            "messages": [{ "role": "user", "content": &cal_text }]
+        }))
+        .unwrap(),
+    );
+    for idx in 2..=7 {
+        let out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::from(format!("req_cal_{idx}")),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: cal_body.clone(),
+                api_key: ApiKeyAuthRecord {
+                    id: CompactString::from(format!("k_other_{idx}")),
+                    ..key.clone()
+                },
+                client_ip: None,
+                device_id: None,
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(r) = out else {
+            panic!("expected 200 on calibration turn {idx}");
+        };
+        assert_eq!(r.status, StatusCode::OK);
+    }
+    let overflow_400_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-haiku-4-5-20251001",
+            "max_tokens": 1024,
+            "messages": [{ "role": "user", "content": &borderline_text }]
+        }))
+        .unwrap(),
+    );
+    let out8 = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_cal_400_8"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: overflow_400_body.clone(),
+            api_key: ApiKeyAuthRecord {
+                id: CompactString::const_new("k_other_8"),
+                ..key.clone()
+            },
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(r8) = out8 else {
+        panic!("expected upstream 400 on turn 8");
+    };
+    assert_eq!(r8.status, StatusCode::BAD_REQUEST);
+    assert_eq!(hits.load(Ordering::SeqCst), 8);
+
+    // 3. Calibration is now READY (~1.2x factor)! The same ~170k raw prompt now calibrates to ~204k > 194k
+    //    and is blocked locally BEFORE slot acquisition!
+    let out_blocked = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_cal_blocked"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: overflow_400_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(r_blk) = out_blocked else {
+        panic!("expected local 400 after calibration reached 8 samples");
+    };
+    assert_eq!(r_blk.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        8,
+        "calibrated local block must NOT hit upstream"
+    );
+
+    // 4. Compaction request carrying the exact same oversized history MUST pass through (200 OK)!
+    let compact_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-haiku-4-5-20251001",
+            "max_tokens": 1024,
+            "messages": [
+                { "role": "user", "content": &borderline_text },
+                { "role": "assistant", "content": "Ack" },
+                { "role": "user", "content": "Your task is to create a detailed summary of the conversation so far, keeping file paths and decisions." }
+            ]
+        }))
+        .unwrap(),
+    );
+    let out_cmp = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_cal_compact_pass"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: compact_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(r_cmp) = out_cmp else {
+        panic!("expected compaction request to bypass local block");
+    };
+    assert_eq!(r_cmp.status, StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 9);
+
+    // 5. `/v1/messages/count_tokens` shares the live calibrated estimator (~1.2x scaling).
+    let ct_out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_ct_calibrated"),
+            endpoint_kind: InboundEndpointKind::AnthropicCountTokens,
+            method: "POST".to_owned(),
+            path: "/v1/messages/count_tokens".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: cal_body,
+            api_key: key,
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(ct_resp) = ct_out else {
+        panic!("expected local count_tokens 200");
+    };
+    assert_eq!(ct_resp.status, StatusCode::OK);
+    let ct_v: serde_json::Value = serde_json::from_slice(&ct_resp.body).unwrap();
+    let ct_tok = ct_v["input_tokens"].as_u64().unwrap_or(0);
+    assert!(
+        (11_000..=13_500).contains(&ct_tok),
+        "count_tokens must apply ~1.2x calibration factor on ~10k raw prompt, got {ct_tok}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 9);
+
     srv.abort();
 }
 

@@ -911,6 +911,11 @@ async fn pre_dispatch_context_limit_prior_response_delta_no_double_count_and_ign
 }
 
 #[tokio::test]
+async fn pre_dispatch_context_limit_runtime_calibration_observe_mode_and_compaction_bypass() {
+    inbound_gates_and_count_tokens::pre_dispatch_context_limit_runtime_calibration_observe_mode_and_compaction_bypass().await;
+}
+
+#[tokio::test]
 async fn claude_tool_continuation_breaker_stops_retry_storm_after_unauthorized_400_and_allows_fresh_turn()
  {
     inbound_gates_and_count_tokens::claude_tool_continuation_breaker_stops_retry_storm_after_unauthorized_400_and_allows_fresh_turn().await;
