@@ -1,7 +1,3 @@
-//! JavaScript-compatible helpers mirrored from Node's persistence layer:
-//! `Number(x)`, `String(x)`, truthiness, UTF-16 slicing, `trim`, `JSON.stringify` number
-//! formatting, and `Date.prototype.toISOString()` / `Date.parse`.
-
 use serde_json::Value;
 use std::borrow::Cow;
 

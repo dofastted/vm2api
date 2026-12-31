@@ -64,7 +64,6 @@ fn values_that_mean_the_rust_default_pass() {
             "{key}={value}"
         );
     }
-    // An explicit platform list wins over the mode.
     assert!(
         node_settings(vars(&[
             ("KIN_RUST_DATAPLANE_MODE", "off"),
@@ -90,7 +89,6 @@ fn every_environment_that_hosts_node_today_is_listed() {
     }
 }
 
-/// The other direction: what passes the preflight is accepted by the ownership settings check.
 #[test]
 fn what_passes_is_accepted_by_the_ownership_check() {
     for (key, value) in RUST_DEFAULTS {

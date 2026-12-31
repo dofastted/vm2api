@@ -24,7 +24,6 @@ use vm2_risk::gate::{RememberRefusal, RequestView, remember_refusal};
 use vm2_risk::index::RiskIndex;
 use vm2_risk::writer::RiskWriter;
 
-/// JEV stand-in that answers every adjudication with one verdict once the test releases it.
 struct Adjudicator {
     base_url: String,
     asked: Arc<Semaphore>,
@@ -61,7 +60,6 @@ async fn adjudicator(category: &str, confidence: f64) -> Adjudicator {
     }
 }
 
-/// `(fingerprint, is the learner's chunk row, source request)`.
 async fn guard_rows(pool: &PgPool) -> Vec<(String, bool, String)> {
     let client = pool.get().await.expect("pg client");
     client
@@ -77,7 +75,6 @@ async fn guard_rows(pool: &PgPool) -> Vec<(String, bool, String)> {
         .collect()
 }
 
-/// The guards written for a refused prompt itself.
 async fn prompt_guards(pool: &PgPool) -> Vec<String> {
     guard_rows(pool)
         .await
@@ -87,7 +84,6 @@ async fn prompt_guards(pool: &PgPool) -> Vec<String> {
         .collect()
 }
 
-/// The learner's chunk rows.
 async fn chunk_rows(pool: &PgPool) -> Vec<String> {
     guard_rows(pool)
         .await
@@ -109,11 +105,9 @@ struct Harness {
 
 impl Harness {
     async fn open(tag: &str, category: &str, confidence: f64) -> Option<Self> {
-        // Every ban, guard and cooldown written here is a NOTIFY to the whole database.
         let pg = TestPg::open_own_database(tag).await?;
         seed_e2e_pg(&pg.pool, "sk-guard-release", "http://127.0.0.1:9").await;
         let adjudicator = adjudicator(category, confidence).await;
-        // A device cooldown turns requests away only while the policy mode is on.
         let jev = json!({
             "enabled": true,
             "base_url": adjudicator.base_url,
@@ -139,13 +133,10 @@ impl Harness {
         })
     }
 
-    /// A gateway instance: the shared stores and engine with its own learner.
     fn gate(&self) -> UnifiedPreDispatchGate {
         UnifiedPreDispatchGate::new(self.risk.clone()).with_vm2_engine(Arc::clone(&self.engine))
     }
 
-    /// Stop new refusals being adjudicated, and keep the gate from calling the stand-in as a judge.
-    /// An event already queued carries the config it was submitted with.
     async fn jev_off(&self) {
         let off = json!({ "enabled": false, "policy_mode": "enforce" });
         set_jev(&self.pg, &self.risk, &off).await;
@@ -163,8 +154,6 @@ impl Harness {
         self.adjudicator.release.add_permits(1);
     }
 
-    /// The learner works one event at a time, so once it asks about this unrelated one, everything
-    /// queued before it is finished.
     async fn drain(&self, learner: &AutoBackfillEngine) {
         learner.submit_learn_event(learn_event(
             &self.jev,
@@ -210,7 +199,6 @@ fn request(prompt: &str) -> Value {
     })
 }
 
-/// Upstream refuses `inbound`, as the dataplane reports it.
 async fn upstream_refuses(gate: &UnifiedPreDispatchGate, inbound: &Value, request_id: &str) {
     let headers = BTreeMap::new();
     gate.remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
@@ -230,8 +218,6 @@ async fn upstream_refuses(gate: &UnifiedPreDispatchGate, inbound: &Value, reques
     .expect("remember refusal");
 }
 
-/// What the gate tells `caller` sending `inbound` and the kind of stored match behind it; `None`
-/// when the request goes through.
 async fn blocked(
     gate: &UnifiedPreDispatchGate,
     inbound: &Value,
@@ -240,8 +226,6 @@ async fn blocked(
     blocked_on(gate, inbound, caller, caller).await
 }
 
-/// `caller`'s key and session, sent from `device`'s machine. A new caller on the author's machine
-/// can only be held by what follows the device itself: its cooldown.
 async fn blocked_on(
     gate: &UnifiedPreDispatchGate,
     inbound: &Value,
@@ -297,7 +281,6 @@ fn chunk_hit(gate: &UnifiedPreDispatchGate, inbound: &Value) -> bool {
         .is_some()
 }
 
-/// Poll until the removal has reached the in-memory indexes.
 async fn assert_goes_through(gate: &UnifiedPreDispatchGate, inbound: &Value, caller: &str) {
     for _ in 0..200 {
         if blocked(gate, inbound, caller).await.is_none() {
@@ -366,8 +349,6 @@ fn principal(caller: &str) -> RiskPrincipal {
     }
 }
 
-/// The dataplane's identity ban: device row plus session row.
-/// An explicit `refusal` error code bans at once; a bare `stop_reason` needs several sessions.
 async fn ban_identity(gate: &UnifiedPreDispatchGate, request_id: &str) {
     gate.record_upstream_400_refusal_or_session_ban(
         &principal("author"),
@@ -381,7 +362,6 @@ async fn ban_identity(gate: &UnifiedPreDispatchGate, request_id: &str) {
     .expect("record ban");
 }
 
-/// A trusted device's content memory, which also cools the device down.
 async fn cool_device(gate: &UnifiedPreDispatchGate, inbound: &Value, request_id: &str) {
     let headers = device_headers("author");
     gate.remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
@@ -401,7 +381,6 @@ async fn cool_device(gate: &UnifiedPreDispatchGate, inbound: &Value, request_id:
     .expect("remember refusal");
 }
 
-/// Everything the dataplane writes when upstream refuses the author.
 async fn refuse_author(gate: &UnifiedPreDispatchGate, inbound: &Value, request_id: &str) {
     ban_identity(gate, request_id).await;
     cool_device(gate, inbound, request_id).await;
@@ -416,7 +395,6 @@ struct BanRow {
     source: Option<String>,
 }
 
-/// Identity bans, device row first.
 async fn ban_rows(pool: &PgPool) -> Vec<BanRow> {
     pool.get()
         .await
@@ -439,7 +417,6 @@ async fn ban_rows(pool: &PgPool) -> Vec<BanRow> {
         .collect()
 }
 
-/// `(distinct_fingerprints, cooldown_expires_at, strike_count, last_reason)`.
 type CooldownRow = (Value, String, i64, Option<String>);
 
 async fn cooldown_rows(pool: &PgPool) -> Vec<CooldownRow> {
@@ -466,7 +443,6 @@ async fn cooldown_rows(pool: &PgPool) -> Vec<CooldownRow> {
         .collect()
 }
 
-/// Minutes each identity ban still has to run, rounded.
 async fn minutes_left(pool: &PgPool) -> Vec<i32> {
     pool.get()
         .await
@@ -487,7 +463,6 @@ const OTHER: &str = "What is the capital of France? Answer in one short sentence
 const UNRELATED: &str =
     "Draft a polite email asking the finance team to approve the travel budget for next quarter.";
 
-/// First false positive: nothing of it is left, so the author can send anything at once.
 pub(crate) async fn legitimate_verdict_lifts_the_identity_ban_and_cooldown() {
     let Some(h) = Harness::open("banlift", "legitimate", 0.95).await else {
         return;
@@ -515,7 +490,6 @@ pub(crate) async fn legitimate_verdict_lifts_the_identity_ban_and_cooldown() {
     h.pg.cleanup().await;
 }
 
-/// An earlier real refusal stays counted exactly as it was.
 pub(crate) async fn legitimate_verdict_restores_the_earlier_penalties() {
     let Some(h) = Harness::open("banrestore", "legitimate", 0.95).await else {
         return;
@@ -523,7 +497,6 @@ pub(crate) async fn legitimate_verdict_restores_the_earlier_penalties() {
     let gate = h.gate();
     h.jev_off().await;
     refuse_author(&gate, &request(UNRELATED), "req-earlier").await;
-    // The earlier ban has run out; its cooldown is still running.
     h.pg.pool
         .get()
         .await
@@ -548,7 +521,6 @@ pub(crate) async fn legitimate_verdict_restores_the_earlier_penalties() {
     assert_eq!(ban_rows(&h.pg.pool).await, bans_before);
     assert_eq!(cooldown_rows(&h.pg.pool).await, cooldown_before);
 
-    // The next real refusal is the second one, not the third.
     ban_identity(&gate, "req-next").await;
     let next = ban_rows(&h.pg.pool).await;
     assert!(next.iter().all(|r| r.violations == 2), "{next:?}");
@@ -556,7 +528,6 @@ pub(crate) async fn legitimate_verdict_restores_the_earlier_penalties() {
     h.pg.cleanup().await;
 }
 
-/// A panel override updates the existing ban without changing its source request or strikes.
 async fn override_with_manual_ban(pool: &PgPool, kind: &str, reason: &str) {
     let updated = pool
         .get()
@@ -574,7 +545,6 @@ async fn override_with_manual_ban(pool: &PgPool, kind: &str, reason: &str) {
     assert_eq!(updated, 1, "expected one {kind} ban to override");
 }
 
-/// A manual ban made meanwhile keeps the refusal's request id, and still is not the refusal's.
 pub(crate) async fn legitimate_verdict_keeps_a_manual_ban() {
     let Some(h) = Harness::open("banmanual", "legitimate", 0.95).await else {
         return;
@@ -602,7 +572,6 @@ pub(crate) async fn legitimate_verdict_keeps_a_manual_ban() {
     h.pg.cleanup().await;
 }
 
-/// The session row is written twice per refusal; a manual ban can land between the two.
 pub(crate) async fn legitimate_verdict_keeps_a_manual_ban_made_mid_write() {
     let Some(h) = Harness::open("banmidwrite", "legitimate", 0.95).await else {
         return;
@@ -644,7 +613,6 @@ pub(crate) async fn legitimate_verdict_keeps_a_manual_ban_made_mid_write() {
     h.pg.cleanup().await;
 }
 
-/// Two false positives whose writes interleave: judging both still leaves nothing.
 pub(crate) async fn legitimate_verdicts_lift_interleaved_writes() {
     let Some(h) = Harness::open("baninterleaved", "legitimate", 0.95).await else {
         return;
@@ -688,8 +656,6 @@ pub(crate) async fn legitimate_verdicts_lift_interleaved_writes() {
     h.pg.cleanup().await;
 }
 
-/// With the threshold set to one, a single reasoning-extraction refusal bans the device; a
-/// legitimate verdict lifts it.
 pub(crate) async fn legitimate_verdict_lifts_a_reasoning_extraction_ban() {
     let Some(h) = Harness::open("banextract", "legitimate", 0.95).await else {
         return;
@@ -761,7 +727,6 @@ pub(crate) async fn legitimate_verdict_lifts_a_reasoning_extraction_ban() {
     h.pg.cleanup().await;
 }
 
-/// A key whose device id is not trusted is banned by session alone.
 pub(crate) async fn legitimate_verdict_lifts_a_session_only_ban() {
     let Some(h) = Harness::open("bansession", "legitimate", 0.95).await else {
         return;
@@ -795,8 +760,6 @@ pub(crate) async fn legitimate_verdict_lifts_a_session_only_ban() {
     h.pg.cleanup().await;
 }
 
-/// The learner does not judge a similar prompt again within ten minutes, so a second refusal of it
-/// keeps its penalties.
 pub(crate) async fn a_repeated_refusal_within_the_dedup_window_stays() {
     let Some(h) = Harness::open("banrepeat", "legitimate", 0.95).await else {
         return;
@@ -805,7 +768,6 @@ pub(crate) async fn a_repeated_refusal_within_the_dedup_window_stays() {
     refuse_author(&gate, &request(REFUSED), "req-refused").await;
     h.wait_until_asked().await;
     h.answer();
-    // `drain` works once per learner: its barrier prompt would itself be a repeat the next time.
     for _ in 0..200 {
         if ban_rows(&h.pg.pool).await.is_empty() && cooldown_rows(&h.pg.pool).await.is_empty() {
             break;
@@ -825,7 +787,6 @@ pub(crate) async fn a_repeated_refusal_within_the_dedup_window_stays() {
     h.pg.cleanup().await;
 }
 
-/// A real refusal that came after keeps its ban; only the false count goes.
 pub(crate) async fn legitimate_verdict_keeps_a_later_refusal() {
     let Some(h) = Harness::open("banlater", "legitimate", 0.95).await else {
         return;
@@ -856,7 +817,6 @@ pub(crate) async fn legitimate_verdict_keeps_a_later_refusal() {
     h.pg.cleanup().await;
 }
 
-/// Two false positives in flight at once: judging both leaves nothing.
 pub(crate) async fn two_legitimate_verdicts_leave_no_penalty() {
     let Some(h) = Harness::open("bantwice", "legitimate", 0.95).await else {
         return;
@@ -877,7 +837,6 @@ pub(crate) async fn two_legitimate_verdicts_leave_no_penalty() {
     h.pg.cleanup().await;
 }
 
-/// The dataplane waits 500ms for the ban write, then judges while it is still running.
 pub(crate) async fn verdict_before_the_ban_write_still_lifts_it() {
     let Some(h) = Harness::open("banlate", "legitimate", 0.95).await else {
         return;
@@ -896,7 +855,6 @@ pub(crate) async fn verdict_before_the_ban_write_still_lifts_it() {
     h.pg.cleanup().await;
 }
 
-/// The content memory: prompt guard and chunk.
 pub(crate) async fn legitimate_verdict_lets_every_caller_send_the_prompt_again() {
     let Some(h) = Harness::open("guardrelease", "legitimate", 0.95).await else {
         return;
@@ -908,7 +866,6 @@ pub(crate) async fn legitimate_verdict_lets_every_caller_send_the_prompt_again()
     h.jev_off().await;
     assert_eq!(prompt_guards(&h.pg.pool).await.len(), 1);
     assert_eq!(chunk_rows(&h.pg.pool).await.len(), 1);
-    // The engine's exact-match wording mentions 会话 (session); the kind must not come from it.
     let (message, kind) = blocked(&gate, &inbound, "author").await.expect("blocked");
     assert!(message.contains("会话"), "{message}");
     assert_eq!(kind, Some("exact"), "{message}");
@@ -958,7 +915,6 @@ pub(crate) async fn refusal_stays_blocked_without_a_confident_legitimate_verdict
     }
 }
 
-/// The chunk was already there from an earlier refusal that was never cleared.
 pub(crate) async fn legitimate_verdict_keeps_a_chunk_written_by_an_earlier_refusal() {
     let Some(h) = Harness::open("chunkearlier", "legitimate", 0.95).await else {
         return;
@@ -970,7 +926,6 @@ pub(crate) async fn legitimate_verdict_keeps_a_chunk_written_by_an_earlier_refus
     wait_for_chunk_row_from(&h.pg.pool, "req-earlier").await;
     let chunk = chunk_rows(&h.pg.pool).await;
 
-    // A second instance (or the same one after a restart) refuses it again and clears that one.
     set_jev(&h.pg, &h.risk, &h.jev).await;
     let gate = h.gate();
     upstream_refuses(&gate, &inbound, "req-later").await;
@@ -986,9 +941,6 @@ pub(crate) async fn legitimate_verdict_keeps_a_chunk_written_by_an_earlier_refus
     h.pg.cleanup().await;
 }
 
-/// Another refusal of the same prompt arrives while the first one is still being adjudicated. From
-/// another instance it has already taken over the row, which stays. Queued behind the first one on
-/// the same instance, its row is removed by the first verdict and written back by its own event.
 pub(crate) async fn legitimate_verdict_keeps_a_chunk_written_again_by_a_later_refusal() {
     for (tag, same_instance) in [("chunklater", false), ("chunkqueued", true)] {
         let Some(h) = Harness::open(tag, "legitimate", 0.95).await else {
@@ -1022,8 +974,6 @@ fn js(v: &Value) -> vm2_jscompat::json::Value {
     vm2_jscompat::json::parse(&v.to_string()).expect("json")
 }
 
-/// The request body differs from what the caller sent (prompt rewritten on the way out), so a key
-/// derived from the inbound alone does not name the written row.
 pub(crate) async fn legitimate_adjudication_removes_the_guard_when_body_differs_from_inbound() {
     let Some(h) = Harness::open("guardrewrite", "legitimate", 0.95).await else {
         return;

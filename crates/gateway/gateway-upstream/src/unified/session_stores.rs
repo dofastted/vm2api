@@ -1598,6 +1598,74 @@ pub(super) fn extract_trailing_tool_result_call_ids(
     (out, trailing_result_count)
 }
 
+const CC_USER_INTERJECTION_MARKER: &str = "The user sent a new message while you were working";
+
+// Clients re-attach their own wrapper blocks to every retry; counting them would disable the breaker.
+fn is_new_user_text(text: &str) -> bool {
+    text.contains(CC_USER_INTERJECTION_MARKER)
+        || !gateway_risk::strip_sdk_wrapper_boilerplate(text).is_empty()
+}
+
+fn is_new_user_content(content: Option<&Value>) -> bool {
+    match content {
+        Some(Value::String(text)) => is_new_user_text(text),
+        Some(Value::Array(blocks)) => blocks.iter().any(is_new_user_block),
+        _ => false,
+    }
+}
+
+fn is_new_user_block(block: &Value) -> bool {
+    match block.get("type").and_then(Value::as_str).unwrap_or("") {
+        "text" | "input_text" => block
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(is_new_user_text),
+        "image" | "document" | "search_result" | "container_upload" | "image_url"
+        | "input_audio" | "file" | "input_image" | "input_file" => true,
+        _ => false,
+    }
+}
+
+pub(super) fn trailing_turn_has_new_user_content(proto: WireProtocol, body: &Value) -> bool {
+    let is_user = |v: &Value| v.get("role").and_then(Value::as_str) == Some("user");
+    let entries = |key: &str| {
+        body.get(key)
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .rev()
+    };
+    match proto {
+        WireProtocol::Anthropic | WireProtocol::OpenAiChat => entries("messages")
+            .take_while(|m| m.get("role").and_then(Value::as_str) != Some("assistant"))
+            .any(|m| is_user(m) && is_new_user_content(m.get("content"))),
+        WireProtocol::OpenAiResponses => entries("input")
+            .take_while(|item| {
+                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                item.get("role").and_then(Value::as_str) != Some("assistant")
+                    && !item_type.ends_with("_call")
+                    && item_type != "reasoning"
+            })
+            .any(|item| {
+                (is_user(item) && is_new_user_content(item.get("content")))
+                    || is_new_user_block(item)
+            }),
+        WireProtocol::Gemini => entries("contents")
+            .take_while(|turn| turn.get("role").and_then(Value::as_str) != Some("model"))
+            .filter_map(|turn| turn.get("parts").and_then(Value::as_array))
+            .flatten()
+            .any(|part| {
+                ["inlineData", "inline_data", "fileData", "file_data"]
+                    .iter()
+                    .any(|key| part.get(key).is_some())
+                    || part
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_new_user_text)
+            }),
+    }
+}
+
 pub(super) fn is_idless_or_synthetic_gemini_call_id(call_id: &str) -> bool {
     let trimmed = call_id.trim();
     trimmed.is_empty() || gateway_proto::wire::gemini::is_synthetic_auto_call_id(trimmed)
@@ -4002,9 +4070,15 @@ struct SessionContinuationStrike {
     blocked_until: Option<Instant>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BlockedToolId {
+    stored_at: Instant,
+    remaining_grace: u8,
+}
+
 #[derive(Debug)]
 struct NonResumableToolContinuationState {
-    blocked_tool_ids: HashMap<String, Instant>,
+    blocked_tool_ids: HashMap<String, BlockedToolId>,
     tool_id_order: VecDeque<String>,
     session_strikes: HashMap<String, SessionContinuationStrike>,
     session_order: VecDeque<String>,
@@ -4082,7 +4156,7 @@ impl NonResumableToolContinuationState {
                 None => {
                     self.tool_id_order.pop_front();
                 }
-                Some(&stored_at) if now.duration_since(stored_at) > self.tool_id_ttl => {
+                Some(entry) if now.duration_since(entry.stored_at) > self.tool_id_ttl => {
                     if let Some(oldest) = self.tool_id_order.pop_front() {
                         self.blocked_tool_ids.remove(&oldest);
                     }
@@ -4116,13 +4190,18 @@ impl NonResumableToolContinuationState {
         api_key_id: &str,
         session_scope: Option<&str>,
         raw_id: &str,
+        remaining_grace: u8,
         now: Instant,
     ) {
+        let entry = BlockedToolId {
+            stored_at: now,
+            remaining_grace,
+        };
         let Some(scoped_key) = scoped_tool_id_key(api_key_id, session_scope, raw_id) else {
             return;
         };
-        if let Some(ts) = self.blocked_tool_ids.get_mut(&scoped_key) {
-            *ts = now;
+        if let Some(existing) = self.blocked_tool_ids.get_mut(&scoped_key) {
+            *existing = entry;
             return;
         }
         while self.blocked_tool_ids.len() >= self.max_tool_ids {
@@ -4132,12 +4211,12 @@ impl NonResumableToolContinuationState {
             self.blocked_tool_ids.remove(&oldest);
         }
         self.tool_id_order.push_back(scoped_key.clone());
-        self.blocked_tool_ids.insert(scoped_key, now);
+        self.blocked_tool_ids.insert(scoped_key, entry);
     }
 }
 
 /// Bounded in-memory circuit-breaker stopping client tool-continuation retry loops after an
-/// upstream Claude refusal / non-tool stop or a `"provider stop did not authorize tool continuation"`
+/// upstream Claude refusal or a `"provider stop did not authorize tool continuation"`
 /// HTTP 400 (Cloudify audit: 16/16 occurrences hit confirmed banned accounts).
 #[derive(Debug, Default)]
 pub struct NonResumableToolContinuationStore {
@@ -4167,8 +4246,7 @@ impl NonResumableToolContinuationStore {
         }
     }
 
-    /// Proactively records `tool_use` IDs emitted by a Claude turn whose terminal `stop_reason`
-    /// did not authorize tool continuation (e.g. `refusal`, `max_tokens`, `end_turn`).
+    /// Proactively records `tool_use` IDs emitted by a refused Claude turn.
     /// High-entropy IDs are scoped to `api_key_id`; short/deterministic IDs (`call_1`, `toolu_1`)
     /// are scoped to `(api_key_id, session_scope)` so shared multi-user relay API keys never
     /// collide across users.
@@ -4176,6 +4254,7 @@ impl NonResumableToolContinuationStore {
         &self,
         api_key_id: &str,
         session_scope: Option<&str>,
+        remaining_grace: u8,
         tool_ids: I,
     ) where
         I: IntoIterator<Item = S>,
@@ -4192,7 +4271,7 @@ impl NonResumableToolContinuationStore {
         let mut state = self.inner.lock();
         state.prune_expired(now);
         for id in iter {
-            state.insert_tool_id(api_key_id, session_scope, id.as_ref(), now);
+            state.insert_tool_id(api_key_id, session_scope, id.as_ref(), remaining_grace, now);
         }
     }
 
@@ -4214,7 +4293,7 @@ impl NonResumableToolContinuationStore {
             .iter()
             .take(MAX_NON_RESUMABLE_TOOL_IDS_PER_TURN)
         {
-            state.insert_tool_id(api_key_id, session_scope, id, now);
+            state.insert_tool_id(api_key_id, session_scope, id, 0, now);
         }
         let Some(scope) = session_scope.map(str::trim).filter(|s| !s.is_empty()) else {
             return false;
@@ -4252,7 +4331,8 @@ impl NonResumableToolContinuationStore {
     }
 
     /// Checks whether an inbound Claude tool-continuation request (`has_trailing_tool_results`)
-    /// must be rejected locally before reaching CRAG / Anthropic.
+    /// must be rejected locally before reaching CRAG / Anthropic. Letting a request through uses
+    /// up one grace of every recorded ID it carries, under the same lock.
     pub fn check_blocked(
         &self,
         api_key_id: &str,
@@ -4262,15 +4342,19 @@ impl NonResumableToolContinuationStore {
         let now = Instant::now();
         let mut state = self.inner.lock();
         state.prune_expired(now);
+        let mut recoverable_keys = Vec::new();
         for id in trailing_tool_ids {
             let trimmed = id.trim();
             if let Some(scoped_key) = scoped_tool_id_key(api_key_id, session_scope, trimmed)
-                && let Some(&stored_at) = state.blocked_tool_ids.get(&scoped_key)
-                && now.duration_since(stored_at) <= state.tool_id_ttl
+                && let Some(entry) = state.blocked_tool_ids.get(&scoped_key)
+                && now.duration_since(entry.stored_at) <= state.tool_id_ttl
             {
-                return Some(ToolContinuationBlockReason::NonResumableToolId {
-                    tool_use_id: trimmed.to_owned(),
-                });
+                if entry.remaining_grace == 0 {
+                    return Some(ToolContinuationBlockReason::NonResumableToolId {
+                        tool_use_id: trimmed.to_owned(),
+                    });
+                }
+                recoverable_keys.push(scoped_key);
             }
         }
         if let Some(scope) = session_scope.map(str::trim).filter(|s| !s.is_empty())
@@ -4280,6 +4364,11 @@ impl NonResumableToolContinuationStore {
         {
             let retry_after_sec = until.duration_since(now).as_secs().max(1);
             return Some(ToolContinuationBlockReason::SessionCircuitOpen { retry_after_sec });
+        }
+        for key in recoverable_keys {
+            if let Some(entry) = state.blocked_tool_ids.get_mut(&key) {
+                entry.remaining_grace = entry.remaining_grace.saturating_sub(1);
+            }
         }
         None
     }
@@ -4326,8 +4415,7 @@ pub(crate) fn is_unauthorized_tool_continuation_error(
         || (lower.contains("tool") && lower.contains("not resumable"))
 }
 
-/// True when a completed Claude turn's terminal `stop_reason` does NOT authorize the client to
-/// reply with `tool_result` blocks for any `tool_use` emitted in that turn.
+/// True when a Claude turn ended in a refusal; upstream accepts `tool_result` after any other stop.
 pub(crate) fn stop_reason_denies_tool_continuation(
     stop_reason: Option<&str>,
     ended_as_refusal: bool,
@@ -4335,10 +4423,19 @@ pub(crate) fn stop_reason_denies_tool_continuation(
     if ended_as_refusal {
         return true;
     }
-    let Some(sr) = stop_reason.map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    !sr.eq_ignore_ascii_case("tool_use") && !sr.eq_ignore_ascii_case("tool_calls")
+    stop_reason
+        .and_then(|sr| sr.trim().split(':').next())
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("refusal"))
+}
+
+pub(crate) fn refusal_recovery_grace(
+    stop_details_category: Option<&str>,
+    has_incomplete_tool_use: bool,
+) -> u8 {
+    let recoverable = has_incomplete_tool_use
+        || stop_details_category
+            .is_some_and(|c| c.trim().eq_ignore_ascii_case("reasoning_extraction"));
+    u8::from(recoverable)
 }
 
 #[cfg(test)]
@@ -4354,21 +4451,31 @@ mod non_resumable_tool_continuation_tests {
             4,
         );
 
-        // Valid `tool_use` stop authorizes continuation; refusal / end_turn / max_tokens deny it.
+        // Only a refusal denies continuation; normal stops and truncation never do.
         assert!(!stop_reason_denies_tool_continuation(
             Some("tool_use"),
             false
         ));
         assert!(!stop_reason_denies_tool_continuation(None, false));
-        assert!(stop_reason_denies_tool_continuation(Some("refusal"), false));
-        assert!(stop_reason_denies_tool_continuation(
-            Some("end_turn"),
-            false
-        ));
-        assert!(stop_reason_denies_tool_continuation(
-            Some("max_tokens"),
-            false
-        ));
+        for stop in ["refusal", " Refusal ", "REFUSAL:cyber"] {
+            assert!(
+                stop_reason_denies_tool_continuation(Some(stop), false),
+                "{stop}"
+            );
+        }
+        for stop in [
+            "end_turn",
+            "max_tokens",
+            "stop_sequence",
+            "pause_turn",
+            "refusals",
+            "",
+        ] {
+            assert!(
+                !stop_reason_denies_tool_continuation(Some(stop), false),
+                "{stop}"
+            );
+        }
         assert!(stop_reason_denies_tool_continuation(Some("tool_use"), true));
 
         // Exact CRAG error classifier.
@@ -4391,7 +4498,7 @@ mod non_resumable_tool_continuation_tests {
         // Proactive capture blocks immediate retry with a short/deterministic tool_use_id ONLY
         // for the same `(api_key_id, session_scope)` — unrelated users sharing a multi-user relay
         // API key (`key1` with `sess2`) must NOT be blocked by `sess1`'s refused `"call_1"`.
-        store.record_non_resumable_tool_ids("key1", Some("key1:sess1"), ["call_1"]);
+        store.record_non_resumable_tool_ids("key1", Some("key1:sess1"), 0, ["call_1"]);
         assert_eq!(
             store.check_blocked("key1", Some("key1:sess1"), &["call_1".to_owned()]),
             Some(ToolContinuationBlockReason::NonResumableToolId {
@@ -4414,7 +4521,7 @@ mod non_resumable_tool_continuation_tests {
         );
 
         // Short/deterministic IDs without a session scope must NEVER poison an API key globally.
-        store.record_non_resumable_tool_ids("key1", None, ["call_9"]);
+        store.record_non_resumable_tool_ids("key1", None, 0, ["call_9"]);
         assert_eq!(
             store.check_blocked("key1", None, &["call_9".to_owned()]),
             None
@@ -4427,7 +4534,7 @@ mod non_resumable_tool_continuation_tests {
         // High-entropy random tool IDs block retries on the same API key even without session scope,
         // while staying strictly isolated from other API keys.
         let high_entropy_id = "toolu_01AbCdEfGhIjKlMnOpQrSt";
-        store.record_non_resumable_tool_ids("key1", None, [high_entropy_id]);
+        store.record_non_resumable_tool_ids("key1", None, 0, [high_entropy_id]);
         assert_eq!(
             store.check_blocked("key1", None, &[high_entropy_id.to_owned()]),
             Some(ToolContinuationBlockReason::NonResumableToolId {
@@ -4495,6 +4602,7 @@ mod non_resumable_tool_continuation_tests {
             store.record_non_resumable_tool_ids(
                 "key1",
                 Some("key1:sess_cap"),
+                0,
                 [format!("toolu_cap_{i}")],
             );
         }
@@ -4507,6 +4615,193 @@ mod non_resumable_tool_continuation_tests {
                 .check_blocked("key1", Some("key1:sess_cap"), &["toolu_cap_11".to_owned()])
                 .is_some()
         );
+    }
+
+    #[test]
+    fn recoverable_refusal_passes_once_and_hard_refusal_never() {
+        for (category, incomplete, grace) in [
+            (Some("Reasoning_Extraction"), false, 1),
+            (Some("cyber"), true, 1),
+            (None, true, 1),
+            (Some("cyber"), false, 0),
+            (Some("cryptanalysis"), false, 0),
+            (None, false, 0),
+        ] {
+            assert_eq!(
+                refusal_recovery_grace(category, incomplete),
+                grace,
+                "{category:?} {incomplete}"
+            );
+        }
+
+        let store = NonResumableToolContinuationStore::new();
+        let scope = Some("k:s");
+        let blocked = |ids: &[&str]| {
+            let ids: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+            store.check_blocked("k", scope, &ids)
+        };
+        let blocked_id = |id: &str| {
+            Some(ToolContinuationBlockReason::NonResumableToolId {
+                tool_use_id: id.to_owned(),
+            })
+        };
+
+        store.record_non_resumable_tool_ids("k", scope, 1, ["soft_a", "soft_b"]);
+        store.record_non_resumable_tool_ids("k", scope, 0, ["hard"]);
+        assert_eq!(blocked(&["hard"]), blocked_id("hard"));
+        assert_eq!(blocked(&["soft_a", "hard"]), blocked_id("hard"));
+        assert_eq!(blocked(&["soft_a", "soft_b", "unrecorded"]), None);
+        assert_eq!(blocked(&["soft_a"]), blocked_id("soft_a"));
+        assert_eq!(blocked(&["soft_b"]), blocked_id("soft_b"));
+
+        store.record_non_resumable_tool_ids("k", scope, 1, ["soft_c"]);
+        store.record_unauthorized_continuation_400("k", scope, &["soft_c".to_owned()]);
+        assert_eq!(blocked(&["soft_c"]), blocked_id("soft_c"));
+    }
+
+    #[test]
+    fn new_user_content_is_told_apart_from_bare_tool_results() {
+        use WireProtocol::{Anthropic, Gemini, OpenAiChat, OpenAiResponses};
+        use serde_json::json;
+
+        let anthropic = |tail: Value| {
+            json!({"messages": [
+                {"role": "user", "content": "earlier text must not count"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "Bash", "input": {}}]},
+                {"role": "user", "content": tail},
+            ]})
+        };
+        let result = json!({"type": "tool_result", "tool_use_id": "t", "content": "ok"});
+        let text = |t: &str| json!([result, {"type": "text", "text": t}]);
+        let chat = |tail: Value| {
+            json!({"messages": [
+                {"role": "user", "content": "earlier"},
+                {"role": "assistant", "tool_calls": []},
+                {"role": "tool", "tool_call_id": "t", "content": "ok"},
+                tail,
+            ]})
+        };
+        let responses = |tail: Value| {
+            json!({"input": [
+                {"role": "user", "content": "earlier"},
+                {"type": "function_call", "call_id": "t"},
+                {"type": "function_call_output", "call_id": "t", "output": "ok"},
+                tail,
+            ]})
+        };
+        let gemini = |tail: Value| {
+            json!({"contents": [
+                {"role": "user", "parts": [{"text": "earlier"}]},
+                {"role": "model", "parts": [{"functionCall": {"name": "f"}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "f", "response": {}}}, tail]},
+            ]})
+        };
+
+        for (proto, body, expected) in [
+            (Anthropic, anthropic(json!([result])), false),
+            (Anthropic, anthropic(text("  \n")), false),
+            (
+                Anthropic,
+                anthropic(text(
+                    "<system-reminder>\ntodo list\n</system-reminder>\n<system-reminder>x</system-reminder>\n",
+                )),
+                false,
+            ),
+            (
+                Anthropic,
+                anthropic(text("<system-reminder>todo</system-reminder>\nstop, do X")),
+                true,
+            ),
+            (
+                Anthropic,
+                anthropic(text(
+                    "<environment_details>\nsrc/main.rs\n</environment_details>",
+                )),
+                false,
+            ),
+            (
+                Anthropic,
+                anthropic(text(
+                    "stop\n<environment_details>\nx\n</environment_details>",
+                )),
+                true,
+            ),
+            (
+                Anthropic,
+                anthropic(text(
+                    "<system-reminder>\nThe user sent a new message while you were working:\nstop\n</system-reminder>",
+                )),
+                true,
+            ),
+            (Anthropic, anthropic(text("stop, do X")), true),
+            (Anthropic, anthropic(json!("plain string turn")), true),
+            (
+                Anthropic,
+                anthropic(json!([result, {"type": "image", "source": {}}])),
+                true,
+            ),
+            (
+                Anthropic,
+                anthropic(json!([result, {"type": "document", "source": {}}])),
+                true,
+            ),
+            (
+                OpenAiChat,
+                chat(json!({"role": "tool", "tool_call_id": "u", "content": "ok"})),
+                false,
+            ),
+            (
+                OpenAiChat,
+                chat(json!({"role": "user", "content": " "})),
+                false,
+            ),
+            (
+                OpenAiChat,
+                chat(json!({"role": "system", "content": "injected"})),
+                false,
+            ),
+            (
+                OpenAiChat,
+                chat(json!({"role": "user", "content": "stop"})),
+                true,
+            ),
+            (
+                OpenAiChat,
+                chat(json!({"role": "user", "content": [{"type": "image_url", "image_url": {}}]})),
+                true,
+            ),
+            (
+                OpenAiResponses,
+                responses(json!({"type": "function_call_output", "call_id": "u", "output": "ok"})),
+                false,
+            ),
+            (
+                OpenAiResponses,
+                responses(
+                    json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "stop"}]}),
+                ),
+                true,
+            ),
+            (
+                OpenAiResponses,
+                responses(json!({"type": "input_text", "text": "stop"})),
+                true,
+            ),
+            (
+                OpenAiResponses,
+                responses(json!({"type": "input_image", "image_url": "u"})),
+                true,
+            ),
+            (Gemini, gemini(json!({"text": ""})), false),
+            (Gemini, gemini(json!({"text": "stop"})), true),
+            (Gemini, gemini(json!({"inlineData": {}})), true),
+        ] {
+            assert_eq!(
+                trailing_turn_has_new_user_content(proto, &body),
+                expected,
+                "{proto:?} {body}"
+            );
+        }
     }
 }
 

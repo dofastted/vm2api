@@ -1,13 +1,3 @@
-//! Panel read paths, price catalog & repricing engine, outbound profile, evidence store,
-//! lifecycle helpers, persona preview vars, and boot-time admin/lifecycle hydration.
-//!
-//! Ported from `vm2d/src/wire/panelwb.rs` onto `kin-gateway`'s authoritative crates:
-//! - [`PanelPrices`] + [`GatewayPriceEngine`]: backed by `gateway_upstream::pricing::PriceCatalog`
-//!   (single shared catalog with the data plane; zero `vm2-dataplane` dependency);
-//! - [`OutboundProfile`]: backed by `gateway_proto::spec::SpecRegistry`;
-//! - [`PersonaPreviewVars`]: backed by `vm2_sched_helpers::dataplane::persona_preview`;
-//! - [`evidence_store`]: wired to `gateway_store.observability` live capture counters.
-
 use gateway_proto::spec::SpecRegistry;
 use gateway_store::GatewayStore;
 use gateway_store::observability::GatewayObservabilityStore;
@@ -23,7 +13,6 @@ use std::path::Path;
 use std::sync::Arc;
 use vm2_panel::usage::{CostColumns, PriceEngine};
 
-/// `fork.lifecycle_usage_history_backfill` (credential-lifecycle-tracker.mjs:340).
 pub const USAGE_HISTORY_BACKFILL_KEY: &str = "fork.lifecycle_usage_history_backfill";
 
 const DEFAULT_MODELS_DEV_URL: &str = "https://models.dev/api.json";
@@ -39,8 +28,6 @@ fn clean(v: Option<&Value>) -> Option<String> {
     }
 }
 
-/// `withNameSearch(filters)`: text search also matches slots whose registry `display_name`
-/// contains `q` (`qSlotIds`).
 pub async fn with_name_search(store: &vm2_store::Store, filters: &Value) -> Map<String, Value> {
     let mut f = filters.as_object().cloned().unwrap_or_default();
     let Some(q) = clean(f.get("q")).map(|q| q.to_lowercase()) else {
@@ -67,7 +54,6 @@ pub async fn with_name_search(store: &vm2_store::Store, filters: &Value) -> Map<
     f
 }
 
-/// `slotNameOf(slotId)` for many rows via PG `slot_identities`.
 pub async fn slot_names(
     store: &vm2_store::Store,
     slot_ids: &[String],
@@ -101,7 +87,6 @@ pub async fn slot_names(
     out
 }
 
-/// List rows (`formatLifecycleSummary` + `withSlotName`) or event rows (`withSlotName` only).
 pub async fn lifecycle_rows(
     store: &vm2_store::Store,
     rows: Vec<Value>,
@@ -129,9 +114,6 @@ pub async fn lifecycle_rows(
         .collect()
 }
 
-/// Panel evidence index (`PG evidence_files` + `<data_dir>/evidence`) wired with live capture
-/// counters from [`GatewayObservabilityStore`] and optional hot `routing.evidence` config reader
-/// preserving `KIN_EVIDENCE_ENABLED` overrides.
 pub fn evidence_store(
     data_dir: &Path,
     env: &vm2_core::EnvMap,
@@ -179,10 +161,6 @@ pub fn evidence_store(
     Arc::new(store)
 }
 
-// ------------------------------------------------------------------------------ pricing catalog & engine
-
-/// Resolve the `models.dev` catalog URL from env (`VM2API_MODELS_DEV_URL` /
-/// `VM2D_MODELS_DEV_URL` / `MODELS_DEV_URL` or default).
 pub fn models_dev_url(env: &vm2_core::EnvMap) -> String {
     env.get("VM2API_MODELS_DEV_URL")
         .or_else(|| env.get("VM2D_MODELS_DEV_URL"))
@@ -193,8 +171,6 @@ pub fn models_dev_url(env: &vm2_core::EnvMap) -> String {
         .unwrap_or_else(|| DEFAULT_MODELS_DEV_URL.to_owned())
 }
 
-/// Shared `ApplyModelsDev` callback updating the authoritative `PriceCatalog`, persisting
-/// `price_catalog_modelsdev` to PG `settings`, and invalidating `GatewayStore`'s L1/Redis caches.
 pub fn models_dev_apply(
     prices: Arc<PriceCatalog>,
     store: vm2_store::Store,
@@ -335,7 +311,6 @@ fn entry_to_json(e: &PriceCatalogEntry) -> Value {
     })
 }
 
-/// P10 `PriceCatalog` backed by `kin-gateway`'s authoritative `gateway_upstream::pricing::PriceCatalog`.
 pub struct PanelPrices {
     pub prices: Arc<PriceCatalog>,
     pub store: vm2_store::Store,
@@ -438,10 +413,7 @@ impl vm2_panel::p10::PriceCatalog for PanelPrices {
         if clean_key.is_empty() {
             return Err("override key is required".into());
         }
-        // Reject unmatchable keys when setting an override (must match `pricing.rs`'s
-        // `is_valid_override_key`: `<anthropic|openai|google|*>/<model|*>` in lowercase,
-        // not `*/*`). Deleting (`price.is_null()`) still accepts legacy keys so operators can
-        // clean up previously persisted malformed entries.
+        // Allow deleting legacy malformed override keys (`price.is_null()`) so operators can clean them up.
         if !price.is_null() && !is_valid_override_key(clean_key) {
             return Err(
                 "invalid override key: expected lowercase <anthropic|openai|google|*>/<model|*> (not */*)"
@@ -587,8 +559,6 @@ fn parse_json_column(val: &Value) -> Option<Value> {
     }
 }
 
-/// `vm2_panel::usage::PriceEngine` over the shared `gateway_upstream::pricing::PriceCatalog`
-/// so `POST /api/panel/pricing/reprice` uses the exact same pricing rules as the data plane.
 pub struct GatewayPriceEngine(pub Arc<PriceCatalog>);
 
 impl PriceEngine for GatewayPriceEngine {
@@ -733,8 +703,6 @@ impl PriceEngine for GatewayPriceEngine {
     }
 }
 
-// ------------------------------------------------------------------------------ scope slots
-
 fn is_gemini_slot(raw: &Value) -> bool {
     raw.get("gemini").is_some()
         || raw.get("node_type").and_then(Value::as_str) == Some("gemini_env")
@@ -745,8 +713,6 @@ fn is_gemini_slot(raw: &Value) -> bool {
         })
 }
 
-/// A slot file as the risk scope reads it: the panel summary plus account id, platform and quota.
-/// The panel inventory and the data plane both use it, so they agree on platform and plan.
 pub fn scope_slot(raw: &Value, unified: Option<&Value>, now: f64) -> Value {
     let mut summary = vm2_panel::handlers::slots::summary::summarize_vm(raw, now);
     if let Value::Object(m) = &mut summary {
@@ -771,7 +737,6 @@ pub fn scope_slot(raw: &Value, unified: Option<&Value>, now: f64) -> Value {
     summary
 }
 
-/// The risk page's scope inventory slots (`jevScopeInventory`).
 pub struct ScopeSlots {
     pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
     pub state: std::sync::OnceLock<vm2_panel::PanelState>,
@@ -815,10 +780,6 @@ impl vm2_panel::p5::ScopeVms for ScopeSlots {
     }
 }
 
-// ------------------------------------------------------------------------------ outbound profile
-
-/// P7's `RoutingView` = `buildOutboundProfile(ctx.routingConfig)` backed by `gateway-proto`'s
-/// three-tier `SpecRegistry` (zero `vm2-dataplane` dependency), plus cached client release views.
 pub struct OutboundProfile {
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
     pub spec_registry: Arc<SpecRegistry>,
@@ -899,8 +860,6 @@ impl vm2_panel::p7::RoutingView for OutboundProfile {
     }
 }
 
-/// Leader startup hydration: backfill missing lifecycle owner IDs and bootstrap the env admin
-/// (`KIN_ADMIN_USER` / `KIN_ADMIN_PASSWORD`) into PG `users` before anyone signs in.
 pub async fn boot(store: &vm2_store::Store, state: &vm2_panel::PanelState) {
     if let Err(e) = store
         .credential_lifecycles()
@@ -920,14 +879,9 @@ pub async fn boot(store: &vm2_store::Store, state: &vm2_panel::PanelState) {
         vm2_jscompat::time::now_millis() as i64,
     )
     .await;
-    // Host-side recovery for #4436: an install still on the public factory password can no longer
-    // sign in, so a new VM2API_ADMIN_PASSWORD in the 0600 .env plus a restart rotates it here.
     vm2_panel::auth::rotate_public_default_admin_password(state).await;
 }
 
-/// Per-slot active lifecycle summaries for `/api/panel/vms`, and the slots whose billing restarted
-/// with a change of tenant and when that was (`None`: the change is not recorded yet). A lifecycle
-/// that still names another owner is not shown as the slot's.
 pub async fn slot_lifecycles(
     store: &vm2_store::Store,
     records: &[Value],
@@ -989,7 +943,6 @@ pub async fn slot_lifecycles(
     ))
 }
 
-/// Slot drawer lifecycle detail (`credential_lifecycle` / `credential_aggregate` / `credential_history`).
 pub async fn slot_lifecycle_detail(
     store: &vm2_store::Store,
     slot_id: &str,
@@ -1079,7 +1032,6 @@ pub async fn slot_lifecycle_detail(
     }))
 }
 
-/// Prefetch PG `slot_identities` for the slot list.
 pub async fn slot_identity_map(
     store: &vm2_store::Store,
     records: &[Value],
@@ -1110,7 +1062,6 @@ pub async fn slot_identity_map(
     )
 }
 
-/// `GET /api/panel/persona/preview-vars` backed by `vm2-sched-helpers`.
 pub struct PersonaPreviewVars;
 
 impl vm2_panel::p10::PersonaPreview for PersonaPreviewVars {
@@ -1119,7 +1070,6 @@ impl vm2_panel::p10::PersonaPreview for PersonaPreviewVars {
     }
 }
 
-/// `getUsageHistoryBackfill()`: the settings row of the one-time backfill (`None` before it ran).
 pub async fn usage_history(store: &vm2_store::Store) -> Option<Value> {
     store
         .settings()
@@ -1242,7 +1192,6 @@ mod tests {
                 .read_entry(SETTINGS_KEY_OVERRIDES)
                 .await
                 .unwrap();
-            // Settings use JS number formatting (1.0 serializes as 1).
             assert_eq!(json_stringify(&stored.value), json_stringify(&before));
         })
         .await;
@@ -1423,7 +1372,6 @@ mod tests {
         let cat = Arc::new(PriceCatalog::new());
         let engine = GatewayPriceEngine(cat);
 
-        // 1. PG TEXT JSON string `advisor_usage` is parsed and priced (not zeroed)
         let adv_json = serde_json::to_string(&json!([
             {
                 "model": "claude-opus-5-5",
@@ -1450,7 +1398,6 @@ mod tests {
             expected_base + expected_adv,
         );
 
-        // 2. PG TEXT JSON string `image_usage` on mixed Responses row
         let img_json = serde_json::to_string(&json!({
             "input_tokens": 300,
             "output_tokens": 1000,
@@ -1484,7 +1431,6 @@ mod tests {
             (1000.0 * 0.1 + 100.0 * 0.5) / 1e6 + 0.0321,
         );
 
-        // 3. Dedicated `openai.images` row bills image alone
         let img_only_row = json!({
             "protocol": "openai.images",
             "upstream_model": "gpt-image-2.5-sunburst",
@@ -1501,7 +1447,6 @@ mod tests {
         close(only_cols.image_cost.expect("image_cost"), 0.0321);
         close(only_cols.total_cost.expect("total_cost"), 0.0321);
 
-        // 4. Model fallback: unpriced `upstream_model` falls back to `model` -> `requested_model`
         let fb_row = json!({
             "upstream_model": "custom-unpriced-vendor-id",
             "model": "another-unpriced-alias",
@@ -1513,7 +1458,6 @@ mod tests {
         assert_eq!(fb_cols.pricing_model, "claude-sonnet-5");
         close(fb_cols.total_cost.expect("total_cost"), expected_base);
 
-        // 5. Historical Codex `-fast` row with stale `service_tier = "standard"` reprices at priority.
         let codex_fast_row = json!({
             "via": "codex-kernel",
             "requested_model": "gpt-5.5-fast",
@@ -1569,7 +1513,6 @@ mod tests {
 
     #[test]
     fn live_evidence_config_preserves_env_override() {
-        // Live evidence config tracks routing updates while honoring KIN_EVIDENCE_ENABLED override.
         let doc = Arc::new(parking_lot::RwLock::new(json!({
             "evidence": { "enabled": false, "pin_days": 45, "max_body_mb": 32 }
         })));

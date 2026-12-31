@@ -152,7 +152,6 @@ pub(crate) async fn standalone_access_point_panel_api_and_dual_transport_auto_fa
         });
     let app = build_gateway_router(state);
 
-    // 1. Standalone model catalog respects API key `allowed_models`
     let models_resp = app
         .clone()
         .oneshot(
@@ -169,7 +168,6 @@ pub(crate) async fn standalone_access_point_panel_api_and_dual_transport_auto_fa
     assert_eq!(models_json["data"].as_array().unwrap().len(), 1);
     assert_eq!(models_json["data"][0]["id"], "gemini-4-hydrogen");
 
-    // 2. Standalone Anthropic Messages endpoint -> Google Interactions API (with UA, preamble, Bearer, NO DPoP)
     let anth_resp = app
         .clone()
         .oneshot(
@@ -226,7 +224,6 @@ pub(crate) async fn standalone_access_point_panel_api_and_dual_transport_auto_fa
         assert_eq!(last.4["store"], false);
     }
 
-    // 3. Standalone endpoint rejects unsupported model with 400 (never falls back to CRAGGemini!)
     let bad_model = app
         .clone()
         .oneshot(
@@ -248,7 +245,6 @@ pub(crate) async fn standalone_access_point_panel_api_and_dual_transport_auto_fa
         .unwrap();
     assert_eq!(bad_model.status(), StatusCode::BAD_REQUEST);
 
-    // 4. Direct native `pi` Interactions endpoint (`POST /v1/google-ai-plan/v1beta/interactions:createPerUserQuota`)
     let native_resp = app
         .clone()
         .oneshot(
@@ -295,7 +291,6 @@ pub(crate) async fn standalone_access_point_panel_api_and_dual_transport_auto_fa
         assert!(last.4["generation_config"].get("temperature").is_none());
     }
 
-    // 5. Panel API auth guard: regular user key -> 403, admin key -> 200 & masked secret!
     let forbidden = app
         .clone()
         .oneshot(
@@ -332,8 +327,6 @@ pub(crate) async fn standalone_access_point_panel_api_and_dual_transport_auto_fa
         "https://gw.example.test/v1/google-ai-plan/v1beta/interactions:createPerUserQuota"
     );
 
-    // 6. Per-account transport switch via Rust Panel API (`PATCH /environments/env-shared/transport`)
-    //    and test same-account `auto_fallback` from failing Google AI Plan -> CRAGGemini!
     let patch_resp = app
         .clone()
         .oneshot(
@@ -388,7 +381,6 @@ pub(crate) async fn standalone_access_point_panel_api_and_dual_transport_auto_fa
         fail_interactions.store(false, Ordering::SeqCst);
     }
 
-    // 7. Create standalone Google AI Plan account + complete OAuth login via Rust Panel API!
     let create_resp = app
         .clone()
         .oneshot(
@@ -438,7 +430,6 @@ pub(crate) async fn standalone_access_point_panel_api_and_dual_transport_auto_fa
         .into_owned();
     *expected_nonce.lock().unwrap() = nonce_param;
 
-    // Bad state must fail 400 before hitting /token!
     let bad_cb = app
         .clone()
         .oneshot(
@@ -457,7 +448,6 @@ pub(crate) async fn standalone_access_point_panel_api_and_dual_transport_auto_fa
         .unwrap();
     assert_eq!(bad_cb.status(), StatusCode::BAD_REQUEST);
 
-    // Valid state completes OAuth and binds credential!
     let good_cb = app
         .clone()
         .oneshot(
@@ -479,7 +469,6 @@ pub(crate) async fn standalone_access_point_panel_api_and_dual_transport_auto_fa
     assert_eq!(good_json["credential"]["ready"], true);
     assert_eq!(good_json["credential"]["email"], "e2e@ultra.dev");
 
-    // Test-chat via Rust Panel API on the newly bound standalone account!
     let tc_resp = app
         .clone()
         .oneshot(
@@ -503,7 +492,6 @@ pub(crate) async fn standalone_access_point_panel_api_and_dual_transport_auto_fa
         "Hello from Google AI Plan (gemini-3.5-flash-lite)"
     );
 
-    // Verify usage logs captured `via = "google-ai-plan"`
     {
         let logs = log_sink.usage.lock().unwrap();
         assert!(

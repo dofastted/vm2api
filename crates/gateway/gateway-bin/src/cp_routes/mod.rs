@@ -1,10 +1,3 @@
-//! Wave 4.1 native Rust control-plane route modules mounted into `vm2-panel` (`panel_app_with`)
-//! and `gateway-bin` (`other` group).
-//!
-//! All handlers share the single `GatewayStore` PG pool (`vm2_store::Store::from_gateway`), the
-//! single `Arc<SchedulerEngine>`, `HostCredentialsService`, `ClusterManager`, `VmStore`,
-//! `RoutingRuntime`, `PolicyStore`, and `JudgeHealth`.
-
 pub mod api_endpoints;
 pub mod artifacts;
 mod codex_batch;
@@ -42,8 +35,6 @@ use vm2_review::jev::client::JevClient;
 use vm2_slot::vm_file::VmStore;
 use vm2_store::Store as Vm2Store;
 
-/// Shared state injected via `axum::Extension<Arc<CpRoutesState>>` into all Wave 4.1 control-plane
-/// handlers mounted inside `vm2-panel`'s gate middleware.
 pub struct CpRoutesState {
     pub project_root: PathBuf,
     pub data_dir: PathBuf,
@@ -58,7 +49,6 @@ pub struct CpRoutesState {
     pub cluster: Arc<ClusterManager>,
     pub engine: Arc<SchedulerEngine>,
     pub jev_builtins: Arc<JevBuiltins>,
-    /// `Vm2RiskEngine`'s judge client (the one that reviews traffic).
     pub jev_client: Arc<JevClient>,
     pub resync_wake: Option<Arc<Notify>>,
     pub http_direct: Client,
@@ -83,9 +73,6 @@ impl CpRoutesState {
         vm2_store::jscompat_local::iso_from_ms(Self::now_ms())
     }
 
-    /// Wake embedded topology resync and invalidate the caches of the written `tables`
-    /// (`vm2_store::cache::topology_prefixes`) through the store's hub, which is bridged to the
-    /// data-plane cache (L1 + listeners now, Redis + peers asynchronously).
     pub fn notify_topology_resync(&self, _reason: &str, tables: &[&str]) {
         if tables
             .iter()
@@ -105,7 +92,6 @@ impl CpRoutesState {
             ));
     }
 
-    /// Build a bounded `reqwest::Client` optionally routed through an HTTP/HTTPS/SOCKS5 proxy.
     pub fn build_http_client_with_proxy(
         proxy_url: Option<&str>,
         timeout: Duration,
@@ -132,7 +118,6 @@ impl CpRoutesState {
             .map_err(|e| format!("http client build failed: {e}"))
     }
 
-    /// Build a bounded `reqwest::Client` optionally routed through an HTTP/HTTPS/SOCKS5 proxy.
     pub fn build_http_client(
         &self,
         proxy_url: Option<&str>,
@@ -142,7 +127,6 @@ impl CpRoutesState {
     }
 }
 
-/// Every Wave 4.1 handler passed as `extra` into `vm2_panel::app::panel_app_with`.
 pub fn all_extra_routes() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     let mut out = Vec::new();
     out.extend(vm_codex::handlers());

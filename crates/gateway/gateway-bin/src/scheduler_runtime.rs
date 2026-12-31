@@ -1,6 +1,3 @@
-//! Process-level duties of the embedded scheduler: publishing the internal token and reaping
-//! expired leases.
-
 use scheduler_core::SchedulerEngine;
 use std::fs;
 use std::path::Path;
@@ -8,7 +5,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::warn;
 
-/// Reap expired leases and sticky bindings until the returned task is aborted.
 pub fn spawn_lease_reaper(
     engine: Arc<SchedulerEngine>,
     reap_interval_ms: u64,
@@ -24,9 +20,6 @@ pub fn spawn_lease_reaper(
     })
 }
 
-/// Drop the socket and capability file an older image's scheduler left in `run_dir`, for this
-/// colour and the colourless name only. A socket that still accepts belongs to a running
-/// controller, so it stays. `scheduler*.token` is still in use.
 #[cfg(unix)]
 pub fn remove_stale_scheduler_files(run_dir: &Path, color: Option<&str>) {
     use std::io::ErrorKind::{ConnectionRefused, NotFound};
@@ -128,7 +121,6 @@ mod tests {
         }
     }
 
-    /// Blue/green installs older than `KIN_BG_COLOR` share the bare name across colours.
     #[test]
     fn scheduler_socket_with_a_listener_is_kept_with_its_capability_file() {
         let (dir, _) = run_dir_with_scheduler_files("live");
@@ -200,7 +192,6 @@ mod tests {
             },
             ..Default::default()
         });
-        // Acquire and never release.
         engine
             .acquire(AcquireRequest {
                 request_id: "leak1".into(),

@@ -12,9 +12,7 @@ use super::*;
 
 #[derive(Default)]
 struct Panel {
-    /// `GET /vms` answers 429 this many times first.
     limited: AtomicUsize,
-    /// `/health` takes this long, as a gateway still warming up after the swap.
     health_delay: Duration,
 }
 
@@ -112,7 +110,6 @@ async fn verify_waits_as_long_as_the_script_for_the_health_answer() {
     assert_eq!(probe(&env, mode).await, Ok(None));
 }
 
-/// The script asked the local port only; another base would verify some other server.
 #[test]
 fn the_probe_only_asks_the_local_port() {
     assert!(ENV_KEYS.contains(&"HOST"));

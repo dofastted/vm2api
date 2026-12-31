@@ -1,9 +1,3 @@
-//! `kin-gateway crag-os-sync`: the `--crag-debian13` mode of `scripts/fetch-payload.mjs`.
-//!
-//! Downloads the plaintext `crag-debian13` OS assets pinned in `deploy/payload.json`
-//! (`crag_debian13_release`), verified by size and sha256. The other modes of that script are
-//! build and release tooling and stay there.
-
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
@@ -17,7 +11,6 @@ const BASE_ASSETS: [&str; 3] = ["kin-kvm-debian-13.erofs", "vmlinuz", "initrd.im
 const CUSTOM_ASSETS: [&str; 2] = ["vmlinuz-custom", "initrd.img-custom"];
 const DEFAULT_DIR: &str = "share/os/crag-debian13";
 const ATTEMPTS: u32 = 4;
-/// The root filesystem is ~340 MB.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 const USAGE: &str = "Usage: kin-gateway crag-os-sync [options]
@@ -55,7 +48,6 @@ enum Outcome {
     Ready { tag: String, files: usize },
 }
 
-/// `normalizeSafeRelDir`: a relative directory without `.`/`..` segments.
 fn safe_dir(raw: &str) -> Result<String, String> {
     let dir = raw.trim().replace('\\', "/");
     let dir = dir.trim_matches('/');
@@ -104,8 +96,6 @@ fn populated(assets: &Value, name: &str) -> bool {
     })
 }
 
-/// `cragDebian13Files`: the base assets, then the custom kernel when one is pinned. Empty: this
-/// manifest pins no release.
 fn pinned_files(manifest: &Value) -> Result<Vec<Pinned>, String> {
     let Some(release) = manifest
         .get("crag_debian13_release")
@@ -139,7 +129,6 @@ fn pinned_files(manifest: &Value) -> Result<Vec<Pinned>, String> {
         .map(|n| pinned_asset(n, assets.get(*n), &dir, tag))
         .collect::<Result<Vec<_>, _>>()?;
 
-    // The custom kernel: its own block, or two more entries beside the base assets.
     let custom = release.get("custom_kernel").filter(|v| !v.is_null());
     if custom.is_some_and(|c| !c.is_object()) {
         return Err("crag_debian13_release.custom_kernel must be an object when declared".into());
@@ -205,7 +194,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A verified download waiting beside its target; removed unless it is renamed over it.
 struct Staged {
     temp: PathBuf,
     target: PathBuf,

@@ -1,5 +1,3 @@
-//! Leaf helpers for CRAGGemini `/compact` overflow detection and UTF-8-safe draft trimming.
-
 use gateway_ir::{AttemptDraft, DirectivePos, FlatBlock, FlatItem};
 use gateway_proto::wire::error_localize::is_context_length_exceeded_message;
 
@@ -73,10 +71,6 @@ pub(super) fn measure_flat_draft_text_bytes(draft: &AttemptDraft) -> usize {
     total
 }
 
-/// Progressively shrink a `/compact` `AttemptDraft` before retrying on the same CRAGGemini slot
-/// after an upstream 400/413 context-overflow error. Preserves the opening user goal (item 0) and
-/// trailing compact instruction while dropping older middle history and truncating oversized texts
-/// on valid UTF-8 boundaries. Returns `true` iff total draft text bytes strictly decreased.
 pub(super) fn trim_compact_flat_draft(draft: &mut AttemptDraft, pass: u8) -> bool {
     let before = measure_flat_draft_text_bytes(draft);
     let (sys_cap, keep_tail_items, per_item_cap) = match pass {
@@ -84,7 +78,6 @@ pub(super) fn trim_compact_flat_draft(draft: &mut AttemptDraft, pass: u8) -> boo
         _ => (2_048usize, 4usize, 8_000usize),
     };
 
-    // 1. Shed non-leading mid-turn reminders & cap leading system directives
     let mut kept_leading = false;
     draft.retain_directives_mut(|dir| {
         if dir.position != DirectivePos::Leading || (pass >= 2 && kept_leading) {
@@ -97,8 +90,6 @@ pub(super) fn trim_compact_flat_draft(draft: &mut AttemptDraft, pass: u8) -> boo
         true
     });
 
-    // 2. Drop older middle items (keeping opening item 0 + trailing `keep_tail_items`),
-    //    inserting a compact omission marker so the summarizer knows middle turns were elided.
     {
         let items = draft.items_mut();
         let min_keep = 1 + keep_tail_items;
@@ -116,7 +107,6 @@ pub(super) fn trim_compact_flat_draft(draft: &mut AttemptDraft, pass: u8) -> boo
             next.extend_from_slice(&items[tail_start..]);
             *items = next;
         }
-        // 3. Truncate oversized individual item texts / tool outputs on valid UTF-8 boundaries
         for item in items.iter_mut() {
             match &mut item.block {
                 FlatBlock::Text { text, .. } if text.len() > per_item_cap => {

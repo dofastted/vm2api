@@ -1,5 +1,3 @@
-//! Shared fixtures and stubs for `unified::tests`.
-
 use super::super::*;
 use gateway_proto::wire::openai_chat::OpenAiChatStreamEncoder;
 
@@ -57,9 +55,6 @@ impl TailOutput {
     }
 }
 
-/// #4434: a text tail held for virtual-path matching must leave the encoder inside its own
-/// text block, before the `tool_use` block opens — on both the streaming encode entry and the
-/// aggregate collect entry, which share `SseRedactionRestorer::restore_stream_event`.
 pub(super) fn sse_tail_before_tool_use_events() -> Vec<FlatStreamEvent> {
     vec![
         FlatStreamEvent::MessageStart {

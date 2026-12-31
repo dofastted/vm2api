@@ -1,6 +1,3 @@
-//! WebSocket -> HTTP resend before the first output and zero-output stall isolation, against a
-//! mock kernel on a real UDS (the `http_mock` dataplane hides `options.upstream_transport`).
-
 use super::codex_cancel_billing::{
     codex_uds_runner_for_slot, codex_uds_runner_for_slots, responses_sse_request,
 };
@@ -16,21 +13,14 @@ const COMPLETED: &str = "event: response.completed\ndata: {\"type\":\"response.c
 
 const RATE_LIMITS: &str = "event: response\ndata: {\"type\":\"codex.rate_limits\",\"rate_limits\":{\"primary\":{\"used_percent\":37}}}\n\n";
 const METADATA: &str = "event: response\ndata: {\"type\":\"codex.response.metadata\",\"headers\":{\"x-codex-turn-state\":\"s\"}}\n\n";
-/// Commits the stream without any text.
 const SEARCHING: &str = "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"web_search_call\"}}\n\n";
 
 #[derive(Clone, Copy)]
 enum Turn {
-    /// HTTP 502 before the first upstream event.
     WsBroken,
-    /// These frames, then the connection is lost.
     Reset(&'static [&'static str]),
-    /// These frames, then a clean end with this `x-kin-stream-error` trailer (none when empty).
-    /// Without the negotiation headers the connection is lost instead, like in the real kernel.
     Trailer(&'static [&'static str], &'static str),
-    /// No response at all.
     Hang,
-    /// These frames, then silence.
     Stall(&'static [&'static str]),
     Complete,
 }
@@ -166,7 +156,6 @@ fn respond(turn: Turn, negotiated: bool) -> Response<MockBody> {
             let _ = tx.send(Ok(frame)).await;
         }
         if reset {
-            // Let the frames reach the gateway before the connection goes away.
             tokio::time::sleep(Duration::from_millis(50)).await;
             let _ = tx.send(Err(std::io::Error::other("ws_reset"))).await;
         } else if stall {
@@ -187,7 +176,6 @@ fn respond(turn: Turn, negotiated: bool) -> Response<MockBody> {
         .unwrap()
 }
 
-/// Run one streaming request to its end: the SSE text, or `None` for an immediate error.
 async fn run(runner: &FailoverRunner, engine: &SchedulerEngine, id: &str) -> Option<String> {
     let outcome = runner
         .execute_unified(responses_sse_request(id))
@@ -196,7 +184,6 @@ async fn run(runner: &FailoverRunner, engine: &SchedulerEngine, id: &str) -> Opt
     finish(outcome, engine).await
 }
 
-/// Same, with this much time before the first output and optional client heartbeats.
 async fn run_within(
     runner: &FailoverRunner,
     engine: &SchedulerEngine,
@@ -334,10 +321,8 @@ async fn ws_failure_before_output_is_resent_once_over_http_and_cools_the_slot() 
         assert!(text.contains("response.completed"), "{text}");
         assert_eq!(kernel.transports(), ["prefer_websocket", "http"]);
         assert_eq!(kernel.cancels.load(Ordering::SeqCst), cancels);
-        // A transport fault does not count against the slot.
         assert_eq!(engine.live_snapshot().nodes[0].sink_seq, 0);
 
-        // The slot's next request skips WebSocket.
         assert!(run(&runner, &engine, "ws-2").await.is_some());
         assert_eq!(kernel.transports()[2..], ["http"]);
     }
@@ -366,7 +351,6 @@ async fn disconnect_after_real_output_is_never_resent() {
 #[tokio::test]
 async fn repeated_zero_output_stalls_isolate_the_slot_and_a_success_resets_the_count() {
     let stall = Turn::Stall(&[CREATED]);
-    // The first request stalls over WebSocket and again on its HTTP resend: one count, not two.
     let kernel = Kernel::spawn(vec![
         stall,
         stall,
@@ -452,7 +436,6 @@ async fn keepalive_deadline_before_the_idle_timeout_counts_as_a_stall() {
     let runner_for =
         |slot| codex_uds_runner_for_slot(&kernel.root, &kernel.sock, json!({}), slot, 180_000);
 
-    // Without heartbeats the short deadline says nothing about the slot.
     let (runner, engine, _, _) = runner_for("cvm-deadline-1");
     assert!(
         run_within(&runner, &engine, "silent", budget, false)
@@ -473,7 +456,6 @@ async fn keepalive_deadline_before_the_idle_timeout_counts_as_a_stall() {
         assert!(ws_cooling(&runner, "cvm-deadline-2"), "{id}");
     }
     assert!(cooldown() > engine.now_ms());
-    // No time was left for a resend.
     assert_eq!(
         kernel.transports(),
         ["prefer_websocket", "prefer_websocket", "http", "http"]

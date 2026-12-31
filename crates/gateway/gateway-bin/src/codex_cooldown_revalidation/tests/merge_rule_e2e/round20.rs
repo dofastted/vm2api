@@ -206,7 +206,6 @@ async fn prior_leader_cannot_erase_new_ring_after_legacy_clear() {
     let pg = fresh_database(CLOCK_T0).await.unwrap();
     let x = versioned("", 1);
     let (old, engine) = round14::restricted(&pg, &x, false).await;
-    // A pre-upgrade writer already stored empty keys in PG.
     pg.db().write().await.unwrap().batch_execute(r#"
         UPDATE scheduler_node_penalties SET codex_grant='{"account_key":"","version":1}' WHERE node_id='vm-test';
         UPDATE scheduler_credential_health_states SET codex_grant='{"account_key":"","version":1}' WHERE node_id='vm-test';

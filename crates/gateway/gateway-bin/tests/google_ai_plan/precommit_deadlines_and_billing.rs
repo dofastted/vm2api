@@ -150,7 +150,6 @@ pub(crate) async fn native_gap_interactions_enforces_precommit_deadline_on_non_s
                                     ))
                                 }
                                 1 => {
-                                    // Sleep longer than 120ms pre-commit deadline, well within 2000ms idle timeout
                                     tokio::time::sleep(std::time::Duration::from_millis(220)).await;
                                     let done = concat!(
                                         "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i-dl\",\"status\":\"completed\",\"outputs\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"total_input_tokens\":5,\"total_output_tokens\":3}}}\n\n",
@@ -329,7 +328,6 @@ pub(crate) async fn native_gap_interactions_enforces_precommit_deadline_on_non_s
         }),
     );
 
-    // 1) Non-streaming dripping response MUST stop at 120ms pre-commit deadline with 504 + clean lease release
     let t_ns = std::time::Instant::now();
     let ns_resp = app
         .clone()
@@ -361,7 +359,6 @@ pub(crate) async fn native_gap_interactions_enforces_precommit_deadline_on_non_s
     );
     assert_eq!(engine.health().active_leases, 0);
 
-    // 2) Clear node timeout penalty, verify non-2xx dripping error body respects 120ms pre-commit deadline!
     engine.unrest(scheduler_proto::UnrestRequest {
         node_key: CompactString::const_new("gemini_env:env-dl"),
         model_scope: None,
@@ -400,7 +397,6 @@ pub(crate) async fn native_gap_interactions_enforces_precommit_deadline_on_non_s
     );
     assert_eq!(engine.health().active_leases, 0);
 
-    // 3) Clear penalty again, then verify committed streaming (`stream: true`) still runs past 120ms!
     engine.unrest(scheduler_proto::UnrestRequest {
         node_key: CompactString::const_new("gemini_env:env-dl"),
         model_scope: None,
@@ -436,8 +432,6 @@ pub(crate) async fn native_gap_interactions_enforces_precommit_deadline_on_non_s
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(engine.health().active_leases, 0);
 
-    // 4) A client that leaves while the upstream is silent frees the lease at once,
-    //    long before the 2 s idle timeout.
     let gone = app
         .oneshot(
             Request::builder()
@@ -810,8 +804,6 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
         ),
     );
 
-    // Subcase A: Concurrency permit (max_concurrency=1) is released BEFORE bounded billing wait ends,
-    // AND InflightGuard keeps graceful shutdown drain blocked until detached billing completes!
     let app1 = app.clone();
     let t1 = std::time::Instant::now();
     let req1_fut = tokio::spawn(async move {
@@ -836,8 +828,6 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
         .await
         .unwrap()
     });
-    // Wait until Req 1's detached billing task enters slow `record_billing_delta_with_stage`
-    // (Req 1 is STILL waiting inside its 350ms bounded wait and has NOT returned HTTP 200 yet!).
     wait_billing_entered(&billing_entered_count, &billing_entered, 1).await;
     assert!(
         !req1_fut.is_finished(),
@@ -846,7 +836,6 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
     assert_eq!(active_conc.load(Ordering::SeqCst), 0);
     assert_eq!(engine.health().active_leases, 0);
 
-    // Fire Req 2 immediately while Req 1 is still pending in its bounded wait on max_concurrency=1!
     let app2 = app.clone();
     let req2_fut = tokio::spawn(async move {
         app2.oneshot(
@@ -871,8 +860,6 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
         .unwrap()
     });
     wait_billing_entered(&billing_entered_count, &billing_entered, 2).await;
-    // Prove Req 2 acquired the max_concurrency=1 permit, completed upstream, and entered billing
-    // BEFORE Req 1 finished its bounded billing wait!
     assert!(
         !req1_fut.is_finished(),
         "Req 2 must run and release permit while Req 1 HTTP future is still waiting for bounded billing deadline"
@@ -911,7 +898,6 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
     assert_eq!(answer["usage"]["total_tokens"], 45);
     assert!(!answer.to_string().contains("SYN_PLAN_"));
 
-    // Both detached billing tasks are still blocked and tracked by HandoverCoordinator::wait_inflight_drain!
     assert_eq!(handover.in_flight_count(), 2);
     {
         let mut drain_fut =
@@ -929,8 +915,6 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
     assert_eq!(handover.in_flight_count(), 0);
     assert_eq!(billing_done.load(Ordering::SeqCst), 2);
 
-    // Subcase B: Quota cap visibility under slow sync flush (`quota_requests=1`, `max_concurrency=1`):
-    // Next serial request MUST be rejected with 429 BEFORE touching upstream while Req 1 flush is still blocked!
     gate_open.store(false, Ordering::SeqCst);
     let hits_before_cap = upstream_hits.load(Ordering::SeqCst);
     let cap_resp1 = app
@@ -957,7 +941,6 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
     assert_eq!(upstream_hits.load(Ordering::SeqCst), hits_before_cap + 1);
     assert_eq!(handover.in_flight_count(), 1);
 
-    // Slow DB flush is STILL blocked, yet sequential Request 2 MUST immediately see quota exhausted (429) and skip upstream!
     let cap_resp2 = app
         .clone()
         .oneshot(
@@ -989,8 +972,6 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
     );
     assert_eq!(billing_done.load(Ordering::SeqCst), 3);
 
-    // Subcase C: Streaming SSE reaches EOF & frees concurrency permit BEFORE slow billing finishes,
-    // while keeping InflightGuard alive until billing finishes!
     gate_open.store(false, Ordering::SeqCst);
     let t_stream = std::time::Instant::now();
     let stream_resp = app
@@ -1050,7 +1031,6 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
     );
     assert_eq!(billing_done.load(Ordering::SeqCst), 4);
 
-    // Subcase D: Non-streaming error arm with non-zero usage also respects deadline, frees permit, and finishes billing!
     gate_open.store(false, Ordering::SeqCst);
     let t3 = std::time::Instant::now();
     let resp3 = app
@@ -1328,7 +1308,6 @@ pub(crate) async fn native_gap_pre_commit_deadline_bounds_slow_auth_and_slow_con
             .unwrap()
     };
 
-    // Subcase A: Slow auth lookup (> total_retry_deadline_ms) must return 504 with zero upstream dispatches.
     auth_concrete.auth_delay_ms.store(400, Ordering::SeqCst);
     auth_concrete.conc_delay_ms.store(0, Ordering::SeqCst);
     let t_auth = std::time::Instant::now();
@@ -1342,7 +1321,6 @@ pub(crate) async fn native_gap_pre_commit_deadline_bounds_slow_auth_and_slow_con
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
     assert_eq!(engine.health().active_leases, 0);
 
-    // Subcase B: Slow concurrency permit acquisition (> total_retry_deadline_ms) must return 504 with zero upstream dispatches.
     auth_concrete.auth_delay_ms.store(0, Ordering::SeqCst);
     auth_concrete.conc_delay_ms.store(400, Ordering::SeqCst);
     let t_conc = std::time::Instant::now();
@@ -1356,7 +1334,6 @@ pub(crate) async fn native_gap_pre_commit_deadline_bounds_slow_auth_and_slow_con
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
     assert_eq!(engine.health().active_leases, 0);
 
-    // Subcase C: Normal fast control dispatches once cleanly.
     auth_concrete.auth_delay_ms.store(0, Ordering::SeqCst);
     auth_concrete.conc_delay_ms.store(0, Ordering::SeqCst);
     let resp_ok = app.oneshot(send_req()).await.unwrap();

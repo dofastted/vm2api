@@ -1,11 +1,3 @@
-//! MISC2 (A16): `GET /api/panel/vms/:id/diagnose` = `diagnoseSlotServices(vm, { projectRoot,
-//! routing, watchdog, internal })` (slot-recovery.mjs:400). Read-only: never starts, restarts or
-//! writes anything.
-//!
-//! Checks in Node's order: `record` (:136), `credential` (:142), [node slots: the cluster link /
-//! relay], `egress` (:202), `container` (:244), `kernel` (:285), `watchdog` (:362), `schedule`
-//! (:375); `first_failure` = the first `error`.
-
 use crate::cp_wire::host::HostPlane;
 use crate::cp_wire::probe::HelperCheck;
 use crate::cp_wire::slots::{HostEgress, SlotPlane};
@@ -16,48 +8,29 @@ use vm2_proxyprobe::probe::EgressHelper as _;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
 
-/// What the checks read besides the record.
 #[derive(Clone, Debug, Default)]
 pub struct Facts {
-    /// `slotEngine(vm, routing)`.
     pub engine: String,
-    /// `vmHasSchedulableCredential(vm, projectRoot)`.
     pub has_credential: bool,
-    /// `isCredentialRefreshFailed({ vm, now })`.
     pub refresh_failed: bool,
-    /// The exit's helper (`egressListening(projectRoot, proxy.id)`: `{ ok, reason, pending }`), or
-    /// the local row's masquerade network (`localEgressStatus(proxy)`: `{ ok }` / null).
     pub egress: Value,
-    /// File name of the resolved exit helper program (`kin-proxy`, or a custom program).
     pub egress_bin: String,
-    /// `inspectSlotContainer(vm)` (`{ exists, running, restarting, restart_count, status,
-    /// exit_code, oom_killed, error, finished_at, log_tail }`).
     pub container: Value,
-    /// `rustKernelHealth(exec, { timeoutMs: 1500 })`.
     pub kernel_health: Value,
-    /// `kernelFaults.get(vm.id)`.
     pub fault: Option<String>,
-    /// `watchdog.restartsInWindow(vm.id)`.
     pub restarts: usize,
-    /// Node slots: the link / relay checks (already in Node's shape) and whether SSH is down
-    /// (`data_path === 'direct'`); `None` for a control-plane slot.
     pub node: Option<NodeFacts>,
-    /// Admin caller (raw, secret-masked text allowed).
     pub internal: bool,
-    /// Host-first Codex slot (`usesHostCodexRuntime`): no Docker/KVM container required.
     pub host_codex: bool,
 }
 
-/// The cluster half of a node slot's diagnosis.
 #[derive(Clone, Debug, Default)]
 pub struct NodeFacts {
     pub checks: Vec<Value>,
     pub ssh_unavailable: bool,
-    /// The node's exit container (`{ exists, running, status }`), `None` = not inspected.
     pub remote_egress: Option<Value>,
 }
 
-/// `check(id, label, status, code, message, detail)`.
 pub fn check(
     id: &str,
     label: &str,
@@ -98,7 +71,6 @@ fn s(v: Option<&Value>) -> String {
     }
 }
 
-/// `String(n)` for the numbers these messages carry.
 fn js_num(n: f64) -> String {
     if n.is_finite() && n.fract() == 0.0 && n.abs() < 1e21 {
         format!("{}", n as i64)
@@ -125,26 +97,19 @@ static RE_URL_AUTH: LazyLock<regex::Regex> =
 static RE_AUTH: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?i)((?:bearer|basic)\s+)[A-Za-z0-9_.~+/=\-]+").expect("re")
 });
-// A Cookie header is a `;`-separated list of `name=value` pairs, and a pair's value may itself
-// be quoted (RFC 6265 `name="value"`): the whole header value is masked, not just up to the
-// first pair or the first quote (#4635 review P2-3). The key, then [`cookie_value_span`].
 static RE_COOKIE_KEY: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r#"(?i)\\?["']?(?:set-)?cookie\\?["']?\s*[:=]\s*"#).expect("re")
 });
-// A cookie value without an enclosing quote: plain octets and quoted pair values (`="…"`, or
-// `=\"…\"` inside an escaped JSON string). An apostrophe is a valid cookie octet.
 static RE_COOKIE_BARE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r#"^(?:=\\*"[^"\\\r\n]*\\*"|[^"\r\n\\])+"#).expect("re"));
-// `\\?` before each quote: kernel and upstream errors often embed a body as an escaped JSON
-// string (`\"refresh_token\":\"…\"`); the value stops at the escaping backslash.
+// Match optional backslash before quotes for escaped JSON embedded in error strings.
 static RE_SECRET: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
         r#"(?i)(\\?["']?(?:[a-z_]*token|\brt|api[_-]?key|secret|password|passwd|authorization|cookie|session[_-]?key)\\?["']?\s*[:=]\s*\\?["']?)[^"'\s,;&}\\]+"#,
     )
     .expect("re")
 });
-// JSON strings may contain whitespace, delimiters and escaped quotes. Process them before
-// the unquoted key/value matcher, including a JSON object embedded in an error string.
+// Run JSON password regex before the unquoted matcher so embedded JSON strings stay intact.
 static RE_JSON_PASSWORD: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
         r#"(?i)(\\?"(?:password|passwd)\\?"\s*:\s*)(?:"(?:[^"\\]|\\.)*"|\\"[^\r\n]*?\\")"#,
@@ -154,8 +119,6 @@ static RE_JSON_PASSWORD: LazyLock<regex::Regex> = LazyLock::new(|| {
 static RE_SK: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)(?-u:\b)sk-[A-Za-z0-9_\-]{6,}").expect("re"));
 
-/// `redactSecrets(text)` (slot-recovery.mjs:51), masking more than Node: values inside escaped
-/// JSON and every pair of a Cookie header.
 pub fn redact_secrets(text: &str) -> String {
     let t = RE_URL_AUTH.replace_all(text, "${1}***@");
     let t = RE_AUTH.replace_all(&t, "${1}***");
@@ -165,8 +128,6 @@ pub fn redact_secrets(text: &str) -> String {
     RE_SK.replace_all(&t, "sk-***").into_owned()
 }
 
-/// Mask the value of every Cookie / Set-Cookie header or field in `text`, keeping the quote it
-/// opens with.
 fn redact_cookie_values(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -184,13 +145,8 @@ fn redact_cookie_values(text: &str) -> String {
     out
 }
 
-/// The quote a cookie value opens with (`"`, `'`, or one of them escaped once, as in an escaped
-/// JSON string) and the length of the value after it. A quoted value ends at the same quote not
-/// escaped any further (a quote inside it, around a pair value, is escaped one level deeper) or
-/// at the end of the line; a bare value is [`RE_COOKIE_BARE`].
 fn cookie_value_span(value: &str) -> (&str, usize) {
-    // An apostrophe may start the cookie name and occur again inside its value. There is no
-    // unambiguous closing apostrophe in a raw HTTP header, so mask through the line break.
+    // Apostrophes are valid cookie octets, so mask to line break when no unambiguous closing quote exists.
     if value.starts_with('\'') {
         return ("", value.find(['\r', '\n']).unwrap_or(value.len()));
     }
@@ -213,7 +169,6 @@ fn cookie_value_span(value: &str) -> (&str, usize) {
     (&value[..quote.len()], line_end)
 }
 
-/// `recordCheck(vm)`.
 pub fn record_check(vm: &Value) -> Value {
     let status = s(vm.get("status")).to_lowercase();
     match status.as_str() {
@@ -247,9 +202,6 @@ pub fn record_check(vm: &Value) -> Value {
     }
 }
 
-/// `vmHasSchedulableCredential(vm, projectRoot)` (vm-registry.mjs:758-770):
-/// Codex slots check `codex-credentials.json` (`accounts[0]`) and `vm.codex`; Claude slots check
-/// `vm.claude`, then an unexpired access token or no recorded refresh failure.
 pub fn vm_has_schedulable_credential(project_root: &Path, vm: &Value, now: f64) -> bool {
     if vm2_slot::kind::is_codex_vm(&from_serde(vm)) {
         return crate::cp_routes::vm_codex::has_codex_credential(project_root, vm);
@@ -264,8 +216,6 @@ pub fn vm_has_schedulable_credential(project_root: &Path, vm: &Value, now: f64) 
     !vm2_panel::handlers::slots::availability::credential_refresh_failed_for_vm(vm, now)
 }
 
-/// `isCredentialRefreshFailed({ vm, now })` scoped to the slot's real platform so a Codex slot's
-/// `vm.claude` stub (`refresh_error: "credential_required"`) is never misread.
 pub fn vm_credential_refresh_failed(vm: &Value, now: f64) -> bool {
     if vm2_slot::kind::is_codex_vm(&from_serde(vm)) {
         if vm.pointer("/codex/refresh_error").and_then(Value::as_str) == Some("oauth_revoked") {
@@ -284,7 +234,6 @@ pub fn vm_credential_refresh_failed(vm: &Value, now: f64) -> bool {
     vm2_panel::handlers::slots::availability::credential_refresh_failed_for_vm(vm, now)
 }
 
-/// `credentialCheck(vm, projectRoot)`.
 pub fn credential_check(has_credential: bool, refresh_failed: bool) -> Value {
     if has_credential {
         return check(
@@ -317,7 +266,6 @@ pub fn credential_check(has_credential: bool, refresh_failed: bool) -> Value {
     }
 }
 
-/// `hasBoundExit(proxy)` (egress.mjs:257).
 pub fn has_bound_exit(proxy: Option<&Value>) -> bool {
     let js = proxy.map(vm2_slot::json_bridge::from_serde);
     if vm2_slot::naming::is_local_egress_proxy(js.as_ref()) {
@@ -332,7 +280,6 @@ pub fn has_bound_exit(proxy: Option<&Value>) -> bool {
     truthy(p.get("host")) && truthy(p.get("port"))
 }
 
-/// `egressCheck(vm, projectRoot, probes, { sshUnavailable })` for a Claude slot.
 pub fn egress_check(vm: &Value, f: &Facts, ipv6_enabled: bool) -> Value {
     const LABEL: &str = "出口代理 / 出口桥";
     let proxy = vm.get("proxy");
@@ -473,7 +420,6 @@ pub fn egress_check(vm: &Value, f: &Facts, ipv6_enabled: bool) -> Value {
     )
 }
 
-/// `inspectSlotContainer(vm)` from an Engine inspect answer (`None` = no such container).
 pub fn container_state(info: Option<&Value>) -> Value {
     let Some(info) = info else {
         return json!({ "exists": false, "running": false });
@@ -505,7 +451,6 @@ pub fn container_state(info: Option<&Value>) -> Value {
     })
 }
 
-/// `containerCheck(vm, probes, internal)`.
 pub fn container_check(st: &Value, internal: bool) -> Value {
     const LABEL: &str = "槽位容器";
     if truthy(st.get("running")) {
@@ -581,7 +526,6 @@ pub fn container_check(st: &Value, internal: bool) -> Value {
     )
 }
 
-/// `rustKernelBusy(health)` (rust-kernel-client.mjs:1079).
 pub fn rust_kernel_busy(h: &Value) -> bool {
     if !vm2_kernelops::health::process_up(h) {
         return false;
@@ -616,7 +560,6 @@ pub fn rust_kernel_busy(h: &Value) -> bool {
     pid.is_finite() && pid > 0.0
 }
 
-/// `kernelCheck(vm, projectRoot, engine, hasCredential, probes, internal)`.
 pub fn kernel_check(engine: &str, has_credential: bool, health: &Value, internal: bool) -> Value {
     const LABEL: &str = "推理内核";
     if engine == "codex" {
@@ -630,8 +573,7 @@ pub fn kernel_check(engine: &str, has_credential: bool, health: &Value, internal
             if let Some(st) = health.get("status") {
                 detail.insert("status".into(), st.clone());
             }
-            // #4550: the shared daemon does not know the account, but a live per-slot kernel
-            // serves the slot. Not a failure; show the real mode and the missing registration.
+            // Shared daemon 404 served by a live per-slot fallback is a warning, not a failure.
             if let Some(missing) = health.get("shared_account").and_then(Value::as_str) {
                 let configured = health
                     .get("configured_mode")
@@ -860,7 +802,6 @@ pub fn kernel_check(engine: &str, has_credential: bool, health: &Value, internal
     )
 }
 
-/// `watchdogCheck(vm, engine, watchdog, internal)`.
 pub fn watchdog_check(engine: &str, fault: Option<&str>, restarts: usize, internal: bool) -> Value {
     const LABEL: &str = "自动恢复";
     if engine != "rust" {
@@ -901,7 +842,6 @@ pub fn watchdog_check(engine: &str, fault: Option<&str>, restarts: usize, intern
     check("watchdog", LABEL, "ok", None, "无故障记录".into(), None)
 }
 
-/// `scheduleCheck(vm)`.
 pub fn schedule_check(vm: &Value) -> Value {
     if vm.get("schedulable") != Some(&Value::Bool(false)) {
         return check("schedule", "调度", "ok", None, "参与调度".into(), None);
@@ -922,7 +862,6 @@ pub fn schedule_check(vm: &Value) -> Value {
     )
 }
 
-/// The diagnosis document (without `checked_at`, which the caller stamps).
 pub fn diagnose(vm: &Value, f: &Facts, ipv6_enabled: bool) -> Value {
     let credential_available = f.has_credential && (f.engine != "codex" || !f.refresh_failed);
     let mut checks = vec![
@@ -994,8 +933,6 @@ pub fn diagnose(vm: &Value, f: &Facts, ipv6_enabled: bool) -> Value {
     })
 }
 
-/// The same judgement the proxy probe makes: the helper is a container or a process as the
-/// executor runs it, and it must be listening.
 async fn check_local_egress_helper(
     runner: Arc<HostEgress>,
     project_root: &str,
@@ -1018,10 +955,6 @@ async fn check_local_egress_helper(
     }
 }
 
-/// The Codex kernel fact for [`kernel_check`]: health of the kernel actually serving the slot
-/// ([`crate::codex_supervisor::CodexKernelSupervisor::diagnose_kernel`], read-only). `mode` is the
-/// serving kernel's mode; `configured_mode` / `shared_account` are set when a shared-mode slot the
-/// shared daemon does not know (`404`) is served by a per-slot kernel (#4550).
 pub async fn codex_kernel_health(
     sup: &crate::codex_supervisor::CodexKernelSupervisor,
     vm_id: &str,
@@ -1029,9 +962,6 @@ pub async fn codex_kernel_health(
     codex_kernel_health_with_runtime_socket(sup, vm_id, None).await
 }
 
-/// Like [`codex_kernel_health`], resolving the slot's explicit socket in the same precedence as
-/// inference (`vm.kernel_socket` -> `vm.runtime.codex_kernel_socket`) so an aliased shared socket
-/// is rejected as a per-slot fallback and custom per-slot sockets are probed directly.
 pub async fn codex_kernel_health_for_vm(
     sup: &crate::codex_supervisor::CodexKernelSupervisor,
     vm: &Value,
@@ -1091,8 +1021,6 @@ async fn codex_kernel_health_with_runtime_socket(
     out
 }
 
-/// Gather live container, egress, kernel, and watchdog facts from [`SlotPlane`] and [`HostPlane`]
-/// and produce the full Node-parity diagnosis document (with `checked_at`).
 pub async fn diagnose_slot(
     slots: &SlotPlane,
     host: &HostPlane,
@@ -1106,9 +1034,8 @@ pub async fn diagnose_slot(
     } else {
         "rust"
     };
-    // Only the pool config is read: a bounded read that answers the last copy while the prober or
-    // an exit write holds `ctl` across its PostgreSQL save (an unbounded wait here made a diagnose
-    // take 5.5-6 s in the 2.0.233 cutover; Node reads its in-memory pool).
+    // Use bounded cached read so diagnose does not stall behind a prober/exit write holding `ctl`
+    // across PostgreSQL persistence.
     let ipv6 = slots
         .proxies
         .pool_copy(vm2_panel::handlers::proxies::POOL_READ_WAIT)
@@ -1264,8 +1191,6 @@ pub async fn diagnose_slot(
 #[cfg(test)]
 mod tests {
 
-    /// P2-3 (#4649 review): a single quote is a legal cookie octet (RFC 6265 `cookie-octet`);
-    /// the mask must not stop at it and leave the rest of the value in the clear.
     #[test]
     fn redact_secrets_masks_a_cookie_value_past_a_single_quote() {
         for text in [
@@ -1289,9 +1214,6 @@ mod tests {
             .unwrap()
     }
 
-    /// P2-3 (#4635 review): Cookie values in quoted form are masked pair by pair, including each
-    /// value quoted on its own (`name="value"`, RFC 6265 `cookie-value = DQUOTE *cookie-octet
-    /// DQUOTE`), where the mask used to stop at the first quote and leak every value.
     #[test]
     fn redact_secrets_masks_every_pair_of_a_quoted_cookie() {
         for text in [
@@ -1311,10 +1233,8 @@ mod tests {
         }
     }
 
-    /// #4550: the five Codex kernel states `kernel_check` must keep apart.
     #[test]
     fn codex_kernel_check_tells_per_slot_fallback_from_a_down_kernel() {
-        // 1. Shared account registered and healthy.
         let c = kernel_check(
             "codex",
             true,
@@ -1325,7 +1245,6 @@ mod tests {
         assert_eq!(c["code"], Value::Null);
         assert_eq!(c["detail"]["mode"], "shared");
 
-        // 2. Shared account registered but unhealthy.
         let c = kernel_check(
             "codex",
             true,
@@ -1335,7 +1254,6 @@ mod tests {
         assert_eq!(c["status"], "error");
         assert_eq!(c["code"], "codex_kernel_unhealthy");
 
-        // 3. Shared account 404, a live per-slot kernel serves the slot: warn, real mode shown.
         let c = kernel_check(
             "codex",
             true,
@@ -1355,7 +1273,6 @@ mod tests {
         assert_eq!(c["detail"]["shared_account"], "account_unknown");
         assert!(c["message"].as_str().unwrap().contains("独立内核"));
 
-        // 4. Shared account 404 and no live per-slot kernel: still a failure.
         let c = kernel_check(
             "codex",
             true,
@@ -1371,7 +1288,6 @@ mod tests {
         assert_eq!(c["status"], "error");
         assert_eq!(c["code"], "codex_kernel_unhealthy");
 
-        // 5. Credentialed, untracked slot with shared 404 and no live per-slot listener -> idle warn.
         let c = kernel_check(
             "codex",
             true,
@@ -1390,7 +1306,6 @@ mod tests {
         assert_eq!(c["detail"]["mode"], "shared");
         assert_eq!(c["detail"]["shared_account"], "account_unknown");
 
-        // 6. No credential imported: the kernel is not expected to hold the account (skip, never idle).
         let c = kernel_check(
             "codex",
             false,
@@ -1418,7 +1333,6 @@ mod tests {
         }
     }
 
-    /// Compose runs each exit's helper in its own container and writes no `egress.pid`.
     #[tokio::test]
     async fn helper_container_without_pid_file_is_reported_running() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1461,7 +1375,6 @@ mod tests {
         std::fs::remove_dir_all(tmp).unwrap();
     }
 
-    /// The full document: a per-slot fallback is not the first failure (#4550 repro).
     #[test]
     fn codex_per_slot_fallback_does_not_fail_the_diagnosis() {
         let vm = json!({
@@ -1517,8 +1430,6 @@ mod tests {
         let root = dir.as_path();
         let now = 1_700_000_000_000.0;
 
-        // 1. Codex slot without Codex credentials, even with vm.claude stub:
-        //    must report no_credential (NOT credential_refresh_failed from vm.claude stub).
         let no_cred_vm = json!({
             "id": "vm-cx-diag",
             "status": "running",
@@ -1547,7 +1458,6 @@ mod tests {
         assert_eq!(find_check(&doc, "credential")["status"], "error");
         assert_eq!(find_check(&doc, "credential")["code"], "no_credential");
 
-        // 2. Codex slot with vm.codex.refresh_error = oauth_revoked and no tokens -> credential_refresh_failed
         let revoked_vm = json!({
             "id": "vm-cx-diag",
             "status": "running",
@@ -1577,7 +1487,6 @@ mod tests {
             "credential_refresh_failed"
         );
 
-        // 3. Codex slot with codex-credentials.json -> credential check is ok
         crate::cp_routes::vm_codex::write_codex_accounts(
             root,
             "vm-cx-diag",

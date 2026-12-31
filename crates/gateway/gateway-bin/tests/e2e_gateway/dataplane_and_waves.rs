@@ -59,7 +59,6 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_and_logs()
     engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm, NodeType::ApiEndpoint]);
     let future_reset = ((engine.now_ms() / 1000) + 3600).to_string();
 
-    // 1. Real local mock Anthropic SSE upstream server
     let reset_for_srv = future_reset.clone();
     let mock_upstream = Router::new().route(
         "/v1/messages",
@@ -105,7 +104,6 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_and_logs()
         let _ = axum::serve(up_listener, mock_upstream).await;
     });
 
-    // 2. Open fully wired Phase 1 runtime & seed PostgreSQL
     let raw_key = "sk-e2e-live-key-001";
     let token = "tok_e2e_secret".to_owned();
     let cfg = GatewayConfig {
@@ -117,7 +115,6 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_and_logs()
         pg_pool_max: 4,
         scheduler_token_file: data_dir.join("run").join("scheduler.token"),
         internal_token: token.clone(),
-        // These tests push their own snapshots. The minimal schema cannot feed the Rust topology controller.
         external_topology: true,
         ..Default::default()
     };
@@ -134,7 +131,6 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_and_logs()
         .expect("refresh api endpoints");
     wired.store.risk.refresh_all().await.expect("refresh risk");
 
-    // 3. Bootstrap SchedulerEngine with `api_endpoint:ep1`
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-e2e"),
         role: Role::Leader,
@@ -193,7 +189,6 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_and_logs()
         ..Default::default()
     });
 
-    // 4. Dispatch real `POST /v1/messages` through `gateway-bin`
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     let state = GatewayHttpState::new(handover, Some(wired.dataplane.clone()));
     let app = build_gateway_router(state);
@@ -236,11 +231,9 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_and_logs()
     );
     assert!(sse_text.contains("message_stop"));
 
-    // Allow stream background task to settle lease + enqueue log + billing delta
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(engine.health().active_leases, 0, "zero ghost leases");
 
-    // 5. Verify live DataPlane passive quota write-back AND single-writer protection
     engine.update_telemetry_from(
         TelemetrySource::ControlPlane,
         TelemetryBatchRequest {
@@ -264,7 +257,6 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_and_logs()
         ep1.quota_util_5h_pct
     );
 
-    // 6. Drain LogSink & Billing -> verify PostgreSQL persistence
     wired.stop_background_jobs();
     let _ = wired.store.auth.drain_billing().await.unwrap();
     let _ = wired
@@ -370,7 +362,6 @@ async fn check_endpoint_protocols(base: &str, master: &str, pg: &TestPg) {
     assert_eq!(row.get::<_, &str>("name"), "original");
     assert_eq!(row.get::<_, &str>("protocol"), "openai");
 
-    // A restored value must not block a patch that omits protocol.
     db.execute(
         "UPDATE api_endpoints SET protocol = 'legacy' WHERE id = $1",
         &[&id],
@@ -392,15 +383,12 @@ async fn check_endpoint_protocols(base: &str, master: &str, pg: &TestPg) {
     }
 }
 
-/// An account behind an IPv6 exit: the usage query, the model sync and the reset-card query dial
-/// the exit while the pool allows IPv6, and never while it does not.
 #[cfg(unix)]
 async fn check_ipv6_exit_reads(base: &str, master: &str, root: &std::path::Path) {
     let exit = TcpListener::bind("[::1]:0").await.unwrap();
     let port = exit.local_addr().unwrap().port();
     let dials = Arc::new(AtomicUsize::new(0));
     let seen = dials.clone();
-    // Counts the dial, then hangs up: nothing leaves this host.
     let exit = tokio::spawn(async move {
         while let Ok((stream, _)) = exit.accept().await {
             seen.fetch_add(1, Ordering::SeqCst);
@@ -431,7 +419,6 @@ async fn check_ipv6_exit_reads(base: &str, master: &str, root: &std::path::Path)
     .unwrap();
 
     let client = reqwest::Client::new();
-    // `(path, status, whether the exit was dialled)` of each read.
     let read_all = async || {
         let mut out = Vec::new();
         for path in [
@@ -479,7 +466,6 @@ pub(crate) async fn real_kin_gateway_binary_bluegreen_signals() {
     let data_dir = tmp.path.join("data");
     fs::create_dir_all(&data_dir).unwrap();
 
-    // Explicit `VM2API_DB_DRIVER=sqlite` must fail closed with clear v2.0.0 removal error.
     let sqlite_reject = Command::new(env!("CARGO_BIN_EXE_kin-gateway"))
         .env("VM2API_DB_DRIVER", "sqlite")
         .env("KIN_PROJECT_ROOT", &tmp.path)
@@ -497,7 +483,6 @@ pub(crate) async fn real_kin_gateway_binary_bluegreen_signals() {
         "expected stderr to explain SQLite removal in v2.0.0, got: {reject_stderr}"
     );
 
-    // A setting that asks for Node is refused before the port is bound.
     let node_reject = Command::new(env!("CARGO_BIN_EXE_kin-gateway"))
         .env("KIN_CONTROL_PLANE", "node")
         .env("KIN_PROJECT_ROOT", &tmp.path)
@@ -512,12 +497,10 @@ pub(crate) async fn real_kin_gateway_binary_bluegreen_signals() {
         "expected the setting to be named, got: {reject_stderr}"
     );
 
-    // The signal walk-through below boots the whole gateway, which needs PostgreSQL.
     let Some(pg) = TestPg::open("real_bin").await else {
         return;
     };
 
-    // Reserve a free port for kin-gateway
     let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gw_port = probe.local_addr().unwrap().port();
     drop(probe);
@@ -545,7 +528,6 @@ pub(crate) async fn real_kin_gateway_binary_bluegreen_signals() {
     let stdout = child.stdout.take().unwrap();
     let mut lines = BufReader::new(stdout).lines();
 
-    // Wait for `vm2api-started` and `standby-warm`
     let mut saw_started = false;
     let mut saw_warm = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -567,7 +549,6 @@ pub(crate) async fn real_kin_gateway_binary_bluegreen_signals() {
     let client = reqwest::Client::new();
     let base = format!("http://127.0.0.1:{gw_port}");
 
-    // Standby `/healthz` reports `role="standby"`
     let h1: Value = client
         .get(format!("{base}/healthz"))
         .send()
@@ -578,7 +559,6 @@ pub(crate) async fn real_kin_gateway_binary_bluegreen_signals() {
         .unwrap();
     assert_eq!(h1["role"], "standby");
 
-    // Send SIGUSR2 -> activate standby -> leader
     unsafe {
         assert_eq!(libc::kill(pid, libc::SIGUSR2), 0);
     }
@@ -610,7 +590,6 @@ pub(crate) async fn real_kin_gateway_binary_bluegreen_signals() {
     check_endpoint_protocols(&base, &master, &pg).await;
     check_ipv6_exit_reads(&base, &master, &tmp.path).await;
 
-    // Telemetry short-circuit works
     let t_resp: Value = client
         .post(format!(
             "{base}/api/claude_code/organizations/metrics_enabled"
@@ -623,11 +602,9 @@ pub(crate) async fn real_kin_gateway_binary_bluegreen_signals() {
         .unwrap();
     assert_eq!(t_resp["metrics_logging_enabled"], true);
 
-    // The internal token is published for local tools.
     let token_file = data_dir.join("run").join("scheduler.token");
     assert_eq!(std::fs::read_to_string(token_file).unwrap(), token);
 
-    // Send SIGUSR1 -> handover-jobs-stopped + handover-released + role=draining
     unsafe {
         assert_eq!(libc::kill(pid, libc::SIGUSR1), 0);
     }
@@ -659,7 +636,6 @@ pub(crate) async fn real_kin_gateway_binary_bluegreen_signals() {
         .unwrap();
     assert_eq!(h3["role"], "draining");
 
-    // Send SIGTERM -> graceful exit 0
     unsafe {
         assert_eq!(libc::kill(pid, libc::SIGTERM), 0);
     }
@@ -688,7 +664,6 @@ pub(crate) async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streami
     )
     .unwrap();
 
-    // Mock upstream with a gate channel so test can hold stream #1 open while checking concurrency + inflight!
     let (release_tx, release_rx) = tokio::sync::watch::channel(false);
     let mock_upstream = Router::new().route(
         "/v1/messages",
@@ -764,7 +739,6 @@ pub(crate) async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streami
     let state = GatewayHttpState::new(Arc::clone(&handover), Some(wired.dataplane.clone()));
     let app = build_gateway_router(state);
 
-    // 1. Disabled API key -> 403 api_key_disabled
     let dis_resp = app
         .clone()
         .oneshot(
@@ -782,7 +756,6 @@ pub(crate) async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streami
         .unwrap();
     assert_eq!(dis_resp.status(), StatusCode::FORBIDDEN);
 
-    // 2. Blocked client (OpenClaw tool) -> 403 client_blocked
     let blk_resp = app
         .clone()
         .oneshot(
@@ -803,7 +776,6 @@ pub(crate) async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streami
         serde_json::from_slice(&blk_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(blk_json["error"]["code"], "client_blocked");
 
-    // 3. Open streaming request #1 (max_concurrency=1) -> holds both InflightGuard AND ConcurrencyPermit
     let resp1 = app
         .clone()
         .oneshot(
@@ -827,7 +799,6 @@ pub(crate) async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streami
         "InflightGuard must remain held while SSE stream is open"
     );
 
-    // 4. Concurrent request #2 on same key (max_concurrency=1) -> 429 concurrency_limit_exceeded
     let resp2 = app
         .clone()
         .oneshot(
@@ -848,7 +819,6 @@ pub(crate) async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streami
         serde_json::from_slice(&resp2.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(r2_json["error"]["code"], "concurrency_limit_exceeded");
 
-    // 5. Release stream #1 and consume body -> both InflightGuard and ConcurrencyPermit drop cleanly
     let _ = release_tx.send(true);
     let body1 = resp1.into_body().collect().await.unwrap().to_bytes();
     assert!(String::from_utf8_lossy(&body1).contains("message_stop"));
@@ -858,7 +828,6 @@ pub(crate) async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streami
         "InflightGuard must release after SSE EOF"
     );
 
-    // 6. Request #3 now succeeds cleanly because ConcurrencyPermit was released
     let resp3 = app
         .clone()
         .oneshot(
@@ -1045,7 +1014,6 @@ pub(crate) async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_key, &format!("http://{up_addr}")).await;
-    // Configure tight USD quota ($0.0005 < 120 in + 42 out Sonnet cost $0.00099) & allowed_models
     {
         let client = pg.pool.get().await.unwrap();
         client
@@ -1059,7 +1027,6 @@ pub(crate) async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and
     let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
         .await
         .expect("open wired runtime");
-    // Stop periodic billing flusher so PostgreSQL update can ONLY happen via force_sync_flush!
     wired.stop_background_jobs();
     wired
         .store
@@ -1131,7 +1098,6 @@ pub(crate) async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and
     let state = GatewayHttpState::new(Arc::clone(&handover), Some(wired.dataplane.clone()));
     let app = build_gateway_router(state);
 
-    // 1. P1-3: disallowed model is rejected by SchedulerEngine before touching upstream
     let disallowed_resp = app
         .clone()
         .oneshot(
@@ -1154,8 +1120,6 @@ pub(crate) async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and
     );
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
 
-    // 2. P1-3 + P0-2 + P0-1: spoofed `x-vm2api-pool` header is ignored (routes to bound `__virtual_claude__`),
-    //    internal `kin_provider_result` frame is stripped, and USD spend hits quota -> immediate sync flush!
     let ok_resp = app
         .clone()
         .oneshot(
@@ -1191,11 +1155,9 @@ pub(crate) async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and
     );
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
 
-    // Allow background stream pump to finish synchronous flush (periodic flusher is stopped!)
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(engine.health().active_leases, 0);
 
-    // Verify immediate PostgreSQL persistence WITHOUT calling `drain_billing()`!
     let persisted_quota_used: f64 = {
         let client = pg.pool.get().await.unwrap();
         client
@@ -1209,7 +1171,6 @@ pub(crate) async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and
         "force_sync_flush must persist USD quota_used > 0.0005 immediately, got {persisted_quota_used}"
     );
 
-    // 3. P0-1: immediately subsequent request is blocked 429 quota_exhausted (cache invalidated, zero oversell)
     let exhausted_resp = app
         .clone()
         .oneshot(
@@ -1267,9 +1228,7 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
     )
     .unwrap();
 
-    // 1. Real UDS mock `kin-codex-kernel` on `data/run/codex-kernel.sock`
     let codex_sock = run_dir.join("codex-kernel.sock");
-    // Implicit WS replay verifies the previous turn's account against the live VM inventory.
     let vms = tmp.path.join("vms");
     fs::create_dir_all(&vms).unwrap();
     fs::write(
@@ -1343,7 +1302,6 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
         }
     });
 
-    // 2. Real UDS mock `CRAGGemini` on `data/run/craggemini.sock`
     let gemini_sock = run_dir.join("craggemini.sock");
     let gemini_captured = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let gemini_cap_srv = Arc::clone(&gemini_captured);
@@ -1385,7 +1343,6 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
         }
     });
 
-    // 3. Real HTTP mock Anthropic upstream for cross-protocol `OpenAI Chat -> Anthropic` + `count_tokens`
     let ant_ct_hits = Arc::new(AtomicUsize::new(0));
     let ant_ct_hits_srv = Arc::clone(&ant_ct_hits);
     let mock_anthropic = Router::new()
@@ -1433,7 +1390,6 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
         let _ = axum::serve(ant_listener, mock_anthropic).await;
     });
 
-    // 4. Wire full runtime & bootstrap SchedulerEngine with Claude, Codex, and Gemini pools
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
 
@@ -1453,7 +1409,6 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_key, &format!("http://{ant_addr}")).await;
-    // Remove strict single-pool binding so the key can route across Claude, Codex, and Gemini virtual pools
     {
         let client = pg.pool.get().await.unwrap();
         client
@@ -1467,7 +1422,6 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
     let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
         .await
         .expect("open wave3 runtime");
-    // Clear cached API key after unbinding pool
     wired
         .store
         .cache
@@ -1642,8 +1596,6 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
     let state = GatewayHttpState::new(Arc::clone(&handover), Some(wired.dataplane.clone()));
     let app = build_gateway_router(state.clone());
 
-    // A) `zstd`-compressed `POST /v1/responses` + NativeRedactor scrub + SseRedactionRestorer restore!
-    // A short tool-free request would be an ephemeral probe and skip sticky writes.
     let raw_responses_json = r#"{"model":"gpt-5.4","stream":true,"tools":[{"type":"function","name":"status"}],"instructions":"Follow repo rules","input":"Check SECRET_TOKEN_XYZ999 status"}"#;
     let zstd_compressed = zstd::stream::encode_all(raw_responses_json.as_bytes(), 1).unwrap();
     let (_, mut scheduler_events) = engine.subscribe_events(None).unwrap();
@@ -1683,18 +1635,15 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
             .to_vec(),
     )
     .unwrap();
-    // #22 Iron Law 1: `/v1/responses` MUST NEVER emit `data: [DONE]`!
     assert!(
         !z_sse.contains("[DONE]"),
         "Responses SSE must NEVER emit [DONE]: {z_sse}"
     );
-    // Secret placeholder was restored in SSE output!
     assert!(
         z_sse.contains("Echoed Check SECRET_TOKEN_XYZ999 status"),
         "expected SseRedactionRestorer to restore secret in stream, got: {z_sse}"
     );
     assert!(!z_sse.contains("KIN_REDACT"));
-    // Verify upstream Codex kernel never saw raw `SECRET_TOKEN_XYZ999`!
     {
         let caps = codex_captured.lock().unwrap();
         assert_eq!(caps.len(), 1);
@@ -1707,7 +1656,6 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
         );
     }
 
-    // An installation sent on one WS turn must not be inherited by the next turn.
     let (ws_task, mut socket, _) = open_warmed_responses_ws(state, raw_key).await;
     let installation = "11111111-2222-4333-8444-555555555555";
     for metadata in [json!({"x-codex-installation-id": installation}), json!({})] {
@@ -1732,7 +1680,6 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
     assert_responses_ws_close_reply(socket).await;
     ws_task.abort();
 
-    // B) Cross-protocol `POST /v1/chat/completions` -> Claude `claude-sonnet-4-6`!
     let chat_resp = app
         .clone()
         .oneshot(
@@ -1765,9 +1712,6 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
         "OpenAI Chat SSE must end with data: [DONE]: {chat_sse}"
     );
 
-    // C) Gemini `:streamGenerateContent?alt=sse` vs JSON Array stream (no `alt=sse`) + WAF v2 scrub
-    //    (including `#41` P1-4 variant omitting `"for Claude"`!)
-    // A short probe has no turn lease. Exercise a real, stable session across both attempts.
     let gem_session = "wave3-lease-session";
     let gem_body = r#"{"systemInstruction":{"parts":[{"text":"You are Claude Code, Anthropic's official CLI.\nAlways write clean Rust."}]},"contents":[{"role":"user","parts":[{"text":"Explain how a Rust gateway can route this streaming request to the same conversation."}]}]}"#;
     if cfg.redis_state_url.is_some() {
@@ -1856,7 +1800,6 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
     .unwrap();
     assert!(gem_sse_txt.contains("Gemini reply clean"));
 
-    // Verify Gemini `:streamGenerateContent` WITHOUT `?alt=sse` returns valid JSON Array (`#22` Iron Law 5)!
     let gem_arr_resp = app
         .clone()
         .oneshot(
@@ -1891,7 +1834,6 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
     let parsed_arr: Value = serde_json::from_slice(&gem_arr_bytes)
         .expect("Gemini non-alt=sse stream must be valid JSON array");
     assert!(parsed_arr.is_array());
-    // Verify Gemini WAF v2 scrubbed Claude Code identity to neutral `"You are a coding assistant."`!
     {
         let gcaps = gemini_captured.lock().unwrap();
         assert_eq!(gcaps.len(), 2);
@@ -1904,7 +1846,6 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
         );
     }
 
-    // D) All 3 token-counting endpoints return exact per-protocol schemas (`#22` Rule 6)!
     let ant_ct = app
         .clone()
         .oneshot(
@@ -1923,7 +1864,6 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
     assert_eq!(ant_ct.status(), StatusCode::OK);
     let ant_ct_json: Value =
         serde_json::from_slice(&ant_ct.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    // `"count my tokens please"` (22 ASCII chars): 4 (msg) + ceil(22/3.5)=7 + 3 (reply) = 14
     assert_eq!(
         ant_ct_json["input_tokens"].as_u64(),
         Some(14),
@@ -1998,8 +1938,6 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
         serde_json::from_slice(&gem_ct.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert!(gem_ct_json["totalTokens"].as_u64().unwrap() > 0);
 
-    // E) Regression (#41 P0-2 & P1-5): empty/missing `messages`/`input`/`contents` and empty `content: []`
-    //    return 400 immediately WITHOUT cooling down healthy slots (`503 poolexhausted`)!
     for (bad_uri, bad_body) in [
         ("/v1/messages", r#"{"model":"claude-sonnet-4-6"}"#),
         (
@@ -2043,11 +1981,6 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
         );
     }
 
-    // Under Wave 2 `#75` (`config/agy-acp-spec.json` parity), `prompt_overflow_policy` defaults
-    // to `"truncate"`, so a 200KB prompt (>190KB `max_acp`, <4MiB `max_oom`) passes `PlatformBuilder`
-    // (`200 OK`, delegated to CRAGGemini layered truncation), whereas >4MiB (`4_300_000` bytes)
-    // triggers `PlatformBuilder` `InvalidDraft` post-acquire (`400 BAD_REQUEST`) WITHOUT cooling
-    // down `gemini_env:genv1`!
     let truncatable_gem = json!({
         "contents": [{ "role": "user", "parts": [{ "text": "x".repeat(200_000) }] }]
     })
@@ -2086,7 +2019,6 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
         .unwrap();
     assert_eq!(huge_resp.status(), StatusCode::BAD_REQUEST);
 
-    // Subsequent healthy Gemini call MUST still succeed 200 OK (slot NOT poisoned into cooldown)!
     let follow_gem = app
         .clone()
         .oneshot(

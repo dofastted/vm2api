@@ -1,6 +1,3 @@
-//! A slot that goes to another tenant with its account unchanged starts billing from zero: the
-//! current credential lifecycle ends under the previous tenant, a new one opens for the next.
-
 use super::slots::{FlusherLifecycleStore, flush_lifecycles};
 use gateway_store::{ClosedLifecycle, GatewayObservabilityStore};
 use serde_json::Value;
@@ -25,15 +22,12 @@ fn blank_to_none(owner: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// A lifecycle that names an owner other than the slot's. One that names none may be anybody's
-/// (rows of slots that never changed tenants exist without an owner).
+/// Rows without an owner predate tenant transfer and belong to the current slot owner.
 pub fn owned_by_another(row_owner: Option<&str>, slot_owner: Option<&str>) -> bool {
     let row = blank_to_none(row_owner);
     row.is_some() && row != blank_to_none(slot_owner)
 }
 
-/// A Codex row the gateway auto-opened, named after the account `vm` (its record) holds: see
-/// `name_auto_opened_codex`.
 pub async fn name_auto_opened(store: &vm2_store::Store, vm: &Value) {
     let text = |path: &str| {
         let v = vm.pointer(path).and_then(Value::as_str).map(str::trim);
@@ -53,7 +47,6 @@ pub async fn name_auto_opened(store: &vm2_store::Store, vm: &Value) {
 }
 
 impl OwnerChanges {
-    /// The listener of [`vm2_slot::vm_file::VmStore::on_owner_change`].
     pub fn vm_changed(&self, before: &JsObject, after: &JsObject) {
         let (prev, vm) = (
             to_serde(&JsValue::Object(before.clone())),
@@ -85,8 +78,6 @@ impl OwnerChanges {
         });
     }
 
-    /// End the slot's lifecycle and open the next tenant's. Written before this returns; if the
-    /// database refuses, the periodic lifecycle flush writes it later.
     pub fn apply(&self, change: &OwnerChanged) {
         let _paused = super::hot::block(self.costs.pause_flush());
         let (at, ended) = self.tracker.owner_changed(change);
@@ -103,8 +94,6 @@ impl OwnerChanges {
         }
     }
 
-    /// Leader start: slots whose current lifecycle still names another owner changed tenants
-    /// without ending it (before this was tracked, or the process died in between).
     pub async fn reconcile(&self, records: &[JsObject]) {
         let owners = self.store.gemini_owners().owner_map().await;
         let active = self.store.credential_lifecycles().list_active(None).await;

@@ -1,8 +1,3 @@
-//! Takes back the penalties one refused request wrote, once it is judged a false positive.
-//!
-//! The rows keep no history, so the store remembers what each ban write found and left. After a
-//! restart, or once [`MAX_REQUESTS`] newer requests have written, a penalty simply runs out.
-
 use super::RiskSnapshotStore;
 use crate::db::StoreDatabase;
 use crate::error::StoreError;
@@ -17,7 +12,6 @@ use tokio::sync::OwnedMutexGuard;
 
 const MAX_REQUESTS: usize = 4096;
 
-/// What a ban row says. `hit_count` and `last_seen_at` are left out: a blocked request moves them.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct BanState {
     first_seen_at: String,
@@ -37,20 +31,15 @@ impl BanState {
 
 struct BanWrite {
     key: String,
-    /// Order among all writes this process made.
     seq: u64,
-    /// How much of the row's violation count this request added.
     counted: i32,
     before: Option<BanState>,
-    /// What this request itself left.
     after: BanState,
-    /// Someone else wrote the row between this request's two writes, so it cannot be put back.
     shared: bool,
 }
 
 #[derive(Default)]
 struct RequestWrites {
-    /// Serialises this request's writes with its lift.
     turn: Arc<tokio::sync::Mutex<()>>,
     lifted: bool,
     rows: Vec<BanWrite>,
@@ -76,14 +65,11 @@ impl BanJournal {
         self.requests.entry(request_id.to_owned()).or_default()
     }
 
-    /// `found` is the row as this write met it, `after` as it left it.
     fn record(&mut self, request_id: &str, key: &str, found: Option<BanState>, after: BanState) {
         self.seq += 1;
         let seq = self.seq;
         let counted = after.violations - found.as_ref().map_or(0, |b| b.violations);
         let rows = &mut self.request(request_id).rows;
-        // A request that writes a row twice keeps what it found the first time, and that place in
-        // the order: whatever came between its two writes counts as written after it.
         match rows.iter_mut().find(|w| w.key == key) {
             Some(written) => {
                 written.counted += counted;
@@ -104,7 +90,6 @@ impl BanJournal {
         }
     }
 
-    /// Removes this request's write to `key`, telling whether anyone wrote the row after it.
     fn take(&mut self, request_id: &str, key: &str) -> Option<(BanWrite, bool)> {
         let rows = &mut self.request(request_id).rows;
         let at = rows.iter().position(|w| w.key == key)?;
@@ -117,8 +102,6 @@ impl BanJournal {
         Some((write, written_since))
     }
 
-    /// Later writes were stacked on `lifted`; take it out from under them, so that lifting them too
-    /// ends where the row was before either.
     fn rebase(&mut self, lifted: &BanWrite) {
         let drop_count =
             |state: &mut BanState| state.violations = (state.violations - lifted.counted).max(1);
@@ -162,21 +145,18 @@ async fn read_ban_row(tx: &Transaction<'_>, key: &str) -> Result<Option<BanState
 }
 
 pub(super) struct LockedRow {
-    /// The row as it is now.
     pub(super) current: Option<BanState>,
     existed: bool,
 }
 
 impl LockedRow {
-    /// What a new violation escalates from. A first offence that had to queue behind another first
-    /// offence still counts from nothing, so racing refusals count once.
+    /// First offences queued behind another first offence still count from 0 so racing refusals count once.
     pub(super) fn escalates_from(&self) -> Option<&BanState> {
         self.current.as_ref().filter(|_| self.existed)
     }
 }
 
-/// Queues behind other writers of the row, existing or not, and holds it until `tx` ends. Every
-/// writer and lift takes the advisory lock before the row lock.
+/// Every writer and lift must take the advisory lock before the row lock.
 pub(super) async fn lock_ban_row(tx: &Transaction<'_>, key: &str) -> Result<LockedRow, StoreError> {
     let existed = tx
         .query_opt(
@@ -196,11 +176,9 @@ pub(super) async fn lock_ban_row(tx: &Transaction<'_>, key: &str) -> Result<Lock
     Ok(LockedRow { current, existed })
 }
 
-/// A request's turn to write bans. Its lift waits until this is dropped.
 pub(super) struct BanWriteTurn(Option<OwnedMutexGuard<()>>);
 
 impl RiskSnapshotStore {
-    /// `None` when the request has already been judged a false positive: write nothing for it.
     pub(super) async fn ban_write_turn(&self, request_id: &str) -> Option<BanWriteTurn> {
         if request_id.is_empty() {
             return Some(BanWriteTurn(None));
@@ -213,8 +191,7 @@ impl RiskSnapshotStore {
         Some(BanWriteTurn(Some(held)))
     }
 
-    /// Call inside the writing transaction, after the write, so that a lift of an earlier request
-    /// that waits on the row also sees this one.
+    /// Must be called inside the writing tx after the write so waiting lifts see it.
     pub(super) async fn journal_ban_write(
         &self,
         tx: &Transaction<'_>,
@@ -234,8 +211,6 @@ impl RiskSnapshotStore {
         Ok(())
     }
 
-    /// Undo the identity bans `request_id` wrote and the device cooldown marker of `cooldown`.
-    /// Whatever someone else wrote since stays; only this request's violation count comes off it.
     pub(super) async fn lift_refusal(
         &self,
         request_id: &str,
@@ -292,7 +267,6 @@ impl RiskSnapshotStore {
         let Some((write, written_since)) = self.ban_journal.lock().take(request_id, key) else {
             return Ok(false);
         };
-        // Gone, or removed and made again, or never committed: nothing of this request is in it.
         let Some(current) = current.filter(|c| {
             c.first_seen_at == write.after.first_seen_at && write.before.as_ref() != Some(c)
         }) else {
@@ -331,7 +305,6 @@ impl RiskSnapshotStore {
             }
             .map_err(database_error)?;
         } else {
-            // A later refusal or a manual ban: it stays, without this request's count.
             let violations = (current.violations - write.counted).max(1);
             tx.execute(
                 "UPDATE refusal_device_blocks SET violations = $2 WHERE device_id = $1",

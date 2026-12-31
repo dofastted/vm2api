@@ -1,19 +1,3 @@
-//! Hot routing reload, tier concurrency/RPM/session-slot synchronization, kernel persona/idle
-//! reload, synchronous review-gate rebuild, and backup restore hot-reload.
-//!
-//! Ported from `vm2d/src/wire/hot.rs` onto `kin-gateway`'s shared runtime with zero
-//! `vm2-dataplane` dependency:
-//! - [`ProcessRoutingHooks`]: replaces the simplified `GatewayRoutingHooks` with full hot-apply
-//!   (`sync_claude_kernel_configs`, `reload_claude_kernels_when_idle` using
-//!   `vm2_sched_helpers::dataplane::envelope::gateway_policy_ready`, `ProcessTierWorld`,
-//!   `LateMonitors`, `Usage`, `CodexCooldownRevalidator`, `Retention`, Gemini `apply-policy`,
-//!   and immediate `GatewayStore::runtime_view.refresh_files_now()`);
-//! - [`GateRebuild`]: wraps `MutationObserver` so writes to review-gate / risk / refusal /
-//!   settings paths synchronously refresh `GatewayStore::risk` and rebuild `Vm2RiskEngine`'s
-//!   `GateConfig` before the HTTP response returns;
-//! - [`RestoreHot`]: reloads `routing.json`, logging mode/muted/retention, runtime view, and
-//!   `Vm2RiskEngine` gate config after backup restore.
-
 use crate::codex_cooldown_revalidation::CodexCooldownRevalidator;
 use crate::cp_wire::host::HostPlane;
 use crate::cp_wire::monitors::LateMonitors;
@@ -36,7 +20,6 @@ use vm2_sched_helpers::dataplane::uds::KernelClient;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
 
-/// Run an async call from a synchronous hook on the multi-thread Tokio runtime.
 pub fn block<T: Send>(f: impl std::future::Future<Output = T> + Send) -> Option<T> {
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
@@ -46,7 +29,6 @@ pub fn block<T: Send>(f: impl std::future::Future<Output = T> + Send) -> Option<
     }
 }
 
-/// Late-bound dependencies attached once the control plane finishes assembly.
 pub struct HotDeps {
     pub failover: std::sync::Weak<gateway_upstream::FailoverRunner>,
     pub slots: Arc<SlotPlane>,
@@ -57,7 +39,6 @@ pub struct HotDeps {
     pub routing: Arc<RoutingRuntime>,
 }
 
-/// Full control-plane [`RoutingHooks`] implementation.
 pub struct ProcessRoutingHooks {
     pub engine: Arc<SchedulerEngine>,
     pub gateway_store: Arc<GatewayStore>,
@@ -71,7 +52,6 @@ pub struct ProcessRoutingHooks {
     last_reset_priority: parking_lot::Mutex<Option<[bool; 3]>>,
 }
 
-/// `reset_priority` of each vendor; only an explicit `false` turns it off.
 fn reset_priority_flags(routing: &Value) -> [bool; 3] {
     use vm2_core::routing::vendors;
     vendors::NAMES.map(|name| {
@@ -102,8 +82,6 @@ impl ProcessRoutingHooks {
         }
     }
 
-    /// Publish updated `routing.json` to kernel installer and immediately refresh `GatewayStore`'s
-    /// `runtime_view` file snapshot so the Rust dataplane sees the new config without lag.
     pub fn publish(&self, doc: &Value) {
         if let Some(d) = self.deps.get() {
             if let Some(runner) = d.failover.upgrade() {
@@ -335,9 +313,7 @@ impl RoutingHooks for ProcessRoutingHooks {
         let Some(d) = self.deps.get() else {
             return 0.0;
         };
-        // RoutingRuntime passes idle_only=true for a stream timeout change alone.
-        // Preserve the Claude reload count and don't wait for Claude jobs to drain
-        // before publishing a changed byte limit to the shared Codex daemon.
+        // On `idle_only` (stream timeout change), preserve Claude reload count and publish Codex byte limit immediately.
         if !idle_only {
             d.host
                 .codex_supervisor
@@ -433,8 +409,6 @@ fn flush_accounts_then_resync(p6r: &P6Runtime, on_resync: &ResyncCallback) {
     on_resync("routing_tiers");
 }
 
-// ----------------------------------------------------------------------------- kernels
-
 fn kernel_ctx_models(host: &HostPlane) -> Option<JsObject> {
     host.model_policy_models
         .read()
@@ -446,7 +420,6 @@ fn kernel_ctx_models(host: &HostPlane) -> Option<JsObject> {
         })
 }
 
-/// `slotHost(vm)`: a cluster slot runs the CLIs baked at `/opt/kin-live`, not the slot home's.
 fn slot_host_shape(vm: &JsValue) -> vm2_slot::kernel_config::HostShape {
     if vm2_hostports::host::node_id(&to_serde(vm)).is_some() {
         vm2_cluster::node_boot::node_host_shape()
@@ -455,7 +428,6 @@ fn slot_host_shape(vm: &JsValue) -> vm2_slot::kernel_config::HostShape {
     }
 }
 
-/// `syncClaudeKernelConfigs(projectRoot, routing)`: rewrites `kernel.json` for every Claude slot.
 pub fn sync_claude_kernel_configs(slots: &SlotPlane, host: &HostPlane, routing: &Value) -> Value {
     let root = slots.project_root.to_string_lossy().into_owned();
     let models = kernel_ctx_models(host);
@@ -533,9 +505,6 @@ pub fn sync_claude_kernel_configs(slots: &SlotPlane, host: &HostPlane, routing: 
     json!({ "updated": updated, "skipped": skipped })
 }
 
-/// `reloadClaudeKernelsWhenIdle(routing, { idleOnly })`: queues idle reloads on running Claude
-/// slots, skipping kernels whose `/health` already reports `gateway_policy_ready` when
-/// `idle_only` is true.
 pub async fn reload_claude_kernels_when_idle(
     slots: &SlotPlane,
     host: &HostPlane,
@@ -587,9 +556,6 @@ pub async fn reload_claude_kernels_when_idle(
     ok
 }
 
-// ----------------------------------------------------------------------------- tiers
-
-/// Slot files + account rows touched by tier/session-slot writers.
 pub trait TierWorld {
     fn summaries(&self) -> Vec<Value>;
     fn raw(&self, id: &str) -> Option<Value>;
@@ -802,7 +768,6 @@ pub mod tiers {
     }
 }
 
-/// [`TierWorld`] over slot files (`SlotLifecycle::patch_record`) and `P6Runtime.accounts`.
 pub struct ProcessTierWorld(pub Arc<P6Runtime>, pub Value);
 
 impl TierWorld for ProcessTierWorld {
@@ -870,9 +835,6 @@ impl TierWorld for ProcessTierWorld {
     }
 }
 
-// ----------------------------------------------------------------------------- settings → gate
-
-/// Panel write paths that can change the review gate's compiled `GateConfig`.
 pub fn gate_settings_path(path: &str) -> bool {
     [
         "/api/panel/jev-intercept",
@@ -888,8 +850,6 @@ pub fn gate_settings_path(path: &str) -> bool {
     .any(|p| path == *p || path.starts_with(&format!("{p}/")))
 }
 
-/// Synchronously refresh `GatewayStore::risk`, reload `config/distill-rules.json` from disk, and
-/// unconditionally rebuild `Vm2RiskEngine`'s compiled `GateConfig`.
 pub async fn rebuild_gate(gateway_store: &GatewayStore, risk_engine: &Vm2RiskEngine) {
     if let Err(e) = gateway_store.risk.refresh_all().await {
         tracing::warn!(error = %e, "[hot] risk snapshot refresh failed");
@@ -897,8 +857,6 @@ pub async fn rebuild_gate(gateway_store: &GatewayStore, risk_engine: &Vm2RiskEng
     risk_engine.reload_distill_rules_from_disk();
 }
 
-/// `MutationObserver` wrapper that rebuilds `Vm2RiskEngine`'s `GateConfig` synchronously after
-/// panel mutations to risk / refusal / JEV / distill / settings routes.
 pub struct GateRebuild {
     pub inner: Arc<dyn vm2_panel::services::MutationObserver>,
     pub gateway_store: Arc<GatewayStore>,
@@ -936,8 +894,7 @@ async fn sync_distill_and_rebuild_gate(
     gw: Arc<GatewayStore>,
     re: Arc<Vm2RiskEngine>,
 ) {
-    // Serialize distill-file -> legacy PG sync + gate rebuild so concurrent panel writes
-    // never overwrite a newer PG override row with an older disk snapshot.
+    // Serialize distill-file -> PG sync + gate rebuild so concurrent writes never clobber newer PG overrides.
     let _guard = sync_lock.lock().await;
     if let Some(st) = store {
         if let Ok(Some(_)) = st.settings().get("distill_rules").await {
@@ -978,9 +935,6 @@ impl vm2_panel::services::MutationObserver for GateRebuild {
     }
 }
 
-// ----------------------------------------------------------------------------- backup restore
-
-/// Hot-reload hook executed after backup restore replaces `routing.json` and settings rows.
 pub struct RestoreHot {
     pub routing: Arc<RoutingRuntime>,
     pub hooks: Arc<ProcessRoutingHooks>,
@@ -1022,11 +976,7 @@ impl RestoreHot {
     }
 }
 
-/// A routing save's `usage_probe` reaches the monitor as config only. The leader job
-/// `usage-probe-monitor` (`cp_wire::jobs::register_usage_probe`) owns the periodic pass and
-/// re-reads routing every tick; restarting the monitor's own timer here would add a second
-/// driver that runs on every node, leader or not (Node runs the monitor in the leader block
-/// only), and keeps running after this node is demoted.
+/// Config-only update; the leader job owns polling so standby/demoted nodes never run duplicate timers.
 fn apply_usage_probe_config(
     monitor: &vm2_oauth::usage_monitor::UsageProbeMonitor,
     cfg: &Value,
@@ -1204,7 +1154,6 @@ mod phase3_risk_pg_tests {
         .build();
         let app = vm2_panel::app::panel_app(state);
 
-        // Insert a seeded risk_dynamic_rules row (distinct_principals is INTEGER / INT4)
         let pg = pool.get().await.expect("schema conn");
         pg.execute(
             "INSERT INTO risk_dynamic_rules (
@@ -1217,7 +1166,6 @@ mod phase3_risk_pg_tests {
         .await
         .expect("seed dynamic rule");
 
-        // 1. GET /api/panel/refusal-guards reads dynamic_rules without INT4/INT8 panic
         let (st, guards_body) =
             call_panel(&app, HttpMethod::GET, "/api/panel/refusal-guards", None).await;
         assert_eq!(st, StatusCode::OK, "guards_body={guards_body}");
@@ -1231,7 +1179,6 @@ mod phase3_risk_pg_tests {
             true
         );
 
-        // 2. POST /api/panel/risk/dynamic-rules (create -> set_status -> delete -> clear)
         let (st, created) = call_panel(
             &app,
             HttpMethod::POST,
@@ -1287,7 +1234,6 @@ mod phase3_risk_pg_tests {
         assert_eq!(st, StatusCode::OK, "cleared={cleared}");
         assert_eq!(cleared["data"]["dynamic_rules_count"], 0);
 
-        // 3. POST /api/panel/refusal-device-blocks & POST /api/panel/refusal-session-blocks
         let (st, dev_ban) = call_panel(
             &app,
             HttpMethod::POST,
@@ -1308,7 +1254,6 @@ mod phase3_risk_pg_tests {
         assert_eq!(st, StatusCode::OK, "sess_ban={sess_ban}");
         assert_eq!(sess_ban["data"]["session_count"], 1);
 
-        // 4. GET /api/panel/risk/aggregated-logs
         pg.execute(
             "INSERT INTO usage_logs (
                 id, request_id, created_at, model, status, via, final_state,

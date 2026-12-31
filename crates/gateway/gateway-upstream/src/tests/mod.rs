@@ -818,6 +818,11 @@ async fn gemini_cold_start_400_retry_isolates_trailing_call_ids_against_real_own
 }
 
 #[tokio::test]
+async fn gemini_stand_in_session_hits_do_not_repeat_the_switch_reset() {
+    gemini_tool_continuation::gemini_stand_in_session_hits_do_not_repeat_the_switch_reset().await;
+}
+
+#[tokio::test]
 async fn gemini_lineage_state_transitions_branch_isolation_and_stream_settlement_ordering() {
     gemini_tool_continuation::gemini_lineage_state_transitions_branch_isolation_and_stream_settlement_ordering().await;
 }

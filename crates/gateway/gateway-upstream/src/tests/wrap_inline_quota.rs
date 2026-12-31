@@ -1,9 +1,3 @@
-//! #4590: `wrap` slots (`kin-kernel` + `cli-node`) deliver the upstream
-//! `anthropic-ratelimit-unified-*` headers only in-stream, as a trailing
-//! `event: response_headers` frame after `message_stop`. Both passive sinks (scheduler
-//! telemetry and the `accounts.extra` write-behind) must see them on every response path, and
-//! the frame must never reach the client.
-
 use super::*;
 use crate::quota_headers::AnthropicQuotaPersistEvent;
 use serde_json::{Value, json};
@@ -34,7 +28,6 @@ impl Readings {
         }
     }
 
-    /// The frame `kin-kernel` writes for `cli-node`'s trailing `response_headers` event.
     fn kernel_frame(&self) -> String {
         format!(
             "event: response_headers\ndata: {}\n\n",
@@ -61,8 +54,6 @@ struct Slot {
     server: tokio::task::JoinHandle<()>,
 }
 
-/// One Claude slot behind a mock kernel UDS that answers every hop with `head` as HTTP response
-/// headers and `body` as the SSE stream, delivered in 13-byte chunks so every frame spans reads.
 async fn slot(dataplane: &str, head: Vec<(&'static str, String)>, body: String) -> Slot {
     let sock = unique_uds_path("wrap-quota");
     let listener = UnixListener::bind(&sock.0).unwrap();
@@ -140,9 +131,6 @@ async fn slot(dataplane: &str, head: Vec<(&'static str, String)>, body: String) 
     }
 }
 
-/// Runs one `/v1/messages` turn and returns the full client-visible body. `max_tokens` below
-/// the CC outbound baseline puts a `ClientOutputLimiter` on the attempt, which routes it through
-/// the decoded stream task / `FlatResultCollector` instead of raw passthrough / native assembly.
 async fn turn(slot: &Slot, req_id: &str, stream: bool, max_tokens: u32) -> String {
     let raw = json!({"model":"claude-sonnet-4-6","stream":stream,"max_tokens":max_tokens,
         "messages":[{"role":"user","content":"hello"}],"metadata":{"user_id":"sess-1"}});
@@ -189,7 +177,6 @@ fn assert_client_body_is_clean(body: &str, stream: bool) {
 
 async fn wrap_inline_frame_feeds_scheduler_and_accounts_extra(stream: bool, max_tokens: u32) {
     let r = Readings::now();
-    // HTTP 200 head carries no quota headers, exactly like `kin-kernel`'s `cli_hop`.
     let slot = slot("wrap", vec![], format!("{MESSAGE_SSE}{}", r.kernel_frame())).await;
     let before = live_vm1(&slot.engine);
     assert!(before.quota_util_5h_pct.abs() < 0.01);
@@ -197,13 +184,11 @@ async fn wrap_inline_frame_feeds_scheduler_and_accounts_extra(stream: bool, max_
     let body = turn(&slot, "req-wrap-4590", stream, max_tokens).await;
     assert_client_body_is_clean(&body, stream);
 
-    // 1. Scheduler telemetry (`DataPlane`).
     let live = live_vm1(&slot.engine);
     assert!((live.quota_util_5h_pct - 42.0).abs() < 0.01, "{live:?}");
     assert!((live.quota_util_7d_pct - 17.0).abs() < 0.01, "{live:?}");
     assert_eq!(live.quota_reset_7d_at_ms, Some(r.reset_7d_sec * 1000));
 
-    // 2. `accounts.extra` write-behind: exactly one snapshot for the hop.
     let persisted = slot.persisted.lock().unwrap().clone();
     assert_eq!(persisted.len(), 1, "{persisted:?}");
     let ev = &persisted[0];
@@ -248,9 +233,6 @@ async fn wrap_non_stream_collected_ingests_trailing_response_headers() {
     wrap_inline_frame_feeds_scheduler_and_accounts_extra(false, 128).await;
 }
 
-/// `crag-v2` already puts the reading on the UDS response head. The head stays the hop's single
-/// reading: an in-stream frame (diagnostic-only, or repeating the response) neither overrides it
-/// nor causes a second `accounts.extra` write.
 #[tokio::test]
 async fn crag_v2_head_reading_stays_single_source() {
     let r = Readings::now();
@@ -289,9 +271,6 @@ async fn crag_v2_head_reading_stays_single_source() {
     }
 }
 
-/// `wrap` realtime mode commits the HTTP 200 head before the CLI job runs. When upstream then
-/// answers 429, `cli-node` still emits its `response_headers` event before the terminal error, so
-/// the in-band rejection reaches both sinks even though the hop fails.
 #[tokio::test]
 async fn wrap_in_band_error_still_ingests_response_headers() {
     let r = Readings::now();
@@ -344,9 +323,6 @@ async fn wrap_in_band_error_still_ingests_response_headers() {
     }
 }
 
-/// #4590 review P1-2: a short-lived SSE 429 (burst/concurrency limit with `retry-after: 5`)
-/// whose `response_headers` carry `allowed` 5h/7d windows resetting hours away must preserve
-/// `Retry-After` and cool down for ~5s rather than hours until the normal 5h window reset.
 #[tokio::test]
 async fn wrap_short_lived_sse_429_with_allowed_5h_reset_uses_retry_after_not_5h_reset() {
     let r = Readings::now();
@@ -365,8 +341,6 @@ async fn wrap_short_lived_sse_429_with_allowed_5h_reset_uses_retry_after_not_5h_
     );
     let error = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"rate limited\",\"status\":429}}\n\n";
 
-    // Build a 2-node pool (`vm1` + `vm2`) so `vm1` is NOT the last dispatchable node and thus
-    // enters a real timed cooldown (allowing us to assert exact Retry-After duration vs 4h reset).
     let sock1 = unique_uds_path("wrap-short-429-vm1");
     let listener1 = UnixListener::bind(&sock1.0).unwrap();
     let body1 = format!("{frame}{error}");
@@ -583,8 +557,6 @@ async fn wrap_short_lived_sse_429_with_allowed_5h_reset_uses_retry_after_not_5h_
     server2.abort();
 }
 
-/// Non-2xx HTTP responses whose body carries a `response_headers` SSE frame must record their
-/// actual HTTP status rather than hardcoding 200.
 #[tokio::test]
 async fn non_2xx_sse_response_headers_records_actual_http_status_not_200() {
     let r = Readings::now();
@@ -682,8 +654,6 @@ async fn non_2xx_sse_response_headers_records_actual_http_status_not_200() {
     server.abort();
 }
 
-/// Round 2 P1: 5h=rejected (NO 5h-reset) + 7d=allowed (6-day reset) + Retry-After=60s must cool
-/// down vm1 for ~60s via Retry-After, NEVER for 6 days via the allowed 7d reset.
 #[tokio::test]
 async fn wrap_rejected_5h_without_reset_and_allowed_7d_6day_reset_uses_retry_after_60s() {
     let now_sec = std::time::SystemTime::now()
@@ -732,9 +702,6 @@ async fn wrap_rejected_5h_without_reset_and_allowed_7d_6day_reset_uses_retry_aft
     slot.server.abort();
 }
 
-/// Round 2 P2-1: native non-streaming (`stream=false, max_tokens=128_000`) and non-2xx HTTP 429
-/// responses carrying an in-stream `response_headers` frame with `7d_oi=rejected` + `retry-after: 37`
-/// must both preserve `group:fable` cooldown scoping (no node-wide cooldown) and client `Retry-After: 37`.
 #[tokio::test]
 async fn wrap_native_non_stream_and_non_2xx_preserve_fable_scope_and_retry_after() {
     let now_sec = std::time::SystemTime::now()
@@ -758,7 +725,6 @@ async fn wrap_native_non_stream_and_non_2xx_preserve_fable_scope_and_retry_after
     );
     let error = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"rate limited\",\"status\":429}}\n\n";
 
-    // Case 1: Native non-streaming (HTTP 200 SSE -> `unified.rs:3019`).
     {
         let slot = slot("wrap", vec![], format!("{frame}{error}")).await;
         let raw = json!({"model":"claude-sonnet-4-6","stream":false,"max_tokens":128_000,
@@ -792,7 +758,6 @@ async fn wrap_native_non_stream_and_non_2xx_preserve_fable_scope_and_retry_after
         slot.server.abort();
     }
 
-    // Case 2: Non-2xx HTTP 429 (`unified.rs:2699`).
     {
         let sock = unique_uds_path("wrap-fable-non2xx");
         let listener = UnixListener::bind(&sock.0).unwrap();
@@ -886,11 +851,6 @@ async fn wrap_native_non_stream_and_non_2xx_preserve_fable_scope_and_retry_after
     }
 }
 
-/// Round 3 P1: on a cold-started slot with `anthropic_quota` gating enabled (`block_on_5h=true`,
-/// `block_on_7d=true`, matching `config/routing.json`), a `5h=rejected` reading WITHOUT a `5h-reset`
-/// header (plus `7d=allowed` 6-day reset and `retry-after: 60`) must gate the slot during the 60s
-/// Retry-After window, then expire once the clock advances past 60s so the slot can acquire again
-/// (never permanently bricked at 100%). Conversely, a real upstream `5h-reset` must be preserved.
 #[tokio::test]
 async fn wrap_cold_slot_rejected_5h_without_reset_recovers_after_retry_after_under_anthropic_quota_gate()
  {
@@ -1050,7 +1010,6 @@ async fn wrap_cold_slot_rejected_5h_without_reset_recovers_after_retry_after_und
     let _ = runner.execute_unified(ctx).await.unwrap();
     wait_until_zero_leases(&engine, 2_000).await;
 
-    // Immediately after rejection (within the 60s window), 5h is 100% and 7d keeps its real reset.
     let during = live_vm1(&engine);
     assert!(
         (during.quota_util_5h_pct - 100.0).abs() < 0.01,
@@ -1058,8 +1017,6 @@ async fn wrap_cold_slot_rejected_5h_without_reset_recovers_after_retry_after_und
     );
     assert_eq!(during.quota_reset_7d_at_ms, Some(six_day_reset_sec * 1000));
 
-    // Advance clock past the 60s Retry-After window: slot must clear the synthetic 100% hold and
-    // acquire cleanly under active `anthropic_quota` gating (no permanent bricking).
     clock.advance_ms(61_000);
     let after = live_vm1(&engine);
     assert!(
@@ -1086,8 +1043,6 @@ async fn wrap_cold_slot_rejected_5h_without_reset_recovers_after_retry_after_und
         ..Default::default()
     });
 
-    // Conversely, when upstream supplies a REAL 5h reset 2 hours away alongside `retry-after: 60`,
-    // advancing 61s must NOT clear the real 5h quota gate.
     let real_5h_reset_sec = (engine.now_ms() / 1000) + 7_200;
     let mut real_hdrs = HeaderMap::new();
     real_hdrs.insert(
@@ -1115,10 +1070,6 @@ async fn wrap_cold_slot_rejected_5h_without_reset_recovers_after_retry_after_und
     server.abort();
 }
 
-/// PR #4623 P2: runtime parity for reset-less rejected `7d_oi` Fable window under
-/// `fable_7d_gate = true` — gates Fable during the 60s `Retry-After` window (without blocking
-/// non-Fable models), expires after 61s so Fable can acquire again, and strictly preserves a real
-/// upstream `7d_oi-reset` when present.
 #[tokio::test]
 async fn wrap_cold_slot_rejected_fable_7d_oi_without_reset_recovers_after_retry_after_under_fable_7d_gate()
  {
@@ -1238,13 +1189,11 @@ async fn wrap_cold_slot_rejected_fable_7d_oi_without_reset_recovers_after_retry_
         .unwrap()
     };
 
-    // During the 60s window, Fable is gated by `fable_7d_gate`.
     assert!(
         engine.acquire(fable_req("fable-during")).await.is_err(),
         "Fable must be gated during the 60s Retry-After hold"
     );
 
-    // Advance past the 60s Retry-After window: Fable must recover and acquire cleanly.
     clock.advance_ms(61_000);
     let lease = engine
         .acquire(fable_req("fable-after"))
@@ -1257,7 +1206,6 @@ async fn wrap_cold_slot_rejected_fable_7d_oi_without_reset_recovers_after_retry_
         ..Default::default()
     });
 
-    // Conversely, a REAL future `7d_oi-reset` 2 hours away must stay enforced past 61s.
     let mut real_hdrs = hdrs.clone();
     real_hdrs.insert(
         "anthropic-ratelimit-unified-7d_oi-reset",

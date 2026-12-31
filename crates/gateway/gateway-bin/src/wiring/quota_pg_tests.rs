@@ -47,12 +47,9 @@ pub(crate) async fn flush_pending(
         .await;
         assert!(pending.is_empty());
     } else if let Some(frame) = pending.into_values().next() {
-        // Without a database the fixture substitutes only the locked row write; the merge run
-        // under the lock, ownership re-check included, is the production one.
         if let Some((mut saved, _, applied)) =
             apply_queued_codex_event(engine, row.clone(), &frame, &frame.grant, engine.now_ms())
         {
-            // The revision `merge_with` stamps under the lock.
             let rev = vm2_store::repos::codex_slot_runtime::row_revision(row.as_ref()) + 1;
             vm2_store::repos::codex_slot_runtime::set_row_revision(&mut saved, rev);
             ack_committed_codex_event(engine, &frame, applied, rev);
@@ -99,7 +96,6 @@ pub(crate) async fn isolated_store() -> vm2_store::Store {
     store
 }
 
-// Observe the wait itself, so a slow scheduler cannot accidentally reverse the two writes.
 pub(crate) async fn wait_for_blocked_writer(tx: &deadpool_postgres::Transaction<'_>) {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
@@ -205,8 +201,6 @@ async fn passive_comparison_clock_follows_lock_wait() {
     assert_eq!(row.used_5h_pct, Some(100.0));
 }
 
-/// #4663 review P2-1: the refresh error is stored with its account, next to the row's other
-/// extra keys; a malformed legacy `extra_json` does not fail the write.
 #[tokio::test]
 #[ignore = "requires isolated QUOTA_TEST_DATABASE_URL"]
 async fn refresh_error_records_its_account() {
@@ -279,8 +273,6 @@ async fn refresh_error_records_its_account() {
     let _ = repo.delete(id).await.unwrap().into_parts();
 }
 
-/// The restart / promotion seed reads the runtime row through the topology decoder, not the
-/// repo record: the refresh-error owner and every field's future high-water mark survive it.
 #[tokio::test]
 #[ignore = "requires isolated QUOTA_TEST_DATABASE_URL"]
 async fn seed_decoder_keeps_owner_and_future_marks() {

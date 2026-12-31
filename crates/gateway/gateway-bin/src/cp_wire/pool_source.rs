@@ -1,9 +1,3 @@
-//! Live seat source behind `GET /api/panel/pool/stream` (`servePoolSeatStream`) and tenant
-//! visible-slot filtering (`OwnedSlots`).
-//!
-//! Ported from vm2d `wire/pool_source.rs` onto `Arc<SchedulerEngine>` + `VmStore` + `ProxyService`
-//! (including live `codex_seats` via `cp_wire::p10live::seat_snapshot` and live per-VM `event: proxy`).
-
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
@@ -15,12 +9,9 @@ use vm2_panel::streams::{PoolSeatSource, SeatSnapshot, VisibleSlots};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::to_serde;
 
-/// Live seat + proxy status source of the pool stream hub.
 pub struct ProcessPoolSeats {
     pub engine: Arc<SchedulerEngine>,
-    /// The published routing doc (`poolSchedulerConfig().queue_max` fallback).
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
-    /// Optional proxy service backing live `event: proxy` frames.
     pub proxies: Option<Arc<ProxyService>>,
     proxy_cache: Mutex<Map<String, Value>>,
 }
@@ -44,7 +35,6 @@ impl ProcessPoolSeats {
         }
     }
 
-    /// `poolScheduler.seatSnapshot(liveSnap)` as JSON (the hub's frame source).
     pub fn seat_value(&self) -> Value {
         let live = crate::cp_wire::p10live::live_snapshot(&self.engine);
         let queue_max = crate::cp_wire::p10live::pool_queue_max(&(self.routing)());
@@ -55,8 +45,6 @@ impl ProcessPoolSeats {
     }
 }
 
-/// Project proxy pool rows into `{ <vm_id>: { id, status, enabled, blocked_reason, latency_ms,
-/// last_error, last_probe_at } }` matching `mergeProxyVm` on the VM page.
 pub fn proxy_status_by_vm(rows: &[JsObject], config: &JsObject) -> Map<String, Value> {
     let ipv6 = config.get("ipv6_enabled") == Some(&JsValue::Bool(true));
     let mut out = Map::new();
@@ -148,7 +136,6 @@ impl PoolSeatSource for ProcessPoolSeats {
     }
 }
 
-/// Tenant-visible slot ids for `GET /api/panel/pool/stream` (`filterVmsForPanel` for role=user).
 pub struct OwnedSlots {
     pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
 }
@@ -159,7 +146,6 @@ fn owner_of(v: Option<&vm2_slot::jscompat_local::json::JsValue>) -> Option<Strin
     (!s.is_empty()).then_some(s)
 }
 
-/// `filterVmsForPanel(vms, {role:'user', userId}).map(vm => vm.id)` over `(id, record)` pairs.
 pub fn owned_ids<'a>(
     records: impl IntoIterator<Item = (&'a String, &'a vm2_slot::jscompat_local::json::JsObject)>,
     owner_user_id: Option<&str>,

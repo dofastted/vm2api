@@ -1,4 +1,3 @@
-//! Regression schedules from the post-merge review of #4680.
 use super::round5::{
     PG_SLOT, Row, boot_standby, database, drain, merge_row, stream_frame, stream_tap,
 };
@@ -68,8 +67,6 @@ fn reverse_queue(
             stream_frame(&mut second, primary(100));
         });
         started.recv_timeout(Duration::from_secs(5)).unwrap();
-        // Before serialization, let the second sender finish while the first is paused.
-        // With serialization the second sender waits for release too.
         let deadline = std::time::Instant::now() + Duration::from_millis(100);
         while rx.is_empty() && std::time::Instant::now() < deadline {
             std::thread::yield_now();
@@ -511,8 +508,6 @@ async fn extra4680_missing_row() {
     .await;
 }
 
-// Independent model in wire-field order: utilization 5h/7d, credits, reset 5h/7d.
-// Only the input mask advances a clock. Each successful flush creates one row revision.
 async fn partial_schedule(pg: Option<&vm2_store::Store>, t: u64, seed: u64, context: &str) {
     use scheduler_proto::codex_quota::QuotaOrigin::{Copy, Local, Row as Committed};
     let vm = codex_vm_with_account("fake-b");
@@ -522,8 +517,6 @@ async fn partial_schedule(pg: Option<&vm2_store::Store>, t: u64, seed: u64, cont
     let mut row = None;
     let mut times = [None; 5];
     let mut origins = [Copy; 5];
-    // The frame counter is local. PG continues the exact +1 schedule from
-    // the last deleted row, including deletions in earlier model segments.
     let base = if let Some(store) = pg {
         store
             .db()
@@ -653,7 +646,6 @@ async fn deterministic_round8_interleavings() {
     let seeds = std::env::var("CODEX_QUOTA_SEEDS")
         .map(|s| s.parse::<u64>().unwrap())
         .unwrap_or(16);
-    // Share the pools for the entire run. Only the slot row and writer clock are per schedule.
     let writer = vm2_store::time::ManualClock::new(CLOCK_T0 as i64);
     let pg = database().await.map(|store| {
         vm2_store::Store::new(

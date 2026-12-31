@@ -1749,3 +1749,140 @@ async fn large_cold_guard_with_a_resting_slot_stays_pool_exhausted() {
         "{err:?}"
     );
 }
+
+#[tokio::test]
+async fn refused_tool_use_gets_one_recovery_only_when_soft_or_cut_off() {
+    const TOOL_ID: &str = "toolu_01JUDJ0pmCmCWJlwNlU6wIay";
+    for (convert, category, closed, recovers) in [
+        (false, "reasoning_extraction", false, true),
+        (false, "reasoning_extraction", true, true),
+        (false, "cyber", false, true),
+        (false, "cyber", true, false),
+        (true, "reasoning_extraction", false, true),
+        (true, "cyber", false, true),
+        (true, "cyber", true, false),
+    ] {
+        let case = format!("convert={convert} category={category} closed={closed}");
+        let (input, stop) = if closed {
+            (
+                r#"{\"command\":\"ls\"}"#,
+                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            )
+        } else {
+            (r#"{\"command\":\"cat brief.md"#, "")
+        };
+        let refused = Bytes::from(format!(
+            "{start}event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{TOOL_ID}\",\"name\":\"Bash\",\"input\":{{}}}}}}\n\nevent: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{input}\"}}}}\n\n{stop}event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"refusal\",\"stop_details\":{{\"type\":\"refusal\",\"category\":\"{category}\"}}}},\"usage\":{{\"output_tokens\":9}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+            start = std::str::from_utf8(MESSAGE_START).unwrap(),
+        ));
+        let recovered = Bytes::from([MESSAGE_START, MESSAGE_END].concat());
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server_hits = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (hits, refused, recovered) =
+                    (Arc::clone(&server_hits), refused.clone(), recovered.clone());
+                tokio::spawn(async move {
+                    let service = service_fn(move |request: Request<Incoming>| {
+                        let (hits, refused, recovered) =
+                            (Arc::clone(&hits), refused.clone(), recovered.clone());
+                        async move {
+                            request.into_body().collect().await.unwrap();
+                            let body = if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                                refused
+                            } else {
+                                recovered
+                            };
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .header("content-type", "text/event-stream")
+                                    .body(StreamBody::new(futures_util::stream::once(async move {
+                                        Ok::<_, Infallible>(Frame::data(body))
+                                    })))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        let (runner, _, _, logs) = raw_sse_runner(url, SseMode::Realtime, false);
+        let continuation = if convert {
+            serde_json::json!({
+                "model": "claude-sonnet-4-6", "stream": true, "max_tokens": 128,
+                "messages": [
+                    {"role": "user", "content": "hello"},
+                    {"role": "assistant", "content": null, "tool_calls": [{"id": TOOL_ID, "type": "function", "function": {"name": "Bash", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": TOOL_ID, "content": "AI_InvalidToolInputError"}
+                ]
+            })
+        } else {
+            serde_json::json!({
+                "model": "claude-sonnet-4-6", "stream": true, "max_tokens": 128,
+                "messages": [
+                    {"role": "user", "content": "hello"},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": TOOL_ID, "name": "Bash", "input": {}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": TOOL_ID, "is_error": true, "content": "AI_InvalidToolInputError"}]}
+                ]
+            })
+        };
+
+        let mut upstream_hits = 0;
+        for turn in 0..3 {
+            let mut request = keepalive_request(convert, true);
+            request.request_id = CompactString::from(format!("refused-tool-{turn}"));
+            if turn > 0 {
+                request.raw_body = Bytes::from(continuation.to_string());
+            }
+            let outcome =
+                tokio::time::timeout(Duration::from_secs(5), runner.execute_unified(request))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let passes = turn == 0 || (turn == 1 && recovers);
+            match outcome {
+                UnifiedExecutionOutcome::Stream(response) => {
+                    assert!(passes, "{case} turn {turn} must be blocked");
+                    assert_eq!(response.status, StatusCode::OK, "{case} turn {turn}");
+                    collect_rx_bytes(response.body_rx).await;
+                }
+                UnifiedExecutionOutcome::Immediate(response) => {
+                    assert!(
+                        !passes,
+                        "{case} turn {turn}: {}",
+                        String::from_utf8_lossy(&response.body)
+                    );
+                    assert_eq!(response.status, StatusCode::BAD_REQUEST, "{case}");
+                }
+                other => panic!("{case} turn {turn}: {other:?}"),
+            }
+            upstream_hits += usize::from(passes);
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                upstream_hits,
+                "{case} turn {turn}"
+            );
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while logs.usage.lock().unwrap().len() <= turn {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                logs.usage.lock().unwrap()[turn].final_state.as_deref()
+                    == Some("tool_continuation_blocked"),
+                !passes,
+                "{case} turn {turn}"
+            );
+        }
+        server.abort();
+    }
+}

@@ -1,9 +1,3 @@
-//! Bounded inbound HTTP request body decompression (`zstd`, `gzip`, `deflate`, `br`).
-//!
-//! Required by `#22` Iron Law 6: Codex CLI 0.173 sends `Content-Encoding: zstd` on HTTP
-//! `/v1/responses` requests. Enforces a strict uncompressed byte limit via `Read::take`
-//! to prevent zip/zstd decompression bombs.
-
 use bytes::Bytes;
 use http::HeaderMap;
 use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, HeaderValue};
@@ -51,10 +45,6 @@ impl DecompressError {
 
 pub const MAX_CONTENT_ENCODING_LAYERS: usize = 4;
 
-/// Decompresses `raw` according to all `headers["content-encoding"]` values (if present and
-/// non-identity), enforcing `max_uncompressed_bytes` and `MAX_CONTENT_ENCODING_LAYERS`. When
-/// decompression occurs, strips `content-encoding` and updates `content-length` on `headers` so
-/// downstream handlers see a self-consistent uncompressed HTTP request.
 pub fn decompress_request_body_if_encoded(
     headers: &mut HeaderMap,
     raw: Bytes,
@@ -88,7 +78,7 @@ pub fn decompress_request_body_if_encoded(
         )));
     }
     let mut current = raw;
-    // RFC 9110 §8.4: multiple Content-Encoding layers are decoded in reverse order of application.
+    // RFC 9110: decode multiple Content-Encoding layers in reverse order.
     for enc in encodings.iter().rev() {
         current = decode_single_layer(enc, &current, max_uncompressed_bytes)?;
     }
@@ -130,7 +120,6 @@ fn decode_single_layer(
                     Err(DecompressError::PayloadTooLarge(lim))
                 }
                 Err(_) => {
-                    // Fallback to raw RFC 1951 deflate stream when zlib header is absent.
                     let raw_def = flate2::read::DeflateDecoder::new(input);
                     read_bounded(raw_def, "deflate", max_bytes)
                 }
@@ -173,7 +162,6 @@ mod tests {
     fn decompresses_zstd_gzip_br_and_enforces_bomb_limit() {
         let original = br#"{"model":"gpt-5.2-codex","input":"hello from zstd codex cli"}"#;
 
-        // 1. zstd
         let zstd_bytes = zstd::stream::encode_all(&original[..], 1).unwrap();
         let mut h_zstd = HeaderMap::new();
         h_zstd.insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
@@ -182,7 +170,6 @@ mod tests {
         assert_eq!(out_zstd.as_ref(), original);
         assert!(h_zstd.get(CONTENT_ENCODING).is_none());
 
-        // 2. gzip
         let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         gz_enc.write_all(original).unwrap();
         let gz_bytes = gz_enc.finish().unwrap();
@@ -192,7 +179,6 @@ mod tests {
             decompress_request_body_if_encoded(&mut h_gz, Bytes::from(gz_bytes), 4096).unwrap();
         assert_eq!(out_gz.as_ref(), original);
 
-        // 3. brotli
         let mut br_bytes = Vec::new();
         {
             let mut br_enc = brotli::CompressorWriter::new(&mut br_bytes, 4096, 4, 20);
@@ -204,7 +190,6 @@ mod tests {
             decompress_request_body_if_encoded(&mut h_br, Bytes::from(br_bytes), 4096).unwrap();
         assert_eq!(out_br.as_ref(), original);
 
-        // 4. Zip bomb limit guard
         let big = vec![b'A'; 8192];
         let big_zstd = zstd::stream::encode_all(&big[..], 1).unwrap();
         let mut h_bomb = HeaderMap::new();
@@ -218,7 +203,6 @@ mod tests {
     fn decodes_multiple_content_encoding_headers_and_caps_stacked_layers() {
         let original = br#"{"model":"gpt-5.2-codex","input":"multi-header content-encoding"}"#;
 
-        // Applied in order: gzip first, then zstd on top -> two separate Content-Encoding headers.
         let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         gz_enc.write_all(original).unwrap();
         let gz_bytes = gz_enc.finish().unwrap();
@@ -237,7 +221,6 @@ mod tests {
             original.len().to_string()
         );
 
-        // More than MAX_CONTENT_ENCODING_LAYERS stacked encodings is rejected as 415.
         let mut stacked = HeaderMap::new();
         stacked.insert(
             CONTENT_ENCODING,

@@ -8,8 +8,6 @@ use std::sync::Arc;
 use tokio::sync::mpsc::{Receiver, Sender};
 use vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord;
 
-// A real in-stream observer: SSE bytes through `observe`, the production tap callback and the
-// production write-behind hook, on the engine the test drives.
 pub(super) fn stream_tap(
     engine: &Arc<SchedulerEngine>,
     tx: &Sender<CodexRuntimePersistEvent>,
@@ -32,7 +30,6 @@ pub(super) fn stream_frame(tap: &mut CodexRateLimitTap, limits: Value) {
     tap.observe(format!("event: response\ndata: {frame}\n\n").as_bytes());
 }
 
-/// A standby: booted from the records committed at that moment and seeded like a restart.
 pub(super) fn boot_standby(
     vm: &Value,
     persisted: Option<&Value>,
@@ -50,12 +47,8 @@ pub(super) fn drain(rx: &mut Receiver<CodexRuntimePersistEvent>) -> Vec<CodexRun
 
 #[derive(Clone, Copy, Debug)]
 enum Event {
-    /// Two streams of the slot report the same 5h window at the same millisecond (30, then 100).
     TwoStreams,
-    /// The first of those streams later reports only 7d; its event carries the stale 5h = 30.
     StreamWeekly,
-    /// The same stream then reports only a new 5h reset (`window_minutes` + `reset_at`, no
-    /// utilization). Its event carries the stream's stale 5h = 30 without sampling it again.
     StreamReset,
     Passive,
     Opening,
@@ -72,32 +65,25 @@ enum Event {
     Limited,
     RefreshError,
     Switch,
-    /// Back to the account before the last `Switch` (B→A→B); the interim account wrote nothing.
     SwitchBack,
     SwitchParked,
     OldFrame,
     Future,
     Gate,
     FutureSample(u64, bool),
-    /// A probe whose 5h / 7d windows are sampled a day ahead (+ offset) of the base, 5h = pct.
     FutureWindow(u64, u64),
     Restart,
-    /// The standby boots now from the committed disk and row (no time passes).
     StandbyBoot,
-    /// The standby, which never saw the leader's traffic, takes over through the reseed.
     Promotion,
 }
 
 use Event::*;
 
-// Each account tenure starts a new history. Replay the log independently for each column.
-// Values are integral percentages, absolute reset milliseconds and the credits flag (0/1).
 type Values = [Option<u64>; 5];
 
 fn replay(log: &[(u64, u64, bool, Values)]) -> Values {
     let mut times = [None; 5];
     let mut result = [None; 5];
-    // Per field: a future stamp at or below the highest one seen keeps its first clamp.
     let mut highest_future = [None; 5];
     for &(raw, now, passive, fields) in log {
         let at = raw.min(now);
@@ -142,8 +128,6 @@ fn check_node(engine: &SchedulerEngine, expected: Values, context: &str) {
 
 pub(super) type Row = Option<CodexSlotRuntimeRecord>;
 
-// CI uses the existing in-memory row fixture. On PG the same closure receives the
-// locked row, and the assertions read the committed data through a fresh query.
 pub(super) async fn merge_row(
     pg: Option<&vm2_store::Store>,
     row: &mut Row,
@@ -157,7 +141,6 @@ pub(super) async fn merge_row(
             .unwrap()
             .into_parts();
     } else if let Some(mut saved) = merge(row.clone()) {
-        // The revision `merge_with` stamps under the lock.
         let rev = vm2_store::repos::codex_slot_runtime::row_revision(row.as_ref()) + 1;
         vm2_store::repos::codex_slot_runtime::set_row_revision(&mut saved, rev);
         *row = Some(saved);
@@ -194,10 +177,8 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
     let mut row: Option<CodexSlotRuntimeRecord> = None;
     let mut log = Vec::new();
     let mut disk_log = Vec::new();
-    // The previous tenure's history, and whether the current account has written since.
     let mut stashed = None;
     let mut tenure_writes = false;
-    // The account a refresh error was last recorded for in the current row, if any.
     let mut error_owner: Option<String> = None;
     let mut previous = codex_vm_with_account("fake-previous");
     let mut now = CLOCK_T0;
@@ -425,7 +406,6 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
                         Some(iso(now))
                     );
                 } else {
-                    // The statement `set_refresh_error` runs, on the in-memory row.
                     let saved = row.get_or_insert_with(Default::default);
                     saved.refresh_error = error;
                     saved.refresh_error_at = Some(iso(now));
@@ -511,7 +491,6 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
         vm = read_vm(&root, "vm-test");
         let persisted = row.as_ref().map(|r| serde_json::to_value(r).unwrap());
         if matches!(event, Tick) {
-            // A control-plane read can see just the same-ms probe before the batch commits.
             control_plane_tick(&engine, &vm, None);
             control_plane_tick(&engine, &vm, persisted.as_ref());
             control_plane_tick(&standby, &vm, persisted.as_ref());
@@ -566,8 +545,6 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
         let view =
             vm2_schedcfg::codex::merge_codex_runtime_into_vm(&vm, persisted.as_ref(), now as f64);
         check_view(&view, None, now, expected, &format!("{context} merged VM"));
-        // A refresh error shows to the account it was recorded for, and only to it; the usage
-        // monitor skips exactly those slots.
         if matches!(event, RefreshError | SwitchBack) {
             let owner = vm2_schedcfg::codex::codex_chatgpt_account_session_key(&vm);
             let shown = view.pointer("/refresh_error").is_some_and(|e| !e.is_null());
@@ -677,7 +654,6 @@ fn check_view(vm: &Value, persisted: Option<&Value>, now: u64, expected: Values,
     assert_eq!([u5, u7, r5, r7, credits], expected, "{context} persisted");
 }
 
-// The PG fixture and the production test slot both use vm-test.
 pub(super) static PG_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(super) async fn database() -> Option<vm2_store::Store> {
@@ -688,8 +664,6 @@ pub(super) async fn database() -> Option<vm2_store::Store> {
     }
 }
 
-/// #4663 review P2-3: three probes sampled a day ahead at writer clocks T, T+1s, T+2s; the third
-/// re-sends the first one's stamp. Persistence keeps the node's high-water rule for windows too.
 #[tokio::test]
 async fn review_future_window() {
     let _guard = PG_SLOT.lock().await;
@@ -708,8 +682,6 @@ async fn review_future_window() {
     .await;
 }
 
-/// #4663 review P2-1: a refresh error of an empty row's account, then B's row, a switch to A, A's
-/// `oauth_revoked` and the switch back to B (B→A→B).
 #[tokio::test]
 async fn review_refresh_owner() {
     let _guard = PG_SLOT.lock().await;
@@ -729,8 +701,6 @@ async fn review_refresh_owner() {
     .await;
 }
 
-/// #4663 review P1-2: the standby seeded the probe's spendable credits; the leader then took a
-/// same-ms passive "none spendable" frame and committed it. Promotion must agree with a cold start.
 #[tokio::test]
 async fn review_promotion_credit() {
     let _guard = PG_SLOT.lock().await;
@@ -750,8 +720,6 @@ async fn review_promotion_credit() {
     .await;
 }
 
-/// #4680 review P1-1 (`extra4680_partial`): after the two same-ms streams and the 7d-only frame,
-/// the first stream reports only a new 5h reset. Its 5h utilization was not sampled again.
 #[tokio::test]
 async fn extra4680_partial() {
     let _guard = PG_SLOT.lock().await;
@@ -763,7 +731,6 @@ async fn extra4680_partial() {
     .await;
 }
 
-/// #4663 review P1-1: a stream's later 7d-only event carries its stale same-ms 5h reading.
 #[tokio::test]
 async fn review_stream_tie() {
     let _guard = PG_SLOT.lock().await;
@@ -831,8 +798,6 @@ async fn mixed_custom_frame_keeps_standard_windows() {
     run(10003, &[Passive, Custom, Restart], None).await;
 }
 
-/// #4663 review P1-2, the other half: a same-ms seed replaces a held official copy but not a
-/// passive frame this node took itself and has not flushed yet.
 #[test]
 fn seed_tie_keeps_unflushed_local_passive() {
     let (root, store) = temp_vm_store("round5-unflushed");
@@ -857,8 +822,6 @@ fn seed_tie_keeps_unflushed_local_passive() {
     assert!(gate_reached(&engine));
 }
 
-/// The panel's 5h / 7d percentages for `vm` (vm.json merged with `persisted`) with the node's
-/// live passive samples overlaid, as the slot list shows them.
 pub(super) fn panel_windows(
     engine: &SchedulerEngine,
     vm: &Value,
@@ -878,9 +841,6 @@ pub(super) fn panel_windows(
     (pct("5h"), pct("7d"))
 }
 
-/// #4663 review P2-4: at T a probe wrote (30, 40); a single passive frame of the same T reads
-/// (100, 42). Before the batch commits, the panel shows the node's same-ms passive sample like
-/// the node gate does; after the commit it shows the committed (100, 42).
 #[tokio::test]
 async fn literal_single_passive_tie() {
     let _guard = PG_SLOT.lock().await;

@@ -1,14 +1,11 @@
 use sha2::{Digest, Sha256};
 
-/// Compute lowercase hex SHA-256 digest of bytes.
 pub fn sha256_hex(input: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input);
     hex::encode(hasher.finalize())
 }
 
-/// Compute RFC 2104 HMAC-SHA256 lowercase hex digest, matching Node's
-/// `crypto.createHmac('sha256', secret).update(message).digest('hex')`.
 pub fn hmac_sha256_hex(secret: &[u8], message: &[u8]) -> String {
     const BLOCK_SIZE: usize = 64;
     let mut key_block = [0u8; BLOCK_SIZE];
@@ -37,8 +34,6 @@ pub fn hmac_sha256_hex(secret: &[u8], message: &[u8]) -> String {
     hex::encode(outer.finalize())
 }
 
-/// Compute RFC 3174 SHA-1 lowercase hex digest, used solely for Redis cache
-/// prefix-epoch key tag parity with Node's `MultiTierCacheClient._computeEpochTag`.
 pub fn sha1_hex(data: &[u8]) -> String {
     let mut h0: u32 = 0x6745_2301;
     let mut h1: u32 = 0xEFCD_AB89;
@@ -107,10 +102,7 @@ pub fn sha1_hex(data: &[u8]) -> String {
     hex::encode(out)
 }
 
-/// Constant-time string comparison.
-///
-/// Avoids early return on length mismatch and shields byte loads with `black_box`
-/// so the loop is not lowered to a short-circuit `memcmp`.
+/// Avoids length short-circuit and uses `black_box` so LLVM does not lower to `memcmp`.
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
     let ab = std::hint::black_box(a.as_bytes());
     let bb = std::hint::black_box(b.as_bytes());
@@ -132,7 +124,6 @@ mod tests {
 
     #[test]
     fn hmac_sha256_matches_rfc4231_case_2() {
-        // RFC 4231 Test Case 2: Key = "Jefe", Data = "what do ya want for nothing?"
         let mac = hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?");
         assert_eq!(
             mac,

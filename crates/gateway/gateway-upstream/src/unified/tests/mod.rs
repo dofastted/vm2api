@@ -1,5 +1,3 @@
-//! Scenario-organized test suite for `unified`, preserving original `unified::tests::*` discovery names.
-
 mod billing_crag_and_audit;
 mod caller_paths_4806;
 mod failover_and_routing;

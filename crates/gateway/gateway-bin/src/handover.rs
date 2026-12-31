@@ -20,11 +20,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
-/// Upper bound for waiting on must-finish leader runs during `SIGUSR1` (ported from `vm2d`).
 pub const MUST_FINISH_WAIT: Duration = Duration::from_secs(15);
-/// `handover-released` is emitted no later than this after `SIGUSR1` (`bg-deploy.sh` waits 20 s).
+/// `bg-deploy.sh` waits 20s for `handover-released` after `SIGUSR1`.
 pub const HANDOVER_RELEASE_DEADLINE: Duration = Duration::from_secs(17);
-/// Default path to the blue/green entrypoint sync helper.
 pub const DEFAULT_ENTRYPOINT_BIN: &str = "/usr/local/bin/vm2api-entrypoint";
 
 fn report_log_flush(
@@ -40,11 +38,6 @@ fn report_log_flush(
     }
 }
 
-/// Hydrate active sticky bindings, node penalties, reset watermarks, and 7-day daily session
-/// creations directly from PostgreSQL into `SchedulerEngine` without marking `DirtyDeltaRing`
-/// dirty. Used both at gateway startup and on blue-green `SIGUSR2` standby promotion after
-/// acquiring the exclusive data-dir `flock` (guaranteeing the outgoing leader's `SIGUSR1` flush
-/// has committed).
 pub async fn hydrate_scheduler_state_from_store(
     engine: &SchedulerEngine,
     store: &SchedulerPersistenceStore,
@@ -62,8 +55,7 @@ pub async fn hydrate_scheduler_state_from_store(
         }
     };
     let snapshot = engine.config_snapshot();
-    // A standby may boot long before promotion. It cannot reserve a writer
-    // epoch until SIGUSR2 owns the data-dir lock.
+    // Standby cannot reserve a writer epoch until SIGUSR2 owns the data-dir lock.
     if (engine.role() != Role::Standby || context == "SIGUSR2")
         && snapshot
             .raw
@@ -105,8 +97,7 @@ pub async fn hydrate_scheduler_state_from_store(
             return Err(e);
         }
     };
-    // Read after P/H so a binding that committed during the loads also
-    // covers a mixture of pre-bind and post-bind rows.
+    // Read after P/H so a binding committed mid-load covers both pre- and post-bind rows.
     let unresolved: Vec<_> = snapshot
         .raw
         .nodes
@@ -169,13 +160,6 @@ fn batch_items(drained: &scheduler_proto::DrainResponse) -> usize {
         + drained.credential_health_deletes.len()
 }
 
-/// Drain pending `DirtyDeltaRing` batches from `SchedulerEngine` and persist them durably
-/// into `scheduler_sticky_bindings`, `scheduler_node_penalties`, and
-/// `settings['scheduler_sticky_reset_watermarks']` before ACKing each batch.
-///
-/// Safe to call concurrently from the 1s background flusher and from `SIGUSR1`/`SIGTERM` handover:
-/// batches are only ACKed after DB commit succeeds, so transient DB errors leave deltas intact
-/// for the next retry without losing sticky bindings or penalties.
 pub async fn drain_and_persist_scheduler_state(
     engine: &SchedulerEngine,
     store: Option<&SchedulerPersistenceStore>,
@@ -184,8 +168,6 @@ pub async fn drain_and_persist_scheduler_state(
     flush_scheduler_deltas(engine, store, context).await.0
 }
 
-// A zero write count can mean a concurrent flusher already committed the
-// mutation. Panel callers need to distinguish this from a failed batch.
 pub(crate) async fn flush_scheduler_deltas(
     engine: &SchedulerEngine,
     store: Option<&SchedulerPersistenceStore>,
@@ -218,8 +200,6 @@ pub(crate) async fn flush_scheduler_deltas(
             match st.persist_drain_outcome(&drained).await {
                 Ok(outcome) => {
                     total_persisted += outcome.written;
-                    // Retire only a fully accounted transaction. The ring checks
-                    // each marker revision, preserving concurrent replacements.
                     if outcome.written + outcome.rejected + outcome.no_op != batch_items {
                         warn!(
                             context,
@@ -304,7 +284,6 @@ pub struct GatewayHealthPayload {
     pub role: Option<&'static str>,
 }
 
-/// RAII guard tracking active in-flight gateway requests for graceful shutdown drain.
 pub struct InflightGuard {
     coordinator: Arc<HandoverCoordinator>,
 }
@@ -318,9 +297,6 @@ impl Drop for InflightGuard {
     }
 }
 
-/// PID 1 Blue-Green Handover Coordinator aligning 1:1 with `scripts/docker-entrypoint.sh`,
-/// `deploy/bluegreen/bg-deploy.sh`, and `vm2d` (`FD=9` flock + `SIGUSR1/2/TERM/HUP` +
-/// `MUST_FINISH_WAIT` + `LoadWriter`/`LoadReader` + `run_exclusive_pass` + stdout JSON events).
 pub struct HandoverCoordinator {
     role: AtomicU8,
     shutting_down: AtomicBool,
@@ -380,7 +356,7 @@ impl HandoverCoordinator {
         let fd = bootstrap_lock_fd.unwrap_or(-1);
         #[cfg(unix)]
         if fd >= 0 {
-            // Ensure child processes NEVER inherit PID 1's exclusive FD=9 lock.
+            // Ensure child processes never inherit PID 1's exclusive FD=9 lock.
             unsafe {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
                 if flags >= 0 {
@@ -414,7 +390,6 @@ impl HandoverCoordinator {
         &self.data_dir
     }
 
-    // Bound a lost peer-gone/SIGHUP notification as well as each individual dial.
     pub(crate) fn codex_takeover_pending(&self) -> bool {
         self.role() == GatewayRole::Leader
             && self.codex_takeover_started.lock().is_some_and(|start| {
@@ -426,13 +401,10 @@ impl HandoverCoordinator {
         self.bluegreen_enabled
     }
 
-    /// The draining peer's applied load while `LoadReader` runs (`None` otherwise).
     pub fn foreign_load(&self) -> Option<Value> {
         self.load_reader.lock().as_ref().map(LoadReader::snapshot)
     }
 
-    /// Non-blocking exclusive `flock(2)` on `data_dir` for a blue/green leader booted without an
-    /// inherited `VM2API_BOOTSTRAP_LOCK_FD`. Returns `Ok(false)` when another leader holds it.
     #[cfg(unix)]
     pub fn try_acquire_leader_lock(&self) -> std::io::Result<bool> {
         let fd = self.ensure_lock_fd()?;
@@ -443,8 +415,6 @@ impl HandoverCoordinator {
         }
     }
 
-    /// Whether a draining blue/green peer may still run. It keeps its load file until its Codex
-    /// kernels have stopped; one left by a crash counts as long as `LoadReader` would wait for it.
     pub(crate) fn peer_may_be_draining(&self) -> bool {
         if !self.bluegreen_enabled {
             return false;
@@ -462,8 +432,6 @@ impl HandoverCoordinator {
         written_at.is_none_or(|at| now - at <= ReaderTimings::default().gone.as_millis() as f64)
     }
 
-    /// Wait until the draining peer's load file is removed or no longer rewritten. Independent of
-    /// the `SIGUSR2` reader, so a `SIGHUP` does not end it.
     pub(crate) async fn wait_peer_gone(&self, timings: ReaderTimings) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let reader = LoadReader::start(
@@ -479,7 +447,6 @@ impl HandoverCoordinator {
         reader.stop();
     }
 
-    /// Start publishing draining load to `<data_dir>/run/handover-load.json` every 1s (5s heartbeat).
     pub fn start_load_writer(&self, engine: Option<&Arc<SchedulerEngine>>) {
         let read: Arc<dyn Fn() -> Value + Send + Sync> = match engine {
             Some(eng) => {
@@ -499,14 +466,12 @@ impl HandoverCoordinator {
         }
     }
 
-    /// Stop the draining `LoadWriter`, removing `data/run/handover-load.json` when `remove` is true.
     pub fn stop_load_writer(&self, remove: bool) {
         if let Some(w) = self.load_writer.lock().take() {
             w.stop(remove);
         }
     }
 
-    /// Start watching `<data_dir>/run/handover-load.json` from the outgoing draining leader.
     pub fn start_load_reader(
         &self,
         on_peer_gone: Option<Box<dyn FnOnce() + Send>>,
@@ -533,7 +498,6 @@ impl HandoverCoordinator {
         }
     }
 
-    /// Stop `LoadReader` and clear any applied foreign load.
     pub fn stop_load_reader(&self) {
         if let Some(r) = self.load_reader.lock().take() {
             r.stop();
@@ -580,7 +544,6 @@ impl HandoverCoordinator {
         Duration::from_millis(self.shutdown_drain_timeout_ms)
     }
 
-    /// Health payload matching both `bg-deploy.sh` (`role()` regex) and `src/server.mjs`.
     pub fn health_payload(&self) -> GatewayHealthPayload {
         if self.is_shutting_down() {
             return GatewayHealthPayload {
@@ -608,7 +571,6 @@ impl HandoverCoordinator {
         }
     }
 
-    /// Format exact stdout JSON lines watched by `deploy/bluegreen/bg-deploy.sh`.
     pub fn format_event(event: &str, include_ok: bool) -> String {
         let encoded = serde_json::to_string(event).unwrap_or_else(|_| "\"\"".to_owned());
         if include_ok {
@@ -627,8 +589,7 @@ impl HandoverCoordinator {
         loop {
             let notified = self.drain_notify.notified();
             tokio::pin!(notified);
-            // Enable waiter registration BEFORE loading `in_flight` so `InflightGuard::drop`'s
-            // `notify_waiters()` cannot be lost between the atomic load and `.await`.
+            // Enable waiter before loading in_flight so Drop::notify_waiters cannot race between load and await.
             notified.as_mut().enable();
             if self.in_flight.load(Ordering::Acquire) == 0 {
                 return true;
@@ -671,7 +632,6 @@ impl HandoverCoordinator {
                 Ok(fd)
             }
             Err(winner) => {
-                // Close duplicate OFD so `flock(2)` always targets one canonical descriptor.
                 unsafe {
                     let _ = libc::close(fd);
                 }
@@ -744,13 +704,6 @@ impl HandoverCoordinator {
         .await
     }
 
-    /// Full pure-Rust blue-green `SIGUSR1` handover (`vm2d` `handover_leadership` parity):
-    /// - Emits `handover-jobs-stopped`;
-    /// - Runs persistence flushes in parallel with bounded `MUST_FINISH_WAIT` (15 s) for in-flight
-    ///   must-finish leader jobs, all within `HANDOVER_RELEASE_DEADLINE` (17 s);
-    /// - Demotes scheduler engine & control-plane relays/streams;
-    /// - Switches role to `Draining`, starts `LoadWriter` (`data/run/handover-load.json`),
-    ///   unlocks `FD=9` `flock`, and emits `handover-released`.
     #[allow(clippy::too_many_arguments)]
     pub async fn handle_sigusr1_bluegreen<MFut, DFut>(
         &self,
@@ -782,8 +735,6 @@ impl HandoverCoordinator {
             .checked_sub(Duration::from_millis(500))
             .unwrap_or(deadline);
         let flush_fut = tokio::time::timeout_at(flush_deadline, async {
-            // Give short in-flight HTTP/SSE requests a bounded settle window before flushing
-            // billing/logs, without risking bg-deploy.sh's 20s handover timeout on long streams.
             let settle_budget = Duration::from_secs(2).min(self.shutdown_drain_timeout());
             let settled = self.wait_inflight_drain(settle_budget).await;
             info!(
@@ -800,9 +751,7 @@ impl HandoverCoordinator {
                     warn!(error = %e, "billing drain error during SIGUSR1 handover");
                 }
             }
-            // Flush, don't close: after the handover this instance keeps serving in-flight streams
-            // (and whatever haproxy still sends before the switch) until SIGTERM's drain, and their
-            // usage_logs / request_attempts / request_log_debug rows must still be written.
+            // Flush, don't close: draining streams keep writing usage/request logs until SIGTERM.
             if let Some(sink) = log_sink {
                 report_log_flush("SIGUSR1", sink.flush_pending(Duration::from_secs(5)).await);
             }
@@ -840,8 +789,7 @@ impl HandoverCoordinator {
         .await
         .is_err()
         {
-            // bg-deploy restarts the incumbent on a failed release. Never give the peer
-            // permission to mutate gates while an old SSH or certificate write can finish.
+            // Keep bootstrap lock on demotion timeout so the peer cannot mutate gates while old ops finish.
             warn!("[handover] demotion timed out; retaining bootstrap lock");
             self.events
                 .stdout(&events::handover_released(false, self.in_flight_count()));
@@ -870,8 +818,6 @@ impl HandoverCoordinator {
     }
 
     #[cfg(test)]
-    /// Blue-green Step 3 (`SIGUSR2`): acquire `flock` -> re-hydrate scheduler state & promote
-    /// `SchedulerEngine` -> emit `standby-activated`.
     pub async fn handle_sigusr2(&self) -> bool {
         self.handle_sigusr2_with_persistence(None, None).await
     }
@@ -885,10 +831,6 @@ impl HandoverCoordinator {
             .await
     }
 
-    /// Full pure-Rust blue-green `SIGUSR2` activation (`vm2d` `activate_standby` parity):
-    /// acquires `data_dir` `flock`, re-hydrates persisted scheduler state, promotes engine &
-    /// control plane, starts `LoadReader` (`handover-peer-gone` hook), and emits
-    /// `standby-activate` + `standby-activated` (or stderr `standby-activate-failed`).
     pub async fn handle_sigusr2_bluegreen<PFut>(
         &self,
         engine: Option<&Arc<SchedulerEngine>>,
@@ -1001,8 +943,6 @@ impl HandoverCoordinator {
         true
     }
 
-    /// `runCapture('/usr/local/bin/vm2api-entrypoint', ['sync'], { timeoutMs: 120_000 })`
-    /// (`vm2d/src/app.rs:539-572`).
     pub async fn entrypoint_sync(&self) -> (bool, bool) {
         let mut cmd = tokio::process::Command::new(&self.entrypoint_bin);
         cmd.arg("sync")
@@ -1038,13 +978,6 @@ impl HandoverCoordinator {
         }
     }
 
-    /// `SIGHUP` or `handover-peer-gone`: `run_exclusive_pass()`.
-    ///
-    /// One-shot host handover tasks (`stop_load_reader`, `entrypoint_sync`, `mark_exclusive`,
-    /// `wrap_sync`) execute at most once per process via `self.exclusive_pass`, while shared Codex
-    /// kernel recovery (`recycle_codex`) stays retryable across subsequent `SIGHUP` / peer-gone
-    /// notifications until it completes without failures (preventing an early `SIGHUP` or
-    /// transient socket race from permanently stranding shared Codex).
     pub async fn run_exclusive_pass<CFut, MFut>(
         &self,
         deferred_keys: Vec<String>,
@@ -1055,8 +988,7 @@ impl HandoverCoordinator {
         CFut: Future<Output = Value>,
         MFut: Future<Output = Vec<String>>,
     {
-        // SIGHUP and peer-gone can arrive together. Serialize the retry as well as the
-        // initial pass so a late failed attempt cannot rearm a verified recovery.
+        // Serialize SIGHUP and peer-gone retries so a late failure cannot rearm a verified recovery.
         let mut pass = self.exclusive_pass.lock().await;
         if self.role() != GatewayRole::Leader || matches!(*pass, ExclusivePass::Complete) {
             return;
@@ -1127,9 +1059,6 @@ impl HandoverCoordinator {
             .await;
     }
 
-    /// Post-drain shutdown finalizer called after in-flight streams and background jobs have stopped:
-    /// stop `LoadWriter` (removing `handover-load.json`) & `LoadReader` -> drain Billing -> drain
-    /// `LogSink` (including Redis `live:inflight`) -> flush observability and durably persist `DirtyDeltaRing` side by side -> release `FD=9` flock.
     pub async fn finalize_sigterm_with_persistence(
         &self,
         log_sink: Option<&Arc<dyn LogSink>>,
@@ -1151,7 +1080,6 @@ impl HandoverCoordinator {
         if let Some(sink) = log_sink {
             report_log_flush("SIGTERM", sink.drain(Duration::from_secs(10)).await);
         }
-        // They share no data. The caller's deadline may be shorter than a stuck usage flush.
         let usage = async {
             if let Some(obs) = observability {
                 let _ = tokio::time::timeout(Duration::from_secs(10), obs.flush()).await;
@@ -1220,12 +1148,9 @@ mod tests {
     async fn wait_inflight_drain_never_loses_wakeup_and_respects_timeout() {
         let coord = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
 
-        // 1. Active guard blocks until timeout when never dropped.
         let held = coord.track_request();
         assert!(!coord.wait_inflight_drain(Duration::from_millis(20)).await);
 
-        // 2. Pin & poll `wait_inflight_drain` once while `in_flight == 1`, drop the last guard
-        //    immediately, and confirm wakeup arrives in milliseconds instead of stalling 10s.
         let wait_fut = coord.wait_inflight_drain(Duration::from_secs(10));
         tokio::pin!(wait_fut);
         let noop_waker = Waker::noop();
@@ -1291,19 +1216,14 @@ mod tests {
             assert_eq!(fd1, fd2);
             assert_eq!(fd_dev_ino(fd1), Some(target_id));
 
-            // Exclusive flock is held by `coord`'s open file description.
             let contended = unsafe { libc::flock(probe_fd, libc::LOCK_EX | libc::LOCK_NB) };
             assert_eq!(contended, -1);
 
             coord.unlock_bootstrap_fd().unwrap();
-            // Re-lock before Drop (without calling unlock_bootstrap_fd) so only
-            // `close(fd)` in `Drop` can release the kernel open-file-description flock.
             coord.lock_bootstrap_fd_exclusive().unwrap();
             fd1
         };
 
-        // Even if another test thread immediately recycles integer `opened_fd`, it can
-        // no longer point to `tmp`, and the exclusive flock on `tmp` is released.
         assert_ne!(fd_dev_ino(opened_fd), Some(target_id));
         let acquired = unsafe { libc::flock(probe_fd, libc::LOCK_EX | libc::LOCK_NB) };
         assert_eq!(acquired, 0);
@@ -1312,7 +1232,6 @@ mod tests {
             let _ = libc::close(probe_fd);
         }
 
-        // Externally supplied `bootstrap_lock_fd` is NOT closed on Drop.
         let ext_fd = unsafe {
             libc::open(
                 c_path.as_ptr(),
@@ -1399,7 +1318,6 @@ mod tests {
         assert!(activated);
         assert_eq!(coord.role(), GatewayRole::Leader);
 
-        // Verify exclusive lock remains held on coordinator's OFD after `dup_fd` closed.
         let probe_fd = unsafe {
             libc::open(
                 c_path.as_ptr(),
@@ -1435,7 +1353,6 @@ mod tests {
         ));
         std::fs::create_dir_all(&tmp).unwrap();
 
-        // 1. Outgoing Leader: SIGUSR1 drains and demotes SchedulerEngine to Standby.
         let engine = Arc::new(SchedulerEngine::new(
             scheduler_core::EngineOptions::default(),
         ));
@@ -1449,7 +1366,6 @@ mod tests {
         assert_eq!(leader_coord.role(), GatewayRole::Draining);
         assert_eq!(engine.role(), Role::Standby);
 
-        // 2. Incoming Standby: starts in Standby; SIGUSR2 acquires flock and promotes SchedulerEngine to Leader.
         let standby_engine = Arc::new(SchedulerEngine::new(
             scheduler_core::EngineOptions::default(),
         ));
@@ -1473,9 +1389,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// The promoted standby must pick up what the outgoing leader flushed to PostgreSQL. Uses a live PG when
-    /// `VM2API_TEST_PG_URL` is set (isolated schema, dropped afterwards), otherwise it is
-    /// skipped like the PG-backed tests in `wiring.rs`.
     #[tokio::test]
     async fn sigusr2_rehydrates_sticky_bindings_from_postgres_on_promotion() {
         use compact_str::CompactString;
@@ -1499,7 +1412,6 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_millis() as i64;
-        // The columns of `scheduler_sticky_bindings` (migration 008): one live Session binding.
         client
             .batch_execute(&format!(
                 "CREATE SCHEMA \"{schema}\";
@@ -1555,11 +1467,9 @@ mod tests {
             .map(|b| b.identity_id.clone())
             .collect::<Vec<CompactString>>()
         };
-        // The standby starts without the leader's binding...
         assert!(session_bindings(&engine).is_empty());
         assert_eq!(engine.role(), Role::Standby);
 
-        // ...and holds it once promoted, because the promotion re-reads PostgreSQL after taking the flock.
         let coord =
             HandoverCoordinator::with_options(GatewayRole::Standby, None, tmp.clone(), true, 100);
         assert!(
@@ -1665,7 +1575,6 @@ mod tests {
         let mark_calls = Arc::new(AtomicUsize::new(0));
         let codex_calls = Arc::new(AtomicUsize::new(0));
 
-        // 1st SIGHUP: shared Codex recovery fails (e.g. old peer hadn't exited yet).
         let mc1 = Arc::clone(&mark_calls);
         let cc1 = Arc::clone(&codex_calls);
         coord
@@ -1685,7 +1594,6 @@ mod tests {
         assert_eq!(mark_calls.load(Ordering::Acquire), 1);
         assert_eq!(codex_calls.load(Ordering::Acquire), 1);
 
-        // 2nd SIGHUP after old peer exits: MUST retry recycle_codex, MUST NOT re-run mark_exclusive!
         let mc2 = Arc::clone(&mark_calls);
         let cc2 = Arc::clone(&codex_calls);
         coord
@@ -1713,7 +1621,6 @@ mod tests {
             "failed Codex recovery must retry on subsequent SIGHUP"
         );
 
-        // 3rd SIGHUP once recovery succeeded: no redundant recycle needed.
         let mc3 = Arc::clone(&mark_calls);
         let cc3 = Arc::clone(&codex_calls);
         coord
@@ -1750,7 +1657,6 @@ mod tests {
             HandoverCoordinator::with_options(GatewayRole::Leader, None, tmp.clone(), false, 100);
         let codex_calls = Arc::new(AtomicUsize::new(0));
 
-        // 1st SIGHUP: binary_missing -> failed=[] but verified=false -> MUST stay armed!
         let c1 = Arc::clone(&codex_calls);
         coord
             .run_exclusive_pass(
@@ -1772,7 +1678,6 @@ mod tests {
             .await;
         assert_eq!(codex_calls.load(Ordering::Acquire), 1);
 
-        // 2nd SIGHUP: inflight_busy (deferred=["shared"]) -> MUST stay armed!
         let c2 = Arc::clone(&codex_calls);
         coord
             .run_exclusive_pass(
@@ -1794,7 +1699,6 @@ mod tests {
             .await;
         assert_eq!(codex_calls.load(Ordering::Acquire), 2);
 
-        // 3rd SIGHUP: verified=true -> latches completion!
         let c3 = Arc::clone(&codex_calls);
         coord
             .run_exclusive_pass(
@@ -1816,7 +1720,6 @@ mod tests {
             .await;
         assert_eq!(codex_calls.load(Ordering::Acquire), 3);
 
-        // 4th SIGHUP: already verified -> does not re-run.
         let c4 = Arc::clone(&codex_calls);
         coord
             .run_exclusive_pass(
@@ -1859,7 +1762,6 @@ mod tests {
         assert_eq!(coord.role(), GatewayRole::Standby);
         assert_eq!(engine.role(), Role::Standby);
 
-        // Lock fd must have been unlocked so another peer or retry can acquire it immediately.
         #[cfg(unix)]
         {
             let other = HandoverCoordinator::with_options(

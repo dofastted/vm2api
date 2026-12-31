@@ -11,10 +11,8 @@ use super::*;
 
 #[derive(Default)]
 struct Panel {
-    /// `GET /vms` answers 503 this many times first.
     starting: AtomicUsize,
     telemetry: Mutex<Value>,
-    /// The kernel sync reports a failed slot, which the server answers with 400.
     sync_fails: std::sync::atomic::AtomicBool,
     calls: Mutex<Vec<(String, Value)>>,
     egress: Mutex<Value>,
@@ -145,7 +143,6 @@ fn the_arguments_of_the_old_scripts_are_accepted() {
 async fn refresh_waits_for_the_panel_then_syncs_kernels_and_telemetry() {
     let panel = Arc::new(Panel::default());
     panel.starting.store(2, Ordering::SeqCst);
-    // A refused launch policy and a slot without telemetry support are not failures.
     *panel.telemetry.lock() = json!({ "items": [
         { "id": "vm-a", "ok": false, "code": "telemetry_not_ready" },
         { "id": "vm-b", "ok": false, "code": "telemetry_unsupported" },
@@ -159,7 +156,6 @@ async fn refresh_waits_for_the_panel_then_syncs_kernels_and_telemetry() {
     assert_eq!(done.report["kernel_sync"]["ok_count"], 1);
     let calls = panel.calls.lock();
     let paths: Vec<&str> = calls.iter().map(|(p, _)| p.as_str()).collect();
-    // A helper that is still the Go program only changes when something rebuilds it.
     assert_eq!(paths, ["vms", "nodes", "sync", "telemetry", "egress"]);
     assert_eq!(calls[2].1, json!({ "restart": true }));
     assert_eq!(
@@ -218,7 +214,6 @@ async fn an_egress_helper_that_fails_to_switch_fails_the_refresh_by_name() {
 async fn a_lost_egress_answer_keeps_the_slot_reports() {
     let panel = Arc::new(Panel::default());
     *panel.telemetry.lock() = json!({ "items": [] });
-    // Not an object: the client cannot read it as a report.
     *panel.egress.lock() = json!("gone");
     let base = serve(panel).await;
 
@@ -256,7 +251,6 @@ async fn no_key_changes_nothing() {
     assert!(panel.calls.lock().is_empty());
 }
 
-/// `SlotEnv::from_process` keeps only the slot layer's keys: anything else read here must be listed.
 #[test]
 fn every_environment_key_the_command_reads_is_captured() {
     let source = include_str!("../fleet_services.rs");
