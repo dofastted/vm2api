@@ -261,66 +261,91 @@ impl RiskSnapshotStore {
 
     async fn lift_ban_row(&self, request_id: &str, key: &str) -> Result<bool, StoreError> {
         let StoreDatabase::Postgres(pool) = &self.db;
-        let mut client = pool.get().await.map_err(database_error)?;
-        let tx = client.transaction().await.map_err(database_error)?;
-        let current = lock_ban_row(&tx, key).await?.current;
-        let Some((write, written_since)) = self.ban_journal.lock().take(request_id, key) else {
-            return Ok(false);
-        };
-        let Some(current) = current.filter(|c| {
-            c.first_seen_at == write.after.first_seen_at && write.before.as_ref() != Some(c)
-        }) else {
-            return Ok(false);
-        };
-        let still_ours = !written_since
-            && !write.shared
-            && current.source_request_id.as_deref() == Some(request_id)
-            && current == write.after;
-        if still_ours {
-            match &write.before {
-                None => {
-                    tx.execute(
-                        "DELETE FROM refusal_device_blocks WHERE device_id = $1",
-                        &[&key],
-                    )
-                    .await
-                }
-                Some(b) => {
-                    tx.execute(
-                        "UPDATE refusal_device_blocks SET source_request_id = $2, fingerprint = $3,
-                            reason = $4, session_id = $5, violations = $6, expires_at = $7
-                         WHERE device_id = $1",
-                        &[
-                            &key,
-                            &b.source_request_id,
-                            &b.fingerprint,
-                            &b.reason,
-                            &b.session_id,
-                            &b.violations,
-                            &b.expires_at,
-                        ],
-                    )
-                    .await
-                }
-            }
-            .map_err(database_error)?;
-        } else {
-            let violations = (current.violations - write.counted).max(1);
-            tx.execute(
-                "UPDATE refusal_device_blocks SET violations = $2 WHERE device_id = $1",
-                &[&key, &violations],
-            )
+        let deadline = tokio::time::Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
+        let client = tokio::time::timeout_at(deadline, pool.get())
             .await
+            .map_err(|_| StoreError::Timeout("refusal lift PG checkout timed out".into()))?
             .map_err(database_error)?;
-            self.ban_journal.lock().rebase(&write);
-        }
-        tx.commit().await.map_err(database_error)?;
-        Ok(true)
+        let mut client = crate::db::InUse::new(client);
+        let lifted = tokio::time::timeout_at(deadline, async {
+            let tx = client.transaction().await.map_err(database_error)?;
+            let current = lock_ban_row(&tx, key).await?.current;
+            let Some((write, written_since)) = self.ban_journal.lock().take(request_id, key) else {
+                tx.rollback().await.map_err(database_error)?;
+                return Ok(false);
+            };
+            let Some(current) = current.filter(|c| {
+                c.first_seen_at == write.after.first_seen_at && write.before.as_ref() != Some(c)
+            }) else {
+                tx.rollback().await.map_err(database_error)?;
+                return Ok(false);
+            };
+            let still_ours = !written_since
+                && !write.shared
+                && current.source_request_id.as_deref() == Some(request_id)
+                && current == write.after;
+            if still_ours {
+                match &write.before {
+                    None => {
+                        tx.execute(
+                            "DELETE FROM refusal_device_blocks WHERE device_id = $1",
+                            &[&key],
+                        )
+                        .await
+                    }
+                    Some(b) => {
+                        tx.execute(
+                            "UPDATE refusal_device_blocks SET source_request_id = $2, fingerprint = $3,
+                                reason = $4, session_id = $5, violations = $6, expires_at = $7
+                             WHERE device_id = $1",
+                            &[
+                                &key,
+                                &b.source_request_id,
+                                &b.fingerprint,
+                                &b.reason,
+                                &b.session_id,
+                                &b.violations,
+                                &b.expires_at,
+                            ],
+                        )
+                        .await
+                    }
+                }
+                .map_err(database_error)?;
+            } else {
+                let violations = (current.violations - write.counted).max(1);
+                tx.execute(
+                    "UPDATE refusal_device_blocks SET violations = $2 WHERE device_id = $1",
+                    &[&key, &violations],
+                )
+                .await
+                .map_err(database_error)?;
+                self.ban_journal.lock().rebase(&write);
+            }
+            tx.commit().await.map_err(database_error)?;
+            Ok::<bool, StoreError>(true)
+        })
+        .await
+        .map_err(|_| StoreError::Timeout("refusal lift PG transaction timed out".into()))??;
+        drop(client.release());
+        Ok(lifted)
     }
 
     async fn lift_cooldown(&self, receipt: &UpstreamMarkerReceipt) -> Result<bool, StoreError> {
         let StoreDatabase::Postgres(pool) = &self.db;
-        let mut client = pool.get().await.map_err(database_error)?;
-        retract_upstream_marker(&mut client, receipt).await
+        let deadline = tokio::time::Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
+        let client = tokio::time::timeout_at(deadline, pool.get())
+            .await
+            .map_err(|_| StoreError::Timeout("cooldown lift PG checkout timed out".into()))?
+            .map_err(database_error)?;
+        let mut client = crate::db::InUse::new(client);
+        let lifted =
+            tokio::time::timeout_at(deadline, retract_upstream_marker(&mut client, receipt))
+                .await
+                .map_err(|_| {
+                    StoreError::Timeout("cooldown lift PG transaction timed out".into())
+                })??;
+        drop(client.release());
+        Ok(lifted)
     }
 }
