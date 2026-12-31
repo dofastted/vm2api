@@ -709,6 +709,74 @@ async fn authentication_stuck_before_its_snapshot_ends_and_closes_the_connection
 }
 
 #[tokio::test]
+async fn externally_cancelled_reads_never_recycle_a_busy_connection() {
+    let Some(pg) = fixture().await else { return };
+    set_quota(&pg, 1).await;
+    let (url, fault) = relay(&pg).await;
+    let auth = gateway(&url);
+    let pool = auth.db.pool();
+    macro_rules! cancel {
+        ($sql:literal, $read:expr) => {{
+            let next = fault.stuck.load(Ordering::SeqCst) + 1;
+            fault.stick($sql);
+            tokio::select! {
+                _ = fault.until_stuck(next) => {}
+                _ = $read => panic!("read ended before cancellation: {}", $sql),
+            }
+            pool_answers(pool).await;
+            assert_eq!(pool.status().size, 0, "{}", $sql);
+        }};
+    }
+    cancel!(
+        "WHERE k.key_hash IN",
+        auth.authenticate_with_mvcc_reconcile("settled", "settled", 1)
+    );
+    cancel!(
+        "WHERE k.key_hash IN",
+        auth.load_key_by_hash_from_db("settled")
+    );
+    cancel!("WHERE k.id", auth.load_key_by_id_from_db("k"));
+    cancel!("gpt_model_policy", auth.image_model_policies());
+    cancel!(
+        "SELECT value FROM settings",
+        auth.read_setting_json("setting")
+    );
+    let periods = [KeyUsagePeriodSpec::default()];
+    cancel!(
+        "FROM usage_logs",
+        query_key_usage_periods_pg(pool, "k", &periods)
+    );
+    cancel!(
+        "FROM usage_logs",
+        query_key_recent_requests_pg(pool, "k", 1, None)
+    );
+    cancel!(
+        "SELECT 1 FROM claude_session_trust",
+        auth.claude_session_known("digest", 1)
+    );
+    cancel!(
+        "INSERT INTO claude_session_trust",
+        auth.confirm_claude_session("digest", 1)
+    );
+    cancel!(
+        "SELECT extra FROM accounts",
+        auth.load_account_extra_json(Some("a"), None)
+    );
+    assert_eq!(
+        auth.load_key_by_hash_from_db("settled")
+            .await
+            .unwrap()
+            .unwrap()
+            .id
+            .as_str(),
+        "k"
+    );
+    assert_eq!(pool.status().available, 1);
+    pool_answers(pool).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
 async fn stuck_key_lookup_is_an_error_and_its_followers_read_again() {
     let Some(pg) = fixture().await else { return };
     set_quota(&pg, 1).await;
