@@ -82,6 +82,11 @@ impl SchedulerEngine {
             return (!health.available()).then_some(health.status);
         }
         let reason = match verdict.credential {
+            credential_health::CredentialState::NeedsUserAction { .. }
+                if verdict.has_identity_drift() =>
+            {
+                "identity_drift"
+            }
             credential_health::CredentialState::NeedsUserAction { action } => {
                 user_action_unschedulable_reason(action)
             }
@@ -104,6 +109,15 @@ impl SchedulerEngine {
         if !self.health_tracker.uses_gemini_model_test(node_key)
             && policy.mode_for_node_type(node_type) != CredentialHealthMode::Enforce
         {
+            if let Some(rt) = self.nodes.get(node_key) {
+                let mut st = rt.inner.lock();
+                if st.dataplane_locked_unschedulable
+                    && st.unschedulable_reason.as_deref() == Some("identity_drift")
+                {
+                    st.clear_credential_lock();
+                    st.sync_fast(&rt.fast);
+                }
+            }
             return None;
         }
         let _guard = self.health_tracker.lock_codex(node_key);
@@ -474,6 +488,14 @@ impl SchedulerEngine {
             .credential_health
             .mode_for_node_type(lease.node_type);
         let eff_class = health::infer_error_class(failure);
+        let drift = matches!(lease.node_type, NodeType::ClaudeVm | NodeType::CodexVm)
+            && credential_health::adapters::is_identity_drift(
+                Some(failure.http_status),
+                failure.error_signature.as_deref(),
+            );
+        if drift && mode == CredentialHealthMode::Off {
+            return FailureVerdict::Recorded;
+        }
         if mode == CredentialHealthMode::Off
             || health::is_request_scoped_failure(lease.node_type, failure)
             || health::is_c_class_soft_backoff_failure(lease.node_type, failure)
@@ -495,7 +517,7 @@ impl SchedulerEngine {
             );
         }
 
-        if mode == CredentialHealthMode::Shadow {
+        if mode == CredentialHealthMode::Shadow && !drift {
             let fv = health::apply_failure(
                 lease,
                 failure,
@@ -562,6 +584,16 @@ impl SchedulerEngine {
             legacy_sched,
             legacy_reason,
         );
+
+        if drift {
+            if mode == CredentialHealthMode::Enforce
+                && !outcome.breaker_tripped
+                && let Some(v) = outcome.verdict.as_ref().filter(|v| v.has_identity_drift())
+            {
+                self.apply_health_verdict_to_node(&lease.node_key, v);
+            }
+            return FailureVerdict::Recorded;
+        }
 
         if eff_class == ErrorClass::PermanentBan && outcome.breaker_tripped {
             // Fleet breaker tripped: downgrade ban signal to sink-only `Transport` (no 30s transient ban).
@@ -669,10 +701,7 @@ impl SchedulerEngine {
                             ErrorClass::PermanentBan | ErrorClass::AuthError
                         ) =>
                     {
-                        self.apply_credential_lock(
-                            &lease.node_key,
-                            user_action_unschedulable_reason(action),
-                        );
+                        self.apply_health_verdict_to_node(&lease.node_key, v);
                         self.events.emit(
                             SchedulerEventKind::NodeCooldown,
                             Some(lease.resolved_pool_id.clone()),
@@ -913,7 +942,9 @@ impl SchedulerEngine {
         grant: &scheduler_proto::CodexGrant,
     ) -> UnrestResponse {
         let guard = self.health_tracker.lock_codex(&req.node_key);
-        if !self.health_tracker.accepts(&req.node_key, grant) {
+        if !self.health_tracker.accepts(&req.node_key, grant)
+            || (!req.credential_replaced && self.identity_drift_locked(&req.node_key))
+        {
             return UnrestResponse {
                 ok: false,
                 node_key: req.node_key,
@@ -966,5 +997,13 @@ impl SchedulerEngine {
         drop(guard);
         self.try_handoff_for_node(&req.node_key);
         resp
+    }
+
+    pub fn identity_drift_locked(&self, node_key: &str) -> bool {
+        self.nodes.get(node_key).is_some_and(|rt| {
+            let st = rt.inner.lock();
+            st.dataplane_locked_unschedulable
+                && st.unschedulable_reason.as_deref() == Some("identity_drift")
+        })
     }
 }

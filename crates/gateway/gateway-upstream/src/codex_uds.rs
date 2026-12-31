@@ -1028,6 +1028,18 @@ fn body_has_account_error(body: &[u8], codes: &[&str]) -> bool {
     code.is_some_and(|code| codes.contains(&code))
 }
 
+pub(crate) fn installation_id_mismatch(headers: &HeaderMap, error: &serde_json::Value) -> bool {
+    header_upstream_sent_is_zero(headers)
+        && error["code"] == "account_generation_mismatch"
+        && error["message"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("account "))
+            .and_then(|s| {
+                s.strip_suffix(": request installation_id differs from the registered account")
+            })
+            .is_some_and(|account| !account.is_empty() && !account.contains(char::is_whitespace))
+}
+
 fn body_is_account_generation_mismatch(body: &[u8]) -> bool {
     body_has_account_error(body, &["account_generation_mismatch"])
 }
@@ -1921,6 +1933,13 @@ impl CodexUdsClient {
                 .collect_bounded(MAX_MISMATCH_BODY_BYTES)
                 .await
                 .unwrap_or_default();
+            if resp.status == StatusCode::CONFLICT
+                && serde_json::from_slice::<serde_json::Value>(&err_bytes)
+                    .is_ok_and(|body| installation_id_mismatch(&resp.headers, &body["error"]))
+            {
+                resp.body = CodexBodyStream::Buffered(Some(err_bytes));
+                return Ok(resp);
+            }
             if owner.is_some()
                 && resp.status == StatusCode::CONFLICT
                 && body_has_account_error(

@@ -721,6 +721,16 @@ async fn codex_uds_retries_safe_409_generation_mismatch_only_when_upstream_sent_
                                 .body(Full::new(Bytes::from_static(b"ok-after-refresh")))
                                 .unwrap());
                         }
+                        if attempt == 4 {
+                            lg.store(4, Ordering::SeqCst);
+                            return Ok(Response::builder()
+                                .status(StatusCode::CONFLICT)
+                                .header("x-kin-upstream-sent", "0")
+                                .body(Full::new(Bytes::from_static(
+                                    br#"{"error":{"code":"account_generation_mismatch","message":"account vm-01: request installation_id differs from the registered account"}}"#,
+                                )))
+                                .unwrap());
+                        }
                         lg.store(3, Ordering::SeqCst);
                         Ok(Response::builder()
                             .status(StatusCode::CONFLICT)
@@ -807,6 +817,28 @@ async fn codex_uds_retries_safe_409_generation_mismatch_only_when_upstream_sent_
             .unwrap()
             .contains("account_generation_mismatch")
     );
+
+    let mut drift = client
+        .dispatch_responses(
+            &vm,
+            &env,
+            false,
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_attempts.load(Ordering::SeqCst), 4);
+    let body = drift.body.collect_bounded(1024).await.unwrap();
+    let class = crate::quota_headers::classify_upstream_http_response(
+        drift.status,
+        &drift.headers,
+        Some(std::str::from_utf8(&body).unwrap()),
+        0,
+    );
+    assert_eq!(class.reason, "principal_identity_drift");
+    assert_eq!(class.error_class, scheduler_proto::ErrorClass::AuthError);
+    assert!(class.retryable && !class.retry_same_account && !class.auth_dead);
 
     srv_task.abort();
     let _ = std::fs::remove_dir_all(&project_root);

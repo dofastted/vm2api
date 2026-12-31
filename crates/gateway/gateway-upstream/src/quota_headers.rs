@@ -1629,6 +1629,19 @@ pub fn parse_passive_upstream_signals(
     }
 }
 
+fn identity_drift_conflict(headers: &HeaderMap, raw: &str) -> bool {
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    let error = body.get("error").unwrap_or(&body);
+    error
+        .get("code")
+        .or_else(|| error.get("type"))
+        .and_then(|v| v.as_str())
+        == Some("principal_identity_drift")
+        || crate::codex_uds::installation_id_mismatch(headers, error)
+}
+
 pub fn classify_upstream_http_response(
     status: StatusCode,
     headers: &HeaderMap,
@@ -1796,7 +1809,7 @@ pub fn classify_upstream_http_response(
             retry_after_sec: signals.retry_after_sec,
             ..Default::default()
         },
-        409 if text_lower.contains("principal_identity_drift") => UpstreamHttpClassification {
+        409 if identity_drift_conflict(headers, raw) => UpstreamHttpClassification {
             error_class: ErrorClass::AuthError,
             retryable: true,
             retry_same_account: false,
@@ -3270,6 +3283,39 @@ mod tests {
         assert!(!drift.retry_same_account);
         assert!(!drift.auth_dead);
         assert_eq!(drift.reason.as_str(), "principal_identity_drift");
+
+        let mut kernel = HeaderMap::new();
+        kernel.insert("x-kin-upstream-sent", "0".parse().unwrap());
+        let mismatch = r#"{"error":{"code":"account_generation_mismatch","message":"account vm-a: request installation_id differs from the registered account"}}"#;
+        for (status, headers, body) in [
+            (409, &headers, mismatch.to_owned()),
+            (
+                409,
+                &kernel,
+                mismatch.replace("installation_id", "telemetry_runtime"),
+            ),
+            (
+                409,
+                &kernel,
+                mismatch.replace("account_generation_mismatch", "credential_busy"),
+            ),
+            (
+                409,
+                &kernel,
+                r#"{"error":{"code":"conflict","message":"principal_identity_drift"}}"#.to_owned(),
+            ),
+            (401, &kernel, mismatch.to_owned()),
+            (429, &kernel, mismatch.to_owned()),
+            (503, &kernel, mismatch.to_owned()),
+        ] {
+            let class = classify_upstream_http_response(
+                StatusCode::from_u16(status).unwrap(),
+                headers,
+                Some(&body),
+                0,
+            );
+            assert_ne!(class.reason, "principal_identity_drift", "{status} {body}");
+        }
 
         let generic_409 = classify_upstream_http_response(
             StatusCode::CONFLICT,

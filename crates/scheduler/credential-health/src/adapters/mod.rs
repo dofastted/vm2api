@@ -40,6 +40,10 @@ pub struct HttpEvidence {
     pub quota_exhausted_confirmed: Option<bool>,
 }
 
+pub fn is_identity_drift(status: Option<u16>, code: Option<&str>) -> bool {
+    status == Some(409) && code == Some("principal_identity_drift")
+}
+
 pub(super) fn successful(status: Option<u16>) -> bool {
     status.is_some_and(|value| (200..300).contains(&value))
 }
