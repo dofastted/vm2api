@@ -68,10 +68,9 @@ export function OverviewPage() {
   const reconciliation = useQuery({
     queryKey: ['panel', 'quota-reconciliation', 'summary'],
     queryFn: ({ signal }) =>
-      api<{ pending: number; uncertain: number }>(
-        '/api/panel/quota-reconciliation?summary=true',
-        { signal }
-      ),
+      api<{ pending: number }>('/api/panel/quota-reconciliation?summary=true', {
+        signal,
+      }),
     enabled: isAdmin,
     refetchInterval: 60000,
     retry: false,
@@ -138,12 +137,6 @@ export function OverviewPage() {
       t: `请求次数待核对 ${reconciliation.data.pending} 条`,
       to: '/keys',
       tone: 'warn',
-    })
-  if (isAdmin && reconciliation.data?.uncertain)
-    alerts.push({
-      t: `请求次数还不能确定 ${reconciliation.data.uncertain} 条`,
-      to: '/keys',
-      tone: 'caution',
     })
   if (available === 0 && withToken)
     alerts.push({ t: '无可用账号', to: '/import', tone: 'bad' })

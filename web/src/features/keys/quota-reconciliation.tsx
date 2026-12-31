@@ -164,10 +164,15 @@ function Review({ keyId, epoch, onDemand }: ReviewProps & { epoch: number }) {
     meta: { silent: true },
   })
   const data = query.data
-  const total = (data?.pending ?? 0) + (data?.uncertain ?? 0)
+  const pendingOnly = !onDemand && !keyId
+  const uncertain = pendingOnly ? 0 : (data?.uncertain ?? 0)
+  const total = (data?.pending ?? 0) + uncertain
+  const items = pendingOnly
+    ? data?.items.filter((item) => item.state === 'pending')
+    : data?.items
   const budget = data?.budget
   const release = choice?.decision === 'release'
-  if (!onDemand && !open && !keyId && !total && !query.isError) return null
+  if (pendingOnly && !open && !total && !query.isError) return null
   return (
     <>
       {budget && (
@@ -200,7 +205,7 @@ function Review({ keyId, epoch, onDemand }: ReviewProps & { epoch: number }) {
           <ClipboardList aria-hidden className='text-warn-3' />
           <span>
             请求次数待核对 {data.pending} 条
-            {data.uncertain > 0 ? ` · 还不能确定 ${data.uncertain} 条` : ''}
+            {uncertain > 0 ? ` · 还不能确定 ${uncertain} 条` : ''}
           </span>
           <ChevronRight aria-hidden className='ms-auto' />
         </Button>
@@ -229,13 +234,15 @@ function Review({ keyId, epoch, onDemand }: ReviewProps & { epoch: number }) {
             <>
               <div className='flex flex-wrap gap-4 text-sm'>
                 <strong>待核对 {data.pending} 条</strong>
-                <span className='text-muted-foreground'>
-                  还不能确定 {data.uncertain} 条
-                </span>
+                {!pendingOnly && (
+                  <span className='text-muted-foreground'>
+                    还不能确定 {uncertain} 条
+                  </span>
+                )}
               </div>
-              {data.items.length ? (
+              {items?.length ? (
                 <ul className='min-h-0 space-y-3 overflow-y-auto'>
-                  {data.items.map((item) => (
+                  {items.map((item) => (
                     <QuotaEntry
                       key={item.op_id}
                       item={item}
