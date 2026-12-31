@@ -2,8 +2,6 @@
 
 use super::encode_base64_std;
 use axum::http::HeaderMap;
-use gateway_upstream::{InboundEndpointKind, classify_model_family_and_virtual_pool};
-use scheduler_proto::ModelFamily;
 use serde_json::{Value, json};
 
 // ============================================================================
@@ -249,17 +247,15 @@ const MAX_GEMINI_IMAGE_REFERENCES: usize = 3;
 const MAX_GEMINI_IMAGE_N: u64 = 4;
 
 pub(super) fn is_gemini_routed_image_model(model: &str) -> bool {
-    let clean = model.trim().to_ascii_lowercase();
-    if clean.is_empty() {
-        return false;
-    }
-    if clean.starts_with("imagen-") {
-        return true;
-    }
-    matches!(
-        classify_model_family_and_virtual_pool(&InboundEndpointKind::OpenAiResponsesHttp, model),
-        Some((ModelFamily::Gemini, _))
-    )
+    // A Gemini provider match alone includes text models. Mirror gemini-host.py's
+    // image-output names, plus the legacy Nano Banana aliases and Imagen family.
+    static IMAGE_MODEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i-u)^(?:gemini-[a-z0-9._-]+-image(?:-[a-z0-9._-]+)?|(?:gemini-)?nano-banana-[a-z0-9._-]+|imagen-[a-z0-9._-]+)$",
+        )
+        .expect("valid Gemini image model pattern")
+    });
+    IMAGE_MODEL.is_match(model.trim().rsplit('/').next().unwrap_or_default())
 }
 
 pub(super) fn canonicalize_gemini_image_model(raw: &str) -> String {

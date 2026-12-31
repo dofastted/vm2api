@@ -57,6 +57,9 @@ x-api-key: sk-vm-…
 
 上游 hop **永远** `stream: true`。客户端 `stream: true` 收 SSE；`stream: false` 或 `x-kin-delivery: verified` 由网关聚合成 JSON。
 OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 `service_tiers[].id = "priority"` 的模型生效。客户端使用 `<model>-fast` 时，网关在调度前还原基模型并发送 `service_tier: "priority"`；普通模型 ID 和普通档位不改写。图像目录包含启用的 `gpt-image-2`（及 `gpt-image-2-2026-04-21` 快照）、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst`；Images 请求直连 Codex Images 槽位，Free 套餐槽位不参与。
+
+普通密钥直接调用 `/v1/images/generations` 或 `/v1/images/edits` 时，显式传入的 `model` 必须是支持的图像模型。传入对话模型（如 `gpt-6.2-sol`）、未识别的模型、空字符串或非字符串会返回 `400 invalid_image_model`，不会调用生图上游。省略 `model` 时沿用原有默认路由。使用对话模型调用 `image_generation` 工具请走 `/v1/responses`。
+
 `/v1/models` 列出的图像模型也可直接用在 `/v1/chat/completions` 与 `/v1/responses`：网关取最后一条 user 消息的文本作 prompt，经内置 Images 通道调用（该消息带 `image_url` / `input_image` 时走 `/images/edits`，否则 `/images/generations`）；顶层 `size`、`quality`、`background`、`output_format`、`output_compression`、`moderation`、`n`、`input_fidelity` 原样带上。Chat 返回 Markdown 图片（`![image 1](data:image/png;base64,…)`），Responses 返回 `image_generation_call` 输出项；`stream: true` 时等待期间发 SSE 注释保活。日志按 Images 行（`openai.images`）计费。
 
 使用生图专用密钥时，若 Codex 共享内核明确要求重新授权，网关会向调度器报告凭据失效。只有内核确认操作未发往上游且换号策略允许时，网关才会在原授权池内换一个可用槽位，最多一次，沿用原模型和同一笔计费预占。已发送或发送状态不明时不会换号重放。未恢复的 401 在响应提交前仍返回 `503 pool_unavailable`。

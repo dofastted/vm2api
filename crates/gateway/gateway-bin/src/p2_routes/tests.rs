@@ -816,6 +816,8 @@ fn gemini_image_routing_and_agy1527_param_normalization_aligns_with_craggemini()
         "gemini-3.1-flash-lite-image",
         "gemini-2.5-flash-image",
         "gemini-3-pro-image",
+        "models/GEMINI-3-PRO-IMAGE-PREVIEW",
+        "gemini-2.5-flash-image-001",
         "nano-banana-2",
         "nano-banana-pro-preview",
         "imagen-3.0-generate-002",
@@ -825,7 +827,18 @@ fn gemini_image_routing_and_agy1527_param_normalization_aligns_with_craggemini()
             "expected Gemini image routing for `{model}`"
         );
     }
-    assert!(!is_gemini_routed_image_model("gpt-image-1"));
+    for model in [
+        "gpt-image-1",
+        "gemini-2.5-pro",
+        "models/gemini-3-flash",
+        "ag-gpt-5",
+        "nano-banana-",
+    ] {
+        assert!(
+            !is_gemini_routed_image_model(model),
+            "unexpected image model: {model}"
+        );
+    }
 
     // Omitted model defaults cleanly & OpenAI `size` maps to agy 7-ratio enum; `n` clamps 1..=4.
     let mut gen_body = json!({
