@@ -2324,3 +2324,112 @@ fn apply_reverse_mappings_restores_anthropic_opaque_tool_blocks_only() {
         );
     }
 }
+
+#[test]
+fn virtual_path_mutations_invalidate_forward_slash_ac_caches_for_text_and_json() {
+    let mut id_map = AttemptIdMap::default();
+    id_map.record_path_mapping(r"C:\Users\张伟\项目\🚀", "/home/slot/proj");
+
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text_with_style("cd /home/slot/proj/src/main.rs", true),
+        "cd C:/Users/张伟/项目/🚀/src/main.rs"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json_with_style(
+            r#"{"command":"cd /home/slot/proj/src/main.rs"}"#,
+            true
+        ),
+        r#"{"command":"cd C:/Users/张伟/项目/🚀/src/main.rs"}"#
+    );
+    assert_eq!(
+        id_map.cached_virtual_path_tables(),
+        (false, true, false, true)
+    );
+
+    id_map.record_path_mapping(r"D:\资料\🧪", "/home/slot/drives/d");
+    assert_eq!(
+        id_map.cached_virtual_path_tables(),
+        (false, false, false, false)
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text_with_style(
+            "cd /home/slot/proj/代码 && ls /home/slot/drives/d/报告.md",
+            true
+        ),
+        "cd C:/Users/张伟/项目/🚀/代码 && ls D:/资料/🧪/报告.md"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json_with_style(
+            r#"{"command":"cd /home/slot/proj/代码 && ls /home/slot/drives/d/报告.md"}"#,
+            true
+        ),
+        r#"{"command":"cd C:/Users/张伟/项目/🚀/代码 && ls D:/资料/🧪/报告.md"}"#
+    );
+
+    id_map.record_reverse_path_alias("/home/slot/别名/🎉", r"E:\工具\🎉");
+    assert_eq!(
+        id_map.cached_virtual_path_tables(),
+        (false, false, false, false)
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text_with_style("cat /home/slot/别名/🎉/说明.txt", true),
+        "cat E:/工具/🎉/说明.txt"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json_with_style(
+            r#"{"command":"cat /home/slot/别名/🎉/说明.txt"}"#,
+            true
+        ),
+        r#"{"command":"cat E:/工具/🎉/说明.txt"}"#
+    );
+
+    id_map.record_path_mapping("F:", "/home/slot/drives/f");
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text("cd /home/slot/drives/f/文档/🔥"),
+        r"cd F:\文档\🔥"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json(r#"{"path":"/home/slot/drives/f/文档/🔥"}"#),
+        r#"{"path":"F:\\文档\\🔥"}"#
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text_with_style("cd /home/slot/drives/f/文档/🔥", true),
+        "cd F:/文档/🔥"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json_with_style(
+            r#"{"command":"cd /home/slot/drives/f/文档/🔥"}"#,
+            true
+        ),
+        r#"{"command":"cd F:/文档/🔥"}"#
+    );
+    assert_eq!(
+        id_map.cached_virtual_path_tables(),
+        (true, true, true, true)
+    );
+
+    id_map.mark_virtual_path_forward_slash("/home/slot/drives/f");
+    assert_eq!(
+        id_map.cached_virtual_path_tables(),
+        (false, false, false, false)
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text("cd /home/slot/drives/f/文档/🔥"),
+        "cd F:/文档/🔥"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json(r#"{"path":"/home/slot/drives/f/文档/🔥"}"#),
+        r#"{"path":"F:/文档/🔥"}"#
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text_with_style("cd /home/slot/drives/f/文档/🔥", true),
+        "cd F:/文档/🔥"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json_with_style(
+            r#"{"command":"cd /home/slot/drives/f/文档/🔥"}"#,
+            true
+        ),
+        r#"{"command":"cd F:/文档/🔥"}"#
+    );
+}
