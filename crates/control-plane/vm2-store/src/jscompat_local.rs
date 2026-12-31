@@ -1,14 +1,6 @@
-//! JavaScript-compatible helpers (kept local until the shared `vm2-jscompat` crate exists; the
-//! main session will move them there). Everything here mirrors what the Node build does to
-//! values before they reach PostgreSQL: `Number(x)`, `String(x)`, truthiness, `parseInt`,
-//! UTF-16 `slice`/`length`, `trim`, `JSON.stringify` number formatting, and the
-//! `Date.prototype.toISOString()` / `Date.parse` pair (`YYYY-MM-DDTHH:MM:SS.mmmZ`, data.md 难点 6).
-//! Covered by golden samples produced by Node itself (`tests/golden/jscompat.json`).
-
 use serde_json::Value;
 use std::borrow::Cow;
 
-/// ECMAScript WhiteSpace + LineTerminator (what `String.prototype.trim` strips).
 pub fn is_js_whitespace(c: char) -> bool {
     matches!(
         c,
@@ -31,17 +23,14 @@ pub fn is_js_whitespace(c: char) -> bool {
     )
 }
 
-/// `String.prototype.trim`.
 pub fn js_trim(s: &str) -> &str {
     s.trim_matches(is_js_whitespace)
 }
 
-/// `String.prototype.trimStart` / `replace(/^\s+/, '')`.
 pub fn js_trim_start(s: &str) -> &str {
     s.trim_start_matches(is_js_whitespace)
 }
 
-/// JS truthiness of a JSON value.
 pub fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
@@ -55,7 +44,6 @@ pub fn truthy(v: &Value) -> bool {
     }
 }
 
-/// `x == null` for a field read off a JS object (missing or null).
 pub fn is_nullish(v: Option<&Value>) -> bool {
     matches!(v, None | Some(Value::Null))
 }
@@ -76,7 +64,6 @@ fn radix_digits_to_f64(digits: &str, radix: u32) -> Option<f64> {
     Some(acc)
 }
 
-/// ECMAScript `ToNumber(string)` (StringToNumber).
 pub fn string_to_number(s: &str) -> f64 {
     let t = js_trim(s);
     if t.is_empty() {
@@ -99,7 +86,6 @@ pub fn string_to_number(s: &str) -> f64 {
             return radix_digits_to_f64(&t[2..], r).unwrap_or(f64::NAN);
         }
     }
-    // StrDecimalLiteral: [+-] (digits [. digits?] | . digits) [e [+-] digits]
     let body = match bytes[0] {
         b'+' | b'-' => &t[1..],
         _ => t,
@@ -130,7 +116,6 @@ pub fn string_to_number(s: &str) -> f64 {
     t.parse::<f64>().unwrap_or(f64::NAN)
 }
 
-/// ECMAScript `Number(v)` for a JSON value (`undefined` is represented by the caller).
 pub fn to_number(v: &Value) -> f64 {
     match v {
         Value::Null => 0.0,
@@ -148,7 +133,6 @@ pub fn to_number(v: &Value) -> f64 {
     }
 }
 
-/// `Number(v)` where a missing property is `undefined` (NaN).
 pub fn to_number_opt(v: Option<&Value>) -> f64 {
     match v {
         None => f64::NAN,
@@ -156,7 +140,6 @@ pub fn to_number_opt(v: Option<&Value>) -> f64 {
     }
 }
 
-/// ECMAScript `Number::toString(10)`.
 pub fn number_to_string(x: f64) -> String {
     if x.is_nan() {
         return "NaN".to_string();
@@ -170,8 +153,6 @@ pub fn number_to_string(x: f64) -> String {
     if x < 0.0 {
         return format!("-{}", number_to_string(-x));
     }
-    // Shortest round-trip digits, closest to the exact value (ryu via serde_json, the same
-    // choice ECMAScript Number::toString makes).
     let (digits, n) = shortest_digits(x);
     let k = digits.len() as i32;
     if k <= n && n <= 21 {
@@ -193,7 +174,6 @@ pub fn number_to_string(x: f64) -> String {
     }
 }
 
-/// Decimal digits (no leading/trailing zeros) and decimal-point position of a finite x > 0.
 fn shortest_digits(x: f64) -> (String, i32) {
     let text = serde_json::to_string(&x).unwrap_or_else(|_| format!("{x:e}"));
     let (mant, exp) = match text.split_once(['e', 'E']) {
@@ -213,7 +193,6 @@ fn shortest_digits(x: f64) -> (String, i32) {
     (digits, point)
 }
 
-/// ECMAScript `String(v)` for a JSON value.
 pub fn to_js_string(v: &Value) -> String {
     match v {
         Value::Null => "null".to_string(),
@@ -232,7 +211,6 @@ pub fn to_js_string(v: &Value) -> String {
     }
 }
 
-/// `Number.parseInt(s, 10)`; `None` is NaN.
 pub fn parse_int10(s: &str) -> Option<f64> {
     let t = js_trim_start(s);
     let (neg, rest) = if let Some(r) = t.strip_prefix('-') {
@@ -254,7 +232,6 @@ pub fn parse_int10(s: &str) -> Option<f64> {
     Some(if neg { -v } else { v })
 }
 
-/// `Math.round`.
 pub fn math_round(x: f64) -> f64 {
     if !x.is_finite() || x == 0.0 {
         return x;
@@ -263,20 +240,16 @@ pub fn math_round(x: f64) -> f64 {
     if x - f >= 0.5 { f + 1.0 } else { f }
 }
 
-/// Length in UTF-16 code units (`str.length`).
 pub fn utf16_len(s: &str) -> usize {
     s.chars().map(char::len_utf16).sum()
 }
 
-/// `str.slice(0, max)` measured in UTF-16 code units. A surrogate pair cut in half
-/// leaves a lone surrogate in JS, which node-postgres encodes as U+FFFD; mirror that.
 pub fn utf16_prefix(s: &str, max: usize) -> Cow<'_, str> {
     let mut units = 0usize;
     for (i, c) in s.char_indices() {
         let w = c.len_utf16();
         if units + w > max {
             if units < max {
-                // Half of a surrogate pair survives the cut.
                 let mut out = String::with_capacity(i + 3);
                 out.push_str(&s[..i]);
                 out.push('\u{FFFD}');
@@ -289,13 +262,10 @@ pub fn utf16_prefix(s: &str, max: usize) -> Cow<'_, str> {
     Cow::Borrowed(s)
 }
 
-/// JS UTF-16 code-unit comparison (`a < b` on strings; also default `Array.prototype.sort`).
 pub fn cmp_utf16(a: &str, b: &str) -> std::cmp::Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
-/// Serialize a JS number the way `JSON.stringify` does into a `serde_json::Value`
-/// (integers stay integers so the stored text matches byte for byte).
 pub fn number_value(x: f64) -> Value {
     if !x.is_finite() {
         return Value::Null;
@@ -308,7 +278,6 @@ pub fn number_value(x: f64) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// Canonical array-index key (`"0"`, `"17"`, < 2^32 - 1): JS objects list these first, ascending.
 fn array_index(k: &str) -> Option<u32> {
     if k.is_empty() || (k.len() > 1 && k.starts_with('0')) || !k.bytes().all(|b| b.is_ascii_digit())
     {
@@ -317,7 +286,6 @@ fn array_index(k: &str) -> Option<u32> {
     k.parse::<u32>().ok().filter(|n| *n != u32::MAX)
 }
 
-/// JS own-property order: integer-like keys ascending, then the rest in insertion order.
 pub fn js_key_order(map: &serde_json::Map<String, Value>) -> Vec<(&String, &Value)> {
     let mut idx: Vec<(u32, (&String, &Value))> = Vec::new();
     let mut rest = Vec::new();
@@ -331,8 +299,6 @@ pub fn js_key_order(map: &serde_json::Map<String, Value>) -> Vec<(&String, &Valu
     idx.into_iter().map(|e| e.1).chain(rest).collect()
 }
 
-/// `JSON.stringify(value)` for a JSON value: like serde_json, but numbers are written the way
-/// JavaScript prints them (`1` not `1.0`, `1e+21`).
 pub fn json_stringify(v: &Value) -> String {
     let mut out = String::new();
     write_json(v, &mut out);
@@ -385,10 +351,7 @@ fn write_json(v: &Value, out: &mut String) {
     }
 }
 
-// ---------------------------------------------------------------- dates
-
 const MS_PER_DAY: i64 = 86_400_000;
-/// ECMAScript time value range (±8.64e15 ms).
 pub const MAX_TIME_MS: i64 = 8_640_000_000_000_000;
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -414,7 +377,6 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// `new Date(ms).toISOString()`; `None` where JS throws `RangeError: Invalid time value`.
 pub fn try_iso_from_ms(ms: i64) -> Option<String> {
     if !(-MAX_TIME_MS..=MAX_TIME_MS).contains(&ms) {
         return None;
@@ -438,12 +400,10 @@ pub fn try_iso_from_ms(ms: i64) -> Option<String> {
     ))
 }
 
-/// `new Date(ms).toISOString()` for in-range values (falls back to the epoch string).
 pub fn iso_from_ms(ms: i64) -> String {
     try_iso_from_ms(ms).unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_string())
 }
 
-/// `new Date(0).toISOString()`.
 pub const EPOCH_ISO: &str = "1970-01-01T00:00:00.000Z";
 
 struct Cursor<'a> {
@@ -483,10 +443,6 @@ impl Cursor<'_> {
     }
 }
 
-/// `Date.parse` for the ECMAScript date-time string format (what the Node build writes and
-/// reads back): `YYYY[-MM[-DD]][THH:mm[:ss[.sss]][Z|±HH:mm]]`, extended `±YYYYYY` years.
-/// A date-time without an offset is local time in JS; the vm2 containers run in UTC, so it
-/// is read as UTC here. Returns `None` for NaN.
 pub fn parse_date_ms(s: &str) -> Option<i64> {
     let mut c = Cursor {
         b: s.as_bytes(),
@@ -512,7 +468,6 @@ pub fn parse_date_ms(s: &str) -> Option<i64> {
             day = c.digits(2)?;
         }
     }
-    // V8 accepts day 1..=31 in every month and lets it roll over (2026-02-30 = 2026-03-02).
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }

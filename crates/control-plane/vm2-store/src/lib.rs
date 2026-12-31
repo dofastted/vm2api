@@ -1,30 +1,3 @@
-//! vm2 PostgreSQL storage layer for the Rust rewrite.
-//!
-//! Shares the live database with the Node build (same tables, advisory lock names, timestamp
-//! strings, JSON-in-TEXT columns and `enc:v1:` encrypted columns), so
-//! Node can be rolled back onto a database Rust has been writing. Where Node relied on its
-//! single thread for read-modify-write sequences, the repositories here use one atomic SQL
-//! statement or a transaction holding a per-subject advisory lock (data.md 难点 1).
-//!
-//! - [`repos`]: hot-path tables (F3), configuration tables (F4: scheduler pools / bindings /
-//!   sticky / penalties, vm_pools CRUD, proxies + `bound_vm_id` encoding, cluster nodes + direct
-//!   links, Gemini owners, backups, redeem codes, the `vms` mirror) and runtime tables (F5:
-//!   accounts + allocations, account runtime, slot identities, credential lifecycles + events,
-//!   sticky sessions, daily session gate, thinking owners, evidence files, notify audit). F4/F5
-//!   writes return `vm2_core::Committed<T>` carrying the invalidation Node's
-//!   `onDbTablesMutated` would have sent ([`cache::table_prefixes`]).
-//! - [`flushers`]: billing, quota, JEV usage and credential-lifecycle batch writers.
-//! - [`usage_logs_view`]: keyset-paginated `usage_logs` reads for the log page.
-//!
-//! - [`migrations`]: the `migrations-runner.mjs` executor over the embedded
-//!   `migrations/` set (001..038), on one unpooled session
-//!   ([`pool::connect_direct`]); the only DDL this crate runs.
-//!
-//! The schema is owned by `migrations/`; this crate builds no connection pool:
-//! [`pool::Db`] borrows `gateway_store::GatewayStore`'s pool.
-//!
-//! Deliberate departures from Node are listed in DIFFERENCES.md.
-
 pub mod cache;
 pub mod config;
 pub mod error;
@@ -53,7 +26,6 @@ use secure::SecretBox;
 use std::sync::Arc;
 use time::SharedClock;
 
-/// Typed cache domains owned by the store.
 pub struct Caches {
     pub settings: Arc<TypedCache<SettingEntry>>,
     pub users_by_id: Arc<TypedCache<Option<UserRecord>>>,
@@ -61,7 +33,6 @@ pub struct Caches {
     pub group_rate: Arc<TypedCache<f64>>,
     pub api_key_auth: Arc<TypedCache<ApiKeyRecord>>,
     pub pool_policy: Arc<TypedCache<Option<String>>>,
-    /// Usage a Codex lifecycle misses on its own row, by lifecycle id.
     pub lifecycle_recovery: Arc<TypedCache<repos::credential_lifecycles::Recovered>>,
 }
 
@@ -76,7 +47,6 @@ pub(crate) struct StoreInner {
     pub direct_links: repos::cluster_nodes::DirectLinksCache,
 }
 
-/// Cheap-to-clone handle shared by every repository.
 #[derive(Clone)]
 pub struct Store {
     pub(crate) key_hook: Option<Arc<dyn repos::api_keys::KeyWriteHook>>,
@@ -85,7 +55,7 @@ pub struct Store {
 }
 
 impl Store {
-    /// Restrict just this request's writes, never other handles sharing the same pool.
+    /// Scopes only this handle; other handles sharing the pool are unaffected.
     pub fn with_key_scope_guard(&self, guard: repos::api_keys::KeyScopeGuard) -> Self {
         Self {
             key_scope_guard: Some(guard),
@@ -138,10 +108,6 @@ impl Store {
         }
     }
 
-    /// Build on the process's `GatewayStore`: the repositories borrow its PostgreSQL pool (no second
-    /// pool, no DDL), cache settings and `VM2API_DB_SECRET` come from the Node environment variables.
-    /// The cache hub keeps its own L1 and is bridged both ways to `gateway.cache`
-    /// ([`CacheHub::bridge_gateway`]), so control-plane writes reach data-plane auth at once.
     pub fn from_gateway(gateway: &gateway_store::GatewayStore) -> Store {
         let store = Store::new(
             Db::from_gateway(gateway),
@@ -186,7 +152,6 @@ impl Store {
     pub fn groups(&self) -> repos::groups::GroupsRepo {
         repos::groups::GroupsRepo::new(self.clone())
     }
-    /// Clone a request-local handle. The shared store and other requests retain their own policy.
     pub fn with_key_hook(&self, hook: Arc<dyn repos::api_keys::KeyWriteHook>) -> Self {
         Self {
             key_hook: Some(hook),
@@ -229,7 +194,6 @@ impl Store {
         repos::jev_usage::JevUsageRepo::new(self.clone())
     }
 
-    // ---- F4 configuration tables
     pub fn scheduler_pools(&self) -> repos::scheduler_pools::SchedulerPoolsRepo {
         repos::scheduler_pools::SchedulerPoolsRepo::new(self.clone())
     }
@@ -249,7 +213,6 @@ impl Store {
         repos::vms::VmsRepo::new(self.clone())
     }
 
-    // ---- F5 runtime / log / billing / risk tables
     pub fn accounts(&self) -> repos::accounts::AccountsRepo {
         repos::accounts::AccountsRepo::new(self.clone())
     }
@@ -276,7 +239,6 @@ impl Store {
     pub fn remediation(&self) -> repos::remediation::RemediationRepo {
         repos::remediation::RemediationRepo::new(self.clone())
     }
-    /// The scrolling usage-log view (`UsageLogsView`; `None` = default muted classes `['auth']`).
     pub fn usage_logs_view(&self, muted: Option<Vec<String>>) -> usage_logs_view::UsageLogsView {
         usage_logs_view::UsageLogsView::new(self.clone(), muted)
     }

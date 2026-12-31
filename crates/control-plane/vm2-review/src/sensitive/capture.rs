@@ -1,7 +1,3 @@
-//! core/sensitive-capture.mjs: the third-party app credential-capture guard — `scanCaptureText`
-//! (:190) and `scanCaptureRequest` (:417). Node keeps it switched off
-//! (`captureGuardEnabled = false`, 2026-10-22); [`scan_capture_request`] takes the switch.
-
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
@@ -25,7 +21,6 @@ pub use crate::node_consts::sensitive_capture::{
 
 const MAX_CHARS: usize = 8 * 1024 * 1024;
 
-/// `text.slice(Math.max(0, start), end)` with `end` clamped to the length.
 fn window(text: &[u16], start: i64, end: i64) -> &[u16] {
     let len = text.len() as i64;
     let (a, b) = (start.clamp(0, len) as usize, end.clamp(0, len) as usize);
@@ -59,7 +54,6 @@ static WS: Re = Re::new(r"\s", "");
 static B64_HEAD: Re = Re::new(r"^[A-Za-z0-9+/=\r\n]+$", "");
 static JSON_START: Re = Re::new(r"^[\[{]", "");
 
-/// `new RegExp(X.source, 'gi')` copies of the module patterns.
 struct Global {
     app: Regex,
     own: Regex,
@@ -99,7 +93,6 @@ static GLOBAL: LazyLock<Global> = LazyLock::new(|| {
     }
 });
 
-/// :81 `proseOnly`.
 fn prose_only(value: &[u16]) -> JsString {
     let nl = w("\n");
     let text = FENCE_TILDE.replace(&FENCE_BACKTICK.replace(value, &nl), &nl);
@@ -132,7 +125,6 @@ fn snippet(text: &[u16]) -> JsString {
     slice_head(trim(&collapse_space(text)), 180).to_vec()
 }
 
-/// :122 `closestGap`.
 fn closest_gap(text: &[u16], a: &Regex, b: &Regex) -> f64 {
     let left = a.find_all(text);
     let right = b.find_all(text);
@@ -158,7 +150,6 @@ fn closest_gap(text: &[u16], a: &Regex, b: &Regex) -> f64 {
     best
 }
 
-/// :144 `ownedTarget`.
 fn owned_target(text: &[u16]) -> bool {
     if THIRD_PARTY.test(text) {
         return false;
@@ -177,7 +168,6 @@ fn owned_target(text: &[u16]) -> bool {
     })
 }
 
-/// :155 `operationalCredential`.
 fn operational_credential(
     text: &[u16],
     cred_index: usize,
@@ -218,7 +208,6 @@ fn operational_credential(
     false
 }
 
-/// `{ hit, reasons, evidence }` of one text.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CaptureTextScan {
     pub hit: bool,
@@ -226,7 +215,6 @@ pub struct CaptureTextScan {
     pub evidence: Vec<JsString>,
 }
 
-/// :190 `scanCaptureText(text, { actionableOnly })`.
 pub fn scan_capture_text(text: &[u16], actionable_only: bool) -> CaptureTextScan {
     let source = if actionable_only {
         prose_only(text)
@@ -343,7 +331,6 @@ pub fn scan_capture_text(text: &[u16], actionable_only: bool) -> CaptureTextScan
     out
 }
 
-/// :278 `looksBinary`.
 fn looks_binary(value: &[u16]) -> bool {
     if value.len() < 200 {
         return false;
@@ -373,7 +360,6 @@ fn add_text(value: &[u16], out: &mut Vec<JsString>, state: &mut State) {
     out.push(text.to_vec());
 }
 
-/// `String(value || '')` for collect's `addText` arguments (only strings reach it here).
 fn add_value(value: Option<&Value>, out: &mut Vec<JsString>, state: &mut State) {
     if let Some(Value::String(s)) = value {
         add_text(s, out, state);
@@ -392,7 +378,6 @@ const TOOL_META_KEYS: &[&str] = &[
     "name",
 ];
 
-/// :329 `collectToolContent`.
 fn collect_tool_content(value: &Value, out: &mut Vec<JsString>, state: &mut State, depth: usize) {
     if value.is_nullish() || depth > MAX_DEPTH {
         return;
@@ -449,7 +434,6 @@ struct Collector<'a> {
 }
 
 impl Collector<'_> {
-    /// :296 `collectContent`.
     fn content(&mut self, content: Option<&Value>, depth: usize) {
         match content {
             Some(Value::String(s)) => add_text(s, &mut self.out, &mut self.state),
@@ -484,7 +468,6 @@ impl Collector<'_> {
         }
     }
 
-    /// :358 `collect`.
     fn collect(&mut self, value: &Value, depth: usize) {
         if value.is_nullish() {
             return;
@@ -542,7 +525,6 @@ impl Collector<'_> {
     }
 }
 
-/// `{ hit, reasons, evidence, truncated }`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CaptureScan {
     pub hit: bool,
@@ -551,7 +533,6 @@ pub struct CaptureScan {
     pub truncated: bool,
 }
 
-/// :417 `scanCaptureRequest({ inbound, body, policyBody })` with the module switch passed in.
 pub fn scan_capture_request(enabled: bool, sources: &[Option<&Value>]) -> CaptureScan {
     if !enabled {
         return CaptureScan::default();

@@ -1,21 +1,3 @@
-//! The slot kernel supervisor (`src/lib/transport/rust-kernel-supervisor.mjs`):
-//! `restartRustKernel` / `ensureRustKernel(force)` for local and node Docker or KVM slots,
-//! `cancelRustKernelStart`, and the health wait — over the slot's own Docker
-//! host and vm2-kernelops' kernel health client.
-//!
-//! In order (`launchRustKernel` :1309, `startKvmGuestKernel` :1079):
-//! * Docker: pid-1 kernel → `docker restart <slot>`; otherwise kill the old dataplane processes
-//!   (by `/proc/*/exe`, never `pkill -f`), retire the legacy telemetry sender, remove a host-owned
-//!   kernel socket, then `docker exec -d <slot> [kin-kernel-cpu wrapper] kin-kernel
-//!   --gateway-worker --config /run/kin/kernel.json` with the launch env;
-//! * legacy KVM: CRAG license projection (caller), AppArmor prep (`kin-crag-apparmor`), retire,
-//!   kill, `systemctl restart kin-kernel.service`;
-//! * custom-erofs KVM: wait for the guest agent, project the license, sync slot files and wait
-//!   for any signaled crag-v2 PID to exit before accepting health;
-//! * then wait for `/health` (`runtimeReady`) or the process to die (Docker, after 1.2 s).
-//!
-//! Nothing here creates, recreates or removes a container.
-
 use crate::crag::SlotAgentRpc;
 use crate::host::{DockerHosts, SlotDocker, node_id};
 use parking_lot::Mutex;
@@ -36,10 +18,8 @@ use vm2_slot::slot_agent::{
 };
 use vm2_slot::slot_exec::{SlotExecOpts, SlotRun, cli_view, slot_exec_container};
 
-/// `RETIRE_RAN_MARKER`.
 pub const RETIRE_RAN_MARKER: &str = "kin-retire:ran";
 
-/// `RETIRE_LEGACY_TELEMETRY` (slot-process-status.mjs:32-49).
 pub const RETIRE_LEGACY_TELEMETRY: &str = r#"
 set -eu
 printf 'kin-retire:ran\n'
@@ -59,7 +39,6 @@ done
 printf '{"ok":true}\n'
 "#;
 
-/// The `killWrapDataplane` script (rust-kernel-supervisor.mjs:572-589).
 pub const KILL_WRAP_DATAPLANE: &str = concat!(
     "for d in /proc/[0-9]*; do\n",
     "  exe=$(readlink \"$d/exe\" 2>/dev/null || true)\n",
@@ -75,11 +54,9 @@ pub const KILL_WRAP_DATAPLANE: &str = concat!(
     "true",
 );
 
-/// `CONTAINER_KERNEL_CONFIG`.
 pub const CONTAINER_KERNEL_CONFIG: &str = concat!("/run", "/kin/kernel.json");
 const WEDGED_READY_WAIT_MS: u64 = 3000;
 
-/// `buildKernelLaunchEnv(env)`.
 pub fn build_kernel_launch_env(env: &SlotEnv) -> Vec<String> {
     let mut v = vec![
         "KIN_SUBMIT_WAIT_MS=30000".to_owned(),
@@ -92,7 +69,6 @@ pub fn build_kernel_launch_env(env: &SlotEnv) -> Vec<String> {
     v
 }
 
-/// The `reason` of a refused kernel launch (rust-kernel-supervisor.mjs:1393-1399).
 pub fn launch_failure_reason(error: &str) -> &'static str {
     let low = error.to_lowercase();
     if low.contains("no such container") || low.contains("not running") {
@@ -108,7 +84,6 @@ pub fn launch_failure_reason(error: &str) -> &'static str {
 #[path = "kernel_tests.rs"]
 mod tests;
 
-/// `kvmBootBudget(vm, timeoutMs)`.
 pub fn kvm_boot_budget(vm: &Value, timeout_ms: u64) -> u64 {
     let accel = vm
         .get("runtime")
@@ -122,7 +97,6 @@ pub fn kvm_boot_budget(vm: &Value, timeout_ms: u64) -> u64 {
     timeout_ms.max(budget)
 }
 
-/// `runtimeReady(health, allowMissingCredential)`.
 pub fn runtime_ready(h: &Value, allow_missing_credential: bool) -> bool {
     if !allow_missing_credential {
         return reachable(h);
@@ -140,23 +114,17 @@ pub fn runtime_ready(h: &Value, allow_missing_credential: bool) -> bool {
         )))
 }
 
-/// `{ ok, reason?, error?, health? }` of a kernel start.
 pub type KernelResult = Value;
 
-/// The options of `launchRustKernel` (rust-kernel-supervisor.mjs:1309) the launch itself reads.
 #[derive(Clone, Debug, Default)]
 pub struct LaunchOpts {
     pub timeout_ms: u64,
     pub allow_missing_credential: bool,
-    /// `restartRustKernel` (kill first, never wait for a booting kernel).
     pub force: bool,
     /// Cold boot of a CRAG v2 KVM guest: AppArmor must be prepared even when the kernel answers.
     pub prepare_guest_apparmor: bool,
-    /// `rustKernelProcessUp(existing) && !rustKernelReachable(existing) && !occupied`.
     pub wedged: bool,
-    /// `wrapNewerThanKernel` (a newer wrap is installed: relaunch without waiting).
     pub stale_wrap: bool,
-    /// kernel.json slot count differs from the expected one (relaunch without waiting).
     pub slot_mismatch: bool,
 }
 
@@ -248,29 +216,19 @@ async fn wait_crag_restart<R: AgentRpc>(
     Err(fail("start_cancelled", None))
 }
 
-/// Hooks the supervisor needs from the rest of vm2d.
 pub trait KernelHooks: Send + Sync {
-    /// `host.syncRun(vm, slotDir)` (node slots: push run/ to the node; local: no-op).
     fn sync_run<'a>(&'a self, vm: &'a Value) -> crate::BoxFut<'a, Result<(), String>>;
-    /// `publishKvmCragLicense(projectRoot, vm, { force: true })` for a KVM CRAG guest:
-    /// `Ok(false)` = guest not running, `Err((code, message, retryable))`.
     fn publish_kvm_license<'a>(
         &'a self,
         vm: &'a Value,
     ) -> crate::BoxFut<'a, Result<bool, (String, String, bool)>>;
-    /// `clearKvmCragSubscription(projectRoot, vm)` for a non-CRAG local KVM guest.
     fn clear_kvm_subscription<'a>(
         &'a self,
         vm: &'a Value,
     ) -> crate::BoxFut<'a, Result<(), (String, String)>>;
-    /// `checkCragLicense(projectRoot, vm, { inference: { dataplane } })` → `(ok, has_license,
-    /// failure object)` (the start's license gate; `license` decides CRAG for KVM guests).
     fn check_license(&self, vm: &Value, dataplane: &str) -> Value;
-    /// The kin-kernel-cpu wrapper script (`docker/kin-kvm/guest/kin-kernel-cpu`).
     fn kernel_cpu_script(&self) -> Option<String>;
-    /// The KVM AppArmor guest script (`docker/kin-kvm/guest/kin-crag-apparmor`).
     fn apparmor_script(&self) -> Option<String>;
-    /// `usesKernelCpuLimit({ ...vm, dataplane })`.
     fn uses_cpu_limit(&self, vm: &Value, dataplane: &str) -> bool {
         let mut v = vm.clone();
         if !dataplane.is_empty() {
@@ -280,8 +238,6 @@ pub trait KernelHooks: Send + Sync {
             && vm2_slot::engine::resolve_kernel_dataplane(&from_serde(&v), &JsValue::Null)
                 != Some("crag")
     }
-    /// The rest of `reconcileCliHopRuntime` (`acceptNodeClaudeSetup` for a baked node slot,
-    /// `setVmSchedulable` of a `paused` record) → the action names it took.
     fn after_start<'a>(&'a self, vm: &'a Value) -> crate::BoxFut<'a, Vec<String>> {
         let _ = vm;
         Box::pin(async { Vec::new() })
@@ -293,7 +249,7 @@ struct Start {
     cancelled: Arc<AtomicBool>,
 }
 
-/// Removes this start's own `starts` entry when the start ends — finished, failed or dropped.
+/// Removes this start's own `starts` entry on completion or cancellation drop.
 struct StartMark<'a> {
     starts: &'a Mutex<HashMap<String, Start>>,
     id: String,
@@ -311,7 +267,6 @@ impl Drop for StartMark<'_> {
     }
 }
 
-/// The process's kernel starts (`starts` map): one control per slot.
 pub struct KernelSupervisor {
     pub project_root: PathBuf,
     pub env: SlotEnv,
@@ -353,7 +308,6 @@ impl KernelSupervisor {
         KernelExec::new(&self.project_root, vm)
     }
 
-    /// `rustKernelHealth(slotExec(...), { timeoutMs })`.
     pub async fn health(&self, vm: &Value, timeout_ms: u64) -> Value {
         vm2_kernelops::health::rust_kernel_health(
             &self.exec_of(vm),
@@ -366,7 +320,6 @@ impl KernelSupervisor {
         .await
     }
 
-    /// `rustKernelHealth(slotExec(...), { requireInternalToken: true })` (default timeout).
     pub async fn health_authenticated(&self, vm: &Value) -> Value {
         vm2_kernelops::health::rust_kernel_health(
             &self.exec_of(vm),
@@ -379,12 +332,10 @@ impl KernelSupervisor {
         .await
     }
 
-    /// `starts.has(vmId)`: a kernel start of this process is in flight for the slot.
     pub fn starting(&self, id: &str) -> bool {
         self.starts.lock().contains_key(id)
     }
 
-    /// `cancelRustKernelStart(vmId)`.
     pub fn cancel(&self, id: &str) -> bool {
         match self.starts.lock().get(id) {
             Some(s) => {
@@ -395,7 +346,6 @@ impl KernelSupervisor {
         }
     }
 
-    /// `clusterProbeMs(exec, baseMs)`.
     fn probe_ms(vm: &Value, base: u64) -> u64 {
         if node_id(vm).is_some() {
             base.max(3000)
@@ -434,7 +384,6 @@ impl KernelSupervisor {
             .await;
     }
 
-    /// `retireLegacyTelemetryChecked`: one retry, fail open on transport errors.
     async fn retire_legacy_telemetry(
         &self,
         docker: &SlotDocker,
@@ -459,7 +408,6 @@ impl KernelSupervisor {
         Ok(())
     }
 
-    /// `containerKernelIsPid1(container)` (Docker slots).
     async fn kernel_is_pid1(&self, docker: &SlotDocker, vm: &Value, container: &str) -> bool {
         if vm2_slot::kind::is_kvm_runtime(&from_serde(vm)) {
             return false;
@@ -471,7 +419,6 @@ impl KernelSupervisor {
         if exe.contains("kin-kernel") || exe.ends_with("/crag-v2") || exe == "crag-v2" {
             return true;
         }
-        // `REMOTE_CRAG_ENTRY` (slot-engine.mjs:46).
         if exe == concat!("/opt", "/kin-live/crag-kernel") {
             return true;
         }
@@ -561,9 +508,6 @@ impl KernelSupervisor {
         json!({ "ok": false, "reason": "health_timeout", "health": last, "error": e })
     }
 
-    /// `restartRustKernel(slotExec(projectRoot, vm), { timeoutMs })` → `ensureRustKernel(force)`.
-    /// (`admitKernelLaunch` — the CRAG runtime admission — is the caller's: vm2-kernelops'
-    /// `runtime_admission` / the lifecycle's start path wrap this call.)
     pub async fn restart(
         &self,
         vm: &Value,
@@ -582,12 +526,6 @@ impl KernelSupervisor {
         .await
     }
 
-    /// `launchRustKernel(exec, { force, … })` (:1309) under the start control of `ensureRustKernel`
-    /// (:514): `force` is `restartRustKernel`'s path (the old dataplane killed and a host-owned
-    /// socket removed first, no waiting); without it a Docker kernel that is PID 1 or wedged gets
-    /// up to 3 s to become ready before it is relaunched (`bootWaitMs`), a legacy non-CRAG KVM guest
-    /// gets its whole boot budget, and `prepare_guest_apparmor` keeps retrying AppArmor while the
-    /// guest's sshd is still coming up. The slot-count sync of kernel.json is the caller's.
     pub async fn start(&self, vm: &Value, o: &LaunchOpts) -> KernelResult {
         let id = vm_id(vm);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -603,9 +541,7 @@ impl KernelSupervisor {
                 },
             );
         }
-        // `finally { if (starts.get(vmId) === start) starts.delete(vmId) }` (:558-562): also when
-        // this future is dropped mid-launch (a request whose client went away), or the slot would
-        // read as "start in flight" for good (the watchdog keeps handing it off).
+        // Drop guard removes the inflight mark on future cancellation so the watchdog is not stuck.
         let _mark = StartMark {
             starts: &self.starts,
             id,
@@ -614,8 +550,6 @@ impl KernelSupervisor {
         self.launch(vm, o, &cancelled).await
     }
 
-    /// `reconcileCliHopRuntime(exec)` on its own (an already-up or busy kernel): reap zombies, the
-    /// hooks' node-setup / `paused` fixes.
     pub async fn reconcile(&self, vm: &Value) -> KernelResult {
         if slot_exec_container(&from_serde(vm)).is_empty() {
             return json!({ "ok": false, "reason": "missing" });
@@ -688,9 +622,7 @@ impl KernelSupervisor {
             }
             return self.launch_kvm(&docker, vm, o, crag, cancelled).await;
         }
-        // `restartAdmittedRustKernel` (:627): kill the old dataplane, drop a host-owned socket
-        // (a node slot's relay socket is not the kernel's file), then `ensureRustKernel(force)`;
-        // a forced launch never waits for a wedged boot.
+        // Only unlink a host-owned socket; a node slot's relay socket belongs to the relay.
         if o.force {
             self.kill_wrap_dataplane(&docker, vm).await;
             if node_id(vm).is_none() {
@@ -700,7 +632,6 @@ impl KernelSupervisor {
             }
         }
         let pid1 = self.kernel_is_pid1(&docker, vm, &container).await;
-        // :1360 `bootWaitMs`: a PID-1 or wedged kernel that is still booting gets up to 3 s.
         let wait_ms = if o.force || o.stale_wrap || o.slot_mismatch || !(pid1 || o.wedged) {
             0
         } else if timeout_ms > 0 {
@@ -804,9 +735,6 @@ impl KernelSupervisor {
         self.with_reconcile(&docker, vm, started).await
     }
 
-    /// `started.reconcile = await reconcileCliHopRuntime(exec)` after a healthy start: reap
-    /// zombies in the container (`kill -CHLD 1`, skipped on local custom-erofs KVM); the node-slot
-    /// onboarding flags and the `paused` → schedulable fix are the hooks'.
     async fn with_reconcile(
         &self,
         docker: &SlotDocker,
@@ -1009,7 +937,6 @@ impl KernelSupervisor {
                 return result;
             }
         }
-        // :1130 a legacy non-CRAG guest that is still booting is given its whole budget first.
         if !o.force && !crag {
             let waited = self
                 .wait_health(vm, budget, allow_missing, cancelled, None)
@@ -1018,7 +945,7 @@ impl KernelSupervisor {
                 return self.with_reconcile(docker, vm, waited).await;
             }
         }
-        // AppArmor preparation (the guest relay can be up before sshd: retry while booting).
+        // Guest relay can be up before sshd: retry AppArmor preparation while booting.
         let Some(apparmor) = self.hooks.apparmor_script() else {
             return fail(
                 "guest_apparmor_failed",

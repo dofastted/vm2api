@@ -1,7 +1,3 @@
-//! Proxy binding: Gemini seats per proxy row (`claimGeminiSeat`, routes.mjs:3477-3503),
-//! `resolveProxyGeoAndIp` (:1949-1970), `normalizeExplicitIp` / `normalizeExplicitGeo`, and
-//! `PUT /environments/:id/proxy` (:6169-6271).
-
 use super::GeminiPanel;
 use super::envs::ToEnvOpts;
 use crate::answer::{fail_code, obj, ok};
@@ -15,7 +11,6 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-/// `normalizeExplicitIp(raw)`.
 pub fn normalize_explicit_ip(raw: Option<&Value>) -> Option<String> {
     let t = trim(raw?.as_str()?);
     if t.is_empty() || crate::jsv::len16(t) > 64 {
@@ -32,7 +27,6 @@ pub fn normalize_explicit_ip(raw: Option<&Value>) -> Option<String> {
         .map(|_| unwrapped.to_owned())
 }
 
-/// `normalizeExplicitGeo(raw)`.
 pub fn normalize_explicit_geo(raw: Option<&Value>) -> Value {
     match raw {
         Some(v @ Value::Object(_)) => v.clone(),
@@ -42,8 +36,6 @@ pub fn normalize_explicit_geo(raw: Option<&Value>) -> Value {
 
 pub(super) use crate::envview::proxy_geo_of;
 
-/// Extract IPv4 `/24` prefix (e.g. `167.253.154.12` -> `167.253.154.0/24`).
-/// Returns `None` for hostnames, IPv6, or unparseable values.
 pub fn ipv4_slash24(raw: &str) -> Option<String> {
     let t = raw.trim();
     if t.is_empty() {
@@ -54,7 +46,6 @@ pub fn ipv4_slash24(raw: &str) -> Option<String> {
     Some(format!("{a}.{b}.{c}.0/24"))
 }
 
-/// Extract effective exit `/24` from a proxy JSON row (`geo.ip` -> `geo_ip` -> `host`).
 pub fn proxy_slash24(proxy: &Value) -> Option<String> {
     let candidates = [
         proxy
@@ -72,8 +63,6 @@ pub fn proxy_slash24(proxy: &Value) -> Option<String> {
     None
 }
 
-/// Collect environment IDs actively holding a proxy in the same IPv4 `/24` subnet,
-/// excluding `disabled` environments and optionally `exclude_env_id`.
 pub fn active_slash24_holders(
     environments: &[Value],
     pool: &dyn ProxyPoolView,
@@ -119,7 +108,6 @@ pub fn active_slash24_holders(
         .collect()
 }
 
-/// Collect environment IDs actively holding a seat on `proxy_id`, excluding `disabled` envs.
 pub fn active_proxy_seat_holders(environments: &[Value], proxy_id: &str) -> Vec<String> {
     environments
         .iter()
@@ -136,8 +124,6 @@ pub fn active_proxy_seat_holders(environments: &[Value], proxy_id: &str) -> Vec<
 }
 
 impl GeminiPanel {
-    /// Release the proxy seat for a disabled Gemini environment by disabling it and clearing
-    /// `proxy_id` on the Gemini host.
     pub async fn release_proxy_seat_for_env(&self, id: &str) -> Result<Value, PanelError> {
         let res = self
             .deps
@@ -154,8 +140,6 @@ impl GeminiPanel {
         Ok(res)
     }
 
-    /// `claimGeminiSeat(proxyId, envId)`: holds one seat on the row; the returned guard
-    /// releases it. No limit configured -> no host call, nothing held.
     pub(crate) async fn claim_seat(
         self: &Arc<Self>,
         proxy_id: &str,
@@ -174,8 +158,7 @@ impl GeminiPanel {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let holders = active_proxy_seat_holders(envs, proxy_id);
-        // Enforce /24 subnet exclusivity whenever per-proxy seat limit is 1, preventing
-        // multiple active Gemini accounts from landing in the same /24 (cascade verification bans).
+        // Enforce /24 subnet exclusivity when seat limit is 1 to prevent cascade verification bans.
         if limit <= 1.0 {
             let s24_holders = active_slash24_holders(envs, pool, proxy_id, env_id);
             if !s24_holders.is_empty() {
@@ -201,7 +184,6 @@ impl GeminiPanel {
         })
     }
 
-    /// `resolveProxyGeoAndIp(pool, proxyId, { ownerUserId, explicitIp, autoDetect: true })`.
     pub(crate) async fn proxy_geo_and_ip(
         &self,
         proxy_id: &str,
@@ -241,7 +223,6 @@ impl GeminiPanel {
         (usable.unwrap_or(Value::Null), ip)
     }
 
-    /// `PUT /environments/:id/proxy` (routes.mjs:6169-6271).
     pub(super) async fn proxy_route(
         self: &Arc<Self>,
         req: &PanelRequest,
@@ -333,7 +314,6 @@ impl GeminiPanel {
                         "telemetryEnabled",
                         pref["effective_telemetry_enabled"].clone(),
                     ),
-                    // routes.mjs:6227 telemetryModeOf(pref.telemetry_enabled)
                     (
                         "telemetryMode",
                         Value::from(match pref["telemetry_enabled"].as_bool() {
@@ -425,8 +405,6 @@ impl GeminiPanel {
         Ok(ok(view))
     }
 
-    /// Clear stale proxy fault verdicts and enqueue non-blocking async model discovery when a
-    /// newly proxy-bound authorized environment has not discovered models yet.
     pub(crate) fn post_proxy_bind_recovery(
         self: &Arc<Self>,
         id: &str,
@@ -514,7 +492,6 @@ impl GeminiPanel {
 }
 
 impl GeminiPanel {
-    /// `POST /environments/:id/fingerprint/reset` (routes.mjs:6122-6168).
     pub(super) async fn fingerprint_reset(
         &self,
         req: &PanelRequest,
@@ -630,7 +607,6 @@ impl GeminiPanel {
     }
 }
 
-/// One held Gemini seat (`release()` on drop).
 pub struct SeatHold {
     panel: Option<Arc<GeminiPanel>>,
     proxy_id: String,
@@ -817,7 +793,6 @@ mod tests {
 
         let req = PanelRequest::new("PUT", "/api/panel/gemini/environments/env-bind-1/proxy")
             .with_body(r#"{"proxy_id":"px-new"}"#);
-        // proxy_route must return immediately without blocking on the gated `models` host call.
         let answer = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             panel.proxy_route(&req, "env-bind-1"),
@@ -827,14 +802,12 @@ mod tests {
         .expect("proxy_route ok");
         assert_eq!(answer.status, 200);
 
-        // Stale proxy fault is cleared via gemini_proxy_restored.
         assert!(
             model_results.lock().iter().any(|(id, v)| {
                 id == "env-bind-1" && v["error_code"] == "gemini_proxy_restored"
             })
         );
 
-        // Wait briefly for the spawned discovery task to reach the host `models` call, then release gate.
         tokio::task::yield_now().await;
         for _ in 0..20 {
             if models_called.load(Ordering::SeqCst) {
@@ -911,19 +884,15 @@ mod tests {
             json!({"id": "env-dis", "proxy_id": "px-a2", "auth_state": "disabled"}),
             json!({"id": "env-2", "proxy_id": "px-b1", "auth_state": "authorized"}),
         ];
-        // Different proxy in same /24 conflicts with env-1 (env-dis is ignored)
         assert_eq!(
             active_slash24_holders(&envs, &pool, "px-a2", None),
             vec!["env-1"]
         );
-        // Rebinding env-1 itself to another proxy in its own /24 is allowed
         assert!(active_slash24_holders(&envs, &pool, "px-a2", Some("env-1")).is_empty());
-        // Different /24 has no conflict with env-1, only with env-2
         assert_eq!(
             active_slash24_holders(&envs, &pool, "px-b1", Some("env-1")),
             vec!["env-2"]
         );
-        // Hostname-only proxy without resolved IP does not false-positive
         assert!(active_slash24_holders(&envs, &pool, "px-dom", None).is_empty());
     }
 }

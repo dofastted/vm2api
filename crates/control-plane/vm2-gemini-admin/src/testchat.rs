@@ -1,12 +1,3 @@
-//! Panel test chat (routes.mjs:2785-3180, :3376-3458, :6086-6110, :6299-6373): a run goes through
-//! the gateway's own public Gemini entry (`/v1beta/models/<model>:streamGenerateContent?alt=sse`
-//! on the loopback, master key, pinned to the environment), the panel polls its state.
-//!
-//! Model resolution (`resolveUpstreamModel` + model policy, G2) and the request payload
-//! (`buildGeminiLoopbackPayload` with `buildThinkingConfig`, G2) are a port
-//! ([`TestChatModels`]); the HTTP round trip to the loopback is [`LoopbackPost`]. The SSE parsing
-//! and the run state machine are here.
-
 use crate::jsv::{trim, truthy};
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -19,7 +10,6 @@ pub const PANEL_TEST_RUN_TTL_MS: i64 = 10 * 60 * 1000;
 pub const PANEL_TEST_RUN_TIMEOUT_MS: u64 = 180 * 1000;
 pub const PANEL_TEST_RUN_MAX_TEXT_BYTES: usize = 1024 * 1024;
 
-/// `mapPublicErrorToRunCode(rawCode, status)`.
 pub fn map_public_error(raw: &str, status: i64) -> &'static str {
     let code = trim(raw);
     if let Some((c, _, _)) = crate::run_errors::RUN_ERRORS
@@ -67,7 +57,6 @@ fn ts(v: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// `extractGeminiLoopbackError(status, payload)`.
 pub fn extract_loopback_error(status: i64, payload: Option<&Value>) -> Value {
     let err = payload
         .and_then(|p| p.get("error"))
@@ -101,7 +90,6 @@ pub fn extract_loopback_error(status: i64, payload: Option<&Value>) -> Value {
     Value::Object(out)
 }
 
-/// One run (`panelTestRuns` entry).
 #[derive(Clone, Debug)]
 pub struct Run {
     pub id: String,
@@ -140,7 +128,6 @@ impl Run {
         }
     }
 
-    /// The object `runView` projects.
     pub fn result(&self) -> Value {
         let mut m = Map::new();
         if !self.published && self.state != "running" {
@@ -167,7 +154,6 @@ fn nonneg_trunc(v: Option<&Value>) -> i64 {
     }
 }
 
-/// `parseGeminiSseChunkIntoRun(rawJson, run)`.
 pub fn parse_sse_chunk(raw: &str, run: &mut Run) {
     let Ok(payload) = serde_json::from_str::<Value>(raw) else {
         return;
@@ -275,7 +261,6 @@ pub fn parse_sse_chunk(raw: &str, run: &mut Run) {
     }
 }
 
-/// SSE line splitter (`consumeStreamText` / `finalizeStream`).
 #[derive(Default)]
 pub struct SseState {
     buf: String,
@@ -313,7 +298,6 @@ impl SseState {
         }
     }
 
-    /// `finalizeStream(state)`.
     pub fn finish(&mut self, run: &mut Run) {
         if !self.buf.is_empty() {
             self.push("\n", run);
@@ -339,7 +323,6 @@ impl SseState {
     }
 }
 
-/// The loopback response: status, content type, body chunks (as they arrive).
 pub struct LoopbackResponse {
     pub evidence: Option<Value>,
     pub status: i64,
@@ -347,7 +330,6 @@ pub struct LoopbackResponse {
     pub chunks: tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
 }
 
-/// POST to the gateway's own public Gemini entry.
 #[async_trait]
 pub trait LoopbackPost: Send + Sync {
     async fn post(
@@ -358,18 +340,13 @@ pub trait LoopbackPost: Send + Sync {
     ) -> Result<LoopbackResponse, String>;
 }
 
-/// The loopback target (`resolveTestChatLoopback()`): base URL + master key.
 #[derive(Clone, Debug)]
 pub struct LoopbackTarget {
     pub base_url: String,
     pub api_key: String,
 }
 
-/// Test-chat model resolution and payload (G2 functions).
 pub trait TestChatModels: Send + Sync {
-    /// `resolveUpstreamModel(...)` + `isGeminiModelEnabled(...)` -> `(publicId, resolvedEffort)`,
-    /// `None` = `gemini_model_unavailable`. `env_view` is the environment's projected view
-    /// (for `model_efforts`), `raw_env` the host value.
     fn resolve(
         &self,
         model: &str,
@@ -378,9 +355,7 @@ pub trait TestChatModels: Send + Sync {
         raw_env: &Value,
         env_view: &Value,
     ) -> Option<(String, Option<String>)>;
-    /// `normalizeReasoningEffort(raw)`.
     fn normalize_effort(&self, raw: &str) -> Option<String>;
-    /// `buildGeminiLoopbackPayload({ model, prompt, effort, thinkingDisabled })`.
     fn payload(
         &self,
         model: &str,
@@ -390,16 +365,9 @@ pub trait TestChatModels: Send + Sync {
     ) -> Value;
 }
 
-/// The current Gemini model policy (`getGeminiModelPolicy()`).
 pub type PolicySource =
     Arc<dyn Fn() -> Arc<vm2_catalog::gemini_policy::policy::ModelPolicy> + Send + Sync>;
 
-/// The production [`TestChatModels`]: vm2-gemini's port of routes.mjs:6318-6362 and
-/// `buildGeminiLoopbackPayload` (`vm2_gemini::loopback`) over the live model policy.
-///
-/// `resolve` derives `model_efforts` from the raw host value (`environmentView` runs the same
-/// `collapseEnvModelList` over it) instead of reading the projected view, so the answer does not
-/// depend on the environment catalog the panel's view was built with.
 pub struct PolicyTestChatModels {
     pub policy: PolicySource,
 }
@@ -448,7 +416,6 @@ impl TestChatModels for PolicyTestChatModels {
 
 type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
-/// A run in flight or finished, and the task executing it.
 type RunHandle = (
     Arc<Mutex<Run>>,
     tokio::task::AbortHandle,
@@ -464,7 +431,6 @@ pub struct ModelTest {
     pub automatic: bool,
 }
 
-/// `panelTestRuns` + the run executor.
 pub struct TestRuns {
     runs: Mutex<HashMap<String, RunHandle>>,
     leader: AtomicBool,
@@ -489,8 +455,7 @@ impl TestRuns {
     }
 
     pub(crate) fn set_leader(&self, leader: bool) -> Vec<(String, String)> {
-        // Serialize with start. Each run lock also covers publishing the verdict,
-        // so the old leader cannot write a result after the handover barrier.
+        // Serialize with start; each run lock also guards verdict publication across leader handover.
         let mut runs = self.runs.lock();
         self.leader.store(leader, Ordering::Release);
         let mut pending = Vec::new();
@@ -507,7 +472,6 @@ impl TestRuns {
         pending
     }
 
-    /// `pruneExpiredPanelTestRuns()`.
     pub fn prune(&self) {
         let now = self.now();
         self.runs.lock().retain(|_, (r, h, _)| {
@@ -520,7 +484,6 @@ impl TestRuns {
         });
     }
 
-    /// `startPanelLoopbackTestRun(...)` -> run id.
     pub fn start(
         self: &Arc<Self>,
         env_id: &str,
@@ -627,8 +590,7 @@ impl TestRuns {
                         }
                         execute(r.clone(), post, url, headers, body).await;
                     }
-                    // `gemini_oauth_required` is not proof: agy also prints a sign-in
-                    // prompt when its proxy fails, and the host reports that code for it.
+                    // `gemini_oauth_required` is inconclusive here: agy also prints a sign-in prompt when its proxy fails.
                     Ok(res)
                         if matches!(
                             res["error_code"].as_str(),
@@ -644,8 +606,7 @@ impl TestRuns {
                             serde_json::json!({"http_status":401,"error_code":res["error_code"]}),
                         );
                     }
-                    // Listing models can succeed without exchanging a token. Keep the
-                    // original 401 eligible for another model test in that case.
+                    // Listing models can succeed without token exchange; keep the original 401 eligible for retest.
                     Ok(res) if !worker_only && res["ok"] == true => {}
                     _ => {
                         r.lock().evidence = Some(
@@ -696,7 +657,6 @@ impl TestRuns {
         Ok(run_id)
     }
 
-    /// The run of an environment when its id matches.
     pub fn get(&self, env_id: &str, run_id: &str) -> Option<Run> {
         self.prune();
         self.runs
@@ -726,7 +686,6 @@ impl TestRuns {
         Ok(run.lock().clone())
     }
 
-    /// Cancel and forget a matching run; false = no such run.
     pub fn cancel(&self, env_id: &str, run_id: &str) -> bool {
         self.prune();
         let mut runs = self.runs.lock();
@@ -744,7 +703,6 @@ impl TestRuns {
     }
 }
 
-/// `executeGeminiLoopbackRun` over [`LoopbackPost`].
 async fn execute(
     run: Arc<Mutex<Run>>,
     post: Arc<dyn LoopbackPost>,
@@ -826,7 +784,6 @@ async fn execute(
         match c {
             Ok(b) => {
                 pending.extend_from_slice(&b);
-                // TextDecoder stream mode: keep an incomplete UTF-8 tail for the next chunk.
                 let valid = match std::str::from_utf8(&pending) {
                     Ok(_) => pending.len(),
                     Err(e) if e.error_len().is_none() => e.valid_up_to(),
@@ -852,7 +809,6 @@ async fn execute(
     state.finish(&mut run.lock());
 }
 
-/// `validPrompt(value)`.
 pub fn valid_prompt(v: Option<&Value>) -> bool {
     let Some(s) = v.and_then(Value::as_str) else {
         return false;
@@ -860,7 +816,6 @@ pub fn valid_prompt(v: Option<&Value>) -> bool {
     crate::jsv::len16(s) <= 4096 && s.len() <= 4096 && !trim(s).is_empty()
 }
 
-/// The effort fields of a test-chat body -> (raw lowercased, thinking disabled).
 pub fn effort_of(body: &Value) -> (String, bool) {
     let pick = |k: &str| {
         body.get(k)

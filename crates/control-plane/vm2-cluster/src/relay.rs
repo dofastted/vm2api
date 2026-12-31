@@ -1,12 +1,3 @@
-//! Local Unix sockets relayed to Unix sockets on a node (`cluster/socket-relay.mjs`).
-//!
-//! Two users: the node's Docker bridge (`<socketDir>/<node>/docker.sock` → the node's
-//! `/var/run/docker.sock`, for anything that dials a Docker socket path) and per-slot relays
-//! (`<socketDir>/<node>/slots/<vm>/{kernel,worker}.sock` → the slot's `run/` sockets), so the
-//! unchanged Unix-socket transports reach a remote kernel. Unix socket + 0600 only, never TCP.
-//! A slot relay first tries the node's KSG1 direct link ([`crate::direct`]) and falls back to
-//! an SSH channel when the gate is not usable (nothing was sent yet).
-
 use std::future::Future;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -27,14 +18,10 @@ use crate::ssh::session::BoxIo;
 
 pub type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// The SSH connection to relay through (`getClient()`, `None` while the link is down).
 pub type ConnSource = Arc<dyn Fn() -> Option<Conn> + Send + Sync>;
-/// The remote socket path (slot relays resolve `$HOME` lazily).
 pub type RemotePath = Arc<dyn Fn() -> BoxFut<ClusterResult<String>> + Send + Sync>;
-/// A ready direct-link stream (the KSG1 `OK` already consumed), or `None` for SSH.
 pub type DialDirect = Arc<dyn Fn() -> BoxFut<Option<BoxIo>> + Send + Sync>;
 
-/// `snapshot()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelaySnapshot {
     pub socket_path: String,
@@ -93,7 +80,6 @@ impl SocketRelay {
         })
     }
 
-    /// Listening and our own bound socket inode is still at `socket_path`.
     pub fn alive(&self) -> bool {
         let st = self.state.lock();
         if !st.listening {
@@ -145,7 +131,7 @@ impl SocketRelay {
         std::fs::create_dir_all(dir).map_err(io)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(io)?;
         let _ = std::fs::remove_file(&self.socket_path);
-        // umask 077 while binding, then 0600 (no window where the socket is group/world usable).
+        // umask 077 while binding, then 0600 so the socket is never group/world usable.
         // SAFETY: umask only swaps the process file-mode mask.
         let prev = unsafe { libc::umask(0o077) };
         let bound = UnixListener::bind(&self.socket_path);
@@ -163,7 +149,7 @@ impl SocketRelay {
                 let local = match listener.accept().await {
                     Ok((local, _)) => local,
                     Err(e) => {
-                        // fd 耗尽之类的错误会过去；退出循环则这个槽位要重启进程才能恢复。
+                        // Transient errors (e.g. EMFILE) recover; exiting the loop would brick this slot until restart.
                         tracing::warn!(error = %e, "relay accept failed; retrying");
                         tokio::time::sleep(ACCEPT_RETRY).await;
                         continue;
@@ -208,13 +194,11 @@ impl SocketRelay {
             }
         };
         let Some(remote) = remote else {
-            // Either the local caller already closed its socket or the remote socket is unavailable.
             return;
         };
         splice(local, remote).await;
     }
 
-    /// `unlink: false` leaves the path to a successor (handover).
     pub fn stop(&self, unlink: bool) {
         let mut st = self.state.lock();
         if let Some(t) = st.task.take() {
@@ -240,9 +224,7 @@ impl Drop for Count {
     }
 }
 
-/// Non-destructively check whether the local Unix-socket peer has fully closed its descriptor
-/// (`POLLHUP` / `POLLERR` / `POLLNVAL`) without consuming buffered request bytes from `Recv-Q`
-/// and without tripping on a legitimate `SHUT_WR` half-close (`docker exec` stdin EOF).
+/// Poll for POLLHUP/POLLERR/POLLNVAL without consuming Recv-Q or tripping on SHUT_WR half-close.
 fn local_peer_disconnected(local: &UnixStream) -> bool {
     use std::os::fd::AsRawFd;
     let mut pfd = libc::pollfd {
@@ -264,16 +246,10 @@ async fn wait_local_disconnect(local: &UnixStream) {
     }
 }
 
-/// Pause after a failed `accept` so a persistent error (EMFILE) does not spin.
 pub(crate) const ACCEPT_RETRY: Duration = Duration::from_millis(200);
-/// Once one side has closed, how long the other may stay silent before both are dropped.
 const HALF_CLOSE_IDLE: Duration = Duration::from_secs(600);
 
-/// Pipe both directions, forwarding each half-close (`docker exec` half-closes stdin, then reads).
-///
-/// A peer that never answers the half-close (kernel or SSH channel keeping it open) would hold the
-/// local fd forever, so after the first side ends the remaining one is bounded by an idle timeout.
-/// An EOF cannot be told apart from a full close without writing, hence idle time, not total time.
+/// Bidirectional splice forwarding half-close; after one side closes, bound the other by idle timeout.
 pub async fn splice<A, B>(a: A, b: B)
 where
     A: AsyncRead + AsyncWrite + Unpin,
@@ -315,7 +291,6 @@ where
     }
 }
 
-/// Copy `r` into `w` until EOF or an error, then half-close `w`.
 async fn pump<R, W>(mut r: R, mut w: W, moved: &AtomicUsize)
 where
     R: AsyncRead + Unpin,
@@ -388,7 +363,6 @@ mod tests {
             .write_all(b"GET /info HTTP/1.1\r\n\r\n")
             .await
             .unwrap();
-        // Wait briefly so accept() enters relay() and increments `active`.
         for _ in 0..20 {
             if relay.snapshot().active == 1 {
                 break;
@@ -397,7 +371,6 @@ mod tests {
         }
         assert_eq!(relay.snapshot().active, 1);
 
-        // Client gives up and closes its socket while remote dial is stuck forever.
         drop(client);
         for _ in 0..30 {
             if relay.snapshot().active == 0 {

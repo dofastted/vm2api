@@ -1,12 +1,3 @@
-//! Host-side RFPUB credential publishing, custom-erofs KVM agent projection (local Unix +
-//! remote SSH `direct-streamlocal`), and real credential wiping for both local and cluster-node
-//! slots.
-//!
-//! Connects Wave 3.1's [`vm2_cluster::node_runtime::ClusterRefreshPublisher`],
-//! [`vm2_slot::slot_agent::KvmSlotAgentClient`], and
-//! [`vm2_cluster::node_runtime::NodeSlotRuntime::wipe_credentials`] into one production service
-//! consumed by `vm2-panel` (P6 credential routes) and `vm2-oauth` (worker refresh publisher).
-
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,7 +17,6 @@ use vm2_slot::slot_agent::{
 };
 use vm2_slot::vm_file::VmStore;
 
-/// [`SlotRecordLookup`] backed by the shared [`VmStore`].
 pub struct VmStoreLookup {
     pub vm_store: Arc<VmStore>,
 }
@@ -37,11 +27,6 @@ impl SlotRecordLookup for VmStoreLookup {
     }
 }
 
-/// Best-effort post-push notification over a slot's kernel UDS socket so running kernels
-/// invalidate in-memory credential caches immediately: `notifyRustKernelCredentialsSync`
-/// (`src/lib/transport/rust-kernel-client.mjs:129`) = `POST /internal/v1/credentials/sync` with
-/// `{"reason":"panel_sync"}` and the internal token (`requireInternalToken: true`: no token, no
-/// request), falling back to `<slot_dir>/run/kernel.sock`.
 pub struct UdsKernelCredentialsNotifier {
     pub project_root: PathBuf,
     pub timeout: Duration,
@@ -96,8 +81,6 @@ impl KernelCredentialsNotifier for UdsKernelCredentialsNotifier {
     }
 }
 
-/// Unified host-side credential sync & wipe service for local and remote slots (including
-/// custom-erofs KVM guests via `KvmSlotAgentClient`).
 pub struct HostCredentialsService {
     pub project_root: PathBuf,
     pub vm_store: Arc<VmStore>,
@@ -126,27 +109,14 @@ impl HostCredentialsService {
         }
     }
 
-    /// Return the shared [`vm2_oauth::worker::RefreshPublisher`] wired into `vm2-oauth`'s
-    /// single-writer worker refresh pipeline.
     pub fn refresh_publisher(&self) -> Arc<dyn vm2_oauth::worker::RefreshPublisher> {
         Arc::clone(&self.publisher) as Arc<dyn vm2_oauth::worker::RefreshPublisher>
     }
 
-    /// Single-attempt credential sync for interactive panel actions (local custom-erofs KVM,
-    /// remote standard node slot, or remote custom-erofs KVM via SSH `direct-streamlocal`).
     pub async fn sync_slot_credentials(&self, vm_id: &str, slot_dir: &Path) -> Result<(), String> {
         self.publisher.sync_for_panel(vm_id, slot_dir).await
     }
 
-    /// Genuinely wipe credentials for a slot on both the local control-plane filesystem and
-    /// any live execution host:
-    /// - local standard slot: deletes `cli-home/.claude/{credentials.json,.credentials.json}`,
-    ///   `cli-home/.claude.json`, and wipes session/telemetry state;
-    /// - local custom-erofs KVM slot: also invokes `wipe_slot_credentials` on the local
-    ///   `kin-slot-agent` over `<slot_dir>/kvm/agent.sock`;
-    /// - remote cluster-node slot: also invokes [`NodeSlotRuntime::wipe_credentials`] over SSH
-    ///   (which removes remote node files and calls remote `kin-slot-agent` via SSH
-    ///   `direct-streamlocal` when custom-erofs KVM).
     pub async fn wipe_credentials(&self, vm: &Value) -> Result<Vec<String>, String> {
         let JsValue::Object(vm_obj) = from_serde(vm) else {
             return Err("invalid vm record".to_owned());

@@ -1,8 +1,3 @@
-//! Streaming Docker Engine requests on a node (`dockerRequest` with `stream` / `onChunk`,
-//! docker-remote.mjs:41): an uploaded body (the gzip build context, sent chunked like Node's
-//! piped request) and a progressively read NDJSON answer (`POST /build`, `POST /images/create`).
-//! vm2-slot's Engine client only sends JSON bodies, so these two calls live here.
-
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -11,13 +6,11 @@ use vm2_slot::docker_engine::{DockerConnector, MAX_RESPONSE_BYTES};
 
 use crate::error::{ClusterError, ClusterResult};
 
-/// The answer of one exchange (body capped at `MAX_RESPONSE_BYTES`, like Node).
 pub struct StreamResponse {
     pub status: u16,
     pub body: Vec<u8>,
 }
 
-/// `dockerMessage(res)` on a raw body.
 pub fn docker_message(status: u16, body: &[u8]) -> String {
     let text = String::from_utf8_lossy(body).to_string();
     match serde_json::from_str::<serde_json::Value>(&text) {
@@ -37,7 +30,6 @@ fn io_fail(e: impl std::fmt::Display) -> ClusterError {
     ClusterError::new(502, "docker_io_failed", format!("Docker API 失败：{e}"))
 }
 
-/// One request on a fresh connection. `upload` = `(content-type, body pieces)`.
 pub async fn exchange<C: DockerConnector>(
     connector: &C,
     method: &str,
@@ -81,7 +73,6 @@ pub async fn exchange<C: DockerConnector>(
             io.write_all(b"0\r\n\r\n").await.map_err(io_fail)?;
         }
         io.flush().await.map_err(io_fail)?;
-        // Head.
         let mut buf: Vec<u8> = Vec::new();
         let mut chunk = vec![0u8; 64 * 1024];
         let (status, headers, used) = loop {
@@ -214,12 +205,9 @@ pub async fn exchange<C: DockerConnector>(
     }
 }
 
-/// NDJSON progress (`pullImage` / `buildImage` `onChunk`): keeps the last partial line, reports
-/// `stream || status || error` of every complete line, remembers the last `error`.
 pub struct NdjsonProgress<'a> {
     tail: String,
     pub stream_error: Option<String>,
-    /// `buildImage` reads `evt.stream` first; `pullImage` only `status || error`.
     with_stream: bool,
     on_log: &'a mut (dyn FnMut(String) + Send),
 }

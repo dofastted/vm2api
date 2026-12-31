@@ -1,10 +1,3 @@
-//! Host identity derivation, unchanged from Node (`vm/crag-subscription.mjs:73-227`, `:685-742`):
-//! the 32 hex digits a host id is derived from (`sha256("crag-host-v1:" + raw)`), sampled from —
-//! best first — a configured override file, the lowest permanent NIC MAC, the SMBIOS product
-//! UUID, the host machine-id (or the dedicated `/run/crag-host-machine-id` mount inside a
-//! container), and last the CPU description. A stored `host_id` always wins over sampling
-//! (see [`crate::subscription::HostSubscription::device_identity`]).
-
 use crate::js;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -22,12 +15,10 @@ fn sha_hex(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
 
-/// `hostIdFromRaw(raw)`.
 pub fn host_id_from_raw(raw: &str) -> String {
     sha_hex(&format!("{HOST_DOMAIN}{raw}"))
 }
 
-/// `formatDeviceUuid(raw)` (raw = 32 hex digits).
 pub fn format_device_uuid(raw: &str) -> String {
     let at = |a: usize, b: usize| raw.get(a..b).unwrap_or("");
     format!(
@@ -50,7 +41,6 @@ fn all_same(s: &str, c: u8) -> bool {
     !s.is_empty() && s.bytes().all(|b| b == c)
 }
 
-/// `/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/` (lower-case input).
 pub fn is_lower_uuid(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 36
@@ -60,12 +50,10 @@ pub fn is_lower_uuid(s: &str) -> bool {
         })
 }
 
-/// JS `String.prototype.trim`.
 pub fn js_trim(s: &str) -> &str {
     s.trim_matches(js::is_js_space)
 }
 
-/// `normalizeDeviceUuid(input)`: any case, dashes or not; never all-zero / all-f.
 pub fn normalize_device_uuid(input: &str) -> Option<String> {
     let raw: String = js_trim(input).to_lowercase().replace('-', "");
     if !is_hex32(&raw) || all_same(&raw, b'0') || all_same(&raw, b'f') {
@@ -74,12 +62,10 @@ pub fn normalize_device_uuid(input: &str) -> Option<String> {
     Some(format_device_uuid(&raw))
 }
 
-/// `uuidToHostId(uuid)`.
 pub fn uuid_to_host_id(uuid: &str) -> Option<String> {
     normalize_device_uuid(uuid).map(|n| host_id_from_raw(&n.replace('-', "")))
 }
 
-/// `defaultCragHostIdFile(env)`.
 pub fn default_host_id_file(env_override: Option<&str>, mount_exists: bool) -> Option<PathBuf> {
     if let Some(f) = env_override.filter(|f| !f.is_empty()) {
         return Some(PathBuf::from(f));
@@ -93,13 +79,11 @@ fn read_text_lossy(p: &Path) -> Option<String> {
         .map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
-/// `macDeviceRaw(netDirectory)`.
 pub fn mac_device_raw(net_directory: &Path) -> Option<String> {
     let names = std::fs::read_dir(net_directory).ok()?;
     let mut best: Option<String> = None;
     for ent in names.flatten() {
         let base = net_directory.join(ent.file_name());
-        // fs.existsSync follows the `device` symlink.
         if std::fs::metadata(base.join("device")).is_err() {
             continue;
         }
@@ -140,7 +124,6 @@ fn is_mac(s: &str) -> bool {
         })
 }
 
-/// `dmiDeviceRaw(file)`.
 pub fn dmi_device_raw(file: &Path) -> Option<String> {
     let raw = js_trim(&read_text_lossy(file)?).to_lowercase();
     if !is_lower_uuid(&raw) {
@@ -153,12 +136,10 @@ pub fn dmi_device_raw(file: &Path) -> Option<String> {
     Some(sha_hex(&format!("{DMI_DOMAIN}{flat}"))[..32].to_string())
 }
 
-/// JS default sort order on strings (UTF-16 code units).
 pub fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
-/// `cpuDeviceRaw(file)`.
 pub fn cpu_device_raw(file: &Path) -> Option<String> {
     let text = read_text_lossy(file)?;
     let mut stable: Vec<String> = Vec::new();
@@ -197,8 +178,6 @@ pub fn cpu_device_raw(file: &Path) -> Option<String> {
     Some(sha_hex(&format!("{CPU_DOMAIN}{processors}\n{}", unique.join("\n")))[..32].to_string())
 }
 
-/// Normalize a machine-id text read by `machineIdRaw` (trimmed, lower-cased, dashes of a UUID
-/// shape removed; 32 hex, not all-0 / all-f).
 pub fn machine_id_from_text(text: &str) -> Option<String> {
     let mut raw = js_trim(text).to_lowercase();
     if is_lower_uuid(&raw) {
@@ -210,24 +189,18 @@ pub fn machine_id_from_text(text: &str) -> Option<String> {
     Some(raw)
 }
 
-/// Where identity may be sampled from (injectable so tests can describe a machine).
 #[derive(Clone, Debug)]
 pub struct IdentitySources {
-    /// `machineIdFile` (one or more): when set, the only sources (`override`).
     pub machine_id_files: Option<Vec<PathBuf>>,
     pub net_directory: PathBuf,
     pub dmi_uuid_file: PathBuf,
     pub cpu_info_file: PathBuf,
-    /// `HOST_ID_MOUNT`.
     pub host_id_mount: PathBuf,
-    /// `/etc/machine-id`, `/var/lib/dbus/machine-id`.
     pub native_machine_ids: Vec<PathBuf>,
-    /// `isContainerized()`.
     pub containerized: bool,
 }
 
 impl IdentitySources {
-    /// Production defaults (`createCragSubscription` defaults + `defaultCragHostIdFile()`).
     pub fn system() -> Self {
         let mount = PathBuf::from(HOST_ID_MOUNT);
         let env_file = std::env::var("KIN_CRAG_HOST_ID_FILE").ok();
@@ -247,7 +220,6 @@ impl IdentitySources {
     }
 }
 
-/// `isContainerized()`.
 pub fn is_containerized() -> bool {
     std::env::var_os("container").is_some_and(|v| !v.is_empty())
         || [

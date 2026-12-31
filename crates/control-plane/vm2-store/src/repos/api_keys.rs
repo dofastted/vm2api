@@ -1,9 +1,3 @@
-//! `api_keys` (oauth keys). Port of `src/lib/db/repos/api-keys-repo.mjs` plus the batched usage
-//! write-back of `src/lib/admin/api-keys.mjs:1766` (`_applyUsageBatchToPg`).
-//!
-//! Every column is carried (including the direct-API ones the Rust build no longer uses) so a
-//! full-row update never wipes data Node would read after a rollback.
-
 use crate::Store;
 use crate::error::{Result, StoreError};
 use serde::{Deserialize, Serialize};
@@ -20,7 +14,6 @@ pub type KeyScopeGuard =
     std::sync::Arc<dyn Fn(KeyScopePhase, &ApiKeyRecord, &[String]) -> bool + Send + Sync>;
 
 impl Store {
-    /// Bind the panel's normalized edit to the exact metadata it read, excluding live counters.
     pub fn with_key_edit_snapshot(&self, key: ApiKeyRecord, bindings: Vec<String>) -> Self {
         let approval = self.key_scope_guard.clone();
         self.with_key_scope_guard(std::sync::Arc::new(move |phase, row, ids| {
@@ -45,12 +38,12 @@ fn same_metadata(expected: &ApiKeyRecord, locked: &ApiKeyRecord) -> bool {
     };
     METADATA_UPDATE_COLUMNS
         .iter()
-        // Both settlement paths advance this timestamp without changing key configuration.
+        // Settlement advances `updated_at` without changing key config.
         .filter(|&&key| key != "updated_at")
         .all(|&key| expected[key] == locked[key])
 }
 
-/// All binding writers lock the parent key first. Read the bindings after acquiring that lock.
+/// Callers must lock the parent key row before reading bindings.
 async fn check_scope(
     tx: &tokio_postgres::Transaction<'_>,
     guard: &KeyScopeGuard,
@@ -72,7 +65,6 @@ async fn check_scope(
 
 macro_rules! api_key_record {
     ($($field:ident : $ty:ty),* $(,)?) => {
-        /// One `api_keys` row (`{ ...row }` in Node).
         #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
         pub struct ApiKeyRecord {
             #[serde(default = "standard_mode")]
@@ -177,7 +169,7 @@ fn image_conflict() -> StoreError {
 }
 
 impl ApiKeyRecord {
-    // Settlement changes updated_at as well as the counters. Neither belongs in If-Match.
+    // Exclude `updated_at` and counters from If-Match (mutated by settlement).
     pub fn image_config_version(&self, pools: &[String]) -> String {
         let mut ids = pools.to_vec();
         ids.sort();
@@ -227,7 +219,6 @@ impl ApiKeyRecord {
     }
 }
 
-/// Standard keys retain the separate pool-binding write path.
 const WRITE_COLUMNS: &[&str] = &[
     "id",
     "name",
@@ -283,8 +274,7 @@ const WRITE_COLUMNS: &[&str] = &[
     "image_billing",
 ];
 
-/// Billing accumulator columns mutated exclusively by atomic usage increments or explicit
-/// `reset_quota` — never overwritten by metadata PATCH, status toggle, or key rotation.
+/// Never include billing accumulator columns here; mutated only by atomic usage increments or `reset_quota`.
 const METADATA_UPDATE_COLUMNS: &[&str] = &[
     "name",
     "key",
@@ -410,7 +400,6 @@ fn column_param(r: &ApiKeyRecord, col: &str) -> Param {
     }
 }
 
-/// `toValue(rec, column)` with Node's defaults for missing values.
 fn to_params(r: &ApiKeyRecord) -> Vec<Param> {
     WRITE_COLUMNS.iter().map(|c| column_param(r, c)).collect()
 }
@@ -430,7 +419,7 @@ fn update_columns_sql(cols: &[&str], metadata_only: bool) -> String {
         .enumerate()
         .map(|(i, &c)| {
             if metadata_only && c == "updated_at" {
-                // A concurrent settlement may have committed after the edit was prepared.
+                // Preserve newer `updated_at` from concurrent settlement.
                 return format!("updated_at = GREATEST(updated_at, ${})", i + 1);
             }
             format!("{c} = ${}", i + 1)
@@ -472,7 +461,6 @@ fn key_material_update_sql() -> String {
     )
 }
 
-/// `normalizeAdvisoryPoolRef`.
 fn advisory_pool_ref(r: &ApiKeyRecord) -> Option<String> {
     if r.deleted_at.is_some() {
         return None;
@@ -485,8 +473,7 @@ fn advisory_pool_ref(r: &ApiKeyRecord) -> Option<String> {
     }
 }
 
-/// Hook order: sorted pool_ref advisory locks, pool rows, key row (or INSERT), then
-/// extension locks. Returning an error from `in_tx` rolls back both writes.
+/// Lock order: sorted `pool_ref` advisory locks -> pool rows -> key row -> extension locks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyMutation {
     Create,
@@ -498,7 +485,6 @@ pub type KeyHookFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
 
 pub trait KeyWriteHook: Send + Sync {
-    /// The key row is locked. On create it has just been inserted so foreign keys are valid.
     fn before_in_tx<'a>(
         &'a self,
         _tx: &'a tokio_postgres::Transaction<'_>,
@@ -507,7 +493,6 @@ pub trait KeyWriteHook: Send + Sync {
     ) -> KeyHookFuture<'a> {
         Box::pin(async { Ok(()) })
     }
-    /// Write metadata after bindings are installed, or archive it before the key is deleted.
     fn in_tx<'a>(
         &'a self,
         _tx: &'a tokio_postgres::Transaction<'_>,
@@ -516,7 +501,7 @@ pub trait KeyWriteHook: Send + Sync {
     ) -> KeyHookFuture<'a> {
         Box::pin(async { Ok(()) })
     }
-    /// Invalidate extension views only once the database commit succeeded.
+    /// Run only after PG commit succeeds.
     fn after_commit(&self, _id: &str, _op: KeyMutation) {}
 }
 
@@ -533,7 +518,6 @@ impl ApiKeysRepo {
         rows.iter().map(ApiKeyRecord::from_row).collect()
     }
 
-    /// Structural change: drop auth caches (`notifyPrimaryTablesMutated(['api_keys'])`).
     fn structural_change(&self) {
         self.store.cache().on_tables_mutated(&["api_keys"]);
     }
@@ -549,7 +533,6 @@ impl ApiKeysRepo {
         Self::rows(&rows)
     }
 
-    /// Include bindings for image lists and for single-key scope checks in one MVCC snapshot.
     pub async fn panel_keys(&self, id: Option<&str>) -> Result<Vec<(ApiKeyRecord, Vec<String>)>> {
         let start = std::time::Instant::now();
         let c = self.store.db().hot().await?;
@@ -563,7 +546,7 @@ impl ApiKeysRepo {
         )
         .await?;
         let fetched = std::time::Instant::now();
-        // Buffered rows own their data. Return the hot connection before decoding the list.
+        // Release hot connection before decoding buffered rows.
         drop(c);
         let projection = std::time::Instant::now();
         let result: Result<Vec<_>> = rows
@@ -638,7 +621,6 @@ impl ApiKeysRepo {
         row.as_ref().map(ApiKeyRecord::from_row).transpose()
     }
 
-    /// Uncached lookup by `key_hash`.
     pub async fn get_by_hash(&self, hash: &str) -> Result<Option<ApiKeyRecord>> {
         let c = self.store.db().hot().await?;
         let row = c
@@ -650,7 +632,6 @@ impl ApiKeysRepo {
         row.as_ref().map(ApiKeyRecord::from_row).transpose()
     }
 
-    /// Auth read-through (`ApiKeyCache`): positive 15 s, negative 30 s (L1 only).
     pub async fn auth_lookup(&self, hash: &str) -> Result<Option<ApiKeyRecord>> {
         let caches = self.store.caches();
         let hub = self.store.cache();
@@ -673,7 +654,7 @@ impl ApiKeysRepo {
         }
     }
 
-    /// Pool deletion and key edits must take these locks before any pool or key row locks.
+    /// Must be taken before any pool or key row locks (matches pool deletion).
     pub(super) async fn acquire_pool_ref_advisory_locks_in_tx(
         &self,
         tx: &tokio_postgres::Transaction<'_>,
@@ -704,7 +685,7 @@ impl ApiKeysRepo {
             .collect();
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
-        // Use the same pool -> key lock order as force_remove and single-pool edits.
+        // Same pool -> key lock order as `force_remove` and single-pool edits.
         let pool_ref = advisory_pool_ref(rec);
         let mut refs_to_lock = bindings.unwrap_or_default().to_vec();
         refs_to_lock.extend(pool_ref.iter().cloned());
@@ -839,7 +820,6 @@ impl ApiKeysRepo {
         Ok(result)
     }
 
-    /// Compare the editor snapshot under the same locks used for the policy and binding write.
     pub async fn write_image_policy(
         &self,
         rec: &ApiKeyRecord,
@@ -996,7 +976,6 @@ impl ApiKeysRepo {
         Ok(result)
     }
 
-    /// `insertAsync`.
     pub async fn insert(&self, rec: &ApiKeyRecord) -> Result<Option<ApiKeyRecord>> {
         self.insert_with_bindings(rec, None).await
     }
@@ -1018,7 +997,6 @@ impl ApiKeysRepo {
             .await
     }
 
-    /// `updateAsync`: full-row update (id immutable).
     pub async fn update(&self, rec: &ApiKeyRecord) -> Result<Option<ApiKeyRecord>> {
         if rec.key_mode == "image_only" {
             return Err(StoreError::rejected(
@@ -1033,10 +1011,6 @@ impl ApiKeysRepo {
             .await
     }
 
-    /// `updateMetadataAsync`: update non-usage metadata/config columns without clobbering
-    /// concurrent billing increments (`quota_used`, `requests`, `tokens_*`, `usage_*`,
-    /// `window_*_start`, `last_used_at`). Only zeroes `quota_used` and `quota_requests_used`
-    /// when `reset_quota` is true.
     pub async fn update_metadata(
         &self,
         rec: &ApiKeyRecord,
@@ -1076,8 +1050,6 @@ impl ApiKeysRepo {
         .await
     }
 
-    /// `updateKeyMaterialAsync`: rotate/migrate secret & hash columns only without touching
-    /// billing accumulator columns or status.
     pub async fn update_key_material(&self, rec: &ApiKeyRecord) -> Result<Option<ApiKeyRecord>> {
         let mut params: Vec<Param> = KEY_MATERIAL_COLUMNS
             .iter()
@@ -1095,8 +1067,6 @@ impl ApiKeysRepo {
         row.as_ref().map(ApiKeyRecord::from_row).transpose()
     }
 
-    // Dedicated keys can only change limits and status here. Their routing and
-    // pricing policy belongs to the atomic policy editor.
     async fn update_image_limits(
         &self,
         rec: &ApiKeyRecord,
@@ -1184,7 +1154,6 @@ impl ApiKeysRepo {
         Ok(())
     }
 
-    /// Hard delete.
     pub async fn remove(&self, id: &str) -> Result<bool> {
         self.remove_with_version(id, None).await
     }
@@ -1192,18 +1161,14 @@ impl ApiKeysRepo {
     pub async fn remove_with_version(&self, id: &str, version: Option<&str>) -> Result<bool> {
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
-        // Reservations take this fence, so none from a current gateway can commit
-        // until this transaction ends. It also serializes removals.
+        // Fence blocks concurrent budget reservations and serializes removals.
         tx.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended('vm2api:request_budget:'||id,0))
              FROM api_keys WHERE id=$1 AND key_mode='standard'",
             &[&id],
         )
         .await?;
-        // Holds go before any lock on the key row. Settlement locks a hold and
-        // then updates the key, so waiting for a hold under a row lock would
-        // deadlock it. A weak row lock upgraded later would deadlock the 067
-        // triggers, which upgrade NO KEY UPDATE to FOR UPDATE.
+        // Delete holds BEFORE locking key row (settlement locks hold -> key; upgrading NO KEY UPDATE deadlocks 067 triggers).
         const DROP_HOLDS: &str = "DELETE FROM request_quota_holds WHERE api_key_id=$1
              AND EXISTS (SELECT 1 FROM api_keys WHERE id=$1 AND key_mode='standard')";
         tx.execute(DROP_HOLDS, &[&id]).await?;
@@ -1213,8 +1178,7 @@ impl ApiKeysRepo {
         else {
             return Ok(false);
         };
-        // An old gateway ignores the fence and may have committed a hold while
-        // this waited for the row. Nothing can add one now.
+        // Re-sweep holds that an older unfenced gateway may have committed while waiting on key row.
         tx.execute(DROP_HOLDS, &[&id]).await?;
         let record = ApiKeyRecord::from_row(&row)?;
         if record.key_mode == "image_only" {

@@ -1,6 +1,3 @@
-//! `groups` (fixed dictionary; panel tunes a few columns). Port of
-//! `src/lib/db/repos/groups-repo.mjs`; `rate_multiplier(id)` is cached 30 s (`entity:group:rate:`).
-
 use crate::Store;
 use crate::cache::{GROUP_RATE_PREFIX, Invalidation};
 use crate::error::Result;
@@ -43,7 +40,6 @@ impl GroupRecord {
     }
 }
 
-/// Editable attributes (`EDITABLE`); `None` leaves a column unchanged.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GroupPatch {
     pub description: Option<String>,
@@ -54,7 +50,6 @@ pub struct GroupPatch {
     pub status: Option<String>,
 }
 
-/// `_parseRateMultiplier`: finite and ≥ 0, else 1.
 pub fn parse_rate_multiplier(v: Option<f64>) -> f64 {
     match v {
         Some(n) if n.is_finite() && n >= 0.0 => n,
@@ -93,7 +88,6 @@ impl GroupsRepo {
         Ok(row.as_ref().map(GroupRecord::from_row))
     }
 
-    /// Effective billing multiplier (missing group → 1; explicit 0 kept). Cached 30 s.
     pub async fn rate_multiplier(&self, id: Option<i64>) -> Result<f64> {
         let gid = id.unwrap_or(DEFAULT_GROUP_ID);
         self.store
@@ -108,7 +102,6 @@ impl GroupsRepo {
             .await
     }
 
-    /// Patch editable attributes only.
     pub async fn update(&self, id: i64, patch: &GroupPatch) -> Result<Option<GroupRecord>> {
         let mut sets: Vec<String> = Vec::new();
         let mut params: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();

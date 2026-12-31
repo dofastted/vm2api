@@ -1,12 +1,3 @@
-//! Login terminal (`login: true`) and the post-login onboarding gate, against a scripted host.
-//!
-//! Phase 1 (regression of the pure-Rust control plane): a `login: true` ticket for an
-//! unauthorized OAuth environment is issued and carried to the session, `terminal-start` gets
-//! `login: true` + `proxy_sha256`, and a `login_complete` reply ends in a `login` frame.
-//! Phase 2: the onboarding driver runs init -> probe_models -> smoke_chat through the host,
-//! releases the environment only at the end, keeps the credential on failure and resumes from the
-//! failed step.
-
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -19,8 +10,6 @@ use vm2_gemini_admin::{GeminiPanel, GeminiPanelDeps, HostApi, PanelError, PanelR
 
 const ENV: &str = "gemini-aaaaaaaaaaaaaaaaaaaaaaaa";
 const PROXY_URL: &str = "socks5h://user:proxy-secret@198.51.100.7:1080";
-
-// ------------------------------------------------------------------ fakes
 
 struct Pool;
 
@@ -78,14 +67,12 @@ impl SchedulerView for Sched {
 
 type StepOutcome = (String, Result<Value, (String, Value)>);
 
-/// A host that keeps one environment and an onboarding state machine like gemini-host.py.
 struct FakeHost {
     io_started: tokio::sync::Notify,
     env: Mutex<Value>,
     refreshed: Mutex<Option<Value>>,
     calls: Mutex<Vec<(String, Value)>>,
     io: Mutex<VecDeque<Value>>,
-    /// Per step: `Ok(summary)` or `Err((code, extra))`.
     outcomes: Mutex<VecDeque<StepOutcome>>,
 }
 
@@ -207,7 +194,6 @@ impl HostApi for FakeHost {
                 } else {
                     0
                 };
-                // The real host preserves completed_at when there is no step to retry.
                 if start == steps.len() {
                     drop(env);
                     return Ok(self.answer());
@@ -376,7 +362,6 @@ impl vm2_gemini_admin::panel::MaintenanceApi for NoMaint {
     }
 }
 
-/// A browser that sends nothing and records what the bridge sends.
 #[derive(Default)]
 struct Browser {
     disconnect: Option<Arc<FakeHost>>,
@@ -436,14 +421,11 @@ fn assert_no_secret(v: &Value) {
     }
 }
 
-// ------------------------------------------------------------------ Phase 1
-
 #[tokio::test]
 async fn login_ticket_admits_unauthorized_oauth_environment() {
     let host = FakeHost::new(base_env("unverified"));
     let p = panel(host.clone(), Arc::new(Sched::default()));
     let b = bridge(&p, host.clone());
-    // A plain (non-login) terminal still requires an authorized environment.
     let err = b.issue_ticket(ENV, false).await.unwrap_err();
     assert_eq!(err.code(), "gemini_terminal_requires_oauth");
     assert_eq!(err.status(), Some(409));
@@ -509,7 +491,6 @@ async fn panel_route_reads_login_body_and_mints_login_ticket() {
     assert_eq!(ans.status, 200, "{:?}", ans.body);
     assert_eq!(ans.body.as_ref().unwrap()["data"]["login"], json!(true));
 
-    // Without the body the old behaviour stays: a non-authorized environment is refused.
     let ans = p.handle(&PanelRequest::new("POST", &path)).await.unwrap();
     assert_eq!(ans.status, 409);
     assert_eq!(
@@ -526,7 +507,6 @@ async fn login_session_passes_login_and_proxy_digest_then_sends_login_frame() {
         .push_back(json!({"data": "", "closed": false}));
     let mut committed = base_env("authorized");
     committed["onboarding"] = json!({"status": "pending", "current_step": "init", "steps": {}});
-    // No `closed` key: a login_complete reply is handled before the normal shape check.
     host.io.lock().push_back(json!({
         "data": "b2s=",
         "login_complete": true,
@@ -730,12 +710,9 @@ fn auth_stage_failure_keeps_host_stage_message() {
         "challenge_wait",
     );
     assert!(msg.contains("未能在时限内获取 Google 授权链接"), "{msg}");
-    // A stage that is not an auth stage falls back to the code's own message.
     let msg = vm2_gemini_admin::terminal::error_message("gemini_proxy_unavailable", "io");
     assert_eq!(msg, "需要绑定可用的 SOCKS5 / HTTP 代理");
 }
-
-// ------------------------------------------------------------------ Phase 2
 
 fn onboarding_path(suffix: &str) -> String {
     format!("/api/panel/gemini/environments/{ENV}/onboarding{suffix}")
@@ -792,8 +769,6 @@ async fn unavailable_proxy_defers_both_model_test_and_onboarding_until_retry() {
         }
     }
 
-    // The only visible group is still waiting. Resolve the binding locally and
-    // pass the reported evidence through the real host health reducer.
     use credential_health::{
         Channel, HealthState, Source,
         adapters::{Origin, gemini},
@@ -953,7 +928,6 @@ async fn token_refresh_respects_probe_windows_until_the_generation_changes() {
     }
 }
 
-/// An expired access token answers 401 `gemini_oauth_required`: refresh once, then rerun.
 #[tokio::test]
 async fn plain_401_model_test_refreshes_the_token_and_reruns() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1170,7 +1144,6 @@ async fn smoke_failure_then_retry_resumes_from_failed_step_and_releases() {
         data["onboarding"]["steps"]["smoke_chat"]["error_code"],
         json!("gemini_inference_timeout")
     );
-    // The driver releases its per-environment claim after its final scheduler sync.
     wait_until(|| sched.syncs.lock().iter().any(|s| s == "gemini_onboarding")).await;
 
     host.outcomes.lock().push_back((
@@ -1340,7 +1313,6 @@ async fn retry_from_init_reruns_everything_and_needs_credential() {
     assert_eq!(ans.status, 200);
     wait_until(|| host.onboarding()["status"] == json!("completed")).await;
 
-    // No credential on disk: the retry is refused with gemini_oauth_required.
     let mut env = base_env("reauth_required");
     env["profile"] = Value::Null;
     let host = FakeHost::new(env);
@@ -1418,8 +1390,6 @@ async fn crag_host_mount_or_sandbox_error_reports_real_cause_not_seat_unavailabl
         }
     }
 
-    // 1. crag_license already carries gemini_crag_host_dir_permission_denied (or gemini_sandbox_unavailable):
-    //    onboarding init must surface the real host cause rather than gemini_onboarding_seat_unavailable.
     for code in [
         "gemini_crag_host_dir_permission_denied",
         "gemini_crag_host_dir_missing",
@@ -1454,8 +1424,6 @@ async fn crag_host_mount_or_sandbox_error_reports_real_cause_not_seat_unavailabl
         );
     }
 
-    // 2. crag_license had no host error yet, but bind_environment failed on host mount/permission:
-    //    onboarding init surfaces the bind error instead of claiming no seats available.
     let mut env = base_env("authorized");
     env["payload_mode"] = json!("crag_subscription");
     env["crag_license"] =
@@ -1546,13 +1514,11 @@ async fn workspace_team_skips_usage_probe_and_grant_revoked_skips_periodic_check
         "workspace team plan with empty buckets must skip periodic agy /usage probe"
     );
 
-    // account_view preserves sanitized usage_groups.
     let projected = vm2_gemini_admin::view::account_view(ws_env.get("account")).expect("view");
     assert_eq!(projected["usage_groups"].as_array().unwrap().len(), 2);
     assert_eq!(projected["usage_groups"][0]["name"], json!("Gemini Models"));
     assert_eq!(projected["usage_groups"][0]["buckets"], json!([]));
 
-    // Normal g1-pro-tier remains a usage_probe target.
     let pro_env = json!({
         "id": "gemini-pro-1",
         "proxy_id": "px-1",
@@ -1573,7 +1539,6 @@ async fn workspace_team_skips_usage_probe_and_grant_revoked_skips_periodic_check
         "consumer g1-pro-tier must remain eligible for periodic usage probe"
     );
 
-    // Background::check_accounts skips periodic refresh for confirmed grant_revoked reauth_required.
     let revoked_env = json!({
         "id": "gemini-revoked-1",
         "proxy_id": "px-1",
@@ -1618,8 +1583,6 @@ async fn workspace_team_skips_usage_probe_and_grant_revoked_skips_periodic_check
     assert_eq!(rep["checked"], json!(0));
     assert_eq!(host.calls.lock().as_slice(), ["list"]);
 }
-
-// ------------------------------------------------------------------ retired API key environments
 
 const RETIRED_KEY: &str = "AIzaSyA12345678901234567890abcdef";
 
@@ -1743,7 +1706,6 @@ async fn existing_api_key_environment_is_listed_exported_and_deleted_but_never_r
     env["models_discovered"] = json!(true);
     let host = FakeHost::new(env);
     let sched = Arc::new(Sched::default());
-    // A leftover healthy verdict must not make the retired environment available.
     *sched.passed.lock() = true;
     let p = panel(host.clone(), sched);
     let base = format!("/api/panel/gemini/environments/{ENV}");
@@ -1782,7 +1744,6 @@ async fn background_skips_quarantined_disabled_and_unschedulable_envs() {
     use vm2_gemini_admin::background::{Background, PanelProbeBackend};
     use vm2_gemini_admin::usage_probe::ProbeBackend;
 
-    // 1. check_accounts skips quarantined verdict (e.g. account_banned) on full refresh.
     {
         let mut env = base_env("authorized");
         env["models"] = json!(["gemini-3-flash"]);
@@ -1802,7 +1763,6 @@ async fn background_skips_quarantined_disabled_and_unschedulable_envs() {
         assert!(host.payload_of("token-refresh").is_empty());
     }
 
-    // 2. check_accounts skips auth_state == "disabled" and schedulable == false on full refresh.
     {
         let mut env = base_env("disabled");
         env["models"] = json!(["gemini-3-flash"]);
@@ -1842,7 +1802,6 @@ async fn background_skips_quarantined_disabled_and_unschedulable_envs() {
         assert!(host.payload_of("refresh").is_empty());
     }
 
-    // 3. warm_environments skips schedulable == false, disabled, and quarantined envs.
     for case in ["disabled", "unschedulable", "quarantined"] {
         let mut env = base_env(if case == "disabled" {
             "disabled"
@@ -1879,8 +1838,6 @@ async fn background_skips_quarantined_disabled_and_unschedulable_envs() {
         assert!(host.payload_of("warm").is_empty(), "case={case}");
     }
 
-    // 4. test_after_refresh via usage-probe skips the model test when the account is banned,
-    //    revoked, disabled or stopped by an operator, even if next_probe_at_ms is null.
     for (case, health) in [
         ("banned", json!({"status": "account_banned"})),
         (
@@ -1888,7 +1845,6 @@ async fn background_skips_quarantined_disabled_and_unschedulable_envs() {
             json!({"status": "reauth_required", "reason": "oauth_revoked"}),
         ),
         ("disabled", Value::Null),
-        // Needs a new login, which alone would allow the model test.
         ("stopped", json!({"status": "reauth_required"})),
     ] {
         let mut env = base_env(if case == "disabled" {
@@ -1932,8 +1888,6 @@ async fn background_skips_quarantined_disabled_and_unschedulable_envs() {
     }
 }
 
-/// Google can lift a pending verification or an unsupported region, client or tier, so these
-/// accounts are tested again when due. A ban or a stopped slot is not.
 #[tokio::test]
 async fn retested_rejections_are_probed_when_due_but_bans_and_stopped_slots_are_not() {
     use credential_health::{
@@ -1977,7 +1931,6 @@ async fn retested_rejections_are_probed_when_due_but_bans_and_stopped_slots_are_
         let bg = Background {
             panel: Arc::new(GeminiPanel::new(deps)),
         };
-        // The health a model test that failed `ago` milliseconds back leaves behind.
         let failed = |ago: i64| {
             let at = (bg.panel.now() - ago) as u64;
             let origin = Origin {
@@ -2005,7 +1958,6 @@ async fn retested_rejections_are_probed_when_due_but_bans_and_stopped_slots_are_
         );
         assert_eq!(*sched.passed.lock(), tested, "{reason} stopped={stopped}");
 
-        // A new credential is tested at once.
         *sched.passed.lock() = false;
         sched.results.lock().clear();
         *sched.health.lock() = failed(0);
@@ -2098,7 +2050,6 @@ async fn check_models_holds_off_ban_suspected_until_next_probe_then_probes() {
         panel: Arc::new(GeminiPanel::new(deps)),
     };
 
-    // Before next_probe_at_ms: must hold off and NOT probe.
     *sched.next_probe_at_ms.lock() = bg.panel.now() + 60_000;
     bg.check_models().await.unwrap();
     assert!(
@@ -2107,7 +2058,6 @@ async fn check_models_holds_off_ban_suspected_until_next_probe_then_probes() {
     );
     assert!(!*sched.passed.lock());
 
-    // Once now >= next_probe_at_ms: must run a single recovery probe and pass.
     *sched.next_probe_at_ms.lock() = bg.panel.now();
     bg.check_models().await.unwrap();
     assert_eq!(

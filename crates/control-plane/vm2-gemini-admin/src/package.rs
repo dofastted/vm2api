@@ -1,13 +1,3 @@
-//! The Gemini half of the single-slot package (`vm2api-vm-package`, vm/vm-package.mjs):
-//! `buildGeminiPackage` (:1234) for export, `unwrapPackageEnvelope` (:915) and the Gemini branch
-//! of `parseVmPackage` (:1649 -> `parseGeminiPackage` :1578, `parseGeminiCredential` :1521,
-//! `parseEnvironment(.., 'gemini')` :831, `validateUnifiedSystemFiles` :633, `parseProxy` :1438)
-//! for import, with the helpers they use (`cloneSafeValue`, `portableSlotName`,
-//! `sanitizeProxyGeo`, `cleanIdentityJson`, `proxyDocument`, `exportPortableComputerProfile`).
-//!
-//! The Claude / Codex package lives in vm2-slot (S6b); a non-Gemini document answers
-//! `credential_kind_mismatch` here exactly like Node's Gemini route.
-//!
 //! Package documents carry credentials and proxy passwords: never log them.
 
 use crate::jsv::{iso, len16, plain, slice16, to_js_string, trim, truthy};
@@ -54,7 +44,6 @@ static LEGACY_AUTO_VM_ID: LazyLock<Regex> = LazyLock::new(|| {
 static SAFE_SYSFILE_BASENAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._-]+$").expect("sysfile name"));
 
-/// `{ ok: false, error: { code, message } }` of the package parser.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PkgError {
     pub code: &'static str,
@@ -72,7 +61,6 @@ fn has(m: &Map<String, Value>, k: &str) -> bool {
     m.contains_key(k)
 }
 
-/// `String(value ?? '').trim().slice(0, max)`.
 pub fn clean_text(v: Option<&Value>, max: usize) -> String {
     let s = match v {
         None | Some(Value::Null) => String::new(),
@@ -93,8 +81,6 @@ fn integer_in(v: Option<&Value>, min: i64, max: i64) -> Option<i64> {
     (x.is_finite() && x.fract() == 0.0 && x >= min as f64 && x <= max as f64).then_some(x as i64)
 }
 
-/// `cloneSafeValue(value)` / `cloneSafeIdentityValue(value)`: plain JSON, depth <= 8, no
-/// prototype keys; deeper values are dropped (`undefined`).
 pub fn clone_safe(v: &Value, depth: usize) -> Option<Value> {
     if depth > 8 {
         return None;
@@ -122,7 +108,6 @@ pub fn clone_safe(v: &Value, depth: usize) -> Option<Value> {
     }
 }
 
-/// `parseSlotCode(code) !== null`.
 fn is_slot_code(s: &str) -> bool {
     let l = trim(s).to_lowercase();
     for pre in ["vm-a-", "vm-c-", "g-"] {
@@ -138,7 +123,6 @@ fn is_slot_code(s: &str) -> bool {
     false
 }
 
-/// `isLegacyDefaultVmName(name, vmId)` (slot-code.mjs:148).
 fn is_legacy_default_vm_name(name: &str, id: Option<&str>) -> bool {
     let t = trim(name);
     if t.is_empty() {
@@ -160,7 +144,6 @@ fn is_legacy_default_vm_name(name: &str, id: Option<&str>) -> bool {
         && t.to_lowercase() == id.to_lowercase()
 }
 
-/// `isAutoSlotDisplayName(name, id, slotCode)` (vm-package.mjs:168).
 fn is_auto_slot_display_name(name: &str, id: Option<&str>, slot_code: Option<&str>) -> bool {
     let t = trim(name);
     if t.is_empty() || is_legacy_default_vm_name(t, id) || is_slot_code(t) {
@@ -172,7 +155,6 @@ fn is_auto_slot_display_name(name: &str, id: Option<&str>, slot_code: Option<&st
     slot_code.is_some_and(|c| t.to_lowercase() == trim(c).to_lowercase())
 }
 
-/// `portableSlotName(name, id, slotCode)`.
 fn portable_slot_name(
     name: Option<&Value>,
     id: Option<&str>,
@@ -185,7 +167,6 @@ fn portable_slot_name(
     Some(t)
 }
 
-/// `sanitizeProxyGeo(proxy)`.
 fn sanitize_proxy_geo(proxy: &Map<String, Value>) -> Option<Value> {
     let src = plain(proxy.get("geo"));
     let flat = |k: &str| -> Option<&Value> {
@@ -223,7 +204,6 @@ fn sanitize_proxy_geo(proxy: &Map<String, Value>) -> Option<Value> {
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
-/// `cleanIdentityJson(raw)`.
 fn clean_identity_json(raw: Option<&Value>) -> Option<Value> {
     let m = plain(raw)?;
     let mut cloned = clone_safe(&Value::Object(m.clone()), 0)?;
@@ -233,7 +213,6 @@ fn clean_identity_json(raw: Option<&Value>) -> Option<Value> {
     Some(cloned)
 }
 
-/// `exportPortableComputerProfile(profile)` (identity/unified-identity.mjs:1299).
 pub fn export_portable_computer_profile(profile: Option<&Value>) -> Option<Value> {
     let m = plain(profile)?;
     let mut cloned = clone_safe(&Value::Object(m.clone()), 0)?;
@@ -244,7 +223,6 @@ pub fn export_portable_computer_profile(profile: Option<&Value>) -> Option<Value
     Some(cloned)
 }
 
-/// `isLocalEgressProxy(proxy)` (vm/egress.mjs:243).
 fn is_local_egress_proxy(p: &Map<String, Value>) -> bool {
     let id = p
         .get("id")
@@ -269,7 +247,6 @@ fn is_local_egress_proxy(p: &Map<String, Value>) -> bool {
     trim(&scheme).to_lowercase() == "local" || trim(&s("host")).to_lowercase() == "local"
 }
 
-/// `proxyDocument(proxy, label)` (vm-package.mjs:1046).
 pub fn proxy_document(proxy: Option<&Value>, label: Option<&str>) -> Value {
     let Some(p) = plain(proxy) else {
         return Value::Null;
@@ -331,7 +308,6 @@ pub fn proxy_document(proxy: Option<&Value>, label: Option<&str>) -> Value {
     Value::Object(out)
 }
 
-/// The inputs of `buildGeminiPackage({...})`.
 #[derive(Default)]
 pub struct GeminiPackageInput<'a> {
     pub env: &'a Value,
@@ -347,7 +323,6 @@ pub struct GeminiPackageInput<'a> {
     pub now_ms: i64,
 }
 
-/// `buildGeminiPackage({...})` (vm-package.mjs:1234).
 pub fn build_gemini_package(i: &GeminiPackageInput<'_>) -> Value {
     let env = i.env;
     let prefs = i.prefs;
@@ -575,7 +550,6 @@ pub fn build_gemini_package(i: &GeminiPackageInput<'_>) -> Value {
     Value::Object(doc)
 }
 
-/// `unwrapPackageEnvelope(raw)` -> `(doc, options)`.
 pub fn unwrap_package_envelope(raw: &Value) -> (Value, Map<String, Value>) {
     let Some(m) = plain(Some(raw)) else {
         return (raw.clone(), Map::new());
@@ -599,7 +573,6 @@ fn classify_platform(v: Option<&Value>) -> Option<String> {
     }
 }
 
-/// `resolvePackagePlatform(doc)`.
 fn resolve_platform(doc: &Map<String, Value>) -> Result<String, PkgError> {
     let vm = plain(doc.get("vm"));
     let vp = classify_platform(vm.and_then(|v| v.get("platform")));
@@ -622,14 +595,12 @@ fn resolve_platform(doc: &Map<String, Value>) -> Result<String, PkgError> {
     }
 }
 
-/// `net.isIPv6`.
 fn is_ipv6(s: &str) -> bool {
     matches!(s.parse::<IpAddr>(), Ok(IpAddr::V6(_)))
         || s.split_once('%')
             .is_some_and(|(a, z)| !z.is_empty() && a.parse::<std::net::Ipv6Addr>().is_ok())
 }
 
-/// `normalizeSocksHost(value)` (vm/socks-address.mjs).
 fn normalize_socks_host(v: Option<&Value>) -> String {
     let raw = v
         .filter(|v| truthy(v))
@@ -664,7 +635,6 @@ fn normalize_socks_host(v: Option<&Value>) -> String {
     host
 }
 
-/// `parseProxy(raw)` (vm-package.mjs:1438): `Ok(None)` for null.
 pub fn parse_proxy(raw: Option<&Value>) -> Result<Option<Value>, PkgError> {
     let raw = match raw {
         None | Some(Value::Null) => return Ok(None),
@@ -705,7 +675,6 @@ pub fn parse_proxy(raw: Option<&Value>) -> Result<Option<Value>, PkgError> {
             format!("{} 地址无效", scheme.to_uppercase()),
         )
     };
-    // parseSocks5Fields -> socks5Record (scheme is already socks5 / http here).
     let host = normalize_socks_host(r.get("host"));
     if host.is_empty() || host.bytes().all(|b| b.is_ascii_digit()) {
         return bad_addr();
@@ -759,7 +728,6 @@ pub fn parse_proxy(raw: Option<&Value>) -> Result<Option<Value>, PkgError> {
     Ok(Some(Value::Object(out)))
 }
 
-/// `validateUnifiedSystemFiles(raw)`.
 fn validate_system_files(raw: Option<&Value>) -> Result<Option<Value>, PkgError> {
     let raw = match raw {
         None | Some(Value::Null) => return Ok(None),
@@ -840,7 +808,6 @@ fn validate_system_files(raw: Option<&Value>) -> Result<Option<Value>, PkgError>
     Ok((!out.is_empty()).then_some(Value::Object(out)))
 }
 
-/// `normalizeRuntimeType(raw, null)`.
 fn normalize_runtime_type(v: &Value) -> Option<&'static str> {
     let s = if truthy(v) {
         to_js_string(v)
@@ -855,7 +822,6 @@ fn normalize_runtime_type(v: &Value) -> Option<&'static str> {
     }
 }
 
-/// `parseEnvironment(raw, { platform: 'gemini' })`.
 fn parse_environment(raw: Option<&Value>) -> Result<Option<Value>, PkgError> {
     let raw = match raw {
         None | Some(Value::Null) => return Ok(None),
@@ -911,7 +877,6 @@ fn api_key_retired<T>() -> Result<T, PkgError> {
     )
 }
 
-/// `parseGeminiCredential(raw, expectedMethod, accountMeta)`.
 fn parse_credential(
     raw: Option<&Value>,
     expected: &str,
@@ -1000,11 +965,8 @@ fn parse_credential(
     Ok(Some(Value::Object(m)))
 }
 
-/// What the Gemini import route reads from a parsed package.
 #[derive(Clone, Debug)]
 pub struct GeminiPackageSpec {
-    /// `spec.vm` (`name`, `auth_method`, `max_concurrency`, `schedulable`, `telemetry_enabled`,
-    /// `policy`).
     pub vm: Value,
     pub account: Option<Value>,
     pub proxy: Option<Value>,
@@ -1012,10 +974,6 @@ pub struct GeminiPackageSpec {
     pub credential: Option<Value>,
 }
 
-/// `parseVmPackage(doc, { forceStateless: true, ignoreProxy })`, Gemini only: `Ok(None)` = a
-/// valid Claude / Codex package (the route answers `credential_kind_mismatch`); the Claude /
-/// Codex validation itself is vm2-slot's (a malformed non-Gemini package gets that package's
-/// error in Node, here the same 409 as a well-formed one; DIFFERENCES.md).
 pub fn parse_gemini_package(
     doc: &Value,
     ignore_proxy: bool,
@@ -1043,7 +1001,6 @@ pub fn parse_gemini_package(
     if resolve_platform(d)? != "gemini" {
         return Ok(None);
     }
-    // parseGeminiPackage
     let cred_platform =
         clean_text(d.get("credential").and_then(|c| c.get("platform")), 16).to_lowercase();
     if !cred_platform.is_empty() && cred_platform != "gemini" {
@@ -1179,7 +1136,6 @@ pub fn parse_gemini_package(
     }))
 }
 
-/// `name.length` in UTF-16 units (the import route's 80-character check).
 pub fn name_len(s: &str) -> usize {
     len16(s)
 }

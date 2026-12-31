@@ -1,7 +1,3 @@
-//! vm2-panel's [`NodeConsole`] over vm2-cluster's manager (`cluster-manager.mjs` :940-947
-//! `client(id)`, :1244-1252 `openShell(id, { cols, rows })`): an SSH PTY on the node's one
-//! long-lived link.
-
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::sync::Arc;
@@ -9,13 +5,10 @@ use tokio::sync::mpsc;
 use vm2_cluster::ssh::session::{ShellIn, ShellOut, SshSession};
 use vm2_panel::ws::console::{NodeCheck, NodeConsole, NodeShell, NodeShellEvent, NodeShellInput};
 
-/// Where the node's connection comes from (production: [`ManagerNodes`]).
 pub trait NodeLinks: Send + Sync {
-    /// `manager.client(id)`: `Ok(session)`, or the `(status, code, message)` refusal.
     fn session(&self, node_id: &str) -> Result<Arc<dyn SshSession>, (u16, String, String)>;
 }
 
-/// [`NodeLinks`] over `ClusterManager::conn`.
 pub struct ManagerNodes(pub Arc<vm2_cluster::manager::ClusterManager>);
 
 impl NodeLinks for ManagerNodes {
@@ -27,7 +20,6 @@ impl NodeLinks for ManagerNodes {
     }
 }
 
-/// The production node terminal.
 pub struct ClusterNodeConsole(pub Arc<dyn NodeLinks>);
 
 #[async_trait]
@@ -36,7 +28,6 @@ impl NodeConsole for ClusterNodeConsole {
         match self.0.session(node_id) {
             Ok(_) => NodeCheck::Ready,
             Err((404, _, _)) => NodeCheck::Missing,
-            // `节点未连接（<state>）`: keep the state the manager reported.
             Err((_, _, message)) => NodeCheck::NotReady(
                 message
                     .strip_prefix("节点未连接（")
@@ -49,7 +40,6 @@ impl NodeConsole for ClusterNodeConsole {
 
     async fn open_shell(&self, node_id: &str, cols: u32, rows: u32) -> Result<NodeShell, String> {
         let session = self.0.session(node_id).map_err(|(_, _, m)| m)?;
-        // ClusterError(502, 'shell_failed', `打开终端失败：${err.message}`).
         let ch = session
             .shell(cols, rows)
             .await
@@ -79,7 +69,7 @@ impl NodeConsole for ClusterNodeConsole {
                     break;
                 }
             }
-            // Input closed: dropping `to_shell` closes the SSH channel (`stream.close()`).
+            // Dropping `to_shell` closes the SSH channel when input ends.
         });
         Ok(NodeShell {
             output: ev_rx,

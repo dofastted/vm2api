@@ -1,10 +1,3 @@
-//! Official Claude Code in-slot bootstrap execution helpers (H-20).
-//!
-//! Ported from:
-//! - `legacy/node/src/lib/oauth/official-cc-bootstrap.mjs` (L329-1680)
-//! - `legacy/node/src/lib/oauth/official-cc-stats.mjs` (`parseOfficialCcStats`)
-//! - `legacy/node/src/lib/vm/vm-runtime.mjs` (`isSlotProxyDesynced`)
-
 use crate::BoxFut;
 use crate::execution::ExecDeps;
 use crate::host::node_id;
@@ -37,17 +30,12 @@ pub const OFFICIAL_CC_MARKER: &str = "KIN_OFFICIAL_CC=1";
 const NO_CORE_DUMP_SHELL: &str = "ulimit -c 0 2>/dev/null; exec \"$@\"";
 const OFFICIAL_CC_FIND_MARKED_PID: &str = r#"for d in /proc/[0-9]*; do tr '\0' '\n' < "$d/environ" 2>/dev/null | grep -qx 'KIN_OFFICIAL_CC=1' || continue; echo "${d#/proc/}"; exit 0; done; exit 0"#;
 
-/// Run an in-slot OAuth operation (`usage`, `profile`, `models`) via the single-writer
-/// `RefreshCoordinator`.
 pub type OfficialCcOauthFn =
     Arc<dyn Fn(Value, WorkerOp, u64) -> BoxFut<'static, Value> + Send + Sync>;
-/// Force-refresh the slot's OAuth grant via the single-writer `RefreshCoordinator`.
 pub type OfficialCcRefreshFn =
     Arc<dyn Fn(Value, u64) -> BoxFut<'static, Result<(), String>> + Send + Sync>;
-/// Persist usage/profile/tier stats to `AccountQuotaBook` + `vm.json` (`officialCcStatsHandler`).
 pub type OfficialCcStatsFn = Arc<dyn Fn(String, Value) -> BoxFut<'static, ()> + Send + Sync>;
 
-/// Process-level hooks injected into `HostOfficialCc`.
 #[derive(Clone, Default)]
 pub struct OfficialCcHooks {
     pub oauth_op: Option<OfficialCcOauthFn>,
@@ -83,7 +71,6 @@ fn docker_bin() -> String {
         .unwrap_or_else(|| "docker".to_owned())
 }
 
-/// Read ELF e_machine header and map to CRAG arch (`"amd64"`, `"arm64"`, or `""`).
 pub fn elf_machine_arch(file: &Path) -> &'static str {
     let Ok(mut f) = fs::File::open(file) else {
         return "";
@@ -104,22 +91,18 @@ pub fn elf_machine_arch(file: &Path) -> &'static str {
     }
 }
 
-/// `officialCcHome(projectRoot, vmId)`.
 pub fn official_cc_home(project_root: &Path, vm_id: &str) -> PathBuf {
     project_root.join("vms").join(vm_id).join("cli-home")
 }
 
-/// `officialCcRunDir(projectRoot, vmId)`.
 pub fn official_cc_run_dir(project_root: &Path, vm_id: &str) -> PathBuf {
     project_root.join("vms").join(vm_id).join("run")
 }
 
-/// `officialCcPidPath(projectRoot, vmId, name)`.
 pub fn official_cc_pid_path(project_root: &Path, vm_id: &str, name: &str) -> PathBuf {
     official_cc_run_dir(project_root, vm_id).join(format!("official-cc-{name}.pid"))
 }
 
-/// `officialCcNativeCli(homeDir, { projectRoot, vm })`.
 pub fn official_cc_native_cli(project_root: &Path, vm: &Value, env: &SlotEnv) -> PathBuf {
     let root = project_root.to_string_lossy();
     let resolved = resolve_active_crag_claude(
@@ -145,7 +128,6 @@ pub fn official_cc_native_cli(project_root: &Path, vm: &Value, env: &SlotEnv) ->
     p
 }
 
-/// `officialCcArchMismatch(projectRoot, vm)` (`official-cc-bootstrap.mjs:329`).
 pub fn official_cc_arch_mismatch(
     project_root: &Path,
     vm: &Value,
@@ -180,7 +162,6 @@ pub fn official_cc_arch_mismatch(
     ))
 }
 
-/// `isSlotProxyDesynced(vm, projectRoot)` (`vm-runtime.mjs:932`).
 pub fn is_slot_proxy_desynced(project_root: &Path, vm: &Value, env: &SlotEnv) -> bool {
     let id = vm.get("id").and_then(Value::as_str).unwrap_or("");
     if id.is_empty() {
@@ -223,7 +204,6 @@ pub fn is_slot_proxy_desynced(project_root: &Path, vm: &Value, env: &SlotEnv) ->
     want != have
 }
 
-/// `wrapOfficialCcNoCoreCmd(argv)` (`official-cc-bootstrap.mjs:319`).
 pub fn wrap_official_cc_no_core_cmd(argv: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(argv.len() + 4);
     out.push("sh".to_owned());
@@ -234,7 +214,6 @@ pub fn wrap_official_cc_no_core_cmd(argv: &[String]) -> Vec<String> {
     out
 }
 
-/// `isOfficialCcSlashPrompt(prompt)` (`official-cc-bootstrap.mjs:957`).
 pub fn is_official_cc_slash_prompt(prompt: &str) -> bool {
     let s = prompt.trim_start();
     let Some(rest) = s.strip_prefix('/') else {
@@ -321,14 +300,12 @@ fn vm_locale(vm: &Value) -> String {
         .map(|v| str_or_empty(Some(v)))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "en_US.UTF-8".to_owned());
-    // `LANG` / `LC_ALL` of a process inside the slot: a locale its guest image can load.
     vm2_slot::kind::guest_safe_locale(
         vm.get("kernel").and_then(Value::as_str).unwrap_or(""),
         &locale,
     )
 }
 
-/// `buildOfficialCcDockerArgs(...)` (`official-cc-bootstrap.mjs:961`).
 pub fn build_official_cc_docker_args(
     project_root: &Path,
     vm: &Value,
@@ -394,7 +371,6 @@ pub fn build_official_cc_docker_args(
     slot_exec_argv(&js_vm, &wrap_official_cc_no_core_cmd(&cli_args), &opts)
 }
 
-/// `officialCcTurnSucceeded({ code, timedOut, raw, slash })` (`official-cc-bootstrap.mjs:1020`).
 pub fn official_cc_turn_succeeded(
     code: Option<i32>,
     timed_out: bool,
@@ -470,7 +446,6 @@ fn is_stderr_signal_line(line: &str) -> bool {
     false
 }
 
-/// `summarizeOfficialCcStderr(stderrText, exitCode)` (`official-cc-bootstrap.mjs:358`).
 pub fn summarize_official_cc_stderr(stderr_text: &str, exit_code: Option<i32>) -> Option<String> {
     let cleaned = strip_ansi(stderr_text).replace('\r', "\n");
     let lines: Vec<&str> = cleaned
@@ -513,7 +488,6 @@ fn read_stderr_snippet(err_file: &Path, max_bytes: usize) -> String {
     String::from_utf8_lossy(&buf[..n]).into_owned()
 }
 
-/// Wait for a spawned child with a hard timeout, sending `SIGTERM` on timeout.
 async fn wait_child_with_timeout(
     mut child: tokio::process::Child,
     timeout_ms: u64,
@@ -536,7 +510,6 @@ async fn wait_child_with_timeout(
     }
 }
 
-/// Run `docker exec` with `KIN_OFFICIAL_CC=1` to read `claude --version`.
 pub async fn run_official_cc_version(
     project_root: &Path,
     vm: &Value,
@@ -576,7 +549,6 @@ pub async fn run_official_cc_version(
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
-/// `runOfficialCcTurn(...)` (`official-cc-bootstrap.mjs:1044`).
 pub async fn run_official_cc_turn(
     project_root: &Path,
     vm: &Value,
@@ -649,8 +621,6 @@ pub async fn run_official_cc_turn(
         "raw_len": raw.len(),
     })
 }
-
-// ------------------------------------------------------------------ parseOfficialCcStats
 
 fn official_stats_text(raw: &Value) -> String {
     match raw {
@@ -883,7 +853,6 @@ fn text_window(util: Option<f64>) -> Value {
     })
 }
 
-/// `parseOfficialCcStats(raw)` (`official-cc-stats.mjs:157`).
 pub fn parse_official_cc_stats(raw: &Value) -> Value {
     if let Some((report, result)) = official_usage_events(raw) {
         let from_report = report
@@ -1061,7 +1030,6 @@ pub fn parse_official_cc_stats(raw: &Value) -> Value {
     })
 }
 
-/// `runOfficialCcUsage` over in-slot OAuth (`official-cc-bootstrap.mjs:1189`).
 pub async fn run_official_cc_usage(
     vm: &Value,
     oauth_op: &OfficialCcOauthFn,
@@ -1093,7 +1061,6 @@ pub async fn run_official_cc_usage(
     })
 }
 
-/// `collectOfficialCcAccount(exec)` (`official-cc-bootstrap.mjs:1214`).
 pub async fn collect_official_cc_account(
     vm: &Value,
     oauth_op: &OfficialCcOauthFn,
@@ -1168,21 +1135,15 @@ pub async fn collect_official_cc_account(
     })
 }
 
-// ------------------------------------------------------------------ resident CLI
-
-/// Hidden `kin-gateway` subcommand that keeps the slot CLI attached to a terminal.
 pub const RESIDENT_SUBCOMMAND: &str = "official-cc-resident";
 
-/// The in-slot user official CC runs as (also the only user that can signal its processes
-/// in a Docker slot: the container drops every capability).
+/// In-slot user for official CC (Docker drops all caps, so only this user can signal its processes).
 pub(crate) fn official_cc_exec_user(vm: &Value, env: &SlotEnv) -> String {
     let vm_id = vm.get("id").and_then(Value::as_str).unwrap_or("");
     let (uid, gid) = official_cc_uid_gid(vm_id, env);
     resolve_official_cc_exec_user(vm, env, uid, gid)
 }
 
-/// `buildOfficialCcResidentLaunch(...)` (`official-cc-bootstrap.mjs:399`): the helper's arguments,
-/// [`RESIDENT_SUBCOMMAND`] then those of `docker`.
 pub(crate) fn build_official_cc_resident_argv(
     project_root: &Path,
     vm: &Value,
@@ -1222,7 +1183,6 @@ pub(crate) fn build_official_cc_resident_argv(
     args
 }
 
-/// `startOfficialCcResidentProcess(...)` (`official-cc-bootstrap.mjs:457`).
 pub fn start_official_cc_resident_process(
     project_root: &Path,
     vm: &Value,
@@ -1268,7 +1228,6 @@ pub fn start_official_cc_resident_process(
     Ok(pid)
 }
 
-/// `inspectOfficialCcResident(vmId, vm)` (`official-cc-bootstrap.mjs:262`).
 pub async fn inspect_official_cc_resident(vm: &Value) -> (bool, Option<u32>) {
     let js_vm = from_serde(vm);
     let args = slot_exec_argv(
@@ -1297,8 +1256,6 @@ pub async fn inspect_official_cc_resident(vm: &Value) -> (bool, Option<u32>) {
     (pid.is_some(), pid)
 }
 
-/// `finalizeOfficialCcTelemetry(projectRoot, vmId, { publish: true, routing })`
-/// (`official-cc-bootstrap.mjs:1121`).
 pub async fn finalize_official_cc_telemetry(deps: &ExecDeps, vm_id: &str) -> Value {
     let mut failed = json!({
         "ok": false,

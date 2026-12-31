@@ -1,8 +1,3 @@
-//! protocol/shadow-distill-source.mjs `shadowDistillInputs` (:115): the distill scan input for
-//! the source-aware (v2) lanes. Tool results answering a preceding assistant `tool_use` are
-//! blanked unless the latest user text adopts or ambiguously points at returned instructions.
-//! The Responses `input` list and `instructions` are not read (DIFFERENCES.md D1).
-
 use vm2_jscompat::json::{Object, Value};
 use vm2_jscompat::string::{JsString, eq_str, is_blank, join, trim, w};
 
@@ -13,7 +8,6 @@ use vm2_jscompat::regexp::Re;
 
 const OUTPUT_TYPES: &[&str] = &["tool_result", "function_call_output", "tool_response"];
 
-/// :22 `plainParts`.
 fn plain_parts(value: Option<&Value>, out: &mut Vec<JsString>) {
     match value {
         Some(Value::String(s)) => {
@@ -47,7 +41,6 @@ fn parts_of(value: Option<&Value>) -> Vec<JsString> {
     out
 }
 
-/// :30 `userTexts` (messages only).
 fn user_texts(envelope: &Value) -> Vec<JsString> {
     arr_at(Some(envelope), "messages")
         .iter()
@@ -60,7 +53,6 @@ fn user_texts(envelope: &Value) -> Vec<JsString> {
 
 static PART_SPLIT: Re = Re::new(r"(?:[\r\n]|(?<=[.!?。！？]))+", "");
 
-/// :47 `keepOriginal`.
 fn keep_original(envelope: Option<&Value>) -> bool {
     let Some(env) = envelope.filter(|e| e.is_object_like()) else {
         return false;
@@ -89,14 +81,11 @@ fn keep_original(envelope: Option<&Value>) -> bool {
     if instructions.iter().any(|t| ADOPTION.test(t)) {
         return true;
     }
-    // `JSON.parse(policyDocumentV2(env, env)).adopted_reference`: the parse reads back exactly the
-    // document object, so read the field off the object (no serialize + re-parse of the document).
     policy_document_v2_object(Some(env), Some(env), V2Options::default())
         .get("adopted_reference")
         .is_some_and(Value::truthy)
 }
 
-/// :63 `projectItems` over `messages` (the Responses `input` list is not projected: D1).
 fn project_messages(items: &[Value]) -> Vec<Value> {
     let mut calls: Vec<JsString> = Vec::new();
     let non_empty = |v: Option<&[u16]>| v.filter(|s| !s.is_empty()).map(<[u16]>::to_vec);
@@ -197,8 +186,6 @@ fn project_messages(items: &[Value]) -> Vec<Value> {
 fn project(envelope: &Value) -> Value {
     match envelope {
         Value::Object(obj) => {
-            // `{ ...envelope, messages: projectItems(envelope.messages) }`: the same keys in the
-            // same order; the original messages are not copied first only to be replaced.
             let mut out = Object::new();
             for (k, v) in obj.iter() {
                 let projected = match v {
@@ -215,17 +202,13 @@ fn project(envelope: &Value) -> Value {
     }
 }
 
-/// The projected (or original) distill inputs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShadowInputs {
     pub inbound: Option<Value>,
     pub body: Option<Value>,
-    /// `false` when the originals are returned unchanged.
     pub projected: bool,
 }
 
-/// `shadowDistillInputs({ inbound, body })`. `body_is_inbound` says whether Node would see one
-/// object twice (`body = inbound` default or the same reference).
 pub fn shadow_distill_inputs(
     inbound: Option<&Value>,
     body: Option<&Value>,

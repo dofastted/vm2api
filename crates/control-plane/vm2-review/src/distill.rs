@@ -1,10 +1,3 @@
-//! core/distill-detect.mjs: rule normalization (`normalizeDistillRules` :304), the prompt
-//! extraction shared with the refusal fingerprint (`extractPrompt` :150, `normalizeText` :76),
-//! request structure (:189) and `detectDistill` (:481).
-//!
-//! The factory rules (`config/distill-rules.json`, which Node reads at import) are passed in as
-//! [`DistillRules`]; nothing here reads files.
-
 use vm2_jscompat::json::{Object, Value, to_js_string, to_number};
 use vm2_jscompat::regexp::{Re, Regex};
 
@@ -15,8 +8,6 @@ use vm2_jscompat::string::{
 use crate::js::{arr_at, nn};
 use crate::node_consts::gpt_ids::{GPT_ID_PREFIX, SKIP_GPT};
 
-/// distill-detect.mjs:74 `LEGACY_PROMPT_SCAN`: the fork reads the whole conversation including
-/// tool results (the policy gate, refusal fingerprints and session keys depend on it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PromptScan {
     pub latest_only: bool,
@@ -28,7 +19,6 @@ pub const LEGACY_PROMPT_SCAN: PromptScan = PromptScan {
     include_tool_results: true,
 };
 
-/// `detectDistill`'s own default when no options are passed (`{}`).
 pub const DEFAULT_DETECT_SCAN: PromptScan = PromptScan {
     latest_only: true,
     include_tool_results: false,
@@ -36,12 +26,10 @@ pub const DEFAULT_DETECT_SCAN: PromptScan = PromptScan {
 
 static BACKSLASH_SPACE: Re = Re::new(r"\\\s+", "g");
 
-/// distill-detect.mjs:76 `normalizeText`: lowercase, whitespace runs to one space, `\ ` to `\`, trim.
 pub fn normalize_text(s: &[u16]) -> JsString {
     normalize_lowered(&to_lower(s))
 }
 
-/// [`normalize_text`] of a text that is already `to_lower`ed (the rest of the pipeline only).
 fn normalize_lowered(lower: &[u16]) -> JsString {
     let collapsed = collapse_space(lower);
     let out = if collapsed.contains(&0x5C) {
@@ -52,7 +40,6 @@ fn normalize_lowered(lower: &[u16]) -> JsString {
     trim(&out).to_vec()
 }
 
-/// :84 `contentToText`.
 fn content_to_text(content: Option<&Value>, include_tools: bool) -> JsString {
     match content {
         Some(Value::String(s)) => s.clone(),
@@ -88,12 +75,10 @@ fn content_to_text(content: Option<&Value>, include_tools: bool) -> JsString {
     }
 }
 
-/// :103 `systemText`.
 fn system_text(body: Option<&Value>, include_tools: bool) -> JsString {
     let Some(b) = body.filter(|b| b.is_object_like()) else {
         return Vec::new();
     };
-    // Responses `instructions` is not ported (DIFFERENCES.md D1).
     match b.get("system") {
         Some(Value::String(s)) => s.clone(),
         Some(v @ Value::Array(_)) => content_to_text(Some(v), include_tools),
@@ -101,7 +86,6 @@ fn system_text(body: Option<&Value>, include_tools: bool) -> JsString {
     }
 }
 
-/// :113 `messageRoleTexts`.
 fn message_role_texts(body: Option<&Value>, roles: &[&str], include_tools: bool) -> Vec<JsString> {
     if !body.is_some_and(Value::is_object_like) {
         return Vec::new();
@@ -118,13 +102,11 @@ fn user_texts(body: Option<&Value>, include_tools: bool) -> Vec<JsString> {
     if !body.is_some_and(Value::is_object_like) {
         return Vec::new();
     }
-    // Responses `input` is not ported (DIFFERENCES.md D1).
     let mut out = message_role_texts(body, &["user"], include_tools);
     out.retain(|t| !t.is_empty());
     out
 }
 
-/// What `extractPrompt` returns.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Prompt {
     pub system: JsString,
@@ -132,14 +114,10 @@ pub struct Prompt {
     pub joined: JsString,
 }
 
-/// :150 `extractPrompt(inbound, body, opts)`. Node passes the same object twice when there is no
-/// separate converted body; its texts then appear twice in `joined`, and so they do here.
 pub fn extract_prompt(inbound: Option<&Value>, body: Option<&Value>, scan: PromptScan) -> Prompt {
     let tools = scan.include_tool_results;
     let mut users = user_texts(inbound, tools);
     users.extend(user_texts(body, tools));
-    // `scanUsers` is the latest user text or all of them; `joined` = systems ++ scanUsers. Built
-    // from slices (the texts are not cloned: a legacy scan reads the whole conversation).
     let scan_users: &[JsString] = if scan.latest_only && !users.is_empty() {
         &users[users.len() - 1..]
     } else {
@@ -168,12 +146,10 @@ pub fn extract_prompt(inbound: Option<&Value>, body: Option<&Value>, scan: Promp
     }
 }
 
-/// Request shape used by the harvest layer (:189 `extractStructure`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Structure {
     pub messages_count: usize,
     pub tools_count: usize,
-    /// `null` when absent; `NaN` for a non-numeric value (as `Number(x)`).
     pub max_tokens: Option<f64>,
 }
 
@@ -193,7 +169,6 @@ pub fn extract_structure(inbound: Option<&Value>, body: Option<&Value>) -> Struc
         Some(b) if b.is_object_like() => Some(b),
         _ => inbound.filter(|v| v.truthy()),
     };
-    // `body.input != null ? 1` dropped with the Responses shape (DIFFERENCES.md D1).
     let messages_count = src
         .and_then(|s| s.get_array("messages"))
         .map_or(0, Vec::len);
@@ -208,8 +183,6 @@ pub fn extract_structure(inbound: Option<&Value>, body: Option<&Value>) -> Struc
     }
 }
 
-/// :183 `isOpenaiPlatformModel`: the model id (`body.model ?? inbound.model`) is a GPT chat model.
-/// Only the model name decides; there is no OpenAI request shape involved.
 pub fn is_openai_platform_model(inbound: Option<&Value>, body: Option<&Value>) -> bool {
     let model = nn(body, "model").or_else(|| nn(inbound, "model"));
     let raw = match model {
@@ -229,12 +202,10 @@ pub fn is_openai_platform_model(inbound: Option<&Value>, body: Option<&Value>) -
     if SKIP_GPT.test(&to_lower(id)) {
         return false;
     }
-    // isGptSeriesId(id): String(id).trim() starts with gpt and is not a skipped family.
     let id = trim(id);
     GPT_ID_PREFIX.test(id) && !SKIP_GPT.test(id)
 }
 
-/// Normalized distill rules (`normalizeDistillRules` output).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DistillRules {
     pub enabled: bool,
@@ -265,7 +236,6 @@ pub struct DistillStructure {
 }
 
 impl DistillRules {
-    /// distill-detect.mjs:29 `blankDistillRules`.
     pub fn blank() -> Self {
         Self {
             enabled: true,
@@ -290,12 +260,10 @@ impl DistillRules {
         }
     }
 
-    /// The factory rules from the shipped panel file (`normalizeDistillRules(data, { fill: false })`).
     pub fn factory(raw: &Value) -> Self {
         normalize_distill_rules(Some(raw), None)
     }
 
-    /// The JSON object Node returns (key order included).
     pub fn to_value(&self) -> Value {
         let list = |l: &[JsString]| Value::Array(l.iter().cloned().map(Value::String).collect());
         let mut err = Object::new();
@@ -334,7 +302,6 @@ impl DistillRules {
     }
 }
 
-/// `asStringList(v, fallback)`.
 fn as_string_list(v: Option<&Value>, fallback: &[JsString]) -> Vec<JsString> {
     match v {
         Some(Value::Array(items)) => items
@@ -373,7 +340,6 @@ fn positive_int(value: f64, fallback: f64) -> f64 {
     }
 }
 
-/// `src.key == null ? base : src.key !== false`.
 fn flag(v: Option<&Value>, base: bool) -> bool {
     match v {
         None | Some(Value::Null) => base,
@@ -382,8 +348,6 @@ fn flag(v: Option<&Value>, base: bool) -> bool {
     }
 }
 
-/// :304 `normalizeDistillRules(raw, { fill })`: `factory = Some(..)` is `fill: true` (missing
-/// fields come from the shipped file), `None` is `fill: false` (missing fields blank).
 pub fn normalize_distill_rules(
     raw: Option<&Value>,
     factory: Option<&DistillRules>,
@@ -493,7 +457,6 @@ pub fn normalize_distill_rules(
     }
 }
 
-/// `matchFingerprints(text, fingerprints)` on `normalizeText(text)` (`hay`, computed by the caller).
 fn match_fingerprints_in(hay: &[u16], fingerprints: &[JsString]) -> Option<JsString> {
     if hay.is_empty() {
         return None;
@@ -504,11 +467,8 @@ fn match_fingerprints_in(hay: &[u16], fingerprints: &[JsString]) -> Option<JsStr
     })
 }
 
-/// Each UTF-16 unit as its own 1–3 byte UTF-8-style sequence (surrogates encoded as themselves,
-/// like CESU-8). The code is prefix-free and self-synchronizing (lead bytes never equal
-/// continuation bytes), so a byte occurrence of an encoded needle can only start at a unit
-/// boundary and covers whole units: byte substring search over it is exactly UTF-16 unit
-/// substring search (`String.prototype.includes`), lone surrogates included.
+/// Encode each UTF-16 unit as a prefix-free, self-synchronizing 1–3 byte sequence (CESU-8 style)
+/// so byte substring search matches UTF-16 unit search, lone surrogates included.
 fn unit_bytes(s: &[u16]) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len() + s.len() / 4);
     for &c in s {
@@ -527,10 +487,6 @@ fn unit_bytes(s: &[u16]) -> Vec<u8> {
     out
 }
 
-/// `matchNeedles(text, needles)` on the lowercased text (`hay` = [`unit_bytes`] of
-/// `text.toLowerCase()`): the first needle in list order that occurs anywhere, as Node's loop of
-/// `hay.includes(needle.toLowerCase())`, in one Aho-Corasick pass over the prompt (V2a profile:
-/// one `toLowerCase` plus a naive scan per needle per call was 18% of vm2d's busy CPU).
 fn match_needles_in(hay: &[u8], needles: &[JsString]) -> Option<JsString> {
     if hay.is_empty() {
         return None;
@@ -546,8 +502,7 @@ fn match_needles_in(hay: &[u8], needles: &[JsString]) -> Option<JsString> {
     if pats.is_empty() {
         return None;
     }
-    // Standard semantics + overlapping iteration reports every occurrence of every needle; the
-    // answer is the occurrence with the lowest list index.
+    // Overlapping search required: lowest needle list index wins, not earliest offset.
     let Ok(ac) = aho_corasick::AhoCorasick::new(pats.iter().map(|(_, p)| p)) else {
         return pats
             .iter()
@@ -567,7 +522,6 @@ fn match_needles_in(hay: &[u8], needles: &[JsString]) -> Option<JsString> {
     pats.get(best).map(|(i, _)| needles[*i].clone())
 }
 
-/// Plain byte substring test (fallback when the automaton cannot be built).
 fn bytes_contain(hay: &[u8], needle: &[u8]) -> bool {
     needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
 }
@@ -596,9 +550,6 @@ fn is_ascii_word(c: u16) -> bool {
     matches!(c, 48..=57 | 65..=90 | 95 | 97..=122)
 }
 
-/// :253 `isNegatedExtraction(text, index)`: `/\b(?:do\s+not|don't|never|must\s+not|should\s+not)\s+$/i`
-/// on `text.slice(0, index)`, evaluated backwards from `index` (the phrase must end where the
-/// trailing whitespace run starts, since no alternative ends in whitespace).
 pub fn is_negated_extraction(text: &[u16], index: usize) -> bool {
     let index = index.min(text.len());
     let k = skip_space_back(text, index);
@@ -628,7 +579,6 @@ pub fn is_negated_extraction(text: &[u16], index: usize) -> bool {
     false
 }
 
-/// `matchPatterns(text, patterns)` on `normalizeText(text)` (`hay`, computed by the caller).
 fn match_patterns_in(hay: &[u16], patterns: &[JsString]) -> Option<JsString> {
     if hay.is_empty() {
         return None;
@@ -667,7 +617,6 @@ fn lower_string_of(v: Option<&Value>) -> JsString {
     }
 }
 
-/// :198 `inboundWantsThinkingText`.
 fn inbound_wants_thinking_text(inbound: Option<&Value>, min_budget: f64) -> bool {
     let thinking = inbound
         .and_then(|i| i.get("thinking"))
@@ -735,7 +684,6 @@ fn is_harvest(inbound: Option<&Value>, structure: &Structure, rules: &DistillRul
     inbound_wants_thinking_text(inbound, min_tok)
 }
 
-/// One layer hit (`{ layer, rule, evidence }`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DistillHit {
     pub layer: &'static str,
@@ -743,7 +691,6 @@ pub struct DistillHit {
     pub evidence: JsString,
 }
 
-/// `detectDistill` result: `block` carries the configured error.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DistillVerdict {
     pub block: bool,
@@ -760,7 +707,6 @@ impl DistillVerdict {
         }
     }
 
-    /// The JSON object Node returns.
     pub fn to_value(&self) -> Value {
         let mut o = Object::new();
         o.set(
@@ -791,7 +737,6 @@ impl DistillVerdict {
     }
 }
 
-/// `detectDistill(ctx, rules, opts)` context.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DistillCtx<'a> {
     pub inbound: Option<&'a Value>,
@@ -800,8 +745,6 @@ pub struct DistillCtx<'a> {
     pub zero_inject: bool,
 }
 
-/// :481 `detectDistill(ctx, rules, opts)`. `rules` must already be normalized against the factory
-/// (`normalize_distill_rules(raw, Some(&factory))`, which is what Node does on every call).
 pub fn detect_distill(ctx: DistillCtx, rules: &DistillRules, scan: PromptScan) -> DistillVerdict {
     if !rules.enabled {
         return DistillVerdict::pass();
@@ -815,9 +758,6 @@ pub fn detect_distill(ctx: DistillCtx, rules: &DistillRules, scan: PromptScan) -
         hits,
         error: Some(rules.error.clone()),
     };
-    // The whole prompt is lowercased once (Node lowercases it again in every matcher), and
-    // `normalizeText(joined)` is derived from that one copy; each only when a rule list needs it.
-    // A matcher with an empty rule list answers '' whatever the text, so it is skipped.
     let lower = std::cell::LazyCell::new(|| to_lower(&prompt.joined));
     let lower_units = std::cell::LazyCell::new(|| unit_bytes(&lower));
     let norm_joined = std::cell::LazyCell::new(|| normalize_lowered(&lower));
@@ -869,8 +809,6 @@ pub fn detect_distill(ctx: DistillCtx, rules: &DistillRules, scan: PromptScan) -
             });
         }
     }
-    // `contest && isHarvest(...)`: both are pure, so the cheap structure test goes first and the
-    // contest regex scans the prompt only for a harvest-shaped request.
     if is_harvest(ctx.inbound, &structure, rules)
         && contest_test(&rules.structure.contest_pattern, &prompt.joined)
     {

@@ -1,16 +1,3 @@
-//! Kernel payload layout in a local slot's home (`src/lib/vm/wrap-cli-runtime.mjs`):
-//! `materializeSlotDataplane` / `materializeResolvedKernel` → `materializeWrapCli` (:2061) or
-//! `materializeCragV2` (:1598), into `<project>/vms/<id>/cli-home/.kin`.
-//!
-//! Files are replaced by rename over the live path (a file bind mount survives), unchanged files
-//! are left alone (byte compare), the tree is chowned to the slot owner. A CRAG tree is staged in
-//! a sibling directory, verified (`verify_crag_v2_tree`), then published file by file with a
-//! backup for rollback (`stageCragV2Tree` / `publishCragTree`).
-//!
-//! Not ported (DIFFERENCES H-6): the arm64 native CLI (`KIN_NATIVE_CLI_ROOT`, arm64 hosts only)
-//! and `KIN_KVM_CRAG_PREINSTALL`.
-//! Cluster (node) slots answer `{ ok, remote: true }` like Node: their tree goes with the push.
-
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Read;
@@ -42,7 +29,6 @@ fn is_dir(p: &Path) -> bool {
     fs::metadata(p).is_ok_and(|m| m.is_dir())
 }
 
-/// `wrapCliHomeDir(projectRoot, vmId)`.
 pub fn wrap_cli_home_dir(project_root: &Path, vm_id: &str) -> PathBuf {
     project_root
         .join("vms")
@@ -51,7 +37,6 @@ pub fn wrap_cli_home_dir(project_root: &Path, vm_id: &str) -> PathBuf {
         .join(".kin")
 }
 
-/// `filesEqual(a, b)`: same size and bytes.
 pub fn files_equal(a: &Path, b: &Path) -> bool {
     let (Ok(mut fa), Ok(mut fb)) = (fs::File::open(a), fs::File::open(b)) else {
         return false;
@@ -85,8 +70,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// `replaceFile(src, dest)` → changed. Copies to a sibling temp file and renames over the live
-/// path (never unlink first: a file bind mount would be dropped).
+/// Copy to sibling temp and rename over `dest` (never unlink first: file bind mounts would drop).
 pub fn replace_file(src: &Path, dest: &Path) -> std::io::Result<bool> {
     if src == dest || same_file(src, dest) || files_equal(src, dest) {
         return Ok(false);
@@ -107,7 +91,6 @@ pub fn replace_file(src: &Path, dest: &Path) -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// `copyDir(src, dest, { exclude })` (secrets never copied).
 fn copy_dir(src: &Path, dest: &Path, exclude: &[&str]) -> std::io::Result<()> {
     if !is_dir(src) {
         return Ok(());
@@ -129,7 +112,6 @@ fn copy_dir(src: &Path, dest: &Path, exclude: &[&str]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// `chownTree(root, uid, gid)` (best effort, no symlink follow).
 pub fn chown_tree(root: &Path, uid: Option<u32>, gid: Option<u32>) {
     let (Some(u), Some(g)) = (uid, gid) else {
         return;
@@ -151,7 +133,6 @@ pub fn chown_tree(root: &Path, uid: Option<u32>, gid: Option<u32>) {
     walk(root, u, g);
 }
 
-/// `writeWrapper(destDir)`: the kin-kernel wrapper, rewritten only when it differs.
 fn write_wrapper(dest: &Path) -> std::io::Result<()> {
     let wrapper = dest.join(WRAP_KERNEL_WRAPPER);
     let body = vm2_kernelops::wrap::wrap_kernel_wrapper_script();
@@ -170,21 +151,14 @@ fn write_wrapper(dest: &Path) -> std::io::Result<()> {
     fs::rename(&tmp, &wrapper)
 }
 
-/// The slot facts the layout reads.
 pub struct LayoutCtx<'a> {
     pub project_root: &'a Path,
     pub wrap: &'a WrapFiles,
     pub package: &'a vm2_crag::package::FsPackageTrust,
-    /// `checkCragLicense(projectRoot, {...vm, dataplane:'crag', crag_kernel_version:'v2'}, {},
-    /// { preferInstalled: false })` (a payload-key downgrade refuses a select).
     pub check_license: &'a dyn Fn(&Value) -> Value,
-    /// `resolveSlotRouting(projectRoot)`: what a slot without its own dataplane inherits.
     pub routing: &'a JsValue,
 }
 
-/// Whether a local slot is configured or installed to run CRAG v2 as its active inference
-/// dataplane (as opposed to a `wrap` / `cc` slot that only stages `.kin/crag-v2` for the
-/// bundled Claude Code auth CLI).
 pub fn is_crag_inference_slot(
     env: &vm2_crag::package::PackageEnv,
     vm: &Value,
@@ -194,8 +168,7 @@ pub fn is_crag_inference_slot(
         || crate::rollback::inspect_installed_crag_entry(env, vm)
 }
 
-/// Whether the slot has a published CRAG tree that is its inference kernel: only a kernel sync may
-/// replace it. Custom-OS slots repair the shared store instead.
+/// Published CRAG inference kernels may only be replaced by a kernel sync, not auth staging.
 pub(crate) fn protects_installed_crag(
     env: &vm2_crag::package::PackageEnv,
     vm: &Value,
@@ -208,7 +181,6 @@ pub(crate) fn protects_installed_crag(
         && is_crag_inference_slot(env, vm, routing)
 }
 
-/// `materializeWrapCli(projectRoot, vm, { uid, gid })`.
 pub fn materialize_wrap_cli(
     ctx: &LayoutCtx<'_>,
     vm: &Value,
@@ -234,7 +206,6 @@ pub fn materialize_wrap_cli(
         return fail("wrap_cli_write_failed", e.to_string());
     }
     let r = (|| -> std::io::Result<bool> {
-        // installKernelPayload(src, dest, projectRoot)
         let dir_kernel = ctx
             .wrap
             .describe_kernel_payload(&src)
@@ -312,7 +283,6 @@ pub fn materialize_wrap_cli(
     })
 }
 
-/// Every regular file under `dir` (`listCragV2Files`), `/`-separated, symlinks refused.
 fn list_files(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<(), Value> {
     let rd = fs::read_dir(dir).map_err(|_| {
         fail(
@@ -372,7 +342,6 @@ fn active_claude_dir(dir: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// `publishCragTree(src, dest, nextClaudePath)`.
 pub(crate) fn publish_tree(src: &Path, dest: &Path, next_claude: &str) -> Result<(), Value> {
     let prev_dir = active_claude_dir(dest);
     let next_dir = next_claude.split('/').next().unwrap_or("").to_owned();
@@ -413,7 +382,6 @@ pub(crate) fn publish_tree(src: &Path, dest: &Path, next_claude: &str) -> Result
     Ok(())
 }
 
-/// `materializeCragV2(projectRoot, vm, { uid, gid, select })` for a local slot.
 pub fn materialize_crag_v2(
     ctx: &LayoutCtx<'_>,
     vm: &Value,
@@ -503,7 +471,6 @@ pub fn materialize_crag_v2(
         .is_err()
         || (select && !wrapper_ok());
     if would_change {
-        // stageCragV2Tree: copy to a sibling, verify, then publish over the live tree.
         let staging = dest.join(format!(".{CRAG_V2_DIR}.new-{}", std::process::id()));
         let _ = fs::remove_dir_all(&staging);
         let staged = (|| -> Result<(), Value> {
@@ -608,7 +575,6 @@ pub fn materialize_crag_v2(
     out
 }
 
-/// `writeCragV2Wrapper(destDir)`.
 fn write_crag_wrapper(dest: &Path) -> std::io::Result<()> {
     let wrapper = dest.join(WRAP_KERNEL_WRAPPER);
     let body = crate::node_boot::crag_v2_kernel_wrapper_script();
@@ -624,7 +590,6 @@ fn write_crag_wrapper(dest: &Path) -> std::io::Result<()> {
     fs::rename(&tmp, &wrapper)
 }
 
-/// `materializeSlotDataplane(projectRoot, vm, dataplane, { routing, uid, gid })`.
 pub fn materialize_dataplane(
     ctx: &LayoutCtx<'_>,
     vm: &Value,
@@ -639,7 +604,6 @@ pub fn materialize_dataplane(
     }
 }
 
-/// `kernelWouldChange(src, dest)`.
 fn kernel_would_change(src: &Path, dest: &Path) -> bool {
     if src.as_os_str().is_empty() || !is_file(src) {
         return false;
@@ -653,9 +617,6 @@ fn kernel_would_change(src: &Path, dest: &Path) -> bool {
     !files_equal(src, dest)
 }
 
-/// `inspectKernelChanges(projectRoot, [vm], { routing })` for one slot (check-only; the item
-/// without `id` / `dataplane`, which the fleet adds). Native arm64 CLI capture is not ported
-/// (H-6); local custom-OS shared-store drift is checked via `shared_store_crag_would_change`.
 pub fn inspect_kernel_change(ctx: &LayoutCtx<'_>, vm: &Value, dataplane: &str) -> Value {
     let id = vm.get("id").and_then(Value::as_str).unwrap_or("");
     let dest = wrap_cli_home_dir(ctx.project_root, id);
@@ -666,7 +627,6 @@ pub fn inspect_kernel_change(ctx: &LayoutCtx<'_>, vm: &Value, dataplane: &str) -
         let fail = |code: &str| json!({ "kernel_version": "v2", "ok": false, "code": code, "kernel_changed": false });
         let env = ctx.package.env();
         let arch = env.slot_arch(vm);
-        // Node's order: the package-root throw, then the placement, then a missing package.
         let src = match env.package_root(&arch) {
             Err(code) => return fail(&code),
             Ok(_) if vm.get("node_platform").and_then(Value::as_str) == Some("darwin") => {
@@ -911,7 +871,6 @@ pub(crate) mod tests {
         let store = root.join("store");
         assert!(!store.exists(), "store must start absent");
 
-        // 1. Fresh materialize auto-creates <project>/store and syncs crag + claude
         let r1 = materialize_crag_v2(&ctx, &vm, None, None, true);
         assert_eq!(r1["ok"], true, "materialize failed: {r1}");
         assert_eq!(r1["changed"], true);
@@ -926,7 +885,6 @@ pub(crate) mod tests {
             0o555
         );
 
-        // 2. Idempotent inspect and re-materialize
         let i1 = inspect_kernel_change(&ctx, &vm, "crag");
         assert_eq!(i1["ok"], true);
         assert_eq!(i1["kernel_changed"], false);
@@ -936,7 +894,6 @@ pub(crate) mod tests {
         assert_eq!(r2["shared_store_crag_changed"], false);
         assert_eq!(r2["shared_store_claude_changed"], false);
 
-        // 3. Removing store/claude/current is detected by inspect_kernel_change and healed by materialize(select=false)
         fs::remove_file(store.join("claude/current")).unwrap();
         let i2 = inspect_kernel_change(&ctx, &vm, "crag");
         assert_eq!(i2["ok"], true);
@@ -1013,13 +970,11 @@ pub(crate) mod tests {
             "dataplane": "wrap",
         });
 
-        // First materialize installs wrap files; no .kin/crag-v2 exists yet.
         let r1 = materialize_wrap_cli(&ctx, &vm, None, None);
         assert_eq!(r1["ok"], true, "{r1}");
         assert_eq!(r1["kernel_changed"], true);
         assert_eq!(r1["auth_cli_changed"], false);
 
-        // Seed a legacy unsigned .kin/crag-v2 tree (like an older auth staging).
         let dest = wrap_cli_home_dir(&root, "slot-wrap-refresh");
         let crag_tree = dest.join(CRAG_V2_DIR);
         fs::create_dir_all(crag_tree.join("claude-code-2.1.321")).unwrap();
@@ -1049,7 +1004,6 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        // Second materialize refreshes .kin/crag-v2 without flipping kernel_changed or kin-kernel.
         let r2 = materialize_wrap_cli(&ctx, &vm, None, None);
         assert_eq!(r2["ok"], true, "{r2}");
         assert_eq!(
@@ -1067,8 +1021,6 @@ pub(crate) mod tests {
         vm2_crag::package::verify_crag_v2_tree(&crag_tree, &opts, package.digests())
             .expect("refreshed auth CRAG tree must verify");
 
-        // The same drift on a slot that runs CRAG through the global routing is left alone: that
-        // tree is its inference kernel.
         let stale = b"{\"family\":\"crag\"}";
         fs::write(crag_tree.join("manifest.json"), stale).unwrap();
         let crag_routing =
@@ -1090,8 +1042,6 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// The kernel switch keeps `kernel_installation`; the slot's CRAG tree is only the auth CLI
-    /// again, for the official Claude Code bootstrap and for a wrap sync.
     #[test]
     fn a_slot_switched_back_to_wrap_gets_its_auth_crag_repaired() {
         let root = temp_root("wrap-again");
@@ -1125,7 +1075,6 @@ pub(crate) mod tests {
         let r = materialize_wrap_cli(&ctx, &vm, None, None);
         assert_eq!(r["ok"], true, "{r}");
 
-        // Official Claude Code bootstrap: the native binary is gone and may be staged again.
         let tree = wrap_cli_home_dir(&root, "slot-wrap-again").join(CRAG_V2_DIR);
         let claude = tree.join("claude-code-2.1.321/claude");
         fs::remove_file(&claude).unwrap();
@@ -1134,7 +1083,6 @@ pub(crate) mod tests {
         assert_eq!(r["ok"], true, "{r}");
         assert!(claude.is_file());
 
-        // Wrap sync: the same damage is repaired along with the wrap files.
         fs::remove_file(&claude).unwrap();
         let r = materialize_wrap_cli(&ctx, &vm, None, None);
         assert_eq!(r["ok"], true, "{r}");

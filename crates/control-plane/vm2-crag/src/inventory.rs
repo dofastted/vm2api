@@ -1,12 +1,3 @@
-//! CRAG runtime inventory (`vm/crag-runtime-inventory.mjs`): which slots are really running CRAG
-//! right now, bounded probes (container state, then the kernel's authenticated `/health`), a 2 s
-//! per-slot cache keyed on everything that can change the answer, the host-bound running count
-//! and quota (`hostQuota`), and the reclaim check (`confirmReclaimableStop`).
-//!
-//! The probes and slot facts come through [`InventoryProbe`] (the execution layer owns Docker
-//! and the kernel UDS client). Admission takes a `fresh` snapshot that never reuses a probe that
-//! started before it.
-
 use crate::js;
 use crate::license::{HostClaims, LicenseBackend, SlotLimit};
 use crate::subscription::{BoxFut, RuntimeEntry, RuntimeSnapshot, SnapshotArgs};
@@ -69,17 +60,13 @@ pub(crate) fn probe_width(count: usize, capacity: usize) -> usize {
     count.div_ceil(12).clamp(BASE_PROBES, capacity)
 }
 
-/// `observeWatchdogContainer(vm)` result.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Physical {
-    /// running / stopped / missing / paused / restarting / …
     pub state: String,
     pub restart_disabled: bool,
-    /// `State.StartedAt` of a running container, ms.
     pub started_at: Option<i64>,
 }
 
-/// What a probe reports for one slot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Observation {
     pub state: String,
@@ -92,7 +79,6 @@ pub struct Observation {
     pub non_crag_confirmed: bool,
 }
 
-/// `unknown(state)`.
 pub fn unknown(state: &str) -> Observation {
     Observation {
         state: state.into(),
@@ -110,7 +96,6 @@ fn count(v: Option<&Value>) -> Option<i64> {
     v.and_then(js::safe_int).filter(|n| *n >= 0)
 }
 
-/// `PUBLIC_VERSION`.
 fn public_version(v: &str) -> bool {
     let s = v.strip_prefix('v').unwrap_or(v);
     let (core, native) = match s.split_once("-native-v") {
@@ -126,7 +111,6 @@ fn public_version(v: &str) -> bool {
             .is_none_or(|n| !n.is_empty() && n.len() <= 3 && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// `cragIdentity(value)`.
 pub fn crag_identity(v: Option<&Value>) -> bool {
     let Some(v) = v else { return false };
     match v.get("runtime_variant") {
@@ -136,7 +120,6 @@ pub fn crag_identity(v: Option<&Value>) -> bool {
     }
 }
 
-/// `normalizeKernelDataplane(value, { inherit: true })` (slot-engine.mjs:481).
 pub fn normalize_plane(raw: Option<&Value>) -> Option<String> {
     let text = match raw {
         None | Some(Value::Null) => String::new(),
@@ -154,8 +137,6 @@ pub fn normalize_plane(raw: Option<&Value>) -> Option<String> {
     }
 }
 
-/// `rustKernelReachable(health)` is the execution layer's; passed in as `reachable`.
-/// `healthObservation(value)`.
 pub fn health_observation(v: Option<&Value>, kernel_reachable: bool) -> Observation {
     if crag_identity(v) {
         let v = v.unwrap_or(&Value::Null);
@@ -212,7 +193,6 @@ pub fn health_observation(v: Option<&Value>, kernel_reachable: bool) -> Observat
     negative
 }
 
-/// `hostQuota({ hostId, claims, pending }, running, uncertain, now)`.
 pub fn host_quota(
     host_id: Option<&str>,
     claims: Option<&HostClaims>,
@@ -266,29 +246,19 @@ pub fn host_quota(
     (avail, over)
 }
 
-/// The slot side of the inventory.
 pub trait InventoryProbe: Send + Sync {
-    /// `listTargets()`.
     fn list_targets(&self) -> BoxFut<'_, Result<Vec<Value>, String>>;
-    /// `resolveKernelDataplane(vm, routing) === 'crag'`.
     fn selects_crag(&self, vm: &Value) -> bool;
-    /// `isNativeNodeVm(vm)` (macOS native nodes are not inventoried).
     fn is_native_node(&self, vm: &Value) -> bool {
         let _ = vm;
         false
     }
-    /// `publishedConfig(exec)` → (cache key, whether the published kernel.json selects CRAG).
     fn published_config(&self, vm: &Value) -> (String, bool);
-    /// `exec.runRoot` (part of the cache key).
     fn run_root(&self) -> String {
         String::new()
     }
-    /// `observeWatchdogContainer(vm)`.
     fn observe<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Result<Physical, String>>;
-    /// The kernel's `/health` with the internal token required, plus `rustKernelReachable`.
-    /// `None` = no probe target (cluster relay missing, socket absent).
     fn health<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Option<(Value, bool)>>;
-    /// `checkCragLicense(projectRoot, { ...vm, dataplane: 'crag', crag_kernel_version: 'v2' }, routing)`.
     fn check_license(&self, vm: &Value) -> Value;
 }
 
@@ -299,7 +269,6 @@ struct CacheEntry {
     result: Observation,
 }
 
-/// `createCragRuntimeInventory({...})`.
 pub struct RuntimeInventory {
     probe: Arc<dyn InventoryProbe>,
     license: Arc<dyn LicenseBackend>,
@@ -349,7 +318,6 @@ impl RuntimeInventory {
         }
     }
 
-    /// `probe(vm)`: container first (1.5 s), then the authenticated health (2.5 s).
     async fn probe_one(&self, vm: &Value) -> Observation {
         let physical = match tokio::time::timeout(
             Duration::from_millis(CONTAINER_TIMEOUT_MS),
@@ -452,7 +420,6 @@ impl RuntimeInventory {
         }
     }
 
-    /// `snapshot({ hostId, claims, pending, hostOnly, currentHop, timeoutMs, fresh })`.
     pub async fn snapshot(
         &self,
         args: SnapshotArgs,
@@ -699,7 +666,6 @@ impl RuntimeInventory {
         })
     }
 
-    /// When a running slot's container was started (ms); `None` when it is not confirmed running.
     pub async fn running_since(&self, vm: &Value) -> Option<i64> {
         let seen = tokio::time::timeout(
             Duration::from_millis(CONTAINER_TIMEOUT_MS),
@@ -712,7 +678,6 @@ impl RuntimeInventory {
         }
     }
 
-    /// `confirmReclaimableStop(vm)`: missing, or stopped with restart disabled.
     pub async fn confirm_reclaimable_stop(&self, vm: &Value) -> bool {
         match tokio::time::timeout(
             Duration::from_millis(CONTAINER_TIMEOUT_MS),

@@ -1,6 +1,3 @@
-//! Panel-wide endpoints (routes.mjs:4002-4096, :4441-4453): WAF / tool-description previews,
-//! daemon status and actions, payload redemption.
-
 use super::GeminiPanel;
 use crate::answer::{PanelAnswer, fail, ok};
 use crate::error::{FAILURE_MESSAGE, PanelError};
@@ -12,7 +9,6 @@ use serde_json::{Map, Value};
 use std::sync::LazyLock;
 use vm2_catalog::gemini_policy::js;
 
-/// `RELEASE_CODE`.
 static RELEASE_CODE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^CGG1-[A-Za-z0-9_-]{43}$").expect("release code regex"));
 static KERNEL_VERSION: LazyLock<Regex> =
@@ -22,8 +18,6 @@ fn is_plain_object(v: &Value) -> bool {
     matches!(v, Value::Object(_))
 }
 
-/// `{...value}` of a JS value: objects keep their keys, arrays spread their indices, strings
-/// their characters; anything else adds nothing.
 pub(crate) fn spread_into(out: &mut Map<String, Value>, value: &Value) {
     match value {
         Value::Object(m) => {
@@ -40,7 +34,6 @@ pub(crate) fn spread_into(out: &mut Map<String, Value>, value: &Value) {
     }
 }
 
-/// `err?.code || fallback`, `err?.message || fallback`.
 fn thrown(err: (Option<String>, Option<String>), code: &str, message: &str) -> PanelAnswer {
     let c = err
         .0
@@ -54,7 +47,6 @@ fn thrown(err: (Option<String>, Option<String>), code: &str, message: &str) -> P
 }
 
 impl GeminiPanel {
-    /// The panel-wide routes; `Ok(None)` = not one of them.
     pub(super) async fn general(
         self: &std::sync::Arc<Self>,
         req: &PanelRequest,
@@ -260,7 +252,6 @@ impl GeminiPanel {
 }
 
 impl GeminiPanel {
-    /// `GET|POST /api/panel/gemini/usage-probe` (routes.mjs:4097-4150).
     async fn usage_probe_route(
         self: &std::sync::Arc<Self>,
         req: &PanelRequest,
@@ -331,8 +322,6 @@ impl GeminiPanel {
         Ok(crate::answer::fail_code(405, "method_not_allowed"))
     }
 
-    /// `probeAccount(id, { force: true, reason: 'manual' })` + `respondUsageProbeFailure` /
-    /// `formatUsageProbeSuccess` (routes.mjs:3891-3945).
     pub(crate) async fn manual_usage_probe(
         self: &std::sync::Arc<Self>,
         id: &str,

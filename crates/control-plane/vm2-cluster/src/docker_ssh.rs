@@ -1,8 +1,3 @@
-//! The node's Docker Engine API over its SSH link (`docker-remote.mjs:20 sshDocker`): every
-//! request opens one `connectUnixSocket(client, /var/run/docker.sock, { docker: true })`
-//! stream and hands it to vm2-slot's Engine client, so request heads, bodies, timeouts and
-//! error mapping are the ones already proven against Node (vm2-slot slotexec goldens).
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +7,6 @@ use crate::ssh::bridge::{Bridges, UnixOpts, connect_unix_socket};
 use crate::ssh::link::Conn;
 use crate::ssh::session::{BoxIo, SshSession};
 
-/// Connector bound to one live connection.
 #[derive(Clone)]
 pub struct SshDockerConnector {
     pub session: Arc<dyn SshSession>,
@@ -45,8 +39,7 @@ impl DockerConnector for SshDockerConnector {
     }
 }
 
-/// A `ClusterError` from the transport, as the Engine client's error (status/code kept;
-/// `http_status` none = the daemon never answered, never "gone").
+/// Maps transport errors to EngineError (`http_status: None` means the daemon never answered).
 pub fn to_engine_error(e: &crate::ClusterError) -> EngineError {
     EngineError {
         status: e.status,
@@ -56,7 +49,6 @@ pub fn to_engine_error(e: &crate::ClusterError) -> EngineError {
     }
 }
 
-/// Engine errors carry `&'static str` codes; transport codes are a small fixed set.
 fn leak_code(code: &str) -> &'static str {
     const KNOWN: &[&str] = &[
         "streamlocal_failed",
@@ -76,7 +68,6 @@ fn leak_code(code: &str) -> &'static str {
         .unwrap_or("docker_unavailable")
 }
 
-/// `sshDocker(client)` as an Engine client (`public_ip` = the node's host for host-network containers).
 pub fn node_engine(conn: &Conn, public_ip: &str) -> Engine<SshDockerConnector> {
     Engine::new(SshDockerConnector::new(conn), public_ip)
 }
