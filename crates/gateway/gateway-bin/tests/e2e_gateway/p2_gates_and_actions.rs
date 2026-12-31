@@ -1244,12 +1244,15 @@ async fn check_standard_image_billing(
     app: &Router,
     codex: &std::sync::Mutex<Vec<(String, Value)>>,
     gemini: &std::sync::Mutex<Vec<(String, Value)>>,
+    routing_file: &std::path::Path,
     multipart: impl Fn(&[u8], &str) -> Vec<u8>,
 ) {
     let db = pg.pool.get().await.unwrap();
     let secret = resolve_api_key_hash_secret(None);
     for (key, group, models, category) in [
         ("draw", "all", "[]", "oauth"),
+        ("prefixed", "all", r#"["openai/gpt-image-2"]"#, "oauth"),
+        ("suffix", "all", r#"["gpt-image-2-fast"]"#, "oauth"),
         ("banana", "gemini", "[]", "oauth"),
         (
             "chat",
@@ -1315,6 +1318,10 @@ async fn check_standard_image_billing(
     const GPT: &str = "gpt-image-2.6-flare";
     const GEM: &str = "gemini-nano-banana-3";
     const FLASH: &str = "gemini-3.1-flash-image";
+    const GPT2: &str = "gpt-image-2";
+    const PREFIXED: &str = "openai/gpt-image-2";
+    const SNAPSHOT: &str = "openai/gpt-image-2-2026-04-21";
+    const STUDIO: &str = "gpt-image-studio";
     let request = |key: &str, kind: &str, body: Value| {
         Request::post(format!("/v1/images/{kind}"))
             .header("x-api-key", key)
@@ -1344,7 +1351,7 @@ async fn check_standard_image_billing(
                upstream: &str,
                pricing: &str,
                price: i64,
-               (via, sse): (&str, bool)| {
+               (via, sse, keepalive): (&str, bool, bool)| {
             let google = upstream.starts_with("gemini-");
             let [requests, usd, ops, held, logs] = totals(key).await;
             assert_eq!(held, 0);
@@ -1356,10 +1363,20 @@ async fn check_standard_image_billing(
                 .unwrap()
                 .to_owned();
             let status = response.status();
+            let content_type = response.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .to_owned();
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
             let text = std::str::from_utf8(&bytes).unwrap();
             assert_eq!(status, StatusCode::OK, "{key} {requested:?}: {text}");
+            assert_eq!(
+                text.starts_with(": keepalive\n\n"),
+                keepalive,
+                "{key} {requested:?}: {text}"
+            );
             if sse {
+                assert!(content_type.starts_with("text/event-stream"));
                 let event = if edit {
                     "image_edit.completed"
                 } else {
@@ -1374,6 +1391,7 @@ async fn check_standard_image_billing(
                 assert_eq!(result["type"], event);
                 assert_eq!(result["b64_json"], IMAGE_PNG);
             } else {
+                assert!(content_type.starts_with("application/json"));
                 let result: Value = serde_json::from_str(text).unwrap();
                 assert_eq!(result["data"].as_array().unwrap().len(), 1);
                 assert_eq!(
@@ -1419,7 +1437,7 @@ async fn check_standard_image_billing(
             } else {
                 assert_eq!(row.get::<_, f64>("image_cost"), price as f64 / 1e8);
                 assert_eq!(row.get::<_, f64>("actual_cost"), price as f64 / 1e8);
-                let source = if pricing == "gpt-image-studio" {
+                let source = if pricing == STUDIO {
                     "override"
                 } else {
                     "builtin"
@@ -1436,24 +1454,45 @@ async fn check_standard_image_billing(
         None,
     );
     for (key, model, upstream, pricing, price) in [
-        (
-            "draw",
-            "gpt-image-studio",
-            "gpt-image-studio",
-            "gpt-image-studio",
-            220000,
-        ),
+        ("draw", STUDIO, STUDIO, STUDIO, 220000),
         ("draw", "gpt-6.2-sol", GPT, GPT, 325000),
         ("draw", "unknown-model", GPT, GPT, 325000),
-        ("draw", "vendor/gpt-image-2", GPT, GPT, 325000),
-        ("draw", "gpt-image-2-fast", GPT, GPT, 325000),
+        ("draw", "vendor/gpt-6.2-sol-fast", GPT, GPT, 325000),
+        (
+            "draw",
+            "vendor/gpt-image-2",
+            "vendor/gpt-image-2",
+            GPT2,
+            325000,
+        ),
+        ("prefixed", PREFIXED, PREFIXED, GPT2, 325000),
+        ("draw", SNAPSHOT, SNAPSHOT, GPT2, 325000),
+        (
+            "draw",
+            "openai/gpt-image-studio",
+            "openai/gpt-image-studio",
+            STUDIO,
+            220000,
+        ),
+        ("draw", "gpt-image-2-fast", GPT2, GPT2, 325000),
+        ("draw", "gpt-image-2-preview", GPT2, GPT2, 325000),
+        ("draw", "gpt-image-2[1m]", GPT2, GPT2, 325000),
+        ("draw", "openai/gpt-image-2-fast", GPT2, GPT2, 325000),
+        (
+            "draw",
+            "google/gemini-3.1-flash-image",
+            FLASH,
+            FLASH,
+            481000,
+        ),
+        ("draw", "google/nano-banana-2", FLASH, FLASH, 481000),
         ("draw", "   ", GPT, GPT, 325000),
-        ("draw", "gpt-image-2", "gpt-image-2", "gpt-image-2", 325000),
+        ("draw", GPT2, GPT2, GPT2, 325000),
         (
             "draw",
             "gpt-image-2-2026-04-21",
             "gpt-image-2-2026-04-21",
-            "gpt-image-2",
+            GPT2,
             325000,
         ),
         ("draw", "gemini-2.5-pro", GEM, GEM, 243000),
@@ -1497,7 +1536,7 @@ async fn check_standard_image_billing(
                     upstream,
                     pricing,
                     price,
-                    (via, stream && !google),
+                    (via, stream && !google, false),
                 )
                 .await;
             }
@@ -1505,6 +1544,7 @@ async fn check_standard_image_billing(
     }
     for (key, model, code) in [
         ("chat", "gpt-6.2-sol", "model_not_allowed"),
+        ("suffix", "gpt-image-2-fast", "model_not_allowed"),
         ("chat", "gemini-2.5-pro", "model_not_allowed"),
         ("image", "gpt-6.2-sol", "model_not_allowed"),
         ("banana", GPT, "model_not_allowed"),
@@ -1525,6 +1565,58 @@ async fn check_standard_image_billing(
         "model_not_found",
     )
     .await;
+    let routing = fs::read(routing_file).unwrap();
+    fs::write(
+        routing_file,
+        r#"{"failover":{"queue_keepalive_delay_ms":15,"stream_keepalive_ms":15}}"#,
+    )
+    .unwrap();
+    wired.store.runtime_view.reload_routing_now();
+    for (key, model, upstream, pricing, price) in [
+        ("bound-api", Some(STUDIO), STUDIO, STUDIO, 220000),
+        ("bound-api", Some(PREFIXED), PREFIXED, GPT2, 325000),
+        ("bound-api", Some("gpt-6.2-sol"), GPT, GPT, 325000),
+        ("bound-api", None, GPT, GPT, 325000),
+        ("bound-api", Some("   "), GPT, GPT, 325000),
+        ("draw", Some(STUDIO), STUDIO, STUDIO, 220000),
+        (
+            "bound",
+            Some("google/gemini-3.1-flash-image"),
+            FLASH,
+            FLASH,
+            481000,
+        ),
+        ("bound", Some("unknown-model"), GEM, GEM, 243000),
+    ] {
+        let mut body = json!({"prompt":"slow","stream":true});
+        if let Some(name) = model {
+            body["model"] = json!(name);
+        }
+        let mut req = request(key, "generations", body);
+        if key == "draw" {
+            req.headers_mut()
+                .insert("x-vm2api-pool", "ignored".parse().unwrap());
+        }
+        let sse = key != "bound";
+        let via = if sse {
+            "codex-images-sse"
+        } else {
+            "gemini-images"
+        };
+        let keepalive = sse && model.is_some_and(|m| !m.trim().is_empty());
+        check(
+            key,
+            req,
+            model,
+            upstream,
+            pricing,
+            price,
+            (via, sse, keepalive),
+        )
+        .await;
+    }
+    fs::write(routing_file, routing).unwrap();
+    wired.store.runtime_view.reload_routing_now();
     wired
         .dataplane
         .price_catalog
@@ -1548,7 +1640,7 @@ async fn check_standard_image_billing(
             upstream,
             "unpriced",
             0,
-            (via, stream),
+            (via, stream, false),
         )
         .await;
     }
@@ -1569,22 +1661,34 @@ async fn check_standard_image_billing(
             expected,
             expected,
             price,
-            (via, false),
+            (via, false, false),
         )
         .await;
     };
     for (model, expected) in [
         (None, GPT),
         (Some("   "), GPT),
-        (Some("gpt-image-2"), "gpt-image-2"),
+        (Some(GPT2), GPT2),
         (Some(GPT), GPT),
         (Some("gpt-6.2-sol"), GPT),
     ] {
         generation("bound-api", model, expected, 325000).await;
     }
+    db.batch_execute(r#"INSERT INTO settings (key,value) VALUES ('gpt_model_policy','{"image_tools":{"gpt-image-2":false}}')"#).await.unwrap();
+    for model in [
+        PREFIXED,
+        "vendor/gpt-image-2",
+        SNAPSHOT,
+        "gpt-image-2-fast",
+        "gpt-image-2-preview",
+        "gpt-image-2[1m]",
+        "openai/gpt-image-2-fast",
+    ] {
+        denied("draw", model, StatusCode::BAD_REQUEST, "model_disabled").await;
+    }
     db.batch_execute(
-        r#"INSERT INTO settings (key,value) VALUES
-        ('gpt_model_policy','{"image_tools":{"gpt-image-2.6-flare":false}}'),
+        r#"UPDATE settings SET value='{"image_tools":{"gpt-image-2.6-flare":false}}' WHERE key='gpt_model_policy';
+        INSERT INTO settings (key,value) VALUES
         ('gemini_model_policy','{"models":{"gemini-nano-banana-3":{"enabled":false}}}')"#,
     )
     .await
@@ -1682,6 +1786,9 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                             "output_tokens_details": { "text_tokens": 0, "image_tokens": 100 }
                         });
                         let body = &env_json["body"];
+                        if body["prompt"] == "slow" {
+                            tokio::time::sleep(Duration::from_millis(90)).await;
+                        }
                         if body["stream"] == true && body["prompt"] != "edit it" {
                             let event = if op == "images_edit" {
                                 "image_edit.completed"
@@ -1735,6 +1842,9 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                     let cap = Arc::clone(&gem_cap_srv);
                     async move {
                         let v: Value = serde_json::from_slice(&body).unwrap();
+                        if v["prompt"] == "slow" {
+                            tokio::time::sleep(Duration::from_millis(90)).await;
+                        }
                         let mut reply = json!({"data":[{"b64_json":"R0lGODlh"}]});
                         match v["prompt"].as_str() {
                             Some("missing") => {}
@@ -2295,6 +2405,7 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
         &app_risk,
         &codex_captured,
         &gem_captured,
+        &config_dir.join("routing.json"),
         build_multipart,
     ))
     .await;

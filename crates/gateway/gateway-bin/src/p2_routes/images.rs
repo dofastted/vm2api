@@ -216,7 +216,7 @@ pub(crate) async fn handle_image_model_bridge(
         inflight,
         started_at,
         action_deadline,
-        false,
+        None,
         proto,
         None,
     ))
@@ -402,17 +402,18 @@ async fn handle_images_inner(
         }
     };
     let model = body["model"].as_str().map(str::trim).unwrap_or_default();
-    let streams = body["stream"] == true
-        && resolve_image_model(model).map_or_else(
-            || {
-                !api_key.has_pool_binding()
-                    && !api_key.has_resource_scope()
-                    && api_key.effective_group_type() != "gemini"
-                    && !is_gemini_routed_image_model(model)
-                    && !parts.headers.contains_key("x-vm2api-pool")
-            },
-            |m| m.supports_stream,
-        );
+    let dispatch = match plan_image_dispatch(
+        dp,
+        &api_key,
+        &parts.headers,
+        model,
+        true,
+        WireProtocol::OpenAiResponses,
+    ) {
+        Ok(dispatch) => dispatch,
+        Err(resp) => return resp,
+    };
+    let streams = body["stream"] == true && !model.is_empty() && !dispatch.wants_gemini_images;
     let keepalive = if streams {
         let routing = dp.fleet_store.routing_for_vendor(routing.clone(), "openai");
         gateway_upstream::plan_image_keepalive(None, &parts.headers, &routing.raw)
@@ -434,7 +435,7 @@ async fn handle_images_inner(
             inflight,
             started_at,
             action_deadline,
-            true,
+            Some(dispatch),
             WireProtocol::OpenAiResponses,
             plan,
         ))
@@ -462,7 +463,6 @@ async fn handle_images_inner(
 
 async fn select_default_image_model(
     dp: &GatewayDataPlane,
-    key: &ApiKeyAuthRecord,
     provider: ImageProvider,
     deadline: tokio::time::Instant,
     proto: WireProtocol,
@@ -507,52 +507,60 @@ async fn select_default_image_model(
                 "All image models for this provider are disabled",
             )
         })?;
-    if !key.is_master_session() && !is_model_allowed_by_key(&key.allowed_models, selected.id) {
-        return Err(ImageRouteError::ModelDenied.into_response());
-    }
     Ok(selected.id.to_owned())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Unified images execution shares auth, routing, failover, billing, and quota headers"
-)]
-async fn execute_images_authorized(
-    dp: &GatewayDataPlane,
-    routing: Arc<gateway_store::RoutingSnapshot>,
-    kind: &'static str,
-    req_id: CompactString,
-    parts: http::request::Parts,
-    mut body: Value,
-    parsed_from_multipart: bool,
-    api_key: ApiKeyAuthRecord,
-    conc_permit: gateway_store::ConcurrencyPermit,
-    inflight: InflightGuard,
-    started_at: Instant,
-    action_deadline: tokio::time::Instant,
-    direct_images: bool,
-    error_proto: WireProtocol,
-    keepalive: Option<gateway_upstream::PreCommitKeepalivePlan>,
-) -> ImagesAuthorizedOutcome {
-    let requested_model = body["model"].as_str().unwrap_or_default().to_owned();
-    let raw_model = requested_model.trim();
-    let mut is_gemini_image_model = is_gemini_routed_image_model(raw_model);
-    let requested_provider = if is_gemini_image_model {
+fn named_image_model(dp: &GatewayDataPlane, raw: &str) -> Option<String> {
+    let bare = raw.rsplit('/').find(|s| !s.is_empty())?;
+    let provider = if is_gemini_routed_image_model(raw) {
         ImageProvider::Google
     } else {
         ImageProvider::Openai
     };
-    let needs_default = direct_images
-        && resolve_image_model(raw_model).is_none()
-        && !dp
-            .price_catalog
-            .has_custom_image_price(raw_model, requested_provider);
+    let known = |id: &str| {
+        resolve_image_model(id).is_some() || dp.price_catalog.has_custom_image_price(id, provider)
+    };
+    if known(bare) {
+        return Some(raw.to_owned());
+    }
+    gateway_upstream::pricing::catalog_id_candidates(raw, None)
+        .into_iter()
+        .find(|id| known(id))
+}
+
+struct ImageDispatch {
+    named_model: Option<String>,
+    wants_gemini_images: bool,
+    is_gemini_image_key: bool,
+    has_pool_binding: bool,
+    resolved_explicit_pool: Option<CompactString>,
+    scoped_members: Option<Vec<scheduler_proto::ResourceRoute>>,
+    snap: Arc<scheduler_core::snapshot::IndexedSnapshot>,
+    overlay: Option<gateway_store::resource_scope::ScopeOverride>,
+}
+
+fn plan_image_dispatch(
+    dp: &GatewayDataPlane,
+    api_key: &ApiKeyAuthRecord,
+    headers: &HeaderMap,
+    raw_model: &str,
+    direct_images: bool,
+    error_proto: WireProtocol,
+) -> Result<ImageDispatch, Response> {
+    let named_model = if direct_images {
+        named_image_model(dp, raw_model)
+    } else {
+        Some(raw_model.to_owned())
+    };
+    let needs_default = named_model.is_none();
+    let mut is_gemini_image_model =
+        is_gemini_routed_image_model(named_model.as_deref().unwrap_or(raw_model));
     let group_type = api_key.effective_group_type();
-    let requested_pool_hdr = header_trimmed(&parts.headers, "x-vm2api-pool");
+    let requested_pool_hdr = header_trimmed(headers, "x-vm2api-pool");
     let resolved_explicit_pool = api_key.resolve_requested_pool_id(requested_pool_hdr.as_deref());
     let has_pool_binding = resolved_explicit_pool.is_some() || api_key.has_pool_binding();
     let snap = dp.engine.config_snapshot();
-    let overlay = dp.fleet_store.key_scope(&api_key, &snap.raw);
+    let overlay = dp.fleet_store.key_scope(api_key, &snap.raw);
     let image_routes = |family| {
         let mut routes =
             api_key.resource_routes(&snap.raw, requested_pool_hdr.as_deref(), Some(family), true);
@@ -572,7 +580,7 @@ async fn execute_images_authorized(
             is_gemini_image_model = true;
         }
         let Some(first) = routes.first() else {
-            return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+            return Err(localized_error_response(
                 error_proto,
                 403,
                 "pool_forbidden",
@@ -600,6 +608,91 @@ async fn execute_images_authorized(
         !api_key.is_master_session() && !has_pool_binding && group_type == "gemini";
     let wants_gemini_images =
         is_gemini_image_key || is_gemini_image_model || (needs_default && bound_pool_gemini_only);
+    if !api_key.is_master_session() && api_key.effective_category() == "api" && !has_pool_binding {
+        return Err(localized_error_response(
+            error_proto,
+            403,
+            "image_generation_unavailable",
+            "API-only key cannot access OAuth image generation.",
+        ));
+    }
+
+    if !api_key.is_master_session()
+        && !api_key.allowed_models.is_empty()
+        && (raw_model.is_empty() || !is_model_allowed_by_key(&api_key.allowed_models, raw_model))
+    {
+        return Err(localized_error_response(
+            error_proto,
+            403,
+            "model_not_allowed",
+            format!("此密钥不允许调用模型 {raw_model}"),
+        ));
+    }
+
+    if is_gemini_image_key && !needs_default && !is_gemini_image_model {
+        return Err(localized_error_response(
+            error_proto,
+            403,
+            "model_not_allowed",
+            format!("Gemini API key cannot access non-Gemini image model '{raw_model}'."),
+        ));
+    }
+
+    Ok(ImageDispatch {
+        named_model,
+        wants_gemini_images,
+        is_gemini_image_key,
+        has_pool_binding,
+        resolved_explicit_pool,
+        scoped_members,
+        snap,
+        overlay,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Unified images execution shares auth, routing, failover, billing, and quota headers"
+)]
+async fn execute_images_authorized(
+    dp: &GatewayDataPlane,
+    routing: Arc<gateway_store::RoutingSnapshot>,
+    kind: &'static str,
+    req_id: CompactString,
+    parts: http::request::Parts,
+    mut body: Value,
+    parsed_from_multipart: bool,
+    api_key: ApiKeyAuthRecord,
+    conc_permit: gateway_store::ConcurrencyPermit,
+    inflight: InflightGuard,
+    started_at: Instant,
+    action_deadline: tokio::time::Instant,
+    direct_dispatch: Option<ImageDispatch>,
+    error_proto: WireProtocol,
+    keepalive: Option<gateway_upstream::PreCommitKeepalivePlan>,
+) -> ImagesAuthorizedOutcome {
+    let requested_model = body["model"].as_str().unwrap_or_default().to_owned();
+    let raw_model = requested_model.trim();
+    let direct_images = direct_dispatch.is_some();
+    let ImageDispatch {
+        named_model,
+        wants_gemini_images,
+        is_gemini_image_key,
+        has_pool_binding,
+        resolved_explicit_pool,
+        scoped_members,
+        snap,
+        overlay,
+    } = match direct_dispatch {
+        Some(dispatch) => dispatch,
+        None => {
+            match plan_image_dispatch(dp, &api_key, &parts.headers, raw_model, false, error_proto) {
+                Ok(dispatch) => dispatch,
+                Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
+            }
+        }
+    };
+    let group_type = api_key.effective_group_type();
     let routing = dp.fleet_store.routing_for_vendor(
         routing,
         if wants_gemini_images {
@@ -618,53 +711,31 @@ async fn execute_images_authorized(
         action_deadline
     };
     let mut conc = Some(conc_permit);
-
-    if !api_key.is_master_session() && api_key.effective_category() == "api" && !has_pool_binding {
-        return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
-            error_proto,
-            403,
-            "image_generation_unavailable",
-            "API-only key cannot access OAuth image generation.",
-        ));
-    }
-
-    if !api_key.is_master_session()
-        && !api_key.allowed_models.is_empty()
-        && (raw_model.is_empty() || !is_model_allowed_by_key(&api_key.allowed_models, raw_model))
-    {
-        return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
-            error_proto,
-            403,
-            "model_not_allowed",
-            format!("此密钥不允许调用模型 {raw_model}"),
-        ));
-    }
-
-    if is_gemini_image_key && !needs_default && !is_gemini_image_model {
-        return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
-            error_proto,
-            403,
-            "model_not_allowed",
-            format!("Gemini API key cannot access non-Gemini image model '{raw_model}'."),
-        ));
-    }
-
+    let needs_default = named_model.is_none();
+    let rewrite = named_model.as_deref() != Some(raw_model);
     let effective_model = if wants_gemini_images && (!needs_default || raw_model.is_empty()) {
-        canonicalize_gemini_image_model(raw_model)
-    } else if needs_default {
+        canonicalize_gemini_image_model(named_model.as_deref().unwrap_or(raw_model))
+    } else if let Some(model) = named_model {
+        model
+    } else {
         let provider = if wants_gemini_images {
             ImageProvider::Google
         } else {
             ImageProvider::Openai
         };
-        match select_default_image_model(dp, &api_key, provider, action_deadline, error_proto).await
-        {
+        match select_default_image_model(dp, provider, action_deadline, error_proto).await {
             Ok(model) => model,
             Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
         }
-    } else {
-        raw_model.to_owned()
     };
+    if rewrite
+        && !api_key.is_master_session()
+        && !is_model_allowed_by_key(&api_key.allowed_models, &effective_model)
+    {
+        return ImagesAuthorizedOutcome::DirectResponse(
+            super::image_routes::ImageRouteError::ModelDenied.into_response(),
+        );
+    }
 
     // P0-12: Materialize remote `http(s):` URLs in `image` / `images` / `mask` through
     // `gateway_upstream::media_materialize` (SSRF + 20 MiB + dimension validation).
@@ -687,6 +758,7 @@ async fn execute_images_authorized(
     }
 
     if wants_gemini_images {
+        let requested_pool_hdr = header_trimmed(&parts.headers, "x-vm2api-pool");
         let has_explicit_pool = !api_key.is_master_session()
             && (requested_pool_hdr.is_some() || api_key.has_pool_binding());
         let can_use_gemini = is_gemini_image_key
@@ -1427,7 +1499,7 @@ async fn execute_images_authorized(
             "Codex routing is disabled",
         ));
     }
-    if !needs_default && gateway_ir::canonical_image_tool_model(raw_model).is_some() {
+    if !needs_default && gateway_ir::canonical_image_tool_model(&effective_model).is_some() {
         let gpt_policy = match tokio::time::timeout_at(
             action_deadline,
             dp.auth_store.read_setting_json("gpt_model_policy"),
@@ -1452,7 +1524,9 @@ async fn execute_images_authorized(
                 ));
             }
         };
-        if gateway_ir::is_image_tool_model_enabled(gpt_policy.as_ref(), raw_model) == Some(false) {
+        if gateway_ir::is_image_tool_model_enabled(gpt_policy.as_ref(), &effective_model)
+            == Some(false)
+        {
             return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
                 error_proto,
                 400,
@@ -1561,7 +1635,7 @@ async fn execute_images_authorized(
     };
 
     let mut outbound = body.clone();
-    if needs_default {
+    if rewrite {
         outbound["model"] = json!(effective_model);
     }
     let (redaction_enabled, id_map) =
