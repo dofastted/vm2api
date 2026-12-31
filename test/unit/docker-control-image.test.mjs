@@ -40,6 +40,7 @@ test('release builds overlap payload publication but only publish verified candi
     assert.ok(publish.includes(`artifact-ids: \${{ needs.build-${arch}.outputs.artifact || 'missing-artifact-id' }}`))
     assert.match(publish, /digest-mismatch: error/)
     assert.doesNotMatch(publish, /run-id:|docker\/build-push-action/)
+    assert.match(publish, /for delay in 0 15 30; do[\s\S]*sleep "\$delay"[\s\S]*if skopeo copy --preserve-digests/)
     const check = publish.indexOf(`skopeo inspect --config "oci:$RUNNER_TEMP/${arch}"`)
     assert.ok(check >= 0 && check < publish.indexOf(`--preserve-digests "oci:$RUNNER_TEMP/${arch}" "docker://`))
     assert.ok(publish.includes(`.architecture == "${arch}"`))
