@@ -1,8 +1,3 @@
-//! Redemption and the operator / shop entry points (`crag-subscription.mjs:454-541`, `:1635-1770`,
-//! `:2229-2316`, `:2431-3068`): voucher redemption with a crash-safe intent and a private
-//! receipt, recovery, order activation onto a pinned slot, claim-by-order, migration, unbind,
-//! upgrade to the H2 roster, slot bind / install authorization.
-
 use super::files::{MAX_REDEEM_INTENT_BYTES, valid_voucher};
 use super::rights::{Confirmed, Previous};
 use super::{
@@ -27,7 +22,6 @@ fn st<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a str> {
     m.get(k).and_then(Value::as_str)
 }
 
-/// `pinnedIntentKind(intent)` → `legacy` | `recorded`.
 pub fn pinned_intent_kind(intent: &Value) -> CragResult<&'static str> {
     let invalid = || fail("crag_subscription_recovery_unverified", 409);
     let Some(i) = intent.as_object() else {
@@ -72,7 +66,6 @@ pub fn pinned_intent_kind(intent: &Value) -> CragResult<&'static str> {
     Ok("recorded")
 }
 
-/// What `activateOrder` needs (the shop's `activateTarget` arguments).
 #[derive(Clone)]
 pub struct OrderActivation {
     pub order_id: Option<String>,
@@ -84,7 +77,6 @@ pub struct OrderActivation {
     pub on_redeemed: Option<crate::shop::AsyncCheck>,
 }
 
-/// `orderTarget()` result.
 #[derive(Clone, Debug)]
 pub struct OrderTarget {
     pub vm: Value,
@@ -95,7 +87,6 @@ pub struct OrderTarget {
 }
 
 impl HostSubscription {
-    /// `hostPackageDigest` + `cragTargetIds` (via the license seam).
     fn package_digest(&self) -> CragResult<String> {
         self.license.host_package_digest()
     }
@@ -107,7 +98,6 @@ impl HostSubscription {
         Ok(())
     }
 
-    /// `hostEnrollmentIdentity(projectRoot, digest)`.
     fn host_enrollment_identity(&self, digest: &str) -> CragResult<Map<String, Value>> {
         self.assert_host_package(Some(digest))?;
         let ids = self
@@ -117,7 +107,6 @@ impl HostSubscription {
         self.license.standard_enrollment(&ids, true)
     }
 
-    /// `recordedEnrollment(projectRoot, intent)`.
     fn recorded_enrollment(&self, intent: &Value) -> CragResult<Map<String, Value>> {
         if pinned_intent_kind(intent)? != "recorded" {
             return Err(fail("crag_subscription_recovery_unverified", 409));
@@ -139,8 +128,6 @@ impl HostSubscription {
             .join(format!("redeemed-{digest}.json"))
     }
 
-    /// `appliedRedemption(hostId, digest)` → the installed rights when this voucher's receipt is
-    /// present and consistent.
     pub fn applied_redemption(&self, host_id: &str, digest: &str) -> CragResult<Option<Previous>> {
         if !is_digest(digest) {
             return Err(fail("crag_subscription_invalid_request", 400));
@@ -178,12 +165,10 @@ impl HostSubscription {
             .map_err(|_| fail("crag_subscription_invalid_redemption_receipt", 409))
     }
 
-    /// `isRedemptionApplied(hostId, digest)`.
     pub fn is_redemption_applied(&self, host_id: &str, digest: &str) -> CragResult<bool> {
         Ok(self.applied_redemption(host_id, digest)?.is_some())
     }
 
-    /// `prepareRecovery(hostId, intent, previous, useCurrentPackage)`.
     async fn prepare_recovery(
         &self,
         host_id: &str,
@@ -236,8 +221,6 @@ impl HostSubscription {
         Ok(next)
     }
 
-    /// `redeemAtAuthority(hostId, intent, enrollment)` (retries once without `order_id` against an
-    /// Authority that predates it).
     async fn redeem_at_authority(
         &self,
         host_id: &str,
@@ -282,7 +265,6 @@ impl HostSubscription {
         }
     }
 
-    /// `finish(hostId, intent, previous, asserted, replay)`.
     async fn finish(
         &self,
         host_id: &str,
@@ -368,7 +350,6 @@ impl HostSubscription {
         }
     }
 
-    /// `reconcileStaleOrderIntent(hostId, previous)`.
     async fn reconcile_stale_order_intent(
         &self,
         host_id: &str,
@@ -398,7 +379,6 @@ impl HostSubscription {
         Ok(())
     }
 
-    /// `redeem(value, renewal, expectedHost, orderId)`.
     pub async fn redeem(
         &self,
         value: &str,
@@ -554,9 +534,6 @@ impl HostSubscription {
         })
     }
 
-    /// Only an unactivated host that has never stored a local entitlement or redemption receipt
-    /// may automatically rebuild its identity once when the Authority explicitly rejects its
-    /// credential with HTTP 403 `auth_forbidden`.
     fn can_auto_rebuild_for_auth_rejection(
         &self,
         previous: Option<&Previous>,
@@ -616,7 +593,6 @@ impl HostSubscription {
         }
     }
 
-    /// `preserveOtherLicense(vm)`: never replace a valid non-host grant.
     fn preserve_other_license(&self, vm: &Value) -> CragResult<()> {
         let lic = self.license.get_license(vm, true);
         if lic.valid() && lic.scope() != Some("host") {
@@ -625,7 +601,6 @@ impl HostSubscription {
         Ok(())
     }
 
-    /// `orderTarget(hostId, vmId)`: resolve and fingerprint a shop activation target.
     pub async fn order_target(&self, host_id: &str, id: &str) -> CragResult<OrderTarget> {
         if !is_crag_order_vm_id(id) {
             return Err(target_unready());
@@ -670,13 +645,11 @@ impl HostSubscription {
         })
     }
 
-    /// `pinOrderTarget(vmId)`.
     pub async fn pin_order_target(&self, id: &str) -> CragResult<String> {
         let host_id = self.identity()?;
         Ok(self.order_target(&host_id, id).await?.fingerprint)
     }
 
-    /// `listOrderTargets()`.
     pub async fn list_order_targets(&self) -> CragResult<Vec<String>> {
         let ok = self.identity().and_then(|h| self.current(&h, None));
         if ok.is_err() {
@@ -716,7 +689,6 @@ impl HostSubscription {
         Ok(out)
     }
 
-    /// `activateTarget({ orderId, target, authorize, claim, redeemed, onRedeemed })`.
     pub async fn activate_order(&self, a: OrderActivation) -> CragResult<super::roster::Bound> {
         self.exclusive(true, move || async move {
             let host_id = self.identity()?;
@@ -895,7 +867,6 @@ impl HostSubscription {
         .await
     }
 
-    /// `activateVoucher(vmId, voucher)`.
     pub async fn activate_voucher(
         &self,
         id: &str,
@@ -922,7 +893,6 @@ impl HostSubscription {
         Ok(bound.activated)
     }
 
-    /// `redeemDeviceOrder(target, voucher, orderId)`: `target` = host id or device UUID.
     pub async fn redeem_device_order(
         &self,
         target: &str,
@@ -942,7 +912,6 @@ impl HostSubscription {
             .map(|_| ())
     }
 
-    /// `renewalProof()`.
     pub async fn renewal_proof(&self) -> CragResult<String> {
         let host_id = self.identity()?;
         self.check_no_intent()?;
@@ -970,7 +939,6 @@ impl HostSubscription {
         Ok(proof.to_string())
     }
 
-    /// `upgrade()`: move an H1 subscription onto the H2 roster.
     pub async fn upgrade(&self) -> CragResult<Value> {
         self.exclusive(false, move || async move {
             let host_id = self.identity()?;
@@ -1013,7 +981,6 @@ impl HostSubscription {
         .await
     }
 
-    /// `claimByOrder(orderId)`.
     pub async fn claim_by_order(&self, order_id: &str) -> CragResult<Value> {
         let order_id = order_id.to_string();
         self.exclusive(false, move || async move {
@@ -1077,7 +1044,6 @@ impl HostSubscription {
         .await
     }
 
-    /// `rebuildIdentity()`.
     pub async fn rebuild_identity(&self) -> CragResult<Value> {
         self.exclusive(true, move || async move {
             self.storage(true)?;
@@ -1087,7 +1053,6 @@ impl HostSubscription {
         .await
     }
 
-    /// `unbind()`: retire this machine's subscription at the Authority, then drop local rights.
     pub async fn unbind(&self) -> CragResult<Value> {
         self.exclusive(false, move || async move {
             let host_id = self.identity()?;
@@ -1115,7 +1080,6 @@ impl HostSubscription {
         .await
     }
 
-    /// `orders({ limit, offset })`.
     pub async fn orders(&self, limit: Option<i64>, offset: Option<i64>) -> CragResult<Value> {
         let safe_limit = limit.filter(|l| (1..=200).contains(l)).unwrap_or(50);
         let safe_offset = offset.filter(|o| (0..=1_000_000).contains(o)).unwrap_or(0);
@@ -1154,7 +1118,6 @@ impl HostSubscription {
         }))
     }
 
-    /// `migrate(fromHostInput, proofInput)`.
     pub async fn migrate(&self, from_host: &str, proof: &Value) -> CragResult<Value> {
         let from_host = from_host.to_string();
         let proof = proof.clone();
@@ -1286,11 +1249,7 @@ impl HostSubscription {
         .await
     }
 
-    /// `recover({ useCurrentPackage })`: resume an interrupted redemption / roster change.
     pub async fn recover(&self, use_current_package: bool) -> CragResult<()> {
-        // Startup and leader takeover: a guest another process failed to deliver to is still
-        // fenced on the old grant, and nothing here remembers it. The next retry pass checks
-        // every running local KVM guest against its own state (#4793).
         self.lock().kvm_reconcile_due = true;
         self.host.forget_kvm_publications();
         let p = &self.paths;
@@ -1376,7 +1335,6 @@ impl HostSubscription {
         .await
     }
 
-    /// `bind(vm)`: give a ready slot a seat.
     pub async fn bind(&self, vm: &Value) -> CragResult<u64> {
         let vm = vm.clone();
         self.exclusive(false, move || async move {
@@ -1425,7 +1383,6 @@ impl HostSubscription {
         .await
     }
 
-    /// `authorizeInstall(vm, { allowLegacyReissue })`.
     pub async fn authorize_install(
         &self,
         vm: &Value,
@@ -1514,7 +1471,6 @@ impl HostSubscription {
         .await
     }
 
-    /// `node_id` helper for callers.
     pub fn is_node_slot(vm: &Value) -> bool {
         vm_node(vm)
     }
@@ -1531,7 +1487,6 @@ mod tests {
 
     #[tokio::test]
     async fn status_reports_credential_recovery_when_unactivated_host_gets_403() {
-        // Case 1: local has no entitlement, has saved host_id + credential, Authority returns 403.
         let (world, sub, _, dir) = World::new("status-403-with-cred", vec![]);
         let host_id = sub.identity().unwrap();
         sub.credential(&host_id, true).unwrap();
@@ -1547,7 +1502,6 @@ mod tests {
             "expected credential_recovery to report collision/not_activated, got: {st}"
         );
 
-        // Case 2: local has no entitlement and no credential yet, Authority still rejects status with 403.
         let (world2, sub2, _, dir2) = World::new("status-403-no-cred", vec![]);
         let host_id2 = sub2.identity().unwrap();
         world2.forbid_host(&host_id2);
@@ -1562,7 +1516,6 @@ mod tests {
             "expected credential_recovery without local cred on 403, got: {st2}"
         );
 
-        // Case 3: 404 / 503 / 429 must NOT set credential_recovery.
         for fault in [
             MockFault::Http(404, Some("not_found")),
             MockFault::Http(503, None),
@@ -1679,7 +1632,6 @@ mod tests {
                 std::fs::read_to_string(&sub.paths().entitlement_file).unwrap();
             let cred_before = std::fs::read_to_string(&sub.paths().key_file).unwrap();
 
-            // Now Authority rejects both requests and /recover with 403 -> recovery = host_id_collision.
             world.clear_calls();
             world.forbid_host(&host_id);
 
@@ -1808,7 +1760,6 @@ mod tests {
         assert_eq!(rebuilt["host_id"], new_host_id);
         assert!(rebuilt.get("credential_recovery").is_none());
 
-        // CRAG Gemini files must be completely untouched.
         assert_eq!(
             std::fs::read_to_string(&gemini_host_file).unwrap(),
             "a".repeat(64)

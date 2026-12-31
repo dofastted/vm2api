@@ -1,7 +1,3 @@
-//! The host subscription's on-disk state (`crag-subscription.mjs:402-452`, `:543-571`,
-//! `:625-1013`): directory layout and modes, the strict `load` reader, the stored identity
-//! (`host_id`, `device_uuid`, `credential`) and its retire / restore moves.
-
 use super::HostSubscription;
 use crate::error::{CragError, CragResult};
 use crate::fsx::{self, Meta};
@@ -10,16 +6,13 @@ use crate::host_id::{
 };
 use std::path::{Path, PathBuf};
 
-/// `localFilesystems` (ext4, overlayfs, xfs, btrfs, zfs, f2fs).
 pub const LOCAL_FILESYSTEMS: [u32; 6] = [
     0xef53, 0x794c7630, 0x58465342, 0x9123683e, 0x2fc12fc1, 0xf2f52010,
 ];
-/// `SHARED_HOST_ID_FILESYSTEMS` (9p, virtiofs).
 pub const SHARED_HOST_ID_FILESYSTEMS: [u32; 2] = [0x01021997, 0x65735546];
 pub const MAX_REDEEM_INTENT_BYTES: u64 = 1024;
 pub const MAX_DEFERRED_RELEASE_BYTES: u64 = 4 * 1024 * 1024;
 
-/// `cragSubscriptionPublicDirectory(projectRoot)` and its siblings.
 #[derive(Clone, Debug)]
 pub struct SubPaths {
     pub public_dir: PathBuf,
@@ -33,13 +26,11 @@ pub struct SubPaths {
     pub intent_file: PathBuf,
     pub roster_intent_file: PathBuf,
     pub deferred_release_file: PathBuf,
-    /// Slots that gave their seat back when they stopped (`seats`).
     pub released_file: PathBuf,
     pub marker: PathBuf,
 }
 
 impl SubPaths {
-    /// `KIN_DATA_DIR` or `<project>/src/data`, then `crag-subscription/{public,private}`.
     pub fn new(project_root: &Path, kin_data_dir: Option<&Path>) -> Self {
         let data = match kin_data_dir {
             Some(d) => fsx::resolve(d),
@@ -65,7 +56,6 @@ impl SubPaths {
         }
     }
 
-    /// `IDENTITY_FILES`, in the order `retireIdentity` slices on.
     pub fn identity_files(&self) -> [&PathBuf; 8] {
         [
             &self.host_file,
@@ -86,25 +76,18 @@ fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// One identity source: its kind and a lazy sampler.
 pub(crate) type Candidate<'a> = (
     &'static str,
     Box<dyn Fn(&HostSubscription) -> Option<String> + 'a>,
 );
 
-/// Owner rule of `load(file, mode, limit, owner)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Owner {
-    /// Exactly this uid.
     Uid(u32),
-    /// `owner === null`: root or this process.
     RootOrSelf,
 }
 
 impl HostSubscription {
-    /// `load(file, mode, limit, owner = uid())`: a regular, single-link, non-empty file opened
-    /// without following symlinks, size ≤ `limit`, with the exact owner and mode (`mode: None` =
-    /// not group/other writable), decoded as strict UTF-8. `Ok(None)` when it does not exist.
     pub fn load(
         &self,
         file: &Path,
@@ -153,7 +136,6 @@ impl HostSubscription {
         }
     }
 
-    /// `readOnlySharedHostId(fd)`: the host-id mount is a read-only 9p/virtiofs bind (Linux only).
     fn read_only_shared_host_id(&self, file: &Path) -> bool {
         if !self.env.linux {
             return false;
@@ -162,7 +144,6 @@ impl HostSubscription {
             Some(m) if SHARED_HOST_ID_FILESYSTEMS.contains(&m) => {}
             _ => return false,
         }
-        // mountinfo: the mount point of this path must be HOST_ID_MOUNT with the `ro` option.
         let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
             return false;
         };
@@ -173,8 +154,6 @@ impl HostSubscription {
         })
     }
 
-    /// `checkParents(directory)`: every ancestor is a real directory owned by us or root, and not
-    /// group/other writable unless root-owned and sticky.
     pub fn check_parents(&self, directory: &Path) -> CragResult<()> {
         let mut current = fsx::resolve(directory);
         loop {
@@ -195,7 +174,6 @@ impl HostSubscription {
         }
     }
 
-    /// `storage(create)`.
     pub fn storage(&self, create: bool) -> CragResult<()> {
         let p = &self.paths;
         self.check_parents(&p.data_dir)?;
@@ -238,7 +216,6 @@ impl HostSubscription {
         Ok(())
     }
 
-    /// `machineIdRaw(file, native)`.
     fn machine_id_raw(&self, file: &Path, native: bool) -> Option<String> {
         let resolved = if native {
             let r = std::fs::canonicalize(file).ok()?;
@@ -257,7 +234,6 @@ impl HostSubscription {
         host_id::machine_id_from_text(&text)
     }
 
-    /// `candidateRaws()`, evaluated in order (sampling stops lazily at the caller).
     pub(crate) fn candidate_raws(&self) -> Vec<Candidate<'_>> {
         let mut out: Vec<Candidate<'_>> = Vec::new();
         if let Some(files) = &self.sources.machine_id_files {
@@ -304,7 +280,6 @@ impl HostSubscription {
             .collect()
     }
 
-    /// `restoreRetiredIdentity()`: undo a v1.4.186 automatic retirement (`.legacy` only).
     pub fn restore_retired_identity(&self) -> CragResult<()> {
         let p = &self.paths;
         if !fsx::exists(&with_suffix(&p.host_file, ".legacy")) {
@@ -326,7 +301,6 @@ impl HostSubscription {
         Ok(())
     }
 
-    /// `readStoredUuid(hostId)`.
     fn read_stored_uuid(&self, host_id: &str) -> Option<String> {
         let stored = self
             .load(&self.paths.uuid_file, Some(0o644), 36, None)
@@ -336,7 +310,6 @@ impl HostSubscription {
         .then_some(stored)
     }
 
-    /// `backfillUuid(hostId, sources)`.
     fn backfill_uuid(&self, host_id: &str, sources: &[(&'static str, String)]) -> Option<String> {
         for (_, raw) in sources {
             if host_id_from_raw(raw) != host_id {
@@ -355,7 +328,6 @@ impl HostSubscription {
         None
     }
 
-    /// `deviceIdentity()` → `{ hostId, uuid, source }`. A stored identity wins.
     pub fn device_identity(&self) -> CragResult<DeviceIdentity> {
         if !self.env.linux {
             return Err(host_identity_unavailable());
@@ -390,7 +362,6 @@ impl HostSubscription {
                 source: "saved",
             });
         }
-        // Lazily: the first sound source decides.
         for (kind, f) in self.candidate_raws() {
             if let Some(raw) = f(self) {
                 return Ok(DeviceIdentity {
@@ -403,12 +374,10 @@ impl HostSubscription {
         Err(host_identity_unavailable())
     }
 
-    /// `identity()`.
     pub fn identity(&self) -> CragResult<String> {
         Ok(self.device_identity()?.host_id)
     }
 
-    /// `retireIdentity(suffix)`.
     pub fn retire_identity(&self, suffix: &str) -> CragResult<()> {
         let files = self.paths.identity_files();
         for file in &files[..5] {
@@ -424,7 +393,6 @@ impl HostSubscription {
         Ok(())
     }
 
-    /// `rebuildDeviceIdentity({ reason })`.
     pub fn rebuild_device_identity(&self, reason: &str) -> CragResult<DeviceIdentity> {
         if reason.is_empty() {
             return Err(CragError::unavailable());
@@ -503,7 +471,6 @@ impl HostSubscription {
         })
     }
 
-    /// `optionalCredential(hostId)`.
     pub fn optional_credential(&self, host_id: &str) -> CragResult<Option<String>> {
         let prior = self.load(&self.paths.host_file, Some(0o644), 64, None)?;
         if prior.as_deref().is_some_and(|p| p != host_id) {
@@ -513,7 +480,6 @@ impl HostSubscription {
         Ok(key.filter(|k| valid_voucher(&format!("CRAGR1.{k}"))))
     }
 
-    /// `credential(hostId, initialize)`.
     pub fn credential(&self, host_id: &str, initialize: bool) -> CragResult<String> {
         let p = &self.paths;
         let prior = self.load(&p.host_file, Some(0o644), 64, None)?;
@@ -563,7 +529,6 @@ impl HostSubscription {
     }
 }
 
-/// `{ hostId, uuid, source }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceIdentity {
     pub host_id: String,
@@ -575,7 +540,6 @@ pub fn host_identity_unavailable() -> CragError {
     CragError::new("crag_subscription_host_identity_unavailable", 503)
 }
 
-/// `validVoucher(code)`: `CRAGR1.` + 43 base64url chars that round-trip.
 pub fn valid_voucher(code: &str) -> bool {
     let Some(body) = code.strip_prefix("CRAGR1.") else {
         return false;

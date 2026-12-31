@@ -1,15 +1,3 @@
-//! The control plane's own status for the cluster page's local board (`local-status.mjs`,
-//! `cluster-manager.mjs:1185 localStatus`, C1x).
-//!
-//! NAT is judged from the outside, as in Node: a directly connected ready node reports the
-//! source address it sees for our SSH session (`$SSH_CLIENT`); when that address is on no
-//! local interface the control plane is behind NAT, and the same node dials back to it on the
-//! panel port (`bash /dev/tcp`) to tell whether the panel is reachable. No third-party service.
-//!
-//! The pure parts and the Docker / exec sequences are golden-tested (`local_status.json`); the
-//! host facts (`/.dockerenv`, interfaces, statfs, mountinfo, the KVM probe) come through
-//! [`LocalHost`] so vm2d supplies the real ones ([`SystemLocalHost`]) and tests fake them.
-
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
@@ -29,21 +17,16 @@ use crate::node_host::{disk_figures, num_json};
 use crate::ssh::session::{SshSession, exec_collect};
 use crate::ssh::text::js_trim;
 
-/// `LOCAL_STATUS_TTL_MS`.
 pub const LOCAL_STATUS_TTL_MS: i64 = 30_000;
 const EXEC_TIMEOUT: Duration = Duration::from_secs(10);
 const EXEC_MAX: usize = 1 << 20;
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-// ---- pure helpers --------------------------------------------------------------------------
-
-/// `net.isIPv4`.
 fn is_ipv4(s: &str) -> bool {
     s.parse::<Ipv4Addr>().is_ok()
 }
 
-/// `net.isIPv6` (a `%zone` suffix of `[0-9a-zA-Z-.:]` is accepted, like Node).
 fn is_ipv6(s: &str) -> bool {
     let (addr, zone) = match s.split_once('%') {
         Some((a, z)) => (a, Some(z)),
@@ -61,7 +44,6 @@ fn is_ipv6(s: &str) -> bool {
     addr.parse::<Ipv6Addr>().is_ok()
 }
 
-/// `parseSshClient(raw)`: `$SSH_CLIENT` = `<client ip> <client port> <server port>`.
 pub fn parse_ssh_client(raw: &str) -> Option<String> {
     let ip = js_trim(raw).split(is_js_ws).next().unwrap_or("");
     (is_ipv4(ip) || is_ipv6(ip)).then(|| ip.to_string())
@@ -71,7 +53,6 @@ fn is_js_ws(c: char) -> bool {
     crate::ssh::text::is_js_space(c) || c == '\u{feff}'
 }
 
-/// `canonicalIp(ip)`: lower case; `::ffff:1.2.3.4` compares as `1.2.3.4`.
 pub fn canonical_ip(ip: &str) -> String {
     let s = ip.to_lowercase();
     match s.strip_prefix("::ffff:") {
@@ -80,7 +61,6 @@ pub fn canonical_ip(ip: &str) -> String {
     }
 }
 
-/// `localAddresses(interfaces)`: every non-internal address, canonical, de-duplicated in order.
 pub fn local_addresses(interfaces: &[(String, bool)]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for (addr, internal) in interfaces {
@@ -95,7 +75,6 @@ pub fn local_addresses(interfaces: &[(String, bool)]) -> Vec<String> {
     out
 }
 
-/// `behindNat(publicIp, addresses)`: `true` / `false`, `null` when not observed.
 pub fn behind_nat(public_ip: Option<&str>, addresses: &[String]) -> Value {
     match public_ip.filter(|p| !p.is_empty()) {
         None => Value::Null,
@@ -103,8 +82,6 @@ pub fn behind_nat(public_ip: Option<&str>, addresses: &[String]) -> Value {
     }
 }
 
-/// `containerMemoryUsed(stats)`: usage minus `inactive_file` (cgroup v2) /
-/// `total_inactive_file` (v1), never negative; `None` without a numeric usage.
 pub fn container_memory_used(stats: &Value) -> Option<f64> {
     let m = stats.get("memory_stats").filter(|m| truthy(m))?;
     let usage = m.get("usage").and_then(Value::as_f64)?;
@@ -127,7 +104,6 @@ fn truthy(v: &Value) -> bool {
     }
 }
 
-/// `Number(v)` for JSON values.
 fn js_number(v: &Value) -> f64 {
     match v {
         Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
@@ -147,7 +123,6 @@ fn js_number(v: &Value) -> f64 {
     }
 }
 
-/// `fs.statfsSync(dir)` figures.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StatFs {
     pub blocks: f64,
@@ -164,7 +139,6 @@ fn figures(st: &StatFs) -> (Value, Value, Value) {
     )
 }
 
-/// `localDisk(dir)` → `{ disk_total, disk_used, disk_pct }` (all `null` when statfs fails).
 pub fn local_disk(st: Option<StatFs>) -> Value {
     let (t, u, p) = st
         .as_ref()
@@ -172,7 +146,6 @@ pub fn local_disk(st: Option<StatFs>) -> Value {
     json!({ "disk_total": t, "disk_used": u, "disk_pct": p })
 }
 
-/// mountinfo escapes space, tab, newline and backslash as `\ooo`.
 fn unescape_mountinfo(v: &str) -> String {
     let b: Vec<char> = v.chars().collect();
     let mut out = String::with_capacity(v.len());
@@ -196,7 +169,6 @@ fn unescape_mountinfo(v: &str) -> String {
 }
 
 fn is_skipped_device(source: &str) -> bool {
-    // `/^\/dev\/(loop\d+|sr\d+|cdrom|fd\d+)/` (a prefix match).
     let Some(rest) = source.strip_prefix("/dev/") else {
         return false;
     };
@@ -212,8 +184,6 @@ const PSEUDO_FS: [&str; 11] = [
     "eromfs", "cramfs",
 ];
 
-/// `localDisks({ platform, readMountinfo, statfs })`: every real block-device mount the control
-/// plane sees (`[]` off Linux or when mountinfo is unreadable).
 pub fn local_disks(
     linux: bool,
     mountinfo: Option<&str>,
@@ -272,36 +242,22 @@ pub fn local_disks(
     disks
 }
 
-// ---- host facts ------------------------------------------------------------------------------
-
-/// What the local board needs from the host vm2d runs on.
 pub trait LocalHost: Send + Sync {
-    /// `{ host: cfg.host, port: cfg.port }` as configured (JSON values, reported unchanged).
     fn listen(&self) -> (Value, Value);
-    /// `VM2API_CONTAINER_NAME`.
     fn container_name(&self) -> Option<String>;
-    /// `fs.existsSync('/.dockerenv')`.
     fn in_container(&self) -> bool;
-    /// `os.hostname()`.
     fn hostname(&self) -> String;
-    /// `os.networkInterfaces()` flattened to `(address, internal)`.
     fn interfaces(&self) -> Vec<(String, bool)>;
-    /// `probeLocalKvm({ routing })` → `{ ok, accel, error }`.
     fn kvm(&self) -> BoxFut<'_, Value>;
-    /// `fs.statfsSync(path)`.
     fn statfs(&self, path: &str) -> Option<StatFs>;
-    /// `KIN_DATA_DIR || process.cwd()` (the disk `localDisk` reports).
     fn data_dir(&self) -> String;
-    /// `process.platform === 'linux'`.
     fn linux(&self) -> bool {
         cfg!(target_os = "linux")
     }
-    /// `/proc/self/mountinfo` (`None` when unreadable).
     fn mountinfo(&self) -> Option<String>;
     fn now_ms(&self) -> i64;
 }
 
-/// The direct, ready node that observes our public address.
 #[derive(Clone)]
 pub struct Observer {
     pub id: String,
@@ -311,7 +267,6 @@ pub struct Observer {
 
 const LOOPBACK: [&str; 3] = ["127.0.0.1", "::1", "localhost"];
 
-/// `controlPlane({ listen, containerName, docker })`.
 pub async fn control_plane<C: DockerConnector>(host: &dyn LocalHost, docker: &Engine<C>) -> Value {
     let in_container = host.in_container();
     let (listen_host, listen_port) = host.listen();
@@ -344,7 +299,6 @@ pub async fn control_plane<C: DockerConnector>(host: &dyn LocalHost, docker: &En
     out
 }
 
-/// `localDockerStatus(docker)`.
 pub async fn local_docker_status<C: DockerConnector>(docker: &Engine<C>) -> Value {
     let run = async {
         let info = docker_info(docker).await?;
@@ -362,8 +316,6 @@ pub async fn local_docker_status<C: DockerConnector>(docker: &Engine<C>) -> Valu
                 "Cannot read properties of null (reading 'length')",
             ));
         };
-        // The daemon answers an array; anything else has no `length` (the key drops out of
-        // Node's JSON) and counts as no slots.
         let rows: Vec<JsValue> = slots.as_array().cloned().unwrap_or_default();
         let mem = slot_containers_memory(docker, &rows).await;
         let managed_filter = encode_uri_component(r#"{"label":["vm2api.cluster=1"]}"#);
@@ -429,7 +381,6 @@ async fn slot_containers_memory<C: DockerConnector>(
     num_json(all.into_iter().flatten().sum())
 }
 
-/// `Promise.all` over boxed futures (requests start in order, answers keep their slots).
 pub(crate) async fn join_all<F: Future>(futs: impl Iterator<Item = F>) -> Vec<F::Output> {
     let mut set: Vec<Pin<Box<F>>> = futs.map(Box::pin).collect();
     let mut out: Vec<Option<F::Output>> = (0..set.len()).map(|_| None).collect();
@@ -456,7 +407,6 @@ pub(crate) async fn join_all<F: Future>(futs: impl Iterator<Item = F>) -> Vec<F:
         .collect()
 }
 
-/// `natStatus({ observer, control, addresses })`.
 pub async fn nat_status(
     observer: Option<&Observer>,
     control: &Value,
@@ -511,9 +461,6 @@ pub async fn nat_status(
     out
 }
 
-/// Strictly validate `ip` (`std::net::IpAddr`) and `port` (`1..=65535`) before interpolating
-/// into the remote `bash -c 'exec 3<>/dev/tcp/...'` NAT probe command to prevent command
-/// injection via crafted `SSH_CLIENT` or panel port values.
 fn build_nat_probe_cmd(ip: &str, listen_port: &Value) -> Option<(String, u16, String)> {
     let parsed_ip = IpAddr::from_str(ip.trim()).ok()?;
     let port_f = js_number(listen_port);
@@ -531,7 +478,6 @@ fn build_nat_probe_cmd(ip: &str, listen_port: &Value) -> Option<(String, u16, St
     Some((target, port, cmd))
 }
 
-/// `collectLocalStatus({ listen, containerName, observer, docker })`.
 pub async fn collect_local_status<C: DockerConnector>(
     host: &dyn LocalHost,
     docker: &Engine<C>,
@@ -554,14 +500,9 @@ pub async fn collect_local_status<C: DockerConnector>(
     })
 }
 
-// ---- the manager's cached view -------------------------------------------------------------
-
-/// `manager.localStatus({ refresh })`: cached 30 s; callers that arrive while a collection
-/// runs share its result (Node's `_localInflight`).
 pub struct LocalStatus {
     pub mgr: Arc<ClusterManager>,
     pub host: Arc<dyn LocalHost>,
-    /// The control plane's own daemon (`localDocker()`).
     pub docker: Engine<vm2_slot::docker_engine::UnixConnector>,
     cache: Mutex<Option<(i64, Value)>>,
     generation: Mutex<u64>,
@@ -602,7 +543,6 @@ impl LocalStatus {
         let started = *self.generation.lock();
         let _g = self.inflight.lock().await;
         if *self.generation.lock() != started {
-            // A collection finished while we waited: share it, like joining `_localInflight`.
             if let Some((_, v)) = self.cache.lock().clone() {
                 return Ok(v);
             }
@@ -620,8 +560,6 @@ impl LocalStatus {
     }
 }
 
-/// `_natObserverAsync()`: the first node (repo order) without a jump host whose link is ready —
-/// a jumped node would report the jump host as `SSH_CLIENT`.
 pub async fn pick_observer(mgr: &ClusterManager) -> ClusterResult<Option<Observer>> {
     for node in mgr.repo.list().await? {
         if node.jump_node_id().is_some() {
@@ -639,10 +577,6 @@ pub async fn pick_observer(mgr: &ClusterManager) -> ClusterResult<Option<Observe
     Ok(None)
 }
 
-// ---- the real host -------------------------------------------------------------------------
-
-/// [`LocalHost`] over this machine (vm2d passes the configured listen address, container name,
-/// data dir and its KVM probe).
 pub struct SystemLocalHost {
     pub listen_host: Value,
     pub listen_port: Value,
@@ -685,7 +619,6 @@ impl LocalHost for SystemLocalHost {
     }
 }
 
-/// `os.hostname()`.
 pub fn system_hostname() -> String {
     let mut buf = [0u8; 256];
     // SAFETY: the buffer is writable for its full length; gethostname NUL-terminates on success.
@@ -697,7 +630,6 @@ pub fn system_hostname() -> String {
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
-/// `fs.statfsSync(path)`.
 #[allow(clippy::unnecessary_cast)]
 pub fn system_statfs(path: &str) -> Option<StatFs> {
     let c = std::ffi::CString::new(path).ok()?;
@@ -715,8 +647,6 @@ pub fn system_statfs(path: &str) -> Option<StatFs> {
     })
 }
 
-/// `os.networkInterfaces()` flattened: IPv4 and IPv6 addresses of interfaces that are up and
-/// running (libuv's filter), `internal` = loopback.
 pub fn system_interfaces() -> Vec<(String, bool)> {
     let mut out = Vec::new();
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
