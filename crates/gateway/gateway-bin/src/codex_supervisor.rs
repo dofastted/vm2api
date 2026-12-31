@@ -987,7 +987,7 @@ impl CodexKernelSupervisor {
         }
     }
 
-    async fn live_shared_generation(&self, vm_id: &str) -> Option<u64> {
+    pub(crate) async fn live_shared_generation(&self, vm_id: &str) -> Option<u64> {
         let accounts = self.list_shared_accounts().await.ok()?;
         accounts.iter().find_map(|item| {
             let same = item.get("ref").and_then(Value::as_str).map(str::trim) == Some(vm_id);
