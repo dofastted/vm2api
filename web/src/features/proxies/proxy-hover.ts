@@ -38,16 +38,32 @@ export const PROXY_MOBILE_ROW_HEIGHT = 124
 
 export type ProxyLocateRequest = { id: string; seq: number }
 
-export function consumeLocateRequest(
+export function findLocateTargetIndex(
   request: ProxyLocateRequest | null | undefined,
   rows: readonly { id?: string }[],
-  handledSeqRef: { current: number }
+  handledSeq: number
 ): number {
-  if (!request || request.seq <= handledSeqRef.current) return -1
-  const index = rows.findIndex((p) => p.id === request.id)
-  if (index < 0) return -1
-  handledSeqRef.current = request.seq
-  return index
+  if (!request || request.seq <= handledSeq) return -1
+  return rows.findIndex((p) => p.id === request.id)
+}
+
+export function scheduleLocateRequest(
+  request: ProxyLocateRequest | null | undefined,
+  rows: readonly { id?: string }[],
+  handledSeqRef: { current: number },
+  onLocate: (index: number, id: string) => boolean | void,
+  scheduleFrame: (cb: () => void) => number = requestAnimationFrame,
+  cancelFrame: (id: number) => void = cancelAnimationFrame
+): (() => void) | undefined {
+  const index = findLocateTargetIndex(request, rows, handledSeqRef.current)
+  if (index < 0 || !request) return undefined
+  const { id, seq } = request
+  const frame = scheduleFrame(() => {
+    if (seq <= handledSeqRef.current) return
+    if (onLocate(index, id) === false) return
+    handledSeqRef.current = seq
+  })
+  return () => cancelFrame(frame)
 }
 
 type DragCleanupTarget = {

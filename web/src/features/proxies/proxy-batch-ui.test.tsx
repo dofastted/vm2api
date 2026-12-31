@@ -11,9 +11,10 @@ import { ProxyEditDialog } from './proxy-edit-dialog'
 import { proxyMatchesAccount } from './proxy-gemini-seats'
 import {
   bindVmDragCleanup,
-  consumeLocateRequest,
   createProxyHover,
+  findLocateTargetIndex,
   PROXY_DESKTOP_ROW_HEIGHT,
+  scheduleLocateRequest,
 } from './proxy-hover'
 import { ProxyList } from './proxy-list'
 import {
@@ -1024,7 +1025,7 @@ describe('Round-2 proxy UX and a11y fixes', () => {
     expect(smallHtml).toContain('aria-rowindex="13"')
   })
 
-  it('waits for deferred rows to contain locate target and deduplicates by seq', () => {
+  it('waits for deferred rows, survives canceled rAF, and deduplicates only after scrolling runs', () => {
     const handledSeq = { current: 0 }
     const req = { id: 'px-target', seq: 1 }
     const filtered: VmProxySnap[] = [{ id: 'px-other' } as VmProxySnap]
@@ -1032,11 +1033,71 @@ describe('Round-2 proxy UX and a11y fixes', () => {
       { id: 'px-other' } as VmProxySnap,
       { id: 'px-target' } as VmProxySnap,
     ]
-    expect(consumeLocateRequest(req, filtered, handledSeq)).toBe(-1)
+    const frames = new Map<number, () => void>()
+    let nextFrameId = 1
+    const scheduleFrame = (cb: () => void) => {
+      const id = nextFrameId++
+      frames.set(id, cb)
+      return id
+    }
+    const cancelFrame = (id: number) => {
+      frames.delete(id)
+    }
+    const onLocate = vi.fn()
+
+    expect(findLocateTargetIndex(req, filtered, handledSeq.current)).toBe(-1)
+    expect(
+      scheduleLocateRequest(
+        req,
+        filtered,
+        handledSeq,
+        onLocate,
+        scheduleFrame,
+        cancelFrame
+      )
+    ).toBeUndefined()
     expect(handledSeq.current).toBe(0)
-    expect(consumeLocateRequest(req, full, handledSeq)).toBe(1)
+
+    const cancelFirst = scheduleLocateRequest(
+      req,
+      full,
+      handledSeq,
+      onLocate,
+      scheduleFrame,
+      cancelFrame
+    )
+    expect(cancelFirst).toBeTypeOf('function')
+    expect(handledSeq.current).toBe(0)
+    cancelFirst?.()
+    expect(frames.size).toBe(0)
+    expect(onLocate).not.toHaveBeenCalled()
+
+    const cancelSecond = scheduleLocateRequest(
+      req,
+      full,
+      handledSeq,
+      onLocate,
+      scheduleFrame,
+      cancelFrame
+    )
+    expect(cancelSecond).toBeTypeOf('function')
+    expect(handledSeq.current).toBe(0)
+    for (const cb of Array.from(frames.values())) cb()
+    expect(onLocate).toHaveBeenCalledTimes(1)
+    expect(onLocate).toHaveBeenCalledWith(1, 'px-target')
     expect(handledSeq.current).toBe(1)
-    expect(consumeLocateRequest(req, full, handledSeq)).toBe(-1)
+
+    expect(
+      scheduleLocateRequest(
+        req,
+        full,
+        handledSeq,
+        onLocate,
+        scheduleFrame,
+        cancelFrame
+      )
+    ).toBeUndefined()
+    expect(onLocate).toHaveBeenCalledTimes(1)
     expect(PROXY_DESKTOP_ROW_HEIGHT).toBeGreaterThanOrEqual(52)
   })
 

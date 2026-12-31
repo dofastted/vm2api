@@ -35,11 +35,11 @@ import type { GeminiSeats } from '@/features/import/gemini-operations'
 import type { ProxyBatchSelection } from './proxy-batch-model'
 import { proxyInGeminiFilter } from './proxy-gemini-seats'
 import {
-  consumeLocateRequest,
   PROXY_DESKTOP_ROW_HEIGHT,
   PROXY_MOBILE_ROW_HEIGHT,
   type ProxyHover,
   type ProxyLocateRequest,
+  scheduleLocateRequest,
 } from './proxy-hover'
 import {
   PROXY_ROW_GRID,
@@ -183,20 +183,21 @@ export function ProxyList({
 
   useEffect(() => {
     if (virtualized) return
-    const index = consumeLocateRequest(locateRequest, rows, handledLocateSeqRef)
-    if (index < 0 || !locateRequest) return
-    const targetId = locateRequest.id
-    const frame = requestAnimationFrame(() => {
-      const el = document.getElementById(`proxy-row-${targetId}`)
-      if (!el) return
-      const reduce = window.matchMedia('(prefers-reduced-motion: reduce)')
-      el.scrollIntoView({
-        block: 'center',
-        behavior: reduce.matches ? 'auto' : 'smooth',
-      })
-      hover.set(targetId)
-    })
-    return () => cancelAnimationFrame(frame)
+    return scheduleLocateRequest(
+      locateRequest,
+      rows,
+      handledLocateSeqRef,
+      (_index, targetId) => {
+        const el = document.getElementById(`proxy-row-${targetId}`)
+        if (!el) return false
+        const reduce = window.matchMedia('(prefers-reduced-motion: reduce)')
+        el.scrollIntoView({
+          block: 'center',
+          behavior: reduce.matches ? 'auto' : 'smooth',
+        })
+        hover.set(targetId)
+      }
+    )
   }, [locateRequest, rows, virtualized, hover])
 
   // `/` 聚焦搜索，和日志页、命令面板的习惯一致；输入框里按 `/` 不拦截。
@@ -555,20 +556,21 @@ function ProxyVirtualRows({
   virtualizerRef.current = virtualizer
 
   useEffect(() => {
-    const index = consumeLocateRequest(locateRequest, rows, handledLocateSeqRef)
-    if (index < 0 || !locateRequest) return
-    const targetId = locateRequest.id
-    const frame = requestAnimationFrame(() => {
-      const reduce =
-        typeof window !== 'undefined' &&
-        window.matchMedia('(prefers-reduced-motion: reduce)').matches
-      virtualizerRef.current.scrollToIndex(index, {
-        align: 'center',
-        behavior: reduce ? 'auto' : 'smooth',
-      })
-      hover.set(targetId)
-    })
-    return () => cancelAnimationFrame(frame)
+    return scheduleLocateRequest(
+      locateRequest,
+      rows,
+      handledLocateSeqRef,
+      (index, targetId) => {
+        const reduce =
+          typeof window !== 'undefined' &&
+          window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        virtualizerRef.current.scrollToIndex(index, {
+          align: 'center',
+          behavior: reduce ? 'auto' : 'smooth',
+        })
+        hover.set(targetId)
+      }
+    )
   }, [locateRequest, rows, handledLocateSeqRef, hover])
 
   const items = virtualizer.getVirtualItems()
