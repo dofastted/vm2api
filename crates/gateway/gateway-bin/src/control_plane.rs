@@ -2090,6 +2090,24 @@ mod tests {
         bluegreen: bool,
         test: impl AsyncFnOnce(&Arc<ControlPlaneRuntime>, &deadpool_postgres::Object, &str),
     ) {
+        with_leader_runtime(bluegreen, async |cp, sql, schema, wired| {
+            test(cp, sql, schema).await;
+            wired
+                .stop_background_jobs_graceful(Duration::from_secs(2))
+                .await;
+        })
+        .await;
+    }
+
+    async fn with_leader_runtime(
+        bluegreen: bool,
+        test: impl AsyncFnOnce(
+            &Arc<ControlPlaneRuntime>,
+            &deadpool_postgres::Object,
+            &str,
+            &mut WiredGatewayRuntime,
+        ),
+    ) {
         let Some(base) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
@@ -2143,11 +2161,7 @@ mod tests {
         )
         .await;
         handover.set_role(GatewayRole::Leader);
-        test(&cp, &sql, schema.as_str()).await;
-
-        wired
-            .stop_background_jobs_graceful(Duration::from_secs(2))
-            .await;
+        test(&cp, &sql, schema.as_str(), &mut wired).await;
         sql.batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
             .await
             .unwrap();
@@ -2161,7 +2175,8 @@ mod tests {
         use vm2_panel::handlers::{RequestMeta, slots::fleet::put_package};
         use vm2_slot::jscompat_local::json::JsValue;
 
-        with_leader(false, async |cp, _, _| {
+        with_leader_runtime(false, async |cp, _, _, wired| {
+            wired.stop_background_jobs_graceful(Duration::from_secs(2)).await;
             let slots = [
                 ("vm-401", "claude_vm", "anthropic"),
                 ("vm-402", "codex_vm", "openai"),
@@ -2177,6 +2192,8 @@ mod tests {
             });
             for (id, kind, platform) in slots {
                 let key = format!("{kind}:{id}");
+                assert!(cp.engine.config_snapshot().get_node(&key).is_some(), "{kind}");
+                assert!(cp.engine.is_node_effectively_schedulable(&key), "{kind}");
                 let home = std::path::Path::new(&cp.vm_store.vms_dir()).join(id).join("cli-home");
                 std::fs::create_dir_all(home).unwrap();
                 let vm = json!({
@@ -2213,7 +2230,10 @@ mod tests {
                         remote_addr: None,
                         encrypted: false,
                     };
-                    let mut doc = json!({"type": "vm2api-vm-package", "version": 2, "vm": vm});
+                    let mut doc = json!({
+                        "type": "vm2api-vm-package", "version": 2, "vm": vm,
+                        "proxy": {"kind": "local"}
+                    });
                     if let Some(cred) = credential {
                         doc["credential"] = cred;
                     }
@@ -2224,9 +2244,32 @@ mod tests {
                         Body::from(doc.to_string()),
                     ).await;
                     assert_eq!(resp.status().as_u16(), expected, "{kind}");
+                    assert!(cp.engine.config_snapshot().get_node(&key).is_some(), "{kind}");
                     assert_eq!(cp.engine.identity_drift_locked(&key), !unlock, "{kind}");
                     assert_eq!(cp.engine.is_node_effectively_schedulable(&key), unlock, "{kind}");
                 }
+            }
+            wired.sync_topology_now("package_stopped").await.unwrap();
+            for (id, kind, _) in slots {
+                let key = format!("{kind}:{id}");
+                let live = cp.engine.live_snapshot();
+                let node = live.nodes.iter().find(|n| n.node_key.as_str() == key).unwrap();
+                assert_eq!(node.unschedulable_reason.as_deref(), Some("vm_status_stopped"), "{kind}");
+                assert!(!cp.engine.identity_drift_locked(&key), "{kind}");
+                assert!(!cp.engine.is_node_effectively_schedulable(&key), "{kind}");
+                cp.vm_store.patch(id, |vm| {
+                    vm.set("status", "running");
+                    vm2_slot::vm_file::Patch::Mutated
+                }).unwrap().unwrap();
+            }
+            wired.sync_topology_now("package_running").await.unwrap();
+            for (id, kind, _) in slots {
+                let key = format!("{kind}:{id}");
+                let live = cp.engine.live_snapshot();
+                let node = live.nodes.iter().find(|n| n.node_key.as_str() == key).unwrap();
+                assert!(node.enabled, "{kind}");
+                assert!(!cp.engine.identity_drift_locked(&key), "{kind}");
+                assert!(cp.engine.is_node_effectively_schedulable(&key), "{kind} {:?}", node.unschedulable_reason);
             }
         }).await;
     }
