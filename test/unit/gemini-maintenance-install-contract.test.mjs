@@ -474,6 +474,7 @@ host_mod = load_mod('gemini_host_contract', 'scripts/gemini-host.py')
 assert host_mod.MIN_AGY_VERSION == '1.6.0', host_mod.MIN_AGY_VERSION
 assert host_mod.agy_version_meets_min('1.6.0') is True
 assert host_mod.agy_version_meets_min('1.6.1') is True
+assert host_mod.agy_version_meets_min('1.6.7') is True
 assert host_mod.agy_version_meets_min('1.5.31') is False
 
 # ControlHandler.send_json_error accepts validation_url without TypeError and emits it in JSON
@@ -497,8 +498,8 @@ assert body['validation_url'] == 'https://forms.gle/test123', body
 
 maint_mod = load_mod('gemini_maint_contract', 'scripts/gemini-maintenance.py')
 patch_mod = load_mod('gemini_agy_patch_contract', 'scripts/gemini_agy_patch.py')
-assert patch_mod.AGY_DEFAULT_VERSION == '1.6.1'
-assert list(patch_mod.AGY_SUPPORTED) == ['1.6.1', '1.6.0', '1.5.31', '1.5.27', '1.5.20']
+assert patch_mod.AGY_DEFAULT_VERSION == '1.6.7'
+assert list(patch_mod.AGY_SUPPORTED) == ['1.6.7', '1.6.1', '1.6.0', '1.5.31', '1.5.27', '1.5.20']
 assert maint_mod.classify_agy.__module__ == host_mod.classify_agy.__module__ == 'gemini_agy_patch'
 import tempfile
 with tempfile.TemporaryDirectory(prefix='maint-drift-') as td:

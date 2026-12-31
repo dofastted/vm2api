@@ -878,6 +878,20 @@ pub fn request_has_native_document_options(req: &NormalizedFlatRequest) -> bool 
     })
 }
 
+pub fn request_has_heic_images(req: &NormalizedFlatRequest) -> bool {
+    req.items.iter().any(|item| {
+        let attachments = match &item.block {
+            FlatBlock::Media(media) => std::slice::from_ref(media),
+            FlatBlock::ToolResult { attachments, .. } => attachments.as_slice(),
+            _ => return false,
+        };
+        attachments.iter().any(|media| {
+            let mime = media.media_type.trim();
+            mime.eq_ignore_ascii_case("image/heic") || mime.eq_ignore_ascii_case("image/heif")
+        })
+    })
+}
+
 pub trait ClientStreamEncoder: Send {
     fn wire_protocol(&self) -> WireProtocol;
 

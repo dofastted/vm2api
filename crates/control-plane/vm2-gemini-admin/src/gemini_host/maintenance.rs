@@ -671,10 +671,10 @@ const PAYLOAD_ACTIONS: &[&str] = &["install", "repair", "update_cli", "update_na
 /// when an older bundle would do that wrongly or fail, e.g. a new `kin-egress` pin.
 /// `test/unit/gemini-host-bundle-compat.test.mjs` fails when the bundled files change and neither
 /// version was handled.
-pub(super) const MIN_HOST_BUNDLE_VERSION: &str = "2.0.288";
+pub(super) const MIN_HOST_BUNDLE_VERSION: &str = "2.0.291";
 /// Release that last changed any file of the host bundle. An older bundle that still meets the
 /// minimum keeps working and is synced on its own when it can be ([`super::host_sync`]).
-pub(super) const LATEST_HOST_BUNDLE_CHANGE: &str = "2.0.288";
+pub(super) const LATEST_HOST_BUNDLE_CHANGE: &str = "2.0.291";
 
 pub(super) const HOST_BUNDLE_OUTDATED: &str = "gemini_host_bundle_outdated";
 const HOST_BUNDLE_UPDATE_AVAILABLE: &str = "gemini_host_bundle_update_available";
@@ -832,7 +832,7 @@ mod tests {
         host: (Option<&str>, Option<&str>),
     ) -> (PanelAnswer, Vec<MaintenanceOp>) {
         let ops = Mutex::new(Vec::new());
-        let answer = handle(method, path, body.map(Ok), Some("2.0.290"), |op, _body| {
+        let answer = handle(method, path, body.map(Ok), Some("2.0.292"), |op, _body| {
             ops.lock().unwrap().push(op);
             let raw = snapshot(host.0, host.1);
             async move { Ok(raw) }
@@ -853,9 +853,9 @@ mod tests {
     async fn payload_jobs_need_a_host_bundle_of_the_minimum_version() {
         let outdated = json!([{"id": "host_bundle", "state": "warning", "code": "gemini_host_bundle_outdated"}]);
         for host in [
-            (Some("2.0.287"), Some("2.0.290")),
-            // Image-only upgrade: the host VERSION still says 2.0.287 too.
-            (Some("2.0.287"), Some("2.0.287")),
+            (Some("2.0.290"), Some("2.0.292")),
+            // Image-only upgrade: the host VERSION still says 2.0.290 too.
+            (Some("2.0.290"), Some("2.0.290")),
             // Host daemon too old to report any version.
             (None, None),
         ] {
@@ -869,28 +869,28 @@ mod tests {
             // GET must flag the same host and name the release to sync to.
             let (answer, _) = request("GET", MAINTENANCE_ROOT, None, host).await;
             let data = &answer.body["data"];
-            assert_eq!(data["control_plane_version"], "2.0.290");
+            assert_eq!(data["control_plane_version"], "2.0.292");
             assert_eq!(data["host_bundle_version"], json!(host.0));
             assert_eq!(data["checks"], outdated);
         }
-        let (status, ops) = submit("rollback", (Some("2.0.287"), None)).await;
+        let (status, ops) = submit("rollback", (Some("2.0.290"), None)).await;
         assert_eq!(status, 200);
         assert_eq!(ops, vec![MaintenanceOp::Jobs]);
 
-        let (status, ops) = submit("update_native", (Some("2.0.288"), Some("2.0.290"))).await;
+        let (status, ops) = submit("update_native", (Some("2.0.291"), Some("2.0.292"))).await;
         assert_eq!(status, 200);
         assert_eq!(ops, vec![MaintenanceOp::Status, MaintenanceOp::Jobs]);
         // A bundle at LATEST_HOST_BUNDLE_CHANGE needs no update even on a newer control plane.
-        let mut raw = snapshot(Some("2.0.288"), Some("2.0.290"));
+        let mut raw = snapshot(Some("2.0.291"), Some("2.0.292"));
         raw["checks"] = outdated;
         assert_eq!(
-            snapshot_view(&raw, Some("2.0.290")).unwrap()["checks"],
+            snapshot_view(&raw, Some("2.0.292")).unwrap()["checks"],
             json!([{"id": "host_bundle", "state": "pass", "code": null}])
         );
         // Between the two versions a bundle still works and only a hint is shown.
-        let reported = Value::from("2.0.288");
+        let reported = Value::from("2.0.291");
         assert_eq!(
-            host_bundle_verdict(Some(&reported), "2.0.288", "2.0.289"),
+            host_bundle_verdict(Some(&reported), "2.0.291", "2.0.292"),
             Some(HOST_BUNDLE_UPDATE_AVAILABLE)
         );
         let current = snapshot(Some(LATEST_HOST_BUNDLE_CHANGE), None);

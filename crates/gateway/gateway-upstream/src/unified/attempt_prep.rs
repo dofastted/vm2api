@@ -633,6 +633,7 @@ impl FailoverRunner {
             gateway_proto::wire::request_has_native_media_options(shared_flat);
         let has_native_document_options =
             gateway_proto::wire::request_has_native_document_options(shared_flat);
+        let has_heic_images = gateway_proto::wire::request_has_heic_images(shared_flat);
         let compat = &routing_snap.raw["compatibility"];
         let passthrough = slot_ctx.official_passthrough
             || (facts.client_origin.is_verified_official_cc()
@@ -1008,7 +1009,8 @@ impl FailoverRunner {
             && (gemini_attempt_is_zero_mode(slot_ctx, &draft, gemini_waf_cfg)
                 || has_pdf_media
                 || has_office_documents
-                || has_native_media_options)
+                || has_native_media_options
+                || has_heic_images)
         {
             let caps_path = if slot_ctx.account_id.is_empty() {
                 "/internal/v1/messages".to_owned()
@@ -1153,6 +1155,34 @@ impl FailoverRunner {
                     CanonicalStreamError {
                         code: "unsupported_media_type".into(),
                         message: "unsupported_media_type: agy 1.6.1 media options require a CRAGGemini worker advertising native_media_options_v1; target worker is too old or unavailable".to_owned(),
+                        status: 400,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    },
+                ));
+            }
+            if has_heic_images
+                && worker_caps.and_then(|caps| caps.native_heic_images_runtime_ready) != Some(true)
+            {
+                return Err((
+                    "unsupported_media_type",
+                    CanonicalStreamError {
+                        code: "unsupported_media_type".into(),
+                        message: "unsupported_media_type: target CRAGGemini worker lacks verified native_heic_images_runtime_ready=true for agy 1.6.5+ HEIC/HEIF images".to_owned(),
+                        status: 400,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    },
+                ));
+            }
+            if has_heic_images
+                && worker_caps.and_then(|caps| caps.native_heic_images_v1) != Some(true)
+            {
+                return Err((
+                    "unsupported_media_type",
+                    CanonicalStreamError {
+                        code: "unsupported_media_type".into(),
+                        message: "unsupported_media_type: HEIC/HEIF images require a CRAGGemini worker advertising native_heic_images_v1; target worker is too old or unavailable".to_owned(),
                         status: 400,
                         retryable: false,
                         is_context_length_exceeded: false,

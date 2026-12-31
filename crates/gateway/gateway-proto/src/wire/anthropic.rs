@@ -526,6 +526,10 @@ pub(crate) fn guess_image_media_type(url: &str) -> CompactString {
         CompactString::const_new("image/webp")
     } else if path.ends_with(".gif") {
         CompactString::const_new("image/gif")
+    } else if path.ends_with(".heic") {
+        CompactString::const_new("image/heic")
+    } else if path.ends_with(".heif") {
+        CompactString::const_new("image/heif")
     } else {
         CompactString::const_new("image/png")
     }
