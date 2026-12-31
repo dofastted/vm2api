@@ -38,3 +38,48 @@ export function useProxyHovered(hover: ProxyHover, id: string): boolean {
 export function useProxyHoverId(hover: ProxyHover): string {
   return useSyncExternalStore(hover.subscribe, hover.get)
 }
+
+export const PROXY_DESKTOP_ROW_HEIGHT = 56
+export const PROXY_MOBILE_ROW_HEIGHT = 124
+
+export type ProxyLocateRequest = { id: string; seq: number }
+
+export function consumeLocateRequest(
+  request: ProxyLocateRequest | null | undefined,
+  rows: readonly { id?: string }[],
+  handledSeqRef: { current: number }
+): number {
+  if (!request || request.seq <= handledSeqRef.current) return -1
+  const index = rows.findIndex((p) => p.id === request.id)
+  if (index < 0) return -1
+  handledSeqRef.current = request.seq
+  return index
+}
+
+type DragCleanupTarget = {
+  addEventListener: (type: string, fn: (e: Event) => void) => void
+  removeEventListener: (type: string, fn: (e: Event) => void) => void
+}
+
+export function bindVmDragCleanup(
+  target: DragCleanupTarget,
+  onClear: () => void
+): () => void {
+  const onEnd = () => onClear()
+  const onKeyDown = (e: Event) => {
+    if ((e as KeyboardEvent).key === 'Escape') onClear()
+  }
+  const onPointerMove = (e: Event) => {
+    if ((e as PointerEvent).buttons === 0) onClear()
+  }
+  target.addEventListener('dragend', onEnd)
+  target.addEventListener('drop', onEnd)
+  target.addEventListener('keydown', onKeyDown)
+  target.addEventListener('pointermove', onPointerMove)
+  return () => {
+    target.removeEventListener('dragend', onEnd)
+    target.removeEventListener('drop', onEnd)
+    target.removeEventListener('keydown', onKeyDown)
+    target.removeEventListener('pointermove', onPointerMove)
+  }
+}

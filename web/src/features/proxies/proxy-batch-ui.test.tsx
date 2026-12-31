@@ -9,7 +9,12 @@ import { ProxyBatchDialog } from './proxy-batch-dialog'
 import { proxyBatchPermissions } from './proxy-batch-model'
 import { ProxyEditDialog } from './proxy-edit-dialog'
 import { proxyMatchesAccount } from './proxy-gemini-seats'
-import { createProxyHover } from './proxy-hover'
+import {
+  bindVmDragCleanup,
+  consumeLocateRequest,
+  createProxyHover,
+  PROXY_DESKTOP_ROW_HEIGHT,
+} from './proxy-hover'
 import { ProxyList } from './proxy-list'
 import {
   ANTHROPIC_TEXT_CLS,
@@ -981,6 +986,12 @@ describe('Round-2 proxy UX and a11y fixes', () => {
     expect(mountedRows).toBeGreaterThan(0)
     expect(mountedRows).toBeLessThan(80)
     expect(html).toContain('1000 条')
+    expect(html).toContain(
+      'role="table" aria-label="代理列表" aria-rowcount="1001"'
+    )
+    expect(html).toContain('role="row" aria-rowindex="1"')
+    expect(html).toContain('role="row" aria-rowindex="2"')
+    expect(html).toContain('role="row" aria-rowindex="3"')
 
     const small = many.slice(0, 12)
     const smallHtml = wrap(
@@ -1009,5 +1020,56 @@ describe('Round-2 proxy UX and a11y fixes', () => {
       />
     )
     expect(smallHtml.match(/id="proxy-row-px-scale-/g)?.length).toBe(12)
+    expect(smallHtml).toContain('aria-rowcount="13"')
+    expect(smallHtml).toContain('aria-rowindex="13"')
+  })
+
+  it('waits for deferred rows to contain locate target and deduplicates by seq', () => {
+    const handledSeq = { current: 0 }
+    const req = { id: 'px-target', seq: 1 }
+    const filtered: VmProxySnap[] = [{ id: 'px-other' } as VmProxySnap]
+    const full: VmProxySnap[] = [
+      { id: 'px-other' } as VmProxySnap,
+      { id: 'px-target' } as VmProxySnap,
+    ]
+    expect(consumeLocateRequest(req, filtered, handledSeq)).toBe(-1)
+    expect(handledSeq.current).toBe(0)
+    expect(consumeLocateRequest(req, full, handledSeq)).toBe(1)
+    expect(handledSeq.current).toBe(1)
+    expect(consumeLocateRequest(req, full, handledSeq)).toBe(-1)
+    expect(PROXY_DESKTOP_ROW_HEIGHT).toBeGreaterThanOrEqual(52)
+  })
+
+  it('clears dragged VM on dragend, drop, Escape, and button-released pointermove', () => {
+    const listeners = new Map<string, Set<(e: Event) => void>>()
+    const target = {
+      addEventListener: (type: string, fn: (e: Event) => void) => {
+        const set = listeners.get(type) ?? new Set()
+        set.add(fn)
+        listeners.set(type, set)
+      },
+      removeEventListener: (type: string, fn: (e: Event) => void) => {
+        listeners.get(type)?.delete(fn)
+      },
+    }
+    const emit = (type: string, init: Record<string, unknown> = {}) => {
+      for (const fn of listeners.get(type) ?? []) fn(init as unknown as Event)
+    }
+    const onClear = vi.fn()
+    const detach = bindVmDragCleanup(target, onClear)
+
+    emit('pointermove', { buttons: 1 })
+    emit('keydown', { key: 'a' })
+    expect(onClear).not.toHaveBeenCalled()
+
+    emit('pointermove', { buttons: 0 })
+    emit('keydown', { key: 'Escape' })
+    emit('dragend')
+    emit('drop')
+    expect(onClear).toHaveBeenCalledTimes(4)
+
+    detach()
+    emit('dragend')
+    expect(onClear).toHaveBeenCalledTimes(4)
   })
 })

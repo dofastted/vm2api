@@ -52,7 +52,7 @@ import {
   proxyInGeminiFilter,
   proxyPageGeminiSeats,
 } from './proxy-gemini-seats'
-import { createProxyHover } from './proxy-hover'
+import { bindVmDragCleanup, createProxyHover } from './proxy-hover'
 import { ProxyImpact } from './proxy-impact'
 import { ProxyImportPanel } from './proxy-import-panel'
 import { ProxyList } from './proxy-list'
@@ -175,6 +175,10 @@ export function ProxiesPage() {
   useEffect(() => {
     if (drawer.open && drawer.kind === 'settings') setManageLoaded(true)
   }, [drawer.open, drawer.kind])
+  useEffect(() => {
+    if (!dragVm) return
+    return bindVmDragCleanup(window, () => setDragVm(''))
+  }, [dragVm])
   const deferredQuery = useDeferredValue(query.trim().toLowerCase())
 
   const list = useMemo(() => px.data?.proxies || [], [px.data?.proxies])

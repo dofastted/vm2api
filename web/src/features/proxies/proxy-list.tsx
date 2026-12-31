@@ -34,7 +34,13 @@ import {
 import type { GeminiSeats } from '@/features/import/gemini-operations'
 import type { ProxyBatchSelection } from './proxy-batch-model'
 import { proxyInGeminiFilter } from './proxy-gemini-seats'
-import type { ProxyHover } from './proxy-hover'
+import {
+  consumeLocateRequest,
+  PROXY_DESKTOP_ROW_HEIGHT,
+  PROXY_MOBILE_ROW_HEIGHT,
+  type ProxyHover,
+  type ProxyLocateRequest,
+} from './proxy-hover'
 import {
   PROXY_ROW_GRID,
   PROXY_ROW_GRID_SELECT,
@@ -138,7 +144,7 @@ export function ProxyList({
   gemini?: GeminiSeats | null
   geminiFilter?: boolean
   onGeminiFilter?: (on: boolean) => void
-  locateRequest?: { id: string; seq: number } | null
+  locateRequest?: ProxyLocateRequest | null
 }) {
   const searchRef = useRef<HTMLInputElement>(null)
   const isMobile = useIsMobile()
@@ -173,21 +179,25 @@ export function ProxyList({
     rowIds.length > 0 && selectedVisibleCount === rowIds.length
   const someVisibleSelected = selectedVisibleCount > 0 && !allVisibleSelected
   const virtualized = rows.length > LIST_VIRTUALIZE_THRESHOLD
+  const handledLocateSeqRef = useRef(0)
 
   useEffect(() => {
-    if (!locateRequest || virtualized) return
+    if (virtualized) return
+    const index = consumeLocateRequest(locateRequest, rows, handledLocateSeqRef)
+    if (index < 0 || !locateRequest) return
+    const targetId = locateRequest.id
     const frame = requestAnimationFrame(() => {
-      const el = document.getElementById(`proxy-row-${locateRequest.id}`)
+      const el = document.getElementById(`proxy-row-${targetId}`)
       if (!el) return
       const reduce = window.matchMedia('(prefers-reduced-motion: reduce)')
       el.scrollIntoView({
         block: 'center',
         behavior: reduce.matches ? 'auto' : 'smooth',
       })
-      hover.set(locateRequest.id)
+      hover.set(targetId)
     })
     return () => cancelAnimationFrame(frame)
-  }, [locateRequest, virtualized, hover])
+  }, [locateRequest, rows, virtualized, hover])
 
   // `/` 聚焦搜索，和日志页、命令面板的习惯一致；输入框里按 `/` 不拦截。
   useEffect(() => {
@@ -348,10 +358,11 @@ export function ProxyList({
       {batchBar}
 
       {rows.length ? (
-        <div role='table' aria-label='代理列表'>
+        <div role='table' aria-label='代理列表' aria-rowcount={rows.length + 1}>
           <div role='rowgroup'>
             <div
               role='row'
+              aria-rowindex={1}
               className={cn(
                 'hidden border-b bg-muted/30 px-4 py-1 text-[11px] font-medium text-muted-foreground',
                 selection ? PROXY_ROW_GRID_SELECT : PROXY_ROW_GRID
@@ -420,8 +431,11 @@ export function ProxyList({
           {virtualized ? (
             <ProxyVirtualRows
               rows={rows}
-              rowHeight={isMobile ? 124 : 44}
+              rowHeight={
+                isMobile ? PROXY_MOBILE_ROW_HEIGHT : PROXY_DESKTOP_ROW_HEIGHT
+              }
               locateRequest={locateRequest}
+              handledLocateSeqRef={handledLocateSeqRef}
               hover={hover}
               render={(p, index, measure) => (
                 <ProxyRow
@@ -438,6 +452,7 @@ export function ProxyList({
                   actions={actions}
                   rowRef={measure}
                   dataIndex={index}
+                  rowIndex={index + 2}
                   selected={
                     selection
                       ? selection.selectedIds.has(p.id || '')
@@ -449,7 +464,7 @@ export function ProxyList({
             />
           ) : (
             <ul role='rowgroup' className='divide-y divide-border/60'>
-              {rows.map((p) => (
+              {rows.map((p, index) => (
                 <ProxyRow
                   gemini={gemini}
                   key={p.id}
@@ -462,6 +477,7 @@ export function ProxyList({
                   dragVm={dragVm}
                   pending={pending}
                   actions={actions}
+                  rowIndex={index + 2}
                   selected={
                     selection
                       ? selection.selectedIds.has(p.id || '')
@@ -510,12 +526,14 @@ function ProxyVirtualRows({
   rows,
   rowHeight,
   locateRequest,
+  handledLocateSeqRef,
   hover,
   render,
 }: {
   rows: VmProxySnap[]
   rowHeight: number
-  locateRequest?: { id: string; seq: number } | null
+  locateRequest?: ProxyLocateRequest | null
+  handledLocateSeqRef: { current: number }
   hover: ProxyHover
   render: (
     proxy: VmProxySnap,
@@ -535,13 +553,11 @@ function ProxyVirtualRows({
   })
   const virtualizerRef = useRef(virtualizer)
   virtualizerRef.current = virtualizer
-  const rowsRef = useRef(rows)
-  rowsRef.current = rows
 
   useEffect(() => {
-    if (!locateRequest) return
-    const index = rowsRef.current.findIndex((p) => p.id === locateRequest.id)
-    if (index < 0) return
+    const index = consumeLocateRequest(locateRequest, rows, handledLocateSeqRef)
+    if (index < 0 || !locateRequest) return
+    const targetId = locateRequest.id
     const frame = requestAnimationFrame(() => {
       const reduce =
         typeof window !== 'undefined' &&
@@ -550,10 +566,10 @@ function ProxyVirtualRows({
         align: 'center',
         behavior: reduce ? 'auto' : 'smooth',
       })
-      hover.set(locateRequest.id)
+      hover.set(targetId)
     })
     return () => cancelAnimationFrame(frame)
-  }, [locateRequest, hover])
+  }, [locateRequest, rows, handledLocateSeqRef, hover])
 
   const items = virtualizer.getVirtualItems()
   const total = virtualizer.getTotalSize()

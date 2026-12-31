@@ -173,6 +173,7 @@ export const ProxyRow = memo(function ProxyRow({
   onToggleSelect,
   rowRef,
   dataIndex,
+  rowIndex,
 }: {
   proxy: ProxyPoolRow
   vms: Vm[]
@@ -189,6 +190,7 @@ export const ProxyRow = memo(function ProxyRow({
   gemini?: GeminiSeats | null
   rowRef?: (el: HTMLLIElement | null) => void
   dataIndex?: number
+  rowIndex?: number
 }) {
   const id = proxy.id || ''
   const { onBind, onUnbind, onProbe } = actions
@@ -253,6 +255,7 @@ export const ProxyRow = memo(function ProxyRow({
       }}
       onDrop={(e) => {
         setOver(false)
+        actions.onVmDragChange('')
         const vmId = e.dataTransfer.getData(VM_DRAG_TYPE)
         if (!accepts || !vmId || !onBind) return
         e.preventDefault()
@@ -275,6 +278,7 @@ export const ProxyRow = memo(function ProxyRow({
     >
       <div
         role='row'
+        aria-rowindex={rowIndex}
         className={cn(
           'flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-1.5 pointer-coarse:min-h-12 pointer-coarse:py-2.5',
           selectable ? PROXY_ROW_GRID_SELECT : PROXY_ROW_GRID
