@@ -78,6 +78,7 @@ struct WaitablePoolPlan {
     s_key: ScopedSessionKey,
     continuing_node: Option<NodeKey>,
     own_continuing_node: Option<NodeKey>,
+    own_stick_stood_in: bool,
     preserve_machine_home: bool,
     machine_home_key: Option<NodeKey>,
     borrow_session_pin: bool,

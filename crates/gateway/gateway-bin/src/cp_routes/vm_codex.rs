@@ -1746,6 +1746,28 @@ fn probe_runtime_record(
     let usage_updated_at = same_account
         .and_then(|r| r.usage_updated_at.clone())
         .max(Some(now_iso));
+    let used_5h_pct = quota
+        .and_then(|q| q.get("used_5h_percent"))
+        .and_then(Value::as_f64);
+    let used_7d_pct = quota
+        .and_then(|q| q.get("used_7d_percent"))
+        .and_then(Value::as_f64);
+    let reset_5h_at = quota
+        .and_then(|q| q.get("reset_5h_at"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let reset_7d_at = quota
+        .and_then(|q| q.get("reset_7d_at"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let window_history = vm2_sched_helpers::dataplane::window::roll_codex_window_history(
+        same_account.and_then(|r| r.window_history.as_ref()),
+        used_5h_pct,
+        reset_5h_at.as_deref(),
+        used_7d_pct,
+        reset_7d_at.as_deref(),
+        now_ms.min(wall_now_ms) as f64,
+    );
     CodexSlotRuntimeRecord {
         vm_id: vm_id.to_owned(),
         chatgpt_account_id: codex_ref
@@ -1775,21 +1797,11 @@ fn probe_runtime_record(
         extra: extra_val,
         credits: merged.credits,
         reset_credits: Some(reset_credits.clone()),
-        window_history: same_account.and_then(|r| r.window_history.clone()),
-        used_5h_pct: quota
-            .and_then(|q| q.get("used_5h_percent"))
-            .and_then(Value::as_f64),
-        used_7d_pct: quota
-            .and_then(|q| q.get("used_7d_percent"))
-            .and_then(Value::as_f64),
-        reset_5h_at: quota
-            .and_then(|q| q.get("reset_5h_at"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        reset_7d_at: quota
-            .and_then(|q| q.get("reset_7d_at"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        window_history,
+        used_5h_pct,
+        used_7d_pct,
+        reset_5h_at,
+        reset_7d_at,
         limited_until_ms: same_account.and_then(|r| r.limited_until_ms),
         temp_unschedulable_until_ms: same_account.and_then(|r| r.temp_unschedulable_until_ms),
         temp_unschedulable_reason: same_account.and_then(|r| r.temp_unschedulable_reason.clone()),
@@ -1887,11 +1899,13 @@ async fn persist_quota_snapshot_and_runtime(
 
     // The row lands under the same rule, read and written under its row lock so a concurrent
     // write-behind of a passive frame is neither lost nor overwritten.
+    let mut rolled_window = false;
     let merged = cp
         .vm2_store
         .codex_slot_runtime()
         .merge_with(vm_id, &grant, |existing| {
-            Some(probe_runtime_record(
+            let before_hist = existing.as_ref().and_then(|r| r.window_history.clone());
+            let next = probe_runtime_record(
                 vm_id,
                 Some(&patched),
                 existing,
@@ -1903,7 +1917,13 @@ async fn persist_quota_snapshot_and_runtime(
                 email,
                 now_ms,
                 cp.vm_store.now_ms(),
-            ))
+            );
+            rolled_window = !vm2_sched_helpers::dataplane::window::rolled_prev_windows(
+                before_hist.as_ref(),
+                next.window_history.as_ref(),
+            )
+            .is_empty();
+            Some(next)
         })
         .await;
     match merged {
@@ -1911,7 +1931,15 @@ async fn persist_quota_snapshot_and_runtime(
             if committed.value().is_none() {
                 return Err(stale());
             }
+            let saved_rec = committed.value().clone();
             committed.publish(cp.vm2_store.cache().as_ref());
+            if rolled_window && let Some(saved) = saved_rec {
+                vm2_panel::slot_usage::spawn_seal_codex_runtime(
+                    cp.vm2_store.clone(),
+                    saved,
+                    cp.vm_store.now_ms(),
+                );
+            }
         }
         Err(e) => {
             tracing::warn!(

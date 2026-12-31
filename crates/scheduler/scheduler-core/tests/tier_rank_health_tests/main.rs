@@ -88,6 +88,12 @@ async fn queue_wake_rechecks_host_memory_pressure() {
 }
 
 #[tokio::test]
+async fn single_node_and_pool_queue_wake_on_own_home_preserves_stood_in() {
+    queue_lease_and_idempotency::single_node_and_pool_queue_wake_on_own_home_preserves_stood_in()
+        .await;
+}
+
+#[tokio::test]
 async fn max_rpm_enforced_within_60s_window() {
     ranking_and_swrr::max_rpm_enforced_within_60s_window().await;
 }

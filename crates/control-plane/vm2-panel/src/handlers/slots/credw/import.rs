@@ -80,7 +80,9 @@ fn opt_nonempty(v: Option<&Value>) -> Option<String> {
 
 fn looks_like_claude_secret(s: &str) -> bool {
     let t = s.trim();
-    t.len() >= 7 && t[..7].eq_ignore_ascii_case("sk-ant-")
+    t.as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"sk-ant-"))
 }
 
 /// True when the Codex import payload explicitly supplies only a refresh_token (requiring an
@@ -669,5 +671,11 @@ mod tests {
         assert!(looks_like_claude_secret("  sk-ant-sid01-xxx "));
         assert!(!looks_like_claude_secret("eyJhbGciOiJSUzI1NiJ9"));
         assert!(!looks_like_claude_secret("rt_valid_token"));
+    }
+
+    #[test]
+    fn looks_like_claude_secret_utf8_multibyte_does_not_panic() {
+        assert!(!looks_like_claude_secret("中文密钥测试"));
+        assert!(looks_like_claude_secret("sk-ant-api03-test"));
     }
 }

@@ -10,6 +10,7 @@ pub mod backup_records;
 pub mod cluster_nodes;
 pub mod codex_slot_runtime;
 pub mod credential_lifecycles;
+pub mod credential_window_summaries;
 pub mod evidence_files;
 pub mod gemini_owners;
 pub mod groups;

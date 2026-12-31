@@ -76,12 +76,14 @@ import { ActiveVmBadge } from './active-vm-badge'
 import { AutoStopBadge } from './auto-stop-badge'
 import { ClaudeResetActions } from './claude-reset-actions'
 import { CredentialLifecycleStrip } from './credential-lifecycle-panel'
+import { VmCycleComparisonCompact } from './detail-cycle-comparison'
 import { GeminiRowDetailQuota } from './gemini-account-quota'
 import { HealthScopePills } from './health-status-badges'
 import { NodeChip } from './node-chip'
 import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import {
   vmHealthQueryOptions,
+  vmQueryOptions,
   vmsListQueryOptions,
   type VmHealthRange,
 } from './queries'
@@ -454,6 +456,12 @@ function GeminiGroups({ vm, now }: { vm: Vm; now: number }) {
 function QuotaSection({ vm, now }: { vm: Vm; now: number }) {
   const quota = slotQuota(vm, now)
   const all = vmWindows(vm, now)
+  const detailQ = useQuery({
+    ...vmQueryOptions(vm.id),
+    enabled: Boolean(vm.id && vm.has_token && !vm.gemini && !vm.siwc),
+    staleTime: 30_000,
+    retry: false,
+  })
   // Gemini 有模型系列读数时，没探测到的 5H/7D 窗口不再单列。
   const byFamily =
     quota.kind === 'readings' &&
@@ -485,6 +493,14 @@ function QuotaSection({ vm, now }: { vm: Vm; now: number }) {
           ) : null}
         </>
       )}
+      {!vm.gemini && !vm.siwc && vm.has_token ? (
+        <VmCycleComparisonCompact
+          vm={detailQ.data?.vm ?? vm}
+          billing={detailQ.data?.billing}
+          now={now}
+          loading={detailQ.isLoading}
+        />
+      ) : null}
       <div className='mt-3 grid gap-2'>
         <ClaudeQuotaObservations vm={vm} now={now} />
         {vm.gemini || isCodexVm(vm) ? (

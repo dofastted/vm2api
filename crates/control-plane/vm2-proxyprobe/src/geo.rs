@@ -239,7 +239,10 @@ fn geo_transport(msg: &str) -> String {
 
 /// `String(proxyUrl).replace(/^socks5:/i, 'socks5h:')`.
 fn replace_socks5(u: &str) -> String {
-    if u.len() >= 7 && u[..7].eq_ignore_ascii_case("socks5:") {
+    if u.as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"socks5:"))
+    {
         format!("socks5h:{}", &u[7..])
     } else {
         u.to_string()
@@ -543,4 +546,18 @@ pub async fn lookup_proxy_geo_v6(
     let mut geo = r["geo"].clone();
     geo["ip"] = Value::String(ip);
     ok_geo(geo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_socks5_utf8_multibyte_does_not_panic() {
+        assert_eq!(replace_socks5("中文代理"), "中文代理");
+        assert_eq!(
+            replace_socks5("SOCKS5://1.2.3.4:1080"),
+            "socks5h://1.2.3.4:1080"
+        );
+    }
 }

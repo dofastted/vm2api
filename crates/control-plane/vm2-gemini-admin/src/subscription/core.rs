@@ -2501,8 +2501,12 @@ impl GeminiCragSubscription {
                 "宿主机文件描述符耗尽（EMFILE/ENFILE），Gemini 许可进程无法启动；请重启 vm2api-gemini 服务并检查 Unix 控制连接池是否泄漏。",
             );
         }
-        if let Some(c @ ("gemini_sandbox_apparmor_restricted" | "gemini_sandbox_unavailable")) =
-            code
+        if let Some(
+            c @ ("gemini_sandbox_apparmor_restricted"
+            | "gemini_sandbox_unavailable"
+            | "gemini_crag_host_dir_permission_denied"
+            | "gemini_crag_host_dir_missing"),
+        ) = code
         {
             let m = crate::gemini_host::host_tables::host_error(c).map_or("", |(_, m)| m);
             return deny(503, c, m);
@@ -2534,11 +2538,23 @@ impl Drop for BusyGuard<'_> {
 #[async_trait]
 impl crate::collab::GeminiSubscriptionApi for GeminiCragSubscription {
     async fn ensure_environment_seat(&self, env_id: &str, env: &Value) -> bool {
+        self.ensure_environment_seat_detail(env_id, env).await.0
+    }
+
+    async fn ensure_environment_seat_detail(
+        &self,
+        env_id: &str,
+        env: &Value,
+    ) -> (bool, Option<String>) {
         let env = if env.is_null() { None } else { Some(env) };
-        GeminiCragSubscription::ensure_environment_seat(self, env_id, env, None)
-            .await
-            .get("bound")
-            == Some(&Value::Bool(true))
+        let res = GeminiCragSubscription::ensure_environment_seat(self, env_id, env, None).await;
+        let bound = res.get("bound") == Some(&Value::Bool(true));
+        let error_code = res
+            .get("error_code")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        (bound, error_code)
     }
 
     async fn release_environment(

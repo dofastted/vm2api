@@ -295,7 +295,7 @@ impl FailoverRunner {
         &self,
         hop_request_id: &mut Option<String>,
         codex_http_fallback: &mut super::codex_ws_fallback::CodexHttpFallback,
-        gemini_session_turn_busy: &mut bool,
+        gemini_turn_meta: &mut crate::craggemini_client::GeminiTurnDispatchMeta,
         ctx: &UnifiedRequestContext,
         inbound: &ParsedInbound,
         draft: &AttemptDraft,
@@ -327,7 +327,7 @@ impl FailoverRunner {
         GatewayError,
     > {
         use gateway_platform::gemini_native::GeminiPromptPayload;
-        *gemini_session_turn_busy = false;
+        *gemini_turn_meta = crate::craggemini_client::GeminiTurnDispatchMeta::default();
         codex_http_fallback.begin_attempt();
         // The upstream can take minutes to send headers. Publish the built request's
         // identity now, then let the response refine it (notably on Gemini).
@@ -1228,7 +1228,7 @@ impl FailoverRunner {
                         turn_binding,
                         turn_sessions,
                         defer_maintenance,
-                        Some(gemini_session_turn_busy),
+                        Some(gemini_turn_meta),
                     )
                     .await;
                 *hop_request_id = outbound
@@ -1275,7 +1275,7 @@ impl FailoverRunner {
                             turn_binding,
                             turn_sessions,
                             defer_maintenance,
-                            Some(gemini_session_turn_busy),
+                            Some(gemini_turn_meta),
                         )
                         .await;
                     *hop_request_id = outbound

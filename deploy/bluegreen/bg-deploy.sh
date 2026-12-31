@@ -140,7 +140,8 @@ if [[ ! $BG_RESTART_GRACE =~ ^(0|[1-9][0-9]*)$ ]]; then
   if [[ ${1:-} == --status ]]; then echo "$bad_grace" >&2; else log "$bad_grace" || true; fi
   BG_RESTART_GRACE=100
 fi
-hap() { echo "$1" | socat - "UNIX-CONNECT:$BG_HAPROXY_SOCK"; }
+# 用 here-string 而非 `echo | socat`：--status 不忽略 SIGPIPE，socat 提前退出时 echo 写断开管道会在 pipefail 下返回 141
+hap() { socat - "UNIX-CONNECT:$BG_HAPROXY_SOCK" <<<"$1"; }
 hap_set() {
   # socat can exit 0 even when HAProxy rejects the command. Success is silent.
   local reply
@@ -209,7 +210,11 @@ ready_for_traffic() {
   esac
   return 0
 }
-role() { { healthz "$1" || true; } | sed -n 's/.*"role":"\([a-z]*\)".*/\1/p'; }
+role() {
+  local out
+  out=$(healthz "$1") || return 0
+  sed -n 's/.*"role":"\([a-z]*\)".*/\1/p' <<<"$out"
+}
 alive() { [[ $(docker inspect -f '{{.State.Running}}' "$(cname "$1")" 2>/dev/null) == true ]]; }
 log_has() { # log_has <container> <since> <regex>
   # 先读完再匹配：`docker logs | grep -q` 在 pipefail 下，匹配行之后还有大段输出时 grep 提前退出，

@@ -2425,9 +2425,17 @@ fn message_blocks(message: &Value) -> Option<&Vec<Value>> {
 pub fn normalize_claude_dotted_model_alias(raw: &str) -> std::borrow::Cow<'_, str> {
     let bare_start = raw.rfind('/').map_or(0, |idx| idx + 1);
     let bare = &raw[bare_start..];
-    let claude_offset = if bare.len() >= 7 && bare[..7].eq_ignore_ascii_case("claude-") {
+    let claude_offset = if bare
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"claude-"))
+    {
         bare_start
-    } else if bare.len() >= 17 && bare[..17].eq_ignore_ascii_case("anthropic.claude-") {
+    } else if bare
+        .as_bytes()
+        .get(..17)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"anthropic.claude-"))
+    {
         bare_start + 10
     } else {
         return std::borrow::Cow::Borrowed(raw);

@@ -470,6 +470,44 @@ test('bg-deploy.sh --status works with a bad BG_RESTART_GRACE and writes nothing
   assert.equal(fs.existsSync(path.join(project, 'bluegreen', 'deploy.log')), false)
 })
 
+test('bg-deploy.sh --status does not hit SIGPIPE when socat exits without reading stdin and preserves socat exit status', (t) => {
+  const { bin, project, env } = bgDeployStubs(t)
+  fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'blue\n')
+  // Exceed the OS pipe buffer (64 KiB on Linux/macOS) while staying under Linux MAX_ARG_STRLEN (128 KiB):
+  // `echo "$1" | socat` blocks and deterministically dies with SIGPIPE (141) when socat exits unread.
+  const largeBackend = 'a'.repeat(80_000)
+
+  fs.writeFileSync(path.join(bin, 'socat'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  const unreadOk = spawnSync('bash', [BG_DEPLOY, '--status'], {
+    env: { ...env, BG_HAPROXY_BACKEND: largeBackend },
+    encoding: 'utf8',
+    timeout: 60_000,
+  })
+  assert.equal(unreadOk.status, 0, unreadOk.stderr)
+  assert.match(unreadOk.stdout, /^active=blue /)
+
+  fs.writeFileSync(path.join(bin, 'socat'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+  const unreadFail = spawnSync('bash', [BG_DEPLOY, '--status'], {
+    env: { ...env, BG_HAPROXY_BACKEND: largeBackend },
+    encoding: 'utf8',
+    timeout: 60_000,
+  })
+  assert.equal(unreadFail.status, 1, unreadFail.stderr)
+
+  fs.writeFileSync(
+    path.join(bin, 'socat'),
+    '#!/usr/bin/env bash\nread -r cmd\n[[ $cmd == "show servers state app" ]] || exit 2\nprintf "1\\n# header\\n3 app 1 blue 127.0.0.1 2 0\\n"\n',
+    { mode: 0o755 },
+  )
+  const withState = spawnSync('bash', [BG_DEPLOY, '--status'], {
+    env,
+    encoding: 'utf8',
+    timeout: 60_000,
+  })
+  assert.equal(withState.status, 0, withState.stderr)
+  assert.match(withState.stdout, /^haproxy blue admin_state=0 op_state=2$/m)
+})
+
 test('bg-deploy.sh --restart brings the old container back when the new one cannot be created', (t) => {
   const { state, project, env } = bgDeployStubs(t)
   fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'blue\n')

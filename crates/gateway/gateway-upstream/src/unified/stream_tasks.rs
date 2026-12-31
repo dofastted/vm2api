@@ -179,6 +179,9 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) pending_read: Option<quota_reads::PendingRead>,
     pub(super) raw_persona_hide: Option<PersonaHideConfig>,
     pub(super) guard_400: Option<super::refusal::Upstream400Guard>,
+    pub(super) pre_dispatch_gate: Arc<dyn gateway_risk::PreDispatchGate>,
+    pub(super) inbound_proto: WireProtocol,
+    pub(super) risk_platform: Option<&'static str>,
     pub(super) inbound_json: Option<Arc<Value>>,
     pub(super) resume_session_key_clone: Option<String>,
     pub(super) slot_id_str: String,
@@ -251,6 +254,9 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         pending_read,
         raw_persona_hide,
         guard_400,
+        pre_dispatch_gate,
+        inbound_proto,
+        risk_platform,
         inbound_json,
         resume_session_key_clone,
         slot_id_str,
@@ -646,6 +652,20 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         .map(str::to_owned)
         .or(telemetry.observed_stop_reason)
         .or_else(|| mid_stream_refusal.then(|| "refusal".to_owned()));
+    if !mid_stream_refusal {
+        super::refusal::maybe_report_safe_jev_200_policy_stop(
+            pre_dispatch_gate.as_ref(),
+            &ctx_clone,
+            inbound_proto,
+            risk_platform,
+            target_channel,
+            inbound_json.as_ref(),
+            None,
+            stop_reason.as_deref(),
+            None,
+            extra_billing.stop_details_category.as_deref(),
+        );
+    }
     if matches!(
         target_channel,
         TargetChannel::CcNativeCrag
@@ -861,6 +881,9 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) base_dirs: Vec<SystemDirective>,
     pub(super) base_tools: Vec<FlatToolDef>,
     pub(super) guard_400: Option<super::refusal::Upstream400Guard>,
+    pub(super) pre_dispatch_gate: Arc<dyn gateway_risk::PreDispatchGate>,
+    pub(super) inbound_proto: WireProtocol,
+    pub(super) risk_platform: Option<&'static str>,
     pub(super) inbound_json: Option<Arc<Value>>,
     pub(super) quota_hdrs: Option<QuotaHeaders>,
     pub(super) resume_session_key_clone: Option<String>,
@@ -1262,6 +1285,9 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         base_dirs,
         base_tools,
         mut guard_400,
+        pre_dispatch_gate,
+        inbound_proto,
+        risk_platform,
         inbound_json,
         quota_hdrs,
         resume_session_key_clone,
@@ -2324,6 +2350,20 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         .is_some_and(|v| v.is_policy_refusal);
     // The Anthropic decoder holds `Stop` back until `message_stop`, which a truncated stream lacks.
     saw_refusal |= truncated && decoder.has_pending_refusal();
+    if !mid_stream_refusal {
+        super::refusal::maybe_report_safe_jev_200_policy_stop(
+            pre_dispatch_gate.as_ref(),
+            &ctx_clone,
+            inbound_proto,
+            risk_platform,
+            target_channel,
+            inbound_json.as_ref(),
+            saw_refusal.then_some(&super::FlatStopReason::Refusal),
+            observed_stop_reason.as_deref(),
+            decoder.gemini_raw_finish_reason(),
+            decoder.stop_details_category().as_deref(),
+        );
+    }
     // A refused stream cut off without an error frame is still a refusal, not an account fault.
     let ended_as_refusal = mid_stream_refusal
         || (truncated

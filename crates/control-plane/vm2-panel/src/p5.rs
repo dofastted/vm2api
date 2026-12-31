@@ -11,6 +11,7 @@ use std::sync::Arc;
 use vm2_review::jev::builtins::JevBuiltins;
 use vm2_review::jev::config::JevConfig;
 use vm2_review::jev::health::TargetSnapshot;
+use vm2_review::jev::safe_jev_feedback::SafeJevFeedbackStats;
 use vm2_risk::writer::RiskWriter;
 use vm2_store::Store;
 
@@ -22,6 +23,10 @@ pub trait JevRuntime: Send + Sync {
     fn health(&self) -> Vec<TargetSnapshot>;
     /// `jevUsageStorageErrors()`.
     fn usage_storage_errors(&self) -> u64;
+    /// Safe-JEV upstream-rejection feedback delivery counters.
+    fn safe_jev_feedback_stats(&self) -> SafeJevFeedbackStats {
+        SafeJevFeedbackStats::default()
+    }
 }
 
 impl JevRuntime for vm2_review::jev::client::JevClient {
@@ -33,6 +38,9 @@ impl JevRuntime for vm2_review::jev::client::JevClient {
     }
     fn usage_storage_errors(&self) -> u64 {
         self.usage().storage_errors()
+    }
+    fn safe_jev_feedback_stats(&self) -> SafeJevFeedbackStats {
+        self.feedback().stats()
     }
 }
 

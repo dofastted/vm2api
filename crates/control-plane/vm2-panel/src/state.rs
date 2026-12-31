@@ -37,6 +37,8 @@ pub struct PanelInner {
     pub sessions: SessionService,
     pub two_factor: TwoFactorService,
     pub users: Arc<dyn UserStore>,
+    /// Existing settings key/value storage shared by panel handlers and 2FA.
+    pub settings: Arc<dyn SettingsStore>,
     pub login_guard: LoginGuard,
     pub rate_limiter: RateLimiter,
     pub lifecycle: Lifecycle,
@@ -333,6 +335,7 @@ impl PanelStateBuilder {
     pub fn build(self) -> PanelState {
         let cfg = self.config;
         let db_secret = db_secret_from_env(&cfg.env);
+        let settings = self.settings;
         let prefixes = self
             .extension
             .as_ref()
@@ -349,8 +352,9 @@ impl PanelStateBuilder {
             extension: self.extension,
             cors: CorsPolicy::from_env(&cfg.env),
             sessions,
-            two_factor: TwoFactorService::new(self.settings, db_secret),
+            two_factor: TwoFactorService::new(settings.clone(), db_secret),
             users: self.users,
+            settings,
             login_guard: LoginGuard::new(),
             rate_limiter: RateLimiter::new(cfg.rate_capacity, cfg.rate_refill_per_sec, None),
             lifecycle: Lifecycle::new(),

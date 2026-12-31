@@ -14,6 +14,11 @@ import { VmPackageImportCard } from './vm-package-card'
 const OnboardFlow = lazy(() =>
   import('./onboard-flow').then((m) => ({ default: m.OnboardFlow }))
 )
+const AccountImportFlow = lazy(() =>
+  import('./account-import-flow').then((m) => ({
+    default: m.AccountImportFlow,
+  }))
+)
 const GeminiEnvironments = lazy(() =>
   import('./gemini-environments').then((m) => ({
     default: m.GeminiEnvironments,
@@ -26,7 +31,7 @@ const SiwcBatch = lazy(() =>
   import('./siwc-batch').then((m) => ({ default: m.SiwcBatch }))
 )
 
-const ADMIN_TABS = ['gemini', 'codex', 'siwc']
+const ADMIN_TABS = ['account', 'gemini', 'codex', 'siwc']
 
 export function ImportPage() {
   const me = useQuery(meQueryOptions())
@@ -55,7 +60,22 @@ export function ImportPage() {
   }, [onboardActive, onboardVisited])
   const onboardMounted = onboardVisited || onboardActive
   // 打开过就不卸载：切走再回来，已生成的授权链接还在。
-  const [siwcVisited, setSiwcVisited] = useState(false)
+  const siwcActive = activeTab === 'siwc'
+  const [siwcVisited, setSiwcVisited] = useState(siwcActive)
+  useEffect(() => {
+    if (siwcActive && !siwcVisited) {
+      setSiwcVisited(true)
+    }
+  }, [siwcActive, siwcVisited])
+  const siwcMounted = siwcVisited || siwcActive
+  const accountActive = activeTab === 'account'
+  const [accountVisited, setAccountVisited] = useState(accountActive)
+  useEffect(() => {
+    if (accountActive && !accountVisited) {
+      setAccountVisited(true)
+    }
+  }, [accountActive, accountVisited])
+  const accountMounted = accountVisited || accountActive
   const dash = useQuery({
     ...dashboardQueryOptions(),
     enabled: onboardMounted,
@@ -63,19 +83,21 @@ export function ImportPage() {
   return (
     <PageHeader
       title={VIEW_TITLES.import}
-      description='从一台空槽到可调度：建槽、绑出口、导入账号、初装。'
+      description='支持账号级 OAuth 自动回填或全项手动配置导入，以及按步骤上线一台槽位。'
     >
       <Tabs
         value={activeTab}
         onValueChange={(nextTab) => {
           if (nextTab === 'onboard') setOnboardVisited(true)
           if (nextTab === 'siwc') setSiwcVisited(true)
+          if (nextTab === 'account') setAccountVisited(true)
           setSelected({ requested, tab: nextTab })
         }}
         className='max-w-6xl gap-6'
       >
-        <TabsList>
+        <TabsList className='h-auto flex-wrap justify-start'>
           <TabsTrigger value='onboard'>上线一台</TabsTrigger>
+          {isAdmin ? <TabsTrigger value='account'>账号导入</TabsTrigger> : null}
           <TabsTrigger value='package'>导入 JSON 包</TabsTrigger>
           {isAdmin ? <TabsTrigger value='codex'>Codex 批量</TabsTrigger> : null}
           {isAdmin ? <TabsTrigger value='siwc'>SIWC 批量</TabsTrigger> : null}
@@ -115,6 +137,27 @@ export function ImportPage() {
             </QueryGate>
           ) : null}
         </TabsContent>
+        {isAdmin ? (
+          <TabsContent
+            value='account'
+            forceMount={accountMounted || undefined}
+            className='data-[state=inactive]:hidden'
+          >
+            {accountMounted ? (
+              <Suspense
+                fallback={
+                  <SectionSkeleton
+                    titleWidth='w-28'
+                    showDescription={false}
+                    rows={8}
+                  />
+                }
+              >
+                <AccountImportFlow />
+              </Suspense>
+            ) : null}
+          </TabsContent>
+        ) : null}
         <TabsContent value='package' className='max-w-2xl'>
           {activeTab === 'package' ? <VmPackageImportCard /> : null}
         </TabsContent>
@@ -138,10 +181,10 @@ export function ImportPage() {
         {isAdmin ? (
           <TabsContent
             value='siwc'
-            forceMount={siwcVisited || undefined}
+            forceMount={siwcMounted || undefined}
             className='data-[state=inactive]:hidden'
           >
-            {siwcVisited ? (
+            {siwcMounted ? (
               <Suspense
                 fallback={
                   <SectionSkeleton

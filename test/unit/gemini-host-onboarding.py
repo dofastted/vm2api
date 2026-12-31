@@ -533,10 +533,22 @@ def test_unified_pro_polls_for_project_with_cli_metadata():
         None, None, {"metadata": metadata},
     ]
     assert all(
-        ua.startswith("User-Agent: antigravity/cli/1.6.0 ") and "auth_method=consumer" in ua
+        ua.startswith(f"User-Agent: antigravity/cli/{account_mod.AGY_CLI_DEFAULT_BUILD[0]} ")
+        and "auth_method=consumer" in ua
         for _, _, ua in calls
     )
+    assert account_mod.AGY_CLI_DEFAULT_BUILD == ("1.6.1", "1048171266")
     assert len(calls) == 7 and all(body == {"project": "proj-polled"} for _, body, _ in calls[5:])
+
+    # Installed agy version & CL must be sent on both loadCodeAssist/onboardUser AND model/quota calls.
+    for ver, cl in (("1.6.1", "1048171266"), ("1.6.0", "1046865824")):
+        init_v, calls_v = run_unified_init(
+            {"paidTier": pro, "currentTier": {"id": "free-tier"}, "cloudaicompanionProject": "proj-installed"},
+            agy=(ver, cl),
+        )
+        assert init_v["status"] == "completed" and len(calls_v) == 3, (ver, init_v, calls_v)
+        expected_ua = f"User-Agent: antigravity/cli/{ver} (aidev_client; os_type=linux; arch=amd64; cl={cl}; auth_method=consumer)"
+        assert all(ua == expected_ua for _, _, ua in calls_v), (ver, calls_v)
 
 
 def test_client_terms_reason_fails_init_with_step_status_reason_and_identity():
@@ -552,7 +564,7 @@ def test_client_terms_reason_fails_init_with_step_status_reason_and_identity():
     legacy = {"profile_fields": {}, "token_name": account_mod.TOKEN_NAME}
     activated = {"done": True, "response": {"cloudaicompanionProject": {"id": "proj-new"}}}
 
-    def check(init, step, status, reasons=(reason,), client="antigravity/cli/1.6.0"):
+    def check(init, step, status, reasons=(reason,), client="antigravity/cli/1.6.1"):
         assert init["status"] == "failed", init
         assert init["error_code"] == "gemini_client_unsupported" and init["upstream_reason"] == reason
         message = init["error_message"]
@@ -650,7 +662,7 @@ def test_client_terms_diagnostic_lists_every_reason_and_the_actual_status():
     init, calls = run_unified_init(later, **legacy)
     message = init["error_message"]
     assert message.startswith("首查 loadCodeAssist 返回 HTTP 403，reason ACCOUNT_SUSPENDED、" + reason), message
-    assert "发出的客户端身份 antigravity/cli/1.6.0" in message
+    assert "发出的客户端身份 antigravity/cli/1.6.1" in message
     assert init["error_code"] == "gemini_account_suspended" and len(calls) == 1, init
     pending = {"name": "operations/fixture", "done": False}
     rpc = {"done": True, "error": {"code": 7, "details": [{"reason": reason}]}}
@@ -677,7 +689,7 @@ def test_agy_build_undecodable_version_falls_back_and_unified_without_auth_metho
         token_name=account_mod.TOKEN_NAME,
         agy=(None, "1046865824"),
     )
-    assert "antigravity/cli/1.6.0（未读到宿主 agy 版本或 cl，用默认值）" in init["error_message"], init
+    assert "antigravity/cli/1.6.1（未读到宿主 agy 版本或 cl，用默认值）" in init["error_message"], init
     current = {"currentTier": {"id": "free-tier"}, "cloudaicompanionProject": "proj-unified"}
     init, calls = run_unified_init(current, profile_fields={"auth_method": None}, agy=("1.5.27", "1040000001"))
     assert init["status"] == "completed", init
@@ -817,6 +829,28 @@ def test_seat_unavailable_and_empty_models_fail_without_touching_credential():
                 read.assert_not_called()
             assert res["onboarding"]["steps"]["init"]["error_code"] == "gemini_onboarding_seat_unavailable"
             assert host.environments[ENV_ID]["profile"] == PROFILE_A
+
+            # Non-seat host/mount errors supplied by control plane must NOT be overwritten
+            # with gemini_onboarding_seat_unavailable even in crag_subscription mode.
+            host.request(
+                "onboarding-reset",
+                {"id": ENV_ID, "proxy_id": "px-1", "proxy_url": PROXY, "proxy_sha256": PROXY_SHA},
+            )
+            with patch.object(host_mod, "read_account") as read:
+                res_perm = host.request(
+                    "onboarding-step",
+                    step_body(
+                        "init",
+                        seat={
+                            "bound": False,
+                            "error_code": "gemini_crag_host_dir_permission_denied",
+                            "error_message": "host public license dir unreadable",
+                        },
+                    ),
+                )
+                read.assert_not_called()
+            assert res_perm["onboarding"]["steps"]["init"]["error_code"] == "gemini_crag_host_dir_permission_denied"
+            assert res_perm["onboarding"]["steps"]["init"]["error_message"] == "host public license dir unreadable"
 
             # Skip to probe_models via a successful init, then an empty model list.
             host.request(

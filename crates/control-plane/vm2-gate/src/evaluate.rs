@@ -1045,6 +1045,11 @@ pub fn after_judge(
         d.strike = Some(step.strike.clone());
         d.jev_margin = jev_margin;
     }
+    if by == "jev" && verdict.judge_provider == Some(vm2_review::jev::config::SAFE_JEV_PROVIDER) {
+        d.safe_jev_pass = Some(crate::decision::SafeJevPassContext {
+            judge_request_id: verdict.judge_request_id.clone(),
+        });
+    }
     d.raw_verdict = Some(verdict);
     d
 }

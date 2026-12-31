@@ -654,7 +654,7 @@ fn parse_gemini_model(raw: &str) -> Option<(String, Option<&'static str>)> {
 }
 
 fn strip_1m(s: &str) -> &str {
-    if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case("[1m]") {
+    if s.len() >= 4 && s.as_bytes()[s.len() - 4..].eq_ignore_ascii_case(b"[1m]") {
         &s[..s.len() - 4]
     } else {
         s
@@ -2225,5 +2225,12 @@ mod tests {
 
         // Non-SQL-exact filters (e.g. error_class or model_mismatch): full SCAN_CHUNK from pass 1.
         assert_eq!(list_scan_chunk_size(50, 0, 0, true, false), SCAN_CHUNK);
+    }
+
+    #[test]
+    fn strip_1m_utf8_multibyte_does_not_panic() {
+        assert_eq!(strip_1m("中文"), "中文");
+        assert_eq!(strip_1m("模型[1m]"), "模型");
+        assert_eq!(strip_1m("claude-opus-5-5[1M]"), "claude-opus-5-5");
     }
 }

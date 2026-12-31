@@ -60,7 +60,7 @@ static OPUS_45_RE: LazyJsRegex = js_re!(r"^claude-opus-4-5", "i");
 static FLASH_RE: LazyJsRegex = js_re!(r"flash", "i");
 static HYDROGEN_NEON_RE: LazyJsRegex = js_re!(r"(?:hydrogen|neon)", "i");
 static HELIUM_RE: LazyJsRegex = js_re!(r"helium", "i");
-static GEMINI3_FLASH_RE: LazyJsRegex = js_re!(r"^gemini-3(?:\.1)?-flash", "i");
+static GEMINI3_FLASH_RE: LazyJsRegex = js_re!(r"^gemini-3(?:\.[15])?-flash", "i");
 
 /// One policy row, reduced to what the builder reads.
 #[derive(Clone, Debug, PartialEq)]
@@ -238,7 +238,6 @@ impl ModelPolicy {
         };
         let mut rows = vec![
             entry("gemini-4-neon", &base(lmhx)),
-            entry("gemini-4-argon", &base(lmh)),
             entry(
                 "gemini-helium",
                 &Extra {
@@ -253,10 +252,33 @@ impl ModelPolicy {
             ),
             entry("gemini-4-hydrogen", &base(lmhx)),
             entry("gemini-4-carbon", &base(lmh)),
-            entry("gemini-3.8-flash", &base(lmh)),
-            entry("gemini-3.7-flash", &base(lmh)),
-            entry("gemini-3.6-flash", &base(lmh)),
-            entry("gemini-3.1-pro", &base(lmh)),
+            entry("gemini-pro-orchestrator", &base(lmh)),
+            entry("gemini-pro-orchestrator-neon", &base(lmhx)),
+            entry(
+                "gemini-3-flash",
+                &Extra {
+                    enabled: true,
+                    aliases: &["gemini-3-flash-preview"],
+                    supports_thinking: None,
+                    supports_effort: None,
+                    thinking_mode: None,
+                    supported_efforts: mlmh,
+                    default_effort: None,
+                },
+            ),
+            entry(
+                "gemini-3.1-flash-lite",
+                &Extra {
+                    enabled: true,
+                    aliases: &["gemini-3.1-flash-lite-preview"],
+                    supports_thinking: None,
+                    supports_effort: None,
+                    thinking_mode: None,
+                    supported_efforts: mlmh,
+                    default_effort: None,
+                },
+            ),
+            entry("gemini-3.5-flash-lite", &base(mlmh)),
             entry(
                 "gemini-3.1-flash-image",
                 &Extra {
@@ -272,7 +294,7 @@ impl ModelPolicy {
             entry(
                 "gemini-nano-banana-3",
                 &Extra {
-                    enabled: false,
+                    enabled: true,
                     aliases: &["nano-banana-3"],
                     supports_thinking: Some(false),
                     supports_effort: Some(false),
@@ -281,21 +303,8 @@ impl ModelPolicy {
                     default_effort: Some("off"),
                 },
             ),
-            entry("anti-claude-opus-4-6", &base(lmhx)),
-            entry("anti-claude-sonnet-4-6", &base(lmh)),
-            entry(
-                "anti-claude-haiku-4-5",
-                &Extra {
-                    enabled: true,
-                    aliases: &[],
-                    supports_thinking: Some(true),
-                    supports_effort: Some(false),
-                    thinking_mode: Some("enabled_only"),
-                    supported_efforts: &[],
-                    default_effort: Some("off"),
-                },
-            ),
-            entry("ag-gpt-oss-120b-medium", &base(lmh)),
+            entry("anti-claude-opus-5-5", &base(lmh)),
+            entry("anti-claude-sonnet-5-5", &base(lmh)),
         ];
         for (id, efforts) in [
             ("gemini-2.5-pro", lmh),
@@ -551,19 +560,26 @@ pub fn canonicalize_antigravity_claude_slug(raw_id: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
-    let prefix_len = if s.len() >= ANTIGRAVITY_CLAUDE_PREFIX.len()
-        && s[..ANTIGRAVITY_CLAUDE_PREFIX.len()].eq_ignore_ascii_case(ANTIGRAVITY_CLAUDE_PREFIX)
+    let sb = s.as_bytes();
+    let prefix_len = if sb
+        .get(..ANTIGRAVITY_CLAUDE_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(ANTIGRAVITY_CLAUDE_PREFIX.as_bytes()))
     {
         ANTIGRAVITY_CLAUDE_PREFIX.len()
-    } else if s.len() >= ANTIGRAVITY_PREFIX.len()
-        && s[..ANTIGRAVITY_PREFIX.len()].eq_ignore_ascii_case(ANTIGRAVITY_PREFIX)
+    } else if sb
+        .get(..ANTIGRAVITY_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(ANTIGRAVITY_PREFIX.as_bytes()))
     {
         ANTIGRAVITY_PREFIX.len()
     } else {
         0
     };
     let core = &s[prefix_len..];
-    if !(core.len() >= 7 && core[..7].eq_ignore_ascii_case("claude-")) {
+    if !core
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"claude-"))
+    {
         return s.to_owned();
     }
     let norm = CLAUDE_DOT_RE.replace_all(core, "$1-$2");

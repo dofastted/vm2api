@@ -2064,7 +2064,7 @@ PY
   fi
 
   sync_gemini_agy_for_payload() {
-    local target_dir="$1" stop_service="${2:-0}"
+    local target_dir="$1" stop_service="${2:-0}" reuse_candidate="${3:-}"
     local manifest_file="${target_dir}/manifest.json" agy_file="${target_dir}/agy"
     local fetcher_script="${staging}/scripts/fetch-default-gemini.py"
     [ -f "$manifest_file" ] && [ ! -L "$manifest_file" ] || return 0
@@ -2083,7 +2083,9 @@ PY
       local staged_agy
       staged_agy="$(mktemp "${target_dir}/.agy-sync.XXXXXX")" || return 1
       local -a sync_args=(--agy-only --payload-manifest "$manifest_file" --dest "$staged_agy")
-      if [ -f "$agy_file" ] && [ ! -L "$agy_file" ]; then
+      if [ -n "$reuse_candidate" ] && [ -f "$reuse_candidate" ] && [ ! -L "$reuse_candidate" ]; then
+        sync_args+=(--reuse-agy "$reuse_candidate")
+      elif [ -f "$agy_file" ] && [ ! -L "$agy_file" ]; then
         sync_args+=(--reuse-agy "$agy_file")
       fi
       if ! python3 -I "$fetcher_script" "${sync_args[@]}"; then
@@ -2096,6 +2098,9 @@ PY
       fi
       if ! chmod 755 "$staged_agy" || ! mv -f -- "$staged_agy" "$agy_file"; then
         rm -f -- "$staged_agy"
+        if [ "$stop_service" = 1 ]; then
+          systemctl start vm2api-gemini.service 2>/dev/null || true
+        fi
         err "无法原子替换 Antigravity CLI (agy)"
         return 1
       fi
@@ -2116,7 +2121,11 @@ PY
     swap_source="$default_source"
   elif [ -n "$GEMINI_PAYLOAD_SOURCE" ] && [ "$installed" = 1 ] && [ ! -L "$current" ] && [ -d "$current" ] &&
     [ -f "${GEMINI_PAYLOAD_SOURCE}/manifest.json" ] &&
-    { [ ! -f "${current}/manifest.json" ] || ! cmp -s -- "${current}/manifest.json" "${GEMINI_PAYLOAD_SOURCE}/manifest.json"; }; then
+    { [ ! -f "${current}/manifest.json" ] || ! cmp -s -- "${current}/manifest.json" "${GEMINI_PAYLOAD_SOURCE}/manifest.json" ||
+      { [ -f "${GEMINI_PAYLOAD_SOURCE}/agy" ] && [ ! -L "${GEMINI_PAYLOAD_SOURCE}/agy" ] &&
+        { [ ! -f "${current}/agy" ] ||
+          ! python3 -I "${staging}/scripts/fetch-default-gemini.py" --agy-only --check-only \
+            --payload-manifest "${GEMINI_PAYLOAD_SOURCE}/manifest.json" --dest "${current}/agy" >/dev/null 2>&1; }; }; }; then
     swap_source="$GEMINI_PAYLOAD_SOURCE"
     if [ ! -f "$swap_pubkey" ] && [ -f "${GEMINI_PAYLOAD_SOURCE}/crag-license-public.pem" ]; then
       swap_pubkey="${GEMINI_PAYLOAD_SOURCE}/crag-license-public.pem"
@@ -2142,7 +2151,7 @@ PY
       return 1
     fi
     local staged_sync_rc=0
-    sync_gemini_agy_for_payload "$staged_payload" 0 || staged_sync_rc=$?
+    sync_gemini_agy_for_payload "$staged_payload" 0 "${current}/agy" || staged_sync_rc=$?
     if [ "$staged_sync_rc" -eq 1 ]; then
       rm -rf -- "$staged_payload"
       return 1
@@ -2168,6 +2177,7 @@ if rc != 0:
 PY
     then
       rm -rf -- "$staged_payload"
+      systemctl start vm2api-gemini.service 2>/dev/null || true
       err "无法原子切换 CRAGGemini 签名载荷，已保留现有版本"
       return 1
     fi
@@ -2262,16 +2272,7 @@ PY
     fi
   fi
 
-  local unit_backup=""
-  if { [ -n "$swapped_old" ] || [ -n "$egress_prev" ]; } && [ -f "$unit" ]; then
-    unit_backup="${staging}/vm2api-gemini.service.prev"
-    cp -p -- "$unit" "$unit_backup" || unit_backup=""
-  fi
-  if ! install -m 644 "${staging}/vm2api-gemini.service" "$unit"; then
-    [ -z "$egress_prev" ] || mv -f -- "$egress_prev" "$host_egress"
-    return 1
-  fi
-  if ! (systemctl daemon-reload && systemctl enable vm2api-gemini.service && systemctl restart vm2api-gemini.service); then
+  rollback_swapped_prepare() {
     if [ -n "$swapped_old" ] && [ -d "$swapped_old" ]; then
       python3 - "$swapped_old" "$current" <<'PY' || true
 import ctypes, os, sys
@@ -2285,13 +2286,29 @@ if libc.renameat2(-100, os.fsencode(old_dir), -100, os.fsencode(cur_dir), 2) != 
     os.rename(bak, old_dir)
 PY
       rm -rf -- "$swapped_old"
+      swapped_old=""
     fi
     [ -z "$egress_prev" ] || mv -f -- "$egress_prev" "$host_egress" || true
     if [ -n "$unit_backup" ] && [ -f "$unit_backup" ]; then
       install -m 644 "$unit_backup" "$unit" || true
       systemctl daemon-reload || true
       systemctl restart vm2api-gemini.service || true
+    elif [ -f "$unit" ]; then
+      systemctl start vm2api-gemini.service 2>/dev/null || true
     fi
+  }
+
+  local unit_backup=""
+  if { [ -n "$swapped_old" ] || [ -n "$egress_prev" ]; } && [ -f "$unit" ]; then
+    unit_backup="${staging}/vm2api-gemini.service.prev"
+    cp -p -- "$unit" "$unit_backup" || unit_backup=""
+  fi
+  if ! install -m 644 "${staging}/vm2api-gemini.service" "$unit"; then
+    rollback_swapped_prepare
+    return 1
+  fi
+  if ! (systemctl daemon-reload && systemctl enable vm2api-gemini.service && systemctl restart vm2api-gemini.service); then
+    rollback_swapped_prepare
     err "Gemini 宿主服务未就绪，请检查 journalctl -u vm2api-gemini.service"
     return 1
   fi

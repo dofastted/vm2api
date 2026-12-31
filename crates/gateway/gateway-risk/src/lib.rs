@@ -25,6 +25,7 @@ pub use traffic_guard::*;
 pub use vm2_admission::classify::ClientClass;
 pub use vm2_admission::client_release_guard;
 pub use vm2_engine::*;
+pub use vm2_review::jev::safe_jev_feedback::{FeedbackJsonInput, SafeJevRejectionReport};
 
 #[cfg(test)]
 mod tests {

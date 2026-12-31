@@ -28,6 +28,7 @@ pub mod request_logs;
 pub mod risk;
 pub mod scheduler_pools;
 pub mod settings;
+pub mod siwc_terms;
 pub mod slots;
 pub mod statistics;
 pub mod streams;
@@ -93,6 +94,7 @@ pub fn registry() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     out.extend(risk::handlers());
     out.extend(backups::handlers());
     out.extend(settings::handlers());
+    out.extend(siwc_terms::handlers());
     out.extend(vm_pools::handlers());
     out.extend(proxies::handlers());
     out.extend(cluster::handlers());
