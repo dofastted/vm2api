@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { VmProxySnap } from '@/types/panel-vm'
+import type { ProxyPoolRow } from '@/types/panel-proxy'
+import type { Vm, VmProxySnap } from '@/types/panel-vm'
 import { AlertTriangle, CheckCircle2, CircleSlash, XCircle } from 'lucide-react'
 import { toast } from 'sonner'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
@@ -32,6 +33,9 @@ import {
   proxyStatusLabel,
 } from '@/features/proxies/proxy-sort'
 import { useRefreshProxies } from '@/features/proxies/queries'
+import type { GeminiSeats } from '../import/gemini-operations'
+import { geminiReferences } from './proxy-gemini-seats'
+import { ProxyImpact } from './proxy-impact'
 
 const ACTION_META: Record<
   ProxyBatchAction,
@@ -83,13 +87,19 @@ const ANTHROPIC_NOTE =
 type Phase = 'confirm' | 'running' | 'summary'
 
 export function ProxyBatchDialog({
+  loadingInventory,
   action,
   selectedProxies,
+  gemini,
+  vmById,
   onOpenChange,
   onFinished,
 }: {
   action: ProxyBatchAction | null
-  selectedProxies: readonly VmProxySnap[]
+  gemini?: GeminiSeats | null
+  vmById?: ReadonlyMap<string, Vm>
+  loadingInventory?: boolean
+  selectedProxies: readonly ProxyPoolRow[]
   onOpenChange: (open: boolean) => void
   /** 仅移除成功项，失败与未执行项保留勾选以便重试或直接后续处理。 */
   onFinished: (succeededIds: string[]) => void
@@ -121,17 +131,21 @@ export function ProxyBatchDialog({
   const eligible =
     phase === 'confirm' ? partition.eligible : snapshotRef.current
   const skipped = phase === 'confirm' ? partition.skipped : []
-  const impact = useMemo(() => summarizeProxyBatchImpact(eligible), [eligible])
+  const impact = useMemo(
+    () => summarizeProxyBatchImpact(eligible, gemini, vmById),
+    [eligible, gemini, vmById]
+  )
 
   if (!action) return null
 
   const meta = ACTION_META[action]
   const phrase = proxyBatchConfirmPhrase(action, eligible.length)
   const confirmReady =
+    !(loadingInventory && meta.destructive) &&
     eligible.length > 0 &&
     matchesProxyBatchConfirmPhrase(action, eligible.length, confirmInput)
   const isDestructive = Boolean(
-    meta.destructive && (action === 'delete' || impact.totalBoundVms > 0)
+    meta.destructive && (action === 'delete' || impact.accounts.length > 0)
   )
 
   const startBatch = async () => {
@@ -196,7 +210,7 @@ export function ProxyBatchDialog({
       }}
     >
       <DialogContent
-        className='sm:max-w-lg'
+        className='max-h-[90dvh] overflow-y-auto sm:max-w-lg'
         onEscapeKeyDown={(e) => {
           if (phase === 'running') e.preventDefault()
         }}
@@ -215,7 +229,7 @@ export function ProxyBatchDialog({
                 }。`
               : phase === 'running'
                 ? action === 'delete'
-                  ? '正在逐条串行删除代理并清理绑定关系，请稍候。'
+                  ? '正在逐条删除代理，请稍候。'
                   : '正在批量执行，请稍候。'
                 : '批量执行结束，请核对下方明细。'}
           </DialogDescription>
@@ -229,40 +243,16 @@ export function ProxyBatchDialog({
               </p>
             ) : null}
 
-            {action === 'disable' && impact.totalBoundVms > 0 ? (
-              <p className='rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-foreground'>
-                其中{' '}
-                <span className='font-semibold tabular-nums'>
-                  {impact.boundProxies}
-                </span>{' '}
-                条代理正绑定着{' '}
-                <span className='font-semibold tabular-nums'>
-                  {impact.totalBoundVms}
-                </span>{' '}
-                台槽位：禁用后这些槽位会立即停止调度，直至重新启用代理或换绑。
-              </p>
-            ) : null}
-
-            {action === 'delete' ? (
+            {action === 'delete' || action === 'disable' ? (
               <div className='space-y-2 text-xs'>
-                {impact.totalBoundVms > 0 ? (
-                  <p className='rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-destructive'>
-                    警告：其中{' '}
-                    <span className='font-semibold tabular-nums'>
-                      {impact.boundProxies}
-                    </span>{' '}
-                    条代理正被{' '}
-                    <span className='font-semibold tabular-nums'>
-                      {impact.totalBoundVms}
-                    </span>{' '}
-                    台槽位使用。删除后将自动解绑并停止这些槽位的调度，需重新绑定可用代理后才能恢复。
-                  </p>
-                ) : (
-                  <p className='text-destructive'>
-                    删除代理不可恢复，选中条目将从代理池中永久移除。
-                  </p>
-                )}
-                {impact.localCount > 0 ? (
+                <ProxyImpact
+                  action={action}
+                  impact={impact}
+                  unknown={
+                    gemini === null && eligible.length > impact.localCount
+                  }
+                />
+                {action === 'delete' && impact.localCount > 0 ? (
                   <p className='rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-foreground'>
                     包含 {impact.localCount}{' '}
                     条本地直连出口代理（删除后可在「添加代理」中重新添加）。
@@ -273,7 +263,9 @@ export function ProxyBatchDialog({
 
             <div className='max-h-44 space-y-1 overflow-y-auto rounded-md border bg-muted/30 p-2'>
               {eligible.map((proxy) => {
-                const boundCount = proxyBoundIds(proxy).length
+                const boundCount =
+                  proxyBoundIds(proxy).length +
+                  geminiReferences(proxy.id || '', gemini).length
                 const isLocal = proxyIsLocal(proxy)
                 return (
                   <div
@@ -297,7 +289,7 @@ export function ProxyBatchDialog({
                               : 'rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground tabular-nums'
                           }
                         >
-                          已绑 {boundCount} 槽
+                          已绑 {boundCount} 个账号
                         </span>
                       ) : (
                         <span className='text-[10px] text-muted-foreground'>

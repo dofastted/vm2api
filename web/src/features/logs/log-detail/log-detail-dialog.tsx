@@ -13,6 +13,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { meQueryOptions } from '@/features/auth/queries'
 import { vmQueryOptions } from '@/features/vm/queries'
 import { StatusBadge, TooltipButton } from '../log-cells'
 import {
@@ -114,6 +115,7 @@ export function LogDetailDialog({
     if (!state) return
     setTab(state.scrollToRedirect ? 'summary' : (state.tab ?? 'summary'))
   }, [state])
+  const me = useQuery(meQueryOptions())
   const row = state?.row
   const inFlight = row ? isInFlightLog(row) : false
   const live = row && inFlight ? resolveLiveMeta(row) : null
@@ -201,6 +203,7 @@ export function LogDetailDialog({
                     row={row}
                     scrollToRedirect={!!state?.scrollToRedirect}
                     codexSignal={codexSignal}
+                    viewer={me.data ?? null}
                   />
                 </TabsContent>
                 <TabsContent value='logic-trace' className='mt-0'>

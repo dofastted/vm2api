@@ -2645,3 +2645,48 @@ pub(super) async fn gemini_host_observe_health_200_recovers_while_fleet_breaker_
         "observe_health 200 must recover GeminiHost even while FleetBreaker is tripped"
     );
 }
+
+pub(super) async fn v2_s3_gemini_health_group_429_sets_cold_inspect_and_blocks_acquire() {
+    let eng = gemini_host();
+    model_result(&eng, 200, "");
+
+    let obs = eng.observe_health(HealthObserveRequest {
+        node_key: "gemini_env:a".into(),
+        source: "model_test".into(),
+        http_status: Some(429),
+        quota_scope_kind: Some("quota_group".into()),
+        quota_scope_id: Some("gemini".into()),
+        raw_json: Some(serde_json::json!({"model": "gemini-2.5-pro"})),
+        ..Default::default()
+    });
+    assert!(obs.accepted > 0, "group-scoped 429 must be accepted");
+
+    let mut blocked_req = gemini_health_req("v2-s3-blocked");
+    blocked_req.no_queue = true;
+    let err = eng
+        .acquire(blocked_req)
+        .await
+        .expect_err("quota_group 429 in gemini_health.groups must block acquire");
+    match err {
+        ScheduleError::PoolExhausted { explain, .. } => {
+            assert!(
+                explain
+                    .excluded
+                    .iter()
+                    .any(|e| e.node == "gemini_env:a" && e.reason == ExcludeReason::QuotaExhausted),
+                "expected QuotaExhausted exclusion for gemini_env:a, got: {:?}",
+                explain.excluded
+            );
+        }
+        other => panic!("expected PoolExhausted, got: {other:?}"),
+    }
+
+    let mut other_group_req = gemini_health_req("v2-s3-other");
+    other_group_req.quota_group = Some("3p".into());
+    other_group_req.no_queue = true;
+    let lease = eng
+        .acquire(other_group_req)
+        .await
+        .expect("unrelated quota_group 3p must stay routable");
+    release_ok(&eng, &lease.lease_id);
+}

@@ -90,8 +90,9 @@
 }
 .ve-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px 22px;
+  gap: 8px 16px;
   margin-bottom: 6px;
 }
 .ve-head h1 {
@@ -1377,6 +1378,9 @@ b[data-level='out'] {
   }
 }
 @container vm-page (max-width: 1240px) {
+  .ve-head .hint {
+    display: none;
+  }
   .ve-say {
     font-size: 21px;
   }

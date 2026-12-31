@@ -1,4 +1,6 @@
 import { type ComponentProps, type ReactNode, useRef, useState } from 'react'
+import { Link } from '@tanstack/react-router'
+import type { ProxyPoolRow } from '@/types/panel-proxy'
 import type { Vm, VmProxySnap } from '@/types/panel-vm'
 // 与 vendor-icons.tsx 同一套深导入：Mono 版是 currentColor，能压在品牌色底上。
 import AnthropicMark from '@lobehub/icons/es/Anthropic/components/Mono'
@@ -33,11 +35,13 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { StatusMark } from '@/components/status-mark'
+import { geminiSeatsOf, type GeminiSeats } from '../import/gemini-operations'
 import { anthropicBadgeView } from './proxy-anthropic'
+import { codexIds } from './proxy-batch-model'
 import { ProxyBindPicker } from './proxy-bind-picker'
+import { geminiReferences, proxyTakesGemini } from './proxy-gemini-seats'
 import { type ProxyHover, useProxyHovered } from './proxy-hover'
 import { proxySchemeText } from './proxy-scheme'
-import { SeatCells } from './proxy-seats'
 import {
   LOCAL_PROXY_HINT,
   localProxyExitText,
@@ -52,7 +56,6 @@ import {
   proxyIsLocal,
 } from './proxy-sort'
 import {
-  PROXY_HEALTH_SOLID,
   proxyFieldClass,
   proxyLatencyTone,
   proxySignalBars,
@@ -94,10 +97,10 @@ export type ProxyRowPending = {
  * 写成 `auto` 时表头那格是 0 宽、行里约 56px，fr 列分到的宽度不同，整行内容就比表头往左错开。
  */
 export const PROXY_ROW_GRID =
-  '@3xl/plist:grid @3xl/plist:grid-cols-[minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_36px_88px_minmax(0,1.3fr)_56px] @5xl/plist:grid-cols-[minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_80px_88px_minmax(0,1.3fr)_56px] @3xl/plist:items-center @3xl/plist:gap-x-3'
+  '@3xl/plist:grid @3xl/plist:grid-cols-[minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_36px_210px_minmax(0,1.3fr)_56px] @5xl/plist:grid-cols-[minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_80px_210px_minmax(0,1.3fr)_56px] @3xl/plist:items-center @3xl/plist:gap-x-3'
 
 export const PROXY_ROW_GRID_SELECT =
-  '@3xl/plist:grid @3xl/plist:grid-cols-[20px_minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_36px_88px_minmax(0,1.3fr)_56px] @5xl/plist:grid-cols-[20px_minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_80px_88px_minmax(0,1.3fr)_56px] @3xl/plist:items-center @3xl/plist:gap-x-3'
+  '@3xl/plist:grid @3xl/plist:grid-cols-[20px_minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_36px_210px_minmax(0,1.3fr)_56px] @5xl/plist:grid-cols-[20px_minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_80px_210px_minmax(0,1.3fr)_56px] @3xl/plist:items-center @3xl/plist:gap-x-3'
 
 /** 行内最多铺几片槽位，再多折成「+N」，展开后看全。 */
 const INLINE_CHIPS = 2
@@ -150,6 +153,7 @@ function TooltipActionButton({
  * 单行约 40px。地址细节、错误、地理全文、全部操作在点名称展开的详情里。
  */
 export function ProxyRow({
+  gemini,
   proxy,
   vms,
   vmById,
@@ -163,7 +167,7 @@ export function ProxyRow({
   onToggleSelect,
   deferRender = false,
 }: {
-  proxy: VmProxySnap
+  proxy: ProxyPoolRow
   vms: Vm[]
   vmById: Map<string, Vm>
   ownerOf: Map<string, VmProxySnap>
@@ -175,6 +179,7 @@ export function ProxyRow({
   actions: ProxyRowActions
   selected?: boolean
   onToggleSelect?: (id: string, shiftKey?: boolean) => void
+  gemini?: GeminiSeats | null
   deferRender?: boolean
 }) {
   const id = proxy.id || ''
@@ -183,6 +188,9 @@ export function ProxyRow({
   const [over, setOver] = useState(false)
   const [open, setOpen] = useState(false)
   const ids = proxyBoundIds(proxy)
+  const codex = proxy.bound_codex_count ?? codexIds(proxy, vmById).size
+  const claude = proxy.bound_claude_count ?? Math.max(0, ids.length - codex)
+  const env = gemini && geminiSeatsOf(id, gemini)
   const limit = proxyBindLimit(proxy, poolLimit)
   const health = proxyHealthKey(proxy)
   const dead = proxyIsInvalid(proxy) && !proxy.blocked_reason
@@ -369,36 +377,32 @@ export function ProxyRow({
           <AnthropicBadge proxy={proxy} pending={pending.anthropic === id} />
         </div>
 
-        <div role='cell' className='max-md:order-2 max-md:ps-[22px]'>
-          <div
-            role='meter'
-            aria-label='已绑槽位'
-            aria-valuemin={0}
-            aria-valuemax={limit}
-            aria-valuenow={ids.length}
-            aria-valuetext={`已绑 ${ids.length} / ${limit}`}
-            className='flex w-[88px] shrink-0 items-center gap-2 @3xl/plist:w-auto'
+        <div
+          role='cell'
+          className='grid min-w-[205px] grid-cols-[1fr_auto] items-center gap-x-2 gap-y-1 text-xs tabular-nums max-md:order-3 max-md:basis-full max-md:ps-[22px]'
+        >
+          <span className='whitespace-nowrap'>
+            Claude <b>{claude}</b> · Codex <b>{codex}</b>
+          </span>
+          <span
+            aria-label={`Claude 和 Codex 共用 ${ids.length} / ${limit}`}
+            className='text-end whitespace-nowrap text-muted-foreground'
           >
-            <span className='w-9 shrink-0 text-xs tabular-nums'>
-              <span
-                className={cn(
-                  'font-semibold',
-                  ids.length > limit
-                    ? 'text-[color:var(--status-warn)]'
-                    : !ids.length && 'text-muted-foreground'
-                )}
-              >
-                {ids.length}
-              </span>
-              <span className='text-muted-foreground'>/{limit}</span>
-            </span>
-            <SeatCells
-              used={ids.length}
-              limit={limit}
-              color={PROXY_HEALTH_SOLID[health]}
-              className='min-w-0 flex-1'
-            />
-          </div>
+            {ids.length}/{limit} · {bindable ? `余 ${free}` : '不可绑'}
+          </span>
+          <span>
+            Gemini{' '}
+            {env && (proxyTakesGemini(proxy) || env.used > 0) ? (
+              <b>{env.used}</b>
+            ) : null}
+          </span>
+          <span className='text-end whitespace-nowrap text-muted-foreground'>
+            {!proxyTakesGemini(proxy)
+              ? '不支持'
+              : !env
+                ? '占用未知'
+                : `${env.used}/${env.limit} · ${bindable && proxy.status !== 'fail' ? `余 ${env.free}` : '不可绑'}`}
+          </span>
         </div>
 
         {/* 空间不够时在格内换行，避免链接被压成 0 宽或解绑覆盖 +N / 绑定按钮。
@@ -418,6 +422,17 @@ export function ProxyRow({
               onUnbind={onUnbind ? () => onUnbind(id, vmId) : undefined}
               onDragChange={actions.onVmDragChange}
             />
+          ))}
+          {env?.ids.slice(0, 1).map((e) => (
+            <Link
+              key={e}
+              to='/import'
+              search={{ tab: 'gemini' }}
+              className='max-w-full truncate rounded-md border px-1.5 py-0.5 text-xs hover:underline'
+            >
+              {gemini?.names.get(e) || e}
+              {env.ids.length > 1 ? ` +${env.ids.length - 1}` : ''}
+            </Link>
           ))}
           {hidden ? (
             <button
@@ -488,6 +503,7 @@ export function ProxyRow({
             <ProxyDetail
               id={detailId}
               proxy={proxy}
+              gemini={gemini}
               vms={vms}
               vmById={vmById}
               ownerOf={ownerOf}
@@ -646,6 +662,7 @@ function RowMenu({
 export function ProxyDetail({
   id,
   proxy,
+  gemini,
   vms,
   vmById,
   ownerOf,
@@ -660,6 +677,7 @@ export function ProxyDetail({
 }: {
   id: string
   proxy: VmProxySnap
+  gemini?: GeminiSeats | null
   vms: Vm[]
   vmById: Map<string, Vm>
   ownerOf: Map<string, VmProxySnap>
@@ -673,6 +691,8 @@ export function ProxyDetail({
   actions: ProxyRowActions
 }) {
   const pxId = proxy.id || ''
+  const environments = geminiReferences(pxId, gemini)
+  const inactive = new Set(gemini?.inactive.get(pxId))
   const { onBind, onUnbind, onGeo, onAnthropicProbe } = actions
   const geo = proxy.geo
   const anthropic = anthropicBadgeView(proxy)
@@ -697,6 +717,28 @@ export function ProxyDetail({
       className='mx-4 mb-2.5 space-y-3 rounded-lg border bg-background/60 px-4 py-3 text-xs'
     >
       <dl className='grid gap-x-6 gap-y-2.5 sm:grid-cols-[auto_minmax(0,1fr)]'>
+        {environments.length > 0 && (
+          <DetailField label='Gemini'>
+            <ul className='flex flex-wrap gap-x-4 gap-y-1'>
+              {environments.map((envId) => (
+                <li key={envId} className='break-all'>
+                  <Link
+                    to='/import'
+                    search={{ tab: 'gemini' }}
+                    className='underline'
+                  >
+                    {gemini?.names.get(envId) || envId}
+                  </Link>
+                  {inactive.has(envId) && (
+                    <span className='text-muted-foreground'>
+                      （已停用，不占名额）
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </DetailField>
+        )}
         <DetailField label='地址'>
           <span className='field-host'>{proxyHostText(proxy)}</span>
           {local ? (

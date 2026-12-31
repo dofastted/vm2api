@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import { ArrowUpCircle, Copy, ExternalLink, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { ApiError, api, isApiError } from '@/lib/api'
@@ -226,10 +227,17 @@ export function AboutPane() {
           {data?.needs_wrap_cli_sync ? (
             <Alert>
               <AlertTitle>需要重装槽内 kernel</AlertTitle>
-              <AlertDescription>
-                此跨度 changelog 提到内核同步（兼容
-                API：/api/panel/wrap-cli/sync）。控制面升完后到内核页重装
-                kernel，或给 install.sh 加 --sync-wrap。
+              <AlertDescription className='space-y-2'>
+                <p>
+                  此跨度 changelog 提到内核同步（兼容
+                  API：/api/panel/wrap-cli/sync）。控制面升完后到内核页重装
+                  kernel，或给 install.sh 加 --sync-wrap。
+                </p>
+                <div>
+                  <Button asChild size='sm' variant='outline'>
+                    <Link to='/wrap'>前往内核页重装</Link>
+                  </Button>
+                </div>
               </AlertDescription>
             </Alert>
           ) : null}
