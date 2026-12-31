@@ -1,3 +1,7 @@
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["av==19.1.0", "mcp==1.30.0", "httpx>=0.28,<1"]
+# ///
 """Local Codex video bridge. The gateway owns file affinity, never the upload."""
 
 import asyncio
