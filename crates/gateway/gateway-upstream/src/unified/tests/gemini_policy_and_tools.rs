@@ -8162,6 +8162,8 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let make_vm = |id: &str, proxy: &str| gateway_store::VmRuntimeRecord {
         vm_id: CompactString::from(id),

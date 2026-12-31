@@ -2109,6 +2109,8 @@ pub(super) async fn gemini_media_options_negotiate_for_new_and_legacy_workers() 
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 }],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_gemini__"),
