@@ -200,6 +200,7 @@ describe('partitionProxyBatchTargets & summarizeProxyBatchImpact', () => {
     expect(impact).toEqual({
       boundProxies: 2,
       totalBoundVms: 3,
+      accounts: ['Claude · vm-1', 'Claude · vm-2', 'Claude · vm-3'],
       localCount: 1,
     })
   })

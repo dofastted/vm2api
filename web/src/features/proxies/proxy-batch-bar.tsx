@@ -12,6 +12,7 @@ import {
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Separator } from '@/components/ui/separator'
+import type { GeminiSeats } from '@/features/import/gemini-operations'
 import {
   partitionProxyBatchTargets,
   quickSelectProxyIds,
@@ -21,6 +22,7 @@ import {
 import { copyableProxies } from './proxy-batch-copy'
 
 export function ProxyBatchBar({
+  gemini,
   visibleProxies,
   selectedProxies,
   hiddenSelectedCount,
@@ -34,6 +36,7 @@ export function ProxyBatchBar({
   className,
 }: {
   visibleProxies: readonly VmProxySnap[]
+  gemini?: GeminiSeats | null
   selectedProxies: readonly VmProxySnap[]
   hiddenSelectedCount: number
   perms: ProxyBatchPermissions
@@ -57,7 +60,7 @@ export function ProxyBatchBar({
     visibleIds.length > 0 && visibleSelectedCount === visibleIds.length
 
   const failedIds = quickSelectProxyIds(visibleProxies, 'failed')
-  const idleIds = quickSelectProxyIds(visibleProxies, 'idle')
+  const idleIds = quickSelectProxyIds(visibleProxies, 'idle', gemini)
 
   const probeCount = partitionProxyBatchTargets('probe', selectedProxies)
     .eligible.length

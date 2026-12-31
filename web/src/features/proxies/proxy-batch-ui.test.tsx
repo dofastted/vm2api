@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ProxyAnthropicProbe, VmProxySnap } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import { geminiSeats } from '@/features/import/gemini-operations'
 import { ProxyBatchBar } from './proxy-batch-bar'
 import { ProxyBatchDialog } from './proxy-batch-dialog'
 import { proxyBatchPermissions } from './proxy-batch-model'
@@ -328,6 +329,45 @@ vi.mock('@/components/ui/dialog', () => {
     DialogHeader: pass,
     DialogTitle: pass,
   }
+})
+
+describe('proxy impact', () => {
+  it.each(['disable', 'delete'] as const)(
+    'includes Gemini before %s',
+    (action) => {
+      const seats = geminiSeats(2, [
+        { id: 'shared-id', name: 'Gemini Alpha', proxy_id: 'mixed' },
+        { id: 'env-only', name: 'Gemini Beta', proxy_id: 'only' },
+        { id: 'other', name: 'Out of scope', proxy_id: 'outside' },
+      ])
+      const html = wrap(
+        <ProxyBatchDialog
+          action={action}
+          gemini={seats}
+          selectedProxies={[
+            {
+              id: 'mixed',
+              enabled: true,
+              bound_vm_ids: ['shared-id', 'vm-b'],
+              bound_codex_vm_ids: ['vm-b'],
+            },
+            { id: 'only', enabled: true },
+          ]}
+          onOpenChange={() => undefined}
+          onFinished={() => undefined}
+        />
+      )
+      expect(html).toContain('影响 4 个账号')
+      for (const name of [
+        'Claude · shared-id',
+        'Codex · vm-b',
+        'Gemini · Gemini Alpha',
+        'Gemini · Gemini Beta',
+      ])
+        expect(html).toContain(name)
+      expect(html).not.toContain('Out of scope')
+    }
+  )
 })
 
 describe('Anthropic batch dialog (confirm phase)', () => {

@@ -1837,6 +1837,11 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
   it('offers the new slot from the created toast without navigating on its own', async () => {
     const h = await setupStatefulQueryHarness()
     h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+    h.client.setQueryData(['panel', 'proxies'], {
+      proxies: [
+        { id: 'px-external', kind: 'socks5', enabled: true, status: 'ok' },
+      ],
+    })
     h.client.setQueryData(['panel', 'vms', 'create-options'], {
       vm: { default_runtime: 'docker' },
       kvm: { available: false },
@@ -1879,6 +1884,11 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
   it('keeps the shortcut on the created-but-failed-to-start warning', async () => {
     const h = await setupStatefulQueryHarness()
     h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+    h.client.setQueryData(['panel', 'proxies'], {
+      proxies: [
+        { id: 'px-external', kind: 'socks5', enabled: true, status: 'ok' },
+      ],
+    })
     h.client.setQueryData(['panel', 'vms', 'create-options'], {
       vm: { default_runtime: 'docker' },
       kvm: { available: false },

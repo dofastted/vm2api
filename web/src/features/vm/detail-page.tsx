@@ -53,13 +53,13 @@ import { PageHeader } from '@/components/page-header'
 import { PlatformChip, SlotIdentity } from '@/components/platform-chip'
 import { QueryGate } from '@/components/query-gate'
 import { StatusMark } from '@/components/status-mark'
+import { extractBatchProxyPool } from '@/features/import/batch-proxy'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import {
   buildNodePoolsIndex,
   NodePoolBadges,
 } from '@/features/pools/node-pool-badges'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
-import { proxiesForVmBind } from '@/features/proxies/proxy-sort'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import {
   planDeleteActiveVm,
@@ -101,12 +101,7 @@ import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
 import { useVmTestChat } from '@/features/vm/use-vm-test-chat'
 import { VmDesktopCard } from '@/features/vm/vm-desktop-card'
 import { VmNameField } from '@/features/vm/vm-name-field'
-import {
-  pickBindTarget,
-  useVmPerms,
-  visibleTab,
-  vmDetailTabs,
-} from '@/features/vm/vm-perms'
+import { useVmPerms, visibleTab, vmDetailTabs } from '@/features/vm/vm-perms'
 import { readListPlatform } from '@/features/vm/vm-platform'
 import { VmWriteGuard } from '@/features/vm/vm-write-guard'
 import { resetNotice } from './reset-start-copy'
@@ -420,9 +415,7 @@ export function VmDetailBody({
   })
   const pool = proxies.data?.proxies || []
   const boundId = String(proxy.id || vm.proxy_id || '')
-  // 本地代理固定第一。已绑到本槽的留在下拉里，否则正在用它时列表里没有。
-  const free = proxiesForVmBind(pool, id, 5, vm.node_id ?? null)
-  const bindTarget = pickBindTarget(bindId, free)
+  const proxyPool = extractBatchProxyPool(proxies.data)
   const tierKey = claudeTier(vm).key
   const now = useNow()
   const cost = vmCost(vm)
@@ -671,9 +664,10 @@ export function VmDetailBody({
             vm={vm}
             proxy={proxy}
             boundId={boundId}
-            free={free}
+            poolLimit={proxyPool.poolLimit}
+            dedicated={proxyPool.degradedPoolIds}
             pool={pool}
-            bindId={bindTarget}
+            bindId={bindId}
             canManage={perms.admin}
             busy={busy}
             onBindIdChange={setBindId}
@@ -688,15 +682,17 @@ export function VmDetailBody({
                 done: () => toast.success('已解绑'),
               })
             }
-            onAllocate={() => act('/allocate-proxy')}
-            onBind={() =>
+            onBind={(bindTarget) =>
               runJob({
                 key: 'proxy:bind',
                 run: () =>
-                  api(`/api/panel/proxies/${bindTarget}/bind`, {
-                    method: 'POST',
-                    body: JSON.stringify({ vm_id: id }),
-                  }),
+                  api(
+                    `/api/panel/proxies/${encodeURIComponent(bindTarget)}/bind`,
+                    {
+                      method: 'POST',
+                      body: JSON.stringify({ vm_id: id }),
+                    }
+                  ),
                 done: () => toast.success('已绑定'),
               })
             }

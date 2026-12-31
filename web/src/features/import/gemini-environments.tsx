@@ -78,6 +78,12 @@ import {
 } from '@/features/pools/node-pool-badges'
 import { WeightTierBadge } from '@/features/pools/pool-badges'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
+import {
+  PROXY_RANDOM,
+  geminiProxyChoices,
+  randomProxyIds,
+  resolveAccountProxy,
+} from '@/features/proxies/account-proxy'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
 import { usersQueryOptions } from '@/features/users/queries'
 import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
@@ -2271,7 +2277,7 @@ export function GeminiEnvironments({
   )
   const busy = useGeminiBusy()
   const now = useNow(60_000, !isImport)
-  const [proxyId, setProxyId] = useState('')
+  const [proxyId, setProxyId] = useState(PROXY_RANDOM)
   const [proxyPasteText, setProxyPasteText] = useState('')
   const [authMethod, setAuthMethod] = useState<'oauth' | 'oauth_file'>('oauth')
   const [accountFile, setAccountFile] = useState<File | null>(null)
@@ -2331,16 +2337,32 @@ export function GeminiEnvironments({
     [exits, seats, retrySeatEnvId]
   )
 
-  // Accounts a batch import would skip for want of a free Gemini seat.
+  const proxyOptions = geminiProxyChoices(
+    openExits,
+    seats,
+    proxies.data?.config?.degraded_pool_ids
+  )
+  const randomReady = proxyOptions.some((option) => option.random)
+  const batchCount = batchImport ? (accountImport?.accounts.length ?? 0) : 0
+  const randomSeats = proxyOptions.reduce(
+    (total, p) =>
+      p.random
+        ? total +
+          (p.limit === null ? batchCount : Math.max(0, p.limit - p.used))
+        : total,
+    0
+  )
   const batchSeatsShort =
-    batchImport && proxyId && accountImport && accountImport.accounts.length > 1
-      ? geminiBatchProxyIds(
-          proxyId,
-          openExits,
-          accountImport.accounts.length,
-          seats,
-          proxies.data?.config?.degraded_pool_ids
-        ).filter((id) => !id).length
+    batchCount > 1
+      ? proxyId === PROXY_RANDOM
+        ? Math.max(0, batchCount - randomSeats)
+        : geminiBatchProxyIds(
+            proxyId,
+            openExits,
+            batchCount,
+            seats,
+            proxies.data?.config?.degraded_pool_ids
+          ).filter((id) => !id).length
       : 0
 
   const selectedImportAccount =
@@ -2443,7 +2465,8 @@ export function GeminiEnvironments({
       toast.success(reused ? '该代理已在池中，已自动选中' : '已导入代理并选中')
       return proxy
     }
-    const chosen = openExits.find((proxy) => proxy.id === proxyId)
+    const chosenId = resolveAccountProxy(proxyId, proxyOptions)
+    const chosen = openExits.find((proxy) => proxy.id === chosenId)
     if (!chosen) {
       throw new Error('请先配置或选择一条可用的出口代理。')
     }
@@ -2470,6 +2493,7 @@ export function GeminiEnvironments({
       const resource = `${ROOT}/environments${action.id ? `/${encodeURIComponent(action.id)}` : ''}`
       if (action.type === 'start_oauth_import') {
         const chosenProxy = await resolveProxyForImport()
+        setProxyId(chosenProxy.id)
         const result = await ensureGeminiOAuthImport({
           client,
           proxy: chosenProxy,
@@ -2480,7 +2504,6 @@ export function GeminiEnvironments({
         return
       }
       if (action.type === 'create') {
-        const chosenProxy = await resolveProxyForImport()
         let parsedResult = accountImport
         if (!parsedResult) {
           const rawParsed = accountFile
@@ -2493,21 +2516,32 @@ export function GeminiEnvironments({
         if (batchImport && parsedResult && parsedResult.accounts.length > 1) {
           const created: GeminiEnvironment[] = []
           const failures: string[] = []
-          // Each account takes its own Gemini seat, starting with the chosen row.
-          const itemProxyIds = geminiBatchProxyIds(
-            chosenProxy.id,
-            openExits,
-            parsedResult.accounts.length,
-            seats,
-            proxies.data?.config?.degraded_pool_ids
-          )
-          for (let idx = 0; idx < parsedResult.accounts.length; idx += 1) {
+          const automatic = proxyId === PROXY_RANDOM && !proxyPasteText.trim()
+          const chosen = automatic ? null : await resolveProxyForImport()
+          const candidates =
+            chosen && !openExits.some((p) => p.id === chosen.id)
+              ? [chosen, ...openExits]
+              : openExits
+          const itemProxyIds = chosen
+            ? geminiBatchProxyIds(
+                chosen.id,
+                candidates,
+                parsedResult.accounts.length,
+                seats,
+                proxies.data?.config?.degraded_pool_ids
+              )
+            : randomProxyIds(proxyOptions, parsedResult.accounts.length)
+          const byId = new Map(candidates.map((p) => [p.id, p]))
+          for (let idx = 0; idx < parsedResult.accounts.length; idx++) {
             const item = parsedResult.accounts[idx]
-            const itemName = defaultGeminiEnvName(
-              chosenProxy,
-              item.suggestedName || `gemini-${idx + 1}`
-            )
             const itemProxyId = itemProxyIds[idx]
+            const itemProxy = itemProxyId ? byId.get(itemProxyId) : null
+            const itemName = itemProxy
+              ? defaultGeminiEnvName(
+                  itemProxy,
+                  item.suggestedName || `gemini-${idx + 1}`
+                )
+              : `gemini-${idx + 1}`
             if (!itemProxyId) {
               failures.push(`${itemName}: 没有空的 Gemini 代理环境名额`)
               continue
@@ -2566,6 +2600,7 @@ export function GeminiEnvironments({
         if (!importedAccount) {
           throw new Error('请选择有效的账号 JSON 文件或粘贴 Refresh Token。')
         }
+        const chosenProxy = await resolveProxyForImport()
         const env = await api<GeminiEnvironment>(resource, {
           method: 'POST',
           body: JSON.stringify({
@@ -2721,6 +2756,7 @@ export function GeminiEnvironments({
     (Boolean(batchImportSummary) || (Boolean(createdId) && !isOAuthInProgress))
 
   const hasValidProxyInput =
+    (proxyId === PROXY_RANDOM && randomReady) ||
     openExits.some((proxy) => proxy.id === proxyId) ||
     Boolean(proxyPasteText.trim())
 
@@ -3191,6 +3227,7 @@ export function GeminiEnvironments({
         ) : (
           <div className='space-y-4'>
             <GeminiImportProxy
+              options={proxyOptions}
               exits={exits}
               openExits={openExits}
               seats={seats}

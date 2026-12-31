@@ -54,6 +54,12 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { ChoiceTiles, Segmented } from '@/components/choice-tiles'
 import { dashboardQueryOptions } from '@/features/overview/queries'
+import {
+  vmProxyOptions,
+  PROXY_RANDOM,
+  resolveAccountProxy,
+} from '@/features/proxies/account-proxy'
+import { AccountProxySelect } from '@/features/proxies/account-proxy-select'
 import { proxyLabel } from '@/features/proxies/proxy-sort'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
@@ -69,6 +75,7 @@ import {
   type ClaudeManualKind,
   type CodexManualKind,
 } from './account-import-model'
+import { extractBatchProxyPool } from './batch-proxy'
 
 const WEEKDAYS = [
   [0, '日'],
@@ -79,8 +86,6 @@ const WEEKDAYS = [
   [5, '五'],
   [6, '六'],
 ] as const
-
-const AUTO_PROXY_VALUE = '__auto__'
 
 function formatCountdownMinSec(ms: number): string {
   const sec = Math.max(0, Math.floor(ms / 1000))
@@ -466,10 +471,22 @@ export function AccountImportFlow() {
 
   const isCodex = state.platform === 'openai'
 
-  const effectiveProxyId =
-    state.targetMode === 'existing'
-      ? state.proxyId || selectedVm?.proxy_id || selectedVm?.proxy?.id || ''
-      : state.proxyId
+  const existing = state.targetMode === 'existing'
+  const pool = extractBatchProxyPool(proxiesQ.data)
+  const options = vmProxyOptions(proxies, pool.poolLimit, {
+    vmId: existing ? selectedVm?.id : undefined,
+    nodeId: existing ? (selectedVm?.node_id ?? null) : state.nodeId || null,
+    owner: existing ? selectedVm?.owner_user_id : null,
+    dedicated: pool.degradedPoolIds,
+  })
+  const resolveExit = () => {
+    if (existing && !state.proxyId) {
+      const id = selectedVm?.proxy_id || selectedVm?.proxy?.id
+      if (!id) throw new Error('目标槽位没有绑定代理，请先选择代理。')
+      return id
+    }
+    return resolveAccountProxy(state.proxyId, options)
+  }
 
   const startAuth = useMutation({
     meta: { vmWrite: true },
@@ -481,7 +498,7 @@ export function AccountImportFlow() {
           body: JSON.stringify({
             platform: state.platform,
             flavor: isCodex ? undefined : state.oauthFlavor,
-            proxy_id: effectiveProxyId || undefined,
+            proxy_id: resolveExit(),
           }),
         }
       ),
@@ -507,14 +524,19 @@ export function AccountImportFlow() {
             flavor: isCodex ? undefined : state.oauthFlavor,
             draft_scope_id: authSession?.draft_scope_id,
             session_id: authSession?.session_id,
-            proxy_id: authSession?.proxy_id || effectiveProxyId || undefined,
+            proxy_id: authSession?.proxy_id || resolveExit(),
             code,
           }),
         }
       )
     },
     onSuccess: (res) => {
-      setState((prev) => applyAuthExchangeToForm(prev, res))
+      setState((prev) =>
+        applyAuthExchangeToForm(
+          prev.proxyId === PROXY_RANDOM ? { ...prev, proxyId: '' } : prev,
+          res
+        )
+      )
       setCallbackInput('')
       toast.success(
         res.profile.email
@@ -530,7 +552,11 @@ export function AccountImportFlow() {
     mutationFn: async () => {
       const valid = validateAccountImportForm(state, Date.now())
       if (!valid.ok) throw new Error(valid.error)
-      const payload = buildAccountImportCommitPayload(state)
+      const payload = buildAccountImportCommitPayload(
+        existing && !state.proxyId
+          ? state
+          : { ...state, proxyId: resolveExit() }
+      )
       return api<AccountImportCommitResponse>(
         '/api/panel/vms/account-import/commit',
         {
@@ -754,35 +780,22 @@ export function AccountImportFlow() {
               <Label htmlFor='ai-proxy'>
                 出口代理（用于 OAuth 换票与账号绑定）
               </Label>
-              <Select
-                value={state.proxyId || AUTO_PROXY_VALUE}
-                onValueChange={(v) =>
-                  patch({ proxyId: v === AUTO_PROXY_VALUE ? '' : v })
-                }
-              >
-                <SelectTrigger id='ai-proxy'>
-                  <SelectValue
-                    placeholder={
-                      state.targetMode === 'existing'
-                        ? '保持目标槽位当前出口代理'
-                        : '自动分配可用出口代理'
-                    }
-                  />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={AUTO_PROXY_VALUE}>
-                    {state.targetMode === 'existing'
-                      ? '保持目标槽位当前出口代理'
-                      : '自动分配可用出口代理（推荐）'}
-                  </SelectItem>
-                  {proxies.map((p) => (
-                    <SelectItem key={p.id || ''} value={p.id || ''}>
-                      {proxyLabel(p)}
-                      {p.geo?.country ? ` · ${p.geo.country}` : ''}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <AccountProxySelect
+                id='ai-proxy'
+                value={state.proxyId}
+                options={options}
+                keepCurrent={existing}
+                onChange={(v) => {
+                  setAuthSession(null)
+                  patch({ proxyId: v === PROXY_RANDOM && !existing ? '' : v })
+                }}
+              />
+              {existing && state.proxyId && (
+                <p className='text-xs text-muted-foreground'>
+                  提交时会更换 {selectedVm?.name || state.targetVmId}{' '}
+                  的出口代理。
+                </p>
+              )}
             </div>
           </div>
         </section>

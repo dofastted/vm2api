@@ -35,6 +35,7 @@ import { copyProxyAddresses, orderedSelectedProxies } from './proxy-batch-copy'
 import { ProxyBatchDialog } from './proxy-batch-dialog'
 import {
   canUseProxyBatch,
+  summarizeProxyBatchImpact,
   probeProxyAnthropic,
   proxyBatchPermissions,
   toggleProxyRangeSelection,
@@ -44,11 +45,12 @@ import {
 import { ProxyBulkActions } from './proxy-bulk-actions'
 import { ProxyEditDialog } from './proxy-edit-dialog'
 import {
-  proxyGeminiRows,
+  proxyMatchesAccount,
+  proxyInGeminiFilter,
   proxyPageGeminiSeats,
-  proxyTakesGemini,
 } from './proxy-gemini-seats'
 import { createProxyHover } from './proxy-hover'
+import { ProxyImpact } from './proxy-impact'
 import { ProxyImportPanel } from './proxy-import-panel'
 import { ProxyList } from './proxy-list'
 import { ProxyOverview } from './proxy-overview'
@@ -60,11 +62,7 @@ import {
   regionLabel,
 } from './proxy-region'
 import { ProxyRegionRail } from './proxy-region-rail'
-import {
-  bindOutcome,
-  deleteConfirmText,
-  disableConfirmText,
-} from './proxy-results'
+import { bindOutcome } from './proxy-results'
 import type { ProxyRowActions } from './proxy-row'
 import { SeatCells } from './proxy-seats'
 import {
@@ -75,7 +73,7 @@ import {
   proxyLabel,
   proxyInFilter,
   proxyIsControlLocal,
-  proxyMatchesQuery,
+  proxyIsLocal,
   readPositive,
   sortedProxies,
 } from './proxy-sort'
@@ -184,8 +182,8 @@ export function ProxiesPage() {
   const total = Number(tot.total ?? list.length)
   const slotsUsed = Number(tot.slots_used ?? tot.bound ?? 0)
   const slotsCap = Number(tot.slots_cap ?? total * bindLimit)
-  // Gemini 环境名额：上限来自池配置（旧后端没有 `bind_limit` 就不显示 Gemini 表），
-  // 占用从 Gemini 环境列表现算、不写在代理上；环境列表只有管理员读得到。
+  const [geminiFilter, setGeminiFilter] = useState(false)
+  const [move, setMove] = useState<{ id: string; vmId: string } | null>(null)
   const geminiInventory = useQuery({
     ...geminiInventoryOptions(),
     enabled: canManage && cfg.bind_limit != null,
@@ -195,9 +193,18 @@ export function ProxiesPage() {
     [canManage, cfg.bind_limit, geminiInventory.data]
   )
 
+  const geminiFilterSeats = geminiFilter ? geminiSeats : null
   const sorted = useMemo(
-    () => sortedProxies(list, sortKey, sortDir),
-    [list, sortKey, sortDir]
+    () =>
+      sortedProxies(
+        list,
+        sortKey,
+        sortDir,
+        geminiFilterSeats
+          ? (p) => geminiFilterSeats.use.get(p.id || '')?.length ?? 0
+          : undefined
+      ),
+    [list, sortKey, sortDir, geminiFilterSeats]
   )
   const vmById = useMemo(() => new Map(vms.map((v) => [v.id, v])), [vms])
   const ownerOf = useMemo(() => {
@@ -209,31 +216,22 @@ export function ProxiesPage() {
   // 搜索严格遵循当前选中的筛选档（全部 / 有空位 / 已满 / 健康状态），不再强行藏掉已满、禁用或失效代理。
   const matchesOthers = useCallback(
     (p: VmProxySnap) =>
-      proxyInFilter(p, filter, bindLimit) &&
-      proxyMatchesQuery(p, deferredQuery, (id) => vmById.get(id)?.name || ''),
-    [filter, bindLimit, deferredQuery, vmById]
+      (geminiFilterSeats
+        ? proxyInGeminiFilter(p, filter, geminiFilterSeats)
+        : proxyInFilter(p, filter, bindLimit)) &&
+      proxyMatchesAccount(
+        p,
+        deferredQuery,
+        (id) => vmById.get(id)?.name || '',
+        geminiSeats
+      ),
+    [filter, bindLimit, deferredQuery, vmById, geminiSeats, geminiFilterSeats]
   )
   const matches = useCallback(
     (p: VmProxySnap) => proxyInRegion(p, region) && matchesOthers(p),
     [region, matchesOthers]
   )
   const rows = useMemo(() => sorted.filter(matches), [sorted, matches])
-  const gemini = useMemo(
-    () =>
-      geminiSeats
-        ? {
-            seats: geminiSeats,
-            all: sorted.filter(proxyTakesGemini),
-            rows: proxyGeminiRows(sorted, geminiSeats, {
-              filter,
-              query: deferredQuery,
-              inRegion: (p) => proxyInRegion(p, region),
-              vmName: (id) => vmById.get(id)?.name || '',
-            }),
-          }
-        : null,
-    [geminiSeats, sorted, filter, deferredQuery, region, vmById]
-  )
   const batchPerms = useMemo(
     () => proxyBatchPermissions(me.data?.role),
     [me.data?.role]
@@ -312,8 +310,8 @@ export function ProxiesPage() {
         }
       : undefined
   const regions = useMemo(
-    () => regionGroups(list, bindLimit, matchesOthers),
-    [list, bindLimit, matchesOthers]
+    () => regionGroups(list, bindLimit, matchesOthers, geminiFilterSeats),
+    [list, bindLimit, matchesOthers, geminiFilterSeats]
   )
   const regionTotals = regions.reduce(
     (acc, g) => ({ count: acc.count + g.count, free: acc.free + g.free }),
@@ -323,7 +321,11 @@ export function ProxiesPage() {
     ? [regionLabel(region.country), region.city].filter(Boolean).join(' · ')
     : ''
   const deleting = list.find((p) => p.id === delId)
-  const delBound = proxyBoundIds(deleting).length
+  const impactOf = (p?: VmProxySnap | null) =>
+    summarizeProxyBatchImpact(p ? [p] : [], geminiSeats, vmById)
+  const unknown = (p?: VmProxySnap | null) =>
+    !!p && !proxyIsLocal(p) && !geminiSeats
+
   const disabling = list.find((p) => p.id === disableId)
   const editing = list.find((p) => p.id === editId) || null
 
@@ -500,7 +502,10 @@ export function ProxiesPage() {
               setDisableId(item.id)
             }
           },
-          onBind: (id: string, vmId: string) => bind.mutate({ id, vmId }),
+          onBind: (id: string, vmId: string) =>
+            ownerOf.has(vmId)
+              ? setMove({ id, vmId })
+              : bind.mutate({ id, vmId }),
           onUnbind: (id: string, vmId: string) => setUnbindTarget({ id, vmId }),
         }
       : {}),
@@ -606,6 +611,7 @@ export function ProxiesPage() {
             vms={vms}
             ownerOf={ownerOf}
             poolLimit={bindLimit}
+            gemini={geminiSeats}
             slotsUsed={slotsUsed}
             slotsCap={slotsCap}
             probeMin={probeMin}
@@ -693,6 +699,7 @@ export function ProxiesPage() {
               batchBar={
                 canBatch && batchMode ? (
                   <ProxyBatchBar
+                    gemini={geminiSeats}
                     visibleProxies={rows}
                     selectedProxies={selectedProxies}
                     hiddenSelectedCount={hiddenSelectedCount}
@@ -731,7 +738,9 @@ export function ProxiesPage() {
                 ) : undefined
               }
               selection={batchSelection}
-              gemini={gemini}
+              gemini={geminiSeats}
+              geminiFilter={!!geminiFilterSeats}
+              onGeminiFilter={setGeminiFilter}
             />
           </div>
         </div>
@@ -768,6 +777,7 @@ export function ProxiesPage() {
             drawer.open || manageLoaded ? (
               <Suspense fallback={null}>
                 <LazyProxyManagePanel
+                  gemini={geminiSeats}
                   proxies={list}
                   bindLimit={bindLimit}
                   probeMin={probeMin}
@@ -801,6 +811,8 @@ export function ProxiesPage() {
       />
       <ProxyEditDialog
         proxy={editing}
+        impact={impactOf(editing)}
+        unknown={unknown(editing)}
         onOpenChange={(open) => !open && setEditId('')}
       />
       <ConfirmDialog
@@ -822,7 +834,14 @@ export function ProxiesPage() {
         open={!!delId}
         onOpenChange={() => setDelId('')}
         title='删除代理'
-        desc={deleteConfirmText(delBound)}
+        disabled={geminiInventory.isLoading || !deleting}
+        desc={
+          <ProxyImpact
+            action='delete'
+            impact={impactOf(deleting)}
+            unknown={unknown(deleting)}
+          />
+        }
         confirmText='删除代理'
         cancelBtnText='取消'
         destructive
@@ -835,7 +854,14 @@ export function ProxiesPage() {
         open={!!disableId}
         onOpenChange={() => setDisableId('')}
         title='禁用代理'
-        desc={disableConfirmText(proxyBoundIds(disabling).length)}
+        disabled={geminiInventory.isLoading || !disabling}
+        desc={
+          <ProxyImpact
+            action='disable'
+            impact={impactOf(disabling)}
+            unknown={unknown(disabling)}
+          />
+        }
         confirmText='禁用代理'
         cancelBtnText='取消'
         destructive
@@ -844,7 +870,25 @@ export function ProxiesPage() {
           if (disableId) setEnabled.mutate({ id: disableId, on: false })
         }}
       />
+      {move && (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setMove(null)
+          }}
+          title='确认更换代理'
+          desc={`${vmById.get(move.vmId)?.name || move.vmId} 将从 ${ownerOf.get(move.vmId)?.label || ownerOf.get(move.vmId)?.id} 切换到 ${proxyById.get(move.id)?.label || move.id}，连接可能中断。`}
+          confirmText='更换代理'
+          handleConfirm={() => {
+            bind.mutate(move)
+            setMove(null)
+          }}
+        />
+      )}
       <ProxyBatchDialog
+        loadingInventory={geminiInventory.isLoading}
+        gemini={geminiSeats}
+        vmById={vmById}
         action={batchAction}
         selectedProxies={selectedProxies}
         onOpenChange={(open) => {

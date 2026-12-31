@@ -26,7 +26,7 @@ import {
 } from '@/components/ui/tooltip'
 import type { GeminiSeats } from '@/features/import/gemini-operations'
 import type { ProxyBatchSelection } from './proxy-batch-model'
-import { GeminiProxyTable } from './proxy-gemini-table'
+import { proxyInGeminiFilter } from './proxy-gemini-seats'
 import type { ProxyHover } from './proxy-hover'
 import {
   PROXY_ROW_GRID,
@@ -65,8 +65,8 @@ const COLUMNS: { label: string; sort?: ProxySortKey }[] = [
   { label: '状态', sort: 'status' },
   { label: '延迟', sort: 'latency' },
   { label: 'Anthropic' },
-  { label: '槽位绑定', sort: 'seats' },
-  { label: '已绑槽位' },
+  { label: '绑定名额 · 分开计算', sort: 'seats' },
+  { label: '已绑账号' },
   { label: '操作' },
 ]
 
@@ -96,6 +96,8 @@ export function ProxyList({
   batchBar,
   selection,
   gemini,
+  geminiFilter,
+  onGeminiFilter,
 }: {
   /** 已排序全集，用于筛选计数。 */
   all: VmProxySnap[]
@@ -125,17 +127,9 @@ export function ProxyList({
   toolbarAction?: ReactNode
   batchBar?: ReactNode
   selection?: ProxyBatchSelection
-  /**
-   * Gemini 表：每条代理的 Gemini 环境名额与绑在上面的 Gemini 环境。不给就不显示
-   * （非管理员、旧后端没有 `bind_limit`、或 Gemini 宿主不可用）。
-   */
-  gemini?: {
-    seats: GeminiSeats
-    /** 按当前筛选算好的行（已排除本地代理）。 */
-    rows: VmProxySnap[]
-    /** 未筛选的全部可用行，用于表头总数。 */
-    all: VmProxySnap[]
-  } | null
+  gemini?: GeminiSeats | null
+  geminiFilter?: boolean
+  onGeminiFilter?: (on: boolean) => void
 }) {
   const searchRef = useRef<HTMLInputElement>(null)
   const healthFilter = !SEAT_FILTERS.some((f) => f.key === filter)
@@ -194,6 +188,20 @@ export function ProxyList({
           </kbd>
         </search>
 
+        {gemini && onGeminiFilter && (
+          <Select
+            value={geminiFilter ? 'gemini' : 'vm'}
+            onValueChange={(v) => onGeminiFilter(v === 'gemini')}
+          >
+            <SelectTrigger size='sm' aria-label='按哪份名额筛选'>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value='vm'>Claude / Codex</SelectItem>
+              <SelectItem value='gemini'>Gemini</SelectItem>
+            </SelectContent>
+          </Select>
+        )}
         <div
           role='group'
           aria-label='按槽位绑定筛选'
@@ -203,7 +211,11 @@ export function ProxyList({
             const n =
               f.key === 'all'
                 ? all.length
-                : all.filter((p) => proxyInFilter(p, f.key, poolLimit)).length
+                : all.filter((p) =>
+                    gemini && geminiFilter
+                      ? proxyInGeminiFilter(p, f.key, gemini)
+                      : proxyInFilter(p, f.key, poolLimit)
+                  ).length
             const on = filter === f.key
             return (
               <button
@@ -363,6 +375,7 @@ export function ProxyList({
           <ul role='rowgroup' className='divide-y divide-border/60'>
             {rows.map((p, idx) => (
               <ProxyRow
+                gemini={gemini}
                 key={p.id}
                 proxy={p}
                 vms={vms}
@@ -404,14 +417,6 @@ export function ProxyList({
           ) : null}
         </div>
       )}
-
-      {gemini && gemini.all.length ? (
-        <GeminiProxyTable
-          rows={gemini.rows}
-          all={gemini.all}
-          seats={gemini.seats}
-        />
-      ) : null}
 
       <p className='border-t px-4 py-2 text-[11px] text-muted-foreground'>
         {rows.length === all.length
