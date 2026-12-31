@@ -21,7 +21,7 @@ def expected_usage(case):
         cost += write * 6000
     if case == "claude-short":
         write = 1000
-        cost += write * 3751
+        cost += write * 3750
     if case == "openai-cache":
         read, write = 40, 64
         inputs -= read + write
