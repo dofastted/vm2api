@@ -1,10 +1,11 @@
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 from pathlib import Path
 import select
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -15,6 +16,7 @@ from lab import require_injection
 
 
 HERE = Path(__file__).resolve().parent
+ENV_ERRORS = (RuntimeError, OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError)
 SNAPSHOT = (HERE / "snapshot.sql").read_text()
 REDIS = """
 local result = {}
@@ -46,10 +48,37 @@ def docker(*args, data=None):
     ).stdout.strip()
 
 
+def terminate(signum, frame):
+    raise SystemExit(2)
+
+
+@contextmanager
+def defer_termination():
+    pending = False
+
+    def mark_pending(signum, frame):
+        nonlocal pending
+        pending = True
+
+    previous = signal.signal(signal.SIGTERM, mark_pending)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        if pending:
+            raise SystemExit(2)
+
+
+def remove_container(cid):
+    with defer_termination():
+        docker("rm", "-fv", cid)
+
+
 def start(stack, *args):
-    cid = docker("run", "--pull=never", "-d", *args)
-    stack.callback(docker, "rm", "-fv", cid)
-    return cid
+    with defer_termination():
+        cid = docker("run", "--pull=never", "-d", *args)
+        stack.callback(remove_container, cid)
+        return cid
 
 
 def read(proc):
@@ -279,7 +308,7 @@ def main():
                 lab = Lab(stack, args.binary, args.image, case, args.arch)
                 row = exercise(lab, case, docker)
                 lab.close()
-        except (RuntimeError, OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError) as exc:
+        except ENV_ERRORS as exc:
             row = dict(case=case, environment=True, errors=[str(exc)])
         row.update(seconds=round(time.monotonic() - begin, 3), replay=f"{replay} --case {case}")
         rows.append(row)
@@ -319,8 +348,11 @@ def main():
 
 
 if __name__ == "__main__":
+    previous = signal.signal(signal.SIGTERM, terminate)
     try:
         sys.exit(main())
-    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
+    except ENV_ERRORS as error:
         print(f"Lab error: {error}", file=sys.stderr)
         sys.exit(2)
+    finally:
+        signal.signal(signal.SIGTERM, previous)

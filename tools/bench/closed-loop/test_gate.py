@@ -1,3 +1,8 @@
+from contextlib import redirect_stderr
+import io
+import runpy
+import subprocess
+import sys
 import unittest
 from unittest.mock import Mock, patch
 
@@ -10,6 +15,42 @@ from gate import check_state, client_checks, compare, decode
 
 
 class GateTests(unittest.TestCase):
+    def test_cli_observation_errors_are_environment_failures(self):
+        for exc in (KeyError, IndexError, TypeError):
+            with (
+                self.subTest(exc=exc),
+                patch.object(sys, "argv", ["run.py", "--image", "fixture"]),
+                patch.object(subprocess, "run", side_effect=exc("missing observation")),
+                redirect_stderr(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as exit_code:
+                    runpy.run_path(run.__file__, run_name="__main__")
+                self.assertEqual(exit_code.exception.code, 2)
+
+    def test_termination_during_container_creation_still_removes_volume(self):
+        script = """
+import os, runpy, signal, subprocess, sys
+from unittest.mock import patch
+def fake(command, **kwargs):
+    if command[1] == 'image':
+        return subprocess.CompletedProcess(command, 0, 'image-id amd64')
+    if command[1] == 'run':
+        os.kill(os.getpid(), signal.SIGTERM)
+        return subprocess.CompletedProcess(command, 0, 'created')
+    if command[1:]==['rm','-fv','created']:
+        print('removed')
+        return subprocess.CompletedProcess(command, 0, 'created')
+    raise AssertionError(command[1])
+sys.argv = ['run.py','--image','fixture']
+with patch.object(subprocess,'run',fake):
+    runpy.run_path('run.py',run_name='__main__')
+"""
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", script], cwd=run.HERE, text=True, capture_output=True, timeout=5
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("removed", proc.stdout)
+
     def test_idle_counters_do_not_prove_live_batch_persisted(self):
         stats = {**dict.fromkeys(lab.BUSY, 0), **dict.fromkeys(lab.CONNECTED, True)}
         pending = {
