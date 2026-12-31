@@ -74,12 +74,12 @@ export function probeAllOutcome(data: ProbeAllResult): Outcome {
 
 export function disableConfirmText(bound: number): string {
   return bound
-    ? `禁用后，绑在这条代理上的 ${bound} 台槽位会全部停止调度，重新启用代理后才恢复。确认禁用？`
-    : '禁用后这条代理不再接新槽位。确认禁用？'
+    ? `禁用将影响 ${bound} 个账号。保留原绑定，重新启用或换绑前无法使用此出口。`
+    : '禁用后这条代理不再接受新绑定。确认禁用？'
 }
 
 export function deleteConfirmText(bound: number): string {
   return bound
-    ? `删除后，绑在这条代理上的 ${bound} 台槽位会解绑并停止调度，要重新绑定代理才能恢复。确认删除？`
-    : '删除这条 SOCKS5？'
+    ? `删除将影响 ${bound} 个账号。原出口将不可用，需重新绑定代理才能恢复。`
+    : '删除这条代理？'
 }

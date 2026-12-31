@@ -41,6 +41,10 @@ import { PlatformChip } from '@/components/platform-chip'
 import { meQueryOptions } from '@/features/auth/queries'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import {
+  resolveAccountProxy,
+  vmProxyOptions,
+} from '@/features/proxies/account-proxy'
+import {
   COMPUTER_SOURCE_OPTIONS,
   claudeComputerFields,
   computerSourceBlockedReason,
@@ -467,6 +471,15 @@ export function useCreateVmDraft({
       // 纯非 ASCII 名称（如「测试槽」）清洗后为空：不发 id，让后端自动编号。
       const id = typedName ? vmIdOf(typedName) || undefined : undefined
       const nodeId = platform === 'openai' ? '' : placement.nodeId
+      const proxyId =
+        wantsExit && exit.visible
+          ? resolveAccountProxy(
+              exit.value,
+              vmProxyOptions(exit.options, exit.poolLimit, {
+                dedicated: exit.dedicated,
+              })
+            )
+          : null
       const payload = isHostCodex
         ? {
             id,
@@ -478,7 +491,7 @@ export function useCreateVmDraft({
             platform,
             family: 'codex',
             runtime_type: 'host' as const,
-            ...(wantsExit && exit.proxyId ? { proxy_id: exit.proxyId } : {}),
+            ...(proxyId ? { proxy_id: proxyId } : {}),
           }
         : {
             id,
@@ -506,7 +519,7 @@ export function useCreateVmDraft({
                 })
               : {}),
             ...(nodeId ? { node_id: nodeId } : {}),
-            ...(wantsExit && exit.proxyId ? { proxy_id: exit.proxyId } : {}),
+            ...(proxyId ? { proxy_id: proxyId } : {}),
             ...(desktopAllowed && desktop ? { desktop: true } : {}),
             ...createMachinePayload({ runtimeType, memory, vcpus, diskGb }),
           }

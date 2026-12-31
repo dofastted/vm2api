@@ -907,7 +907,7 @@ impl ApiKeysRepo {
         }
         if let ImageWrite::Panel { multiplier, .. } = write {
             let group = tx.query_opt("SELECT rate_multiplier FROM groups WHERE id=$1 AND status='active' AND deleted_at IS NULL FOR SHARE", &[&rec.group_id]).await?.ok_or_else(image_conflict)?;
-            if group.get::<_, f64>(0) != multiplier {
+            if gateway_store::effective_group_rate(group.get(0)) != multiplier {
                 return Err(image_conflict());
             }
             if let Some(owner) = &rec.owner_id

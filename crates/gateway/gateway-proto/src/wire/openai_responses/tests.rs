@@ -1711,3 +1711,62 @@ fn codex_named_ciphertext_is_bounded_and_stays_in_its_scope() {
     assert!(codex_named_ciphertext("", "unscoped words", true));
     assert!(!codex_named_ciphertext("", "unscoped words", false));
 }
+
+#[test]
+fn v2_p1_custom_tool_json_escape_multibyte_does_not_panic() {
+    for payload in [
+        r#"{"input":"\u123😀abc"}"#,
+        r#"{"input":"\uD83D\u12😀abc"}"#,
+        r#"{"input":"\uD83D\u0041"}"#,
+        r#"{"input":"\uD83D\uDE80"}"#,
+    ] {
+        let mut state = CustomInputStreamState::default();
+        let _ = state.push_json_chunk(payload);
+    }
+    let mut valid_pair = CustomInputStreamState::default();
+    assert_eq!(
+        valid_pair.push_json_chunk(r#"{"input":"\uD83D\uDE80"}"#),
+        "🚀"
+    );
+    let mut non_low = CustomInputStreamState::default();
+    assert_eq!(
+        non_low.push_json_chunk(r#"{"input":"\uD83D\u0041"}"#),
+        "\u{FFFD}A"
+    );
+
+    let mut enc = OpenAiResponsesStreamEncoder::new_sse().with_custom_tools(["apply_patch"]);
+    let mut out = BytesMut::new();
+    for ev in [
+        FlatStreamEvent::MessageStart {
+            message_id: "resp_utf8_custom".to_owned(),
+            model: "gpt-5.4".to_owned(),
+            role: FlatRole::Assistant,
+        },
+        FlatStreamEvent::ToolCallStart {
+            index: 0,
+            call_id: "call_utf8_1".to_owned(),
+            name: "apply_patch".to_owned(),
+            signature: None,
+            is_custom: true,
+            namespace: None,
+        },
+        FlatStreamEvent::ToolCallArgsDelta {
+            index: 0,
+            call_id: Some("call_utf8_1".to_owned()),
+            partial_json: r#"{"input":"\u123😀abc"}"#.to_owned(),
+        },
+        FlatStreamEvent::ToolCallEnd {
+            index: 0,
+            call_id: Some("call_utf8_1".to_owned()),
+        },
+        FlatStreamEvent::Stop {
+            reason: FlatStopReason::ToolUse,
+            stop_sequence: None,
+            safeguard_results: None,
+        },
+    ] {
+        enc.encode(ev, &mut out).unwrap();
+    }
+    let rendered = std::str::from_utf8(&out).unwrap();
+    assert!(rendered.contains("response.output_item.done"));
+}

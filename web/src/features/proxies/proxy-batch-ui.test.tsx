@@ -3,10 +3,12 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ProxyAnthropicProbe, VmProxySnap } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import { geminiSeats } from '@/features/import/gemini-operations'
 import { ProxyBatchBar } from './proxy-batch-bar'
 import { ProxyBatchDialog } from './proxy-batch-dialog'
 import { proxyBatchPermissions } from './proxy-batch-model'
 import { ProxyEditDialog } from './proxy-edit-dialog'
+import { proxyMatchesAccount } from './proxy-gemini-seats'
 import { createProxyHover } from './proxy-hover'
 import { ProxyList } from './proxy-list'
 import {
@@ -100,6 +102,49 @@ const emptyPending = {
 }
 
 describe('Proxy batch UI components', () => {
+  it.each([false, true])(
+    'shows a searchable disabled reference in expanded details (active sibling: %s)',
+    (active) => {
+      const proxy = sampleProxies[1]
+      const gemini = geminiSeats(2, [
+        {
+          id: 'env-a',
+          name: 'Old account',
+          proxy_id: proxy.id,
+          auth_state: 'disabled',
+        },
+        ...(active
+          ? [{ id: 'env-b', name: 'Active account', proxy_id: proxy.id }]
+          : []),
+      ])!
+      expect(proxyMatchesAccount(proxy, 'old account', () => '', gemini)).toBe(
+        true
+      )
+      expect(gemini.use.get(proxy.id!) ?? []).toEqual(active ? ['env-b'] : [])
+      const html = wrap(
+        <ProxyDetail
+          id='detail'
+          proxy={proxy}
+          gemini={gemini}
+          vms={[]}
+          vmById={new Map()}
+          ownerOf={new Map()}
+          ids={[]}
+          free={2}
+          bindable
+          dead={false}
+          local={false}
+          error=''
+          pending={emptyPending}
+          actions={noopActions}
+        />
+      )
+      expect(html).toContain('Old account')
+      expect(html).toContain('已停用，不占名额')
+      expect(html.includes('Active account')).toBe(active)
+    }
+  )
+
   it('shows only exportable count and disables copy while pending or local-only', () => {
     const render = (selected: VmProxySnap[], copying = false) =>
       wrap(
@@ -126,6 +171,34 @@ describe('Proxy batch UI components', () => {
     expect(copyButton(render(sampleProxies, true), '复制中…')).toContain(
       'disabled=""'
     )
+  })
+
+  it('explains why idle selection skips rows with unknown Gemini usage', () => {
+    const bar = (gemini?: ReturnType<typeof geminiSeats>) =>
+      wrap(
+        <ProxyBatchBar
+          gemini={gemini}
+          visibleProxies={sampleProxies}
+          selectedProxies={[]}
+          hiddenSelectedCount={0}
+          perms={proxyBatchPermissions('admin')}
+          onSelectIds={vi.fn()}
+          onClear={vi.fn()}
+          onTrigger={vi.fn()}
+          onExit={vi.fn()}
+        />
+      )
+    expect(bar(null)).toContain('Gemini 绑定情况未知')
+    expect(bar(null)).toContain('勾选空闲 (0)')
+    expect(bar()).toContain('勾选空闲 (2)')
+    expect(bar(geminiSeats(1, []))).not.toContain('Gemini 绑定情况未知')
+    expect(
+      bar(
+        geminiSeats(1, [
+          { id: 'env-b', proxy_id: 'px-us-1', auth_state: 'disabled' },
+        ])
+      )
+    ).toContain('勾选空闲 (1)')
   })
 
   it('renders admin batch bar counts, quick-select buttons, and action buttons', () => {
@@ -328,6 +401,45 @@ vi.mock('@/components/ui/dialog', () => {
     DialogHeader: pass,
     DialogTitle: pass,
   }
+})
+
+describe('proxy impact', () => {
+  it.each(['disable', 'delete'] as const)(
+    'includes Gemini before %s',
+    (action) => {
+      const seats = geminiSeats(2, [
+        { id: 'shared-id', name: 'Gemini Alpha', proxy_id: 'mixed' },
+        { id: 'env-only', name: 'Gemini Beta', proxy_id: 'only' },
+        { id: 'other', name: 'Out of scope', proxy_id: 'outside' },
+      ])
+      const html = wrap(
+        <ProxyBatchDialog
+          action={action}
+          gemini={seats}
+          selectedProxies={[
+            {
+              id: 'mixed',
+              enabled: true,
+              bound_vm_ids: ['shared-id', 'vm-b'],
+              bound_codex_vm_ids: ['vm-b'],
+            },
+            { id: 'only', enabled: true },
+          ]}
+          onOpenChange={() => undefined}
+          onFinished={() => undefined}
+        />
+      )
+      expect(html).toContain('影响 4 个账号')
+      for (const name of [
+        'Claude · shared-id',
+        'Codex · vm-b',
+        'Gemini · Gemini Alpha',
+        'Gemini · Gemini Beta',
+      ])
+        expect(html).toContain(name)
+      expect(html).not.toContain('Out of scope')
+    }
+  )
 })
 
 describe('Anthropic batch dialog (confirm phase)', () => {

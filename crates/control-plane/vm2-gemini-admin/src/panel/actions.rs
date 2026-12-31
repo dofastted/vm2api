@@ -129,6 +129,7 @@ impl GeminiPanel {
         let raw = self.deps.host.call("get", id_payload(id)).await?;
         let bare = crate::envview::EnvViewInput {
             id: Some(id),
+            with_proxy_ready: true,
             ..crate::envview::EnvViewInput::bare(
                 self.deps.catalog.as_ref(),
                 self.deps.profiles.as_ref(),
@@ -1230,9 +1231,43 @@ impl GeminiPanel {
     }
 
     /// `POST /environments/:id/enable` (routes.mjs:6446-6524).
-    async fn enable(&self, id: &str, actor: &str) -> Result<PanelAnswer, PanelError> {
+    async fn enable(
+        self: &std::sync::Arc<Self>,
+        id: &str,
+        actor: &str,
+    ) -> Result<PanelAnswer, PanelError> {
         let owner = self.env_owner_of(id);
-        let enable_res = self.deps.host.call("enable", id_payload(id)).await?;
+        let current = self.read_environment(id).await?;
+        let proxy_id = current["proxy_id"].as_str();
+        let enable = || self.deps.host.call("enable", id_payload(id));
+        let result = if current["auth_state"] == "disabled"
+            && let Some(proxy_id) = proxy_id
+        {
+            self.with_mutation_lock(&format!("proxy:{proxy_id}"), async {
+                let _seat = self.claim_seat(proxy_id, Some(id)).await?;
+                enable().await
+            })
+            .await
+        } else {
+            enable().await
+        };
+        let enable_res = match result {
+            Err(error) if error.code() == "gemini_proxy_seat_taken" => {
+                return Ok(fail(
+                    409,
+                    error.code(),
+                    "这条代理的 Gemini 名额已满，请更换代理或腾出名额后再启用",
+                ));
+            }
+            Err(error) if error.code() == "gemini_proxy_slash24_conflict" => {
+                return Ok(fail(
+                    409,
+                    error.code(),
+                    "这条代理所在的 /24 网段已被 Gemini 账号占用，请更换不同网段的代理或腾出名额后再启用",
+                ));
+            }
+            other => other?,
+        };
         let mut env = match enable_res.get("environment") {
             Some(e @ (Value::Object(_) | Value::Array(_))) => e.clone(),
             _ => self.deps.host.call("get", id_payload(id)).await?,
@@ -1254,7 +1289,9 @@ impl GeminiPanel {
         self.deps.catalog_sync.sync_discovered_models(&env);
         self.deps.scheduler.invalidate_catalog_cache();
         self.deps.scheduler.sync_config_now("gemini_enable").await;
-        self.retest_for_enable(id).await?;
+        if proxy_id.is_some() {
+            self.retest_for_enable(id).await?;
+        }
         self.deps
             .prefs
             .patch(
@@ -1268,7 +1305,7 @@ impl GeminiPanel {
             .await;
         self.sync_slot(
             &env,
-            self.model_available(id),
+            proxy_id.is_some() && self.model_available(id),
             Some(owner.clone()),
             Some("manual_enable"),
             Some(actor),
@@ -1277,6 +1314,7 @@ impl GeminiPanel {
             &env,
             ToEnvOpts {
                 id: Some(id),
+                with_proxy_ready: proxy_id.is_none(),
                 owner_user_id: Some(owner),
                 ..ToEnvOpts::default()
             },

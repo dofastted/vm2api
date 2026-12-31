@@ -234,7 +234,7 @@ pub fn normalize_image_edit_body(
     Ok(Value::Object(body))
 }
 
-const DEFAULT_GEMINI_IMAGE_MODEL: &str = "gemini-nano-banana-3";
+pub(super) const DEFAULT_GEMINI_IMAGE_MODEL: &str = "gemini-nano-banana-3";
 
 const AGY_IMAGE_ASPECT_RATIOS: [(&str, f64); 7] = [
     ("1:1", 1.0),

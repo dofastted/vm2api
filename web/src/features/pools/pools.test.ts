@@ -240,10 +240,8 @@ function makePool(overrides: Partial<SchedulerPool> = {}): SchedulerPool {
 describe('v4 locked defaults & provider prompt lock', () => {
   it('enforces all v4 locked default values on new pool drafts', () => {
     expect(POOL_LOCKED_DEFAULTS.exclusive_members).toBe(false)
-    expect(POOL_LOCKED_DEFAULTS.session_overflow_policy).toBe(
-      'spill_immediately'
-    )
-    expect(POOL_LOCKED_DEFAULTS.session_busy_wait_ms).toBe(0)
+    expect(POOL_LOCKED_DEFAULTS.session_overflow_policy).toBe('wait_then_spill')
+    expect(POOL_LOCKED_DEFAULTS.session_busy_wait_ms).toBe(5000)
     expect(POOL_LOCKED_DEFAULTS.machine_ttl_seconds).toBe(604800)
     expect(POOL_LOCKED_DEFAULTS.session_ttl_seconds).toBe(86400)
     expect(POOL_LOCKED_DEFAULTS.session_queue_max).toBe(16)
@@ -254,8 +252,8 @@ describe('v4 locked defaults & provider prompt lock', () => {
     const draft = createDefaultPoolDraft()
     expect(draft.intra_tier_strategy).toBe('inherit')
     expect(draft.exclusive_members).toBe(false)
-    expect(draft.session_overflow_policy).toBe('spill_immediately')
-    expect(draft.session_busy_wait_ms).toBe(0)
+    expect(draft.session_overflow_policy).toBe('wait_then_spill')
+    expect(draft.session_busy_wait_ms).toBe(5000)
     expect(draft.machine_ttl_seconds).toBe(604800)
     expect(draft.session_ttl_seconds).toBe(86400)
     expect(draft.session_queue_max).toBe(16)
@@ -1326,6 +1324,28 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
         )
       )
       expect(nonCacheHtml).toContain('id="pool-idle-first-window"')
+    }
+  })
+
+  it('v2_p7_pool_defaults_and_normalize_match_backend_safe_defaults', async () => {
+    expect(POOL_LOCKED_DEFAULTS.session_overflow_policy).toBe('wait_then_spill')
+    expect(POOL_LOCKED_DEFAULTS.session_busy_wait_ms).toBe(5000)
+
+    const draft = createDefaultPoolDraft({ name: 'Safe Pool' })
+    const payload = buildPoolPayload(draft)
+    expect(payload.session_overflow_policy).toBe('wait_then_spill')
+    expect(payload.session_busy_wait_ms).toBe(5000)
+
+    const spy = vi.spyOn(apiModule, 'api').mockResolvedValueOnce({
+      pools: [{ id: 'p-safe', name: 'Safe Pool' }],
+    } as never)
+    try {
+      const pools = await poolsApiModule.listSchedulerPools()
+      expect(pools).toHaveLength(1)
+      expect(pools[0].session_overflow_policy).toBe('wait_then_spill')
+      expect(pools[0].session_busy_wait_ms).toBe(5000)
+    } finally {
+      spy.mockRestore()
     }
   })
 })
