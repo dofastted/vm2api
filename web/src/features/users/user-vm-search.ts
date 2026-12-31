@@ -1,5 +1,3 @@
-/** URL state of the users page: `view=vms` opens the user–VM directory. */
-
 export const USER_VM_PAGE_SIZES = [50, 100, 200] as const
 export const USER_VM_PAGE_SIZE_DEFAULT = 50
 

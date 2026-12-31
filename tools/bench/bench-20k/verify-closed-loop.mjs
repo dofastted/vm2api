@@ -1,14 +1,4 @@
 #!/usr/bin/env node
-/**
- * Closed-loop zero-loss & zero-drift integrity verifier for Phase 0 20K RPM benchmarks.
- *
- * After load finishes, waits for PgLogWriter + ApiKeyStore write-behind drain and verifies:
- * 1. PG `usage_logs` persisted row count vs expected completed requests (loss rate / diff).
- * 2. PG `api_keys` billing counters (`quota_requests_used`, `tokens_in`, `tokens_out`, `quota_used`)
- *    vs `SUM(...) FROM usage_logs GROUP BY api_key_id`.
- * 3. `PgLogWriter` counters (`overflowDirect`, `fallbacks`, `dropped`, `errors`, `queued`).
- * 4. Redis `evicted_keys` and residual `vm2api:live:inflight` orphan count.
- */
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -79,9 +69,6 @@ async function fetchPgLogWriterAggregate(
   return { available: true, aggregate, instances }
 }
 
-/**
- * Pure reconciliation between `api_keys` billing columns and grouped `usage_logs` aggregates.
- */
 export function reconcileApiKeyBilling(
   apiKeyRows = [],
   usageLogAggRows = [],
@@ -148,7 +135,6 @@ export function reconcileApiKeyBilling(
       sumCost: 0,
     }
 
-    // Skip completely unused keys
     if (k.quotaRequestsUsed === 0 && k.tokensIn === 0 && k.tokensOut === 0 && l.totalLogs === 0) {
       continue
     }
@@ -210,9 +196,6 @@ export function reconcileApiKeyBilling(
   }
 }
 
-/**
- * Wait for PgLogWriter queues, Redis live:inflight set, and PG usage_logs/api_keys counts to drain & stabilize.
- */
 export async function waitForDrain({
   pgClient = null,
   redisClient = null,
@@ -295,16 +278,12 @@ export async function waitForDrain({
   }
 }
 
-/**
- * Evaluate closed-loop verification data against zero-loss / zero-drift assertions.
- */
 export function evaluateClosedLoopAssertions(
   { expectedCompleted = 0, actualUsageLogs = 0, usageLogStatusBreakdown = {}, apiKeyBilling, pgLogWriter, redis },
   { maxLossRate = 0, strictOverflowDirect = true, strictFallbacks = true } = {},
 ) {
   const failures = []
 
-  // 1. PG usage_logs completeness
   const missingRows = Math.max(0, expectedCompleted - actualUsageLogs)
   const extraRows = Math.max(0, actualUsageLogs - expectedCompleted)
   const lossRate = expectedCompleted > 0 ? round6(missingRows / expectedCompleted) : 0
@@ -315,13 +294,11 @@ export function evaluateClosedLoopAssertions(
     )
   }
 
-  // 2. api_keys billing counters vs SUM(usage_logs)
   const billingPassed = Boolean(apiKeyBilling?.passed)
   if (!billingPassed) {
     failures.push(`api_keys billing drift on ${apiKeyBilling?.driftedKeyCount ?? 0} key(s)`)
   }
 
-  // 3. PgLogWriter counters
   let pgLogWriterPassed = true
   if (pgLogWriter?.available && pgLogWriter.counters) {
     const c = pgLogWriter.counters
@@ -347,7 +324,6 @@ export function evaluateClosedLoopAssertions(
     }
   }
 
-  // 4. Redis evictions & live:inflight orphans
   let redisPassed = true
   if (redis?.available) {
     if (num(redis.evictedKeys) > 0) {
@@ -389,9 +365,6 @@ export function evaluateClosedLoopAssertions(
   }
 }
 
-/**
- * Run complete closed-loop verification against PG 18, Redis 8, and SUT instances.
- */
 export async function verifyClosedLoop({
   pgUrl = '',
   redisUrl = '',
@@ -450,7 +423,6 @@ export async function verifyClosedLoop({
       triggerFlush,
     })
 
-    // 1. PG usage_logs count & status breakdown
     let actualUsageLogs = 0
     const usageLogStatusBreakdown = {}
     let apiKeyRows = []
@@ -506,7 +478,6 @@ export async function verifyClosedLoop({
       baselineByKey: baselineApiKeysByKey,
     })
 
-    // 3. PgLogWriter stats
     const writerInfo = await fetchPgLogWriterAggregate(sutUrls, adminCookie, { fetchImpl })
     let pgLogWriter = { available: false, counters: null, note: 'pg_log_writer not exposed by SUT' }
     if (writerInfo.available && writerInfo.aggregate) {
@@ -527,7 +498,6 @@ export async function verifyClosedLoop({
       }
     }
 
-    // 4. Redis evicted_keys & vm2api:live:inflight orphans
     const inflightKey = `${redisKeyPrefix}live:inflight`
     let redis = { available: false, inflightKey, evictedKeys: 0, liveInflightOrphans: 0, sampleOrphans: [] }
     if (activeRedis) {

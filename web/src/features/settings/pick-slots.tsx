@@ -25,7 +25,6 @@ type PickItem = { id: string; label?: string; note?: string }
 
 const sameId = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
 
-/** 可选项加上已选但不在目录里的，后者也要能看见、能取消。 */
 function withSelected(items: PickItem[], selected: string[], note: string) {
   return [
     ...items,
@@ -293,7 +292,6 @@ export function ThinkingSignatureAccounts({
   )
 }
 
-/** 哪些账号有自己的额度设置，去虚拟机页修改。 */
 export function QuotaAccounts() {
   const query = useQuery(vmsListQueryOptions())
   if (query.isPending) return <SlotLoading />
@@ -347,8 +345,6 @@ export function QuotaAccounts() {
   )
 }
 
-/* ---------- 探测结果 ---------- */
-
 function snapshotState(item: HealthModelSnapshotView): {
   tone: 'ok' | 'warn' | 'bad' | undefined
   text: string
@@ -381,7 +377,6 @@ export function ProbePanel() {
       ? [snapshot]
       : []
   const probing = run.isPending || snapshot?.probing === true
-  // 立即探测按已保存的设置跑，所以看服务器上的开关。
   const off =
     getIn(store.docs.routing, ['health_probe', vendor, 'enabled']) === false
   return (

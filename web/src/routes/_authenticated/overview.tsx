@@ -17,7 +17,6 @@ export const Route = createFileRoute('/_authenticated/overview')({
     }
     const cachedMe = qc.getQueryData(meQueryOptions().queryKey)
     if (cachedMe) return prefetch(cachedMe.views)
-    // `_authenticated` 的 `beforeLoad` 已走 `guardPanelRoute`；仅兜底直接调用 loader 的场景。
     return qc
       .ensureQueryData(meQueryOptions())
       .then((me) => prefetch(me.views))

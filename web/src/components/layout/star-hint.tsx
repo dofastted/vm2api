@@ -13,7 +13,6 @@ function localDay(now = new Date()): string {
   return `${now.getFullYear()}-${m}-${d}`
 }
 
-/** 当天首次显示即记账：刷新、切页、关掉都不再弹，次日再来。 */
 function claimToday(): boolean {
   const today = localDay()
   try {
@@ -21,7 +20,6 @@ function claimToday(): boolean {
     localStorage.setItem(STORAGE_KEY, today)
     return true
   } catch {
-    // 存储不可用时无法去重，宁可不弹也不能每次加载都弹。
     return false
   }
 }
@@ -35,7 +33,6 @@ export function StarHint() {
     if (claimToday()) setOpen(true)
   }, [])
 
-  // 悬停 / 聚焦时暂停，读完再走；剩余时间和进度条动画同步冻结。
   useEffect(() => {
     if (!open || paused) return
     const startedAt = Date.now()

@@ -23,16 +23,11 @@ export const PREFLIGHT_CHECK_LABEL: Record<PreflightCheckId, string> = {
 
 export type PreflightMark = 'ok' | 'fail' | 'warn'
 
-/** ✓ 通过；✗ 失败的 error 级（阻断创建）；! 失败的 warn 级（只提示）。 */
 export function preflightMark(check: Pick<PreflightCheck, 'ok' | 'level'>) {
   if (check.ok) return 'ok' as const
   return check.level === 'warn' ? ('warn' as const) : ('fail' as const)
 }
 
-/**
- * 409 `placement_preflight_failed` 的 `error.checks`。形状不对的条目丢弃，
- * 不是 ApiError 或没带 checks 时返回空数组。
- */
 export function preflightChecksFromError(error: unknown): PreflightCheck[] {
   if (!isApiError(error) || !Array.isArray(error.checks)) return []
   return error.checks.filter(
@@ -46,7 +41,6 @@ export function preflightChecksFromError(error: unknown): PreflightCheck[] {
   )
 }
 
-/** 构建日志只留最后 `lines` 行；尾部换行不算一行。 */
 export function logTail(log: string | null | undefined, lines = 20): string {
   const rows = String(log || '')
     .replace(/\r\n?/g, '\n')

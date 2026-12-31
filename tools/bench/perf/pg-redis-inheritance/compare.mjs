@@ -1,16 +1,4 @@
 #!/usr/bin/env node
-/**
- * Compare baseline vs candidate summary.json files produced by run.mjs.
- *
- * Strictly validates case-set equality, sample-count alignment, error counts/rates,
- * and SQL isolation status. Exits non-zero with detailed diffs on any mismatch or
- * error regression.
- *
- * Usage:
- *   node tools/bench/perf/pg-redis-inheritance/compare.mjs [--allow-error-improvement] \
- *     <baseline-summary.json> <candidate-summary.json>
- */
-
 import { readFileSync } from 'node:fs'
 
 function parseArgs(argv) {

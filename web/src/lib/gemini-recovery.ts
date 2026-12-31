@@ -39,7 +39,6 @@ const hostIssues: Record<string, true> = {
   gemini_maintenance_lock_invalid: true,
 }
 
-// Account, eligibility, proxy, quota and redemption failures are not install failures.
 export function isGeminiHostIssue(code: unknown): boolean {
   return typeof code === 'string' && hostIssues[code] === true
 }

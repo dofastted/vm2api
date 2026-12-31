@@ -13,8 +13,6 @@ import { hasSession } from '@/lib/session'
 import { homePathFor } from '@/components/layout/data/sidebar-data'
 import { meQueryOptions } from './queries'
 
-// Welcome, the sidebar logo and the error pages all link to a console entry, so
-// roles without 总览 (or 待办 on a phone) go to their own home without a warning.
 const CONSOLE_ENTRIES: readonly string[] = [
   consoleEntry(false),
   consoleEntry(true),
@@ -32,7 +30,6 @@ async function resolveCurrentMe(
     try {
       return await queryClient.ensureQueryData(meQueryOptions())
     } catch (error) {
-      // panelFetch already cleared the expired session on 401.
       if (error instanceof ApiError && error.status === 401) {
         throw redirectToLogin(location)
       }
@@ -48,11 +45,6 @@ async function resolveCurrentMe(
   }
 }
 
-/**
- * Runs before every page under `_authenticated`. Pages stay unmounted until
- * `/api/panel/me` resolves (shared cache with the layout, so one request);
- * a page outside the role's `views` redirects to the role's home.
- */
 export async function guardPanelRoute({
   queryClient,
   location,
@@ -63,7 +55,6 @@ export async function guardPanelRoute({
   preload: boolean
 }): Promise<MeResponse> {
   const me = await resolveCurrentMe(queryClient, location)
-  // 不依赖缓存里的 me 已经归一过：角色不明又缺 views 时这里同样收紧为空表。
   const views = normalizeMeViews(me.role, me.views)
   if (canOpenPath(views, location.pathname)) return me
   if (!preload && !CONSOLE_ENTRIES.includes(canonicalPath(location.pathname))) {

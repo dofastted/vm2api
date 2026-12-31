@@ -107,7 +107,6 @@ describe('失败诊断', () => {
         order({ state: 'active', error_code: 'auth_forbidden' })
       )
     ).toBeNull()
-    // 直充订单失败后仍是 manual，靠错误码识别。
     expect(
       orderTone(order({ state: 'manual', error_code: 'auth_forbidden' })).text
     ).toBe('到账待处理')

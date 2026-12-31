@@ -113,7 +113,6 @@ export function ClusterPage() {
   const creatorAccount = canManage ? me.data?.user : undefined
   const cluster = useQuery(clusterNodesQueryOptions('adaptive', creatorAccount))
   const localLink = useQuery(clusterLocalQueryOptions())
-  // `/api/panel/vm-pools` 仅 admin 可访问；super 角色不发起请求、不等待、不重试（P2①）。
   const pools = useQuery({
     ...vmPoolsQueryOptions(),
     enabled: canManage,
@@ -168,7 +167,7 @@ export function ClusterPage() {
     try {
       localStorage.setItem(SELECTED_KEY, id)
     } catch {
-      // 无痕窗口等读写不了就只记在本页
+      // ignore
     }
   }
 
@@ -199,7 +198,6 @@ export function ClusterPage() {
     onError: (err) => toast.error(err.message),
   })
 
-  // 只有主控有：节点的 SSH / 直连 / Docker / 指纹都在「连接设置」里，底下不再重复一份。
   const localDetails = {
     rows: localLink.data
       ? localDetailRows({
@@ -220,7 +218,6 @@ export function ClusterPage() {
   )
   const total = dash.data?.billing?.total?.total_cost
 
-  // 仅主首屏数据（dashboard）走整页骨架；远端节点、本机连接观测、账号池映射各自用局部占位，不拖慢首屏。
   const initialLoading = dash.isLoading && !dash.data
   const nodesLoading = cluster.isLoading && !cluster.data
   const poolsLoading = canManage && pools.isLoading && !pools.data

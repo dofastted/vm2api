@@ -1,10 +1,6 @@
 use async_trait::async_trait;
 use http::StatusCode;
 
-/// Short-lived SIWC material needed for one official Responses request.
-///
-/// The access token is deliberately kept outside `gateway-store`, scheduler snapshots, logs and
-/// request metadata. The provider owns its refresh and revocation policy.
 #[derive(Clone)]
 pub struct SiwcRequestCredential {
     pub access_token: String,
@@ -43,8 +39,6 @@ impl SiwcCredentialError {
 pub trait SiwcCredentialProvider: Send + Sync {
     async fn credential(&self, vm_id: &str) -> Result<SiwcRequestCredential, SiwcCredentialError>;
 
-    /// Force one refresh after an upstream 401. The provider owns the per-slot lock and token
-    /// rotation, so callers never refresh or retry through another SIWC identity.
     async fn force_refresh(
         &self,
         vm_id: &str,

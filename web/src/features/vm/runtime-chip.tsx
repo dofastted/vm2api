@@ -3,9 +3,6 @@ import { Box, Cpu, Server } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { runtimeTypeLabel, runtimeTypeOf } from '@/features/vm/machine-spec'
 
-/**
- * 槽位形态：宿主机 Rust 内核 (host) / 容器 (Docker) / 虚拟机 (KVM)。旧槽没有 runtime_type 时按容器。
- */
 export function RuntimeChip({
   vm,
   className,

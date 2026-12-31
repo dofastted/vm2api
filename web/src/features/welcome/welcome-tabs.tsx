@@ -7,7 +7,6 @@ export type WelcomeTabOption<T extends string> = {
   content: ReactNode
 }
 
-/** Lightweight WAI-ARIA tabs without pulling Radix Tabs into the public landing bundle. */
 export function WelcomeTabs<T extends string>({
   tabs,
   activeId,

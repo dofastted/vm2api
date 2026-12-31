@@ -1,4 +1,3 @@
-// Offline test analysis only. No connections to the SUT or credentials required.
 import fs from 'node:fs'
 import assert from 'node:assert/strict'
 import { reconcileApiKeyBilling } from './verify-closed-loop.mjs'
@@ -7,8 +6,6 @@ const groups = new Map()
 const coordination = ['grant', 'busy', 'sleep', 'residual', 'rounding']
 const counters = ['misses', 'wakes', 'suppressed']
 const streamParts = ['handoff', 'pg', 'queue', 'work', 'other']
-// Ordered, disjoint spans. The first part starts in gateway middleware. The
-// final one ends when Rust hands the attempt to the upstream transport.
 const pathParts = [
   'to_unified',
   'parse',
@@ -58,7 +55,6 @@ function checkSpan(row, field, parts) {
 }
 
 function ingress(rows) {
-  // Older and single-gateway samples do not have these markers.
   if (rows.every((r) => r.pre_pg == null)) return Array(timingColumns.length).fill('')
   for (const row of rows) {
     checkSpan(row, 'to_unified', ingressParts)
@@ -157,7 +153,6 @@ function alignment(rows) {
   return [...pathParts.map((key) => stats(sse, key)), ...pathParts.map((key) => mean(tail, key, 1000))]
 }
 function streamTail(rows) {
-  // dual::send routes every third benchmark ID to the second node only.
   const restricted = (r) => Number(r.id.slice('bench-'.length)) % 3 === 0
   const streams = rows.filter((r) => r.stream).sort((a, b) => b.handoff - a.handoff)
   assert.ok(streams.every((r) => /^bench-\d+$/.test(r.id) && (!restricted(r) || r.slot === 2)))
@@ -185,7 +180,6 @@ function diagnostics(rows, runs) {
     assert.ok(residual >= -2, 'overlapping coordination durations')
     return { ...r, suppressed: r.suppressed ?? 0, residual, rounding: r.sleep - r.queue }
   })
-  // Same requests for every component. Independent percentiles are not additive.
   samples.sort((a, b) => b.sched - b.queue - (a.sched - a.queue))
   const tail = samples.slice(0, Math.ceil(samples.length * 0.05))
   const atP95 = samples[samples.length - Math.ceil(samples.length * 0.95)]
@@ -218,8 +212,6 @@ function stats(rows, field) {
   if (!values.length) return ''
   return [0.5, 0.95, 0.99].map((p) => (values[Math.ceil(p * values.length) - 1] / 1000).toFixed(3)).join('/')
 }
-// Keep a common cohort for phase attribution. Gateway assignment follows
-// two_gateways' fixed routing of measured ids 30..113.
 const limitedTail = ['handoff', 'before_pg', 'pg', 'before_match', 'queue', 'work', 'after_sched']
 function limitedDiagnostics(rows, run) {
   if (!run.pids || rows[0]?.slot_context == null) return Array(limitedTail.length + 2).fill('')

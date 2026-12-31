@@ -1,7 +1,3 @@
-//! The CRAG Gemini subscription against a scripted Authority (signed CRAGH2 rosters) and host:
-//! a credit counts only once the Authority confirmed it, and the background pass gives seats to
-//! the Google OAuth environments that lack one.
-
 use async_trait::async_trait;
 use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey};
@@ -32,12 +28,10 @@ enum MockFault {
     Http(u16, Option<&'static str>),
 }
 
-/// The host's environments and the Authority's records of this host.
 #[derive(Default)]
 struct World {
     envs: Mutex<Vec<Value>>,
     offline: Mutex<bool>,
-    /// `(slot_limit, revision)`; no rights while the limit is 0.
     rights: Mutex<(i64, i64)>,
     expires_at: Mutex<Option<i64>>,
     roster: Mutex<Vec<String>>,
@@ -280,7 +274,6 @@ async fn credit_sync_fails_until_the_authority_confirms_the_rights() {
     assert_eq!(e.code(), "gemini_subscription_not_active");
     world.credit(1);
     sub.sync_credit().await.unwrap();
-    // Rights stored before are no proof that a later credit arrived.
     *world.offline.lock() = true;
     assert!(sub.sync_credit().await.is_err());
     std::fs::remove_dir_all(dir).unwrap();
@@ -325,7 +318,6 @@ async fn gemini_status_reports_collision_for_unactivated_host_with_credential_an
     let initial = sub.status(false).await.unwrap();
     let host_id = initial["host_id"].as_str().unwrap().to_owned();
 
-    // Seed saved host_id + credential with no local entitlement.
     let pub_dir = dir.join("crag-gemini-subscription").join("public");
     let priv_dir = dir.join("crag-gemini-subscription").join("private");
     std::fs::create_dir_all(&pub_dir).unwrap();
@@ -335,18 +327,15 @@ async fn gemini_status_reports_collision_for_unactivated_host_with_credential_an
 
     world.forbidden_hosts.lock().insert(host_id.clone());
 
-    // Default panel poll (sync=false) must report the collision.
     let polled = sub.status(false).await.unwrap();
     assert_eq!(polled["active"], false);
     assert_eq!(polled["credential_recovery"], "host_id_collision");
 
-    // Explicit sync also reports collision, and a subsequent poll does not erase it.
     let synced = sub.status(true).await.unwrap();
     assert_eq!(synced["credential_recovery"], "host_id_collision");
     let polled_again = sub.status(false).await.unwrap();
     assert_eq!(polled_again["credential_recovery"], "host_id_collision");
 
-    // Rebuilding identity clears the collision and produces a new host_id.
     let rebuilt = sub.rebuild_identity().await.unwrap();
     let new_host_id = rebuilt["host_id"].as_str().unwrap().to_owned();
     assert_ne!(new_host_id, host_id);
@@ -359,7 +348,6 @@ async fn gemini_status_reports_collision_for_unactivated_host_with_credential_an
 
 #[tokio::test]
 async fn gemini_redeem_and_claim_auto_rebuild_once_only_when_unactivated_and_on_403() {
-    // 1. Unactivated host + 403 on redeem -> auto-rebuilds once and succeeds.
     let (world, sub, dir) = open("redeem-403", vec![]);
     let old_host_id = sub.status(false).await.unwrap()["host_id"]
         .as_str()
@@ -382,7 +370,6 @@ async fn gemini_redeem_and_claim_auto_rebuild_once_only_when_unactivated_and_on_
     assert_eq!(out["active"], true);
     assert_eq!(out["identity_rebuilt"], true);
 
-    // 1b. Unactivated Gemini host + 403 on claim_by_order -> auto-rebuilds once and reports identity_rebuilt.
     let (world_claim, sub_claim, dir_claim) = open("claim-403", vec![]);
     let old_claim_id = sub_claim.purchase_device_id().unwrap();
     let claim_priv = dir_claim.join("crag-gemini-subscription").join("private");
@@ -415,7 +402,6 @@ async fn gemini_redeem_and_claim_auto_rebuild_once_only_when_unactivated_and_on_
     assert_eq!(redeem_calls[0].1, old_host_id);
     assert_eq!(redeem_calls[1].1, new_host_id);
 
-    // 2. Host WITH existing local entitlement -> NEVER auto-rebuild on 403 (neither claim nor redeem).
     let entitlement_before = std::fs::read_to_string(pub_dir.join("entitlement.code")).unwrap();
     world.forbidden_hosts.lock().insert(new_host_id.clone());
     world.call_hosts.lock().clear();
@@ -447,7 +433,6 @@ async fn gemini_redeem_and_claim_auto_rebuild_once_only_when_unactivated_and_on_
 
     std::fs::remove_dir_all(dir).unwrap();
 
-    // 3. Unactivated host + non-403 errors (network, 429, 500, 503, 404) -> NEVER auto-rebuild.
     let (world2, sub2, dir2) = open("non-403", vec![]);
     let initial_id = sub2.purchase_device_id().unwrap();
     for fault in [
@@ -498,7 +483,6 @@ async fn gemini_redeem_and_claim_auto_rebuild_once_only_when_unactivated_and_on_
         );
     }
 
-    // 4. Isolation: rebuilding Gemini identity never touches CRAG's subscription files.
     let crag_pub = dir2.join("crag-subscription").join("public");
     let crag_priv = dir2.join("crag-subscription").join("private");
     std::fs::create_dir_all(&crag_pub).unwrap();

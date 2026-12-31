@@ -165,6 +165,15 @@ jobs:
             args+=(--changed-files-env RUST_SCHEDULER_FILES)
           fi
           node tools/ci/rust-fingerprint.mjs "${args[@]}"
+      - name: explain skipped quick check
+        if: github.event_name == 'pull_request' && (steps.rust_fp.outputs.rust_required != 'true' || steps.rust_fp.outputs.rust_gateway_reuse_run != '')
+        continue-on-error: true
+        env:
+          REUSE: ${{ steps.rust_fp.outputs.rust_gateway_reuse_run }}
+        run: |
+          reason='no Rust inputs changed'
+          if [ -n "$REUSE" ]; then reason="rust-gateway reused verified run #$REUSE"; fi
+          echo "### closed-loop-quick · local · skipped ($reason, no fresh gateway)" >> "$GITHUB_STEP_SUMMARY"
 
   backend:
     needs: changes
@@ -491,6 +500,9 @@ jobs:
 
   rust-gateway:
     needs: changes
+    outputs:
+      quick_input: ${{ steps.quick_input.outputs.artifact-id }}
+      revision: ${{ steps.integration.outputs.revision }}
     if: ${{ !cancelled() && (needs.changes.outputs.rust_scheduler == 'true' || inputs.full) && (needs.changes.outputs.rust_gateway_reuse_run == '' || inputs.full) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -533,6 +545,7 @@ jobs:
       # workspace doc-tests and the route-ownership gate (eliminating the duplicate
       # `cargo build --bin kin-gateway` and tokio feature-mismatch recompile).
       - name: gateway-bin integration & bin tests with PostgreSQL 18
+        id: integration
         env:
           RUSTUP_TOOLCHAIN: '1.98.0'
           CARGO_INCREMENTAL: '0'
@@ -554,6 +567,7 @@ jobs:
           done
           cargo nextest run "${args[@]}" --no-fail-fast --retries 0 --test-threads 6
           test -x target/debug/kin-gateway
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           psql "$VM2API_TEST_PG_URL" -X -c "SELECT n_tup_ins AS schemas_created, n_tup_del AS schemas_dropped
             FROM pg_stat_sys_tables WHERE relname = 'pg_namespace'"
       - name: workspace doc-tests
@@ -596,6 +610,62 @@ jobs:
           name: rust-pass-v1-rust-gateway-${{ needs.changes.outputs.rust_gateway_fp }}
           path: /tmp/rust-pass/receipt.json
           retention-days: 30
+          if-no-files-found: error
+      - name: share tested gateway and matching quick suite
+        id: quick_input
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@v7
+        with:
+          name: closed-loop-input-${{ github.run_attempt }}
+          path: |
+            target/debug/kin-gateway
+            tools/bench/closed-loop/*.py
+            tools/bench/closed-loop/*.sql
+            tools/bench/closed-loop/haproxy.cfg
+          compression-level: 1
+          retention-days: 1
+          if-no-files-found: error
+
+  closed-loop-quick:
+    needs: [changes, rust-gateway]
+    if: github.event_name == 'pull_request'
+    continue-on-error: true
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: start quick timer
+        run: echo "LOOP_STARTED=$(date +%s.%N)" >> "$GITHUB_ENV"
+      - name: download this build
+        id: download
+        if: needs.rust-gateway.outputs.quick_input != ''
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.rust-gateway.outputs.quick_input }}
+          merge-multiple: true
+      - name: verify 40 local cases (advisory)
+        if: ${{ !cancelled() }}
+        env:
+          DOWNLOAD: ${{ steps.download.outcome }}
+          LOOP_HEAD: ${{ github.event.pull_request.head.sha }}
+          LOOP_BASE: ${{ needs.changes.outputs.base_sha }}
+          LOOP_MERGE: ${{ needs.rust-gateway.outputs.revision }}
+        run: |
+          if [ "$DOWNLOAD" != success ] || [ ! -f tools/bench/closed-loop/ci_report.py ]; then
+            echo '## 🔴 closed-loop-quick · environment error · missing build artifact, no cases run' >> "$GITHUB_STEP_SUMMARY"
+            echo '{"outcome":"environment","stage":"download","results":[]}' > closed-loop-quick.json
+            exit 2
+          fi
+          python3 -B tools/bench/closed-loop/ci_report.py
+      - name: upload quick JSON
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: closed-loop-quick-${{ github.run_attempt }}
+          path: closed-loop-quick.json
+          retention-days: 14
           if-no-files-found: error
 
   # Thin LTO and the debug test suite have independent build graphs. A cold

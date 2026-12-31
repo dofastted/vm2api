@@ -43,12 +43,10 @@ test('only known tables count, and only from production code', (t) => {
 test('a table named only as the literal argument of the Rust unnest-insert builder still counts as written', (t) => {
   const root = fixtureTree(t, {
     'migrations/001.sql': SCHEMA,
-    // The builder is called across lines, like the real call sites in gateway-store/src/log_sink.rs.
     'crates/gateway/k/src/sink.rs':
       'fn a() -> String {\n    build_unnest_insert_sql(\n        "alpha",\n        COLS,\n    )\n}\nfn b() { build_unnest_insert_sql("not_a_table", C) }\nfn c(t: &str) { build_unnest_insert_sql(t, C) }\n#[cfg(test)]\nmod tests { fn t() { build_unnest_insert_sql("delta", C) } }',
   })
   const got = Object.fromEntries([...observedWriters(root)].map(([table, sides]) => [table, [...sides].sort()]))
-  // Not counted: not_a_table (unknown), t (not a literal) and the delta call inside #[cfg(test)].
   assert.deepEqual(got, { alpha: ['rust'] })
 })
 

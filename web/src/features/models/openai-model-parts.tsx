@@ -3,7 +3,6 @@ import { fmtAgo } from '@/lib/format'
 import { Fact, Metric, PriceFactsPanel } from './model-parts'
 import type { CatalogFacts } from './policy'
 
-/** Card metrics for a GPT model showing upstream catalog facts only. */
 export function OpenaiCardMetrics({ facts }: { facts: CatalogFacts }) {
   return (
     <div className='grid grid-cols-3 gap-2 text-xs'>

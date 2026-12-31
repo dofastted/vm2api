@@ -1,17 +1,4 @@
 #!/usr/bin/env node
-/**
- * Open-loop constant-rate 20K RPM load generator + concurrent panel read/write load runner.
- *
- * Design goals:
- * - Zero Coordinated Omission: dispatches strictly on a monotonic performance.now() schedule
- *   independent of downstream response latency (only enforcing a safety max-inflight breaker
- *   that marks `saturated: true` without stalling the pacing clock).
- * - Zero hot-path JSON serialization: pre-encodes corpus-100k.jsonl bodies into Buffers once at
- *   startup and rotates API keys / multi-turn session chains purely via HTTP headers.
- * - Optional worker_threads fan-out so 20K RPM x 400 KB (~133 MB/s) never bottlenecks one loop.
- * - Exact upstream latency stripping (`overheadMs = max(0, totalMs - x-mock-upstream-ms)`).
- * - Concurrent admin + tenant panel read/write polling with per-endpoint latency histograms.
- */
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -75,9 +62,6 @@ function roundMs(val) {
   return Math.round(val * 1000) / 1000
 }
 
-/**
- * Compute exact summary statistics (count, min, p50, p95, p99, max, mean) from numeric samples.
- */
 export function computeLatencyStats(samples) {
   const n = samples ? samples.length : 0
   if (n === 0) {
@@ -102,10 +86,6 @@ export function computeLatencyStats(samples) {
   }
 }
 
-/**
- * Load corpus-100k.jsonl and pre-encode every request body into a reusable UTF-8 Buffer
- * so hot-path dispatch performs zero JSON.stringify calls.
- */
 export async function loadCorpusTemplates(corpusPath, { maxTemplates = 0 } = {}) {
   const resolved = path.resolve(corpusPath)
   const stream = fs.createReadStream(resolved, { encoding: 'utf8' })
@@ -227,9 +207,6 @@ function isInjectedFaultHeader(headers) {
   return s !== '' && s !== '0' && s !== 'false'
 }
 
-/**
- * Execute one open-loop proxy load generator engine (runs inside main thread or worker_thread).
- */
 async function executeProxyEngine({
   templates,
   sutUrls,
@@ -468,7 +445,6 @@ async function executeProxyEngine({
   dispatchFinished = true
   maybeFinishDrain()
 
-  // Wait for inflight requests with a bounded drain timeout
   let timedOutInflight = 0
   if (inflight > 0) {
     let graceTimer = null
@@ -688,10 +664,6 @@ function sendPanelRequest({ target, agent, op, cookie, timeoutMs, signal }) {
   })
 }
 
-/**
- * Start concurrent admin + tenant panel read/write pollers until the returned handle's `stop()`
- * is called (or `signal` aborts). Returns per-endpoint latency percentiles and error counts.
- */
 export function startPanelLoaders({
   sutUrls,
   adminCookie = '',
@@ -728,7 +700,6 @@ export function startPanelLoaders({
   const { signal } = controller
   const tenants = Array.isArray(tenantCookies) ? tenantCookies.filter(Boolean) : []
 
-  // Allocate ~25% (at least 1 when adminCookie is available) to admin pollers, rest to tenant pollers
   const adminPollerCount = adminCookie ? (tenants.length > 0 ? Math.max(1, Math.round(count * 0.25)) : count) : 0
 
   const endpointStats = new Map()
@@ -776,7 +747,6 @@ export function startPanelLoaders({
             timeoutMs,
             signal,
           })
-          // Ignore requests cancelled purely due to stop() shutdown
           if (signal.aborted && res.errCode === 'ABORT_ERR') break
 
           const key = `${role}:${op.method}:${op.name}`
@@ -840,12 +810,10 @@ async function runWorkerEngines(opts) {
     return [single]
   }
 
-  // Spawn worker_threads running this same module so 20K RPM never saturates a single event loop.
   const workerFile = fileURLToPath(import.meta.url)
   const workerRpm = targetRpm / numWorkers
   const workerMaxInflight = Math.max(1, Math.floor(maxInflight / numWorkers))
 
-  // If caller passed in-memory templates without corpusPath, serialize lightweight Uint8Arrays once.
   const serializableTemplates = corpusPath
     ? null
     : normalizeTemplates(templates).map((t) => ({
@@ -906,9 +874,6 @@ async function runWorkerEngines(opts) {
   return Promise.all(workerPromises)
 }
 
-/**
- * Run a single open-loop proxy load step, optionally overlaid with concurrent panel read/write pollers.
- */
 export async function runLoadStep(options = {}) {
   const {
     corpusPath,
@@ -1038,7 +1003,6 @@ export function parseLoadRunnerArgs(argv = process.argv.slice(2)) {
   return args
 }
 
-// Worker thread entrypoint
 if (!isMainThread && workerData?.kind === 'proxy-load-worker') {
   ;(async () => {
     try {
@@ -1056,7 +1020,6 @@ if (!isMainThread && workerData?.kind === 'proxy-load-worker') {
   })()
 }
 
-// CLI entrypoint
 const isDirectCli = isMainThread && process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 
 if (isDirectCli) {

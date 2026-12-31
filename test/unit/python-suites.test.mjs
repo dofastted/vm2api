@@ -1,4 +1,3 @@
-// Python suites that no other test drives. Without this file CI never runs them.
 import { execFileSync } from 'node:child_process'
 import path from 'node:path'
 import test from 'node:test'

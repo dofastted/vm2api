@@ -23,14 +23,11 @@ export type ShopOrder = {
       | 'active'
       | 'needs_attention'
       | 'ready_to_apply'
-    /** 旧后端不返回；缺失时按不可重试处理。 */
     retryable?: boolean
-    /** 仅指定槽的订单返回。 */
     vm_id?: string
     error_code?: string
     recovery?: CragOrderActivationRecovery
     authority_request_id?: string
-    /** Unix 秒；null 表示不再自动重试；缺失表示没有失败记录。 */
     next_retry_at?: number | null
   }
 }
@@ -40,18 +37,12 @@ export type ApplicationFeedback = {
   text: string
 }
 
-// Order ids are randomUUID v4, which is also what makes one usable as the buyer's own
-// proof when recovering an order: it cannot be guessed or enumerated.
 export function isOrderId(value: string) {
   return /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(
     value
   )
 }
 
-/**
- * 由服务端负责激活、不提供兑换码的订单。没有指定槽且仍是 manual 的订单可能是
- * 等待直充，也可能是以前的兑换码订单，光看状态分不出来，所以不算在内。
- */
 export function automaticOrder(order: ShopOrder) {
   return (
     !!order.activation &&
@@ -59,10 +50,6 @@ export function automaticOrder(order: ShopOrder) {
   )
 }
 
-/**
- * 能不能手动重试只看服务端给的 retryable。指定槽的订单接口另外要求管理员本人；
- * 免登录订单用「应用到本机」重试。
- */
 export function canRetryActivation(
   order: ShopOrder,
   { device, isAdmin }: { device: boolean; isAdmin: boolean }
@@ -74,7 +61,6 @@ export function canRetryActivation(
   )
 }
 
-/** 只放行形状合法的诊断字段，避免把上游的任意文本带到页面上。 */
 export function activationDiagnostics(order: ShopOrder) {
   const activation = order.activation
   if (!activation || activation.state === 'active') return null
@@ -149,12 +135,6 @@ export function countOrders(orders: readonly ShopOrder[]) {
 const MINUTE = 60
 const DAY = 24 * 60 * MINUTE
 
-/**
- * 付款后要在摘要下方展示进度的那一单（最近一笔）。
- *
- * 后台的到账重试窗口是 24 小时，更早的订单只留在订单列表里。没有失败记录的
- * manual 订单可能是兑换码订单，只在刚付款的十分钟内当作「正在到账」。
- */
 export function progressOrder(
   orders: readonly ShopOrder[] | undefined,
   dismissed: string | undefined,
@@ -175,7 +155,6 @@ export function progressOrder(
   })
 }
 
-/** 需要在后台轮询的一单：刚下单待付款，或已付款还没到账。 */
 export function watchedOrder(
   orders: readonly ShopOrder[] | undefined,
   now = Math.floor(Date.now() / 1000)

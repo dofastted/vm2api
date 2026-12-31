@@ -17,7 +17,6 @@ function reasonOf(value: unknown): string {
   return String(value)
 }
 
-/** 绑定后网关会停调度并重载槽位；重载失败时槽位保持停调度，不能报成功。 */
 export function bindOutcome(done: string, worker: SlotResult): Outcome {
   if (worker && worker.ok === false) {
     const reason = reasonOf(worker.error)

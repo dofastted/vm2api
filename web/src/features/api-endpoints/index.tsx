@@ -46,7 +46,6 @@ type View =
   | {
       name: 'home'
       selected?: string
-      /** 从引导过来修问题的那个渠道。 */
       fixing?: { epId: string; callerId: string; replaceKeyId?: string }
     }
 
@@ -74,7 +73,6 @@ function PageSkeleton() {
 }
 
 export function ApiChannelsPage() {
-  // 冷却是真实请求触发的，要跟着刷新才看得到。
   const stored = useQuery({
     ...apiEndpointsQueryOptions(),
     refetchInterval: LIVE_MS,
@@ -140,7 +138,6 @@ function Channels({
       start: known ? { ...p, resumed: true } : {},
     }
   })
-  // 一个渠道都没有时首页就是引导；存完第一个渠道后也要留在引导里。
   const guide: Extract<View, { name: 'guide' }> | null =
     view.name === 'guide'
       ? view
@@ -163,7 +160,6 @@ function Channels({
     now,
   }
 
-  // 没保存就离开要问一声。
   const [dirty, setDirty] = useState(false)
   const [leaving, setLeaving] = useState<(() => void) | null>(null)
   const leave = (then: () => void) => {
@@ -206,13 +202,11 @@ function Channels({
       inflight: inflightOf(pools.data, e.id),
       hasCallers: callers ? (callers.get(e.id)?.length ?? 0) > 0 : undefined,
     })
-  // 要处理的排前面。
   const list = endpoints
     .map((ep) => ({ ep, health: healthOf(ep) }))
     .sort((a, b) => RANK[a.health.group] - RANK[b.health.group])
   const home = view.name === 'home' ? view : { name: 'home' as const }
   const picked = endpoints.find((e) => e.id === home.selected)
-  // 宽屏总是选中一个，先选要处理的。选定后不再跟着排序变。
   const first =
     mobile || pools.isPending || apiKeys.isPending ? '' : list[0]?.ep.id
   useEffect(() => {

@@ -6,8 +6,6 @@ import {
   type CredentialLifecyclesQueryParams,
 } from '@/lib/api'
 
-// An admin may revoke a slot in another session. Revalidate visible tenant
-// data on focus and while open, and discard it when the view goes away.
 export function lifecycleRefreshOptions(tenant: boolean) {
   return tenant
     ? {

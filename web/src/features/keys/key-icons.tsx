@@ -1,6 +1,5 @@
 import type { KeyPlatform } from '@/types/panel-keys'
 
-// 单色内联图标：列表首屏不为三个标识引入图标库。
 const PATHS: Record<KeyPlatform, string> = {
   anthropic:
     'M13.827 3.520h3.603L24 20h-3.603l-6.570-16.480zm-7.258 0h3.767L16.906 20h-3.674l-1.343-3.461H5.017l-1.344 3.460H0L6.570 3.522zm4.132 9.959L8.453 7.687 6.205 13.480H10.700z',
@@ -29,7 +28,6 @@ export function KeyPlatformIcon({
   )
 }
 
-/** 列表和编辑窗口的小图标。内联是为了不打乱全站共用的图标分包。 */
 export function RowIcon({
   d,
   className = 'size-3.5 shrink-0',

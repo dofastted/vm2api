@@ -27,7 +27,6 @@ function memberOf(pool: SchedulerPool, type: PoolNodeType, id: string) {
   return pool.members?.find((m) => m.node_type === type && m.node_id === id)
 }
 
-// 只记录用户明确改过的池。首次异步加载、后台刷新都不能凭空产生移出操作。
 export function membershipRows(
   vm: Vm,
   pools: SchedulerPool[],
@@ -53,12 +52,10 @@ export async function saveMemberships(
 ) {
   const type = nodeTypeOf(vm)
   let saved = 0
-  // 先加后移；被独占规则拒绝时，不先拆掉原池的流量。
   for (const { pool, checked } of [...changes].sort(
     (a, b) => Number(b.checked) - Number(a.checked)
   )) {
     try {
-      // PUT 替换整表。每次写前绕过快照读取，不把打开弹窗时的其他成员写回去。
       const fresh = await getSchedulerPool(pool.id, undefined, true)
       if (
         fresh.id !== pool.id ||

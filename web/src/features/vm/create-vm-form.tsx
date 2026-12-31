@@ -95,7 +95,6 @@ import {
   vmsListQueryOptions,
 } from '@/features/vm/queries'
 
-/** 「之后」的 5 档，对齐 index.html `createVmFromPage()` 的派生逻辑。 */
 export type CreateVmAfter = 'idle' | 'start' | 'proxy' | 'active' | 'full'
 
 type Platform = 'anthropic' | 'openai'
@@ -127,7 +126,6 @@ function cragDisabledReason(
   ) {
     return CRAG_UNSUPPORTED
   }
-  // Older nodes without a platform are Linux; their preflight already checks amd64.
   return preflight?.ok === true ? null : '目标节点通过 Linux amd64 预检后可选。'
 }
 
@@ -136,16 +134,9 @@ type CreateVmResponse = {
   vm_id?: string
   vm?: { id?: string }
   start_error?: string
-  /** 指定出口在创建瞬间没绑上（被别处占满等）。 */
   proxy_error?: string
 }
 
-/**
- * 「之后」→ 三个布尔的派生。index.html `createVmFromPage()`:
- *   start = after !== 'idle'
- *   auto_allocate_proxy = after === 'proxy' || after === 'full'
- *   activate = after === 'active' || after === 'full'
- */
 function deriveAfter(after: string) {
   return {
     start: after !== 'idle',
@@ -168,7 +159,6 @@ const MEMORY_SHORT: Record<VmMemoryOption, string> = {
 
 type CreateVmResult = { id: string; startError: string; proxyError: string }
 
-/** 创建表单的草稿：表单与规格单读同一份。 */
 export interface CreateVmDraft {
   isAdmin: boolean
   pinnedAfter?: CreateVmAfter
@@ -190,17 +180,13 @@ export interface CreateVmDraft {
   setRegion: (next: string) => void
   locale: string
   setLocale: (next: string) => void
-  /** 槽位计算机系统（3-OS 模拟已下线，固定为 linux）。 */
   computerOs: ComputerOsOption
-  /** 规格来源（仅 Claude 槽提交；builtin 时不发任何新字段）。 */
   computerSource: ComputerSource
   setComputerSource: (next: ComputerSource) => void
   computerSpecId: string
   setComputerSpecId: (next: string) => void
   customSpecs: CreateOptionSpec[]
-  /** 系统唯一的共享真机数据库（条目统计）。 */
   computerDatabase: CreateOptionDatabase | null
-  /** 已选来源但缺选项 / 系统不匹配 / 远端节点：提交按钮禁用的原因。 */
   computerSourceBlocked: string | null
   runtimeType: RuntimeType
   setRuntime: (next: RuntimeType) => void
@@ -212,25 +198,17 @@ export interface CreateVmDraft {
   setDiskGb: (next: number) => void
   placement: Placement
   kvmAvail: KvmAvailability
-  /** 本机不支持 KVM：选项禁用，草稿回落容器。 */
   kvmBlocked: boolean
   exit: CreateExit
   wantsExit: boolean
-  /** 浏览器桌面伴生（仅 Claude 容器槽可勾选）。 */
   desktop: boolean
   setDesktop: (next: boolean) => void
-  /** 管理员 + Claude 容器槽才显示勾选项并提交。 */
   desktopAllowed: boolean
   create: UseMutationResult<CreateVmResult, Error, void>
-  /** 预检未过 / KVM 仍在检测：提交按钮禁用。 */
   blocked: boolean
   placementChecks: PreflightCheck[]
 }
 
-/**
- * 按「规格默认值 + 用户本次手动覆盖 + 目标宿主能力」推导新建/导入槽位的有效字段。
- * 纯函数便于单测覆盖，也避免首屏 create-options 尚未返回时误清规格默认值。
- */
 export function resolveCreateVmDefaults(input: {
   vmCfg: VmRoutingConfig
   platformOverride: Platform | null
@@ -284,7 +262,6 @@ export function resolveCreateVmDefaults(input: {
   }
 }
 
-/** 推导有效运行形态：GPT 默认宿主机服务（可选切回容器/KVM），Claude 仅容器/KVM。 */
 export function resolveCreateVmRuntime(input: {
   platform: Platform
   defaultRuntime: RuntimeType
@@ -309,12 +286,6 @@ export function resolveCreateVmRuntime(input: {
   return candidate
 }
 
-/**
- * 创建槽位的全部草稿状态 + 提交。表单与规格单是同一份草稿的两种呈现，
- * 所以状态放在外层，导入流程把规格单放右栏，弹窗把它省掉。
- *
- * pinnedAfter：传入即固定「之后」档位（导入流程用 idle，出口在下一步手选）。
- */
 export function useCreateVmDraft({
   pinnedAfter,
   onCreated,
@@ -322,7 +293,6 @@ export function useCreateVmDraft({
 }: {
   pinnedAfter?: CreateVmAfter
   onCreated?: (id: string) => void
-  /** 预选的目标机器；空 = 本机。 */
   nodeId?: string
 } = {}): CreateVmDraft {
   const qc = useQueryClient()
@@ -393,7 +363,6 @@ export function useCreateVmDraft({
   } = resolved
   const optionsSettled =
     !createOptions.isPending && !placement.preflight.isFetching
-  // 仅当用户手动覆盖后又切到明确不支持的目标时清除手动覆盖，不覆盖默认规格继承。
   useEffect(() => {
     if (
       optionsSettled &&
@@ -426,8 +395,6 @@ export function useCreateVmDraft({
   const kvmBlocked =
     !placement.nodeId &&
     (kvmAvail.status === 'disabled' || kvmAvail.status === 'unknown')
-  // OpenAI/Codex 默认走宿主机服务（不使用容器 / KVM），也允许按需显式改选 Docker / KVM；
-  // Claude 槽仅支持 Docker / KVM，宿主不支持 KVM 时静默回落容器。
   const runtimeType = resolveCreateVmRuntime({
     platform,
     defaultRuntime: vmCfg.default_runtime,
@@ -459,7 +426,6 @@ export function useCreateVmDraft({
           })
   const wantsExit = after !== 'idle'
   const [desktop, setDesktop] = useState(false)
-  // 桌面伴生仅管理员可开（后端同口径），且只对 Claude 容器槽有意义。
   const desktopAllowed =
     me.data?.role === 'admin' &&
     platform === 'anthropic' &&
@@ -468,7 +434,6 @@ export function useCreateVmDraft({
   const create = useMutation({
     meta: { vmWrite: true },
     mutationFn: async () => {
-      // 纯非 ASCII 名称（如「测试槽」）清洗后为空：不发 id，让后端自动编号。
       const id = typedName ? vmIdOf(typedName) || undefined : undefined
       const nodeId = platform === 'openai' ? '' : placement.nodeId
       const proxyId =
@@ -485,7 +450,6 @@ export function useCreateVmDraft({
             id,
             ...(typedName ? { name: typedName } : {}),
             locale,
-            // 「自动」是纯 UI 哨兵值，不发给后端。
             region: region === VM_REGION_AUTO ? undefined : region,
             ...deriveAfter(after),
             platform,
@@ -497,15 +461,12 @@ export function useCreateVmDraft({
             id,
             ...(typedName ? { name: typedName } : {}),
             kernel: effectiveKernel,
-            // 自定义规格且没手选语言：不发，让规格预设生效（后端：手选 > 预设 > 默认）。
             ...createLocaleField({
               source: platform === 'anthropic' ? computerSource : 'builtin',
               localeOverride,
               locale,
             }),
-            // 「自动」是纯 UI 哨兵值，不发给后端。
             region: region === VM_REGION_AUTO ? undefined : region,
-            // 并发、权重不在创建时定：后端按设置里的全局默认（Claude / OpenAI 各自）填。
             ...deriveAfter(after),
             platform,
             family: platform === 'openai' ? 'codex' : 'claude',
@@ -537,8 +498,6 @@ export function useCreateVmDraft({
       if (created.proxyError) {
         toast.warning(`出口未绑定：${created.proxyError}`)
       }
-      // 建完不跳转：连着建好几台时不被打断。要去这台槽里配出口、导账号的，从提示上直接
-      // 进详情；默认 4 秒太短，按钮还没看清就没了。
       const openCreated = created.id
         ? {
             duration: 8000,
@@ -567,12 +526,10 @@ export function useCreateVmDraft({
         qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
         qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
       ])
-      // 拿不到 id 时不回调：导入流程会把空 id 当成取消选中。
       if (created.id) onCreated?.(created.id)
     },
     onError: (error: Error) => {
       toast.error(importErrorMessage(error))
-      // 预检在提交前后可能变了（节点掉线 / 镜像被删），刷新一次让检查项同步。
       if (isApiError(error) && error.code === 'placement_preflight_failed') {
         void placement.preflight.refetch()
       }
@@ -646,7 +603,6 @@ export function useCreateVmDraft({
   }
 }
 
-/** 规格的一句话：宿主机不配容器/KVM 规格；容器只读内存；KVM 带 vCPU 与磁盘。 */
 export function machineLine(
   runtime: RuntimeType,
   memory?: string,
@@ -665,7 +621,6 @@ export function machineLine(
 
 export type SpecRow = { label: string; value: ReactNode }
 
-/** 右栏规格单：标签左、值右，数值等宽对齐。 */
 export function SpecSheet({
   rows,
   className,
@@ -775,7 +730,6 @@ function Section({
   title: string
   hint?: ReactNode
   action?: ReactNode
-  /** 传入后该节默认收起，标题旁显示这一行；点标题再展开配置。 */
   summary?: ReactNode
   summaryCaution?: boolean
   children: ReactNode
@@ -857,13 +811,6 @@ function kvmDetail(avail: KvmAvailability, remote: boolean): ReactNode {
   return '独立内核与硬件指纹（SMBIOS、MAC、磁盘序列号），需宿主 /dev/kvm。'
 }
 
-/**
- * 创建槽位的表单。先定账号平台与推理内核，再定机器形态、系统与规格，
- * 最后才是放置与名称这类可以不管的项。
- *
- * variant=flow：导入流程第 1 步，规格单在页面右栏，按钮是「创建空槽」。
- * variant=dialog：槽位页快捷创建，多一节「创建后」，带取消。
- */
 export function CreateVmForm({
   draft: d,
   variant,

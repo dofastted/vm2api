@@ -62,7 +62,6 @@ const NEW_ROW_TONE: Record<SiwcNewSlotRow['status'], StatusTone> = {
   failed: tone('bad', '失败'),
 }
 
-/** 多台 GPT 槽用 ChatGPT 登录（SIWC）：支持从零新建多槽并逐个选代理，也支持继续使用已有空槽。 */
 export function SiwcBatch() {
   const qc = useQueryClient()
   const dash = useQuery(dashboardQueryOptions())
@@ -99,7 +98,6 @@ export function SiwcBatch() {
     onSettled: () => setConfirming(false),
   })
 
-  // 新建槽的 vmId 不再在“已有空槽”里重复列出。
   const createdVmIds = new Set(newRows.flatMap((r) => (r.vmId ? [r.vmId] : [])))
   const existingVms = (dash.data?.vms || []).filter(
     (vm) =>
@@ -169,7 +167,6 @@ export function SiwcBatch() {
           <BatchProxyPoolBanner state={proxyState} />
         </div>
 
-        {/* 1A: 从零新建槽并逐个选代理 */}
         <section
           aria-labelledby='siwc-batch-create'
           className='space-y-3 rounded-lg border border-border/80 bg-card/50 p-3 sm:p-4'
@@ -311,7 +308,6 @@ export function SiwcBatch() {
           ) : null}
         </section>
 
-        {/* 1B: 已有空 GPT 槽 */}
         <section
           aria-labelledby='siwc-batch-slots'
           className='space-y-2 rounded-lg border border-border/80 bg-card/50 p-3 sm:p-4'
@@ -348,7 +344,6 @@ export function SiwcBatch() {
           )}
         </section>
 
-        {/* 2: 粘贴回调地址 */}
         <section
           aria-labelledby='siwc-batch-callbacks'
           className='space-y-2 rounded-lg border border-border/80 bg-card/50 p-3 sm:p-4'

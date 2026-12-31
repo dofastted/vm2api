@@ -1,5 +1,3 @@
-//! Route table: 槽/虚拟机 (84 endpoints, inventory/panel-api.json).
-
 use super::spec::*;
 
 pub const ROUTES: &[RouteSpec] = &[

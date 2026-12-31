@@ -123,7 +123,6 @@ export function BatchProxySelect({
   )
 }
 
-/** 快捷操作：一键将当前列表里所有账号设为同一项代理（或全部恢复随机）。 */
 export function BatchApplyAllProxyBar({
   state,
   onApplyAll,

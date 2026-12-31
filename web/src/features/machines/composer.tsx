@@ -49,7 +49,6 @@ import { rememberKey } from './ssh-key'
 
 const MiB = 1024 ** 2
 
-/** 按用途选：类型、镜像和端口跟着用途走，都还能改。 */
 const PURPOSES: {
   id: PurposeId
   icon: typeof Globe
@@ -92,7 +91,6 @@ const PURPOSES: {
   },
 ]
 
-/** 新建：一页建完。左边选用途，右边写着要建的是什么、建好怎么用、还剩多少。 */
 export function Composer({
   hosts,
   machines,
@@ -105,11 +103,8 @@ export function Composer({
   hosts: Host[]
   machines: Record<string, Machine[]>
   init: Draft
-  /** 上次没建成，改一下再建：打开设置，并定位到要改的那一项。 */
   retry?: { field?: string }
-  /** 开始填了：列表这时有变化，也不能把正在填的页面换掉。 */
   onTouch: () => void
-  /** 没有机器时，页面本身就是新建，没有可以返回的地方。 */
   onBack?: () => void
   onCreated: (job: MachineJob, draft: Draft) => void
 }) {
@@ -178,7 +173,6 @@ export function Composer({
       ) : null}
     </>
   )
-  // 只有公钥和镜像名没有默认值，其余都收着；里面有要改的才自己打开。
   const attention =
     !!retry ||
     !form.size ||
@@ -224,7 +218,6 @@ export function Composer({
                   value={p.id}
                   className={cn(
                     'group flex w-full min-w-0 items-start gap-3 rounded-xl border bg-card p-4 text-start transition-colors outline-none hover:border-select-border/60 focus-visible:ring-[3px] focus-visible:ring-ring/50 data-[state=checked]:border-select-border data-[state=checked]:bg-select-surface',
-                    // 手机上选好后只留选中的那一行，创建按钮就在手边。
                     purpose &&
                       !changing &&
                       p.id !== purpose &&
@@ -332,7 +325,6 @@ export function Composer({
 const sizeText = (s: Size) =>
   `${cores(s.cpus)} / ${bytes(s.memory_mb * MiB)}${s.disk_gb ? ` / 磁盘 ${s.disk_gb} GB` : ''}`
 
-/** 建好后从哪里用它；端口对外开放时说清楚谁能打开。 */
 function After({ form }: { form: Form }) {
   const { d, host } = form
   const address = host?.address ?? ''
@@ -425,7 +417,6 @@ function Summary({ form, chosen }: { form: Form; chosen: boolean }) {
   )
 }
 
-/** 现在的剩余量减去这台的上限。 */
 function Rest({ host, size }: { host: Host; size: Size | null }) {
   const minus = (a: Amount | null, take: number) =>
     a && a.used != null ? { total: a.total, used: a.used + take } : null

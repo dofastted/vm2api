@@ -15,7 +15,6 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 
-/** 槽位拖拽的 dataTransfer 类型。自定义 MIME，避免和文本拖拽混淆。 */
 export const VM_DRAG_TYPE = 'application/x-vm2api-vm'
 
 const DOT: Record<'ok' | 'bad' | 'none', string> = {
@@ -47,10 +46,6 @@ function UnlinkIcon() {
   )
 }
 
-/**
- * 槽位小片：名字链到槽位详情，整片可拖去别的代理行换绑。
- * 圆点只表达「这台槽位出站是否被拒」：有凭证无代理为红，其余中性。
- */
 export function VmChip({
   vm,
   vmId,
@@ -61,11 +56,9 @@ export function VmChip({
   onDragChange,
 }: {
   vm?: Vm
-  /** 槽位已不在舰队里（残留绑定）时仍要展示 id。 */
   vmId?: string
   tone: 'ok' | 'bad' | 'none'
   disabled?: boolean
-  /** 表格行内用：去掉拖拽把手，整片仍可拖。 */
   compact?: boolean
   onUnbind?: () => void
   onDragChange: (vmId: string) => void

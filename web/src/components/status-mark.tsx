@@ -32,7 +32,6 @@ const SHAPE: Record<string, { shape: ShapeName; color: string; bg: string }> = {
   },
 }
 
-/** tier 标记不属于健康状态轴，走中性 pill，不参与形状编码 */
 const TIER = new Set(['max', 'pro'])
 
 const STROKE = 1.5
@@ -127,7 +126,6 @@ export function StatusMark({
   className,
 }: {
   tone: StatusTone
-  /** `mark` 表格内紧凑（形状 + 文案）；`pill` 详情/KPI 内浅底深字 */
   variant?: 'mark' | 'pill'
   className?: string
 }) {

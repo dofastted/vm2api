@@ -3,11 +3,6 @@ import type { LocalProxyLabelOpts } from '@/lib/vm-status'
 import { meQueryOptions } from '@/features/auth/queries'
 import { clusterNodesQueryOptions } from '@/features/cluster/queries'
 
-/**
- * Placement label for a local proxy that is not yet stamped with `node_name`
- * (create / import pickers). Admin reads the cluster node label; tenants stay
- * on the generic `local代理` copy.
- */
 export function useLocalProxyLabelOpts(
   nodeId: string | null | undefined,
   revealNodeOverride?: boolean

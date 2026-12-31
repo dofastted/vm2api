@@ -5,7 +5,6 @@ import {
   type DegradationKey,
 } from '@/features/vm/openai-degradation-state'
 
-/** 槽位在 /plugins 表里的分组；受限优先于降级状态（被动 normal 不会解除受限）。 */
 export type SlotGroup = DegradationKey
 export type SlotFilter = 'all' | SlotGroup
 
@@ -28,7 +27,6 @@ export function slotGroup(slot: PluginSlotState): SlotGroup {
   return degradationKey(slot)
 }
 
-/** 受限、降级排前，其次未探测、正常；同组内信号多的在前，再按槽位 id。 */
 export function sortSlots(slots: PluginSlotState[]): PluginSlotState[] {
   return [...slots].sort(
     (a, b) =>
@@ -62,7 +60,6 @@ export function countSlotGroups(
   return out
 }
 
-/** 没在运行时的状态文字；运行中返回 null。 */
 export function vmStateLabel(slot: PluginSlotState): string | null {
   if (slot.vm_status === 'running') return null
   if (slot.vm_status === 'paused') return '已暂停'
@@ -100,7 +97,6 @@ export function intervalChoice(sec: number): IntervalChoice {
 export const MIN_INTERVAL_SEC = 60
 export const MAX_INTERVAL_SEC = 86_400
 
-/** 自定义间隔校验：60–86400 的整数秒，返回错误文案或 null。 */
 export function intervalError(raw: string): string | null {
   const n = Number(raw)
   if (!raw.trim() || !Number.isInteger(n)) return '请输入整数秒'

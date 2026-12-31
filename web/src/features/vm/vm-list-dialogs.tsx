@@ -24,7 +24,6 @@ const LazyCreateVmBody = lazy(() =>
   import('./create-vm-dialog').then((m) => ({ default: m.CreateVmBody }))
 )
 
-/** 列表页的创建、重置和删除弹窗：开着哪个，关掉后焦点还给谁。 */
 export function useVmListDialogs() {
   const [resetTarget, setResetTarget] = useState<Vm | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<Vm | null>(null)
@@ -64,7 +63,6 @@ export function useVmListDialogs() {
   }
 }
 
-/** 直接画在调用它的页面里，不单独成组件。 */
 export function renderVmListDialogs({
   dialogs,
   batch,
@@ -72,9 +70,7 @@ export function renderVmListDialogs({
   showSlotCode,
 }: {
   dialogs: ReturnType<typeof useVmListDialogs>
-  /** 没有批量操作的页面不传。 */
   batch?: VmBatch
-  /** 不含 Gemini 环境的槽位。 */
   vms: Vm[]
   showSlotCode: boolean
 }) {

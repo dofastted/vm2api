@@ -3,10 +3,6 @@ import type { WrapSyncReport } from './queries'
 
 type SyncItem = NonNullable<WrapSyncReport['items']>[number]
 
-/**
- * 槽同步部分失败时网关回 400/503，但正文仍是 `{ ok: true, data: 报告 }`；
- * api() 抛错时把 data 留在 ApiError 上，这里把逐槽报告取回来。
- */
 export function syncReportFromError(error: unknown): WrapSyncReport | null {
   if (!isApiError(error)) return null
   const data = error.data
@@ -31,7 +27,6 @@ export function slotFailureLabel(item: SyncItem): string {
   return `${item.id || '?'}${reason ? `（${reason}）` : ''}`
 }
 
-/** 「3/5 槽成功；失败 vm-1（原因）、vm-2…」 */
 export function syncReportSummary(report: WrapSyncReport, limit = 3): string {
   const items = report.items || []
   const total = report.total ?? items.length

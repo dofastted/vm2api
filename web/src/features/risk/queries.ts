@@ -25,14 +25,11 @@ export type GateRow = {
   count: number
 }
 
-/** `GET /api/panel/protocol-entry`: today's gate verdicts (Shanghai day). */
 export type GateStats = {
   since: string
-  /** Every inbound inference request today: the denominator for all shares. */
   total: number
   blocked: number
   passed: number
-  /** 今日通过前置关卡后仍被上游拒答的漏放请求数。 */
   upstreamRefusals?: number
   blocks?: GateRow[]
   passes?: GateRow[]
@@ -79,12 +76,6 @@ export function upstream400QueryOptions(since: string | undefined) {
   })
 }
 
-/**
- * Blocked and upstream-refused requests since `since`. Gate blocks log as
- * error class `distill` or `refusal`; the upstream's own refusals share
- * `refusal`, so one feed covers both sides of the audit. Passing `via` filters
- * server-side so repeated banned-device hits cannot drown out JEV / upstream rows.
- */
 export function riskFeedQueryOptions(since: string | undefined, via?: string) {
   return queryOptions({
     queryKey: ['panel', 'risk-feed', since, via || 'all'] as const,

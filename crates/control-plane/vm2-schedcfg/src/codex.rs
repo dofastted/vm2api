@@ -1,13 +1,3 @@
-//! Codex slots: one `codex_vm` node + its virtual-pool member (the Codex branch of the
-//! `buildConfigSnapshot` loop, scheduler-runtime.mjs:3243-3394, v2.0.203), the Codex branch of
-//! `buildTelemetryBatch` (:3847-3982), and the pure helpers they read:
-//!
-//! - `mergeCodexRuntimeIntoVm` (pool/codex-runtime-store.mjs:129) with `toIso` (:65);
-//! - `extraToCodexSnapshot` / `extractCodexWindows` / `normalizeCodexLimits` /
-//!   `codexLimitsToQuota` / `buildCodexUsageView` (protocol/codex-usage.mjs:185-448);
-//! - `extraFromSummary` / `quotaReset7dAt` / `codexScheduleLevel` (pool/codex-slot-pool.mjs:49-171);
-//! - the Codex branch of `extractQuotaDetailsForVm` (scheduler-runtime.mjs:748-780).
-
 use crate::claude::{
     SlotCtx, build_active_hours_window, build_vm_runtime_capabilities, format_node_key,
     is_soft_quota_temp_park_reason, normalize_model_allowlist, temp_unschedulable_state,
@@ -28,16 +18,12 @@ use vm2_core::jscompat_local::value::{
 };
 use vm2_sched_helpers::panel::slots::quota::parse_reset_ms;
 
-/// What one Codex slot contributes to the snapshot (same shape as [`crate::claude::SlotOut`]).
 pub struct CodexOut {
     pub node: Value,
     pub member: Value,
-    /// `"<node_key>:<level>"` when the schedule level is automatic.
     pub auto_tier_part: Option<String>,
 }
 
-/// Match the kernel supervisor's startup/reconcile lifecycle. Hard-down slots
-/// have no registered account and must not be eligible, even before telemetry.
 fn codex_status_is_down(status: &str) -> bool {
     matches!(
         status,
@@ -59,8 +45,6 @@ pub fn chatgpt_id_key(id: Option<&str>) -> Option<String> {
     Some(format!("openai:{:x}", Sha256::digest(id.as_bytes())))
 }
 
-/// Resolve the daily-session `account_key` for a Codex VM, matching `DailySessionLedger::account_key`:
-/// hashed `openai:<sha256(codex.chatgpt_account_id)>` when present, otherwise `codex_vm:<vm.id>`.
 pub fn resolve_codex_account_session_key(vm: &Value) -> String {
     if let Some(key) = codex_chatgpt_account_session_key(vm) {
         return key;
@@ -91,16 +75,12 @@ pub fn grant_version(vm: &Value) -> Option<u64> {
     (version >= 0.0 && version.fract() == 0.0).then_some(version as u64)
 }
 
-/// `isCodexVm(vm)` (vm/vm-kind.mjs:57).
 pub fn is_codex_vm(vm: &Value) -> bool {
     vm2_sched_helpers::slot::kind::is_codex_vm(&vm2_sched_helpers::slot::json_bridge::from_serde(
         vm,
     ))
 }
 
-// ------------------------------------------------------------------------- codex-usage.mjs
-
-/// `num(value)` (codex-usage.mjs:11).
 fn num_of(v: Js<'_>) -> Option<f64> {
     if is_nullish(v) || v.and_then(Value::as_str) == Some("") {
         return None;
@@ -109,12 +89,10 @@ fn num_of(v: Js<'_>) -> Option<f64> {
     x.is_finite().then_some(x)
 }
 
-/// `int(value)` (codex-usage.mjs:17).
 fn int_of(v: Js<'_>) -> Option<f64> {
     num_of(v).map(f64::trunc)
 }
 
-/// `v || null`.
 fn truthy_or_null(v: Js<'_>) -> Value {
     if truthy(v) {
         v.cloned().unwrap_or(Value::Null)
@@ -123,7 +101,6 @@ fn truthy_or_null(v: Js<'_>) -> Value {
     }
 }
 
-/// `v ?? null`.
 fn or_null(v: Js<'_>) -> Value {
     v.filter(|x| !x.is_null()).cloned().unwrap_or(Value::Null)
 }
@@ -143,10 +120,7 @@ fn empty_snapshot() -> Value {
     })
 }
 
-/// Read role fields first, including explicit nulls. A normalized copy can fill a
-/// missing key only on the role that owns that window, even before SQL backfill.
 pub fn extra_to_codex_snapshot(extra: Js<'_>) -> Value {
-    // An array is an object in JS but owns none of these keys: the empty snapshot as well.
     let Some(Value::Object(m)) = extra else {
         return empty_snapshot();
     };
@@ -173,7 +147,6 @@ pub fn extra_to_codex_snapshot(extra: Js<'_>) -> Value {
     snapshot
 }
 
-/// `codexWindowIdFromMinutes(minutes)` (codex-usage.mjs:275).
 pub fn codex_window_id_from_minutes(minutes: Option<f64>) -> Option<String> {
     let mins = minutes.filter(|m| m.is_finite()).map(f64::trunc)?;
     if mins <= 0.0 {
@@ -195,7 +168,6 @@ pub fn codex_window_id_from_minutes(minutes: Option<f64>) -> Option<String> {
     )
 }
 
-/// One entry of `extractCodexWindows`.
 #[derive(Clone, Debug)]
 struct Win {
     id: String,
@@ -223,7 +195,6 @@ impl Win {
     }
 }
 
-/// `extractCodexWindows(snapshot)` (codex-usage.mjs:307).
 fn extract_codex_windows(snapshot: &Value) -> Vec<Win> {
     struct Slot {
         role: &'static str,
@@ -309,7 +280,6 @@ fn extract_codex_windows(snapshot: &Value) -> Vec<Win> {
     by_id
 }
 
-/// `normalizeCodexLimits(snapshot)` (codex-usage.mjs:346) over already extracted windows.
 fn limits_of(windows: &[Win]) -> Value {
     let w5 = windows.iter().find(|w| w.id == "5h");
     let w7 = windows.iter().find(|w| w.id == "7d");
@@ -326,12 +296,10 @@ fn limits_of(windows: &[Win]) -> Value {
     })
 }
 
-/// `normalizeCodexLimits(snapshot)` (codex-usage.mjs:346).
 pub fn normalize_codex_limits(snapshot: &Value) -> Value {
     limits_of(&extract_codex_windows(snapshot))
 }
 
-/// `windowReadingExpired(resetAt, now)` (codex-usage.mjs:376).
 fn window_reading_expired(reset_at: Js<'_>, now: f64) -> bool {
     match reset_at {
         None | Some(Value::Null) => false,
@@ -341,7 +309,6 @@ fn window_reading_expired(reset_at: Js<'_>, now: f64) -> bool {
     }
 }
 
-/// `statusFromPercent(percent)` (codex-usage.mjs:397).
 fn status_from_percent(p: Option<f64>) -> Value {
     match p {
         None => Value::Null,
@@ -352,7 +319,6 @@ fn status_from_percent(p: Option<f64>) -> Value {
     }
 }
 
-/// `codexLimitsToQuota(limits, now)` (codex-usage.mjs:382).
 fn codex_limits_to_quota(limits: &Value, now: f64) -> Value {
     let l = Some(limits);
     let expired_5h = window_reading_expired(prop(l, "reset_5h_at"), now);
@@ -370,13 +336,10 @@ fn codex_limits_to_quota(limits: &Value, now: f64) -> Value {
     })
 }
 
-/// `isCodexSnapshot(value)` (codex-usage.mjs:405).
 fn is_codex_snapshot(v: Js<'_>) -> bool {
     matches!(v, Some(Value::Object(m)) if m.contains_key("primary_used_percent"))
 }
 
-// A custom role can hide a third (standard) window. Only the normalized copy written
-// by the field merge has its own clock and can restore that window.
 fn stored_windows_and_roles(input: &Value, snapshot: &Value) -> Vec<Win> {
     let mut windows = extract_codex_windows(snapshot);
     if !input
@@ -405,8 +368,6 @@ fn stored_windows_and_roles(input: &Value, snapshot: &Value) -> Vec<Win> {
     windows
 }
 
-/// `buildCodexUsageView(extraOrSnapshot, now)` (codex-usage.mjs:410): accepts extra, a snapshot, or
-/// a previously built view.
 pub fn build_codex_usage_view(input: Js<'_>, now: f64) -> Value {
     let empty = json!({});
     let input = match input {
@@ -454,7 +415,6 @@ pub fn build_codex_usage_view(input: Js<'_>, now: f64) -> Value {
     })
 }
 
-/// The snapshot `buildCodexUsageView` reads out of an extra, a snapshot or a built view.
 fn snapshot_of(input: &Value) -> Value {
     if is_codex_snapshot(Some(input)) {
         input.clone()
@@ -467,19 +427,11 @@ fn snapshot_of(input: &Value) -> Value {
     }
 }
 
-/// A persisted sample time: epoch milliseconds as a number or as a numeric string (older writers
-/// stringify epoch ms, which the restart seed parsed before #4635), or a date string. `None` for
-/// anything else, non-finite or not positive.
 pub fn codex_sample_time_ms(v: Option<&Value>) -> Option<i64> {
     v.and_then(scheduler_proto::codex_quota::parse_sample_time)
         .and_then(|ms| i64::try_from(ms).ok())
 }
 
-/// When the 5h / 7d windows of a persisted reading (`codex.extra`, a runtime row's `extra`, a
-/// snapshot or a built view) were sampled. `None` when it has no window reading or no sample
-/// time: such a reading (a 429 that only left `codex_limited_until`, a credits-only patch) cannot
-/// say which of two readings is newer. The row-level `usage_updated_at` is not the window time:
-/// the data plane advances it on every event, including those without window data.
 pub fn codex_window_reading_sampled_ms(reading: &Value, now: f64) -> Option<i64> {
     let view = build_codex_usage_view(Some(reading), now);
     let limits = prop(Some(&view), "limits");
@@ -492,21 +444,15 @@ pub fn codex_window_reading_sampled_ms(reading: &Value, now: f64) -> Option<i64>
     codex_sample_time_ms(path(Some(&view), &["snapshot", "updated_at"]))
 }
 
-/// One standard window of a persisted Codex reading, classified the way the usage view does.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CodexWindowReading {
     pub used_percent: Option<f64>,
-    /// As stored (ISO string or epoch number), `Null` when absent.
     pub reset_at: Value,
     pub reset_after_seconds: Option<f64>,
-    /// When this window was sampled: its own `codex_<id>_sampled_at` when a merge carried it
-    /// over from an older reading ([`merge_codex_extra`]), else the reading's sample time.
     pub sampled_ms: Option<i64>,
 }
 
 impl CodexWindowReading {
-    /// The absolute reset, resolving a relative one (`reset_after_seconds`) from the window's
-    /// own sample time.
     pub fn absolute_reset(&self) -> Value {
         if truthy(Some(&self.reset_at)) {
             return self.reset_at.clone();
@@ -520,8 +466,6 @@ impl CodexWindowReading {
     }
 }
 
-/// Window `id` (`"5h"` or `"7d"`) of a persisted reading (an extra, a snapshot or a built view),
-/// `None` when the reading carries no used percent or reset for it.
 pub fn codex_window_reading(reading: &Value, id: &str) -> Option<CodexWindowReading> {
     let snapshot = snapshot_of(reading);
     let win = stored_windows_and_roles(reading, &snapshot)
@@ -537,8 +481,6 @@ pub fn codex_window_reading(reading: &Value, id: &str) -> Option<CodexWindowRead
     })
 }
 
-/// Compatibility overlay for callers that already supply a newer patch. The latest
-/// windows use the shared snapshot timestamp, older windows keep their individual clocks.
 pub fn merge_codex_extra(older: Option<&Value>, patch: &Map<String, Value>) -> Map<String, Value> {
     let mut extra = codex_quota_record::merge_codex_reading(
         older,
@@ -560,9 +502,6 @@ pub fn merge_codex_extra(older: Option<&Value>, patch: &Map<String, Value>) -> M
     extra
 }
 
-/// `codexUnifiedForUsageProbe(viewOrExtra)` (codex-usage.mjs:238): the account-shaped `unified` the
-/// usage-probe monitor's due check reads for a Codex slot (its quota lives on the slot file, not
-/// in the accounts repo): the 5h / 7d reset boundaries plus the sample clock as `last_probe.at`.
 pub fn codex_unified_for_usage_probe(view_or_extra: Js<'_>, now: f64) -> Value {
     let built;
     let view = match view_or_extra {
@@ -593,9 +532,6 @@ pub fn codex_unified_for_usage_probe(view_or_extra: Js<'_>, now: f64) -> Value {
     })
 }
 
-// ------------------------------------------------------------------ codex-runtime-store.mjs
-
-/// `toIso(ms)` (codex-runtime-store.mjs:65).
 fn to_iso(ms: Js<'_>) -> Value {
     let x = to_number(ms);
     if !x.is_finite() || x <= 0.0 {
@@ -616,8 +552,6 @@ fn set_refresh_error(
     js_set(next_codex, "refresh_error_at", at);
 }
 
-/// A locked writer must see exactly the same legacy windows as the reader. Project only
-/// the window columns so account metadata, credits and cooldowns retain their own rules.
 pub fn materialize_runtime_windows(
     extra: Value,
     used: [Option<f64>; 2],
@@ -637,14 +571,10 @@ pub fn materialize_runtime_windows(
     Value::Object(backfill_codex_runtime_extra(&row, None))
 }
 
-/// Assign 5h and 7d together. `None` leaves a window in its normalized fields
-/// when a custom window occupies the other role.
 fn runtime_window_roles(
     extra: &Map<String, Value>,
     present: [bool; 2],
 ) -> [Option<&'static str>; 2] {
-    // Node projects the same observation into both role and normalized keys.
-    // Only actual roles participate in implicit-minute inference and deduplication.
     let raw = Value::Object(
         extra
             .iter()
@@ -669,8 +599,6 @@ fn runtime_window_roles(
                 })
             })
     });
-    // Minutes alone reserve a role, including custom durations. Give each
-    // remaining role to its usual window first, then to the unassigned sibling.
     for (index, role) in preferred.into_iter().enumerate() {
         if minutes(role).is_some() || owners.contains(&Some(role)) {
             continue;
@@ -685,10 +613,6 @@ fn runtime_window_roles(
     owners
 }
 
-/// Backfill top-level `codex_slot_runtime` SQL columns (`reset_7d_at`, `used_7d_pct`, `reset_5h_at`,
-/// `used_5h_pct`, `limited_until_ms`, `usage_updated_at`) into an `extra` map even when `extra_json`
-/// already contains explicit `null` `codex_primary_*`/`codex_secondary_*` keys or only one window
-/// (e.g. a 5h passive header without 7d).
 pub fn backfill_codex_runtime_extra(
     rt: &Value,
     fallback_extra: Option<&Value>,
@@ -708,8 +632,6 @@ pub fn backfill_codex_runtime_extra(
         js_spread(fallback_extra.filter(|x| truthy(Some(x))))
     };
 
-    // A custom role can hide a standard window whose normalized copy still owns
-    // its original clock. Its SQL projection is not a new observation.
     let stored = Value::Object(merged_extra.clone());
     let fields = codex_quota_record::codex_reading_fields(Some(&stored), None);
     let present = QuotaField::WINDOWS.map(|field| {
@@ -719,7 +641,6 @@ pub fn backfill_codex_runtime_extra(
             || !is_nullish(rt.get(format!("reset_{id}_at")))
     });
     let [five_role, week_role] = runtime_window_roles(&merged_extra, present);
-    // Resolve against the original reset/window clock before introducing the
     // SQL clock. A relative offset alone cannot supersede an absolute column.
     let has_boundary = |reset| match fields.get(reset).map(|field| &field.value) {
         Some(FieldValue::Cleared5h) => true,
@@ -741,7 +662,6 @@ pub fn backfill_codex_runtime_extra(
         if !need_reset && !need_used {
             return false;
         }
-        // Only the fields recovered from 013 inherit the column clock. In particular,
         // adding a percentage must not move a previously recorded reset to that time.
         if let Some(at) = codex_sample_time_ms(prop(r, "usage_updated_at"))
             .or_else(|| codex_sample_time_ms(prop(r, "updated_at")))
@@ -858,9 +778,6 @@ pub(crate) fn runtime_grant_matches(vm: &Value, row: &Value) -> bool {
     }
 }
 
-/// `mergeCodexRuntimeIntoVm(vm, rt)` (pool/codex-runtime-store.mjs:129): the pure overlay of the
-/// live `codex_slot_runtime` record (see [`build_codex_node`] for its shape) onto a raw record or a
-/// `summarizeVm()` summary. `now` is the clock `buildCodexUsageView` reads (`Date.now()` in Node).
 pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> Value {
     let rt = rt.filter(|r| runtime_grant_matches(vm, r));
     if !truthy(Some(vm)) || !is_codex_vm(vm) {
@@ -906,7 +823,6 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
     let Some(rt) = rt.filter(|r| truthy(Some(r))) else {
         return vm.clone();
     };
-    // Rows written before the switch fix may contain B's marked quota alongside A's
     // identity. Keep the individually attributed quota, never A's metadata or limits.
     let r = Some(rt).filter(|row| {
         codex_quota_record::runtime_metadata_matches(
@@ -932,7 +848,6 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
             .and_then(Value::as_str)
             != owner.as_deref()
     {
-        // No quota or metadata of this account, but its own refresh error still shows.
         let Some((err, at)) = own_error else {
             return vm.clone();
         };
@@ -1028,8 +943,6 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
         }
     }
 
-    // `{ ...vm, codex: nextCodex }`: `codex` keeps its place (filled in at the end, once
-    // `nextCodex` is final — Node mutates the same object afterwards).
     let mut next = js_spread(v);
     js_set(&mut next, "codex", Value::Null);
 
@@ -1066,7 +979,6 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
         js_set(&mut next, "claude", Value::Object(next_claude));
     }
 
-    // Summary-shaped fields when called on `listVms()` / `summarizeVm()` outputs.
     let summary_shaped = matches!(vm, Value::Object(m) if m.contains_key("codex_usage") || m.contains_key("utilization_5h"));
     if summary_shaped {
         let q = Some(&quota);
@@ -1115,9 +1027,6 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
     Value::Object(next)
 }
 
-// ---------------------------------------------------------------------- codex-slot-pool.mjs
-
-/// `windowMinutesOf(win)` (codex-slot-pool.mjs:37).
 fn window_minutes_of(win: Js<'_>) -> Value {
     if let Some(m) = prop(win, "window_minutes").filter(|m| !m.is_null()) {
         return m.clone();
@@ -1147,7 +1056,6 @@ fn window_minutes_of(win: Js<'_>) -> Value {
     }
 }
 
-/// `extraFromSummary(vm)` (codex-slot-pool.mjs:49).
 fn extra_from_summary(vm: &Value) -> Value {
     let v = Some(vm);
     let ce = path(v, &["codex", "extra"]);
@@ -1180,7 +1088,6 @@ fn extra_from_summary(vm: &Value) -> Value {
                 ("codex_secondary_window_minutes", "secondary_window_minutes"),
                 ("codex_secondary_reset_at", "secondary_reset_at"),
             ] {
-                // `snap.x` of an absent key is `undefined`: `ownDefined` reads it as absent.
                 if let Some(x) = sm.get(src) {
                     out.insert(dst.into(), x.clone());
                 }
@@ -1234,9 +1141,6 @@ fn extra_from_summary(vm: &Value) -> Value {
     })
 }
 
-/// `quotaReset7dAt(vm)` (codex-slot-pool.mjs:102): prefers the first valid future (`> now`)
-/// candidate across normalized limits, summary fields, and usage views (accepting ISO strings and
-/// numeric epoch timestamps) so a stale expired `vm.reset_7d` cannot shadow a fresher `codex_usage`.
 fn quota_reset_7d_at(vm: &Value, now: f64) -> Option<f64> {
     let v = Some(vm);
     let limits = normalize_codex_limits(&extra_to_codex_snapshot(Some(&extra_from_summary(vm))));
@@ -1266,12 +1170,10 @@ fn quota_reset_7d_at(vm: &Value, now: f64) -> Option<f64> {
     fallback
 }
 
-/// Same boundary as the monitor's `needs_recovery`. A probe result alone is inconclusive.
 pub fn needs_recovery(state: &Value) -> bool {
     state["status"] == "degraded" || state["restricted"] == true
 }
 
-/// Codex always follows the weekly clock unless the plugin verdict fixes it at one.
 pub fn codex_schedule_level(
     vm: &Value,
     now: f64,
@@ -1288,9 +1190,6 @@ pub fn codex_schedule_level(
     )
 }
 
-// ------------------------------------------------------------------ scheduler-runtime.mjs
-
-/// `normalizeQuotaRatioToPct(val)` (scheduler-runtime.mjs:707).
 fn ratio_to_pct(v: Js<'_>) -> Option<f64> {
     if is_nullish(v) || v.and_then(Value::as_str) == Some("") {
         return None;
@@ -1303,7 +1202,6 @@ fn ratio_to_pct(v: Js<'_>) -> Option<f64> {
     Some((math_round(pct * 10.0) / 10.0).clamp(0.0, 100.0))
 }
 
-/// `normalizeQuotaPercentField(val)` (scheduler-runtime.mjs:716).
 fn percent_field(v: Js<'_>) -> Option<f64> {
     if is_nullish(v) || v.and_then(Value::as_str) == Some("") {
         return None;
@@ -1315,13 +1213,11 @@ fn percent_field(v: Js<'_>) -> Option<f64> {
     Some((math_round(x * 10.0) / 10.0).clamp(0.0, 100.0))
 }
 
-/// `parseResetMs(a ?? b ?? …)` → `Math.floor` when finite and `> 0`.
 fn reset_ms(chain: &[Js<'_>]) -> Option<f64> {
     let raw = parse_reset_ms(coalesce(chain));
     (raw.is_finite() && raw > 0.0).then(|| raw.floor())
 }
 
-/// The Codex branch of `extractQuotaDetailsForVm(vm, acct, now)` (scheduler-runtime.mjs:748-780).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CodexQuota {
     pub u5: Option<f64>,
@@ -1330,7 +1226,6 @@ pub struct CodexQuota {
     pub reset_7d_ms: Option<f64>,
 }
 
-/// The Codex branch of `extractQuotaDetailsForVm` (`uFable7d` is always `null` for Codex).
 pub fn codex_quota_details(vm: &Value, acct: Option<&Value>) -> CodexQuota {
     let v = Some(vm);
     let unified = crate::js::or(
@@ -1389,8 +1284,6 @@ pub fn codex_quota_details(vm: &Value, acct: Option<&Value>) -> CodexQuota {
     }
 }
 
-/// The first plan the VM record names. A fresh login only carries `codex.chatgpt_plan_type`
-/// until its first usage refresh.
 pub fn codex_plan_tier(vm: &Value) -> Value {
     let v = Some(vm);
     [
@@ -1450,8 +1343,6 @@ fn credit_balance_str(v: Js<'_>) -> Option<String> {
     }
 }
 
-/// Extract spendable Codex credits status from `vm.codex.credits` or `vm.codex_credits`,
-/// mirroring `hasSpendableCodexCredits(vm, now)` (`codex-usage.mjs:164-169`).
 pub fn extract_codex_credits_status(vm: &Value, now: f64) -> Option<CodexCreditsStatus> {
     let v = Some(vm);
     let credits = crate::js::or(path(v, &["codex", "credits"]), prop(v, "codex_credits"))
@@ -1483,7 +1374,6 @@ pub fn extract_codex_credits_status(vm: &Value, now: f64) -> Option<CodexCredits
     })
 }
 
-/// `vmOwnerId(vm) || PLATFORM_OWNER_SENTINEL` (admin/resource-owner.mjs:90).
 fn owner_of(vm: &Value) -> String {
     let raw = prop(Some(vm), "owner_user_id");
     let s = if truthy(raw) {
@@ -1498,8 +1388,6 @@ fn owner_of(vm: &Value) -> String {
     }
 }
 
-/// Zero capacity means unlimited. Zero target, including an explicit account override,
-/// means no proactive connections. Never use overflow or cancellation headroom here.
 pub struct AccountWarm {
     pub plan: u32,
     pub own: Option<u32>,
@@ -1605,11 +1493,9 @@ pub fn account_warm(
     }
 }
 
-/// Resolve session seats and the optional primary override before applying pool defaults.
 pub fn codex_session_limits(vm: &Value, max_conc: f64) -> (f64, Option<f64>) {
     let v = Some(vm);
     let policy = prop(v, "policy");
-    // Codex: `(vm?.policy?.sessionsOverride ?? vm?.max_sessions_override) !== false`.
     let policy_sess_pinned = coalesce(&[
         prop(policy, "sessionsOverride"),
         prop(v, "max_sessions_override"),
@@ -1626,7 +1512,6 @@ pub fn codex_session_limits(vm: &Value, max_conc: f64) -> (f64, Option<f64>) {
     } else {
         None
     };
-    // The panel resolves inherited limits onto the VM summary. Zero is unlimited.
     let session_limit = explicit_max_sessions.or_else(|| prop(v, "max_sessions"));
     let max_sessions = if session_limit.and_then(Value::as_f64) == Some(0.0) {
         0.0
@@ -1651,54 +1536,6 @@ pub fn codex_session_limits(vm: &Value, max_conc: f64) -> (f64, Option<f64>) {
     (max_sessions, max_primary)
 }
 
-/// The loop body of `buildConfigSnapshot` for one Codex slot (scheduler-runtime.mjs:3243-3394,
-/// `codex === true` branches): `vm = runtime ? mergeCodexRuntimeIntoVm(rawVm, runtime) : rawVm`,
-/// then a `codex_vm` node (provider / protocol `openai`, `codexScheduleLevel`, plan tier from the
-/// Codex identity, no health capabilities / v4 capacity / quota override / account session key)
-/// and its member. `None` when `raw_vm` has no `id` or is not a Codex slot (`isCodexVm`).
-///
-/// - `i`: index in the full `listVms` list (Claude and Codex interleaved) = `member_order`.
-/// - `acct`: `findAccountForVm(vm, acctLookup)` ([`crate::claude::find_account_for_vm`]; the merge
-///   does not touch the keys it reads, so the raw slot gives the same answer).
-/// - `live_reset_7d_ms`: `liveResetByKey.get("codex_vm:<id>")` (engine live
-///   `quota_reset_7d_at_ms` when `> 0`), preferred over the persisted snapshot.
-/// - `runtime`: Node's `#resolveCodexRuntime(vm.id, schedSnap)` (scheduler-runtime.mjs:2635): the
-///   decoded `codex_slot_runtime` row (`decodeCodexRuntimeRow`, db/repos/codex-runtime-repo.mjs:184;
-///   `listAllCodexRuntimeAsync` :258 = `SELECT … FROM codex_slot_runtime ORDER BY vm_id`, every
-///   row decoded, keyed by `vm_id`; the L1 store and the scheduling snapshot copy are the same
-///   decoded rows, the one with the larger `updated_at` string wins), `None` when there is no row.
-///   A JSON object, these keys in this order (`str?` = string or `null`; strings are
-///   `String(col).trim()` with `''` → `null`):
-///
-///   | key | type | PG column |
-///   |---|---|---|
-///   | `vm_id` | str | `vm_id` text (PK) |
-///   | `chatgpt_account_id` | str? | `chatgpt_account_id` text |
-///   | `email` | str? | `email` text |
-///   | `plan_type` | str? | `plan_type` text |
-///   | `chatgpt_plan_type` | str? | `chatgpt_plan_type` text |
-///   | `subscription_active_until` | str? | `subscription_active_until` text |
-///   | `extra` | object (never null; `{}` on null / invalid / non-object JSON) | `extra_json` text (JSON) |
-///   | `credits` | object? | `credits_json` text (JSON; arrays / invalid → `null`) |
-///   | `reset_credits` | object? | `reset_credits_json` text (JSON; same rule) |
-///   | `window_history` | object? | `window_history_json` text (JSON; same rule, arrays → `null`) |
-///   | `used_5h_pct` | number? (0..=100, 1 decimal) | `used_5h_pct` double precision |
-///   | `used_7d_pct` | number? (0..=100, 1 decimal) | `used_7d_pct` double precision |
-///   | `reset_5h_at` | str? | `reset_5h_at` text |
-///   | `reset_7d_at` | str? | `reset_7d_at` text |
-///   | `limited_until_ms` | integer? (`> 0`, floored; else `null`) | `limited_until_ms` bigint |
-///   | `temp_unschedulable_until_ms` | integer? (same rule) | `temp_unschedulable_until_ms` bigint |
-///   | `temp_unschedulable_reason` | str? | `temp_unschedulable_reason` text |
-///   | `refresh_error` | str? | `refresh_error` text |
-///   | `refresh_error_at` | str? | `refresh_error_at` text |
-///   | `usage_updated_at` | str? | `usage_updated_at` text |
-///   | `updated_at` | str (`null` column → now as ISO) | `updated_at` text |
-///
-///   The JSON columns are parsed with `JSON.parse` and sanitised (`sanitizeJsonValue`): keys
-///   `access_token` / `refresh_token` / `id_token` / `accessToken` / `refreshToken` / `idToken` /
-///   `__proto__` / `constructor` / `prototype` dropped at every depth, anything deeper than 12
-///   levels → `null`. A non-string column value that is already an object is sanitised the same
-///   way. The merge reads every key except `vm_id`, `used_*_pct`, `reset_*_at` and `updated_at`.
 pub fn build_codex_node(
     raw_vm: &Value,
     runtime: Option<&Value>,
@@ -1887,8 +1724,6 @@ fn is_leftover_quota_schedule_off(vm: &Value) -> bool {
     })
 }
 
-/// Routing switch for SIWC. The feature stays enabled unless an operator explicitly sets it to
-/// false, preserving the existing default while allowing an immediate fleet-wide stop.
 pub fn siwc_global_enabled(routing: &Value) -> bool {
     routing
         .pointer("/codex/siwc/enabled")
@@ -1927,19 +1762,6 @@ fn siwc_admission_enabled(vm: &Value, routing: &Value) -> bool {
         || (siwc_global_enabled(routing) && siwc_explicitly_enabled(vm))
 }
 
-/// The Codex branch of `buildTelemetryBatch` (scheduler-runtime.mjs:3847-3982): the
-/// `NodeTelemetryUpdate` of one Codex slot, Node's key order. `None` when `raw_vm` has no `id` or
-/// is not a Codex slot.
-///
-/// - `runtime` / `acct`: as for [`build_codex_node`] (the slot is merged with `runtime` first).
-/// - `proxy_ready`: `vmProxyReady(vm, proxyPool, proxyBlockedReason(vm.proxy))`, computed by the
-///   caller (the merge does not touch `proxy` / `proxy_id`).
-/// - `host_memory_critical`: `(hostMemoryPressure.levelForVm(vm) ?? hostMemoryLevelForVm(vm)) ===
-///   'critical'`.
-/// - `external_in_flight`: `Number(externalVms[vm.id] ?? externalVms[node_key] ?? 0)`.
-/// - `omit_dynamic_quota`: `resolveRustDataplaneOwnedPlatforms().codex`.
-/// - `ctx`: `runtime_capabilities` (`buildVmRuntimeCapabilities`: no health capabilities for Codex,
-///   the custom-OS flags and the record's explicit map); `ctx.now` is not read, `now` is.
 #[allow(clippy::too_many_arguments)]
 pub fn codex_telemetry_update(
     raw_vm: &Value,
@@ -2002,7 +1824,6 @@ pub fn codex_telemetry_update(
         schedulable = false;
         reason = Some("schedulable_false".into());
     } else if codex_status_is_down(&status) {
-        // The shared-kernel reconciler excludes these accounts from registration.
         schedulable = false;
         reason = Some(format!("vm_status_{status}"));
     }
@@ -2042,7 +1863,6 @@ pub fn codex_telemetry_update(
     );
     m.insert("host_memory_pressure".into(), json!(host_memory_critical));
     m.insert("proxy_ready".into(), json!(proxy_ready));
-    // CRAG license only gates Claude CRAG-dataplane slots.
     m.insert("crag_license_ok".into(), json!(true));
     m.insert(
         "external_in_flight".into(),
@@ -2061,7 +1881,6 @@ pub fn codex_telemetry_update(
         m.insert("daily_sessions_used".into(), json!(used));
     }
     // ControlPlane omits dynamic quota. Carry only the fallback ranking clock, never
-    // write these persisted samples into the data plane's admission windows.
     m.insert(
         "codex_weight_reset_7d_at_ms".into(),
         json!(quota_reset_7d_at(vm, now).unwrap_or(0.0) as u64),
@@ -2110,7 +1929,6 @@ pub fn codex_telemetry_update(
                 };
             }
         }
-        // `newSessionsBlocked = !codex && dailyGateFailClosed`.
         m.insert("new_sessions_blocked".into(), json!(false));
         if q.reset_5h_ms.is_some() {
             m.insert("quota_reset_5h_at_ms".into(), opt_num(q.reset_5h_ms));
@@ -2141,8 +1959,6 @@ pub fn codex_telemetry_update(
             "codex_credits_balance".into(),
             credits.balance.map(|b| json!(b)).unwrap_or(Value::Null),
         );
-        // Rust-only (#4635 review P1-2): the fetch time orders this re-read against the data
-        // plane's own credits readings; a "none spendable" reading has no expiry to compare.
         if let Some(at) = credits.fetched_at_ms {
             m.insert("codex_credits_sampled_at_ms".into(), json!(at));
         }
@@ -2151,7 +1967,6 @@ pub fn codex_telemetry_update(
         "quota_override".into(),
         vm2_sched_helpers::panel::slots::summary::codex_window_override(vm).unwrap_or(Value::Null),
     );
-    // tempUnschedulableTelemetryFields (:930): soft quota parks and cleared parks send 0 / null.
     if hard_park {
         m.insert("temp_unschedulable_until_ms".into(), opt_num(park_until));
         m.insert("temp_unschedulable_reason".into(), json!(park_reason));
@@ -2191,10 +2006,8 @@ mod codex_credits_tests {
     fn extract_codex_credits_status_enforces_ttl_and_omits_when_absent() {
         let now = 1_700_000_000_000.0f64;
 
-        // Absent -> None (preserves byte-identical serialization for legacy fixtures).
         assert!(extract_codex_credits_status(&json!({ "id": "vm-0", "codex": {} }), now).is_none());
 
-        // Fresh has_credits = true within 10m TTL.
         let fresh = extract_codex_credits_status(
             &json!({
                 "id": "vm-1",
@@ -2217,7 +2030,6 @@ mod codex_credits_tests {
         );
         assert_eq!(fresh.balance.as_deref(), Some("12.50"));
 
-        // Unlimited = true with has_credits = false -> spendable.
         let unlim = extract_codex_credits_status(
             &json!({
                 "id": "vm-2",
@@ -2234,7 +2046,6 @@ mod codex_credits_tests {
         .expect("unlimited credits");
         assert!(unlim.has_spendable_credits);
 
-        // Stale fetched_at (> 10m TTL) -> not spendable.
         let stale = extract_codex_credits_status(
             &json!({
                 "id": "vm-3",
@@ -2264,7 +2075,6 @@ mod codex_credits_tests {
         });
         let key = resolve_codex_account_session_key(&vm_with_acct);
         assert!(key.starts_with("openai:"));
-        // Must match build_codex_node's account_session_key identically (SSOT).
         assert_eq!(
             Some(key.as_str()),
             codex_chatgpt_account_session_key(&vm_with_acct).as_deref()
@@ -2329,9 +2139,6 @@ mod codex_credits_tests {
         assert!(upd_none.get("daily_sessions_used").is_none());
     }
 
-    /// P1-3 (#4635 review): a patch without the 5h window keeps the older 5h reading, dated by
-    /// its own sample time, even when the patch files its 7d under the role the older reading
-    /// used for 5h.
     #[test]
     fn merge_codex_extra_keeps_a_window_the_patch_lacks_with_its_own_sample_time() {
         let older = json!({
@@ -2341,8 +2148,6 @@ mod codex_credits_tests {
             "codex_secondary_used_percent": 40, "codex_secondary_window_minutes": 10080,
             "codex_secondary_reset_at": "2027-01-16T04:00:00.000Z",
         });
-        // A passive frame with only the 7d window under `primary` (no window minutes: the
-        // passive default files a lone primary as 7d).
         let patch = json!({
             "codex_usage_updated_at": "2027-01-15T04:05:00.000Z",
             "codex_primary_used_percent": 50, "codex_primary_window_minutes": null,
@@ -2364,7 +2169,6 @@ mod codex_credits_tests {
             date_parse("2027-01-15T04:05:00.000Z").map(|ms| ms as i64)
         );
 
-        // A later patch carrying the 5h window drops the carried sample time.
         let patch = json!({
             "codex_usage_updated_at": "2027-01-15T04:10:00.000Z",
             "codex_primary_used_percent": 20, "codex_primary_window_minutes": 300,
@@ -2374,7 +2178,6 @@ mod codex_credits_tests {
         assert!(!merged.contains_key("codex_5h_sampled_at"));
     }
 
-    /// A patch with a custom-length window keeps the plain key overlay (Node's spread).
     #[test]
     fn merge_codex_extra_keeps_the_plain_overlay_for_a_custom_window() {
         let older = json!({
@@ -2395,9 +2198,6 @@ mod codex_credits_tests {
         assert_eq!(merged.get("codex_primary_used_percent"), Some(&json!(30)));
     }
 
-    /// P2-1 (#4635 review): a sample time stored as a numeric-milliseconds string (older writers
-    /// stringify epoch ms) parsed before #4635 and must parse again: without it the restart seed
-    /// finds no datable reading and seeds nothing.
     #[test]
     fn window_sample_time_accepts_a_numeric_millisecond_string() {
         let at = 1_800_000_000_000_i64;
@@ -2412,8 +2212,6 @@ mod codex_credits_tests {
         );
     }
 
-    /// P1-2 (#4635 review): the control-plane tick carries the credits' fetch time, so the
-    /// scheduler can order a "none spendable" reading (no expiry) against an official one.
     #[test]
     fn codex_telemetry_carries_the_credits_fetch_time() {
         let input = crate::TopologyInput::default();
@@ -2470,7 +2268,6 @@ mod codex_credits_tests {
             default_primary_sessions: None,
             default_subagents: None,
         };
-        // Match the shared-kernel startup/reconcile lifecycle: stopped accounts are not registered.
         for (status, available) in [
             ("stopped", false),
             (" STOPPED ", false),
@@ -2660,7 +2457,6 @@ mod codex_credits_tests {
             "status": "running",
             "schedulable": true
         });
-        // Empty extra JSON, only top-level SQL columns populated.
         let rt = json!({
             "vm_id": "cx-auto-sql",
             "extra": {},
@@ -2686,7 +2482,6 @@ mod codex_credits_tests {
             default_subagents: None,
         };
         let out = build_codex_node(&vm, Some(&rt), 0, None, None, &ctx).expect("codex node");
-        // 2.5 days -> full_days = 2 -> tier = 7 - 2 = 5.
         assert_eq!(out.node["weight_tier_mode"], json!("auto7d_reset"));
         assert_eq!(out.node["weight_tier"], json!(5));
         assert_eq!(out.node["auto_weight_tier"], json!(5));
@@ -2728,7 +2523,6 @@ mod codex_credits_tests {
             default_subagents: None,
         };
 
-        // Case A: explicit null primary/secondary keys (exact shape from build_extra_and_usage).
         let rt_nulls = json!({
             "vm_id": "cx-partial-extra",
             "extra": {
@@ -2749,7 +2543,6 @@ mod codex_credits_tests {
         assert_eq!(out_nulls.node["weight_tier"], json!(5));
         assert_eq!(out_nulls.node["auto_weight_tier"], json!(5));
 
-        // Case B: 5h-only primary in extra + 7d in SQL columns (must preserve BOTH windows!).
         let rt_5h_only = json!({
             "vm_id": "cx-partial-extra",
             "extra": {
@@ -2899,7 +2692,6 @@ mod codex_credits_tests {
             vm2_core::jscompat_local::time::iso_millis(now + 3.0 * 86_400_000.0).unwrap();
         let reset_24h = vm2_core::jscompat_local::time::iso_millis(now + 43_200_000.0).unwrap();
 
-        // 1. Weekly-only (pro/prolite): primary 7d, secondary null -> outputs only 7d.
         let weekly = build_codex_usage_view(
             Some(&json!({
                 "codex_primary_used_percent": 24,
@@ -2921,8 +2713,6 @@ mod codex_credits_tests {
         assert_eq!(weekly["limits"]["used_5h_percent"], Value::Null);
         assert_eq!(weekly["limits"]["used_7d_percent"], json!(24));
 
-        // 1b. Weekly-only with phantom secondary_window_minutes=300 and all-null 5h fields:
-        // must drop the phantom 300m window and emit only 7d.
         let polluted = build_codex_usage_view(
             Some(&json!({
                 "primary_used_percent": 18,
@@ -2941,7 +2731,6 @@ mod codex_credits_tests {
         assert_eq!(polluted["limits"]["window_5h_minutes"], Value::Null);
         assert_eq!(polluted["limits"]["used_5h_percent"], Value::Null);
 
-        // 2. Dual-window (team): both 5h and 7d -> outputs [5h, 7d].
         let dual = build_codex_usage_view(
             Some(&json!({
                 "codex_primary_used_percent": 12,
@@ -2963,7 +2752,6 @@ mod codex_credits_tests {
         assert_eq!(dual["limits"]["window_5h_minutes"], json!(300));
         assert_eq!(dual["limits"]["window_7d_minutes"], json!(10080));
 
-        // 3. Unprobed new account: no window data -> keeps [5h, 7d] placeholders with nulls.
         let unprobed = build_codex_usage_view(Some(&json!({})), now);
         let unprobed_wins = unprobed["windows"].as_array().unwrap();
         assert_eq!(unprobed_wins.len(), 2);
@@ -2974,7 +2762,6 @@ mod codex_credits_tests {
         assert_eq!(unprobed_wins[1]["used_percent"], Value::Null);
         assert_eq!(unprobed_wins[1]["window_minutes"], Value::Null);
 
-        // 4. Custom window (24h): keeps actual custom window only.
         let custom = build_codex_usage_view(
             Some(&json!({
                 "codex_primary_used_percent": 7,

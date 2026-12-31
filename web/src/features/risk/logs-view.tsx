@@ -71,7 +71,6 @@ export function RiskLogsView({
 
   const stats = useQuery(gateStatsQueryOptions())
   const guards = useQuery(refusalGuardsQueryOptions())
-  // 后端 `/api/panel/risk/aggregated-logs` 仅支持 since/source/q/limit，不含 offset/cursor 分页，保持 150。
   const aggregated = useQuery({
     ...aggregatedRiskLogsQueryOptions({
       since: stats.data?.since,

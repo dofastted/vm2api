@@ -16,7 +16,6 @@ import { VmOpsTab } from './detail-ops-tab'
 import { VmPhysicalFeaturesCard } from './physical-features-card'
 import { RuntimeChip } from './runtime-chip'
 
-// The Claude form links to /specs from its 规格来源 section.
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children: React.ReactNode }) => children,
 }))

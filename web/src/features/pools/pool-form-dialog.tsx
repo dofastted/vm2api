@@ -654,7 +654,6 @@ export function PoolFormDialog({
                 </div>
               </section>
 
-              {/* 平台入池账号与可用模型范围 */}
               <fieldset className='space-y-2.5 rounded-lg border p-3'>
                 <legend className='flex items-center gap-1.5 text-xs font-medium'>
                   <Server
@@ -790,7 +789,6 @@ export function PoolFormDialog({
                 disabled={pending}
               />
 
-              {/* 套餐标签 */}
               <fieldset className='space-y-2 rounded-lg border p-3'>
                 <legend className='text-xs font-medium'>
                   套餐标签（plan_tags）

@@ -115,7 +115,6 @@ export function applyPackageRuntimeOverride(
   return applyRuntimeToDoc(root, runtimeType)
 }
 
-/** 实际提交的包：GPT 包应用运行形态覆盖；其余包原样提交（旧包 3-OS 字段由后端自动归一到 Linux）。 */
 export function packageImportBody(input: {
   parsed: unknown
   facts: PackageRead | null

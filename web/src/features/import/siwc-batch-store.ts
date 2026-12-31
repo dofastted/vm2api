@@ -209,7 +209,6 @@ async function runNewQueue(
   await refreshLists(client)
 }
 
-/** 从零新建多台 GPT 槽并逐台生成 SIWC 授权链接，每台独立选代理，失败互不影响。 */
 export async function startSiwcCreateBatch(
   client: QueryClient,
   agentName: string,
@@ -249,7 +248,6 @@ export async function startSiwcCreateBatch(
   void runNewQueue(client, runnable, agentName)
 }
 
-/** 重试新建槽：已建槽不重复建槽、只重生成链接；未建槽沿用原代理，除非用户改选。 */
 export async function retrySiwcNewRow(
   client: QueryClient,
   row: SiwcNewSlotRow,
@@ -284,7 +282,6 @@ export async function retrySiwcNewRow(
   await runNewQueue(client, [current.key], agentName)
 }
 
-/** 已有空槽单独生成或重新生成 SIWC 链接。 */
 export async function generateForExistingSlot(
   client: QueryClient,
   vmId: string,
@@ -306,7 +303,6 @@ export async function generateForExistingSlot(
   }
 }
 
-/** 收集所有待回调的链接（新建槽 + 已有空槽）。 */
 export function allSiwcLinks(state: SiwcBatchState): SiwcLink[] {
   const fromNew = state.newRows.flatMap((r) => (r.link ? [r.link] : []))
   const fromExisting = Object.values(state.existingRows).flatMap((r) =>
@@ -315,7 +311,6 @@ export function allSiwcLinks(state: SiwcBatchState): SiwcLink[] {
   return [...fromNew, ...fromExisting]
 }
 
-/** 统一提交回调地址（覆盖新建槽与已有空槽）；仅 siwc_unavailable 保留回调供原样重试。 */
 export async function submitAllSiwcCallbacks(
   client: QueryClient,
   text: string,

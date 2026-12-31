@@ -45,7 +45,6 @@ describe('page-skeletons primitives (§4.2)', () => {
     const tableHtml = renderToStaticMarkup(
       <TableSkeleton rows={5} columns={4} />
     )
-    // 4 header cells + 5*4 body cells = 24 skeleton cells
     expect(tableHtml.match(/data-slot="skeleton"/g)).toHaveLength(24)
 
     const cardsHtml = renderToStaticMarkup(<CardGridSkeleton cards={4} />)

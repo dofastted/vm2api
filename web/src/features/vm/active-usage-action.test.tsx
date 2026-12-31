@@ -223,11 +223,9 @@ describe('ActiveUsageAction & conflict feedback (#1776)', () => {
     )
     expect(vi.mocked(toast.warning).mock.calls[0][0]).toContain('270 秒')
 
-    // Re-rendering with active settle conflict shows the inline force-reconcile trigger.
     const conflictHtml = rerender(vm)
     expect(conflictHtml).toContain('按官方校准')
 
-    // Triggering toast action opens confirmation dialog with dual-source details.
     const toastOpts = vi.mocked(toast.warning).mock.calls[0][1] as unknown as {
       action: { onClick: () => void }
     }
@@ -238,7 +236,6 @@ describe('ActiveUsageAction & conflict feedback (#1776)', () => {
     expect(dialogHtml).toContain('2026-11-25T00:00:00Z')
     expect(dialogHtml).toContain('确认按官方校准')
 
-    // Executing forceReconcile posts { force_reconcile: true } and clears conflict on success.
     await mocks.mutations[0].mutationFn({ forceReconcile: true })
     const [path, init] = vi.mocked(api).mock.calls[
       vi.mocked(api).mock.calls.length - 1

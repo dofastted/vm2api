@@ -107,13 +107,6 @@ export function PoolRoleBadge({
   )
 }
 
-/**
- * 强视觉区分：
- * - OpenAI / Google：中性灰「无 Prompt 注入 / 透传」
- * - Anthropic `official`：鲜明青绿实感徽章「官方提示词」
- * - Anthropic `zero_inject`：高辨识琥珀橙徽章「0注入」
- * - `override` / `append` / `inherit_global` / `passthrough` 各自清晰辨识
- */
 export function PromptModeBadge({
   providerScope,
   mode,

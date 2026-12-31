@@ -51,7 +51,6 @@ def test_host_maintenance_drain_rejects_new_work_and_stops_only_idle_pools():
         assert "shard-busy" in host.daemon_shards
         assert "env-active" in host.native_sessions
 
-        # Draining state rejects new operations with retryable 503 gemini_maintenance_draining.
         for op, body in (
             ("create", {}),
             ("infer-target", {"id": "env-idle"}),
@@ -65,13 +64,10 @@ def test_host_maintenance_drain_rejects_new_work_and_stops_only_idle_pools():
             else:
                 raise AssertionError(f"draining host admitted {op}")
 
-        # Background warm scheduling is suppressed while draining.
         assert host._schedule_warm_locked("env-idle") is False
 
-        # Maintenance status stays strict {"busy": bool}.
         assert host._request("maintenance-status", {}) == {"busy": True}
 
-        # Clearing drain restores admission.
         cleared = host._request("maintenance-drain", {"active": False})
         assert cleared["draining"] is False
         assert host._maintenance_draining is False
@@ -162,7 +158,6 @@ def test_maintenance_force_stages_without_blocking_lock_then_drains_and_interrup
         timeline = []
 
         def fake_stage(action, release_id, info):
-            # Verify maintenance.lock is NOT exclusively held during background staging!
             fd = os.open(daemon.lockfile, os.O_CREAT | os.O_RDWR, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -187,7 +182,6 @@ def test_maintenance_force_stages_without_blocking_lock_then_drains_and_interrup
                 raise gm.fail("busy", 409)
 
             def drain_and_interrupt(self, _info, *, phase_cb=None):
-                # Inside critical section, maintenance.lock MUST be held exclusively.
                 fd = os.open(daemon.lockfile, os.O_RDWR)
                 try:
                     try:
@@ -232,7 +226,6 @@ def test_maintenance_force_stages_without_blocking_lock_then_drains_and_interrup
             patch.object(gm, "identity", side_effect=lambda p, k: [1, 100] if p == current else [1, 200]),
             patch.object(daemon, "maintenance_lock") as lock_spy,
         ):
-            # Use a real exclusive flock wrapper on lockfile so we test non-blocking staging!
             def real_lock(exclusive=True):
                 from contextlib import contextmanager
 
@@ -248,17 +241,14 @@ def test_maintenance_force_stages_without_blocking_lock_then_drains_and_interrup
                 return _ctx()
 
             lock_spy.side_effect = real_lock
-            # 1. Default force=False still fails with 409 busy.
             daemon.run_job("update_native", "payload-2026.12.14-gemini-0.6.1", force=False)
             assert daemon.job["status"] == "failed"
             assert daemon.job["error_code"] == "gemini_maintenance_busy"
             assert timeline == []
 
-            # 2. force=True stages unlocked first, then locks, drains, interrupts, restarts & probes health.
             daemon.job["status"] = "running"
             daemon.job["error_code"] = None
             daemon.stage_lock = lambda: real_lock(exclusive=True)
-            # Use distinct lock file for stage_lock so it does not collide with maintenance.lock
             from contextlib import nullcontext
 
             daemon.stage_lock = lambda: nullcontext()
@@ -388,7 +378,6 @@ def test_maintenance_health_probe_failure_triggers_atomic_rollback_and_verifies_
             else:
                 raise AssertionError("expected service_health_failed")
 
-        # Rolled back atomically to old-v1, unit restored, pending cleared, credentials untouched.
         assert (current / "manifest.json").read_bytes() == b"old-v1"
         assert unit.read_bytes() == b"old-unit"
         assert not daemon.pending.exists()

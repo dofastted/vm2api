@@ -26,11 +26,9 @@ const CHIP_CLASS =
 const CHIP_LINK_CLASS =
   'cursor-pointer hover:border-primary/45 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground'
 
-// 两枚链接按内容分一行且不折行：中文标签被压窄时会逐字竖排；空间不够先缩箭头，再省略文字。
 const CHIP_PAIR_CLASS = 'flex-auto justify-center whitespace-nowrap'
 const CHIP_PAIR_ARROW_CLASS = 'size-3.5 min-w-0 shrink-[100] opacity-60'
 
-// 版本号单独占一行且不截断：发布号可能带预发布/构建后缀，截断会丢失关键信息。
 const VERSION_CHIP_CLASS = 'h-auto min-h-10 gap-2 py-1.5 text-base'
 
 export function AppTitle({

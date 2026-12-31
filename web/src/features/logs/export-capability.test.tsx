@@ -21,12 +21,10 @@ const harness = vi.hoisted(() => ({
   fetches: [] as string[],
 }))
 
-// 用可重放的 useState 让测试能在两次渲染之间保持「导出弹窗已打开」。
 vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>()
   return {
     ...actual,
-    // 组件跨两次渲染保持同一个 ref，与真实挂载一致。
     useRef: (initial: unknown) => {
       const h = harness.state
       if (!h) return actual.useRef(initial)
@@ -84,7 +82,6 @@ const CAN: PanelCapabilities = {
 }
 const CANNOT: PanelCapabilities = { ...CAN, canExport: false }
 
-/** 渲染两遍：`exportOpened` 这类「渲染中锁存」的状态在第二遍才体现在树上。 */
 function probe(caps: PanelCapabilities): ReactElement {
   renderOnce(caps)
   return renderOnce(caps)
@@ -142,7 +139,6 @@ describe('P2-4 revoking canExport closes and blocks the export dialog', () => {
     const revoked = probe(CANNOT)
     expect(exportButton(revoked)).toBeUndefined()
     expect(exportDialog(revoked)).toBeUndefined()
-    // 能力恢复后弹窗也不会自己重新弹出来。
     expect(exportDialog(probe(CAN))?.props.open).toBe(false)
   })
 
@@ -158,13 +154,10 @@ describe('P2-4 revoking canExport closes and blocks the export dialog', () => {
       includeMuted: false,
       limit: 100,
     }
-    // 弹窗还开着时，`/me` 刷新撤销了导出能力。
     probe(CANNOT)
-    // 被拦下时同步拒绝；旧实现会挂在一个永不返回的请求上，这里不用等超时。
     const pending = submit(opts)
     expect(harness.fetches).toEqual([])
     await expect(pending).rejects.toThrow('没有导出权限')
-    // 对照：能力还在时同一个提交会真正发出请求。
     probe(CAN)
     void submit(opts)
     await Promise.resolve()

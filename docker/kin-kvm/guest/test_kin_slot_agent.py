@@ -45,7 +45,6 @@ def _b64_and_sha(data: bytes) -> tuple[str, str]:
 class KinSlotAgentRpcTests(unittest.TestCase):
     def setUp(self) -> None:
         self.token = secrets.token_hex(32)
-        # Base workspace in /tmp (ext4 on WSL/Linux); real tmpfs crag_root under /dev/shm.
         self.tmp_root = Path(tempfile.mkdtemp(prefix="kin-agent-test-"))
         self.state_dir = self.tmp_root / "state"
         self.run_dir = self.tmp_root / "run"
@@ -177,7 +176,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertEqual(os.readlink(dot_cred_path), "credentials.json")
         self.assertEqual(dot_cred_path.read_bytes(), creds)
 
-        # Updating credentials atomically replaces credentials.json while keeping .credentials.json symlink intact.
         creds2 = b'{"claudeAiOauth":{"accessToken":"tok-2"}}\n'
         b64_2, sha_2 = _b64_and_sha(creds2)
         res_upd = self._rpc({
@@ -221,8 +219,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertEqual((self.managed_dir / "10-slot-preset.json").read_bytes(), preset)
         self.assertEqual(stat.S_IMODE((self.managed_dir / "10-slot-preset.json").stat().st_mode), 0o644)
 
-        # Verify optional --claude-dir override (used by custom-erofs whole-$HOME bind mount)
-        # while keeping default state_dir/claude backward compatible above.
         custom_claude_dir = self.state_dir / "home" / ".claude"
         custom_cfg = agent.AgentConfig(
             token=self.token,
@@ -254,7 +250,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertEqual(os.readlink(custom_claude_dir / ".credentials.json"), "credentials.json")
         self.assertEqual((custom_claude_dir / ".credentials.json").read_bytes(), creds2)
 
-        # Reject sha256 mismatch
         bad_sha = self._rpc({
             "id": "s-bad-sha",
             "token": self.token,
@@ -264,7 +259,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertFalse(bad_sha["ok"])
         self.assertEqual(bad_sha["error"], "sha256_mismatch")
 
-        # Reject path traversal in managed_preset name
         bad_name = self._rpc({
             "id": "s-bad-name",
             "token": self.token,
@@ -274,7 +268,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertFalse(bad_name["ok"])
         self.assertEqual(bad_name["error"], "invalid_params")
 
-        # Reject forbidden Self-Probe conflict env keys in managed_preset
         bad_preset = b'{"env":{"CLAUDE_CODE_ATTRIBUTION_HEADER":"0"}}'
         pb64, psha = _b64_and_sha(bad_preset)
         bad_conflict = self._rpc({
@@ -286,7 +279,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertFalse(bad_conflict["ok"])
         self.assertEqual(bad_conflict["error"], "invalid_params")
 
-        # Reject symlink destination via O_NOFOLLOW
         link_dest = self.managed_dir / "30-link.json"
         link_dest.symlink_to(self.tmp_root / "outside.json")
         bad_link = self._rpc({
@@ -317,7 +309,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(worker_path.stat().st_mode), 0o600)
         self.assertEqual(list(self.run_dir.glob(".kin-tmp-*")), [])
 
-        # Atomic replacement updates content and preserves 0600 permissions.
         wcfg2 = b'{"vm_id":"vm-erofs-1","egress_mode":"transparent","proxy_url":"","rev":2}\n'
         wb64_2, wsha_2 = _b64_and_sha(wcfg2)
         res2 = self._rpc({
@@ -330,7 +321,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertEqual(worker_path.read_bytes(), wcfg2)
         self.assertEqual(stat.S_IMODE(worker_path.stat().st_mode), 0o600)
 
-        # Reject sha256 mismatch
         bad_sha = self._rpc({
             "id": "w-bad-sha",
             "token": self.token,
@@ -340,7 +330,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertFalse(bad_sha["ok"])
         self.assertEqual(bad_sha["error"], "sha256_mismatch")
 
-        # Reject symlink at /run/kin/worker.json via O_NOFOLLOW
         worker_path.unlink()
         worker_path.symlink_to(self.tmp_root / "outside-worker.json")
         bad_link = self._rpc({
@@ -392,19 +381,16 @@ class KinSlotAgentRpcTests(unittest.TestCase):
             self.assertFalse((self.managed_dir / preset_name).exists())
 
     def test_restart_crag_live_empty_stale_zombie_and_uid_guards(self) -> None:
-        # Missing crag.pid -> ok=True, signaled=False, pid=None
         res_missing = self._rpc({"id": "rc-miss", "token": self.token, "op": "restart_crag", "params": {}})
         self.assertTrue(res_missing["ok"], res_missing)
         self.assertEqual(res_missing["result"], {"signaled": False, "pid": None})
 
-        # Empty / invalid / non-positive pid -> ok=True, signaled=False, pid=None
         for idx, raw in enumerate(("", "   \n", "not-a-pid\n", "0\n", "-42\n")):
             self.crag_pid_file.write_text(raw, encoding="utf-8")
             res = self._rpc({"id": f"rc-empty-{idx}", "token": self.token, "op": "restart_crag", "params": {}})
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["result"], {"signaled": False, "pid": None})
 
-        # Dead/stale PID -> ok=True, signaled=False, pid=None
         short = subprocess.Popen([sys.executable, "-c", "pass"])
         short.wait(timeout=5)
         self.crag_pid_file.write_text(f"{short.pid}\n", encoding="utf-8")
@@ -412,14 +398,12 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertTrue(res_stale["ok"], res_stale)
         self.assertEqual(res_stale["result"], {"signaled": False, "pid": None})
 
-        # Protected PIDs (PID 1 and self PID) must be refused fail-closed without signaling.
         for label, bad_pid in (("init", 1), ("self", os.getpid())):
             self.crag_pid_file.write_text(f"{bad_pid}\n", encoding="utf-8")
             res_prot = self._rpc({"id": f"rc-prot-{label}", "token": self.token, "op": "restart_crag", "params": {}})
             self.assertFalse(res_prot["ok"], res_prot)
             self.assertEqual(res_prot["error"], "unsafe_pid")
 
-        # Symlink crag.pid must be refused via O_NOFOLLOW.
         self.crag_pid_file.unlink()
         target_pid = self.tmp_root / "outside.pid"
         target_pid.write_text("999999\n", encoding="utf-8")
@@ -429,7 +413,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertEqual(res_sym["error"], "unsafe_path")
         self.crag_pid_file.unlink()
 
-        # Live process owned by matching kincli_uid -> SIGTERM sent and process terminates.
         live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
         try:
             self.crag_pid_file.write_text(f"{live.pid}\n", encoding="utf-8")
@@ -443,7 +426,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
                 live.kill()
                 live.wait(timeout=5)
 
-        # Zombie process (exited, not yet reaped) must be treated as not running.
         zombie = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(0)"])
         try:
             deadline = time.time() + 5.0
@@ -462,7 +444,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         finally:
             zombie.wait(timeout=5)
 
-        # Unauthorized UID protection: refuse to signal a live process whose UID != kincli_uid.
         foreign = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
         try:
             self.crag_pid_file.write_text(f"{foreign.pid}\n", encoding="utf-8")
@@ -541,7 +522,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertEqual(uni_host["result"]["scope"], "host")
         self.assertEqual((self.crag_root / "host" / "entitlement.code").read_bytes(), uni_bytes)
 
-        # Reject rel traversal
         bad_rel = self._rpc({
             "id": "p-bad-rel",
             "token": self.token,
@@ -576,7 +556,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertFalse((self.crag_root / "host" / "entitlement.code").exists())
         self.assertFalse((self.crag_root / "host" / "sync-pending").exists())
 
-        # Verify fail-closed rejection when crag_root is NOT tmpfs (e.g. /tmp ext4).
         non_tmpfs_dir = self.tmp_root / "ext4-crag"
         non_tmpfs_dir.mkdir(parents=True, exist_ok=True)
         non_tmpfs_cfg = agent.AgentConfig(
@@ -601,7 +580,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertEqual(rejected["error"], "tmpfs_required")
 
     def test_status_and_core_check_against_live_process(self) -> None:
-        # Before crag runs, crag_pid and crag_dumpable must both be None.
         st_idle = self._rpc({"id": "st0", "token": self.token, "op": "status", "params": {}})
         self.assertTrue(st_idle["ok"], st_idle)
         self.assertIsNone(st_idle["result"]["crag_pid"])
@@ -666,7 +644,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
             proc.terminate()
             proc.wait(timeout=5)
 
-        # Verify PR_SET_DUMPABLE=0 is detected accurately as crag_dumpable == 0 for non-root process.
         if os.geteuid() != 0:
             nodump = subprocess.Popen([
                 sys.executable,
@@ -684,7 +661,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
                 nodump.wait(timeout=5)
 
     def test_persistent_multi_request_on_single_connection_and_cli_unix_mode(self) -> None:
-        # Persistent multi-request over one socket
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(5)
             s.connect(str(self.sock_path))
@@ -705,7 +681,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
             self.assertEqual([r["id"] for r in lines], ["m1", "m2"])
             self.assertTrue(all(r["ok"] for r in lines))
 
-        # Subprocess CLI smoke test with --unix-socket (matching reviewer cross-process harness)
         cli_sock = self.tmp_root / "cli-agent.sock"
         tok_file = self.tmp_root / "cli.token"
         tok_file.write_text(self.token + "\n", encoding="utf-8")
@@ -783,7 +758,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         echo_thread = threading.Thread(target=_echo_once, daemon=True)
         echo_thread.start()
 
-        # Pick an ephemeral free localhost TCP port for the relay subprocess.
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
@@ -874,7 +848,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
             },
         )
 
-        # Re-publishing identical bytes must leave inodes and mtime untouched (no inode churn).
         paths = [
             self.crag_root / "license" / "device.json",
             self.crag_root / "license" / "registration.code",
@@ -913,7 +886,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         after = [(p.stat().st_ino, p.stat().st_mtime_ns) for p in paths]
         self.assertEqual(before, after)
 
-        # Blocking sets crag_sync_pending; updating entitlement clears sync-pending and only rewrites changed file.
         blk = self._rpc({"id": "u-blk", "token": self.token, "op": "block", "params": {"scope": "host", "reason": "test"}})
         self.assertTrue(blk["ok"], blk)
         st_blk = self._rpc({"id": "u-st-blk", "token": self.token, "op": "status", "params": {}})
@@ -1009,7 +981,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
             os.chmod(masks_dir.parent, 0o555)
             return cont_dir, tel_dir, self.run_dir / "work" / ".crag-sessions"
 
-        # 1. reset_session_state removes caches while preserving credentials + .claude.json
         cont_dir, tel_dir, sess_dir = seed_session_caches()
         r_reset = svc.handle_request({
             "id": "c-reset",
@@ -1030,7 +1001,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertTrue(nested_profile.exists())
         self.assertTrue(home_profile.exists())
 
-        # 2. wipe_slot_credentials removes credentials + profiles + re-seeded session caches
         cont_dir, tel_dir, sess_dir = seed_session_caches()
         r_wipe = svc.handle_request({
             "id": "c-wipe",

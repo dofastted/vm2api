@@ -41,10 +41,8 @@ import {
 } from './queries'
 import { Tracker } from './tracker'
 
-/** 正在填的新建页。 */
 type Making = {
   draft: Draft
-  /** 上次没建成的那条记录，建出新的以后清掉。 */
   retry?: { host: string; id: string; field?: string }
 }
 
@@ -98,7 +96,6 @@ export function MachinesPage() {
   })
   const hosts = known.map((h, i) => ({
     ...h,
-    // 从外面访问这台宿主机的地址，后端知道就用后端的。
     address: lists[i].data?.address || h.address,
   }))
   const machines = Object.fromEntries(
@@ -118,7 +115,6 @@ export function MachinesPage() {
     }))
   )
 
-  // 新建的都在最上面跟着：这次建的，加上别处建的、还没建成的。
   const mine = recent.filter((r) => hosts.some((h) => h.id === r.host))
   const tracked = [
     ...mine,
@@ -135,7 +131,6 @@ export function MachinesPage() {
   ].flatMap((t) => {
     const i = hosts.findIndex((h) => h.id === t.host)
     const phase = phaseOf(t.id, jobs[i], rows)
-    // 列表读不到时，不能说成机器没了；宿主机那一块会写明读不到的原因。
     const unread = !lists[i]?.data || lists[i].error || hosts[i].blocked
     return phase.at === 'listed' || (phase.at === 'missing' && unread)
       ? []
@@ -155,7 +150,6 @@ export function MachinesPage() {
   const empty =
     !rows.length && !tracked.length && !lists.some((l) => l.error) && !loading
   const blank = (): Making => ({ draft: newDraft(usable[0]?.id ?? '') })
-  // 没有机器时，页面本身就是新建。
   const composing = making ?? (empty && usable.length ? blank() : null)
   const opened = rows.find((r) => r.machine.id === open?.id)
 
@@ -180,7 +174,6 @@ export function MachinesPage() {
   const act = (row: Row, action: 'start' | 'stop' | 'restart' | 'delete') => {
     const { host, machine } = row
     if (action === 'delete') setOpen(null)
-    // 已经在用它了，不再当成刚建好的。
     if (machine.machine_id) forget(machine.machine_id)
     void run(
       host.id,
@@ -208,7 +201,6 @@ export function MachinesPage() {
       { id: job.id, host, name: job.name, kind: job.kind, draft },
       ...all.filter((r) => r.id !== old?.id),
     ])
-    // 先把这个任务放进列表，不等下一次刷新，页面才不会空一下。
     await qc.cancelQueries({ queryKey: machinesKey(host), exact: true })
     qc.setQueryData<HostMachines>(
       machinesKey(host),
@@ -287,7 +279,6 @@ export function MachinesPage() {
                   onRefresh={() => void refresh(host)}
                   onRetry={(field) =>
                     compose({
-                      // 端口留着上次填的，不再跟着镜像换。
                       draft: saved
                         ? { ...saved, portsTouched: true }
                         : newDraft(host),
@@ -371,7 +362,6 @@ export function MachinesPage() {
   )
 }
 
-/** 一台能用的宿主机都没有：每台写明原因和先做什么。 */
 function NoHost({
   hosts,
   onRecheck,

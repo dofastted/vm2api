@@ -1,25 +1,3 @@
-//! I1b: the slot execution layer behind vm2-slot's lifecycle (`SlotRuntime`).
-//!
-//! `startSlotReady` / `reloadSlotReady` (slot-runtime.mjs:65/157) run inside the CRAG runtime
-//! admission of the process's one `HostSubscription`; node slots go to vm2-cluster's
-//! `NodeSlotRuntime` (S10b over vm2-hostports' `HostNodeBootEnv`), local slots to [`LocalSlots`]:
-//!
-//! * start (`startVmRuntimeAdmitted`, vm-runtime.mjs:1940-2390): license gate, Docker CPU
-//!   validation, KVM accelerator, the slot's exit through the egress executor (kept, never
-//!   rebound), the rebuild decision of vm2-slot (`recreate::evaluate`; an unpinned KVM runner is
-//!   never rebuilt for an image change), layout + worker files, then `docker start` of the
-//!   existing container or a new one from vm2-slot's `build_spec`. A replaced runner's image goes
-//!   through `runner_image::resolve_runner_image` only; a missing catalog image is refused, never
-//!   pulled.
-//! * then `attachInferenceRuntime`: eager kernel start through vm2-hostports' `KernelSupervisor`
-//!   (health first; restart only when not ready), `no_credential` skip like Node.
-//! * reload (`reloadSlotWorker`): a stopped / missing container boots like a start; a running one
-//!   gets fresh worker files and a kernel restart; the rebuild reasons of the reload op
-//!   (network moved) rebuild through the start path.
-//! * destroy: with `reclaim_seat` through `HostSubscription::teardown` + vm2-kernelops'
-//!   `destroy_callback` (seat released only after an Engine 404), else the plain confirmed destroy.
-//! * seed (`seedFreshCliHome`) is vm2-hostports H-7.
-
 use crate::cp_wire::boot::LocalSlots;
 use crate::cp_wire::host::HostPlane;
 use crate::cp_wire::telemetry::WorkerHealthCache;
@@ -37,7 +15,6 @@ use vm2_slot::lifecycle::{
     Boot, BoxFut, Destroy, Diagnosis, Halt, Reloaded, SlotRuntime, StartOpts, StepError,
 };
 
-/// 503 of a step whose owner has not been attached yet (startup race only).
 pub const SLOT_RUNTIME_UNWIRED: &str = crate::cp_wire::slots::SLOT_RUNTIME_UNWIRED;
 
 fn val(o: &JsObject) -> Value {
@@ -55,10 +32,6 @@ fn s(v: &Value, k: &str) -> String {
     v.get(k).and_then(Value::as_str).unwrap_or("").to_owned()
 }
 
-// ----------------------------------------------------------------------------- small ports
-
-/// `waitForSlotDrain(poolScheduler, [id])` (vm-registry.mjs:1182, 120 s): the embedded engine's
-/// in-flight count of the slot's node reaches 0.
 pub async fn wait_slot_drain(sched: &SchedulerEngine, id: &str) -> bool {
     let claude_key = format!("claude_vm:{id}");
     let codex_key = format!("codex_vm:{id}");
@@ -74,7 +47,6 @@ pub async fn wait_slot_drain(sched: &SchedulerEngine, id: &str) -> bool {
     }
 }
 
-/// `clearRustHealthCache(id)` + `healthCache.delete(id)` + `unrestVmNode(id)`.
 pub fn reset_slot_health(sched: &SchedulerEngine, health: &WorkerHealthCache, id: &str) {
     health.forget(id);
     for node_key in [format!("claude_vm:{id}"), format!("codex_vm:{id}")] {
@@ -88,7 +60,6 @@ pub fn reset_slot_health(sched: &SchedulerEngine, health: &WorkerHealthCache, id
     }
 }
 
-/// `vmHasSchedulableCredential(record, projectRoot)`.
 pub fn has_schedulable_credential(root: &Path, vm: &Value) -> bool {
     if vm2_slot::kind::is_codex_vm(&from_serde(vm)) {
         if crate::cp_routes::vm_codex::has_codex_credential(root, vm) {
@@ -118,8 +89,6 @@ pub fn has_schedulable_credential(root: &Path, vm: &Value) -> bool {
     })
 }
 
-/// The image id a local slot's container should run (`resolveLocalImageId(<target tag>)`);
-/// `None` = unknown (never "outdated").
 pub fn local_target_image_id(
     engine: &Arc<Engine<UnixConnector>>,
     vm: &Value,
@@ -143,7 +112,6 @@ pub fn local_target_image_id(
     }
 }
 
-/// Desktop records over the slot files (+ PG mirror).
 pub struct RecordsDesktop {
     pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
     pub mirror: Arc<vm2_slot::pg_mirror::PgVmMirror>,
@@ -175,7 +143,6 @@ impl vm2_hostports::desktop::DesktopRecords for RecordsDesktop {
     }
 }
 
-/// Host facts the container spec reads (Node probes them at call time).
 pub fn host_facts(project_root: &Path, env: &SlotEnv) -> vm2_slot::spec::HostFacts {
     let exists = |p: &str| Path::new(p).exists();
     let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
@@ -225,7 +192,6 @@ pub fn host_facts(project_root: &Path, env: &SlotEnv) -> vm2_slot::spec::HostFac
 }
 
 impl HostPlane {
-    /// `materializeResolvedKernel(projectRoot, vm, { uid, gid, routing })`.
     pub fn exec_deps_layout(
         &self,
         vm: &Value,
@@ -247,28 +213,20 @@ impl HostPlane {
     }
 }
 
-// ----------------------------------------------------------------------------- the runtime
-
-/// vm2-slot's `SlotRuntime` for every slot of the process (see module docs).
 pub struct EngineSlotRuntime {
-    /// PROBE: exit geo for `fill_timezone` (set once the probe loop exists).
     pub probe: OnceLock<Arc<vm2_proxyprobe::probe::ProbeLoop>>,
     pub engine: Arc<Engine<UnixConnector>>,
     pub identity: Arc<vm2_slot::identity::source::SlotIdentity>,
     pub project_root: PathBuf,
     pub sched: Arc<SchedulerEngine>,
     pub env: SlotEnv,
-    /// Set once the host plane exists (it reads the lifecycle this runtime belongs to).
     pub host: OnceLock<Arc<HostPlane>>,
     pub local: OnceLock<Arc<LocalSlots>>,
     pub node: OnceLock<Arc<vm2_cluster::node_runtime::NodeSlotRuntime>>,
-    /// The credential single writer (`prepare_kernel_start` of a kernel start; set by `cp_wire::slots`).
     pub refresh: OnceLock<Arc<vm2_oauth::refresh::RefreshCoordinator>>,
-    /// S9's idle-reload queue (`requestKernelReloadWhenIdle`).
     pub idle_reload: OnceLock<Arc<vm2_slotjobs::idle_reload::IdleReload>>,
 }
 
-/// [`crate::cp_wire::inference::InferenceHost`] of the process.
 struct HostInference<'a> {
     host: &'a HostPlane,
     rt: &'a EngineSlotRuntime,
@@ -288,7 +246,6 @@ impl crate::cp_wire::inference::InferenceHost for HostInference<'_> {
     fn materialize(&self, vm: &Value, dataplane: &str) -> Value {
         self.host.exec_deps_layout(vm, dataplane, None, None)
     }
-    /// `containerHasKernelMount(name)`: a mount at `/usr/local/bin/kin-kernel` or `/usr/local/bin`.
     fn container_has_kernel_mount<'b>(&'b self, vm: &'b Value) -> vm2_hostports::BoxFut<'b, bool> {
         Box::pin(async move {
             let name = vm2_slot::naming::container_name(&s(vm, "id"));
@@ -332,7 +289,6 @@ impl crate::cp_wire::inference::InferenceHost for HostInference<'_> {
     fn health<'b>(&'b self, vm: &'b Value, timeout_ms: u64) -> vm2_hostports::BoxFut<'b, Value> {
         Box::pin(self.host.supervisor.health(vm, timeout_ms))
     }
-    /// The kernel's own `/health` counters decide `occupied`.
     fn hop_inflight(&self, _vm: &Value) -> f64 {
         0.0
     }
@@ -341,7 +297,6 @@ impl crate::cp_wire::inference::InferenceHost for HostInference<'_> {
     }
     fn request_idle_reload(&self, vm: &Value) {
         if let Some(r) = self.rt.idle_reload.get() {
-            // Fire and forget (Node does not await `done` either).
             drop(r.request(obj(vm), false, None));
         }
     }
@@ -411,7 +366,6 @@ fn unwired_boot() -> Boot {
     }
 }
 
-/// `startSlotReady`'s result object → the lifecycle's [`Boot`].
 pub fn boot_of(r: &Value) -> Boot {
     let ok = r["ok"] == true;
     let rust = r.get("rust");
@@ -448,7 +402,6 @@ impl EngineSlotRuntime {
         is_node_slot(vm)
     }
 
-    /// `ensureSlotInferenceRuntimeAdmitted` (slot-runtime.mjs:253) after a boot.
     async fn attach_inference(
         &self,
         host: &HostPlane,
@@ -627,8 +580,6 @@ impl EngineSlotRuntime {
     }
 }
 
-/// `withCragRuntimeAdmission` (slot-runtime-admission.mjs:16): only a slot whose resolved data
-/// plane is CRAG goes through the subscription's runtime admission.
 async fn admitted<F: std::future::Future<Output = Value>>(
     host: &HostPlane,
     sub: &vm2_crag::subscription::HostSubscription,
@@ -741,8 +692,6 @@ impl SlotRuntime for EngineSlotRuntime {
         Box::pin(async move {
             let v = val(vm);
             let js = JsValue::Object(vm.clone());
-            // Stop the control-plane Codex kernel before halting local or remote node containers
-            // (`slot-runtime.mjs:110-124`).
             if vm2_slot::kind::is_codex_vm(&js) {
                 let id = s(&v, "id");
                 if let Some(host) = self.host.get() {
@@ -939,14 +888,10 @@ impl SlotRuntime for EngineSlotRuntime {
         })
     }
 
-    /// Confirmed teardown only: `ok` after an Engine 404 (removed or absent). With
-    /// `reclaim_seat` the CRAG H2 seat is released by the subscription only after that.
     fn destroy<'a>(&'a self, vm: &'a JsObject, reclaim_seat: bool) -> BoxFut<'a, Destroy> {
         Box::pin(async move {
             let v = val(vm);
             let js = JsValue::Object(vm.clone());
-            // Stop the control-plane Codex kernel before tearing down local or remote containers
-            // (`slot-runtime.mjs:127-152`).
             if vm2_slot::kind::is_codex_vm(&js) {
                 let id = s(&v, "id");
                 if let Some(host) = self.host.get() {
@@ -1047,7 +992,6 @@ impl SlotRuntime for EngineSlotRuntime {
         })
     }
 
-    /// `diagnoseSlotServices`: the container and the kernel's authenticated `/health`.
     fn diagnose<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Diagnosis> {
         Box::pin(async move {
             let v = val(vm);
@@ -1136,12 +1080,10 @@ impl SlotRuntime for EngineSlotRuntime {
         })
     }
 
-    /// `seedFreshCliHome(projectRoot, vm, { routing })` (vm2-hostports, I2b).
     fn seed_fresh_home<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Result<(), StepError>> {
         self.seed_fresh_home_with(vm, false)
     }
 
-    /// `seedFreshCliHome(projectRoot, vm, { routing, preinstallBoth })` of a create.
     fn seed_fresh_home_with<'a>(
         &'a self,
         vm: &'a JsObject,
@@ -1173,7 +1115,6 @@ impl SlotRuntime for EngineSlotRuntime {
         .unwrap_or("")
         .to_owned();
         let r = host.license.check_license(&v, &dp, true);
-        // A slot whose seat was released by its stop takes one again in the start admission.
         let rebinds = r["code"]
             .as_str()
             .is_some_and(|c| host.subscription.rebinds_on_start(&s(&v, "id"), c));
@@ -1187,8 +1128,6 @@ impl SlotRuntime for EngineSlotRuntime {
         Ok(())
     }
 
-    /// `fillVmTimezoneFromExit(projectRoot, proxyPool, id)` (proxy-timezone.mjs:94): a slot with a
-    /// bound exit and no valid zone takes the exit's (`timezone_source: 'proxy_geo'`).
     fn fill_timezone<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, ()> {
         Box::pin(async move {
             let Some(lp) = self.probe.get() else {
@@ -1261,9 +1200,6 @@ impl SlotRuntime for EngineSlotRuntime {
     }
 }
 
-/// `vmNodeId(vm) !== null` (placement.mjs:55: any truthy `node_id`, numbers and blank strings
-/// included): the slot belongs to the cluster path. A record with a `node_id` the cluster cannot
-/// resolve then fails there instead of booting on this host.
 pub fn is_node_slot(vm: &Value) -> bool {
     match vm.get("node_id") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => false,
@@ -1273,8 +1209,6 @@ pub fn is_node_slot(vm: &Value) -> bool {
     }
 }
 
-/// Synchronize `system/etc/{timezone,localtime}` and `10-slot-preset.json` after `fill_timezone`
-/// patches a slot record. Skips gracefully when the slot directory does not exist or is read-only.
 fn sync_slot_timezone_identity_files(project_root: &Path, vm: &JsValue, zone: &str) {
     let id = vm
         .get("id")
@@ -1304,8 +1238,6 @@ fn sync_slot_timezone_identity_files(project_root: &Path, vm: &JsValue, zone: &s
     }
 }
 
-/// Map a `codex_kernel_health*` fact to `(kernel_ok, check_status, check_code)` for
-/// `SlotRuntime::diagnose` (used by recovery & migration readiness gates in `lifecycle/power.rs`).
 pub(crate) fn codex_kernel_slotexec_check(h: &Value) -> (bool, &'static str, Option<&'static str>) {
     let kernel_ok = h.get("ok") == Some(&Value::Bool(true));
     let fallback = kernel_ok && h.get("shared_account").is_some();
@@ -1484,11 +1416,9 @@ mod tests {
         .unwrap();
         let preset: Value = serde_json::from_str(&preset_raw).unwrap();
         assert_eq!(preset["env"]["TZ"], "Asia/Tokyo");
-        // No kernel means the default ubuntu-24.04 image, which only compiles C.UTF-8.
         assert_eq!(preset["env"]["LANG"], "C.UTF-8");
         assert_eq!(preset["env"]["LC_ALL"], "C.UTF-8");
 
-        // Missing slot directory must be skipped cleanly without recreating vms/<id>.
         let missing_vm = from_serde(&json!({ "id": "vm-tz-missing" }));
         sync_slot_timezone_identity_files(&dir, &missing_vm, "America/New_York");
         assert!(!dir.join("vms").join("vm-tz-missing").exists());
@@ -1731,7 +1661,6 @@ mod tests {
 
         let remote_vm = json!({ "id": "remote-1", "node_id": "node-1", "status": "running" });
 
-        // 1. Failed remote destroy must NOT release the seat and must preserve 502 + code/error.
         let failed = destroy_with_subscription(Some(&sub), true, &remote_vm, |_| async {
             Destroy {
                 ok: false,
@@ -1749,7 +1678,6 @@ mod tests {
         assert_eq!(failed.error.as_deref(), Some("ssh offline"));
         assert!(auth.actions.lock().unwrap().is_empty());
 
-        // 2. Confirmed remote destroy must release the H2 seat at the Authority.
         let ok = destroy_with_subscription(Some(&sub), true, &remote_vm, |_| async {
             Destroy {
                 ok: true,

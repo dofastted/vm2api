@@ -1,9 +1,4 @@
 #!/bin/bash
-# PID1 of the kin-kvm runner. Supports:
-#   - KIN_KVM_MODE=legacy (default): qcow2 + cloud-init seed ISO + 9p + OVMF + socat TCP:7070
-#   - KIN_KVM_MODE=custom-erofs: direct kernel + EROFS rootfs + offline mke2fs ext4 state disk
-#     + read-only virtiofs (or virtio-blk fallback) + virtio-vsock (or virtio-serial fallback)
-#     + full SMBIOS Type 0/1/2/3/4/17 + zero cloud-init + zero 9p + zero KSM (mem-merge=off).
 set -eu
 
 die() { echo "kin-kvm: $*" >&2; exit 1; }
@@ -127,7 +122,6 @@ GID_NUM=$KIN_KVM_GID
 mkdir -p "$SLOT_KVM" "$SLOT_RUN" "$SLOT_HOME" "$SLOT_HOME/.claude"
 mkdir -p "$PAYLOAD/usr/local/bin" "$PAYLOAD/opt/kin" 2>/dev/null || true
 
-# Load zero-eval hardware plan & strict SMBIOS loader helpers.
 HW_PLAN_HELPER=${KIN_KVM_LOAD_HW_PLAN:-/usr/local/bin/load-hw-plan.sh}
 if [ ! -f "$HW_PLAN_HELPER" ]; then
   HW_PLAN_HELPER="$(cd -- "$(dirname -- "$0")" && pwd)/load-hw-plan.sh"
@@ -171,7 +165,6 @@ if [ -f "$KIN_KVM_HW_PLAN_FILE" ] && [ "${KIN_KVM_APPLY_HW_PLAN:-1}" != 0 ]; the
   log "qemu resources from hardware plan ($KIN_KVM_HW_PLAN_FILE); not applied: ${not_applied:-}"
 fi
 
-# Ensure BOTH legacy 9p and custom-erofs KVM hide the hypervisor bit even when hardware.json is absent.
 case ",${CPU_MODEL}," in
   *,-hypervisor,*) ;;
   *)
@@ -214,7 +207,6 @@ find_ovmf() {
 }
 
 smbios_escape() {
-  # qemu smbios values use comma as field sep; double it.
   printf '%s' "$1" | sed 's/,/,,/g'
 }
 
@@ -224,8 +216,6 @@ resolve_smbios_args() {
     if ! load_smbios_args "$KIN_KVM_SMBIOS_ARGS_FILE"; then
       die "invalid or unsafe qemu-smbios.args: $KIN_KVM_SMBIOS_ARGS_FILE"
     fi
-    # When slot memory is clamped below the OEM hardware plan (e.g. 512M-2G vs 16-64G DIMMs),
-    # prune OEM type=17 DIMM entries so QEMU synthesizes Type 17 matching actual `-m` RAM.
     if [ "${HW_PLAN_RAM_CLAMPED:-0}" = 1 ] \
        || (printf '%s' "${KIN_KVM_MEMORY_MB:-0}" | grep -Eq '^[0-9]+$' && [ "${KIN_KVM_MEMORY_MB:-0}" -le 4096 ]); then
       local pruned=()
@@ -519,7 +509,6 @@ EOF
     chown 0:0 "$stage" "$stage/etc-override" "$stage/managed-settings.d" "$stage/ssh" "$stage/ssh/authorized_keys" "$stage/ssh/ssh_host_ed25519_key" "$stage/ssh/ssh_host_ed25519_key.pub" || true
     chown -h "${KIN_SLOT_UID}:${KIN_SLOT_GID}" "$stage/home" "$stage/home/.claude" "$stage/home/.claude.json" "$stage/run" || true
   fi
-  # Offline ext4 image build via mke2fs -d: zero root mount required, host never mounts RW during QEMU run.
   "$mke2fs_bin" -t ext4 -q -F -L kinstate -d "$stage" "$tmp_img" "${state_mb}M"
   mv -f "$tmp_img" "$state_img"
   rm -rf "$stage"
@@ -624,10 +613,6 @@ debugfs_replace_file() {
   debugfs_path_exists "$dbg_bin" "$img" "$dest" || die "debugfs post-write stat missing $dest on $img"
 }
 
-# Entries of a state-disk directory but . and .. (`debugfs ls -p`: /inode/mode/uid/gid/name/size/)
-# as "<mode> <name>" lines; none when the directory does not exist. debugfs exits 0 even when
-# it cannot open or read the image, so its stderr decides: anything but its version banner and
-# a not-found lookup of $dir fails. Call it as `x=$(debugfs_list_dir ...) || die ...`.
 debugfs_list_dir() {
   local dbg_bin=$1 img=$2 dir=$3 errfile out line err='' rc=0
   errfile=$(mktemp "${TMPDIR:-/tmp}/kin-dbg-ls.XXXXXX")
@@ -646,7 +631,6 @@ debugfs_list_dir() {
   printf '%s\n' "$out" | awk -F/ 'NF >= 7 && $6 != "" && $6 != "." && $6 != ".." { print $3 " " $6 }'
 }
 
-# Remove $dir/<name> for every non-directory entry of $dir not listed (one per line) in $keep.
 debugfs_prune_files() {
   local dbg_bin=$1 img=$2 dir=$3 keep=$4 listing fmode name cmdfile out removed=0
   listing=$(debugfs_list_dir "$dbg_bin" "$img" "$dir") || die "cannot list $dir on $img"
@@ -674,8 +658,6 @@ EOF
   rm -f "$cmdfile"
 }
 
-# $dir on the state disk holds exactly the names in $keep (one per line), each a regular
-# file of mode $want (`ls -p` octal, e.g. 100755): nothing missing, stale or of another type.
 debugfs_verify_dir_manifest() {
   local dbg_bin=$1 img=$2 dir=$3 keep=$4 want=$5 listing fmode name seen=''
   listing=$(debugfs_list_dir "$dbg_bin" "$img" "$dir") || die "cannot list $dir on $img"
@@ -696,7 +678,6 @@ $keep
 EOF
 }
 
-# Remove one state-disk file if present.
 debugfs_remove_file() {
   local dbg_bin=$1 img=$2 target=$3 out
   debugfs_path_exists "$dbg_bin" "$img" "$target" || return 0
@@ -704,9 +685,6 @@ debugfs_remove_file() {
   ! debugfs_path_exists "$dbg_bin" "$img" "$target" || die "debugfs could not remove $target on $img: $out"
 }
 
-# Legacy macOS persona cleanup on reused KVM state disks: 3-OS emulation is retired, so
-# any leftover /etc-override/macos_persona.json, SystemVersion.plist, /persona-bin, or
-# /persona-lib from prior boots is scrubbed unconditionally on boot.
 sync_state_ext4_macos_persona() {
   local dbg_bin=$1 _sync_dir=${2:-}
   debugfs_remove_file "$dbg_bin" "$STATE_IMG" /etc-override/macos_persona.json
@@ -723,13 +701,11 @@ sync_state_ext4_boot_files() {
   [ -n "$e2fsck_bin" ] || die "e2fsck (e2fsprogs) is required for custom-erofs boot sync"
   [ -n "$debugfs_bin" ] || die "debugfs (e2fsprogs) is required for custom-erofs boot sync"
 
-  # 1. Replay any dirty journal from prior unclean stop; exit 0 (clean) or 1 (corrected) continues, >=2 fails closed.
   fsck_out=$("$e2fsck_bin" -p "$STATE_IMG" 2>&1) || fsck_rc=$?
   if [ "$fsck_rc" -ge 2 ]; then
     die "e2fsck -p failed on $STATE_IMG (exit=$fsck_rc): $fsck_out"
   fi
 
-  # 2. Stage clean single-line boot.env (zero eval/quotes) and optional /etc-override & preset files.
   sync_dir=$(mktemp -d "${TMPDIR:-/tmp}/kin-boot-sync.XXXXXX")
   chmod 0700 "$sync_dir"
   python3 - "$sync_dir/boot.env" \
@@ -775,7 +751,6 @@ for k, v in zip(keys, vals):
 dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
 PY
 
-  # 3. Idempotent directory ensure + remove-then-write + explicit inode mode/uid/gid.
   debugfs_ensure_dir "$debugfs_bin" "$STATE_IMG" /etc-override
   debugfs_ensure_dir "$debugfs_bin" "$STATE_IMG" /managed-settings.d
   debugfs_replace_file "$debugfs_bin" "$STATE_IMG" "$sync_dir/boot.env" /boot.env 0100600
@@ -804,7 +779,6 @@ PY
 
   rm -rf "$sync_dir"
 
-  # 4. Fail-closed verification: confirm /boot.env carries current KIN_VM_ID and KIN_SLOT_USER with 0600 mode.
   verify_boot=$("$debugfs_bin" -R "cat /boot.env" "$STATE_IMG" 2>/dev/null) || die "debugfs cat /boot.env failed on $STATE_IMG"
   if ! printf '%s\n' "$verify_boot" | grep -Fxq "KIN_VM_ID=$KIN_VM_ID" \
      || ! printf '%s\n' "$verify_boot" | grep -Fxq "KIN_SLOT_USER=$KIN_SLOT_USER"; then
@@ -815,7 +789,6 @@ PY
     die "post-write /boot.env mode check failed on $STATE_IMG: $verify_stat"
   fi
 
-  # 5. Restore state disk ownership so dropped-privilege QEMU always retains read-write access.
   if [ "$(id -u)" = 0 ]; then
     chown "$UID_NUM:$GID_NUM" "$STATE_IMG" || die "chown $UID_NUM:$GID_NUM $STATE_IMG failed after boot sync"
   fi
@@ -849,9 +822,6 @@ VIRTIOFSD_PID=''
 TAIL_PID=''
 STOPPING=0
 
-# Root inside --cap-drop ALL containers without CAP_KILL gets EPERM from `kill -0`
-# against processes dropped to the slot uid via setpriv. Check /proc first so
-# liveness probes never mistake EPERM for an exited guest.
 # This container has no CAP_KILL, so with /proc mounted liveness must not rely on `kill -0`.
 pid_alive() {
   local pid="${1:-}" proc_root="${KIN_PROC_ROOT:-/proc}" stat_line=""
@@ -880,11 +850,6 @@ cleanup() {
   done
 }
 
-# custom-erofs guests run kin-guest-init as PID 1. It shuts down cleanly on TERM (shutdown_guest: stop crag,
-# sync, unmount the state disk, poweroff), but the image has no acpid / logind to turn the ACPI power-button
-# event of QMP system_powerdown into a shutdown, so every stop used to wait out the powerdown window and
-# end in QMP quit. Ask PID 1 directly over the guest ssh; legacy (systemd) guests already honour the ACPI
-# event and must not get TERM (systemd re-execs on it). Any failure falls back to the ACPI path.
 guest_term_init() {
   [ "${KIN_KVM_MODE:-legacy}" = custom-erofs ] || return 1
   timeout "${KIN_KVM_GUEST_TERM_TIMEOUT_SEC:-5}" kin-guest-exec -- sh -c 'kill -TERM 1' >/dev/null 2>&1
@@ -958,10 +923,8 @@ if [ "$KIN_KVM_MODE" = custom-erofs ]; then
   load_identity_boot_metadata
   ensure_key
   ensure_state_ext4
-  # Scrub authentication token from runner env before launching unprivileged virtiofsd/QEMU/socat.
   unset KIN_AGENT_TOKEN AGENT_TOKEN
 
-  # Resolve read-only shared store: prefer virtiofsd, fall back to read-only virtio-blk.
   VIRTIOFSD_BIN=$(find_virtiofsd)
   case "$KIN_KVM_STORE_MODE" in
     virtiofs)
@@ -990,8 +953,6 @@ if [ "$KIN_KVM_MODE" = custom-erofs ]; then
       ;;
   esac
 
-  # Resolve transport: prefer vhost-vsock under KVM with valid CID >= 1000, else fall back to virtio-serial.
-  # Verify with a real O_RDWR open so static devtmpfs nodes without a loaded driver (ENODEV) fall back cleanly.
   VSOCK_DEV=${KIN_KVM_VHOST_VSOCK_DEV:-/dev/vhost-vsock}
   VSOCK_AVAILABLE=0
   if [ "$KIN_KVM_ACCEL" = kvm ] && [ "${KIN_KVM_FORCE_SERIAL:-0}" != 1 ] \
@@ -1012,12 +973,8 @@ if [ "$KIN_KVM_MODE" = custom-erofs ]; then
     EFFECTIVE_TRANSPORT=virtio-serial
   fi
 
-  # Refresh /boot.env, /etc-override/*, and 10-slot-preset.json inside slot-state.ext4 before every boot.
   sync_state_ext4_boot_files
 
-  # Clean /proc/cmdline: zero kin.* parameters (all slot boot parameters live in slot-state.ext4:/boot.env).
-  # On the custom kernel track, initrd.img-custom sets init=/usr/local/sbin/kin-guest-init via
-  # /conf/conf.d/99-kin-init so /proc/cmdline contains zero "kin" substrings; official track keeps init=.
   if [ "$KIN_KVM_KERNEL_TRACK" = custom ]; then
     CMDLINE="console=ttyS0 root=/dev/vda rootfstype=erofs ro net.ifnames=0 biosdevname=0 quiet"
   else
@@ -1032,7 +989,6 @@ if [ "$KIN_KVM_MODE" = custom-erofs ]; then
     MACHINE_ARG+=",x-oem-table-id=${KIN_KVM_ACPI_OEM_TABLE_ID}"
   fi
 
-  # Custom EROFS mode: mem-merge=off disables KSM; vmport=off + OEM ACPI; zero cloud-init, zero virtio-9p.
   QEMU=(
     qemu-system-x86_64
     -nodefaults
@@ -1267,9 +1223,6 @@ for d in pathlib.Path("/proc").iterdir():
   exit "$st"
 fi
 
-# ============================================================================
-# Legacy mode (default): 100% backward-compatible cloud-init qcow2 + 9p runner
-# ============================================================================
 BASE="$OPT_KVM/base.qcow2"
 BASE_ID_FILE="$OPT_KVM/base.id"
 if [ "$KIN_KVM_DRY_RUN" != 1 ]; then
@@ -1380,12 +1333,9 @@ if [ -d /slot/claude ]; then
 fi
 
 log "starting qemu accel=$KIN_KVM_ACCEL cpu=$CPU_MODEL mem=${KIN_KVM_MEMORY_MB}m smp=$KIN_KVM_VCPUS disk=${KIN_KVM_DISK_GB}g uid=$UID_NUM:$GID_NUM"
-# Trixie qemu 10 dropped -runas; drop with setpriv so 9p I/O is the slot uid.
 if [ "$UID_NUM" != 0 ]; then
   groups=(--clear-groups)
   if [ "$KIN_KVM_ACCEL" = kvm ]; then
-    # Hosts may ship /dev/kvm as 0600; the dropped uid then has no access via the group.
-    # --device gives the container its own node, so this does not touch the host's.
     chmod g+rw /dev/kvm || log "chmod g+rw /dev/kvm failed; qemu may get Permission denied"
     groups=("--groups=$(stat -Lc %g /dev/kvm)")
   fi
@@ -1397,7 +1347,6 @@ QEMU_PID=$!
 log "spawned pid=$QEMU_PID"
 sleep 0.5
 if ! pid_alive "$QEMU_PID"; then
-  # PID 1 already reaped setpriv if it forked; qemu is then an orphan.
   QEMU_PID=$(python3 -c 'import pathlib
 for d in pathlib.Path("/proc").iterdir():
     if not d.name.isdigit():
@@ -1418,8 +1367,6 @@ fi
 rm -f "$SLOT_RUN/kernel.sock"
 : > "$SLOT_KVM/socat.log"
 chown "$UID_NUM:$GID_NUM" "$SLOT_KVM/socat.log" || true
-# Subshell+exec so $! is socat itself (setsid forks and the parent exits
-# because PID 1 is already a session leader).
 (
   exec socat UNIX-LISTEN:"$SLOT_RUN/kernel.sock",fork,mode=0660,user="${UID_NUM}",group="${GID_NUM}" \
     TCP:127.0.0.1:7070

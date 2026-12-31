@@ -1,5 +1,3 @@
-// A Node timer may fire early. Both the elapsed clock and the wall-clock
-// interval recorded by the original verifier must reach the deadline.
 const { performance } = require("node:perf_hooks");
 
 function remaining(start, hold, wall, mono) {

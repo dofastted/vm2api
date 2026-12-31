@@ -1,8 +1,5 @@
-/** 规格页：手动填写的自定义规格与自有真机库（/api/panel/computer-specs、/computer-databases）。 */
-
 export type CustomSpecOs = 'macos' | 'linux' | 'windows'
 
-/** 建槽时的规格来源；不传即 builtin，与旧行为一致。 */
 export type ComputerSource =
   'builtin' | 'user_db' | 'merged_prefer_user' | 'custom_spec'
 
@@ -14,7 +11,6 @@ export type CustomSpecPreset = {
   timezone?: string
 }
 
-/** 全员共享的自定义规格（无按账号隔离；created_by / updated_by 仅作审计）。 */
 export type CustomSpec = {
   id: string
   name: string
@@ -38,7 +34,6 @@ export type CustomSpecInput = {
 
 export type ComputerDatabaseKind = 'macos' | 'pc'
 
-/** 共享真机数据库里的一条模板（只有摘要，不含模板内容）。 */
 export type SharedDatabaseItem = {
   id: string
   kind: ComputerDatabaseKind
@@ -46,7 +41,6 @@ export type SharedDatabaseItem = {
   added_at: string
 }
 
-/** 系统唯一的共享真机数据库（`GET /api/panel/computer-databases`）。 */
 export type SharedDatabase = {
   id: string
   name: string
@@ -62,7 +56,6 @@ export type SharedDatabase = {
 
 export type DatabaseImportMode = 'append' | 'replace'
 
-/** 「校验并预览」的干跑结果（导入时另带 mode / added / duplicates / replaced），不含模板内容。 */
 export type ComputerDatabaseReport = {
   valid: boolean
   total: number
@@ -84,7 +77,6 @@ export type StrippedReport = {
   ignored_fields: Record<string, number>
 }
 
-/** create-options 里可选的来源摘要。 */
 export type CreateOptionSpec = Pick<CustomSpec, 'id' | 'name' | 'os'>
 export type CreateOptionDatabase = Pick<
   SharedDatabase,
