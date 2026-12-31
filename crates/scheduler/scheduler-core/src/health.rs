@@ -1,6 +1,3 @@
-//! Error attribution, dual-granularity (node + node/model) cooldowns, 429 Sink,
-//! poison-request multi-node rollback (`poison_tracker`, 120s TTL), and manual `/admin/unrest`.
-
 use crate::admission::{
     applicable_cooldown_scopes, format_quota_group_scope, is_quota_near_limit_for_cooldown,
 };
@@ -27,21 +24,13 @@ pub const POISON_WINDOW_TTL_MS: u64 = 120_000;
 pub const PROVIDER_HEALTHY_RECENT_MS: u64 = 300_000;
 pub const LONG_COOLDOWN_PERSIST_THRESHOLD_MS: u64 = 60_000;
 pub const PRE_COMMIT_TIMEOUT_NODE_ESCALATION_THRESHOLD: u32 = 3;
-/// Consecutive `ErrorClass::AuthError` hits (without an intervening confirmed 200) after which
-/// the node is immediately locked out of the DataPlane pool (`schedulable = false`) instead of
-/// cycling 30s~600s temporary cooldowns indefinitely.
 pub const CONSECUTIVE_AUTH_ERROR_LOCK_THRESHOLD: u32 = 3;
 pub const PRE_COMMIT_TIMEOUT_MODEL_COOLDOWN_MS: u64 = 10_000;
 pub const TRANSIENT_SINK_RECOVERY_WINDOW_MS: u64 = 300_000;
-/// Lightweight expiring sink backoff (10s) for `KernelBusy` (`runtime_queue_full` / `slot_busy`)
-/// so congested VMs stop absorbing fresh traffic without triggering bans or unbinding stickies.
 pub const KERNEL_BUSY_LIGHT_BACKOFF_MS: u64 = 10_000;
 const ANTI_AVALANCHE_LONG_RETRY_AFTER_SEC: u64 = 30;
-/// Consecutive anti-avalanche soft sinks (429/529 downgraded to sink-only because the node was
-/// the last dispatchable one in its pool) after which the next one takes a bounded break.
 const ANTI_AVALANCHE_SOFT_SINK_BREAK_THRESHOLD: u32 = 3;
-/// Upper bound for the bounded anti-avalanche break. Kept below the default pool
-/// `recovery_wait_ms` (30s) so Pass 2 waits the break out instead of returning `pool_exhausted`.
+/// Capped below default `recovery_wait_ms` (30s) so Pass 2 waits out the break instead of returning `pool_exhausted`.
 pub(crate) const ANTI_AVALANCHE_BREAK_MS: u64 = 15_000;
 
 const MODEL_COOLDOWN_LADDER_MS: &[u64] = &[15_000, 30_000, 60_000, 120_000, 300_000];
@@ -49,9 +38,7 @@ const RATE_LIMIT_429_LADDER_MS: &[u64] = &[8_000, 15_000, 30_000, 60_000];
 const NODE_COOLDOWN_LADDER_MS: &[u64] = &[30_000, 60_000, 120_000, 300_000, 600_000];
 pub const C_CLASS_BACKOFF_LADDER_MS: &[u64] = &[15_000, 30_000, 120_000, 600_000];
 
-/// Returns `true` when `lease.node_key` has no other currently dispatchable same-type peer in
-/// `lease.resolved_pool_id`. Locks peer states one at a time and MUST be called without holding
-/// `lease.node_key`'s `NodeMutable` lock.
+/// Locks peer states one at a time; MUST be called without holding `lease.node_key`'s `NodeMutable` lock.
 pub(crate) fn is_last_dispatchable_node_in_pool(
     lease: &ActiveLease,
     snap: Option<&IndexedSnapshot>,
@@ -120,9 +107,6 @@ pub(crate) fn is_last_dispatchable_node_in_pool(
     true
 }
 
-/// Duration of the bounded anti-avalanche break: what the normal cooldown path would choose
-/// (Retry-After / header reset when present, else the first ladder step), capped at
-/// `ANTI_AVALANCHE_BREAK_MS`. A zero Retry-After counts as absent.
 fn anti_avalanche_break_ms(normal_dur_ms: Option<u64>, first_ladder_step_ms: u64) -> u64 {
     normal_dur_ms
         .filter(|&ms| ms > 0)
@@ -210,8 +194,6 @@ fn normalize_exit_id(raw: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Require >=2 distinct `node_key` hits with independent exits when `exit_id` is supplied.
-/// When `exit_id` is `None` on both hits, preserve the original `>=2` distinct nodes rule.
 fn has_independent_poison_hits(hits: &[PoisonNodeSnapshot]) -> bool {
     for (i, a) in hits.iter().enumerate() {
         for b in &hits[i + 1..] {
@@ -231,13 +213,6 @@ fn has_independent_poison_hits(hits: &[PoisonNodeSnapshot]) -> bool {
     false
 }
 
-/// Returns `true` when an HTTP 403 `ErrorClass::AuthError` carries account/credential-level
-/// evidence (or no specific payload signature at all), so multiple broken/banned/unauthorized
-/// credentials fail over cleanly without triggering `PoisonAbort` cooldown rollback (#3526).
-///
-/// Generic non-account 403 rejections (e.g., request-payload rejections classified as `AuthError`
-/// by HTTP 403 callers) remain eligible for multi-node `PoisonAbort` detection across `>= 2`
-/// independent healthy nodes.
 fn is_account_level_403_auth_error(failure: &FailureReport) -> bool {
     if failure.wording_only_ban
         || failure
@@ -320,8 +295,6 @@ fn is_account_level_403_auth_error(failure: &FailureReport) -> bool {
     ACCOUNT_AUTH_TOKENS.iter().any(|tok| hay.contains(tok))
 }
 
-/// Return `resets_at_ms` when it represents a rate-limit / rejected-window reset rather than an
-/// allowed 5h/7d/7d_oi rolling window reset timestamp that leaked into `resets_at_ms`.
 fn effective_rate_limit_reset_ms(q: &QuotaHeaders) -> Option<u64> {
     let r = q.resets_at_ms?;
     let matches_rejected = (q.rejected_5h && q.reset_5h_at_ms == Some(r))
@@ -336,7 +309,6 @@ fn effective_rate_limit_reset_ms(q: &QuotaHeaders) -> Option<u64> {
     Some(r)
 }
 
-/// Apply upstream quota response headers to a node's runtime state.
 pub fn apply_quota_headers(node_rt: &NodeRuntimeState, headers: &QuotaHeaders) {
     let mut st = node_rt.inner.lock();
     if let Some(p5) = headers.quota_util_5h_pct {
@@ -372,8 +344,6 @@ pub fn apply_quota_headers(node_rt: &NodeRuntimeState, headers: &QuotaHeaders) {
     st.sync_fast(&node_rt.fast);
 }
 
-/// Inspect the soonest future cooldown / temporary park / quota reset timestamp on `node_rt`
-/// for registering event-driven `CooldownWakeupHeap` triggers.
 pub fn earliest_wakeup_for_node(node_rt: &NodeRuntimeState, now_ms: u64) -> Option<u64> {
     let st = node_rt.inner.lock();
     let mut best: Option<u64> = None;
@@ -387,7 +357,6 @@ pub fn earliest_wakeup_for_node(node_rt: &NodeRuntimeState, now_ms: u64) -> Opti
     };
     consider(st.node_cooldown_until_ms);
     consider(st.kernel_full_until_ms());
-    // Expiry of the fixed transient ban window: wake RecoveryWait tickets and resolve it.
     consider(st.transient_ban_until_ms);
     if let Some(tu) = st.temp_unschedulable_until_ms {
         consider(tu);
@@ -418,8 +387,6 @@ pub fn earliest_wakeup_for_node(node_rt: &NodeRuntimeState, now_ms: u64) -> Opti
     best
 }
 
-/// Compute normalized SHA-256 error signature stripping UUIDs, request IDs, timestamps,
-/// long numeric IDs, and emails from the first 256 bytes of error text.
 pub fn normalize_error_signature(
     http_status: u16,
     explicit_sig: Option<&str>,
@@ -525,7 +492,6 @@ fn is_iso_timestamp_like(s: &str) -> bool {
         && (b[10] == b'T' || b[10] == b't')
 }
 
-/// Apply failure attribution for a lease, updating cooldown/sink and running poison detection.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_failure(
     lease: &ActiveLease,
@@ -539,11 +505,8 @@ pub fn apply_failure(
     events: &EventRingBuffer,
     now_ms: u64,
 ) -> FailureVerdict {
-    // 1. Classify non-node faults that MUST NOT penalize or cool down the node.
-    //    Infer first so callers that omit `error_class` (e.g. plain 400/404/413/422) are exempt too.
     let effective_class = infer_error_class(failure);
-    // Keep this a request fault for quality, credential health and sticky bindings.
-    // A successful text request on the same model cannot prove audio recovered.
+    // Keep audio unsupported as a request fault; a text success on the same model cannot prove audio recovered.
     if lease.node_type == NodeType::CodexVm
         && lease.input_audio
         && !lease.committed
@@ -594,8 +557,7 @@ pub fn apply_failure(
         return FailureVerdict::Recorded;
     }
 
-    // 1b. Post-commit stream timeouts (HTTP 200 already streaming) must NEVER cool down
-    //     the node/model, increment `node_cooldown_step`, or penalize `consecutive_failures`.
+    // Post-commit stream timeouts never cool down the node/model or increment `consecutive_failures`.
     if lease.committed && effective_class == ErrorClass::Timeout {
         return FailureVerdict::Recorded;
     }
@@ -604,10 +566,6 @@ pub fn apply_failure(
         return FailureVerdict::Recorded;
     };
 
-    // 1b2. C-class transient soft backoff (`first_byte_timeout` starting at 2nd consecutive hit;
-    //      `gemini_admission_unavailable`, `gemini_submission_uncertain`,
-    //      `gemini_environment_warming` from 1st hit) using `[15s, 30s, 120s, 600s]`.
-    //      Resets on success, never bans the account, never unbinds sticky sessions.
     if is_c_class_soft_backoff_failure(lease.node_type, failure) {
         let is_last_dispatchable =
             !lease.is_probe_one && is_last_dispatchable_node_in_pool(lease, snap, nodes, now_ms);
@@ -622,8 +580,6 @@ pub fn apply_failure(
         return FailureVerdict::Recorded;
     }
 
-    // Kernel-local cooldown: park the slot until it lifts. No model or node cooldown, no Sink,
-    // no `consecutive_failures`.
     if is_kernel_local_cooldown(lease.node_type, failure)
         && let Some(secs) = failure.retry_after_sec
     {
@@ -656,8 +612,6 @@ pub fn apply_failure(
     }
 
     if gemini_environment_conflict(lease.node_type, failure) {
-        // A stale host snapshot can advertise a removed or onboarding environment.
-        // Give discovery time to catch up without treating it as a revoked account.
         let mut st = node_rt.inner.lock();
         if lease.node_type == NodeType::CodexVm
             && st
@@ -676,12 +630,6 @@ pub fn apply_failure(
         return FailureVerdict::Recorded;
     }
 
-    // 1c. Single-model capacity / turn rate-limit (e.g. OpenAI/Codex `turn_rate_limit_exceeded`
-    //     / `"Codex is at capacity"`): cool ONLY `lease.model` on this node with a bounded short
-    //     backoff. Never trigger whole-node `node_cooldown:quota_exhausted`, never arm the
-    //     node-wide 429 sink, never overwrite account-level quota headers, and never penalize
-    //     `consecutive_failures` so healthy models on the same account (e.g. `gpt-6.3-astra`)
-    //     remain schedulable without restriction.
     if lease.node_type != NodeType::GeminiEnv
         && is_single_model_capacity_rate_limit_failure(failure)
     {
@@ -754,11 +702,6 @@ pub fn apply_failure(
         apply_quota_headers(&node_rt, qh);
     }
 
-    // 1d. Codex account that cannot serve the requested model (`400 ... is not supported when
-    //     using Codex with a ChatGPT account`): the account is alive, this model is just missing
-    //     from it. Cool this model on this node so the retry lands on another node; repeated hits
-    //     back off along the model ladder, so a persistently missing model (revoked seat, free
-    //     account) is not retried every 15s. No node cooldown, no Sink, no `consecutive_failures`.
     if lease.node_type == NodeType::CodexVm && is_account_model_unsupported_failure(failure) {
         let scope = lease.model.clone();
         let dur_ms = {
@@ -809,7 +752,6 @@ pub fn apply_failure(
         return FailureVerdict::Recorded;
     }
 
-    // 2. Permanent account ban / unrecoverable fault
     if effective_class == ErrorClass::PermanentBan {
         let mut st = node_rt.inner.lock();
         if lease.node_type == NodeType::CodexVm
@@ -848,7 +790,6 @@ pub fn apply_failure(
         return FailureVerdict::Recorded;
     }
 
-    // Snapshot pre-failure state for potential poison rollback.
     let snap_scope = resolve_cooldown_scope(
         lease,
         failure,
@@ -897,17 +838,14 @@ pub fn apply_failure(
 
     let mut pre_snap = pre_snap;
 
-    // Pool-wide anti-avalanche guard (computed BEFORE taking `node_rt.inner.lock()` to avoid nested locks):
-    // when non-deterministic transient congestion (RateLimit429 / Overloaded529 without explicit long
-    // Retry-After / QuotaExhausted) would cool the last remaining dispatchable node in the pool, degrade
-    // hard cooldown (restricted_band = 2) to soft sink (restricted_band = 1) so the pool never deadlocks.
+    // Anti-avalanche (computed BEFORE `node_rt.inner.lock()` to avoid nested locks):
+    // degrade non-deterministic 429/529 on the last dispatchable node to soft sink so the pool never deadlocks.
     let is_last_dispatchable_in_pool = matches!(
         effective_class,
         ErrorClass::RateLimit429 | ErrorClass::Overloaded529
     ) && !lease.is_probe_one
         && is_last_dispatchable_node_in_pool(lease, snap, nodes, now_ms);
 
-    // 3. Apply cooldown / Sink state transitions under single non-nested NodeMutable lock.
     let mut emit_sunk = false;
     let mut emit_ban: Option<TransientBanCause> = None;
     let mut emit_cooldown_detail: Option<String> = None;
@@ -947,8 +885,6 @@ pub fn apply_failure(
                     || failure
                         .retry_after_sec
                         .is_some_and(|s| s >= ANTI_AVALANCHE_LONG_RETRY_AFTER_SEC);
-                // A Gemini group suppresses the node-wide sink even when Google
-                // supplies neither RetryInfo nor a reset. Use its scoped ladder.
                 let gemini_group = lease.node_type == NodeType::GeminiEnv
                     && lease
                         .quota_group
@@ -967,9 +903,6 @@ pub fn apply_failure(
                 let apply_cooldown = (wants_cooldown
                     && (!is_last_dispatchable_in_pool || deterministic_rate_limit))
                     || bounded_break;
-                // Bounded break: after ANTI_AVALANCHE_SOFT_SINK_BREAK_THRESHOLD consecutive
-                // sink-only downgrades on the last dispatchable node, the next non-deterministic
-                // 429 takes one short real cooldown instead of absorbing 429s forever.
                 if is_last_dispatchable_in_pool && !deterministic_rate_limit {
                     st.anti_avalanche_soft_sinks = if bounded_break {
                         0
@@ -978,21 +911,8 @@ pub fn apply_failure(
                     };
                 }
 
-                // Sink on 429 (global restricted_band = 1) EXCEPT:
-                // - when an ApiEndpoint enters a timed cooldown — otherwise `sink_seq > 0`
-                //   leaves it permanently stuck in `restricted_band = 1` behind healthy
-                //   peers even after `Retry-After` expires;
-                // - when the failure explicitly names its own scope (an explicit
-                //   `cooldown_scope`, the `fable_rate_limited` signature, or a Gemini quota
-                //   group) — e.g. Fable's `group:fable` window. The sink is node-wide:
-                //   sinking on an explicitly scoped limit drags every other model on the
-                //   slot into the soft band (Opus reading "principal rate limit" after a
-                //   Fable 429, #4166/#4347). The scoped `model_cooldowns` entry already
-                //   covers exactly the affected requests, so the sink adds cross-model
-                //   contagion and nothing else. Note the DEFAULT model-scoped 429 (no
-                //   explicit signal) still sinks: that is the historical anti-flap shape.
-                //   The anti-avalanche guard also keeps its sink: when this is the last
-                //   dispatchable node, the soft band is the pool's only deadlock escape.
+                // Skip node-wide 429 sink for timed ApiEndpoint cooldowns (would stick in band 1 after expiry)
+                // and explicitly scoped limits (prevents cross-model contagion; anti-avalanche still sinks).
                 let explicitly_scoped = failure
                     .cooldown_scope
                     .as_deref()
@@ -1008,7 +928,7 @@ pub fn apply_failure(
                     st.sink_is_rate_limit = false;
                     st.sink_expires_at_ms = 0;
                 } else if explicitly_scoped && !is_last_dispatchable_in_pool {
-                    // Explicitly scoped limit: leave the sink untouched (neither arm nor clear).
+                    // Explicitly scoped limit: leave the node-wide sink untouched.
                 } else {
                     let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
                     st.sink_seq = seq;
@@ -1158,9 +1078,6 @@ pub fn apply_failure(
                 let bounded_break = is_last_dispatchable_in_pool
                     && !deterministic_overload
                     && st.anti_avalanche_soft_sinks >= ANTI_AVALANCHE_SOFT_SINK_BREAK_THRESHOLD;
-                // Bounded break: after ANTI_AVALANCHE_SOFT_SINK_BREAK_THRESHOLD consecutive
-                // sink-only downgrades on the last dispatchable node, the next non-deterministic
-                // 529 takes one short real cooldown instead of absorbing 529s forever.
                 if is_last_dispatchable_in_pool && !deterministic_overload {
                     st.anti_avalanche_soft_sinks = if bounded_break {
                         0
@@ -1451,8 +1368,7 @@ pub fn apply_failure(
                     ));
                 } else {
                     let reason = CompactString::const_new("auth_error");
-                    // Start at the first durable step, advancing the stored cursor as
-                    // well as the duration so consecutive denials reach 300s and 600s.
+                    // Advance stored step cursor with durable floor so consecutive denials still climb to 300s/600s.
                     let durable = gemini_durable_auth_penalty(lease.node_type, failure);
                     let mut step = st.node_cooldown_step as usize;
                     if durable {
@@ -1506,11 +1422,7 @@ pub fn apply_failure(
             }
             ErrorClass::Timeout => {
                 st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-                // §12-1 with ted's Q3 = B: a pre-commit timeout no longer sinks the node. The
-                // c91ba3827 snowball guard keeps the staging: below the escalation threshold, or
-                // while a committed healthy stream is still in flight on this node, only the
-                // model is cooled (no sink, no node ban). Escalation bans the whole node for 30s
-                // (Unavailable); its expiry is resolved against the real recovery state (§13.2).
+                // Stage pre-commit timeouts: cool only the model below threshold or while a committed stream is active; else 30s node ban.
                 if st.consecutive_failures < PRE_COMMIT_TIMEOUT_NODE_ESCALATION_THRESHOLD
                     || st.has_committed_in_flight()
                 {
@@ -1579,7 +1491,6 @@ pub fn apply_failure(
                         }
                     }
                 } else {
-                    // Node-level escalation: 30s transient ban on top of the existing ladder.
                     st.apply_transient_ban(TransientBanCause::Timeout, now_ms);
                     emit_ban = Some(TransientBanCause::Timeout);
                     let step = if lease.is_probe_one {
@@ -1630,14 +1541,9 @@ pub fn apply_failure(
             | ErrorClass::Unknown => {
                 st.consecutive_failures = st.consecutive_failures.saturating_add(1);
                 if effective_class == ErrorClass::Server5xx {
-                    // §12-1: 5xx (even with `retry_after_sec: Some(0)`) bans the node for 30s
-                    // instead of sinking it; expiry is resolved against the real recovery state.
                     st.apply_transient_ban(TransientBanCause::Server5xx, now_ms);
                     emit_ban = Some(TransientBanCause::Server5xx);
                 } else {
-                    // Sink proxy / transport / unknown faults within their tier so repeated
-                    // failures (even with `retry_after_sec: Some(0)`) move to sub-bucket 2
-                    // instead of staying first-choice in sub-bucket 0.
                     let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
                     st.sink_seq = seq;
                     if !st.sink_is_rate_limit {
@@ -1697,10 +1603,7 @@ pub fn apply_failure(
             | ErrorClass::KernelBusy
             | ErrorClass::PermanentBan => {}
         }
-        // Q1 = B: the single half-open probe failed with a transient fault -> ban again for 30s.
-        // The node is already banned, so Q3's model-level staging (and Transport's sink-only
-        // penalty) does not apply to its probe. Quota / auth / request faults keep their own
-        // handling; the node stays half-open and the next probe still passes those gates.
+        // Failed half-open probe with a transient fault re-bans for 30s directly (bypasses model staging).
         if was_ban_probe
             && emit_ban.is_none()
             && matches!(
@@ -1722,12 +1625,7 @@ pub fn apply_failure(
         delta_ring.record_penalty_upsert(p);
     }
 
-    // 4. Poison request multi-node rollback detection (403 or 5xx on >=2 distinct healthy nodes
-    //    with the exact same normalized error signature while provider was healthy in last 5 min).
-    //    Exclude `Overloaded529` and account-level `AuthError` so multiple broken/banned credentials
-    //    returning identical 403 bodies fail over cleanly instead of aborting and rolling back cooldowns,
-    //    while non-account 403 request rejections (mapped to `AuthError` by HTTP 403 callers) still
-    //    trigger multi-node `PoisonAbort` and rollback.
+    // Exclude Overloaded529 and account-level AuthError from poison rollback so dead credentials fail over cleanly.
     let poison_eligible = (failure.http_status == 403 || failure.http_status >= 500)
         && effective_class != ErrorClass::Overloaded529
         && !(effective_class == ErrorClass::AuthError
@@ -1765,7 +1663,6 @@ pub fn apply_failure(
                     None
                 }
             } else {
-                // Different error signature on retry: reset tracking window to new signature.
                 entry.signature = sig.clone();
                 entry.hits.clear();
                 entry.hits.push(pre_snap);
@@ -1777,7 +1674,6 @@ pub fn apply_failure(
         }
 
         if let Some(hits) = rollback_hits {
-            // Rollback cooldowns & failure counters on ALL nodes hit by this poison request!
             for h in &hits {
                 if let Some(rt) = nodes.get(&h.node_key) {
                     let mut st = rt.inner.lock();
@@ -1936,14 +1832,8 @@ pub fn infer_error_class(f: &FailureReport) -> ErrorClass {
     }
 }
 
-/// Error signature of a pre-commit first-byte timeout (CRAGGemini `504 first_byte_timeout`, the
-/// gateway's local first-byte timer, or a Gemini pre-commit deadline with no byte yet).
 pub const FIRST_BYTE_TIMEOUT_SIGNATURE: &str = "first_byte_timeout";
 
-/// A first-byte timeout means the turn was slow to start (deep thinking, long prefill, a large
-/// context), not that the account is broken: it never bans the node and keeps sticky bindings,
-/// but consecutive hits apply the C-class stepped cooldown `[15s, 30s, 120s, 600s]` starting from
-/// the 2nd consecutive hit (reset on healthy recovery).
 pub fn is_first_byte_timeout(f: &FailureReport) -> bool {
     infer_error_class(f) == ErrorClass::Timeout
         && f.error_signature
@@ -1969,8 +1859,6 @@ pub fn is_gemini_environment_warming(f: &FailureReport) -> bool {
         .is_some_and(|sig| sig.eq_ignore_ascii_case("gemini_environment_warming"))
 }
 
-/// C-class transient failures that use the unified stepped backoff ladder `[15s, 30s, 120s, 600s]`
-/// without banning the account or unbinding sticky sessions.
 pub fn is_c_class_soft_backoff_failure(_node_type: NodeType, f: &FailureReport) -> bool {
     is_first_byte_timeout(f)
         || is_gemini_admission_unavailable(f)
@@ -1978,9 +1866,6 @@ pub fn is_c_class_soft_backoff_failure(_node_type: NodeType, f: &FailureReport) 
         || is_gemini_environment_warming(f)
 }
 
-/// Apply unified C-class stepped backoff `[15s, 30s, 120s, 600s]` to `node_rt`.
-/// Does not ban the node, does not set `permanent_unschedulable`, does not increment
-/// `consecutive_failures` or sink, and resets on healthy recovery.
 pub fn apply_c_class_stepped_backoff(
     lease: &ActiveLease,
     failure: &FailureReport,
@@ -2058,9 +1943,6 @@ pub fn apply_c_class_stepped_backoff(
     Some(dur_ms)
 }
 
-/// Apply model/quota-group scoped cooldown for `GeminiHost` `QuotaExhausted` / `RateLimit429` /
-/// `Overloaded529` failures so an exhausted or rate-limited group stops repeat hits immediately
-/// without waiting for background `model_test` and without blocking sibling models/groups.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_gemini_host_scoped_cooldown(
     lease: &ActiveLease,
@@ -2183,25 +2065,15 @@ pub fn apply_gemini_host_scoped_cooldown(
     Some(dur_ms)
 }
 
-/// Wording the ChatGPT backend uses when the account behind a Codex slot cannot serve the
-/// requested model (seat revoked, plan downgraded, account catalog without the model). It
-/// arrives as an account-level HTTP 400, not as a request fault.
 const ACCOUNT_MODEL_UNSUPPORTED_TEXT: &str =
     "not supported when using codex with a chatgpt account";
 
-/// Signature the gateway stamps on that failure and the cooldown reason the scheduler stores
-/// for it, so operators can tell it apart from a generic 400.
 pub const ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE: &str = "account_model_unsupported";
-/// Signature and `model_cooldowns` reason for a single-model capacity or turn rate-limit
-/// rejection (e.g. OpenAI/Codex `turn_rate_limit_exceeded` / `"Codex is at capacity"`).
 pub const MODEL_CAPACITY_RATE_LIMIT_SIGNATURE: &str = "model_capacity_rate_limited";
 const MODEL_CAPACITY_COOLDOWN_CAP_MS: u64 = 300_000;
 pub const CODEX_AUDIO_UNSUPPORTED_SIGNATURE: &str = "codex_audio_unsupported";
-/// A 429 the slot kernel answered from its own principal cooldown: nothing went upstream and
-/// every model on the slot is refused until it lifts. The `rate_limit` wording makes the park a
-/// quota park, so a control-plane sync cannot clear it while it runs.
+/// `rate_limit` wording marks the park as a quota park so control-plane sync cannot clear it while running.
 pub const KERNEL_LOCAL_COOLDOWN_SIGNATURE: &str = "kernel_local_rate_limit";
-/// CRAG's own ceiling for that cooldown.
 const KERNEL_LOCAL_COOLDOWN_MAX_SEC: u64 = 600;
 
 pub fn is_kernel_local_cooldown(node_type: NodeType, f: &FailureReport) -> bool {
@@ -2210,13 +2082,11 @@ pub fn is_kernel_local_cooldown(node_type: NodeType, f: &FailureReport) -> bool 
 }
 const CODEX_AUDIO_UNSUPPORTED_TTL_MS: u64 = 5 * 60_000;
 
-/// `true` when `text` carries the Codex account-model-unsupported wording (case-insensitive).
 pub fn is_account_model_unsupported_text(text: &str) -> bool {
     text.to_ascii_lowercase()
         .contains(ACCOUNT_MODEL_UNSUPPORTED_TEXT)
 }
 
-/// `true` when an HTTP 400 upstream message carries that wording.
 pub fn is_account_model_unsupported_400(http_status: u16, message: &str) -> bool {
     http_status == 400 && is_account_model_unsupported_text(message)
 }
@@ -2239,10 +2109,7 @@ fn gemini_environment_conflict(node_type: NodeType, failure: &FailureReport) -> 
         && failure.error_signature.as_deref() == Some("gemini_environment_conflict")
 }
 
-/// `true` when an upstream error body/code describes a single-model capacity or turn-rate
-/// restriction (such as OpenAI/Codex `turn_rate_limit_exceeded` / `"Codex is at capacity"`),
-/// as opposed to account-wide 5h/7d quota exhaustion. Codex may stamp `usage_limit_reached` on
-/// capacity rejections too, so that code alone does not tell the two apart.
+/// Codex may also stamp `usage_limit_reached` on capacity rejections, so match body wording instead.
 pub fn is_single_model_capacity_rate_limit_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("turn_rate_limit_exceeded")
@@ -2258,9 +2125,6 @@ pub fn is_single_model_capacity_rate_limit_text(text: &str) -> bool {
         || lower.contains(MODEL_CAPACITY_RATE_LIMIT_SIGNATURE)
 }
 
-/// `true` when a failure report represents a single-model capacity / turn-rate restriction
-/// that must cool only `lease.model` without triggering whole-node `quota_exhausted`,
-/// whole-node 429 sink, or whole-slot restricted state.
 pub fn is_single_model_capacity_rate_limit_failure(f: &FailureReport) -> bool {
     (matches!(f.http_status, 429 | 503)
         || matches!(
@@ -2273,8 +2137,6 @@ pub fn is_single_model_capacity_rate_limit_failure(f: &FailureReport) -> bool {
             .any(is_single_model_capacity_rate_limit_text)
 }
 
-/// `true` when a `model_cooldowns` reason is strictly scoped to a single model and must never
-/// elevate the whole node into a slot-wide restricted state in `/live`.
 pub(crate) fn is_single_model_only_cooldown_reason(reason: &str) -> bool {
     matches!(
         reason,
@@ -2282,7 +2144,6 @@ pub(crate) fn is_single_model_only_cooldown_reason(reason: &str) -> bool {
     )
 }
 
-/// `true` when a failure report carries the Codex account-level "model not supported" 400.
 fn is_account_model_unsupported_failure(f: &FailureReport) -> bool {
     f.http_status == 400
         && [f.error_message.as_deref(), f.error_signature.as_deref()]
@@ -2291,13 +2152,6 @@ fn is_account_model_unsupported_failure(f: &FailureReport) -> bool {
             .any(is_account_model_unsupported_text)
 }
 
-/// Failures attributed to the request instead of the node (see [`is_request_fault`] and
-/// [`is_first_byte_timeout`]).
-///
-/// A Codex slot answering 400 `... is not supported when using Codex with a ChatGPT account`
-/// describes its account, not the request: that node cannot serve this model, so the failure is
-/// node/model-scoped and [`apply_failure`] cools that model on that node. The wording is
-/// Codex-specific, so it is only honoured for `NodeType::CodexVm`.
 pub fn is_request_scoped_failure(node_type: NodeType, f: &FailureReport) -> bool {
     if gemini_environment_conflict(node_type, f) {
         return false;
@@ -2311,8 +2165,6 @@ pub fn is_request_scoped_failure(node_type: NodeType, f: &FailureReport) -> bool
     is_request_fault(infer_error_class(f), f.http_status)
 }
 
-/// Request-side faults and kernel queue saturation are not node faults:
-/// no cooldown, no Sink, no sticky unbinding.
 pub fn is_request_fault(effective_class: ErrorClass, http_status: u16) -> bool {
     match effective_class {
         ErrorClass::JevBlocked
@@ -2350,10 +2202,6 @@ fn is_provider_recently_healthy(
     }
 }
 
-/// Clear node Sink, consecutive failures, and expired/probed cooldown state on confirmed
-/// healthy traffic (`commit()` or `release(ReleaseOutcome::Ok)`), without prematurely clearing
-/// any still-active cooldown when `is_probe_one == false`.
-/// Returns `true` if any active cooldown/restriction was cleared (signaling callers to trigger O(1) handoff).
 #[allow(clippy::too_many_arguments)]
 pub fn record_healthy_recovery(
     grant: &scheduler_proto::CodexGrant,
@@ -2390,17 +2238,13 @@ pub fn record_healthy_recovery(
             None => grant.clone(),
         };
         if is_commit_only {
-            // First-byte commit only marks the lease as committed; defer resetting
-            // `consecutive_failures`, `node_cooldown_step`, `sink_seq`, `last_success_at_ms`,
-            // and cooldowns until `release(ReleaseOutcome::Ok)` so half-dead nodes that drop
-            // mid-stream can still climb the cooldown ladder and cannot fake recent 200s.
-            // Q1 = B: only the half-open probe itself releases the transient ban on first byte.
+            // Defer clearing failure/sink/cooldown state until `release(Ok)` so mid-stream drops still climb the ladder;
+            // only the half-open probe itself releases its transient ban on first-byte commit.
             let released =
                 success_lease_id.is_some_and(|lid| st.release_transient_ban_on_probe_success(lid));
             st.sync_fast(&node_rt.fast);
             return released;
         }
-        // Q1 = B: the half-open probe succeeded -> the transient ban is released.
         if st.last_success_at_ms < now_ms {
             st.last_success_at_ms = now_ms;
         }
@@ -2431,8 +2275,7 @@ pub fn record_healthy_recovery(
         if is_probe_one {
             st.last_probe_at_ms = 0;
         }
-        // A committed stream may still end in 403. Preserve the ladder until
-        // the turn actually succeeds, including on the first turn after expiry.
+        // A committed Gemini stream may still end in 403; preserve the auth_error ladder until turn success.
         let awaiting_gemini_result = node_key.starts_with("gemini_env:")
             && st.node_cooldown_reason.as_deref() == Some("auth_error")
             && committed_lease_id.is_some();
@@ -2506,7 +2349,6 @@ pub fn record_healthy_recovery(
     cleared_active_cooldown
 }
 
-/// Manual `/internal/v1/admin/unrest`: clear node/model/model_group cooldowns + 429 Sink + permanent block.
 pub fn unrest_node(
     nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
     delta_ring: &DirtyDeltaRing,
@@ -2557,7 +2399,6 @@ pub fn unrest_node(
                     }
                 }
                 None => {
-                    // A restarted slot kernel has forgotten its own cooldown.
                     if st.temp_unschedulable_reason.as_deref()
                         == Some(KERNEL_LOCAL_COOLDOWN_SIGNATURE)
                     {
@@ -3056,7 +2897,6 @@ mod tests {
         let delta_ring = DirtyDeltaRing::new();
         let events = EventRingBuffer::new("ep1");
 
-        // Wire shape 1: the upstream JSON error, already reduced to `error.message`.
         let unsupported = FailureReport {
             http_status: 400,
             error_class: ErrorClass::Client4xx,
@@ -3067,7 +2907,6 @@ mod tests {
             ),
             ..Default::default()
         };
-        // Wire shape 2: the same condition wrapped by the slot kernel.
         let wrapped = FailureReport {
             http_status: 400,
             error_class: ErrorClass::Client4xx,
@@ -3089,7 +2928,6 @@ mod tests {
         assert!(!is_request_scoped_failure(NodeType::CodexVm, &unsupported));
         assert!(!is_request_scoped_failure(NodeType::CodexVm, &wrapped));
         assert!(is_request_scoped_failure(NodeType::CodexVm, &generic));
-        // The wording is Codex-specific: a Claude node stays request-scoped.
         assert!(is_request_scoped_failure(NodeType::ClaudeVm, &unsupported));
 
         for (node_key, node, failure) in [
@@ -3123,7 +2961,6 @@ mod tests {
             assert_eq!(st.sink_seq, 0);
         }
 
-        // A generic 400 and the Codex wording on a non-Codex node stay request-scoped.
         for (node_key, node, node_type, failure) in [
             (&generic_key, &generic_node, NodeType::CodexVm, &generic),
             (&claude_key, &claude_node, NodeType::ClaudeVm, &unsupported),
@@ -3150,7 +2987,6 @@ mod tests {
             assert_eq!(st.sink_seq, 0);
         }
 
-        // A second hit after the first cooldown expired backs off to the next ladder step.
         let later = 5_000 + MODEL_COOLDOWN_LADDER_MS[0] + 1;
         assert_eq!(
             apply_failure(
@@ -3186,15 +3022,12 @@ mod tests {
         let model = CompactString::const_new("gemini-2.5-pro");
         let lid = CompactString::const_new("ls_race_1");
 
-        // 1. Reserve inserts into `live_leases`
         {
             let mut st = rt.inner.lock();
             st.in_flight = 1;
             st.live_leases.insert(lid.clone());
         }
 
-        // 2. Forced interleaving: concurrent release/reaper runs `decrement_node_slot` FIRST
-        //    (after `leases.get_mut` set `entry.committed = true`, before `record_healthy_recovery` locks `st`)
         {
             let mut st = rt.inner.lock();
             st.in_flight = st.in_flight.saturating_sub(1);
@@ -3202,7 +3035,6 @@ mod tests {
             st.committed_leases.remove(&lid);
         }
 
-        // 3. Delayed `commit` thread now enters `record_healthy_recovery(..., Some(&lid), ...)`
         let _ = record_healthy_recovery(
             &Default::default(),
             &node_key,
@@ -3297,8 +3129,6 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Same exit_id across 2 distinct nodes must NOT trigger PoisonAbort;
-        //    a 3rd node on a distinct exit_id DOES trigger and rolls back all 3.
         let (nodes, pt, plh, sink, delta, events) = setup();
         assert_eq!(
             apply_failure(
@@ -3353,7 +3183,6 @@ mod tests {
             assert_eq!(st.consecutive_failures, 0, "{id} should be rolled back");
         }
 
-        // 2. None exit_id on both nodes preserves original >=2 distinct node_key behavior.
         let (nodes, pt, plh, sink, delta, events) = setup();
         assert_eq!(
             apply_failure(
@@ -3386,7 +3215,6 @@ mod tests {
             FailureVerdict::PoisonAbort(_)
         ));
 
-        // 3. Mixed Some + None does not falsely assume exit independence.
         let (nodes, pt, plh, sink, delta, events) = setup();
         assert_eq!(
             apply_failure(
@@ -3436,7 +3264,6 @@ mod tests {
         nodes.insert(nk1.clone(), Arc::new(NodeRuntimeState::default()));
         nodes.insert(nk2.clone(), Arc::new(NodeRuntimeState::default()));
 
-        // Seed an expired poison window to confirm TTL eviction.
         pt.insert(
             CompactString::const_new("stale_req"),
             PoisonWindow {
@@ -3527,8 +3354,6 @@ mod tests {
             assert!(!st1.model_cooldowns.contains_key("gemini-2.5-pro"));
         }
 
-        // Second healthy Gemini node hits identical 504 -> PoisonAbort rolls back `group:pro` cleanly
-        // and evicts the completed poison window.
         assert!(matches!(
             apply_failure(
                 &make_gemini_lease("g2", &nk2),
@@ -3555,7 +3380,6 @@ mod tests {
             assert_eq!(st.consecutive_failures, 0);
         }
 
-        // Escalated pre-commit timeout (>=3 failures) must never shorten an active longer node cooldown.
         {
             let rt1 = nodes.get(&nk1).unwrap();
             let mut st = rt1.inner.lock();
@@ -3645,7 +3469,6 @@ mod tests {
         let delta = DirtyDeltaRing::new();
         let events = EventRingBuffer::new("ep1");
 
-        // Seed out-of-range hydrated ladder steps (>= 5) across node, model, and model_group entries.
         for probe in [false, true] {
             lease.is_probe_one = probe;
             {
@@ -3697,15 +3520,12 @@ mod tests {
             }
         }
 
-        // Overloaded529 on GeminiEnv scopes to `quota_group:pro` (not bare `lease.model`) and
-        // `cooldown_scope: Some("*")` scopes to node-level cooldown while preserving `quota_exhausted`.
         {
             let st = node.inner.lock();
             assert!(st.model_cooldowns.contains_key("quota_group:pro"));
             assert!(!st.model_cooldowns.contains_key("gemini-4-carbon"));
         }
 
-        // `record_healthy_recovery` clears probed/expired `model_group_cooldowns` and records penalty delete.
         {
             let mut st = node.inner.lock();
             st.model_group_cooldowns.insert(
@@ -3732,7 +3552,6 @@ mod tests {
         assert!(cleared);
         assert!(!node.inner.lock().model_group_cooldowns.contains_key("pro"));
 
-        // `unrest_node` drains `model_group_cooldowns` and emits penalty_delete for the group scope.
         {
             let mut st = node.inner.lock();
             st.model_group_cooldowns.insert(
@@ -3857,9 +3676,6 @@ mod tests {
             assert_eq!(mc.reason.as_str(), "rate_limit_429");
         }
 
-        // Verify Stage 0 admission behavior: during cooldown (t=11_000) anth-097 is in
-        // `restricted_band = 2` and excluded; after Retry-After expires (t=12_500) it recovers
-        // directly to `restricted_band = 0` and is re-admitted alongside anth-098.
         let mk_node = |id: &str| scheduler_proto::BackendNodeConfig {
             node_key: CompactString::from(format!("api_endpoint:{id}")),
             node_type: NodeType::ApiEndpoint,
@@ -4009,9 +3825,6 @@ mod tests {
             .expect("anth-097 must recover into admitted candidates");
         assert_eq!(cand97.restricted_band, 0);
 
-        // Single-key ApiEndpoint sub-key telemetry (`schedulable=false, no_ready_api_key + all_api_keys_cooling`)
-        // must remain Restricted (not permanent Offline), recover at expiry (t=16_500), and clear
-        // `schedulable=false` cleanly on `record_healthy_recovery`.
         {
             let mut st = node.inner.lock();
             st.apply_telemetry(&scheduler_proto::NodeTelemetryUpdate {

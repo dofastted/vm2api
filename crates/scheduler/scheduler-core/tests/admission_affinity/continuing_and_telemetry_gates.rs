@@ -53,8 +53,6 @@ fn two_node_engine() -> SchedulerEngine {
     eng
 }
 
-/// 238 keep_pin_on_model_gate: home vm1 cannot serve this model (JS gate), so
-/// the turn borrows vm2 and the next turn goes home. Off: the pin follows.
 async fn model_gate_borrow_then_next_turn(keep_pin: bool) -> String {
     let eng = two_node_engine();
     let r1 = eng
@@ -107,9 +105,6 @@ async fn model_gate_borrow_then_next_turn(keep_pin: bool) -> String {
     r3.selected_node.node_key.to_string()
 }
 
-/// 238 quotaGuardLevel `continuing` / filterByHostMemory: a node in the guard
-/// band or on a memory-critical host keeps the conversations pinned to it and
-/// refuses new ones.
 async fn continuing_only_case(update: NodeTelemetryUpdate, reason: ExcludeReason) {
     let eng = two_node_engine();
     let r1 = eng
@@ -205,8 +200,6 @@ pub(crate) async fn keep_pin_on_model_gate_off_lets_pin_follow_the_spill() {
 }
 
 pub(crate) async fn keep_pin_on_model_gate_does_not_cover_scope_filtering() {
-    // Home dropped for a non-model reason (key scope only): pin follows, as 238
-    // did for any non-model-gate exclusion.
     let eng = two_node_engine();
     let r1 = eng
         .acquire(base_req(
@@ -252,12 +245,8 @@ pub(crate) async fn keep_pin_on_model_gate_does_not_cover_scope_filtering() {
     assert_eq!(r3.selected_node.node_key, "claude_vm:vm2");
 }
 
-/// 238: a summary fork (own session id, parent = conversation) and a seatless
-/// probe (conversation's own session id) land on the conversation's pinned
-/// node, and leave no stick of their own.
 pub(crate) async fn ephemeral_summary_and_probe_follow_session_pin_without_sticking() {
     let eng = two_node_engine();
-    // Pin s1 to vm2 by letting vm1 be unavailable for one committed turn.
     let mut first = base_req(
         "r1",
         "pool_1",
@@ -316,7 +305,6 @@ pub(crate) async fn ephemeral_summary_and_probe_follow_session_pin_without_stick
     );
     release_ok(&eng, &r3.lease_id);
 
-    // The summary session left no stick: a non-ephemeral request on it ranks fresh.
     let r4 = eng
         .acquire(base_req(
             "r4",
@@ -362,8 +350,6 @@ pub(crate) async fn new_sessions_blocked_excludes_ephemeral_probe_and_honors_con
         ],
     });
 
-    // Ephemeral probes without a pinned or continuing session MUST still be excluded
-    // by `new_sessions_blocked` (zero behavior change when daily_session_gate is off).
     let mut probe = base_req(
         "r_probe_blocked",
         "pool_1",
@@ -395,7 +381,6 @@ pub(crate) async fn new_sessions_blocked_excludes_ephemeral_probe_and_honors_con
         other => panic!("unexpected error: {other:?}"),
     }
 
-    // Verified cross-day committed session passed via `continuing_node_keys` is admitted.
     let mut resume = base_req(
         "r_resume_xday",
         "pool_1",
@@ -471,7 +456,6 @@ pub(crate) async fn live_snapshot_reflects_inflight_sessions_cooldowns_queue_dep
         ..Default::default()
     });
 
-    // Repeated live_snapshot calls while both nodes are free must never mutate SWRR state.
     let s1 = eng.live_snapshot();
     let s2 = eng.live_snapshot();
     let r1: Vec<_> = s1.pools[0]
@@ -488,7 +472,6 @@ pub(crate) async fn live_snapshot_reflects_inflight_sessions_cooldowns_queue_dep
     assert_eq!(r1[0].1, Some(0));
     assert_eq!(r1[1].1, Some(1));
 
-    // Occupy vm1 with sess-1, then cool down vm2 via an error release.
     let l1 = eng
         .acquire(base_req(
             "req-1",
@@ -530,7 +513,6 @@ pub(crate) async fn live_snapshot_reflects_inflight_sessions_cooldowns_queue_dep
         ..Default::default()
     });
 
-    // Put sess-3 into the pool wait queue while vm1 is full and vm2 is cooled.
     let eng_wait = Arc::clone(&eng);
     let waiter = tokio::spawn(async move {
         eng_wait
@@ -582,8 +564,6 @@ pub(crate) async fn live_snapshot_reflects_inflight_sessions_cooldowns_queue_dep
         PoolAvailabilityState::Available
     );
     assert!(vm1_rank.restricted);
-    // vm1 has 1 in-flight against max_concurrency=1 while its session book is 1/2:
-    // the saturation split names the real cause instead of the legacy collapsed seats_full.
     assert_eq!(
         vm1_rank.restrict_reasons,
         vec![RestrictReason::ConcurrencyFull]
@@ -608,7 +588,6 @@ pub(crate) async fn live_snapshot_reflects_inflight_sessions_cooldowns_queue_dep
     assert_eq!(vm2_rank.rank, None);
     assert_eq!(vm2_rank.exclude_reason.as_deref(), Some("cooldown"));
 
-    // Release l1 so waiter wakes up and finishes cleanly.
     release_ok(&eng, &l1.lease_id);
     let l3 = waiter.await.unwrap().unwrap();
     release_ok(&eng, &l3.lease_id);
@@ -661,7 +640,6 @@ pub(crate) async fn session_affinity_first_false_preserves_pin_after_stood_in_sp
         ..Default::default()
     });
 
-    // Session "s-home" commits on vm1.
     let r1 = eng
         .acquire(base_req(
             "r1",
@@ -679,7 +657,6 @@ pub(crate) async fn session_affinity_first_false_preserves_pin_after_stood_in_sp
     });
     release_ok(&eng, &r1.lease_id);
 
-    // Occupy vm1 with another session so "s-home" must spill to vm2.
     let mut hold_req = base_req(
         "r-hold",
         "pool_1",
@@ -692,7 +669,6 @@ pub(crate) async fn session_affinity_first_false_preserves_pin_after_stood_in_sp
     let holder = eng.acquire(hold_req).await.unwrap();
     assert_eq!(holder.selected_node.node_key, "claude_vm:vm1");
 
-    // 1. session_affinity_first = false -> commit on spillover node vm2 keeps pin on vm1.
     let mut spill_req = base_req(
         "r2",
         "pool_1",
@@ -711,7 +687,6 @@ pub(crate) async fn session_affinity_first_false_preserves_pin_after_stood_in_sp
     release_ok(&eng, &r2.lease_id);
     release_ok(&eng, &holder.lease_id);
 
-    // Next turn of "s-home" returns to vm1!
     let r3 = eng
         .acquire(base_req(
             "r3",
@@ -726,9 +701,6 @@ pub(crate) async fn session_affinity_first_false_preserves_pin_after_stood_in_sp
     assert_eq!(r3.selected_node.node_key, "claude_vm:vm1");
     release_ok(&eng, &r3.lease_id);
 
-    // 1b. session_affinity_first = true (default): a transient busy spill is still only a stand-in,
-    //     so the home pin stays on vm1 and the next turn goes back there. A fresh session is used so
-    //     no stand-in node is remembered from step 1.
     let mut home2_req = base_req(
         "r1b",
         "pool_1",
@@ -787,9 +759,6 @@ pub(crate) async fn session_affinity_first_false_preserves_pin_after_stood_in_sp
     assert_eq!(r3c.selected_node.node_key, "claude_vm:vm1");
     release_ok(&eng, &r3c.lease_id);
 
-    // 2. session_affinity_first = true (default) -> commit on spillover node vm2 moves pin to vm2
-    //    when home node vm1 is temporarily unavailable (e.g. rate-limit cooldown), whereas transient
-    //    busy spill always preserves the home pin as a temporary stand-in.
     let mut cd_req = base_req(
         "r-cd-trigger",
         "pool_1",
@@ -893,7 +862,6 @@ pub(crate) async fn runtime_max_concurrency_and_kernel_busy_telemetry_guard_pres
         ..Default::default()
     });
 
-    // Seed a committed session pin on vm1
     let seed = eng
         .acquire(base_req(
             "seed_pin",
@@ -910,7 +878,6 @@ pub(crate) async fn runtime_max_concurrency_and_kernel_busy_telemetry_guard_pres
     });
     release_ok(&eng, &seed.lease_id);
 
-    // 1. Dynamic runtime_max_concurrency clamps admission below static max_concurrency (4 -> 2)
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -957,7 +924,6 @@ pub(crate) async fn runtime_max_concurrency_and_kernel_busy_telemetry_guard_pres
     let err_c = eng.acquire(req_c.clone()).await.unwrap_err();
     assert_eq!(err_c.code(), ErrorCode::PoolExhausted);
 
-    // Clearing runtime_max_concurrency (Some(None)) restores static ceiling 4
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -972,7 +938,6 @@ pub(crate) async fn runtime_max_concurrency_and_kernel_busy_telemetry_guard_pres
     release_ok(&eng, &lb.lease_id);
     release_ok(&eng, &lc.lease_id);
 
-    // 2. kernel_busy blocks reservations without marking node unschedulable or evicting SessionStick
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -1015,7 +980,6 @@ pub(crate) async fn runtime_max_concurrency_and_kernel_busy_telemetry_guard_pres
     assert_eq!(sticks.bindings.len(), 1);
     assert_eq!(sticks.bindings[0].node_key, "claude_vm:vm1");
 
-    // Once kernel_busy clears, s_pin resumes on vm1 with SessionHit
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -1077,7 +1041,6 @@ pub(crate) async fn kernel_ready_slots_zero_blocks_new_sessions_but_keeps_own_st
         ..Default::default()
     });
 
-    // Seed a committed session pin on vm1 (the session whose process is resident in the kernel).
     let seed = eng
         .acquire(base_req(
             "seed_pin",
@@ -1094,7 +1057,6 @@ pub(crate) async fn kernel_ready_slots_zero_blocks_new_sessions_but_keeps_own_st
     });
     release_ok(&eng, &seed.lease_id);
 
-    // The wrap kernel reports every process slot taken (`ready_slots == 0`).
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::DataPlane,
         nodes: vec![NodeTelemetryUpdate {
@@ -1107,7 +1069,6 @@ pub(crate) async fn kernel_ready_slots_zero_blocks_new_sessions_but_keeps_own_st
     let node = &live.nodes[0];
     assert!(node.schedulable, "a full kernel must not flip schedulable");
     assert_eq!(node.kernel_ready_slots, Some(0));
-    // A full kernel and a full primary-session book are distinct causes (#4380).
     let pool = &live.pools[0];
     let entry = pool
         .ranked_nodes
@@ -1122,7 +1083,6 @@ pub(crate) async fn kernel_ready_slots_zero_blocks_new_sessions_but_keeps_own_st
     assert_eq!(node.restrict_reasons, entry.restrict_reasons);
     assert!(!node.kernel_busy);
 
-    // A NEW session is refused admission for this node (nothing else in the pool).
     let mut req_new = base_req(
         "new_session",
         "pool_ready_slots",
@@ -1148,7 +1108,6 @@ pub(crate) async fn kernel_ready_slots_zero_blocks_new_sessions_but_keeps_own_st
     let diagnostic = eng.acquire(admin).await.unwrap();
     release_ok(&eng, &diagnostic.lease_id);
 
-    // The session already resident on the kernel keeps being served by its own process.
     let resumed = eng
         .acquire(base_req(
             "pin_resumed",
@@ -1164,7 +1123,6 @@ pub(crate) async fn kernel_ready_slots_zero_blocks_new_sessions_but_keeps_own_st
     assert_eq!(resumed.explain.affinity.why, Some(AffinityWhy::SessionHit));
     release_ok(&eng, &resumed.lease_id);
 
-    // A freed slot re-admits new sessions again.
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::DataPlane,
         nodes: vec![NodeTelemetryUpdate {
@@ -1234,7 +1192,6 @@ pub(crate) async fn kernel_ready_slots_not_reported_leaves_admission_to_the_seat
         ..Default::default()
     });
 
-    // No kernel report at all (a native or not-yet-probed slot): admission is unchanged.
     let mut req = base_req(
         "plain",
         "pool_ready_none",
@@ -1249,7 +1206,6 @@ pub(crate) async fn kernel_ready_slots_not_reported_leaves_admission_to_the_seat
     release_ok(&eng, &got.lease_id);
     let live = eng.live_snapshot();
     assert_eq!(live.nodes[0].kernel_ready_slots, None);
-    // No numeric report must NOT look like a seat-saturated kernel in the rank view.
     let entry = live.pools[0]
         .ranked_nodes
         .iter()
@@ -1260,8 +1216,6 @@ pub(crate) async fn kernel_ready_slots_not_reported_leaves_admission_to_the_seat
         "a node without a kernel report must not be restricted by this feature"
     );
 
-    // An explicit withdrawal (`Some(None)`) after a numeric zero report clears the
-    // capacity gate and wakes waiters (kernel switched to one that no longer reports).
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::DataPlane,
         nodes: vec![NodeTelemetryUpdate {
@@ -1405,7 +1359,6 @@ pub(crate) async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_a
             ..Default::default()
         }],
         nodes: vec![
-            // Home vm1 (tier 9, cap 1, sonnet-only), stand-in vm2 (tier 7, cap 2), higher-tier vm3 (tier 8, cap 1)
             vm1_cfg,
             node_cfg(
                 "claude_vm:vm2",
@@ -1441,7 +1394,6 @@ pub(crate) async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_a
         ..Default::default()
     });
 
-    // Seed s_home onto claude_vm:vm1
     let seed = eng
         .acquire(base_req(
             "t0",
@@ -1459,7 +1411,6 @@ pub(crate) async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_a
     });
     release_ok(&eng, &seed.lease_id);
 
-    // Hold vm3 busy during Turn 1 so Turn 1 borrows tier-7 vm2
     let mut hold_vm3_req = base_req(
         "hold_vm3",
         "pool_standin",
@@ -1472,7 +1423,6 @@ pub(crate) async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_a
     let hold_vm3 = eng.acquire(hold_vm3_req).await.unwrap();
     assert_eq!(hold_vm3.selected_node.node_key, "claude_vm:vm3");
 
-    // Turn 1: model-gated on vm1 -> borrows vm2 and remembers stand_in_node = vm2
     let mut t1_req = base_req(
         "t1_gated",
         "pool_standin",
@@ -1493,7 +1443,6 @@ pub(crate) async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_a
     release_ok(&eng, &t1.lease_id);
     release_ok(&eng, &hold_vm3.lease_id);
 
-    // Home pin stays vm1
     let sticks_after_t1 = eng.query_sticky(&StickyQuery {
         session_id: Some(CompactString::const_new("s_home")),
         record_reset: Some(false),
@@ -1501,7 +1450,6 @@ pub(crate) async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_a
     });
     assert_eq!(sticks_after_t1.bindings[0].node_key, "claude_vm:vm1");
 
-    // Turn 2: vm3 (tier 8) is now completely free, yet gated s_home hits remembered vm2 (tier 7)
     let mut t2_req = base_req(
         "t2_gated",
         "pool_standin",
@@ -1525,7 +1473,6 @@ pub(crate) async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_a
     });
     release_ok(&eng, &t2.lease_id);
 
-    // Turn 3: ungated home turn lands on vm1 and MUST preserve stand_in_node = vm2
     let t3 = eng
         .acquire(base_req(
             "t3_home",
@@ -1545,7 +1492,6 @@ pub(crate) async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_a
     });
     release_ok(&eng, &t3.lease_id);
 
-    // Turn 4: gated again -> still hits remembered vm2 (SessionStandInHit) despite vm3 being tier 8!
     let mut t4_req = base_req(
         "t4_gated",
         "pool_standin",
@@ -1567,7 +1513,6 @@ pub(crate) async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_a
     });
     release_ok(&eng, &t4.lease_id);
 
-    // Turn 5: stand-in vm2 becomes unschedulable -> re-borrows vm3 and updates stand_in_node to vm3
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -1621,7 +1566,6 @@ pub(crate) async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_a
     );
     release_ok(&eng, &t5_verify.lease_id);
 
-    // Turn 6: ungated spill due to home node cooldown migrates pinned_node to vm2 and clears stand_in_node (was vm3)
     let mut cd_vm1_req = base_req(
         "cd_vm1",
         "pool_standin",
@@ -1692,7 +1636,6 @@ pub(crate) async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_a
     });
     assert_eq!(sticks_after_t6.bindings[0].node_key, "claude_vm:vm2");
 
-    // Turn 7: gating vm2 proves stand_in_node (previously vm3) was cleared -> TierRanked, NOT SessionStandInHit
     let mut t7_req = base_req(
         "t7_prove_cleared",
         "pool_standin",

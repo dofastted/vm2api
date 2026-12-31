@@ -1,6 +1,3 @@
-//! Step E & Step F: Post-processing (empty pruning with `AfterItem` remap, `Thinking`
-//! hoist-first, 46B/64B wire tool-name bridging) and slot-switch session purification.
-
 use super::agy_strip::{apply_staged_items_with_remap, retain_items_with_remap};
 use super::config::GeminiWafConfig;
 use super::waf_v2::RE_COMPETITOR_TOOL_NAME_TOKEN;
@@ -15,7 +12,6 @@ pub(super) fn apply_post_processing_with_config(
     cfg: &GeminiWafConfig,
     max_wire_tool_len: usize,
 ) {
-    // 1. Prune directives that became whitespace-only (unless carrying turn_controls).
     if draft.directives().iter().any(|d| {
         d.text.trim().is_empty()
             && d.turn_controls
@@ -30,7 +26,6 @@ pub(super) fn apply_post_processing_with_config(
         });
     }
 
-    // 2. Prune unsigned non-thinking `Text` items that became whitespace-only after scrubbing.
     if draft.items().iter().any(|it| {
         !it.readonly_protected
             && matches!(&it.block, FlatBlock::Text { text, signature: None, .. } if text.trim().is_empty())
@@ -50,17 +45,9 @@ pub(super) fn apply_post_processing_with_config(
         });
     }
 
-    // 3. Hoist `Thinking` items to the start of each contiguous `Assistant` segment.
     hoist_thinking_blocks_first(draft);
 
-    // 4. Register deterministic 46-byte CRAGGemini wire tool names in `draft.id_map` so
-    //    non-MCP / third-party harness tools bridge through valid 3-segment `mcp__ext__*`
-    //    aliases and long (>46B) or special-char tool names round-trip losslessly across tool
-    //    turns without double-truncation or collision in `agy` (`mcp_crag_<wire>` <= 55B, and
-    //    even a defensive `mcp_crag_<8hex>_<wire>` <= 64B).
-    //    NOTE: Do NOT rename `toolSummary` -> `_client_toolSummary` outbound; CRAGGemini
-    //    strips/recovers client `toolSummary` natively so Google sees only official `agy`
-    //    `toolSummary` with zero `_client_toolSummary` fingerprint.
+    // Do not rename `toolSummary` outbound; CRAGGemini strips/recovers it natively.
     register_gemini_wire_tool_names(draft, max_wire_tool_len, cfg.tool_name_rewrite);
 }
 
@@ -168,18 +155,6 @@ fn sanitize_gemini_ext_suffix(raw: &str) -> String {
     suffix
 }
 
-/// Compute the pre-cap wire tool name candidate for Gemini subscription routes (`GeminiCrag` &
-/// `GoogleAiPlan`), aligned with the Anthropic `mcp__ext__*` bridge:
-/// - Already-valid 3-segment `mcp__<server>__<tool>` tools with benign servers stay 3-segment
-///   (scrubbing competitor tokens inside `<tool>` if present) so MCP tools are never double-wrapped.
-/// - Competitor / third-party harness MCP servers (`mcp__hermes__*`, `mcp__openclaw__*`,
-///   `mcp__clawdbot__*`, `mcp__t3-code__*`, `mcp__deepseek_harness__*`, `mcp__claude_code__*`, etc.)
-///   bridge to `mcp__ext__<scrubbed_tool>`.
-/// - Every other non-MCP tool (bare harness built-ins such as `session_search`, `memory`, `terminal`,
-///   `Bash`, `Read`, malformed 2-segment `mcp__foo`, dotted/slashed names) bridges to valid
-///   3-segment `mcp__ext__<sanitized_scrubbed_name>`.
-///
-/// Returns `(candidate, is_preserved_direct_mcp)`.
 fn gemini_mcp_bridge_candidate(orig: &str) -> (String, bool) {
     if let Some((srv, tool_part)) =
         gateway_proto::body_prep::parse_three_segment_mcp_name_unbounded(orig)
@@ -198,13 +173,6 @@ fn gemini_mcp_bridge_candidate(orig: &str) -> (String, bool) {
     (format!("mcp__ext__{suffix}"), false)
 }
 
-/// Register deterministic wire tool-name mappings in `draft.id_map` for Gemini subscription routes
-/// (`TargetChannel::GeminiCrag` with 46B budget and `TargetChannel::GoogleAiPlan` with 64B budget).
-///
-/// When `bridge_to_mcp_ext` is `true` (default, controlled by `routing.compatibility.tool_name_rewrite`),
-/// non-MCP / third-party harness tools are bridged onto 3-segment `mcp__ext__*` aliases (matching
-/// the Anthropic route) while preserving benign 3-segment `mcp__<server>__<tool>` names and keeping
-/// every wire name strictly inside `max_len` with lossless round-trip restoration via `draft.id_map`.
 pub fn register_gemini_wire_tool_names(
     draft: &mut AttemptDraft,
     max_len: usize,
@@ -253,9 +221,7 @@ pub fn register_gemini_wire_tool_names(
     let mut used_wire: HashSet<String> = HashSet::with_capacity(ordered_raw.len());
     let mut pending: Vec<(String, String)> = Vec::with_capacity(ordered_raw.len());
 
-    // Pass 1: preserve existing mappings (idempotency across retries/re-sanitization) and reserve
-    // already-valid benign 3-segment MCP names that fit inside `max_len` verbatim so a bare tool
-    // like `foo` can never steal an explicit `mcp__ext__foo` slot regardless of declaration order.
+    // Reserve existing and valid 3-segment MCP names first so bare tools cannot steal explicit `mcp__ext__*` slots.
     for orig in ordered_raw {
         let existing = draft.id_map.to_upstream_tool_name(&orig);
         if existing != orig.as_str() {
@@ -275,7 +241,6 @@ pub fn register_gemini_wire_tool_names(
         }
     }
 
-    // Pass 2: assign bounded, collision-free wire names for all remaining tools.
     let mut mappings: Vec<(String, String)> = Vec::new();
     for (orig, candidate) in pending {
         let wire = make_gemini_wire_tool_name_with_seed(

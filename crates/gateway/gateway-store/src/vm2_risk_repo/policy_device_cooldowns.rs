@@ -1,6 +1,3 @@
-//! `policy_device_cooldowns` (PG migration `037`): graduated local cooldowns per client device,
-//! serialized per device via `pg_advisory_xact_lock` on `GatewayStore`'s shared PG pool.
-
 use super::js_compat::{
     EPOCH_ISO, iso_from_ms, js_trim, json_stringify, number_value, parse_date_ms, to_js_string,
     to_number, truthy, utf16_prefix,
@@ -129,8 +126,6 @@ pub struct UpstreamOutcome {
     pub receipt: Option<UpstreamMarkerReceipt>,
 }
 
-/// One upstream marker as [`PolicyDeviceCooldownsRepo::start_upstream_cooldown`] wrote it, with
-/// the row before and after, so that a false positive can be taken back.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UpstreamMarkerReceipt {
     device_id: String,
@@ -150,7 +145,6 @@ impl UpstreamMarkerReceipt {
         self.marks(entry) && entry.get("ts").and_then(Value::as_i64) == Some(self.marked_at_ms)
     }
 
-    /// The row without this marker after others have written to it; `None` when nothing is left.
     fn taken_out_of(&self, current: &CooldownRecord) -> Option<CooldownRecord> {
         let mut entries: Vec<Value> = current
             .entries()
@@ -164,8 +158,7 @@ impl UpstreamMarkerReceipt {
             return None;
         }
         let mut row = current.clone();
-        // Someone who extended the cooldown since set their own end. Otherwise it is ours to
-        // work out again from the remaining markers, unless local strikes may have set it.
+        // Preserve `cooldown_expires_at` if someone else extended it; otherwise recompute unless local strikes set it.
         let strikes_cooled = |r: &CooldownRecord| r.strike_count >= DISTINCT_FINGERPRINTS_THRESHOLD;
         if current.cooldown_expires_at == self.written.cooldown_expires_at
             && !strikes_cooled(current)
@@ -184,8 +177,6 @@ impl UpstreamMarkerReceipt {
     }
 }
 
-/// `hit_count` and `last_seen_at` move whenever a cooling device is turned away, so they are not
-/// part of what a write said.
 fn same_penalty(a: &CooldownRecord, b: &CooldownRecord) -> bool {
     a.first_seen_at == b.first_seen_at
         && a.cooldown_expires_at == b.cooldown_expires_at
@@ -195,7 +186,6 @@ fn same_penalty(a: &CooldownRecord, b: &CooldownRecord) -> bool {
         && a.last_reason == b.last_reason
 }
 
-/// Take `receipt`'s marker back. Restores the earlier row when nothing else has been written since.
 pub(crate) async fn retract_upstream_marker(
     conn: &mut deadpool_postgres::Client,
     receipt: &UpstreamMarkerReceipt,
@@ -206,7 +196,6 @@ pub(crate) async fn retract_upstream_marker(
     let Some(current) = get_raw(&tx, id).await? else {
         return Ok(false);
     };
-    // A later refusal of the same prompt writes its own marker over this one; that one stays.
     if !current.entries().iter().any(|e| receipt.is_own_marker(e)) {
         return Ok(false);
     }

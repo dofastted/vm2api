@@ -10,7 +10,6 @@ use credential_health::Platform;
 use scheduler_proto::{NodeKey, NodeType, SchedulerEventKind};
 use std::collections::HashSet;
 
-/// Runtime policy for same-`/24` subnet cascade protection on Claude A-class bans.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubnetCascadeConfig {
     pub enabled: bool,
@@ -31,10 +30,6 @@ impl Default for SubnetCascadeConfig {
 }
 
 impl SubnetCascadeConfig {
-    /// Load policy from environment variables:
-    /// - `KIN_SUBNET_CASCADE_MODE`: `off` | `dry_run` | `enforce` (default `dry_run`)
-    /// - `KIN_SUBNET_CASCADE_MIN_BANS`: minimum distinct A-class bans in 24h on the same `/24` (default 2)
-    /// - `KIN_SUBNET_CASCADE_COOLDOWN_SEC`: protective pause duration in seconds (default 1800)
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
         if let Ok(raw) = std::env::var("KIN_SUBNET_CASCADE_MODE") {
@@ -69,7 +64,6 @@ impl SubnetCascadeConfig {
     }
 }
 
-/// Outcome of evaluating a same-`/24` Claude ban cascade event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubnetCascadeOutcome {
     pub ban_count_24h: usize,
@@ -79,9 +73,6 @@ pub struct SubnetCascadeOutcome {
 }
 
 impl SchedulerEngine {
-    /// Record a confirmed real upstream refusal on `node_key`.
-    /// When >= 2 refusals land within 10 minutes, automatically applies a 20~30 min
-    /// protective cooldown (`refusal_protective_cooldown`) and emits `NodeCooldown`.
     pub fn record_node_upstream_refusal(&self, node_key: &str, now_ms: u64) -> Option<u64> {
         let triggered = self
             .refusal_cooldowns
@@ -110,7 +101,6 @@ impl SchedulerEngine {
         Some(until_ms)
     }
 
-    /// Compute `idle_since_last_200_sec` and `discovery_kind` for an `auth_dead` observation.
     pub fn classify_node_auth_dead(&self, node_key: &str, now_ms: u64) -> AuthDeadTiming {
         let last_ok = self
             .nodes
@@ -124,7 +114,6 @@ impl SchedulerEngine {
         classify_auth_dead_idle(last_ok, now_ms)
     }
 
-    /// Seed a node's last HTTP 200 timestamp (e.g. from persisted DB state on bootstrap).
     pub fn seed_node_last_success_ms(&self, node_key: &str, last_success_at_ms: u64) {
         if last_success_at_ms == 0 {
             return;
@@ -138,9 +127,6 @@ impl SchedulerEngine {
         }
     }
 
-    /// Arm canary wakeup (`concurrency = 1` for `canary_duration_ms`, default 3 min) on every
-    /// Anthropic node that has been idle longer than `idle_threshold_ms` (default 2 h).
-    /// Call after gateway restart/bootstrap or whenever `reset_priority` changes.
     pub fn arm_cold_node_canaries(
         &self,
         now_ms: u64,
@@ -180,9 +166,6 @@ impl SchedulerEngine {
         armed
     }
 
-    /// Arm canary wakeup (`concurrency = 1` for `canary_duration_ms`, default 3 min) on newly
-    /// hot-added Anthropic (`claude_vm`) nodes that have never completed a request
-    /// (`last_success_at_ms == 0`), protecting fresh accounts from an initial concurrency burst.
     pub fn arm_new_claude_node_canaries(
         &self,
         new_node_keys: &[NodeKey],
@@ -214,19 +197,15 @@ impl SchedulerEngine {
         armed
     }
 
-    /// Returns `true` when the platform's 1h `FleetBreaker` is currently tripped.
     pub fn is_fleet_breaker_tripped(&self, platform: Platform) -> bool {
         self.health_tracker
             .is_breaker_tripped(platform, self.now_ms())
     }
 
-    /// Convenience helper for callers without a direct `credential-health` dependency.
     pub fn is_claude_fleet_breaker_tripped(&self) -> bool {
         self.is_fleet_breaker_tripped(Platform::Claude)
     }
 
-    /// Pause scheduling on surviving peer nodes (e.g. same `/24` subnet cascade protection).
-    /// Returns the list of node keys actually paused.
     pub fn pause_nodes_for_subnet_cascade(
         &self,
         peer_node_keys: &[String],
@@ -250,15 +229,7 @@ impl SchedulerEngine {
         paused
     }
 
-    /// Evaluate and optionally pause surviving Claude peer nodes sharing the dead node's `/24`.
-    ///
-    /// Safeguards:
-    /// - Disabled when `!cfg.enabled`.
-    /// - Suppressed whenever the Claude `FleetBreaker` is tripped (avoiding mass cascading pauses
-    ///   during an upstream outage or false-ban wave).
-    /// - Only triggers `pause_nodes_for_subnet_cascade` when `!cfg.dry_run` and at least
-    ///   `cfg.min_bans_in_24h` (default 2) distinct Claude accounts on the same `/24` hit A-class
-    ///   ban/auth_dead within 24h; otherwise logs a structured alert only.
+    /// Suppressed while Claude `FleetBreaker` is tripped to avoid mass cascading pauses during an outage.
     pub fn handle_claude_subnet_cascade(
         &self,
         dead_node_key: &str,
@@ -357,8 +328,6 @@ impl SchedulerEngine {
         }
     }
 
-    /// Dynamic watermark key concurrency cap across the Anthropic (`claude_vm`) nodes visible
-    /// to `pool_ids`. A key bound to no pool has no pool to protect, so it gets no cap.
     pub fn dynamic_key_concurrency_cap(
         &self,
         pool_ids: &[String],
@@ -505,7 +474,6 @@ mod tests {
         let now = 10_000_000_000_u64;
         let engine = make_engine_with_claude_nodes(&["vm1", "vm2", "vm3"], now);
 
-        // 1) Refusal protective cooldown: 2 hits in 10m -> 20m cooldown.
         assert!(
             engine
                 .record_node_upstream_refusal("claude_vm:vm1", now)
@@ -525,7 +493,6 @@ mod tests {
             );
         }
 
-        // 2) Auth-dead discovery timing classification.
         engine.seed_node_last_success_ms("claude_vm:vm2", now - 30_000);
         let rt_dead = engine.classify_node_auth_dead("claude_vm:vm2", now);
         assert_eq!(rt_dead.discovery_kind, AuthDeadDiscoveryKind::Realtime);
@@ -538,8 +505,6 @@ mod tests {
             AuthDeadDiscoveryKind::DelayedDiscovery
         );
 
-        // 3) Cold-node canary wakeup caps concurrency to 1 for 3 minutes when idle > 2h.
-        // Force vm3's last_success_at_ms to >2h ago, then arm canaries.
         {
             let rt = engine.nodes.get("claude_vm:vm3").unwrap();
             let mut st = rt.inner.lock();
@@ -562,7 +527,6 @@ mod tests {
             );
         }
 
-        // 4) Dynamic watermark shrinks high-concurrency key (vm1 is in cooldown, 2 active < 4 threshold).
         let shrunk = engine.dynamic_key_concurrency_cap(
             &["pool_zero".to_owned()],
             128,
@@ -571,13 +535,11 @@ mod tests {
             now,
         );
         assert_eq!(shrunk, Some(6));
-        // A key with no bound pool is not measured against every account of the site.
         assert_eq!(
             engine.dynamic_key_concurrency_cap(&[], 128, Some(3), Some(4), now),
             None
         );
 
-        // 5) Same-/24 cascade protection pauses surviving peers.
         let paused = engine.pause_nodes_for_subnet_cascade(
             &["claude_vm:vm2".to_owned()],
             "subnet_cascade_risk",
@@ -595,7 +557,6 @@ mod tests {
             ..Default::default()
         };
 
-        // Initial bootstrap nodes should keep full concurrency when not idle-cold.
         for id in ["vm1", "vm2"] {
             let rt = engine
                 .nodes
@@ -605,7 +566,6 @@ mod tests {
             assert_eq!(st.effective_max_concurrency_at(&cap, now + 1_000), 4);
         }
 
-        // Hot-add fresh Claude node `vm3` via sync_config.
         let cur = engine.config.load();
         let mut nodes = cur.raw.nodes.clone();
         let mut pools = cur.raw.pools.clone();
@@ -635,8 +595,6 @@ mod tests {
         });
         assert!(resp.applied);
 
-        // Freshly hot-added `vm3` is capped to concurrency=1 during the canary window, then
-        // recovers to 4; existing nodes remain unaffected.
         {
             let rt = engine.nodes.get("claude_vm:vm3").unwrap();
             let st = rt.inner.lock();
@@ -663,7 +621,6 @@ mod tests {
         let engine = make_engine_with_claude_nodes(&ids, now);
         let peers = vec!["claude_vm:vm3".to_owned(), "claude_vm:vm4".to_owned()];
 
-        // 1. Default config is dry_run=true; first ban on /24 stays below threshold (2) -> alert only.
         let default_cfg = SubnetCascadeConfig::default();
         assert!(
             default_cfg.dry_run,
@@ -678,7 +635,6 @@ mod tests {
         assert_eq!(out1.ban_count_24h, 1);
         assert!(out1.paused_node_keys.is_empty());
 
-        // 2. Second ban on same /24 in default dry_run mode -> reaches 2, still no pause.
         let out_dry = engine.handle_claude_subnet_cascade(
             "claude_vm:vm2",
             "192.0.2.0/24",
@@ -690,7 +646,6 @@ mod tests {
         assert!(out_dry.dry_run);
         assert!(out_dry.paused_node_keys.is_empty());
 
-        // 3. Enforced mode on same /24 (count already >= 2) -> pauses surviving peers.
         let out_enforced = engine.handle_claude_subnet_cascade(
             "claude_vm:vm2",
             "192.0.2.0/24",
@@ -701,7 +656,6 @@ mod tests {
         assert_eq!(out_enforced.ban_count_24h, 2);
         assert_eq!(out_enforced.paused_node_keys, peers);
 
-        // 4. Trip Claude FleetBreaker (>5 distinct quarantined incidents) -> suppresses cascade on a new /24.
         let mut snap = engine.config.load().raw.clone();
         snap.credential_health.claude = scheduler_proto::CredentialHealthMode::Enforce;
         engine.sync_config(scheduler_proto::ConfigSyncRequest {

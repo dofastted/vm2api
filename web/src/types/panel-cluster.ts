@@ -258,6 +258,8 @@ export type ClusterLocalStatus = {
     slots: number | null
     /** 本机在跑的槽容器此刻实际占的内存（KVM 含虚拟机已用内存）；任一读不到为 null。 */
     slots_mem?: number | null
+    /** 带有 vm2api.cluster=1 标签的集群托管容器数；大于 0 说明本机可能正作为其他主控的节点运行。 */
+    managed_containers?: number | null
     error: string | null
   }
   /** All real block-device mounts visible to the control plane; absent on older servers. */

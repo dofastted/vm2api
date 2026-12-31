@@ -65,7 +65,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
     )
     .unwrap();
 
-    // Use the REAL RuntimeViewStore watching `<project_root>/config/routing.json`!
     let fleet = RuntimeViewStore::new(
         RuntimeViewConfig {
             project_root: dir.clone(),
@@ -80,7 +79,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
     let auth_store = TestAuthStore::new();
     let log_sink = Arc::new(TestLogSink::default());
 
-    // Start with a fresh UNBOOTSTRAPPED SchedulerEngine (config_version == 0, bootstrapped == false).
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     engine.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
 
@@ -165,11 +163,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
         });
     let app = build_gateway_router(state);
 
-    // ------------------------------------------------------------------------
-    // 1. Scheduler overlay isolation: standalone sync before Node bootstrap MUST NOT
-    //    bump config_version or set control_plane_bootstrapped, and MUST survive
-    //    Node bootstrap(v=1) & sync_config(v=2) and vanish immediately on DELETE!
-    // ------------------------------------------------------------------------
     let create_solo = app
         .clone()
         .oneshot(
@@ -210,7 +203,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
             .any(|n| n.node_key == "gemini_env:gap-solo-reg")
     );
 
-    // Simulate Node bootstrap (v=1) pushing `env-shared` -> must preserve `gap-solo-reg`!
     let shared_node = BackendNodeConfig {
         node_key: CompactString::const_new("gemini_env:env-shared"),
         node_type: NodeType::GeminiEnv,
@@ -278,7 +270,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
     assert_eq!(engine.config_snapshot().config_version(), 1);
     assert_eq!(engine.config_snapshot().raw.nodes.len(), 2);
 
-    // Subsequent Node config_sync(v=2) MUST be applied (not dropped as stale) AND keep standalone overlay!
     let sync_res = engine.sync_config(ConfigSyncRequest {
         config_version: 2,
         config_snapshot: node_snapshot(2),
@@ -294,7 +285,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
             .any(|n| n.node_key == "gemini_env:gap-solo-reg")
     );
 
-    // Creating a standalone env colliding with existing CRAGGemini `env-shared` MUST return 409!
     let collide_resp = app
         .clone()
         .oneshot(
@@ -312,7 +302,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
         .unwrap();
     assert_eq!(collide_resp.status(), StatusCode::CONFLICT);
 
-    // Deleting a non-standalone shared account MUST return removed=false and preserve its credential!
     let del_shared = app
         .clone()
         .oneshot(
@@ -329,7 +318,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
     assert_eq!(json_body(del_shared).await["removed"], false);
     assert!(gap_store.get_credential_status("env-shared").ready);
 
-    // Deleting standalone `gap-solo-reg` MUST immediately remove it from scheduler nodes & pools!
     let del_solo = app
         .clone()
         .oneshot(
@@ -362,10 +350,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
             .any(|m| m.node_key == "gemini_env:gap-solo-reg")
     );
 
-    // ------------------------------------------------------------------------
-    // 2. SSOT routing.json path (`config/routing.json`) + forced reload on
-    //    same-length consecutive PUT /config + Cookie admin auth!
-    // ------------------------------------------------------------------------
     let put_cfg_1 = app
         .clone()
         .oneshot(
@@ -393,7 +377,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
         "vm2api-ua/2.0"
     );
 
-    // Second immediate same-length save (`vm2api-ua/3.0`, exact same byte length!)
     let put_cfg_2 = app
         .clone()
         .oneshot(
@@ -412,9 +395,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
     assert_eq!(put_cfg_2.status(), StatusCode::OK);
     assert_eq!(gap_client.current_config().user_agent, "vm2api-ua/3.0");
 
-    // ------------------------------------------------------------------------
-    // 3. Anthropic count_tokens MUST short-circuit locally with ZERO upstream hits!
-    // ------------------------------------------------------------------------
     let hits_before_count = interactions_hits.load(Ordering::SeqCst);
     let ct_resp = app
         .clone()
@@ -444,11 +424,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
         "count_tokens MUST NOT invoke Google Interactions upstream"
     );
 
-    // ------------------------------------------------------------------------
-    // 4. All 4 Wire Protocols through `/v1/google-ai-plan/*` + UA propagation +
-    //    Anthropic multi-turn thought signature preservation!
-    // ------------------------------------------------------------------------
-    // 4a. Anthropic Messages (non-stream) -> records `sig_real_google_e2e`
     let anth_1 = app
         .clone()
         .oneshot(
@@ -475,7 +450,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
         Some("vm2api-ua/3.0")
     );
 
-    // 4b. Anthropic multi-turn echoing back `sig_real_google_e2e` -> preserved verbatim!
     let anth_2 = app
         .clone()
         .oneshot(
@@ -525,7 +499,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
         assert_eq!(thought_step["signature"], "sig_real_google_e2e");
     }
 
-    // 4c. OpenAI Chat Completions (non-stream + stream)
     let oai_chat = app
         .clone()
         .oneshot(
@@ -585,7 +558,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
     .unwrap();
     assert!(oai_sse.contains("Reply (gemini-4-neon)"));
 
-    // 4d. OpenAI Responses API
     let oai_resp = app
         .clone()
         .oneshot(
@@ -614,7 +586,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
             .contains("Reply (gemini-4-carbon)")
     );
 
-    // 4e. Gemini v1beta `:generateContent` & `:streamGenerateContent?alt=sse`
     let gem_nonstream = app
         .clone()
         .oneshot(
@@ -672,9 +643,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
     .unwrap();
     assert!(gem_sse.contains("Reply (gemini-3.5-flash-lite)"));
 
-    // ------------------------------------------------------------------------
-    // 5. Explicit `x-vm2api-gemini-transport: google_ai_plan` override.
-    // ------------------------------------------------------------------------
     let off_state = GatewayHttpState::new(Arc::clone(&handover), Some(dataplane.clone()))
         .with_runtime_meta(GatewayRuntimeMeta {
             project_root: Some(dir.clone()),
@@ -705,9 +673,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
         .unwrap();
     assert_eq!(hdr_override.status(), StatusCode::OK);
 
-    // ------------------------------------------------------------------------
-    // Verify the five aliases at the HTTP boundary, including a placeholder
-    // split between two SSE deltas. Non-Google policies must not mask input.
     let saved = std::fs::read(&routing_path).unwrap();
     for vendor in ["anthropic", "openai", "google", "unconfigured"] {
         let mut policy: Value = serde_json::from_slice(&saved).unwrap();
@@ -823,9 +788,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
     std::fs::write(&routing_path, saved).unwrap();
     fleet.reload_routing_now();
 
-    // 6. Single-pass error classification & raw Google RPC `details` preservation
-    // ------------------------------------------------------------------------
-    // 6a. Native `:createPerUserQuota` preserves Retry-After + raw QuotaFailure details!
     *mock_mode.lock().unwrap() = MockInteractionsMode::QuotaPerDayExhausted;
     let native_429 = app
         .clone()
@@ -858,8 +820,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
         "type.googleapis.com/google.rpc.QuotaFailure"
     );
 
-    // 6a-verify: DailyLimitReached MUST cool down exact model `gemini-4-hydrogen` on `env-shared`
-    // (0 upstream hits on immediate retry), while leaving `gemini-4-neon` schedulable in 6b!
     let hits_after_hydro_429 = interactions_hits.load(Ordering::SeqCst);
     let hydro_cooled = app
         .clone()
@@ -888,7 +848,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
         "daily-limited model `gemini-4-hydrogen` MUST be cooled down in scheduler"
     );
 
-    // 6b. Translated protocol gets rich classified message WITHOUT double "429 429" prefix!
     let trans_429 = app
         .clone()
         .oneshot(
@@ -923,7 +882,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
         "must not double-classify error message: {trans_429_msg}"
     );
 
-    // 6c. 403 SERVICE_DISABLED: non-retryable (1 upstream hit) & MUST NOT set reauth_required!
     *mock_mode.lock().unwrap() = MockInteractionsMode::ServiceDisabled;
     let hits_before_sd = interactions_hits.load(Ordering::SeqCst);
     let sd_resp = app
@@ -954,7 +912,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
             .reauth_required
     );
 
-    // 6d. 429 QuotaPerDay=0 (ModelNotOnPlan): non-retryable (1 upstream hit)!
     *mock_mode.lock().unwrap() = MockInteractionsMode::QuotaPerDayZero;
     let hits_before_zero = interactions_hits.load(Ordering::SeqCst);
     let zero_resp = app
@@ -983,10 +940,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
         hits_before_zero + 1
     );
 
-    // ------------------------------------------------------------------------
-    // 7. Native `:createPerUserQuota` truncated & SSE-error streams MUST fail
-    //    closed (502 for stream=false, final_state="truncated" for stream=true)!
-    // ------------------------------------------------------------------------
     *mock_mode.lock().unwrap() = MockInteractionsMode::TruncatedAfterFirstDelta;
     let trunc_nonstream = app
         .clone()
@@ -1078,10 +1031,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
             .contains("Upstream generation exploded")
     );
 
-    // ------------------------------------------------------------------------
-    // 8. Mid-stream truncation AFTER first byte under `auto_fallback` MUST NOT
-    //    trigger a secondary CRAGGemini UDS fallback!
-    // ------------------------------------------------------------------------
     #[cfg(unix)]
     {
         gap_store
@@ -1129,7 +1078,6 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
         );
     }
 
-    // Exercise both writers against the same file, with the panel already loaded.
     let panel = vm2_panel::routing::RoutingRuntime::load(
         routing_path.clone(),
         Arc::new(vm2_panel::routing::NoRoutingHooks),

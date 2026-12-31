@@ -1,5 +1,3 @@
-//! The panel API as the ops subcommands reach it from inside the control-plane container.
-
 use std::path::Path;
 use std::time::Duration;
 
@@ -8,7 +6,6 @@ use vm2_slot::env::SlotEnv;
 
 use crate::cp_wire::gemini_loopback::self_loopback_base_url;
 
-/// `<root>/.env` fills what the process environment leaves unset.
 pub(super) fn with_dotenv(mut env: SlotEnv, root: &str) -> SlotEnv {
     let Ok(text) = std::fs::read_to_string(Path::new(root).join(".env")) else {
         return env;
@@ -41,13 +38,11 @@ pub(super) struct Gateway {
 }
 
 pub(super) enum ApiError {
-    /// No answer: the gateway may or may not have done the work.
     Unanswered(String),
     Refused {
         status: u16,
         code: String,
         message: String,
-        /// Some refusals carry the report of what was done (a kernel sync with a failed slot).
         data: Value,
     },
 }
@@ -73,7 +68,6 @@ impl Gateway {
         Ok(Self { http, base, key })
     }
 
-    /// A redirect is already an answer, even if its destination refuses connections.
     pub(super) async fn ensure_offline(&self) -> Result<(), String> {
         let result = reqwest::Client::builder()
             .no_proxy()
@@ -106,7 +100,6 @@ impl Gateway {
         ))
     }
 
-    /// `/health`: `Ok(status)` when something answered.
     pub(super) async fn health(&self, timeout: Duration) -> Result<u16, String> {
         self.http
             .get(format!("{}/health", self.base))
@@ -117,7 +110,6 @@ impl Gateway {
             .map_err(|e| e.to_string())
     }
 
-    /// 200 only: a draining or starting gateway answers 503.
     pub(super) async fn wait_ready(&self, wait: Duration, poll: Duration) -> Result<(), String> {
         let deadline = tokio::time::Instant::now() + wait;
         loop {
@@ -133,7 +125,6 @@ impl Gateway {
         }
     }
 
-    /// A read whose caller looks at the status and headers itself.
     pub(super) async fn read(
         &self,
         path: &str,
@@ -148,7 +139,6 @@ impl Gateway {
             .map_err(|e| format!("request failed: {e}"))
     }
 
-    /// Status and body of a read, whatever the status.
     pub(super) async fn get(&self, path: &str, timeout: Duration) -> Result<(u16, Value), String> {
         let response = self.read(path, timeout).await?;
         let status = response.status().as_u16();
@@ -181,7 +171,6 @@ impl Gateway {
             .json()
             .await
             .map_err(|e| ApiError::Unanswered(format!("unreadable reply (HTTP {status}): {e}")))?;
-        // Any 2xx, as Node's `response.ok`: a background job is receipted with 202.
         if (200..300).contains(&status) && reply.get("data").is_some_and(Value::is_object) {
             return Ok(reply["data"].take());
         }

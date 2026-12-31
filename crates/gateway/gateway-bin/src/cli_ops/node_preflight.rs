@@ -1,8 +1,3 @@
-//! `kin-gateway node-preflight`: an image without Node cannot honour a setting that asks for it.
-//! The upgrade scripts run this inside such a target image (one carrying
-//! `/opt/vm2api/image-bin/node-free`), with that container's environment, while the old control
-//! plane is still serving. Images that ship Node have no such file and are never asked.
-
 #[cfg(test)]
 mod tests;
 
@@ -16,11 +11,8 @@ container entrypoint: it prints how to recover a controller that is already on t
 /// `EX_CONFIG`: the upgrade scripts stop only on this code.
 pub const BLOCKED: i32 = 78;
 
-/// The last release that ships Node, for the way back printed at startup.
 pub const LAST_NODE_RELEASE: &str = "v2.0.253";
 
-/// Whether `KIN_RUST_DATAPLANE_PLATFORMS` / `KIN_RUST_DATAPLANE_MODE` still put every platform on
-/// Rust. A platform list wins over the mode; with neither set the default is every platform.
 fn every_platform_on_rust(mode: Option<&str>, platforms: Option<&str>) -> bool {
     let word = |v: Option<&str>| v.unwrap_or("").trim().to_ascii_lowercase();
     let platforms = word(platforms);
@@ -36,7 +28,6 @@ fn every_platform_on_rust(mode: Option<&str>, platforms: Option<&str>) -> bool {
             && has(&["api", "api_direct", "direct"]))
 }
 
-/// The settings that ask for Node, as `NAME=value`. Values that mean the Rust default pass.
 pub fn node_settings<I: IntoIterator<Item = (String, String)>>(vars: I) -> Vec<String> {
     let mut found = Vec::new();
     let (mut mode, mut platforms) = (None, None);
@@ -60,7 +51,6 @@ pub fn node_settings<I: IntoIterator<Item = (String, String)>>(vars: I) -> Vec<S
             found.push(format!("{key}={}", value.trim()));
         }
     }
-    // A platform left out of the Rust dataplane is served by Node.
     if !every_platform_on_rust(mode.as_deref(), platforms.as_deref()) {
         let explicit = platforms.filter(|p| !p.trim().is_empty());
         match (explicit, mode) {
@@ -73,7 +63,6 @@ pub fn node_settings<I: IntoIterator<Item = (String, String)>>(vars: I) -> Vec<S
     found
 }
 
-/// What the gateway prints instead of starting when the environment still asks for Node.
 pub fn startup_refusal<I: IntoIterator<Item = (String, String)>>(vars: I) -> Option<String> {
     let found = node_settings(vars);
     if found.is_empty() {

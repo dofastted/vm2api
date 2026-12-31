@@ -1,5 +1,3 @@
-//! One durable hold per logical request. The request-scoped auth handle is cloned
-//! into both SSE paths and cancellation tails. Only the final owner may refund.
 use super::{
     AccumulatedBillingDelta, GatewayAuthStore, GatewayCache, StoreError, current_time_ms, ms_to_iso,
 };
@@ -11,11 +9,8 @@ use std::sync::{
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
-// A negative hint only. Lost invalidation can delay a retry by at most this TTL.
-// Never grant a unit from Redis, including during failover or a circuit break.
+// Negative hint only; never grant a quota unit from Redis.
 const FULL_HINT_MS: u64 = 250;
-/// No further charge starts after it, so that a round normally ends within the
-/// lease of its rows. If one does not, a repeat still charges only once.
 const RECOVERY_BUDGET: Duration = Duration::from_secs(5);
 
 mod batch;
@@ -24,11 +19,9 @@ pub(super) use batch::Lane;
 use batch::{Admission, Peer};
 use intent::Checkout;
 
-// One local writer per tracked key. Untracked keys still arbitrate in PG.
 #[derive(Default)]
 pub(super) struct ReservationLanes(
     parking_lot::Mutex<std::collections::HashMap<String, std::sync::Weak<Lane>>>,
-    // Held by the only writer allowed to keep a contended client.
     Arc<tokio::sync::Mutex<()>>,
 );
 
@@ -54,16 +47,12 @@ impl ReservationLanes {
     }
 }
 
-/// What is known about the bill of one reserved request. Later states win.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SettlementOutcome {
     #[default]
     Pending,
-    /// The terminal evidence is durable. Any gateway can finish the charge.
     Journaled,
-    /// The hold is missing or conflicts, and the ledger has no such charge.
     Unresolved,
-    /// Charged now, or proven to be a repeat of an earlier charge.
     Applied,
 }
 
@@ -107,10 +96,8 @@ pub(super) async fn release(
     release_before(None, pool, key, op, owner).await
 }
 
-/// PG ends the refund this much earlier than its caller stops waiting for it.
 const REFUND_REPLY_MARGIN: Duration = Duration::from_millis(500);
 
-/// `exit` can only shorten the usual limits.
 async fn release_before(
     exit: Option<Instant>,
     pool: &PgPool,
@@ -131,7 +118,7 @@ async fn release_before(
         .saturating_duration_since(Instant::now())
         .saturating_sub(REFUND_REPLY_MARGIN)
         .as_millis();
-    // Zero would switch the limit off.
+    // Zero disables `statement_timeout` in PG.
     if in_pg == 0 {
         return Err(db_error("no time left for the refund"));
     }
@@ -148,7 +135,7 @@ async fn release_before(
     };
     let refunded = timeout_at(end, refund).await;
     let Ok(refunded) = refunded else {
-        // PG no longer applies its own limit once COMMIT has begun.
+        // PG ignores `statement_timeout` once COMMIT starts; abandon the connection.
         crate::db::abandon(db);
         return Err(db_error("refund timed out"));
     };
@@ -158,7 +145,6 @@ async fn release_before(
 impl Drop for RequestHold {
     fn drop(&mut self) {
         if self.claimed.load(Ordering::Acquire) {
-            // The billing queue now owns this op, including PG/Redis replay.
             return;
         }
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
@@ -203,9 +189,7 @@ fn db_error(err: impl std::fmt::Display) -> StoreError {
 }
 
 impl GatewayAuthStore {
-    // Only the original caller, before it gives a handle to the scheduler,
-    // may resolve a lost COMMIT response. Never re-issue INSERT or dispatch
-    // on behalf of a different worker. The caller must release its old client.
+    // Only the original caller may confirm a lost COMMIT; never re-issue INSERT.
     pub(super) async fn confirm_request_commit(
         &self,
         scheduler_id: Option<&str>,
@@ -220,7 +204,6 @@ impl GatewayAuthStore {
             .await
             .map_err(|_| timed_out())?
             .map_err(db_error)?;
-        // The caller leaves when its client disconnects.
         let db = crate::db::InUse::new(db);
         let confirmed = timeout_at(
             deadline,
@@ -285,8 +268,6 @@ impl GatewayAuthStore {
     ) -> Result<Option<(Self, Checkout)>, StoreError> {
         tracing::debug!(target: "gateway_dispatch::quota_start", %request_id);
         let marker = hint(&self.cache, key_id);
-        // A positive hint could have expired during risk checks. Re-read it.
-        // A missed update on a clear hint still reaches the same PG row lock.
         if !hint_clear && let Some(mut conn) = self.cache.state_redis_connection() {
             let full: Option<bool> = self
                 .cache
@@ -301,8 +282,6 @@ impl GatewayAuthStore {
                 return Ok(None);
             }
         }
-        // Bound detached admission work by pool capacity. A cancelled pool wait
-        // must never turn into a future admission.
         tracing::debug!(target: "gateway_dispatch::pg_start", %request_id);
         let pool = self.db.pool();
         let mut timeouts = pool.timeouts();
@@ -329,8 +308,7 @@ impl GatewayAuthStore {
             None
         };
         let queued = queued_at.elapsed();
-        // Tokio can poll a ready semaphore even after its timeout. Recheck
-        // the absolute budget before entering the pool, including that race.
+        // Tokio can poll a ready semaphore past timeout; recheck deadline before entering pool.
         if let Some(wait) = timeouts.wait {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -369,8 +347,6 @@ impl GatewayAuthStore {
         let scoped = self.clone_handle();
         let key = key_id.to_owned();
         let request = request_id.to_owned();
-        // If ingress disconnects during COMMIT, drop the detached result only
-        // after PG has resolved the transaction. Release cannot overtake it.
         let result = tokio::spawn(async move {
             let mut next = None;
             let result = scoped
@@ -387,8 +363,6 @@ impl GatewayAuthStore {
                 )
                 .await;
             if let (Some((turn, db)), Some(lane), Ok(Some((store, _)))) = (next, lane, &result) {
-                // First-batch receipts must not wait for the next COMMIT.
-                // This task owns the original writer permit and pool client.
                 let store = store.clone_handle();
                 tokio::spawn(store.drain_reservations(key, marker, lane, turn, db, donated));
             }
@@ -402,10 +376,6 @@ impl GatewayAuthStore {
         result
     }
 
-    // Serve one key's backlog until it is empty, without scheduling a request
-    // task between batches. Every batch keeps its own two durable commits and
-    // every caller its own deadline. Any error ends the task: the permit wakes
-    // the next caller, and an unproven client is never passed on.
     async fn drain_reservations(
         self,
         key: String,
@@ -420,7 +390,6 @@ impl GatewayAuthStore {
         loop {
             let status = pool.status();
             let waiting = status.waiting;
-            // Same-key settlement and readers use the other clients meanwhile.
             let resident = residency.keep(waiting, status.max_size);
             let reused = resident || lane.may_reuse(waiting, donated);
             let (mut wait, mut runnable, mut poll) = Default::default();
@@ -428,15 +397,11 @@ impl GatewayAuthStore {
                 donated |= waiting > 0;
             } else {
                 residency.leave();
-                // A donation is used once. Only a fresh client is offered to
-                // same-key settlement or snapshot readers.
                 if donated {
                     drop(db);
                 } else {
                     lane.offer_intent(db);
                 }
-                // Never wait past the last live caller, and never queue for
-                // callers which are all gone. Returning wakes the next head.
                 let now = tokio::time::Instant::now();
                 let Some(budget) = lane
                     .latest_live_deadline()
@@ -532,16 +497,11 @@ impl GatewayAuthStore {
              SET LOCAL lock_timeout='2s';
              SET LOCAL statement_timeout='3s'",
         );
-        // Poll SET first, including on a cold statement cache. With cache
-        // hits, both writes are submitted before the first server wakeup.
         let reserve = async {
-            // Prepare ALL statements before submitting any query. A hit on
-            // the insert statement cache must never overtake a cold lock query.
+            // Prepare all statements first so a cached INSERT cannot overtake a cold lock query.
             let fence = tx.prepare_cached(
                 "SELECT pg_advisory_xact_lock(hashtextextended('vm2api:request_budget:'||$1::text,0))",
             );
-            // Bind key_mode to the outer default only on pre-042 schemas.
-            // Keep the lock on the matching key without serializing its entire row.
             let lock = tx.prepare_cached(
                 "SELECT 1 FROM (VALUES ('standard'::text)) AS legacy(key_mode)
                  WHERE EXISTS (
@@ -549,9 +509,7 @@ impl GatewayAuthStore {
                        AND COALESCE(key_mode,'standard')='standard' FOR KEY SHARE OF k
                  )",
             );
-            // KEY SHARE fences limit changes and deletion until COMMIT, but not
-            // settlement: it moves a unit from holds to used in one commit, so
-            // this statement's single snapshot always sees the same sum.
+            // KEY SHARE fences limit changes/deletes without blocking settlement's atomic hold->used move.
             let insert = tx.prepare_cached(
             "INSERT INTO request_quota_holds(op_id,api_key_id,request_id,owner_id,prepare_until,hold_xid)
              SELECT r.op,k.id,r.req,$4,clock_timestamp()+interval '30 seconds',pg_current_xact_id()
@@ -564,13 +522,9 @@ impl GatewayAuthStore {
                           <= k.quota_requests::numeric - COALESCE(k.quota_requests_used,0))",
         );
             let (fence, lock, insert) = tokio::try_join!(biased; fence, lock, insert)?;
-            // Include arrivals during BEGIN and statement preparation. No delay,
-            // and no waiting for peers after taking the key fence.
             let peers: Vec<Peer> = lane.as_ref().map_or_else(Vec::new, |l| l.take_waiters());
             let mut requests = vec![request.clone()];
             for peer in &peers {
-                // Followers share the writer's checkout. Their wait up to this
-                // point is lane wait, not an additional connection acquisition.
                 tracing::debug!(target:"gateway_dispatch::pg_checkout", request_id = %peer.request);
                 tracing::debug!(target:"gateway_dispatch::pg_connected", request_id = %peer.request);
                 requests.push(peer.request.clone());
@@ -583,11 +537,7 @@ impl GatewayAuthStore {
             for request_id in &requests {
                 tracing::debug!(target: "gateway_dispatch::pg_prepared", %request_id);
             }
-            // One connection, separate READ COMMITTED snapshots. Polling in this
-            // order pipelines the count behind the fence without holding it across
-            // a client wakeup. A single CTE would miss a waiting writer's new hold.
-            // Fence before row: at most one KEY SHARE per key, so an administrator
-            // waiting FOR UPDATE is not passed by overlapping reservations.
+            // Fence before row lock, pipelined behind it: separate READ COMMITTED snapshots avoid missing waiting writers.
             let locked = async {
                 let row = tx.query_opt(&lock, &[&key]).await?;
                 for request_id in &requests {
@@ -598,8 +548,7 @@ impl GatewayAuthStore {
             let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
                 &[&ops, &key, &requests, &self.instance_id];
             let fenced: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&key];
-            // Never await the fence alone: the INSERT would then be sent before
-            // the row lock and take its snapshot without it.
+            // Never await the fence alone or INSERT would take its snapshot before the row lock.
             let (_, found, written) = tokio::try_join!(
                 biased;
                 tx.query_one(&fence, fenced),
@@ -611,8 +560,7 @@ impl GatewayAuthStore {
         let (_, (peers, requests, ops, found, written)) =
             tokio::try_join!(biased; setup, reserve).map_err(db_error)?;
         if !found {
-            // Even if a newly created key became visible to statement two,
-            // the first statement did not lock it. Never commit that insert.
+            // Never commit an insert if statement 1 did not lock the key.
             tx.rollback().await.map_err(db_error)?;
             for peer in peers {
                 let _ = peer.reply.send(None);
@@ -623,8 +571,6 @@ impl GatewayAuthStore {
             tracing::debug!(target: "gateway_dispatch::pg_written", %request_id);
         }
         let committed = tx.commit().await;
-        // Without a backlog the permit is released here, before the intent.
-        // Exhausted quota or an unconfirmed COMMIT always ends the drain.
         let mut continuation = turn.filter(|_| {
             committed.is_ok()
                 && written == requests.len() as u64
@@ -632,7 +578,6 @@ impl GatewayAuthStore {
                 && lane.as_ref().is_some_and(|l| l.has_waiters())
         });
         let handoff = lane.filter(|_| !donated && committed.is_ok());
-        // Allocate per-request receipts only after PG has released the row.
         let mut holds: Vec<_> = ops
             .into_iter()
             .take(written as usize)
@@ -656,8 +601,6 @@ impl GatewayAuthStore {
                 return Err(db_error(err));
             }
             drop(db);
-            // Verify every admitted sibling in the same read, with the
-            // original owner and no dispatch intent. Never replay the batch.
             db = self.confirm_request_commit(None).await?;
             if !holds.is_empty() {
                 let siblings: Vec<_> = holds.iter().map(|h| h.op_id.as_str()).collect();
@@ -686,22 +629,17 @@ impl GatewayAuthStore {
         for request_id in &requests {
             tracing::debug!(target: "gateway_dispatch::pg_committed", %request_id);
         }
-        // COMMIT is acknowledged or proven here. An intent for the same op must
-        // start later on this process clock, whatever the wall clock does.
+        // COMMIT is durable here; intent must start strictly later on monotonic clock.
         for hold in self.request_hold.iter().chain(&holds) {
             tracing::debug!(target:"gateway_dispatch::hold_durable", op_id=%hold.op_id, mono_us=intent::mono_us());
         }
         let shared = !holds.is_empty();
-        // A batch of one takes the same path. It must not wait for its caller
-        // to be scheduled while it holds the client between both commits.
         if let (Some(leader), Some(reg)) = (&self.request_hold, &registration)
             && peers
                 .iter()
                 .take(holds.len())
                 .all(|p| p.registration.is_some())
         {
-            // No wake-up or second checkout between the two durable writes.
-            // Match by reservation ordinal, never by external request ID.
             let mut batch = vec![(leader, reg)];
             batch.extend(
                 holds
@@ -739,8 +677,6 @@ impl GatewayAuthStore {
             Checkout::Single(db)
         };
         for peer in peers {
-            // A closed receiver drops the unarmed hold and schedules its
-            // owner-fenced refund. Never arm on behalf of a cancelled peer.
             let held = match (&checkout, siblings.next()) {
                 (Checkout::Shared(group, _), Some(hold)) => {
                     Some((hold, Checkout::Shared(group.clone(), peer.request)))
@@ -750,8 +686,6 @@ impl GatewayAuthStore {
             let _ = peer.reply.send(held);
         }
         if admitted {
-            // Return the checkout with the committed hold. The caller must still
-            // be alive to arm it. Redis and scheduler waits never hold this client.
             return Ok(Some((self, checkout)));
         }
         drop(checkout);
@@ -772,8 +706,7 @@ impl GatewayAuthStore {
         Ok(None)
     }
 
-    // No scheduler may see this handle until this compare-and-set commits.
-    // The competing reaper can only win before that boundary.
+    // No scheduler may see this handle before this CAS commits; reaper can only win before it.
     pub(super) async fn arm_request_impl(
         &self,
         checkout: impl Into<Checkout>,
@@ -798,8 +731,6 @@ impl GatewayAuthStore {
                         .confirm_intent(receipt.await.map_err(db_error)?, scheduler_id)
                         .await;
                 }
-                // A late receiver missed the SQL snapshot. It must still arm its
-                // own op under the original owner fence before dispatch.
                 let start = std::time::Instant::now();
                 let db = self.db.pool().get().await.map_err(db_error)?;
                 tracing::debug!(target:"gateway_dispatch::arm_checkout",request_id=%request,wait_us=start.elapsed().as_micros() as u64);
@@ -809,7 +740,6 @@ impl GatewayAuthStore {
         let mut db = crate::db::InUse::new(db);
         let began = intent::mono_us();
         let committed = self.arm_on(&mut db, hold, scheduler_id).await;
-        // Not reached when the client disconnects meanwhile.
         drop(db.release());
         if !committed? {
             drop(self.confirm_request_commit(Some(scheduler_id)).await?);
@@ -819,7 +749,6 @@ impl GatewayAuthStore {
         Ok(())
     }
 
-    /// `false` when the answer to the COMMIT was lost.
     async fn arm_on(
         &self,
         db: &mut deadpool_postgres::Client,
@@ -870,19 +799,13 @@ impl GatewayAuthStore {
         }
     }
 
-    // A second process can finish accounting, never resend the upstream request.
-    // retry_at is a scheduling lease only. A late worker still has to consume
-    // the exact same (key, op) in the idempotent billing transaction.
-    //
-    // Every step has its own limit and closes a connection which exceeds it.
-    // Never cancel this from outside: that returns a busy one to the pool.
+    // Never cancel externally: that returns a busy connection to the pool.
     pub(super) async fn recover_requests(&self) -> Result<usize, StoreError> {
         let rows = self.claim_due_requests().await?;
         let started = std::time::Instant::now();
         let mut applied = 0;
         let mut failed = false;
         for row in rows {
-            // The rest is due again once its lease has expired.
             if started.elapsed() >= RECOVERY_BUDGET
                 || self.settlements.stopping.load(Ordering::Acquire)
             {
@@ -900,8 +823,6 @@ impl GatewayAuthStore {
                 failed = true;
                 continue;
             }
-            // A split can still own this key long after the journal became
-            // due. Leave the lease to expire rather than queue behind it.
             let mut keys = self.settlements.keys();
             if keys.claim(&key).is_err() {
                 continue;
@@ -967,10 +888,6 @@ impl GatewayAuthStore {
         claimed.map_err(db_error)
     }
 
-    /// Repeat refunds which failed while PG was away. An entry leaves the list
-    /// only after its DELETE, which never touches a hold with a bill.
-    /// Before an exit, until `exit`, there is no next round: each entry then
-    /// gets one try, whatever happened to those before it.
     pub(super) async fn retry_refunds(&self, exit: Option<Instant>) {
         let end = exit.unwrap_or_else(|| Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT);
         let mut tries = match exit {
@@ -987,7 +904,6 @@ impl GatewayAuthStore {
             refunds.retain(|refund| *refund != next);
             if let Err(err) = released {
                 tracing::warn!(%err, "request hold release failed again");
-                // One blocked row must not stop the others in the next round.
                 refunds.push_back(next);
                 if exit.is_none() {
                     return;

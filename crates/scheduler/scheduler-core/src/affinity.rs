@@ -1,5 +1,3 @@
-//! Pool + model_family isolated L1 session stickiness and L2 machine stickiness.
-
 use crate::node_state::NodeRuntimeState;
 use crate::snapshot::IndexedSnapshot;
 use compact_str::CompactString;
@@ -28,17 +26,13 @@ pub struct SessionStick {
     pub expires_at_ms: u64,
     pub hits: u64,
     pub generation: u64,
-    /// Stand-in node remembered across turns while `keep_pin_on_model_gate`
-    /// keeps the session's home pin untouched.
     pub stand_in_node: Option<NodeKey>,
-    /// The last turn succeeded and no turn has started or failed since. For the
-    /// pool's idle window such a session can still be verified as a parent.
     pub(crate) idle: bool,
 }
 
 impl SessionStick {
-    // Commit and release can share a clock tick. Only advance the ordering
-    // stamp, leaving idle start, expiry and the configured window on wall time.
+    // Commit and release can share a clock tick; advance only the ordering stamp,
+    // leaving wall-time idle/expiry windows unchanged.
     pub(crate) fn advance_activity(&mut self, now: u64) {
         self.last_seen_ms = now.max(self.last_seen_ms.saturating_add(1));
     }
@@ -144,8 +138,6 @@ pub fn get_live_session_stick(
     None
 }
 
-/// Primary v2 session stick lookup with optional read-only fallback to `legacy_session_id` (v1).
-/// Returns `(stick, hit_legacy)` so rolling upgrades preserve warm account pins without dual-writing.
 pub fn get_live_session_stick_with_legacy(
     sticks: &DashMap<ScopedSessionKey, SessionStick>,
     pool_id: &PoolId,
@@ -182,10 +174,6 @@ pub fn get_live_machine_stick(
     None
 }
 
-/// Returns `true` when `node_key` cannot serve traffic in `pool` due to hard
-/// unavailability (missing/disabled member or node, `schedulable=false`, `proxy_ready=false`,
-/// `crag_license_ok=false`, `permanent_unschedulable`, `auth_error` cooldown, hard non-quota
-/// temp park, or missing required runtime capabilities).
 pub(crate) fn is_pool_node_hard_unavailable(
     snap: &IndexedSnapshot,
     pool: &PoolConfig,
@@ -226,9 +214,6 @@ pub(crate) fn is_pool_node_hard_unavailable(
     false
 }
 
-/// If a session previously landed on an authorized fallback pool (depth <= 3), locate that
-/// fallback pool so follow-up turns preserve conversation continuity — unless the pinned node
-/// in that pool has become hard-unavailable/unschedulable.
 pub fn locate_existing_session_pool<'a>(
     snap: &'a IndexedSnapshot,
     start_pool: &'a PoolConfig,

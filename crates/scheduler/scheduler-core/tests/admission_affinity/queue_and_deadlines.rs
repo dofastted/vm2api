@@ -55,7 +55,6 @@ pub(crate) async fn queue_recovery_wait_wakes_via_cooldown_heap_and_clears_trans
         ..Default::default()
     });
 
-    // Put both ep1 and ep2 into 1s 429 cooldown (`until = 101_000`).
     for (i, expected_nk) in ["api_endpoint:ep1", "api_endpoint:ep2"]
         .into_iter()
         .enumerate()
@@ -89,9 +88,6 @@ pub(crate) async fn queue_recovery_wait_wakes_via_cooldown_heap_and_clears_trans
         });
     }
 
-    // Request carries ep1 in hard `exclude_nodes` and ep2 in `transient_tried_nodes`.
-    // When both are in 429 cooldown, request enters queue wait; upon recovery wake,
-    // `transient_tried_nodes` clears so ep2 is chosen, while hard-excluded ep1 stays skipped.
     let mut wait_req = base_req(
         "req_wait_rec",
         "pool_q_rec",
@@ -137,9 +133,6 @@ pub(crate) async fn queue_recovery_wait_wakes_via_cooldown_heap_and_clears_trans
     release_ok(&eng, &acq.lease_id);
 }
 
-/// #3755 RecoveryWait: a request whose only way forward is a cooldown about to end waits in the
-/// recovery queue and is woken by the `CooldownWakeupHeap` alone (no release, telemetry or unrest
-/// event); R9 reports `queue_kind = recovery`.
 pub(crate) async fn recovery_wait_wakes_on_cooldown_expiry() {
     let clock = Arc::new(scheduler_core::ManualClock::new(100_000));
     let eng = Arc::new(SchedulerEngine::with_clock(
@@ -216,7 +209,6 @@ pub(crate) async fn recovery_wait_wakes_on_cooldown_expiry() {
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(!waiter.is_finished());
     assert_eq!(eng.live_snapshot().pools[0].queue_depth, 1);
-    // Only the clock moves past the cooldown: the heap's own timer must wake the ticket.
     clock.advance_ms(1_100);
     let acq = tokio::time::timeout(Duration::from_secs(5), waiter)
         .await
@@ -234,7 +226,6 @@ pub(crate) async fn recovery_wait_wakes_on_cooldown_expiry() {
 
 pub(crate) async fn handoff_pool_orders_waiters_by_tier_band_role_reset_and_enforces_band0_stage1_with_aging_promotion()
  {
-    // Part A: Strict `(restricted_band ASC, member_role ASC, weight_tier DESC, Auto7dReset soonest)` ordering.
     let eng_rank = SchedulerEngine::new(EngineOptions::default());
     let mut stdby = member_cfg("claude_vm:stdby_t10", NodeType::ClaudeVm, "stdby_t10", 2);
     stdby.member_role = MemberRole::Standby;
@@ -330,7 +321,6 @@ pub(crate) async fn handoff_pool_orders_waiters_by_tier_band_role_reset_and_enfo
     );
     release_ok(&eng_rank, &acq_rank.lease_id);
 
-    // Part B: `Auto7dReset` + `SoonestWindowReset` picks node resetting sooner.
     let mut n_late = node_cfg(
         "claude_vm:n_late",
         NodeType::ClaudeVm,
@@ -398,7 +388,6 @@ pub(crate) async fn handoff_pool_orders_waiters_by_tier_band_role_reset_and_enfo
     assert_eq!(acq_7d.selected_node.node_key, "claude_vm:n_soon");
     release_ok(&eng_7d, &acq_7d.lease_id);
 
-    // Part C: `PoolAdmissionQueue` 5s aging promotion lets aged Normal beat newer Continuing.
     let clock = Arc::new(scheduler_core::ManualClock::new(1_000_000));
     let eng_age = Arc::new(SchedulerEngine::with_clock(
         EngineOptions::default(),
@@ -415,7 +404,6 @@ pub(crate) async fn handoff_pool_orders_waiters_by_tier_band_role_reset_and_enfo
                 queue_max: 8,
                 queue_wait_ms: 3_000,
                 recovery_wait_ms: 3_000,
-                // Both waiters belong in the pool queue, not in the busy wait of one node.
                 session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
                 members: vec![member_cfg("claude_vm:age1", NodeType::ClaudeVm, "age1", 1)],
                 ..Default::default()
@@ -434,7 +422,6 @@ pub(crate) async fn handoff_pool_orders_waiters_by_tier_band_role_reset_and_enfo
         ..Default::default()
     });
 
-    // Seed continuing session pin for `s_cont`, then hold the single concurrency slot.
     let seed = eng_age
         .acquire(base_req(
             "seed_cont",
@@ -555,7 +542,6 @@ pub(crate) async fn joint_pool_queue_delivers_fallback_slot_when_origin_ticket_c
         ],
     ));
 
-    // Saturate both origin and fallback single-slot nodes.
     let h1 = eng
         .acquire(base_req(
             "hold-origin",
@@ -582,7 +568,6 @@ pub(crate) async fn joint_pool_queue_delivers_fallback_slot_when_origin_ticket_c
         .unwrap();
     assert_eq!(h2.selected_node.node_key, "claude_vm:n2");
 
-    // Joint wait enters both `p_origin` (idx 0) and `p_fb` (idx 1).
     let mut wait_req = base_req(
         "joint-waiter",
         "p_origin",
@@ -602,9 +587,6 @@ pub(crate) async fn joint_pool_queue_delivers_fallback_slot_when_origin_ticket_c
     tokio::time::sleep(Duration::from_millis(25)).await;
     assert!(!waiter.is_finished());
 
-    // On current_thread runtime, releasing fallback sends a slot on branch 1 and sets
-    // `claimed = true`; immediately releasing origin causes `pop_next_matching` to prune
-    // the claimed ticket and close branch 0 BEFORE the waiter task polls `select!`.
     release_ok(&eng, &h2.lease_id);
     release_ok(&eng, &h1.lease_id);
 
@@ -697,9 +679,6 @@ pub(crate) async fn joint_queue_expired_explicit_deadline_rejects_cooldown_wakeu
         }
     });
 
-    // Wait until the waiter is queued, then advance ManualClock past the 1s cooldown
-    // WITHOUT triggering cooldown_wakeups.notify. When the explicit 60ms deadline expires,
-    // wait_joint_pool_queues must reject any wakeup handoff and leave zero active leases.
     for _ in 0..40 {
         if eng.pool_queue_depth("pool_q_exp_dl") > 0 {
             break;
@@ -750,7 +729,6 @@ pub(crate) async fn acquire_and_switch_respect_caller_max_wait_ms() {
         )],
     );
 
-    // Hold the single slot so a queued acquire would wait 5s without `max_wait_ms`.
     let hold = eng
         .acquire(base_req(
             "hold-dl",
@@ -781,8 +759,6 @@ pub(crate) async fn acquire_and_switch_respect_caller_max_wait_ms() {
         t0.elapsed()
     );
 
-    // A switch whose remaining caller budget is below the 200ms enqueue buffer fails
-    // immediately instead of sleeping past the caller deadline.
     let mut next = base_req(
         "bounded-sw",
         "p_dl",
@@ -830,7 +806,6 @@ pub(crate) async fn session_gate_zero_max_wait_fails_fast_without_default_60s_fa
         )],
     );
 
-    // Hold SessionGate for session `s_zero`.
     let hold = eng
         .acquire(base_req(
             "hold-gate-zero",
@@ -843,7 +818,6 @@ pub(crate) async fn session_gate_zero_max_wait_fails_fast_without_default_60s_fa
         .await
         .unwrap();
 
-    // Same-session request with `max_wait_ms: Some(0)` MUST fail fast rather than treating `0` as 60s.
     let mut zero_req = base_req(
         "zero-gate-req",
         "p_gate_zero",
@@ -990,7 +964,6 @@ pub(crate) async fn mixed_pool_full_queue_wake_never_dispatches_across_native_mo
         vec![codex_node, gemini_node],
     ));
 
-    // Fill both 1-concurrency native slots in the mixed pool.
     let gpt_hold = eng
         .acquire(base_req(
             "gpt-hold",
@@ -1017,7 +990,6 @@ pub(crate) async fn mixed_pool_full_queue_wake_never_dispatches_across_native_mo
         .unwrap();
     assert_eq!(gem_hold.selected_node.node_key, "gemini_env:gem1");
 
-    // Enqueue a second Gemini request while `gemini_env:gem1` is saturated.
     let eng_waiter = Arc::clone(&eng);
     let waiter = tokio::spawn(async move {
         eng_waiter
@@ -1038,7 +1010,6 @@ pub(crate) async fn mixed_pool_full_queue_wake_never_dispatches_across_native_mo
         "Gemini request must wait in pool queue"
     );
 
-    // Releasing the Codex slot MUST NOT wake the queued Gemini request onto `codex_vm:gpt1`.
     release_ok_with_ttft(&eng, &gpt_hold.lease_id, 20);
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert!(
@@ -1046,7 +1017,6 @@ pub(crate) async fn mixed_pool_full_queue_wake_never_dispatches_across_native_mo
         "releasing CodexVm in mixed pool must not hand off to queued Gemini request"
     );
 
-    // Releasing the Gemini slot now wakes the queued Gemini request onto `gemini_env:gem1`.
     release_ok_with_ttft(&eng, &gem_hold.lease_id, 20);
     let woken = tokio::time::timeout(Duration::from_secs(1), waiter)
         .await

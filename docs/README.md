@@ -32,6 +32,7 @@
 ## 槽位、CRAG 与排障
 
 - [托管节点内核排障与验收](managed-kernel-troubleshooting.md) — CRAG 缺包、控制面连接、单槽重装、Claude 版本与账号状态的分层检查
+- [CRAG 集群共用额度使用说明](crag-cluster-quota.md) — 同一主控下多节点自动共用 CRAG 额度、防重复购买提醒与常见排障
 - [CRAG KVM 部署与内核更换](crag-kvm.md) — Linux amd64 本机/集群 KVM 槽与 `CRAGS1` 订阅绑定回收
 - [CRAG 宿主兑换恢复](crag-redemption-recovery.md) — 宿主订阅与设备订单兑换恢复协议
 - [CRAG 支付与鉴权验收](crag-payment-acceptance.md) — 商城调用、回调归属、宿主订阅兑换与实付复跑（历史验收记录）

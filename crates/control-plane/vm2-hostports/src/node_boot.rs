@@ -474,11 +474,11 @@ async fn publish_legacy_node_kvm_license(
     state: &NodeLicensePublishing,
     vm: &Value,
     force: bool,
-) -> Result<bool, String> {
+) -> vm2_crag::CragResult<bool> {
     let files = match license.kvm_license(vm) {
         Ok(Some(f)) => f,
         Ok(None) => return Ok(false),
-        Err(e) => return Err(e.code),
+        Err(e) => return Err(e),
     };
     let input = vm2_crag::js::stringify(&files);
     let digest = hex::encode(sha2::Sha256::digest(input.as_bytes()));
@@ -499,7 +499,9 @@ async fn publish_legacy_node_kvm_license(
         {
             let mut st = state.inner.lock().unwrap_or_else(|p| p.into_inner());
             match st.active.get(&key) {
-                Some(d) if *d != digest => return Err("crag_guest_license_changed".to_owned()),
+                Some(d) if *d != digest => {
+                    return Err(vm2_crag::CragError::new("crag_guest_license_changed", 503));
+                }
                 Some(_) => {}
                 None => {
                     if !force && st.published.get(&key) == Some(&digest) {
@@ -523,12 +525,21 @@ async fn publish_legacy_node_kvm_license(
     let _release = Release(state, key.clone());
     let script =
         std::fs::read_to_string(project_root.join("docker/kin-kvm/guest/kin-crag-license"))
-            .map_err(|_| "crag_guest_license_sync_failed".to_owned())?;
+            .map_err(|_| vm2_crag::CragError::new("crag_guest_license_sync_failed", 503))?;
     let r = guest
-        .guest_python(vm, &script, &[], Some(&input), 4000)
+        .guest_python(vm, &script, &[], Some(&input), 15_000)
         .await;
     if !r.ok {
-        return Err("crag_guest_license_sync_failed".to_owned());
+        let details = format!("\n{}", r.stderr);
+        let retryable = details.contains("guest ssh unavailable")
+            || details.contains("timed out")
+            || (r.code == Some(75)
+                && details
+                    .split('\n')
+                    .any(|l| l.trim() == "CRAG guest setup is not ready"));
+        let mut err = vm2_crag::CragError::new("crag_guest_license_sync_failed", 503);
+        err.retryable = Some(retryable);
+        return Err(err);
     }
     let mut st = state.inner.lock().unwrap_or_else(|p| p.into_inner());
     if st.published.insert(key.clone(), digest).is_none() {
@@ -569,7 +580,6 @@ impl NodeKvmLicensePublisher {
             force,
         )
         .await
-        .map_err(|code| vm2_crag::CragError::new(&code, 503))
     }
 }
 
@@ -795,6 +805,109 @@ mod tests {
         assert_eq!(writable_err.code, "slot_payload_invalid");
         fs::set_permissions(&store_bin, fs::Permissions::from_mode(0o555)).unwrap();
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn legacy_node_kvm_license_publish_marks_guest_boot_errors_retryable() {
+        struct BootingGuest {
+            code: Option<i32>,
+            stderr: String,
+        }
+        impl vm2_crag::kvm::GuestTransport for BootingGuest {
+            fn running<'a>(
+                &'a self,
+                _: &'a Value,
+            ) -> vm2_crag::subscription::BoxFut<'a, vm2_crag::kvm::ExecResult> {
+                Box::pin(async {
+                    vm2_crag::kvm::ExecResult {
+                        ok: true,
+                        code: Some(0),
+                        stdout: "true".into(),
+                        stderr: String::new(),
+                    }
+                })
+            }
+            fn guest_python<'a>(
+                &'a self,
+                _: &'a Value,
+                _: &'a str,
+                _: &'a [String],
+                _: Option<&'a str>,
+                _: u64,
+            ) -> vm2_crag::subscription::BoxFut<'a, vm2_crag::kvm::ExecResult> {
+                let (code, stderr) = (self.code, self.stderr.clone());
+                Box::pin(async move {
+                    vm2_crag::kvm::ExecResult {
+                        ok: false,
+                        code,
+                        stdout: String::new(),
+                        stderr,
+                    }
+                })
+            }
+            fn agent<'a>(
+                &'a self,
+                _: &'a Value,
+                _: &'a str,
+                _: Value,
+            ) -> vm2_crag::subscription::BoxFut<'a, vm2_crag::kvm::AgentResult> {
+                Box::pin(async { vm2_crag::kvm::AgentResult::default() })
+            }
+        }
+        struct FixedFiles;
+        impl vm2_crag::kvm::GuestFiles for FixedFiles {
+            fn subscription_files(&self, _: &Value) -> vm2_crag::CragResult<Option<Value>> {
+                Ok(None)
+            }
+            fn kvm_license(&self, _: &Value) -> vm2_crag::CragResult<Option<Value>> {
+                Ok(Some(json!({ "permit": "CRAGU1.test" })))
+            }
+        }
+
+        let root = temp_root("legacy-node-kvm-retry");
+        fs::create_dir_all(root.join("docker/kin-kvm/guest")).unwrap();
+        fs::write(
+            root.join("docker/kin-kvm/guest/kin-crag-license"),
+            "print('ok')\n",
+        )
+        .unwrap();
+        let vm = json!({ "id": "vm-n1-kvm", "node_id": "node-1", "runtime": { "type": "kvm" } });
+
+        for (code, stderr, expect_retryable) in [
+            (Some(255), "guest ssh unavailable: connection refused", true),
+            (Some(75), "CRAG guest setup is not ready\n", true),
+            (Some(1), "permission denied on license file", false),
+        ] {
+            let guest: Arc<dyn vm2_crag::kvm::GuestTransport> = Arc::new(BootingGuest {
+                code,
+                stderr: stderr.to_string(),
+            });
+            let files: Arc<dyn vm2_crag::kvm::GuestFiles> = Arc::new(FixedFiles);
+            let projection = Arc::new(KvmProjection::new(
+                &root,
+                guest.clone(),
+                files.clone(),
+                GuestScripts {
+                    subscription: String::new(),
+                    license: String::new(),
+                },
+            ));
+            let pubber = NodeKvmLicensePublisher {
+                project_root: root.clone(),
+                projection,
+                license: files,
+                guest,
+                state: Arc::new(NodeLicensePublishing::default()),
+            };
+            let err = pubber.publish(&vm, true).await.unwrap_err();
+            assert_eq!(err.code, "crag_guest_license_sync_failed");
+            assert_eq!(
+                err.retryable,
+                Some(expect_retryable),
+                "stderr={stderr:?} should have retryable={expect_retryable}"
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1,4 +1,3 @@
-//! Proactive renewal uses the same owner, grant checks and slot lock as manual refresh.
 use super::*;
 use futures_util::{StreamExt, stream};
 
@@ -24,8 +23,7 @@ fn active_codex(vm: &Value) -> bool {
 }
 
 impl GatewaySlotCredRuntime {
-    /// Called with the slot lock held, after checking the grant. Re-read both metadata and
-    /// credentials: another caller may have rotated the RT while we waited for that lock.
+    /// Call under slot lock; re-read metadata and credentials in case another caller rotated the RT.
     pub(super) fn skip_automatic_refresh(
         &self,
         vm_id: &str,
@@ -91,15 +89,13 @@ impl GatewaySlotCredRuntime {
         }
     }
 
-    /// Saving succeeds independently of a transient renewal failure. Keep the saved credential
-    /// for the next pass; importing the original RT again could overwrite a rotated token.
+    /// Keep saved credential on transient renewal failure; re-importing the original RT could clobber a rotated token.
     pub(super) async fn commit_codex_import(
         &self,
         vm_id: &str,
         tokens: &ParsedCodexTokens,
         source: &str,
     ) -> Result<Value, CodexCredError> {
-        // Retain this commit's grant snapshot: a different import can replace it before renewal.
         let (mut out, current) = self
             .commit_codex_tokens_with_vm(vm_id, tokens, source, TokenCommit::Replace)
             .await?;
@@ -131,8 +127,7 @@ impl GatewaySlotCredRuntime {
         Ok(out)
     }
 
-    /// Leader job; finish in-flight exchanges during handover so rotated tokens are persisted.
-    /// Never put a cancellable outer timeout around the OAuth exchange/credential commit.
+    /// Never wrap OAuth exchange/commit in a cancellable outer timeout or rotated tokens may be lost.
     pub(crate) async fn codex_credential_keepalive(
         &self,
         now_ms: i64,

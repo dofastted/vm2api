@@ -1,8 +1,3 @@
-//! The OpenAI-compatible translation backend: the request, the retry policy around it and the
-//! sentence fan-out. Ported from upstream PR #4058 `deepseek.mjs` (`instructions`,
-//! `requestDeepSeek`) and `translatePieces` of `prompt-budget.mjs`. The HTTP transport is
-//! injected, as `fetchImpl` was, so every policy rule is tested offline.
-
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,9 +19,7 @@ use crate::error::TranslationError;
 use crate::prompt::{EN_PROHIBITION, Validator, ZH_PROHIBITION};
 use crate::protect;
 
-/// The built-in provider: DeepSeek's OpenAI-compatible chat completions.
 pub const ENDPOINT: &str = "https://api.deepseek.com/chat/completions";
-/// `max_tokens` of every request.
 const MAX_TOKENS: f64 = 8192.0;
 
 static SECONDS: Re = Re::new(r"^\d+$", "");
@@ -43,8 +36,6 @@ fn cancelled() -> TranslationError {
     TranslationError::new("translation_cancelled")
 }
 
-/// The system prompt of a provider request. `reply` names the assistant reply as the
-/// subject, #4058's `instructions(mode, reply, validator)`.
 pub fn instructions(mode: Mode, reply: bool, validator: Validator) -> JsString {
     let target = if mode == Mode::EnZh {
         "Simplified Chinese"
@@ -70,7 +61,6 @@ pub fn instructions(mode: Mode, reply: bool, validator: Validator) -> JsString {
     ))
 }
 
-/// The JSON body of a provider request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Body {
     pub model: String,
@@ -78,8 +68,6 @@ pub struct Body {
     pub text: JsString,
 }
 
-/// Where and how the request is served: the URL plus the wire protocol that shapes both the
-/// body and the response. [`Endpoint::builtin`] keeps the built-in DeepSeek call byte-for-byte.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Endpoint {
     pub url: String,
@@ -87,7 +75,6 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    /// The built-in DeepSeek endpoint.
     pub fn builtin() -> Self {
         Self {
             url: ENDPOINT.to_owned(),
@@ -95,12 +82,7 @@ impl Endpoint {
         }
     }
 
-    /// A custom base (already validated as scheme://host[:port]) joined with the protocol's
-    /// path. Trailing slashes on the base are tolerated.
     pub fn custom(api_base: &str, protocol: Protocol) -> Self {
-        // Custom relays serve the protocol paths as the official APIs spell them: OpenAI
-        // (and OpenAI-compatible gateways) under `/v1`, Anthropic likewise. The built-in
-        // DeepSeek address keeps its own shorter path.
         let path = match protocol {
             Protocol::Openai => "/v1/chat/completions",
             Protocol::Anthropic => "/v1/messages",
@@ -111,7 +93,6 @@ impl Endpoint {
         }
     }
 
-    /// The endpoint of a configuration: the built-in one while `api_base` is empty.
     pub fn of(config: &TranslationConfig) -> Self {
         if config.api_base.is_empty() {
             Endpoint::builtin()
@@ -121,14 +102,11 @@ impl Endpoint {
     }
 }
 
-/// `deepseek-*`: the model family the built-in provider serves — and the only one that
-/// understands its `thinking` parameter.
 fn is_deepseek_model(model: &str) -> bool {
     model.starts_with("deepseek-")
 }
 
 impl Body {
-    /// The request as the endpoint's protocol expects it.
     pub fn to_json(&self, protocol: Protocol) -> Value {
         match protocol {
             Protocol::Openai => {
@@ -141,8 +119,7 @@ impl Body {
                 let mut body = Object::new();
                 body.set("model", Value::String(string::w(&self.model)));
                 body.set("stream", Value::Bool(false));
-                // `thinking: {type: disabled}` is a DeepSeek parameter; every other
-                // OpenAI-compatible endpoint rejects what it does not know.
+                // `thinking: {type: disabled}` is DeepSeek-only; other OpenAI-compatible endpoints reject it.
                 if is_deepseek_model(&self.model) {
                     let mut thinking = Object::new();
                     thinking.set("type", Value::str("disabled"));
@@ -171,30 +148,23 @@ impl Body {
     }
 }
 
-/// What one attempt got back, before the status is judged.
 #[derive(Debug)]
 pub struct Answer {
     pub status: u16,
     pub retry_after: Option<String>,
-    /// `res.json()` of a successful response: `None` when the body is not JSON.
     pub json: Option<Value>,
 }
 
-/// Why an attempt returned no answer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Failure {
-    /// The attempt's own deadline passed, as opposed to a transport failure.
     pub timed_out: bool,
 }
 
-/// `fetchImpl(endpoint, { method: 'POST', redirect: 'error', … })`. The caller owns the timeout and
-/// the cancellation: it drops the future when either fires.
 #[async_trait]
 pub trait Transport: Send + Sync {
     async fn post(&self, endpoint: &Endpoint, key: &str, body: &Body) -> Result<Answer, Failure>;
 }
 
-/// The production transport over `reqwest`. A redirect is never followed.
 pub struct HttpTransport {
     client: reqwest::Client,
 }
@@ -220,8 +190,6 @@ impl Transport for HttpTransport {
             .body(string::utf8(&json::stringify(
                 &body.to_json(endpoint.protocol),
             )));
-        // The wire protocol decides the auth headers: OpenAI relays take a bearer token,
-        // Anthropic-compatible ones the `x-api-key` pair.
         request = match endpoint.protocol {
             Protocol::Openai => {
                 request.header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"))
@@ -251,8 +219,6 @@ impl Transport for HttpTransport {
     }
 }
 
-/// The transport of a gateway whose HTTP client could not be built: every attempt fails as
-/// `translation_unavailable`, so each request forwards its original text.
 pub struct Offline;
 
 #[async_trait]
@@ -267,24 +233,18 @@ impl Transport for Offline {
     }
 }
 
-/// One call of the backend.
 #[derive(Clone, Copy)]
 pub struct Call<'a> {
     pub mode: Mode,
     pub text: &'a [u16],
-    /// The provider key, sent as a bearer token and never logged.
     pub key: &'a str,
-    /// The subject of the request: the assistant reply instead of the current prompt.
     pub reply: bool,
 }
 
-/// `remaining(budget)` on the shared clock.
 pub(crate) fn remaining(budget: &Mutex<Budget>) -> Result<u64, TranslationError> {
     remaining_ms(&budget.lock(), now_ms())
 }
 
-/// `requestDeepSeek`: translate `call.text`, retrying stalls and transient failures while the
-/// configuration (or the budget) allows it. Operator and quality faults are never retried.
 pub async fn request(
     transport: &dyn Transport,
     call: Call<'_>,
@@ -302,8 +262,7 @@ pub async fn request(
         instructions: instructions(call.mode, call.reply, meta.validator),
         text: call.text.to_vec(),
     };
-    // Each attempt gets its own timeout so a stalled first attempt can still be retried. A shared
-    // deadline made `max_retries` unreachable for stalls.
+    // Give each attempt its own timeout so a stalled first attempt can still be retried.
     let mut n: u32 = 0;
     loop {
         if cancel.is_cancelled() {
@@ -333,7 +292,6 @@ pub async fn request(
         let mut answer = match answer {
             Ok(answer) => answer,
             Err(failure) => {
-                // Stall or transport failure: retry while attempts remain.
                 if last {
                     return Err(TranslationError::new(if failure.timed_out {
                         "translation_timeout"
@@ -352,8 +310,6 @@ pub async fn request(
                 .take()
                 .ok_or_else(|| invalid("translation_response_parse"))?;
             add_tokens(meta, &data);
-            // The wire protocol decides where the translation lives in the payload and which
-            // finish marker means it completed.
             return match read_content(&data, endpoint.protocol) {
                 Answered::Truncated => Err(invalid("translation_response_truncated")),
                 Answered::Unrecognised => Err(invalid("translation_response_parse")),
@@ -383,10 +339,6 @@ pub async fn request(
     }
 }
 
-/// `Number(data?.usage?.prompt_tokens) || 0`, summed over every attempt. Anthropic names its
-/// usage fields `input_tokens`/`output_tokens` where OpenAI says `prompt_tokens`/
-/// `completion_tokens`; a custom endpoint may report either shape, so both are read and
-/// whichever is present wins.
 fn add_tokens(meta: &Meta, data: &Value) {
     let field = |anthropic: &str, openai: &str| {
         let n = data
@@ -408,20 +360,14 @@ fn add_tokens(meta: &Meta, data: &Value) {
     );
 }
 
-/// What a successful response carries, protocol-shaped.
 #[derive(Clone, Debug, PartialEq)]
 enum Answered {
-    /// The provider reports the answer was cut short: never use a partial translation.
     Truncated,
-    /// A well-formed answer with no usable text.
     Empty,
-    /// The payload is not the shape the protocol promises.
     Unrecognised,
-    /// The translation.
     Text(JsString),
 }
 
-/// The translated text of a successful response, protocol-shaped.
 fn read_content(data: &Value, protocol: Protocol) -> Answered {
     match protocol {
         Protocol::Openai => {
@@ -434,7 +380,6 @@ fn read_content(data: &Value, protocol: Protocol) -> Answered {
                 return Answered::Truncated;
             }
             if !finish.is_some_and(|f| string::eq_str(f, "stop")) {
-                // A finish marker the protocol does not promise: the payload is unrecognised.
                 return Answered::Unrecognised;
             }
             let content = choice
@@ -443,12 +388,10 @@ fn read_content(data: &Value, protocol: Protocol) -> Answered {
                 .and_then(Value::as_str);
             match content {
                 Some(content) if !string::is_blank(content) => Answered::Text(content.to_vec()),
-                // Blank or missing: a well-formed answer with nothing usable.
                 _ => Answered::Empty,
             }
         }
         Protocol::Anthropic => {
-            // A truncated Messages response reports `stop_reason: "max_tokens"`.
             if data
                 .get_str("stop_reason")
                 .is_some_and(|r| string::eq_str(r, "max_tokens"))
@@ -479,8 +422,6 @@ fn read_content(data: &Value, protocol: Protocol) -> Answered {
     }
 }
 
-/// `retry-after` in milliseconds: a number of seconds, or an HTTP date relative to now. `0` when
-/// the header is unusable.
 fn retry_after_ms(hint: &str) -> f64 {
     if SECONDS.test(&string::w(hint)) {
         return json::to_number(&Value::String(string::w(hint))) * 1000.0;
@@ -491,8 +432,6 @@ fn retry_after_ms(hint: &str) -> f64 {
     until as f64
 }
 
-/// The pause before the next attempt. Under a budget the retry comes out of the budget's single
-/// retry and must leave a second of margin, so a long `retry-after` degrades instead of waiting.
 type RunningPiece<'a> = Pin<Box<dyn Future<Output = Result<(), TranslationError>> + Send + 'a>>;
 
 async fn pause(
@@ -528,9 +467,6 @@ async fn pause(
     cancel.sleep(wait as u64).await
 }
 
-/// `translatePieces`: at most two requests in flight over one cursor and one budget, each piece
-/// checked on its own. Either every piece passes or nothing is used; the first failure stops the
-/// other request in flight.
 pub async fn translate_pieces<F, Fut>(
     pieces: &[Piece],
     budget: &Mutex<Budget>,
@@ -589,20 +525,18 @@ where
         Box::pin(worker(pieces, budget, &stop, &cursor, &outputs, &request))
     };
     let mut pending: Vec<RunningPiece<'_>> = (0..pieces.len().min(2)).map(|_| run()).collect();
-    // Dropping the futures left after a failure cancels their requests in flight.
+    // Dropping remaining futures on error cancels in-flight requests.
     while !pending.is_empty() {
         let (result, _finished, rest) = select_all(pending).await;
         pending = rest;
         result?;
     }
-    // The workers borrow `outputs`; they are gone before it is read.
     drop(pending);
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
     remaining(budget)?;
-    // Providers trim each result. Restore English sentence spacing only at an unspaced join, never
-    // next to a protected marker or a line break.
+    // Restore English sentence spacing at unspaced joins after provider trimming.
     let mut outputs = outputs.into_inner();
     let space = string::w(" ");
     for i in 1..outputs.len() {
@@ -621,45 +555,34 @@ where
 
 #[cfg(test)]
 pub(crate) mod mock {
-    //! `fetchImpl` of the #4058 tests: a scripted transport that records every request.
-
     use std::collections::VecDeque;
     use std::sync::Arc;
     use std::time::Duration;
 
     use super::*;
 
-    /// What the scripted transport answers to one request.
     #[derive(Clone)]
     pub(crate) enum Step {
-        /// `finish_reason: "stop"`.
         Ok(&'static str),
         Finish {
             content: &'static str,
             finish: &'static str,
         },
-        /// `finish_reason: "stop"` with a computed content.
         Text(JsString),
         Status(u16),
-        /// `429` with a `retry-after` header.
         Limited(&'static str),
-        /// HTTP 200 with a body that is not JSON.
         NotJson,
-        /// Answers after `ms`: a slow provider.
         Delayed {
             ms: u64,
             content: JsString,
             finish: Option<&'static str>,
         },
-        /// Never answers: the attempt runs into its timeout.
         Stall,
     }
 
     #[derive(Clone, Debug)]
     pub(crate) struct Recorded {
-        /// The endpoint the request went to.
         pub endpoint: Endpoint,
-        /// The bearer token of the request.
         pub key: String,
         pub body: Body,
     }
@@ -679,7 +602,6 @@ pub(crate) mod mock {
             })
         }
 
-        /// One step per request, in order.
         pub fn scripted(steps: impl IntoIterator<Item = Step>) -> Arc<Self> {
             let steps = Mutex::new(steps.into_iter().collect::<VecDeque<_>>());
             Self::new(move |_call, _body| steps.lock().pop_front().unwrap_or(Step::Status(500)))
@@ -689,7 +611,6 @@ pub(crate) mod mock {
             self.calls.lock().clone()
         }
 
-        /// What the provider was asked to translate, per request.
         pub fn sent(&self) -> Vec<String> {
             self.calls()
                 .iter()
@@ -749,7 +670,6 @@ pub(crate) mod mock {
         }
     }
 
-    /// The usage of the #4058 fixture: six prompt tokens, two completion tokens.
     fn ok(content: &str, finish: Option<&str>) -> Result<Answer, Failure> {
         let mut message = Object::new();
         message.set("content", Value::String(string::w(content)));
@@ -835,7 +755,6 @@ mod tests {
         );
     }
 
-    /// The translation of an `Answered`, for assertions.
     fn answered_text(answered: Answered) -> Option<JsString> {
         match answered {
             Answered::Text(text) => Some(text),
@@ -843,7 +762,6 @@ mod tests {
         }
     }
 
-    /// An Anthropic Messages response for `read_content` fixtures.
     fn messages_answer(stop_reason: &str, texts: &[&str]) -> Value {
         let mut answer = Object::new();
         answer.set("stop_reason", Value::str(stop_reason));
@@ -862,8 +780,6 @@ mod tests {
 
     #[test]
     fn an_anthropic_answer_is_read_from_its_content_blocks() {
-        // end_turn + text blocks: the translation; max_tokens: truncated; other stop reasons
-        // and blank payloads follow the OpenAI semantics.
         let ok = messages_answer("end_turn", &["Continue ", "working"]);
         assert_eq!(
             string::lossy(&answered_text(read_content(&ok, Protocol::Anthropic)).unwrap()),
@@ -956,7 +872,6 @@ mod tests {
             assert_eq!(error.reason, reason);
             assert_eq!(transport.calls().len(), 1, "never retried: {reason}");
             assert_eq!(transport.calls()[0].key, "fixture-secret");
-            // The builtin configuration keeps its endpoint.
             assert_eq!(transport.calls()[0].endpoint, Endpoint::builtin());
         }
     }

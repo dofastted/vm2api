@@ -1,6 +1,3 @@
-//! Unified per-account format-preserving 8-round Feistel anonymization for
-//! Anthropic/OpenAI tool IDs (`src/lib/identity/tool-id-mapping.mjs`).
-
 use crate::crypto_util::{
     BigUint, hex_decode_32, hex_encode_lower, hkdf_sha256_32, hmac_sha256, sha256,
 };
@@ -26,7 +23,6 @@ const BASE62_ALPHABET: &[u8; 62] =
     b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const BASE62_RADIX: u128 = 62;
 const BASE62_HALF_LEN: usize = 11;
-/// 62^11 = 52_036_560_683_837_093_888
 const BASE62_HALF_MOD: u128 = 52_036_560_683_837_093_888;
 const BASE62_TAIL_MOD: u32 = 62;
 const FEISTEL_ROUNDS: usize = 8;
@@ -39,7 +35,6 @@ static FALLBACK_TOOLU_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 pub const USE_BLOCK_TYPES: &[&str] = &["tool_use", "server_tool_use", "mcp_tool_use"];
 
-/// Returns true iff `id` strictly matches Anthropic's `^srvtoolu_[a-zA-Z0-9_]+$` constraint.
 #[inline]
 pub fn is_valid_anthropic_server_tool_use_id(id: &str) -> bool {
     id.strip_prefix("srvtoolu_").is_some_and(|rest| {
@@ -47,8 +42,6 @@ pub fn is_valid_anthropic_server_tool_use_id(id: &str) -> bool {
     })
 }
 
-/// Deterministically normalizes a non-empty `server_tool_use.id` into Anthropic's
-/// `^srvtoolu_[a-zA-Z0-9_]+$` format (`None` when `raw` is empty/whitespace).
 pub fn normalize_anthropic_server_tool_use_id(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -61,8 +54,6 @@ pub fn normalize_anthropic_server_tool_use_id(raw: &str) -> Option<String> {
     Some(format!("srvtoolu_{}", hex_encode_lower(&digest[..12])))
 }
 
-/// Returns true iff `ty` is an Anthropic server-side `*_tool_result` (or `advisor_redacted_result`)
-/// block paired with a `server_tool_use.id`.
 #[inline]
 pub fn is_anthropic_server_tool_result_type(ty: &str) -> bool {
     matches!(
@@ -87,17 +78,12 @@ fn base62_digit(b: u8) -> Option<u8> {
     }
 }
 
-/// Derive a 32-byte key from an account identifier and pepper via HKDF-SHA256
-/// (matches `deriveAccountToolIdKey` in `tool-id-mapping.mjs`).
-/// Maximum wire-safe tool name length before deterministic short-hash compaction
-/// (leaves room for upstream namespace/prefix ceilings such as Anthropic 64B / Codex 64B).
+/// Leaves headroom under upstream 64-byte tool-name ceilings (Anthropic / Codex).
 pub const MAX_CANONICAL_WIRE_TOOL_NAME_LEN: usize = 59;
 
-/// Maximum length accepted by Codex OAuth for tool `call_id` fields (`codex-proxy-rs/compat/chat.rs`).
+/// Maximum `call_id` length accepted by Codex OAuth.
 pub const MAX_CODEX_CALL_ID_LEN: usize = 64;
 
-/// Deterministically shortens an overlong `call_id` (`len > 64 && chars > 64`) to a Codex-safe
-/// `call_<sha256_hex>` identifier (`<= 64` ASCII bytes), avoiding collisions with `used`.
 pub fn shorten_codex_call_id(raw: &str, used: &mut std::collections::HashSet<String>) -> String {
     let digest = crate::crypto_util::sha256(raw.as_bytes());
     let mut base = String::with_capacity(5 + 64);
@@ -117,7 +103,6 @@ pub fn shorten_codex_call_id(raw: &str, used: &mut std::collections::HashSet<Str
     candidate
 }
 
-/// True when `name` already fits within `max_len` and contains only `[A-Za-z0-9_-]`.
 #[inline]
 pub fn is_valid_canonical_wire_tool_name(name: &str, max_len: usize) -> bool {
     !name.is_empty()
@@ -127,11 +112,6 @@ pub fn is_valid_canonical_wire_tool_name(name: &str, max_len: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Saltless deterministic short-hash mapper for tool names exceeding `max_len` (default 59)
-/// or containing characters outside `[A-Za-z0-9_-]`.
-/// Produces `<clean_prefix>__<12hex>` (with deterministic `_2`, `_3` collision disambiguation
-/// when `used_names` is supplied) so callers can register `(raw_name, mapped)` into `AttemptIdMap`
-/// for lossless bidirectional round-tripping across request/response/history turns.
 pub fn map_long_or_invalid_tool_name(
     raw_name: &str,
     max_len: usize,
@@ -191,7 +171,6 @@ pub fn map_long_or_invalid_tool_name(
     candidate
 }
 
-/// Derive a 64-char hex seed string for a slot (matches `resolveSlotToolIdSeed`).
 pub fn resolve_slot_tool_id_seed(
     profile_seed: Option<&str>,
     account_id: Option<&str>,
@@ -223,7 +202,6 @@ pub fn resolve_slot_tool_id_seed(
     Some(hex_encode_lower(&derived))
 }
 
-/// Normalize a seed string into a 32-byte key buffer (matches `seedBuffer`).
 pub fn seed_to_key(seed: &str) -> Option<[u8; 32]> {
     let clean = seed.trim();
     if clean.is_empty() {
@@ -549,7 +527,6 @@ fn transform_tool_use_id_uncached(key: &[u8; 32], raw_id: &str, encrypt: bool) -
     )
 }
 
-/// Forward-map a canonical/public `tool_use.id` into the target account's Feistel space.
 pub fn map_tool_use_id_for_account(seed: &str, tool_id: &str) -> String {
     match seed_to_key(seed) {
         Some(key) => transform_tool_use_id(&key, tool_id, true),
@@ -557,7 +534,6 @@ pub fn map_tool_use_id_for_account(seed: &str, tool_id: &str) -> String {
     }
 }
 
-/// Reverse-map an upstream account's `tool_use.id` back into canonical/public ID space.
 pub fn unmap_tool_use_id_from_account(seed: &str, upstream_tool_id: &str) -> String {
     match seed_to_key(seed) {
         Some(key) => transform_tool_use_id(&key, upstream_tool_id, false),
@@ -675,8 +651,6 @@ pub fn rewrite_safeguard_tool_ids_in_place(
     changed
 }
 
-/// Reverse-map tool IDs inside a single parsed SSE event JSON object in-place
-/// (supports both Feistel seed decryption and explicit `id_map` overrides).
 pub fn restore_tool_ids_in_event(
     event: &mut Value,
     feistel_seed: Option<&str>,

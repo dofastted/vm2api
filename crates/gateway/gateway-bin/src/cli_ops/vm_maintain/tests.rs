@@ -91,7 +91,6 @@ fn a_repaired_but_deferred_slot_still_shows_why() {
              Rerun: docker exec vm2api-blue /opt/vm2api/image-bin/kin-gateway vm-maintain --apply --components=disk --ids=vm-a-01"
         ]
     );
-    // Deferred is not a failure.
     assert_eq!(exit_code(&cli, &report), 0);
 
     let old_runner = json!({ "planned_actions": ["grow_disk"],
@@ -126,7 +125,6 @@ fn outcomes_and_exit_codes_follow_node() {
     assert_eq!(exit_code(&strict, &drift), 2);
     let apply = parse(&args(&["--apply", "--strict"]), &env).unwrap();
     assert_eq!(exit_code(&apply, &drift), 0);
-    // A failed fleet component counts even when every slot row is fine.
     let mut fine = vec![row("a", json!([]), json!([]), false, true)];
     let summary = summarize(
         &mut fine,
@@ -135,7 +133,6 @@ fn outcomes_and_exit_codes_follow_node() {
     assert_eq!(summary["failed"], 2);
 }
 
-/// A project root with legacy KVM records, removed on drop.
 struct Root(PathBuf);
 
 impl Root {
@@ -179,8 +176,6 @@ impl Drop for Root {
     }
 }
 
-/// `/health` 200; each slot answers by its id: `slow` never in time, `starting` is unwired once,
-/// `gone` was deleted, `broken` fails, anything else reports healthy.
 async fn fake_gateway() -> (String, Arc<AtomicUsize>) {
     let starts = Arc::new(AtomicUsize::new(0));
     let seen = starts.clone();
@@ -298,7 +293,6 @@ async fn offline_repairs_records_only() {
     assert_eq!(std::fs::read(qcow2).unwrap().len(), 72);
     assert_eq!(exit_code(&cli, &report), 0);
 
-    // A running control plane owns the records.
     let (base, _) = fake_gateway().await;
     let env = live_env(&base);
     let error = execute(&cli, &env).await.unwrap_err();
@@ -344,15 +338,12 @@ fn panel_address_follows_the_listener_unless_overridden() {
     assert_eq!(Gateway::new(&env).unwrap().base, "http://localhost:9001");
 }
 
-/// `SlotEnv::from_process` only snapshots slot keys: the key, port and timeouts of the CLI must
-/// come from the process environment all the same.
 #[test]
 fn the_process_environment_reaches_the_cli() {
     let env = cli_env(|key| Some(format!("value-of-{key}")));
     for key in CLI_ENV_KEYS {
         assert_eq!(env.trimmed(key), format!("value-of-{key}"), "{key}");
     }
-    // Every key the code reads through `env` is one `cli_env` or the slot layer captures.
     let source = include_str!("../vm_maintain.rs");
     for call in ["trimmed(\"", "get_or_empty(\"", "millis(env, \""] {
         for tail in source.split(call).skip(1) {

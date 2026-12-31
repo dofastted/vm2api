@@ -1,7 +1,3 @@
-//! Port of `slotgate/codex.go`. ABI 1 loads the first usable account for each
-//! inference: read the same file after dialing the slot, without forwarding
-//! credentials over the tunnel.
-
 use base64::Engine as _;
 use base64::alphabet::URL_SAFE;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
@@ -12,7 +8,6 @@ use std::path::Path;
 
 const LIMIT: u64 = 1 << 20;
 
-/// Go's `base64.RawURLEncoding`: no padding, trailing bits not checked.
 const JWT_BASE64: GeneralPurpose = GeneralPurpose::new(
     &URL_SAFE,
     GeneralPurposeConfig::new()

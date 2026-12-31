@@ -1,19 +1,3 @@
-//! P6 slot-route runtimes, the cluster migration runner, and the backup restore hook.
-//!
-//! Ported from `vm2d/src/wire/p6.rs` onto `kin-gateway`'s shared `SchedulerEngine`,
-//! `GatewayStore`, `PolicyStore`, `GptPolicyCache`, and `HostCredentialsService`:
-//! - [`HostPatchRuntime`]: implements `SlotPatchRuntime` with real `resolve_model` (delegated to
-//!   `PolicyStore` + `GptPolicyCache`), real `sync_auth_scheme` (updates slot worker credentials
-//!   under `RefreshCoordinator::with_slot_turn` and pushes via `HostCredentialsService`),
-//!   `project_kernel_config`, `push_live_timezone`, `timezone_from_exit`, `proxy_row`, AFO,
-//!   supplier tags, and scheduler resync.
-//! - [`HoldsMigrationWatchdog`] + [`EngineDrain`] + [`migrations`]: `VmStoreMigrations` over
-//!   `NodeMigrationOps` + `LifecycleBootPort` (falling back to `UnwiredMigrations` when the
-//!   cluster node runtime is absent).
-//! - [`FullReload`]: `backupService.onRestored` — reloads proxy pool, host stores, kernel routing,
-//!   slot mirror, `vm2-store` + `GatewayStore` Redis/L1 caches, `RoutingRuntime`, and resyncs
-//!   scheduler topology.
-
 use crate::cp_routes::codex_cred_runtime::GptPolicyCache;
 use crate::cp_wire::host::HostPlane;
 use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
@@ -29,8 +13,6 @@ use vm2_slot::exit_control::SlotRecords as _;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
 
-/// P6 `SlotPatchRuntime` wired to `HostPlane`, `PolicyStore`, `GptPolicyCache`, and
-/// `HostCredentialsService`.
 pub struct HostPatchRuntime {
     pub host: Arc<HostPlane>,
     pub slots: Arc<SlotPlane>,
@@ -43,11 +25,6 @@ pub struct HostPatchRuntime {
 }
 
 impl HostPatchRuntime {
-    /// `syncCodexProxyIdentityAndKernel({ vmId, proxyId })` (panel-routes.mjs:703) after a Codex
-    /// slot's exit changed: `syncUnifiedIdentityNetwork` of `data/computers/<id>` (request IP and
-    /// geo of the new exit, when the slot has a computer profile), then
-    /// `upsertSharedCodexAccount` so the kernel's `AccountEnv` carries the new proxy. Both are
-    /// warn-only like Node: the exit is already bound.
     async fn sync_codex_exit(&self, vm_id: &str, proxy_id: &str, row: Option<&JsObject>) {
         let dir = self
             .host
@@ -291,8 +268,6 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
         vm2_kernelops::install::InstallOps::write_kernel_config(&ops, vm).is_ok()
     }
 
-    /// `pushLiveSlotTimezoneSync(projectRoot, vm, null, {})`: only a running custom KVM guest is
-    /// touched; legacy 9p / Docker slots answer `not_custom_kvm` like Node.
     async fn push_live_timezone(&self, vm: &Value) {
         let r = vm2_slot::slot_agent::push_live_slot_timezone_sync(
             &self.host.project_root,
@@ -477,7 +452,6 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
                     }
                 }
 
-                // Follow proxy geo timezone before reloading a running slot (unless pinned manually).
                 let follow_tz =
                     pool_config.get("follow_proxy_timezone") != Some(&JsValue::Bool(false));
                 if follow_tz {
@@ -512,9 +486,6 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
                     }
                 }
 
-                // `syncCodexProxyIdentityAndKernel` (panel-routes.mjs:703): the Codex slot's Linux
-                // computer identity follows the new exit, and the shared kernel account is
-                // re-registered with it (a stopped slot is not reloaded below).
                 if is_codex {
                     self.sync_codex_exit(vm_id, &bound_id, bound_row.as_ref())
                         .await;
@@ -697,9 +668,6 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
     }
 }
 
-// ----------------------------------------------------------------------------- migrations
-
-/// Watchdog holds of a migration on `vm2_slotjobs::common::Holds`.
 pub struct HoldsMigrationWatchdog(pub Arc<vm2_slotjobs::common::Holds>);
 
 impl vm2_cluster::migration::MigrationWatchdog for HoldsMigrationWatchdog {
@@ -712,7 +680,6 @@ impl vm2_cluster::migration::MigrationWatchdog for HoldsMigrationWatchdog {
     fn reset(&self, _vm_id: &str) {}
 }
 
-/// In-flight requests of a slot from the shared `SchedulerEngine` (both Claude and Codex slots).
 pub struct EngineDrain(pub Arc<SchedulerEngine>);
 
 impl vm2_cluster::migration::DrainSource for EngineDrain {
@@ -723,8 +690,6 @@ impl vm2_cluster::migration::DrainSource for EngineDrain {
     }
 }
 
-/// `PanelState::migrations` gate sharing the same [`vm2_cluster::migration::Migrations`] registry
-/// as [`vm2_panel::handlers::cluster_manager::VmStoreMigrations`].
 pub struct VmStoreMigrationGate {
     pub store: Arc<vm2_slot::vm_file::VmStore>,
     pub registry: Arc<vm2_cluster::migration::Migrations>,
@@ -737,8 +702,6 @@ impl vm2_panel::services::MigrationGate for VmStoreMigrationGate {
     }
 }
 
-/// `MigrationRunner` for the cluster routes (`VmStoreMigrations` when cluster node runtime is
-/// present, falling back to `UnwiredMigrations`).
 pub fn migrations(
     plane: &SlotPlane,
     engine: Arc<SchedulerEngine>,
@@ -815,12 +778,6 @@ pub fn migrations(
     })
 }
 
-// ----------------------------------------------------------------------------- restore hook
-
-/// `backupService.onRestored`: reloads proxy pool, settings-backed host stores, kernel routing,
-/// PG `vms` mirror (pending deletes stay deleted), `vm2-store` + `GatewayStore` L1/Redis caches,
-/// `RoutingRuntime`, `RestoreHot` (logging/retention/gate rebuild), and triggers scheduler
-/// topology resync.
 pub struct FullReload {
     pub store: vm2_store::Store,
     pub gateway_store: Arc<gateway_store::GatewayStore>,

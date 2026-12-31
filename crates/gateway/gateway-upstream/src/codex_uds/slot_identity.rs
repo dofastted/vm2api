@@ -1,12 +1,8 @@
-//! Codex slot identity resolution and envelope option injection.
-
 use gateway_platform::codex_oauth::{
     CodexKernelEnvelope, DEFAULT_CODEX_ORIGINATOR, inject_codex_client_metadata,
 };
 use std::path::Path;
 
-/// Resolved Codex slot identity derived from `<project_root>/data/computers/<account_ref>/computer-profile.json`
-/// (1:1 with `codex-kernel-supervisor.mjs:resolveCodexIdentity` & `codex-kernel-client.mjs:prepareCodexEnvelope`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedCodexSlotIdentity {
     pub device_id: Option<String>,
@@ -50,7 +46,6 @@ fn normalize_codex_distro_id(raw: Option<&str>) -> Option<&'static str> {
 
 fn normalize_codex_version_id(raw: Option<&str>, distro_id: &str) -> String {
     if let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) {
-        // Match leading numeric semantic version (`^\d+(?:\.\d+){0,2}`) just like Node `normalizeSemanticVersionId`.
         let mut collected: Vec<&str> = Vec::new();
         for part in s.split('.') {
             if collected.len() >= 3 || part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit())
@@ -230,9 +225,6 @@ fn derive_identity_from_computer_profile(
     })
 }
 
-/// Resolve a Codex slot's `client_environment`, `telemetry_runtime`, and `installation_id`
-/// from `<project_root>/data/computers/<account_ref>/computer-profile.json` (with fallback to
-/// `vms/<account_ref>/run/codex-installation-id` and `vms/<account_ref>.json`).
 pub fn resolve_codex_slot_identity(
     project_root: &Path,
     account_ref: &str,
@@ -266,7 +258,6 @@ pub fn resolve_codex_slot_identity(
         }
     }
 
-    // Legacy Docker/KVM fallback: no unified computer-profile.json, check vm.json guest runtime + installation_id.
     let vm = read_vm_record_json(project_root, slot_id);
     let telemetry_runtime = vm.as_ref().and_then(|v| {
         let rt = v.get("runtime")?.as_object()?;
@@ -309,9 +300,6 @@ pub fn resolve_codex_slot_identity(
     })
 }
 
-/// Inject missing `options.{client_environment, telemetry_runtime}` into `envelope` without
-/// overwriting caller-supplied fields or creating an empty `options` block. `installation_id`
-/// is always pinned to the slot's registered `device_id` when one is known.
 pub fn inject_codex_identity_options(
     envelope: &mut CodexKernelEnvelope,
     identity: &ResolvedCodexSlotIdentity,
@@ -323,9 +311,7 @@ pub fn inject_codex_identity_options(
     if opts.telemetry_runtime.is_none() {
         opts.telemetry_runtime = identity.telemetry_runtime.clone();
     }
-    // The slot's registered `device_id` is authoritative: the shared kernel rejects any other
-    // `installation_id` for this account with 409 `AccountIdentityMismatch`, so a gateway-synthesized
-    // id (e.g. `ensure_uuid_v4_installation_id` seeded from the slot id) must not win over it.
+    // Registered `device_id` is authoritative; shared kernel rejects any other `installation_id` with 409 `AccountIdentityMismatch`.
     if let Some(registered) = identity.device_id.as_ref() {
         opts.installation_id = Some(registered.clone());
         if opts.client_features == Some(true) {

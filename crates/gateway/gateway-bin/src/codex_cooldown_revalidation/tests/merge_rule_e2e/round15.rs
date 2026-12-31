@@ -212,7 +212,6 @@ pub(super) async fn recreate(
     let (store, _) = round14::restricted(pg, &old, false).await;
     let root = &rt.project_root;
     write_vm(root, &old);
-    // Completed deletion removes the VM and runtime but retains the revision and P/H.
     std::fs::remove_file(root.join("vms/vm-test.json")).unwrap();
     let _ = pg
         .codex_slot_runtime()

@@ -23,8 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-// A zero window revokes the idle start, even when a racing release sampled a
-// later timestamp than config sync. Widening must never extend an existing seat.
+// A zero window revokes idle start even on a racing release; widening never extends an existing seat.
 fn bounded_idle_deadline(
     pool: Option<&PoolConfig>,
     sticky: bool,
@@ -237,13 +236,7 @@ enum TelemetryIngress<'a> {
 }
 
 impl SchedulerEngine {
-    /// Populate `SchedulerEngine` topology directly from PG18 (`scheduler_pools`,
-    /// `scheduler_pool_members`, `proxies`, `RuntimeViewStore`) before hosted Node pushes
-    /// `/internal/v1/bootstrap`.
-    ///
-    /// Keeps `config_version = 0` and `control_plane_bootstrapped = false` so hosted Node's first
-    /// `/internal/v1/bootstrap` or `/internal/v1/config/sync` (`config_version >= 1`) takes over
-    /// seamlessly, and refuses to overwrite once control-plane bootstrap has landed.
+    /// Keeps `config_version = 0` and `control_plane_bootstrapped = false` so control-plane bootstrap takes over seamlessly.
     pub fn hydrate_topology_from_db(&self, mut snapshot: ConfigSnapshot) -> bool {
         if self.control_plane_bootstrapped.load(Ordering::Acquire) {
             return false;
@@ -292,9 +285,6 @@ impl SchedulerEngine {
         true
     }
 
-    /// Returns `true` when `node_key`'s CRAG side is disabled in `base_snapshot` or has
-    /// `crag_license_ok == false` / `schedulable == false` (and was only admitted because an
-    /// external overlay bypassed CRAG gates for non-CRAG transports like `google_ai_plan`).
     pub fn is_node_crag_unavailable(&self, node_key: &str) -> bool {
         let snap = self.config.load();
         if snap.is_overlay_reenabled(node_key) {
@@ -309,8 +299,6 @@ impl SchedulerEngine {
         false
     }
 
-    /// Returns `false` when `node_key`'s live runtime state is hard-unavailable
-    /// (permanent ban, `!effective_schedulable()`, `!proxy_ready`, or `!effective_crag_license_ok()`).
     pub fn is_node_effectively_schedulable(&self, node_key: &str) -> bool {
         let Some(rt) = self.nodes.get(node_key) else {
             return true;
@@ -322,9 +310,6 @@ impl SchedulerEngine {
             && st.effective_crag_license_ok()
     }
 
-    /// The health verdict has let this Google account in: its credential works, even while a
-    /// quota or a cooldown holds it back right now. Unlike [`Self::is_node_effectively_schedulable`]
-    /// it does not flip with short limits. Accounts without a verdict count as working.
     pub fn is_gemini_account_verified(&self, node_key: &str) -> bool {
         let Some(rt) = self.nodes.get(node_key) else {
             return true;
@@ -359,14 +344,6 @@ impl SchedulerEngine {
         newly_unavail
     }
 
-    /// Overlay standalone Rust-owned nodes (e.g. Google AI Plan standalone accounts) on top of
-    /// the current topology WITHOUT touching `config_version` or `control_plane_bootstrapped`.
-    ///
-    /// - Preserves Node control-plane `config_version` monotonicity (`bootstrap` & `sync_config`
-    ///   automatically re-apply all registered external overlays atomically).
-    /// - Removes deleted standalone nodes immediately and evicts their sticky bindings.
-    /// - Marks `bootstrapped = true` when at least one overlay node exists so standalone-only
-    ///   gateways can serve traffic without CRAGGemini or hosted Node.
     pub fn sync_external_nodes(
         &self,
         namespace: &str,
@@ -376,10 +353,6 @@ impl SchedulerEngine {
         self.sync_external_nodes_with_augments(namespace, nodes, Vec::new(), pool_ids)
     }
 
-    /// Version-neutral external topology overlay supporting both standalone nodes (`nodes`) and
-    /// existing-node augmentations (`augments`, e.g. advertising Google AI Plan models and
-    /// bypassing CRAG-side disable/license gates on explicitly `google_ai_plan`-routed shared
-    /// accounts without mutating `config_version` or `control_plane_bootstrapped`).
     pub fn sync_external_nodes_with_augments(
         &self,
         namespace: &str,
@@ -490,8 +463,6 @@ impl SchedulerEngine {
         true
     }
 
-    /// `/internal/v1/bootstrap`: Full warm-up, orphan epoch lease reaping (also releasing
-    /// associated SessionGates!), sticky/penalty/telemetry hydration.
     pub fn bootstrap(&self, mut req: BootstrapRequest) -> BootstrapResponse {
         let now = self.now_ms();
         if let Some(ver) = req.config_version {
@@ -499,7 +470,6 @@ impl SchedulerEngine {
         }
         let config_version = req.config_snapshot.config_version;
 
-        // 1. Reap ALL orphan leases belonging to any previous controller_epoch!
         let orphan_ids: Vec<LeaseId> = self
             .leases
             .iter()
@@ -513,7 +483,6 @@ impl SchedulerEngine {
             }
         }
 
-        // 2. Store role, epoch, node states, and compiled snapshot (preserving external overlays)
         *self.role.lock() = req.role;
         self.events.set_epoch(&req.controller_epoch);
 
@@ -560,10 +529,8 @@ impl SchedulerEngine {
         }
         let _ = self.sync_overlay_runtime_flags(&bypass_crag_license_nodes);
 
-        // 3-4. Session state was applied with the snapshot under the topology lock.
         let penalties_loaded = self.hydrate_penalties(&req.active_penalties, now);
 
-        // 5. Hydrate initial telemetry
         let snap_ref = self.config.load();
         let mut telemetry_loaded = 0usize;
         for upd in &req.initial_telemetry {
@@ -589,12 +556,9 @@ impl SchedulerEngine {
             telemetry_loaded += 1;
         }
 
-        // 6. Hydrate persisted daily session creations (cross-day session continuation)
         self.daily_ledger
             .hydrate_creations(&req.daily_session_creations, &daily_tz, now);
 
-        // 6b. Hydrate long-lived credential health states (no delta emit, no breaker incident)
-        //     and replay active Enforce verdicts onto every active node before Step 7 eviction.
         self.health_tracker
             .hydrate(&req.credential_health_states, now);
         for node in &snap_ref.raw.nodes {
@@ -606,8 +570,6 @@ impl SchedulerEngine {
             );
         }
 
-        // 7. Match the live release path. A transient 5xx blocks dispatch,
-        // but cannot invalidate unrelated parents on a repeated bootstrap.
         let mut evict_nodes: SmallVec<[(NodeKey, UnbindScope); 8]> = SmallVec::new();
         self.route_hints.retain(|key, row| {
             snap_ref.get_pool(&key.pool_id).is_some_and(|pool| {
@@ -671,7 +633,6 @@ impl SchedulerEngine {
         }
     }
 
-    /// Load routing hints, penalties and outbound reset watermarks at startup or promotion.
     pub fn hydrate_persisted_state(
         &self,
         active_sticky_bindings: &[StickyBindingDto],
@@ -684,9 +645,7 @@ impl SchedulerEngine {
         (loaded, self.hydrate_penalties(active_penalties, now))
     }
 
-    // 008 rows have no caller or lease identity. A replay must never publish
-    // parents, seat indexes, recent activity, or overwrite live bindings.
-    // `restore_session_sticks` hands each row to its session when it returns.
+    // Legacy rows lack caller/lease identity; never publish parents, seat indexes, or overwrite live bindings.
     fn load_route_hints(&self, bindings: &[StickyBindingDto], now: u64) -> usize {
         let mut loaded = 0;
         for row in bindings.iter().filter(|row| row.expires_at_ms > now) {
@@ -709,7 +668,6 @@ impl SchedulerEngine {
         loaded
     }
 
-    // Serialize topology writers through seat reconciliation.
     fn publish_and_reconcile(
         &self,
         mut indexed: IndexedSnapshot,
@@ -717,8 +675,7 @@ impl SchedulerEngine {
         record_watermark: bool,
         now: u64,
     ) -> (usize, SmallVec<[NodeKey; 8]>) {
-        // Bind under each node lock before publishing. Old snapshots must pass both
-        // the node and snapshot checks during this interval.
+        // Bind under each node lock before publishing so old snapshots pass both node and snapshot checks.
         let mut reimports = Vec::new();
         let current = self.config.load();
         for node in &indexed.raw.nodes {
@@ -769,7 +726,7 @@ impl SchedulerEngine {
         }
         indexed.inherit_node_generations(&current);
         let previous = self.config.swap(Arc::new(indexed));
-        // A probe must see the published grant or its answer will be rejected as stale.
+        // Publish the grant before starting probes or their answers will be rejected as stale.
         if let Some(refresh) = self.codex_reimport_refresh.get() {
             for (id, grant) in reimports {
                 refresh(id, grant);
@@ -884,7 +841,6 @@ impl SchedulerEngine {
         penalties_loaded
     }
 
-    /// Hydrate persisted `vm_daily_session_creations` rows directly from DB without marking dirty.
     pub fn hydrate_daily_session_creations(
         &self,
         creations: &[scheduler_proto::DailySessionCreationDto],
@@ -901,8 +857,6 @@ impl SchedulerEngine {
         self.daily_ledger.hydrate_creations(creations, tz, now)
     }
 
-    /// Resolve all configured `NodeKey`s where `session_id` was committed within the 7-day
-    /// daily-session retention window (server-verified cross-day continuation).
     pub fn continuing_node_keys_for_session(
         &self,
         session_id: &str,
@@ -940,8 +894,6 @@ impl SchedulerEngine {
         out
     }
 
-    // Bootstrap may reuse a live scheduler. Reconcile even when the controller
-    // supplied no bindings, since a node may still own seats from the old epoch.
     fn reconcile_idle_window(
         &self,
         nk: &NodeKey,
@@ -951,7 +903,6 @@ impl SchedulerEngine {
         {
             let mut st = rt.inner.lock();
             let config = self.config.load();
-            // Shorter windows take effect on existing idle seats without extending expired ones.
             let trim = |key: &ScopedSessionKey,
                         seat: &mut crate::node_state::HeldSeatEntry,
                         sticky: bool| {
@@ -997,7 +948,6 @@ impl SchedulerEngine {
         }
     }
 
-    /// `/internal/v1/config/sync`: Atomic higher-version snapshot replacement via `ArcSwap`.
     pub fn sync_config(&self, mut req: ConfigSyncRequest) -> ConfigSyncResponse {
         let now = self.now_ms();
         for node in &req.config_snapshot.nodes {
@@ -1123,10 +1073,6 @@ impl SchedulerEngine {
         }
     }
 
-    /// Mark which `NodeType`s are owned by the in-process Rust dataplane.
-    /// When a `NodeType` is dataplane-owned, non-`TelemetrySource::DataPlane` telemetry updates
-    /// are strictly filtered to control-plane static/operational facts so Node's 2s telemetry loop
-    /// can never clobber Rust-owned quota/daily_gate/busy/auth_dead runtime state.
     pub fn set_dataplane_owned_node_types(&self, types: &[NodeType]) {
         let mut mask = 0u8;
         for &nt in types {
@@ -1136,8 +1082,6 @@ impl SchedulerEngine {
             .store(mask, Ordering::Release);
     }
 
-    /// Complete the runtime identity only. The file still owns configuration
-    /// and billing, and may be mirrored after this engine has already started.
     pub fn restore_codex_binding(
         &self,
         key: &scheduler_proto::NodeKey,
@@ -1163,13 +1107,10 @@ impl SchedulerEngine {
         (self.dataplane_owned_node_types.load(Ordering::Acquire) & node_type_mask(node_type)) != 0
     }
 
-    /// `/internal/v1/nodes/telemetry`: High-frequency in-place runtime state update.
-    /// Zero `config_version` bump, zero `ArcSwap` rebuild; O(1) targeted queue wakeups.
     pub fn update_telemetry(&self, req: TelemetryBatchRequest) -> TelemetryBatchResponse {
         self.update_telemetry_from(req.source, req)
     }
 
-    /// Scoped telemetry ingress distinguishing `Full`, `ControlPlane`, and `DataPlane` writers.
     pub fn update_telemetry_from(
         &self,
         source: TelemetrySource,
@@ -1178,7 +1119,6 @@ impl SchedulerEngine {
         self.apply_telemetry_batch(source, req, self.now_ms(), TelemetryIngress::Batch)
     }
 
-    /// Passive Codex readings use the ingress clock for parsing, admission and persistence.
     pub fn update_telemetry_from_at(
         &self,
         source: TelemetrySource,
@@ -1189,13 +1129,7 @@ impl SchedulerEngine {
         self.apply_telemetry_batch(source, req, now, TelemetryIngress::Codex(grant))
     }
 
-    /// Whether `upd` is a data-plane `auth_dead` lock for a Claude slot whose attempt began
-    /// before the slot's latest OAuth rotation. Such a 401 reports the access token that
-    /// rotation replaced, not the credential now in use (#4740), so it must not install the
-    /// hard lock. The exemption only withholds a new lock; it never lifts one. Each 401 is
-    /// judged by its own attempt's start time, so an attempt on the current credential still
-    /// locks the node even while a stale attempt is in flight. A rotation time in the future
-    /// is not trusted.
+    /// Withhold a new `auth_dead` lock for attempts started before latest OAuth rotation; never lifts an existing lock.
     fn is_stale_auth_dead_observation(
         &self,
         upd: &NodeTelemetryUpdate,
@@ -1262,8 +1196,7 @@ impl SchedulerEngine {
             let guarded_upd;
             let effective_upd = if !allow_enable && health_mode == CredentialHealthMode::Enforce {
                 let mut clone = upd.clone();
-                // Strip re-enable without forcing `Some(false)`, so a `SuspectedBan` node
-                // (which keeps `schedulable == true` and relies on 5m cooldown) can recheck after 5m.
+                // Strip re-enable without forcing `Some(false)` so `SuspectedBan` nodes still recheck after 5m cooldown.
                 clone.schedulable = None;
                 clone.unschedulable_reason = None;
                 guarded_upd = clone;
@@ -1283,7 +1216,6 @@ impl SchedulerEngine {
 
             let stale_auth_dead;
             let effective_upd = if self.is_stale_auth_dead_observation(upd, source, now) {
-                // Drop only the lock fields: quota readings in the same update still apply.
                 let mut clone = upd.clone();
                 clone.schedulable = None;
                 clone.unschedulable_reason = None;

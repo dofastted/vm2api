@@ -75,7 +75,6 @@ async fn disconnect_cancels_upstream_and_releases_same_session() {
     };
     let dir = TempDir::new("nonstream");
     let (addr, mut pending, mut wired, engine, servers) = serve_requests(&pg, &dir).await;
-    // The prefix of the next request suppresses Hyper's own EOF check.
     for (extra, reset) in [
         ("", false),
         ("GET /health HTTP/1.1\r\n", false),

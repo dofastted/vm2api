@@ -6,8 +6,6 @@ const OTHER: &str = "22222222-2222-4222-8222-222222222222";
 const ACCOUNT: &str = "33333333-3333-4333-8333-333333333333";
 const SESSION_HEADER: &str = "x-claude-code-session-id";
 
-// The loopback lab either accepts an actual kernel envelope or serves Messages
-// directly. Never forward the internal hop token to either HTTP endpoint.
 async fn upstream(plane: &str, envelope: &Value) -> String {
     let bridge = std::env::var("CLI_REPLAY_CC_BRIDGE_PORT").ok();
     if let Some(port) = bridge
@@ -96,8 +94,6 @@ async fn run_slot(plane: &'static str, guest: bool) -> Value {
                                 && let Ok(mut event) = serde_json::from_str::<Value>(data)
                                 && event["type"] == "message_start"
                             {
-                                // Bare cli-replay has no metadata echo. Real-kernel runs must
-                                // supply the actual observed identity via the lab adapter.
                                 if std::env::var_os("CLI_REPLAY_CC_BRIDGE_PORT").is_none() {
                                     event["message"]["metadata"] = metadata.clone();
                                 } else {

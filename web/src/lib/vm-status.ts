@@ -247,13 +247,15 @@ function ticketExpiredDead(vm: Vm): boolean {
   return credExpiry(vm).cls === 'bad' && !vm.has_refresh
 }
 
-/** SIWC 槽只有「已上号」和「要重新授权」两种状态，都不参与调度。 */
+/** SIWC 槽显示授权状态和是否已加入推理号池。 */
 export function siwcTone(vm: Vm | undefined): StatusTone | null {
   if (!vm?.siwc) return null
   const [key, text, cls] =
     vm.siwc.refresh_error === 'reauth_required'
       ? (['bad', 'SIWC · 需重新授权', 'bad'] as const)
-      : (['off', 'SIWC · 已上号，不参与调度', 'off'] as const)
+      : vm.siwc.enabled === true
+        ? (['ok', 'SIWC · 已上号，已加入推理号池', 'ok'] as const)
+        : (['off', 'SIWC · 已上号，未加入推理号池', 'off'] as const)
   return { key, text, label: text, cls }
 }
 

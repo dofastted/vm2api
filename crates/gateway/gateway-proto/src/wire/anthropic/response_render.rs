@@ -1,6 +1,3 @@
-//! Anthropic SSE stream encoder (`AnthropicStreamEncoder`) and collected non-streaming
-//! renderer (`AnthropicResponseRenderer`).
-
 use super::record_anthropic_signature_owner;
 use crate::wire::ResponseIds;
 use crate::wire::error_localize::is_context_length_exceeded_message;
@@ -15,10 +12,6 @@ use http::StatusCode;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
-
-// ============================================================================
-// Anthropic Streaming SSE Encoder (#22 Iron Law 2)
-// ============================================================================
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AnthropicBlockKind {
@@ -214,8 +207,6 @@ impl AnthropicStreamEncoder {
         write_named_sse(out, "message_start", &payload);
     }
 
-    /// Closes any currently open non-tool blocks (or all open blocks when `include_tools` is true)
-    /// in ascending client index order so blocks never overlap out of order.
     fn close_open_blocks(
         &mut self,
         out: &mut BytesMut,
@@ -428,12 +419,10 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 if !model.is_empty() {
                     self.model = model;
                 }
-                // Defer emitting `message_start` until first block/Stop so an immediate
-                // `Usage` event right after `MessageStart` populates `message_start.usage`.
+                // Defer `message_start` until first block/Stop so an immediate `Usage` event populates it.
             }
             FlatStreamEvent::ThinkingStart { .. } => {
-                // Lazily open `thinking` on the first non-empty `ThinkingDelta` or `ThinkingSignature`
-                // so empty upstream thinking stubs never produce index gaps (#22 Iron Law 2).
+                // Open `thinking` lazily so empty upstream stubs never create client index gaps.
             }
             FlatStreamEvent::ThinkingDelta { index, text } => {
                 if text.is_empty() {
@@ -479,8 +468,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                     .get(&index)
                     .is_some_and(|blk| blk.open && blk.kind == AnthropicBlockKind::Thinking);
                 if !is_open_thinking_at_index && self.has_text_block {
-                    // Never open a trailing empty `thinking` block after `text` (#4159);
-                    // Stash any Gemini thoughtSignature for tool turns and drop it on pure-text turns.
+                    // Never open a trailing empty `thinking` block after `text`; stash Gemini signature for tool turns only.
                     self.attach_or_emit_gemini_thought_signature(out, &signature, false);
                     return Ok(());
                 }
@@ -652,8 +640,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                         }
                     }
                     _ => {
-                        // Foreign vendor sealed blob (e.g. OpenAI `encrypted_content`): skip without
-                        // advancing `next_client_index` so client indices stay strictly 0..N!
+                        // Skip foreign sealed blobs without advancing `next_client_index`.
                     }
                 }
             }
@@ -691,11 +678,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 }
             }
             FlatStreamEvent::TextSignature { signature, .. } => {
-                // Gemini attaches `thoughtSignature` to trailing text parts (including empty
-                // final parts after thinking/text). Attach onto an open unsigned `thinking` block
-                // if one is currently open; otherwise stash into `pending_gemini_thought_signature`
-                // so pure-text turns end with `text` instead of a trailing empty `thinking` block
-                // (#4159) while still flushing before any subsequent `tool_use`.
+                // Attach Gemini trailing `thoughtSignature` to open thinking, or stash until `tool_use` (drop on pure text).
                 self.attach_or_emit_gemini_thought_signature(out, &signature, false);
             }
             FlatStreamEvent::TextCitation { index, citation } => {
@@ -743,7 +726,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 } else {
                     call_id
                 };
-                // #22 Iron Law 2: `tool_use` `content_block_start` MUST carry `"input": {}`!
+                // `tool_use` `content_block_start` must carry `"input": {}`.
                 write_named_sse(
                     out,
                     "content_block_start",
@@ -885,8 +868,6 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                     }
                 }
 
-                // Auto-mode approvals ride the final message_delta (#4423); None
-                // keeps the exact prior on-wire shape.
                 let delta_obj = match safeguard_results {
                     Some(ref sg) => json!({
                         "stop_reason": wire_reason,
@@ -927,10 +908,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
     }
 
     fn finish(&mut self, _out: &mut BytesMut) -> Result<(), WireError> {
-        // #22 Iron Law 2 & 6:
-        // - NEVER emit `data: [DONE]`.
-        // - If the stream truncated (`!self.stopped && !self.errored`), NEVER fabricate `message_stop`
-        //   so downstream `StreamDecoder` reliably detects truncation.
+        // Never emit `[DONE]` or fabricate `message_stop` on truncated streams.
         Ok(())
     }
 
@@ -1054,10 +1032,6 @@ fn build_anthropic_error_json(err: &CanonicalStreamError) -> Value {
     })
 }
 
-// ============================================================================
-// Anthropic Non-Streaming Response Renderer
-// ============================================================================
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AnthropicResponseRenderer;
 
@@ -1113,8 +1087,7 @@ impl AnthropicResponseRenderer {
                                 continue;
                             }
                             _ => {
-                                // Foreign vendor sealed blob (e.g. OpenAI Responses encrypted_content):
-                                // fall through so any visible thinking summary text is still rendered.
+                                // Foreign sealed blob: fall through so visible thinking summary still renders.
                             }
                         }
                     }
@@ -1166,11 +1139,6 @@ impl AnthropicResponseRenderer {
                     if thought_str.is_empty() && sig_str.is_empty() {
                         continue;
                     }
-                    // Never append an empty `thinking("", sig)` block after `text` / `tool_use` /
-                    // existing content (#4159): fold any real Gemini thoughtSignature into
-                    // `fallback_gemini_sig` so only turns with real thinking or `tool_use`
-                    // prepend it at index 0, while leading empty `thinking` before `text`
-                    // (e.g. Google AI Plan) stays intact.
                     if thought_str.is_empty()
                         && (has_text_output
                             || has_tool_use
@@ -1312,9 +1280,6 @@ impl AnthropicResponseRenderer {
             }
         }
 
-        // Mirror `AnthropicStreamEncoder` (#4159): only synthesize the empty signed `thinking`
-        // block when this turn carries real thinking or `tool_use` (multi-turn tool continuation
-        // needs the Gemini `thoughtSignature`); zero-thought pure-text turns end with `text` only.
         if !emitted_thinking_sig && (has_tool_use || has_thinking_content) {
             if let Some(sig) = fallback_gemini_sig {
                 content.insert(
@@ -1353,8 +1318,6 @@ impl AnthropicResponseRenderer {
             "stop_sequence": response.stop_sequence,
             "usage": Value::Object(usage_obj),
         });
-        // Auto-mode approvals ride the non-stream response top-level (#4423);
-        // None keeps the exact prior on-wire shape.
         if let Some(ref sg) = response.safeguard_results {
             body_json["safeguard_results"] = sg.clone();
         }

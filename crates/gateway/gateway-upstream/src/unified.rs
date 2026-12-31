@@ -268,6 +268,111 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+fn siwc_request_has_current_candidate(
+    snapshot: &scheduler_core::snapshot::IndexedSnapshot,
+    req: &AcquireRequest,
+    vms: &[Arc<VmRuntimeRecord>],
+    endpoints: &[Arc<ApiEndpointRecord>],
+    want_siwc: bool,
+    now_ms: u64,
+) -> bool {
+    let mut pool_id = req.origin_pool_id.clone();
+    let mut visited = Vec::with_capacity(3);
+    for _ in 0..3 {
+        if visited.iter().any(|id: &PoolId| id == pool_id) {
+            return false;
+        }
+        visited.push(pool_id.clone());
+        let Ok(pool) = snapshot.resolve_authorized_pool(&pool_id, &req.api_key_scope) else {
+            return false;
+        };
+        for member in &pool.members {
+            let Some(node) = snapshot.get_node(member.node_key.as_str()) else {
+                continue;
+            };
+            if !req.api_key_scope.resource_routes.is_empty()
+                && !req.api_key_scope.resource_routes.iter().any(|route| {
+                    route.pool_id == pool.id && route.node_keys.contains(&member.node_key)
+                })
+            {
+                continue;
+            }
+            if !scheduler_core::admission::request_matches_static_node(pool, member, node, req) {
+                continue;
+            }
+            match node.node_type {
+                NodeType::CodexVm => {
+                    let Some(vm) = vms.iter().find(|vm| vm.node_key == node.node_key) else {
+                        continue;
+                    };
+                    if !vm.schedulable {
+                        continue;
+                    }
+                    let has_ordinary_credential = vm.codex_credential_present
+                        || (!vm.siwc_present && vm.account_id.is_some());
+                    let siwc_available = vm.siwc_present
+                        && vm.siwc_enabled
+                        && vm.siwc_global_enabled.unwrap_or(true)
+                        && vm.siwc_available.unwrap_or(true);
+                    if (want_siwc && siwc_available) || (!want_siwc && has_ordinary_credential) {
+                        return true;
+                    }
+                }
+                NodeType::ApiEndpoint if !want_siwc => {
+                    if snapshot
+                        .get_node_rt(node.node_key.as_str())
+                        .is_some_and(|rt| !rt.inner.lock().effective_schedulable())
+                    {
+                        continue;
+                    }
+                    let Some(endpoint) = endpoints
+                        .iter()
+                        .find(|ep| ep.node_key == node.node_key || ep.id == member.node_id)
+                    else {
+                        continue;
+                    };
+                    let has_available_key = endpoint.api_key_entries.is_empty()
+                        || endpoint.api_key_entries.iter().any(|key| {
+                            !key.disabled
+                                && key.proxy_unavailable.is_none()
+                                && key.cooldown_until_ms.is_none_or(|until| until <= now_ms)
+                        });
+                    if endpoint.enabled && has_available_key {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(next_id) = pool.fallback_pool_id.clone() else {
+            return false;
+        };
+        let Ok(next_pool) = snapshot.resolve_authorized_pool(&next_id, &req.api_key_scope) else {
+            return false;
+        };
+        if !snapshot.fallback_prompt_allowed(pool, next_pool) {
+            return false;
+        }
+        pool_id = next_id;
+    }
+    false
+}
+
+fn credential_lifecycle_provider(target_channel: TargetChannel) -> &'static str {
+    match target_channel {
+        TargetChannel::CodexOAuth
+        | TargetChannel::Siwc
+        | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
+        | TargetChannel::ApiDirect(WireProtocol::OpenAiResponses) => "openai",
+        TargetChannel::GeminiCrag
+        | TargetChannel::GoogleAiPlan
+        | TargetChannel::ApiDirect(WireProtocol::Gemini) => "gemini",
+        TargetChannel::CcNativeCrag
+        | TargetChannel::CcNativeShm
+        | TargetChannel::ApiDirect(WireProtocol::Anthropic) => "anthropic",
+    }
+}
+
 use billing_and_logging::{
     BoundedRefusalRecordOutcome, DispatchedAttemptMeta, ExtraBillingUsage,
     PreCommitRawSseCancelCtx, UnifiedUsageLogMeta, canonical_logged_usage_account_id,
@@ -378,6 +483,17 @@ use session_stores::{
     resolve_stable_outbound_epoch_generation, response_history_directives, short_hash_12,
     trailing_turn_has_new_user_content,
 };
+
+fn siwc_error_code(body: &str) -> Option<String> {
+    let value = serde_json::from_str::<Value>(body).ok()?;
+    value
+        .pointer("/error/code")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("code").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .map(str::to_owned)
+}
 
 fn classify_craggemini_stateful_tool_mismatch_400(
     status: u16,
@@ -942,6 +1058,12 @@ impl FailoverRunner {
                 .as_ref()
                 .is_some_and(|meta| meta.input_audio)
                 || attempt_prep::request_contains_input_audio(input_body, inbound_proto));
+        let siwc_request_requires_ordinary_codex = model_family == ModelFamily::Openai
+            && dispatch::siwc_request_requires_ordinary_codex(
+                input_body,
+                input_audio,
+                previous_metadata.is_some(),
+            );
         let bound_audio = input_audio
             && (has_previous_response_id
                 || effective_parent_session_id.is_some()
@@ -969,6 +1091,7 @@ impl FailoverRunner {
             gemini_transport_override,
             inbound_body_json,
             has_previous_response_id,
+            previous_response_expanded: previous_metadata.is_some(),
             input_audio,
             is_ephemeral_probe,
             has_stable_scheduler_session,
@@ -1017,6 +1140,72 @@ impl FailoverRunner {
                 disable_queue,
             )
         };
+        if model_family == ModelFamily::Openai
+            && let Some(field) = dispatch::siwc_request_capability_error(
+                input_body,
+                input_audio,
+                previous_metadata.is_some(),
+            )
+        {
+            let preview_req = build_acq_req(
+                &acq_req_ctx,
+                1,
+                hard_exclude_nodes.clone(),
+                transient_tried_nodes.clone(),
+                &attempt_model_gated_nodes,
+                no_pool_queue_header,
+            );
+            let mut siwc_probe_req = preview_req.clone();
+            let active_siwc_nodes: HashSet<NodeKey> = self
+                .fleet_store()
+                .list_vms()
+                .into_iter()
+                .filter(|vm| {
+                    vm.siwc_present
+                        && vm.siwc_enabled
+                        && vm.siwc_global_enabled.unwrap_or(true)
+                        && vm.siwc_available.unwrap_or(true)
+                })
+                .map(|vm| vm.node_key.clone())
+                .collect();
+            siwc_probe_req
+                .exclude_nodes
+                .retain(|node| !active_siwc_nodes.contains(node));
+            let vms = self.fleet_store().list_vms();
+            let endpoints = self.fleet_store().list_api_endpoints();
+            let snapshot = self.engine().config_snapshot();
+            let has_active_siwc = siwc_request_has_current_candidate(
+                &snapshot,
+                &siwc_probe_req,
+                &vms,
+                &endpoints,
+                true,
+                self.engine().now_ms(),
+            );
+            let has_ordinary_codex = siwc_request_has_current_candidate(
+                &snapshot,
+                &preview_req,
+                &vms,
+                &endpoints,
+                false,
+                self.engine().now_ms(),
+            );
+            if has_active_siwc && !has_ordinary_codex {
+                let err = CanonicalStreamError {
+                    code: CompactString::from(format!("siwc_unsupported_capability:{field}")),
+                    message: format!(
+                        "SIWC does not support {field} and no ordinary Codex slot is available"
+                    ),
+                    status: 400,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                    inbound_proto,
+                    &err,
+                )));
+            }
+        }
 
         let heartbeat_sent = || {
             pre_commit_keepalive
@@ -1360,6 +1549,7 @@ impl FailoverRunner {
                             inbound_proto,
                             vm_rec.as_deref(),
                             ep_rec.as_deref(),
+                            siwc_request_requires_ordinary_codex,
                         ),
                         false,
                     )
@@ -1906,8 +2096,10 @@ impl FailoverRunner {
                 .is_some_and(|current| {
                     current.codex_owner.is_none() || Some(&current) != previous_metadata.as_ref()
                 });
-            let unsafe_raw = target_channel == TargetChannel::CodexOAuth
-                && has_raw_previous_id
+            let unsafe_raw = matches!(
+                target_channel,
+                TargetChannel::CodexOAuth | TargetChannel::Siwc
+            ) && has_raw_previous_id
                 && !shared_flat.passthrough.responses_prev_expanded
                 && (session_purified
                     || (codex_response_owner.is_none() && !single_slot)
@@ -1920,6 +2112,7 @@ impl FailoverRunner {
                 && matches!(
                     target_channel,
                     TargetChannel::CodexOAuth
+                        | TargetChannel::Siwc
                         | TargetChannel::ApiDirect(
                             WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
                         )
@@ -1947,6 +2140,10 @@ impl FailoverRunner {
             let mut codex_schema_retried = false;
             let mut codex_enc_retried = false;
             let mut codex_401_refreshed = false;
+            let mut siwc_401_refreshed = false;
+            let mut siwc_refresh_rejected = false;
+            let mut siwc_refresh_unavailable = false;
+            let mut siwc_transient_retries = 0u8;
             let mut gemini_compact_trim_pass = 0u8;
             let mut gemini_state_mismatch_retry_salt: Option<u8> = None;
             let mut hop1_account_hash: Option<String> = None;
@@ -3473,6 +3670,42 @@ impl FailoverRunner {
                         }
                     }
                     let err_text = String::from_utf8_lossy(&err_bytes).into_owned();
+                    let siwc_code = (target_channel == TargetChannel::Siwc)
+                        .then(|| siwc_error_code(&err_text))
+                        .flatten();
+                    if target_channel == TargetChannel::Siwc
+                        && up_status == StatusCode::UNAUTHORIZED
+                        && !siwc_401_refreshed
+                    {
+                        siwc_401_refreshed = true;
+                        if let Some(provider) = self.siwc_provider() {
+                            match tokio::time::timeout_at(
+                                tokio::time::Instant::from_std(deadline),
+                                provider.force_refresh(slot_ctx.slot_id.as_str()),
+                            )
+                            .await
+                            {
+                                Ok(Ok(_)) => {
+                                    tracing::info!(
+                                        request_id = %ctx.request_id,
+                                        vm_id = %slot_ctx.slot_id,
+                                        "SIWC 401 refresh succeeded; replaying on the same slot"
+                                    );
+                                    continue;
+                                }
+                                Ok(Err(error)) => {
+                                    siwc_refresh_rejected = matches!(
+                                        error,
+                                        crate::siwc::SiwcCredentialError::ReauthRequired
+                                    );
+                                    siwc_refresh_unavailable = !siwc_refresh_rejected;
+                                }
+                                Err(_) => siwc_refresh_unavailable = true,
+                            }
+                        } else {
+                            siwc_refresh_unavailable = true;
+                        }
+                    }
                     let failover_veto = anthropic_body_veto
                         || should_failover_header_or_body(&up_headers, Some(&err_text))
                             == Some(false);
@@ -3979,6 +4212,120 @@ impl FailoverRunner {
                             self.engine().now_ms(),
                         )
                     };
+                    if target_channel == TargetChannel::Siwc {
+                        if let Some(code) = siwc_code.as_deref() {
+                            class.reason = CompactString::from(code);
+                        }
+                        match siwc_code.as_deref() {
+                            Some("subscription_sharing_invalid_user") => {
+                                class.retryable = false;
+                                class.retry_same_account = false;
+                                class.auth_dead = siwc_refresh_rejected
+                                    || (siwc_401_refreshed && !siwc_refresh_unavailable);
+                            }
+                            Some("subscription_sharing_user_not_eligible") => {
+                                class.error_class = ErrorClass::Client4xx;
+                                class.retryable = false;
+                                class.retry_same_account = false;
+                                class.auth_dead = false;
+                            }
+                            Some(
+                                "subscription_sharing_route_not_supported"
+                                | "chatpass_v2_scope_not_authorized"
+                                | "chatpass_v2_invalid_authorization_context",
+                            ) => {
+                                class.error_class = ErrorClass::Client4xx;
+                                class.retryable = false;
+                                class.retry_same_account = false;
+                                class.auth_dead = false;
+                            }
+                            Some("subscription_sharing_usage_limit_exceeded") => {
+                                class.error_class = ErrorClass::QuotaExhausted;
+                                class.retryable = true;
+                                class.retry_same_account = false;
+                                class.retry_after_sec = None;
+                                class.quota_exhausted_confirmed = None;
+                            }
+                            Some(
+                                "subscription_sharing_usage_unavailable"
+                                | "subscription_sharing_user_unavailable",
+                            ) => {
+                                class.error_class = ErrorClass::Server5xx;
+                                class.retryable = true;
+                                class.retry_same_account = true;
+                            }
+                            _ if matches!(
+                                up_status,
+                                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                            ) =>
+                            {
+                                class.error_class = ErrorClass::Client4xx;
+                                class.retryable = false;
+                                class.retry_same_account = false;
+                                class.auth_dead = false;
+                            }
+                            _ => {}
+                        }
+                        if up_status == StatusCode::UNAUTHORIZED && siwc_refresh_rejected {
+                            class.error_class = ErrorClass::AuthError;
+                            class.retryable = false;
+                            class.retry_same_account = false;
+                            class.auth_dead = true;
+                        }
+                    }
+                    if target_channel == TargetChannel::Siwc
+                        && up_status == StatusCode::SERVICE_UNAVAILABLE
+                        && matches!(
+                            siwc_code.as_deref(),
+                            Some(
+                                "subscription_sharing_usage_unavailable"
+                                    | "subscription_sharing_user_unavailable"
+                            )
+                        )
+                    {
+                        if siwc_transient_retries < 2 && Instant::now() < deadline {
+                            let delay_ms = 100u64 << siwc_transient_retries;
+                            siwc_transient_retries += 1;
+                            tokio::time::sleep(Duration::from_millis(
+                                delay_ms.min(
+                                    deadline
+                                        .saturating_duration_since(Instant::now())
+                                        .as_millis() as u64,
+                                ),
+                            ))
+                            .await;
+                            continue;
+                        }
+                        class.retryable = false;
+                        class.retry_same_account = false;
+                    }
+                    if target_channel == TargetChannel::Siwc
+                        && (class.auth_dead
+                            || siwc_code.as_deref()
+                                == Some("subscription_sharing_user_not_eligible"))
+                        && let Some(provider) = self.siwc_provider()
+                    {
+                        let detail =
+                            serde_json::from_str::<Value>(&err_text)
+                                .ok()
+                                .and_then(|body| {
+                                    body.pointer("/error/message")
+                                        .and_then(Value::as_str)
+                                        .or_else(|| body.get("message").and_then(Value::as_str))
+                                        .map(str::to_owned)
+                                });
+                        let report_code = if siwc_refresh_rejected {
+                            Some("subscription_sharing_invalid_user")
+                        } else {
+                            siwc_code.as_deref()
+                        };
+                        provider.report_error(
+                            slot_ctx.slot_id.as_str(),
+                            up_status,
+                            report_code,
+                            detail.as_deref(),
+                        );
+                    }
                     if host_model_test {
                         let _ = GEMINI_MODEL_TEST.try_with(|result| {
                             result.replace(Some(gemini_test_error(
@@ -4030,17 +4377,7 @@ impl FailoverRunner {
                         && !gemini_ban_eligible_429;
                     if !exempt_gemini_429_attempt_err && !image_blocked {
                         if let Some(obs) = self.observability() {
-                            let prov = match target_channel {
-                                TargetChannel::CodexOAuth
-                                | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
-                                | TargetChannel::ApiDirect(WireProtocol::OpenAiResponses) => {
-                                    "openai"
-                                }
-                                TargetChannel::GeminiCrag
-                                | TargetChannel::GoogleAiPlan
-                                | TargetChannel::ApiDirect(WireProtocol::Gemini) => "gemini",
-                                _ => "anthropic",
-                            };
+                            let prov = credential_lifecycle_provider(target_channel);
                             if let Some(delta) =
                                 gateway_store::CredentialLifecycleDelta::attempt_error(
                                     node.node_id.as_str(),
@@ -4342,6 +4679,7 @@ impl FailoverRunner {
                         } else {
                             class.error_class
                         };
+                    let siwc_auth_dead = target_channel == TargetChannel::Siwc && class.auth_dead;
                     let pending = PendingAttemptFailure {
                         scheduler_signature: if image_blocked {
                             Some(class.reason.clone())
@@ -4371,8 +4709,9 @@ impl FailoverRunner {
                         action_url: class.action_url.clone(),
                         html_or_edge_403: class.html_or_edge_403,
                         quota_exhausted_confirmed: class.quota_exhausted_confirmed,
-                        auth_dead: false,
-                        auth_dead_reason: None,
+                        auth_dead: siwc_auth_dead,
+                        auth_dead_reason: siwc_auth_dead
+                            .then(|| CompactString::const_new("siwc_auth_failed")),
                     }
                     .with_frame_observation(
                         active_lease

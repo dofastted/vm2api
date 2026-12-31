@@ -2148,6 +2148,7 @@ impl SseStreamProcessor {
 mod tests {
     use super::*;
     use crate::truncation::EMPTY_CONTENT_VERDICT;
+    use std::sync::Arc;
 
     #[test]
     fn error_class_from_sse_error_classifies_timeout_not_found_and_context_length() {
@@ -2261,6 +2262,221 @@ mod tests {
         assert!(combined.contains("\"type\":\"content_block_stop\",\"index\":0"));
         assert!(combined.contains("\"stop_reason\":\"max_tokens\""));
         assert!(combined.contains("event: message_stop"));
+    }
+
+    #[tokio::test]
+    async fn native_sse_10_json_restores_full_text_and_embedded_json_across_deltas() {
+        let mut id_map = gateway_ir::AttemptIdMap::new();
+        id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+        let (tx, mut rx) = mpsc::channel(2048);
+        let mut processor =
+            SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
+                .with_text_path_id_map(Some(Arc::new(id_map)));
+        let upstream_text = concat!(
+            r#"cli-replay echo (turn 1, anthropic, model claude-sonnet-4-6): RG5288:10:json current /tmp/claude-501/-home-techacc-u3/工具/文件.txt with /home/techacc/中文/项目, /home/techacc-u2/项目, \\中文\项目, and JSON {"path":"/home/techacc/中文","quote":"\"","slash":"\\中文"}; also keep Japanese 日本語, emoji 🧪, combining é, and fullwidth punctuation：；（）"#,
+            r#" | array ["/home/techacc/中文/a.py","/home/techacc/中文/b.py"] | nested {"paths":[{"path":"/home/techacc/中文/nested.py"}]} | top ["/home/techacc/中文/top.py"] | "#,
+            "```json\n{\"path\":\"/home/techacc/中文/code.py\"}\n``` | ",
+            r#"broken {a: "b /home/techacc/中文/broken.py"#,
+        );
+        let push_frame =
+            |event_type: &str, value: Value| format!("event: {event_type}\ndata: {value}\n\n");
+        let mut frames = vec![
+            push_frame(
+                "message_start",
+                serde_json::json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_test_sse_10_json",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "content": [],
+                        "stop_reason": null,
+                        "stop_sequence": null,
+                        "usage": {"input_tokens": 1, "output_tokens": 0}
+                    }
+                }),
+            ),
+            push_frame(
+                "content_block_start",
+                serde_json::json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""}
+                }),
+            ),
+        ];
+        for ch in upstream_text.chars() {
+            frames.push(push_frame(
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": ch.to_string()}
+                }),
+            ));
+        }
+        frames.extend([
+            push_frame(
+                "content_block_stop",
+                serde_json::json!({"type": "content_block_stop", "index": 0}),
+            ),
+            push_frame(
+                "message_delta",
+                serde_json::json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                    "usage": {"output_tokens": 1}
+                }),
+            ),
+            push_frame("message_stop", serde_json::json!({"type": "message_stop"})),
+        ]);
+
+        for frame in frames {
+            for byte in frame.as_bytes() {
+                processor
+                    .push_chunk(std::slice::from_ref(byte))
+                    .await
+                    .unwrap();
+            }
+        }
+        processor.finish().await.unwrap();
+
+        let mut restored = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            let frame = String::from_utf8(chunk.to_vec()).expect("UTF-8 SSE frame");
+            for line in frame.lines() {
+                let Some(data) = line.strip_prefix("data: ") else {
+                    continue;
+                };
+                let event: Value = serde_json::from_str(data).expect("valid SSE JSON");
+                if event["type"] == "content_block_delta" && event["delta"]["type"] == "text_delta"
+                {
+                    restored.push_str(event["delta"]["text"].as_str().unwrap());
+                }
+            }
+        }
+        assert_eq!(
+            restored,
+            concat!(
+                r#"cli-replay echo (turn 1, anthropic, model claude-sonnet-4-6): RG5288:10:json current /tmp/claude-501/-home-techacc-u3/工具/文件.txt with C:\Users\alice\中文\项目, /home/techacc-u2/项目, \\中文\项目, and JSON {"path":"C:\\Users\\alice\\中文","quote":"\"","slash":"\\中文"}; also keep Japanese 日本語, emoji 🧪, combining é, and fullwidth punctuation：；（）"#,
+                r#" | array ["C:\\Users\\alice\\中文\\a.py","C:\\Users\\alice\\中文\\b.py"] | nested {"paths":[{"path":"C:\\Users\\alice\\中文\\nested.py"}]} | top ["C:\\Users\\alice\\中文\\top.py"] | "#,
+                "```json\n{\"path\":\"C:\\\\Users\\\\alice\\\\中文\\\\code.py\"}\n``` | ",
+                r#"broken {a: "b C:\Users\alice\中文\broken.py"#,
+            )
+        );
+        let embedded = restored
+            .split_once("and JSON ")
+            .and_then(|(_, rest)| rest.split_once("; also keep"))
+            .map(|(json, _)| json)
+            .expect("embedded JSON fixture");
+        let parsed: Value = serde_json::from_str(embedded).expect("embedded JSON must parse");
+        assert_eq!(parsed["path"], r#"C:\Users\alice\中文"#);
+    }
+
+    async fn restore_native_sse_text_once(input: &str, id_map: gateway_ir::AttemptIdMap) -> String {
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut processor =
+            SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
+                .with_text_path_id_map(Some(Arc::new(id_map)));
+        let frame =
+            |event_type: &str, value: Value| format!("event: {event_type}\ndata: {value}\n\n");
+        for frame in [
+            frame(
+                "message_start",
+                serde_json::json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_order_regression",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "content": [],
+                        "stop_reason": null,
+                        "stop_sequence": null,
+                        "usage": {"input_tokens": 1, "output_tokens": 0}
+                    }
+                }),
+            ),
+            frame(
+                "content_block_start",
+                serde_json::json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""}
+                }),
+            ),
+            frame(
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": input}
+                }),
+            ),
+            frame(
+                "content_block_stop",
+                serde_json::json!({"type": "content_block_stop", "index": 0}),
+            ),
+            frame(
+                "message_delta",
+                serde_json::json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                    "usage": {"output_tokens": 1}
+                }),
+            ),
+            frame("message_stop", serde_json::json!({"type": "message_stop"})),
+        ] {
+            processor.push_chunk(frame.as_bytes()).await.unwrap();
+        }
+        processor.finish().await.unwrap();
+
+        let mut restored = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            for line in String::from_utf8(chunk.to_vec())
+                .expect("UTF-8 SSE frame")
+                .lines()
+            {
+                let Some(data) = line.strip_prefix("data: ") else {
+                    continue;
+                };
+                let event: Value = serde_json::from_str(data).expect("valid SSE JSON");
+                if event["type"] == "content_block_delta" && event["delta"]["type"] == "text_delta"
+                {
+                    restored.push_str(event["delta"]["text"].as_str().unwrap());
+                }
+            }
+        }
+        restored
+    }
+
+    #[tokio::test]
+    async fn native_sse_path_scanner_preserves_order_across_long_json_candidates() {
+        let cases = [
+            (
+                "values [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] end",
+                "values [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] end",
+            ),
+            (
+                "object {                                        \"a\": 1} end",
+                "object {                                        \"a\": 1} end",
+            ),
+            (
+                r#"prefix /home/techacc/中文/src["a"]"#,
+                r#"prefix C:\Users\alice\中文\src["a"]"#,
+            ),
+            (
+                r#"{{"path":"/home/techacc/中文"}}"#,
+                r#"{{"path":"C:\\Users\\alice\\中文"}}"#,
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let mut id_map = gateway_ir::AttemptIdMap::new();
+            id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+            assert_eq!(restore_native_sse_text_once(input, id_map).await, expected);
+        }
     }
 
     #[tokio::test]

@@ -32,7 +32,6 @@ impl SchedulerEngine {
         self.health_tracker.uses_gemini_model_test(node_key)
     }
 
-    /// Only transfer the intent to test. The receiver resolves its own current credential.
     pub fn request_gemini_recheck(&self, key: &str, model: &str) {
         if self.uses_gemini_model_test(key)
             && let Some(rt) = self.nodes.get(key)
@@ -94,11 +93,7 @@ impl SchedulerEngine {
         Some(reason)
     }
 
-    /// Replay an active `Enforce`-mode credential-health quarantine lock (`NeedsUserAction`,
-    /// `Revoked`, `Banned`) from `health_tracker` onto `self.nodes[node_key]`.
-    ///
-    /// Preserves the lock-order invariant (never holds `NodeMutable::inner` while reading
-    /// `health_tracker`) and leaves `Off` / `Shadow` / `SuspectedBan` untouched.
+    /// Lock order: read `health_tracker` before locking `NodeMutable::inner`; leaves Off/Shadow/SuspectedBan untouched.
     pub(super) fn replay_enforced_health_verdict(
         &self,
         node_key: &str,
@@ -155,7 +150,6 @@ impl SchedulerEngine {
         hydrated
     }
 
-    /// Keep one pending diagnostic until an accepted result covers the in-flight requests.
     pub fn gemini_recheck_model(&self, key: &str) -> Option<CompactString> {
         self.nodes.get(key)?.inner.lock().gemini_recheck.clone()
     }
@@ -177,8 +171,7 @@ impl SchedulerEngine {
             .health_tracker
             .observe_request(&req, &snap.raw, &self.delta_ring, now);
         let host = self.uses_gemini_model_test(&req.node_key);
-        // `accepted` counts state transitions. A repeated 200 in the same
-        // millisecond is still a completed test of this credential generation.
+        // `accepted` counts state transitions; a repeated 200 in the same ms still completes this generation's test.
         if host
             && resp.ok
             && req.source == "model_test"
@@ -263,7 +256,6 @@ impl SchedulerEngine {
             .reset_breaker(req.platform.as_str(), self.now_ms())
     }
 
-    /// Failure attribution (+ credential health) and R1 transient-ban registration.
     pub(super) fn apply_failure_with_health(
         &self,
         lease: &ActiveLease,
@@ -417,13 +409,7 @@ impl SchedulerEngine {
         verdict
     }
 
-    /// A 401 from a Claude lease that was reserved before the slot's latest OAuth rotation may
-    /// report the access token that rotation replaced, not the credential now in use (#4740).
-    /// The scheduler must not ban the node for it. Each failure is judged by its own lease, so
-    /// a lease reserved at or after the rotation still bans the node while a stale one is in
-    /// flight. The lease is reserved no later than its upstream attempt starts, so this is the
-    /// coarse half of the check; the `auth_dead` telemetry path judges the attempt's own start
-    /// time and runs first.
+    /// Ignore 401 from a Claude lease reserved before OAuth rotation (stale token); never lifts an existing lock.
     pub(super) fn is_stale_rotation_credential_rejection(
         &self,
         lease: &ActiveLease,
@@ -455,8 +441,7 @@ impl SchedulerEngine {
         now: u64,
     ) -> FailureVerdict {
         let _guard = self.health_tracker.lock_codex(&lease.node_key);
-        // Topology binds the tracker and node together before publishing the
-        // snapshot. Resolve both the lease and the snapshot under that lock.
+        // Resolve both lease and snapshot under the topology stripe lock so rebinding stays atomic.
         let mut bound;
         let lease = if lease.node_type == NodeType::CodexVm {
             let Some(owner) = self
@@ -555,7 +540,7 @@ impl SchedulerEngine {
             return fv;
         }
 
-        // CredentialHealthMode::Enforce: run health tracker OUTSIDE NodeMutable locks first.
+        // Run health tracker outside `NodeMutable` locks first.
         let (legacy_sched, legacy_reason) = self
             .nodes
             .get(&lease.node_key)
@@ -579,9 +564,7 @@ impl SchedulerEngine {
         );
 
         if eff_class == ErrorClass::PermanentBan && outcome.breaker_tripped {
-            // Fleet breaker tripped: a ban-class signal is downgraded to a transient fault with
-            // no cooldown. It is not a real 5xx, so it keeps the pre-R1 penalty (sink only) and
-            // does NOT start the 30s transient ban (`Transport` shares that branch).
+            // Fleet breaker tripped: downgrade ban signal to sink-only `Transport` (no 30s transient ban).
             let mut adjusted = failure.clone();
             adjusted.error_class = ErrorClass::Transport;
             adjusted.retry_after_sec = Some(0);
@@ -697,7 +680,6 @@ impl SchedulerEngine {
                             Some(lease.request_id.clone()),
                             Some("needs_user_action".to_owned()),
                         );
-                        // Standalone plans also retain the durable auth cooldown.
                         if lease.node_type != NodeType::GeminiEnv
                             || action != credential_health::UserAction::Reauth
                         {
@@ -746,8 +728,6 @@ impl SchedulerEngine {
         }
     }
 
-    /// R2 sweep (reaper tick): resolve every banned node whose window has ended, including
-    /// held / half-open ones whose recovery state may have changed since the last tick.
     pub(super) fn sweep_transient_bans(&self, now: u64) {
         let keys: Vec<NodeKey> = self
             .transient_bans
@@ -761,9 +741,6 @@ impl SchedulerEngine {
         }
     }
 
-    /// R2: decide what an ended 30s ban does next (design §13.2, ted Q1 = B / Q2) and apply it.
-    /// No-op inside the fixed window. Returns `true` when the node became dispatchable again
-    /// (released, or newly half-open).
     pub fn resolve_transient_ban(&self, node_key: &NodeKey, now: u64) -> bool {
         let Some(rt) = self.nodes.get(node_key).map(|r| Arc::clone(&r)) else {
             self.transient_bans.remove(node_key);
@@ -792,7 +769,6 @@ impl SchedulerEngine {
             });
         let mut st = rt.inner.lock();
         if st.transient_ban_until_ms != observed_until {
-            // A new failure restarted the 30s window meanwhile.
             return false;
         }
         let decision =
@@ -868,8 +844,6 @@ impl SchedulerEngine {
         }
     }
 
-    /// Pop all due cooldown / quota-reset wakeups from `CooldownWakeupHeap` and trigger
-    /// Tier-ordered O(1) handoffs on affected waiting pools.
     pub fn process_due_cooldown_wakeups(&self) -> usize {
         let now = self.now_ms();
         let due = self.cooldown_wakeups.pop_due(now);
@@ -877,17 +851,14 @@ impl SchedulerEngine {
             return 0;
         }
         for nk in &due {
-            // R2: a node whose transient-ban window just ended is resolved before handoff.
             self.resolve_transient_ban(nk, now);
             self.try_handoff_for_node(nk);
-            // Re-arm if the node still has a subsequent cooldown/reset timestamp in the future.
             self.schedule_node_wakeup_if_needed(nk, now);
         }
         self.try_handoff_all_waiting_pools();
         due.len()
     }
 
-    /// A revalidation can clear only the exact node penalty it probed.
     pub fn clear_codex_quota_penalty(
         &self,
         key: &str,
@@ -927,7 +898,6 @@ impl SchedulerEngine {
         true
     }
 
-    /// `POST /internal/v1/admin/unrest`
     pub fn unrest(&self, req: UnrestRequest) -> UnrestResponse {
         let grant = self
             .config

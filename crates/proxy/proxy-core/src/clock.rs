@@ -2,8 +2,6 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Injectable monotonic millisecond clock for deterministic FSM, DNS TTL, relay idle,
-/// and probe scheduling tests.
 pub trait Clock: Send + Sync + 'static {
     fn now_ms(&self) -> u64;
 }
@@ -20,9 +18,7 @@ fn anchor() -> &'static (u64, Instant) {
     })
 }
 
-/// Production millisecond clock anchored to wall epoch once at first read and advanced
-/// strictly via monotonic `Instant::elapsed()`, preventing NTP jumps from tripping
-/// `idle_close` on active streams or corrupting FSM / DNS TTL windows.
+/// Anchored to wall epoch once and advanced via monotonic `Instant` so NTP jumps never trip timeouts.
 #[derive(Debug, Default)]
 pub struct SystemClock;
 
@@ -34,7 +30,6 @@ impl Clock for SystemClock {
     }
 }
 
-/// Deterministic clock for unit tests.
 #[derive(Debug)]
 pub struct ManualClock {
     now_ms: AtomicU64,
@@ -69,7 +64,6 @@ impl Clock for ManualClock {
 
 static JITTER_SEQ: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
 
-/// Apply symmetric ±`jitter_pct`% jitter using SplitMix64 (no external RNG crate).
 pub fn jitter_ms(base_ms: u64, jitter_pct: u8) -> u64 {
     if base_ms == 0 || jitter_pct == 0 {
         return base_ms;

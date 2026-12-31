@@ -1,31 +1,3 @@
-//! Claude Code `2.1.337` Native Builder (`CcNativeBuilder`) and upstream SSE event decoder
-//! (`ClaudeUpstreamEventDecoder`).
-//!
-//! Enforces all CC `2.1.337` capture-verified invariants (#15, #18 C3, #22 Rules 2 & 3):
-//! 1. **Exact 11 top-level JSON keys in wire order**:
-//!    `model` -> `messages` -> `system` -> `tools` -> `metadata` -> `max_tokens` -> `thinking` ->
-//!    `context_management` -> `output_config` -> `diagnostics` -> `stream`.
-//! 2. **Ordered 22 application wire headers + Turn 2+ dynamic tool telemetry headers + 15 ordered
-//!    `anthropic-beta` tokens** (`auto` omits `per-turn-control` -> 14 tokens; `haiku` places
-//!    `claude-code-20250219` at index 4 after `prompt-caching-scope-2026-01-05`; sticky-rejected
-//!    betas atomically strip both the beta token and its paired body/tool fields).
-//! 3. **Official CC inbound stripping vs third-party inbound native filling**:
-//!    - Official CC inbound: strips `OfficialHarness(TopSystemBoilerplate)`; on `CcNativeCrag`
-//!      retains purified `messages` (incl. `# Environment`) and delegates top-level `system` to
-//!      `crag_prompt_spec` v1 (or emits fixed 4-block `system[0..3]` when opted in); on
-//!      `CcNativeShm` additionally strips `OfficialEnvBlock` and `OfficialAttributionBlock`.
-//!    - Third-party inbound: populates fixed 4-block `2.1.337` `system[0..3]` (NEVER placing
-//!      third-party prompts into `system[]`), computes `2.1.337.<fp3>` strictly from
-//!      `first_real_user_text_for_fp3` (C3 Rule 1), synthesizes a leading `role: "user"`
-//!      `messages[0]` when missing (C3 Rule 2), wraps `Leading` `CustomSystem` in canonical bare
-//!      `<system-reminder>` with the `MHi` override preamble into `messages[0].content[0]`
-//!      without `scope: "global"` (#22 Rule 3 & #3084), emits `messages[1]` (`role: "system"`
-//!      `# Environment`) on single-turn conversations, and enforces `[mid-conv-system]` sandwich
-//!      rules with C3 Rule 3 exemption for `TurnControls::is_pure_output_control`.
-//! 4. **Final structural closure**: `last_is_turn && ends_with_assistant` anti-prefill guard,
-//!    rolling 3-breakpoint prompt caching (`<= 4` budget + monotonic TTL repair), and
-//!    `ClaudeUpstreamEventDecoder` full Anthropic SSE -> `FlatStreamEvent` decoding.
-
 mod cache;
 mod decoder;
 mod headers;
@@ -99,16 +71,11 @@ pub const CC_NATIVE_VERSION: &str = "2.1.354";
 pub const CC_MESSAGES_ENDPOINT_PATH: &str = "/v1/messages?beta=true";
 pub const CC_COUNT_TOKENS_ENDPOINT_PATH: &str = "/v1/messages/count_tokens?beta=true";
 
-/// Use the native builder's output reservation for clients without a token limit.
 pub fn native_output_baseline(draft: &AttemptDraft) -> u32 {
     let (model, _) = strip_1m_model_suffix(draft.effective_model());
     resolve_cc_max_tokens(&model.to_ascii_lowercase(), None, &draft.params().thinking)
 }
 
-/// Strongly-typed CC `2.1.337` request body locking the exact official interactive `cli`
-/// top-level field order (`model, messages, system, tools, metadata, max_tokens, thinking,
-/// context_management, (safeguards), output_config, (speed), (thread), diagnostics, stream`)
-/// while omitting non-CC fields (`temperature`, `top_p`, `top_k`, `stop_sequences`, `tool_choice`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CcNativeMessagesPayload {
     pub model: String,
@@ -178,21 +145,14 @@ fn normalize_cc_preset_name(raw: Option<&str>) -> &'static str {
 }
 
 fn resolve_cc_prompt_mode(draft: &AttemptDraft, ctx: &SlotContext) -> CcPromptMode {
-    // Zero passthrough: every inbound CC and non-CC request on CRAG / CC slot traffic is
-    // rebuilt into `2.1.337` interactive `cli` structure (never `Passthrough`).
     let base_mode = match normalize_cc_preset_name(ctx.persona_preset.as_deref()) {
         "zero" => CcPromptMode::Zero,
         "custom" => CcPromptMode::Custom,
         "official" => CcPromptMode::Official,
         _ => CcPromptMode::OfficialFull,
     };
-    // When `AnthropicPreSanitizer` detected and scrubbed an explicit third-party coding agent
-    // system header (Codex / OpenCode / CodeBuddy / LightAI / OpenClaw / T3 Code / etc.) on an
-    // Anthropic OAuth/CRAG slot running `Zero` or `Custom` mode, upgrade the outbound prompt
-    // envelope to official Claude Code (`CcPromptMode::Official`) so scrubbed third-party
-    // instructions are parked in `messages[0]` `<system-reminder>` and official Claude Code
-    // identity occupies `system[]` (WAF-equivalent) while preserving PR #5300 zero-inject
-    // thinking-signature replacement semantics upstream of this builder.
+    // Upgrade scrubbed third-party coding agents from `Zero`/`Custom` to `Official` so their
+    // instructions park in `messages[0]` `<system-reminder>` and official identity occupies `system[]`.
     let requested_model = draft.facts().requested_model.trim();
     let is_anthropic_model = gateway_proto::is_anthropic_claude_model(draft.effective_model())
         && (requested_model.is_empty()
@@ -215,7 +175,6 @@ fn resolve_cc_prompt_mode(draft: &AttemptDraft, ctx: &SlotContext) -> CcPromptMo
     base_mode
 }
 
-/// Environment sub-section toggles for CRAG `prompt_spec` v1 (`sections.environment`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CcPromptEnvConfig {
     pub enabled: bool,
@@ -227,7 +186,6 @@ pub struct CcPromptEnvConfig {
     pub locale_value: Option<String>,
 }
 
-/// Resolved section flags for CRAG `prompt_spec` v1 (`official` Config 1 vs `official_full` Config 2).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CcPromptSectionsConfig {
     pub core_prompt: bool,
@@ -236,13 +194,6 @@ pub struct CcPromptSectionsConfig {
 }
 
 impl CcPromptSectionsConfig {
-    /// Default sections for a normalized preset when no explicit `routing.compatibility` toggles are provided:
-    /// - Config 1 (`official`, 最简提示词): `core_prompt=false, behavior_guidance=false, environment.enabled=false`
-    ///   (emits minimal `[billing, CLI_IDENTITY]` by default; explicit `routing.compatibility` toggles
-    ///   can enable individual sections).
-    /// - Config 2 (`official_full`, 完整版): `core_prompt=true, behavior_guidance=true, environment.enabled=true`
-    ///   (full 4-block `system[0..3]` + 5.x `# Environment`).
-    /// - `zero` / `custom` / `passthrough`: all `false`.
     pub fn default_for_preset(preset: &str) -> Self {
         match normalize_cc_preset_name(Some(preset)) {
             "official_full" => Self {
@@ -262,10 +213,6 @@ impl CcPromptSectionsConfig {
         }
     }
 
-    /// Resolve exact Config 1 (`official`) / Config 2 (`official_full`) section flags from
-    /// `routing.compatibility` (`persona_block_presets`, `persona_harness_presets`,
-    /// `persona_guidance_presets`, `persona_env_presets`, `persona_env_instructions_presets`,
-    /// `persona_timezone_presets`, `persona_locale_presets`, `model_env_extra_presets`).
     pub fn from_routing_compat(routing_raw: &Value, preset: &str) -> Self {
         let key = normalize_cc_preset_name(Some(preset));
         if !matches!(key, "official" | "official_full") {
@@ -325,7 +272,6 @@ impl CcPromptSectionsConfig {
     }
 }
 
-/// Zero-injection billing header field config (`prompt` + `"angle"`/`"bare"`, NEVER `"kv"`!).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CcZeroBillingConfig {
     pub key: String,
@@ -387,9 +333,6 @@ fn sanitize_zero_billing_value(raw: &str) -> Option<String> {
     Some(unwrapped.to_owned())
 }
 
-/// Parses optional fallback zero-billing field from `compatibility.persona_templates.zero`'s
-/// billing block (e.g. `{{billing_semi}} prompt_version=<{{identity_cli}}>`), matching
-/// `legacy/node/src/lib/identity/persona-template.mjs::parseZeroBillingFromTemplate`.
 fn parse_zero_billing_from_template(blocks: &[Value]) -> Option<(String, String, Option<String>)> {
     for block in blocks {
         let Some(text) = block.get("text").and_then(Value::as_str) else {
@@ -401,7 +344,6 @@ fn parse_zero_billing_from_template(blocks: &[Value]) -> Option<(String, String,
         if !is_billing_id && !has_macro {
             continue;
         }
-        // Strip leading `{{billing}}` / `{{billing_semi}}` macro (allowing inner spaces).
         let mut rest = text.trim();
         while let Some(open) = rest.find("{{") {
             let Some(close_rel) = rest[open..].find("}}") else {
@@ -448,8 +390,6 @@ fn parse_zero_billing_from_template(blocks: &[Value]) -> Option<(String, String,
 }
 
 impl CcZeroBillingConfig {
-    /// Precedence: explicit `compatibility.zero_billing_*` > `compatibility.persona_templates.zero`
-    /// billing block > built-in defaults (`prompt`, `angle`, `CC_CLI_IDENTITY`).
     pub fn from_routing_compat(routing_raw: &Value) -> Self {
         let mut cfg = Self::default();
         let Some(compat) = routing_raw.get("compatibility") else {
@@ -494,57 +434,27 @@ impl CcZeroBillingConfig {
     }
 }
 
-/// Fine-grained build options for [`CcNativeBuilder`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CcNativeBuildOptions {
-    /// When true on `TargetChannel::CcNativeCrag` / `CcNativeShm`, emits fixed `2.1.337`
-    /// `system` blocks directly on `payload.system` (used for HTTP mock captures and legacy
-    /// CRAG kernels lacking `crag_count_tokens_prompt_spec_v1` on `count_tokens`).
     pub emit_fixed_system_on_crag: bool,
-    /// When true on `TargetChannel::CcNativeCrag` / `CcNativeShm` with `is_count_tokens == true`,
-    /// indicates the target CRAG kernel advertises `crag_count_tokens_prompt_spec_v1` and will
-    /// assemble locked-version `system` blocks from `prompt_spec` + `builtin_task_kind` when
-    /// `payload.system` is omitted (`None`). Default `false` (fail-safe for pre-upgrade kernels).
     pub crag_count_tokens_prompt_spec_v1: bool,
-    /// Optional OAuth Bearer token to include at wire index 1 (`Authorization: Bearer <token>`).
     pub bearer_token: Option<String>,
-    /// Optional static date string (`YYYY-MM-DD`).
     pub environment_date: Option<String>,
-    /// Optional OS kernel string (defaults to neutral `Linux 6.12.25-amd64`).
     pub environment_os_version: Option<String>,
-    /// Optional override for `eager_input_streaming` injection on custom tools (default `false`,
-    /// matching live CC `2.1.337` `-p` emitting 0/12 `eager_input_streaming` tools).
     pub eager_tool_streaming: Option<bool>,
-    /// Optional resolved Config 1 / Config 2 `crag_prompt_spec.sections` from `routing.compatibility`.
     pub prompt_sections: Option<CcPromptSectionsConfig>,
-    /// Optional zero-injection billing config (`angle` / `bare`, NEVER `kv`).
     pub zero_billing: Option<CcZeroBillingConfig>,
-    /// Outbound session policy from `routing.sticky.outbound_session` (`"rebuild"` default vs `"passthrough"`).
     pub outbound_session_mode: Option<String>,
-    /// Optional per-slot 64-hex HMAC seed (`vm.machine_profile.session_id_seed`).
     pub session_id_seed: Option<String>,
-    /// Effective per-slot epoch (`vm.slot_epoch + reset_generation`).
     pub slot_epoch: u64,
-    /// Deterministic outbound epoch (`"{standin|vm}:{slot_id}:{account_id}"` + optional `":rg{reset_generation}"`).
     pub outbound_epoch: Option<String>,
-    /// Resolved scheduler session ID (`resolveSchedulerIdentity`) used when explicit `facts.session_key` is absent.
     pub scheduler_session_id: Option<String>,
-    /// True under strict official CC passthrough (bypasses rebuild/seed rewrites).
     pub strict_passthrough: bool,
-    /// Optional client context discriminator (`ip:ua:api_key_id`) when caller & scheduler sessions are absent.
     pub client_discriminator: Option<String>,
-    /// Resolved & conversation-pinned prompt cache TTL (`x-kin-cache-ttl` -> body -> `routing.compatibility.cache_ttl` -> `1h`),
-    /// capped to `5m` whenever `extended-cache-ttl-2025-04-11` is inactive or sticky-rejected.
     pub cache_ttl: Option<CacheTtl>,
-    /// dofastted/vm2api#4129: third-party request with zero cache signals routed to a CRAG slot
-    /// advertising `request_cache_ttl_none`. The gateway then adds no breakpoints of its own
-    /// (no rolling message breakpoint, no fixed `system` breakpoints) and the transport
-    /// envelope carries `cache_ttl: "none"` so CRAG injects none either. Caller-supplied
-    /// markers (if any) are still preserved. Default `false` keeps the existing behavior.
     pub cache_breakpoints_none: bool,
 }
 
-/// Configured wrapper around [`CcNativeBuilder`].
 #[derive(Clone, Debug, Default)]
 pub struct ConfiguredCcNativeBuilder {
     pub options: CcNativeBuildOptions,
@@ -572,7 +482,6 @@ impl PlatformBuilder for ConfiguredCcNativeBuilder {
     }
 }
 
-/// Claude Code `2.1.337` Native Struct Builder.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CcNativeBuilder;
 
@@ -585,8 +494,6 @@ impl CcNativeBuilder {
         ConfiguredCcNativeBuilder::new(options)
     }
 
-    /// Fills a strongly-typed [`CcNativeMessagesPayload`] + ordered [`HeaderMap`] + UDS transport
-    /// envelope from `draft` and `ctx`.
     pub fn fill_with_options(
         &self,
         draft: &AttemptDraft,
@@ -596,7 +503,6 @@ impl CcNativeBuilder {
         let spec = current_spec();
         let is_count_tokens = draft.semantics().is_count_tokens;
 
-        // 1. Resolve target wire model & detect `[1m]` suffix.
         let raw_model = ctx
             .model_override
             .as_deref()
@@ -621,9 +527,6 @@ impl CcNativeBuilder {
             && !model_lower.contains("haiku-5")
             && !model_lower.contains("5-haiku");
 
-        // 2. Resolve effective CC prompt mode (`Passthrough` / `Official` / `OfficialFull` / `Zero` / `Custom`)
-        //    strictly from resolved `SlotContext` & `OfficialAuxiliary` — Config 1 (`Official`) and
-        //    Config 2 (`OfficialFull`) with `fixed_official=true` ALWAYS lock and NEVER passthrough.
         let prompt_mode = resolve_cc_prompt_mode(draft, ctx);
         let is_official_cc_inbound = false;
         let is_shm_channel = ctx.channel == TargetChannel::CcNativeShm;
@@ -639,7 +542,6 @@ impl CcNativeBuilder {
                 .and_then(Value::as_bool)
                 == Some(true);
 
-        // 3. Collect sticky-rejected betas (case-insensitive) for atomic header+field pairing.
         let mut rejected_betas: HashSet<String> = ctx
             .sticky_rejected_betas
             .iter()
@@ -651,8 +553,6 @@ impl CcNativeBuilder {
             rejected_betas.insert(BETA_DANGEROUS_TOOL_USE.to_owned());
         }
 
-        // 4. Classify pure built-in fixed tasks (`compact` / `title` / `auto_mode_classifier`),
-        //    resolve subagent/request-class telemetry, and compute thinking & conditional betas.
         let builtin_task_kind =
             detect_cc_builtin_task_kind(draft, prompt_mode, is_crag_native_channel);
         let subagent_telemetry =
@@ -707,10 +607,6 @@ impl CcNativeBuilder {
             .get("output_config_task_budget")
             .filter(|v| !v.is_null());
 
-        // 5. Build ordered `anthropic-beta` token list (16 interactive `cli` default / 16 haiku-5 /
-        //    11-12 haiku-4-5 / 15 auto with `thinking-display-updates-2026-08-18`) plus conditional
-        //    betas minus any `sticky_rejected_betas`. When `thinking_val` degrades to `None`,
-        //    atomically strip all `thinking-*` and `interleaved-thinking-*` betas.
         let mut active_betas = build_ordered_anthropic_betas_full(
             &model_lower,
             is_auto_model,
@@ -724,14 +620,8 @@ impl CcNativeBuilder {
             &rejected_betas,
         );
         let allow_inbound_beta_override = !is_crag_native_channel;
-        // Native CC 2.1.337 compaction & server-side fallback beta parity:
-        // - Compaction omits `extended-cache-ttl-2025-04-11`.
-        // - `fallbacks == "default"` emits `server-side-fallback-2026-07-01`, whereas non-empty
-        //   array `fallbacks` (or `is_compaction_class` without `"default"`) emits
-        //   `server-side-fallback-2026-06-01` (never both).
-        // - `fallback-credit-2026-06-01` is emitted ONLY when `is_compaction_class` OR
-        //   `fallback_credit_token` is present and non-empty.
-        // - Inserted in canonical order right after `effort-2025-11-24`.
+        // Compaction omits `extended-cache-ttl`; `fallbacks == "default"` uses `2026-07-01` vs `2026-06-01`
+        // (mutually exclusive); `fallback-credit` requires compaction or a non-empty token.
         let fallbacks_val = draft.passthrough().extra_fields.get("fallbacks");
         let is_default_fallbacks = fallbacks_val
             .and_then(Value::as_str)
@@ -873,11 +763,9 @@ impl CcNativeBuilder {
             opts.cache_ttl.unwrap_or(CacheTtl::OneHour)
         };
 
-        // 6. C3 Rule 1: Sample `fp3` strictly from the first non-`is_system_context` real user text
-        //    BEFORE prepending `<system-reminder>` blocks!
+        // Sample `fp3` from the first real user text BEFORE prepending `<system-reminder>` blocks.
         let pre_sampled_user_text = first_real_user_text_from_draft(draft);
 
-        // 7. Resolve top-level & per-turn `effort`.
         let resolved_effort = if allow_effort {
             normalize_effort(draft.params().effort.as_deref()).or_else(|| {
                 if !is_official_cc_inbound && supports_effort_by_default(&model_lower) {
@@ -890,13 +778,7 @@ impl CcNativeBuilder {
             None
         };
 
-        // 8. Assemble `messages[]` & relocate/strip directives according to `prompt_mode`.
-        // Resolve real outbound `caller_cwd` BEFORE `assemble_cc_messages` strips `OfficialEnvBlock`:
-        // - Prefer sanitizer-resolved `draft.outbound_caller_cwd` (virtualized `virtual_cwd` when
-        //   slot path virtualization rewrote a caller-supplied `pwd`, raw `detected_caller_cwd`
-        //   when virtualization is off, or `None` when caller supplied no `pwd`).
-        // - Fallback to direct draft extraction when builder is called without sanitizer.
-        // - NEVER fabricate `"/tmp/workspace"` for CRAG transport envelopes!
+        // Resolve `caller_cwd` before `assemble_cc_messages` strips `OfficialEnvBlock`; never fabricate `"/tmp/workspace"`.
         let mut outbound_caller_cwd: Option<String> = if draft.caller_cwd_resolved {
             draft
                 .outbound_caller_cwd
@@ -941,20 +823,13 @@ impl CcNativeBuilder {
             &spec,
         );
 
-        // Finalize `fp3` input: strictly `first_real_user_text_for_fp3` when present; if inbound
-        // had no real user text at all and C3 Rule 2 synthesized a plain `"Continue."` user block
-        // (with zero leading reminders), use `"Continue."`, otherwise `""`.
-        // Skip UTF-16 `fp3` hashing when targeting a real CRAG slot (`!emit_fixed_opt && !is_count_tokens`)
-        // where `system` assembly and `cch`/`fp3` signing are owned natively by CRAG.
         let fp3_source_text = match pre_sampled_user_text {
             Some(real_text) => real_text,
             None if used_synthetic_continue_for_fp3 => CONTINUE_FALLBACK_TEXT,
             None => "",
         };
 
-        // 9. Final anti-prefill guard: if `last_is_turn` (e.g. OpenAI Chat / Responses completed
-        //    turn) OR adaptive thinking is active and the final non-directive message is `assistant`,
-        //    append a valid `user` continuation message so upstream never misinterprets as prefill.
+        // Append a `user` continuation if `last_is_turn` or adaptive thinking ends on `assistant` to prevent prefill.
         let adaptive_thinking_active = thinking_val
             .as_ref()
             .and_then(|t| t.get("type"))
@@ -971,22 +846,12 @@ impl CcNativeBuilder {
             }));
         }
 
-        // Final structural closure: guarantee zero orphan `tool_use` / `tool_result` blocks reach
-        // Anthropic even if upstream turns were truncated or mid-conversation turns shifted.
         crate::repair_outbound_anthropic_tool_pairs(&mut messages);
 
-        // Entrypoint coherence: ALL rebuilt CRAG / CC slot requests exit exclusively in
-        // interactive `cli` mode (`cc_entrypoint=cli` + `claude-cli/2.1.337 (external, cli)`).
         let entrypoint = "cli";
 
-        // 10. Build `system` (`Option<Vec<Value>>`) strictly according to rebuilt `prompt_mode`:
-        // - `Zero` / `Custom`: emit ONLY cleaned non-official `CustomSystem` leading blocks (`None` if empty).
-        // - `Official` / `OfficialFull` on `CcNativeCrag` / `CcNativeShm`:
-        //   - For `/v1/messages` (without `emit_fixed_opt`): emit `None` directly so CRAG owns
-        //     locked-version system assembly via `prompt_spec` + `builtin_task_kind`.
-        //   - For `/v1/messages/count_tokens`: emit `None` ONLY when the slot advertises
-        //     `crag_count_tokens_prompt_spec_v1` (and `!emit_fixed_opt`); legacy pre-upgrade CRAG
-        //     kernels without that capability receive fixed `system` blocks so they never undercount.
+        // Delegate `system` (`None`) to CRAG on `/v1/messages`, and on `count_tokens` only when the slot
+        // advertises `crag_count_tokens_prompt_spec_v1` (pre-upgrade kernels need fixed blocks to avoid undercounting).
         let delegate_system_to_crag = is_crag_native_channel
             && !emit_fixed_opt
             && (!is_count_tokens || opts.crag_count_tokens_prompt_spec_v1);
@@ -1072,13 +937,10 @@ impl CcNativeBuilder {
             }
         }
 
-        // 11. Build `tools` (`Option<Vec<Value>>`), honoring `ToolChoice` filtering & atomic beta stripping.
         let eager_streaming = opts.eager_tool_streaming.unwrap_or(false);
         let mut tools_val =
             build_cc_tools_array(draft, eager_streaming, default_ttl, &rejected_betas, &spec)?;
 
-        // 12. Rolling cache breakpoint placement & global `<= 4` budget + monotonic TTL repair
-        //     (including CC 2.1.328+ top-level automatic `body.cache_control`).
         let mut top_level_cache_control = extract_sanitized_top_level_cache_control(
             &draft.passthrough().extra_fields,
             default_ttl,
@@ -1126,10 +988,6 @@ impl CcNativeBuilder {
             !opts.cache_breakpoints_none,
         );
 
-        // 13. Resolve session UUID, human-turn-derived `prompt_uuid`, and fresh per-attempt
-        //     random UUIDv4 `x-client-request-id` + `metadata`.
-        //     On managed CRAG/SHM slots, never forward caller `x-claude-code-prompt-id`; always
-        //     synthesize a fresh slot-isolated prompt UUID from `(session_uuid, human_turns)`.
         let session_uuid = resolve_cc_session_uuid(draft, ctx, opts);
         let prompt_uuid = if is_crag_native_channel {
             let human_turns = count_human_prompt_turns(draft);
@@ -1156,8 +1014,6 @@ impl CcNativeBuilder {
             Some(build_cc_metadata(draft, ctx, &session_uuid))
         };
 
-        // 14. Build `context_management`, `output_config`, `diagnostics`, and preserved CC fields
-        //     (respecting atomic sticky-beta stripping; stripping non-CC sampling/tool_choice).
         let allow_compact_20260112 = !rejected_betas.contains(BETA_COMPACT_20260112);
         let allow_compact_20260904 = !rejected_betas.contains(BETA_COMPACT_20260904);
         let has_compaction_history = draft.items().iter().any(|item| {
@@ -1239,10 +1095,7 @@ impl CcNativeBuilder {
         let diagnostics_val = if is_count_tokens || !allow_diagnostics {
             None
         } else if ctx.slot_switched || ctx.session_purified {
-            // #3755: a switched / purified session must never forward the caller's
-            // `previous_message_id` (it may point at the old slot); other diagnostics keys
-            // survive. Gateway-tracked ids are keyed by (session, account, node), so once the
-            // switch turn itself is over they are safe to chain on the new slot.
+            // Switched/purified sessions must drop caller `previous_message_id` (may point at old slot).
             let mut reset = draft
                 .passthrough()
                 .anthropic_diagnostics
@@ -1390,7 +1243,6 @@ impl CcNativeBuilder {
             stream: stream_flag,
         };
 
-        // 15. Build ordered application wire headers + Turn 2+ tool telemetry + subagent dispatch.
         let tool_telemetry =
             collect_cc_tool_telemetry(draft, &session_uuid, is_crag_native_channel, &spec);
         let bearer = opts.bearer_token.as_deref().or_else(|| {
@@ -1414,7 +1266,6 @@ impl CcNativeBuilder {
         );
         let header_map = wire_headers_to_headermap(&ordered_wire_headers)?;
 
-        // 16. Build kernel UDS `transport_envelope` (`crag_prompt_spec` v1 + V6 control fields).
         let endpoint_path = if is_count_tokens {
             CompactString::const_new(CC_COUNT_TOKENS_ENDPOINT_PATH)
         } else {

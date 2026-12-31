@@ -1,8 +1,3 @@
-//! Step 1 streaming facts extraction & origin/session resolution for Anthropic `/v1/messages`.
-//!
-//! Performs zero-full-history-allocation `serde` deserialization to populate bounded `RoutingFacts`
-//! before Step 2 full normalization (`parse_anthropic_full`).
-
 use super::{
     BoundedPreviewBuffers, detect_non_cc_client_origin, extract_header_session_key,
     is_agy_cli_identity_text, is_prefill_fake_clearance_text, push_bounded_tail,
@@ -35,8 +30,6 @@ pub(super) fn is_count_tokens_header(headers: &HeaderMap) -> bool {
                 || t.ends_with("/count_tokens")
         })
 }
-
-// --- Zero-full-history-allocation Step 1 streaming visitor ---
 
 #[derive(Default)]
 struct AnthropicStreamingFacts {
@@ -470,7 +463,7 @@ impl<'de> Visitor<'de> for BlockFactsSeed<'_> {
                     }
                 }
                 "content" => {
-                    // Nested `tool_result.content`: stream without retaining DOM and NEVER push into `tail_text_8kb`.
+                    // Stream `tool_result.content` without retaining DOM and never push into `tail_text_8kb`.
                     let mut dummy_texts = Vec::new();
                     let mut dummy_str = false;
                     map.next_value_seed(MessageContentFactsSeed {
@@ -482,7 +475,6 @@ impl<'de> Visitor<'de> for BlockFactsSeed<'_> {
                     })?;
                 }
                 _ => {
-                    // Skips `thinking`, `data` (base64 / redacted_thinking), `input` (tool args), etc.
                     let _ = map.next_value::<IgnoredAny>()?;
                 }
             }
@@ -555,7 +547,6 @@ impl<'de> serde::Deserialize<'de> for LightMediaSourceStub {
                 let mut out = LightMediaSourceStub::default();
                 while let Some(k) = map.next_key::<std::borrow::Cow<'de, str>>()? {
                     if k.as_ref() == "url" {
-                        // Tolerate string, bool, or null (`flexURLString`)
                         let val = map.next_value::<Value>()?;
                         if let Some(s) = val.as_str() {
                             out.url = Some(s.to_owned());
@@ -927,8 +918,6 @@ fn extract_session_id_from_user_id(uid_val: &Value) -> Option<String> {
                         .map(str::to_owned);
                 }
             }
-            // Match Node `identity-rewrite.mjs::parseUserId`:
-            // `^user_(.*?)_account_(.*?)_session_(.*)$` (never treat plain user IDs as session IDs).
             let rest = s.strip_prefix("user_")?;
             let (_, after_account) = rest.split_once("_account_")?;
             let (_, sid) = after_account.split_once("_session_")?;

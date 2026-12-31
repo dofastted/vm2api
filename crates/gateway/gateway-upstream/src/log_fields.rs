@@ -1,21 +1,14 @@
-//! SSOT helpers for `usage_logs` and `request_attempts` field parity with Node
-//! (`src/lib/protocol/log-fields.mjs`, `src/lib/protocol/thinking.mjs`,
-//! `src/lib/identity/identity-rewrite.mjs`, `src/lib/admin/request-log.mjs`).
-
 use compact_str::CompactString;
 use gateway_ir::FlatStopReason;
 use gateway_store::ApiKeyAuthRecord;
 use http::HeaderMap;
 use serde_json::Value;
 
-/// Maximum length persisted in `usage_logs.{session_id, outbound_session_id, scheduler_session_id, inbound_device_id}`.
 pub const SESSION_ID_MAX: usize = 200;
 
-/// Maximum length persisted in `usage_logs.upstream_type` / `request_attempts.upstream_type`.
 const ERROR_TOKEN_MAX: usize = 128;
 
-/// Catalog default reasoning efforts aligned 1:1 with `CATALOG_EFFORT` in
-/// `src/lib/protocol/thinking.mjs:325-340` (longer IDs first).
+/// Longer IDs must come first for prefix matching.
 const ANTHROPIC_CATALOG_EFFORT: &[(&str, &str)] = &[
     ("haiku-5", "medium"),
     ("sonnet-5-6", "medium"),
@@ -37,7 +30,6 @@ const ANTHROPIC_CATALOG_EFFORT: &[(&str, &str)] = &[
     ("mythos-5-1", "high"),
 ];
 
-/// Bounded session/device ID for `usage_logs` (`sessionIdForLog` parity).
 pub fn session_id_for_log(value: Option<&str>) -> Option<String> {
     let trimmed = value?.trim();
     if trimmed.is_empty() {
@@ -46,7 +38,6 @@ pub fn session_id_for_log(value: Option<&str>) -> Option<String> {
     Some(trimmed.chars().take(SESSION_ID_MAX).collect())
 }
 
-/// API key kind label aligned with `request-log.mjs` (`master` / `panel` / `managed`).
 pub fn api_key_kind_for_log(api_key: &ApiKeyAuthRecord) -> &'static str {
     if api_key.id.as_str() == "__master__" || api_key.role.eq_ignore_ascii_case("master") {
         "master"
@@ -57,7 +48,6 @@ pub fn api_key_kind_for_log(api_key: &ApiKeyAuthRecord) -> &'static str {
     }
 }
 
-/// Billing group ID aligned with Node `req.apiKeyRecord?.group_id ?? 1`.
 pub fn group_id_for_log(api_key: &ApiKeyAuthRecord) -> Option<i64> {
     let parsed = api_key
         .tier_policy
@@ -72,9 +62,6 @@ pub fn group_id_for_log(api_key: &ApiKeyAuthRecord) -> Option<i64> {
     Some(parsed)
 }
 
-/// Extract `(session_id, device_id)` from Anthropic `metadata.user_id`, supporting both:
-/// 1. Modern JSON string: `{"device_id":"...","account_uuid":"...","session_id":"..."}`
-/// 2. Legacy string: `user_<hex>_account_<uuid>_session_<id>`
 pub fn parse_anthropic_metadata_user_id(raw: &str) -> (Option<String>, Option<String>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -105,7 +92,6 @@ pub fn parse_anthropic_metadata_user_id(raw: &str) -> (Option<String>, Option<St
     (sid, did)
 }
 
-/// Extract outbound `session_id` from an Anthropic `metadata` JSON value (`sessionIdFromOutboundBody` parity).
 pub fn extract_session_id_from_metadata(metadata: Option<&Value>) -> Option<String> {
     let obj = metadata?.as_object()?;
     if let Some(uid) = obj.get("user_id").and_then(Value::as_str) {
@@ -119,7 +105,6 @@ pub fn extract_session_id_from_metadata(metadata: Option<&Value>) -> Option<Stri
         .and_then(|s| session_id_for_log(Some(s)))
 }
 
-/// Extract inbound `device_id` from raw Anthropic body (`metadata.user_id` or `metadata.device_id`).
 pub fn extract_device_id_from_body(body: Option<&Value>) -> Option<String> {
     let meta = body?.get("metadata")?.as_object()?;
     if let Some(uid) = meta.get("user_id").and_then(Value::as_str) {
@@ -133,7 +118,7 @@ pub fn extract_device_id_from_body(body: Option<&Value>) -> Option<String> {
         .and_then(|s| session_id_for_log(Some(s)))
 }
 
-/// Caller identity for scheduling and audit only. Codex egress uses the selected slot's installation.
+/// Scheduling/audit only; Codex egress uses the selected slot's installation.
 pub struct CodexInboundIdentity {
     pub machine_id: Option<CompactString>,
     pub device_id: Option<CompactString>,
@@ -207,13 +192,10 @@ impl CodexInboundIdentity {
     }
 }
 
-/// Extract outbound `session_id` from a full Anthropic body JSON (`body.metadata.user_id`).
 pub fn extract_session_id_from_anthropic_body(body: Option<&Value>) -> Option<String> {
     extract_session_id_from_metadata(body?.get("metadata"))
 }
 
-/// Sanitize a real upstream error type token (`sanitizeErrorToken` parity in `request-log.mjs:1336`).
-/// Only accepts clean non-whitespace identifier-like error types (never route names like `crag-uds`).
 pub fn sanitize_error_token(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() || trimmed.len() > ERROR_TOKEN_MAX {
@@ -228,9 +210,7 @@ pub fn sanitize_error_token(raw: Option<&str>) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-/// Extract the genuine upstream error type (e.g. `invalid_request_error`, `api_error`,
-/// `overloaded_error`, `rate_limit_error`, `RESOURCE_EXHAUSTED`) from a non-2xx upstream body.
-/// Returns `None` if the body is not structured JSON with an upstream error type (NEVER falls back to `via`).
+/// Genuine upstream JSON error type only; never fall back to route/via names.
 pub fn extract_upstream_error_type(body_text: &str) -> Option<String> {
     let val: Value = serde_json::from_str(body_text).ok()?;
     let err_obj = val.get("error").and_then(Value::as_object);
@@ -248,7 +228,6 @@ pub fn extract_upstream_error_type(body_text: &str) -> Option<String> {
     sanitize_error_token(candidate)
 }
 
-/// Normalize a reasoning effort value to the closed set in `REASONING_EFFORTS` (`log-fields.mjs:6`).
 pub fn normalize_reasoning_effort(raw: Option<&str>) -> Option<&'static str> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() {
@@ -270,7 +249,6 @@ pub fn normalize_reasoning_effort(raw: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// Map a thinking token budget to a normalized effort bucket (`effortFromThinkingBudget` parity).
 pub fn effort_from_thinking_budget(budget: i64) -> &'static str {
     if budget == 0 {
         "none"
@@ -294,8 +272,6 @@ fn strip_1m_suffix(s: &str) -> &str {
     }
 }
 
-/// Extract effort hint embedded in a model name (e.g. `gemini-3.1-pro-high`, `gemini-4-neon(medium)`).
-/// Exact parity with `effortFromModelName` in `src/lib/protocol/log-fields.mjs:53-63`.
 pub fn effort_from_model_name(model: &str) -> Option<&'static str> {
     let mut text = strip_1m_suffix(model);
     if text.is_empty() {
@@ -360,8 +336,6 @@ fn last_message_output_config_effort(messages: &[Value]) -> Option<&'static str>
     None
 }
 
-/// Extract explicit requested reasoning effort from an inbound JSON body across all dialects
-/// (`reasoningEffortOf` parity in `src/lib/protocol/log-fields.mjs:81-102`).
 pub fn reasoning_effort_of_inbound(inbound: &Value) -> Option<&'static str> {
     let obj = inbound.as_object()?;
     if let Some(msgs) = obj.get("messages").and_then(Value::as_array) {
@@ -390,8 +364,6 @@ pub fn reasoning_effort_of_inbound(inbound: &Value) -> Option<&'static str> {
     None
 }
 
-/// Returns true if a Claude model supports the `output_config.effort` parameter
-/// (`modelSupportsEffort` parity in `src/lib/protocol/thinking.mjs`).
 pub fn anthropic_model_supports_effort(model: &str) -> bool {
     let m = strip_1m_suffix(model).to_ascii_lowercase();
     if m.is_empty() {
@@ -426,8 +398,6 @@ pub fn anthropic_model_supports_effort(model: &str) -> bool {
         || m.contains("mythos")
 }
 
-/// Resolve Anthropic model default effort (`resolveModelDefaultEffort` parity in `thinking.mjs:297-308`).
-/// Returns `None` when configured to `"off"` or when the model does not support effort.
 pub fn anthropic_model_default_effort(
     model: &str,
     routing_raw: Option<&Value>,
@@ -480,12 +450,6 @@ fn effort_from_anthropic_thinking_value(thinking: &Value) -> Option<&'static str
     None
 }
 
-/// Resolve `usage_logs.reasoning_effort` for Anthropic / CRAG requests (`loggedReasoningEffort` parity):
-/// 1. Outbound message-level `messages[*].output_config.effort` (last non-empty wins)
-/// 2. Outbound top-level `output_config.effort`
-/// 3. Inbound explicit effort (`output_config.effort`, `effort`, `reasoning_effort`, `reasoning.effort`)
-/// 4. Explicit thinking budget / disabled (`thinking.type == "disabled"` -> `"none"`, `thinking.budget_tokens` -> bucket)
-/// 5. Model default effort for effort-capable Claude models (adaptive/default effort; `off` stays `None`).
 pub fn resolve_anthropic_logged_reasoning_effort(
     outbound_output_config: Option<&Value>,
     outbound_messages: Option<&[Value]>,
@@ -535,9 +499,6 @@ pub fn resolve_anthropic_logged_reasoning_effort(
     None
 }
 
-/// Resolve `usage_logs.reasoning_effort` for Codex / OpenAI requests:
-/// 1. Outbound `reasoning.effort` (what was actually sent to upstream/codex-kernel)
-/// 2. Inbound explicit effort (`reasoning.effort`, `reasoning_effort`, `effort`).
 pub fn resolve_codex_logged_reasoning_effort(
     outbound_reasoning: Option<&Value>,
     inbound: Option<&Value>,
@@ -558,8 +519,6 @@ pub fn resolve_codex_logged_reasoning_effort(
     None
 }
 
-/// Resolve `usage_logs.reasoning_effort` for Gemini / CRAGGemini requests
-/// (`resolveGeminiReasoningEffort` parity in `src/lib/protocol/log-fields.mjs:109-150`).
 pub fn resolve_gemini_logged_reasoning_effort(
     outbound_gen_cfg: Option<&Value>,
     inbound: Option<&Value>,
@@ -704,8 +663,6 @@ fn parse_gemini_model_for_audit(raw: &str) -> Option<(String, Option<&'static st
     Some((work, effort))
 }
 
-/// Tri-state model mismatch (`modelMismatch` parity in `src/lib/protocol/log-fields.mjs:286-306`):
-/// `None` = either side empty, `Some(0)` = match, `Some(1)` = mismatch.
 pub fn compute_model_mismatch(requested: &str, upstream: &str) -> Option<i32> {
     let req_trim = requested.trim();
     let up_trim = upstream.trim();
@@ -734,7 +691,6 @@ pub fn compute_model_mismatch(requested: &str, upstream: &str) -> Option<i32> {
     Some(1)
 }
 
-/// Canonical string representation of `FlatStopReason` for `usage_logs.stop_reason`.
 pub fn flat_stop_reason_to_log(reason: &FlatStopReason) -> Option<String> {
     match reason {
         FlatStopReason::EndTurn => Some("end_turn".to_owned()),
@@ -855,7 +811,6 @@ mod tests {
 
     #[test]
     fn anthropic_reasoning_effort_covers_explicit_budget_adaptive_and_catalog_defaults() {
-        // 1. Explicit outbound output_config.effort
         assert_eq!(
             resolve_anthropic_logged_reasoning_effort(
                 Some(&json!({"effort": "xhigh"})),
@@ -869,7 +824,6 @@ mod tests {
             Some("xhigh")
         );
 
-        // 2. Per-turn message output_config.effort wins over top-level
         let msgs = vec![
             json!({"role": "user", "content": "hi"}),
             json!({"role": "system", "content": [], "output_config": {"effort": "max"}}),
@@ -887,7 +841,6 @@ mod tests {
             Some("max")
         );
 
-        // 3. Explicit thinking.budget_tokens without output_config.effort
         assert_eq!(
             resolve_anthropic_logged_reasoning_effort(
                 None,
@@ -913,7 +866,6 @@ mod tests {
             Some("low")
         );
 
-        // 4. Adaptive thinking on Claude 4.6 / 4.8 / 5.5 -> catalog default
         assert_eq!(
             resolve_anthropic_logged_reasoning_effort(
                 None,
@@ -951,7 +903,6 @@ mod tests {
             Some("medium")
         );
 
-        // 5. Legacy Haiku without thinking stays None
         assert_eq!(
             resolve_anthropic_logged_reasoning_effort(
                 None,
@@ -964,7 +915,6 @@ mod tests {
             None
         );
 
-        // 6. Routing default_effort = "off" keeps None
         let routing_off = json!({
             "model_params": { "claude-sonnet-5-5": { "default_effort": "off" } }
         });
@@ -983,13 +933,11 @@ mod tests {
 
     #[test]
     fn codex_and_gemini_reasoning_effort_match_node_ssot() {
-        // Codex outbound reasoning.effort
         assert_eq!(
             resolve_codex_logged_reasoning_effort(Some(&json!({"effort": "high"})), None)
                 .as_deref(),
             Some("high")
         );
-        // Codex inbound reasoning.effort when outbound omitted (e.g. none)
         assert_eq!(
             resolve_codex_logged_reasoning_effort(
                 None,
@@ -999,7 +947,6 @@ mod tests {
             Some("none")
         );
 
-        // Gemini thinkingConfig.thinkingLevel
         assert_eq!(
             resolve_gemini_logged_reasoning_effort(
                 Some(&json!({"thinkingConfig": {"thinkingLevel": "THINKING_LEVEL_MEDIUM"}})),
@@ -1011,7 +958,6 @@ mod tests {
             .as_deref(),
             Some("medium")
         );
-        // Gemini thinkingConfig.thinkingBudget
         assert_eq!(
             resolve_gemini_logged_reasoning_effort(
                 Some(&json!({"thinkingConfig": {"thinkingBudget": 16384}})),
@@ -1023,7 +969,6 @@ mod tests {
             .as_deref(),
             Some("high")
         );
-        // Gemini model suffix fallback
         assert_eq!(
             resolve_gemini_logged_reasoning_effort(
                 None,

@@ -271,7 +271,6 @@ fn telemetry_temp_fields_json_null_means_clear_not_missing() {
             .unwrap();
     assert_eq!(zero.temp_unschedulable_until_ms, Some(Some(0)));
 
-    // Round-trip: outer None omits keys so partial updates do not turn into explicit null clears.
     let partial_val = serde_json::to_value(&partial).unwrap();
     assert!(partial_val.get("unschedulable_reason").is_none());
     assert!(partial_val.get("temp_unschedulable_until_ms").is_none());
@@ -281,7 +280,6 @@ fn telemetry_temp_fields_json_null_means_clear_not_missing() {
     assert_eq!(partial_rt.temp_unschedulable_until_ms, None);
     assert_eq!(partial_rt.temp_unschedulable_reason, None);
 
-    // Round-trip: Some(None) serializes explicit JSON null and deserializes back as Some(None).
     let clear_val = serde_json::to_value(&upd).unwrap();
     assert_eq!(
         clear_val.get("temp_unschedulable_until_ms"),
@@ -435,8 +433,6 @@ fn decision_explain_serializes_expected_fields() {
     assert_eq!(val["affinity"]["session_id_source"], "generated_uuidv4");
 }
 
-/// R9: the new explain fields are optional both ways — an unset explain serializes exactly the
-/// pre-R9 keys, a pre-R9 payload still parses, and set fields use snake_case wire values.
 #[test]
 fn decision_explain_r9_fields_are_optional_and_old_payloads_parse() {
     let mut exp = DecisionExplain::new(
@@ -468,7 +464,6 @@ fn decision_explain_r9_fields_are_optional_and_old_payloads_parse() {
     }
     assert!(val["excluded"][0].get("transient_ban").is_none());
 
-    // A pre-R9 payload (none of the new keys) still parses, with the new fields empty.
     let old = r#"{
         "request_id": "req_old", "config_version": 1, "origin_pool_id": "p",
         "resolved_pool_id": "p", "model": "m", "is_downgraded": false,
@@ -504,7 +499,6 @@ fn decision_explain_r9_fields_are_optional_and_old_payloads_parse() {
         serde_json::json!({"error_rate_ewma": 0.25, "samples": 3})
     );
     assert_eq!(val["probe_budget_used"], 5);
-    // `cause` uses the same wire spelling as `ErrorClass::Server5xx` (`server5xx`).
     assert_eq!(
         val["excluded"][0]["transient_ban"],
         serde_json::json!({"cause": "server5xx", "recovery": "half_open_throttled", "until_ms": 1000})
@@ -702,7 +696,6 @@ fn phase1_pure_rust_ssot_telemetry_live_snapshot_and_idle_first_contracts() {
 
 #[test]
 fn contract_b_quota_group_cooldown_scope_and_live_model_cooldowns_roundtrip() {
-    // 1. Backward compat: legacy AcquireRequest / FailureReport / ReleaseRequest without new fields
     let legacy_req: AcquireRequest = serde_json::from_str(
         r#"{"request_id":"r_leg","origin_pool_id":"p1","model":"gemini-3.1-pro","session_id":"s1"}"#,
     )
@@ -741,7 +734,6 @@ fn contract_b_quota_group_cooldown_scope_and_live_model_cooldowns_roundtrip() {
     .unwrap();
     assert_eq!(scoped_rel.cooldown_scope.as_deref(), Some("group:3p"));
 
-    // 2. LiveNodeSnapshot: omits empty model_cooldowns, roundtrips populated entries
     let live_with_cd = serde_json::json!({
         "node_key": "gemini_env:g1",
         "node_type": "gemini_env",
@@ -786,7 +778,6 @@ fn contract_b_quota_group_cooldown_scope_and_live_model_cooldowns_roundtrip() {
 
 #[test]
 fn three_pool_two_state_and_strategy_contract_serde() {
-    // MainPoolKind + alias
     assert_eq!(
         serde_json::to_string(&MainPoolKind::Anthropic).unwrap(),
         r#""anthropic""#
@@ -802,7 +793,6 @@ fn three_pool_two_state_and_strategy_contract_serde() {
     let google_alias: MainPoolKind = serde_json::from_str(r#""gemini""#).unwrap();
     assert_eq!(google_alias, MainPoolKind::Google);
 
-    // Two-state PoolAvailabilityState
     assert_eq!(
         serde_json::to_string(&PoolAvailabilityState::Available).unwrap(),
         r#""available""#
@@ -812,9 +802,6 @@ fn three_pool_two_state_and_strategy_contract_serde() {
         r#""unavailable""#
     );
 
-    // RestrictReason exact snake_case wire names (including rate_limited_429 and the
-    // saturation-split codes; concurrency_full keeps the #4167 panel-side string so
-    // both sides agree on one wire name)
     for (variant, wire) in [
         (RestrictReason::SeatsFull, r#""seats_full""#),
         (RestrictReason::ConcurrencyFull, r#""concurrency_full""#),
@@ -838,7 +825,6 @@ fn three_pool_two_state_and_strategy_contract_serde() {
     let legacy_429: RestrictReason = serde_json::from_str(r#""rate_limited429""#).unwrap();
     assert_eq!(legacy_429, RestrictReason::RateLimited429);
 
-    // UnavailableReason exact snake_case wire names
     for (variant, wire) in [
         (UnavailableReason::Disabled, r#""disabled""#),
         (UnavailableReason::PermanentBan, r#""permanent_ban""#),
@@ -857,7 +843,6 @@ fn three_pool_two_state_and_strategy_contract_serde() {
         assert_eq!(decoded, variant);
     }
 
-    // IntraTierStrategy canonical + aliases
     let cf: IntraTierStrategy = serde_json::from_str(r#""cache_first""#).unwrap();
     assert_eq!(cf, IntraTierStrategy::CacheFirst);
     assert_eq!(serde_json::to_string(&cf).unwrap(), r#""cache_first""#);
@@ -866,7 +851,6 @@ fn three_pool_two_state_and_strategy_contract_serde() {
     let legacy_swrr: IntraTierStrategy = serde_json::from_str(r#""least_inflight_swrr""#).unwrap();
     assert_eq!(legacy_swrr.canonical(), IntraTierStrategy::Balanced);
 
-    // Default sub_weight is unified to 10
     let node_min: BackendNodeConfig = serde_json::from_str(
         r#"{"node_key":"gemini_env:g1","node_type":"gemini_env","node_id":"g1","provider":"google"}"#,
     )
@@ -874,7 +858,6 @@ fn three_pool_two_state_and_strategy_contract_serde() {
     assert_eq!(node_min.sub_weight, 10);
     assert_eq!(node_min.resolved_main_pool(), Some(MainPoolKind::Google));
 
-    // AnthropicQuotaPolicy accepts both nested `{ tiers, quota }` and flat top-level fields
     let nested: AnthropicQuotaPolicy = serde_json::from_str(
         r#"{
             "tiers": { "pro": { "limit_5h": 0.90, "limit_7d": 0.85 } },
@@ -913,7 +896,6 @@ fn three_pool_two_state_and_strategy_contract_serde() {
     assert!((flat.quota.exhaustion_guard_new_session - 0.85).abs() < 1e-6);
     assert!((flat.quota.exhaustion_guard_stop - 0.95).abs() < 1e-6);
 
-    // 3-state double_option contract on all new NodeTelemetryUpdate patch fields
     let omitted: NodeTelemetryUpdate =
         serde_json::from_str(r#"{"node_key":"claude_vm:vm1"}"#).unwrap();
     assert_eq!(omitted.quota_reset_5h_at_ms, None);
@@ -922,7 +904,6 @@ fn three_pool_two_state_and_strategy_contract_serde() {
     assert_eq!(omitted.quota_override, None);
     assert_eq!(omitted.active_hours_window, None);
     assert_eq!(omitted.model_allowlist, None);
-    // A sender that predates the OAuth-rotation fields must still parse.
     assert_eq!(omitted.credential_rotated_at_ms, None);
     assert_eq!(omitted.attempt_started_at_ms, None);
     let omitted_val = serde_json::to_value(&omitted).unwrap();
@@ -1169,7 +1150,6 @@ fn prompt_mask_mode_and_policy_serde_roundtrip() {
         ThinkingSignatureReplaceMode::Inherit
     );
 
-    // ThinkingSignatureReplaceMode roundtrip on PoolConfig and ResolvedPromptPolicy.
     for (variant, wire) in [
         (ThinkingSignatureReplaceMode::Inherit, "inherit"),
         (ThinkingSignatureReplaceMode::On, "on"),
@@ -1226,7 +1206,6 @@ fn credential_health_policy_defaults_enforce_and_ipc_contracts_roundtrip() {
         CredentialHealthMode::Off
     );
 
-    // Backward compat: ConfigSnapshot without `credential_health` deserializes to default-enforce
     let snap: ConfigSnapshot = serde_json::from_str(r#"{"config_version":7}"#).unwrap();
     assert_eq!(snap.credential_health, CredentialHealthPolicy::default());
 
@@ -1247,7 +1226,6 @@ fn credential_health_policy_defaults_enforce_and_ipc_contracts_roundtrip() {
         CredentialHealthMode::Enforce
     );
 
-    // Backward compat: FailureReport & UnrestRequest omit new optional flags cleanly
     let fr: FailureReport = serde_json::from_str(r#"{"http_status":403}"#).unwrap();
     assert!(!fr.wording_only_ban);
     assert_eq!(fr.upstream_reason, None);
@@ -1256,7 +1234,6 @@ fn credential_health_policy_defaults_enforce_and_ipc_contracts_roundtrip() {
     assert!(!ur.clear_ban);
     assert!(!ur.credential_replaced);
 
-    // New persisted DTO & health observe round-trip
     let dto = PersistedCredentialHealthDto {
         codex_grant: Default::default(),
         node_key: CompactString::const_new("claude_vm:vm1"),
@@ -1334,7 +1311,6 @@ fn effective_base_weight_tier_at_tracks_live_7d_reset_and_live_snapshot_compat()
         codex_credits_balance: None,
     };
 
-    // Live reset overrides stale static auto_weight_tier=1
     assert_eq!(node.effective_base_weight_tier_at(Some(now + 1), now), 7);
     assert_eq!(
         node.effective_base_weight_tier_at(Some(now + day - 1), now),
@@ -1349,13 +1325,10 @@ fn effective_base_weight_tier_at_tracks_live_7d_reset_and_live_snapshot_compat()
         node.effective_base_weight_tier_at(Some(now + 6 * day), now),
         1
     );
-    // Elapsed reset drops back to 1
     assert_eq!(node.effective_base_weight_tier_at(Some(now), now), 1);
     assert_eq!(node.effective_base_weight_tier_at(Some(now - 1), now), 1);
-    // Absent live reset falls back to pre-computed auto_weight_tier
     node.auto_weight_tier = Some(5);
     assert_eq!(node.effective_base_weight_tier_at(None, now), 5);
-    // Manual mode ignores live 7d reset
     node.weight_tier_mode = WeightTierMode::Manual;
     node.weight_tier = 1;
     assert_eq!(node.effective_base_weight_tier_at(Some(now + 1), now), 1);
@@ -1380,7 +1353,6 @@ fn effective_base_weight_tier_at_tracks_live_7d_reset_and_live_snapshot_compat()
         }
     }
 
-    // LiveNodeSnapshot remains backward-compatible when quota_reset_7d_at_ms is omitted
     let legacy_live: LiveNodeSnapshot = serde_json::from_str(
         r#"{
             "node_key": "claude_vm:vm1",

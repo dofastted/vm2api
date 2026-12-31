@@ -1,4 +1,3 @@
-//! Cross-process grants must follow the same lifecycle as the per-account cap.
 use super::*;
 use scheduler_core::execution::{Claim, ExecutionBoard, ExecutionPermit};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -257,7 +256,6 @@ async fn balanced_five_overlapping_claims_spread_before_board_replies() {
         });
         engine.install_execution_board(board.clone()).unwrap();
         let acquire = |i| engine.acquire(turn(family, i, false));
-        // Cancellation before the grant must leave no phantom load or SWRR debit.
         let mut cancelled = Box::pin(acquire(99));
         std::future::poll_fn(|cx| {
             assert!(cancelled.as_mut().poll(cx).is_pending());

@@ -1,5 +1,3 @@
-//! Pure-Rust Base64, IANA TZif midnight math, cursor codecs, and `/v1/me/{quota,usage}` routes.
-
 use crate::proxy::{
     GatewayDataPlane, GatewayHttpState, GatewayRateLimiter, current_time_ms,
     extract_api_key_token_with_uri, localized_error_response,
@@ -17,10 +15,6 @@ use gateway_upstream::{format_utc_rfc3339_ms, round8 as round_money};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-
-// ============================================================================
-// Pure-Rust Base64 (Std & URL-safe) — zero Cargo.lock impact
-// ============================================================================
 
 const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -93,10 +87,6 @@ pub fn decode_base64url(raw: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-// ============================================================================
-// Pure-Rust IANA TZif Parser + DST-safe zonedDayStartMs (`core/timezone.mjs`)
-// ============================================================================
-
 #[derive(Clone, Debug)]
 struct TzifData {
     transitions: Vec<i64>,
@@ -138,7 +128,6 @@ fn parse_tzif_bytes(raw: &[u8]) -> Option<TzifData> {
         Some(i64::from_be_bytes(b))
     };
 
-    // v2/v3 appends a second 64-bit TZif block after the v1 block.
     let (data_offset, time_size) = if version == b'2' || version == b'3' {
         let isut_1 = read_be_u32(20)?;
         let isstd_1 = read_be_u32(24)?;
@@ -222,7 +211,6 @@ fn resolve_zoneinfo_file(zone: &str) -> Option<(String, TzifData)> {
         let parsed = parse_tzif_bytes(&bytes)?;
         return Some((rel, parsed));
     }
-    // Case-insensitive lookup for e.g. `america/new_york` -> `America/New_York`
     let mut cur = root.to_path_buf();
     let mut canonical_parts = Vec::new();
     for seg in rel.split('/') {
@@ -302,7 +290,6 @@ fn tzif_for_canonical(tz: &str) -> TzifData {
     }
 }
 
-/// Howard Hinnant `days_from_civil`: days since 1970-01-01.
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
@@ -312,7 +299,6 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Howard Hinnant `civil_from_days`: `(year, month, day)` from days since 1970-01-01.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
@@ -346,7 +332,6 @@ fn days_in_month(y: i64, m: u32) -> u32 {
     }
 }
 
-/// Pure-Rust RFC-3339 / YYYY-MM-DD parser returning `(epoch_sec, epoch_ms)`.
 pub(super) fn parse_iso_timestamp(raw: &str) -> Option<(i64, u64)> {
     let s = raw.trim();
     if s.len() < 10 {
@@ -431,7 +416,6 @@ pub(super) fn parse_iso_timestamp(raw: &str) -> Option<(i64, u64)> {
     Some((epoch_sec, epoch_ms))
 }
 
-/// Exact port of `src/lib/core/timezone.mjs::zonedDayStartMs`.
 pub fn zoned_day_start_ms(now_ms: u64, time_zone: &str, offset_days: i64) -> u64 {
     let tzif = tzif_for_canonical(time_zone);
     let now_sec = (now_ms / 1_000) as i64;
@@ -440,7 +424,6 @@ pub fn zoned_day_start_ms(now_ms: u64, time_zone: &str, offset_days: i64) -> u64
     let base_days = local_sec.div_euclid(86_400);
     let target_utc_like = (base_days + offset_days) * 86_400;
 
-    // Converge local wall-clock midnight -> UTC epoch seconds (handles DST shifts & skipped midnight).
     let mut candidate = target_utc_like - offset_sec;
     for _ in 0..4 {
         let off = tzif.offset_at_epoch_sec(candidate) as i64;
@@ -462,10 +445,6 @@ pub fn zoned_day_start_ms(now_ms: u64, time_zone: &str, offset_days: i64) -> u64
     let _ = civil_from_days(base_days);
     candidate.max(0) as u64 * 1_000
 }
-
-// ============================================================================
-// Query String & Self-Service Routes (`GET /v1/me/quota`, `GET /v1/me/usage`)
-// ============================================================================
 
 pub(super) fn parse_query_params(query: Option<&str>) -> HashMap<String, String> {
     let mut map = HashMap::new();
@@ -528,7 +507,6 @@ pub fn decode_cursor(raw: Option<&str>) -> Result<Option<KeyRecentCursor>, Inval
     if text.is_empty() {
         return Ok(None);
     }
-    // Check `^\d{4}-\d{2}-\d{2}`
     let b = text.as_bytes();
     if b.len() >= 10
         && b[0..4].iter().all(u8::is_ascii_digit)
@@ -839,8 +817,7 @@ async fn authorize_self_service(
     Ok(api_key)
 }
 
-/// New API expresses one USD as 500,000 units. Never substitute the owner's
-/// balance or a rolling window for a key without a lifetime USD limit.
+/// 1 USD = 500,000 units; never substitute owner balance or rolling window when lifetime limit is absent.
 fn token_usage(rec: &ApiKeyAuthRecord) -> Response {
     let units = |usd: f64| (usd.max(0.0) * 500_000.0).round() as u64;
     let granted = rec.quota_limit.map(units);

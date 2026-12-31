@@ -1,5 +1,4 @@
-//! Image holds are shared across gateways. Never keep a connection during inference.
-//! Callers limit these calls by dropping them, which closes the connection.
+//! Shared image holds; never hold a PG connection during inference.
 use super::{WINDOW_1D_MS, WINDOW_5H_MS, WINDOW_7D_MS, active_window_usage, ms_to_iso, pg};
 use crate::db::InUse;
 use crate::{ApiKeyAuthRecord, KeyMode, PgPool, UsageLogRow};
@@ -51,8 +50,6 @@ async fn lock_key(
         .get::<_, i64>(0) as u64)
 }
 
-/// None for `maximum` means actual pricing without a hard upper bound. A returned
-/// None means no dollar limits apply. All other values are in 10^-8 USD.
 pub async fn reserve_image(
     pool: &PgPool,
     key: &ApiKeyAuthRecord,
@@ -65,7 +62,6 @@ pub async fn reserve_image(
     reserve_image_with(client, key, id, quote, maximum, ttl_ms).await
 }
 
-/// [`reserve_image`] for a caller which has waited for the connection itself.
 pub async fn reserve_image_with(
     client: deadpool_postgres::Client,
     key: &ApiKeyAuthRecord,
@@ -176,9 +172,7 @@ async fn reserve(
     Ok(reserved)
 }
 
-/// Freeze the terminal evidence separately so a crash before the debit can be replayed.
-/// Evidence counts for as long as the hold exists, even past its deadline. Once it is
-/// recorded, recovery need not wait for the rest of a long deadline.
+/// Commit terminal evidence separately so a crash before debit can replay.
 pub async fn settle_image(pool: &PgPool, row: &UsageLogRow) -> Result<bool, ImageHoldError> {
     let key = row.api_key_id.as_deref().ok_or(Conflict)?;
     let evidence = serde_json::to_value(row).map_err(|_| Conflict)?;

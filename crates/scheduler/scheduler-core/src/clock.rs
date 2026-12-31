@@ -1,5 +1,3 @@
-//! Injectable monotonic/epoch millisecond clock for deterministic replay and production use.
-
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -7,7 +5,6 @@ pub trait Clock: Send + Sync + Debug {
     fn now_ms(&self) -> u64;
 }
 
-/// Production wall-clock backed by `SystemTime::now()`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;
 
@@ -18,8 +15,6 @@ impl Clock for SystemClock {
     }
 }
 
-/// Deterministic controllable clock for S1 replay tests (cooldown expiry, quota resets,
-/// active hours transitions, daily session rollovers, sticky TTLs).
 #[derive(Debug)]
 pub struct ManualClock {
     now: AtomicU64,

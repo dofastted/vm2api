@@ -1,13 +1,3 @@
-//! Rust `CodexKernelSupervisor` — 1:1 port of:
-//! - `src/lib/transport/codex-kernel-selection.mjs`
-//! - `src/lib/transport/codex-kernel-supervisor.mjs`
-//! - `scripts/codex-kernel-owner.py` detached ownership transfer / stop helper, now
-//!   [`crate::cli_ops::codex_kernel_owner`]
-//! - `src/server.mjs:3757-3792` startup verified shared ABI 2 account reconciliation
-//!
-//! Directly reuses `gateway_upstream::codex_uds::{codex_uds_json_request, is_codex_per_slot_mode, read_codex_token_file}`
-//! for every UDS HTTP/1.1 call against `kin-codex-kernel` (ABI 2 shared host daemon and ABI 1 per-slot).
-
 use crate::foreign_load::ReaderTimings;
 use crate::handover::{GatewayRole, HandoverCoordinator};
 use gateway_upstream::codex_uds::{
@@ -49,10 +39,6 @@ pub use self::selection::{
     codex_maintenance_dir, codex_maintenance_supported, codex_selection_path, installed_codex_path,
     is_codex_digest, selected_codex_kernel_state, write_codex_selection,
 };
-
-// ============================================================================
-// Constants & Selection (`codex-kernel-selection.mjs`)
-// ============================================================================
 
 const SHARED_STOP_TERM_MS: u64 = 15_000;
 const SHARED_STOP_KILL_MS: u64 = 5_000;
@@ -104,16 +90,12 @@ impl WarmExpectation {
 pub(crate) const NODE_EGRESS_MESSAGE: &str = "节点 SOCKS5 出口不可用，请检查节点连接";
 
 fn account_upsert_error(error: String) -> CodexKernelOpError {
-    // The credential importer treats a generic upsert failure as permission to write locally.
+    // Credential importer treats a generic upsert failure as permission to write locally.
     if error == "node_egress_unavailable" {
         return CodexKernelOpError::new(503, error, NODE_EGRESS_MESSAGE);
     }
     CodexKernelOpError::new(502, "codex_account_upsert_failed", error)
 }
-
-// ============================================================================
-// File & Process Utilities
-// ============================================================================
 
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
@@ -175,8 +157,6 @@ fn ensure_random_token_file(path: &Path) -> std::io::Result<String> {
     Ok(tok)
 }
 
-/// Retry `Command::spawn()` transiently on Linux `ETXTBSY`, which can happen briefly
-/// when another thread writes an executable while a sibling subprocess forks.
 async fn spawn_retrying_etxtbsy(cmd: &mut Command) -> std::io::Result<Child> {
     let mut attempt = 0u32;
     loop {
@@ -207,8 +187,6 @@ fn send_signal(pid: u32, sig: libc::c_int) -> bool {
     unsafe { libc::kill(pid as libc::pid_t, sig) == 0 }
 }
 
-/// Read the last non-empty log line written to `log_path` since `start_offset` (bounded to 512 bytes)
-/// so premature `kin-codex-kernel` exits always surface their concrete diagnostic line.
 fn read_log_tail_since(log_path: &Path, start_offset: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = fs::File::open(log_path).ok()?;
@@ -230,9 +208,7 @@ fn read_log_tail_since(log_path: &Path, start_offset: u64) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-/// Classify a premature `kin-codex-kernel` exit from its newly written log tail into a small
-/// fixed set of safe diagnostic codes. Raw kernel stdout/stderr lines are NEVER surfaced to
-/// callers, HTTP diagnostics, or `last_error` metrics so sensitive output cannot leak.
+/// Never surface raw kernel stdout/stderr to callers or metrics; map to fixed codes only.
 fn classify_kernel_premature_exit(log_tail: Option<&str>) -> &'static str {
     let Some(raw) = log_tail else {
         return "exited_prematurely";
@@ -256,13 +232,11 @@ fn classify_kernel_premature_exit(log_tail: Option<&str>) -> &'static str {
     }
 }
 
-/// Inspect `<sock_path>` stat `(dev, ino)` for CAS unlink protection.
 fn socket_stat_key(path: &Path) -> Option<(u64, u64)> {
     let meta = fs::symlink_metadata(path).ok()?;
     Some((meta.dev(), meta.ino()))
 }
 
-/// CAS unlink of a stale socket file — only removes if `(dev, ino)` still matches.
 fn cas_unlink_socket(path: &Path, expected: (u64, u64)) -> bool {
     if socket_stat_key(path) != Some(expected) {
         return false;
@@ -270,9 +244,7 @@ fn cas_unlink_socket(path: &Path, expected: (u64, u64)) -> bool {
     fs::remove_file(path).is_ok()
 }
 
-/// Parse `codex-kernel-owner` output (`P1-I`): the helper exits with status 0 even on
-/// `{"ok": false, "reason": "..."}`, so BOTH exit status 0 AND JSON `{"ok": true}` are strictly
-/// required. Malformed JSON, missing `ok`, or `ok: false` all return `false` (fail closed).
+/// Helper exits 0 even on `{"ok": false}`; require both exit 0 and JSON `ok == true`.
 fn parse_codex_owner_helper_output(out: &std::process::Output) -> bool {
     if !out.status.success() {
         return false;
@@ -282,10 +254,6 @@ fn parse_codex_owner_helper_output(out: &std::process::Output) -> bool {
         .and_then(|v| v.get("ok").and_then(Value::as_bool))
         == Some(true)
 }
-
-// ============================================================================
-// Supervisor State & Handle Types
-// ============================================================================
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FileFingerprint {
@@ -329,28 +297,16 @@ pub struct CodexProbeResult {
     pub error: Option<String>,
 }
 
-/// [`CodexKernelSupervisor::diagnose_kernel`]: the kernel that answered for a slot.
 #[derive(Clone, Debug)]
 pub struct CodexKernelDiagnosis {
-    /// The kernel actually serving the slot (may differ from the configured mode after an ABI 1
-    /// fallback).
     pub serving_mode: CodexKernelMode,
-    /// That kernel's health answer (shared account health, or per-slot `/internal/health`).
     pub health: CodexUdsJsonResponse,
-    /// Shared mode only: the shared daemon's `404` code when it does not know the account.
     pub shared_account_missing: Option<String>,
-    /// True when the slot is untracked and no live per-slot listener is running (expected on-demand
-    /// idle state rather than a fault).
     pub idle: bool,
-    /// Which kernel mode currently tracks this slot in the supervisor, if any.
     pub tracked_owner: Option<CodexKernelMode>,
-    /// True only when the probed target passed strict HTTP 200 + JSON `ok === true` AND (for any
-    /// per-slot probe) per-slot identity/ABI verification.
     pub healthy: bool,
 }
 
-/// True when `candidate` resolves to the same Unix socket as `shared` (exact path, canonical
-/// symlink target, `(dev, ino)` identity, or the shared daemon socket basename).
 pub fn sockets_alias(candidate: &Path, shared: &Path) -> bool {
     if candidate == shared {
         return true;
@@ -384,8 +340,6 @@ pub fn sockets_alias(candidate: &Path, shared: &Path) -> bool {
     false
 }
 
-/// True when a `/internal/health` JSON object identifies an ABI 2 shared daemon rather than an
-/// independent ABI 1 per-slot kernel.
 pub fn is_shared_daemon_health_json(obj: &Map<String, Value>) -> bool {
     let abi = obj
         .get("abi")
@@ -400,7 +354,7 @@ pub fn is_shared_daemon_health_json(obj: &Map<String, Value>) -> bool {
     if obj.get("registry_state").is_some_and(|v| !v.is_null()) {
         return true;
     }
-    // Per-slot 0.5.20 / 0.5.25 kernels also report `accounts`, as their own single account.
+    // Per-slot 0.5.20/0.5.25 kernels also report `accounts` for their single account.
     let single_account = abi.is_some()
         && obj.get("accounts").and_then(Value::as_u64) == Some(1)
         && obj
@@ -424,8 +378,6 @@ pub fn is_shared_daemon_health_json(obj: &Map<String, Value>) -> bool {
     }
 }
 
-/// Strict health check for diagnosis & recovery: requires genuine HTTP 200 AND valid JSON object
-/// with explicit `ok === true`.
 pub fn is_healthy_health_response(resp: &CodexUdsJsonResponse) -> bool {
     resp.status == 200
         && resp.ok
@@ -437,8 +389,6 @@ pub fn is_healthy_health_response(resp: &CodexUdsJsonResponse) -> bool {
             == Some(&Value::Bool(true))
 }
 
-/// Strict health check for an independent per-slot kernel: requires [`is_healthy_health_response`],
-/// rejects shared-daemon `/health` payloads, and validates `vm_id` when reported.
 pub fn is_healthy_per_slot_response(resp: &CodexUdsJsonResponse, vm_id: &str) -> bool {
     if !is_healthy_health_response(resp) {
         return false;
@@ -485,8 +435,6 @@ pub struct RecycleOutcome {
 }
 
 impl RecycleOutcome {
-    /// True only when recycling/recovery actually checked and completed with zero failures,
-    /// zero deferred items, and no skip reason (e.g. `binary_missing`, `inflight_busy`).
     pub fn is_verified_complete(&self) -> bool {
         self.checked
             && self.failed.is_empty()
@@ -494,8 +442,6 @@ impl RecycleOutcome {
             && self.skipped_reason.is_none()
     }
 
-    /// Convert to the `codexRecycled` payload shape emitted by `handover-exclusive`
-    /// (`{ "recycled": [...], "deferred": [...], "failed": [...] }`, matching `src/server.mjs:3319`).
     pub fn to_handover_value(&self) -> Value {
         let mut recycled =
             Vec::with_capacity(usize::from(self.recycled_shared) + self.recycled_per_slot.len());
@@ -520,8 +466,7 @@ struct ManagedChild {
     bin_digest: Option<String>,
     started_at_ms: u64,
     adopted: bool,
-    /// `(dev, ino)` of the socket owned by this child at spawn/adopt time, preventing
-    /// shutdown or recycle from unlinking a socket replaced by a peer blue/green color.
+    /// Socket `(dev, ino)` at spawn/adopt time so shutdown never unlinks a peer color's replacement.
     socket_key: Option<(u64, u64)>,
 }
 
@@ -570,37 +515,24 @@ impl Default for SupervisorStats {
     }
 }
 
-/// Process supervisor for `kin-codex-kernel` (ABI 2 shared host daemon + ABI 1 per-slot fallback).
 pub struct CodexKernelSupervisor {
     shared_run_dir: Option<PathBuf>,
     project_root: PathBuf,
     mode: CodexKernelMode,
     shared: Mutex<SharedDaemonState>,
     shared_lock: tokio::sync::Mutex<()>,
-    // A registered-only routing refresh must not PUT an account after DELETE.
-    // Independent removals may still run concurrently.
+    // Registered-only routing refresh must not PUT an account after DELETE.
     limit_refresh: tokio::sync::RwLock<()>,
-    // Adoption and delayed startup tasks may hold stale or projected routing snapshots.
     routing_file: Option<PathBuf>,
     per_slot: Mutex<HashMap<String, ManagedChild>>,
-    /// Slots inside the recovery's start; `true` once that start met a socket it must not replace.
     recovering: Mutex<HashMap<String, bool>>,
     digest_cache: Mutex<HashMap<FileFingerprint, String>>,
     abi2_cap_cache: Mutex<HashMap<FileFingerprint, bool>>,
     account_generations: Mutex<HashMap<String, u64>>,
-    /// Lowest `env_generation` a future `PUT` for a ref may use: a `DELETE` leaves a tombstone at
-    /// its generation and 0.5.9 refuses any `PUT` at or below it (`stale_generation`), while
-    /// `GET /internal/v1/accounts` no longer lists idle tombstones.
+    /// Floor above deleted-ref tombstones; 0.5.9 hides idle tombstones from list but rejects PUT at/below them.
     generation_floors: Mutex<HashMap<String, u64>>,
     shutting_down: AtomicBool,
-    /// Set when `SIGUSR2`/startup shared Codex reconcile fails (e.g., old color still held
-    /// `codex-shared-kernel.sock` with its old token -> `health_timeout`), ensuring the
-    /// subsequent `SIGHUP` exclusive pass ALWAYS re-triggers shared startup + full-slot reconcile.
     startup_reconcile_incomplete: AtomicBool,
-    /// Track pending stale-binary replacement separately from `startup_reconcile_incomplete`
-    /// (`P2-2 / N7`): if a stale daemon stop fails or an exclusive pass re-adopts an old ABI2
-    /// daemon whose digest != current binary digest, replacement stays pending and
-    /// `recycled_shared` is NEVER reported `true` until a matching current binary digest is live!
     shared_binary_recycle_pending: AtomicBool,
     stats: SupervisorStats,
     #[cfg(test)]
@@ -672,7 +604,6 @@ impl CodexKernelSupervisor {
         self.mode = CodexKernelMode::PerSlot;
     }
 
-    /// Own a per-slot kernel that ignores SIGTERM, so its stop takes `PER_SLOT_STOP_TERM_MS`.
     #[cfg(test)]
     pub(crate) fn own_stubborn_per_slot_kernel(&self, vm_id: &str) {
         use std::io::Read as _;
@@ -681,7 +612,6 @@ impl CodexKernelSupervisor {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        // Before that line the signal would still end it.
         let mut ready = [0; 6];
         let out = child.stdout.as_mut().unwrap();
         out.read_exact(&mut ready).unwrap();
@@ -728,7 +658,6 @@ impl CodexKernelSupervisor {
         PerSlotCodexKernelPaths::for_slot(&self.project_root, vm_id)
     }
 
-    /// Cached SHA-256 digest of the effective `kin-codex-kernel` binary (`codexKernelBinDigest`).
     pub fn current_bin_digest(&self) -> Option<String> {
         let (bin_path, _) = self.resolve_bin_path();
         self.bin_digest_for(&bin_path)
@@ -748,7 +677,6 @@ impl CodexKernelSupervisor {
         Some(digest)
     }
 
-    /// Check whether the current binary supports shared ABI 2 (`kernelSupportsSharedAbi2`).
     pub async fn kernel_supports_shared_abi2(&self) -> bool {
         let (bin_path, _) = self.resolve_bin_path();
         let Some(fp) = FileFingerprint::of(&bin_path) else {
@@ -757,7 +685,6 @@ impl CodexKernelSupervisor {
         if let Some(&cached) = self.abi2_cap_cache.lock().get(&fp) {
             return cached;
         }
-        // Check if an already-running shared daemon on the same binary reports ABI 2.
         let shared = self.shared_paths();
         if shared.sock_path.exists() {
             let tok = read_codex_token_file(&shared.token_path);
@@ -769,7 +696,6 @@ impl CodexKernelSupervisor {
                 return true;
             }
         }
-        // Probe candidate binary in an isolated temp socket if executable.
         if !is_executable_file(&bin_path) {
             return false;
         }
@@ -777,10 +703,6 @@ impl CodexKernelSupervisor {
         self.abi2_cap_cache.lock().insert(fp, probe.shared_abi2);
         probe.shared_abi2
     }
-
-    // ------------------------------------------------------------------------
-    // UDS Admin Calls (reusing `gateway_upstream::codex_uds::codex_uds_json_request`)
-    // ------------------------------------------------------------------------
 
     pub async fn health_socket(
         &self,
@@ -817,7 +739,6 @@ impl CodexKernelSupervisor {
         parse_describe_response(&resp)
     }
 
-    /// List registered accounts from the shared ABI 2 kernel (`GET /internal/v1/accounts`).
     pub async fn list_shared_accounts(&self) -> Result<Vec<Value>, String> {
         let paths = self.shared_paths();
         let token = read_codex_token_file(&paths.token_path);
@@ -842,7 +763,6 @@ impl CodexKernelSupervisor {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        // Refresh generation cache from live daemon snapshot.
         let mut gens = self.account_generations.lock();
         for item in &accounts {
             if let (Some(r), Some(g)) = (
@@ -857,7 +777,6 @@ impl CodexKernelSupervisor {
         Ok(accounts)
     }
 
-    /// `GET /internal/v1/accounts/:ref/health` on shared daemon, or `/internal/health` on per-slot.
     pub async fn account_health(&self, vm_id: &str) -> CodexUdsJsonResponse {
         if let Some(resp) = self.shared_account_health(vm_id).await {
             return resp;
@@ -865,8 +784,6 @@ impl CodexKernelSupervisor {
         self.per_slot_health(vm_id).await
     }
 
-    /// The shared daemon's answer for `vm_id` (`None`: not shared mode, no shared socket, or the
-    /// daemon did not answer at all).
     async fn shared_account_health(&self, vm_id: &str) -> Option<CodexUdsJsonResponse> {
         let shared = self.shared_paths();
         if self.mode != CodexKernelMode::Shared || !shared.sock_path.exists() {
@@ -887,8 +804,6 @@ impl CodexKernelSupervisor {
         (resp.status > 0).then_some(resp)
     }
 
-    /// `/internal/health` of the slot's per-slot socket. Read-only: reads the token, never creates
-    /// it, and never unlinks a stale socket.
     async fn per_slot_health(&self, vm_id: &str) -> CodexUdsJsonResponse {
         let ps = self.per_slot_paths(vm_id);
         self.per_slot_health_socket(vm_id, &ps.sock_path).await
@@ -905,8 +820,6 @@ impl CodexKernelSupervisor {
             .await
     }
 
-    /// Which live kernel mode currently tracks `vm_id` in this supervisor (`PerSlot`, `Shared`, or
-    /// `None` if untracked). Read-only (uses non-blocking `try_wait` to detect exited children).
     pub fn slot_owner(&self, vm_id: &str) -> Option<CodexKernelMode> {
         let id = vm_id.trim();
         if id.is_empty() {
@@ -930,18 +843,10 @@ impl CodexKernelSupervisor {
         None
     }
 
-    /// Diagnosis probe (#4550): which kernel actually serves `vm_id`, and its health. In shared
-    /// mode an account the shared daemon does not know (`404`) may still be served by a per-slot
-    /// kernel ([`Self::ensure_codex_kernel`] falls back to ABI 1); a live one is probed and
-    /// reported as `PerSlot` with `shared_account_missing`. Read-only: never starts a kernel,
-    /// registers an account, writes a token or unlinks a socket.
     pub async fn diagnose_kernel(&self, vm_id: &str) -> CodexKernelDiagnosis {
         self.diagnose_kernel_with_runtime_socket(vm_id, None).await
     }
 
-    /// Like [`Self::diagnose_kernel`], resolving the effective per-slot socket with the same
-    /// precedence as inference (`vm.kernel_socket` -> `vm.runtime.codex_kernel_socket` -> default
-    /// per-slot socket) and rejecting shared-socket aliasing and per-slot identity mismatches.
     pub async fn diagnose_kernel_with_runtime_socket(
         &self,
         vm_id: &str,
@@ -954,12 +859,6 @@ impl CodexKernelSupervisor {
             runtime_socket.is_some_and(|p| sockets_alias(p, &shared_paths.sock_path));
         let explicit_custom_override =
             runtime_socket.is_some_and(|p| p != ps_paths.sock_path.as_path());
-        // Mirror `codex_uds.rs:1129-1168` exact inference target selection:
-        // - If an explicit socket is configured and exists (and doesn't alias shared), probe it.
-        // - If an explicit custom socket is missing while shared mode has a shared socket on disk,
-        //   inference routes to shared (never to a stale default per-slot socket).
-        // - If an explicit custom socket is missing AND (per-slot mode OR no shared socket exists
-        //   on disk), inference falls through to an existing default per-slot socket.
         let shared_socket_present =
             self.mode == CodexKernelMode::Shared && shared_paths.sock_path.exists();
         let effective_per_slot_sock: &Path = match runtime_socket {
@@ -991,8 +890,7 @@ impl CodexKernelSupervisor {
             }
             let missing =
                 kernel_error_code(&shared).unwrap_or_else(|| "account_not_found".to_owned());
-            // Never probe or accept a per-slot fallback when the slot is explicitly owned by the
-            // shared daemon or its socket path aliases the shared daemon socket.
+            // Never probe per-slot fallback if the slot is owned by shared daemon or aliases the shared socket.
             if owner == Some(CodexKernelMode::Shared) || aliased {
                 return CodexKernelDiagnosis {
                     serving_mode: CodexKernelMode::Shared,
@@ -1089,8 +987,6 @@ impl CodexKernelSupervisor {
         }
     }
 
-    /// The live `env_generation` of `vm_id` in the shared daemon (`GET /internal/v1/accounts`),
-    /// `None` when the ref is unknown or only a draining tombstone.
     async fn live_shared_generation(&self, vm_id: &str) -> Option<u64> {
         let accounts = self.list_shared_accounts().await.ok()?;
         accounts.iter().find_map(|item| {
@@ -1103,8 +999,6 @@ impl CodexKernelSupervisor {
         })
     }
 
-    /// The registered generation of `vm`'s account, registering it first (`upsert`) when the
-    /// shared daemon does not know it yet (Node `tryUpsertSharedCodex` before every account op).
     async fn registered_generation(
         &self,
         vm: &Value,
@@ -1126,8 +1020,6 @@ impl CodexKernelSupervisor {
             .map_err(account_upsert_error)
     }
 
-    /// `credential_generation` of the account's credential file as the kernel sees it
-    /// (`GET /internal/v1/accounts/{ref}/health`): `null` (no file yet) is generation 0.
     async fn shared_credential_generation(
         &self,
         handle: &CodexKernelHandle,
@@ -1174,13 +1066,6 @@ impl CodexKernelSupervisor {
         }
     }
 
-    /// A package import's Codex credential (`writeCodexPackageCredential`): in shared mode the
-    /// kernel commits it (`push_shared_credential`) → `Ok(true)`. `Ok(false)` only where Node
-    /// falls back to the per-slot file (per-slot mode, or `upsertSharedCodexAccount` →
-    /// `bin_missing` / `abi2_unsupported`: no executable binary, or one without shared ABI 2 —
-    /// the same gate as [`Self::ensure_codex_kernel`]); the caller then writes the file itself.
-    /// Every other failure (kernel down, upsert or `CredentialPut` refused) is returned and
-    /// nothing is written: a shared kernel may own the file.
     pub async fn import_package_credential(
         &self,
         vm: &Value,
@@ -1201,14 +1086,6 @@ impl CodexKernelSupervisor {
             .map(|_| true)
     }
 
-    /// Import or replace `vm`'s credential through the shared daemon, the single writer of
-    /// `codex-credentials.json` (`PUT /internal/v1/accounts/{ref}/credential`, 0.5.9
-    /// `CredentialPut { env_generation, credential, expected_credential_generation }`).
-    ///
-    /// The account is registered first when the daemon does not know it. `expected_credential_
-    /// generation` is read from the account health; one `409` (`generation_conflict` on the
-    /// credential CAS, `account_generation_mismatch` on the environment) re-reads the generations
-    /// and retries once, like Node `importCodexAccountCredential`.
     pub async fn push_shared_credential(
         &self,
         vm: &Value,
@@ -1227,15 +1104,13 @@ impl CodexKernelSupervisor {
             .and_then(Value::as_str)
             .is_none_or(|s| s.trim().is_empty())
         {
-            // 0.5.9 `stored::import`: "credential needs an access_token".
             return Err(CodexKernelOpError::new(
                 400,
                 "invalid_request",
                 "credential needs an access_token",
             ));
         }
-        // A missing daemon can permit a local credential write. A disconnected
-        // node must take precedence, even if its account is already registered.
+        // Disconnected node takes precedence over a missing daemon so we never fall back to a local write.
         crate::cp_routes::vm_codex::node_credential_proxy(vm)
             .map_err(|code| account_upsert_error(code.to_owned()))?;
         let handle = self
@@ -1312,14 +1187,7 @@ impl CodexKernelSupervisor {
         }))
     }
 
-    /// Force an OAuth refresh inside the shared daemon (`POST /internal/v1/accounts/{ref}/ops/refresh`,
-    /// 0.5.9 `OperationRequest { env_generation }`). The kernel rotates and writes the credential
-    /// itself and answers `RefreshAck` without any token.
-    ///
-    /// Only a `409 account_generation_mismatch` (always `x-kin-upstream-sent: 0`) or a
-    /// `404 account_unknown` is retried, once, after re-reading / re-registering the account. A
-    /// `refresh_failed` / transport failure is never re-sent: the refresh may have reached the
-    /// token endpoint and a second one would burn the rotated refresh token (ABI2.md §4.4).
+    /// Never retry `refresh_failed` or transport errors: the rotated refresh token may already be spent.
     pub async fn refresh_shared_account(
         &self,
         vm: &Value,
@@ -1331,7 +1199,6 @@ impl CodexKernelSupervisor {
             .unwrap_or("")
             .trim()
             .to_owned();
-        // A live registration may predate the control plane's current loopback listener.
         let node_local = vm2_hostports::host::node_id(vm).is_some()
             && crate::cp_routes::vm_codex::is_local_egress_proxy(vm.get("proxy"));
         let node_generation = if node_local {
@@ -1404,13 +1271,6 @@ impl CodexKernelSupervisor {
         ))
     }
 
-    // ------------------------------------------------------------------------
-    // Single-Writer Red Line & Detached Process Stopping (`codex-kernel-owner`)
-    // ------------------------------------------------------------------------
-
-    /// True if a live per-slot `kin-codex-kernel` is still serving `<vm_id>/run/codex-kernel.sock`.
-    /// Only unambiguously stale sockets (`ECONNREFUSED`) are cleaned up via CAS `(dev, ino)` unlink;
-    /// live, saturated, or ambiguous listeners are treated as alive (`true`) fail-closed (`P1-11`).
     pub async fn has_residual_per_slot_kernel(&self, vm_id: &str) -> bool {
         let paths = self.per_slot_paths(vm_id);
         let Some(stat_key) = socket_stat_key(&paths.sock_path) else {
@@ -1438,8 +1298,6 @@ impl CodexKernelSupervisor {
         }
     }
 
-    /// Single-writer invariant: stop and wait for any residual per-slot ABI 1 daemon on `vm_id`
-    /// before registering or touching `vm_id` in the shared ABI 2 host daemon.
     pub async fn ensure_per_slot_stopped_before_shared(&self, vm_id: &str) -> Result<(), String> {
         if !self.has_residual_per_slot_kernel(vm_id).await {
             return Ok(());
@@ -1453,8 +1311,7 @@ impl CodexKernelSupervisor {
         Ok(())
     }
 
-    /// Runs `kin-gateway codex-kernel-owner`. `/proc/self/exe` stays this build even after the
-    /// file under `bin/` has been replaced by an upgrade.
+    /// Use `/proc/self/exe` so upgrades replacing `bin/` do not mismatch this running build.
     #[cfg(not(test))]
     fn owner_helper(&self) -> Option<Command> {
         let mut cmd = Command::new("/proc/self/exe");
@@ -1463,7 +1320,6 @@ impl CodexKernelSupervisor {
         Some(cmd)
     }
 
-    /// The test binary is not `kin-gateway`: tests supply a stub, or nothing is signalled.
     #[cfg(test)]
     fn owner_helper(&self) -> Option<Command> {
         let mut cmd = Command::new("sh");
@@ -1471,8 +1327,6 @@ impl CodexKernelSupervisor {
         Some(cmd)
     }
 
-    /// Stop a detached `kin-codex-kernel` process via `codex-kernel-owner` when we did
-    /// not spawn it directly (e.g., adopted across handover or blue-green switch).
     async fn stop_detached_kernel(
         &self,
         sock_path: &Path,
@@ -1499,23 +1353,6 @@ impl CodexKernelSupervisor {
         }
     }
 
-    /// Gracefully stop a verified locally-owned child (SIGTERM -> wait -> SIGKILL) and clean up
-    /// its owned socket. Returns `true` if teardown succeeded (or nothing remained to stop),
-    /// `false` if termination failed or `codex-kernel-owner` rejected/failed to verify owner.
-    ///
-    /// Safety (`P0` / `P1-8` / `P1-10` / `P1-11` / `P1-I`):
-    /// - Signals ONLY a verified locally-owned `Child` handle (`!mc.adopted && mc.child.is_some()`).
-    ///   NEVER sends signals to an adopted peer-reported numeric PID (`mc.adopted == true` or
-    ///   `mc.child.is_none()`), which in blue/green containers can collide with an unrelated local
-    ///   process in a different PID namespace!
-    /// - Only unlinks `sock_path` if `mc.socket_key` matches the current inode on disk after our
-    ///   owned child has exited.
-    /// - When no locally-owned `Child` handle exists and `allow_detached_stop` is `false` (normal
-    ///   shutdown / Standby), never signals detached processes or unlinks `sock_path`.
-    /// - When `allow_detached_stop` is `true` (explicit exclusive-Leader stale recycle or
-    ///   authorized per-slot cleanup), delegates to `stop_detached_kernel` (which requires BOTH
-    ///   exit code 0 AND JSON `{"ok": true}` from `codex-kernel-owner`) and only CAS-unlinks
-    ///   `sock_path` if termination succeeded AND the inode still matches `pre_key`.
     async fn finish_codex_recycle(
         &self,
         managed: Option<ManagedChild>,
@@ -1562,9 +1399,7 @@ impl CodexKernelSupervisor {
             }
             return exited;
         }
-        // Adopted peer daemon (`adopted == true`, no verified local Child) or untracked residual:
-        // NEVER signal a peer-reported numeric PID. Only use local ownership verification when
-        // `allow_detached_stop` is explicitly authorized!
+        // Never signal an adopted peer-reported numeric PID (can collide in another PID namespace); only CAS-unlink verified owned sockets.
         if allow_detached_stop && sock_path.exists() {
             let pre_key = socket_stat_key(sock_path);
             let stopped = self
@@ -1578,13 +1413,6 @@ impl CodexKernelSupervisor {
         true
     }
 
-    // ------------------------------------------------------------------------
-    // Shared ABI 2 Host Daemon Lifecycle
-    // ------------------------------------------------------------------------
-
-    /// Ensure the shared ABI 2 `kin-codex-kernel --shared` daemon is up and healthy.
-    ///
-    /// Adoption clears legacy prewarming and refreshes registered local account limits.
     pub async fn ensure_shared_codex_kernel(
         &self,
         routing: &Value,
@@ -1593,8 +1421,7 @@ impl CodexKernelSupervisor {
             return Err("codex supervisor is shutting down".to_owned());
         }
         let paths = self.shared_paths();
-        // Acquire bounded, cancellable cross-process flock BEFORE the async Tokio mutex so we
-        // never hold a Tokio mutex across blocking flock I/O or starve shutdown/callers.
+        // Acquire bounded cross-process flock BEFORE `shared_lock` to avoid holding a Tokio mutex across blocking I/O.
         let _cross_proc_flock = acquire_shared_socket_flock_bounded(
             &paths.sock_path,
             Duration::from_secs(10),
@@ -1609,9 +1436,6 @@ impl CodexKernelSupervisor {
         let token = ensure_random_token_file(&paths.token_path)
             .map_err(|e| format!("create shared codex token failed: {e}"))?;
 
-        // 1. Check if an existing daemon is already alive and healthy on the shared socket.
-        // P1-8: Capture socket identity `(dev, ino)` BEFORE probing so we never unlink a newly
-        // replaced socket after an ambiguous/stale probe!
         if let Some(pre_stat_key) = socket_stat_key(&paths.sock_path) {
             let health = self
                 .health_socket(&paths.sock_path, Some(&token), HEALTH_TIMEOUT_MS)
@@ -1644,9 +1468,7 @@ impl CodexKernelSupervisor {
                         st.child = pid.map(|p| ManagedChild {
                             pid: p,
                             child: None,
-                            // P2-2 (N7): Never stamp the installed binary's digest onto an
-                            // adopted daemon whose marker is missing — treat missing marker as
-                            // unknown (`None`) so stale-binary replacement still runs!
+                            // Treat missing `bin_marker` as unknown (`None`), never the installed digest, so stale replacement still runs.
                             bin_digest: marker_digest,
                             started_at_ms: now_ms(),
                             adopted: true,
@@ -1672,9 +1494,7 @@ impl CodexKernelSupervisor {
                     });
                 }
             } else {
-                // P1-8: Fail closed on ANY live, saturated, timed-out, or ambiguous connect result!
-                // ONLY unlink when connect returns unambiguous `ECONNREFUSED` AND the socket inode
-                // STILL matches the `pre_stat_key` captured BEFORE probing.
+                // Fail closed on live/ambiguous connect; only CAS-unlink on `ECONNREFUSED` when `(dev, ino)` still matches.
                 match tokio::time::timeout(
                     Duration::from_millis(500),
                     tokio::net::UnixStream::connect(&paths.sock_path),
@@ -1710,7 +1530,6 @@ impl CodexKernelSupervisor {
             }
         }
 
-        // 2. Check binary exists and is executable.
         if !is_executable_file(&bin_path) {
             self.stats.shared_failures.fetch_add(1, Ordering::Relaxed);
             let msg = format!(
@@ -1721,7 +1540,6 @@ impl CodexKernelSupervisor {
             return Err(msg);
         }
 
-        // 3. Enforce restart storm circuit breaker (5 restarts in 60s).
         let now = now_ms();
         {
             let mut st = self.shared.lock();
@@ -1737,7 +1555,6 @@ impl CodexKernelSupervisor {
             st.restart_timestamps.push(now);
         }
 
-        // 4. Write shared daemon config JSON and spawn detached process.
         fs::create_dir_all(&paths.run_dir)
             .map_err(|e| format!("create shared run dir failed: {e}"))?;
         let saved = self.saved_routing().await?;
@@ -1784,7 +1601,6 @@ impl CodexKernelSupervisor {
         let pid = child.id();
         self.stats.shared_starts.fetch_add(1, Ordering::Relaxed);
 
-        // 5. Wait for `/internal/health` + `/internal/v1/describe`.
         let deadline = Instant::now() + Duration::from_millis(STARTUP_TIMEOUT_MS);
         let mut desc_ok: Option<CodexProbeResult> = None;
         while Instant::now() < deadline {
@@ -1898,7 +1714,6 @@ impl CodexKernelSupervisor {
         }
     }
 
-    /// Build the shared ABI 2 `AccountEnv` payload for a Codex VM (`buildSharedAccountEnv`).
     pub fn build_shared_account_spec(
         &self,
         vm: &Value,
@@ -1950,7 +1765,6 @@ impl CodexKernelSupervisor {
             &limits,
             codex_upstream_transport(routing) == "http",
         );
-        // Only request admission includes sticky overflow and headroom for cancelled turns.
         let max_concurrency = (concurrency as u32)
             .saturating_add(limits.sticky_overflow())
             .saturating_add(DEFAULT_ACCOUNT_CONCURRENCY);
@@ -1967,8 +1781,6 @@ impl CodexKernelSupervisor {
         }
     }
 
-    // An upsert or startup scan can wait behind a panel save. Refresh capacity only,
-    // preserving the identity and proxy chosen by the lifecycle operation.
     fn registration_limits(
         &self,
         spec: &mut Value,
@@ -2068,8 +1880,6 @@ impl CodexKernelSupervisor {
                 .any(|c| c == ACCOUNT_WARM_CAPABILITY)
     }
 
-    /// Called under the panel's persist queue with the complete, merged routing document.
-    /// Never call ensure here: the socket and token must already exist.
     pub(crate) async fn reload_shared_warm_settings(&self, routing: &Value) -> Value {
         let _guard = self.shared_lock.lock().await;
         self.sync_warm_settings(routing, None, None).await
@@ -2089,7 +1899,7 @@ impl CodexKernelSupervisor {
         if self.mode != CodexKernelMode::Shared {
             return json!({"status":"unsupported"});
         }
-        // Read after acquiring shared_lock. A late older task must not undo a newer save.
+        // Read routing after acquiring `shared_lock` so a late task cannot overwrite a newer save.
         let Ok(saved) = self.saved_routing().await else {
             return json!({"status":"failed"});
         };
@@ -2127,7 +1937,6 @@ impl CodexKernelSupervisor {
             return json!({"status":"unsupported"});
         }
         if desc.abi_version != 2 || !desc.capabilities.iter().any(|c| c == "ws_warm_reload") {
-            // Keep the legacy request/concurrency limits current even on old ABI 2 hosts.
             if self
                 .refresh_registered_limits(routing, false, account)
                 .await
@@ -2137,7 +1946,6 @@ impl CodexKernelSupervisor {
             }
             return json!({"status":"unsupported"});
         }
-        // Never forward a kernel response, error string or transport details to the panel.
         let token = token.as_str();
         let request = |method, body| async move {
             let resp = codex_uds_json_request(
@@ -2175,7 +1983,6 @@ impl CodexKernelSupervisor {
         if &live != desired {
             return failed();
         }
-        // A reload-only daemon can clear an old pool, but cannot apply per-account policy.
         let capable = desc
             .capabilities
             .iter()
@@ -2193,8 +2000,6 @@ impl CodexKernelSupervisor {
         json!({"status":status,"effective":live})
     }
 
-    /// Refresh live ABI 2 registrations on a request-size or capacity change. A save must
-    /// neither start a kernel nor reconcile (and potentially remove) unrelated slots.
     pub(crate) async fn reload_shared_request_limit(&self, routing: &Value) -> &'static str {
         let _guard = self.shared_lock.lock().await;
         let paths = self.shared_paths();
@@ -2296,8 +2101,7 @@ impl CodexKernelSupervisor {
                     } else {
                         spec.as_object_mut().unwrap().remove("ws_warm_target");
                     }
-                    // Single CAS only: unlike a start, don't retry past a concurrent
-                    // removal, rebind or daemon replacement with a stale VM record.
+                    // Single CAS only: do not retry past a concurrent removal, rebind, or daemon replacement.
                     let reply = codex_uds_json_request(
                         &paths.sock_path,
                         Method::PUT,
@@ -2355,15 +2159,7 @@ impl CodexKernelSupervisor {
             })
     }
 
-    /// Upsert one Codex slot into the shared ABI 2 host daemon (`upsertSharedCodexAccount`).
-    ///
-    /// * `503 registry_not_ready` (fresh / restarted daemon): reconcile the full local Codex list
-    ///   plus this slot — a reconcile replaces the whole registry, so sending only this slot
-    ///   would tombstone every other account.
-    /// * `409 generation_conflict` / `stale_generation`: re-read the live generation and bump past
-    ///   it. When the ref is not listed the conflict comes from a tombstone left by an earlier
-    ///   `DELETE` (0.5.9 hides idle tombstones from the list), so the next generation goes past
-    ///   the recorded floor and, across gateway restarts, past a wall-clock base.
+    /// On 503 `registry_not_ready`, reconcile all local slots; sending only one would tombstone the rest.
     pub async fn upsert_shared_codex_account(
         &self,
         vm: &Value,
@@ -2378,8 +2174,6 @@ impl CodexKernelSupervisor {
         if vm_id.is_empty() {
             return Err("vm_id required".to_owned());
         }
-        // Validate egress before stopping or starting either kernel. Registration
-        // refreshes the limits below after capability negotiation.
         let mut spec = self.build_shared_account_spec(vm, routing)?;
         self.ensure_per_slot_stopped_before_shared(&vm_id).await?;
         let handle = self.ensure_shared_codex_kernel(routing).await?;
@@ -2442,8 +2236,6 @@ impl CodexKernelSupervisor {
             drop(guard);
             let code = kernel_error_code(&resp).unwrap_or_default();
             if resp.status == 503 && attempt < 2 {
-                // ABI 2 shared daemon starts with `registry_state == "empty"` and requires an
-                // initial full reconcile before single-account PUT is accepted.
                 let mut vms: Vec<Value> = local_codex_vm_records(&self.project_root, false)
                     .into_iter()
                     .filter(|other| {
@@ -2476,7 +2268,6 @@ impl CodexKernelSupervisor {
                     .unwrap_or(1);
                 let (next_gen, expected) = match listed {
                     Some(current) => (current.saturating_add(1).max(1), current),
-                    // Not listed: an idle tombstone at an unknown generation >= `sent`.
                     None => {
                         let floor = self.generation_floors.lock().get(&vm_id).copied();
                         let next = sent
@@ -2501,12 +2292,6 @@ impl CodexKernelSupervisor {
         ))
     }
 
-    /// Remove an account from the shared ABI 2 daemon (`removeSharedCodexAccount`,
-    /// `DELETE /internal/v1/accounts/{ref}?force=1`).
-    ///
-    /// The tombstone generation from the `DeleteAck` is kept as the floor for the next `PUT` of
-    /// the same ref (stop → start, reset, proxy rebind). A ref the daemon no longer lists is
-    /// already gone. An unreachable daemon serves no account, so there is nothing left to remove.
     pub async fn remove_shared_codex_account(&self, vm_id: &str) -> Result<(), String> {
         let _guard = self.limit_refresh.read().await;
         let paths = self.shared_paths();
@@ -2556,8 +2341,6 @@ impl CodexKernelSupervisor {
         Err(CodexKernelOpError::from_resp(&resp, "codex_account_remove_failed").to_string())
     }
 
-    /// Reconcile the full set of local Codex VMs into the shared ABI 2 daemon
-    /// (`reconcileSharedCodexAccounts`).
     pub async fn reconcile_shared_codex_accounts(
         &self,
         codex_vms: &[Value],
@@ -2566,8 +2349,6 @@ impl CodexKernelSupervisor {
         self.stats.reconcile_runs.fetch_add(1, Ordering::Relaxed);
         let mut specs = Vec::with_capacity(codex_vms.len());
         let mut expected_refs = Vec::with_capacity(codex_vms.len());
-        // P1-11: Track slots blocked by unstopped residual per-slot daemons so reconciliation
-        // counts them as failed/missing instead of silently omitting them and reporting ok: true!
         let mut blocked_refs: Vec<String> = Vec::new();
         let mut blocked_error: Option<String> = None;
         for vm in codex_vms {
@@ -2577,7 +2358,6 @@ impl CodexKernelSupervisor {
             if id.is_empty() {
                 continue;
             }
-            // Skip remote cluster slots — only local slots live in the local shared daemon.
             if vm
                 .get("node_id")
                 .and_then(Value::as_str)
@@ -2715,7 +2495,6 @@ impl CodexKernelSupervisor {
             Duration::from_millis(RECONCILE_TIMEOUT_MS),
         )
         .await;
-        // Retry once on conditional reconcile CAS conflict (`409 generation_conflict`).
         if !resp.ok && resp.status == 409 {
             if let Some((rev2, state2, kgens2)) = self
                 .fetch_shared_registry_snapshot(&handle.socket_path, handle.token.as_deref())
@@ -2800,7 +2579,6 @@ impl CodexKernelSupervisor {
         }
     }
 
-    /// Verify which expected `account_ref`s are absent from `GET /internal/v1/accounts`.
     pub async fn missing_shared_account_refs(&self, expected: &[String]) -> Vec<String> {
         self.unconfirmed_accounts(expected, &HashMap::new()).await
     }
@@ -2834,8 +2612,6 @@ impl CodexKernelSupervisor {
             .collect()
     }
 
-    /// Startup verified shared ABI 2 reconcile (`src/server.mjs:3757-3792`):
-    /// up to 3 attempts with backoff until `missing_shared_account_refs` is empty.
     pub async fn reconcile_shared_codex_accounts_verified(
         &self,
         codex_vms: &[Value],
@@ -2868,12 +2644,6 @@ impl CodexKernelSupervisor {
         last
     }
 
-    // ------------------------------------------------------------------------
-    // Per-Slot ABI 1 Fallback & Unified `ensure_codex_kernel`
-    // ------------------------------------------------------------------------
-
-    /// Ensure a Codex slot has a reachable kernel (ABI 2 shared when supported & enabled;
-    /// automatically downgrades to ABI 1 per-slot when configured or binary lacks ABI 2).
     pub async fn ensure_codex_kernel(
         &self,
         vm: &Value,
@@ -2912,7 +2682,6 @@ impl CodexKernelSupervisor {
         self.ensure_per_slot_codex_kernel(vm, routing).await
     }
 
-    /// Spawn or adopt a per-slot ABI 1 `kin-codex-kernel` for `vm`.
     pub async fn ensure_per_slot_codex_kernel(
         &self,
         vm: &Value,
@@ -2933,8 +2702,6 @@ impl CodexKernelSupervisor {
             .map_err(|e| format!("create per-slot token failed: {e}"))?;
 
         if self.recovering.lock().contains_key(&vm_id) {
-            // Another process may have bound the socket since the recovery looked. Only a socket
-            // that refuses connections is removed; one left afterwards belongs to somebody else.
             if self.has_residual_per_slot_kernel(&vm_id).await
                 || socket_stat_key(&paths.sock_path).is_some()
             {
@@ -3151,8 +2918,6 @@ impl CodexKernelSupervisor {
             )
             .await;
         self.stats.per_slot_stops.fetch_add(1, Ordering::Relaxed);
-        // P1-11 / P1-I: Verify helper JSON `ok: true` AND actual termination after authorized
-        // per-slot cleanup so a rejected/unstopped residual daemon reports Err instead of succeeding!
         if allow_detached_stop && (!recycled_ok || self.has_residual_per_slot_kernel(vm_id).await) {
             return Err(format!(
                 "residual per-slot codex kernel still alive or unverified after stop for {vm_id}"
@@ -3161,8 +2926,6 @@ impl CodexKernelSupervisor {
         Ok(())
     }
 
-    /// Explicit authorized per-slot Codex daemon stop (operator stop / shared migration /
-    /// reconciliation). Authorizes verified local detached cleanup and fails if still running.
     pub async fn stop_per_slot_codex_kernel(&self, vm_id: &str) -> Result<(), String> {
         self.stop_per_slot_codex_kernel_inner(vm_id, true).await
     }
@@ -3173,17 +2936,10 @@ impl CodexKernelSupervisor {
         removed.and(stopped)
     }
 
-    /// Mark supervisor as shutting down without tearing down any shared/per-slot Codex daemon
-    /// (used when shutting down an unpromoted blue/green `Standby` container so the active color's
-    /// shared socket is never touched).
     pub fn mark_shutting_down(&self) {
         self.shutting_down.store(true, Ordering::Release);
     }
 
-    /// Stop the shared Codex daemon under the bounded cross-process flock.
-    ///
-    /// P1-8: Fails closed (`Err`) if the cross-process flock cannot be acquired (NEVER discards
-    /// lock failure and proceeds to stop or unlink!).
     async fn stop_shared_codex_kernel_inner(
         &self,
         allow_detached_stop: bool,
@@ -3194,7 +2950,6 @@ impl CodexKernelSupervisor {
             self.account_generations.lock().clear();
             return Ok(());
         }
-        // Bounded flock acquired BEFORE `shared_lock`; fail closed if lock acquisition fails!
         let never_cancel = AtomicBool::new(false);
         let _cross_proc_flock = acquire_shared_socket_flock_bounded(
             &paths.sock_path,
@@ -3231,8 +2986,7 @@ impl CodexKernelSupervisor {
 
     async fn stop_owned_per_slot_kernels(&self) {
         let vm_ids: Vec<String> = self.per_slot.lock().keys().cloned().collect();
-        // Together: one that ignores SIGTERM takes seconds, and the whole stop has only a few.
-        // Shutdown guard: never stop detached per-slot processes we do not own.
+        // Stop concurrently within shutdown budget; never signal detached per-slot processes we do not own.
         futures_util::future::join_all(
             vm_ids
                 .iter()
@@ -3241,7 +2995,6 @@ impl CodexKernelSupervisor {
         .await;
     }
 
-    /// Only a private color socket is safe to stop after our own requests drain.
     pub(crate) async fn shutdown_after_handover(&self) {
         self.mark_shutting_down();
         self.stop_owned_per_slot_kernels().await;
@@ -3256,13 +3009,6 @@ impl CodexKernelSupervisor {
         self.stop_shared_codex_kernel().await;
     }
 
-    // ------------------------------------------------------------------------
-    // Binary Probe (`probeCodexKernel` for #4057 Maintenance)
-    // ------------------------------------------------------------------------
-
-    /// Spawn a candidate `kin-codex-kernel` binary in an isolated temp socket dir with `--shared`,
-    /// verify `/internal/health` and `/internal/v1/describe` report ABI 2 + `shared_host_v2`,
-    /// then terminate and clean up.
     pub async fn probe_codex_kernel(&self, bin_path: &Path) -> CodexProbeResult {
         if !is_executable_file(bin_path) {
             return CodexProbeResult {
@@ -3366,10 +3112,6 @@ impl CodexKernelSupervisor {
         result
     }
 
-    // ------------------------------------------------------------------------
-    // Stale Binary Recycling (`recycleStaleCodexKernels`, SIGHUP / Handover)
-    // ------------------------------------------------------------------------
-
     fn owns_live_shared_listener(&self, socket: &Path) -> bool {
         let Some(key) = socket_stat_key(socket) else {
             return false;
@@ -3384,9 +3126,6 @@ impl CodexKernelSupervisor {
         })
     }
 
-    /// Check running shared & per-slot `kin-codex-kernel` processes against the current effective
-    /// binary digest (`codex_kernel_bin_path`), recycling any stale idle daemon when running as
-    /// exclusive Leader. Re-reconciles `codex_vms` into the fresh shared daemon when provided.
     pub async fn recycle_stale_codex_kernels(
         &self,
         is_exclusive_leader: bool,
@@ -3423,11 +3162,6 @@ impl CodexKernelSupervisor {
                 })
         };
         let mut running_shared_digest = read_running_shared_digest();
-        // The old container may have owned the adopted daemon. A matching binary
-        // marker can outlive its listener. Never signal the old namespace's PID.
-        // Also recover when the earlier SIGUSR2 startup reconcile failed (e.g. old
-        // color still held `codex-shared-kernel.sock` with its old token -> health_timeout)
-        // or when probing the socket timed out.
         let startup_incomplete = self.startup_reconcile_incomplete.load(Ordering::Acquire);
         let needs_shared = is_exclusive_leader
             && self.mode == CodexKernelMode::Shared
@@ -3446,10 +3180,6 @@ impl CodexKernelSupervisor {
         let mut recycled_shared = false;
         let mut failed = Vec::new();
         if shared_gone {
-            // Recovery cannot interrupt a live stream. Unrelated in-flight requests
-            // must not suppress the only exclusive pass after a handover.
-            // Retry briefly if SIGHUP arrived milliseconds before the old color's kernel
-            // finished releasing its socket / `.sock.lock`.
             let mut result = self
                 .reconcile_shared_codex_accounts_verified(codex_vms, routing, 3)
                 .await;
@@ -3473,9 +3203,7 @@ impl CodexKernelSupervisor {
             if result.ok {
                 self.startup_reconcile_incomplete
                     .store(false, Ordering::Release);
-                // P2-2 (N7): Only report `recycled_shared = true` if the running daemon's
-                // binary digest ACTUALLY matches `target_digest` (re-adopting a stale ABI2 daemon
-                // must NOT claim recycle success and must keep replacement pending!).
+                // Only report `recycled_shared = true` when the live daemon's digest matches `target_digest`.
                 running_shared_digest = read_running_shared_digest();
                 if running_shared_digest.as_deref() == Some(target_digest.as_str()) {
                     self.shared_binary_recycle_pending
@@ -3522,8 +3250,6 @@ impl CodexKernelSupervisor {
             }
         }
 
-        // An early HUP or heartbeat timeout can find a matching binary still owned by the
-        // old color. Keep the exclusive pass retryable until a local child owns the socket.
         let verify_owner = |mut outcome: RecycleOutcome| {
             if needs_shared
                 && outcome.is_verified_complete()
@@ -3567,8 +3293,6 @@ impl CodexKernelSupervisor {
                 "recycling stale shared kin-codex-kernel"
             );
             if let Err(err) = self.stop_shared_codex_kernel_inner(true).await {
-                // P2-2 (N7): Track pending binary replacement separately from
-                // `startup_reconcile_incomplete` so re-adoption cannot falsely clear it!
                 self.shared_binary_recycle_pending
                     .store(true, Ordering::Release);
                 if !failed.iter().any(|f| f == "shared") {
@@ -3588,10 +3312,6 @@ impl CodexKernelSupervisor {
                             .store(false, Ordering::Release);
                         self.shared_binary_recycle_pending
                             .store(false, Ordering::Release);
-                        // P2-4 (N7): Clear any earlier startup-recovery `"shared"` failure from
-                        // the same pass once verified replacement succeeded with matching digest,
-                        // so `RecycleOutcome` never reports both `recycled_shared=true` and
-                        // `failed=["shared"]`.
                         if failed.iter().any(|f| f == "shared") {
                             warn!(
                                 "earlier shared Codex startup recovery failure resolved by verified stale-binary replacement in same pass"
@@ -3652,11 +3372,6 @@ impl CodexKernelSupervisor {
         })
     }
 
-    // ------------------------------------------------------------------------
-    // Metrics Snapshots (for `dbmetrics.rs` / `GET /api/panel/database/metrics`)
-    // ------------------------------------------------------------------------
-
-    /// Snapshot matching `codex_kernel_supervisor` in `src/lib/db/database-metrics.mjs`.
     pub fn supervisor_stats(&self) -> Value {
         let (bin_path, bin_source) = self.resolve_bin_path();
         let current_digest = self.bin_digest_for(&bin_path);
@@ -3682,7 +3397,6 @@ impl CodexKernelSupervisor {
         })
     }
 
-    /// Snapshot matching `codex_kernel_shared` in `src/lib/db/database-metrics.mjs`.
     pub fn shared_kernel_info(&self) -> Value {
         let paths = self.shared_paths();
         let st = self.shared.lock();
@@ -3713,8 +3427,6 @@ impl CodexKernelSupervisor {
         })
     }
 
-    /// Combined snapshot for `dbmetrics.rs` (`codex_runtime`, `codex_kernel_supervisor`,
-    /// `codex_kernel_shared`).
     pub fn dbmetrics_bundle(&self) -> Value {
         let shared_info = self.shared_kernel_info();
         let sup_stats = self.supervisor_stats();
@@ -3805,7 +3517,6 @@ fn encode_path_segment(seg: &str) -> String {
     out
 }
 
-/// Helper to spawn startup verified shared ABI 2 reconcile non-blockingly (`src/server.mjs:3757-3792`).
 pub fn spawn_startup_shared_reconcile(
     supervisor: Arc<CodexKernelSupervisor>,
     codex_vms: Vec<Value>,
@@ -3828,8 +3539,7 @@ pub fn spawn_startup_shared_reconcile(
         }
         return;
     }
-    // Mark incomplete BEFORE spawning so an early SIGHUP arriving while startup reconcile is
-    // blocked on an old-color socket still knows shared Codex recovery is required.
+    // Mark incomplete before spawning so an early SIGHUP still knows shared recovery is needed.
     supervisor
         .startup_reconcile_incomplete
         .store(true, Ordering::Release);
@@ -3860,12 +3570,9 @@ pub fn spawn_startup_shared_reconcile(
     });
 }
 
-/// What [`recover_per_slot_codex_kernels`] did, by slot id. Slots whose kernel this process already
-/// owns are in no list.
 #[derive(Debug, Default)]
 pub struct PerSlotRecovery {
     pub started: Vec<String>,
-    /// Another process still listens on the slot's socket; retry once it is gone.
     pub deferred: Vec<String>,
     pub failed: Vec<String>,
 }
@@ -3877,7 +3584,6 @@ enum SlotRecovery {
     Failed(String),
 }
 
-/// Local host-runtime Codex slots recorded `running` (per-slot mode only).
 fn per_slot_recovery_targets(supervisor: &CodexKernelSupervisor) -> Vec<String> {
     if supervisor.mode() != CodexKernelMode::PerSlot {
         return Vec::new();
@@ -3894,7 +3600,6 @@ fn per_slot_recovery_targets(supervisor: &CodexKernelSupervisor) -> Vec<String> 
         .collect()
 }
 
-/// Runs on the slot's queue, so no panel start or stop can come between the check and the start.
 async fn recover_per_slot_codex_kernel(
     supervisor: &CodexKernelSupervisor,
     lifecycle: &SlotLifecycle,
@@ -3937,8 +3642,6 @@ async fn recover_per_slot_codex_kernel(
     }
 }
 
-/// Start the per-slot kernel of every running local host slot that has none (#4891). A socket with
-/// a live listener is left alone, healthy or not: its owner may be a draining blue/green peer.
 pub async fn recover_per_slot_codex_kernels(
     supervisor: &Arc<CodexKernelSupervisor>,
     lifecycle: &Arc<SlotLifecycle>,
@@ -3981,8 +3684,6 @@ pub async fn recover_per_slot_codex_kernels(
     out
 }
 
-/// Startup half of the per-slot recovery. Next to a peer that may still be draining it waits until
-/// the peer is gone: a leader that boots directly may never get a peer-gone or `SIGHUP`.
 pub async fn startup_per_slot_recovery(
     supervisor: Arc<CodexKernelSupervisor>,
     lifecycle: Arc<SlotLifecycle>,
@@ -4009,8 +3710,6 @@ pub async fn startup_per_slot_recovery(
     recover_per_slot_codex_kernels(&supervisor, &lifecycle).await;
 }
 
-/// The Codex half of the blue/green exclusive pass: stale-kernel recycle, then per-slot recovery.
-/// A deferred or failed slot keeps the pass retryable for the next notification.
 pub async fn recycle_and_recover_codex_kernels(
     supervisor: &Arc<CodexKernelSupervisor>,
     lifecycle: &Arc<SlotLifecycle>,
@@ -4039,8 +3738,6 @@ pub async fn recycle_and_recover_codex_kernels(
     outcome
 }
 
-/// Cross-process advisory lock guard (`codex-shared-kernel.sock.lock`) serializing shared socket
-/// inspection/unlink/spawn across overlapping blue-green colors.
 #[cfg(unix)]
 struct SharedSocketFlock(std::fs::File);
 
@@ -4061,10 +3758,7 @@ async fn acquire_shared_socket_flock_bounded(
     cancel: &AtomicBool,
 ) -> Result<SharedSocketFlock, String> {
     use std::os::unix::io::AsRawFd;
-    // IMPORTANT: NEVER lock `<sock_path>.lock`! `kin-codex-kernel` itself takes `flock(LOCK_EX)`
-    // on `<sock_path>.lock` in `listener::locked_bind()`; holding `<sock_path>.lock` here across
-    // `Command::spawn()` deadlocks the spawned child with `"kernel socket is owned by another process"`.
-    // Use a separate supervisor coordination lock `<sock_path>.supervisor.lock` instead.
+    // NEVER lock `<sock>.lock` (`kin-codex-kernel` locks it in `locked_bind` and would deadlock); use `.supervisor.lock`.
     let lock_path = sock_path.with_extension("sock.supervisor.lock");
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent)
@@ -4114,9 +3808,7 @@ async fn acquire_shared_socket_flock_bounded(
 }
 
 #[cfg(test)]
-/// Serializes `UnixListener::drop()` + `connect()` probes in `handover_tests` (write lock)
-/// against subprocess `fork()`/`execve()` in `cli_contract_tests` (read lock) so a sibling
-/// child between `fork()` and `execve()` never transiently keeps the dropped listener FD open.
+/// Serializes `UnixListener` drop/connect against subprocess fork/execve across tests.
 pub(crate) static TEST_FORK_LISTENER_GATE: tokio::sync::RwLock<()> =
     tokio::sync::RwLock::const_new(());
 
@@ -4135,7 +3827,6 @@ mod handover_tests {
         fs::create_dir_all(&paths.run_dir).unwrap();
         let bin = root.join("bin").join(CODEX_KERNEL_BIN);
         fs::create_dir_all(bin.parent().unwrap()).unwrap();
-        // Deliberately non-executable: recovery must surface the failed restart.
         fs::write(bin, b"stub").unwrap();
         fs::write(
             &paths.bin_marker_path,
@@ -4175,8 +3866,6 @@ mod handover_tests {
         )
         .unwrap();
 
-        // Step 1: Old color still holds `codex-shared-kernel.sock` on SIGUSR2; our startup
-        // reconcile saw health_timeout / failure and marked `startup_reconcile_incomplete = true`.
         let old_listener = UnixListener::bind(&paths.sock_path).unwrap();
         supervisor
             .startup_reconcile_incomplete
@@ -4184,16 +3873,12 @@ mod handover_tests {
         let slots = [json!({"id":"codex-slot-1"})];
         let routing = json!({});
 
-        // While NOT exclusive leader yet, SIGHUP pass must not recover.
         let non_exclusive = supervisor
             .recycle_stale_codex_kernels(false, 0, &slots, &routing)
             .await;
         assert!(non_exclusive.failed.is_empty());
         assert_eq!(supervisor.stats.reconcile_runs.load(Ordering::Relaxed), 0);
 
-        // Step 2: Old color exits (drops listener) or even if socket file lingered, SIGHUP
-        // exclusive pass MUST re-trigger shared startup & full-slot reconcile despite matching
-        // bin digest and even with active_inflight > 0!
         drop(old_listener);
         let exclusive_after_exit = supervisor
             .recycle_stale_codex_kernels(true, 2, &slots, &routing)
@@ -4210,8 +3895,6 @@ mod handover_tests {
             "incomplete flag stays armed for retry until reconcile succeeds"
         );
 
-        // Also verify: even while a socket is STILL bound (e.g. lingering old-token listener),
-        // `startup_reconcile_incomplete == true` still forces reconcile on exclusive SIGHUP!
         let runs_before = supervisor.stats.reconcile_runs.load(Ordering::Relaxed);
         let _lingering = UnixListener::bind(&paths.sock_path).unwrap();
         let exclusive_lingering = supervisor
@@ -4228,15 +3911,11 @@ mod handover_tests {
 
 #[cfg(test)]
 mod diagnose_kernel_tests {
-    //! #4550: shared mode, the shared daemon answers `404` for an account that a per-slot kernel
-    //! still serves. [`CodexKernelSupervisor::diagnose_kernel`] must report the serving kernel
-    //! and stay read-only.
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixListener;
 
-    /// Serves `reply(first request line)` on `sock` until dropped; counts connections.
     fn serve(
         sock: &Path,
         reply: impl Fn(&str) -> (u16, &'static str) + Send + Sync + 'static,
@@ -4268,7 +3947,6 @@ mod diagnose_kernel_tests {
 
     impl Fixture {
         fn new() -> Self {
-            // Short root: macOS `sun_path` is ~104 bytes.
             let root = std::env::temp_dir()
                 .join(format!("dk{}", &Uuid::new_v4().simple().to_string()[..8]));
             let mut sup = CodexKernelSupervisor::new(root.clone());
@@ -4367,14 +4045,11 @@ mod diagnose_kernel_tests {
         assert!(d.health.ok);
         assert_eq!(d.shared_account_missing.as_deref(), Some("account_unknown"));
         assert_eq!(per_slot_hits.load(Ordering::SeqCst), 1);
-        // The old probe reports the shared 404 as-is (the #4550 false `down`).
         assert_eq!(fx.sup.account_health("vm-a").await.status, 404);
         shared_task.abort();
         per_slot_task.abort();
     }
 
-    /// End to end through the diagnose fact and check: the exact #4550 combination (shared daemon
-    /// up, account `404 account_unknown`, per-slot kernel `200`) is a warning, not a failure.
     #[tokio::test]
     async fn issue_4550_repro_is_not_a_kernel_failure() {
         let _gate = TEST_FORK_LISTENER_GATE.write().await;
@@ -4390,9 +4065,6 @@ mod diagnose_kernel_tests {
         assert_eq!(c["detail"]["shared_account"], "account_unknown");
         per_slot_task.abort();
 
-        // Same shared answer, no per-slot kernel left:
-        // - Untracked slot -> idle warning (on-demand).
-        // - Tracked slot -> error (`codex_kernel_unhealthy`).
         let _ = fs::remove_file(fx.sup.per_slot_paths("vm-a").sock_path);
         let idle_fact = crate::cp_wire::diagnose::codex_kernel_health(&fx.sup, "vm-a").await;
         let idle_check = crate::cp_wire::diagnose::kernel_check("codex", true, &idle_fact, false);
@@ -4416,15 +4088,12 @@ mod diagnose_kernel_tests {
         let (_s, shared_task) = fx.shared((404, UNKNOWN));
         let ps = fx.sup.per_slot_paths("vm-a");
 
-        // No per-slot socket at all.
         let d = fx.sup.diagnose_kernel("vm-a").await;
         assert_eq!(d.serving_mode, CodexKernelMode::Shared);
         assert_eq!(d.health.status, 404);
         assert!(!d.health.ok);
         assert_eq!(d.shared_account_missing.as_deref(), Some("account_unknown"));
 
-        // A stale socket path nobody listens on: still a failure, and diagnosis leaves it (and the
-        // missing token) alone — no unlink, no token creation.
         fs::write(&ps.sock_path, b"").unwrap();
         let d = fx.sup.diagnose_kernel("vm-a").await;
         assert_eq!(d.serving_mode, CodexKernelMode::Shared);
@@ -4436,7 +4105,6 @@ mod diagnose_kernel_tests {
         assert!(!ps.token_path.exists(), "diagnosis must not create a token");
         fs::remove_file(&ps.sock_path).unwrap();
 
-        // A per-slot kernel that answers but is unhealthy.
         let (per_slot_hits, per_slot_task) = fx.per_slot((503, r#"{"ok":false}"#));
         let d = fx.sup.diagnose_kernel("vm-a").await;
         assert_eq!(d.serving_mode, CodexKernelMode::Shared);
@@ -4455,7 +4123,6 @@ mod diagnose_kernel_tests {
             r#"{"error":{"code":"account_unknown","message":"unknown account vm-a","type":"kin_error"}}"#,
         ));
 
-        // 1. Tracked shared owner must not probe or accept per-slot fallback.
         fx.sup.account_generations.lock().insert("vm-a".into(), 1);
         let (per_slot_hits, per_slot_task) = fx.per_slot((200, PER_SLOT_OK));
         let d = fx.sup.diagnose_kernel("vm-a").await;
@@ -4470,8 +4137,6 @@ mod diagnose_kernel_tests {
         let _ = fs::remove_file(fx.sup.per_slot_paths("vm-a").sock_path);
         fx.sup.account_generations.lock().clear();
 
-        // 2. runtime.codex_kernel_socket aliased to shared socket must be rejected even when
-        //    a separate per-slot listener exists.
         let (per_slot_hits, per_slot_task) = fx.per_slot((200, PER_SLOT_OK));
         let aliased_vm = json!({
             "id": "vm-a",
@@ -4496,7 +4161,6 @@ mod diagnose_kernel_tests {
         per_slot_task.abort();
         let _ = fs::remove_file(fx.sup.per_slot_paths("vm-a").sock_path);
 
-        // 3. Symlink at per-slot socket pointing to shared socket must be rejected.
         std::os::unix::fs::symlink(
             fx.sup.shared_paths().sock_path,
             fx.sup.per_slot_paths("vm-a").sock_path,
@@ -4507,7 +4171,6 @@ mod diagnose_kernel_tests {
         assert_eq!(d.health.status, 404);
         let _ = fs::remove_file(fx.sup.per_slot_paths("vm-a").sock_path);
 
-        // 3. Per-slot listener answering shared ABI 2 health or wrong vm_id must be rejected.
         for (label, body) in [
             (
                 "shared abi 2 response",
@@ -4572,7 +4235,6 @@ mod diagnose_kernel_tests {
             r#"{"error":{"code":"account_unknown","message":"unknown account vm-a","type":"kin_error"}}"#,
         ));
 
-        // Untracked + no per-slot listener -> idle (warn), NOT error, and NOT no-credential skip.
         let fact = crate::cp_wire::diagnose::codex_kernel_health(&fx.sup, "vm-a").await;
         assert_eq!(fact["idle"], true, "{fact}");
         let cred_check = crate::cp_wire::diagnose::kernel_check("codex", true, &fact, false);
@@ -4581,7 +4243,6 @@ mod diagnose_kernel_tests {
         let no_cred_check = crate::cp_wire::diagnose::kernel_check("codex", false, &fact, false);
         assert_eq!(no_cred_check["status"], "skip", "{no_cred_check}");
 
-        // Once tracked by shared supervisor, the same 404 with no per-slot listener IS an error.
         fx.sup.account_generations.lock().insert("vm-a".into(), 1);
         let tracked_fact = crate::cp_wire::diagnose::codex_kernel_health(&fx.sup, "vm-a").await;
         assert_ne!(tracked_fact["idle"], true, "{tracked_fact}");
@@ -4627,7 +4288,6 @@ mod diagnose_kernel_tests {
      {
         let _gate = TEST_FORK_LISTENER_GATE.write().await;
         let fx = Fixture::new();
-        // Deliberately NO shared socket on disk while mode == Shared.
         assert!(!fx.sup.shared_paths().sock_path.exists());
         let vm = json!({
             "id": "vm-a",
@@ -4667,7 +4327,6 @@ mod diagnose_kernel_tests {
         ));
         let (per_slot_hits, per_slot_task) = fx.per_slot((200, PER_SLOT_OK));
 
-        // Top-level `kernel_socket` (inference's highest-priority field) points to shared daemon.
         let vm_top_ks = json!({
             "id": "vm-a",
             "kernel_socket": fx.sup.shared_paths().sock_path.to_string_lossy(),
@@ -4691,8 +4350,6 @@ mod diagnose_kernel_tests {
         assert_eq!(slotexec_st, "error");
         assert_eq!(slotexec_code, Some("codex_kernel_unhealthy"));
 
-        // Explicit custom non-shared top-level `kernel_socket` that exists is probed directly
-        // instead of the default per-slot socket (matching inference).
         let custom_sock = fx.root.join("custom-vm-a.sock");
         let (custom_hits, custom_task) = serve(&custom_sock, |_| {
             (200, r#"{"ok":true,"abi":1,"vm_id":"vm-a","proxy_ok":true}"#)
@@ -4730,8 +4387,6 @@ mod diagnose_kernel_tests {
         let (per_slot_hits, per_slot_task) =
             fx.per_slot((200, r#"{"ok":true,"abi":1,"vm_id":"vm-a","proxy_ok":true}"#));
 
-        // Explicit custom `kernel_socket` does NOT exist on disk. Inference (`codex_uds.rs`) routes
-        // to the live shared daemon (404), never to the stale default per-slot socket.
         let missing_custom = fx.root.join("missing-custom.sock");
         assert!(!missing_custom.exists());
         let vm = json!({
@@ -4799,8 +4454,6 @@ mod diagnose_kernel_tests {
 
         per_slot_task.abort();
 
-        // #4889: 0.5.20 / 0.5.25 per-slot kernels report `accounts: 1`; every other shared-daemon
-        // trait next to it still marks the listener as shared.
         for (body, healthy) in [
             (
                 r#"{"uds_packed_v1":true,"ok":true,"engine":"codex","version":"0.5.20","abi":1,"vm_id":"vm-a","accounts":1,"reachable":true,"proxy_ok":true}"#,
@@ -4877,7 +4530,6 @@ mod diagnose_kernel_tests {
         assert_eq!(slotexec_st, "ok");
         assert_eq!(slotexec_code, None);
 
-        // Identity verification is still enforced on the fallback default per-slot socket.
         per_slot_task.abort();
         let _ = fs::remove_file(fx.sup.per_slot_paths("vm-a").sock_path);
         let (_wrong_hits, wrong_task) = fx.per_slot((
@@ -4907,11 +4559,9 @@ mod diagnose_kernel_tests {
         let paths = standby_sup.shared_paths();
         fs::create_dir_all(&paths.run_dir).unwrap();
 
-        // Simulate live active color A holding a real listening UDS on the shared socket path.
         let active_listener = std::os::unix::net::UnixListener::bind(&paths.sock_path).unwrap();
         let active_key = socket_stat_key(&paths.sock_path).unwrap();
 
-        // 1. Unpromoted Standby supervisor shuts down -> MUST NOT touch or unlink active color's socket.
         standby_sup.stop_all_codex_kernels().await;
         assert!(
             paths.sock_path.exists(),
@@ -4923,8 +4573,6 @@ mod diagnose_kernel_tests {
             "active color's shared listener must remain reachable"
         );
 
-        // 2. Old-color shutdown AFTER new color already replaced the socket with a new inode:
-        // old color owns `stale_key != active_key` -> MUST NOT unlink new color's socket!
         let mut old_color_sup = CodexKernelSupervisor::new(root.clone());
         old_color_sup.mode = CodexKernelMode::Shared;
         old_color_sup.shared.lock().child = Some(ManagedChild {
@@ -4943,8 +4591,6 @@ mod diagnose_kernel_tests {
         assert_eq!(socket_stat_key(&paths.sock_path), Some(active_key));
         assert!(std::os::unix::net::UnixStream::connect(&paths.sock_path).is_ok());
 
-        // 3. P1-H: ensure_shared_codex_kernel MUST NOT unlink a live listening peer socket when
-        // health fails (e.g. peer color holds a different token).
         let mut new_color_sup = CodexKernelSupervisor::new(root.clone());
         new_color_sup.mode = CodexKernelMode::Shared;
         let err = new_color_sup
@@ -4974,9 +4620,6 @@ mod diagnose_kernel_tests {
         let paths = sup.shared_paths();
         fs::create_dir_all(&paths.run_dir).unwrap();
 
-        // 1. P1-10: Spawn a benign local child (`sleep 30`) to simulate an unrelated local PID
-        // that happens to equal a peer-reported numeric PID stored as `adopted: true, child: None`.
-        // Shutdown AND stale recycle MUST NEVER signal that unrelated local PID!
         let mut unrelated_proc = Command::new("sleep")
             .arg("30")
             .stdin(Stdio::null())
@@ -4996,7 +4639,6 @@ mod diagnose_kernel_tests {
             socket_key: Some(active_key),
         });
 
-        // Shutdown with adopted peer daemon: must NOT signal `unrelated_pid` and must NOT unlink socket!
         sup.stop_shared_codex_kernel().await;
         assert!(
             unrelated_proc.try_wait().unwrap().is_none(),
@@ -5005,8 +4647,6 @@ mod diagnose_kernel_tests {
         assert!(paths.sock_path.exists());
         assert_eq!(socket_stat_key(&paths.sock_path), Some(active_key));
 
-        // Even explicit stale recycle (`allow_detached_stop = true`) with adopted peer daemon must
-        // NEVER signal `unrelated_pid` directly!
         sup.finish_codex_recycle(
             Some(ManagedChild {
                 pid: unrelated_pid,
@@ -5030,9 +4670,6 @@ mod diagnose_kernel_tests {
         let _ = unrelated_proc.kill();
         let _ = unrelated_proc.wait();
 
-        // 2. P1-8: Flock failure in `stop_shared_codex_kernel_inner` MUST fail closed without
-        // taking child or unlinking socket!
-        // Create a directory at `<sock>.supervisor.lock` so opening the supervisor lock file fails immediately (`EISDIR`).
         let lock_path = paths.sock_path.with_extension("sock.supervisor.lock");
         let _ = fs::remove_file(&lock_path);
         fs::create_dir_all(&lock_path).unwrap();
@@ -5059,8 +4696,6 @@ mod diagnose_kernel_tests {
         );
         let _ = fs::remove_dir_all(&lock_path);
 
-        // 3. P1-8: Unresponsive/ambiguous non-ECONNREFUSED socket error (directory blocking or
-        // live listener that accepts without answering health) must fail closed and NOT unlink!
         let err = sup
             .ensure_shared_codex_kernel(&json!({}))
             .await
@@ -5072,9 +4707,6 @@ mod diagnose_kernel_tests {
         assert!(paths.sock_path.exists());
         drop(active_listener);
 
-        // 4. P1-11: Live residual per-slot daemon cannot be silently bypassed during shared
-        // reconciliation — `stop_per_slot_codex_kernel` returns Err and
-        // `reconcile_shared_codex_accounts` marks the slot missing (`ok: false`)!
         let ps_paths = sup.per_slot_paths("vm-res-1");
         fs::create_dir_all(&ps_paths.run_dir).unwrap();
         let ps_listener = std::os::unix::net::UnixListener::bind(&ps_paths.sock_path).unwrap();
@@ -5085,8 +4717,6 @@ mod diagnose_kernel_tests {
         );
         assert!(ps_paths.sock_path.exists());
 
-        // Now test reconcile_shared_codex_accounts with a stub healthy shared listener + blocked
-        // residual per-slot daemon -> MUST report `ok: false` and include `vm-res-1` in `missing`!
         let _ = fs::remove_file(&paths.sock_path);
         let shared_stub = tokio::net::UnixListener::bind(&paths.sock_path).unwrap();
         let stub_task = tokio::spawn(async move {
@@ -5147,12 +4777,8 @@ mod diagnose_kernel_tests {
         sup.owner_stub = Some(helper.clone());
         let ps_paths = sup.per_slot_paths("vm-helper-1");
         fs::create_dir_all(&ps_paths.run_dir).unwrap();
-        // Even a stale socket file (without an active listener) MUST NOT be unlinked if helper
-        // exits 0 with `{"ok": false}` or malformed JSON!
         let _listener = std::os::unix::net::UnixListener::bind(&ps_paths.sock_path).unwrap();
 
-        // 1. Helper exits 0 with `{"ok": false, "reason": "unverified_kernel_owner"}` -> MUST fail
-        // closed, NOT unlink socket, and return Err from `stop_per_slot_codex_kernel`!
         fs::write(
             &helper,
             "echo '{\"ok\":false,\"reason\":\"unverified_kernel_owner\"}'\n",
@@ -5172,7 +4798,6 @@ mod diagnose_kernel_tests {
             "exit 0 with ok:false must NEVER unlink socket"
         );
 
-        // 2. Helper exits 0 with malformed non-JSON stdout -> MUST fail closed & NOT unlink socket!
         fs::write(&helper, "echo not-json-output\n").unwrap();
         assert!(
             !sup.stop_detached_kernel(&ps_paths.sock_path, &ps_paths.cfg_path, 200, 100)
@@ -5188,7 +4813,6 @@ mod diagnose_kernel_tests {
             "exit 0 with malformed JSON must NEVER unlink socket"
         );
 
-        // 3. Helper exits 0 with `{"ok": true}` (after listener drops) -> succeeds & unlinks socket!
         drop(_listener);
         fs::write(&helper, "echo '{\"ok\":true,\"pid\":123}'\n").unwrap();
         assert!(
@@ -5217,7 +4841,6 @@ mod diagnose_kernel_tests {
             use std::os::unix::fs::PermissionsExt as _;
             fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        // Helper refuses detached stop so stale binary cannot be stopped!
         fs::write(
             root.join("owner-stub.sh"),
             "echo '{\"ok\":false,\"reason\":\"still_owned_by_peer\"}'\n",
@@ -5233,10 +4856,8 @@ mod diagnose_kernel_tests {
 
         let paths = sup.shared_paths();
         fs::create_dir_all(&paths.run_dir).unwrap();
-        // Write a STALE binary marker digest different from `fake_bin`'s current digest.
         fs::write(&paths.bin_marker_path, "stale-old-digest-0000\n").unwrap();
 
-        // Stub healthy old ABI2 daemon that answers health/describe/accounts OK!
         let listener = tokio::net::UnixListener::bind(&paths.sock_path).unwrap();
         let stub = tokio::spawn(async move {
             loop {
@@ -5292,8 +4913,6 @@ mod diagnose_kernel_tests {
             "P2-2/N7: failed stale stop must appear in outcome.failed: {out:?}"
         );
 
-        // P2-2 (Round 6): Adopted ABI2 daemon with NO `bin_marker_path` MUST treat its digest as
-        // unknown (`None`), NEVER substituting the installed binary's digest!
         let _ = fs::remove_file(&paths.bin_marker_path);
         sup.shared.lock().child = None;
         sup.startup_reconcile_incomplete
@@ -5343,8 +4962,6 @@ mod diagnose_kernel_tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
 
-        // Executable stub `kin-codex-kernel` that reads `socket_path` from `--shared <cfg_path>`,
-        // serves healthy ABI2 + accounts endpoints, and exits cleanly on SIGTERM.
         let fake_bin = root.join("fake-codex-kernel-new");
         let py_script = r#"#!/usr/bin/env python3
 import os, sys, socket, signal, json
@@ -5415,19 +5032,14 @@ while running:
 
         let paths = sup.shared_paths();
         fs::create_dir_all(&paths.run_dir).unwrap();
-        // Write a STALE binary marker so `shared_stale == true` after startup recovery fails!
         fs::write(&paths.bin_marker_path, "stale-old-digest-p24\n").unwrap();
 
-        // Spawn an owned old child (`sleep 30`) so `stop_shared_codex_kernel_inner(true)` can
-        // cleanly terminate it and unlink the socket, then launch `fake_bin`!
         let old_child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
             .expect("spawn dummy old child");
         let old_pid = old_child.id();
 
-        // Old socket answers health + describe OK, but FAILS `PUT /internal/v1/accounts/` with 500
-        // so the initial `shared_gone` startup recovery pushes `"shared"` to `failed`!
         let listener = tokio::net::UnixListener::bind(&paths.sock_path).unwrap();
         let sock_key = socket_stat_key(&paths.sock_path);
         sup.shared.lock().child = Some(ManagedChild {

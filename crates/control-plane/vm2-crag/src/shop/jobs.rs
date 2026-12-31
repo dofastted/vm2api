@@ -130,6 +130,9 @@ pub fn register_subscription_refresh(
                 if let Err(e) = sub.retry_failed_kvm_bindings().await {
                     tracing::warn!(target: "crag-subscription", code = %e.code, "KVM guest license retry deferred");
                 }
+                if let Err(e) = sub.retry_failed_remote_bindings().await {
+                    tracing::warn!(target: "crag-subscription", code = %e.code, "remote slot license retry deferred");
+                }
                 if let Err(e) = refreshed {
                     tracing::warn!(target: "crag-subscription", code = %e.code, "expired quota refresh deferred");
                     return Err(e.code);

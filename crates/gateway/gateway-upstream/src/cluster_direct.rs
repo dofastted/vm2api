@@ -1,18 +1,3 @@
-//! Cluster direct link (TLS 1.3 + SHA-256 certificate pinning + `KSG1` preface)
-//! for dialing remote cluster nodes' `kin-slot-gate` directly from Rust without
-//! double-hopping through Node's local `SocketRelay` UDS proxy.
-//!
-//! Wire contract (SSOT: `src/lib/cluster/direct-link.mjs` & `worker/internal/slotgate/slotgate.go`):
-//! - TCP + TLS 1.3 only (`minVersion = TLSv1.3`), `TCP_NODELAY = true`, TCP keepalive 30s.
-//! - Server presents a self-signed ECDSA P-256 cert (CN `kin-slot-gate`, no CA / no SAN IP).
-//!   Client verifies `lowercase_hex(sha256(peer_end_entity_der)) == cert_sha256` (constant-time)
-//!   and verifies the TLS 1.3 handshake signature before writing any token bytes.
-//! - Preface frame: `KSG1 <token> <vm_id> <kernel|worker|ping|codex-continuation>\n` (max 512 bytes; `vm_id` = `"-"` for `ping`).
-//! - Reply frame: `OK\n` or `ERR <code>\n` (max 64 bytes; codes: `auth`, `bad_request`, `no_socket`).
-//! - `codex-continuation` prefixes the spliced stream with the 32-byte SHA-256 of the active workspace.
-//! - Backoff: failures other than `NoSocket` trigger a 30s per-node backoff (`DIRECT_LINK_BACKOFF_MS`)
-//!   falling back to local UDS (`SocketRelay` / SSH).
-
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -73,16 +58,13 @@ impl GateSocketKind {
     }
 }
 
-/// Decrypted direct-link target for one cluster node (from `cluster_node_direct_links`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ClusterDirectLinkConfig {
     pub node_id: CompactString,
-    /// IP literal (IPv4 or IPv6); no DNS lookup on the request path.
+    /// IP literal (IPv4/IPv6); no DNS lookup on the request path.
     pub address: String,
     pub port: u16,
-    /// Decrypted per-node gate token (>= 32 non-whitespace chars), or `enc:v1:...` at-rest ciphertext.
     pub token: String,
-    /// Lowercase 64-char hex SHA-256 of the gate's self-signed DER certificate.
     pub cert_sha256: String,
 }
 
@@ -105,8 +87,6 @@ pub enum GateConfigError {
 }
 
 impl ClusterDirectLinkConfig {
-    /// Construct and validate a `ClusterDirectLinkConfig` from a raw `cluster_node_direct_links` row,
-    /// decrypting `enc:v1:<iv_b64>:<tag_b64>:<ct_b64>` tokens when present (`src/lib/db/secure.mjs`).
     pub fn from_db_row(
         node_id: impl Into<CompactString>,
         address: &str,
@@ -143,17 +123,11 @@ impl ClusterDirectLinkConfig {
 }
 
 #[cfg(test)]
-/// Compute lowercase 64-char hex SHA-256 digest of a DER-encoded X.509 certificate,
-/// matching `direct-link.mjs:certSha256`.
 pub fn cert_der_sha256_hex(der: &[u8]) -> String {
     let digest = Sha256::digest(der);
     hex::encode(digest)
 }
 
-/// Decrypt a `cluster_node_direct_links.token` value matching `src/lib/db/secure.mjs:maybeDecrypt`.
-///
-/// Format: `enc:v1:<iv_b64>:<tag_b64>:<ciphertext_b64>` with AES-256-GCM (`key = SHA256(secret)`).
-/// Values without the `enc:v1:` prefix are returned verbatim as plaintext.
 pub fn decrypt_gate_token(
     raw_value: &str,
     secret_override: Option<&str>,
@@ -218,8 +192,6 @@ pub fn decrypt_gate_token(
 }
 
 #[cfg(test)]
-/// Encrypt a gate token in `enc:v1:<iv_b64>:<tag_b64>:<ciphertext_b64>` format,
-/// matching `src/lib/db/secure.mjs:encryptString`.
 pub fn encrypt_gate_token(plain: &str, secret: &str, iv: &[u8; 12]) -> String {
     let key: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
     let (ciphertext, tag) = aes256_gcm_encrypt(&key, iv, plain.as_bytes());
@@ -261,15 +233,12 @@ impl GateDialError {
         }
     }
 
-    /// `gate_no_socket` means the slot kernel is restarting, and `gate_bad_request`
-    /// is a per-request parameter validation error rather than a broken node link.
+    /// `NoSocket` (restarting kernel) and `BadRequest` (per-request) must not trigger node backoff.
     pub const fn triggers_backoff(&self) -> bool {
         !matches!(self, Self::NoSocket | Self::BadRequest)
     }
 }
 
-/// Authenticated TLS 1.3 stream spliced to a remote slot's `kernel.sock` or `worker.sock`,
-/// preserving any leftover bytes read after the `OK\n` preface reply.
 pub struct GateStream {
     inner: TlsStream<TcpStream>,
     pending_read: Bytes,
@@ -326,23 +295,17 @@ impl AsyncWrite for GateStream {
     }
 }
 
-/// Optional async lookup hook for resolving `cluster_node_direct_links` rows on demand.
 #[async_trait]
 pub trait DirectLinkResolver: Send + Sync {
     async fn resolve_direct_link(&self, node_id: &str) -> Option<ClusterDirectLinkConfig>;
 }
 
-/// Outcome of attempting to dial a slot via `ClusterDirectDialer` before falling back to local UDS.
 pub enum DirectSlotDialOutcome {
-    /// Slot has no remote `node_id` (runs on the local host); dial local `UnixStream` as normal.
     LocalOnly,
-    /// Authenticated TLS 1.3 stream spliced to the remote slot's `kernel.sock` or `worker.sock`.
     Connected {
         node_id: CompactString,
         stream: GateStream,
     },
-    /// Slot belongs to a remote node whose direct link is unconfigured, in 30s backoff, or just failed;
-    /// caller should fall back to the local UDS (`SocketRelay` / SSH).
     FallbackLocalUds {
         node_id: CompactString,
         reason: Option<GateDialError>,
@@ -356,8 +319,6 @@ struct CachedVmNodePlacement {
     node_id: Option<CompactString>,
 }
 
-/// Shared dialer managing per-node 30s backoff, VM placement lookup, and TLS 1.3 pinned
-/// connections to remote `kin-slot-gate` instances.
 #[derive(Default)]
 pub struct ClusterDirectDialer {
     backoff_until_ms: DashMap<CompactString, u64>,
@@ -389,8 +350,7 @@ impl ClusterDirectDialer {
         self
     }
 
-    /// Insert or update a node's direct-link configuration. If the config changed relative to the
-    /// previous entry (e.g. rotated certificate pin or address), stale backoff state is cleared.
+    /// Clears stale backoff when the node's config changes (e.g. rotated cert pin or address).
     pub fn upsert_link(&self, cfg: ClusterDirectLinkConfig) {
         let node_id = cfg.node_id.clone();
         let changed = self
@@ -419,7 +379,6 @@ impl ClusterDirectDialer {
     }
 
     #[cfg(test)]
-    /// Explicitly bind `vm_id -> node_id` in memory (used by tests or runtime placement sync).
     pub fn register_vm_node(
         &self,
         vm_id: impl Into<CompactString>,
@@ -466,10 +425,6 @@ impl ClusterDirectDialer {
         self.backoff_until_ms.remove(node_id);
     }
 
-    /// Resolve the cluster `node_id` for `vm` (`None` when the VM runs locally):
-    /// 1. Explicit in-memory `vm_nodes` registration;
-    /// 2. Relay socket path `<socket_dir>/<node_id>/slots/<vm_id>/{kernel,worker}.sock`;
-    /// 3. `<project_root>/vms/<vm_id>.json` `"node_id"` field (mtime-cached, matching `placement.mjs:55`).
     pub fn resolve_vm_node_id(
         &self,
         project_root: &Path,
@@ -563,9 +518,6 @@ impl ClusterDirectDialer {
         None
     }
 
-    /// Attempt to dial a remote slot's `kernel.sock` or `worker.sock` through `kin-slot-gate`,
-    /// enforcing per-node 30s backoff (excluding `NoSocket`) and signalling fallback to local UDS
-    /// whenever the slot is remote and the gate cannot be used.
     pub async fn try_dial_vm_slot(
         &self,
         project_root: &Path,
@@ -619,8 +571,6 @@ impl ClusterDirectDialer {
         }
     }
 
-    /// Dial a remote node's `kin-slot-gate`, verify the pinned TLS 1.3 certificate SHA-256,
-    /// send `KSG1 <token> <vm_id> <kind>\n`, and consume the `OK\n` reply.
     pub async fn dial_gate(
         &self,
         cfg: &ClusterDirectLinkConfig,
@@ -690,8 +640,6 @@ impl ClusterDirectDialer {
         }
     }
 
-    /// Perform one authenticated `ping` round-trip against `kin-slot-gate`.
-    /// Clears any active backoff on `cfg.node_id` upon success and records 30s backoff on failure.
     pub async fn ping_gate(
         &self,
         cfg: &ClusterDirectLinkConfig,
@@ -883,7 +831,6 @@ impl ServerCertVerifier for PinnedGateCertVerifier {
 
 #[allow(deprecated)]
 fn ring_crypto_provider() -> Arc<CryptoProvider> {
-    // Workspace pins `rustls` with `features = ["ring", "std"]` (pure Rust / zero OpenSSL).
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
@@ -936,8 +883,6 @@ pub(crate) fn current_unix_ms() -> u64 {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
-
-// --- Pure-Rust NIST SP 800-38D AES-256-GCM (`src/lib/db/secure.mjs` compatibility) ---
 
 const AES_SBOX: [u8; 256] = [
     0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
@@ -1160,7 +1105,6 @@ pub(crate) mod tests {
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
 
-    // RFC 6979 Appendix A.2.5 public standard ECDSA P-256 test vector (NOT a real secret; zero PEM).
     const RFC6979_P256_D_HEX: &str =
         "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721";
     const RFC6979_P256_QX_HEX: &str =
@@ -1185,8 +1129,6 @@ pub(crate) mod tests {
         out
     }
 
-    /// Synthesize a self-signed ECDSA P-256 X.509v3 certificate (`CN=kin-slot-gate`, no CA,
-    /// no IP SAN, matching `worker/internal/slotgate/cert.go`) + PKCS#8 DER key in memory.
     pub(crate) fn make_mock_gate_tls_identity(
         serial_num: u64,
     ) -> (CertificateDer<'static>, PrivateKeyDer<'static>, String) {
@@ -1199,7 +1141,6 @@ pub(crate) mod tests {
         uncompressed_pub.extend_from_slice(&qx);
         uncompressed_pub.extend_from_slice(&qy);
 
-        // OID 1.2.840.10045.2.1 (id-ecPublicKey) + OID 1.2.840.10045.3.1.7 (secp256r1)
         let ec_alg_id = der_tlv(
             0x30,
             &[
@@ -1208,7 +1149,6 @@ pub(crate) mod tests {
             ],
         );
 
-        // RFC 5915 ECPrivateKey: SEQUENCE { version INTEGER(1), privateKey OCTET STRING(d), [1] BIT STRING(pub) }
         let mut pub_bit_string_body = Vec::with_capacity(66);
         pub_bit_string_body.push(0x00);
         pub_bit_string_body.extend_from_slice(&uncompressed_pub);
@@ -1219,7 +1159,6 @@ pub(crate) mod tests {
         ec_priv_body.extend_from_slice(&der_tlv(0xa1, &pub_bit_string));
         let ec_priv_der = der_tlv(0x30, &ec_priv_body);
 
-        // RFC 5958 PrivateKeyInfo (PKCS#8 v1)
         let mut pkcs8_body = Vec::new();
         pkcs8_body.extend_from_slice(&[0x02, 0x01, 0x00]);
         pkcs8_body.extend_from_slice(&ec_alg_id);
@@ -1236,39 +1175,32 @@ pub(crate) mod tests {
             .choose_scheme(&[SignatureScheme::ECDSA_NISTP256_SHA256])
             .expect("choose ECDSA_NISTP256_SHA256");
 
-        // OID 1.2.840.10045.4.3.2 (ecdsa-with-SHA256)
         let sig_alg = der_tlv(
             0x30,
             &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02],
         );
 
-        // Name: RDNSequence { SET { SEQUENCE { OID(commonName 2.5.4.3), UTF8String("kin-slot-gate") } } }
         let mut atv_body = vec![0x06, 0x03, 0x55, 0x04, 0x03];
         atv_body.extend_from_slice(&der_tlv(0x0c, b"kin-slot-gate"));
         let rdn = der_tlv(0x31, &der_tlv(0x30, &atv_body));
         let name = der_tlv(0x30, &rdn);
 
-        // Validity: GeneralizedTime 20240101000000Z .. 20460101000000Z
         let mut validity_body = Vec::new();
         validity_body.extend_from_slice(&der_tlv(0x18, b"20240101000000Z"));
         validity_body.extend_from_slice(&der_tlv(0x18, b"20460101000000Z"));
         let validity = der_tlv(0x30, &validity_body);
 
-        // SubjectPublicKeyInfo
         let mut spki_body = Vec::new();
         spki_body.extend_from_slice(&ec_alg_id);
         spki_body.extend_from_slice(&pub_bit_string);
         let spki = der_tlv(0x30, &spki_body);
 
-        // Extensions: KeyUsage (digitalSignature) + ExtKeyUsage (serverAuth 1.3.6.1.5.5.7.3.1)
-        // KeyUsage OID 2.5.29.15, critical=TRUE, OCTET STRING(BIT STRING unused=7, 0x80)
         let ku_ext = der_tlv(
             0x30,
             &[
                 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80,
             ],
         );
-        // ExtKeyUsage OID 2.5.29.37, OCTET STRING(SEQUENCE { OID 1.3.6.1.5.5.7.3.1 })
         let eku_ext = der_tlv(
             0x30,
             &[
@@ -1281,7 +1213,6 @@ pub(crate) mod tests {
         exts_seq_body.extend_from_slice(&eku_ext);
         let exts = der_tlv(0xa3, &der_tlv(0x30, &exts_seq_body));
 
-        // Serial INTEGER (positive)
         let mut serial_bytes = serial_num.max(1).to_be_bytes().to_vec();
         while serial_bytes.len() > 1 && serial_bytes[0] == 0 {
             serial_bytes.remove(0);
@@ -1332,21 +1263,17 @@ pub(crate) mod tests {
 
     #[test]
     fn enc_v1_aes256_gcm_matches_node_secure_mjs_vector_and_roundtrips() {
-        // Exact vector generated by Node `src/lib/db/secure.mjs`:
-        // encryptString("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "unit-test-db-secret-2026")
         let node_cipher = "enc:v1:APV+LSLYRUFGgrPJ:dRIH7FGXjl8sG2DmBUCMlQ==:Zng+6M0k1CoHchNa8HMW1ppdsvSia8jnzT82/ohu2NfsfBEnEjC9FN4uTSbE/H7oOOc8OQaxU1kaXl6WbKuoug==";
         let expected_plain = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
         let decrypted = decrypt_gate_token(node_cipher, Some("unit-test-db-secret-2026")).unwrap();
         assert_eq!(decrypted, expected_plain);
 
-        // Wrong secret must fail closed with tag mismatch.
         assert_eq!(
             decrypt_gate_token(node_cipher, Some("wrong-secret")),
             Err(GateConfigError::DecryptAuthFailed)
         );
 
-        // Round-trip encrypt -> decrypt + plaintext passthrough.
         let iv = [
             0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
         ];
@@ -1402,7 +1329,6 @@ pub(crate) mod tests {
         assert!(dialer.is_in_backoff("node-pin-mismatch", current_unix_ms()));
 
         let _ = tokio::time::timeout(Duration::from_millis(200), srv).await;
-        // Zero preface/token bytes ever reached the server!
         assert_eq!(bytes_read_by_server.load(Ordering::SeqCst), 0);
     }
 
@@ -1453,7 +1379,6 @@ pub(crate) mod tests {
                             let _ = tls.write_all(b"ERR no_socket\n").await;
                         }
                         ("vm-ready", "kernel") => {
-                            // Coalesce `OK\n` and early spliced payload in a single TLS record!
                             let _ = tls.write_all(b"OK\nearly-spliced-greeting:").await;
                             let _ = tls.flush().await;
                             let mut req_buf = [0u8; 64];
@@ -1478,7 +1403,6 @@ pub(crate) mod tests {
             cert_sha256: pin.clone(),
         };
 
-        // 1. `ERR no_socket` maps to `GateDialError::NoSocket` and MUST NOT trigger 30s node backoff.
         dialer.upsert_link(good_cfg.clone());
         dialer.register_vm_node("vm-missing", "node-alpha");
         let vm_missing = VmRuntimeRecord {
@@ -1501,7 +1425,6 @@ pub(crate) mod tests {
         }
         assert!(!dialer.is_in_backoff("node-alpha", current_unix_ms()));
 
-        // 2. Coalesced `OK\n` + trailing bytes preserves every byte and splices bidirectionally.
         let mut gate_stream = dialer
             .dial_gate(
                 &good_cfg,
@@ -1518,7 +1441,6 @@ pub(crate) mod tests {
         gate_stream.read_to_end(&mut full_reply).await.unwrap();
         assert_eq!(full_reply, b"early-spliced-greeting:ping-payload");
 
-        // 3. `ERR auth` triggers 30s backoff, and subsequent `ping_gate` with valid token clears it.
         let bad_tok_cfg = ClusterDirectLinkConfig {
             token: "x".repeat(64),
             ..good_cfg.clone()
@@ -1573,16 +1495,13 @@ pub(crate) mod tests {
         assert!(dialer.is_in_backoff("node-a", 2_000));
         assert!(dialer.is_in_backoff("node-b", 2_000));
 
-        // Removing `node-b` via `replace_links` must evict its stale backoff entry as well.
         dialer.replace_links(vec![cfg_a.clone()]);
         assert!(!dialer.backoff_until_ms.contains_key("node-b"));
         assert!(dialer.is_in_backoff("node-a", 2_000));
 
-        // Expired backoff entry is evicted on check.
         assert!(!dialer.is_in_backoff("node-a", 1_000 + DIRECT_LINK_BACKOFF_MS + 1));
         assert!(!dialer.backoff_until_ms.contains_key("node-a"));
 
-        // On-demand `DirectLinkResolver` routes through `upsert_link` and clears stale backoff.
         let resolver_dialer =
             ClusterDirectDialer::new().with_resolver(Arc::new(StaticLinkResolver(Some(cfg_a))));
         resolver_dialer.record_failure("node-a", &GateDialError::Timeout, 5_000);
@@ -1605,7 +1524,6 @@ pub(crate) mod tests {
             "per-request BadRequest must not poison node direct-link backoff"
         );
 
-        // Path traversal vm_id (`../secret`) must never escape `<project_root>/vms/` or populate `vm_file_cache`.
         let unique = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1621,7 +1539,6 @@ pub(crate) mod tests {
         assert!(dialer.vm_file_cache.is_empty());
         let _ = std::fs::remove_dir_all(&root);
 
-        // CRLF gate replies (`OK\r\n` and `ERR no_socket\r\n`) must parse identically to LF replies.
         let (cert, key, pin) = make_mock_gate_tls_identity(4004);
         let acceptor = build_mock_gate_acceptor(cert, key);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

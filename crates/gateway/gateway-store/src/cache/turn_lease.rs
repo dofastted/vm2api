@@ -12,10 +12,7 @@ pub enum TurnLeaseOp {
 pub enum TurnLeaseClaim {
     Acquired,
     Busy {
-        /// True when at least one conflicting key is held in unconfirmed-cancel quarantine
-        /// rather than by an active in-flight turn.
         quarantined: bool,
-        /// Remaining TTL in milliseconds for quarantined keys (`None` for active turns).
         remaining_ms: Option<u64>,
     },
 }
@@ -68,8 +65,6 @@ impl GatewayCache {
             .await
     }
 
-    /// Atomically claim all turn lease keys or report whether a conflict is an active turn
-    /// versus an unconfirmed-cancel quarantine along with its remaining quarantine TTL.
     pub async fn gemini_turn_claim_lease(
         &self,
         digests: &[String],
@@ -130,8 +125,7 @@ impl GatewayCache {
         }
     }
 
-    /// Mark keys still owned by `owner` as unconfirmed-cancel quarantine while preserving
-    /// their exact remaining `PTTL`. Returns the maximum remaining `PTTL` in milliseconds.
+    /// Quarantine owner's keys while preserving exact remaining `PTTL`.
     pub async fn gemini_turn_quarantine_lease(
         &self,
         digests: &[String],

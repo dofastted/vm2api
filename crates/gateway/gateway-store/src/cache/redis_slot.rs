@@ -43,7 +43,6 @@ impl RedisCircuitState {
         match self.open_until {
             Some(until) if until > now => true,
             Some(_) => {
-                // Cooldown elapsed: transition to half-open.
                 self.open_until = None;
                 false
             }
@@ -55,9 +54,8 @@ impl RedisCircuitState {
         self.open_until.and_then(|u| u.checked_duration_since(now))
     }
 
-    /// Returns the cooldown only on a transition to open.
     fn record_failure(&mut self, now: Instant) -> Option<Duration> {
-        // Errors from commands already in flight count, but cannot defer the probe.
+        // In-flight errors count but cannot defer an already-open probe window.
         if self.is_open_now(now) {
             return None;
         }
@@ -73,7 +71,6 @@ impl RedisCircuitState {
         None
     }
 
-    /// Returns `true` if the circuit recovered from a prior disconnect/open state.
     fn record_success(&mut self) -> bool {
         let recovered = self.had_disconnect;
         self.consecutive_failures = 0;
@@ -196,7 +193,6 @@ impl RedisSlot {
         cb.remaining_cooldown(Instant::now())
     }
 
-    /// Cooldown expiry only permits a probe. A retained manager can still be offline.
     pub(super) fn recovery_pending(&self) -> bool {
         self.circuit.lock().had_disconnect
     }
@@ -273,7 +269,7 @@ impl RedisSlot {
             return false;
         }
         let recovered = cb.record_success();
-        // Publish the fast path under the same lock so a later trip cannot be lost.
+        // Publish `circuit_open_flag` under the same lock so a later trip cannot be lost.
         self.circuit_open_flag.store(false, Ordering::Release);
         if recovered {
             self.recoveries.fetch_add(1, Ordering::Relaxed);
@@ -363,7 +359,6 @@ fn concurrent_failures_preserve_the_first_cooldown_until_a_failed_probe() {
     assert_eq!(circuit.record_failure(start), None);
     assert_eq!(circuit.record_failure(start), None);
     assert_eq!(circuit.record_failure(start), Some(Duration::from_secs(5)));
-    // Late replies from the same outage must not postpone the next probe.
     let late = start + Duration::from_secs(4);
     assert_eq!(circuit.record_failure(late), None);
     assert_eq!(

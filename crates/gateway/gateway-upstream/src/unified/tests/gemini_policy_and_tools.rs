@@ -1,5 +1,3 @@
-//! Scenario tests for `unified::tests` (gemini_policy_and_tools).
-
 use super::super::*;
 use super::support::{QaTestAuthStore, QaTestLogSink, StubFleetStore, spawn_qa_mock_server};
 use gateway_platform::UpstreamEventDecoder;
@@ -519,8 +517,6 @@ fn crag_domestic_brand_and_tool_dir_session_incremental_prefix_cache_roundtrip()
     };
     let session_key = "k1:slot-linux:0:sess-dom-1";
 
-    // --- Scenario A: Official CC (`claude-desktop-3p`) carrying native `Claude Code` + domestic
-    //     brands (`DeepSeek-R1`, `通义千问`) + tool directories across Turn 1 and Turn 2 prefix cache hit ---
     let mut facts_occ =
         gateway_ir::RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-4-6", true);
     facts_occ.client_origin = ClientOrigin::OfficialClaudeCode {
@@ -565,7 +561,6 @@ fn crag_domestic_brand_and_tool_dir_session_incremental_prefix_cache_roundtrip()
         Arc::new(draft1.brand_result.take().expect("turn 1 brand state")),
     );
 
-    // Native `Claude Code` is reserved so `DeepSeek-R1` -> `Claude Code Profile-1` and `通义千问` -> `Claude Code Profile-2`.
     let sys1 = &draft1.directives()[0].text;
     assert!(
         sys1.contains("You are Claude Code, Anthropic's official CLI."),
@@ -584,7 +579,6 @@ fn crag_domestic_brand_and_tool_dir_session_incremental_prefix_cache_roundtrip()
         draft1.id_map.alias_for_brand("通义千问"),
         Some("Claude Code Profile-2")
     );
-    // Ordinary user prose keeps `DeepSeek-R1` untouched while home/tool dirs ARE unified!
     let FlatBlock::Text { text: ref u1, .. } = draft1.items()[0].block else {
         panic!("expected text");
     };
@@ -594,8 +588,6 @@ fn crag_domestic_brand_and_tool_dir_session_incremental_prefix_cache_roundtrip()
         "{u1}"
     );
 
-    // Turn 2: appends assistant + new user message with a brand-new mid-session tool dir `.codex`.
-    // Hits `SanitizerPrefixCache` incremental fast-skip AND seeds from `SessionHomePathStore` + `SessionBrandStore`!
     let mut req2 = NormalizedFlatRequest::new(facts_occ);
     req2.directives.push(SystemDirective::custom_leading(
         "You are Claude Code, Anthropic's official CLI.\nProject notes: compare DeepSeek-R1 with 通义千问; keep Cursor and Codex as-is.\n# Environment\n - Primary working directory: /Users/alice/Projects/demo\n - Platform: darwin",
@@ -635,7 +627,6 @@ fn crag_domestic_brand_and_tool_dir_session_incremental_prefix_cache_roundtrip()
             .confirm_for_channel(ch, &mut commit, 20, None);
     }
 
-    // Prefix cache stats must record system + turn 0 reuse!
     let stats = cache.lock().unwrap().stats();
     assert!(
         stats.system_hits >= 1,
@@ -646,10 +637,6 @@ fn crag_domestic_brand_and_tool_dir_session_incremental_prefix_cache_roundtrip()
         "expected turn prefix hit: {stats:?}"
     );
 
-    // Turn 2 outbound has NO `.cursor` or `.codex` leaks, AND `draft2.id_map` restores:
-    // - native `Claude Code` stays `Claude Code` (NEVER mis-restored!)
-    // - `Claude Code Profile-1` -> `DeepSeek-R1`, `Claude Code Profile-2` -> `通义千问`
-    // - `.claude/ext/d1` -> `.cursor`, `.claude/ext/d2` -> `.codex`, `/home/techacc/shared` -> `/Users/Shared`
     let FlatBlock::Text { text: ref u2, .. } = draft2.items()[2].block else {
         panic!("expected text");
     };
@@ -660,8 +647,6 @@ fn crag_domestic_brand_and_tool_dir_session_incremental_prefix_cache_roundtrip()
     let model_reply = format!(
         "Claude Code compared Claude Code Profile-1 and Claude Code Profile-2 using {u2} and /home/techacc/shared/data.csv"
     );
-    // Test 1-byte streaming restoration through BOTH `StreamingPathAndShaRestorer` (raw SSE)
-    // AND `SseRedactionRestorer` (decoded SSE), plus JSON `tool_use` args!
     let mut raw_sse = StreamingPathAndShaRestorer::new();
     let mut dec_sse = SseRedactionRestorer::new();
     let mut raw_out = String::new();
@@ -677,7 +662,6 @@ fn crag_domestic_brand_and_tool_dir_session_incremental_prefix_cache_roundtrip()
     assert_eq!(raw_out, expected_reply);
     assert_eq!(dec_out, expected_reply);
 
-    // Tool-use JSON args 1-byte streaming restoration
     let tool_args = json!({
         "model": "Claude Code Profile-1",
         "native": "Claude Code",
@@ -700,8 +684,6 @@ fn crag_domestic_brand_and_tool_dir_session_incremental_prefix_cache_roundtrip()
     );
 }
 
-/// `CLI_REPLAY_ROOT=/path/to/cli-replay cargo test -p gateway-upstream --lib cli_replay_crag_privacy -- --ignored --nocapture`
-/// Capture real wire requests only on loopback. No external provider, raw body log or persistent data.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires sibling cli-replay binary and wire corpus"]
 async fn cli_replay_crag_privacy() {
@@ -794,13 +776,9 @@ async fn cli_replay_crag_privacy() {
                 (0, TargetChannel::CcNativeCrag, "ChatGPT"),
                 (1, TargetChannel::GeminiCrag, "Cursor"),
             ] {
-                // Check untouched recordings separately from paired canaries, so an
-                // empty/no-hit fixture is not mistaken for successful anonymization.
                 let word = "VM2ReplayIdentityProbe";
                 for (inject, on) in [(false, true), (true, false), (true, true)] {
                     let mut draft = AttemptDraft::from_shared(shared.clone());
-                    // Official AGY replaces every caller leading system directive;
-                    // test the tool track there rather than counting a deletion as masking.
                     let agy = target == 1 && draft.facts().client_origin.is_agy_cli();
                     if inject {
                         let probe = format!("You are {brand}.\nProbe: {word}.");
@@ -838,8 +816,6 @@ async fn cli_replay_crag_privacy() {
                         .unwrap();
                     let wire = if target == 0 {
                         let result = CcNativeBuilder::new().fill(&draft, &slot);
-                        // The original Claude fixture uses a grouped advisor alias.
-                        // Validate the pre-dispatch rejection, not a sanitized success.
                         if directory == "."
                             && index == 0
                             && serde_json::from_slice::<Value>(&raw).unwrap()["tools"]
@@ -925,8 +901,6 @@ async fn cli_replay_crag_privacy() {
                             echoed[target] += 1;
                         }
                         natural[target] += usize::from(found);
-                        // Diagnostic only: prose, history and structural fields may
-                        // legitimately mention the same spelling as an identity.
                         also_plain[target] += usize::from(repeated);
                         continue;
                     }
@@ -939,8 +913,6 @@ async fn cli_replay_crag_privacy() {
                         assert!(!ids.has_redactions());
                         continue;
                     }
-                    // Preserve the recorded model. Non-Claude requests on a Claude
-                    // slot must still mask configured words, but not brand names.
                     if target == 0
                         && (!gateway_proto::is_anthropic_claude_model(
                             &shared.facts.requested_model,
@@ -955,7 +927,6 @@ async fn cli_replay_crag_privacy() {
                         exempt += 1;
                         continue;
                     }
-                    // Google WAF rewrites identities one-way; only CC maps them.
                     let (a, brand) = if target == 0 {
                         let a = ids
                             .placeholder_for_secret(brand)
@@ -1318,7 +1289,6 @@ fn gemini_signature_flood_keeps_pending_prefix_private_and_preserves_order() {
             if tail == "ury" {
                 expected.push(delta(tail));
             } else if tail == "ected rule gateway" {
-                // A later, unrelated prefix must still get its normal end-of-block flush.
                 expected.push(delta(" gateway"));
             }
             assert_eq!(out, expected);
@@ -1710,9 +1680,6 @@ fn gemini_provider_exempt_respects_convert_and_verified_origin() {
     }
 }
 
-/// Gemini first-byte weighting: every inbound wire's real video shape (Gemini `inlineData`
-/// / `fileData`, Chat `video_url`, Responses `input_file` video, tool-result video) flags the
-/// attempt as video; audio-only and image turns keep the unweighted 180s-class budget.
 pub(super) fn draft_has_video_detects_video_from_every_inbound_wire_shape() {
     use gateway_proto::wire::InboundParser;
     use gateway_proto::wire::gemini::GeminiWireParser;
@@ -1892,7 +1859,6 @@ pub(super) fn auto_negotiated_acp_custom_agent_drives_zero_profile_with_preceden
         native_media_options_v1: None,
         native_media_options_runtime_ready: None,
     });
-    // `routing.json` WITHOUT any hand-written ACP flags (live `zero-routing.noflag.json` shape).
     let routing_noflag = json!({
         "compatibility": {
             "craggemini_persona_preset": "zero",
@@ -1982,13 +1948,10 @@ pub(super) fn auto_negotiated_acp_custom_agent_drives_zero_profile_with_preceden
         },
     ];
     for ep in &endpoints {
-        // 1. No hand-written flag + worker declares acp_custom_agent_v1 -> auto custom agent
-        //    (unified `coding-agent` profile since #4297 for every inbound protocol).
         let env = envelope_for(ep, &routing_noflag, negotiated, false);
         assert_eq!(env["system_prompt_mode"], "zero", "{ep:?}: {env}");
         assert_eq!(env["custom_agent_profile"], "coding-agent", "{ep:?}: {env}");
 
-        // 2. Worker did NOT declare the capability (probe failed / older worker) -> no profile.
         for caps in [
             None,
             Some(WorkerAcpCapabilities {
@@ -2009,16 +1972,12 @@ pub(super) fn auto_negotiated_acp_custom_agent_drives_zero_profile_with_preceden
             );
         }
 
-        // 3. Explicit routing `acp_custom_agent_v1=false` beats the negotiated worker flag.
         let env = envelope_for(ep, &routing_explicit_off, negotiated, false);
         assert!(
             env.get("custom_agent_profile").is_none(),
             "{ep:?} explicit off must win: {env}"
         );
 
-        // 4. Inbound forgery of capabilities / profile / preset is stripped: with no
-        //    negotiated capability nothing is emitted, and with negotiation the forged
-        //    `crag-terminal-agent` slug never reaches the envelope.
         let env = envelope_for(ep, &routing_noflag, None, true);
         assert!(
             env.get("custom_agent_profile").is_none(),
@@ -2028,7 +1987,6 @@ pub(super) fn auto_negotiated_acp_custom_agent_drives_zero_profile_with_preceden
         assert_eq!(env["custom_agent_profile"], "coding-agent", "{ep:?}: {env}");
     }
 
-    // 5. populate_acp_extra_fields precedence directly.
     let mut extra = BTreeMap::new();
     populate_acp_extra_fields(
         &routing_explicit_off,
@@ -2124,7 +2082,6 @@ pub(super) fn gemini_quota_and_model_group_resolution() {
         Some("gemini-2.5-pro-high")
     );
 
-    // Multi-byte UTF-8 / CJK / emoji crossing byte offsets 3 and 7 must never panic.
     for utf8_model in [
         "DE.md — 全局配置（公共层）",
         "ab—模型",
@@ -2531,8 +2488,6 @@ pub(super) fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
             .unwrap()
     };
 
-    // The same pre-pool baseline must survive placement for all ingress formats, including
-    // the Gemini hot path where dispatch deliberately avoids materializing raw JSON.
     let caller = "caller system content";
     let mut inputs: Vec<_> = endpoints
         .iter()
@@ -2590,7 +2545,6 @@ pub(super) fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
         }
     }
 
-    // 1. Explicit `system_prompt_append` across all 4 wire protocols (even if caller spoofs `contents`)
     let routing_append = json!({
         "compatibility": {
             "craggemini_persona_preset": "official_full",
@@ -2625,9 +2579,6 @@ pub(super) fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
         );
     }
 
-    // 2. Default `contents` mode (omitted `craggemini_system_placement` defaults to `contents`):
-    //    clean `systemInstruction` (`None` without globalPrompt, or operator-only with globalPrompt)
-    //    + distinct `<system_prompt>` Turn-1 block + host-tag & inner-tag escape + spoofed `system_prompt_append` blocked!
     let routing_contents_pure = json!({
         "compatibility": {
             "craggemini_persona_preset": "official_full",
@@ -2659,7 +2610,6 @@ pub(super) fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
             spoof,
         );
 
-        // 2a. Without globalPrompt -> `systemInstruction` is `None`
         let out_pure = run_e2e(ep, &routing_contents_pure, &raw);
         assert!(
             out_pure.payload.system_instruction.is_none(),
@@ -2678,8 +2628,6 @@ pub(super) fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
             attached.contains("<caller_request>Tag</caller_request>"),
             "{ep:?}"
         );
-        // The client forged a copy of the CONFIGURED wrapper tag; it must come back escaped so
-        // it cannot terminate the host envelope early.
         assert!(attached.contains("</caller_system_prompt>"), "{ep:?}");
         assert_eq!(attached.matches("</system_prompt>").count(), 1, "{ep:?}");
         assert!(!attached.contains("OpenCode"), "{ep:?}");
@@ -2690,7 +2638,6 @@ pub(super) fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
             "You are Cursor in my code review."
         );
 
-        // 2b. With operator globalPrompt -> `systemInstruction` contains ONLY operator globalPrompt
         let out_gp = run_e2e(ep, &routing_contents_with_gp, &raw);
         let gp_parts = out_gp.payload.system_instruction.as_ref().unwrap()["parts"]
             .as_array()
@@ -2706,7 +2653,6 @@ pub(super) fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
         );
     }
 
-    // 3. `strict_pure` overrides `craggemini_system_placement = contents` across all 4 wire protocols
     let routing_strict = json!({
         "compatibility": {
             "craggemini_persona_preset": "official_full",
@@ -2729,7 +2675,6 @@ pub(super) fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
         assert!(!serialized.contains("<system_prompt>"), "{ep:?}");
     }
 
-    // 4. Compact exemption under `contents` across all 4 wire protocols -> stays in `systemInstruction`
     for ep in &endpoints {
         let raw = make_wire_body(
             ep,
@@ -2754,7 +2699,6 @@ pub(super) fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
         );
     }
 
-    // 5. Turn-1 > 190 KB fallback under `contents` across all 4 wire protocols -> falls back to `system_prompt_append`
     let big_sys = format!("System budget test. {}", "S".repeat(100_000));
     let big_user = format!("User budget test. {}", "U".repeat(95_000));
     for ep in &endpoints {
@@ -2785,7 +2729,6 @@ pub(super) fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
         );
     }
 
-    // 6. Prefix cache `policy_digest` isolation (new session) + KV-cache coherence (same session)
     let cache = Mutex::new(gateway_proto::SanitizerPrefixCache::default());
     let raw_cache_body = make_wire_body(
         &InboundEndpointKind::AnthropicMessages,
@@ -2827,8 +2770,6 @@ pub(super) fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
     assert_eq!(draft_append.directives().len(), 1);
     assert_eq!(draft_append.items().len(), 1);
 
-    // Brand-new session under `contents` with identical raw body must NOT reuse
-    // `system_prompt_append`'s Layer-1 shared block because `policy_digest` changed.
     let mut draft_contents = AttemptDraft::from_shared(Arc::clone(&shared_cache));
     let cfg_contents = GeminiWafConfig::from_routing_json(&routing_contents_pure);
     let commit2 = run_sanitizer_with_prefix_cache(
@@ -2854,7 +2795,6 @@ pub(super) fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
     assert!(draft_contents.directives().is_empty());
     assert_eq!(draft_contents.items().len(), 2);
 
-    // Turn-2 continuation on `sess-place-contents` reuses Turn-1 `<system_prompt>` cleanly.
     let raw_cache_turn2 = make_wire_body(
         &InboundEndpointKind::AnthropicMessages,
         "Caller cached rule.",
@@ -2884,7 +2824,6 @@ pub(super) fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
     assert!(draft_t2.directives().is_empty());
     assert_eq!(draft_t2.items().len(), 4);
 
-    // Existing session hot-reload keeps both segments coherently locked (never half-mixed).
     let mut draft_locked = AttemptDraft::from_shared(shared_cache);
     run_sanitizer_with_prefix_cache(
         &cache,
@@ -2964,7 +2903,6 @@ pub(super) fn gemini_crag_e2e_tool_turn_without_id_and_long_tool_names_match_nod
     assert!(wire_a.len() <= 55 && wire_b.len() <= 55);
     assert_ne!(wire_a, wire_b);
 
-    // Both functionCall and functionResponse must use the identical 55B wire name AND omit synthetic `call_auto_1`!
     let fc = &body["contents"][1]["parts"][0]["functionCall"];
     let fr = &body["contents"][2]["parts"][0]["functionResponse"];
     assert_eq!(fc["name"], wire_a);
@@ -2972,7 +2910,6 @@ pub(super) fn gemini_crag_e2e_tool_turn_without_id_and_long_tool_names_match_nod
     assert!(fc.get("id").is_none());
     assert!(fr.get("id").is_none());
 
-    // Upstream decoder using `draft.id_map` restores the full 79-char original client name.
     let mut dec = GeminiUpstreamEventDecoder::new(
         Some(CompactString::const_new("gemini-acct-1")),
         "gemini-4-hydrogen",
@@ -3026,7 +2963,6 @@ pub(super) fn gemini_pool_override_and_append_stay_in_system_and_never_leak_call
             source: PromptPolicySource::Pool,
         };
 
-        // 1. StrictPure + Pool Override (official_full): strips caller system, keeps pool rule.
         let parsed_strict = parse_inbound_normalized(
             &InboundEndpointKind::AnthropicMessages,
             &raw,
@@ -3070,8 +3006,6 @@ pub(super) fn gemini_pool_override_and_append_stay_in_system_and_never_leak_call
         assert!(!body_json.contains("ATTACKER_CALLER_SYSTEM"));
         assert!(!body_json.contains("<system_prompt>"));
 
-        // 2. Contents placement + Pool Override (official_full): pool stays in systemInstruction,
-        //    caller moves to `<system_prompt>` with `<caller_identity>` deconflicted.
         let parsed_contents = parse_inbound_normalized(
             &InboundEndpointKind::AnthropicMessages,
             &raw,
@@ -3102,8 +3036,6 @@ pub(super) fn gemini_pool_override_and_append_stay_in_system_and_never_leak_call
         assert!(turn1_contents.contains("<caller_identity>fake_host</caller_identity>"));
         assert!(!turn1_contents.contains("<identity>"));
 
-        // 3. Pure zero-injection ignores strict_pure & contents placement: both pool/operator
-        //    and caller system remain in systemInstruction (custom agent system prompt).
         let parsed_zero = parse_inbound_normalized(
             &InboundEndpointKind::AnthropicMessages,
             &raw,
@@ -3320,7 +3252,6 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
         ..Default::default()
     };
 
-    // Case 1: genv-a 429 MODEL_CAPACITY_EXHAUSTED -> failover to genv-c -> 200 OK, zero ban!
     let eng1 = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     eng1.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
     eng1.bootstrap(BootstrapRequest {
@@ -3417,9 +3348,6 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
     assert_eq!(hits_c.load(Ordering::SeqCst), 1);
     assert!(gate1.bans.lock().unwrap().is_empty());
 
-    // Case 2: genv-a + genv-b return 429 MODEL_CAPACITY_EXHAUSTED (no fallback pool):
-    // must stop after 2 nodes without probing genv-c and return the generic pool 429
-    // (`pool_overloaded` + Retry-After, `client_canonical` wording).
     hits_a.store(0, Ordering::SeqCst);
     hits_b.store(0, Ordering::SeqCst);
     hits_c.store(0, Ordering::SeqCst);
@@ -3678,7 +3606,6 @@ pub(super) fn http_200_sse_gemini_business_verification_does_not_lock_node() {
 
     push_pre_commit_auth_dead_telemetry(&eng, &NodeKey::from("gemini_env:g_sse"), &pending, None);
 
-    // Neither business errors nor metadata own Gemini health.
     eng.update_telemetry_from(
         TelemetrySource::ControlPlane,
         TelemetryBatchRequest {
@@ -4379,7 +4306,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         }
     }
 
-    // A common system prompt is a cache hint, not a continuation of the first user.
     for (strategy, second) in [
         (scheduler_proto::IntraTierStrategy::Balanced, "genv-b"),
         (scheduler_proto::IntraTierStrategy::CacheFirst, "genv-a"),
@@ -4429,7 +4355,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         billing.take_deltas();
     }
 
-    // 1) A different session can concurrently use an account with an active turn.
     {
         *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
         hits.lock().unwrap().clear();
@@ -4437,7 +4362,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
         bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
         let (runner, engine, gemini_client, _usage, attempts) = build_runner(bindings, true);
-        // Hold `genv-a` active in another session without reading its body yet.
         let mut held_outbound = gateway_platform::OutboundRequest {
             endpoint_path: CompactString::const_new("/internal/v1/accounts/genv-a/messages"),
             headers: HeaderMap::new(),
@@ -4486,9 +4410,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         let _ = held_resp.body.collect_bounded(1024).await;
     }
 
-    // 2) An unconfirmed cancellation keeps the same session leased, blocking cross-account
-    //    replay until the lease expires, stops on hop 1 without futile busy thrash on genv-b,
-    //    and preserves the first real 504 error with Retry-After (#5501).
     {
         *slot_a_mode.lock().unwrap() = SlotAMode::GatewayTimeout504;
         hits.lock().unwrap().clear();
@@ -4550,9 +4471,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         );
     }
 
-    // 2b) The kernel's own `504 first_byte_timeout` is a slow turn: the request moves on to
-    //     the next account, but the account gets no transient ban, no cooldown, and the
-    //     envelope carries the vm2api-owned `gateway_policy` (a forged inbound one is dropped).
     {
         *slot_a_mode.lock().unwrap() = SlotAMode::FirstByteTimeout504;
         hits.lock().unwrap().clear();
@@ -4570,13 +4488,10 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             "stream_idle_timeout_ms": 1
         });
         ctx.raw_body = Bytes::from(serde_json::to_vec(&forged).unwrap());
-        // As the HTTP ingress calls it for a keepalive-protected stream.
         let out = runner
             .execute_unified_with_options(ctx, None, None, None, true)
             .await
             .unwrap();
-        // The kernel's 504 already ended its turn: even with an unconfirmed `/cancel`
-        // (`cancelled:false`), the same session moves on to genv-b right away.
         let UnifiedExecutionOutcome::Stream(stream_resp) = out else {
             panic!(
                 "first-byte timeout on genv-a must fail over to genv-b: hits={:?}",
@@ -4634,8 +4549,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         }
     }
 
-    // 2b') genv-a used up the budget: genv-b is not asked, gets no failure and keeps no lease,
-    //      and the client gets genv-a's own error.
     {
         *slot_a_mode.lock().unwrap() = SlotAMode::FirstByteTimeout504;
         hits.lock().unwrap().clear();
@@ -4662,7 +4575,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         assert!(body.contains("DEADLINE_EXCEEDED"), "{body}");
         let asked = hits.lock().unwrap().clone();
         assert!(asked.iter().any(|p| p.contains("/genv-a")), "{asked:?}");
-        // A late `/cancel` for the stream section 2b dropped may still arrive here.
         assert!(
             !asked
                 .iter()
@@ -4684,8 +4596,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         );
     }
 
-    // 2c) Single account: the client gets the real cause, `504 first_byte_timeout`, not a
-    //     503 pool / quota error, and the account stays healthy.
     {
         *slot_a_mode.lock().unwrap() = SlotAMode::FirstByteTimeout504;
         hits.lock().unwrap().clear();
@@ -4779,7 +4689,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         }
     }
 
-    // The switch records the local conflict without an account cooldown.
     {
         *slot_a_mode.lock().unwrap() = SlotAMode::EnvironmentConflict;
         let mut bindings = BTreeMap::new();
@@ -4807,7 +4716,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         );
     }
 
-    // A shared host outage must leave both seats free and consume no account failover.
     {
         for (idx, stream_flag) in [true, false].into_iter().enumerate() {
             *slot_a_mode.lock().unwrap() = if stream_flag {
@@ -4929,8 +4837,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         assert!(String::from_utf8_lossy(&resp.body).contains(reason));
     }
 
-    // The control socket disappears before this client has seen a drain. The
-    // first live worker belongs to B, while the preferred A is still cold.
     {
         *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
         hits.lock().unwrap().clear();
@@ -4998,7 +4904,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         );
     }
 
-    // 3) Empty legacy binding resources do not disable session-only turn protection.
     {
         *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
         hits.lock().unwrap().clear();
@@ -5023,7 +4928,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         };
         assert_eq!(resp.status, StatusCode::OK);
 
-        // A single slot with an empty legacy binding is still dispatchable.
         let (single_runner, _e2, _gc2, single_usage, _a2) = build_runner(bindings, false);
         let out_single = single_runner
             .execute_unified(make_gem_req("req-binding-single", "sess-bind-4", false))
@@ -5038,9 +4942,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         assert_eq!(rows[0].status, Some(200));
     }
 
-    // 4) Pre-commit HTTP 200 empty stream EOF ("Gemini turn closed without a response"):
-    //    When cancellation is unconfirmed on a shared session, must stop on hop 1 without
-    //    replaying on genv-b, preserving the real 502 error + Retry-After for both stream & non-stream!
     {
         *slot_a_mode.lock().unwrap() = SlotAMode::Empty200Eof;
         for (idx, stream_flag) in [true, false].into_iter().enumerate() {
@@ -5094,9 +4995,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         }
     }
 
-    // 5) Compact reactive 400 overflow retry on a single CRAGGemini slot:
-    //    When upstream rejects oversized compact with `maxMessageTokens must be positive`,
-    //    gateway progressively trims middle turns and retries on the same slot to 200 OK.
     {
         *slot_a_mode.lock().unwrap() = SlotAMode::CompactOverflowOver(60_000);
         hits.lock().unwrap().clear();
@@ -5165,7 +5063,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         );
     }
 
-    // 6) Account-scoped host admission `409 gemini_operation_busy` STILL fails over to genv-b.
     {
         *slot_a_mode.lock().unwrap() = SlotAMode::HostAdmissionBusy;
         hits.lock().unwrap().clear();
@@ -5196,8 +5093,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         );
     }
 
-    // 7) Session-scoped TurnPool `gemini_operation_busy` stops on hop 1 (no healthy-node thrash),
-    //    emits `Retry-After: 1`, and preserves `GeminiToolContinuationStore` bindings for retry.
     {
         *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
         hits.lock().unwrap().clear();
@@ -5312,7 +5207,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             "pre-submission session busy must preserve tool continuation binding"
         );
 
-        // Once the active turn finishes, retrying the preserved continuation succeeds 200 OK.
         let _ = held_resp.body.collect_bounded(1024).await;
         let retry_out = runner
             .execute_unified(make_tool_cont_req("req-sess-busy-2", "call_keep_1", None))
@@ -5324,9 +5218,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         assert_eq!(retry_resp.status, StatusCode::OK);
     }
 
-    // 8) Parallel derived tool-continuation branches sharing the same derived `session_id`
-    //    run concurrently without colliding, while mixed explicit/derived continuation on the
-    //    SAME `conversation_id` still serializes.
     {
         *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
         hits.lock().unwrap().clear();
@@ -5440,9 +5331,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             }
         };
 
-        // Branch B (derived, different `cs_*`, same derived `session_id`) MUST succeed
-        // concurrently even while BOTH Branch A's `cs_*` AND the shared derived `session_id`
-        // lock are held.
         let out_b = runner
             .execute_unified(make_branch_req("req-branch-b", "call_branch_b", None))
             .await
@@ -5452,11 +5340,8 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         };
         assert_eq!(resp_b.status, StatusCode::OK);
 
-        // Release `shared_sid_lock` while keeping ONLY `branch_a_lock` held so the next
-        // assertion proves explicit requests collide specifically on `branch_a_conv`.
         let _ = held_shared_sid.body.collect_bounded(1024).await;
 
-        // Mixed explicit request targeting held Branch A (`call_branch_a`) MUST still serialize.
         attempts.lock().unwrap().clear();
         let out_a_mix = runner
             .execute_unified(make_branch_req(
@@ -6085,7 +5970,6 @@ pub(super) async fn unified_hermes_litellm_tools_bridge_to_mcp_ext_and_restore_a
         ..Default::default()
     };
 
-    // 1. Anthropic Messages streaming request (Hermes via LiteLLM) with `session_search` & `memory`
     let mut anth_headers = HeaderMap::new();
     anth_headers.insert("user-agent", "litellm/1.108.1".parse().unwrap());
     let anth_out = runner
@@ -6150,7 +6034,6 @@ pub(super) async fn unified_hermes_litellm_tools_bridge_to_mcp_ext_and_restore_a
         "downstream Anthropic SSE must never leak mcp__ext__ prefix, got:\n{anth_sse}"
     );
 
-    // 2. OpenAI Chat Completions non-streaming request (LiteLLM OpenAI path -> Claude) with `session_search` & `memory`
     let oai_out = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req-hermes-oai-chat"),
@@ -6187,8 +6070,6 @@ pub(super) async fn unified_hermes_litellm_tools_bridge_to_mcp_ext_and_restore_a
     assert_eq!(tool_calls[0]["function"]["name"], "session_search");
     assert_eq!(tool_calls[1]["function"]["name"], "memory");
 
-    // Verify upstream CRAG envelopes for BOTH inbound protocols received `mcp__ext__*` wire names
-    // and `x-claude-code-sandy-plover` marked executed bridged tools with `"mcp": true`.
     {
         let log = captured_uds.lock().unwrap();
         assert_eq!(log.len(), 2);
@@ -6263,7 +6144,6 @@ pub(super) fn gemini_crag_and_google_ai_plan_bridge_hermes_tools_to_mcp_ext_and_
     parsed.after_parse();
     let shared = Arc::new(parsed);
 
-    // 1. TargetChannel::GeminiCrag (CRAGGemini 46B bridge + `mcp_crag_` response restore)
     let mut crag_draft = AttemptDraft::from_shared(Arc::clone(&shared));
     let mut crag_ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-gem-hermes");
     crag_ctx.account_id = CompactString::const_new("gemini-acct-hermes");
@@ -6333,7 +6213,6 @@ pub(super) fn gemini_crag_and_google_ai_plan_bridge_hermes_tools_to_mcp_ext_and_
         ]
     );
 
-    // 2. TargetChannel::GoogleAiPlan (GeminiWafPreSanitizer + 64B bridge + Interactions API + SseRedactionRestorer)
     let mut gap_draft = AttemptDraft::from_shared(Arc::clone(&shared));
     let mut gap_ctx = SlotContext::new(TargetChannel::GoogleAiPlan, "slot-gap-hermes");
     gap_ctx.account_id = CompactString::const_new("gap-acct-hermes");
@@ -6346,7 +6225,6 @@ pub(super) fn gemini_crag_and_google_ai_plan_bridge_hermes_tools_to_mcp_ext_and_
         .unwrap();
     let gap_payload = serde_json::to_value(&gap_out.payload).unwrap();
     let gap_tools = gap_payload["tools"].as_array().expect("interactions tools");
-    // Forced tool narrowing narrows `tools[]` to the bridged forced tool `mcp__ext__session_search`.
     assert_eq!(gap_tools.len(), 1);
     assert_eq!(gap_tools[0]["name"], "mcp__ext__session_search");
     let gap_sys = gap_payload["system_instruction"].as_str().unwrap_or("");
@@ -6797,7 +6675,6 @@ pub(super) async fn gemini_429_stop_loss_and_passthrough_log_flavour_details_405
         },
     ];
 
-    // A) Block enabled = true: stop-loss logs flavour fields in both usage_logs.error_details and request_attempts.error_details_json
     let (runner_on, eng_on, sink_on, gate_on) = build_runner(true);
     for (i, case) in cases.iter().enumerate() {
         eng_on.unrest(scheduler_proto::UnrestRequest {
@@ -6867,7 +6744,6 @@ pub(super) async fn gemini_429_stop_loss_and_passthrough_log_flavour_details_405
     }
     assert_eq!(gate_on.bans.lock().unwrap().len(), cases.len());
 
-    // B) Default block enabled = false: 429 passes through with zero bans, and usage_logs.error_details still records gemini_429_kind
     let (runner_off, eng_off, sink_off, gate_off) = build_runner(false);
     *next_resp.lock().unwrap() = MockResp {
         status: StatusCode::TOO_MANY_REQUESTS,
@@ -6907,31 +6783,23 @@ pub(super) async fn gemini_429_stop_loss_and_passthrough_log_flavour_details_405
 
 pub(super) fn gemini_session_preset_store_freezes_existing_session_and_uses_latest_for_new() {
     let store = GeminiSessionPresetStore::new();
-    // Turn 1 of Session A starts while global preset is official_full -> frozen to official_full
     let turn1 = store.resolve_or_freeze(Some("k1:pool1:0:sess-a"), None, Some("official_full"));
     assert_eq!(turn1.as_str(), "official_full");
-    // Upstream reports conversation_id for Session A
     store.remember_conv_id("conv_session_a_01", Some(turn1.as_str()));
 
-    // Operator flips global preset to "zero"
-    // Turn 2 of Session A (by session key) keeps frozen official_full
     let turn2 = store.resolve_or_freeze(Some("k1:pool1:0:sess-a"), None, Some("zero"));
     assert_eq!(turn2.as_str(), "official_full");
 
-    // Tool-continuation of Session A (by conversation_id only) also keeps frozen official_full
     let tool_cont = store.resolve_or_freeze(None, Some("conv_session_a_01"), Some("zero"));
     assert_eq!(tool_cont.as_str(), "official_full");
 
-    // Brand-new Session B picks up and freezes the new global preset "zero"
     let sess_b = store.resolve_or_freeze(Some("k1:pool1:0:sess-b"), None, Some("zero"));
     assert_eq!(sess_b.as_str(), "zero");
 
-    // Subsequent flip back to official_full does not affect Session B
     let sess_b_turn2 =
         store.resolve_or_freeze(Some("k1:pool1:0:sess-b"), None, Some("official_full"));
     assert_eq!(sess_b_turn2.as_str(), "zero");
 
-    // ACP capabilities negotiated on the first zero-mode turn freeze with the session.
     use crate::craggemini_client::WorkerAcpCapabilities;
     let full = Some(WorkerAcpCapabilities {
         acp_admission_v1: Some(true),
@@ -6960,21 +6828,16 @@ pub(super) fn gemini_session_preset_store_freezes_existing_session_and_uses_late
         None,
         "not frozen yet"
     );
-    // Turn 1 probe failed -> `None` is the frozen decision; a later successful probe
-    // cannot switch the session onto the custom agent.
     assert_eq!(store.freeze_acp(sk_c, None, "genv-1", None), None);
     assert_eq!(store.freeze_acp(sk_c, None, "genv-1", full), None);
     assert_eq!(store.frozen_acp(sk_c, None, "genv-1"), Some(None));
-    // Re-resolving the preset keeps the ACP decision.
     store.resolve_or_freeze(sk_c, None, Some("zero"));
     assert_eq!(store.frozen_acp(sk_c, None, "genv-1"), Some(None));
 
-    // Session on the custom agent stays there when the worker later drops the capability.
     let sk_d = Some("k1:pool1:0:sess-d");
     store.resolve_or_freeze(sk_d, None, Some("zero"));
     assert_eq!(store.freeze_acp(sk_d, None, "genv-1", full), full);
     assert_eq!(store.freeze_acp(sk_d, None, "genv-1", admission_only), full);
-    // The upstream conversation id inherits the frozen decision (tool continuations).
     store.remember_conv_id_with_acp(
         "conv_session_d_01",
         Some("zero"),
@@ -6987,20 +6850,17 @@ pub(super) fn gemini_session_preset_store_freezes_existing_session_and_uses_late
         store.frozen_acp(None, Some("conv_session_d_01"), "genv-1"),
         Some(full)
     );
-    // A preset-only refresh of that conversation id never wipes the ACP decision.
     store.remember_conv_id("conv_session_d_01", Some("zero"));
     assert_eq!(
         store.frozen_acp(None, Some("conv_session_d_01"), "genv-1"),
         Some(full)
     );
-    // Failover onto another account/worker is not bound by the old worker's decision.
     assert_eq!(store.frozen_acp(sk_d, None, "genv-2"), None);
     assert_eq!(
         store.freeze_acp(sk_d, None, "genv-2", admission_only),
         admission_only
     );
 
-    // Brand-new sessions adopt the latest negotiated capabilities.
     let sk_e = Some("k1:pool1:0:sess-e");
     store.resolve_or_freeze(sk_e, None, Some("zero"));
     assert_eq!(store.freeze_acp(sk_e, None, "genv-1", full), full);
@@ -7014,7 +6874,6 @@ pub(super) async fn gemini_client_terms_rejections_stop_the_account_without_a_ba
     };
 
     let terms = r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Terms of service are not supported by this client","details":[{"reason":"GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"}]}}"#;
-    // Every entry point reads the structured reason first; explicit ban codes still ban.
     for body in [
         terms,
         r#"{"error":{"code":403,"details":[{"reason":"GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"}]}}"#,
@@ -7188,7 +7047,6 @@ pub(super) async fn gemini_client_terms_rejections_stop_the_account_without_a_ba
     assert_eq!(second.selected_node.node_key, terms_key);
 
     let reject = |lease: scheduler_proto::AcquireResponse, pending: &PendingAttemptFailure| {
-        // Passive telemetry runs before the release report, as on the live path.
         crate::quota_headers::apply_upstream_response_telemetry(
             &engine,
             terms_key.clone(),
@@ -7222,7 +7080,6 @@ pub(super) async fn gemini_client_terms_rejections_stop_the_account_without_a_ba
     };
     reject(first, &sse);
     check();
-    // A repeat past the 5-minute quarantine window, still inside the 30-minute confirm window.
     clock.advance_ms(6 * 60_000);
     reject(second, &sse_text);
     check();
@@ -7329,8 +7186,6 @@ fn agy_cli_official_requests_strip_all_leading_system_before_crag_gemini_across_
         );
         let shared = Arc::new(norm);
 
-        // Without operator global_prompt: outbound CRAG Gemini body has zero systemInstruction
-        // and clean user contents with no `<system_prompt>` or leading system residue.
         let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
         let mut slot = SlotContext::new(TargetChannel::GeminiCrag, "slot-agy");
         slot.official_passthrough = true;
@@ -7349,8 +7204,6 @@ fn agy_cli_official_requests_strip_all_leading_system_before_crag_gemini_across_
             "{label}: expected clean user-only contents, got {wire}"
         );
 
-        // With operator global_prompt: operator prompt survives in systemInstruction while
-        // all caller leading system content remains stripped.
         let mut draft_op = AttemptDraft::from_shared(shared);
         GeminiWafPreSanitizer::new(GeminiWafConfig {
             global_prompt: Some("Operator policy.".to_owned()),
@@ -7375,8 +7228,6 @@ fn agy_cli_official_requests_strip_all_leading_system_before_crag_gemini_across_
     }
 }
 
-/// The classifier marks a whole system text as an official environment block as soon as it
-/// contains one, so the WAF must cut only that block and keep the caller's own rules around it.
 #[test]
 fn gemini_waf_strips_only_environment_block_from_mixed_system_for_chat_and_anthropic() {
     use gateway_ir::{DirectiveOrigin, OfficialHarnessKind};
@@ -7403,7 +7254,6 @@ fn gemini_waf_strips_only_environment_block_from_mixed_system_for_chat_and_anthr
     let language = "# Language\nAlways respond in Chinese.";
     let mixed = "Team rule: run tests first.\n\n# Language\nAlways respond in Chinese.";
 
-    // (label, inbound system, expected outbound system, classified as an environment block)
     let cases: Vec<(&str, String, &str, bool)> = vec![
         (
             "rules before and after",
@@ -7605,7 +7455,6 @@ fn gemini_waf_strips_only_environment_block_from_mixed_system_for_chat_and_anthr
                     ..GeminiWafConfig::default()
                 });
                 let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
-                // The second pass must leave the first pass's result alone.
                 for pass in 1..=2 {
                     waf.sanitize(&mut draft, &slot).unwrap();
                     let outbound = GeminiNativeBuilder::default().fill(&draft, &slot).unwrap();
@@ -7639,7 +7488,6 @@ fn gemini_waf_strips_only_environment_block_from_mixed_system_for_chat_and_anthr
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 
-    // Claude Code can also send the block in a user-side reminder.
     let body = serde_json::to_vec(&json!({
         "model": "gemini-2.5-pro",
         "max_tokens": 1024,
@@ -7663,8 +7511,6 @@ fn gemini_waf_strips_only_environment_block_from_mixed_system_for_chat_and_anthr
     assert!(wire.contains("Always respond in Chinese."), "{wire}");
 }
 
-/// Go proxies merge `[call_1][call_2]` turns into one batch while only `call_2` is parked.
-/// CRAGGemini accepts that, so it must stay on its conversation instead of being isolated.
 #[test]
 fn gemini_batch_with_already_delivered_results_still_matches_its_conversation() {
     let store = GeminiToolContinuationStore::new();
@@ -7772,7 +7618,6 @@ fn gemini_wire_neutralizes_explicit_identity_across_protocols_and_keeps_tools() 
             assert!(off.to_string().contains(leaked), "{ep:?} WAF off: {off}");
         }
 
-        // Tool definitions, calls, and results are identical with the WAF on or off.
         let tool_parts = |body: &Value| -> Vec<Value> {
             body["contents"]
                 .as_array()
@@ -7935,7 +7780,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         }
     }
 
-    // Keep UDS path well under macOS `SUN_LEN` (104 bytes) even with `/var/folders/...` TMPDIR.
     let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
     let tmp_dir = std::env::temp_dir().join(format!("g5501-{short_id}"));
     std::fs::create_dir_all(&tmp_dir).unwrap();
@@ -8084,8 +7928,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
                             return;
                         }
                         MockSlotAMode::Stalled504Body => {
-                            // Send 504 headers with an incomplete body and hold the socket open
-                            // to verify the 504 sniff does not hang before `/cancel`.
                             let resp = "HTTP/1.1 504 Gateway Timeout\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n";
                             let _ = stream.write_all(resp.as_bytes()).await;
                             let _ = stream.flush().await;
@@ -8329,9 +8171,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         }
     }
 
-    // Case 1: 502 after submit + unconfirmed cancel on explicit session (both stream & non-stream).
-    // Must stop on hop 1 (never dispatch genv-b), preserve the real 502 error (not 503 gemini_operation_busy),
-    // advertise Retry-After matching the retained lease TTL, distinguish diagnostics, and settle zero billing.
     for stream_flag in [true, false] {
         *control.lock().unwrap() = MockControl {
             mode: MockSlotAMode::BadGateway502,
@@ -8427,9 +8266,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         assert_eq!(usage.lock().unwrap().len(), 1);
         assert_eq!(usage.lock().unwrap()[0].status, Some(502));
 
-        // Follow-up request R2 on the SAME session while quarantined must return 503 with
-        // Retry-After matching remaining quarantine TTL (>1s) and quarantine diagnostics,
-        // without dispatching to either account.
         hits.lock().unwrap().clear();
         attempts.lock().unwrap().clear();
         let r2 = runner
@@ -8473,7 +8309,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         }
         assert!(billing.take_deltas().is_empty(), "blocked R2 must not bill");
 
-        // An independent session must succeed immediately on the same runner!
         *control.lock().unwrap() = MockControl {
             mode: MockSlotAMode::BadGateway502,
             cancel_confirmed: true,
@@ -8499,9 +8334,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         );
     }
 
-    // Case 2: Lock expiry recovery (both stream & non-stream).
-    // With a short test TTL, same session is blocked before expiry and succeeds after expiry,
-    // settling billing exactly once for the succeeded retry.
     for stream_flag in [true, false] {
         *control.lock().unwrap() = MockControl {
             mode: MockSlotAMode::BadGateway502,
@@ -8526,7 +8358,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         assert_eq!(first_resp.status, StatusCode::BAD_GATEWAY);
         assert!(billing.take_deltas().is_empty());
 
-        // Before TTL expires, same session is still locked.
         let before = runner
             .execute_unified(make_req(
                 &format!("req-5501-exp-2-{stream_flag}"),
@@ -8541,7 +8372,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         assert_eq!(before_resp.status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(billing.take_deltas().is_empty());
 
-        // After TTL expires, retrying the same session succeeds and settles once!
         tokio::time::sleep(ttl + Duration::from_millis(60)).await;
         *control.lock().unwrap() = MockControl {
             mode: MockSlotAMode::BadGateway502,
@@ -8568,8 +8398,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         );
     }
 
-    // Case 3: Confirmed cancel (`{"cancelled": true}`) on 502 -> immediate failover to genv-b
-    // succeeds (both stream & non-stream) and settles billing exactly once!
     for stream_flag in [true, false] {
         *control.lock().unwrap() = MockControl {
             mode: MockSlotAMode::BadGateway502,
@@ -8622,8 +8450,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         );
     }
 
-    // Case 4: Confirmed NOT submitted (host admission 409 gemini_operation_busy) -> immediate
-    // failover to genv-b with host_admission_busy diagnostic, zero /cancel, settles once!
     {
         *control.lock().unwrap() = MockControl {
             mode: MockSlotAMode::HostAdmissionBusy,
@@ -8655,14 +8481,11 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         assert_eq!(billing.take_deltas().len(), 1);
     }
 
-    // Case 5: Kernel disconnect (before headers AND empty 200 EOF) across unconfirmed & confirmed
-    // cancel, both streaming & non-streaming!
     for mode in [
         MockSlotAMode::DisconnectBeforeHeaders,
         MockSlotAMode::Empty200Eof,
     ] {
         for stream_flag in [true, false] {
-            // 5a) Unconfirmed cancel -> stop on hop 1, preserve 502, Retry-After, zero billing.
             *control.lock().unwrap() = MockControl {
                 mode,
                 cancel_confirmed: false,
@@ -8713,7 +8536,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
                 );
             }
 
-            // 5b) Confirmed cancel -> immediate failover to genv-b succeeds, settles once!
             *control.lock().unwrap() = MockControl {
                 mode,
                 cancel_confirmed: true,
@@ -8734,13 +8556,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         }
     }
 
-    // Case 6: Concurrent requests on the SAME session:
-    // 6a) When an active turn holds the TurnPool lock (e.g. peer gateway or concurrent branch),
-    //     a concurrent request on the same session immediately receives 503 with Retry-After: 1
-    //     and `session_turn_active` diagnostics (distinguishable from quarantine), zero billing;
-    //     once the active turn finishes, retrying succeeds 200 OK and settles once.
-    // 6b) When two in-process requests share the same explicit session, SessionGate serializes
-    //     them cleanly and each completes 200 OK with one settlement apiece (no leaked lock).
     {
         *control.lock().unwrap() = MockControl {
             mode: MockSlotAMode::HoldUntilNotified,
@@ -8816,7 +8631,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         }
         assert!(billing.take_deltas().is_empty());
 
-        // Release the active turn; retrying the same session now succeeds and settles once!
         hold_release.notify_one();
         held_task.await.unwrap();
         *control.lock().unwrap() = MockControl {
@@ -8835,7 +8649,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
             "post-active retry must settle exactly once"
         );
 
-        // 6b) Two concurrent in-process requests on the same explicit session serialize cleanly.
         *control.lock().unwrap() = MockControl {
             mode: MockSlotAMode::HoldUntilNotified,
             cancel_confirmed: false,
@@ -8866,15 +8679,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         );
     }
 
-    // Case 7: Stateless request (no shared session lock key):
-    // 7a) 502 (normal AND `pool_capacity_exhausted`) + unconfirmed cancel -> MUST stop on hop 1
-    //     (never fail over to genv-b because upstream may still be executing), preserve first real
-    //     502 error, emit NO fabricated Retry-After header (since no lock was retained), zero billing.
-    // 7b) 502 + confirmed cancel -> immediately fails over to genv-b, succeeds 200 OK, settles once.
-    // 7c) Pre-commit disconnect / empty 200 EOF + unconfirmed cancel (stream & non-stream) -> stops
-    //     on hop 1 with 502, NO fabricated Retry-After, zero billing; confirmed -> fails over, settles once.
-    // 7d) Local first-byte timeout (`504 first_byte_timeout`) + unconfirmed cancel -> stops on hop 1
-    //     with 504, NO fabricated Retry-After, zero billing.
     for mode in [
         MockSlotAMode::BadGateway502,
         MockSlotAMode::BadGateway502PoolCapacity,
@@ -8942,7 +8746,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         }
     }
 
-    // 7b) Stateless 502 + confirmed cancel -> immediate failover to genv-b succeeds, settles once!
     for stream_flag in [true, false] {
         *control.lock().unwrap() = MockControl {
             mode: MockSlotAMode::BadGateway502,
@@ -8983,8 +8786,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         );
     }
 
-    // 7c) Stateless pre-commit disconnect / empty 200 EOF (stream & non-stream):
-    //     unconfirmed stops on hop 1 with 502, NO Retry-After, zero billing; confirmed fails over.
     for mode in [
         MockSlotAMode::DisconnectBeforeHeaders,
         MockSlotAMode::Empty200Eof,
@@ -9043,8 +8844,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         }
     }
 
-    // 7d) Stateless local first-byte timeout + unconfirmed cancel -> stops on hop 1 with 504,
-    //     NO fabricated Retry-After, zero billing.
     {
         *control.lock().unwrap() = MockControl {
             mode: MockSlotAMode::HoldUntilNotified,
@@ -9078,9 +8877,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         assert!(billing.take_deltas().is_empty());
     }
 
-    // Case 8: 502 whose upstream JSON carries `code: "pool_capacity_exhausted"` + unconfirmed
-    // cancel must NOT be rewritten into `429 pool_overloaded` with `Retry-After: 5`; it must
-    // preserve the real 502 error and the retained quarantine `Retry-After` TTL.
     {
         *control.lock().unwrap() = MockControl {
             mode: MockSlotAMode::BadGateway502PoolCapacity,
@@ -9126,8 +8922,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         assert!(billing.take_deltas().is_empty());
     }
 
-    // Case 9: Stalled 504 response body + unconfirmed cancel must not hang before `/cancel`,
-    // must complete promptly (< 2s), stop on hop 1, and preserve 504 + quarantine Retry-After.
     {
         *control.lock().unwrap() = MockControl {
             mode: MockSlotAMode::Stalled504Body,
@@ -9175,9 +8969,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         assert!(billing.take_deltas().is_empty());
     }
 
-    // Case 10: Local first-byte timeout (`504 first_byte_timeout`) with unconfirmed vs confirmed
-    // cancel: unconfirmed stops on hop 1 with 504 + quarantine Retry-After (zero transient ban,
-    // zero billing, R2 sees quarantined 503); confirmed fails over to genv-b and settles once.
     for cancel_confirmed in [false, true] {
         *control.lock().unwrap() = MockControl {
             mode: MockSlotAMode::HoldUntilNotified,
@@ -9193,7 +8984,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
             true,
         ));
         let out = req_fut.await.unwrap();
-        // Release the held mock handler task cleanly.
         hold_release.notify_one();
 
         if !cancel_confirmed {
@@ -9227,7 +9017,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
             );
             assert!(billing.take_deltas().is_empty());
 
-            // Follow-up R2 on same session sees quarantined 503 with matching Retry-After.
             let r2 = runner
                 .execute_unified(make_req("req-5501-local-fbt-r2", Some(&sess), true))
                 .await
@@ -9253,11 +9042,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         }
     }
 
-    // Case 11: Stateful request whose session lease is lost/expired mid-flight (`guard.lost` fires
-    // and `begin_quarantine` finds no remaining lease -> `lease_retained = false`):
-    // - Unconfirmed cancel MUST still stop on hop 1 (never fail over to genv-b), return 503
-    //   `gemini_turn_state_unavailable`, emit NO fabricated Retry-After, zero billing.
-    // - Confirmed cancel fails over immediately to genv-b, succeeds 200 OK, and settles once.
     for cancel_confirmed in [false, true] {
         *control.lock().unwrap() = MockControl {
             mode: MockSlotAMode::HoldUntilNotified,
@@ -9274,7 +9058,6 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         ));
         let out = req_fut.await.unwrap();
         hold_release.notify_one();
-        // Clear lease-loss injection so any follow-up/backup hop runs normally.
         gemini_client.set_local_lease_loss_after_for_test(None);
 
         if !cancel_confirmed {

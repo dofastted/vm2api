@@ -7,8 +7,6 @@ use vm2_schedcfg::codex::quota_grant;
 mod panel;
 
 pub(super) async fn persistence(pg: &vm2_store::Store) -> gateway_store::SchedulerPersistenceStore {
-    // The auxiliary slot can follow a prior model segment with a known owner.
-    // These upgrade inputs start with no runtime evidence or revision.
     let _ = pg
         .codex_slot_runtime()
         .delete("vm-test")
@@ -280,7 +278,6 @@ pub(super) async fn only_guard(pg: &vm2_store::Store, at: GuardAt, p: bool, h: b
     if let Some(batch) = delayed {
         store.persist_drain_batch(&batch).await.unwrap();
     }
-    // A later topology repair must not mask a missing transactional migration.
     let owner = quota_grant(&disk);
     assert_eq!(
         store
@@ -395,7 +392,6 @@ pub(super) async fn recover(pg: &vm2_store::Store, replace_file: bool) {
         ),
         (t + 3_600_002, 1, 1, t + 3_600_002)
     );
-    // The all-cooled pool permits a single probe, never ordinary traffic.
     assert!(can_acquire(&cold).await && live_node(&cold).probe_in_flight);
     assert!(!can_acquire(&cold).await);
     assert_eq!(disk, b);

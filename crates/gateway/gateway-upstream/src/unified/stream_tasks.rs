@@ -1575,8 +1575,10 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         loop {
             // A Codex turn can end in the initial batch or a later chunk. Waiting for
             // transport EOF after its terminal event delays logging and lease release.
-            if target_channel == TargetChannel::CodexOAuth
-                && (decoder.responses_has_emitted_stop() || saw_error_event)
+            if matches!(
+                target_channel,
+                TargetChannel::CodexOAuth | TargetChannel::Siwc
+            ) && (decoder.responses_has_emitted_stop() || saw_error_event)
             {
                 break;
             }
@@ -2379,6 +2381,29 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 quota_hdrs,
                 exit_id,
             )
+        } else if target_channel == TargetChannel::Siwc
+            && let Some(error) = stream_error.as_ref()
+            && matches!(
+                error.code.as_str(),
+                "subscription_sharing_usage_limit_exceeded"
+                    | "subscription_sharing_usage_unavailable"
+            )
+        {
+            let (http_status, error_class, retry_after_sec) =
+                if error.code == "subscription_sharing_usage_limit_exceeded" {
+                    (429, ErrorClass::QuotaExhausted, None)
+                } else {
+                    (503, ErrorClass::Server5xx, Some(1))
+                };
+            FailureReport {
+                http_status,
+                error_class,
+                error_message: Some(error.message.clone()),
+                retry_after_sec,
+                quota_headers: quota_hdrs,
+                exit_id,
+                ..FailureReport::default()
+            }
         } else if target_channel == TargetChannel::CodexOAuth
             && let Some(error) = stream_error
             && (matches!(error.status, 400 | 413 | 415 | 422)
@@ -2465,6 +2490,19 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 .as_deref()
                 .map(str::to_owned)
                 .or_else(|| Some("refusal".to_owned())),
+        )
+    } else if target_channel == TargetChannel::Siwc
+        && matches!(
+            stream_error_code.as_deref(),
+            Some(
+                "subscription_sharing_usage_limit_exceeded"
+                    | "subscription_sharing_usage_unavailable"
+            )
+        )
+    {
+        (
+            "incomplete",
+            stream_error_code.as_deref().map(str::to_owned),
         )
     } else {
         committed_stream_log_outcome(
@@ -2622,7 +2660,7 @@ fn is_codex_responses_stream(
     headers: &HeaderMap,
 ) -> bool {
     use super::InboundEndpointKind::{OpenAiResponsesHttp, OpenAiResponsesWs};
-    channel == TargetChannel::CodexOAuth
+    matches!(channel, TargetChannel::CodexOAuth | TargetChannel::Siwc)
         && matches!(endpoint, OpenAiResponsesHttp | OpenAiResponsesWs)
         && headers
             .get(http::header::USER_AGENT)

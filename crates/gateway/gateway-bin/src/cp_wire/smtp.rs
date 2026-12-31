@@ -1,11 +1,3 @@
-//! NOTIFY3: notify.mjs:1180-1334 `sendEmailNotify` (SMTP: implicit TLS when `secure`, else plain with
-//! STARTTLS when the server offers it; AUTH LOGIN when `user` is set; one message, text/plain UTF-8,
-//! RFC 2047 base64 subject). Replies are read until a line `NNN ` like `smtpRead`; an unexpected code
-//! fails with the reply's last line (`smtpExpectOk`, 180 chars).
-//!
-//! Production has email configured but disabled; this sender is golden-tested against the real
-//! `sendEmailNotify` (scripted fake SMTP server, both sides over plain TCP).
-
 use base64::Engine as _;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -22,7 +14,6 @@ fn js_str(v: Option<&Value>) -> String {
     vm2_core::jscompat_local::value::to_js_string_or_empty(v)
 }
 
-/// `encodeAddress(value)`.
 pub fn encode_address(v: &str) -> String {
     let s = v.trim();
     if let Some(open) = s.rfind('<') {
@@ -36,7 +27,6 @@ pub fn encode_address(v: &str) -> String {
     format!("<{s}>")
 }
 
-/// `new Date().toUTCString()`.
 pub fn utc_string(ms: f64) -> String {
     let (y, mo, d, h, mi, s) = vm2_panel::tz::zoned_parts(&vm2_panel::tz::zone("UTC"), ms as i64);
     let days = (ms / 86_400_000.0).floor() as i64;
@@ -53,7 +43,6 @@ struct Conn {
 }
 
 impl Conn {
-    /// `smtpRead`: accumulate until the last non-empty line starts with `NNN `.
     async fn read(&mut self) -> Result<(u16, String), String> {
         let mut buf = String::new();
         let fut = async {
@@ -107,7 +96,6 @@ impl Conn {
     }
 }
 
-/// Transport: plain TCP and TLS (implicit or STARTTLS upgrade).
 #[async_trait::async_trait]
 pub trait Transport: Send + Sync {
     async fn connect(&self, host: &str, port: u16, secure: bool)
@@ -115,7 +103,6 @@ pub trait Transport: Send + Sync {
     async fn upgrade(&self, s: Box<dyn Stream>, host: &str) -> Result<Box<dyn Stream>, String>;
 }
 
-/// Real sockets: tokio TCP + rustls (ring, webpki roots), SNI = host.
 pub struct NetTransport {
     tls: Arc<rustls::ClientConfig>,
 }
@@ -124,7 +111,6 @@ impl Default for NetTransport {
     fn default() -> Self {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        // Same provider as shipped (no TLS behaviour change in HOTFIX1); only the lint is scoped.
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let cfg = rustls::ClientConfig::builder_with_provider(provider)
@@ -161,7 +147,6 @@ impl Transport for NetTransport {
     }
 }
 
-/// `sendEmailNotify(cfg, message, { timeoutMs })` → `{ ok, channel: 'email', to }` or the error text.
 pub async fn send_email(
     cfg: &Value,
     message: &Value,

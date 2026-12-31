@@ -16,17 +16,11 @@ use tokio_rustls::TlsConnector;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProbeRequest {
-    /// Specific exit IDs to probe; empty means all eligible exits.
     pub exit_ids: Vec<String>,
-    /// Override probe `host:port` target.
     pub target: Option<String>,
-    /// Override TLS SNI when performing TLS probe.
     pub tls_sni: Option<String>,
-    /// Force active TLS probe even if exit does not set `tls_probe_required`.
     pub force_tls: bool,
-    /// Ignore passive freshness skip (`now - last_ok_at < probe_interval`).
     pub force: bool,
-    /// Allow a passing manual probe to clear `QUARANTINED` (NEVER clears `MANUALLY_DISABLED`!).
     pub allow_quarantine_recovery: bool,
 }
 
@@ -52,8 +46,6 @@ pub struct ProbeSummary {
     pub results: Vec<ProbeResultItem>,
 }
 
-/// Probe a single exit (L4 proxy handshake + optional mandatory `rustls` TLS verification
-/// for lazy local forwarders like `127.0.0.1 -> sing-box`).
 pub async fn probe_exit(
     engine: &Arc<ProxyEngine>,
     exit: &Arc<ExitState>,
@@ -107,7 +99,6 @@ pub async fn probe_exit(
     let (ok, error_str) = match res {
         Ok(()) => {
             engine.metrics.probes_ok.fetch_add(1, Ordering::Relaxed);
-            // NOTE: `record_exit_success` strictly never resurrects `MANUALLY_DISABLED`.
             engine.record_exit_success(exit, allow_quarantine_recovery);
             (true, None)
         }
@@ -152,7 +143,6 @@ pub async fn probe_exit(
     }
 }
 
-/// Run a bounded-concurrency, passive-first probe pass over selected (or all) exits.
 pub async fn run_probe_pass(engine: &Arc<ProxyEngine>, req: ProbeRequest) -> ProbeSummary {
     let snap = engine.snapshot_arc();
     let probe_cfg = snap.cfg.probe.clone();
@@ -224,9 +214,7 @@ pub async fn run_probe_pass(engine: &Arc<ProxyEngine>, req: ProbeRequest) -> Pro
             false
         };
 
-        // Construct owned guard synchronously BEFORE `.await` / `set.spawn` so future
-        // cancellation while queued on `sem` or dropping an unpolled `JoinSet` task
-        // always releases `half_open_probe_in_flight`.
+        // Construct guard before `.await`/`spawn` so early cancellation still releases `half_open_probe_in_flight`.
         let ho_guard = OwnedHalfOpenGuard::new(Arc::clone(&exit), acquired_half_open);
 
         // Acquire bounded semaphore permit BEFORE spawning to avoid queuing 5,000+ idle tasks.
@@ -274,7 +262,6 @@ pub async fn run_probe_pass(engine: &Arc<ProxyEngine>, req: ProbeRequest) -> Pro
     }
 }
 
-/// Spawn periodic jittered background prober (±`jitter_pct`%, default 20%).
 pub fn spawn_background_prober(
     engine: Arc<ProxyEngine>,
     mut shutdown: watch::Receiver<bool>,

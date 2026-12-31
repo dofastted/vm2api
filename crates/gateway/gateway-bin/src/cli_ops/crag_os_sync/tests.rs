@@ -24,7 +24,6 @@ fn root(tag: &str) -> PathBuf {
     root
 }
 
-/// A manifest pinning `content(name)` for every base asset.
 fn pin(root: &Path, content: impl Fn(&str) -> Vec<u8>) {
     let assets: serde_json::Map<String, serde_json::Value> = NAMES
         .iter()
@@ -43,7 +42,6 @@ fn pin(root: &Path, content: impl Fn(&str) -> Vec<u8>) {
     fs::write(root.join("deploy/payload.json"), manifest.to_string()).unwrap();
 }
 
-/// A release host serving `body-<asset>`; counts downloads.
 async fn release_host() -> (String, Arc<AtomicUsize>) {
     let hits = Arc::new(AtomicUsize::new(0));
     let app = axum::Router::new()
@@ -157,7 +155,6 @@ fn paths_that_leave_the_project_are_refused() {
     }
 }
 
-/// The manifest this repository ships parses, custom kernel included.
 #[test]
 fn the_shipped_manifest_parses() {
     let manifest: serde_json::Value =

@@ -1,10 +1,3 @@
-//! The Sound tools of the restricted MCP endpoint: which task and file a call refers to, who may
-//! use them, and whether the task in a reply has been paid for.
-//!
-//! The kernel checks the other arguments. Before it uses a `voice_id` it looks that up in the
-//! public catalog, on the same account and in the same upstream session, so a voice private to
-//! the account is refused there.
-
 use super::codex_media::{MediaCall, json_rpc_failure};
 use super::codex_video::{
     Done, Operation, bad_reply, dispatch, invalid, json_reply, registry_unavailable, reject, save,
@@ -19,11 +12,9 @@ use scheduler_proto::{NodeKey, NodeType, ScheduleError};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-/// `codex_connector_id` of an upload that Sound may extend.
 pub(super) const CONNECTOR: &str = "connector_openai_audiogen";
 const RESULT: &str = "sound.get_audio_result";
 
-/// Which charge a tool makes. Both make new audio, so they are sent once and never again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SoundCharge {
     Generate,
@@ -35,7 +26,6 @@ pub(super) struct SoundCall {
     pub(super) name: &'static str,
     pub(super) charge: Option<SoundCharge>,
     pub(super) task: Option<String>,
-    /// File ID and the hash of the `download_url` it is presented with.
     pub(super) file: Option<(String, String)>,
 }
 
@@ -45,7 +35,6 @@ pub(super) fn is_sound_tool(message: &Value) -> bool {
         .is_some_and(|name| name.starts_with("sound."))
 }
 
-/// Polling collects audio the key already paid for, so it works after that used up its quota.
 pub(super) fn collects_paid_task(message: &Value) -> bool {
     message["method"] == "tools/call" && message["params"]["name"] == RESULT
 }
@@ -62,7 +51,6 @@ fn text(args: &Map<String, Value>, key: &'static str) -> Result<Option<String>, 
     }
 }
 
-/// Reads what decides access and charge. Everything else is the kernel's to check.
 pub(super) fn parse_call(message: &Value) -> Result<SoundCall, Response> {
     let params = &message["params"];
     let args = params["arguments"]
@@ -128,7 +116,6 @@ pub(super) fn parse_call(message: &Value) -> Result<SoundCall, Response> {
     Ok(call)
 }
 
-/// As with files, one answer covers every reason so IDs cannot be probed.
 pub(super) fn task_unavailable() -> Response {
     reject(
         404,
@@ -145,7 +132,6 @@ pub(super) fn file_unavailable() -> Response {
     )
 }
 
-/// Tasks share the registry with files, under keys no upload can have.
 fn task_key(id: &str) -> String {
     format!("sound-task:{id}")
 }
@@ -167,7 +153,6 @@ pub(super) async fn owned_task(
     }
 }
 
-/// Codex slots Sound must not run on: free ones, and those whose plan is not known.
 pub(super) fn unpaid_nodes(dp: &GatewayDataPlane) -> Vec<NodeKey> {
     let config = dp.engine.config_snapshot();
     config
@@ -185,8 +170,6 @@ pub(super) fn unpaid_nodes(dp: &GatewayDataPlane) -> Vec<NodeKey> {
         .collect()
 }
 
-/// The refusal when no slot the key can reach was even a candidate. A paid account that is only
-/// busy or cooling down keeps the scheduler's own answer.
 pub(super) fn no_paid_account(err: &ScheduleError, ruled_out: &[NodeKey]) -> Option<Response> {
     let explain = err.explain()?;
     let mut seen = explain
@@ -203,8 +186,6 @@ pub(super) fn no_paid_account(err: &ScheduleError, ruled_out: &[NodeKey]) -> Opt
     })
 }
 
-/// Binds the task in a successful reply to the key. The charge is only dropped when that is the
-/// task the call asked to `retry` and the key has paid for it already.
 pub(super) async fn settle(
     call: &mut MediaCall,
     done: &Done,
@@ -238,8 +219,6 @@ pub(super) async fn settle(
     save(&call.dp, &key, owner).await
 }
 
-/// The task a reply names: its receipt, or the one `Task ID:` label next to finished audio.
-/// Nothing else in the reply is searched.
 fn task_id(raw: &[u8]) -> Option<String> {
     #[derive(Deserialize)]
     struct Reply {
@@ -290,8 +269,7 @@ fn task_id(raw: &[u8]) -> Option<String> {
     (hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(id)
 }
 
-/// `tools/list` with both kinds switched on. The kernel lists each on its own, and Sound may need
-/// another account. A kind that fails is left out, so neither can take the other down.
+/// List each media kind independently so a failure in one does not hide the other.
 pub(super) async fn list_all_tools(
     call: &mut MediaCall,
     body: &Value,
@@ -338,7 +316,6 @@ fn tools_of(raw: &[u8]) -> Option<Vec<Value>> {
     Some(serde_json::from_slice::<Reply>(raw).ok()?.result.tools)
 }
 
-/// A new record for the account that served `done`.
 impl Done {
     pub(super) fn ownership(&self, api_key: &ApiKeyAuthRecord) -> CodexFileOwnership {
         CodexFileOwnership {

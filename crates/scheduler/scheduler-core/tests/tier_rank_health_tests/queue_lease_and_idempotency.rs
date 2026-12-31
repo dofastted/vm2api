@@ -1,5 +1,3 @@
-//! Bounded pool queues, admission queue priority/cancellation, wake rechecks, idempotency cache, lease TTL/heartbeat/epoch, and commit/stickiness lifecycle.
-
 use super::fixtures::{boot_pool, member, node_cfg, release_ok, req};
 use compact_str::CompactString;
 use scheduler_core::EngineOptions;
@@ -8,8 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub(super) async fn full_pool_bounded_queue_reincludes_spill_exclude_and_enforces_queue_max() {
-    // Single-node pool with cap 1 and queue_max = 1:
-    // Also exercises spill_exclude re-inclusion when machine home is the only node!
     let pool = PoolConfig {
         id: CompactString::const_new("p1"),
         queue_wait_ms: 1_500,
@@ -31,8 +27,6 @@ pub(super) async fn full_pool_bounded_queue_reincludes_spill_exclude_and_enforce
         lease_id: r1.lease_id.clone(),
     });
 
-    // S2 on same machine m1 hits MachineHomeCapacitySpill -> spill_exclude=[only] -> enters
-    // full-pool queue which RE-INCLUDES `only`!
     let eng2 = Arc::clone(&eng);
     let h2 = tokio::spawn(async move {
         let mut r2_req = req("r2", "p1", "m", "s2");
@@ -42,12 +36,10 @@ pub(super) async fn full_pool_bounded_queue_reincludes_spill_exclude_and_enforce
 
     tokio::time::sleep(Duration::from_millis(25)).await;
 
-    // S3 exceeds queue_max=1 -> immediately 429 PoolQueueFull!
     let err3 = eng.acquire(req("r3", "p1", "m", "s3")).await.err().unwrap();
     assert_eq!(err3.code(), ErrorCode::PoolQueueFull);
     assert_eq!(err3.http_status_code(), 429);
 
-    // Release S1 -> S2 steals slot immediately via Notify!
     release_ok(&eng, &r1.lease_id);
     let r2 = tokio::time::timeout(Duration::from_secs(1), h2)
         .await
@@ -62,10 +54,6 @@ pub(super) async fn full_pool_bounded_queue_reincludes_spill_exclude_and_enforce
     release_ok(&eng, &r2.lease_id);
 }
 
-/// A queued request is admitted once (Stage 0) and woken later by
-/// `try_reserve_node`. If the node turns continuing-only while the request
-/// waits, its freed slot must not go to a brand-new conversation; sessions
-/// pinned there (own/parent stick, `continuing_node_keys`) still wake onto it.
 async fn queue_wake_rechecks_new_session_gate(
     flip: NodeTelemetryUpdate,
     honors_continuing_keys: bool,
@@ -84,18 +72,15 @@ async fn queue_wake_rechecks_new_session_gate(
         vec![],
     );
 
-    // s1 fills the only slot and pins its conversation there.
     let r1 = eng.acquire(req("r1", "p1", "m", "s1")).await.unwrap();
     eng.commit(CommitRequest {
         lease_id: r1.lease_id.clone(),
     });
 
-    // A new conversation is admitted while the node is open and queues.
     let eng2 = Arc::clone(&eng);
     let h_new = tokio::spawn(async move { eng2.acquire(req("r2", "p1", "m", "s2")).await });
     tokio::time::sleep(Duration::from_millis(25)).await;
 
-    // The node closes to new conversations, then frees its slot.
     eng.update_telemetry(TelemetryBatchRequest {
         nodes: vec![flip],
         ..Default::default()
@@ -108,7 +93,6 @@ async fn queue_wake_rechecks_new_session_gate(
         .expect_err("queued new conversation must not wake onto a continuing-only node");
     assert_eq!(err.code(), ErrorCode::PoolExhausted);
 
-    // A sub-agent of the pinned conversation still wakes onto it.
     let r3 = eng.acquire(req("r3", "p1", "m", "s1")).await.unwrap();
     assert_eq!(r3.selected_node.node_key, "claude_vm:only");
     let eng3 = Arc::clone(&eng);
@@ -130,7 +114,6 @@ async fn queue_wake_rechecks_new_session_gate(
         Some(AffinityWhy::PoolFullQueueWake)
     );
 
-    // So does a verified committed session passed via `continuing_node_keys`.
     if honors_continuing_keys {
         let eng5 = Arc::clone(&eng);
         let h_old = tokio::spawn(async move {
@@ -314,7 +297,6 @@ pub(super) async fn lease_ttl_expiration_releases_slot_and_session_gate_while_he
 
     let r1 = eng.acquire(req("r1", "p1", "m", "s_exp")).await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
-    // Heartbeat extends TTL so reap does NOT kill it yet!
     let hb = eng.heartbeat(HeartbeatRequest {
         controller_epoch: CompactString::const_new("ep1"),
         lease_ids: vec![r1.lease_id.clone(), CompactString::const_new("missing_ls")],
@@ -323,7 +305,6 @@ pub(super) async fn lease_ttl_expiration_releases_slot_and_session_gate_while_he
     assert_eq!(hb.missing.len(), 1);
     assert_eq!(eng.reap_expired(), 0);
 
-    // Queue R2 on same session
     let eng2 = Arc::clone(&eng);
     let h2 = tokio::spawn(async move { eng2.acquire(req("r2", "p1", "m", "s_exp")).await });
     let gk = ScopedSessionKey::for_api_key("p1", ModelFamily::Claude, "k1", "s_exp");
@@ -331,7 +312,6 @@ pub(super) async fn lease_ttl_expiration_releases_slot_and_session_gate_while_he
         tokio::task::yield_now().await;
     }
 
-    // Let lease expire without heartbeat -> reap releases BOTH slot & SessionGate, waking R2!
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(eng.reap_expired(), 1);
 
@@ -368,7 +348,6 @@ pub(super) async fn controller_epoch_bootstrap_reaps_orphan_leases_and_session_g
     assert_eq!(eng.health().active_session_gates, 1);
     assert_eq!(eng.node_inflight("claude_vm:n1"), 1);
 
-    // Node restarts with new controller_epoch = "ep2"
     let boot2 = eng.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep2"),
         role: Role::Leader,
@@ -421,7 +400,6 @@ pub(super) async fn commit_is_idempotent_and_handles_unknown_lease() {
     });
     assert!(!c3.committed && !c3.lease_found);
 
-    // Release is also idempotent
     let rel1 = eng.release(ReleaseRequest {
         lease_id: r1.lease_id.clone(),
         outcome: ReleaseOutcome::Ok,
@@ -475,7 +453,6 @@ pub(super) async fn hard_failure_before_commit_unbinds_stale_session_stick() {
         vec![],
     );
 
-    // Establish session s1 on n1
     let r1 = eng.acquire(req("r1", "p1", "m", "s1")).await.unwrap();
     eng.commit(CommitRequest {
         lease_id: r1.lease_id.clone(),
@@ -483,7 +460,6 @@ pub(super) async fn hard_failure_before_commit_unbinds_stale_session_stick() {
     release_ok(&eng, &r1.lease_id);
     assert_eq!(eng.query_sticky(&StickyQuery::default()).total, 1);
 
-    // Turn 2 hits n1 but fails BEFORE commit -> releases & unbinds stale session stick!
     let r2 = eng.acquire(req("r2", "p1", "m", "s1")).await.unwrap();
     assert_eq!(r2.selected_node.node_key, "claude_vm:n1");
     eng.release(ReleaseRequest {
@@ -594,7 +570,6 @@ pub(super) async fn pool_admission_queue_priority_queue_max_cancel_relay_and_dyn
         vec![],
     ));
 
-    // Hold the single seat
     let hold = eng
         .acquire(req("hold", "p_q", "claude-sonnet-4-6", "s_hold"))
         .await
@@ -602,7 +577,6 @@ pub(super) async fn pool_admission_queue_priority_queue_max_cancel_relay_and_dyn
 
     let order = Arc::new(parking_lot::Mutex::new(Vec::<&'static str>::new()));
 
-    // Enqueue 3 waiters: normal_1 -> normal_2 (will abort!) -> continuing_1 (higher priority!)
     let eng1 = Arc::clone(&eng);
     let ord1 = Arc::clone(&order);
     let h_n1 = tokio::spawn(async move {
@@ -640,7 +614,6 @@ pub(super) async fn pool_admission_queue_priority_queue_max_cancel_relay_and_dyn
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    // 4th waiter hits queue_max = 3 -> immediate PoolQueueFull!
     let overflow = eng
         .acquire(req("ovf", "p_q", "claude-sonnet-4-6", "s_ovf"))
         .await
@@ -650,7 +623,6 @@ pub(super) async fn pool_admission_queue_priority_queue_max_cancel_relay_and_dyn
         "expected PoolQueueFull at queue_max=3, got {overflow:?}"
     );
 
-    // Abort normal_2 mid-wait -> RAII AdmissionTicketGuard decrements queue_depth to 2
     h_n2.abort();
     let _ = h_n2.await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -659,7 +631,6 @@ pub(super) async fn pool_admission_queue_priority_queue_max_cancel_relay_and_dyn
     }
     assert_eq!(eng.live_snapshot().global_queue_depth, 2);
 
-    // Release hold -> continuing_1 MUST wake FIRST via O(1) direct handoff!
     release_ok(&eng, &hold.lease_id);
     let cont_acq = tokio::time::timeout(Duration::from_secs(2), h_cont)
         .await
@@ -667,7 +638,6 @@ pub(super) async fn pool_admission_queue_priority_queue_max_cancel_relay_and_dyn
         .unwrap();
     release_ok(&eng, &cont_acq.lease_id);
 
-    // Release continuing_1 -> normal_1 wakes next!
     let n1_acq = tokio::time::timeout(Duration::from_secs(2), h_n1)
         .await
         .expect("normal_1 must wake next")
@@ -675,7 +645,6 @@ pub(super) async fn pool_admission_queue_priority_queue_max_cancel_relay_and_dyn
     assert_eq!(*order.lock(), vec!["continuing_1", "normal_1"]);
     assert_eq!(eng.live_snapshot().global_queue_depth, 0);
 
-    // Trigger explicit 42s 429 model cooldown -> dynamic PoolExhausted.retry_after_sec (~42s, NOT hardcoded 5s!)
     eng.release(ReleaseRequest {
         lease_id: n1_acq.lease_id,
         outcome: ReleaseOutcome::Error,
@@ -691,7 +660,6 @@ pub(super) async fn pool_admission_queue_priority_queue_max_cancel_relay_and_dyn
         exit_id: None,
         ..Default::default()
     });
-    // Drain probeOne slot first so second request hits pure PoolExhausted
     let probe = eng
         .acquire(req("prb", "p_q", "claude-sonnet-4-6", "s_prb"))
         .await
@@ -718,10 +686,6 @@ pub(super) async fn pool_admission_queue_priority_queue_max_cancel_relay_and_dyn
 }
 
 pub(super) async fn single_node_and_pool_queue_wake_on_own_home_preserves_stood_in() {
-    // 1. WaitThenSpill & Strict single-node queue (`SessionHitAfterWait`):
-    //    Waking up on the session's own pinned home must inherit `stick.stood_in` (`false`)
-    //    and MUST NOT corrupt `scheduler_sticky_bindings.stood_in = true`, while still keeping
-    //    `preserve_machine_home = true` so L2 `machine_sticks` is not overwritten.
     for policy in [
         SessionOverflowPolicy::WaitThenSpill,
         SessionOverflowPolicy::Strict,
@@ -756,7 +720,6 @@ pub(super) async fn single_node_and_pool_queue_wake_on_own_home_preserves_stood_
             r
         };
 
-        // Pin `s_home` to vm1 (`stood_in = false`).
         let r1 = eng
             .acquire(make_req("r1", "s_home", Some("m1")))
             .await
@@ -768,7 +731,6 @@ pub(super) async fn single_node_and_pool_queue_wake_on_own_home_preserves_stood_
         });
         release_ok(&eng, &r1.lease_id);
 
-        // Pin machine `m_other` to vm2 while vm1 is busy.
         let mut hold_req = make_req("r_hold_init", "s_blocker_0", None);
         hold_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("codex_vm:vm1")];
         let hold_vm1 = eng.acquire(hold_req).await.unwrap();
@@ -783,7 +745,6 @@ pub(super) async fn single_node_and_pool_queue_wake_on_own_home_preserves_stood_
         });
         release_ok(&eng, &r_m2.lease_id);
 
-        // `s_home` arrives while vm1 is occupied by `hold_vm1` -> waits in `wait_single_node_queue`.
         let eng_w = Arc::clone(&eng);
         let h_wait = tokio::spawn(async move {
             eng_w
@@ -818,7 +779,6 @@ pub(super) async fn single_node_and_pool_queue_wake_on_own_home_preserves_stood_
         });
         release_ok(&eng, &r2.lease_id);
 
-        // Persisted sticky binding must stay `stood_in = false`, and `m_other` must stay on vm2.
         let s_stick = eng.query_sticky(&StickyQuery {
             scope_kind: Some(StickyScopeKind::Session),
             session_id: Some(CompactString::const_new("s_home")),
@@ -836,7 +796,6 @@ pub(super) async fn single_node_and_pool_queue_wake_on_own_home_preserves_stood_
         });
         assert_eq!(m_stick.bindings[0].node_key, "codex_vm:vm2");
 
-        // Subsequent normal `SessionHit` must also have `stood_in = false`.
         let r3 = eng
             .acquire(make_req("r3_after", "s_home", Some("m1")))
             .await
@@ -849,9 +808,6 @@ pub(super) async fn single_node_and_pool_queue_wake_on_own_home_preserves_stood_
         release_ok(&eng, &r3.lease_id);
     }
 
-    // 2. Joint pool queue (`PoolFullQueueWake`) under `SpillImmediately`:
-    //    - Waking back on the session's own pinned home must keep `stood_in = false`.
-    //    - Waking on a different peer node must still mark `stood_in = true` (real stand-in).
     let pool = PoolConfig {
         id: CompactString::const_new("p_joint_q"),
         provider_scope: ProviderScope::Openai,
@@ -884,7 +840,6 @@ pub(super) async fn single_node_and_pool_queue_wake_on_own_home_preserves_stood_
         ("s_wake_home", true, "codex_vm:vm1", false),
         ("s_wake_peer", false, "codex_vm:vm2", true),
     ] {
-        // Pin session to vm1.
         let mut seed_req = make_req(&format!("seed-{sid}"), sid);
         seed_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("codex_vm:vm1")];
         let seed = eng.acquire(seed_req).await.unwrap();
@@ -894,7 +849,6 @@ pub(super) async fn single_node_and_pool_queue_wake_on_own_home_preserves_stood_
         });
         release_ok(&eng, &seed.lease_id);
 
-        // Saturate both vm1 and vm2 with unrelated sessions.
         let mut b1_req = make_req(&format!("b1-{sid}"), &format!("blk1-{sid}"));
         b1_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("codex_vm:vm1")];
         let b1 = eng.acquire(b1_req).await.unwrap();
@@ -904,7 +858,6 @@ pub(super) async fn single_node_and_pool_queue_wake_on_own_home_preserves_stood_
         let b2 = eng.acquire(b2_req).await.unwrap();
         assert_eq!(b2.selected_node.node_key, "codex_vm:vm2");
 
-        // Enqueue `sid` into `wait_joint_pool_queues`.
         let eng_w = Arc::clone(&eng);
         let sid_owned = sid.to_owned();
         let h = tokio::spawn(async move {
@@ -944,8 +897,6 @@ pub(super) async fn single_node_and_pool_queue_wake_on_own_home_preserves_stood_
         }
     }
 
-    // 3. A session whose existing sticky binding already had `stood_in = true` keeps `stood_in = true`
-    //    across `SessionHitAfterWait` (matching immediate `SessionHit`).
     let pool_s = PoolConfig {
         id: CompactString::const_new("p_already_stood_in"),
         provider_scope: ProviderScope::Openai,

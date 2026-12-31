@@ -1,6 +1,3 @@
-//! Stream truncation recovery (`src/lib/protocol/stream-truncation.mjs`) and
-//! thinking-only `max_tokens` recovery (`go-worker-client.mjs:3184-3319`).
-
 use bytes::Bytes;
 use compact_str::CompactString;
 use regex::Regex;
@@ -25,7 +22,6 @@ fn format_sse_frame(event: &str, data: &Value) -> String {
     format!("event: {event}\ndata: {data}\n\n")
 }
 
-/// Build an Anthropic SSE `event: error` frame.
 pub fn build_anthropic_sse_error(
     error_type: &str,
     message: &str,
@@ -54,8 +50,6 @@ pub fn build_anthropic_sse_error(
     Bytes::from(format_sse_frame("error", &Value::Object(envelope)))
 }
 
-/// Retryable `rate_limit_error` frame emitted when a started stream cannot be closed as `max_tokens`
-/// (e.g., an unclosed `thinking` block or upstream timeout).
 pub fn build_retryable_truncation_error() -> Bytes {
     build_anthropic_sse_error(
         "rate_limit_error",
@@ -72,9 +66,6 @@ pub struct OpenBlock {
     pub block_type: CompactString,
 }
 
-/// Tracks open blocks and output token count so a mid-stream truncation can be
-/// closed cleanly as `max_tokens` for `text`/`tool_use`, or converted to
-/// `rate_limit_error` when `thinking` is open.
 fn is_closable_block_type(block_type: &str) -> bool {
     matches!(block_type, "text" | "tool_use")
 }
@@ -198,9 +189,7 @@ impl AnthropicStreamTracker {
         &self.open_indices
     }
 
-    /// Generate closing SSE frames (`content_block_stop` + `message_delta(max_tokens)` + `message_stop`),
-    /// or `None` when the stream has not started, already finished, or has any unclosable open block
-    /// (e.g. `thinking`, which requires a signature).
+    /// Returns `None` if any unclosable block (e.g. `thinking`, which requires a signature) is open.
     pub fn closing_events(&mut self) -> Option<Bytes> {
         if !self.started || self.finished {
             return None;
@@ -242,7 +231,6 @@ impl AnthropicStreamTracker {
     }
 }
 
-/// Whether a mid-stream upstream SSE error should be remapped to retryable `rate_limit_error`.
 pub fn is_retryable_mid_stream_sse_error(payload: &Value) -> bool {
     let raw_err = payload.get("error").unwrap_or(payload);
     let raw_type = raw_err
@@ -302,8 +290,6 @@ fn is_crag_license_invalid_sse(obj: &Map<String, Value>) -> bool {
     contains_ascii_case_insensitive(msg, "the license or encrypted package is invalid")
 }
 
-/// Remap an upstream SSE `error` event in-place when `remap_errors` is active.
-/// Returns `true` if `event` was mutated.
 pub fn remap_sse_error_event_in_place(
     event: &mut Value,
     is_started: bool,
@@ -316,8 +302,7 @@ pub fn remap_sse_error_event_in_place(
     if obj.get("type").and_then(Value::as_str) != Some("error") && !obj.contains_key("error") {
         return false;
     }
-    // Mask internal CRAG license_invalid (from error.code, error.type, or canonical message)
-    // unless panel diagnostics are enabled — even under strict_passthrough.
+    // Mask internal CRAG license_invalid unless panel diagnostics are enabled, even under strict_passthrough.
     if !panel_diagnostics && is_crag_license_invalid_sse(obj) {
         let req_id = obj
             .get("error")
@@ -368,7 +353,6 @@ pub fn remap_sse_error_event_in_place(
     false
 }
 
-/// Exact parity with `isRecoverableThinkingOnly` (`go-worker-client.mjs:3186-3201`).
 pub fn is_recoverable_thinking_only(facts: &Map<String, Value>) -> bool {
     facts.get("schema_version").and_then(Value::as_u64) == Some(2)
         && facts.get("http_status").and_then(Value::as_u64) == Some(200)
@@ -388,8 +372,6 @@ pub fn is_recoverable_thinking_only(facts: &Map<String, Value>) -> bool {
         && facts.get("usage").is_some_and(Value::is_object)
 }
 
-/// Rebuild closing SSE frames for a thinking-only `max_tokens` provider 200
-/// (`recoverThinkingOnlyMaxTokens`, `go-worker-client.mjs:3256-3319`).
 pub fn build_recovered_thinking_only_sse_frames(
     facts: &Map<String, Value>,
     downstream_started: bool,
@@ -491,7 +473,6 @@ mod tests {
             "index": 1,
             "content_block": { "type": "text" }
         }));
-        // Even while block 1 (`text`) is open, block 0 (`thinking`) is still open and unclosable.
         assert_eq!(tracker.open_block_type(), Some("thinking"));
         assert_eq!(
             truncation_reason(false, &tracker),
@@ -499,7 +480,6 @@ mod tests {
         );
         assert!(tracker.closing_events().is_none());
 
-        // Closing block 1 still leaves block 0 (`thinking`) unclosed.
         tracker.observe_event(&json!({ "type": "content_block_stop", "index": 1 }));
         assert_eq!(tracker.open_block_type(), Some("thinking"));
         assert!(tracker.closing_events().is_none());
@@ -582,7 +562,6 @@ mod tests {
         ));
         assert_eq!(by_msg["error"]["type"], "overloaded_error");
 
-        // Panel diagnostics keeps raw license_invalid intact for operator troubleshooting.
         let mut diag = json!({
             "type": "error",
             "error": {

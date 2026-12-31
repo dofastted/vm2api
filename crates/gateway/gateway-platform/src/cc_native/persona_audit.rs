@@ -1,5 +1,3 @@
-//! Persona-mask audit.
-
 use super::{
     CC_2_1_337_SYSTEM_1_SDK, CC_2_1_337_SYSTEM_2_HARNESS, CC_CLI_IDENTITY, CC_NATIVE_VERSION,
     CcNativeBuildOptions, CcNativeMessagesPayload, CcPromptMode,
@@ -12,11 +10,9 @@ use gateway_proto::{
 use serde_json::Value;
 use std::collections::HashSet;
 
-/// Conservative lower-bound token estimator (~4.2 UTF-16 code units/token) aligned with
-/// `src/lib/identity/crs-persona-usage.mjs` (`PERSONA_HIDE_TOKEN_CHAR_DIVISOR`).
+/// Conservative lower-bound token estimator (~4.2 UTF-16 code units/token) for injected-prompt deduction.
 pub const PERSONA_HIDE_TOKEN_CHAR_DIVISOR: f64 = 4.2;
 
-/// Minimum billing-header token deduction in `zero` injection mode (`ZERO_CLI_BILLING_INPUT_TOKENS`).
 pub const ZERO_CLI_BILLING_INPUT_TOKENS: u64 = 3;
 
 #[derive(Clone, Debug)]
@@ -118,8 +114,6 @@ fn is_official_system_text(trimmed: &str) -> bool {
         || trimmed.starts_with("# Session-specific guidance")
 }
 
-/// Computes gateway-injected prompt token deduction (`PersonaHideConfig`) and response mask
-/// config (`PersonaResponseMaskConfig`) for an already-built `CcNativeMessagesPayload`.
 pub fn build_cc_persona_mask_audit(
     inbound_val: Option<&Value>,
     draft: &AttemptDraft,
@@ -268,7 +262,6 @@ pub fn build_cc_persona_mask_audit(
         }
     }
 
-    // Count injected `role: "system"` `# Environment` messages absent from caller inbound.
     let inbound_sys_role: HashSet<String> = inbound_val
         .and_then(|v| v.get("messages"))
         .and_then(Value::as_array)

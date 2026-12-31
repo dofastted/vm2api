@@ -592,7 +592,6 @@ pub(super) async fn unified_request_log_modes_debug_normal_off_and_header_securi
         h
     };
 
-    // 1) Operator mode = "debug", Anthropic non-streaming (with image payload & secret headers)
     let img_b64 = "A".repeat(256);
     let non_stream_body = Bytes::from(
         serde_json::to_vec(&json!({
@@ -679,7 +678,6 @@ pub(super) async fn unified_request_log_modes_debug_normal_off_and_header_securi
         assert_eq!(rec["response"]["body"]["content"][0]["text"], "hello-json");
     }
 
-    // 2) Operator mode = "debug", Anthropic native SSE streaming (with cli_final outbound headers)
     let stream_body = Bytes::from(
         serde_json::to_vec(&json!({
             "model": "claude-sonnet-4-6",
@@ -740,7 +738,6 @@ pub(super) async fn unified_request_log_modes_debug_normal_off_and_header_securi
         );
     }
 
-    // 3) Operator mode = "debug", OpenAI Chat Completions streaming (generic streaming tap)
     let oai_stream_body = Bytes::from(
         serde_json::to_vec(&json!({
             "model": "claude-sonnet-4-6",
@@ -791,7 +788,6 @@ pub(super) async fn unified_request_log_modes_debug_normal_off_and_header_securi
         );
     }
 
-    // 4) Operator mode = "normal" + caller `x-kin-debug: 1` (MUST NOT leak outbound_body/outbound_headers)
     *fleet.routing_raw.lock().unwrap() = json!({ "logging": { "mode": "normal" } });
     let out4 = runner
         .execute_unified(UnifiedRequestContext {
@@ -828,7 +824,6 @@ pub(super) async fn unified_request_log_modes_debug_normal_off_and_header_securi
         );
     }
 
-    // 5) Operator mode = "normal", no debug header -> usage_logs normal, no request_log_debug
     let out5 = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req_normal_mode"),
@@ -852,7 +847,6 @@ pub(super) async fn unified_request_log_modes_debug_normal_off_and_header_securi
         assert_eq!(log_sink.debug.lock().unwrap().len(), 4);
     }
 
-    // 6) Operator mode = "off" -> no usage_logs, no request_log_debug, no inflight, STILL bills!
     *fleet.routing_raw.lock().unwrap() = json!({ "logging": { "mode": "off" } });
     let deltas_before_off = auth_store.deltas.lock().unwrap().len();
     let marks_before_off = log_sink.inflight_marks.lock().unwrap().len();
@@ -905,7 +899,6 @@ pub(super) async fn bug_q4_q5_q7_auxiliary_side_call_user_id_isolation_disconnec
     use std::convert::Infallible;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    // Start a mock Anthropic HTTP server supporting both immediate JSON responses and gated SSE streams.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let stream_txs: Arc<Mutex<Vec<mpsc::Sender<Bytes>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1087,7 +1080,6 @@ pub(super) async fn bug_q4_q5_q7_auxiliary_side_call_user_id_isolation_disconnec
         "a".repeat(64)
     );
 
-    // 1. Start a main streaming Claude Code turn (holds SessionGate on `main_sid`).
     let main_body = serde_json::json!({
         "model": "claude-sonnet-4-6",
         "stream": true,
@@ -1120,8 +1112,6 @@ pub(super) async fn bug_q4_q5_q7_auxiliary_side_call_user_id_isolation_disconnec
     let _ = main_stream.body_rx.recv().await.unwrap();
     assert_eq!(engine.health().active_session_gates, 1);
 
-    // 2. [BUG-Q4] Concurrent CC side-call carrying the SAME `main_sid` MUST complete immediately
-    //    without blocking on SessionGate (which has only 80ms timeout!).
     let side_body = serde_json::json!({
         "model": "claude-haiku-4-5",
         "stream": false,
@@ -1152,8 +1142,6 @@ pub(super) async fn bug_q4_q5_q7_auxiliary_side_call_user_id_isolation_disconnec
     .expect("side-call must bypass SessionGate and succeed");
     assert!(matches!(side_out, UnifiedExecutionOutcome::Immediate(_)));
 
-    // 3. [BUG-Q7 Heartbeat] Active stream survives well past `lease_ttl_ms` (140ms) while
-    //    `reap_expired()` runs repeatedly because the pump renews the lease every 35ms!
     for _ in 0..6 {
         tokio::time::sleep(Duration::from_millis(45)).await;
         assert_eq!(
@@ -1165,16 +1153,10 @@ pub(super) async fn bug_q4_q5_q7_auxiliary_side_call_user_id_isolation_disconnec
         assert_eq!(engine.health().active_session_gates, 1);
     }
 
-    // 4. [BUG-Q7 Disconnect] Dropping `main_stream.body_rx` while upstream is STILL silent
-    //    (upstream tx NOT dropped!) MUST immediately release `LeaseGuard` & `SessionGate`
-    //    via `tx.closed()` in <500ms (NOT waiting 15s keepalive or 140ms TTL).
     drop(main_stream.body_rx);
     wait_until_zero_leases(&engine, 500).await;
     assert_eq!(engine.health().active_session_gates, 0);
 
-    // 5. [BUG-Q7 Generic stream pump disconnect] Cross-protocol OpenAI Chat -> Anthropic
-    //    takes the generic stream pump (`unified.rs:5574`). Dropping `body_rx` while upstream
-    //    is silent MUST immediately release lease & SessionGate in <500ms.
     let chat_body = serde_json::json!({
         "model": "claude-sonnet-4-6",
         "stream": true,
@@ -1203,14 +1185,9 @@ pub(super) async fn bug_q4_q5_q7_auxiliary_side_call_user_id_isolation_disconnec
         panic!("expected generic stream");
     };
     let _ = chat_stream.body_rx.recv().await.unwrap();
-    // Derived stateless Claude sessions decouple cache affinity from strict SessionGate FIFO
-    // by default (matching Gemini & Codex), while holding an active lease.
     assert_eq!(engine.health().active_leases, 1);
     assert_eq!(engine.health().active_session_gates, 0);
 
-    // 6. [BUG-Q5 + Q6] A second concurrent OpenAI Chat request sharing the SAME `"user"`
-    //    field (`shared-tenant-user-99`) AND same opening prompt, but DIFFERENT system prompt,
-    //    MUST NOT collide on SessionGate and MUST succeed concurrently!
     let chat_body_2 = serde_json::json!({
         "model": "claude-sonnet-4-6",
         "stream": false,
@@ -1240,13 +1217,10 @@ pub(super) async fn bug_q4_q5_q7_auxiliary_side_call_user_id_isolation_disconnec
     .expect("second workspace must succeed");
     assert!(matches!(chat_out_2, UnifiedExecutionOutcome::Immediate(_)));
 
-    // Drop generic stream client -> immediate lease release via `tx.closed()`.
     drop(chat_stream.body_rx);
     wait_until_zero_leases(&engine, 500).await;
     assert_eq!(engine.health().active_session_gates, 0);
 
-    // 6b. Explicit `x-session-id` on generic OpenAI Chat -> Anthropic stream holds SessionGate
-    //     and releases BOTH lease & SessionGate immediately when client disconnects.
     let mut explicit_hdrs = HeaderMap::new();
     explicit_hdrs.insert(
         "x-session-id",
@@ -1280,10 +1254,6 @@ pub(super) async fn bug_q4_q5_q7_auxiliary_side_call_user_id_isolation_disconnec
     server.abort();
 }
 
-/// #4496: a Codex WebSocket turn carries its quota reading as an in-stream
-/// `codex.rate_limits` frame (the kernel forwards it as `event: response`), while the response
-/// headers are absent or describe the socket's opening turn. Both the scheduler quota state and
-/// `codex_slot_runtime` must take the frame's reading, for streaming and non-streaming clients.
 pub(super) async fn codex_in_stream_rate_limit_frames_update_scheduler_and_runtime_over_stale_headers()
  {
     let tmp_dir = std::env::temp_dir().join(format!(
@@ -1294,8 +1264,6 @@ pub(super) async fn codex_in_stream_rate_limit_frames_update_scheduler_and_runti
     std::fs::create_dir_all(tmp_dir.join("vms").join("vm-ws")).unwrap();
     let sock = tmp_dir.join("vms").join("vm-ws").join("codex.sock");
 
-    // Every turn returns stale opening headers (5h 90% / 7d 100%) and, in-stream, the turn's
-    // real reading split over two frames: a full one, then a partial 5h update.
     let listener = UnixListener::bind(&sock).unwrap();
     let srv = tokio::spawn(async move {
         loop {
@@ -1468,7 +1436,6 @@ pub(super) async fn codex_in_stream_rate_limit_frames_update_scheduler_and_runti
         assert_eq!(s5.reset_ms, Some(4_102_440_000_000), "{label}");
         assert!((s7.used_pct - 41.0).abs() < 0.01, "{label}");
         assert_eq!(s7.reset_ms, Some(4_102_444_800_000), "{label}");
-        // The last persisted event (write-behind merges in order) carries the frame reading.
         let events = persist_events.lock().unwrap();
         let last = events.last().expect("persist event");
         assert_eq!(last.vm_id.as_str(), "vm-ws");
@@ -1480,7 +1447,6 @@ pub(super) async fn codex_in_stream_rate_limit_frames_update_scheduler_and_runti
         assert_eq!(credits.balance.as_deref(), Some("7"));
     };
 
-    // Non-streaming client.
     let out = runner
         .execute_unified(ctx("req-rl-1", false))
         .await
@@ -1493,7 +1459,6 @@ pub(super) async fn codex_in_stream_rate_limit_frames_update_scheduler_and_runti
     assert_frame_reading("non-stream");
     assert!(persist_events.lock().unwrap().len() >= 3);
 
-    // Streaming client.
     persist_events.lock().unwrap().clear();
     let out = runner.execute_unified(ctx("req-rl-2", true)).await.unwrap();
     let UnifiedExecutionOutcome::Stream(resp) = out else {
@@ -1524,8 +1489,6 @@ pub(super) async fn codex_per_slot_401_token_expired_refreshes_and_replays_once_
         .join("run")
         .join("codex-shared-kernel.sock");
 
-    // Mock Codex per-slot kernel UDS server: 1st request returns 401 token_expired,
-    // 2nd request on same slot returns 200 SSE with x-codex-* quota/credits headers.
     let hit_counter = Arc::new(AtomicUsize::new(0));
     let listener = UnixListener::bind(&per_slot_sock).unwrap();
     let hit_srv = Arc::clone(&hit_counter);
@@ -1699,7 +1662,6 @@ pub(super) async fn codex_per_slot_401_token_expired_refreshes_and_replays_once_
         })
     }));
 
-    // 1. Shared kernel target MUST NEVER invoke host-side OAuth refresh hook!
     let shared_res = runner
         .refresh_codex_per_slot_if_eligible(&vm_shared, &Default::default())
         .await;
@@ -1710,7 +1672,6 @@ pub(super) async fn codex_per_slot_401_token_expired_refreshes_and_replays_once_
     ));
     assert_eq!(refresh_calls.load(Ordering::SeqCst), 0);
 
-    // 2. Per-slot Codex request hitting 401 token_expired refreshes once and replays on same slot to 200.
     let body = Bytes::from_static(br#"{"model":"gpt-5.4","input":"hello","stream":false}"#);
     let ctx = UnifiedRequestContext {
         request_id: CompactString::const_new("req-codex-401"),
@@ -1776,9 +1737,6 @@ async fn codex_passive_degradation_observes_upstream_before_sanitization_and_avo
     std::fs::create_dir_all(tmp_dir.join("vms").join("vm-deg-e2e")).unwrap();
     let sock = tmp_dir.join("vms").join("vm-deg-e2e").join("codex.sock");
 
-    // Mock upstream Codex UDS server returning realistic OpenAI headers & SSE frames
-    // per requested model (`gpt-6.3-astra` degraded, `gpt-6.1-sol` normal with top_p=0.98,
-    // `gpt-6-luna` direct with top_p=0.98 and no safety-buffering header).
     let listener = UnixListener::bind(&sock).unwrap();
     let srv = tokio::spawn(async move {
         loop {
@@ -1960,7 +1918,6 @@ async fn codex_passive_degradation_observes_upstream_before_sanitization_and_avo
         }
     };
 
-    // 1. Degraded gpt-6.3-astra (safety-buffering absent + top_p=0.98) -> passive hook fires degraded=true + logged
     let out1 = runner
         .execute_unified(run_req("req-astra-deg", "gpt-6.3-astra"))
         .await
@@ -1977,14 +1934,12 @@ async fn codex_passive_degradation_observes_upstream_before_sanitization_and_avo
         "downstream headers stay sanitized"
     );
 
-    // 2. Normal gpt-6.1-sol (safety-buffering=true + native top_p=0.98) -> passive hook fires degraded=false (NO false positive!)
     let out2 = runner
         .execute_unified(run_req("req-sol-ok", "gpt-6.1-sol"))
         .await
         .expect("sol ok");
     assert!(matches!(out2, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK));
 
-    // 3. Direct gpt-6-luna (no safety-buffering + native top_p=0.98) -> passive hook does NOT fire at all!
     let out3 = runner
         .execute_unified(run_req("req-luna-direct", "gpt-6-luna"))
         .await
@@ -2054,7 +2009,6 @@ async fn codex_passive_degradation_observes_upstream_before_sanitization_and_avo
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-/// `evidence.snapshot_enabled` only gates what an ordinary success leaves behind.
 #[test]
 fn successful_requests_leave_a_snapshot_only_when_enabled() {
     use gateway_store::{

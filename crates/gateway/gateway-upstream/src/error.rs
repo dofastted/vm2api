@@ -52,7 +52,6 @@ impl GatewayError {
     }
 }
 
-/// Low-level transport/stream error kind from an upstream hop (`CragUdsClient` or `ApiDirectClient`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpstreamTransportKind {
     Connect,
@@ -92,7 +91,6 @@ impl UpstreamTransportKind {
     }
 }
 
-/// Structured transport error produced by `CragUdsClient` or `ApiDirectClient`.
 #[derive(Debug, Error)]
 #[error("{kind:?}: {message}")]
 pub struct UpstreamStreamError {
@@ -124,8 +122,6 @@ impl From<UpstreamStreamError> for GatewayError {
     }
 }
 
-/// Format Unix milliseconds as an RFC3339 UTC string (`YYYY-MM-DDTHH:MM:SS.sssZ`)
-/// without external date crates.
 pub fn format_utc_rfc3339_ms(unix_ms: u64) -> String {
     let total_secs = (unix_ms / 1000) as i64;
     let millis = unix_ms % 1000;
@@ -135,7 +131,6 @@ pub fn format_utc_rfc3339_ms(unix_ms: u64) -> String {
     let minute = (secs_of_day % 3600) / 60;
     let second = secs_of_day % 60;
 
-    // Howard Hinnant civil_from_days algorithm (days since 1970-01-01).
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = (z - era * 146_097) as u64; // [0, 146096]
@@ -150,7 +145,6 @@ pub fn format_utc_rfc3339_ms(unix_ms: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
-/// Parse an RFC3339 UTC/offset timestamp (`YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM|-HH:MM)`) into Unix ms.
 pub(crate) fn parse_rfc3339_ms(input: &str) -> Option<u64> {
     let s = input.trim();
     if s.len() < 20 {
@@ -231,7 +225,6 @@ fn days_in_month(year: i64, month: u32) -> u32 {
     }
 }
 
-/// Convert a validated civil UTC timestamp to Unix milliseconds (Howard Hinnant `days_from_civil`).
 pub(crate) fn civil_to_unix_ms(
     year: i64,
     month: u32,
@@ -263,7 +256,6 @@ fn civil_to_unix_ms_with_offset(
     {
         return None;
     }
-    // Howard Hinnant days_from_civil algorithm.
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
     let yoe = (y - era * 400) as u64;
@@ -289,7 +281,6 @@ mod utf8_timestamp_tests {
 
     #[test]
     fn parse_rfc3339_ms_handles_multibyte_utf8_at_seconds_and_offset_without_panicking() {
-        // `'中'` spans bytes 17..20 (`s.len() == 23 >= 20` and all delimiter checks pass).
         assert_eq!(parse_rfc3339_ms("2026-12-08T10:42:中文"), None);
         assert_eq!(parse_rfc3339_ms("2026-12-08T10:42:00+08:é"), None);
         assert!(parse_rfc3339_ms("2026-12-08T10:42:00.250Z").is_some());

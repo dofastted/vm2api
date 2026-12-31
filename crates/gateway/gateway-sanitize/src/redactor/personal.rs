@@ -6,8 +6,7 @@ struct Detector {
     pattern: Regex,
 }
 
-// Capture only the value. Keep labels, paths and shell syntax intact when the
-// response is reconstructed from the per-attempt placeholder map.
+// Capture only the value so labels, paths, and shell syntax survive placeholder reconstruction.
 static DETECTORS: LazyLock<Vec<Detector>> = LazyLock::new(|| {
     [
         ("ssn",true,r"\b([0-9]{3}-[0-9]{2}-[0-9]{4})\b"),

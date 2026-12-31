@@ -53,7 +53,6 @@ pub(crate) async fn scenario_b_machine_home_full_spills_immediately_and_preserve
         ..Default::default()
     });
 
-    // S1 binds machine m1 -> vm1 (highest tier)
     let r1 = eng
         .acquire(base_req(
             "r1",
@@ -72,7 +71,6 @@ pub(crate) async fn scenario_b_machine_home_full_spills_immediately_and_preserve
         lease_id: r1.lease_id.clone(),
     });
 
-    // While S1 occupies vm1 (cap 1/1), S2 on SAME machine m1 arrives -> MUST spill immediately to vm2!
     let t0 = std::time::Instant::now();
     let r2 = eng
         .acquire(base_req(
@@ -97,14 +95,12 @@ pub(crate) async fn scenario_b_machine_home_full_spills_immediately_and_preserve
         Some(AffinityWhy::MachineHomeCapacitySpill)
     );
 
-    // Commit S2 -> must NOT overwrite m1's home binding (vm1)!
     eng.commit(CommitRequest {
         lease_id: r2.lease_id.clone(),
     });
     release_ok(&eng, &r1.lease_id);
     release_ok(&eng, &r2.lease_id);
 
-    // Check machine_sticks still points to vm1!
     let ms = eng.query_sticky(&StickyQuery {
         scope_kind: Some(StickyScopeKind::Machine),
         machine_id: Some(CompactString::const_new("m1")),
@@ -113,7 +109,6 @@ pub(crate) async fn scenario_b_machine_home_full_spills_immediately_and_preserve
     assert_eq!(ms.total, 1);
     assert_eq!(ms.bindings[0].node_key, "claude_vm:vm1");
 
-    // S3 on m1 now returns to vm1 automatically!
     let r3 = eng
         .acquire(base_req(
             "r3",
@@ -141,9 +136,7 @@ pub(crate) async fn scenario_c_default_d2_spill_immediately_skips_machine_stage_
             config_version: 1,
             pools: vec![PoolConfig {
                 id: CompactString::const_new("pool_1"),
-                // Build squeeze intentionally onto bound session's node; test overflow spill mechanics only.
                 unbound_idle_first_window_seconds: 0,
-                // D2: SpillImmediately + session_busy_wait_ms = 0
                 session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
                 session_busy_wait_ms: 0,
                 members: vec![
@@ -192,7 +185,6 @@ pub(crate) async fn scenario_c_default_d2_spill_immediately_skips_machine_stage_
         ..Default::default()
     });
 
-    // Establish S1 pinned to vm1 and machine m1 homed on vm1
     let r1 = eng
         .acquire(base_req(
             "r1",
@@ -210,7 +202,6 @@ pub(crate) async fn scenario_c_default_d2_spill_immediately_skips_machine_stage_
     });
     release_ok(&eng, &r1.lease_id);
 
-    // Another session S_other fills vm1 (cap 1/1)
     let ro = eng
         .acquire(base_req(
             "ro",
@@ -224,7 +215,6 @@ pub(crate) async fn scenario_c_default_d2_spill_immediately_skips_machine_stage_
         .unwrap();
     assert_eq!(ro.selected_node.node_key, "claude_vm:vm1");
 
-    // Existing session S1 arrives again -> vm1 busy by other session -> D2 zero-wait immediate spill to vm2!
     let t0 = std::time::Instant::now();
     let r1_turn2 = eng
         .acquire(base_req(
@@ -248,7 +238,6 @@ pub(crate) async fn scenario_c_default_d2_spill_immediately_skips_machine_stage_
     release_ok(&eng, &r1_turn2.lease_id);
     release_ok(&eng, &ro.lease_id);
 
-    // Transient busy spill acts as a temporary stand-in (preserving home pin vm1 & machine home vm1)!
     let ss = eng.query_sticky(&StickyQuery {
         scope_kind: Some(StickyScopeKind::Session),
         session_id: Some(CompactString::const_new("s1")),
@@ -265,7 +254,6 @@ pub(crate) async fn scenario_c_default_d2_spill_immediately_skips_machine_stage_
     });
     assert_eq!(ms.bindings[0].node_key, "claude_vm:vm1");
 
-    // Once vm1 is free, S1 returns directly to its home node vm1!
     let r1_turn3 = eng
         .acquire(base_req(
             "r1_t3",
@@ -362,7 +350,6 @@ pub(crate) async fn scenario_c_wait_then_spill_and_strict_policies() {
         ..Default::default()
     });
 
-    // 1. WaitThenSpill: release vm1 after 30ms -> S1 gets SessionHitAfterWait on vm1!
     let r1 = eng
         .acquire(base_req(
             "w1",
@@ -415,7 +402,6 @@ pub(crate) async fn scenario_c_wait_then_spill_and_strict_policies() {
     );
     release_ok(&eng, &r1_again.lease_id);
 
-    // 2. Strict: vm3 stays full -> returns 429 SessionNodeBusy!
     let rs1 = eng
         .acquire(base_req(
             "st1",
@@ -522,7 +508,6 @@ pub(crate) async fn subagent_follows_parent_vm_and_respects_max_subagents_limit(
         ..Default::default()
     });
 
-    // A legacy routing row cannot establish parentage. Start the parent on vm1.
     let mut parent = base_req(
         "root",
         "pool_1",
@@ -535,7 +520,6 @@ pub(crate) async fn subagent_follows_parent_vm_and_respects_max_subagents_limit(
     let root = eng.acquire(parent).await.unwrap();
     assert_eq!(root.selected_node.node_key, "claude_vm:vm1");
 
-    // Subagent 1 follows parent on vm1 (even though vm2 has higher tier 9!)
     let mut sub1 = base_req(
         "sub1",
         "pool_1",
@@ -552,7 +536,6 @@ pub(crate) async fn subagent_follows_parent_vm_and_respects_max_subagents_limit(
         Some(AffinityWhy::SubagentFollowParent)
     );
 
-    // Subagent 2 exceeds vm1's max_subagents_per_session=1 -> spills to vm2!
     let mut sub2 = base_req(
         "sub2",
         "pool_1",
@@ -708,13 +691,11 @@ pub(crate) async fn fallback_chain_depth_3_cycle_safe_and_turn2_continues_on_fal
         ..Default::default()
     };
 
-    // Fill v1 in p1
     let mut fill = base_req("fill", "p1", "m", ModelFamily::Claude, "s_fill", None);
     fill.api_key_scope = scope.clone();
     let r_fill = eng.acquire(fill).await.unwrap();
     assert_eq!(r_fill.resolved_pool_id, "p1");
 
-    // Turn 1 of s1 falls back to p2
     let mut t1 = base_req("t1", "p1", "m", ModelFamily::Claude, "s1", None);
     t1.api_key_scope = scope.clone();
     let r_t1 = eng.acquire(t1).await.unwrap();
@@ -729,7 +710,6 @@ pub(crate) async fn fallback_chain_depth_3_cycle_safe_and_turn2_continues_on_fal
     });
     release_ok(&eng, &r_t1.lease_id);
 
-    // Free v1 in p1! Turn 2 of s1 MUST stay on p2 (locate_existing_session_pool)!
     release_ok(&eng, &r_fill.lease_id);
     let mut t2 = base_req("t2", "p1", "m", ModelFamily::Claude, "s1", None);
     t2.api_key_scope = scope;
@@ -811,18 +791,15 @@ pub(crate) async fn anthropic_cross_prompt_fallback_blocked_unless_explicitly_al
         ..Default::default()
     };
 
-    // Occupy v1
     let mut fill = base_req("f", "p_official", "m", ModelFamily::Claude, "s_f", None);
     fill.api_key_scope = scope.clone();
     let rf = eng.acquire(fill).await.unwrap();
 
-    // Blocked when allow_cross_prompt_fallback=false
     let mut r1 = base_req("r1", "p_official", "m", ModelFamily::Claude, "s1", None);
     r1.api_key_scope = scope.clone();
     let err = eng.acquire(r1).await.err().unwrap();
     assert_eq!(err.code(), ErrorCode::PoolExhausted);
 
-    // Allowed when allow_cross_prompt_fallback=true
     eng.sync_config(ConfigSyncRequest {
         config_version: 2,
         config_snapshot: snap(true),
@@ -899,7 +876,6 @@ pub(crate) async fn mixed_pool_isolates_stickiness_by_model_family_and_locks_pro
         ..Default::default()
     });
 
-    // Same session_id + machine_id across Claude, Gemini, OpenAI in SAME mixed pool!
     let rc = eng
         .acquire(base_req(
             "rc",
@@ -954,7 +930,6 @@ pub(crate) async fn mixed_pool_isolates_stickiness_by_model_family_and_locks_pro
         lease_id: ro.lease_id.clone(),
     });
 
-    // All 3 families have independent sticky entries!
     let all_sticks = eng.query_sticky(&StickyQuery {
         pool_id: Some(CompactString::const_new("pool_mixed")),
         ..Default::default()
@@ -1086,7 +1061,6 @@ pub(crate) async fn default_pool_inherit_global_never_coerces_to_passthrough() {
         config_version: Some(1),
         config_snapshot: ConfigSnapshot {
             config_version: 1,
-            // Malformed/recursive InheritGlobal in global_prompt_policy must fall back to Official, not Passthrough.
             global_prompt_policy: GlobalPromptPolicy {
                 mode: SystemPromptMode::InheritGlobal,
                 preset: CompactString::const_new(""),
@@ -1364,7 +1338,6 @@ pub(crate) async fn openai_and_google_provider_scope_pools_always_lock_passthrou
                 PoolConfig {
                     id: CompactString::const_new("p_openai"),
                     provider_scope: ProviderScope::Openai,
-                    // Even if misconfigured with Official, Rust engine enforces passthrough!
                     system_prompt_mode: SystemPromptMode::Official,
                     members: vec![member_cfg("codex_vm:o1", NodeType::CodexVm, "o1", 1)],
                     ..Default::default()
@@ -1527,7 +1500,6 @@ pub(crate) async fn fallback_chain_stops_at_max_depth_three() {
         ..Default::default()
     };
 
-    // Occupy v1, v2, v3 (pools at depth 1, 2, 3)
     let mut leases = Vec::new();
     for i in 1..=3 {
         let mut r = base_req(
@@ -1542,7 +1514,6 @@ pub(crate) async fn fallback_chain_stops_at_max_depth_three() {
         leases.push(eng.acquire(r).await.unwrap().lease_id);
     }
 
-    // 4th request must NOT traverse to depth-4 pool p4!
     let mut r4 = base_req("f4", "p1", "m", ModelFamily::Claude, "sf4", None);
     r4.api_key_scope = scope;
     let err = eng.acquire(r4).await.err().unwrap();
@@ -1814,7 +1785,6 @@ pub(crate) async fn required_runtime_capabilities_filters_and_recovers_via_telem
         ..Default::default()
     });
 
-    // Strict KVM pool admits only the node with all required capabilities=true.
     let resp = eng
         .acquire(base_req(
             "r_kvm_1",
@@ -1837,7 +1807,6 @@ pub(crate) async fn required_runtime_capabilities_filters_and_recovers_via_telem
     assert_eq!(cap_excluded, vec!["claude_vm:missing", "claude_vm:partial"]);
     release_ok(&eng, &resp.lease_id);
 
-    // Legacy pool without required_runtime_capabilities admits highest-tier node regardless of caps.
     let legacy_resp = eng
         .acquire(base_req(
             "r_leg_1",
@@ -1852,7 +1821,6 @@ pub(crate) async fn required_runtime_capabilities_filters_and_recovers_via_telem
     assert_eq!(legacy_resp.selected_node.node_key, "claude_vm:missing");
     release_ok(&eng, &legacy_resp.lease_id);
 
-    // Single-node strict pool fails closed until telemetry reports required capabilities=true.
     let err = eng
         .acquire(base_req(
             "r_strict_fail",
@@ -1884,7 +1852,6 @@ pub(crate) async fn required_runtime_capabilities_filters_and_recovers_via_telem
         ExcludeReason::CapabilityMismatch
     );
 
-    // Telemetry upgrade enables admission without config_version bump.
     let upd = eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -2084,7 +2051,6 @@ pub(crate) async fn global_custom_prompt_mode_resolves_for_anthropic_and_blocks_
     release_ok(&eng, &r_openai.lease_id);
     release_ok(&eng, &r_gem.lease_id);
 
-    // Put v1 unschedulable so p_custom_inherit tries fallback -> must NOT cross to Official.
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -2189,8 +2155,6 @@ pub(crate) async fn builtin_virtual_pool_empty_members_returns_retryable_503_and
         ..Default::default()
     });
 
-    // 1. Authorized request to empty built-in __virtual_gemini__ returns retryable 503 PoolExhausted
-    //    (NOT non-retryable 403 PoolUnavailable) and fails fast without blocking in PoolAdmissionQueue.
     let mut r_virt = base_req(
         "req-virt-empty",
         "__virtual_gemini__",
@@ -2210,7 +2174,6 @@ pub(crate) async fn builtin_virtual_pool_empty_members_returns_retryable_503_and
         "empty virtual pool must fail fast with 503 instead of stalling in PoolAdmissionQueue"
     );
 
-    // 2. Unauthorized StrictPool caller hitting empty __virtual_gemini__ still gets 403 PoolForbidden.
     let mut r_unauth = base_req(
         "req-virt-unauth",
         "__virtual_gemini__",
@@ -2226,7 +2189,6 @@ pub(crate) async fn builtin_virtual_pool_empty_members_returns_retryable_503_and
     assert_eq!(err_unauth.code(), ErrorCode::PoolForbidden);
     assert_eq!(err_unauth.http_status_code(), 403);
 
-    // 3. Explicit custom empty pool preserves 403 PoolUnavailable contract.
     let err_custom = eng
         .acquire(base_req(
             "req-custom-empty",
@@ -2242,7 +2204,6 @@ pub(crate) async fn builtin_virtual_pool_empty_members_returns_retryable_503_and
     assert_eq!(err_custom.code(), ErrorCode::PoolUnavailable);
     assert_eq!(err_custom.http_status_code(), 403);
 
-    // 4. After sync_config populates an enabled gemini_env member, scheduling and PoolAdmissionQueue both work.
     let g1 = node_cfg(
         "gemini_env:g1",
         NodeType::GeminiEnv,
@@ -2282,7 +2243,6 @@ pub(crate) async fn builtin_virtual_pool_empty_members_returns_retryable_503_and
     let l1 = eng.acquire(r_ok1).await.unwrap();
     assert_eq!(l1.selected_node.node_key, "gemini_env:g1");
 
-    // Second concurrent request queues in PoolAdmissionQueue and wakes when l1 releases.
     let eng2 = Arc::clone(&eng);
     let mut r_ok2 = base_req(
         "req-virt-ok2",
@@ -2360,7 +2320,6 @@ pub(crate) async fn pool_allowed_models_golden_fixture_and_scheduler_enforcement
     }
     assert!(tier_checked >= 25 && match_checked >= 30);
 
-    // Anti-prefix regression on node model_allowlist
     assert!(model_matches_allowlist(
         &[CompactString::const_new("claude-sonnet-5")],
         "claude-sonnet-5"
@@ -2378,7 +2337,6 @@ pub(crate) async fn pool_allowed_models_golden_fixture_and_scheduler_enforcement
         "claude-opus-5.5"
     ));
 
-    // End-to-end admission + static pin enforcement for pool.allowed_models
     let eng = SchedulerEngine::new(EngineOptions::default());
     eng.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep1"),
@@ -2415,7 +2373,6 @@ pub(crate) async fn pool_allowed_models_golden_fixture_and_scheduler_enforcement
         ..Default::default()
     });
 
-    // Legacy model succeeds
     let ok_lease = eng
         .acquire(base_req(
             "req_leg_ok",
@@ -2430,7 +2387,6 @@ pub(crate) async fn pool_allowed_models_golden_fixture_and_scheduler_enforcement
     assert_eq!(ok_lease.selected_node.node_key, "claude_vm:vm1");
     release_ok(&eng, &ok_lease.lease_id);
 
-    // New >=5-5 model denied
     let denied = eng
         .acquire(base_req(
             "req_new_denied",
@@ -2445,7 +2401,6 @@ pub(crate) async fn pool_allowed_models_golden_fixture_and_scheduler_enforcement
         .unwrap();
     assert_eq!(denied.code(), ErrorCode::PoolExhausted);
 
-    // Static handoff filter (`request_matches_static_node`) must also enforce pool.allowed_models
     let static_member = member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 0);
     let static_node = node_cfg(
         "claude_vm:vm1",

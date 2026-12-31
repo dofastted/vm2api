@@ -14,6 +14,7 @@ import type { CommitResult } from '@/features/vm/credential-panel'
 import type { OpenaiQuotaPayload } from '@/features/vm/openai-credits'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 import { SiwcPanel } from '@/features/vm/siwc-panel'
+import { useVmPerms } from '@/features/vm/vm-perms'
 
 type CodexImportMode = 'oauth' | 'json' | 'siwc'
 
@@ -100,6 +101,7 @@ export function CodexCredentialPanel({
   onCommitted?: (data: CommitResult, vmId: string, what: string) => void
 }) {
   const qc = useQueryClient()
+  const perms = useVmPerms()
   const fileRef = useRef<HTMLInputElement>(null)
   const [picked, setMode] = useState<CodexImportMode>('oauth')
   // 一槽一号：已用 SIWC 上号的槽要先清除凭证，才能换别的方式。
@@ -257,7 +259,7 @@ export function CodexCredentialPanel({
         </>
       )}
       {mode === 'siwc' ? (
-        <SiwcPanel vm={vm} onCommitted={onCommitted} />
+        <SiwcPanel vm={vm} onCommitted={onCommitted} canToggle={perms.admin} />
       ) : mode === 'oauth' ? (
         linkReady ? (
           <div className='space-y-2'>

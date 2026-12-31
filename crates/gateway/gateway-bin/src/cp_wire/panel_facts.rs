@@ -1,16 +1,3 @@
-//! Live scheduler facts and control plane bridges (`node_penalty_map`, `kernel_fault_map`,
-//! `EngineSchedulerControl`, and `spawn_event_forwarder`), ported from `vm2d/src/wire/panel_facts.rs`
-//! onto `kin-gateway`'s shared `SchedulerEngine`, `GatewayStore`, `vm2_store::Store`, and
-//! `vm2-sched-helpers::dataplane::gemini`.
-//!
-//! Key adaptations for `vm2api`:
-//! - Zero `vm2-dataplane` and zero `vm2-gemini` imports;
-//! - Zero raw SQL DML (unrest penalty deletion goes through `vm2_store::Store::scheduler_pools()`
-//!   `delete_node_penalties`);
-//! - Real key authentication via `gateway_store::AuthStore::authenticate_api_key`;
-//! - Real key-pool access resolution over PG `scheduler_pools`, `key_pool_bindings`,
-//!   `scheduler_pool_members`, `VmStore` owners, and `gemini_owners` (replacing the old stub!).
-
 use crate::cp_wire::slots::ResyncCallback;
 use async_trait::async_trait;
 use gateway_store::{AuthStore as _, GatewayStore};
@@ -25,8 +12,6 @@ use vm2_slot::vm_file::{VmStore, scan_vm_records};
 fn num(v: f64) -> Value {
     vm2_panel::handlers::slots::js::num(v)
 }
-
-// ------------------------------------------------------------------------------ node penalties
 
 pub struct PenaltyRow {
     pub node_type: String,
@@ -56,7 +41,6 @@ pub struct NodePenalty {
 
 const PERMANENT_PENALTY_THRESHOLD_MS: f64 = 8e15;
 
-/// `activeNodePenalties(nowMs)`: collect active PG penalty rows overlaid with live engine cooldowns.
 pub fn active_node_penalties(
     rows: &[PenaltyRow],
     live: Option<&[LivePenaltyNode]>,
@@ -203,8 +187,6 @@ pub async fn node_penalty_map(
     penalty_values(&rows, Some(&live), now)
 }
 
-// ------------------------------------------------------------------------------ kernel faults
-
 pub fn kernel_fault_map(
     faults: &vm2_slotjobs::common::KernelFaults,
     records: &[Value],
@@ -216,10 +198,6 @@ pub fn kernel_fault_map(
         .collect()
 }
 
-// ------------------------------------------------------------------------------ scheduler control
-
-/// `SchedulerControl` over the shared `SchedulerEngine`, `GatewayStore`, `vm2_store::Store`,
-/// and `VmStore` (real key authentication + real pool access resolution + real explain & unrest).
 pub struct EngineSchedulerControl {
     pub engine: Arc<SchedulerEngine>,
     pub store: vm2_store::Store,
@@ -559,7 +537,6 @@ impl EngineSchedulerControl {
     }
 }
 
-/// Turn an engine `pool_exhausted` explain into the specific cause code Node reports.
 pub fn remap_exhausted_explain(
     r: &scheduler_proto::ExplainResponse,
     gemini_request: bool,
@@ -630,8 +607,6 @@ impl SchedulerControl for EngineSchedulerControl {
         serde_json::to_value(rec).ok()
     }
 
-    /// Authenticate a raw API key via `GatewayStore::auth` (same hash + owner status rules as the
-    /// data plane), returning the full PG API key row.
     async fn authenticate_key(&self, raw: &str) -> Option<Value> {
         let token = raw.trim();
         if token.is_empty() {
@@ -652,9 +627,6 @@ impl SchedulerControl for EngineSchedulerControl {
         self.api_key_by_id(&rec.id).await
     }
 
-    /// Real key-pool access resolution matching `key-scope.mjs:936` (`resolvePoolAccessForKey`)
-    /// over PG `scheduler_pools`, `key_pool_bindings`, `scheduler_pool_members`, slot owners, and
-    /// Gemini owners.
     async fn pool_access(
         &self,
         key: Option<&Value>,
@@ -772,13 +744,11 @@ impl SchedulerControl for EngineSchedulerControl {
             }
         }
 
-        // Determine target pool id: requested > default > first allowed.
         let target_pool_id = req_pool
             .clone()
             .or_else(|| default_pool.clone())
             .or_else(|| allowed_pool_ids.first().cloned());
 
-        // Legacy key without any pool binding and no requested pool -> legacy_scope pass-through.
         if !strict && target_pool_id.is_none() {
             if !req_model.is_empty()
                 && !allowed_models.is_empty()
@@ -808,7 +778,6 @@ impl SchedulerControl for EngineSchedulerControl {
             });
         }
 
-        // Strict pool mode requires at least one bound pool.
         let Some(pool_id) = target_pool_id else {
             return json!({
                 "ok": false,
@@ -820,7 +789,6 @@ impl SchedulerControl for EngineSchedulerControl {
             });
         };
 
-        // Check whether this key is allowed to access the requested pool.
         if !is_master
             && strict
             && !pool_id.starts_with("__virtual_")
@@ -836,7 +804,6 @@ impl SchedulerControl for EngineSchedulerControl {
             });
         }
 
-        // Validate key-level allowed_models.
         if !req_model.is_empty()
             && !allowed_models.is_empty()
             && !key_allows_model(&allowed_models, req_model)
@@ -852,7 +819,6 @@ impl SchedulerControl for EngineSchedulerControl {
             });
         }
 
-        // Virtual pools bypass named PG pool lookup.
         if pool_id.starts_with("__virtual_") {
             let pool_ref = json!({ "id": pool_id });
             return json!({
@@ -972,8 +938,6 @@ impl SchedulerControl for EngineSchedulerControl {
         json!(self.engine.health().config_version)
     }
 
-    /// Engine unrest + (leader only) PG penalty row cleanup via `vm2_store::Store::scheduler_pools()`
-    /// (zero raw SQL DML in `gateway-bin`).
     async fn unrest_node(
         &self,
         node_key: &str,
@@ -1006,8 +970,7 @@ impl SchedulerControl for EngineSchedulerControl {
                         tracing::warn!(node_key = %key, error = %e, "unrest_db_clear failed")
                     }
                 }
-                // Lifting a Claude / Codex ban by hand also undoes the automatic stop. A Gemini
-                // environment stays off until its own switch is turned on.
+                // Manual unban also clears auto-stop for Claude/Codex, but leaves Gemini envs off.
                 if res.ok && matches!(node_type, "claude_vm" | "codex_vm") {
                     match self
                         .store
@@ -1035,8 +998,6 @@ impl SchedulerControl for EngineSchedulerControl {
         Ok(out)
     }
 }
-
-// ------------------------------------------------------------------------------ event stream
 
 pub fn hub_event(ev: &scheduler_proto::SchedulerEvent) -> vm2_panel::streams::SchedulerEvent {
     vm2_panel::streams::SchedulerEvent {

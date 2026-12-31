@@ -1,16 +1,3 @@
-//! `kin-gateway fleet-services`: native port of `legacy/scripts/fleet-services.mjs`.
-//!
-//! Post-upgrade slot refresh. The work goes through the running server: only that process holds
-//! the cluster links.
-//!
-//! 1. wait until every node that hosts a slot has a ready link
-//! 2. wrap-cli sync: local slots take the new kernel / cli-node files, node slots move onto a
-//!    content-hashed image with the same payload
-//! 3. telemetry: publish the saved VM-native policy and await its acknowledgment
-//! 4. exit helpers running an older program are rebuilt one at a time
-//!
-//! `--reconcile` asks for the fleet reconcile instead of 2 to 4.
-
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -21,11 +8,9 @@ use super::panel_client::{ApiError, Gateway, millis, with_dotenv};
 const WAIT_MS: u64 = 120_000;
 const POLL_MS: u64 = 2_000;
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
-/// Node image builds stream the payload over SSH.
 const SYNC_TIMEOUT_MS: u64 = 30 * 60_000;
 
-/// Telemetry confirmation is not the upgrade: a CRAG that refuses or never acknowledges the
-/// launch policy leaves the slot runnable (#4404).
+/// Telemetry confirmation failures leave the slot runnable and do not fail the upgrade.
 const TELEMETRY_CONFIRMATION_CODES: [&str; 9] = [
     "telemetry_observation_unavailable",
     "crag_telemetry_apply_unavailable",
@@ -76,7 +61,6 @@ struct Cli {
     components: Vec<String>,
 }
 
-/// `None`: `--help`.
 fn parse(args: &[String], env: &SlotEnv) -> Result<Option<Cli>, String> {
     let mut cli = Cli {
         root: String::new(),
@@ -152,7 +136,6 @@ async fn post(
 ) -> Result<Value, String> {
     match gateway.post(path, body, timeout).await {
         Ok(data) => Ok(data),
-        // As the script: a report in `data` is read whatever the status, and its `ok` decides.
         Err(ApiError::Refused { data, .. }) if data.is_object() => Ok(data),
         Err(ApiError::Unanswered(why)) => Err(format!(
             "{path}: {why}; the gateway may still be working on it"
@@ -164,7 +147,6 @@ async fn post(
     }
 }
 
-/// Node ids of the slots, once the panel answers (503 while the gateway starts or hands over).
 async fn slot_node_ids(gateway: &Gateway, env: &SlotEnv) -> Result<Vec<String>, String> {
     const PATH: &str = "/api/panel/vms";
     let wait = millis(env, "KIN_FLEET_READY_WAIT_MS", WAIT_MS);
@@ -195,7 +177,6 @@ async fn slot_node_ids(gateway: &Gateway, env: &SlotEnv) -> Result<Vec<String>, 
     Ok(ids)
 }
 
-/// Node ids still not ready when the wait ends. The server reconnects them on its own.
 async fn wait_node_links(gateway: &Gateway, env: &SlotEnv, ids: &[String]) -> Vec<String> {
     const PATH: &str = "/api/panel/cluster/nodes";
     let deadline = tokio::time::Instant::now() + millis(env, "KIN_FLEET_LINK_WAIT_MS", WAIT_MS);
@@ -256,7 +237,6 @@ fn kernel_summary(report: &Value) -> Value {
     })
 }
 
-/// The report to print and whether the refresh succeeded.
 struct Done {
     report: Value,
     ok: bool,
@@ -318,8 +298,6 @@ fn refresh_outcome(mut report: Value, kernels: Value) -> Done {
     }
 }
 
-/// Adds the exit-helper refresh: every helper left on an older program is named, and a failed
-/// switch fails the upgrade.
 fn egress_outcome(mut done: Done, egress: Value) -> Done {
     if let Some(error) = egress["error"].as_str() {
         done.warnings
@@ -398,7 +376,6 @@ async fn execute(cli: &Cli, env: &SlotEnv) -> Result<Done, String> {
     let node_ids = slot_node_ids(&gateway, env).await?;
     if !node_ids.is_empty() && !(cli.reconcile && cli.dry_run) {
         let offline = wait_node_links(&gateway, env, &node_ids).await;
-        // Slots on these nodes fail below with node_not_ready; the rest still update.
         if !offline.is_empty() {
             eprintln!(
                 "[fleet-services] node link not ready: {}",
@@ -437,8 +414,7 @@ async fn execute(cli: &Cli, env: &SlotEnv) -> Result<Done, String> {
         timeout,
     )
     .await?;
-    // Last: the slots have their new files, and each switch cuts that exit's connections once.
-    // A lost answer must not lose the reports above.
+    // Run egress switch last so connection resets cannot drop the earlier slot/telemetry reports.
     let egress = post(
         &gateway,
         "/api/panel/proxies/refresh-helpers",
@@ -454,7 +430,6 @@ async fn execute(cli: &Cli, env: &SlotEnv) -> Result<Done, String> {
 }
 
 pub fn run(args: &[String]) -> i32 {
-    // `fleet-services --maintain …` is the older spelling of `vm-maintain …`.
     if args.iter().any(|a| a == "--maintain") {
         let rest: Vec<String> = args
             .iter()

@@ -24,17 +24,40 @@ use std::sync::{Arc, Mutex};
 pub(crate) const NOW_S: i64 = 1_760_000_000;
 const EXPIRES_S: i64 = NOW_S + 30 * 86_400;
 
+#[derive(Clone, Debug)]
+pub(crate) enum MockFault {
+    Network,
+    Http(u16, Option<&'static str>),
+}
+
 #[derive(Default)]
 struct State {
     slots: Vec<Value>,
     /// Slot license directories: vm id → permit.
     permits: BTreeMap<String, String>,
+    /// Slots holding a permit issued for a different controller (`license_binding_mismatch`).
+    foreign_permits: std::collections::BTreeSet<String>,
+    /// Slots whose permit directory is temporarily unreadable (C-01 guard).
+    unreadable_permits: std::collections::BTreeSet<String>,
+    /// Remote nodes currently unreachable.
+    offline_nodes: std::collections::BTreeSet<String>,
+    /// Published remote grants: `(kind, vm_id, force)` where kind is `"cluster"` or `"kvm"`.
+    published: Vec<(String, String, bool)>,
     offline: bool,
     slot_limit: u64,
     revision: u64,
+    expires_s: Option<i64>,
     roster: Vec<(String, RosterEntry)>,
     issued: u64,
     calls: Vec<String>,
+    /// `(action, host_id)` of every Authority call in order.
+    call_hosts: Vec<(String, String)>,
+    /// Host IDs owned by another machine: Authority rejects any request for them with 403 `auth_forbidden`.
+    forbidden_hosts: std::collections::HashSet<String>,
+    /// When true, every Authority call returns 403 `auth_forbidden` regardless of `host_id`.
+    reject_all_forbidden: bool,
+    /// Optional fault injected for all Authority calls (takes precedence over normal answer).
+    fault: Option<MockFault>,
 }
 
 pub(crate) struct World {
@@ -53,6 +76,25 @@ fn id(vm: &Value) -> String {
 /// `dataplane` is what the production host resolves: `crag`, or `wrap` for `cli-node`.
 pub(crate) fn slot(id: &str, dataplane: &str, status: &str, since: i64) -> Value {
     json!({ "id": id, "status": status, "dataplane": dataplane, "since": since })
+}
+
+/// A remote cluster node slot (`runtime_type`: `"docker"` or `"kvm"`).
+pub(crate) fn node_slot(
+    id: &str,
+    node_id: &str,
+    runtime_type: &str,
+    dataplane: &str,
+    status: &str,
+    since: i64,
+) -> Value {
+    json!({
+        "id": id,
+        "node_id": node_id,
+        "runtime": { "type": runtime_type },
+        "status": status,
+        "dataplane": dataplane,
+        "since": since,
+    })
 }
 
 impl World {
@@ -128,10 +170,86 @@ impl World {
         self.state().offline = offline;
     }
 
+    pub(crate) fn forbid_host(&self, host_id: &str) {
+        self.state().forbidden_hosts.insert(host_id.to_string());
+    }
+
+    pub(crate) fn reject_all_forbidden(&self, reject: bool) {
+        self.state().reject_all_forbidden = reject;
+    }
+
+    pub(crate) fn set_fault(&self, fault: Option<MockFault>) {
+        self.state().fault = fault;
+    }
+
+    pub(crate) fn set_expires_s(&self, expires_s: Option<i64>) {
+        self.state().expires_s = expires_s;
+    }
+
+    pub(crate) fn call_hosts(&self) -> Vec<(String, String)> {
+        self.state().call_hosts.clone()
+    }
+
+    pub(crate) fn clear_calls(&self) {
+        let mut s = self.state();
+        s.calls.clear();
+        s.call_hosts.clear();
+    }
+
     pub(crate) fn set_status(&self, vm: &str, status: &str) {
         for v in self.state().slots.iter_mut().filter(|v| v["id"] == vm) {
             v["status"] = status.into();
         }
+    }
+
+    pub(crate) fn set_node_offline(&self, node_id: &str, offline: bool) {
+        let mut s = self.state();
+        if offline {
+            s.offline_nodes.insert(node_id.into());
+        } else {
+            s.offline_nodes.remove(node_id);
+        }
+    }
+
+    pub(crate) fn remove_slot(&self, vm: &str) {
+        let mut s = self.state();
+        s.slots.retain(|v| v["id"] != vm);
+        s.permits.remove(vm);
+        s.foreign_permits.remove(vm);
+        s.unreadable_permits.remove(vm);
+    }
+
+    pub(crate) fn set_migrating(&self, vm: &str, migrating: bool) {
+        for v in self.state().slots.iter_mut().filter(|v| v["id"] == vm) {
+            if migrating {
+                v["slot_migration"] = json!({ "status": "running" });
+            } else if let Some(o) = v.as_object_mut() {
+                o.remove("slot_migration");
+            }
+        }
+    }
+
+    pub(crate) fn set_foreign_permit(&self, vm: &str) {
+        let mut s = self.state();
+        s.permits.remove(vm);
+        s.foreign_permits.insert(vm.into());
+    }
+
+    pub(crate) fn set_unreadable_permit(&self, vm: &str, unreadable: bool) {
+        let mut s = self.state();
+        if unreadable {
+            s.unreadable_permits.insert(vm.into());
+        } else {
+            s.unreadable_permits.remove(vm);
+        }
+    }
+
+    pub(crate) fn published(&self) -> Vec<(String, String, bool)> {
+        self.state().published.clone()
+    }
+
+    pub(crate) fn clear_published(&self) {
+        self.state().published.clear();
     }
 
     pub(crate) fn slots(&self) -> Vec<Value> {
@@ -183,6 +301,7 @@ impl State {
         if self.slot_limit == 0 {
             return json!({});
         }
+        let expires = self.expires_s.unwrap_or(EXPIRES_S);
         let roster: Vec<Value> = self
             .roster
             .iter()
@@ -190,15 +309,19 @@ impl State {
             .collect();
         let code = json!({
             "revision": self.revision, "slot_limit": self.slot_limit,
-            "expires_at": EXPIRES_S, "roster": roster,
+            "expires_at": expires, "roster": roster,
         });
         json!({
             "entitlement": code.to_string(), "revision": self.revision,
-            "expires_at": EXPIRES_S, "slot_limit": self.slot_limit,
+            "expires_at": expires, "slot_limit": self.slot_limit,
         })
     }
 
     fn answer(&mut self, action: &str, body: &Value) -> Result<Value, (u16, &'static str)> {
+        let host_id = body["host_id"].as_str().unwrap_or("");
+        if self.reject_all_forbidden || self.forbidden_hosts.contains(host_id) {
+            return Err((403, "auth_forbidden"));
+        }
         match action {
             "bind" => {
                 if self.roster.len() as u64 >= self.slot_limit {
@@ -229,6 +352,14 @@ impl State {
                 self.revision += 1;
                 Ok(self.rights())
             }
+            "claim-by-order" | "redeem" => {
+                if self.slot_limit == 0 {
+                    self.slot_limit = 2;
+                }
+                self.revision += 1;
+                Ok(self.rights())
+            }
+            "recover" => Ok(json!({ "recovered": true })),
             _ => Ok(self.rights()),
         }
     }
@@ -247,6 +378,26 @@ impl Fetch for World {
                 Some(m) => format!("{action}:{m}"),
                 None => action.clone(),
             });
+            s.call_hosts.push((
+                action.clone(),
+                body["host_id"].as_str().unwrap_or("").to_string(),
+            ));
+            if let Some(fault) = s.fault.clone() {
+                return match fault {
+                    MockFault::Network => Err(FetchError::Connect("network unreachable".into())),
+                    MockFault::Http(status, code) => {
+                        let reply = match code {
+                            Some(c) => json!({ "ok": false, "error": { "code": c } }),
+                            None => json!({ "ok": false }),
+                        };
+                        Ok(FetchResponse {
+                            status,
+                            headers: vec![("content-type".into(), "application/json".into())],
+                            body: reply.to_string().into_bytes(),
+                        })
+                    }
+                };
+            }
             let (status, reply) = if s.offline {
                 (503, json!({}))
             } else {
@@ -277,18 +428,40 @@ impl SubscriptionHost for World {
     fn is_cli_node_slot(&self, vm: &Value) -> bool {
         vm["dataplane"] == "wrap"
     }
-    fn publish_kvm_binding<'a>(&'a self, _: &'a Value, _: bool) -> BoxFut<'a, CragResult<bool>> {
-        unimplemented!()
+    fn publish_kvm_binding<'a>(
+        &'a self,
+        vm: &'a Value,
+        force: bool,
+    ) -> BoxFut<'a, CragResult<bool>> {
+        let vm_id = id(vm);
+        let node = vm.get("node_id").and_then(Value::as_str).map(str::to_owned);
+        Box::pin(async move {
+            let mut s = self.state();
+            if node.as_deref().is_some_and(|n| s.offline_nodes.contains(n)) {
+                return Err(crate::error::CragError::new("node_not_ready", 503));
+            }
+            s.published.push(("kvm".into(), vm_id, force));
+            Ok(true)
+        })
     }
     fn block_kvm_binding<'a>(&'a self, _: &'a Value) -> BoxFut<'a, CragResult<bool>> {
-        unimplemented!()
+        Box::pin(async { Ok(true) })
     }
     fn publish_cluster_binding<'a>(
         &'a self,
-        _: &'a Value,
-        _: bool,
+        vm: &'a Value,
+        force: bool,
     ) -> BoxFut<'a, CragResult<bool>> {
-        unimplemented!()
+        let vm_id = id(vm);
+        let node = vm.get("node_id").and_then(Value::as_str).map(str::to_owned);
+        Box::pin(async move {
+            let mut s = self.state();
+            if node.as_deref().is_some_and(|n| s.offline_nodes.contains(n)) {
+                return Err(crate::error::CragError::new("node_not_ready", 503));
+            }
+            s.published.push(("cluster".into(), vm_id, force));
+            Ok(true)
+        })
     }
     fn hold_publications(&self) -> Box<dyn FnOnce() + Send> {
         Box::new(|| {})
@@ -305,16 +478,32 @@ impl SubscriptionHost for World {
     }
     fn runtime_snapshot(&self, _: SnapshotArgs) -> BoxFut<'_, CragResult<RuntimeSnapshot>> {
         Box::pin(async {
-            let vms = self.slots();
+            let (vms, offline_nodes) = {
+                let s = self.state();
+                (s.slots.clone(), s.offline_nodes.clone())
+            };
             Ok(RuntimeSnapshot {
                 vms: vms
                     .iter()
                     .map(|v| {
-                        let entry = RuntimeEntry {
-                            state: v["status"].as_str().unwrap().into(),
-                            stopped_confirmed: v["status"] == "stopped",
-                            non_crag_confirmed: v["dataplane"] != "crag",
-                            ..RuntimeEntry::default()
+                        let node_down = v
+                            .get("node_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|n| offline_nodes.contains(n));
+                        let entry = if node_down {
+                            RuntimeEntry {
+                                state: "unknown".into(),
+                                stopped_confirmed: false,
+                                non_crag_confirmed: false,
+                                ..RuntimeEntry::default()
+                            }
+                        } else {
+                            RuntimeEntry {
+                                state: v["status"].as_str().unwrap().into(),
+                                stopped_confirmed: v["status"] == "stopped",
+                                non_crag_confirmed: v["dataplane"] != "crag",
+                                ..RuntimeEntry::default()
+                            }
                         };
                         (id(v), entry)
                     })
@@ -324,7 +513,18 @@ impl SubscriptionHost for World {
         })
     }
     fn confirm_reclaimable_stop<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, bool> {
-        Box::pin(async { self.vm(&id(vm))["status"] == "stopped" })
+        let vm_id = id(vm);
+        Box::pin(async move {
+            let s = self.state();
+            let Some(v) = s.slots.iter().find(|v| v["id"] == vm_id) else {
+                return false;
+            };
+            let node_down = v
+                .get("node_id")
+                .and_then(Value::as_str)
+                .is_some_and(|n| s.offline_nodes.contains(n));
+            !node_down && v["status"] == "stopped"
+        })
     }
 }
 
@@ -346,7 +546,17 @@ impl LicenseBackend for World {
     }
     /// Valid while the stored roster names the slot's permit.
     fn get_license(&self, vm: &Value, _: bool) -> LicenseView {
-        let permit = self.state().permits.get(&id(vm)).map(|p| digest(p));
+        let vm_id = id(vm);
+        let (permit, foreign) = {
+            let s = self.state();
+            (
+                s.permits.get(&vm_id).map(|p| digest(p)),
+                s.foreign_permits.contains(&vm_id),
+            )
+        };
+        if foreign {
+            return LicenseView::failure(&vm_id, "license_binding_mismatch");
+        }
         let roster = std::fs::read_to_string(&self.entitlement_file)
             .ok()
             .and_then(|c| Self::claims(&c, ""));
@@ -354,7 +564,7 @@ impl LicenseBackend for World {
             (Some(p), Some(c)) if c.roster().iter().any(|e| e.permit_sha256 == p) => {
                 LicenseView(json!({ "valid": true, "scope": "host" }))
             }
-            _ => LicenseView::failure(&id(vm), "license_required"),
+            _ => LicenseView::failure(&vm_id, "license_required"),
         }
     }
     fn prepare_binding(&self, vm: &Value, _: bool) -> Result<String, LicenseError> {
@@ -366,7 +576,10 @@ impl LicenseBackend for World {
         permit: &str,
         _: &ActivateOpts,
     ) -> Result<LicenseView, LicenseError> {
-        self.state().permits.insert(id(vm), permit.into());
+        let vm_id = id(vm);
+        let mut s = self.state();
+        s.foreign_permits.remove(&vm_id);
+        s.permits.insert(vm_id, permit.into());
         Ok(LicenseView(json!({ "valid": true, "scope": "host" })))
     }
     fn release_candidate(
@@ -375,7 +588,15 @@ impl LicenseBackend for World {
         _: Option<&str>,
         _: bool,
     ) -> Result<Option<String>, LicenseError> {
-        Ok(self.state().permits.get(&id(vm)).map(|p| digest(p)))
+        let vm_id = id(vm);
+        let s = self.state();
+        if s.unreadable_permits.contains(&vm_id) {
+            return Err(LicenseError::invalid());
+        }
+        if s.foreign_permits.contains(&vm_id) {
+            return Err(LicenseError::new("license_binding_mismatch"));
+        }
+        Ok(s.permits.get(&vm_id).map(|p| digest(p)))
     }
     fn remove_reclaimed_permit(&self, vm: &Value, permit: &str) -> CragResult<bool> {
         let mut s = self.state();
@@ -388,7 +609,16 @@ impl LicenseBackend for World {
     fn host_package_digest(&self) -> CragResult<String> {
         Ok("c".repeat(64))
     }
-    fn standard_enrollment(&self, _: &TargetIds, _: bool) -> CragResult<Map<String, Value>> {
-        Ok(Map::new())
+    fn standard_enrollment(&self, ids: &TargetIds, _: bool) -> CragResult<Map<String, Value>> {
+        let mut m = Map::new();
+        m.insert(
+            "payload_key_id".into(),
+            Value::String(ids.payload_key_id.clone()),
+        );
+        m.insert(
+            "issuer_public_key_id".into(),
+            Value::String(ids.issuer_id.clone()),
+        );
+        Ok(m)
     }
 }

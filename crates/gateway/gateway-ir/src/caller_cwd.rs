@@ -1,9 +1,3 @@
-//! Single-source-of-truth inbound `caller_cwd` extraction and validation.
-//!
-//! Kept in exact 1:1 parity with Node `legacy/node/src/lib/identity/cwd-mapping.mjs`
-//! (`validateCallerCwd` / `detectCallerCwdFromBody`) and CRAG `validate_caller_cwd`,
-//! verified by the shared golden fixture `test/fixtures/caller-cwd-parity.json`.
-
 use crate::draft::AttemptDraft;
 use crate::model::{DirectivePos, FlatBlock};
 use regex::Regex;
@@ -46,21 +40,16 @@ static RE_WORKING_DIR: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid working dir regex")
 });
 
-/// A bare `cwd:` key (any case, optional `-`/`*` bullet), as CRAG `split_fact_line` reads it.
 static RE_BARE_CWD_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:[-*][ \t]*)?cwd:[ \t]*(.+)$").expect("valid bare cwd regex")
 });
 
-/// A Markdown fence opener/closer: 3+ backticks or tildes (CommonMark), returning its char/length.
 fn code_fence(line: &str) -> Option<(char, usize)> {
     let ch = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
     let len = line.chars().take_while(|&c| c == ch).count();
     (len >= 3).then_some((ch, len))
 }
 
-/// Lowest tier (vm2api#4806): a bare `cwd:` line, only inside an exact `# Environment` section or
-/// a closed `<env>…</env>` block and never inside a Markdown code fence, so prose, YAML or a
-/// pasted example `cwd:` never becomes the working directory.
 fn extract_bare_env_cwd(text: &str) -> Option<String> {
     let lines: Vec<&str> = text
         .split('\n')
@@ -71,7 +60,6 @@ fn extract_bare_env_cwd(text: &str) -> Option<String> {
     let mut in_tag = false;
     for (i, &line) in lines.iter().enumerate() {
         if let Some((ch, len)) = fence {
-            // An unclosed fence runs to the end of the text.
             if code_fence(line).is_some_and(|(c, l)| c == ch && l >= len)
                 && line.trim_start_matches(ch).is_empty()
             {
@@ -89,7 +77,6 @@ fn extract_bare_env_cwd(text: &str) -> Option<String> {
             continue;
         }
         if line.eq_ignore_ascii_case("<env>") {
-            // Only a block with its own `</env>` (before any heading or fence) counts.
             in_tag = lines[i + 1..]
                 .iter()
                 .take_while(|l| !l.starts_with('#') && code_fence(l).is_none())
@@ -120,16 +107,6 @@ fn is_internal_probe_or_sandbox_cwd(normalized: &str) -> bool {
         .any(|marker| lower_fwd.contains(marker))
 }
 
-/// Validates and normalizes a caller-supplied working directory path.
-///
-/// Rules (aligned 1:1 with CRAG `validate_caller_cwd` and Node `validateCallerCwd`):
-/// - Trims leading/trailing ASCII spaces (`' '`), rejects empty or > 512 UTF-8 bytes.
-/// - Rejects control chars, `<`, `>`, Unicode line/paragraph separators, and HTML entities.
-/// - Requires an absolute path: Unix `/...`, Windows drive `C:\...` or `C:/...`, or UNC
-///   `\\server\share...` (with non-empty, non-`.`/`..` server and share and no `"|?*:`).
-/// - Trims trailing path separators while preserving root (`/` or `C:\` / `C:/`).
-/// - Rejects internal probe/sandbox paths (`crag-selfprobe-`, `shm-w`, `shm-egress-`,
-///   `shm-sess-`, `/run/kin/work`, `.crag-sessions`, `/var/lib/kin-slot`).
 pub fn validate_caller_cwd(raw: &str) -> Option<String> {
     let value = raw.trim_matches(' ');
     if value.is_empty() || value.len() > MAX_CALLER_CWD_BYTES {
@@ -186,7 +163,6 @@ pub fn validate_caller_cwd(raw: &str) -> Option<String> {
     Some(normalized)
 }
 
-/// Canonical target/caller OS path family used for cross-OS `caller_cwd` virtualization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum CwdOsFamily {
     Linux,
@@ -195,7 +171,6 @@ pub enum CwdOsFamily {
 }
 
 impl CwdOsFamily {
-    /// Parses `os_family` / platform strings (`linux`, `darwin`/`macos`/`osx`, `win32`/`windows`/`win`).
     pub fn from_str_lossy(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "linux" => Some(Self::Linux),
@@ -222,14 +197,6 @@ impl CwdOsFamily {
     }
 }
 
-/// Detects the unmistakable OS path family of a validated working directory path.
-///
-/// - Windows drive (`C:\...`, `C:/...`) or UNC (`\\server\share...`) -> `Some(CwdOsFamily::Win32)`
-/// - macOS paths (`/Users/...`, `/Volumes/...`, `/Applications/...`, `/Library/...`,
-///   `/private/var/...`, `/private/tmp/...`) -> `Some(CwdOsFamily::Darwin)`
-/// - Linux paths (`/home/...`, `/root`, `/srv/...`, `/mnt/...`, `/proc/...`, `/sys/...`) ->
-///   `Some(CwdOsFamily::Linux)`
-/// - OS-neutral POSIX paths (e.g. `/workspace/repo`, `/opt/app`, `/tmp/demo`) -> `None`.
 pub fn detect_cwd_os_family(path: &str) -> Option<CwdOsFamily> {
     let normalized = validate_caller_cwd(path)?;
     let bytes = normalized.as_bytes();
@@ -270,9 +237,6 @@ pub fn detect_cwd_os_family(path: &str) -> Option<CwdOsFamily> {
     None
 }
 
-/// True when `caller_cwd` has an OS path family incompatible with `target_os`
-/// (e.g., macOS `/Users/...` or Windows `C:\...` targeting a Linux slot, Linux `/home/...`
-/// targeting a virtual `darwin`/`win32` slot, or any Unix `/...` targeting a `win32` slot).
 pub fn cwd_mismatches_target_os(caller_cwd: &str, target_os: CwdOsFamily) -> bool {
     let Some(normalized) = validate_caller_cwd(caller_cwd) else {
         return false;
@@ -333,10 +297,6 @@ fn sanitize_project_slug(caller_cwd: &str) -> String {
     }
 }
 
-/// Automatically derives a slot-compatible virtual workspace path
-/// `<effective_slot_work_root>/<project_slug>` when `caller_cwd` mismatches `target_os`.
-///
-/// Returns `None` when `caller_cwd` is invalid or already compatible with `target_os`.
 pub fn derive_cross_os_virtual_cwd(
     caller_cwd: &str,
     target_os: CwdOsFamily,
@@ -372,13 +332,6 @@ pub fn derive_cross_os_virtual_cwd(
     validate_caller_cwd(&derived)
 }
 
-/// Extracts and validates the caller's working directory across ordered text slices using
-/// strict 4-tier precedence:
-/// 1. `<cwd>...</cwd>`
-/// 2. `Primary working directory:`
-/// 3. `Current working directory:`
-/// 4. `Working directory:`
-/// 5. bare `cwd:` inside `# Environment` / `<env>` only
 pub fn extract_caller_cwd_from_texts(texts: &[&str]) -> Option<String> {
     let patterns: [&Regex; 4] = [
         &RE_CWD_TAG,
@@ -400,13 +353,7 @@ pub fn extract_caller_cwd_from_texts(texts: &[&str]) -> Option<String> {
     texts.iter().find_map(|text| extract_bare_env_cwd(text))
 }
 
-/// Extracts the real inbound caller working directory from an [`AttemptDraft`] BEFORE
-/// downstream builders strip `# Environment` / `system[]`.
-///
-/// Scans:
-/// 1. Leading directives (`system[]`)
-/// 2. Non-leading directives (`role: "system"` / `role: "developer"` / extracted `# Environment`)
-/// 3. Text items before the first `assistant` item (`user` / `<system-reminder>`)
+/// Must run before downstream builders strip `# Environment` / `system[]`.
 pub fn extract_caller_cwd_from_draft(draft: &AttemptDraft) -> Option<String> {
     let mut texts: Vec<&str> = Vec::new();
     for dir in draft.directives() {
@@ -456,8 +403,6 @@ fn push_content_texts<'a>(val: &'a Value, out: &mut Vec<&'a str>) {
     }
 }
 
-/// Extracts the real inbound caller working directory from a raw Anthropic JSON request body
-/// (`system` + `role: "system"`/`"developer"` messages + pre-first-`assistant` messages).
 pub fn extract_caller_cwd_from_json_body(body: &Value) -> Option<String> {
     let obj = body.as_object()?;
     let mut texts: Vec<&str> = Vec::new();

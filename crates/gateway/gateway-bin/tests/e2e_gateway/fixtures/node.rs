@@ -1,6 +1,3 @@
-//! A slot control plane with two cluster nodes that exist only as an SSH session answering the
-//! node scripts and the Docker API.
-
 use super::TempDir;
 use super::pg::TestPg;
 use gateway_bin::codex_supervisor::CodexKernelSupervisor;
@@ -27,11 +24,8 @@ use vm2_slot::vm_file::{VmWriteHook, set_process_write_hook};
 
 pub(crate) const GENERATION: &str = "gen-1";
 
-/// Created containers: name to the create body.
 type Containers = Mutex<BTreeMap<String, Value>>;
 
-/// The process-wide record write hook as it was before a rig installed its own. One rig at a
-/// time: rigs that overlap would put back each other's.
 struct WriteHook {
     previous: Option<Arc<dyn VmWriteHook>>,
     _turn: tokio::sync::MutexGuard<'static, ()>,
@@ -54,7 +48,6 @@ impl Drop for WriteHook {
     }
 }
 
-/// SFTP that accepts every write.
 struct FakeSftp;
 
 fn done<'a, T: Send + 'a>(value: T) -> BoxFut<'a, Result<T, SftpError>> {
@@ -105,8 +98,6 @@ impl Sftp for FakeSftp {
 pub(crate) struct FakeNode {
     conn_id: u64,
     containers: Arc<Containers>,
-    /// Awaited while a slot start prepares its directory: after the start took its exit from the
-    /// pool, before it reads the IPv6 switch.
     pub(crate) during_prepare: Mutex<Option<BoxFut<'static, ()>>>,
 }
 
@@ -120,7 +111,6 @@ impl FakeNode {
     }
 }
 
-/// Exit status and stdout of one node script.
 fn script_answer(command: &str) -> (i64, String) {
     if command.contains("BOUND_GEN") {
         (0, format!("BOUND_GEN:{GENERATION}\n"))
@@ -129,7 +119,6 @@ fn script_answer(command: &str) -> (i64, String) {
     } else if command.contains("uname -s") {
         (0, "0\n0\n/root\nsudo\nLinux\n".into())
     } else if command.contains("exit 3") {
-        // Reading or hashing a remote file: there is none yet.
         (3, String::new())
     } else {
         (0, String::new())
@@ -189,7 +178,6 @@ impl SshSession for FakeNode {
     fn close(&self) {}
 }
 
-/// One Docker API request per connection.
 async fn serve_docker(mut io: DuplexStream, containers: Arc<Containers>) {
     let mut request = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -283,8 +271,6 @@ fn docker_answer(method: &str, target: &str, sent: Value, containers: &Container
     }
 }
 
-/// The slot plane of a leader with nodes `node-a` and `node-b`, and one slot on `node-a` whose
-/// exit is the IPv6 proxy `px6`.
 pub(crate) struct NodeRig {
     pub(crate) plane: SlotPlane,
     pub(crate) engine: Arc<SchedulerEngine>,
@@ -298,14 +284,12 @@ pub(crate) struct NodeRig {
 }
 
 impl NodeRig {
-    /// `None` without a test database. `slot` is merged over the common record fields.
     pub(crate) async fn open(tag: &str, id: &str, slot: Value) -> Option<Self> {
         use vm2_store::migrations::{LockScope, MigrateOptions, MigrationSource, apply_migrations};
 
         let write_hook = WriteHook::take().await;
         let pg = TestPg::open(tag).await?;
         let tmp = TempDir::new(tag);
-        // Unix socket paths are short; the default temp directory may not be.
         let sockets = TempDir {
             path: PathBuf::from(format!("/tmp/kn6-{}-{tag}", std::process::id())),
         };
@@ -348,7 +332,6 @@ impl NodeRig {
             .unwrap();
         drop(client);
 
-        // The slot image is named after these programs; a node accepts only linux/amd64 ones.
         let mut elf = vec![0u8; 64];
         elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
         elf[18] = 62;
@@ -454,14 +437,12 @@ impl NodeRig {
         })
     }
 
-    /// The panel's IPv6 switch.
     pub(crate) async fn set_ipv6(&self, on: bool) {
         let patch = JsObject::new().with("ipv6_enabled", on);
         let mut ctl = self.plane.proxies.ctl.lock().await;
         ctl.pool.update_config(&patch).unwrap();
     }
 
-    /// Takes the pool lock and keeps it for `time`; ready once the lock is taken.
     pub(crate) fn hold_pool(&self, time: Duration) -> BoxFut<'static, ()> {
         let proxies = self.plane.proxies.clone();
         Box::pin(async move {
