@@ -1484,8 +1484,12 @@ impl FailoverRunner {
                         calibrated_tokens = rej.calibrated_tokens,
                         threshold_tokens = rej.threshold_tokens,
                         max_context_tokens = rej.max_context_tokens,
+                        calibration_ready = rej.calibration_ready,
                         calibration_factor = rej.calibration_factor,
                         calibration_samples = rej.calibration_samples,
+                        calibration_small_samples = rej.calibration_small_samples,
+                        calibration_scope = rej.calibration_scope,
+                        calibration_min_raw_tokens = rej.calibration_min_raw_tokens,
                         limit_source = rej.limit_source,
                         "local pre-dispatch context limit guard rejected oversized request"
                     );
@@ -1976,15 +1980,21 @@ impl FailoverRunner {
         };
         let raw_tokens =
             gateway_proto::estimate_calibrated_flat_input_tokens_for_family(&parsed, est_family);
-        let canonical = crate::context_limit::resolve_canonical_model_for_calibration(
-            model_family,
-            parsed.facts.requested_model.as_str(),
-            &ctx.headers,
-            self.model_context_window.get().map(Arc::as_ref),
+        let routing_snap = self.fleet_store().routing();
+        let (canonical, large_min_raw) =
+            crate::context_limit::resolve_count_tokens_calibration_params(
+                model_family,
+                parsed.facts.requested_model.as_str(),
+                &ctx.headers,
+                self.model_context_window.get().map(Arc::as_ref),
+                &routing_snap.raw,
+            );
+        let cal = self.context_calibration().lookup_for_count_tokens(
+            canonical.as_str(),
+            ctx.api_key.id.as_str(),
+            raw_tokens,
+            large_min_raw,
         );
-        let cal = self
-            .context_calibration()
-            .lookup(canonical.as_str(), ctx.api_key.id.as_str());
         let tokens = if cal.ready {
             ((raw_tokens as f64) * cal.factor).round().max(1.0) as u64
         } else {

@@ -884,9 +884,14 @@ pub(super) async fn anthropic_over_1m_context_rejected_locally_before_dispatch_w
         ..ApiKeyAuthRecord::default()
     };
     for _ in 0..crate::context_limit::MIN_MODEL_CALIBRATION_SAMPLES {
-        runner
-            .context_calibration()
-            .record("claude-sonnet-5-5", "seed", 10_000, 10_000);
+        runner.context_calibration().record_sample(
+            "claude-sonnet-5-5",
+            "seed",
+            200_000,
+            200_000,
+            145_500,
+            false,
+        );
     }
 
     let huge_body = Bytes::from(
@@ -1048,7 +1053,7 @@ pub(super) async fn pre_dispatch_context_limit_uses_per_model_window_and_formats
         for _ in 0..crate::context_limit::MIN_MODEL_CALIBRATION_SAMPLES {
             runner
                 .context_calibration()
-                .record(model_id, "seed", 10_000, 10_000);
+                .record_sample(model_id, "seed", 200_000, 200_000, 145_500, false);
         }
     }
 
@@ -1736,9 +1741,14 @@ pub(super) async fn pre_dispatch_context_limit_bypasses_shrinking_context_manage
     let mut headers = HeaderMap::new();
     headers.insert("x-session-id", HeaderValue::from_static("sess-ctx-mgmt"));
     for _ in 0..crate::context_limit::MIN_MODEL_CALIBRATION_SAMPLES {
-        runner
-            .context_calibration()
-            .record("claude-haiku-4-5-20251001", "seed", 10_000, 10_000);
+        runner.context_calibration().record_sample(
+            "claude-haiku-4-5-20251001",
+            "seed",
+            200_000,
+            200_000,
+            29_100,
+            false,
+        );
     }
 
     let huge_over_200k = "alpha beta gamma delta 1234567890 中文测试 ".repeat(28_000);
@@ -2197,8 +2207,8 @@ pub(super) async fn pre_dispatch_context_limit_runtime_calibration_observe_mode_
                                     req.into_body().collect().await.unwrap().to_bytes();
                                 let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
                                 let body_str = String::from_utf8_lossy(&body_bytes);
-                                // Simulate an upstream 400 overflow on request #8 to verify 400-based calibration.
-                                let (status, resp_bytes) = if n == 8 {
+                                // Simulate an upstream 400 overflow on request #16 to verify 400-based calibration.
+                                let (status, resp_bytes) = if n == 16 {
                                     (
                                         StatusCode::BAD_REQUEST,
                                         Bytes::from_static(
@@ -2206,12 +2216,15 @@ pub(super) async fn pre_dispatch_context_limit_runtime_calibration_observe_mode_
                                         ),
                                     )
                                 } else {
-                                    // Real token count is ~1.2x the raw estimate (~12,000 for our 10k calibration prompt,
-                                    // or 196,000 for our large prompt).
-                                    let real_in = if body_str.len() > 200_000 {
+                                    // Small prompts (~10k raw, ~48KB) carry +5k fixed overhead (~15k real = 1.5x);
+                                    // Large calibration prompts (~40k raw, ~192KB) have ~1.2x (~48k real);
+                                    // Near-limit prompts (>400KB) have 196k real.
+                                    let real_in = if body_str.len() > 400_000 {
                                         196_000u64
+                                    } else if body_str.len() > 120_000 {
+                                        48_000u64
                                     } else {
-                                        12_000u64
+                                        15_000u64
                                     };
                                     let json_body = format!(
                                         r#"{{"id":"msg_cal_{n}","type":"message","role":"assistant","model":"claude-haiku-4-5-20251001","content":[{{"type":"text","text":"ok"}}],"stop_reason":"end_turn","usage":{{"input_tokens":{real_in},"output_tokens":16}}}}"#
@@ -2321,21 +2334,66 @@ pub(super) async fn pre_dispatch_context_limit_runtime_calibration_observe_mode_
             ed["context_limit_observe"]["effective_action"],
             "observe_uncalibrated"
         );
+        assert_eq!(ed["context_limit_observe"]["calibration_ready"], false);
+        assert_eq!(
+            ed["context_limit_observe"]["calibration_scope"],
+            "uncalibrated_large"
+        );
+        assert_eq!(ed["context_limit_observe"]["calibration_samples"], 0);
+        assert_eq!(ed["context_limit_observe"]["calibration_small_samples"], 0);
+        assert_eq!(
+            ed["context_limit_observe"]["calibration_min_raw_tokens"],
+            29_100
+        );
         assert_eq!(ed["context_limit_observe"]["would_block"], true);
         assert_eq!(ed["context_limit_observe"]["upstream_real_tokens"], 196_000);
     }
 
-    // 2. Feed 6 more 200s (~10k raw -> 12k real = 1.2x) + 1 upstream 400 (#8, ~170k raw -> 215k real = ~1.26x).
-    let cal_text = "alpha beta gamma delta 12345 ".repeat(1_650); // ~10k raw tokens
-    let cal_body = Bytes::from(
+    // 1b. Feed 8 small requests (~10k raw < 29.1k large floor) with +5k fixed overhead (1.5x).
+    //     These must NEVER activate blocking calibration, even after 8 samples!
+    let small_text = "alpha beta gamma delta 12345 ".repeat(1_650); // ~10k raw tokens
+    let small_body = Bytes::from(
         serde_json::to_vec(&serde_json::json!({
             "model": "claude-haiku-4-5-20251001",
             "max_tokens": 1024,
-            "messages": [{ "role": "user", "content": &cal_text }]
+            "messages": [{ "role": "user", "content": &small_text }]
         }))
         .unwrap(),
     );
-    for idx in 2..=7 {
+    for idx in 2..=9 {
+        let out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::from(format!("req_small_{idx}")),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: small_body.clone(),
+                api_key: key.clone(),
+                client_ip: None,
+                device_id: None,
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(r) = out else {
+            panic!("expected 200 on small turn {idx}");
+        };
+        assert_eq!(r.status, StatusCode::OK);
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 9);
+
+    // 2. Feed 6 large 200s (~40k raw >= 29.1k -> 48k real = 1.2x) + 1 upstream 400 (#16, ~170k raw -> 215k real).
+    //    Together with request #1 (large ~205k raw), model large calibration reaches 8 samples!
+    let large_cal_text = "alpha beta gamma delta 12345 ".repeat(6_600); // ~40k raw tokens
+    let large_cal_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-haiku-4-5-20251001",
+            "max_tokens": 1024,
+            "messages": [{ "role": "user", "content": &large_cal_text }]
+        }))
+        .unwrap(),
+    );
+    for idx in 10..=15 {
         let out = runner
             .execute_unified(UnifiedRequestContext {
                 request_id: CompactString::from(format!("req_cal_{idx}")),
@@ -2343,7 +2401,7 @@ pub(super) async fn pre_dispatch_context_limit_runtime_calibration_observe_mode_
                 method: "POST".to_owned(),
                 path: "/v1/messages".to_owned(),
                 headers: HeaderMap::new(),
-                raw_body: cal_body.clone(),
+                raw_body: large_cal_body.clone(),
                 api_key: ApiKeyAuthRecord {
                     id: CompactString::from(format!("k_other_{idx}")),
                     ..key.clone()
@@ -2366,16 +2424,16 @@ pub(super) async fn pre_dispatch_context_limit_runtime_calibration_observe_mode_
         }))
         .unwrap(),
     );
-    let out8 = runner
+    let out16 = runner
         .execute_unified(UnifiedRequestContext {
-            request_id: CompactString::const_new("req_cal_400_8"),
+            request_id: CompactString::const_new("req_cal_400_16"),
             endpoint_kind: InboundEndpointKind::AnthropicMessages,
             method: "POST".to_owned(),
             path: "/v1/messages".to_owned(),
             headers: HeaderMap::new(),
             raw_body: overflow_400_body.clone(),
             api_key: ApiKeyAuthRecord {
-                id: CompactString::const_new("k_other_8"),
+                id: CompactString::const_new("k_other_16"),
                 ..key.clone()
             },
             client_ip: None,
@@ -2383,14 +2441,14 @@ pub(super) async fn pre_dispatch_context_limit_runtime_calibration_observe_mode_
         })
         .await
         .unwrap();
-    let UnifiedExecutionOutcome::Immediate(r8) = out8 else {
-        panic!("expected upstream 400 on turn 8");
+    let UnifiedExecutionOutcome::Immediate(r16) = out16 else {
+        panic!("expected upstream 400 on turn 16");
     };
-    assert_eq!(r8.status, StatusCode::BAD_REQUEST);
-    assert_eq!(hits.load(Ordering::SeqCst), 8);
+    assert_eq!(r16.status, StatusCode::BAD_REQUEST);
+    assert_eq!(hits.load(Ordering::SeqCst), 16);
 
-    // 3. Calibration is now READY (~1.2x factor)! The same ~170k raw prompt now calibrates to ~204k > 194k
-    //    and is blocked locally BEFORE slot acquisition!
+    // 3. Large calibration is now READY (~1.2x factor)! The ~170k raw prompt calibrates to ~204k > 194k
+    //    and is blocked locally BEFORE slot acquisition, using `large_model` (NOT key's 1.5x small samples)!
     let out_blocked = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req_cal_blocked"),
@@ -2406,14 +2464,25 @@ pub(super) async fn pre_dispatch_context_limit_runtime_calibration_observe_mode_
         .await
         .unwrap();
     let UnifiedExecutionOutcome::Immediate(r_blk) = out_blocked else {
-        panic!("expected local 400 after calibration reached 8 samples");
+        panic!("expected local 400 after large calibration reached 8 samples");
     };
     assert_eq!(r_blk.status, StatusCode::BAD_REQUEST);
     assert_eq!(
         hits.load(Ordering::SeqCst),
-        8,
+        16,
         "calibrated local block must NOT hit upstream"
     );
+    {
+        let u = logs.usage.lock().unwrap();
+        let last = u.last().unwrap();
+        let ed: serde_json::Value =
+            serde_json::from_str(last.error_details.as_deref().unwrap_or("{}")).unwrap();
+        assert_eq!(ed["calibration_ready"], true);
+        assert_eq!(ed["calibration_scope"], "large_model");
+        assert_eq!(ed["calibration_samples"], 8);
+        assert_eq!(ed["calibration_small_samples"], 8);
+        assert_eq!(ed["calibration_min_raw_tokens"], 29_100);
+    }
 
     // 4. Compaction request carrying the exact same oversized history MUST pass through (200 OK)!
     let compact_body = Bytes::from(
@@ -2446,34 +2515,61 @@ pub(super) async fn pre_dispatch_context_limit_runtime_calibration_observe_mode_
         panic!("expected compaction request to bypass local block");
     };
     assert_eq!(r_cmp.status, StatusCode::OK);
-    assert_eq!(hits.load(Ordering::SeqCst), 9);
+    assert_eq!(hits.load(Ordering::SeqCst), 17);
 
-    // 5. `/v1/messages/count_tokens` shares the live calibrated estimator (~1.2x scaling).
-    let ct_out = runner
+    // 5. `/v1/messages/count_tokens` uses stratified calibration:
+    //    - small (~10k raw) uses small_model_key (~1.5x -> ~15k)
+    //    - large (~40k raw) uses large_model (~1.2x -> ~48k, NOT inflated by 1.5x small ratio!)
+    let ct_small_out = runner
         .execute_unified(UnifiedRequestContext {
-            request_id: CompactString::const_new("req_ct_calibrated"),
+            request_id: CompactString::const_new("req_ct_small_cal"),
             endpoint_kind: InboundEndpointKind::AnthropicCountTokens,
             method: "POST".to_owned(),
             path: "/v1/messages/count_tokens".to_owned(),
             headers: HeaderMap::new(),
-            raw_body: cal_body,
+            raw_body: small_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(ct_small_resp) = ct_small_out else {
+        panic!("expected local small count_tokens 200");
+    };
+    assert_eq!(ct_small_resp.status, StatusCode::OK);
+    let ct_small_v: serde_json::Value = serde_json::from_slice(&ct_small_resp.body).unwrap();
+    let ct_small_tok = ct_small_v["input_tokens"].as_u64().unwrap_or(0);
+    assert!(
+        (13_500..=16_500).contains(&ct_small_tok),
+        "small count_tokens must use ~1.5x small calibration on ~10k raw prompt, got {ct_small_tok}"
+    );
+
+    let ct_large_out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_ct_large_cal"),
+            endpoint_kind: InboundEndpointKind::AnthropicCountTokens,
+            method: "POST".to_owned(),
+            path: "/v1/messages/count_tokens".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: large_cal_body,
             api_key: key,
             client_ip: None,
             device_id: None,
         })
         .await
         .unwrap();
-    let UnifiedExecutionOutcome::Immediate(ct_resp) = ct_out else {
-        panic!("expected local count_tokens 200");
+    let UnifiedExecutionOutcome::Immediate(ct_large_resp) = ct_large_out else {
+        panic!("expected local large count_tokens 200");
     };
-    assert_eq!(ct_resp.status, StatusCode::OK);
-    let ct_v: serde_json::Value = serde_json::from_slice(&ct_resp.body).unwrap();
-    let ct_tok = ct_v["input_tokens"].as_u64().unwrap_or(0);
+    assert_eq!(ct_large_resp.status, StatusCode::OK);
+    let ct_large_v: serde_json::Value = serde_json::from_slice(&ct_large_resp.body).unwrap();
+    let ct_large_tok = ct_large_v["input_tokens"].as_u64().unwrap_or(0);
     assert!(
-        (11_000..=13_500).contains(&ct_tok),
-        "count_tokens must apply ~1.2x calibration factor on ~10k raw prompt, got {ct_tok}"
+        (44_000..=52_000).contains(&ct_large_tok),
+        "large count_tokens must use ~1.2x large calibration (~48k), not 1.5x small (~60k), got {ct_large_tok}"
     );
-    assert_eq!(hits.load(Ordering::SeqCst), 9);
+    assert_eq!(hits.load(Ordering::SeqCst), 17);
 
     srv.abort();
 }

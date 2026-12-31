@@ -40,6 +40,8 @@ const SESSION_CONTEXT_TTL: Duration = Duration::from_secs(60 * 60);
 pub const MIN_MODEL_CALIBRATION_SAMPLES: u64 = 8;
 pub const MIN_KEY_CALIBRATION_SAMPLES: u64 = 5;
 pub const MIN_CALIBRATION_RAW_TOKENS: u64 = 2_000;
+pub const LARGE_CALIBRATION_THRESHOLD_PCT: u64 = 15;
+pub const MIN_LARGE_CALIBRATION_RAW_TOKENS: u64 = 16_000;
 pub const CALIBRATION_OBSERVATION_MIN: f64 = 0.25;
 pub const CALIBRATION_OBSERVATION_MAX: f64 = 4.00;
 pub const CALIBRATION_FACTOR_MIN: f64 = 0.50;
@@ -47,6 +49,11 @@ pub const CALIBRATION_FACTOR_MAX: f64 = 2.50;
 const CALIBRATION_RING_LEN: usize = 32;
 const MAX_CALIBRATION_MODELS: usize = 512;
 const MAX_CALIBRATION_MODEL_KEYS: usize = 4_096;
+
+pub fn large_calibration_min_raw_tokens(threshold_tokens: u64) -> u64 {
+    ((threshold_tokens.saturating_mul(LARGE_CALIBRATION_THRESHOLD_PCT)) / 100)
+        .max(MIN_LARGE_CALIBRATION_RAW_TOKENS)
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ContextLimitAction {
@@ -584,14 +591,23 @@ pub(crate) fn resolve_effective_context_window(
     }
 }
 
-pub(crate) fn resolve_canonical_model_for_calibration(
+pub(crate) fn resolve_count_tokens_calibration_params(
     family: ModelFamily,
     raw_model: &str,
     headers: &HeaderMap,
     live_resolver: Option<&ModelContextWindowResolver>,
-) -> CompactString {
+    routing_raw: &Value,
+) -> (CompactString, u64) {
+    let cfg = resolve_context_limit_config(routing_raw);
+    let effective_cfg = if cfg.action == ContextLimitAction::Off || cfg.threshold_tokens == 0 {
+        ContextLimitConfig::default()
+    } else {
+        cfg
+    };
     if let Some(win) = resolve_effective_context_window(family, raw_model, headers, live_resolver) {
-        return win.canonical_model;
+        let th = compute_effective_threshold(win.limit, effective_cfg)
+            .unwrap_or(DEFAULT_CONTEXT_LIMIT_TOKENS);
+        return (win.canonical_model, large_calibration_min_raw_tokens(th));
     }
     let trimmed = raw_model.trim();
     let bare = trimmed
@@ -599,7 +615,10 @@ pub(crate) fn resolve_canonical_model_for_calibration(
         .rfind(|s| !s.is_empty())
         .unwrap_or(trimmed);
     let no_1m = strip_1m_suffix_ci(bare).to_ascii_lowercase();
-    CompactString::from(canonicalize_dotted_claude_id(&no_1m))
+    (
+        CompactString::from(canonicalize_dotted_claude_id(&no_1m)),
+        large_calibration_min_raw_tokens(effective_cfg.threshold_tokens),
+    )
 }
 
 #[inline]
@@ -1482,6 +1501,7 @@ impl CalibrationBucket {
 pub struct CalibrationLookup {
     pub factor: f64,
     pub samples: u64,
+    pub small_samples: u64,
     pub ready: bool,
     pub scope: &'static str,
 }
@@ -1491,16 +1511,61 @@ impl Default for CalibrationLookup {
         Self {
             factor: 1.0,
             samples: 0,
+            small_samples: 0,
             ready: false,
-            scope: "uncalibrated",
+            scope: "uncalibrated_large",
         }
     }
 }
 
 #[derive(Default, Debug)]
 struct ContextCalibrationInner {
-    by_model: HashMap<CompactString, CalibrationBucket>,
-    by_model_key: HashMap<(CompactString, CompactString), CalibrationBucket>,
+    large_by_model: HashMap<CompactString, CalibrationBucket>,
+    large_by_model_key: HashMap<(CompactString, CompactString), CalibrationBucket>,
+    small_by_model: HashMap<CompactString, CalibrationBucket>,
+    small_by_model_key: HashMap<(CompactString, CompactString), CalibrationBucket>,
+}
+
+fn push_model_bucket(
+    map: &mut HashMap<CompactString, CalibrationBucket>,
+    model_k: CompactString,
+    ratio_f32: f32,
+    now: Instant,
+) {
+    if let Some(bucket) = map.get_mut(&model_k) {
+        bucket.push(ratio_f32, now);
+    } else {
+        if map.len() >= MAX_CALIBRATION_MODELS
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, b)| b.updated_at)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+        map.insert(model_k, CalibrationBucket::new(ratio_f32, now));
+    }
+}
+
+fn push_model_key_bucket(
+    map: &mut HashMap<(CompactString, CompactString), CalibrationBucket>,
+    mk: (CompactString, CompactString),
+    ratio_f32: f32,
+    now: Instant,
+) {
+    if let Some(bucket) = map.get_mut(&mk) {
+        bucket.push(ratio_f32, now);
+    } else {
+        if map.len() >= MAX_CALIBRATION_MODEL_KEYS
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, b)| b.updated_at)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+        map.insert(mk, CalibrationBucket::new(ratio_f32, now));
+    }
 }
 
 #[derive(Default, Debug)]
@@ -1513,12 +1578,14 @@ impl ContextCalibrationStore {
         Self::default()
     }
 
-    pub fn record(
+    pub fn record_sample(
         &self,
         canonical_model: &str,
         api_key_id: &str,
         raw_est: u64,
         real_tokens: u64,
+        large_min_raw: u64,
+        force_large: bool,
     ) -> bool {
         if canonical_model.is_empty() || raw_est < MIN_CALIBRATION_RAW_TOKENS || real_tokens == 0 {
             return false;
@@ -1531,55 +1598,49 @@ impl ContextCalibrationStore {
         }
         let ratio_f32 = ratio as f32;
         let now = Instant::now();
+        let is_large =
+            force_large || raw_est >= large_min_raw.max(MIN_LARGE_CALIBRATION_RAW_TOKENS);
         let mut guard = self.inner.lock();
-
         let model_k = CompactString::from(canonical_model);
-        if let Some(bucket) = guard.by_model.get_mut(&model_k) {
-            bucket.push(ratio_f32, now);
-        } else {
-            if guard.by_model.len() >= MAX_CALIBRATION_MODELS
-                && let Some(oldest) = guard
-                    .by_model
-                    .iter()
-                    .min_by_key(|(_, b)| b.updated_at)
-                    .map(|(k, _)| k.clone())
-            {
-                guard.by_model.remove(&oldest);
+        if is_large {
+            push_model_bucket(&mut guard.large_by_model, model_k.clone(), ratio_f32, now);
+            if !api_key_id.is_empty() {
+                push_model_key_bucket(
+                    &mut guard.large_by_model_key,
+                    (model_k, CompactString::from(api_key_id)),
+                    ratio_f32,
+                    now,
+                );
             }
-            guard
-                .by_model
-                .insert(model_k.clone(), CalibrationBucket::new(ratio_f32, now));
-        }
-
-        if !api_key_id.is_empty() {
-            let mk = (model_k, CompactString::from(api_key_id));
-            if let Some(bucket) = guard.by_model_key.get_mut(&mk) {
-                bucket.push(ratio_f32, now);
-            } else {
-                if guard.by_model_key.len() >= MAX_CALIBRATION_MODEL_KEYS
-                    && let Some(oldest) = guard
-                        .by_model_key
-                        .iter()
-                        .min_by_key(|(_, b)| b.updated_at)
-                        .map(|(k, _)| k.clone())
-                {
-                    guard.by_model_key.remove(&oldest);
-                }
-                guard
-                    .by_model_key
-                    .insert(mk, CalibrationBucket::new(ratio_f32, now));
+        } else {
+            push_model_bucket(&mut guard.small_by_model, model_k.clone(), ratio_f32, now);
+            if !api_key_id.is_empty() {
+                push_model_key_bucket(
+                    &mut guard.small_by_model_key,
+                    (model_k, CompactString::from(api_key_id)),
+                    ratio_f32,
+                    now,
+                );
             }
         }
         true
     }
 
-    pub fn lookup(&self, canonical_model: &str, api_key_id: &str) -> CalibrationLookup {
+    pub fn lookup_for_blocking(
+        &self,
+        canonical_model: &str,
+        api_key_id: &str,
+    ) -> CalibrationLookup {
         if canonical_model.is_empty() {
             return CalibrationLookup::default();
         }
         let guard = self.inner.lock();
+        let small_samples = guard
+            .small_by_model
+            .get(canonical_model)
+            .map_or(0, |b| b.samples);
         if !api_key_id.is_empty()
-            && let Some(kb) = guard.by_model_key.get(&(
+            && let Some(kb) = guard.large_by_model_key.get(&(
                 CompactString::from(canonical_model),
                 CompactString::from(api_key_id),
             ))
@@ -1588,23 +1649,115 @@ impl ContextCalibrationStore {
             return CalibrationLookup {
                 factor: kb.median_factor(),
                 samples: kb.samples,
+                small_samples,
                 ready: true,
-                scope: "model_key",
+                scope: "large_model_key",
             };
         }
-        if let Some(mb) = guard.by_model.get(canonical_model) {
+        if let Some(mb) = guard.large_by_model.get(canonical_model) {
+            let ready = mb.samples >= MIN_MODEL_CALIBRATION_SAMPLES;
             return CalibrationLookup {
-                factor: mb.median_factor(),
+                factor: if ready { mb.median_factor() } else { 1.0 },
                 samples: mb.samples,
-                ready: mb.samples >= MIN_MODEL_CALIBRATION_SAMPLES,
-                scope: if mb.samples >= MIN_MODEL_CALIBRATION_SAMPLES {
-                    "model"
+                small_samples,
+                ready,
+                scope: if ready {
+                    "large_model"
                 } else {
-                    "uncalibrated"
+                    "uncalibrated_large"
                 },
             };
         }
-        CalibrationLookup::default()
+        CalibrationLookup {
+            factor: 1.0,
+            samples: 0,
+            small_samples,
+            ready: false,
+            scope: "uncalibrated_large",
+        }
+    }
+
+    pub fn lookup_for_count_tokens(
+        &self,
+        canonical_model: &str,
+        api_key_id: &str,
+        raw_tokens: u64,
+        large_min_raw: u64,
+    ) -> CalibrationLookup {
+        if canonical_model.is_empty() {
+            return CalibrationLookup {
+                scope: "uncalibrated",
+                ..CalibrationLookup::default()
+            };
+        }
+        let large_floor = large_min_raw.max(MIN_LARGE_CALIBRATION_RAW_TOKENS);
+        if raw_tokens >= large_floor {
+            return self.lookup_for_blocking(canonical_model, api_key_id);
+        }
+        let guard = self.inner.lock();
+        let small_model_samples = guard
+            .small_by_model
+            .get(canonical_model)
+            .map_or(0, |b| b.samples);
+        if !api_key_id.is_empty()
+            && let Some(kb) = guard.small_by_model_key.get(&(
+                CompactString::from(canonical_model),
+                CompactString::from(api_key_id),
+            ))
+            && kb.samples >= MIN_KEY_CALIBRATION_SAMPLES
+        {
+            return CalibrationLookup {
+                factor: kb.median_factor(),
+                samples: kb.samples,
+                small_samples: kb.samples,
+                ready: true,
+                scope: "small_model_key",
+            };
+        }
+        if let Some(mb) = guard.small_by_model.get(canonical_model)
+            && mb.samples >= MIN_MODEL_CALIBRATION_SAMPLES
+        {
+            return CalibrationLookup {
+                factor: mb.median_factor(),
+                samples: mb.samples,
+                small_samples: mb.samples,
+                ready: true,
+                scope: "small_model",
+            };
+        }
+        if !api_key_id.is_empty()
+            && let Some(kb) = guard.large_by_model_key.get(&(
+                CompactString::from(canonical_model),
+                CompactString::from(api_key_id),
+            ))
+            && kb.samples >= MIN_KEY_CALIBRATION_SAMPLES
+        {
+            return CalibrationLookup {
+                factor: kb.median_factor(),
+                samples: kb.samples,
+                small_samples: small_model_samples,
+                ready: true,
+                scope: "large_model_key",
+            };
+        }
+        if let Some(mb) = guard.large_by_model.get(canonical_model)
+            && mb.samples >= MIN_MODEL_CALIBRATION_SAMPLES
+        {
+            return CalibrationLookup {
+                factor: mb.median_factor(),
+                samples: mb.samples,
+                small_samples: small_model_samples,
+                ready: true,
+                scope: "large_model",
+            };
+        }
+        CalibrationLookup {
+            factor: 1.0,
+            samples: small_model_samples,
+            small_samples: small_model_samples,
+            ready: false,
+            scope: "uncalibrated",
+        }
     }
 }
 
@@ -1855,6 +2008,7 @@ pub(crate) struct PendingContextBaseline {
     raw_estimated_tokens: u64,
     calibrated_tokens: u64,
     calibration: CalibrationLookup,
+    calibration_min_raw_tokens: u64,
     action: ContextLimitAction,
     effective_action: &'static str,
     decision_method: &'static str,
@@ -1894,9 +2048,12 @@ impl PendingContextBaseline {
             threshold_tokens = self.threshold_tokens,
             max_context_tokens = self.model_window,
             would_block = self.would_block,
+            calibration_ready = self.calibration.ready,
             calibration_factor = self.calibration.factor,
             calibration_samples = self.calibration.samples,
+            calibration_small_samples = self.calibration.small_samples,
             calibration_scope = self.calibration.scope,
+            calibration_min_raw_tokens = self.calibration_min_raw_tokens,
             compaction_bypass = self.compaction_bypass,
             outcome = outcome,
             "context limit reconciliation"
@@ -1917,9 +2074,12 @@ impl PendingContextBaseline {
                 "threshold_tokens": self.threshold_tokens,
                 "max_context_tokens": self.model_window,
                 "would_block": self.would_block,
+                "calibration_ready": self.calibration.ready,
                 "calibration_factor": (self.calibration.factor * 10000.0).round() / 10000.0,
                 "calibration_samples": self.calibration.samples,
+                "calibration_small_samples": self.calibration.small_samples,
                 "calibration_scope": self.calibration.scope,
+                "calibration_min_raw_tokens": self.calibration_min_raw_tokens,
                 "compaction_bypass": self.compaction_bypass,
                 "outcome": outcome,
             })
@@ -1941,11 +2101,13 @@ impl PendingContextBaseline {
 
         if !has_multi_iter_server_tools && !history_restored && total_input > 0 {
             if self.allow_calibration && total_input <= self.model_window {
-                self.calibration_store.record(
+                self.calibration_store.record_sample(
                     self.canonical_model.as_str(),
                     self.api_key_id.as_str(),
                     self.raw_estimated_tokens,
                     total_input,
+                    self.calibration_min_raw_tokens,
+                    false,
                 );
             }
             if self.allow_session_baseline && total_input <= self.model_window {
@@ -1982,11 +2144,13 @@ impl PendingContextBaseline {
         if let Some(real_tokens) = parsed_real
             && self.allow_calibration
         {
-            self.calibration_store.record(
+            self.calibration_store.record_sample(
                 self.canonical_model.as_str(),
                 self.api_key_id.as_str(),
                 self.raw_estimated_tokens,
                 real_tokens,
+                self.calibration_min_raw_tokens,
+                true,
             );
         }
         self.emit_observe_record(parsed_real, "upstream_context_too_long")
@@ -2003,9 +2167,12 @@ pub(crate) struct ContextLimitRejection {
     pub canonical_model: CompactString,
     pub limit_source: &'static str,
     pub decision_method: &'static str,
+    pub calibration_ready: bool,
     pub calibration_factor: f64,
     pub calibration_samples: u64,
+    pub calibration_small_samples: u64,
     pub calibration_scope: &'static str,
+    pub calibration_min_raw_tokens: u64,
     pub prior_turn_input_tokens: Option<u64>,
     pub delta_tokens: Option<u64>,
 }
@@ -2081,9 +2248,10 @@ pub(crate) fn evaluate_pre_dispatch_context_limit(
     let allow_session_baseline = compaction_bypass.is_none();
 
     let est = estimate_request_context_tokens(input.body, input.family);
+    let cal_min_raw = large_calibration_min_raw_tokens(threshold);
     let cal = input
         .calibration_store
-        .lookup(win.canonical_model.as_str(), input.api_key_id);
+        .lookup_for_blocking(win.canonical_model.as_str(), input.api_key_id);
     let calibrated_tokens = ((est.raw_tokens as f64) * cal.factor).round() as u64;
 
     let mut effective_tokens = calibrated_tokens;
@@ -2151,9 +2319,12 @@ pub(crate) fn evaluate_pre_dispatch_context_limit(
             canonical_model: win.canonical_model,
             limit_source: win.source,
             decision_method,
+            calibration_ready: cal.ready,
             calibration_factor: cal.factor,
             calibration_samples: cal.samples,
+            calibration_small_samples: cal.small_samples,
             calibration_scope: cal.scope,
+            calibration_min_raw_tokens: cal_min_raw,
             prior_turn_input_tokens,
             delta_tokens,
         });
@@ -2204,6 +2375,7 @@ pub(crate) fn evaluate_pre_dispatch_context_limit(
             raw_estimated_tokens: est.raw_tokens,
             calibrated_tokens: effective_tokens,
             calibration: cal,
+            calibration_min_raw_tokens: cal_min_raw,
             action: cfg.action,
             effective_action,
             decision_method,
@@ -2295,9 +2467,12 @@ pub(crate) fn build_context_limit_error_details_json(
         "calibrated_tokens": rej.calibrated_tokens,
         "threshold_tokens": rej.threshold_tokens,
         "max_context_tokens": rej.max_context_tokens,
+        "calibration_ready": rej.calibration_ready,
         "calibration_factor": (rej.calibration_factor * 10000.0).round() / 10000.0,
         "calibration_samples": rej.calibration_samples,
+        "calibration_small_samples": rej.calibration_small_samples,
         "calibration_scope": rej.calibration_scope,
+        "calibration_min_raw_tokens": rej.calibration_min_raw_tokens,
         "prior_turn_input_tokens": rej.prior_turn_input_tokens,
         "delta_tokens": rej.delta_tokens,
         "raw_body_bytes": raw_body_bytes,
@@ -2322,9 +2497,10 @@ mod tests {
     }
 
     fn seed_model_calibration(store: &ContextCalibrationStore, model: &str, ratio: f64) {
+        let large_raw = large_calibration_min_raw_tokens(DEFAULT_CONTEXT_LIMIT_TOKENS);
         for _ in 0..MIN_MODEL_CALIBRATION_SAMPLES {
-            let real = (10_000.0 * ratio).round() as u64;
-            assert!(store.record(model, "seed_key", 10_000, real));
+            let real = ((large_raw as f64) * ratio).round() as u64;
+            assert!(store.record_sample(model, "seed_key", large_raw, real, large_raw, false));
         }
     }
 
@@ -2522,34 +2698,90 @@ mod tests {
         );
 
         let cal = ContextCalibrationStore::new();
-        assert!(!cal.lookup("claude-opus-5-6", "k1").ready);
+        let min_large = large_calibration_min_raw_tokens(DEFAULT_CONTEXT_LIMIT_TOKENS);
+        assert_eq!(min_large, 145_500);
+        assert_eq!(large_calibration_min_raw_tokens(194_000), 29_100);
+        assert_eq!(large_calibration_min_raw_tokens(50_000), 16_000);
+        assert!(!cal.lookup_for_blocking("claude-opus-5-6", "k1").ready);
 
         // Outlier ratios (<0.25 or >4.0) and tiny raw estimates (<2000) are ignored.
-        assert!(!cal.record("claude-opus-5-6", "k1", 500, 600));
-        assert!(!cal.record("claude-opus-5-6", "k1", 10_000, 50_000));
-        assert!(!cal.record("claude-opus-5-6", "k1", 10_000, 1_000));
-        assert_eq!(cal.lookup("claude-opus-5-6", "k1").samples, 0);
+        assert!(!cal.record_sample("claude-opus-5-6", "k1", 500, 600, min_large, false));
+        assert!(!cal.record_sample(
+            "claude-opus-5-6",
+            "k1",
+            200_000,
+            1_000_000,
+            min_large,
+            false
+        ));
+        assert!(!cal.record_sample("claude-opus-5-6", "k1", 200_000, 20_000, min_large, false));
+        assert_eq!(cal.lookup_for_blocking("claude-opus-5-6", "k1").samples, 0);
 
-        // 7 samples is still below MIN_MODEL_CALIBRATION_SAMPLES (8).
-        for _ in 0..7 {
-            assert!(cal.record("claude-opus-5-6", "k_other", 10_000, 11_500));
+        // Small samples (< min_large) NEVER make blocking ready, even with >= 8 samples.
+        for _ in 0..10 {
+            assert!(cal.record_sample("claude-opus-5-6", "k1", 8_000, 12_000, min_large, false));
         }
-        assert!(!cal.lookup("claude-opus-5-6", "k1").ready);
+        let l_small_only = cal.lookup_for_blocking("claude-opus-5-6", "k1");
+        assert!(!l_small_only.ready);
+        assert_eq!(l_small_only.scope, "uncalibrated_large");
+        assert_eq!(l_small_only.samples, 0);
+        assert_eq!(l_small_only.small_samples, 10);
+        assert!((l_small_only.factor - 1.0).abs() < 1e-6);
 
-        // 8th sample activates model-level calibration at 1.15.
-        assert!(cal.record("claude-opus-5-6", "k_other", 10_000, 11_500));
-        let l1 = cal.lookup("claude-opus-5-6", "k1");
+        // Small samples DO serve small count_tokens, but NOT large count_tokens.
+        let ct_small = cal.lookup_for_count_tokens("claude-opus-5-6", "k1", 8_000, min_large);
+        assert!(ct_small.ready);
+        assert_eq!(ct_small.scope, "small_model_key");
+        assert!((ct_small.factor - 1.50).abs() < 0.01);
+        let ct_large_uncal =
+            cal.lookup_for_count_tokens("claude-opus-5-6", "k1", 250_000, min_large);
+        assert!(!ct_large_uncal.ready);
+        assert_eq!(ct_large_uncal.scope, "uncalibrated_large");
+        assert!((ct_large_uncal.factor - 1.0).abs() < 1e-6);
+
+        // 7 large samples is still below MIN_MODEL_CALIBRATION_SAMPLES (8).
+        for _ in 0..7 {
+            assert!(cal.record_sample(
+                "claude-opus-5-6",
+                "k_other",
+                200_000,
+                230_000,
+                min_large,
+                false
+            ));
+        }
+        assert!(!cal.lookup_for_blocking("claude-opus-5-6", "k1").ready);
+
+        // 8th sample (including upstream 400 force_large=true) activates model-level large calibration at 1.15.
+        // k1 has 10 small samples but 0 large samples -> falls back to model-level large, NOT k1's small samples!
+        assert!(cal.record_sample(
+            "claude-opus-5-6",
+            "k_other",
+            100_000,
+            115_000,
+            min_large,
+            true
+        ));
+        let l1 = cal.lookup_for_blocking("claude-opus-5-6", "k1");
         assert!(l1.ready);
-        assert_eq!(l1.scope, "model");
+        assert_eq!(l1.scope, "large_model");
+        assert_eq!(l1.samples, 8);
+        assert_eq!(l1.small_samples, 10);
         assert!((l1.factor - 1.15).abs() < 0.01, "factor={}", l1.factor);
 
-        // Once k1 has >= 5 samples of its own (e.g. ratio 0.90), k1 uses per-key calibration.
+        // Large count_tokens now uses model-level large factor (1.15), while small count_tokens stays at 1.50.
+        let ct_large = cal.lookup_for_count_tokens("claude-opus-5-6", "k1", 250_000, min_large);
+        assert!(ct_large.ready);
+        assert_eq!(ct_large.scope, "large_model");
+        assert!((ct_large.factor - 1.15).abs() < 0.01);
+
+        // Once k1 has >= 5 large samples of its own (ratio 0.90), k1 uses per-key large calibration.
         for _ in 0..MIN_KEY_CALIBRATION_SAMPLES {
-            assert!(cal.record("claude-opus-5-6", "k1", 10_000, 9_000));
+            assert!(cal.record_sample("claude-opus-5-6", "k1", 200_000, 180_000, min_large, false));
         }
-        let l_key = cal.lookup("claude-opus-5-6", "k1");
+        let l_key = cal.lookup_for_blocking("claude-opus-5-6", "k1");
         assert!(l_key.ready);
-        assert_eq!(l_key.scope, "model_key");
+        assert_eq!(l_key.scope, "large_model_key");
         assert!(
             (l_key.factor - 0.90).abs() < 0.01,
             "factor={}",
@@ -2558,10 +2790,205 @@ mod tests {
 
         // Clamping caps extreme valid observations to [0.50, 2.50].
         for _ in 0..MIN_MODEL_CALIBRATION_SAMPLES {
-            assert!(cal.record("claude-extreme", "k2", 10_000, 35_000));
+            assert!(cal.record_sample("claude-extreme", "k2", 200_000, 700_000, min_large, false));
         }
-        let l_clamp = cal.lookup("claude-extreme", "k2");
+        let l_clamp = cal.lookup_for_blocking("claude-extreme", "k2");
         assert!((l_clamp.factor - CALIBRATION_FACTOR_MAX).abs() < 0.001);
+    }
+
+    #[test]
+    fn small_requests_with_fixed_overhead_never_bias_or_false_block_near_limit_requests() {
+        let usage_store = Arc::new(SessionContextUsageStore::new());
+        let cal_store = Arc::new(ContextCalibrationStore::new());
+        let hdrs = HeaderMap::new();
+        let routing = json!({
+            "context_limit": { "action": "block", "threshold_tokens": 970_000 }
+        });
+
+        let make_body = |repeats: usize| {
+            let text = "alpha beta gamma delta 12345 ".repeat(repeats);
+            let body = json!({
+                "model": "claude-opus-5-6",
+                "messages": [{ "role": "user", "content": text }]
+            });
+            let bytes = serde_json::to_vec(&body).unwrap().len();
+            (body, bytes)
+        };
+
+        // 1. Cold-start after restart: same key + same model receive 16 small requests (raw ~4k-8k)
+        //    with +2,500 fixed overhead (e.g. pool/system prompt injected after pre-dispatch).
+        for i in 0..16usize {
+            let repeats = 700 + (i % 6) * 120;
+            let (body, bytes) = make_body(repeats);
+            let raw = estimate_request_context_tokens(&body, ModelFamily::Claude).raw_tokens;
+            assert!(
+                (3_500..=10_000).contains(&raw),
+                "expected small request raw in 3.5k..10k, got {raw}"
+            );
+            let dec = evaluate_pre_dispatch_context_limit(ContextLimitEvalInput {
+                endpoint_kind: &InboundEndpointKind::AnthropicMessages,
+                family: ModelFamily::Claude,
+                raw_model: "claude-opus-5-6",
+                headers: &hdrs,
+                raw_body_len: bytes,
+                body: &body,
+                api_key_id: "k_small_only",
+                session_id: None,
+                previous_response_id: None,
+                track_response_id: false,
+                live_resolver: None,
+                routing_raw: &routing,
+                usage_store: &usage_store,
+                calibration_store: &cal_store,
+            });
+            let ContextLimitDecision::Allow {
+                pending_baseline: Some(pb),
+            } = dec
+            else {
+                panic!("small calibration turn {i} must pass");
+            };
+            pb.commit(
+                FlatUsage {
+                    input_tokens: Some(raw + 2_500),
+                    ..FlatUsage::default()
+                },
+                None,
+                false,
+                false,
+            );
+        }
+
+        // Now send a ~900k real request (raw ~897.5k + 2.5k fixed = ~900k < 970k).
+        // Must ALLOW (must not be inflated to ~1.3M by the small-request ratio!).
+        let (near_limit_body, near_limit_bytes) = make_body(150_000);
+        let near_raw =
+            estimate_request_context_tokens(&near_limit_body, ModelFamily::Claude).raw_tokens;
+        assert!(
+            (850_000..=930_000).contains(&near_raw),
+            "expected near-limit raw in 850k..930k, got {near_raw}"
+        );
+        let dec_cold = evaluate_pre_dispatch_context_limit(ContextLimitEvalInput {
+            endpoint_kind: &InboundEndpointKind::AnthropicMessages,
+            family: ModelFamily::Claude,
+            raw_model: "claude-opus-5-6",
+            headers: &hdrs,
+            raw_body_len: near_limit_bytes,
+            body: &near_limit_body,
+            api_key_id: "k_small_only",
+            session_id: None,
+            previous_response_id: None,
+            track_response_id: false,
+            live_resolver: None,
+            routing_raw: &routing,
+            usage_store: &usage_store,
+            calibration_store: &cal_store,
+        });
+        let ContextLimitDecision::Allow {
+            pending_baseline: Some(pb_cold),
+        } = dec_cold
+        else {
+            panic!(
+                "900k request must NOT be false-blocked after small requests with fixed overhead"
+            );
+        };
+        assert_eq!(pb_cold.effective_action, "observe_uncalibrated");
+        assert!(!pb_cold.calibration.ready);
+        assert_eq!(pb_cold.calibration.scope, "uncalibrated_large");
+        assert_eq!(pb_cold.calibration.samples, 0);
+        assert_eq!(pb_cold.calibration.small_samples, 16);
+        assert_eq!(pb_cold.calibration_min_raw_tokens, 145_500);
+        drop(pb_cold);
+
+        // 2. Feed 8 large requests (~300k raw, +2.5k fixed -> ratio ~1.008) on another key.
+        //    k_small_only has 16 small samples but 0 large samples -> MUST fall back to
+        //    model-level large calibration (~1.008), NEVER k_small_only's small samples (~1.45)!
+        let (large_train_body, large_train_bytes) = make_body(50_000);
+        let large_train_raw =
+            estimate_request_context_tokens(&large_train_body, ModelFamily::Claude).raw_tokens;
+        assert!(large_train_raw >= 250_000);
+        for i in 0..MIN_MODEL_CALIBRATION_SAMPLES {
+            let dec = evaluate_pre_dispatch_context_limit(ContextLimitEvalInput {
+                endpoint_kind: &InboundEndpointKind::AnthropicMessages,
+                family: ModelFamily::Claude,
+                raw_model: "claude-opus-5-6",
+                headers: &hdrs,
+                raw_body_len: large_train_bytes,
+                body: &large_train_body,
+                api_key_id: &format!("k_large_{i}"),
+                session_id: None,
+                previous_response_id: None,
+                track_response_id: false,
+                live_resolver: None,
+                routing_raw: &routing,
+                usage_store: &usage_store,
+                calibration_store: &cal_store,
+            });
+            let ContextLimitDecision::Allow {
+                pending_baseline: Some(pb),
+            } = dec
+            else {
+                panic!("large training turn {i} must pass");
+            };
+            pb.commit(
+                FlatUsage {
+                    input_tokens: Some(large_train_raw + 2_500),
+                    ..FlatUsage::default()
+                },
+                None,
+                false,
+                false,
+            );
+        }
+
+        let dec_after_model_large = evaluate_pre_dispatch_context_limit(ContextLimitEvalInput {
+            endpoint_kind: &InboundEndpointKind::AnthropicMessages,
+            family: ModelFamily::Claude,
+            raw_model: "claude-opus-5-6",
+            headers: &hdrs,
+            raw_body_len: near_limit_bytes,
+            body: &near_limit_body,
+            api_key_id: "k_small_only",
+            session_id: None,
+            previous_response_id: None,
+            track_response_id: false,
+            live_resolver: None,
+            routing_raw: &routing,
+            usage_store: &usage_store,
+            calibration_store: &cal_store,
+        });
+        let ContextLimitDecision::Allow {
+            pending_baseline: Some(pb_after),
+        } = dec_after_model_large
+        else {
+            panic!(
+                "k_small_only must fall back to model-level large calibration (~1.008), not its small samples"
+            );
+        };
+        assert_eq!(pb_after.effective_action, "allow");
+        assert!(pb_after.calibration.ready);
+        assert_eq!(pb_after.calibration.scope, "large_model");
+        assert_eq!(pb_after.calibration.samples, MIN_MODEL_CALIBRATION_SAMPLES);
+        assert_eq!(pb_after.calibration.small_samples, 16);
+        assert!(
+            (pb_after.calibration.factor - 1.008).abs() < 0.02,
+            "expected ~1.008 model large factor, got {}",
+            pb_after.calibration.factor
+        );
+
+        // Verify count_tokens uses small calibration for small requests and large calibration for large requests.
+        let min_large = large_calibration_min_raw_tokens(970_000);
+        let ct_small =
+            cal_store.lookup_for_count_tokens("claude-opus-5-6", "k_small_only", 5_000, min_large);
+        assert_eq!(ct_small.scope, "small_model_key");
+        assert!(ct_small.factor > 1.30);
+        let ct_large = cal_store.lookup_for_count_tokens(
+            "claude-opus-5-6",
+            "k_small_only",
+            500_000,
+            min_large,
+        );
+        assert_eq!(ct_large.scope, "large_model");
+        assert!((ct_large.factor - 1.008).abs() < 0.02);
     }
 
     #[test]
@@ -2879,10 +3306,18 @@ mod tests {
         // Synthetic simulation across 950k / 970k / 990k / 1010k / 1050k / 1100k buckets
         // comparing raw (uncalibrated) vs runtime-calibrated (after 10 mixed samples).
         let cal_store = ContextCalibrationStore::new();
+        let sim_min_large = large_calibration_min_raw_tokens(DEFAULT_CONTEXT_LIMIT_TOKENS);
         for (_, est, real, _) in &ratios {
-            cal_store.record("sim-model", "sim-key", est * 10, real * 10);
+            cal_store.record_sample(
+                "sim-model",
+                "sim-key",
+                est * 300,
+                real * 300,
+                sim_min_large,
+                false,
+            );
         }
-        let cal = cal_store.lookup("sim-model", "sim-key");
+        let cal = cal_store.lookup_for_blocking("sim-model", "sim-key");
         assert!(cal.ready);
 
         let threshold = 970_000.0;
