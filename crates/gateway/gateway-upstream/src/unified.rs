@@ -577,6 +577,30 @@ mod kin_queue_header_tests {
     }
 }
 
+fn is_native_compaction_item(item: &FlatItem) -> bool {
+    use gateway_proto::wire::openai_responses::{SELF_COMPACTION_PREFIX, is_compaction_block_type};
+
+    let FlatBlock::Thinking {
+        sealed:
+            Some(SealedBlob::Opaque {
+                proto: VendorProto::OpenAiResponses,
+                payload,
+            }),
+        ..
+    } = &item.block
+    else {
+        return false;
+    };
+    match payload["type"].as_str() {
+        Some("compaction_trigger") => payload.as_object().is_some_and(|fields| fields.len() == 1),
+        Some(kind) if is_compaction_block_type(kind) => payload["encrypted_content"]
+            .as_str()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && !s.starts_with(SELF_COMPACTION_PREFIX)),
+        _ => false,
+    }
+}
+
 fn previous_response_not_found(protocol: WireProtocol) -> UnifiedExecutionOutcome {
     UnifiedExecutionOutcome::Immediate(write_error_as(
         protocol,
@@ -2082,6 +2106,21 @@ impl FailoverRunner {
             }
             let shared_flat = Arc::clone(shared_flat_opt.as_ref().unwrap());
             tracing::debug!(target:"gateway_dispatch::materialized", request_id = %ctx.request_id);
+            // Chat can't request or replay a native checkpoint. Check the expanded history
+            // here so a previous_response_id continuation also keeps the Responses wire.
+            if inbound_proto == WireProtocol::OpenAiResponses
+                && target_channel == TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
+                && ep_rec
+                    .as_ref()
+                    .is_some_and(|ep| ep.protocol.eq_ignore_ascii_case("openai"))
+                && shared_flat
+                    .items
+                    .iter()
+                    .rev()
+                    .any(is_native_compaction_item)
+            {
+                target_channel = TargetChannel::ApiDirect(WireProtocol::OpenAiResponses);
+            }
             let raw_previous = shared_flat.passthrough.previous_response_id.as_deref();
             // A text session may have borrowed another slot for this response.
             // Only an explicit pin or a single configured VM permits a cold raw ID.
