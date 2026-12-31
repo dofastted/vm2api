@@ -1564,13 +1564,21 @@ impl FailoverRunner {
         ) {
             prior_node = prior_node.or(acquired.parent_node_key.as_ref());
         }
+        // The scheduler keeps stood_in on the replacement's sticky binding. Once
+        // Gemini resumes that node, keep purifying history without resetting it again.
+        let resuming_gemini_stand_in = target_channel == TargetChannel::GeminiCrag
+            && acquired.stood_in
+            && prior_node == Some(&node.node_key)
+            && acquired.reset_generation == 0;
         // A borrowed slot can resume its own response, including a metadata-only
         // turn whose raw ID would otherwise be stripped by session purification.
         let sticky_switched = (!resumes_codex_owner
+            && !resuming_gemini_stand_in
             && (prior_node.is_some_and(|pk| pk != node.node_key) || acquired.stood_in))
             || attempt_idx > 1
             || continuation_account_changed;
         let session_purified = sticky_switched
+            || resuming_gemini_stand_in
             || (!resumes_codex_owner && acquired.sticky_generation > 1)
             || acquired.reset_generation > 0;
         let stable_epoch_generation = resolve_stable_outbound_epoch_generation(
