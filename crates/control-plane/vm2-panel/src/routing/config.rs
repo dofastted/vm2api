@@ -1067,6 +1067,7 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
         "exhaustion_guard",
         "exhaustion_guard_new_session",
         "exhaustion_guard_stop",
+        "gate_overshoot",
     ] {
         data["quota"][field] = anthropic["quota"][field].clone();
     }

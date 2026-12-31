@@ -1,6 +1,6 @@
 use super::{
-    CodexTurn, SELECTION_PROBE_LIMIT, SchedulerEngine, SelectionProbeBudget, WaitablePoolPlan,
-    combine_req_deadline, compute_dynamic_retry_after, remaining_deadline_ms,
+    CodexTurn, SchedulerEngine, SelectionProbeBudget, WaitablePoolPlan, combine_req_deadline,
+    compute_dynamic_retry_after, remaining_deadline_ms,
 };
 use crate::admission::{self, AdmittedCandidate};
 use crate::affinity;
@@ -516,7 +516,10 @@ impl SchedulerEngine {
             req.machine_id.is_some(),
             req.session_id_source.clone(),
         );
-        let mut budget = SelectionProbeBudget::default();
+        let mut budget = SelectionProbeBudget {
+            limit: 1,
+            ..Default::default()
+        };
         let reserve = self.try_reserve_candidate(
             &mut budget,
             &mut explain,
@@ -1805,6 +1808,7 @@ impl SchedulerEngine {
             };
             (current.as_ref(), current.request_pool(pool, req))
         };
+        probe_budget.limit = snap.raw.nodes.len();
         let is_slot_switch = slot_switch.is_some();
         let mut explain = DecisionExplain::new(
             &req.request_id,
@@ -3220,7 +3224,7 @@ impl SchedulerEngine {
                 tracing::info!(
                     request_id = %req.request_id,
                     probed = probe_budget.used(),
-                    limit = SELECTION_PROBE_LIMIT,
+                    limit = probe_budget.limit,
                     "selection probe budget exhausted; remaining candidates count as none this round"
                 );
             }
@@ -3481,6 +3485,7 @@ mod headroom_tests {
             sub_weight: 100,
             member_role: MemberRole::Active,
             member_order: 0,
+            member_index: None,
             is_probe_one: false,
             is_ban_probe: false,
             node_cfg: cfg,

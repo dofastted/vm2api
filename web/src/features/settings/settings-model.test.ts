@@ -758,6 +758,10 @@ describe('settings input', () => {
   }
 
   it('converts units and rejects values the backend would refuse', () => {
+    const extra = 'quota.gate_overshoot'
+    expect(parse('anthropic', extra, '35')).toEqual({ ok: true, value: 0.35 })
+    expect(parse('anthropic', extra, '100')).toEqual({ ok: true, value: 1 })
+    expect(parse('anthropic', extra, '101').ok).toBe(false)
     const wait = 'vendors.openai.scheduler.queue_timeout_ms'
     expect(parse('openai', wait, '45')).toEqual({ ok: true, value: 45000 })
     expect(parse('openai', wait, '')).toMatchObject({ ok: false })

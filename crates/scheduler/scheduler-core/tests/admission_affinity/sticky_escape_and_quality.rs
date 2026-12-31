@@ -942,8 +942,7 @@ pub(crate) async fn sticky_escape_reserves_probe_budget_slot_for_home_fallback()
     assert_eq!(resp.selected_node.node_key, "claude_vm:vm_home");
     assert_eq!(resp.explain.affinity.why, Some(AffinityWhy::SessionHit));
     assert!(resp.explain.sticky_escape.is_none());
-    assert!(resp.explain.probe_budget_used <= 64);
-    assert_eq!(resp.explain.probe_budget_used, 64);
+    assert_eq!(resp.explain.probe_budget_used, 65);
 
     let l1 = eng.query_sticky(&StickyQuery {
         scope_kind: Some(StickyScopeKind::Session),

@@ -1997,7 +1997,11 @@ pub(super) async fn explain_reports_probe_budget_used() {
     assert_eq!(dry.explain.probe_budget_used, 64);
 
     let eng = probe_budget_engine(64).await;
-    match eng.acquire(subagent_req("u64")).await {
+    let mut denied = subagent_req("u64");
+    denied.api_key_scope.allowed_node_keys = (0..64)
+        .map(|i| format!("claude_vm:deny{i:02}").into())
+        .collect();
+    match eng.acquire(denied).await {
         Err(ScheduleError::PoolExhausted { explain, .. }) => {
             assert_eq!(explain.probe_budget_used, 64)
         }
