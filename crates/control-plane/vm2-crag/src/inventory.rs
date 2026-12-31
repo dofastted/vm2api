@@ -16,10 +16,58 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const CACHE_TTL_MS: i64 = 2000;
-pub const MAX_PROBES: usize = 8;
+const BASE_PROBES: usize = 8;
+const MAX_PROBES: usize = 32;
 pub const CONTAINER_TIMEOUT_MS: u64 = 1500;
 pub const HEALTH_TIMEOUT_MS: u64 = 2500;
 const MAX_H2_SLOTS: u64 = 10_000;
+
+fn probe_capacity(cpus: usize, memory: u64, available: u64) -> usize {
+    if memory <= 16 << 30 || available < 4 << 30 {
+        return BASE_PROBES;
+    }
+    cpus.saturating_mul(2).clamp(BASE_PROBES, MAX_PROBES)
+}
+
+pub(crate) fn host_probe_capacity() -> usize {
+    let Ok(info) = std::fs::read_to_string("/proc/meminfo") else {
+        return BASE_PROBES;
+    };
+    let bytes = |field: &str| {
+        info.lines()
+            .find_map(|l| {
+                l.strip_prefix(field)?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap_or(0)
+            * 1024
+    };
+    let mut memory = bytes("MemTotal:");
+    let mut available = bytes("MemAvailable:");
+    let cgroup = |name: &str| {
+        std::fs::read_to_string(format!("/sys/fs/cgroup/{name}"))
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    };
+    if let Some(limit) = cgroup("memory.max") {
+        memory = memory.min(limit);
+        available = available.min(limit.saturating_sub(cgroup("memory.current").unwrap_or(limit)));
+    }
+    probe_capacity(
+        std::thread::available_parallelism().map_or(1, usize::from),
+        memory,
+        available,
+    )
+}
+
+pub(crate) fn probe_width(count: usize, capacity: usize) -> usize {
+    count.div_ceil(12).clamp(BASE_PROBES, capacity)
+}
 
 /// `observeWatchdogContainer(vm)` result.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -258,6 +306,7 @@ pub struct RuntimeInventory {
     env: crate::env::HostEnv,
     cache: Mutex<HashMap<String, CacheEntry>>,
     probes: Arc<tokio::sync::Semaphore>,
+    capacity: usize,
 }
 
 impl std::fmt::Debug for RuntimeInventory {
@@ -281,12 +330,22 @@ impl RuntimeInventory {
         license: Arc<dyn LicenseBackend>,
         env: crate::env::HostEnv,
     ) -> Self {
+        Self::with_capacity(probe, license, env, host_probe_capacity())
+    }
+
+    fn with_capacity(
+        probe: Arc<dyn InventoryProbe>,
+        license: Arc<dyn LicenseBackend>,
+        env: crate::env::HostEnv,
+        capacity: usize,
+    ) -> Self {
         Self {
             probe,
             license,
             env,
             cache: Mutex::new(HashMap::new()),
-            probes: Arc::new(tokio::sync::Semaphore::new(MAX_PROBES)),
+            probes: Arc::new(tokio::sync::Semaphore::new(capacity)),
+            capacity,
         }
     }
 
@@ -440,7 +499,14 @@ impl RuntimeInventory {
                 .retain(|k, _| ids.contains(k));
         }
         let hop_health = current_hop.map(|(_, h)| h);
-        let mut candidates: Vec<(Value, bool, bool, String)> = Vec::new();
+        let mut candidates = HashMap::with_capacity(registered.len());
+        let mut jobs = Vec::new();
+        let hop = if !args.fresh {
+            hop_health.map(|h| health_observation(Some(h), true))
+        } else {
+            None
+        };
+        let hop_id = current_hop.map(|(id, _)| id);
         for vm in &registered {
             let (permit, permit_error) = self.scope(vm, host_id);
             if args.host_only && permit.is_none() && !permit_error {
@@ -456,6 +522,13 @@ impl RuntimeInventory {
                 continue;
             }
             let id = vm.get("id").and_then(Value::as_str).unwrap_or("");
+            candidates.insert(id, !expected);
+            if permit.is_some()
+                && Some(id) == hop_id
+                && hop.as_ref().is_some_and(|h| h.state == "running")
+            {
+                continue;
+            }
             let recheck = current_hop.is_some_and(|(hid, h)| {
                 hid == id
                     && h.get("status").and_then(Value::as_f64) == Some(200.0)
@@ -475,37 +548,13 @@ impl RuntimeInventory {
                 self.probe.run_root(),
                 published_key,
             ]));
-            candidates.push((vm.clone(), !expected, recheck, key));
+            jobs.push(async move { (id, self.read_probe(vm, &key, recheck, args.fresh).await) });
         }
-        let hop = if !args.fresh {
-            hop_health.map(|h| health_observation(Some(h), true))
-        } else {
-            None
-        };
-        let hop_id = current_hop.map(|(id, _)| id.to_string());
-        // Node's `MAX_PROBES` workers pulling the next candidate (crag-runtime-inventory.mjs:366-379).
-        // PANELPERF: the chunks used to await their probes one after another, so 37 slots were
-        // probed in series (container inspect up to 1.5 s + kernel health up to 2.5 s each).
-        let mut jobs = Vec::new();
-        for (vm, _, recheck, key) in &candidates {
-            let id = vm
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let (permit, _) = self.scope(vm, host_id);
-            if permit.is_some()
-                && Some(&id) == hop_id.as_ref()
-                && hop.as_ref().is_some_and(|h| h.state == "running")
-            {
-                continue;
-            }
-            jobs.push(async move { (id, self.read_probe(vm, key, *recheck, args.fresh).await) });
-        }
-        let observations: HashMap<String, Observation> = {
+        let observations: HashMap<&str, Observation> = {
             use futures_util::StreamExt as _;
+            let width = probe_width(jobs.len(), self.capacity);
             futures_util::stream::iter(jobs)
-                .buffer_unordered(MAX_PROBES)
+                .buffer_unordered(width)
                 .collect()
                 .await
         };
@@ -519,28 +568,26 @@ impl RuntimeInventory {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let candidate = candidates
-                .iter()
-                .find(|c| c.0.get("id").and_then(Value::as_str) == Some(id.as_str()));
+            let candidate = candidates.get(id.as_str());
             let (permit, permit_error) = self.scope(vm, host_id);
             if (args.host_only || candidate.is_none()) && permit.is_none() && !permit_error {
                 continue;
             }
             let hop_evidence = permit.is_some()
-                && Some(&id) == hop_id.as_ref()
+                && Some(id.as_str()) == hop_id
                 && hop.as_ref().is_some_and(|h| h.state == "running");
             let observed = if hop_evidence {
                 hop.clone().unwrap_or_else(|| unknown("unknown"))
             } else {
                 observations
-                    .get(&id)
+                    .get(id.as_str())
                     .cloned()
                     .unwrap_or_else(|| unknown("unknown"))
             };
             if observed.state != "unknown" {
                 any_known = true;
             }
-            if candidate.is_some_and(|c| c.1)
+            if candidate == Some(&true)
                 && permit.is_none()
                 && !permit_error
                 && observed.state != "running"
@@ -676,5 +723,123 @@ impl RuntimeInventory {
             Ok(Ok(p)) => p.state == "missing" || (p.state == "stopped" && p.restart_disabled),
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::subscription::testkit::{World, slot};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Fleet(AtomicUsize);
+
+    impl InventoryProbe for Fleet {
+        fn list_targets(&self) -> BoxFut<'_, Result<Vec<Value>, String>> {
+            Box::pin(async {
+                Ok((0..400)
+                    .map(|i| slot(&format!("v{i}"), "crag", "running", 1))
+                    .collect())
+            })
+        }
+        fn selects_crag(&self, _: &Value) -> bool {
+            true
+        }
+        fn published_config(&self, _: &Value) -> (String, bool) {
+            (String::new(), true)
+        }
+        fn observe<'a>(&'a self, _: &'a Value) -> BoxFut<'a, Result<Physical, String>> {
+            Box::pin(async {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Ok(Physical {
+                    state: "running".into(),
+                    ..Default::default()
+                })
+            })
+        }
+        fn health<'a>(&'a self, _: &'a Value) -> BoxFut<'a, Option<(Value, bool)>> {
+            Box::pin(async {
+                Some((
+                    json!({"status":200,"ok":true,"license_valid":true,"dataplane":"crag","internalTokenAuthenticated":true}),
+                    true,
+                ))
+            })
+        }
+        fn check_license(&self, _: &Value) -> Value {
+            json!({"ok":true})
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn large_fleet_fresh_snapshot_bypasses_cached_observations() {
+        let probe = Arc::new(Fleet(AtomicUsize::new(0)));
+        let slots = probe.list_targets().await.unwrap();
+        let (world, _, clock, dir) = World::new("large-fleet", slots.clone());
+        for vm in &slots {
+            world
+                .activate_binding(vm, "fixture", &Default::default())
+                .unwrap();
+        }
+        let capacity = probe_capacity(12, 32 << 30, 8 << 30);
+        assert_eq!(capacity, 24);
+        assert_eq!(probe_width(64, capacity), 8);
+        assert_eq!(probe_capacity(16, 16 << 30, 8 << 30), 8);
+        assert_eq!(probe_capacity(16, 32 << 30, 2 << 30), 8);
+        assert_eq!(probe_capacity(64, 64 << 30, 8 << 30), 32);
+        for capacity in [capacity, BASE_PROBES] {
+            probe.0.store(0, Ordering::Relaxed);
+            let inv = RuntimeInventory::with_capacity(
+                probe.clone(),
+                world.clone(),
+                crate::env::HostEnv::harness("fleet", clock.clone()),
+                capacity,
+            );
+            let args = SnapshotArgs {
+                host_only: true,
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                assert_eq!(
+                    inv.snapshot(args.clone(), None).await.unwrap().raw["host_running_vms"],
+                    400
+                );
+            }
+            assert_eq!(probe.0.load(Ordering::Relaxed), 400);
+            let start = tokio::time::Instant::now();
+            let fresh = inv
+                .snapshot(
+                    SnapshotArgs {
+                        fresh: true,
+                        timeout_ms: Some(crate::subscription::RUNTIME_SNAPSHOT_TIMEOUT_MS),
+                        ..args.clone()
+                    },
+                    None,
+                )
+                .await;
+            eprintln!(
+                "fresh={:?}, probes={}",
+                start.elapsed(),
+                probe.0.load(Ordering::Relaxed) - 400
+            );
+            assert_eq!(fresh.unwrap().raw["host_running_vms"], 400);
+            assert_eq!(probe.0.load(Ordering::Relaxed), 800);
+            assert_eq!(
+                start.elapsed().as_millis(),
+                if capacity == 8 { 5000 } else { 1700 }
+            );
+            let timeout = inv
+                .snapshot(
+                    SnapshotArgs {
+                        fresh: true,
+                        timeout_ms: Some(50),
+                        ..args
+                    },
+                    None,
+                )
+                .await;
+            assert_eq!(timeout.unwrap_err(), "crag_runtime_inventory_unavailable");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

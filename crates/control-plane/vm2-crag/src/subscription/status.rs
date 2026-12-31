@@ -13,9 +13,6 @@ fn put(m: &mut Map<String, Value>, k: &str, v: Value) {
     m.insert(k.into(), v);
 }
 
-/// `ENABLED_PROBE_CONCURRENCY` (crag-subscription.mjs:32).
-pub const ENABLED_PROBE_CONCURRENCY: usize = 8;
-
 /// Collation of `a.localeCompare(b)` approximated for slot ids (case-insensitive first).
 fn locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     a.to_lowercase()
@@ -37,12 +34,6 @@ impl HostSubscription {
         Ok(false)
     }
 
-    /// `countEnabledSlots(vms, opts)` (crag-subscription.mjs:1320-1338): up to
-    /// `ENABLED_PROBE_CONCURRENCY` (8, :32) probes run at once; any probe failure voids the count
-    /// and stops starting new probes.
-    ///
-    /// PANELPERF: the chunks used to be awaited one future after another (`for f in futs { f.await
-    /// }`), so 37 slots ran their Docker / guest checks strictly in series (~59 s in production).
     async fn count_enabled_slots(&self, vms: &[Value], opts: ReadyOpts) -> CragResult<Option<u64>> {
         let mut probes: Vec<super::BoxFut<'_, CragResult<bool>>> = Vec::new();
         for vm in vms {
@@ -50,7 +41,9 @@ impl HostSubscription {
                 probes.push(f);
             }
         }
-        count_enabled(probes).await.map(Some)
+        count_enabled(probes, crate::inventory::host_probe_capacity())
+            .await
+            .map(Some)
     }
 
     /// `runtimeStatus(rights)`: `Ok(None)` = the rights moved while probing (retry).
@@ -450,13 +443,13 @@ impl HostSubscription {
     }
 }
 
-/// The worker pool of `countEnabledSlots`: at most [`ENABLED_PROBE_CONCURRENCY`] probes in
-/// flight; the first failure is returned and nothing new starts after it.
 pub(crate) async fn count_enabled(
     probes: Vec<super::BoxFut<'_, CragResult<bool>>>,
+    capacity: usize,
 ) -> CragResult<u64> {
     use futures_util::StreamExt as _;
-    let mut probes = futures_util::stream::iter(probes).buffer_unordered(ENABLED_PROBE_CONCURRENCY);
+    let width = crate::inventory::probe_width(probes.len(), capacity);
+    let mut probes = futures_util::stream::iter(probes).buffer_unordered(width);
     let mut enabled = 0u64;
     while let Some(r) = probes.next().await {
         if r? {
@@ -477,7 +470,8 @@ async fn enabled_probes_bound_large_fleet_latency() {
             })
         })
         .collect();
-    assert_eq!(count_enabled(probes).await.unwrap(), 200);
+    assert_eq!(count_enabled(probes, 24).await.unwrap(), 200);
+    assert_eq!(start.elapsed().as_millis(), 1700);
     assert!(
         start.elapsed().as_millis() < 4000,
         "elapsed={:?}",
