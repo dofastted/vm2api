@@ -101,10 +101,12 @@ function html(node: ReactNode): string {
   )
 }
 
+/** 只留看得见的文字，`title` 之类的属性不算。 */
 const textOf = (markup: string) => markup.replace(/<[^>]*>/g, ' ')
 
 type TableProps = ComponentProps<typeof VmTable>
 
+/** 详细运维的表格；列偏好和页面一样从 localStorage 读。 */
 function Table({ vms, ...rest }: Partial<TableProps> & { vms: Vm[] }) {
   const columns = useTableColumns(rest.scope ?? 'all')
   return (
@@ -120,6 +122,7 @@ function Table({ vms, ...rest }: Partial<TableProps> & { vms: Vm[] }) {
   )
 }
 
+/** 简明巡检的列表。 */
 function Brief({
   vms,
   ...rest
@@ -135,6 +138,7 @@ function Brief({
   )
 }
 
+/** 抽屉的头部和正文，不含弹层外壳。 */
 function Drawer({ vm, now = Date.now() }: { vm: Vm; now?: number }) {
   return (
     <>
@@ -153,6 +157,7 @@ function render(over: Partial<Vm> = {}, props: Partial<TableProps> = {}) {
   )
 }
 
+/** 默认不显示的列也打开。 */
 const ALL_COLS = {
   [COL_HIDDEN_STORAGE_KEY]: JSON.stringify(OPTIONAL_COLS.map((id) => `+${id}`)),
 }
@@ -178,6 +183,7 @@ function withStorage<T>(entries: Record<string, string>, run: () => T): T {
   }
 }
 
+/** 某一行里某一列的内容；`id` 是首列，`ops` 是操作列。 */
 function cellOf(markup: string, col: string, vmId = 'vm-01'): string {
   const row = markup.split(`data-vm-row="${vmId}"`)[1]
   if (!row) throw new Error(`没有 ${vmId} 这一行`)
@@ -603,6 +609,7 @@ describe('VM table column layout', () => {
         defaultColOrder(scope).filter((id) => !OPTIONAL_COLS.includes(id))
       )
     }
+    // OpenAI 的警告都在「模型降级」列，紧跟调度列，不用横向滚动。
     expect(headersOf(render({}, { scope: 'gpt' })).slice(0, 4)).toEqual([
       'sched',
       'fable',
@@ -814,6 +821,7 @@ describe('VM row interaction and health', () => {
           checked_at: null,
         },
       })
+      // 只写在 title 里的，触屏上看不到，也读不出来。
       expect(textOf(html(<Drawer vm={vm} />))).toContain(label)
     }
   })
@@ -942,6 +950,7 @@ describe('VM account column kernel label', () => {
     }
     expect(table).toContain('px-011f7746')
     expect(cellOf(table, 'sched', gemini.id)).toContain('role="switch"')
+    // 眼下该做的是拉模型，不给一个打不开的调度开关。
     expect(list).toContain('data-slot-action="detail"')
     expect(list).toContain('去拉取模型')
 
@@ -1197,6 +1206,7 @@ describe('VM account column kernel label', () => {
       runtime_type: 'kvm',
       node_name: '测试集群',
     }
+    // 节点名只对能看节点的账号显示（revealNode），这里按管理员渲染。
     const markup = withStorage(ALL_COLS, () =>
       html(
         <PanelCapabilitiesContext.Provider
@@ -1208,9 +1218,11 @@ describe('VM account column kernel label', () => {
     )
     const identity = cellOf(markup, 'id')
     expect(identity).toContain('aria-label="anthropic"')
+    // 完整邮箱优先，不截成 5...@5；槽位编号另有徽章。
     expect(identity).toContain('>account@example.com</button>')
     expect(identity).toContain('data-slot-code="vm-01"')
     expect(identity).toContain('Max')
+    // Claude 的 OAuth 授权实际按 Console 形式调用，界面写 Console。
     expect(identity).toContain('>Console</span>')
     expect(identity).not.toContain('OAuth')
     const instance = cellOf(markup, 'account')
@@ -1528,6 +1540,7 @@ describe('Gemini VM page full UI alignment', () => {
       },
     })
 
+    // Quota & state mapping
     expect(vmWindows(gemini).map((w) => [w.key, w.pct])).toEqual([
       ['5h', 75],
       ['7d', 40],
@@ -1535,6 +1548,7 @@ describe('Gemini VM page full UI alignment', () => {
     expect(gemini.seats_used).toBe(1)
     expect(gemini.seats_max).toBe(10)
 
+    // 1. 表格每一列都有数，不写「不适用」；额度写剩余
     const table = html(<Table vms={[gemini]} />)
     const cell = (col: string) => cellOf(table, col, gemini.id)
     expect(cell('health')).toContain('>95.0%</b>')
@@ -1548,12 +1562,14 @@ describe('Gemini VM page full UI alignment', () => {
     expect(table).not.toContain('普通槽')
     expect(table).not.toContain('$12.34')
 
+    // 2. 简明巡检的一行：额度、成功率、今日费用、在途
     const row = html(<Brief vms={[gemini]} />)
     expect(row).toContain('>95.0%</b>')
     expect(row).toContain('>$3.45</b>')
     expect(row).toContain('在途')
     expect(row).toContain('>1/10</span>')
 
+    // 3. 顶部汇总把 Gemini 的费用和成功率算进去
     const posture = html(
       <VmPosture
         vms={[gemini]}
@@ -1569,6 +1585,7 @@ describe('Gemini VM page full UI alignment', () => {
     expect(posture).toContain('有读数 <b>1</b>')
     expect(posture).not.toContain('普通槽')
 
+    // 4. 抽屉列出多组共享额度、成本和窗口剩余
     const now = Date.parse('2030-01-01T02:00:00Z')
     const drawer = html(<Drawer vm={gemini} now={now} />)
     for (const label of [
@@ -1588,6 +1605,7 @@ describe('Gemini VM page full UI alignment', () => {
     expect(textOf(drawer)).toMatch(/5H 剩余\s+25%/)
     expect(textOf(drawer)).toMatch(/7D 剩余\s+60%/)
 
+    // 5. SlotIdentity identifies Gemini instead of Claude; email-first with custom name in tooltip
     const identity = html(<SlotIdentity vm={gemini} compact />)
     expect(identity).toContain('>Gemini</span>')
     expect(identity).toContain('>gem@example.com</span>')
@@ -1596,6 +1614,7 @@ describe('Gemini VM page full UI alignment', () => {
     )
     expect(identity).not.toContain('>Claude</span>')
 
+    // 5b. All three platforms show full email first (CSS truncate, no 5...@5 collision) and support showSlotCode toggle
     const sampleEmail = '12345678@gmail21321.com'
     const allSlots: Vm[] = [
       {
@@ -1631,11 +1650,13 @@ describe('Gemini VM page full UI alignment', () => {
         expect(view).toContain(`>${sampleEmail}</button>`)
         expect(view).not.toContain(badge)
       }
+      // SlotIdentity 邮箱优先，自定义名和编号放悬停 title
       const slotIdentity = html(<SlotIdentity vm={slot} compact showSlotCode />)
       expect(slotIdentity).toContain(`>${sampleEmail}</span>`)
       expect(slotIdentity).toContain(`>${slot.slot_code}</span>`)
     }
 
+    // 5c. 有凭证生命周期时，抽屉的成本段接着写凭证累计
     const lifecycle = html(
       <Drawer
         now={now}
@@ -1662,6 +1683,7 @@ describe('Gemini VM page full UI alignment', () => {
     expect(lifecycle).toContain('50 请求 (98.0%)')
     expect(lifecycle).toMatch(/累计消耗.*\$28\.90/)
 
+    // 6. Probed Gemini participates in remain sort alongside normal slots
     const claudeLow: Vm = {
       id: 'vm-low',
       has_token: true,
@@ -2015,6 +2037,7 @@ describe('VM table first-column resize and Gemini presentation', () => {
       expect(table).not.toContain(text)
     }
 
+    // 名称和邮箱相同时只写一次
     const sameName = html(
       <Table
         vms={[
@@ -2053,6 +2076,7 @@ describe('VM table first-column resize and Gemini presentation', () => {
     expect(apiKey).not.toContain('遥测')
     expect(apiKey).not.toContain('不适用')
 
+    // Claude 和 Gemini 混排时共用一列：Claude 写 Fable 剩余，Gemini 写模型
     const claudeSlot: Vm = {
       id: 'vm-claude-1',
       name: 'Claude Primary',
@@ -2067,6 +2091,7 @@ describe('VM table first-column resize and Gemini presentation', () => {
     expect(cellOf(mixed, 'fable', 'vm-claude-1')).toContain('>55%<')
     expect(cellOf(mixed, 'fable', richSlot.id)).toContain('>4 模型</span>')
 
+    // Partially exhausted Gemini account surfaces available/total models & tooltip details
     const partialExhaustedSlot = geminiSlot({
       ...baseEnv,
       id: 'gem-partial-exhausted',
@@ -2182,6 +2207,7 @@ describe('VM table first-column resize and Gemini presentation', () => {
       expect(detailHtml).not.toContain(removed)
     }
 
+    // Legacy account without computer_profile and unknown telemetry
     const legacySlot = geminiSlot({
       id: 'gem-legacy-1',
       name: 'Legacy Gemini',
@@ -2254,6 +2280,7 @@ describe('VM table first-column resize and Gemini presentation', () => {
       },
     }
 
+    // Inherit (absent override)
     const inheritedDraft = draftOf(baseVm)
     expect(inheritedDraft.quota.daily_session_limit).toEqual({
       own: false,
@@ -2261,6 +2288,7 @@ describe('VM table first-column resize and Gemini presentation', () => {
     })
     expect(patchOf(baseVm, inheritedDraft)).toEqual({})
 
+    // Set explicit 0 (unlimited override)
     const zeroOverrideDraft = {
       ...inheritedDraft,
       quota: {
@@ -2272,6 +2300,7 @@ describe('VM table first-column resize and Gemini presentation', () => {
       quota_override: { daily_session_limit: 0 },
     })
 
+    // Set explicit positive integer override
     const positiveOverrideDraft = {
       ...inheritedDraft,
       quota: {
@@ -2283,6 +2312,7 @@ describe('VM table first-column resize and Gemini presentation', () => {
       quota_override: { daily_session_limit: 120 },
     })
 
+    // VM already has explicit 0 override: unchanged -> no patch; clear -> quota_override: null
     const zeroVm: Vm = {
       ...baseVm,
       quota_override: { daily_session_limit: 0 },
@@ -2304,6 +2334,7 @@ describe('VM table first-column resize and Gemini presentation', () => {
       })
     ).toEqual({ quota_override: null })
 
+    // Block & editor SSR rendering
     const blockHtml = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
         <VmSchedulingBlock vm={baseVm} />
@@ -2334,6 +2365,7 @@ describe('VM table first-column resize and Gemini presentation', () => {
     expect(hourlyHtml).toContain('>3/3</span>')
     expect(hourlyHtml).toContain('>12/50</span>')
 
+    // Per-VM override stays active even when global daily_session_gate.enabled is false
     const perVmActiveWhileGlobalOff: Vm = {
       ...baseVm,
       quota_override: { daily_session_limit: 20 },
@@ -2358,6 +2390,7 @@ describe('VM table first-column resize and Gemini presentation', () => {
     expect(perVmActiveHtml).toContain('Asia/Shanghai')
     expect(perVmActiveHtml).not.toContain('全局闸门未启用')
 
+    // Fully disabled (enabled: false, active: false) shows static policy + 全局闸门未启用 tooltip
     const disabledGateVm: Vm = {
       ...baseVm,
       quota_inherited: { ...baseVm.quota_inherited!, daily_session_limit: 0 },
@@ -2402,12 +2435,14 @@ describe('VM table tail data-column resize', () => {
       },
     }
 
+    // 键名契约：写入必须落在 DATA_COL_WIDTHS_STORAGE_KEY，且不碰首列键。
     writeDataColWidths({ today: 96, seats: 120 }, fakeStorage)
     expect(store.get(DATA_COL_WIDTHS_STORAGE_KEY)).toBe(
       JSON.stringify({ today: 96, seats: 120 }, ['today', 'seats'])
     )
     expect(store.has(FIRST_COL_STORAGE_KEY)).toBe(false)
 
+    // 读回：过滤未知键与非正数，越界值收进钳制区间。
     store.set(
       DATA_COL_WIDTHS_STORAGE_KEY,
       JSON.stringify({
@@ -2426,6 +2461,7 @@ describe('VM table tail data-column resize', () => {
     expect(clampDataColWidth(5000)).toBe(DATA_COL_MAX_WIDTH)
     expect(clampDataColWidth(96.4)).toBe(96)
 
+    // 清空后 removeItem。
     writeDataColWidths({}, fakeStorage)
     expect(store.has(DATA_COL_WIDTHS_STORAGE_KEY)).toBe(false)
     expect(readDataColWidths(fakeStorage)).toEqual({})
@@ -2442,6 +2478,7 @@ describe('VM table tail data-column resize', () => {
       'minmax(240px,max-content) minmax(130px,auto) 96px 120px minmax(56px,auto) 76px'
     )
     expect(track({ today: 96 }, true)).toMatch(/^40px minmax\(240px/)
+    // 每一列都有默认轨道，否则表头会溢出到隐式轨道而错位。
     expect(
       buildVmTableGridTemplate(false, null, {}, DEFAULT_COL_ORDER)
     ).not.toContain('undefined')
@@ -2464,6 +2501,7 @@ describe('VM table tail data-column resize', () => {
       const markup = html(
         <Table vms={[{ id: 'vm-1', name: '01', has_token: true }]} />
       )
+      // 所有可见的可移动列各有一个把手，不含操作列与首列。
       const grips = markup.match(/data-col-resizer="(?!first")[^"]+"/g) ?? []
       expect(grips).toHaveLength(
         DEFAULT_COL_ORDER.length - OPTIONAL_COLS.length
@@ -2472,7 +2510,9 @@ describe('VM table tail data-column resize', () => {
       expect(markup).toContain(
         'aria-label="拖拽调整该列宽度，双击或按 Home 键恢复默认"'
       )
+      // 持久化宽度渲染为固定轨道。
       expect(markup).toMatch(/ 96px minmax\(80px,auto\) minmax\(56px,auto\)/)
+      // 键盘步进与 Home 重置。
       expect(nextDataColWidthForKey('ArrowRight', 96, 76)).toEqual({
         handled: true,
         next: 104,
@@ -2558,6 +2598,7 @@ describe('VM list secondary info columns', () => {
     for (const text of ['US-East-01', '供应商布局测试', '布局节点池']) {
       expect(cell('id')).not.toContain(text)
     }
+    // 收起这几列时，供应商和预热在简明巡检里仍看得到。
     const row = html(<Brief vms={[{ id: 'vm-01', ...secondary }]} />)
     expect(row).toContain('供应商布局测试')
     expect(row).toContain('预热中')
@@ -2619,6 +2660,7 @@ describe('VM list secondary info columns', () => {
       has_token: true,
       codex_usage: { windows: [{ id: '24h', label: '24h', used_percent: 10 }] },
     })
+    // Codex 的自定义周期借用 5H 那一列，并写明是哪个周期。
     expect(cellOf(custom, '5h')).toContain('>90%<')
     expect(cellOf(custom, '5h')).toContain('24H')
     expect(cellOf(custom, '7d')).toContain('title="这个档位没有这项额度"')
@@ -2646,6 +2688,7 @@ describe('VM list secondary info columns', () => {
       html(<Brief vms={[slot]} showSlotCode={showSlotCode} />),
     ]
 
+    // 1. Upgraded bound slot: vm.id = "vm-31", vm.name = "vm-c-01", vm.slot_code = "vm-c-01"
     const boundUpgraded: Vm = {
       id: 'vm-31',
       name: 'vm-c-01',
@@ -2660,6 +2703,7 @@ describe('VM list secondary info columns', () => {
     for (const view of views(boundUpgraded, true)) {
       expect(view).toContain('data-slot-code="vm-c-01"')
       expect(view).toContain('>codex.user@example.com</button>')
+      // 编号只出现一次，不再当成备注名重复
       expect(textOf(view).match(/vm-c-01/g)).toHaveLength(1)
     }
     for (const view of views(boundUpgraded, false)) {
@@ -2667,6 +2711,7 @@ describe('VM list secondary info columns', () => {
       expect(view).not.toContain('data-slot-code="vm-c-01"')
       expect(textOf(view)).not.toContain('vm-c-01')
     }
+    // 隐藏后，编号在表格的悬停提示里还查得到
     expect(views(boundUpgraded, false)[0]).toContain(
       'title="vm-c-01 · codex.user@example.com · vm-31"'
     )
@@ -2687,6 +2732,7 @@ describe('VM list secondary info columns', () => {
       'title="vm-c-01 · codex.user@example.com · vm-31"'
     )
 
+    // 2. Unbound/empty slots (both upgraded vm.name === vm.slot_code and legacy numeric name "31")
     const emptyVariants: Vm[] = [
       {
         id: 'vm-31',
@@ -2733,6 +2779,7 @@ describe('VM list secondary info columns', () => {
       expect(idHide).toContain('title="vm-c-01 · vm-31"')
     }
 
+    // 2b. Token bound without email shows 未绑定邮箱 without leaking slot_code when hidden
     const tokenNoEmail: Vm = {
       id: 'vm-02',
       name: 'vm-a-02',
@@ -2746,6 +2793,7 @@ describe('VM list secondary info columns', () => {
       expect(textOf(view)).toContain('未绑定邮箱')
     }
 
+    // 3. Genuine user custom name ("主号-Pro") is preserved alongside email-first & showSlotCode toggle
     const customBound: Vm = {
       ...boundUpgraded,
       name: '主号-Pro',
@@ -2771,6 +2819,7 @@ describe('VM list secondary info columns', () => {
       expect(view).toContain('>主号-Pro</button>')
     }
 
+    // 4. 抽屉和名称输入框不把编号当成自定义名
     const drawer = html(<Drawer vm={boundUpgraded} />)
     expect(drawer).toContain('data-slot-code="vm-c-01"')
     expect(drawer).toContain('<dt>名称</dt><dd>—</dd>')
@@ -2893,6 +2942,7 @@ describe('状态、额度与占位', () => {
     ])
     expect(families[1].resetAt).toBe('2030-01-01T04:00:00Z')
 
+    // Reset time must track the tightest bottleneck model, not a fuller model with an earlier reset.
     const misalignedResetEnv: NonNullable<Vm['gemini']> = {
       ...env,
       account: {
@@ -2919,6 +2969,7 @@ describe('状态、额度与占位', () => {
     expect(geminiFamily?.remainingPct).toBeCloseTo(59)
     expect(geminiFamily?.resetAt).toBe('2030-01-06T06:00:00Z')
 
+    // Snapshot marked unknown never fabricates remaining %
     const unknownEnv: NonNullable<Vm['gemini']> = {
       ...env,
       quota_status: {
@@ -2946,6 +2997,7 @@ describe('状态、额度与占位', () => {
     expect(detail).toContain('gemini-3.1-flash-image')
     for (const left of ['85%', '35%', '15%']) expect(detail).toContain(left)
 
+    // 快照过期时，悬停提示也不留旧余量和旧重置时间。
     expect(table).toContain('gemini-2.5-pro：余 35%（重置 ')
     const staleTable = html(
       <Table
@@ -2968,6 +3020,7 @@ describe('状态、额度与占位', () => {
     expect(staleTable).toContain('gemini-3.1-flash-image：已耗尽')
     expect(staleTable).not.toMatch(/余 \d+%|（重置 /)
 
+    // 快照未知时写原因，不画任何比例。
     const unknownVm = geminiSlot(unknownEnv)
     for (const view of [
       html(<Table vms={[unknownVm]} />),
@@ -2978,6 +3031,7 @@ describe('状态、额度与占位', () => {
       expect(textOf(view)).not.toMatch(/(?:85|35|15)%/)
     }
 
+    // API key Gemini slot must never render fake Antigravity model-family quota panel
     const apiKeyVm = geminiSlot({
       ...env,
       id: 'gem-apikey-no-panel',
@@ -3153,6 +3207,7 @@ describe('状态、额度与占位', () => {
     })
     expect(cancelledHtml).not.toContain('data-auto-stop-state')
 
+    // 抽屉里同样看得到倒计时。
     const drawer = html(
       <Drawer
         vm={{
@@ -3203,6 +3258,7 @@ describe('状态、额度与占位', () => {
     ]) {
       expect(textOf(view)).toContain('70%')
       expect(textOf(view)).toContain('仅周额度')
+      // 5H 只出现在「没有 5H 窗口」这句说明里，不再画一格空读数。
       expect(textOf(view).match(/5H/gi)).toHaveLength(1)
       expect(textOf(view)).toMatch(/没有 5H 窗口/)
     }
@@ -3347,6 +3403,7 @@ describe('状态、额度与占位', () => {
     const banDrawer = html(<Drawer vm={banVm} />)
     expect(banDrawer).toContain('已封禁')
     expect(banDrawer).toContain('href="https://forms.gle/hGzM9MEUv2azZsrb9"')
+    // 简明巡检里也写明原因，不只标一个「不可用」。
     const brief = textOf(html(<Brief vms={[verifyVm, banVm]} />))
     expect(brief).toContain('需验证')
     expect(brief).toContain('已封禁')
@@ -3500,17 +3557,20 @@ describe('状态、额度与占位', () => {
       },
     }
 
+    // Item 6: the trigger is a focusable button with an opaque focus ring.
     const degHtml = renderBadge(degradedCodex)
     expect(degHtml).toMatch(
       /<button type="button" data-openai-degradation="degraded"/
     )
     expect(degHtml).toContain('focus-visible:ring-ring')
     expect(degHtml).not.toMatch(/focus-visible:ring-[a-z-]+\/\d+/)
+    // Item 2: Chinese main label and 「降智信号 x/3」, no English / ×N.
     expect(mainLabel(degHtml)).toBe('降级')
     expect(text(degHtml)).toContain('· 降智信号 2/3')
     expect(degHtml).not.toContain('×')
     expect(degHtml).not.toContain('>degraded')
 
+    // Item 1: restricted wins over degraded and over normal; never green.
     const restrictedDegraded: Vm = {
       id: 'vm-cx-res',
       platform: 'openai',
@@ -3527,6 +3587,7 @@ describe('状态、额度与占位', () => {
     expect(resHtml).toContain('data-openai-degradation="restricted"')
     expect(mainLabel(resHtml)).toBe('受限')
     expect(resHtml).toContain('text-amber-800')
+    // Item 5: 「生图可用」 tag next to the restricted badge.
     expect(resHtml).toContain('data-openai-image-key="true"')
     expect(resHtml).toContain('生图可用')
 
@@ -3546,10 +3607,13 @@ describe('状态、额度与占位', () => {
     expect(resNormHtml).not.toContain('status-ok')
     expect(resNormHtml).not.toContain('正常')
     expect(text(resNormHtml)).toContain('· 降智信号 0/3')
+    // Round 3 item 3: 「降智信号 」 is a separate span so the phone list can hide it.
     expect(resNormHtml).toContain(
       '<span data-count-prefix="">降智信号 </span>0/3'
     )
+    // Item 11: image key tag only when the field is explicitly true.
     expect(resNormHtml).not.toContain('生图可用')
+    // Non-compact (detail page) spells out the cleared count; compact keeps it in the tooltip.
     expect(resNormHtml).not.toContain('计数已清零')
     expect(renderBadge(restrictedNormalCleared, false)).toContain(
       '计数已清零，等待定时探针确认恢复'
@@ -3568,11 +3632,13 @@ describe('状态、额度与占位', () => {
     expect(mainLabel(okHtml)).toBe('正常')
     expect(okHtml).not.toContain('降智信号')
 
+    // Item 7: unprobed Codex slots show a gray 「模型未探测」 (distinct from quota 「额度未探测」).
     for (const vm of [unprobedCodex, unknownCodex]) {
       const badge = renderBadge(vm)
       expect(badge).toContain('data-openai-degradation="unknown"')
       expect(mainLabel(badge)).toBe('模型未探测')
     }
+    // Round 3 item 2: the shared label is 「模型未探测」 and the tooltip doesn't double the prefix.
     expect(DEGRADATION_LABEL.unknown).toBe('模型未探测')
     const unknownTip = degradationTooltip(unknownCodex.openai_degradation)
     expect(unknownTip.split('\n')[0]).toBe(
@@ -3582,9 +3648,11 @@ describe('状态、额度与占位', () => {
       '模型未探测：尚未执行 OpenAI 降级探测'
     )
     expect(unknownTip + degradationTooltip(null)).not.toContain('模型模型')
+    // Claude and Gemini never show a degradation badge.
     expect(renderBadge(claudeVm)).toBe('')
     expect(renderBadge(geminiVm)).toBe('')
 
+    // 详细表的平台列：降级的写信号数，正常和没测过的写徽章，Claude 没有。
     const table = html(
       <Table vms={[degradedCodex, normalCodex, unprobedCodex, claudeVm]} />
     )
@@ -3598,6 +3666,7 @@ describe('状态、额度与占位', () => {
     )
     expect(platformCell('vm-cl-1')).not.toContain('data-openai-degradation')
 
+    // Tooltip: restricted first line, signal x/threshold, image key only when true, next scheduled check.
     const now = Date.parse('2026-12-21T00:00:00.000Z')
     const restrictedTip = degradationTooltip(
       {
@@ -3634,6 +3703,7 @@ describe('状态、额度与占位', () => {
     )
     expect(clearedTip).not.toMatch(/^正常/)
     expect(clearedTip).toContain('计数已清零，等待定时探针确认恢复')
+    // Item 11: missing image_key_available must not claim the key works.
     expect(clearedTip).not.toContain('生图专属密钥仍可用')
     expect(clearedTip).toContain('生图可用性未知')
 
@@ -3703,6 +3773,7 @@ describe('状态、额度与占位', () => {
       expect(view).toContain('生图可用')
       expect(view).not.toMatch(/class="[^"]*(?:^| )opacity-50/)
     }
+    // 和降级无关的停用、冷却原因也在这一列。
     expect(
       textOf(cellOf(html(<Table vms={[off]} />), 'fable', off.id))
     ).toContain('已手动暂停调度')
@@ -3724,6 +3795,7 @@ describe('状态、额度与占位', () => {
     )?.[1]
     expect(why).toBeTruthy()
     expect(textOf(cellOf(cooled, 'sched', cooling.id))).not.toContain(why!)
+    // 抽屉里写全信号数和生图密钥。
     const drawer = textOf(html(<Drawer vm={off} />))
     expect(drawer).toContain('3/3')
     expect(drawer).toContain('生图')
@@ -3889,9 +3961,11 @@ describe('状态、额度与占位', () => {
         .replace(/\s+/g, ' ')
         .match(/占位 (.*?) 请求中/)?.[1]
         .trim()
+    // 只要有一台不限，整队就不能写成「已用 / 上限」。
     expect(seatsOf([unlimitedA])).toBe('3 / 不限')
     expect(seatsOf([unlimitedA, cappedB])).toBe('5 / 不限')
 
+    // 没有占位概念的 Claude（`seats_max: null`）不影响合计，也不算「未上报」。
     const noSeatClaude: Vm = {
       id: 'vm-cl-stopped',
       name: 'claude-stopped',
@@ -3920,6 +3994,7 @@ describe('状态、额度与占位', () => {
       const el = node as El
       if (!el.props) return
       visit(el)
+      // 只展开表格自己的行和首列，其余组件不动。
       const inner = (el.type as { type?: unknown } | null)?.type ?? el.type
       const name = typeof inner === 'function' ? inner.name : ''
       if (name === 'VmTableRow' || name === 'IdentityCell') {
@@ -3931,6 +4006,7 @@ describe('状态、额度与占位', () => {
       { id: 'vm-01', email: 'a@example.com' },
       { id: 'vm-02', email: 'b@example.com' },
     ]
+    /** 在一次真实渲染里取出元素树，再直接触发上面的回调。 */
     const pick = (props: Partial<TableProps>) => {
       const found: El[] = []
       function Probe() {
@@ -3961,6 +4037,7 @@ describe('状态、额度与占位', () => {
     const normal = pick({ onOpen })
     call(normal('data-vm-open', 'vm-01')[0], 'onClick', {})
     expect(onOpen).toHaveBeenLastCalledWith(vms[0])
+    // 点行里空白处也能打开；点到按钮、链接时由它们自己处理。
     const row = normal('data-vm-row', 'vm-02')[0]
     call(row, 'onClick', {
       target: { closest: () => null },
@@ -3971,12 +4048,14 @@ describe('状态、额度与占位', () => {
       target: { closest: () => ({}) },
       currentTarget: inside,
     })
+    // 菜单挂在 body 上，冒泡过来的点击不算点这一行。
     call(row, 'onClick', {
       target: { closest: () => null },
       currentTarget: { contains: () => false },
     })
     expect(onOpen).toHaveBeenCalledTimes(2)
 
+    // ↑ / ↓ 在各行之间移动，到头就停。
     const buttons = [0, 1].map(() => ({
       focus: vi.fn(),
       hasAttribute: (name: string) => name === 'data-vm-open',
@@ -3997,6 +4076,7 @@ describe('状态、额度与占位', () => {
     expect(buttons[0].focus).toHaveBeenCalledTimes(1)
     expect(press('ArrowDown', buttons[1])).not.toHaveBeenCalled()
 
+    // 勾选时点整行是勾选，按住 Shift 连选；点名称仍是打开。
     onOpen.mockClear()
     const onToggle = vi.fn()
     const picking = pick({
@@ -4040,6 +4120,7 @@ describe('大列表虚拟化', () => {
       expect(at(count)).not.toContain('data-virtualized')
       expect(rowsIn(at(count))).toBe(count)
     }
+    // 80 台分两页，一页 50 行。
     for (const count of [41, 80]) {
       const markup = at(count)
       const drawn = rowsIn(markup)
@@ -4154,6 +4235,7 @@ describe('多列排序', () => {
         inflight,
         utilization_5h: inflight == null ? undefined : inflight / 10,
       }) as Vm
+    // 5H 列写的是剩余额度，升序就是先看快用完的：d 剩 60%，b 剩 80%。
     const markup = html(
       <Table
         vms={[slot('a', 5), slot('b', 5, 2), slot('c', 9, 1), slot('d', 5, 4)]}
@@ -4167,6 +4249,7 @@ describe('多列排序', () => {
     expect(
       [...markup.matchAll(/data-vm-row="([a-d])"/g)].map((m) => m[1])
     ).toEqual(['c', 'd', 'b', 'a'])
+    // 读屏一次只认一列。
     expect(markup.match(/aria-sort=/g)).toHaveLength(1)
   })
 })
