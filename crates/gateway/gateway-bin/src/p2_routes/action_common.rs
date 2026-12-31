@@ -1454,6 +1454,14 @@ pub(crate) async fn record_action_billing_and_log(
         None
     };
 
+    let delivered_image = is_images
+        && status < 300
+        && media.is_none()
+        && (codex_images.is_some_and(|n| n > 0)
+            || response_val.is_some_and(|v| super::payload_image_count(v) > 0));
+    if delivered_image && !cost.as_ref().is_some_and(|c| c.known) {
+        tracing::warn!(%request_id, "image delivered without a verifiable price or usage");
+    }
     let actual_cost = cost.as_ref().map(|c| c.actual_cost).unwrap_or(0.0);
     if status < 300
         && !matches!(media, Some(MediaBilling::LogOnly))
@@ -1534,6 +1542,7 @@ pub(crate) async fn record_action_billing_and_log(
     } else {
         account_id.map(str::to_owned)
     };
+    let model = if is_images { up_model } else { req_model };
     let row = UsageLogRow {
         id: format!("{request_id}_{}", P2_SEQ.fetch_add(1, Ordering::Relaxed)),
         request_id: request_id.to_string(),
@@ -1542,7 +1551,8 @@ pub(crate) async fn record_action_billing_and_log(
         method: Some(method.to_owned()),
         path: Some(path.to_owned()),
         protocol: Some(protocol.to_owned()),
-        model: (!req_model.is_empty()).then(|| req_model.to_owned()),
+        model: (!model.is_empty()).then(|| model.to_owned()),
+        image_model: (is_images && !up_model.is_empty()).then(|| up_model.to_owned()),
         requested_model: (!req_model.is_empty()).then(|| req_model.to_owned()),
         upstream_model: (!up_model.is_empty()).then(|| up_model.to_owned()),
         model_mismatch: compute_model_mismatch(req_model, up_model),
@@ -1592,7 +1602,10 @@ pub(crate) async fn record_action_billing_and_log(
         },
         total_cost: cost.as_ref().filter(|c| c.known).map(|c| c.total_cost),
         actual_cost: cost.as_ref().filter(|c| c.known).map(|c| c.actual_cost),
-        pricing_model: cost.as_ref().map(|c| c.db_pricing_model().to_owned()),
+        pricing_model: cost
+            .as_ref()
+            .map(|c| c.db_pricing_model().to_owned())
+            .or_else(|| delivered_image.then(|| gateway_upstream::UNPRICED_MODEL.to_owned())),
         price_source: cost
             .as_ref()
             .filter(|c| c.known)

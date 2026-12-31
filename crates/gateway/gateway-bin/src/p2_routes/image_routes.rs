@@ -108,7 +108,7 @@ pub(super) struct ImageSnapshot {
     requested: Option<PoolId>,
 }
 
-fn disabled_models(
+pub(super) fn disabled_models(
     policy: Option<Value>,
     provider: ImageProvider,
 ) -> Result<HashSet<&'static str>, ImageRouteError> {
