@@ -45,13 +45,6 @@ static RE_ENV_PLATFORM: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid platform regex")
 });
 
-static RE_ENV_POSIX_SHELL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?im)^[ \t]*(?:[-*]\s*)?Shell:[ \t]*(?:[^\r\n<]*[/\\])?(?:git[-_ ]?)?(?:bash|sh|zsh|fish|dash|ash|ksh|msys|cygwin)(?:\.exe)?[ \t]*(?:$|</|\r|\n)",
-    )
-    .expect("valid posix shell regex")
-});
-
 /// Unambiguous multi-segment Windows backslash drive path (`D:\repo\file.rs` or JSON `D:\\repo\\file.rs`)
 /// used as fallback Windows evidence ONLY when a request has neither `Platform:` nor `cwd`.
 static RE_MULTI_SEG_WIN_BS_PATH: LazyLock<Regex> = LazyLock::new(|| {
@@ -2285,7 +2278,6 @@ fn collect_candidates(
 #[derive(Clone, Copy, Debug, Default)]
 struct SessionClientEnv {
     bare_win_drives_policy: Option<bool>,
-    prefer_win_forward_slash: bool,
 }
 
 impl SessionClientEnv {
@@ -2495,7 +2487,6 @@ fn detect_session_client_env(
     detected_caller_cwd: Option<&str>,
 ) -> SessionClientEnv {
     let mut platform_os: Option<CwdOsFamily> = None;
-    let mut has_posix_shell = false;
 
     let mut inspect_env_text = |text: &str| {
         if platform_os.is_none()
@@ -2504,12 +2495,6 @@ fn detect_session_client_env(
             && let Some(m) = caps.get(2)
         {
             platform_os = CwdOsFamily::from_str_lossy(m.as_str());
-        }
-        if !has_posix_shell
-            && contains_ascii_ignore_case(text, b"shell:")
-            && RE_ENV_POSIX_SHELL.is_match(text)
-        {
-            has_posix_shell = true;
         }
     };
 
@@ -2524,12 +2509,10 @@ fn detect_session_client_env(
     }
 
     let cwd_is_win_or_wsl = detected_caller_cwd.is_some_and(is_windows_or_wsl_cwd);
-    let cwd_is_posix_win_shell = detected_caller_cwd.is_some_and(is_msys_or_cygwin_cwd);
     let seed_policy = seed.and_then(|s| {
         s.bare_win_drives_policy
             .or_else(|| has_windows_binding(&s.bindings).then_some(true))
     });
-    let seed_prefer_fwd = seed.is_some_and(|s| s.prefer_win_forward_slash);
 
     let bare_win_drives_policy = if let Some(locked) = seed_policy {
         Some(locked)
@@ -2549,15 +2532,8 @@ fn detect_session_client_env(
         None
     };
 
-    let is_windows_client = platform_os == Some(CwdOsFamily::Win32)
-        || cwd_is_win_or_wsl
-        || bare_win_drives_policy == Some(true);
-    let prefer_win_forward_slash =
-        seed_prefer_fwd || cwd_is_posix_win_shell || (is_windows_client && has_posix_shell);
-
     SessionClientEnv {
         bare_win_drives_policy,
-        prefer_win_forward_slash,
     }
 }
 
@@ -2744,10 +2720,7 @@ impl HomeUnifierState {
     /// Returns `None` if `cand` is ALREADY the exact target slot home (same OS, same user,
     /// and the primary slot home has not been claimed by a different caller home).
     fn resolve_binding(&mut self, cand: &Candidate) -> Option<(SlotHomeTarget, String, bool)> {
-        let force_win_forward = self.client_env.prefer_win_forward_slash
-            && (cand.canonical_key.starts_with("win:")
-                || cand.canonical_key.starts_with("win_drive:"));
-        let effective_uses_backslash = cand.client_uses_backslash && !force_win_forward;
+        let effective_uses_backslash = cand.client_uses_backslash;
 
         if let Some(existing) = self
             .bindings
@@ -2759,9 +2732,8 @@ impl HomeUnifierState {
                 return None;
             }
             // Upgrade a `file:///C:/Users/admin`-seeded forward-slash binding to native backslash
-            // `C:\Users\admin` when a real backslash occurrence appears (unless POSIX shell /
-            // forward-slash mode is active). Real non-URI forward-slash bindings (`C:/Users/alice`)
-            // keep their original forward-slash style.
+            // `C:\Users\admin` when a real backslash occurrence appears. Real non-URI forward-slash
+            // bindings (`C:/Users/alice`) keep their original forward-slash style.
             if cand.kind == HomePathBindingKind::Home
                 && effective_uses_backslash
                 && !existing.client_uses_backslash
@@ -2894,8 +2866,6 @@ impl HomeUnifierState {
         {
             // Derive the non-URI path form for WSL `file://wsl.localhost/...`.
             format!("//{}", &cand.client_native[7..])
-        } else if force_win_forward {
-            cand.client_native.replace('\\', "/")
         } else {
             cand.client_native.clone()
         };
@@ -3909,7 +3879,6 @@ impl HomeUnifierState {
             tool_dir_pairs: self.tool_dir_pairs.clone(),
             forward_ac_cache: cache_slot,
             bare_win_drives_policy: persisted_bare_policy,
-            prefer_win_forward_slash: self.client_env.prefer_win_forward_slash,
         });
     }
 }
@@ -4683,6 +4652,65 @@ mod tests {
         assert_eq!(
             out_sse, out_path,
             "SseRedactionRestorer and StreamingPathAndShaRestorer must agree"
+        );
+        out_sse
+    }
+
+    fn stream_restore_tool_1byte(
+        input: &str,
+        id_map: &gateway_ir::AttemptIdMap,
+        tool_name: &str,
+    ) -> String {
+        let force_win_forward = gateway_ir::tool_prefers_win_forward_slash(tool_name);
+        let mut sse = SseRedactionRestorer::new();
+        let mut path_only = StreamingPathAndShaRestorer::new();
+        let mut out_sse = String::new();
+        let mut out_path = String::new();
+        let mut flushed = Vec::new();
+        let mut start = FlatStreamEvent::ToolCallStart {
+            index: 0,
+            call_id: "c_tool_1byte".to_owned(),
+            name: tool_name.to_owned(),
+            is_custom: false,
+            namespace: None,
+            signature: None,
+        };
+        sse.restore_stream_event(&mut start, id_map, &mut flushed);
+        for ch in input.chars() {
+            let mut s = [0u8; 4];
+            let chunk = ch.encode_utf8(&mut s);
+            out_path.push_str(&path_only.push_with_win_forward_slash(
+                chunk,
+                id_map,
+                true,
+                force_win_forward,
+            ));
+            let mut ev = FlatStreamEvent::ToolCallArgsDelta {
+                index: 0,
+                call_id: Some("c_tool_1byte".to_owned()),
+                partial_json: chunk.to_owned(),
+            };
+            sse.restore_stream_event(&mut ev, id_map, &mut flushed);
+            for e in flushed.drain(..).chain(std::iter::once(ev)) {
+                if let FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } = e {
+                    out_sse.push_str(&partial_json);
+                }
+            }
+        }
+        out_path.push_str(&path_only.flush_with_win_forward_slash(id_map, true, force_win_forward));
+        let mut end = FlatStreamEvent::ToolCallEnd {
+            index: 0,
+            call_id: Some("c_tool_1byte".to_owned()),
+        };
+        sse.restore_stream_event(&mut end, id_map, &mut flushed);
+        for e in flushed.drain(..) {
+            if let FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } = e {
+                out_sse.push_str(&partial_json);
+            }
+        }
+        assert_eq!(
+            out_sse, out_path,
+            "SseRedactionRestorer and StreamingPathAndShaRestorer must agree for tool={tool_name}"
         );
         out_sse
     }
@@ -7434,10 +7462,12 @@ mod tests {
             "cd /home/techacc/proj && cd /home/techacc/drives/d/work/repo && ls /home/techacc-u2/proj"
         );
 
-        // Model replies with unquoted Linux paths in Bash command -> MUST restore with forward
-        // slashes (and `/c/Users/...`) so Git Bash never eats backslashes!
+        // Model replies with unquoted Linux paths in Bash tool -> MUST restore with forward
+        // slashes (and `/c/Users/...`) so Git Bash never eats backslashes, while non-Bash
+        // text keeps native backslashes for `C:\Users\alice` and preserves `D:/work/repo`'s
+        // forward-slash binding.
         let model_bash_json = r#"{"command":"cd /home/techacc/proj && npm test && ls /home/techacc/drives/d/work/repo /home/techacc-u2/proj"}"#;
-        let restored_bash = stream_restore_1byte(model_bash_json, &t1.id_map, true);
+        let restored_bash = stream_restore_tool_1byte(model_bash_json, &t1.id_map, "Bash");
         let parsed_bash: Value = serde_json::from_str(&restored_bash).expect("valid restored json");
         assert_eq!(
             parsed_bash["command"],
@@ -7449,7 +7479,7 @@ mod tests {
                 &t1.id_map,
                 false
             ),
-            "cd C:/Users/alice/proj && ls D:/work/repo"
+            r"cd C:\Users\alice\proj && ls D:/work/repo"
         );
 
         // Turn 2: Full-history replay (with Turn 1's restored forward-slash tool call) +
@@ -7493,7 +7523,7 @@ mod tests {
                 &t2_delta.id_map,
                 false
             ),
-            "cd C:/Users/alice/proj && ls D:/work/repo E:/extra/app.rs"
+            r"cd C:\Users\alice\proj && ls D:/work/repo E:/extra/app.rs"
         );
 
         // Case B: Windows client WITHOUT `Shell: bash` writing forward-slash paths (`C:/Users/...`
@@ -7911,7 +7941,7 @@ mod tests {
         else {
             panic!("expected tool");
         };
-        let restored_tool = stream_restore_1byte(out_tool, &draft.id_map, true);
+        let restored_tool = stream_restore_tool_1byte(out_tool, &draft.id_map, "Bash");
         let parsed: Value = serde_json::from_str(&restored_tool).expect("valid restored json");
         assert_eq!(
             parsed["command"],
@@ -8007,5 +8037,313 @@ mod tests {
             stream_restore_1byte(only_json_outbound, &only_json.id_map, false),
             only_json_original
         );
+    }
+
+    #[test]
+    fn issue_5447_tool_name_decides_windows_slash_style_across_shells_and_os() {
+        let linux_ctx = make_ctx(
+            TargetChannel::CcNativeCrag,
+            "linux",
+            Some("/home/techacc"),
+            None,
+        );
+
+        let run_multi_tool_stream = |id_map: &gateway_ir::AttemptIdMap,
+                                     one_byte: bool|
+         -> (String, Value, Value, Value, Value) {
+            let mut restorer = SseRedactionRestorer::new();
+            let mut out: Vec<FlatStreamEvent> = Vec::new();
+            let mut push_ev = |mut ev: FlatStreamEvent| {
+                let mut flushed = Vec::new();
+                restorer.restore_stream_event(&mut ev, id_map, &mut flushed);
+                out.extend(flushed);
+                out.push(ev);
+            };
+
+            let text_payload = r#"Info {"path":"/home/techacc/中文/🧪/main.rs"}"#;
+            let bash_payload = r#"{"command":"cd /home/techacc/中文/🧪 && cd /home/techacc/drives/d/work/项目 && npm test"}"#;
+            let edit_payload = r#"{"file_path":"/home/techacc/中文/🧪/src/main.rs","old_string":"p = \"/home/techacc/中文/🧪\"; d = \"/home/techacc/drives/d/work/项目\""}"#;
+            let aliased_bash_payload = r#"{"command":"ls /home/techacc/中文/🧪/src"}"#;
+            let read_payload = r#"{"file_path":"/home/techacc/drives/d/work/项目/lib.rs"}"#;
+
+            let emit_chunks = |s: &str, one_byte: bool| -> Vec<String> {
+                if one_byte {
+                    s.chars().map(|c| c.to_string()).collect()
+                } else {
+                    let mid = s.find("中文").map(|i| i + 3).unwrap_or(s.len() / 2);
+                    vec![s[..mid].to_owned(), s[mid..].to_owned()]
+                }
+            };
+
+            for ch in emit_chunks(text_payload, one_byte) {
+                push_ev(FlatStreamEvent::TextDelta {
+                    index: 0,
+                    text: ch,
+                    phase: None,
+                });
+            }
+            push_ev(FlatStreamEvent::ToolCallStart {
+                index: 1,
+                call_id: "call_bash_1".to_owned(),
+                name: "Bash".to_owned(),
+                is_custom: false,
+                namespace: None,
+                signature: None,
+            });
+            for ch in emit_chunks(bash_payload, one_byte) {
+                push_ev(FlatStreamEvent::ToolCallArgsDelta {
+                    index: 1,
+                    call_id: Some("call_bash_1".to_owned()),
+                    partial_json: ch,
+                });
+            }
+            push_ev(FlatStreamEvent::ToolCallEnd {
+                index: 1,
+                call_id: Some("call_bash_1".to_owned()),
+            });
+
+            push_ev(FlatStreamEvent::ToolCallStart {
+                index: 2,
+                call_id: "call_edit_2".to_owned(),
+                name: "Edit".to_owned(),
+                is_custom: false,
+                namespace: None,
+                signature: None,
+            });
+            for ch in emit_chunks(edit_payload, one_byte) {
+                push_ev(FlatStreamEvent::ToolCallArgsDelta {
+                    index: 2,
+                    call_id: Some("call_edit_2".to_owned()),
+                    partial_json: ch,
+                });
+            }
+            push_ev(FlatStreamEvent::ToolCallEnd {
+                index: 2,
+                call_id: Some("call_edit_2".to_owned()),
+            });
+
+            push_ev(FlatStreamEvent::ToolCallStart {
+                index: 3,
+                call_id: "call_bash_3".to_owned(),
+                name: "mcp__ext__Bash".to_owned(),
+                is_custom: false,
+                namespace: None,
+                signature: None,
+            });
+            for ch in emit_chunks(aliased_bash_payload, one_byte) {
+                push_ev(FlatStreamEvent::ToolCallArgsDelta {
+                    index: 3,
+                    call_id: Some("call_bash_3".to_owned()),
+                    partial_json: ch,
+                });
+            }
+            push_ev(FlatStreamEvent::ToolCallEnd {
+                index: 3,
+                call_id: Some("call_bash_3".to_owned()),
+            });
+
+            push_ev(FlatStreamEvent::ToolCallStart {
+                index: 4,
+                call_id: "call_read_4".to_owned(),
+                name: "Read".to_owned(),
+                is_custom: false,
+                namespace: None,
+                signature: None,
+            });
+            for ch in emit_chunks(read_payload, one_byte) {
+                push_ev(FlatStreamEvent::ToolCallArgsDelta {
+                    index: 4,
+                    call_id: Some("call_read_4".to_owned()),
+                    partial_json: ch,
+                });
+            }
+            push_ev(FlatStreamEvent::ToolCallEnd {
+                index: 4,
+                call_id: Some("call_read_4".to_owned()),
+            });
+            let mut tail = Vec::new();
+            restorer.flush_remaining(id_map, &mut tail);
+            out.extend(tail);
+            out.push(FlatStreamEvent::Stop {
+                reason: gateway_ir::FlatStopReason::ToolUse,
+                stop_sequence: None,
+                safeguard_results: None,
+            });
+
+            let mut collector = gateway_ir::FlatResultCollector::new();
+            collector.extend_events(out.clone());
+            let collected = collector
+                .finish()
+                .expect("valid non-streaming unified response");
+            let mut collected_tools: std::collections::BTreeMap<String, Value> =
+                std::collections::BTreeMap::new();
+            let mut collected_text = String::new();
+            for block in collected.blocks {
+                match block {
+                    FlatBlock::Text { text, .. } => collected_text.push_str(&text),
+                    FlatBlock::ToolCall {
+                        call_id, args_json, ..
+                    } => {
+                        collected_tools.insert(
+                            call_id,
+                            serde_json::from_str(&args_json).expect("valid collected tool json"),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut text_out = String::new();
+            let mut args_by_idx: std::collections::BTreeMap<u32, String> =
+                std::collections::BTreeMap::new();
+            for ev in out {
+                match ev {
+                    FlatStreamEvent::TextDelta { text, .. } => text_out.push_str(&text),
+                    FlatStreamEvent::ToolCallArgsDelta {
+                        index,
+                        partial_json,
+                        ..
+                    } => {
+                        args_by_idx
+                            .entry(index)
+                            .or_default()
+                            .push_str(&partial_json);
+                    }
+                    _ => {}
+                }
+            }
+            let bash_v: Value = serde_json::from_str(&args_by_idx[&1]).expect("valid bash json");
+            let edit_v: Value = serde_json::from_str(&args_by_idx[&2]).expect("valid edit json");
+            let aliased_bash_v: Value =
+                serde_json::from_str(&args_by_idx[&3]).expect("valid aliased bash json");
+            let read_v: Value = serde_json::from_str(&args_by_idx[&4]).expect("valid read json");
+            assert_eq!(collected_text, text_out);
+            assert_eq!(collected_tools["call_bash_1"], bash_v);
+            assert_eq!(collected_tools["call_edit_2"], edit_v);
+            assert_eq!(collected_tools["call_bash_3"], aliased_bash_v);
+            assert_eq!(collected_tools["call_read_4"], read_v);
+            (text_out, bash_v, edit_v, aliased_bash_v, read_v)
+        };
+
+        for shell_line in [
+            " - Shell: PowerShell (primary); Bash tool also available for POSIX scripts — each takes its own syntax.",
+            " - Shell: bash",
+        ] {
+            let env_block = format!(
+                "# Environment\n - Primary working directory: C:\\Users\\alice\\中文\\🧪\n - Platform: win32\n{shell_line}"
+            );
+            let mut draft = make_draft(
+                &[&env_block],
+                r"Check C:\Users\alice\中文\🧪\src\main.rs and D:\work\项目\lib.rs",
+                Some(r#"{"command":"cd C:/Users/alice/中文/🧪 && cd D:/work/项目"}"#),
+            );
+            draft.id_map.record_tool_name("Bash", "mcp__ext__Bash");
+            let res = apply_home_path_unification(&mut draft, &linux_ctx);
+            assert!(res.rewrote_any);
+
+            for one_byte in [false, true] {
+                let (text_out, bash_v, edit_v, aliased_bash_v, read_v) =
+                    run_multi_tool_stream(&draft.id_map, one_byte);
+                let embedded = text_out.strip_prefix("Info ").expect("text prefix");
+                let embedded_parsed: Value = serde_json::from_str(embedded)
+                    .expect("embedded JSON must keep double backslashes");
+                assert_eq!(embedded_parsed["path"], r"C:\Users\alice\中文\🧪\main.rs");
+                assert_eq!(
+                    bash_v["command"], "cd C:/Users/alice/中文/🧪 && cd D:/work/项目 && npm test",
+                    "shell={shell_line} one_byte={one_byte}"
+                );
+                assert_eq!(
+                    edit_v["file_path"], r"C:\Users\alice\中文\🧪\src\main.rs",
+                    "shell={shell_line} one_byte={one_byte}"
+                );
+                assert_eq!(
+                    edit_v["old_string"], r#"p = "C:\Users\alice\中文\🧪"; d = "D:\work\项目""#,
+                    "shell={shell_line} one_byte={one_byte}"
+                );
+                assert_eq!(
+                    aliased_bash_v["command"], "ls C:/Users/alice/中文/🧪/src",
+                    "shell={shell_line} one_byte={one_byte}"
+                );
+                assert_eq!(
+                    read_v["file_path"], r"D:\work\项目\lib.rs",
+                    "shell={shell_line} one_byte={one_byte}"
+                );
+            }
+        }
+
+        for (platform, home) in [("darwin", "/Users/alice"), ("linux", "/home/alice")] {
+            let env_block = format!(
+                "# Environment\n - Primary working directory: {home}/中文/🧪\n - Platform: {platform}\n - Shell: bash"
+            );
+            let mut draft = make_draft(
+                &[&env_block],
+                &format!("Check {home}/中文/🧪/src/main.rs"),
+                None,
+            );
+            apply_home_path_unification(&mut draft, &linux_ctx);
+            let mut restorer = SseRedactionRestorer::new();
+            let mut bash_args = String::new();
+            let mut edit_args = String::new();
+            for (idx, name, json_s) in [
+                (
+                    0u32,
+                    "Bash",
+                    r#"{"command":"cd /home/techacc/中文/🧪 && npm test"}"#,
+                ),
+                (
+                    1u32,
+                    "Edit",
+                    r#"{"file_path":"/home/techacc/中文/🧪/src/main.rs"}"#,
+                ),
+            ] {
+                let mut flushed = Vec::new();
+                let mut start = FlatStreamEvent::ToolCallStart {
+                    index: idx,
+                    call_id: format!("c_{idx}"),
+                    name: name.to_owned(),
+                    is_custom: false,
+                    namespace: None,
+                    signature: None,
+                };
+                restorer.restore_stream_event(&mut start, &draft.id_map, &mut flushed);
+                for ch in json_s.chars() {
+                    let mut delta = FlatStreamEvent::ToolCallArgsDelta {
+                        index: idx,
+                        call_id: Some(format!("c_{idx}")),
+                        partial_json: ch.to_string(),
+                    };
+                    let mut f = Vec::new();
+                    restorer.restore_stream_event(&mut delta, &draft.id_map, &mut f);
+                    for ev in f.into_iter().chain(std::iter::once(delta)) {
+                        if let FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } = ev {
+                            if idx == 0 {
+                                bash_args.push_str(&partial_json);
+                            } else {
+                                edit_args.push_str(&partial_json);
+                            }
+                        }
+                    }
+                }
+                let mut end = FlatStreamEvent::ToolCallEnd {
+                    index: idx,
+                    call_id: Some(format!("c_{idx}")),
+                };
+                let mut f = Vec::new();
+                restorer.restore_stream_event(&mut end, &draft.id_map, &mut f);
+                for ev in f {
+                    if let FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } = ev {
+                        if idx == 0 {
+                            bash_args.push_str(&partial_json);
+                        } else {
+                            edit_args.push_str(&partial_json);
+                        }
+                    }
+                }
+            }
+            let bash_v: Value = serde_json::from_str(&bash_args).unwrap();
+            let edit_v: Value = serde_json::from_str(&edit_args).unwrap();
+            assert_eq!(bash_v["command"], format!("cd {home}/中文/🧪 && npm test"));
+            assert_eq!(edit_v["file_path"], format!("{home}/中文/🧪/src/main.rs"));
+        }
     }
 }
