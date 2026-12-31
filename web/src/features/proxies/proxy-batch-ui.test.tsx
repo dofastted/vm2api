@@ -129,6 +129,34 @@ describe('Proxy batch UI components', () => {
     )
   })
 
+  it('explains why idle selection skips rows with unknown Gemini usage', () => {
+    const bar = (gemini?: ReturnType<typeof geminiSeats>) =>
+      wrap(
+        <ProxyBatchBar
+          gemini={gemini}
+          visibleProxies={sampleProxies}
+          selectedProxies={[]}
+          hiddenSelectedCount={0}
+          perms={proxyBatchPermissions('admin')}
+          onSelectIds={vi.fn()}
+          onClear={vi.fn()}
+          onTrigger={vi.fn()}
+          onExit={vi.fn()}
+        />
+      )
+    expect(bar(null)).toContain('Gemini 绑定情况未知')
+    expect(bar(null)).toContain('勾选空闲 (0)')
+    expect(bar()).toContain('勾选空闲 (2)')
+    expect(bar(geminiSeats(1, []))).not.toContain('Gemini 绑定情况未知')
+    expect(
+      bar(
+        geminiSeats(1, [
+          { id: 'env-b', proxy_id: 'px-us-1', auth_state: 'disabled' },
+        ])
+      )
+    ).toContain('勾选空闲 (1)')
+  })
+
   it('renders admin batch bar counts, quick-select buttons, and action buttons', () => {
     const html = wrap(
       <ProxyBatchBar

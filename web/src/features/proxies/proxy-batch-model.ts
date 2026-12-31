@@ -10,7 +10,7 @@ import {
   proxyIsLocal,
   proxyLabel,
 } from '@/features/proxies/proxy-sort'
-import { geminiReferences } from './proxy-gemini-seats'
+import { geminiReferences, proxyTakesGemini } from './proxy-gemini-seats'
 
 export type ProxyBatchAction =
   'probe' | 'anthropic' | 'geo' | 'enable' | 'disable' | 'delete'
@@ -69,6 +69,7 @@ export function isProxyIdleExternal(
   return (
     !proxyIsLocal(proxy) &&
     proxyBoundIds(proxy).length === 0 &&
+    (gemini !== null || !proxyTakesGemini(proxy)) &&
     geminiReferences(proxy.id || '', gemini).length === 0
   )
 }

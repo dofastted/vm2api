@@ -20,6 +20,7 @@ import {
   type ProxyBatchPermissions,
 } from '@/features/proxies/proxy-batch-model'
 import { copyableProxies } from './proxy-batch-copy'
+import { proxyTakesGemini } from './proxy-gemini-seats'
 
 export function ProxyBatchBar({
   gemini,
@@ -126,11 +127,16 @@ export function ProxyBatchBar({
           variant='ghost'
           className='h-7 px-2 text-xs'
           disabled={idleIds.length === 0}
-          title='勾选当前列表中未绑定槽位的外部代理（不含本地代理）'
+          title='勾选当前列表中没有账号绑定或引用的外部代理'
           onClick={() => onSelectIds(idleIds, 'replace')}
         >
           勾选空闲 ({idleIds.length})
         </Button>
+        {gemini === null && visibleProxies.some(proxyTakesGemini) && (
+          <span role='status' className='text-xs text-muted-foreground'>
+            Gemini 绑定情况未知，勾选空闲时将跳过支持 Gemini 的代理。
+          </span>
+        )}
         {selectedProxies.length > 0 ? (
           <Button
             type='button'

@@ -42,6 +42,24 @@ export function proxyTakesGemini(prx: VmProxySnap): boolean {
   )
 }
 
+export function geminiNotConfigured(status?: {
+  available: boolean
+  host_installed?: boolean | null
+  host_syncing?: boolean
+  service?: { installed: boolean }
+  payload?: { state: string }
+  job?: { status: string } | null
+}): boolean {
+  if (!status) return false
+  if (!status.available)
+    return status.host_installed === false && !status.host_syncing
+  return (
+    status.service?.installed === false &&
+    status.payload?.state === 'not_configured' &&
+    status.job?.status !== 'running'
+  )
+}
+
 export function proxyInGeminiFilter(
   prx: VmProxySnap,
   filter: ProxyFilter,

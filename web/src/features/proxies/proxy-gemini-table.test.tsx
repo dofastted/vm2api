@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { geminiSeats } from '@/features/import/gemini-operations'
 import {
+  geminiNotConfigured,
   proxyMatchesAccount,
   proxyInGeminiFilter,
   proxyPageGeminiSeats,
@@ -124,6 +125,39 @@ function render(gemini?: Parameters<typeof ProxyList>[0]['gemini']) {
 }
 
 describe('two independent allowances in one proxy list', () => {
+  it('requires explicit installation state before treating Gemini as not configured', () => {
+    expect(geminiNotConfigured()).toBe(false)
+    const unavailable = { available: false }
+    for (const host_installed of [undefined, null, true])
+      expect(geminiNotConfigured({ ...unavailable, host_installed })).toBe(
+        false
+      )
+    expect(
+      geminiNotConfigured({
+        ...unavailable,
+        host_installed: false,
+        host_syncing: true,
+      })
+    ).toBe(false)
+    expect(geminiNotConfigured({ ...unavailable, host_installed: false })).toBe(
+      true
+    )
+    const empty = {
+      available: true,
+      service: { installed: false },
+      payload: { state: 'not_configured' },
+    }
+    expect(geminiNotConfigured(empty)).toBe(true)
+    expect(
+      geminiNotConfigured({ ...empty, service: { installed: true } })
+    ).toBe(false)
+    expect(geminiNotConfigured({ ...empty, job: { status: 'running' } })).toBe(
+      false
+    )
+    expect(
+      geminiNotConfigured({ ...empty, payload: { state: 'installed' } })
+    ).toBe(false)
+  })
   it('renders each proxy once, with both counts, status, region and linked environments', () => {
     const html = render(
       geminiSeats(5, [

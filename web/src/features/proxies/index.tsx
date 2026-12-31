@@ -29,6 +29,7 @@ import { SectionSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
 import { geminiInventoryOptions } from '@/features/import/gemini-operations'
+import { maintenanceQueryOptions } from '@/features/settings/gemini-maintenance'
 import { anthropicFailureText } from './proxy-anthropic'
 import { ProxyBatchBar } from './proxy-batch-bar'
 import { copyProxyAddresses, orderedSelectedProxies } from './proxy-batch-copy'
@@ -45,6 +46,7 @@ import {
 import { ProxyBulkActions } from './proxy-bulk-actions'
 import { ProxyEditDialog } from './proxy-edit-dialog'
 import {
+  geminiNotConfigured,
   proxyMatchesAccount,
   proxyInGeminiFilter,
   proxyPageGeminiSeats,
@@ -134,6 +136,7 @@ export function ProxiesPage() {
   })
   // 测通、测地理、启停、绑定、池设置都是管理员接口。租户不开放代理。
   const canManage = me.data?.role === 'admin'
+  const canBatch = canUseProxyBatch(me.data?.role)
   const { list: vms } = useVmIndex()
   const refresh = useRefreshProxies()
   const [hover] = useState(createProxyHover)
@@ -186,12 +189,33 @@ export function ProxiesPage() {
   const [move, setMove] = useState<{ id: string; vmId: string } | null>(null)
   const geminiInventory = useQuery({
     ...geminiInventoryOptions(),
-    enabled: canManage && cfg.bind_limit != null,
+    enabled: canManage && (cfg.bind_limit != null || batchMode),
   })
   const geminiSeats = useMemo(
     () => proxyPageGeminiSeats(canManage, cfg.bind_limit, geminiInventory.data),
     [canManage, cfg.bind_limit, geminiInventory.data]
   )
+  const inventory =
+    geminiInventory.isSuccess &&
+    !geminiInventory.isPlaceholderData &&
+    !geminiInventory.data?.stale
+      ? geminiInventory.data
+      : undefined
+  const checkInstallation =
+    canBatch &&
+    batchMode &&
+    inventory?.available === false &&
+    !inventory.environments?.length
+  const maintenance = useQuery({
+    ...maintenanceQueryOptions,
+    enabled: checkInstallation,
+  })
+  const noGeminiHost =
+    checkInstallation &&
+    maintenance.isSuccess &&
+    !maintenance.isFetching &&
+    geminiNotConfigured(maintenance.data)
+  const idleSeats = noGeminiHost ? undefined : inventory ? geminiSeats : null
 
   const geminiFilterSeats = geminiFilter ? geminiSeats : null
   const sorted = useMemo(
@@ -236,7 +260,6 @@ export function ProxiesPage() {
     () => proxyBatchPermissions(me.data?.role),
     [me.data?.role]
   )
-  const canBatch = canUseProxyBatch(me.data?.role)
   const proxyById = useMemo(
     () =>
       new Map(
@@ -699,7 +722,7 @@ export function ProxiesPage() {
               batchBar={
                 canBatch && batchMode ? (
                   <ProxyBatchBar
-                    gemini={geminiSeats}
+                    gemini={idleSeats}
                     visibleProxies={rows}
                     selectedProxies={selectedProxies}
                     hiddenSelectedCount={hiddenSelectedCount}
