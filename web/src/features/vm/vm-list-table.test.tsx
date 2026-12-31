@@ -1267,6 +1267,7 @@ describe('VM list summary', () => {
       ...shared,
       id: 'slot-c',
       name: 'Slot C',
+      billing_restarted: true,
       credential_lifecycle: {
         lifecycle_id: 'lc-c',
         credential_key: 'shared',
@@ -1284,7 +1285,7 @@ describe('VM list summary', () => {
     const table = html(<Table vms={vms} />)
     expect(cellOf(table, 'spend', 'slot-a')).toContain('$21.50')
     expect(cellOf(table, 'spend', 'slot-a')).toContain(
-      '单凭证全生命周期累计实扣'
+      '同账号同租户全生命周期累计'
     )
     expect(cellOf(table, 'spend', 'slot-c')).toContain('$4.25')
     expect(cellOf(table, 'spend', 'slot-c')).toContain('凭证全生命周期统计')
