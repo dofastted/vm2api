@@ -120,7 +120,7 @@ def live_pending(previous, snapshot):
 
 
 class Lab:
-    def __init__(self, stack, binary, image, profile="quick", arch=None, *, board):
+    def __init__(self, stack, binary, image, profile="quick", arch=None, *, board, quota_wait=False):
         self.board = board
         pg_args = ["postgres:18-alpine"]
         if profile == "slow-disk":
@@ -161,7 +161,10 @@ class Lab:
             time.sleep(0.1)
         binary_path = "/gateway" if binary else "/opt/vm2api/image-bin/kin-gateway"
         self.proc = subprocess.Popen(
-            ["docker", "exec", "-i", gateway, "python3", "-B", "/suite/lab.py", binary_path, profile, board],
+            [
+                "docker", "exec", "-i", *(["-e", "VM2API_QUOTA_WAIT=1"] if quota_wait else []),
+                gateway, "python3", "-B", "/suite/lab.py", binary_path, profile, board,
+            ],
             text=True,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -253,6 +256,8 @@ def main():
     parser.add_argument("--board", choices=("local", "redis", "both"))
     parser.add_argument("--impact", choices=("now", "ttl"))
     parser.add_argument("--case", choices=(*QUICK, *FAULTS), action="append")
+    parser.add_argument("--quota-wait", action="store_true")
+    parser.add_argument("--quota-lock-seconds", type=int, choices=(3, 6, 10))
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
     if args.tier == "image" and not (args.image and args.arch):
@@ -262,11 +267,19 @@ def main():
     if args.impact and (args.case or args.tier != "quick"):
         parser.error("--impact runs separately from --case and --tier")
     selected = set(args.case or (QUICK if args.tier == "quick" else (*QUICK, *FAULTS)))
+    if args.quota_lock_seconds and selected != {"slow-disk"}:
+        parser.error("--quota-lock-seconds requires --case slow-disk")
+    if args.impact and args.quota_wait:
+        parser.error("--quota-wait runs separately from --impact")
     if args.tier == "quick" and selected.intersection(FAULTS):
         args.tier = "full"
     selected.update({PAIRS[case] for case in selected if case in PAIRS})
     target_args = ["--binary", str(args.binary)] if args.binary else ["--image", args.image]
     command = ["python3", sys.argv[0], *target_args, *(["--arch", args.arch] if args.arch else [])]
+    if args.quota_wait:
+        command.append("--quota-wait")
+    if args.quota_lock_seconds:
+        command.extend(["--quota-lock-seconds", str(args.quota_lock_seconds)])
     if args.binary:
         platform_id = None
         with args.binary.open("rb") as stream:
@@ -318,7 +331,7 @@ def run_board(args, selected, board, replay):
     rows = []
     if selected.intersection(QUICK):
         with ExitStack() as stack:
-            lab = Lab(stack, args.binary, args.image, arch=args.arch, board=board)
+            lab = Lab(stack, args.binary, args.image, arch=args.arch, board=board, quota_wait=args.quota_wait)
             before = lab.snapshot()
             if check_state(before) or any(before[k] for k in ("usage", "ops", "attempts", "sticky")):
                 raise RuntimeError("dirty initial state")
@@ -367,8 +380,8 @@ def run_board(args, selected, board, replay):
         begin = time.monotonic()
         try:
             with ExitStack() as stack:
-                lab = Lab(stack, args.binary, args.image, case, args.arch, board=board)
-                row = exercise(lab, case, docker)
+                lab = Lab(stack, args.binary, args.image, case, args.arch, board=board, quota_wait=args.quota_wait)
+                row = exercise(lab, case, docker, args.quota_lock_seconds)
                 lab.close()
         except ENV_ERRORS as exc:
             row = dict(case=case, environment=True, errors=[str(exc)])
