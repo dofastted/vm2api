@@ -1,3 +1,4 @@
+import { canOpenPath } from '@/config/nav'
 import { useAuthStore } from '@/stores/auth-store'
 import { useLayout } from '@/context/layout-provider'
 import {
@@ -20,7 +21,10 @@ export function AppSidebar() {
   return (
     <Sidebar collapsible={collapsible} variant={variant}>
       <SidebarHeader>
-        <AppTitle version={me?.version} />
+        <AppTitle
+          version={me?.version}
+          canOpenSettings={canOpenPath(me ? me.views : [], '/settings')}
+        />
       </SidebarHeader>
       <SidebarContent>
         {groups.map((group) => (
