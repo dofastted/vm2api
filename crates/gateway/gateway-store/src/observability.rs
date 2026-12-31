@@ -2771,32 +2771,36 @@ mod tests {
         ));
         // Row-level guard: genuine upstream refusal (via=crag-uds, attempt_count=1) is captured,
         // whereas local pre-dispatch device/session blocks (via=refusal-guard, final_state=refusal_device) are excluded.
-        let mut upstream_ban_row = UsageLogRow::default();
-        upstream_ban_row.status = Some(200);
-        upstream_ban_row.via = Some("crag-uds".to_string());
-        upstream_ban_row.final_state = Some("refusal".to_string());
-        upstream_ban_row.stop_reason = Some("refusal".to_string());
-        upstream_ban_row.error_code = Some("refusal_guard".to_string());
-        upstream_ban_row.attempt_count = Some(1);
-        upstream_ban_row.error_details = Some(
-            r#"{"blocked_by":"device","ban_reason":"upstream:unable_to_respond","is_policy_refusal":true,"upstream_status":400}"#
-                .to_string(),
-        );
+        let upstream_ban_row = UsageLogRow {
+            status: Some(200),
+            via: Some("crag-uds".to_string()),
+            final_state: Some("refusal".to_string()),
+            stop_reason: Some("refusal".to_string()),
+            error_code: Some("refusal_guard".to_string()),
+            attempt_count: Some(1),
+            error_details: Some(
+                r#"{"blocked_by":"device","ban_reason":"upstream:unable_to_respond","is_policy_refusal":true,"upstream_status":400}"#
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
         assert!(is_upstream_refusal_usage_row(
             &upstream_ban_row,
             Some("refusal")
         ));
 
-        let mut local_device_block_row = UsageLogRow::default();
-        local_device_block_row.status = Some(400);
-        local_device_block_row.via = Some("refusal-guard".to_string());
-        local_device_block_row.final_state = Some("refusal_device".to_string());
-        local_device_block_row.stop_reason = Some("refusal".to_string());
-        local_device_block_row.error_code = Some("refusal_guard".to_string());
-        local_device_block_row.attempt_count = Some(0);
-        local_device_block_row.error_details = Some(
-            r#"{"blocked_by":"device","ban_reason":"upstream:unable_to_respond"}"#.to_string(),
-        );
+        let local_device_block_row = UsageLogRow {
+            status: Some(400),
+            via: Some("refusal-guard".to_string()),
+            final_state: Some("refusal_device".to_string()),
+            stop_reason: Some("refusal".to_string()),
+            error_code: Some("refusal_guard".to_string()),
+            attempt_count: Some(0),
+            error_details: Some(
+                r#"{"blocked_by":"device","ban_reason":"upstream:unable_to_respond"}"#.to_string(),
+            ),
+            ..Default::default()
+        };
         assert!(!is_upstream_refusal_usage_row(
             &local_device_block_row,
             Some("refusal")
