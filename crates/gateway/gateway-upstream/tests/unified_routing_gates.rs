@@ -293,7 +293,6 @@ async fn execute_unified_enforces_live_codex_and_gemini_routing_gates_pre_dispat
     let fleet = Arc::new(LiveRoutingFleetStore::new(json!({})));
     let (_engine, runner) = build_runner(Arc::clone(&fleet));
 
-    // 1. Default `codex.clients.claude_code = "reject"` blocks Claude Code UA calling Codex on `/v1/responses`.
     let mut cc_headers = HeaderMap::new();
     cc_headers.insert(
         "user-agent",
@@ -320,7 +319,6 @@ async fn execute_unified_enforces_live_codex_and_gemini_routing_gates_pre_dispat
     let body_json: Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(body_json["error"]["code"], "client_not_allowed");
 
-    // 2. Live `codex.enabled = false` blocks `/v1/responses` with 400 `codex_disabled`.
     fleet.set_routing(json!({ "codex": { "enabled": false } }));
     let outcome = runner
         .execute_unified(UnifiedRequestContext {
@@ -343,7 +341,6 @@ async fn execute_unified_enforces_live_codex_and_gemini_routing_gates_pre_dispat
     let body_json: Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(body_json["error"]["code"], "codex_disabled");
 
-    // 3. Live `gemini.protocols["openai.chat"].enabled = false` blocks `/v1/chat/completions` -> Gemini with 403 `gemini_protocol_disabled`.
     fleet.set_routing(json!({
         "gemini": {
             "enabled": true,
@@ -375,7 +372,6 @@ async fn execute_unified_enforces_live_codex_and_gemini_routing_gates_pre_dispat
     let body_json: Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(body_json["error"]["code"], "gemini_protocol_disabled");
 
-    // 4. Live `gemini.enabled = false` on native `/v1beta/models/...:generateContent` renders Google RPC 403 `PERMISSION_DENIED`.
     fleet.set_routing(json!({ "gemini": { "enabled": false } }));
     let outcome = runner
         .execute_unified(UnifiedRequestContext {
@@ -415,7 +411,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
     let fleet = Arc::new(LiveRoutingFleetStore::new(json!({})));
     let (_engine, runner) = build_runner(Arc::clone(&fleet));
 
-    // 1. Factory default (`cache_default.enabled == false`): "pong" is NOT intercepted.
     let err_default_off = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req-hp-off"),
@@ -431,13 +426,11 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
             device_id: None,
         })
         .await;
-    // Empty fleet -> fails scheduling instead of returning a synthetic cache response.
     assert!(
         !matches!(err_default_off, Ok(UnifiedExecutionOutcome::Immediate(ref r)) if r.status == StatusCode::OK),
         "factory default must not intercept pong probes"
     );
 
-    // 2. Enable global `cache_default` with `realtime_probe: false`.
     fleet.set_routing(json!({
         "health_probe": {
             "realtime_probe": false,
@@ -449,7 +442,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
         }
     }));
 
-    // Anthropic Messages JSON (`"pong"` -> `"ok"`, non-`msg_health_*` id).
     let out_ant = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req-hp-ant"),
@@ -474,7 +466,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
     assert_eq!(ant_val["content"][0]["text"], "ok");
     assert!(!ant_val["id"].as_str().unwrap_or("").contains("msg_health_"));
 
-    // Anthropic instructional SSE (`"Reply with exactly one word, pong."` -> `"pong"`).
     let out_ant_sse = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req-hp-ant-sse"),
@@ -498,7 +489,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
     assert!(sse_str.contains("event: message_stop"));
     assert!(sse_str.contains("pong"));
 
-    // OpenAI Chat & Responses HTTP + WS.
     let out_chat = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req-hp-chat"),
@@ -547,7 +537,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
     assert!(ws_buf.contains("\"response.completed\""));
     assert!(ws_buf.contains("\"ok\""));
 
-    // Gemini native `/v1beta/models/...:streamGenerateContent?alt=sse` without `model` in JSON body.
     let out_gem = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req-hp-gem"),
@@ -573,7 +562,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
     let gem_str = String::from_utf8_lossy(&resp_gem.body);
     assert!(gem_str.contains("pong"));
 
-    // `x-kin-health-real: 1` bypasses health cache.
     let mut bypass_headers = HeaderMap::new();
     bypass_headers.insert(
         http::header::HeaderName::from_static("x-kin-health-real"),
@@ -599,7 +587,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
         "x-kin-health-real bypass header must skip health cache"
     );
 
-    // Normal conversation mentioning ping-pong is never intercepted.
     let normal_out = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req-hp-normal"),
@@ -666,7 +653,6 @@ async fn health_probe_cache_short_circuit_is_logged_as_health_cache_and_respects
         assert_eq!(rows[0].attempt_count, Some(0));
     }
 
-    // `warmup-intercept` short-circuit also keeps `via` distinct while recording `final_state = "verified"`.
     fleet.set_routing(json!({
         "health_probe": {
             "realtime_probe": false,
@@ -703,7 +689,6 @@ async fn health_probe_cache_short_circuit_is_logged_as_health_cache_and_respects
         assert_eq!(rows[1].attempt_count, Some(0));
     }
 
-    // `logging.mode = off` still answers the probe but must not write a usage row.
     fleet.set_routing(json!({
         "logging": { "mode": "off" },
         "health_probe": {
@@ -732,7 +717,6 @@ async fn probe_block_hard_rejects_arithmetic_and_tiny_max_tokens_with_403_and_lo
     let sink = Arc::new(RecordingLogSink::default());
     let (_engine, runner) = build_runner_with_log_sink(Arc::clone(&fleet), sink.clone());
 
-    // 1. `1+1=` with `max_tokens: 4` on Anthropic Messages -> HTTP 403 + x-vm2api-no-retry + audit log
     let out = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req-probe-block-1"),
@@ -773,7 +757,6 @@ async fn probe_block_hard_rejects_arithmetic_and_tiny_max_tokens_with_403_and_lo
         assert_eq!(rows[0].error_code.as_deref(), Some("probe_arithmetic"));
     }
 
-    // 2. Non-arithmetic short prompt with `max_tokens: 4` on OpenAI Chat -> HTTP 403 (`probe_tiny_max_tokens`)
     let out_oai = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req-probe-block-2"),
@@ -800,7 +783,6 @@ async fn probe_block_hard_rejects_arithmetic_and_tiny_max_tokens_with_403_and_lo
         assert_eq!(rows[1].error_code.as_deref(), Some("probe_tiny_max_tokens"));
     }
 
-    // 3. Spoofed `x-kin-health-real: 1` header + OpenAI Chat inline system message cannot bypass 403.
     let mut spoofed_headers = HeaderMap::new();
     spoofed_headers.insert("x-kin-health-real", HeaderValue::from_static("1"));
     let out_spoof = runner
@@ -824,7 +806,6 @@ async fn probe_block_hard_rejects_arithmetic_and_tiny_max_tokens_with_403_and_lo
     };
     assert_eq!(resp_spoof.status, StatusCode::FORBIDDEN);
 
-    // 4. The Claude Desktop connection test still gets its local 200 while the switch is on.
     let mut desktop_headers = HeaderMap::new();
     desktop_headers.insert(
         http::header::USER_AGENT,
@@ -875,7 +856,6 @@ async fn global_cache_default_serves_all_platforms_and_custom_models_before_gate
     })));
     let (_engine, runner) = build_runner(Arc::clone(&fleet));
 
-    // 1. Custom/unrecognized model on Chat Completions returns 200 and echoes requested model.
     let custom_out = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req-hp-all-custom"),
@@ -900,7 +880,6 @@ async fn global_cache_default_serves_all_platforms_and_custom_models_before_gate
     assert_eq!(custom_val["model"], "deepseek-chat");
     assert_eq!(custom_val["choices"][0]["message"]["content"], "pong");
 
-    // 2. Anthropic non-CC probe bypasses claude_code_only + blocked_clients even at max_tokens=1024.
     let mut blocked_headers = HeaderMap::new();
     blocked_headers.insert(
         http::header::USER_AGENT,
@@ -932,7 +911,6 @@ async fn global_cache_default_serves_all_platforms_and_custom_models_before_gate
     assert_eq!(ant_val["model"], "claude-sonnet-4-6");
     assert_eq!(ant_val["content"][0]["text"], "ok");
 
-    // 3. Codex & Gemini probes bypass disabled codex/gemini platform switches.
     let codex_out = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req-hp-all-codex"),
@@ -975,7 +953,6 @@ async fn global_cache_default_serves_all_platforms_and_custom_models_before_gate
     };
     assert_eq!(gem_resp.status, StatusCode::OK);
 
-    // 4. API Key permission boundaries (`allowed_models` and `group_type`) remain enforced.
     let mut restricted_models_key = managed_all_key();
     restricted_models_key.allowed_models = vec![CompactString::const_new("claude-sonnet-4-6")];
     let disallowed_model_out = runner
@@ -1176,7 +1153,6 @@ mod pre_first_frame_failure_exits {
         make_runner_with_gate(engine, fleet, Arc::new(NoopPreDispatchGate))
     }
 
-    /// Risk review that downgrades to the model named in the request's `x-test-downgrade` header.
     struct HeaderDowngradeGate;
 
     #[async_trait]
@@ -1220,9 +1196,6 @@ mod pre_first_frame_failure_exits {
     #[tokio::test]
     async fn pre_first_frame_sse_errors_keep_kernel_busy_timeout_and_ban_classes_and_release_the_lease()
      {
-        // HTTP 200 `text/event-stream` responses yielding an SSE error frame BEFORE any content chunk:
-        // exercises `hold_until_first_stream_commit` (`stream: true`) and `collect_non_stream` (`stream: false`)
-        // -> `PendingAttemptFailure::from_canonical` -> terminal `release_failure`.
         let (addr_to, srv_to) = spawn_static_upstream(
             StatusCode::OK,
             vec![("content-type", "text/event-stream")],
@@ -1355,7 +1328,6 @@ mod pre_first_frame_failure_exits {
             }
         };
 
-        // B. Pre-first-frame `stream = true` 504 -> `ErrorClass::Timeout` + `ReleaseOutcome::Timeout`
         let (eng_to, _, out_to, evs_to) = run_one_gemini_sse("genv_to", addr_to, true).await;
         let UnifiedExecutionOutcome::Immediate(resp_to) = out_to else {
             panic!("expected pre-commit Immediate 504 on SSE timeout frame");
@@ -1364,8 +1336,6 @@ mod pre_first_frame_failure_exits {
         assert_eq!(eng_to.health().active_leases, 0);
         let (node_cd_to, sink_to, _, consec_to) = eng_to.node_health_snapshot("gemini_env:genv_to");
         assert_eq!(node_cd_to, 0);
-        // A first pre-commit timeout is model-scoped (ted's Q3 = B): one model cooldown, no sink
-        // and no 30s node ban.
         assert!(sink_to == 0 && consec_to == 1);
         assert_eq!(eng_to.transient_ban_snapshot("gemini_env:genv_to").0, 0);
         assert_eq!(eng_to.live_snapshot().nodes[0].active_model_cooldowns, 1);
@@ -1376,8 +1346,6 @@ mod pre_first_frame_failure_exits {
             "SSE 504 pre-first-frame failure must release with ReleaseOutcome::Timeout"
         );
 
-        // C. Pre-first-frame `stream = true` 503 "runtime queue is full" -> `KernelBusy`
-        //    (0 cooldown, 0 consecutive failures, lightweight expiring sink backoff) vs generic 503 -> `Server5xx` (>0 cooldown/ban)
         let (eng_kb, _, _, _) = run_one_gemini_sse("genv_kb", addr_kb, true).await;
         assert_eq!(eng_kb.health().active_leases, 0);
         assert_eq!(
@@ -1440,7 +1408,6 @@ mod pre_first_frame_failure_exits {
             "SSE 503 MODEL_CAPACITY_EXHAUSTED must not start a 30s transient ban"
         );
 
-        // D. Non-streaming `stream = false` SSE 403 TOS_VIOLATION -> `PermanentBan`
         let (eng_ban, _, _, _) = run_one_gemini_sse("genv_ban", addr_ban, false).await;
         assert_eq!(eng_ban.health().active_leases, 0);
         let (_, _, perm_ban, _) = eng_ban.node_health_snapshot("gemini_env:genv_ban");
@@ -1878,9 +1845,6 @@ mod pre_first_frame_failure_exits {
             ..Default::default()
         };
 
-        // 1. Pinned diagnostic (`x-kin-vm: vm-10`, matching production `kin-console-test/1.0`)
-        //    must return vm-10's 400 error directly for both stream=true and stream=false,
-        //    with ZERO failover hits to healthy vm-35.
         for (idx, stream) in [(1, true), (2, false)] {
             bad_hits.store(0, Ordering::SeqCst);
             good_hits.store(0, Ordering::SeqCst);
@@ -1957,7 +1921,6 @@ mod pre_first_frame_failure_exits {
             );
         }
 
-        // 2. Counterexample: normal unpinned request still fails over from vm-10 (400) to vm-35 (200).
         bad_hits.store(0, Ordering::SeqCst);
         good_hits.store(0, Ordering::SeqCst);
         let (_engine, runner, _log_sink) = build_env();
@@ -2035,7 +1998,6 @@ mod pre_first_frame_failure_exits {
         }
     }
 
-    // All data events in one invocation travel in the same HTTP body frame.
     macro_rules! sse_chunk {
         ($($payload:literal),+ $(,)?) => {
             concat!($("data: ", $payload, "\n\n"),+).as_bytes()
@@ -2070,7 +2032,6 @@ mod pre_first_frame_failure_exits {
             r#"{"type":"response.failed","response":{"error":{"code":"invalid_value","message":"Bad file"}}}"#
         );
         for (failure, message) in [
-            // Same text, different upstream codes. Only the server fault should ban the slot.
             (SERVER, "Supported extensions: art, bat"),
             (UNSUPPORTED_FILE, "Supported extensions: art, bat"),
             (INVALID, "Bad input"),
@@ -2196,7 +2157,6 @@ mod pre_first_frame_failure_exits {
             let details: Value =
                 serde_json::from_str(row.error_details_json.as_deref().unwrap()).unwrap();
             assert_eq!(details["upstream_code"], "server_is_overloaded");
-            // JSON.stringify(['openai', 'tenant-a', 'openai:acct-test']) in the Node PG fixture.
             assert_eq!(
                 details["overload_account"],
                 "8f6b8815dd3ba0cc7affa4296913a539bd43ac7a6ef4e230c7a5d907931e5044"
@@ -2224,7 +2184,6 @@ mod pre_first_frame_failure_exits {
         chunks: [&'static [u8]; N],
         streaming: bool,
     ) -> (StatusCode, String, Vec<RequestAttemptRow>) {
-        // Separate HTTP body frames exercise the read boundary without timing sleeps.
         let headers = vec![("content-type", "text/event-stream")];
         let (first, first_server) =
             spawn_chunked_upstream(StatusCode::OK, headers.clone(), chunks).await;
@@ -2307,7 +2266,6 @@ mod pre_first_frame_failure_exits {
 
     #[tokio::test]
     async fn codex_split_overload_switches_before_output() {
-        // Also cover in_progress as the first frame and a final error flushed at EOF.
         for chunks in [
             [CREATED, PROGRESS, OVERLOADED],
             [
@@ -2429,8 +2387,6 @@ mod pre_first_frame_failure_exits {
             (addr, hits, handle)
         }
 
-        // 1. Single-node pool with real default `effective_node_cap = 4`: two transient 503
-        //    overloads retry same-slot and recover on the 3rd attempt.
         {
             let (addr, hits, server) = spawn_counted_overload_upstream(2).await;
             let mut fleet = TestFleet {
@@ -2466,7 +2422,6 @@ mod pre_first_frame_failure_exits {
             assert_eq!(engine.health().active_leases, 0);
         }
 
-        // 2. Persistent 503 overload on a single-node pool terminates cleanly after 2 retries (3 hits).
         {
             let (addr, hits, server) = spawn_counted_overload_upstream(10).await;
             let mut fleet = TestFleet {
@@ -2497,9 +2452,6 @@ mod pre_first_frame_failure_exits {
             assert_eq!(engine.health().active_leases, 0);
         }
 
-        // 3. Small 2-node pool (`distinct_nodes_count = 2 < default effective_node_cap = 4`)
-        //    under pool-wide overload: switches cvm-1 -> cvm-2 immediately, then retries cvm-2
-        //    same-slot and recovers instead of failing with 503.
         {
             let (first_addr, first_hits, first_server) = spawn_counted_overload_upstream(10).await;
             let (second_addr, second_hits, second_server) =
@@ -2670,7 +2622,6 @@ mod pre_first_frame_failure_exits {
 
     #[tokio::test]
     async fn codex_hosted_tool_never_retries_a_broken_stream() {
-        // Invalid next frame in the same chunk, or a final progress frame flushed at EOF.
         const MALFORMED: &[u8] = sse_chunk!(
             r#"{"type":"response.image_generation_call.generating"}"#,
             r#"{invalid}"#,
@@ -3139,7 +3090,6 @@ mod pre_first_frame_failure_exits {
             .unwrap(),
         );
 
-        // 1. Dripping SSE in non-streaming mode must enforce `total_retry_deadline_ms`.
         let t0 = std::time::Instant::now();
         let out_sse = tokio::time::timeout(
             Duration::from_secs(2),
@@ -3179,7 +3129,6 @@ mod pre_first_frame_failure_exits {
         assert!(t0.elapsed() < Duration::from_secs(1));
         assert_eq!(engine.health().active_leases, 0);
 
-        // 2. Dripping non-2xx error body must also enforce `total_retry_deadline_ms`.
         chunks_emitted.store(0, AtomicOrdering::SeqCst);
         engine.unrest(scheduler_proto::UnrestRequest {
             node_key: CompactString::const_new("claude_vm:vm-drip"),
@@ -3456,8 +3405,6 @@ mod pre_first_frame_failure_exits {
         use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
         use std::time::Duration;
 
-        // Mode 0: active SSE stream exceeding `total_retry_deadline_ms` (150ms) -> 200 OK.
-        // Mode 1: sends 1 substantive delta then stalls on pings past `stream_idle_timeout_ms` (220ms) -> 504.
         let mode = Arc::new(AtomicU8::new(0));
         let mode_srv = Arc::clone(&mode);
         let upstream_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3481,8 +3428,6 @@ mod pre_first_frame_failure_exits {
                                     let sse_stream =
                                         futures_util::stream::unfold(0usize, move |step| async move {
                                             if cur_mode == 0 {
-                                                // Total duration ~260ms (> 150ms pre-commit deadline),
-                                                // spacing 35ms (< 220ms stream_idle_timeout_ms).
                                                 let bytes = match step {
                                                     0 => {
                                                         tokio::time::sleep(Duration::from_millis(10))
@@ -3516,7 +3461,6 @@ mod pre_first_frame_failure_exits {
                                                 };
                                                 Some((Ok::<_, Infallible>(Frame::data(bytes)), step + 1))
                                             } else {
-                                                // One substantive delta, then endless pings -> must idle-timeout.
                                                 tokio::time::sleep(Duration::from_millis(25)).await;
                                                 let bytes = match step {
                                                     0 => Bytes::from_static(
@@ -3662,9 +3606,6 @@ mod pre_first_frame_failure_exits {
             ..Default::default()
         };
 
-        // 1a. Native Anthropic non-streaming SSE active past `total_retry_deadline_ms` (150ms) -> 200 OK.
-        // Use `max_tokens: 64000` (>= CC native baseline) so `ClientOutputLimiter` is inactive and
-        // this request genuinely exercises `native_anthropic_nonstream_eligible`.
         let native_body = Bytes::from(
             serde_json::to_vec(&json!({
                 "model": "claude-haiku-4-5-20251001",
@@ -3711,7 +3652,6 @@ mod pre_first_frame_failure_exits {
         assert_eq!(upstream_hits.load(AtomicOrdering::SeqCst), 1);
         assert_eq!(engine.health().active_leases, 0);
 
-        // 1b. Non-native (`collect_full_response_from_upstream` via `stop_sequences` limiter) active past 150ms -> 200 OK.
         let limited_body = Bytes::from(
             serde_json::to_vec(&json!({
                 "model": "claude-haiku-4-5-20251001",
@@ -3753,7 +3693,6 @@ mod pre_first_frame_failure_exits {
         assert_eq!(upstream_hits.load(AtomicOrdering::SeqCst), 2);
         assert_eq!(engine.health().active_leases, 0);
 
-        // 2. Paired stall test: after substantive output, endless pings MUST time out at `stream_idle_timeout_ms` (220ms) without retrying.
         mode.store(1, AtomicOrdering::SeqCst);
         let t_stall = std::time::Instant::now();
         let out_stall = tokio::time::timeout(
@@ -4011,7 +3950,6 @@ mod pre_first_frame_failure_exits {
             .unwrap(),
         );
 
-        // Case 0: CRAG 409 `partial_provider_output_nonretryable`.
         let out0 = tokio::time::timeout(
             Duration::from_secs(2),
             runner.execute_unified(UnifiedRequestContext {
@@ -4066,7 +4004,6 @@ mod pre_first_frame_failure_exits {
         );
         assert_eq!(upstream_hits.load(AtomicOrdering::SeqCst), 1);
 
-        // Case 1: CRAG 409 `refused_continuation_conflict`.
         case_no.store(1, AtomicOrdering::SeqCst);
         let out1 = runner
             .execute_unified(UnifiedRequestContext {
@@ -4098,7 +4035,6 @@ mod pre_first_frame_failure_exits {
         assert_eq!(j1["error"]["details"]["retryable"], false);
         assert_eq!(upstream_hits.load(AtomicOrdering::SeqCst), 2);
 
-        // Case 2: CRAG 410 `continuation_gone`.
         case_no.store(2, AtomicOrdering::SeqCst);
         let out2 = runner
             .execute_unified(UnifiedRequestContext {
@@ -4150,10 +4086,6 @@ mod pre_first_frame_failure_exits {
                         .serve_connection(
                             TokioIo::new(stream),
                             service_fn(move |_req: Request<Incoming>| async move {
-                                // Emit `message_start`, then 6 `compaction_delta` chunks every 30ms
-                                // (180ms total > 60ms keepalive interval) before `content_block_stop`.
-                                // Previously, each buffered `compaction_delta` reset `keepalive_interval`
-                                // while emitting 0 bytes downstream, starving keepalives completely.
                                 let sse_stream =
                                     futures_util::stream::unfold(0usize, move |step| async move {
                                         let bytes = match step {
@@ -4308,7 +4240,6 @@ mod pre_first_frame_failure_exits {
             rate_multiplier: 1.0,
             ..Default::default()
         };
-        // `stop_sequences` engages `ClientOutputLimiter`, routing through non-raw-SSE `AnthropicStreamEncoder`.
         let req_body = Bytes::from(
             serde_json::to_vec(&json!({
                 "model": "claude-haiku-4-5-20251001",
@@ -4495,7 +4426,6 @@ mod pre_first_frame_failure_exits {
                 ..Default::default()
             };
 
-            // 1) 3P request (`anti-claude-sonnet-4-6` -> `group:3p`) hits "Individual quota reached".
             let body_3p = Bytes::from(
                 serde_json::to_vec(&json!({
                     "model": "anti-claude-sonnet-4-6",
@@ -4525,7 +4455,6 @@ mod pre_first_frame_failure_exits {
             assert_eq!(resp_3p.status, StatusCode::TOO_MANY_REQUESTS);
             assert_eq!(claude_hits.load(AtomicOrdering::SeqCst), 1);
 
-            // Node-wide cooldown MUST stay 0; only `group:3p` is cooled.
             let (node_cd, _, _, _) = engine.node_health_snapshot(&format!("gemini_env:{id}"));
             assert_eq!(
                 node_cd, 0,
@@ -4542,7 +4471,6 @@ mod pre_first_frame_failure_exits {
                 live_node.model_cooldowns
             );
 
-            // 2) Second 3P request is rejected at scheduler admission (`scope=group:3p`) without hitting upstream.
             let out_3p_second = runner
                 .execute_unified(UnifiedRequestContext {
                     request_id: CompactString::from(format!("req_3p_2_{id}")),
@@ -4569,7 +4497,6 @@ mod pre_first_frame_failure_exits {
                 "sse={sse_mode}: cooled group:3p must not dispatch upstream"
             );
 
-            // 3) Gemini-family request (`gemini-2.5-pro` -> `group:gemini`) on the SAME node succeeds!
             let out_gem = runner
                 .execute_unified(UnifiedRequestContext {
                     request_id: CompactString::from(format!("req_gem_{id}")),
@@ -4602,9 +4529,6 @@ mod pre_first_frame_failure_exits {
         }
     }
 
-    /// One Google account behind a counting upstream, with the panel's policy: the seed plus
-    /// `gemini-3.8-flash` (with two aliases) and `anti-claude-opus-4-6` switched off.
-    /// `endpoint` puts a Gemini API endpoint next to the account, one weight tier below it.
     async fn gemini_policy_rig(
         id: &str,
         endpoint: Option<std::net::SocketAddr>,
@@ -4713,15 +4637,50 @@ mod pre_first_frame_failure_exits {
             make_runner_with_gate(Arc::clone(&engine), fleet, Arc::new(HeaderDowngradeGate));
         let mut policy = vm2_catalog::gemini_policy::policy::ModelPolicy::seed();
         for row in &mut policy.rows {
-            if row.id == "gemini-3.8-flash" {
+            if row.id == "gemini-nano-banana-3" {
                 row.enabled = false;
-                row.aliases = vec!["gemini-flash-now".to_owned(), "my-flash".to_owned()];
-            } else if row.id == "anti-claude-opus-4-6" {
-                row.enabled = false;
-            } else if row.id == "anti-claude-sonnet-4-6" {
-                row.effort_overrides = vec![("medium".to_owned(), false, vec![])];
             }
         }
+        let mut upsert_row = |row: vm2_catalog::gemini_policy::policy::PolicyRow| {
+            if let Some(existing) = policy.rows.iter_mut().find(|r| r.id == row.id) {
+                *existing = row;
+            } else {
+                policy.rows.push(row);
+            }
+        };
+        upsert_row(vm2_catalog::gemini_policy::policy::PolicyRow {
+            id: "gemini-3.8-flash".to_owned(),
+            enabled: false,
+            aliases: vec!["gemini-flash-now".to_owned(), "my-flash".to_owned()],
+            supports_thinking: true,
+            supports_effort: true,
+            thinking_mode: "level".to_owned(),
+            supported_efforts: vec!["low".into(), "medium".into(), "high".into()],
+            default_effort: "medium".to_owned(),
+            effort_overrides: Vec::new(),
+        });
+        upsert_row(vm2_catalog::gemini_policy::policy::PolicyRow {
+            id: "anti-claude-opus-4-6".to_owned(),
+            enabled: false,
+            aliases: Vec::new(),
+            supports_thinking: true,
+            supports_effort: true,
+            thinking_mode: "adaptive_or_enabled".to_owned(),
+            supported_efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+            default_effort: "medium".to_owned(),
+            effort_overrides: Vec::new(),
+        });
+        upsert_row(vm2_catalog::gemini_policy::policy::PolicyRow {
+            id: "anti-claude-sonnet-4-6".to_owned(),
+            enabled: true,
+            aliases: Vec::new(),
+            supports_thinking: true,
+            supports_effort: true,
+            thinking_mode: "adaptive_or_enabled".to_owned(),
+            supported_efforts: vec!["low".into(), "medium".into(), "high".into()],
+            default_effort: "medium".to_owned(),
+            effort_overrides: vec![("medium".to_owned(), false, vec![])],
+        });
         let set = runner.gemini_model_disabled.set(Arc::new(move |model| {
             vm2_catalog::gemini_policy::catalog::gemini_model_switch(&policy, model, None)
                 == Some(false)
@@ -4803,7 +4762,6 @@ mod pre_first_frame_failure_exits {
             "gemini-3.8-flash(bogus)",
             "gemini-3.8-flash()",
             "gemini-3.8-flash(-1)[1m]",
-            // The sender drops the parentheses, however long their content is.
             &format!("gemini-3.8-flash({})", "x".repeat(4096)),
             "models/gemini-3.8-flash",
             "google/gemini-3.8-flash",
@@ -4820,19 +4778,16 @@ mod pre_first_frame_failure_exits {
             "gemini-2.5-flash-lite",
             "gemini-nano-banana-3",
             "nano-banana-3",
-            // Old names that only the account's kernel turns into the model.
             "anti-claude-4-6-opus",
             "anti-claude-4-6-opus-high",
             "anti-claude-4.6-opus",
             "nano-banana-3-preview",
             "nano-banana-3-high",
-            // Only the medium tier is off, which is what the kernel makes of `auto`.
             "anti-claude-4-6-sonnet-medium",
             "anti-claude-4-6-sonnet(auto)",
         ] {
             for stream in [false, true] {
                 for ctx in gemini_policy_requests(model, stream, &key) {
-                    // Only the native path routes an alias without a `gemini-` name to Google.
                     if model == "my-flash" && !ctx.path.starts_with("/v1beta/") {
                         continue;
                     }
@@ -4882,7 +4837,6 @@ mod pre_first_frame_failure_exits {
             };
             let (on, off) = ("gemini-3.1-pro", "gemini-3.8-flash");
             let (endpoint, blocked) = ("FROM_ENDPOINT", "disabled by the administrator");
-            // (pool, model, risk downgrade, status, reply, Google account used)
             for (pool, model, downgrade, status, reply, google) in [
                 ("pool_policy", on, None, 200, "OK", true),
                 ("pool_policy", off, None, 200, endpoint, false),
@@ -4904,7 +4858,6 @@ mod pre_first_frame_failure_exits {
                             String::from_utf8_lossy(&resp.body).into_owned(),
                         ),
                         Ok(_) => panic!("{entry}: expected a buffered reply"),
-                        // No account left to schedule.
                         Err(e) => (0, format!("{e:?}")),
                     };
                     assert_eq!(code, status, "{entry}: {body}");
@@ -4940,7 +4893,6 @@ mod pre_first_frame_failure_exits {
                 assert_eq!(calls(), before + 1, "{entry}");
             }
         }
-        // The account's own model test runs with a switched off model.
         let [_, _, _, native] = gemini_policy_requests("gemini-3.8-flash", false, &key);
         let before = calls();
         let out = gateway_upstream::GEMINI_MODEL_TEST
@@ -5026,7 +4978,6 @@ async fn codex_responses_blocks_disabled_image_generation_tool_model_and_inherit
 
     let key = managed_all_key();
 
-    // 1. Explicit `image_generation` tool referencing disabled `gpt-image-2` is rejected with 400.
     let out_direct = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req_img_tool_disabled_1"),
@@ -5062,7 +5013,6 @@ async fn codex_responses_blocks_disabled_image_generation_tool_model_and_inherit
             .contains("gpt-image-2")
     );
 
-    // 2. Snapshot alias inside `image_gen` tool is also rejected.
     let out_snap = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req_img_tool_disabled_2"),
@@ -5091,7 +5041,6 @@ async fn codex_responses_blocks_disabled_image_generation_tool_model_and_inherit
     let body_snap: Value = serde_json::from_slice(&resp_snap.body).unwrap();
     assert_eq!(body_snap["error"]["code"], "model_disabled");
 
-    // 3. Continuation turn omitting `tools` inherits cached `image_generation` tool and is rejected.
     runner.previous_responses().record_turn_with_metadata(
         "resp_prev_img2",
         Vec::new(),
@@ -5152,8 +5101,6 @@ async fn codex_responses_blocks_disabled_image_generation_tool_model_and_inherit
     let body_inherited: Value = serde_json::from_slice(&resp_inherited.body).unwrap();
     assert_eq!(body_inherited["error"]["code"], "model_disabled");
 
-    // 4. Explicit `"tools": []` overrides inherited tools, and enabled `gpt-image-2.6-flare`
-    // passes the image-tool gate (proceeding to scheduler, where empty pool yields Schedule error).
     for (req_id, payload) in [
         (
             "req_img_tool_override_empty",

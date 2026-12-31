@@ -1,9 +1,3 @@
-//! Shared dependencies of the P5 routes (风控审计 / 设置 / 通知 / 备份).
-//!
-//! vm2d builds one [`P5Deps`] and hands it to [`crate::PanelStateBuilder::p5`]; without it those
-//! routes answer 503 (`p5_unavailable`). Every port has a conservative default so the panel runs in
-//! tests without the rest of vm2d.
-
 use async_trait::async_trait;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -11,17 +5,17 @@ use std::sync::Arc;
 use vm2_review::jev::builtins::JevBuiltins;
 use vm2_review::jev::config::JevConfig;
 use vm2_review::jev::health::TargetSnapshot;
+use vm2_review::jev::safe_jev_feedback::SafeJevFeedbackStats;
 use vm2_risk::writer::RiskWriter;
 use vm2_store::Store;
 
-/// The JEV judge client as the panel sees it (`vm2_review::jev::client::JevClient` in vm2d).
 pub trait JevRuntime: Send + Sync {
-    /// `rearmJevKeys(next)` + health targets after a saved config (`applyJevPatch`).
     fn configure(&self, config: &JevConfig, api_keys_changed: bool);
-    /// Per judge key health (user decision 12-10 ②; data only, no key material).
     fn health(&self) -> Vec<TargetSnapshot>;
-    /// `jevUsageStorageErrors()`.
     fn usage_storage_errors(&self) -> u64;
+    fn safe_jev_feedback_stats(&self) -> SafeJevFeedbackStats {
+        SafeJevFeedbackStats::default()
+    }
 }
 
 impl JevRuntime for vm2_review::jev::client::JevClient {
@@ -34,10 +28,11 @@ impl JevRuntime for vm2_review::jev::client::JevClient {
     fn usage_storage_errors(&self) -> u64 {
         self.usage().storage_errors()
     }
+    fn safe_jev_feedback_stats(&self) -> SafeJevFeedbackStats {
+        self.feedback().stats()
+    }
 }
 
-/// `listDecisionModels(baseUrl, apiKey, timeoutMs)` (jev-intercept.mjs): `GET <base>/models`
-/// against the judge. `Err((code, message))` becomes the 502 body.
 #[async_trait]
 pub trait JevModelLister: Send + Sync {
     async fn list_models(
@@ -48,7 +43,6 @@ pub trait JevModelLister: Send + Sync {
     ) -> Result<(Vec<String>, String), (String, String)>;
 }
 
-/// Default: no outbound HTTP from the panel (vm2d wires the judge transport).
 pub struct NoModelLister;
 
 #[async_trait]
@@ -63,12 +57,9 @@ impl JevModelLister for NoModelLister {
     }
 }
 
-/// Slots for the risk page's account scope chips (`jevScopeInventory`): every vm record
-/// (`listVms`) with `quota` set to the account snapshot's `unified` (or `null`).
 #[async_trait]
 pub trait ScopeVms: Send + Sync {
     async fn vms_with_quota(&self) -> Vec<Value>;
-    /// Gemini environments of the host (they have no slot file).
     async fn gemini_envs(&self) -> Vec<Value> {
         Vec::new()
     }
@@ -83,46 +74,30 @@ impl ScopeVms for NoScopeVms {
     }
 }
 
-/// What the P5 handlers need from the rest of vm2d.
 pub struct P5Deps {
     pub store: Store,
-    /// The process-wide risk writer (its index is what the request path reads).
     pub risk: Arc<RiskWriter>,
-    /// The deployment's JEV texts (`JevBuiltins::from_value` of the exported file).
     pub jev_builtins: Arc<JevBuiltins>,
     pub jev: Option<Arc<dyn JevRuntime>>,
     pub jev_models: Arc<dyn JevModelLister>,
     pub scope_vms: Arc<dyn ScopeVms>,
-    /// `VM2API_REFUSAL_GUARD || REFUSAL_GUARD || KIN_REFUSAL_GUARD` (read once at start).
     pub refusal_env_flag: Option<String>,
-    /// `cfg.paths.root` (`config/distill-rules.json` lives under it).
     pub config_root: PathBuf,
-    /// Local backup / restore (`None`: the 备份 routes answer 503).
     pub backup: Option<Arc<crate::backup::BackupService>>,
-    /// routing.json runtime (`GET` / `PUT /routing`; `None`: 503).
     pub routing: Option<Arc<crate::routing::RoutingRuntime>>,
-    /// Notify service (`None`: the 通知 routes answer 503).
     pub notify: Option<Arc<crate::notify::NotifyService>>,
-    /// The shipped `config/distill-rules.json` (factory rules; fills omitted fields). The file's
-    /// content is not part of this crate; vm2d passes it (the same file Node reads at import).
     pub distill_factory: Option<vm2_review::distill::DistillRules>,
-    /// Problem-request evidence (`requestLog.evidenceStore`; `None`: 503 `evidence_disabled`).
     pub evidence: Option<Arc<EvidenceStore>>,
 }
 
-/// The evidence store as the panel sees it: the file root (`<data>/evidence`), the normalized
-/// config and the capture counters (`stats()`); rows live in PG `evidence_files`.
 pub struct EvidenceStore {
     pub root: PathBuf,
     pub config: Value,
-    /// Optional live config reader reflecting hot `routing.evidence` updates with env overrides.
     pub live_config: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
-    /// `stats()` of the capture side (vm2d's dataplane writer fills it).
     pub stats: Arc<dyn Fn() -> Value + Send + Sync>,
 }
 
 impl EvidenceStore {
-    /// `normalizeEvidenceConfig(raw, env)` (evidence-store.mjs:111).
     pub fn normalize_evidence_config(raw: &Value, env_enabled: Option<&str>) -> Value {
         let clamp = |k: &str, min: f64, max: f64, fb: f64| {
             let n = crate::handlers::risk::js_to_number(raw.get(k));
@@ -161,7 +136,6 @@ impl EvidenceStore {
             .unwrap_or_else(|| self.config.clone())
     }
 
-    /// `normalizeEvidenceConfig(raw, env)` (evidence-store.mjs:111).
     pub fn new(root: PathBuf, raw: &Value, env_enabled: Option<&str>) -> Self {
         let config = Self::normalize_evidence_config(raw, env_enabled);
         Self {
@@ -195,18 +169,15 @@ impl P5Deps {
     }
 }
 
-/// serde_json → JS value model.
 pub fn to_js(v: &Value) -> vm2_jscompat::json::Value {
     vm2_jscompat::json::parse(&v.to_string()).unwrap_or(vm2_jscompat::json::Value::Null)
 }
 
-/// JS value model → serde_json (lone surrogates become U+FFFD, as everywhere else in the panel).
 pub fn from_js(v: &vm2_jscompat::json::Value) -> Value {
     let text = String::from_utf16_lossy(&vm2_jscompat::json::stringify(v));
     serde_json::from_str(&text).unwrap_or(Value::Null)
 }
 
-/// Every P5 route answers this when vm2d did not wire [`P5Deps`].
 pub fn unavailable() -> axum::response::Response {
     crate::response::json(
         http::StatusCode::SERVICE_UNAVAILABLE,

@@ -10,7 +10,7 @@ export function isGeminiOfficialLogin(
 const AUTH_URL =
   /https:\/\/(?:claude\.com\/cai|claude\.ai|platform\.claude\.com)\/oauth\/authorize\?[^\s\p{Cc}<>"']+/gu
 const GEMINI_AUTH_URL =
-  /https:\/\/accounts\.google\.com\/o\/oauth2\/auth\?[^\s\p{Cc}<>"']+/gu
+  /https:\/\/accounts\.google\.com\/o\/oauth2(?:\/v2)?\/auth\?[^\s\p{Cc}<>"']+/gu
 // eslint-disable-next-line no-control-regex
 const OSC8_LINK = /\x1b\]8;[^;\x07\x1b]*;([^\x07\x1b]+)(?:\x07|\x1b\\)/g
 // eslint-disable-next-line no-control-regex
@@ -22,6 +22,29 @@ const CALLBACK_ORIGINS: Record<string, true> = {
 }
 const CODE_PART = /^[A-Za-z0-9._~+/%=-]+$/
 const URL_TAIL = 4096
+export const OFFICIAL_LOGIN_MIN_ROWS = 200
+export const GEMINI_AUTH_LINK_TIMEOUT_MS = 30_000
+
+export function loginTerminalRows(
+  rows: number,
+  officialLogin: boolean | undefined,
+  provider: LoginAuthProvider = 'claude'
+): number {
+  return isGeminiOfficialLogin(officialLogin, provider)
+    ? Math.max(rows, OFFICIAL_LOGIN_MIN_ROWS)
+    : rows
+}
+
+export function geminiAuthWaitMessage(
+  connected: boolean,
+  timedOut: boolean
+): string {
+  if (!connected) return '正在连接 agy CLI 授权终端…'
+  if (timedOut) {
+    return `agy CLI 已连接，但 ${GEMINI_AUTH_LINK_TIMEOUT_MS / 1000} 秒内没有输出 Google 授权链接。请点击“重启终端”生成新链接。`
+  }
+  return '正在等待 agy CLI 终端输出 Google 授权链接…'
+}
 
 function isAllowedAuthOriginPath(
   parsed: URL,
@@ -31,7 +54,8 @@ function isAllowedAuthOriginPath(
   if (provider === 'gemini') {
     return (
       parsed.origin === 'https://accounts.google.com' &&
-      parsed.pathname === '/o/oauth2/auth'
+      (parsed.pathname === '/o/oauth2/auth' ||
+        parsed.pathname === '/o/oauth2/v2/auth')
     )
   }
   if (

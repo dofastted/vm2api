@@ -18,7 +18,6 @@ fn valid_image(data: &str, allow_gif: bool) -> Option<&'static str> {
     match mime {
         "image/png" if bytes.ends_with(b"IEND\xaeB`\x82") => Some(mime),
         "image/jpeg" if bytes.ends_with(&[0xff, 0xd9]) => Some(mime),
-        // The last block's terminator, then the GIF trailer.
         "image/gif" if bytes.ends_with(&[0x00, 0x3b]) => Some(mime),
         "image/webp"
             if u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize + 8
@@ -67,7 +66,6 @@ fn clean_label(value: &str) -> String {
 }
 
 pub(in crate::p2_routes) fn media_type(headers: &HeaderMap) -> &str {
-    // Parameters can contain arbitrary strings (e.g. multipart boundaries).
     let mime = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -86,7 +84,6 @@ pub(in crate::p2_routes) fn media_type(headers: &HeaderMap) -> &str {
     }
 }
 
-// Carry only bounded labels across the async read boundary, never the rejected payload.
 #[derive(Debug)]
 pub(super) struct Rejection {
     reason: &'static str,
@@ -238,8 +235,7 @@ fn output_slot(row: &Value, fallback: Option<usize>, n: u32) -> Option<String> {
 }
 
 pub(super) fn validate_json(payload: &mut Value, model: &str, n: u32) -> Result<(), Rejection> {
-    // Codex reports a shared backend label in the JSON envelope.
-    // It is not an input alias or a product identity. Billing uses the requested model.
+    // Codex reports a shared backend label in JSON; billing still uses the requested model.
     let allow_codex_label = gateway_ir::IMAGE_MODELS
         .iter()
         .any(|spec| spec.id == model && spec.adapter == gateway_ir::ImageAdapter::CodexImages);
@@ -333,7 +329,6 @@ pub(in crate::p2_routes) fn render_json_stream(
                 event.entry(field).or_insert_with(|| value.clone());
             }
         }
-        // The JSON envelope reports usage for the whole request.
         event.remove("usage");
         if index + 1 == count && !payload["usage"].is_null() {
             event.insert("usage".into(), payload["usage"].take());
@@ -376,7 +371,6 @@ impl ImageEvents {
             line.strip_prefix("event:")
                 .is_some_and(|k| failure(k.trim()))
         }) {
-            // Even an empty or malformed failure event is terminal.
             let value = event.and_then(|(_, data)| serde_json::from_str(&data).ok());
             return Err(Rejection::new(
                 "failure_event",
@@ -410,7 +404,7 @@ impl ImageEvents {
             return Err(reject("event_name_mismatch"));
         }
         self.record_event(kind);
-        if let Some(usage) = v.get("usage") {
+        if let Some(usage) = v.get("usage").filter(|u| u.is_object()) {
             self.usage = Some(usage.clone());
         }
         if matches!(kind, "image_generation.completed" | "image_edit.completed") {
@@ -496,11 +490,15 @@ impl EventReader {
         for frame in frames {
             self.events
                 .push(&frame, bill.quote.model, bill.quote.requested_n)?;
-            bill.usage = self
+            if let Some(usage) = self
                 .events
                 .usage
+                .take()
                 .as_ref()
-                .and_then(gateway_upstream::ImageTokens::openai);
+                .and_then(gateway_upstream::ImageTokens::openai)
+            {
+                bill.usage = Some(usage);
+            }
         }
         if eof && self.events.slots.is_empty() {
             return Err("eof_without_image".into());
@@ -520,8 +518,7 @@ pub(super) async fn read_sse(
     Ok((reader.events.output, reader.events.boundaries))
 }
 
-/// At most one unacknowledged batch. An upstream failure, a timeout and a downstream
-/// cancellation all retain, and charge, the images confirmed as written.
+/// Keep at most one unacknowledged batch; always retain and charge images confirmed written.
 pub(super) async fn stream_fixed(
     mut reader: EventReader,
     mut bill: Settlement,
@@ -537,7 +534,7 @@ pub(super) async fn stream_fixed(
         bill.outcome = "failed";
         eof = read?;
     }
-    // One slot for a batch or a heartbeat, and one which is always left for the error event.
+    // Reserve 1 slot for batch/heartbeat and 1 always free for the error event.
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(2);
     tokio::spawn(async move {
         let mut count = 0;
@@ -595,8 +592,6 @@ pub(super) async fn stream_fixed(
                 "Image request could not be completed",
             )));
         }
-        // The time ran out during a write, which may have delivered some images.
-        // The data is either still tracked or gone with a receipt.
         if let Some((boundaries, start, mut receipt)) = unconfirmed {
             let written = connection
                 .written(start)

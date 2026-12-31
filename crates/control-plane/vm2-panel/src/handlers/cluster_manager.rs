@@ -1,20 +1,3 @@
-//! [`ClusterApi`] over `vm2_cluster::ClusterManager` (the vm2d wiring of the cluster routes).
-//!
-//! | route | vm2-cluster |
-//! |---|---|
-//! | list / get | `repo.list` / `repo.get` + `manager.view` (+ `memory_pressure`, `created_by`) |
-//! | add / probe / remove / reconnect | `manager.add` / `probe` / `remove` / `reconnect` |
-//! | direct link | `manager.set_direct_link` / `clear_direct_link` |
-//! | docker install | `manager.start_docker_install` / `install_job` |
-//! | docker info | `node_containers::docker_info` on `manager.docker(id)` |
-//! | containers list | `manager.docker(id)` → `Engine::list_containers` → [`container_view`] |
-//! | container create / remove / logs / start-stop-restart | `node_containers::*` on `manager.docker(id)` (C1x) |
-//! | control-plane `local` board | `local_status::LocalStatus::get` (C1x) |
-//! | preflight | `preflight::preflight_node` (image ref / memory from [`PreflightFacts`]) |
-//! | migration | `migration::start_slot_migration` on the slot's serial executor ([`MigrationRunner`]) |
-//! | node edit / probe before edit | `manager.update` → view / `manager.probe_update` (C1x) |
-//! | slot image build / job | `SlotImageJobs::start` → `ImageJob::to_json` / `SlotImageJobs::job` (C1x) |
-
 use super::cluster::{ClusterApi, ClusterFailure, ClusterResult, Creator};
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -30,24 +13,16 @@ fn from_cluster(e: ClusterError) -> ClusterFailure {
     ClusterFailure::new(e.status, &e.code, e.message)
 }
 
-/// Inputs of `preflightNode` that live outside the cluster package.
 pub trait PreflightFacts: Send + Sync {
-    /// `slotImageSpec(projectRoot, kernel, { runtime }).ref` or the spec error message.
     fn image_ref(&self, kernel: &str, runtime: &str) -> Result<String, String>;
-    /// `slotMemory(null, routing)`.
     fn slot_memory(&self) -> String;
-    /// `allowTcg` (routing / env).
     fn allow_tcg(&self) -> bool;
-    /// `hostMemoryPressureOf(nodeId)` for the node view (`null` when unknown).
     fn memory_pressure(&self, node_id: &str) -> Value;
 }
 
-/// Slot migration: `startSlotMigration` + `slotMigrationJob` (vm2d runs the returned future on the
-/// slot's serial executor and owns the `Migrations` registry).
 #[async_trait]
 pub trait MigrationRunner: Send + Sync {
     async fn slot_exists(&self, vm_id: &str) -> bool;
-    /// `slotMigrationJob(projectRoot, id)`: `None` = no journal (`null`).
     async fn job(&self, vm_id: &str) -> Result<Option<Value>, ClusterError>;
     async fn start(
         &self,
@@ -59,22 +34,17 @@ pub trait MigrationRunner: Send + Sync {
 
 pub struct ManagerApi {
     pub mgr: Arc<ClusterManager>,
-    /// The one `SlotImageJobs` of the process (placement.mjs `imageJobs`); the same object
-    /// answers `assert_node_editable`'s `build_running` check in vm2d's manager hooks.
+    /// Shared process-wide job registry; also checked by `assert_node_editable` for running builds.
     pub images: Arc<SlotImageJobs>,
-    /// `manager.localStatus` (30 s cache over the local daemon, host facts and a NAT observer).
     pub local: Arc<LocalStatus>,
     pub facts: Arc<dyn PreflightFacts>,
     pub migrations: Arc<dyn MigrationRunner>,
-    /// `created_by` is written by the store repo on insert (StoreRepo::created_by); vm2d builds a
-    /// repo per request when it needs one. Here the view only reports it.
     pub creator_columns: bool,
 }
 
 impl ManagerApi {
     async fn view(&self, node: &NodeRecord) -> Value {
         let mut v = self.mgr.view(node).await;
-        // `_view` order: ...node, platform, link, health, memory_pressure, bridge, install, direct_link.
         let id = node.id();
         if let Value::Object(o) = &mut v {
             let tail: Vec<(String, Value)> = ["bridge", "install", "direct_link"]
@@ -98,8 +68,6 @@ impl ManagerApi {
             .ok_or_else(|| ClusterFailure::new(404, "node_not_found", "节点不存在"))
     }
 
-    /// `manager.docker(id)`: 409 `native_node_unsupported` for a macOS node, 404 / 409 when the
-    /// node has no ready link.
     async fn engine(&self, id: &str) -> ClusterResult<vm2_cluster::node_images::NodeEngine> {
         self.mgr.docker(id).await.map_err(from_cluster)
     }
@@ -149,7 +117,6 @@ impl ClusterApi for ManagerApi {
         Ok(self.view(&node).await)
     }
 
-    /// `manager.update(id, body)` → `_view(saved)`.
     async fn update(&self, id: &str, body: &Value) -> ClusterResult<Value> {
         let saved = self.mgr.update(id, body).await.map_err(from_cluster)?;
         Ok(self.view(&saved).await)
@@ -181,7 +148,6 @@ impl ClusterApi for ManagerApi {
         self.get(id).await
     }
 
-    /// `dockerInfo(manager.docker(id))`: `/version` + `/info` reduced to the panel fields.
     async fn docker_info(&self, id: &str) -> ClusterResult<Value> {
         let engine = self.engine(id).await?;
         node_containers::docker_info(&engine)
@@ -202,8 +168,6 @@ impl ClusterApi for ManagerApi {
         Ok(vm2_cluster::preflight::preflight_node(&self.mgr, id, &input).await)
     }
 
-    /// `startSlotImageBuild(id, kernel, { runtime })`: the job as it stands when the route
-    /// answers (the build runs on after it, like Node's un-awaited promise).
     async fn start_slot_image(
         &self,
         id: &str,
@@ -217,7 +181,6 @@ impl ClusterApi for ManagerApi {
         Ok(job.view().to_json())
     }
 
-    /// `slotImageJob(id, kernel, runtime_type)` (`null` when none ran since start-up).
     async fn slot_image_job(
         &self,
         id: &str,
@@ -243,14 +206,12 @@ impl ClusterApi for ManagerApi {
         }))
     }
 
-    /// `listContainers(connect)` → `containerView` rows.
     async fn list_containers(&self, id: &str) -> ClusterResult<Vec<Value>> {
         let engine = self.engine(id).await?;
         let rows = engine.list_containers().await.map_err(engine_err)?;
         Ok(rows.iter().map(container_view).collect())
     }
 
-    /// `createAndStartContainer(manager.docker(id), body)` → `{ id, name, image }`.
     async fn create_container(&self, id: &str, body: &Value) -> ClusterResult<Value> {
         let engine = self.engine(id).await?;
         node_containers::create_and_start_container(&engine, body)
@@ -258,7 +219,6 @@ impl ClusterApi for ManagerApi {
             .map_err(from_cluster)
     }
 
-    /// `removeContainer(manager.docker(id), cid)` (the operator's explicit delete).
     async fn remove_container(&self, id: &str, cid: &str) -> ClusterResult<()> {
         let engine = self.engine(id).await?;
         node_containers::remove_container(&engine, cid)
@@ -266,7 +226,6 @@ impl ClusterApi for ManagerApi {
             .map_err(from_cluster)
     }
 
-    /// `containerLogs(manager.docker(id), cid, { tail, tty })` → `{ tty, lines }`.
     async fn container_logs(
         &self,
         id: &str,
@@ -280,7 +239,6 @@ impl ClusterApi for ManagerApi {
             .map_err(from_cluster)
     }
 
-    /// `containerAction(manager.docker(id), cid, action)`.
     async fn container_action(&self, id: &str, cid: &str, action: &str) -> ClusterResult<()> {
         let engine = self.engine(id).await?;
         node_containers::container_action(&engine, cid, action)
@@ -314,7 +272,6 @@ impl ClusterApi for ManagerApi {
     }
 }
 
-/// `containerView(c)` (docker-remote.mjs:383-403).
 pub fn container_view(c: &vm2_slot::jscompat_local::json::JsValue) -> Value {
     let s = |k: &str| c.get(k).map(|v| js(Some(v))).unwrap_or(Value::Null);
     let name = c
@@ -385,10 +342,6 @@ pub fn container_view(c: &vm2_slot::jscompat_local::json::JsValue) -> Value {
     })
 }
 
-/// [`MigrationRunner`] over vm2-cluster's migration module and the slot files: validation
-/// (`migration_request`), the one-at-a-time registry, the job view (`job_view` hides `rollback`
-/// and reports an interrupted `running` journal as `needs_attention`). The run future is handed to
-/// `spawn`, which vm2d points at the slot's serial executor (Node's `withVmLock`).
 pub struct VmStoreMigrations {
     pub store: Arc<vm2_slot::vm_file::VmStore>,
     pub registry: Arc<vm2_cluster::migration::Migrations>,
@@ -396,7 +349,6 @@ pub struct VmStoreMigrations {
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
     pub watchdog: Option<Arc<dyn vm2_cluster::migration::MigrationWatchdog>>,
     pub scheduler: Option<Arc<dyn vm2_cluster::migration::DrainSource>>,
-    /// Runs the migration on the slot's serial queue.
     pub spawn: Arc<dyn Fn(String, vm2_cluster::migration::BoxFut<'static, ()>) + Send + Sync>,
     pub new_job_id: Arc<dyn Fn() -> String + Send + Sync>,
 }

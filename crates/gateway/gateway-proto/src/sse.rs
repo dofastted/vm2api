@@ -75,6 +75,8 @@ pub struct StreamOutcome {
     pub stop_reason: Option<CompactString>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_details_category: Option<CompactString>,
+    #[serde(default)]
+    pub has_incomplete_tool_use: bool,
     pub error_class: Option<ErrorClass>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_status: Option<u16>,
@@ -363,10 +365,15 @@ fn check_caller_frame(frame: &str, meta: &ParsedFrameMeta<'_>) -> Result<(), Pro
     Ok(())
 }
 
-fn restore_json_value_paths_and_shas(val: &mut Value, id_map: &gateway_ir::AttemptIdMap) -> bool {
+fn restore_json_value_paths_and_shas(
+    val: &mut Value,
+    id_map: &gateway_ir::AttemptIdMap,
+    force_win_forward_slash: bool,
+) -> bool {
     match val {
         Value::String(s) => {
-            let restored = id_map.restore_virtual_paths_in_text(s);
+            let restored =
+                id_map.restore_virtual_paths_in_text_with_style(s, force_win_forward_slash);
             let restored = id_map.restore_git_shas_in_text(&restored);
             let restored = id_map.restore_brand_aliases_in_text(&restored);
             if restored != *s {
@@ -379,14 +386,14 @@ fn restore_json_value_paths_and_shas(val: &mut Value, id_map: &gateway_ir::Attem
         Value::Array(arr) => {
             let mut changed = false;
             for item in arr {
-                changed |= restore_json_value_paths_and_shas(item, id_map);
+                changed |= restore_json_value_paths_and_shas(item, id_map, force_win_forward_slash);
             }
             changed
         }
         Value::Object(map) => {
             let mut changed = false;
             for v in map.values_mut() {
-                changed |= restore_json_value_paths_and_shas(v, id_map);
+                changed |= restore_json_value_paths_and_shas(v, id_map, force_win_forward_slash);
             }
             changed
         }
@@ -711,6 +718,7 @@ pub struct SseStreamProcessor {
     recovered_thinking_only: bool,
     path_restorers: BTreeMap<usize, gateway_ir::StreamingPathAndShaRestorer>,
     path_block_kinds: BTreeMap<usize, PathRestoreBlockKind>,
+    path_tool_win_forward_slash: BTreeMap<usize, bool>,
     persona_maskers: BTreeMap<usize, PersonaTextStreamMasker>,
     persona_block_types: BTreeMap<usize, CompactString>,
     json_parse_count: usize,
@@ -765,6 +773,7 @@ impl SseStreamProcessor {
             recovered_thinking_only: false,
             path_restorers: BTreeMap::new(),
             path_block_kinds: BTreeMap::new(),
+            path_tool_win_forward_slash: BTreeMap::new(),
             persona_maskers: BTreeMap::new(),
             persona_block_types: BTreeMap::new(),
             json_parse_count: 0,
@@ -959,6 +968,7 @@ impl SseStreamProcessor {
         if let Some(trailing) = self.decoder.finish() {
             self.process_frame(trailing).await?;
         }
+        self.outcome.has_incomplete_tool_use = self.has_incomplete_tool_use();
         // Forwarding an untyped fragment is not evidence of completion. Preserve
         // incomplete-stream accounting instead of synthesizing success at EOF.
         if self.warned_invalid_data && !self.saw_message_stop && !self.saw_error {
@@ -1163,6 +1173,17 @@ impl SseStreamProcessor {
         self.outcome.pre_commit_error = self.pre_commit_error.take();
 
         Ok(self.outcome)
+    }
+
+    // `tool_json` stays empty on the raw fast path, so nothing is parsed there.
+    fn has_incomplete_tool_use(&self) -> bool {
+        self.tool_indices
+            .iter()
+            .any(|idx| self.tracker.open_indices().contains(idx))
+            || self.tool_json.values().any(|raw| {
+                !raw.trim().is_empty()
+                    && serde_json::from_str::<serde::de::IgnoredAny>(raw).is_err()
+            })
     }
 
     fn has_delta_transforms(&self) -> bool {
@@ -1728,8 +1749,19 @@ impl SseStreamProcessor {
                     "tool_use" => {
                         self.path_block_kinds
                             .insert(idx, PathRestoreBlockKind::ToolUse);
+                        let force_win_forward =
+                            cb_val.get("name").and_then(Value::as_str).is_some_and(|n| {
+                                gateway_ir::tool_prefers_win_forward_slash(
+                                    id_map.to_client_tool_name(n),
+                                )
+                            });
+                        if force_win_forward {
+                            self.path_tool_win_forward_slash.insert(idx, true);
+                        } else {
+                            self.path_tool_win_forward_slash.remove(&idx);
+                        }
                         if let Some(input) = cb_val.as_object_mut().and_then(|o| o.get_mut("input"))
-                            && restore_json_value_paths_and_shas(input, &id_map)
+                            && restore_json_value_paths_and_shas(input, &id_map, force_win_forward)
                         {
                             return (true, false, Vec::new());
                         }
@@ -1780,8 +1812,19 @@ impl SseStreamProcessor {
                 self.path_block_kinds.insert(idx, kind);
                 if let Some(orig) = delta.get(field).and_then(Value::as_str).map(str::to_owned) {
                     if !orig.is_empty() {
+                        let force_win_forward = is_json
+                            && self
+                                .path_tool_win_forward_slash
+                                .get(&idx)
+                                .copied()
+                                .unwrap_or(false);
                         let restorer = self.path_restorers.entry(idx).or_default();
-                        let next = restorer.push(&orig, &id_map, is_json);
+                        let next = restorer.push_with_win_forward_slash(
+                            &orig,
+                            &id_map,
+                            is_json,
+                            force_win_forward,
+                        );
                         if next.is_empty() {
                             return (true, true, Vec::new());
                         }
@@ -1810,13 +1853,18 @@ impl SseStreamProcessor {
 
     fn flush_path_restorer(&mut self, idx: usize) -> Option<Bytes> {
         let id_map = self.text_path_id_map.clone()?;
+        let force_win_forward = self
+            .path_tool_win_forward_slash
+            .remove(&idx)
+            .unwrap_or(false);
         let mut restorer = self.path_restorers.remove(&idx)?;
         let kind = self
             .path_block_kinds
             .remove(&idx)
             .unwrap_or(PathRestoreBlockKind::Text);
         let is_json = kind == PathRestoreBlockKind::ToolUse;
-        let tail = restorer.flush(&id_map, is_json);
+        let tail =
+            restorer.flush_with_win_forward_slash(&id_map, is_json, is_json && force_win_forward);
         if tail.is_empty() {
             return None;
         }
@@ -2134,6 +2182,7 @@ impl SseStreamProcessor {
 mod tests {
     use super::*;
     use crate::truncation::EMPTY_CONTENT_VERDICT;
+    use std::sync::Arc;
 
     #[test]
     fn error_class_from_sse_error_classifies_timeout_not_found_and_context_length() {
@@ -2247,6 +2296,221 @@ mod tests {
         assert!(combined.contains("\"type\":\"content_block_stop\",\"index\":0"));
         assert!(combined.contains("\"stop_reason\":\"max_tokens\""));
         assert!(combined.contains("event: message_stop"));
+    }
+
+    #[tokio::test]
+    async fn native_sse_10_json_restores_full_text_and_embedded_json_across_deltas() {
+        let mut id_map = gateway_ir::AttemptIdMap::new();
+        id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+        let (tx, mut rx) = mpsc::channel(2048);
+        let mut processor =
+            SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
+                .with_text_path_id_map(Some(Arc::new(id_map)));
+        let upstream_text = concat!(
+            r#"cli-replay echo (turn 1, anthropic, model claude-sonnet-4-6): RG5288:10:json current /tmp/claude-501/-home-techacc-u3/工具/文件.txt with /home/techacc/中文/项目, /home/techacc-u2/项目, \\中文\项目, and JSON {"path":"/home/techacc/中文","quote":"\"","slash":"\\中文"}; also keep Japanese 日本語, emoji 🧪, combining é, and fullwidth punctuation：；（）"#,
+            r#" | array ["/home/techacc/中文/a.py","/home/techacc/中文/b.py"] | nested {"paths":[{"path":"/home/techacc/中文/nested.py"}]} | top ["/home/techacc/中文/top.py"] | "#,
+            "```json\n{\"path\":\"/home/techacc/中文/code.py\"}\n``` | ",
+            r#"broken {a: "b /home/techacc/中文/broken.py"#,
+        );
+        let push_frame =
+            |event_type: &str, value: Value| format!("event: {event_type}\ndata: {value}\n\n");
+        let mut frames = vec![
+            push_frame(
+                "message_start",
+                serde_json::json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_test_sse_10_json",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "content": [],
+                        "stop_reason": null,
+                        "stop_sequence": null,
+                        "usage": {"input_tokens": 1, "output_tokens": 0}
+                    }
+                }),
+            ),
+            push_frame(
+                "content_block_start",
+                serde_json::json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""}
+                }),
+            ),
+        ];
+        for ch in upstream_text.chars() {
+            frames.push(push_frame(
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": ch.to_string()}
+                }),
+            ));
+        }
+        frames.extend([
+            push_frame(
+                "content_block_stop",
+                serde_json::json!({"type": "content_block_stop", "index": 0}),
+            ),
+            push_frame(
+                "message_delta",
+                serde_json::json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                    "usage": {"output_tokens": 1}
+                }),
+            ),
+            push_frame("message_stop", serde_json::json!({"type": "message_stop"})),
+        ]);
+
+        for frame in frames {
+            for byte in frame.as_bytes() {
+                processor
+                    .push_chunk(std::slice::from_ref(byte))
+                    .await
+                    .unwrap();
+            }
+        }
+        processor.finish().await.unwrap();
+
+        let mut restored = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            let frame = String::from_utf8(chunk.to_vec()).expect("UTF-8 SSE frame");
+            for line in frame.lines() {
+                let Some(data) = line.strip_prefix("data: ") else {
+                    continue;
+                };
+                let event: Value = serde_json::from_str(data).expect("valid SSE JSON");
+                if event["type"] == "content_block_delta" && event["delta"]["type"] == "text_delta"
+                {
+                    restored.push_str(event["delta"]["text"].as_str().unwrap());
+                }
+            }
+        }
+        assert_eq!(
+            restored,
+            concat!(
+                r#"cli-replay echo (turn 1, anthropic, model claude-sonnet-4-6): RG5288:10:json current /tmp/claude-501/-home-techacc-u3/工具/文件.txt with C:\Users\alice\中文\项目, /home/techacc-u2/项目, \\中文\项目, and JSON {"path":"C:\\Users\\alice\\中文","quote":"\"","slash":"\\中文"}; also keep Japanese 日本語, emoji 🧪, combining é, and fullwidth punctuation：；（）"#,
+                r#" | array ["C:\\Users\\alice\\中文\\a.py","C:\\Users\\alice\\中文\\b.py"] | nested {"paths":[{"path":"C:\\Users\\alice\\中文\\nested.py"}]} | top ["C:\\Users\\alice\\中文\\top.py"] | "#,
+                "```json\n{\"path\":\"C:\\\\Users\\\\alice\\\\中文\\\\code.py\"}\n``` | ",
+                r#"broken {a: "b C:\Users\alice\中文\broken.py"#,
+            )
+        );
+        let embedded = restored
+            .split_once("and JSON ")
+            .and_then(|(_, rest)| rest.split_once("; also keep"))
+            .map(|(json, _)| json)
+            .expect("embedded JSON fixture");
+        let parsed: Value = serde_json::from_str(embedded).expect("embedded JSON must parse");
+        assert_eq!(parsed["path"], r#"C:\Users\alice\中文"#);
+    }
+
+    async fn restore_native_sse_text_once(input: &str, id_map: gateway_ir::AttemptIdMap) -> String {
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut processor =
+            SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
+                .with_text_path_id_map(Some(Arc::new(id_map)));
+        let frame =
+            |event_type: &str, value: Value| format!("event: {event_type}\ndata: {value}\n\n");
+        for frame in [
+            frame(
+                "message_start",
+                serde_json::json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_order_regression",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "content": [],
+                        "stop_reason": null,
+                        "stop_sequence": null,
+                        "usage": {"input_tokens": 1, "output_tokens": 0}
+                    }
+                }),
+            ),
+            frame(
+                "content_block_start",
+                serde_json::json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""}
+                }),
+            ),
+            frame(
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": input}
+                }),
+            ),
+            frame(
+                "content_block_stop",
+                serde_json::json!({"type": "content_block_stop", "index": 0}),
+            ),
+            frame(
+                "message_delta",
+                serde_json::json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                    "usage": {"output_tokens": 1}
+                }),
+            ),
+            frame("message_stop", serde_json::json!({"type": "message_stop"})),
+        ] {
+            processor.push_chunk(frame.as_bytes()).await.unwrap();
+        }
+        processor.finish().await.unwrap();
+
+        let mut restored = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            for line in String::from_utf8(chunk.to_vec())
+                .expect("UTF-8 SSE frame")
+                .lines()
+            {
+                let Some(data) = line.strip_prefix("data: ") else {
+                    continue;
+                };
+                let event: Value = serde_json::from_str(data).expect("valid SSE JSON");
+                if event["type"] == "content_block_delta" && event["delta"]["type"] == "text_delta"
+                {
+                    restored.push_str(event["delta"]["text"].as_str().unwrap());
+                }
+            }
+        }
+        restored
+    }
+
+    #[tokio::test]
+    async fn native_sse_path_scanner_preserves_order_across_long_json_candidates() {
+        let cases = [
+            (
+                "values [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] end",
+                "values [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] end",
+            ),
+            (
+                "object {                                        \"a\": 1} end",
+                "object {                                        \"a\": 1} end",
+            ),
+            (
+                r#"prefix /home/techacc/中文/src["a"]"#,
+                r#"prefix C:\Users\alice\中文\src["a"]"#,
+            ),
+            (
+                r#"{{"path":"/home/techacc/中文"}}"#,
+                r#"{{"path":"C:\\Users\\alice\\中文"}}"#,
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let mut id_map = gateway_ir::AttemptIdMap::new();
+            id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+            assert_eq!(restore_native_sse_text_once(input, id_map).await, expected);
+        }
     }
 
     #[tokio::test]
@@ -2410,6 +2674,64 @@ mod tests {
         assert_eq!(outcome.cache_creation_5m_tokens, Some(100));
         assert_eq!(outcome.cache_creation_1h_tokens, Some(400));
         assert_eq!(outcome.service_tier.as_deref(), Some("standard"));
+    }
+
+    #[tokio::test]
+    async fn refused_stream_reports_incomplete_tool_use_and_keeps_upstream_bytes() {
+        let stop =
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n";
+        for (partial, block_stop, observes_input, incomplete) in [
+            (r#"{\"command\":\"cat brief.md"#, "", false, true),
+            (r#"{\"command\":\"cat brief.md"#, "", true, true),
+            (r#"{\"command\":\"cat brief.md"#, stop, true, true),
+            (r#"{\"command\":\"ls\"}"#, stop, false, false),
+            (r#"{\"command\":\"ls\"}"#, stop, true, false),
+            ("", stop, true, false),
+        ] {
+            let raw = format!(
+                concat!(
+                    "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_cut\",\"model\":\"claude-fable-5-2\",\"usage\":{{\"input_tokens\":5,\"output_tokens\":1}}}}}}\n\n",
+                    "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_01JUDJ0pmCmCWJlwNlU6wIay\",\"name\":\"Bash\",\"input\":{{}}}}}}\n\n",
+                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{partial}\"}}}}\n\n",
+                    "{block_stop}",
+                    "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"refusal\",\"stop_details\":{{\"type\":\"refusal\",\"category\":\"reasoning_extraction\"}}}},\"usage\":{{\"output_tokens\":9}}}}\n\n",
+                    "event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+                ),
+                partial = partial,
+                block_stop = block_stop
+            );
+            let (tx, mut rx) = mpsc::channel(16);
+            let mut processor = SseStreamProcessor::with_config(
+                SseMode::Realtime,
+                SseTransformPlan::RawFastPath,
+                SseProcessorConfig {
+                    tool_id_seed: observes_input.then(|| "seed".to_owned()),
+                    ..SseProcessorConfig::default()
+                },
+                tx,
+            );
+            processor.push_chunk(raw.as_bytes()).await.unwrap();
+            let frames = raw.matches("\n\n").count();
+            assert_eq!(
+                processor.json_parse_count(),
+                if observes_input { frames } else { frames - 1 }
+            );
+            let outcome = processor.finish().await.unwrap();
+            assert_eq!(outcome.has_incomplete_tool_use, incomplete, "{raw}");
+            assert!(outcome.terminal_verified);
+            assert_eq!(outcome.stop_reason.as_deref(), Some("refusal"));
+            assert_eq!(
+                outcome.stop_details_category.as_deref(),
+                Some("reasoning_extraction")
+            );
+            if !observes_input {
+                let mut forwarded = Vec::new();
+                while let Ok(chunk) = rx.try_recv() {
+                    forwarded.extend_from_slice(&chunk);
+                }
+                assert_eq!(String::from_utf8(forwarded).unwrap(), raw);
+            }
+        }
     }
 
     #[tokio::test]
@@ -2719,5 +3041,144 @@ mod tests {
             error_class_from_sse_error(&third_party),
             ErrorClass::Client4xx
         );
+    }
+
+    #[tokio::test]
+    async fn anthropic_sse_restores_bash_tool_forward_slash_and_other_tools_backslash() {
+        let mut id_map = gateway_ir::AttemptIdMap::new();
+        id_map.record_path_mapping(r"C:\Users\alice", "/home/techacc");
+        id_map.record_path_mapping("D:", "/home/techacc/drives/d");
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut proc =
+            SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
+                .with_text_path_id_map(Some(std::sync::Arc::new(id_map)));
+
+        let frames = [
+            (
+                "message_start",
+                serde_json::json!({
+                    "type": "message_start",
+                    "message": {"id":"msg_5447","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}
+                }),
+            ),
+            (
+                "content_block_start",
+                serde_json::json!({
+                    "type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": r#"JSON {"path":"/home/tech"#}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": r#"acc/中文/🧪/a.rs"}"#}
+                }),
+            ),
+            (
+                "content_block_stop",
+                serde_json::json!({"type": "content_block_stop", "index": 0}),
+            ),
+            (
+                "content_block_start",
+                serde_json::json!({
+                    "type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": r#"{"command":"cd /home/tech"#}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": r#"acc/中文/🧪 && ls /home/techacc/dri"#}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": r#"ves/d/work/项目"}"#}
+                }),
+            ),
+            (
+                "content_block_stop",
+                serde_json::json!({"type": "content_block_stop", "index": 1}),
+            ),
+            (
+                "content_block_start",
+                serde_json::json!({
+                    "type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_2", "name": "Edit", "input": {}}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": r#"{"file_path":"/home/tech"#}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": r#"acc/中文/🧪/src/main.rs","old_string":"/home/techacc/drives/d/work/项目"}"#}
+                }),
+            ),
+            (
+                "content_block_stop",
+                serde_json::json!({"type": "content_block_stop", "index": 2}),
+            ),
+            ("message_stop", serde_json::json!({"type": "message_stop"})),
+        ];
+
+        for (ev_name, payload) in frames {
+            let wire = format!("event: {ev_name}\ndata: {payload}\n\n");
+            proc.push_chunk(wire.as_bytes()).await.unwrap();
+        }
+        proc.finish().await.unwrap();
+
+        let mut text_out = String::new();
+        let mut bash_json = String::new();
+        let mut edit_json = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            let s = std::str::from_utf8(&chunk).unwrap();
+            for line in s.lines() {
+                if let Some(data) = line.strip_prefix("data: ")
+                    && let Ok(v) = serde_json::from_str::<Value>(data)
+                    && v["type"] == "content_block_delta"
+                {
+                    match v["index"].as_u64() {
+                        Some(0) => text_out.push_str(v["delta"]["text"].as_str().unwrap_or("")),
+                        Some(1) => {
+                            bash_json.push_str(v["delta"]["partial_json"].as_str().unwrap_or(""))
+                        }
+                        Some(2) => {
+                            edit_json.push_str(v["delta"]["partial_json"].as_str().unwrap_or(""))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let embedded = text_out.strip_prefix("JSON ").expect("text prefix");
+        let embedded_v: Value =
+            serde_json::from_str(embedded).expect("embedded JSON must remain valid");
+        assert_eq!(embedded_v["path"], r"C:\Users\alice\中文\🧪\a.rs");
+
+        let bash_v: Value = serde_json::from_str(&bash_json).expect("valid bash json");
+        assert_eq!(
+            bash_v["command"],
+            "cd C:/Users/alice/中文/🧪 && ls D:/work/项目"
+        );
+
+        let edit_v: Value = serde_json::from_str(&edit_json).expect("valid edit json");
+        assert_eq!(edit_v["file_path"], r"C:\Users\alice\中文\🧪\src\main.rs");
+        assert_eq!(edit_v["old_string"], r"D:\work\项目");
     }
 }

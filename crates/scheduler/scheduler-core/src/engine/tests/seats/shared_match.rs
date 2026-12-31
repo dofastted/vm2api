@@ -147,7 +147,6 @@ async fn last_root_waits_for_the_pending_claim_or_its_cancellation() {
             assert_eq!(board.grants.load(Ordering::Relaxed), 1);
         }
         if cancel {
-            // No Redis owner was published. There will be no release notification.
             drop(first);
         } else {
             gate.notify_one();
@@ -271,8 +270,6 @@ async fn deferred_sticky_peer_does_not_contend_on_board_hints() {
     let old = turn(&engine, codex_request("old", None), ReleaseOutcome::Ok).await;
     let peer = turn(&engine, codex_request("peer", None), ReleaseOutcome::Ok).await;
     assert_ne!(peer, old);
-    // With both seats held, ranking cannot put a free seat first. Neither
-    // deferral should read hints. Only the eviction pass checks its winner.
     board.hint_checks.lock().clear();
     let winner = turn(&engine, codex_request("new", None), ReleaseOutcome::Ok).await;
     assert_eq!(&*board.hint_checks.lock(), &[winner]);
@@ -312,7 +309,6 @@ async fn concurrent_new_roots_use_free_peers_before_another_grant() {
             assert_eq!(next.as_str(), "claude_vm:A");
             continue;
         }
-        // The second Redis round trip returns first, as in the two-gateway capture.
         let second = engine.acquire(request("A", "second", None)).await.unwrap();
         gate.notify_one();
         let orig = first.await.unwrap();
@@ -355,8 +351,6 @@ async fn replacement_in_flight_remains_visible_when_idle_seats_expire() {
     engine.install_execution_board(board.clone()).unwrap();
     let mut replacement = Box::pin(engine.acquire(request("A", "replacement", None)));
     let mut fresh = Box::pin(engine.acquire(request("A", "fresh", None)));
-    // Both claims are outstanding. The replacement binds before the free pass
-    // returns, even though the idle seats expired between the two claims.
     for (index, fut) in [&mut replacement, &mut fresh].into_iter().enumerate() {
         assert!(
             std::future::poll_fn(|cx| {
@@ -636,7 +630,6 @@ async fn check_replan(fail: bool, shrink: bool) {
     assert_eq!(board.releases.load(Ordering::Relaxed), 2);
 }
 
-/// A full board with one line per node. `open` holds the only nodes with a unit.
 #[derive(Default)]
 struct LineBoard {
     events: Option<broadcast::Sender<NodeKey>>,
@@ -658,7 +651,6 @@ impl crate::execution::ExecutionWait for LineWait {
         unreachable!("the scheduler must say which nodes are full");
     }
     fn retry_ready(&self, node: &NodeKey) -> bool {
-        // As on the real board, only nodes in the line wait for a turn.
         let queued = self.lines.lock().last().is_some_and(|l| l.contains(node));
         !queued || self.turns.lock().contains(node)
     }
@@ -760,9 +752,14 @@ async fn full_board_queues_for_every_compatible_node_and_uses_the_one_offered() 
         let line = board.lines.lock().last().unwrap().clone();
         assert_eq!(line.len(), 100, "hinted={hinted_full}");
         let probed: Vec<NodeKey> = board.claims.lock().drain(..).map(|c| c.0).collect();
-        assert!(probed.len() <= crate::engine::SELECTION_PROBE_LIMIT);
-        // The offered node lies beyond the probe limit of the first round.
-        let offer = line.iter().find(|n| !probed.contains(n)).unwrap().clone();
+        assert_eq!(probed.len(), if hinted_full { 1 } else { line.len() });
+        let offer = if hinted_full {
+            line.iter().find(|n| !probed.contains(n)).unwrap()
+        } else {
+            assert!(line.iter().all(|n| probed.contains(n)));
+            line.last().unwrap()
+        }
+        .clone();
         board.open.lock().push(offer.clone());
         board.turns.lock().push(offer.clone());
         events.send(offer.clone()).unwrap();
@@ -815,7 +812,6 @@ async fn an_offer_this_gateway_cannot_use_is_handed_back() {
         assert_eq!(*board.lines.lock().last().unwrap(), expected);
     }
     assert_eq!(board.claims.lock().len(), 1, "full locally: nothing to ask");
-    // The local release still wakes it, and the board decides as always.
     board.open.lock().push(node.clone());
     engine.release(ReleaseRequest {
         lease_id: held.lease_id,

@@ -552,4 +552,421 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
       /class="[^"]*text-amber-800[^"]*" data-codex-degraded="true"|data-codex-degraded="true"[^>]*text-amber-800/
     )
   })
+
+  it('renders local cooldown source, scope, remaining duration, and deadline on summary tab and deduplicates raw badges (#4988)', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          scrollToRedirect={false}
+          row={baseRow({
+            statusCode: 429,
+            upstreamStatus: 429,
+            finalState: 'rejected',
+            errorCode: 'rate_limit_error',
+            errorMessage:
+              'principal upstream rate limit active; retry after 577s',
+            upstreamType: 'rate_limit_error',
+            cooldown: {
+              source: 'crag_local_gate',
+              scope: 'principal_cooldown',
+              remainingSec: 577,
+              until: '2026-12-23T10:09:37.000Z',
+              untilEstimated: false,
+              attemptNumber: 1,
+              switched: false,
+            },
+            errorDetails: {
+              cooldown_source: 'crag_local_gate',
+              error_scope: 'principal_cooldown',
+              cooldown_remaining_sec: 577,
+              cooldown_until: '2026-12-23T10:09:37.000Z',
+            },
+          })}
+        />
+      </TooltipProvider>
+    )
+    expect(html).toContain('data-slot="cooldown-summary-card"')
+    expect(html).toContain('本地冷却拒绝（未发往上游）')
+    expect(html).toContain('槽位内核本地冷却门禁 (CRAG)')
+    expect(html).toContain('crag_local_gate')
+    expect(html).toContain('账号主冷却（整号）')
+    expect(html).toContain('2026-12-23T10:09:37.000Z')
+    expect(html).toContain('577s')
+    expect(html).not.toContain('cooldown_source=crag_local_gate')
+    expect(html).not.toContain('cooldown_remaining_sec=577')
+    expect(html).not.toContain('error_scope=principal_cooldown')
+  })
+
+  it('derives cooldown summary fallback from providerChain attempt details when row.cooldown is absent (#4988)', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          scrollToRedirect={false}
+          row={baseRow({
+            statusCode: 200,
+            upstreamStatus: 200,
+            finalState: 'verified',
+            errorCode: null,
+            errorMessage: null,
+            upstreamType: null,
+            errorOwner: null,
+            errorDetails: null,
+            cooldown: null,
+            providerChain: [
+              {
+                attemptNumber: 1,
+                vmId: 'vm-1',
+                vmName: 'Slot 1',
+                accountId: 'acc-1',
+                providerName: 'a@example.com',
+                model: 'claude-fable-5-2',
+                selectionReason: 'sticky',
+                upstreamStatus: 429,
+                errorScope: 'upstream',
+                errorCode: 'rate_limit_error',
+                upstreamType: 'rate_limit_error',
+                errorDetails: {
+                  cooldown_source: 'crag_local_gate',
+                  error_scope: 'principal_cooldown',
+                  cooldown_remaining_sec: 439,
+                },
+                terminalState: 'switch',
+                action: 'switch',
+                downstreamCommitted: false,
+                waitMs: 0,
+                queueWaitMs: 0,
+                schedulingMs: 0,
+                ttftMs: null,
+                latencyMs: 120,
+                startedAt: '2026-12-23T10:02:18.000Z',
+                completedAt: '2026-12-23T10:02:18.000Z',
+              },
+            ],
+          })}
+        />
+      </TooltipProvider>
+    )
+    expect(html).toContain('data-slot="cooldown-summary-card"')
+    expect(html).toContain('本地冷却命中（已尝试改派）')
+    expect(html).toContain('2026-12-23T10:09:37.000Z')
+    expect(html).toContain('按剩余时长推算')
+    expect(html).toContain('439s')
+    expect(html).not.toContain('错误信息')
+  })
+
+  it('does not render cooldown card for plain upstream 429 without local cooldown markers', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          scrollToRedirect={false}
+          row={baseRow({
+            statusCode: 429,
+            upstreamStatus: 429,
+            errorCode: 'rate_limit_error',
+            errorMessage: 'rate limit exceeded',
+            upstreamType: 'rate_limit_error',
+            errorDetails: { upstream_status: 429 },
+            cooldown: null,
+          })}
+        />
+      </TooltipProvider>
+    )
+    expect(html).not.toContain('data-slot="cooldown-summary-card"')
+  })
+
+  function renderSummary(
+    overrides: Partial<UsageLogRow>,
+    viewer: {
+      role?: string | null
+      views?: readonly string[] | null
+    } | null = {
+      role: 'admin',
+      views: null,
+    }
+  ) {
+    return renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          scrollToRedirect={false}
+          row={baseRow(overrides)}
+          viewer={viewer}
+        />
+      </TooltipProvider>
+    )
+  }
+
+  it('hoists error details with next-step resolution actions above metrics and hides zero-cost billing on failed requests', () => {
+    const authHtml = renderSummary({
+      statusCode: 401,
+      upstreamStatus: 401,
+      vmId: 'vm-a-02',
+      vmCode: 'A-02',
+      actualCostUsd: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      sessionId: 'sess_auth_1',
+      errorCode: 'oauth_revoked',
+      errorLabel: '凭证',
+      errorMessage: 'OAuth token has been revoked',
+      finalState: 'auth_failed',
+      errorDetails: { upstream_status: 401 },
+    })
+    const errPos = authHtml.indexOf('错误信息')
+    const metricPos = authHtml.indexOf('关键指标')
+    const sessionPos = authHtml.indexOf('会话信息')
+    expect(errPos).toBeGreaterThan(-1)
+    expect(errPos).toBeLessThan(metricPos)
+    expect(errPos).toBeLessThan(sessionPos)
+    expect(authHtml).toContain('前往槽位重新授权')
+    expect(authHtml).not.toContain('计费信息')
+
+    const noSlotHtml = renderSummary({
+      statusCode: 503,
+      upstreamStatus: null,
+      vmId: null,
+      vmName: null,
+      actualCostUsd: 0,
+      errorCode: 'no_eligible_accounts',
+      errorLabel: '无可用账号',
+      errorMessage: 'No eligible accounts available',
+      finalState: 'rejected',
+      errorDetails: {},
+    })
+    expect(noSlotHtml).toContain('查看虚拟机状态')
+    expect(noSlotHtml).toContain('导入新账号')
+
+    const quotaHtml = renderSummary({
+      statusCode: 429,
+      upstreamStatus: 429,
+      vmId: 'vm-a-01',
+      vmCode: 'A-01',
+      actualCostUsd: 0,
+      errorCode: 'quota_5h_safety',
+      errorMessage: '5-hour quota limit reached',
+      finalState: 'cooldown',
+      errorDetails: {},
+    })
+    expect(quotaHtml).toContain('查看槽位额度')
+  })
+
+  it('distinguishes 503 service faults from missing accounts and stays silent on ambiguous 503', () => {
+    for (const code of [
+      'auth_store_unavailable',
+      'image_transport_unavailable',
+    ]) {
+      const html = renderSummary({
+        statusCode: 503,
+        upstreamStatus: null,
+        vmId: null,
+        vmName: null,
+        errorCode: code,
+        errorMessage: 'Service temporarily unavailable',
+        errorDetails: {},
+      })
+      expect(html).toContain('服务自身故障')
+      expect(html).not.toContain('没有可调度的空闲账号')
+      expect(html).not.toContain('导入新账号')
+    }
+
+    const unknown503 = renderSummary({
+      statusCode: 503,
+      upstreamStatus: null,
+      vmId: null,
+      vmName: null,
+      errorCode: null,
+      errorMessage: 'Service unavailable',
+      finalState: 'failed',
+      errorDetails: {},
+    })
+    expect(unknown503).not.toContain('没有可调度的空闲账号')
+    expect(unknown503).not.toContain('导入新账号')
+  })
+
+  it('distinguishes 429 API key quota exhaustion from account cooldown and stays silent on ambiguous 429', () => {
+    for (const code of ['api_key_quota_exhausted', 'quota_exhausted']) {
+      const html = renderSummary({
+        statusCode: 429,
+        upstreamStatus: null,
+        vmId: null,
+        vmName: null,
+        errorCode: code,
+        errorMessage: 'API key quota exhausted',
+        finalState: 'blocked',
+        errorDetails: {},
+      })
+      expect(html).toContain('密钥自身额度已用完')
+      expect(html).toContain('调整密钥额度')
+      expect(html).not.toContain('查看槽位额度')
+      expect(html).not.toContain('冷却窗口')
+    }
+
+    const unknown429 = renderSummary({
+      statusCode: 429,
+      upstreamStatus: null,
+      vmId: null,
+      vmName: null,
+      errorCode: null,
+      errorMessage: 'Too many requests',
+      finalState: 'failed',
+      errorDetails: {},
+    })
+    expect(unknown429).not.toContain('冷却窗口')
+    expect(unknown429).not.toContain('查看槽位额度')
+  })
+
+  it('distinguishes 403 key disabled/expired, scope mismatch, risk/client blocks, and upstream 403', () => {
+    const disabledHtml = renderSummary({
+      statusCode: 403,
+      vmId: null,
+      vmName: null,
+      errorCode: 'api_key_disabled',
+      errorMessage: 'API key is disabled',
+      errorDetails: {},
+    })
+    expect(disabledHtml).toContain('已被停用')
+    expect(disabledHtml).toContain('管理密钥')
+    expect(disabledHtml).not.toContain('密钥范围')
+
+    const expiredHtml = renderSummary({
+      statusCode: 403,
+      vmId: null,
+      vmName: null,
+      errorCode: 'api_key_expired',
+      errorMessage: 'API key has expired',
+      errorDetails: {},
+    })
+    expect(expiredHtml).toContain('已过期')
+    expect(expiredHtml).toContain('管理密钥')
+    expect(expiredHtml).not.toContain('密钥范围')
+
+    const scopeHtml = renderSummary({
+      statusCode: 403,
+      vmId: null,
+      vmName: null,
+      errorCode: 'api_key_model_not_allowed',
+      errorMessage: 'model not allowed',
+      errorDetails: {},
+    })
+    expect(scopeHtml).toContain('检查密钥范围')
+
+    const riskHtml = renderSummary({
+      statusCode: 403,
+      vmId: null,
+      vmName: null,
+      errorCode: 'policy_blocked',
+      errorMessage: 'blocked by risk policy',
+      errorDetails: {},
+    })
+    expect(riskHtml).toContain('风控')
+    expect(riskHtml).not.toContain('检查密钥范围')
+
+    const clientHtml = renderSummary({
+      statusCode: 403,
+      vmId: null,
+      vmName: null,
+      errorCode: 'client_version_outdated',
+      errorMessage: 'client version outdated',
+      errorDetails: {},
+    })
+    expect(clientHtml).toContain('客户端')
+    expect(clientHtml).not.toContain('检查密钥范围')
+
+    const upstream403 = renderSummary({
+      statusCode: 403,
+      vmId: 'vm-g-1',
+      errorCode: 'gemini_account_suspended',
+      errorMessage: 'account suspended',
+      errorDetails: {},
+    })
+    expect(upstream403).toContain('查看槽位状态')
+    expect(upstream403).not.toContain('检查密钥范围')
+
+    const unknown403 = renderSummary({
+      statusCode: 403,
+      vmId: null,
+      vmName: null,
+      errorCode: null,
+      errorMessage: 'Forbidden',
+      errorDetails: {},
+    })
+    expect(unknown403).not.toContain('检查密钥范围')
+  })
+
+  it('distinguishes 401 client API key invalid from upstream credential revocation', () => {
+    for (const code of ['invalid_api_key', 'missing_api_key']) {
+      const html = renderSummary({
+        statusCode: 401,
+        upstreamStatus: null,
+        vmId: null,
+        vmName: null,
+        errorCode: code,
+        errorMessage: 'Invalid credentials',
+        errorDetails: {},
+      })
+      expect(html).toContain('客户端携带的 API 密钥')
+      expect(html).toContain('检查密钥')
+      expect(html).not.toContain('重新授权')
+    }
+
+    const unknown401 = renderSummary({
+      statusCode: 401,
+      upstreamStatus: null,
+      vmId: null,
+      vmName: null,
+      errorCode: null,
+      errorMessage: 'Unauthorized',
+      errorDetails: {},
+    })
+    expect(unknown401).not.toContain('重新授权')
+  })
+
+  it('hides failure guidance action buttons the current user lacks permission to open', () => {
+    const logsOnlyMember = { role: 'user', views: ['logs'] }
+    const noSlotLogsOnly = renderSummary(
+      {
+        statusCode: 503,
+        vmId: null,
+        vmName: null,
+        errorCode: 'no_eligible_accounts',
+        errorMessage: 'No eligible accounts',
+        errorDetails: {},
+      },
+      logsOnlyMember
+    )
+    expect(noSlotLogsOnly).toContain('当前没有可调度的空闲账号')
+    expect(noSlotLogsOnly).not.toContain('查看虚拟机状态')
+    expect(noSlotLogsOnly).not.toContain('导入新账号')
+
+    const authLogsOnly = renderSummary(
+      {
+        statusCode: 401,
+        vmId: 'vm-a-02',
+        errorCode: 'oauth_revoked',
+        errorMessage: 'OAuth token revoked',
+        errorDetails: {},
+      },
+      logsOnlyMember
+    )
+    expect(authLogsOnly).toContain('上游账号凭证已失效')
+    expect(authLogsOnly).not.toContain('前往槽位重新授权')
+
+    const nonAdminWithImport = {
+      role: 'user',
+      views: ['logs', 'vm', 'import', 'keys'],
+    }
+    const noSlotMember = renderSummary(
+      {
+        statusCode: 503,
+        vmId: null,
+        vmName: null,
+        errorCode: 'no_eligible_accounts',
+        errorMessage: 'No eligible accounts',
+        errorDetails: {},
+      },
+      nonAdminWithImport
+    )
+    expect(noSlotMember).toContain('查看虚拟机状态')
+    expect(noSlotMember).not.toContain('导入新账号')
+  })
 })

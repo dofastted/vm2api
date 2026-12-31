@@ -125,8 +125,6 @@ async fn race_intermediate_handoff(rounds: usize, controlled: bool) {
                             result
                         });
                         if controlled {
-                            // Stop at the first clock read after C disappears, even if
-                            // publication itself samples time before removing the lease.
                             clock
                                 .after_removal
                                 .get_or_init(|| (Arc::downgrade(&engine), child_id.clone()));
@@ -201,8 +199,6 @@ async fn race_parent_handoff(rounds: usize, controlled: bool) {
                         result
                     });
                     if controlled {
-                        // The release timestamp was sampled after removing the lease,
-                        // before taking the sticky shard. Finish C in that interval.
                         clock.pause.store(true, Ordering::SeqCst);
                     } else {
                         clock.barrier.wait();
@@ -395,7 +391,6 @@ async fn external_capacity_changes_match_config_sync() {
             assert_eq!(seat_counts(&engine), (0, u32::from(codex), 0, 0));
             snapshot.nodes[0].capacity.max_primary_sessions = Some(0);
             apply(&snapshot, 4);
-            // An idle Codex window does not count against the primary limit.
             assert_eq!(seat_counts(&engine), (0, u32::from(codex), 0, 0));
         }
     }
@@ -895,7 +890,6 @@ async fn race_idle_window(rounds: u64, controlled: bool) {
                 applied
             });
             if controlled {
-                // Pause with the sticky shard held, just before locking the node.
                 assert!(engine.release_with_publish_hook(
                     &lease_id,
                     ReleaseOutcome::Ok,
@@ -1360,7 +1354,6 @@ async fn a_vm_queues_only_the_requests_no_other_vm_can_take() {
             [
                 ("waits for home", ([1, 0], 0)),
                 ("key of A", ([1, 0], 1)),
-                // Both may still go to either VM.
                 ("returning", ([0, 0], 1)),
                 ("new", ([0, 0], 1)),
             ],
@@ -1545,7 +1538,6 @@ async fn verified_child_consumes_its_old_root_only_on_successful_reservation() {
             .capacity
             .max_subagents_per_session = Some(1);
         engine.bootstrap(cfg);
-        // Observe the exact interval between queue reservation and final dispatch.
         let snap = engine.config_snapshot();
         let pool = &snap.raw.pools[0];
         let node = &snap.raw.nodes[0];
@@ -1666,8 +1658,6 @@ async fn check_spill_after_config_sync(peer_busy: bool) {
     }
     sync(2);
     tokio::time::sleep(Duration::from_millis(60)).await;
-    // Poll past the first timeout before the next sync. A repeated home
-    // wait would now invalidate the second selection as well.
     let result = tokio::select! {
         biased;
         result = &mut pending => Some(result),
@@ -1714,8 +1704,6 @@ async fn local_config_change_during_selection_replans_on_current_members() {
     }
     impl crate::Clock for SyncClock {
         fn now_ms(&self) -> u64 {
-            // The first clock read under the session gate is inside plan_round,
-            // after it has chosen its snapshot but before the first reservation.
             if let Some(engine) = self.engine.get().and_then(std::sync::Weak::upgrade)
                 && !self.synced.load(Ordering::SeqCst)
                 && engine
@@ -1886,8 +1874,6 @@ async fn race_release_and_delete(engine: &SchedulerEngine, round: usize, control
     std::thread::scope(|scope| {
         let delete = scope.spawn(|| {
             barrier.wait();
-            // If publication owns the shard, let it finish first. Otherwise
-            // force deletion to complete inside the old publication gap.
             let key = ScopedSessionKey::for_api_key("p", ModelFamily::Claude, "A", "P");
             let locked = controlled && engine.session_sticks.try_get(&key).is_locked();
             if locked {

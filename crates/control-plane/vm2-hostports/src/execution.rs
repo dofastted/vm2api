@@ -1,22 +1,3 @@
-//! vm2-kernelops' [`KernelExecution`] — the slot-side execution layer the kernel installer,
-//! kernel switch, fleet sync, dataplane batch and official-CC bootstrap drive — assembled from
-//! this crate's pieces:
-//!
-//! | sub-port | implementation |
-//! |---|---|
-//! | `InstallOps` | [`HostInstallOps`] (layout, kernel restart, image check, stop / start through the lifecycle's runtime, admission / binding through `HostSubscription`, watchdog through vm2-slot's `WatchdogPort`) |
-//! | `KernelSwitchRuntime` | [`HostSwitchRuntime`] |
-//! | `FleetOps` | [`HostFleetOps`] |
-//! | `OfficialCcExec` | [`HostOfficialCc`] |
-//! | `DataplaneOps` | [`HostDataplaneOps`] |
-//!
-//! The seed publication (`initializeSlotSeedFiles`, [`crate::seed`]) and the CRAG rollback copy
-//! (`prepareCragRollback` / `restoreCragRollback`, [`crate::rollback`]) are real (I2b). Steps
-//! whose Node module has no Rust port yet answer a coded refusal instead of pretending
-//! (DIFFERENCES H-7).
-//! Hard rules: an unpinned local KVM runner is never image-outdated
-//! (`naming::slot_container_image_mismatch`); a runner is never created here.
-
 use crate::BoxFut;
 use crate::host::{DockerHosts, node_id};
 use crate::kernel::KernelSupervisor;
@@ -46,14 +27,10 @@ fn unported(what: &str) -> Value {
     json!({ "ok": false, "code": format!("{what}_unported"), "error": format!("vm2d: {what} is not ported yet (vm2-hostports DIFFERENCES H-7)") })
 }
 
-/// The image id a slot's container should run (`None` = unknown).
 pub type TargetImageFn = Arc<dyn Fn(&Value) -> Option<String> + Send + Sync>;
-/// `installKernelTargets({ targets })` (the journalled installer).
 pub type InstallFn = Arc<dyn Fn(Vec<Value>) -> BoxFut<'static, Value> + Send + Sync>;
-/// `runKernelSync({ ids, routingConfig })`.
 pub type KernelSyncFn = Arc<dyn Fn(Vec<String>, Value) -> BoxFut<'static, Value> + Send + Sync>;
 
-/// Everything the execution layer reads (vm2d builds one).
 #[derive(Clone)]
 pub struct ExecDeps {
     pub project_root: std::path::PathBuf,
@@ -63,36 +40,20 @@ pub struct ExecDeps {
     pub wrap: vm2_kernelops::wrap::WrapFiles,
     pub package: Arc<vm2_crag::package::FsPackageTrust>,
     pub license: Arc<vm2_crag::license::slot::FsLicense>,
-    /// The process's one CRAG host subscription (admission, install binding, stopped release).
     pub subscription: Option<Arc<vm2_crag::subscription::HostSubscription>>,
-    /// The lifecycle (record reads, the runtime's start / stop).
     pub lifecycle: Arc<vm2_slot::lifecycle::SlotLifecycle>,
-    /// `routing.json` as loaded.
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
-    /// `waitForSlotDrain(poolScheduler, [id])` → drained.
     pub wait_drain: Arc<dyn Fn(String) -> BoxFut<'static, bool> + Send + Sync>,
-    /// `clearRustHealthCache(id)` + `poolScheduler.healthCache.delete(id)` + `unrestVmNode(id)`.
     pub reset_health: Arc<dyn Fn(&str) + Send + Sync>,
-    /// `vmHasSchedulableCredential(record, projectRoot)`.
     pub schedulable_credential: Arc<dyn Fn(&Value) -> bool + Send + Sync>,
-    /// The image the slot's container should run (resolved from the local daemon; `None` =
-    /// unknown → never outdated).
     pub target_image_id: TargetImageFn,
     pub now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
-    /// `slotHost(vm)` for the seed publication (node slots once vm2d attaches the node runtime).
     pub seed_hosts: Arc<crate::seed::SeedHosts>,
-    /// `getModelPolicy().models` for kernel.json `model_effort` (rust-kernel-supervisor.mjs:112
-    /// `modelEffortTable`). vm2d passes the live model policy store (CATALOG); `None` keeps the
-    /// table empty like a process without a policy.
     pub model_policy_models: ModelPolicyModels,
-    /// Late-bound hooks for native telemetry (`kernel_telemetry_apply`, proxy geo lookup,
-    /// inflight counter, darwin host check).
     pub telemetry_hooks: Arc<std::sync::OnceLock<crate::telemetry::TelemetryHooks>>,
-    /// Late-bound hooks for Official CC bootstrap (`RefreshCoordinator` OAuth ops + `on_stats`).
     pub official_cc_hooks: Arc<std::sync::OnceLock<crate::official_cc::OfficialCcHooks>>,
 }
 
-/// The live `getModelPolicy().models` (`None` = no policy).
 #[derive(Clone, Default)]
 pub struct ModelPolicyModels(pub Option<Arc<dyn Fn() -> Option<Value> + Send + Sync>>);
 
@@ -148,7 +109,6 @@ impl ExecDeps {
         self.clone()
     }
 
-    /// The host facts `kernel.json` of `vm` is planned with.
     fn with_kernel_ctx<T>(
         &self,
         vm: &Value,
@@ -181,7 +141,6 @@ impl ExecDeps {
         f(&ctx)
     }
 
-    /// Whose identity this slot's telemetry would report (`KernelPlan::guest_identity`).
     pub fn guest_identity(
         &self,
         vm: &Value,
@@ -242,7 +201,6 @@ impl ExecDeps {
             .map(|(cfg, run, _)| (cfg, run))
     }
 
-    /// `initializeSlotSeedFiles(projectRoot, vm, slotHost(vm), { routing, cragNativeTelemetry })`.
     pub async fn initialize_seed(
         &self,
         vm: &Value,
@@ -264,9 +222,6 @@ impl ExecDeps {
         .map(|_| ())
     }
 
-    /// `seedFreshCliHome(projectRoot, vm, { routing, preinstallBoth })` (vm/vm-recreate.mjs:136):
-    /// the seed files of a rebuilt / new home and, for a local slot, its kernel layout.
-    /// `Err((code, message))` = Node's throw.
     pub fn seed_fresh_home(
         &self,
         vm: &Value,
@@ -275,7 +230,6 @@ impl ExecDeps {
         self.seed_fresh_home_at(vm, preinstall_both, (self.now_ms)())
     }
 
-    /// [`Self::seed_fresh_home`] with the seed clock (`kin-seed.json` `seeded_at`) given.
     pub fn seed_fresh_home_at(
         &self,
         vm: &Value,
@@ -371,7 +325,6 @@ impl ExecDeps {
         Ok(())
     }
 
-    /// `collectSlotIdentity(projectRoot, vm)` over this host (`crate::identity`).
     pub async fn collect_identity(&self, vm: &Value) -> Value {
         let host = ExecIdentityHost { deps: self };
         crate::identity::collect_slot_identity(&self.project_root, vm, &host, None).await
@@ -384,9 +337,6 @@ impl ExecDeps {
     }
 }
 
-/// `collectSlotIdentity`'s host: the guest script through the slot's daemon (`docker exec`, KVM
-/// through `kin-guest-exec`), `syncNativeTelemetry` = rewrite kernel.json, `syncRun` = the
-/// supervisor's node `run/` push.
 struct ExecIdentityHost<'a> {
     deps: &'a ExecDeps,
 }
@@ -450,7 +400,6 @@ impl crate::identity::IdentityHost for ExecIdentityHost<'_> {
         })
     }
     fn sync_telemetry(&self, vm: &Value) -> Result<Value, String> {
-        // `syncNativeTelemetry(vm, projectRoot)` (vm-runtime.mjs:943).
         let js = from_serde(vm);
         let native = false;
         let supported = !vm2_slot::kind::is_codex_vm(&js) && !native;
@@ -474,7 +423,6 @@ impl crate::identity::IdentityHost for ExecIdentityHost<'_> {
     }
 }
 
-/// The installer's execution layer.
 pub struct HostInstallOps {
     pub deps: Arc<ExecDeps>,
     pub bind: bool,
@@ -509,12 +457,9 @@ impl InstallOps for HostInstallOps {
         Box::pin(async move { self.deps.kernel.health(vm, 3000).await })
     }
     fn native_drained<'a>(&'a self, _vm: &'a Value) -> BoxFut<'a, Value> {
-        // `checkNativeSlotDrained`: macOS native nodes only (never in vm2d).
         Box::pin(async { json!({ "ok": true }) })
     }
     fn prepare_rollback(&self, vm: &Value) -> Result<Option<Rollback>, String> {
-        // `prepareCragRollback(projectRoot, vm, routing, checkCragLicense)`: a verified copy of
-        // the installed CRAG distribution files, or a refusal (never an upgrade without one).
         let check = |v: &Value| self.deps.check_license(v, true);
         crate::rollback::prepare_crag_rollback(
             &self.deps.project_root,
@@ -574,7 +519,6 @@ impl InstallOps for HostInstallOps {
     }
     fn suspend_restart<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Value> {
         Box::pin(async move {
-            // `suspendVmRuntimeRestart`: restart policy `no` on the (stopped) container.
             let Ok(d) = self.deps.docker.docker_for(vm).await else {
                 return json!({ "ok": false, "code": "kernel_restart_policy_failed" });
             };
@@ -617,8 +561,6 @@ impl InstallOps for HostInstallOps {
         })
     }
     fn deploy_baked<'a>(&'a self, vm: &'a Value, kernel: &'a str) -> BoxFut<'a, Value> {
-        // `deployBakedKernel` → `pushKernelSelection(vm, projectRoot, kernel)` (node slots), a
-        // throw mapped to `{ ok: false, code: error.code || 'kernel_materialize_failed', error }`.
         Box::pin(async move {
             let fail = |code: &str, error: &str| {
                 let units: Vec<u16> = error.encode_utf16().take(300).collect();
@@ -664,7 +606,6 @@ impl InstallOps for HostInstallOps {
         self.deps.kernel_ctx_write(vm).map(Some)
     }
     fn prepare_native_dirs(&self, run_dir: &str, uid: f64, gid: f64) -> Result<(), String> {
-        // `prepareNativeDirectories(runDir, owner)` (kernel-install.mjs:307).
         let lower = run_dir.to_ascii_lowercase();
         let mnt = lower.strip_prefix("/mnt/").is_some_and(|r| {
             let b = r.as_bytes();
@@ -715,16 +656,12 @@ impl InstallOps for HostInstallOps {
                     &obj(vm),
                     vm2_slot::lifecycle::StartOpts {
                         recreate: opts.recreate,
-                        // kernel-install.mjs:240-241 / :866-868: the install's own boot and the
-                        // CRAG rollback boot run without a credential on the installed tree.
                         allow_missing_credential: opts.allow_missing_credential,
                         use_installed_crag: opts.use_installed_crag,
                         ..Default::default()
                     },
                 )
                 .await;
-            // Node's `{ ...boot, rust, rust_ok }`: a started kernel is `rust.ok === true`, which is
-            // what `restoreCragRollback` requires (kernel-install.mjs:243-247; SLOTFIX 12-13).
             crate::install_boot::start_ready_answer(&b)
         })
     }
@@ -742,11 +679,7 @@ impl InstallOps for HostInstallOps {
         desired: &'a Value,
         run: BoxFut<'a, Value>,
     ) -> BoxFut<'a, Value> {
-        // `withCragRuntimeAdmission(desired, projectRoot, { routing, install: true }, run)`
-        // (kernel-install.mjs:946 → slot-runtime-admission.mjs:16): only a desired CRAG data
-        // plane goes through the subscription, so a switch back to wrap is not seat-checked.
-        // The switch's own slot start / rollback restart re-enter this admission instead of
-        // being refused by it (`HostSubscription::with_runtime_admission`, CRAGFIX 12-12).
+        // Only CRAG dataplanes require seat admission; inner start/rollback calls re-enter this admission.
         Box::pin(async move {
             match &self.deps.subscription {
                 Some(s) if self.deps.dataplane_of(desired) == "crag" => {
@@ -802,9 +735,6 @@ impl InstallOps for HostInstallOps {
     }
 }
 
-/// `restoreCragRollback`'s ops over the install layer (`stopSlot`, `suspendVmRuntimeRestart`,
-/// `startSlotReady(..., { allowMissingCredential, useInstalledCrag })`, `restartRustKernel`,
-/// authenticated `rustKernelHealth`, `checkCragLicense({ preferInstalled })`, record patches).
 struct HostRestore<'a> {
     ops: &'a HostInstallOps,
 }
@@ -869,7 +799,6 @@ impl crate::rollback::RestoreOps for HostRestore<'_> {
     }
 }
 
-/// The kernel-switch runtime (`kernelPolicyOps`).
 pub struct HostSwitchRuntime {
     pub deps: Arc<ExecDeps>,
 }
@@ -982,7 +911,6 @@ impl KernelSwitchRuntime for HostSwitchRuntime {
     }
 }
 
-/// The fleet layer of `syncInstalledKernels`.
 pub struct HostFleetOps {
     pub deps: Arc<ExecDeps>,
     pub installer: Option<InstallFn>,
@@ -1098,7 +1026,6 @@ impl vm2_slot::fleet::FleetOps for HostFleetOps {
         dataplane: &'a str,
     ) -> vm2_slot::lifecycle::BoxFut<'a, JsObject> {
         Box::pin(async move {
-            // `inspectKernelChanges(projectRoot, [vm], { routing })` (wrap-cli-runtime.mjs:2385).
             let lic = self.deps.license.clone();
             let check = move |v: &Value| lic.check_license(v, "crag", false);
             let routing = self.deps.routing_js();
@@ -1159,12 +1086,10 @@ impl vm2_slot::fleet::FleetOps for HostFleetOps {
     }
 }
 
-/// `sameMemoryLimit(a, b)`.
 fn same_memory(a: &str, b: &str) -> bool {
     a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
-/// `formatMemoryLimit(bytes)`.
 pub fn format_memory_limit(n: f64) -> Option<String> {
     if !n.is_finite() || n <= 0.0 {
         return None;
@@ -1181,17 +1106,13 @@ pub fn format_memory_limit(n: f64) -> Option<String> {
     })
 }
 
-/// A recorded pid can belong to another process after a restart, so require the resident
-/// subcommand and this slot's container as whole arguments. An unreadable `/proc` entry counts as
-/// not ours.
+/// Verify resident subcommand and container arg to guard against PID reuse; unreadable /proc is not ours.
 fn is_slot_helper(pid: libc::pid_t, container: &str) -> bool {
     let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     let has = |want: &str| cmdline.split(|b| *b == 0).any(|arg| arg == want.as_bytes());
     !container.is_empty() && has(crate::official_cc::RESIDENT_SUBCOMMAND) && has(container)
 }
 
-/// `stopHostPidFile(pidFile)`: TERM the recorded pid when it is still this slot's helper, remove
-/// the file.
 fn stop_host_pid_file(p: &std::path::Path, vm: &Value) {
     let pid = std::fs::read_to_string(p)
         .ok()
@@ -1203,16 +1124,14 @@ fn stop_host_pid_file(p: &std::path::Path, vm: &Value) {
             &vm2_slot::slot_exec::slot_exec_container(&from_serde(vm)),
         )
     {
-        // SAFETY: TERM to the helper pid verified above (Node `process.kill`).
+        // SAFETY: TERM to the helper pid verified above.
         unsafe { libc::kill(pid, libc::SIGTERM) };
     }
     let _ = std::fs::remove_file(p);
 }
 
-/// `officialCcMarkedPidsScript('kill "${d#/proc/}" 2>/dev/null')` (marker `KIN_OFFICIAL_CC=1`).
 pub const OFFICIAL_CC_KILL_LEFTOVERS: &str = r#"for d in /proc/[0-9]*; do tr '\0' '\n' < "$d/environ" 2>/dev/null | grep -qx 'KIN_OFFICIAL_CC=1' || continue; kill "${d#/proc/}" 2>/dev/null; done; exit 0"#;
 
-/// The exec that kills marked official-CC processes in a slot.
 fn official_cc_leftover_spec(
     vm: &Value,
     env: &vm2_slot::env::SlotEnv,
@@ -1223,8 +1142,7 @@ fn official_cc_leftover_spec(
         OFFICIAL_CC_KILL_LEFTOVERS.to_owned(),
     ];
     let js = from_serde(vm);
-    // Docker slots run with `cap_drop: ALL`, so their root cannot read or signal the CLI
-    // user's processes; a KVM guest's root can.
+    // Docker slots drop all caps so root cannot signal the CLI user; KVM guest root can.
     let user = if vm2_slot::kind::is_kvm_runtime(&js) {
         "0".to_owned()
     } else {
@@ -1238,8 +1156,6 @@ fn official_cc_leftover_spec(
 }
 
 impl HostOfficialCc {
-    /// `stopOfficialCcLeftovers(vmId, vm)`: `docker exec <slot> sh -c <kill marked pids>`
-    /// (10 s, result ignored like Node's callers).
     async fn stop_leftovers(&self, vm: &Value) {
         let js = from_serde(vm);
         let spec = official_cc_leftover_spec(vm, &self.deps.env);
@@ -1256,7 +1172,6 @@ impl HostOfficialCc {
         }
     }
 
-    /// `inspectContainerMemory(id)` (`{{.HostConfig.Memory}}` → `formatMemoryLimit`).
     async fn container_memory(&self, vm: &Value) -> Option<String> {
         let name =
             vm2_slot::naming::container_name(vm.get("id").and_then(Value::as_str).unwrap_or(""));
@@ -1265,8 +1180,6 @@ impl HostOfficialCc {
         format_memory_limit(doc.pointer("/HostConfig/Memory").and_then(Value::as_f64)?)
     }
 
-    /// `applyContainerMemory(id, memory, vm)`: KVM skipped; else `docker update --memory M
-    /// --memory-swap M` → ok.
     async fn apply_memory(&self, vm: &Value, memory: &str) -> bool {
         if vm2_slot::kind::is_kvm_runtime(&from_serde(vm)) {
             return true;
@@ -1286,7 +1199,6 @@ impl HostOfficialCc {
     }
 }
 
-/// The official-CC bootstrap's in-slot execution layer (`official-cc-bootstrap.mjs` H-20).
 pub struct HostOfficialCc {
     pub deps: Arc<ExecDeps>,
 }
@@ -1309,8 +1221,6 @@ impl vm2_slot::official_cc::OfficialCcExec for HostOfficialCc {
         init: &'a str,
         resident: bool,
     ) -> vm2_slot::lifecycle::BoxFut<'a, String> {
-        // `keepResident ? slotIdleMemory(vm, routing)
-        //   : chooseIdleMemory(inspectContainerMemory(id), init, slotIdleMemory(vm, routing))`.
         Box::pin(async move {
             let v = val(vm);
             let idle = vm2_slot::capacity::slot_memory(&from_serde(&v), &self.deps.routing_js());
@@ -1329,7 +1239,6 @@ impl vm2_slot::official_cc::OfficialCcExec for HostOfficialCc {
         vm: &'a JsObject,
         init: &'a str,
     ) -> vm2_slot::lifecycle::BoxFut<'a, ()> {
-        // `stopOfficialCcResident(id, projectRoot)` (host pid files) + `applyContainerMemory(id, init)`.
         Box::pin(async move {
             let v = val(vm);
             let id = v.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
@@ -1345,7 +1254,6 @@ impl vm2_slot::official_cc::OfficialCcExec for HostOfficialCc {
                     &v,
                 );
             }
-            // `stopOfficialCcLeftovers(vmId)` — Node passes only the id here (`{ id }`).
             self.stop_leftovers(&json!({ "id": id })).await;
             let _ = self.apply_memory(&v, init).await;
         })
@@ -1355,10 +1263,8 @@ impl vm2_slot::official_cc::OfficialCcExec for HostOfficialCc {
         vm: &'a JsObject,
         idle: &'a str,
     ) -> vm2_slot::lifecycle::BoxFut<'a, bool> {
-        // `restoreSlotMemoryAfterOfficialCc(id, idle, { vm })` → applyContainerMemory ok.
         Box::pin(async move {
             let v = val(vm);
-            // `stopOfficialCcLeftovers(vmId, vm)` (keepCli false).
             self.stop_leftovers(&v).await;
             let mem = if idle.is_empty() {
                 vm2_slot::capacity::slot_memory(&from_serde(&v), &self.deps.routing_js())
@@ -1538,8 +1444,6 @@ impl vm2_slot::official_cc::OfficialCcExec for HostOfficialCc {
         })
     }
     fn apply_seed<'a>(&'a self, vm: &'a JsObject) -> vm2_slot::lifecycle::BoxFut<'a, bool> {
-        // `applySeedAfterOfficialInit(homeDir, vm, null, projectRoot)` →
-        // `writeSlotSeedFiles(root, { ...vm, seed_policy: seed }, seed).wrote`.
         Box::pin(async move {
             let pol = vm2_slot::lifecycle::remove::default_seed_policy(
                 vm.get("seed_policy")
@@ -1568,9 +1472,7 @@ impl vm2_slot::official_cc::OfficialCcExec for HostOfficialCc {
             let v = val(vm);
             let id = v.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
             let idle = vm2_slot::capacity::slot_memory(&from_serde(&v), &self.deps.routing_js());
-            // `restoreSlotMemoryAfterOfficialCc(vmId, idleMemory, { keepCli: true, vm })`
             let _ = self.apply_memory(&v, &idle).await;
-            // `persistSlotRuntimeMemory(projectRoot, vmId, idleMemory)`
             if !id.is_empty() && !idle.is_empty() {
                 let mem = idle.clone();
                 let now_iso = vm2_slot::util::iso_from_ms((self.deps.now_ms)());
@@ -1631,7 +1533,6 @@ impl vm2_slot::official_cc::OfficialCcExec for HostOfficialCc {
     }
 }
 
-/// The dataplane batch's extra ops.
 pub struct HostDataplaneOps {
     pub deps: Arc<ExecDeps>,
     pub kernel_sync: Option<KernelSyncFn>,
@@ -1681,7 +1582,6 @@ impl vm2_kernelops::dataplane::DataplaneOps for HostDataplaneOps {
     }
 }
 
-/// The composite [`KernelExecution`].
 pub struct HostKernelExecution {
     pub deps: Arc<ExecDeps>,
     pub fleet: Arc<HostFleetOps>,
@@ -1740,8 +1640,6 @@ impl KernelExecution for HostKernelExecution {
         })
     }
     fn refresh_cluster_slot<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Value> {
-        // `refreshClusterSlotPayloads(projectRoot, [vm], { routing })` → its item
-        // (`refreshNodeSlotPayload`: a running slot under the CRAG runtime admission).
         Box::pin(async move {
             let id = vm.get("id").cloned().unwrap_or(Value::Null);
             let Some(node) = self.deps.seed_hosts.node.get() else {
@@ -1756,7 +1654,6 @@ impl KernelExecution for HostKernelExecution {
                 (Some(s), true) => {
                     let run = async { node.refresh_payload(&rec, true).await };
                     let mut out = s.with_runtime_admission(vm, false, false, || run).await;
-                    // `{ id, node_id, ...result }`.
                     if let Some(o) = out.as_object_mut() {
                         o.entry("id").or_insert(id.clone());
                         o.entry("node_id").or_insert(json!(node_id(vm)));
@@ -1778,8 +1675,6 @@ mod tests {
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::{Child, Command, Stdio};
 
-    /// A process blocked on stdin that carries `args` on its command line. Returns once it has
-    /// printed, so `/proc` already describes the new program.
     fn process(args: &[String]) -> Child {
         let mut child = Command::new("sh")
             .args(["-c", "echo; read line", "kin-gateway"])
@@ -1810,7 +1705,6 @@ mod tests {
             std::fs::write(&file, child.id().to_string()).unwrap();
             stop_host_pid_file(&file, vm);
             assert!(!file.exists());
-            // Ours is SIGKILL; a TERM from the call above comes first and is what gets reported.
             child.kill().unwrap();
             child.wait().unwrap().signal() == Some(libc::SIGTERM)
         };
@@ -1818,7 +1712,6 @@ mod tests {
         let one = json!({ "id": "vm-1" });
         let ten = json!({ "id": "vm-10" });
         assert!(!terminated(&["unrelated".to_owned()], &one));
-        // Names the container without being the helper: the `docker exec` the helper runs.
         assert!(!terminated(&launch(&one)[1..], &one));
         assert!(!terminated(&launch(&ten), &one));
         assert!(!terminated(&launch(&one), &ten));
@@ -1838,8 +1731,6 @@ mod tests {
 mod leftover_tests {
     use super::*;
 
-    // Slot containers drop every capability: in-container root can neither read the CLI
-    // user's `environ` nor signal it, so the cleanup has to run as that user.
     #[test]
     fn docker_slot_cleanup_runs_as_the_cli_user() {
         let env = vm2_slot::env::SlotEnv::default();

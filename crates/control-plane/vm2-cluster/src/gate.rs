@@ -1,15 +1,3 @@
-//! Direct-link gateway deploy on a node (`cluster/direct-link.mjs:200-304`): the
-//! `kin-slot-gate` container that terminates KSG1 streams next to the slots. Its program is
-//! `kin-proxy slot-gate` ([`resolve_gate_bin`]); the container, mounts and file names on the
-//! node keep the names of the Go gate, so an older control plane takes the node back.
-//!
-//! [`ensure_node_gate`] (re)creates it when the spec digest changed (binary + config pushed
-//! over SFTP, container recreated from the newest slot image on the node) and reads back the
-//! certificate the gate generated, for pinning; [`remove_node_gate`] tears it down. Without a
-//! direct link nothing is deployed and slot traffic stays on the SSH path (S10 relays).
-//!
-//! Command sequences, file bytes and Engine requests are Node's (golden `gate.json`).
-
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::time::Duration;
@@ -32,16 +20,9 @@ pub const SLOT_IMAGE_PREFIX: &str = "vm2api/kin-slot-";
 pub const CERT_WAIT_TRIES: u32 = 20;
 pub const CERT_WAIT_MS: u64 = 250;
 
-/// The program that becomes a node's gate: the amd64 static `kin-proxy`, run as
-/// `kin-proxy slot-gate`.
-///
-/// A `KIN_CLUSTER_GATE_BIN` path is used as given and must be a `kin-proxy` that has
-/// `slot-gate`; the Go `kin-slot-gate` rejects that argument. A panel upgrade never
-/// rewrites compose files, which may still pin the variable to a default
-/// `kin-slot-gate`: such a value counts as unset. `KIN_EGRESS_BIN` is not consulted,
-/// it may name a custom Go exit program.
+/// Uses `KIN_CLUSTER_GATE_BIN` unless it points to legacy `kin-slot-gate`; ignores `KIN_EGRESS_BIN`.
 pub fn resolve_gate_bin(env_value: Option<&str>, root: &Path) -> PathBuf {
-    // `bin/kin-proxy` of an arm64 control plane is aarch64; its node copy lives apart.
+    // arm64 control planes store the amd64 node binary separately from bin/kin-proxy.
     let cluster_dirs = [
         root.join("cluster-bin-amd64"),
         PathBuf::from("/opt/vm2api/cluster-bin-amd64"),
@@ -76,12 +57,9 @@ pub fn resolve_gate_bin(env_value: Option<&str>, root: &Path) -> PathBuf {
         .iter()
         .find(|p| p.exists())
         .cloned()
-        // Nothing there: name the project's own `bin/` in the error.
         .unwrap_or_else(|| root.join("bin").join("kin-proxy"))
 }
 
-/// Node gates run on linux/amd64. Checked before anything on the node changes: a program
-/// that cannot run there must not replace a working gate.
 fn require_gate_program(binary: &[u8], path: &str) -> ClusterResult<()> {
     // ELF, 64-bit, little-endian, `e_machine` 62 (x86-64).
     if binary.len() >= 64 && binary.starts_with(b"\x7fELF\x02\x01") && binary[18..20] == [62, 0] {
@@ -96,7 +74,6 @@ fn require_gate_program(binary: &[u8], path: &str) -> ClusterResult<()> {
     ))
 }
 
-/// `gateConfigBody({ host, link })`: `JSON.stringify({...}, null, 2) + '\n'`.
 pub fn gate_config_body(host: &NodeHost, link: &GateLink) -> String {
     let doc = json!({
         "listen": format!("0.0.0.0:{}", link.port),
@@ -110,7 +87,6 @@ pub fn gate_config_body(host: &NodeHost, link: &GateLink) -> String {
     )
 }
 
-/// `gateContainer({ host, imageRef, body, binaryDigest })` → `(digest, spec)`.
 pub fn gate_container(
     host: &NodeHost,
     image_ref: &str,
@@ -157,7 +133,6 @@ fn engine_err(e: EngineError) -> ClusterError {
     ClusterError::new(e.status, e.code, e.message)
 }
 
-/// `dockerJson`'s refusal: 404 / 409 keep their status, anything else is 502.
 pub fn docker_json_error(status: u16, message: &str) -> ClusterError {
     let st = if status == 404 || status == 409 {
         status
@@ -167,7 +142,6 @@ pub fn docker_json_error(status: u16, message: &str) -> ClusterError {
     ClusterError::new(st, "docker_api_error", message)
 }
 
-/// `openSftp(client)`.
 pub async fn open_sftp(
     s: &dyn SshSession,
 ) -> ClusterResult<std::sync::Arc<dyn crate::ssh::sftp::Sftp>> {
@@ -176,7 +150,6 @@ pub async fn open_sftp(
     })
 }
 
-/// `dockerJson(docker, { path: '/images/json', timeoutMs })` (a non-200 is `docker_api_error`).
 pub async fn list_images(
     docker: &Engine<SshDockerConnector>,
     timeout: Duration,
@@ -208,8 +181,6 @@ fn repo_tags(img: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// `nodeSlotImage(docker)`: the newest image with a `vm2api/kin-slot-*` tag (the gate is a
-/// static binary and only needs a userland to start in).
 pub fn newest_slot_image(images: &[Value]) -> Option<String> {
     let mut slot: Vec<&Value> = images
         .iter()
@@ -219,7 +190,6 @@ pub fn newest_slot_image(images: &[Value]) -> Option<String> {
                 .any(|t| t.starts_with(SLOT_IMAGE_PREFIX))
         })
         .collect();
-    // Array.prototype.sort is stable: equal `Created` keep the engine's order.
     let created = |v: &Value| v.get("Created").and_then(Value::as_f64).unwrap_or(0.0);
     slot.sort_by(|a, b| {
         created(b)
@@ -233,7 +203,6 @@ pub fn newest_slot_image(images: &[Value]) -> Option<String> {
     })
 }
 
-/// `certSha256(pem)` of the gate's certificate.
 pub fn cert_sha256(pem: &[u8]) -> ClusterResult<String> {
     let text = String::from_utf8_lossy(pem);
     let der = pem_to_der(&text).ok_or_else(|| {
@@ -246,7 +215,6 @@ pub fn cert_sha256(pem: &[u8]) -> ClusterResult<String> {
     Ok(cert_sha256_of_der(&der))
 }
 
-/// `readGateCert(client, host)`: up to 20 reads, 250 ms apart.
 pub async fn read_gate_cert(
     s: &dyn SshSession,
     host: &NodeHost,
@@ -267,31 +235,24 @@ pub async fn read_gate_cert(
     ))
 }
 
-/// Result of [`ensure_node_gate`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GateDeploy {
     pub changed: bool,
-    /// Blue/green overlap: the spec changed but recreating now would cut the draining
-    /// controller's direct streams; retry once the overlap ends.
+    /// Spec changed during blue/green overlap; defer recreate to avoid cutting draining streams.
     pub deferred: bool,
     pub image: String,
     pub cert_sha256: String,
 }
 
-/// Inputs Node reads from globals (`fs.readFileSync(gateBin)`, `isOverlap()`).
 pub struct GateEnv<'a> {
     pub authority: crate::manager::GateEpoch<'a>,
-    /// The gate binary's bytes, or `None` when `gateBin` could not be read.
     pub binary: Option<&'a [u8]>,
     pub gate_bin: &'a str,
     pub overlap: bool,
     pub rng: &'a dyn NameRng,
-    /// `CERT_WAIT_MS` (tests shorten it).
     pub cert_wait: Duration,
 }
 
-/// `ensureNodeGate({ client, host, docker }, link, gateBin)`. Idempotent: a running gate
-/// with the same spec digest is kept.
 pub async fn ensure_node_gate(
     s: &dyn SshSession,
     host: &NodeHost,
@@ -414,7 +375,6 @@ pub async fn ensure_node_gate(
     })
 }
 
-/// `removeNodeGate({ client, host, docker })`.
 pub async fn remove_node_gate(
     s: &dyn SshSession,
     host: &NodeHost,
@@ -453,13 +413,11 @@ mod tests {
         let root = std::env::temp_dir().join(format!("v2c-gate-bin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("cluster-bin-amd64")).unwrap();
-        // amd64 image: only `bin/`.
         assert_eq!(resolve_gate_bin(None, &root), root.join("bin/kin-proxy"));
         assert_eq!(
             resolve_gate_bin(Some(""), &root),
             root.join("bin/kin-proxy")
         );
-        // arm64 control plane: `bin/kin-proxy` is aarch64, the node copy lives apart.
         std::fs::write(root.join("cluster-bin-amd64/kin-proxy"), b"x").unwrap();
         assert_eq!(
             resolve_gate_bin(None, &root),
@@ -501,7 +459,6 @@ mod tests {
             spec["Cmd"],
             json!(["slot-gate", "-config", "/etc/kin-slot-gate/gate.json"])
         );
-        // The file on the node keeps its name, so an upgrade overwrites the Go program.
         assert_eq!(
             spec["Entrypoint"],
             json!(["/etc/kin-slot-gate/kin-slot-gate"])

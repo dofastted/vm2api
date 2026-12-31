@@ -10,7 +10,6 @@ pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Atomic `0600` on-disk `last_known_good` route snapshot for autonomous offline continuity.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RouteSnapshotFile {
@@ -40,8 +39,6 @@ impl Default for RouteSnapshotFile {
     }
 }
 
-/// Write `snapshot` atomically: create `.tmp.<pid>.<seq>` with mode `0600`, write JSON,
-/// `sync_all()`, chmod `0600`, `rename()` into `path`, and best-effort fsync parent dir.
 pub fn write_snapshot_atomic(path: &Path, snapshot: &RouteSnapshotFile) -> Result<(), ProxyError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -93,7 +90,6 @@ pub fn write_snapshot_atomic(path: &Path, snapshot: &RouteSnapshotFile) -> Resul
     write_res
 }
 
-/// Read and validate a persisted `last_known_good` snapshot from `path`.
 pub fn load_snapshot(path: &Path) -> Result<RouteSnapshotFile, ProxyError> {
     let data = fs::read(path)?;
     let snap: RouteSnapshotFile = serde_json::from_slice(&data)

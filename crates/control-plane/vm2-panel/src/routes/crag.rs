@@ -1,5 +1,3 @@
-//! Route table: CRAG/内核 (76 endpoints, inventory/panel-api.json).
-
 use super::spec::*;
 
 pub const ROUTES: &[RouteSpec] = &[

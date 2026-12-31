@@ -50,10 +50,8 @@ fn cli_supports_go_single_dash_and_extended_flags_plus_fail_closed_token() {
     assert_eq!(a.listen_dns.as_deref(), Some("127.0.0.1:15053"));
     assert_eq!(a.proxy_id.as_deref(), Some("px-1"));
     assert!(a.has_control_api());
-    // Fail-closed: control API without token must error.
     assert!(a.resolve_control_token().is_err());
 
-    // Flag overrides beat config file fields; Debug output redacts secrets.
     let mut cfg = Config {
         proxy_url: "socks5h://old:pw@old:1080".to_owned(),
         listen_tcp: "0.0.0.0:9999".to_owned(),
@@ -123,7 +121,6 @@ async fn control_api_auth_reload_delta_fencing_exits_events_and_409_snapshot_req
         Arc::new(token.to_owned()),
     );
 
-    // 1. Missing or wrong token -> 401 Unauthorized.
     let r_unauth = app
         .clone()
         .oneshot(
@@ -149,7 +146,6 @@ async fn control_api_auth_reload_delta_fencing_exits_events_and_409_snapshot_req
         .unwrap();
     assert_eq!(r_bad.status(), StatusCode::UNAUTHORIZED);
 
-    // 2. GET health / stats / capabilities.
     for path in [
         "/internal/v1/proxy/health",
         "/internal/v1/proxy/stats",
@@ -169,7 +165,6 @@ async fn control_api_auth_reload_delta_fencing_exits_events_and_409_snapshot_req
         assert_eq!(resp.status(), StatusCode::OK, "path {path}");
     }
 
-    // 3. POST /routes/delta: valid upsert updates route & writes 0600 snapshot.
     let delta_ok = serde_json::json!({
         "config_epoch": 2,
         "lease_epoch": 11,
@@ -201,7 +196,6 @@ async fn control_api_auth_reload_delta_fencing_exits_events_and_409_snapshot_req
     assert_eq!(body["preserved_exits"], 1);
     assert!(snap_path.exists());
 
-    // 4. Stale lease_epoch (both lower and omitted 0) -> 409 Conflict (`stale_epoch`).
     let delta_zero = serde_json::json!({
         "config_epoch": 2,
         "upserts": [{
@@ -252,7 +246,6 @@ async fn control_api_auth_reload_delta_fencing_exits_events_and_409_snapshot_req
             .unwrap();
     assert_eq!(stale_json["error"]["code"], "stale_epoch");
 
-    // 5. Disable / probe (must skip & not resurrect) / enable exit-1.
     let resp_dis = app
         .clone()
         .oneshot(
@@ -304,7 +297,6 @@ async fn control_api_auth_reload_delta_fencing_exits_events_and_409_snapshot_req
         .unwrap();
     assert_eq!(resp_en.status(), StatusCode::OK);
 
-    // 6. POST /reload with inline full config preserves unchanged exits.
     let reload_cfg = serde_json::json!({
         "listen_tcp": "127.0.0.1:0",
         "config_epoch": 3,
@@ -332,7 +324,6 @@ async fn control_api_auth_reload_delta_fencing_exits_events_and_409_snapshot_req
     assert_eq!(rj["epoch"], 3);
     assert_eq!(rj["preserved_exits"], 1);
 
-    // 7. Events cursor: wrong epoch -> 409 snapshot_required; lagged seq -> 409 snapshot_required.
     for i in 0..8 {
         engine.events.push(
             i,
@@ -430,7 +421,6 @@ async fn uds_control_socket_mode_0600_cap_file_and_graceful_drain() {
         0o600
     );
 
-    // Real HTTP/1.1 request over Unix domain socket.
     let stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
@@ -453,7 +443,6 @@ async fn uds_control_socket_mode_0600_cap_file_and_graceful_drain() {
         "socket file should be removed on clean exit"
     );
 
-    // RAII InflightGuard drain check.
     let dp = start_data_plane(Arc::clone(&engine)).await.unwrap();
     let guard = engine.inflight.enter();
     assert_eq!(engine.inflight.active(), 1);

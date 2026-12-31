@@ -1,12 +1,3 @@
-//! Gemini slot preferences (gemini/slot-prefs.mjs `createGeminiSlotPrefs`): operator toggles,
-//! priority, weight, display name, slot code, telemetry override, the auto-stop record and the manual subscription expiry, stored under the settings key
-//! `gemini_slot_prefs` (+ `gemini_config` for the panel-wide telemetry default).
-//!
-//! Also the helpers it shares with the panel: `sanitizeAutoStop` / `summarizeAutoStop` /
-//! `buildAutoStopCancelled` (vm/dead-slot-reaper.mjs) and `parseSubscriptionExpiresAt` /
-//! `normalizeSubscriptionAccountKey` / `resolveEffectiveSubscriptionExpiry`
-//! (vm/subscription-expiry.mjs).
-
 use crate::jsv::{self, date_parse, iso, object, safe_int, slice16, to_js_string, trim};
 use parking_lot::Mutex;
 use regex::Regex;
@@ -17,7 +8,6 @@ pub const GEMINI_SLOT_PREFS_KEY: &str = "gemini_slot_prefs";
 pub const GEMINI_CONFIG_KEY: &str = "gemini_config";
 pub const DEFAULT_GEMINI_SCHEDULE_LEVEL: i64 = 5;
 pub const DEFAULT_GEMINI_WEIGHT: i64 = 10;
-/// `DEFAULT_DEAD_SLOT_REAP_CONFIG.delay_sec`.
 pub const DEFAULT_REAP_DELAY_SEC: f64 = 3600.0;
 
 static REASON_CODE: LazyLock<Regex> =
@@ -30,14 +20,11 @@ static SAFE_FORMS_PATH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/[A-Za-z0-9_-]{6,64}$").expect("forms path regex"));
 static DIGITS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+$").expect("digits regex"));
 
-/// `{ ok: false }` of a JS parse result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Invalid;
 
-/// A JS `{ ok, value }` parse result.
 pub type Parsed<T> = Result<Option<T>, Invalid>;
 
-/// `normalizeGoogleUpstreamReason`.
 pub fn normalize_google_upstream_reason(v: Option<&Value>) -> Option<String> {
     let token = trim(v?.as_str()?).to_uppercase();
     SAFE_UPSTREAM_REASON.is_match(&token).then_some(token)
@@ -47,7 +34,6 @@ fn whatwg(v: &str) -> Option<url::Url> {
     url::Url::parse(trim(v)).ok()
 }
 
-/// `url.username || url.password || url.hash` (empty strings are falsy in JS).
 fn has_credentials_or_hash(u: &url::Url) -> bool {
     !u.username().is_empty()
         || u.password().is_some_and(|p| !p.is_empty())
@@ -330,7 +316,6 @@ fn safe_action_url(s: &str) -> Option<url::Url> {
     Some(u)
 }
 
-/// `safeGoogleValidationUrl`.
 pub fn safe_google_validation_url(v: Option<&Value>) -> Option<String> {
     let s = v?.as_str()?;
     if s.is_empty() || jsv::len16(s) > 2048 {
@@ -343,7 +328,6 @@ pub fn safe_google_validation_url(v: Option<&Value>) -> Option<String> {
     Some(u.to_string())
 }
 
-/// `safeGoogleAppealUrl`.
 pub fn safe_google_appeal_url(v: Option<&Value>) -> Option<String> {
     let s = v?.as_str()?;
     if s.is_empty() || jsv::len16(s) > 2048 {
@@ -370,7 +354,6 @@ fn nullish_or_empty(v: Option<&Value>) -> bool {
     matches!(v, None | Some(Value::Null)) || v.and_then(Value::as_str) == Some("")
 }
 
-/// `parseGeminiSlotCode`.
 pub fn parse_slot_code(v: Option<&Value>) -> Parsed<String> {
     if nullish_or_empty(v) {
         return Ok(None);
@@ -388,7 +371,6 @@ pub fn parse_slot_code(v: Option<&Value>) -> Parsed<String> {
     Ok(Some(t))
 }
 
-/// Integer parse shared by slot seq / level / weight: digit strings or safe integers.
 fn int_like(v: Option<&Value>) -> Option<f64> {
     match v? {
         Value::String(s) if DIGITS.is_match(trim(s)) => trim(s).parse::<f64>().ok(),
@@ -401,7 +383,6 @@ fn safe(x: f64) -> bool {
     x.fract() == 0.0 && x.abs() <= 9_007_199_254_740_991.0
 }
 
-/// `parseGeminiSlotSeq`.
 pub fn parse_slot_seq(v: Option<&Value>) -> Parsed<i64> {
     if nullish_or_empty(v) {
         return Ok(None);
@@ -412,7 +393,6 @@ pub fn parse_slot_seq(v: Option<&Value>) -> Parsed<i64> {
     }
 }
 
-/// `parseGeminiTelemetryEnabled`.
 pub fn parse_telemetry_enabled(v: Option<&Value>) -> Parsed<bool> {
     match v {
         None | Some(Value::Null) => Ok(None),
@@ -421,7 +401,6 @@ pub fn parse_telemetry_enabled(v: Option<&Value>) -> Parsed<bool> {
     }
 }
 
-/// `parseGeminiScheduleLevel` (`undefined` is not accepted: it falls to the integer test).
 pub fn parse_schedule_level(v: Option<&Value>) -> Parsed<i64> {
     match v {
         Some(Value::Null) => return Ok(None),
@@ -434,7 +413,6 @@ pub fn parse_schedule_level(v: Option<&Value>) -> Parsed<i64> {
     }
 }
 
-/// `parseGeminiWeight`.
 pub fn parse_weight(v: Option<&Value>) -> Parsed<i64> {
     if nullish_or_empty(v) {
         return Ok(None);
@@ -445,7 +423,6 @@ pub fn parse_weight(v: Option<&Value>) -> Parsed<i64> {
     }
 }
 
-/// `parseGeminiDisplayName` (`undefined` is invalid).
 pub fn parse_display_name(v: Option<&Value>) -> Parsed<String> {
     match v {
         Some(Value::Null) => Ok(None),
@@ -463,7 +440,6 @@ pub fn parse_display_name(v: Option<&Value>) -> Parsed<String> {
     }
 }
 
-/// `sanitizeGeminiConfig`.
 pub fn sanitize_config(raw: Option<&Value>) -> Value {
     let telemetry = raw
         .and_then(|r| r.get("telemetry_enabled"))
@@ -474,7 +450,6 @@ pub fn sanitize_config(raw: Option<&Value>) -> Value {
     Value::Object(m)
 }
 
-/// `resolveEffectiveTelemetryEnabled`.
 pub fn resolve_effective_telemetry(env: Option<bool>, global: Option<&Value>) -> bool {
     if let Some(b) = env {
         return b;
@@ -491,9 +466,6 @@ fn lower_trim_str(v: Option<&Value>) -> String {
         .unwrap_or_default()
 }
 
-// ---- dead-slot-reaper.mjs helpers -------------------------------------------------------------
-
-/// `cleanStr(val, maxLen)`.
 pub fn clean_str(v: Option<&Value>, max: usize) -> Option<String> {
     let v = v?;
     if v.is_null() {
@@ -504,7 +476,6 @@ pub fn clean_str(v: Option<&Value>, max: usize) -> Option<String> {
     (!t.is_empty()).then(|| slice16(t, max))
 }
 
-/// `cleanDetail(val)`.
 pub fn clean_detail(v: Option<&Value>) -> Option<String> {
     let v = v?;
     let raw = match v {
@@ -517,7 +488,7 @@ pub fn clean_detail(v: Option<&Value>) -> Option<String> {
             pick.map(to_js_string).unwrap_or_default()
         }
         Value::Array(_) => {
-            // typeof [] === 'object': no message/detail/... props -> ''.
+            // Arrays carry no message/detail fields and do not stringify like scalars.
             String::new()
         }
         other => to_js_string(other),
@@ -526,7 +497,6 @@ pub fn clean_detail(v: Option<&Value>) -> Option<String> {
     (!t.is_empty()).then(|| slice16(t, 300))
 }
 
-/// `toIsoOrNull(val)`.
 pub fn to_iso_or_null(v: Option<&Value>) -> Option<String> {
     match v? {
         Value::String(s) if !trim(s).is_empty() => date_parse(trim(s)).and_then(iso),
@@ -538,7 +508,6 @@ pub fn to_iso_or_null(v: Option<&Value>) -> Option<String> {
     }
 }
 
-/// `clampSeconds(value, min, max, fallback)`.
 pub fn clamp_seconds(v: Option<&Value>, min: f64, max: f64, fallback: f64) -> f64 {
     let n = jsv::to_number(v);
     if !n.is_finite() || n <= 0.0 {
@@ -552,7 +521,6 @@ pub fn clamp_seconds(v: Option<&Value>, min: f64, max: f64, fallback: f64) -> f6
     }
 }
 
-/// `sanitizeAutoStop(raw)`.
 pub fn sanitize_auto_stop(raw: Option<&Value>) -> Option<Value> {
     let raw = object(raw)?;
     let state = lower_trim_str(raw.get("state"));
@@ -615,7 +583,6 @@ pub fn sanitize_auto_stop(raw: Option<&Value>) -> Option<Value> {
     Some(Value::Object(out))
 }
 
-/// `summarizeAutoStop(autoStop, nowMs)`.
 pub fn summarize_auto_stop(auto_stop: Option<&Value>, now_ms: i64) -> Value {
     let Some(clean) = sanitize_auto_stop(auto_stop) else {
         return Value::Null;
@@ -642,7 +609,6 @@ pub fn summarize_auto_stop(auto_stop: Option<&Value>, now_ms: i64) -> Value {
     Value::Object(m)
 }
 
-/// `buildAutoStopCancelled(existing, { actor, reason, now })`.
 pub fn build_auto_stop_cancelled(
     existing: Option<&Value>,
     actor: &str,
@@ -674,8 +640,6 @@ pub fn build_auto_stop_cancelled(
     Some(Value::Object(m))
 }
 
-// ---- subscription-expiry.mjs -------------------------------------------------------------------
-
 pub const EXPIRY_ERROR: &str = "订阅到期时间必须是 YYYY-MM-DD 或有效的 ISO 时间戳";
 const MIN_EXPIRY_MS: f64 = 946_684_800_000.0;
 const MAX_EXPIRY_MS: f64 = 4_133_980_799_999.0;
@@ -690,7 +654,6 @@ fn valid_calendar_date(y: &str, m: &str, d: &str) -> Option<String> {
     Some(s)
 }
 
-/// `parseSubscriptionExpiresAt(value)`: `Err(message)` for `{ ok: false, error }`.
 pub fn parse_subscription_expires_at(v: Option<&Value>) -> Result<Option<String>, &'static str> {
     static CAL: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(\d{4})-(\d{2})-(\d{2})$").expect("cal regex"));
@@ -734,7 +697,6 @@ pub fn parse_subscription_expires_at(v: Option<&Value>) -> Result<Option<String>
     }
 }
 
-/// `normalizeSubscriptionAccountKey(value)`.
 pub fn normalize_subscription_account_key(v: Option<&Value>) -> Option<String> {
     let t = trim(v?.as_str()?);
     if t.is_empty() || jsv::len16(t) > 254 {
@@ -747,7 +709,6 @@ pub fn normalize_subscription_account_key(v: Option<&Value>) -> Option<String> {
     })
 }
 
-/// `resolveEffectiveSubscriptionExpiry({ manualAt, manualAccount, currentAccount, oauthAt: null })`.
 pub fn resolve_effective_subscription_expiry(
     manual_at: Option<&Value>,
     manual_account: Option<&Value>,
@@ -768,15 +729,11 @@ pub fn resolve_effective_subscription_expiry(
     (None, None)
 }
 
-// ---- the store -------------------------------------------------------------------------------
-
-/// The settings table (`settingsRepo.get/set`); `None` in [`SlotPrefs::new`] = memory only.
 pub trait SettingsKv: Send + Sync {
     fn get(&self, key: &str) -> Option<Value>;
     fn set(&self, key: &str, value: &Value);
 }
 
-/// An error a prefs update throws (`err.code`, `err.status = 400`, `err.message`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrefsError {
     pub code: &'static str,
@@ -794,8 +751,7 @@ impl PrefsError {
 
 pub struct SlotPrefs {
     settings: Option<Arc<dyn SettingsKv>>,
-    // All slots share one settings row. Serialize read/modify/enqueue across
-    // environment IDs so the ordered PG writer always sees a cumulative map.
+    // All slots share one settings row; serialize read/modify/enqueue so PG writes stay cumulative.
     slot_write: Mutex<()>,
     memory: Mutex<Map<String, Value>>,
     memory_config: Mutex<Value>,
@@ -867,7 +823,6 @@ impl SlotPrefs {
         Self::new(None)
     }
 
-    /// `getConfig()`.
     pub fn get_config(&self) -> Value {
         if let Some(s) = &self.settings {
             match s.get(GEMINI_CONFIG_KEY) {
@@ -878,7 +833,6 @@ impl SlotPrefs {
         sanitize_config(Some(&self.memory_config.lock()))
     }
 
-    /// `patchConfig({ telemetry_enabled })` with an already-validated boolean.
     pub fn patch_config(&self, telemetry_enabled: Option<bool>) -> Value {
         let current = self.get_config();
         let mut next = Map::new();
@@ -910,7 +864,6 @@ impl SlotPrefs {
         *self.memory.lock() = next;
     }
 
-    /// `get(envId)`.
     pub fn get(&self, env_id: &str) -> Value {
         if env_id.is_empty() {
             return empty_raw();
@@ -918,7 +871,6 @@ impl SlotPrefs {
         format_raw(&sanitize_entry(self.read_all().get(env_id)))
     }
 
-    /// `resolved(envId)`.
     pub fn resolved(&self, env_id: &str) -> Value {
         format_resolved(&self.get(env_id), &self.get_config())
     }
@@ -930,7 +882,6 @@ impl SlotPrefs {
         }
     }
 
-    /// `patch(envId, update)`: `update` keys present = `Object.hasOwn(update, key)`.
     pub fn patch(&self, env_id: &str, update: &Map<String, Value>) -> Result<Value, PrefsError> {
         if env_id.is_empty() {
             return Ok(self.resolved(env_id));
@@ -1076,7 +1027,6 @@ impl SlotPrefs {
         Ok(resolved)
     }
 
-    /// `setAutoStop(envId, autoStop)`.
     pub fn set_auto_stop(&self, env_id: &str, auto_stop: Value) -> Value {
         let mut update = Map::new();
         update.insert("auto_stop".into(), auto_stop);
@@ -1084,12 +1034,10 @@ impl SlotPrefs {
             .unwrap_or_else(|_| self.resolved(env_id))
     }
 
-    /// `clearAutoStop(envId)`.
     pub fn clear_auto_stop(&self, env_id: &str) -> Value {
         self.set_auto_stop(env_id, Value::Null)
     }
 
-    /// `remove(envId)`.
     pub fn remove(&self, env_id: &str) {
         if env_id.is_empty() {
             return;
@@ -1110,8 +1058,6 @@ impl SlotPrefs {
     }
 }
 
-/// One read of [`SlotPrefs`] (`slotPrefs.snapshot()`): `get` / `resolved` without re-reading
-/// the settings row per environment.
 pub struct PrefsSnapshot {
     store: Map<String, Value>,
     global: Value,
@@ -1153,7 +1099,6 @@ fn empty_raw() -> Value {
     Value::Object(m)
 }
 
-/// `formatRawEntry(entry)`.
 fn format_raw(raw: &Map<String, Value>) -> Value {
     let mut m = Map::new();
     m.insert(
@@ -1186,7 +1131,6 @@ fn format_raw(raw: &Map<String, Value>) -> Value {
     Value::Object(m)
 }
 
-/// `formatResolvedEntry(raw, globalConfig)`.
 fn format_resolved(raw: &Value, global: &Value) -> Value {
     let level = raw["schedule_level"].clone();
     let mut m = Map::new();
@@ -1229,7 +1173,6 @@ fn format_resolved(raw: &Value, global: &Value) -> Value {
     Value::Object(m)
 }
 
-/// `mergeGeminiSlotPrefsIntoEnvs(environments, slotPrefs)` (slot-prefs.mjs:483).
 pub fn merge_slot_prefs_into_envs(envs: &[Value], prefs: &SlotPrefs) -> Vec<Value> {
     if envs.is_empty() {
         return Vec::new();
@@ -1274,7 +1217,6 @@ mod snapshot_tests {
 
     type OnReadHook = Box<dyn Fn(&Kv) + Send + Sync>;
 
-    /// A settings table that counts writes and can inject a concurrent PATCH mid-read.
     #[derive(Default)]
     struct Kv {
         map: Mutex<Map<String, Value>>,
@@ -1312,18 +1254,13 @@ mod snapshot_tests {
         );
         let prefs = Arc::new(SlotPrefs::new(Some(kv.clone() as Arc<dyn SettingsKv>)));
         let snap = prefs.snapshot();
-        // The transient mark is gone from what the poll projects ...
         assert!(
             snap.get("env-a")["unschedulable"].is_null(),
             "{}",
             snap.get("env-a")
         );
-        // ... and nothing was persisted by the read.
         assert_eq!(kv.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-        // Simulate a concurrent PATCH on env-b landing right after snapshot() reads the old
-        // settings map (which still holds env-a's transient mark). Because snapshot() never writes
-        // back the whole map, the concurrent PATCH is preserved.
         let prefs_for_hook = prefs.clone();
         *kv.on_read.lock() = Some(Box::new(move |_| {
             let mut update = Map::new();

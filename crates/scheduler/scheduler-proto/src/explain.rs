@@ -10,22 +10,14 @@ pub enum AffinityWhy {
     SessionHitAfterWait,
     SessionSpillBusy,
     SessionNodeUnavailable,
-    /// Borrowed conversation (`keep_pin_on_model_gate`) returned to its remembered
-    /// stand-in node while its home pin remained model-gated/unavailable.
     SessionStandInHit,
     SubagentFollowParent,
-    /// Summary fork / seatless probe placed on its session's (or parent's) pinned
-    /// node without touching any stick (238 summary + seatless reconcileSticky).
     EphemeralFollowSession,
     MachineHomeHit,
     MachineHomeCapacitySpill,
     MachineHomeUnavailable,
     TierRanked,
-    /// Unbound request placed on an idle node while another candidate was occupied
-    /// by an active or recent conversation (`unbound_idle_first_window_seconds`).
     UnboundIdleFirst,
-    /// Note recorded when an unbound batch stick or machine home was skipped
-    /// because another conversation occupied that node while idle capacity existed.
     UnboundSkipOccupied,
     PoolFullQueueWake,
     PinnedDiagnostic,
@@ -56,8 +48,6 @@ pub enum ExcludeReason {
     SubagentLimitExceeded,
     CrossPromptFallbackBlocked,
     CapabilityMismatch,
-    /// Node takes only conversations already pinned to it (quota guard band,
-    /// host memory pressure).
     NewSessionBlocked,
 }
 
@@ -129,9 +119,6 @@ pub struct OrderEntry {
     pub sub_bucket: u8,
     pub in_flight: u32,
     pub max_conc: u32,
-    /// In-flight leases across every node sharing this node's upstream account
-    /// (`codex.quota.account_max_concurrency`). Both are `0` when the cap is off or the node
-    /// is not aggregated.
     #[serde(default)]
     pub account_in_flight: u32,
     #[serde(default)]
@@ -148,66 +135,44 @@ pub struct ExcludedEntry {
     pub reason: ExcludeReason,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
-    /// Present only when the node is excluded by the 30s transient ban (R1/R2, R9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transient_ban: Option<TransientBanExplain>,
 }
 
-/// R9: where an excluded node stands in its transient ban (design §13.2, ted Q1/Q2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransientBanExplain {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<TransientBanCause>,
     pub recovery: BanRecoveryState,
-    /// `window` / `waiting`: when the node is resolved again. `half_open_throttled`: when the
-    /// next probe may go. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until_ms: Option<u64>,
-    /// `waiting`: `credential_auto` / `node_cooldown` / `quota_park`. `held`: `user_action` /
-    /// `manual` / `account_invalid` / ... Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<CompactString>,
 }
 
-/// R9: recovery verdict of a transient ban at decision time.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BanRecoveryState {
-    /// Inside the fixed 30s window.
     Window,
-    /// Window over; the recovery verdict asked to wait (`reason`) until `until_ms`.
     Waiting,
-    /// Half-open (`Recovery::Probe`): the next real request may probe it (shown only when
-    /// another check excludes the node).
     HalfOpenProbeReady,
-    /// Half-open with its single probe in flight.
     HalfOpenProbeInFlight,
-    /// Half-open, but the last probe was under 1s ago; the next may go at `until_ms`.
     HalfOpenThrottled,
-    /// Not released (`reason`); re-evaluated on every sweep.
     Held,
-    /// Window over, expiry not resolved yet.
     Pending,
 }
 
-/// R9: which admission queue the request waited in (design §4.4, §5.1).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueueKind {
-    /// Slot-switch sub-queue (R4/R5: capped by `sticky_max_waiting`, waits as long as a regular
-    /// queue ticket).
     Switch,
-    /// Recovery wait: no seat to wait for, only a restriction about to end (#3755).
     Recovery,
-    /// Capacity wait: seats were full (the wait may also end on a recovery).
     Capacity,
 }
 
-/// R9: the selected node's in-memory quality EWMA at decision time (R7).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QualityExplain {
     pub error_rate_ewma: f64,
-    /// Absent until the node reported a first TTFT.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttft_ewma_ms: Option<u64>,
     pub samples: u64,
@@ -232,31 +197,23 @@ pub struct DecisionExplain {
     pub excluded: Vec<ExcludedEntry>,
     #[serde(skip)]
     pub concurrency_only_exhausted: bool,
-    /// In-process only: some pool still had an admitted candidate before ranking. Busy sticky
-    /// nodes can spill out of `order`, so an empty `order` alone does not mean "no candidate".
+    /// Busy sticky nodes can spill out of `order`, so empty `order` alone does not mean no candidate.
     #[serde(skip)]
     pub admitted_before_rank: bool,
-    /// In-process only: the daily image limit is what stopped this request, and no other account
-    /// is about to recover. Waiting or retrying before the day resets cannot help.
+    /// Daily image limit stopped this request and no other account can recover before day reset.
     #[serde(skip)]
     pub daily_image_limit_exhausted: bool,
     pub decide_us: u64,
-    /// Present only when this decision served a slot-switch ticket (R4/R5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_switch: Option<SlotSwitchExplain>,
-    /// Present only when the request's live L1 stick was escaped (R7, design §4.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sticky_escape: Option<StickyEscapeExplain>,
-    /// Present only when the request waited in a pool admission queue (R9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_kind: Option<QueueKind>,
-    /// Wall time spent waiting for a pool ticket, excluding SessionGate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool_queue_wait_ms: Option<u64>,
-    /// Selected node's quality EWMA; absent when it has no sample (R9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<QualityExplain>,
-    /// Distinct nodes probed by this decision, out of `SELECTION_PROBE_LIMIT` (R8, R9).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub probe_budget_used: u32,
 }
@@ -265,8 +222,6 @@ fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
-/// Slot-switch ticket timing (engine clock): the ticket entered at `entered_at_ms` and only
-/// became dispatchable after the `buffer_ms` enqueue buffer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlotSwitchExplain {
     pub cause: SlotSwitchCause,
@@ -275,14 +230,11 @@ pub struct SlotSwitchExplain {
     pub dispatchable_at_ms: u64,
 }
 
-/// The escaped L1 node and the in-memory quality EWMA it was judged on (R7).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StickyEscapeExplain {
     pub node: NodeKey,
     pub reason: StickyEscapeReason,
-    /// Error-rate EWMA (0..=1) at decision time.
     pub error_rate: f64,
-    /// TTFT EWMA (ms) at decision time; absent until the node reported a first TTFT.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttft_ms: Option<u64>,
 }

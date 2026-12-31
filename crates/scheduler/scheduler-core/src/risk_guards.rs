@@ -1,54 +1,31 @@
-//! Risk-control primitives for `scheduler-core`:
-//! - Per-node protective cooldown on repeated real upstream refusals (2+ in 10 min -> 20~30 min).
-//! - `auth_dead` discovery classification (`idle_since_last_200_sec`: `<600s` realtime, `>=3600s` delayed).
-//! - Dynamic watermark key concurrency throttling (`active_nodes * safe_per_account`).
-//! - Cold-node canary wakeup thresholds (idle > 2h -> first 3 min concurrency = 1).
-
 use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
-/// Sliding window for counting real upstream refusals per node (10 minutes).
 pub const NODE_REFUSAL_WINDOW_MS: u64 = 10 * 60 * 1_000;
-/// Minimum number of real upstream refusals inside the window to trigger protective cooldown.
 pub const NODE_REFUSAL_TRIGGER_COUNT: usize = 2;
-/// First-strike protective cooldown duration (20 minutes; within the requested 15~30 min band).
 pub const NODE_REFUSAL_BASE_COOLDOWN_MS: u64 = 20 * 60 * 1_000;
-/// Escalated protective cooldown duration when re-triggered within 1 hour (30 minutes).
 pub const NODE_REFUSAL_ESCALATED_COOLDOWN_MS: u64 = 30 * 60 * 1_000;
-/// Memory window for escalation after a previous refusal cooldown.
 pub const NODE_REFUSAL_ESCALATE_WINDOW_MS: u64 = 60 * 60 * 1_000;
-/// Bounded map capacity to prevent unbounded memory growth.
 const NODE_REFUSAL_MAX_NODES: usize = 4_096;
 
-/// `auth_dead` idle threshold for real-time ban (< 10 minutes since last HTTP 200).
 pub const AUTH_DEAD_REALTIME_MAX_IDLE_SEC: u64 = 600;
-/// `auth_dead` idle threshold for delayed discovery (>= 60 minutes since last HTTP 200).
 pub const AUTH_DEAD_DELAYED_MIN_IDLE_SEC: u64 = 3_600;
 
-/// Cold-node idle threshold before arming a canary wakeup (2 hours).
 pub const COLD_NODE_IDLE_THRESHOLD_MS: u64 = 2 * 60 * 60 * 1_000;
-/// Canary wakeup window length (3 minutes, concurrency capped at 1).
 pub const COLD_NODE_CANARY_DURATION_MS: u64 = 3 * 60 * 1_000;
 
-/// Sliding window for counting distinct A-class banned accounts per `/24` subnet (24 hours).
 pub const SUBNET_CASCADE_WINDOW_MS: u64 = 24 * 60 * 60 * 1_000;
-/// Default minimum distinct banned accounts within 24h on the same `/24` to pause surviving peers.
 pub const SUBNET_CASCADE_MIN_BANS_24H: usize = 2;
-/// Default protective pause duration applied to surviving same-`/24` peers (30 minutes).
 pub const SUBNET_CASCADE_PAUSE_COOLDOWN_MS: u64 = 30 * 60 * 1_000;
-/// Bounded map capacity for tracked subnets.
 const SUBNET_CASCADE_MAX_SUBNETS: usize = 2_048;
 
-/// Bounded 24-hour sliding-window tracker of distinct A-class banned accounts per `/24` subnet.
 #[derive(Default)]
 pub struct SubnetCascadeTracker {
     subnets: HashMap<CompactString, HashMap<CompactString, u64>>,
 }
 
 impl SubnetCascadeTracker {
-    /// Record an A-class ban/auth_dead for `node_key` on `subnet` at `now_ms`.
-    /// Returns the number of distinct banned nodes on `subnet` within the last 24h.
     pub fn record_ban(&mut self, subnet: &str, node_key: &str, now_ms: u64) -> usize {
         let sub = subnet.trim();
         let node = node_key.trim();
@@ -87,7 +64,6 @@ impl SubnetCascadeTracker {
     }
 }
 
-/// Default dynamic watermark thresholds when protecting Anthropic pools from death spirals.
 pub const DEFAULT_SAFE_CONCURRENCY_PER_ACCOUNT: usize = 3;
 pub const DEFAULT_MIN_ACTIVE_NODES_THRESHOLD: usize = 4;
 
@@ -97,16 +73,12 @@ struct NodeRefusalEntry {
     last_cooldown_at_ms: u64,
 }
 
-/// Bounded in-memory sliding-window tracker that places a node into a 20~30 min protective
-/// cooldown whenever it absorbs >= 2 real upstream refusals within 10 minutes.
 #[derive(Default)]
 pub struct NodeRefusalCooldownTracker {
     nodes: HashMap<CompactString, NodeRefusalEntry>,
 }
 
 impl NodeRefusalCooldownTracker {
-    /// Record one real upstream refusal on `node_key` at `now_ms`.
-    /// Returns `Some((cooldown_until_ms, cooldown_ms, hit_count))` when the protective cooldown fires.
     pub fn record_refusal(&mut self, node_key: &str, now_ms: u64) -> Option<(u64, u64, usize)> {
         let key = node_key.trim();
         if key.is_empty() {
@@ -188,7 +160,6 @@ pub struct AuthDeadTiming {
     pub discovery_kind: AuthDeadDiscoveryKind,
 }
 
-/// Classify an `auth_dead` observation using the gap since the node's last HTTP 200 success.
 pub fn classify_auth_dead_idle(last_success_at_ms: u64, now_ms: u64) -> AuthDeadTiming {
     if last_success_at_ms == 0 {
         return AuthDeadTiming {
@@ -210,12 +181,6 @@ pub fn classify_auth_dead_idle(last_success_at_ms: u64, now_ms: u64) -> AuthDead
     }
 }
 
-/// Compute a dynamically shrunk effective max concurrency cap for an API key when a pool's
-/// active account count dips below `min_active_threshold` or aggregate inflight pressure
-/// reaches `active_nodes * safe_per_account`.
-///
-/// Returns `None` when the pool has no configured accounts (no opinion) or is healthy with
-/// headroom below the high-watermark threshold.
 pub fn compute_dynamic_key_concurrency_cap(
     base_max: i64,
     total_members: usize,
@@ -250,7 +215,6 @@ mod tests {
         let mut t = NodeRefusalCooldownTracker::default();
         let t0 = 1_000_000;
         assert!(t.record_refusal("claude_vm:a", t0).is_none());
-        // Second refusal within 10m fires 20m protective cooldown.
         let (until1, dur1, hits1) = t
             .record_refusal("claude_vm:a", t0 + 60_000)
             .expect("2nd refusal in 10m must trigger cooldown");
@@ -258,7 +222,6 @@ mod tests {
         assert_eq!(until1, t0 + 60_000 + NODE_REFUSAL_BASE_COOLDOWN_MS);
         assert_eq!(hits1, 2);
 
-        // Re-trigger within 1h escalates to 30m.
         let t1 = t0 + 25 * 60_000;
         assert!(t.record_refusal("claude_vm:a", t1).is_none());
         let (_until2, dur2, _) = t
@@ -266,7 +229,6 @@ mod tests {
             .expect("repeat trigger must escalate");
         assert_eq!(dur2, NODE_REFUSAL_ESCALATED_COOLDOWN_MS);
 
-        // Refusals more than 10m apart do not trigger.
         let t2 = t1 + 2 * 3_600_000;
         assert!(t.record_refusal("claude_vm:b", t2).is_none());
         assert!(
@@ -300,32 +262,26 @@ mod tests {
 
     #[test]
     fn dynamic_watermark_shrinks_high_concurrency_keys_under_pressure() {
-        // Healthy pool with plenty of nodes and low inflight -> no shrink.
         assert_eq!(
             compute_dynamic_key_concurrency_cap(128, 10, 10, 5, 3, 4),
             None
         );
-        // Empty pool (no members configured) -> no shrink (leave test/non-Claude paths alone).
         assert_eq!(
             compute_dynamic_key_concurrency_cap(128, 0, 0, 0, 3, 4),
             None
         );
-        // Low active count (2 < 4) -> shrinks key from 128 to 2 * 3 = 6.
         assert_eq!(
             compute_dynamic_key_concurrency_cap(128, 10, 2, 1, 3, 4),
             Some(6)
         );
-        // Unbounded key (0) still gets capped when below threshold.
         assert_eq!(
             compute_dynamic_key_concurrency_cap(0, 10, 3, 0, 3, 4),
             Some(9)
         );
-        // Lower configured max stays lower.
         assert_eq!(
             compute_dynamic_key_concurrency_cap(4, 10, 3, 0, 3, 4),
             Some(4)
         );
-        // High load ratio (inflight >= active * safe) even when active >= threshold.
         assert_eq!(
             compute_dynamic_key_concurrency_cap(128, 8, 6, 18, 3, 4),
             Some(18)
@@ -337,17 +293,14 @@ mod tests {
         let mut tracker = SubnetCascadeTracker::default();
         let t0 = 100_000_000_u64;
         assert_eq!(tracker.record_ban("192.0.2.0/24", "claude_vm:vm1", t0), 1);
-        // Same VM repeated does not double-count.
         assert_eq!(
             tracker.record_ban("192.0.2.0/24", "claude_vm:vm1", t0 + 1_000),
             1
         );
-        // Second distinct VM within 24h reaches threshold 2.
         assert_eq!(
             tracker.record_ban("192.0.2.0/24", "claude_vm:vm2", t0 + 60_000),
             2
         );
-        // After 24h passes from both timestamps, count resets to 1 on a fresh ban.
         assert_eq!(
             tracker.record_ban(
                 "192.0.2.0/24",

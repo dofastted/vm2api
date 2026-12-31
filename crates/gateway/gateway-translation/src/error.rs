@@ -1,12 +1,5 @@
-//! Translation failure codes (`translation_*`), shared by the engine, the provider client and the
-//! panel. Ported from upstream PR #4058 `current-prompt.mjs` (`TranslationError`).
-//!
-//! `code` is the stable class (policy, logs, panel); `reason` narrows validation failures
-//! (`translation_invalid` only — every other code repeats itself as the reason).
-
 use std::fmt;
 
-/// A translation failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TranslationError {
     pub code: &'static str,
@@ -17,12 +10,10 @@ impl TranslationError {
     pub const INVALID: &'static str = "translation_invalid";
     pub const UNKNOWN: &'static str = "translation_unknown";
 
-    /// `new TranslationError(code)`.
     pub const fn new(code: &'static str) -> Self {
         Self { code, reason: code }
     }
 
-    /// `new TranslationError('translation_invalid', reason)`.
     pub const fn invalid(reason: &'static str) -> Self {
         Self {
             code: Self::INVALID,
@@ -30,9 +21,7 @@ impl TranslationError {
         }
     }
 
-    /// Operator or client faults stay closed under every failure policy. Everything else is a
-    /// translation quality or availability fault that may degrade to the original prompt
-    /// (`on_failure = forward`).
+    /// Operator/client faults fail closed under every policy; other faults may degrade to `forward`.
     pub fn is_closed(&self) -> bool {
         matches!(
             self.code,
@@ -45,13 +34,12 @@ impl TranslationError {
                 | "translation_cancelled"
         )
     }
-    /// `code === 'translation_invalid'`.
+
     pub fn is_invalid(&self) -> bool {
         self.code == Self::INVALID
     }
 }
 
-/// `new TranslationError()`: an unexpected failure of unknown origin.
 impl Default for TranslationError {
     fn default() -> Self {
         Self::invalid(Self::UNKNOWN)

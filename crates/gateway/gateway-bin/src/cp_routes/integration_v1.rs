@@ -1,10 +1,3 @@
-//! Native Rust Integration API (`/api/integration/v1/*`, strict allowlist).
-//!
-//! All routes execute strictly in-process against the mounted `vm2-panel` / `vm2-gemini-admin` /
-//! `cp_routes` Axum router (`IntegrationDelegated` + `IntegrationTokenId`), sharing the single
-//! PostgreSQL pool (`vm2_store::Store::from_gateway`), single `Arc<SchedulerEngine>`, and
-//! `AfoBackendModeStore` — zero HTTP loopback and zero Node child fallback.
-
 use crate::cp_routes::other_routes::apply_cors_headers;
 use axum::Router;
 use axum::body::Body;
@@ -49,22 +42,13 @@ const MAX_JSON_BODY: usize = 2 * 1024 * 1024;
 const LAST_USED_TOUCH_INTERVAL_MS: i64 = 60_000;
 const READ_CACHE_FRESH_MS: i64 = 10_000;
 const READ_CACHE_STALE_MS: i64 = 120_000;
-/// One budget from dispatch through authentication, loading, projection and compression.
-/// Stay under the 30 s client timeout, so a slow build never leaves
-/// requests parked behind the proxy (HAProxy keeps the backend request when the client leaves).
+/// Stay under the 30s proxy timeout so HAProxy never leaves requests parked after client disconnect.
 const READ_CACHE_WAIT_MS: u64 = 25_000;
-/// How long one shared list build may run: past it the delegated panel request is dropped and
-/// the build unregistered, so a hung build never pins its key for later callers.
 const READ_CACHE_BUILD_MS: u64 = 30_000;
-/// Cached lists kept at once (least recently used evicted first).
 const READ_CACHE_MAX_ENTRIES: usize = 32;
-/// Active panel builds. One more wave of distinct cold keys can wait for admission.
 const READ_CACHE_MAX_INFLIGHT: usize = 16;
-/// `?fields=` variants kept per cached list (least recently used evicted first).
 const READ_CACHE_MAX_VARIANTS: usize = 8;
-/// Retained source and wire variants of one cached list.
 const READ_CACHE_MAX_ENTRY_BYTES: usize = 16 << 20;
-/// Total retained source and wire bytes across the cache.
 const READ_CACHE_MAX_TOTAL_BYTES: usize = 64 << 20;
 const COMPRESS_MIN_BYTES: usize = 1024;
 
@@ -473,9 +457,6 @@ fn json_response(
     resp
 }
 
-// ---------------------------------------------------------------------------
-// Sanitization & Projection Helpers
-
 fn pick_allowed(body: &Value, allowed: &[&str], extra: &[&str]) -> Value {
     let mut out = Map::new();
     if let Some(obj) = body.as_object() {
@@ -550,8 +531,7 @@ fn package_body_has_inline_proxy(raw_body: &Value) -> bool {
     true
 }
 
-/// Scrub before projection, replay comparison or retention. Panel error and write envelopes can
-/// contain the same nested rows as lists. A generated key on key creation is a separate field.
+/// Scrub before projection, replay comparison, or retention; error/write envelopes can carry nested rows.
 fn redact_integration(value: &mut Value, read_keys: bool, proxy: bool, supplier: bool) {
     match value {
         Value::Array(items) => {
@@ -649,8 +629,6 @@ fn project_lifecycle(vm: &Value) -> Value {
     if let Some(state) = lifecycle["state"].as_str() {
         return json!({"state":state,"since":lifecycle["since"],"reason":lifecycle["reason"]});
     }
-    // format_lifecycle_summary exposes status, loaded_at and the last/end reasons. Keep the
-    // overview shape narrow: the credential record also carries identity and billing details.
     let credential = &vm["credential_lifecycle"];
     let Some(state) = credential["status"]
         .as_str()
@@ -810,8 +788,6 @@ fn project_overview(raw: &Value, backend_mode_view: &Value) -> Value {
     out.insert("vms".into(), Value::Array(vms));
     out.insert("billing".into(), billing);
     out.insert("ops".into(), obj.get("ops").cloned().unwrap_or(Value::Null));
-    // Published shape. `requests` and `errors` are the usage-log totals (null when they could not
-    // be read); the other counters have no source and stay at their constant.
     let total = |k: &str| {
         obj.get("billing")
             .and_then(|b| b.get("total"))
@@ -904,7 +880,6 @@ fn scope_guard(approved: Option<Value>) -> KeyScopeGuard {
     })
 }
 
-/// New resource policies can store `group_type=all` even for a scoped key.
 fn is_global_platform_key(rec: &Value) -> bool {
     let policy = key_tier_policy_from_record(Some(rec));
     policy.permission_tier == "platform"
@@ -915,10 +890,6 @@ fn is_global_platform_key(rec: &Value) -> bool {
         }
 }
 
-/// Effective-scope rules a token without `keys:global` must satisfy, checked on the final key
-/// (the create body, or the stored key merged with the patch):
-/// - `resource` keeps at least one non-empty pin;
-/// - `platform` keeps an effective pin for its service.
 fn assert_scoped_key_record(rec: &Value) -> Result<(), SanitizeError> {
     validate_owner(rec)?;
     let policy = key_tier_policy_from_record(Some(rec));
@@ -1005,7 +976,6 @@ fn assert_scoped_key_record(rec: &Value) -> Result<(), SanitizeError> {
     Ok(())
 }
 
-/// PATCH by a token without `keys:global`: judge the stored key merged with the patch, not the patch alone.
 fn assert_scoped_key_patch(
     existing: &Value,
     patch: &Map<String, Value>,
@@ -1070,7 +1040,6 @@ fn assert_scoped_key_patch(
         && existing["access_mode"].is_null()
         && merged.get("access_mode").is_none_or(Value::is_null)
     {
-        // Reuse the panel's precedence and strict -> legacy reset, including implicit clears.
         let bindings = parse_allowed_vms(existing.get("allowed_pool_ids"));
         let binding = vm2_panel::handlers::keyscope::normalize_key_pool_binding_input(
             &Value::Object(patch.clone()),
@@ -1107,7 +1076,6 @@ fn assert_scoped_key_patch(
     assert_scoped_key_record(&merged)
 }
 
-/// The body of a sanitized write route: empty is `{}`; anything but a JSON object is `invalid_json`.
 fn parse_write_body(raw: &[u8]) -> Result<Value, String> {
     if raw.is_empty() {
         return Ok(json!({}));
@@ -1240,7 +1208,6 @@ fn sanitize_key(
         });
     }
     let tier_s = tier.as_deref().unwrap_or("platform");
-    // A guarded PATCH judges tier and owner on the stored key merged with the patch (below), not on the patch alone.
     let guarded_patch = !is_create && !allow_global;
     if guarded_patch && existing.is_none() {
         return Err(key_write_error(
@@ -1271,10 +1238,6 @@ fn sanitize_key(
     let gemini_envs = parse_allowed_ids(out.get("allowed_gemini_envs"));
     let pinned_endpoint_id = normalize_owner_id(out.get("api_endpoint_id"));
 
-    // Without `keys:global` the final key must stay inside a tenant owner or a non-empty pin set:
-    // - create: the body itself is the final key;
-    // - patch: the stored key merged with the patch, so clearing pins, widening group_type/category,
-    //   moving owner_id, or touching a global key cannot widen an existing scoped key.
     if !allow_global {
         if is_create {
             let mut record = Value::Object(out.clone());
@@ -1310,9 +1273,6 @@ fn sanitize_key(
     Ok(Value::Object(out))
 }
 
-// ---------------------------------------------------------------------------
-// Strict Route Allowlist (`matchIntegrationRoute` + `matchAfoIntegrationRoute`)
-
 #[derive(Clone, Copy)]
 enum ResponseProjector {
     Overview,
@@ -1344,12 +1304,10 @@ fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<Matche
     let sub = pathname.strip_prefix(INTEGRATION_PREFIX)?;
     let sub = if sub.is_empty() { "/" } else { sub };
 
-    // 0. Ping / Meta
     if *method == HttpMethod::GET && (sub == "/ping" || sub == "/meta") {
         return Some(MatchedRoute::Ping);
     }
 
-    // 1. Overview / Dashboard & read-only Analytics
     if *method == HttpMethod::GET && (sub == "/overview" || sub == "/dashboard") {
         return Some(MatchedRoute::Delegate {
             scopes: &["overview:read"],
@@ -1396,7 +1354,6 @@ fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<Matche
     }
 
     match segs.as_slice() {
-        // 2. VMs
         ["vms"] if *method == HttpMethod::GET => Some(MatchedRoute::Delegate {
             scopes: &["vms:read"],
             panel_path: "/api/panel/vms".to_owned(),
@@ -1540,7 +1497,6 @@ fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<Matche
             })
         }
 
-        // 3. Gemini
         ["gemini", "package"] if *method == HttpMethod::POST => Some(MatchedRoute::Delegate {
             scopes: &["vms:write", "credentials:write"],
             panel_path: "/api/panel/gemini/package".to_owned(),
@@ -1709,7 +1665,6 @@ fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<Matche
             })
         }
 
-        // 4. API Endpoints
         ["api-endpoints"] if *method == HttpMethod::GET => Some(MatchedRoute::Delegate {
             scopes: &["endpoints:read"],
             panel_path: "/api/panel/api-endpoints".to_owned(),
@@ -1763,7 +1718,6 @@ fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<Matche
             })
         }
 
-        // 5. Proxies
         ["proxies"] if *method == HttpMethod::GET => Some(MatchedRoute::Delegate {
             scopes: &["proxies:read"],
             panel_path: "/api/panel/proxies".to_owned(),
@@ -1799,7 +1753,6 @@ fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<Matche
             projector: None,
         }),
 
-        // 6. API Keys
         ["api-keys"] if *method == HttpMethod::GET => Some(MatchedRoute::Delegate {
             scopes: &["keys:read"],
             panel_path: "/api/panel/api-keys".to_owned(),
@@ -1833,7 +1786,6 @@ fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<Matche
             projector: None,
         }),
 
-        // 7. AFO & Suppliers
         ["afo", "mode"] if *method == HttpMethod::GET => Some(MatchedRoute::Delegate {
             scopes: &["overview:read"],
             panel_path: "/api/panel/afo/mode".to_owned(),
@@ -1919,7 +1871,6 @@ fn normalize_envelope(
             json!({"ok":false,"error":{"code":code,"message":"Request failed"}}),
         );
     }
-    // A Gemini list is several MiB. Move its values across the delegated response boundary.
     let data = match payload {
         Value::Object(mut obj) => {
             if let Some(data) = obj.remove("data") {
@@ -1941,12 +1892,7 @@ fn normalize_envelope(
     (status, envelope)
 }
 
-// ---------------------------------------------------------------------------
-// Shared List Read Cache (`?fields=`, `If-None-Match` 304, `br`/`gzip`)
-
-/// One delegated list answer (`{ status, body }`).
 type ListAnswer = (StatusCode, Arc<Value>);
-/// The one shared build of a key (`inflight` of Node's `rebuild`).
 type ListLoad = futures_util::future::Shared<futures_util::future::BoxFuture<'static, ListAnswer>>;
 
 struct WirePool {
@@ -1958,7 +1904,6 @@ impl WirePool {
     fn new() -> Self {
         Self {
             active: Arc::new(Semaphore::new(READ_CACHE_MAX_INFLIGHT)),
-            // Bound detached initializers before spawning, including one wave waiting for CPU.
             outstanding: Arc::new(Semaphore::new(2 * READ_CACHE_MAX_INFLIGHT)),
         }
     }
@@ -2049,11 +1994,8 @@ impl<T: Clone + Send + Sync + 'static> WireCell<T> {
             } else {
                 let init = budget.pool.start(deadline, build)?;
                 let registration = Arc::downgrade(&self.job);
-                // Only this task queues for execution. Every caller, including the first,
-                // waits on the same result with its own remaining request time.
                 let task = tokio::spawn(async move {
                     let result = init.await;
-                    // Clear failures even if the last waiter already disconnected.
                     if result.is_err()
                         && let Some(slot) = registration.upgrade()
                     {
@@ -2078,9 +2020,6 @@ impl<T: Clone + Send + Sync + 'static> WireCell<T> {
     }
 }
 
-/// One cached answer as it goes on the wire, per `?fields=` list (`integrationListVariant`):
-/// projected once, serialized once, ETag'd once, and compressed once per encoding, all off the
-/// async workers (lists run to hundreds of rows).
 struct ListVariant {
     raw: Bytes,
     etag: String,
@@ -2112,8 +2051,6 @@ impl ListVariant {
         }
     }
 
-    /// A private result needs no detached initializer. Cancellation can release its queue slot
-    /// immediately, but a submitted blocking job still owns both permits until exit.
     async fn build_blocking(
         body: Arc<Value>,
         fields: Vec<String>,
@@ -2127,8 +2064,6 @@ impl ListVariant {
             .map_err(|_| WireError::Timeout)?
     }
 
-    /// The body compressed with `enc` (`None` = failed): compressed once per
-    /// encoding on the blocking pool, however many callers ask at once.
     async fn encoded(
         &self,
         enc: &'static str,
@@ -2176,7 +2111,6 @@ fn compress_body(payload: &[u8], enc: &str) -> Option<Bytes> {
     (!out.is_empty()).then(|| Bytes::from(out.into_boxed_slice()))
 }
 
-/// The item keys of a list body (`None` = no list array, so `?fields=` leaves it whole).
 fn list_item_fields(body: &Value) -> Option<BTreeSet<String>> {
     let data = body.get("data")?.as_object()?;
     let mut out: Option<BTreeSet<String>> = None;
@@ -2196,9 +2130,6 @@ fn list_item_fields(body: &Value) -> Option<BTreeSet<String>> {
     out
 }
 
-/// A `?fields=` list reduced to the fields the body can answer: fields no item has project to
-/// nothing, so `?fields=a,zz1` and `?fields=a,zz2` share one variant, and a body without a list
-/// array shares the whole-body variant. The projected bytes are the same as for `requested`.
 fn canonical_fields(requested: &[String], known: Option<&BTreeSet<String>>) -> Vec<String> {
     match known {
         Some(known) if !requested.is_empty() => requested
@@ -2212,7 +2143,6 @@ fn canonical_fields(requested: &[String], known: Option<&BTreeSet<String>>) -> V
 
 type VariantSlot = Arc<WireCell<Arc<ListVariant>>>;
 
-/// Weak identities keep a late compression from charging a replacement with the same fields.
 #[derive(Clone)]
 struct VariantRegistration {
     table: std::sync::Weak<VariantTable>,
@@ -2230,7 +2160,6 @@ impl VariantRegistration {
 
 struct VariantRec {
     slot: VariantSlot,
-    /// Actual serialized bytes, plus each encoding as its single-flight job finishes.
     charged: usize,
     used: u64,
 }
@@ -2242,9 +2171,6 @@ struct VariantSet {
     clock: u64,
 }
 
-/// The `?fields=` variants of one cached list: at most [`READ_CACHE_MAX_VARIANTS`] and
-/// [`READ_CACHE_MAX_ENTRY_BYTES`], least recently used evicted first, and every table together
-/// at most [`READ_CACHE_MAX_TOTAL_BYTES`] (`total`, shared by the whole cache).
 struct VariantTable {
     set: Mutex<VariantSet>,
     total: Arc<AtomicUsize>,
@@ -2271,7 +2197,6 @@ impl VariantTable {
         }
     }
 
-    /// The shared job of variant `key`, registered (and the variant count bounded) if missing.
     fn slot(&self, key: &str, budget: ListBudget<'_>) -> Result<VariantSlot, WireError> {
         let mut set = self.set.lock();
         set.clock += 1;
@@ -2322,7 +2247,6 @@ impl VariantTable {
         }
     }
 
-    /// Each wire job charges its output exactly once. Reject the entire variant on overflow.
     fn charge(&self, key: &str, slot: &VariantSlot, bytes: usize) {
         let mut set = self.set.lock();
         if !set
@@ -2363,20 +2287,16 @@ impl VariantTable {
 
 #[derive(Clone)]
 struct CachedListEntry {
-    /// The build that produced it: a later build only replaces it with a higher `seq`.
     seq: u64,
     at_ms: i64,
-    /// The last rebuild saw panel SWR. Check its outcome before serving this copy again.
     revalidate: bool,
     used: u64,
     status: StatusCode,
     body: Arc<Value>,
-    /// Wire variants by canonical `?fields=` list, dropped with the entry.
     variants: Arc<VariantTable>,
 }
 
 impl CachedListEntry {
-    /// The wire variant for `requested` fields, shared by all readers of this entry.
     async fn variant(
         &self,
         requested: &[String],
@@ -2410,33 +2330,17 @@ impl CachedListEntry {
     }
 }
 
-/// One registered build of a key.
 struct InflightBuild {
     seq: u64,
-    /// Registered by `refresh=1`: only such a build answers another `refresh=1`.
     forced: bool,
     fut: ListLoad,
 }
 
-/// Shared copies of the integration list reads (`createIntegrationReadCache`, int-read-cache-v2):
-/// - younger than [`READ_CACHE_FRESH_MS`]: answered as is;
-/// - younger than [`READ_CACHE_STALE_MS`]: answered as is, and one background rebuild started;
-/// - older or missing: the caller waits for the rebuild, and concurrent callers share it.
-///
-/// There is at most one build per key at a time (foreground and background alike; `refresh=1`
-/// replaces a build registered before it), so N pollers never fan out into N panel builds. A
-/// build runs as its own task under [`READ_CACHE_BUILD_MS`]: a caller that gives up does not
-/// cancel it for the others, and it unregisters itself on every exit (answer, deadline, panic).
-///
-/// Memory is bounded: [`READ_CACHE_MAX_ENTRIES`] lists (least recently used evicted, expired ones
-/// swept on every read and insert), [`READ_CACHE_MAX_INFLIGHT`] active and as many queued, and the
-/// variant caps of [`VariantTable`].
 struct IntegrationReadCache {
     enabled: bool,
     generation: u64,
     entries: HashMap<String, CachedListEntry>,
     inflight: HashMap<String, InflightBuild>,
-    // A write or refresh may remove a registration before its task finishes.
     permits: Arc<tokio::sync::Semaphore>,
     queue: Arc<tokio::sync::Semaphore>,
     next_seq: u64,
@@ -2444,8 +2348,6 @@ struct IntegrationReadCache {
     retained_bytes: Arc<AtomicUsize>,
 }
 
-/// Count allocations, not just JSON text. Include Vec spare capacity, map slots, hash index
-/// and a second copy of field names for the lazily populated projection index.
 fn retained_json_bytes(value: &Value) -> usize {
     match value {
         Value::String(s) => s.capacity() + 16,
@@ -2481,8 +2383,6 @@ impl IntegrationReadCache {
         self.enabled && CACHED_LIST_PATHS.contains(&panel_path)
     }
 
-    /// A write: every list shows the change on its next read, and no build that started before
-    /// the write can publish its (older) answer.
     fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.entries.clear();
@@ -2494,7 +2394,6 @@ impl IntegrationReadCache {
             .retain(|_, e| now.saturating_sub(e.at_ms) < READ_CACHE_STALE_MS);
     }
 
-    /// The servable copy of `key` (expired copies are swept first), marked recently used.
     fn lookup(&mut self, key: &str, now: i64) -> Option<CachedListEntry> {
         self.sweep(now);
         self.clock += 1;
@@ -2504,8 +2403,6 @@ impl IntegrationReadCache {
         Some(entry.clone())
     }
 
-    /// A finished build `seq` that started at `generation`: publish its answer only when it
-    /// succeeded and still owns the registration, even if a newer answer was already evicted.
     #[allow(clippy::too_many_arguments)]
     fn commit(
         &mut self,
@@ -2571,8 +2468,6 @@ impl IntegrationReadCache {
     }
 }
 
-/// Unregisters build `seq` of `key` when its task ends however it ends (answer, deadline, panic
-/// unwind, runtime shutdown); a newer registration of the key is left alone.
 struct BuildRegistration {
     cache: Arc<Mutex<IntegrationReadCache>>,
     key: String,
@@ -2611,8 +2506,6 @@ fn rebuild_list(
     })
 }
 
-/// `forced` (`refresh=1`) joins only a build that was itself forced, so it never answers from
-/// a build registered before the refresh. Background work never queues behind a full panel.
 fn schedule_list(
     cache: &Arc<Mutex<IntegrationReadCache>>,
     key: &str,
@@ -2627,7 +2520,6 @@ fn schedule_list(
     {
         return Some(b.fut.clone());
     }
-    // A build may have finished between the caller's lookup and admission.
     if foreground
         && !forced
         && let Some(entry) = g.entries.get(key)
@@ -2681,8 +2573,7 @@ fn schedule_list(
                     answer: (status, body),
                     panel_swr,
                 }) => {
-                    // SWR is valid for this read only. Giving it a new integration TTL would
-                    // hide a failed background refresh and extend the panel's usable window.
+                    // Panel SWR is single-use: never give it a fresh integration TTL or hide a failed refresh.
                     if panel_swr {
                         let mut cache = c.lock();
                         if cache.inflight.get(&k).is_some_and(|build| build.seq == seq)
@@ -2749,7 +2640,7 @@ fn cache_key_for(panel_path: &str, query: Option<&str>) -> String {
     if pairs.is_empty() {
         return panel_path.to_owned();
     }
-    // Stable sort by key ONLY so duplicate parameter value order (`?a=2&a=1` vs `?a=1&a=2`) is preserved.
+    // Stable sort by key ONLY so duplicate parameter value order is preserved.
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     for (k, v) in pairs {
@@ -2915,8 +2806,6 @@ async fn run_delegated_on(
     if *method == HttpMethod::GET && status.is_success() {
         let inventory = matches!(panel_path, "/api/panel/vms" | "/api/panel/gemini");
         let data = payload.get("data").unwrap_or(&payload);
-        // Same-token replay always requests refresh=1. Only ordinary inventory reads can
-        // use a bounded SWR snapshot, never stale-error or other degraded responses.
         panel_swr = plain_stale
             && if_match.is_none()
             && query_param(query, "refresh").as_deref() != Some("1")
@@ -2955,11 +2844,6 @@ async fn run_delegated_on(
     }
 }
 
-// ---------------------------------------------------------------------------
-// IntegrationRuntime
-
-/// Self-contained native Rust `/api/integration/v1/*` dispatcher mounted inside
-/// `ControlPlaneRuntime`.
 pub struct IntegrationRuntime {
     pub(crate) extension: Option<Arc<dyn IntegrationExt>>,
     store: Vm2Store,
@@ -2995,12 +2879,10 @@ impl IntegrationRuntime {
         }
     }
 
-    /// Invalidate the shared integration list read cache (called on panel and integration writes).
     pub fn invalidate_read_cache(&self) {
         self.read_cache.lock().clear();
     }
 
-    /// Cheap handle allowing [`MutationObserver`] to clear the integration read cache on panel writes.
     pub fn read_cache_invalidator(&self) -> Arc<dyn Fn() + Send + Sync> {
         let cache = Arc::clone(&self.read_cache);
         Arc::new(move || cache.lock().clear())
@@ -3212,7 +3094,6 @@ impl IntegrationRuntime {
             })
             .unwrap_or_default();
 
-        // Rate-limited `last_used_at` touch (60s window).
         let should_touch = {
             let mut touches = self.last_touch_ms.lock();
             let prev = touches.get(&token_id).copied().unwrap_or(0);
@@ -3254,8 +3135,6 @@ impl IntegrationRuntime {
         ))
     }
 
-    /// The stored key a guarded PATCH would change, as the JSON row the panel handlers see.
-    /// The `:id` segment is decoded the way the panel router decodes its `Path`.
     async fn load_existing_api_key(&self, raw_id: &str) -> Result<Option<Value>, ()> {
         let id = vm2_panel::jscompat_local::decode_uri_component(raw_id)
             .unwrap_or_else(|| raw_id.to_owned());
@@ -3302,7 +3181,6 @@ impl IntegrationRuntime {
         if *method != HttpMethod::GET {
             return delegated.await;
         }
-        // Owner-specific lists and replay reads bypass retention, never build admission.
         let permits = self.read_cache.lock().permits.clone();
         let Ok(permit) = permits.try_acquire_owned() else {
             return (
@@ -3318,9 +3196,7 @@ impl IntegrationRuntime {
         .unwrap_or_else(|_| (StatusCode::GATEWAY_TIMEOUT, list_timeout_body()))
     }
 
-    // A list row includes derived defaults, masked credentials and live counters. Replaying it
-    // through a PATCH handler can reset policy or replace credentials. Compare the writable
-    // projection with a fresh, authorized read only for full rows carrying their own id.
+    // Replaying a list row through PATCH can reset policy/credentials; compare writable projection against fresh read.
     async fn unchanged_row(
         &self,
         token: &AuthenticatedToken,
@@ -3372,8 +3248,6 @@ impl IntegrationRuntime {
             )
             .await;
         if !status.is_success() {
-            // Replay refreshes bypass commit(). A failed source invalidates every query
-            // variant and supersedes builds already in flight. Local overload read no data.
             if status == StatusCode::SERVICE_UNAVAILABLE
                 && data["error"]["code"] != "list_busy"
                 && CACHED_LIST_PATHS.contains(&panel)
@@ -3430,7 +3304,6 @@ impl IntegrationRuntime {
         Some((StatusCode::OK, json!({"ok":true, "data":row})))
     }
 
-    /// Dispatch an `/api/integration/*` request end-to-end.
     pub async fn dispatch(&self, req: Request<Body>) -> Response {
         let budget = ListBudget::new(&WIRE_POOL);
         let route = match_integration_route(req.method(), req.uri().path()).or_else(|| {
@@ -3500,7 +3373,6 @@ impl IntegrationRuntime {
             }
         };
 
-        // 1. Network boundary + Integration token auth
         let (cfg, token) = match self.authenticate(&req_headers, &remote_ip).await {
             Ok(v) => v,
             Err((status, code, msg)) => {
@@ -3515,7 +3387,6 @@ impl IntegrationRuntime {
             }
         };
 
-        // 2. Strict allowlist matching
         let Some(route) = route else {
             return err_response(
                 StatusCode::NOT_FOUND,
@@ -3597,7 +3468,6 @@ impl IntegrationRuntime {
                 sanitizer,
                 projector,
             } => {
-                // 3. Scope check
                 for &scope in scopes {
                     if !token.has_scope(scope) {
                         let mut extra = Map::new();
@@ -3613,8 +3483,6 @@ impl IntegrationRuntime {
                     }
                 }
 
-                // 4. Shared read cache for heavy list GETs (`/vms`, `/gemini/environments`, `/overview`, `/dashboard`).
-                // Keep caller-specific requests (explicit `owner_user_id` or `x-owner-id`) out of the shared cache.
                 let is_caller_scoped = query_param(query.as_deref(), "owner_user_id").is_some()
                     || req_headers.contains_key("x-owner-id");
                 if method == HttpMethod::GET
@@ -3667,7 +3535,6 @@ impl IntegrationRuntime {
                     }
                 }
 
-                // 5. Optional write-boundary body parsing, inline-proxy scope check, and field filtering
                 let forwarded_body = if sanitizer.is_some() || require_proxy_write_when_inline {
                     let parsed = match parse_write_body(&raw_body_bytes) {
                         Ok(v) => v,
@@ -3786,7 +3653,6 @@ impl IntegrationRuntime {
                             }
                         },
                         Some(BodySanitizer::ApiKeyPatch(key_id)) => {
-                            // A PATCH by a token without keys:global is judged against the stored key it would change.
                             let allow_global = token.has_scope("keys:global");
                             let existing = if allow_global {
                                 None
@@ -3794,7 +3660,6 @@ impl IntegrationRuntime {
                                 match self.load_existing_api_key(&key_id).await {
                                     Ok(Some(rec)) => Some(rec),
                                     Ok(None) => {
-                                        // Same answer the delegated panel PATCH gives for an unknown key.
                                         return json_response(
                                             StatusCode::NOT_FOUND,
                                             &json!({ "ok": false, "error": { "message": "api key not found" } }),
@@ -3846,7 +3711,6 @@ impl IntegrationRuntime {
                     raw_body_bytes
                 };
 
-                // 6. Execute in-process delegation to `vm2-panel` router
                 let (status, body) = self
                     .run_delegated(
                         &method,
@@ -3866,9 +3730,6 @@ impl IntegrationRuntime {
                     self.invalidate_read_cache();
                 }
 
-                // P2-3: Uncached owner-scoped GETs on covered list routes MUST still share the
-                // exact `?fields=...` projection, weak ETag, `If-None-Match` (304), and gzip/br
-                // renderer used by cached list GETs.
                 if method == HttpMethod::GET && CACHED_LIST_PATHS.contains(&panel_path.as_str()) {
                     return self
                         .render_projected_list_response(
@@ -3940,7 +3801,6 @@ impl IntegrationRuntime {
             let label = if age < READ_CACHE_FRESH_MS {
                 "hit"
             } else {
-                // Stale-while-revalidate: at most one background rebuild per key.
                 drop(schedule_list(&self.read_cache, &key, false, false, load));
                 "stale"
             };
@@ -3986,8 +3846,6 @@ impl IntegrationRuntime {
                 ) && let Some(hit) = &existing
                     && now_ms().saturating_sub(hit.at_ms) < READ_CACHE_STALE_MS
                 {
-                    // A refreshed body may be cold on the wire. Only use an already prepared
-                    // variant of the same fields, without giving the fallback another budget.
                     return self
                         .render_list_entry(
                             hit,
@@ -4008,7 +3866,6 @@ impl IntegrationRuntime {
                 json_response(status, &body, req_headers, self.public_base_url.as_deref())
             }
             outcome => {
-                // A failed or still-running build keeps the last copy until it is stale-old.
                 if let (Some(hit), Some(age)) = (&existing, age_ms)
                     && now_ms().saturating_sub(hit.at_ms) < READ_CACHE_STALE_MS
                 {
@@ -4041,7 +3898,6 @@ impl IntegrationRuntime {
         }
     }
 
-    /// A cached list entry on the wire through its memoized `?fields=` variant.
     async fn render_list_entry(
         &self,
         entry: &CachedListEntry,
@@ -4102,7 +3958,6 @@ impl IntegrationRuntime {
             }
             return resp;
         }
-        // Apply `?fields=...` projection, compute weak ETag, honor `If-None-Match` -> 304, compress >1KB.
         let variant = match ListVariant::build_blocking(
             body,
             integration_fields_param(query),
@@ -4285,7 +4140,6 @@ pub(super) mod tests {
         let e = sanitize_api_key_write_body(&json!({ "name": "x" }), false, false, None)
             .expect_err("no stored key");
         assert_eq!(e.status, StatusCode::NOT_FOUND);
-        // keys:global does not need the stored key
         assert!(sanitize_api_key_write_body(&json!({ "name": "x" }), false, true, None).is_ok());
     }
 
@@ -4382,8 +4236,6 @@ pub(super) mod tests {
         (store, pool, cleanup)
     }
 
-    /// Production entry (`IntegrationRuntime::dispatch`) over a real migrated PG schema: a scoped
-    /// PATCH reads the stored key before delegating, and only non-scope edits reach the panel.
     #[tokio::test]
     async fn dispatch_reads_the_stored_key_before_a_scoped_patch() {
         let Some(base_url) = test_pg_url() else {
@@ -4555,7 +4407,6 @@ pub(super) mod tests {
         requests.extend((0..48).map(|_| dispatch(READ_CACHE_MAX_INFLIGHT)));
         let joined = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let key = format!("/api/panel/vms?x={READ_CACHE_MAX_INFLIGHT}");
-            // One registration plus all 48 waiting dispatch calls.
             while rt
                 .read_cache
                 .lock()
@@ -4652,27 +4503,21 @@ pub(super) mod tests {
 
     #[test]
     fn p2_1_cache_key_preserves_duplicate_param_value_order() {
-        // Distinct keys sort deterministically.
         assert_eq!(
             cache_key_for("/api/panel/vms", Some("b=1&a=2")),
             cache_key_for("/api/panel/vms", Some("a=2&b=1"))
         );
-        // Duplicate keys MUST preserve value order (`?a=2&a=1` != `?a=1&a=2`).
         let k1 = cache_key_for("/api/panel/vms", Some("a=2&a=1"));
         let k2 = cache_key_for("/api/panel/vms", Some("a=1&a=2"));
         assert_ne!(k1, k2, "duplicate parameter order must not be erased");
         assert_eq!(k1, "/api/panel/vms?a=2&a=1");
         assert_eq!(k2, "/api/panel/vms?a=1&a=2");
-        // `refresh` and `fields` remain excluded.
         assert_eq!(
             cache_key_for("/api/panel/vms", Some("refresh=1&fields=id&a=2&a=1")),
             "/api/panel/vms?a=2&a=1"
         );
     }
 
-    /// Blocker 1 (int-read-cache-v2 single flight): N concurrent callers of one list key, with
-    /// any mix of `?fields=` projections, share ONE delegated build; a caller that gives up does
-    /// not cancel it; and a write (`clear`) during a build keeps that older answer out of the cache.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn int_read_cache_v2_single_flight_collapses_concurrent_builds() {
         let cache = Arc::new(Mutex::new(IntegrationReadCache::new(true)));
@@ -4702,7 +4547,6 @@ pub(super) mod tests {
             joins.push(tokio::spawn(async move {
                 let f = rebuild_list(&c, &k, false, load).expect("registered");
                 if i % 8 == 0 {
-                    // A caller that gives up early (client timeout / disconnect).
                     let _ = tokio::time::timeout(std::time::Duration::from_millis(5), f).await;
                     None
                 } else {
@@ -4732,7 +4576,6 @@ pub(super) mod tests {
             "the build filled the cache"
         );
 
-        // A write while a build runs: the (older) answer must not be published.
         let slow = make(builds.clone());
         let f = rebuild_list(&cache, &key, false, slow).expect("registered");
         cache.lock().clear();
@@ -4882,7 +4725,6 @@ pub(super) mod tests {
         }
         tokio::task::yield_now().await;
         assert_eq!(wire.active.available_permits(), 0);
-        // Leave only one second for projection, compression and private rendering.
         tokio::time::advance(std::time::Duration::from_millis(READ_CACHE_WAIT_MS - 1_000)).await;
         let mut gzip = HeaderMap::new();
         gzip.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
@@ -4939,7 +4781,6 @@ pub(super) mod tests {
         })));
         assert!(futures_util::poll!(&mut requests).is_pending());
         tokio::task::yield_now().await;
-        // Two private/encoding jobs and exactly one shared projection are in the queue.
         assert_eq!(
             wire.outstanding.available_permits(),
             READ_CACHE_MAX_INFLIGHT - 3
@@ -4960,7 +4801,6 @@ pub(super) mod tests {
         assert!(
             matches!(futures_util::poll!(&mut required), std::task::Poll::Ready(r) if r.status() == StatusCode::GATEWAY_TIMEOUT)
         );
-        // Poll all 128 timers in one tick, independent of the test task's Tokio coop quota.
         let result = futures_util::poll!(tokio::task::unconstrained(&mut requests));
         let held_permits = wire.active.available_permits();
         release.send(()).unwrap();
@@ -5030,8 +4870,6 @@ pub(super) mod tests {
         );
     }
 
-    /// R25 P2-1: synchronized cold callers of one `?fields=` variant (and of one encoding) on a
-    /// multi-thread runtime project, serialize and compress exactly once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn r25_p2_1_concurrent_cold_callers_build_each_variant_and_encoding_once() {
         let entry = test_entry(big_env_list(400));
@@ -5041,7 +4879,6 @@ pub(super) mod tests {
             let (e, start) = (entry.clone(), Arc::clone(&start));
             joins.push(tokio::spawn(async move {
                 start.wait().await;
-                // Same canonical variant: `zz_*` are unknown, so they project to nothing.
                 let q = format!("fields=status,zz_{i}");
                 let v = e
                     .variant(
@@ -5133,9 +4970,6 @@ pub(super) mod tests {
         });
     }
 
-    /// R25 P1-3: `?fields=` is canonicalized against the fields the list has, variants are capped
-    /// per list, and arbitrary query pairs cannot grow the cache past its entry cap; expired lists
-    /// are swept.
     #[tokio::test]
     async fn r25_p1_3_thousand_distinct_queries_and_field_sets_stay_bounded() {
         let known = Some(BTreeSet::from(["id".to_owned(), "status".to_owned()]));
@@ -5165,7 +4999,6 @@ pub(super) mod tests {
             1,
             "1,000 unknown-field combos share one variant"
         );
-        // Distinct real field sets: count-capped (LRU).
         let entry = test_entry(json!({ "ok": true, "data": { "items": (0..40).map(|i| {
             let mut m = Map::new();
             for k in 0..12 { m.insert(format!("f{k}"), json!(i)); }
@@ -5201,7 +5034,6 @@ pub(super) mod tests {
             );
         }
 
-        // Distinct query pairs: entry count capped (LRU), expired lists swept.
         let cache = Arc::new(Mutex::new(IntegrationReadCache::new(true)));
         for i in 0..1000u64 {
             let key = cache_key_for("/api/panel/vms", Some(&format!("x={i}")));
@@ -5231,7 +5063,6 @@ pub(super) mod tests {
         assert!(cache.entries.is_empty(), "expired lists are swept on read");
     }
 
-    /// R25 P1-3: a variant larger than one list's byte budget is answered but not kept.
     #[tokio::test]
     async fn r25_p1_3_oversized_variant_is_served_but_not_retained() {
         let entry = test_entry(Value::String("x".repeat(READ_CACHE_MAX_ENTRY_BYTES)));
@@ -5253,7 +5084,6 @@ pub(super) mod tests {
         )
     }
 
-    /// R25 P1-2: a build that panics unregisters itself on unwind; the next caller rebuilds.
     #[tokio::test]
     async fn r25_p1_2_panicking_build_unregisters_and_the_retry_succeeds() {
         let cache = Arc::new(Mutex::new(IntegrationReadCache::new(true)));
@@ -5276,8 +5106,6 @@ pub(super) mod tests {
         assert!(cache.lock().entries.contains_key(&key));
     }
 
-    /// R25 P1-2: a hung build is bounded by its own deadline (not only its waiters'), drops the
-    /// delegated future, unregisters, and the retry succeeds.
     #[tokio::test(start_paused = true)]
     async fn r25_p1_2_hung_build_times_out_internally_and_the_retry_succeeds() {
         struct Dropped(Arc<std::sync::atomic::AtomicBool>);
@@ -5297,7 +5125,6 @@ pub(super) mod tests {
                 unreachable!()
             })
         };
-        // The only waiter gives up early; nobody else ever polls the shared future.
         let f = rebuild_list(&cache, &key, false, hang).unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(10), f)
@@ -5321,8 +5148,6 @@ pub(super) mod tests {
         assert_eq!(body["data"]["vms"][0]["id"], "fresh");
     }
 
-    /// R25 P1-2: `refresh=1` never joins a build registered before it, a late pre-refresh build
-    /// cannot overwrite the refreshed copy, and concurrent refreshes share one build.
     #[tokio::test(start_paused = true)]
     async fn r25_p1_2_refresh_does_not_join_or_get_overwritten_by_a_pre_refresh_build() {
         use std::sync::atomic::AtomicUsize;
@@ -5387,7 +5212,6 @@ pub(super) mod tests {
         assert!(cache.lock().lookup("key", now_ms()).is_none());
     }
 
-    /// R25 P1-3: at most [`READ_CACHE_MAX_INFLIGHT`] distinct keys build at once.
     #[tokio::test(start_paused = true)]
     async fn r25_p1_3_concurrent_distinct_loads_are_capped() {
         let cache = Arc::new(Mutex::new(IntegrationReadCache::new(true)));
@@ -5442,7 +5266,6 @@ pub(super) mod tests {
         assert_eq!(items[0], json!({ "id": "vm-1" }));
         assert_eq!(items[1], json!({ "id": "vm-2" }));
 
-        // Verify weak ETag + If-None-Match 304 parity using the shared renderer.
         let raw_bytes = serde_json::to_vec(&projected).unwrap();
         let hash = sha256_hex(&raw_bytes);
         let etag = format!("W/\"{}\"", &hash[..22.min(hash.len())]);

@@ -59,7 +59,6 @@ use vm2_schedcfg::gate::{
 use vm2_schedcfg::telemetry::{BatchLive, LiveCtx, ProxyView, SlotGate, SlotLive};
 use vm2_schedcfg::{BuildOutput, ManifestFsHandle, TopologyInput, drift};
 
-/// Lightweight operational observability payload served at `GET /internal/v1/gateway/stats`.
 #[derive(Clone, Debug, Serialize)]
 pub struct GatewayStatsResponse {
     pub ok: bool,
@@ -87,15 +86,11 @@ pub struct GatewayStatsResponse {
     pub log_queue_depth: usize,
     pub log_inflight: usize,
     pub billing_pending: usize,
-    /// Finished requests which are not charged yet. Counts only requests with a hold.
     pub billing_uncharged_requests: usize,
-    /// All bills in memory, also those which are charged and only wait for
-    /// their cache refresh.
     pub billing_staged_bills: usize,
     pub background_tasks: Vec<&'static str>,
 }
 
-/// In-memory stats collector served by the HTTP gateway.
 #[derive(Clone)]
 pub struct GatewayStatsCollector {
     pub engine: Arc<SchedulerEngine>,
@@ -155,14 +150,12 @@ impl GatewayStatsCollector {
     }
 }
 
-/// Per-slot failure details reported during `POST /internal/v1/spec/reload` CRAG fanout.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CragSlotReloadFailure {
     pub vm_id: String,
     pub error: String,
 }
 
-/// Summary of CRAG UDS `POST /internal/v1/spec/reload` fanout across active slots.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CragSlotReloadSummary {
     pub attempted: usize,
@@ -170,7 +163,6 @@ pub struct CragSlotReloadSummary {
     pub failed: Vec<CragSlotReloadFailure>,
 }
 
-/// JSON response payload served by `POST /internal/v1/spec/reload`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SpecReloadApiResponse {
     pub ok: bool,
@@ -184,8 +176,6 @@ pub struct SpecReloadApiResponse {
     pub crag_slots: CragSlotReloadSummary,
 }
 
-/// Validate and parse the optional JSON body for `POST /internal/v1/spec/reload`.
-/// Accepts empty body, `{}`, or `{"path": "<path>"}` and rejects unknown keys or `..` traversal.
 pub fn parse_spec_reload_request_body(bytes: &[u8]) -> Result<Option<PathBuf>, String> {
     let trimmed = bytes
         .iter()
@@ -230,7 +220,6 @@ pub fn parse_spec_reload_request_body(bytes: &[u8]) -> Result<Option<PathBuf>, S
     }
 }
 
-/// Coordinates fail-closed 3-tier `SpecRegistry` reload + active CRAG slot UDS reload fanout.
 #[derive(Clone)]
 pub struct SpecReloadCoordinator {
     pub registry: Arc<SpecRegistry>,
@@ -258,10 +247,6 @@ impl SpecReloadCoordinator {
         self
     }
 
-    /// Reload `SpecRegistry` fail-closed across the 3 tiers and push `POST /internal/v1/spec/reload`
-    /// to every active CRAG slot over its UDS socket. Verifies each slot's returned `ok`,
-    /// `spec_revision`, and `protocol_spec_sha256` against the gateway's active spec, and never
-    /// reports `ok: true, reloaded: true` when an explicit override fails or any slot reload fails.
     pub async fn reload_and_fanout(&self, override_path: Option<&Path>) -> SpecReloadApiResponse {
         let outcome = self.registry.reload_with_override_path(override_path);
         if outcome.explicit_override_failed {
@@ -396,7 +381,6 @@ fn watched_spec_paths(project_root: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// Spawn a graceful background watcher polling spec override & cloud spec files for hot-reload.
 pub fn spawn_spec_hot_reload_watcher(
     project_root: PathBuf,
     coordinator: SpecReloadCoordinator,
@@ -444,9 +428,6 @@ pub fn spawn_spec_hot_reload_watcher(
     })
 }
 
-/// Production `reqwest::Client` implementation of [`JevHttpTransport`] injected into
-/// [`RemoteHttpJevClassifier`] so `UnifiedPreDispatchGate` Stage 5 runs live `/v1/systemone`
-/// and prescreen classification instead of `NoopJevClassifier`.
 #[derive(Clone, Debug)]
 pub struct ReqwestJevTransport {
     client: reqwest::Client,
@@ -487,6 +468,13 @@ impl JevHttpTransport for ReqwestJevTransport {
             }
         })?;
         let status = resp.status().as_u16();
+        let request_id = resp
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .map(str::to_owned);
         let bytes = resp.bytes().await.map_err(|e| {
             if e.is_timeout() {
                 JevTransportError::Timeout
@@ -497,12 +485,11 @@ impl JevHttpTransport for ReqwestJevTransport {
         Ok(JevHttpResponse {
             status,
             body: bytes.to_vec(),
+            request_id,
         })
     }
 }
 
-/// Refresh the 3-layer [`PriceCatalog`] from DB `settings['model_price_overrides']` and
-/// `settings['price_catalog_modelsdev']` (graceful no-op if tables/rows are absent).
 pub async fn refresh_price_catalog_from_db(
     store: &SchedulerPersistenceStore,
     catalog: &PriceCatalog,
@@ -520,8 +507,6 @@ pub async fn refresh_price_catalog_from_db(
     }
 }
 
-/// Refresh [`ClusterDirectDialer`] target table from DB `cluster_node_direct_links`
-/// (decrypting `enc:v1:...` tokens via `VM2API_DB_SECRET` / `KIN_DB_SECRET`).
 pub async fn refresh_cluster_direct_links_from_db(
     store: &SchedulerPersistenceStore,
     dialer: &ClusterDirectDialer,
@@ -558,15 +543,7 @@ pub async fn refresh_cluster_direct_links_from_db(
     count
 }
 
-/// Sync operational VM readiness facts from `RuntimeViewStore` (`vms/*.json`) into
-/// `SchedulerEngine` using `TelemetrySource::ControlPlane` so Rust dataplane-owned
-/// quota/busy/auth_dead telemetry is never clobbered.
-///
-/// Once a control-plane bootstrap has been applied (`engine.is_control_plane_bootstrapped()`), it
-/// owns live `schedulable=true` and `plan_tier` evaluation: disk sync only enforces explicit
-/// hard-down states (`!vm.schedulable`, stopped/error/dead/disabled/creating, or explicit
-/// `proxy_ready=false`) and never resurrects a gated unschedulable VM or clobbers
-/// `proxy_ready=true` on VMs using managed `proxy_id` egress.
+/// After control-plane bootstrap, disk sync only enforces hard-down states and never resurrects gated VMs.
 pub fn sync_runtime_vm_telemetry(
     fleet: &dyn FleetSnapshotStore,
     engine: &SchedulerEngine,
@@ -630,9 +607,6 @@ pub fn sync_runtime_vm_telemetry(
         .updated
 }
 
-/// Hydrate or refresh [`SchedulerEngine`] topology directly from PG18 (`scheduler_pools`,
-/// `scheduler_pool_members`, `proxies`) + [`FleetSnapshotStore`] while no control-plane bootstrap
-/// (`/internal/v1/bootstrap`) has been applied. Returns `false` immediately once `is_control_plane_bootstrapped()`.
 pub async fn refresh_topology_from_db(
     store: &SchedulerPersistenceStore,
     fleet: &dyn FleetSnapshotStore,
@@ -690,10 +664,6 @@ pub(crate) fn should_wake_metadata_sync(prefixes: &[String]) -> bool {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Authoritative scheduler topology controller
-// ---------------------------------------------------------------------------
-
 const RUST_TOPOLOGY_TICK_INTERVAL: Duration = Duration::from_secs(2);
 const TELEMETRY_FULL_HEARTBEAT_MS: u64 = 45_000;
 const AUTO_TIER_CHECK_INTERVAL_MS: u64 = 30_000;
@@ -704,9 +674,7 @@ const HANDOVER_LOAD_MAX_AGE_MS: u64 = 15_000;
 const DEFAULT_GEMINI_HOST_SOCKET: &str = "/run/vm2api-gemini/control.sock";
 const DEFAULT_GEMINI_HOST_LIST_TIMEOUT_MS: u64 = 10_000;
 const MIN_GEMINI_HOST_LIST_TIMEOUT_MS: u64 = 500;
-/// Cap max `/list` timeout at 15s (combined with freshness reuse + 5s promotion budget,
-/// concurrent background tick + `SIGUSR2` promotion always finishes well inside `bg-deploy.sh`'s
-/// 40s activation window).
+/// Cap `/list` timeout at 15s so background tick + `SIGUSR2` promotion fit inside `bg-deploy`'s 40s window.
 const MAX_GEMINI_HOST_LIST_TIMEOUT_MS: u64 = 15_000;
 const PROMOTION_GEMINI_HOST_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 const GEMINI_HOST_LIST_FRESH_TTL: Duration = Duration::from_secs(5);
@@ -714,10 +682,8 @@ const GEMINI_HOST_LIST_RETRY_MIN_MS: u64 = 5_000;
 const GEMINI_HOST_LIST_RETRY_MAX_MS: u64 = 60_000;
 #[cfg(unix)]
 const GEMINI_HOST_LIST_MAX_BYTES: usize = 16 * 1024 * 1024;
-// Cover a slow account check, but never keep renewing a disconnected host's inventory.
 const GEMINI_HOST_LIST_MAX_AGE: Duration = Duration::from_secs(60);
 
-/// `std::fs` implementation of `vm2_schedcfg::ManifestFs` for CRAG manifest capability lookup.
 #[derive(Clone, Copy, Debug, Default)]
 struct StdManifestFs;
 
@@ -737,8 +703,6 @@ impl ManifestFs for StdManifestFs {
     }
 }
 
-/// `#lastPushedTelemetryByKey` + `#lastFullTelemetryPushAt` (scheduler-runtime.mjs:4709-4766):
-/// 2s diff dedup + 45s full heartbeat + full push on config sync or node removal.
 #[derive(Default)]
 struct PushedTelemetryState {
     by_key: HashMap<String, String>,
@@ -837,21 +801,13 @@ enum GeminiHostListFetch {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GeminiFetchPolicy {
-    /// Background tick or startup: fetch unless in failure backoff.
     Normal,
-    /// Drift rebuild or config retry: reuse cached view if freshly loaded within
-    /// `GEMINI_HOST_LIST_FRESH_TTL`, and NEVER violate active failure backoff.
     ReuseIfFresh,
-    /// Scheduled host retry, after its backoff expired.
     ForceRetryProbe,
-    /// Standby promotion (`SIGUSR2`): reuse cached view if freshly loaded within
-    /// `GEMINI_HOST_LIST_FRESH_TTL`, respect active failure backoff, and cap any fresh probe
-    /// timeout to `PROMOTION_GEMINI_HOST_LIST_TIMEOUT`.
     Promotion,
 }
 
-/// Independent normal config retry state (`P1-2`): strictly separated from Gemini host probe
-/// backoff so a pending config rebuild can NEVER be starved by ongoing Gemini `/list` errors.
+/// Kept separate from Gemini host backoff so config retries are never starved by `/list` errors.
 #[derive(Clone, Copy, Debug, Default)]
 struct ConfigRetryState {
     dirty: bool,
@@ -891,20 +847,11 @@ enum GeminiRefresh {
     AwaitingInventory,
 }
 
-/// Retains the last authoritative Gemini host `/list` snapshot across transient `control.sock`
-/// failures (timeout, refused, IO/HTTP/JSON error) with bounded exponential backoff, matching
-/// legacy Node `GeminiScheduler.listEnvironments()` so high-density Gemini nodes are never
-/// wiped out of `SchedulerEngine` on a slow `/list` reply.
-///
-/// Socket removal or a valid empty list clears the environments immediately. Transient
-/// failures never extend the upstream inventory's maximum age.
 #[derive(Clone, Debug, Default)]
 struct GeminiHostCache {
     refresh: GeminiRefresh,
     deferred_post_mutation: bool,
     inventory: GeminiHostInventory,
-    // Only remember whether this host served environments. Socket removal
-    // still revokes every grant, and an authoritative empty list clears this.
     had_environments: bool,
     last_loaded_at: Option<tokio::time::Instant>,
     next_retry_at_ms: u64,
@@ -953,7 +900,6 @@ impl GeminiHostCache {
     fn cached_view(&mut self) -> Option<Arc<GeminiHostListView>> {
         let view = self.inventory.resolve(None, tokio::time::Instant::now());
         if view.is_none() && self.next_retry_at_ms > 0 {
-            // Expiry can happen on a skipped probe. Keep an earlier deadline intact.
             self.next_retry_at_ms = self
                 .next_retry_at_ms
                 .min(current_epoch_ms().saturating_add(GEMINI_HOST_LIST_RETRY_MIN_MS));
@@ -966,7 +912,6 @@ impl GeminiHostCache {
             .then_some((self.next_retry_at_ms, self.backoff_ms))
     }
 
-    /// Apply a `fetch_gemini_host_list` outcome, returning `(effective_view, transient_stage, retry_schedule)`.
     fn apply_fetch(
         &mut self,
         fetch: GeminiHostListFetch,
@@ -1052,8 +997,7 @@ struct PgGatherError {
 }
 
 impl PgTopologyReads {
-    /// Exhaustively validate every PG topology query fail-closed (no `.ok()` / `.unwrap_or_default()`
-    /// fallback). Adding a new field to `PgTopologyReads` without handling it here is a compile error.
+    /// Exhaustively validate every PG topology read fail-closed (missing fields fail to compile).
     fn try_into_validated(self) -> Result<ValidatedPgTopologyReads, (&'static str, String)> {
         let Self {
             openai_degraded_res,
@@ -1259,7 +1203,6 @@ impl GeminiHostInventory {
         now: tokio::time::Instant,
     ) -> Option<Arc<GeminiHostListView>> {
         if let Some(view) = fetched {
-            // A successful empty list is authoritative, including after the last slot is removed.
             self.last = Some((now, Arc::new(view)));
         } else if let Some((at, _)) = &self.last {
             if now.duration_since(*at) >= GEMINI_HOST_LIST_MAX_AGE {
@@ -1290,7 +1233,6 @@ struct GatheredTopology {
     gemini_inventory_stale: bool,
     gemini_inventory_unavailable: bool,
     gemini_host_profiles: HashMap<String, Arc<gateway_store::GeminiEnvHostProfile>>,
-    /// Whether `input.codex_runtime` was read (an empty map then means no rows).
     codex_runtime_read: crate::codex_cooldown_revalidation::RuntimeRows,
 }
 
@@ -1608,9 +1550,7 @@ fn project_gemini_envs_from_host(
     vm2_schedcfg::gemini_envs::list_environments(&host.environments, &pctx)
 }
 
-/// Intersect rule tokens, not the models that happen to match a prefix today. In
-/// particular a shorter prefix accepted by an old rule may itself admit siblings.
-/// An empty intersection of two finite lists cannot be encoded as `[]` (allow all).
+/// Intersect rule tokens directly; an empty intersection cannot be encoded as `[]` (allow all).
 fn restrict_gemini_pool(pool: &mut PoolConfig, old: &PoolConfig) -> bool {
     if !old.enabled
         || !pool.enabled
@@ -1649,8 +1589,6 @@ fn restrict_gemini_pool(pool: &mut PoolConfig, old: &PoolConfig) -> bool {
     true
 }
 
-/// Compare against what admission could actually see, not the raw PG build used
-/// for drift detection. Each failed refresh starts from the last restricted graph.
 fn restrict_stale_gemini(snap: &mut ConfigSnapshot, previous: &IndexedSnapshot) {
     let mut retained = HashSet::new();
     for node in &mut snap.nodes {
@@ -1661,8 +1599,6 @@ fn restrict_stale_gemini(snap: &mut ConfigSnapshot, previous: &IndexedSnapshot) 
             node.enabled = false;
             continue;
         };
-        // Removing a peer changes the model union and can turn a finite list into
-        // a wildcard. A successful telemetry-only tick may supersede the config.
         node.model_allowlist = previous
             .get_node_rt(&node.node_key)
             .and_then(|rt| {
@@ -1730,12 +1666,6 @@ fn restrict_stale_gemini(snap: &mut ConfigSnapshot, previous: &IndexedSnapshot) 
     }
 }
 
-/// Authoritative Rust scheduler topology & telemetry controller (`KIN_SCHEDULER_TOPOLOGY_OWNER=rust`).
-///
-/// Builds `ConfigSnapshot` via `vm2_schedcfg::build_config_snapshot` (all 4 node types + 5 virtual
-/// pools + PG 031/032 + `credential_health` + `gemini_turn_bindings`), pushes monotonically
-/// versioned snapshots to `SchedulerEngine::sync_config`, preserves `GoogleAiPlanStore` overlays,
-/// and runs the 2s 238-node-gate diff telemetry + 45s heartbeat + `drift::detect` loop.
 #[derive(Clone)]
 struct RustTopologyController {
     inner: Arc<RustTopologyInner>,
@@ -1796,8 +1726,6 @@ impl RustTopologyController {
         let slot_env = SlotEnv::from_process();
         let run_root = slot_env.trimmed("KIN_SLOT_RUN_ROOT");
         let initial_ver = engine.config_snapshot().config_version();
-        // Embedded callers may have already supplied a complete bootstrap. A failed
-        // gather installs nothing, so that graph can continue serving until replacement.
         if !engine.is_control_plane_bootstrapped() || !engine.health().bootstrapped {
             engine.begin_startup_hydration();
         }
@@ -1868,8 +1796,7 @@ impl RustTopologyController {
         let should_fetch_gemini = {
             let mut cache = self.inner.gemini_host.lock();
             if cache.refresh == GeminiRefresh::Requested {
-                // Consume the one-shot bypass before awaiting I/O. A second mutation
-                // during the fetch must invalidate even a successful older response.
+                // Consume bypass before awaiting I/O so a concurrent mutation invalidates the older response.
                 cache.refresh = GeminiRefresh::AwaitingInventory;
                 cache.last_loaded_at = None;
                 true
@@ -1925,8 +1852,7 @@ impl RustTopologyController {
             external_in_flight: Map::new(),
         });
 
-        // Resolve Gemini host snapshot FIRST so any `/list` probe result (success or transient
-        // error) updates cache freshness and backoff even when PG metadata fails in the same cycle.
+        // Resolve Gemini host snapshot first so `/list` updates cache/backoff even if PG reads fail.
         let (
             gemini_host_opt,
             gemini_inventory_stale,
@@ -1958,8 +1884,6 @@ impl RustTopologyController {
                 }
                 None => (cache.cached_view(), cache.pending_retry()),
             };
-            // Defer once per publication. Without a view we still need to revoke
-            // expired grants, even if another mutation races every /list.
             let raced = cache.refresh == GeminiRefresh::Requested;
             if raced && !cache.deferred_post_mutation {
                 cache.deferred_post_mutation = true;
@@ -1969,8 +1893,7 @@ impl RustTopologyController {
                     now_u64,
                 });
             }
-            // Even a successful /list can include a new environment before its
-            // owner is visible to the parallel PG read. Never expand grants on that pair.
+            // A fresh `/list` can expose a new env before its owner is visible in the parallel PG read; never expand grants.
             let stale = resolved.1.is_some() || (raced && resolved.0.is_some());
             let unavailable =
                 resolved.0.is_none() && (resolved.1.is_some() || cache.had_environments);
@@ -1982,10 +1905,7 @@ impl RustTopologyController {
             )
         };
 
-        // Fail closed on ANY PG topology query error (including `daily_sessions_used` and
-        // `cluster_node_ids`) so we never synthesize `daily_sessions_used = Some(0)` over an
-        // existing baseline, clear offline cluster node status, re-own Gemini envs to
-        // `__platform__`, or re-enable `schedulable:false` envs.
+        // Fail closed on any PG error so we never synthesize `daily_sessions_used = 0` or mis-own Gemini envs.
         let pg = match pg_reads.try_into_validated() {
             Ok(pg) => pg,
             Err((failed_query, error)) => {
@@ -2039,7 +1959,6 @@ impl RustTopologyController {
         let daily_sessions_used = pg.daily_sessions_used;
         let cluster_node_ids = pg.cluster_node_ids;
 
-        // Collect engine live 7d resets for auto-tier fallback (in-process, zero IPC).
         let live_snap = self.inner.engine.live_snapshot();
         let mut live_reset_7d_ms = HashMap::new();
         for node in &live_snap.nodes {
@@ -2048,8 +1967,6 @@ impl RustTopologyController {
             }
         }
 
-        // Project Gemini host environments through `vm2_schedcfg::gemini_envs::list_environments`
-        // against the validated PG metadata.
         let gemini_host_profiles: HashMap<String, Arc<gateway_store::GeminiEnvHostProfile>> =
             gemini_host_opt
                 .as_deref()
@@ -2073,9 +1990,7 @@ impl RustTopologyController {
             ipv6_enabled,
         );
         if gemini_inventory_stale {
-            // The host cache proves neither current membership nor permission to reopen.
-            // Delete removes the owner, preferences and PG pool memberships. Never infer
-            // a platform grant from a missing tenant row while the host is unavailable.
+            // Never infer a platform grant from a missing tenant row while Gemini host inventory is stale.
             let members: HashSet<_> = db_pools
                 .iter()
                 .filter_map(|pool| pool["members"].as_array())
@@ -2138,7 +2053,6 @@ impl RustTopologyController {
                 .load_codex_daily_images_used(&day_start_iso)
                 .await
             {
-                // The ledger names an account by the hash of its id.
                 Ok(used) => Some(
                     used.into_iter()
                         .filter_map(|(account, n)| {
@@ -2226,8 +2140,7 @@ impl RustTopologyController {
         fallback_dialer: Option<&ClusterDirectDialer>,
         registered_nodes: &HashSet<String>,
     ) -> DataPath {
-        // Reachability is per slot. A stored direct-link target cannot override a failed
-        // SSH link, dead relay or unhealthy gate reported by the cluster manager.
+        // Stored direct-link targets cannot override a failed SSH link, dead relay, or unhealthy gate.
         if let Some(cluster) = cluster {
             return data_path_of(cluster, vm);
         }
@@ -2239,8 +2152,6 @@ impl RustTopologyController {
         else {
             return DataPath::Local;
         };
-        // The gateway has no dialer here: at startup remote slots wait for attach_live_sources.
-        // Only a caller of `with_data_port` can supply one.
         let Some(dialer) = fallback_dialer else {
             return DataPath::Offline;
         };
@@ -2254,12 +2165,9 @@ impl RustTopologyController {
         }
     }
 
-    /// Hand every slot account to the data plane as the risk scope sees it. Runs on each tick,
-    /// because a plan can change without a config sync.
     fn publish_scope_accounts(&self, gathered: &GatheredTopology) {
         use vm2_panel::p5::{from_js, to_js};
         use vm2_review::jev::scope::{scope_account_from_gemini_env, scope_account_from_vm};
-        // A failed PG read stops the gather before it can replace the previous account view.
         let now = gathered.input.now_ms;
         let slots = gathered.raw_by_id.iter().filter_map(|(id, raw)| {
             let uuid = gathered.slot_account_uuids.get(id).map(String::as_str);
@@ -2286,8 +2194,6 @@ impl RustTopologyController {
             .set_scope_accounts(slots.chain(envs).collect());
     }
 
-    /// Hand the probed models of every Google account to the model list. While the host cannot be
-    /// read the last answer stays, so the list does not shrink with it.
     fn publish_gemini_models(&self, gathered: &GatheredTopology) {
         if gathered.gemini_inventory_stale {
             return;
@@ -2314,8 +2220,6 @@ impl RustTopologyController {
         self.inner.data_port.set_gemini_models(models.collect());
     }
 
-    /// Hand the runtime OS/home profile of every Gemini host environment (`POST /list`) to the
-    /// data plane. While the host cannot be read the last answer stays.
     fn publish_gemini_host_profiles(&self, gathered: &GatheredTopology) {
         if gathered.gemini_inventory_stale {
             return;
@@ -2345,12 +2249,10 @@ impl RustTopologyController {
         let pool_cfg = PoolCfg::from_routing(&gathered.input.routing);
         let live_ctx = LiveCtx {
             omit_dynamic_quota: true,
-            // Rust Gemini data plane does not yet natively poll/report CRAGGemini `/health`
-            // `runtime_max_concurrency`, `kernel_busy`, and `model_group_quotas`.
+            // Rust Gemini dataplane does not yet poll CRAGGemini `/health` concurrency/quotas natively.
             omit_gemini_dynamic: gathered.gemini_inventory_stale,
             pool: Some(pool_cfg),
         };
-        // A successful empty PG read means the last exit was removed. Query errors abort gather.
         let proxy_view = ProxyView {
             rows: &gathered.proxy_rows,
             ipv6_enabled: gathered.ipv6_enabled,
@@ -2470,16 +2372,14 @@ impl RustTopologyController {
             gemini_external: &gemini_external,
         };
         let batch = vm2_schedcfg::telemetry::build_telemetry_batch(&gathered.input, &batch_live);
-        // Serialize through engine publication so a newer plugin push cannot be overwritten
-        // between selecting this diff and applying it. No I/O under the lock.
+        // Serialize with engine publication (no I/O under lock) so a newer plugin push is not overwritten.
         let mut pushed = self.inner.pushed.lock();
         let to_push = pushed.select(batch, now_u64, diff);
         let mut nodes = Vec::with_capacity(to_push.len());
         let mut complete = true;
         for row in to_push {
             match serde_json::from_value::<NodeTelemetryUpdate>(row) {
-                // A stale heartbeat may revoke, but never clear a live gate, quota
-                // or authoritative model table. Handover load is read separately.
+                // Stale heartbeat may revoke, but never clear a live gate, quota, or authoritative model table.
                 Ok(update)
                     if gathered.gemini_inventory_stale
                         && update.node_key.starts_with("gemini_env:") =>
@@ -2505,7 +2405,6 @@ impl RustTopologyController {
             }
         }
         if !complete {
-            // select() recorded the raw rows. A failed row must be retried even if unchanged.
             pushed.reset();
             self.mark_config_dirty(now_u64);
         }
@@ -2566,9 +2465,7 @@ impl RustTopologyController {
             }
         };
         let now_u64 = gathered.input.now_ms as u64;
-        // P1-2: ONLY a pure Gemini host retry probe (when `!config_dirty`) may short-circuit
-        // before `build_config_snapshot` when Gemini is still transiently failing and nothing
-        // drifted. A pending `config_dirty` rebuild ALWAYS runs `build_config_snapshot`!
+        // Only a pure Gemini retry (`!config_dirty`) may short-circuit; pending `config_dirty` always rebuilds.
         let config_dirty = self.inner.config_retry.lock().dirty;
         if reason == "gemini_host_retry" && !config_dirty && gathered.gemini_inventory_stale {
             let prev = self.inner.last.lock().clone();
@@ -2595,8 +2492,7 @@ impl RustTopologyController {
             }
         };
         snap.gemini_inventory_unavailable = gathered.gemini_inventory_unavailable;
-        // Team members share chatgpt_account_id. As in batch import, conflicting
-        // known emails rule out a reimport without changing the quota or billing key.
+        // Conflicting known emails on shared `chatgpt_account_id` rule out reimport without altering quota keys.
         for node in &snap.nodes {
             if node.node_type == NodeType::CodexVm
                 && let Some(vm) = gathered.raw_by_id.get(node.node_id.as_str())
@@ -2631,9 +2527,6 @@ impl RustTopologyController {
             self.inner
                 .data_port
                 .routing_applied(gathered.routing_snapshot.clone());
-            // Quota is omitted from regular telemetry. Seed only newly configured or
-            // account-switched Codex slots so a failed initial sync, a later import,
-            // or an account switch recovers persisted quota readings.
             {
                 let current = self.inner.engine.config_snapshot();
                 seed_newly_configured_codex_slots(
@@ -2649,8 +2542,7 @@ impl RustTopologyController {
             self.inner
                 .version
                 .store(res.config_version, Ordering::Release);
-            // The persisted penalties and credential locks need the installed Codex grants.
-            // `last` is set only after hydration succeeds, including a late first config retry.
+            // Set `last` only after hydration succeeds so persisted penalties/locks apply to installed Codex grants.
             if first
                 && let Err(error) = self
                     .inner
@@ -2669,7 +2561,6 @@ impl RustTopologyController {
             let Some(updated) = self.push_telemetry(&gathered, false) else {
                 return false;
             };
-            // A tick can gather twice before it publishes. Keep any newer request pending.
             self.inner.gemini_host.lock().deferred_post_mutation = false;
             self.inner.config_retry.lock().clear();
             self.inner
@@ -2704,8 +2595,6 @@ impl RustTopologyController {
         let now_u64 = current_epoch_ms();
         let config_due = self.inner.config_retry.lock().is_due(now_u64);
         if config_due {
-            // P1-2: Normal config retry runs `build_config_snapshot` while respecting Gemini host
-            // backoff (reusing cached Gemini view rather than forcing an early `/list` probe).
             let _ = self
                 .sync_topology_locked("config_sync_retry", GeminiFetchPolicy::ReuseIfFresh)
                 .await;
@@ -2773,8 +2662,6 @@ impl RustTopologyController {
             None => None,
         };
         if let Some(reason) = drift_reason {
-            // P2-1: Drift rebuild reuses the fresh Gemini host view just fetched by `tick()`
-            // instead of issuing a second back-to-back `/list` probe in the same tick.
             let _ = self
                 .sync_topology_locked(reason, GeminiFetchPolicy::ReuseIfFresh)
                 .await;
@@ -2783,10 +2670,6 @@ impl RustTopologyController {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Codex Runtime PG Write-Behind (`P1-1`) & Per-Slot 401 OAuth Refresher (`P0-15`)
-// ---------------------------------------------------------------------------
 
 const CODEX_RUNTIME_QUEUE_CAPACITY: usize = 1024;
 const CODEX_RUNTIME_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
@@ -2797,19 +2680,12 @@ const CODEX_PER_SLOT_ROTATION_COALESCE_MS: u64 = 15_000;
 
 pub type CodexRuntimeTopologyTrigger = Arc<dyn Fn(&[&str]) + Send + Sync>;
 
-/// Cheap in-process invalidator for `vm2-panel`'s `slots.list_cache` when Codex write-behind
-/// persists updated quota/reset/cooldown state to `codex_slot_runtime`.
 pub type CodexRuntimeListCacheInvalidator = Arc<dyn Fn() + Send + Sync>;
 
-/// Control-plane consumer of passive Anthropic unified quota snapshots (#4016), attached once the
-/// in-process Rust control plane exists. Without it the snapshots
-/// only feed the scheduler engine, as before.
 pub type AnthropicQuotaSink = Arc<dyn Fn(AnthropicQuotaPersistEvent) + Send + Sync>;
 
 const ANTHROPIC_QUOTA_QUEUE_CAPACITY: usize = 4096;
 
-/// The dataplane hook: never blocks the response path; a full queue drops the snapshot (the next
-/// response of the slot carries a fresher one).
 pub(crate) fn build_anthropic_quota_persist_hook(
     tx: tokio::sync::mpsc::Sender<AnthropicQuotaPersistEvent>,
 ) -> AnthropicQuotaPersistHook {
@@ -2857,7 +2733,6 @@ pub(crate) fn seed_newly_configured_codex_slots(
     seeded
 }
 
-/// The credits object a passive reading persists (`fetched_at` in epoch ms).
 fn passive_credits_value(c: &gateway_upstream::quota_headers::CodexCreditsHeaders) -> Value {
     serde_json::json!({
         "has_credits": c.has_credits,
@@ -2881,10 +2756,6 @@ fn passive_credits_from_value(
     })
 }
 
-/// The window patch a passive event merges: its typed 5h / 7d fields (classified by window
-/// length by the passive parser, the same classification the scheduler node uses) under their
-/// canonical roles, dated by the event's own window time. A patch that files a non-standard
-/// window (24h, …) is merged as is. Non-window keys of `extra_patch` are kept.
 fn passive_window_patch(ev: &CodexRuntimePersistEvent) -> Map<String, Value> {
     let mut patch = ev.extra_patch.clone();
     patch.remove("codex_limited_until");
@@ -2894,8 +2765,7 @@ fn passive_window_patch(ev: &CodexRuntimePersistEvent) -> Map<String, Value> {
             Value::String(account.to_owned()),
         );
     }
-    // A previously coalesced batch already carries canonical windows with independent clocks.
-    // Rebuilding from the typed columns would advance both clocks to the last frame.
+    // A coalesced batch already holds per-window clocks; rebuilding from columns would skew both.
     if patch.keys().any(|key| {
         key.ends_with("_sampled_at") && vm2_schedcfg::codex_quota_record::is_window_key(key)
     }) {
@@ -2948,12 +2818,10 @@ fn passive_window_patch(ev: &CodexRuntimePersistEvent) -> Map<String, Value> {
     patch
 }
 
-/// The account key a passive event's reading belongs to (`None` = not known).
 fn passive_account(ev: &CodexRuntimePersistEvent) -> Option<&str> {
     scheduler_proto::codex_quota::quota_account(&ev.grant.account_key)
 }
 
-/// A standard window of a merged extra as the row columns hold it: `(used %, reset ms)`.
 fn extra_window_columns(extra: &Value, id: &str) -> (Option<f64>, Option<u64>) {
     let Some(w) = vm2_schedcfg::codex::codex_window_reading(extra, id) else {
         return (None, None);
@@ -2962,12 +2830,6 @@ fn extra_window_columns(extra: &Value, id: &str) -> (Option<f64>, Option<u64>) {
     (w.used_percent, reset)
 }
 
-/// Coalesce two passive events of one slot in the same write-behind batch under the one merge
-/// rule (#4649 review round 4): window by length and credits each by their own sample time, so
-/// two frames that file a window under different roles (P1-3) keep both windows; an account
-/// change within the batch drops the earlier account's fields. Non-window keys of the patch
-/// (`codex_limited_until`, the reached type, …) come from the later event; `limited_until`
-/// keeps the later deadline.
 pub(crate) fn merge_codex_runtime_event(
     target: &mut CodexRuntimePersistEvent,
     incoming: CodexRuntimePersistEvent,
@@ -3006,8 +2868,6 @@ pub(crate) fn merge_codex_runtime_event(
             carried: incoming.carried,
         },
     );
-    // A field keeps the carried flag and the node frame of whichever event supplied the merged
-    // value.
     for (i, applied) in merged.applied.into_iter().enumerate() {
         if applied {
             target.carried[i] = incoming.carried[i];
@@ -3016,7 +2876,6 @@ pub(crate) fn merge_codex_runtime_event(
     }
     let mut patch = merged.extra;
     if keep_metadata {
-        // The earlier-observed event's other keys do not replace the later one's.
         for (k, v) in &target.extra_patch {
             if !incoming.extra_patch.contains_key(k)
                 || vm2_schedcfg::codex_quota_record::is_window_key(k)
@@ -3130,12 +2989,10 @@ fn queue_codex_event(
         return;
     };
     ev.grant = current;
-    // The new owner wins even on a millisecond tie with the previous owner's queued frame.
     if let Some(held) = pending.get_mut(ev.vm_id.as_str())
         && ev.grant.resolve(&ev.vm_id, &held.grant).is_some()
     {
-        // Bind before building the held patch. Otherwise the merge sees a
-        // different owner and discards windows absent from this partial frame.
+        // Bind grant before building held patch so merge does not discard windows as another owner.
         held.grant.clone_from(&ev.grant);
         merge_codex_runtime_event(held, ev);
         return;
@@ -3154,7 +3011,6 @@ pub(crate) fn apply_queued_codex_event(
     bool,
     scheduler_proto::codex_quota::Applied,
 )> {
-    // Ownership may change while the batch waits for the PG lock.
     let current = current_codex_frame(engine, ev)?;
     owner.resolve(&ev.vm_id, &current)?;
     let mut resolved;
@@ -3172,8 +3028,6 @@ pub(crate) fn apply_queued_codex_event(
     ))
 }
 
-/// The write-behind committed `ev` at row revision `rev`, its `applied` fields landing: the node
-/// learns that the frames it took them from are now the committed row value (#4680 review P1-2).
 pub(crate) fn ack_committed_codex_event(
     engine: &SchedulerEngine,
     ev: &CodexRuntimePersistEvent,
@@ -3203,7 +3057,6 @@ pub(crate) fn apply_codex_runtime_event_to_record(
     (rec, changed)
 }
 
-/// [`apply_codex_runtime_event_to_record`], also returning which fields of the event landed.
 fn apply_codex_runtime_event_to_record_applied(
     existing: Option<vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord>,
     ev: &CodexRuntimePersistEvent,
@@ -3226,10 +3079,6 @@ fn apply_codex_runtime_event_to_record_applied(
     }
     crate::cp_routes::vm_codex::prepare_codex_runtime_row(&mut rec, passive_account(ev));
 
-    // The write-behind queue can drain after a newer explicit refresh committed: 5h, 7d and
-    // credits each land only when sampled after the row's value, under the one merge rule
-    // (#4649 review round 4). A window is identified by its length, not its role; a field the
-    // frame lacks keeps the row's; a frame of another account drops the row's fields first.
     let existing_window_ms =
         vm2_schedcfg::codex_quota_record::codex_reading_fields(Some(&rec.extra), None)
             .fields
@@ -3260,6 +3109,19 @@ fn apply_codex_runtime_event_to_record_applied(
     rec.used_7d_pct = u7;
     rec.reset_5h_at = r5.map(|ms| vm2_store::jscompat_local::iso_from_ms(ms as i64));
     rec.reset_7d_at = r7.map(|ms| vm2_store::jscompat_local::iso_from_ms(ms as i64));
+    if apply_window {
+        let roll_now =
+            scheduler_proto::codex_quota::clamp_sample_time(ev.observed_at_ms, writer_now_ms)
+                as f64;
+        rec.window_history = vm2_sched_helpers::dataplane::window::roll_codex_window_history(
+            rec.window_history.as_ref(),
+            rec.used_5h_pct,
+            rec.reset_5h_at.as_deref(),
+            rec.used_7d_pct,
+            rec.reset_7d_at.as_deref(),
+            roll_now,
+        );
+    }
     rec.credits = merged.credits;
     let credits_spendable_changed =
         apply_credits && prev_spendable != credits_value_is_spendable(rec.credits.as_ref());
@@ -3323,7 +3185,6 @@ fn apply_codex_runtime_event_to_record_applied(
     {
         rec.usage_updated_at = Some(observed_iso.clone());
     }
-    // Keep the row's modification watermark monotonic independently of quota sample times.
     if rec.updated_at.as_str() < observed_iso.as_str() {
         rec.updated_at = observed_iso;
     }
@@ -3357,8 +3218,7 @@ pub(crate) fn build_codex_runtime_persist_hook(
     Arc::new(move |ev: CodexRuntimePersistEvent| {
         if let Err(err) = tx.try_send(ev) {
             let dropped = err.into_inner();
-            // Carried fields may still have their own in-flight event. Release only
-            // this delta, and only if it is still the node's latest generation.
+            // Release only this delta if still the node's latest generation; carried fields keep their own events.
             engine.ack_codex_passive(
                 &format!("codex_vm:{}", dropped.vm_id),
                 &dropped.grant,
@@ -3374,7 +3234,6 @@ pub(crate) fn build_codex_runtime_persist_hook(
 #[cfg(test)]
 pub(crate) mod quota_pg_tests;
 
-/// `account` is the account key (`account_session_key`) whose refresh token produced `reason`.
 async fn persist_refresh_result_inner(
     store: vm2_store::Store,
     vm_id: String,
@@ -3435,28 +3294,40 @@ async fn flush_codex_runtime_batch(
     let mut batch_critical = false;
 
     for (vm_id, ev) in drained {
-        // Read, merge and write under the row lock: an official probe merging the same row
-        // in between is neither lost nor overwritten.
+        // Read, merge, and write under the row lock so concurrent official probes are never clobbered.
         let mut credits_changed = false;
         let mut applied = [false; 5];
+        let mut rolled_window = false;
         let merged = repo
             .merge_passive(&vm_id, &ev.grant, |existing, owner| {
-                // A pre-lock clock would rank writes committed during our wait as future.
+                // Sample clock inside lock; a pre-lock clock would rank concurrent commits as future.
                 let writer_now_ms = vm2_store.now_ms() as u64;
+                let before_hist = existing.as_ref().and_then(|r| r.window_history.clone());
                 let (next, changed, landed) =
                     apply_queued_codex_event(engine, existing, &ev, owner, writer_now_ms)?;
                 credits_changed = changed;
                 applied = landed;
+                rolled_window = !vm2_sched_helpers::dataplane::window::rolled_prev_windows(
+                    before_hist.as_ref(),
+                    next.window_history.as_ref(),
+                )
+                .is_empty();
                 Some(next)
             })
             .await;
         match merged {
             Ok(committed) => {
-                // Defer cache invalidation to the batch throttler below; publishing per-row
-                // emits `sched:` immediately and bypasses the 5s topology resync throttle.
+                // Defer invalidation to the batch throttler so per-row writes do not bypass the 5s topology throttle.
                 let Some(saved) = committed.into_parts().0 else {
                     continue;
                 };
+                if rolled_window {
+                    vm2_panel::slot_usage::spawn_seal_codex_runtime(
+                        vm2_store.clone(),
+                        saved.clone(),
+                        vm2_store.now_ms(),
+                    );
+                }
                 ack_committed_codex_event(
                     engine,
                     &ev,
@@ -3467,8 +3338,6 @@ async fn flush_codex_runtime_batch(
                 batch_critical |= ev.critical || credits_changed;
             }
             Err(e) => {
-                // This batch is terminal. Release only its own pending generations
-                // so a later seed can reconcile them without inventing a commit.
                 engine.ack_codex_passive(
                     &format!("codex_vm:{vm_id}"),
                     &ev.grant,
@@ -3647,7 +3516,7 @@ impl CodexPerSlotRefresher {
     pub(crate) fn slot_lock(&self, vm_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let key = vm_id.trim();
         if !self.locks.contains_key(key) && self.locks.len() >= CODEX_PER_SLOT_MAX_CACHED_SLOTS {
-            // Only evict idle per-slot locks (no active holder or waiter outside the map).
+            // Only evict idle per-slot locks with no active holder or waiter outside the map.
             self.locks.retain(|_, lock| Arc::strong_count(lock) > 1);
         }
         self.locks
@@ -3714,7 +3583,6 @@ impl CodexPerSlotRefresher {
             };
         }
 
-        // Capture pre-lock access token to detect concurrent rotation by another waiter.
         let (pre_lock_access, _) =
             Self::first_account_tokens(&read_codex_accounts(&self.project_root, vm_id));
 
@@ -3740,8 +3608,6 @@ impl CodexPerSlotRefresher {
         let (disk_access, refresh_token) = Self::first_account_tokens(&accounts);
         let now_ms = Self::now_ms();
 
-        // Singleflight coalesce: if another concurrent request rotated this slot while we waited
-        // (or within the coalesce window), reuse the rotated token without double-refreshing.
         if !disk_access.is_empty() && !pre_lock_access.is_empty() && disk_access != pre_lock_access
         {
             return CodexAccessRefreshOutcome::Rotated;
@@ -3772,7 +3638,6 @@ impl CodexPerSlotRefresher {
             };
         }
 
-        // The scheduler snapshot can be absent and does not carry the slot's node binding.
         let vm = vm2_slot::json_bridge::to_serde(&vm2_slot::jscompat_local::json::JsValue::Object(
             record,
         ));
@@ -3976,8 +3841,6 @@ impl CodexPerSlotRefresher {
     }
 }
 
-/// Fully wired production Rust dataplane runtime connecting all workspace crates and
-/// supervising every background task via a unified `tokio::sync::watch` cancellation channel.
 pub struct WiredGatewayRuntime {
     pub store: Arc<GatewayStore>,
     pub dataplane: GatewayDataPlane,
@@ -3987,8 +3850,6 @@ pub struct WiredGatewayRuntime {
     pub direct_dialer: Arc<ClusterDirectDialer>,
     pub agent_sessions: Arc<AgentSessionClient>,
     pub(crate) codex_per_slot_refresher: Arc<CodexPerSlotRefresher>,
-    /// The `claude-translation` plugin engine: the data plane writes through it, the panel
-    /// (`cp_wire::plugins`) loads and changes its settings.
     pub translation: Arc<gateway_translation::engine::Engine>,
     engine: Arc<SchedulerEngine>,
     vm2_risk_engine: Arc<Vm2RiskEngine>,
@@ -4056,9 +3917,7 @@ impl WiredGatewayRuntime {
             }
         };
 
-        // Establish authoritative topology & `self.nodes` behind the admission barrier
-        // BEFORE hydrating the 5 persisted scheduler tables (including `credential_health_states`)
-        // so credential locks, routing hints, and daily reset timezones apply immediately on restart.
+        // Sync authoritative topology behind the barrier BEFORE hydrating persisted tables so locks/hints apply on boot.
         let _ = refresh_price_catalog_from_db(&store.scheduler_store, &price_catalog).await;
         let _ = refresh_cluster_direct_links_from_db(&store.scheduler_store, &direct_dialer).await;
         let rust_topology_controller: Option<RustTopologyController> = if runs_topology_controller {
@@ -4182,7 +4041,6 @@ impl WiredGatewayRuntime {
         let codex_degraded_monitor: Arc<
             OnceLock<Arc<vm2_monitors::openai_degraded::OpenAiDegradedMonitor>>,
         > = Arc::new(OnceLock::new());
-        // Off until the panel settings say otherwise; the control plane loads them later.
         let translation = crate::cp_wire::plugins::new_translation_engine();
         translation.attach_store(Arc::new(crate::cp_wire::plugins::GatewaySentStore(
             Arc::clone(&store.cache),
@@ -4240,9 +4098,6 @@ impl WiredGatewayRuntime {
             "runtime_view_watcher",
         ];
 
-        // 0. With a topology controller, supervise the 2s diff telemetry + 45s heartbeat +
-        //    drift::detect loop (the initial startup snapshot is already synced before 5-table
-        //    hydration).
         let topology_resync_wake: Option<Arc<Notify>> =
             if let Some(controller) = rust_topology_controller.clone() {
                 let wake = Arc::new(Notify::new());
@@ -4265,8 +4120,6 @@ impl WiredGatewayRuntime {
                                 if *rx.borrow() {
                                     break;
                                 }
-                                // Coalesce rapid metadata invalidation bursts so topology sync
-                                // does not starve `gemini_host_list` or burn CPU rebuilding.
                                 tokio::select! {
                                     _ = rx.changed() => {
                                         if *rx.borrow() {
@@ -4293,7 +4146,6 @@ impl WiredGatewayRuntime {
                 None
             };
 
-        // 1. Billing write-behind batch flusher (always active).
         let billing_handle = store.auth.spawn_billing_flusher_with_shutdown(
             Duration::from_millis(250),
             256,
@@ -4319,7 +4171,6 @@ impl WiredGatewayRuntime {
         bg_tasks.push(("image_hold_recovery", reaper));
         task_names.push("image_hold_recovery");
 
-        // 1b. Protocol spec file hot-reload watcher (override & cloud CRAG spec).
         let spec_watcher = spawn_spec_hot_reload_watcher(
             cfg.project_root.clone(),
             spec_reload.clone(),
@@ -4329,7 +4180,6 @@ impl WiredGatewayRuntime {
         bg_tasks.push(("spec_hot_reload_watcher", spec_watcher));
         task_names.push("spec_hot_reload_watcher");
 
-        // 1c. Native 1.4 scheduler persistence flusher (1s interval + immediate admin-mutation wake, leader-only, ACK after DB commit).
         {
             let eng = Arc::clone(&engine);
             let sched_store = Arc::clone(&store.scheduler_store);
@@ -4387,9 +4237,6 @@ impl WiredGatewayRuntime {
             task_names.push("scheduler_persistence_flusher");
         }
 
-        // 1b'. Passive Anthropic unified quota snapshots → control-plane account book (#4016).
-        //      Events are applied in arrival order; the book's per-window timestamp guard keeps
-        //      late or out-of-order snapshots from replacing newer windows.
         {
             let sink = Arc::clone(&anthropic_quota_sink);
             let mut rx = shutdown_tx.subscribe();
@@ -4414,7 +4261,6 @@ impl WiredGatewayRuntime {
             task_names.push("anthropic_quota_write_behind");
         }
 
-        // 1b''. Passive real-time OpenAI Codex degradation observer → `openai-degraded` plugin.
         {
             let monitor_slot = Arc::clone(&codex_degraded_monitor);
             let mut rx = shutdown_tx.subscribe();
@@ -4464,7 +4310,6 @@ impl WiredGatewayRuntime {
             task_names.push("codex_degraded_passive_consumer");
         }
 
-        // 1c. Async throttled PG write-behind for Codex runtime headers (`P1-1`).
         {
             let quota_engine = Arc::clone(&engine);
             let vm2_store_bg = codex_vm2_store.clone();
@@ -4550,7 +4395,6 @@ impl WiredGatewayRuntime {
             task_names.push("codex_runtime_write_behind");
         }
 
-        // 1d. Native 1.2/1.3/1.4 metadata & telemetry syncer (5s timer + immediate cache invalidation wake).
         {
             let metadata_wake = Arc::new(Notify::new());
             {
@@ -4648,7 +4492,6 @@ impl WiredGatewayRuntime {
             task_names.push("metadata_telemetry_syncer");
         }
 
-        // 1e. Native 1.6 sideband observability flusher (500ms interval).
         {
             let obs = Arc::clone(&store.observability);
             let mut rx = shutdown_tx.subscribe();
@@ -4689,9 +4532,6 @@ impl WiredGatewayRuntime {
             task_names.push("observability_flusher");
         }
 
-        // 2. PG18 `LISTEN vm2api_cache_invalidate` dedicated auto-reconnecting listener.
-        //    When Redis Pub/Sub is configured, supervise it on-demand so healthy deployments
-        //    do not hold an idle PG connection (set `VM2API_PG_NOTIFY_ALWAYS=1` to force always-on).
         if cfg.db_driver == DbBackend::Postgres {
             if let Some(ref db_url) = cfg.database_url {
                 let redis_configured = cfg.redis_url.is_some();
@@ -4718,7 +4558,6 @@ impl WiredGatewayRuntime {
             }
         }
 
-        // 3. Redis 8 Pub/Sub invalidation subscriber (cache Redis) + dual-slot reconnect supervisor.
         if let Some(ref redis_url) = cfg.redis_url {
             let redis_sub = spawn_redis_invalidation_subscriber(
                 redis_url.clone(),
@@ -4759,8 +4598,6 @@ impl WiredGatewayRuntime {
         })
     }
 
-    /// Synchronously ensure topology & `self.nodes` are populated before hydration
-    /// (used prior to blue-green `SIGUSR2` standby promotion).
     pub async fn sync_topology_now(&self, reason: &str) -> Result<(), &'static str> {
         if let Some(ref controller) = self.rust_topology_controller {
             if !controller
@@ -4834,46 +4671,34 @@ impl WiredGatewayRuntime {
         })
     }
 
-    /// Trigger an immediate `vm2-schedcfg` topology + full telemetry resync (no-op in `node` mode).
     pub fn notify_topology_resync(&self) {
         if let Some(ref wake) = self.topology_resync_wake {
             wake.notify_one();
         }
     }
 
-    /// Attach live control-plane telemetry sources (`WorkerHealthCache`, `KernelFaults`,
-    /// `HostMemoryPressure`, `ClusterManager`) so the 238 node gate in `RustTopologyController`
-    /// reads real kernel health, faults, data path, and host memory pressure.
     pub fn attach_live_sources(&self, live: Arc<LiveSources>) {
         if let Some(ref controller) = self.rust_topology_controller {
             controller.attach_live_sources(live);
         }
     }
 
-    /// Borrow the process-wide `Vm2RiskEngine` (shared 16-lane `RiskWriter` + `RiskIndex`).
     pub fn vm2_risk_engine(&self) -> Arc<Vm2RiskEngine> {
         Arc::clone(&self.vm2_risk_engine)
     }
 
-    /// Borrow the topology-resync wake channel so control-plane mutations immediately trigger
-    /// an in-process `vm2-schedcfg` reload without polling lag.
     pub fn topology_resync_wake(&self) -> Option<Arc<Notify>> {
         self.topology_resync_wake.clone()
     }
 
-    /// Attach the control-plane topology trigger callback so `codex_runtime_write_behind`
-    /// can fire throttled `codex_slot_runtime` cache invalidation + topology resync (`P1-1`).
     pub fn attach_codex_runtime_topology_trigger(&self, trigger: CodexRuntimeTopologyTrigger) {
         let _ = self.codex_runtime_topology_trigger.set(trigger);
     }
 
-    /// Attach the control-plane consumer of passive Anthropic quota snapshots (#4016).
     pub fn attach_anthropic_quota_sink(&self, sink: AnthropicQuotaSink) {
         let _ = self.anthropic_quota_sink.set(sink);
     }
 
-    /// Attach the `openai-degraded` plugin monitor to receive passive real-time Codex
-    /// degradation observations from upstream responses.
     pub fn attach_codex_degraded_monitor(
         &self,
         monitor: Arc<vm2_monitors::openai_degraded::OpenAiDegradedMonitor>,
@@ -4881,8 +4706,6 @@ impl WiredGatewayRuntime {
         let _ = self.codex_degraded_monitor.set(monitor);
     }
 
-    /// Attach the panel `slots.list_cache` invalidator invoked whenever Codex write-behind
-    /// persists `codex_slot_runtime` updates (including within the topology resync throttle).
     pub fn attach_codex_runtime_list_cache_invalidator(
         &self,
         invalidator: CodexRuntimeListCacheInvalidator,
@@ -4890,7 +4713,6 @@ impl WiredGatewayRuntime {
         let _ = self.codex_runtime_list_cache_invalidator.set(invalidator);
     }
 
-    /// Manually flush scheduler persistence deltas and sideband observability buffers immediately.
     pub async fn flush_scheduler_and_observability(&self) -> usize {
         let _ = self.store.observability.flush().await;
         drain_and_persist_scheduler_state(
@@ -4905,7 +4727,6 @@ impl WiredGatewayRuntime {
         self.task_names.clone()
     }
 
-    /// Immediately signal cancellation, close store watchers, and abort supervised background tasks.
     pub fn stop_background_jobs(&mut self) {
         let _ = self.shutdown_tx.send(true);
         self.vm2_risk_engine.shutdown();
@@ -4915,14 +4736,11 @@ impl WiredGatewayRuntime {
         }
     }
 
-    /// Gracefully signal and stop all supervised background tasks and store watchers,
-    /// awaiting clean task exit up to `timeout` before aborting any stragglers.
     pub async fn stop_background_jobs_graceful(&mut self, timeout: Duration) {
         let _ = self.shutdown_tx.send(true);
         self.store.close_background_watchers();
 
         let mut tasks = std::mem::take(&mut self.bg_tasks);
-        // Runs next to the other tasks, so a slow write does not use up their time.
         let risk = Arc::clone(&self.vm2_risk_engine);
         tasks.push((
             "jev_usage_writer",
@@ -5082,9 +4900,7 @@ fn spawn_on_demand_pg_notify_listener(
     })
 }
 
-/// Whether this process may write scheduler state to PostgreSQL: the engine must not be in Standby and,
-/// when a blue-green handover coordinator exists, it must be the Leader. Both must hold: the engine role
-/// is what a Standby start / SIGUSR1 demotion sets, the handover role is what the flock decides.
+/// Both engine role and handover leader role must hold before writing scheduler state to PG.
 fn is_active_leader(eng: &SchedulerEngine, coord: &Option<Arc<HandoverCoordinator>>) -> bool {
     eng.role() != Role::Standby
         && coord
@@ -5176,7 +4992,6 @@ mod tests {
         assert!(cached.environments.is_empty());
     }
 
-    /// The write-behind's clock in these tests: after every sample time they use.
     const WRITER_NOW: u64 = 2_000_000_000_000;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -5195,13 +5010,11 @@ mod tests {
 
     #[test]
     fn day_key_follows_reset_timezone_across_local_and_utc_midnight() {
-        // 2026-12-17T16:00:00Z is 2026-12-18 00:00 in Asia/Shanghai.
         const LOCAL_MIDNIGHT: u64 = 1_797_523_200_000;
         const UTC_MIDNIGHT: u64 = LOCAL_MIDNIGHT + 8 * 3_600_000;
         let cases = [
             (LOCAL_MIDNIGHT - 1_000, "2026-12-17", "2026-12-17"),
             (LOCAL_MIDNIGHT, "2026-12-18", "2026-12-17"),
-            // 02:00 local: Node already writes 2026-12-18; UTC is still the day before.
             (LOCAL_MIDNIGHT + 2 * 3_600_000, "2026-12-18", "2026-12-17"),
             (UTC_MIDNIGHT - 1_000, "2026-12-18", "2026-12-17"),
             (UTC_MIDNIGHT, "2026-12-18", "2026-12-18"),
@@ -5275,25 +5088,21 @@ mod tests {
             },
         ));
 
-        // Healthy Redis: zero idle PG listener connections spawned.
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(spawns.load(Ordering::SeqCst), 0);
         assert_eq!(active.load(Ordering::SeqCst), 0);
         assert_eq!(invalidations.load(Ordering::SeqCst), 0);
 
-        // Redis outage / circuit open: activates fallback listener & flushes L1 once.
         redis_ok.store(false, Ordering::SeqCst);
         wait_for_count(&spawns, 1, Duration::from_secs(1)).await;
         wait_for_count(&active, 1, Duration::from_secs(1)).await;
         assert_eq!(invalidations.load(Ordering::SeqCst), 1);
 
-        // Redis recovers for 2 consecutive ticks: tears down child listener cleanly.
         redis_ok.store(true, Ordering::SeqCst);
         wait_for_count(&stops, 1, Duration::from_secs(1)).await;
         assert_eq!(active.load(Ordering::SeqCst), 0);
         assert_eq!(spawns.load(Ordering::SeqCst), 1);
 
-        // Second outage + outer shutdown tears down running child cleanly.
         redis_ok.store(false, Ordering::SeqCst);
         wait_for_count(&spawns, 2, Duration::from_secs(1)).await;
         wait_for_count(&invalidations, 2, Duration::from_secs(1)).await;
@@ -5532,7 +5341,6 @@ mod tests {
             }));
         }
 
-        // sync_runtime_vm_telemetry sees is_control_plane_bootstrapped() == false and marks VM schedulable!
         assert!(!engine.is_control_plane_bootstrapped());
         assert_eq!(sync_runtime_vm_telemetry(&fleet, &engine), 1);
 
@@ -5604,7 +5412,6 @@ mod tests {
             ..Default::default()
         });
 
-        // Simulate a pushed bootstrap -> control_plane_bootstrapped = true and refresh_topology_from_db becomes no-op.
         engine.bootstrap(BootstrapRequest {
             controller_epoch: CompactString::const_new("ep-node"),
             role: Role::Leader,
@@ -5631,9 +5438,6 @@ mod tests {
         }
     }
 
-    /// #4496: a WebSocket turn's stale handshake reading followed by its in-stream
-    /// `codex.rate_limits` frames must leave the `codex_slot_runtime` row on the frame reading,
-    /// keep window fields the partial frame lacks, and refresh `usage_updated_at`.
     #[test]
     fn codex_slot_runtime_row_takes_in_stream_frame_reading_over_stale_headers() {
         use gateway_upstream::codex_rate_limits::parse_codex_rate_limit_frame;
@@ -5659,7 +5463,6 @@ mod tests {
             t0,
         )
         .unwrap();
-        // The tap reports the merged turn reading after each frame.
         let mut turn = parse_codex_rate_limit_frame(
             None,
             r#"{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":41,"window_minutes":10080,"reset_at":1900600000},"secondary":{"used_percent":20,"window_minutes":300,"reset_at":1900018000}}}"#,
@@ -5691,7 +5494,6 @@ mod tests {
         )
         .unwrap();
 
-        // Same write-behind batch: events merge in arrival order before the row is written.
         let mut pending = header_ev;
         merge_codex_runtime_event(&mut pending, frame_ev_1);
         merge_codex_runtime_event(&mut pending, frame_ev_2);
@@ -5761,7 +5563,6 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Pure 429 (no quota/credits headers) even with a newer timestamp must NOT clear `oauth_revoked`.
         let mut h429 = HeaderMap::new();
         h429.insert(
             HeaderName::from_static("retry-after"),
@@ -5782,7 +5583,6 @@ mod tests {
         assert_eq!(row_429.refresh_error.as_deref(), Some("oauth_revoked"));
         assert_eq!(row_429.refresh_error_at.as_deref(), Some(err_iso.as_str()));
 
-        // 2. Event carrying only `limited_until_ms` must NOT clear `oauth_revoked`.
         let limited_only = CodexRuntimePersistEvent {
             vm_id: CompactString::const_new("vm-revoked"),
             observed_at_ms: err_ms + 5_000,
@@ -5799,7 +5599,6 @@ mod tests {
             Some(err_iso.as_str())
         );
 
-        // 3. Valid quota sample observed BEFORE `refresh_error_at` (stale telemetry) must NOT clear it.
         let stale_quota = CodexRuntimePersistEvent {
             vm_id: CompactString::const_new("vm-revoked"),
             observed_at_ms: err_ms - 1_000,
@@ -5815,7 +5614,6 @@ mod tests {
             Some(err_iso.as_str())
         );
 
-        // 4. Valid quota sample observed AT the exact same ms as `refresh_error_at` must NOT clear it.
         let equal_quota = CodexRuntimePersistEvent {
             vm_id: CompactString::const_new("vm-revoked"),
             observed_at_ms: err_ms,
@@ -5827,7 +5625,6 @@ mod tests {
         assert!(!critical_eq);
         assert_eq!(row_eq.refresh_error.as_deref(), Some("oauth_revoked"));
 
-        // 5. Valid quota sample observed strictly AFTER `refresh_error_at` MUST clear it and mark critical.
         let newer_quota = CodexRuntimePersistEvent {
             vm_id: CompactString::const_new("vm-revoked"),
             observed_at_ms: err_ms + 1,
@@ -5840,7 +5637,6 @@ mod tests {
         assert!(row_newer.refresh_error.is_none());
         assert!(row_newer.refresh_error_at.is_none());
 
-        // 6. Valid credits-only sample observed strictly AFTER `refresh_error_at` MUST clear it too.
         let newer_credits = CodexRuntimePersistEvent {
             vm_id: CompactString::const_new("vm-revoked"),
             observed_at_ms: err_ms + 2_000,
@@ -5871,14 +5667,10 @@ mod tests {
                 100,
             )))
         };
-        // Neither side is Standby: may persist; a missing coordinator (no blue-green) is fine.
         assert!(is_active_leader(&engine, &None));
         assert!(is_active_leader(&engine, &coord(GatewayRole::Leader)));
-        // Only the handover side says no: a Standby or Draining gateway must not persist.
         assert!(!is_active_leader(&engine, &coord(GatewayRole::Standby)));
         assert!(!is_active_leader(&engine, &coord(GatewayRole::Draining)));
-        // Only the engine side says no: Standby engine must not persist even when the handover says Leader
-        // or there is no coordinator at all.
         engine.set_role(Role::Standby);
         assert!(!is_active_leader(&engine, &None));
         assert!(!is_active_leader(&engine, &coord(GatewayRole::Leader)));
@@ -6085,7 +5877,6 @@ mod tests {
                 .with_token_url(format!("http://{addr}/oauth/token")),
         );
 
-        // A missing runtime snapshot must not turn a node's local exit into a direct POST.
         write_codex_accounts(&tmp_dir, "vm-node", &initial).unwrap();
         std::fs::write(
             tmp_dir.join("vms/vm-node.json"),
@@ -6128,7 +5919,6 @@ mod tests {
             Some("new_refresh_token_v2")
         );
 
-        // Revoked / reused refresh token -> GrantDead
         write_codex_accounts(&tmp_dir, "vm-revoked", &initial).unwrap();
         let revoked_refresher =
             CodexPerSlotRefresher::new(tmp_dir.clone(), Arc::new(EmptyFleet), None)
@@ -6184,7 +5974,6 @@ mod tests {
             assert_eq!(retry, Some((59_000 + delay, delay)));
         }
 
-        // An ordinary wake can expire the list in the middle of a long backoff.
         cache.inventory.last.as_mut().unwrap().0 = now - GEMINI_HOST_LIST_MAX_AGE;
         let start = current_epoch_ms();
         cache.next_retry_at_ms = start + 20_000;
@@ -6232,7 +6021,6 @@ mod tests {
         let mut cache = GeminiHostCache::default();
         let t0 = tokio::time::Instant::now();
 
-        // 1. Cold-start TransientError projects empty safely and schedules bounded retry.
         let (view0, stage0, retry0) =
             cache.apply_fetch(GeminiHostListFetch::TransientError("timeout"), 1_000, t0);
         assert!(view0.is_none());
@@ -6250,7 +6038,6 @@ mod tests {
         );
         assert!(envs0.is_empty());
 
-        // 2. Loaded(2 envs) updates cache and clears retry/backoff.
         let loaded_view = GeminiHostListView {
             environments: vec![make_env("g-1", "px-1"), make_env("g-2", "px-1")],
             payload_mode_subscription: false,
@@ -6265,15 +6052,12 @@ mod tests {
         assert!(!cache.should_fetch(6_001, t0, GeminiFetchPolicy::ReuseIfFresh));
         assert!(!cache.should_fetch(6_001, t0, GeminiFetchPolicy::Promotion));
 
-        // 3. TransientError after Loaded retains BOTH environments AND re-projects against updated
-        //    PG metadata (manual schedulable=false, owner change, proxy dead), with bounded backoff.
         let (view2, stage2, retry2) =
             cache.apply_fetch(GeminiHostListFetch::TransientError("timeout"), 10_000, t0);
         assert_eq!(view2.as_ref().map(|v| v.environments.len()), Some(2));
         assert_eq!(stage2, Some("timeout"));
         assert_eq!(retry2, Some((15_000, 5_000)));
         assert!(!cache.should_fetch(12_000, t0, GeminiFetchPolicy::Normal));
-        // Second consecutive error doubles backoff to 10s (bounded up to 60s).
         let (view2b, stage2b, retry2b) = cache.apply_fetch(
             GeminiHostListFetch::TransientError("http_status"),
             15_000,
@@ -6321,7 +6105,6 @@ mod tests {
         );
         assert_eq!(g2.get("proxy_ready").and_then(Value::as_bool), Some(false));
 
-        // 4. Legitimate Loaded(empty) replaces cached view authoritatively and clears backoff.
         let (view3, stage3, retry3) = cache.apply_fetch(
             GeminiHostListFetch::Loaded(GeminiHostListView {
                 environments: Vec::new(),
@@ -6335,7 +6118,6 @@ mod tests {
         assert_eq!(stage3, None);
         assert_eq!(retry3, None);
 
-        // 5. Re-load 2 envs, then SocketAbsent clears cache completely to None/empty.
         let _ = cache.apply_fetch(GeminiHostListFetch::Loaded(loaded_view), 30_000, t0);
         assert_eq!(cache.cached_view().map(|v| v.environments.len()), Some(2));
         let (view4, stage4, retry4) =
@@ -6359,14 +6141,12 @@ mod tests {
         ));
         std::fs::create_dir_all(&tmp).unwrap();
 
-        // 1. Nonexistent socket path -> SocketAbsent (not TransientError).
         let missing = tmp.join("missing.sock");
         assert_eq!(
             fetch_gemini_host_list_from(&missing, Duration::from_millis(500)).await,
             GeminiHostListFetch::SocketAbsent
         );
 
-        // 2. Unlistening (stale/closed) socket file -> TransientError("connect"), NOT SocketAbsent!
         let stale = tmp.join("stale.sock");
         {
             let _l = UnixListener::bind(&stale).unwrap();
@@ -6376,7 +6156,6 @@ mod tests {
             GeminiHostListFetch::TransientError("connect")
         );
 
-        // Helper to spawn a one-shot Unix HTTP server responding with `raw_response` after `delay`.
         async fn serve_once(sock: PathBuf, delay: Duration, raw_response: Vec<u8>) {
             let _ = std::fs::remove_file(&sock);
             let listener = UnixListener::bind(&sock).unwrap();
@@ -6393,7 +6172,6 @@ mod tests {
             });
         }
 
-        // 3. Valid HTTP 200 JSON with realistic 125-env payload -> Loaded(125 envs).
         let ok_sock = tmp.join("ok125.sock");
         let envs_125: Vec<Value> = (0..125)
             .map(|i| {
@@ -6432,7 +6210,6 @@ mod tests {
             other => panic!("expected Loaded(125 envs), got {other:?}"),
         }
 
-        // 4. Slow response beyond timeout -> TransientError("timeout").
         let slow_sock = tmp.join("slow.sock");
         serve_once(
             slow_sock.clone(),
@@ -6445,7 +6222,6 @@ mod tests {
             GeminiHostListFetch::TransientError("timeout")
         );
 
-        // 5. Non-200 HTTP (including 206 Partial Content and 503) -> TransientError("http_status").
         let err206_sock = tmp.join("err206.sock");
         serve_once(
             err206_sock.clone(),
@@ -6472,7 +6248,6 @@ mod tests {
             GeminiHostListFetch::TransientError("http_status")
         );
 
-        // 6. Malformed JSON -> TransientError("json_parse").
         let badjson_sock = tmp.join("badjson.sock");
         serve_once(
             badjson_sock.clone(),
@@ -6486,8 +6261,6 @@ mod tests {
             GeminiHostListFetch::TransientError("json_parse")
         );
 
-        // 7. HTTP 200 with missing `environments` array -> TransientError("invalid_payload")
-        //    (NEVER silently treated as authoritative empty!).
         let noenvs_sock = tmp.join("noenvs.sock");
         let body_noenvs = br#"{"ok":true}"#;
         let resp_noenvs = format!(
@@ -6502,7 +6275,6 @@ mod tests {
             GeminiHostListFetch::TransientError("invalid_payload")
         );
 
-        // 8. HTTP 200 with `ok: false` -> TransientError("host_error").
         let hosterr_sock = tmp.join("hosterr.sock");
         let body_hosterr = br#"{"ok":false,"environments":[]}"#;
         let resp_hosterr = format!(
@@ -6589,8 +6361,6 @@ mod tests {
             if let Some(error) = state.hydration_error {
                 return Err(error.into());
             }
-            // A healthy host inventory alone no longer grants admission. Seed the
-            // successful model tests that these topology fixtures assume.
             for key in engine.config_snapshot().raw.gemini_turn_bindings.keys() {
                 let result = engine.observe_health(scheduler_proto::HealthObserveRequest {
                     node_key: key.clone(),
@@ -6759,7 +6529,6 @@ mod tests {
             );
         }
 
-        // Transient host failure MUST preserve previously published profiles.
         port.state.lock().gemini_fetch = GeminiHostListFetch::TransientError("timeout");
         assert!(ctrl.sync_topology("retry").await);
         {
@@ -6803,7 +6572,6 @@ mod tests {
         });
         let (ctrl, engine) = make_test_controller(&tmp, Arc::clone(&port), 20);
 
-        // Initial healthy sync establishes tenant-a ownership and schedulable=false on g-disabled.
         assert!(ctrl.sync_topology("startup").await);
         let account = port.state.lock().scope_accounts["gemini_env:g-tenant"].clone();
         assert_eq!(account["id"], "g-tenant");
@@ -6833,8 +6601,6 @@ mod tests {
         assert_eq!(sched_of_node(&engine, "gemini_env:g-tenant"), Some(true));
         assert_eq!(sched_of_node(&engine, "gemini_env:g-disabled"), Some(false));
 
-        // Case A: Cached GeminiHostListView reused during `/list` transient error + PG `owners`
-        // returns Err -> MUST fail closed (NEVER materialize `__platform__`!), schedule config_dirty!
         {
             let mut st = port.state.lock();
             st.gemini_fetch = GeminiHostListFetch::TransientError("timeout");
@@ -6853,7 +6619,6 @@ mod tests {
             Some("tenant-a"),
             "P1-1: owners query failure must NEVER re-own cached tenant env to __platform__"
         );
-        // PG recovered first: withdraw the old grant until the host confirms the transfer.
         {
             let mut st = port.state.lock();
             st.owners_res = Ok(vec![
@@ -6868,8 +6633,6 @@ mod tests {
         assert!(snap2.config_version() > ver1);
         assert!(snap2.get_node("gemini_env:g-tenant").is_none());
 
-        // Case B: PG `gemini_slot_prefs` returns Err while cached Gemini view is reused ->
-        // MUST fail closed (NEVER silently re-enable `g-disabled`!), schedule config_dirty!
         let ver2 = snap2.config_version();
         {
             let mut st = port.state.lock();
@@ -6883,7 +6646,6 @@ mod tests {
             Some(false),
             "P1-1: prefs query failure must NEVER silently re-enable schedulable:false env"
         );
-        // Prefs recovers -> retry succeeds cleanly.
         {
             let mut st = port.state.lock();
             st.prefs_res = Ok(Some(serde_json::json!({
@@ -6895,7 +6657,6 @@ mod tests {
         assert!(!ctrl.inner.config_retry.lock().dirty);
         assert_eq!(sched_of_node(&engine, "gemini_env:g-disabled"), Some(false));
 
-        // Case C: Cold start with PG `owners` Err -> fails closed (no mis-owned Gemini nodes).
         let cold_port = Arc::new(MockTopologyPort {
             state: Mutex::new(MockTopologyState {
                 owners_res: Err("pg cold down".into()),
@@ -6954,8 +6715,6 @@ mod tests {
         }
     }
 
-    // Each assertion probes an independent authorization decision. Do not let
-    // earlier successful probes occupy the same account across config changes.
     async fn assert_gemini_grant(engine: &SchedulerEngine, req: scheduler_proto::AcquireRequest) {
         let grant = engine.acquire(req).await.expect("expected Gemini grant");
         assert!(
@@ -7004,7 +6763,6 @@ mod tests {
     }
 
     async fn raced_metadata_sync(ctrl: &RustTopologyController, port: &MockTopologyPort) -> bool {
-        // Poll the sync up to the suspended /list before delivering the next mutation.
         port.state.lock().gemini_delay = Duration::from_millis(1);
         let before = port.state.lock().gemini_fetch_count;
         let (published, ()) = tokio::join!(biased;
@@ -7073,7 +6831,6 @@ mod tests {
         let (ctrl, engine) = make_test_controller(&tmp, port.clone(), 20);
         assert!(ctrl.sync_topology("startup").await);
         let version = engine.config_snapshot().config_version();
-        // The host already lists the new environment but the owner write missed this PG read.
         port.state.lock().gemini_fetch = GeminiHostListFetch::Loaded(GeminiHostListView {
             environments: vec![make_test_gemini_env("known"), make_test_gemini_env("new")],
             payload_mode_subscription: false,
@@ -7267,7 +7024,6 @@ mod tests {
                 .len(),
             1
         );
-        // A whole pool disappearing is also a revocation, even during backoff.
         port.state.lock().pools_res = Ok(vec![pool("keep"), old, pool("disabled"), pool("new")]);
         ctrl.tick().await;
         assert!(engine.config_snapshot().get_pool("drop").is_none());
@@ -7324,8 +7080,6 @@ mod tests {
         };
         assert!(ctrl.sync_topology("startup").await);
         assert_gemini_grant(&engine, flash_request("a")).await;
-        // With the same membership a normal tick can narrow the live allowlist
-        // without rebuilding the original (wildcard) config.
         port.state.lock().gemini_fetch = GeminiHostListFetch::Loaded(GeminiHostListView {
             environments: vec![make_test_gemini_env("pro"), flash],
             payload_mode_subscription: false,
@@ -7423,7 +7177,6 @@ mod tests {
         ctrl.tick().await;
         assert!(engine.acquire(request(FLASH)).await.is_err());
         assert_gemini_grant(&engine, request(PRO)).await;
-        // Disjoint restrictions must not serialize as the empty (unrestricted) list.
         set_models(&[FLASH]);
         ctrl.tick().await;
         assert!(engine.acquire(request(PRO)).await.is_err());
@@ -7475,8 +7228,6 @@ mod tests {
         std::fs::remove_dir_all(tmp).unwrap();
     }
 
-    /// The kernel limit follows the Google host: gone with an older host, kept while the
-    /// list cannot be read.
     #[tokio::test]
     async fn extra_seats_follow_the_kernel_limit_the_google_host_reports() {
         use scheduler_proto::ipc::StickyOverflowLimit as Limit;
@@ -7683,13 +7434,10 @@ mod tests {
         });
         let (ctrl, engine) = make_test_controller(&tmp, Arc::clone(&port), 20);
 
-        // 1. Healthy startup sync (gemini_fetch_count = 1).
         assert!(ctrl.sync_topology("startup").await);
         assert_eq!(port.state.lock().gemini_fetch_count, 1);
         let ver1 = engine.config_snapshot().config_version();
 
-        // 2. Both PG (pools/owners) AND Gemini fail -> sets independent `config_retry.dirty = true`
-        //    (retry in 20ms) AND Gemini backoff (`5_000ms` in the future).
         {
             let mut st = port.state.lock();
             st.pools_res = Err("pg blip".into());
@@ -7700,8 +7448,6 @@ mod tests {
         assert!(ctrl.inner.config_retry.lock().dirty);
         assert!(ctrl.inner.gemini_host.lock().pending_retry().is_some());
 
-        // 3. PG recovers with updated owner (zero `drift.rs` node-list drift) while Gemini STILL
-        //    fails. After 30ms `config_retry` is due while Gemini 5s backoff is NOT due!
         {
             let mut st = port.state.lock();
             st.pools_res = Ok(Vec::new());
@@ -7710,8 +7456,6 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         ctrl.tick().await;
 
-        // Config rebuild MUST have run & revoked the old grant WITHOUT any external wake, AND
-        // WITHOUT issuing an early Gemini `/list` probe during Gemini's 5s backoff!
         assert!(
             !ctrl.inner.config_retry.lock().dirty,
             "P1-2: config_dirty must be cleared after scheduled config retry succeeds"
@@ -7750,12 +7494,9 @@ mod tests {
         });
         let (ctrl, engine) = make_test_controller(&tmp, Arc::clone(&port), 20);
 
-        // Initial startup sync (fetch #1).
         assert!(ctrl.sync_topology("startup").await);
         assert_eq!(port.state.lock().gemini_fetch_count, 1);
 
-        // Slow-success tick discovers a second Gemini env (`g-2`) triggering a drift rebuild
-        // inside the same `tick()`. Drift rebuild MUST reuse the fresh view (fetch #2 total, NOT #3!).
         {
             let mut st = port.state.lock();
             st.gemini_delay = Duration::from_millis(80);
@@ -7781,8 +7522,6 @@ mod tests {
             "P2-1: drift rebuild immediately after tick gather must reuse fresh view (no 2nd /list)"
         );
 
-        // Immediate `SIGUSR2` promotion sync right after the slow-success tick MUST also reuse
-        // the fresh host view without issuing another `/list` probe!
         assert!(
             ctrl.sync_topology_with_policy("sigusr2_pre_hydrate", GeminiFetchPolicy::Promotion)
                 .await
@@ -7793,8 +7532,6 @@ mod tests {
             "P2-1: promotion right after slow-success tick must reuse fresh view without a 2nd /list"
         );
 
-        // When cache is stale (expired freshness window), Promotion fetches with timeout capped
-        // to `PROMOTION_GEMINI_HOST_LIST_TIMEOUT` (<= 5s).
         ctrl.inner.gemini_host.lock().last_loaded_at = None;
         assert!(
             ctrl.sync_topology_with_policy("sigusr2_pre_hydrate", GeminiFetchPolicy::Promotion)
@@ -7877,8 +7614,6 @@ mod tests {
         let mut initial_daily = HashMap::new();
         initial_daily.insert("codex_vm:vm-daily".to_owned(), 2u32);
         let mut st = MockTopologyState::healthy_with(Vec::new(), Vec::new(), None);
-        // Codex: Claude's daily count is owned by the Rust dataplane, so only the Codex
-        // telemetry carries the PG reading.
         st.routing_raw = serde_json::json!({
             "quota": { "daily_session_gate": { "enabled": true, "reset_timezone": "UTC" } },
             "codex": { "quota": { "daily_session_limit": 2 } }
@@ -7900,7 +7635,6 @@ mod tests {
                 })
         };
 
-        // 1. Initial sync establishes daily_sessions_used = 2 (at tier limit 2 -> NewSessionsBlocked).
         assert!(ctrl.sync_topology("startup").await);
         let ver1 = engine.config_snapshot().config_version();
         assert_eq!(
@@ -7909,9 +7643,6 @@ mod tests {
             "baseline daily_sessions_used=2 at limit=2 must restrict new sessions"
         );
 
-        // 2. `daily_used_res` fails on both direct sync and periodic tick -> MUST fail closed:
-        //    NEVER synthesize `daily_sessions_used = Some(0)` over the live telemetry baseline,
-        //    preserve config version, and schedule independent config retry!
         port.state.lock().daily_used_res = Err("pg daily_used timeout".into());
         assert!(!ctrl.sync_topology("resync_wake").await);
         assert!(ctrl.inner.config_retry.lock().dirty);
@@ -7922,7 +7653,6 @@ mod tests {
             "daily_used_res Err must NOT overwrite telemetry_baseline with 0"
         );
 
-        // Clear dirty briefly to also prove `tick()` fails closed on `daily_used_res` Err.
         ctrl.inner.config_retry.lock().clear();
         ctrl.tick().await;
         assert!(ctrl.inner.config_retry.lock().dirty);
@@ -7933,7 +7663,6 @@ mod tests {
             "tick() on daily_used_res Err must preserve existing daily baseline"
         );
 
-        // 3. Recovery with updated usage (`1 < limit 2`) clears dirty via config retry and applies cleanly.
         let mut recovered_daily = HashMap::new();
         recovered_daily.insert("codex_vm:vm-daily".to_owned(), 1u32);
         port.state.lock().daily_used_res = Ok(recovered_daily);
@@ -7976,7 +7705,6 @@ mod tests {
         .unwrap();
 
         let mut st = MockTopologyState::healthy_with(Vec::new(), Vec::new(), None);
-        // `node-remote-1` is not registered in PG `cluster_nodes` -> offline when no ClusterManager attached.
         st.cluster_nodes_res = Ok(HashSet::new());
         let port = Arc::new(MockTopologyPort {
             state: Mutex::new(st),
@@ -7991,7 +7719,6 @@ mod tests {
                 .map(|n| (n.schedulable, n.unschedulable_reason.map(|s| s.to_string())))
         };
 
-        // 1. Initial sync marks remote slot on unregistered cluster node as `node_offline`.
         assert!(ctrl.sync_topology("startup").await);
         let ver1 = engine.config_snapshot().config_version();
         assert_eq!(
@@ -8000,8 +7727,6 @@ mod tests {
             "remote slot on unregistered cluster node must start unschedulable (node_offline)"
         );
 
-        // 2. `cluster_nodes_res` fails on both direct sync and tick -> MUST fail closed:
-        //    NEVER clear offline cluster status to reachable/online, and schedule config retry!
         port.state.lock().cluster_nodes_res = Err("pg cluster_nodes timeout".into());
         assert!(!ctrl.sync_topology("resync_wake").await);
         assert!(ctrl.inner.config_retry.lock().dirty);
@@ -8022,7 +7747,6 @@ mod tests {
             "tick() on cluster_nodes_res Err must preserve offline remote node status"
         );
 
-        // 3. Recovery with `node-remote-1` registered clears dirty via config retry and applies cleanly.
         let mut registered = HashSet::new();
         registered.insert("node-remote-1".to_owned());
         port.state.lock().cluster_nodes_res = Ok(registered);
@@ -8117,7 +7841,6 @@ mod tests {
             let applied = vm2_store::migrations::apply_migrations(&store_cfg, &opts)
                 .await
                 .map_err(|e| format!("apply_migrations failed: {e}"))?;
-            // Check names, since other branches used the same version for different DDL.
             let embedded: Vec<String> = vm2_store::migrations::embedded_migrations()
                 .map_err(|e| format!("embedded migrations: {e}"))?
                 .into_iter()
@@ -8142,14 +7865,12 @@ mod tests {
                 applied.last().map(String::as_str).unwrap_or("")
             );
 
-            // Seed real rows into EVERY table queried by `StoreTopologyDataPort::load_pg`.
             let seed_pool = gateway_store::build_pg_pool(&url, 2)
                 .map_err(|e| format!("seed pool failed: {e}"))?;
             let c = seed_pool
                 .get()
                 .await
                 .map_err(|e| format!("seed client failed: {e}"))?;
-            // 042 (`api_keys.key_mode` / `image_billing`) and 058 (`proxies.retired_for`) landed.
             let cols: i64 = c
                 .query_one(
                     "SELECT COUNT(*) FROM information_schema.columns \
@@ -8223,7 +7944,6 @@ mod tests {
                 store: Arc::clone(&gw),
             });
 
-            // 1. Assert ALL 12 PG queries succeed (`Ok`) against real PG18 schema `001..039`.
             let reads = port.load_pg("2026-12-19").await;
             let validated = reads
                 .try_into_validated()
@@ -8278,8 +7998,6 @@ mod tests {
                 ));
             }
 
-            // 2. Run a full `RustTopologyController::sync_topology("startup")` over real `StoreTopologyDataPort`
-            //    and confirm it publishes an authoritative `ConfigSnapshot` containing `claude_vm:vm-pg18`!
             let engine = Arc::new(SchedulerEngine::new(
                 scheduler_core::EngineOptions::default(),
             ));
@@ -8311,8 +8029,6 @@ mod tests {
                         .collect::<Vec<_>>()
                 ));
             }
-            // A channel's configured cap bounds both requests and sessions, and a saved change
-            // reaches the running engine on the resync that a save wakes.
             let endpoint_caps = |id: &str| {
                 let snap = engine.config_snapshot();
                 snap.get_node(&format!("api_endpoint:{id}"))
@@ -8328,7 +8044,6 @@ mod tests {
             if !ctrl.sync_topology("resync_wake").await || endpoint_caps("ep-pg18-cap") != Some((9, 9)) {
                 return Err(format!("channel cap not applied live: {:?}", endpoint_caps("ep-pg18-cap")));
             }
-            // The VM page must publish a committed recovery before the next topology read.
             let store = vm2_store::Store::from_gateway(&gw);
             let record = vm2_store::repos::plugins::PluginSlotStateRecord {
                 plugin_id: vm2_monitors::openai_degraded::PLUGIN_ID.into(),
@@ -8389,7 +8104,6 @@ mod tests {
                 ));
             }
 
-            // A pre-045 database cannot authorize recovery of previously restricted slots.
             admin.get().await.map_err(|e| e.to_string())?
                 .batch_execute(&format!("ALTER TABLE \"{schema}\".plugin_slot_states DROP COLUMN restricted"))
                 .await.map_err(|e| e.to_string())?;
@@ -8404,7 +8118,6 @@ mod tests {
         }
         .await;
 
-        // Always clean up isolated temporary schema and temp dir before asserting (`LEFTOVER_SCHEMAS=0`).
         if let Ok(c) = admin.get().await {
             let _ = c
                 .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
@@ -8503,7 +8216,6 @@ mod tests {
                 t_new as i64
             )))
         );
-        // `limited_until_ms` and `codex_limited_until` keep the monotonic max.
         assert_eq!(target.limited_until_ms, Some(t_old + 600_000));
         assert_eq!(
             target.extra_patch.get("codex_limited_until"),
@@ -8546,8 +8258,6 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Delayed write-behind event from before the explicit refresh must not overwrite
-        //    committed window fields, credits, or limited_until.
         let mut stale_headers = HeaderMap::new();
         for (k, v) in [
             ("x-codex-primary-used-percent", "95"),
@@ -8587,8 +8297,6 @@ mod tests {
             Some(refresh_iso.as_str())
         );
 
-        // 2. A newer `codex_limited_until`-only 429 must apply `limited_until_ms` +
-        //    `codex_limited_until` while leaving the committed window reading intact (#4635).
         let only_429 = extract_codex_runtime_persist_event(
             &scheduler_proto::CodexGrant::default(),
             "vm-guard",
@@ -8613,9 +8321,6 @@ mod tests {
             Some(t_429_iso.as_str())
         );
 
-        // 3. A window reading sampled AFTER the explicit refresh (`t_mid_window > t_refresh`)
-        //    but BEFORE the `codex_limited_until`-only 429 (`t_mid_window < t_429`) must NOT be
-        //    dropped just because the 429 advanced `usage_updated_at` (#4635 semantics).
         let mut mid_headers = HeaderMap::new();
         for (k, v) in [
             ("x-codex-primary-used-percent", "77"),
@@ -8646,8 +8351,6 @@ mod tests {
             "usage_updated_at must not move backwards"
         );
 
-        // 4. Merged `(stale window at t_stale + newer 429 at t_429)` against `committed_refresh`:
-        //    stale window must be rejected while the newer 429 cooldown still applies.
         let mut stale_win_headers = HeaderMap::new();
         stale_win_headers.insert(
             HeaderName::from_static("x-codex-primary-used-percent"),
@@ -8761,7 +8464,6 @@ mod tests {
                 .quota_util_5h_pct
         };
 
-        // 1. Initial sync adds `vm-1` (account A) -> newly configured slot is seeded.
         let mut raw = HashMap::new();
         raw.insert("vm-1".into(), make_vm("vm-1", "acct-a", now - 60_000, 75.0));
         let mut runtime = HashMap::new();
@@ -8785,7 +8487,6 @@ mod tests {
         );
         assert!((live_5h("vm-1") - 75.0).abs() < 0.01);
 
-        // Live data-plane traffic raises `vm-1` to 91%.
         clock.advance_ms(1_000);
         let now2 = clock.now_ms();
         engine.update_telemetry_from_at(
@@ -8803,8 +8504,6 @@ mod tests {
         );
         assert!((live_5h("vm-1") - 91.0).abs() < 0.01);
 
-        // 2. Routine resync with unchanged `account_session_key` skips `vm-1`; late import `vm-2`
-        //    (even with a newer `codex_limited_until`-only runtime row) IS seeded from vm.json.
         raw.insert(
             "vm-2".into(),
             make_vm("vm-2", "acct-c", now2 - 60_000, 88.0),
@@ -8840,8 +8539,6 @@ mod tests {
         assert!((live_5h("vm-1") - 91.0).abs() < 0.01);
         assert!((live_5h("vm-2") - 88.0).abs() < 0.01);
 
-        // 3. Account switch on `vm-1` (`acct-a` -> `acct-b`, changing `account_session_key` via
-        //    #4635's `codex_summary_overlay`) re-seeds `vm-1` with the new account's reading.
         clock.advance_ms(1_000);
         let now3 = clock.now_ms();
         raw.insert(

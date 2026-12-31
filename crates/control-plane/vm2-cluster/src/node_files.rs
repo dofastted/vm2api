@@ -1,10 +1,5 @@
-//! Slot files of a node slot (`cluster/remote-slot-files.mjs`, `slot-computer-files.mjs`): the
-//! control plane keeps writing `vms/<id>/` locally and copies what the container reads to the
-//! node's `<root>/vms/<id>/` over SFTP. Credentials follow Panel SSOT: one-way read-only (0400)
-//! projection, never pulled back.
-//!
-//! Guest isolation is Node's: the host only touches files directly inside a bind-mount root
-//! (`run/`, `claude/`) or host-only paths, and remote-fs never follows a final symlink.
+//! Credentials are one-way read-only (0400) projections from control plane to node, never pulled back.
+//! Host writes stay inside bind-mount roots or host-only paths and never follow a final symlink.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -35,7 +30,6 @@ const SEED_SETTINGS_FILES: [&str; 4] = [
     "cli-home/.claude/.claude.json",
 ];
 
-/// `SLOT_FILE_SETS[name]`.
 pub fn slot_file_set(name: &str) -> Vec<&'static str> {
     match name {
         "run" => vec!["run/kernel.json", "run/worker.json", "run/internal.token"],
@@ -55,7 +49,6 @@ pub fn slot_file_set(name: &str) -> Vec<&'static str> {
     }
 }
 
-/// `remoteSlotPath(rel)`: the home's `.claude` lives in the host-owned `claude/` mount.
 pub fn remote_slot_path(rel: &str) -> String {
     match rel.strip_prefix("cli-home/.claude/") {
         Some(rest) => format!("claude/{rest}"),
@@ -63,10 +56,7 @@ pub fn remote_slot_path(rel: &str) -> String {
     }
 }
 
-/// `prepareRemoteDir(session, vm)` script.
-/// P1-3: Acquires the shared per-slot `flock` (`remote_slot::remote_slot_lock_path`) and ensures
-/// a durable generation marker (`remote_slot::REMOTE_SLOT_GEN_FILE`) exists inside the directory
-/// so concurrent B4 deferred cleanup can never race with or wipe a newly created slot directory.
+/// Acquires the per-slot flock and maintains the generation marker so deferred cleanup cannot wipe a recreated dir.
 pub fn prepare_remote_dir_script(
     dir: &str,
     root_owner: Option<Owner>,
@@ -158,15 +148,6 @@ pub fn prepare_remote_dir_script(
     )
 }
 
-/// Lightweight check verifying that the remote slot directory's durable generation marker still
-/// exists and matches `generation` before reusing a [`Prepared`] cache hit (`P1-4` / `P1-2`).
-///
-/// Explicitly exits non-zero with distinct status codes & stdout tokens on every non-MATCH path:
-/// - `0` / `MATCH`: single-line regular non-symlink marker exists and matches `generation`;
-/// - `2` / `ABSENT`: marker file does not exist (and is not a dangling symlink);
-/// - `3` / `MISMATCH:<actual>`: marker exists with a DIFFERENT generation (NEVER overwrite!);
-/// - `4` / `ERR_*`: symlink (including dangling), non-regular file, unreadable, multi-line,
-///   empty marker, or missing expected generation (fail closed).
 pub fn verify_remote_dir_marker_script(dir: &str, generation: Option<&str>) -> String {
     let marker_file = format!(
         "{}/{}",
@@ -196,14 +177,12 @@ pub fn verify_remote_dir_marker_script(dir: &str, generation: Option<&str>) -> S
     )
 }
 
-/// `prepared` WeakMap: slot dirs already prepared on one connection (`key -> bound generation`).
 #[derive(Default)]
 pub struct Prepared {
     done: Mutex<HashMap<u64, HashMap<String, String>>>,
 }
 
 impl Prepared {
-    /// `prepareRemoteDir(session, vm)`.
     pub async fn ensure(
         &self,
         s: &dyn SshSession,
@@ -221,10 +200,7 @@ impl Prepared {
             .and_then(|d| d.get(&key))
             .cloned();
         if let Some(bound_gen) = cached_gen {
-            // P1-4 (N2) + P1-2: Always verify the EXACT bound generation (including generations
-            // minted on an initial empty-generation prepare!) before accepting a cache hit; clearly
-            // distinguish `ABSENT` (re-prepare) from `MISMATCH` / `ERR_*` (fail closed — NEVER
-            // overwrite a newer generation marker G2 with a stale cache entry!).
+            // Verify the bound generation on cache hits: re-prepare on ABSENT, fail closed on MISMATCH/ERR.
             let verify_script = verify_remote_dir_marker_script(dir, Some(&bound_gen));
             let res = exec_collect(
                 s,
@@ -302,7 +278,6 @@ impl Prepared {
         Ok(())
     }
 
-    /// `forgetRemoteDir(client, vmId)`.
     pub fn forget(&self, conn_id: u64, vm_id: &str) {
         let prefix = format!("{vm_id}:");
         if let Some(d) = self.done.lock().get_mut(&conn_id) {
@@ -310,7 +285,6 @@ impl Prepared {
         }
     }
 
-    /// Invalidate cached prepared entries for `vm_id` across all connections (e.g. on teardown).
     pub fn forget_vm(&self, vm_id: &str) {
         let prefix = format!("{vm_id}:");
         let mut guard = self.done.lock();
@@ -320,7 +294,6 @@ impl Prepared {
     }
 }
 
-/// `kvmKernelSelector(kernel)`.
 pub fn kvm_kernel_selector(kernel: &str) -> String {
     let entry = if kernel == "crag" {
         "/opt/kin-live/crag-kernel"
@@ -330,7 +303,6 @@ pub fn kvm_kernel_selector(kernel: &str) -> String {
     format!("#!/bin/sh\nexec {entry} \"$@\"\n")
 }
 
-/// `applyNativeClaudeSetupDoc(doc, workDir)` → `(doc, changed)`; `None` = not an object.
 pub fn apply_native_claude_setup_doc(doc: &Value, work_dir: &str) -> Option<(Value, bool)> {
     let obj = doc.as_object()?;
     let mut next = obj.clone();
@@ -380,7 +352,6 @@ pub fn apply_native_claude_setup_doc(doc: &Value, work_dir: &str) -> Option<(Val
     Some((Value::Object(next), changed))
 }
 
-/// One payload file of `slot-bin` (`{ rel, body?, src?, mode, sha256? }`).
 #[derive(Clone, Debug)]
 pub struct BinFile {
     pub rel: String,
@@ -409,7 +380,6 @@ impl BinFile {
     }
 }
 
-/// `withSha256(file)` with the per-path size+mtime memo (`srcSha256`).
 #[derive(Default)]
 pub struct ShaMemo {
     map: Mutex<HashMap<PathBuf, (u64, i128, String)>>,
@@ -450,12 +420,10 @@ impl ShaMemo {
     }
 }
 
-/// `slotBinCacheDir(host)`.
 pub fn slot_bin_cache_dir(root: &str) -> String {
     format!("{root}/store/slot-bin-cache")
 }
 
-/// `slotBinCacheCopyScript(cache, sha256, target, mode, owner)`.
 pub fn slot_bin_cache_copy_script(
     cache: &str,
     sha256: &str,
@@ -484,7 +452,6 @@ pub fn slot_bin_cache_copy_script(
     .join("\n")
 }
 
-/// `slotBinCacheStoreScript(cache, sha256, source)`.
 pub fn slot_bin_cache_store_script(cache: &str, sha256: &str, source: &str) -> String {
     let dir = shell_quote(cache);
     let blob = shell_quote(&format!("{cache}/{sha256}"));
@@ -510,8 +477,6 @@ fn write_timeout(size: u64) -> Duration {
     }
 }
 
-/// `publishSlotBinFiles(sftp, client, remote, files, owner, { cache })` →
-/// `(written rels, skipped, cached)`.
 pub async fn publish_slot_bin_files(
     s: &dyn SshSession,
     rng: &dyn NameRng,
@@ -584,9 +549,6 @@ pub async fn publish_slot_bin_files(
     Ok((written, hashed.len() - changed.len(), cached))
 }
 
-/// `pushLiveWrap(vm, projectRoot, session, { required, skipCurrent })`. `files` is the wrap
-/// payload (`kin-kernel` wrapper + `kin-kernel.bin` + CLIs + glibc), `None` when the kernel is
-/// missing. `Err((code, message))` when required and missing.
 #[allow(clippy::too_many_arguments)]
 pub async fn push_live_wrap(
     s: &dyn SshSession,
@@ -679,8 +641,6 @@ pub async fn push_live_wrap(
     })))
 }
 
-/// `pushCragSlot(vm, projectRoot, session, { required })` with the verified CRAG payload
-/// (`cragSlotPayload`) handed in: `None` = no package (skipped).
 #[allow(clippy::too_many_arguments)]
 pub async fn push_crag_slot(
     s: &dyn SshSession,
@@ -760,7 +720,6 @@ pub async fn push_crag_slot(
     }))
 }
 
-/// `pushKvmKernelSelector(vm, session, kernel)`.
 pub async fn push_kvm_kernel_selector(
     s: &dyn SshSession,
     rng: &dyn NameRng,
@@ -789,7 +748,6 @@ pub async fn push_kvm_kernel_selector(
     .await
 }
 
-/// `acceptRemoteNativeClaudeSetup(vm, session, workDir)` → `updated`.
 pub async fn accept_remote_native_claude_setup(
     s: &dyn SshSession,
     rng: &dyn NameRng,
@@ -827,7 +785,6 @@ pub async fn accept_remote_native_claude_setup(
     Ok(true)
 }
 
-/// `stripSlotCredentialEmailBytes(raw)` → `(changed, bytes)`.
 pub fn strip_slot_credential_email_bytes(raw: &[u8]) -> (bool, Vec<u8>) {
     let Ok(mut doc) = serde_json::from_slice::<Value>(raw) else {
         return (false, raw.to_vec());
@@ -862,9 +819,6 @@ pub fn strip_slot_credential_email_bytes(raw: &[u8]) -> (bool, Vec<u8>) {
     )
 }
 
-/// `pushSlotCredentials(vm, slotDir, session)`: read-only projection of the panel's credential.
-/// Returns `pushed`. The local cleanup of an emailed credential and the record's presence
-/// mirror stay with the caller (`BootEnv::after_credentials_push`).
 #[allow(clippy::too_many_arguments)]
 pub async fn push_slot_credentials(
     s: &dyn SshSession,
@@ -918,8 +872,6 @@ pub async fn push_slot_credentials(
     Ok((true, changed))
 }
 
-/// Relative paths under a remote node's `<root>/vms/<vm_id>/` wiped by [`wipe_slot_credentials`]
-/// (matches `wipeLocalSlotCredentialPaths` + `clearLocalSessionStatePaths` in `vm/slot-host.mjs`).
 pub const WIPE_CREDENTIAL_PATHS: &[(&str, &str)] = &[
     ("credentials", "claude/credentials.json"),
     ("credentials_alias", "claude/.credentials.json"),
@@ -931,9 +883,6 @@ pub const WIPE_CREDENTIAL_PATHS: &[(&str, &str)] = &[
     ("telemetry_upload_log", "run/telemetry-upload.log"),
 ];
 
-/// Genuinely remove credential, Claude profile, and session/telemetry state files on a remote
-/// cluster node for a slot (never a log-only stub). Returns the list of target labels that
-/// existed and were removed.
 pub async fn wipe_slot_credentials(
     s: &dyn SshSession,
     remote_slot_dir: &str,
@@ -966,8 +915,6 @@ pub async fn wipe_slot_credentials(
     Ok(cleared)
 }
 
-/// `migrateClaudeDir(session, vm, remoteDir)`: an old layout kept the credential under
-/// `cli-home/.claude`; copy it (email stripped) into the `claude/` mount once.
 pub async fn migrate_claude_dir(
     s: &dyn SshSession,
     rng: &dyn NameRng,
@@ -1014,8 +961,6 @@ pub async fn migrate_claude_dir(
     .await
 }
 
-// ---- computer identity (slot-computer-files.mjs) ------------------------------------------------
-
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 const MAX_FILES: usize = 128;
 
@@ -1023,7 +968,6 @@ fn regular_file(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE_BYTES)
 }
 
-/// `localRegularEtcNames(projectRoot, vm)`.
 pub fn local_regular_etc_names(fingerprint_dir: &Path) -> Vec<String> {
     let etc = fingerprint_dir.join("system").join("etc");
     crate::node_spec::OPTIONAL_REGULAR_ETC_FILES
@@ -1043,7 +987,6 @@ fn sorted_names(dir: &Path) -> Option<Vec<String>> {
     Some(v)
 }
 
-/// `localManagedSettingsFiles(projectRoot, vm)`.
 pub fn local_managed_settings_files(fingerprint_dir: &Path) -> Vec<(String, Vec<u8>)> {
     let rel = crate::node_spec::MANAGED_SETTINGS_D_REL;
     let dir = fingerprint_dir.join("system").join(rel);
@@ -1067,7 +1010,6 @@ pub fn local_managed_settings_files(fingerprint_dir: &Path) -> Vec<(String, Vec<
     out
 }
 
-/// `localComputerFiles(projectRoot, vm)` (`None` = identity incomplete).
 pub fn local_computer_files(fingerprint_dir: &Path) -> Option<Vec<(String, Vec<u8>)>> {
     let system = fingerprint_dir.join("system");
     let mut out = Vec::new();
@@ -1108,8 +1050,6 @@ pub fn local_computer_files(fingerprint_dir: &Path) -> Option<Vec<(String, Vec<u
     (out.len() <= MAX_FILES).then_some(out)
 }
 
-/// `pushClusterComputer(projectRoot, vm, session, { remoteDir, owner, containerUser })`.
-/// `runtime_etc` = the rendered `(passwd, group)` for a custom-username slot.
 pub async fn push_cluster_computer(
     s: &dyn SshSession,
     rng: &dyn NameRng,
@@ -1178,10 +1118,6 @@ pub async fn push_cluster_computer(
     Ok(true)
 }
 
-/// Collect KVM `fingerprint/` assets (`hardware.json`, `qemu-smbios.args`, `identity.json`,
-/// `system/etc/{os-release,timezone,localtime}`, `system/etc/claude-code/managed-settings.d/*.json`)
-/// so remote KVM runners receive full OEM SMBIOS/CPUID/MAC/ACPI/timezone/preset identity instead
-/// of falling back to bare `-cpu host` + `52:54:00` + `KIN*`.
 pub fn local_kvm_fingerprint_files(fingerprint_dir: &Path) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     for name in ["hardware.json", "qemu-smbios.args", "identity.json"] {
@@ -1224,7 +1160,6 @@ pub fn local_kvm_fingerprint_files(fingerprint_dir: &Path) -> Vec<(String, Vec<u
     out
 }
 
-/// Upload KVM `fingerprint/` assets to `{remote_dir}/kvm/fingerprint/...`.
 pub async fn push_cluster_kvm_fingerprint(
     s: &dyn SshSession,
     rng: &dyn NameRng,
@@ -1280,7 +1215,6 @@ pub async fn push_cluster_kvm_fingerprint(
     Ok(true)
 }
 
-/// `renderSlotPasswdGroupContent({ username, uid, gid, homeDir })` with Debian defaults.
 pub fn render_slot_passwd_group(
     username: &str,
     uid: u32,
@@ -1341,7 +1275,6 @@ pub fn render_slot_passwd_group(
     )
 }
 
-/// `DEFAULT_DEBIAN_GROUP_LINES` (identity/slot-computer.mjs:80).
 fn render_default_groups() -> Vec<String> {
     DEFAULT_GROUP_LINES.iter().map(|s| s.to_string()).collect()
 }
@@ -1533,7 +1466,6 @@ mod kvm_fp_tests {
             fn close(&self) {}
         }
 
-        // Only execute when `flock` is available locally (Linux/WSL CI).
         let has_flock = std::process::Command::new("sh")
             .arg("-c")
             .arg("command -v flock >/dev/null 2>&1")
@@ -1561,15 +1493,12 @@ mod kvm_fp_tests {
             execs: AtomicUsize::new(0),
         };
 
-        // 1. Cold Prepared::ensure succeeds and writes gen-1.
         prepared
             .ensure(&sess, &dir_s, "slot-reset-1", None, Some("gen-1"))
             .await
             .expect("cold Prepared::ensure must succeed");
         assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "gen-1");
 
-        // 1b. Round 9 P1-4: Real `sh -c` execution of `verify_remote_dir_marker_script` on a
-        // missing marker with EMPTY generation MUST exit non-zero (code 2, ABSENT)!
         let missing_dir = root.join("slot-missing-dir");
         let missing_verify = verify_remote_dir_marker_script(&missing_dir.to_string_lossy(), None);
         let mv_out = std::process::Command::new("sh")
@@ -1584,8 +1513,6 @@ mod kvm_fp_tests {
         );
         assert_eq!(String::from_utf8_lossy(&mv_out.stdout).trim(), "ABSENT");
 
-        // 1c. Round 9 P1-4: Stale cached `gen-1` observing existing `gen-2` on disk MUST fail
-        // closed (`remote_dir_generation_mismatch`) and NEVER overwrite `gen-2`!
         std::fs::write(&marker, "gen-2\n").unwrap();
         let mismatch_err = prepared
             .ensure(&sess, &dir_s, "slot-reset-1", None, Some("gen-1"))
@@ -1597,8 +1524,6 @@ mod kvm_fp_tests {
             "gen-2",
             "P1-4: stale cached gen-1 MUST NOT overwrite gen-2 on disk!"
         );
-        // Even on a COLD connection, stale `gen-1` calling `ensure` against existing `gen-2`
-        // MUST fail closed inside `prepare_remote_dir_script` without overwriting `gen-2`!
         let cold_err = prepared
             .ensure(&sess, &dir_s, "slot-reset-1", None, Some("gen-1"))
             .await
@@ -1609,8 +1534,6 @@ mod kvm_fp_tests {
         );
         assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "gen-2");
 
-        // 2. Out-of-band directory wipe on the SAME connection: cache hit detects `ABSENT`
-        // and recreates the directory + marker!
         std::fs::remove_dir_all(&slot_dir).unwrap();
         prepared
             .ensure(&sess, &dir_s, "slot-reset-1", None, Some("gen-1"))
@@ -1624,8 +1547,6 @@ mod kvm_fp_tests {
             .expect("cached ensure after wipe must detect ABSENT and recreate");
         assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "gen-1");
 
-        // 3. Authorized teardown invalidation (`forget_vm`) + directory removal + rotated
-        // generation (`gen-2`) on SAME connection writes `gen-2` cleanly!
         prepared.forget_vm("slot-reset-1");
         std::fs::remove_dir_all(&slot_dir).unwrap();
         prepared
@@ -1634,9 +1555,6 @@ mod kvm_fp_tests {
             .expect("authorized fresh creation with gen-2 must succeed");
         assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "gen-2");
 
-        // 4. Round 10 P1-2: Strict cold marker reader under flock!
-        // (a) Existing 0-byte marker file with supplied `gen-1`: MUST exit non-zero (`MARKER_EMPTY`)
-        //     and MUST NOT cache success on retry!
         let empty_slot = root.join("slot-empty-marker");
         std::fs::create_dir_all(&empty_slot).unwrap();
         let empty_marker = empty_slot.join(crate::remote_slot::REMOTE_SLOT_GEN_FILE);
@@ -1669,8 +1587,6 @@ mod kvm_fp_tests {
             .expect_err("Prepared::ensure must fail closed on 0-byte marker");
         assert!(empty_err.message.contains("MARKER_EMPTY"));
 
-        // (b) Existing regular marker when caller passes NO generation (`None`): MUST fail closed
-        //     (`MARKER_UNVERIFIABLE`)!
         let no_gen_script = prepare_remote_dir_script(&dir_s, None, None);
         let no_gen_out = std::process::Command::new("sh")
             .arg("-c")
@@ -1687,9 +1603,6 @@ mod kvm_fp_tests {
             String::from_utf8_lossy(&no_gen_out.stderr)
         );
 
-        // 5. Round 11 P1-2: Dangling symlinks BEFORE `-e`, multi-line marker rejection, AND
-        //    bound-generation enforcement on cache hit after empty-generation init!
-        // (a) Dangling symlink rejected for BOTH `G1` and empty generation (symlink untouched)!
         let dangle_slot = root.join("slot-dangle");
         std::fs::create_dir_all(&dangle_slot).unwrap();
         let dangle_marker = dangle_slot.join(crate::remote_slot::REMOTE_SLOT_GEN_FILE);
@@ -1735,8 +1648,6 @@ mod kvm_fp_tests {
             "ERR_NOT_FILE"
         );
 
-        // (b) Multi-line `"G\n1\n"` rejected on BOTH cold and cache-check paths (never collapsed
-        //     into `"G1"` via `tr -d`!)
         let ml_slot = root.join("slot-multiline");
         std::fs::create_dir_all(&ml_slot).unwrap();
         let ml_marker = ml_slot.join(crate::remote_slot::REMOTE_SLOT_GEN_FILE);
@@ -1768,8 +1679,6 @@ mod kvm_fp_tests {
             "ERR_MULTILINE"
         );
 
-        // (c) Empty-generation init binds its generated token in cache; cache hit verifies that
-        //     exact bound token and REJECTS a marker replaced with `G2`!
         let empty_init_slot = root.join("slot-empty-gen-init");
         let empty_init_s = empty_init_slot.to_string_lossy().to_string();
         let empty_init_marker = empty_init_slot.join(crate::remote_slot::REMOTE_SLOT_GEN_FILE);
@@ -1782,12 +1691,10 @@ mod kvm_fp_tests {
             .trim()
             .to_owned();
         assert!(!minted.is_empty());
-        // Cache hit while marker still matches minted generation succeeds!
         prepared
             .ensure(&sess, &empty_init_s, "slot-empty-gen-init", None, None)
             .await
             .expect("cache hit with unchanged minted generation must succeed");
-        // Replace marker with `G2` -> cache hit MUST fail closed with generation mismatch!
         std::fs::write(&empty_init_marker, "G2\n").unwrap();
         let replaced_err = prepared
             .ensure(&sess, &empty_init_s, "slot-empty-gen-init", None, None)
@@ -1800,9 +1707,6 @@ mod kvm_fp_tests {
             "G2 marker must remain untouched"
         );
 
-        // 6. Round 12 P1-3: Propagate failure on EVERY dir/write/chmod/mv step BEFORE printing
-        //    `BOUND_GEN:` and NEVER cache on failure!
-        // (a) `run` is a regular file -> `mkdir -p` fails non-zero, NO `BOUND_GEN:` in stdout, not cached!
         let run_file_slot = root.join("slot-run-is-file");
         std::fs::create_dir_all(&run_file_slot).unwrap();
         std::fs::write(run_file_slot.join("run"), b"blocker").unwrap();
@@ -1838,8 +1742,6 @@ mod kvm_fp_tests {
             "Round 12 P1-3: failed prepare must NOT populate Prepared cache"
         );
 
-        // (b) `.kin-slot-gen.tmp` is a directory -> marker write/chmod/mv fails non-zero, NO
-        //     `BOUND_GEN:` in stdout, and NOT cached (tested for both explicit `G1` and empty gen)!
         for (idx, gen_opt) in [Some("G1"), None].into_iter().enumerate() {
             let tmp_dir_slot = root.join(format!("slot-mt-is-dir-{idx}"));
             let mt_dir =

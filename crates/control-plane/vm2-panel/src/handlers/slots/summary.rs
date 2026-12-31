@@ -1,7 +1,3 @@
-//! `summarizeVm(rawVm, projectRoot, routing)` (src/lib/vm/vm-registry.mjs:180) for Claude and Codex
-//! slots, and the small record readers it uses (`readVmTempPark`, `summarizeAutoStop`,
-//! `activeHoursOf`, `resolveEffectiveSubscriptionExpiry`, `canClaudeResetCredits`, `vmOriginOf`, ...).
-
 use super::js::{
     Obj, at, coalesce, date_parse, iso, num, number, or, or_null, path, string, string_or_empty,
     trim, truthy,
@@ -9,7 +5,6 @@ use super::js::{
 use super::quota::{is_pro_rate_limit_tier, manual_schedule_level_of, vm_quota_override_of};
 use serde_json::{Map, Value, json};
 
-/// `hasAccessPresence(claude)`.
 pub fn has_access_presence(c: Option<&Value>) -> bool {
     [
         "has_access",
@@ -23,7 +18,6 @@ pub fn has_access_presence(c: Option<&Value>) -> bool {
     .any(|k| truthy(at(c, k)))
 }
 
-/// `hasRefreshPresence(claude)`.
 pub fn has_refresh_presence(c: Option<&Value>) -> bool {
     ["has_refresh", "refresh_token", "refreshToken"]
         .iter()
@@ -51,7 +45,6 @@ fn parse_temp_park_until_ms(raw: Option<&Value>) -> f64 {
     }
 }
 
-/// `readVmTempPark(vm, { now })` → `(until, reason)`.
 pub fn read_vm_temp_park(vm: &Value, now: f64) -> (Value, Value) {
     let cu = parse_temp_park_until_ms(path(Some(vm), &["claude", "temp_unschedulable_until"]));
     let tu = parse_temp_park_until_ms(vm.get("temp_unschedulable_until"));
@@ -137,7 +130,6 @@ fn clean_str64(v: Option<&Value>) -> Option<String> {
     }
 }
 
-/// `sanitizeAutoStop(raw)` (dead-slot-reaper.mjs:282): the full normalized record.
 pub fn sanitize_auto_stop(raw: Option<&Value>) -> Option<Value> {
     let Some(Value::Object(_)) = raw else {
         return None;
@@ -209,7 +201,6 @@ pub fn sanitize_auto_stop(raw: Option<&Value>) -> Option<Value> {
     Some(o.build())
 }
 
-/// `summarizeAutoStop(autoStop, now)` (dead-slot-reaper.mjs:420).
 pub fn summarize_auto_stop(raw: Option<&Value>, now: f64) -> Value {
     let Some(Value::Object(_)) = raw else {
         return Value::Null;
@@ -307,14 +298,12 @@ fn normalize_days(raw: Option<&Value>) -> Option<Vec<i64>> {
     Some(out)
 }
 
-/// `validTimezone(value)`.
 pub fn valid_timezone(v: Option<&Value>) -> Option<String> {
     let s = string_or_empty(v);
     let z = vm2_core::routing::tz::valid_timezone_str(&s);
     if z.is_empty() { None } else { Some(z) }
 }
 
-/// `activeHoursOf(rawRecord)` (raw record: `policy.active_hours`).
 pub fn active_hours_of(vm: &Value) -> Value {
     let raw = if vm.get("policy").is_some_and(|p| truthy(Some(p))) {
         path(Some(vm), &["policy", "active_hours"])
@@ -342,7 +331,6 @@ pub fn active_hours_of(vm: &Value) -> Value {
     o.build()
 }
 
-/// `evaluateActiveHours(config, now, fallbackTz)` → `(active, until)`.
 pub fn evaluate_active_hours(
     config: &Value,
     now: f64,
@@ -447,12 +435,10 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468 + (d - 1)
 }
 
-/// `Date.UTC(y, m-1, d, h, mi)` with day overflow.
 fn date_utc(y: i64, m: i64, d: i64, h: i64, mi: i64) -> i64 {
     days_from_civil(y, m, d) * 86_400_000 + h * 3_600_000 + mi * 60_000
 }
 
-/// `activeHoursZoneOf(config, vm)`.
 pub fn active_hours_zone_of(config: &Value, vm: &Value) -> String {
     valid_timezone(config.get("timezone"))
         .or_else(|| valid_timezone(vm.get("timezone")))
@@ -495,7 +481,6 @@ fn credential_mode(raw: Option<&Value>) -> &'static str {
     }
 }
 
-/// `canClaudeResetCredits(vm, { hasToken })` for a Claude record.
 fn can_claude_reset_credits(vm: &Value, has_token: bool) -> bool {
     let mode = credential_mode(or(&[
         vm.get("credential_mode"),
@@ -534,7 +519,6 @@ fn can_claude_reset_credits(vm: &Value, has_token: bool) -> bool {
     mode != "setup-token"
 }
 
-/// `vmOriginOf(vm)`.
 pub fn vm_origin_of(vm: &Value) -> &'static str {
     match trim(&string_or_empty(vm.get("origin"))) {
         "admin_assigned" => "admin_assigned",
@@ -550,7 +534,6 @@ pub fn vm_origin_of(vm: &Value) -> &'static str {
     }
 }
 
-/// `normalizeOwnerId(id)`.
 pub fn normalize_owner(v: Option<&Value>) -> Option<String> {
     let s = trim(&string_or_empty(v)).to_owned();
     if s.is_empty() { None } else { Some(s) }
@@ -563,7 +546,6 @@ fn shallow(v: Option<&Value>) -> Value {
     }
 }
 
-/// `toPublicSlotMachineProfile(profile)` (identity/slot-machine-profile.mjs:1468).
 fn public_machine_profile(p: &Value) -> Value {
     let Value::Object(m) = p else {
         return Value::Null;
@@ -603,7 +585,6 @@ fn public_machine_profile(p: &Value) -> Value {
     Value::Object(out)
 }
 
-/// `effectiveSlotWeight(policy)`.
 pub(crate) fn effective_slot_weight(policy: Option<&Value>) -> Value {
     let w = at(policy, "weight");
     if w == Some(&json!(1)) && at(policy, "weightPinned") != Some(&Value::Bool(true)) {
@@ -628,12 +609,10 @@ fn codex_quota_util(quota: Option<&Value>, key: &str, pct_key: &str) -> Value {
     Value::Null
 }
 
-/// `summarizeVm(raw)` for Claude and Codex slots (vm-registry.mjs:180-373).
 pub fn summarize_vm(vm: &Value, now: f64) -> Value {
     summarize_vm_with_routing(vm, now, None)
 }
 
-/// `summarizeVm(raw, projectRoot, routing)` with optional routing config for Codex inherited policy.
 pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) -> Value {
     let is_codex = is_codex_vm_val(vm);
     let c = vm.get("claude");
@@ -646,11 +625,30 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
         && at(profile, "account_uuid") == at(c, "account_uuid")
         && at(profile, "org_uuid") == at(c, "org_uuid")
     {
-        json!({
-            "subscription_type": at(profile, "subscription_type").cloned(),
-            "rate_limit_tier": at(profile, "rate_limit_tier").cloned(),
-            "seat_tier": at(profile, "seat_tier").cloned(),
-        })
+        let mut obj = Map::new();
+        obj.insert(
+            "subscription_type".into(),
+            at(profile, "subscription_type")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "rate_limit_tier".into(),
+            at(profile, "rate_limit_tier")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "seat_tier".into(),
+            at(profile, "seat_tier").cloned().unwrap_or(Value::Null),
+        );
+        if let Some(org_role) = at(profile, "organization_role")
+            .or_else(|| at(c, "organization_role"))
+            .filter(|v| truthy(Some(v)))
+        {
+            obj.insert("organization_role".into(), org_role.clone());
+        }
+        Value::Object(obj)
     } else {
         Value::Null
     };
@@ -696,7 +694,7 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
     } else {
         has_refresh_presence(c)
     };
-    // ChatGPT sign-in metadata: onboarded but not a Codex credential, so `has_token` stays false.
+    // SIWC metadata is not a Codex credential, so `has_token` must stay false.
     let siwc = match at(cx, "siwc") {
         Some(s @ Value::Object(_)) if is_codex => s.clone(),
         _ => Value::Null,
@@ -764,7 +762,7 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
     };
     let policy = vm.get("policy");
     let schedulable = vm.get("schedulable") != Some(&Value::Bool(false));
-    // Read the persisted segment before projecting away the private policy.
+    // Read persisted warmup before projecting away private policy.
     let warmup = match policy {
         Some(policy) if !is_codex && policy.get("warmup").is_some() => {
             let (_, fatal_hours) = super::ops::warmup_config(at(routing, "warmup"));
@@ -1369,7 +1367,6 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
     out
 }
 
-/// `runtimeKind(vm)`.
 pub fn runtime_kind(vm: &Value) -> &'static str {
     let raw = or(&[path(Some(vm), &["runtime", "type"]), vm.get("runtime_type")]);
     match trim(&string_or_empty(raw)).to_lowercase().as_str() {
@@ -1379,7 +1376,6 @@ pub fn runtime_kind(vm: &Value) -> &'static str {
     }
 }
 
-/// `isProRateLimitTier` re-export for the enrich layer.
 pub fn is_pro_tier(v: Option<&Value>) -> bool {
     is_pro_rate_limit_tier(v)
 }

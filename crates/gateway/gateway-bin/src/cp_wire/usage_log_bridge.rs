@@ -1,8 +1,3 @@
-//! Bridges `GatewayLogSink` (PG commit callbacks + local inflight/recent lifecycle) and
-//! cache-Redis Pub/Sub (`{key_prefix}usage_logs:committed` + monotonic `{key_prefix}usage_logs:seq`
-//! / `{key_prefix}usage_logs:journal` watermark) into `vm2_panel::usage::UsageDeps`
-//! (`LiveLogs` + `UsageLogStreamHub`).
-
 use gateway_store::cache::{
     GatewayCache, RedisUsageLogsEvent, UsageLogsJournalEntry, UsageLogsWatermark,
     spawn_redis_usage_logs_subscriber,
@@ -30,7 +25,6 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Handle keeping the optional Redis usage-logs bridge alive until dropped/shutdown.
 pub struct UsageLogBridgeHandle {
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -51,16 +45,13 @@ impl Drop for UsageLogBridgeHandle {
     }
 }
 
-/// Attach non-blocking local `GatewayLogSink` commit & lifecycle observers to `usage_deps`
-/// (`LiveLogs` + `UsageLogStreamHub`), and when `redis_url` is configured also spawn the shared
-/// per-process Redis Pub/Sub subscriber + monotonic watermark reconciliation coordinator.
 pub fn attach_usage_log_bridge(
     log_sink: &Arc<GatewayLogSink>,
     cache: Arc<GatewayCache>,
     redis_url: Option<String>,
     usage: Arc<UsageDeps>,
 ) -> UsageLogBridgeHandle {
-    // 1. Local PG commit observer (runs strictly AFTER `COMMIT` succeeds; non-blocking try_send).
+    // Runs strictly after PG COMMIT via non-blocking try_send.
     {
         let stream = Arc::clone(&usage.log_stream);
         log_sink.attach_commit_observer(Arc::new(move |batch: CommittedLogBatch| {
@@ -76,16 +67,8 @@ pub fn attach_usage_log_bridge(
         }));
     }
 
-    // 2. Local lifecycle observer (`mark_inflight` / `clear_inflight` / `record_live_recent`).
-    //    - Single authoritative in-flight source: when `gateway_inflight` is wired (standard
-    //      `ControlPlaneRuntime` path), `GatewayLogSink.inflight` is the sole in-flight source of
-    //      truth; the bridge NEVER mirrors gateway requests into `LiveLogs.inflight` (it only
-    //      checks O(1) `recent_counts` via `format_inflight_if_not_recent` and emits SSE).
-    //    - Narrowed zero-subscriber fast path: gated strictly AFTER `GatewayLogSink` makes the
-    //      entry visible in `self.inflight` / `panel_recent`, paired with `subscribe()` via
-    //      `has_recent_subscribers_or_mark_idle` (`SeqCst` fence + `ring.lock()` on idle entry).
-    //    - Single recent writer (P2): `panel_recent` is the single writer to `LiveLogs.recent`;
-    //      the bridge only emits SSE and falls back to `live.finish` when `panel_recent` is absent.
+    // `GatewayLogSink.inflight` and `panel_recent` are the sole writers to live state; never mirror
+    // into `LiveLogs.inflight` here, and gate the zero-subscriber fast path only after visibility.
     {
         let live = Arc::clone(&usage.live);
         let stream = Arc::clone(&usage.log_stream);
@@ -182,7 +165,6 @@ pub fn attach_usage_log_bridge(
         );
     }
 
-    // 3. Cross-process cache-Redis Pub/Sub subscriber + provable seq/journal watermark coordinator.
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut tasks = Vec::new();
     if let Some(url) = redis_url.filter(|u| !u.trim().is_empty()) {
@@ -231,8 +213,7 @@ async fn apply_remote_batch(
         if let Some(mget) = cache.mget_live_recent_entries(&ids).await {
             for (id, payload) in mget {
                 if let Ok(val @ Value::Object(_)) = serde_json::from_str::<Value>(&payload) {
-                    // Never force-inject `_live_recent_only`: only allow recent-only fallback
-                    // when the Redis payload itself explicitly carries `_live_recent_only: true`.
+                    // Only honor `_live_recent_only` when explicitly present in the Redis payload; never force-inject.
                     if val.get("_live_recent_only") == Some(&Value::Bool(true)) {
                         if let Some(m) = val.as_object() {
                             usage.live.finish(&id, Some(m), now);
@@ -301,10 +282,8 @@ async fn reconcile_watermark(
     let Some(last) = last_covered.clone() else {
         *last_covered = Some(head.clone());
         if is_reconnect {
-            // No prior watermark anchor: cannot prove continuity across disconnect.
             usage.log_stream.on_redis_reconnect(true);
         } else if head.seq > 0 && usage.log_stream.subscriber_count() > 0 {
-            // Active subscribers existed before Redis first connected -> cannot prove no remote events were missed.
             usage.log_stream.reset_epoch("redis_initial_connect_gap");
         }
         return;
@@ -312,7 +291,6 @@ async fn reconcile_watermark(
 
     if head.generation != last.generation {
         if is_cold_start_gen1(&last, head.generation.as_deref()) && head.seq > 0 {
-            // Cold start from empty Redis into initial generation 1: try provable backfill from seq 1.
             match cache.read_usage_logs_journal_range(1, head.seq).await {
                 Some(entries)
                     if verify_contiguous_journal(
@@ -361,7 +339,6 @@ async fn reconcile_watermark(
     }
 
     if head.seq < last.seq {
-        // Redis restarted / flushed / seq regressed within same generation.
         warn!(
             last_covered_seq = last.seq,
             head_seq = head.seq,
@@ -499,7 +476,6 @@ async fn run_redis_coordinator(
                             continue;
                         }
                         let (Some(hint_gen), Some(s)) = (generation.filter(|g| !g.is_empty()), seq) else {
-                            // Unsequenced or generation-less hint cannot prove continuity.
                             reconcile_watermark(
                                 &cache,
                                 &usage,
@@ -546,11 +522,10 @@ async fn run_redis_coordinator(
                                 }
                             }
                             Some(last) if s <= last.seq => {
-                                // Already covered by an earlier hint or journal backfill in this generation.
+                                // Already covered in this generation.
                                 continue;
                             }
                             Some(last) if s > last.seq.saturating_add(1) => {
-                                // Missing sequence(s) between `last.seq` and `s`: reconcile journal!
                                 reconcile_watermark(
                                     &cache,
                                     &usage,
@@ -659,15 +634,12 @@ mod tests {
             shut_rx,
         ));
 
-        // 1. Initial connect (no remote instance ever seen).
         ev_tx
             .send(RedisUsageLogsEvent::Connected { reconnected: false })
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
 
-        // 2. Short 20ms disconnect during which an UNSEEN remote advances the Redis watermark
-        //    without leaving contiguous journal coverage (simulating eviction / lost hint / flush).
         ev_tx.send(RedisUsageLogsEvent::Disconnected).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
 
@@ -676,7 +648,6 @@ mod tests {
             "bump seq on redis"
         );
 
-        // 3. Reconnect: continuity CANNOT be proven -> MUST rotate epoch and push SnapshotRequired!
         ev_tx
             .send(RedisUsageLogsEvent::Connected { reconnected: true })
             .await
@@ -809,13 +780,10 @@ mod tests {
             ..gateway_store::UsageLogRow::default()
         };
 
-        // Reproduce exact round-2 finding: record_live_recent(201) then enqueue_usage(202) on same ID,
-        // without committing to PG (0 rows in PG, and Redis payload has no `_live_recent_only` marker).
         sink_a.record_live_recent(&row_201, now_ms() as u64);
         sink_a.enqueue_usage(row_202);
         sink_a.flush_live_inflight().await;
 
-        // Verify PG has 0 rows and Redis payload does NOT carry `_live_recent_only: true`.
         let pg_client = pool.get().await.expect("pg client");
         let pg_count: i64 = pg_client
             .query_one(
@@ -838,8 +806,6 @@ mod tests {
             "enqueue_usage(202) payload in Redis must NOT have _live_recent_only: true"
         );
 
-        // Remote node receives a `live_recent_only = true` batch hint while Redis holds unmarked 202
-        // and PG holds 0 rows. It MUST NOT force-inject `_live_recent_only: true` or emit fake 202!
         apply_remote_batch(&cache_b, &usage_b, vec![req_id.clone()], Vec::new(), true).await;
         usage_b.log_stream.flush_pending().await;
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -906,7 +872,6 @@ mod tests {
 
         let pool = gateway_store::build_pg_pool(&scoped_url, 2).expect("pg pool");
         let pg_c = pool.get().await.expect("pg client");
-        // Seed real PG rows for gen1 (1..=11) and gen2 (1..=12) so PG hydration succeeds cleanly.
         for i in 1..=11u64 {
             pg_c.execute(
                 "INSERT INTO usage_logs (id, request_id, created_at, path, model, status)
@@ -991,10 +956,8 @@ mod tests {
             overflow_flag,
             shut_rx,
         ));
-        // Wait for Redis subscriber to connect & subscribe.
         tokio::time::sleep(Duration::from_millis(200)).await;
 
-        // 1. Publish gen1 events 1..=11 via real Redis Lua script + Pub/Sub.
         for i in 1..=11u64 {
             let id = format!("req-gen1-{i}");
             let res = cache_pub
@@ -1002,7 +965,6 @@ mod tests {
                 .await;
             assert!(res.is_some(), "publish gen1 seq {i}");
         }
-        // Wait until all 11 gen1 events are delivered without any SnapshotRequired.
         let mut seen_gen1 = 0usize;
         let dl1 = tokio::time::Instant::now() + Duration::from_secs(3);
         while seen_gen1 < 11 && tokio::time::Instant::now() < dl1 {
@@ -1023,7 +985,6 @@ mod tests {
         assert_eq!(seen_gen1, 11, "expected all 11 gen1 events delivered");
         let epoch_at_11 = usage.log_stream.current_epoch();
 
-        // 2. Reset Redis `usage_logs:seq` (11 -> 1) and publish 12 new events rapidly (1..=12)!
         assert!(
             cache_pub.delete_usage_logs_keys(false).await.is_some(),
             "delete seq key"
@@ -1036,7 +997,6 @@ mod tests {
             assert!(res.is_some(), "publish gen2 seq {i}");
         }
 
-        // 3. Subscriber MUST detect publisher generation change, rotate epoch, and emit SnapshotRequired!
         let mut saw_snapshot = false;
         let dl2 = tokio::time::Instant::now() + Duration::from_secs(2);
         while tokio::time::Instant::now() < dl2 {
@@ -1187,7 +1147,6 @@ mod tests {
         ));
         tokio::time::sleep(Duration::from_millis(200)).await;
 
-        // 1. Baseline committed row succeeds and delivers normally.
         let row1 = gateway_store::UsageLogRow {
             id: "row-r3-base".to_owned(),
             request_id: "req-r3-base".to_owned(),
@@ -1215,7 +1174,6 @@ mod tests {
         assert!(saw_base, "baseline committed row must arrive via Redis");
         let epoch_before = usage.log_stream.current_epoch();
 
-        // 2. Open publisher Redis circuit so the final committed batch's hint publish FAILS.
         cache_pub.record_l2_error();
         assert!(
             cache_pub.is_redis_circuit_open(),
@@ -1235,14 +1193,11 @@ mod tests {
         let (flushed2, _, _, errs2) = sink.flush_one_batch().await;
         assert_eq!((flushed2, errs2), (1, 0));
 
-        // Give run_redis_hint_loop time to attempt publish and observe failure while circuit is open.
         tokio::time::sleep(Duration::from_millis(120)).await;
 
-        // 3. Recover Redis on publisher side and send ZERO new traffic!
         cache_pub.record_l2_success();
         assert!(!cache_pub.is_redis_circuit_open());
 
-        // 4. Independent gap retry backoff MUST emit gap -> SnapshotRequired WITHOUT any new traffic!
         let mut saw_snapshot = false;
         let dl2 = tokio::time::Instant::now() + Duration::from_secs(3);
         while tokio::time::Instant::now() < dl2 {
@@ -1312,7 +1267,6 @@ mod tests {
             },
         );
 
-        // Wire panel_recent identically to ControlPlaneRuntime::start.
         let live_weak = Arc::downgrade(&usage.live);
         sink.panel_recent.get_or_init(|| {
             Box::new(move |id, summary, at| {
@@ -1333,7 +1287,6 @@ mod tests {
             ..gateway_store::UsageLogRow::default()
         };
 
-        // 1. A single record_live_recent MUST occupy exactly 1 slot in LiveLogs.recent (not 2).
         sink.record_live_recent(&make_row("req-p2-single"), now as u64);
         assert_eq!(
             usage.live.recent_len(),
@@ -1341,8 +1294,6 @@ mod tests {
             "single record_live_recent must occupy exactly 1 slot in recent, not 2"
         );
 
-        // 2. Window boundary: 1,001 distinct IDs at the same timestamp MUST all be retained
-        //    (RECENT_MAX = 2,000; double-writing would push 2,002 entries and evict the first ID).
         usage.live.clear();
         for i in 0..1_001usize {
             let id = format!("req-p2-{i:04}");
@@ -1366,7 +1317,6 @@ mod tests {
             "first ID req-p2-0000 must not be evicted at 1001 distinct entries"
         );
 
-        // 3. Fallback: when panel_recent is NOT wired, bridge still populates LiveLogs.recent once.
         let usage_fallback = Arc::new(UsageDeps::with_stream_config(
             store,
             UsageLogStreamConfig {
@@ -1429,7 +1379,6 @@ mod tests {
             },
         );
 
-        // Wire gateway_inflight + panel_recent identically to ControlPlaneRuntime::start.
         let logs_for_inflight = Arc::clone(&sink);
         usage
             .live
@@ -1448,8 +1397,6 @@ mod tests {
         let initial_epoch = usage.log_stream.current_epoch();
         let now = now_ms();
 
-        // 1. With 0 subscribers (never subscribed), mark_inflight MUST skip LiveLogs.inflight
-        //    duplication while gateway_inflight still exposes it to panel reads.
         sink.mark_inflight(
             "req-idle-1",
             &gateway_store::InflightMeta {
@@ -1490,7 +1437,6 @@ mod tests {
             "0-subscriber events must not be published into SSE ring"
         );
 
-        // 2. First subscriber connects: idle_gap rotates epoch cleanly, and active events deliver.
         let mut sub = usage
             .log_stream
             .subscribe(None, now_ms())
@@ -1548,8 +1494,6 @@ mod tests {
             other => panic!("expected terminal Event, got {other:?}"),
         };
 
-        // 3. Subscriber disconnects; within ring_max_age_ms grace window, events MUST still be
-        //    captured so `?after=` reconnect replays with zero gap.
         drop(sub);
         assert_eq!(usage.log_stream.subscriber_count(), 0);
         sink.record_live_recent(&make_row("req-grace-1"), now_ms() as u64);
@@ -1589,7 +1533,6 @@ mod tests {
             },
             vm2_store::secure::SecretBox::new(None),
         );
-        // Short configurable grace period (80 ms) to deterministically cross the idle boundary.
         let usage = Arc::new(UsageDeps::with_stream_config(
             store,
             UsageLogStreamConfig {
@@ -1622,7 +1565,6 @@ mod tests {
         let _bridge = attach_usage_log_bridge(&sink, cache, None, Arc::clone(&usage));
 
         let t0 = now_ms();
-        // 1. Active subscriber connects, in-flight request starts in `routing` with old session.
         let sub = usage.log_stream.subscribe(None, t0).expect("subscribe");
         sink.mark_inflight(
             "req-r9-p1-stale",
@@ -1638,11 +1580,9 @@ mod tests {
             },
         );
 
-        // 2. Disconnect the sole subscriber and wait past the 80 ms grace period.
         drop(sub);
         tokio::time::sleep(Duration::from_millis(110)).await;
 
-        // 3. Same request updates phase -> streaming, vm_id -> newvm, outbound_session_id -> out-02.
         sink.mark_inflight(
             "req-r9-p1-stale",
             &gateway_store::InflightMeta {
@@ -1658,7 +1598,6 @@ mod tests {
         );
 
         let t1 = now_ms();
-        // Path A: pure list read must return the fresh gateway state, never stale routing/null/out-old.
         let listed = usage.live.list_live_and_recent(50, false, t1);
         let row = listed
             .iter()
@@ -1680,7 +1619,6 @@ mod tests {
             "pure list read must see updated outbound_session_id 'out-02' (stale 'out-old' must not pollute sessions), got {row}"
         );
 
-        // Path B: filtering by `vm_id=newvm` must match immediately.
         let mut fl = serde_json::Map::new();
         fl.insert("vm_id".into(), serde_json::json!("newvm"));
         let owner_keys = std::collections::HashSet::new();
@@ -1689,7 +1627,6 @@ mod tests {
             "vm_id=newvm filter must match updated in-flight entry"
         );
 
-        // Path C: first cursorless handshake after idle sees fresh snapshot and no stale out-old.
         let _sub2 = usage.log_stream.subscribe(None, t1).expect("handshake");
         let after_handshake = usage.live.list_live_and_recent(50, false, now_ms());
         let row2 = after_handshake
@@ -1755,9 +1692,6 @@ mod tests {
         });
         let _bridge = attach_usage_log_bridge(&sink, cache, None, Arc::clone(&usage));
 
-        // Deterministic barrier probe placed inside `has_lifecycle_interest(Inflight)`:
-        // pauses producer right after the bridge's gate returns false, lets the first subscriber
-        // handshake + take its initial snapshot, then releases the producer.
         let entered_gate = Arc::new(Barrier::new(2));
         let release_producer = Arc::new(Barrier::new(2));
         let fired = Arc::new(AtomicBool::new(false));
@@ -1794,10 +1728,8 @@ mod tests {
             );
         });
 
-        // Wait until producer enters `has_lifecycle_interest(Inflight)`.
         entered_gate.wait();
 
-        // First subscriber handshakes and immediately snapshots live in-flight entries.
         let mut sub = usage
             .log_stream
             .subscribe(None, now_ms())
@@ -1807,7 +1739,6 @@ mod tests {
             .iter()
             .any(|v| v.get("request_id") == Some(&serde_json::json!("req-r9-p2-1-barrier")));
 
-        // Release producer and wait for mark_inflight + hub flush.
         release_producer.wait();
         prod_handle.join().expect("producer thread join");
         usage.log_stream.flush_pending().await;

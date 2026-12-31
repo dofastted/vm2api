@@ -15,14 +15,10 @@ pub const MIN_WORKER_THREADS: usize = 1;
 pub const MAX_WORKER_THREADS: usize = 256;
 pub const DEFAULT_MAX_BODY_CEILING_BYTES: usize = 128 * 1024 * 1024;
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
-/// `KIN_SCHEDULER_LEASE_TTL_MS` default.
 pub const DEFAULT_SCHEDULER_LEASE_TTL_MS: u64 = 120_000;
-/// `KIN_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS` default (`EngineOptions::default()`).
 pub const DEFAULT_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS: u64 = 2_000;
-/// `KIN_SCHEDULER_REAP_INTERVAL_MS` default.
 pub const DEFAULT_SCHEDULER_REAP_INTERVAL_MS: u64 = 5_000;
 
-/// A positive integer env var, else `default` (unset, empty, `0` or garbage).
 fn positive_u64_env(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
@@ -31,10 +27,8 @@ fn positive_u64_env(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// `dataplane_mode` in the gateway stats and listen log. Every platform is on Rust.
 pub const DATAPLANE_MODE: &str = "all";
 
-/// Node types whose live telemetry the Rust dataplane owns in the scheduler.
 pub const DATAPLANE_NODE_TYPES: [NodeType; 4] = [
     NodeType::ClaudeVm,
     NodeType::CodexVm,
@@ -84,18 +78,11 @@ pub struct GatewayConfig {
     pub rate_refill_per_sec: f64,
     pub rate_capacity_explicit: bool,
     pub max_body_bytes: usize,
-    /// `EngineOptions.lease_ttl_ms` (`KIN_SCHEDULER_LEASE_TTL_MS`).
     pub scheduler_lease_ttl_ms: u64,
-    /// `EngineOptions.config_barrier_timeout_ms` (`KIN_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS`).
     pub scheduler_config_barrier_timeout_ms: u64,
-    /// Embedded scheduler lease reaper period (`KIN_SCHEDULER_REAP_INTERVAL_MS`).
     pub scheduler_reap_interval_ms: u64,
-    /// `EngineOptions.reserved_headroom_pct` (`KIN_POOL_RESERVED_HEADROOM_PCT`, `0..=90`).
     pub pool_reserved_headroom_pct: u8,
-    /// `EngineOptions.reserved_headroom_yield_keys` (`KIN_POOL_RESERVED_HEADROOM_YIELD_KEYS`).
     pub pool_reserved_headroom_yield_keys: Vec<compact_str::CompactString>,
-    /// The embedding caller pushes the scheduler topology itself, so no Rust topology controller
-    /// runs. Never set from the environment; the gateway binary always leaves it `false`.
     pub external_topology: bool,
 }
 
@@ -141,8 +128,6 @@ impl Default for GatewayConfig {
 }
 
 impl GatewayConfig {
-    // The two host-network colors have distinct listen ports, even on installations
-    // predating KIN_BG_COLOR. A kernel child dies with its own container.
     pub(crate) fn codex_run_dir(&self) -> Option<PathBuf> {
         self.bluegreen_enabled.then(|| {
             self.project_root
@@ -151,7 +136,6 @@ impl GatewayConfig {
         })
     }
 
-    /// `EngineOptions` from `KIN_SCHEDULER_*` / `KIN_POOL_RESERVED_HEADROOM_*`.
     pub fn engine_options(&self) -> scheduler_core::EngineOptions {
         scheduler_core::EngineOptions {
             lease_ttl_ms: self.scheduler_lease_ttl_ms,
@@ -316,10 +300,6 @@ impl GatewayConfig {
     }
 }
 
-/// Resolve a project config file preferring `<project_root>/config/<file_name>`,
-/// falling back to the legacy `<project_root>/src/config/<file_name>` layout only
-/// when the root file does not exist and the legacy file does (preserves compatibility
-/// with legacy host bind mounts without introducing directory symlinks).
 pub fn resolve_project_config_file(project_root: &std::path::Path, file_name: &str) -> PathBuf {
     let primary = project_root.join("config").join(file_name);
     if primary.exists() {
@@ -332,7 +312,6 @@ pub fn resolve_project_config_file(project_root: &std::path::Path, file_name: &s
     primary
 }
 
-/// Parse `KIN_RATE_CAP` / `KIN_RATE_REFILL` matching `src/lib/core/config.mjs:255-257`.
 pub fn parse_rate_limit_env(cap_raw: Option<&str>, refill_raw: Option<&str>) -> (f64, f64, bool) {
     let cap_trimmed = cap_raw.map(str::trim).filter(|s| !s.is_empty());
     let rate_capacity_explicit = cap_trimmed.is_some();
@@ -349,7 +328,6 @@ pub fn parse_rate_limit_env(cap_raw: Option<&str>, refill_raw: Option<&str>) -> 
     (rate_capacity, rate_refill_per_sec, rate_capacity_explicit)
 }
 
-/// Parse `KIN_MAX_BODY` ceiling matching `src/lib/core/config.mjs:248`.
 pub fn parse_max_body_env(raw: Option<&str>) -> usize {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
@@ -358,9 +336,6 @@ pub fn parse_max_body_env(raw: Option<&str>) -> usize {
         .unwrap_or(DEFAULT_MAX_BODY_CEILING_BYTES)
 }
 
-/// Resolve inbound request body limit from `routing.failover.max_request_mib` (`8..=128` MiB,
-/// default `32` MiB), capped by the process ceiling (`KIN_MAX_BODY`, default `128` MiB),
-/// matching `src/lib/core/config.mjs:69-91` (`maxRequestBytes` / `inboundBodyLimit`).
 pub fn resolve_inbound_body_limit_bytes(
     routing: &serde_json::Value,
     ceiling_bytes: usize,

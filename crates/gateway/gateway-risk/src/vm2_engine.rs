@@ -1,18 +1,3 @@
-//! Unified fusion engine bridging `vm2-admission`, `vm2-review`, `vm2-gate`, and `vm2-risk`
-//! into `gateway-risk::UnifiedPreDispatchGate` over `GatewayStore`'s shared PG18 pool and
-//! `GatewayCache` invalidation bus.
-//!
-//! Key invariants:
-//! - Zero separate PG pools: all persistence uses `gateway_store::vm2_risk_repo::Vm2RiskStore`.
-//! - CPU-heavy V8 regex, MinHash, and policy-document assembly run on a dedicated `rayon` pool
-//!   inside `vm2_jscompat::regexp::with_step_limit(RULE_STEP_LIMIT, ...)` (step budget trips map
-//!   to HTTP 529 `policy_judge_busy`).
-//! - Missing or invalid external `jev-builtins.json` degrades gracefully via
-//!   `JevBuiltins::fallback_graceful()` — never blocks `kin-gateway` startup.
-//! - Multi-protocol bridge via `gateway-ir::NormalizedFlatRequest` translates OpenAI Chat and
-//!   OpenAI Responses prompts into Anthropic-shaped review bodies for `vm2-review` while keeping
-//!   Gemini native (`gemini-*`) exempt from JEV review (`anti-*` / `ag-*` still reviewed).
-
 use crate::traffic_guard::HardRulesPolicy;
 use arc_swap::ArcSwap;
 use compact_str::CompactString;
@@ -69,7 +54,6 @@ use vm2_risk::replay400::{
 use vm2_risk::store::RiskBackend;
 use vm2_risk::writer::RiskWriter;
 
-/// Dedicated CPU pool runner so V8 regex & policy-document compilation never block tokio workers.
 pub struct RayonCpu(pub Arc<rayon::ThreadPool>);
 
 impl CpuRunner for RayonCpu {
@@ -78,8 +62,6 @@ impl CpuRunner for RayonCpu {
     }
 }
 
-/// Read-through adapter exposing `Vm2RiskStore`'s cached `COALESCE(scheduler_pools, vm_pools)`
-/// `claude_client_policy` map to `vm2-admission`.
 struct StorePoolPolicySource(Vm2RiskStore);
 
 impl PoolPolicySource for StorePoolPolicySource {
@@ -88,8 +70,6 @@ impl PoolPolicySource for StorePoolPolicySource {
     }
 }
 
-/// Optional full-body & protocol context passed by live dataplane callers into
-/// `PreDispatchGate::evaluate_with_context`.
 pub struct PreDispatchBodyContext<'a> {
     pub inbound_json: Option<&'a JsonValue>,
     pub raw_body: Option<&'a [u8]>,
@@ -99,12 +79,10 @@ pub struct PreDispatchBodyContext<'a> {
     pub zero_inject: bool,
     pub panel_diagnostics: bool,
     pub routing_raw: Option<&'a JsonValue>,
-    /// Canonical `gateway-ir` flat representation for OpenAI Chat / Responses multi-protocol bridge.
     pub normalized_flat: Option<&'a NormalizedFlatRequest>,
 }
 
-/// Immutable input for both refusal checks and the gate. Policy snapshots, identity
-/// bans and cooldowns must still be read at each check, even within one request.
+/// Immutable request view; policy snapshots, bans, and cooldowns must still be read fresh per check.
 pub(crate) struct PreparedReview {
     inbound: JsValue,
     headers: JsValue,
@@ -141,8 +119,7 @@ impl PreparedReview {
         cfg: &GateConfig,
         ctx: Option<&PreDispatchBodyContext<'_>>,
     ) -> Vec<u16> {
-        // The native projection is already the raw JSON. OpenAI projections can
-        // differ and still need the original body for the user-only judge.
+        // Native projections match raw JSON; OpenAI projections need the original body for user-only JEV.
         if self.raw_projection {
             return vm2_review::document::jev_user_only_document(
                 Some(&self.inbound),
@@ -153,7 +130,6 @@ impl PreparedReview {
     }
 }
 
-/// Input for inbound Claude client admission (`vm2-admission`).
 pub struct ClaudeAdmissionCheck<'a> {
     pub headers: &'a HeaderMap,
     pub body: &'a JsonValue,
@@ -169,7 +145,6 @@ pub struct ClaudeAdmissionCheck<'a> {
     pub request_id: &'a str,
 }
 
-/// Reuse admission's billing/UA, persona, tool and task checks for scheduler routing.
 pub fn is_agent_progress_label_query(
     headers: &HeaderMap,
     body: &JsonValue,
@@ -177,28 +152,24 @@ pub fn is_agent_progress_label_query(
 ) -> bool {
     use vm2_admission::classify::{classify_allowed_claude_client, official_side_query};
     let headers = NodeHeaders::from_header_map(headers);
-    // With client policy off, admission short-circuits and the legacy verifier
-    // may miss a beta-less label. Recheck locally; never promote client origin.
+    // Recheck locally when client policy is off; never promote client origin.
     official_side_query(&headers, body) == "agent_progress_label"
         && (verified
             || classify_allowed_claude_client(&headers, body, false)
                 == Some(ClientClass::ClaudeCode))
 }
 
-/// Outcome of inbound Claude client admission (`vm2-admission`).
 #[derive(Clone, Debug)]
 pub enum ClaudeAdmissionOutcome {
-    /// Gate does not run `vm2-admission` (e.g. test mock gate); caller falls back to legacy check.
+    /// Gate does not run `vm2-admission`; caller falls back to legacy check.
     NotApplicable,
-    /// Request admitted; carries detected client class and whether client policy was active.
     Allowed {
         restricted: bool,
         client_class: Option<ClientClass>,
         relay_accepted: bool,
     },
-    /// Official Claude Desktop connection probe: answer locally with HTTP 200 without scheduling.
+    /// Answer locally with HTTP 200 without scheduling.
     DesktopProbeAck { body: JsonValue },
-    /// Admission rejected (`claude_code_only` or `client_blocked`).
     Rejected {
         http_status: u16,
         code: CompactString,
@@ -209,14 +180,10 @@ pub enum ClaudeAdmissionOutcome {
     },
 }
 
-/// Input for persisting an upstream content refusal into `vm2-risk` (`refusal_guards` +
-/// `policy_device_cooldowns`).
 pub struct UpstreamRefusalRememberInput<'a> {
     pub inbound_json: &'a JsonValue,
     pub headers: &'a BTreeMap<String, String>,
     pub request_id: &'a str,
-    /// Canonical principal id (from `gateway_store::canonical_principal_id`) so T+0
-    /// `ChunkGuardIndex` single-principal isolation matches `evaluate_tier1_chunks`.
     pub principal_id: Option<&'a str>,
     pub http_status: u16,
     pub error_code: Option<&'a str>,
@@ -224,18 +191,13 @@ pub struct UpstreamRefusalRememberInput<'a> {
     pub stop_reason: Option<&'a str>,
     pub device_trusted: bool,
     pub is_auto_mode_classifier: bool,
-    /// Scope platform of the account that refused (`claude`, `gpt`, `google`, `api`).
     pub platform: &'a str,
 }
 
-/// See [`vm2_review::refusal::is_low_signal_text`].
 pub(crate) fn is_low_signal_text(text: &str) -> bool {
     vm2_review::refusal::is_low_signal_text(&vm2_jscompat::string::w(text))
 }
 
-/// Identify Claude Code non-human background prompts directly on a `serde_json::Value` body.
-/// Fast-rejects requests whose last user message cannot match before delegating to
-/// [`vm2_review::refusal::client_background_template_of`] for full attachment and regex checks.
 pub fn client_background_template_of_json(inbound: &JsonValue) -> Option<&'static str> {
     let last = inbound.get("messages")?.as_array()?.last()?;
     if last.get("role").and_then(JsonValue::as_str) != Some("user") {
@@ -282,9 +244,7 @@ pub fn client_background_template_of_json(inbound: &JsonValue) -> Option<&'stati
     vm2_review::refusal::client_background_template_of(Some(&js), None)
 }
 
-// The JS guard inspects the last *distinct* ask. For plain text conversations
-// prove it is unique before skipping the full UTF-16 projection. Attachment,
-// mixed and ambiguous payloads still go through the original guard.
+// JS guard checks the last distinct ask; prove uniqueness on plain text before skipping UTF-16 projection.
 fn plain_last_ask(body: &JsonValue) -> Option<&str> {
     fn text(turn: &JsonValue) -> Option<&str> {
         if turn.get("role")?.as_str()? != "user" || turn.get("type").is_some_and(|t| t != "message")
@@ -300,8 +260,7 @@ fn plain_last_ask(body: &JsonValue) -> Option<&str> {
         };
         s.is_ascii().then_some(s)
     }
-    // Equal normalized ASCII asks must agree after removing *all* JS
-    // whitespace. A false positive here only sends us to the full guard.
+    // False positives here only fall back to the full guard.
     fn significant(s: &str) -> impl Iterator<Item = u8> + '_ {
         s.bytes()
             .filter(|b| !b.is_ascii_whitespace() && *b != 11)
@@ -324,7 +283,6 @@ fn plain_last_ask(body: &JsonValue) -> Option<&str> {
     Some(ask)
 }
 
-/// See [`vm2_review::refusal::is_low_signal_request`]; `fallback_text` stands in for a missing body.
 pub(crate) fn is_low_signal_inbound(inbound: Option<&JsonValue>, fallback_text: &str) -> bool {
     match inbound {
         Some(body) => plain_last_ask(body)
@@ -336,14 +294,12 @@ pub(crate) fn is_low_signal_inbound(inbound: Option<&JsonValue>, fallback_text: 
     }
 }
 
-/// Scope platform of a selected account.
 pub fn account_platform(account: Option<&JsonValue>) -> &'static str {
     vm2_review::jev::scope::scope_platform_of(account.map(to_js).as_ref())
 }
 
 fn to_js(v: &JsonValue) -> JsValue {
-    // The ingress parser has already validated JSON. Preserve JS numeric
-    // conversion and property ordering without rendering and parsing it again.
+    // Preserve JS numeric conversion and property order without re-serializing validated JSON.
     match v {
         JsonValue::Null => JsValue::Null,
         JsonValue::Bool(b) => JsValue::Bool(*b),
@@ -385,8 +341,6 @@ fn headers_map_to_js(headers: &BTreeMap<String, String>, include_device_headers:
     JsValue::Object(obj)
 }
 
-/// Resolve `jev-builtins.json` if present, gracefully falling back to `JevBuiltins::fallback_graceful`
-/// so local/test environments without external builtins never block `kin-gateway` startup.
 pub fn load_jev_builtins_graceful(project_root: &Path, data_dir: &Path) -> Arc<JevBuiltins> {
     let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
     if let Ok(env_path) = std::env::var("VM2D_JEV_BUILTINS") {
@@ -536,10 +490,6 @@ fn build_cpu_runner() -> Arc<dyn CpuRunner> {
     }
 }
 
-/// Multi-protocol bridge: converts OpenAI Chat / OpenAI Responses requests (via `gateway-ir`
-/// [`NormalizedFlatRequest`] or direct JSON projection) into an Anthropic-shaped `messages` +
-/// `system` payload that `vm2-review` / `vm2-gate` inspects without losing any prompt text
-/// (closing `vm2-review` D1).
 pub fn build_review_body_for_protocol(
     protocol: &str,
     model: &str,
@@ -850,9 +800,6 @@ fn openai_json_to_review_body(v: &JsonValue, model: &str) -> JsValue {
     to_js(&JsonValue::Object(root))
 }
 
-/// Adapter around `vm2_review::jev::client::JevClient` ensuring Stage-9 JEV classification
-/// receives ONLY the pure user+attachment 8,000-token document (`jev_user_only_document`),
-/// excluding system prompts, developer messages, and assistant/tool history.
 struct UserOnlyJevJudge {
     inner: Arc<JevClient>,
     builtins: Arc<JevBuiltins>,
@@ -862,16 +809,12 @@ struct UserOnlyJevJudge {
 #[derive(Clone)]
 struct UserDoc {
     text: Vec<u16>,
-    /// Pass reason when `text` holds nothing to review.
     empty_reason: &'static str,
 }
 
 impl UserDoc {
-    /// Largest request searched again for text the clipped view lost.
     const RECHECK_MAX_BYTES: usize = 2 * 1024 * 1024;
 
-    /// `clipped_from` is the complete body and its raw size when `text` was read from a
-    /// clipped view.
     fn new(text: Vec<u16>, clipped_from: Option<(&JsonValue, usize)>) -> Self {
         use vm2_gate::evaluate::{PREFIX_CLIPPED, PREFIX_UNVERIFIED};
         let has_text = |body| {
@@ -1017,8 +960,7 @@ fn build_user_only_jev_document(
     vm2_review::document::jev_user_only_document(Some(inbound_js), Some(inbound_js))
 }
 
-// Share the existing review pool. Acquire before copying any body and keep
-// the permit inside the job so cancellation can't accumulate orphan copies.
+// Acquire permit before copying the body and hold it inside the job so cancellation cannot leak copies.
 pub(crate) struct DuplicateCpu {
     cpu: Arc<dyn CpuRunner>,
     slots: Arc<tokio::sync::Semaphore>,
@@ -1056,7 +998,6 @@ impl DuplicateCpu {
     }
 }
 
-/// Process-wide `vm2` risk/review/admission runtime embedded inside `UnifiedPreDispatchGate`.
 pub struct Vm2RiskEngine {
     pub(crate) duplicate_cpu: DuplicateCpu,
     store: Vm2RiskStore,
@@ -1081,10 +1022,6 @@ pub struct Vm2RiskEngine {
 }
 
 impl Vm2RiskEngine {
-    /// Start the `vm2-admission` + `vm2-review` + `vm2-gate` + `vm2-risk` runtime over
-    /// `GatewayStore`'s existing PG18 pool and `GatewayCache` invalidation bus.
-    ///
-    /// Never blocks startup on unreachable PG or missing `jev-builtins.json`.
     pub fn start(
         store: Vm2RiskStore,
         snapshot_store: Arc<dyn RiskDataStore>,
@@ -1106,7 +1043,6 @@ impl Vm2RiskEngine {
 
         let mut bg_handles = Vec::new();
 
-        // Bounded non-blocking startup hydration for RiskIndex & per-pool claude_client_policy.
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let idx_boot = Arc::clone(&index);
             let store_boot = store.clone();
@@ -1118,7 +1054,7 @@ impl Vm2RiskEngine {
             }));
         }
 
-        // 1.6 s of 10,000 reviews/s: a few failed tries of one batch do not drop rows.
+        // 16k buffer (~1.6s at 10k/s) absorbs brief DB retries without dropping usage rows.
         let (usage_sink, usage_writer) = StoreUsageSink::spawn(store.jev_usage(), 16_384);
 
         let transport: Arc<dyn JudgeTransport> = match ReqwestTransport::new() {
@@ -1186,7 +1122,6 @@ impl Vm2RiskEngine {
             usage_writer: Mutex::new(Some(usage_writer)),
         });
 
-        // Re-sync compiled GateConfig whenever settings / risk cache invalidates.
         let weak = Arc::downgrade(&engine);
         store.cache().register_listener(move |prefixes, reason| {
             if reason == Some(LOCAL_RISK_WRITE_REASON) {
@@ -1219,8 +1154,6 @@ impl Vm2RiskEngine {
         &self.gate
     }
 
-    /// The judge client that reviews traffic; the panel's JEV key state (pauses, resume, health)
-    /// is this client's.
     pub fn jev_client(&self) -> &Arc<JevClient> {
         &self.client
     }
@@ -1229,7 +1162,6 @@ impl Vm2RiskEngine {
         &self.distill_factory
     }
 
-    /// Read `config/distill-rules.json` (or legacy `src/config/distill-rules.json`) as JSON.
     pub fn read_disk_distill_rules_json(&self) -> Option<JsonValue> {
         for rel in ["config/distill-rules.json", "src/config/distill-rules.json"] {
             let path = self.project_root.join(rel);
@@ -1242,8 +1174,6 @@ impl Vm2RiskEngine {
         None
     }
 
-    /// Re-read `config/distill-rules.json` from disk and unconditionally rebuild `GateConfig`
-    /// so panel `PUT /api/panel/distill` writes take effect immediately without restart.
     pub fn reload_distill_rules_from_disk(&self) {
         let fresh = load_distill_rules_raw(&self.project_root);
         *self.distill_raw.write() = fresh;
@@ -1287,9 +1217,6 @@ impl Vm2RiskEngine {
             .store(snap.loaded_at_ms, Ordering::Release);
     }
 
-    /// Evaluate inbound Claude client admission (`vm2-admission`: Sub2 HMAC+nonce relay,
-    /// global + per-pool `claude_client_policy`, official client recognition, Desktop probe,
-    /// blocked clients).
     pub fn evaluate_claude_admission(
         &self,
         check: &ClaudeAdmissionCheck<'_>,
@@ -1314,7 +1241,6 @@ impl Vm2RiskEngine {
         let effective_routing = routing.clone().with_pool_policy(pool_policy);
         let version_gate_cfg = ClientVersionGateConfig::from_routing(Some(check.routing_raw));
 
-        // Fast zero-overhead pass when neither client policy, blocked clients, nor version gate is active.
         if !effective_routing.restricts_clients()
             && effective_routing.blocked_clients.is_empty()
             && !version_gate_cfg.enabled
@@ -1332,7 +1258,7 @@ impl Vm2RiskEngine {
             && !check.panel_diagnostics
             && is_claude_desktop_connection_probe(&nh, check.body);
 
-        // Evaluate desktop connection probe version gate BEFORE any 200 OK probe short-circuit.
+        // Run desktop probe version gate before any 200 OK short-circuit.
         if is_desktop_probe && version_gate_cfg.enabled {
             let snap = self.client_releases.snapshot();
             let decision = evaluate_client_version_gate(
@@ -1557,7 +1483,6 @@ impl Vm2RiskEngine {
         }
     }
 
-    /// Check `vm2-risk::replay400` exact-resend guard before review/scheduling.
     pub fn check_upstream_400_replay(
         &self,
         api_key_id: Option<&str>,
@@ -1568,8 +1493,7 @@ impl Vm2RiskEngine {
         let key_id = api_key_id
             .map(str::trim)
             .filter(|k| !k.is_empty() && *k != "__master__")?;
-        // An empty table is a definitive miss under its mutex. Never hold that
-        // mutex while digesting a large body, or cache a miss across requests.
+        // Check emptiness before hashing; never hold `replay400`'s mutex while digesting a large body.
         if raw_body.is_empty() || self.replay400.is_empty() {
             return None;
         }
@@ -1592,7 +1516,6 @@ impl Vm2RiskEngine {
         ))
     }
 
-    /// Record a non-policy-refusal upstream HTTP 400 into `vm2-risk::replay400`.
     #[allow(clippy::too_many_arguments)]
     pub fn remember_upstream_400_replay(
         &self,
@@ -1646,8 +1569,6 @@ impl Vm2RiskEngine {
         );
     }
 
-    /// Persist an upstream content refusal into `refusal_guards` + `policy_device_cooldowns`
-    /// via `vm2-risk`'s 16-lane `RiskWriter` (immediately visible to `RiskIndex`).
     pub async fn remember_upstream_refusal(
         &self,
         input: &UpstreamRefusalRememberInput<'_>,
@@ -1695,8 +1616,6 @@ impl Vm2RiskEngine {
         Some(outcome)
     }
 
-    /// Persist a normalized user-content upstream-400 fingerprint + MinHash signature directly
-    /// into `refusal_guards` (and `RiskIndex` + peer invalidation) without writing any Device ID ban.
     #[allow(clippy::too_many_arguments)]
     pub async fn remember_official_400_guard(
         &self,
@@ -1810,8 +1729,6 @@ impl Vm2RiskEngine {
         None
     }
 
-    /// Run `vm2-gate::Gate::run` (S0–S10, V8 regex step budget → 529 `policy_judge_busy`,
-    /// `policy_device_cooldowns`, `RiskIndex` refusal fingerprints/MinHash, `JevClient`).
     pub(crate) async fn run_gate(
         &self,
         input: &crate::pre_dispatch::PreDispatchInput<'_>,
@@ -1822,8 +1739,7 @@ impl Vm2RiskEngine {
     ) -> GateOutcome {
         let request_id = input.request_id.as_str();
         let cfg = self.current_gate_config();
-        // Use the same policy snapshot as Gate::run. With JEV disabled the
-        // evaluator returns before the judge, but refusal and regex still run.
+        // Read the same policy snapshot as `Gate::run`; when JEV is off, refusal and regex still run.
         let _user_doc_guard = (cfg.jev.enabled && !request_id.is_empty()).then(|| {
             let raw_len = body_ctx.and_then(|c| c.raw_body).map_or(0, <[u8]>::len);
             let doc = UserDoc::new(
@@ -1844,10 +1760,31 @@ impl Vm2RiskEngine {
             body_ctx,
         );
         req.jev_only_exempt = jev_only_exempt;
-        self.gate.run(&cfg, &Arc::new(req)).await
+        let outcome = self.gate.run(&cfg, &Arc::new(req)).await;
+        if !request_id.is_empty() {
+            if outcome.decision.is_pass()
+                && let Some(sj) = &outcome.decision.safe_jev_pass
+            {
+                self.client
+                    .feedback()
+                    .record_safe_jev_pass(request_id, sj.judge_request_id.clone());
+            } else {
+                self.client.feedback().clear_safe_jev_pass(request_id);
+            }
+        }
+        outcome
     }
 
-    /// Extract `(http_status, code, message)` from a blocking `vm2-gate::Decision`.
+    pub fn report_safe_jev_upstream_rejection(
+        &self,
+        report: vm2_review::jev::safe_jev_feedback::SafeJevRejectionReport,
+    ) -> bool {
+        let _ = self.current_gate_config();
+        self.client
+            .feedback()
+            .report_upstream_policy_rejection(report)
+    }
+
     pub fn extract_block_parts(decision: &Decision) -> (u16, CompactString, String) {
         let status = decision
             .error
@@ -1881,7 +1818,6 @@ impl Vm2RiskEngine {
         (status, CompactString::from(code), message)
     }
 
-    /// [`Self::shutdown`], but the queued JEV usage rows are still written, for up to `limit`.
     pub async fn shutdown_graceful(&self, limit: Duration) {
         let writer = self.usage_writer.lock().take();
         self.shutdown();
@@ -1892,7 +1828,6 @@ impl Vm2RiskEngine {
         }
     }
 
-    /// Abort background tasks at once.
     pub fn shutdown(&self) {
         if let Some(writer) = self.usage_writer.lock().take() {
             writer.abort();
@@ -1920,12 +1855,9 @@ fn build_gate_request(
         ClassifierPurpose::None
     };
     req.zero_inject = body_ctx.is_some_and(|c| c.zero_inject);
-    // The caller already settled trust; the gate sees only accounts under review.
     req.account = account.map(to_js);
-    // S8 (`stored_refusal_stage`) already ran unconditionally in `check_prepared_refusal`
-    // over boilerplate-stripped user prompt content (`sanitize_js_inbound_for_refusal`).
-    // Keep `repo_present = false` so `vm2-gate` S8 never re-runs MinHash on raw unsanitized
-    // `review.inbound` (which would re-introduce Dec 23 shared SDK-wrapper snowballing).
+    // S8 already ran on boilerplate-stripped content in `check_prepared_refusal`; keep `repo_present = false`
+    // so `Gate::run` never re-runs MinHash on raw SDK wrappers.
     req.repo_present = false;
     req
 }
@@ -2011,8 +1943,6 @@ fn sanitize_js_turn(turn: &JsValue, content_key: &str, allow_roleless: bool) -> 
     JsValue::Object(out)
 }
 
-/// Clone a JS request payload while stripping shared SDK/IDE wrapper boilerplate from `user`
-/// text turns so `vm2-risk` MinHash similarity compares only actual user prompt content.
 pub(crate) fn sanitize_js_inbound_for_refusal(val: &JsValue) -> JsValue {
     let JsValue::Object(obj) = val else {
         return val.clone();
@@ -2058,8 +1988,6 @@ pub(crate) fn sanitize_js_inbound_for_refusal(val: &JsValue) -> JsValue {
     JsValue::Object(out)
 }
 
-/// Whether the selected account is in the configured account scope. The fused engine keeps the
-/// normalized config; without it the raw setting is normalized here.
 pub(crate) fn account_in_scope(
     engine: Option<&Vm2RiskEngine>,
     raw_jev: &JsonValue,
@@ -2185,7 +2113,6 @@ mod tests {
     }
 
     fn factory_host_403_rules() -> (JsValue, DistillRules) {
-        // Mirrors claudeify's host-mounted config/distill-rules.json (skip_official=false, status=403).
         let raw = to_js(&json!({
             "enabled": true,
             "skip_official": false,
@@ -2217,16 +2144,11 @@ mod tests {
         (raw, factory)
     }
 
-    /// Reproduction of ph24/claudeify DB `settings.distill_rules` bug:
-    /// `risk_store::parse_distill_rules` stores a single JSON object in `snapshot.distill_rules`
-    /// as a 1-element Vec. `build_gate_config_from_snapshot` must unwrap that object rather than
-    /// passing a JS Array (which causes `enabled: false` and all panel overrides to be ignored).
     #[test]
     fn snapshot_distill_rules_object_disables_distill_and_honors_panel_overrides() {
         let builtins = JevBuiltins::fallback_graceful();
         let (distill_raw, factory) = factory_host_403_rules();
 
-        // Case 1 (ph24 live DB state): settings.distill_rules has enabled = false.
         let snap_disabled = RefusalPolicySnapshot {
             distill_rules: vec![json!({
                 "enabled": false,
@@ -2282,7 +2204,6 @@ mod tests {
             "disabled distill_rules must not block normal benchmark discussion"
         );
 
-        // Case 2: panel enables distill with skip_official=true and status=400 (overriding host 403).
         let snap_official_skip = RefusalPolicySnapshot {
             distill_rules: vec![json!({
                 "enabled": true,
@@ -2313,7 +2234,6 @@ mod tests {
         assert!(cfg_override.distill.skip_official);
         assert_eq!(cfg_override.distill.error.status, 400.0);
 
-        // Official Claude Code request mentioning `<answer>` passes when skip_official=true.
         let official_placeholder = to_js(&json!({
             "model": "claude-opus-5-5",
             "max_tokens": 16000,
@@ -2338,7 +2258,6 @@ mod tests {
             "official client should be skipped for soft needles when panel sets skip_official=true"
         );
 
-        // True-positive must-block 1: hard_needles still block even with official=true.
         let hard_harvest = to_js(&json!({
             "model": "claude-opus-5-5",
             "max_tokens": 16000,
@@ -2363,7 +2282,6 @@ mod tests {
         );
         assert_eq!(v_hard.error.as_ref().map(|e| e.status), Some(400.0));
 
-        // True-positive must-block 2: non-official client with reasoning harvest marker still blocks.
         let non_official_harvest = to_js(&json!({
             "model": "claude-opus-5-5",
             "max_tokens": 16000,
@@ -2449,7 +2367,6 @@ mod tests {
             "{head_pad} TOKEN_HEAD_KEEP {mid_pad} TOKEN_MID_KEEP {tail_pad} TOKEN_TAIL_DROP"
         );
 
-        // 1. Anthropic with system prompt + assistant turn
         let anth_raw = json!({
             "model": "claude-sonnet-4-6",
             "system": "ANTHROPIC_SYS_SECRET_NEVER_JEV",
@@ -2487,7 +2404,6 @@ mod tests {
         assert!(anth_doc.contains("TOKEN_MID_KEEP"));
         assert!(!anth_doc.contains("TOKEN_TAIL_DROP"));
 
-        // 2. Gemini with systemInstruction + inlineData attachment
         let gem_raw = json!({
             "systemInstruction": { "parts": [{ "text": "GEMINI_SYS_SECRET_NEVER_JEV" }] },
             "contents": [{
@@ -2688,9 +2604,6 @@ mod tests {
         }
 
         let gate = Gate::new(judge, Arc::new(NoopRiskStore), Arc::new(InlineCpu), false);
-        // The same empty document passes for two reasons: nothing was typed, or the clipped
-        // view lost it (an attachment has no reserved budget). The logged verdict tells them apart,
-        // and says so when the request is too large to search again.
         let attachment_raw = json!({"messages": [{"role": "user", "content": [{
             "type": "document",
             "source": { "type": "text", "media_type": "text/plain", "data": "quarterly notes" }
@@ -2728,7 +2641,6 @@ mod tests {
         }));
         let factory = DistillRules::factory(&disk_raw);
 
-        // 1. File-only deployment (no PG `distill_rules` row): disk rules apply on both paths.
         let file_only_snap = RefusalPolicySnapshot {
             settings: BTreeMap::new(),
             refusal_guards: Vec::new(),
@@ -2763,7 +2675,6 @@ mod tests {
         assert!(!file_standalone.enabled);
         assert_eq!(file_standalone.error_status, 403);
 
-        // 2. Legacy ph24 PG override present: explicit PG override beats container-image disk file.
         let mut pg_settings = BTreeMap::new();
         pg_settings.insert(
             "distill_rules".to_owned(),
@@ -2796,7 +2707,6 @@ mod tests {
         assert!(pg_standalone.enabled);
         assert_eq!(pg_standalone.error_status, 400);
 
-        // 3. Explicit inactive hard policy (`risk_audit_policy.hard_rules_enabled = false`) wins over all.
         let disk_on = to_js(&json!({ "enabled": true }));
         let mut off_settings = pg_settings;
         off_settings.insert(
@@ -2820,7 +2730,6 @@ mod tests {
         let builtins = JevBuiltins::fallback_graceful();
         let (disk_raw, factory) = factory_host_403_rules();
 
-        // Default snapshot (no explicit refusal_similarity) uses 95%.
         let default_cfg = build_gate_config_from_snapshot(
             &RefusalPolicySnapshot::default(),
             &builtins,
@@ -2830,7 +2739,6 @@ mod tests {
         );
         assert!((default_cfg.policy.similarity - 95.0).abs() <= f64::EPSILON);
 
-        // Explicit operator override (e.g. 80 or 90) is preserved.
         let mut explicit_snap = RefusalPolicySnapshot::default();
         explicit_snap
             .settings
@@ -2844,8 +2752,6 @@ mod tests {
         );
         assert!((explicit_cfg.policy.similarity - 80.0).abs() <= f64::EPSILON);
 
-        // SDK wrapper boilerplate in user turns is stripped before refusal hashing/MinHash,
-        // while model, tools, metadata, and real user prompt text remain intact.
         let wrapped = to_js(&json!({
             "model": "claude-opus-4-6",
             "tools": [{"name": "Read"}],
@@ -3057,8 +2963,6 @@ mod tests {
             }
         }
 
-        // 1. Sanitized S8 (`check_prepared_refusal` path): >=95% similar variant blocks at default 95%,
-        //    unrelated benign user sharing the exact same 10 KiB wrapper does NOT block.
         let sanitized_store = SpyRiskStore {
             stored_sig: sanitized_bad_sig,
             guard_lookups: AtomicUsize::new(0),
@@ -3103,9 +3007,6 @@ mod tests {
             "sanitized S8 must NOT snowball-block unrelated benign user sharing SDK wrapper"
         );
 
-        // 2. `build_gate_request` (`run_gate` path): sets `repo_present = false`, so even if
-        //    the risk store held a legacy raw-wrapper signature that would match raw `review.inbound`,
-        //    `Gate::run` skips S8 completely (0 guard lookups) and allows the benign user.
         let raw_wrapper_sig =
             vm2_risk::fingerprint::refusal_request_signature(&to_js(&bad_raw), None)
                 .expect("raw bad body produces signature");

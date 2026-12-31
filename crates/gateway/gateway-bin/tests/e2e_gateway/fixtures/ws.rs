@@ -55,7 +55,6 @@ pub(crate) async fn rfc6455_read_server_text(stream: &mut tokio::net::TcpStream)
             }
         }
         if opcode == 0x9 {
-            // Ping -> ignore in test loop
             continue;
         }
         assert_eq!(opcode, 0x1, "expected WS Text frame, got opcode {opcode}");
@@ -81,7 +80,6 @@ pub(crate) async fn open_warmed_responses_ws(
         "GET /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {raw_key}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
     tcp.write_all(upgrade_req.as_bytes()).await.unwrap();
-    // TCP can split the upgrade headers across reads. The server waits for our first turn.
     let mut headers = BufReader::new(&mut tcp).lines();
     let status = headers
         .next_line()
@@ -100,7 +98,6 @@ pub(crate) async fn open_warmed_responses_ws(
         .is_empty()
     {}
 
-    // Turn 1: `generate: false` warmup frame -> 3 bare JSON events, zero upstream call!
     let warmup_msg = r#"{"type":"response.create","response":{"model":"gpt-5.4","generate":false,"instructions":"Warmup rule 42","input":"Initial warmup context"}}"#;
     rfc6455_write_masked_text(&mut tcp, warmup_msg).await;
     let mut warmup_resp_id = String::new();
@@ -127,8 +124,6 @@ pub(crate) async fn open_warmed_responses_ws(
 pub(crate) async fn assert_responses_ws_close_reply(mut tcp: tokio::net::TcpStream) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    // A client-initiated Close after a complete response must receive an unmasked
-    // Close reply, not just transport EOF. Payload: 1000 (normal) and "ok".
     let mask = [0x37, 0xfa, 0x21, 0x3d];
     let payload = [0x03, 0xe8, b'o', b'k'];
     let mut close = vec![0x88, 0x84];
@@ -197,7 +192,6 @@ pub(crate) async fn open_raw_responses_ws(
     open_raw_responses_ws_with_headers(ws_state, raw_key, "").await
 }
 
-/// `extra_headers` are complete upgrade header lines, each ending in CRLF.
 pub(crate) async fn open_raw_responses_ws_with_headers(
     ws_state: GatewayHttpState,
     raw_key: &str,

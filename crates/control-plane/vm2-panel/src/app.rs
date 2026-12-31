@@ -1,14 +1,3 @@
-//! The panel entry gate: everything `server.mjs` and `handlePanelInner` do before and after a
-//! panel handler runs, in Node's order.
-//!
-//! Before: baseline security headers (server.mjs:2443), WHATWG URL normalization (respond.mjs:289),
-//! `Cache-Control: no-store` on CRAG shop paths, CORS preflight, controller role / shutdown 503s
-//! (server.mjs:2735-2781), WebSocket tickets, public routes (login/logout/device checkout),
-//! CRAG shop buyer sessions, `requireAuthAsync`, the managed-key 403, `/me` and `/2fa` (before
-//! RBAC), `authorizePanelRoute`, tenant 404s (`denyIfUserMissesVm/Proxy`) and the migration 409.
-//! After: CORS + `x-kin-rewrite` + JSON compression (`json()`, respond.mjs:425-508) and the
-//! post-write hooks (`handlePanel`, panel-routes.mjs:12209-12226).
-
 use crate::acl::PanelRole;
 use crate::auth::{AuthContext, AuthMode, AuthOutcome, AuthRequest, authenticate};
 use crate::handlers::RequestMeta;
@@ -34,16 +23,13 @@ use std::io::Write as _;
 use std::net::SocketAddr;
 use std::sync::LazyLock;
 
-/// Marker extension: the request comes from `/api/integration/v1/*` delegation (`req[INTEGRATION_DELEGATED]`).
 #[derive(Clone, Copy, Debug)]
 pub struct IntegrationDelegated;
 
-/// The integration token behind a delegated request (`req[INTEGRATION_TOKEN_ID]`); the embedding
-/// server inserts it next to [`IntegrationDelegated`] (P6b: credential clear ownership check).
 #[derive(Clone, Debug)]
 pub struct IntegrationTokenId(pub String);
 
-/// Capabilities supplied by the authenticated in-process dispatcher, never from HTTP headers.
+/// Supplied by the authenticated in-process dispatcher, never from HTTP headers.
 #[derive(Clone, Default)]
 pub struct IntegrationPermissions {
     pub read_endpoints: bool,
@@ -52,26 +38,20 @@ pub struct IntegrationPermissions {
     pub key_scope_guard: Option<vm2_store::repos::api_keys::KeyScopeGuard>,
 }
 
-/// Optional transport facts the embedding server may attach (`req.socket`).
 #[derive(Clone, Debug, Default)]
 pub struct TransportInfo {
     pub remote_addr: Option<SocketAddr>,
     pub encrypted: bool,
 }
 
-/// Paths this router owns (`p.startsWith('/admin') || p.startsWith('/api/panel')`).
 pub fn is_panel_path(path: &str) -> bool {
     path.starts_with("/admin") || path.starts_with("/api/panel")
 }
 
-/// The panel as a service: the gate wraps the routing table so URL normalization happens before
-/// route matching. Mount it for `/api/panel*` and `/admin*`.
 pub fn panel_app(state: PanelState) -> axum::Router {
     panel_app_with(state, Vec::new(), |r| r)
 }
 
-/// [`panel_app`] with extra route handlers (see [`crate::routes::router_with`]) and a hook to add
-/// layers to the routing table *inside* the gate (e.g. an `Extension` the extra handlers read).
 pub fn panel_app_with(
     state: PanelState,
     extra: Vec<(
@@ -149,7 +129,6 @@ static PROXY_ID: LazyLock<Regex> =
 static SUBSCRIPTION_BIND: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/api/panel/vms/([^/]+)/crag-license/bind$").unwrap());
 
-/// `cragSubscriptionRoute(method, path)` is non-null (crag-subscription-routes.mjs:7-20).
 fn is_crag_subscription_route(method: &str, path: &str) -> bool {
     const ROOT: &str = "/api/panel/crag-subscription";
     if method == "GET" && (path == ROOT || path == "/api/panel/crag-subscription/orders") {
@@ -172,7 +151,6 @@ fn is_crag_subscription_route(method: &str, path: &str) -> bool {
     ) || SUBSCRIPTION_BIND.is_match(path)
 }
 
-/// Routes Node dispatches before the tenant/migration checks (panel-routes.mjs:3167-3215).
 fn dispatched_before_tenant_checks(method: &str, path: &str, delegated: bool) -> bool {
     path == "/api/panel/gemini"
         || path.starts_with("/api/panel/gemini/")
@@ -190,15 +168,22 @@ const VM_COLLECTION: &[&str] = &[
     "create",
     "create-options",
     "import",
+    "account-import",
     "package",
     "fleet-status",
     "fleet-update",
     "reconcile-fingerprints",
 ];
 const PROXY_COLLECTION: &[&str] = &["import", "config", "probe", "refresh-helpers"];
-const RESERVED_VM_IDS: &[&str] = &["active", "create", "create-options", "import", "package"];
+const RESERVED_VM_IDS: &[&str] = &[
+    "active",
+    "create",
+    "create-options",
+    "import",
+    "account-import",
+    "package",
+];
 
-/// `isValidVmId(id)` (vm-file.mjs:26-34).
 pub fn is_valid_vm_id(id: &str) -> bool {
     if id.is_empty()
         || !id
@@ -216,7 +201,6 @@ fn normalize_owner(id: Option<&str>) -> Option<String> {
     (!s.is_empty()).then(|| s.to_owned())
 }
 
-/// `denyIfUserMissesVm` / `denyIfUserMissesProxy` (panel-tenant.mjs:16-48,99-116).
 async fn tenant_denial(state: &PanelState, auth: &AuthContext, path: &str) -> Option<Response> {
     let ident = auth.identity();
     if ident.role != PanelRole::User {
@@ -261,12 +245,8 @@ enum Pre {
     Respond(Response),
 }
 
-/// Cross-site write gate (SECURITY.md S-1; not in Node). A state-changing request whose panel
-/// session came from the cookie, and which the browser marks as started by another site
-/// (`Sec-Fetch-Site: cross-site | same-site`), is refused with 403. `SameSite=Lax` already keeps the
-/// cookie off cross-site writes; this also covers sibling subdomains (same site), where Lax still
-/// sends it and the body reader accepts `text/plain` JSON. The console is same-origin, and clients
-/// that send the token in a header (Bearer, `x-panel-token`, master key) are never affected.
+/// Reject cookie-authenticated writes with foreign Fetch Metadata (`cross-site` / `same-site`);
+/// covers sibling subdomains where `SameSite=Lax` still sends the cookie.
 fn cross_site_cookie_write(meta: &RequestMeta) -> Option<Response> {
     if matches!(meta.method.as_str(), "GET" | "HEAD" | "OPTIONS") {
         return None;
@@ -286,7 +266,6 @@ fn cross_site_cookie_write(meta: &RequestMeta) -> Option<Response> {
     ))
 }
 
-/// The pre-routing half of `handlePanelInner`.
 async fn admit(state: &PanelState, meta: &RequestMeta, delegated: bool, upgrade: bool) -> Pre {
     let p = meta.path.as_str();
     let m = meta.method.as_str();
@@ -312,7 +291,6 @@ async fn admit(state: &PanelState, meta: &RequestMeta, delegated: bool, upgrade:
         };
     }
 
-    // WebSockets authenticate with their one-time ticket only (server.on('upgrade')).
     if upgrade && m == "GET" && crate::ws::classify_upgrade(p).is_some() {
         return Pre::Continue(None);
     }
@@ -341,7 +319,7 @@ async fn admit(state: &PanelState, meta: &RequestMeta, delegated: bool, upgrade:
             AuthOutcome::Anonymous => Pre::Continue(None),
             AuthOutcome::Rejected(r) => Pre::Respond(r),
             AuthOutcome::Authenticated(ctx) => {
-                // `plans` never reaches the RBAC check in Node; every other shop route does.
+                // `plans` bypasses RBAC; every other shop route runs through it.
                 let role = ctx.identity().role;
                 if !optional && route.is_some() && !state.authorize(m, p, role).ok {
                     return Pre::Respond(json(
@@ -381,7 +359,7 @@ async fn admit(state: &PanelState, meta: &RequestMeta, delegated: bool, upgrade:
     {
         return Pre::Respond(admin_forbidden());
     }
-    // Two-factor management runs before RBAC: every role manages its own second factor.
+    // Two-factor management runs before RBAC so every role can manage its own 2FA.
     if p == "/api/panel/2fa" || p.starts_with("/api/panel/2fa/") {
         let known = matches!(
             (m, p),
@@ -441,7 +419,6 @@ async fn admit(state: &PanelState, meta: &RequestMeta, delegated: bool, upgrade:
     Pre::Continue(Some(ctx))
 }
 
-/// The gate middleware (see module docs).
 pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next) -> Response {
     let method = req.method().as_str().to_owned();
     let raw_url = req
@@ -552,13 +529,11 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
         meta.headers.remove("if-none-match");
     }
 
-    // Node only dispatches the five methods it implements; anything else falls to the 404s.
     if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
         let res = crate::routes::not_found_for(&path);
         return finish(post_json(&state, &headers, &method, res).await, false);
     }
 
-    // Route on the normalized URL.
     if let Ok(uri) = format!("{path}{search}").parse::<http::Uri>() {
         *req.uri_mut() = uri;
     }
@@ -566,7 +541,6 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
     if let Some(ctx) = auth {
         req.extensions_mut().insert(ctx);
     }
-    // `panelStreams.add(res)` (server.mjs:2756-2763); the dedicated stream handlers register themselves.
     let stream_ticket =
         (crate::sse::is_panel_stream_request(&path, headers.get("accept").unwrap_or(""))
             && path != "/api/panel/pool/stream"
@@ -597,8 +571,7 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
                 u.log_stream.notify_key_ownership_changed();
             }
         }
-        // Pool writes have no mutation plan, but the key list shows each key's pools. A stale list
-        // would hand the key editor a pool that was just unbound.
+        // Pool writes have no mutation plan, but key listings display bound pools.
         if method != "GET" && path.starts_with("/api/panel/pools/") {
             if let Some(d) = state.data.as_ref() {
                 d.key_list_cache.invalidate_namespace("panel");
@@ -667,15 +640,11 @@ pub(crate) fn invalidate_mutation(state: &PanelState, method: &str, path: &str) 
                 d.key_list_cache.invalidate_namespace("panel");
             }
         }
-        // P6: the slot list SWR lives in-process (`invalidateNamespaces(['panel', ...])`).
         if let (Some(p), Some(slots)) = (plan.as_ref(), state.slots.as_ref()) {
             if p.namespaces.contains(&"panel") {
                 slots.list_cache.invalidate();
             }
         }
-        // So does the `/dashboard` + `/usage` SWR. The panel refetches the dashboard right
-        // after a write; answered from the 5 s / 15 s old entry, a slot just created or an
-        // exit just bound still reads as missing.
         if let (Some(p), Some(d)) = (plan.as_ref(), state.p10.as_ref()) {
             if p.namespaces.contains(&"panel") {
                 d.pool_cache.invalidate_namespace("panel");
@@ -690,14 +659,6 @@ pub(crate) fn invalidate_mutation(state: &PanelState, method: &str, path: &str) 
     }
 }
 
-/// Merge `Origin` into `vary` and add the CORS headers (`corsHeadersForRequest`).
-///
-/// Node builds the CORS headers first and only then runs `appendVaryHeader(headers, res,
-/// 'Accept-Encoding')` (`json()` for compressible bodies, `sendCachedJson` for 304s), so the wire
-/// order is `Origin, Accept-Encoding`. Here the gate adds CORS last, after `post_json` / the SWR
-/// 304s already put `Accept-Encoding` on the response; the CORS token therefore goes in front of
-/// that `Accept-Encoding` (P9, closes DIFFERENCES P8-02 vary order). No Node panel handler sets
-/// `vary` itself (`res.setHeader('vary')` only in respond.mjs), so nothing else precedes it.
 fn apply_cors(h: &mut HeaderMap, cors: &[(&'static str, String)], _extra: bool) {
     for (name, value) in cors {
         if *name == "vary" {
@@ -710,8 +671,6 @@ fn apply_cors(h: &mut HeaderMap, cors: &[(&'static str, String)], _extra: bool) 
     }
 }
 
-/// `appendVaryHeader` for the CORS token: the response's own tokens except `Accept-Encoding`,
-/// then `token`, then `Accept-Encoding` if the response carried it (Node's header build order).
 fn vary_before_accept_encoding(h: &mut HeaderMap, token: &str) {
     let existing: Vec<String> = h
         .get_all(header::VARY)
@@ -742,7 +701,6 @@ fn vary_before_accept_encoding(h: &mut HeaderMap, token: &str) {
     }
 }
 
-/// `appendVaryHeader`: case-insensitive de-duplication, existing tokens first.
 fn append_vary(h: &mut HeaderMap, token: &str) {
     let mut parts: Vec<String> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
@@ -775,7 +733,6 @@ const JSON_COMPRESS_MIN_BYTES: usize = 1024;
 #[derive(Clone)]
 struct CompressionTiming(&'static str);
 
-/// `x-kin-rewrite` on JSON/SSE responses and `json()`'s br/gzip compression for JSON bodies.
 async fn post_json(
     state: &PanelState,
     req_headers: &NodeHeaders,
@@ -1066,7 +1023,6 @@ mod mutation_cache_tests {
                         .body(Body::from(json!({(key):value}).to_string()))
                         .unwrap();
                     let res = app.clone().oneshot(req).await.unwrap();
-                    // This stub lists no slots, so a saved patch answers 404 instead of the slot.
                     let refused = res.status() == StatusCode::BAD_REQUEST;
                     assert_eq!(refused, value > max, "{platform} {key} {value}");
                     let saved: Value =
@@ -1078,9 +1034,6 @@ mod mutation_cache_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// The panel app with stand-ins for the write handlers under test: the post-write hooks only
-    /// look at the method, the path and the response status, and the real handlers need the slot
-    /// and proxy services a framework state does not have.
     fn app_with_writes(state: PanelState, create: StatusCode, bind: StatusCode) -> axum::Router {
         panel_app_with(
             state,
@@ -1153,8 +1106,6 @@ mod mutation_cache_tests {
         app.clone().oneshot(req).await.unwrap()
     }
 
-    /// `x-snapshot-cache` of a `GET /api/panel/dashboard` answer: `miss` = rebuilt, `hit` = the
-    /// previously cached snapshot.
     async fn dashboard_cache_status(app: &axum::Router) -> String {
         let res = send(app, "GET", "/api/panel/dashboard").await;
         assert_eq!(res.status(), StatusCode::OK);
@@ -1165,9 +1116,6 @@ mod mutation_cache_tests {
             .to_owned()
     }
 
-    /// The panel refetches the dashboard right after a write. The snapshot the refetch gets must
-    /// be newer than the write: a slot created or an exit bound a moment ago may not read as
-    /// missing (`invalidateNamespaces(['panel', ...])` covered this in Node).
     #[tokio::test]
     async fn successful_write_drops_cached_dashboard_snapshot() {
         let app = app_with_writes(state(), StatusCode::NO_CONTENT, StatusCode::NO_CONTENT);
@@ -1198,7 +1146,6 @@ mod mutation_cache_tests {
         );
     }
 
-    /// Nothing changed on a refused write, so the cached snapshot stays usable.
     #[tokio::test]
     async fn refused_write_keeps_cached_dashboard_snapshot() {
         let app = app_with_writes(state(), StatusCode::CONFLICT, StatusCode::CONFLICT);

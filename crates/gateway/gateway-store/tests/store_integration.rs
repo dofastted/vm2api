@@ -472,7 +472,6 @@ async fn pg_pool_concurrent_writes_and_reads_have_zero_errors() {
         },
     );
 
-    // Spawn 16 concurrent writers + 4 concurrent readers hammering PG18 simultaneously.
     let mut handles = Vec::new();
     for worker in 0..16usize {
         let s = Arc::clone(&sink);
@@ -489,7 +488,6 @@ async fn pg_pool_concurrent_writes_and_reads_have_zero_errors() {
                     output_tokens: 50,
                     ..Default::default()
                 });
-                // Begin + Complete attempt rows in the same burst to test merge upsert!
                 s.enqueue_attempt(RequestAttemptRow {
                     request_id: req_id.clone(),
                     attempt_no: 1,
@@ -499,7 +497,6 @@ async fn pg_pool_concurrent_writes_and_reads_have_zero_errors() {
                     terminal_state: Some("completed".to_string()),
                     ..Default::default()
                 });
-                // Out-of-order late "started" row MUST NOT regress downstream_committed or terminal_state.
                 s.enqueue_attempt(RequestAttemptRow {
                     request_id: req_id.clone(),
                     attempt_no: 1,
@@ -601,7 +598,6 @@ async fn pg_lf_sha256_schema_migrations_verification() {
     };
 
     let client = pg.pool.get().await.unwrap();
-    // Store Windows CRLF checksum for 001; verifier must accept it and normalize to LF-canonical.
     client
         .execute(
             "INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES ('001', '001_init.sql', $1, '2026-01-01T00:00:00Z')",
@@ -617,7 +613,6 @@ async fn pg_lf_sha256_schema_migrations_verification() {
     assert_eq!(report.normalized_checksums, 1);
     assert_eq!(report.pending_files, vec!["002_extra.sql"]);
 
-    // Verify stored checksum is now canonical LF SHA-256.
     let stored: String = client
         .query_one(
             "SELECT checksum FROM schema_migrations WHERE version = '001'",
@@ -628,7 +623,6 @@ async fn pg_lf_sha256_schema_migrations_verification() {
         .get(0);
     assert_eq!(stored, lf_sum);
 
-    // Tampered migration must fail verification.
     fs::write(
         mig_dir.join("001_init.sql"),
         "CREATE TABLE tampered (x INT);\n",
@@ -663,7 +657,6 @@ fn l1_cache_prefix_invalidation_works_without_redis() {
     assert!(cache.get_l1::<String>("apikey:auth:h1").is_none());
     assert!(cache.get_l1::<String>("apikey:auth:h2").is_none());
     assert!(!cache.is_neg_cached("badhash"));
-    // Other prefixes remain untouched.
     assert_eq!(cache.get_l1::<f64>("billing:bal:u1"), Some(42.5));
     assert_eq!(cache.get_l1::<String>("sched:nodes").as_deref(), Some("ok"));
     assert_eq!(
@@ -672,7 +665,6 @@ fn l1_cache_prefix_invalidation_works_without_redis() {
     );
     assert_eq!(listener_hits.load(Ordering::SeqCst), 1);
 
-    // Multi-prefix invalidation across all remaining domains.
     let all_prefixes: Vec<String> = ALL_CACHE_PREFIXES
         .iter()
         .map(|s| (*s).to_string())
@@ -743,7 +735,6 @@ async fn api_key_auth_quota_cap_hit_flushes_immediately_and_invalidates_cache() 
         },
     );
 
-    // 1. Authenticate valid key -> populates L1 cache.
     let rec = auth
         .authenticate_api_key(raw_key)
         .await
@@ -775,7 +766,6 @@ async fn api_key_auth_quota_cap_hit_flushes_immediately_and_invalidates_cache() 
             .is_some()
     );
 
-    // 2. Invalid key populates bounded L1 negative cache.
     assert!(
         auth.authenticate_api_key("sk-vm-invalid")
             .await
@@ -784,7 +774,6 @@ async fn api_key_auth_quota_cap_hit_flushes_immediately_and_invalidates_cache() 
     );
     assert_eq!(cache.neg_l1_len(), 1);
 
-    // 3. Concurrency permit enforcement + RAII release.
     let p1 = auth.acquire_concurrency("key_1", 2).await.unwrap();
     let p2 = auth.acquire_concurrency("key_1", 2).await.unwrap();
     let err = auth.acquire_concurrency("key_1", 2).await.unwrap_err();
@@ -796,7 +785,6 @@ async fn api_key_auth_quota_cap_hit_flushes_immediately_and_invalidates_cache() 
     let _p3 = auth.acquire_concurrency("key_1", 2).await.unwrap();
     drop(p2);
 
-    // 4. Below-cap billing delta stays in write-behind dirty queue (not yet flushed to DB).
     auth.record_billing_delta(BillingDelta {
         api_key_id: CompactString::const_new("key_1"),
         requests: 1,
@@ -811,11 +799,9 @@ async fn api_key_auth_quota_cap_hit_flushes_immediately_and_invalidates_cache() 
     .await
     .unwrap();
     assert_eq!(auth.pending_local_dirty_count(), 1);
-    // Auth read-your-writes overlay immediately reflects $2.00 spend.
     let mid = auth.authenticate_api_key(raw_key).await.unwrap().unwrap();
     assert!((mid.quota_used - 2.0).abs() < 1e-6);
 
-    // 5. Next delta hits the $5.00 5h window cap -> MUST flush synchronously + invalidate L1 cache!
     auth.record_billing_delta(BillingDelta {
         api_key_id: CompactString::const_new("key_1"),
         requests: 1,
@@ -829,7 +815,6 @@ async fn api_key_auth_quota_cap_hit_flushes_immediately_and_invalidates_cache() 
     })
     .await
     .unwrap();
-    // L1 entry was immediately invalidated on cap-hit!
     assert!(
         cache
             .get_l1_raw(&format!("apikey:auth:v2:{key_hash}"))
@@ -837,7 +822,6 @@ async fn api_key_auth_quota_cap_hit_flushes_immediately_and_invalidates_cache() 
     );
     assert_eq!(auth.pending_local_dirty_count(), 0);
 
-    // DB immediately holds the combined $5.50 (2.0 + 3.5) spend without waiting for timer!
     let (db_quota_used, db_usage_5h, db_status): (f64, f64, String) = {
         let client = pg.pool.get().await.unwrap();
         let r = client
@@ -853,14 +837,12 @@ async fn api_key_auth_quota_cap_hit_flushes_immediately_and_invalidates_cache() 
     assert!((db_usage_5h - 5.5).abs() < 1e-6);
     assert_eq!(db_status, "active");
 
-    // Quota verdict detects 5h window exceeded immediately.
     let reloaded = auth.authenticate_api_key(raw_key).await.unwrap().unwrap();
     assert!(matches!(
         check_api_key_quota(&reloaded, 1_700_000_120_000),
         QuotaCheckVerdict::WindowExceeded { window: "5h", .. }
     ));
 
-    // 6. Crossing total USD quota ($10.0) flips DB status to `quota_exhausted` immediately.
     auth.record_billing_delta(BillingDelta {
         api_key_id: CompactString::const_new("key_1"),
         requests: 1,
@@ -925,11 +907,9 @@ async fn api_key_expiry_and_request_quota_overlay_and_cap_hit_enforcement() {
             .unwrap();
     }
 
-    // 2023-11-14T22:13:20.000Z == 1_700_000_000_000 ms
     let before_exp_ms = 1_699_999_999_999u64;
     let at_exp_ms = 1_700_000_000_000u64;
 
-    // 1. Key is allowed 1ms before `expires_at` and rejected at/after `expires_at`.
     let exp_rec = auth.authenticate_api_key(exp_raw).await.unwrap().unwrap();
     assert_eq!(
         check_api_key_quota(&exp_rec, before_exp_ms),
@@ -942,8 +922,6 @@ async fn api_key_expiry_and_request_quota_overlay_and_cap_hit_enforcement() {
         }
     );
 
-    // 2. Request-count quota (`quota_requests = 2`) with $0 USD quota:
-    //    Request 1 stays in write-behind overlay and immediately increments `quota_requests_used` to 1.
     let req_rec0 = auth.authenticate_api_key(req_raw).await.unwrap().unwrap();
     assert_eq!(
         check_api_key_quota(&req_rec0, before_exp_ms),
@@ -969,8 +947,6 @@ async fn api_key_expiry_and_request_quota_overlay_and_cap_hit_enforcement() {
         QuotaCheckVerdict::Allowed
     );
 
-    // 3. Request 2 hits `quota_requests == 2`: MUST synchronously flush combined count to DB,
-    //    invalidate L1 cache, and reject subsequent `check_api_key_quota` calls immediately.
     auth.record_billing_delta(BillingDelta {
         api_key_id: CompactString::const_new("key_req"),
         requests: 1,
@@ -1012,7 +988,6 @@ async fn api_key_expiry_and_request_quota_overlay_and_cap_hit_enforcement() {
 
 #[tokio::test]
 async fn billing_delta_sort_by_key_id_and_batch_flush_reclaim_semantics() {
-    // 1. Verify deterministic ascending key_id ordering (prevents PG 40P01 deadlocks).
     let mut entries = vec![
         AccumulatedBillingDelta {
             key_id: "key_z".to_string(),
@@ -1037,7 +1012,6 @@ async fn billing_delta_sort_by_key_id_and_batch_flush_reclaim_semantics() {
     let ordered: Vec<&str> = entries.iter().map(|e| e.key_id.as_str()).collect();
     assert_eq!(ordered, vec!["key_a", "key_m", "key_z"]);
 
-    // 2. Verify write-behind batch flush persists multiple keys and re-adds on failure.
     let Some(pg) = TestPg::open("billbatch").await else {
         return;
     };
@@ -1088,7 +1062,6 @@ async fn billing_delta_sort_by_key_id_and_batch_flush_reclaim_semantics() {
     assert_eq!(report.failed, 0);
     assert_eq!(auth.pending_local_dirty_count(), 0);
 
-    // Simulate DB failure (drop api_keys table) -> failed flush MUST re-add deltas losslessly!
     auth.record_billing_delta(BillingDelta {
         api_key_id: CompactString::const_new("key_a"),
         requests: 4,
@@ -1104,7 +1077,6 @@ async fn billing_delta_sort_by_key_id_and_batch_flush_reclaim_semantics() {
     }
 
     assert!(auth.flush_pending_billing(200).await.is_err());
-    // Delta was reclaimed back into local dirty queue so zero billing data was lost.
     assert_eq!(auth.pending_local_dirty_count(), 1);
     pg.cleanup().await;
 }
@@ -1119,7 +1091,6 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         ),
     };
 
-    // Disable background worker so we can deterministically fill queue to max_pending=4.
     let sink = GatewayLogSink::new(
         db,
         LogSinkConfig {
@@ -1130,7 +1101,6 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         },
     );
 
-    // Enqueue 2 debug rows + 2 usage rows (queue now at max_pending=4).
     for i in 0..2 {
         sink.enqueue_debug(RequestDebugRow {
             request_id: format!("dbg-{i}"),
@@ -1147,7 +1117,6 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         });
     }
 
-    // Overflow with another debug row -> dropped immediately.
     sink.enqueue_debug(RequestDebugRow {
         request_id: "dbg-overflow".to_string(),
         ts: "2026-12-06T00:00:00Z".to_string(),
@@ -1156,7 +1125,6 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
     assert_eq!(sink.stats().dropped_debug, 1);
     assert_eq!(sink.stats().dropped_usage, 0);
 
-    // Overflow with 2 more usage rows -> evicts the 2 queued debug rows so ALL 4 usage rows survive!
     for i in 2..4 {
         sink.enqueue_usage(UsageLogRow {
             id: format!("u-{i}"),
@@ -1173,7 +1141,6 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
     assert_eq!(st.dropped_debug, 3);
     assert_eq!(st.dropped_usage, 0);
 
-    // Verify 4 MiB UTF-8 truncation produces strictly valid JSON <= MAX_DEBUG_RECORD_BYTES.
     let huge = "你好世界".repeat(400_000); // > 4.8 MB UTF-8
     let truncated = truncate_debug_record_json(&huge, MAX_DEBUG_RECORD_BYTES);
     assert!(truncated.len() <= MAX_DEBUG_RECORD_BYTES);
@@ -1181,7 +1148,6 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         serde_json::from_str(&truncated).expect("truncated debug payload must be valid JSON");
     assert_eq!(parsed["_truncated"], serde_json::Value::Bool(true));
 
-    // Verify PG UNNEST SQL column counts match 78 / 29 / 3 exactly.
     assert_eq!(USAGE_LOG_COLUMNS.len(), 79);
     assert_eq!(REQUEST_ATTEMPT_COLUMNS.len(), 29);
     assert_eq!(REQUEST_DEBUG_COLUMNS.len(), 3);
@@ -1195,7 +1161,6 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
     let att_sql = build_unnest_insert_sql("request_attempts", REQUEST_ATTEMPT_COLUMNS, "");
     assert!(att_sql.contains("$29::text[]"));
 
-    // Verify drain flushes all 4 preserved usage rows cleanly when live PG18 is configured.
     if let Some(pg) = pg {
         let drain = sink.drain(Duration::from_secs(5)).await.unwrap();
         assert!(!drain.timed_out);
@@ -1248,7 +1213,6 @@ async fn runtime_view_file_cache_live_updates_on_write_with_zero_per_request_rea
         }"#,
     )
     .unwrap();
-    // Reserved file must be ignored.
     fs::write(vms_dir.join("active.json"), r#"{"id":"active"}"#).unwrap();
 
     let cred_path = vm1_cred_dir.join("credentials.json");
@@ -1276,7 +1240,6 @@ async fn runtime_view_file_cache_live_updates_on_write_with_zero_per_request_rea
     assert_eq!(vm.plan_tier.as_deref(), Some("max"));
     assert_eq!(vm.fingerprint_machine_id.as_deref(), Some("mid-1234"));
 
-    // First read populates cache; subsequent reads serve identical Arc pointer without disk I/O.
     let tok1 = view.read_token_cached(&cred_path).unwrap();
     let tok2 = view.read_token_cached(&cred_path).unwrap();
     assert_eq!(&*tok1, r#"{"access_token":"tok-v1"}"#);
@@ -1285,7 +1248,6 @@ async fn runtime_view_file_cache_live_updates_on_write_with_zero_per_request_rea
     let w1 = view.read_token_cached(&worker_cfg).unwrap();
     assert_eq!(&*w1, r#"{"token":"worker-v1"}"#);
 
-    // Mutate routing.json, vm-1.json, and credentials.json on disk and wait for live update.
     tokio::time::sleep(Duration::from_millis(30)).await;
     fs::write(&routing_path, r#"{"mode":"v2","max_attempts":5}"#).unwrap();
     fs::write(
@@ -1295,7 +1257,6 @@ async fn runtime_view_file_cache_live_updates_on_write_with_zero_per_request_rea
     .unwrap();
     fs::write(&cred_path, r#"{"access_token":"tok-v2-refreshed"}"#).unwrap();
 
-    // Poll up to 1s for notify or mtime fallback to pick up changes automatically.
     let mut updated = false;
     for _ in 0..20 {
         if view.routing().raw["mode"] == "v2"
@@ -1353,7 +1314,6 @@ async fn risk_snapshot_store_caches_policy_and_escalates_device_violations() {
         snap.settings.get("refusal_guard_enabled"),
         Some(&serde_json::json!(true))
     );
-    // The 400-block switch must travel with the other refusal policy keys, or the off setting is inert.
     assert_eq!(
         snap.settings.get("refusal_upstream_400_block_enabled"),
         Some(&serde_json::json!(false))
@@ -1361,7 +1321,6 @@ async fn risk_snapshot_store_caches_policy_and_escalates_device_violations() {
     assert_eq!(snap.refusal_guards.len(), 1);
     assert_eq!(snap.distill_rules.len(), 1);
     assert_eq!(snap.jev_config["enabled"], serde_json::json!(true));
-    // Hot-path lock-free read returns the same snapshot.
     assert_eq!(risk.refusal_policy_snapshot().refusal_guards.len(), 1);
 
     let principal = RiskPrincipal {
@@ -1377,7 +1336,6 @@ async fn risk_snapshot_store_caches_policy_and_escalates_device_violations() {
             .is_none()
     );
 
-    // Strike 1 -> 10 minute temporary ban.
     let ban1 = risk
         .record_violation(ViolationEvent {
             request_id: CompactString::const_new("req-1"),
@@ -1393,7 +1351,6 @@ async fn risk_snapshot_store_caches_policy_and_escalates_device_violations() {
     assert_eq!(ban1.scope.as_str(), "device");
     assert_eq!(ban1.expires_at_ms, Some(1_700_000_000_000 + 10 * 60_000));
 
-    // Strike 2 -> 10 minute ban, Strike 3 -> permanent ban (`expires_at_ms == None`).
     let _ban2 = risk
         .record_violation(ViolationEvent {
             request_id: CompactString::const_new("req-2"),
@@ -1418,7 +1375,6 @@ async fn risk_snapshot_store_caches_policy_and_escalates_device_violations() {
         .unwrap();
     assert_eq!(ban3.expires_at_ms, None);
 
-    // Lookup finds the persisted permanent ban even after cache invalidation.
     cache.invalidate_prefixes(&["risk:".to_string()], Some("test"));
     let found = risk
         .find_device_or_session_ban(&principal)
@@ -1443,14 +1399,12 @@ fn env_url_and_pool_resolution_aligns_with_node_pg_config() {
         move |k: &str| map.get(k).cloned()
     };
 
-    // Direct URL takes precedence over discrete PG vars.
     let direct_pg = resolve_pg_database_url_from_lookup(make_lookup(&[
         ("VM2API_DATABASE_URL", "postgresql://u:p@db:5432/prod"),
         ("PGHOST", "ignored"),
     ]));
     assert_eq!(direct_pg.as_deref(), Some("postgresql://u:p@db:5432/prod"));
 
-    // Discrete PG vars assemble percent-encoded DSN.
     let discrete_pg = resolve_pg_database_url_from_lookup(make_lookup(&[
         ("VM2API_PG_HOST", "127.0.0.1"),
         ("VM2API_PG_PORT", "55432"),
@@ -1464,14 +1418,12 @@ fn env_url_and_pool_resolution_aligns_with_node_pg_config() {
         Some("postgresql://vm2api:p%40ss%2Fw%3A1@127.0.0.1:55432/benchdb?sslmode=require")
     );
 
-    // Redis disabled flag returns None even when REDIS_URL is set.
     let disabled_redis = resolve_redis_url_from_lookup(make_lookup(&[
         ("VM2API_REDIS_DISABLED", "1"),
         ("REDIS_URL", "redis://127.0.0.1:6379"),
     ]));
     assert!(disabled_redis.is_none());
 
-    // Discrete Redis vars with TLS + password + db index.
     let discrete_redis = resolve_redis_url_from_lookup(make_lookup(&[
         ("REDIS_HOST", "redis.internal"),
         ("REDIS_PORT", "6380"),
@@ -1484,7 +1436,6 @@ fn env_url_and_pool_resolution_aligns_with_node_pg_config() {
         Some("rediss://:s3cr%40t@redis.internal:6380/2")
     );
 
-    // Pool max clamping (default 24, min 4, max 200).
     assert_eq!(resolve_pg_pool_max_from_lookup(make_lookup(&[])), 24);
     assert_eq!(
         resolve_pg_pool_max_from_lookup(make_lookup(&[("VM2API_PG_POOL_MAX", "2")])),
@@ -1499,7 +1450,6 @@ fn env_url_and_pool_resolution_aligns_with_node_pg_config() {
         64
     );
 
-    // Dedicated state Redis URL resolution (REDIS_STATE_URL / VM2API_REDIS_STATE_URL + disabled flags + external REDIS_URL fallback guard).
     assert!(
         resolve_redis_state_url_from_lookup(make_lookup(&[
             ("VM2API_REDIS_DISABLED", "1"),
@@ -1587,8 +1537,6 @@ fn env_url_and_pool_resolution_aligns_with_node_pg_config() {
         .as_deref(),
         Some("rediss://state.internal:6379/0")
     );
-    // `REDIS_STATE_PASSWORD` (e.g. inherited from `${REDIS_PASSWORD}` in docker-compose) or
-    // port/db/tls fields alone must NEVER trigger dual-Redis when URL & HOST are unset/empty.
     assert!(
         resolve_redis_state_url_from_lookup(make_lookup(&[(
             "REDIS_STATE_PASSWORD",
@@ -1610,7 +1558,6 @@ fn env_url_and_pool_resolution_aligns_with_node_pg_config() {
         .is_none()
     );
 
-    // Panel session store mode (`VM2API_SESSION_STORE=file|redis`, default `redis`).
     assert_eq!(
         resolve_panel_session_store_mode_from_lookup(make_lookup(&[])),
         PanelSessionStoreMode::Redis
@@ -1637,7 +1584,6 @@ fn env_url_and_pool_resolution_aligns_with_node_pg_config() {
         PanelSessionStoreMode::File
     );
 
-    // Configured env-admin metadata (`getPanelAdmin` parity without retaining password).
     assert_eq!(
         resolve_panel_admin_from_lookup(make_lookup(&[])),
         PanelAdminConfig {
@@ -1667,7 +1613,6 @@ fn env_url_and_pool_resolution_aligns_with_node_pg_config() {
         }
     );
 
-    // Driver resolution: PostgreSQL 18 is the sole default backend; sqlite fails closed clearly.
     assert_eq!(
         resolve_db_driver_from_lookup(make_lookup(&[])).unwrap(),
         DbBackend::Postgres
@@ -1745,7 +1690,6 @@ async fn circuit_breaker_fail_open_remote_invalidation_and_health_stats() {
             .unwrap();
     }
 
-    // Point to an unreachable Redis port so connect fails and leaves Redis configured + disconnected.
     let cache = Arc::new(
         GatewayCache::connect(GatewayCacheConfig {
             redis_url: Some("redis://127.0.0.1:1".to_string()),
@@ -1760,7 +1704,6 @@ async fn circuit_breaker_fail_open_remote_invalidation_and_health_stats() {
     assert!(cache.is_redis_configured());
     assert!(!cache.has_redis());
 
-    // Trip circuit breaker and ensure hot-path auth + concurrency still fail-open cleanly.
     cache.record_l2_error();
     assert!(cache.is_redis_circuit_open());
     assert!(cache.redis_connection().is_none());
@@ -1782,7 +1725,6 @@ async fn circuit_breaker_fail_open_remote_invalidation_and_health_stats() {
     assert_eq!(rec.id.as_str(), "k_hard");
     assert_eq!(cache.l1_len(), 1);
 
-    // Remote Node invalidation immediately evicts Rust L1 cache and auth snapshot.
     let remote_payload = serde_json::json!({
         "origin": "node-control-1",
         "prefixes": ["apikey:"],
@@ -1793,13 +1735,11 @@ async fn circuit_breaker_fail_open_remote_invalidation_and_health_stats() {
     assert!(cache.apply_remote_invalidation(&remote_payload) >= 1);
     assert_eq!(cache.l1_len(), 0);
 
-    // Concurrency slots fall back cleanly to local DashMap when Redis circuit is open.
     let p1 = auth.acquire_concurrency("k_hard", 1).await.unwrap();
     assert!(auth.acquire_concurrency("k_hard", 1).await.is_err());
     drop(p1);
     let _p2 = auth.acquire_concurrency("k_hard", 1).await.unwrap();
 
-    // Billing flusher with shutdown + drain_billing_with_timeout persists cleanly.
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let flusher =
         auth.spawn_billing_flusher_with_shutdown(Duration::from_millis(500), 64, shutdown_rx);
@@ -1825,7 +1765,6 @@ async fn circuit_breaker_fail_open_remote_invalidation_and_health_stats() {
     assert_eq!(drained, 1);
     assert_eq!(auth.pending_billing_count(), 0);
 
-    // GatewayStore::open + health_stats end-to-end check.
     let store = GatewayStore::open(&StoreConfig {
         project_root: tmp.path.clone(),
         data_dir: tmp.path.clone(),
@@ -1856,7 +1795,6 @@ async fn circuit_breaker_fail_open_remote_invalidation_and_health_stats() {
     assert!(!stats.redis_state_separate);
     store.logs.clear_inflight("req-live-1");
     assert_eq!(store.health_stats().log_inflight, 0);
-    // A bill without a hold is only counted in memory.
     assert!(store.auth.stage_billing_overlay(&BillingDelta {
         api_key_id: CompactString::const_new("k_hard"),
         requests: 1,
@@ -1873,8 +1811,6 @@ async fn circuit_breaker_fail_open_remote_invalidation_and_health_stats() {
     pg.cleanup().await;
 }
 
-/// Optional live PG18 + Redis 8 end-to-end hardening test.
-/// Activated when both `VM2API_TEST_PG_URL` and `TEST_REDIS_URL` are exported in the environment.
 #[tokio::test]
 async fn live_pg18_and_redis8_hardening_integration() {
     let (Some(pg_url), Some(redis_url)) = (test_pg_url(), test_redis_url()) else {
@@ -1898,7 +1834,6 @@ async fn live_pg18_and_redis8_hardening_integration() {
     let pool = build_pg_pool_with_options(&pg_url, &PgPoolOptions::default()).unwrap();
     let db = StoreDatabase::Postgres(pool.clone());
 
-    // 1. PG LISTEN vm2api_cache_invalidate invalidates Rust L1 in <200ms.
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let pg_listener =
         spawn_pg_notify_listener(pg_url.clone(), Arc::clone(&cache), shutdown_rx.clone());
@@ -1943,7 +1878,6 @@ async fn live_pg18_and_redis8_hardening_integration() {
     }
     assert!(cleared, "PG LISTEN must invalidate Rust L1 within 1s");
 
-    // 2. Redis Pub/Sub `{prefix}invalidation` invalidates Rust L1 in <200ms.
     cache.set_l1_raw(
         "risk:policy:test",
         "{\"ok\":true}".to_string(),
@@ -1976,7 +1910,6 @@ async fn live_pg18_and_redis8_hardening_integration() {
         "Redis Pub/Sub must invalidate Rust L1 within 1s"
     );
 
-    // 3. `live:inflight` ZSET + `live:req:*` + `live:sess:conc:*` + `live:recent` lifecycle & zero residual.
     let sink = GatewayLogSink::new_with_cache(
         db.clone(),
         Some(Arc::clone(&cache)),
@@ -2031,7 +1964,6 @@ async fn live_pg18_and_redis8_hardening_integration() {
         "live:sess:conc:* TTL must be bounded to 3600s (LIVE_SESS_CONC_TTL_SEC), got {sess_ttl}"
     );
 
-    // Repeated phase update for the same request_id must NOT double-INCR session concurrency.
     sink.mark_inflight(
         "req-live-redis-1",
         &InflightMeta {
@@ -2083,7 +2015,6 @@ async fn live_pg18_and_redis8_hardening_integration() {
         "zeroed live:sess:conc:* must be deleted on clear_inflight"
     );
 
-    // 3b. `live:recent` + `live:recent:req:*` bridge (normal order + same-batch RecentOnly coalescing).
     let recent_sink = GatewayLogSink::new_with_cache(
         live_pg.db(),
         Some(Arc::clone(&cache)),
@@ -2125,7 +2056,6 @@ async fn live_pg18_and_redis8_hardening_integration() {
         ..Default::default()
     });
     recent_sink.clear_inflight("req-recent-1");
-    // Same-batch start + enqueue_usage + clear_inflight collapses into RecentOnly without inflight/session churn.
     recent_sink.mark_inflight(
         "req-recent-fast",
         &InflightMeta {
@@ -2222,8 +2152,6 @@ async fn live_pg18_and_redis8_hardening_integration() {
         .unwrap();
     assert_eq!(fast_sess_exists, 0);
 
-    // Non-persisted terminal error path via `LogSink::record_live_recent` writes Redis live:recent
-    // through the single authoritative writer without enqueueing a DB `usage_logs` row.
     recent_sink.record_live_recent(
         &UsageLogRow {
             id: "req-recent-err".to_string(),
@@ -2238,7 +2166,6 @@ async fn live_pg18_and_redis8_hardening_integration() {
         },
         now_ms,
     );
-    // Idempotent/un-marked clear_inflight right after record_live_recent must preserve RecentOnly.
     recent_sink.clear_inflight("req-recent-err");
     recent_sink.flush_live_inflight().await;
     let err_recent_raw: String = redis::cmd("GET")
@@ -2268,8 +2195,6 @@ async fn live_pg18_and_redis8_hardening_integration() {
     );
     assert_eq!(err_recent_val["final_state"], serde_json::json!("refusal"));
 
-    // Duplicate clear_inflight after clear -> enqueue_usage on a flushed session keeps live:recent
-    // AND clears live:sess:conc:* with zero residual.
     recent_sink.mark_inflight(
         "req-recent-dup-clear",
         &InflightMeta {
@@ -2311,8 +2236,6 @@ async fn live_pg18_and_redis8_hardening_integration() {
         .unwrap();
     assert_eq!(dup_sess_exists, 0);
 
-    // 3c. Session concurrency INCR/DECR balance when `session_id` transitions None -> Some
-    //     on an already-flushed request (both unflushed and flushed second phase).
     let shared_sess_key = cache.redis_key("live:sess:conc:sess-shared-bal");
     recent_sink.mark_inflight(
         "req-bal-holder",
@@ -2351,7 +2274,6 @@ async fn live_pg18_and_redis8_hardening_integration() {
         },
     );
     recent_sink.flush_live_inflight().await;
-    // Update req-bal-unflushed with session_id WITHOUT flushing before clear_inflight: must NOT DECR holder's count!
     recent_sink.mark_inflight(
         "req-bal-unflushed",
         &InflightMeta {
@@ -2376,7 +2298,6 @@ async fn live_pg18_and_redis8_hardening_integration() {
         "clearing request whose session_id was never INCR'd must not decrement sibling request"
     );
 
-    // Update req-bal-flushed with session_id AND flush: must INCR to 2, then DECR cleanly back to 1 on clear.
     recent_sink.mark_inflight(
         "req-bal-flushed",
         &InflightMeta {
@@ -2428,7 +2349,6 @@ async fn live_pg18_and_redis8_hardening_integration() {
         "record_live_recent must bridge Redis without inserting into usage_logs"
     );
 
-    // 4. Lua SCRIPT FLUSH + NOSCRIPT auto-reload on concurrency slots.
     let _: String = redis::cmd("SCRIPT")
         .arg("FLUSH")
         .query_async(&mut rconn)
@@ -2441,7 +2361,6 @@ async fn live_pg18_and_redis8_hardening_integration() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let _permit2 = auth.acquire_concurrency("k_noscript", 1).await.unwrap();
 
-    // 5. `billing:keyusage:*` must strip legacy 86400s TTL via PERSIST (TTL == -1 under volatile-lru).
     {
         let c = live_pg.pool.get().await.unwrap();
         c.execute(
@@ -2525,8 +2444,6 @@ async fn live_pg18_and_redis8_hardening_integration() {
     live_pg.cleanup().await;
 }
 
-/// Live dual-Redis isolation (`REDIS_STATE_URL` vs `REDIS_URL`) + single-Redis fallback parity test.
-/// Activated when `VM2API_TEST_PG_URL`, `TEST_REDIS_URL`, and `TEST_REDIS_STATE_URL` are exported.
 #[tokio::test]
 async fn live_dual_redis_isolation_and_single_redis_fallback_integration() {
     let (Some(pg), Some(cache_url), Some(state_url)) = (
@@ -2558,7 +2475,6 @@ async fn live_dual_redis_isolation_and_single_redis_fallback_integration() {
         .as_millis() as u64;
     let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
-    // Part A: Single-Redis fallback parity when `redis_state_url` is unset, empty, or identical.
     for (label, state_opt) in [
         ("unset", None),
         ("empty", Some("  ".to_string())),
@@ -2605,7 +2521,6 @@ async fn live_dual_redis_isolation_and_single_redis_fallback_integration() {
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
 
-    // Part B: Dual-Redis isolation with distinct `redis-cache` and `redis-state`.
     let prefix = format!("vm2api_dual_{}_{}:", std::process::id(), now_ms % 100_000);
     let tmp = TempDir::new("dual-redis-store");
     let store = GatewayStore::open(&StoreConfig {
@@ -2630,7 +2545,6 @@ async fn live_dual_redis_isolation_and_single_redis_fallback_integration() {
     let mut cache_conn = cache.redis_connection().unwrap();
     let mut state_conn = cache.state_redis_connection().unwrap();
 
-    // Helper: check key existence in `(cache_exists, state_exists)`.
     async fn exists_pair(
         cc: &mut redis::aio::ConnectionManager,
         sc: &mut redis::aio::ConnectionManager,
@@ -2651,7 +2565,6 @@ async fn live_dual_redis_isolation_and_single_redis_fallback_integration() {
         },
     );
 
-    // 1. `epoch:*` and `apikey:auth:*` -> ONLY `redis-cache`.
     cache
         .invalidate_prefixes_async(&["apikey:".to_string()], Some("dual_test"))
         .await;
@@ -2680,7 +2593,6 @@ async fn live_dual_redis_isolation_and_single_redis_fallback_integration() {
         "apikey:auth:* must live strictly in redis-cache"
     );
 
-    // 2. `billing:keyusage:*` (`dirty`, `delta:*`) -> ONLY `redis-state` (TTL == -1).
     auth.record_billing_delta(BillingDelta {
         api_key_id: CompactString::const_new("k_dual"),
         requests: 3,
@@ -2714,7 +2626,6 @@ async fn live_dual_redis_isolation_and_single_redis_fallback_integration() {
         "billing delta on redis-state must stay PERSISTed"
     );
 
-    // Reclaim/flush round-trip reads from `redis-state` and persists to PG18.
     let rep = auth.flush_pending_billing(50).await.unwrap();
     assert_eq!(rep.flushed, 1);
     assert_eq!(rep.failed, 0);
@@ -2733,7 +2644,6 @@ async fn live_dual_redis_isolation_and_single_redis_fallback_integration() {
         .get(0);
     assert!((flushed_cost - 0.75).abs() < 1e-6);
 
-    // 3. `conc:slot:*` and `conc:active:scopes` -> ONLY `redis-state`.
     let permit = auth.acquire_concurrency("k_dual", 2).await.unwrap();
     let slot_key = cache.redis_key("conc:slot:key:k_dual");
     let active_scopes_key = cache.redis_key("conc:active:scopes");
@@ -2755,8 +2665,6 @@ async fn live_dual_redis_isolation_and_single_redis_fallback_integration() {
         "conc:slot:* must be released from redis-state on drop"
     );
 
-    // 4. `live:inflight` / `live:req:*` / `live:recent` / `live:recent:req:*` -> ONLY `redis-cache`;
-    //    `live:sess:conc:*` -> ONLY `redis-state`.
     let sink = GatewayLogSink::new_with_cache(
         pg.db(),
         Some(Arc::clone(&cache)),
@@ -2804,8 +2712,6 @@ async fn live_dual_redis_isolation_and_single_redis_fallback_integration() {
         .unwrap();
     assert_eq!(sess_val, 1);
 
-    // Complete request -> removes inflight from cache, writes live:recent ONLY to cache,
-    // decrements/deletes live:sess:conc:* ONLY from state.
     sink.enqueue_usage(UsageLogRow {
         id: "req-dual-live-1".to_string(),
         request_id: "req-dual-live-1".to_string(),
@@ -2840,8 +2746,6 @@ async fn live_dual_redis_isolation_and_single_redis_fallback_integration() {
         "live:recent:req:* must live strictly in redis-cache"
     );
 
-    // 5. Partial outage isolation: open `state` circuit while `cache` stays healthy ->
-    //    `live:inflight` finishes on cache immediately, and `live:sess:conc:*` drains on state recovery!
     sink.mark_inflight(
         "req-dual-partial-1",
         &InflightMeta {
@@ -2857,7 +2761,6 @@ async fn live_dual_redis_isolation_and_single_redis_fallback_integration() {
         exists_pair(&mut cache_conn, &mut state_conn, &partial_sess_key).await,
         (0, 1)
     );
-    // Trip only state circuit breaker (default threshold = 3).
     for _ in 0..3 {
         cache.record_state_l2_error();
     }
@@ -2875,7 +2778,6 @@ async fn live_dual_redis_isolation_and_single_redis_fallback_integration() {
         (0, 0),
         "cache Redis must stay operational while state circuit is open"
     );
-    // Recover state circuit -> next flush cleans up the deferred session counter!
     cache.record_state_l2_success();
     sink.flush_live_inflight().await;
     assert_eq!(
@@ -2884,7 +2786,6 @@ async fn live_dual_redis_isolation_and_single_redis_fallback_integration() {
         "recovered state Redis must drain deferred live:sess:conc:* decrement"
     );
 
-    // 6. Pub/Sub `invalidation` runs on `redis-cache` (NOT `redis-state`).
     let (sub_tx, sub_rx) = tokio::sync::watch::channel(false);
     let sub_handle =
         spawn_redis_invalidation_subscriber(cache_url.clone(), Arc::clone(&cache), sub_rx);
@@ -2900,7 +2801,6 @@ async fn live_dual_redis_isolation_and_single_redis_fallback_integration() {
         "keys": ["apikey:auth:pubsub_dual"],
     })
     .to_string();
-    // Publishing to `redis-state` must NOT trigger cache subscriber.
     let _: i64 = redis::cmd("PUBLISH")
         .arg(cache.invalidation_channel())
         .arg(&pub_msg)
@@ -2912,7 +2812,6 @@ async fn live_dual_redis_isolation_and_single_redis_fallback_integration() {
         cache.get_l1_raw("apikey:auth:pubsub_dual").is_some(),
         "invalidation published to redis-state must not affect redis-cache subscriber"
     );
-    // Publishing to `redis-cache` MUST clear L1.
     let _: i64 = redis::cmd("PUBLISH")
         .arg(cache.invalidation_channel())
         .arg(&pub_msg)
@@ -2960,7 +2859,6 @@ async fn live_panel_session_dual_redis_pg_fallback_and_f01_fail_closed_integrati
     let exp_future = now_ms + 3_600_000;
     let prefix = format!("vm2api_ps_{}_{}:", std::process::id(), now_ms % 100_000);
 
-    // Seed active DB users (initially omit `panel_sessions` table to verify 42P01 rolling tolerance).
     {
         let client = pg.pool.get().await.unwrap();
         client
@@ -3039,7 +2937,6 @@ async fn live_panel_session_dual_redis_pg_fallback_and_f01_fail_closed_integrati
     let state_sess_key =
         |tok: &str| format!("{prefix}session:panel:{}", sha256_hex(tok.as_bytes()));
 
-    // 1. Legacy dual-read works even before migration 028 (`panel_sessions` missing -> 42P01).
     fs::write(
         &sessions_file,
         serde_json::to_string(&serde_json::json!({
@@ -3065,7 +2962,6 @@ async fn live_panel_session_dual_redis_pg_fallback_and_f01_fail_closed_integrati
     assert_eq!(leg_usr.id.as_str(), "__panel:bob__");
     assert_eq!(leg_usr.role.as_str(), "panel_user");
 
-    // Apply migration 028 DDL (`panel_sessions`).
     {
         let client = pg.pool.get().await.unwrap();
         client
@@ -3085,7 +2981,6 @@ async fn live_panel_session_dual_redis_pg_fallback_and_f01_fail_closed_integrati
             .unwrap();
     }
 
-    // 2. `redis` mode reads strictly from `redis-state` (Node `security.mjs` JSON format).
     let k_adm = state_sess_key(tok_redis_admin);
     let k_usr = state_sess_key(tok_redis_user);
     let k_poison = state_sess_key(tok_cache_only);
@@ -3108,7 +3003,6 @@ async fn live_panel_session_dual_redis_pg_fallback_and_f01_fail_closed_integrati
         .query_async(&mut state_conn)
         .await
         .unwrap();
-    // Plant a token ONLY in `redis-cache` -> MUST NOT authenticate in dual-Redis mode!
     let _: () = redis::cmd("SET")
         .arg(&k_poison)
         .arg(serde_json::json!({ "user": "alice", "role": "admin", "user_id": "u_adm", "exp": exp_future }).to_string())
@@ -3125,7 +3019,6 @@ async fn live_panel_session_dual_redis_pg_fallback_and_f01_fail_closed_integrati
         .expect("redis-state admin session must authenticate");
     assert_eq!(r_adm.role.as_str(), "master");
     assert_eq!(r_adm.id.as_str(), "__panel:alice__");
-    // Case-insensitive username lookup (`Bob` -> `bob` in `users`).
     let r_usr = auth_redis
         .authenticate_api_key(tok_redis_user)
         .await
@@ -3141,7 +3034,6 @@ async fn live_panel_session_dual_redis_pg_fallback_and_f01_fail_closed_integrati
         "token stored only in redis-cache must be rejected when redis-state is separate"
     );
 
-    // 3. `VM2API_SESSION_STORE=file` rollback ignores `redis-state` and PG `panel_sessions`.
     assert!(
         auth_file
             .authenticate_api_key(tok_redis_admin)
@@ -3159,7 +3051,6 @@ async fn live_panel_session_dual_redis_pg_fallback_and_f01_fail_closed_integrati
         "file rollback mode must authenticate legacy file session"
     );
 
-    // 4. Instant revocation on `DEL` (no stale L1 session cache).
     let _: i64 = redis::cmd("DEL")
         .arg(&k_adm)
         .query_async(&mut state_conn)
@@ -3174,7 +3065,6 @@ async fn live_panel_session_dual_redis_pg_fallback_and_f01_fail_closed_integrati
         "revoked redis-state session must be rejected immediately"
     );
 
-    // 5. Redis-state circuit-open / down -> PG `panel_sessions` durable fallback (plus expired guard).
     {
         let client = pg.pool.get().await.unwrap();
         let h_pg = sha256_hex(tok_pg_only.as_bytes());
@@ -3205,7 +3095,6 @@ async fn live_panel_session_dual_redis_pg_fallback_and_f01_fail_closed_integrati
         .expect("PG panel_sessions fallback must authenticate while redis-state circuit is open");
     assert_eq!(pg_rec.id.as_str(), "__panel:stella__");
     assert_eq!(pg_rec.role.as_str(), "master");
-    // Even while `redis-state` is open, `file` mode must ignore PG `panel_sessions`.
     assert!(
         auth_file
             .authenticate_api_key(tok_pg_only)
@@ -3213,7 +3102,6 @@ async fn live_panel_session_dual_redis_pg_fallback_and_f01_fail_closed_integrati
             .unwrap()
             .is_none()
     );
-    // Expired PG row must be rejected immediately without resurrecting from legacy file!
     assert!(
         auth_redis
             .authenticate_api_key(tok_pg_expired)
@@ -3224,7 +3112,6 @@ async fn live_panel_session_dual_redis_pg_fallback_and_f01_fail_closed_integrati
     );
     cache.record_state_l2_success();
 
-    // 6. Legacy file revocation (atomic rewrite removing hash) takes effect immediately.
     fs::write(&sessions_file, "{}").unwrap();
     assert!(
         auth_redis
@@ -3235,9 +3122,6 @@ async fn live_panel_session_dual_redis_pg_fallback_and_f01_fail_closed_integrati
         "removed legacy file entry must not resurrect from cached snapshot"
     );
 
-    // 7. F01 fail-closed checks: deleted user, disabled user, recreated user (`user_id` & `buyer.id`),
-    //    role demotion (`admin` -> `user`), live env-admin allowed vs bound env-admin rejected,
-    //    and disabled DB user shadowing env-admin rejected.
     let f01_entries = [
         (
             tok_deleted,
@@ -3299,7 +3183,6 @@ async fn live_panel_session_dual_redis_pg_fallback_and_f01_fail_closed_integrati
         .expect("live configured env-admin session without bound id must authenticate");
     assert_eq!(env_ok.role.as_str(), "master");
 
-    // Disabled DB row with same username as env-admin must shadow and reject env-admin fallback.
     {
         let client = pg.pool.get().await.unwrap();
         client
@@ -3319,7 +3202,6 @@ async fn live_panel_session_dual_redis_pg_fallback_and_f01_fail_closed_integrati
         "disabled DB user must block env-admin fallback"
     );
 
-    // Authoritative DB role demotion (`alice`: `admin` -> `user`) takes effect immediately.
     let _: () = redis::cmd("SET")
         .arg(&k_adm)
         .arg(serde_json::json!({ "user": "alice", "role": "admin", "user_id": "u_adm", "exp": exp_future }).to_string())
@@ -3342,7 +3224,6 @@ async fn live_panel_session_dual_redis_pg_fallback_and_f01_fail_closed_integrati
         .expect("active demoted user must still authenticate with lowered role");
     assert_eq!(demoted_rec.role.as_str(), "panel_user");
 
-    // Clean Redis test keys + isolated PG schema.
     if !state_keys_to_clean.is_empty() {
         let _: i64 = redis::cmd("DEL")
             .arg(&state_keys_to_clean)
@@ -3405,7 +3286,6 @@ async fn api_endpoint_multi_subkey_model_aliases_and_key_cooldown() {
 
     let ep = view.get_api_endpoint("ep1").expect("ep1 loaded");
     assert_eq!(ep.prefix.as_deref(), Some("p1"));
-    // The column is optional until migration 066 has run.
     assert_eq!(ep.max_concurrency, None);
     assert!(!ep.disable_cooling);
     assert_eq!(
@@ -3417,10 +3297,8 @@ async fn api_endpoint_multi_subkey_model_aliases_and_key_cooldown() {
     assert!(ep.api_key_entries[0].cooldown_until_ms.is_some());
     assert_eq!(ep.api_key_entries[1].id.as_str(), "k_ready");
     assert_eq!(ep.api_key_entries[1].cooldown_until_ms, None);
-    // Legacy single-key fallback skips cooled key k_cooled and picks ready k_ready.
     assert_eq!(ep.api_key, "sk-second-ready");
     assert_eq!(ep.proxy_url.as_deref(), Some("http://127.0.0.1:8082"));
-    // model_aliases keeps all upstream targets in sort order while model_map keeps first compat entry.
     assert_eq!(
         ep.model_aliases.get("claude-sonnet-4-6"),
         Some(&vec![
@@ -3449,7 +3327,6 @@ async fn api_endpoint_multi_subkey_model_aliases_and_key_cooldown() {
     view.refresh_api_endpoints_from_db().await.unwrap();
     assert_eq!(max_concurrency(&view), Some(7));
 
-    // Persisting cooldown on k_ready updates both DB and in-memory RuntimeViewStore immediately.
     let future_ms = 4_102_444_800_000u64; // 2100-01-01T00:00:00Z
     assert!(
         view.set_api_endpoint_key_cooldown("k_ready", Some(future_ms))
@@ -3475,8 +3352,6 @@ async fn api_endpoint_multi_subkey_model_aliases_and_key_cooldown() {
     pg.cleanup().await;
 }
 
-/// A key's exit comes from its own `proxy_id` as the proxy page has it now, then its own
-/// `proxy_url`, then direct. Lookup errors keep the last good view and are retried.
 #[tokio::test]
 async fn api_endpoint_key_exit_follows_the_bound_proxy() {
     use gateway_store::ProxyUnavailable::{Deleted, Disabled};
@@ -3542,16 +3417,13 @@ async fn api_endpoint_key_exit_follows_the_bound_proxy() {
     assert_eq!(exit("gone"), (None, Some(Deleted)));
     assert_eq!(exit("soft"), (None, Some(Deleted)));
     assert_eq!(exit("off"), (None, Some(Disabled)));
-    // Failed probes also clear `enabled`, but only an operator's disable takes the proxy away.
     assert_eq!(exit("probed-out"), via("http://10.0.0.5:8005/"));
     assert_eq!(exit("off-dead"), (None, Some(Disabled)));
     assert_eq!(exit("local"), (None, None));
     assert_eq!(exit("custom"), via("http://10.0.0.9:9"));
     assert_eq!(exit("direct"), (None, None));
-    // The endpoint-level pair never comes from a key that cannot be used.
     assert_eq!(view.get_api_endpoint("ep1").unwrap().api_key, "sk-01");
 
-    // A failed lookup is an error, not "no proxy", and the worker retries it by itself.
     let moved = "http://u:p%40ss@10.0.0.1:8009/";
     client
         .batch_execute(
@@ -3705,7 +3577,6 @@ async fn vm_runtime_model_denials_states_and_gemini_env_fields() {
         vec![CompactString::const_new("claude-sonnet-4-6")]
     );
 
-    // Disk file refresh preserves DB overlay.
     fs::write(
         vms_dir.join("vm-claude.json"),
         r#"{"id":"vm-claude","status":"active","schedulable":true,"claude":{"account_uuid":"acc-c1"}}"#,
@@ -3721,6 +3592,142 @@ async fn vm_runtime_model_denials_states_and_gemini_env_fields() {
         Some(4_102_444_800_000)
     );
     assert!(vm_reloaded.model_states.contains_key("claude-sonnet-4-6"));
+    drop(client);
+    drop(view);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn v2_p4_vm_runtime_refresh_error_preserves_cache_and_rearms() {
+    let dir = TempDir::new("vm-refresh-err");
+    let vms_dir = dir.path.join("vms");
+    fs::create_dir_all(&vms_dir).unwrap();
+    fs::write(
+        vms_dir.join("vm-claude.json"),
+        r#"{
+            "id": "vm-claude",
+            "status": "active",
+            "schedulable": true,
+            "claude": { "account_uuid": "acc-c1" }
+        }"#,
+    )
+    .unwrap();
+
+    let Some(pg) = TestPg::open("vm_refresh_err").await else {
+        return;
+    };
+    let client = pg.pool.get().await.unwrap();
+    client
+        .batch_execute(
+            r#"
+            CREATE TABLE accounts (
+                id TEXT PRIMARY KEY,
+                vm_id TEXT,
+                platform TEXT NOT NULL DEFAULT 'claude',
+                status TEXT NOT NULL DEFAULT 'active',
+                schedulable INTEGER NOT NULL DEFAULT 1,
+                extra TEXT NOT NULL DEFAULT '{}',
+                deleted_at TEXT
+            );
+            CREATE TABLE account_runtime (
+                account_id TEXT PRIMARY KEY,
+                vm_id TEXT NOT NULL,
+                model_states_json TEXT
+            );
+            INSERT INTO accounts (id, vm_id, platform, status, schedulable, extra)
+            VALUES (
+                'acc-c1',
+                'vm-claude',
+                'claude',
+                'active',
+                1,
+                '{"unified":{"model_denied_until":{"claude-opus-4-6":4102444800000}}}'
+            );
+            "#,
+        )
+        .await
+        .unwrap();
+
+    let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+    let view = RuntimeViewStore::new(
+        RuntimeViewConfig {
+            project_root: dir.path.clone(),
+            routing_file: dir.path.join("routing.json"),
+            mtime_fallback_interval: Duration::from_secs(60),
+            enable_watcher: false,
+        },
+        Some(pg.db()),
+        Some(Arc::clone(&cache)),
+    )
+    .unwrap();
+
+    assert_eq!(view.refresh_vm_runtime_states_from_db().await.unwrap(), 1);
+    assert_eq!(
+        view.get_vm("vm-claude")
+            .unwrap()
+            .model_denied_until
+            .get("claude-opus-4-6")
+            .copied(),
+        Some(4_102_444_800_000)
+    );
+
+    client
+        .batch_execute(
+            r#"
+            UPDATE accounts
+            SET extra = '{"unified":{"model_denied_until":{"claude-opus-4-6":4102444800000,"claude-haiku-4-5":4102444900000}}}'
+            WHERE id = 'acc-c1';
+            ALTER TABLE accounts RENAME TO accounts_away;
+            "#,
+        )
+        .await
+        .unwrap();
+
+    assert!(view.refresh_vm_runtime_states_from_db().await.is_err());
+
+    fs::write(
+        vms_dir.join("vm-claude.json"),
+        r#"{"id":"vm-claude","status":"active","schedulable":true,"claude":{"account_uuid":"acc-c1"}}"#,
+    )
+    .unwrap();
+    view.refresh_files_now();
+    assert_eq!(
+        view.get_vm("vm-claude")
+            .unwrap()
+            .model_denied_until
+            .get("claude-opus-4-6")
+            .copied(),
+        Some(4_102_444_800_000),
+        "failed refresh must not wipe cached vm_db_states"
+    );
+
+    cache
+        .invalidate_prefixes_async(&["sched:".to_owned()], None)
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client
+        .batch_execute("ALTER TABLE accounts_away RENAME TO accounts")
+        .await
+        .unwrap();
+
+    for _ in 0..60 {
+        if view
+            .get_vm("vm-claude")
+            .and_then(|v| v.model_denied_until.get("claude-haiku-4-5").copied())
+            == Some(4_102_444_900_000)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        view.get_vm("vm-claude")
+            .unwrap()
+            .model_denied_until
+            .get("claude-haiku-4-5")
+            .copied(),
+        Some(4_102_444_900_000)
+    );
     drop(client);
     drop(view);
     pg.cleanup().await;
@@ -3749,14 +3756,11 @@ async fn daily_session_creations_persist_drain_load_and_prune() {
         created_at_ms: 50_000,
     };
 
-    // Duplicate PK in same DrainResponse must dedup cleanly and persist idempotently.
     let batch = scheduler_proto::DrainResponse {
         ok: true,
         daily_session_creations: vec![row_old.clone(), row_recent.clone(), row_recent.clone()],
         ..Default::default()
     };
-    // Both transactions settle three inputs. Deduplication and ON CONFLICT
-    // DO NOTHING must not be counted as physical inserts.
     for expected in [(2, 0, 1), (0, 0, 3)] {
         let result = store.persist_drain_outcome(&batch).await.unwrap();
         assert_eq!((result.written, result.rejected, result.no_op), expected);
@@ -3823,7 +3827,6 @@ async fn cancelled_scheduler_drain_ends_in_pg_and_closes_its_connection() {
         () = reached => {}
     }
     drop(persist);
-    // PG learns of it a moment later.
     for _ in 0..40 {
         if waiting().await == 0 {
             break;
@@ -3844,7 +3847,6 @@ async fn cancelled_scheduler_drain_ends_in_pg_and_closes_its_connection() {
     );
     drop(idle);
     locker.batch_execute("ROLLBACK").await.unwrap();
-    // Nobody acknowledged the batch, so it comes again and is new to PG.
     assert_eq!(store.persist_drain_batch(&batch).await.unwrap(), 1);
     drop(locker);
     drop(store);
@@ -3899,11 +3901,9 @@ async fn credential_health_states_persist_drain_and_load_roundtrip() {
     };
     assert_eq!(store.persist_drain_batch(&batch).await.unwrap(), 2);
 
-    // At now=80_000, expired capacity is filtered while long-lived ban_suspected remains.
     let loaded = store.load_credential_health_states(80_000).await.unwrap();
     assert_eq!(loaded, vec![dto_ban.clone()]);
 
-    // Delete via DrainResponse removes row cleanly.
     let del_batch = scheduler_proto::DrainResponse {
         ok: true,
         credential_health_deletes: vec![scheduler_proto::CredentialHealthDeleteKeyDto {
@@ -4006,7 +4006,6 @@ async fn f05_post_commit_lease_gen_ack_and_crash_recovery_integration() {
         },
     );
 
-    // 1. Worker A claims delta WITHOUT ACKing -> inflight persists with TTL == -1 until PG commit or lease expiry.
     auth_a
         .record_billing_delta(BillingDelta {
             api_key_id: CompactString::const_new("k_f05_rust"),
@@ -4032,11 +4031,9 @@ async fn f05_post_commit_lease_gen_ack_and_crash_recovery_integration() {
         "claimed inflight hash must stay persisted with TTL=-1 before PG commit"
     );
 
-    // Active lease prevents duplicate claim by peer worker B.
     let early_b = auth_b.claim_dirty_billing_entries(50).await;
     assert!(early_b.entries.is_empty());
 
-    // Simulate worker A crash: wait past 250ms lease -> worker B reclaims and commits to PG18 cleanly.
     tokio::time::sleep(Duration::from_millis(320)).await;
     let flush_b = auth_b.flush_pending_billing(50).await.unwrap();
     assert_eq!(flush_b.flushed, 1);
@@ -4056,7 +4053,6 @@ async fn f05_post_commit_lease_gen_ack_and_crash_recovery_integration() {
     assert_eq!(row.get::<_, i64>(1), 400);
     assert!((row.get::<_, f64>(2) - 1.75).abs() < 1e-6);
 
-    // 2. Stale lease_gen ACK/reclaim from slow worker A must NOT touch worker B's active lease.
     auth_a
         .record_billing_delta(BillingDelta {
             api_key_id: CompactString::const_new("k_f05_race"),
@@ -4106,7 +4102,6 @@ async fn f05_post_commit_lease_gen_ack_and_crash_recovery_integration() {
         1
     );
 
-    // 3. PG failure reclaims claimed Redis delta back into Redis delta + dirty without local double-count.
     auth_b
         .record_billing_delta(BillingDelta {
             api_key_id: CompactString::const_new("k_f05_dbfail"),
@@ -4137,7 +4132,6 @@ async fn f05_post_commit_lease_gen_ack_and_crash_recovery_integration() {
         0,
         "Redis-backed reclaim must NOT duplicate into local_dirty_queue"
     );
-    // Clean up test key in shared Redis
     let pop_clean = auth_b.claim_dirty_billing_entries(50).await;
     let _ = auth_b
         .ack_claimed_billing_entries(&pop_clean.redis_claims)
@@ -4221,7 +4215,6 @@ async fn load_topology_snapshot_from_pg_hydrates_pools_members_nodes_and_virtual
     };
 
     let store = SchedulerPersistenceStore::new(pg.db());
-    // 1. Missing scheduler_pools table (42P01) gracefully returns Ok(None).
     {
         let client = pg.pool.get().await.unwrap();
         client
@@ -4237,7 +4230,6 @@ async fn load_topology_snapshot_from_pg_hydrates_pools_members_nodes_and_virtual
             .is_none()
     );
 
-    // 2. Seed PG18 scheduler_pools, scheduler_pool_members, and proxies -> full snapshot hydrated.
     {
         let client = pg.pool.get().await.unwrap();
         client
@@ -4436,7 +4428,6 @@ async fn load_topology_snapshot_from_pg_hydrates_pools_members_nodes_and_virtual
         scheduler_proto::IntraTierStrategy::CacheFirst
     );
 
-    // 3. Migrated schema (031 allowed_models_json) hydrates pool allowed_models cleanly.
     {
         let client = pg.pool.get().await.unwrap();
         client
@@ -4465,7 +4456,6 @@ async fn load_topology_snapshot_from_pg_hydrates_pools_members_nodes_and_virtual
         ]
     );
 
-    // 3b. Pre-032 fallback defaults prompt_mask_mode to Inherit and member override to None.
     assert_eq!(
         custom_with_models.prompt_mask_mode,
         scheduler_proto::PromptMaskMode::Inherit
@@ -4477,7 +4467,6 @@ async fn load_topology_snapshot_from_pg_hydrates_pools_members_nodes_and_virtual
             .all(|m| m.prompt_mask_override.is_none())
     );
 
-    // 4. Migrated schema (032 prompt_mask_mode + member prompt_mask_override) roundtrips cleanly.
     {
         let client = pg.pool.get().await.unwrap();
         client
@@ -4520,7 +4509,6 @@ async fn load_topology_snapshot_from_pg_hydrates_pools_members_nodes_and_virtual
     );
     assert_eq!(m_ep.prompt_mask_override, None);
 
-    // 5. Migrated schema (029 unbound_idle_first_window_seconds) applies per-pool override over global default.
     {
         let client = pg.pool.get().await.unwrap();
         client
@@ -4550,8 +4538,6 @@ async fn load_topology_snapshot_from_pg_hydrates_pools_members_nodes_and_virtual
     assert_eq!(custom_idle.unbound_idle_first_window_seconds, 450);
     assert_eq!(dg_idle.unbound_idle_first_window_seconds, 0);
 
-    // 6. A pool of one vendor leaves a slow account by the vendor's settings, like the built-in
-    // pool of that vendor. A mixed pool keeps the defaults.
     let mut routing = fleet.routing.clone();
     vm2_core::routing::vendors::migrate(&mut routing).unwrap();
     let session = &mut routing["vendors"]["anthropic"]["session"];
@@ -4696,7 +4682,6 @@ async fn vm_prompt_mask_override_pg_overlay_and_pre032_fallback() {
     let vm_pre032 = view.get_vm("vm-ov-1").expect("vm-ov-1 present pre-032");
     assert_eq!(vm_pre032.prompt_mask_override, None);
 
-    // Migrate vms with 032 column and verify PG overlay + reload preservation.
     client
         .batch_execute(
             r#"

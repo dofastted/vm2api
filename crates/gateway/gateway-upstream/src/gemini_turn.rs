@@ -1,10 +1,10 @@
 use crate::codex_uds::CodexBodyStream;
 use crate::error::{GatewayError, UpstreamStreamError, UpstreamTransportKind};
 use bytes::Bytes;
-use gateway_store::{GatewayCache, TurnLeaseOp};
+use gateway_store::{GatewayCache, TurnLeaseClaim, TurnLeaseOp};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -15,6 +15,77 @@ use uuid::Uuid;
 
 const TTL: Duration = Duration::from_secs(90);
 pub(crate) const CANCEL_LIMIT: Duration = Duration::from_secs(2);
+const QUARANTINE_MARK_TIMEOUT: Duration = Duration::from_millis(500);
+
+pub(crate) fn ceil_secs_at_least_one(d: Duration) -> u64 {
+    let secs = d.as_secs();
+    let rounded = if d.subsec_nanos() > 0 {
+        secs.saturating_add(1)
+    } else {
+        secs
+    };
+    rounded.max(1)
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct TurnAbortOutcome {
+    pub confirmed: bool,
+    pub timed_out: bool,
+    pub lease_retained: bool,
+    pub remaining_ttl: Option<Duration>,
+}
+
+impl TurnAbortOutcome {
+    /// Stop failover if cancel is unconfirmed (upstream may still run) or lease is retained (next hop would collide).
+    pub(crate) fn must_stop_failover(&self) -> bool {
+        !self.confirmed || self.lease_retained
+    }
+
+    pub(crate) fn retry_after_sec(&self) -> Option<u64> {
+        self.lease_retained
+            .then(|| self.remaining_ttl.map(ceil_secs_at_least_one).unwrap_or(1))
+    }
+
+    pub(crate) fn lock_reason(&self) -> Option<&'static str> {
+        if !self.lease_retained {
+            None
+        } else if self.confirmed {
+            Some("release_unconfirmed")
+        } else {
+            Some("unconfirmed_cancel_quarantine")
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct TurnSessionBusyInfo {
+    pub quarantined: bool,
+    pub remaining_ttl: Option<Duration>,
+}
+
+impl TurnSessionBusyInfo {
+    pub(crate) fn retry_after_sec(&self) -> u64 {
+        if self.quarantined {
+            self.remaining_ttl.map(ceil_secs_at_least_one).unwrap_or(1)
+        } else {
+            1
+        }
+    }
+
+    pub(crate) fn lock_reason(&self) -> &'static str {
+        if self.quarantined {
+            "unconfirmed_cancel_quarantine"
+        } else {
+            "session_turn_active"
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LocalLeaseState {
+    Active,
+    Quarantined { expires_at: Instant },
+}
 
 pub(crate) fn blocked(code: &'static str) -> GatewayError {
     GatewayError::Blocked {
@@ -31,17 +102,39 @@ pub(crate) fn digest(resource: &str) -> String {
 #[derive(Default)]
 pub(crate) struct TurnPool {
     pub cache: Option<Arc<GatewayCache>>,
-    local: Arc<Mutex<HashSet<String>>>,
+    local: Arc<Mutex<HashMap<String, LocalLeaseState>>>,
+    #[cfg(test)]
+    ttl_override: Arc<Mutex<Option<Duration>>>,
+    #[cfg(test)]
+    force_local_lease_loss_after: Arc<Mutex<Option<Duration>>>,
 }
 
 enum Lease {
     None,
-    Local(Arc<Mutex<HashSet<String>>>),
+    Local(Arc<Mutex<HashMap<String, LocalLeaseState>>>),
     Shared(Arc<GatewayCache>, String),
 }
 
 impl Lease {
-    async fn keep_alive(&self, keys: &[String], ttl: Duration, mut since: Instant) {
+    async fn keep_alive(
+        &self,
+        keys: &[String],
+        ttl: Duration,
+        mut since: Instant,
+        last_renewed_at: &Mutex<Instant>,
+        #[cfg(test)] force_local_loss_after: Option<Duration>,
+    ) {
+        #[cfg(test)]
+        if let (Self::Local(active), Some(loss_after)) = (self, force_local_loss_after)
+            && !keys.is_empty()
+        {
+            tokio::time::sleep(loss_after).await;
+            let mut active = active.lock();
+            for key in keys {
+                active.remove(key);
+            }
+            return;
+        }
         let Self::Shared(cache, owner) = self else {
             return std::future::pending().await;
         };
@@ -59,33 +152,100 @@ impl Lease {
             {
                 return;
             }
+            *last_renewed_at.lock() = since;
         }
     }
 
-    async fn release(&self, keys: &[String], ttl: Duration, confirmed: bool) {
+    async fn release_confirmed(&self, keys: &[String], ttl: Duration) -> bool {
         if keys.is_empty() {
-            return;
+            return true;
         }
         match self {
             Self::Local(active) => {
-                if !confirmed {
-                    tokio::time::sleep(ttl).await;
-                }
                 let mut active = active.lock();
                 for key in keys {
-                    active.remove(key);
+                    if matches!(active.get(key), Some(LocalLeaseState::Active)) {
+                        active.remove(key);
+                    }
                 }
+                true
             }
-            Self::Shared(cache, owner) if confirmed => {
+            Self::Shared(cache, owner) => {
                 if cache
                     .gemini_turn_lease(TurnLeaseOp::Release, keys, owner, ttl)
                     .await
-                    != Some(true)
+                    == Some(true)
                 {
+                    true
+                } else {
                     tracing::warn!("Gemini turn release unconfirmed; waiting for expiry");
+                    false
                 }
             }
-            Self::Shared(..) | Self::None => {}
+            Self::None => true,
+        }
+    }
+
+    async fn begin_quarantine(
+        &self,
+        keys: &[String],
+        ttl: Duration,
+        last_renewed_at: Instant,
+    ) -> (bool, Option<Duration>, Option<Instant>) {
+        if keys.is_empty() {
+            return (false, None, None);
+        }
+        match self {
+            Self::None => (false, None, None),
+            Self::Local(active) => {
+                let expires_at = Instant::now() + ttl;
+                let mut any_retained = false;
+                {
+                    let mut active = active.lock();
+                    for key in keys {
+                        if matches!(active.get(key), Some(LocalLeaseState::Active)) {
+                            active.insert(key.clone(), LocalLeaseState::Quarantined { expires_at });
+                            any_retained = true;
+                        }
+                    }
+                }
+                if any_retained {
+                    (true, Some(ttl), Some(expires_at))
+                } else {
+                    (false, None, None)
+                }
+            }
+            Self::Shared(cache, owner) => {
+                let mark = cache.gemini_turn_quarantine_lease(keys, owner);
+                match timeout(QUARANTINE_MARK_TIMEOUT, mark).await {
+                    Ok(Some(0)) => (false, None, None),
+                    Ok(Some(ms)) => (true, Some(Duration::from_millis(ms)), None),
+                    _ => {
+                        let remaining = ttl.saturating_sub(last_renewed_at.elapsed());
+                        if remaining.is_zero() {
+                            (false, None, None)
+                        } else {
+                            (true, Some(remaining), None)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn finish_local_quarantine(&self, keys: &[String], expires_at: Option<Instant>) {
+        let (Self::Local(active), Some(deadline)) = (self, expires_at) else {
+            return;
+        };
+        sleep_until(deadline).await;
+        let mut active = active.lock();
+        for key in keys {
+            if matches!(
+                active.get(key),
+                Some(LocalLeaseState::Quarantined { expires_at }) if *expires_at == deadline
+            ) {
+                active.remove(key);
+            }
         }
     }
 }
@@ -144,9 +304,7 @@ impl TurnTarget {
         drop(dropped);
     }
 
-    /// Keep an in-flight transport handle (e.g. UDS `/messages` request future or response body)
-    /// alive until the supervisor finishes or times out its `/cancel` request, preventing EOF
-    /// from racing ahead of explicit cancellation and causing `{"cancelled": false}` quarantines.
+    /// Keep transport handles alive until `/cancel` finishes so EOF never races ahead of explicit cancellation.
     pub fn defer_drop_until_cancelled<T: Send + 'static>(&self, resource: T) {
         let boxed: Box<dyn Send> = Box::new(resource);
         let rejected = {
@@ -166,7 +324,7 @@ pub(crate) struct TurnGuard {
     pub target: TurnTarget,
     pub lost: oneshot::Receiver<()>,
     finish: oneshot::Sender<()>,
-    session_released: oneshot::Receiver<()>,
+    session_released: oneshot::Receiver<TurnAbortOutcome>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -178,13 +336,9 @@ impl TurnGuard {
         }
     }
 
-    /// Abort this attempt and wait for cancellation to finish. When cancellation is confirmed,
-    /// the supervisor releases the lease before unblocking failover so the next hop cannot race
-    /// ahead of the unlock; when unconfirmed, failover is unblocked immediately while the lease
-    /// stays held in the background until TTL expiry to block replay.
-    pub async fn abort_for_failover(self) {
+    pub async fn abort_for_failover(self) -> TurnAbortOutcome {
         drop(self.finish);
-        let _ = self.session_released.await;
+        self.session_released.await.unwrap_or_default()
     }
 }
 
@@ -201,8 +355,27 @@ fn dedup_keys(keys: Vec<String>) -> Vec<String> {
 
 impl TurnPool {
     #[cfg(test)]
+    pub(crate) fn set_ttl_for_test(&self, ttl: Duration) {
+        *self.ttl_override.lock() = Some(ttl);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_local_lease_loss_after_for_test(&self, after: Option<Duration>) {
+        *self.force_local_lease_loss_after.lock() = after;
+    }
+
+    fn effective_ttl(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(ttl) = *self.ttl_override.lock() {
+            return ttl;
+        }
+        TTL
+    }
+
+    #[cfg(test)]
     pub async fn claim(&self, keys: Vec<String>) -> Result<TurnGuard, GatewayError> {
-        self.claim_with_ttl(keys, None, TTL).await
+        self.claim_with_ttl_and_info(keys, None, self.effective_ttl(), None)
+            .await
     }
 
     #[cfg(test)]
@@ -211,22 +384,48 @@ impl TurnPool {
         account_keys: Vec<String>,
         session_key: Option<String>,
     ) -> Result<TurnGuard, GatewayError> {
-        self.claim_with_ttl(account_keys, session_key, TTL).await
+        self.claim_with_ttl_and_info(account_keys, session_key, self.effective_ttl(), None)
+            .await
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn claim_session_keys(
         &self,
         session_keys: Vec<String>,
     ) -> Result<TurnGuard, GatewayError> {
-        self.claim_with_ttl(session_keys, None, TTL).await
+        self.claim_session_keys_with_info(session_keys, None).await
     }
 
+    pub async fn claim_session_keys_with_info(
+        &self,
+        session_keys: Vec<String>,
+        busy_info: Option<&mut Option<TurnSessionBusyInfo>>,
+    ) -> Result<TurnGuard, GatewayError> {
+        self.claim_with_ttl_and_info(session_keys, None, self.effective_ttl(), busy_info)
+            .await
+    }
+
+    #[cfg(test)]
     async fn claim_with_ttl(
         &self,
         account_keys: Vec<String>,
         session_key: Option<String>,
         ttl: Duration,
     ) -> Result<TurnGuard, GatewayError> {
+        self.claim_with_ttl_and_info(account_keys, session_key, ttl, None)
+            .await
+    }
+
+    async fn claim_with_ttl_and_info(
+        &self,
+        account_keys: Vec<String>,
+        session_key: Option<String>,
+        ttl: Duration,
+        mut busy_info: Option<&mut Option<TurnSessionBusyInfo>>,
+    ) -> Result<TurnGuard, GatewayError> {
+        if let Some(info) = busy_info.as_deref_mut() {
+            *info = None;
+        }
         let account_keys = dedup_keys(account_keys);
         let session_key = session_key.filter(|sk| !account_keys.contains(sk));
         let mut all_keys = account_keys.clone();
@@ -242,20 +441,55 @@ impl TurnPool {
             .filter(|cache| cache.is_state_redis_configured())
         {
             let owner = Uuid::new_v4().to_string();
-            match cache
-                .gemini_turn_lease(TurnLeaseOp::Claim, &all_keys, &owner, ttl)
-                .await
-            {
-                Some(false) => return Err(blocked("gemini_operation_busy")),
-                Some(true) if since.elapsed() < ttl / 2 => Lease::Shared(Arc::clone(cache), owner),
+            match cache.gemini_turn_claim_lease(&all_keys, &owner, ttl).await {
+                Some(TurnLeaseClaim::Busy {
+                    quarantined,
+                    remaining_ms,
+                }) => {
+                    if let Some(info) = busy_info {
+                        *info = Some(TurnSessionBusyInfo {
+                            quarantined,
+                            remaining_ttl: remaining_ms.map(Duration::from_millis),
+                        });
+                    }
+                    return Err(blocked("gemini_operation_busy"));
+                }
+                Some(TurnLeaseClaim::Acquired) if since.elapsed() < ttl / 2 => {
+                    Lease::Shared(Arc::clone(cache), owner)
+                }
                 _ => return Err(blocked("gemini_turn_state_unavailable")),
             }
         } else {
+            let now = Instant::now();
             let mut active = self.local.lock();
-            if all_keys.iter().any(|key| active.contains(key)) {
+            active.retain(|_, state| {
+                !matches!(state, LocalLeaseState::Quarantined { expires_at } if *expires_at <= now)
+            });
+            let mut conflict = false;
+            let mut quarantined = false;
+            let mut max_remaining: Option<Duration> = None;
+            for key in &all_keys {
+                if let Some(state) = active.get(key) {
+                    conflict = true;
+                    if let LocalLeaseState::Quarantined { expires_at } = state {
+                        quarantined = true;
+                        let rem = expires_at.saturating_duration_since(now);
+                        max_remaining = Some(max_remaining.map_or(rem, |prev| prev.max(rem)));
+                    }
+                }
+            }
+            if conflict {
+                if let Some(info) = busy_info {
+                    *info = Some(TurnSessionBusyInfo {
+                        quarantined,
+                        remaining_ttl: max_remaining.filter(|d| !d.is_zero()),
+                    });
+                }
                 return Err(blocked("gemini_operation_busy"));
             }
-            active.extend(all_keys.iter().cloned());
+            for key in &all_keys {
+                active.insert(key.clone(), LocalLeaseState::Active);
+            }
             Lease::Local(Arc::clone(&self.local))
         };
         let (finish, finished) = oneshot::channel();
@@ -263,11 +497,21 @@ impl TurnPool {
         let (session_done_tx, session_released) = oneshot::channel();
         let target = TurnTarget::default();
         let submission = target.clone();
+        #[cfg(test)]
+        let force_local_loss_after = *self.force_local_lease_loss_after.lock();
         let task = tokio::spawn(async move {
+            let last_renewed_at = Mutex::new(since);
             let complete = tokio::select! {
                 biased;
                 result = finished => result.is_ok(),
-                () = lease.keep_alive(&all_keys, ttl, since) => {
+                () = lease.keep_alive(
+                    &all_keys,
+                    ttl,
+                    since,
+                    &last_renewed_at,
+                    #[cfg(test)]
+                    force_local_loss_after,
+                ) => {
                     let _ = notify.send(());
                     false
                 }
@@ -282,8 +526,13 @@ impl TurnPool {
                     )
                 };
                 drop(dropped);
-                lease.release(&all_keys, ttl, true).await;
-                let _ = session_done_tx.send(());
+                lease.release_confirmed(&all_keys, ttl).await;
+                let _ = session_done_tx.send(TurnAbortOutcome {
+                    confirmed: true,
+                    timed_out: false,
+                    lease_retained: false,
+                    remaining_ttl: None,
+                });
                 return;
             }
             let cancel = {
@@ -299,8 +548,7 @@ impl TurnPool {
                 },
                 None => (true, false),
             };
-            // Drop deferred transport handles outside the lock right after cancellation
-            // finishes or times out so sockets never linger across a TTL quarantine.
+            // Drop deferred transport handles outside the lock once cancel finishes so sockets never linger across quarantine.
             let deferred = {
                 let mut state = submission.0.lock();
                 state.phase = SubmissionPhase::Done;
@@ -314,15 +562,38 @@ impl TurnPool {
                 );
             }
             if confirmed {
-                // Release before notifying failover so the next hop cannot race ahead of
-                // Redis `DEL` / local unlock and hit a spurious `gemini_operation_busy`.
-                lease.release(&all_keys, ttl, true).await;
-                let _ = session_done_tx.send(());
+                // Release before notifying failover so the next hop cannot race ahead of unlock.
+                let released = lease.release_confirmed(&all_keys, ttl).await;
+                let (lease_retained, remaining_ttl) = if released {
+                    (false, None)
+                } else {
+                    let remaining = ttl.saturating_sub(last_renewed_at.lock().elapsed());
+                    if remaining.is_zero() {
+                        (false, None)
+                    } else {
+                        (true, Some(remaining))
+                    }
+                };
+                let _ = session_done_tx.send(TurnAbortOutcome {
+                    confirmed: true,
+                    timed_out: false,
+                    lease_retained,
+                    remaining_ttl,
+                });
             } else {
-                // Unblock failover immediately (critical when `Lease::Local` sleeps for
-                // the full TTL) while keeping the unconfirmed lease held until expiry.
-                let _ = session_done_tx.send(());
-                lease.release(&all_keys, ttl, false).await;
+                let renewed = *last_renewed_at.lock();
+                let (lease_retained, remaining_ttl, local_deadline) =
+                    lease.begin_quarantine(&all_keys, ttl, renewed).await;
+                // Unblock caller immediately after marking quarantine while keeping the unconfirmed lease held until TTL.
+                let _ = session_done_tx.send(TurnAbortOutcome {
+                    confirmed: false,
+                    timed_out,
+                    lease_retained,
+                    remaining_ttl,
+                });
+                lease
+                    .finish_local_quarantine(&all_keys, local_deadline)
+                    .await;
             }
         });
         Ok(TurnGuard {
@@ -389,7 +660,7 @@ impl GeminiBody {
         }
     }
 
-    pub(crate) async fn abort_for_failover(&mut self) {
+    pub(crate) async fn abort_for_failover(&mut self) -> Option<TurnAbortOutcome> {
         self.finished = true;
         if let Some(turn) = self.turn.take() {
             if let Some(inner) = self.inner.take()
@@ -397,9 +668,10 @@ impl GeminiBody {
             {
                 turn.target.defer_drop_until_cancelled(inner);
             }
-            turn.abort_for_failover().await;
+            Some(turn.abort_for_failover().await)
         } else {
             self.inner.take();
+            None
         }
     }
 
@@ -619,13 +891,66 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(125)).await;
         let current = second.claim(resources.clone()).await.unwrap();
         let stale = Lease::Shared(Arc::clone(cache), "old".to_owned());
-        timeout(ttl, stale.keep_alive(&resources, ttl, Instant::now()))
-            .await
-            .unwrap();
-        stale.release(&resources, ttl, true).await;
+        let stale_renewed = Mutex::new(Instant::now());
+        timeout(
+            ttl,
+            stale.keep_alive(&resources, ttl, Instant::now(), &stale_renewed, None),
+        )
+        .await
+        .unwrap();
+        stale.release_confirmed(&resources, ttl).await;
         assert!(first.claim(resources.clone()).await.is_err());
         current.complete().await;
         first.claim(resources).await.unwrap().complete().await;
+
+        let q_ttl = Duration::from_millis(900);
+        first.set_ttl_for_test(q_ttl);
+        second.set_ttl_for_test(q_ttl);
+        let q_keys = keys(&["cs_redis_quarantine"]);
+        let q_guard = first.claim_session_keys(q_keys.clone()).await.unwrap();
+        let mut active_busy = None;
+        assert!(matches!(
+            second
+                .claim_session_keys_with_info(q_keys.clone(), Some(&mut active_busy))
+                .await,
+            Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
+        ));
+        let active_busy = active_busy.expect("active Redis conflict must report busy info");
+        assert!(!active_busy.quarantined);
+        assert_eq!(active_busy.retry_after_sec(), 1);
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        q_guard.target.arm(async { false }).unwrap();
+        let abort_out = q_guard.abort_for_failover().await;
+        assert!(!abort_out.confirmed);
+        assert!(abort_out.lease_retained);
+        let rem = abort_out
+            .remaining_ttl
+            .expect("Redis quarantine must report remaining PTTL");
+        assert!(
+            rem > Duration::from_millis(100) && rem <= q_ttl,
+            "remaining PTTL must preserve existing TTL without extending: {rem:?}"
+        );
+
+        let mut quar_busy = None;
+        assert!(matches!(
+            second
+                .claim_session_keys_with_info(q_keys.clone(), Some(&mut quar_busy))
+                .await,
+            Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
+        ));
+        let quar_busy = quar_busy.expect("quarantined Redis conflict must report busy info");
+        assert!(quar_busy.quarantined);
+        assert!(quar_busy.remaining_ttl.is_some());
+        assert_eq!(quar_busy.lock_reason(), "unconfirmed_cancel_quarantine");
+
+        tokio::time::sleep(rem + Duration::from_millis(150)).await;
+        second
+            .claim_session_keys(q_keys)
+            .await
+            .unwrap()
+            .complete()
+            .await;
     }
 
     #[tokio::test]
@@ -643,13 +968,11 @@ mod tests {
             .unwrap();
         guard_a.target.arm(async { false }).unwrap();
 
-        // While active on account A, neither account A nor the same session on account B can run.
         assert!(matches!(
             pool.claim_scoped(account_b.clone(), Some(session.clone())).await,
             Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
         ));
 
-        // An unconfirmed cancellation retains both the session and account lease until expiry.
         let aborted_at = Instant::now();
         guard_a.abort_for_failover().await;
         assert!(matches!(
@@ -661,7 +984,6 @@ mod tests {
             Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
         ));
 
-        // Account A remains quarantined until TTL elapses, then recovers.
         assert!(aborted_at.elapsed() < ttl);
         assert!(matches!(
             pool.claim_scoped(account_a.clone(), None).await,
@@ -718,14 +1040,12 @@ mod tests {
         guard
             .target
             .arm(async move {
-                // Resource MUST still be alive when `/cancel` begins.
                 assert!(
                     !dropped_in_cancel.load(Ordering::SeqCst),
                     "deferred transport resource dropped before cancel started"
                 );
                 let _ = cancel_started_tx.send(());
                 let confirmed = finish_cancel_rx.await.unwrap();
-                // Resource MUST still be alive right up until `/cancel` completes.
                 assert!(
                     !dropped_in_cancel.load(Ordering::SeqCst),
                     "deferred transport resource dropped before cancel finished"
@@ -750,8 +1070,6 @@ mod tests {
             dropped.load(Ordering::SeqCst),
             "deferred resource must drop promptly after cancel finishes"
         );
-        // Confirmed cancellation MUST have released the lease BEFORE `abort_for_failover`
-        // returned, so an immediate failover re-claim succeeds without a spurious busy 503.
         pool.claim_session_keys(vec![key])
             .await
             .expect("confirmed cancel must release session lease before failover returns")
@@ -812,7 +1130,6 @@ mod tests {
         let branch_a = digest("conv:cs_aaa");
         let branch_b = digest("conv:cs_bbb");
 
-        // Derived Branch A and Branch B run concurrently.
         let guard_a = pool
             .claim_session_keys(vec![branch_a.clone()])
             .await
@@ -822,13 +1139,10 @@ mod tests {
             .await
             .unwrap();
 
-        // Explicit request targeting Branch A locks `[explicit_sid, branch_a]` and MUST collide
-        // with derived Branch A without leaking `explicit_sid`.
         assert!(matches!(
             pool.claim_session_keys(vec![explicit_sid.clone(), branch_a.clone()]).await,
             Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
         ));
-        // `explicit_sid` was NOT leaked by the rejected partial claim above.
         let explicit_only = pool
             .claim_session_keys(vec![explicit_sid.clone()])
             .await
@@ -868,9 +1182,6 @@ mod tests {
         let abort_task = tokio::spawn(guard.abort_for_failover());
         cancel_started_rx.await.unwrap();
 
-        // Even after cancellation has entered `SubmissionPhase::Cancelling`, `submitted()` must
-        // remain true and a late-arriving deferred resource (e.g. after `turn.lost`) must still
-        // be retained until `/cancel` finishes.
         assert!(target.submitted());
         let dropped = Arc::new(AtomicBool::new(false));
         target.defer_drop_until_cancelled(DropFlag(Arc::clone(&dropped)));
@@ -886,9 +1197,106 @@ mod tests {
             "late deferred drop must be released once cancel finishes"
         );
 
-        // Once `SubmissionPhase::Done` is reached, subsequent deferred drops release immediately.
         let immediate_dropped = Arc::new(AtomicBool::new(false));
         target.defer_drop_until_cancelled(DropFlag(Arc::clone(&immediate_dropped)));
         assert!(immediate_dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn abort_outcome_and_busy_info_distinguish_active_quarantined_confirmed_and_stateless() {
+        let pool = TurnPool::default();
+        let ttl = Duration::from_millis(250);
+        pool.set_ttl_for_test(ttl);
+
+        let key_confirmed = digest("session:outcome-confirmed");
+        let guard = pool
+            .claim_session_keys(vec![key_confirmed.clone()])
+            .await
+            .unwrap();
+        guard.target.arm(async { true }).unwrap();
+        let confirmed_out = guard.abort_for_failover().await;
+        assert!(confirmed_out.confirmed);
+        assert!(!confirmed_out.timed_out);
+        assert!(!confirmed_out.lease_retained);
+        assert!(!confirmed_out.must_stop_failover());
+        assert_eq!(confirmed_out.retry_after_sec(), None);
+        assert_eq!(confirmed_out.lock_reason(), None);
+
+        let key_active = digest("session:outcome-active");
+        let active_guard = pool
+            .claim_session_keys(vec![key_active.clone()])
+            .await
+            .unwrap();
+        let mut active_busy = None;
+        assert!(matches!(
+            pool.claim_session_keys_with_info(vec![key_active.clone()], Some(&mut active_busy))
+                .await,
+            Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
+        ));
+        let active_busy = active_busy.expect("active conflict must populate busy info");
+        assert!(!active_busy.quarantined);
+        assert_eq!(active_busy.retry_after_sec(), 1);
+        assert_eq!(active_busy.lock_reason(), "session_turn_active");
+
+        active_guard.target.arm(async { false }).unwrap();
+        let unconfirmed_out = active_guard.abort_for_failover().await;
+        assert!(!unconfirmed_out.confirmed);
+        assert!(!unconfirmed_out.timed_out);
+        assert!(unconfirmed_out.lease_retained);
+        assert!(unconfirmed_out.must_stop_failover());
+        assert!(unconfirmed_out.remaining_ttl.is_some());
+        assert_eq!(unconfirmed_out.retry_after_sec(), Some(1));
+        assert_eq!(
+            unconfirmed_out.lock_reason(),
+            Some("unconfirmed_cancel_quarantine")
+        );
+
+        let mut quar_busy = None;
+        assert!(matches!(
+            pool.claim_session_keys_with_info(vec![key_active.clone()], Some(&mut quar_busy))
+                .await,
+            Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
+        ));
+        let quar_busy = quar_busy.expect("quarantined conflict must populate busy info");
+        assert!(quar_busy.quarantined);
+        assert!(quar_busy.remaining_ttl.is_some());
+        assert_eq!(quar_busy.lock_reason(), "unconfirmed_cancel_quarantine");
+
+        tokio::time::sleep(ttl + Duration::from_millis(50)).await;
+        pool.claim_session_keys(vec![key_active])
+            .await
+            .unwrap()
+            .complete()
+            .await;
+
+        let stateless_guard = pool.claim_session_keys(Vec::new()).await.unwrap();
+        stateless_guard.target.arm(async { false }).unwrap();
+        let stateless_out = stateless_guard.abort_for_failover().await;
+        assert!(!stateless_out.confirmed);
+        assert!(!stateless_out.lease_retained);
+        assert!(stateless_out.must_stop_failover());
+        assert_eq!(stateless_out.retry_after_sec(), None);
+        assert_eq!(stateless_out.lock_reason(), None);
+
+        let unavailable_cache = Arc::new(GatewayCache::new(GatewayCacheConfig {
+            redis_state_url: Some("redis://127.0.0.1:1".to_owned()),
+            ..Default::default()
+        }));
+        let broken_shared = Lease::Shared(unavailable_cache, "owner-1".to_owned());
+        assert!(
+            !broken_shared
+                .release_confirmed(&[digest("session:release-fail")], ttl)
+                .await,
+            "unreachable Redis release must report false so failover does not slam into a retained lock"
+        );
+        let release_unconf = TurnAbortOutcome {
+            confirmed: true,
+            timed_out: false,
+            lease_retained: true,
+            remaining_ttl: Some(Duration::from_secs(42)),
+        };
+        assert!(release_unconf.must_stop_failover());
+        assert_eq!(release_unconf.lock_reason(), Some("release_unconfirmed"));
+        assert_eq!(release_unconf.retry_after_sec(), Some(42));
     }
 }

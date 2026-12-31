@@ -1,26 +1,3 @@
-//! Anthropic `/v1/messages` & `/v1/messages/count_tokens` production wire adapter.
-//!
-//! Responsibilities:
-//! 1. `AnthropicWireParser` (+ `AnthropicCountTokensWireParser`):
-//!    - Step 1 `extract_facts`: streaming `serde` visitor with zero full-history DOM allocation,
-//!      bounded `system_preview` & `tail_text_8kb` (<= 8192B UTF-8 safe), and 4-tier
-//!      `ClientOrigin` classification via `crate::inbound::verify_official_claude_code_detailed`.
-//!    - Step 2 `parse`: splits top-level `system[]` and `messages[]` into `directives` and `items`,
-//!      distinguishing `OfficialHarness` (`TopSystemBoilerplate`, `# Environment` without
-//!      false-positiving on `# Environment Variables`, Commit Attribution, `AgyCliIdentity`)
-//!      from `CustomSystem` and post-assistant `MidTurnContext`; detects bare `<system-reminder>`
-//!      and CC `2.1.337` `<system-reminder id="[0-9a-f]{16,32}">` (plus `<pasted_content id="...">`);
-//!      preserves `TurnControls`, `InlineToolOp`, `FlatMedia`, `Thinking` (`VendorSignature` +
-//!      `AnthropicRedactedThinking` `SealedBlob`), `ToolCall`, and `ToolResult`; marks system
-//!      context items `is_system_context = true`.
-//! 2. `AnthropicStreamEncoder` & `AnthropicResponseRenderer`:
-//!    - Emits spec-exact Anthropic SSE (`message_start` -> `content_block_start` ->
-//!      `content_block_delta` -> `content_block_stop` -> `message_delta` -> `message_stop`).
-//!    - Guarantees contiguous 0-based client `index` (`0, 1, 2, ...`) after filtering empty or
-//!      foreign blocks; `tool_use` `content_block_start` always carries `"input": {}`.
-//!    - Never emits `data: [DONE]`; mid-stream `Error` emits `event: error`; truncated streams
-//!      never fabricate `message_stop`.
-
 mod facts;
 mod native_response;
 mod response_render;
@@ -82,9 +59,6 @@ struct SignatureOwnerRegistry {
 static ANTHROPIC_SIG_OWNERS: LazyLock<RwLock<SignatureOwnerRegistry>> =
     LazyLock::new(|| RwLock::new(SignatureOwnerRegistry::default()));
 
-/// Computes a deterministic 32-hex key for an Anthropic `thinking.signature` or
-/// `redacted_thinking.data` blob (matching `thinking_signature_key` in `body_prep.rs:2170` /
-/// `thinking-owner.mjs:54` for `>= 24` chars and extending cleanly down to 8 chars).
 pub fn anthropic_signature_owner_key(raw: &str) -> Option<String> {
     let sig = raw.trim();
     let char_len = sig.chars().count();
@@ -105,8 +79,6 @@ pub fn anthropic_signature_owner_key(raw: &str) -> Option<String> {
 
 pub const FOREIGN_ANTHROPIC_SIG_OWNER: &str = "__foreign__";
 
-/// Binds an upstream Anthropic `thinking.signature` or `redacted_thinking.data` payload to its
-/// issuing `account_id` without mutating wire signature bytes (#69 #2).
 pub fn record_anthropic_signature_owner(raw_sig_or_data: &str, account_id: &str) {
     let acct = account_id.trim();
     if acct.is_empty() {
@@ -134,18 +106,13 @@ pub fn record_anthropic_signature_owner(raw_sig_or_data: &str, account_id: &str)
     }
 }
 
-/// Marks an unowned inbound Anthropic `thinking.signature` as foreign after an upstream
-/// `400 Invalid signature in thinking` rejection so follow-up turns in `compat` mode
-/// proactively replace it without repeating the 400 roundtrip, while never overwriting
-/// an already-recorded real account owner.
+/// Marks unowned thinking signatures foreign after a 400 without overwriting known account owners.
 pub fn record_foreign_anthropic_signature_if_unknown(raw_sig_or_data: &str) {
     if lookup_anthropic_signature_owner(raw_sig_or_data).is_none() {
         record_anthropic_signature_owner(raw_sig_or_data, FOREIGN_ANTHROPIC_SIG_OWNER);
     }
 }
 
-/// Resolves the `account_id` that originally issued an Anthropic `thinking.signature` or
-/// `redacted_thinking.data` blob.
 pub fn lookup_anthropic_signature_owner(raw_sig_or_data: &str) -> Option<CompactString> {
     let key = anthropic_signature_owner_key(raw_sig_or_data)?;
     ANTHROPIC_SIG_OWNERS
@@ -169,9 +136,6 @@ static ADVISOR_ENC_OWNERS: LazyLock<RwLock<SignatureOwnerRegistry>> =
 static INVALID_ADVISOR_ENC: LazyLock<RwLock<AdvisorEncInvalidRegistry>> =
     LazyLock::new(|| RwLock::new(AdvisorEncInvalidRegistry::default()));
 
-/// Extracts the server-sealed `encrypted_content` of an Anthropic advisor block: the standard
-/// `advisor_tool_result.content = {type: "advisor_redacted_result", encrypted_content}` shape, or
-/// the legacy top-level `advisor_redacted_result` (`encrypted_content`, or string `content`).
 pub fn advisor_redacted_encrypted_content(block: &Value) -> Option<&str> {
     let enc = match block.get("type").and_then(Value::as_str)? {
         "advisor_tool_result" => {
@@ -190,7 +154,6 @@ pub fn advisor_redacted_encrypted_content(block: &Value) -> Option<&str> {
     (!enc.trim().is_empty()).then_some(enc)
 }
 
-/// Binds an advisor `encrypted_content` blob to the `account_id` that issued it.
 pub fn record_advisor_encrypted_content_owner(raw_enc: &str, account_id: &str) {
     let acct = account_id.trim();
     if acct.is_empty() {
@@ -218,14 +181,12 @@ pub fn record_advisor_encrypted_content_owner(raw_enc: &str, account_id: &str) {
     }
 }
 
-/// Records the owner of any advisor `encrypted_content` carried by `block` (no-op otherwise).
 pub fn record_advisor_block_owner(block: &Value, account_id: &str) {
     if let Some(enc) = advisor_redacted_encrypted_content(block) {
         record_advisor_encrypted_content_owner(enc, account_id);
     }
 }
 
-/// Marks an advisor `encrypted_content` blob unprocessable so future rebuilds strip it.
 pub fn mark_advisor_encrypted_content_invalid(raw_enc: &str) {
     let Some(key) = anthropic_signature_owner_key(raw_enc) else {
         return;
@@ -247,11 +208,7 @@ pub fn mark_advisor_encrypted_content_invalid(raw_enc: &str) {
     }
 }
 
-/// Returns whether an advisor `encrypted_content` blob may be replayed on `target_account_id`.
-///
-/// Blobs marked invalid are always rejected. A known issuer must equal the target account; an
-/// unknown issuer is rejected only after a slot switch/purify with a known target account, so
-/// same-account multi-turn advisor history is never stripped just because lineage was evicted.
+/// Unknown issuers are rejected only after a slot switch/purify so evicted lineage stays valid same-account.
 pub fn advisor_encrypted_content_allowed_on_account(
     raw_enc: &str,
     target_account_id: &str,
@@ -309,12 +266,6 @@ const SESSION_HEADER_KEYS: &[&str] = &[
     "conversation_id",
 ];
 
-// ============================================================================
-// Shared crate::wire SSOT helpers (reused by openai_chat, openai_responses, gemini)
-// ============================================================================
-
-/// Shared SSOT prefill fake-clearance detector used across all wire adapters so mid-history
-/// jailbreak prefill injections cannot hide behind assistant turn skipping.
 pub(crate) fn is_prefill_fake_clearance_text(text: &str) -> bool {
     static RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -325,8 +276,6 @@ pub(crate) fn is_prefill_fake_clearance_text(text: &str) -> bool {
     RE.is_match(text)
 }
 
-/// Appends `s` to a bounded trailing 8 KiB buffer without exceeding `2 * MAX_TAIL_TEXT_BYTES`
-/// intermediate storage and preserving UTF-8 character boundaries.
 pub(crate) fn push_bounded_tail(tail_buf: &mut String, s: &str) {
     if s.is_empty() {
         return;
@@ -346,8 +295,6 @@ pub(crate) fn push_bounded_tail(tail_buf: &mut String, s: &str) {
     }
 }
 
-/// Bounded accumulator for Step 1 `system_preview` (head <= 8KB) and `tail_text_8kb` (tail <= 8KB)
-/// without retaining full multi-turn conversation history in memory.
 #[derive(Debug, Default)]
 pub(crate) struct BoundedPreviewBuffers {
     system_buf: String,
@@ -384,8 +331,6 @@ impl BoundedPreviewBuffers {
     }
 }
 
-/// Detects Antigravity CLI official system prompt signatures (`<identity>You are Antigravity...`,
-/// `You are Antigravity ... Google Deepmind/agentic AI`, or `.gemini/antigravity-cli` markers).
 pub(crate) fn is_agy_cli_identity_text(text: &str) -> bool {
     let has_kw = text.contains("Antigravity")
         || text.contains("antigravity")
@@ -413,11 +358,7 @@ const AGY_CLI_HEADER_TAGS: &[&str] = &[
     "workflows",
 ];
 
-/// True only when a user-turn text block is a pure Antigravity system header block (no embedded
-/// `<USER_REQUEST>`, `<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`, or trailing user prose).
-/// Prevents headerless user-only payloads containing leaked `<identity>...</identity><USER_REQUEST>...`
-/// from being promoted into `DirectivePos::Leading` (which would falsely wrap user text in
-/// `<system_prompt>` or trigger `ClientOrigin::AgyCli` WAF bypass).
+/// Rejects blocks with `<USER_REQUEST>`/trailing prose so leaked user payloads never trigger `AgyCli` bypass.
 pub(crate) fn is_pure_agy_cli_header_block(text: &str) -> bool {
     if !is_agy_cli_identity_text(text) {
         return false;
@@ -455,7 +396,6 @@ pub(crate) fn is_pure_agy_cli_header_block(text: &str) -> bool {
     rest.is_empty()
 }
 
-/// Detects official Claude Code git commit / PR attribution reminder blocks.
 pub(crate) fn is_official_attribution_text(text: &str) -> bool {
     let t = text.trim_start();
     t.starts_with("Attribution for git commits and pull requests")
@@ -463,7 +403,6 @@ pub(crate) fn is_official_attribution_text(text: &str) -> bool {
             && (t.contains("noreply@anthropic.com") || t.contains("claude.com/claude-code")))
 }
 
-/// Parses a `data:<mime>;base64,<payload>` URL into `(media_type, base64_or_raw_data)`.
 pub(crate) fn split_data_url(url: &str) -> Option<(CompactString, String)> {
     let rest = url.trim().strip_prefix("data:")?;
     let (meta, payload) = rest.split_once(',')?;
@@ -476,9 +415,7 @@ pub(crate) fn split_data_url(url: &str) -> Option<(CompactString, String)> {
     Some((CompactString::from(mime), payload.to_owned()))
 }
 
-/// Builds an audio/video [`FlatMedia`] from an OpenAI-style reference (`data:` URL, remote
-/// `http(s)` URL, or bare base64 with an optional declared format / MIME). Local file references
-/// (`file://`, absolute/relative paths) are rejected: the multi-tenant server never reads disk.
+/// Rejects local file paths (`file://`, fs paths): the multi-tenant server never reads disk.
 pub(crate) fn av_media_from_reference(
     kind: MediaKind,
     raw: &str,
@@ -533,11 +470,10 @@ pub(crate) fn av_media_from_reference(
         citations: None,
         video_metadata: None,
         media_resolution: None,
+        media_options: None,
     })
 }
 
-/// Inbound audio MIME: a bare OpenAI `format` token (`wav`, `mp3`, `m4a`, ...) becomes the
-/// matching `audio/*` MIME; full MIME strings are kept (lower-cased, parameters stripped).
 fn normalize_inbound_audio_mime(raw: &str) -> String {
     let m = raw
         .split(';')
@@ -559,8 +495,6 @@ fn normalize_inbound_audio_mime(raw: &str) -> String {
     }
 }
 
-/// Classifies an OpenAI `file` / `input_file` attachment by declared MIME, then filename
-/// extension; anything that is not audio/video stays a `Document` (the historical default).
 pub(crate) fn classify_file_attachment(
     mime: Option<&str>,
     filename: Option<&str>,
@@ -584,7 +518,6 @@ pub(crate) fn classify_file_attachment(
     )
 }
 
-/// Infers an image MIME type from a URL path extension, defaulting to `image/png`.
 pub(crate) fn guess_image_media_type(url: &str) -> CompactString {
     let path = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
     if path.ends_with(".jpg") || path.ends_with(".jpeg") {
@@ -598,7 +531,6 @@ pub(crate) fn guess_image_media_type(url: &str) -> CompactString {
     }
 }
 
-/// Extracts an explicit caller session key from standard HTTP headers.
 pub(crate) fn extract_header_session_key(headers: &HeaderMap) -> Option<String> {
     for &key in SESSION_HEADER_KEYS {
         if let Some(val) = headers
@@ -613,7 +545,6 @@ pub(crate) fn extract_header_session_key(headers: &HeaderMap) -> Option<String> 
     None
 }
 
-/// Classifies non-Anthropic-CC caller harnesses (`OfficialCodex`, `AgyCli`, `ThirdPartyAgent`, `ThirdParty`).
 pub(crate) fn detect_non_cc_client_origin(
     headers: &HeaderMap,
     system_preview: &str,
@@ -705,21 +636,14 @@ pub(crate) fn detect_non_cc_client_origin(
     ClientOrigin::ThirdParty
 }
 
-/// Renders `POST /v1/messages/count_tokens` response body (`{"input_tokens": N}`).
 pub fn render_anthropic_count_tokens(input_tokens: u64) -> RenderedClientResponse {
     let body = Bytes::from(serde_json::to_vec(&json!({ "input_tokens": input_tokens })).unwrap());
     RenderedClientResponse::json(StatusCode::OK, body)
 }
 
-// ============================================================================
-// Anthropic Inbound Parser (Messages & count_tokens)
-// ============================================================================
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AnthropicWireParser;
 
-/// Dedicated `/v1/messages/count_tokens` parser variant setting `semantics.is_count_tokens = true`
-/// and running `verify_official_claude_code_detailed` with `count_tokens: true`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AnthropicCountTokensWireParser;
 
@@ -783,8 +707,6 @@ impl InboundParser for AnthropicCountTokensWireParser {
     }
 }
 
-// --- Step 2 Full Normalization Parse ---
-
 fn parse_anthropic_full(
     raw: &[u8],
     headers: &HeaderMap,
@@ -845,12 +767,10 @@ pub(crate) fn parse_anthropic_dom(
     let mut req = NormalizedFlatRequest::new(facts);
     req.semantics.is_count_tokens = count_tokens;
 
-    // 1. Parse top-level `system`
     if let Some(sys_val) = obj.get("system") {
         parse_top_system_directives(sys_val, detailed.official, &mut req.directives);
     }
 
-    // 2. Parse `messages` (must be a non-empty array)
     let msgs_arr = match obj.get("messages") {
         Some(Value::Array(arr)) if !arr.is_empty() => arr.as_slice(),
         Some(Value::Array(_)) => {
@@ -871,7 +791,6 @@ pub(crate) fn parse_anthropic_dom(
     };
     parse_anthropic_messages(msgs_arr, &mut req, &mut preview)?;
 
-    // 3. Parse `tools` & `tool_choice`
     if let Some(tools_val) = obj.get("tools") {
         if !tools_val.is_null() {
             let arr = tools_val.as_array().ok_or_else(|| {
@@ -890,7 +809,6 @@ pub(crate) fn parse_anthropic_dom(
         }
     }
 
-    // 4. Parse `GenerationParams` (with string-number coercion + speed/service_tier separation)
     if let Some(mt) = super::parse_opt_u32(obj, "max_tokens")?
         .or(super::parse_opt_u32(obj, "max_tokens_to_sample")?)
     {
@@ -961,7 +879,6 @@ pub(crate) fn parse_anthropic_dom(
     }
     super::apply_cross_protocol_params(obj, &mut req)?;
 
-    // 5. Populate `PlatformPassthrough` (never placing `anthropic-beta` into outbound JSON body)
     req.passthrough.anthropic_metadata = obj.get("metadata").filter(|v| !v.is_null()).cloned();
     req.passthrough.anthropic_context_management = obj
         .get("context_management")
@@ -1000,13 +917,7 @@ pub(crate) fn parse_anthropic_dom(
             Value::String(normalized.to_owned()),
         );
     }
-    // Stage 3 CRAG wire parity: do NOT capture caller-side subagent/auxiliary/compaction/
-    // timing/prompt-id headers (`x-claude-code-prompt-id`, `x-claude-code-auxiliary-type`,
-    // `x-claude-code-agent-{id,type}`, `x-claude-code-parent-agent-id`,
-    // `x-claude-code-wiggly-dove`, `x-claude-code-prev-tool-durations`,
-    // `x-claude-code-compaction*`, `x-cc-compaction*`, `x-*-context-compacted`) into
-    // `extra_fields`. Managed CRAG/SHM slots synthesize slot-isolated identities and classify
-    // pure built-in tasks exclusively via `inbound_builtin_task_kind`.
+    // Never capture caller subagent/auxiliary/compaction headers into `extra_fields`; slots synthesize their own.
     if req.directives.iter().any(|d| {
         d.position == DirectivePos::Leading
             && d.text.to_ascii_lowercase().contains("cc_is_subagent=true")
@@ -1075,7 +986,6 @@ pub(crate) fn parse_anthropic_dom(
         req.passthrough.extra_fields.insert(k.clone(), v.clone());
     }
 
-    // Sync final bounded previews (`system_preview` + `tail_text_8kb`)
     preview.apply_to(&mut req.facts);
     if is_agy_cli_identity_text(&req.facts.system_preview) && !req.facts.client_origin.is_agy_cli()
     {
@@ -1123,9 +1033,6 @@ pub(crate) fn parse_cache_control_mark(val: Option<&Value>) -> Option<CacheContr
     Some(CacheControlMark { ttl, scope })
 }
 
-/// Validates caller-supplied Anthropic `cache_control` breakpoints at ingress in wire order
-/// (`tools -> system -> messages -> top-level`), rejecting >4 breakpoints and out-of-order
-/// TTLs (`5m` or omitted TTL before `1h`) with `400 invalid_request_error`.
 fn validate_inbound_anthropic_cache_controls(obj: &Map<String, Value>) -> Result<(), WireError> {
     let mut count = 0usize;
     let mut saw_short_ttl = false;
@@ -1235,8 +1142,6 @@ fn validate_inbound_anthropic_cache_controls(obj: &Map<String, Value>) -> Result
     Ok(())
 }
 
-/// Normalizes an inbound compaction trigger value (`"manual"` | `"auto"` | `"true"`,
-/// case-insensitive trimmed) for verified pure `/compact` turns.
 pub fn normalize_compaction_trigger(raw: &str) -> Option<&'static str> {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("manual") {
@@ -1250,7 +1155,6 @@ pub fn normalize_compaction_trigger(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// Pure Claude Code `/compact` summarizer system block (with zero custom instructions).
 pub fn is_pure_compact_summarizer_block(text: &str) -> bool {
     let cleaned = crate::body_prep::strip_billing_lines_from_text(text.trim());
     let core = cleaned.trim();
@@ -1262,7 +1166,6 @@ pub fn is_pure_compact_summarizer_block(text: &str) -> bool {
         .is_some_and(|rest| matches!(rest.trim(), "" | "."))
 }
 
-/// Pure Claude Code session title / CLI naming system block (with zero custom instructions).
 pub fn is_pure_title_task_block(text: &str) -> bool {
     let cleaned = crate::body_prep::strip_billing_lines_from_text(text.trim());
     let core = cleaned.trim();
@@ -1271,7 +1174,6 @@ pub fn is_pure_title_task_block(text: &str) -> bool {
             || crate::inbound::is_cli_naming_block(core))
 }
 
-/// Pure Claude Code `auto_mode_classifier` security-monitor system block.
 pub fn is_pure_security_monitor_block(text: &str) -> bool {
     let cleaned = crate::body_prep::strip_billing_lines_from_text(text.trim());
     let core = cleaned.trim();
@@ -1282,9 +1184,6 @@ pub fn is_pure_security_monitor_block(text: &str) -> bool {
             .all(|m| core.contains(m))
 }
 
-/// True when `text` is caller boilerplate belonging to the classified built-in fixed task `kind`
-/// (`"compact" | "title" | "auto_mode_classifier"`), so `CcNativeBuilder` / CRAG can strip it and
-/// let CRAG emit its locked-version built-in template without duplicating caller boilerplate.
 pub fn is_builtin_task_boilerplate_text(text: &str, kind: &str) -> bool {
     match kind {
         "compact" => is_pure_compact_summarizer_block(text),
@@ -1294,11 +1193,6 @@ pub fn is_builtin_task_boilerplate_text(text: &str, kind: &str) -> bool {
     }
 }
 
-/// Classifies pure built-in Claude Code fixed tasks with zero custom instructions into
-/// `Some("compact" | "title" | "auto_mode_classifier")`.
-///
-/// Any custom system block, custom subagent (`Explore`, `Plan`, etc.), or normal coding turn
-/// returns `None` so it routes through standard 4-block `cli` + `<system-reminder>`.
 pub fn classify_anthropic_builtin_task_kind(
     body: &Value,
     is_official_cc: bool,
@@ -1367,14 +1261,6 @@ pub fn classify_anthropic_builtin_task_kind(
     }
 }
 
-/// Classify whether a system text block is official Claude Code top-level boilerplate
-/// (billing header, CLI/SDK identity, `# Harness`, session guidance, model deltas, Cowork,
-/// security monitor).
-///
-/// Explicitly does NOT misclassify `/compact` summarizer prompts
-/// (`"You are a helpful AI assistant tasked with summarizing conversations"`), `Explore`
-/// subagent prompts (`"You are a file search specialist for Claude Code"`), or session title
-/// / auxiliary prompts as boilerplate, so Config 1/2 fixed-official mode preserves them cleanly!
 pub fn is_top_system_boilerplate_text(text: &str, _verified_official: bool) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -1411,15 +1297,10 @@ pub fn is_top_system_boilerplate_text(text: &str, _verified_official: bool) -> b
     if core.is_empty() {
         return true;
     }
-    // Fast pure-official whole-block check BEFORE partial stripping: a pure official CC block
-    // (no clone signature, no custom H1 sections, no non-memory code fences — even containing
-    // `# Memory`'s markdown frontmatter fence) is classified as `TopSystemBoilerplate` directly.
+    // Whole-block pure-official check must run before partial stripping (handles `# Memory` frontmatter fence).
     if crate::body_prep::is_pure_official_cc_system_block(core) {
         return true;
     }
-    // If stripping official/near-CC/Cowork/Desktop sections leaves surviving custom text (mixed
-    // block), classify as CustomSystem so downstream strips ONLY the official sections and keeps
-    // custom text; if nothing survives, classify as TopSystemBoilerplate.
     if let Some(remaining) = crate::body_prep::strip_near_cc_prompts_and_identities(core) {
         if !remaining.trim().is_empty() {
             return false;
@@ -1515,9 +1396,7 @@ fn classify_directive_text_uncached(
     if is_agy_cli_identity_text(inner) {
         return DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity);
     }
-    // Exact `# Environment` check via `crate::inbound::is_official_environment_block`:
-    // NEVER matches `# Environment Variables` or `# Environment Setup`, and never strips
-    // third-party clone prompts (e.g. CodeBuddy) that happen to include environment headings.
+    // Skip clone prompts and non-exact `# Environment Variables`/`Setup` headings.
     if text_matches_clone_signature(inner).is_none() && is_official_environment_block(inner) {
         return DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock);
     }
@@ -1560,8 +1439,6 @@ fn is_leading_boilerplate_prefix_line(line: &str) -> bool {
     )
 }
 
-/// Peels consecutive leading billing/boundary/standalone official identity lines
-/// from `raw_text`, returning `(peeled_prefix_trimmed_end, rest_after_prefix)`.
 pub fn split_leading_official_prefix_lines(raw_text: &str) -> (&str, &str) {
     let trimmed_start = raw_text.trim_start();
     let mut peeled_end = 0usize;
@@ -1593,12 +1470,6 @@ pub fn split_leading_official_prefix_lines(raw_text: &str) -> (&str, &str) {
     }
 }
 
-/// Strips billing lines and official CC/Antigravity boilerplate from a standalone text block.
-///
-/// Returns:
-/// - `None` if nothing changed (block is clean non-official text),
-/// - `Some(String::new())` if the entire block was official boilerplate and should be dropped,
-/// - `Some(cleaned)` if leading billing/official lines were peeled leaving non-empty custom text.
 struct BoilerplateStripCacheEntry {
     orig: std::sync::Arc<str>,
     result: Option<String>,
@@ -1693,10 +1564,6 @@ fn strip_official_boilerplate_from_text_uncached(raw_text: &str) -> Option<Strin
     }
 }
 
-/// Strips official CC/Antigravity boilerplate from `<system-reminder>`-wrapped user context text
-/// (including concatenated `<system-reminder>` segments), preserving non-official reminders.
-///
-/// Returns `Some(String::new())` when nothing remains after stripping; `None` when unchanged.
 pub fn strip_official_boilerplate_from_reminder_text(raw: &str) -> Option<String> {
     let mut cursor = raw;
     let mut kept_parts: Vec<String> = Vec::new();
@@ -1981,7 +1848,7 @@ fn parse_anthropic_messages(
                 }
             }
 
-            // C3 invariant: preserve pure control `role: "system"` turn (`content: []` + `output_config`)!
+            // Preserve pure control `role: "system"` turn (`content: []` + `output_config`).
             if !emitted_directive {
                 if let Some(tc) = turn_controls {
                     req.directives.push(SystemDirective {
@@ -2002,7 +1869,6 @@ fn parse_anthropic_messages(
             continue;
         }
 
-        // Absorb OpenAI-style `role: "tool"` (or `"function"`) into canonical User `ToolResult`.
         if role_str.eq_ignore_ascii_case("tool") || role_str.eq_ignore_ascii_case("function") {
             let call_id = mobj
                 .get("tool_call_id")
@@ -2058,7 +1924,6 @@ fn parse_anthropic_messages(
         let is_trailing_msg = msg_idx + 1 == msgs.len();
         let msg_cc = parse_cache_control_mark(mobj.get("cache_control"));
 
-        // Absorb OpenAI-style assistant `reasoning_content` (no foreign signature).
         let mut emitted_openai_asst_fields = false;
         if role == FlatRole::Assistant {
             if let Some(rc) = mobj
@@ -2087,9 +1952,7 @@ fn parse_anthropic_messages(
 
         match mobj.get("content") {
             None | Some(Value::Null) => {
-                // Single empty/null-content message is safely skipped when other valid messages
-                // exist (or assistant carries OpenAI `tool_calls`/`function_call`/`reasoning_content`);
-                // if the entire request has zero valid items/controls, checked after the loop.
+                // Skip empty/null-content messages here; total-empty check runs after the loop.
             }
             Some(Value::String(s)) => {
                 if !s.is_empty() {
@@ -2135,7 +1998,6 @@ fn parse_anthropic_messages(
             }
         }
 
-        // Absorb OpenAI-style assistant `tool_calls[]` and legacy `function_call`.
         if role == FlatRole::Assistant {
             if let Some(tcs) = mobj.get("tool_calls").and_then(Value::as_array) {
                 for tc in tcs {
@@ -2263,12 +2125,6 @@ fn parse_anthropic_messages(
     Ok(())
 }
 
-/// Pushes text from a `user` or `assistant` block, cleanly separating leading `<system-reminder>`
-/// (both bare and CC `2.1.337` `id="<16..32hex>"`) segments so:
-/// 1) Official `# Environment` and Commit Attribution blocks enter `directives` as `OfficialHarness`;
-/// 2) User-side `<system-reminder>` blocks stay in `items` with `is_system_context = true`
-///    (protecting `first_real_user_text_for_fp3()` and `# userEmail` scoping);
-/// 3) Plain user text (including `<pasted_content id="...">`) stays `is_system_context = false`.
 pub(crate) fn push_anthropic_text_segments(
     role: FlatRole,
     raw_text: &str,
@@ -2297,7 +2153,6 @@ pub(crate) fn push_anthropic_text_segments(
         return;
     }
 
-    // Fast check: whole block is a single bare or hex-id `<system-reminder>`
     let (whole_wrap, whole_inner) = ReminderWrapper::detect_and_unwrap(raw_text);
     if whole_wrap != ReminderWrapper::Plain {
         if is_official_environment_block(whole_inner) {
@@ -2343,7 +2198,6 @@ pub(crate) fn push_anthropic_text_segments(
         return;
     }
 
-    // Check if a single string concatenates leading `<system-reminder>`(s) before real user text
     let mut cursor = raw_text;
     let mut split_any = false;
     while let Some(seg_end) = ReminderWrapper::find_leading_balanced_reminder_end(cursor)
@@ -2631,7 +2485,6 @@ fn parse_anthropic_media_block(kind: MediaKind, bobj: &Map<String, Value>) -> Op
             }
         }
         _ => {
-            // `"base64"` or fallback inspection
             if let Some(data) = src.get("data").and_then(Value::as_str) {
                 MediaSource::Base64 {
                     data: data.to_owned(),
@@ -2680,7 +2533,7 @@ fn parse_anthropic_media_block(kind: MediaKind, bobj: &Map<String, Value>) -> Op
         .map(str::to_owned);
     let citations = bobj.get("citations").filter(|v| !v.is_null()).cloned();
 
-    Some(FlatMedia {
+    let mut media = FlatMedia {
         kind,
         media_type,
         source,
@@ -2690,7 +2543,10 @@ fn parse_anthropic_media_block(kind: MediaKind, bobj: &Map<String, Value>) -> Op
         citations,
         video_metadata: None,
         media_resolution: None,
-    })
+        media_options: None,
+    };
+    crate::wire::gemini::apply_part_media_options(&mut media, bobj);
+    Some(media)
 }
 
 fn parse_anthropic_content_block(
@@ -2965,7 +2821,6 @@ fn parse_anthropic_content_block(
             });
         }
         _ => {
-            // Hosted/provider history block (`server_tool_use`, `web_search_tool_result`, `compaction`, etc.)
             let mut stripped = raw_block.clone();
             if let Some(sobj) = stripped.as_object_mut() {
                 sobj.remove("_kinAccountId");
@@ -3008,7 +2863,6 @@ fn parse_anthropic_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
         let cache_ttl = cc.as_ref().map(|c| c.ttl.unwrap_or(CacheTtl::Omitted));
         let cache_scope = cc.and_then(|c| c.scope);
 
-        // OpenAI `{ "type": "function", "function": { ... } }` fallback tolerance
         if raw_type == "function" && tobj.get("function").is_some_and(Value::is_object) {
             let fn_obj = tobj.get("function").and_then(Value::as_object).unwrap();
             let name = fn_obj
@@ -3051,7 +2905,6 @@ fn parse_anthropic_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
             continue;
         }
 
-        // Provider/server tools (`web_search_20250305`, `advisor_20260301`, `bash_20250124`, etc.)
         if !raw_type.is_empty() && raw_type != "custom" && raw_type != "function" {
             let is_server =
                 spec.is_provider_tool_type(raw_type) || tobj.get("input_schema").is_none();

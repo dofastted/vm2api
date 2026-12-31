@@ -1,5 +1,3 @@
-//! Gemini pool alignment with Anthropic SSOT: quota exhaustion scopes, health/403/429/queue durability, transient 429/503/FB timeouts, held seats, 20-concurrency workloads, and dynamic telemetry.
-
 use super::fixtures::{BAN_T0, boot_pool, member, node_cfg, release_err, release_ok, req};
 use compact_str::CompactString;
 use scheduler_core::{Clock, EngineOptions, ManualClock, SchedulerEngine};
@@ -53,7 +51,6 @@ pub(super) async fn gemini_first_byte_timeouts_never_ban_cool_or_unschedule_the_
         r
     };
 
-    // Establish a sticky session binding on g1 first.
     let prime = eng
         .acquire(gem_req("fb_prime", "sess_sticky"))
         .await
@@ -63,10 +60,6 @@ pub(super) async fn gemini_first_byte_timeouts_never_ban_cool_or_unschedule_the_
     });
     release_ok(&eng, &prime.lease_id);
 
-    // Five consecutive first-byte timeouts:
-    // - 1st hit: 0ms cooldown (single slow turn is free)
-    // - 2nd..5th hits: stepped C-class backoff [15s, 30s, 120s, 600s]
-    // - Never bans, never sinks, never unbinds sticky session.
     let expected_durs = [0u64, 15_000, 30_000, 120_000, 600_000];
     for (i, expected_dur) in expected_durs.into_iter().enumerate() {
         let lease = eng
@@ -115,7 +108,6 @@ pub(super) async fn gemini_first_byte_timeouts_never_ban_cool_or_unschedule_the_
         .unwrap();
     assert_eq!(g1.active_model_cooldowns, 0, "no model cooldown either");
 
-    // Sticky session is still bound and a healthy turn resets the first-byte timeout streak.
     let next = eng
         .acquire(gem_req("fb_next", "sess_sticky"))
         .await
@@ -127,7 +119,6 @@ pub(super) async fn gemini_first_byte_timeouts_never_ban_cool_or_unschedule_the_
     });
     release_ok(&eng, &next.lease_id);
 
-    // After success reset, a single first-byte timeout is free again (0ms).
     let after_reset = eng
         .acquire(gem_req("fb_after_reset", "sess_sticky"))
         .await
@@ -142,8 +133,6 @@ pub(super) async fn gemini_first_byte_timeouts_never_ban_cool_or_unschedule_the_
     });
     assert_eq!(eng.node_health_snapshot("gemini_env:g1").0, 0);
 
-    // Ordinary pre-commit timeouts keep their staged escalation (3rd one bans the node); each
-    // uses its own model so the per-model cooldown does not hide the node.
     for (i, model) in ["gemini-3-pro", "gemini-3-flash", "gemini-2.5-pro"]
         .iter()
         .enumerate()
@@ -253,7 +242,6 @@ pub(super) async fn gemini_quota_exhausted_cooldown_refuses_probe_one_until_expi
         ..Default::default()
     };
 
-    // 1. Bind session s1 to g1 via an initial successful turn.
     let l0 = eng.acquire(gem_req("r0", "s1")).await.unwrap();
     assert_eq!(l0.selected_node.node_key, "gemini_env:g1");
     eng.commit(CommitRequest {
@@ -270,7 +258,6 @@ pub(super) async fn gemini_quota_exhausted_cooldown_refuses_probe_one_until_expi
         1
     );
 
-    // 2. Next turn hits 429 QuotaExhausted (300s cooldown) during switch -> must unbind s1 and return PoolExhausted.
     let l1 = eng.acquire(gem_req("r1", "s1")).await.unwrap();
     assert_eq!(l1.selected_node.node_key, "gemini_env:g1");
     let sw_err = eng
@@ -308,7 +295,6 @@ pub(super) async fn gemini_quota_exhausted_cooldown_refuses_probe_one_until_expi
         "429 switch must unbind stale session stickiness to g1 even when no alternates exist"
     );
 
-    // 3. During the 300s quota_exhausted cooldown, a new request MUST NOT be admitted via probeOne.
     let err = eng.acquire(gem_req("r2", "s2")).await.unwrap_err();
     match err {
         ScheduleError::PoolExhausted { explain, .. } => {
@@ -353,7 +339,6 @@ pub(super) async fn gemini_quota_exhausted_group_scope_isolates_3p_and_blocks_ar
         r
     };
 
-    // 1. gemini-3.1-pro hits QuotaExhausted -> defaults to `group:gemini` (NOT `*`).
     let l1 = eng
         .acquire(gem_req("r1", "gemini-3.1-pro", "gemini", "s1"))
         .await
@@ -375,7 +360,6 @@ pub(super) async fn gemini_quota_exhausted_group_scope_isolates_3p_and_blocks_ar
         ..Default::default()
     });
 
-    // Node-wide cooldown must remain 0; live snapshot must expose `group:gemini` cooldown.
     assert_eq!(eng.node_health_snapshot("gemini_env:g1").0, 0);
     let live = eng.live_snapshot();
     let g1_live = live
@@ -388,7 +372,6 @@ pub(super) async fn gemini_quota_exhausted_group_scope_isolates_3p_and_blocks_ar
     assert_eq!(g1_live.model_cooldowns[0].model_scope, "group:gemini");
     assert_eq!(g1_live.model_cooldowns[0].reason, "quota_exhausted");
 
-    // Persistence delta must carry `model_scope = "group:gemini"` (>60s).
     let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
     assert!(
         drained
@@ -399,7 +382,6 @@ pub(super) async fn gemini_quota_exhausted_group_scope_isolates_3p_and_blocks_ar
         drained.penalty_upserts
     );
 
-    // 2. 3P model (`anti-claude-sonnet-4-6`, group `3p`) on the SAME account MUST still route cleanly!
     let l_3p = eng
         .acquire(gem_req("r_3p", "anti-claude-sonnet-4-6", "3p", "s_3p"))
         .await
@@ -408,7 +390,6 @@ pub(super) async fn gemini_quota_exhausted_group_scope_isolates_3p_and_blocks_ar
     assert_ne!(l_3p.explain.affinity.why, Some(AffinityWhy::ProbeOne));
     release_ok(&eng, &l_3p.lease_id);
 
-    // 3. Another `gemini` model MUST be excluded with QuotaExhausted AND strict_no_probe (no probeOne).
     let err_gem = eng
         .acquire(gem_req("r_gem2", "gemini-2.5-flash", "gemini", "s_gem2"))
         .await
@@ -428,7 +409,6 @@ pub(super) async fn gemini_quota_exhausted_group_scope_isolates_3p_and_blocks_ar
         other => panic!("expected PoolExhausted, got {other:?}"),
     }
 
-    // 4. Argon (`gemini-argon-wtu`) also shares the `group:gemini` bucket and MUST be blocked too.
     let err_argon = eng
         .acquire(gem_req(
             "r_argon",
@@ -468,7 +448,6 @@ pub(super) async fn gemini_quota_exhausted_3p_group_scope_keeps_gemini_and_argon
         r
     };
 
-    // 1. A third-party model exhausts the weekly `3p` bucket ("Individual quota reached", ~72h reset).
     let l1 = eng
         .acquire(gem_req("r_3p", "anti-claude-sonnet-4-6", "3p", "s_3p"))
         .await
@@ -490,7 +469,6 @@ pub(super) async fn gemini_quota_exhausted_3p_group_scope_keeps_gemini_and_argon
         ..Default::default()
     });
 
-    // 2. No node-wide cooldown: only `group:3p` is cooled, and its long cooldown persists with that scope.
     assert_eq!(eng.node_health_snapshot("gemini_env:g1").0, 0);
     let live = eng.live_snapshot();
     let g1_live = live
@@ -516,7 +494,6 @@ pub(super) async fn gemini_quota_exhausted_3p_group_scope_keeps_gemini_and_argon
         "group:3p quota_exhausted must not persist a node-wide penalty"
     );
 
-    // 3. Gemini and Argon models on the same environment keep routing, without probeOne.
     for (rid, model, group) in [
         ("r_gem", "gemini-3.1-pro", "gemini"),
         ("r_argon", "gemini-4-argon", "gemini-argon-wtu"),
@@ -532,7 +509,6 @@ pub(super) async fn gemini_quota_exhausted_3p_group_scope_keeps_gemini_and_argon
         release_ok(&eng, &lease.lease_id);
     }
 
-    // 4. Other third-party models stay excluded by the same group cooldown.
     let err_3p = eng
         .acquire(gem_req("r_gpt", "ag-gpt-oss-120b", "3p", "s_gpt"))
         .await
@@ -652,7 +628,6 @@ pub(super) async fn gemini_business_403_requests_one_recheck_without_penalty() {
 
 pub(super) async fn gemini_health_explicit_403_survives_drain_and_hydration() {
     let eng = gemini_host();
-    // 3 consecutive non-edge PERMISSION_DENIED 403s on ModelTest escalate to Reauth and persist.
     for _ in 0..3 {
         model_result(&eng, 403, "PERMISSION_DENIED");
     }
@@ -823,7 +798,6 @@ pub(super) async fn gemini_transient_rate_limit_429_allows_probe_one_and_recover
         r
     };
 
-    // 1. Transient RateLimit429 (90s so persistence delete is also exercised on probe recovery).
     let l1 = eng
         .acquire(gem_req("rl1", "gemini-3.1-pro", "gemini", "s1"))
         .await
@@ -849,7 +823,6 @@ pub(super) async fn gemini_transient_rate_limit_429_allows_probe_one_and_recover
     );
     let _ = eng.drain_persistence(DrainRequest::default()).unwrap();
 
-    // 2. 3P request is unaffected (routes normally, not ProbeOne).
     let l_3p = eng
         .acquire(gem_req("rl_3p", "anti-claude-sonnet-4-6", "3p", "s_3p"))
         .await
@@ -857,14 +830,12 @@ pub(super) async fn gemini_transient_rate_limit_429_allows_probe_one_and_recover
     assert_ne!(l_3p.explain.affinity.why, Some(AffinityWhy::ProbeOne));
     release_ok(&eng, &l_3p.lease_id);
 
-    // 3. Another `gemini` request IS admitted via half-open ProbeOne!
     let probe = eng
         .acquire(gem_req("rl_probe", "gemini-2.5-pro", "gemini", "s2"))
         .await
         .expect("transient rate_limit_429 must allow half-open probeOne");
     assert_eq!(probe.explain.affinity.why, Some(AffinityWhy::ProbeOne));
 
-    // 4. Commit + release clears `group:gemini` cooldown and emits PenaltyDeleteKeyDto!
     eng.commit(CommitRequest {
         lease_id: probe.lease_id.clone(),
     });
@@ -912,7 +883,6 @@ pub(super) async fn gemini_live_snapshot_does_not_false_flag_quota_exhausted_at_
     };
     let eng = boot_pool(EngineOptions::default(), pool, vec![g1, g2], vec![]);
 
-    // 1. Shared Gemini quota at 96% MUST NOT falsely mark GeminiEnv as `quota_exhausted` in /live.
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -937,10 +907,6 @@ pub(super) async fn gemini_live_snapshot_does_not_false_flag_quota_exhausted_at_
         "GeminiEnv at 96% shared quota must not be falsely excluded as quota_exhausted in /live"
     );
 
-    // 2. Idle-first placement applies to GeminiEnv: hold an active session on g2,
-    //    then an unbound session must prefer idle g1 over occupied g2. Both accounts get the
-    //    same quota headroom first: R6 ranks a new session by headroom before the intra-tier
-    //    strategy (idle-first included), so unequal headroom would test R6 instead of idle-first.
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -1047,7 +1013,6 @@ pub(super) async fn gemini_explicit_star_quota_exhausted_cools_entire_node_acros
     assert_eq!(n.node_cooldown_reason.as_deref(), Some("quota_exhausted"));
     assert_eq!(n.consecutive_failures, 0);
 
-    // Subsequent requests for ANY model/group (e.g. 3p on same Google account) must be blocked (no probeOne).
     let mut r2 = req("iq_2", "p_gem_star", "claude-sonnet-4-6", "sess_iq_2");
     r2.model_family = ModelFamily::Claude;
     r2.quota_group = Some(CompactString::const_new("3p"));
@@ -1059,13 +1024,6 @@ pub(super) async fn gemini_explicit_star_quota_exhausted_cools_entire_node_acros
     );
 }
 
-// ---------------------------------------------------------------------------------------------
-// Gemini scheduler alignment with Anthropic SSOT:
-// - 20-concurrency capacity survives 5 concurrent transient 503/429 faults with 15+ free seats
-// - idle_first dispersion (300s) + continuing_node_keys("gemini")
-// - 20-concurrency multi-round mixed workload (zero leaks, zero pool deadlock)
-// - ControlPlane dynamic telemetry passthrough until DataPlane natively reports
-// ---------------------------------------------------------------------------------------------
 pub(super) async fn gemini_20_capacity_5_concurrent_transient_errors_never_lock_pool_and_real_quota_still_cools()
  {
     let mut g1 = node_cfg("gemini_env:g1", "g1", 8, 10, 10, 32);
@@ -1119,7 +1077,6 @@ pub(super) async fn gemini_20_capacity_5_concurrent_transient_errors_never_lock_
         r
     };
 
-    // Acquire 5 concurrent leases across the 20-capacity pool.
     let mut leases = Vec::with_capacity(5);
     for i in 0..5 {
         let acq = eng
@@ -1129,9 +1086,6 @@ pub(super) async fn gemini_20_capacity_5_concurrent_transient_errors_never_lock_
         leases.push(acq);
     }
 
-    // Fail the 5 requests with the exact production fault mix:
-    // 3x CRAGGemini local capacity 503 (KernelBusy), 1x upstream 503 MODEL_CAPACITY_EXHAUSTED
-    // (Overloaded529), and 1x transient 429 without Retry-After (RateLimit429 soft sink).
     type FaultSpec = (
         u16,
         ErrorClass,
@@ -1184,7 +1138,6 @@ pub(super) async fn gemini_20_capacity_5_concurrent_transient_errors_never_lock_
         });
     }
 
-    // Zero nodes may enter TransientBan or whole-node cooldown.
     for nk in ["gemini_env:g1", "gemini_env:g2"] {
         let (ban_until, ban_cause, _) = eng.transient_ban_snapshot(nk);
         assert_eq!(ban_until, 0, "{nk} must not enter TransientBan");
@@ -1194,9 +1147,6 @@ pub(super) async fn gemini_20_capacity_5_concurrent_transient_errors_never_lock_
         assert!(!perm, "{nk} must not be permanently unschedulable");
     }
 
-    // Trigger another transient 503 MODEL_CAPACITY_EXHAUSTED on whichever node is still healthy
-    // to verify the pool-wide anti-avalanche guard degrades the last remaining healthy node to
-    // soft sink (restricted_band = 1) instead of locking the entire pool to 0 dispatchable nodes.
     let probe = eng
         .acquire(gem_req("anti_avalanche_probe", "sess_anti_avalanche"))
         .await
@@ -1227,7 +1177,6 @@ pub(super) async fn gemini_20_capacity_5_concurrent_transient_errors_never_lock_
         release_ok(&eng, &lid);
     }
 
-    // Exact "20 capacity (4x5), 5 concurrent transient faults -> 15 concurrent requests succeed"
     let mut nodes4 = Vec::new();
     let mut members4 = Vec::new();
     for i in 1..=4 {
@@ -1298,7 +1247,6 @@ pub(super) async fn gemini_20_capacity_5_concurrent_transient_errors_never_lock_
         release_ok(&eng4, &lid);
     }
 
-    // Genuine QuotaExhausted AND RateLimit429 with explicit Retry-After: 30 MUST still cool hard.
     let mut single_g = node_cfg("gemini_env:gsingle", "gsingle", 8, 10, 5, 16);
     single_g.node_type = NodeType::GeminiEnv;
     single_g.provider = Provider::Google;
@@ -1415,7 +1363,6 @@ pub(super) async fn gemini_idle_first_dispersion_and_continuing_node_keys() {
         r
     };
 
-    // 1. Session S1 acquires, commits, and completes turn 1 on the first node.
     let s1_t1 = eng.acquire(gem_req("s1_t1", "sess_gem_1")).await.unwrap();
     let home_node = s1_t1.selected_node.node_key.clone();
     eng.commit(CommitRequest {
@@ -1431,7 +1378,6 @@ pub(super) async fn gemini_idle_first_dispersion_and_continuing_node_keys() {
     );
     assert!(home_live.sessions.is_empty(), "{:?}", home_live.sessions);
 
-    // 2. Unbound new Session S2 arrives within 300s -> idle_first disperses to the OTHER idle node!
     let s2_t1 = eng.acquire(gem_req("s2_t1", "sess_gem_2")).await.unwrap();
     assert_ne!(
         s2_t1.selected_node.node_key, home_node,
@@ -1442,7 +1388,6 @@ pub(super) async fn gemini_idle_first_dispersion_and_continuing_node_keys() {
     });
     release_ok(&eng, &s2_t1.lease_id);
 
-    // 3. Session S1 turn 2 sticks back to its original home node via its sticky binding.
     let mut s1_t2_req = gem_req("s1_t2", "sess_gem_1");
     s1_t2_req.continuing_node_keys =
         eng.continuing_node_keys_for_session("sess_gem_1", Some("gemini"));
@@ -1519,7 +1464,6 @@ pub(super) async fn gemini_20_concurrency_multi_round_mixed_queue_full_and_trans
 
         let limited = round_leases[2].1.selected_node.node_key.clone();
         for (slot, acq) in round_leases {
-            // 10% (2/20) 503 queue_full, 5% (1/20) transient 429, 85% (17/20) OK
             if slot < 2 {
                 eng.release(ReleaseRequest {
                     lease_id: acq.lease_id,
@@ -1545,8 +1489,6 @@ pub(super) async fn gemini_20_concurrency_multi_round_mixed_queue_full_and_trans
                 release_ok(&eng, &acq.lease_id);
             }
         }
-        // Earlier in-flight successes must not erase a newly inferred group
-        // cooldown. All 20 seats are available again when that deadline passes.
         let until = eng.model_cooldown_until_ms(&limited, "group:gemini");
         assert!(until > eng.now_ms());
         clock.set(until + 1);
@@ -1583,8 +1525,6 @@ pub(super) async fn gemini_control_plane_dynamic_telemetry_applies_until_datapla
         ..Default::default()
     };
     let eng = boot_pool(EngineOptions::default(), pool, vec![g1], vec![]);
-    // Mirror production: Gemini is marked dataplane-owned, yet DataPlane has not yet reported
-    // runtime_max_concurrency / kernel_busy / model_group_quotas.
     eng.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
 
     let mut quotas = std::collections::BTreeMap::new();
@@ -1620,7 +1560,6 @@ pub(super) async fn gemini_control_plane_dynamic_telemetry_applies_until_datapla
         r
     };
 
-    // 1. CP `model_group_quotas` (`pro` exhausted) blocks `pro` requests!
     assert!(
         eng.acquire(gem_req("tel_pro", "pro", "s_pro"))
             .await
@@ -1628,7 +1567,6 @@ pub(super) async fn gemini_control_plane_dynamic_telemetry_applies_until_datapla
         "CP-reported exhausted pro model_group_quotas must be honored"
     );
 
-    // 2. CP `runtime_max_concurrency = 2` caps effective concurrency to 2 (down from config 10)!
     let l1 = eng
         .acquire(gem_req("tel_f1", "flash", "sf1"))
         .await
@@ -1646,7 +1584,6 @@ pub(super) async fn gemini_control_plane_dynamic_telemetry_applies_until_datapla
     release_ok(&eng, &l1.lease_id);
     release_ok(&eng, &l2.lease_id);
 
-    // 3. CP `kernel_busy = true` is persisted in node telemetry state.
     eng.update_telemetry_from(
         TelemetrySource::ControlPlane,
         TelemetryBatchRequest {
@@ -1668,8 +1605,6 @@ pub(super) async fn gemini_control_plane_dynamic_telemetry_applies_until_datapla
             .kernel_busy
     );
 
-    // 4. Once DataPlane reports `runtime_max_concurrency = 3` and `kernel_busy = false`,
-    //    subsequent ControlPlane writes must NOT clobber DataPlane's fresher values.
     eng.update_telemetry_from(
         TelemetrySource::DataPlane,
         TelemetryBatchRequest {
@@ -1781,7 +1716,6 @@ pub(super) async fn gemini_control_plane_shared_quota_and_reset_7d_applies_until
         },
         ..Default::default()
     });
-    // Mirror production: GeminiEnv, ClaudeVm, and CodexVm are all dataplane-owned.
     eng.set_dataplane_owned_node_types(&[
         NodeType::GeminiEnv,
         NodeType::ClaudeVm,
@@ -1849,7 +1783,6 @@ pub(super) async fn gemini_control_plane_shared_quota_and_reset_7d_applies_until
         .find(|n| n.node_key == "codex_vm:x1")
         .unwrap();
 
-    // 1. GeminiEnv accepts ControlPlane shared quota + quota_reset_7d_at_ms & drives auto tier.
     assert!((n_soon.quota_util_5h_pct - 15.0).abs() < 0.01);
     assert!((n_soon.quota_util_7d_pct - 25.0).abs() < 0.01);
     assert_eq!(n_soon.quota_reset_7d_at_ms, Some(reset_soon));
@@ -1857,7 +1790,6 @@ pub(super) async fn gemini_control_plane_shared_quota_and_reset_7d_applies_until
     assert_eq!(n_far.quota_reset_7d_at_ms, Some(reset_far));
     assert_eq!(n_far.weight_tier, 2);
 
-    // 2. ClaudeVm and CodexVm keep DataPlane-only authority (CP shared quota dropped).
     assert_eq!(n_claude.quota_util_5h_pct, 0.0);
     assert_eq!(n_claude.quota_util_7d_pct, 0.0);
     assert_eq!(n_claude.quota_reset_7d_at_ms, None);
@@ -1865,7 +1797,6 @@ pub(super) async fn gemini_control_plane_shared_quota_and_reset_7d_applies_until
     assert_eq!(n_codex.quota_util_7d_pct, 0.0);
     assert_eq!(n_codex.quota_reset_7d_at_ms, None);
 
-    // 3. Admission selects g_soon (live tier 7) over g_far (live tier 2).
     let mut gem_req = req("gem_auto_1", "pool_gem_auto", "gemini-2.5-pro", "s_auto_1");
     gem_req.model_family = ModelFamily::Gemini;
     gem_req.protocol = CompactString::const_new("gemini");
@@ -1874,7 +1805,6 @@ pub(super) async fn gemini_control_plane_shared_quota_and_reset_7d_applies_until
     assert_eq!(lease.selected_node.node_key.as_str(), "gemini_env:g_soon");
     release_ok(&eng, &lease.lease_id);
 
-    // 4. Non-quota DataPlane updates (e.g. kernel_busy) do NOT lock out CP shared quota updates.
     eng.update_telemetry_from(
         TelemetrySource::DataPlane,
         TelemetryBatchRequest {
@@ -1908,8 +1838,6 @@ pub(super) async fn gemini_control_plane_shared_quota_and_reset_7d_applies_until
     assert_eq!(n_soon2.quota_reset_7d_at_ms, Some(reset_mid));
     assert_eq!(n_soon2.weight_tier, 5);
 
-    // 4b. A 5h-only DataPlane update locks 5h against CP overwrite while still allowing CP 7d /
-    //     quota_reset_7d_at_ms updates until DataPlane reports 7d.
     eng.update_telemetry_from(
         TelemetrySource::DataPlane,
         TelemetryBatchRequest {
@@ -1946,7 +1874,6 @@ pub(super) async fn gemini_control_plane_shared_quota_and_reset_7d_applies_until
     assert_eq!(n_soon2b.quota_reset_7d_at_ms, Some(reset_3d));
     assert_eq!(n_soon2b.weight_tier, 4);
 
-    // 5. Once DataPlane reports 7d shared quota on GeminiEnv, subsequent CP 7d updates cannot clobber it.
     let reset_dp = now + 6 * day_ms + 3_600_000; // 6d remaining -> auto tier 1
     eng.update_telemetry_from(
         TelemetrySource::DataPlane,
@@ -2099,7 +2026,6 @@ pub(super) async fn gemini_host_c_class_stepped_backoff_and_ab_quarantine_skips_
         ..Default::default()
     });
 
-    // Bind sticky session on gemini_env:a
     let mut prime_req = gemini_health_req("prime");
     prime_req.session_id = "sess_host_c".into();
     let prime = eng.acquire(prime_req).await.unwrap();
@@ -2108,8 +2034,6 @@ pub(super) async fn gemini_host_c_class_stepped_backoff_and_ab_quarantine_skips_
     });
     release_ok(&eng, &prime.lease_id);
 
-    // 1. C-class transient failures on GeminiHost step through [15s, 30s, 120s, 600s]
-    //    without banning or unbinding sticky sessions.
     let cases = [
         (
             "gemini_admission_unavailable",
@@ -2161,7 +2085,6 @@ pub(super) async fn gemini_host_c_class_stepped_backoff_and_ab_quarantine_skips_
         clock.advance_ms(expected_dur + 1);
     }
 
-    // Healthy turn resets C-class backoff ladder.
     let mut ok_req = gemini_health_req("ok_reset");
     ok_req.session_id = "sess_host_c".into();
     let ok_lease = eng.acquire(ok_req).await.unwrap();
@@ -2174,7 +2097,6 @@ pub(super) async fn gemini_host_c_class_stepped_backoff_and_ab_quarantine_skips_
     assert!(eng.gemini_recheck_model("gemini_env:a").is_none());
     clock.advance_ms(1);
 
-    // 2. Deterministic A-class TOS_VIOLATION on Inference immediately locks node and does NOT schedule gemini_recheck.
     let ban_lease = eng.acquire(gemini_health_req("tos_ban")).await.unwrap();
     eng.release(ReleaseRequest {
         lease_id: ban_lease.lease_id,
@@ -2225,7 +2147,6 @@ pub(super) async fn gemini_host_fleet_breaker_suppresses_quarantine_and_applies_
     }
     clock.advance_ms(100);
 
-    // Trip Gemini FleetBreaker (> 5 distinct nodes entering quarantine via Reauth/Ban)
     for id in ["n1", "n2", "n3", "n4", "n5", "n6"] {
         let resp = eng.observe_health(HealthObserveRequest {
             node_key: format!("gemini_env:{id}").into(),
@@ -2247,8 +2168,6 @@ pub(super) async fn gemini_host_fleet_breaker_suppresses_quarantine_and_applies_
         }
     }
 
-    // 7th node gets TOS_VIOLATION on inference while breaker is tripped:
-    // MUST NOT quarantine or set permanent_unschedulable; MUST apply short 15s transient cooldown.
     let mut r = gemini_health_req("n7_tos");
     r.is_admin_diagnostic = true;
     r.pin_node_key = Some("gemini_env:n7".into());
@@ -2334,7 +2253,6 @@ pub(super) async fn gemini_host_unbrick_via_credential_replaced_unrest_and_gener
         assert!(!live.nodes[0].schedulable);
     }
 
-    // Path 1: credential_replaced clears permanent_unschedulable and cooldowns
     ban_node(&eng, &clock, "ban1").await;
     eng.credential_replaced(HealthCredentialReplacedRequest {
         node_key: "gemini_env:a".into(),
@@ -2345,7 +2263,6 @@ pub(super) async fn gemini_host_unbrick_via_credential_replaced_unrest_and_gener
     clock.advance_ms(100);
     assert!(eng.live_snapshot().nodes[0].schedulable);
 
-    // Path 2: unrest(clear_ban=true) clears permanent_unschedulable and syncs gemini_health
     ban_node(&eng, &clock, "ban2").await;
     eng.unrest(UnrestRequest {
         node_key: "gemini_env:a".into(),
@@ -2360,7 +2277,6 @@ pub(super) async fn gemini_host_unbrick_via_credential_replaced_unrest_and_gener
         "unrest(clear_ban=true) must make GeminiHost schedulable again"
     );
 
-    // Path 3: credential_generation change in topology reload clears permanent_unschedulable
     ban_node(&eng, &clock, "ban3").await;
     let mut config2 = config.clone();
     config2.config_version = 2;
@@ -2414,8 +2330,6 @@ pub(super) async fn gemini_host_429_529_model_scoped_and_c_class_anti_avalanche_
         ..Default::default()
     });
 
-    // 1. 429 on gemini-2.5-pro on node a must apply model-scoped cooldown, NOT node cooldown,
-    //    so gemini-2.5-flash on node a remains immediately dispatchable!
     let mut pro_req = gemini_health_req("pro_429");
     pro_req.quota_group = None;
     let lease_pro = eng.acquire(pro_req).await.unwrap();
@@ -2443,7 +2357,6 @@ pub(super) async fn gemini_host_429_529_model_scoped_and_c_class_anti_avalanche_
     release_ok(&eng, &lease_flash.lease_id);
     model_result(&eng, 200, "");
 
-    // 2. C-class transient failures must NOT set gemini_recheck
     for (sig, class, status) in [
         ("first_byte_timeout", ErrorClass::Timeout, 504),
         ("gemini_admission_unavailable", ErrorClass::KernelBusy, 503),
@@ -2469,7 +2382,6 @@ pub(super) async fn gemini_host_429_529_model_scoped_and_c_class_anti_avalanche_
         clock.advance_ms(700_000);
     }
 
-    // 3. Single-node pool (last dispatchable node): C-class backoff capped at 15s (ANTI_AVALANCHE_BREAK_MS)
     let clock2 = Arc::new(ManualClock::new(BAN_T0));
     let mut single_cfg = gemini_health_pool(&["a"]).config_snapshot().raw.clone();
     single_cfg
@@ -2540,7 +2452,6 @@ pub(super) async fn c_class_soft_failure_skips_quality_penalty_and_probe_one_ski
         ..Default::default()
     });
 
-    // Seed quality with 1 ok turn
     let mut r = req("ok1", "p_p2_5", "gemini-2.5-pro", "s1");
     r.model_family = ModelFamily::Gemini;
     r.protocol = CompactString::const_new("gemini");
@@ -2548,7 +2459,6 @@ pub(super) async fn c_class_soft_failure_skips_quality_penalty_and_probe_one_ski
     assert_eq!(l1.selected_node.node_key, "gemini_env:g1");
     release_ok(&eng, &l1.lease_id);
 
-    // Release with C-class soft failure -> quality samples & error_rate_ewma must NOT change
     r.request_id = "fb_q".into();
     let l2 = eng.acquire(r.clone()).await.unwrap();
     let q_before = l2.explain.quality.clone().expect("quality seeded by ok1");
@@ -2562,8 +2472,6 @@ pub(super) async fn c_class_soft_failure_skips_quality_penalty_and_probe_one_ski
         ..Default::default()
     });
 
-    // Put both nodes in cooldown so next acquire is a probe_one lease on g1;
-    // first acquire on g1 also lets us inspect quality after the C-class soft failure.
     r.request_id = "cool_g1".into();
     let lg1 = eng.acquire(r.clone()).await.unwrap();
     assert_eq!(lg1.selected_node.node_key, "gemini_env:g1");
@@ -2583,8 +2491,6 @@ pub(super) async fn c_class_soft_failure_skips_quality_penalty_and_probe_one_ski
     release_err(&eng, &lg2.lease_id, ErrorClass::RateLimit429, 429, Some(60));
     clock.advance_ms(2_000);
 
-    // Acquire probe_one on g1 (soonest expiring cooldown); failing probe_one with first_byte_timeout
-    // must NOT increment first_byte_timeout_streak (still < 2) or add node cooldown.
     r.request_id = "probe_fb".into();
     let lp = eng.acquire(r).await.unwrap();
     assert_eq!(lp.selected_node.node_key, "gemini_env:g1");
@@ -2646,7 +2552,6 @@ pub(super) async fn gemini_host_ban_suspected_cooldown_cleared_by_observe_health
     );
     assert!(!node_susp.schedulable);
 
-    // Advance past the 5-minute BAN_SUSPECT_QUARANTINE_MS window before the recovery probe.
     clock.advance_ms(300_001);
     model_result(&eng, 200, "");
 
@@ -2696,7 +2601,6 @@ pub(super) async fn gemini_host_observe_health_200_recovers_while_fleet_breaker_
     }
     clock.advance_ms(100);
 
-    // Trip Gemini FleetBreaker (> 5 distinct nodes entering quarantine)
     for id in ["n1", "n2", "n3", "n4", "n5", "n6"] {
         let resp = eng.observe_health(HealthObserveRequest {
             node_key: format!("gemini_env:{id}").into(),
@@ -2721,7 +2625,6 @@ pub(super) async fn gemini_host_observe_health_200_recovers_while_fleet_breaker_
         "n1 must be quarantined before recovery"
     );
 
-    // While FleetBreaker is still tripped, observe_health 200 on n1 must recover it!
     clock.advance_ms(100);
     let rec = eng.observe_health(HealthObserveRequest {
         node_key: "gemini_env:n1".into(),
@@ -2741,4 +2644,49 @@ pub(super) async fn gemini_host_observe_health_200_recovers_while_fleet_breaker_
         n1_after.schedulable,
         "observe_health 200 must recover GeminiHost even while FleetBreaker is tripped"
     );
+}
+
+pub(super) async fn v2_s3_gemini_health_group_429_sets_cold_inspect_and_blocks_acquire() {
+    let eng = gemini_host();
+    model_result(&eng, 200, "");
+
+    let obs = eng.observe_health(HealthObserveRequest {
+        node_key: "gemini_env:a".into(),
+        source: "model_test".into(),
+        http_status: Some(429),
+        quota_scope_kind: Some("quota_group".into()),
+        quota_scope_id: Some("gemini".into()),
+        raw_json: Some(serde_json::json!({"model": "gemini-2.5-pro"})),
+        ..Default::default()
+    });
+    assert!(obs.accepted > 0, "group-scoped 429 must be accepted");
+
+    let mut blocked_req = gemini_health_req("v2-s3-blocked");
+    blocked_req.no_queue = true;
+    let err = eng
+        .acquire(blocked_req)
+        .await
+        .expect_err("quota_group 429 in gemini_health.groups must block acquire");
+    match err {
+        ScheduleError::PoolExhausted { explain, .. } => {
+            assert!(
+                explain
+                    .excluded
+                    .iter()
+                    .any(|e| e.node == "gemini_env:a" && e.reason == ExcludeReason::QuotaExhausted),
+                "expected QuotaExhausted exclusion for gemini_env:a, got: {:?}",
+                explain.excluded
+            );
+        }
+        other => panic!("expected PoolExhausted, got: {other:?}"),
+    }
+
+    let mut other_group_req = gemini_health_req("v2-s3-other");
+    other_group_req.quota_group = Some("3p".into());
+    other_group_req.no_queue = true;
+    let lease = eng
+        .acquire(other_group_req)
+        .await
+        .expect("unrelated quota_group 3p must stay routable");
+    release_ok(&eng, &lease.lease_id);
 }

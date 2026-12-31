@@ -5,6 +5,11 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
+import { AccountImportFlow } from './account-import-flow'
+import {
+  applyAuthExchangeToForm,
+  INITIAL_ACCOUNT_IMPORT_FORM,
+} from './account-import-model'
 import { VmPackageImportCard } from './vm-package-card'
 
 /**
@@ -196,4 +201,54 @@ describe('导入页组件：3-OS 下线后不渲染模拟计算机系统选择�
     render()
     expect(apiMock).not.toHaveBeenCalled()
   })
+
+  it('账号导入工作台可渲染 OAuth 自动填充与实时预览卡', () => {
+    ui.active = false
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <AccountImportFlow />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('OAuth 认证自动填充')
+    expect(html).toContain('手动输入配置')
+    expect(html).toContain('账号配置细节')
+    expect(html).toContain('即将写入的调度与闸门配置')
+    expect(html).toContain('创建并导入账号')
+  })
+
+  it.each([{ proxy_id: 'px-old' }, { proxy: { id: 'px-old' } }])(
+    'only warns on a changed exit after OAuth exchange (%j)',
+    (binding) => {
+      qc.setQueryData(['panel', 'vms'], {
+        items: [{ id: 'vm-a', name: 'Slot A', ...binding }],
+      })
+      const form = applyAuthExchangeToForm(
+        {
+          ...INITIAL_ACCOUNT_IMPORT_FORM,
+          targetMode: 'existing',
+          targetVmId: 'vm-a',
+        },
+        {
+          platform: 'anthropic',
+          credential_kind: 'oauth',
+          draft_id: 'draft-a',
+          expires_at: Date.now() + 60000,
+          profile: { proxy_id: 'px-old' },
+        }
+      )
+      const page = (proxyId: string) => {
+        ui.values = [{ ...form, proxyId }]
+        ui.cursor = 0
+        return renderToStaticMarkup(
+          <QueryClientProvider client={qc}>
+            <AccountImportFlow />
+          </QueryClientProvider>
+        )
+      }
+      expect(form.proxyId).toBe('px-old')
+      expect(page(form.proxyId)).not.toContain('提交时会更换')
+      expect(page('')).not.toContain('提交时会更换')
+      expect(page('px-new')).toContain('提交时会更换 Slot A 的出口代理')
+    }
+  )
 })

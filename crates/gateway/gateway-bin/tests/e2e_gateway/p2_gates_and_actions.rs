@@ -1234,7 +1234,506 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
 }
 
 #[cfg(unix)]
+const IMAGE_PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+#[cfg(unix)]
+async fn check_standard_image_billing(
+    pg: &TestPg,
+    wired: &WiredGatewayRuntime,
+    app: &Router,
+    codex: &std::sync::Mutex<Vec<(String, Value)>>,
+    gemini: &std::sync::Mutex<Vec<(String, Value)>>,
+    routing_file: &std::path::Path,
+    multipart: impl Fn(&[u8], &str) -> Vec<u8>,
+) {
+    let db = pg.pool.get().await.unwrap();
+    let secret = resolve_api_key_hash_secret(None);
+    for (key, group, models, category) in [
+        ("draw", "all", "[]", "oauth"),
+        ("prefixed", "all", r#"["openai/gpt-image-2"]"#, "oauth"),
+        ("suffix", "all", r#"["gpt-image-2-fast"]"#, "oauth"),
+        ("banana", "gemini", "[]", "oauth"),
+        (
+            "chat",
+            "all",
+            r#"["gpt-6.2-sol","gemini-2.5-pro"]"#,
+            "oauth",
+        ),
+        ("image", "all", r#"["gpt-image-*"]"#, "oauth"),
+        ("gpt", "openai", "[]", "oauth"),
+        ("direct", "all", "[]", "api"),
+        ("bound-api", "all", "[]", "api"),
+        ("bound-chat", "all", r#"["gpt-6.2-sol"]"#, "api"),
+        ("free", "openai", "[]", "oauth"),
+        ("limited", "all", "[]", "oauth"),
+        ("bound", "all", "[]", "oauth"),
+    ] {
+        let hash = hmac_sha256_hex(secret.as_bytes(), key.as_bytes());
+        db.execute(
+            "INSERT INTO api_keys (id, name, key, key_hash, group_type, allowed_models, category, quota_requests, quota)
+             VALUES ($1,$1,$1,$2,$3,$4,$5,200,10)",
+            &[&key,&hash,&group,&models,&category],
+        ).await.unwrap();
+    }
+    db.batch_execute(
+        "INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default)
+        VALUES ('limited','chat-pool',1), ('bound','__virtual_gemini__',1),
+               ('bound-api','__virtual_codex__',1), ('bound-chat','__virtual_codex__',1);
+        UPDATE api_keys SET pool_binding_mode='strict_pool' WHERE id IN ('limited','bound','bound-api','bound-chat');
+        UPDATE api_keys SET allowed_vms='[\"cvm_free\"]' WHERE id='free'",
+    )
+    .await
+    .unwrap();
+    let hits = || (codex.lock().unwrap().len(), gemini.lock().unwrap().len());
+    let totals = async |key: &str| {
+        wired.flush_scheduler_and_observability().await;
+        wired.store.logs.flush_one_batch().await;
+        let row = db
+            .query_one(
+                "SELECT quota_requests_used, round(quota_used*1e8)::bigint,
+             (SELECT count(*) FROM billing_applied_ops WHERE api_key_id=$1),
+             (SELECT count(*) FROM request_quota_holds WHERE api_key_id=$1),
+             (SELECT count(*) FROM usage_logs WHERE api_key_id=$1)
+             FROM api_keys WHERE id=$1",
+                &[&key],
+            )
+            .await
+            .unwrap();
+        std::array::from_fn::<i64, 5, _>(|i| row.get(i))
+    };
+    let settled = async |key: &str, expected_logs: i64| {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let after = totals(key).await;
+                if after[4] >= expected_logs && after[3] == 0 {
+                    break after;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("image billing must settle or release its hold")
+    };
+    const GPT: &str = "gpt-image-2.6-flare";
+    const GEM: &str = "gemini-nano-banana-3";
+    const FLASH: &str = "gemini-3.1-flash-image";
+    const GPT2: &str = "gpt-image-2";
+    const PREFIXED: &str = "openai/gpt-image-2";
+    const SNAPSHOT: &str = "openai/gpt-image-2-2026-04-21";
+    const STUDIO: &str = "gpt-image-studio";
+    let request = |key: &str, kind: &str, body: Value| {
+        Request::post(format!("/v1/images/{kind}"))
+            .header("x-api-key", key)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let denied = async |key: &str, model: &str, status: StatusCode, code: &str| {
+        let before = hits();
+        let account = totals(key).await;
+        let req = request(
+            key,
+            "generations",
+            json!({"model":model,"prompt":"draw","stream":true}),
+        );
+        let response = app.clone().oneshot(req).await.unwrap();
+        let (st, _, reply) = resp_json_and_status(response).await;
+        assert_eq!(st, status, "{key} {model} {reply}");
+        assert_eq!(reply["error"]["code"], code, "{key} {model} {reply}");
+        assert_eq!(before, hits());
+        assert_eq!(account, settled(key, account[4]).await, "{key} {model}");
+    };
+    let check =
+        async |key: &str,
+               req: Request<Body>,
+               requested: Option<&str>,
+               upstream: &str,
+               pricing: &str,
+               price: i64,
+               (via, sse, keepalive): (&str, bool, bool)| {
+            let google = upstream.starts_with("gemini-");
+            let [requests, usd, ops, held, logs] = totals(key).await;
+            assert_eq!(held, 0);
+            let edit = req.uri().path().ends_with("/edits");
+            let (c, g) = hits();
+            let response = app.clone().oneshot(req).await.unwrap();
+            let id = response.headers()["x-kin-ingress-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let status = response.status();
+            let content_type = response.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert_eq!(status, StatusCode::OK, "{key} {requested:?}: {text}");
+            assert_eq!(
+                text.starts_with(": keepalive\n\n"),
+                keepalive,
+                "{key} {requested:?}: {text}"
+            );
+            if sse {
+                assert!(content_type.starts_with("text/event-stream"));
+                let event = if edit {
+                    "image_edit.completed"
+                } else {
+                    "image_generation.completed"
+                };
+                let frames: Vec<_> = text
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .collect();
+                assert_eq!(frames.len(), 1, "{text}");
+                let result: Value = serde_json::from_str(frames[0]).unwrap();
+                assert_eq!(result["type"], event);
+                assert_eq!(result["b64_json"], IMAGE_PNG);
+            } else {
+                assert!(content_type.starts_with("application/json"));
+                let result: Value = serde_json::from_str(text).unwrap();
+                assert_eq!(result["data"].as_array().unwrap().len(), 1);
+                assert_eq!(
+                    result["data"][0]["b64_json"],
+                    if google { "R0lGODlh" } else { IMAGE_PNG }
+                );
+            }
+            assert_eq!(hits(), (c + usize::from(!google), g + usize::from(google)));
+            let sent = if google {
+                let cap = gemini.lock().unwrap();
+                assert_eq!(cap[g].0, if edit { "edits" } else { "generations" });
+                cap[g].1["model"].clone()
+            } else {
+                let cap = codex.lock().unwrap();
+                assert_eq!(
+                    cap[c].0,
+                    if edit {
+                        "cvm_ok:images_edit"
+                    } else {
+                        "cvm_ok:images_generate"
+                    }
+                );
+                cap[c].1["body"]["model"].clone()
+            };
+            assert_eq!(sent, upstream, "{requested:?}");
+            let after = settled(key, logs + 1).await;
+            let row = db.query_one(
+                "SELECT requested_model, upstream_model, pricing_model, image_cost, actual_cost,
+                        price_source, via, model, image_model, image_usage::jsonb
+                 FROM usage_logs WHERE request_id=$1", &[&id]).await.unwrap();
+            assert_eq!(row.get::<_, Option<&str>>("requested_model"), requested);
+            for field in ["model", "upstream_model", "image_model"] {
+                assert_eq!(row.get::<_, &str>(field), upstream, "{field}");
+            }
+            assert_eq!(row.get::<_, &str>("pricing_model"), pricing);
+            assert_eq!(row.get::<_, &str>("via"), via);
+            if pricing == "unpriced" {
+                assert_eq!(row.get::<_, Option<f64>>("actual_cost"), None);
+                assert_eq!(
+                    row.get::<_, Value>("image_usage")["image_usage_incomplete"],
+                    true
+                );
+            } else {
+                assert_eq!(row.get::<_, f64>("image_cost"), price as f64 / 1e8);
+                assert_eq!(row.get::<_, f64>("actual_cost"), price as f64 / 1e8);
+                let source = if pricing == STUDIO {
+                    "override"
+                } else {
+                    "builtin"
+                };
+                assert_eq!(row.get::<_, &str>("price_source"), source);
+            }
+            assert_eq!(after, [requests + 1, usd + price, ops + 1, 0, logs + 1]);
+        };
+    wired.dataplane.price_catalog.update_from_settings_json(
+        Some(&json!({
+            "openai/gpt-image-studio": {"input": 4, "output": 0, "cache_read": 1,
+                "image":{"input":7,"output":20,"cache_read":2}}
+        })),
+        None,
+    );
+    for (key, model, upstream, pricing, price) in [
+        ("draw", STUDIO, STUDIO, STUDIO, 220000),
+        ("draw", "gpt-6.2-sol", GPT, GPT, 325000),
+        ("draw", "unknown-model", GPT, GPT, 325000),
+        ("draw", "vendor/gpt-6.2-sol-fast", GPT, GPT, 325000),
+        (
+            "draw",
+            "vendor/gpt-image-2",
+            "vendor/gpt-image-2",
+            GPT2,
+            325000,
+        ),
+        ("prefixed", PREFIXED, PREFIXED, GPT2, 325000),
+        ("draw", SNAPSHOT, SNAPSHOT, GPT2, 325000),
+        (
+            "draw",
+            "openai/gpt-image-studio",
+            "openai/gpt-image-studio",
+            STUDIO,
+            220000,
+        ),
+        ("draw", "gpt-image-2-fast", GPT2, GPT2, 325000),
+        ("draw", "gpt-image-2-preview", GPT2, GPT2, 325000),
+        ("draw", "gpt-image-2[1m]", GPT2, GPT2, 325000),
+        ("draw", "openai/gpt-image-2-fast", GPT2, GPT2, 325000),
+        (
+            "draw",
+            "google/gemini-3.1-flash-image",
+            FLASH,
+            FLASH,
+            481000,
+        ),
+        ("draw", "google/nano-banana-2", FLASH, FLASH, 481000),
+        ("draw", "   ", GPT, GPT, 325000),
+        ("draw", GPT2, GPT2, GPT2, 325000),
+        (
+            "draw",
+            "gpt-image-2-2026-04-21",
+            "gpt-image-2-2026-04-21",
+            GPT2,
+            325000,
+        ),
+        ("draw", "gemini-2.5-pro", GEM, GEM, 243000),
+        ("banana", "unknown-model", GEM, GEM, 243000),
+        ("banana", "models/gemini-2.5-pro", GEM, GEM, 243000),
+        ("banana", "gemini-3.1-flash-image-extra", GEM, GEM, 243000),
+        ("banana", "   ", GEM, GEM, 243000),
+        ("banana", "nano-banana-2", FLASH, FLASH, 481000),
+        ("banana", GEM, GEM, GEM, 243000),
+        ("bound", "unknown-model", GEM, GEM, 243000),
+    ] {
+        let google = upstream.starts_with("gemini-");
+        for (kind, upload) in [("generations", false), ("edits", false), ("edits", true)] {
+            for stream in [false, true] {
+                let req = if upload {
+                    let mut data = multipart(b"\x89PNG\r\n\x1a\n\0\x01", model);
+                    data.splice(..0, format!("--bndry1\r\nContent-Disposition: form-data; name=\"stream\"\r\n\r\n{stream}\r\n").bytes());
+                    Request::post("/v1/images/edits")
+                        .header("x-api-key", key)
+                        .header(header::CONTENT_TYPE, "multipart/form-data; boundary=bndry1")
+                        .body(Body::from(data))
+                        .unwrap()
+                } else {
+                    let mut body = json!({"model":model,"prompt":"draw","stream":stream});
+                    if kind == "edits" {
+                        body["image"] = json!(format!("data:image/png;base64,{IMAGE_PNG}"));
+                    }
+                    request(key, kind, body)
+                };
+                let via = if google {
+                    "gemini-images"
+                } else if stream && !upload {
+                    "codex-images-sse"
+                } else {
+                    "codex-images"
+                };
+                check(
+                    key,
+                    req,
+                    Some(model),
+                    upstream,
+                    pricing,
+                    price,
+                    (via, stream && !google, false),
+                )
+                .await;
+            }
+        }
+    }
+    for (key, model, code) in [
+        ("chat", "gpt-6.2-sol", "model_not_allowed"),
+        ("suffix", "gpt-image-2-fast", "model_not_allowed"),
+        ("chat", "gemini-2.5-pro", "model_not_allowed"),
+        ("image", "gpt-6.2-sol", "model_not_allowed"),
+        ("banana", GPT, "model_not_allowed"),
+        ("gpt", "gemini-2.5-pro", "gemini_key_required"),
+        ("direct", "gpt-6.2-sol", "image_generation_unavailable"),
+        ("direct", "gemini-2.5-pro", "image_generation_unavailable"),
+        ("bound-chat", GPT, "model_not_allowed"),
+        ("bound-chat", "gpt-6.2-sol", "model_not_allowed"),
+        ("limited", "gemini-2.5-pro", "gemini_key_required"),
+        ("free", "gpt-6.2-sol", "image_generation_unavailable"),
+    ] {
+        denied(key, model, StatusCode::FORBIDDEN, code).await;
+    }
+    denied(
+        "limited",
+        "gpt-6.2-sol",
+        StatusCode::NOT_FOUND,
+        "model_not_found",
+    )
+    .await;
+    let routing = fs::read(routing_file).unwrap();
+    fs::write(
+        routing_file,
+        r#"{"failover":{"queue_keepalive_delay_ms":15,"stream_keepalive_ms":15}}"#,
+    )
+    .unwrap();
+    wired.store.runtime_view.reload_routing_now();
+    for (key, model, upstream, pricing, price) in [
+        ("bound-api", Some(STUDIO), STUDIO, STUDIO, 220000),
+        ("bound-api", Some(PREFIXED), PREFIXED, GPT2, 325000),
+        ("bound-api", Some("gpt-6.2-sol"), GPT, GPT, 325000),
+        ("bound-api", None, GPT, GPT, 325000),
+        ("bound-api", Some("   "), GPT, GPT, 325000),
+        ("draw", Some(STUDIO), STUDIO, STUDIO, 220000),
+        (
+            "bound",
+            Some("google/gemini-3.1-flash-image"),
+            FLASH,
+            FLASH,
+            481000,
+        ),
+        ("bound", Some("unknown-model"), GEM, GEM, 243000),
+    ] {
+        let mut body = json!({"prompt":"slow","stream":true});
+        if let Some(name) = model {
+            body["model"] = json!(name);
+        }
+        let mut req = request(key, "generations", body);
+        if key == "draw" {
+            req.headers_mut()
+                .insert("x-vm2api-pool", "ignored".parse().unwrap());
+        }
+        let sse = key != "bound";
+        let via = if sse {
+            "codex-images-sse"
+        } else {
+            "gemini-images"
+        };
+        let keepalive = sse && model.is_some_and(|m| !m.trim().is_empty());
+        check(
+            key,
+            req,
+            model,
+            upstream,
+            pricing,
+            price,
+            (via, sse, keepalive),
+        )
+        .await;
+    }
+    fs::write(routing_file, routing).unwrap();
+    wired.store.runtime_view.reload_routing_now();
+    wired
+        .dataplane
+        .price_catalog
+        .update_from_settings_json(None, None);
+    for (key, prompt, upstream, via) in [
+        ("draw", "missing", GPT, "codex-images"),
+        ("draw", "missing", GPT, "codex-images-sse"),
+        ("banana", "missing", GEM, "gemini-images"),
+        ("banana", "aggregate", GEM, "gemini-images"),
+    ] {
+        let stream = via == "codex-images-sse";
+        let req = request(
+            key,
+            "generations",
+            json!({"model":"unknown-model","prompt":prompt,"stream":stream}),
+        );
+        check(
+            key,
+            req,
+            Some("unknown-model"),
+            upstream,
+            "unpriced",
+            0,
+            (via, stream, false),
+        )
+        .await;
+    }
+    let generation = async |key: &str, model: Option<&str>, expected: &str, price: i64| {
+        let mut body = json!({"prompt":"draw"});
+        if let Some(id) = model {
+            body["model"] = json!(id);
+        }
+        let via = if expected.starts_with("gemini-") {
+            "gemini-images"
+        } else {
+            "codex-images"
+        };
+        check(
+            key,
+            request(key, "generations", body),
+            model,
+            expected,
+            expected,
+            price,
+            (via, false, false),
+        )
+        .await;
+    };
+    for (model, expected) in [
+        (None, GPT),
+        (Some("   "), GPT),
+        (Some(GPT2), GPT2),
+        (Some(GPT), GPT),
+        (Some("gpt-6.2-sol"), GPT),
+    ] {
+        generation("bound-api", model, expected, 325000).await;
+    }
+    db.batch_execute(r#"INSERT INTO settings (key,value) VALUES ('gpt_model_policy','{"image_tools":{"gpt-image-2":false}}')"#).await.unwrap();
+    for model in [
+        PREFIXED,
+        "vendor/gpt-image-2",
+        SNAPSHOT,
+        "gpt-image-2-fast",
+        "gpt-image-2-preview",
+        "gpt-image-2[1m]",
+        "openai/gpt-image-2-fast",
+    ] {
+        denied("draw", model, StatusCode::BAD_REQUEST, "model_disabled").await;
+    }
+    db.batch_execute(
+        r#"UPDATE settings SET value='{"image_tools":{"gpt-image-2.6-flare":false}}' WHERE key='gpt_model_policy';
+        INSERT INTO settings (key,value) VALUES
+        ('gemini_model_policy','{"models":{"gemini-nano-banana-3":{"enabled":false}}}')"#,
+    )
+    .await
+    .unwrap();
+    denied("draw", GPT, StatusCode::BAD_REQUEST, "model_disabled").await;
+    for model in [None, Some("unknown-model")] {
+        generation("draw", model, "gpt-image-2.6-sunburst", 325000).await;
+    }
+    let gemini_direct = async || {
+        for model in [Some(GEM), Some("nano-banana-3"), None, Some("   ")] {
+            generation("banana", model, GEM, 243000).await;
+        }
+    };
+    gemini_direct().await;
+    generation("banana", Some("gemini-2.5-pro"), FLASH, 481000).await;
+    generation("banana", Some("unknown-model"), FLASH, 481000).await;
+    db.batch_execute(r#"UPDATE settings SET value='{"image_tools":{"gpt-image-2.6-flare":false,"gpt-image-2.6-sunburst":false,"gpt-image-2.5-flare":false,"gpt-image-2.5-sunburst":false,"gpt-image-2":false}}' WHERE key='gpt_model_policy';
+        UPDATE settings SET value='{"models":{"nano-banana-2":false,"nano-banana-3":false}}' WHERE key='gemini_model_policy'"#).await.unwrap();
+    gemini_direct().await;
+    denied(
+        "banana",
+        "gemini-2.5-pro",
+        StatusCode::BAD_REQUEST,
+        "model_disabled",
+    )
+    .await;
+    for key in ["draw", "banana"] {
+        denied(
+            key,
+            "unknown-model",
+            StatusCode::BAD_REQUEST,
+            "model_disabled",
+        )
+        .await;
+    }
+    db.batch_execute(
+        "DELETE FROM settings WHERE key IN ('gemini_model_policy','gpt_model_policy')",
+    )
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
 pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
+    use axum::response::IntoResponse;
     let tmp = TempDir::new("p2-actions");
     let data_dir = tmp.path.join("data");
     let run_dir = data_dir.join("run");
@@ -1261,32 +1760,56 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                     let cap = Arc::clone(&codex_cap_srv);
                     async move {
                         let env_json: Value = serde_json::from_slice(&body).unwrap();
-                        cap.lock().unwrap().push((format!("{acct}:{op}"), env_json.clone()));
+                        cap.lock()
+                            .unwrap()
+                            .push((format!("{acct}:{op}"), env_json.clone()));
                         if acct == "cvm_fail" {
                             return (
                                 StatusCode::TOO_MANY_REQUESTS,
-                                Json(json!({ "error": { "code": "rate_limit", "message": "busy" } })),
-                            );
+                                Json(
+                                    json!({ "error": { "code": "rate_limit", "message": "busy" } }),
+                                ),
+                            )
+                                .into_response();
                         }
                         if op == "search" {
                             let q = env_json["body"]["query"].as_str().unwrap_or("");
                             return (
                                 StatusCode::OK,
                                 Json(json!({ "results": [{ "snippet": format!("Found {q}") }] })),
-                            );
+                            )
+                                .into_response();
                         }
-                        (
-                            StatusCode::OK,
-                            Json(json!({
-                                "data": [{ "b64_json": "iVBORw0KGgo=" }],
-                                "usage": {
-                                    "input_tokens": 50,
-                                    "output_tokens": 100,
-                                    "input_tokens_details": { "text_tokens": 50, "image_tokens": 0 },
-                                    "output_tokens_details": { "text_tokens": 0, "image_tokens": 100 }
-                                }
-                            })),
-                        )
+                        let usage = json!({
+                            "input_tokens": 50, "output_tokens": 100,
+                            "input_tokens_details": { "text_tokens": 50, "image_tokens": 0 },
+                            "output_tokens_details": { "text_tokens": 0, "image_tokens": 100 }
+                        });
+                        let body = &env_json["body"];
+                        if body["prompt"] == "slow" {
+                            tokio::time::sleep(Duration::from_millis(90)).await;
+                        }
+                        if body["stream"] == true && body["prompt"] != "edit it" {
+                            let event = if op == "images_edit" {
+                                "image_edit.completed"
+                            } else {
+                                "image_generation.completed"
+                            };
+                            let mut data = json!({"type":event,"b64_json":IMAGE_PNG});
+                            if body["prompt"] != "missing" {
+                                data["usage"] = usage;
+                            }
+                            return (
+                                [(header::CONTENT_TYPE, "text/event-stream")],
+                                format!("event: {event}\ndata: {data}\n\n"),
+                            )
+                                .into_response();
+                        }
+                        let mut reply = json!({"data":[{"b64_json":IMAGE_PNG}]});
+                        if body["prompt"] != "missing" {
+                            reply["usage"] = usage;
+                        }
+                        Json(reply).into_response()
                     }
                 },
             ),
@@ -1319,19 +1842,25 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                     let cap = Arc::clone(&gem_cap_srv);
                     async move {
                         let v: Value = serde_json::from_slice(&body).unwrap();
+                        if v["prompt"] == "slow" {
+                            tokio::time::sleep(Duration::from_millis(90)).await;
+                        }
+                        let mut reply = json!({"data":[{"b64_json":"R0lGODlh"}]});
+                        match v["prompt"].as_str() {
+                            Some("missing") => {}
+                            Some("aggregate") => reply["usage"] = json!({"input_tokens":20,"output_tokens":80,"total_tokens":100}),
+                            Some("draw") => reply["usageMetadata"] = json!({
+                                "promptTokenCount":20,"candidatesTokenCount":80,"totalTokenCount":100,
+                                "candidatesTokensDetails":[{"modality":"IMAGE","tokenCount":80}]
+                            }),
+                            _ => reply["usage"] = json!({
+                                "input_tokens":20, "output_tokens":80,
+                                "input_tokens_details":{"text_tokens":20,"image_tokens":0},
+                                "output_tokens_details":{"text_tokens":0,"image_tokens":80}
+                            }),
+                        }
                         cap.lock().unwrap().push((op, v));
-                        (
-                            StatusCode::OK,
-                            Json(json!({
-                                "data": [{ "b64_json": "R0lGODlh" }],
-                                "usage": {
-                                    "input_tokens": 20,
-                                    "output_tokens": 80,
-                                    "input_tokens_details": { "text_tokens": 20, "image_tokens": 0 },
-                                    "output_tokens_details": { "text_tokens": 0, "image_tokens": 80 }
-                                }
-                            })),
-                        )
+                        (StatusCode::OK, Json(reply))
                     }
                 }),
             );
@@ -1551,6 +2080,22 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                 },
             ],
             pools: vec![
+                PoolConfig {
+                    id: "chat-pool".into(),
+                    allowed_models: vec!["gpt-6.2-sol".into()],
+                    members: vec![PoolMemberConfig {
+                        node_key: "codex_vm:cvm_ok".into(),
+                        node_type: NodeType::CodexVm,
+                        node_id: "cvm_ok".into(),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                },
                 PoolConfig {
                     id: CompactString::const_new("__virtual_codex__"),
                     members: vec![
@@ -1854,9 +2399,25 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
         );
     }
 
-    // The panel's model switch (`gemini-nano-banana-3` is off by default) covers conversations only:
+    Box::pin(check_standard_image_billing(
+        &pg,
+        &wired,
+        &app_risk,
+        &codex_captured,
+        &gem_captured,
+        &config_dir.join("routing.json"),
+        build_multipart,
+    ))
+    .await;
+
+    // The panel's model switch (with `gemini-nano-banana-3` turned off) covers conversations only:
     // direct image requests keep working with that model and with no model at all.
-    let policy = vm2_catalog::gemini_policy::policy::ModelPolicy::seed();
+    let mut policy = vm2_catalog::gemini_policy::policy::ModelPolicy::seed();
+    for row in &mut policy.rows {
+        if row.id == "gemini-nano-banana-3" {
+            row.enabled = false;
+        }
+    }
     let switch = Arc::new(move |model: &str| {
         vm2_catalog::gemini_policy::catalog::gemini_model_switch(&policy, model, None)
             == Some(false)

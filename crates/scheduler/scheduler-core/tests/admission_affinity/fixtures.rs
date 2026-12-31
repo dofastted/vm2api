@@ -125,10 +125,6 @@ pub(super) fn release_ok(engine: &SchedulerEngine, lease_id: &str) {
     });
 }
 
-// ---------------------------------------------------------------------------------------------
-// R7 sticky escape on the in-memory quality EWMA (design §4.2 / §12-3, sub2api thresholds).
-// ---------------------------------------------------------------------------------------------
-
 pub(super) fn release_ok_with_ttft(engine: &SchedulerEngine, lease_id: &str, ttft_ms: u64) {
     engine.release(ReleaseRequest {
         lease_id: CompactString::from(lease_id),

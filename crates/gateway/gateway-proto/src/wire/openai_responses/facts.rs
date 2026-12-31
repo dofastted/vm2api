@@ -1,5 +1,3 @@
-//! Step 1 streaming `serde` facts extractor for OpenAI Responses (`/v1/responses` HTTP & WS).
-
 use crate::wire::WireError;
 use crate::wire::anthropic::{
     BoundedPreviewBuffers, detect_non_cc_client_origin, extract_header_session_key,
@@ -562,7 +560,6 @@ impl<'de> Visitor<'de> for SingleResponsesPartFactsSeed<'_> {
                     }
                 }
                 _ => {
-                    // Skips `file_data` / audio base64 without retaining DOM!
                     let _ = map.next_value::<IgnoredAny>()?;
                 }
             }

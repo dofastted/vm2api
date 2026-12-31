@@ -1,9 +1,3 @@
-//! C4 Async Remote Image Materialization & Dimension Validation (`gateway-upstream`).
-//!
-//! Keeps `gateway-ir` and `gateway-sanitize` 100% pure in-memory / zero-IO while allowing
-//! outbound channels that require inline base64 images (or enforce dimension caps) to
-//! materialize `http://` / `https://` image URLs asynchronously before `AttemptDraft` creation.
-
 use crate::error::GatewayError;
 use base64::Engine;
 use compact_str::CompactString;
@@ -30,12 +24,6 @@ pub struct RemoteImageMaterializeOptions {
     pub max_dimension_px: u32,
     pub fetch_timeout: Duration,
     pub max_redirects: usize,
-    /// SSRF guard: rejects embedded credentials, zone IDs, `localhost`/`.local`/`.internal`/
-    /// `metadata.goog`/`.home.arpa` hostnames, loopback, RFC1918 private, link-local
-    /// (`169.254.0.0/16` / `fe80::/10`), site-local (`fec0::/10`), CGNAT (`100.64.0.0/10`),
-    /// `192.0.0.0/24`, `240.0.0.0/4`, ULA (`fc00::/7`), IPv4-mapped/compatible (`::ffff:0:0/96`,
-    /// `::/96`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), and 6to4 (`2002::/16`) IPs, and pins
-    /// the validated resolved `SocketAddr` on an isolated `no_proxy` + `Policy::none()` client.
     pub block_private_ips: bool,
 }
 
@@ -67,15 +55,10 @@ fn is_disallowed_ipv4(v4: Ipv4Addr) -> bool {
         || v4.is_broadcast()
         || v4.is_multicast()
         || v4.is_documentation()
-        // 0.0.0.0/8 ("this network")
         || oct[0] == 0
-        // 100.64.0.0/10 (Shared Address Space / CGNAT)
         || (oct[0] == 100 && (oct[1] & 0xC0) == 64)
-        // 192.0.0.0/24 (IETF protocol assignments)
         || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
-        // 198.18.0.0/15 (Benchmarking)
         || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
-        // 240.0.0.0/4 (Reserved for future use)
         || oct[0] >= 240
 }
 
@@ -89,14 +72,12 @@ fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
     }
     let segs = v6.segments();
     let lead_zero5 = segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0;
-    // ::/96 (unspecified ::, loopback ::1, and deprecated IPv4-compatible addresses)
     if lead_zero5 && segs[5] == 0 {
         if segs[6] == 0 && (segs[7] == 0 || segs[7] == 1) {
             return true;
         }
         return is_disallowed_ipv4(embedded_ipv4(segs[6], segs[7]));
     }
-    // ::ffff:0:0:0/96 (RFC 2765 / RFC 6145 SIIT IPv4-translated addresses)
     if segs[0] == 0
         && segs[1] == 0
         && segs[2] == 0
@@ -106,14 +87,13 @@ fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
     {
         return is_disallowed_ipv4(embedded_ipv4(segs[6], segs[7]));
     }
-    // RFC 5214 ISATAP interface identifier (`::0:5efe:w.x.y.z` or `::200:5efe:w.x.y.z`)
+    // RFC 5214 ISATAP (`::0:5efe:w.x.y.z` / `::200:5efe:w.x.y.z`)
     if (segs[4] & 0xFDFF) == 0
         && segs[5] == 0x5EFE
         && is_disallowed_ipv4(embedded_ipv4(segs[6], segs[7]))
     {
         return true;
     }
-    // 64:ff9b::/96 (NAT64 well-known prefix)
     if segs[0] == 0x0064
         && segs[1] == 0xFF9B
         && segs[2] == 0
@@ -123,15 +103,13 @@ fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
     {
         return is_disallowed_ipv4(embedded_ipv4(segs[6], segs[7]));
     }
-    // 64:ff9b:1::/48 (NAT64 local-use prefix)
     if segs[0] == 0x0064 && segs[1] == 0xFF9B && segs[2] == 0x0001 {
         return true;
     }
-    // 2002::/16 (6to4 embedding IPv4 in segments 1..=2)
     if segs[0] == 0x2002 {
         return is_disallowed_ipv4(embedded_ipv4(segs[1], segs[2]));
     }
-    // 2001:0000::/32 (RFC 4380 Teredo: server IPv4 in segments 2..=3, XOR-obfuscated client IPv4 in !segments 6..=7)
+    // RFC 4380 Teredo: server IPv4 in segs 2..=3, XOR-inverted client IPv4 in !segs 6..=7.
     if segs[0] == 0x2001 && segs[1] == 0x0000 {
         let server_v4 = embedded_ipv4(segs[2], segs[3]);
         let client_v4 = embedded_ipv4(!segs[6], !segs[7]);
@@ -142,17 +120,11 @@ fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
     v6.is_loopback()
         || v6.is_unspecified()
         || v6.is_multicast()
-        // 100::/64 (RFC 6666 Discard-Only Address Block)
         || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
-        // 2001:2::/48 (RFC 5180 Benchmarking)
         || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0)
-        // fc00::/7 (Unique Local Address)
         || (segs[0] & 0xFE00) == 0xFC00
-        // fe80::/10 (Link-Local Unicast)
         || (segs[0] & 0xFFC0) == 0xFE80
-        // fec0::/10 (Deprecated Site-Local)
         || (segs[0] & 0xFFC0) == 0xFEC0
-        // 2001:db8::/32 (Documentation)
         || (segs[0] == 0x2001 && segs[1] == 0x0DB8)
 }
 
@@ -313,7 +285,6 @@ async fn validate_remote_image_url_ssrf(
         .map(|(_, pinned)| pinned)
 }
 
-/// Validates PNG, JPEG, GIF, and WebP headers & dimensions without external C image libraries.
 pub fn validate_image_dimensions(
     bytes: &[u8],
     max_dimension_px: u32,
@@ -335,7 +306,6 @@ pub fn validate_image_dimensions(
 }
 
 fn inspect_image_header(bytes: &[u8]) -> Result<ImageMetadata, String> {
-    // 1. PNG: 8-byte signature + IHDR chunk at offset 8..24
     if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
         let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
         let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
@@ -346,7 +316,6 @@ fn inspect_image_header(bytes: &[u8]) -> Result<ImageMetadata, String> {
         });
     }
 
-    // 2. GIF87a / GIF89a: logical screen width/height at offset 6..10 (little-endian)
     if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
         let width = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
         let height = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
@@ -357,7 +326,6 @@ fn inspect_image_header(bytes: &[u8]) -> Result<ImageMetadata, String> {
         });
     }
 
-    // 3. WebP: RIFF....WEBP (VP8L needs >= 25 bytes; VP8 / VP8X need >= 30 bytes)
     if bytes.len() >= 25 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         let chunk = &bytes[12..16];
         if chunk == b"VP8X" && bytes.len() >= 30 {
@@ -396,7 +364,6 @@ fn inspect_image_header(bytes: &[u8]) -> Result<ImageMetadata, String> {
         }
     }
 
-    // 4. JPEG: FF D8 ... scan for SOF0..SOF3/SOF5..SOF7/SOF9..SOF11/SOF13..SOF15
     if bytes.len() >= 4 && bytes[0] == 0xff && bytes[1] == 0xd8 {
         let mut i = 2usize;
         while i + 8 < bytes.len() {
@@ -448,8 +415,6 @@ fn inspect_image_header(bytes: &[u8]) -> Result<ImageMetadata, String> {
     )
 }
 
-/// Fetches and validates remote HTTP(S) image URLs in `req.items`, replacing them in-place with
-/// base64 `MediaSource::Base64` payloads.
 pub async fn materialize_remote_image_sources(
     req: &mut NormalizedFlatRequest,
     client: &reqwest::Client,
@@ -501,8 +466,6 @@ fn is_allowed_remote_image_content_type(raw_ct: &str) -> bool {
         )
 }
 
-/// Fetches and validates a single remote HTTP(S) image URL using the SSRF-pinned client,
-/// redirect/timeout/20 MiB caps, and binary dimension checks, returning `(media_type, base64_data)`.
 pub async fn fetch_remote_image_base64(
     url: &str,
     opts: &RemoteImageMaterializeOptions,
@@ -656,7 +619,6 @@ pub async fn fetch_remote_image_base64(
     Ok((meta.media_type, b64))
 }
 
-/// Fetches and validates a remote HTTP(S) image URL and returns a canonical `data:<mime>;base64,...` URI.
 pub async fn fetch_remote_image_as_data_url(
     url: &str,
     opts: &RemoteImageMaterializeOptions,
@@ -694,7 +656,6 @@ mod tests {
 
     #[tokio::test]
     async fn rust_ssrf_single_violation_parity_and_dns_pinning() {
-        // Public baseline (including public embedded IPv4 forms) must remain allowed.
         for pub_ip in [
             "93.184.216.34",
             "8.8.8.8",
@@ -708,7 +669,6 @@ mod tests {
             assert!(!is_disallowed_remote_ip(ip), "expected public IP {pub_ip}");
         }
 
-        // Single-violation disallowed IPv4 & IPv6 classes (parity with Node remote-image-materialize.mjs).
         for blocked_ip in [
             "0.0.0.0",
             "0.1.2.3",
@@ -751,7 +711,6 @@ mod tests {
             );
         }
 
-        // Non-http(s) schemes.
         for bad_scheme in [
             "file:///etc/passwd",
             "ftp://93.184.216.34/a.png",
@@ -766,7 +725,6 @@ mod tests {
             );
         }
 
-        // Embedded credentials rejected regardless of block_private_ips.
         for cred_url in [
             "https://user:pass@93.184.216.34/a.png",
             "https://user@93.184.216.34/a.png",
@@ -783,7 +741,6 @@ mod tests {
             }
         }
 
-        // Disallowed hostnames (including metadata.goog, .home.arpa, trailing dot).
         for host in [
             "localhost",
             "sub.localhost",
@@ -804,7 +761,6 @@ mod tests {
             );
         }
 
-        // Literal public IP passes (returns None); newly-covered literal private/reserved IPs fail.
         assert_eq!(
             validate_remote_image_url_ssrf("https://93.184.216.34/a.png", true)
                 .await
@@ -829,7 +785,6 @@ mod tests {
             );
         }
 
-        // Multi-record DNS validation checks EVERY returned address and returns first public addr.
         assert!(validate_resolved_addrs("empty.example", []).is_err());
         assert!(
             validate_resolved_addrs(
@@ -858,9 +813,6 @@ mod tests {
             first
         );
 
-        // End-to-end DNS pinning & Policy::none() redirect isolation against real loopback socket.
-        // Uses RFC 6761 unresolvable `.invalid` hostname so success proves reqwest used the pinned
-        // SocketAddr instead of performing a second DNS resolution.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
@@ -914,7 +866,6 @@ mod tests {
             format!("host: rebind.invalid:{}", local_addr.port())
         );
 
-        // Trailing-dot hostname must also stay pinned to local_addr.
         let pinned_dot = PinnedHost {
             raw_host: "rebind.invalid.".to_owned(),
             clean_host: "rebind.invalid".to_owned(),
@@ -932,7 +883,6 @@ mod tests {
             .unwrap();
         assert_eq!(dot_resp.status().as_u16(), 200);
 
-        // Redirects are NEVER followed (Policy::none() stays on 302 without touching 169.254.169.254).
         let redir_resp = pinned_client
             .get(format!("http://rebind.invalid:{}/redir", local_addr.port()))
             .send()
@@ -941,7 +891,6 @@ mod tests {
         assert_eq!(redir_resp.status().as_u16(), 302);
         srv.abort();
 
-        // Public entrypoint rejects credentialed URL even with default reqwest::Client::new().
         let mut facts = RoutingFacts::new(WireProtocol::Gemini, "gemini-3.1-flash-image", false);
         facts.has_remote_images = true;
         let mut req = NormalizedFlatRequest::new(facts);
@@ -960,6 +909,7 @@ mod tests {
                 citations: None,
                 video_metadata: None,
                 media_resolution: None,
+                media_options: None,
             }),
             block_boundary: true,
             cache_ttl: None,
@@ -979,7 +929,6 @@ mod tests {
 
     #[tokio::test]
     async fn vp8l_short_webp_redirects_preflight_headers_and_case_insensitive_scheme() {
-        // 1. Minimal 26-byte valid 1x1 lossless VP8L WebP (< 30 bytes) must parse cleanly.
         let minimal_vp8l: [u8; 26] = [
             b'R', b'I', b'F', b'F', 18, 0, 0, 0, b'W', b'E', b'B', b'P', b'V', b'P', b'8', b'L', 6,
             0, 0, 0, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -988,18 +937,10 @@ mod tests {
         assert_eq!(meta.media_type, "image/webp");
         assert_eq!((meta.width, meta.height), (1, 1));
 
-        // VP8L without 0x2f signature byte must be rejected.
         let mut bad_vp8l = minimal_vp8l;
         bad_vp8l[20] = 0x00;
         assert!(validate_image_dimensions(&bad_vp8l, 8000).is_err());
 
-        // 2. Local test server covering:
-        //    - multi-hop relative redirect (/hop1 -> /hop2 -> 26B VP8L WebP)
-        //    - SSRF redirect (/ssrf -> http://169.254.169.254/latest/meta-data/)
-        //    - credentialed redirect (/cred -> http://user:pass@127.0.0.1/x.webp)
-        //    - redirect loop (/loop -> /loop)
-        //    - oversized Content-Length preflight (/oversize)
-        //    - non-image Content-Type preflight (/html)
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
@@ -1073,6 +1014,7 @@ mod tests {
                     citations: None,
                     video_metadata: None,
                     media_resolution: None,
+                    media_options: None,
                 }),
                 block_boundary: true,
                 cache_ttl: None,
@@ -1090,7 +1032,6 @@ mod tests {
         };
         let client = reqwest::Client::new();
 
-        // Uppercase + whitespace-padded scheme + 2-hop redirect + 26B VP8L WebP succeeds.
         let mut ok_req = make_req(format!("  HTTP://{addr}/hop1  "));
         assert!(ok_req.items[0].block.has_readonly_asset());
         let count = materialize_remote_image_sources(&mut ok_req, &client, &local_opts)
@@ -1110,14 +1051,12 @@ mod tests {
             other => panic!("expected Media block, got {other:?}"),
         }
 
-        // Credentialed redirect target is blocked even when block_private_ips=false!
         let mut cred_req = make_req(format!("http://{addr}/cred"));
         let cred_err = materialize_remote_image_sources(&mut cred_req, &client, &local_opts)
             .await
             .unwrap_err();
         assert!(cred_err.to_string().contains("embedded credentials"));
 
-        // Redirect loop stops at max_redirects (3).
         let mut loop_req = make_req(format!("http://{addr}/loop"));
         let loop_err = materialize_remote_image_sources(&mut loop_req, &client, &local_opts)
             .await
@@ -1128,7 +1067,6 @@ mod tests {
                 .contains("exceeded maximum redirect hops")
         );
 
-        // Oversized Content-Length and text/html Content-Type fail preflight immediately.
         let mut oversize_req = make_req(format!("http://{addr}/oversize"));
         let oversize_err =
             materialize_remote_image_sources(&mut oversize_req, &client, &local_opts)
@@ -1166,8 +1104,6 @@ mod tests {
             "expected UpstreamTimeout, got {slow_err:?}"
         );
 
-        // A fast 404 whose URL happens to contain `"timeout"` MUST remain a client 400 Proto error,
-        // never misclassified as `UpstreamTimeout` (504).
         let mut timeout_name_404 = make_req(format!("http://{addr}/timeout-404"));
         let err_404 = materialize_remote_image_sources(&mut timeout_name_404, &client, &slow_opts)
             .await
@@ -1182,28 +1118,22 @@ mod tests {
 
     #[test]
     fn ipv6_ssrf_guard_blocks_teredo_private_targets_and_rfc6666_rfc5180_blocks() {
-        // Teredo XOR-obfuscated client IPv4 = 127.0.0.1 (~0x7f00 = 0x80ff, ~0x0001 = 0xfffe)
         let teredo_loopback: Ipv6Addr = "2001:0000:4136:e378:8000:63bf:80ff:fffe".parse().unwrap();
         assert!(is_disallowed_ipv6(teredo_loopback));
 
-        // Teredo XOR-obfuscated client IPv4 = 169.254.169.254 (~0xa9fe = 0x5601)
         let teredo_imds: Ipv6Addr = "2001:0000:4136:e378:8000:63bf:5601:5601".parse().unwrap();
         assert!(is_disallowed_ipv6(teredo_imds));
 
-        // Teredo server IPv4 = 10.0.0.1 (0x0a00:0x0001) with public XOR client 8.8.8.8 (~0x0808 = 0xf7f7)
         let teredo_priv_srv: Ipv6Addr = "2001:0000:0a00:0001:8000:63bf:f7f7:f7f7".parse().unwrap();
         assert!(is_disallowed_ipv6(teredo_priv_srv));
 
-        // Teredo with public server 65.54.227.120 and public XOR client 8.8.8.8 remains allowed
         let teredo_public: Ipv6Addr = "2001:0000:4136:e378:8000:63bf:f7f7:f7f7".parse().unwrap();
         assert!(!is_disallowed_ipv6(teredo_public));
 
-        // RFC 6666 discard-only (100::/64) & RFC 5180 benchmarking (2001:2::/48)
         assert!(is_disallowed_ipv6("100::1".parse().unwrap()));
         assert!(is_disallowed_ipv6("2001:2::1".parse().unwrap()));
         assert!(!is_disallowed_ipv6("2606:4700:4700::1111".parse().unwrap()));
 
-        // SIIT IPv4-translated (`::ffff:0:w.x.y.z`) and ISATAP (`*:5efe:w.x.y.z`) private/loopback/IMDS targets
         assert!(is_disallowed_ipv6("::ffff:0:127.0.0.1".parse().unwrap()));
         assert!(is_disallowed_ipv6(
             "::ffff:0:169.254.169.254".parse().unwrap()
@@ -1221,7 +1151,6 @@ mod tests {
             "2001:470:1f06::200:5efe:93.184.216.34".parse().unwrap()
         ));
 
-        // JPEG `FF 00` byte-stuffing before SOF0 must not desynchronize dimension inspection.
         let jpeg_with_stuffed_ff00 = [
             0xff, 0xd8, 0xff, 0x00, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x20, 0x00, 0x40, 0x01,
             0x01, 0x11, 0x00, 0xff, 0xd9,

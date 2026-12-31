@@ -1,25 +1,16 @@
-//! What a Gemini panel handler answers: status, JSON body (none for a 304) and the headers the
-//! handler itself sets. The panel package adds CORS / security headers and serializes the body
-//! with its `json()` (the same `JSON.stringify` rules as Node).
-
 use serde_json::{Map, Value};
 
-/// `Cache-Control` every Gemini panel answer carries (`res.setHeader('Cache-Control', 'no-store')`,
-/// routes.mjs:3983), except the cached inventory (`private, no-cache`).
 pub const NO_STORE: &str = "no-store";
 pub const PRIVATE_NO_CACHE: &str = "private, no-cache";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanelAnswer {
     pub status: u16,
-    /// `None` only for a 304 Not Modified.
     pub body: Option<Value>,
-    /// Header names as Node sets them (`Cache-Control`, `ETag`, `X-Snapshot-Cache`).
     pub headers: Vec<(&'static str, String)>,
 }
 
 impl PanelAnswer {
-    /// `json(res, status, body)` after `Cache-Control: no-store`.
     pub fn json(status: u16, body: Value) -> Self {
         Self {
             status,
@@ -36,14 +27,12 @@ impl PanelAnswer {
             .map(|(_, v)| v.as_str())
     }
 
-    /// `res.setHeader(name, value)`: replaces an earlier value of the same header.
     pub fn set_header(&mut self, name: &'static str, value: String) {
         self.headers.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
         self.headers.push((name, value));
     }
 }
 
-/// `ok(data)` = `json(res, 200, { ok: true, data })`.
 pub fn ok(data: Value) -> PanelAnswer {
     let mut m = Map::new();
     m.insert("ok".into(), Value::Bool(true));
@@ -51,13 +40,10 @@ pub fn ok(data: Value) -> PanelAnswer {
     PanelAnswer::json(200, Value::Object(m))
 }
 
-/// `fail(status, code, message = code, extra = null)` =
-/// `json(res, status, { ok: false, error: { code, message, ...extra } })`.
 pub fn fail(status: u16, code: &str, message: &str) -> PanelAnswer {
     fail_with(status, code, message, None)
 }
 
-/// `fail(status, code)` (message defaults to the code).
 pub fn fail_code(status: u16, code: &str) -> PanelAnswer {
     fail_with(status, code, code, None)
 }
@@ -82,7 +68,6 @@ pub fn fail_with(
     PanelAnswer::json(status, Value::Object(m))
 }
 
-/// `json(res, 200, { ok: true, ...spread, data })` (config / usage-probe answers).
 pub fn ok_spread(spread: &Map<String, Value>, data: Value) -> PanelAnswer {
     let mut m = Map::new();
     m.insert("ok".into(), Value::Bool(true));
@@ -93,7 +78,6 @@ pub fn ok_spread(spread: &Map<String, Value>, data: Value) -> PanelAnswer {
     PanelAnswer::json(200, Value::Object(m))
 }
 
-/// Object literal helper: `obj([("a", v), ...])` keeps the insertion order JS would.
 pub fn obj<const N: usize>(entries: [(&str, Value); N]) -> Value {
     let mut m = Map::new();
     for (k, v) in entries {

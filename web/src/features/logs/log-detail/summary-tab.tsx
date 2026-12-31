@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link } from '@tanstack/react-router'
-import type { UsageLogRow } from '@/types/panel-usage-logs'
+import { canOpenPath } from '@/config/nav'
+import type { CooldownLogMeta, UsageLogRow } from '@/types/panel-usage-logs'
 import {
   AlertCircle,
   ArrowRight,
@@ -24,6 +25,7 @@ import {
 } from '@/lib/usage-format'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import {
   Tooltip,
   TooltipContent,
@@ -181,6 +183,102 @@ function isRiskAuditDetailKey(key: string) {
 
 function isCodexDegradedDetailKey(key: string) {
   return key.startsWith('codex_')
+}
+
+const COOLDOWN_DETAIL_KEYS = new Set([
+  'cooldown_source',
+  'cooldown_remaining_sec',
+  'cooldown_until',
+  'cooldown_until_ms',
+  'error_scope',
+])
+
+const COOLDOWN_SOURCE_LABELS: Record<string, string> = {
+  crag_local_gate: '槽位内核本地冷却门禁 (CRAG)',
+  principal_cooldown: '账号主冷却',
+}
+
+const COOLDOWN_SCOPE_LABELS: Record<string, string> = {
+  principal_cooldown: '账号主冷却（整号）',
+}
+
+function formatCooldownTimestamp(iso: string): string {
+  const ms = Date.parse(iso)
+  if (!Number.isFinite(ms)) return iso
+  const d = new Date(ms)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+function resolveCooldownMeta(
+  row: UsageLogRow,
+  success: boolean
+): CooldownLogMeta | null {
+  if (row.cooldown?.source) return row.cooldown
+  const rowDetails = row.errorDetails ?? null
+  const hasSignal = (d: UsageLogRow['errorDetails'] | null | undefined) =>
+    !!d &&
+    ((typeof d.cooldown_source === 'string' &&
+      d.cooldown_source.trim().length > 0) ||
+      d.error_scope === 'principal_cooldown')
+  const matchedAttempt = [...(row.providerChain ?? [])]
+    .reverse()
+    .find((item) => hasSignal(item.errorDetails))
+  const rowHas = hasSignal(rowDetails)
+  if (!rowHas && !matchedAttempt) return null
+
+  const aDetails = matchedAttempt?.errorDetails ?? null
+  const pickStr = (key: string): string | null => {
+    const rv = rowDetails?.[key]
+    if (typeof rv === 'string' && rv.trim()) return rv.trim()
+    const av = aDetails?.[key]
+    if (typeof av === 'string' && av.trim()) return av.trim()
+    return null
+  }
+  const pickPosNum = (key: string): number | null => {
+    for (const src of [rowDetails, aDetails]) {
+      const raw = src?.[key]
+      if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+        return Math.round(raw)
+      }
+      if (typeof raw === 'string' && raw.trim()) {
+        const parsed = Number(raw)
+        if (Number.isFinite(parsed) && parsed > 0) return Math.round(parsed)
+      }
+    }
+    return null
+  }
+  const scope = pickStr('error_scope')
+  const source =
+    pickStr('cooldown_source') ??
+    (scope === 'principal_cooldown' ? 'principal_cooldown' : null)
+  if (!source) return null
+
+  const remainingSec =
+    pickPosNum('cooldown_remaining_sec') ?? pickPosNum('retry_after_sec')
+  const rawUntil = pickStr('cooldown_until')
+  let until: string | null = null
+  let untilEstimated = false
+  if (rawUntil && Number.isFinite(Date.parse(rawUntil))) {
+    until = new Date(Date.parse(rawUntil)).toISOString()
+  } else if (remainingSec != null) {
+    const baseIso =
+      matchedAttempt?.completedAt ?? matchedAttempt?.startedAt ?? row.createdAt
+    const baseMs = Date.parse(baseIso)
+    if (Number.isFinite(baseMs)) {
+      until = new Date(baseMs + remainingSec * 1000).toISOString()
+      untilEstimated = true
+    }
+  }
+  return {
+    source,
+    scope,
+    remainingSec,
+    until,
+    untilEstimated,
+    attemptNumber: matchedAttempt?.attemptNumber ?? null,
+    switched: success || matchedAttempt?.action === 'switch',
+  }
 }
 
 const RISK_BUCKET_LABELS: Record<string, string> = {
@@ -407,15 +505,338 @@ function RiskAuditCard({
   )
 }
 
+type FailureAction =
+  | { label: string; to: '/vm/$id'; params: { id: string } }
+  | {
+      label: string
+      to: '/vm' | '/keys' | '/import' | '/risk'
+      search?: Record<string, string>
+    }
+
+type FailureViewer = {
+  role?: string | null
+  views?: readonly string[] | null
+} | null
+
+const CLIENT_API_KEY_AUTH_CODES = new Set([
+  'invalid_api_key',
+  'missing_api_key',
+  'auth_failed',
+])
+
+const UPSTREAM_CREDENTIAL_CODES = new Set([
+  'upstream_auth_error',
+  'oauth_need_reimport',
+  'oauth_refresh_failed',
+  'token_revoked',
+  'oauth_revoked',
+  'oauth_invalid_grant',
+  'invalid_grant',
+  'gemini_oauth_required',
+  'gemini_auth_failed',
+])
+
+const API_KEY_SCOPE_CODES = new Set([
+  'key_group_mismatch',
+  'api_key_model_not_allowed',
+])
+
+const API_KEY_QUOTA_CODES = new Set([
+  'api_key_quota_exhausted',
+  'quota_exhausted',
+])
+
+const API_KEY_RATE_CODES = new Set([
+  'api_key_rate_limit',
+  'api_key_concurrency_limit',
+  'user_concurrency_limit',
+])
+
+const RISK_BLOCK_CODES = new Set([
+  'distill_blocked',
+  'refusal_guard',
+  'content_filter_refusal',
+  'policy_blocked',
+  'sensitive_capture_blocked',
+  'sensitive_population_blocked',
+  'risk_tool_blocked',
+  'system_prompt_rewrite_blocked',
+  'gemini_content_rejected',
+])
+
+const CLIENT_RESTRICTED_CODES = new Set([
+  'claude_code_only',
+  'client_blocked',
+  'client_version_outdated',
+  'third_party_client',
+])
+
+const UPSTREAM_ACCOUNT_RESTRICTED_CODES = new Set([
+  'gemini_account_suspended',
+  'gemini_account_ineligible',
+  'gemini_location_unsupported',
+  'gemini_account_verification_required',
+  'account_disabled',
+  'account_suspended',
+])
+
+const ACCOUNT_QUOTA_CODES = new Set([
+  'quota_5h_safety',
+  'quota_7d_safety',
+  'quota_guard_request_too_large',
+  'usage_limit_reached',
+  'gemini_quota_exhausted',
+  'gemini_429_stop_loss',
+  'account_quota_exhausted',
+  'upstream_billing_required',
+])
+
+const ACCOUNT_RATE_LIMIT_CODES = new Set([
+  'upstream_rate_limit',
+  'rate_limit_error',
+  'rate_limit_exceeded',
+  'gateway_rate_limit',
+  'pool_rate_limited',
+  'daily_session_limit',
+  'hourly_session_limit',
+  'fable_requires_max',
+  'concurrency_limit',
+])
+
+const NO_ELIGIBLE_ACCOUNT_CODES = new Set([
+  'no_eligible_accounts',
+  'no_available_account',
+  'account_pool_exhausted',
+  'api_pool_exhausted',
+  'pool_unavailable',
+  'vm_pool_unavailable',
+  'agent_session_slot_unavailable',
+  'risk_route_unavailable',
+])
+
+const SLOT_BUSY_CODES = new Set([
+  'pool_overloaded',
+  'pool_wait_queue_full',
+  'pool_queue_timeout',
+  'pool_overload_cooldown',
+  'runtime_queue_full',
+  'runtime_queue_timeout',
+  'slot_busy',
+  'session_busy',
+  'session_in_flight',
+  'session_queue_full',
+  'session_queue_timeout',
+  'session_node_busy',
+])
+
+const UPSTREAM_OVERLOADED_CODES = new Set([
+  'server_overloaded',
+  'server_is_overloaded',
+  'overloaded_error',
+  'upstream_overloaded',
+  'provider_overloaded',
+])
+
+const SERVICE_UNAVAILABLE_CODES = new Set([
+  'auth_store_unavailable',
+  'image_transport_unavailable',
+  'quota_unavailable',
+  'storage_unavailable',
+  'scheduler_unavailable',
+  'codex_kernel_unavailable',
+  'gemini_host_unavailable',
+  'kernel_unavailable',
+  'restore_in_progress',
+  'wrap_connection_error',
+  'worker_process_exit',
+  'continuation_storage_error',
+  'tool_grant_storage_error',
+  'tool_grant_wal_error',
+])
+
+function resolveFailureGuidance(
+  row: UsageLogRow,
+  canLinkVm: boolean,
+  viewer: FailureViewer
+): { hint: string; actions: FailureAction[] } | null {
+  const code = String(row.errorCode || '')
+    .trim()
+    .toLowerCase()
+  const upstreamType = String(row.upstreamType || '')
+    .trim()
+    .toLowerCase()
+  const lookup = code || upstreamType
+  const status = row.statusCode ?? row.upstreamStatus ?? 0
+  const isGeminiVm = Boolean(
+    row.vmId && String(row.vmId).toLowerCase().startsWith('gemini:')
+  )
+  const vmTarget =
+    canLinkVm && row.vmId
+      ? { to: '/vm/$id' as const, params: { id: row.vmId } }
+      : isGeminiVm
+        ? { to: '/vm' as const, search: { platform: 'gemini' } }
+        : { to: '/vm' as const }
+
+  const canOpenVm = viewer ? canOpenPath(viewer.views, '/vm') : false
+  const canOpenKeys = viewer ? canOpenPath(viewer.views, '/keys') : false
+  const canOpenRisk = viewer ? canOpenPath(viewer.views, '/risk') : false
+  const canImportAccount = Boolean(
+    viewer?.role === 'admin' && canOpenPath(viewer.views, '/import')
+  )
+
+  if (CLIENT_API_KEY_AUTH_CODES.has(lookup)) {
+    return {
+      hint: '客户端携带的 API 密钥缺失或无效，请核对客户端配置并前往密钥页确认。',
+      actions: canOpenKeys ? [{ label: '检查密钥', to: '/keys' }] : [],
+    }
+  }
+  if (lookup === 'api_key_disabled') {
+    return {
+      hint: '该 API 密钥已被停用，请前往密钥页重新启用或更换密钥。',
+      actions: canOpenKeys ? [{ label: '管理密钥', to: '/keys' }] : [],
+    }
+  }
+  if (lookup === 'api_key_expired') {
+    return {
+      hint: '该 API 密钥已过期，请前往密钥页延长有效期或创建新密钥。',
+      actions: canOpenKeys ? [{ label: '管理密钥', to: '/keys' }] : [],
+    }
+  }
+  if (API_KEY_SCOPE_CODES.has(lookup)) {
+    return {
+      hint: '当前 API 密钥的可用范围或允许模型不包含此请求，请调整密钥范围设置。',
+      actions: canOpenKeys ? [{ label: '检查密钥范围', to: '/keys' }] : [],
+    }
+  }
+  if (API_KEY_QUOTA_CODES.has(lookup)) {
+    return {
+      hint: '该 API 密钥自身额度已用完，请前往密钥页调整额度或更换密钥。',
+      actions: canOpenKeys ? [{ label: '调整密钥额度', to: '/keys' }] : [],
+    }
+  }
+  if (API_KEY_RATE_CODES.has(lookup)) {
+    return {
+      hint: '该 API 密钥触发了自身的速率或并发限制，可稍后重试或前往密钥页调高限额。',
+      actions: canOpenKeys ? [{ label: '调整密钥限额', to: '/keys' }] : [],
+    }
+  }
+  if (RISK_BLOCK_CODES.has(lookup)) {
+    return {
+      hint: '请求被风控或内容安全策略拦截，并非密钥范围问题，请查看下方裁决详情。',
+      actions: canOpenRisk ? [{ label: '查看风控规则', to: '/risk' }] : [],
+    }
+  }
+  if (CLIENT_RESTRICTED_CODES.has(lookup)) {
+    return {
+      hint: '当前客户端类型或版本受策略限制，请升级或更换受支持的客户端。',
+      actions: [],
+    }
+  }
+  if (UPSTREAM_CREDENTIAL_CODES.has(lookup)) {
+    return {
+      hint: '上游账号凭证已失效或被撤销，请前往对应槽位重新授权或更换账号。',
+      actions: canOpenVm ? [{ label: '前往槽位重新授权', ...vmTarget }] : [],
+    }
+  }
+  if (UPSTREAM_ACCOUNT_RESTRICTED_CODES.has(lookup)) {
+    return {
+      hint: '上游账号受限、停用或需要验证，请前往槽位查看详情并处理。',
+      actions: canOpenVm ? [{ label: '查看槽位状态', ...vmTarget }] : [],
+    }
+  }
+  if (ACCOUNT_QUOTA_CODES.has(lookup)) {
+    const actions: FailureAction[] = []
+    if (canOpenVm) actions.push({ label: '查看槽位额度', ...vmTarget })
+    if (canImportAccount) {
+      actions.push({
+        label: '导入新账号',
+        to: '/import',
+        search: { tab: 'account' },
+      })
+    }
+    return {
+      hint: '上游账号触发额度上限或安全闸门，请查看槽位额度并等待重置，或增配账号分流。',
+      actions,
+    }
+  }
+  if (ACCOUNT_RATE_LIMIT_CODES.has(lookup)) {
+    const actions: FailureAction[] = []
+    if (canOpenVm) actions.push({ label: '查看槽位额度', ...vmTarget })
+    if (canImportAccount) {
+      actions.push({
+        label: '导入新账号',
+        to: '/import',
+        search: { tab: 'account' },
+      })
+    }
+    return {
+      hint: '账号或分组池触发速率或会话限制，处于冷却窗口内，可稍后重试或查看槽位状态。',
+      actions,
+    }
+  }
+  if (NO_ELIGIBLE_ACCOUNT_CODES.has(lookup)) {
+    const actions: FailureAction[] = []
+    if (canOpenVm) actions.push({ label: '查看虚拟机状态', to: '/vm' })
+    if (canImportAccount) {
+      actions.push({
+        label: '导入新账号',
+        to: '/import',
+        search: { tab: 'account' },
+      })
+    }
+    return {
+      hint: '当前没有可调度的空闲账号（可能已满载、限流或未开启调度）。',
+      actions,
+    }
+  }
+  if (SLOT_BUSY_CODES.has(lookup)) {
+    return {
+      hint: '账号槽位并发已满或排队超时，可稍后重试或检查槽位负载。',
+      actions: canOpenVm ? [{ label: '查看虚拟机状态', to: '/vm' }] : [],
+    }
+  }
+  if (UPSTREAM_OVERLOADED_CODES.has(lookup)) {
+    return {
+      hint: '上游服务当前负载过高，属于临时性波动，请稍后重试。',
+      actions: [],
+    }
+  }
+  if (SERVICE_UNAVAILABLE_CODES.has(lookup)) {
+    return {
+      hint: '网关或宿主内部服务暂时不可用，属于服务自身故障而非缺少账号，请稍后重试或排查服务端状态。',
+      actions: [],
+    }
+  }
+  if (
+    status === 401 &&
+    row.vmId &&
+    (!lookup || row.errorClass === 'credential')
+  ) {
+    return {
+      hint: '上游账号凭证已失效或被撤销，请前往对应槽位重新授权或更换账号。',
+      actions: canOpenVm ? [{ label: '前往槽位重新授权', ...vmTarget }] : [],
+    }
+  }
+  if (status === 401 && !row.vmId && row.errorClass === 'auth') {
+    return {
+      hint: '客户端携带的 API 密钥缺失或无效，请核对客户端配置并前往密钥页确认。',
+      actions: canOpenKeys ? [{ label: '检查密钥', to: '/keys' }] : [],
+    }
+  }
+  return null
+}
+
 /** 「概览」：hub SummaryTab 的各区块，按 vm2api 实有字段取舍。 */
 export function SummaryTab({
   row,
   scrollToRedirect,
   codexSignal,
+  viewer = null,
 }: {
   row: UsageLogRow
   scrollToRedirect: boolean
   codexSignal?: CodexSignalSnapshot | null
+  viewer?: FailureViewer
 }) {
   const [cacheTipOpen, setCacheTipOpen] = useState(false)
   const [mismatchTipOpen, setMismatchTipOpen] = useState(false)
@@ -459,10 +880,12 @@ export function SummaryTab({
   )
   const cacheRate = actualCacheRate(row)
   const totalCost = row.actualCostUsd
+  const cooldown = resolveCooldownMeta(row, success)
   const visibleErrorDetails = Object.entries(row.errorDetails || {}).filter(
     ([key]) =>
       !isRiskAuditDetailKey(key) &&
       !isCodexDegradedDetailKey(key) &&
+      !(cooldown && COOLDOWN_DETAIL_KEYS.has(key)) &&
       !(
         key === 'gemini_lineage_telemetry' &&
         success &&
@@ -509,6 +932,103 @@ export function SummaryTab({
                 : null,
           }
         : null
+
+  const isFailure = !inFlight && (!success || committedFailure)
+  const failureGuidance = isFailure
+    ? resolveFailureGuidance(row, canLinkVm, viewer)
+    : null
+  const hasErrorBlock = Boolean(
+    row.errorMessage ||
+    row.errorCode ||
+    row.upstreamType ||
+    visibleErrorDetails.length > 0 ||
+    failureGuidance
+  )
+  const showBillingCard =
+    !image &&
+    row.actualCostUsd != null &&
+    !(isFailure && totalTokens === 0 && Number(row.actualCostUsd) === 0)
+
+  const errorBlock = hasErrorBlock ? (
+    <div className='space-y-2'>
+      <SectionTitle icon={AlertCircle} color='text-rose-600'>
+        错误信息
+      </SectionTitle>
+      <div className='space-y-2.5 rounded-lg border bg-rose-50 p-3 dark:bg-rose-950/20'>
+        {failureGuidance ? (
+          <div className='flex flex-wrap items-center justify-between gap-2 rounded-md border border-rose-200/80 bg-background/80 px-3 py-2 text-xs dark:border-rose-800/70'>
+            <span className='min-w-0 flex-1 text-foreground'>
+              {failureGuidance.hint}
+            </span>
+            {failureGuidance.actions.length > 0 ? (
+              <div className='flex flex-wrap items-center gap-1.5'>
+                {failureGuidance.actions.map((action) => (
+                  <Button
+                    key={action.label}
+                    asChild
+                    size='sm'
+                    variant='outline'
+                  >
+                    {'params' in action ? (
+                      <Link to={action.to} params={action.params}>
+                        {action.label}
+                        <ArrowRight className='size-3.5' aria-hidden='true' />
+                      </Link>
+                    ) : (
+                      <Link to={action.to} search={action.search}>
+                        {action.label}
+                        <ArrowRight className='size-3.5' aria-hidden='true' />
+                      </Link>
+                    )}
+                  </Button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+        {row.errorCode || row.upstreamType || row.errorOwner ? (
+          <div className='flex flex-wrap gap-1'>
+            {row.errorCode ? (
+              <Badge variant='outline' className='font-mono text-[10px]'>
+                {row.errorCode}
+              </Badge>
+            ) : null}
+            {row.upstreamType && row.upstreamType !== row.errorCode ? (
+              <Badge variant='outline' className='font-mono text-[10px]'>
+                {row.upstreamType}
+              </Badge>
+            ) : null}
+            {row.errorOwner ? (
+              <Badge variant='outline' className='text-[10px]'>
+                归属 {row.errorOwner}
+              </Badge>
+            ) : null}
+          </div>
+        ) : null}
+        {row.errorMessage ? (
+          <p className='font-mono text-xs break-words whitespace-pre-wrap text-rose-800 dark:text-rose-200'>
+            {row.errorMessage}
+          </p>
+        ) : null}
+        {visibleErrorDetails.length > 0 ? (
+          <div className='flex flex-wrap gap-1.5 border-t border-rose-200/70 pt-2 dark:border-rose-800/60'>
+            {visibleErrorDetails.map(([key, value]) => (
+              <Badge
+                key={key}
+                variant='outline'
+                className='max-w-full font-mono text-[10px] break-all whitespace-normal'
+              >
+                {key}=
+                {typeof value === 'object' && value !== null
+                  ? JSON.stringify(value)
+                  : String(value)}
+              </Badge>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  ) : null
 
   useEffect(() => {
     if (!scrollToRedirect) return
@@ -635,6 +1155,8 @@ export function SummaryTab({
           ) : null}
         </div>
       </div>
+
+      {isFailure ? errorBlock : null}
 
       {row.actualCostUsd != null ||
       totalTokens > 0 ||
@@ -925,7 +1447,7 @@ export function SummaryTab({
             </BillingRow>
           </div>
         </div>
-      ) : row.actualCostUsd != null ? (
+      ) : showBillingCard ? (
         <div className='space-y-2'>
           <SectionTitle icon={DollarSign} color='text-emerald-600'>
             计费信息
@@ -1199,58 +1721,80 @@ export function SummaryTab({
         </div>
       ) : null}
 
-      {row.errorMessage ||
-      row.errorCode ||
-      row.upstreamType ||
-      visibleErrorDetails.length > 0 ? (
-        <div className='space-y-2'>
-          <SectionTitle icon={AlertCircle} color='text-rose-600'>
-            错误信息
+      {cooldown ? (
+        <div className='space-y-2' data-slot='cooldown-summary-card'>
+          <SectionTitle
+            icon={Clock}
+            color={cooldown.switched ? 'text-amber-600' : 'text-rose-600'}
+          >
+            {cooldown.switched
+              ? '本地冷却命中（已尝试改派）'
+              : '本地冷却拒绝（未发往上游）'}
           </SectionTitle>
-          <div className='space-y-2 rounded-lg border bg-rose-50 p-3 dark:bg-rose-950/20'>
-            {row.errorCode || row.upstreamType || row.errorOwner ? (
-              <div className='flex flex-wrap gap-1'>
-                {row.errorCode ? (
-                  <Badge variant='outline' className='font-mono text-[10px]'>
-                    {row.errorCode}
-                  </Badge>
-                ) : null}
-                {row.upstreamType && row.upstreamType !== row.errorCode ? (
-                  <Badge variant='outline' className='font-mono text-[10px]'>
-                    {row.upstreamType}
-                  </Badge>
-                ) : null}
-                {row.errorOwner ? (
-                  <Badge variant='outline' className='text-[10px]'>
-                    归属 {row.errorOwner}
-                  </Badge>
-                ) : null}
-              </div>
-            ) : null}
-            {row.errorMessage ? (
-              <p className='font-mono text-xs break-words whitespace-pre-wrap text-rose-800 dark:text-rose-200'>
-                {row.errorMessage}
+          <div
+            className={cn(
+              'space-y-2 rounded-lg border p-3 text-xs',
+              cooldown.switched
+                ? 'border-amber-500/35 bg-amber-50/70 dark:bg-amber-950/20'
+                : 'border-rose-300/80 bg-rose-50/70 dark:border-rose-800/70 dark:bg-rose-950/20'
+            )}
+          >
+            <div className='flex flex-wrap items-center gap-1.5'>
+              <Badge
+                variant='outline'
+                className='text-[11px] font-medium'
+                data-slot='cooldown-source-badge'
+              >
+                来源：
+                {COOLDOWN_SOURCE_LABELS[cooldown.source] ?? cooldown.source}
+              </Badge>
+              <Badge variant='outline' className='font-mono text-[10px]'>
+                {cooldown.source}
+              </Badge>
+              {cooldown.scope ? (
+                <Badge variant='outline' className='text-[11px]'>
+                  作用域：
+                  {COOLDOWN_SCOPE_LABELS[cooldown.scope] ?? cooldown.scope}
+                </Badge>
+              ) : null}
+              {cooldown.attemptNumber != null ? (
+                <Badge variant='outline' className='font-mono text-[10px]'>
+                  尝试 #{cooldown.attemptNumber}
+                </Badge>
+              ) : null}
+            </div>
+            <div className='space-y-1.5 pt-0.5'>
+              {cooldown.until ? (
+                <BillingRow label='冷却截止时间'>
+                  <span data-slot='cooldown-until-value' title={cooldown.until}>
+                    {formatCooldownTimestamp(cooldown.until)}
+                  </span>
+                  <span className='ml-2 text-[11px] text-muted-foreground'>
+                    ({cooldown.until}
+                    {cooldown.untilEstimated ? ' · 按剩余时长推算' : ''})
+                  </span>
+                </BillingRow>
+              ) : null}
+              {cooldown.remainingSec != null ? (
+                <BillingRow label='触发时剩余冷却'>
+                  <span data-slot='cooldown-remaining-value'>
+                    {formatDuration(cooldown.remainingSec * 1000)} (
+                    {cooldown.remainingSec}s)
+                  </span>
+                </BillingRow>
+              ) : null}
+            </div>
+            {cooldown.source === 'crag_local_gate' ? (
+              <p className='text-[11px] text-muted-foreground'>
+                本次 429
+                由槽位内核本地冷却门禁直接返回，请求未发往上游；冷却窗口源自该账号此前触发的上游限流。
               </p>
-            ) : null}
-            {visibleErrorDetails.length > 0 ? (
-              <div className='flex flex-wrap gap-1.5 border-t border-rose-200/70 pt-2 dark:border-rose-800/60'>
-                {visibleErrorDetails.map(([key, value]) => (
-                  <Badge
-                    key={key}
-                    variant='outline'
-                    className='max-w-full font-mono text-[10px] break-all whitespace-normal'
-                  >
-                    {key}=
-                    {typeof value === 'object' && value !== null
-                      ? JSON.stringify(value)
-                      : String(value)}
-                  </Badge>
-                ))}
-              </div>
             ) : null}
           </div>
         </div>
       ) : null}
+
+      {!isFailure ? errorBlock : null}
       <RiskAuditCard row={row} foreignSession={foreignSession} />
       {row.jevState ? (
         <div className='space-y-2'>

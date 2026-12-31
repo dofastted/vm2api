@@ -1,5 +1,3 @@
-//! Prompt-caching breakpoint budget conservation, monotonic TTL repair, and rolling cache placement.
-
 use super::system_prompt::build_cc_2_1_337_minimal_official_blocks;
 use gateway_ir::{CacheControlMark, CacheTtl};
 use gateway_proto::estimate_calibrated_text_tokens;
@@ -56,9 +54,7 @@ fn has_tail_message_breakpoint(messages: &[Value], tail_window: usize) -> bool {
         .any(|&idx| wire_msg_has_cache_control(&messages[idx]))
 }
 
-/// Carry a dropped block/directive's `cache_control` backward onto the immediately preceding
-/// cacheable non-thinking block in `out_messages` (skipping pure-control turns and thinking
-/// blocks, stripping `scope: "global"`, and preserving any existing `cache_control`).
+/// Carries a dropped block's `cache_control` back onto the preceding cacheable non-thinking block (stripping `scope: "global"`).
 pub(super) fn attach_carried_breakpoint_to_out_messages(
     out_messages: &mut [Value],
     mark: &CacheControlMark,
@@ -96,9 +92,6 @@ pub(super) fn attach_carried_breakpoint_to_out_messages(
     false
 }
 
-/// Extracts and sanitizes CC 2.1.328+ top-level automatic `body.cache_control` from
-/// `draft.passthrough().extra_fields`, keeping only legal ephemeral fields (`type`, optional `ttl`)
-/// and capping `1h` to `5m` when `extended-cache-ttl` is disabled or `default_ttl == FiveMin`.
 pub(super) fn extract_sanitized_top_level_cache_control(
     extra: &BTreeMap<String, Value>,
     default_ttl: CacheTtl,
@@ -129,10 +122,6 @@ pub(super) fn extract_sanitized_top_level_cache_control(
     Some(Value::Object(out))
 }
 
-/// Applies CC `2.1.337` rolling breakpoint #3 (`messages[1]` on Turn 1 -> `messages[last]` on
-/// Turn 2+, `root-cwd-turn2.json:147,188`) and enforces Anthropic's global `<= 4` breakpoint
-/// ceiling and monotonic TTL invariant (`1h` may never follow `5m`) across
-/// `tools -> system -> messages -> top-level cache_control`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_cc_2_1_337_rolling_cache_and_repair(
     tools: &mut Option<Vec<Value>>,
@@ -187,14 +176,7 @@ pub(super) fn apply_cc_2_1_337_rolling_cache_and_repair(
         4
     };
 
-    // Rolling breakpoint #3 for third-party / fixed `2.1.337` layout:
-    // - When spare breakpoint budget remains (`< 4`, accounting for CRAG-injected `system`
-    //   breakpoints when `payload.system` is omitted), stamp the rolling breakpoint.
-    // - Tail-coverage guard (#4195 Invariant 3): on multi-turn conversations without top-level
-    //   automatic caching, if the tail window (last 2 stampable messages) has NO breakpoint
-    //   (even if earlier messages/tools filled the budget), still stamp the tail cacheable
-    //   non-thinking block so priority eviction below preserves the active tail and evicts
-    //   stale/injected breakpoints first.
+    // On multi-turn requests without top-level caching, stamp the tail window so priority eviction keeps the active tail.
     let tail_uncovered_multi_turn = is_multi_turn
         && !is_official_cc_inbound
         && top_level_cache_control.is_none()
@@ -211,10 +193,7 @@ pub(super) fn apply_cc_2_1_337_rolling_cache_and_repair(
         let target_idx = if is_multi_turn {
             messages.iter().rposition(is_stampable_wire_msg)
         } else {
-            // Turn 1: ensure breakpoint #3 sits on `messages[1]` when already populated.
-            // Never fall back to stamping `messages[0]` when `messages[1]` is a pure-control
-            // `role: "system"` turn awaiting CRAG `# Environment` rebuild, or when CRAG owns
-            // Turn-1 `system` / `# Environment` injection (`system_is_gateway_injected && system.is_none()`).
+            // Turn 1: never fall back to `messages[0]` while `messages[1]` awaits CRAG `# Environment` rebuild.
             let awaiting_crag_env =
                 delegated_system || messages.get(1).is_some_and(is_pure_control_wire_msg);
             (!awaiting_crag_env).then_some(usize::from(messages.len() > 1))
@@ -253,7 +232,6 @@ pub(super) fn apply_cc_2_1_337_rolling_cache_and_repair(
         }
     }
 
-    // Sanitize illegal placements (`thinking`, `redacted_thinking`, `defer_loading`, non-system `global`).
     if let Some(tool_arr) = tools.as_mut() {
         for t in tool_arr.iter_mut() {
             if let Some(obj) = t.as_object_mut() {
@@ -299,7 +277,6 @@ pub(super) fn apply_cc_2_1_337_rolling_cache_and_repair(
         }
     }
 
-    // Enforce global `<= 4` breakpoint limit across `tools -> system -> messages -> top-level`.
     #[derive(Clone, Copy)]
     enum Loc {
         Tool(usize),
@@ -366,8 +343,7 @@ pub(super) fn apply_cc_2_1_337_rolling_cache_and_repair(
         }
         let mut drop_order = Vec::new();
         if system_is_gateway_injected {
-            // Evict gateway-injected system breakpoints (dynamic `system[3]` before static
-            // `system[2]`, matching CRAG V6 `wire.rs` SSOT) before dropping caller breakpoints.
+            // Evict gateway-injected system breakpoints (dynamic `system[3]` before static `system[2]`) before caller breakpoints.
             sys_locs.reverse();
             drop_order.extend(sys_locs);
             drop_order.extend(stale_msgs);
@@ -419,8 +395,7 @@ pub(super) fn apply_cc_2_1_337_rolling_cache_and_repair(
         }
     }
 
-    // Enforce monotonic TTL (`1h` -> `5m` allowed; `5m` -> `1h` forbidden) across
-    // `tools -> system -> messages -> top-level`.
+    // Monotonic TTL invariant (`1h -> 5m` allowed; `5m -> 1h` forbidden) across `tools -> system -> messages -> top-level`.
     let surviving = collect_locs(tools, system, messages, top_level_cache_control);
     let mut saw_short_ttl = false;
     for loc in surviving {

@@ -698,7 +698,11 @@ pub(super) fn collect_import_candidates<'a>(
                         .and_then(Value::as_str)
                         .map(|s| s.trim().to_ascii_lowercase())
                         .unwrap_or_default();
-                    if !provider.is_empty() && provider != "openai" && provider != "codex" {
+                    if !provider.is_empty()
+                        && provider != "openai"
+                        && provider != "codex"
+                        && provider != "chatgpt"
+                    {
                         continue;
                     }
                     if let Some(nested_doc) = eobj
@@ -1419,7 +1423,7 @@ impl GatewaySlotCredRuntime {
         topology_resync(self.resync_wake.as_ref(), &self.gateway_store, reason);
     }
 
-    pub(super) fn siwc(&self) -> SiwcRuntime {
+    pub(crate) fn siwc(&self) -> SiwcRuntime {
         SiwcRuntime {
             project_root: self.project_root.clone(),
             vm_store: Arc::clone(&self.vm_store),
@@ -3187,6 +3191,158 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
 
         self.refresh_per_slot(vm_id, vm).await
     }
+
+    async fn draft_exchange_codex(
+        &self,
+        draft_scope_id: &str,
+        session_id: &str,
+        code: &str,
+        proxy_url: &str,
+    ) -> Result<Value, CodexCredError> {
+        let now_ms = CpRoutesState::now_ms();
+        let session = {
+            let mut guard = self.pkce_sessions.lock();
+            guard.retain(|_, s| now_ms <= s.expires_at_ms);
+            guard.get(session_id).cloned()
+        }
+        .ok_or_else(|| {
+            CodexCredError::new(
+                400,
+                "session_expired",
+                "授权会话不存在或已过期，请重新生成授权链接",
+            )
+        })?;
+        if session.vm_id != draft_scope_id {
+            return Err(CodexCredError::new(
+                400,
+                "session_vm_mismatch",
+                "授权会话与当前草稿不匹配",
+            ));
+        }
+        let (parsed_code, parsed_state) = parse_codex_oauth_callback(code);
+        if parsed_code.is_empty() {
+            return Err(CodexCredError::new(
+                400,
+                "code_required",
+                "请粘贴 Codex 回调 URL 或授权码",
+            ));
+        }
+        if !parsed_state.is_empty() && parsed_state != session.state {
+            return Err(CodexCredError::new(
+                400,
+                "state_mismatch",
+                "回调 state 与授权会话不匹配",
+            ));
+        }
+        let effective_px = (!proxy_url.trim().is_empty()).then(|| proxy_url.trim());
+        let routing_cur = self.routing.current();
+        let ua = codex_user_agent_override(&routing_cur);
+        let client = self
+            .build_http_client(effective_px, Duration::from_secs(20))
+            .map_err(|e| CodexCredError::new(502, "exchange_failed", e))?;
+        let token_url = self.resolved_token_url();
+        let form = [
+            ("grant_type", "authorization_code"),
+            ("client_id", CODEX_OAUTH_CLIENT_ID),
+            ("code", parsed_code.as_str()),
+            ("redirect_uri", CODEX_OAUTH_REDIRECT_URI),
+            ("code_verifier", session.code_verifier.as_str()),
+        ];
+        let resp = client
+            .post(&token_url)
+            .header("accept", "application/json")
+            .header(
+                "user-agent",
+                ua.as_deref().unwrap_or(CODEX_DEFAULT_USER_AGENT),
+            )
+            .form(&form)
+            .send()
+            .await
+            .map_err(|_| {
+                CodexCredError::new(
+                    502,
+                    "exchange_failed",
+                    "Codex OAuth 换票失败，请重新生成授权链接",
+                )
+            })?;
+        let status = resp.status().as_u16();
+        let payload: Value = resp.json().await.unwrap_or(Value::Null);
+        if status >= 400 {
+            return Err(CodexCredError::new(
+                502,
+                "exchange_failed",
+                "Codex OAuth 换票失败，请重新生成授权链接",
+            ));
+        }
+        let access_token = payload
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if access_token.is_empty() {
+            return Err(CodexCredError::new(
+                502,
+                "exchange_empty",
+                "Codex OAuth 返回空 access_token",
+            ));
+        }
+        let refresh_token = payload
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let id_token = payload
+            .get("id_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let expires_at = payload
+            .get("expires_in")
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .map(|s| CpRoutesState::now_ms() + (s * 1000.0) as i64);
+
+        self.pkce_sessions.lock().remove(session_id);
+        let id_claims = decode_openai_jwt_full(id_token);
+        let access_claims = decode_openai_jwt_full(access_token);
+        let email = id_claims.email.or(access_claims.email);
+        let chatgpt_account_id = id_claims
+            .chatgpt_account_id
+            .or(access_claims.chatgpt_account_id);
+        let plan_type = if id_claims.has_plan_type {
+            id_claims.chatgpt_plan_type
+        } else {
+            access_claims.chatgpt_plan_type
+        };
+        let sub_until = if id_claims.has_active_until {
+            id_claims.chatgpt_subscription_active_until
+        } else {
+            access_claims.chatgpt_subscription_active_until
+        };
+        let token_expires_at = expires_at
+            .or(access_claims.expires_at_ms)
+            .or(id_claims.expires_at_ms);
+
+        Ok(json!({
+            "tokens_json": {
+                "tokens": {
+                    "access_token": access_token,
+                    "refresh_token": refresh_token,
+                    "id_token": id_token,
+                },
+                "expires_at": token_expires_at,
+            },
+            "profile": {
+                "email": email,
+                "chatgpt_account_id": chatgpt_account_id,
+                "chatgpt_plan_type": plan_type,
+                "plan_type": plan_type,
+                "chatgpt_subscription_active_until": sub_until,
+                "has_refresh": !refresh_token.is_empty(),
+                "token_expires_at": token_expires_at,
+            }
+        }))
+    }
 }
 
 impl GatewaySlotCredRuntime {
@@ -4044,6 +4200,38 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, "too_many_accounts");
+
+        // Multi-document paste (NDJSON) and provider="chatgpt" exports are recognized cleanly.
+        let mut chatgpt_acct = batch_account("cgpt@x.io", "acct-cgpt", far, "rt-cgpt");
+        chatgpt_acct["provider"] = json!("chatgpt");
+        let ndjson = format!(
+            "{}\n{}",
+            batch_account("nd1@x.io", "acct-nd1", far, "rt-nd1"),
+            chatgpt_acct
+        );
+        let nd_out = rt
+            .codex_batch_preview(&json!({ "files": [{ "name": "粘贴内容", "text": ndjson }] }))
+            .await
+            .unwrap();
+        let nd_rows: Vec<(&str, &str, Option<&str>)> = nd_out["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["pointer"].as_str().unwrap(),
+                    i["status"].as_str().unwrap(),
+                    i["email"].as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            nd_rows,
+            vec![
+                ("/__ndjson/0", "ready", Some("nd1@x.io")),
+                ("/__ndjson/1", "ready", Some("cgpt@x.io")),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

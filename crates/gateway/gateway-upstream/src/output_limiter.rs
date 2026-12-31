@@ -1,16 +1,3 @@
-//! Downstream client-facing `stop_sequences` and `max_tokens` enforcement for
-//! `CcNativeCrag` / `CcNativeShm` channels.
-//!
-//! Under strict official Claude Code `2.1.337` CLI outbound reconstruction (Plan A),
-//! the gateway intentionally strips `stop_sequences` and normalizes `max_tokens` to
-//! the model's official CLI baseline (`128000` / `64000` / `32000`) on the wire to
-//! Anthropic. This module enforces the caller's requested `stop_sequences` (exact
-//! cross-chunk UTF-8 substring truncation) and smaller `max_tokens` cap on the
-//! restored downstream [`FlatStreamEvent`] stream so all inbound protocols
-//! (Anthropic, OpenAI Chat, OpenAI Responses, Gemini; streaming & non-streaming)
-//! observe native `stop_reason` (`"stop_sequence"` / `"max_tokens"`) semantics while
-//! aborting the upstream CRAG stream immediately to avoid wasted tokens.
-
 use compact_str::CompactString;
 use gateway_ir::{FlatStopReason, FlatStreamEvent, FlatUsage};
 
@@ -30,9 +17,6 @@ pub struct ClientOutputLimiter {
 }
 
 impl ClientOutputLimiter {
-    /// Constructs a limiter when the caller supplied non-empty `stop_sequences` or
-    /// an explicit `max_tokens` strictly smaller than the outbound CLI baseline.
-    /// Returns `None` when neither guard is needed (keeping the zero-copy fast path).
     pub fn new(
         raw_stop_sequences: &[String],
         requested_max_tokens: Option<u32>,
@@ -86,9 +70,6 @@ impl ClientOutputLimiter {
         }
     }
 
-    /// Processes a single restored downstream event, appending zero or more output
-    /// events into `out`. Once [`Self::is_triggered`] becomes `true`, all subsequent
-    /// upstream events are ignored and the caller should abort the upstream stream.
     pub fn push_event(&mut self, event: FlatStreamEvent, out: &mut Vec<FlatStreamEvent>) {
         if self.triggered {
             return;
@@ -252,7 +233,6 @@ impl ClientOutputLimiter {
         }
     }
 
-    /// Flushes any remaining stop-sequence lookahead buffer at clean stream EOF.
     pub fn flush_eof(&mut self, out: &mut Vec<FlatStreamEvent>) {
         if self.triggered {
             return;
@@ -428,8 +408,6 @@ impl ClientOutputLimiter {
     }
 }
 
-/// Finds the stop sequence that completes earliest in left-to-right decoding order
-/// (smallest `start + seq.len()`; tie-break by smallest `start`).
 fn find_earliest_stop_match(buf: &str, sequences: &[String]) -> Option<(usize, String)> {
     let mut best: Option<(usize, usize, &str)> = None;
     for seq in sequences {
@@ -479,7 +457,7 @@ fn slice_end_for_budget(text: &str, used_units: u64, limit_units: u64) -> usize 
         let u = char_token_units(ch);
         if acc.saturating_add(u) > limit_units {
             if acc == 0 && byte_idx == 0 {
-                // Allow at least one scalar when limit_units is tiny (e.g. max_tokens=1 + emoji)
+                // Allow at least one scalar when `limit_units` is tiny (e.g. `max_tokens=1` + emoji).
                 return ch.len_utf8();
             }
             break;
@@ -553,7 +531,6 @@ mod tests {
             } if seq == "STOP_NOW"
         )));
 
-        // Multi-byte UTF-8 CJK stop sequence split char-by-char
         let mut limiter_cjk =
             ClientOutputLimiter::new(&["世界".to_owned()], None, Some(128_000), false).unwrap();
         let mut out_cjk = Vec::new();
@@ -610,7 +587,6 @@ mod tests {
         );
         assert!(!limiter.is_triggered());
         assert_eq!(collect_text(&out), "Hello START");
-        // #4423: an untriggered limiter must pass Auto-mode approvals through.
         assert!(matches!(
             out.last(),
             Some(FlatStreamEvent::Stop {
@@ -625,7 +601,6 @@ mod tests {
     fn max_tokens_truncates_visible_text_ignoring_auto_injected_thinking() {
         let mut limiter = ClientOutputLimiter::new(&[], Some(10), Some(128_000), false).unwrap();
         let mut out = Vec::new();
-        // Auto-injected thinking does not consume client max_tokens when client did not request thinking
         limiter.push_event(
             FlatStreamEvent::ThinkingDelta {
                 index: 0,
@@ -635,7 +610,6 @@ mod tests {
         );
         assert!(!limiter.is_triggered());
 
-        // Visible text exceeding 10 tokens truncates and emits stop_reason=MaxTokens
         limiter.push_event(
             FlatStreamEvent::TextDelta {
                 index: 1,

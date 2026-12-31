@@ -1,21 +1,3 @@
-//! The notify backend of vm2-panel's `NotifyService` (`NotifyBackend`) and the pool notify monitor
-//! ports, ported from vm2d `wire/notify.rs` onto the single shared `vm2_store::Store`.
-//!
-//! All five Node channels (notify.mjs `NOTIFY_CHANNELS`) deliver:
-//!
-//! - WeCom: notify.mjs `sendWecomNotify` (text message, 2048-byte UTF-8 cut with `\n…`,
-//!   `mentioned_list: ['@all']`, `wecom_<errcode> <errmsg>` / `wecom_http_<status>` errors with the
-//!   webhook and key redacted, 180 chars).
-//! - Telegram: telegram-client.mjs `sendTelegramMessage` in full ([`crate::cp_wire::telegram`]).
-//! - Email: notify.mjs `sendEmailNotify` ([`crate::cp_wire::smtp`]).
-//! - Feishu / Lark: notify.mjs `sendFeishuNotify` (interactive card schema 2.0, optional
-//!   `timestamp` + `sign = base64(HMAC-SHA256(key = "<ts>\n<secret>", ""))` in the body).
-//! - DingTalk: notify.mjs `sendDingtalkNotify` (markdown, optional
-//!   `&timestamp=<ms>&sign=<encodeURIComponent(base64(HMAC-SHA256(secret, "<ms>\n<secret>")))>`).
-//!
-//! `VM2D_NOTIFY_TEST_ENDPOINT` (tests only, never set in production) sends every channel request
-//! to `<endpoint>/<channel>` (keeping the real query string) instead of the real service.
-
 use async_trait::async_trait;
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
@@ -44,13 +26,10 @@ static HTTP_LINK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^https?://").expect("static regex"));
 
 pub struct ProcessNotify {
-    /// The monitor and its leader-job bookkeeping.
     pub slot: MonitorSlot,
-    /// Tests: `VM2D_NOTIFY_TEST_SMTP` (`host:port`) for the email sender.
     test_smtp: Option<String>,
     http: reqwest::Client,
     test_endpoint: Option<String>,
-    /// telegram-client.mjs `lastSendByChat` / `groupWindowByChat` (process-wide).
     tg_rate: crate::cp_wire::telegram::RateLimiter,
 }
 
@@ -76,7 +55,6 @@ impl ProcessNotify {
         })
     }
 
-    /// The real URL, or `<test endpoint>/<channel>[?<real query>]`.
     fn url(&self, channel: &str, real: &str) -> String {
         match &self.test_endpoint {
             Some(base) => {
@@ -145,8 +123,6 @@ impl ProcessNotify {
         Ok(json!({ "ok": true, "channel": "wecom" }))
     }
 
-    /// One webhook POST with Node's fetch error mapping (`redirect: 'error'`, 10 s timeout): the
-    /// body of a 2xx answer, or the channel's Chinese error text.
     async fn post_webhook(
         &self,
         channel: &str,
@@ -164,7 +140,6 @@ impl ProcessNotify {
             .map_err(|e| net_error_text(label, &e))?;
         let status = res.status();
         if status.is_redirection() {
-            // fetch `redirect: 'error'` rejects (a network error, not an HTTP status).
             return Err(format!("{label} 连接失败"));
         }
         if !status.is_success() {
@@ -173,7 +148,6 @@ impl ProcessNotify {
         res.text().await.map_err(|e| net_error_text(label, &e))
     }
 
-    /// notify.mjs `sendFeishuNotify(cfg, message)`.
     async fn feishu(&self, cfg: &Value, message: &Value) -> Result<Value, String> {
         let f = cfg.get("feishu").cloned().unwrap_or(Value::Null);
         if !is_truthy(f.get("webhook")) {
@@ -214,7 +188,6 @@ impl ProcessNotify {
         }
     }
 
-    /// notify.mjs `sendDingtalkNotify(cfg, message)`.
     async fn dingtalk(&self, cfg: &Value, message: &Value) -> Result<Value, String> {
         let d = cfg.get("dingtalk").cloned().unwrap_or(Value::Null);
         if !is_truthy(d.get("webhook")) {
@@ -270,16 +243,12 @@ impl ProcessNotify {
     }
 }
 
-/// Feishu custom bot signing: HMAC-SHA256 keyed by `"<timestamp>\n<secret>"` over an empty
-/// message, base64.
 pub fn feishu_sign(timestamp: &str, secret: &str) -> String {
     let key = format!("{timestamp}\n{secret}");
     let mac = <Hmac<Sha256> as Mac>::new_from_slice(key.as_bytes()).expect("hmac accepts any key");
     base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
 }
 
-/// DingTalk custom bot signing: HMAC-SHA256 keyed by `secret` over `"<timestamp>\n<secret>"`,
-/// base64 (URL-encoded by the caller).
 pub fn dingtalk_sign(timestamp: &str, secret: &str) -> String {
     let mut mac =
         <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()).expect("hmac accepts any key");
@@ -287,7 +256,6 @@ pub fn dingtalk_sign(timestamp: &str, secret: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
 }
 
-/// Node's fetch failure classes for the webhook senders.
 fn net_error_text(label: &str, e: &reqwest::Error) -> String {
     let mut chain = e.to_string().to_lowercase();
     let mut src: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(e);
@@ -312,13 +280,11 @@ fn net_error_text(label: &str, e: &reqwest::Error) -> String {
     }
 }
 
-/// `Number.isInteger(code) ? code : undefined` (a JSON number with no fraction).
 fn js_integer(v: &Value) -> Option<i64> {
     let x = v.as_f64()?;
     (x.is_finite() && x.fract() == 0.0).then_some(x as i64)
 }
 
-/// `Number(x).toLocaleString('zh-CN')` for the request counter (grouped thousands, ≤ 3 decimals).
 fn locale_zh(x: f64) -> String {
     if !x.is_finite() {
         return vm2_notify::js::number_to_string(x);
@@ -365,13 +331,11 @@ fn join_js(items: &[Value], sep: &str) -> String {
         .join(sep)
 }
 
-/// `Number(x) || 0` as a JS number string.
 fn count_str(v: Option<&Value>) -> String {
     let x = vm2_notify::js::to_number(v);
     vm2_notify::js::number_to_string(if x.is_nan() { 0.0 } else { x })
 }
 
-/// `x || 0` as text (`String(today.errors || 0)`).
 fn or0(v: Option<&Value>) -> String {
     if is_truthy(v) {
         vm2_notify::js::to_js_string(v)
@@ -390,7 +354,6 @@ fn sla_text(today: &Value) -> String {
     }
 }
 
-/// The non-zero pool flags (`['限额', pool.limited], ...].filter(([, count]) => Number(count) > 0)`).
 fn pool_flags(pool: &Value) -> Vec<String> {
     [
         ("限额", "limited"),
@@ -407,7 +370,6 @@ fn pool_flags(pool: &Value) -> Vec<String> {
     .collect()
 }
 
-/// notify.mjs `FEISHU_EVENT_COLORS[eventType] || 'blue'`.
 fn feishu_color(event_type: &str) -> &'static str {
     match event_type {
         "pool_empty" | "pool_quota_5h" | "pool_quota_7d" | "vm_down" | "revoked" | "jev_paused" => {
@@ -448,7 +410,6 @@ fn feishu_table(cells: &[(&str, String)]) -> Value {
     })
 }
 
-/// notify.mjs `feishuCard(message)`.
 pub fn feishu_card(message: &Value) -> Value {
     let plain = |c: String| json!({ "tag": "plain_text", "content": c });
     let paragraph = |c: String| json!({ "tag": "div", "text": plain(c) });
@@ -560,7 +521,6 @@ pub fn feishu_card(message: &Value) -> Value {
     })
 }
 
-/// notify.mjs `dingtalkMarkdown(message)` → `{ title, text }`.
 pub fn dingtalk_markdown(message: &Value) -> Value {
     let title = truncate_utf8(&str_or(message.get("title"), "VM2API 通知"), 180);
     let mut blocks = vec![format!("### {title}"), "> VM2API · 通知".to_owned()];
@@ -663,7 +623,6 @@ fn is_truthy(v: Option<&Value>) -> bool {
     }
 }
 
-/// notify.mjs `truncateUtf8(text, maxBytes)`.
 pub fn truncate_utf8(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_owned();
@@ -676,7 +635,6 @@ pub fn truncate_utf8(text: &str, max: usize) -> String {
     format!("{}{suffix}", &text[..cut])
 }
 
-/// notify.mjs `redactWecomError`.
 fn redact_wecom(text: &str, hook: &str, url: &str) -> String {
     let key = url::Url::parse(url)
         .ok()
@@ -709,8 +667,6 @@ impl NotifyBackend for ProcessNotify {
         )
         .await
     }
-    /// `sendNotifyTest(trial, channel, { baseUrl, snapshot: monitor.getSnapshot() || pool snapshot })`:
-    /// the channel sender's row, or its error (Node throws → 400 `notify_test_failed`).
     async fn send_test(&self, cfg: &Value, channel: &str) -> Result<Value, String> {
         let m = self.monitor();
         let now = vm2_core::jscompat_local::time::now_millis();
@@ -756,8 +712,6 @@ impl NotifyBackend for ProcessNotify {
         let next = vm2_notify::monitor::next_runs_view(&self.slot.next.lock());
         Some(m.state_view(next))
     }
-    /// `setConfig(next)` → `start({ immediate: false })`: new config, report crons recomputed,
-    /// the interval restarts from now.
     fn reconfigure(&self, cfg: &Value) {
         if let Some(m) = self.monitor() {
             let c = m.set_config(cfg);
@@ -768,19 +722,15 @@ impl NotifyBackend for ProcessNotify {
     }
 }
 
-/// The monitor behind the backend (set once the panel exists).
 #[derive(Default)]
 pub struct MonitorSlot {
     pub monitor: OnceLock<Arc<Monitor>>,
-    /// Next report fire times (ms) per type, recomputed on `setConfig` and after each fire.
     pub next: parking_lot::Mutex<Vec<(&'static str, Option<f64>)>>,
-    /// Interval bookkeeping of the leader job: last check start (ms), `run_on_start` pending.
     pub last_run: parking_lot::Mutex<Option<f64>>,
     pub confirm_due: parking_lot::Mutex<Option<f64>>,
 }
 
 impl ProcessNotify {
-    /// `dispatchNotify(cfg, message, { channels })` with the full message object.
     pub async fn dispatch_message(
         &self,
         cfg: &Value,
@@ -804,7 +754,6 @@ impl ProcessNotify {
         json!({ "ok": ok, "results": results })
     }
 
-    /// One channel with the full message object (`NOTIFY_CHANNELS[channel].send`).
     pub async fn send_value(&self, cfg: &Value, channel: &str, message: &Value) -> Value {
         let r = match channel {
             "telegram" => self.telegram_value(cfg, message).await,
@@ -860,7 +809,6 @@ impl ProcessNotify {
         self.slot.monitor.get().cloned()
     }
 
-    /// Attach the monitor and compute the report schedule.
     pub fn attach(&self, m: Arc<Monitor>) {
         let cfg = m.config();
         let now = vm2_core::jscompat_local::time::now_millis();
@@ -868,9 +816,6 @@ impl ProcessNotify {
         let _ = self.slot.monitor.set(m);
     }
 
-    /// notify.mjs `sendEmailNotify` ([`crate::cp_wire::smtp`]). `VM2D_NOTIFY_TEST_ENDPOINT` set: the
-    /// SMTP connection goes to `VM2D_NOTIFY_TEST_SMTP` (`host:port`, plain TCP) or fails, never to
-    /// the configured server.
     async fn email(&self, cfg: &Value, message: &Value) -> Result<Value, String> {
         let now = vm2_core::jscompat_local::time::now_millis();
         if self.test_endpoint.is_some() {
@@ -892,18 +837,15 @@ impl ProcessNotify {
     }
 }
 
-/// `snapshotVmConnectivity(listVms())` (vm-connectivity.mjs) over the slot views: status only;
-/// `vmNodeReady` is true for local slots, the kernel fault table is not consulted.
 pub fn vm_connectivity(vms: &[Value]) -> Vec<Value> {
     vms.iter()
         .map(|vm| {
             let status = js_str(vm.get("status").unwrap_or(&Value::Null)).to_lowercase();
-            // The reaper stops a slot on purpose some time after its credential died; that death
-            // was already reported, and the slot is not an outage.
+            // Reaped slots were intentionally stopped after credential death and are not outages.
             let reaped = status == "stopped"
                 && matches!(
                     vm.pointer("/auto_stop/state").and_then(Value::as_str),
-                    // The slot stops a moment before the record says "completed".
+                    // "pending" covers the brief window where the slot stops before the record updates.
                     Some("pending" | "completed")
                 )
                 && is_truthy(vm.pointer("/unschedulable/reason"));
@@ -953,13 +895,10 @@ fn a_reaped_slot_is_not_an_outage_but_a_crashed_one_is() {
     assert_eq!(out[2]["reason"], "runtime_stopped");
 }
 
-// ------------------------------------------------------------------------------ host stats
-
 fn read_proc(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
-/// `{ total, available }` from /proc/meminfo (bytes).
 fn meminfo() -> Option<(f64, f64)> {
     let t = read_proc("/proc/meminfo")?;
     let field = |k: &str| -> Option<f64> {
@@ -1008,7 +947,6 @@ fn round1(x: f64) -> f64 {
     vm2_store::jscompat_local::math_round(x * 10.0) / 10.0
 }
 
-/// `(busy, total)` CPU time since boot from the first line of `/proc/stat`.
 fn cpu_times(stat: &str) -> Option<(f64, f64)> {
     let t: Vec<f64> = stat
         .lines()
@@ -1031,8 +969,6 @@ fn cpu_pct_between(a: (f64, f64), b: (f64, f64)) -> f64 {
     round1(((b.0 - a.0) / total * 100.0).clamp(0.0, 100.0))
 }
 
-/// Local host figures from `/proc`: measured CPU %, memory, process RSS and uptimes;
-/// `memory_pressure` is null.
 pub fn host_stats(started: std::time::Instant, cpu_pct: f64) -> Value {
     let n = vm2_notify::js::num;
     let [l1, l5, l15] = loadavg();
@@ -1062,21 +998,14 @@ pub fn host_stats(started: std::time::Instant, cpu_pct: f64) -> Value {
     })
 }
 
-// ------------------------------------------------------------------------------ monitor ports
-
-/// The production [`Ports`]: slot views + billing + today window (the panel's P10 deps, the same
-/// path as `/dashboard`), scheduler pools and the operational SQL in PostgreSQL, host stats.
 pub struct ProcessPorts {
     pub store: vm2_store::Store,
     pub p10: Option<Arc<vm2_panel::p10::P10Deps>>,
-    /// CRAG license reads (`createCragLicenseScan` over P8 `SlotLicenses`, 300 s cache).
     pub p8: Option<Arc<vm2_panel::p8::P8Deps>>,
     pub crag_cache: parking_lot::Mutex<Option<(f64, Vec<Value>)>>,
     pub notify: Arc<ProcessNotify>,
     pub started: std::time::Instant,
-    /// The mounted data directory: its filesystem is the host disk the report shows.
     pub data_dir: String,
-    /// CPU times at the previous check.
     pub cpu: parking_lot::Mutex<Option<(f64, f64)>>,
 }
 
@@ -1091,8 +1020,6 @@ fn qualify(pred: &str) -> String {
 type SqlParam<'a> = &'a (dyn deadpool_postgres::tokio_postgres::types::ToSql + Sync);
 
 impl ProcessPorts {
-    /// CPU use since the previous check. Load average counts waiting tasks too, so it reads 100%
-    /// on a host that is half idle.
     async fn cpu_pct(&self) -> f64 {
         let read = || read_proc("/proc/stat").and_then(|t| cpu_times(&t));
         let mut from = *self.cpu.lock();
@@ -1105,7 +1032,6 @@ impl ProcessPorts {
         from.zip(to).map_or(0.0, |(a, b)| cpu_pct_between(a, b))
     }
 
-    /// Rows as JSON objects (bigint / float8 / text columns); `Err` = pool or query failure.
     async fn query_rows(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<Vec<Value>, String> {
         let c = self.store.db().heavy().await.map_err(|e| e.to_string())?;
         let rows = c.query(sql, params).await.map_err(|e| e.to_string())?;
@@ -1143,8 +1069,6 @@ impl ProcessPorts {
         self.query_rows(sql, &[&since]).await.ok()
     }
 
-    /// #3846 snapshot.mjs `queryAccountOverloadBursts({ sinceIso, untilIso, threshold })` (only when
-    /// the monitor and the event are on, else `None` = key absent); a failed read is `null`.
     async fn account_overload_bursts(&self, cfg: &Value, now: f64) -> Option<Value> {
         if cfg.get("enabled") != Some(&Value::Bool(true))
             || cfg.pointer("/events/account_upstream_error_burst") != Some(&Value::Bool(true))
@@ -1173,8 +1097,6 @@ impl ProcessPorts {
         }
     }
 
-    /// `queryPeriodStatsAsync({ sinceIso, label, includeAnthropic400 })` (PG, slot_identities and
-    /// upstream_type present like the production schema).
     async fn period(&self, since: &str, label: &str, a400: bool) -> Value {
         let err = qualify(&vm2_store::usage_logs_view::error_pred());
         let sla = qualify(&vm2_store::usage_health::sla_error_pred());
@@ -1225,7 +1147,6 @@ impl ProcessPorts {
         vm2_notify::snapshot::reduce_period_stats(since, label, &usage, ra.as_ref())
     }
 
-    /// Join the host inventory to one scheduler snapshot for the whole report.
     fn gemini_envs(&self) -> Vec<vm2_notify::snapshot::GeminiEnv> {
         let Some(d) = self.p10.as_ref() else {
             return Vec::new();
@@ -1255,8 +1176,6 @@ impl ProcessPorts {
             .collect()
     }
 
-    /// snapshot.mjs `createCragLicenseScan` (non-Codex slots, `getCragLicense(..., { initialize:
-    /// false })`, rows with a positive finite `expires_at`; cached 300 s).
     fn crag_licenses(&self, now: f64) -> Vec<Value> {
         if let Some((at, rows)) = self.crag_cache.lock().as_ref() {
             if now - at < 300_000.0 {
@@ -1305,7 +1224,6 @@ impl ProcessPorts {
     }
 }
 
-/// `x ?? d` for a numeric config value.
 fn nn_f64(v: Option<&Value>) -> Option<f64> {
     v.filter(|x| !x.is_null())
         .map(|x| vm2_notify::js::to_number(Some(x)))
@@ -1317,7 +1235,6 @@ impl Ports for ProcessPorts {
         vm2_core::jscompat_local::time::now_millis()
     }
 
-    /// `panel.snapshotAccountPool(...)`: the enriched slot views, `stampVmBilling`, today's window.
     async fn snapshot(&self) -> Option<Value> {
         let d = self.p10.as_ref()?;
         let now = self.now();
@@ -1354,7 +1271,6 @@ impl Ports for ProcessPorts {
         Some(vm_connectivity(&d.slots.list().await))
     }
 
-    /// `createSchedulerPoolSnapshot(() => new SchedulerPoolsRepo())`.
     async fn pool_snapshot(&self) -> Option<Vec<Value>> {
         let pools = self
             .store
@@ -1490,10 +1406,6 @@ impl Ports for ProcessPorts {
     }
 }
 
-/// Leader job `notify-monitor` (server.mjs `notifyMonitor.start({ immediate: true })` in the leader
-/// activation): every 5 s it runs a check when `interval_sec` has passed (the first leader tick runs
-/// at once when `run_on_start`), the 30 s credential recheck when due, and fires the report crons
-/// (`runReport(type, { force: false })`, period watermarks).
 pub fn register(runner: &Arc<vm2_jobs::JobRunner>, notify: Arc<ProcessNotify>) {
     runner.register(
         vm2_jobs::JobSpec::leader("notify-monitor", std::time::Duration::from_secs(5))
@@ -1561,7 +1473,6 @@ pub fn register(runner: &Arc<vm2_jobs::JobRunner>, notify: Arc<ProcessNotify>) {
     );
 }
 
-/// Test transport: every SMTP connection goes to one local `host:port`, plain TCP (no TLS).
 struct TestSmtp(String);
 
 #[async_trait]
@@ -1594,7 +1505,6 @@ mod cpu_tests {
     fn cpu_use_is_measured_between_two_readings() {
         let a = cpu_times("cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 1 2 3 4\n").unwrap();
         let b = cpu_times("cpu  300 0 150 1400 150 0 0 0 0 0\n").unwrap();
-        // 300 of 1000 ticks were busy; iowait is idle time.
         assert_eq!(cpu_pct_between(a, b), 30.0);
         assert_eq!(cpu_pct_between(b, b), 0.0);
         assert!(cpu_times("intr 1 2").is_none());

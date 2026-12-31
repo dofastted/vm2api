@@ -1,4 +1,3 @@
-//! Resolve the live slot grants once per tenant request, before paging or aggregating.
 use std::sync::Arc;
 use vm2_slot::jscompat_local::json::JsValue;
 use vm2_slot::vm_file::VmStore;
@@ -9,8 +8,7 @@ pub(super) async fn owned_slots(
     owner: &str,
     env_owner: impl Fn(&str) -> Option<String>,
 ) -> Option<(Vec<String>, Vec<String>)> {
-    // Both owner tables are written asynchronously. Use their indexes to
-    // bound the work, then verify against the current VM files and Gemini cache.
+    // Owner tables are updated asynchronously; use them to bound candidates, then verify live files/cache.
     let mut vm_ids = store.vms().ids_by_owner(owner).await.ok()?;
     let mut env_ids = store
         .gemini_owners()
@@ -82,7 +80,6 @@ mod tests {
         let Some(url) = gateway_store::test_pg_url() else {
             return;
         };
-        // One connection, temporary tables only. No writes to the test database's schema.
         let pool = gateway_store::build_pg_pool(&url, 2).unwrap();
         let store = vm2_store::Store::new(
             vm2_store::pool::Db::from_pool(pool.clone()),
@@ -175,7 +172,6 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// One connection, temporary tables only. No writes to the test database's schema.
     async fn codex_store(url: &str) -> (gateway_store::PgPool, vm2_store::Store) {
         let pool = gateway_store::build_pg_pool(url, 1).unwrap();
         let store = vm2_store::Store::new(
@@ -238,8 +234,6 @@ mod tests {
         let (pool, store) = codex_store(&url).await;
         {
             let c = pool.get().await.unwrap();
-            // What a restarted process finds: `same` and `mixed` were opened by a failed attempt
-            // (no account), `overlap` still has the row an older version never closed.
             c.batch_execute(
                 "INSERT INTO credential_lifecycles
                     (lifecycle_id,credential_key,provider,slot_id,email,load_source,total_cost,
@@ -264,8 +258,6 @@ mod tests {
             .unwrap();
         }
         let repo = store.credential_lifecycles();
-        // While the first import of `pair` is reading, a second one finds nothing stored yet and
-        // runs to its end.
         let tracker = Arc::new_cyclic(|me: &std::sync::Weak<LifecycleTracker>| {
             let (me, stored) = (me.clone(), stored_lifecycle(store.clone()));
             let raced = AtomicBool::new(false);
@@ -300,8 +292,6 @@ mod tests {
             gateway.flush().await.unwrap();
         };
 
-        // The slots held `me@x.io` of `org` before the import, except the swapped ones. The
-        // import path passes this pre-import record before the lifecycle flush creates the new row.
         for slot in ["same", "mixed"] {
             repo.name_auto_opened_codex(slot, "openai:org", Some("me@x.io"))
                 .await
@@ -313,13 +303,11 @@ mod tests {
         for slot in slots {
             tracker.call(import(slot));
         }
-        // A request between the import and the flush auto-opens a second row.
         spend("race").await;
         flush_lifecycles(&tracker, &flusher).await.unwrap();
         for slot in slots {
             spend(slot).await;
         }
-        // `back` ended and a request opened a new row; the end of `late` is not stored yet.
         tracker.call(end("back"));
         flush_lifecycles(&tracker, &flusher).await.unwrap();
         spend("back").await;
@@ -335,20 +323,17 @@ mod tests {
 
         let c = pool.get().await.unwrap();
         for (slot, active, ended) in [
-            // Same account: one row, its spend goes on.
             ("same", vec![("same-auto", 7.0)], vec![]),
             (
                 "overlap",
                 vec![("overlap-json", 7.0)],
                 vec![("overlap-auto", 5.0)],
             ),
-            // Another account, another member, or an unprovable one: spend starts over.
             ("mixed", vec![("", 2.0)], vec![("mixed-auto", 5.0)]),
             ("swap", vec![("", 2.0)], vec![("swap-auto", 5.0)]),
             ("member", vec![("", 2.0)], vec![("member-json", 5.0)]),
             ("race", vec![("", 2.0)], vec![("", 2.0)]),
             ("pair", vec![("", 2.0)], vec![("pair-json", 5.0)]),
-            // The slot's ended row stays ended; the row opened after it goes on.
             ("back", vec![("", 4.0)], vec![("back-json", 7.0)]),
             ("late", vec![("", 2.0)], vec![("late-json", 7.0)]),
         ] {
@@ -378,8 +363,6 @@ mod tests {
         }
     }
 
-    /// Every slot starts with $5 of tenant `a` (or of the platform pool) that only the database
-    /// knows, as after a restart.
     #[tokio::test(flavor = "multi_thread")]
     async fn another_tenant_starts_from_zero_and_the_old_spend_stays_with_the_previous_one() {
         use crate::cp_wire::owner_change::OwnerChanges;
@@ -429,9 +412,7 @@ mod tests {
             ("claude", json!("a")),
             ("back", json!("a")),
             ("kept", json!("b")),
-            // Changed tenants before anything ended its lifecycle.
             ("missed", json!("b")),
-            // Its account's spend ended with an earlier lifecycle.
             ("empty", json!("a")),
         ] {
             let mut vm = json!({
@@ -488,11 +469,9 @@ mod tests {
             .unwrap()
             .unwrap();
         };
-        // The database speaks milliseconds.
         let tick = || std::thread::sleep(std::time::Duration::from_millis(3));
 
         for slot in ["sold", "pool", "claude", "kept"] {
-            // Not written yet when the slot is reassigned.
             spend(slot, None, 1.0, 0);
         }
         tick();
@@ -515,11 +494,9 @@ mod tests {
             .await;
         tick();
         for slot in ["sold", "pool", "claude"] {
-            // Still running when the slot was reassigned.
             spend(slot, Some("b"), 1.0, 600_000);
         }
         spend("empty", Some("b"), 1.0, 600_000);
-        // The next tenant's requests; the scheduler does not know them yet.
         for slot in [
             "sold",
             "pool",
@@ -534,7 +511,6 @@ mod tests {
         }
         gateway.flush().await.unwrap();
 
-        // The same account again, then a restart and once more.
         let reimport = |tracker: &LifecycleTracker| {
             for (slot, owner) in [
                 ("sold", Some("b")),
@@ -543,7 +519,6 @@ mod tests {
                 ("back", Some("a")),
                 ("kept", Some("b")),
                 ("missed", Some("b")),
-                // Only the import tells that this one changed tenants.
                 ("load", Some("b")),
             ] {
                 let TrackerCall::CredentialLoaded(mut c) = import(slot) else {
@@ -590,7 +565,6 @@ mod tests {
             ("load", (Some("b"), 1.0), vec![(Some("a"), 5.0)]),
             ("gemini:missed", (Some("b"), 2.0), vec![(Some("a"), 5.0)]),
             ("empty", (Some("b"), 2.0), vec![(Some("a"), 1.0)]),
-            // Assigned the owner it already had, then named by an import: nothing changed.
             ("kept", (Some("b"), 9.0), vec![]),
         ] {
             let rows = c
@@ -614,7 +588,6 @@ mod tests {
             assert_eq!(pick(true), [active], "{slot}");
             assert_eq!(pick(false), ended, "{slot}");
         }
-        // What tells the panel not to fall back to the account's archived total.
         drop(c);
         let records: Vec<Value> = ["sold", "back", "empty", "kept", "reused"]
             .map(|slot| {
@@ -629,7 +602,6 @@ mod tests {
             })
             .into();
         let (shown, restarted) = slot_lifecycles(&store, &records).await.unwrap();
-        // And from when a tenant's own usage counts: "back" changed hands twice.
         let since = |slot: &str| restarted[slot].expect(slot);
         assert!(since("sold") < since("back"), "{restarted:?}");
         assert!(since("back") <= vm2_oauth::js::now_ms());
@@ -637,7 +609,6 @@ mod tests {
         restarted.sort();
         assert_eq!(restarted, ["back", "empty", "sold"]);
         assert_eq!(shown["sold"]["total_cost"], json!(3));
-        // A lifecycle of somebody else is not shown at all.
         let (shown, restarted) =
             slot_lifecycles(&store, &[json!({ "id": "kept", "owner_user_id": "c" })])
                 .await
@@ -651,7 +622,6 @@ mod tests {
     async fn cancelled_lifecycle_flush_is_written_by_the_next_one() {
         use std::time::Duration;
         use vm2_oauth::lifecycle::{LifecycleRow, LifecycleStore};
-        /// Takes the rows, then hangs on the events.
         struct Stuck<'a>(&'a FlusherLifecycleStore);
         #[async_trait::async_trait]
         impl LifecycleStore for Stuck<'_> {
@@ -675,19 +645,15 @@ mod tests {
 
         tracker.call(import("slot"));
         let id = tracker.active("slot").unwrap().lifecycle_id;
-        // Cancelled between the rows and the events.
         tokio::time::timeout(cut, tracker.flush(&Stuck(&flusher)))
             .await
             .unwrap_err();
-        // Cancelled while the database does not answer: both connections are taken.
         let c = pool.get().await.unwrap();
         let other = pool.get().await.unwrap();
         tokio::time::timeout(cut, flush_lifecycles(&tracker, &flusher))
             .await
             .unwrap_err();
-        // The end reported meanwhile is newer than the restored row.
         tracker.call(end("slot"));
-        // Only `c` has the temporary tables, so the other one does not go back.
         drop(deadpool_postgres::Object::take(other));
         drop(c);
         flush_lifecycles(&tracker, &flusher).await.unwrap();
@@ -711,7 +677,6 @@ mod tests {
         );
     }
 
-    /// During a handover both instances hold the slot's row, and only one of them hears of its end.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_row_ended_by_another_instance_is_not_active_again() {
         let Some(url) = gateway_store::test_pg_url() else {
@@ -722,7 +687,6 @@ mod tests {
         let flusher = FlusherLifecycleStore(vm2_store::flushers::LifecycleFlusher::new(store));
         tracker.call(import("old"));
         flush_lifecycles(&tracker, &flusher).await.unwrap();
-        // The other instance ends it.
         let at = "2026-01-01T00:00:00.000Z";
         let ended = pool
             .get()
@@ -738,7 +702,6 @@ mod tests {
             .unwrap();
         assert_eq!(ended, 1);
 
-        // This one still has it active, and writes a new row and its event in the same batch.
         tracker.call(TrackerCall::CredentialRefresh {
             slot_id: "old".into(),
             provider: "openai".into(),

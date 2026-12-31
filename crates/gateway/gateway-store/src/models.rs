@@ -162,7 +162,18 @@ fn strip_cc_1m_suffix(raw: &str) -> &str {
 impl ApiKeyAuthRecord {
     pub fn valid_key_policy(&self) -> bool {
         match self.key_mode {
-            KeyMode::Standard => self.image_billing.is_none(),
+            KeyMode::Standard => {
+                if self.image_billing.is_some() {
+                    return false;
+                }
+                match self.policy_str("access_mode") {
+                    None => true,
+                    Some("all" | "scoped") => self
+                        .policy_str("default_pool_id")
+                        .is_none_or(|id| self.allowed_pool_ids.iter().any(|p| p.as_str() == id)),
+                    Some(_) => false,
+                }
+            }
             KeyMode::ImageOnly => {
                 let bound = match self.policy_str("pool_binding_mode") {
                     Some("strict_pool") => self
@@ -791,6 +802,24 @@ pub struct VmRuntimeRecord {
     pub credentials_file: Option<PathBuf>,
     pub account_id: Option<CompactString>,
     pub plan_tier: Option<CompactString>,
+    /// SIWC metadata exists on the slot record. Tokens remain in the slot-local credential file.
+    #[serde(default)]
+    pub siwc_present: bool,
+    /// Administrator-selected SIWC transport mode for this slot.
+    #[serde(default)]
+    pub siwc_enabled: bool,
+    /// Fleet-wide SIWC switch from routing.json. `None` keeps compatibility with synthetic records
+    /// that predate this field and follows the default-enabled routing behavior.
+    #[serde(default)]
+    pub siwc_global_enabled: Option<bool>,
+    /// A normal Codex OAuth credential is present alongside the optional SIWC credential.
+    /// This is kept separate from `account_id`, which is also populated for SIWC-only slots.
+    #[serde(default)]
+    pub codex_credential_present: bool,
+    /// Whether the SIWC credential can currently be used. `None` preserves legacy records whose
+    /// metadata did not carry an inference failure marker.
+    #[serde(default)]
+    pub siwc_available: Option<bool>,
     #[serde(default)]
     pub proxy_id: Option<CompactString>,
     pub proxy_url: Option<String>,

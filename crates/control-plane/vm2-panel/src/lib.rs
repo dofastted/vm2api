@@ -1,15 +1,3 @@
-//! vm2 panel API foundation (axum): the HTTP layer the existing React console (`web/`) talks to.
-//!
-//! * [`routes`] — declarative route table (388 kept endpoints of inventory/panel-api.json, one
-//!   module per group); unported endpoints answer 501.
-//! * [`app`] — the entry gate replicating `server.mjs` + `handlePanelInner` ordering: security
-//!   headers, URL normalization, CORS, controller role 503s, sessions / master key / integration,
-//!   CRAG-shop buyers, RBAC ([`acl`]), tenant 404s, migration 409, post-write hooks.
-//! * [`auth`], [`session`], [`twofa`], [`totp`], [`password`], [`limits`] — Node-compatible
-//!   sessions (`panel_sessions`), TOTP 2FA, scrypt passwords, login brute-force guard.
-//! * [`sse`], [`ws`] — panel stream registry (closed on handover), replayable `epoch:seq` hub,
-//!   one-time WebSocket tickets.
-//!
 //! Only [`auth`] answers 401: the console treats any 401 as an expired session.
 
 pub mod acl;

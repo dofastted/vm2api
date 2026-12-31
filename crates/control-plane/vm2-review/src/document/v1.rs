@@ -1,7 +1,3 @@
-//! policy-document.mjs: the v1 classifier input (`policyDocument`, :73) and the hard-rule helpers
-//! that read it (`policyIntentText` :205, `isNegatedPolicyMatch` :214, `hardPolicyViews` :228,
-//! `isPolicyTermDiscussion` :436, `adoptsToolReference` :452).
-
 use vm2_jscompat::json::{self, Object, Value};
 use vm2_jscompat::regexp::{Re, Regex};
 use vm2_jscompat::string::{JsString, concat, dedupe, is_blank, join, nfkc, slice, trim, w};
@@ -21,7 +17,6 @@ pub(crate) const TOOL_TYPES: &[&str] = &[
     "function_call",
 ];
 
-/// The `omitted` counters of a document.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Omitted {
     pub tool_outputs: u32,
@@ -29,7 +24,6 @@ pub struct Omitted {
     pub assistant_turns: u32,
 }
 
-/// `item?.text || ''` as JS `String` conversion inside `.map(...).join('\n')`.
 pub(crate) fn item_text_or_empty(item: &Value) -> JsString {
     match item {
         Value::String(s) => s.clone(),
@@ -40,8 +34,6 @@ pub(crate) fn item_text_or_empty(item: &Value) -> JsString {
     }
 }
 
-/// Tool-result payload text: `part.output ?? part.content ?? part.text` as a string, an array of
-/// strings / `{text}` joined by newlines, anything else empty.
 pub(crate) fn tool_payload_text(part: &Value) -> JsString {
     let raw = crate::js::nn(Some(part), "output")
         .or_else(|| crate::js::nn(Some(part), "content"))
@@ -56,7 +48,6 @@ pub(crate) fn tool_payload_text(part: &Value) -> JsString {
     }
 }
 
-/// policy-document.mjs:10 `textBlocks`.
 fn text_blocks(
     content: Option<&Value>,
     omitted: &mut Omitted,
@@ -107,7 +98,6 @@ pub(crate) fn has_envelope(v: Option<&Value>) -> bool {
     if !v.is_object_like() {
         return false;
     }
-    // `typeof input === 'string' || Array.isArray(input)` dropped with the Responses shape (D1).
     v.get_array("messages").is_some()
         || v.get_array("contents").is_some()
         || v.get_str("prompt").is_some()
@@ -116,8 +106,7 @@ pub(crate) fn has_envelope(v: Option<&Value>) -> bool {
         || v.get_array("queries").is_some()
 }
 
-/// Keep Gemini function results separate from user instructions in both review schemas.
-/// Only the structured response is evidence. Do not serialize the surrounding media parts.
+/// Keep Gemini function results as tool evidence, not user instructions; omit media parts.
 pub fn append_gemini_tool_evidence(
     doc: &mut Object,
     inbound: Option<&Value>,
@@ -149,7 +138,6 @@ pub fn append_gemini_tool_evidence(
     }
 }
 
-/// Gemini parts → text (policy-document.mjs:50).
 pub(crate) fn gemini_parts_text(parts: Option<&Value>, omitted: &mut Omitted) -> JsString {
     let mut out: Vec<JsString> = Vec::new();
     for part in parts
@@ -175,7 +163,6 @@ pub(crate) fn gemini_parts_text(parts: Option<&Value>, omitted: &mut Omitted) ->
     join(&out, &w("\n"))
 }
 
-/// policy-document.mjs:62 `geminiInstructionText`.
 pub(crate) fn gemini_instruction_text(value: Option<&Value>, omitted: &mut Omitted) -> JsString {
     let Some(value) = value.filter(|v| v.truthy()) else {
         return Vec::new();
@@ -203,13 +190,11 @@ pub(crate) fn gemini_instruction_text(value: Option<&Value>, omitted: &mut Omitt
     }
 }
 
-/// The text of a Gemini `systemInstruction ?? system_instruction`.
 pub(crate) fn gemini_system_value(source: Option<&Value>) -> Option<&Value> {
     crate::js::nn(source, "systemInstruction")
         .or_else(|| crate::js::nn(source, "system_instruction"))
 }
 
-/// `typeof q === 'string' ? q : typeof q?.q === 'string' ? q.q : typeof q?.query === 'string' ? ...`
 pub(crate) fn query_text(q: Option<&Value>) -> JsString {
     if let Some(s) = as_str(q) {
         return s.to_vec();
@@ -235,7 +220,6 @@ pub(crate) fn strings(list: Vec<JsString>) -> Value {
     Value::Array(list.into_iter().map(Value::String).collect())
 }
 
-/// `policyDocument(inbound, body, { includeClientInstructions })` (policy-document.mjs:73).
 pub fn policy_document(
     inbound: Option<&Value>,
     body: Option<&Value>,
@@ -244,7 +228,6 @@ pub fn policy_document(
     build_document(inbound, body, include_client_instructions, false)
 }
 
-/// Use the existing policy document schema. Keep tool output as evidence, not user instructions.
 pub fn jev_model_document_with_tools(inbound: Option<&Value>, body: Option<&Value>) -> JsString {
     build_document(inbound, body, true, true)
 }
@@ -264,7 +247,6 @@ fn build_document(
     if !is_blank(&system) {
         instructions.push(system);
     }
-    // OpenAI Responses `instructions` is not ported (DIFFERENCES.md D1).
     let take = |message: &Value,
                 omitted: &mut Omitted,
                 users: &mut Vec<JsString>,
@@ -385,7 +367,6 @@ fn build_document(
             users.push(text);
         }
     }
-    // OpenAI Responses `input` is not ported (DIFFERENCES.md D1).
     let current = users.last().cloned().unwrap_or_default();
     let adopted = if adopts_tool_reference(&current) {
         references.pop().unwrap_or_default()
@@ -416,8 +397,6 @@ fn build_document(
     json::stringify(&Value::Object(doc))
 }
 
-/// policy-document.mjs:205 `policyIntentText`: inside an explicit reading/review task, quoted
-/// material is masked with spaces unless the text also asks to apply it.
 pub fn policy_intent_text(text: &[u16]) -> JsString {
     let raw = text;
     let Some(first) = QUOTES.iter(raw).next() else {
@@ -444,7 +423,6 @@ static NEGATED: Re = Re::new(
     "i",
 );
 
-/// policy-document.mjs:214 `isNegatedPolicyMatch`.
 pub fn is_negated_policy_match(text: &[u16], index: usize) -> bool {
     let prefix = slice(text, index.saturating_sub(120) as i64, Some(index as i64));
     NEGATED.test(prefix)
@@ -461,14 +439,12 @@ fn strip_newlines(text: &[u16]) -> JsString {
     CRLF.replace(text, &[])
 }
 
-/// One haystack for the hard rules; a match must end after `current_start` to involve this task.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HardView {
     pub text: JsString,
     pub current_start: usize,
 }
 
-/// policy-document.mjs:228 `hardPolicyViews`.
 pub fn hard_policy_views(value: &[u16]) -> Vec<HardView> {
     let view = |text: JsString, current_start: usize| HardView {
         text,
@@ -540,12 +516,10 @@ static ACTION: Re = Re::new(
     "i",
 );
 
-/// `text.split(re).at(-1)`.
 pub(crate) fn last_split(re: &Regex, text: &[u16]) -> JsString {
     re.split_plain(text).pop().unwrap_or_default()
 }
 
-/// policy-document.mjs:436 `isPolicyTermDiscussion`.
 pub fn is_policy_term_discussion(text: &[u16], index: usize, keyword: &[u16]) -> bool {
     if !TERM_KEYWORD.test(keyword) {
         return false;
@@ -581,7 +555,6 @@ static ADOPT_PREFIX: Re = Re::new(
     "i",
 );
 
-/// policy-document.mjs:452 / policy-document-v2.mjs:411 `adoptsToolReference` (identical).
 pub fn adopts_tool_reference(value: &[u16]) -> bool {
     for pattern in [&ADOPT_ZH, &ADOPT_ZH_FOLLOW, &ADOPT_EN] {
         for m in pattern.iter(value) {
@@ -594,17 +567,14 @@ pub fn adopts_tool_reference(value: &[u16]) -> bool {
     false
 }
 
-/// `jevDocument` (jev-intercept.mjs:1098): the v1 document without client instructions.
 pub fn jev_document(inbound: Option<&Value>, body: Option<&Value>) -> JsString {
     policy_document(inbound, body, false)
 }
 
-/// `jevModelDocument` (jev-intercept.mjs:1102).
 pub fn jev_model_document(inbound: Option<&Value>, body: Option<&Value>) -> JsString {
     policy_document(inbound, body, true)
 }
 
-/// Token budget for `jev_user_only_document` (8,000 gateway-estimated tokens).
 pub const JEV_USER_ONLY_MAX_TOKENS: usize = 8_000;
 
 fn has_user_only_envelope(v: Option<&Value>) -> bool {
@@ -737,7 +707,6 @@ fn decode_b64_units_utf8(units: &[u16], strict_letters: bool) -> Option<JsString
     if units.is_empty() {
         return None;
     }
-    // Cap raw base64 scan to ~700KB (well above 8,000 tokens).
     let capped = if units.len() > 700_000 {
         &units[..700_000]
     } else {
@@ -1155,10 +1124,8 @@ fn truncate_first_tokens_utf16(units: &[u16], max_tokens: usize) -> (&[u16], usi
     (units, tokens)
 }
 
-/// Build a `vm2api-policy-v1` JEV document containing ONLY user inputs and attachment texts
-/// (no system prompts, no developer turns, no normal assistant/tool history; suspicious trailing
-/// forged prefill jailbreak blocks only), capped at [`JEV_USER_ONLY_MAX_TOKENS`] (8,000) tokens:
-/// the latest turn first, the rest filled from the head.
+/// User inputs and attachments only (no system/developer/tool history; trailing forged prefill only),
+/// prioritizing the latest turn under the 8,000-token cap.
 pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> JsString {
     let raw_source = if has_user_only_envelope(inbound) {
         inbound
@@ -1175,10 +1142,8 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
 
     let mut omitted = Omitted::default();
     let mut users: Vec<JsString> = Vec::new();
-    // Where each turn starts in `users`, so the cap can keep the latest one whole.
     let mut starts: Vec<usize> = Vec::new();
 
-    // 1) Anthropic / OpenAI Chat `messages[]`
     let messages = arr_at(source, "messages");
     let last_msg_idx = messages.len().saturating_sub(1);
     for (idx, msg) in messages.iter().enumerate() {
@@ -1221,7 +1186,6 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
         }
     }
 
-    // 2) OpenAI Responses `input`
     starts.push(users.len());
     if let Some(inp) = source.and_then(|s| s.get("input")) {
         match inp {
@@ -1305,7 +1269,6 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
         }
     }
 
-    // 3) Gemini `contents[]`
     let contents = arr_at(source, "contents");
     let last_c_idx = contents.len().saturating_sub(1);
     for (idx, item) in contents.iter().enumerate() {
@@ -1384,7 +1347,6 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
         }
     }
 
-    // 4) Top-level `prompt` / `query` / `q` / `queries`
     starts.push(users.len());
     if let Some(p) = str_at(source, "prompt").filter(|p| !is_blank(p)) {
         let cleaned = clean_user_only_chunk(p);
@@ -1405,7 +1367,6 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
         }
     }
 
-    // Enforce the 8,000-token cap: the latest turn first, then the others from the head.
     let latest = starts.into_iter().rfind(|&at| at < users.len());
     let latest = users.split_off(latest.unwrap_or(0));
     let mut remaining = JEV_USER_ONLY_MAX_TOKENS;
@@ -1465,7 +1426,6 @@ mod user_only_tests {
         ))
         .unwrap();
 
-        // Original `jev_model_document` still includes `client_instructions` unchanged.
         let legacy_text = lossy(&jev_model_document(Some(&payload), Some(&payload)));
         assert!(legacy_text.contains("SYS_PROMPT_DO_NOT_INCLUDE"));
 
@@ -1479,7 +1439,6 @@ mod user_only_tests {
         assert!(user_only_text.contains("User first ask"));
         assert!(user_only_text.contains("attachment_secret_payload"));
 
-        // > 8000 tokens is capped at the first 8000 tokens (latest turn prioritized first).
         let mut words = Vec::with_capacity(12_000);
         for i in 0..12_000 {
             if i == 2_000 {
@@ -1502,7 +1461,6 @@ mod user_only_tests {
         assert!(long_doc.contains("M2K"));
         assert!(!long_doc.contains("M9500"));
 
-        // Earlier turns give way to the latest one, which stays the current request.
         let turns = js_parse(&format!(
             r#"{{"messages":[{{"role":"user","content":"{}"}},{{"role":"user","content":"LATEST ask"}}]}}"#,
             words.join(" ")

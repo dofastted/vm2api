@@ -25,6 +25,7 @@ pub use traffic_guard::*;
 pub use vm2_admission::classify::ClientClass;
 pub use vm2_admission::client_release_guard;
 pub use vm2_engine::*;
+pub use vm2_review::jev::safe_jev_feedback::{FeedbackJsonInput, SafeJevRejectionReport};
 
 #[cfg(test)]
 mod tests {
@@ -40,7 +41,6 @@ mod tests {
 
     #[test]
     fn calendar_expiry_clamps_end_of_month_in_utc() {
-        // 2026-01-31T12:34:56Z + 1m -> 2026-02-28T12:34:56Z
         let jan31 = Utc
             .with_ymd_and_hms(2026, 1, 31, 12, 34, 56)
             .unwrap()
@@ -51,7 +51,6 @@ mod tests {
             .timestamp();
         assert_eq!(calendar_expiry(jan31, "1m"), Some(feb28));
 
-        // 2024-01-31T00:00:00Z + 1m -> 2024-02-29T00:00:00Z (leap year)
         let leap_jan31 = Utc
             .with_ymd_and_hms(2024, 1, 31, 0, 0, 0)
             .unwrap()

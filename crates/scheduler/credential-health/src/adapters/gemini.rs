@@ -18,8 +18,7 @@ pub struct Evidence {
     pub appeal_url: Option<String>,
 }
 
-/// Only evidence from the pinned model test can validate an account. A failed
-/// OAuth refresh can invalidate a grant, but a successful refresh cannot admit it.
+/// Only pinned model tests validate an account; failed refresh invalidates, successful refresh never admits.
 pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
     if origin.channel == Channel::GeminiNative {
         return observe_standalone(origin, raw);
@@ -46,8 +45,7 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
     if origin.source == Source::Refresh
         && http.error_code.as_deref() == Some("gemini_proxy_unavailable")
     {
-        // Avoid hammering the same unavailable proxy binding every 60s. Binding another proxy
-        // changes the credential generation, which drops this fault without waiting.
+        // Binding another proxy changes credential generation and clears this fault immediately.
         const GEMINI_PROXY_UNAVAILABLE_RETRY_MS: u64 = 600_000;
         let mut signal = Signal::account(ProxyEgress).with_message(http.error_code.clone());
         signal.until_ms = Some(
@@ -74,12 +72,10 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
     ]
     .into_iter()
     .flatten()
-    // During model_test, `gemini_auth_failed` labels any 401 (including an expired access token);
-    // definitive OAuth reauth is handled by `revoked_cause` above.
+    // `gemini_auth_failed` labels any 401; definitive OAuth reauth is handled by `revoked_cause` above.
     .filter(|&code| !(origin.source == Source::ModelTest && code == "gemini_auth_failed"))
     .find_map(eligibility);
-    // Google can lift these without a new login, so they never quarantine the account: a failed
-    // model test is repeated an hour later and a business request only asks for one.
+    // Google can lift these without re-login, so retest later instead of quarantining.
     let retested = rejection.is_some_and(is_retested_rejection);
     let quarantine = rejection.filter(|_| !retested).map(|code| {
         http.decorate(
@@ -188,7 +184,6 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
     origin.observation(vec![Signal::account(PathRestored), tested(failure)])
 }
 
-/// A pending verification, or an unsupported region, client or account tier.
 pub(crate) fn is_retested_rejection(code: ReasonCode) -> bool {
     matches!(
         code,
@@ -196,10 +191,6 @@ pub(crate) fn is_retested_rejection(code: ReasonCode) -> bool {
     )
 }
 
-// Auth failure markers emitted when OAuth refresh or credential verification
-// definitively failed and operator re-authorization is required (excluding
-// transient local `oauth_refresh_failed` errors). `gemini_oauth_required` and
-// `gemini_auth_failed` label any 401, including an expired access token.
 fn revoked_auth_cause(code: &str) -> Option<&'static str> {
     if code.eq_ignore_ascii_case("invalid_grant") || code == "oauth_revoked" {
         Some("invalid_grant")
@@ -227,7 +218,6 @@ fn is_non_edge_upstream_403(http: &HttpEvidence, upstream_reason: Option<&str>) 
         })
 }
 
-// Standalone Google AI Plan credentials have no host model-test route.
 pub fn is_auth_rejection(code: &str) -> bool {
     matches!(
         code,

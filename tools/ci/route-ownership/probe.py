@@ -20,6 +20,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 # Paths nobody registered: answered 404 and counted as unregistered.
 UNREGISTERED_PROBES = [('POST', '/api/__unregistered_probe__'), ('DELETE', '/api/panel/__unregistered_probe__/x'), ('PUT', '/v1/__unregistered_probe__')]
+REQUIRED_REGISTERED_PROBES = [
+    ('GET', '/api/panel/siwc/terms'),
+    ('POST', '/api/panel/siwc/terms/accept'),
+]
 UNREGISTERED_WS_PROBE = '/api/__unregistered_ws_probe__'
 NOT_FOUND = {'type': 'not_found_error', 'code': 'not_found', 'message': 'Route not found'}
 
@@ -115,6 +119,19 @@ def main():
         failures.append(f"needs_node={first['needs_node']}, expected False")
     if registered != 0:
         failures.append(f'{registered} registered route(s) fell through to the 404 fallback')
+
+    required_before = first['forwarded']['unregistered']
+    for method, path in REQUIRED_REGISTERED_PROBES:
+        status, _, body = request(base, args.key, method, path)
+        print(f'required {method} {path} -> {status}')
+        if unregistered_ok(status, body):
+            failures.append(f'{method} {path} fell through to the unregistered 404 fallback')
+    required_after = routes_snapshot(base, args.internal_token)
+    if required_after['forwarded']['unregistered'] != required_before:
+        failures.append(
+            'required SIWC route probe changed the unregistered counter: '
+            f'{required_before} -> {required_after["forwarded"]["unregistered"]}'
+        )
 
     for method, path in UNREGISTERED_PROBES:
         status, _, body = request(base, args.key, method, path)

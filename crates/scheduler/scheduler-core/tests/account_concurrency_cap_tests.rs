@@ -1,6 +1,3 @@
-//! Optional account-level concurrency cap for Codex slots sharing one upstream account
-//! (`codex.quota.account_max_concurrency`).
-
 use compact_str::CompactString;
 use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
 use scheduler_proto::*;
@@ -123,8 +120,6 @@ fn release(engine: &SchedulerEngine, lease_id: &LeaseId, outcome: ReleaseOutcome
     });
 }
 
-/// (a) Cap unset: the account counter is never touched and both slots get their full
-/// per-slot concurrency.
 #[tokio::test]
 async fn cap_off_leaves_per_slot_concurrency_untouched() {
     let engine = build_engine(snapshot(0, true, 2));
@@ -140,7 +135,6 @@ async fn cap_off_leaves_per_slot_concurrency_untouched() {
             .or_default() += 1;
         leases.push(resp.lease_id);
     }
-    // Both slots of the shared account ran at their full per-slot concurrency.
     assert_eq!(
         per_node,
         std::collections::BTreeMap::from([
@@ -149,7 +143,6 @@ async fn cap_off_leaves_per_slot_concurrency_untouched() {
         ])
     );
     assert_eq!(engine.account_concurrency_in_flight(ACCOUNT), 0);
-    // A fifth lease must fail on per-node capacity alone, not on the account.
     let err = engine.acquire(req("r4", "s4")).await.unwrap_err();
     assert!(matches!(err, ScheduleError::PoolExhausted { .. }));
     for lid in &leases {
@@ -158,8 +151,6 @@ async fn cap_off_leaves_per_slot_concurrency_untouched() {
     assert_eq!(engine.account_concurrency_in_flight(ACCOUNT), 0);
 }
 
-/// (b) Cap set: the sum across both slots never exceeds it, and the second slot is admitted
-/// again as soon as one lease is released.
 #[tokio::test]
 async fn cap_bounds_the_sum_across_slots_of_one_account() {
     let engine = build_engine(snapshot(2, true, 2));
@@ -169,7 +160,6 @@ async fn cap_bounds_the_sum_across_slots_of_one_account() {
 
     let blocked = engine.acquire(req("r3", "s3")).await.unwrap_err();
     assert!(matches!(blocked, ScheduleError::PoolExhausted { .. }));
-    // Neither slot grew: the third lease was refused before touching any node counter.
     assert_eq!(engine.account_concurrency_in_flight(ACCOUNT), 2);
 
     release(&engine, &first.lease_id, ReleaseOutcome::Ok);
@@ -182,8 +172,6 @@ async fn cap_bounds_the_sum_across_slots_of_one_account() {
     assert_eq!(engine.account_concurrency_in_flight(ACCOUNT), 0);
 }
 
-/// (c) Every release path returns the account counter to zero: success, error, abort, and the
-/// lease reaper. A leaked increment would block the account forever.
 #[tokio::test]
 async fn every_release_path_decrements_the_account_counter() {
     let engine = build_engine(snapshot(3, true, 3));
@@ -206,7 +194,6 @@ async fn every_release_path_decrements_the_account_counter() {
         );
     }
 
-    // Reaper: an expired lease must release the account slot too.
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let reaper_engine =
         SchedulerEngine::with_clock(EngineOptions::default(), Arc::clone(&clock) as Arc<_>);
@@ -228,7 +215,6 @@ async fn every_release_path_decrements_the_account_counter() {
     drop(leaked);
 }
 
-/// (d) Per-slot fallback keys (`codex_vm:<id>`) are never aggregated.
 #[tokio::test]
 async fn per_slot_fallback_keys_are_not_aggregated() {
     let engine = build_engine(snapshot(2, false, 2));
@@ -249,7 +235,6 @@ async fn per_slot_fallback_keys_are_not_aggregated() {
     }
 }
 
-/// (e) Admin pin / directed calls bypass the cap exactly as they bypass the per-node cap.
 #[tokio::test]
 async fn admin_pin_bypasses_the_account_cap() {
     let engine = build_engine(snapshot(1, true, 4));
@@ -262,7 +247,6 @@ async fn admin_pin_bypasses_the_account_cap() {
     pinned.pin_node_key = Some(NodeKey::from("codex_vm:vm2"));
     let resp = engine.acquire(pinned).await.unwrap();
     assert_eq!(resp.selected_node.node_key, "codex_vm:vm2");
-    // Bypassed: the account counter is above the cap only while the pinned lease lives.
     assert_eq!(engine.account_concurrency_in_flight(ACCOUNT), 1);
 
     release(&engine, &resp.lease_id, ReleaseOutcome::Ok);
@@ -270,7 +254,6 @@ async fn admin_pin_bypasses_the_account_cap() {
     assert_eq!(engine.account_concurrency_in_flight(ACCOUNT), 0);
 }
 
-/// (f) Explain: when the account cap is what keeps a node out, the decision says so.
 #[tokio::test]
 async fn explain_reports_the_account_cap_refusal() {
     let engine = build_engine(snapshot(1, true, 4));
@@ -287,7 +270,6 @@ async fn explain_reports_the_account_cap_refusal() {
     assert_eq!(account_entry.reason, ExcludeReason::CapacityFull);
     assert_eq!(account_entry.detail, "account_concurrency=1/1");
 
-    // Per-node metrics carry the account view so the order entries show why the node is held.
     assert!(
         explain
             .order

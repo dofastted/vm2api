@@ -529,6 +529,7 @@ pub fn normalize_codex_routing(raw: Js<'_>) -> Value {
         norm_toggle(g("client_features"), false),
     );
     out.insert("analytics".into(), norm_toggle(g("analytics"), false));
+    out.insert("siwc".into(), norm_toggle(g("siwc"), true));
     out.insert(
         "media".into(),
         vm2_core::routing::CodexMedia::of(raw.unwrap_or(&Value::Null)).to_json(),
@@ -575,6 +576,7 @@ pub fn merge_codex_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
             "websocket"
                 | "client_features"
                 | "analytics"
+                | "siwc"
                 | "media"
                 | "workspace_privacy"
                 | "media_prices"
@@ -1065,6 +1067,7 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
         "exhaustion_guard",
         "exhaustion_guard_new_session",
         "exhaustion_guard_stop",
+        "gate_overshoot",
     ] {
         data["quota"][field] = anthropic["quota"][field].clone();
     }

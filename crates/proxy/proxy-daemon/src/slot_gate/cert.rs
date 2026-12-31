@@ -1,7 +1,3 @@
-//! One self-signed certificate per node, kept across restarts so the fingerprint
-//! the control plane pinned stays valid. Port of `slotgate/cert.go`; the two read
-//! each other's files, which keeps rollback to the Go gate open.
-
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Datelike, Months, NaiveDateTime, TimeDelta, Utc};
@@ -28,11 +24,9 @@ const GENERALIZED_TIME: u8 = 0x18;
 const VERSION_TAG: u8 = 0xa0;
 const EXTENSIONS_TAG: u8 = 0xa3;
 
-/// ecdsa-with-SHA256 (1.2.840.10045.4.3.2).
 const SIGNATURE_ALGORITHM: &[u8] = &[
     0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02,
 ];
-/// id-ecPublicKey with secp256r1.
 const PUBLIC_KEY_ALGORITHM: &[u8] = &[
     0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48,
     0xce, 0x3d, 0x03, 0x01, 0x07,
@@ -45,10 +39,7 @@ const EXTENSIONS: &[u8] = &[
     0x05, 0x05, 0x07, 0x03, 0x01,
 ];
 
-/// Server config from `dir`, creating the pair first when it is missing, broken,
-/// mismatched or outside its validity.
 pub(super) fn load_or_create(dir: &Path) -> io::Result<ServerConfig> {
-    // Workspace pins `rustls` to `ring` (see `cluster_direct.rs`).
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     if let Some(cfg) = load(dir, &provider) {
@@ -193,7 +184,6 @@ fn der(tag: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// DER INTEGER body of an unsigned value.
 fn positive_integer(bytes: &[u8]) -> Vec<u8> {
     let start = bytes
         .iter()
@@ -206,7 +196,6 @@ fn positive_integer(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// RFC 5280: UTCTime through 2049, GeneralizedTime after.
 fn time(at: DateTime<Utc>) -> Vec<u8> {
     if at.year() < 2050 {
         der(UTC_TIME, at.format("%y%m%d%H%M%SZ").to_string().as_bytes())
@@ -218,7 +207,6 @@ fn time(at: DateTime<Utc>) -> Vec<u8> {
     }
 }
 
-/// `(tag, body, rest)` of the first DER element.
 fn element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (&tag, input) = input.split_first()?;
     let (&first, mut input) = input.split_first()?;
@@ -243,7 +231,6 @@ fn validity(cert: &[u8]) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
     if tag == VERSION_TAG {
         tbs = after_version;
     }
-    // serialNumber, signature, issuer
     for _ in 0..3 {
         tbs = element(tbs)?.2;
     }

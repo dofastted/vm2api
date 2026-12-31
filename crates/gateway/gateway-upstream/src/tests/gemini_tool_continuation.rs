@@ -3199,6 +3199,7 @@ pub(super) fn gemini_lineage_digest_distinguishes_same_length_base64_media() {
                 citations: None,
                 video_metadata: None,
                 media_resolution: None,
+                media_options: None,
             }),
             block_boundary: true,
             cache_ttl: None,
@@ -3924,6 +3925,110 @@ pub(super) async fn gemini_cold_start_400_retry_isolates_trailing_call_ids_again
     assert_eq!(r2.status, StatusCode::OK);
     assert_eq!(seen.lock().unwrap()[2].conv_id, healed_conv_id);
     server.abort();
+}
+
+pub(super) async fn gemini_stand_in_session_hits_do_not_repeat_the_switch_reset() {
+    let scripted = Arc::new(Mutex::new(ScriptedReplies::new()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (addr, server) = spawn_ownership_guard_mock(
+        Arc::default(),
+        Arc::default(),
+        Arc::clone(&scripted),
+        Arc::clone(&seen),
+    );
+    let send = async |runner: &FailoverRunner, id: &str, contents: &[serde_json::Value]| {
+        scripted.lock().unwrap().push_back((
+            vec![],
+            concat!(
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}],",
+                "\"usageMetadata\":{\"promptTokenCount\":120,\"candidatesTokenCount\":2}}\n\n",
+                "event: kin_provider_result\ndata: {\"awaiting_tool_results\":false}\n\ndata: [DONE]\n\n"
+            )
+            .to_owned(),
+        ));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", HeaderValue::from_static("stand-in-session"));
+        let path = "/v1beta/models/gemini-4-neon:generateContent";
+        let body = serde_json::json!({
+            "tools": [{"functionDeclarations": [{"name": "read_file", "parameters": {"type": "object"}}]}],
+            "contents": contents,
+        });
+        let req = UnifiedRequestContext {
+            request_id: CompactString::from(id),
+            endpoint_kind: InboundEndpointKind::Gemini {
+                path_and_query: path.to_owned(),
+            },
+            method: "POST".to_owned(),
+            path: path.to_owned(),
+            headers,
+            raw_body: Bytes::from(body.to_string()),
+            api_key: ApiKeyAuthRecord {
+                allowed_pool_ids: vec![CompactString::const_new("__virtual_gemini__")],
+                ..sample_api_key()
+            },
+            client_ip: None,
+            device_id: None,
+        };
+        let UnifiedExecutionOutcome::Immediate(reply) = runner.execute_unified(req).await.unwrap()
+        else {
+            panic!("expected a non-streaming Gemini response");
+        };
+        assert_eq!(reply.status, StatusCode::OK);
+    };
+
+    // Restore the scheduler's actual session key as a committed A -> B replacement.
+    let (first, _, original) = build_single_gemini_runner("gem-a", addr, vec![], vec![]);
+    let mut contents =
+        vec![serde_json::json!({"role":"user","parts":[{"text":"Review this file"}]})];
+    send(&original, "original", &contents).await;
+    let mut binding = first
+        .query_sticky(&Default::default())
+        .bindings
+        .into_iter()
+        .find(|b| b.scope_kind == scheduler_proto::StickyScopeKind::Session)
+        .expect("first turn must establish a session binding");
+    binding.node_key = CompactString::const_new("gemini_env:gem-b");
+    binding.node_id = CompactString::const_new("gem-b");
+    binding.stood_in = true;
+    binding.generation = 2;
+    // A pending explicit reset must still fire once, then the same binding should stay warm.
+    let reset = scheduler_proto::StickyResetWatermarkDto {
+        scope_key: CompactString::const_new("all"),
+        reset_generation: 3,
+        updated_at_ms: binding.last_seen_ms,
+    };
+    let (engine, log, runner) =
+        build_single_gemini_runner("gem-b", addr, vec![binding], vec![reset]);
+    for id in ["reset", "resume-1", "resume-2"] {
+        contents.extend([
+            serde_json::json!({"role": "model", "parts": [{"text": "ok"}]}),
+            serde_json::json!({"role": "user", "parts": [{"text": id}]}),
+        ]);
+        send(&runner, id, &contents).await;
+    }
+    server.abort();
+    let attempts = log.attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 3);
+    assert!(
+        attempts
+            .iter()
+            .all(|a| a.selection_reason.as_deref() == Some("session_hit"))
+    );
+    assert!(
+        engine
+            .query_sticky(&Default::default())
+            .bindings
+            .iter()
+            .any(|b| b.stood_in && b.hits >= 4)
+    );
+    let turns = seen.lock().unwrap();
+    assert_eq!(turns.len(), 4);
+    assert!(turns[0].reset_hdr.is_none());
+    assert_ne!(turns[0].conv_id, turns[1].conv_id);
+    assert_eq!(turns[1].reset_hdr.as_deref(), Some("1"));
+    assert_eq!(turns[1].conv_id, turns[2].conv_id);
+    assert_eq!(turns[2].conv_id, turns[3].conv_id);
+    assert!(turns[2..].iter().all(|r| r.reset_hdr.is_none()));
 }
 
 pub(super) async fn gemini_lineage_state_transitions_branch_isolation_and_stream_settlement_ordering()

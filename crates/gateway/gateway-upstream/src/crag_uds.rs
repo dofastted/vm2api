@@ -72,8 +72,6 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-// --- CRAG 6.0.5 (`#3053` / `#3057`) `prompt_spec` v1 & `caller_system` assembly ---
-
 pub const CRAG_PROMPT_SPEC_VERSION: u32 = 1;
 pub const CRAG_CLI_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 
@@ -130,11 +128,7 @@ impl Default for CragPromptIdentitySpec {
     }
 }
 
-/// CRAG 6.0.5 environment section controls.
-/// Keeps master `enabled` switch strictly separated from sub-switches
-/// (`instructions` / `timezone` / `locale` / `model_extra`) without folding or collapsing
-/// semantics: `enabled: true` with all sub-switches `false` remains `enabled: true` (base
-/// `# Environment` block only), while `enabled: false` cleanly suppresses wire injection.
+/// Keep master `enabled` distinct from sub-switches: `enabled: true` with all sub-switches false still emits base `# Environment`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CragEnvironmentSectionSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -148,9 +142,7 @@ pub struct CragEnvironmentSectionSpec {
     pub locale_value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    /// Client `# Memory` directory for `caller_paths_verbatim_v1` workers (vm2api#4806), which
-    /// write `# Memory` as exactly this path. Kept regardless of `enabled`: `# Memory` is not part
-    /// of the environment section. Older workers ignore the unknown key.
+    /// `# Memory` path for `caller_paths_verbatim_v1` workers; kept even when `enabled` is false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_dir: Option<String>,
 }
@@ -247,7 +239,6 @@ pub struct CragEnvPayload {
     pub inject_if_missing: bool,
 }
 
-/// Response payload returned by CRAG `2.1.337+` `POST /internal/v1/spec/reload`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CragSpecReloadResponse {
     #[serde(default)]
@@ -290,7 +281,6 @@ fn sanitize_compaction_trigger(raw: Option<&str>) -> Option<&'static str> {
     raw.and_then(gateway_proto::wire::anthropic::normalize_compaction_trigger)
 }
 
-/// Canonical CRAG 6.0.5+ `prompt_spec` v1 (`#3053` / `#3057` / `2.1.337`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CragPromptSpec {
     pub version: u32,
@@ -457,8 +447,6 @@ impl CragPromptSpec {
         }
     }
 
-    /// Derive optional `crag_env` strictly from `sections.environment` (returns `None` when
-    /// passthrough or `environment.enabled == false` or neither timezone nor locale value is active).
     pub fn derive_crag_env(&self) -> Option<CragEnvPayload> {
         if self.passthrough || !self.sections.environment.enabled {
             return None;
@@ -490,9 +478,7 @@ pub(crate) fn thread_dom_reparse_count() -> usize {
     THREAD_DOM_REPARSE_COUNT.with(std::cell::Cell::get)
 }
 
-/// Rolling-compat `body.crag_*` keys that only CRAG kernels advertising the matching capability
-/// parse; every other kernel (`bin/kin-kernel` wrap/shm, `cli-node`, legacy CRAG) rejects them
-/// (`crag_persona_preset: Extra inputs are not permitted`).
+/// Only capability-advertising CRAG kernels accept these keys; other kernels reject them as extra inputs.
 pub const CRAG_ROLLING_COMPAT_BODY_KEYS: [&str; 4] = [
     "crag_persona_preset",
     "crag_prompt_version",
@@ -500,11 +486,6 @@ pub const CRAG_ROLLING_COMPAT_BODY_KEYS: [&str; 4] = [
     "crag_env",
 ];
 
-/// Which rolling-compat tail fields a kernel with `caps` accepts for `spec`
-/// (Rust parity of Node `gateCragBody`):
-/// - `crag_persona_preset` / `crag_env` need `headless_claude_bridge_v1`;
-/// - `crag_prompt_spec` needs `prompt_spec_v1`;
-/// - `official` / `custom` `crag_persona_preset` additionally need `prompt_spec_v1`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct RollingCompatPlan {
     persona_preset: bool,
@@ -526,10 +507,6 @@ fn rolling_compat_plan(spec: &CragPromptSpec, caps: CragBodyCaps) -> RollingComp
     }
 }
 
-/// Serializes a strongly-typed outbound body struct in a single pass, optionally appending
-/// CRAG `6.0.7` rolling-compatibility `crag_persona_preset` / `crag_prompt_spec` / `crag_env`
-/// tail fields (gated by the target kernel's `caps`) directly onto the JSON object buffer
-/// without any secondary `serde_json::Value` DOM deserialization or `#[serde(flatten)]` buffering.
 pub fn serialize_crag_body_once_with_rolling_compat<T: Serialize>(
     payload: &T,
     clean_spec: Option<&CragPromptSpec>,
@@ -584,7 +561,6 @@ pub struct CragDispatchRequest {
     pub stream: bool,
     pub delivery_mode: SseMode,
     pub headers: BTreeMap<String, String>,
-    /// Original untouched JSON body bytes (spliced directly to avoid double JSON serialization).
     pub raw_body_bytes: Bytes,
     pub fallback_body_json: Option<serde_json::Value>,
     pub queue_wait_ms: u64,
@@ -599,13 +575,8 @@ pub struct CragDispatchRequest {
     pub first_user_prefix: Option<String>,
     pub slot_switched: Option<bool>,
     pub is_tool_continuation: Option<bool>,
-    /// Verified pure built-in fixed task kind (`"compact" | "title" | "auto_mode_classifier"`).
-    /// `None` for all custom subagents and normal turns (standard 4-block `cli` + `<system-reminder>`).
     pub builtin_task_kind: Option<String>,
-    /// Validated compaction trigger (`"manual" | "auto" | "true"`) forwarded alongside
-    /// `builtin_task_kind == Some("compact")` for CRAG's outer dispatch envelope.
     pub compaction_trigger: Option<String>,
-    /// Optional explicit wall-clock timestamp (seconds) for deterministic license tests.
     pub now_sec: Option<i64>,
 }
 
@@ -615,12 +586,6 @@ impl CragDispatchRequest {
         self.build_envelope_bytes_with_prompt_spec(None, None)
     }
 
-    /// Build the UDS JSON envelope, optionally attaching CRAG 6.0.5 `prompt_spec` v1
-    /// (`#3053` / `#3057`) at top-level `envelope.prompt_spec` and (when `body_caps` is `Some`)
-    /// rewriting `body` for the target kernel: removing `body.system` when
-    /// `caller_system.policy == Replace` in fixed `official` / `official_full` mode, dropping any
-    /// caller-supplied rolling-compat `crag_*` keys, and re-adding only the `crag_prompt_spec` /
-    /// `crag_persona_preset` / `crag_env` fields the kernel's capabilities accept.
     pub fn build_envelope_bytes_with_prompt_spec(
         &self,
         prompt_spec: Option<&CragPromptSpec>,
@@ -707,7 +672,6 @@ impl CragDispatchRequest {
         let mut buf = serde_json::to_vec(&prefix)
             .map_err(|e| GatewayError::Upstream(format!("serialize crag envelope prefix: {e}")))?;
 
-        // Replace trailing `}` with `,"body":<body_json>}`.
         if buf.last() == Some(&b'}') {
             buf.pop();
         }
@@ -773,7 +737,6 @@ impl CragDispatchRequest {
             }
         }
 
-        // Fast zero-double-serialization raw splice when no body-level `crag_prompt_spec` is attached.
         let raw_trimmed = trim_ascii_whitespace(&self.raw_body_bytes);
         if raw_trimmed.first() == Some(&b'{') && raw_trimmed.last() == Some(&b'}') {
             buf.extend_from_slice(raw_trimmed);
@@ -906,10 +869,6 @@ struct PooledUdsConn {
 
 type UdsPoolMap = DashMap<PathBuf, VecDeque<PooledUdsConn>>;
 
-/// Streaming HTTP/1.1 body reader over a `kin-kernel` Unix Domain Socket.
-///
-/// Enforces `stream_idle_timeout` on every frame, returns the persistent connection to the pool
-/// on clean EOF, and immediately closes the UDS connection on drop/cancellation.
 pub struct CragBodyStream {
     incoming: Incoming,
     idle_timeout: Duration,
@@ -955,7 +914,6 @@ impl CragBodyStream {
                         }
                         continue;
                     }
-                    // Trailers frame (if any) is ignored or preserved.
                     continue;
                 }
                 Some(Err(err)) => {
@@ -975,7 +933,6 @@ impl CragBodyStream {
         }
     }
 
-    /// Drain up to `max_bytes` from this stream (used for non-streaming or error responses).
     pub async fn collect_bounded(
         &mut self,
         max_bytes: usize,
@@ -1024,8 +981,6 @@ pub struct CragStreamResponse {
     pub socket_path: PathBuf,
 }
 
-/// Persistent UDS client for `vms/<id>/run/kernel.sock` (`crag-v2` / `kin-kernel`).
-/// Enforces `CragLicenseVerifier::check_slot` before dispatch and reuses cached worker tokens.
 pub struct CragUdsClient {
     project_root: PathBuf,
     fleet_store: Arc<dyn FleetSnapshotStore>,
@@ -1225,9 +1180,6 @@ impl CragUdsClient {
         Ok(sender)
     }
 
-    /// Acquire an HTTP/1.1 sender to `vm`'s `kernel.sock`, preferring a direct TLS 1.3
-    /// `kin-slot-gate` connection for remote cluster slots and falling back to local UDS.
-    /// Returns `(sender, via_direct_gate)`.
     pub async fn acquire_vm_http1_sender(
         &self,
         vm: &VmRuntimeRecord,
@@ -1316,9 +1268,6 @@ impl CragUdsClient {
     }
 
     #[cfg(test)]
-    /// Dispatch a streaming or non-streaming Anthropic Messages request to `kin-kernel` over UDS.
-    ///
-    /// Strictly enforces `CragLicenseVerifier::check_slot` BEFORE touching the socket (fail-closed).
     pub async fn dispatch_messages(
         &self,
         vm: &VmRuntimeRecord,
@@ -1328,10 +1277,6 @@ impl CragUdsClient {
             .await
     }
 
-    /// Dispatch a streaming or non-streaming request to `kin-kernel` over UDS with optional
-    /// CRAG 6.0.5 `prompt_spec` v1 (`#3053` / `#3057`) assembly. `body_caps` (when `Some`)
-    /// rewrites `body` and attaches only the rolling-compat `crag_*` fields the target kernel
-    /// accepts (see [`CragBodyCaps`]); `None` splices the raw body untouched.
     pub async fn dispatch_messages_with_prompt_spec(
         &self,
         vm: &VmRuntimeRecord,
@@ -1340,7 +1285,7 @@ impl CragUdsClient {
         body_caps: Option<CragBodyCaps>,
     ) -> Result<CragStreamResponse, GatewayError> {
         let now_sec = req.now_sec.unwrap_or_else(current_unix_sec);
-        // 1. Fail-closed CRAG license gate BEFORE any socket connect or token read.
+        // Fail-closed CRAG license gate BEFORE any socket connect or token read.
         self.verify_license(vm, now_sec)?;
 
         let socket_path = self.resolve_socket_path(vm);
@@ -1368,7 +1313,7 @@ impl CragUdsClient {
         if req.stream {
             http_req_builder = http_req_builder.header(TE, "trailers");
         }
-        // The kernel needs the live limit before reading the JSON policy envelope.
+        // Kernel needs the live limit before reading the JSON policy envelope.
         if let Some(limit) = self
             .fleet_store
             .routing()
@@ -1480,7 +1425,6 @@ impl CragUdsClient {
         })
     }
 
-    /// Best-effort cancellation signal (`POST /internal/v1/cancel`) on downstream disconnect.
     pub async fn cancel_request(
         &self,
         vm: &VmRuntimeRecord,
@@ -1491,9 +1435,6 @@ impl CragUdsClient {
             .await
     }
 
-    /// Best-effort cancellation signal (`POST /internal/v1/cancel`) with an optional `reason`
-    /// tag (e.g. `"output_limit"` when `ClientOutputLimiter` intentionally stops an upstream
-    /// stream after satisfying `stop_sequences` or `max_tokens`).
     pub async fn cancel_request_with_reason(
         &self,
         vm: &VmRuntimeRecord,
@@ -1541,7 +1482,8 @@ impl CragUdsClient {
         } else {
             Duration::from_secs(3)
         };
-        let resp = tokio::time::timeout(cancel_timeout, sender.send_request(http_req))
+        let cancel_deadline = tokio::time::Instant::now() + cancel_timeout;
+        let resp = tokio::time::timeout_at(cancel_deadline, sender.send_request(http_req))
             .await
             .map_err(|_| {
                 UpstreamStreamError::new(UpstreamTransportKind::Timeout, "crag cancel timeout")
@@ -1553,8 +1495,19 @@ impl CragUdsClient {
                 )
             })?;
         let status = resp.status();
-        let _ = resp.into_body().collect().await;
-        if !via_direct_gate && self.config.max_idle_per_socket > 0 && sender.is_ready() {
+        let body_drained = matches!(
+            tokio::time::timeout_at(
+                cancel_deadline,
+                http_body_util::Limited::new(resp.into_body(), 4096).collect(),
+            )
+            .await,
+            Ok(Ok(_))
+        );
+        if body_drained
+            && !via_direct_gate
+            && self.config.max_idle_per_socket > 0
+            && sender.is_ready()
+        {
             let mut entry = self.pool.entry(socket_path).or_default();
             if entry.len() < self.config.max_idle_per_socket {
                 entry.push_back(PooledUdsConn {
@@ -1567,8 +1520,6 @@ impl CragUdsClient {
     }
 
     #[cfg(test)]
-    /// Hot-reload CRAG's active protocol spec over the slot's UDS socket
-    /// (`POST /internal/v1/spec/reload` with `x-kin-internal-token` / `x-internal-token`).
     pub async fn reload_spec(
         &self,
         slot_id: &str,
@@ -1580,7 +1531,6 @@ impl CragUdsClient {
         self.reload_spec_for_vm(&vm, spec_path).await
     }
 
-    /// Hot-reload CRAG's active protocol spec for an already-resolved `VmRuntimeRecord`.
     pub async fn reload_spec_for_vm(
         &self,
         vm: &VmRuntimeRecord,
@@ -1737,9 +1687,6 @@ mod tests {
         }
     }
 
-    /// vm2api#4806: the client `# Memory` dir survives `sanitized()` whether or not the
-    /// environment section is enabled (`# Memory` is not part of it), and an internal path is
-    /// dropped like an internal `cwd`.
     #[test]
     fn crag_4806_environment_spec_keeps_valid_memory_dir_regardless_of_enabled() {
         let mem = concat!(
@@ -1769,7 +1716,6 @@ mod tests {
 
     #[test]
     fn crag_605_environment_master_switch_stays_independent_of_sub_switches() {
-        // Master `enabled: true` with ALL sub-switches `false` MUST stay `enabled: true` (no collapsing).
         let env_base_only = CragEnvironmentSectionSpec {
             slot_defaults: Vec::new(),
             enabled: true,
@@ -1791,7 +1737,6 @@ mod tests {
         assert!(sanitized.timezone_value.is_none());
         assert!(sanitized.locale_value.is_none());
 
-        // Master `enabled: false` suppresses all wire sub-switches cleanly.
         let env_disabled = CragEnvironmentSectionSpec {
             slot_defaults: Vec::new(),
             enabled: false,
@@ -1820,14 +1765,11 @@ mod tests {
             br#"{"model":"claude-sonnet-4-6","system":[{"type":"text","text":"stale"}],"messages":[{"role":"user","content":"hi"}]}"#,
         );
 
-        // 1. Backwards-compatible envelope omits `prompt_spec` and keeps `body.system` verbatim.
         let legacy_bytes = req.build_envelope_bytes().unwrap();
         let legacy_json: serde_json::Value = serde_json::from_slice(&legacy_bytes).unwrap();
         assert!(legacy_json.get("prompt_spec").is_none());
         assert_eq!(legacy_json["body"]["system"][0]["text"], "stale");
 
-        // 2. Fixed official `official_full` attaches `prompt_spec`, `crag_prompt_spec`, `crag_env`,
-        //    `crag_persona_preset`, and deletes `body.system` under `caller_system.policy == "replace"`.
         let fixed_spec = CragPromptSpec::fixed_official(
             CragPromptSpecMode::OfficialFull,
             CragPromptSectionsSpec {
@@ -1889,7 +1831,6 @@ mod tests {
         assert!(env["body"]["crag_env"].get("locale").is_none());
         assert_eq!(env["body"]["crag_env"]["inject_if_missing"], true);
 
-        // 3. Passthrough preserves `body.system`, sets `passthrough: true`, and emits no `crag_env`.
         let pt_spec = CragPromptSpec::passthrough(CragPromptSpecMode::OfficialFull);
         let pt_bytes = req
             .build_envelope_bytes_with_prompt_spec(Some(&pt_spec), Some(CragBodyCaps::ALL))
@@ -1904,7 +1845,6 @@ mod tests {
         assert!(pt_env["body"].get("crag_env").is_none());
         assert!(pt_env["body"].get("crag_persona_preset").is_none());
 
-        // 4. Zero mode preserves `body.system` and sets `crag_persona_preset == "zero"`.
         let zero_spec = CragPromptSpec::zero(None);
         let zero_bytes = req
             .build_envelope_bytes_with_prompt_spec(Some(&zero_spec), Some(CragBodyCaps::ALL))
@@ -2084,7 +2024,6 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Remote slot with healthy direct link goes straight over TLS 1.3 gate (0 local UDS hits).
         let mut resp = client
             .dispatch_messages(&remote_vm, &sample_req(br#"{"model":"claude-sonnet-4-6"}"#))
             .await
@@ -2097,11 +2036,8 @@ mod tests {
         assert!(std::str::from_utf8(&body).unwrap().contains("\"gate\""));
         assert_eq!(gate_hits.load(Ordering::SeqCst), 1);
         assert_eq!(uds_hits.load(Ordering::SeqCst), 0);
-        // One-shot TLS gate stream must NOT enter the local UDS pool.
         assert_eq!(client.pooled_idle_connections(&uds_path), 0);
 
-        // 2. Rotate link config to a bad token -> gate returns `ERR auth`, enters 30s backoff,
-        //    and seamlessly falls back to local UDS (`SocketRelay`).
         dialer.upsert_link(ClusterDirectLinkConfig {
             node_id: CompactString::const_new("node-west"),
             address: gate_addr.ip().to_string(),
@@ -2134,7 +2070,6 @@ mod tests {
         assert_eq!(zero.identity.billing_key.as_deref(), Some("prompt"));
         assert_eq!(zero.identity.billing_format.as_deref(), Some("angle"));
 
-        // `sanitized()` MUST coerce stray `"kv"` to valid `"angle"`, while keeping `"bare"`.
         let mut bad_zero = zero.clone();
         bad_zero.identity.billing_format = Some("kv".to_owned());
         assert_eq!(
@@ -2148,10 +2083,6 @@ mod tests {
             Some("bare")
         );
 
-        // `build_crag_request_envelope`:
-        // 1. Stage 3 CRAG count_tokens delegation: `count_tokens` under `Replace` removes
-        //    `body.system` so CRAG owns locked-version system assembly via `prompt_spec` +
-        //    `builtin_task_kind` instead of vm2api emitting hardcoded CC version blocks.
         let fixed_c1 = CragPromptSpec::fixed_official(
             CragPromptSpecMode::Official,
             CragPromptSectionsSpec::default(),
@@ -2169,7 +2100,6 @@ mod tests {
         );
         assert_eq!(ct_json["prompt_spec"]["caller_system"]["policy"], "replace");
 
-        // 2. Normal `/v1/messages` with `Replace` removes `body.system` (delegated to CRAG).
         let msg_req = sample_req(raw_body);
         let msg_env = msg_req
             .build_envelope_bytes_with_prompt_spec(Some(&fixed_c1), Some(CragBodyCaps::ALL))
@@ -2177,7 +2107,6 @@ mod tests {
         let msg_json: serde_json::Value = serde_json::from_slice(&msg_env).unwrap();
         assert!(msg_json["body"].get("system").is_none());
 
-        // 3. `Zero` with `Preserve` strips official boilerplate from `body.system` while keeping custom text.
         let zero_env = msg_req
             .build_envelope_bytes_with_prompt_spec(Some(&zero), Some(CragBodyCaps::ALL))
             .unwrap();
@@ -2199,8 +2128,6 @@ mod tests {
             stream: bool,
         }
 
-        // 1. Raw byte-identity proof: `\u0041` inside `raw_body_bytes` would be rewritten to `A`
-        //    if `serde_json::from_slice::<Value>` + `to_writer` ever ran on `raw_body_bytes`.
         reset_thread_dom_reparse_count();
         let raw_with_escape =
             br#"{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"probe-\u0041"}],"max_tokens":1024,"stream":true}"#;
@@ -2236,9 +2163,6 @@ mod tests {
             "fast raw-splice path MUST NOT parse/unescape raw_body_bytes via serde_json::Value"
         );
 
-        // 2. 400K (~1.6 MiB) single-pass `serialize_crag_body_once_with_rolling_compat` +
-        //    `attach_to_body_as_crag_prompt_spec = false` matches legacy `true` semantics 100%
-        //    with ZERO secondary JSON DOM deserializations.
         let big_chunk = "x".repeat(32_768);
         let messages_400k: Vec<serde_json::Value> = (0..52)
             .map(|i| {
@@ -2249,7 +2173,6 @@ mod tests {
             })
             .collect();
 
-        // 2a. `OfficialFull` (`Replace`): `system` already `None` in typed struct.
         reset_thread_dom_reparse_count();
         let slim_payload = TypedStubPayload {
             model: "claude-sonnet-5-5",
@@ -2300,9 +2223,6 @@ mod tests {
         let legacy_val: serde_json::Value = serde_json::from_slice(&legacy_env_bytes).unwrap();
         assert_eq!(fast_val, legacy_val);
 
-        // 3. Top-level V6 control overrides (`cache_ttl`, `preserve_cache_breakpoints`,
-        //    `virtual_cwd` / `caller_cwd`, `first_user_prefix`, `slot_switched`,
-        //    `is_tool_continuation`) serialize cleanly with 0 DOM reparses.
         let mut ctrl_req = sample_req(raw_with_escape);
         ctrl_req.cache_ttl = Some("1h".to_owned());
         ctrl_req.preserve_cache_breakpoints = Some(true);
@@ -2353,16 +2273,11 @@ mod tests {
                 .filter(|k| body.get(*k).is_some())
                 .collect()
         };
-        // Caller-forged `crag_*` keys in the raw body (failover DOM path) must never survive.
         let forged: &'static [u8] = br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}],"crag_persona_preset":"zero","crag_prompt_spec":{"version":1},"crag_prompt_version":"x","crag_env":{"timezone":"UTC"}}"#;
 
-        // (spec, caps) -> expected body keys, identical for the single-pass and DOM paths.
         let cases: [(&CragPromptSpec, CragBodyCaps, &[&str]); 9] = [
-            // wrap / shm / cc / unknown kernels: nothing.
             (&official_full, none, &[]),
             (&zero, none, &[]),
-            // legacy CRAG with `headless_claude_bridge_v1` only: zero / official_full preset +
-            // env, never `crag_prompt_spec`, never an `official` / `custom` preset.
             (
                 &official_full,
                 headless_only,
@@ -2370,7 +2285,6 @@ mod tests {
             ),
             (&zero, headless_only, &["crag_persona_preset"]),
             (&official, headless_only, &["crag_env"]),
-            // CRAG 6.0.x (`headless_claude_bridge_v1` + `prompt_spec_v1`): everything.
             (
                 &official_full,
                 CragBodyCaps::ALL,
@@ -2386,7 +2300,6 @@ mod tests {
                 CragBodyCaps::ALL,
                 &["crag_persona_preset", "crag_prompt_spec"],
             ),
-            // `prompt_spec_v1` without the headless bridge: spec only.
             (
                 &official_full,
                 CragBodyCaps {
@@ -2432,7 +2345,6 @@ mod tests {
                 "dom {caps:?} {:?}",
                 spec.mode
             );
-            // The top-level envelope `prompt_spec` (read by `bin/kin-kernel`) is always kept.
             assert_eq!(env["prompt_spec"]["mode"], spec.mode.as_str());
             if expected.contains(&"crag_persona_preset") {
                 assert_eq!(env["body"]["crag_persona_preset"], spec.mode.as_str());
@@ -2445,8 +2357,6 @@ mod tests {
 
     #[test]
     fn strip_official_boilerplate_from_body_system_carries_cache_control_backward() {
-        // 1. Dropped boilerplate block with `cache_control` carries it backward onto the last
-        //    kept system block (stripping `scope: "global"`).
         let mut body = serde_json::json!({
             "system": [
                 { "type": "text", "text": "Custom project rules." },
@@ -2466,7 +2376,6 @@ mod tests {
             serde_json::json!({ "type": "ephemeral", "ttl": "1h" })
         );
 
-        // 2. Existing `cache_control` on the previous kept block is preserved (never overwritten).
         let mut body_existing = serde_json::json!({
             "system": [
                 {
@@ -2500,14 +2409,12 @@ mod tests {
         assert_eq!(env_manual["builtin_task_kind"], "compact");
         assert_eq!(env_manual["compaction_trigger"], "manual");
 
-        // Invalid trigger values are dropped even on compact tasks.
         req.compaction_trigger = Some("bogus".to_owned());
         let env_invalid: serde_json::Value =
             serde_json::from_slice(&req.build_envelope_bytes().unwrap()).unwrap();
         assert_eq!(env_invalid["builtin_task_kind"], "compact");
         assert!(env_invalid.get("compaction_trigger").is_none());
 
-        // Non-compact tasks must never emit `compaction_trigger`.
         req.builtin_task_kind = Some("title".to_owned());
         req.compaction_trigger = Some("auto".to_owned());
         let env_title: serde_json::Value =
@@ -2521,5 +2428,106 @@ mod tests {
             serde_json::from_slice(&req.build_envelope_bytes().unwrap()).unwrap();
         assert!(env_main.get("builtin_task_kind").is_none());
         assert!(env_main.get("compaction_trigger").is_none());
+    }
+
+    #[tokio::test]
+    async fn v2_s2_cancel_request_times_out_on_stalled_response_body() {
+        use gateway_store::{ApiEndpointRecord, RoutingSnapshot, StoreError};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        struct StubFleet;
+        impl FleetSnapshotStore for StubFleet {
+            fn routing(&self) -> Arc<RoutingSnapshot> {
+                Arc::new(RoutingSnapshot::default())
+            }
+            fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+                vec![]
+            }
+            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn read_token_cached(&self, _path: &Path) -> Result<Arc<str>, StoreError> {
+                Ok(Arc::from(""))
+            }
+        }
+
+        struct AllowLicense;
+        impl CragLicenseVerifier for AllowLicense {
+            fn check_slot(
+                &self,
+                _project_root: &Path,
+                _vm: &VmRuntimeRecord,
+                _now_sec: i64,
+            ) -> CragLicenseVerdict {
+                CragLicenseVerdict::Allowed
+            }
+        }
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "vm2-s2-cancel-{}.sock",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                    match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .await;
+                let _ = stream.flush().await;
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let client = CragUdsClient::with_config(
+            std::env::temp_dir(),
+            Arc::new(StubFleet),
+            Arc::new(AllowLicense),
+            CragUdsConfig {
+                require_internal_token: false,
+                ..CragUdsConfig::default()
+            },
+        );
+        let vm = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-s2-cancel"),
+            node_key: CompactString::const_new("claude_vm:vm-s2-cancel"),
+            kernel_socket: Some(sock_path.clone()),
+            ..VmRuntimeRecord::default()
+        };
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.cancel_request_with_reason(&vm, "req-s2-stall", None, Some("output_limit")),
+        )
+        .await;
+
+        srv.abort();
+        let _ = std::fs::remove_file(&sock_path);
+
+        assert!(
+            result.is_ok(),
+            "cancel_request_with_reason hung on stalled response body past 1s"
+        );
+        assert_eq!(
+            client.pooled_idle_connections(&sock_path),
+            0,
+            "connection with undrained response body must not be returned to pool"
+        );
     }
 }

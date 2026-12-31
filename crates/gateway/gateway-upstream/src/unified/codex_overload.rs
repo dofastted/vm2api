@@ -1,4 +1,3 @@
-//! Attribute to the dispatch snapshot, never the final successful slot or a later binding.
 use gateway_ir::TargetChannel;
 use gateway_store::{
     ApiKeyAuthRecord, LogSink, PLATFORM_OWNER_SENTINEL, RequestAttemptRow, VmRuntimeRecord,
@@ -7,7 +6,6 @@ use http::{HeaderMap, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-/// Only an opted-in Codex hop with a positive upstream receipt can produce an incident.
 pub(super) struct CodexReceipt {
     account: compact_str::CompactString,
     owner: Option<compact_str::CompactString>,
@@ -37,7 +35,7 @@ impl CodexReceipt {
         {
             return None;
         }
-        // Do not substitute the slot ID, as ordinary request logs do for unbound slots.
+        // Do not substitute slot ID for unbound slots.
         let vm = vm?;
         let account = vm.account_id.as_deref()?.trim();
         if account.is_empty() || account.starts_with("openai:tok:") || account.starts_with("tok:") {
@@ -56,8 +54,7 @@ impl CodexReceipt {
     }
 
     pub(super) fn http_error(self, body: &[u8]) -> Option<CodexOverload> {
-        // The HTTP classifier also infers overload from status or message. Only use the
-        // original structured code here, before truncating the body for diagnostics.
+        // Use only the original structured error code before body truncation, not inferred HTTP overload.
         let value: Value = serde_json::from_slice(body).ok()?;
         let error = value
             .get("error")
@@ -81,8 +78,6 @@ impl CodexReceipt {
         ]
         .into_iter()
         .find(|candidate| *candidate == code)?;
-        // Same JSON tuple as recordCodexOverloadAttempt. A runtime may already supply
-        // the canonical usage key instead of the bare ChatGPT account ID.
         let usage_id = if self.account.starts_with("openai:") {
             self.account.to_string()
         } else {
@@ -96,8 +91,7 @@ impl CodexReceipt {
     }
 }
 
-/// Decorate the existing attempt, never enqueue a second row for the same hop. Keep
-/// normal log identities intact. With logging off emit only the notification receipt.
+/// Decorate the existing attempt without enqueueing a duplicate row; emit receipt only when logging is off.
 pub(super) fn enqueue_attempt(
     sink: &dyn LogSink,
     mut row: RequestAttemptRow,

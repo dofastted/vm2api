@@ -1,11 +1,12 @@
 import type { ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import type { VmProxySnap } from '@/types/panel-vm'
+import type { ProxyPoolRow } from '@/types/panel-proxy'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { geminiSeats } from '@/features/import/gemini-operations'
 import {
-  proxyGeminiRows,
+  geminiNotConfigured,
+  proxyMatchesAccount,
   proxyInGeminiFilter,
   proxyPageGeminiSeats,
   proxyTakesGemini,
@@ -33,7 +34,7 @@ vi.mock('@tanstack/react-router', () => ({
   ),
 }))
 
-const rows: VmProxySnap[] = [
+const rows: ProxyPoolRow[] = [
   {
     id: 'px-local',
     kind: 'local',
@@ -51,6 +52,7 @@ const rows: VmProxySnap[] = [
     status: 'ok',
     enabled: true,
     bound_vm_ids: ['vm-2', 'vm-3'],
+    bound_codex_vm_ids: ['vm-3'],
     geo: { country_code: 'JP', city: 'Tokyo' },
   },
   {
@@ -122,103 +124,102 @@ function render(gemini?: Parameters<typeof ProxyList>[0]['gemini']) {
   )
 }
 
-function geminiPart(html: string) {
-  const at = html.indexOf('aria-label="Gemini 代理环境名额"')
-  return at < 0 ? '' : html.slice(at)
-}
-
-function geminiTable(filter: ProxyFilter = 'all', query = '') {
-  const all = rows.filter(proxyTakesGemini)
-  return {
-    seats,
-    all,
-    rows: proxyGeminiRows(rows, seats, {
-      filter,
-      query,
-      inRegion: () => true,
-      vmName: () => '',
-    }),
-  }
-}
-
-describe('Gemini table on the proxy page', () => {
-  it('lists seats per row and the Gemini environment on it; local egress is left out', () => {
-    const gemini = geminiPart(render(geminiTable()))
-    expect(gemini).toContain('Gemini · 环境名额 1/3')
-    expect(gemini).toContain('data-gemini-proxy="px-a"')
-    expect(gemini).toContain('data-gemini-proxy="px-b"')
-    expect(gemini).toContain('data-gemini-proxy="px-c"')
-    expect(gemini).not.toContain('data-gemini-proxy="px-local"')
-    expect(gemini).toContain('aria-valuetext="已绑 1 / 1"')
-    expect(gemini).toContain('aria-valuetext="已绑 0 / 1"')
-    expect(gemini).toContain('Gemini One')
-    expect(gemini).toContain('href="/import?tab=gemini"')
-    expect(gemini).toContain('空 1')
-    expect(gemini).toContain('已禁用')
-    // Same columns as the main table, where they apply.
+describe('two independent allowances in one proxy list', () => {
+  it('requires explicit installation state before treating Gemini as not configured', () => {
+    expect(geminiNotConfigured()).toBe(false)
+    const unavailable = { available: false }
+    for (const host_installed of [undefined, null, true])
+      expect(geminiNotConfigured({ ...unavailable, host_installed })).toBe(
+        false
+      )
+    expect(
+      geminiNotConfigured({
+        ...unavailable,
+        host_installed: false,
+        host_syncing: true,
+      })
+    ).toBe(false)
+    expect(geminiNotConfigured({ ...unavailable, host_installed: false })).toBe(
+      true
+    )
+    const empty = {
+      available: true,
+      service: { installed: false },
+      payload: { state: 'not_configured' },
+    }
+    expect(geminiNotConfigured(empty)).toBe(true)
+    expect(
+      geminiNotConfigured({ ...empty, service: { installed: true } })
+    ).toBe(false)
+    expect(geminiNotConfigured({ ...empty, job: { status: 'running' } })).toBe(
+      false
+    )
+    expect(
+      geminiNotConfigured({ ...empty, payload: { state: 'installed' } })
+    ).toBe(false)
+  })
+  it('renders each proxy once, with both counts, status, region and linked environments', () => {
+    const html = render(
+      geminiSeats(5, [
+        { id: 'gemini-one', name: 'Gemini One', proxy_id: 'px-a' },
+      ])
+    )
+    expect(html.match(/role="table"/g)).toHaveLength(1)
+    for (const row of rows)
+      expect(html.split(`id="proxy-row-${row.id}"`)).toHaveLength(2)
+    const mixed = html
+      .split('id="proxy-row-px-a"')[1]
+      .split('id="proxy-row-px-b"')[0]
+    for (const text of [
+      'Claude <b>1</b>',
+      'Codex <b>1</b>',
+      '2/5 · 余 3',
+      'Gemini <b>1</b>',
+      '1/5 · 余 4',
+      'Gemini One',
+      'href="/import?tab=gemini"',
+      'JP',
+    ])
+      expect(mixed).toContain(text)
     for (const label of [
       '节点',
       '地区',
       '状态',
       '延迟',
-      '环境名额',
-      '已绑 Gemini',
-    ]) {
-      expect(gemini).toContain(`>${label}<`)
-    }
-    expect(gemini).toContain('JP')
-    // The main table above stays as it was.
-    expect(render(geminiTable())).toContain('id="proxy-row-px-a"')
-  })
-
-  it('is not shown without Gemini seats', () => {
-    expect(render()).not.toContain('Gemini 代理环境名额')
-    expect(render(null)).not.toContain('Gemini 代理环境名额')
-  })
-
-  it('「有空位 / 已满」 use Gemini seats in the Gemini table', () => {
-    const open = geminiTable('open').rows.map((p) => p.id)
-    expect(open).toEqual(['px-b'])
-    const full = geminiTable('full').rows.map((p) => p.id)
-    expect(full).toEqual(['px-a'])
-    const openHtml = geminiPart(render(geminiTable('open')))
-    expect(openHtml).toContain('data-gemini-proxy="px-b"')
-    expect(openHtml).not.toContain('data-gemini-proxy="px-a"')
-    // Claude seats do not decide it: px-a has Claude room, px-b none of its Gemini seat used.
-    expect(proxyInGeminiFilter(rows[1], 'open', seats)).toBe(false)
-    expect(proxyInGeminiFilter(rows[2], 'open', seats)).toBe(true)
-    // Health filters work as in the main table.
-    expect(geminiTable('ok').rows.map((p) => p.id)).toEqual(['px-a', 'px-b'])
-  })
-
-  it('a search respects the active filter and finds full/disabled proxies by IP or environment name', () => {
-    expect(geminiTable('all', 'line-b').rows.map((p) => p.id)).toEqual(['px-b'])
-    // Under `all`, searching by IP or environment name finds full and disabled proxies too.
-    expect(geminiTable('all', 'gemini one').rows.map((p) => p.id)).toEqual([
-      'px-a',
+      '绑定名额 · 分开计算',
+      '已绑账号',
     ])
-    expect(geminiTable('all', '198.51.100.11').rows.map((p) => p.id)).toEqual([
-      'px-a',
-    ])
-    expect(geminiTable('all', '198.51.100.13').rows.map((p) => p.id)).toEqual([
-      'px-c',
-    ])
-    // Under `open`, full and disabled proxies stay filtered out.
-    expect(geminiTable('open', 'gemini one').rows).toEqual([])
-    expect(geminiTable('open', '198.51.100.13').rows).toEqual([])
-    const roomy = geminiSeats(2, [
-      { id: 'gemini-one', name: 'Gemini One', proxy_id: 'px-a' },
-    ])!
+      expect(html).toContain(label)
+    expect(html).toContain('已禁用')
+    expect(render(null)).toContain('占用未知')
+    expect(proxyTakesGemini(rows[0])).toBe(false)
+    expect(proxyTakesGemini({ ...rows[1], address_family: 6 })).toBe(false)
+  })
+  it('searches environments without duplicating rows or losing the seat filter', () => {
+    const matching = (query: string, filter: ProxyFilter) =>
+      rows
+        .filter(
+          (p) =>
+            proxyInGeminiFilter(p, filter, seats) &&
+            proxyMatchesAccount(p, query, () => '', seats)
+        )
+        .map((p) => p.id)
+    expect(matching('', 'open')).toEqual(['px-b'])
+    expect(matching('', 'full')).toEqual(['px-a'])
+    expect(matching('gemini one', 'all')).toEqual(['px-a'])
+    expect(matching('gemini one', 'open')).toEqual([])
+    expect(matching('line-b', 'all')).toEqual(['px-b'])
+    expect(matching(rows[3].host!, 'all')).toEqual(['px-c'])
+    expect(matching(rows[3].host!, 'open')).toEqual([])
+    expect(matching(rows[1].host!, 'ok')).toEqual(['px-a'])
     expect(
-      proxyGeminiRows(rows, roomy, {
-        filter: 'open',
-        query: 'gemini one',
-        inRegion: () => true,
-        vmName: () => '',
-      }).map((p) => p.id)
-    ).toEqual(['px-a'])
+      proxyInGeminiFilter(
+        rows[1],
+        'open',
+        geminiSeats(2, [{ id: 'gemini-one', proxy_id: 'px-a' }])!
+      )
+    ).toBe(true)
   })
-
   it('needs an admin, a reported cap and an available Gemini inventory', () => {
     const inventory = {
       available: true,

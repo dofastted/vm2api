@@ -25,7 +25,6 @@ fn inject_identity_pins_registered_installation_id_over_synthesized() {
         Some(registered)
     );
 
-    // Without a registered id the caller-supplied value is kept.
     let unknown = ResolvedCodexSlotIdentity {
         device_id: None,
         client_environment: None,
@@ -345,7 +344,6 @@ async fn codex_uds_routes_remote_slot_via_tls13_gate_and_local_slot_via_uds() {
 
     let env = sample_codex_envelope();
 
-    // Remote slot -> TLS 1.3 direct gate
     let remote_vm = VmRuntimeRecord {
         vm_id: CompactString::const_new("codex-remote-1"),
         node_key: CompactString::const_new("codex_vm:codex-remote-1"),
@@ -367,7 +365,6 @@ async fn codex_uds_routes_remote_slot_via_tls13_gate_and_local_slot_via_uds() {
     assert_eq!(gate_hits.load(Ordering::SeqCst), 1);
     assert_eq!(uds_hits.load(Ordering::SeqCst), 0);
 
-    // Local slot (no `node_id`) -> local UnixStream
     let local_vm = VmRuntimeRecord {
         vm_id: CompactString::const_new("codex-local-1"),
         node_key: CompactString::const_new("codex_vm:codex-local-1"),
@@ -454,7 +451,6 @@ async fn checkout_or_dial_drops_dashmap_guard_before_awaiting_sender_ready() {
         .body(Full::new(Bytes::from_static(b"{}")))
         .unwrap();
     let first_resp = sender.send_request(first_req).await.unwrap();
-    // Put the in-flight HTTP/1.1 sender into the pool so `checkout_or_dial` suspends on `ready().await`.
     client.return_sender(&sock_path, sender);
 
     let client_checkout = Arc::clone(&client);
@@ -471,7 +467,6 @@ async fn checkout_or_dial_drops_dashmap_guard_before_awaiting_sender_ready() {
     let sock_contend = sock_path.clone();
     let contend_fut = async move {
         tokio::task::yield_now().await;
-        // Must not deadlock on DashMap shard lock while `checkout_or_dial` awaits `sender.ready()`.
         assert!(client_contend.pool.get_mut(&sock_contend).is_some());
         let _ = body_release_tx.send(());
         let _ = first_resp.into_body().collect().await.unwrap();
@@ -623,8 +618,6 @@ async fn codex_uds_discovers_shared_abi2_daemon_and_injects_account_generation()
         Arc::new(EmptyTokenFleet),
         Arc::new(ApiDirectClient::default()),
     );
-    // Simulate real production state: `vm.kernel_socket` points to nonexistent per-slot path,
-    // and `envelope.account` is `None`.
     let vm = VmRuntimeRecord {
         vm_id: CompactString::const_new("vm-codex-01"),
         node_key: CompactString::const_new("codex_vm:vm-codex-01"),
@@ -648,7 +641,6 @@ async fn codex_uds_discovers_shared_abi2_daemon_and_injects_account_generation()
     assert_eq!(resp1.headers.get("x-codex-via").unwrap(), "shared-abi2");
     let _ = resp1.body.collect_bounded(4096).await.unwrap();
 
-    // Second call reuses cached generation (GET /internal/v1/accounts still called once).
     let mut resp2 = client
         .dispatch_responses(
             &vm,
@@ -713,7 +705,6 @@ async fn codex_uds_retries_safe_409_generation_mismatch_only_when_upstream_sent_
                         let got_gen = parsed["account"]["env_generation"].as_u64().unwrap_or(0);
                         if attempt == 1 {
                             assert_eq!(got_gen, 1);
-                            // Bump generation on the daemon and return safe 409 (x-kin-upstream-sent: 0).
                             lg.store(2, Ordering::SeqCst);
                             return Ok(Response::builder()
                                 .status(StatusCode::CONFLICT)
@@ -730,7 +721,6 @@ async fn codex_uds_retries_safe_409_generation_mismatch_only_when_upstream_sent_
                                 .body(Full::new(Bytes::from_static(b"ok-after-refresh")))
                                 .unwrap());
                         }
-                        // Attempt 3: unsafe 409 (x-kin-upstream-sent: 1) -> must NOT retry!
                         lg.store(3, Ordering::SeqCst);
                         Ok(Response::builder()
                             .status(StatusCode::CONFLICT)
@@ -782,7 +772,6 @@ async fn codex_uds_retries_safe_409_generation_mismatch_only_when_upstream_sent_
     let mut env = sample_codex_envelope();
     env.account = None;
 
-    // Safe 409 (upstream_sent=0) -> auto-refreshes gen 1->2 and succeeds!
     let mut resp = client
         .dispatch_responses(
             &vm,
@@ -800,7 +789,6 @@ async fn codex_uds_retries_safe_409_generation_mismatch_only_when_upstream_sent_
     );
     assert_eq!(post_attempts.load(Ordering::SeqCst), 2);
 
-    // Unsafe 409 (upstream_sent=1) -> strictly NO retry, returns 409 with preserved body!
     let mut resp_unsafe = client
         .dispatch_responses(
             &vm,
@@ -858,7 +846,6 @@ async fn shared_codex_unregistered_account_pre_send_404_recovers_or_triggers_tra
                             && req.uri().path() == "/internal/v1/accounts"
                         {
                             let cur = st.load(Ordering::SeqCst);
-                            // Stage 1: vm-transient has finished reconciling; vm-missing is still absent.
                             let body = if cur >= 1 {
                                 r#"{"accounts":[{"ref":"vm-transient","env_generation":3}]}"#
                             } else {
@@ -901,7 +888,6 @@ async fn shared_codex_unregistered_account_pre_send_404_recovers_or_triggers_tra
                                 )))
                                 .unwrap());
                         }
-                        // Upstream-sent=1 404 (e.g. OpenAI model_not_found) -> must pass through verbatim!
                         Ok(Response::builder()
                             .status(StatusCode::NOT_FOUND)
                             .header("x-kin-upstream-sent", "1")
@@ -947,7 +933,6 @@ async fn shared_codex_unregistered_account_pre_send_404_recovers_or_triggers_tra
     let mut env = sample_codex_envelope();
     env.account = None;
 
-    // 1) Transient startup reconcile race recovers transparently on single re-probe.
     let vm_transient = VmRuntimeRecord {
         vm_id: CompactString::const_new("vm-transient"),
         node_key: CompactString::const_new("codex_vm:vm-transient"),
@@ -969,7 +954,6 @@ async fn shared_codex_unregistered_account_pre_send_404_recovers_or_triggers_tra
         Bytes::from_static(b"ok-after-reconcile")
     );
 
-    // 2) Persistently unregistered account surfaces UpstreamTransportKind::Connect for slot failover.
     let vm_missing = VmRuntimeRecord {
         vm_id: CompactString::const_new("vm-missing"),
         node_key: CompactString::const_new("codex_vm:vm-missing"),
@@ -994,7 +978,6 @@ async fn shared_codex_unregistered_account_pre_send_404_recovers_or_triggers_tra
         "expected GatewayError::Upstream(not registered yet), got: {err:?}"
     );
 
-    // 3) Upstream 404 (`x-kin-upstream-sent: 1`) is preserved verbatim without retry or transport conversion.
     let vm_upstream_404 = VmRuntimeRecord {
         vm_id: CompactString::const_new("vm-upstream-404"),
         node_key: CompactString::const_new("codex_vm:vm-upstream-404"),
@@ -1175,7 +1158,6 @@ async fn codex_uds_file_upload_abi1_abi2_capability_gate_and_409_retry() {
         ..Default::default()
     };
 
-    // 1) Kernel missing `files_upload` capability -> explicit UnsupportedCapability, 0 upload hits!
     let err = client
         .dispatch_file_upload(
             &vm,
@@ -1206,7 +1188,6 @@ async fn codex_uds_file_upload_abi1_abi2_capability_gate_and_409_retry() {
     ));
     assert_eq!(upload_hits.load(Ordering::SeqCst), 0);
 
-    // 2) Enable capability -> raw binary upload hits 409 generation mismatch (sent=0), refreshes 1->2, succeeds!
     advertise_files.store(true, Ordering::SeqCst);
     client.invalidate_capability_cache();
     let mut out = client
@@ -1236,7 +1217,6 @@ async fn codex_uds_file_upload_abi1_abi2_capability_gate_and_409_retry() {
     assert!(String::from_utf8_lossy(&raw_body).contains("file_uds_1"));
     assert_eq!(upload_hits.load(Ordering::SeqCst), 2);
 
-    // 3) JSON payload upload also injects account + env_generation + binding_generation
     let out_json = client
         .dispatch_file_upload(
             &vm,
@@ -1258,8 +1238,6 @@ async fn codex_uds_file_upload_abi1_abi2_capability_gate_and_409_retry() {
     assert_eq!(out_json.response.status, StatusCode::OK);
     assert_eq!(upload_hits.load(Ordering::SeqCst), 3);
 
-    // 4) A dedicated kernel reports no login binding, so it must not receive files at all: they
-    //    could never be told apart from another login's afterwards.
     let abi1_sock = project_root.join("abi1-codex.sock");
     let _ = std::fs::remove_file(&abi1_sock);
     let abi1_listener = UnixListener::bind(&abi1_sock).unwrap();
@@ -1452,7 +1430,6 @@ async fn codex_uds_realtime_create_sideband_ws_and_hangup_with_capability_gate()
         ..Default::default()
     };
 
-    // 1) Missing capability -> UnsupportedCapability
     let err = client
         .dispatch_realtime_create_call(
             &vm,
@@ -1480,7 +1457,6 @@ async fn codex_uds_realtime_create_sideband_ws_and_hangup_with_capability_gate()
         }
     ));
 
-    // 2) Enable capability -> create call -> sideband WS upgrade echo -> hangup
     advertise_rt.store(true, Ordering::SeqCst);
     client.invalidate_capability_cache();
     let mut created = client
@@ -1645,12 +1621,10 @@ async fn redis_file_ownership_is_shared_renewed_and_expires() {
     let (first, second) = (&registries[0], &registries[1]);
     let owned = Ok(CodexFileLookupResult::Owned(video_ownership()));
     first.record("file_1", video_ownership()).await.unwrap();
-    // Each owner hit restarts the TTL, so the record outlives its original deadline.
     for _ in 0..3 {
         tokio::time::sleep(ttl / 2).await;
         assert_eq!(second.lookup_checked("file_1", "key-a").await, owned);
     }
-    // Another key neither sees the record nor keeps it alive.
     tokio::time::sleep(ttl / 2).await;
     assert_eq!(
         second.lookup_checked("file_1", "key-b").await,
@@ -1747,7 +1721,6 @@ async fn codex_file_and_realtime_registries_enforce_tenant_isolation_ttl_and_seq
                 {"type": "image", "source": {"type": "file", "file_id": "f4"}}
             ]}
         ]}],
-        // Variable names are the caller's, so they must not pass for a past search.
         "prompt": {"id": "p", "variables": {
             "input": {"type": "input_file", "file_id": "f5"},
             "type": "file_search_call",
@@ -1816,7 +1789,6 @@ async fn codex_file_and_realtime_registries_enforce_tenant_isolation_ttl_and_seq
         rt_reg.lookup_checked("rtc_same", "key-a"),
         CodexRealtimeLookupResult::Owned(ref b) if b.binding_generation == Some(11)
     ));
-    // Re-registering same call_id bumps seq; stale seq1 removal must NOT wipe the new entry!
     let seq2 = rt_reg
         .register(
             "rtc_same",
@@ -1940,7 +1912,6 @@ async fn codex_uds_dispatch_responses_injects_client_environment_from_computer_p
                         }
                         let n = attempt_req.fetch_add(1, Ordering::SeqCst);
                         if n == 0 {
-                            // Trigger 409 account_generation_mismatch retry to verify retry keeps options!
                             let err_body = serde_json::json!({
                                 "error": { "code": "account_generation_mismatch" }
                             })
@@ -2017,7 +1988,6 @@ async fn codex_uds_dispatch_responses_injects_client_environment_from_computer_p
         .expect("dispatch_responses should succeed after 409 generation retry");
     assert_eq!(resp.status, StatusCode::OK);
 
-    // Also test caller-supplied client_environment is preserved (never overwritten).
     let mut explicit_env = envelope.clone();
     explicit_env.options = Some(CodexKernelOptions {
         installation_id: None,
@@ -2073,11 +2043,9 @@ async fn codex_uds_dispatch_responses_injects_client_environment_from_computer_p
         );
         assert_eq!(req["options"]["installation_id"], install_id);
     }
-    // Retry updated env_generation to 2 while keeping options intact.
     assert_eq!(reqs[0]["account"]["env_generation"], 1);
     assert_eq!(reqs[1]["account"]["env_generation"], 2);
 
-    // Third request kept caller-supplied client_environment while backfilling installation_id/telemetry_runtime.
     assert_eq!(
         reqs[2]["options"]["client_environment"]["os_release"]["id"],
         "ubuntu"
@@ -2123,7 +2091,6 @@ async fn shared_account_generations_singleflight_coalesces_concurrent_gets() {
                 let mut buf = vec![0u8; 4096];
                 let _ = stream.read(&mut buf).await;
                 hits.fetch_add(1, Ordering::SeqCst);
-                // Hold briefly so concurrent callers definitely collide on singleflight.
                 tokio::time::sleep(Duration::from_millis(80)).await;
                 let body = r#"{"accounts":[{"ref":"acct-a","env_generation":7}]}"#;
                 let resp = format!(
@@ -2176,7 +2143,6 @@ async fn codex_uds_json_request_rejects_invalid_json_on_200_and_marks_not_listen
     std::fs::create_dir_all(&tmp).unwrap();
     let sock = tmp.join("k.sock");
 
-    // 1. Missing socket -> not_listening = true.
     let missing = codex_uds_json_request(
         &sock,
         Method::GET,
@@ -2190,7 +2156,6 @@ async fn codex_uds_json_request_rejects_invalid_json_on_200_and_marks_not_listen
     assert_eq!(missing.status, 0);
     assert!(missing.is_not_listening());
 
-    // 2. Stale regular file -> not_listening = true.
     std::fs::write(&sock, b"").unwrap();
     let stale = codex_uds_json_request(
         &sock,
@@ -2206,7 +2171,6 @@ async fn codex_uds_json_request_rejects_invalid_json_on_200_and_marks_not_listen
     assert!(stale.is_not_listening());
     std::fs::remove_file(&sock).unwrap();
 
-    // 3. HTTP 200 with invalid JSON -> ok = false, error = Some("invalid_json"), json = None.
     let listener = UnixListener::bind(&sock).unwrap();
     let srv = tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
@@ -2240,9 +2204,6 @@ async fn codex_uds_json_request_rejects_invalid_json_on_200_and_marks_not_listen
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// Two logins can share a workspace, and a dedicated or remote kernel reports nothing else. A
-/// file recorded for such a slot must be refused before anything is sent, whatever leftover
-/// credentials the controller still has on disk.
 #[tokio::test]
 async fn codex_uds_files_never_reach_kernels_without_login_bindings() {
     let root = PathBuf::from("/tmp").join(format!(
@@ -2360,8 +2321,6 @@ async fn codex_uds_files_never_reach_kernels_without_login_bindings() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// The slot is on the shared kernel when the request starts and on another node once the kernel
-/// has answered the account lookup. Nothing carrying a file may be sent to either after that.
 #[tokio::test]
 async fn codex_uds_files_stay_local_when_the_slot_moves_to_another_node_mid_request() {
     let root = PathBuf::from("/tmp").join(format!(
@@ -2452,7 +2411,6 @@ async fn codex_uds_files_stay_local_when_the_slot_moves_to_another_node_mid_requ
         ..video_ownership()
     };
     let timeout = Duration::from_secs(2);
-    // Every request starts on the shared kernel, with nothing cached.
     let fresh = || {
         dialer.unregister_vm_node("vm-a");
         let client = CodexUdsClient::new(
@@ -2571,7 +2529,6 @@ async fn shared_takeover_reconnects_before_sending_and_respects_the_dial_budget(
     )
     .with_shared_takeover_check(move || flag.load(Ordering::Relaxed));
 
-    // The old daemon left a refused socket. Normal requests must still fail fast.
     drop(UnixListener::bind(&sock).unwrap());
     assert_eq!(
         client.connect_local(&sock).await.unwrap_err().kind(),
@@ -2604,7 +2561,6 @@ async fn shared_takeover_reconnects_before_sending_and_respects_the_dial_budget(
     drop((sender, accepted, listener));
 
     std::fs::remove_file(&sock).unwrap();
-    // Missing throughout takeover: no unbounded retries, even without a peer-gone signal.
     let mut timed = CodexUdsClient::new(
         root.clone(),
         Arc::new(DummyFleet),

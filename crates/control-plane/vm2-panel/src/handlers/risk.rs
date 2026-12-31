@@ -1,11 +1,4 @@
-//! 风控审计 group: refusal fingerprints, device / session bans, policy cooldowns (the routes Sub2's
-//! lift / mirror calls), JEV config + usage + per-key health.
-//!
-//! Ports `src/lib/admin/panel-routes.mjs:11219-11426` (+ `refusalGuardSnapshot` :1785,
-//! `jevScopeInventory` :1816, `jevInterceptSnapshot` :1850) and
-//! `db/repos/refusal-evidence-logs-repo.mjs:392` (`pruneOrphanedRefusalEvidence`, PG statement).
-//! Writes go through the process-wide `RiskWriter`, so the request path's `RiskIndex` sees a
-//! lift at once (Node: `invalidateRiskBanCache` after the write).
+//! Writes go through RiskWriter so the request path's RiskIndex sees lifts immediately.
 
 use super::RequestMeta;
 use crate::auth::AuthContext;
@@ -25,9 +18,11 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use vm2_review::jev::client::saved_keys_for_base_url;
 use vm2_review::jev::config::{
-    JEV_SETTING, JevConfig, PatchOutcome, apply_jev_patch, decision_url, public_jev_config,
-    read_jev_config, split_key_line,
+    JEV_SETTING, JevConfig, PatchOutcome, apply_jev_patch, decision_url, is_safe_jev_url,
+    known_provider_id, provider_profiles_from_normalized, public_jev_config, read_jev_config,
+    split_key_line, validate_provider_target_url,
 };
 use vm2_review::jev::health::{JudgeTarget, TargetSnapshot, TargetState};
 use vm2_risk::policy as rp;
@@ -146,13 +141,11 @@ fn err(status: StatusCode, kind: Option<&str>, code: &str, message: &str) -> Res
     json(status, &json!({ "ok": false, "error": e }))
 }
 
-/// `String(body?.[key] || '').trim()`.
 pub(crate) fn body_text(body: &Value, key: &str) -> String {
     let s = crate::jscompat_local::body_field(body, &[key]);
     crate::jscompat_local::js_trim(&s).to_owned()
 }
 
-/// `Number(v)` of a JSON value.
 pub(crate) fn js_to_number(v: Option<&Value>) -> f64 {
     match v {
         None => f64::NAN,
@@ -167,14 +160,10 @@ pub(crate) fn js_to_number(v: Option<&Value>) -> f64 {
     }
 }
 
-/// `body?.confirm === true`.
 fn confirmed(body: &Value) -> bool {
     matches!(body.get("confirm"), Some(Value::Bool(true)))
 }
 
-// ------------------------------------------------------------------------------ snapshot
-
-/// The six refusal settings `refusalGuardPolicy(read)` reads.
 async fn policy_settings(d: &P5Deps) -> vm2_store::Result<Vec<(&'static str, Option<Value>)>> {
     let repo = d.store.settings();
     let mut out = Vec::new();
@@ -193,7 +182,6 @@ async fn policy_settings(d: &P5Deps) -> vm2_store::Result<Vec<(&'static str, Opt
 
 const REFUSAL_UPSTREAM_400_BLOCK_SETTING: &str = "refusal_upstream_400_block_enabled";
 
-/// `refusalGuardPolicy(read)` as the Node object.
 pub async fn refusal_policy_value(d: &P5Deps) -> vm2_store::Result<Value> {
     let stored = policy_settings(d).await?;
     let read = |key: &str| -> Option<vm2_jscompat::json::Value> {
@@ -227,7 +215,6 @@ pub async fn refusal_policy_value(d: &P5Deps) -> vm2_store::Result<Value> {
     Ok(val)
 }
 
-/// `refusalGuardSnapshot()` (panel-routes.mjs:1785-1810).
 pub async fn refusal_guard_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
     let s = &d.store;
     let mut out = match refusal_policy_value(d).await? {
@@ -314,8 +301,7 @@ pub async fn refusal_guard_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
     Ok(Value::Object(out))
 }
 
-/// `pruneOrphanedRefusalEvidence(db)`: drop evidence snapshots no ban / fingerprint points at,
-/// keeping the ones an account event still pins (refusal-evidence-logs-repo.mjs:178-197).
+/// Drop orphaned evidence snapshots while preserving any still pinned by an account event.
 pub async fn prune_orphaned_refusal_evidence(d: &P5Deps) -> vm2_store::Result<u64> {
     const SQL: &str = "DELETE FROM refusal_evidence_logs
 WHERE request_id NOT IN (
@@ -339,7 +325,6 @@ AND request_id NOT IN (
     let c = d.store.db().write().await?;
     match c.execute(SQL, &[&now]).await {
         Ok(n) => Ok(n),
-        // `isMissingTableError` -> 0 (partial schemas).
         Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE) => Ok(0),
         Err(e) => Err(e.into()),
     }
@@ -359,9 +344,6 @@ async fn prune_then_snapshot(d: &P5Deps) -> Response {
     snapshot_reply(d).await
 }
 
-// ------------------------------------------------------------------------------ handlers
-
-/// `GET /api/panel/refusal-guards`.
 async fn guards_get(State(state): State<PanelState>) -> Response {
     let Some(d) = deps(&state) else {
         return unavailable();
@@ -369,7 +351,6 @@ async fn guards_get(State(state): State<PanelState>) -> Response {
     snapshot_reply(&d).await
 }
 
-/// `PUT /api/panel/refusal-guards` (`applyRefusalGuardPatch`, refusal-guard.mjs:1192).
 async fn guards_put(State(state): State<PanelState>, body: Body) -> Response {
     let Some(d) = deps(&state) else {
         return unavailable();
@@ -420,7 +401,6 @@ async fn guards_put(State(state): State<PanelState>, body: Body) -> Response {
     }
 }
 
-/// `DELETE /api/panel/refusal-guards/:fingerprint` (64 hex, any case).
 async fn guard_remove(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -430,7 +410,6 @@ async fn guard_remove(
     };
     let fp = meta.path.rsplit('/').next().unwrap_or("").to_owned();
     if fp.len() != 64 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
-        // Node's regex does not match: the request falls through to the panel 404.
         return crate::response::panel_route_not_found();
     }
     match d.risk.guard_remove(&fp).await {
@@ -445,7 +424,6 @@ async fn guard_remove(
     }
 }
 
-/// `DELETE /api/panel/refusal-guards` `{ confirm: true }`.
 async fn guards_clear(State(state): State<PanelState>, body: Body) -> Response {
     let Some(d) = deps(&state) else {
         return unavailable();
@@ -465,7 +443,6 @@ async fn guards_clear(State(state): State<PanelState>, body: Body) -> Response {
     prune_then_snapshot(&d).await
 }
 
-/// `DELETE /api/panel/refusal-session-blocks` `{ session_id }` or `{ confirm: true }`.
 async fn session_blocks_delete(State(state): State<PanelState>, body: Body) -> Response {
     let Some(d) = deps(&state) else {
         return unavailable();
@@ -514,8 +491,6 @@ async fn session_blocks_delete(State(state): State<PanelState>, body: Body) -> R
         .on_tables_mutated(&["refusal_session_blocks", "refusal_device_blocks"]);
     prune_then_snapshot(&d).await
 }
-
-// ------------------------------------------------------------------------------ Phase 3 risk helpers & handlers
 
 const SHANGHAI_OFFSET_MS: i64 = 8 * 3_600_000;
 const DAY_MS: i64 = 86_400_000;
@@ -717,7 +692,6 @@ async fn load_dynamic_rules_json(d: &P5Deps) -> vm2_store::Result<Vec<Value>> {
         .collect())
 }
 
-/// `POST /api/panel/refusal-device-blocks` `{ device_id, duration_minutes?, reason? }`.
 async fn device_blocks_post(State(state): State<PanelState>, body: Body) -> Response {
     let Some(d) = deps(&state) else {
         return unavailable();
@@ -805,7 +779,6 @@ async fn device_blocks_post(State(state): State<PanelState>, body: Body) -> Resp
     snapshot_reply(&d).await
 }
 
-/// `POST /api/panel/refusal-session-blocks` `{ session_id, duration_minutes?, reason? }`.
 async fn session_blocks_post(State(state): State<PanelState>, body: Body) -> Response {
     let Some(d) = deps(&state) else {
         return unavailable();
@@ -999,8 +972,6 @@ fn make_manual_rule_id(category: &str, phrases: &[String]) -> String {
     format!("dyn_manual_{}", &hex_digest[..16])
 }
 
-/// `POST /api/panel/risk/dynamic-rules`:
-/// `set_status` / `delete` / `clear` / `create`.
 async fn dynamic_rules_post(State(state): State<PanelState>, body: Body) -> Response {
     let Some(d) = deps(&state) else {
         return unavailable();
@@ -1756,7 +1727,6 @@ fn usage_risk_row_from_pg_row(r: &tokio_postgres::Row) -> UsageRiskRow {
     }
 }
 
-/// `GET /api/panel/risk/aggregated-logs?since=...&source=...&q=...&limit=...`.
 async fn aggregated_logs_get(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -2195,8 +2165,7 @@ async fn aggregated_logs_get(
     )
 }
 
-/// `DELETE /api/panel/refusal-device-blocks` `{ device_id }` or `{ confirm: true }`. Lifting a
-/// session-subject ban also lifts its session block.
+/// Lifting a session-subject device ban also lifts its session block.
 async fn device_blocks_delete(State(state): State<PanelState>, body: Body) -> Response {
     let Some(d) = deps(&state) else {
         return unavailable();
@@ -2248,8 +2217,6 @@ async fn device_blocks_delete(State(state): State<PanelState>, body: Body) -> Re
     prune_then_snapshot(&d).await
 }
 
-/// `GET /api/panel/policy-devices/:id`: one device's live punishment, for a gateway (Sub2)
-/// that mirrors it onto its users.
 async fn policy_device_get(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -2295,8 +2262,6 @@ async fn policy_device_get(
     )
 }
 
-/// `DELETE /api/panel/policy-device-cooldowns` `{ device_id }` (Sub2's lift deletes the vm2
-/// cooldown through this).
 async fn policy_cooldown_delete(State(state): State<PanelState>, body: Body) -> Response {
     let Some(d) = deps(&state) else {
         return unavailable();
@@ -2337,8 +2302,6 @@ async fn policy_cooldown_delete(State(state): State<PanelState>, body: Body) -> 
     )
 }
 
-// ------------------------------------------------------------------------------ JEV
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ConfiguredJevKey {
     number: usize,
@@ -2353,7 +2316,6 @@ fn jev_endpoint_base(raw: &str) -> String {
     raw.trim().trim_end_matches('/').chars().take(300).collect()
 }
 
-/// `maskKey(apiKey)` (`jev-intercept.mjs:2881`): expose at most the first/last 4 characters.
 fn mask_jev_key(api_key: &str) -> String {
     let chars: Vec<char> = api_key.chars().collect();
     if chars.len() >= 12 {
@@ -2365,7 +2327,6 @@ fn mask_jev_key(api_key: &str) -> String {
     }
 }
 
-/// `publicJevKeys(config)` (`jev-intercept.mjs:2934-2973`) paired with live `JudgeHealth` state.
 fn configured_jev_keys(cfg: &JevConfig, health: &[TargetSnapshot]) -> Vec<ConfiguredJevKey> {
     configured_jev_endpoints(cfg, health)
         .into_iter()
@@ -2373,13 +2334,19 @@ fn configured_jev_keys(cfg: &JevConfig, health: &[TargetSnapshot]) -> Vec<Config
         .collect()
 }
 
-/// `publicJevEndpoints(config)` (`jev-intercept.mjs:2934`): `(shown base URL, its keys)` per
-/// decision URL, the configured base first.
 fn configured_jev_endpoints(
     cfg: &JevConfig,
     health: &[TargetSnapshot],
 ) -> Vec<(String, Vec<ConfiguredJevKey>)> {
-    let primary_base = String::from_utf16_lossy(&cfg.base_url);
+    configured_jev_endpoints_for(&cfg.base_url, &cfg.api_keys, health)
+}
+
+fn configured_jev_endpoints_for(
+    base_url: &[u16],
+    api_keys: &[Vec<u16>],
+    health: &[TargetSnapshot],
+) -> Vec<(String, Vec<ConfiguredJevKey>)> {
+    let primary_base = String::from_utf16_lossy(base_url);
     let mut groups: Vec<(String, Vec<ConfiguredJevKey>)> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
 
@@ -2406,7 +2373,7 @@ fn configured_jev_endpoints(
 
     let _ = touch(&primary_base, &mut groups, &mut index);
     let mut number = 0usize;
-    for raw_line in &cfg.api_keys {
+    for raw_line in api_keys {
         let (bound_base, api_key) = split_key_line(raw_line);
         let bound_base = String::from_utf16_lossy(&bound_base);
         let source_base = if bound_base.is_empty() {
@@ -2454,8 +2421,6 @@ fn configured_jev_endpoints(
     groups
 }
 
-/// `withJevEndpointStatus(publicJevConfig(config)).endpoints` (panel-routes.mjs:1827): the
-/// settings page's per-address saved keys with their live pause and latest usage status.
 fn jev_endpoints_value(
     endpoints: &[(String, Vec<ConfiguredJevKey>)],
     stats: &vm2_store::repos::jev_usage::JevKeyUsageStats,
@@ -2486,8 +2451,6 @@ fn jev_endpoints_value(
     )
 }
 
-/// Add `endpoints` (saved keys and their status) to a `publicJevConfig` object. Like Node, the
-/// usage lookup is best effort: without it a key's status comes from its pause alone.
 async fn with_jev_endpoints(
     d: &P5Deps,
     cfg: &vm2_jscompat::json::Value,
@@ -2495,9 +2458,20 @@ async fn with_jev_endpoints(
 ) {
     let health = d.jev.as_ref().map(|j| j.health()).unwrap_or_default();
     let endpoints = configured_jev_endpoints(&JevConfig::from_normalized(cfg), &health);
+    let profiles = provider_profiles_from_normalized(cfg);
+    let profile_endpoints: Vec<_> = profiles
+        .iter()
+        .map(|(pid, prof)| {
+            (
+                *pid,
+                configured_jev_endpoints_for(&prof.base_url, &prof.api_keys, &health),
+            )
+        })
+        .collect();
     let mut seen = HashSet::new();
     let fps: Vec<String> = endpoints
         .iter()
+        .chain(profile_endpoints.iter().flat_map(|(_, eps)| eps.iter()))
         .flat_map(|(_, keys)| keys.iter().map(|k| k.key_fingerprint.clone()))
         .filter(|fp| !fp.is_empty() && seen.insert(fp.clone()))
         .collect();
@@ -2508,9 +2482,15 @@ async fn with_jev_endpoints(
         .await
         .unwrap_or_default();
     out.insert("endpoints".into(), jev_endpoints_value(&endpoints, &stats));
+    if let Some(Value::Object(prof_map)) = out.get_mut("provider_profiles") {
+        for (pid, eps) in profile_endpoints {
+            if let Some(Value::Object(entry)) = prof_map.get_mut(pid) {
+                entry.insert("endpoints".into(), jev_endpoints_value(&eps, &stats));
+            }
+        }
+    }
 }
 
-/// `latestKeyStatus(last, key)` (`jev-usage-repo.mjs:110-119`).
 fn latest_jev_key_status(
     last: Option<&vm2_store::repos::jev_usage::JevKeyLatest>,
     paused_reason: Option<&str>,
@@ -2569,7 +2549,6 @@ fn merge_jev_key_usage(
         .collect()
 }
 
-/// `GET /api/panel/jev-usage` (admin only).
 async fn jev_usage(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -2584,14 +2563,12 @@ async fn jev_usage(
             &json!({ "ok": false, "error": { "code": "forbidden", "message": "仅管理员可查看审核用量" } }),
         );
     }
-    // `Object.fromEntries(url.searchParams)`: the last value of a repeated key wins.
     let last = |k: &str| -> Option<String> {
         url::form_urlencoded::parse(meta.search.trim_start_matches('?').as_bytes())
             .filter(|(key, _)| key == k)
             .last()
             .map(|(_, v)| v.into_owned())
     };
-    // `Math.min(100, Math.max(1, Math.trunc(Number(limit) || 50)))`.
     let limit = {
         let n = last("limit")
             .map(|s| crate::config::js_number(&s))
@@ -2652,7 +2629,6 @@ async fn jev_usage(
     json(StatusCode::OK, &ok(Value::Object(out)))
 }
 
-/// `jevScopeInventory(selectedKeys)` (panel-routes.mjs:1816-1843).
 async fn jev_scope_inventory(d: &P5Deps, selected: &Value) -> Value {
     let vms: Vec<vm2_jscompat::json::Value> = d
         .scope_vms
@@ -2677,7 +2653,6 @@ async fn jev_scope_inventory(d: &P5Deps, selected: &Value) -> Value {
     Value::Object(out)
 }
 
-/// The stored `jev_intercept` setting (`None` = missing).
 async fn stored_jev(d: &P5Deps) -> vm2_store::Result<Option<vm2_jscompat::json::Value>> {
     Ok(d.store
         .settings()
@@ -2686,15 +2661,34 @@ async fn stored_jev(d: &P5Deps) -> vm2_store::Result<Option<vm2_jscompat::json::
         .map(|v| to_js(&v)))
 }
 
-/// `jevInterceptSnapshot()`.
+fn with_safe_jev_stats(d: &P5Deps, out: &mut Map<String, Value>) {
+    let stats = d
+        .jev
+        .as_ref()
+        .map(|j| j.safe_jev_feedback_stats())
+        .unwrap_or_default();
+    if let Some(Value::Object(sj)) = out.get_mut("safe_jev") {
+        sj.insert(
+            "stats".into(),
+            json!({
+                "sent": stats.sent,
+                "failed": stats.failed,
+                "dropped": stats.dropped,
+                "queued": stats.queued,
+            }),
+        );
+    }
+}
+
 pub async fn jev_intercept_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
     let stored = stored_jev(d).await?;
     let cfg = read_jev_config(&d.jev_builtins, stored.as_ref());
-    let public = from_js(&public_jev_config(&d.jev_builtins, Some(&cfg)));
+    let public = from_js(&public_jev_config(&d.jev_builtins, stored.as_ref()));
     let mut out = match public {
         Value::Object(m) => m,
         _ => Map::new(),
     };
+    with_safe_jev_stats(d, &mut out);
     with_jev_endpoints(d, &cfg, &mut out).await;
     let selected = out
         .get("account_platform_plans")
@@ -2707,7 +2701,6 @@ pub async fn jev_intercept_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
     Ok(Value::Object(out))
 }
 
-/// `GET /api/panel/jev-intercept`.
 async fn jev_get(State(state): State<PanelState>) -> Response {
     let Some(d) = deps(&state) else {
         return unavailable();
@@ -2718,8 +2711,6 @@ async fn jev_get(State(state): State<PanelState>) -> Response {
     }
 }
 
-/// `applyRefusalGuardPatch(settings, patch)` for the usage profile (P3-07): `Err` = the
-/// problems (`{ ok: false, problems }`).
 pub(crate) async fn apply_refusal_settings(d: &P5Deps, patch: &Value) -> Result<(), Vec<String>> {
     let writes = rp::apply_refusal_guard_patch(&to_js(patch))?;
     let repo = d.store.settings();
@@ -2731,8 +2722,6 @@ pub(crate) async fn apply_refusal_settings(d: &P5Deps, patch: &Value) -> Result<
     Ok(())
 }
 
-/// `applyJevPatch(settings, patch)` for the usage profile (P3-07): store + reconfigure the
-/// client like `PUT /jev-intercept`; `Err` = the problems.
 pub(crate) async fn apply_jev_settings(d: &P5Deps, patch: &Value) -> Result<(), Vec<String>> {
     let stored = stored_jev(d).await.map_err(|e| vec![e.to_string()])?;
     match apply_jev_patch(&d.jev_builtins, stored.as_ref(), &to_js(patch)) {
@@ -2758,7 +2747,6 @@ pub(crate) async fn apply_jev_settings(d: &P5Deps, patch: &Value) -> Result<(), 
     }
 }
 
-/// `PUT /api/panel/jev-intercept` (`applyJevPatch`, jev-intercept.mjs:1033).
 async fn jev_put(State(state): State<PanelState>, body: Body) -> Response {
     let Some(d) = deps(&state) else {
         return unavailable();
@@ -2801,6 +2789,7 @@ async fn jev_put(State(state): State<PanelState>, body: Body) -> Response {
                 Value::Object(m) => m,
                 _ => Map::new(),
             };
+            with_safe_jev_stats(&d, &mut out);
             with_jev_endpoints(&d, &stored, &mut out).await;
             let selected = out
                 .get("account_platform_plans")
@@ -2815,7 +2804,46 @@ async fn jev_put(State(state): State<PanelState>, body: Body) -> Response {
     }
 }
 
-/// `POST /api/panel/jev-intercept/models`: list the judge's models with the typed or stored key.
+/// Never leak another host/provider's saved key when `typed_key` is omitted.
+fn resolve_jev_models_key(
+    normalized: &vm2_jscompat::json::Value,
+    req_provider: &str,
+    base_url: &str,
+    typed_key: &str,
+) -> Result<String, &'static str> {
+    let provider_opt = if req_provider.trim().is_empty() {
+        None
+    } else {
+        Some(
+            known_provider_id(req_provider)
+                .ok_or("provider 只能是 jev、laya、modernbert、safe_jev")?,
+        )
+    };
+    if let Some(pid) = provider_opt {
+        validate_provider_target_url(pid, base_url)?;
+    }
+    if typed_key.is_empty() {
+        return Ok(saved_keys_for_base_url(normalized, provider_opt, base_url)
+            .into_iter()
+            .next()
+            .unwrap_or_default());
+    }
+    let units: Vec<u16> = typed_key.encode_utf16().collect();
+    let (bound, key) = split_key_line(&units);
+    if !bound.is_empty() {
+        let bound_str = String::from_utf16_lossy(&bound);
+        if let Some(pid) = provider_opt {
+            validate_provider_target_url(pid, &bound_str)?;
+        } else if !base_url.trim().is_empty()
+            && is_safe_jev_url(base_url) != is_safe_jev_url(&bound_str)
+        {
+            return Err("同一组地址不能混用 Safe-JEV 与其他 JEV 服务商，请分开配置");
+        }
+        return Ok(String::from_utf16_lossy(&key));
+    }
+    Ok(typed_key.to_owned())
+}
+
 async fn jev_models(State(state): State<PanelState>, body: Body) -> Response {
     let Some(d) = deps(&state) else {
         return unavailable();
@@ -2825,29 +2853,43 @@ async fn jev_models(State(state): State<PanelState>, body: Body) -> Response {
         Ok(v) => v,
         Err(e) => return store_failed(&e),
     };
+    let req_provider = body_text(&body, "provider");
+    let typed_key = body_text(&body, "api_key");
+    let stored = match stored_jev(&d).await {
+        Ok(v) => v,
+        Err(e) => return store_failed(&e),
+    };
+    let normalized = read_jev_config(&d.jev_builtins, stored.as_ref());
     let base_url = {
         let typed = body_text(&body, "base_url");
-        if typed.is_empty() {
-            body_text(&current, "base_url")
-        } else {
+        if !typed.is_empty() {
             typed
+        } else if let Some(pid) = known_provider_id(&req_provider) {
+            let cfg = JevConfig::from_normalized(&normalized);
+            if cfg.provider == pid {
+                String::from_utf16_lossy(&cfg.base_url)
+            } else {
+                provider_profiles_from_normalized(&normalized)
+                    .into_iter()
+                    .find(|(saved_pid, _)| *saved_pid == pid)
+                    .map(|(_, p)| String::from_utf16_lossy(&p.base_url))
+                    .unwrap_or_default()
+            }
+        } else {
+            body_text(&current, "base_url")
         }
     };
-    let typed_key = body_text(&body, "api_key");
-    let api_key = if typed_key.is_empty() {
-        let stored = match stored_jev(&d).await {
-            Ok(v) => v,
-            Err(e) => return store_failed(&e),
-        };
-        let cfg = JevConfig::from_raw(&d.jev_builtins, stored.as_ref());
-        cfg.api_keys
-            .first()
-            .map(|k| String::from_utf16_lossy(k))
-            .unwrap_or_default()
-    } else {
-        typed_key
+    let api_key = match resolve_jev_models_key(&normalized, &req_provider, &base_url, &typed_key) {
+        Ok(k) => k,
+        Err(msg) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                Some("invalid_request_error"),
+                "invalid_jev_intercept",
+                msg,
+            );
+        }
     };
-    // `Number(body?.timeout_ms) || current.timeout_ms`.
     let timeout = {
         let n = js_to_number(body.get("timeout_ms"));
         if n.is_nan() || n == 0.0 {
@@ -2868,8 +2910,7 @@ async fn jev_models(State(state): State<PanelState>, body: Body) -> Response {
     }
 }
 
-/// `GET /api/panel/jev-intercept/health`: per judge key health (user decision 12-10 ②). New in
-/// Rust (no Node counterpart); never contains key material — label + fingerprint only.
+/// Never emit raw key material here — label and fingerprint only.
 async fn jev_health(State(state): State<PanelState>) -> Response {
     let Some(d) = deps(&state) else {
         return unavailable();
@@ -2910,8 +2951,6 @@ async fn jev_health(State(state): State<PanelState>) -> Response {
     json(StatusCode::OK, &ok(json!({ "keys": keys })))
 }
 
-// ------------------------------------------------------------------------------ distill rules
-
 fn distill_file(d: &P5Deps) -> std::path::PathBuf {
     let primary = d.config_root.join("config").join("distill-rules.json");
     if primary.exists() {
@@ -2928,9 +2967,6 @@ fn distill_file(d: &P5Deps) -> std::path::PathBuf {
     primary
 }
 
-/// distill-detect.mjs:428 `loadDistillRules(file)` (missing / unreadable → factory defaults).
-/// Tries `config/distill-rules.json` then legacy `src/config/distill-rules.json` (skipping
-/// unreadable/malformed files so panel matches `Vm2RiskEngine` / `RiskSnapshotStore`).
 fn load_distill(d: &P5Deps) -> vm2_review::distill::DistillRules {
     let factory = d
         .distill_factory
@@ -2955,7 +2991,6 @@ fn load_distill(d: &P5Deps) -> vm2_review::distill::DistillRules {
     }
 }
 
-/// `GET /api/panel/distill` (`reloadDistill()`).
 async fn distill_get(State(state): State<PanelState>) -> Response {
     let Some(d) = deps(&state) else {
         return unavailable();
@@ -2963,12 +2998,10 @@ async fn distill_get(State(state): State<PanelState>) -> Response {
     json(StatusCode::OK, &ok(from_js(&load_distill(&d).to_value())))
 }
 
-/// `new RegExp(source, 'i')` succeeds.
 fn js_regex_ok(source: &str) -> bool {
     vm2_jscompat::regexp::Regex::new(source, "i").is_ok()
 }
 
-/// distill-detect.mjs:424 `validateDistillPatch(body)`.
 fn validate_distill_patch(body: &Value) -> Vec<String> {
     use crate::routing::js::{
         is_nullish, to_js_string, to_js_string_or_empty, to_number, trim, utf16_len,
@@ -3032,7 +3065,6 @@ fn validate_distill_patch(body: &Value) -> Vec<String> {
                     }
                 }
             }
-            // `typeof err !== 'object'` (arrays are objects in JS).
             Some(Value::Array(_)) => {}
             _ => p.push("error 必须是对象".into()),
         }
@@ -3063,7 +3095,6 @@ fn validate_distill_patch(body: &Value) -> Vec<String> {
     p
 }
 
-/// `PUT /api/panel/distill` (`saveDistillRules(file, body)`, distill-detect.mjs:438).
 async fn distill_put(State(state): State<PanelState>, body: Body) -> Response {
     let Some(d) = deps(&state) else {
         return unavailable();
@@ -3088,9 +3119,6 @@ async fn distill_put(State(state): State<PanelState>, body: Body) -> Response {
     }
 }
 
-/// distill-detect.mjs:438 `saveDistillRules(file, patch)`: merge onto the current rules (nested
-/// `error` / `structure`, the legacy `needles` pruning of `hard_needles`), normalize, write
-/// atomically; returns the normalized rules.
 pub(crate) fn save_distill_rules(d: &P5Deps, body: &Value) -> Result<Value, ()> {
     use crate::routing::js::{lower, to_js_string_or_empty, trim};
     let cur = from_js(&load_distill(d).to_value());
@@ -3152,9 +3180,6 @@ pub(crate) fn save_distill_rules(d: &P5Deps, body: &Value) -> Result<Value, ()> 
     Ok(next_v)
 }
 
-// ------------------------------------------------------------------------------ evidence
-
-/// The admin-only gate + store lookup every evidence route starts with (panel-routes.mjs:4660).
 fn evidence_gate(
     state: &PanelState,
     auth: &AuthContext,
@@ -3187,7 +3212,6 @@ fn evidence_gate(
     Ok((d, store, actor))
 }
 
-/// `GET /api/panel/evidence`.
 async fn evidence_list(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -3232,7 +3256,6 @@ fn evidence_id_of(meta: &RequestMeta, strip_suffix: &str) -> Option<String> {
     crate::jscompat_local::decode_uri_component(raw)
 }
 
-/// `POST /api/panel/evidence/:id/pin` `{ days? }`.
 async fn evidence_pin(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -3295,7 +3318,6 @@ async fn evidence_pin(
     }
 }
 
-/// `POST /api/panel/evidence/unpin` `{ evidence_id | account_id | vm_id }`.
 async fn evidence_unpin(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -3356,7 +3378,6 @@ async fn evidence_unpin(
     }
 }
 
-/// `GET /api/panel/evidence/:id`: the record with an integrity check (`store.read`).
 async fn evidence_read(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -3440,8 +3461,6 @@ async fn evidence_read(
     )
 }
 
-// ------------------------------------------------------------------------------ protocol entry
-
 const GATE_REJECT_CODES: [&str; 7] = [
     "policy_blocked",
     "distill_blocked",
@@ -3467,7 +3486,6 @@ const GATE_INCOMPLETE_KEYWORDS: [&str; 3] = [
     "context_incomplete",
 ];
 
-/// intercept-stats.mjs `GATE_OUTCOME_SQL` / `GATE_STATS_SCOPE_SQL` (PostgreSQL dialect).
 fn gate_sql() -> (String, String) {
     let stored = |f: &str| {
         format!(
@@ -3506,7 +3524,6 @@ fn gate_sql() -> (String, String) {
     (outcome, scope)
 }
 
-/// intercept-stats.mjs:2 `keywordFromBlockMessage`.
 fn keyword_from_block_message(message: &str) -> String {
     let text = crate::routing::js::trim(message);
     if text.is_empty() {
@@ -3534,11 +3551,6 @@ fn parse_verdict(raw: Option<&str>) -> Option<Value> {
     }
 }
 
-/// `String.prototype.localeCompare` under the root locale (what the production image runs with:
-/// no `LANG`), for the label / keyword texts these tables hold: ASCII letters and digits compare
-/// case-insensitively first (lower before upper on a tie), punctuation and spaces sort before
-/// letters, CJK sorts after Latin in code-point order. Not a general ICU collation
-/// (DIFFERENCES.md P5-06).
 pub(crate) fn locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     fn class(c: char) -> u8 {
         if c.is_ascii_whitespace() || c.is_ascii_punctuation() {
@@ -3557,7 +3569,6 @@ pub(crate) fn locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
             .collect()
     };
     key(a).cmp(&key(b)).then_with(|| {
-        // Tertiary: lower case before upper case.
         let t = |s: &str| -> Vec<u8> {
             s.chars()
                 .map(|c| u8::from(c.is_ascii_uppercase()))
@@ -3567,7 +3578,6 @@ pub(crate) fn locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     })
 }
 
-/// intercept-stats.mjs:139 `foldInterceptRows` + :16 `collapseBlockKeywords`.
 fn fold_intercept_rows(rows: &[Value]) -> Map<String, Value> {
     let block_label = |by: &str| -> String {
         match by {
@@ -3730,7 +3740,6 @@ fn fold_intercept_rows(rows: &[Value]) -> Map<String, Value> {
     out
 }
 
-/// `GET /api/panel/protocol-entry` (`requestLog.protocolEntryStats()`, usage-logs-repo.mjs:1992).
 async fn protocol_entry(State(state): State<PanelState>) -> Response {
     let Some(d) = deps(&state) else {
         return unavailable();
@@ -3762,7 +3771,6 @@ async fn protocol_entry(State(state): State<PanelState>) -> Response {
     json(StatusCode::OK, &ok(Value::Object(out)))
 }
 
-/// `GET /api/panel/protocol-entry/events` (`usageLogsView().listRiskEvents(...)`).
 async fn protocol_entry_events(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -3858,7 +3866,6 @@ mod jev_usage_key_tests {
         live.mark_retired(&t_beta, 529, start);
         let health = live.snapshot_at(start + 1_001);
         let keys = configured_jev_keys(&cfg, &health);
-        // Primary endpoint keys come first (numbers 1 and 3), then judge-2 (number 2); keyless URL omitted.
         assert_eq!(keys.len(), 3);
         assert_eq!(keys[0].number, 1);
         assert_eq!(keys[0].masked_key, "demo********1111");
@@ -3870,7 +3877,6 @@ mod jev_usage_key_tests {
         assert!(keys[2].retired);
         assert_eq!(keys[2].paused_reason, Some("overloaded"));
 
-        // `GET /api/panel/jev-intercept` `endpoints`: the settings page's saved keys per address.
         let endpoints = jev_endpoints_value(
             &configured_jev_endpoints(&cfg, &health),
             &JevKeyUsageStats::default(),
@@ -3920,6 +3926,104 @@ mod jev_usage_key_tests {
         live.mark_retired(&t_beta, 401, start + 30_001);
         assert_eq!(at(30_001).paused_reason, Some("auth"));
         assert_eq!(at(30_001).seconds_left, None);
+
+        let mixed_raw = to_js(&json!({
+            "enabled": true,
+            "provider": "jev",
+            "base_url": "https://api.typesafe.ai",
+            "api_keys": [
+                "demo-key-alpha-1111",
+                "https://jevtest.tersemind.cn sk-safejev-secret-9999"
+            ]
+        }));
+        let mixed_public = from_js(&public_jev_config(&builtins, Some(&mixed_raw)));
+        assert_eq!(mixed_public["provider"], "jev");
+        assert_eq!(mixed_public["enabled"], true);
+        assert_eq!(
+            mixed_public["legacy_mixed_notice"]["active_provider"],
+            "jev"
+        );
+        assert_eq!(
+            mixed_public["legacy_mixed_notice"]["separated_provider"],
+            "safe_jev"
+        );
+        let mixed_norm = read_jev_config(&builtins, Some(&mixed_raw));
+        let profiles = provider_profiles_from_normalized(&mixed_norm);
+        let sj_prof = profiles
+            .iter()
+            .find(|(pid, _)| *pid == "safe_jev")
+            .map(|(_, p)| p)
+            .expect("separated safe_jev profile");
+        let sj_eps = jev_endpoints_value(
+            &configured_jev_endpoints_for(&sj_prof.base_url, &sj_prof.api_keys, &[]),
+            &JevKeyUsageStats::default(),
+        );
+        assert_eq!(sj_eps[0]["base_url"], "https://jevtest.tersemind.cn");
+        assert_eq!(sj_eps[0]["keys"][0]["masked_key"], "sk-s********9999");
+
+        let both_saved = to_js(&json!({
+            "enabled": true,
+            "provider": "jev",
+            "base_url": "https://api.typesafe.ai",
+            "api_keys": ["sk-typesafe-secret"],
+            "provider_profiles": {
+                "safe_jev": {
+                    "base_url": "https://jevtest.tersemind.cn",
+                    "api_keys": ["sk-safejev-secret"],
+                    "model": "M84"
+                },
+                "laya": {
+                    "base_url": "http://127.0.0.1:8000",
+                    "api_keys": ["sk-laya-secret"],
+                    "model": ""
+                }
+            }
+        }));
+        let both_norm = read_jev_config(&builtins, Some(&both_saved));
+        assert_eq!(
+            resolve_jev_models_key(&both_norm, "jev", "https://api.typesafe.ai", "").unwrap(),
+            "sk-typesafe-secret"
+        );
+        assert_eq!(
+            resolve_jev_models_key(&both_norm, "safe_jev", "https://jevtest.tersemind.cn", "")
+                .unwrap(),
+            "sk-safejev-secret"
+        );
+        assert_eq!(
+            resolve_jev_models_key(&both_norm, "modernbert", "http://127.0.0.1:8000", "").unwrap(),
+            ""
+        );
+        assert_eq!(
+            resolve_jev_models_key(&both_norm, "jev", "https://other.example.com", "").unwrap(),
+            ""
+        );
+        assert!(
+            resolve_jev_models_key(&both_norm, "bogus", "https://api.typesafe.ai", "").is_err()
+        );
+        assert!(
+            resolve_jev_models_key(&both_norm, "jev", "https://jevtest.tersemind.cn", "").is_err()
+        );
+        assert!(
+            resolve_jev_models_key(&both_norm, "safe_jev", "https://api.typesafe.ai", "").is_err()
+        );
+        assert!(
+            resolve_jev_models_key(
+                &both_norm,
+                "jev",
+                "https://api.typesafe.ai",
+                "https://jevtest.tersemind.cn sk-sj"
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_jev_models_key(
+                &both_norm,
+                "",
+                "https://api.typesafe.ai",
+                "https://jevtest.tersemind.cn sk-sj"
+            )
+            .is_err()
+        );
     }
 }
 
@@ -3952,13 +4056,11 @@ mod phase3_risk_panel_tests {
 
     #[test]
     fn shanghai_today_start_iso_uses_utc_plus_8_midnight() {
-        // 2026-12-18T15:00:00Z = 2026-12-18 23:00:00+08:00 -> 2026-12-17T16:00:00.000Z
         let ms_before = parse_date_ms("2026-12-18T15:00:00.000Z").unwrap();
         assert_eq!(
             shanghai_today_start_iso(ms_before),
             "2026-12-17T16:00:00.000Z"
         );
-        // 2026-12-18T16:30:00Z = 2026-12-19 00:30:00+08:00 -> 2026-12-18T16:00:00.000Z
         let ms_after = parse_date_ms("2026-12-18T16:30:00.000Z").unwrap();
         assert_eq!(
             shanghai_today_start_iso(ms_after),

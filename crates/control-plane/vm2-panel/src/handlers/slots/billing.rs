@@ -1,8 +1,3 @@
-//! Cost columns of the slot list: `accountWindowsForBilling`, `indexBillingAccounts`,
-//! `lookupBilling`, `applyCostFields`, `windowEstimates`, `applyLifetimeUsage`, `stampVmBilling`
-//! (src/lib/admin/panel-api.mjs:3493-3730), `estimateWindow` (admin/window-estimate.mjs:27) and
-//! `cacheHitStats` (admin/cache-metrics.mjs:7).
-
 use super::js::{at, date_parse, num, number, number_or0, or, string, truthy};
 use super::quota::{parse_reset_ms, quota_from_account, to_percent_used};
 use serde_json::{Map, Value, json};
@@ -38,7 +33,6 @@ fn account_vm_key(account: &str, vm: &str) -> String {
     format!("account-vm:{}", json!([account, vm]))
 }
 
-/// `indexBillingAccounts(billing)`.
 pub fn index_billing_accounts(billing: &Value) -> HashMap<String, Value> {
     let mut map: HashMap<String, Value> = HashMap::new();
     let mut set = |key: String, row: &Value| match map.get(&key) {
@@ -83,7 +77,6 @@ fn codex_org_uuid(v: &Value) -> Option<&Value> {
         .flatten()
 }
 
-/// Usage logs still join on (real account UUID, VM id). Only the window source is scoped.
 pub(crate) fn scoped_billing_uuid(vm: &Value) -> Option<&Value> {
     let key = vm2_schedcfg::claude::resolve_account_session_key(vm);
     vm2_sched_helpers::claude::scoped_identity(&key)?;
@@ -91,10 +84,8 @@ pub(crate) fn scoped_billing_uuid(vm: &Value) -> Option<&Value> {
         .or_else(|| vm.get("account_uuid"))
 }
 
-/// `lookupBilling(index, accOrVm)`.
 pub fn lookup_billing<'a>(index: &'a HashMap<String, Value>, v: &Value) -> Option<&'a Value> {
-    // An explicitly unbound/empty slot has no active credential and must not
-    // inherit a previous or deleted tenant's billing or 24h health statistics.
+    // Unbound slots must not inherit a previous or deleted tenant's billing or 24h health stats.
     if v.get("has_token") == Some(&Value::Bool(false)) {
         return None;
     }
@@ -112,8 +103,7 @@ pub fn lookup_billing<'a>(index: &'a HashMap<String, Value>, v: &Value) -> Optio
     let vm = or(&[v.get("vm_id"), v.get("id")])
         .filter(|id| truthy(Some(id)))
         .map(|id| string(Some(id)));
-    // A Business organization can contain multiple independently used slots. Keep
-    // their (account, VM) rows separate before trying legacy single-key fallbacks.
+    // Keep (account, VM) rows separate for multi-slot Business orgs before single-key fallbacks.
     let mut keys: Vec<String> = vm
         .as_ref()
         .into_iter()
@@ -139,11 +129,11 @@ pub fn lookup_billing<'a>(index: &'a HashMap<String, Value>, v: &Value) -> Optio
             continue;
         };
         if let Some(vm) = &vm {
-            // Do not borrow a sibling slot's row, even when our slot has no usage.
+            // Do not borrow a sibling slot's row, even when this slot has no usage.
             if truthy(row.get("vm_id")) && string(row.get("vm_id")) != *vm {
                 continue;
             }
-            // A reused VM can also retain rows for its previous credential.
+            // A reused VM can retain rows for its previous credential.
             if !accounts.is_empty() && truthy(row.get("account_id")) {
                 let account = string(row.get("account_id"));
                 if account != *vm && !accounts.contains(&account) {
@@ -160,7 +150,6 @@ pub fn lookup_billing<'a>(index: &'a HashMap<String, Value>, v: &Value) -> Optio
     leftover
 }
 
-/// `billingWindowOf(accountId, vmId, vm, q)` (Claude).
 fn billing_window_of(
     account_id: Option<&Value>,
     vm_id: Option<&Value>,
@@ -182,7 +171,6 @@ fn billing_window_of(
     })
 }
 
-/// `accountWindowsForBilling(accountQuota, vms, snap)`.
 pub fn account_windows_for_billing(accounts: &[Value], vms: &[Value], now: f64) -> Vec<Value> {
     let by_vm: HashMap<String, &Value> = vms.iter().map(|v| (string(v.get("id")), v)).collect();
     let mut out = Vec::new();
@@ -197,7 +185,6 @@ pub fn account_windows_for_billing(accounts: &[Value], vms: &[Value], now: f64) 
         };
         let vm = by_vm.get(&string(vm_id)).copied().unwrap_or(&fallback);
         if scoped_billing_uuid(vm).is_some() {
-            // Select one row per slot below, even when both pre- and post-upgrade rows exist.
             continue;
         }
         let q = quota_from_account(Some(acc), None, now);
@@ -226,7 +213,6 @@ fn round_to(v: f64, digits: i32) -> f64 {
     super::js::round(v * f) / f
 }
 
-/// `estimateWindow({...})`.
 #[allow(clippy::too_many_arguments)]
 pub fn estimate_window(
     spent: Option<&Value>,
@@ -305,7 +291,6 @@ fn token_total(c: Option<&Value>) -> f64 {
     .sum()
 }
 
-/// `applyCostFields(target, cost, { coveredSince })` + `windowEstimates`.
 pub fn apply_cost_fields(
     target: &mut Map<String, Value>,
     cost: Option<&Value>,
@@ -480,9 +465,8 @@ fn codex_window_is_current_member(
     string(Some(vm_owner)) == string(Some(lifecycle_owner))
 }
 
-/// `applyLifetimeUsage(vm, index)`.
 pub(crate) fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<String, &Value>) {
-    // The slot changed tenants: its own lifecycle, zero included, or nothing.
+    // Slot changed tenants: use only its own lifecycle, never archived account totals.
     if truthy(vm.get("billing_restarted")) {
         return;
     }
@@ -497,10 +481,8 @@ pub(crate) fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<
         None
     };
     let row = key.as_ref().and_then(|key| index.get(key).copied());
-    // `lifetime_accounts` is the same-account aggregate for Claude and Gemini. Codex rows are
-    // organization-scoped, so an active lifecycle is the member-safe source there. A lifecycle
-    // may still lag the billing rollup, therefore merge independent lower bounds by maximum and
-    // never add overlapping counters.
+    // Codex rows are org-scoped so only the active lifecycle is member-safe; take max of
+    // independent lower bounds and never sum overlapping counters.
     let archive_cost = if !is_codex {
         number_or0(row.and_then(|r| r.get("total_cost")))
     } else {
@@ -579,7 +561,6 @@ pub(crate) fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<
     vm.insert("lifetime_usage".into(), usage);
 }
 
-/// `stampVmBilling(vms, billing, accounts)` (the return value is not used by the list).
 pub fn stamp_vm_billing(items: &mut [Value], billing: Option<&Value>, now: f64) {
     let Some(billing) = billing.filter(|b| truthy(Some(b))) else {
         return;
@@ -598,8 +579,7 @@ pub fn stamp_vm_billing(items: &mut [Value], billing: Option<&Value>, now: f64) 
     }
 }
 
-/// A tenant's `(cost row, log coverage start)` of a slot that changed tenants; `None` = the shared
-/// row applies. The coverage starts at the change, so a window that began earlier gets no estimate.
+/// Per-tenant `(cost row, coverage start)` after a tenant change; windows starting earlier get no estimate.
 pub(crate) fn cost_since_change(
     inputs: &super::view::ListInputs,
     slot: &Value,
@@ -617,7 +597,6 @@ pub(crate) fn cost_since_change(
     Some((cost, covered))
 }
 
-/// The account's running counters span its tenants.
 pub(crate) fn clear_account_counters(m: &mut Map<String, Value>) {
     for k in [
         "requests",
@@ -632,7 +611,6 @@ pub(crate) fn clear_account_counters(m: &mut Map<String, Value>) {
     }
 }
 
-/// [`stamp_vm_billing`] again for the slots of [`cost_since_change`].
 pub(crate) fn stamp_billing_since_change(
     items: &mut [Value],
     inputs: &super::view::ListInputs,
@@ -1255,7 +1233,6 @@ mod tests {
                 assert_eq!(dashboard[0]["lifetime_usage"], expected);
             }
 
-            // The slot changed tenants: the archive holds the previous one's spend.
             let restarted = ListInputs {
                 billing: Some(billing.clone()),
                 billing_restarted: [("vm-01".to_owned(), None)].into(),
@@ -1287,7 +1264,6 @@ mod tests {
                     true,
                     0.0,
                 );
-                // `raw` has no owner, so a tenant sees no lifecycle; the operator sees `lifecycle`.
                 assert_eq!(
                     detail.unwrap()["data"]["vm"]["lifetime_usage"],
                     json!({"cost": 0, "tokens": 0, "requests": 0})
@@ -1506,7 +1482,6 @@ mod tests {
             Some(&json!(12.5))
         );
 
-        // Claude slots must NOT match a billing row via `org_uuid`.
         let claude_summary = json!({
             "id": "vm-08",
             "platform": "anthropic",
@@ -1516,7 +1491,6 @@ mod tests {
         assert!(lookup_billing(&idx, &claude_summary).is_none());
         assert!(crate::p10::dashboard::lookup_billing(&dash_idx, &claude_summary).is_none());
 
-        // `account_windows_for_billing` aligns Codex 5h/7d windows under `org_uuid`.
         let windows = account_windows_for_billing(&[], &[codex_summary], 0.0);
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0]["account_id"], json!("acct-codex-7"));
@@ -1524,7 +1498,6 @@ mod tests {
         assert_eq!(windows[0]["reset_5h"], json!("2026-12-20T05:00:00.000Z"));
         assert_eq!(windows[0]["reset_7d"], json!("2026-12-26T00:00:00.000Z"));
 
-        // `detail_billing_scope` resolves Codex `account_id` from `org_uuid`.
         let raw_codex = json!({
             "id": "vm-07",
             "platform": "openai",

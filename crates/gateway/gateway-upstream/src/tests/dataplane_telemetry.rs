@@ -89,17 +89,9 @@ pub(super) fn passive_quota_headers_write_under_dataplane_source() {
     assert!((vm1.quota_util_7d_pct - 45.0).abs() < 0.01);
 }
 
-/// The official `/usage` probe admission bridge end to end: a persisted probe row whose
-/// official window reads rejected/100% (e.g. an idle slot, or a `wrap` 429 whose kernel error
-/// carries no passive `anthropic-ratelimit-unified-*` headers) must drive the engine's existing
-/// quota gate through a `DataPlane` telemetry batch, and a later recovery probe must reopen the
-/// node.
 pub(super) fn official_probe_admission_gates_and_recovers() {
     use vm2_sched_helpers::dataplane::quota_oauth::official_quota_admission;
 
-    // A dedicated engine whose node carries an account session key: the sample-cache
-    // path (and its official-probe guard) only runs for nodes that have one, so the
-    // shared fixture (key=None) would exercise nothing. Production shape has the key.
     let engine = {
         let engine = SchedulerEngine::new(EngineOptions::default());
         let snap = ConfigSnapshot {
@@ -167,14 +159,12 @@ pub(super) fn official_probe_admission_gates_and_recovers() {
     let future_reset_iso = {
         let mut buf = String::new();
         let secs = future_reset_ms / 1000;
-        // RFC 3339 via the shared helper for readability of the failure diff.
         let _ = secs;
         let iso = vm2_sched_helpers::dataplane::window::iso(future_reset_ms as f64);
         iso.clone_into(&mut buf);
         buf
     };
 
-    // 1. Blocked: probe says rejected/100% with a future reset, header sample is older.
     let unified = serde_json::json!({
         "official": { "5h": { "utilization": 1.0, "reset": future_reset_iso, "status": "rejected" } },
         "headers": { "5h": { "utilization": 0.30, "reset": future_reset_iso, "status": "allowed" } },
@@ -212,9 +202,6 @@ pub(super) fn official_probe_admission_gates_and_recovers() {
         (vm1.quota_util_5h_pct - 100.0).abs() < 0.01,
         "probe 100% installed"
     );
-    // The official reading must stay out of the passive sample cache: a probe sample
-    // merged back into `unified.headers` would look newer than the probe itself and
-    // suppress every later probe for that window.
     assert!(
         engine
             .node_quota_samples("claude_vm:vm1", "claude_vm:vm1")
@@ -230,7 +217,6 @@ pub(super) fn official_probe_admission_gates_and_recovers() {
         vm1.restrict_reasons
     );
 
-    // 2. Recovery: a later probe reads the window healthy again at 30%.
     let recovered = serde_json::json!({
         "official": { "5h": { "utilization": 0.30, "reset": future_reset_iso, "status": "allowed" } },
         "headers": { "5h": { "utilization": 0.30, "reset": future_reset_iso, "status": "allowed" } },
@@ -282,7 +268,6 @@ pub(super) fn passive_auth_dead_401_locks_node_against_control_plane_overwrite()
     .expect("401 auth_dead should emit dataplane telemetry");
     assert_eq!(resp.updated, 1);
 
-    // ControlPlane push attempting to flip schedulable=true must be ignored.
     engine.update_telemetry_from(
         TelemetrySource::ControlPlane,
         TelemetryBatchRequest {
@@ -335,9 +320,6 @@ fn vm1_state(engine: &SchedulerEngine) -> (bool, Option<String>) {
 }
 
 pub(super) fn control_plane_credential_gate_is_lifted_by_control_plane_after_oauth_import() {
-    // New slot: Node gate reports `no_credential` before the OAuth import, then
-    // `schedulable=true` once the credential lands. The reason text contains
-    // "credential" but it is the control plane's own verdict, not a dataplane lock.
     let engine = sample_engine_with_claude_vm();
     engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
 
@@ -352,8 +334,6 @@ pub(super) fn control_plane_credential_gate_is_lifted_by_control_plane_after_oau
 }
 
 pub(super) fn bootstrap_hydrated_no_credential_is_lifted_by_control_plane_after_oauth_import() {
-    // A scheduler restart between slot creation and the OAuth import replays Node's `initial_telemetry`.
-    // That payload is the control plane's own verdict, so the hydrated `no_credential` must be liftable.
     let engine = sample_engine_with_claude_vm_and_telemetry(vec![NodeTelemetryUpdate {
         node_key: CompactString::const_new("claude_vm:vm1"),
         schedulable: Some(false),
@@ -392,8 +372,6 @@ pub(super) fn dataplane_auth_dead_after_control_plane_gate_still_locks() {
 }
 
 pub(super) fn rebootstrap_replay_does_not_lift_a_dataplane_auth_dead_lock() {
-    // The data plane locked the node (401 `auth_dead`). A later re-bootstrap replays Node's telemetry, which can
-    // carry a different reason (or none); the lock field alone must keep the control plane from lifting it.
     for replayed in [
         Some(Some(CompactString::const_new("no_credential"))),
         Some(None),
@@ -441,7 +419,6 @@ pub(super) fn google_403_auth_dead_and_permanent_ban_bodies_lock_dataplane_and_c
     let headers = HeaderMap::new();
     let now = 1_750_000_000_000u64;
 
-    // 1. VALIDATION_REQUIRED 403 -> auth_dead + AuthError
     let verify_cls = classify_upstream_http_response(
         StatusCode::FORBIDDEN,
         &headers,
@@ -453,7 +430,6 @@ pub(super) fn google_403_auth_dead_and_permanent_ban_bodies_lock_dataplane_and_c
     assert!(verify_cls.auth_dead);
     assert_eq!(verify_cls.error_class, ErrorClass::AuthError);
 
-    // 2. TOS_VIOLATION / ACCOUNT_SUSPENDED / gemini_account_ineligible / plain-text TOS 403 -> auth_dead + PermanentBan
     for body in [
         r#"{"error":{"reason":"TOS_VIOLATION","message":"Account disabled"}}"#,
         r#"{"error":{"code":"gemini_account_ineligible","reason":"ACCOUNT_SUSPENDED"}}"#,
@@ -471,7 +447,6 @@ pub(super) fn google_403_auth_dead_and_permanent_ban_bodies_lock_dataplane_and_c
         );
     }
 
-    // 3. Proxy edge HTML 403 must NOT falsely lock credentials
     let edge_cls = classify_upstream_http_response(
         StatusCode::FORBIDDEN,
         &headers,
@@ -480,7 +455,6 @@ pub(super) fn google_403_auth_dead_and_permanent_ban_bodies_lock_dataplane_and_c
     );
     assert!(!edge_cls.auth_dead);
 
-    // 4. apply_upstream_response_telemetry locks GeminiEnv against ControlPlane overwrite
     let engine = SchedulerEngine::new(EngineOptions::default());
     let g1 = BackendNodeConfig {
         node_key: CompactString::const_new("gemini_env:g1"),
@@ -665,7 +639,6 @@ pub(super) fn classify_upstream_503_runtime_queue_full_returns_kernel_busy_witho
         );
     }
 
-    // Generic 503 overloaded_error and generic 503 5xx preserve their existing classifications
     let overloaded = classify_upstream_http_response(
         StatusCode::SERVICE_UNAVAILABLE,
         &headers,
@@ -738,9 +711,6 @@ pub(super) fn classify_upstream_403_edge_keywords_and_empty_body_do_not_mark_aut
     assert!(real_auth.auth_dead);
 }
 
-/// A 401 from an attempt that began before the slot's latest OAuth rotation reports the access
-/// token that rotation replaced (#4740): the node must stay schedulable. The same 401 from an
-/// attempt that began at the rotation carries the current credential and still locks.
 pub(super) fn stale_attempt_401_does_not_lock_while_current_attempt_401_does() {
     let engine = sample_engine_with_claude_vm();
     engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);

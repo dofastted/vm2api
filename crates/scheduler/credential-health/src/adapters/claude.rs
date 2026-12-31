@@ -15,7 +15,6 @@ pub struct Evidence {
     pub quota_headers: Vec<QuotaWindow>,
 }
 
-/// Parsed from Anthropic unified status/reset headers by the transport boundary.
 #[derive(Debug, Deserialize)]
 pub struct QuotaWindow {
     pub scope: Scope,

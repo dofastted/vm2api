@@ -107,9 +107,6 @@ fn image_topology(engine: &SchedulerEngine, mixed: bool) {
     );
 }
 
-/// Production shape, built by the real `vm2-schedcfg` builder: no `scheduler_pools` rows, a
-/// platform Codex slot and a host-managed Gemini environment that has no VM record
-/// (`get_vm("host-g") == None`), both only in the built-in virtual pools.
 fn virtual_topology(engine: &SchedulerEngine) {
     let version = engine.config_snapshot().config_version() + 1;
     let input = vm2_schedcfg::TopologyInput {
@@ -361,8 +358,6 @@ async fn migrated_store(pg: &TestPg) -> vm2_store::Store {
     )
 }
 
-/// One aggregator pass. Its advisory lock covers the database, not the schema, so tests that
-/// aggregate at the same time make each other skip.
 async fn aggregate(
     deps: &vm2_panel::usage::UsageDeps,
     state: &vm2_panel::aggregator::AggState,
@@ -382,8 +377,6 @@ async fn aggregate(
     }
 }
 
-/// Price provider usage, then replay settlement through the real PG writers and panel reads.
-/// Media uses the settled fixtures from the separate per-operation route tests.
 #[tokio::test]
 async fn settled_spend_matches_key_logs_slots_and_rollups() {
     use gateway_store::{
@@ -752,8 +745,6 @@ async fn settled_spend_matches_key_logs_slots_and_rollups() {
     pg.cleanup().await;
 }
 
-/// Every range, dimension and scope of the statistics page adds up to `SUM(actual_cost)` of the same
-/// window: read from `usage_logs`, from the rollups, with a late row, and after retention.
 #[tokio::test]
 async fn statistics_reconcile_with_usage_logs_across_rollup_boundaries() {
     use vm2_panel::{
@@ -810,8 +801,6 @@ async fn statistics_reconcile_with_usage_logs_across_rollup_boundaries() {
     let deps = UsageDeps::new(migrated_store(&pg).await);
     let now = vm2_store::jscompat_local::parse_date_ms(NOW).unwrap();
     let c = pg.pool.get().await.unwrap();
-    // One row every 47 minutes for 35 days, plus rows on both sides of the Shanghai day, the UTC day
-    // and the month start. `total_cost` never equals `actual_cost`.
     c.batch_execute(&format!(
         "INSERT INTO api_keys (id, key, user_id) VALUES ('k0','k0','u0'), ('k1','k1','u1'), ('k2','k2','u2');
          INSERT INTO vms (id, name, owner_user_id, vm_json) VALUES ('vm-1','one','u1','{{}}'), ('vm-2','two','u2','{{}}');
@@ -844,10 +833,8 @@ async fn statistics_reconcile_with_usage_logs_across_rollup_boundaries() {
         match phase {
             "rollup" => {
                 let r = aggregate(&deps, &agg, false).await;
-                // The late row below falls in an hour this pass has sealed.
                 assert_eq!(r.latest_at, "2026-12-17T02:33:00.000Z");
             }
-            // Stored after its hour was rolled up, as an image that settles late is.
             "late row" => c
                 .batch_execute(
                     "INSERT INTO usage_logs (id, request_id, created_at, status, user_id, api_key_id, vm_id, via, model, total_cost, actual_cost)
@@ -855,8 +842,6 @@ async fn statistics_reconcile_with_usage_logs_across_rollup_boundaries() {
                 )
                 .await
                 .unwrap(),
-            // Retention stops mid-hour (06:03 goes, 06:50 stays), then a reprice rewinds the watermark
-            // behind it.
             "retention" => {
                 aggregate(&deps, &agg, false).await;
                 month = statistics::statistics_data(&deps, "thisMonth", "model", TZ, None, now)
@@ -938,7 +923,6 @@ async fn statistics_reconcile_with_usage_logs_across_rollup_boundaries() {
                     let partial = pruned && long && !rolled;
                     assert_eq!(chart["detailSince"].is_string(), partial, "{at}");
                     assert_eq!(board["detailSince"].is_string(), partial, "{at}");
-                    // The rollup outlives the rows, so there it is checked against `month` above.
                     if !(pruned && long && rolled) {
                         let (series, entries) = (&chart["seriesTotals"], &board["entries"]);
                         near(&at, &json!(sum(series, "actualCost")), &json!(actual));
@@ -1137,8 +1121,6 @@ async fn image_key_pool_writes_require_an_atomic_editor_transaction() {
             .unwrap();
         let (status, _, body) = resp_json_and_status(app.clone().oneshot(req).await.unwrap()).await;
         assert_eq!(status, 200, "{body}");
-        // The image row and the media row keep their prices. The token-priced ones are worked out
-        // again, with or without a recorded price source.
         assert_eq!(body["data"]["skipped_locked"], 2);
         assert_eq!(body["data"]["rows"], 2);
         let costs = client
@@ -1230,10 +1212,6 @@ async fn image_key_pool_writes_require_an_atomic_editor_transaction() {
     pg.cleanup().await;
 }
 
-/// `strict_pool` keys keep the pre-`all_resources` member rules in a physical pool: a node whose
-/// snapshot owner (`__platform__`) differs from its VM record (none) and a host-managed Gemini
-/// environment without a VM record both stay excluded, so routing and actual billing edits match
-/// dev.
 #[tokio::test]
 async fn strict_pool_keeps_legacy_member_rules() {
     use vm2_panel::handlers::keys::image::ImageKeys;
@@ -1303,7 +1281,6 @@ async fn strict_pool_keeps_legacy_member_rules() {
             .unwrap()
             .clone()
     };
-    // Only the VM-backed, owner-matching Codex member routes; it declares image usage.
     let codex = model(gpt);
     assert_eq!(codex["pool_ids"], json!(["p1"]), "{codex}");
     assert_eq!(codex["actual_available"], true, "{codex}");
@@ -1314,7 +1291,6 @@ async fn strict_pool_keeps_legacy_member_rules() {
             .await
             .unwrap();
     assert_eq!(saved.image_billing, Some(json!({"mode":"actual"})));
-    // Editing the actual-billing key is still accepted.
     let saved =
         gateway_bin::validate_and_save_image_policy(dp, &store, &saved, &["p1".into()], false)
             .await
@@ -1406,7 +1382,6 @@ async fn standard_image_stream_bills_json_only_when_an_image_is_delivered() {
     let dir = tmp.path.join("data/run");
     std::fs::create_dir_all(&dir).unwrap();
     let socket = tokio::net::UnixListener::bind(dir.join("codex-kernel.sock")).unwrap();
-    // The kernel omits the zero text split when every output token is an image.
     let expected = codex_image_response();
     let fixture = expected.clone();
     let mock = Router::new().route(
@@ -1514,8 +1489,6 @@ async fn standard_image_stream_bills_json_only_when_an_image_is_delivered() {
         assert_eq!(node.consecutive_failures, 0);
         assert_eq!(status, 200);
         assert!(error.is_none());
-        // The fallback is audit metadata only. The wire assertions above must
-        // still match the original upstream usage without synthetic fields.
         let mut logged = expected["usage"].clone();
         logged["image_usage_incomplete"] = json!(true);
         assert_eq!(usage.unwrap(), logged);
@@ -1523,8 +1496,6 @@ async fn standard_image_stream_bills_json_only_when_an_image_is_delivered() {
         assert_eq!(cost, baseline);
     }
 
-    // An upstream event stream which stalls is kept alive, then ends with an error event at
-    // the deadline. As before, a failed stream of a standard key is not charged.
     engine.unrest(scheduler_proto::UnrestRequest {
         node_key: "codex_vm:o".into(),
         model_scope: None,
@@ -1598,6 +1569,45 @@ async fn panel_issue_and_call(
     use gateway_bin::image_transport::{GatewayConnection, GatewayListener};
     use tokio::net::{TcpListener, UnixListener};
     let db = pg.pool.get().await.unwrap();
+    db.batch_execute("UPDATE groups SET rate_multiplier=0 WHERE id=1")
+        .await
+        .unwrap();
+    let (status, candidates) = panel_request(
+        app,
+        Request::get("/api/panel/models?purpose=image_only&pool_ids=p1,p2"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "{}", candidates["error"]);
+    assert_eq!(candidates["data"]["rate_multiplier"], 1.0);
+    assert!(
+        candidates["data"]["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["id"] == 1 && g["rate_multiplier"] == 1.0)
+    );
+    let (status, created) = panel_request(app, Request::post("/api/panel/api-keys"), json!({
+        "name":"zero-rate", "key_mode":"image_only", "group_id":1, "pool_binding_mode":"strict_pool",
+        "default_pool_id":"p1", "allowed_pool_ids":["p1"], "allowed_models":["gpt-image-2.6-flare"],
+        "image_billing":{"mode":"actual"}
+    })).await;
+    assert_eq!(status, 201, "{}", created["error"]);
+    let key = wired
+        .dataplane
+        .auth_store
+        .authenticate_api_key(created["item"]["key"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(key.rate_multiplier, 1.0);
+    assert_eq!(
+        db.query_one("SELECT rate_multiplier FROM groups WHERE id=1", &[])
+            .await
+            .unwrap()
+            .get::<_, f64>(0),
+        0.0
+    );
     db.batch_execute("UPDATE groups SET rate_multiplier=1.2 WHERE id=1")
         .await
         .unwrap();
@@ -1715,7 +1725,6 @@ async fn panel_issue_and_call(
         .route(
             "/internal/v1/images/{op}",
             post(|headers: axum::http::HeaderMap| async move {
-                // A VM-less host environment is addressed by its environment id.
                 assert_eq!(headers["x-account-id"], "host-g");
                 Json(
                     json!({"data":[{"b64_json":PNG}],"usage":{"input_tokens":10,"output_tokens":100}}),
@@ -1987,7 +1996,6 @@ async fn panel_issue_and_call(
         assert_eq!(res.status(), 403, "{pool}");
         assert_eq!(res.json::<Value>().await.unwrap()["error"]["code"], code);
     }
-    // Codex: VM-backed slot. Gemini: host-managed environment without a VM record.
     assert!(wired.dataplane.fleet_store.get_vm("host-g").is_none());
     for (model, vm, account, stream) in [
         (gpt, "o", "account-o", false),
@@ -2220,7 +2228,6 @@ async fn image_holds_serialize_independent_pools_and_replay_once() {
         .unwrap();
     assert_eq!(total.get::<_, f64>(0), 0.16);
     assert_eq!(total.get::<_, String>(1), "quota_exhausted");
-    // Late evidence still counts while the hold exists, and only once.
     client
         .batch_execute("UPDATE api_keys SET status='active',quota=1 WHERE id='images'")
         .await
@@ -2289,7 +2296,6 @@ async fn check_image_rejections(spare: bool, cases: &[(u16, &str, Option<&str>, 
         return;
     };
     let db = gateway.pg.pool.get().await.unwrap();
-    // Claiming the grant for a health write also checks the slot's runtime row.
     db.batch_execute(include_str!(
         "../../../../../migrations/013_codex_slot_runtime.sql"
     ))
@@ -2346,7 +2352,6 @@ async fn check_image_rejections(spare: bool, cases: &[(u16, &str, Option<&str>, 
     };
     let mut total = 0.0;
     for (i, &(status, code, sent, expected)) in cases.iter().enumerate() {
-        // Each case starts a new quota day with a fresh credential on the rejected slot.
         clock.advance_ms(86_400_000);
         calls.lock().clear();
         let message = match code {
@@ -2517,7 +2522,6 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
     let codex = UnixListener::bind(dir.join("codex-kernel.sock")).unwrap();
     let google = UnixListener::bind(dir.join("craggemini.sock")).unwrap();
     static CODEX_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    // The upstream has the request, and the test lets it answer.
     static OUTAGE_ENTERED: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
     static OUTAGE_ANSWER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
     async fn codex_images(Json(v): Json<Value>) -> axum::response::Response {
@@ -2536,6 +2540,20 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         }
         let usage = json!({"input_tokens":10,"output_tokens":100,"input_tokens_details":{"text_tokens":10,"image_tokens":0},"output_tokens_details":{"image_tokens":100}});
         if body["stream"] == true && prompt != "wrong model" {
+            if matches!(prompt, "usage" | "usage then null") {
+                let frame =
+                    json!({"type":"image_generation.completed","b64_json":PNG,"usage":usage});
+                let tail = if prompt == "usage then null" {
+                    "data: {\"type\":\"image_generation.in_progress\",\"usage\":null}\n\n"
+                } else {
+                    ""
+                };
+                return (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {frame}\n\n{tail}data: [DONE]\n\n"),
+                )
+                    .into_response();
+            }
             if prompt == "empty stream" {
                 return ([("content-type", "text/event-stream")], "data: [DONE]\n\n")
                     .into_response();
@@ -2588,7 +2606,6 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
     if std::env::var_os("TEST_REDIS_URL").is_some() {
         assert!(wired.store.health_stats().redis_connected);
     }
-    // Advertised capability still requires complete usage evidence in the delivered response.
     wired.dataplane.fleet_store = Arc::new(ImageFleet(wired.dataplane.fleet_store.clone(), true));
     wire_image_clients(&mut wired, &tmp);
     image_topology(&wired.dataplane.engine, true);
@@ -2770,7 +2787,6 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         assert_eq!(log["delivered_images"], delivered, "{body} {log}");
         assert_eq!(log["actual_usd"], 0.04 * delivered as f64);
         assert_eq!(log["charged_requests"], delivered.min(1));
-        // Nothing stays reserved, whether or not an image was delivered.
         let held: i64 = db
             .query_one("SELECT count(*) FROM image_billing_holds", &[])
             .await
@@ -2783,7 +2799,6 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
             .bearer_auth(IMAGE)
             .json(&body)
     };
-    // The billing table is away for longer than two attempts of eight seconds.
     let used = async || -> f64 {
         db.query_one("SELECT quota_used FROM api_keys WHERE id='images'", &[])
             .await
@@ -2835,8 +2850,6 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         .await
         .unwrap();
     assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (0, 1));
-    // A borderline JEV score asks for a downgrade. The key is bound to one pool and model, so any
-    // other target is a conflict: nothing is dispatched and the lease goes back.
     let jev_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let jev_addr = jev_listener.local_addr().unwrap();
     let jev = tokio::spawn(async move {
@@ -2891,7 +2904,6 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         if status == 403 {
             assert_eq!(body["error"]["code"], "image_policy_conflict", "{case}");
         } else {
-            // Billing rewrites the key row; let it settle before the next authentication.
             wait_log(&id).await;
         }
         assert_eq!(
@@ -2940,6 +2952,26 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         assert_eq!(log["delivered_images"], u32::from(stream));
         assert_eq!(log["charged_requests"], u32::from(stream));
         assert_eq!(log["actual_usd"], expected);
+    }
+    for prompt in ["usage", "usage then null"] {
+        let before = used().await;
+        let response = request(json!({"model":gpt,"prompt":prompt,"stream":true}))
+            .send()
+            .await
+            .unwrap();
+        let id = response.headers()["x-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        let log = wait_log(&id).await;
+        assert_eq!(status, 200, "{prompt} {body} {log}");
+        assert!(body.contains("image_generation.completed"));
+        assert_eq!(log["delivered_images"], 1);
+        assert_eq!(log["charged_requests"], 1);
+        assert_eq!(log["actual_usd"], 0.00305);
+        assert_eq!(((used().await - before) * 1e8).round(), 305_000.0);
     }
     db.batch_execute("UPDATE api_keys SET quota=quota_used+0.001 WHERE id='images'")
         .await
@@ -3016,9 +3048,7 @@ async fn image_stream_failing_midway_charges_only_confirmed_images() {
     let dir = tmp.path.join("data/run");
     std::fs::create_dir_all(&dir).unwrap();
     let codex = UnixListener::bind(dir.join("codex-kernel.sock")).unwrap();
-    // The clients have read the first frame, so the upstream may fail.
     static FAIL: Semaphore = Semaphore::const_new(0);
-    // The clients of the slow requests have read a heartbeat, so the upstream may answer.
     static ANSWER: Semaphore = Semaphore::const_new(0);
     async fn codex_images(Json(v): Json<Value>) -> Body {
         let prompt = v["body"]["prompt"].as_str().unwrap().to_owned();
@@ -3084,7 +3114,6 @@ async fn image_stream_failing_midway_charges_only_confirmed_images() {
         .await
         .unwrap();
     let http = reqwest::Client::new();
-    // Together, because the first failure takes the node out for a while.
     let begin = async |prompt: &str| {
         let mut response = http
             .post(format!("http://{addr}/v1/images/generations"))
@@ -3111,7 +3140,6 @@ async fn image_stream_failing_midway_charges_only_confirmed_images() {
         assert!(first.starts_with(": keepalive\n\n"), "{first}");
     }
     ANSWER.add_permits(2);
-    // Let a few heartbeats pass between the batches too. They are never counted as delivery.
     tokio::time::sleep(Duration::from_millis(300)).await;
     FAIL.add_permits(2);
     for ((response, _), delivered, state, status, last) in [
@@ -3171,7 +3199,6 @@ async fn image_stream_failing_midway_charges_only_confirmed_images() {
     pg.cleanup().await;
 }
 
-/// Image holds get their own connections here, so a test can count or occupy them.
 struct OwnBillingPool(Arc<dyn AuthStore>, PgPool);
 
 #[async_trait]
@@ -3212,7 +3239,6 @@ const CLOSE_GATE: &str = "BEGIN; LOCK TABLE committed IN SHARE MODE";
 const BLOCKED: &str = "SELECT EXISTS (SELECT FROM pg_locks
                        WHERE relation='committed'::regclass AND NOT granted)";
 
-/// A served gateway. A hold stops inside its COMMIT for as long as `CLOSE_GATE` is in force.
 struct HoldGateway {
     pg: TestPg,
     tmp: TempDir,
@@ -3279,7 +3305,6 @@ impl HoldGateway {
         })
     }
 
-    /// Sends one image request and leaves its answer unread.
     async fn send(&self) -> tokio::net::TcpStream {
         use tokio::io::AsyncWriteExt;
         let text = json!({"model":"gpt-image-2.6-flare","prompt":"draw"}).to_string();
@@ -3330,8 +3355,6 @@ async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
     .unwrap_or_else(|_| panic!("never true: {what}"))
 }
 
-/// Status, final state, error code, whether it counts as a service error, and the snapshot of
-/// the only request whose hold was committed.
 async fn committed_log(db: &PgPool) -> ((i64, String, String, bool), Value) {
     let sql = format!(
         "SELECT status::bigint, final_state, error_code, {}, image_billing_snapshot
@@ -3363,7 +3386,6 @@ async fn image_hold_is_released_when_the_client_leaves_during_its_commit() {
     wait(BLOCKED).await;
     assert_eq!(engine.node_inflight("codex_vm:o"), 1);
     drop(client);
-    // The request owns the lease, so its end shows that the gateway dropped the request.
     until("the gateway noticed the disconnect", async || {
         engine.node_inflight("codex_vm:o") == 0
     })
@@ -3390,13 +3412,11 @@ async fn image_hold_is_released_when_the_client_leaves_during_its_commit() {
         "holds, logs, debits, requests, requests used"
     );
     assert_eq!(row.get::<_, f64>(5), 0.0);
-    // A graceful exit had to wait for the settlement.
     assert_eq!(tracked, 1);
     let (noted, log) = committed_log(&gateway.billing).await;
     assert_eq!(log["delivered_images"], 0, "{log}");
     assert_eq!(log["charged_requests"], 0, "{log}");
     assert_eq!(log["actual_usd"], 0.0, "{log}");
-    // The same as for a client which leaves during the delivery, and no fault of the service.
     let cancelled = (
         499_i64,
         "cancelled".to_owned(),
@@ -3405,7 +3425,6 @@ async fn image_hold_is_released_when_the_client_leaves_during_its_commit() {
     );
     assert_eq!(noted, cancelled);
 
-    // The client still learns why a hold was refused.
     db.batch_execute("UPDATE api_keys SET quota=0.03 WHERE id='images'")
         .await
         .unwrap();
@@ -3432,11 +3451,9 @@ async fn image_hold_of_a_timed_out_request_is_released_or_ended_in_pg() {
     )
     .unwrap();
     gateway.wired.store.runtime_view.reload_routing_now();
-    // One connection watches, the other one keeps the gate.
     let db = gateway.pg.pool.get().await.unwrap();
     let gate = gateway.pg.pool.get().await.unwrap();
 
-    // The hold is committed after the 504, but before its own limit of eight more seconds.
     gate.batch_execute(CLOSE_GATE).await.unwrap();
     gateway.refused(504, "gateway_timeout").await;
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -3459,7 +3476,6 @@ async fn image_hold_of_a_timed_out_request_is_released_or_ended_in_pg() {
         .unwrap();
     assert_eq!((row.get::<_, i64>(0), row.get::<_, f64>(1)), (0, 0.0));
 
-    // A COMMIT which never answers must keep neither the guards nor its connection.
     let before = gateway.billing.status().size;
     gate.batch_execute(CLOSE_GATE).await.unwrap();
     gateway.refused(504, "gateway_timeout").await;
@@ -3494,7 +3510,6 @@ async fn image_request_which_ended_leaves_the_queue_for_a_connection() {
     .await;
     assert!(gateway.handover.in_flight_count() > 0);
     drop(client);
-    // The pool itself would let it wait for ten seconds.
     let left = gateway.handover.wait_inflight_drain(Duration::from_secs(4));
     assert!(left.await, "it still waits for a connection");
     drop(busy);
@@ -3525,7 +3540,6 @@ async fn image_key_router_matrix_stops_before_rpm_leases_and_fallback() {
     image_topology(&engine, true);
     let auth = &wired.dataplane.auth_store;
     let client = pg.pool.get().await.unwrap();
-    // Malformed price overrides can pass the structural SQL check but must fail authentication.
     client.batch_execute(r#"UPDATE api_keys SET image_billing='{"mode":"per_image","model_prices_usd":{"gpt-image-2":-1}}' WHERE id='images'"#).await.unwrap();
     assert!(auth.authenticate_api_key(IMAGE).await.is_err());
     client.batch_execute(r#"UPDATE api_keys SET image_billing='{"mode":"per_image","unit_price_usd":0.04}' WHERE id='images'"#).await.unwrap();
@@ -3546,7 +3560,6 @@ async fn image_key_router_matrix_stops_before_rpm_leases_and_fallback() {
             .key_mode,
         KeyMode::ImageOnly
     );
-    // Disabled Codex and Google would ordinarily delegate requests to Node.
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
         Some(wired.dataplane.clone()),

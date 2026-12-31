@@ -1,20 +1,3 @@
-//! The exit executor (I1b-02): the production backends of vm2-slot's `egress::ops` traits and the
-//! one entry vm2d's start path and proxy routes call.
-//!
-//! | vm2-slot trait | here | Node |
-//! |---|---|---|
-//! | `EgressDocker` (+ `DockerApi`) | [`EngineEgressDocker`] over the Engine API client | `docker network …`, `docker inspect -f`, `docker run/kill/rm` (egress.mjs `docker()`) |
-//! | `HostNet` | [`SystemHostNet`] (`iptables` / `ip`, 8 s, `KIN_EGRESS_CMD_PREFIX`) | egress.mjs:477-483 |
-//! | `HostProcs` | [`SystemHostProcs`] (`/proc`, `ss`, detached spawn, signals) | egress.mjs:576-690, 2238-2345 |
-//! | `ensureProxyEgress` / `stopProxyEgress` per exit | [`EgressExec`] | egress.mjs:2414, 2866 |
-//!
-//! **Exit invariant.** [`EgressExec::ensure_for_vm`] builds the plumbing of the exit recorded on
-//! the slot (`vm.proxy.id`) and of nothing else: it never asks the pool for another row, never
-//! writes the record's `proxy`, never touches another exit's network / chain / helper. A blocked
-//! (IPv6-off) or missing exit is refused with Node's text; there is no host / bridge fallback.
-//! Shared-mode slots (`runtime.egress_mode === 'shared'`, Node `ensureSharedEgressForVm`) are only
-//! checked (their network must exist) — no production slot runs shared egress (DIFFERENCES H-13).
-
 pub mod replace;
 
 use crate::BoxFut;
@@ -35,9 +18,6 @@ use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::from_serde;
 use vm2_slot::spec::ContainerSpec;
 
-// ------------------------------------------------------------------------------------ Docker
-
-/// `EgressDocker` over the Engine API (the same daemon the slots run on).
 pub struct EngineEgressDocker(pub Arc<Engine<UnixConnector>>);
 
 fn docker_err(e: EngineError, what: Missing) -> DockerError {
@@ -82,8 +62,6 @@ impl DockerApi for EngineEgressDocker {
     }
 }
 
-/// A network document as `NetworkView` (IPAM in order, bridge / masquerade options, labels,
-/// attached endpoints).
 pub fn network_view(doc: &JsValue) -> NetworkView {
     let ipam = doc
         .get("IPAM")
@@ -118,7 +96,6 @@ pub fn network_view(doc: &JsValue) -> NetworkView {
     }
 }
 
-/// The Engine body of `docker network create` ([`NetworkCreate::to_cli_argv`]'s flags).
 pub fn network_create_body(req: &NetworkCreate) -> Value {
     let mut opts = serde_json::Map::new();
     if let Some(b) = req.bridge.as_ref().filter(|b| !b.is_empty()) {
@@ -185,8 +162,6 @@ impl EgressDocker for EngineEgressDocker {
         }
     }
     async fn network_subnets(&self) -> Result<Vec<String>, DockerError> {
-        // `dockerNetworkSubnets` (subnet-pool.mjs:192): `network ls --format {{.ID}}`, then
-        // `network inspect` of every id (an unreadable one is skipped, like a failed batch).
         let rows = self
             .0
             .list_networks()
@@ -251,7 +226,6 @@ impl EgressDocker for EngineEgressDocker {
             409 => Ok(false),
             status => Err(DockerError::Api {
                 status,
-                // The docker CLI's stderr for a daemon error (what Node reports).
                 message: format!(
                     "Error response from daemon: {}",
                     res.json()
@@ -364,9 +338,6 @@ impl EgressDocker for EngineEgressDocker {
     }
 }
 
-// ------------------------------------------------------------------------------------ host
-
-/// `KIN_EGRESS_CMD_PREFIX` (whitespace-split), for `ss` / `iptables` / `ip` only.
 fn command_prefix(prefix: &[String], name: &str) -> Vec<String> {
     if matches!(name, "ss" | "iptables" | "ip") {
         prefix.to_vec()
@@ -375,7 +346,6 @@ fn command_prefix(prefix: &[String], name: &str) -> Vec<String> {
     }
 }
 
-/// The command to run for a host tool: `<tool_dir>/<name>` when set (tests), else `name`.
 fn tool(tool_dir: Option<&Path>, name: &str) -> String {
     match tool_dir {
         Some(d) => d.join(name).to_string_lossy().into_owned(),
@@ -383,7 +353,6 @@ fn tool(tool_dir: Option<&Path>, name: &str) -> String {
     }
 }
 
-/// `sh(argv, { timeout })`: stdout / stderr trimmed, non-zero exit = not ok.
 async fn sh(
     prefix: &[String],
     tool_dir: Option<&Path>,
@@ -450,8 +419,6 @@ fn sh_blocking(
     }
 }
 
-/// `iptables` / `ip` on the host (8 s each, optional command prefix). `tool_dir` (tests only)
-/// runs `<dir>/iptables` / `<dir>/ip` instead of the `PATH` ones.
 #[derive(Clone, Default)]
 pub struct SystemHostNet {
     pub prefix: Vec<String>,
@@ -483,7 +450,6 @@ impl HostNet for SystemHostNet {
     }
 }
 
-/// `listenLinesMatch(stdout, host, port, ownerPid)` (egress.mjs:2331).
 pub fn listen_lines_match(stdout: &str, host: &str, port: u32, owner: u32) -> bool {
     let h = if host.is_empty() { "127.0.0.1" } else { host };
     stdout.split('\n').any(|line| {
@@ -512,7 +478,6 @@ pub fn listen_lines_match(stdout: &str, host: &str, port: u32, owner: u32) -> bo
     })
 }
 
-/// First `pid=<n>` of `ss -H -ltnp` output (`listenerPid`).
 pub fn first_pid(stdout: &str) -> u32 {
     let Some(i) = stdout.find("pid=") else {
         return 0;
@@ -525,14 +490,10 @@ pub fn first_pid(stdout: &str) -> u32 {
         .unwrap_or(0)
 }
 
-/// Host process facts / actions in this PID namespace (vm2d runs with `network_mode: host`; with
-/// `KIN_EGRESS_CMD_PREFIX` set Node probes another namespace through `docker run … netshoot`,
-/// which vm2d does not do — the prefix is then only applied to `ss` / `iptables` / `ip`).
 #[derive(Clone)]
 pub struct SystemHostProcs {
     pub prefix: Vec<String>,
     pub proc_root: PathBuf,
-    /// Tests only: `<dir>/ss` instead of the `PATH` one.
     pub tool_dir: Option<PathBuf>,
 }
 
@@ -546,11 +507,9 @@ impl Default for SystemHostProcs {
     }
 }
 
-/// `EGRESS_LOG_MAX_BYTES` / `EGRESS_LOG_MAX_BACKUPS`.
 const LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const LOG_MAX_BACKUPS: u32 = 2;
 
-/// `rotateEgressLogIfOversized(logPath)`.
 pub fn rotate_log_if_oversized(log: &Path) -> bool {
     match std::fs::symlink_metadata(log) {
         Ok(m) if !m.file_type().is_symlink() && m.len() >= LOG_MAX_BYTES => {}
@@ -664,7 +623,7 @@ impl HostProcs for SystemHostProcs {
                     .stderr(std::process::Stdio::null());
             }
         }
-        // `detached: true`: its own session, never reaped with vm2d.
+        // Detach into its own process group so vm2d exit never reaps the helper.
         cmd.process_group(0);
         let child = cmd.spawn().map_err(|e| {
             format!(
@@ -695,26 +654,18 @@ impl HostProcs for SystemHostProcs {
     }
 }
 
-// ------------------------------------------------------------------------------------ executor
-
-/// What the executor runs with (vm2d builds one).
 pub struct EgressExec<D: EgressDocker + 'static, H: HostNet + 'static, P: HostProcs + 'static> {
     pub docker: D,
     pub host: H,
     pub procs: P,
     pub project_root: String,
     pub container: Option<HelperContainer>,
-    /// `resolveEgressBin({ projectRoot })`.
     pub bin: PathBuf,
-    /// `KIN_PROXY_INTERNAL_PROBE=1`.
     pub internal_probe_env: bool,
-    /// One sequence per exit (`runExclusiveProxyEgress`).
     pub ops: NetOps,
-    /// Listener / exit poll interval (Node 50 ms; tests 0).
     pub poll: Duration,
 }
 
-/// The production executor.
 pub type HostEgressExec = EgressExec<EngineEgressDocker, SystemHostNet, SystemHostProcs>;
 
 pub struct HelperContainer {
@@ -753,8 +704,6 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
         }
     }
 
-    /// `ensureProxyEgress(projectRoot, proxy)` for one exit row (`pool_config` =
-    /// `settings.proxy_pool_config`). The row is the caller's; nothing here picks one.
     pub async fn ensure_proxy(
         &self,
         proxy: &JsValue,
@@ -763,7 +712,6 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
         let bin = self.bin.to_string_lossy().into_owned();
         let e = self.egress(pool_config, &bin);
         if vm2_slot::naming::is_local_egress_proxy(Some(proxy)) {
-            // `ensureLocalProxyEgress(proxy)` (egress.mjs:2366), not under the exit's lane.
             let id = proxy
                 .get("id")
                 .filter(|v| v.truthy())
@@ -780,7 +728,6 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
             .ensure_proxy_egress(&self.ops, proxy)
             .await?
             .ok_or_else(|| "egress network missing; refusing host fallback".to_owned())?;
-        // `startProxyEgress`'s answer (egress.mjs:2479).
         Ok(json!({
             "ok": true, "network": st.network, "bridge": st.bridge, "subnet": st.subnet,
             "gateway": st.gateway, "ports": { "tcp": st.ports.tcp, "dns": st.ports.dns },
@@ -788,7 +735,6 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
         }))
     }
 
-    /// `stopProxyEgress(projectRoot, proxyId)` (rules, helper, network of that exit only).
     pub async fn stop_proxy(&self, proxy_id: &str, pool_config: Option<&JsObject>) {
         let bin = self.bin.to_string_lossy().into_owned();
         let e = self.egress(pool_config, &bin);
@@ -799,13 +745,6 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
             .await;
     }
 
-    /// `slotEgressFollowsProxy(vmId, proxyId)`'s Docker half (panel-routes.mjs:1166, I2c): is the
-    /// slot's running container on this host's daemon attached to the exit's network? Node asks the
-    /// local daemon (`docker inspect kin-<id>`) for every slot, so a node slot reads as missing.
-    /// `{ ok: true, checked: true, running: false }` (missing / stopped), `{ ok: true, checked: true,
-    /// network }`, `{ ok: false, checked: true, network, want }`, or `{ ok: null, checked: false,
-    /// error }` when Docker could not answer (only an Engine 404 naming the container is "missing").
-    /// Reads only; the caller puts the hold.
     pub async fn container_follows(&self, vm_id: &str, proxy_id: &str) -> Value {
         let name = vm2_slot::naming::container_name(vm_id);
         match self.docker.inspect(&name).await {
@@ -836,10 +775,6 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
         }
     }
 
-    /// `LOCAL_HOST.setProxyEgressEnabled(vm, projectRoot, enabled)` (slot-host.mjs:283, I2c) for
-    /// the exit row `proxy`: on → `ensureProxyEgress(projectRoot, proxy)`; off → stop only that
-    /// exit's helper (`stopEgressProcess`, wait ≤ 2 s for it to go, `stopEgressProcess` again).
-    /// Networks, iptables, containers and bindings stay. `{ ok, error? }`.
     pub async fn set_proxy_egress_enabled(
         &self,
         proxy: &JsValue,
@@ -874,11 +809,6 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
         }
     }
 
-    /// The proxy probe's `repairEgress(proxy, shouldStart)` (server.mjs:927 →
-    /// `ensureProxyEgress(projectRoot, proxy, { shouldStart })`, egress.mjs:2414): rebuild the
-    /// helper of THIS exit row only; inside the exit's lane `shouldStart()` is asked first and a
-    /// `false` answers `probe_superseded` without touching anything. Never picks another row,
-    /// never writes a slot record.
     pub async fn repair_proxy(
         &self,
         proxy: &JsValue,
@@ -929,7 +859,6 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
             .map_or(HelperStatus::Down, |(pid, _)| HelperStatus::Process(pid))
     }
 
-    /// One query through the exit's running helper ([`replace::dns_forwards`]).
     pub async fn forwards(&self, proxy_id: &str) -> Result<(), String> {
         let path = Path::new(&vm2_slot::naming::egress_run_dir(
             &self.project_root,
@@ -949,16 +878,14 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
         replace::dns_forwards(&listen, &name, replace::FORWARD_TIMEOUT).await
     }
 
-    /// The program a new helper would start from (see [`replace`]).
     pub fn wanted_program(&self) -> Result<replace::Program, String> {
         std::fs::read(&self.bin)
             .map(|b| replace::Program::of(&b))
             .map_err(|e| format!("cannot read {}: {e}", self.bin.display()))
     }
 
-    /// The program the exit's helper is running, `None` = none is running. Read from the running
-    /// process, not the file on disk or the container label: Docker restarts a helper onto
-    /// whatever file is there by then, while the label keeps naming the old one.
+    /// Read from the running process, not disk or container label: Docker restarts onto whatever
+    /// file is on disk while the container label keeps naming the old one.
     pub async fn running_program(
         &self,
         proxy_id: &str,
@@ -994,7 +921,6 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
         }
     }
 
-    /// Restart the exit's helper container, so that it runs the program now on disk.
     pub async fn restart_helper(&self, proxy_id: &str) -> Result<(), String> {
         let name = vm2_slot::naming::egress_container_name(proxy_id);
         DockerApi::stop(&self.docker, &name, 5)
@@ -1005,8 +931,6 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
             .map_err(|e| format!("docker start {name}: {e}"))
     }
 
-    /// `persistedEgressRoutes(projectRoot, sharedEgressId(nodeId)).length` (egress.mjs:2694): the
-    /// routes the node's shared helper is configured with (0 = no shared helper).
     pub fn shared_routes(&self, node_id: &str) -> usize {
         let id = vm2_slot::naming::shared_egress_id(node_id);
         let path = Path::new(&vm2_slot::naming::egress_run_dir(&self.project_root, &id))
@@ -1018,8 +942,6 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
             .unwrap_or(0)
     }
 
-    /// The start path's exit (`vm-runtime.mjs:2026-2031`): build the plumbing of the exit the
-    /// record names — and only that one — then `{ ok, network }`, or Node's refusal.
     pub async fn ensure_for_vm(&self, vm: &Value, pool_config: Option<&JsObject>) -> Value {
         let js = from_serde(vm);
         let proxy = js.get("proxy").cloned().unwrap_or(JsValue::Null);
@@ -1028,7 +950,6 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
             return json!({ "ok": false, "status": 409, "code": "proxy_unavailable", "error": reason });
         }
         if vm2_slot::naming::is_shared_mode_vm(&js) {
-            // Shared egress (one helper per node) is not built here (H-13): keep or refuse.
             let network = vm2_slot::naming::slot_network_for_vm(&js);
             return match self.docker.network_inspect(&network).await {
                 Ok(Some(_)) => json!({ "ok": true, "network": network }),
@@ -1046,12 +967,11 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                // :2031 an exit without a network never falls back to host / bridge.
+                // An exit without a network never falls back to host or bridge.
                 if network.is_empty() {
                     return json!({ "ok": false, "code": "egress_network_missing",
                         "error": "egress network missing; refusing host fallback" });
                 }
-                // The network built is the record's exit network, never another one.
                 let want = vm2_slot::naming::slot_network_for_vm(&js);
                 if network != want {
                     return json!({ "ok": false, "code": "egress_network_mismatch",
@@ -1064,7 +984,6 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
     }
 }
 
-/// `slotsStillOnEgress(proxyId)` from a network document: slot ids (`kin-<id>`, not helpers).
 pub fn slots_on_network(view: &NetworkView) -> Vec<String> {
     view.containers
         .iter()
@@ -1076,16 +995,8 @@ pub fn slots_on_network(view: &NetworkView) -> Vec<String> {
         .collect()
 }
 
-/// The IPv6 policy as `configuredIpv6Enabled()` reads it now (Node re-reads the settings row at
-/// every step): `(ipv6_enabled, proxy_pool_config)`.
 pub type Ipv6Policy<'p> = &'p (dyn Fn() -> BoxFut<'p, (bool, Option<JsObject>)> + Send + Sync);
 
-/// `syncIpv6ProxyEgress(projectRoot, proxyPool)` (proxy-policy-runtime.mjs:7, no `nodeId`; I2c):
-/// with IPv6 off, stop the helper of every IPv6 pool row; then for every slot on an IPv6 exit,
-/// stop (off) or resume (on, running slots only) that exit's helper, re-applying the policy if it
-/// changed meanwhile. Bridges, containers and bindings stay. `rows` = the pool's rows in order,
-/// `vms` = the slot records (`listVms` → `getVm`). Node slots (`node_id`) are refused
-/// (`remote_egress_unsupported`, DIFFERENCES H-18): no cluster node runs in production.
 pub async fn sync_ipv6_proxy_egress(
     exec: &dyn VmEgress,
     rows: &[JsObject],
@@ -1093,7 +1004,6 @@ pub async fn sync_ipv6_proxy_egress(
     policy: Ipv6Policy<'_>,
 ) -> Vec<Value> {
     let fam6 = |p: &JsValue| vm2_slot::socks::socks_proxy_family(Some(p)) == 6;
-    // `result.error || null`, `ok: result.ok`.
     let err_of = |r: &Value| match r.get("error") {
         Some(Value::Null) | Some(Value::Bool(false)) | None => Value::Null,
         Some(Value::String(s)) if s.is_empty() => Value::Null,
@@ -1113,7 +1023,6 @@ pub async fn sync_ipv6_proxy_egress(
             if !fam6(&p) {
                 continue;
             }
-            // `slotHost({ proxy })` is this host.
             let r = exec.set_proxy_egress_enabled(&p, false, cfg.as_ref()).await;
             results.push(json!({ "proxy_id": id_of(&p), "ok": ok_of(&r), "error": err_of(&r) }));
         }
@@ -1150,7 +1059,6 @@ pub async fn sync_ipv6_proxy_egress(
     results
 }
 
-/// Boxed form for vm2d (dyn-friendly).
 pub trait VmEgress: Send + Sync {
     fn ensure_for_vm<'a>(
         &'a self,
@@ -1168,41 +1076,32 @@ pub trait VmEgress: Send + Sync {
         pool_config: Option<&'a JsObject>,
     ) -> BoxFut<'a, ()>;
     fn network<'a>(&'a self, name: &'a str) -> BoxFut<'a, Result<Option<NetworkView>, String>>;
-    /// [`EgressExec::container_follows`].
     fn container_follows<'a>(&'a self, vm_id: &'a str, proxy_id: &'a str) -> BoxFut<'a, Value>;
-    /// [`EgressExec::set_proxy_egress_enabled`].
     fn set_proxy_egress_enabled<'a>(
         &'a self,
         proxy: &'a JsValue,
         enabled: bool,
         pool_config: Option<&'a JsObject>,
     ) -> BoxFut<'a, Value>;
-    /// [`EgressExec::shared_routes`].
     fn shared_routes(&self, node_id: &str) -> usize;
-    /// [`EgressExec::wanted_program`].
     fn wanted_program(&self) -> Result<replace::Program, String>;
-    /// [`EgressExec::running_program`].
     fn running_program<'a>(
         &'a self,
         proxy_id: &'a str,
     ) -> BoxFut<'a, Result<Option<replace::Program>, String>>;
-    /// [`EgressExec::restart_helper`].
     fn restart_helper<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, Result<(), String>>;
-    /// [`EgressExec::forwards`].
     fn forwards<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, Result<(), String>>;
     fn helper_status<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, HelperStatus>;
     /// Bridge recovery must not replace a helper on an inconclusive Docker inspect.
     fn helper_alive<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, bool> {
         Box::pin(async move { self.helper_status(proxy_id).await != HelperStatus::Down })
     }
-    /// [`EgressExec::repair_proxy`].
     fn repair_proxy<'a>(
         &'a self,
         proxy: &'a JsValue,
         should_start: &'a (dyn Fn() -> bool + Send + Sync),
         pool_config: Option<&'a JsObject>,
     ) -> BoxFut<'a, Result<Value, String>>;
-    /// Scan deleted-proxy egress residue (`A2_full`, `egress-residue.mjs scanResidue`).
     fn scan_egress_residue<'a>(
         &'a self,
         live: &'a vm2_slot::egress::residue::LiveSet,
@@ -1210,7 +1109,6 @@ pub trait VmEgress: Send + Sync {
         let _ = live;
         Box::pin(async { vm2_slot::egress::residue::Scan::default() })
     }
-    /// Clean a confirmed deleted-proxy egress residue item (`A2_full`) against a fresh scan.
     fn clean_egress_residue_item<'a>(
         &'a self,
         live: &'a vm2_slot::egress::residue::LiveSet,
@@ -1333,8 +1231,7 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> VmEgress for EgressExec<D, H, P>
                 live,
             )
             .await;
-            // P1-B: Abort repair fail-closed whenever ANY dependent inventory source (especially
-            // Docker networks/containers) was unavailable so we NEVER delete live bridges/chains!
+            // Fail closed when any inventory source was unavailable so live bridges/chains are never deleted.
             if !scan.unavailable.is_empty() {
                 return Err(format!(
                     "egress_residue_scan_incomplete: unavailable={}",
@@ -1343,7 +1240,6 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> VmEgress for EgressExec<D, H, P>
             }
             let plan = vm2_slot::egress::residue::cleanup_plan(&scan, true);
             let Some(entry) = plan.into_iter().find(|e| e.kind == kind && e.name == name) else {
-                // Re-scan found it is no longer an orphan.
                 return Ok(false);
             };
             let mut errors = Vec::new();
@@ -1380,8 +1276,7 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> VmEgress for EgressExec<D, H, P>
                     "rundir" => {
                         if let Some(dir) = step.first() {
                             let p = std::path::Path::new(dir);
-                            // P1-A: Align with scanner's canonical root (`data/run/egress`,
-                            // `vm2-slot/src/egress/residue.rs:170`)!
+                            // Canonical root must match the residue scanner's data/run/egress root.
                             let allowed_root = std::path::Path::new(&self.project_root)
                                 .join("data")
                                 .join("run")
@@ -1536,7 +1431,6 @@ mod p1_2_egress_scan_tests {
             reason: String::new(),
         };
 
-        // Case A: Same network Name (`kin-eg-px-live`) in list vs inspect, DIFFERENT immutable Id!
         let sock_a = tmp.join("docker-a.sock");
         let h_a = spawn_fake_docker_socket(
             &sock_a,
@@ -1575,8 +1469,6 @@ mod p1_2_egress_scan_tests {
         );
         h_a.abort();
 
-        // Case B: Owned per-slot network `kin-vm-live-net` returning empty bridge MUST mark
-        // `unavailable: ["network"]` on BOTH scans so `keglive123` is NOT classified as orphaned!
         let sock_b = tmp.join("docker-b.sock");
         let h_b = spawn_fake_docker_socket(
             &sock_b,

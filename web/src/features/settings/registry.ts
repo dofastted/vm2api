@@ -629,7 +629,9 @@ function scheduler(v: VendorId): SettingPage {
         G('用量保护', [
           S('5 小时上限生效', 'quota.block_on_5h'),
           S('每周上限生效', 'quota.block_on_7d'),
-          PCT('老会话用量可超出', 'quota.gate_overshoot', 0, 10),
+          PCT('老会话用量可超出', 'quota.gate_overshoot', 0, 100, {
+            hint: '按百分点增加，最高到 100%。开启耗尽保护时，较早的停用线生效。',
+          }),
           S('不把额度用到底', 'quota.exhaustion_guard'),
           PCT('到此不接新会话', 'quota.exhaustion_guard_new_session', 50, 99, {
             needs: 'quota.exhaustion_guard',
@@ -1278,6 +1280,10 @@ const ACCESS_OPENAI: SettingPage = {
   basic: [
     G('谁能用', [
       S('开放 OpenAI 模型', 'codex.enabled'),
+      S('SIWC 推理号池', 'codex.siwc.enabled', {
+        ...byCodex,
+        hint: '关闭后纯 SIWC 槽停止进入推理号池，带普通 Codex 凭证的槽仍可继续服务。',
+      }),
       S('Codex 客户端', 'codex.clients.official_codex', allow),
       S('OpenAI 兼容客户端', 'codex.clients.openai_compatible', allow),
       S('Claude Code', 'codex.clients.claude_code', allow),

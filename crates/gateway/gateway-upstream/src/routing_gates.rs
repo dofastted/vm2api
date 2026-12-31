@@ -37,7 +37,6 @@ fn is_word_or_hyphen(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-/// Matches `/(?:^|[^\w-])codex(?:_cli_rs|_cli|_exec|_vscode)?(?:\/|\s|$)/i` without regex allocation.
 fn is_official_codex_ua(ua: &str) -> bool {
     let b = ua.as_bytes();
     if b.len() < 5 {
@@ -86,8 +85,6 @@ fn non_empty_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Classify a Codex caller into `claude_code`, `official_codex`, `openai_compatible`, or `unknown`.
-/// Mirrors `classifyCodexClient` in `src/lib/protocol/codex-restriction.mjs:11-33`.
 pub fn classify_codex_client(headers: &HeaderMap, raw_body: &[u8], protocol: &str) -> &'static str {
     let ua = headers
         .get("user-agent")
@@ -176,9 +173,7 @@ fn evaluate_gemini_routing_gate(
     Ok(())
 }
 
-/// Single source of truth for whether `openai.chat` / `openai.completions` may convert to Codex.
-/// Prefers `codex.convert.{chat_to_codex, completions_to_codex}` (edited by Web UI) and falls back
-/// to legacy `codex.protocols[protocol]` only when the corresponding `convert` boolean is absent.
+/// Prefer `codex.convert.*`; fall back to legacy `codex.protocols.*` only when absent.
 pub(crate) fn codex_conversion_enabled(routing_raw: &Value, protocol: &str) -> bool {
     let root = unwrap_routing_root(routing_raw);
     let key = match protocol {
@@ -229,9 +224,6 @@ fn evaluate_codex_routing_gate(
         });
     }
 
-    // `anthropic.messages` is always allowed on the Codex hop; `openai.responses` honors
-    // `codex.protocols["openai.responses"]`; `openai.chat` / `openai.completions` use
-    // `codex_conversion_enabled` (`codex.convert.*` SSOT with legacy `codex.protocols.*` fallback).
     let proto_allowed = match protocol {
         "anthropic.messages" | "openai.chat" | "openai.completions" => true,
         "openai.responses" => {
@@ -291,10 +283,6 @@ fn evaluate_codex_routing_gate(
     Ok(())
 }
 
-/// Enforce live `routing.codex.{enabled, protocols, convert, clients}` and
-/// `routing.gemini.{enabled, protocols}` policy gates on the unified Rust dataplane,
-/// matching Node `handle-codex.mjs:860-904`, `codex-restriction.mjs:11-44`,
-/// `handle-protocol.mjs:2604-2627`, and `gemini/routes.mjs:7054`.
 pub fn evaluate_platform_routing_gates(
     model_family: ModelFamily,
     endpoint_kind: &InboundEndpointKind,
@@ -398,7 +386,6 @@ mod tests {
         );
         let body = br#"{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}]}"#;
 
-        // 1. Default routing rejects Claude Code UA on Codex (`clients.claude_code = "reject"`).
         let err = evaluate_platform_routing_gates(
             ModelFamily::Openai,
             &InboundEndpointKind::AnthropicMessages,
@@ -413,7 +400,6 @@ mod tests {
         assert_eq!(err.code, "client_not_allowed");
         assert!(err.message.contains("claude_code"));
 
-        // 2. Allowing `claude_code` permits `/v1/messages` -> Codex conversion.
         let allow_cc = json!({
             "codex": { "clients": { "claude_code": "allow" } }
         });
@@ -430,7 +416,6 @@ mod tests {
             .is_ok()
         );
 
-        // 3. `codex.enabled = false` rejects with 400 `codex_disabled`.
         let disabled = json!({ "codex": { "enabled": false } });
         let err = evaluate_platform_routing_gates(
             ModelFamily::Openai,
@@ -445,7 +430,6 @@ mod tests {
         assert_eq!(err.status, 400);
         assert_eq!(err.code, "codex_disabled");
 
-        // 4. Disabling `openai.chat` protocol or `convert.chat_to_codex` rejects with 400 `protocol_not_allowed`.
         let chat_disabled = json!({
             "codex": {
                 "protocols": { "openai.chat": { "mode": "reject", "enabled": false } }
@@ -480,7 +464,6 @@ mod tests {
         assert_eq!(err.status, 400);
         assert_eq!(err.code, "protocol_not_allowed");
 
-        // `codex.convert.*` is authoritative when both `convert` and legacy `protocols` are present.
         let convert_wins = json!({
             "codex": {
                 "protocols": { "openai.chat": { "mode": "reject", "enabled": false } },
@@ -500,7 +483,6 @@ mod tests {
             .is_ok()
         );
 
-        // 5. `__virtual_api__` and `panel_diagnostics` bypass Codex OAuth gates.
         assert!(
             evaluate_platform_routing_gates(
                 ModelFamily::Openai,
@@ -582,7 +564,6 @@ mod tests {
         assert_eq!(err_anth.status, 403);
         assert_eq!(err_anth.code, "gemini_protocol_disabled");
 
-        // `openai.responses` remains enabled by default.
         assert!(
             evaluate_platform_routing_gates(
                 ModelFamily::Gemini,

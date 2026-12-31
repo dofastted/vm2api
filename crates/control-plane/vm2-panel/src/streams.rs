@@ -1,13 +1,3 @@
-//! Stream sources the SSE endpoints consume. The framework owns transport, tenant filtering,
-//! resumption and handover; the slot/scheduler packages publish into these hubs.
-//!
-//! * [`PoolStreamHub`] ([`pool`]) feeds `GET /api/panel/pool/stream` (`pool-seat-stream.mjs`):
-//!   `seats` and `proxy` frames; tenants see only their own slots (`scopeByVisible`), admin/super
-//!   see all.
-//! * [`SchedulerEventHub`] feeds `GET /api/panel/scheduler/events`
-//!   (`scheduler-pools-routes.mjs:2353-2470`): `?after=` / `Last-Event-ID` resume, `?pool_id=`
-//!   filter, strict field whitelist, `: connected` preamble, `: keep-alive` heartbeat.
-
 pub mod pool;
 
 pub use pool::{
@@ -18,7 +8,6 @@ use crate::sse::{EventHub, HubEvent, SseFrame};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
-/// A `seats` snapshot (`scheduler.seatSnapshot(liveSnap)`), already JSON.
 #[derive(Clone, Debug, Default)]
 pub struct SeatSnapshot {
     pub seats: Map<String, Value>,
@@ -31,7 +20,6 @@ pub struct SeatSnapshot {
 }
 
 impl SeatSnapshot {
-    /// From the JS object shape (numbers or absent; `main_pools` kept when truthy).
     pub fn from_value(v: &Value) -> Self {
         let obj = |k: &str| {
             v.get(k)
@@ -62,7 +50,6 @@ impl SeatSnapshot {
     }
 }
 
-/// A JS number as `JSON.stringify` prints it (integers without `.0`, `-0` as `0`).
 fn num(v: f64) -> Value {
     if v.fract() == 0.0 && v.is_finite() && v.abs() < 9.007_199_254_740_992e15 {
         json!(v as i64)
@@ -73,7 +60,6 @@ fn num(v: f64) -> Value {
     }
 }
 
-/// `buildSeatFrame(snap, visible, ts)`.
 pub fn build_seat_frame(snap: &SeatSnapshot, visible: Option<&HashSet<String>>, ts: i64) -> Value {
     let mut m = Map::new();
     m.insert(
@@ -99,14 +85,11 @@ pub fn build_seat_frame(snap: &SeatSnapshot, visible: Option<&HashSet<String>>, 
     Value::Object(m)
 }
 
-/// Visible slot ids for a tenant (`listVisibleVmIds` for role `user`). Synchronous on purpose:
-/// it is re-evaluated per broadcast through the 5-second [`VisibleSetCache`], like Node, and the
-/// slot registry it reads is in memory.
+/// Synchronous by design: reads the in-memory slot registry behind a 5s `VisibleSetCache`.
 pub trait VisibleSlots: Send + Sync {
     fn visible_vm_ids(&self, owner_user_id: Option<&str>) -> HashSet<String>;
 }
 
-/// Default: tenants see nothing.
 pub struct NoVisibleSlots;
 
 impl VisibleSlots for NoVisibleSlots {
@@ -115,7 +98,6 @@ impl VisibleSlots for NoVisibleSlots {
     }
 }
 
-/// A scheduler event (`frame.data` from the scheduler event stream).
 #[derive(Clone, Debug, Default)]
 pub struct SchedulerEvent {
     pub kind: String,
@@ -128,7 +110,6 @@ pub struct SchedulerEvent {
     pub message: Option<String>,
 }
 
-/// Shared hub for `/api/panel/scheduler/events` (512-event ring like scheduler-core).
 pub struct SchedulerEventHub {
     pub hub: EventHub<SchedulerEvent>,
 }
@@ -141,8 +122,6 @@ impl SchedulerEventHub {
     }
 }
 
-/// What Node forwards when the scheduler reports a lagging subscriber (the scheduler
-/// emitted `event: snapshot_required`, which the panel proxy re-sanitizes without a cursor).
 pub fn scheduler_lag_frame(now: i64) -> SseFrame {
     let data = json!({
         "cursor": null, "epoch": null, "seq": null, "ts": now, "ts_ms": now,
@@ -156,8 +135,6 @@ pub fn scheduler_lag_frame(now: i64) -> SseFrame {
     }
 }
 
-/// `JSON.stringify(String(s).slice(0, n))`: UTF-16 cut, and a surrogate pair split by the cut
-/// leaves a lone high surrogate that `JSON.stringify` escapes as `\udXXX`.
 pub fn js_json_slice(s: &str, n: usize) -> String {
     let mut units = 0usize;
     for (idx, ch) in s.char_indices() {
@@ -176,10 +153,6 @@ pub fn js_json_slice(s: &str, n: usize) -> String {
     Value::String(s.to_owned()).to_string()
 }
 
-/// `?after=` / `Last-Event-ID` and `?pool_id=` of `GET /api/panel/scheduler/events`
-/// (`scheduler-pools-routes.mjs:2361-2362`): `String(get('after') || header || '').trim() || undefined`
-/// (a present-but-blank `after` still shadows the header only when it is non-empty before trimming)
-/// and `String(get('pool_id') || '').trim() || null`. `search` is `url.search` without `?`.
 pub fn scheduler_events_params(
     search: &str,
     last_event_id: &str,
@@ -202,8 +175,6 @@ pub fn scheduler_events_params(
     (after, pool)
 }
 
-/// The sanitized frame (`scheduler-pools-routes.mjs:2428-2456`); `None` when filtered by
-/// `pool_id` (an empty `pool_id` is falsy in Node and never filtered).
 pub fn render_scheduler_event(
     ev: &HubEvent<SchedulerEvent>,
     pool_filter: Option<&str>,

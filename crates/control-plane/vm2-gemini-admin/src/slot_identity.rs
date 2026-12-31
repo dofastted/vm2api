@@ -1,19 +1,3 @@
-//! The identity package (vm2-slot `identity::unified`, plan S2) behind the Gemini panel ports:
-//!
-//! * [`SlotProfileSanitizer`] — `sanitizeComputerProfileForApi` for [`ProfileSanitizer`]
-//!   (replaces `UnportedProfiles`);
-//! * [`SlotComputerIdentity`] — [`IdentityPort`] with `readComputerProfile`, the computer
-//!   directory check, `materializeUnifiedComputerIdentity` (package import with a computer
-//!   fingerprint), the native identity of a new environment (`buildNativeIdentity` →
-//!   `createUnifiedComputerIdentity`, G6) and the proxy-change network sync
-//!   (`syncUnifiedIdentityNetwork`, G6), plus [`ComputerDirs`] (`rmSync`,
-//!   `collectComputerSystemFiles`, `readComputerIdentityJson`).
-//!
-//! `can_build` / `must_build` follow routes.mjs:3599-3617 (`canBuildNativeIdentity`,
-//! `hasLegacyComputerWithoutIdentity`, `shouldRequireNativeIdentity`) over the configured
-//! `kin-computer` ([`SlotComputerIdentity::computer`]); without one the port answers like
-//! Node's mock host without identity storage (no native identity).
-
 use std::sync::Arc;
 
 use crate::gemini_host::GeminiError;
@@ -41,7 +25,6 @@ use vm2_slot::util::{Clock, iso_from_ms};
 use crate::collab::{ComputerDirs, IdentityPort, ProfileSanitizer};
 use crate::error::PanelError;
 
-/// `sanitizeComputerProfileForApi(profile)`.
 pub struct SlotProfileSanitizer;
 
 impl ProfileSanitizer for SlotProfileSanitizer {
@@ -51,21 +34,13 @@ impl ProfileSanitizer for SlotProfileSanitizer {
     }
 }
 
-/// Unified computer identity under `computers_dir` (`KIN_GEMINI_COMPUTERS_DIR` or
-/// `<project>/data/computers`).
 pub struct SlotComputerIdentity {
     pub computers_dir: String,
     pub random: Arc<dyn MachineRandom>,
     pub clock: Arc<dyn Clock>,
-    /// `/usr/share/zoneinfo` in production.
     pub zoneinfo_root: String,
-    /// `computerBin()` (`KinComputer::from_env(env, repo_root)` in production). `None` = Node's
-    /// mock host without explicit identity storage: no native identity is built or required.
     pub computer: Option<Arc<dyn ComputerTool>>,
-    /// The routes option `requireComputerProfile` (`None` = `null`, production).
     pub require_profile: Option<bool>,
-    /// Env and `/proc/cpuinfo` for `ensureComputerDir` (only read for KVM computers; the Gemini
-    /// computer is a Docker one).
     pub env: SlotEnv,
     pub cpuinfo_path: String,
 }
@@ -88,14 +63,12 @@ impl SlotComputerIdentity {
         }
     }
 
-    /// The real host: native identities through `tool` (`computerBin()`), as in production.
     pub fn with_computer(mut self, tool: Arc<dyn ComputerTool>, env: SlotEnv) -> Self {
         self.computer = Some(tool);
         self.env = env;
         self
     }
 
-    /// `computerDirFor(envId)`.
     pub fn dir_for(&self, env_id: &str) -> String {
         jspath::join(&[&self.computers_dir, env_id])
     }
@@ -104,7 +77,6 @@ impl SlotComputerIdentity {
         PanelError::host("gemini_computer_unavailable", 503)
     }
 
-    /// `hasLegacyComputerWithoutIdentity()`: the binary exists but cannot write `identity.json`.
     fn has_legacy_computer(&self) -> bool {
         self.computer
             .as_ref()
@@ -116,8 +88,6 @@ impl SlotComputerIdentity {
     }
 }
 
-/// A thrown identity error as the route catch sees it (no status: `computer_create_failed` →
-/// 503 `gemini_computer_create_failed`, anything else 503 `gemini_host_unavailable`).
 fn thrown(e: ComputerError) -> PanelError {
     PanelError::from(GeminiError {
         code: e.code.unwrap_or_default(),
@@ -128,17 +98,12 @@ fn thrown(e: ComputerError) -> PanelError {
 
 #[async_trait]
 impl IdentityPort for SlotComputerIdentity {
-    /// `canBuildNativeIdentity()`: the binary exists and writes `identity.json`
-    /// (`computerWritesIdentity`).
     fn can_build(&self) -> bool {
         self.computer
             .as_ref()
             .is_some_and(|t| t.exists() && computer_writes_identity(t.as_ref()))
     }
 
-    /// `shouldRequireNativeIdentity()`: `requireComputerProfile === true ||
-    /// (requireComputerProfile !== false && !isMockHost && !hasLegacyComputerWithoutIdentity())`
-    /// — a missing binary is required (503 `gemini_computer_unavailable`), an old one is skipped.
     fn must_build(&self) -> bool {
         self.require_profile == Some(true)
             || (self.require_profile != Some(false)
@@ -154,9 +119,6 @@ impl IdentityPort for SlotComputerIdentity {
         std::path::Path::new(&self.dir_for(env_id)).exists()
     }
 
-    /// `syncUnifiedIdentityNetwork({ computerDir: <exists> ? computerDirFor(id) : null,
-    /// existingProfile, requestIp, proxyGeo, explicitGeo, fallbackSeed, persist })`. Moves only
-    /// the egress IP / geo / timezone of the profile from the facts it is given; binds nothing.
     fn sync_network(&self, env_id: &str, args: &Value) -> Result<Value, PanelError> {
         let a = from_serde(args);
         let sync = SyncNetworkArgs {
@@ -175,13 +137,6 @@ impl IdentityPort for SlotComputerIdentity {
             .map_err(thrown)
     }
 
-    /// `createUnifiedComputerIdentity({ projectRoot, envId: id, outDir: computerDirFor(id),
-    /// ...args })`. Without `force` this is `buildNativeIdentity` (routes.mjs:3618): a failure
-    /// removes the computer directory and maps `computer_binary_missing` → 503
-    /// `gemini_computer_unavailable`, `computer_create_failed` → 503
-    /// `gemini_computer_create_failed`. With `force: true` it is the fingerprint reset's direct
-    /// `createIdentityFn` call (routes.mjs:6146): the error is thrown as is and nothing is
-    /// removed beyond what `ensureComputerDir` itself cleans up.
     fn create(&self, env_id: &str, args: &Value) -> Result<Value, PanelError> {
         let Some(tool) = self.computer.as_ref() else {
             return Err(Self::unavailable());
@@ -200,7 +155,6 @@ impl IdentityPort for SlotComputerIdentity {
             Ok(o) => Ok(Value::Object(obj_to_serde(&o))),
             Err(e) if js.get("force").is_some_and(JsValue::truthy) => Err(thrown(e)),
             Err(e) => {
-                // fs.rmSync(params.outDir, { recursive: true, force: true })
                 if std::fs::remove_dir_all(&dir).is_err() {
                     let _ = std::fs::remove_file(&dir);
                 }
@@ -215,9 +169,6 @@ impl IdentityPort for SlotComputerIdentity {
         }
     }
 
-    /// `materializeUnifiedComputerIdentity({ outDir: computerDirFor(id), envId: id, provider:
-    /// 'gemini', ...args })`. A thrown `invalid_computer_*` error carries no status, so the
-    /// panel catch answers it as Node does (503 `gemini_host_unavailable`).
     fn materialize(&self, env_id: &str, args: &Value) -> Result<Value, PanelError> {
         let mut a = MaterializeArgs::from_js(&self.dir_for(env_id), env_id, &from_serde(args));
         a.provider = Some(JsValue::from("gemini"));

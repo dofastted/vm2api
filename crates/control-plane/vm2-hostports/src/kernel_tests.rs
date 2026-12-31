@@ -102,9 +102,6 @@ fn dummy_docker_hosts(root: &Path) -> Arc<dyn DockerHosts> {
     Arc::new(StaticDockerHosts(Ok(SlotDocker::Local(Arc::new(engine)))))
 }
 
-// ---------------------------------------------------------------------------
-// Mock Health HTTP-over-Unix server
-
 struct MockHealthServer {
     task: tokio::task::JoinHandle<()>,
     hits: Arc<AtomicUsize>,
@@ -161,9 +158,6 @@ fn start_ready_health(socket_path: &Path) -> MockHealthServer {
         )
     })
 }
-
-// ---------------------------------------------------------------------------
-// Mock Local Agent NDJSON Unix socket server
 
 #[derive(Clone, Debug)]
 struct RecordedAgentReq {
@@ -249,9 +243,6 @@ where
         connections,
     }
 }
-
-// ---------------------------------------------------------------------------
-// Configurable KernelHooks & AgentRpc for deterministic unit tests
 
 type PublishFn = Arc<dyn Fn(&Value, usize) -> Result<bool, (String, String, bool)> + Send + Sync>;
 type ClearFn = Arc<dyn Fn(&Value) -> Result<(), (String, String)> + Send + Sync>;
@@ -538,10 +529,6 @@ fn is_relay_exec(cmd: &[String]) -> bool {
     cmd.len() >= 3 && cmd[0] == "python3" && cmd[1] == "-c" && cmd[2] == REMOTE_AGENT_RELAY
 }
 
-// ===========================================================================
-// 正常启动与路由 (Spec examples 1–10)
-// ===========================================================================
-
 #[tokio::test]
 async fn spec_01_local_crag_cold_start() {
     let tmp = TempDirGuard::new("s01");
@@ -745,7 +732,6 @@ async fn spec_05_node_agent_uses_relay_and_ignores_local_socket() {
     let tmp = TempDirGuard::new("s05");
     let vm_id = "vm-s05";
     let (run_dir, _home, sock) = setup_slot_dirs(tmp.path(), vm_id);
-    // Decoy local token & socket must NEVER be touched for a node slot.
     write_token(tmp.path(), vm_id, TEST_TOKEN);
     let decoy_sock = tmp
         .path()
@@ -1236,10 +1222,6 @@ async fn spec_10_reconcile_after_healthy_start_skips_legacy_ops() {
     assert!(docker.exec_calls.lock().unwrap().is_empty());
 }
 
-// ===========================================================================
-// 重试、预算与取消 (Spec examples 11–23)
-// ===========================================================================
-
 #[tokio::test(start_paused = true)]
 async fn spec_11_agent_transient_errors_retry_at_150ms_and_recover() {
     let tmp = TempDirGuard::new("s11");
@@ -1394,7 +1376,6 @@ async fn spec_14_kvm_boot_budget_minimum_120s_and_larger_override() {
     assert_eq!(kvm_boot_budget(&vm, 5_000), 120_000);
     assert_eq!(kvm_boot_budget(&vm, 180_000), 180_000);
 
-    // Verify small timeout_ms still gets >= 120s for agent deadline.
     let hooks = Arc::new(FlexHooks::default());
     let rpc = ScriptedRpc::new(hooks.events.clone(), |_, _, id, _, _| {
         (reply_err(id, "agent_timeout", "still booting"), 2500)
@@ -1424,7 +1405,6 @@ async fn spec_14_kvm_boot_budget_minimum_120s_and_larger_override() {
     assert_eq!(res["reason"], "agent_timeout");
     assert!(t0.elapsed() >= Duration::from_millis(120_000));
 
-    // Verify larger timeout_ms (180s) governs the deadline and health budget.
     let _not_ready_health = start_health_server(&sock, |_| {
         (
             200,
@@ -1906,10 +1886,6 @@ async fn spec_23_cancel_during_pid_transition_wait() {
     assert_eq!(health.hits.load(AtomicOrd::SeqCst), 0);
 }
 
-// ===========================================================================
-// 文件同步失败 (Spec examples 24–29)
-// ===========================================================================
-
 #[tokio::test]
 async fn spec_24_local_missing_or_invalid_agent_token() {
     for (case_name, token_opt) in [("missing", None), ("malformed", Some("not-a-64-hex-token"))] {
@@ -1959,7 +1935,6 @@ async fn spec_25_missing_agent_socket_path() {
     write_file(&run_dir.join("kernel.json"), default_kernel_json());
     let sock = run_dir.join("kernel.sock");
     let hooks = Arc::new(FlexHooks::default());
-    // Empty project_root makes resolve_slot_agent_connection produce an empty socket_path.
     let sup = KernelSupervisor::new(
         PathBuf::new(),
         SlotEnv::default(),
@@ -2204,10 +2179,6 @@ async fn spec_29_kernel_json_disappears_after_admission_before_sync() {
     assert_eq!(ops, vec!["status"]);
     assert_eq!(health.hits.load(AtomicOrd::SeqCst), 0);
 }
-
-// ===========================================================================
-// CRAG restart 与旧 pid 过渡 (Spec examples 30–37)
-// ===========================================================================
 
 #[tokio::test]
 async fn spec_30_old_pid_exits_without_respawn() {
@@ -2625,7 +2596,6 @@ async fn spec_37_transition_minimum_200ms_budget_even_past_deadline() {
     });
     let client = AgentClient::new(rpc.clone(), Some(1000));
     let t0 = Instant::now();
-    // Deadline is already exhausted at Instant::now().
     let err = wait_crag_restart(&client, 4242.0, t0, &AtomicBool::new(false))
         .await
         .unwrap_err();
@@ -2638,10 +2608,6 @@ async fn spec_37_transition_minimum_200ms_budget_even_past_deadline() {
     );
     assert!(rpc.ops().len() >= 2);
 }
-
-// ===========================================================================
-// 健康与准入错误 (Spec examples 38–48)
-// ===========================================================================
 
 #[tokio::test]
 async fn spec_38_license_admission_denied_passthrough() {
@@ -2695,7 +2661,6 @@ async fn spec_38_license_admission_denied_passthrough() {
 async fn spec_39_kernel_socket_path_missing() {
     let tmp = TempDirGuard::new("s39");
     let hooks = Arc::new(FlexHooks::default());
-    // No project_root, no worker_run_dir, no kernel_socket => paths.socket_path is None.
     let sup = KernelSupervisor::new(
         PathBuf::new(),
         SlotEnv::default(),
@@ -3040,7 +3005,6 @@ async fn spec_47_missing_credential_disallowed_times_out() {
     let tmp = TempDirGuard::new("s47");
     let vm_id = "vm-s47";
     let (run_dir, _home, sock) = setup_slot_dirs(tmp.path(), vm_id);
-    // Process is up with cli_pid, but ready=false (missing credential).
     let _health = start_health_server(&sock, |_| {
         (
             200,
@@ -3085,7 +3049,6 @@ async fn spec_47_missing_credential_disallowed_times_out() {
 
 #[tokio::test(start_paused = true)]
 async fn spec_48_missing_credential_allowed_with_valid_process_rules() {
-    // Positive relaxations: cli_pid > 0, v2_process_pool, headless_bridge transport, headless_bridge caps.
     for (label, body) in [
         (
             "cli_pid",
@@ -3142,7 +3105,6 @@ async fn spec_48_missing_credential_allowed_with_valid_process_rules() {
         assert_eq!(hooks.reconcile_calls.load(AtomicOrd::SeqCst), 1);
     }
 
-    // Negative cases: process not up OR healthy=false must NOT be treated as ready.
     assert!(!runtime_ready(
         &json!({ "ok": false, "cli_pid": 1234 }),
         true
@@ -3152,10 +3114,6 @@ async fn spec_48_missing_credential_allowed_with_valid_process_rules() {
         true
     ));
 }
-
-// ===========================================================================
-// 既有模式回归 (Spec examples 49–51)
-// ===========================================================================
 
 #[tokio::test]
 async fn spec_49_legacy_9p_kvm_does_not_enter_agent_path() {
@@ -3263,7 +3221,6 @@ async fn spec_50_docker_slot_does_not_enter_agent_path() {
         docker.docker_hosts(),
         hooks.clone(),
     );
-    // Docker runtime even with a crag-debian13 kernel field must stay on Docker launch path.
     let vm = json!({
         "id": vm_id,
         "kernel": "crag-debian13",
@@ -3332,7 +3289,6 @@ async fn spec_51_custom_kvm_mode_identification() {
     assert!(!enters_agent(&docker_with_crag_name, &default_env));
     assert!(!enters_agent(&docker_with_crag_name, &explicit_env));
 
-    // Also verify end-to-end routing for explicit custom-erofs runtime mode KVM:
     let tmp = TempDirGuard::new("s51");
     let vm_id = "vm-s51-explicit";
     let (run_dir, _home, sock) = setup_slot_dirs(tmp.path(), vm_id);

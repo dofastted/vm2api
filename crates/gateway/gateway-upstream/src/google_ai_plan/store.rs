@@ -1,7 +1,3 @@
-//! Encrypted Google AI Plan OAuth credential store, standalone account registry,
-//! per-account transport mode store (`gemini_slot_prefs`), proxy resolver, and OAuth
-//! login session manager (loopback `127.0.0.1:0` + remote pasted-URL completion).
-
 use crate::craggemini_client::resolve_gemini_host_socket_path;
 use crate::google_ai_plan::oauth::{
     EcPrivateJwk, GoogleAiPlanOAuthError, OAUTH_CALLBACK_PATH, OAuthClientCredentials,
@@ -45,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 use tracing::warn;
 use url::Url;
 use zeroize::Zeroize;
@@ -54,7 +50,6 @@ pub const SETTING_KEY_CREDENTIALS: &str = "google_ai_plan_credentials";
 pub const SETTING_KEY_STANDALONE_ENVS: &str = "google_ai_plan_envs";
 pub const SETTING_KEY_GEMINI_SLOT_PREFS: &str = "gemini_slot_prefs";
 
-/// Proactive token refresh lead time (1 minute before access token expiry).
 pub const PROACTIVE_REFRESH_WINDOW_MS: u64 = 60 * 1000;
 
 const HKDF_INFO: &[u8] = b"vm2api-google-ai-plan-cred-v1";
@@ -126,7 +121,6 @@ impl StoredGoogleAiPlanCredential {
     }
 }
 
-/// Public, secret-free credential status view for panel APIs and UI.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GoogleAiPlanCredentialStatus {
     pub bound: bool,
@@ -145,7 +139,6 @@ pub struct GoogleAiPlanCredentialStatus {
     pub granted_scopes: Vec<String>,
 }
 
-/// Standalone Google AI Plan account that operates independently of CRAGGemini host.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StandaloneGoogleAiPlanEnv {
     pub id: String,
@@ -156,17 +149,10 @@ pub struct StandaloneGoogleAiPlanEnv {
     pub proxy_url: Option<String>,
     #[serde(default = "default_true")]
     pub schedulable: bool,
-    /// Optional manual schedule priority tier (`1..=10`). `None` uses automatic 7d-reset weight
-    /// mode (`auto7d_reset` when global `routing.pool.reset_priority` is enabled, or tier `1` when
-    /// disabled), matching CRAGGemini / Claude / Codex slots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_level: Option<u16>,
     #[serde(default = "default_weight")]
     pub weight: u32,
-    /// Explicit custom (non-virtual) group pool memberships. When non-empty, sync injects
-    /// this account into exactly these pools in addition to the built-in virtual pools
-    /// (#4162 option 2). Unlisted accounts stay in the virtual pools only, preserving the
-    /// `strict_pool` boundary semantics (actionable-hint 503) for custom pools.
     #[serde(default)]
     pub pool_ids: Vec<String>,
     #[serde(default)]
@@ -257,8 +243,6 @@ impl PendingOAuthSession {
     }
 }
 
-/// Thread-safe Rust store for Google AI Plan OAuth credentials, standalone environments,
-/// per-account transport modes, and active OAuth loopback/manual login sessions.
 pub struct GoogleAiPlanStore {
     data_dir: PathBuf,
     persistence: Option<Arc<SchedulerPersistenceStore>>,
@@ -300,18 +284,14 @@ impl GoogleAiPlanStore {
             oauth_sessions: AsyncMutex::new(HashMap::new()),
             token_url_override: RwLock::new(None),
         });
-        // Load local fallback file immediately if present (sync warm load for unit/local tests).
         let _ = store.load_from_local_file();
         Ok(store)
     }
 
-    /// Attaches the live `FleetSnapshotStore` so shared CRAGGemini accounts resolve their bound
-    /// proxy (`proxy_url` / `proxy_id`) and manual `schedulable == false` state reliably.
     pub fn set_fleet_store(&self, fleet_store: Arc<dyn FleetSnapshotStore>) {
         *self.fleet_store.write() = Some(fleet_store);
     }
 
-    /// Optional override for the `gemini-host` control Unix socket path (tests / custom sockets).
     pub fn set_gemini_host_socket_override(&self, path: Option<PathBuf>) {
         *self.gemini_host_socket_override.write() = path;
         self.host_proxy_cache.clear();
@@ -344,7 +324,6 @@ impl GoogleAiPlanStore {
             .is_some_and(|vm| !vm.schedulable)
     }
 
-    /// Optional override for OAuth token URL (used by integration tests with mock token servers).
     pub fn set_token_url_override(&self, url: Option<String>) {
         *self.token_url_override.write() = url;
     }
@@ -353,15 +332,12 @@ impl GoogleAiPlanStore {
         self.token_url_override.read().clone()
     }
 
-    /// Hydrates credentials, standalone accounts, and `gemini_slot_prefs` transport modes from PG
-    /// (falling back to local encrypted store file when PG is unavailable or empty).
     pub async fn hydrate_from_storage(&self) -> Result<(), String> {
         let Some(pg) = &self.persistence else {
             self.load_from_local_file()?;
             return Ok(());
         };
 
-        // 1. Credentials (encrypted envelope in PG `settings`).
         if let Ok(Some(val)) = pg.load_setting_json(SETTING_KEY_CREDENTIALS).await {
             if let Ok(env) = serde_json::from_value::<EncryptedEnvelope>(val) {
                 match self.decrypt_credentials(&env) {
@@ -375,7 +351,6 @@ impl GoogleAiPlanStore {
             }
         }
 
-        // 2. Standalone environments.
         if let Ok(Some(val)) = pg.load_setting_json(SETTING_KEY_STANDALONE_ENVS).await {
             if let Ok(envs) =
                 serde_json::from_value::<BTreeMap<String, StandaloneGoogleAiPlanEnv>>(val)
@@ -384,16 +359,12 @@ impl GoogleAiPlanStore {
             }
         }
 
-        // 3. Per-account transport modes & manual `schedulable == false` flags from `settings['gemini_slot_prefs']`.
         self.refresh_slot_prefs_from_storage().await?;
 
         Ok(())
     }
 
-    /// Refreshes per-account `transport_mode` and manual `schedulable == false` flags from
-    /// PG `settings['gemini_slot_prefs']` when persistence is configured.
-    /// Serialized under `slot_prefs_lock` so concurrent `set_transport_mode` writes are never
-    /// overwritten by stale PG reads.
+    /// Serialized under `slot_prefs_lock` so stale PG reads never overwrite concurrent `set_transport_mode` writes.
     pub async fn refresh_slot_prefs_from_storage(&self) -> Result<(), String> {
         let Some(pg) = &self.persistence else {
             return Ok(());
@@ -601,10 +572,6 @@ impl GoogleAiPlanStore {
             .map_err(|e| format!("parse decrypted credentials JSON: {e}"))
     }
 
-    // ========================================================================
-    // Credential Access & Per-Account Refresh Lock
-    // ========================================================================
-
     pub fn get_credential_status(&self, env_id: &str) -> GoogleAiPlanCredentialStatus {
         self.credentials
             .read()
@@ -687,8 +654,6 @@ impl GoogleAiPlanStore {
             .clone()
     }
 
-    /// Returns a valid OAuth Bearer access token for `env_id`, proactively refreshing 1 minute
-    /// before expiry under a per-account async lock so concurrent requests never double-refresh.
     pub async fn get_valid_access_token(
         &self,
         env_id: &str,
@@ -797,10 +762,6 @@ impl GoogleAiPlanStore {
             }
         }
     }
-
-    // ========================================================================
-    // Per-Account Transport Mode & Standalone Environments
-    // ========================================================================
 
     pub fn get_transport_mode(&self, env_id: &str) -> GoogleAiPlanTransportMode {
         if let Some(&mode) = self.transport_modes.read().get(env_id) {
@@ -917,7 +878,6 @@ impl GoogleAiPlanStore {
         self.standalone_envs
             .write()
             .insert(clean.id.clone(), clean.clone());
-        // Default transport mode for a brand-new standalone account is `google_ai_plan`.
         {
             let _guard = self.slot_prefs_lock.lock().await;
             if !self.transport_modes.read().contains_key(&clean.id) {
@@ -956,9 +916,6 @@ impl GoogleAiPlanStore {
         Ok(true)
     }
 
-    /// Whether Google `reset_priority` is enabled (defaults to `true`).
-    /// Reads the vendor-projected routing snapshot so migrated `vendors.google.scheduler.reset_priority`
-    /// is honored instead of a stale top-level `/pool/reset_priority` path.
     pub fn reset_priority_enabled(&self) -> bool {
         self.fleet_store()
             .map(|f| {
@@ -968,9 +925,6 @@ impl GoogleAiPlanStore {
             .unwrap_or(true)
     }
 
-    /// Resolve `(weight_tier_mode, weight_tier, auto_weight_tier)` for a standalone Google AI Plan
-    /// account using its optional manual `schedule_level`, global `routing.pool.reset_priority`,
-    /// and the scheduler's live `quota_reset_7d_at_ms`.
     pub fn resolve_standalone_schedule_tier(
         &self,
         env: &StandaloneGoogleAiPlanEnv,
@@ -993,18 +947,7 @@ impl GoogleAiPlanStore {
         (WeightTierMode::Auto7dReset, tier, Some(tier))
     }
 
-    /// Registers all standalone Google AI Plan accounts AND augments ready shared CRAGGemini
-    /// accounts into `SchedulerEngine` via the version-neutral external overlay
-    /// (`sync_external_nodes_with_augments`) inside `__virtual_gemini__` and `__virtual_all__`.
-    ///
-    /// - Never bumps `config_version` or flips `control_plane_bootstrapped` (preserving Node
-    ///   `/internal/v1/bootstrap` & `/internal/v1/config/sync` monotonicity and DB hydration).
-    /// - Survives subsequent Node `bootstrap`/`sync_config` pushes atomically with zero gap.
-    /// - Advertises all 4 official Google AI Plan models alongside CRAGGemini models on ready
-    ///   shared accounts whose `supported_models` list is non-empty.
-    /// - Re-enables CRAG-side disabled/unlicensed shared accounts explicitly set to
-    ///   `transport_mode = google_ai_plan` (while still strictly honoring manual `schedulable == false`).
-    /// - Immediately removes deleted standalone accounts and evicts their sticky bindings.
+    /// Uses version-neutral external overlay so sync never bumps `config_version` or races with Node bootstrap/config pushes.
     pub fn sync_standalone_envs_to_scheduler(&self, engine: &SchedulerEngine) {
         let now_ms = engine.now_ms();
         let official_models: Vec<CompactString> = GOOGLE_AI_PLAN_MODELS
@@ -1075,13 +1018,6 @@ impl GoogleAiPlanStore {
             })
             .collect();
 
-        // Explicit custom (non-virtual) pool memberships from each account's `pool_ids`
-        // field (#4162 option 2): a `strict_pool` key whose default pool is a custom group
-        // can schedule onto the standalone accounts that opted into that pool. Pool ids are
-        // validated against the live engine config (typos / deleted pools are skipped, never
-        // invented), and the built-in virtual memberships are always kept. Accounts without
-        // explicit memberships stay in the virtual pools only, so the actionable-hint 503
-        // boundary for custom pools is unchanged.
         let mut pool_ids: Vec<CompactString> = vec![
             CompactString::const_new("__virtual_gemini__"),
             CompactString::const_new("__virtual_all__"),
@@ -1136,13 +1072,7 @@ impl GoogleAiPlanStore {
         }
     }
 
-    /// Queries the authoritative `gemini-host` control Unix socket (`POST /get {"id": env_id}`)
-    /// for a shared CRAGGemini account's bound `proxy_id`.
-    ///
-    /// - Returns `Ok(None)` when no explicit socket is configured and the default socket does not
-    ///   exist (e.g. standalone-only gateway without `gemini-host`), or when `gemini-host` returns 404.
-    /// - Fails CLOSED (`Err(...)`) when `gemini-host` is expected/present but unreachable, timed
-    ///   out, or returns an HTTP error/malformed JSON so a shared account never leaks direct host IP.
+    /// Fails closed when `gemini-host` is present/expected but unreachable so shared accounts never leak host IP.
     #[cfg(unix)]
     async fn lookup_gemini_host_proxy_id(
         &self,
@@ -1290,13 +1220,6 @@ impl GoogleAiPlanStore {
         Ok(None)
     }
 
-    /// Resolves the normalized outbound proxy URL (`socks5h://...` or `http://...`) for `env_id`.
-    /// Checks:
-    /// 1. `explicit_override`
-    /// 2. Standalone account (`proxy_id` fail-closed / inline `proxy_url`, returning `Ok(None)` if neither)
-    /// 3. Shared CRAGGemini `FleetSnapshotStore` (`proxy_id` fail-closed / non-dataplane inline `proxy_url`)
-    /// 4. Authoritative `gemini-host` control UDS `POST /get` (`proxy_id` fail-closed; host errors fail closed)
-    /// 5. Legacy PG `proxies.bound_vm_id`
     pub async fn resolve_proxy_url(
         &self,
         env_id: &str,
@@ -1306,8 +1229,6 @@ impl GoogleAiPlanStore {
             .await
     }
 
-    /// Same as [`Self::resolve_proxy_url`], bypassing the short-lived `gemini-host` UDS cache
-    /// (used by panel diagnostics: probe / OAuth start / OAuth refresh).
     pub async fn resolve_proxy_url_fresh(
         &self,
         env_id: &str,
@@ -1317,8 +1238,7 @@ impl GoogleAiPlanStore {
             .await
     }
 
-    /// Checks whether a normalized proxy URL is permitted under `proxy_pool_config.ipv6_enabled`
-    /// (fail-closed: IPv6 proxy hosts are rejected when IPv6 egress is disabled).
+    /// Fail-closed: reject IPv6 proxy hosts when `ipv6_enabled` is false.
     async fn enforce_proxy_ipv6_policy(&self, url: &str) -> Result<(), String> {
         let ipv6_host = url::Url::parse(url)
             .ok()
@@ -1429,15 +1349,6 @@ impl GoogleAiPlanStore {
         Ok(None)
     }
 
-    // ========================================================================
-    // OAuth Loopback + Manual Callback Session Manager
-    // ========================================================================
-
-    /// Starts a Google AI Plan OAuth login session for `env_id`:
-    /// - Generates PKCE S256 verifier/challenge, `state`, `nonce`, and a fresh P-256 DPoP keypair.
-    /// - Binds a loopback HTTP server on `127.0.0.1:0` serving `/oauth2callback` with timeout.
-    /// - Returns the authorization URL and session metadata so the user can either complete via
-    ///   loopback redirect OR paste the final browser URL into `complete_oauth_login`.
     pub async fn start_oauth_login(
         self: &Arc<Self>,
         env_id: &str,
@@ -1467,7 +1378,7 @@ impl GoogleAiPlanStore {
         let dpop_key = generate_dpop_key()?;
         let session_id = random_base64url_token(18)?;
 
-        // Bind loopback-only on an ephemeral port (`127.0.0.1:0`, never `0.0.0.0`, per RFC 8252 & pi#12614).
+        // Bind loopback-only (`127.0.0.1:0`, never `0.0.0.0`).
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
             GoogleAiPlanOAuthError::Upstream(format!("failed to bind OAuth loopback listener: {e}"))
         })?;
@@ -1518,7 +1429,6 @@ impl GoogleAiPlanStore {
 
         {
             let mut sessions = self.oauth_sessions.lock().await;
-            // Cancel any prior pending session for this env_id.
             if let Some(mut old) = sessions.remove(trimmed_env) {
                 if let Some(tx) = old.cancel_tx.take() {
                     let _ = tx.send(());
@@ -1527,7 +1437,6 @@ impl GoogleAiPlanStore {
             sessions.insert(trimmed_env.to_owned(), session);
         }
 
-        // Spawn loopback callback server task.
         let store_ref = Arc::clone(self);
         let env_owned = trimmed_env.to_owned();
         let session_id_owned = session_id.clone();
@@ -1537,10 +1446,16 @@ impl GoogleAiPlanStore {
             let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
             tokio::pin!(deadline);
             let mut cancel_rx = cancel_rx;
+            let done_notify = Arc::new(Notify::new());
+            let done_notified = done_notify.notified();
+            tokio::pin!(done_notified);
 
             loop {
                 tokio::select! {
                     _ = &mut cancel_rx => {
+                        break;
+                    }
+                    _ = &mut done_notified => {
                         break;
                     }
                     _ = &mut deadline => {
@@ -1561,77 +1476,87 @@ impl GoogleAiPlanStore {
                         let env_for_req = env_owned.clone();
                         let sid_for_req = session_id_owned.clone();
                         let builder_for_req = Arc::clone(&http_builder);
+                        let done_notify_conn = Arc::clone(&done_notify);
                         let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
                         let done_for_req = Arc::clone(&done_flag);
 
-                        let svc = service_fn(move |req: Request<Incoming>| {
-                            let store_req = Arc::clone(&store_for_req);
-                            let env_req = env_for_req.clone();
-                            let sid_req = sid_for_req.clone();
-                            let builder_req = Arc::clone(&builder_for_req);
-                            let done_req = Arc::clone(&done_for_req);
-                            async move {
-                                let uri_path = req.uri().path();
-                                if uri_path != OAUTH_CALLBACK_PATH {
-                                    return Ok::<_, Infallible>(
-                                        Response::builder()
-                                            .status(StatusCode::NOT_FOUND)
-                                            .header("content-type", "text/plain; charset=utf-8")
-                                            .body(Full::new(Bytes::from("Not found")))
-                                            .unwrap(),
+                        tokio::spawn(async move {
+                            let svc = service_fn(move |req: Request<Incoming>| {
+                                let store_req = Arc::clone(&store_for_req);
+                                let env_req = env_for_req.clone();
+                                let sid_req = sid_for_req.clone();
+                                let builder_req = Arc::clone(&builder_for_req);
+                                let done_req = Arc::clone(&done_for_req);
+                                async move {
+                                    let uri_path = req.uri().path();
+                                    if uri_path != OAUTH_CALLBACK_PATH {
+                                        return Ok::<_, Infallible>(
+                                            Response::builder()
+                                                .status(StatusCode::NOT_FOUND)
+                                                .header("content-type", "text/plain; charset=utf-8")
+                                                .header("connection", "close")
+                                                .body(Full::new(Bytes::from("Not found")))
+                                                .unwrap(),
+                                        );
+                                    }
+                                    let full_url = format!(
+                                        "http://127.0.0.1{}",
+                                        req.uri().path_and_query().map_or(OAUTH_CALLBACK_PATH, |pq| pq.as_str())
                                     );
-                                }
-                                let full_url = format!(
-                                    "http://127.0.0.1{}",
-                                    req.uri().path_and_query().map_or(OAUTH_CALLBACK_PATH, |pq| pq.as_str())
-                                );
-                                match store_req
-                                    .complete_oauth_callback_internal(
-                                        &env_req,
-                                        Some(&sid_req),
-                                        &full_url,
-                                        |p| builder_req(p),
-                                    )
-                                    .await
-                                {
-                                    Ok(view) => {
-                                        done_req.store(true, std::sync::atomic::Ordering::Release);
-                                        let email_note = view
-                                            .email
-                                            .as_deref()
-                                            .map(|e| format!(" ({})", html_escape(e)))
-                                            .unwrap_or_default();
-                                        let html = format!(
-                                            "<!doctype html><html><body style=\"font-family:sans-serif;padding:2rem\"><h2>Signed in to Google AI Ultra plan{email_note}</h2><p>You can close this window and return to vm2api.</p></body></html>"
-                                        );
-                                        Ok(Response::builder()
-                                            .status(StatusCode::OK)
-                                            .header("content-type", "text/html; charset=utf-8")
-                                            .body(Full::new(Bytes::from(html)))
-                                            .unwrap())
-                                    }
-                                    Err(err) => {
-                                        done_req.store(true, std::sync::atomic::Ordering::Release);
-                                        let escaped = html_escape(&err.to_string());
-                                        let html = format!(
-                                            "<!doctype html><html><body style=\"font-family:sans-serif;padding:2rem\"><h2>Google sign-in failed</h2><p>{escaped}</p></body></html>"
-                                        );
-                                        Ok(Response::builder()
-                                            .status(StatusCode::BAD_REQUEST)
-                                            .header("content-type", "text/html; charset=utf-8")
-                                            .body(Full::new(Bytes::from(html)))
-                                            .unwrap())
+                                    match store_req
+                                        .complete_oauth_callback_internal(
+                                            &env_req,
+                                            Some(&sid_req),
+                                            &full_url,
+                                            |p| builder_req(p),
+                                        )
+                                        .await
+                                    {
+                                        Ok(view) => {
+                                            done_req.store(true, std::sync::atomic::Ordering::Release);
+                                            let email_note = view
+                                                .email
+                                                .as_deref()
+                                                .map(|e| format!(" ({})", html_escape(e)))
+                                                .unwrap_or_default();
+                                            let html = format!(
+                                                "<!doctype html><html><body style=\"font-family:sans-serif;padding:2rem\"><h2>Signed in to Google AI Ultra plan{email_note}</h2><p>You can close this window and return to vm2api.</p></body></html>"
+                                            );
+                                            Ok(Response::builder()
+                                                .status(StatusCode::OK)
+                                                .header("content-type", "text/html; charset=utf-8")
+                                                .header("connection", "close")
+                                                .body(Full::new(Bytes::from(html)))
+                                                .unwrap())
+                                        }
+                                        Err(err) => {
+                                            done_req.store(true, std::sync::atomic::Ordering::Release);
+                                            let escaped = html_escape(&err.to_string());
+                                            let html = format!(
+                                                "<!doctype html><html><body style=\"font-family:sans-serif;padding:2rem\"><h2>Google sign-in failed</h2><p>{escaped}</p></body></html>"
+                                            );
+                                            Ok(Response::builder()
+                                                .status(StatusCode::BAD_REQUEST)
+                                                .header("content-type", "text/html; charset=utf-8")
+                                                .header("connection", "close")
+                                                .body(Full::new(Bytes::from(html)))
+                                                .unwrap())
+                                        }
                                     }
                                 }
+                            });
+
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(30),
+                                http1::Builder::new()
+                                    .keep_alive(false)
+                                    .serve_connection(TokioIo::new(stream), svc),
+                            )
+                            .await;
+                            if done_flag.load(std::sync::atomic::Ordering::Acquire) {
+                                done_notify_conn.notify_one();
                             }
                         });
-
-                        let _ = http1::Builder::new()
-                            .serve_connection(TokioIo::new(stream), svc)
-                            .await;
-                        if done_flag.load(std::sync::atomic::Ordering::Acquire) {
-                            break;
-                        }
                     }
                 }
             }
@@ -1640,7 +1565,6 @@ impl GoogleAiPlanStore {
         Ok(public_view)
     }
 
-    /// Completes an active OAuth session from a manually pasted browser callback URL.
     pub async fn complete_oauth_login(
         &self,
         env_id: &str,
@@ -1694,7 +1618,7 @@ impl GoogleAiPlanStore {
             )
         };
 
-        // Validate `state` STRICTLY BEFORE exchanging the code!
+        // Validate `state` strictly before exchanging the code.
         let code = match parse_and_validate_callback_url(callback_url, &expected_state) {
             Ok(c) => c,
             Err(err) => {
@@ -1803,7 +1727,7 @@ fn validate_env_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Normalizes a proxy URL so `socks5://` resolves DNS remotely via `socks5h://` (matching Node `socks-proxy-agent`).
+/// Rewrite `socks5://` to `socks5h://` so DNS resolves remotely through the proxy.
 pub fn normalize_proxy_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1937,13 +1861,11 @@ mod tests {
             .await
             .unwrap();
 
-        // Disk file MUST NOT contain plaintext access_token, refresh_token, or dpop_key.d!
         let disk_raw = fs::read_to_string(dir.join("google-ai-plan-store.json")).unwrap();
         assert!(!disk_raw.contains("secret-access-token"));
         assert!(!disk_raw.contains("secret-refresh-token"));
         assert!(!disk_raw.contains(&dpop.d));
 
-        // Reload in a fresh store instance -> decrypts cleanly.
         let reloaded = GoogleAiPlanStore::new(dir.clone(), None).unwrap();
         let status = reloaded.get_credential_status("env-1");
         assert!(status.bound);
@@ -1961,7 +1883,6 @@ mod tests {
         let dir = temp_data_dir("oauth");
         let store = GoogleAiPlanStore::new(dir.clone(), None).unwrap();
 
-        // Mock token endpoint that reflects the nonce from the session.
         let expected_nonce_holder: Arc<parking_lot::Mutex<String>> =
             Arc::new(parking_lot::Mutex::new(String::new()));
         let nonce_for_srv = Arc::clone(&expected_nonce_holder);
@@ -2041,7 +1962,6 @@ mod tests {
             .into_owned();
         *expected_nonce_holder.lock() = nonce;
 
-        // Wrong state must be rejected BEFORE exchanging and keep session pending!
         let bad = store
             .complete_oauth_login(
                 "env-lb",
@@ -2060,7 +1980,6 @@ mod tests {
             OAuthSessionState::Pending
         );
 
-        // Hit real loopback callback URL with valid state!
         let cb_url = format!("{}?state={}&code=4%2F0Agood", session.redirect_uri, state);
         let cb_resp = reqwest::Client::new().get(&cb_url).send().await.unwrap();
         assert_eq!(cb_resp.status(), StatusCode::OK);
@@ -2134,7 +2053,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Unconfigured OAuth client MUST fail fast with InvalidInput before binding a listener.
         let unconfigured_cfg = GoogleAiPlanConfig::default();
         if !unconfigured_cfg.oauth_client_configured() {
             let err = store
@@ -2236,7 +2154,6 @@ mod tests {
         let dir1 = temp_data_dir("pg1");
         let dir2 = temp_data_dir("pg2");
 
-        // Pre-seed gemini_slot_prefs with unrelated fields to prove merge preservation.
         persistence
             .save_setting_json(
                 SETTING_KEY_GEMINI_SLOT_PREFS,
@@ -2295,7 +2212,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Deleting a non-standalone env MUST return Ok(false) and NOT wipe its credential or transport_mode!
         assert!(!store1.delete_standalone_env("env-shared").await.unwrap());
         assert!(store1.get_credential_status("env-shared").ready);
         assert_eq!(
@@ -2303,7 +2219,6 @@ mod tests {
             GoogleAiPlanTransportMode::AutoFallback
         );
 
-        // Verify PG `settings` ciphertext has NO plaintext secrets.
         let raw_cred_row = persistence
             .load_setting_json(SETTING_KEY_CREDENTIALS)
             .await
@@ -2314,7 +2229,6 @@ mod tests {
         assert!(!raw_cred_str.contains("pg-secret-refresh-token"));
         assert!(!raw_cred_str.contains(&dpop.d));
 
-        // Verify PG `gemini_slot_prefs` preserved unrelated keys AND stored transport_mode.
         let raw_prefs = persistence
             .load_setting_json(SETTING_KEY_GEMINI_SLOT_PREFS)
             .await
@@ -2325,7 +2239,6 @@ mod tests {
         assert_eq!(raw_prefs["env-shared"]["note"], "keep-me");
         assert_eq!(raw_prefs["env-shared"]["transport_mode"], "auto_fallback");
 
-        // Fresh store pointing at empty dir2 but same PG18 (copy key file if no env secret) hydrates cleanly.
         let key1 = dir1.join(".google-ai-plan-key");
         if key1.is_file() {
             fs::copy(&key1, dir2.join(".google-ai-plan-key")).unwrap();
@@ -2343,7 +2256,6 @@ mod tests {
         );
         assert!(store2.is_standalone_env("solo-pg"));
 
-        // Insert real proxy rows in PG18 and verify URL assembly + socks5 -> socks5h + disabled/deleted filtering.
         {
             let c = pool.get().await.unwrap();
             c.batch_execute(
@@ -2390,8 +2302,6 @@ mod tests {
             None
         );
 
-        // Shared CRAGGemini accounts store their bound `proxy_id` / `proxy_url` on
-        // `VmRuntimeRecord` inside `FleetSnapshotStore` (not in Claude-only `proxies.bound_vm_id`).
         let fleet = Arc::new(TestProxyFleet::new(vec![
             (
                 "gemini_env:shared-pg-enabled".to_owned(),
@@ -2424,7 +2334,6 @@ mod tests {
                     node_key: CompactString::const_new("gemini_env:shared-pg-disabled"),
                     dataplane: CompactString::const_new("crag"),
                     proxy_id: Some(CompactString::const_new("px-disabled")),
-                    // Even a stale inline proxy_url MUST NOT bypass a disabled PG proxy_id!
                     proxy_url: Some("socks5://198.51.100.99:1080".to_owned()),
                     schedulable: true,
                     ..Default::default()
@@ -2491,8 +2400,6 @@ mod tests {
                 },
             ),
             (
-                // Mimics PG `accounts` hydration where VmRuntimeRecord exists with proxy_id=None,
-                // so proxy resolution MUST still consult authoritative `gemini-host` UDS.
                 "gemini_env:host-only-shared".to_owned(),
                 VmRuntimeRecord {
                     vm_id: CompactString::const_new("host-only-shared"),
@@ -2574,8 +2481,6 @@ mod tests {
             "disabled px-local-off MUST fail closed"
         );
 
-        // Authoritative `gemini-host` UDS lookup for shared CRAGGemini accounts (even when
-        // FleetSnapshotStore has no proxy_id or no VM record at all) + fail-closed on host errors.
         #[cfg(unix)]
         {
             let host_sock = dir2.join("gemini-host-test.sock");
@@ -2679,7 +2584,6 @@ mod tests {
                 "gemini-host 404 returns Ok(None)"
             );
 
-            // Standalone account without proxy MUST NOT fall through to gemini-host or bound_vm_id!
             store2
                 .upsert_standalone_env(StandaloneGoogleAiPlanEnv {
                     id: "host-absent-fleet".to_owned(),
@@ -2704,7 +2608,6 @@ mod tests {
                 "standalone account with no proxy MUST return Ok(None) without falling through"
             );
 
-            // Unreachable explicit gemini-host socket MUST fail closed.
             store2.set_gemini_host_socket_override(Some(dir2.join("missing-host.sock")));
             assert!(
                 store2
@@ -2716,8 +2619,6 @@ mod tests {
             store2.set_gemini_host_socket_override(None);
         }
 
-        // Concurrent `set_transport_mode` + `refresh_slot_prefs_from_storage` MUST stay consistent
-        // under `slot_prefs_lock`.
         store2
             .set_transport_mode("env-shared", GoogleAiPlanTransportMode::GoogleAiPlan)
             .await
@@ -2728,14 +2629,12 @@ mod tests {
         );
         r1.unwrap();
         r2.unwrap();
-        // After both complete, memory and PG MUST agree.
         store2.refresh_slot_prefs_from_storage().await.unwrap();
         assert_eq!(
             store2.get_transport_mode("env-shared"),
             GoogleAiPlanTransportMode::CragGemini
         );
 
-        // Standalone account with a disabled PG proxy_id MUST also fail closed.
         store2
             .upsert_standalone_env(StandaloneGoogleAiPlanEnv {
                 id: "solo-disabled-px".to_owned(),
@@ -2946,8 +2845,6 @@ mod tests {
             ..GoogleAiPlanConfig::default()
         };
 
-        // Shared account with Inherit mode: disabled global switch MUST resolve to CragGemini
-        // (matching `unified.rs::resolve_gemini_target_channel_plan`), enabled -> GoogleAiPlan.
         assert_eq!(
             store.resolve_effective_transport("env-shared", &disabled_cfg),
             GoogleAiPlanDefaultTransport::CragGemini
@@ -2957,8 +2854,6 @@ mod tests {
             GoogleAiPlanDefaultTransport::GoogleAiPlan
         );
 
-        // Explicit per-account `google_ai_plan` / `auto_fallback` override still applies even when
-        // global `enabled == false` (matching `unified.rs`).
         store
             .set_transport_mode("env-shared", GoogleAiPlanTransportMode::GoogleAiPlan)
             .await
@@ -2984,7 +2879,6 @@ mod tests {
             GoogleAiPlanDefaultTransport::CragGemini
         );
 
-        // Standalone account ALWAYS resolves to GoogleAiPlan regardless of `config.enabled` or mode.
         assert_eq!(
             store.resolve_effective_transport("solo-eff", &disabled_cfg),
             GoogleAiPlanDefaultTransport::GoogleAiPlan
@@ -3040,7 +2934,6 @@ mod tests {
             .unwrap();
         let http_client = reqwest::Client::new();
 
-        // 90s before expiry: outside 1-minute window -> must reuse existing token with 0 /token hits.
         store
             .save_credential(
                 "env-win",
@@ -3071,7 +2964,6 @@ mod tests {
             "token expiring in 90s MUST NOT refresh outside 60s window"
         );
 
-        // 45s before expiry: inside 1-minute window -> proactively refreshes once.
         store
             .save_credential(
                 "env-win",
@@ -3146,7 +3038,6 @@ mod tests {
         engine.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
         let now = clock.current_ms();
 
-        // 1. Legacy JSON with numeric schedule_level deserializes as manual Some(7); omitted is auto None.
         let legacy: StandaloneGoogleAiPlanEnv = serde_json::from_value(serde_json::json!({
             "id": "legacy-man",
             "name": "Legacy Manual",
@@ -3206,7 +3097,6 @@ mod tests {
         assert_eq!(man_node.weight_tier, 7);
         assert_eq!(man_node.auto_weight_tier, None);
 
-        // 2. Pushing live quota_reset_7d_at_ms (2d remaining -> tier 5) raises auto-1's live tier.
         let reset_2d = now + 2 * scheduler_proto::AUTO_WEIGHT_TIER_DAY_MS + 3_600_000;
         engine.update_telemetry_from(
             scheduler_proto::TelemetrySource::ControlPlane,
@@ -3228,7 +3118,6 @@ mod tests {
         assert_eq!(n_live.quota_reset_7d_at_ms, Some(reset_2d));
         assert_eq!(n_live.weight_tier, 5);
 
-        // Re-syncing captures computed auto_weight_tier = Some(5).
         store.sync_standalone_envs_to_scheduler(&engine);
         let snap2 = engine.config_snapshot();
         let auto_node2 = snap2
@@ -3241,7 +3130,6 @@ mod tests {
         assert_eq!(auto_node2.weight_tier, 5);
         assert_eq!(auto_node2.auto_weight_tier, Some(5));
 
-        // 3. Disabling routing.pool.reset_priority flattens auto-1 to Manual tier 1 while leaving manual tier 7 intact.
         *fleet.routing.write() = serde_json::json!({ "pool": { "reset_priority": false } });
         store.sync_standalone_envs_to_scheduler(&engine);
         let snap3 = engine.config_snapshot();
@@ -3263,7 +3151,6 @@ mod tests {
         assert_eq!(man_off.weight_tier_mode, WeightTierMode::Manual);
         assert_eq!(man_off.weight_tier, 7);
 
-        // 4. Migrated vendor schema (no top-level /pool/reset_priority) honors vendors.google.scheduler.reset_priority.
         *fleet.routing.write() = serde_json::json!({
             "vendors": {
                 "google": { "scheduler": { "reset_priority": false } },
@@ -3294,12 +3181,132 @@ mod tests {
             err.contains("ipv6_disabled"),
             "expected ipv6_disabled error, got: {err}"
         );
-        // IPv4 proxies remain unaffected.
         let ok = store
             .resolve_proxy_url("env-1", Some("socks5h://127.0.0.1:1080"))
             .await
             .expect("IPv4 proxy must pass");
         assert_eq!(ok.as_deref(), Some("socks5h://127.0.0.1:1080"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v2_s4_oauth_callback_not_blocked_by_keepalive_favicon() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let dir = temp_data_dir("oauth-ka");
+        let store = GoogleAiPlanStore::new(dir.clone(), None).unwrap();
+
+        let expected_nonce_holder: Arc<parking_lot::Mutex<String>> =
+            Arc::new(parking_lot::Mutex::new(String::new()));
+        let nonce_for_srv = Arc::clone(&expected_nonce_holder);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token_srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let nh = Arc::clone(&nonce_for_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let nh = Arc::clone(&nh);
+                        async move {
+                            let _ = req.into_body().collect().await;
+                            let nonce = nh.lock().clone();
+                            let claims = json!({
+                                "iss": "https://accounts.google.com",
+                                "aud": "test-cid",
+                                "nonce": nonce,
+                                "exp": current_unix_secs() + 3600,
+                                "email": "keepalive@ultra.test",
+                                "sub": "sub-ka"
+                            });
+                            let id_token = format!(
+                                "{}.{}.sig",
+                                URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#),
+                                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+                            );
+                            let body = json!({
+                                "access_token": "tok-ka",
+                                "refresh_token": "rt-ka",
+                                "expires_in": 3599,
+                                "scope": GOOGLE_AI_PLAN_OAUTH_SCOPES,
+                                "id_token": id_token
+                            })
+                            .to_string();
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        store.set_token_url_override(Some(format!("http://127.0.0.1:{port}/token")));
+        let cfg = GoogleAiPlanConfig::default()
+            .apply_validated_patch(&json!({
+                "enabled": true,
+                "oauth_client_id": "test-cid",
+                "oauth_client_secret": "test-csec"
+            }))
+            .unwrap();
+
+        let session = store
+            .start_oauth_login("env-ka", &cfg, |_| Ok(reqwest::Client::new()), None)
+            .await
+            .unwrap();
+        let parsed = Url::parse(&session.auth_url).unwrap();
+        let state = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let nonce = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "nonce")
+            .unwrap()
+            .1
+            .into_owned();
+        *expected_nonce_holder.lock() = nonce;
+
+        let redirect = Url::parse(&session.redirect_uri).unwrap();
+        let cb_port = redirect.port().unwrap();
+
+        let mut keepalive_conn = TcpStream::connect(("127.0.0.1", cb_port)).await.unwrap();
+        keepalive_conn
+            .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp_buf = [0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(2), keepalive_conn.read(&mut resp_buf))
+            .await
+            .expect("timed out reading /favicon.ico 404")
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&resp_buf[..n]).contains("404"),
+            "expected 404 for /favicon.ico"
+        );
+
+        let cb_url = format!("{}?state={}&code=4%2F0Agood", session.redirect_uri, state);
+        let cb_resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            reqwest::Client::new().get(&cb_url).send(),
+        )
+        .await
+        .expect("keep-alive /favicon.ico socket must not block /oauth2callback")
+        .unwrap();
+        assert_eq!(cb_resp.status(), StatusCode::OK);
+        assert!(store.get_credential_status("env-ka").ready);
+
+        drop(keepalive_conn);
+        token_srv.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }

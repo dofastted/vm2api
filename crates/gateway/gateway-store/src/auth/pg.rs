@@ -40,11 +40,10 @@ fn positive_limit(v: f64) -> Option<f64> {
     }
 }
 
-// Inside the lateral SELECT, unqualified policy columns resolve against api_keys
-// first. Only a missing column binds to the outer legacy row. A present NULL
-// key_mode must still fail validation. Avoid converting the entire key to JSON.
+// Single SQL statement shares one atomic MVCC snapshot across api_keys, bindings, and profiles
+// so concurrent billing updates or admin writes never drop bindings or mix policy generations.
 macro_rules! load_api_key_sql {
-    ($predicate:literal) => {
+    ($predicate:literal, $bindings_select:literal, $bindings_join:literal, $profiles_select:literal, $profiles_join:literal) => {
         concat!(
             r#"SELECT
     k.id,
@@ -90,63 +89,267 @@ macro_rules! load_api_key_sql {
     k.created_at,
     k.last_used_at,
     COALESCE(k.policy_trust, 'trusted'), k.policy_mode,
-    k.policy_billing, k.policy_xmin::text, k.policy_access, k.policy_platforms,
-    to_regclass('api_key_pool_bindings') IS NOT NULL AS has_bindings,
-    EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('scheduler_pools')
-            AND attname = 'jev_profile' AND NOT attisdropped) AS has_jev_profile
+    k.policy_billing, k.policy_access, k.policy_platforms,"#,
+            $bindings_select,
+            ",",
+            $profiles_select,
+            r#"
  FROM (VALUES ('trusted'::text, 'standard'::text, NULL::jsonb, NULL::text, NULL::jsonb))
       AS legacy(device_id_trust, key_mode, image_billing, access_mode, platforms)
  CROSS JOIN LATERAL (
-    SELECT k.*, k.xmin AS policy_xmin, device_id_trust AS policy_trust, key_mode AS policy_mode,
+    SELECT k.*, device_id_trust AS policy_trust, key_mode AS policy_mode,
            to_jsonb(image_billing) #>> '{}' AS policy_billing, access_mode AS policy_access,
            to_jsonb(platforms) #>> '{}' AS policy_platforms
     FROM api_keys k
+    WHERE "#,
+            $predicate,
+            r#" AND k.deleted_at IS NULL
+    LIMIT 1
  ) k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
- LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
- WHERE "#,
-            $predicate,
-            " AND k.deleted_at IS NULL LIMIT 1"
+ LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL"#,
+            $bindings_join,
+            $profiles_join
         )
     };
 }
 
-const LOAD_API_KEY_PG_BY_HASH_SQL: &str = load_api_key_sql!("k.key_hash IN ($1, 'scope:' || $1)");
-const LOAD_API_KEY_PG_BY_ID_SQL: &str = load_api_key_sql!("k.id = $1");
+macro_rules! load_api_key_sql_variants {
+    ($by_hash_base:ident, $by_id_base:ident, $by_hash_bind:ident, $by_id_bind:ident, $by_hash_prof:ident, $by_id_prof:ident, $by_hash_full:ident, $by_id_full:ident) => {
+        const $by_hash_base: &str = load_api_key_sql!(
+            "k.key_hash IN ($1, 'scope:' || $1)",
+            " NULL::text[], NULL::integer[], NULL::text[]",
+            "",
+            " NULL::text, NULL::text",
+            ""
+        );
+        const $by_id_base: &str = load_api_key_sql!(
+            "k.id = $1",
+            " NULL::text[], NULL::integer[], NULL::text[]",
+            "",
+            " NULL::text, NULL::text",
+            ""
+        );
+        const $by_hash_bind: &str = load_api_key_sql!(
+            "k.key_hash IN ($1, 'scope:' || $1)",
+            " b.binding_pool_ids, b.binding_is_defaults, NULL::text[]",
+            r#"
+ LEFT JOIN LATERAL (
+    SELECT
+        array_agg(b.pool_id ORDER BY
+            CASE WHEN k.policy_mode = 'image_only' OR k.policy_access IS NOT NULL
+                 THEN 0 ELSE COALESCE(b.is_default::integer, 0) END DESC,
+            b.pool_id) AS binding_pool_ids,
+        array_agg(b.is_default::integer ORDER BY
+            CASE WHEN k.policy_mode = 'image_only' OR k.policy_access IS NOT NULL
+                 THEN 0 ELSE COALESCE(b.is_default::integer, 0) END DESC,
+            b.pool_id) AS binding_is_defaults
+    FROM api_key_pool_bindings b
+    WHERE b.api_key_id = k.id
+ ) b ON TRUE"#,
+            " NULL::text, NULL::text",
+            ""
+        );
+        const $by_id_bind: &str = load_api_key_sql!(
+            "k.id = $1",
+            " b.binding_pool_ids, b.binding_is_defaults, NULL::text[]",
+            r#"
+ LEFT JOIN LATERAL (
+    SELECT
+        array_agg(b.pool_id ORDER BY
+            CASE WHEN k.policy_mode = 'image_only' OR k.policy_access IS NOT NULL
+                 THEN 0 ELSE COALESCE(b.is_default::integer, 0) END DESC,
+            b.pool_id) AS binding_pool_ids,
+        array_agg(b.is_default::integer ORDER BY
+            CASE WHEN k.policy_mode = 'image_only' OR k.policy_access IS NOT NULL
+                 THEN 0 ELSE COALESCE(b.is_default::integer, 0) END DESC,
+            b.pool_id) AS binding_is_defaults
+    FROM api_key_pool_bindings b
+    WHERE b.api_key_id = k.id
+ ) b ON TRUE"#,
+            " NULL::text, NULL::text",
+            ""
+        );
+        const $by_hash_prof: &str = load_api_key_sql!(
+            "k.key_hash IN ($1, 'scope:' || $1)",
+            " NULL::text[], NULL::integer[], NULL::text[]",
+            "",
+            " p_def.jev_profile, p_vm.jev_profile",
+            r#"
+ LEFT JOIN scheduler_pools p_def ON p_def.id = NULLIF(btrim(k.default_pool_id), '')
+ LEFT JOIN scheduler_pools p_vm ON p_vm.id = NULLIF(btrim(k.vm_pool_id), '')"#
+        );
+        const $by_id_prof: &str = load_api_key_sql!(
+            "k.id = $1",
+            " NULL::text[], NULL::integer[], NULL::text[]",
+            "",
+            " p_def.jev_profile, p_vm.jev_profile",
+            r#"
+ LEFT JOIN scheduler_pools p_def ON p_def.id = NULLIF(btrim(k.default_pool_id), '')
+ LEFT JOIN scheduler_pools p_vm ON p_vm.id = NULLIF(btrim(k.vm_pool_id), '')"#
+        );
+        const $by_hash_full: &str = load_api_key_sql!(
+            "k.key_hash IN ($1, 'scope:' || $1)",
+            " b.binding_pool_ids, b.binding_is_defaults, b.binding_jev_profiles",
+            r#"
+ LEFT JOIN LATERAL (
+    SELECT
+        array_agg(b.pool_id ORDER BY
+            CASE WHEN k.policy_mode = 'image_only' OR k.policy_access IS NOT NULL
+                 THEN 0 ELSE COALESCE(b.is_default::integer, 0) END DESC,
+            b.pool_id) AS binding_pool_ids,
+        array_agg(b.is_default::integer ORDER BY
+            CASE WHEN k.policy_mode = 'image_only' OR k.policy_access IS NOT NULL
+                 THEN 0 ELSE COALESCE(b.is_default::integer, 0) END DESC,
+            b.pool_id) AS binding_is_defaults,
+        array_agg(p.jev_profile ORDER BY
+            CASE WHEN k.policy_mode = 'image_only' OR k.policy_access IS NOT NULL
+                 THEN 0 ELSE COALESCE(b.is_default::integer, 0) END DESC,
+            b.pool_id) AS binding_jev_profiles
+    FROM api_key_pool_bindings b
+    LEFT JOIN scheduler_pools p ON p.id = b.pool_id
+    WHERE b.api_key_id = k.id
+ ) b ON TRUE"#,
+            " p_def.jev_profile, p_vm.jev_profile",
+            r#"
+ LEFT JOIN scheduler_pools p_def ON p_def.id = NULLIF(btrim(k.default_pool_id), '')
+ LEFT JOIN scheduler_pools p_vm ON p_vm.id = NULLIF(btrim(k.vm_pool_id), '')"#
+        );
+        const $by_id_full: &str = load_api_key_sql!(
+            "k.id = $1",
+            " b.binding_pool_ids, b.binding_is_defaults, b.binding_jev_profiles",
+            r#"
+ LEFT JOIN LATERAL (
+    SELECT
+        array_agg(b.pool_id ORDER BY
+            CASE WHEN k.policy_mode = 'image_only' OR k.policy_access IS NOT NULL
+                 THEN 0 ELSE COALESCE(b.is_default::integer, 0) END DESC,
+            b.pool_id) AS binding_pool_ids,
+        array_agg(b.is_default::integer ORDER BY
+            CASE WHEN k.policy_mode = 'image_only' OR k.policy_access IS NOT NULL
+                 THEN 0 ELSE COALESCE(b.is_default::integer, 0) END DESC,
+            b.pool_id) AS binding_is_defaults,
+        array_agg(p.jev_profile ORDER BY
+            CASE WHEN k.policy_mode = 'image_only' OR k.policy_access IS NOT NULL
+                 THEN 0 ELSE COALESCE(b.is_default::integer, 0) END DESC,
+            b.pool_id) AS binding_jev_profiles
+    FROM api_key_pool_bindings b
+    LEFT JOIN scheduler_pools p ON p.id = b.pool_id
+    WHERE b.api_key_id = k.id
+ ) b ON TRUE"#,
+            " p_def.jev_profile, p_vm.jev_profile",
+            r#"
+ LEFT JOIN scheduler_pools p_def ON p_def.id = NULLIF(btrim(k.default_pool_id), '')
+ LEFT JOIN scheduler_pools p_vm ON p_vm.id = NULLIF(btrim(k.vm_pool_id), '')"#
+        );
+    };
+}
 
-const LOAD_API_KEY_POOLS_PG_SQL: &str = "SELECT pool_id, COALESCE(is_default, 0)::integer FROM api_key_pool_bindings WHERE api_key_id = $1 ORDER BY is_default DESC, pool_id";
-const LOAD_SCHEDULER_POOL_JEV_PROFILES_PG_SQL: &str =
-    "SELECT id, jev_profile FROM scheduler_pools WHERE id = ANY($1)";
+load_api_key_sql_variants!(
+    LOAD_API_KEY_BASE_BY_HASH_SQL,
+    LOAD_API_KEY_BASE_BY_ID_SQL,
+    LOAD_API_KEY_BINDINGS_BY_HASH_SQL,
+    LOAD_API_KEY_BINDINGS_BY_ID_SQL,
+    LOAD_API_KEY_PROFILES_BY_HASH_SQL,
+    LOAD_API_KEY_PROFILES_BY_ID_SQL,
+    LOAD_API_KEY_FULL_BY_HASH_SQL,
+    LOAD_API_KEY_FULL_BY_ID_SQL
+);
 
-// Keep the original binding order. Include legacy/default candidates as
-// profile-only rows, never as grants. Only use this on schemas with both
-// relations and only for unscoped standard keys.
-const BINDINGS_AND_PROFILES: &str = "
-    SELECT b.pool_id, b.is_default, b.bound, p.jev_profile
-    FROM (
-        SELECT pool_id, COALESCE(is_default,0)::integer AS is_default, true AS bound
-        FROM api_key_pool_bindings WHERE api_key_id=$1
-        UNION ALL SELECT unnest($2::text[]), 0, false
-    ) b LEFT JOIN scheduler_pools p ON p.id=b.pool_id
-    ORDER BY b.bound DESC, b.is_default DESC, b.pool_id";
+// Catalog probe never errors on missing tables, safe inside open transactions.
+const PROBE_KEY_READ_SCHEMA_SQL: &str = "SELECT \
+    to_regclass('api_key_pool_bindings') IS NOT NULL, \
+    EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('scheduler_pools') \
+            AND attname = 'jev_profile' AND NOT attisdropped)";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyReadSchema {
+    Base,
+    WithBindings,
+    WithProfiles,
+    Full,
+}
+
+impl KeyReadSchema {
+    fn has_bindings(self) -> bool {
+        matches!(self, Self::WithBindings | Self::Full)
+    }
+
+    fn has_jev_profile(self) -> bool {
+        matches!(self, Self::WithProfiles | Self::Full)
+    }
+
+    fn sql(self, by_id: bool) -> &'static str {
+        match (self, by_id) {
+            (Self::Base, false) => LOAD_API_KEY_BASE_BY_HASH_SQL,
+            (Self::Base, true) => LOAD_API_KEY_BASE_BY_ID_SQL,
+            (Self::WithBindings, false) => LOAD_API_KEY_BINDINGS_BY_HASH_SQL,
+            (Self::WithBindings, true) => LOAD_API_KEY_BINDINGS_BY_ID_SQL,
+            (Self::WithProfiles, false) => LOAD_API_KEY_PROFILES_BY_HASH_SQL,
+            (Self::WithProfiles, true) => LOAD_API_KEY_PROFILES_BY_ID_SQL,
+            (Self::Full, false) => LOAD_API_KEY_FULL_BY_HASH_SQL,
+            (Self::Full, true) => LOAD_API_KEY_FULL_BY_ID_SQL,
+        }
+    }
+}
+
+async fn resolve_key_read_schema(
+    client: &impl deadpool_postgres::GenericClient,
+    full_schema: Option<&AtomicBool>,
+) -> Result<KeyReadSchema, StoreError> {
+    if full_schema.is_some_and(|ready| ready.load(Ordering::Acquire)) {
+        return Ok(KeyReadSchema::Full);
+    }
+    let stmt = client
+        .prepare_cached(PROBE_KEY_READ_SCHEMA_SQL)
+        .await
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+    let row = client
+        .query_one(&stmt, &[])
+        .await
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+    let has_bindings: bool = row.get(0);
+    let has_jev_profile: bool = row.get(1);
+    let schema = match (has_bindings, has_jev_profile) {
+        (true, true) => {
+            if let Some(ready) = full_schema {
+                ready.store(true, Ordering::Release);
+            }
+            KeyReadSchema::Full
+        }
+        (true, false) => KeyReadSchema::WithBindings,
+        (false, true) => KeyReadSchema::WithProfiles,
+        (false, false) => KeyReadSchema::Base,
+    };
+    Ok(schema)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn load_api_key_pg(
     pool: &deadpool_postgres::Pool,
     lookup: &str,
     by_id: bool,
 ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+    load_api_key_pg_with_schema(pool, lookup, by_id, None).await
+}
+
+pub(super) async fn load_api_key_pg_with_schema(
+    pool: &deadpool_postgres::Pool,
+    lookup: &str,
+    by_id: bool,
+    full_schema: Option<&AtomicBool>,
+) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
     let client = pool
         .get()
         .await
         .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
-    let read = load_api_key_pg_with_client(&client, lookup, by_id);
-    match tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, read).await {
-        Ok(record) => record,
-        Err(_) => {
-            crate::db::abandon(client);
-            Err(StoreError::Database("api key read timed out".into()))
-        }
-    }
+    let client = crate::db::InUse::new(client);
+    let read = load_api_key_pg_with_client_schema(&*client, lookup, by_id, full_schema);
+    let record = tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, read)
+        .await
+        .map_err(|_| StoreError::Database("api key read timed out".into()))??;
+    drop(client.release());
+    Ok(record)
 }
 
 pub(super) async fn load_api_key_pg_with_client(
@@ -154,11 +357,17 @@ pub(super) async fn load_api_key_pg_with_client(
     lookup: &str,
     by_id: bool,
 ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
-    let sql = if by_id {
-        LOAD_API_KEY_PG_BY_ID_SQL
-    } else {
-        LOAD_API_KEY_PG_BY_HASH_SQL
-    };
+    load_api_key_pg_with_client_schema(client, lookup, by_id, None).await
+}
+
+pub(super) async fn load_api_key_pg_with_client_schema(
+    client: &impl deadpool_postgres::GenericClient,
+    lookup: &str,
+    by_id: bool,
+    full_schema: Option<&AtomicBool>,
+) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+    let schema = resolve_key_read_schema(client, full_schema).await?;
+    let sql = schema.sql(by_id);
     let stmt = client
         .prepare_cached(sql)
         .await
@@ -189,9 +398,9 @@ pub(super) async fn load_api_key_pg_with_client(
 
     let id: String = row.get(0);
     let key_hash: String = row.get(1);
-    let access_mode: Option<String> = row.get(46);
+    let access_mode: Option<String> = row.get(45);
     let platforms = row
-        .get::<_, Option<String>>(47)
+        .get::<_, Option<String>>(46)
         .map(|raw| serde_json::from_str::<Vec<String>>(&raw).map_err(|_| invalid_policy()))
         .transpose()?;
     let scoped = access_mode.is_some();
@@ -230,12 +439,12 @@ pub(super) async fn load_api_key_pg_with_client(
     let quota_requests_used: i64 = row.get(24);
     let rpm: i32 = row.get(25);
     let owner_role: Option<String> = row.get(27);
-    let rate_multiplier: f64 = row.get(28);
+    let rate_multiplier = super::effective_group_rate(row.get(28));
     let key_owner_id: Option<String> = row
         .get::<_, Option<String>>(29)
         .filter(|s| !s.is_empty())
         .map(|s| crate::canonical_key_owner(&s).to_owned());
-    // An explicit malformed tenant must never become a platform key through trimming.
+    // Explicit malformed tenant must never fall back to platform key via trimming.
     if key_owner_id
         .as_deref()
         .is_some_and(crate::is_reserved_key_owner)
@@ -300,53 +509,49 @@ pub(super) async fn load_api_key_pg_with_client(
         }
     };
 
+    if !schema.has_bindings() && (key_mode == KeyMode::ImageOnly || scoped) {
+        return Err(invalid_policy());
+    }
+
     let mut allowed_pool_ids: Vec<PoolId> = Vec::new();
     let mut default_binding_pool_id: Option<String> = None;
-    let joined = !scoped
-        && key_mode == KeyMode::Standard
-        && row.get::<_, bool>("has_bindings")
-        && row.get::<_, bool>("has_jev_profile");
     let mut profiles = BTreeMap::new();
-    // A concurrent key+bindings commit must never combine two policy generations.
-    let bindings = async {
-        if key_mode == KeyMode::ImageOnly || scoped {
-            let version: String = row.get(45);
-            let sql = "SELECT b.pool_id, b.is_default::integer FROM api_key_pool_bindings b JOIN api_keys k ON k.id=b.api_key_id WHERE k.id=$1 AND k.xmin::text=$2 ORDER BY b.pool_id";
-            let stmt = client.prepare_cached(sql).await?;
-            return client.query(&stmt, &[&id, &version]).await;
-        }
-        // A missing optional relation aborts the entire reconciliation transaction,
-        // even if Rust ignores the error and proceeds to read billing_applied_ops.
-        if !row.get::<_, bool>("has_bindings") {
-            return Ok(Vec::new());
-        }
-        if joined {
-            let fallback: Vec<_> = db_default_pool_id.iter().chain(vm_pool_id.iter())
-                .map(|id|id.trim()).filter(|id|!id.is_empty()).collect();
-            let stmt = client.prepare_cached(BINDINGS_AND_PROFILES).await?;
-            return client.query(&stmt, &[&id,&fallback]).await;
-        }
-        let stmt = client.prepare_cached(LOAD_API_KEY_POOLS_PG_SQL).await?;
-        client.query(&stmt, &[&id]).await
-    }.await;
-    match bindings {
-        Err(_) if key_mode == KeyMode::ImageOnly || scoped => return Err(invalid_policy()),
-        Err(e) => return Err(StoreError::Database(e.to_string())),
-        Ok(pool_rows) => {
-            for pr in pool_rows {
-                let pid: String = pr.try_get(0).map_err(|_| invalid_policy())?;
-                let is_def: i32 = pr.try_get(1).map_err(|_| invalid_policy())?;
-                if joined {
-                    profiles.insert(
-                        pid.clone(),
-                        pr.try_get::<_, Option<String>>(3)
-                            .map_err(|_| invalid_policy())?,
-                    );
-                    if !pr.get::<_, bool>(2) {
-                        continue;
-                    }
+    let binding_pool_ids: Option<Vec<Option<String>>> =
+        row.try_get(47).map_err(|_| invalid_policy())?;
+    let binding_is_defaults: Option<Vec<Option<i32>>> =
+        row.try_get(48).map_err(|_| invalid_policy())?;
+    let binding_jev_profiles: Option<Vec<Option<String>>> =
+        row.try_get(49).map_err(|_| invalid_policy())?;
+    let default_pool_jev_profile: Option<String> = row.get(50);
+    let vm_pool_jev_profile: Option<String> = row.get(51);
+
+    let strict_bindings = key_mode == KeyMode::ImageOnly || scoped;
+    match (binding_pool_ids, binding_is_defaults) {
+        (None, None) => {}
+        (Some(pids), Some(is_defs)) if pids.len() == is_defs.len() => {
+            if let Some(ref jev_profs) = binding_jev_profiles
+                && jev_profs.len() != pids.len()
+            {
+                return Err(invalid_policy());
+            }
+            for (idx, (pid_opt, is_def_opt)) in pids.into_iter().zip(is_defs).enumerate() {
+                let pid = match pid_opt {
+                    Some(pid) => pid,
+                    None => return Err(invalid_policy()),
+                };
+                let is_def = match is_def_opt {
+                    Some(v) => v,
+                    None if strict_bindings => return Err(invalid_policy()),
+                    None => 0,
+                };
+                if let Some(prof) = binding_jev_profiles
+                    .as_ref()
+                    .and_then(|profs| profs.get(idx))
+                    .cloned()
+                {
+                    profiles.insert(pid.clone(), prof);
                 }
-                if (key_mode == KeyMode::ImageOnly || scoped)
+                if strict_bindings
                     && (pid.trim().is_empty()
                         || pid.starts_with("__virtual_")
                         || !matches!(is_def, 0 | 1)
@@ -362,6 +567,7 @@ pub(super) async fn load_api_key_pg_with_client(
                 }
             }
         }
+        _ => return Err(invalid_policy()),
     }
     if scoped
         && !protected
@@ -390,6 +596,20 @@ pub(super) async fn load_api_key_pg_with_client(
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
+    if schema.has_jev_profile() {
+        if let Some(pid) = &db_default_pool_id
+            && default_pool_jev_profile.is_some()
+        {
+            profiles
+                .entry(pid.clone())
+                .or_insert(default_pool_jev_profile);
+        }
+        if let Some(pid) = &effective_vm_pool_id
+            && vm_pool_jev_profile.is_some()
+        {
+            profiles.entry(pid.clone()).or_insert(vm_pool_jev_profile);
+        }
+    }
     if allowed_pool_ids.is_empty() {
         if let Some(pid) = &effective_vm_pool_id {
             allowed_pool_ids.push(CompactString::from(pid.as_str()));
@@ -412,21 +632,6 @@ pub(super) async fn load_api_key_pg_with_client(
         }
     }
     let mut pool_jev_profiles = serde_json::Map::new();
-    if !joined && !candidate_pool_ids.is_empty() && row.get::<_, bool>("has_jev_profile") {
-        let sp_stmt = client
-            .prepare_cached(LOAD_SCHEDULER_POOL_JEV_PROFILES_PG_SQL)
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-        let sp_rows = client
-            .query(&sp_stmt, &[&candidate_pool_ids])
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-        for sr in sp_rows {
-            let pid: String = sr.get(0);
-            let prof: Option<String> = sr.get(1);
-            profiles.insert(pid, prof);
-        }
-    }
     for pid in &candidate_pool_ids {
         if let Some(prof) = profiles.get(pid) {
             let pid_trimmed = pid.trim();
@@ -539,9 +744,6 @@ pub(super) async fn load_api_key_pg_with_client(
     Ok(Some(record))
 }
 
-// 1:1 parity with `src/lib/admin/api-keys.mjs` `_applyUsageBatchToPg`, hardened with per-op
-// idempotent ledger deduplication (`billing_applied_ops`) so duplicate Redis fallback/lease replay
-// never double-charges PostgreSQL.
 pub(super) const APPLY_BILLING_OPS_PG_SQL: &str = r#"
   WITH incoming AS (
     SELECT * FROM UNNEST(
@@ -686,8 +888,7 @@ pub(super) async fn ensure_billing_ops_table_pg(
     Ok(())
 }
 
-// Unproven while a commit is running or after it failed. Only a confirmed
-// commit proves the client again, so an unproven one is never passed on.
+// Unproven until accounting COMMIT succeeds; never hand off an unproven client.
 pub(super) struct BillingCheckout {
     client: Option<deadpool_postgres::Client>,
     proven: bool,
@@ -718,7 +919,6 @@ impl BillingCheckout {
         })
     }
 
-    // The journal and the accounting transaction share one client in turn.
     fn begin(&mut self) -> Result<&mut deadpool_postgres::Client, CommitError> {
         self.proven = false;
         self.client.as_mut().ok_or_else(|| {
@@ -726,41 +926,45 @@ impl BillingCheckout {
         })
     }
 
-    /// After a cancelled commit PG may still be busy with it. Close the
-    /// connection instead of handing it to the next borrower.
+    /// Close cancelled-commit connection instead of returning a busy client to pool.
     pub(super) fn discard(self) {
         if let Some(client) = self.client {
             crate::db::abandon(client);
         }
     }
 
-    /// Read the committed keys on the client which committed them, then hand
-    /// it on. A second pool queue here would delay overlay retirement and send
-    /// more authentications through PG while the pool is already busy.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn refresh(
-        mut self,
+        self,
         pool: &deadpool_postgres::Pool,
         key_ids: &[String],
     ) -> AppliedBillingBatch {
+        self.refresh_with_schema(pool, key_ids, None).await
+    }
+
+    pub(super) async fn refresh_with_schema(
+        mut self,
+        pool: &deadpool_postgres::Pool,
+        key_ids: &[String],
+        full_schema: Option<&AtomicBool>,
+    ) -> AppliedBillingBatch {
         let usable = self.client.take().filter(|c| self.proven && !c.is_closed());
         let Some(client) = usable else {
-            return refresh_api_keys_pg(pool, key_ids).await;
+            return refresh_api_keys_pg_with_schema(pool, key_ids, full_schema).await;
         };
-        let (applied, client) = refresh_with_client(client, key_ids).await;
+        let (applied, client) = refresh_with_client(client, key_ids, full_schema).await;
         let Some(client) = client else {
             return applied;
         };
         if client.is_closed() && !applied.refresh_failed_ids.is_empty() {
-            // The bill is durable. Only this read is repeated elsewhere.
             drop(client);
-            return refresh_api_keys_pg(pool, key_ids).await;
+            return refresh_api_keys_pg_with_schema(pool, key_ids, full_schema).await;
         }
         self.client = Some(client);
         self.release();
         applied
     }
 
-    /// Offer the client to a same-key waiter, or return it to the pool.
     pub(super) fn release(mut self) {
         if !self.proven {
             return;
@@ -771,23 +975,12 @@ impl BillingCheckout {
     }
 }
 
-/// Why nothing of a batch was charged.
 #[derive(Debug)]
 pub(super) enum CommitError {
-    /// PG named a data or constraint problem and rolled back. One operation
-    /// may be the cause for all of them, so the batch can be halved.
     Refused(StoreError),
-    /// A lock or statement timeout, rolled back. Somebody else holds a key, so
-    /// halving helps only between keys.
     Busy(StoreError),
-    /// These operations, or their stored evidence, can never be charged as they
-    /// are. The rest of the batch is fine without them.
     Invalid(Vec<String>),
-    /// Any other error PG named, with its SQLSTATE, and rolled back. It may pass
-    /// by itself. If it stays the same, treat it as `Refused`.
     Reported(String, StoreError),
-    /// No connection, a deadlock, an unknown COMMIT, or a server which is
-    /// closing or out of resources. No operation is at fault: repeat the same ids.
     Retry(StoreError),
 }
 
@@ -801,8 +994,6 @@ impl From<tokio_postgres::Error> for CommitError {
         match (code.as_str(), code.get(..2).unwrap_or_default()) {
             ("55P03" | "57014", _) => Self::Busy(err),
             (_, "22" | "23") => Self::Refused(err),
-            // The server, its schema or the session is at fault, never one operation.
-            // 25 has the read-only server after a failover and transaction timeouts.
             (_, "08" | "0A" | "25" | "26" | "40" | "42" | "53" | "57" | "58") => Self::Retry(err),
             _ => Self::Reported(code, err),
         }
@@ -826,11 +1017,9 @@ impl From<CommitError> for StoreError {
 #[derive(Debug, Default)]
 pub(super) struct Committed {
     pub(super) keys: Vec<String>,
-    /// Reserved operations with neither a usable hold nor a ledger entry.
     pub(super) unresolved: Vec<String>,
 }
 
-/// Checked before an operation may share a batch, and again on stored evidence.
 pub(super) fn valid_operation(op: &str, delta: &AccumulatedBillingDelta) -> bool {
     !delta.key_id.is_empty()
         && !delta.key_id.contains('\0')
@@ -839,9 +1028,7 @@ pub(super) fn valid_operation(op: &str, delta: &AccumulatedBillingDelta) -> bool
         && (!op.starts_with("req:") || (delta.requests == 1 && delta.quota_requests_used == 1))
 }
 
-/// Commit terminal evidence on its own and return every operation whose hold
-/// carries evidence. A failed accounting transaction must not erase its own
-/// replay source, and concurrent replays cannot replace it.
+/// Commit terminal evidence separately so failed accounting never erases its replay source.
 pub(super) async fn journal_billing_ops_pg(
     ops: &[(String, AccumulatedBillingDelta)],
     checkout: &mut BillingCheckout,
@@ -879,7 +1066,7 @@ pub(super) async fn journal_billing_ops_pg(
          SET LOCAL statement_timeout='3s'",
     );
     let write = async {
-        // Holds are always locked in op_id order, here and in the accounting.
+        // Always lock holds in op_id order across journal and accounting.
         let stmt = journal
             .prepare_cached(
                 "WITH due AS MATERIALIZED (
@@ -895,8 +1082,6 @@ pub(super) async fn journal_billing_ops_pg(
             )
             .await?;
         let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&op_ids, &key_ids, &payloads];
-        // Only a complete set of newly journaled pairs proves the whole batch.
-        // Await the write first: a lock timeout must never queue another command.
         let updated = journal.query(&stmt, params).await?;
         if updated.len() == reserved.len()
             && updated.iter().all(|row| {
@@ -908,7 +1093,6 @@ pub(super) async fn journal_billing_ops_pg(
         {
             return Ok(updated);
         }
-        // Evidence from an earlier attempt with an unknown COMMIT counts too.
         let recorded = journal
             .prepare_cached(
                 "SELECT h.op_id FROM request_quota_holds h
@@ -926,8 +1110,6 @@ pub(super) async fn journal_billing_ops_pg(
     Ok(rows.into_iter().map(|row| row.get(0)).collect())
 }
 
-/// Consume the journaled holds, write the ledger and debit the keys in one
-/// transaction. [`journal_billing_ops_pg`] must have committed before.
 pub(super) async fn commit_billing_ops_pg(
     pool: &deadpool_postgres::Pool,
     ops: &[(String, AccumulatedBillingDelta)],
@@ -936,8 +1118,7 @@ pub(super) async fn commit_billing_ops_pg(
     table_ready: &AtomicBool,
     checkout: Option<&mut BillingCheckout>,
 ) -> Result<Committed, CommitError> {
-    // Deduplicate by op_id in sorted order so each op_id appears at most once in `incoming`
-    // and `billing_applied_ops` row locks are acquired deterministically.
+    // Sort/dedup op_ids so `billing_applied_ops` row locks acquire deterministically.
     let mut deduped: BTreeMap<String, AccumulatedBillingDelta> = BTreeMap::new();
     for (op_id, entry) in ops {
         if entry.is_empty() {
@@ -951,9 +1132,7 @@ pub(super) async fn commit_billing_ops_pg(
         return Ok(Committed::default());
     }
 
-    // A release racing settlement must have one winner. Consume only the exact
-    // (op, key) pairs still held, in the same transaction as the op ledger,
-    // usage counters and money. A replay after release cannot debit the key.
+    // Consume holds and debit ledger/keys in one tx so replay after release cannot double-charge.
     let (reserved_ops, reserved_keys): (Vec<String>, Vec<String>) = deduped
         .iter()
         .filter(|(op, _)| op.starts_with("req:"))
@@ -976,17 +1155,14 @@ pub(super) async fn commit_billing_ops_pg(
 
     tracing::debug!(target:"gateway_dispatch::settlement_pool", wait_us=waited.as_micros() as u64, size=deduped.len());
     let tx = client.transaction().await?;
-    // One locked key must not hold up a whole batch for long.
     let setup = tx.batch_execute(if strong_commit || !reserved_ops.is_empty() {
         "SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='1s';
          SET LOCAL statement_timeout='3s'"
     } else {
         "SET LOCAL lock_timeout='1s'; SET LOCAL statement_timeout='3s'"
     });
-    // Prepare the accounting statements before locking any terminal rows.
-    // Keep the journal's separate synchronous commit as the replay boundary.
     let prepare = tx.prepare_cached(APPLY_BILLING_OPS_PG_SQL);
-    // The accounting UPDATE itself guarantees no lock order.
+    // Lock api_keys in id order before accounting UPDATE (which guarantees no lock order).
     let lock = tx.prepare_cached(
         "SELECT 1 FROM api_keys WHERE id=ANY($1::text[]) ORDER BY id FOR NO KEY UPDATE",
     );
@@ -1027,13 +1203,9 @@ pub(super) async fn commit_billing_ops_pg(
         }
     }
     if !invalid.is_empty() {
-        // Rolls back. The bad evidence stays with its hold for inspection.
         return Err(CommitError::Invalid(invalid));
     }
     if accepted.len() < reserved_ops.len() {
-        // Another settlement deletes the hold and writes the ledger in one
-        // commit. The DELETE above waited for it, so this later snapshot
-        // tells a duplicate from an operation which was never charged.
         let stmt = tx
             .prepare_cached(
                 "SELECT a.op_id FROM billing_applied_ops a
@@ -1097,7 +1269,6 @@ pub(super) async fn commit_billing_ops_pg(
         &last_used_ats,
     ];
 
-    // Only send the accounting statement once every key lock succeeded.
     let started = std::time::Instant::now();
     let keys: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&ids];
     tx.query(&lock, keys).await?;
@@ -1114,15 +1285,13 @@ pub(super) async fn commit_billing_ops_pg(
             .collect()
     };
     if !unpaid.is_empty() {
-        // Rolls back. A consumed hold without a debit would lose the charge.
+        // Roll back: a consumed hold without a debit would lose the charge.
         tracing::error!(?unpaid, "consumed holds did not debit their keys");
         return Err(CommitError::Invalid(unpaid));
     }
     tx.commit().await?;
     tracing::debug!(target:"gateway_dispatch::settlement_pg", update_us=(updated-started).as_micros() as u64,commit_us=updated.elapsed().as_micros() as u64);
 
-    // Only a confirmed accounting commit may service the key refresh and a
-    // same-key waiter. An ambiguous commit or the journal alone never does.
     checkout.proven = true;
     Ok(Committed {
         keys: debited,
@@ -1130,12 +1299,21 @@ pub(super) async fn commit_billing_ops_pg(
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn refresh_api_keys_pg(
     pool: &deadpool_postgres::Pool,
     key_ids: &[String],
 ) -> AppliedBillingBatch {
+    refresh_api_keys_pg_with_schema(pool, key_ids, None).await
+}
+
+pub(super) async fn refresh_api_keys_pg_with_schema(
+    pool: &deadpool_postgres::Pool,
+    key_ids: &[String],
+    full_schema: Option<&AtomicBool>,
+) -> AppliedBillingBatch {
     match pool.get().await {
-        Ok(client) => refresh_with_client(client, key_ids).await.0,
+        Ok(client) => refresh_with_client(client, key_ids, full_schema).await.0,
         Err(err) => {
             tracing::warn!(
                 error = %err,
@@ -1149,8 +1327,6 @@ pub(super) async fn refresh_api_keys_pg(
     }
 }
 
-/// Begins or ends the transaction which carries the limit for PG. COMMIT also
-/// ends a transaction which has failed.
 async fn run(client: &deadpool_postgres::Client, sql: &str) -> Result<(), StoreError> {
     client
         .batch_execute(sql)
@@ -1158,13 +1334,11 @@ async fn run(client: &deadpool_postgres::Client, sql: &str) -> Result<(), StoreE
         .map_err(|e| StoreError::Database(e.to_string()))
 }
 
-/// One limit for all keys. After it, or after a panic, the client is closed and
-/// not returned: the pool would hand on its open transaction.
-/// Keys which were read in time still count: a key without a known hash makes
-/// the caller drop the cached records of every key.
+/// Close client on timeout/panic instead of returning an open transaction to the pool.
 async fn refresh_with_client(
     client: deadpool_postgres::Client,
     key_ids: &[String],
+    full_schema: Option<&AtomicBool>,
 ) -> (AppliedBillingBatch, Option<deadpool_postgres::Client>) {
     let deadline = tokio::time::Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
     let begin = format!("BEGIN; {}", crate::db::LIMIT_STATEMENT_SQL);
@@ -1188,11 +1362,9 @@ async fn refresh_with_client(
                 }
                 run(open, &begin).await
             };
-            // Sent together, so the limit costs no round trip of its own.
-            let load = load_api_key_pg_with_client(open, id, true);
+            let load = load_api_key_pg_with_client_schema(open, id, true, full_schema);
             let read = tokio::try_join!(biased; limit, load);
             if read.is_err() {
-                // PG refuses everything else in a failed transaction.
                 run(open, "COMMIT").await?;
             }
             read.map(|((), record)| record)
@@ -1224,7 +1396,6 @@ async fn refresh_with_client(
     if begun && let Some(open) = client.as_deref() {
         let ended = tokio::time::timeout_at(deadline, run(open, "COMMIT")).await;
         if !matches!(ended, Ok(Ok(()))) {
-            // Every key is read. Only the connection is in doubt.
             drop(client.take());
         }
     }

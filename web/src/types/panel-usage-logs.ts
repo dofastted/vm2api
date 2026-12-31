@@ -48,6 +48,7 @@ export type ProviderChainItem = {
   errorCode?: string | null
   upstreamType?: string | null
   codexDegradation?: CodexDegradationLogMeta | null
+  cooldown?: CooldownLogMeta | null
   errorDetails?: LogErrorDetails | null
   /** 本次尝试的终态（success / exhausted / cooldown / …）。 */
   terminalState: string | null
@@ -133,6 +134,24 @@ export type CodexDegradationLogMeta = {
   safetyBufferingFasterModel?: string | null
   observedTopP?: number | null
   transport?: string | null
+}
+
+/** 本地冷却 / 账号主冷却元数据（从 usage_logs.error_details 与 request_attempts 聚合，不改库表）。 */
+export type CooldownLogMeta = {
+  /** 冷却来源标识，如 `crag_local_gate`。 */
+  source: string
+  /** 冷却作用域，如 `principal_cooldown`。 */
+  scope?: string | null
+  /** 命中冷却时剩余秒数。 */
+  remainingSec?: number | null
+  /** 冷却截止时间（ISO-8601）。 */
+  until?: string | null
+  /** 截止时间是否由完成时间 + 剩余秒数推算得出。 */
+  untilEstimated?: boolean
+  /** 触发该冷却记录的尝试序号。 */
+  attemptNumber?: number | null
+  /** 命中冷却后是否改派其他槽位（或最终成功）。 */
+  switched?: boolean
 }
 
 /** 缓存写入 TTL 口径，由 5m / 1h 写入量派生。`mixed` = 两者都写了。 */
@@ -277,6 +296,7 @@ export type UsageLogRow = {
   errorMessage: string | null
   upstreamType?: string | null
   codexDegradation?: CodexDegradationLogMeta | null
+  cooldown?: CooldownLogMeta | null
   errorDetails?: LogErrorDetails | null
   /** 网关裁决 JSON（via / keyword / rule / route）。 */
   intercept?: InterceptVerdict | null

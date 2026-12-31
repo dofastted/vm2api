@@ -19,7 +19,6 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 impl SchedulerEngine {
-    /// Per-pool atomic wait for a single pinned node (`WaitThenSpill` / `Strict`).
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn wait_single_node_queue(
         &self,
@@ -29,6 +28,7 @@ impl SchedulerEngine {
         session_key: &ScopedSessionKey,
         continuing_node: Option<NodeKey>,
         own_continuing_node: Option<NodeKey>,
+        own_stick_stood_in: bool,
         preserve_machine_home: bool,
         wait_ms: u64,
         req_deadline: Option<tokio::time::Instant>,
@@ -56,6 +56,7 @@ impl SchedulerEngine {
                 session_key: session_key.clone(),
                 continuing_node,
                 own_continuing_node,
+                own_stick_stood_in,
                 only_node: Some(node_key.clone()),
                 machine_home_key: None,
                 preserve_machine_home,
@@ -79,18 +80,6 @@ impl SchedulerEngine {
         }
     }
 
-    /// Joint dual-mode (`SeatWaitable` + `RecoveryWaitable`) queue wait across all waitable pools
-    /// in the fallback chain, with:
-    /// - Automatic clearing of `transient_tried_nodes` (preserving hard `exclude_nodes`).
-    /// - Shared `AtomicBool` claim guard so at most ONE pool can claim the request.
-    /// - `<10ms` event-driven `CooldownWakeupHeap` wakeup when any node's 429/529/quota cooldown expires.
-    ///
-    /// Slot-switch tickets (R5) first take the pool's switch lane (capped by `sticky_max_waiting`);
-    /// when that lane is full they fall back to the regular `queue_max` lane, so a switch is never
-    /// rejected earlier than before. Either way a switch ticket waits the regular `plan.wait_ms`:
-    /// it is looking for any servable node, not waiting for its old one, so the sticky wait
-    /// (`session_busy_wait_ms`) does not apply and it never hangs longer than a regular queue
-    /// ticket would (decision 4).
     pub(super) async fn wait_joint_pool_queues(
         &self,
         plans: &[WaitablePoolPlan],
@@ -106,7 +95,6 @@ impl SchedulerEngine {
         queued_req.transient_tried_nodes.clear();
         let queued_req = Arc::new(queued_req);
         let claimed = Arc::new(AtomicBool::new(false));
-        // Cancellation is local to each queue. Live attribution follows the joint claim.
         let ticket_id = self.pool_queues.alloc_ticket_id();
         let now_enq = self.now_ms();
 
@@ -146,6 +134,7 @@ impl SchedulerEngine {
                     session_key: plan.s_key.clone(),
                     continuing_node: plan.continuing_node.clone(),
                     own_continuing_node: plan.own_continuing_node.clone(),
+                    own_stick_stood_in: plan.own_stick_stood_in,
                     only_node: admission::bound_continuation_home(
                         req,
                         plan.continuing_node.as_ref(),
@@ -172,10 +161,9 @@ impl SchedulerEngine {
                 explain: Box::new(explain.clone()),
             });
         }
-        // Reported on timeout: the first (origin-most) queue entered.
         let first_kind = guards[0].1;
 
-        // Close enqueue race & process any already-due cooldowns immediately!
+        // Close enqueue race and process already-due cooldowns immediately.
         self.process_due_cooldown_wakeups();
         for (plan_idx, _, _) in &guards {
             self.try_handoff_pool(&plans[*plan_idx].pool.id);
@@ -296,8 +284,6 @@ impl SchedulerEngine {
         }
     }
 
-    /// Wake compatible waiters when a node becomes freer.
-    /// Checks `has_waiters()` (~1ns) and touches ONLY pools containing `node_key` via reverse `node_pools`.
     pub(super) fn try_handoff_for_node(&self, node_key: &NodeKey) {
         let snap = self.config.load();
         let pool_ids = snap.pools_for_node(node_key);
@@ -315,7 +301,6 @@ impl SchedulerEngine {
             return;
         };
 
-        // ~1ns fast exit when node has no free concurrency right now
         let overflow = node.capacity.sticky_overflow;
         if !rt.fast.has_room_fast(overflow) {
             return;
@@ -336,8 +321,7 @@ impl SchedulerEngine {
             if !member.enabled {
                 continue;
             }
-            // One telemetry batch can reopen several accounts before its first wake.
-            // A targeted drain would spend all of those tickets on the first account.
+            // One telemetry batch can reopen several accounts; avoid draining all tickets onto the first one.
             let family = match node.node_type {
                 NodeType::CodexVm => Some(ModelFamily::Openai),
                 NodeType::GeminiEnv => Some(ModelFamily::Gemini),
@@ -365,8 +349,6 @@ impl SchedulerEngine {
         }
     }
 
-    /// Scan all dispatchable nodes in `pool_id` ranked strictly by Tier 10->1 + SWRR
-    /// for immediate handoff to its `PoolAdmissionQueue`.
     pub(super) fn try_handoff_pool(&self, pool_id: &PoolId) {
         let Some(queue) = self.pool_queues.get(pool_id) else {
             return;
@@ -378,8 +360,7 @@ impl SchedulerEngine {
         let Some(pool) = snap.get_pool(pool_id) else {
             return;
         };
-        // Bound the work to the tickets present at this wake. A successful balanced
-        // grant changes the least-loaded peer, so rank again before the next grant.
+        // Bound work to current tickets and re-rank after each balanced grant changes least-loaded order.
         let mut policies = smallvec::SmallVec::<[(&PoolConfig, usize); 3]>::new();
         {
             let inner = queue.inner.lock();
@@ -474,6 +455,7 @@ impl SchedulerEngine {
                     sub_weight,
                     member_role: member.member_role,
                     member_order: member.member_order,
+                    member_index: Some(member_idx),
                     is_probe_one: false,
                     is_ban_probe: cls.ban_probe,
                     node_cfg: node,
@@ -541,9 +523,7 @@ impl SchedulerEngine {
         }
     }
 
-    /// Pop compatible FIFO tickets (`Continuing > Normal`), atomically reserve a slot on `node`
-    /// with FULL live gate re-check, and deliver via `oneshot::Sender<ReservedSlot>`.
-    /// Never nests `queue.inner` lock and `NodeMutable` lock!
+    /// Never nests `queue.inner` lock and `NodeMutable` lock.
     fn handoff_node_to_pool_queue(
         &self,
         snap: &IndexedSnapshot,
@@ -568,7 +548,6 @@ impl SchedulerEngine {
 
         let overflow = node.capacity.sticky_overflow;
         while rt.fast.has_room_fast(overflow) {
-            // Above the limit, only sessions returning to this node may leave the queue.
             let free = rt.fast.has_free_concurrency_fast();
             let ticket_opt = {
                 let mut inner = queue.inner.lock();
@@ -586,8 +565,7 @@ impl SchedulerEngine {
             };
 
             let continuing = ticket.continuing_node.as_ref() == Some(&node.node_key);
-            // Queued tickets can outlive their sticky binding. A cross-day
-            // continuation must not spend a second daily seat on handoff.
+            // Queued tickets can outlive their sticky binding; cross-day continuation must not spend a second daily seat.
             let scoped_daily =
                 node.node_type == NodeType::CodexVm && snap.raw.codex_quota.daily_session_limit > 0;
             let acc_key = DailySessionLedger::account_key(node);
@@ -607,11 +585,22 @@ impl SchedulerEngine {
             let continuing_own_session = ledger_continuing
                 || ticket.own_continuing_node.as_ref() == Some(&node.node_key)
                 || ticket.req.continuing_node_keys.contains(&node.node_key);
-            let is_original_home = ticket
+            let is_own_home = ticket
+                .own_continuing_node
+                .as_ref()
+                .is_some_and(|hk| *hk == node.node_key);
+            let is_machine_home = ticket
                 .machine_home_key
                 .as_ref()
                 .is_some_and(|hk| *hk == node.node_key);
-            let preserve = if is_original_home {
+            let stood_in = if is_own_home {
+                ticket.own_stick_stood_in
+            } else if is_machine_home {
+                false
+            } else {
+                ticket.preserve_machine_home
+            };
+            let preserve = if is_machine_home {
                 false
             } else {
                 ticket.preserve_machine_home
@@ -625,7 +614,7 @@ impl SchedulerEngine {
                 rt,
                 &ticket.req,
                 &ticket.session_key,
-                preserve,
+                stood_in,
                 preserve,
                 continuing,
                 continuing_known_session,
@@ -638,7 +627,6 @@ impl SchedulerEngine {
                 now,
             ) {
                 if !ticket.try_claim() {
-                    // Sibling pool in joint multi-pool wait already won this ticket!
                     if let Some(acc_key) = slot.daily_account_key.as_deref() {
                         self.daily_ledger.rollback(acc_key, &slot.lease_id);
                     }
@@ -665,7 +653,6 @@ impl SchedulerEngine {
                         }
                     }
                     Err(unclaimed_slot) => {
-                        // Waiter closed/timed out in the race window -> roll back and continue!
                         if let Some(acc_key) = unclaimed_slot.daily_account_key.as_deref() {
                             self.daily_ledger
                                 .rollback(acc_key, &unclaimed_slot.lease_id);
@@ -687,8 +674,6 @@ impl SchedulerEngine {
                     }
                 }
             } else {
-                // Reservation failed for this ticket (either live gate like `new_sessions_blocked`
-                // rejected this ticket, OR the node raced full). Preserve FIFO order!
                 skipped.push(ticket);
                 if !rt.fast.has_room_fast(overflow) {
                     break;
@@ -696,7 +681,7 @@ impl SchedulerEngine {
             }
         }
 
-        // Restore any skipped tickets at the FRONT of their priority deques in exact original FIFO order.
+        // Restore skipped tickets at the front of their priority deques in original FIFO order.
         if !skipped.is_empty() {
             let mut inner = queue.inner.lock();
             for ticket in skipped.into_iter().rev() {
@@ -715,8 +700,6 @@ fn balanced_account(pool: &PoolConfig, member: &PoolMemberConfig) -> bool {
         && pool.intra_tier_strategy.canonical() == IntraTierStrategy::Balanced
 }
 
-// Mixed virtual pools can have a different default strategy than the native
-// account pool. Keep other vendors on their existing queue ordering.
 fn queue_policy<'a>(
     snap: &'a IndexedSnapshot,
     pool: &'a PoolConfig,

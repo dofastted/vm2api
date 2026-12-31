@@ -1,5 +1,3 @@
-//! Admission for Claude subscription VMs. Caller identity is independent of
-//! outbound UUIDs, scheduler seats, the selected account and retry attempts.
 use super::UnifiedRequestContext;
 use gateway_ir::RoutingFacts;
 use gateway_proto::health_probe::is_health_real_bypass;
@@ -39,8 +37,7 @@ fn is_compact_summary(text: &str) -> bool {
             .is_some_and(|(tag, _)| tag.contains("data-role=\"compact-summary\"")))
 }
 
-// Inspect message positions only. A tool declaration, system instructions or
-// example JSON in user text are not evidence that the tool has run.
+// Inspect message positions only; tool declarations or example JSON in user text are not execution evidence.
 fn history_item(item: &Value) -> bool {
     if let Some(s) = item.as_str() {
         return is_compact_summary(s);
@@ -122,8 +119,6 @@ fn identity(ctx: &UnifiedRequestContext, body: &Value, caller: Option<&str>) -> 
     if id.is_empty() {
         return None;
     }
-    // Reuse the scheduler's normalized anchor even for a short initial user
-    // turn. The scheduling key itself changes across keys, pools and probes.
     let material = match caller.map(str::trim).filter(|s| !s.is_empty()) {
         Some(sid) => serde_json::json!([scope, id, "explicit", sid]),
         None => {
@@ -147,8 +142,7 @@ fn identity(ctx: &UnifiedRequestContext, body: &Value, caller: Option<&str>) -> 
 
 const STORE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// A ticket belongs to the successful attempt only. Never confirm a history
-/// miss, even when observe mode allowed its response through.
+/// Never confirm a history miss, even when observe mode allowed its response through.
 #[derive(Debug)]
 pub(super) struct Confirmation {
     digest: String,
@@ -165,7 +159,6 @@ impl Confirmation {
             .await,
             Ok(Ok(()))
         ) {
-            // Do not replay a successful upstream call on a storage fault.
             tracing::warn!("Failed to persist Claude session trust");
         }
     }
@@ -205,9 +198,7 @@ impl Check<'_> {
         let history = has_history(self.body);
         let official = self.facts.client_origin.is_verified_official_cc();
         let auxiliary = self.is_auxiliary;
-        // Cached probes and warmups already short-circuit before scheduling.
-        // A real user greeting ("hello", "你好") can match the loose probe
-        // classifier, so only explicit probe traffic skips registration here.
+        // Real greetings can match loose probe classifiers, so only explicit probe traffic skips registration here.
         if !history && (auxiliary || is_health_real_bypass(&self.ctx.headers)) {
             return Decision::Allow(None);
         }
@@ -216,8 +207,7 @@ impl Check<'_> {
         if !history {
             return Decision::Allow(digest.map(|digest| Confirmation { digest, days }));
         }
-        // Parent hints alone must never establish trust. Only verified Claude
-        // Code subrequests may reuse an existing record in the same scope.
+        // Parent hints alone must never establish trust; only verified Claude Code subrequests may reuse a record.
         let parent = self
             .parent
             .filter(|_| official)

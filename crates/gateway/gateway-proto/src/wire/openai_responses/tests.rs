@@ -156,12 +156,10 @@ fn openai_responses_parses_ws_envelope_generate_false_encrypted_reasoning_and_na
     assert_eq!(norm.tools[0].name, "mcp__git__status");
     assert_eq!(norm.tools[1].name, "apply_patch");
 
-    // Directives: instructions -> Leading CustomSystem; post-assistant developer -> MidTurnContext
     assert_eq!(norm.directives.len(), 2);
     assert_eq!(norm.directives[0].position, DirectivePos::Leading);
     assert_eq!(norm.directives[1].origin, DirectiveOrigin::MidTurnContext);
 
-    // Sealed encrypted_content preserved
     let has_sealed = norm.items.iter().any(|it| {
         matches!(
             &it.block,
@@ -173,8 +171,6 @@ fn openai_responses_parses_ws_envelope_generate_false_encrypted_reasoning_and_na
     });
     assert!(has_sealed);
 
-    // Regression (#43 P0-1): `tool_search_call` + `tool_search_output` + `item_reference`
-    // must stay `SealedBlob::Opaque(OpenAiResponses)` and NEVER synthesize an orphan `ToolResult`!
     let ts_raw = serde_json::to_vec(&json!({
         "model": "gpt-5.4",
         "input": [
@@ -348,12 +344,10 @@ fn openai_responses_sse_and_ws_encoders_monotonic_seq_assembled_completed_and_ze
     sse_enc.finish(&mut sse_out).unwrap();
 
     let sse_str = std::str::from_utf8(&sse_out).unwrap();
-    // #22 Iron Law 1: Responses SSE MUST NEVER emit `[DONE]`!
     assert!(!sse_str.contains("[DONE]"));
     assert!(sse_str.contains("event: response.created\n"));
     assert!(sse_str.contains("event: response.completed\n"));
 
-    // Every WS frame is valid bare JSON with strictly monotonic `sequence_number` 0..N
     assert!(!ws_frames.is_empty());
     for (expected_seq, raw_frame) in ws_frames.iter().enumerate() {
         assert!(!raw_frame.starts_with("event:"));
@@ -383,7 +377,6 @@ fn openai_responses_sse_and_ws_encoders_monotonic_seq_assembled_completed_and_ze
     assert_eq!(body_json["status"], "completed");
     assert_eq!(body_json["output"].as_array().unwrap().len(), 3);
 
-    // Mid-stream error emits `event: response.failed` and NO `[DONE]`
     let mut err_enc = OpenAiResponsesStreamEncoder::new_sse();
     let mut err_out = BytesMut::new();
     err_enc
@@ -414,7 +407,6 @@ fn responses_compaction_roundtrip_headers_and_prompt_detection() {
     );
     assert_eq!(decode_compaction_summary("opaque_vendor_blob"), None);
 
-    // Extract from `content`, `summary` array, `shortSummary` (OMP), and `cmp_v1:`.
     let from_enc: Map<String, Value> =
         serde_json::from_value(json!({ "type": "compaction", "encrypted_content": enc })).unwrap();
     assert_eq!(
@@ -438,7 +430,6 @@ fn responses_compaction_roundtrip_headers_and_prompt_detection() {
         Some("Part A\nPart B")
     );
 
-    // Message-nested `compactionSummary` part is preserved as opaque sealed block.
     let parsed_msg = OpenAiResponsesWireParser
         .parse_normalized(
             br#"{"model":"gemini-2.5-pro","input":[{"role":"assistant","content":[{"type":"compactionSummary","summary":"Keep me"}]},{"role":"user","content":"next"}]}"#,
@@ -451,7 +442,6 @@ fn responses_compaction_roundtrip_headers_and_prompt_detection() {
             if payload.get("type").and_then(Value::as_str) == Some("compactionSummary")
     )));
 
-    // Headers
     let mut h = HeaderMap::new();
     assert!(!has_compact_header(&h));
     h.insert(
@@ -466,7 +456,6 @@ fn responses_compaction_roundtrip_headers_and_prompt_detection() {
     );
     assert!(has_compact_header(&h_cc));
 
-    // Prompt detection across Codex, OMP, Gemini CLI, and CJK UTF-8 safety with <system-reminder>.
     let omp_req = OpenAiResponsesWireParser
         .parse_normalized(
             serde_json::to_vec(&json!({
@@ -497,7 +486,6 @@ fn responses_compaction_roundtrip_headers_and_prompt_detection() {
         &normal_req.items
     ));
 
-    // Non-streaming `response.compaction` rendering + empty summary 502 guard.
     let ok_resp = CollectedFlatResponse {
         message_id: "resp_cmp_1".to_owned(),
         model: "gemini-2.5-pro".to_owned(),
@@ -688,7 +676,6 @@ fn gemini_thought_signatures_preserved_in_responses_stream_and_render() {
     assert_eq!(body["output"][0]["type"], "reasoning");
     assert_eq!(body["output"][0]["encrypted_content"], real_sig);
 
-    // Trailing TextSignature (from real Gemini / CRAGGemini text turn) must also be preserved.
     let text_sig = "CiQBIx_gemini_trailing_text_sig_v2";
     let trailing_events = vec![
         FlatStreamEvent::MessageStart {
@@ -760,6 +747,7 @@ fn openai_responses_stream_and_nonstream_encode_media_output_as_image_generation
                 citations: None,
                 video_metadata: None,
                 media_resolution: None,
+                media_options: None,
             },
         },
         FlatStreamEvent::Usage(FlatUsage {
@@ -812,25 +800,20 @@ fn openai_responses_stream_and_nonstream_encode_media_output_as_image_generation
             "response.completed",
         ]
     );
-    // `output_item.added` must have `status: "in_progress"` and NO redundant base64 `result`.
     assert_eq!(frames[2].1["item"]["type"], "image_generation_call");
     assert_eq!(frames[2].1["item"]["status"], "in_progress");
     assert!(frames[2].1["item"].get("result").is_none());
-    // `image_generation_call.completed` references the same item_id & output_index.
     assert_eq!(frames[3].1["item_id"], frames[2].1["item"]["id"]);
     assert_eq!(frames[3].1["output_index"], 0);
-    // `output_item.done` carries `status: "completed"` and the image base64 `result`.
     assert_eq!(frames[4].1["item"]["type"], "image_generation_call");
     assert_eq!(frames[4].1["item"]["status"], "completed");
     assert_eq!(frames[4].1["item"]["result"], img_b64);
-    // `response.completed` includes the `image_generation_call` item.
     assert_eq!(
         frames[5].1["response"]["output"][0]["type"],
         "image_generation_call"
     );
     assert_eq!(frames[5].1["response"]["output"][0]["result"], img_b64);
 
-    // Non-streaming renderer produces the exact same `image_generation_call` output item.
     let rendered = OpenAiResponsesResponseRenderer
         .render(&collector.finish().unwrap())
         .unwrap();
@@ -846,7 +829,6 @@ fn openai_responses_stream_and_nonstream_encode_media_output_as_image_generation
 fn is_compact_flat_request_matches_widened_prompts_without_normal_chat_false_positives() {
     let user_item = |text: &str| FlatItem::user_text(0, text.to_owned());
 
-    // Custom /compact appendix & wrapped summarizer system prompt
     let cc_custom = concat!(
         "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n",
         "Your task is to create a detailed summary of the conversation so far, paying close attention to auth.rs.\n\n",
@@ -875,7 +857,6 @@ fn is_compact_flat_request_matches_widened_prompts_without_normal_chat_false_pos
         &[user_item("Please compact this session now.")]
     ));
 
-    // Negatives: regular chat mentioning compact/summary must stay false
     for normal in [
         "How does /compact work in Claude Code?",
         "Write a short summary of Rust lifetimes.",
@@ -964,9 +945,6 @@ fn openai_responses_custom_tool_roundtrip_native_and_cross_protocol_sse_ws_and_j
             .contains("call_prev_1")
     );
 
-    // Case A: Native Responses upstream (`is_custom: true`) with split escapes & UTF-16 surrogate pair.
-    // Even without `.with_custom_tools(...)` (e.g. stateful Turn 2 omitting `tools`), `is_custom: true`
-    // must preserve `custom_tool_call` and live `response.custom_tool_call_input.delta` frames.
     let expected_raw_js = "const msg = \"hi\\n🚀\";\nconsole.log(msg);";
     let native_events = vec![
         FlatStreamEvent::MessageStart {
@@ -1091,8 +1069,6 @@ fn openai_responses_custom_tool_roundtrip_native_and_cross_protocol_sse_ws_and_j
     );
     assert_eq!(body["output"][0]["input"], expected_raw_js);
 
-    // Case B: Cross-protocol upstream (`is_custom: false` emitting synthesized `{"input": ...}` JSON)
-    // alongside a regular `function_call` on the same turn.
     let cross_events = vec![
         FlatStreamEvent::MessageStart {
             message_id: "msg_claude_cross".to_owned(),
@@ -1202,7 +1178,6 @@ fn openai_responses_custom_tool_roundtrip_native_and_cross_protocol_sse_ws_and_j
 fn extract_facts_recognizes_additional_tools_in_input() {
     let headers = HeaderMap::new();
 
-    // 1) HTTP request with `input[].additional_tools` (non-empty `tools` array)
     let http_add = serde_json::to_vec(&json!({
         "model": "gpt-5.4",
         "input": [
@@ -1219,7 +1194,6 @@ fn extract_facts_recognizes_additional_tools_in_input() {
         "extract_facts must set has_tools=true when input[].additional_tools carries tools"
     );
 
-    // 2) Reversed key order (`tools` before `type`)
     let reversed_raw = br#"{"model":"gpt-5.4","input":[{"tools":[{"type":"function","name":"rev_fn","parameters":{"type":"object"}}],"type":"additional_tools"}]}"#;
     let facts_rev = OpenAiResponsesWireParser
         .extract_facts(reversed_raw, &headers)
@@ -1229,7 +1203,6 @@ fn extract_facts_recognizes_additional_tools_in_input() {
         "extract_facts must handle `tools` appearing before `type` inside additional_tools"
     );
 
-    // 3) Singular `tool` field inside `additional_tools`
     let singular_raw = serde_json::to_vec(&json!({
         "model": "gpt-5.4",
         "input": [
@@ -1245,7 +1218,6 @@ fn extract_facts_recognizes_additional_tools_in_input() {
         "extract_facts must set has_tools=true when additional_tools carries singular `tool`"
     );
 
-    // 4) WS `response.create` nested `response.input[].additional_tools`
     let ws_raw = serde_json::to_vec(&json!({
         "type": "response.create",
         "response": {
@@ -1265,7 +1237,6 @@ fn extract_facts_recognizes_additional_tools_in_input() {
         "extract_facts must set has_tools=true for WS response.input[].additional_tools"
     );
 
-    // 5) Empty `additional_tools.tools: []` must NOT falsely mark `has_tools=true`
     let empty_raw = serde_json::to_vec(&json!({
         "model": "gpt-5.4",
         "input": [
@@ -1312,7 +1283,6 @@ fn responses_parser_extracts_session_key_fallback_from_codex_thread_field() {
         Some("thr_verify_1_5_085")
     );
 
-    // Plain string `"thread"` also resolves, while `"conversation"` still takes precedence.
     let raw_str = serde_json::to_vec(&json!({
         "model": "claude-sonnet-4-6",
         "thread": " thr_plain_085 ",
@@ -1360,7 +1330,6 @@ fn parse_responses_tool_choice_object_modes_map_to_enums_not_named_functions() {
         parse_responses_tool_choice(&json!({"type": "any"}), &mut ns).unwrap(),
         ToolChoice::Any
     );
-    // Explicit function named "auto" must still parse as ToolChoice::Tool.
     assert_eq!(
         parse_responses_tool_choice(&json!({"type": "function", "name": "auto"}), &mut ns).unwrap(),
         ToolChoice::Tool {
@@ -1699,7 +1668,6 @@ fn mcp_snapshot_singular_flat_and_namespaces_are_isolated() {
     assert_eq!(repeated, original);
 }
 
-/// What a session called ciphertext is kept for a limited time and in limited number.
 #[test]
 fn codex_named_ciphertext_is_bounded_and_stays_in_its_scope() {
     use super::{
@@ -1713,7 +1681,6 @@ fn codex_named_ciphertext_is_bounded_and_stays_in_its_scope() {
     table.insert("idle".into(), start);
     let later = start + CODEX_NAMED_CIPHERTEXT_TTL - second;
     assert!(table.holds("kept", later) && table.holds("idle", later));
-    // Use renews it, silence ends it.
     table.insert("kept".into(), later);
     assert!(table.holds("kept", later + second) && !table.holds("idle", later + second));
     for n in 0..CODEX_NAMED_CIPHERTEXT_MAX_ENTRIES {
@@ -1739,9 +1706,67 @@ fn codex_named_ciphertext_is_bounded_and_stays_in_its_scope() {
             "{key} {session}"
         );
     }
-    // Without a scope nothing is kept.
     assert!(codex_ciphertext_scope("", "session-1").is_empty());
     assert!(codex_ciphertext_scope("key-1", "").is_empty());
     assert!(codex_named_ciphertext("", "unscoped words", true));
     assert!(!codex_named_ciphertext("", "unscoped words", false));
+}
+
+#[test]
+fn v2_p1_custom_tool_json_escape_multibyte_does_not_panic() {
+    for payload in [
+        r#"{"input":"\u123😀abc"}"#,
+        r#"{"input":"\uD83D\u12😀abc"}"#,
+        r#"{"input":"\uD83D\u0041"}"#,
+        r#"{"input":"\uD83D\uDE80"}"#,
+    ] {
+        let mut state = CustomInputStreamState::default();
+        let _ = state.push_json_chunk(payload);
+    }
+    let mut valid_pair = CustomInputStreamState::default();
+    assert_eq!(
+        valid_pair.push_json_chunk(r#"{"input":"\uD83D\uDE80"}"#),
+        "🚀"
+    );
+    let mut non_low = CustomInputStreamState::default();
+    assert_eq!(
+        non_low.push_json_chunk(r#"{"input":"\uD83D\u0041"}"#),
+        "\u{FFFD}A"
+    );
+
+    let mut enc = OpenAiResponsesStreamEncoder::new_sse().with_custom_tools(["apply_patch"]);
+    let mut out = BytesMut::new();
+    for ev in [
+        FlatStreamEvent::MessageStart {
+            message_id: "resp_utf8_custom".to_owned(),
+            model: "gpt-5.4".to_owned(),
+            role: FlatRole::Assistant,
+        },
+        FlatStreamEvent::ToolCallStart {
+            index: 0,
+            call_id: "call_utf8_1".to_owned(),
+            name: "apply_patch".to_owned(),
+            signature: None,
+            is_custom: true,
+            namespace: None,
+        },
+        FlatStreamEvent::ToolCallArgsDelta {
+            index: 0,
+            call_id: Some("call_utf8_1".to_owned()),
+            partial_json: r#"{"input":"\u123😀abc"}"#.to_owned(),
+        },
+        FlatStreamEvent::ToolCallEnd {
+            index: 0,
+            call_id: Some("call_utf8_1".to_owned()),
+        },
+        FlatStreamEvent::Stop {
+            reason: FlatStopReason::ToolUse,
+            stop_sequence: None,
+            safeguard_results: None,
+        },
+    ] {
+        enc.encode(ev, &mut out).unwrap();
+    }
+    let rendered = std::str::from_utf8(&out).unwrap();
+    assert!(rendered.contains("response.output_item.done"));
 }

@@ -1,24 +1,3 @@
-//! Gemini / CRAGGemini Native Builder (`GeminiNativeBuilder`) and symmetric upstream event decoder
-//! (`GeminiUpstreamEventDecoder`).
-//!
-//! Enforces `#22` Rules 5 & 6 and `#29` contracts:
-//! - Maps cleaned `Leading` directives to `systemInstruction.parts[]`, mid-turn `AfterItem`
-//!   directives to `<system-reminder>` blocks in-turn, and `items[]` to strictly alternating
-//!   `user`/`model` `contents[]`.
-//! - `ToolResult` -> `functionResponse`: reverse-resolves non-empty `"name"` via `call_id -> name`
-//!   map, forces `"response"` to be a JSON Object (`{"result": text}` / `{"error": text}`), and
-//!   emits embedded media attachments as sibling `inlineData` parts in the same `user` turn.
-//! - Places `Thinking` first in `model` turns, maps `thinkingBudget` (Gemini 2.5) vs
-//!   `thinkingLevel` (Gemini 3.x/4.x), strips dummy `"skip_thought_signature_validator"` markers,
-//!   and only forwards same-origin `VendorProto::Gemini` `thoughtSignature`s.
-//! - Enforces the 3 CRAGGemini key allowlists (`TOP`, `PART`, `TOOL`), omits `tools` when
-//!   `ToolChoice::None`, injects `body.model`, attaches `system_prompt_mode` (`"official_full"` |
-//!   `"zero"`), and guards `max_acp_prompt_text_bytes` on `CRAGGemini` `/internal/v1/messages`.
-//! - `GeminiUpstreamEventDecoder` decodes both SSE `data: {...}` frames and incremental JSON Array
-//!   `[{...}, {...}]` streams, normalizes `usageMetadata` with `input_tokens = promptTokenCount -
-//!   cachedContentTokenCount` (`#22` Rule 6), and fails closed in `finish()` if `finishReason`
-//!   was missing.
-
 mod acp_budget;
 
 #[cfg(test)]
@@ -53,8 +32,7 @@ pub enum GeminiPromptPayload<'a> {
     Plan(&'a GoogleAiPlanConfig, &'a GoogleInteractionsPayload),
 }
 
-// Keep part numbering identical in the builder and audit even when the draft includes
-// empty envelopes, official harness blocks or mid-turn reminders.
+// Keep part numbering identical between builder and audit even with empty/harness/mid-turn directives.
 fn rendered_directives(
     draft: &AttemptDraft,
     is_crag: bool,
@@ -72,8 +50,6 @@ fn rendered_directives(
         })
 }
 
-/// The shared request is the pre-pool, pre-WAF parse of all inbound wire formats. It retains
-/// caller directives even when placement has since moved them to contents or stripped them.
 pub fn build_gemini_persona_mask_audit(
     draft: &AttemptDraft,
     payload: GeminiPromptPayload<'_>,
@@ -91,7 +67,6 @@ struct PromptSources {
     caller_texts: HashSet<String>,
     caller_chars: usize,
     injected: Vec<String>,
-    // Only leading system parts pass through the kernel's system rewriter.
     parts: Vec<(String, bool)>,
 }
 
@@ -129,12 +104,10 @@ fn prompt_sources(draft: &AttemptDraft, payload: GeminiPromptPayload<'_>) -> Pro
         }
     }
     for (index, dir) in rendered_directives(draft, crag_parts.is_some()) {
-        // Override removes every leading source, even if the new text contains an old one.
         if replaced && dir.position == DirectivePos::Leading {
             continue;
         }
-        // ACP trimming rewrites parts in place. It can shorten multiple parts in one
-        // pass, so consume one final part for every emitted leading directive.
+        // ACP trimming rewrites parts in place; consume one final part per emitted leading directive.
         let wire = match (&mut crag_parts, dir.position) {
             (Some(parts), DirectivePos::Leading) => parts
                 .next()
@@ -147,8 +120,7 @@ fn prompt_sources(draft: &AttemptDraft, payload: GeminiPromptPayload<'_>) -> Pro
         if wire.is_empty() {
             continue;
         }
-        // Responses have placeholders restored before masking. Usage, in contrast, is
-        // measured on the exact redacted text that reached the provider.
+        // Responses restore placeholders before masking, while usage measures the exact redacted wire text.
         let injected = draft.gateway_injected_system_indices.contains(&index);
         if crag_parts.is_some() && dir.position == DirectivePos::Leading {
             parts.push((wire.to_owned(), injected));
@@ -167,7 +139,6 @@ fn prompt_sources(draft: &AttemptDraft, payload: GeminiPromptPayload<'_>) -> Pro
             caller_texts.insert(draft.id_map.restore_mapped_text_cow(wire).into_owned());
         }
     }
-    // Placement wraps relocated caller system text in its own first-turn item.
     for item in draft.items().iter().take_while(|item| item.turn_index == 0) {
         if item.is_system_context
             && let FlatBlock::Text { text, .. } = &item.block
@@ -215,8 +186,7 @@ impl PromptSources {
         if intact.is_some_and(|rest| rest.trim().is_empty()) {
             return self.retained_parts(None);
         }
-        // Reserve caller copies first: an operator prefix can be removed while an equal
-        // string survives inside a caller directive. Never count that occurrence twice.
+        // Reserve caller copies first so an equal string surviving inside a caller directive is never double-counted.
         let mut retained = Vec::new();
         let mut remaining = report.caller.as_str();
         let mut pending = Vec::new();
@@ -229,8 +199,6 @@ impl PromptSources {
                 retained.push((part.as_str(), false));
                 remaining = after;
             } else {
-                // A transformed caller block has no reliable boundary. Only credit
-                // intact operator copies and keep the caller protected for matching.
                 remaining = report.caller.as_str();
                 return self
                     .parts
@@ -283,7 +251,6 @@ impl PromptSources {
             for segment in &report.segments {
                 inject(segment);
             }
-            // The XML wrapper is paid for once. Its inner text can also be echoed alone.
             for segment in &report.segments {
                 for section in segment.split("</") {
                     let Some((_, tag_body)) = section.rsplit_once('<') else {
@@ -310,8 +277,6 @@ fn retain_operator_parts<'a>(out: &mut Vec<(&'a str, bool)>, parts: &[&'a str], 
     if parts.is_empty() || wire.trim().is_empty() {
         return;
     }
-    // Only operator directives lie between these two known caller boundaries. Keep
-    // the kernel's actual text even when it removed lines or escaped XML tags.
     let mut remaining = wire;
     for part in parts {
         if let Some((before, after)) = remaining.split_once(part) {
@@ -372,8 +337,7 @@ fn finish_prompt_audit(
         (chars as f64 / crate::cc_native::PERSONA_HIDE_TOKEN_CHAR_DIVISOR).floor() as u64
     };
     let tokens = estimate(injected_chars);
-    // Gemini implicitly caches the prefix. The shared deduction falls back to uncached
-    // input on cold turns and caps the deduction at the cache size on warm turns.
+    // Gemini implicitly caches the prefix; cap warm-turn deduction at cached tokens and fall back to uncached on cold turns.
     let hide = (tokens > 0).then(|| PersonaHideConfig {
         official: tokens,
         cache_hide: tokens,
@@ -385,8 +349,6 @@ fn finish_prompt_audit(
     (hide, mask)
 }
 
-/// Generates a unique opaque 22-char base64url Gemini `responseId` fallback
-/// (matching official Gemini `responseId` shape; never static `"msg_gemini"`).
 fn generate_gemini_response_id() -> String {
     const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     fn splitmix64(mut x: u64) -> u64 {
@@ -439,7 +401,6 @@ const VALID_CRAG_ASPECT_RATIOS: &[&str] = &[
 
 const VALID_CRAG_IMAGE_SIZES: &[&str] = &["1K", "2K", "4K"];
 
-/// Dummy placeholder signature used by third-party shims that MUST be stripped before upstream send.
 pub const DUMMY_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
 
 const ALLOWED_TOP_KEYS: &[&str] = &[
@@ -466,9 +427,7 @@ const ALLOWED_PART_KEYS: &[&str] = &[
     "codeExecutionResult",
 ];
 
-/// Native Gemini / Google AI Plan additionally accept Part-level media hints. CRAGGemini rejects
-/// any part key outside [`ALLOWED_PART_KEYS`] with a 400, so these stay off the CRAG channel.
-const ALLOWED_PART_KEYS_NATIVE: &[&str] = &[
+const ALLOWED_PART_KEYS_CRAG_LEGACY: &[&str] = &[
     "text",
     "inlineData",
     "fileData",
@@ -481,6 +440,26 @@ const ALLOWED_PART_KEYS_NATIVE: &[&str] = &[
     "videoMetadata",
     "mediaResolution",
 ];
+
+const ALLOWED_PART_KEYS_NATIVE: &[&str] = &[
+    "text",
+    "inlineData",
+    "fileData",
+    "functionCall",
+    "functionResponse",
+    "thought",
+    "thoughtSignature",
+    "executableCode",
+    "codeExecutionResult",
+    "videoMetadata",
+    "mediaResolution",
+    "documentMetadata",
+    "spreadsheetMetadata",
+    "audioMetadata",
+    "mediaProcessing",
+];
+
+const ALLOWED_PART_KEYS_MEDIA_OPTIONS: &[&str] = ALLOWED_PART_KEYS_NATIVE;
 
 const ALLOWED_TOOL_KEYS: &[&str] = &[
     "functionDeclarations",
@@ -503,10 +482,6 @@ pub struct GeminiNativePayload {
     pub tool_config: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation_config: Option<Value>,
-    /// Canonical OpenAI-style `response_format` (`json_object` / `json_schema`) emitted ONLY on
-    /// `TargetChannel::GeminiCrag` so `craggemini` compiles structured-output constraints into
-    /// Layer ② `static_system` (`_meta.antigravity.systemPrompt.append`) across all inbound
-    /// protocols (Gemini `generationConfig`, OpenAI Chat, OpenAI Responses, Anthropic).
     #[serde(rename = "response_format", skip_serializing_if = "Option::is_none")]
     pub response_format: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -515,18 +490,12 @@ pub struct GeminiNativePayload {
     pub cached_content: Option<String>,
 }
 
-/// Builder policy configuration for [`GeminiNativeBuilder`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GeminiNativeBuilderConfig {
     pub max_acp_prompt_text_bytes: usize,
-    /// Explicit admin `routing.gemini.acp_overrides.max_acp_prompt_text_bytes`; wins over the
-    /// legacy `acp_policy` / `acp_spec` value carried in `extra_fields`.
     pub admin_max_acp_prompt_text_bytes: Option<usize>,
     pub max_oom_text_bytes: usize,
     pub prompt_overflow_policy: AcpPromptOverflowPolicy,
-    /// When `true` on `TargetChannel::GeminiCrag`, automatically appends `{"googleSearch": {}}`
-    /// (deduplicated) to every non-compact request unless the caller disables tools or forces
-    /// a specific function call.
     pub default_google_search: bool,
 }
 
@@ -542,8 +511,6 @@ impl Default for GeminiNativeBuilderConfig {
     }
 }
 
-/// SSOT reader for `routing.gemini.default_google_search` (matches Node `routing-config.mjs`).
-/// Defaults to `true`.
 pub fn resolve_gemini_default_google_search(routing: &Value) -> bool {
     let root = routing
         .get("routing")
@@ -574,9 +541,6 @@ impl GeminiNativeBuilder {
         self
     }
 
-    /// Applies admin `routing.gemini.acp_overrides`: `max_acp_prompt_text_bytes` replaces the
-    /// builder ceiling as configured, and `reject` overrides `truncate`. Without `acp_overrides`
-    /// the builder is left untouched.
     pub fn with_routing_acp_overrides(mut self, routing: &Value) -> Self {
         let root = routing
             .get("routing")
@@ -603,7 +567,6 @@ impl GeminiNativeBuilder {
         self
     }
 
-    /// Creates a builder with an explicit byte ceiling enforced under [`AcpPromptOverflowPolicy::Reject`].
     pub fn with_max_acp_prompt_text_bytes(max_bytes: usize) -> Self {
         Self {
             config: GeminiNativeBuilderConfig {
@@ -645,7 +608,6 @@ impl PlatformBuilder for GeminiNativeBuilder {
 
         let system_prompt_mode = resolve_system_prompt_mode(draft, ctx);
 
-        // 1. Leading directives -> `systemInstruction.parts[]`; `AfterItem(idx)` -> mid-turn map
         let mut sys_parts: Vec<Value> = Vec::new();
         let mut mid_turn_reminders: HashMap<usize, Vec<String>> = HashMap::new();
 
@@ -671,7 +633,6 @@ impl PlatformBuilder for GeminiNativeBuilder {
             }
         }
 
-        // 2. Pre-index `call_id -> wire_tool_name` across all `ToolCall` items for `functionResponse`
         let wire_tool_name_limit = if is_crag {
             gateway_proto::wire::gemini::MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN
         } else {
@@ -710,14 +671,53 @@ impl PlatformBuilder for GeminiNativeBuilder {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
-        // 3. Convert `items[]` into strictly alternating `"user"` / `"model"` `contents[]`
         let mut raw_turns: Vec<(String, Vec<Value>)> = Vec::new();
-        let part_keys = if is_crag {
-            ALLOWED_PART_KEYS
+        let crag_supports_media_options_v1 = draft
+            .passthrough()
+            .extra_fields
+            .get("native_media_options_v1")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let crag_media_options_runtime_ready = draft
+            .passthrough()
+            .extra_fields
+            .get("native_media_options_runtime_ready")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let crag_supports_media_options =
+            crag_supports_media_options_v1 && crag_media_options_runtime_ready;
+        let crag_media_options_filter_reason = if !crag_supports_media_options_v1 {
+            "kernel_capability_legacy_or_missing"
+        } else if !crag_media_options_runtime_ready {
+            "runtime_not_ready"
         } else {
-            ALLOWED_PART_KEYS_NATIVE
+            "none"
+        };
+        let part_keys = if is_crag && !crag_supports_media_options {
+            ALLOWED_PART_KEYS_CRAG_LEGACY
+        } else {
+            ALLOWED_PART_KEYS_MEDIA_OPTIONS
         };
         let push_part = |turns: &mut Vec<(String, Vec<Value>)>, role: &str, part: Value| {
+            if is_crag && !crag_supports_media_options {
+                let dropped_fields: Vec<_> = [
+                    "documentMetadata",
+                    "spreadsheetMetadata",
+                    "audioMetadata",
+                    "mediaProcessing",
+                ]
+                .into_iter()
+                .filter(|key| part.get(*key).is_some())
+                .collect();
+                if !dropped_fields.is_empty() {
+                    tracing::info!(
+                        target: "gateway_platform::gemini_media_options",
+                        dropped_fields = ?dropped_fields,
+                        reason = crag_media_options_filter_reason,
+                        "CRAGGemini filtered unsupported part media options"
+                    );
+                }
+            }
             let clean_part = filter_allowed_keys(part, part_keys);
             let Some(obj) = clean_part.as_object() else {
                 return;
@@ -890,7 +890,6 @@ impl PlatformBuilder for GeminiNativeBuilder {
                             SealedBlob::AnthropicRedactedThinking { .. }
                                 | SealedBlob::ResponsesEncryptedContent { .. }
                         ) {
-                            // Foreign vendor sealed blobs cannot be sent to Gemini.
                             if let Some(reminders) = mid_turn_reminders.remove(&idx) {
                                 for rem in reminders {
                                     push_part(&mut raw_turns, "user", json!({ "text": rem }));
@@ -900,8 +899,7 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         }
                     }
                     if is_compact {
-                        // Drop historical thinking blocks during compaction to save context tokens
-                        // and avoid thought-signature / thinking-order validation errors.
+                        // Drop historical thinking blocks during compaction to avoid thought-signature/order errors.
                         if let Some(reminders) = mid_turn_reminders.remove(&idx) {
                             for rem in reminders {
                                 push_part(&mut raw_turns, "user", json!({ "text": rem }));
@@ -978,7 +976,6 @@ impl PlatformBuilder for GeminiNativeBuilder {
                     is_error,
                     ..
                 } => {
-                    // #22 Rule 5: Reverse-lookup non-empty `name` from `call_id -> name`, never empty!
                     let resolved_name = call_id_to_name
                         .get(call_id)
                         .cloned()
@@ -1013,13 +1010,13 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         fr.insert("id".to_owned(), Value::String(up_id.to_owned()));
                     }
                     if !is_compact {
-                        let pdf_parts = attachments
+                        let native_document_parts = attachments
                             .iter()
-                            .filter(|media| is_pdf_document(media))
+                            .filter(|media| is_native_document(media))
                             .filter_map(|media| media_to_gemini_part(media, is_crag))
                             .collect::<Vec<_>>();
-                        if !pdf_parts.is_empty() {
-                            fr.insert("parts".to_owned(), Value::Array(pdf_parts));
+                        if !native_document_parts.is_empty() {
+                            fr.insert("parts".to_owned(), Value::Array(native_document_parts));
                         }
                     }
                     push_part(
@@ -1032,8 +1029,6 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         }),
                     );
 
-                    // Compact history omits attachment payloads. PDF attachments use the native
-                    // functionResponse.parts shape, while legacy media keeps its sibling shape.
                     if is_compact {
                         if !attachments.is_empty() {
                             push_part(
@@ -1044,7 +1039,7 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         }
                     } else {
                         for media in attachments {
-                            if !is_pdf_document(media) {
+                            if !is_native_document(media) {
                                 if let Some(mpart) = media_to_gemini_part(media, is_crag) {
                                     push_part(&mut raw_turns, "user", mpart);
                                 }
@@ -1073,14 +1068,12 @@ impl PlatformBuilder for GeminiNativeBuilder {
             }
         }
 
-        // Flush any remaining mid-turn reminders
         for (_idx, reminders) in mid_turn_reminders {
             for rem in reminders {
                 push_part(&mut raw_turns, "user", json!({ "text": rem }));
             }
         }
 
-        // Remove empty turns, hoist `thought: true` first in `model` turns, and enforce user boundaries
         raw_turns.retain(|(_, parts)| !parts.is_empty());
         if raw_turns.is_empty() {
             return Err(BuildError::InvalidDraft(
@@ -1126,7 +1119,6 @@ impl PlatformBuilder for GeminiNativeBuilder {
             .map(|(role, parts)| json!({ "role": role, "parts": parts }))
             .collect();
 
-        // 4. Tools & ToolConfig (omitting `tools` completely on compact turns or `ToolChoice::None`)
         let passthrough_mode_is_none = draft
             .passthrough()
             .extra_fields
@@ -1155,7 +1147,6 @@ impl PlatformBuilder for GeminiNativeBuilder {
             (built_tools, built_tc)
         };
 
-        // 5. GenerationConfig, Structured Output Forwarding & Model-Generation Thinking Mapping
         let BuiltGeminiGenerationConfig {
             generation_config,
             response_format,
@@ -1205,7 +1196,6 @@ impl PlatformBuilder for GeminiNativeBuilder {
             cached_content,
         };
 
-        // 6. Enforce ACP prompt byte guard on CRAGGemini channel (`truncate` default vs `reject` configurable)
         if is_crag {
             acp_budget::enforce_crag_acp_prompt_budget(
                 &self.config,
@@ -1215,7 +1205,6 @@ impl PlatformBuilder for GeminiNativeBuilder {
             )?;
         }
 
-        // 7. Serialize & filter top-level allowlist for CRAGGemini internal envelope
         let raw_body_val = serde_json::to_value(&payload)?;
         let filtered_body = filter_allowed_keys(raw_body_val, ALLOWED_TOP_KEYS);
 
@@ -1271,8 +1260,6 @@ impl PlatformBuilder for GeminiNativeBuilder {
                 Value::String(request_id.to_owned()),
             );
             env_obj.insert("stream".to_owned(), Value::Bool(true));
-            // Emit `system_prompt_mode="zero"` when legacy non-ACP or when target `craggemini`
-            // advertises `acp_custom_agent_v1` (routing zero-prompt traffic onto `agy acp --agent`).
             if system_prompt_mode == "zero"
                 && (supports_acp_custom_agent_v1 || !supports_acp_admission_v1)
             {
@@ -1358,7 +1345,6 @@ impl PlatformBuilder for GeminiNativeBuilder {
             (path, None)
         };
 
-        // Ensure strongly-typed `payload` also matches `filtered_body`.
         let clean_payload: GeminiNativePayload = serde_json::from_value(
             transport_envelope
                 .as_ref()
@@ -1375,10 +1361,6 @@ impl PlatformBuilder for GeminiNativeBuilder {
         })
     }
 }
-
-// ============================================================================
-// Builder Helpers
-// ============================================================================
 
 fn extract_acp_admission_from_lookup<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> Option<bool> {
     if let Some(v) = get("acp_admission_v1").and_then(Value::as_bool) {
@@ -1509,8 +1491,7 @@ fn draft_supports_acp_custom_agent_v1(draft: &AttemptDraft) -> bool {
 }
 
 const DEFAULT_CUSTOM_AGENT_PROFILE: &str = "coding-agent";
-/// Mirrors `gateway-sanitize::gemini_waf` (no crate edge); shared vectors:
-/// `test/fixtures/gemini-custom-agent-profile-golden.json`.
+/// Mirrors `gateway-sanitize::gemini_waf` (no crate edge).
 const CUSTOM_AGENT_RESERVED_NAMES: &[&str] = &[
     "all",
     "default",
@@ -1685,7 +1666,6 @@ pub(crate) fn classify_gemini_effort(raw: &str) -> GeminiEffortSignal {
         other => match other.parse::<i64>() {
             Ok(0) => GeminiEffortSignal::Disabled,
             Ok(b) if b > 0 => GeminiEffortSignal::Budget(b.min(u32::MAX as i64) as u32),
-            // Negative budgets (including `-1` dynamic auto) and any unrecognized string fall back to `auto`.
             _ => GeminiEffortSignal::Auto,
         },
     }
@@ -1700,8 +1680,6 @@ pub(crate) fn is_non_thinking_gemini_model(model: &str) -> bool {
         || (lower_model.starts_with("gemini-2.0") && !lower_model.contains("thinking"))
 }
 
-/// Canonicalizes `gemini-4-helium` (alias) and case-insensitive `gemini-Helium` / `gemini-4-Helium`
-/// variants (preserving any lowercase suffix such as `-high` / `-xhigh`) to canonical `gemini-helium*`.
 pub fn canonicalize_gemini_helium_model(raw: &str) -> Option<String> {
     let lower = raw.trim().to_ascii_lowercase();
     if lower == "gemini-4-helium" {
@@ -1722,8 +1700,6 @@ pub(crate) fn is_gemini_helium_model(lower_model: &str) -> bool {
         || lower_model.starts_with("gemini-4-helium-")
 }
 
-/// The model name a request for `raw` leaves the gateway with, and the thinking effort its spelling
-/// asks for.
 pub fn normalize_gemini_model_and_effort(raw: &str) -> (String, Option<String>) {
     let mut s = raw.trim();
     if s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"models/") {
@@ -1944,8 +1920,6 @@ fn clean_undefined_value(val: Value, depth: usize) -> Value {
 fn media_to_gemini_part(media: &FlatMedia, is_crag: bool) -> Option<Value> {
     let raw_mime = media.media_type.trim();
     let mime: CompactString = match media.kind {
-        // Audio/video MIME aliases (`mp3`, `audio/mpeg`, `x-m4a`, `mov`, ...) fold onto the
-        // Gemini-supported set so `inlineData` / `fileData` never carries an unknown alias.
         MediaKind::Audio => gateway_ir::normalize_gemini_audio_mime(raw_mime),
         MediaKind::Video => gateway_ir::normalize_gemini_video_mime(raw_mime),
         _ if raw_mime.is_empty() => CompactString::const_new("application/octet-stream"),
@@ -1974,8 +1948,7 @@ fn media_to_gemini_part(media: &FlatMedia, is_crag: bool) -> Option<Value> {
                 return None;
             }
             if is_crag {
-                // CRAGGemini rejects `fileData` (external URI references) outright, so a remote
-                // reference degrades to an explicit text marker instead of a 400 or a silent drop.
+                // CRAGGemini rejects `fileData` outright; degrade remote refs to a text marker instead of 400 or silent drop.
                 return Some(json!({
                     "text": format!(
                         "[Attached {mime} by reference (not fetched by this channel): {url}]"
@@ -2002,22 +1975,48 @@ fn media_to_gemini_part(media: &FlatMedia, is_crag: bool) -> Option<Value> {
             if let Some(fps) = &vm.fps {
                 out.insert("fps".to_owned(), Value::Number(fps.clone()));
             }
+            if let Some(layers) = &vm.content_layers {
+                out.insert(
+                    "contentLayers".to_owned(),
+                    Value::Array(
+                        layers
+                            .iter()
+                            .map(|layer| Value::String(layer.to_string()))
+                            .collect(),
+                    ),
+                );
+            }
             obj.insert("videoMetadata".to_owned(), Value::Object(out));
         }
         if let Some(res) = &media.media_resolution {
             obj.insert("mediaResolution".to_owned(), res.clone());
         }
+        if let Some(options) = &media.media_options {
+            if let Some(value) = &options.document_metadata {
+                obj.insert("documentMetadata".to_owned(), value.clone());
+            }
+            if let Some(value) = &options.spreadsheet_metadata {
+                obj.insert("spreadsheetMetadata".to_owned(), value.clone());
+            }
+            if let Some(value) = &options.audio_metadata {
+                obj.insert("audioMetadata".to_owned(), value.clone());
+            }
+            if let Some(value) = &options.media_processing {
+                obj.insert("mediaProcessing".to_owned(), value.clone());
+            }
+        }
     }
     Some(part)
 }
 
-fn is_pdf_document(media: &FlatMedia) -> bool {
+fn is_native_document(media: &FlatMedia) -> bool {
     media.kind == MediaKind::Document
-        && media
+        && (media
             .media_type
             .split(';')
             .next()
             .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/pdf"))
+            || gateway_proto::wire::is_native_office_document_mime(media.media_type.as_str()))
 }
 
 fn ensure_thought_parts_first(parts: &mut Vec<Value>) {
@@ -2095,7 +2094,6 @@ pub(crate) fn sanitize_gemini_parameters_schema(schema: &Value, depth: usize) ->
                 if let Some(t_str) = v.as_str() {
                     out.insert("type".to_owned(), Value::String(t_str.to_owned()));
                 } else if let Some(arr) = v.as_array() {
-                    // JSON Schema `["string", "null"]` -> `type: "string", nullable: true`
                     let mut primary: Option<String> = None;
                     let mut nullable = false;
                     for item in arr {
@@ -2256,8 +2254,6 @@ fn has_google_search_tool(tools: &[Value]) -> bool {
     })
 }
 
-/// Filters a raw server tool spec to Gemini-allowed tool keys (`ALLOWED_TOOL_KEYS`), returning
-/// `None` if no valid Gemini tool key remains (prevents OpenAI/Anthropic server tools leaking).
 pub(crate) fn filter_gemini_google_tool_spec(raw: &Value) -> Option<Value> {
     let filtered = filter_allowed_keys(raw.clone(), ALLOWED_TOOL_KEYS);
     filtered
@@ -2266,9 +2262,6 @@ pub(crate) fn filter_gemini_google_tool_spec(raw: &Value) -> Option<Value> {
         .then_some(filtered)
 }
 
-/// Maps OpenAI Responses built-in client tools (`local_shell`, `shell`, `apply_patch`,
-/// `computer`, `computer_use_preview`, `tool_search`) to Gemini `functionDeclarations` aligned
-/// with Node `BUILTIN_CLIENT_TOOL_SCHEMAS` (`gemini-convert.mjs:165-247, 2619-2658`).
 pub(crate) fn responses_builtin_client_tool_gemini_decl(
     srv_type: &str,
     tool: &gateway_ir::FlatToolDef,
@@ -2390,8 +2383,6 @@ pub(crate) fn responses_builtin_client_tool_gemini_decl(
     Some(Value::Object(decl))
 }
 
-/// Translates an opaque `OpenAiResponses` built-in client tool call item into
-/// `(call_id, tool_name, args_object)` for Gemini `functionCall` parts (`gemini-convert.mjs:2853-2922`).
 pub(crate) fn responses_builtin_opaque_to_gemini_call(
     payload: &Value,
 ) -> Option<(String, String, Value)> {
@@ -2455,8 +2446,6 @@ pub(crate) fn responses_builtin_opaque_to_gemini_call(
     }
 }
 
-/// Translates an opaque `OpenAiResponses` built-in client tool output item into
-/// `(call_id, tool_name, output_text)` for Gemini `functionResponse` parts (`gemini-convert.mjs:2924-2973`).
 pub(crate) fn responses_builtin_opaque_to_gemini_output(
     payload: &Value,
 ) -> Option<(String, String, String)> {
@@ -2532,7 +2521,6 @@ fn build_gemini_tools(
     for tool in draft.tools() {
         if let Some(srv_type) = tool.server_tool_type.as_deref() {
             if srv_type.eq_ignore_ascii_case("image_generation") {
-                // Mapped to `generationConfig.responseModalities` / `imageConfig` in `build_gemini_generation_config`.
                 continue;
             }
             if srv_type.contains("web_search") || srv_type.contains("google_search") {
@@ -2782,7 +2770,6 @@ fn resolve_gemini_response_format(
                 _ => {}
             }
         }
-        // Backwards compatibility if a caller populated legacy `{ mime_type, schema }`.
         if let Some(mime) = rf
             .get("mime_type")
             .and_then(Value::as_str)
@@ -2910,9 +2897,7 @@ fn build_gemini_generation_config(
                         "Respond with exactly one of the following values, without quotes, Markdown code fences or any other text:\n{}",
                         values.join("\n")
                     ));
-                    // Strip enum MIME/schema from `generationConfig` on CRAGGemini so upgraded
-                    // kernels that also parse `generationConfig.responseMimeType == "text/x.enum"`
-                    // do not append a duplicate enum directive into Layer ② `static_system`.
+                    // Strip enum MIME/schema on CRAGGemini so kernels do not append a duplicate enum directive.
                     cfg.remove("responseMimeType");
                     cfg.remove("responseSchema");
                     cfg.remove("responseJsonSchema");
@@ -2953,7 +2938,6 @@ fn build_gemini_generation_config(
         sanitize_crag_image_generation_fields(&mut cfg);
     }
 
-    // Model-generation thinking config (`thinkingBudget` on 2.5 vs `thinkingLevel` on 3.x/4.x)
     cfg.remove("thinkingConfig");
     cfg.remove("thinking_config");
     let lower_model = base_model.to_ascii_lowercase();
@@ -3004,9 +2988,7 @@ fn resolve_thinking_config(
     is_flash: bool,
 ) -> Option<Value> {
     if use_thinking_level {
-        // Gemini 3.x / 4.x and non-Google partner models on CRAGGemini use `thinkingLevel`
-        // (never `thinkingBudget`, which partner models ignore).
-        // Semantic `auto` (missing or invalid thinking param) defaults to `"medium"` (`DEFAULT_GEMINI_EFFORT`).
+        // Gemini 3.x/4.x and partner models use `thinkingLevel` (partner models ignore `thinkingBudget`).
         let disabled_level = if allow_none_level { "none" } else { "low" };
         match mode {
             ThinkingMode::Disabled => Some(json!({
@@ -3087,8 +3069,6 @@ fn resolve_thinking_config(
             },
         }
     } else {
-        // Gemini 2.5 uses `thinkingBudget` (never `thinkingLevel`).
-        // Semantic `auto` (missing or invalid thinking param) defaults to `8_192` (`medium` policy default).
         match mode {
             ThinkingMode::Disabled => Some(json!({
                 "thinkingBudget": 0,
@@ -3303,7 +3283,6 @@ fn apply_openai_image_generation_tool_to_config(
 }
 
 fn sanitize_crag_image_generation_fields(cfg: &mut Map<String, Value>) {
-    // 1. `responseModalities`: preserve `TEXT`/`IMAGE` array when `"IMAGE"` is present (`direct-client.mjs:262-269`).
     let raw_mods = cfg
         .remove("responseModalities")
         .or_else(|| cfg.remove("response_modalities"));
@@ -3325,7 +3304,6 @@ fn sanitize_crag_image_generation_fields(cfg: &mut Map<String, Value>) {
         }
     }
 
-    // 2. `imageConfig`: allowlist `aspectRatio` and `imageSize` (`direct-client.mjs:270-282`).
     let raw_img = cfg
         .remove("imageConfig")
         .or_else(|| cfg.remove("image_config"));
@@ -3356,7 +3334,6 @@ fn sanitize_crag_image_generation_fields(cfg: &mut Map<String, Value>) {
         }
     }
 
-    // 3. `candidateCount`: preserve `1..=8` iff `responseModalities` or `imageConfig` is present (`direct-client.mjs:283-291`).
     let raw_cand = cfg
         .remove("candidateCount")
         .or_else(|| cfg.remove("candidate_count"));
@@ -3371,7 +3348,6 @@ fn sanitize_crag_image_generation_fields(cfg: &mut Map<String, Value>) {
     }
 }
 
-/// Validates a CRAGGemini `conversation_id` against Node SSOT (`CONV_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/`).
 pub fn is_valid_gemini_conversation_id(raw: &str) -> bool {
     let s = raw.trim();
     let bytes = s.as_bytes();
@@ -3386,9 +3362,7 @@ pub fn is_valid_gemini_conversation_id(raw: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Deterministic per-account CRAGGemini `conversation_id` (`cs_<24hex>`) matching
-/// `src/lib/gemini/scheduler.mjs::scopedConversationId` (`#75 #2`).
-/// Includes `|acct:<account_id>|` so cross-account failover never collides on the same session ID!
+/// Includes `|acct:<account_id>|` so cross-account failover never collides on the same session ID.
 pub fn derive_scoped_gemini_conversation_id(
     owner_scope: Option<&str>,
     pool_id: Option<&str>,
@@ -3406,10 +3380,7 @@ pub fn derive_scoped_gemini_conversation_id(
     )
 }
 
-/// Reset-generation-aware variant of [`derive_scoped_gemini_conversation_id`].
-/// When `reset_generation == 0`, output is byte-identical to [`derive_scoped_gemini_conversation_id`];
-/// when `reset_generation > 0`, appends `:rg<gen>` so reset/switched sessions never collide with
-/// stale CRAGGemini native sessions upon returning to a previously visited account.
+/// Byte-identical to `derive_scoped_gemini_conversation_id` when `reset_generation == 0`; appends `:rg<gen>` otherwise.
 pub fn derive_scoped_gemini_conversation_id_with_reset(
     owner_scope: Option<&str>,
     pool_id: Option<&str>,
@@ -3440,7 +3411,6 @@ pub fn derive_scoped_gemini_conversation_id_with_reset(
     format!("cs_{}", &digest_hex[..24])
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 hex digest (zero external crate dependency).
 fn sha256_hex_string(input: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -3525,12 +3495,6 @@ fn sha256_hex_string(input: &[u8]) -> String {
     hex
 }
 
-// ============================================================================
-// Upstream Event Decoder (`GeminiUpstreamEventDecoder`)
-// ============================================================================
-
-/// Provider-result / continuation telemetry captured from CRAGGemini response headers,
-/// `event: kin_provider_result` frames, inline `craggeminiMeta`, and native `modelVersion`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GeminiProviderResultMeta {
     pub conversation_id: Option<String>,
@@ -3540,7 +3504,6 @@ pub struct GeminiProviderResultMeta {
     pub response_id: Option<String>,
 }
 
-/// Observed Gemini `functionCall` emitted by upstream on this turn (for tool-continuation tracking).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeminiObservedToolCall {
     pub call_id: String,
@@ -3584,6 +3547,7 @@ pub struct GeminiUpstreamEventDecoder {
     saw_finish_reason: bool,
     saw_terminal_error: bool,
     pending_finish_reason: Option<String>,
+    last_raw_finish_reason: Option<String>,
     emitted_stop: bool,
     cum_prompt_tokens: u64,
     cum_candidates_tokens: u64,
@@ -3674,12 +3638,14 @@ impl GeminiUpstreamEventDecoder {
         self.last_error_json.as_deref()
     }
 
+    pub fn last_raw_finish_reason(&self) -> Option<&str> {
+        self.last_raw_finish_reason.as_deref()
+    }
+
     pub fn observed_tool_calls(&self) -> &[GeminiObservedToolCall] {
         &self.observed_tool_calls
     }
 
-    /// Captures CRAGGemini provider-result telemetry from HTTP response headers
-    /// (`x-kin-provider-result` JSON and `x-craggemini-conversation-id`).
     pub fn observe_response_headers(&mut self, headers: &HeaderMap) {
         if let Some(raw) = headers
             .get("x-kin-provider-result")
@@ -3850,8 +3816,6 @@ impl GeminiUpstreamEventDecoder {
             return Ok(());
         }
 
-        // 1. Upstream error frame check (supports both Google `{"error":{"code":429,...}}`
-        //    and CRAGGemini RawEnvelope `{"code":"gemini_quota_exhausted","error":"...","status":429,"upstream_status":429,"message":"..."}`)
         if event_hint == Some("error") || chunk.get("error").is_some_and(|e| !e.is_null()) {
             let err_val = chunk
                 .get("error")
@@ -3875,8 +3839,7 @@ impl GeminiUpstreamEventDecoder {
                     .get("cooldown_fast_fail")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-            // Preserve exempt local/worker 429 codes (parity with `gateway_risk::is_gemini_non_ban_429_code`)
-            // even when an object-shaped `error` also carries a generic `status`/`type`.
+            // Preserve exempt local/worker 429 codes even when an object error also carries a generic status/type.
             let exempt_code = [
                 err_val.get("code"),
                 err_val.get("upstream_code"),
@@ -3950,7 +3913,6 @@ impl GeminiUpstreamEventDecoder {
             return Ok(());
         }
 
-        // 2. Provider telemetry frame (`kin_provider_result`)
         if event_hint == Some("kin_provider_result") {
             if let Some(obj) = chunk.as_object() {
                 self.merge_provider_result_object(obj);
@@ -3967,7 +3929,6 @@ impl GeminiUpstreamEventDecoder {
             return Ok(());
         }
 
-        // Capture native Gemini upstream evidence (`modelVersion` / `responseId`) for #2435 drain guard.
         if let Some(mv) = chunk
             .get("modelVersion")
             .and_then(Value::as_str)
@@ -3987,7 +3948,6 @@ impl GeminiUpstreamEventDecoder {
             }
         }
 
-        // 3. Candidate parts & grounding
         let mut frame_finish_reason: Option<String> = None;
         if let Some(cands) = chunk.get("candidates").and_then(Value::as_array) {
             if cands.is_empty() {
@@ -4043,7 +4003,6 @@ impl GeminiUpstreamEventDecoder {
                 }
             }
 
-            // Preserve generated `inlineData` images returned across additional candidates (`candidateCount > 1`).
             for extra_cand in cands.iter().skip(1) {
                 if let Some(parts) = extra_cand
                     .get("content")
@@ -4061,7 +4020,6 @@ impl GeminiUpstreamEventDecoder {
             }
         }
 
-        // 4. `usageMetadata` / `usage_metadata` (#22 Rule 6: `input_tokens = promptTokenCount - cachedContentTokenCount`)
         if let Some(usage_obj) = chunk
             .get("usageMetadata")
             .or_else(|| chunk.get("usage_metadata"))
@@ -4072,10 +4030,10 @@ impl GeminiUpstreamEventDecoder {
             self.emit_normalized_usage(usage_obj, out);
         }
 
-        // 5. Defer `finishReason` -> canonical `FlatStreamEvent::Stop` until `[DONE]` or `finish()`
-        //    so any trailing usage-only `usageMetadata` frame precedes `Stop` for downstream encoders.
+        // Defer `Stop` until `[DONE]`/`finish()` so trailing usage-only frames precede `Stop`.
         if let Some(fr) = frame_finish_reason {
             self.saw_finish_reason = true;
+            self.last_raw_finish_reason = Some(fr.clone());
             if !self.emitted_stop {
                 self.pending_finish_reason = Some(fr);
             }
@@ -4108,7 +4066,6 @@ impl GeminiUpstreamEventDecoder {
 
         let is_thought = obj.get("thought").and_then(Value::as_bool) == Some(true);
 
-        // Case 1: Explicit `thought: true` part
         if is_thought {
             self.active_text_idx = None;
             let idx = match self.active_thinking_idx {
@@ -4140,7 +4097,6 @@ impl GeminiUpstreamEventDecoder {
             return;
         }
 
-        // Case 2: `functionCall`
         if let Some(fc) = obj.get("functionCall").and_then(Value::as_object) {
             self.active_thinking_idx = None;
             self.active_text_idx = None;
@@ -4232,7 +4188,6 @@ impl GeminiUpstreamEventDecoder {
             return;
         }
 
-        // Case 3: `inlineData` / `inline_data` media output
         if let Some(inline) = obj
             .get("inlineData")
             .or_else(|| obj.get("inline_data"))
@@ -4262,6 +4217,7 @@ impl GeminiUpstreamEventDecoder {
                             citations: None,
                             video_metadata: None,
                             media_resolution: None,
+                            media_options: None,
                         },
                     });
                 }
@@ -4269,7 +4225,6 @@ impl GeminiUpstreamEventDecoder {
             return;
         }
 
-        // Case 4: `executableCode` / `codeExecutionResult`
         if let Some(exec) = obj.get("executableCode").and_then(Value::as_object) {
             self.active_thinking_idx = None;
             let lang = exec
@@ -4316,7 +4271,6 @@ impl GeminiUpstreamEventDecoder {
             return;
         }
 
-        // Case 5: Regular `text` or trailing signature part
         let text_str = obj.get("text").and_then(Value::as_str).unwrap_or("");
         if text_str.is_empty() && sig.is_some() && self.active_thinking_idx.is_some() {
             let t_idx = self.active_thinking_idx.unwrap();
@@ -4403,12 +4357,8 @@ impl GeminiUpstreamEventDecoder {
         self.emit_cumulative_usage(out);
     }
 
-    /// Normalizes CRAGGemini `event: kin_provider_result` `usage` payloads into the decoder's
-    /// cumulative Gemini coordinates without double-counting thinking tokens or double-subtracting
-    /// cached input tokens:
-    /// - `input_tokens` is UNCACHED input (`promptTokenCount - cachedContentTokenCount`)
-    /// - `output_tokens` is TOTAL output INCLUDING thoughts (`candidatesTokenCount + thoughtsTokenCount`)
-    /// - `thinking_tokens` / `reasoning_tokens` is the thinking subset already included in `output_tokens`
+    /// Normalizes `kin_provider_result` usage without double-counting thoughts or double-subtracting cache:
+    /// `input_tokens` is uncached; `output_tokens` includes `thinking_tokens`.
     fn emit_provider_result_usage(
         &mut self,
         usage_obj: &Map<String, Value>,
@@ -4485,7 +4435,7 @@ impl GeminiUpstreamEventDecoder {
             self.cum_cached_tokens
         };
         let effective_cached = self.cum_cached_tokens.min(prompt_raw);
-        // #22 Rule 6: `input_tokens = PromptTokens - cachedContentTokenCount`
+        // `input_tokens = promptTokenCount - cachedContentTokenCount` (uncached input).
         let input_tokens = prompt_raw.saturating_sub(effective_cached);
 
         out.push(FlatStreamEvent::Usage(FlatUsage {
@@ -4584,10 +4534,7 @@ impl GeminiUpstreamEventDecoder {
     }
 }
 
-/// `{"candidates":[{"content":{"role":"model","parts":[]},"index":0}]}` (the `?alt=sse`
-/// keepalive frame, `gateway_proto::GEMINI_SSE_KEEPALIVE_FRAME`): only candidates with no parts,
-/// finish reason or other fields, and nothing else at the top level. It must not open the message
-/// (which would lose the real `responseId` / `modelVersion` of the first content chunk).
+/// Matches `?alt=sse` empty keepalive frames; must not open the message or lose real `responseId`/`modelVersion`.
 fn is_empty_candidate_heartbeat(chunk: &Value) -> bool {
     let Some(obj) = chunk.as_object() else {
         return false;
@@ -4642,8 +4589,6 @@ impl UpstreamEventDecoder for GeminiUpstreamEventDecoder {
             return Ok(());
         }
 
-        // Support raw SSE line blocks (`event: ...\ndata: {...}`) if passed unparsed, as well as
-        // pre-extracted `data` payloads (both SSE JSON objects and JSON Array chunks).
         if self.json_stream_buf.is_empty()
             && (trimmed.starts_with("data:") || trimmed.starts_with("event:"))
         {
@@ -4671,7 +4616,6 @@ impl UpstreamEventDecoder for GeminiUpstreamEventDecoder {
             return Ok(());
         }
 
-        // Fast typed single-part text/thought delta path: avoids json_stream_buf copy + Value DOM.
         if self.json_stream_buf.is_empty()
             && !matches!(event, Some("kin_provider_result" | "kin_prompt_mask"))
             && self.prompt_audit.as_ref().is_none_or(|a| a.steps > 0)

@@ -1,21 +1,5 @@
-//! Stop and destroy of a slot container over [`DockerApi`].
-//!
-//! * Stop — port of `stopVmRuntime` (`vm/vm-runtime.mjs:2446`): missing
-//!   container = already absent; any other inspect failure is an error; the
-//!   restart policy goes to `no` first (a stopped slot must not be revived by
-//!   Docker); a stopped container is left alone; otherwise `stop -t 30` for a
-//!   KVM runner (record or `kin.vm.runtime=kvm` label), `-t 3` for Docker.
-//! * Destroy — port of `confirmVmTeardown` (:2392) with the Engine API: the
-//!   container is gone only when inspect answers **404**; the removal is by
-//!   the full 64-hex ID (a same-named container created meanwhile is not
-//!   touched); a daemon that cannot be reached is an error, never "removed".
-//!   Node's unconfirmed path (`destroyVmRuntime` without
-//!   `requireConfirmation`, :2432-2443) treats *any* inspect failure as
-//!   "absent"; Rust has no such path (DIFFERENCES.md D12).
-//! * Delete = bin entry prepared (same filesystem proven, nothing moved) →
-//!   destroy (confirmed) → move `vms/<id>.json` + `vms/<id>/` into the recycle
-//!   bin ([`crate::trash::SlotTrash`], 24 h, all or nothing) — the directory is
-//!   never moved while the container may still be running on it.
+//! Destroy confirms removal only on inspect 404 and removes by full 64-hex container ID
+//! so a newly created same-named container is never touched; unreachable daemon is an error.
 
 use crate::docker_api::{DockerApi, DockerError, UpdateRequest};
 use crate::interfaces::Destroyed;
@@ -25,7 +9,6 @@ use crate::naming::{InspectInfo, container_name};
 use crate::state::{STOP_GRACE_DOCKER_SECS, STOP_GRACE_KVM_SECS};
 use crate::trash::{SlotTrash, TrashEntry, TrashError, TrashReason};
 
-/// `docker stop -t` grace: KVM when the record or the live container says so.
 pub fn stop_grace(vm: &JsValue, live_runtime_label: Option<&str>) -> u32 {
     if is_kvm_runtime(vm) || live_runtime_label == Some("kvm") {
         STOP_GRACE_KVM_SECS
@@ -34,16 +17,12 @@ pub fn stop_grace(vm: &JsValue, live_runtime_label: Option<&str>) -> u32 {
     }
 }
 
-/// What stopping an inspected container takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StopPlan {
-    /// `docker update --restart no` first (policy differs from `no`).
     pub set_restart_no: bool,
-    /// `None` = already stopped (no stop call).
     pub stop_grace: Option<u32>,
 }
 
-/// Pure part of `stopVmRuntime` for a found container.
 pub fn plan_stop(vm: &JsValue, info: &InspectInfo) -> StopPlan {
     StopPlan {
         set_restart_no: info.restart_policy.as_deref() != Some("no"),
@@ -71,7 +50,6 @@ pub enum StopError {
     Stop(DockerError),
 }
 
-/// Stop a slot container (`stopVmRuntime`).
 pub async fn stop_slot<D: DockerApi>(api: &D, vm: &JsValue) -> Result<StopOutcome, StopError> {
     let id = str_or_empty(vm.get("id"));
     if id.is_empty() {
@@ -110,7 +88,6 @@ pub async fn stop_slot<D: DockerApi>(api: &D, vm: &JsValue) -> Result<StopOutcom
     }
 }
 
-/// `vm_teardown_unconfirmed`: the container may still exist.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TeardownError {
     #[error("vm id required")]
@@ -128,7 +105,6 @@ fn is_full_container_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Remove the slot container and confirm it is gone (`confirmVmTeardown`).
 pub async fn destroy_slot<D: DockerApi>(api: &D, vm: &JsValue) -> Result<Destroyed, TeardownError> {
     let id = str_or_empty(vm.get("id"));
     if id.is_empty() {
@@ -150,7 +126,6 @@ pub async fn destroy_slot<D: DockerApi>(api: &D, vm: &JsValue) -> Result<Destroy
         )));
     }
     match api.remove(&found.id, true).await {
-        // `rm -f` of an id that vanished meanwhile: confirmed below like any other.
         Ok(()) | Err(DockerError::NotFound) => {}
         Err(e) => return Err(TeardownError::Unconfirmed(format!("rm: {e}"))),
     }
@@ -163,9 +138,7 @@ pub async fn destroy_slot<D: DockerApi>(api: &D, vm: &JsValue) -> Result<Destroy
     }
 }
 
-/// Delete: the bin entry is prepared first (a bin on another filesystem refuses before the
-/// container is touched), then the confirmed destroy, then the slot files go to the recycle bin
-/// (all or nothing).
+/// Prepare trash entry first (proving same filesystem) before destroying container and moving files.
 pub async fn destroy_and_trash<D: DockerApi>(
     api: &D,
     trash: &SlotTrash,

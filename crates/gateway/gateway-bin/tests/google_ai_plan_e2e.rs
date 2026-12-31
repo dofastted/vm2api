@@ -1,9 +1,3 @@
-//! End-to-End Integration Tests for Rust Google AI Plan (`pi` protocol / Google Interactions):
-//! - Standalone public access point (`/v1/google-ai-plan/*`, `/v1beta/interactions:createPerUserQuota`)
-//! - Multi-protocol translation (Anthropic Messages, OpenAI Chat, OpenAI Responses, Gemini, native Interactions)
-//! - Per-account dual-transport switching (`google_ai_plan` vs `craggemini`) & same-account `auto_fallback`
-//! - Native Rust panel management APIs (`/api/panel/gemini/google-ai-plan/*`) + admin auth + secret masking
-
 mod google_ai_plan;
 
 #[tokio::test]

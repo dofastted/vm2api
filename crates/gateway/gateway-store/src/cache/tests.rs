@@ -14,7 +14,6 @@ fn extract_prefixes_and_epoch_tag_match_node_format() {
     assert_eq!(cache.compute_epoch_tag_local("apikey:auth:abc", &[]), "");
     cache.invalidate_prefixes(&["apikey:".to_string()], Some("test"));
     let tag = cache.compute_epoch_tag_local("apikey:auth:abc", &[]);
-    // sha1("apikey:=1")[..10]
     let expected = &sha1_hex(b"apikey:=1")[..10];
     assert_eq!(tag, expected);
 }
@@ -29,7 +28,6 @@ fn remote_invalidation_ignores_self_origin_and_updates_epochs() {
     );
     cache.set_neg_cached("badhash", Duration::from_secs(60));
 
-    // Self-origin message must be ignored.
     let self_msg = serde_json::json!({
         "origin": cache.instance_id(),
         "prefixes": ["apikey:"],
@@ -40,7 +38,6 @@ fn remote_invalidation_ignores_self_origin_and_updates_epochs() {
     assert_eq!(cache.apply_remote_invalidation(&self_msg), 0);
     assert!(cache.get_l1_raw("apikey:auth:abc").is_some());
 
-    // Remote message must clear L1, clear neg cache, and sync epoch.
     let remote_msg = serde_json::json!({
         "origin": "node-peer-1",
         "prefixes": ["apikey:"],
@@ -137,7 +134,6 @@ async fn p1_logical_operations_are_distinct_even_with_a_shared_circuit() {
 
 #[test]
 fn dual_redis_aliases_when_state_unset_or_equivalent_and_isolates_circuits_when_distinct() {
-    // 1. Unset / empty / equivalent state URL -> zero separate slot, shared circuit breaker.
     let unset = GatewayCache::new(GatewayCacheConfig {
         redis_url: Some("redis://127.0.0.1:6379/0".to_string()),
         redis_state_url: None,
@@ -168,7 +164,6 @@ fn dual_redis_aliases_when_state_unset_or_equivalent_and_isolates_circuits_when_
     });
     assert!(!empty_state.has_separate_state_redis());
 
-    // 2. Distinct port or DB index -> separate state slot with independent circuit breaker.
     let split_db = GatewayCache::new(GatewayCacheConfig {
         redis_url: Some("redis://127.0.0.1:6379/0".to_string()),
         redis_state_url: Some("redis://127.0.0.1:6379/1".to_string()),
@@ -203,7 +198,6 @@ fn dual_redis_aliases_when_state_unset_or_equivalent_and_isolates_circuits_when_
     split.record_state_l2_success();
     assert!(!split.is_state_redis_circuit_open());
 
-    // 3. State-only URL without primary cache URL -> cache unconfigured, state configured.
     let state_only = GatewayCache::new(GatewayCacheConfig {
         redis_url: None,
         redis_state_url: Some("redis://127.0.0.1:6380/0".to_string()),
@@ -242,10 +236,8 @@ async fn rediss_url_equivalence_and_rustls_client_hello_handshake() {
         client.get_multiplexed_async_connection(),
     )
     .await;
-    // Peer closes after reading ClientHello so connection must fail, NOT silently downgrade to plaintext
     assert!(!matches!(conn_res, Ok(Ok(_))));
     let prefix = server_task.await.unwrap();
-    // TLS record layer: ContentType=Handshake(0x16), LegacyVersion=TLS1.0+(0x03)
     assert_eq!(prefix[0], 0x16, "rediss:// must initiate TLS ClientHello");
     assert_eq!(
         prefix[1], 0x03,
@@ -262,7 +254,6 @@ async fn l1_invalidation_gate_blocks_stale_backfill_and_re_evicts_after_del() {
         Duration::from_secs(30),
     );
 
-    // 1. Holding `l1_invalidation_gate` during simulated remote invalidation serializes with backfill.
     let ep_before = cache.invalidate_epoch();
     let remote_msg = serde_json::json!({
         "origin": "peer-worker",
@@ -274,7 +265,6 @@ async fn l1_invalidation_gate_blocks_stale_backfill_and_re_evicts_after_del() {
     .to_string();
     assert!(cache.apply_remote_invalidation(&remote_msg) >= 1);
     assert!(cache.get_l1::<String>("apikey:auth:h1").is_none());
-    // Simulated stale writer attempting `set_checked_if_epoch` with old epoch MUST NOT repopulate L1.
     assert!(
         !cache
             .set_checked_if_epoch(
@@ -289,7 +279,6 @@ async fn l1_invalidation_gate_blocks_stale_backfill_and_re_evicts_after_del() {
     );
     assert!(cache.get_l1::<String>("apikey:auth:h1").is_none());
 
-    // 2. `invalidate_key_checked` re-evicts L1 cleanly.
     cache.set_l1(
         "apikey:auth:h1",
         &"stale-again".to_string(),
@@ -305,7 +294,6 @@ fn bounded_key_write_seq_tracks_overflow_and_compacts_hot_keys() {
     let snap_absent = tracker.snapshot("dash:absent");
     assert!(tracker.is_unchanged("dash:absent", snap_absent.0, snap_absent.1));
 
-    // Repeated writes to one hot key must compact tombstones and stay bounded.
     for _ in 0..500 {
         tracker.record("dash:hot");
     }
@@ -313,7 +301,6 @@ fn bounded_key_write_seq_tracks_overflow_and_compacts_hot_keys() {
     assert!(tracker.order.len() <= 128);
     assert!(tracker.is_unchanged("dash:absent", snap_absent.0, snap_absent.1));
 
-    // Recording a write to `dash:absent` and overflowing >64 distinct keys updates evicted_watermark.
     let snap_before = tracker.snapshot("dash:target");
     tracker.record("dash:target");
     assert!(!tracker.is_unchanged("dash:target", snap_before.0, snap_before.1));
@@ -427,7 +414,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
     assert!(ver_before.is_some());
     let ep_before = cache.invalidate_epoch();
 
-    // 1. Exact-key invalidation bumps key gen and rejects stale backfill.
     assert!(cache.invalidate_key_checked(key, &[]).await);
     assert_ne!(cache.read_key_gen(key).await, gen_before);
 
@@ -451,7 +437,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
             .is_none()
     );
 
-    // 2. Prefix invalidation bumps prefix epoch and rejects stale backfill even via peer worker.
     let key2 = "apikey:auth:gen_race_2";
     let ver2_before = cache
         .read_key_version(key2, &["apikey:", "apikey:auth:"])
@@ -481,8 +466,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
             .is_none()
     );
 
-    // 3. Stale-epoch invalidate Lua aborts (-1) and preserves current-epoch Redis entry;
-    // invalidate_key_checked refreshes epochs via read_key_version so stale local epochs cannot miss current entry.
     let key3 = "apikey:auth:gen_race_3";
     let stale_ver3 = cache
         .read_key_version(key3, &["apikey:", "apikey:auth:"])
@@ -510,7 +493,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         .await;
     assert_eq!(wrote3, CheckedSetOutcome::Written);
 
-    // Attempt INVALIDATE_KEY_WITH_GEN_LUA with stale expected epochs -> must return -1 and preserve cur_ver3.rkey.
     let mut raw_conn = cache.redis_connection().expect("redis conn");
     let script = invalidate_key_with_gen_script();
     let mut inv = script.key(cache.gen_redis_key(key3));
@@ -533,7 +515,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         "current-epoch entry must remain intact after aborted stale-epoch invalidate"
     );
 
-    // Even if local cache.epochs lags behind Redis (epoch=0), invalidate_key_checked refreshes via read_key_version and deletes current-epoch key.
     cache.epochs.clear();
     assert!(
         cache
@@ -547,7 +528,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
             .is_none()
     );
 
-    // 4a. Delayed MGET across epochless remote invalidation preserves `synced_at == None`.
     let _seed_ver = cache
         .read_key_version("apikey:auth:mono_seed", &["apikey:", "apikey:auth:"])
         .await
@@ -580,7 +560,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         "delayed MGET across epochless remote invalidation must keep synced_at == None"
     );
 
-    // 4b. Delayed MGET across remote invalidation with higher epoch does not roll back `cache.epochs` or peer `synced_at`.
     let mut peer_synced_at: Option<Instant> = None;
     let mono_ver = cache_ref
         .read_key_version_with_hook("apikey:auth:mono_1", &["apikey:", "apikey:auth:"], || {
@@ -618,7 +597,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
     );
     cache.epochs.remove("apikey:");
 
-    // 4c. Speculative offline prefix bump reconciles to live Redis epoch after recovery.
     let spec_key = "apikey:auth:spec_rec_rust";
     let spec_ver = cache
         .read_key_version(spec_key, &["apikey:", "apikey:auth:"])
@@ -654,7 +632,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         Some((live_ep_before, Some(live_ep_before + 1), false, true)),
         "local-only prefix bump must keep confirmed_epoch and store speculative_epoch with synced_at == None"
     );
-    // 4d. Delayed peer notification cannot roll back confirmed_epoch while speculative bump is active.
     let _ = cache.apply_remote_invalidation(
         r#"{"origin":"late-peer-r14","prefixes":["apikey:"],"epochs":{"apikey:":1}}"#,
     );
@@ -683,7 +660,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         Some((live_ep_before, None))
     );
 
-    // 5. Guarded set never publishes unverified entry into L1 when Redis rejects or is unavailable.
     let guard_key = "apikey:auth:guard_l1_only_after_ok";
     let none_outcome = cache
         .set_checked_if_epoch_and_gen(
@@ -713,8 +689,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
     assert_eq!(stale_outcome, CheckedSetOutcome::StaleGeneration);
     assert!(cache.get_l1::<String>(key3).is_none());
 
-    // 5b. Guarded set keeps L1 empty while SET_IF_GEN_LUA is pending, rejects before_eval invalidation with StaleGeneration,
-    // and fences after_eval failed-DEL bypass_l2_keys via persistent pending_key_invalidations.
     let pend_hook_key = "apikey:auth:pend_hook_k";
     let pend_hook_ver = cache
         .read_key_version(pend_hook_key, &["apikey:", "apikey:auth:"])
@@ -804,7 +778,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         "post-EVAL bypass_l2_keys must flush pending_key_invalidations and clean L2 entry"
     );
 
-    // 6. Real Redis -1 retry success (1 mismatch -> attempt 2 succeeds) & 3-attempt exhaustion.
     let retry_ok_key = "apikey:auth:hook_retry_ok";
     let ep_key_name = cache.epoch_redis_key("apikey:");
     let mut hook_attempts_a = 0usize;
@@ -908,7 +881,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         "every aborted -1 attempt must preserve the live Redis key as pure JSON"
     );
 
-    // 7. Live Redis open-breaker (!has_redis() on usable connection) fails open to L1 and flushes pending offline prefix bump on recovery.
     let live_breaker = GatewayCache::connect(GatewayCacheConfig {
         redis_url: Some(redis_url.clone()),
         key_prefix: format!("vm2test:livebrk:{}:", uuid::Uuid::new_v4().simple()),
@@ -940,7 +912,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
     );
     live_breaker.delete_l1("dash:rust_off_r14");
 
-    // Trip breaker from usable Redis connection -> suppresses has_redis() and redis_connection().
     live_breaker.record_l2_error();
     live_breaker.record_l2_error();
     assert!(live_breaker.is_redis_circuit_open());
@@ -984,7 +955,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
             .is_none()
     );
 
-    // Offline prefix invalidation records pending_redis_bump = true without bumping confirmed_epoch.
     let (_rm_off, l2_off_ok) = live_breaker
         .invalidate_prefixes_async_checked(&["dash:".to_string()], Some("off_mut_r14"))
         .await;
@@ -998,7 +968,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         Some((0, Some(1), true))
     );
 
-    // Once breaker cooldown elapses, post-recovery lookup flushes INCR to Redis and does NOT revive old L2 entry.
     tokio::time::sleep(Duration::from_millis(160)).await;
     assert!(live_breaker.redis_connection().is_some());
     assert!(
@@ -1017,7 +986,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         Some((1, None, false))
     );
 
-    // 7b. Isolated exact-only bypass_l2_keys (no prefix bump) AND peer non-apikey prefix remote bypass_all_l2.
     let peer_cfg = GatewayCacheConfig {
         redis_url: Some(redis_url.clone()),
         key_prefix: live_breaker.key_prefix.clone(),
@@ -1162,7 +1130,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
             .is_some_and(|e| !e.pending_redis_bump && e.confirmed_epoch >= 2)
     );
 
-    // 7c. Concurrent second offline invalidation during flush INCR #1 preserves pending_redis_bump and flushes INCR #2.
     live_breaker.record_l2_error();
     live_breaker.record_l2_error();
     assert!(!live_breaker.has_redis());
@@ -1229,7 +1196,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
             .is_some_and(|e| !e.pending_redis_bump && e.confirmed_epoch > ep_conf)
     );
 
-    // 7d. Exact-only bypass_l2_keys arriving between flush_pending_prefix_bumps and L2 read must miss and not backfill L1.
     peer_cache
         .set(
             "dash:inflight_skip_r16",
@@ -1279,7 +1245,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
             .is_none()
     );
 
-    // 7e. Partial payload.epochs must reset synced_at on listed prefixes omitted from payload.epochs.
     let partial_cfg = GatewayCacheConfig {
         redis_url: Some(redis_url.clone()),
         key_prefix: format!("vm2test:partial:{}:", uuid::Uuid::new_v4().simple()),
@@ -1377,7 +1342,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         "partial_peer.get must resync dash: epoch from Redis and miss stale L2"
     );
 
-    // 7f. Late completion of older seq 1 after seq 2 already completed must not re-arm pending_redis_bump or evict L1.
     live_breaker.record_l2_error();
     live_breaker.record_l2_error();
     let (_, ok_rev_off) = live_breaker
@@ -1419,7 +1383,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         "late seq 1 must not evict fresh L1 written after seq 2 completed"
     );
 
-    // 7f-b. Combined: late non-advancing seq 1 completion after partial-epoch synced_at = None must preserve None.
     let combo_cfg = GatewayCacheConfig {
         redis_url: Some(redis_url.clone()),
         key_prefix: format!("vm2test:combo:{}:", uuid::Uuid::new_v4().simple()),
@@ -1504,7 +1467,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         "combo get must run MGET (to epoch 4) and miss stale epoch-3 entry"
     );
 
-    // 7g. Atomic conditional expiry cleanup in is_key_l2_skipped AND failed epoch MGET fails closed to L2 miss.
     combo_peer
         .set(
             "dash:renew_skip_r17",
@@ -1596,7 +1558,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         "failed epoch refresh MGET must fail set_checked L2 write cleanly"
     );
 
-    // 7f-c. Concurrent flushes sharing the same pending_bump_seq: late Flush B after Flush A + partial invalidation must preserve synced_at = None.
     let same_seq_cfg = GatewayCacheConfig {
         redis_url: Some(redis_url.clone()),
         key_prefix: format!("vm2test:sameseq:{}:", uuid::Uuid::new_v4().simple()),
@@ -1683,7 +1644,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         "same_seq_peer get must refresh epoch 27 via MGET and miss epoch-26 entry"
     );
 
-    // 7h. set_checked rejects concurrent prefix invalidation during flush await and rejects exact-skipped keys.
     let mut hook_set_conn = same_seq_peer.redis_connection().expect("hook set conn");
     let hook_set_ref = &same_seq_peer;
     let set_aborted = same_seq_peer
@@ -1754,9 +1714,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
             .is_none()
     );
 
-    // 7i. Round-20: per-key L1 write ownership across self-bump flush and failed flush cleanup.
-    // Case 1: Concurrent newer set B completes while set A pauses after Redis SET following a self-bump flush;
-    // set A must NOT overwrite B's newer L1 value when A restores L1.
     same_seq_peer.invalidate_prefix_local("dash:", true);
     let race_key = "dash:r20_owner_race";
     let peer_ref_r20 = &same_seq_peer;
@@ -1793,7 +1750,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         "active_set_owners must return to empty after concurrent sets finish"
     );
 
-    // Case 2: Solo self-bump flush restore still repopulates L1 when uncontested.
     same_seq_peer.invalidate_prefix_local("dash:", true);
     assert!(
         same_seq_peer
@@ -1813,7 +1769,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
     );
     assert!(same_seq_peer.active_set_owners.is_empty());
 
-    // Case 3: Failed flush when a global bypass arrives during flush await must evict the rejected entry.
     same_seq_peer.invalidate_prefix_local("dash:", true);
     same_seq_peer
         .fail_next_prefix_flush
@@ -1848,7 +1803,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         "rejected speculative L1 entry must be evicted when global bypass arrives during failed flush"
     );
 
-    // Case 4: Failed flush cleanup must NOT evict a newer owner's L1 entry.
     same_seq_peer.invalidate_prefix_local("dash:", true);
     same_seq_peer
         .fail_next_prefix_flush
@@ -1891,8 +1845,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
     );
     assert!(same_seq_peer.active_set_owners.is_empty());
 
-    // Case 5 (Round-21): Post-SET unrelated invalidation + concurrent newer write B ("newer-B" != "older-A")
-    // must keep B in both L1 and Redis.
     let post_race_key = "dash:r21_post_set_race";
     let peer_r21_a = &same_seq_peer;
     let post_race_ok = same_seq_peer
@@ -1945,8 +1897,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         .expect("redis get post_race_key");
     assert_eq!(post_race_redis.as_deref(), Some("\"newer-B\""));
 
-    // Case 6 (Round-21): Post-SET unrelated invalidation + concurrent newer write B with identical payload
-    // must also keep B in both L1 and Redis.
     let post_same_key = "dash:r21_post_set_same";
     let peer_r21_same = &same_seq_peer;
     let post_same_ok = same_seq_peer
@@ -1999,8 +1949,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         .expect("redis get post_same_key");
     assert_eq!(post_same_redis.as_deref(), Some("\"same-val\""));
 
-    // Case 7 (Round-21/24): Post-SET solo bypass_all_l2 invalidation clears own L1, bumps global_bypass_seq,
-    // and causes subsequent read (even after l2_skip_all_until expires) to flush epoch INCR and miss.
     let post_solo_key = "dash:r21_post_set_solo";
     let peer_r21_solo = &same_seq_peer;
     let post_solo_ok = same_seq_peer
@@ -2044,7 +1992,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
     );
     assert!(same_seq_peer.active_set_owners.is_empty());
 
-    // Case 8 (Round-22/24): Cross-replica identical-bytes write B after A aborts must preserve B in Redis & B's L1 as pure JSON.
     let replica_b = GatewayCache::connect(GatewayCacheConfig {
         redis_url: Some(redis_url.clone()),
         key_prefix: same_seq_peer.key_prefix.clone(),
@@ -2104,8 +2051,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         .expect("redis get xrep_key");
     assert_eq!(xrep_redis.as_deref(), Some("\"same-cross-replica\""));
 
-    // Case 9 (Round-24): Unguarded set_checked uses SET_IF_GEN_LUA; concurrent exact-key invalidate
-    // before EVAL returns StaleGeneration (0) so zero stale bytes ever land in Redis or L1.
     let r24_pre_key = "dash:r24_pre_eval_inv";
     let rep_b_c9 = &replica_b;
     let pre_eval_ok = same_seq_peer
@@ -2143,9 +2088,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
     assert!(r24_pre_redis.is_none());
     assert!(same_seq_peer.active_set_owners.is_empty());
 
-    // Case 10 (Round-24): Persistent pending_key_invalidations survives l2_skip_keys_until expiry and reconnect;
-    // once Redis recovers, first get() flushes INVALIDATE_KEY_WITH_GEN_LUA, deletes stale L2, bumps gen:key,
-    // and blocks delayed stale SET_IF_GEN_LUA.
     let persist_cache = GatewayCache::connect(GatewayCacheConfig {
         redis_url: Some(redis_url.clone()),
         key_prefix: format!("vm2test:r24pend:{}:", uuid::Uuid::new_v4().simple()),
@@ -2178,7 +2120,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
     })
     .to_string();
     persist_cache.apply_remote_invalidation(&byp_msg_c10);
-    // Simulate skip TTL expiry AND reconnect L1 wipe while pending_key_invalidations must remain intact.
     persist_cache.l2_skip_keys_until.clear();
     persist_cache.invalidate_all_after_reconnect("test_reconnect_keeps_pending_key");
     persist_cache.set_l1(
@@ -2190,7 +2131,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         persist_cache.get_l1::<String>(r24_pend_key).is_none(),
         "get_l1 must stay suppressed after reconnect/TTL expiry while pending_key_invalidations holds key"
     );
-    // Simulate Redis circuit open: get() must still fail closed.
     for _ in 0..DEFAULT_CIRCUIT_FAILURE_THRESHOLD {
         persist_cache.record_l2_error();
     }
@@ -2201,7 +2141,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
             .await
             .is_none()
     );
-    // Circuit recovers -> next get() flushes INVALIDATE_KEY_WITH_GEN_LUA, deletes L2, bumps gen:key.
     persist_cache.record_l2_success();
     assert!(!persist_cache.is_redis_circuit_open());
     assert!(
@@ -2237,8 +2176,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         "delayed guarded write with pre-flush gen must be rejected"
     );
 
-    // Case 11 (Round-24): 256-entry PendingKeyInvalidationSet FIFO overflow escalates evicted key's
-    // prefix to pending_redis_bump = true and survives reconnect/TTL expiry.
     let fifo_cache = GatewayCache::connect(GatewayCacheConfig {
         redis_url: Some(redis_url.clone()),
         key_prefix: format!("vm2test:r24fifo:{}:", uuid::Uuid::new_v4().simple()),
@@ -2300,8 +2237,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
             .is_some_and(|e| !e.pending_redis_bump && e.confirmed_epoch >= 1)
     );
 
-    // Case 12 (Round-24): Prefixless bypass_all_l2 increments global_bypass_seq for custom prefixes
-    // across reconnect & skip expiry, AND atomic MULTI/EXEC GET+PTTL caps L1 TTL.
     let global_cache = GatewayCache::connect(GatewayCacheConfig {
         redis_url: Some(redis_url.clone()),
         key_prefix: format!("vm2test:r24glob:{}:", uuid::Uuid::new_v4().simple()),
@@ -2355,8 +2290,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
     );
     assert!(same_seq_peer.active_set_owners.is_empty());
 
-    // Case 13 (Round-25): Prefixless (bare) keys overflowing PendingKeyInvalidationSet escalate
-    // BARE_KEY_EPOCH_PREFIX, survive skip TTL expiry + reconnect, and fence stale unversioned Redis entries.
     let bare_fifo_cache = GatewayCache::connect(GatewayCacheConfig {
         redis_url: Some(redis_url.clone()),
         key_prefix: format!("vm2test:r25barefifo:{}:", uuid::Uuid::new_v4().simple()),
@@ -2428,8 +2361,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         Some("fresh-bare-after")
     );
 
-    // Case 14 (Round-25): Prefixless bypass_all_l2 also fences bare keys via global_bypass_seq + BARE_KEY_EPOCH_PREFIX,
-    // and PTTL == 0 / invalid negative sentinels skip L1 backfill while PTTL == -1 uses max_l1_ttl.
     assert!(
         global_cache
             .set_checked(
@@ -2471,7 +2402,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         Some(max_cap)
     );
 
-    // Case 15 (Round-26): Delayed L2 read must never overwrite a newer L1 write (`set_checked`, `set_l1`, or active inflight set).
     let r26_cache = Arc::new(
         GatewayCache::connect(GatewayCacheConfig {
             redis_url: Some(redis_url.clone()),
@@ -2481,7 +2411,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         .await,
     );
 
-    // 15a. Delayed L2 read ("old") completes after concurrent `set_checked("new")`.
     let k_set = "dash:r26_get_vs_set";
     assert!(
         r26_cache
@@ -2531,7 +2460,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         Some("new")
     );
 
-    // 15b. Delayed L2 read ("old_l1") completes after concurrent `set_l1("new_l1")`.
     let k_l1 = "dash:r26_get_vs_setl1";
     assert!(
         r26_cache
@@ -2571,9 +2499,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         Some("new_l1")
     );
 
-    // 15c-1. Active owner check BEFORE release: reader starts AFTER active_set_owners is installed
-    // and L1 is evicted (so `write_seq_snap` matches the writer's initial L1 write and remains
-    // `is_unchanged == true`), proving `!active_set_owners.contains_key` alone blocks stale backfill.
     let k_active = "dash:r27_get_while_owner_active";
     assert!(
         r26_cache
@@ -2605,7 +2530,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
                     &["dash:"],
                     || async {},
                     || async move {
-                        // Evict L1 directly without bumping `l1_key_write_seq` while owner stays live.
                         inner_cache.l1.remove(k_active);
                         owner_installed.notify_one();
                         get_finished.notified().await;
@@ -2635,10 +2559,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         Some("new_owner_live")
     );
 
-    // 15c-2. Release fence AFTER owner release: reader starts AFTER owner is installed and L1 evicted
-    // (same initial write seq), pauses at backfill while writer commits Redis (total_bumps == 0,
-    // L1 still empty) and releases `active_set_owners`; backfill resumes with `!active_set_owners`
-    // and only the release write-seq bump blocks stale L1 backfill.
     let k_released = "dash:r27_get_after_owner_release";
     assert!(
         r26_cache
@@ -2703,7 +2623,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
     let set_release_ok = set_release_task.await.unwrap();
     assert!(set_release_ok);
     assert!(!r26_cache.active_set_owners.contains_key(k_released));
-    // Remove newly published L1 without bumping write_seq so `get_release_task` only sees the owner-drop seq fence.
     r26_cache.l1.remove(k_released);
     assert!(r26_cache.l1.get(k_released).is_none());
     set_completed.notify_one();
@@ -2721,7 +2640,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         Some("new_owner_released")
     );
 
-    // 15e. Corrupted JSON L2 self-heal uses atomic DEL_IF_EQ so newer concurrent Redis values survive.
     let k_corrupt = "dash:r27_corrupt_redis";
     let rkey_corrupt = r26_cache
         .resolve_redis_key_checked(k_corrupt, &["dash:"])
@@ -2767,7 +2685,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         Some("fresh-concurrent")
     );
 
-    // 15d. Uncontested control: normal L2 get still backfills L1 cleanly.
     let k_ctrl = "dash:r26_uncontested";
     assert!(
         r26_cache
@@ -2790,7 +2707,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
     );
     assert_eq!(r26_cache.get_l1::<String>(k_ctrl).as_deref(), Some("ctrl"));
 
-    // 15f (Round-30): Concurrent unguarded set_checked writers (same-instance & cross-replica) converge on winner B.
     let k_same_race = "dash:r30_same_instance_set_race";
     let same_race_c = Arc::clone(&r26_cache);
     let paused_a_before_eval = Arc::new(tokio::sync::Notify::new());
@@ -2887,7 +2803,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
             )
             .await
     );
-    // While losing replica A's CAS is still pending, A's L1 must not expose "xrep-old-A" and reads converge to B.
     assert!(
         r26_cache.get_l1::<String>(k_xrep_race).is_none(),
         "losing replica A must not publish uncommitted value to L1 while CAS is pending"
@@ -2931,8 +2846,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         Some("xrep-winner-B")
     );
 
-    // 15g (Round-32): Warm-L1 superseded CAS success evicts stale pre-write L1 without touching newer publications.
-    // Subcase 1: A wins Redis and pauses after_redis_set -> B fails CAS first -> A exits and evicts "old_v0".
     {
         let k_warm1 = "dash:r32_warm_l1_b_fail_then_a";
         assert!(
@@ -3011,8 +2924,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         );
     }
 
-    // Subcase 2: A wins Redis and pauses after_redis_set -> B claims ownership and pauses before_eval
-    // -> A finishes first -> B fails CAS.
     {
         let k_warm2 = "dash:r32_warm_l1_a_then_b_fail";
         assert!(
@@ -3099,7 +3010,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         );
     }
 
-    // Subcase 3: Newer publication preservation: A finishes superseded after B already published "newer_vB" to L1.
     {
         let k_pres = "dash:r32_warm_l1_preserve_newer";
         assert!(
@@ -3161,9 +3071,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         assert!(r26_cache.active_set_counts.is_empty());
     }
 
-    // Subcase 4 (Round 36): Ambiguous Redis eval (`None` after commit) evicts stale warm L1 entry
-    // while preserving any newer local write published concurrently during the in-flight EVAL,
-    // across both unguarded `set` and guarded `set_checked_if_epoch_and_gen`.
     {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
@@ -3255,8 +3162,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
                                         Duration::from_secs(30),
                                     );
                                 }
-                                // Drop connection without replying to simulate ambiguous write
-                                // after EVAL reached Redis (bb8 retries with Err/None).
                                 drop(w);
                                 break;
                             }
@@ -3282,7 +3187,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
         );
         assert!(amb_cache.has_redis());
 
-        // (a) Unguarded set: ambiguous Redis eval evicts pre-write warm L1 entry.
         let k_amb_stale = "dash:r36_ambiguous_evict_warm";
         amb_cache.set_l1_raw(
             k_amb_stale,
@@ -3311,7 +3215,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
             "ambiguous Redis result must evict pre-write warm L1 entry"
         );
 
-        // (b) Unguarded set: concurrent newer local write arriving while EVAL is in flight is preserved.
         let k_amb_newer = "dash:r36_ambiguous_preserve_newer";
         amb_cache.set_l1_raw(
             k_amb_newer,
@@ -3342,7 +3245,6 @@ async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
             "ambiguous Redis result must NOT evict newer local write"
         );
 
-        // (c) Guarded set_checked_if_epoch_and_gen: evicts stale warm L1 entry while preserving newer local write.
         let k_guard_stale = "dash:r36_guarded_amb_evict_warm";
         let ver_stale = amb_cache
             .read_key_version(k_guard_stale, &["dash:"])

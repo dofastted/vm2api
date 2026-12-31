@@ -1,19 +1,10 @@
-//! The kin-proxy / kin-egress helper config (`egress.json`) — port of
-//! `vm/egress.mjs:957-1212` (DNS upstreams, `translatePanelPoolConfig`,
-//! `translateProxyRowMetadata`) and `egressConfigFor` / `egressConfigBody`
-//! (:1741-1784).
-//!
-//! The body bytes matter twice: kin-proxy reads them, and the control plane
-//! compares them to decide reuse / SIGHUP reload / restart. A byte drift here
-//! would restart every helper (cutting every slot's connections) on the first
-//! ensure after the switch.
+//! Config bytes are compared verbatim to decide reuse / SIGHUP reload / restart; avoid spurious key-order drift.
 
 use crate::jscompat_local::json::{self as jsjson, JsObject, JsValue, is_js_whitespace};
 use crate::kind::str_or_empty;
 use crate::proxy_pool::{is_local_forwarder_host, js_number};
 use crate::socks::proxy_blocked_reason;
 
-/// `DNS_UPSTREAMS` (mirrors kin-egress `DefaultDNSUpstreams` and proxy-core).
 pub const DNS_UPSTREAMS: [&str; 6] = [
     "https://1.1.1.1/dns-query",
     "https://8.8.8.8/dns-query",
@@ -33,7 +24,6 @@ fn label_ok(label: &str) -> bool {
     an(&b[0]) && an(&b[b.len() - 1]) && b.iter().all(|c| an(c) || *c == b'-')
 }
 
-/// `validDnsPrimary(value)`.
 pub fn valid_dns_primary(value: &JsValue) -> bool {
     let JsValue::String(value) = value else {
         return false;
@@ -46,7 +36,6 @@ pub fn valid_dns_primary(value: &JsValue) -> bool {
     }) {
         return false;
     }
-    // /%(?![a-f0-9]{2})/i
     let b = value.as_bytes();
     for (i, c) in b.iter().enumerate() {
         if *c == b'%'
@@ -56,7 +45,6 @@ pub fn valid_dns_primary(value: &JsValue) -> bool {
             return false;
         }
     }
-    // /^https:\/\/(\[[^\]]+\]|[^/:?#]+)(?::([0-9]+))?(?:[/?]|$)/
     let Some(rest) = value.strip_prefix("https://") else {
         return false;
     };
@@ -78,7 +66,6 @@ pub fn valid_dns_primary(value: &JsValue) -> bool {
     let after = if let Some(p) = after.strip_prefix(':') {
         let digits = p.bytes().take_while(u8::is_ascii_digit).count();
         if digits == 0 {
-            // `(?::([0-9]+))?` is optional: then the next char must be / ? or end — ':' is neither.
             return false;
         }
         let n = js_number(Some(&JsValue::from(&p[..digits])));
@@ -113,7 +100,6 @@ pub fn valid_dns_primary(value: &JsValue) -> bool {
     host.encode_utf16().count() <= 253 && host.split('.').all(label_ok)
 }
 
-/// `dnsUpstreamChain(primary)`: `""` for auto/invalid, else primary first then the built-ins.
 pub fn dns_upstream_chain(primary: &JsValue) -> String {
     if primary == &JsValue::from(DNS_PRIMARY_AUTO) || !valid_dns_primary(primary) {
         return String::new();
@@ -129,7 +115,6 @@ pub fn dns_upstream_chain(primary: &JsValue) -> String {
     out.join(",")
 }
 
-/// `proxyDnsEmptyTypes(proxy)`: `[64, 65]` when the row blocks SVCB/HTTPS.
 pub fn proxy_dns_empty_types(proxy: Option<&JsValue>) -> Vec<f64> {
     if proxy.and_then(|p| p.get("dns_disable_svcb_https")) == Some(&JsValue::Bool(true)) {
         vec![64.0, 65.0]
@@ -138,7 +123,6 @@ pub fn proxy_dns_empty_types(proxy: Option<&JsValue>) -> Vec<f64> {
     }
 }
 
-/// `translatePanelPoolConfig(poolConfig, { env })`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TranslatedPoolConfig {
     pub probe: JsObject,
@@ -207,7 +191,6 @@ pub fn translate_panel_pool_config(
     })
 }
 
-/// `isLocalForwarderProxy(proxy)` (host, or the URL's hostname when no host).
 pub fn is_local_forwarder_proxy(proxy: &JsValue) -> bool {
     let mut host = str_or_empty(proxy.get("host"));
     if host.is_empty() {
@@ -235,7 +218,6 @@ fn js_string_of(v: Option<&JsValue>) -> String {
     }
 }
 
-/// `translateProxyRowMetadata(proxy, { ipv6Enabled, entityId, entityKind })`.
 pub fn translate_proxy_row_metadata(
     proxy: Option<&JsValue>,
     ipv6_enabled: Option<bool>,
@@ -271,7 +253,6 @@ pub fn translate_proxy_row_metadata(
             JsValue::Array(vec![JsValue::from(64.0), JsValue::from(65.0)]),
         );
     }
-    // Strict manual-disable rule: `enabled === false && last_error === null`.
     if p.get("enabled") == Some(&JsValue::Bool(false))
         && p.get("last_error") == Some(&JsValue::Null)
     {
@@ -314,26 +295,21 @@ pub fn translate_proxy_row_metadata(
     out
 }
 
-/// Inputs of `egressConfigFor`.
 #[derive(Clone, Debug, Default)]
 pub struct EgressConfigInput<'a> {
     pub proxy_id: &'a str,
     pub proxy_url: &'a str,
     pub listen_tcp: &'a str,
     pub listen_dns: &'a str,
-    /// `dnsUpstream`: `None` = undefined (take the pool's chain).
     pub dns_upstream: Option<&'a str>,
     pub dns_empty_types: Vec<f64>,
     pub domain_forward: bool,
-    /// Shared helper route table (`[{ vm_ip, proxy_url, ... }]`).
     pub routes: Vec<JsValue>,
     pub pool_config: Option<&'a JsObject>,
     pub proxy: Option<&'a JsValue>,
-    /// `KIN_PROXY_INTERNAL_PROBE=1`.
     pub internal_probe_env: bool,
 }
 
-/// `egressConfigFor(...)`: the helper's config object, keys in Node's order.
 pub fn egress_config_for(i: &EgressConfigInput<'_>) -> JsObject {
     let translated = translate_panel_pool_config(i.pool_config, i.internal_probe_env);
     let dns_upstream = match i.dns_upstream {
@@ -395,7 +371,6 @@ pub fn egress_config_for(i: &EgressConfigInput<'_>) -> JsObject {
     cfg
 }
 
-/// `egressConfigBody(cfg)`: `JSON.stringify(cfg, null, 2) + "\n"`.
 pub fn egress_config_body(cfg: &JsObject) -> String {
     let mut s = jsjson::stringify_pretty(&JsValue::Object(cfg.clone()));
     s.push('\n');

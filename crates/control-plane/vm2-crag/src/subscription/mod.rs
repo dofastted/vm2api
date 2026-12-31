@@ -67,6 +67,8 @@ impl RuntimeSnapshot {
     }
 }
 
+pub(crate) const RUNTIME_SNAPSHOT_TIMEOUT_MS: u64 = 8000;
+
 /// Arguments of `runtimeInventory.snapshot(...)`.
 #[derive(Clone, Debug, Default)]
 pub struct SnapshotArgs {
@@ -194,6 +196,13 @@ pub(crate) struct Inner {
     pub kvm_reconcile_due: bool,
     /// Last slot that finished or exhausted its full budget; the next pass starts after it.
     pub kvm_sync_cursor: Option<String>,
+    /// Running remote cluster slots (Docker or KVM) whose latest host grant push failed or is
+    /// unverified after startup/takeover.
+    pub remote_sync_pending: std::collections::BTreeSet<String>,
+    /// Every running remote cluster slot must be pushed on the next retry pass.
+    pub remote_reconcile_due: bool,
+    /// Last remote slot tried in a retry pass; the next pass starts after it.
+    pub remote_sync_cursor: Option<String>,
     /// Which rights were handed to running slots without a license.
     pub seat_match: seats::SeatMatch,
 }
@@ -320,8 +329,10 @@ impl HostSubscription {
             host,
             license,
             inner: Mutex::new(Inner {
-                // A new process knows nothing about the guests it did not deliver to.
+                // A new process knows nothing about the local KVM guests or remote cluster slots
+                // it did not deliver to.
                 kvm_reconcile_due: true,
+                remote_reconcile_due: true,
                 ..Inner::default()
             }),
             released_lock: Mutex::new(()),

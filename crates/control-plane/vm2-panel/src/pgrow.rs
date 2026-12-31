@@ -1,14 +1,9 @@
-//! PostgreSQL rows as the JSON objects node-postgres hands Node's repositories, with vm2api's
-//! custom type parsers (`src/lib/db/pg/pg-pool.mjs:19-48`): INT8 / NUMERIC → JS number
-//! (`Number(text)`), DATE → its text, TIMESTAMP(TZ) → `new Date(...).toISOString()`, JSON → parsed.
-
 use bytes::Buf;
 use serde_json::{Map, Value};
 use tokio_postgres::Row;
 use tokio_postgres::types::{FromSql, Type};
 use vm2_store::jscompat_local::{iso_from_ms, number_value, string_to_number};
 
-/// NUMERIC decoded to its exact decimal text (PostgreSQL binary format).
 struct NumericText(String);
 
 impl<'a> FromSql<'a> for NumericText {
@@ -80,7 +75,6 @@ impl<'a> FromSql<'a> for NumericText {
     }
 }
 
-/// TIMESTAMP / TIMESTAMPTZ as microseconds since 2000-01-01.
 struct PgMicros(i64);
 
 impl<'a> FromSql<'a> for PgMicros {
@@ -98,7 +92,6 @@ impl<'a> FromSql<'a> for PgMicros {
     }
 }
 
-/// DATE as days since 2000-01-01.
 struct PgDays(i32);
 
 impl<'a> FromSql<'a> for PgDays {
@@ -118,13 +111,11 @@ impl<'a> FromSql<'a> for PgDays {
 
 const PG_EPOCH_MS: i64 = 946_684_800_000;
 
-/// `YYYY-MM-DD` of days since 2000-01-01.
 fn date_text(days: i32) -> String {
     let iso = iso_from_ms(PG_EPOCH_MS + days as i64 * 86_400_000);
     iso.get(..10).unwrap_or(&iso).to_owned()
 }
 
-/// One column as node-postgres (with the vm2api parsers) would give it.
 pub fn col_json(row: &Row, i: usize) -> Value {
     let t = row.columns()[i].type_();
     let v: Option<Value> = if *t == Type::INT4 {
@@ -194,7 +185,6 @@ pub fn col_json(row: &Row, i: usize) -> Value {
     v.unwrap_or(Value::Null)
 }
 
-/// The whole row (`res.rows[i]`).
 pub fn row_json(row: &Row) -> Value {
     let mut m = Map::new();
     for (i, col) in row.columns().iter().enumerate() {

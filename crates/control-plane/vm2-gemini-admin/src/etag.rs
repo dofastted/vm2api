@@ -1,12 +1,7 @@
-//! ETags of the cached inventory answer: `stableStringify` / `computeEtag` / `matchesEtag`
-//! (cache/cache-client.mjs:44-74) and `deriveEtag` (http/respond.mjs:145-149).
-
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use vm2_catalog::gemini_policy::js;
 
-/// `stableStringify(value)`: object keys sorted (JS default sort = UTF-16 code units),
-/// scalars as `JSON.stringify` writes them.
 pub fn stable_stringify(value: &Value) -> String {
     let mut out = String::new();
     write_stable(value, &mut out);
@@ -47,7 +42,6 @@ fn sha256_hex(raw: &str) -> String {
     hex::encode(Sha256::digest(raw.as_bytes()))
 }
 
-/// `computeEtag(value)`: `"` + first 32 hex digits of sha256(stableStringify) + `"`.
 pub fn compute_etag(value: &Value) -> String {
     let raw = match value {
         Value::String(s) => s.clone(),
@@ -56,7 +50,6 @@ pub fn compute_etag(value: &Value) -> String {
     format!("\"{}\"", &sha256_hex(&raw)[..32])
 }
 
-/// `deriveEtag(baseEtag, tag, parts)`; `parts` are strings (the owner / supplier filter).
 pub fn derive_etag(base: &str, tag: &str, parts: &[&str]) -> Option<String> {
     if !base.ends_with('"') {
         return None;
@@ -66,7 +59,6 @@ pub fn derive_etag(base: &str, tag: &str, parts: &[&str]) -> Option<String> {
     Some(format!("{}-{tag}:{suffix}\"", &base[..base.len() - 1]))
 }
 
-/// `matchesEtag(ifNoneMatch, etag)`: `*`, weak `W/` prefixes and comma lists.
 pub fn matches_etag(if_none_match: &str, etag: &str) -> bool {
     if if_none_match.is_empty() || etag.is_empty() {
         return false;

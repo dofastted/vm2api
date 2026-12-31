@@ -1,13 +1,3 @@
-//! In-process throttles.
-//!
-//! * [`LoginGuard`] — port of `src/lib/admin/login-guard.mjs` (whole file): per-IP bucket
-//!   (8, refilled 8/min), per IP+username bucket (5 per 15 min), 20 consecutive failures lock
-//!   the IP for 5 minutes, success clears the streak.
-//! * [`RateLimiter`] — port of `createRateLimiter` (`src/lib/core/security.mjs:63-96`), used as
-//!   `allowRate('panel:<user>')` (`KIN_RATE_CAP` / `KIN_RATE_REFILL`).
-//!
-//! Both take the current time in milliseconds so tests can drive a fake clock.
-
 use crate::jscompat_local::{js_slice_utf16, js_trim};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -52,8 +42,6 @@ impl Bucket {
 
     fn take(&mut self, key: String, t: i64) -> bool {
         let limit = self.limit;
-        // Memory bound (DIFFERENCES.md #4): a row that has refilled to capacity behaves exactly like
-        // an absent row, so dropping those changes nothing observable. Node never prunes them.
         if self.rows.len() >= 16_384 && !self.rows.contains_key(&key) {
             self.rows.retain(|_, row| {
                 row.tokens + ((t - row.updated) as f64 / 1000.0) * limit.refill_per_sec
@@ -82,7 +70,6 @@ struct Streak {
     locked_until: i64,
 }
 
-/// Outcome of [`LoginGuard::check`]: `{ ok: true }` or `{ ok: false, reason, retryAfter }`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LoginGate {
     pub ok: bool,
@@ -117,7 +104,6 @@ struct GuardState {
     streaks: HashMap<String, Streak>,
 }
 
-/// `createLoginGuard()`.
 #[derive(Debug)]
 pub struct LoginGuard {
     state: Mutex<GuardState>,
@@ -144,7 +130,6 @@ impl LoginGuard {
         }
     }
 
-    /// `check({ ip, username })`.
     pub fn check(&self, ip: &str, username: &str, t: i64) -> LoginGate {
         let mut st = self.state.lock();
         if let Some(row) = st.streaks.get(ip) {
@@ -167,7 +152,6 @@ impl LoginGuard {
         LoginGate::pass()
     }
 
-    /// `fail({ ip })`: returns the lockout in seconds when it just tripped, else 0.
     pub fn fail(&self, ip: &str, t: i64) -> i64 {
         let mut st = self.state.lock();
         let row = st.streaks.entry(ip.to_owned()).or_default();
@@ -180,7 +164,6 @@ impl LoginGuard {
         0
     }
 
-    /// `success({ ip })`.
     pub fn success(&self, ip: &str) {
         self.state.lock().streaks.remove(ip);
     }
@@ -188,16 +171,14 @@ impl LoginGuard {
 
 const MAX_RATE_LIMIT_BUCKETS: usize = 10_000;
 
-/// Buckets keyed by name, each with its insertion sequence (JS `Map` order), plus the next sequence.
 type Buckets = (HashMap<String, (Row, u64)>, u64);
 
-/// `createRateLimiter({ capacity, refillPerSec, maxKeys })`; non-positive capacity or refill disables it.
 #[derive(Debug)]
 pub struct RateLimiter {
     capacity: f64,
     refill_per_sec: f64,
     max_keys: usize,
-    // Insertion-ordered so eviction drops the oldest key like a JS Map.
+    // Insertion-ordered so eviction drops the oldest key.
     buckets: Mutex<Buckets>,
 }
 
@@ -214,12 +195,11 @@ impl RateLimiter {
     }
 
     fn disabled(&self) -> bool {
-        // JS `!(capacity > 0) || !(refillPerSec > 0)`: NaN also disables.
+        // Reject NaN as well as <= 0.
         let positive = |v: f64| v.partial_cmp(&0.0) == Some(std::cmp::Ordering::Greater);
         !positive(self.capacity) || !positive(self.refill_per_sec)
     }
 
-    /// `allow(key)` at time `now` (ms).
     pub fn allow(&self, key: &str, now: i64) -> bool {
         if self.disabled() {
             return true;

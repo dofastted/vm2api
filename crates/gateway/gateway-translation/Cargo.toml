@@ -24,5 +24,4 @@ vm2-jscompat.workspace = true
 zhconv.workspace = true
 
 [dev-dependencies]
-# `test-util`: paused time, so the budget and retry policy tests need no real waiting.
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util", "time"] }

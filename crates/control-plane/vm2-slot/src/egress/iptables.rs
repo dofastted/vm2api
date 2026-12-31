@@ -1,12 +1,7 @@
-//! iptables rules of an exit — port of `iptablesPlan` / `sharedIptablesPlan`
-//! (`vm/egress.mjs:366-450`) and `applyIptables` / `removeIptables` (:920-955).
-//!
-//! The rule text is part of the exit contract: a running slot's bridge is
-//! steered by exactly these rows, and teardown deletes them by exact match.
+//! Teardown deletes rules by exact match; keep add/del rule syntax in lockstep.
 
 use super::HostNet;
 
-/// Inputs of a plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanInput<'a> {
     pub chain: &'a str,
@@ -16,7 +11,6 @@ pub struct PlanInput<'a> {
     pub dns_port: u32,
 }
 
-/// `{ add, del }` argument lists (each without the leading `iptables`).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct IptablesPlan {
     pub add: Vec<Vec<String>>,
@@ -33,7 +27,6 @@ fn cat(a: &[&str], b: &[String]) -> Vec<String> {
     out
 }
 
-/// `iptablesPlan({ chain, bridge, subnet, tcpPort, dnsPort })`.
 pub fn iptables_plan(i: &PlanInput<'_>) -> IptablesPlan {
     let tcp = i.tcp_port.to_string();
     let dns = i.dns_port.to_string();
@@ -140,9 +133,7 @@ fn matches_ci(hay: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| h.contains(&n.to_lowercase()))
 }
 
-/// `applyIptables(plan, runIptables)`: `-N` ignoring "exists"; a `-C` that
-/// succeeds skips the next (insert) rule; any other failure that is not
-/// "already/exist" stops with the error.
+/// A succeeding `-C` check skips the immediately following insert rule.
 pub async fn apply_iptables<H: HostNet>(plan: &IptablesPlan, run: &H) -> Result<(), String> {
     let add = &plan.add;
     let mut i = 0;
@@ -173,7 +164,6 @@ pub async fn apply_iptables<H: HostNet>(plan: &IptablesPlan, run: &H) -> Result<
     Ok(())
 }
 
-/// `removeIptables(plan, runIptables)`: every delete, results ignored.
 pub async fn remove_iptables<H: HostNet>(plan: &IptablesPlan, run: &H) {
     for args in &plan.del {
         let _ = run.iptables(args).await;

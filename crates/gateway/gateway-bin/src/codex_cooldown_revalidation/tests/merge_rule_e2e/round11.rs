@@ -133,7 +133,6 @@ async fn late_401(signature: Option<&str>) {
         ),
         (true, 0, 0, true)
     );
-    // Even an already loaded old snapshot cannot re-lock the new grant.
     assert_eq!(
         cold.hydrate_credential_health_states(&batch.credential_health_upserts),
         0

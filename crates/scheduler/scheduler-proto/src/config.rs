@@ -47,49 +47,40 @@ fn default_queue_max() -> u32 {
     50
 }
 
-/// §13.4: every slot-switch ticket waits this long before it becomes dispatchable (never 0).
 pub const DEFAULT_SLOT_SWITCH_ENQUEUE_BUFFER_MS: u64 = 1;
 
 pub fn default_slot_switch_enqueue_buffer_ms() -> u64 {
     DEFAULT_SLOT_SWITCH_ENQUEUE_BUFFER_MS
 }
 
-/// §5 StickyWait suggested value (sub2api `sticky_session_max_waiting`), reused by the
-/// slot-switch queue lane (R5).
 pub const DEFAULT_STICKY_MAX_WAITING: u32 = 3;
 
 pub fn default_sticky_max_waiting() -> u32 {
     DEFAULT_STICKY_MAX_WAITING
 }
 
-/// §5 StickyWait suggested value (sub2api `sticky_session_wait_timeout` = 120s).
 pub const DEFAULT_STICKY_WAIT_TIMEOUT_MS: u64 = 120_000;
 
 pub fn default_sticky_wait_timeout_ms() -> u64 {
     DEFAULT_STICKY_WAIT_TIMEOUT_MS
 }
 
-/// R7 (design §4.2 / §12-3): sticky escape is on by default (sub2api `sticky_escape_enabled`).
 pub fn default_sticky_escape_enabled() -> bool {
     true
 }
 
-/// R7: escape an L1 stick whose TTFT EWMA is above this (sub2api `sticky_escape_ttft_ms`).
 pub const DEFAULT_STICKY_ESCAPE_TTFT_MS: u64 = 15_000;
 
 pub fn default_sticky_escape_ttft_ms() -> u64 {
     DEFAULT_STICKY_ESCAPE_TTFT_MS
 }
 
-/// R7: escape an L1 stick whose error-rate EWMA is above this (sub2api `sticky_escape_error_rate`).
 pub const DEFAULT_STICKY_ESCAPE_ERROR_RATE: f64 = 0.5;
 
 pub fn default_sticky_escape_error_rate() -> f64 {
     DEFAULT_STICKY_ESCAPE_ERROR_RATE
 }
 
-/// R7 (#4280): per-session cooldown window after a quality-driven sticky escape.
-/// Prevents rapid ping-pong escapes when a newly selected slot also experiences long-context TTFT.
 pub const DEFAULT_STICKY_ESCAPE_COOLDOWN_MS: u64 = 180_000;
 
 pub fn default_sticky_escape_cooldown_ms() -> u64 {
@@ -115,26 +106,18 @@ fn default_prompt_preset() -> CompactString {
     CompactString::const_new("official_full")
 }
 
-/// Global Codex soft utilization gates (`routing.codex.quota.limit_*` fractions).
-/// Serde field defaults (0.95) preserve legacy Rust admission when JSON omits the object.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CodexQuotaPolicy {
-    /// Optional cutoff for new conversations only. Zero keeps legacy admission.
     #[serde(default)]
     pub new_session_ratio: f64,
-    /// Distinct stable sessions per Codex account and day. Zero disables accounting.
     #[serde(default)]
     pub daily_session_limit: u32,
-    /// Maximum generated images per Codex account and day. Zero disables the cap.
     #[serde(default)]
     pub daily_image_limit: u32,
     #[serde(default = "default_codex_quota_limit_5h")]
     pub limit_5h: f64,
     #[serde(default = "default_codex_quota_limit_7d")]
     pub limit_7d: f64,
-    /// Optional cap on the sum of in-flight leases across every Codex node sharing one upstream
-    /// account (`account_session_key` with the `openai:` prefix). `0` (the default) keeps the
-    /// cap off, so per-node capacity alone governs exactly as before.
     #[serde(default)]
     pub account_max_concurrency: u32,
 }
@@ -231,6 +214,14 @@ fn default_gate_overshoot() -> f64 {
     0.05
 }
 
+pub fn normalize_gate_overshoot(value: f64) -> f64 {
+    if (0.0..=1.0).contains(&value) {
+        value
+    } else {
+        default_gate_overshoot()
+    }
+}
+
 fn default_critical_band() -> f64 {
     0.05
 }
@@ -247,17 +238,14 @@ fn default_utc_timezone() -> CompactString {
     CompactString::const_new("UTC")
 }
 
-/// Per-tier Anthropic quota and concurrency limits (`tiers.{default|pro|max}`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AnthropicTierPolicy {
     #[serde(default = "default_anthropic_limit_5h", alias = "safety_ratio")]
     pub limit_5h: f64,
     #[serde(default = "default_anthropic_limit_7d", alias = "weekly_safety_ratio")]
     pub limit_7d: f64,
-    /// Optional tier concurrency cap (`0` = inherit `node.capacity.max_concurrency`).
     #[serde(default)]
     pub max_concurrency: u32,
-    /// Optional tier RPM cap (`0` = inherit `node.capacity.max_rpm`).
     #[serde(default)]
     pub max_rpm: u32,
 }
@@ -340,10 +328,8 @@ pub struct AnthropicDailySessionGatePolicy {
     pub enabled: bool,
     #[serde(default = "default_utc_timezone")]
     pub reset_timezone: CompactString,
-    /// Tier key (`default`, `pro`, `max_5x`, `max_20x`, `team`, `enterprise`) -> daily new session limit (`0` = unlimited).
     #[serde(default)]
     pub tier_limits: BTreeMap<CompactString, u32>,
-    /// Tier key -> new sessions allowed per rolling 60-minute window (`0` / absent = unlimited).
     #[serde(default)]
     pub hourly_tier_limits: BTreeMap<CompactString, u32>,
 }
@@ -381,10 +367,7 @@ pub struct AnthropicQuotaRules {
     pub large_cold_uncached_tokens: u64,
     #[serde(default = "default_true")]
     pub fable_requires_max: bool,
-    /// Independent Fable weekly (7d_oi) gate: when true, a Fable window at its limit
-    /// stops dispatching Fable requests ONLY (#4073) — the shared 5h/7d gates keep
-    /// serving other models at their own levels. The Fable utilization is read from
-    /// the dedicated telemetry field, not derived from the shared windows.
+    /// Stops Fable models only when 7d_oi hits its limit; read from dedicated telemetry.
     #[serde(default)]
     pub fable_7d_gate: bool,
     #[serde(default)]
@@ -413,11 +396,7 @@ impl Default for AnthropicQuotaRules {
     }
 }
 
-/// Global Anthropic quota, exhaustion guard, Fable weekly split, large-cold guard,
-/// and atomic daily session creation gate policy synced from control-plane config.
-///
-/// Deserializes both the canonical nested `{ tiers, quota: { ... } }` structure and
-/// flat top-level rule fields (e.g. `{ tiers, fable_requires_max, block_on_5h, ... }`).
+/// Deserializes both nested `{ tiers, quota }` and flat top-level fields.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct AnthropicQuotaPolicy {
     #[serde(default)]
@@ -548,10 +527,8 @@ impl AnthropicQuotaPolicy {
     }
 }
 
-/// Per-node quota override layered over `AnthropicQuotaPolicy`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeQuotaOverride {
-    /// Derived from the Claude subscription and seat, independent of the quota tier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fable_plan_eligible: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -570,7 +547,6 @@ pub struct NodeQuotaOverride {
     pub daily_image_limit: Option<u32>,
 }
 
-/// Per-node active working hours window (`start`/`end` in `"HH:MM"`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveHoursWindow {
     #[serde(default)]
@@ -579,10 +555,8 @@ pub struct ActiveHoursWindow {
     pub end: CompactString,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<CompactString>,
-    /// Allowed start weekdays (`0` = Sunday .. `6` = Saturday). Empty/None = every day.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub days: Option<Vec<u8>>,
-    /// Optional explicit UTC offset in minutes when caller pre-resolved DST/IANA offset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub utc_offset_minutes: Option<i32>,
 }
@@ -641,12 +615,11 @@ pub struct ConfigSnapshot {
     pub nodes: Vec<BackendNodeConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gemini_turn_bindings: BTreeMap<NodeKey, GeminiTurnBinding>,
-    /// Local topology owner could not obtain a usable host inventory. Never a grant.
+    /// Local topology owner failed to fetch host inventory; never treated as a grant.
     #[serde(skip)]
     pub gemini_inventory_unavailable: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub codex_grant_versions: BTreeMap<NodeKey, u64>,
-    /// Local-only discriminator for different members of one ChatGPT workspace.
     #[serde(skip)]
     pub codex_member_hashes: BTreeMap<NodeKey, [u8; 32]>,
     #[serde(default)]
@@ -703,29 +676,20 @@ pub struct PoolConfig {
     pub recovery_wait_ms: u64,
     #[serde(default = "default_queue_max")]
     pub queue_max: u32,
-    /// Buffer before a slot-switch ticket (ban / sticky escape / cross-account 429 /
-    /// SessionGate overflow) becomes dispatchable. `0` is treated as 1ms.
+    /// Slot-switch dispatch buffer; `0` is treated as 1ms.
     #[serde(default = "default_slot_switch_enqueue_buffer_ms")]
     pub slot_switch_enqueue_buffer_ms: u64,
-    /// Slot-switch queue lane depth; overflow falls back to `queue_max`. A ticket in this lane
-    /// waits the regular queue wait, like any other queue ticket.
     #[serde(default = "default_sticky_max_waiting")]
     pub sticky_max_waiting: u32,
-    /// Reserved for the §5 StickyWait on a busy L1 node; currently read by nothing. Slot-switch
-    /// tickets do NOT use it: they wait the regular queue wait (decision 4).
+    /// Reserved; slot-switch tickets do not use this timeout.
     #[serde(default = "default_sticky_wait_timeout_ms")]
     pub sticky_wait_timeout_ms: u64,
-    /// R7: leave a live L1 stick when its node's quality EWMA crosses a threshold.
-    /// `Strict` overflow pools never escape.
     #[serde(default = "default_sticky_escape_enabled")]
     pub sticky_escape_enabled: bool,
-    /// R7: TTFT EWMA threshold (ms); escape when the EWMA is strictly above it.
     #[serde(default = "default_sticky_escape_ttft_ms")]
     pub sticky_escape_ttft_ms: u64,
-    /// R7: error-rate EWMA threshold (0..=1); escape when the EWMA is strictly above it.
     #[serde(default = "default_sticky_escape_error_rate")]
     pub sticky_escape_error_rate: f64,
-    /// R7 (#4280): per-session cooldown window (ms) after a quality escape.
     #[serde(default = "default_sticky_escape_cooldown_ms")]
     pub sticky_escape_cooldown_ms: u64,
     #[serde(default = "default_true")]
@@ -736,17 +700,12 @@ pub struct PoolConfig {
     pub session_sticky_enabled: bool,
     #[serde(default = "default_session_ttl_seconds")]
     pub session_ttl_seconds: u64,
-    /// Safe default: 5000ms wait before spilling to another account.
     #[serde(default = "default_session_busy_wait_ms")]
     pub session_busy_wait_ms: u64,
-    /// Safe default: WaitThenSpill (avoids instant cross-pool session diffusion).
     #[serde(default)]
     pub session_overflow_policy: SessionOverflowPolicy,
-    /// Claude VM history admission. An absent override inherits routing.pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reject_foreign_session: Option<CompactString>,
-    /// Window (seconds) during which another conversation's session stick marks
-    /// a node as occupied for unbound requests (`0` disables idle-first).
     #[serde(default = "default_unbound_idle_first_window_seconds")]
     pub unbound_idle_first_window_seconds: u64,
     #[serde(default = "default_pool_prompt_mode")]
@@ -759,15 +718,11 @@ pub struct PoolConfig {
     pub client_system_policy: ClientSystemPolicy,
     #[serde(default)]
     pub jev_profile: JevProfile,
-    /// Optional pool-level runtime capability gate (e.g. `os_kvm_native_smbios`,
-    /// `vsock_transport_v1`). Empty/omitted preserves 100% legacy behavior.
     #[serde(default)]
     pub required_runtime_capabilities: Vec<String>,
-    /// Optional pool-level model allowlist / tier tokens (`@anthropic:new`, `@anthropic:legacy`, or explicit model IDs).
-    /// Empty means unrestricted.
     #[serde(default)]
     pub allowed_models: Vec<CompactString>,
-    /// Preserve malformed legacy JSON separately from an intentionally empty allowlist.
+    /// Distinguishes malformed JSON from an intentionally empty allowlist.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub image_model_rules_invalid: bool,
     #[serde(default)]
@@ -785,8 +740,6 @@ impl PoolConfig {
             .saturating_mul(1000)
     }
 
-    /// Resolve canonical main pool (`anthropic | openai | google`), auto-deriving
-    /// from virtual pool ID or `provider_scope` when `main_pool` is omitted.
     pub fn resolved_main_pool(&self) -> Option<MainPoolKind> {
         self.main_pool
             .or_else(|| MainPoolKind::from_pool_id(&self.id))
@@ -876,7 +829,6 @@ pub struct NodeCapacityConfig {
     pub max_subagents_per_session: Option<u32>,
     #[serde(default)]
     pub max_rpm: Option<u32>,
-    /// Requests that sessions returning to this node may run above its limits.
     #[serde(default)]
     pub sticky_overflow: u32,
 }
@@ -900,7 +852,6 @@ pub struct BackendNodeConfig {
     pub node_type: NodeType,
     pub node_id: CompactString,
     pub provider: Provider,
-    /// Protocol for api_endpoint nodes (e.g. "anthropic", "openai", "google").
     #[serde(default)]
     pub protocol: Option<CompactString>,
     #[serde(default)]
@@ -911,47 +862,36 @@ pub struct BackendNodeConfig {
     pub weight_tier_mode: WeightTierMode,
     #[serde(default = "default_weight_tier")]
     pub weight_tier: u16,
-    /// Pre-computed 1..7 tier when `weight_tier_mode == Auto7dReset`.
     #[serde(default)]
     pub auto_weight_tier: Option<u16>,
     #[serde(default = "default_sub_weight")]
     pub sub_weight: u32,
-    /// Empty means all models for this node's provider are supported.
     #[serde(default)]
     pub supported_models: Vec<CompactString>,
     #[serde(default)]
     pub capacity: NodeCapacityConfig,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Account/ quota park window end (epoch ms). Bootstrap baseline; telemetry overrides.
     #[serde(default)]
     pub temp_unschedulable_until_ms: Option<u64>,
     #[serde(default)]
     pub temp_unschedulable_reason: Option<String>,
-    /// Optional per-node quota override layered over `ConfigSnapshot.anthropic_quota`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_override: Option<NodeQuotaOverride>,
-    /// Optional per-node explicit model allowlist (empty = unrestricted).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_allowlist: Vec<CompactString>,
-    /// Optional per-node active working hours window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_hours_window: Option<ActiveHoursWindow>,
-    /// Optional canonical account key for daily session accounting across VMs sharing one account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_session_key: Option<CompactString>,
-    /// Whether this Codex node currently has spendable credits waiving 5h/7d quota windows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_spendable_credits: Option<bool>,
-    /// Epoch ms until which `has_spendable_credits == Some(true)` remains valid (`fetched_at + 10m`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_credits_expires_at_ms: Option<u64>,
-    /// Optional raw decimal credit balance string reported by Codex (`x-codex-credits-balance`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_credits_balance: Option<CompactString>,
 }
 
-/// TTL for a Codex credits reading waiving 5h/7d quota windows (matches `CODEX_CREDITS_TTL_MS`).
 pub const CODEX_CREDITS_TTL_MS: u64 = 10 * 60 * 1000;
 
 pub const AUTO_WEIGHT_TIER_DAY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -971,10 +911,7 @@ impl BackendNodeConfig {
         raw.clamp(1, 10)
     }
 
-    /// Resolve effective base weight tier using live `quota_reset_7d_at_ms` when
-    /// `weight_tier_mode == Auto7dReset`. Matches `automaticScheduleLevel()` in
-    /// `src/lib/pool/credential-weight.mjs` (`7 - floor((reset - now) / 24h)` clamped to `1..=7`).
-    /// Codex requires a dated weekly boundary even for legacy manual snapshots.
+    /// Codex requires a dated weekly reset boundary even in manual snapshots.
     pub fn effective_base_weight_tier_at(
         &self,
         live_reset_7d_at_ms: Option<u64>,
@@ -1006,12 +943,10 @@ impl BackendNodeConfig {
     }
 }
 
-/// A pass over an authorized pool. Mixed pools have separate account and channel passes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceRoute {
     pub pool_id: PoolId,
     pub node_keys: Vec<NodeKey>,
-    /// An administrator's preferred pool takes precedence over cross-pool affinity.
     #[serde(default)]
     pub preferred: bool,
 }
@@ -1028,18 +963,14 @@ pub struct ApiKeyScope {
     pub default_pool_id: Option<PoolId>,
     #[serde(default)]
     pub allowed_pool_ids: Vec<PoolId>,
-    /// Empty means no additional model restriction.
     #[serde(default)]
     pub allowed_models: Vec<CompactString>,
-    /// Image-only requests carry the canonical ID first, then exact aliases and snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_model_ids: Option<Vec<String>>,
     #[serde(default)]
     pub owner_id: Option<CompactString>,
-    /// When true, key may only use nodes explicitly owned by `owner_id`.
     #[serde(default)]
     pub strict_tenant_only: bool,
-    /// Optional legacy per-node allowlist; empty means all pool members allowed.
     #[serde(default)]
     pub allowed_node_keys: Vec<NodeKey>,
 }

@@ -29,19 +29,18 @@ pub const CRAG_HOST_ENTITLEMENT_V2_PREFIX: &str = "CRAGH2";
 pub const CRAG_SLOT_PERMIT_PREFIX: &str = "CRAGS1";
 pub const CRAG_PAYLOAD_SIGNING_DOMAIN: &[u8] = b"CRAG-PAYLOAD-V1\0";
 
-/// Production pinned CRAG v2 authority identity (from `deploy/payload.json`, ZERO key rotation).
+/// Pinned CRAG v2 authority ID from `deploy/payload.json`; never rotate on bugfixes.
 pub const CRAG_DEFAULT_ISSUER_PUBLIC_KEY_ID: &str =
     "9dbb4bc2109f1637e64174d80d659168910843b34dbe4870f70a14af49ccb902";
 pub const CRAG_DEFAULT_ISSUER_PUBLIC_KEY_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA1sovI5IFrxepSfwV/2qg2W377vK6UhK7EgS1TshlTXk=\n-----END PUBLIC KEY-----\n";
 pub const CRAG_DEFAULT_PAYLOAD_KEY_ID: &str =
     "835451e266145220a2e75b1f39ff22a0d7b17be48395553a24666b1946e0333a";
 
-/// Host fingerprint domain & default mount path matching `src/lib/vm/crag-subscription.mjs`.
 pub const CRAG_HOST_FINGERPRINT_DOMAIN: &str = "crag-host-v1:";
 pub const MAX_CRAG_HOST_ENTITLEMENT_BYTES: usize = 1536 * 1024;
 const MAX_SUBSCRIPTION_TOKEN_BYTES: usize = 8192;
 const MAX_HOST_ROSTER_ENTRIES: usize = 10_000;
-const MAX_TRUST_ROOTS: usize = 512;
+const MAX_TRUST_ROOTS: usize = 8192;
 const MAX_PRIVATE_FILE_BYTES: u64 = 32_768;
 const MAX_REGISTRATION_LEN: usize = 32_768;
 const MAX_UNIVERSAL_LEN: usize = 4096;
@@ -125,8 +124,6 @@ pub trait CragLicenseVerifier: Send + Sync {
     ) -> CragLicenseVerdict;
 }
 
-/// Calendar expiry matching `src/lib/vm/crag-license.mjs` (`1m`, `3m`, `6m`, `1y`)
-/// with UTC end-of-month clamping (e.g. Jan 31 + 1m -> Feb 28/29).
 pub fn calendar_expiry(issued_sec: i64, term: &str) -> Option<i64> {
     let months_to_add: i32 = match term {
         "1m" => 1,
@@ -214,7 +211,6 @@ fn is_lower_uuid(value: &str) -> bool {
     true
 }
 
-/// Canonical base64url (no padding) decoder matching `decodeLicenseBytes` in `crag-license.mjs`.
 pub fn decode_license_bytes(
     value: &str,
     expected_len: Option<usize>,
@@ -240,7 +236,6 @@ pub fn decode_license_bytes(
     Ok(bytes)
 }
 
-/// Parse an Ed25519 SPKI PEM public key and return `(raw_32_bytes, VerifyingKey, issuer_public_key_id)`.
 pub fn parse_ed25519_public_key_pem(
     pem: &str,
 ) -> Result<([u8; 32], VerifyingKey, String), CragLicenseVerdict> {
@@ -269,7 +264,6 @@ pub fn parse_ed25519_public_key_pem(
     Ok((raw, vk, issuer_id))
 }
 
-/// Normalize a 32-hex or hyphenated UUID machine-id; rejects all-0 or all-f placeholders.
 pub fn normalize_machine_id(input: &str) -> Option<String> {
     let trimmed = input.trim().to_ascii_lowercase();
     let flat = if trimmed.len() == 36 && is_lower_uuid(&trimmed) {
@@ -286,7 +280,6 @@ pub fn normalize_machine_id(input: &str) -> Option<String> {
     Some(flat)
 }
 
-/// Derive host subscription fingerprint `sha256("crag-host-v1:" || raw32hex)`.
 pub fn derive_host_id_from_raw(raw_machine_id: &str) -> Option<String> {
     let flat = normalize_machine_id(raw_machine_id)?;
     let mut h = Sha256::new();
@@ -295,8 +288,6 @@ pub fn derive_host_id_from_raw(raw_machine_id: &str) -> Option<String> {
     Some(hex::encode(h.finalize()))
 }
 
-/// Format a 32-lowercase-hex raw device ID as canonical hyphenated UUID (`8-4-4-4-12`),
-/// matching `formatDeviceUuid` in `src/lib/vm/crag-subscription.mjs`.
 pub fn format_device_uuid(raw_32_hex: &str) -> Option<String> {
     if raw_32_hex.len() != 32
         || !raw_32_hex
@@ -317,29 +308,16 @@ pub fn format_device_uuid(raw_32_hex: &str) -> Option<String> {
     ))
 }
 
-/// Normalize any-case, dashed or undashed device UUID to canonical lowercase `8-4-4-4-12`,
-/// rejecting all-0 or all-f placeholders (`normalizeDeviceUuid` in `crag-subscription.mjs`).
 pub fn normalize_device_uuid(input: &str) -> Option<String> {
     let flat = input.trim().to_ascii_lowercase().replace('-', "");
     format_device_uuid(&flat)
 }
 
-/// Derive host subscription fingerprint `sha256("crag-host-v1:" || raw32hex)` from a device UUID,
-/// matching `uuidToHostId` in `src/lib/vm/crag-subscription.mjs`.
 pub fn uuid_to_host_id(uuid: &str) -> Option<String> {
     let normalized = normalize_device_uuid(uuid)?;
     derive_host_id_from_raw(&normalized)
 }
 
-/// Read `data/crag-subscription/public/device_uuid` (if present) without following symlinks
-/// and derive its `host_id = sha256("crag-host-v1:" || flat32hex)`.
-///
-/// Matches `readStoredUuid` in `src/lib/vm/crag-subscription.mjs`:
-/// - Returns `Ok(None)` when `device_uuid` does not exist (legacy pre-v1.4.175 install).
-/// - Returns `Ok(Some(host_id))` when `device_uuid` is a regular non-symlink file containing
-///   a canonical lowercase `8-4-4-4-12` UUID (optional trailing newline).
-/// - Returns `Err(license_binding_mismatch)` when `device_uuid` exists but is a symlink,
-///   non-regular file, hardlinked, oversized, non-canonical, or invalid/placeholder UUID.
 pub fn read_host_id_from_device_uuid_file(
     path: &Path,
 ) -> Result<Option<String>, CragLicenseVerdict> {
@@ -372,7 +350,6 @@ pub fn read_host_id_from_device_uuid_file(
     Ok(Some(derived))
 }
 
-/// Read `/run/crag-host-machine-id` (or custom path) without following symlinks and derive host ID.
 pub fn read_host_id_from_machine_id_file(path: &Path) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 || meta.len() > 64 {
@@ -382,9 +359,6 @@ pub fn read_host_id_from_machine_id_file(path: &Path) -> Option<String> {
     derive_host_id_from_raw(&text)
 }
 
-/// Verify `public/host_id` binding against `public/device_uuid` (primary, v1.4.175+) or
-/// legacy `host_machine_id_file` (`/run/crag-host-machine-id`), matching Node SSOT
-/// (`src/lib/vm/crag-subscription.mjs`).
 fn verify_host_identity_binding(
     pub_dir: &Path,
     host_id: &str,
@@ -397,8 +371,6 @@ fn verify_host_identity_binding(
         }
         return Ok(());
     }
-    // Legacy pre-v1.4.175 path (no `public/device_uuid`): cross-check against
-    // `/run/crag-host-machine-id` (or configured override) when configured.
     if let Some(mid_file) = host_machine_id_file {
         let derived = read_host_id_from_machine_id_file(mid_file)
             .ok_or_else(|| CragLicenseVerdict::denied("license_binding_mismatch"))?;
@@ -434,7 +406,6 @@ impl CragAuthority {
         })
     }
 
-    /// Production pinned authority from `deploy/payload.json` (ZERO key rotation).
     pub fn pinned_default() -> Self {
         let auth = Self::from_pem_and_key_id(
             CRAG_DEFAULT_ISSUER_PUBLIC_KEY_PEM,
@@ -595,7 +566,6 @@ fn exact_keys(
     Ok(())
 }
 
-/// Strict byte-exact port of `verifyCragRegistration` (`src/lib/vm/crag-license.mjs:297-388`).
 pub fn verify_crag_registration(
     code: &str,
     device: &CragDeviceRecord,
@@ -713,7 +683,6 @@ fn verify_crag_registration_inner(
     Ok(CragLicenseVerdict::Allowed)
 }
 
-/// Strict byte-exact port of `verifyCragUniversal` (`src/lib/vm/crag-license.mjs:995-1067`).
 pub fn verify_crag_universal(
     code: &str,
     authority: &CragAuthority,
@@ -869,7 +838,6 @@ fn verify_crag_universal_inner(
     Ok(CragLicenseVerdict::Allowed)
 }
 
-/// Strict port of `hostEntitlement` (`CRAGH1.` / `CRAGH2.`) in `crag-license.mjs:594-642`.
 pub fn verify_crag_host_entitlement(
     code: &str,
     expected_host_id: &str,
@@ -1035,7 +1003,6 @@ pub fn verify_crag_host_entitlement(
     })
 }
 
-/// Strict port of `CRAGS1.` slot permit + `CRAGH1`/`CRAGH2` host entitlement binding check.
 pub fn verify_crag_slot_permit(
     slot_permit: &str,
     entitlement_code: &str,
@@ -1179,8 +1146,20 @@ struct TrustCacheState {
     order: VecDeque<PathBuf>,
 }
 
-/// Concrete `CragLicenseVerifier` implementing fail-closed local CRAG v2 package trust +
-/// `CRAGL1` / `CRAGU1` / `CRAGS1`+`CRAGH1|H2` verification with bounded LRU package caching.
+impl TrustCacheState {
+    fn insert(&mut self, canonical: PathBuf, entry: CachedTrustEntry) {
+        if self.entries.insert(canonical.clone(), entry).is_some() {
+            return;
+        }
+        self.order.push_back(canonical);
+        if self.order.len() > MAX_TRUST_ROOTS
+            && let Some(old) = self.order.pop_front()
+        {
+            self.entries.remove(&old);
+        }
+    }
+}
+
 pub struct LocalCragLicenseVerifier {
     fixed_authority: Option<CragAuthority>,
     expected_issuer_id: Option<String>,
@@ -1207,8 +1186,6 @@ impl LocalCragLicenseVerifier {
     }
 
     #[cfg(test)]
-    /// Pin expected issuer public key ID (e.g. `CRAG_DEFAULT_ISSUER_PUBLIC_KEY_ID`)
-    /// and optional payload key ID (`CRAG_DEFAULT_PAYLOAD_KEY_ID`). Zero key rotation.
     pub fn with_pinned_identity(
         expected_issuer_id: impl Into<String>,
         expected_payload_key_id: Option<String>,
@@ -1223,7 +1200,6 @@ impl LocalCragLicenseVerifier {
     }
 
     #[cfg(test)]
-    /// Use a pre-validated fixed `CragAuthority` (skipping on-disk package tree hashing).
     pub fn with_fixed_authority(authority: CragAuthority) -> Self {
         Self {
             fixed_authority: Some(authority),
@@ -1235,7 +1211,6 @@ impl LocalCragLicenseVerifier {
     }
 
     #[cfg(test)]
-    /// Override host machine-id file path (defaults to `/run/crag-host-machine-id` when checking host subscriptions).
     pub fn with_host_machine_id_file(mut self, path: PathBuf) -> Self {
         self.host_machine_id_file = Some(path);
         self
@@ -1298,15 +1273,7 @@ impl LocalCragLicenseVerifier {
         }
 
         if let Ok(mut guard) = self.trust_cache.write() {
-            if !guard.entries.contains_key(&canonical) {
-                if guard.entries.len() >= MAX_TRUST_ROOTS {
-                    if let Some(evicted) = guard.order.pop_front() {
-                        guard.entries.remove(&evicted);
-                    }
-                }
-                guard.order.push_back(canonical.clone());
-            }
-            guard.entries.insert(
+            guard.insert(
                 canonical,
                 CachedTrustEntry {
                     fingerprint: fp,
@@ -1348,7 +1315,6 @@ impl LocalCragLicenseVerifier {
         let license_dir = slot_license_dir(project_root, vm)?;
         let stored = read_optional_registration(&license_dir)?;
 
-        // 1. Host subscription (`CRAGS1.`)
         if stored == "CRAGS1" || stored.starts_with("CRAGS1.") {
             let device = load_verified_device(project_root, vm, &license_dir)?;
             let pub_dir = crag_subscription_public_dir(project_root);
@@ -1375,7 +1341,6 @@ impl LocalCragLicenseVerifier {
             ));
         }
 
-        // 2. Slot-local universal grant (`CRAGU1.`)
         if stored.starts_with("CRAGU1.") {
             let verdict = verify_crag_universal(&stored, &authority, now_sec);
             if verdict.is_allowed() {
@@ -1387,19 +1352,16 @@ impl LocalCragLicenseVerifier {
             return Ok(verdict);
         }
 
-        // 3. Shared installation universal grant (`CRAGU1.`) when slot has no `CRAGL1.`
         if !stored.starts_with("CRAGL1.") {
             if let Some(shared_verdict) = try_shared_universal(project_root, &authority, now_sec)? {
                 return Ok(shared_verdict);
             }
         }
 
-        // 4. Missing registration
         if stored.is_empty() {
             return Ok(CragLicenseVerdict::denied("license_required"));
         }
 
-        // 5. Device-bound registration (`CRAGL1.`)
         let device = load_verified_device(project_root, vm, &license_dir)?;
         Ok(verify_crag_registration(
             &stored, &device, &authority, now_sec,
@@ -1452,9 +1414,8 @@ fn slot_license_dir(
 }
 
 fn default_slot_run_dir(project_root: &Path, vm: &VmRuntimeRecord) -> PathBuf {
-    // The token file lives in the slot's run dir (`worker_run_dir`, as JS `workerPaths`
-    // resolves it). A cluster-node slot's kernel socket is a relay under
-    // `data/cluster/<node>/slots/<id>/`, which holds no `crag-license`.
+    // A cluster-node slot's kernel socket is a relay dir without `crag-license`;
+    // resolve the run dir from `worker_token_file` first.
     if let Some(ref token) = vm.worker_token_file {
         if let Some(parent) = token.parent() {
             if !parent.as_os_str().is_empty() {
@@ -1571,8 +1532,7 @@ fn try_shared_universal(
         return Ok(None);
     }
     let verdict = verify_crag_universal(&stored, authority, now_sec);
-    // Match `sharedUniversalLicense` (#1263): ignore payload key mismatch on shared grant
-    // so unbound slots report `license_required` instead of inheriting another payload's mismatch.
+    // Ignore payload key mismatch on shared grants so unbound slots report `license_required`.
     if verdict.code() == Some("license_payload_key_mismatch") {
         return Ok(None);
     }
@@ -1595,8 +1555,6 @@ fn normalize_guest_machine_id(raw: &str) -> Option<String> {
     }
 }
 
-/// Read `(is_kvm, guest_machine_id)` from `vms/<vm_id>.json` without following symlinks,
-/// matching `isKvmRuntime` (`runtime-kind.mjs`) and `kvmGuestId` (`crag-license.mjs`).
 fn read_slot_vm_meta(project_root: &Path, vm_id: &str) -> (bool, Option<String>) {
     let vm_json = project_root.join("vms").join(format!("{vm_id}.json"));
     let Ok(meta) = fs::symlink_metadata(&vm_json) else {
@@ -1654,10 +1612,7 @@ fn load_verified_device(
         return Err(CragLicenseVerdict::denied("license_unconfigured"));
     }
     let (disk_is_kvm, disk_guest_mid) = read_slot_vm_meta(project_root, vm.vm_id.as_str());
-    // Parity with `deviceContext` in `src/lib/vm/crag-license.mjs:246-260`:
-    // Docker slots bind `vms/<id>/machine-id` directly into `/etc/machine-id` and only verify
-    // `machine-id` against `device.json.machine_id_hash`. Only KVM guests cross-check
-    // `fingerprint.guest_machine_id` (falling back to legacy 32-hex `fingerprint_machine_id`).
+    // Only KVM guests cross-check `guest_machine_id`; Docker binds `vms/<id>/machine-id` directly.
     if vm.is_kvm || disk_is_kvm {
         let candidate_guest = vm
             .guest_machine_id
@@ -1849,7 +1804,6 @@ fn verify_package_tree(root: &Path) -> Result<CragAuthority, CragLicenseVerdict>
         .and_then(|v| v.as_object())
         .ok_or_else(|| CragLicenseVerdict::denied("license_unconfigured"))?;
 
-    // Collect all files under root (excluding manifest.json) and verify exact membership + SHA-256.
     let mut present = Vec::new();
     collect_files(root, "", &mut present)
         .map_err(|_| CragLicenseVerdict::denied("license_unconfigured"))?;
@@ -1947,7 +1901,7 @@ fn verify_package_tree(root: &Path) -> Result<CragAuthority, CragLicenseVerdict>
         return Err(CragLicenseVerdict::denied("license_unconfigured"));
     }
 
-    // Exact canonical key order matching `wrap-cli-runtime.mjs:557-568`.
+    // Signed JSON requires this exact key order for Ed25519 verification.
     let signed_json = format!(
         r#"{{"product":"crag-v2","format":"{format}","algorithm":"{algorithm}","key_id":"{key_id}","plaintext_sha256":"{plaintext_sha256}","ciphertext_sha256":"{ciphertext_sha256}"}}"#
     );
@@ -2003,7 +1957,6 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
-    // Exact vectors generated by Node.js (`src/lib/vm/crag-license.mjs` + `crag-subscription.mjs`).
     const VEC_ED_PUB_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc=\n-----END PUBLIC KEY-----\n";
     const VEC_ISSUER_ID: &str = "10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d";
     const VEC_KEY_ID: &str = "bb391415c05e39d77ca17381d3be3f7d0cd5e5332e5a579311adaa0aa62106e9";
@@ -2058,12 +2011,10 @@ mod tests {
             verify_crag_registration(VEC_CRAGL1, &dev, &auth, VEC_EXPIRES_AT - 1),
             CragLicenseVerdict::Allowed
         );
-        // Exact UTC expiry boundary -> fail closed
         assert_eq!(
             verify_crag_registration(VEC_CRAGL1, &dev, &auth, VEC_EXPIRES_AT).code(),
             Some("license_expired")
         );
-        // Before issued_at -> fail closed
         assert_eq!(
             verify_crag_registration(VEC_CRAGL1, &dev, &auth, VEC_ISSUED_AT - 1).code(),
             Some("license_not_yet_valid")
@@ -2097,7 +2048,6 @@ mod tests {
             verify_crag_slot_permit(VEC_CRAGS1, VEC_CRAGH2, &derived, &dev, &auth, VEC_ISSUED_AT),
             CragLicenseVerdict::Allowed
         );
-        // Wrong host fingerprint -> license_binding_mismatch
         let wrong_host = derive_host_id_from_raw("ffeeddccbbaa00998877665544332211").unwrap();
         assert_eq!(
             verify_crag_slot_permit(
@@ -2118,7 +2068,6 @@ mod tests {
         let auth = vec_authority();
         let dev = vec_device();
 
-        // 1. Bad signature (flipped last char of signature)
         let mut bad_sig = VEC_CRAGL1.to_owned();
         let replacement = if bad_sig.ends_with('w') { 'x' } else { 'w' };
         bad_sig.pop();
@@ -2128,7 +2077,6 @@ mod tests {
             Some("license_invalid")
         );
 
-        // 2. Wrong issuer public key (signed by different Ed25519 authority)
         let other_sk = SigningKey::from_bytes(&[0x99; 32]);
         let other_auth = CragAuthority {
             public_key: other_sk.verifying_key(),
@@ -2141,7 +2089,6 @@ mod tests {
             Some("license_invalid")
         );
 
-        // 3. Wrong payload key ID
         let mut wrong_key_auth = auth.clone();
         wrong_key_auth.payload_key_id = "0".repeat(64);
         assert_eq!(
@@ -2149,7 +2096,6 @@ mod tests {
             Some("license_payload_key_mismatch")
         );
 
-        // 4. Wrong device / VM binding
         let mut wrong_vm_dev = dev.clone();
         wrong_vm_dev.vm_id = "vm-other".to_owned();
         assert_eq!(
@@ -2164,7 +2110,6 @@ mod tests {
             Some("license_binding_mismatch")
         );
 
-        // 5. Tampered payload (re-signed with valid issuer key but corrupted GCM auth tag)
         let sk = SigningKey::from_bytes(&[0x11; 32]);
         let parts: Vec<&str> = VEC_CRAGL1.split('.').collect();
         let raw = decode_license_bytes(parts[1], None).unwrap();
@@ -2185,7 +2130,6 @@ mod tests {
             Some("license_invalid")
         );
 
-        // 6. Tampered expires_at (+1s off UTC calendar boundary, even if validly signed)
         let mut bad_exp: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         bad_exp["expires_at"] = serde_json::json!(VEC_EXPIRES_AT + 1);
         let bad_exp_raw = serde_json::to_vec(&bad_exp).unwrap();
@@ -2260,33 +2204,28 @@ mod tests {
             dataplane: CompactString::const_new("wrap"),
             ..VmRuntimeRecord::default()
         };
-        // Non-CRAG dataplane always allowed
         assert_eq!(
             verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT),
             CragLicenseVerdict::Allowed
         );
 
-        // CRAG dataplane with valid CRAGL1 -> Allowed
         vm.dataplane = CompactString::const_new("crag");
         assert_eq!(
             verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT),
             CragLicenseVerdict::Allowed
         );
 
-        // CRAG dataplane at UTC expiry -> license_expired
         assert_eq!(
             verifier.check_slot(&tmp, &vm, VEC_EXPIRES_AT).code(),
             Some("license_expired")
         );
 
-        // Docker slot (`is_kvm = false`) skips fingerprint machine-id cross-check (Node SSOT parity).
         vm.fingerprint_machine_id =
             Some(CompactString::const_new("11111111111111111111111111111111"));
         assert_eq!(
             verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT),
             CragLicenseVerdict::Allowed
         );
-        // KVM slot (`is_kvm = true`) enforces guest machine-id binding.
         vm.is_kvm = true;
         assert_eq!(
             verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT).code(),
@@ -2301,7 +2240,6 @@ mod tests {
         vm.guest_machine_id = None;
         vm.fingerprint_machine_id = None;
 
-        // Host subscription with matching vs mismatched host machine-id file
         let pub_dir = tmp
             .join("src")
             .join("data")
@@ -2326,7 +2264,6 @@ mod tests {
             CragLicenseVerdict::Allowed
         );
 
-        // Corrupt host machine-id file -> license_binding_mismatch
         fs::write(&host_mid_file, "00112233445566778899aabbccddeeff\n").unwrap();
         assert_eq!(
             sub_verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT).code(),
@@ -2334,6 +2271,35 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn trust_fleet_keeps_distinct_roots_and_replaces_duplicate_inserts() {
+        let mut cache = TrustCacheState::default();
+        let entry = CachedTrustEntry {
+            fingerprint: String::new(),
+            authority: vec_authority(),
+        };
+        for pass in 0..2 {
+            let mut misses = 0;
+            for i in 0..1000 {
+                let path = PathBuf::from(format!("slot-{i}"));
+                if !cache.entries.contains_key(&path) {
+                    misses += 1;
+                    cache.insert(path, entry.clone());
+                }
+            }
+            assert_eq!(misses, if pass == 0 { 1000 } else { 0 });
+        }
+        for i in 0..=MAX_TRUST_ROOTS {
+            let path = PathBuf::from(format!("slot-{i}"));
+            cache.insert(path.clone(), entry.clone());
+            cache.insert(path, entry.clone());
+        }
+        assert_eq!(cache.entries.len(), MAX_TRUST_ROOTS);
+        assert_eq!(cache.order.len(), MAX_TRUST_ROOTS);
+        assert!(!cache.entries.contains_key(Path::new("slot-0")));
+        assert!(cache.entries.contains_key(Path::new("slot-1")));
     }
 
     #[test]
@@ -2410,7 +2376,6 @@ mod tests {
         )
         .unwrap();
 
-        // Install shared universal grant (CRAGU1) in run/crag-universal/registration.code
         let uni_dir = tmp.join("run").join("crag-universal");
         fs::create_dir_all(&uni_dir).unwrap();
         let uni_reg = uni_dir.join("registration.code");
@@ -2428,7 +2393,6 @@ mod tests {
             ..VmRuntimeRecord::default()
         };
 
-        // Valid package + matching pinned issuer/payload IDs -> Allowed
         let pinned = LocalCragLicenseVerifier::with_pinned_identity(
             VEC_ISSUER_ID,
             Some(VEC_KEY_ID.to_owned()),
@@ -2437,13 +2401,11 @@ mod tests {
             pinned.check_slot(&tmp, &vm, VEC_ISSUED_AT),
             CragLicenseVerdict::Allowed
         );
-        // Second call hits trust cache
         assert_eq!(
             pinned.check_slot(&tmp, &vm, VEC_ISSUED_AT),
             CragLicenseVerdict::Allowed
         );
 
-        // Wrong pinned issuer ID -> license_unconfigured
         let wrong_issuer = LocalCragLicenseVerifier::with_pinned_identity(
             CRAG_DEFAULT_ISSUER_PUBLIC_KEY_ID,
             Some(VEC_KEY_ID.to_owned()),
@@ -2453,7 +2415,6 @@ mod tests {
             Some("license_unconfigured")
         );
 
-        // Wrong pinned payload key ID -> license_payload_key_mismatch
         let wrong_payload = LocalCragLicenseVerifier::with_pinned_identity(
             VEC_ISSUER_ID,
             Some(CRAG_DEFAULT_PAYLOAD_KEY_ID.to_owned()),
@@ -2463,7 +2424,6 @@ mod tests {
             Some("license_payload_key_mismatch")
         );
 
-        // Unlisted member added -> invalidates cached package trust -> license_unconfigured
         let unlisted = pkg_dir.join("unlisted-file");
         fs::write(&unlisted, b"injected").unwrap();
         assert_eq!(
@@ -2472,7 +2432,6 @@ mod tests {
         );
         fs::remove_file(&unlisted).unwrap();
 
-        // Tampered payload file -> license_unconfigured
         fs::write(
             pkg_dir.join("crag-v2.payload.enc"),
             b"CRAGV2E1tampered_bytes_123456789012345678901234567890",
@@ -2483,7 +2442,6 @@ mod tests {
             Some("license_unconfigured")
         );
 
-        // DrvFS path -> fail closed with license_unconfigured
         let drvfs = Path::new("/mnt/c/not-allowed");
         assert_eq!(
             pinned.check_slot(drvfs, &vm, VEC_ISSUED_AT).code(),
@@ -2499,7 +2457,6 @@ mod tests {
         let auth = vec_authority();
         let dev = vec_device();
 
-        // Build CRAGH1 with slot_limit=1 and CRAGS1 with seat=2 -> license_crag_host_over_quota
         let h1_claims = serde_json::json!({
             "version": 1,
             "product": "crag-v2",
@@ -2536,7 +2493,6 @@ mod tests {
             Some("license_crag_host_over_quota")
         );
 
-        // CRAGH2 with empty roster revokes VEC_CRAGS1 -> license_binding_mismatch
         let h2_empty = serde_json::json!({
             "version": 2,
             "product": "crag-v2",
@@ -2571,7 +2527,6 @@ mod tests {
 
     #[test]
     fn device_uuid_normalization_and_host_id_derivation_match_node_ssot() {
-        // Matches `formatDeviceUuid`, `normalizeDeviceUuid`, `uuidToHostId` in `crag-subscription.mjs`.
         let expected_uuid = "11223344-5566-7788-9900-aabbccddeeff";
         assert_eq!(
             format_device_uuid(VEC_HOST_RAW).as_deref(),
@@ -2587,7 +2542,6 @@ mod tests {
         );
         assert_eq!(uuid_to_host_id(expected_uuid).as_deref(), Some(VEC_HOST_ID));
 
-        // Real production vectors verified against Node `crag-subscription.mjs` (`ph24` & `claudeify`).
         assert_eq!(
             uuid_to_host_id("6b86919e-a1ad-435b-9c08-a069b0ef8185").as_deref(),
             Some("d098635bbe7e1904dfb6429e9a14486d46d85173e1c57f008473c9101a7a72c4")
@@ -2597,7 +2551,6 @@ mod tests {
             Some("d78b247d903795b3d3c56f68ffc13b2c621fc458c6616f5697d74c6af1b731cc")
         );
 
-        // Placeholders and malformed inputs rejected.
         assert_eq!(
             normalize_device_uuid("00000000-0000-0000-0000-000000000000"),
             None
@@ -2654,8 +2607,6 @@ mod tests {
         let canonical_uuid = format_device_uuid(VEC_HOST_RAW).unwrap();
         fs::write(&host_id_path, VEC_HOST_ID).unwrap();
         fs::write(&ent_path, format!("{VEC_CRAGH2}\n")).unwrap();
-        // Simulate a migrated / MAC-derived host (like `ph24` and `claudeify`) where
-        // `/run/crag-host-machine-id` differs from `public/device_uuid`.
         fs::write(&host_mid_file, "5b1980e1749540b99bb4b0c8030bccbc\n").unwrap();
 
         let vm = VmRuntimeRecord {
@@ -2667,21 +2618,17 @@ mod tests {
             .with_host_machine_id_file(host_mid_file.clone());
         let plain_verifier = LocalCragLicenseVerifier::with_fixed_authority(vec_authority());
 
-        // (a) Legacy path (no `public/device_uuid`) with mismatched `/run/crag-host-machine-id` -> rejected.
         assert_eq!(
             sub_verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT).code(),
             Some("license_binding_mismatch")
         );
 
-        // (a2) Legacy path (no `public/device_uuid`) with matching `/run/crag-host-machine-id` -> Allowed.
         fs::write(&host_mid_file, format!("{VEC_HOST_RAW}\n")).unwrap();
         assert_eq!(
             sub_verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT),
             CragLicenseVerdict::Allowed
         );
 
-        // (b) Modern path (v1.4.175+ `public/device_uuid` present): matches `public/host_id`
-        // even when `/run/crag-host-machine-id` differs -> Allowed!
         fs::write(&host_mid_file, "5b1980e1749540b99bb4b0c8030bccbc\n").unwrap();
         fs::write(&uuid_path, &canonical_uuid).unwrap();
         assert_eq!(
@@ -2693,14 +2640,12 @@ mod tests {
             CragLicenseVerdict::Allowed
         );
 
-        // (b2) Trailing newline in `public/device_uuid` is tolerated.
         fs::write(&uuid_path, format!("{canonical_uuid}\n")).unwrap();
         assert_eq!(
             sub_verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT),
             CragLicenseVerdict::Allowed
         );
 
-        // (b3) Missing `/run/crag-host-machine-id` still succeeds when `public/device_uuid` matches `public/host_id`.
         fs::remove_file(&host_mid_file).unwrap();
         assert_eq!(
             sub_verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT),
@@ -2708,7 +2653,6 @@ mod tests {
         );
         fs::write(&host_mid_file, "5b1980e1749540b99bb4b0c8030bccbc\n").unwrap();
 
-        // (c1) Tampered `public/device_uuid` (valid UUID deriving different host_id) -> rejected even without `host_machine_id_file`.
         fs::write(&uuid_path, "00112233-4455-6677-8899-aabbccddeeff").unwrap();
         assert_eq!(
             sub_verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT).code(),
@@ -2719,7 +2663,6 @@ mod tests {
             Some("license_binding_mismatch")
         );
 
-        // (c2) Non-canonical `public/device_uuid` (uppercase / undashed / placeholder) -> rejected.
         fs::write(&uuid_path, canonical_uuid.to_ascii_uppercase()).unwrap();
         assert_eq!(
             sub_verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT).code(),
@@ -2731,7 +2674,6 @@ mod tests {
             Some("license_binding_mismatch")
         );
 
-        // (c3) Symlink `public/device_uuid` -> rejected.
         #[cfg(unix)]
         {
             let target_uuid = tmp.join("symlink-uuid-target");
@@ -2745,7 +2687,6 @@ mod tests {
             fs::remove_file(&uuid_path).unwrap();
         }
 
-        // (c4) Tampered `public/host_id` with original `public/device_uuid` -> rejected.
         fs::write(&uuid_path, &canonical_uuid).unwrap();
         let other_uuid = "ffeeddcc-bbaa-0099-8877-665544332211";
         let other_host_id = uuid_to_host_id(other_uuid).unwrap();
@@ -2755,8 +2696,6 @@ mod tests {
             Some("license_binding_mismatch")
         );
 
-        // (c5) Forged matching (`public/host_id`, `public/device_uuid`) pair still rejected
-        // against Authority-signed `entitlement.code` and `CRAGS1`.
         fs::write(&uuid_path, other_uuid).unwrap();
         assert_eq!(
             sub_verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT).code(),
@@ -2790,7 +2729,6 @@ mod tests {
             default_slot_run_dir(root, &socket_only),
             PathBuf::from("/srv/vm2api/data/cluster/node-1/slots/cf-node")
         );
-        // A token path without a directory part has no run dir to offer; fall back to the socket's parent.
         let dirless_token = VmRuntimeRecord {
             worker_token_file: Some(PathBuf::from("internal.token")),
             ..relay.clone()
@@ -2854,16 +2792,12 @@ mod tests {
         let mut vm = VmRuntimeRecord {
             vm_id: CompactString::const_new("vm-13"),
             dataplane: CompactString::const_new("crag"),
-            // 64-hex persona/official machine_id (like `ph24/vm-10` & `claudeify/cf-*`)
             fingerprint_machine_id: Some(CompactString::const_new(
                 "86a3d36488091877a1ea46a9cc91d4d6148cd35727dbee34ddfcde766152bd08",
             )),
             ..VmRuntimeRecord::default()
         };
 
-        // 1. Docker slot (`is_kvm = false`): both 64-hex CC telemetry `fingerprint.machine_id`
-        //    and stale/differing 32-hex `guest_machine_id` are ignored (Docker binds `/etc/machine-id`
-        //    directly from `vms/<id>/machine-id`, matching `deviceContext` in `crag-license.mjs`).
         assert_eq!(
             verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT),
             CragLicenseVerdict::Allowed
@@ -2888,8 +2822,6 @@ mod tests {
             CragLicenseVerdict::Allowed
         );
 
-        // 2. KVM slot (`runtime.type = "kvm"` on disk, even if `vm.is_kvm` wasn't set by caller):
-        //    matching `fingerprint.guest_machine_id` + 64-hex `fingerprint.machine_id` -> Allowed.
         fs::write(
             &vm_json,
             serde_json::json!({
@@ -2908,7 +2840,6 @@ mod tests {
             CragLicenseVerdict::Allowed
         );
 
-        // 3. KVM slot with tampered `fingerprint.guest_machine_id` -> license_binding_mismatch.
         fs::write(
             &vm_json,
             serde_json::json!({
@@ -2927,7 +2858,6 @@ mod tests {
             Some("license_binding_mismatch")
         );
 
-        // 4. KVM slot without `guest_machine_id` and only 64-hex `fingerprint_machine_id` -> license_unconfigured.
         fs::remove_file(&vm_json).unwrap();
         vm.is_kvm = true;
         assert_eq!(
@@ -2935,14 +2865,12 @@ mod tests {
             Some("license_unconfigured")
         );
 
-        // 5. Legacy KVM slot (no `vms/vm-13.json`) with mismatched 32-hex `fingerprint_machine_id` -> license_binding_mismatch.
         vm.fingerprint_machine_id =
             Some(CompactString::const_new("11111111111111111111111111111111"));
         assert_eq!(
             verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT).code(),
             Some("license_binding_mismatch")
         );
-        // Matching `vm.guest_machine_id` takes precedence over stale `fingerprint_machine_id`.
         vm.guest_machine_id = Some(CompactString::const_new(guest_mid));
         assert_eq!(
             verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT),

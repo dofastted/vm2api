@@ -129,6 +129,7 @@ export type OauthFlavor = 'cai' | 'claude_code' | 'setup_token'
 
 /** SIWC 账号的非敏感信息，后端不返回任何 token。 */
 export type VmSiwc = {
+  enabled?: boolean
   client_id?: string
   subject?: string
   email?: string | null
@@ -760,7 +761,7 @@ export type Vm = {
   origin?: string | null
   email?: string
   status?: string
-  /** 用 ChatGPT 登录（SIWC）上号的账号。有它的槽不参与调度，`has_token` 恒为 false。 */
+  /** 用 ChatGPT 登录（SIWC）上号的账号。`enabled` 控制是否加入 SIWC 推理号池。 */
   siwc?: VmSiwc | null
   has_token?: boolean
   has_refresh?: boolean
@@ -907,6 +908,7 @@ export type Vm = {
     subscription_type: string
     rate_limit_tier?: string | null
     seat_tier?: string | null
+    organization_role?: string | null
   } | null
   subscription_type?: string | null
   rate_limit_tier?: string | null
@@ -1080,6 +1082,10 @@ export type Vm = {
   probe_source?: string
   /** 最近一次刷票失败的原因。与 `last_probe.error` 是两条独立的失效来源。 */
   refresh_error?: string
+  /** 最近一次刷票失败时间（ISO 字符串）。 */
+  refresh_error_at?: string | null
+  /** 操作员备注。 */
+  note?: string | null
   extra_usage?: unknown
   runtime?: Record<string, unknown>
   fingerprint?: Record<string, unknown>
@@ -1299,7 +1305,7 @@ export type VmBillingPeriod = {
   total_cost: number
 }
 
-/** `billing.prev_window_5h` / `prev_window_7d`：上一个已结束的额度窗口，花费按窗口起止从日志汇总。 */
+/** `billing.prev_window_5h` / `prev_window_7d`：上一个已结束的额度窗口，花费按窗口起止从日志或持久化统计摘要汇总。 */
 export type VmClosedWindow = VmBillingPeriod & {
   start: string
   end: string
@@ -1308,13 +1314,120 @@ export type VmClosedWindow = VmBillingPeriod & {
   /** 含缓存的 token 合计。 */
   tokens: number
   unpriced: number
+  /** 窗口统计是否完整覆盖窗口起点（独立于原始请求日志保留期）。 */
+  coverage_complete?: boolean
+  /** 该已结束窗口按 `total_cost / used_ratio` 推算出的满额容量（USD）。 */
+  estimated_total_usd?: number | null
+  /** 数据来源：`logs` / `persisted` / `merged`。 */
+  source?: 'logs' | 'persisted' | 'merged' | string
 }
 
-/** `billing.window_5h_projection`：本窗口预计剩余。`source` 是总额度按哪个窗口推算，null 为算不出。 */
+/** `billing.window_5h_projection` / `window_7d_projection`：本窗口预计剩余。`source` 是总额度按哪个窗口推算，null 为算不出。 */
 export type VmWindowProjection = {
   source: 'current' | 'previous' | null
   total_usd: number | null
   remaining_usd: number | null
+}
+
+/** 单凭证某周期（5H / 7D）当前窗口的统计快照（仅统计结果，不保留明细日志）。 */
+export type VmCycleSnapshot = VmBillingPeriod & {
+  start: string | null
+  end: string | null
+  used_ratio: number | null
+  tokens: number
+  unpriced: number
+  estimated_total_usd?: number | null
+  remaining_usd?: number | null
+  estimate_status?: string | null
+  coverage_complete?: boolean
+}
+
+/** 当前周期相对上一周期的差值统计。 */
+export type VmCycleDelta = {
+  cost_diff_usd: number
+  cost_diff_pct: number | null
+  tokens_diff: number
+  requests_diff: number
+  used_ratio_diff: number | null
+  estimated_total_diff_usd: number | null
+}
+
+/** 已归档的历史周期统计摘要（仅汇总统计结果，不包含原始请求明细）。 */
+export type VmArchivedCycleSummary = {
+  start: string
+  end: string
+  status?: 'closed' | 'open' | string
+  used_ratio: number
+  requests: number
+  tokens: number
+  total_cost: number
+  unpriced: number
+  estimated_total_usd?: number | null
+  coverage_complete?: boolean
+  closed_at?: string | null
+}
+
+export type VmCyclePair = {
+  current: VmCycleSnapshot
+  previous: VmClosedWindow | null
+  projection: VmWindowProjection | null
+  delta: VmCycleDelta | null
+}
+
+export type VmCycleComparison = {
+  credential_key: string | null
+  storage: 'summary_only' | string
+  window_5h: VmCyclePair
+  window_7d: VmCyclePair
+  recent_cycles_5h?: VmArchivedCycleSummary[]
+  recent_cycles_7d?: VmArchivedCycleSummary[]
+}
+
+export type AccountImportDraftProfile = {
+  email?: string | null
+  suggested_name?: string | null
+  account_uuid?: string | null
+  org_uuid?: string | null
+  tier?: string | null
+  plan_type?: string | null
+  subscription_expires_at?: string | null
+  has_refresh?: boolean
+  token_expires_at?: string | number | null
+  scope?: string | null
+  auth_scheme?: string | null
+  proxy_id?: string | null
+  proxy_hint?: string | null
+  source?: string | null
+}
+
+export type AccountImportAuthUrlResponse = {
+  auth_url: string
+  session_id: string
+  draft_scope_id: string
+  platform: 'anthropic' | 'openai'
+  flavor?: string
+  proxy_id?: string | null
+  proxy_hint?: string | null
+  expires_in?: number
+}
+
+export type AccountImportExchangeResponse = {
+  draft_id: string
+  expires_at: number
+  platform: 'anthropic' | 'openai'
+  credential_kind: string
+  profile: AccountImportDraftProfile
+}
+
+export type AccountImportCommitResponse = {
+  vm: Vm
+  created_new: boolean
+  credential_committed: boolean
+  oauth_email?: string | null
+  official_cc_bootstrap?: Record<string, unknown> | null
+  allocated_proxy?: Record<string, unknown> | null
+  start_error?: string | null
+  proxy_error?: string | null
 }
 
 export type VmDetailPayload = {
@@ -1333,9 +1446,13 @@ export type VmDetailPayload = {
         usage_stats?: VmUsageStats | null
         window_5h?: VmBillingPeriod | null
         window_7d?: VmBillingPeriod | null
+        window_5h_start?: string | null
+        window_7d_start?: string | null
         prev_window_5h?: VmClosedWindow | null
         prev_window_7d?: VmClosedWindow | null
         window_5h_projection?: VmWindowProjection | null
+        window_7d_projection?: VmWindowProjection | null
+        cycle_comparison?: VmCycleComparison | null
       })
     | null
   [key: string]: unknown

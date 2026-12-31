@@ -211,10 +211,10 @@ export function KeysPage({
       else next.delete(id)
       return next
     })
-  // 密钥列表本身不展示单台 VM 名称，仅在打开密钥统计弹窗时按需拉取 VM 列表（§4.6 ⑤）。
+  // 密钥列表本身不展示单台 VM 名称，仅在编辑密钥或打开统计弹窗时按需拉取 VM 列表。
   const vms = useQuery({
     ...vmsListQueryOptions(),
-    enabled: !!statsId,
+    enabled: !!statsId || !!editor?.open,
   })
   const vmItems = vms.data?.items || []
   const keys = q.data?.keys || []
@@ -472,6 +472,10 @@ export function KeysPage({
             defaultConcurrency={q.data?.default_key_concurrency}
             pending={create.isPending || edit.isPending}
             saveError={editor.item ? edit.error : create.error}
+            vms={vmItems}
+            vmsReady={!vms.isPending && !vms.isError}
+            vmsError={vms.isError}
+            onRetryVms={() => void vms.refetch()}
             onSubmit={(draft) =>
               editor.item
                 ? edit.mutate({ item: editor.item, draft })

@@ -1,12 +1,3 @@
-//! Official Google AI Plan (`pi` protocol / Google Interactions `:createPerUserQuota`)
-//! configuration, 4-model catalog, thinking-level clamping, stateless Interactions API
-//! [`PlatformBuilder`] (`GoogleInteractionsBuilder`), symmetric SSE decoder
-//! (`GoogleInteractionsUpstreamEventDecoder`), native Interactions payload rewriter, and
-//! official error classifier (`classify_google_interactions_error`).
-//!
-//! Aligned 1:1 with `earendil-works/pi#12614` (`google-interactions.ts`,
-//! `google-interactions-errors.ts`, `catalog/providers/google-ai-plan.ts`).
-
 use crate::{BuildError, DecodeError, OutboundRequest, PlatformBuilder, UpstreamEventDecoder};
 use compact_str::CompactString;
 use gateway_ir::{
@@ -23,41 +14,25 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 use url::Url;
 
-/// Default Interactions API base URL (official Google AI Ultra plan partner endpoint).
 pub const DEFAULT_GOOGLE_AI_PLAN_BASE_URL: &str =
     "https://generativelanguage.googleapis.com/v1beta";
-/// Interactions API endpoint suffix appended to `base_url`.
 pub const INTERACTIONS_CREATE_PATH: &str = "/interactions:createPerUserQuota";
-/// Google OAuth 2.0 authorization endpoint.
 pub const GOOGLE_OAUTH_AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
-/// Google OAuth 2.0 token endpoint (used for both authorization_code exchange and DPoP refresh).
 pub const GOOGLE_OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-/// Required OAuth scope for Google AI Ultra plan per-user quota access.
 pub const GOOGLE_AI_PLAN_PER_USER_QUOTA_SCOPE: &str =
     "https://www.googleapis.com/auth/generative-language.peruserquota";
-/// Full space-delimited OAuth scopes requested during Google AI Plan login.
 pub const GOOGLE_AI_PLAN_OAUTH_SCOPES: &str =
     "openid email profile https://www.googleapis.com/auth/generative-language.peruserquota";
-/// Environment variable for injecting a default Google AI Plan OAuth client ID at runtime.
 pub const ENV_GOOGLE_AI_PLAN_OAUTH_CLIENT_ID: &str = "VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_ID";
-/// Environment variable for injecting a default Google AI Plan OAuth client secret at runtime.
 pub const ENV_GOOGLE_AI_PLAN_OAUTH_CLIENT_SECRET: &str =
     "VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_SECRET";
-/// Default client identity User-Agent (`<app>/<version>`).
 pub const DEFAULT_GOOGLE_AI_PLAN_USER_AGENT: &str = "pi/0.68.0";
-/// Mask sentinel for `oauth_client_secret` in public API responses and patch preservation.
 pub const GOOGLE_AI_PLAN_SECRET_MASK: &str = "********";
-/// Google Interactions API max serialized request body size (100 MiB).
 pub const MAX_INTERACTIONS_BODY_BYTES: usize = 100 * 1024 * 1024;
-/// Google Interactions API max inline images per request.
 pub const MAX_INTERACTIONS_IMAGES: usize = 3_600;
-/// Google-documented sentinel thought signature for replaying unsigned tool calls (e.g. cross-model switch).
 pub const SKIP_THOUGHT_SIGNATURE_VALIDATOR: &str = "skip_thought_signature_validator";
 
-/// Same as `routing.gemini.pool.first_byte_timeout_ms` (180s): both bound the wait for the
-/// first upstream byte of one Gemini turn.
 pub const DEFAULT_HEADER_TIMEOUT_MS: u64 = 180_000;
-/// Pre-180s default kept only for docs/history; no longer treated as unset.
 pub const MIN_HEADER_TIMEOUT_MS: u64 = 5_000;
 pub const MAX_HEADER_TIMEOUT_MS: u64 = 600_000;
 
@@ -72,7 +47,6 @@ pub const MAX_OAUTH_TIMEOUT_MS: u64 = 900_000;
 const PLANS_URL: &str = "https://one.google.com/ai";
 const SIGN_IN_AGAIN_HINT: &str = "Run /login to sign in again.";
 
-/// Forbidden custom header names that could corrupt OAuth/DPoP/HTTP framing.
 const FORBIDDEN_CUSTOM_HEADERS: &[&str] = &[
     "authorization",
     "dpop",
@@ -103,10 +77,6 @@ static INSUFFICIENT_SCOPES_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)insufficient authentication scopes").unwrap());
 static OAUTH_CLIENT_NOT_AUTH_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)oauth client is not authorized").unwrap());
-
-// ============================================================================
-// Fixed 4-Model Catalog (`catalog/providers/google-ai-plan.ts`)
-// ============================================================================
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct GoogleAiPlanModelSpec {
@@ -161,9 +131,6 @@ pub const GOOGLE_AI_PLAN_MODELS: &[GoogleAiPlanModelSpec] = &[
     },
 ];
 
-/// Normalizes an inbound Gemini model identifier (stripping optional `models/` prefix and
-/// optional `-thinking-<level>` / `-<level>` effort suffix) and resolves it against the
-/// fixed 4-model Google AI Plan catalog.
 pub fn resolve_google_ai_plan_model(
     raw_model: &str,
 ) -> Option<(&'static GoogleAiPlanModelSpec, Option<&'static str>)> {
@@ -182,12 +149,10 @@ pub fn resolve_google_ai_plan_model(
         .map(|rest| format!("gemini-helium{rest}"))
         .unwrap_or(lower);
 
-    // Direct match first.
     if let Some(spec) = GOOGLE_AI_PLAN_MODELS.iter().find(|m| m.id == lower) {
         return Some((spec, None));
     }
 
-    // Optional effort suffix aliases (e.g. `gemini-4-hydrogen-high`, `gemini-4-neon-thinking-xhigh`).
     const SUFFIXES: &[(&str, &str)] = &[
         ("-thinking-xhigh", "xhigh"),
         ("-thinking-high", "high"),
@@ -214,18 +179,10 @@ pub fn resolve_google_ai_plan_model(
     None
 }
 
-/// True when `raw_model` belongs to the fixed 4-model Google AI Plan catalog.
 pub fn is_google_ai_plan_model(raw_model: &str) -> bool {
     resolve_google_ai_plan_model(raw_model).is_some()
 }
 
-/// Clamps any requested thinking level (`off | minimal | low | medium | high | xhigh | max`)
-/// to the nearest supported level in `spec.thinking_levels`.
-///
-/// Mirrors `clampThinkingLevel` in `pi#12614`:
-/// - `gemini-4-hydrogen` / `gemini-4-neon`: `off`/`minimal` -> `low`, `max` -> `xhigh`
-/// - `gemini-4-carbon`: `off`/`minimal` -> `low`, `xhigh`/`max` -> `high`
-/// - `gemini-3.5-flash-lite`: `off` -> `minimal`, `xhigh`/`max` -> `high`
 pub fn clamp_google_ai_plan_thinking_level(
     spec: &GoogleAiPlanModelSpec,
     requested: Option<&str>,
@@ -234,7 +191,6 @@ pub fn clamp_google_ai_plan_thinking_level(
     let ordered: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
     let req_idx = ordered.iter().position(|&v| v == raw).unwrap_or(0);
 
-    // Exact supported level match.
     if let Some(&exact) = spec
         .thinking_levels
         .iter()
@@ -243,14 +199,12 @@ pub fn clamp_google_ai_plan_thinking_level(
         return exact;
     }
 
-    // Clamp up if requested is below minimum supported level; otherwise clamp down to highest supported <= req.
     let min_level = spec.thinking_levels.first().copied().unwrap_or("low");
     let min_idx = ordered.iter().position(|&v| v == min_level).unwrap_or(2);
     if req_idx <= min_idx {
         return min_level;
     }
 
-    // Walk downward from req_idx to find highest supported level <= requested.
     for &candidate in ordered[..=req_idx].iter().rev() {
         if let Some(&found) = spec.thinking_levels.iter().find(|&&lvl| lvl == candidate) {
             return found;
@@ -259,7 +213,6 @@ pub fn clamp_google_ai_plan_thinking_level(
     min_level
 }
 
-/// Maps `ThinkingMode` + optional `effort` + optional model-suffix effort to a requested thinking level string.
 fn resolve_requested_thinking_level(
     thinking: &ThinkingMode,
     effort: Option<&str>,
@@ -312,11 +265,6 @@ fn resolve_requested_thinking_level(
         .map(str::to_ascii_lowercase)
 }
 
-// ============================================================================
-// Configuration & Per-Account Transport Modes
-// ============================================================================
-
-/// Global default transport mode for Gemini accounts whose per-account setting is `inherit`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoogleAiPlanDefaultTransport {
@@ -350,7 +298,6 @@ impl GoogleAiPlanDefaultTransport {
     }
 }
 
-/// Per-account transport mode stored on each Gemini account (`envId`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoogleAiPlanTransportMode {
@@ -386,7 +333,6 @@ impl GoogleAiPlanTransportMode {
         }
     }
 
-    /// Resolves `Inherit` against the global `default_transport`.
     pub fn resolve(
         self,
         default_transport: GoogleAiPlanDefaultTransport,
@@ -400,7 +346,6 @@ impl GoogleAiPlanTransportMode {
     }
 }
 
-/// System prompt rewrite mode applied before forwarding to Google Interactions API.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoogleAiPlanSystemPromptMode {
@@ -432,7 +377,6 @@ impl GoogleAiPlanSystemPromptMode {
     }
 }
 
-/// Complete official Google AI Plan forwarding configuration (`routing.gemini.official_forward`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GoogleAiPlanConfig {
     #[serde(default)]
@@ -509,9 +453,6 @@ impl Default for GoogleAiPlanConfig {
 }
 
 impl GoogleAiPlanConfig {
-    /// Effective first-byte header timeout: explicit override when set, otherwise inherits
-    /// `gemini.pool.first_byte_timeout_ms` / `vendors.google.scheduler.first_byte_timeout_ms`,
-    /// falling back to `DEFAULT_HEADER_TIMEOUT_MS` (180s).
     pub fn effective_header_timeout_ms(&self, routing_raw: &Value) -> u64 {
         if let Some(v) = self.header_timeout_ms {
             return v.clamp(MIN_HEADER_TIMEOUT_MS, MAX_HEADER_TIMEOUT_MS);
@@ -525,9 +466,6 @@ impl GoogleAiPlanConfig {
             .unwrap_or(DEFAULT_HEADER_TIMEOUT_MS)
     }
 
-    /// Effective stream idle timeout: explicit override when set, otherwise inherits
-    /// `gemini.pool.idle_timeout_ms` / `vendors.google.scheduler.stream_idle_timeout_ms`,
-    /// falling back to `DEFAULT_STREAM_IDLE_TIMEOUT_MS` (180s).
     pub fn effective_stream_idle_timeout_ms(&self, routing_raw: &Value) -> u64 {
         if let Some(v) = self.stream_idle_timeout_ms {
             return v.clamp(MIN_STREAM_IDLE_TIMEOUT_MS, MAX_STREAM_IDLE_TIMEOUT_MS);
@@ -543,8 +481,6 @@ impl GoogleAiPlanConfig {
             .unwrap_or(DEFAULT_STREAM_IDLE_TIMEOUT_MS)
     }
 
-    /// Extracts and normalizes `routing.gemini.official_forward` from a raw `routing.json` Value.
-    /// Falls back safely to defaults on any missing/malformed fields.
     pub fn from_routing_json(routing_raw: &Value) -> Self {
         let mut cfg = Self::default();
         let Some(obj) = routing_raw
@@ -614,8 +550,7 @@ impl GoogleAiPlanConfig {
         cfg
     }
 
-    /// Strictly validates and merges a partial JSON config patch onto `self`.
-    /// Preserves existing `oauth_client_secret` when `"********"` is submitted.
+    /// Validates/merges a partial config patch, preserving existing `oauth_client_secret` on `"********"`.
     pub fn apply_validated_patch(&self, patch: &Value) -> Result<Self, String> {
         let obj = patch
             .as_object()
@@ -676,7 +611,6 @@ impl GoogleAiPlanConfig {
                     .ok_or_else(|| "oauth_client_secret must be a string or null".to_owned())?;
                 let trimmed = s.trim();
                 if trimmed == GOOGLE_AI_PLAN_SECRET_MASK {
-                    // Keep existing secret untouched.
                 } else if trimmed.is_empty() {
                     next.oauth_client_secret.clear();
                 } else {
@@ -770,12 +704,10 @@ impl GoogleAiPlanConfig {
         Ok(next)
     }
 
-    /// Returns true when both OAuth client ID and secret are configured (via routing.json or env).
     pub fn oauth_client_configured(&self) -> bool {
         !self.oauth_client_id.trim().is_empty() && !self.oauth_client_secret.trim().is_empty()
     }
 
-    /// Serializes a public-safe view with `oauth_client_secret` masked.
     pub fn to_public_json(&self) -> Value {
         let env_id = default_client_id();
         let env_secret = default_client_secret();
@@ -802,7 +734,6 @@ impl GoogleAiPlanConfig {
         })
     }
 
-    /// Builds the full upstream Interactions endpoint URL (`<base_url>/interactions:createPerUserQuota`).
     pub fn interactions_endpoint_url(&self) -> String {
         format!(
             "{}{}",
@@ -811,8 +742,6 @@ impl GoogleAiPlanConfig {
         )
     }
 
-    /// Builds outbound HTTP headers for Interactions API requests (UA + custom headers + SSE/JSON).
-    /// Note: `Authorization: Bearer <token>` is injected by the HTTP client at dispatch time.
     pub fn build_request_headers(&self) -> Result<HeaderMap, BuildError> {
         let mut headers = HeaderMap::new();
         let ua = HeaderValue::from_str(&self.user_agent).map_err(|e| {
@@ -838,7 +767,6 @@ impl GoogleAiPlanConfig {
         Ok(headers)
     }
 
-    /// Rewrites a system instruction string according to `system_prompt_mode` & `system_prompt_text`.
     pub fn apply_system_prompt_rewrite(&self, incoming: Option<&str>) -> Option<String> {
         let clean_in = incoming.map(str::trim).filter(|s| !s.is_empty());
         let clean_cfg = self.system_prompt_text.trim();
@@ -944,13 +872,7 @@ pub fn validate_custom_headers_map(
     Ok(out)
 }
 
-// ============================================================================
-// Stateless Google Interactions API Request Builder (`PlatformBuilder`)
-// ============================================================================
-
-/// Outbound JSON body sent to `POST <baseUrl>/interactions:createPerUserQuota`.
-///
-/// Never includes sampling parameters (`temperature`, `top_p`, `top_k`) per `pi#12614`.
+/// Outbound Interactions payload; omits sampling params (`temperature`, `top_p`, `top_k`) per protocol.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GoogleInteractionsPayload {
     pub model: String,
@@ -965,7 +887,6 @@ pub struct GoogleInteractionsPayload {
     pub input: Vec<Value>,
 }
 
-/// Native `PlatformBuilder` translating canonical [`AttemptDraft`] into Google Interactions API.
 #[derive(Clone, Debug, Default)]
 pub struct GoogleInteractionsBuilder {
     config: GoogleAiPlanConfig,
@@ -1004,7 +925,6 @@ impl PlatformBuilder for GoogleInteractionsBuilder {
             ))
         })?;
 
-        // 1. Leading directives -> `system_instruction`; mid-turn `AfterItem(idx)` -> inline reminder.
         let mut leading_sys: Vec<String> = Vec::new();
         let mut mid_turn_reminders: HashMap<usize, Vec<String>> = HashMap::new();
         for dir in draft.directives() {
@@ -1038,10 +958,7 @@ impl PlatformBuilder for GoogleInteractionsBuilder {
             .config
             .apply_system_prompt_rewrite(raw_system.as_deref());
 
-        // 2. Tools: function declarations only (`{ type: "function", name, description, parameters }`).
-        //    Keep declarations even under `tool_choice: "none"` (matching `pi#12614` & preserving tool
-        //    history context), and narrow to the single forced tool when `ToolChoice::Tool { name }`
-        //    matches an available declaration.
+        // Keep function declarations even under `tool_choice: "none"` to preserve tool history context.
         let forced_tool_wire_name: Option<String> = match draft.tool_choice() {
             ToolChoice::Tool { name } => {
                 let wire = draft.id_map.to_upstream_tool_name(name.trim());
@@ -1085,8 +1002,6 @@ impl PlatformBuilder for GoogleInteractionsBuilder {
             all_tools_out
         };
 
-        // 3. Generation config: thinking_level (clamped) + thinking_summaries: "auto", max_output_tokens, tool_choice.
-        //    Sampling params (`temperature`, `top_p`, `top_k`) are intentionally omitted per pi#12614.
         let mut gen_cfg = Map::new();
         let requested_level = resolve_requested_thinking_level(
             &draft.params().thinking,
@@ -1127,7 +1042,6 @@ impl PlatformBuilder for GoogleInteractionsBuilder {
             }
         }
 
-        // 4. Pre-index `call_id -> wire_name` so `function_result` always carries a valid `name`.
         let mut call_id_to_name: HashMap<String, String> = HashMap::new();
         for item in draft.items() {
             if let FlatBlock::ToolCall { call_id, name, .. } = &item.block {
@@ -1138,11 +1052,9 @@ impl PlatformBuilder for GoogleInteractionsBuilder {
             }
         }
 
-        // 5. Convert flat conversation items to typed Interactions steps.
         let mut steps: Vec<Value> = Vec::new();
         let mut image_count: usize = 0;
 
-        // Track whether the current contiguous assistant turn has emitted a signed thought step.
         let mut in_assistant_turn = false;
         let mut assistant_turn_signed = false;
         let mut pending_user_content: Vec<Value> = Vec::new();
@@ -1288,10 +1200,7 @@ impl PlatformBuilder for GoogleInteractionsBuilder {
                         in_assistant_turn = true;
                         assistant_turn_signed = false;
                     }
-                    // Keep valid Gemini thought signatures — including signatures echoed back over
-                    // Anthropic/OpenAI wire protocols that were originally issued by Google Interactions
-                    // (tracked in the shared Gemini signature owner table), while dropping foreign
-                    // Claude/OpenAI signatures so the sentinel is injected before any function_call.
+                    // Keep Google-issued signatures (even echoed over Anthropic/OpenAI); drop foreign signatures so sentinel is injected.
                     let valid_sig = signature
                         .as_ref()
                         .filter(|s| {
@@ -1314,9 +1223,6 @@ impl PlatformBuilder for GoogleInteractionsBuilder {
                         .is_some_and(|s| !s.raw_signature.trim().is_empty())
                         && valid_sig.is_none();
                     if is_foreign_signature {
-                        // Drop foreign-vendor thinking blocks (e.g. Claude/OpenAI signatures) matching
-                        // `pi`'s `transformMessages`; any subsequent `ToolCall` will inject the Google
-                        // sentinel `skip_thought_signature_validator`.
                         continue;
                     }
                     let summary_text = text.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -1380,8 +1286,6 @@ impl PlatformBuilder for GoogleInteractionsBuilder {
                         in_assistant_turn = true;
                         assistant_turn_signed = false;
                     }
-                    // If the tool call itself carries a Gemini thoughtSignature (from generateContent),
-                    // emit it as a preceding signed thought step if none emitted yet in this turn.
                     if !assistant_turn_signed {
                         let carried_sig = signature
                             .as_ref()
@@ -1444,7 +1348,6 @@ impl PlatformBuilder for GoogleInteractionsBuilder {
             input: steps,
         };
 
-        // Enforce 100 MiB serialized payload limit per official partner docs.
         let serialized_len = serde_json::to_vec(&payload)?.len();
         if serialized_len > MAX_INTERACTIONS_BODY_BYTES {
             return Err(BuildError::InvalidDraft(format!(
@@ -1487,10 +1390,6 @@ fn normalize_interactions_tool_schema(schema: &Value) -> Value {
     }
 }
 
-// ============================================================================
-// Direct `pi` / Native Google Interactions Pass-through + Rewrite Helper
-// ============================================================================
-
 pub struct NativeInteractionsRequest {
     pub body: Vec<u8>,
     pub spec: &'static GoogleAiPlanModelSpec,
@@ -1498,13 +1397,6 @@ pub struct NativeInteractionsRequest {
     pub caller_system: Option<String>,
 }
 
-/// Validates and rewrites a native `pi` / Google Interactions API JSON payload for
-/// `POST /v1/google-ai-plan/v1beta/interactions:createPerUserQuota` (and aliases):
-/// - Validates model against the 4-model catalog (normalizing aliases).
-/// - Enforces `store: false`, strips forbidden sampling params (`temperature`, `top_p`, `top_k`).
-/// - Applies `config.system_prompt_mode` / `system_prompt_text` rewrite.
-/// - Clamps `generation_config.thinking_level` to the model's supported range.
-/// - Enforces 100 MiB body limit and 3,600 inline image limit.
 pub fn prepare_native_interactions_request(
     raw_body: &[u8],
     config: &GoogleAiPlanConfig,
@@ -1534,7 +1426,6 @@ pub fn prepare_native_interactions_request(
     let client_stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(true);
     obj.insert("stream".to_owned(), Value::Bool(true));
 
-    // Apply system_instruction rewrite.
     let incoming_sys = obj
         .get("system_instruction")
         .and_then(Value::as_str)
@@ -1548,7 +1439,6 @@ pub fn prepare_native_interactions_request(
         }
     }
 
-    // Clamp thinking_level and strip sampling params from generation_config.
     if let Some(gen_cfg) = obj
         .get_mut("generation_config")
         .and_then(Value::as_object_mut)
@@ -1581,7 +1471,6 @@ pub fn prepare_native_interactions_request(
         );
     }
 
-    // Count inline images across `input` steps.
     let img_count = count_interactions_images(obj.get("input"));
     if img_count > MAX_INTERACTIONS_IMAGES {
         return Err(format!(
@@ -1622,10 +1511,6 @@ fn count_interactions_images(input: Option<&Value>) -> usize {
     count
 }
 
-// ============================================================================
-// Upstream SSE Decoder (`GoogleInteractionsUpstreamEventDecoder`)
-// ============================================================================
-
 #[derive(Debug)]
 enum OpenStepState {
     Thought {
@@ -1642,10 +1527,6 @@ enum OpenStepState {
     },
 }
 
-/// Decodes Google Interactions API SSE events (`step.start`, `step.delta`, `step.stop`,
-/// `interaction.completed`, `error`, `[DONE]`) into canonical [`FlatStreamEvent`]s.
-///
-/// Fails closed in `finish()` if the stream closes before receiving `interaction.completed`.
 #[derive(Debug)]
 pub struct GoogleInteractionsUpstreamEventDecoder {
     ids: gateway_proto::wire::ResponseIds,
@@ -1983,7 +1864,6 @@ impl GoogleInteractionsUpstreamEventDecoder {
                 self.close_step(step_index, out);
             }
             "interaction.completed" => {
-                // Close any lingering open steps deterministically before emitting Stop.
                 let open_keys: Vec<u64> = {
                     let mut keys: Vec<u64> = self.open_steps.keys().copied().collect();
                     keys.sort_unstable();
@@ -2131,27 +2011,15 @@ impl GoogleInteractionsUpstreamEventDecoder {
     }
 }
 
-// ============================================================================
-// Official Error Classifier (`google-interactions-errors.ts`)
-// ============================================================================
-
-/// Semantic category of an error returned by `:createPerUserQuota`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoogleInteractionsErrorKind {
-    /// Per-minute rate limit (retryable / switchable).
     RateLimitPerMinute,
-    /// Daily quota exhausted on this model for this account (do not retry same account on same model).
     DailyLimitReached,
-    /// Model not included on Google AI Ultra plan (429 limit=0 or 400 not supported for per-user quota).
     ModelNotOnPlan,
-    /// 401 or 403 ACCESS_TOKEN_SCOPE_INSUFFICIENT (account needs OAuth re-sign-in).
     ReauthRequired,
-    /// 403 SERVICE_DISABLED / oauth client is not authorized (client kill-switch).
     ServiceDisabled,
-    /// 402 or generic 403 (account does not have an eligible Google AI Ultra plan).
     PlanIneligible,
-    /// Any other upstream error.
     Other,
 }
 
@@ -2170,12 +2038,6 @@ struct ParsedErrorBody {
     per_day_quota: Option<Option<u64>>,
 }
 
-/// Classifies a non-2xx HTTP error response from Google Interactions API `:createPerUserQuota`.
-///
-/// Handles all 3 wire shapes:
-/// 1. JSON object (`{ "error": { ... } }`)
-/// 2. JSON array (`[ { "error": { ... } } ]`)
-/// 3. SSE `event: error\ndata: {...}` frame
 pub fn classify_google_interactions_error(
     status: u16,
     headers: &HeaderMap,
@@ -2448,7 +2310,6 @@ mod tests {
         assert_eq!(empty.effective_header_timeout_ms(&json!({})), 180_000);
         assert_eq!(empty.effective_stream_idle_timeout_ms(&json!({})), 180_000);
 
-        // Inherits `gemini.pool.{first_byte_timeout_ms,idle_timeout_ms}` (or vendor scheduler).
         let pool_only = json!({
             "gemini": {
                 "pool": {
@@ -2486,7 +2347,6 @@ mod tests {
             220_000
         );
 
-        // An explicit header/idle timeout wins, including 120_000 (no longer a magic legacy sentinel).
         let explicit = json!({"gemini": {
             "pool": {"first_byte_timeout_ms": 300_000, "idle_timeout_ms": 300_000},
             "official_forward": {"header_timeout_ms": 60_000, "stream_idle_timeout_ms": 45_000}
@@ -2505,7 +2365,6 @@ mod tests {
         assert_eq!(cfg_120s.header_timeout_ms, Some(120_000));
         assert_eq!(cfg_120s.effective_header_timeout_ms(&exact_120s), 120_000);
 
-        // Clearing via null restores inheritance.
         let cleared = cfg_120s
             .apply_validated_patch(
                 &json!({"header_timeout_ms": null, "stream_idle_timeout_ms": null}),
@@ -2633,7 +2492,6 @@ mod tests {
         assert_eq!(updated.to_public_json()["oauth_client_configured"], true);
         assert_eq!(updated.to_public_json()["has_custom_oauth_secret"], true);
 
-        // Posting masked sentinel preserves the custom secret.
         let preserved = updated
             .apply_validated_patch(&json!({
                 "oauth_client_secret": GOOGLE_AI_PLAN_SECRET_MASK,
@@ -2643,7 +2501,6 @@ mod tests {
         assert_eq!(preserved.oauth_client_secret, "custom-secret-123");
         assert_eq!(preserved.user_agent, "vm2api-pi/1.0.1");
 
-        // Reject forbidden headers & non-https remote URLs.
         assert!(
             base.apply_validated_patch(&json!({
                 "custom_headers": { "Authorization": "Bearer hijack" }
@@ -2656,7 +2513,6 @@ mod tests {
             }))
             .is_err()
         );
-        // Loopback http is allowed for local testing/mock.
         assert!(
             base.apply_validated_patch(&json!({
                 "base_url": "http://127.0.0.1:18080/v1beta/"
@@ -2685,7 +2541,6 @@ mod tests {
             json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
         ));
         req.items.push(FlatItem::user_text(0, "Check Cargo.toml"));
-        // Assistant tool call WITHOUT prior signed thought -> builder MUST emit sentinel thought step!
         req.items.push(FlatItem {
             turn_index: 1,
             role: FlatRole::Assistant,
@@ -2720,6 +2575,7 @@ mod tests {
                     citations: None,
                     video_metadata: None,
                     media_resolution: None,
+                    media_options: None,
                 }],
                 is_error: false,
                 loaded_tools: vec![],
@@ -2823,7 +2679,6 @@ mod tests {
             other => panic!("expected Thinking, got {other:?}"),
         }
 
-        // Truncated stream (no interaction.completed) MUST fail closed!
         let mut trunc = GoogleInteractionsUpstreamEventDecoder::new("gemini-4-hydrogen");
         let mut trunc_events = Vec::new();
         trunc
@@ -2895,7 +2750,6 @@ mod tests {
 
     #[test]
     fn error_classifier_matches_all_pi_12614_cases() {
-        // 1. Daily limit message (already includes reset time)
         let daily_body = r#"{"error":{"code":"too_many_requests","message":"You've reached today's AI Ultra limit for gemini-4-hydrogen in third-party apps. Your daily limit refreshes in 5 hours, 18 minutes. Until then, you can switch to other models."}}"#;
         let res = classify_google_interactions_error(
             429,
@@ -2910,7 +2764,6 @@ mod tests {
             "429 You've reached today's AI Ultra limit for gemini-4-hydrogen in third-party apps. Your daily limit refreshes in 5 hours, 18 minutes. Until then, you can switch to other models. Daily limit reached for gemini-4-hydrogen: switch to another model, or use a Gemini API key."
         );
 
-        // 2. Per-day QuotaFailure + Retry-After reset formatting
         let per_day = r#"{"error":{"message":"Resource exhausted.","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerUserPerModel","quotaValue":"1000000"}]}]}}"#;
         let res = classify_google_interactions_error(
             429,
@@ -2924,7 +2777,6 @@ mod tests {
             "429 Resource exhausted. Daily limit reached for gemini-4-hydrogen (resets in 5h 19m): switch to another model, or use a Gemini API key."
         );
 
-        // 3. Daily limit of zero -> not on plan
         let zero_quota = r#"{"error":{"message":"Resource exhausted.","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerUserPerModel","quotaValue":"0"}]}]}}"#;
         let res = classify_google_interactions_error(
             429,
@@ -2939,7 +2791,6 @@ mod tests {
                 .contains("gemini-4-hydrogen is not available on the Google AI Ultra plan.")
         );
 
-        // 4. Per-minute 429 -> non-final
         let res = classify_google_interactions_error(
             429,
             &HeaderMap::new(),
@@ -2949,7 +2800,6 @@ mod tests {
         assert!(!res.is_final);
         assert_eq!(res.kind, GoogleInteractionsErrorKind::RateLimitPerMinute);
 
-        // 5. 401 JSON array -> reauth
         let res = classify_google_interactions_error(
             401,
             &HeaderMap::new(),
@@ -2962,7 +2812,6 @@ mod tests {
             "401 Request had invalid authentication credentials. Run /login to sign in again."
         );
 
-        // 6. 403 ErrorInfo reasons: scope vs SERVICE_DISABLED vs ineligible
         let scope_body = r#"[{"error":{"code":403,"message":"Permission denied.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}]"#;
         assert_eq!(
             classify_google_interactions_error(
@@ -2997,7 +2846,6 @@ mod tests {
             GoogleInteractionsErrorKind::PlanIneligible
         );
 
-        // 7. SSE error frame
         let sse_err = "event: error\ndata: {\"error\":{\"message\":\"Function call is missing a thought_signature.\",\"code\":\"invalid_request\"},\"event_type\":\"error\"}\n\n";
         let res = classify_google_interactions_error(
             400,
@@ -3054,7 +2902,6 @@ mod tests {
         let builder = GoogleInteractionsBuilder::new(cfg);
         let ctx = SlotContext::new(TargetChannel::GoogleAiPlan, "env-1");
 
-        // 1. ToolChoice::None keeps function declarations and emits tool_choice = "none"
         let mut req_none = NormalizedFlatRequest::new(RoutingFacts::new(
             WireProtocol::Anthropic,
             "gemini-4-hydrogen",
@@ -3080,7 +2927,6 @@ mod tests {
         assert_eq!(val_none["tools"].as_array().unwrap().len(), 2);
         assert_eq!(val_none["generation_config"]["tool_choice"], "none");
 
-        // 2. ToolChoice::Tool narrows declarations to the forced tool and sets tool_choice = "any"
         let mut req_forced = NormalizedFlatRequest::new(RoutingFacts::new(
             WireProtocol::Anthropic,
             "gemini-4-hydrogen",
@@ -3113,7 +2959,6 @@ mod tests {
 
     #[test]
     fn anthropic_wire_google_thought_signature_roundtrip_and_foreign_rejection() {
-        // 1. Decode an upstream Interactions response containing a Google thought signature.
         let google_sig = format!("sig_google_roundtrip_{}", std::process::id());
         let mut dec = GoogleInteractionsUpstreamEventDecoder::new("gemini-4-hydrogen")
             .with_account_id("env-rt");
@@ -3145,8 +2990,6 @@ mod tests {
         let builder = GoogleInteractionsBuilder::new(GoogleAiPlanConfig::default());
         let ctx = SlotContext::new(TargetChannel::GoogleAiPlan, "env-rt");
 
-        // 2. Anthropic client echoes the signature back in a thinking block (tagged VendorProto::Anthropic).
-        //    Because the decoder registered it in the Gemini signature owner cache, builder MUST preserve it!
         let mut req_google = NormalizedFlatRequest::new(RoutingFacts::new(
             WireProtocol::Anthropic,
             "gemini-4-hydrogen",
@@ -3198,7 +3041,6 @@ mod tests {
         assert_eq!(steps_google[1]["type"], "thought");
         assert_eq!(steps_google[1]["signature"], google_sig);
 
-        // 3. Unknown foreign Anthropic signature MUST be dropped and replaced by sentinel before ToolCall!
         let mut req_foreign = NormalizedFlatRequest::new(RoutingFacts::new(
             WireProtocol::Anthropic,
             "gemini-4-hydrogen",
@@ -3252,8 +3094,6 @@ mod tests {
             SKIP_THOUGHT_SIGNATURE_VALIDATOR
         );
 
-        // Mock (`bW9j...`) and forged (`context_engineering_is_the_way_to_go`) Gemini signatures
-        // must never be replayed verbatim (aligned with #3787); tool call falls back to sentinel.
         let mut req_mock = NormalizedFlatRequest::new(RoutingFacts::new(
             WireProtocol::Gemini,
             "gemini-4-hydrogen",

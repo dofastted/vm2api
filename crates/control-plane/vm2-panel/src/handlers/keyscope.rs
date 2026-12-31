@@ -1,16 +1,3 @@
-//! Key scope / tier / pool-binding normalization for the panel write paths, on JS values.
-//!
-//! Ports `src/lib/admin/key-scope.mjs`: `parseAllowedVms` (:49), `normalizeGroupType` (:75),
-//! `parsePoolId`/`poolIdOf` (:86-98), `normalizeKeyCategory` (:100), `normalizePermissionTier`
-//! (:107), `keyScopeFromRecord` (:118), `normalizeKeyScope` (:397), `assertVmScope` (:458),
-//! `keyTierPolicyFromRecord` (:477), `normalizeMultiTierKeyConfig` (:562),
-//! `assertKeyResourceOwnership` (:623), `normalizePoolBindingMode`/`normalizeKeyPoolBindingInput`
-//! (:698-773); `src/lib/admin/key-models.mjs` (`parseKeyAllowedModels`, `normalizeKeyAllowedModels`);
-//! `src/lib/admin/resource-owner.mjs` (`ownerScopeFromApiKey`, owner matching);
-//! `src/lib/vm/vm-kind.mjs` (`isCodexVm` for `vmGroupType`).
-//!
-//! Records are JSON objects shaped like Node's `{ ...row }` so `rec.x ?? y` reads the same.
-
 use super::jsval::{is_nullish, js_len};
 use crate::jscompat_local::{js_string, js_trim, truthy};
 use regex::Regex;
@@ -18,7 +5,6 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-/// A thrown `Object.assign(new Error(message), { code, status? })`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeyError {
     pub code: Option<String>,
@@ -38,7 +24,6 @@ impl KeyError {
         self.status = Some(status);
         self
     }
-    /// A plain `Error` without a code (e.g. `RangeError: Invalid time value`).
     pub fn plain(message: impl Into<String>) -> Self {
         Self {
             code: None,
@@ -65,7 +50,6 @@ pub fn has_own(o: &Value, k: &str) -> bool {
     o.as_object().is_some_and(|m| m.contains_key(k))
 }
 
-/// `String(v || '').trim() || null`.
 pub fn normalize_owner_id(v: Option<&Value>) -> Option<String> {
     if !truthy(v) {
         return None;
@@ -74,7 +58,6 @@ pub fn normalize_owner_id(v: Option<&Value>) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// Keep legacy JS coercion for arrays and numbers, then match the key auth reader.
 pub fn normalize_key_owner_id(v: Option<&Value>) -> Option<String> {
     if !truthy(v) {
         return None;
@@ -88,7 +71,6 @@ fn empty_or_null(v: Option<&Value>) -> bool {
     matches!(v, None | Some(Value::Null)) || v == Some(&Value::String(String::new()))
 }
 
-/// `parseAllowedVms(value)`.
 pub fn parse_allowed_vms(v: Option<&Value>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |s: String| {
@@ -138,7 +120,6 @@ pub fn parse_allowed_vms(v: Option<&Value>) -> Vec<String> {
     }
 }
 
-/// `normalizeGroupType(value, { fallback })`.
 pub fn normalize_group_type(v: Option<&Value>, fallback: Option<&str>) -> Option<String> {
     if empty_or_null(v) {
         return fallback.map(str::to_owned);
@@ -156,7 +137,6 @@ pub fn normalize_group_type(v: Option<&Value>, fallback: Option<&str>) -> Option
     }
 }
 
-/// `parsePoolId(value)`.
 fn parse_pool_id(v: Option<&Value>) -> KResult<Option<String>> {
     if empty_or_null(v) {
         return Ok(None);
@@ -168,7 +148,6 @@ fn parse_pool_id(v: Option<&Value>) -> KResult<Option<String>> {
     Ok(Some(id))
 }
 
-/// `poolIdOf(value)`.
 pub fn pool_id_of(v: Option<&Value>) -> Option<String> {
     let id = if truthy(v) {
         js_trim(&js_string(v)).to_owned()
@@ -186,22 +165,18 @@ fn enum_of(v: Option<&Value>, fallback: Option<&str>, allowed: &[&str]) -> Optio
     allowed.contains(&s.as_str()).then_some(s)
 }
 
-/// `normalizeKeyCategory(value, { fallback })`.
 pub fn normalize_key_category(v: Option<&Value>, fallback: Option<&str>) -> Option<String> {
     enum_of(v, fallback, &["oauth", "api", "all"])
 }
 
-/// `normalizePermissionTier(value, { fallback })`.
 pub fn normalize_permission_tier(v: Option<&Value>, fallback: Option<&str>) -> Option<String> {
     enum_of(v, fallback, &["platform", "tenant", "resource"])
 }
 
-/// `normalizePoolBindingMode(value, { fallback })`.
 pub fn normalize_pool_binding_mode(v: Option<&Value>, fallback: Option<&str>) -> Option<String> {
     enum_of(v, fallback, &["strict_pool", "legacy_scope"])
 }
 
-/// `keyScopeFromRecord(rec)` (permission_tier only when not platform).
 pub fn key_scope_from_record(rec: Option<&Value>) -> Map<String, Value> {
     let mut out = Map::new();
     let Some(rec) = rec.filter(|r| r.is_object()) else {
@@ -242,7 +217,6 @@ pub fn key_scope_from_record(rec: Option<&Value>) -> Map<String, Value> {
     out
 }
 
-/// A normalized scope (`{ group_type, allowed_vms, vm_pool_id }`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scope {
     pub group_type: String,
@@ -250,7 +224,6 @@ pub struct Scope {
     pub vm_pool_id: Option<String>,
 }
 
-/// `normalizeKeyScope(input, { partial, current, isApi })`.
 pub fn normalize_key_scope(
     input: &Value,
     partial: bool,
@@ -381,7 +354,6 @@ pub fn normalize_key_scope(
     }))
 }
 
-/// `vmGroupType(vm)` via `normalizeVmKind` (vm-kind.mjs:34).
 pub fn vm_group_type(vm: &Value) -> &'static str {
     let label = |k: &str| -> String {
         let v = get(vm, k);
@@ -430,7 +402,6 @@ pub fn vm_group_type(vm: &Value) -> &'static str {
     "anthropic"
 }
 
-/// `assertVmScope(vms, scope)`.
 pub fn assert_vm_scope(vms: &[Value], scope: &Scope) -> KResult<()> {
     if scope.group_type == "gemini" || scope.vm_pool_id.is_some() {
         return Ok(());
@@ -452,7 +423,6 @@ pub fn assert_vm_scope(vms: &[Value], scope: &Scope) -> KResult<()> {
     Ok(())
 }
 
-/// `keyTierPolicyFromRecord(rec)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TierPolicy {
     pub permission_tier: String,
@@ -544,7 +514,6 @@ pub fn key_tier_policy_from_record(rec: Option<&Value>) -> TierPolicy {
     }
 }
 
-/// `normalizeMultiTierKeyConfig(input, { partial, current })`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TierConfig {
     pub permission_tier: String,
@@ -650,8 +619,6 @@ pub fn normalize_multi_tier_key_config(
     })
 }
 
-/// `ownerScopeFromApiKey(record, { ownerRole })` -> `None` = platform, `Some(None)` = none,
-/// `Some(Some(id))` = user.
 #[derive(Clone, Debug, PartialEq)]
 pub enum OwnerScope {
     Platform,
@@ -695,7 +662,6 @@ fn owner_matches(owner: Option<&str>, scope: &OwnerScope) -> bool {
     }
 }
 
-/// `assertKeyResourceOwnership({ vms, endpoints, geminiOwnerMap, policy, ownerScope })`.
 pub fn assert_key_resource_ownership(
     vms: &[Value],
     endpoints: &[Value],
@@ -778,7 +744,6 @@ pub fn assert_key_resource_ownership(
     Ok(())
 }
 
-/// `normalizeKeyPoolBindingInput(body, { current, poolsRepo, partial })` output.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PoolBinding {
     pub pool_binding_mode: String,
@@ -835,7 +800,6 @@ pub fn image_pool_binding(
     })
 }
 
-/// `cur_bindings` = `poolsRepo.listBindingsByKey(current.id)` pool ids; `pool_exists` = `poolsRepo.get`.
 pub fn normalize_key_pool_binding_input(
     body: &Value,
     current: Option<&Value>,
@@ -954,7 +918,6 @@ pub fn normalize_key_pool_binding_input(
     }))
 }
 
-/// `parseKeyAllowedModels(value)`.
 pub fn parse_key_allowed_models(v: Option<&Value>) -> Vec<String> {
     let parsed;
     let list = match v {
@@ -998,7 +961,6 @@ fn dedupe_models(names: Vec<String>) -> Vec<String> {
     out
 }
 
-/// `normalizeKeyAllowedModels(value)`.
 pub fn normalize_key_allowed_models(v: Option<&Value>) -> KResult<Vec<String>> {
     let invalid = |m: &str| KeyError::new("invalid_allowed_models", m);
     let items = match v {
@@ -1088,5 +1050,63 @@ mod tests {
         assert_eq!(binding.pool_binding_mode, "legacy_scope");
         assert_eq!(binding.default_pool_id, None);
         assert!(binding.allowed_pool_ids.is_empty());
+    }
+
+    #[test]
+    fn all_non_resource_scope_drops_vm_pins_but_single_vm_scopes_stay_valid() {
+        let all = normalize_key_scope(
+            &json!({
+                "category": "oauth",
+                "group_type": "all",
+                "allowed_vms": ["vm-foreign"]
+            }),
+            false,
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(all.allowed_vms.is_empty());
+
+        let openai = normalize_key_scope(
+            &json!({
+                "category": "oauth",
+                "group_type": "openai",
+                "allowed_vms": ["vm-own"]
+            }),
+            false,
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(openai.group_type, "openai");
+        assert_eq!(openai.allowed_vms, vec!["vm-own"]);
+
+        let edited = normalize_key_scope(
+            &json!({"allowed_vms":["vm-own"]}),
+            true,
+            Some(&json!({"category":"oauth","group_type":"openai","allowed_vms":["vm-old"]})),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(edited.group_type, "openai");
+        assert_eq!(edited.allowed_vms, vec!["vm-own"]);
+
+        let resource = normalize_key_scope(
+            &json!({
+                "category": "oauth",
+                "permission_tier": "resource",
+                "group_type": "all",
+                "allowed_vms": ["vm-resource"]
+            }),
+            false,
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(resource.allowed_vms, vec!["vm-resource"]);
     }
 }

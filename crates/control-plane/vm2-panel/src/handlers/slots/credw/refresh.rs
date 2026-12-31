@@ -1,9 +1,3 @@
-//! `POST /vms/:id/oauth/refresh` (panel-routes.mjs:10507-10708, Claude branch) over vm2-oauth's
-//! refresh single writer: `refreshWorkerCredentialForVm` (server.mjs:1408) is
-//! [`vm2_oauth::refresh::RefreshCoordinator::refresh_for_vm_with`]. The coordinator serializes
-//! each slot and holds the host lock while the in-process executor guards the exchange with
-//! the credential lock and attempt journal. The slot queue handles vm.json updates and revocation.
-
 use super::commit::{CommitCtx, persist_profile_hook};
 use super::{commit_ctx, err, ok, read_existing, seg4, vm_not_found};
 use crate::handlers::RequestMeta;
@@ -23,7 +17,6 @@ use vm2_oauth::refresh::{EnsureOptions, RefreshVmHooks, SlotRecordWriter, SlotRe
 use vm2_schedcfg::claude::resolve_account_session_key;
 use vm2_slot::json_bridge::from_serde;
 
-/// vm.json transforms of the refresh path, applied on the slot queue through the vm2-slot store.
 pub struct StoreRecords(pub CommitCtx);
 
 #[async_trait]
@@ -50,7 +43,6 @@ impl SlotRecordWriter for StoreRecords {
     }
 }
 
-/// The tracker calls of the refresh path (`markVmRefreshError` revocations) to the runtime's tracker.
 pub struct RuntimeLifecycle(pub Arc<dyn super::port::SlotCredRuntime>);
 
 impl LifecycleSink for RuntimeLifecycle {
@@ -59,8 +51,6 @@ impl LifecycleSink for RuntimeLifecycle {
     }
 }
 
-/// Shared SSOT refresh entry for legacy `POST /admin/vm/oauth/refresh` (`panel-routes.mjs:12488-12504`),
-/// routing Codex slots to `codex_refresh_credential` and Claude slots to `RefreshCoordinator`.
 pub async fn refresh_slot_for_admin(cx: &CommitCtx, id: &str, vm: &Value) -> Value {
     let rt = Arc::clone(&cx.rt);
     if vm2_slot::kind::is_codex_vm(&from_serde(vm)) {
@@ -198,7 +188,6 @@ pub async fn refresh_slot_for_admin(cx: &CommitCtx, id: &str, vm: &Value) -> Val
     data
 }
 
-/// `POST /api/panel/vms/:id/oauth/refresh`.
 pub async fn refresh(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -591,7 +580,6 @@ pub(crate) mod admin_refresh_tests {
 
     #[derive(Default)]
     pub(crate) struct NoopRt {
-        /// `bind_subscription` of every start.
         pub(crate) binds: Mutex<Vec<bool>>,
     }
     impl SlotRuntime for NoopRt {
@@ -611,7 +599,12 @@ pub(crate) mod admin_refresh_tests {
             Box::pin(async { Reloaded::default() })
         }
         fn destroy<'a>(&'a self, _vm: &'a JsObject, _reclaim: bool) -> BoxFut<'a, Destroy> {
-            Box::pin(async { Destroy::default() })
+            Box::pin(async {
+                Destroy {
+                    ok: true,
+                    ..Destroy::default()
+                }
+            })
         }
         fn diagnose<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Diagnosis> {
             Box::pin(async {
@@ -847,7 +840,6 @@ pub(crate) mod admin_refresh_tests {
         ));
         std::fs::create_dir_all(dir.join("vms")).unwrap();
 
-        // 1. Codex slot success path
         let rt_ok = Arc::new(StubCredRt::with_codex(Ok(json!({
             "refreshed": true,
             "vm": { "codex": { "email": "fresh@openai.example" } }
@@ -876,7 +868,6 @@ pub(crate) mod admin_refresh_tests {
         );
         assert_eq!(*rt_ok.calls.lock().unwrap(), vec!["refresh:openai:true"]);
 
-        // 2. Codex slot oauth_revoked records CredentialEnded and invalidates cache
         let rt_rev = Arc::new(StubCredRt::with_codex(Err(CodexCredError::new(
             401,
             "oauth_revoked",
@@ -892,7 +883,6 @@ pub(crate) mod admin_refresh_tests {
             vec!["refresh:openai:false", "ended:openai:oauth_revoked"]
         );
 
-        // 3. Claude api_key returns credential_mode_unsupported (never worker_unavailable stub)
         let rt_cl = Arc::new(StubCredRt::with_codex(Ok(json!({}))));
         let cx_cl = make_ctx(&dir, rt_cl);
         let claude_api_key = json!({

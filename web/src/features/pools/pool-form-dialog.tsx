@@ -89,7 +89,7 @@ const COARSE_HIT =
 
 const NUM_SPECS = {
   sort_order: [-10000, 10000, 0],
-  session_busy_wait_ms: [0, 30000, 0],
+  session_busy_wait_ms: [0, 30000, POOL_LOCKED_DEFAULTS.session_busy_wait_ms],
   session_queue_max: [1, 128, POOL_LOCKED_DEFAULTS.session_queue_max],
   session_queue_timeout_ms: [
     1000,
@@ -515,7 +515,7 @@ export function PoolFormDialog({
             </DialogTitle>
             <DialogDescription>
               全 Provider
-              分组池配置。默认启用「满了就换」（spill_immediately，零干等）与 1
+              分组池配置。默认启用「短等后切」（wait_then_spill，5000ms）与 1
               周设备粘性 + 24 小时会话粘性。
             </DialogDescription>
           </DialogHeader>

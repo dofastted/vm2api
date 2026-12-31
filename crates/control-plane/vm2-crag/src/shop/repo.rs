@@ -1,15 +1,8 @@
-//! `crag_shop_orders` repository: every statement `admin/crag-shop.mjs` runs, with Node's
-//! predicates. The predicates are the optimistic concurrency of the order state machine
-//! (compare-and-set on `closed_at`, `dispatch_state`, `activation_next_at` — the activation lease
-//! —, `redemption_sha256`); the table has no version column and gains none (Node must keep
-//! reading it during the rollback window).
-
 use super::supplier::ShopError;
 use deadpool_postgres::Pool;
 use serde_json::{Map, Value};
 use tokio_postgres::Row;
 
-/// One `crag_shop_orders` row.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OrderRow {
     pub order_id: String,
@@ -82,7 +75,6 @@ impl OrderRow {
         }
     }
 
-    /// `isClosed(row)`.
     pub fn is_closed(&self) -> bool {
         self.closed_at.is_some() || self.dispatch_state == "cancelled"
     }
@@ -98,8 +90,6 @@ impl OrderRow {
     }
 }
 
-/// Store failures surface as the handler's catch-all 503 `shop_unavailable` (as in Node),
-/// except the unique-violation case `recover` maps itself.
 #[derive(Debug, thiserror::Error)]
 pub enum RepoError {
     #[error("pool: {0}")]
@@ -127,7 +117,6 @@ impl From<RepoError> for ShopError {
 
 pub type RepoResult<T> = Result<T, RepoError>;
 
-/// The fields `reflectOrder` writes from a supplier order.
 #[derive(Clone, Debug, Default)]
 pub struct Reflect {
     pub state_rank: i32,
@@ -143,7 +132,6 @@ pub struct Reflect {
     pub renewable: Option<i32>,
 }
 
-/// Insert of `reserve()`.
 #[derive(Clone, Debug, Default)]
 pub struct NewOrder {
     pub order_id: String,
@@ -228,7 +216,6 @@ impl ShopRepo {
             .is_some())
     }
 
-    /// `INSERT … ON CONFLICT(owner, request_id) DO NOTHING` → inserted?
     pub async fn insert(&self, n: &NewOrder) -> RepoResult<bool> {
         let c = self.conn().await?;
         let changed = c
@@ -259,7 +246,6 @@ impl ShopRepo {
         Ok(changed == 1)
     }
 
-    /// `reflectOrder` update (status never regresses; the snapshot is set once).
     pub async fn reflect(
         &self,
         owner: &str,
@@ -315,8 +301,6 @@ impl ShopRepo {
         }
     }
 
-    /// `syncDirectCredit`: fulfilled, open, unpinned order → active, once the credited rights are
-    /// confirmed on this host. Clears the failure and the retry schedule.
     pub async fn mark_direct_credit_active(
         &self,
         owner: &str,
@@ -339,8 +323,6 @@ impl ShopRepo {
         Ok(r.as_ref().map(OrderRow::from_row))
     }
 
-    /// A direct-credit order whose credited rights did not reach this host: keep it not active,
-    /// store why, and when to try again (`next = None`: the retry window is over).
     pub async fn record_credit_failure(
         &self,
         row: &OrderRow,
@@ -376,9 +358,6 @@ impl ShopRepo {
         Ok(r.as_ref().map(OrderRow::from_row))
     }
 
-    /// Next unpinned order whose payment / credit still has to be checked: a due retry, or an
-    /// order placed since `since` that was never scheduled. Voucher orders (an associated
-    /// redemption) follow their own path.
     pub async fn next_credit(
         &self,
         owner_prefix: &str,
@@ -401,7 +380,6 @@ impl ShopRepo {
         Ok(r.as_ref().map(OrderRow::from_row))
     }
 
-    /// Lease one unpinned order for a credit check (CAS on `activation_next_at`).
     pub async fn take_credit_lease(
         &self,
         row: &OrderRow,
@@ -420,8 +398,6 @@ impl ShopRepo {
             .await?)
     }
 
-    /// Manual retry of an unpinned order: a fresh retry window. The last failure stays visible
-    /// until a sync succeeds.
     pub async fn rearm_credit(
         &self,
         row: &OrderRow,
@@ -441,7 +417,6 @@ impl ShopRepo {
         Ok(r.as_ref().map(OrderRow::from_row))
     }
 
-    /// `recoverDeviceOrder` re-bind (CAS on the previous owner).
     pub async fn rebind_owner(
         &self,
         order_id: &str,
@@ -458,7 +433,6 @@ impl ShopRepo {
             .await?)
     }
 
-    /// Device reconcile: mark active when the redemption receipt confirms it (batched).
     pub async fn mark_redeemed_active(
         &self,
         items: &[(String, String, String)],
@@ -510,7 +484,6 @@ impl ShopRepo {
         Ok(rows.iter().map(OrderRow::from_row).collect())
     }
 
-    /// `create`: `unsent` → `submitted` unless closed / cancelled.
     pub async fn mark_submitted(&self, owner: &str, order_id: &str) -> RepoResult<u64> {
         let c = self.conn().await?;
         Ok(c
@@ -522,7 +495,6 @@ impl ShopRepo {
             .await?)
     }
 
-    /// `cancel`: close an open order once.
     pub async fn close(&self, owner: &str, order_id: &str, now: i64) -> RepoResult<u64> {
         let c = self.conn().await?;
         Ok(c.execute(
@@ -534,7 +506,6 @@ impl ShopRepo {
         .await?)
     }
 
-    /// `apply`: associate the voucher digest (CAS: unset or the same digest).
     pub async fn associate_redemption(
         &self,
         owner: &str,
@@ -566,7 +537,6 @@ impl ShopRepo {
             .await?)
     }
 
-    /// `retry-activation` (CAS: only a stopped, not yet active activation).
     pub async fn rearm_activation(
         &self,
         owner: &str,
@@ -610,7 +580,6 @@ impl ShopRepo {
         }
     }
 
-    /// `pollOrderExpiry` candidate.
     pub async fn next_expired(
         &self,
         owner_prefix: &str,
@@ -640,7 +609,6 @@ impl ShopRepo {
         .await?)
     }
 
-    /// `pollActivation` candidate.
     pub async fn next_activation(
         &self,
         owner_prefix: &str,
@@ -660,7 +628,6 @@ impl ShopRepo {
         Ok(r.as_ref().map(OrderRow::from_row))
     }
 
-    /// Take the activation lease: CAS on `activation_next_at`.
     pub async fn take_lease(
         &self,
         order_id: &str,
@@ -677,7 +644,6 @@ impl ShopRepo {
             .await?)
     }
 
-    /// Release the lease to `next` (CAS on the lease).
     pub async fn finish_lease(
         &self,
         order_id: &str,
@@ -762,7 +728,6 @@ impl ShopRepo {
     }
 }
 
-/// A JSON object view of a row (debug / test dumps).
 pub fn row_json(r: &OrderRow) -> Value {
     let mut m = Map::new();
     let s = |v: &Option<String>| v.clone().map(Value::String).unwrap_or(Value::Null);

@@ -1,13 +1,3 @@
-//! `POST /api/panel/model-policy/sync-codex` + shared GPT model policy & catalog helpers
-//! (also consumed by `POST /admin/models/refresh`).
-//!
-//! 1:1 port of:
-//! - `src/lib/admin/panel-routes.mjs:11197-11247`
-//! - `src/lib/admin/catalog-monitor.mjs:99-114`
-//! - `src/lib/admin/vm-test-chat.mjs:198-381`
-//! - `src/lib/protocol/codex-models.mjs`
-//! - `src/lib/protocol/gpt-model-policy.mjs`
-
 use super::CpRoutesState;
 use super::codex_cred_runtime::GptPolicyCache;
 use super::vm_codex::{
@@ -130,16 +120,10 @@ fn seed_gpt_entry(
     })
 }
 
-/// Keep the ordinary GPT catalog scoped to the OpenAI projection of the image registry.
 pub use gateway_ir::{
     IMAGE_TOOL_MODELS, ImageToolModelSpec, canonical_image_tool_model, extract_image_tool_enabled,
 };
 
-/// Normalize `image_tools` to known `IMAGE_TOOL_MODELS` keys only.
-/// Mirrors `normalizeImageTools` in `legacy/node/src/lib/protocol/gpt-model-policy.mjs`:
-/// legacy/unknown keys (such as `gpt-image-1*`) are dropped, existing `gpt-image-2*`
-/// toggles in `base` are preserved unless overridden by `raw`, and newly added
-/// `gpt-image-2*` models default to `enabled: true`.
 pub fn normalize_image_tools(raw: Option<&Value>, base: Option<&Value>) -> Value {
     let mut out = Map::new();
     for spec in IMAGE_TOOL_MODELS {
@@ -168,7 +152,6 @@ pub fn normalize_image_tools(raw: Option<&Value>, base: Option<&Value>) -> Value
     Value::Object(out)
 }
 
-/// Normalize `policy["image_tools"]` in place, returning `true` when it changed.
 pub fn normalize_gpt_policy_image_tools(policy: &mut Value) -> bool {
     let Some(obj) = policy.as_object_mut() else {
         return false;
@@ -444,7 +427,6 @@ fn parse_codex_model_catalog(payload: &Value) -> Vec<DiscoveredCodexModel> {
     out
 }
 
-/// Resolve the official Codex catalog client version without coupling it to `kin-codex-kernel`.
 pub async fn resolve_codex_catalog_version_for(
     http_direct: &reqwest::Client,
     data_dir: &Path,
@@ -550,7 +532,6 @@ async fn write_catalog_sync_entry(
     next
 }
 
-/// `POST /api/panel/model-policy/sync-codex`
 async fn sync_codex(
     Extension(cp): Extension<Arc<CpRoutesState>>,
     Extension(meta): Extension<RequestMeta>,
@@ -584,7 +565,6 @@ async fn sync_codex(
         .unwrap_or("auto");
     let user_agent = codex_user_agent_override(&routing);
 
-    // Collect Codex VM targets (prioritizing explicitly requested vm_id).
     let mut targets: Vec<(String, Value)> = Vec::new();
     if !requested_vm_id.is_empty() {
         if let Some(vm_obj) = cp.vm_store.read(&requested_vm_id).ok().flatten() {
@@ -815,7 +795,6 @@ async fn sync_codex(
         );
     }
 
-    // Merge discovered Codex catalog into PG `settings` (`gpt_model_policy`).
     let now_iso = CpRoutesState::now_iso();
     let (current_policy, ids, added) = merge_discovered_codex_models_into_policy(
         load_gpt_model_policy(&cp).await,
@@ -862,7 +841,6 @@ async fn sync_codex(
     )
 }
 
-/// Build a proxy-aware `reqwest::Client` matching `CpRoutesState::build_http_client`.
 fn build_slot_catalog_http_client(
     proxy_url: Option<&str>,
     timeout: Duration,
@@ -974,11 +952,7 @@ fn merge_discovered_codex_models_into_policy(
     (current_policy, ids, added)
 }
 
-/// Non-rotating Codex catalog refresh for `GET /api/panel/test-models?refresh=1`.
-/// Mirrors `refreshCodexCatalogFromSlot` (`vm-test-chat.mjs:383-393`): hops ChatGPT
-/// `/backend-api/codex/models` through the Codex slot proxy (`rotate: false` so 401 never
-/// rotates OAuth tokens) and persists discovered models into `GptPolicyCache`.
-/// Returns `true` when live ChatGPT models were synced (`source: "chatgpt"`), else `false`.
+/// Non-rotating catalog refresh: pass `rotate: false` so 401 never rotates OAuth tokens.
 pub async fn refresh_codex_catalog_for_test_models(
     vm_store: &VmStore,
     project_root: &Path,
@@ -1136,8 +1110,6 @@ async fn fetch_and_merge_codex_catalog_for_test_models_with_url(
     Some(next_policy)
 }
 
-/// Returns `true` when `row.catalog.service_tiers` contains an object with `id === "priority"`.
-/// Mirrors `hasPriorityTier` (`legacy/node/src/lib/protocol/gpt-model-policy.mjs:63-68`).
 pub fn has_priority_tier(row: &Value) -> bool {
     row.get("catalog")
         .and_then(|c| c.get("service_tiers"))
@@ -1160,10 +1132,6 @@ fn bare_model_id_for_alias(id: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
-/// Generate `<id>-fast` public model aliases for enabled `gpt-*` models with
-/// `expose_fast === true` and a `priority` service tier, skipping collisions with
-/// actual policy model ids or `codex.model_mappings` keys.
-/// Mirrors `listGptFastAliases` (`legacy/node/src/lib/protocol/gpt-model-policy.mjs:95-122`).
 pub fn list_gpt_fast_aliases(gpt_policy: &Value, mapping_keys: &[String]) -> Vec<Value> {
     let Some(models_obj) = gpt_policy.get("models").and_then(Value::as_object) else {
         return Vec::new();
@@ -1224,7 +1192,6 @@ pub fn list_gpt_fast_aliases(gpt_policy: &Value, mapping_keys: &[String]) -> Vec
     out
 }
 
-/// Extract `codex.model_mappings` keys from a routing JSON document.
 pub fn extract_codex_mapping_keys(routing: &Value) -> Vec<String> {
     routing
         .get("codex")
@@ -1234,8 +1201,6 @@ pub fn extract_codex_mapping_keys(routing: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Pure assembly helper for `build_gateway_model_catalog` including `-fast` aliases
-/// (respecting `codex.model_mappings` keys), enabled GPT image tools, and Claude official models.
 pub fn build_gateway_model_catalog_with_mappings(
     gpt_policy: &Value,
     claude_official: Option<&[Value]>,
@@ -1288,7 +1253,6 @@ pub fn build_gateway_model_catalog_with_mappings(
 }
 
 #[cfg(test)]
-/// Pure assembly helper for `build_gateway_model_catalog`.
 pub fn build_gateway_model_catalog_from_policy(
     gpt_policy: &Value,
     claude_official: Option<&[Value]>,
@@ -1296,8 +1260,6 @@ pub fn build_gateway_model_catalog_from_policy(
     build_gateway_model_catalog_with_mappings(gpt_policy, claude_official, &[])
 }
 
-/// Build the full `gatewayModelCatalog` (`{ object: "list", data: [...], source: "model-policy" }`)
-/// combining GPT policy models, `-fast` aliases, GPT image tools, and Claude official models.
 pub async fn build_gateway_model_catalog(cp: &CpRoutesState) -> Value {
     let gpt_policy = load_gpt_model_policy(cp).await;
     let routing = cp.routing.current();

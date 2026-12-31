@@ -1,14 +1,3 @@
-//! I1b: the slot-side port implementations of vm2-hostports (I2) and the CRAG / kernel services
-//! of vm2-crag + vm2-kernelops (S8 / S6c), assembled once per process.
-//!
-//! [`HostPlane`] is built right after the slot lifecycle exists (the subscription host reads the
-//! lifecycle's registry, the lifecycle's runtime reads the subscription — the cycle is closed by
-//! the late cells in [`crate::cp_wire::slotexec`]).
-//!
-//! Stores: the AFO backend-mode and supplier-tag stores persist through one `PgSettingsKv`
-//! (H-1): read once here, `reload()` when a standby becomes the leader, `flush()` before the lock
-//! is released and at shutdown.
-
 use crate::cp_wire::telemetry::WorkerHealthCache;
 use scheduler_core::SchedulerEngine;
 use serde_json::{Value, json};
@@ -25,7 +14,6 @@ use vm2_kernelops::installer::{SharedRouting, SlotKernelInstaller};
 use vm2_slot::jscompat_local::json::JsValue;
 use vm2_slot::json_bridge::from_serde;
 
-/// Everything the slot-side ports are made of.
 pub struct HostPlane {
     pub docker: Arc<dyn DockerHosts>,
     pub kv: Option<Arc<vm2_hostports::settings::PgSettingsKv>>,
@@ -38,8 +26,6 @@ pub struct HostPlane {
     pub kvm: Arc<vm2_crag::kvm::KvmProjection>,
     pub subscription: Arc<HostSubscription>,
     pub supervisor: Arc<KernelSupervisor>,
-    /// PR #4294 Codex kernel supervisor (ABI 2 shared / ABI 1 per-slot) for clean delegation on
-    /// Codex slots without touching Claude's `KernelSupervisor`.
     pub codex_supervisor: Arc<crate::codex_supervisor::CodexKernelSupervisor>,
     pub kvm_probe: Arc<vm2_hostports::create_env::LocalKvmProbe>,
     pub exec: Arc<vm2_hostports::execution::HostKernelExecution>,
@@ -50,24 +36,17 @@ pub struct HostPlane {
     pub remote_grant: Arc<vm2_kernelops::remote_grant::ClusterRemoteGrant>,
     pub desktop: Arc<vm2_hostports::desktop::SlotDesktop>,
     pub node_boot: Arc<vm2_hostports::node_boot::HostNodeBootEnv>,
-    /// Cluster-node slot runtime populated by [`attach`] and shared with `HostCredentialsService`
-    /// for remote RFPUB / custom-erofs KVM credential projection and wiping.
     pub node_runtime: OnceLock<Arc<vm2_cluster::node_runtime::NodeSlotRuntime>>,
     pub fetch: Arc<dyn vm2_crag::fetch::Fetch>,
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
     pub project_root: PathBuf,
     pub env: vm2_slot::env::SlotEnv,
-    /// The supervisor's hooks (the node `run/` push is attached in [`attach`]).
     pub supervisor_hooks: OnceLock<Arc<SupervisorHooks>>,
-    /// `getModelPolicy().models` for kernel.json `model_effort`.
     pub model_policy_models: parking_lot::RwLock<Option<Value>>,
-    /// The exit executor (I2b): builds the plumbing of a slot's bound exit on the start path and
-    /// runs the proxy routes' ensure / stop.
     pub egress: Arc<vm2_hostports::egress::HostEgressExec>,
 }
 
 impl HostPlane {
-    /// P6's store-backed / slot-side halves (`desktop` + `kvm` attached).
     pub fn p6(&self) -> vm2_hostports::p6::P6Host {
         let root = self.project_root.clone();
         vm2_hostports::p6::P6Host {
@@ -81,12 +60,10 @@ impl HostPlane {
         }
     }
 
-    /// Borrow the attached cluster-node slot runtime (`Some` after [`attach`]).
     pub fn node_runtime(&self) -> Option<Arc<vm2_cluster::node_runtime::NodeSlotRuntime>> {
         self.node_runtime.get().cloned()
     }
 
-    /// Standby → leader: re-read the settings rows the stores persist (H-1).
     pub async fn reload_stores(&self) {
         if let Some(kv) = &self.kv {
             if let Err(e) = kv.reload().await {
@@ -95,7 +72,6 @@ impl HostPlane {
         }
     }
 
-    /// Before the lock is released / at shutdown: write what the stores still hold.
     pub async fn flush_stores(&self) {
         if let Some(kv) = &self.kv {
             kv.flush().await;
@@ -107,7 +83,6 @@ pub fn crag_supported(package: &FsPackageTrust) -> bool {
     cfg!(target_os = "linux") && matches!(package.env().host_arch.as_str(), "amd64" | "arm64")
 }
 
-/// `hasCragDebian13ErofsAssets(projectRoot)`.
 pub fn crag_debian13_assets(root: &Path) -> bool {
     let dir = root.join("share/os/crag-debian13");
     ["rootfs.erofs", "vmlinuz", "initrd.img"]
@@ -126,7 +101,6 @@ fn opt_path(env: &EnvMap, k: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// `PackageEnv` from the process environment snapshot (Node reads `process.env`).
 pub fn package_env(env: &EnvMap, project_root: &Path) -> PackageEnv {
     PackageEnv {
         project_root: project_root.to_path_buf(),
@@ -142,23 +116,18 @@ fn now_ms() -> i64 {
     vm2_jscompat::time::now_millis() as i64
 }
 
-/// `routing.json` as the slot side reads it (`resolveSlotRouting`).
 pub type RoutingFn = Arc<dyn Fn() -> Value + Send + Sync>;
 
-/// Routing patch persister (`persistRoutingPatch(patch)`).
 pub type PersistPatchFn = Arc<dyn Fn(&Value) -> Result<(), String> + Send + Sync>;
 
-/// The kernel supervisor's slot-side hooks (vm2-hostports README §5).
 pub struct SupervisorHooks {
     pub project_root: PathBuf,
     pub license: Arc<FsLicense>,
     pub kvm: OnceLock<Arc<vm2_crag::kvm::KvmProjection>>,
     pub node_kvm: OnceLock<Arc<vm2_hostports::node_boot::NodeKvmLicensePublisher>>,
-    /// Node slots: push `run/` to the node before the kernel restarts (`host.syncRun`).
     pub node_sync: OnceLock<NodeSync>,
 }
 
-/// `host.syncRun(vm, slotDir)` of a node slot.
 pub type NodeSync =
     Arc<dyn Fn(Value) -> vm2_hostports::BoxFut<'static, Result<(), String>> + Send + Sync>;
 
@@ -237,7 +206,6 @@ impl KernelHooks for SupervisorHooks {
     }
 }
 
-/// Inputs of [`assemble`].
 pub struct HostInputs<'a> {
     pub env: &'a EnvMap,
     pub project_root: PathBuf,
@@ -245,21 +213,14 @@ pub struct HostInputs<'a> {
     pub plane: &'a crate::cp_wire::slots::SlotPlane,
     pub routing: RoutingFn,
     pub routing_file: PathBuf,
-    /// Shared embedded scheduler engine (drain waits, health resets).
     pub sched: Arc<SchedulerEngine>,
-    /// Shared worker health cache (`reset_slot_health` → `WorkerHealthCache::forget`).
     pub health: Arc<WorkerHealthCache>,
-    /// Shared Codex kernel supervisor (`CodexKernelSupervisor`) for Codex slot delegation.
     pub codex_supervisor: Arc<crate::codex_supervisor::CodexKernelSupervisor>,
-    /// Live `getModelPolicy().models` for every kernel.json write.
     pub model_policy_models: vm2_hostports::execution::ModelPolicyModels,
-    /// Optional `persistRoutingPatch(patch)` hook routed through `RoutingRuntime`.
     pub persist_patch: Option<PersistPatchFn>,
-    /// Optional callback fired whenever supplier tags change.
     pub tags_on_change: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-/// `saveRoutingConfig(doc)`: `JSON.stringify(doc, null, 2) + "\n"`, tmp + rename.
 pub fn write_routing(path: &Path, doc: &Value) -> Result<(), String> {
     let text = vm2_slot::jscompat_local::json::stringify_pretty(&from_serde(doc));
     let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
@@ -270,8 +231,6 @@ pub fn write_routing(path: &Path, doc: &Value) -> Result<(), String> {
     })
 }
 
-/// Control start (Node: `refreshSlotGuestBinDir`, server.mjs:933): drop the retired `kin-worker`
-/// from an existing `data/run/slot-guest-bin` (vm2-slot D22).
 pub fn prune_retired_guest_bins(project_root: &Path) {
     let dir = vm2_slot::naming::slot_guest_bin_dir(&project_root.to_string_lossy());
     if !Path::new(&dir).is_dir() {
@@ -288,7 +247,6 @@ pub fn prune_retired_guest_bins(project_root: &Path) {
     }
 }
 
-/// Build the host plane (see module docs).
 pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
     let env = i.env;
     let root = i.project_root.clone();
@@ -301,7 +259,6 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         cluster: Some(plane.cluster.clone()),
     });
 
-    // 1. Stores (H-1): one settings kv for both keys.
     let now: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(now_ms);
     let kv = match vm2_hostports::settings::PgSettingsKv::load(
         i.store.clone(),
@@ -327,7 +284,6 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
     ));
     let tags = Arc::new(SupplierTagStore::new(kv_dyn, i.tags_on_change, now.clone()));
 
-    // 2. CRAG package trust, license layer, catalog, wrap files.
     let pkg_env = package_env(env, &root);
     let package = Arc::new(FsPackageTrust::new(pkg_env.clone()));
     let records = plane.vm_store.clone();
@@ -364,7 +320,6 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         now_ms,
     };
 
-    // 3. CRAG guest transport, KVM projection, runtime inventory, readiness.
     let transport = Arc::new(vm2_hostports::crag::HostGuestTransport {
         docker: docker.clone(),
         project_root: root.clone(),
@@ -480,7 +435,6 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
             )
         });
 
-    // 4. Kernel supervisor (restartRustKernel) on the slot's own host.
     let hooks = Arc::new(SupervisorHooks {
         project_root: root.clone(),
         license: license.clone(),
@@ -511,7 +465,6 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         vm2_hostports::host::SlotDocker::Local(plane.engine.clone()),
     ));
 
-    // 5. Kernel execution (S6c) and the installer.
     let lifecycle = plane.lifecycle.clone();
     let sched = i.sched.clone();
     let sched2 = i.sched.clone();
@@ -705,7 +658,6 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         }),
     ));
 
-    // 6. Desktop companion (P2 / P6) and the node boot environment (S10b).
     let desktop = Arc::new(vm2_hostports::desktop::SlotDesktop::new(
         Arc::new(crate::cp_wire::slotexec::RecordsDesktop {
             vm_store: plane.vm_store.clone(),
@@ -781,7 +733,6 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
     }
 }
 
-/// `persistVmRuntime(projectRoot, id, runtime)` for node boots.
 pub struct FileRuntimeWriter(pub Arc<vm2_slot::vm_file::VmStore>);
 
 impl vm2_cluster::node_runtime::RecordWriter for FileRuntimeWriter {
@@ -795,8 +746,7 @@ impl vm2_cluster::node_runtime::RecordWriter for FileRuntimeWriter {
     }
 }
 
-/// Close the lifecycle ↔ host cycle: the runtime's host / local / node halves, `HostPlane.node_runtime`,
-/// the panel port's supplier tags and the supervisor's node `run/` push.
+/// Closes the lifecycle <-> host initialization cycle via `OnceLock` cells.
 pub fn attach(plane: &crate::cp_wire::slots::SlotPlane, host: &Arc<HostPlane>) {
     let rt = plane.runtime.clone();
     let _ = rt.host.set(host.clone());
@@ -826,10 +776,8 @@ pub fn attach(plane: &crate::cp_wire::slots::SlotPlane, host: &Arc<HostPlane>) {
     );
     let _ = rt.node.set(node.clone());
     let _ = host.node_runtime.set(node.clone());
-    // Seed publication of node slots goes to their node (slot-host.mjs nodeHost seedFiles/syncSeed).
     let _ = host.exec_deps.seed_hosts.node.set(node.clone());
     let _ = plane.panel_port.tags.set(host.tags.clone());
-    // The proxy routes' exit runner gets the same executor as the start path.
     plane.egress_runner.attach(
         host.egress.clone() as Arc<dyn vm2_hostports::egress::VmEgress>,
         &plane.proxies,

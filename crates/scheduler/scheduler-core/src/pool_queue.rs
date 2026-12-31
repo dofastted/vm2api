@@ -1,12 +1,4 @@
-//! Per-pool atomic pre-admission queue (`PoolAdmissionQueue`) with O(1) direct handoff,
-//! `Continuing > Normal` priority FIFO, atomic `queue_max` fast-reject, and RAII cancel/relay.
-//!
-//! Replaces the global `slot_notify.notify_waiters()` broadcast (O(W*N) thundering herd) with:
-//! - Cache-line padded `AtomicU32 depth` & `AtomicU32 waiters_count` (~1ns skip when empty).
-//! - Lock-free `queue_max` CAS guard (fast 429 `PoolQueueFull` with zero lock or allocation).
-//! - Direct `oneshot::Sender<ReservedSlot>` handoff: each freed slot wakes AT MOST ONE
-//!   compatible waiting ticket (after live gate re-check!).
-//! - Lock hierarchy: `PoolAdmissionQueue::inner` and `NodeRuntimeState::inner` are NEVER nested.
+//! Lock order: `PoolAdmissionQueue::inner` and `NodeRuntimeState::inner` are never nested.
 
 use compact_str::CompactString;
 use dashmap::DashMap;
@@ -21,21 +13,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use tokio::sync::{Notify, oneshot};
 
-/// Normal tickets waiting >= 5,000ms outrank newer Continuing tickets to prevent starvation.
 pub const NORMAL_TICKET_AGING_PROMOTION_MS: u64 = 5_000;
 const MAX_COOLDOWN_WAKEUP_HEAP_LEN: usize = 8_192;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum TicketPriority {
-    /// Continuing session (own/parent stick, `continuing_node_keys`, or single-node sticky wait).
     Continuing = 0,
-    /// Fresh / normal request.
     Normal = 1,
 }
 
-/// Pre-lease node slot already atomically reserved on `node_key` by a direct handoff.
-/// Owned inside the `oneshot` channel until the waiter claims it into `ActiveLease`
-/// (or rolled back & relayed by `AdmissionTicketGuard::drop` if the waiter cancelled).
 #[derive(Clone, Debug)]
 pub struct ReservedSlot {
     pub(crate) publication: crate::lease::SessionPublication,
@@ -56,7 +42,6 @@ pub struct ReservedSlot {
     pub(crate) ancestors: Option<Arc<crate::lease::SessionAncestor>>,
     pub daily_account_key: Option<CompactString>,
     pub daily_image_account_key: Option<CompactString>,
-    /// Shared upstream account key reserved in `AccountConcurrency` for this slot.
     pub account_key: Option<CompactString>,
     pub reserved_at_ms: u64,
 }
@@ -65,15 +50,13 @@ pub struct AdmissionTicket {
     pub ticket_id: u64,
     pub priority: TicketPriority,
     pub enqueued_at_ms: u64,
-    /// Shared atomic claim guard when one request waits jointly across primary + fallback pools.
     pub claimed: Option<Arc<AtomicBool>>,
     pub req: Arc<AcquireRequest>,
-    /// Attribution at enqueue. Handoff revalidates the declared parent in `req`.
     pub queued_root: Option<ScopedSessionKey>,
     pub session_key: ScopedSessionKey,
     pub continuing_node: Option<NodeKey>,
     pub own_continuing_node: Option<NodeKey>,
-    /// When set (`wait_single_node`), only accepts a handoff from this exact node.
+    pub own_stick_stood_in: bool,
     pub only_node: Option<NodeKey>,
     pub machine_home_key: Option<NodeKey>,
     pub preserve_machine_home: bool,
@@ -88,7 +71,6 @@ impl AdmissionTicket {
             .is_some_and(|c| c.load(Ordering::Acquire))
     }
 
-    /// Whether `node` may take this ticket once it has room.
     pub fn accepts(
         &self,
         snap: &crate::snapshot::IndexedSnapshot,
@@ -157,8 +139,6 @@ impl QueueInner {
         false
     }
 
-    /// Pop the highest-priority oldest non-closed, unclaimed ticket matching `predicate`
-    /// (`Continuing` before `Normal`, except `Normal` tickets aged >= 5s beat newer `Continuing` tickets).
     pub fn pop_next_matching<F>(&mut self, now_ms: u64, mut predicate: F) -> Option<AdmissionTicket>
     where
         F: FnMut(&AdmissionTicket) -> bool,
@@ -202,16 +182,10 @@ impl QueueInner {
     }
 }
 
-/// Cache-line padded per-pool atomic admission queue.
 #[repr(align(64))]
 pub struct PoolAdmissionQueue {
-    /// Current queued requests counted against `pool.queue_max` (excludes `only_node` sticky waits
-    /// unless configured as full-pool queue).
     pub depth: AtomicU32,
-    /// Slot-switch tickets waiting in the StickyWait-style switch lane, counted against
-    /// `pool.sticky_max_waiting` (R5). Overflowing tickets count in `depth` instead.
     pub switch_depth: AtomicU32,
-    /// Total active waiters (including `only_node` waiters) for ~1ns empty fast-path check.
     pub waiters_count: AtomicU32,
     pub inner: Mutex<QueueInner>,
 }
@@ -242,7 +216,6 @@ impl PoolAdmissionQueue {
         self.depth.load(Ordering::Acquire)
     }
 
-    /// Lock-free CAS increment against `queue_max`.
     pub fn try_acquire_depth_slot(&self, queue_max: u32) -> bool {
         try_acquire_counter(&self.depth, queue_max)
     }
@@ -256,7 +229,6 @@ impl PoolAdmissionQueue {
         self.switch_depth.load(Ordering::Acquire)
     }
 
-    /// Lock-free CAS increment of the slot-switch lane against `sticky_max_waiting`.
     pub fn try_acquire_switch_depth_slot(&self, sticky_max_waiting: u32) -> bool {
         try_acquire_counter(&self.switch_depth, sticky_max_waiting)
     }
@@ -292,18 +264,13 @@ fn try_acquire_counter(counter: &AtomicU32, max: u32) -> bool {
     }
 }
 
-/// Which depth counter an `AdmissionTicketGuard` holds (released on drop).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DepthCounter {
-    /// Not counted (`only_node` sticky single-node waits).
     None,
-    /// Counted against `pool.queue_max`.
     Queue,
-    /// Counted against `pool.sticky_max_waiting` (slot-switch lane, R5).
     SwitchLane,
 }
 
-/// Registry of per-pool `PoolAdmissionQueue` instances.
 #[derive(Default)]
 pub struct PoolQueueTable {
     queues: DashMap<PoolId, Arc<PoolAdmissionQueue>>,
@@ -361,13 +328,6 @@ impl PoolQueueTable {
     }
 }
 
-/// RAII cancellation guard for a queued admission ticket.
-///
-/// Guarantees zero ghost leases and zero lost wakeups on timeout or HTTP client abort:
-/// 1. Closes `rx` BEFORE locking `queue.inner` so any concurrent handoff observes send failure.
-/// 2. Removes ticket from `queue.inner` if still queued.
-/// 3. If a `ReservedSlot` was already sent before `rx.close()`, invokes `on_unclaimed(slot)`
-///    to atomically release the slot AND immediately relay it to the next compatible FIFO waiter!
 pub struct AdmissionTicketGuard<F: FnOnce(ReservedSlot)> {
     queue: Arc<PoolAdmissionQueue>,
     ticket_id: u64,
@@ -410,17 +370,15 @@ impl<F: FnOnce(ReservedSlot)> Drop for AdmissionTicketGuard<F> {
             return;
         }
 
-        // 1. Close `rx` FIRST so any concurrent releaser sees send failure instead of racing.
+        // Close `rx` before locking `queue.inner` so concurrent releasers see send failure instead of racing.
         self.rx.close();
 
-        // 2. Remove from queue if still waiting.
         let removed = {
             let mut inner = self.queue.inner.lock();
             inner.remove_by_id(self.ticket_id)
         };
 
-        // 3. Race fallback: if a releaser already popped us and sent a ReservedSlot before `close()`,
-        //    release & relay it immediately outside the queue lock!
+        // Relay any ReservedSlot sent before `rx.close()` outside the queue lock.
         if !removed {
             if let Ok(slot) = self.rx.try_recv() {
                 if let Some(cb) = self.on_unclaimed.take() {
@@ -431,8 +389,6 @@ impl<F: FnOnce(ReservedSlot)> Drop for AdmissionTicketGuard<F> {
     }
 }
 
-/// Min-heap of upcoming `(until_ms, NodeKey)` cooldown / quota-reset expiry timestamps
-/// for `<10ms` event-driven `PoolAdmissionQueue` recovery wakeups (zero 1s polling lag).
 #[derive(Default)]
 pub struct CooldownWakeupHeap {
     heap: Mutex<BinaryHeap<Reverse<(u64, NodeKey)>>>,

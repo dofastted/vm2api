@@ -12,13 +12,12 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use compact_str::CompactString;
 use dashmap::DashMap;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tokio_postgres::error::SqlState;
 
-/// Exact 8 refusal policy setting keys matching `src/lib/protocol/unified-pre-dispatch.mjs`.
 pub const REFUSAL_POLICY_SETTING_KEYS: &[&str] = &[
     "refusal_guard_enabled",
     "refusal_similarity_enabled",
@@ -33,7 +32,6 @@ pub const REFUSAL_POLICY_SETTING_KEYS: &[&str] = &[
 pub const DISTILL_RULES_SETTING_KEY: &str = "distill_rules";
 pub const JEV_INTERCEPT_SETTING_KEY: &str = "jev_intercept";
 
-/// Escalating ban steps in minutes: 10m -> 30m -> 1d (1440m) -> permanent (`0`).
 pub const DEFAULT_BAN_STEPS_MIN: &[u64] = &[10, 30, 1440, 0];
 
 fn step_expires_at_ms(steps: &[u64], violations: u32, now_ms: u64) -> Option<u64> {
@@ -51,11 +49,20 @@ mod refusal_lift;
 use refusal_lift::lock_ban_row;
 
 const DEFAULT_SNAPSHOT_REFRESH_INTERVAL_MS: u64 = 15_000;
+const DEFAULT_SNAPSHOT_REFRESH_TIMEOUT_MS: u64 = 5_000;
+const DEFAULT_REFRESH_FAILURE_COOLDOWN_MS: u64 = 10_000;
+const DEFAULT_BAN_HIT_TIMEOUT_MS: u64 = 500;
+const DEFAULT_BAN_HIT_BACKOFF_BASE_MS: u64 = 2_000;
+const MAX_BAN_HIT_BACKOFF_MS: u64 = 30_000;
+const MAX_PENDING_BAN_HITS: usize = 512;
+const MAX_BAN_HIT_DRAIN_BATCH: usize = 8;
+const MAX_FAILURE_CATCHUPS: u32 = 2;
+const MIN_DEGRADED_REQUEST_WAIT_MS: u64 = 80;
+const MAX_DEGRADED_REQUEST_WAIT_MS: u64 = 150;
+const REFRESH_WARN_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
-/// A single refusal is provisional for the same 30 minutes as a young dynamic rule.
 pub const CHUNK_GUARD_TTL_MS: u64 = 30 * 60_000;
 
-/// How long a refused prompt is remembered unless the error policy sets its own TTL.
 pub const REFUSAL_GUARD_TTL_MS: i64 = 24 * 60 * 60_000;
 
 pub fn chunk_guard_expires_at_ms(occurred_at_ms: u64) -> i64 {
@@ -64,8 +71,6 @@ pub fn chunk_guard_expires_at_ms(occurred_at_ms: u64) -> i64 {
         .min(i64::MAX as u64) as i64
 }
 
-/// Compute the SHA-256 subject key matching `src/lib/db/repos/refusal-device-blocks-repo.mjs`:
-/// `'risk:' + sha256(JSON.stringify([principal || '', kind, value]))`.
 pub fn risk_subject_key(principal: &str, kind: &str, value: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -75,9 +80,6 @@ pub fn risk_subject_key(principal: &str, kind: &str, value: &str) -> Option<Stri
     Some(format!("risk:{}", sha256_hex(json.as_bytes())))
 }
 
-/// Format `RiskPrincipal` into Node's `riskPrincipal(req)` SSOT string
-/// (`src/lib/core/refusal-guard.mjs:1930-1935`: `user:<id>` | `key:<id>` | `platform`)
-/// so SHA-256 subject keys in `refusal_device_blocks` match across Node and Rust.
 pub fn canonical_principal_id(p: &RiskPrincipal) -> CompactString {
     if let Some(owner) = p
         .owner_id
@@ -149,10 +151,10 @@ fn parse_snapshot_ban_steps(settings: &BTreeMap<String, serde_json::Value>) -> O
 #[derive(Clone, Debug)]
 pub struct RiskStoreConfig {
     pub refresh_interval: Duration,
+    pub refresh_timeout: Duration,
+    pub refresh_failure_cooldown: Duration,
+    pub ban_hit_failure_backoff: Duration,
     pub ban_steps_min: Vec<u64>,
-    /// Optional project root from which `config/distill-rules.json` (or legacy
-    /// `src/config/distill-rules.json`) is loaded on every refresh. Defaults to `None` so unit
-    /// tests never read `./config/distill-rules.json` from the working directory.
     pub distill_rules_root: Option<std::path::PathBuf>,
 }
 
@@ -160,13 +162,15 @@ impl Default for RiskStoreConfig {
     fn default() -> Self {
         Self {
             refresh_interval: Duration::from_millis(DEFAULT_SNAPSHOT_REFRESH_INTERVAL_MS),
+            refresh_timeout: Duration::from_millis(DEFAULT_SNAPSHOT_REFRESH_TIMEOUT_MS),
+            refresh_failure_cooldown: Duration::from_millis(DEFAULT_REFRESH_FAILURE_COOLDOWN_MS),
+            ban_hit_failure_backoff: Duration::from_millis(DEFAULT_BAN_HIT_BACKOFF_BASE_MS),
             ban_steps_min: DEFAULT_BAN_STEPS_MIN.to_vec(),
             distill_rules_root: None,
         }
     }
 }
 
-/// Load `config/distill-rules.json` (or legacy `src/config/distill-rules.json`) from `root`.
 fn load_disk_distill_rules(root: &std::path::Path) -> Option<Vec<serde_json::Value>> {
     for rel in ["config/distill-rules.json", "src/config/distill-rules.json"] {
         let path = root.join(rel);
@@ -179,22 +183,108 @@ fn load_disk_distill_rules(root: &std::path::Path) -> Option<Vec<serde_json::Val
     None
 }
 
-/// Async cached risk snapshot store implementing `RiskDataStore` with zero blocking sync DB
-/// calls on the request hot path.
+#[cfg(test)]
+struct RefreshPause {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+const MAX_STALE_REFRESH_RETRIES: usize = 4;
+
+#[derive(Default)]
+struct BanCacheSyncState {
+    ban_write_epoch: u64,
+    invalidation_epoch: u64,
+    pending_local_device_bans: HashMap<String, (u64, BanRecord)>,
+}
+
+#[derive(Default)]
+struct RefreshCoordState {
+    ticket: u64,
+    last_applied_ticket: u64,
+    last_failed_ticket: u64,
+    last_failure_msg: String,
+    cooldown_until: Option<tokio::time::Instant>,
+    consecutive_failures: u32,
+    failure_catchups_used: u32,
+    degraded_probe_epoch: u64,
+    next_degraded_probe_at: Option<tokio::time::Instant>,
+    last_warn_at: Option<tokio::time::Instant>,
+    last_warn_key: String,
+    suppressed_warns: u64,
+}
+
+#[derive(Default)]
+struct BanHitState {
+    flushing: bool,
+    backoff_until: Option<tokio::time::Instant>,
+    consecutive_failures: u32,
+    pending: HashMap<(bool, String), (i64, u64)>,
+}
+
+struct StagedLoad {
+    loaded: LoadedRiskState,
+    snap: Arc<RefusalPolicySnapshot>,
+    batch_ticket: u64,
+    ban_epoch_before: u64,
+    inv_epoch_before: u64,
+}
+
+enum ApplyLoadedOutcome {
+    Clean,
+    MergedNeedsCatchup,
+    Retry(LoadedRiskState),
+}
+
+struct BanHitFlushGuard<'a>(&'a parking_lot::Mutex<BanHitState>);
+
+impl Drop for BanHitFlushGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().flushing = false;
+    }
+}
+
+fn replace_dashmap<V>(map: &DashMap<String, V>, entries: impl IntoIterator<Item = (String, V)>) {
+    let mut keep = HashSet::new();
+    for (k, v) in entries {
+        keep.insert(k.clone());
+        map.insert(k, v);
+    }
+    map.retain(|k, _| keep.contains(k));
+}
+
 pub struct RiskSnapshotStore {
     db: StoreDatabase,
     cache: Arc<GatewayCache>,
     snapshot: Arc<ArcSwap<RefusalPolicySnapshot>>,
+    refresh_timeout: Duration,
+    refresh_failure_cooldown: Duration,
+    ban_hit_failure_backoff: Duration,
     ban_steps_min: Vec<u64>,
     distill_rules_root: Option<std::path::PathBuf>,
-    /// In-memory L1 cache of active bans keyed by DB primary key (`device_id` / `session_id`).
     device_bans: Arc<DashMap<String, BanRecord>>,
     session_bans: Arc<DashMap<String, BanRecord>>,
     device_aliases: Arc<DashMap<String, String>>,
     bans_warm: Arc<AtomicBool>,
     ban_journal: parking_lot::Mutex<refusal_lift::BanJournal>,
+    refresh_lock: tokio::sync::Mutex<()>,
+    ban_cache_sync: parking_lot::Mutex<BanCacheSyncState>,
+    refresh_coord: parking_lot::Mutex<RefreshCoordState>,
+    ban_hit_state: parking_lot::Mutex<BanHitState>,
+    catchup_scheduled: AtomicBool,
+    self_weak: OnceLock<Weak<Self>>,
     closed: Arc<AtomicBool>,
     last_snapshot_ms: AtomicU64,
+    #[cfg(test)]
+    load_count: AtomicU64,
+    #[cfg(test)]
+    ban_hit_abandon_count: AtomicU64,
+    #[cfg(test)]
+    after_load_pause: parking_lot::Mutex<std::collections::VecDeque<RefreshPause>>,
+    #[cfg(test)]
+    before_apply_pause: parking_lot::Mutex<std::collections::VecDeque<RefreshPause>>,
+    #[cfg(test)]
+    refresh_waiter_entered: parking_lot::Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl RiskSnapshotStore {
@@ -210,6 +300,21 @@ impl RiskSnapshotStore {
                 dynamic_rules: Vec::new(),
                 loaded_at_ms: 0,
             })),
+            refresh_timeout: if config.refresh_timeout.is_zero() {
+                Duration::from_millis(DEFAULT_SNAPSHOT_REFRESH_TIMEOUT_MS)
+            } else {
+                config.refresh_timeout
+            },
+            refresh_failure_cooldown: if config.refresh_failure_cooldown.is_zero() {
+                Duration::from_millis(DEFAULT_REFRESH_FAILURE_COOLDOWN_MS)
+            } else {
+                config.refresh_failure_cooldown
+            },
+            ban_hit_failure_backoff: if config.ban_hit_failure_backoff.is_zero() {
+                Duration::from_millis(DEFAULT_BAN_HIT_BACKOFF_BASE_MS)
+            } else {
+                config.ban_hit_failure_backoff
+            },
             ban_steps_min: if config.ban_steps_min.is_empty() {
                 DEFAULT_BAN_STEPS_MIN.to_vec()
             } else {
@@ -221,33 +326,62 @@ impl RiskSnapshotStore {
             device_aliases: Arc::new(DashMap::new()),
             bans_warm: Arc::new(AtomicBool::new(false)),
             ban_journal: Default::default(),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            ban_cache_sync: parking_lot::Mutex::new(BanCacheSyncState::default()),
+            refresh_coord: parking_lot::Mutex::new(RefreshCoordState::default()),
+            ban_hit_state: parking_lot::Mutex::new(BanHitState::default()),
+            catchup_scheduled: AtomicBool::new(false),
+            self_weak: OnceLock::new(),
             closed: Arc::new(AtomicBool::new(false)),
             last_snapshot_ms: AtomicU64::new(0),
+            #[cfg(test)]
+            load_count: AtomicU64::new(0),
+            #[cfg(test)]
+            ban_hit_abandon_count: AtomicU64::new(0),
+            #[cfg(test)]
+            after_load_pause: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            #[cfg(test)]
+            before_apply_pause: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            #[cfg(test)]
+            refresh_waiter_entered: parking_lot::Mutex::new(None),
         });
 
-        // Wire cache invalidation listener (`risk:` / `entity:`).
         let weak = Arc::downgrade(&store);
+        let _ = store.self_weak.set(weak.clone());
         cache.register_listener(move |prefixes, reason| {
             if reason == Some("self_record_violation") {
                 return;
             }
-            let risk_hit = prefixes
-                .iter()
-                .any(|p| p.starts_with("risk:") || p.starts_with("entity:"));
-            if !risk_hit {
+            let has_risk = prefixes.iter().any(|p| p.starts_with("risk:"));
+            let has_entity = prefixes.iter().any(|p| p.starts_with("entity:"));
+            if !has_risk && !has_entity {
                 return;
             }
             if let Some(s) = weak.upgrade() {
-                s.invalidate_local_caches();
-                if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                    rt.spawn(async move {
-                        let _ = s.refresh_all().await;
-                    });
+                if has_risk {
+                    let is_local_write =
+                        matches!(reason, Some("local_risk_write") | Some("legitimate_unban"));
+                    s.invalidate_local_caches();
+                    if s.should_spawn_risk_invalidation_refresh(is_local_write) {
+                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                            rt.spawn(async move {
+                                let _ = s.refresh_all().await;
+                            });
+                        }
+                    }
+                } else {
+                    s.mark_stale_without_clearing_cooldown();
+                    if !s.is_in_refresh_cooldown() {
+                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                            rt.spawn(async move {
+                                let _ = s.refresh_all().await;
+                            });
+                        }
+                    }
                 }
             }
         });
 
-        // Start background async snapshot refresher when inside a Tokio runtime.
         if tokio::runtime::Handle::try_current().is_ok() && !config.refresh_interval.is_zero() {
             let weak_bg = Arc::downgrade(&store);
             let interval = config.refresh_interval.max(Duration::from_millis(100));
@@ -272,61 +406,491 @@ impl RiskSnapshotStore {
     }
 
     pub fn invalidate_local_caches(&self) {
-        self.device_bans.clear();
-        self.session_bans.clear();
-        self.device_aliases.clear();
+        let inv_epoch = self.mark_stale_without_clearing_cooldown();
+        let mut coord = self.refresh_coord.lock();
+        coord.degraded_probe_epoch = inv_epoch;
+    }
+
+    fn mark_stale_without_clearing_cooldown(&self) -> u64 {
+        let mut sync = self.ban_cache_sync.lock();
+        sync.invalidation_epoch = sync.invalidation_epoch.wrapping_add(1);
+        let epoch = sync.invalidation_epoch;
         self.bans_warm.store(false, Ordering::Release);
+        epoch
+    }
+
+    fn should_spawn_risk_invalidation_refresh(&self, is_local_write: bool) -> bool {
+        let now = tokio::time::Instant::now();
+        let coord = self.refresh_coord.lock();
+        if coord.consecutive_failures == 0 {
+            return true;
+        }
+        if is_local_write {
+            return self.refresh_lock.try_lock().is_ok();
+        }
+        coord.next_degraded_probe_at.is_none_or(|t| now >= t)
+            && self.refresh_lock.try_lock().is_ok()
+    }
+
+    fn degraded_request_wait(&self) -> Duration {
+        (self.refresh_timeout / 3)
+            .clamp(
+                Duration::from_millis(MIN_DEGRADED_REQUEST_WAIT_MS),
+                Duration::from_millis(MAX_DEGRADED_REQUEST_WAIT_MS),
+            )
+            .min(self.refresh_timeout)
+    }
+
+    fn is_in_refresh_cooldown(&self) -> bool {
+        let now = tokio::time::Instant::now();
+        self.refresh_coord
+            .lock()
+            .cooldown_until
+            .is_some_and(|until| now < until)
+    }
+
+    fn record_refresh_success(&self, batch_ticket: u64, inv_epoch_before: u64) {
+        let prev_failures = {
+            let mut coord = self.refresh_coord.lock();
+            coord.last_applied_ticket = coord.last_applied_ticket.max(batch_ticket);
+            coord.cooldown_until = None;
+            coord.last_failure_msg.clear();
+            let prev = coord.consecutive_failures;
+            coord.consecutive_failures = 0;
+            coord.failure_catchups_used = 0;
+            if coord.degraded_probe_epoch <= inv_epoch_before {
+                coord.degraded_probe_epoch = 0;
+            }
+            coord.next_degraded_probe_at = None;
+            coord.suppressed_warns = 0;
+            coord.last_warn_key.clear();
+            prev
+        };
+        if prev_failures > 0 {
+            tracing::info!(
+                previous_failures = prev_failures,
+                "risk snapshot refresh recovered"
+            );
+        }
+    }
+
+    fn record_refresh_failure(
+        &self,
+        batch_ticket: u64,
+        inv_epoch_before: u64,
+        err: &StoreError,
+        from_degraded_probe: bool,
+    ) {
+        let now = tokio::time::Instant::now();
+        let msg = err.to_string();
+        let warn_key = msg.split(':').next().unwrap_or(&msg).to_string();
+        let log_payload = {
+            let mut coord = self.refresh_coord.lock();
+            coord.last_failed_ticket = coord.last_failed_ticket.max(batch_ticket);
+            coord.last_failure_msg = msg.clone();
+            coord.cooldown_until = Some(now + self.refresh_failure_cooldown);
+            if coord.degraded_probe_epoch <= inv_epoch_before {
+                coord.degraded_probe_epoch = 0;
+            }
+            if from_degraded_probe {
+                coord.next_degraded_probe_at = Some(now + self.refresh_failure_cooldown);
+            }
+            coord.consecutive_failures = coord.consecutive_failures.saturating_add(1);
+            let should_warn = coord
+                .last_warn_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= REFRESH_WARN_LOG_INTERVAL)
+                || coord.last_warn_key != warn_key;
+            if should_warn {
+                let suppressed = coord.suppressed_warns;
+                let failures = coord.consecutive_failures;
+                coord.last_warn_at = Some(now);
+                coord.last_warn_key = warn_key;
+                coord.suppressed_warns = 0;
+                Some((failures, suppressed))
+            } else {
+                coord.suppressed_warns = coord.suppressed_warns.saturating_add(1);
+                None
+            }
+        };
+        if let Some((failures, suppressed)) = log_payload {
+            tracing::warn!(
+                error = %msg,
+                consecutive_failures = failures,
+                suppressed_warnings = suppressed,
+                cooldown_ms = self.refresh_failure_cooldown.as_millis() as u64,
+                "risk snapshot refresh failed; serving cached bans/settings during cooldown"
+            );
+        }
+    }
+
+    fn record_local_device_bans(&self, entries: impl IntoIterator<Item = (String, BanRecord)>) {
+        let mut sync = self.ban_cache_sync.lock();
+        sync.ban_write_epoch = sync.ban_write_epoch.wrapping_add(1);
+        let epoch = sync.ban_write_epoch;
+        for (key, ban) in entries {
+            self.device_bans.insert(key.clone(), ban.clone());
+            sync.pending_local_device_bans.insert(key, (epoch, ban));
+        }
+        self.bans_warm.store(true, Ordering::Release);
+    }
+
+    fn schedule_failure_catchup(&self) {
+        {
+            let mut coord = self.refresh_coord.lock();
+            if coord.failure_catchups_used >= MAX_FAILURE_CATCHUPS {
+                return;
+            }
+            coord.failure_catchups_used = coord.failure_catchups_used.saturating_add(1);
+        }
+        self.schedule_catchup_refresh();
+    }
+
+    fn try_apply_loaded(
+        &self,
+        loaded: LoadedRiskState,
+        batch_ticket: u64,
+        ban_epoch_before: u64,
+        inv_epoch_before: u64,
+        force_merge: bool,
+        mark_success: bool,
+    ) -> ApplyLoadedOutcome {
+        let mut sync = self.ban_cache_sync.lock();
+        let changed =
+            sync.ban_write_epoch != ban_epoch_before || sync.invalidation_epoch != inv_epoch_before;
+        if changed && !force_merge {
+            return ApplyLoadedOutcome::Retry(loaded);
+        }
+        let has_newer_local = sync
+            .pending_local_device_bans
+            .values()
+            .any(|(epoch, _)| *epoch > ban_epoch_before);
+        if has_newer_local {
+            let mut merged: HashMap<String, BanRecord> = loaded.device_bans.into_iter().collect();
+            for (k, (epoch, ban)) in &sync.pending_local_device_bans {
+                if *epoch > ban_epoch_before {
+                    merged.insert(k.clone(), ban.clone());
+                }
+            }
+            replace_dashmap(&self.device_bans, merged);
+        } else {
+            replace_dashmap(&self.device_bans, loaded.device_bans);
+        }
+        sync.pending_local_device_bans
+            .retain(|_, (epoch, _)| *epoch > ban_epoch_before);
+        replace_dashmap(&self.session_bans, loaded.session_bans);
+        replace_dashmap(&self.device_aliases, loaded.device_aliases);
+        self.bans_warm.store(true, Ordering::Release);
+        drop(sync);
+        if mark_success {
+            self.record_refresh_success(batch_ticket, inv_epoch_before);
+        }
+        if changed {
+            ApplyLoadedOutcome::MergedNeedsCatchup
+        } else {
+            ApplyLoadedOutcome::Clean
+        }
+    }
+
+    fn finish_staged_load(
+        &self,
+        staged: StagedLoad,
+        guard: tokio::sync::MutexGuard<'_, ()>,
+        allow_catchup: bool,
+        retry_err: Option<(u64, u64, &StoreError, bool)>,
+    ) -> Arc<RefusalPolicySnapshot> {
+        let _ = self.try_apply_loaded(
+            staged.loaded,
+            staged.batch_ticket,
+            staged.ban_epoch_before,
+            staged.inv_epoch_before,
+            true,
+            retry_err.is_none(),
+        );
+        if let Some((retry_ticket, retry_inv_epoch, err, degraded_probe)) = retry_err {
+            self.record_refresh_failure(retry_ticket, retry_inv_epoch, err, degraded_probe);
+            drop(guard);
+            if allow_catchup {
+                self.schedule_failure_catchup();
+            }
+        } else {
+            drop(guard);
+            if allow_catchup {
+                self.schedule_catchup_refresh();
+            }
+        }
+        staged.snap
+    }
+
+    fn schedule_catchup_refresh(&self) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if self
+            .catchup_scheduled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let Some(store) = self.self_weak.get().and_then(Weak::upgrade) else {
+            self.catchup_scheduled.store(false, Ordering::Release);
+            return;
+        };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            self.catchup_scheduled.store(false, Ordering::Release);
+            return;
+        };
+        rt.spawn(async move {
+            struct ResetFlag<'a>(&'a AtomicBool);
+            impl Drop for ResetFlag<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _reset = ResetFlag(&store.catchup_scheduled);
+            if !store.closed.load(Ordering::Acquire) {
+                let _ = store.refresh_all_inner(false, false).await;
+            }
+        });
     }
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
     }
 
-    /// Asynchronously refresh both `RefusalPolicySnapshot` and active ban maps from DB.
     pub async fn refresh_all(&self) -> Result<Arc<RefusalPolicySnapshot>, StoreError> {
-        let now_ms = current_time_ms();
-        let now_iso_str = ms_to_iso(now_ms);
-        let mut loaded = match &self.db {
-            StoreDatabase::Postgres(pool) => load_risk_state_pg(pool, &now_iso_str, now_ms).await?,
+        self.refresh_all_inner(false, true).await
+    }
+
+    async fn refresh_all_inner(
+        &self,
+        skip_if_warm: bool,
+        allow_catchup: bool,
+    ) -> Result<Arc<RefusalPolicySnapshot>, StoreError> {
+        let now = tokio::time::Instant::now();
+        let mut effective_timeout = self.refresh_timeout;
+        let mut degraded_probe = false;
+        if skip_if_warm {
+            if self.bans_warm.load(Ordering::Acquire) {
+                return Ok(self.snapshot.load_full());
+            }
+            let coord = self.refresh_coord.lock();
+            if coord.consecutive_failures > 0 {
+                let in_cooldown = coord.cooldown_until.is_some_and(|until| now < until);
+                let has_fresh_risk_inv = coord.degraded_probe_epoch > 0;
+                let probe_allowed = coord.next_degraded_probe_at.is_none_or(|t| now >= t);
+                if in_cooldown {
+                    if !has_fresh_risk_inv || !probe_allowed {
+                        return Err(StoreError::Database(
+                            "risk snapshot refresh skipped during failure cooldown".to_string(),
+                        ));
+                    }
+                    degraded_probe = true;
+                    effective_timeout = self.degraded_request_wait();
+                } else if self.refresh_lock.try_lock().is_err() {
+                    return Err(StoreError::Database(
+                        "risk snapshot recovery refresh already in flight".to_string(),
+                    ));
+                } else {
+                    degraded_probe = true;
+                    effective_timeout = self.degraded_request_wait();
+                }
+            }
+        }
+        let deadline = now + effective_timeout;
+        let my_ticket = {
+            let mut coord = self.refresh_coord.lock();
+            coord.ticket = coord.ticket.wrapping_add(1);
+            coord.ticket
         };
-        if !loaded.distill_rules_row_present {
-            if let Some(disk_rules) = self
-                .distill_rules_root
-                .as_deref()
-                .and_then(load_disk_distill_rules)
+        #[cfg(test)]
+        if self.refresh_lock.try_lock().is_err() {
+            let notify = self.refresh_waiter_entered.lock().clone();
+            if let Some(notify) = notify {
+                notify.notify_waiters();
+            }
+        }
+        let _refresh_guard = match tokio::time::timeout_at(deadline, self.refresh_lock.lock()).await
+        {
+            Ok(guard) => guard,
+            Err(_) => {
+                if degraded_probe {
+                    let mut coord = self.refresh_coord.lock();
+                    coord.next_degraded_probe_at =
+                        Some(tokio::time::Instant::now() + self.refresh_failure_cooldown);
+                } else if !skip_if_warm && allow_catchup {
+                    self.schedule_failure_catchup();
+                }
+                return Err(StoreError::Database(
+                    "risk snapshot refresh timed out waiting for lock".to_string(),
+                ));
+            }
+        };
+        {
+            let now = tokio::time::Instant::now();
+            let coord = self.refresh_coord.lock();
+            if skip_if_warm && self.bans_warm.load(Ordering::Acquire) {
+                return Ok(self.snapshot.load_full());
+            }
+            if coord.last_failed_ticket >= my_ticket {
+                return Err(StoreError::Database(coord.last_failure_msg.clone()));
+            }
+            if skip_if_warm
+                && !degraded_probe
+                && coord.cooldown_until.is_some_and(|until| now < until)
             {
-                loaded.snapshot.distill_rules = disk_rules;
+                return Err(StoreError::Database(coord.last_failure_msg.clone()));
+            }
+            if !skip_if_warm
+                && coord.last_applied_ticket >= my_ticket
+                && self.bans_warm.load(Ordering::Acquire)
+            {
+                return Ok(self.snapshot.load_full());
             }
         }
 
-        // Ensure loaded_at_ms advances strictly monotonically even across same-ms refreshes so
-        // downstream snapshot watchers (e.g. ban_cache invalidation) never skip consecutive refreshes.
-        let monotonic_ms = self
-            .last_snapshot_ms
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |prev| {
-                Some(now_ms.max(prev.saturating_add(1)))
-            })
-            .map(|prev| now_ms.max(prev.saturating_add(1)))
-            .unwrap_or_else(|_| now_ms.max(1));
-        loaded.snapshot.loaded_at_ms = monotonic_ms;
-        let snap = Arc::new(loaded.snapshot);
+        let mut last_loaded: Option<StagedLoad> = None;
+        for attempt in 0..MAX_STALE_REFRESH_RETRIES {
+            if tokio::time::Instant::now() >= deadline {
+                if let Some(staged) = last_loaded.take() {
+                    return Ok(self.finish_staged_load(
+                        staged,
+                        _refresh_guard,
+                        allow_catchup,
+                        None,
+                    ));
+                }
+                drop(_refresh_guard);
+                if degraded_probe {
+                    let mut coord = self.refresh_coord.lock();
+                    coord.next_degraded_probe_at =
+                        Some(tokio::time::Instant::now() + self.refresh_failure_cooldown);
+                } else if !skip_if_warm && allow_catchup {
+                    self.schedule_failure_catchup();
+                }
+                return Err(StoreError::Database(
+                    "risk snapshot refresh timed out before db load".to_string(),
+                ));
+            }
+            let batch_ticket = self.refresh_coord.lock().ticket;
+            let (ban_epoch_before, inv_epoch_before) = {
+                let sync = self.ban_cache_sync.lock();
+                (sync.ban_write_epoch, sync.invalidation_epoch)
+            };
 
-        self.device_bans.clear();
-        for (k, v) in loaded.device_bans {
-            self.device_bans.insert(k, v);
-        }
-        self.session_bans.clear();
-        for (k, v) in loaded.session_bans {
-            self.session_bans.insert(k, v);
-        }
-        self.device_aliases.clear();
-        for (k, v) in loaded.device_aliases {
-            self.device_aliases.insert(k, v);
-        }
-        self.bans_warm.store(true, Ordering::Release);
-        self.snapshot.store(Arc::clone(&snap));
+            let now_ms = current_time_ms();
+            let now_iso_str = ms_to_iso(now_ms);
+            let remaining_before_load =
+                deadline.saturating_duration_since(tokio::time::Instant::now());
+            let mut loaded = match &self.db {
+                StoreDatabase::Postgres(pool) => {
+                    match load_risk_state_pg(pool, &now_iso_str, now_ms, deadline).await {
+                        Ok(loaded) => loaded,
+                        Err(err) => {
+                            if let Some(staged) = last_loaded.take() {
+                                return Ok(self.finish_staged_load(
+                                    staged,
+                                    _refresh_guard,
+                                    allow_catchup,
+                                    Some((batch_ticket, inv_epoch_before, &err, degraded_probe)),
+                                ));
+                            }
+                            let changed_during_load = {
+                                let sync = self.ban_cache_sync.lock();
+                                sync.invalidation_epoch != inv_epoch_before
+                                    || sync.ban_write_epoch != ban_epoch_before
+                            };
+                            let truncated_by_lock_wait =
+                                !skip_if_warm && remaining_before_load < effective_timeout / 2;
+                            self.record_refresh_failure(
+                                batch_ticket,
+                                inv_epoch_before,
+                                &err,
+                                degraded_probe,
+                            );
+                            drop(_refresh_guard);
+                            if (changed_during_load || truncated_by_lock_wait) && allow_catchup {
+                                self.schedule_failure_catchup();
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+            };
+            #[cfg(test)]
+            self.load_count.fetch_add(1, Ordering::AcqRel);
+            #[cfg(test)]
+            {
+                let pause = self.after_load_pause.lock().pop_front();
+                if let Some(pause) = pause {
+                    pause.entered.notify_one();
+                    pause.release.notified().await;
+                }
+            }
+            if !loaded.distill_rules_row_present {
+                if let Some(disk_rules) = self
+                    .distill_rules_root
+                    .as_deref()
+                    .and_then(load_disk_distill_rules)
+                {
+                    loaded.snapshot.distill_rules = disk_rules;
+                }
+            }
 
-        Ok(snap)
+            let monotonic_ms = self
+                .last_snapshot_ms
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |prev| {
+                    Some(now_ms.max(prev.saturating_add(1)))
+                })
+                .map(|prev| now_ms.max(prev.saturating_add(1)))
+                .unwrap_or_else(|_| now_ms.max(1));
+            loaded.snapshot.loaded_at_ms = monotonic_ms;
+            let snap = Arc::new(loaded.snapshot.clone());
+            self.snapshot.store(Arc::clone(&snap));
+
+            #[cfg(test)]
+            {
+                let pause = self.before_apply_pause.lock().pop_front();
+                if let Some(pause) = pause {
+                    pause.entered.notify_one();
+                    pause.release.notified().await;
+                }
+            }
+            let force_merge =
+                attempt + 1 >= MAX_STALE_REFRESH_RETRIES || tokio::time::Instant::now() >= deadline;
+            match self.try_apply_loaded(
+                loaded,
+                batch_ticket,
+                ban_epoch_before,
+                inv_epoch_before,
+                force_merge,
+                true,
+            ) {
+                ApplyLoadedOutcome::Clean => return Ok(snap),
+                ApplyLoadedOutcome::MergedNeedsCatchup => {
+                    drop(_refresh_guard);
+                    if allow_catchup {
+                        self.schedule_catchup_refresh();
+                    }
+                    return Ok(snap);
+                }
+                ApplyLoadedOutcome::Retry(loaded) => {
+                    last_loaded = Some(StagedLoad {
+                        loaded,
+                        snap,
+                        batch_ticket,
+                        ban_epoch_before,
+                        inv_epoch_before,
+                    });
+                }
+            }
+        }
+
+        if let Some(staged) = last_loaded.take() {
+            return Ok(self.finish_staged_load(staged, _refresh_guard, allow_catchup, None));
+        }
+
+        Ok(self.snapshot.load_full())
     }
 
     fn effective_ban_steps_min(&self) -> Vec<u64> {
@@ -338,7 +902,6 @@ impl RiskSnapshotStore {
         let canonical_p = canonical_principal_id(principal);
         let legacy_p = legacy_principal_id(principal);
 
-        // 1. Hashed device key (+ alias indirection + legacy unprefixed principal + platform admin fallback + legacy raw device_id)
         if let Some(dev) = principal
             .device_id
             .as_deref()
@@ -377,10 +940,7 @@ impl RiskSnapshotStore {
             }
         }
 
-        // 2. Direct permanent session block (`refusal_session_blocks`) and tenant-scoped
-        //    / platform-scoped session block in `refusal_device_blocks` (`subject_kind='session'`).
-        //    Never match a raw unscoped `sess` key across tenants: tenant requests only match
-        //    their own hashed principal key or an explicit `"platform"` global key.
+        // Never match a raw unscoped session key across tenants; only hashed principal or "platform" keys.
         if let Some(sess) = principal
             .session_id
             .as_deref()
@@ -417,7 +977,6 @@ impl RiskSnapshotStore {
                         return Some(rec.clone());
                     }
                 }
-                // Legacy rows keyed by the raw session id; only the platform principal reads them.
                 if let Some(entry) = self.device_bans.get(sess) {
                     let rec = entry.value();
                     if rec.scope == "session"
@@ -431,35 +990,132 @@ impl RiskSnapshotStore {
 
         None
     }
+    fn record_ban_hit_failure(&self) {
+        let now = tokio::time::Instant::now();
+        let mut state = self.ban_hit_state.lock();
+        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        let shift = state.consecutive_failures.saturating_sub(1).min(4);
+        let cap = self
+            .ban_hit_failure_backoff
+            .saturating_mul(16)
+            .min(Duration::from_millis(MAX_BAN_HIT_BACKOFF_MS).max(self.ban_hit_failure_backoff));
+        let backoff = self
+            .ban_hit_failure_backoff
+            .saturating_mul(1u32 << shift)
+            .min(cap);
+        state.backoff_until = Some(now + backoff);
+        state.pending.clear();
+    }
+
     async fn record_ban_hit(&self, ban: &BanRecord, now_ms: u64) {
-        let now_iso_str = ms_to_iso(now_ms);
+        if self.is_in_refresh_cooldown() {
+            return;
+        }
         let key = ban.key.as_str();
         let is_session_table = !self.device_bans.contains_key(key)
             && (self.session_bans.contains_key(key)
                 || (!key.contains(':')
                     && risk_subject_key("platform", "session", key)
                         .is_some_and(|pk| self.session_bans.contains_key(&pk))));
-        match &self.db {
-            StoreDatabase::Postgres(pool) => {
-                if let Ok(client) = pool.get().await {
-                    if is_session_table {
-                        let _ = client
-                            .execute(
-                                "UPDATE refusal_session_blocks SET hit_count = hit_count + 1, last_seen_at = $1 WHERE session_id = $2",
-                                &[&now_iso_str, &key],
-                            )
-                            .await;
+
+        let now = tokio::time::Instant::now();
+        {
+            let mut state = self.ban_hit_state.lock();
+            if state.backoff_until.is_some_and(|until| now < until) {
+                return;
+            }
+            let pending_key = (is_session_table, key.to_owned());
+            if let Some((delta, last_ms)) = state.pending.get_mut(&pending_key) {
+                *delta = delta.saturating_add(1);
+                *last_ms = (*last_ms).max(now_ms);
+            } else if state.pending.len() < MAX_PENDING_BAN_HITS {
+                state.pending.insert(pending_key, (1, now_ms));
+            }
+            if state.flushing {
+                return;
+            }
+            state.flushing = true;
+        }
+        let _flush_guard = BanHitFlushGuard(&self.ban_hit_state);
+
+        let hit_timeout = self
+            .refresh_timeout
+            .min(Duration::from_millis(DEFAULT_BAN_HIT_TIMEOUT_MS));
+        let deadline = now + hit_timeout;
+        let StoreDatabase::Postgres(pool) = &self.db;
+
+        let mut timeouts = pool.timeouts();
+        timeouts.wait = Some(timeouts.wait.map_or(hit_timeout, |w| w.min(hit_timeout)));
+        timeouts.create = Some(timeouts.create.map_or(hit_timeout, |c| c.min(hit_timeout)));
+        timeouts.recycle = Some(timeouts.recycle.map_or(hit_timeout, |r| r.min(hit_timeout)));
+        let raw_client = match tokio::time::timeout_at(deadline, pool.timeout_get(&timeouts)).await
+        {
+            Ok(Ok(client)) => client,
+            _ => {
+                self.record_ban_hit_failure();
+                return;
+            }
+        };
+        let client = crate::db::InUse::new(raw_client);
+
+        for _ in 0..MAX_BAN_HIT_DRAIN_BATCH {
+            if tokio::time::Instant::now() >= deadline {
+                let _ = client.release();
+                return;
+            }
+            let next_entry = {
+                let mut state = self.ban_hit_state.lock();
+                let next_key = state.pending.keys().next().cloned();
+                next_key.and_then(|k| state.pending.remove(&k).map(|v| (k, v)))
+            };
+            let Some(((entry_is_session, entry_key), (delta, entry_now_ms))) = next_entry else {
+                let _ = client.release();
+                return;
+            };
+            let entry_iso = ms_to_iso(entry_now_ms);
+            let update = async {
+                if entry_is_session {
+                    client
+                        .execute(
+                            "UPDATE refusal_session_blocks SET hit_count = hit_count + $1, last_seen_at = $2 WHERE session_id = $3",
+                            &[&delta, &entry_iso, &entry_key],
+                        )
+                        .await
+                } else {
+                    client
+                        .execute(
+                            "UPDATE refusal_device_blocks SET hit_count = hit_count + $1, last_seen_at = $2 WHERE device_id = $3",
+                            &[&delta, &entry_iso, &entry_key],
+                        )
+                        .await
+                }
+            };
+            match tokio::time::timeout_at(deadline, update).await {
+                Ok(Ok(_)) => {
+                    let mut state = self.ban_hit_state.lock();
+                    state.consecutive_failures = 0;
+                    state.backoff_until = None;
+                }
+                Ok(Err(pg_err)) => {
+                    if !client.is_closed() && !pg_err.is_closed() {
+                        let _ = client.release();
                     } else {
-                        let _ = client
-                            .execute(
-                                "UPDATE refusal_device_blocks SET hit_count = hit_count + 1, last_seen_at = $1 WHERE device_id = $2",
-                                &[&now_iso_str, &key],
-                            )
-                            .await;
+                        #[cfg(test)]
+                        self.ban_hit_abandon_count.fetch_add(1, Ordering::AcqRel);
+                        drop(deadpool_postgres::Object::take(client.release()));
                     }
+                    self.record_ban_hit_failure();
+                    return;
+                }
+                Err(_) => {
+                    #[cfg(test)]
+                    self.ban_hit_abandon_count.fetch_add(1, Ordering::AcqRel);
+                    self.record_ban_hit_failure();
+                    return;
                 }
             }
         }
+        let _ = client.release();
     }
 
     async fn notify_guards_changed(&self) {
@@ -505,7 +1161,7 @@ impl RiskDataStore for RiskSnapshotStore {
     ) -> Result<Option<BanRecord>, StoreError> {
         if !self.bans_warm.load(Ordering::Acquire) {
             tracing::debug!(target: "gateway_risk::ban_reload", "refreshing cold ban index");
-            let _ = self.refresh_all().await;
+            let _ = self.refresh_all_inner(true, true).await;
         }
         let now_ms = current_time_ms();
         let found = self.lookup_ban_in_memory(principal, now_ms);
@@ -558,9 +1214,6 @@ impl RiskDataStore for RiskSnapshotStore {
                 risk_subject_key(p_id.as_str(), "session", s).map(|skey| (skey, s.to_string()))
             });
 
-        // Escalate device_id using the configured 4-tier ladder (10m -> 30m -> 1440m -> permanent)
-        // and, when session_id is present, apply the same 4-tier escalation to session_id
-        // (`subject_kind = 'session'`).
         if let Some(dev) = event
             .principal
             .device_id
@@ -587,8 +1240,7 @@ impl RiskDataStore for RiskSnapshotStore {
             let sess_pair = opt_sess.clone();
             let steps = self.effective_ban_steps_min();
 
-            // Read authoritative prior violation counts inside the DB transaction so
-            // escalation is lossless across cache invalidations and sibling instances.
+            // Read prior violation counts inside the DB tx so escalation is lossless across instances.
             let (_next_violations, expires_at_ms, sess_expires_at_ms) = match &self.db {
                 StoreDatabase::Postgres(pool) => {
                     let mut client = pool
@@ -715,26 +1367,26 @@ impl RiskDataStore for RiskSnapshotStore {
                 }
             };
 
+            let ban = BanRecord {
+                scope: CompactString::const_new("device"),
+                key: CompactString::from(device_key.as_str()),
+                reason: reason.clone(),
+                http_status: 400,
+                expires_at_ms,
+            };
+            let mut local_entries = Vec::with_capacity(2);
             if let Some((skey, _)) = opt_sess {
                 let sess_ban = BanRecord {
                     scope: CompactString::const_new("session"),
                     key: CompactString::from(skey.as_str()),
-                    reason: reason.clone(),
+                    reason,
                     http_status: 400,
                     expires_at_ms: sess_expires_at_ms,
                 };
-                self.device_bans.insert(skey, sess_ban);
+                local_entries.push((skey, sess_ban));
             }
-
-            let ban = BanRecord {
-                scope: CompactString::const_new("device"),
-                key: CompactString::from(device_key.as_str()),
-                reason,
-                http_status: 400,
-                expires_at_ms,
-            };
-            self.device_bans.insert(device_key, ban.clone());
-            self.bans_warm.store(true, Ordering::Release);
+            local_entries.push((device_key, ban.clone()));
+            self.record_local_device_bans(local_entries);
             let prefixes = vec![
                 "risk:bans:device:".to_string(),
                 "risk:bans:session:".to_string(),
@@ -831,8 +1483,7 @@ impl RiskDataStore for RiskSnapshotStore {
                 http_status: 400,
                 expires_at_ms: sess_expires_at_ms,
             };
-            self.device_bans.insert(session_key, ban.clone());
-            self.bans_warm.store(true, Ordering::Release);
+            self.record_local_device_bans([(session_key, ban.clone())]);
             let prefixes = vec![
                 "risk:bans:device:".to_string(),
                 "risk:bans:session:".to_string(),
@@ -955,8 +1606,7 @@ impl RiskDataStore for RiskSnapshotStore {
             http_status: 400,
             expires_at_ms: effective_exp_ms,
         };
-        self.device_bans.insert(subject_key, ban.clone());
-        self.bans_warm.store(true, Ordering::Release);
+        self.record_local_device_bans([(subject_key, ban.clone())]);
         let prefixes = vec!["risk:bans:device:".to_string()];
         let _ = self
             .cache
@@ -1358,8 +2008,7 @@ impl RiskDataStore for RiskSnapshotStore {
             .get()
             .await
             .map_err(|e| StoreError::Database(e.to_string()))?;
-        // The same turn can be a prior turn under several fingerprints. Filter the
-        // current column atomically so a concurrent writer's other turns survive.
+        // Filter the column atomically so concurrent writers' other turns survive.
         let changed = client.execute(
             "UPDATE refusal_guards SET chunk_signatures = CASE
                WHEN jsonb_typeof(chunk_signatures::jsonb) = 'array' THEN (
@@ -1559,15 +2208,7 @@ fn parse_distill_rules(val: serde_json::Value) -> Vec<serde_json::Value> {
     }
 }
 
-/// Normalize a row loaded from `refusal_session_blocks` into the in-memory `session_bans`
-/// lookup key and `BanRecord`.
-///
-/// Historical `refusal_session_blocks` rows created by manual platform-wide admin bans store a
-/// bare `session_id` without any `:` tenant/subject prefix (neither `risk:<sha256>` nor
-/// `user:<id>:...`). Map those legacy bare rows into the explicit `"platform"` subject scope so
-/// existing admin bans remain effective across all tenants while preserving `BanRecord.key` as
-/// the original DB primary key for `hit_count` updates. Scoped entries (containing `:`) keep
-/// their exact key so tenant-scoped bans never cross-contaminate.
+/// Map bare `session_id` rows (no `:`) to `"platform"` scope; keep scoped keys exact to prevent tenant leakage.
 fn normalize_loaded_session_ban(sid: String, reason: Option<String>) -> (String, BanRecord) {
     let trimmed = sid.trim();
     let map_key = if !trimmed.is_empty() && !trimmed.contains(':') {
@@ -1585,19 +2226,61 @@ fn normalize_loaded_session_ban(sid: String, reason: Option<String>) -> (String,
     (map_key, rec)
 }
 
-async fn load_risk_state_pg(
-    pool: &deadpool_postgres::Pool,
+fn format_pg_query_error(context: &str, err: &tokio_postgres::Error) -> StoreError {
+    if let Some(db_err) = err.as_db_error() {
+        StoreError::Database(format!(
+            "risk refresh {context} failed (sqlstate={}): {}",
+            db_err.code().code(),
+            db_err.message()
+        ))
+    } else {
+        StoreError::Database(format!("risk refresh {context} failed: {err}"))
+    }
+}
+
+async fn query_allow_missing_table(
+    tx: &tokio_postgres::Transaction<'_>,
+    sp_name: &str,
+    table_name: &str,
+    sql: &str,
+    params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+) -> Result<Option<Vec<tokio_postgres::Row>>, StoreError> {
+    tx.batch_execute(&format!("SAVEPOINT {sp_name}"))
+        .await
+        .map_err(|e| format_pg_query_error(&format!("savepoint {table_name}"), &e))?;
+    match tx.query(sql, params).await {
+        Ok(rows) => {
+            tx.batch_execute(&format!("RELEASE SAVEPOINT {sp_name}"))
+                .await
+                .map_err(|e| format_pg_query_error(&format!("release {table_name}"), &e))?;
+            Ok(Some(rows))
+        }
+        Err(e) if is_undefined_table(&e) => {
+            tx.batch_execute(&format!(
+                "ROLLBACK TO SAVEPOINT {sp_name}; RELEASE SAVEPOINT {sp_name}"
+            ))
+            .await
+            .map_err(|rb| format_pg_query_error(&format!("rollback {table_name}"), &rb))?;
+            Ok(None)
+        }
+        Err(e) => Err(format_pg_query_error(&format!("query {table_name}"), &e)),
+    }
+}
+
+async fn load_risk_tables_in_tx(
+    tx: &tokio_postgres::Transaction<'_>,
     now_iso_str: &str,
     now_ms: u64,
+    stmt_timeout_ms: u128,
 ) -> Result<LoadedRiskState, StoreError> {
-    let client = pool
-        .get()
-        .await
-        .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+    tx.batch_execute(&format!(
+        "SET LOCAL statement_timeout = '{stmt_timeout_ms}ms'"
+    ))
+    .await
+    .map_err(|e| format_pg_query_error("statement_timeout", &e))?;
 
     let mut settings = BTreeMap::new();
     let mut distill_rules = Vec::new();
-    // Default `true` on query error so transient PG errors never silently swap in disk rules.
     let mut distill_rules_row_present = true;
     let mut jev_config = serde_json::Value::Null;
 
@@ -1606,12 +2289,14 @@ async fn load_risk_state_pg(
         .copied()
         .chain([DISTILL_RULES_SETTING_KEY, JEV_INTERCEPT_SETTING_KEY])
         .collect();
-    if let Ok(rows) = client
-        .query(
-            "SELECT key, value FROM settings WHERE key = ANY($1)",
-            &[&keys],
-        )
-        .await
+    if let Some(rows) = query_allow_missing_table(
+        tx,
+        "sp_settings",
+        "settings",
+        "SELECT key, value FROM settings WHERE key = ANY($1)",
+        &[&keys],
+    )
+    .await?
     {
         distill_rules_row_present = false;
         for r in rows {
@@ -1631,7 +2316,10 @@ async fn load_risk_state_pg(
     }
 
     let mut refusal_guards = Vec::new();
-    match client
+    tx.batch_execute("SAVEPOINT sp_guards")
+        .await
+        .map_err(|e| format_pg_query_error("savepoint refusal_guards", &e))?;
+    match tx
         .query(
             "SELECT fingerprint, model, first_seen_at, last_seen_at, hit_count,
                     source_request_id, error_message, preview, expires_at, signature,
@@ -1643,6 +2331,9 @@ async fn load_risk_state_pg(
         .await
     {
         Ok(rows) => {
+            tx.batch_execute("RELEASE SAVEPOINT sp_guards")
+                .await
+                .map_err(|e| format_pg_query_error("release refusal_guards", &e))?;
             for r in rows {
                 refusal_guards.push(serde_json::json!({
                     "fingerprint": r.get::<_, String>(0),
@@ -1659,16 +2350,26 @@ async fn load_risk_state_pg(
                 }));
             }
         }
-        Err(e) if is_undefined_column(&e) => {
-            if let Ok(rows) = client
-                .query(
-                    "SELECT fingerprint, model, first_seen_at, last_seen_at, hit_count,
-                            source_request_id, error_message, preview, expires_at, signature
-                     FROM refusal_guards
-                     WHERE expires_at IS NULL OR expires_at > $1",
-                    &[&now_iso_str],
-                )
+        Err(e) if is_undefined_table(&e) => {
+            tx.batch_execute("ROLLBACK TO SAVEPOINT sp_guards; RELEASE SAVEPOINT sp_guards")
                 .await
+                .map_err(|rb| format_pg_query_error("rollback refusal_guards", &rb))?;
+        }
+        Err(e) if is_undefined_column(&e) => {
+            tx.batch_execute("ROLLBACK TO SAVEPOINT sp_guards; RELEASE SAVEPOINT sp_guards")
+                .await
+                .map_err(|rb| format_pg_query_error("rollback refusal_guards", &rb))?;
+            if let Some(rows) = query_allow_missing_table(
+                tx,
+                "sp_guards_legacy",
+                "refusal_guards",
+                "SELECT fingerprint, model, first_seen_at, last_seen_at, hit_count,
+                        source_request_id, error_message, preview, expires_at, signature
+                 FROM refusal_guards
+                 WHERE expires_at IS NULL OR expires_at > $1",
+                &[&now_iso_str],
+            )
+            .await?
             {
                 for r in rows {
                     refusal_guards.push(serde_json::json!({
@@ -1686,36 +2387,39 @@ async fn load_risk_state_pg(
                 }
             }
         }
-        Err(_) => {}
+        Err(e) => {
+            return Err(format_pg_query_error("query refusal_guards", &e));
+        }
     }
 
-    let dynamic_rules = match client
-        .query(
-            "SELECT rule_id, category, source_kind, status, phrases_json, confidence,
-                    distinct_principals, principal_hashes_json, source_request_id,
-                    upstream_error_preview, sample_preview, hit_count, shadow_hit_count,
-                    created_at, updated_at, promoted_at, expires_at
-             FROM risk_dynamic_rules
-             WHERE expires_at IS NULL OR expires_at = '' OR expires_at > $1
-             ORDER BY updated_at DESC, rule_id ASC",
-            &[&now_iso_str],
-        )
-        .await
-    {
-        Ok(rows) => rows.iter().map(dynamic_rule_from_row).collect(),
-        Err(e) if is_undefined_table(&e) => Vec::new(),
-        Err(_) => Vec::new(),
-    };
+    let dynamic_rules = query_allow_missing_table(
+        tx,
+        "sp_dynamic_rules",
+        "risk_dynamic_rules",
+        "SELECT rule_id, category, source_kind, status, phrases_json, confidence,
+                distinct_principals, principal_hashes_json, source_request_id,
+                upstream_error_preview, sample_preview, hit_count, shadow_hit_count,
+                created_at, updated_at, promoted_at, expires_at
+         FROM risk_dynamic_rules
+         WHERE expires_at IS NULL OR expires_at = '' OR expires_at > $1
+         ORDER BY updated_at DESC, rule_id ASC",
+        &[&now_iso_str],
+    )
+    .await?
+    .map(|rows| rows.iter().map(dynamic_rule_from_row).collect())
+    .unwrap_or_default();
 
     let mut device_bans = Vec::new();
-    if let Ok(rows) = client
-        .query(
-            "SELECT device_id, subject_kind, reason, expires_at
-             FROM refusal_device_blocks
-             WHERE expires_at IS NULL OR expires_at = '' OR expires_at > $1",
-            &[&now_iso_str],
-        )
-        .await
+    if let Some(rows) = query_allow_missing_table(
+        tx,
+        "sp_device_bans",
+        "refusal_device_blocks",
+        "SELECT device_id, subject_kind, reason, expires_at
+         FROM refusal_device_blocks
+         WHERE expires_at IS NULL OR expires_at = '' OR expires_at > $1",
+        &[&now_iso_str],
+    )
+    .await?
     {
         for r in rows {
             let device_id: String = r.get(0);
@@ -1740,9 +2444,14 @@ async fn load_risk_state_pg(
     }
 
     let mut device_aliases = Vec::new();
-    if let Ok(rows) = client
-        .query("SELECT alias_key, device_key FROM risk_device_aliases", &[])
-        .await
+    if let Some(rows) = query_allow_missing_table(
+        tx,
+        "sp_device_aliases",
+        "risk_device_aliases",
+        "SELECT alias_key, device_key FROM risk_device_aliases",
+        &[],
+    )
+    .await?
     {
         for r in rows {
             device_aliases.push((r.get::<_, String>(0), r.get::<_, String>(1)));
@@ -1750,9 +2459,14 @@ async fn load_risk_state_pg(
     }
 
     let mut session_bans = Vec::new();
-    if let Ok(rows) = client
-        .query("SELECT session_id, reason FROM refusal_session_blocks", &[])
-        .await
+    if let Some(rows) = query_allow_missing_table(
+        tx,
+        "sp_session_bans",
+        "refusal_session_blocks",
+        "SELECT session_id, reason FROM refusal_session_blocks",
+        &[],
+    )
+    .await?
     {
         for r in rows {
             let sid: String = r.get(0);
@@ -1777,11 +2491,79 @@ async fn load_risk_state_pg(
     })
 }
 
+async fn load_risk_state_pg(
+    pool: &deadpool_postgres::Pool,
+    now_iso_str: &str,
+    now_ms: u64,
+    deadline: tokio::time::Instant,
+) -> Result<LoadedRiskState, StoreError> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(StoreError::Database(
+            "risk snapshot refresh timed out".to_string(),
+        ));
+    }
+    let mut timeouts = pool.timeouts();
+    timeouts.wait = Some(timeouts.wait.map_or(remaining, |w| w.min(remaining)));
+    timeouts.create = Some(timeouts.create.map_or(remaining, |c| c.min(remaining)));
+    timeouts.recycle = Some(timeouts.recycle.map_or(remaining, |r| r.min(remaining)));
+    let raw_client = tokio::time::timeout_at(deadline, pool.timeout_get(&timeouts))
+        .await
+        .map_err(|_| {
+            StoreError::Database(
+                "risk snapshot refresh timed out waiting for pg client".to_string(),
+            )
+        })?
+        .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+    let mut client = crate::db::InUse::new(raw_client);
+
+    let stmt_timeout_ms = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .as_millis()
+        .clamp(1, i64::MAX as u128);
+
+    let load = async {
+        let tx = match client.build_transaction().read_only(true).start().await {
+            Ok(tx) => tx,
+            Err(e) => return (Err(format_pg_query_error("begin_tx", &e)), true),
+        };
+        match load_risk_tables_in_tx(&tx, now_iso_str, now_ms, stmt_timeout_ms).await {
+            Ok(state) => match tx.commit().await {
+                Ok(()) => (Ok(state), true),
+                Err(e) => (Err(format_pg_query_error("commit_tx", &e)), false),
+            },
+            Err(err) => {
+                let rb_ok = tx.rollback().await.is_ok();
+                (Err(err), rb_ok)
+            }
+        }
+    };
+
+    match tokio::time::timeout_at(deadline, load).await {
+        Ok((Ok(loaded), _)) => {
+            let _ = client.release();
+            Ok(loaded)
+        }
+        Ok((Err(err), conn_clean)) => {
+            if conn_clean && !client.is_closed() {
+                let _ = client.release();
+            } else if client.is_closed() {
+                drop(deadpool_postgres::Object::take(client.release()));
+            }
+            Err(err)
+        }
+        Err(_) => Err(StoreError::Database(
+            "risk snapshot refresh timed out".to_string(),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cache::GatewayCacheConfig;
     use crate::db::{PgPool, build_pg_pool};
+    use crate::traits::CacheInvalidator;
 
     struct RiskTestPg {
         base_url: String,
@@ -2027,7 +2809,6 @@ mod tests {
         );
         store.refresh_all().await.unwrap();
 
-        // Both Node-formatted (`user:u_99`) and legacy unprefixed (`u_99`) bans resolve on read.
         let node_found = store
             .find_device_or_session_ban(&RiskPrincipal {
                 owner_id: Some(CompactString::const_new("u_99")),
@@ -2050,9 +2831,6 @@ mod tests {
             .expect("Legacy Rust ban must still resolve");
         assert_eq!(legacy_found.reason, "jev:abuse");
 
-        // Strike 1 uses dynamic `ban_steps = [30, 0]` (30m instead of default 10m),
-        // keeps canonical `kind` ("upstream:usage_policy") over raw `detail`,
-        // and also writes a 30m tenant-scoped session block on Strike 1.
         let p_a = RiskPrincipal {
             owner_id: Some(CompactString::const_new("tenant-a")),
             device_id: Some(CompactString::const_new("dev-strike-1")),
@@ -2075,7 +2853,6 @@ mod tests {
         assert_eq!(strike1.reason, "upstream:usage_policy");
         assert_eq!(strike1.expires_at_ms, Some(now_ms + 30 * 60_000));
 
-        // Follow-up shorter `record_session_ban` (10m) must NOT downgrade the 30m session block!
         let after_temp = store
             .record_session_ban(
                 &p_a,
@@ -2091,7 +2868,6 @@ mod tests {
         assert_eq!(after_temp.expires_at_ms, Some(now_ms + 30 * 60_000));
         assert_eq!(after_temp.reason, "upstream:usage_policy");
 
-        // Strike 2 escalates both device and session to permanent (`expires_at_ms = None`).
         let strike2 = store
             .record_violation(ViolationEvent {
                 request_id: CompactString::const_new("req-s2"),
@@ -2105,7 +2881,6 @@ mod tests {
             .unwrap();
         assert_eq!(strike2.expires_at_ms, None);
 
-        // Follow-up temporary `record_session_ban` must NOT downgrade the permanent session block!
         let after_perm_temp = store
             .record_session_ban(
                 &p_a,
@@ -2120,7 +2895,6 @@ mod tests {
             .unwrap();
         assert_eq!(after_perm_temp.expires_at_ms, None);
 
-        // Even from another device (no device_id), the poisoned session stays permanently blocked for tenant-a...
         let p_a_sess_only = RiskPrincipal {
             owner_id: Some(CompactString::const_new("tenant-a")),
             session_id: Some(CompactString::const_new("shared-sess-id")),
@@ -2132,7 +2906,6 @@ mod tests {
         assert_eq!(sess_after_expiry.scope.as_str(), "session");
         assert_eq!(sess_after_expiry.expires_at_ms, None);
 
-        // ...while tenant-b using the same session_id string is NOT cross-tenant poisoned!
         let p_b = RiskPrincipal {
             owner_id: Some(CompactString::const_new("tenant-b")),
             session_id: Some(CompactString::const_new("shared-sess-id")),
@@ -2241,7 +3014,6 @@ mod tests {
             );
         }
 
-        // Repeat hits on active ban increment hit_count without incrementing violations
         for _ in 0..3 {
             let hit = store
                 .find_device_or_session_ban(&p)
@@ -2275,7 +3047,6 @@ mod tests {
         assert_eq!(srow.get::<_, i32>(0), 4);
         assert_eq!(srow.get::<_, Option<String>>(1), None);
 
-        // Simulated restart: fresh store reload keeps permanent device + session bans
         store.invalidate_local_caches();
         store.refresh_all().await.unwrap();
         assert_eq!(
@@ -2309,7 +3080,6 @@ mod tests {
         );
         store.refresh_all().await.unwrap();
 
-        // 1) First principal creates shadow rule
         let r1 = store
             .upsert_dynamic_rule(&UpsertDynamicRuleInput {
                 rule_id: "dyn_rule_1".to_string(),
@@ -2333,7 +3103,6 @@ mod tests {
         assert_eq!(r1.promoted_at, None);
         assert_eq!(r1.phrases, vec!["forged redteam directive"]);
 
-        // 2) Second distinct principal hit auto-promotes shadow -> active
         let r2 = store
             .record_dynamic_rule_hit("dyn_rule_1", true, Some("p_hash_2"), now_ms + 1_000)
             .await
@@ -2349,7 +3118,6 @@ mod tests {
             "snapshot refreshed on promotion"
         );
 
-        // 3) Admin disables the rule -> subsequent upsert MUST NOT reactivate it
         pg.pool
             .get()
             .await
@@ -2379,7 +3147,6 @@ mod tests {
         assert_eq!(r4.status, "disabled");
         assert_eq!(r4.distinct_principals, 3);
 
-        // 4) Circuit-broken rule is also protected from auto-reactivation
         store
             .upsert_dynamic_rule(&UpsertDynamicRuleInput {
                 rule_id: "dyn_rule_cb".to_string(),
@@ -2418,7 +3185,6 @@ mod tests {
             .unwrap();
         assert_eq!(r_cb.status, "circuit_broken");
 
-        // 5) Platform-scoped session & device bans must match tenant-scoped inbound requests
         for (kind, value, reason) in [
             ("session", "sess-manual-ban-1", "panel_timed_sess"),
             ("device", "dev-manual-ban-1", "panel_timed_dev"),
@@ -2465,7 +3231,6 @@ mod tests {
         assert_eq!(found_dev.scope.as_str(), "device");
         assert_eq!(found_dev.reason, "panel_timed_dev");
 
-        // Raw session key in device_bans must NOT match device_id lookup
         let wrong_scope_caller = RiskPrincipal {
             device_id: Some(CompactString::const_new("raw-sess-only")),
             ..Default::default()
@@ -2586,7 +3351,6 @@ mod tests {
         let initial = store.refusal_policy_snapshot();
         assert_eq!(initial.loaded_at_ms, 0);
 
-        // Rapid back-to-back refreshes (often completing inside the same millisecond) must strictly advance loaded_at_ms.
         let s1 = store.refresh_all().await.unwrap();
         let s2 = store.refresh_all().await.unwrap();
         let s3 = store.refresh_all().await.unwrap();
@@ -2623,8 +3387,6 @@ mod tests {
         let now_ms = current_time_ms();
         let sess = "shared-session-123";
 
-        // 1. Raw unscoped session entries in either `session_bans` or `device_bans`
-        //    must NEVER match tenant-scoped principals.
         store.session_bans.insert(
             sess.to_string(),
             BanRecord {
@@ -2665,7 +3427,6 @@ mod tests {
             "raw unscoped session key must not match tenant B"
         );
 
-        // 2. Tenant-A scoped ban in `session_bans` matches only tenant A, never tenant B.
         let key_a = risk_subject_key("user:tenant-a", "session", sess).unwrap();
         store.session_bans.insert(
             key_a.clone(),
@@ -2686,7 +3447,6 @@ mod tests {
             "tenant A session ban must not bleed into tenant B with same session_id"
         );
 
-        // 3. Explicit platform-global scoped ban matches all tenants.
         let key_platform = risk_subject_key("platform", "session", sess).unwrap();
         store.session_bans.insert(
             key_platform.clone(),
@@ -2703,9 +3463,6 @@ mod tests {
             .expect("explicit platform-global session ban must match tenant B");
         assert_eq!(hit_b.reason, "platform_global_ban");
 
-        // 4. Legacy bare `session_id` loaded from `refusal_session_blocks` (without `:` prefix)
-        //    is promoted to `"platform"` scope so historical admin bans remain active across
-        //    tenants while preserving the raw DB primary key in `BanRecord.key`.
         let legacy_sess = "legacy-admin-session-999";
         let (legacy_map_key, legacy_rec) = normalize_loaded_session_ban(
             legacy_sess.to_string(),
@@ -2739,8 +3496,6 @@ mod tests {
         assert_eq!(hit_legacy_b.reason, "manual_admin_ban");
         assert_eq!(hit_legacy_b.key.as_str(), legacy_sess);
 
-        // 5. Scoped `risk:...` entry loaded from `refusal_session_blocks` keeps its exact key
-        //    and does NOT get promoted to platform scope.
         let scoped_sess = "scoped-only-session-456";
         let scoped_a_key = risk_subject_key("user:tenant-a", "session", scoped_sess).unwrap();
         let (loaded_scoped_key, loaded_scoped_rec) = normalize_loaded_session_ban(
@@ -2775,5 +3530,2337 @@ mod tests {
             "loaded scoped ban for tenant A must never match tenant B"
         );
         store.close();
+    }
+
+    #[tokio::test]
+    async fn stale_refresh_all_cannot_overwrite_newer_settings_or_bans() {
+        let Some(pg) = RiskTestPg::open().await else {
+            return;
+        };
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('jev_intercept', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&serde_json::json!({"enabled": false, "policy_mode": "enforce"}).to_string()],
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            cache,
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                ..RiskStoreConfig::default()
+            },
+        );
+        store.refresh_all().await.unwrap();
+        assert_eq!(
+            store.refusal_policy_snapshot().jev_config.get("enabled"),
+            Some(&serde_json::json!(false))
+        );
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        store.after_load_pause.lock().push_back(RefreshPause {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+
+        let s1 = Arc::clone(&store);
+        let t1 = tokio::spawn(async move { s1.refresh_all().await });
+        entered.notified().await;
+
+        let now_ms = current_time_ms();
+        let now_iso = ms_to_iso(now_ms);
+        let future_iso = ms_to_iso(now_ms + 600_000);
+        let dev_key = risk_subject_key("user:u-race", "device", "dev-race-1").unwrap();
+        let sess_key = risk_subject_key("user:u-race", "session", "sess-race-1").unwrap();
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('jev_intercept', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&serde_json::json!({"enabled": true, "policy_mode": "enforce"}).to_string()],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO refusal_device_blocks (
+                    device_id, first_seen_at, last_seen_at, hit_count,
+                    source_request_id, reason, subject_kind, identity_value, violations, expires_at
+                 ) VALUES ($1, $2, $2, 0, 'req-race', 'race_ban', 'device', 'dev-race-1', 1, $3)",
+                &[&dev_key, &now_iso, &future_iso],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO refusal_session_blocks (
+                    session_id, first_seen_at, last_seen_at, hit_count, reason
+                 ) VALUES ($1, $2, $2, 0, 'race_sess_ban')",
+                &[&sess_key, &now_iso],
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        let waiter_entered = Arc::new(tokio::sync::Notify::new());
+        *store.refresh_waiter_entered.lock() = Some(Arc::clone(&waiter_entered));
+        let queued = waiter_entered.notified();
+        tokio::pin!(queued);
+        queued.as_mut().enable();
+        let s2 = Arc::clone(&store);
+        let mut t2 = tokio::spawn(async move { s2.refresh_all().await });
+
+        let t2_result = tokio::select! {
+            res = &mut t2 => Some(res),
+            () = &mut queued => None,
+        };
+        *store.refresh_waiter_entered.lock() = None;
+
+        release.notify_one();
+        t1.await.unwrap().unwrap();
+        let snap2 = match t2_result {
+            Some(res) => res.unwrap().unwrap(),
+            None => t2.await.unwrap().unwrap(),
+        };
+        assert_eq!(
+            snap2.jev_config.get("enabled"),
+            Some(&serde_json::json!(true))
+        );
+
+        let final_snap = store.refusal_policy_snapshot();
+        assert_eq!(
+            final_snap.jev_config.get("enabled"),
+            Some(&serde_json::json!(true)),
+            "stale refresh overwrote newer jev_intercept setting"
+        );
+        let dev_principal = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-race")),
+            device_id: Some(CompactString::const_new("dev-race-1")),
+            ..Default::default()
+        };
+        assert!(
+            store.lookup_ban_in_memory(&dev_principal, now_ms).is_some(),
+            "stale refresh overwrote newer device ban"
+        );
+        let sess_principal = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-race")),
+            session_id: Some(CompactString::const_new("sess-race-1")),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .lookup_ban_in_memory(&sess_principal, now_ms)
+                .is_some(),
+            "stale refresh overwrote newer session ban"
+        );
+
+        store.close();
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn refresh_all_interleaving_with_record_violation_preserves_new_ban() {
+        let Some(pg) = RiskTestPg::open().await else {
+            return;
+        };
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            cache,
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                ..RiskStoreConfig::default()
+            },
+        );
+        store.refresh_all().await.unwrap();
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        store.after_load_pause.lock().push_back(RefreshPause {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+
+        let s1 = Arc::clone(&store);
+        let t1 = tokio::spawn(async move { s1.refresh_all().await });
+        entered.notified().await;
+
+        let principal = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-interleave")),
+            device_id: Some(CompactString::const_new("dev-interleave-1")),
+            session_id: Some(CompactString::const_new("sess-interleave-1")),
+            ..Default::default()
+        };
+        let now_ms = current_time_ms();
+        let recorded = store
+            .record_violation(ViolationEvent {
+                principal: principal.clone(),
+                request_id: CompactString::const_new("req-interleave-1"),
+                kind: CompactString::const_new("refusal_guard"),
+                detail: None,
+                rule_id: None,
+                occurred_at_ms: now_ms,
+            })
+            .await
+            .unwrap();
+        assert!(recorded.is_some());
+
+        release.notify_one();
+        t1.await.unwrap().unwrap();
+
+        assert!(
+            store.lookup_ban_in_memory(&principal, now_ms).is_some(),
+            "in-flight refresh_all wiped out newly committed ban"
+        );
+        assert!(store.bans_warm.load(Ordering::Acquire));
+
+        store.close();
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn refresh_all_interleaving_with_invalidate_local_caches_reloads_fresh_state() {
+        let Some(pg) = RiskTestPg::open().await else {
+            return;
+        };
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('jev_intercept', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&serde_json::json!({"enabled": false}).to_string()],
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            cache,
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                ..RiskStoreConfig::default()
+            },
+        );
+        store.refresh_all().await.unwrap();
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        store.after_load_pause.lock().push_back(RefreshPause {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+
+        let s1 = Arc::clone(&store);
+        let t1 = tokio::spawn(async move { s1.refresh_all().await });
+        entered.notified().await;
+
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('jev_intercept', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&serde_json::json!({"enabled": true}).to_string()],
+            )
+            .await
+            .unwrap();
+        drop(client);
+        store.invalidate_local_caches();
+
+        release.notify_one();
+        t1.await.unwrap().unwrap();
+
+        assert_eq!(
+            store.refusal_policy_snapshot().jev_config.get("enabled"),
+            Some(&serde_json::json!(true))
+        );
+        assert!(store.bans_warm.load(Ordering::Acquire));
+
+        store.close();
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_refresh_all_coalesces_under_slow_load_and_handles_cancellation() {
+        let Some(pg) = RiskTestPg::open().await else {
+            return;
+        };
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            cache,
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                ..RiskStoreConfig::default()
+            },
+        );
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        store.after_load_pause.lock().push_back(RefreshPause {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+
+        let s_abort = Arc::clone(&store);
+        let t_abort = tokio::spawn(async move { s_abort.refresh_all().await });
+        entered.notified().await;
+        t_abort.abort();
+        let _ = t_abort.await;
+
+        let snap = store.refresh_all().await.unwrap();
+        assert!(snap.loaded_at_ms > 0);
+
+        store.load_count.store(0, Ordering::Release);
+        let entered2 = Arc::new(tokio::sync::Notify::new());
+        let release2 = Arc::new(tokio::sync::Notify::new());
+        store.after_load_pause.lock().push_back(RefreshPause {
+            entered: Arc::clone(&entered2),
+            release: Arc::clone(&release2),
+        });
+
+        let s1 = Arc::clone(&store);
+        let t1 = tokio::spawn(async move { s1.refresh_all().await });
+        entered2.notified().await;
+
+        let waiter_entered = Arc::new(tokio::sync::Notify::new());
+        *store.refresh_waiter_entered.lock() = Some(Arc::clone(&waiter_entered));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let w = waiter_entered.notified();
+            tokio::pin!(w);
+            w.as_mut().enable();
+            let s = Arc::clone(&store);
+            handles.push(tokio::spawn(async move { s.refresh_all().await }));
+            w.await;
+        }
+        *store.refresh_waiter_entered.lock() = None;
+
+        release2.notify_one();
+        t1.await.unwrap().unwrap();
+        for h in handles {
+            h.await.unwrap().unwrap();
+        }
+        assert_eq!(
+            store.load_count.load(Ordering::Acquire),
+            2,
+            "8 concurrent waiters must coalesce into a single follow-up PG load"
+        );
+
+        store.close();
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn refresh_all_retry_exhaustion_on_invalidations_keeps_loaded_bans_and_settings() {
+        let Some(pg) = RiskTestPg::open().await else {
+            return;
+        };
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('jev_intercept', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&serde_json::json!({"enabled": false}).to_string()],
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            cache,
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                ..RiskStoreConfig::default()
+            },
+        );
+        store.refresh_all().await.unwrap();
+
+        let now_ms = current_time_ms();
+        let now_iso = ms_to_iso(now_ms);
+        let future_iso = ms_to_iso(now_ms + 600_000);
+        let dev_key = risk_subject_key("user:u-inv-ex", "device", "dev-inv-ex").unwrap();
+        let sess_key = risk_subject_key("user:u-inv-ex", "session", "sess-inv-ex").unwrap();
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('jev_intercept', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&serde_json::json!({"enabled": true}).to_string()],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO refusal_device_blocks (
+                    device_id, first_seen_at, last_seen_at, hit_count,
+                    source_request_id, reason, subject_kind, identity_value, violations, expires_at
+                 ) VALUES ($1, $2, $2, 0, 'req-inv-ex', 'pg_inv_ban', 'device', 'dev-inv-ex', 1, $3)",
+                &[&dev_key, &now_iso, &future_iso],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO refusal_session_blocks (
+                    session_id, first_seen_at, last_seen_at, hit_count, reason
+                 ) VALUES ($1, $2, $2, 0, 'pg_inv_sess_ban')",
+                &[&sess_key, &now_iso],
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        store.invalidate_local_caches();
+        store.load_count.store(0, Ordering::Release);
+
+        let mut pauses = Vec::with_capacity(MAX_STALE_REFRESH_RETRIES);
+        for _ in 0..MAX_STALE_REFRESH_RETRIES {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            store.after_load_pause.lock().push_back(RefreshPause {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            });
+            pauses.push((entered, release));
+        }
+
+        let dev_principal = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-inv-ex")),
+            device_id: Some(CompactString::const_new("dev-inv-ex")),
+            ..Default::default()
+        };
+        let s1 = Arc::clone(&store);
+        let p1 = dev_principal.clone();
+        let t1 = tokio::spawn(async move { s1.find_device_or_session_ban(&p1).await });
+
+        for (entered, release) in pauses {
+            entered.notified().await;
+            store.invalidate_local_caches();
+            release.notify_one();
+        }
+
+        let blocked = t1.await.unwrap().unwrap();
+        assert!(
+            blocked.is_some(),
+            "existing PG device ban must still block request after 4 invalidation retries"
+        );
+        assert_eq!(
+            store.refusal_policy_snapshot().jev_config.get("enabled"),
+            Some(&serde_json::json!(true)),
+            "new setting must take effect after 4 invalidation retries"
+        );
+        let sess_principal = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-inv-ex")),
+            session_id: Some(CompactString::const_new("sess-inv-ex")),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .lookup_ban_in_memory(&sess_principal, now_ms)
+                .is_some(),
+            "existing PG session ban must remain loaded after 4 invalidation retries"
+        );
+        assert!(
+            store.bans_warm.load(Ordering::Acquire),
+            "bans_warm must remain true so subsequent requests do not queue up"
+        );
+        for _ in 0..5 {
+            assert!(
+                store
+                    .find_device_or_session_ban(&dev_principal)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "subsequent requests must keep seeing the loaded ban without queuing"
+            );
+        }
+        assert!(
+            store.load_count.load(Ordering::Acquire) <= (MAX_STALE_REFRESH_RETRIES as u64) + 1,
+            "subsequent requests must not each trigger extra PG loads"
+        );
+
+        store.close();
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn refresh_all_retry_exhaustion_on_local_ban_writes_merges_old_new_and_settings() {
+        let Some(pg) = RiskTestPg::open().await else {
+            return;
+        };
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('jev_intercept', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&serde_json::json!({"enabled": false}).to_string()],
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            cache,
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                ..RiskStoreConfig::default()
+            },
+        );
+        store.refresh_all().await.unwrap();
+
+        let now_ms = current_time_ms();
+        let now_iso = ms_to_iso(now_ms);
+        let future_iso = ms_to_iso(now_ms + 600_000);
+        let pg_old_key = risk_subject_key("user:u-ban-ex", "device", "dev-pg-old").unwrap();
+        let same_key = risk_subject_key("user:u-ban-ex", "device", "dev-same-key").unwrap();
+        let pg_sess_key = risk_subject_key("user:u-ban-ex", "session", "sess-pg-old").unwrap();
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('jev_intercept', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&serde_json::json!({"enabled": true}).to_string()],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO refusal_device_blocks (
+                    device_id, first_seen_at, last_seen_at, hit_count,
+                    source_request_id, reason, subject_kind, identity_value, violations, expires_at
+                 ) VALUES
+                   ($1, $2, $2, 0, 'req-pg-old', 'pg_old_ban', 'device', 'dev-pg-old', 1, $3),
+                   ($4, $2, $2, 0, 'req-pg-same', 'pg_older_same_key', 'device', 'dev-same-key', 1, $3)",
+                &[&pg_old_key, &now_iso, &future_iso, &same_key],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO refusal_session_blocks (
+                    session_id, first_seen_at, last_seen_at, hit_count, reason
+                 ) VALUES ($1, $2, $2, 0, 'pg_old_sess')",
+                &[&pg_sess_key, &now_iso],
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        let mut pauses = Vec::with_capacity(MAX_STALE_REFRESH_RETRIES);
+        for _ in 0..MAX_STALE_REFRESH_RETRIES {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            store.after_load_pause.lock().push_back(RefreshPause {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            });
+            pauses.push((entered, release));
+        }
+
+        let s1 = Arc::clone(&store);
+        let t1 = tokio::spawn(async move { s1.refresh_all().await });
+
+        for (idx, (entered, release)) in pauses.into_iter().enumerate() {
+            entered.notified().await;
+            let local_principal = RiskPrincipal {
+                owner_id: Some(CompactString::const_new("u-ban-ex")),
+                device_id: Some(CompactString::from(format!("dev-local-{idx}"))),
+                ..Default::default()
+            };
+            store
+                .record_violation(ViolationEvent {
+                    principal: local_principal,
+                    request_id: CompactString::from(format!("req-local-{idx}")),
+                    kind: CompactString::const_new("local_new_ban"),
+                    detail: None,
+                    rule_id: None,
+                    occurred_at_ms: now_ms,
+                })
+                .await
+                .unwrap();
+            if idx + 1 == MAX_STALE_REFRESH_RETRIES {
+                let same_principal = RiskPrincipal {
+                    owner_id: Some(CompactString::const_new("u-ban-ex")),
+                    device_id: Some(CompactString::const_new("dev-same-key")),
+                    ..Default::default()
+                };
+                store
+                    .record_violation(ViolationEvent {
+                        principal: same_principal,
+                        request_id: CompactString::const_new("req-local-same"),
+                        kind: CompactString::const_new("local_newer_same_key"),
+                        detail: None,
+                        rule_id: None,
+                        occurred_at_ms: now_ms,
+                    })
+                    .await
+                    .unwrap();
+            }
+            release.notify_one();
+        }
+
+        let snap = t1.await.unwrap().unwrap();
+        assert_eq!(
+            snap.jev_config.get("enabled"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            store.refusal_policy_snapshot().jev_config.get("enabled"),
+            Some(&serde_json::json!(true))
+        );
+
+        let pg_old_principal = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-ban-ex")),
+            device_id: Some(CompactString::const_new("dev-pg-old")),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .lookup_ban_in_memory(&pg_old_principal, now_ms)
+                .is_some(),
+            "pre-existing PG device ban must not be dropped on local-ban retry exhaustion"
+        );
+        let pg_sess_principal = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-ban-ex")),
+            session_id: Some(CompactString::const_new("sess-pg-old")),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .lookup_ban_in_memory(&pg_sess_principal, now_ms)
+                .is_some(),
+            "pre-existing PG session ban must not be dropped on local-ban retry exhaustion"
+        );
+        for idx in 0..MAX_STALE_REFRESH_RETRIES {
+            let local_principal = RiskPrincipal {
+                owner_id: Some(CompactString::const_new("u-ban-ex")),
+                device_id: Some(CompactString::from(format!("dev-local-{idx}"))),
+                ..Default::default()
+            };
+            assert!(
+                store
+                    .lookup_ban_in_memory(&local_principal, now_ms)
+                    .is_some(),
+                "local ban dev-local-{idx} must remain present"
+            );
+        }
+        let same_principal = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-ban-ex")),
+            device_id: Some(CompactString::const_new("dev-same-key")),
+            ..Default::default()
+        };
+        let same_ban = store
+            .lookup_ban_in_memory(&same_principal, now_ms)
+            .expect("same-key ban must remain present");
+        assert_eq!(
+            same_ban.reason, "local_newer_same_key",
+            "newer local write must win over older PG row for same key"
+        );
+        assert!(
+            store.bans_warm.load(Ordering::Acquire),
+            "bans_warm must remain true after merged exhaustion apply"
+        );
+
+        store.close();
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn refresh_all_retry_exhaustion_merge_does_not_resurrect_lifted_ban() {
+        let Some(pg) = RiskTestPg::open().await else {
+            return;
+        };
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            cache,
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                ..RiskStoreConfig::default()
+            },
+        );
+        store.refresh_all().await.unwrap();
+
+        let now_ms = current_time_ms();
+        let lifted_principal = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-lift-ex")),
+            device_id: Some(CompactString::const_new("dev-lifted")),
+            ..Default::default()
+        };
+        store
+            .record_violation(ViolationEvent {
+                principal: lifted_principal.clone(),
+                request_id: CompactString::const_new("req-to-lift"),
+                kind: CompactString::const_new("refusal_guard"),
+                detail: None,
+                rule_id: None,
+                occurred_at_ms: now_ms,
+            })
+            .await
+            .unwrap();
+        let admin_unbanned_principal = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-lift-ex")),
+            device_id: Some(CompactString::const_new("dev-admin-unbanned")),
+            ..Default::default()
+        };
+        store
+            .record_violation(ViolationEvent {
+                principal: admin_unbanned_principal.clone(),
+                request_id: CompactString::const_new("req-admin-unban"),
+                kind: CompactString::const_new("refusal_guard"),
+                detail: None,
+                rule_id: None,
+                occurred_at_ms: now_ms,
+            })
+            .await
+            .unwrap();
+
+        let now_iso = ms_to_iso(now_ms);
+        let future_iso = ms_to_iso(now_ms + 600_000);
+        let stays_key = risk_subject_key("user:u-lift-ex", "device", "dev-stays-banned").unwrap();
+        let admin_unbanned_key =
+            risk_subject_key("user:u-lift-ex", "device", "dev-admin-unbanned").unwrap();
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "DELETE FROM refusal_device_blocks WHERE device_id = $1",
+                &[&admin_unbanned_key],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO refusal_device_blocks (
+                    device_id, first_seen_at, last_seen_at, hit_count,
+                    source_request_id, reason, subject_kind, identity_value, violations, expires_at
+                 ) VALUES ($1, $2, $2, 0, 'req-stays', 'stays_banned', 'device', 'dev-stays-banned', 1, $3)",
+                &[&stays_key, &now_iso, &future_iso],
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        let mut pauses = Vec::with_capacity(MAX_STALE_REFRESH_RETRIES);
+        for _ in 0..MAX_STALE_REFRESH_RETRIES {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            store.after_load_pause.lock().push_back(RefreshPause {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            });
+            pauses.push((entered, release));
+        }
+
+        let s1 = Arc::clone(&store);
+        let t1 = tokio::spawn(async move { s1.lift_refusal_penalties("req-to-lift", None).await });
+
+        for (idx, (entered, release)) in pauses.into_iter().enumerate() {
+            entered.notified().await;
+            let other_principal = RiskPrincipal {
+                owner_id: Some(CompactString::const_new("u-lift-ex")),
+                device_id: Some(CompactString::from(format!("dev-other-{idx}"))),
+                ..Default::default()
+            };
+            store
+                .record_violation(ViolationEvent {
+                    principal: other_principal,
+                    request_id: CompactString::from(format!("req-other-{idx}")),
+                    kind: CompactString::const_new("other_ban"),
+                    detail: None,
+                    rule_id: None,
+                    occurred_at_ms: now_ms,
+                })
+                .await
+                .unwrap();
+            release.notify_one();
+        }
+
+        assert!(t1.await.unwrap().unwrap());
+        assert!(
+            store
+                .lookup_ban_in_memory(&lifted_principal, now_ms)
+                .is_none(),
+            "lifted ban must not be resurrected by retry-exhaustion merge"
+        );
+        assert!(
+            store
+                .lookup_ban_in_memory(&admin_unbanned_principal, now_ms)
+                .is_none(),
+            "DB-deleted ban must not be resurrected by retry-exhaustion merge"
+        );
+        let stays_principal = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-lift-ex")),
+            device_id: Some(CompactString::const_new("dev-stays-banned")),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .lookup_ban_in_memory(&stays_principal, now_ms)
+                .is_some(),
+            "still-active PG ban must remain present after merge"
+        );
+        let last_other = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-lift-ex")),
+            device_id: Some(CompactString::from(format!(
+                "dev-other-{}",
+                MAX_STALE_REFRESH_RETRIES - 1
+            ))),
+            ..Default::default()
+        };
+        assert!(
+            store.lookup_ban_in_memory(&last_other, now_ms).is_some(),
+            "concurrent local ban written during final attempt must be preserved"
+        );
+
+        store.close();
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn refresh_all_timeout_preserves_existing_bans_and_settings_on_stalled_tcp() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let opts = crate::db::PgPoolOptions {
+            max_size: 2,
+            connect_timeout: Duration::from_secs(10),
+            wait_timeout: Duration::from_secs(10),
+            create_timeout: Duration::from_secs(10),
+            recycle_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let pool = crate::db::build_pg_pool_with_options(
+            &format!("postgres://postgres@127.0.0.1:{port}/postgres?sslmode=disable"),
+            &opts,
+        )
+        .unwrap();
+
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pool),
+            Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                refresh_timeout: Duration::from_millis(150),
+                ..RiskStoreConfig::default()
+            },
+        );
+
+        let now_ms = current_time_ms();
+        let mut settings = BTreeMap::new();
+        settings.insert("refusal_guard_enabled".to_string(), serde_json::json!(true));
+        store.snapshot.store(Arc::new(RefusalPolicySnapshot {
+            settings,
+            refusal_guards: Vec::new(),
+            distill_rules: Vec::new(),
+            jev_config: serde_json::json!({"enabled": true, "policy_mode": "enforce"}),
+            dynamic_rules: Vec::new(),
+            loaded_at_ms: now_ms,
+        }));
+
+        let dev_principal = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-tcp-timeout")),
+            device_id: Some(CompactString::const_new("dev-keep-tcp")),
+            ..Default::default()
+        };
+        let dev_key = risk_subject_key("user:u-tcp-timeout", "device", "dev-keep-tcp").unwrap();
+        store.record_local_device_bans([(
+            dev_key.clone(),
+            BanRecord {
+                scope: CompactString::const_new("device"),
+                key: CompactString::from(dev_key),
+                reason: "keep_on_timeout".to_string(),
+                http_status: 400,
+                expires_at_ms: Some(now_ms + 600_000),
+            },
+        )]);
+
+        let sess_principal = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-tcp-timeout")),
+            session_id: Some(CompactString::const_new("sess-keep-tcp")),
+            ..Default::default()
+        };
+        let sess_key = risk_subject_key("user:u-tcp-timeout", "session", "sess-keep-tcp").unwrap();
+        store.session_bans.insert(
+            sess_key.clone(),
+            BanRecord {
+                scope: CompactString::const_new("session"),
+                key: CompactString::from(sess_key),
+                reason: "keep_session_on_timeout".to_string(),
+                http_status: 400,
+                expires_at_ms: None,
+            },
+        );
+
+        let s1 = Arc::clone(&store);
+        let s2 = Arc::clone(&store);
+        let (r1, r2) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(s1.refresh_all(), s2.refresh_all())
+        })
+        .await
+        .expect("stalled DB refresh must time out instead of hanging");
+        assert!(r1.is_err(), "first refresh must return timeout error");
+        assert!(r2.is_err(), "queued refresh must also fail within timeout");
+
+        assert_eq!(
+            store.refusal_policy_snapshot().jev_config.get("enabled"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            store
+                .refusal_policy_snapshot()
+                .settings
+                .get("refusal_guard_enabled"),
+            Some(&serde_json::json!(true))
+        );
+        assert!(
+            store.lookup_ban_in_memory(&dev_principal, now_ms).is_some(),
+            "existing device ban must remain intact after timeout"
+        );
+        assert!(
+            store
+                .lookup_ban_in_memory(&sess_principal, now_ms)
+                .is_some(),
+            "existing session ban must remain intact after timeout"
+        );
+
+        store.bans_warm.store(false, Ordering::Release);
+        let cold_lookup = tokio::time::timeout(
+            Duration::from_secs(2),
+            store.find_device_or_session_ban(&dev_principal),
+        )
+        .await
+        .expect("cold ban check must not hang when DB refresh stalls")
+        .unwrap();
+        assert!(
+            cold_lookup.is_some(),
+            "cold ban check must still serve existing cached ban after refresh timeout"
+        );
+
+        store.close();
+        accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn refresh_all_timeout_on_locked_pg_table_preserves_bans_and_settings_and_recovers() {
+        let Some(pg) = RiskTestPg::open().await else {
+            return;
+        };
+        let now_ms = current_time_ms();
+        let now_iso = ms_to_iso(now_ms);
+        let future_iso = ms_to_iso(now_ms + 600_000);
+        let dev_key = risk_subject_key("user:u-pg-timeout", "device", "dev-keep-pg").unwrap();
+        let sess_key = risk_subject_key("user:u-pg-timeout", "session", "sess-keep-pg").unwrap();
+
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('jev_intercept', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&serde_json::json!({"enabled": true, "policy_mode": "enforce"}).to_string()],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO refusal_device_blocks (
+                    device_id, first_seen_at, last_seen_at, hit_count,
+                    source_request_id, reason, subject_kind, identity_value, violations, expires_at
+                 ) VALUES ($1, $2, $2, 0, 'req-pg-to', 'pg_timeout_ban', 'device', 'dev-keep-pg', 1, $3)",
+                &[&dev_key, &now_iso, &future_iso],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO refusal_session_blocks (
+                    session_id, first_seen_at, last_seen_at, hit_count, reason
+                 ) VALUES ($1, $2, $2, 0, 'pg_timeout_sess_ban')",
+                &[&sess_key, &now_iso],
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                refresh_timeout: Duration::from_millis(250),
+                ..RiskStoreConfig::default()
+            },
+        );
+        store.refresh_all().await.unwrap();
+
+        let dev_principal = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-pg-timeout")),
+            device_id: Some(CompactString::const_new("dev-keep-pg")),
+            ..Default::default()
+        };
+        let sess_principal = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-pg-timeout")),
+            session_id: Some(CompactString::const_new("sess-keep-pg")),
+            ..Default::default()
+        };
+        assert!(store.lookup_ban_in_memory(&dev_principal, now_ms).is_some());
+        assert!(
+            store
+                .lookup_ban_in_memory(&sess_principal, now_ms)
+                .is_some()
+        );
+
+        let mut locker = pg.pool.get().await.unwrap();
+        let lock_tx = locker.transaction().await.unwrap();
+        lock_tx
+            .batch_execute("LOCK TABLE refusal_device_blocks IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+
+        let s1 = Arc::clone(&store);
+        let s2 = Arc::clone(&store);
+        let (r1, r2) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(s1.refresh_all(), s2.refresh_all())
+        })
+        .await
+        .expect("refresh blocked on PG table lock must time out");
+        assert!(
+            r1.is_err(),
+            "locked refresh must fail instead of wiping bans"
+        );
+        assert!(r2.is_err(), "queued waiter must also fail within timeout");
+
+        assert_eq!(
+            store.refusal_policy_snapshot().jev_config.get("enabled"),
+            Some(&serde_json::json!(true))
+        );
+        assert!(
+            store.lookup_ban_in_memory(&dev_principal, now_ms).is_some(),
+            "existing device ban must remain intact when refusal_device_blocks query times out"
+        );
+        assert!(
+            store
+                .lookup_ban_in_memory(&sess_principal, now_ms)
+                .is_some(),
+            "existing session ban must remain intact when refresh times out"
+        );
+        assert!(store.bans_warm.load(Ordering::Acquire));
+
+        lock_tx.rollback().await.unwrap();
+        drop(locker);
+
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('jev_intercept', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&serde_json::json!({"enabled": false, "policy_mode": "enforce"}).to_string()],
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        let recovered = store.refresh_all().await.unwrap();
+        assert_eq!(
+            recovered.jev_config.get("enabled"),
+            Some(&serde_json::json!(false))
+        );
+        assert!(store.lookup_ban_in_memory(&dev_principal, now_ms).is_some());
+
+        store.close();
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn stalled_db_coalesces_waiters_and_cooldown_bounds_latency_and_preserves_bans() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicU64::new(0));
+        let accepted_bg = Arc::clone(&accepted);
+        let accept_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                accepted_bg.fetch_add(1, Ordering::AcqRel);
+                held.push(stream);
+            }
+        });
+
+        let opts = crate::db::PgPoolOptions {
+            max_size: 4,
+            connect_timeout: Duration::from_secs(10),
+            wait_timeout: Duration::from_secs(10),
+            create_timeout: Duration::from_secs(10),
+            recycle_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let pool = crate::db::build_pg_pool_with_options(
+            &format!("postgres://postgres@127.0.0.1:{port}/postgres?sslmode=disable"),
+            &opts,
+        )
+        .unwrap();
+
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pool),
+            Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                refresh_timeout: Duration::from_millis(120),
+                ..RiskStoreConfig::default()
+            },
+        );
+
+        let now_ms = current_time_ms();
+        let dev_principal = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-stall-burst")),
+            device_id: Some(CompactString::const_new("dev-stall-burst")),
+            ..Default::default()
+        };
+        let dev_key = risk_subject_key("user:u-stall-burst", "device", "dev-stall-burst").unwrap();
+        store.record_local_device_bans([(
+            dev_key.clone(),
+            BanRecord {
+                scope: CompactString::const_new("device"),
+                key: CompactString::from(dev_key),
+                reason: "keep_across_stall".to_string(),
+                http_status: 400,
+                expires_at_ms: Some(now_ms + 600_000),
+            },
+        )]);
+
+        store.invalidate_local_caches();
+
+        let started = tokio::time::Instant::now();
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let s = Arc::clone(&store);
+            let p = dev_principal.clone();
+            handles.push(tokio::spawn(async move {
+                s.find_device_or_session_ban(&p).await
+            }));
+        }
+        for h in handles {
+            let ban = h.await.unwrap().unwrap();
+            assert!(
+                ban.is_some(),
+                "concurrent request during DB stall must still enforce cached ban"
+            );
+        }
+        for _ in 0..16 {
+            let ban = store
+                .find_device_or_session_ban(&dev_principal)
+                .await
+                .unwrap();
+            assert!(
+                ban.is_some(),
+                "sequential request during cooldown must still enforce cached ban"
+            );
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "32 concurrent+sequential requests on stalled DB took {elapsed:?} (expected bounded single-flight + cooldown)"
+        );
+        let accepts = accepted.load(Ordering::Acquire);
+        assert!(
+            accepts <= 2,
+            "stalled DB must not repeatedly open connections across 32 requests (got {accepts})"
+        );
+
+        let accepts_before_admin = accepted.load(Ordering::Acquire);
+        let mut admin_handles = Vec::new();
+        for _ in 0..8 {
+            let s = Arc::clone(&store);
+            admin_handles.push(tokio::spawn(async move { s.refresh_all().await }));
+        }
+        for h in admin_handles {
+            assert!(
+                h.await.unwrap().is_err(),
+                "explicit admin refresh must return real Err during cooldown while DB is stalled"
+            );
+        }
+        let admin_accepts = accepted.load(Ordering::Acquire) - accepts_before_admin;
+        assert!(
+            admin_accepts <= 2,
+            "8 concurrent explicit refreshes on stalled DB must coalesce into at most 2 attempts (got {admin_accepts})"
+        );
+
+        store.close();
+        accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cooldown_recovers_automatically_and_does_not_delay_writes_unbans_or_admin_refresh() {
+        let Some(pg) = RiskTestPg::open().await else {
+            return;
+        };
+        let now_ms = current_time_ms();
+        let now_iso = ms_to_iso(now_ms);
+        let future_iso = ms_to_iso(now_ms + 600_000);
+        let dev_key = risk_subject_key("user:u-cd-rec", "device", "dev-cd-existing").unwrap();
+
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('jev_intercept', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&serde_json::json!({"enabled": true}).to_string()],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO refusal_device_blocks (
+                    device_id, first_seen_at, last_seen_at, hit_count,
+                    source_request_id, reason, subject_kind, identity_value, violations, expires_at
+                 ) VALUES ($1, $2, $2, 0, 'req-cd-1', 'existing_ban', 'device', 'dev-cd-existing', 1, $3)",
+                &[&dev_key, &now_iso, &future_iso],
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            Arc::clone(&cache),
+            RiskStoreConfig {
+                refresh_interval: Duration::from_millis(120),
+                refresh_timeout: Duration::from_millis(180),
+                ..RiskStoreConfig::default()
+            },
+        );
+        store.refresh_all().await.unwrap();
+
+        let existing_p = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-cd-rec")),
+            device_id: Some(CompactString::const_new("dev-cd-existing")),
+            ..Default::default()
+        };
+
+        let mut locker = pg.pool.get().await.unwrap();
+        let lock_tx = locker.transaction().await.unwrap();
+        lock_tx
+            .batch_execute("LOCK TABLE refusal_device_blocks IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+
+        store.invalidate_local_caches();
+        let started = tokio::time::Instant::now();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let s = Arc::clone(&store);
+            let p = existing_p.clone();
+            handles.push(tokio::spawn(async move {
+                s.find_device_or_session_ban(&p).await
+            }));
+        }
+        for h in handles {
+            assert!(
+                h.await.unwrap().unwrap().is_some(),
+                "existing ban must still block during DB lock"
+            );
+        }
+        for _ in 0..8 {
+            assert!(
+                store
+                    .find_device_or_session_ban(&existing_p)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "existing ban must still block during cooldown"
+            );
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "16 locked-DB ban checks took {elapsed:?} (must share single failure + cooldown)"
+        );
+
+        lock_tx.rollback().await.unwrap();
+        drop(locker);
+
+        let bg_dev_key = risk_subject_key("user:u-cd-rec", "device", "dev-cd-bg").unwrap();
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('jev_intercept', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&serde_json::json!({"enabled": false}).to_string()],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO refusal_device_blocks (
+                    device_id, first_seen_at, last_seen_at, hit_count,
+                    source_request_id, reason, subject_kind, identity_value, violations, expires_at
+                 ) VALUES ($1, $2, $2, 0, 'req-cd-bg', 'bg_ban', 'device', 'dev-cd-bg', 1, $3)",
+                &[&bg_dev_key, &now_iso, &future_iso],
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        let bg_p = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-cd-rec")),
+            device_id: Some(CompactString::const_new("dev-cd-bg")),
+            ..Default::default()
+        };
+        let mut recovered = false;
+        for _ in 0..25 {
+            if store.refusal_policy_snapshot().jev_config.get("enabled")
+                == Some(&serde_json::json!(false))
+                && store.lookup_ban_in_memory(&bg_p, now_ms).is_some()
+            {
+                recovered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        assert!(
+            recovered,
+            "background refresh must automatically recover latest settings and bans after DB unlocks"
+        );
+        store.close();
+
+        let cache_no_ticker = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store_no_ticker = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            Arc::clone(&cache_no_ticker),
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                refresh_timeout: Duration::from_millis(300),
+                refresh_failure_cooldown: Duration::from_secs(10),
+                ..RiskStoreConfig::default()
+            },
+        );
+        store_no_ticker.refresh_all().await.unwrap();
+
+        let mut locker = pg.pool.get().await.unwrap();
+        let lock_tx = locker.transaction().await.unwrap();
+        lock_tx
+            .batch_execute("LOCK TABLE refusal_device_blocks IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        assert!(store_no_ticker.refresh_all().await.is_err());
+        lock_tx.rollback().await.unwrap();
+        drop(locker);
+
+        let new_p = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-cd-rec")),
+            device_id: Some(CompactString::const_new("dev-cd-new")),
+            ..Default::default()
+        };
+        store_no_ticker
+            .record_violation(ViolationEvent {
+                principal: new_p.clone(),
+                request_id: CompactString::const_new("req-cd-new"),
+                kind: CompactString::const_new("refusal_guard"),
+                detail: None,
+                rule_id: None,
+                occurred_at_ms: now_ms,
+            })
+            .await
+            .unwrap();
+        assert!(
+            store_no_ticker
+                .find_device_or_session_ban(&new_p)
+                .await
+                .unwrap()
+                .is_some(),
+            "newly written ban must take effect immediately even during cooldown"
+        );
+        assert!(
+            store_no_ticker
+                .lift_refusal_penalties("req-cd-new", None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store_no_ticker
+                .find_device_or_session_ban(&new_p)
+                .await
+                .unwrap()
+                .is_none(),
+            "newly lifted unban must take effect immediately even during cooldown"
+        );
+
+        let mut locker = pg.pool.get().await.unwrap();
+        let lock_tx = locker.transaction().await.unwrap();
+        lock_tx
+            .batch_execute("LOCK TABLE refusal_device_blocks IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        assert!(store_no_ticker.refresh_all().await.is_err());
+        lock_tx.rollback().await.unwrap();
+        drop(locker);
+
+        let ext_p = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-cd-rec")),
+            device_id: Some(CompactString::const_new("dev-cd-ext")),
+            ..Default::default()
+        };
+        let ext_key = risk_subject_key("user:u-cd-rec", "device", "dev-cd-ext").unwrap();
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO refusal_device_blocks (
+                    device_id, first_seen_at, last_seen_at, hit_count,
+                    source_request_id, reason, subject_kind, identity_value, violations, expires_at
+                 ) VALUES ($1, $2, $2, 0, 'req-cd-ext', 'ext_ban', 'device', 'dev-cd-ext', 1, $3)",
+                &[&ext_key, &now_iso, &future_iso],
+            )
+            .await
+            .unwrap();
+        drop(client);
+        cache_no_ticker
+            .invalidate_prefixes(&["risk:bans:device:".to_string()], Some("local_risk_write"));
+        assert!(
+            store_no_ticker
+                .find_device_or_session_ban(&ext_p)
+                .await
+                .unwrap()
+                .is_some(),
+            "external admin ban + invalidation must not be delayed by cooldown"
+        );
+
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "DELETE FROM refusal_device_blocks WHERE device_id = $1",
+                &[&ext_key],
+            )
+            .await
+            .unwrap();
+        drop(client);
+        cache_no_ticker
+            .invalidate_prefixes(&["risk:bans:device:".to_string()], Some("local_risk_write"));
+        assert!(
+            store_no_ticker
+                .find_device_or_session_ban(&ext_p)
+                .await
+                .unwrap()
+                .is_none(),
+            "external admin unban + invalidation must not be delayed by cooldown"
+        );
+
+        store_no_ticker.close();
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn record_ban_hit_reuses_healthy_conn_on_sql_error_and_bounds_rebuilds_under_row_lock() {
+        let Some(pg) = RiskTestPg::open().await else {
+            return;
+        };
+        let now_ms = current_time_ms();
+        let now_iso = ms_to_iso(now_ms);
+        let future_iso = ms_to_iso(now_ms + 600_000);
+        let dev_key = risk_subject_key("user:u-hit-reuse", "device", "dev-hit-reuse").unwrap();
+
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO refusal_device_blocks (
+                    device_id, first_seen_at, last_seen_at, hit_count,
+                    source_request_id, reason, subject_kind, identity_value, violations, expires_at
+                 ) VALUES ($1, $2, $2, 0, 'req-hit-1', 'hit_reuse_ban', 'device', 'dev-hit-reuse', 1, $3)",
+                &[&dev_key, &now_iso, &future_iso],
+            )
+            .await
+            .unwrap();
+        client
+            .batch_execute(
+                "CREATE OR REPLACE FUNCTION fail_ban_hit_update() RETURNS trigger AS $$
+                 BEGIN
+                     RAISE EXCEPTION 'simulated_ban_hit_sql_error';
+                 END;
+                 $$ LANGUAGE plpgsql;
+                 CREATE TRIGGER trg_fail_ban_hit_update
+                 BEFORE UPDATE ON refusal_device_blocks
+                 FOR EACH ROW EXECUTE FUNCTION fail_ban_hit_update();",
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        let sep = if pg.base_url.contains('?') { '&' } else { '?' };
+        let schema_url = format!(
+            "{}{}options=-csearch_path%3D{}",
+            pg.base_url, sep, pg.schema
+        );
+        let single_pool = build_pg_pool(&schema_url, 1).expect("single conn pool");
+        let pid_before: i32 = {
+            let c = single_pool.get().await.unwrap();
+            c.query_one("SELECT pg_backend_pid()", &[])
+                .await
+                .unwrap()
+                .get(0)
+        };
+
+        let store_single = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(single_pool.clone()),
+            Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                refresh_timeout: Duration::from_millis(200),
+                ..RiskStoreConfig::default()
+            },
+        );
+        store_single.refresh_all().await.unwrap();
+
+        let dev_principal = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-hit-reuse")),
+            device_id: Some(CompactString::const_new("dev-hit-reuse")),
+            ..Default::default()
+        };
+        let found = store_single
+            .find_device_or_session_ban(&dev_principal)
+            .await
+            .unwrap();
+        assert!(
+            found.is_some(),
+            "ban judgment must succeed even when record_ban_hit hits a SQL error"
+        );
+        let pid_after: i32 = {
+            let c = single_pool.get().await.unwrap();
+            c.query_one("SELECT pg_backend_pid()", &[])
+                .await
+                .unwrap()
+                .get(0)
+        };
+        assert_eq!(
+            pid_after, pid_before,
+            "normal SQL error in record_ban_hit must reuse healthy connection instead of abandoning it"
+        );
+        store_single.close();
+        single_pool.close();
+
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
+                "DROP TRIGGER trg_fail_ban_hit_update ON refusal_device_blocks;
+                 DROP FUNCTION fail_ban_hit_update();",
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        let hit_pool = build_pg_pool(&schema_url, 4).expect("hit pool");
+        let store_burst = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(hit_pool.clone()),
+            Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                refresh_timeout: Duration::from_millis(150),
+                ban_hit_failure_backoff: Duration::from_millis(150),
+                ..RiskStoreConfig::default()
+            },
+        );
+        store_burst.refresh_all().await.unwrap();
+
+        let mut row_locker = pg.pool.get().await.unwrap();
+        let row_tx = row_locker.transaction().await.unwrap();
+        row_tx
+            .query_one(
+                "SELECT 1 FROM refusal_device_blocks WHERE device_id = $1 FOR UPDATE",
+                &[&dev_key],
+            )
+            .await
+            .unwrap();
+
+        let started = tokio::time::Instant::now();
+        let mut handles = Vec::new();
+        for _ in 0..20 {
+            let s = Arc::clone(&store_burst);
+            let p = dev_principal.clone();
+            handles.push(tokio::spawn(async move {
+                s.find_device_or_session_ban(&p).await
+            }));
+        }
+        for h in handles {
+            assert!(
+                h.await.unwrap().unwrap().is_some(),
+                "concurrent banned request under row lock must still be blocked"
+            );
+        }
+        for _ in 0..20 {
+            assert!(
+                store_burst
+                    .find_device_or_session_ban(&dev_principal)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "sequential banned request during hit backoff must still be blocked"
+            );
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "40 high-concurrency+sequential ban hits under row lock took {elapsed:?} (expected coalescing + backoff)"
+        );
+        let abandons = store_burst.ban_hit_abandon_count.load(Ordering::Acquire);
+        assert!(
+            abandons <= 1,
+            "40 ban hits under row lock must abandon at most 1 connection (got {abandons})"
+        );
+
+        row_tx.rollback().await.unwrap();
+        drop(row_locker);
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            store_burst
+                .find_device_or_session_ban(&dev_principal)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let hits_after: i64 = {
+            let c = pg.pool.get().await.unwrap();
+            c.query_one(
+                "SELECT hit_count FROM refusal_device_blocks WHERE device_id = $1",
+                &[&dev_key],
+            )
+            .await
+            .unwrap()
+            .get(0)
+        };
+        assert!(
+            hits_after >= 1,
+            "hit counting must recover once row lock is released and backoff expires (got {hits_after})"
+        );
+
+        store_burst.close();
+        hit_pool.close();
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn invalidation_and_local_unban_during_stalled_refresh_converge_without_ticker() {
+        let Some(pg) = RiskTestPg::open().await else {
+            return;
+        };
+        let now_ms = current_time_ms();
+        let now_iso = ms_to_iso(now_ms);
+        let future_iso = ms_to_iso(now_ms + 600_000);
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            Arc::clone(&cache),
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                refresh_timeout: Duration::from_millis(180),
+                refresh_failure_cooldown: Duration::from_secs(10),
+                ..RiskStoreConfig::default()
+            },
+        );
+        store.refresh_all().await.unwrap();
+
+        let remote_p = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-mid-stall")),
+            device_id: Some(CompactString::const_new("dev-remote-mid-stall")),
+            ..Default::default()
+        };
+        let remote_key =
+            risk_subject_key("user:u-mid-stall", "device", "dev-remote-mid-stall").unwrap();
+        let mut locker = pg.pool.get().await.unwrap();
+        let lock_tx = locker.transaction().await.unwrap();
+        lock_tx
+            .batch_execute("LOCK TABLE refusal_device_blocks IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        lock_tx
+            .execute(
+                "INSERT INTO refusal_device_blocks (
+                    device_id, first_seen_at, last_seen_at, hit_count,
+                    source_request_id, reason, subject_kind, identity_value, violations, expires_at
+                 ) VALUES ($1, $2, $2, 0, 'req-remote-stall', 'remote_mid_stall', 'device', 'dev-remote-mid-stall', 1, $3)",
+                &[&remote_key, &now_iso, &future_iso],
+            )
+            .await
+            .unwrap();
+
+        let s1 = Arc::clone(&store);
+        let t1 = tokio::spawn(async move { s1.refresh_all().await });
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        cache.invalidate_prefixes(&["risk:bans:device:".to_string()], Some("remote"));
+
+        assert!(t1.await.unwrap().is_err());
+        lock_tx.commit().await.unwrap();
+        drop(locker);
+
+        let mut remote_seen = false;
+        for _ in 0..20 {
+            if store
+                .find_device_or_session_ban(&remote_p)
+                .await
+                .unwrap()
+                .is_some()
+            {
+                remote_seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            remote_seen,
+            "remote risk:* invalidation arriving during a stalled refresh must converge without periodic ticker"
+        );
+
+        let budget_p = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-mid-stall")),
+            device_id: Some(CompactString::const_new("dev-budget-exhausted")),
+            ..Default::default()
+        };
+        let budget_key =
+            risk_subject_key("user:u-mid-stall", "device", "dev-budget-exhausted").unwrap();
+        let mut locker = pg.pool.get().await.unwrap();
+        let lock_tx = locker.transaction().await.unwrap();
+        lock_tx
+            .batch_execute("LOCK TABLE refusal_device_blocks IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        lock_tx
+            .execute(
+                "INSERT INTO refusal_device_blocks (
+                    device_id, first_seen_at, last_seen_at, hit_count,
+                    source_request_id, reason, subject_kind, identity_value, violations, expires_at
+                 ) VALUES ($1, $2, $2, 0, 'req-budget-stall', 'budget_mid_stall', 'device', 'dev-budget-exhausted', 1, $3)",
+                &[&budget_key, &now_iso, &future_iso],
+            )
+            .await
+            .unwrap();
+
+        let s_lead = Arc::clone(&store);
+        let t_lead = tokio::spawn(async move { s_lead.refresh_all().await });
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        cache.invalidate_prefixes(&["risk:bans:device:".to_string()], Some("remote"));
+        assert!(t_lead.await.unwrap().is_err());
+        lock_tx.commit().await.unwrap();
+        drop(locker);
+
+        let mut budget_seen = false;
+        for _ in 0..20 {
+            if store
+                .find_device_or_session_ban(&budget_p)
+                .await
+                .unwrap()
+                .is_some()
+            {
+                budget_seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            budget_seen,
+            "invalidation whose queued refresh exhausted its lock-wait budget must still converge via bounded catchup"
+        );
+
+        let lift_p = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-mid-stall")),
+            device_id: Some(CompactString::const_new("dev-lift-mid-stall")),
+            ..Default::default()
+        };
+        store
+            .record_violation(ViolationEvent {
+                principal: lift_p.clone(),
+                request_id: CompactString::const_new("req-lift-mid-stall"),
+                kind: CompactString::const_new("refusal_guard"),
+                detail: None,
+                rule_id: None,
+                occurred_at_ms: now_ms,
+            })
+            .await
+            .unwrap();
+        assert!(
+            store
+                .find_device_or_session_ban(&lift_p)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let mut sess_locker = pg.pool.get().await.unwrap();
+        let sess_lock_tx = sess_locker.transaction().await.unwrap();
+        sess_lock_tx
+            .batch_execute("LOCK TABLE refusal_session_blocks IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+
+        let s2 = Arc::clone(&store);
+        let t2 = tokio::spawn(async move { s2.refresh_all().await });
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let s_lift = Arc::clone(&store);
+        let t_lift = tokio::spawn(async move {
+            s_lift
+                .lift_refusal_penalties("req-lift-mid-stall", None)
+                .await
+        });
+
+        assert!(t2.await.unwrap().is_err());
+        sess_lock_tx.rollback().await.unwrap();
+        drop(sess_locker);
+        assert!(t_lift.await.unwrap().unwrap());
+
+        let mut lift_converged = false;
+        for _ in 0..20 {
+            if store
+                .find_device_or_session_ban(&lift_p)
+                .await
+                .unwrap()
+                .is_none()
+            {
+                lift_converged = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            lift_converged,
+            "local lift_refusal_penalties during a stalled refresh must unban without waiting for periodic ticker"
+        );
+
+        store.close();
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn repeated_risk_invalidations_during_stalled_db_keep_request_wait_well_below_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let opts = crate::db::PgPoolOptions {
+            max_size: 4,
+            connect_timeout: Duration::from_secs(10),
+            wait_timeout: Duration::from_secs(10),
+            create_timeout: Duration::from_secs(10),
+            recycle_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let pool = crate::db::build_pg_pool_with_options(
+            &format!("postgres://postgres@127.0.0.1:{port}/postgres?sslmode=disable"),
+            &opts,
+        )
+        .unwrap();
+
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pool),
+            Arc::clone(&cache),
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                refresh_timeout: Duration::from_millis(600),
+                refresh_failure_cooldown: Duration::from_secs(10),
+                ..RiskStoreConfig::default()
+            },
+        );
+
+        let now_ms = current_time_ms();
+        let dev_p = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-risk-spam")),
+            device_id: Some(CompactString::const_new("dev-risk-spam")),
+            ..Default::default()
+        };
+        let dev_key = risk_subject_key("user:u-risk-spam", "device", "dev-risk-spam").unwrap();
+        store.record_local_device_bans([(
+            dev_key.clone(),
+            BanRecord {
+                scope: CompactString::const_new("device"),
+                key: CompactString::from(dev_key),
+                reason: "keep_under_risk_spam".to_string(),
+                http_status: 400,
+                expires_at_ms: Some(now_ms + 600_000),
+            },
+        )]);
+
+        assert!(store.refresh_all().await.is_err());
+
+        let total_started = tokio::time::Instant::now();
+        let mut max_wave = Duration::ZERO;
+        for reason in [
+            Some("redis_reconnect"),
+            Some("remote"),
+            Some("redis_reconnect"),
+            Some("local_risk_write"),
+            None,
+        ] {
+            cache.invalidate_prefixes(&["risk:bans:device:".to_string()], reason);
+            tokio::task::yield_now().await;
+            let wave_started = tokio::time::Instant::now();
+            let mut handles = Vec::new();
+            for _ in 0..6 {
+                let s = Arc::clone(&store);
+                let p = dev_p.clone();
+                handles.push(tokio::spawn(async move {
+                    s.find_device_or_session_ban(&p).await
+                }));
+            }
+            for h in handles {
+                assert!(
+                    h.await.unwrap().unwrap().is_some(),
+                    "existing ban must remain enforced under repeated risk:* invalidations"
+                );
+            }
+            max_wave = max_wave.max(wave_started.elapsed());
+        }
+        let total_elapsed = total_started.elapsed();
+        assert!(
+            max_wave < Duration::from_millis(250),
+            "single wave under repeated risk:* invalidations waited {max_wave:?} (must stay well below 600ms timeout)"
+        );
+        assert!(
+            total_elapsed < Duration::from_millis(550),
+            "5 waves of risk:* invalidations during stalled DB took {total_elapsed:?} (must stay bounded well below 5x timeout)"
+        );
+        assert!(
+            store.refresh_coord.lock().consecutive_failures > 0,
+            "consecutive_failures must not be reset to 0 by risk:* invalidations without a real refresh success"
+        );
+
+        store.close();
+        accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn slow_load_with_invalidation_near_deadline_applies_loaded_bans_and_preserves_local_writes()
+     {
+        let Some(pg) = RiskTestPg::open().await else {
+            return;
+        };
+        let now_ms = current_time_ms();
+        let now_iso = ms_to_iso(now_ms);
+        let future_iso = ms_to_iso(now_ms + 600_000);
+        let pg_dev_key =
+            risk_subject_key("user:u-slow-apply", "device", "dev-slow-pg-loaded").unwrap();
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO refusal_device_blocks (
+                    device_id, first_seen_at, last_seen_at, hit_count,
+                    source_request_id, reason, subject_kind, identity_value, violations, expires_at
+                 ) VALUES ($1, $2, $2, 0, 'req-slow-pg', 'slow_pg_ban', 'device', 'dev-slow-pg-loaded', 1, $3)",
+                &[&pg_dev_key, &now_iso, &future_iso],
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                refresh_timeout: Duration::from_millis(150),
+                refresh_failure_cooldown: Duration::from_secs(10),
+                ..RiskStoreConfig::default()
+            },
+        );
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        store.after_load_pause.lock().push_back(RefreshPause {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+
+        let s1 = Arc::clone(&store);
+        let t1 = tokio::spawn(async move { s1.refresh_all().await });
+        entered.notified().await;
+
+        let local_p = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-slow-apply")),
+            device_id: Some(CompactString::const_new("dev-slow-local-new")),
+            ..Default::default()
+        };
+        store
+            .record_violation(ViolationEvent {
+                principal: local_p.clone(),
+                request_id: CompactString::const_new("req-slow-local"),
+                kind: CompactString::const_new("refusal_guard"),
+                detail: None,
+                rule_id: None,
+                occurred_at_ms: now_ms,
+            })
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        release.notify_one();
+
+        let res = t1.await.unwrap();
+        assert!(
+            res.is_ok(),
+            "successful DB load whose deadline elapsed before retry must not be recorded as a failure: {res:?}"
+        );
+        assert!(
+            !store.is_in_refresh_cooldown(),
+            "successful DB load near deadline must not enter failure cooldown"
+        );
+        assert!(
+            store.bans_warm.load(Ordering::Acquire),
+            "bans_warm must be true after applying already-loaded snapshot"
+        );
+        let pg_p = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-slow-apply")),
+            device_id: Some(CompactString::const_new("dev-slow-pg-loaded")),
+            ..Default::default()
+        };
+        assert!(
+            store.lookup_ban_in_memory(&pg_p, now_ms).is_some(),
+            "already-loaded PG ban must be applied instead of discarded"
+        );
+        assert!(
+            store.lookup_ban_in_memory(&local_p, now_ms).is_some(),
+            "concurrent local ban written during load must not be overwritten"
+        );
+
+        store.close();
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn fallback_merge_preserves_local_ban_across_invalidation_and_remote_unban_clears_it() {
+        let Some(pg) = RiskTestPg::open().await else {
+            return;
+        };
+        let now_ms = current_time_ms();
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            Arc::clone(&cache),
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                refresh_timeout: Duration::from_millis(250),
+                refresh_failure_cooldown: Duration::from_secs(10),
+                ..RiskStoreConfig::default()
+            },
+        );
+        store.refresh_all().await.unwrap();
+
+        let entered1 = Arc::new(tokio::sync::Notify::new());
+        let release1 = Arc::new(tokio::sync::Notify::new());
+        store.after_load_pause.lock().push_back(RefreshPause {
+            entered: Arc::clone(&entered1),
+            release: Arc::clone(&release1),
+        });
+
+        let s1 = Arc::clone(&store);
+        let t1 = tokio::spawn(async move { s1.refresh_all().await });
+        entered1.notified().await;
+
+        let x1_p = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-fb-merge")),
+            device_id: Some(CompactString::const_new("dev-fb-sql-err")),
+            ..Default::default()
+        };
+        let x1_key = risk_subject_key("user:u-fb-merge", "device", "dev-fb-sql-err").unwrap();
+        store
+            .record_violation(ViolationEvent {
+                principal: x1_p.clone(),
+                request_id: CompactString::const_new("req-fb-x1"),
+                kind: CompactString::const_new("refusal_guard"),
+                detail: None,
+                rule_id: None,
+                occurred_at_ms: now_ms,
+            })
+            .await
+            .unwrap();
+        store.invalidate_local_caches();
+
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute("ALTER TABLE refusal_session_blocks RENAME COLUMN reason TO reason_tmp")
+            .await
+            .unwrap();
+        drop(client);
+
+        release1.notify_one();
+        assert!(t1.await.unwrap().is_ok());
+        assert!(
+            store.lookup_ban_in_memory(&x1_p, now_ms).is_some(),
+            "local ban written during load 1 must survive invalidation + load 2 SQL error fallback"
+        );
+        assert!(
+            store
+                .find_device_or_session_ban(&x1_p)
+                .await
+                .unwrap()
+                .is_some(),
+            "request check must still block local ban after load 2 SQL error fallback"
+        );
+
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute("ALTER TABLE refusal_session_blocks RENAME COLUMN reason_tmp TO reason")
+            .await
+            .unwrap();
+        drop(client);
+        store.refresh_all().await.unwrap();
+
+        let entered2 = Arc::new(tokio::sync::Notify::new());
+        let release2 = Arc::new(tokio::sync::Notify::new());
+        store.after_load_pause.lock().push_back(RefreshPause {
+            entered: Arc::clone(&entered2),
+            release: Arc::clone(&release2),
+        });
+
+        let s2 = Arc::clone(&store);
+        let t2 = tokio::spawn(async move { s2.refresh_all().await });
+        entered2.notified().await;
+
+        let x2_p = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-fb-merge")),
+            device_id: Some(CompactString::const_new("dev-fb-timeout")),
+            ..Default::default()
+        };
+        let x2_key = risk_subject_key("user:u-fb-merge", "device", "dev-fb-timeout").unwrap();
+        store
+            .record_violation(ViolationEvent {
+                principal: x2_p.clone(),
+                request_id: CompactString::const_new("req-fb-x2"),
+                kind: CompactString::const_new("refusal_guard"),
+                detail: None,
+                rule_id: None,
+                occurred_at_ms: now_ms,
+            })
+            .await
+            .unwrap();
+        cache.invalidate_prefixes(&["entity:user:".to_string()], Some("test"));
+
+        let mut locker = pg.pool.get().await.unwrap();
+        let lock_tx = locker.transaction().await.unwrap();
+        lock_tx
+            .batch_execute("LOCK TABLE refusal_session_blocks IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+
+        release2.notify_one();
+        assert!(t2.await.unwrap().is_ok());
+        assert!(
+            store.lookup_ban_in_memory(&x2_p, now_ms).is_some(),
+            "local ban written during load 1 must survive entity invalidation + load 2 timeout fallback"
+        );
+        assert!(
+            store
+                .find_device_or_session_ban(&x2_p)
+                .await
+                .unwrap()
+                .is_some(),
+            "request check must still block local ban after load 2 timeout fallback"
+        );
+
+        lock_tx.rollback().await.unwrap();
+        drop(locker);
+
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "DELETE FROM refusal_device_blocks WHERE device_id = ANY($1)",
+                &[&vec![x1_key, x2_key]],
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        store.refresh_all().await.unwrap();
+        assert!(
+            store
+                .find_device_or_session_ban(&x1_p)
+                .await
+                .unwrap()
+                .is_none(),
+            "remote unban of X1 must take effect once DB recovers and refreshes"
+        );
+        assert!(
+            store
+                .find_device_or_session_ban(&x2_p)
+                .await
+                .unwrap()
+                .is_none(),
+            "remote unban of X2 must take effect once DB recovers and refreshes"
+        );
+
+        store.close();
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn invalidation_between_version_check_and_apply_is_not_lost_when_degraded() {
+        let Some(pg) = RiskTestPg::open().await else {
+            return;
+        };
+        let now_ms = current_time_ms();
+        let now_iso = ms_to_iso(now_ms);
+        let future_iso = ms_to_iso(now_ms + 600_000);
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            Arc::clone(&cache),
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                refresh_timeout: Duration::from_millis(200),
+                refresh_failure_cooldown: Duration::from_secs(10),
+                ..RiskStoreConfig::default()
+            },
+        );
+        store.refresh_all().await.unwrap();
+
+        let mut locker = pg.pool.get().await.unwrap();
+        let lock_tx = locker.transaction().await.unwrap();
+        lock_tx
+            .batch_execute("LOCK TABLE refusal_device_blocks IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        assert!(store.refresh_all().await.is_err());
+        lock_tx.rollback().await.unwrap();
+        drop(locker);
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        store.before_apply_pause.lock().push_back(RefreshPause {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+
+        let s1 = Arc::clone(&store);
+        let t1 = tokio::spawn(async move { s1.refresh_all().await });
+        entered.notified().await;
+
+        let race_p = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-atomic-race")),
+            device_id: Some(CompactString::const_new("dev-atomic-race")),
+            ..Default::default()
+        };
+        let race_key = risk_subject_key("user:u-atomic-race", "device", "dev-atomic-race").unwrap();
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO refusal_device_blocks (
+                    device_id, first_seen_at, last_seen_at, hit_count,
+                    source_request_id, reason, subject_kind, identity_value, violations, expires_at
+                 ) VALUES ($1, $2, $2, 0, 'req-atomic-race', 'atomic_race_ban', 'device', 'dev-atomic-race', 1, $3)",
+                &[&race_key, &now_iso, &future_iso],
+            )
+            .await
+            .unwrap();
+        drop(client);
+        cache.invalidate_prefixes(&["risk:bans:device:".to_string()], Some("remote"));
+
+        release.notify_one();
+        t1.await.unwrap().unwrap();
+
+        let mut seen = false;
+        for _ in 0..20 {
+            if store
+                .find_device_or_session_ban(&race_p)
+                .await
+                .unwrap()
+                .is_some()
+            {
+                seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            seen,
+            "risk:* invalidation arriving right before apply while degraded must trigger retry or catchup instead of being lost"
+        );
+
+        store.close();
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn entity_invalidation_after_risk_invalidation_does_not_mask_cooldown_probe() {
+        let Some(pg) = RiskTestPg::open().await else {
+            return;
+        };
+        let now_ms = current_time_ms();
+        let now_iso = ms_to_iso(now_ms);
+        let future_iso = ms_to_iso(now_ms + 600_000);
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            Arc::clone(&cache),
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                refresh_timeout: Duration::from_millis(200),
+                refresh_failure_cooldown: Duration::from_secs(10),
+                ..RiskStoreConfig::default()
+            },
+        );
+        store.refresh_all().await.unwrap();
+
+        let mut locker = pg.pool.get().await.unwrap();
+        let lock_tx = locker.transaction().await.unwrap();
+        lock_tx
+            .batch_execute("LOCK TABLE refusal_device_blocks IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        assert!(store.refresh_all().await.is_err());
+        lock_tx.rollback().await.unwrap();
+        drop(locker);
+
+        let dev_p = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-entity-mask")),
+            device_id: Some(CompactString::const_new("dev-risk-then-entity")),
+            ..Default::default()
+        };
+        let dev_key =
+            risk_subject_key("user:u-entity-mask", "device", "dev-risk-then-entity").unwrap();
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO refusal_device_blocks (
+                    device_id, first_seen_at, last_seen_at, hit_count,
+                    source_request_id, reason, subject_kind, identity_value, violations, expires_at
+                 ) VALUES ($1, $2, $2, 0, 'req-entity-mask', 'risk_then_entity', 'device', 'dev-risk-then-entity', 1, $3)",
+                &[&dev_key, &now_iso, &future_iso],
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        store.invalidate_local_caches();
+        cache.invalidate_prefixes(&["entity:evidence_files:".to_string()], Some("test"));
+
+        assert!(
+            store
+                .find_device_or_session_ban(&dev_p)
+                .await
+                .unwrap()
+                .is_some(),
+            "subsequent entity:* invalidation during cooldown must not mask an unprobed risk:* invalidation"
+        );
+
+        store.close();
+        pg.cleanup().await;
     }
 }

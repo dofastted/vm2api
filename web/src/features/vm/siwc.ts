@@ -1,7 +1,64 @@
+import { queryOptions } from '@tanstack/react-query'
 import { api, ApiError } from '@/lib/api'
 import type { CommitResult } from '@/features/vm/credential-panel'
 
 export const SIWC_AGENT_NAME = 'vm2api'
+
+export type SiwcTermsSection = {
+  title: string
+  text: string
+}
+
+export type SiwcTermsDocument = {
+  product: string
+  version: string
+  title: string
+  official_terms_url: string
+  lawyer_reviewed: boolean
+  sections: SiwcTermsSection[]
+  confirmation: string
+}
+
+export type SiwcTermsConsent = {
+  accepted: boolean
+  accepted_version: string | null
+  accepted_at: string | null
+  accepted_by: string | null
+  withdrawn_at: string | null
+}
+
+export type SiwcTermsState = {
+  enabled: boolean
+  terms: SiwcTermsDocument
+  consent: SiwcTermsConsent
+  usable: boolean
+}
+
+export const SIWC_TERMS_QUERY_KEY = ['siwc', 'terms'] as const
+
+export function fetchSiwcTerms() {
+  return api<SiwcTermsState>('/api/panel/siwc/terms')
+}
+
+export function acceptSiwcTerms(version: string, confirmation: string) {
+  return api<SiwcTermsState>('/api/panel/siwc/terms/accept', {
+    method: 'POST',
+    body: JSON.stringify({ version, confirmation }),
+  })
+}
+
+export function siwcTermsQueryOptions() {
+  return queryOptions({
+    queryKey: SIWC_TERMS_QUERY_KEY,
+    queryFn: fetchSiwcTerms,
+    staleTime: 60_000,
+    retry: false,
+  })
+}
+
+export function isSiwcTermsRequiredError(error: unknown): boolean {
+  return error instanceof ApiError && error.code === 'siwc_terms_required'
+}
 
 /** 一台槽的授权链接，10 分钟内有效。 */
 export type SiwcLink = {

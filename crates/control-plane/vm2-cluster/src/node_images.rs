@@ -1,9 +1,3 @@
-//! Slot images on nodes (`cluster/placement.mjs:136-357`, docker-remote.mjs image calls):
-//! one build job per node + kernel (+ runtime), the warm-up of every catalog kernel when a
-//! node's link turns ready, and the removal of stale tags once every kernel is current.
-//!
-//! Job log lines, Engine requests and their order are Node's (golden `images.json`).
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,7 +28,6 @@ fn engine_err(e: vm2_slot::docker_engine::EngineError) -> ClusterError {
     ClusterError::new(e.status, e.code, e.message)
 }
 
-/// `imagePresent(connect, ref)`.
 pub async fn image_present<C: DockerConnector>(
     docker: &Engine<C>,
     reference: &str,
@@ -55,7 +48,6 @@ pub async fn image_present<C: DockerConnector>(
     }
 }
 
-/// `pullImage(connect, image, { onLog })`.
 pub async fn pull_image<C: DockerConnector>(
     docker: &Engine<C>,
     image: &str,
@@ -89,7 +81,6 @@ pub async fn pull_image<C: DockerConnector>(
     Ok(())
 }
 
-/// `ensureImage(connect, ref, { onLog })` → `present` / `pulled`.
 pub async fn ensure_image<C: DockerConnector>(
     docker: &Engine<C>,
     reference: &str,
@@ -109,7 +100,6 @@ pub async fn ensure_image<C: DockerConnector>(
     Ok("pulled")
 }
 
-/// `buildImage(connect, { tag, context, onLog })`.
 pub async fn build_image<C: DockerConnector>(
     docker: &Engine<C>,
     tag: &str,
@@ -144,7 +134,6 @@ pub async fn build_image<C: DockerConnector>(
     Ok(())
 }
 
-/// `removeImageTag(connect, ref)`: untag without force; `false` on 404 / 409 (still used).
 pub async fn remove_image_tag(docker: &NodeEngine, reference: &str) -> ClusterResult<bool> {
     let path = format!("/images/{}", encode_uri_component(reference));
     let res = docker
@@ -162,8 +151,7 @@ pub async fn remove_image_tag(docker: &NodeEngine, reference: &str) -> ClusterRe
     }
 }
 
-/// `pruneStaleSlotImages(nodeId, current)`: untag the node's slot images that are not
-/// `current`, only in the repos of `current`; KVM images and other repos are never touched.
+/// Untags non-current slot images only within `current`'s repos; never touches KVM or unrelated repos.
 pub async fn prune_stale_slot_images(
     docker: &NodeEngine,
     current: &[String],
@@ -197,9 +185,6 @@ pub async fn prune_stale_slot_images(
     Ok(removed)
 }
 
-// ---- build jobs ---------------------------------------------------------------------------------
-
-/// The job object the panel polls (`{ status, ref, kernel, log, started_at, finished_at }`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageJob {
     pub status: String,
@@ -218,21 +203,17 @@ impl ImageJob {
         })
     }
 
-    /// `append(text)`: newline-terminated, last 64 KiB (UTF-16 units) kept.
     fn append(&mut self, text: &str) {
         let nl = if text.ends_with('\n') { "" } else { "\n" };
         self.log = js_slice_tail(&format!("{}{text}{nl}", self.log), IMAGE_LOG_MAX);
     }
 }
 
-/// What a build needs from the rest of vm2d.
 pub trait ImageHost: Send + Sync {
-    /// The node's Docker (`sshDocker(clusterManager().client(nodeId))`).
     fn docker(&self, node_id: &str) -> ClusterResult<NodeEngine>;
     fn now_ms(&self) -> i64;
 }
 
-/// `imageJobKey(nodeId, kernel, runtime)`.
 pub fn image_job_key(node_id: &str, kernel: &str, runtime: &str) -> String {
     if runtime == "kvm" {
         format!("{node_id}:{kernel}:kvm")
@@ -241,7 +222,6 @@ pub fn image_job_key(node_id: &str, kernel: &str, runtime: &str) -> String {
     }
 }
 
-/// `runtimeKind({ runtime_type })` for a build request.
 pub fn image_runtime_kind(runtime: Option<&str>) -> &'static str {
     match runtime.map(|r| r.trim().to_ascii_lowercase()) {
         Some(r) if r == "kvm" => "kvm",
@@ -254,8 +234,6 @@ struct Entry {
     done: watch::Receiver<bool>,
 }
 
-/// `imageJobs` + `startSlotImageBuild` / `awaitSlotImageBuild` / `slotImageJob` /
-/// `nodeImageBuildRunning`.
 pub struct SlotImageJobs {
     pub source: Arc<dyn SlotPayloadSource>,
     pub host: Arc<dyn ImageHost>,
@@ -264,7 +242,6 @@ pub struct SlotImageJobs {
     jobs: Mutex<HashMap<String, Entry>>,
 }
 
-/// A handle on one job: the current view and its completion.
 #[derive(Clone)]
 pub struct JobHandle {
     job: Arc<Mutex<ImageJob>>,
@@ -276,7 +253,6 @@ impl JobHandle {
         self.job.lock().clone()
     }
 
-    /// `awaitSlotImageBuild(job)`: resolves when the job is no longer running.
     pub async fn wait(mut self) -> ImageJob {
         let _ = self.done.wait_for(|d| *d).await;
         self.view()
@@ -298,18 +274,15 @@ impl SlotImageJobs {
         })
     }
 
-    /// `slotImageSpec(projectRoot, kernel, { runtime })`.
     pub fn spec(&self, kernel: &str, runtime: &str) -> ClusterResult<SlotImageSpec> {
         slot_image_spec(&*self.source, &self.digests, kernel, runtime, &self.env)
     }
 
-    /// `slotImageJob(nodeId, kernel, runtime)`.
     pub fn job(&self, node_id: &str, kernel: &str, runtime: Option<&str>) -> Option<ImageJob> {
         let key = image_job_key(node_id, kernel, image_runtime_kind(runtime));
         self.jobs.lock().get(&key).map(|e| e.job.lock().clone())
     }
 
-    /// `nodeImageBuildRunning(nodeId)` (node edit refuses while one runs).
     pub fn build_running(&self, node_id: &str) -> bool {
         let prefix = format!("{node_id}:");
         self.jobs
@@ -318,9 +291,6 @@ impl SlotImageJobs {
             .any(|(k, e)| k.starts_with(&prefix) && e.job.lock().status == "running")
     }
 
-    /// `startSlotImageBuild(nodeId, kernel, { runtime })`: one job per node + kernel; a
-    /// second call while it runs returns the running job. Spec errors (unknown kernel,
-    /// payload missing) are returned before any job exists, like Node's synchronous throw.
     pub fn start(
         self: &Arc<Self>,
         node_id: &str,
@@ -401,7 +371,6 @@ async fn run_build(
         append(&format!("节点已有云端系统 {}，不从母机传输", spec.base));
     }
     append("上传槽位程序层（不含系统镜像）");
-    // Progress every 8 MiB of compressed context (the Transform counter after gzip).
     let mut inner = spawn_build_context(spec.clone(), (now_ms / 1000).max(0) as u64);
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     let counter_job = job.clone();
@@ -432,9 +401,6 @@ async fn run_build(
     Ok(())
 }
 
-// ---- warm-up ------------------------------------------------------------------------------------
-
-/// One kernel's outcome (`{ kernel, status, ref, built }`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WarmResult {
     pub kernel: String,
@@ -443,29 +409,21 @@ pub struct WarmResult {
     pub built: bool,
 }
 
-/// What the warm-up reads from the manager and routing.
 pub trait WarmHost: Send + Sync {
-    /// `!bound || routing.cluster.slot_image_warm === false` → off.
     fn warm_enabled(&self) -> bool;
-    /// `nodePlatform(nodeId)`.
     fn platform(&self, node_id: &str) -> String;
-    /// `manager.health.get(nodeId)?.docker?.ok`: `None` = no health record yet.
     fn docker_ok(&self, node_id: &str) -> Option<bool>;
-    /// `manager.linkReady(nodeId)`.
     fn link_ready(&self, node_id: &str) -> bool;
-    /// `start(nodeId, kernel)` then `awaitSlotImageBuild` → the finished job.
     fn build<'a>(
         &'a self,
         node_id: &'a str,
         kernel: &'a str,
     ) -> crate::ssh::session::BoxFut<'a, ClusterResult<ImageJob>>;
-    /// `prune(nodeId, refs)`.
     fn prune<'a>(
         &'a self,
         node_id: &'a str,
         current: Vec<String>,
     ) -> crate::ssh::session::BoxFut<'a, ClusterResult<Vec<String>>>;
-    /// `logger.log` / `logger.warn` lines (tests record them).
     fn log(&self, warn: bool, line: String) {
         if warn {
             tracing::warn!(target: "cluster", "{line}");
@@ -475,18 +433,15 @@ pub trait WarmHost: Send + Sync {
     }
 }
 
-/// `warmNodeSlotImages(nodeId, { kernels })` with Node's single flight per node.
 #[derive(Default)]
 pub struct Warmer {
     running: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Vec<WarmResult>>>>>,
 }
 
-/// `Object.keys(OS_CATALOG)`.
 pub fn catalog_kernels() -> Vec<String> {
     CATALOG_KERNELS.iter().map(|k| k.to_string()).collect()
 }
 
-/// `Object.keys(OS_CATALOG)` (vm/os-catalog.mjs; the `debian-13` alias is not enumerable).
 pub const CATALOG_KERNELS: [&str; 5] = [
     "ubuntu-24.04",
     "debian-12",
@@ -504,7 +459,6 @@ impl Warmer {
     ) -> Vec<WarmResult> {
         let running = self.running.lock().get(node_id).cloned();
         if let Some(cell) = running {
-            // Join the run in progress (its init is the one that executes).
             return cell
                 .get_or_init(|| warm_run(host, node_id, kernels))
                 .await
@@ -561,7 +515,7 @@ async fn warm_run(host: &dyn WarmHost, node_id: &str, kernels: &[String]) -> Vec
                 true,
                 format!("[cluster] slot image warm {node_id} {kernel} failed: {last}"),
             );
-            // Link gone: the remaining kernels would fail the same way; the next ready retries.
+            // Stop warming remaining kernels if the link dropped; next ready retries.
             if !host.link_ready(node_id) {
                 break;
             }
@@ -573,7 +527,7 @@ async fn warm_run(host: &dyn WarmHost, node_id: &str, kernels: &[String]) -> Vec
             );
         }
     }
-    // Old tags only go once every warmed kernel has its current image: never leave a node with none.
+    // Only prune old tags after every warmed kernel succeeds so a node is never left without images.
     if results.len() == kernels.len()
         && results
             .iter()
@@ -599,9 +553,6 @@ async fn warm_run(host: &dyn WarmHost, node_id: &str, kernels: &[String]) -> Vec
     results
 }
 
-// ---- manager glue -------------------------------------------------------------------------------
-
-/// [`ImageHost`] over the cluster manager (node Docker on the ready link).
 pub struct ManagerImageHost(pub Arc<crate::manager::ClusterManager>);
 
 impl ImageHost for ManagerImageHost {
@@ -615,11 +566,9 @@ impl ImageHost for ManagerImageHost {
     }
 }
 
-/// `warmNodeSlotImages` wired to the manager and the build jobs (the placement binding).
 pub struct ManagerWarmHost {
     pub mgr: Arc<crate::manager::ClusterManager>,
     pub jobs: Arc<SlotImageJobs>,
-    /// `routing.cluster.slot_image_warm !== false`.
     pub warm_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 

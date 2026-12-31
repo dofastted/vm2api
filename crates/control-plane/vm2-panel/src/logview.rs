@@ -1,13 +1,3 @@
-//! Panel display shaping of usage-log rows (the part of `usage-logs-view.mjs` F5 left out).
-//!
-//! Ports `src/lib/db/repos/usage-logs-view.mjs`: `NAME_TABLE_QUERIES` + `lookupNamesAsync` (:118-187,
-//! :398-424), `expandSlotLookupIds` / `lookupSlotFromMap` / `resolveLogSlotView` (:191-305),
-//! `cacheTtlApplied` / `costBreakdown` / `effectiveModelMismatch` / `specialSettings` / `blockedBy` /
-//! `parseErrorDetails` / `parseToolContinuations` / `loadToolContinuationsAsync` (:426-574),
-//! `rawAttemptInputTokens` / `toUsageLogRow` / `attemptWithinRow` / `toProviderChainItem` (:624-798),
-//! `_hydrateWithNames` (:1959-1975), plus `gateOutcome` (protocol/intercept-stats.mjs:126),
-//! `clientSessionIdOf` (protocol/log-fields.mjs:166) and `totalTokens` (usage-log-preds.mjs:27).
-
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use vm2_store::Store;
@@ -22,9 +12,6 @@ const SESSION_ID_MAX: usize = 200;
 const ATTEMPT_CLOCK_SLACK_MS: f64 = 1000.0;
 const TOOL_CONTINUATIONS_LIKE: &str = "\"tool_continuations\"";
 
-// ------------------------------------------------------------------------------ JS helpers
-
-/// `num(v)`: `Number(v)` when finite, else 0.
 pub fn num(v: Option<&Value>) -> f64 {
     match v {
         None => 0.0,
@@ -35,7 +22,6 @@ pub fn num(v: Option<&Value>) -> f64 {
     }
 }
 
-/// `nullableNum(v)`.
 pub fn nullable_num(v: Option<&Value>) -> Value {
     match v {
         None | Some(Value::Null) => Value::Null,
@@ -50,12 +36,10 @@ pub fn nullable_num(v: Option<&Value>) -> Value {
     }
 }
 
-/// `row.x ?? null`.
 pub fn or_null(row: &Value, k: &str) -> Value {
     row.get(k).cloned().unwrap_or(Value::Null)
 }
 
-/// `row.x || null`.
 pub fn truthy_or_null(row: &Value, k: &str) -> Value {
     match row.get(k) {
         Some(v) if truthy(v) => v.clone(),
@@ -63,7 +47,6 @@ pub fn truthy_or_null(row: &Value, k: &str) -> Value {
     }
 }
 
-/// `!!v` with `v == null ? null`.
 fn bool_or_null(row: &Value, k: &str) -> Value {
     match row.get(k) {
         None | Some(Value::Null) => Value::Null,
@@ -71,12 +54,10 @@ fn bool_or_null(row: &Value, k: &str) -> Value {
     }
 }
 
-/// `String(v)` for a present, truthy value (ids).
 fn id_str(v: Option<&Value>) -> Option<String> {
     v.filter(|v| truthy(v)).map(to_js_string)
 }
 
-/// `uniq(values)`: drop `null`/`''`, keep first occurrence.
 pub fn uniq_ids<'a>(values: impl IntoIterator<Item = Option<&'a Value>>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for v in values.into_iter().flatten() {
@@ -91,7 +72,6 @@ pub fn uniq_ids<'a>(values: impl IntoIterator<Item = Option<&'a Value>>) -> Vec<
     out
 }
 
-/// `isoOrNull(v)`.
 fn iso_or_null(v: Option<&Value>) -> Value {
     match v {
         None | Some(Value::Null) => Value::Null,
@@ -102,7 +82,6 @@ fn iso_or_null(v: Option<&Value>) -> Value {
     }
 }
 
-/// `sessionIdForLog` + `clientSessionIdOf`.
 pub fn client_session_id_of(v: Option<&Value>) -> Value {
     let raw = match v {
         None | Some(Value::Null) => String::new(),
@@ -120,7 +99,6 @@ pub fn client_session_id_of(v: Option<&Value>) -> Value {
     }
 }
 
-/// `totalTokens(row)`.
 pub fn total_tokens(row: &Value) -> f64 {
     let f = |k: &str| {
         let n = row.get(k).map(to_number).unwrap_or(f64::NAN);
@@ -128,8 +106,6 @@ pub fn total_tokens(row: &Value) -> f64 {
     };
     f("input_tokens") + f("output_tokens") + f("cache_read_tokens") + f("cache_creation_tokens")
 }
-
-// ------------------------------------------------------------------------------ gate outcome
 
 const REJECT_CODES: [&str; 7] = [
     "policy_blocked",
@@ -156,7 +132,6 @@ const INCOMPLETE_KEYWORDS: [&str; 3] = [
     "context_incomplete",
 ];
 
-/// `parseVerdict(raw)`.
 fn parse_verdict(raw: Option<&Value>) -> Option<Map<String, Value>> {
     let raw = raw.filter(|v| truthy(v))?;
     let text = to_js_string(raw);
@@ -172,7 +147,6 @@ fn str_in(v: Option<&Value>, list: &[&str]) -> bool {
     v.and_then(Value::as_str).is_some_and(|s| list.contains(&s))
 }
 
-/// `gateOutcome(row)`.
 pub fn gate_outcome(row: &Value) -> &'static str {
     if let Some(o) = row.get("outcome").and_then(Value::as_str) {
         for k in ["block", "pass", "incomplete", "unreviewed"] {
@@ -223,9 +197,6 @@ pub fn gate_outcome(row: &Value) -> &'static str {
     "unreviewed"
 }
 
-// ------------------------------------------------------------------------------ names
-
-/// Batched display names (`lookupNamesAsync` result).
 #[derive(Default, Debug, Clone)]
 pub struct Names {
     pub users: HashMap<String, String>,
@@ -235,7 +206,6 @@ pub struct Names {
     pub slots: BTreeMap<String, SlotIdentity>,
 }
 
-/// Ids to resolve for one page.
 #[derive(Default, Debug)]
 pub struct NameIds {
     pub user_ids: Vec<String>,
@@ -249,13 +219,11 @@ pub fn is_gemini_raw_id(s: &str) -> bool {
     s.starts_with("gemini:") || s.starts_with("gemini-") || s.starts_with("gmock-")
 }
 
-/// `rawIdFromSlotId`.
 fn raw_id_from_slot_id(s: &str) -> String {
     let s = js_trim(s);
     s.strip_prefix("gemini:").unwrap_or(s).to_owned()
 }
 
-/// `expandSlotLookupIds(ids)`.
 pub fn expand_slot_lookup_ids(ids: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut add = |s: String| {
@@ -324,8 +292,6 @@ async fn load_entity_names(
     Ok(map)
 }
 
-/// `lookupNamesAsync(db, ids)`. Errors on one entity kind propagate like Node's `Promise.all`; the
-/// slot lookup swallows errors (`loadSlotIdentitiesMapAsync`).
 pub async fn lookup_names(store: &Store, ids: &NameIds) -> vm2_store::Result<Names> {
     let mut slot_query: Vec<String> = ids.vm_ids.clone();
     slot_query.extend(
@@ -361,7 +327,6 @@ pub async fn lookup_names(store: &Store, ids: &NameIds) -> vm2_store::Result<Nam
     })
 }
 
-/// `lookupSlotFromMap(slotsMap, vmId, accountId)`.
 pub fn lookup_slot<'a>(
     slots: &'a BTreeMap<String, SlotIdentity>,
     vm_id: Option<&str>,
@@ -392,7 +357,6 @@ pub fn lookup_slot<'a>(
     None
 }
 
-/// `resolveLogSlotView(vmId, accountId, names)`.
 pub struct SlotView {
     pub vm_code: Value,
     pub vm_email: Value,
@@ -479,8 +443,6 @@ pub fn resolve_log_slot_view(
         provider_name: s(provider_name),
     }
 }
-
-// ------------------------------------------------------------------------------ row pieces
 
 fn cache_ttl_applied(row: &Value) -> Value {
     let short = num(row.get("cache_creation_5m_tokens"));
@@ -578,7 +540,6 @@ fn cost_breakdown(row: &Value) -> Value {
     result
 }
 
-/// `effectiveModelMismatch(row)`.
 pub fn effective_model_mismatch(row: &Value) -> Value {
     let Some(mm) = row.get("model_mismatch").filter(|v| !v.is_null()) else {
         return Value::Null;
@@ -664,7 +625,6 @@ fn special_settings(row: &Value) -> Value {
     Value::Array(out)
 }
 
-/// `${v}` in a template literal.
 fn js_template(v: &Value) -> String {
     to_js_string(v)
 }
@@ -689,7 +649,6 @@ fn blocked_by(row: &Value) -> Value {
     Value::Null
 }
 
-/// `parseErrorDetails(value)`.
 pub fn parse_error_details(v: Option<&Value>) -> Value {
     match v {
         None | Some(Value::Null) => Value::Null,
@@ -734,7 +693,6 @@ fn normalize_tool_continuations_items(raw: &[Value]) -> Vec<Value> {
     out
 }
 
-/// Parse a pre-extracted JSON array string of `hop_meta.tool_continuations`.
 pub fn parse_tool_continuations_array(continuations_json: &str) -> Vec<Value> {
     if continuations_json.is_empty() {
         return Vec::new();
@@ -745,7 +703,6 @@ pub fn parse_tool_continuations_array(continuations_json: &str) -> Vec<Value> {
     normalize_tool_continuations_items(&raw)
 }
 
-/// `parseToolContinuations(recordJson)`.
 pub fn parse_tool_continuations(record_json: &str) -> Vec<Value> {
     if record_json.is_empty() {
         return Vec::new();
@@ -763,7 +720,6 @@ pub fn parse_tool_continuations(record_json: &str) -> Vec<Value> {
     normalize_tool_continuations_items(raw)
 }
 
-/// `loadToolContinuationsAsync(db, rows)`: only `craggemini` rows; query errors give an empty map.
 pub async fn load_tool_continuations(store: &Store, rows: &[Value]) -> HashMap<String, Vec<Value>> {
     let mut map = HashMap::new();
     let ids = uniq_ids(
@@ -833,7 +789,6 @@ pub async fn load_tool_continuations(store: &Store, rows: &[Value]) -> HashMap<S
     map
 }
 
-/// The Anthropic/Gemini part of `normalizeUsage` that `rawAttemptInputTokens` reads.
 fn usage_input_total(u: &Value) -> Option<f64> {
     let o = u.as_object()?;
     let present = |k: &str| o.get(k).filter(|v| !v.is_null());
@@ -859,7 +814,6 @@ fn usage_input_total(u: &Value) -> Option<f64> {
     (total > 0.0).then_some(total)
 }
 
-/// `rawAttemptInputTokens(attempts)`.
 pub fn raw_attempt_input_tokens(attempts: &[&Value]) -> Option<f64> {
     let mut chosen: Option<&Value> = None;
     for a in attempts.iter().rev() {
@@ -882,7 +836,6 @@ pub fn raw_attempt_input_tokens(attempts: &[&Value]) -> Option<f64> {
     usage_input_total(&parsed)
 }
 
-/// `attemptWithinRow(attempt, row)`.
 pub fn attempt_within_row(attempt: &Value, row: &Value) -> bool {
     let started = attempt
         .get("started_at")
@@ -908,7 +861,6 @@ pub fn attempt_within_row(attempt: &Value, row: &Value) -> bool {
     started >= finished - d - ATTEMPT_CLOCK_SLACK_MS
 }
 
-/// `toProviderChainItem(r, names)`.
 pub fn to_provider_chain_item(r: &Value, names: &Names) -> Value {
     let error_details = parse_error_details(r.get("error_details_json"));
     let sv = resolve_log_slot_view(r.get("vm_id"), r.get("account_id"), names);
@@ -953,7 +905,135 @@ pub fn to_provider_chain_item(r: &Value, names: &Names) -> Value {
     })
 }
 
-/// `toUsageLogRow(row, names, chain, toolContinuations, rawAttempts)`.
+fn extract_cooldown_meta(row: &Value, error_details: &Value, raw_attempts: &[&Value]) -> Value {
+    let str_field = |obj: &Value, key: &str| -> Option<String> {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .map(js_trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let pos_u64 = |v: Option<&Value>| -> Option<u64> {
+        let v = v?;
+        if let Some(n) = v.as_u64() {
+            return (n > 0).then_some(n);
+        }
+        let f = to_number(v);
+        if f.is_finite() && f > 0.0 {
+            Some(f.round() as u64)
+        } else {
+            None
+        }
+    };
+    let parse_until_ms = |v: Option<&Value>| -> Option<i64> {
+        let v = v?;
+        match v {
+            Value::String(s) if !js_trim(s).is_empty() => parse_date_ms(js_trim(s)).or_else(|| {
+                let f = to_number(v);
+                (f.is_finite() && f > 0.0).then_some(f.trunc() as i64)
+            }),
+            Value::Number(_) => {
+                let f = to_number(v);
+                (f.is_finite() && f > 0.0).then_some(f.trunc() as i64)
+            }
+            _ => None,
+        }
+    };
+    let has_cooldown_signal = |details: &Value| -> bool {
+        str_field(details, "cooldown_source").is_some()
+            || str_field(details, "error_scope").as_deref() == Some("principal_cooldown")
+    };
+
+    let matched_attempt = raw_attempts.iter().rev().find_map(|attempt| {
+        let details = parse_error_details(attempt.get("error_details_json"));
+        has_cooldown_signal(&details).then_some((*attempt, details))
+    });
+    let row_has_signal = has_cooldown_signal(error_details);
+    if !row_has_signal && matched_attempt.is_none() {
+        return Value::Null;
+    }
+
+    let attempt_details = matched_attempt.as_ref().map(|(_, d)| d);
+    let pick_str = |key: &str| -> Option<String> {
+        str_field(error_details, key).or_else(|| attempt_details.and_then(|d| str_field(d, key)))
+    };
+    let scope = pick_str("error_scope");
+    let source = pick_str("cooldown_source").or_else(|| {
+        (scope.as_deref() == Some("principal_cooldown")).then(|| "principal_cooldown".to_owned())
+    });
+    let Some(source) = source else {
+        return Value::Null;
+    };
+
+    let remaining_sec = pos_u64(error_details.get("cooldown_remaining_sec"))
+        .or_else(|| attempt_details.and_then(|d| pos_u64(d.get("cooldown_remaining_sec"))))
+        .or_else(|| pos_u64(error_details.get("retry_after_sec")))
+        .or_else(|| attempt_details.and_then(|d| pos_u64(d.get("retry_after_sec"))));
+
+    let explicit_until_ms = parse_until_ms(error_details.get("cooldown_until"))
+        .or_else(|| parse_until_ms(error_details.get("cooldown_until_ms")))
+        .or_else(|| attempt_details.and_then(|d| parse_until_ms(d.get("cooldown_until"))))
+        .or_else(|| attempt_details.and_then(|d| parse_until_ms(d.get("cooldown_until_ms"))))
+        .or_else(|| {
+            matched_attempt
+                .as_ref()
+                .and_then(|(a, _)| parse_until_ms(a.get("cooldown_until")))
+        });
+
+    let (until, until_estimated) = if let Some(ms) = explicit_until_ms {
+        (Value::String(iso_from_ms(ms)), false)
+    } else if let Some(sec) = remaining_sec {
+        let base_ms = matched_attempt
+            .as_ref()
+            .and_then(|(a, _)| {
+                a.get("completed_at")
+                    .or_else(|| a.get("started_at"))
+                    .and_then(Value::as_str)
+                    .and_then(parse_date_ms)
+            })
+            .or_else(|| {
+                row.get("created_at")
+                    .and_then(Value::as_str)
+                    .and_then(parse_date_ms)
+            });
+        match base_ms {
+            Some(base) => (
+                Value::String(iso_from_ms(
+                    base.saturating_add((sec as i64).saturating_mul(1000)),
+                )),
+                true,
+            ),
+            None => (Value::Null, false),
+        }
+    } else {
+        (Value::Null, false)
+    };
+
+    let attempt_number = matched_attempt
+        .as_ref()
+        .map(|(a, _)| number_value(num(a.get("attempt_no"))))
+        .unwrap_or(Value::Null);
+    let status_ok = row
+        .get("status")
+        .map(to_number)
+        .is_some_and(|s| s.is_finite() && (200.0..400.0).contains(&s));
+    let attempt_switched = matched_attempt
+        .as_ref()
+        .and_then(|(a, _)| a.get("action").and_then(Value::as_str))
+        == Some("switch");
+    let switched = status_ok || attempt_switched;
+
+    json!({
+        "source": source,
+        "scope": scope.map(Value::String).unwrap_or(Value::Null),
+        "remainingSec": remaining_sec.map(Value::from).unwrap_or(Value::Null),
+        "until": until,
+        "untilEstimated": until_estimated,
+        "attemptNumber": attempt_number,
+        "switched": switched,
+    })
+}
+
 pub fn to_usage_log_row(
     row: &Value,
     names: &Names,
@@ -1128,6 +1208,10 @@ pub fn to_usage_log_row(
         Value::Null
     };
     o.insert("codexDegradation".into(), codex_degradation);
+    o.insert(
+        "cooldown".into(),
+        extract_cooldown_meta(row, &error_details, raw_attempts),
+    );
     o.insert("errorDetails".into(), error_details);
     o.insert("blockedBy".into(), blocked);
     o.insert("auditOutcome".into(), Value::from(gate_outcome(row)));
@@ -1149,7 +1233,6 @@ pub fn to_usage_log_row(
     Value::Object(o)
 }
 
-/// `_hydrateWithNames(rows, attempts, names, continuations)`.
 pub fn hydrate_with_names(
     rows: &[Value],
     attempts: &[Value],
@@ -1190,7 +1273,6 @@ pub fn hydrate_with_names(
         .collect()
 }
 
-/// Ids a page of raw rows (+ attempts) needs names for.
 pub fn page_name_ids(rows: &[Value], attempts: &[Value]) -> NameIds {
     let acc = |r: &Value| -> Option<Value> {
         match r.get("final_account_id") {
@@ -1292,5 +1374,106 @@ mod tests {
         assert!(parse_tool_continuations_array("{not-json").is_empty());
         assert!(parse_tool_continuations_array("{\"a\":1}").is_empty());
         assert!(parse_tool_continuations_array("null").is_empty());
+    }
+
+    #[test]
+    fn to_usage_log_row_projects_cooldown_from_historical_attempt_without_usage_error_details() {
+        let row = json!({
+            "id": "log_cd_1",
+            "request_id": "req_cd_1",
+            "created_at": "2026-12-23T10:00:00.000Z",
+            "status": 429,
+            "error_code": "rate_limit_error",
+            "error_message": "principal upstream rate limit active; retry after 577s",
+        });
+        let attempt = json!({
+            "request_id": "req_cd_1",
+            "attempt_no": 1,
+            "upstream_status": 429,
+            "error_scope": "upstream",
+            "action": "stop",
+            "completed_at": "2026-12-23T10:00:00.000Z",
+            "error_details_json": json!({
+                "error_scope": "principal_cooldown",
+                "cooldown_source": "crag_local_gate",
+                "cooldown_remaining_sec": 577,
+            }).to_string(),
+        });
+        let hydrated = to_usage_log_row(&row, &Names::default(), Vec::new(), &[], &[&attempt]);
+        assert_eq!(hydrated["cooldown"]["source"], "crag_local_gate");
+        assert_eq!(hydrated["cooldown"]["scope"], "principal_cooldown");
+        assert_eq!(hydrated["cooldown"]["remainingSec"], 577);
+        assert_eq!(hydrated["cooldown"]["until"], "2026-12-23T10:09:37.000Z");
+        assert_eq!(hydrated["cooldown"]["untilEstimated"], true);
+        assert_eq!(hydrated["cooldown"]["attemptNumber"], 1);
+        assert_eq!(hydrated["cooldown"]["switched"], false);
+    }
+
+    #[test]
+    fn to_usage_log_row_projects_exact_cooldown_until_and_switched_failover() {
+        let row = json!({
+            "id": "log_cd_2",
+            "request_id": "req_cd_2",
+            "created_at": "2026-12-23T10:00:05.000Z",
+            "status": 200,
+        });
+        let attempt_1 = json!({
+            "request_id": "req_cd_2",
+            "attempt_no": 1,
+            "upstream_status": 429,
+            "action": "switch",
+            "completed_at": "2026-12-23T10:00:01.000Z",
+            "cooldown_until": 1798020577000_i64,
+            "error_details_json": json!({
+                "error_scope": "principal_cooldown",
+                "cooldown_source": "crag_local_gate",
+                "cooldown_remaining_sec": 576,
+            }).to_string(),
+        });
+        let attempt_2 = json!({
+            "request_id": "req_cd_2",
+            "attempt_no": 2,
+            "upstream_status": 200,
+            "action": "ok",
+            "completed_at": "2026-12-23T10:00:05.000Z",
+        });
+        let hydrated = to_usage_log_row(
+            &row,
+            &Names::default(),
+            Vec::new(),
+            &[],
+            &[&attempt_1, &attempt_2],
+        );
+        assert_eq!(hydrated["cooldown"]["source"], "crag_local_gate");
+        assert_eq!(hydrated["cooldown"]["scope"], "principal_cooldown");
+        assert_eq!(hydrated["cooldown"]["remainingSec"], 576);
+        assert_eq!(hydrated["cooldown"]["until"], "2026-12-23T10:09:37.000Z");
+        assert_eq!(hydrated["cooldown"]["untilEstimated"], false);
+        assert_eq!(hydrated["cooldown"]["attemptNumber"], 1);
+        assert_eq!(hydrated["cooldown"]["switched"], true);
+    }
+
+    #[test]
+    fn to_usage_log_row_leaves_cooldown_null_for_plain_upstream_429() {
+        let row = json!({
+            "id": "log_429_plain",
+            "request_id": "req_429_plain",
+            "created_at": "2026-12-23T10:00:00.000Z",
+            "status": 429,
+            "error_code": "rate_limit_error",
+        });
+        let attempt = json!({
+            "request_id": "req_429_plain",
+            "attempt_no": 1,
+            "upstream_status": 429,
+            "error_scope": "upstream",
+            "action": "stop",
+            "error_details_json": json!({
+                "upstream_status": 429,
+                "upstream_type": "rate_limit_error",
+            }).to_string(),
+        });
+        let hydrated = to_usage_log_row(&row, &Names::default(), Vec::new(), &[], &[&attempt]);
+        assert!(hydrated["cooldown"].is_null());
     }
 }

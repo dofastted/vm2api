@@ -166,7 +166,6 @@ pub(super) async fn api_key_scope_enforces_owner_id_allowed_models_and_key_bound
         key
     };
 
-    // 1. Disallowed model MUST be rejected by scheduler scope with 0 upstream hits.
     let mut ctx_bad_model = sample_unified_stream_ctx("req-scope-model", "claude-opus-4-6");
     ctx_bad_model.api_key = make_scoped_key();
     let bad_model_res = runner.execute_unified(ctx_bad_model).await;
@@ -184,7 +183,6 @@ pub(super) async fn api_key_scope_enforces_owner_id_allowed_models_and_key_bound
     assert_eq!(h_other.load(Ordering::SeqCst), 0);
     assert_eq!(h_own.load(Ordering::SeqCst), 0);
 
-    // 2. Forged `x-vm2api-pool` outside `allowed_pool_ids` MUST NOT escape key-bound default pool.
     let scoped_key = make_scoped_key();
     let (bind_mode, default_pool, allowed_pools) =
         scoped_key.resolve_scheduler_pool_scope(&CompactString::const_new("pool-forged-by-header"));
@@ -202,8 +200,6 @@ pub(super) async fn api_key_scope_enforces_owner_id_allowed_models_and_key_bound
     );
     match runner.execute_unified(ctx_forged).await {
         Ok(UnifiedExecutionOutcome::Stream(resp_forged)) => {
-            // `execute_unified` clamps forged `x-vm2api-pool` back to key-bound `__virtual_claude__`
-            // and strict tenant owner `tenant-42`, never touching `ep-other` (`tenant-99`).
             assert_eq!(
                 resp_forged.selected_node.as_deref(),
                 Some("api_endpoint:ep-own")
@@ -219,8 +215,6 @@ pub(super) async fn api_key_scope_enforces_owner_id_allowed_models_and_key_bound
     }
     assert_eq!(h_other.load(Ordering::SeqCst), 0);
 
-    // 3. Valid request uses key-bound default_pool_id + strict owner_id="tenant-42":
-    //    MUST skip higher-tier `ep-other` (tenant-99) and route to `ep-own` (tenant-42)!
     let hits_own_before = h_own.load(Ordering::SeqCst);
     let mut ctx_ok = sample_unified_stream_ctx("req-scope-ok", "claude-sonnet-4-6");
     ctx_ok.api_key = make_scoped_key();
@@ -363,7 +357,6 @@ pub(super) async fn solution_a_headless_two_projects_run_concurrently_without_se
         br#"{"model":"claude-sonnet-4-6","stream":true,"system":[{"type":"text","text":"AlterDo AGENTS.md Project Alpha\nToday's date is 2026-12-07\n<system-reminder>t2 changed</system-reminder>"}],"tools":[{"name":"read_file","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"What did we do so far?"},{"role":"assistant","content":"Done."},{"role":"user","content":"Next step?"}]}"#,
     );
 
-    // 1. Start Project A Turn 1 and hold it in flight so its SessionGate is active.
     let out_a1 = runner
         .execute_unified(sample_unified_ctx("req-a1", proj_a_t1, HeaderMap::new()))
         .await
@@ -375,7 +368,6 @@ pub(super) async fn solution_a_headless_two_projects_run_concurrently_without_se
     let _ = resp_a1.body_rx.recv().await.expect("first chunk for A1");
     assert_eq!(engine.health().active_leases, 1);
 
-    // 2. While Project A Turn 1 is still active, Project B Turn 1 MUST NOT block on Project A's SessionGate!
     let out_b1 = tokio::time::timeout(
         Duration::from_millis(1000),
         runner.execute_unified(sample_unified_ctx("req-b1", proj_b_t1, HeaderMap::new())),
@@ -388,13 +380,11 @@ pub(super) async fn solution_a_headless_two_projects_run_concurrently_without_se
     };
     let _ = collect_rx_bytes(resp_b1.body_rx).await;
 
-    // 3. Release Project A Turn 1 and wait for leases to drain to 0.
     release_a1.notify_one();
     let _ = collect_rx_bytes(resp_a1.body_rx).await;
     wait_until_zero_leases(&engine, 1000).await;
     assert_eq!(engine.health().active_leases, 0);
 
-    // 4. Project A Turn 2 MUST stick to the exact same L1 sticky node!
     let out_a2 = runner
         .execute_unified(sample_unified_ctx("req-a2", proj_a_t2, HeaderMap::new()))
         .await
@@ -422,7 +412,6 @@ pub(super) async fn c4_remote_image_materialization_validates_png_dimensions_and
         RoutingFacts, WireProtocol,
     };
 
-    // Construct a minimal valid 2x3 PNG header (8-byte sig + IHDR chunk)
     let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     png_bytes.extend_from_slice(&13u32.to_be_bytes());
     png_bytes.extend_from_slice(b"IHDR");
@@ -435,7 +424,6 @@ pub(super) async fn c4_remote_image_materialization_validates_png_dimensions_and
     assert_eq!((meta.width, meta.height), (2, 3));
     assert!(validate_image_dimensions(&png_bytes, 2).is_err());
 
-    // Serve PNG over local HTTP and materialize a remote `MediaSource::Url`
     let served = png_bytes.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -482,6 +470,7 @@ pub(super) async fn c4_remote_image_materialization_validates_png_dimensions_and
             citations: None,
             video_metadata: None,
             media_resolution: None,
+            media_options: None,
         }),
         block_boundary: true,
         cache_ttl: None,
@@ -491,7 +480,6 @@ pub(super) async fn c4_remote_image_materialization_validates_png_dimensions_and
     });
 
     let client = reqwest::Client::new();
-    // Default `RemoteImageMaterializeOptions` (`block_private_ips: true`) MUST reject loopback/private SSRF!
     let ssrf_err = materialize_remote_image_sources(
         &mut req,
         &client,
@@ -527,7 +515,6 @@ pub(super) async fn c4_remote_image_materialization_validates_png_dimensions_and
 
     srv.abort();
 
-    // Verify `build_gemini_waf_config_from_routing` reads production `routing.json` Gemini WAF knobs!
     let routing_json = serde_json::json!({
         "compatibility": {
             "craggemini_persona_preset": "zero",
@@ -573,8 +560,6 @@ pub(super) fn wave3_gemini_cross_pool_routing_and_nano_banana_2() {
     };
     let empty_routing = serde_json::json!({});
 
-    // #70 B2 fix: Gemini wire endpoint calling `claude-sonnet-4-6` with a generic key MUST
-    // classify as `ModelFamily::Claude` (`__virtual_claude__`), NEVER leaking into `GeminiEnv`!
     assert_eq!(
         classify_model_family_for_request(
             &gem_claude_ep,
@@ -585,8 +570,6 @@ pub(super) fn wave3_gemini_cross_pool_routing_and_nano_banana_2() {
         ),
         Some((ModelFamily::Claude, "__virtual_claude__"))
     );
-    // Even on a `group_type == "gemini"` key, bare `claude-*` and `gpt-*`/`codex*`/`o1..o4`
-    // MUST stay on their true family (NEVER silently redirected into `__virtual_gemini__`)!
     assert_eq!(
         classify_model_family_for_request(
             &InboundEndpointKind::AnthropicMessages,
@@ -618,7 +601,6 @@ pub(super) fn wave3_gemini_cross_pool_routing_and_nano_banana_2() {
             "expected {openai_model} on group_type=gemini to stay on ModelFamily::Openai"
         );
     }
-    // Legacy `ag-claude-*` must be strictly rejected (`None`).
     assert_eq!(
         classify_model_family_for_request(
             &InboundEndpointKind::AnthropicMessages,
@@ -629,7 +611,6 @@ pub(super) fn wave3_gemini_cross_pool_routing_and_nano_banana_2() {
         ),
         None
     );
-    // Explicit `anti-claude-*`, `ag-gpt-*`, `nano-banana-2`, and `gemini-*` route into `GeminiEnv`.
     for model in [
         "anti-claude-sonnet-4-6",
         "ag-gpt-oss-120b-medium",
@@ -869,8 +850,6 @@ pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_an
         .unwrap(),
     );
 
-    // 1) `category = "api"` key routes directly to `__virtual_api__` (`ep_api_1`), AND
-    //    ignores a spoofed `x-vm2api-pool: pool_vip` header!
     let mut spoof_headers = HeaderMap::new();
     spoof_headers.insert("x-vm2api-pool", HeaderValue::from_static("pool_vip"));
     let api_only_key = ApiKeyAuthRecord {
@@ -905,7 +884,6 @@ pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_an
     assert_eq!(resp_api.status, StatusCode::OK);
     assert_eq!(hits.lock().unwrap().as_slice(), &["ep_api_1"]);
 
-    // 2) Master session CAN select `x-vm2api-pool: pool_vip`
     let master_key = ApiKeyAuthRecord {
         id: CompactString::const_new("__master__"),
         role: CompactString::const_new("master"),
@@ -932,7 +910,6 @@ pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_an
     assert_eq!(resp_master.status, StatusCode::OK);
     assert_eq!(hits.lock().unwrap().as_slice(), &["ep_api_1", "ep_vip"]);
 
-    // 3) `group_type = "openai"` rejects Claude (`key_group_mismatch`) & native Gemini (`gemini_key_required`)
     let openai_key = ApiKeyAuthRecord {
         id: CompactString::const_new("key_oai_only"),
         role: CompactString::const_new("user"),
@@ -1026,8 +1003,6 @@ pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_an
     let compact_req_json: Value = serde_json::from_slice(&resp_compact_req.body).unwrap();
     assert_eq!(compact_req_json["error"]["code"], "gemini_key_required");
 
-    // 4) `permission_tier = "resource"` pinned ONLY to `vm1` (`allowed_gemini_envs = []`, `group_type = "all"`)
-    //    MUST NOT escalate onto platform `gemini_env:gem1` (`allowed_node_keys = ["__no_eligible_node__"]` -> 503)!
     let vm_only_resource = ApiKeyAuthRecord {
         id: CompactString::const_new("key_res_vm_only"),
         role: CompactString::const_new("user"),
@@ -1200,7 +1175,6 @@ pub(super) async fn execute_unified_wires_exit_id_to_suppress_shared_proxy_poiso
     use scheduler_proto::{ApiKeyScope, ReleaseOutcome, ReleaseRequest};
     use serde_json::json;
 
-    // 1. Unit assertions for `parse_vm_runtime_record` + credential-free `exit_id()`.
     let parsed = gateway_store::parse_vm_runtime_record(
         Path::new("/tmp/vm2api-exit-id-test"),
         &json!({
@@ -1238,7 +1212,6 @@ pub(super) async fn execute_unified_wires_exit_id_to_suppress_shared_proxy_poiso
     };
     assert_eq!(ep.exit_id().as_deref(), Some("socks5://[2001:db8::1]:1080"));
 
-    // 2. End-to-end 3-node failover through real `FailoverRunner::execute_unified` + `SchedulerEngine`.
     for (case_name, proxy_ids, expect_third_hit) in [
         ("shared_exit", ["px-shared", "px-shared", "px-other"], true),
         ("distinct_exit", ["px-a", "px-b", "px-c"], false),
@@ -1339,7 +1312,6 @@ pub(super) async fn execute_unified_wires_exit_id_to_suppress_shared_proxy_poiso
             ..Default::default()
         });
 
-        // Warm up Provider::Google so `poison_tracker` treats the provider as healthy.
         let warm = engine
             .acquire(AcquireRequest {
                 request_id: CompactString::const_new("req_warm"),
@@ -1498,8 +1470,6 @@ pub(super) async fn execute_unified_wires_exit_id_to_suppress_shared_proxy_poiso
 }
 
 pub(super) async fn failover_runner_wires_model_gated_and_continuing_node_keys() {
-    // 1. Static `model_denied_until` + `continuing_node_keys` on `claude_vm:vm1` -> skips vm1
-    //    for denied model `claude-sonnet-4-6` and lands on healthy `claude_vm:vm2`.
     let sock1 = unique_uds_path("mg-vm1");
     let sock2 = unique_uds_path("mg-vm2");
     let l1 = UnixListener::bind(&sock1.0).expect("bind vm1 uds");
@@ -1697,7 +1667,6 @@ pub(super) async fn failover_runner_wires_model_gated_and_continuing_node_keys()
     assert_eq!(h_vm1.load(Ordering::SeqCst), 0);
     assert_eq!(h_vm2.load(Ordering::SeqCst), 1);
 
-    // 2. Runtime upstream model-gate 404 on ep1 excludes ep1 on hop 2 and fails over to ep2.
     let h_ep1 = Arc::new(AtomicUsize::new(0));
     let h_ep2 = Arc::new(AtomicUsize::new(0));
     let (url_ep1, t_ep1) = spawn_mock_http_endpoint(
@@ -1780,11 +1749,6 @@ pub(super) async fn unified_cross_platform_group_type_and_strict_pool_isolation_
     use http::{HeaderMap, StatusCode};
     use serde_json::{Value, json};
 
-    // Build a realistic fleet containing:
-    // - Disabled/banned Gemini envs in `__virtual_gemini__` and `pool_gemini_only` (reproducing PH24)
-    // - Healthy OpenAI `api_endpoint` / `codex_vm` nodes in `__virtual_codex__` and `pool_openai_only`
-    // - Healthy Anthropic `claude_vm` in `__virtual_claude__` and `pool_claude_only`
-    // - Healthy Gemini `gemini_env` in `pool_gemini_only`
     let ep_oai_hits = Arc::new(AtomicUsize::new(0));
     let (ep_oai_url, ep_oai_task) = spawn_mock_http_endpoint(
         StatusCode::OK,
@@ -2046,9 +2010,6 @@ pub(super) async fn unified_cross_platform_group_type_and_strict_pool_isolation_
         device_id: None,
     };
 
-    // 1. PH24 exact repro: `group_type="gemini"` calling `/v1/responses` (`gpt-6.3-astra`),
-    //    `/v1/chat/completions` (`gpt-5.4`), and `/v1/messages` (`claude-sonnet-4-6`) MUST all
-    //    return `403 key_group_mismatch` BEFORE hitting the scheduler (never `503 pool_exhausted`!).
     let gemini_key = ApiKeyAuthRecord {
         id: CompactString::const_new("key_c6df16c5415f"),
         role: CompactString::const_new("user"),
@@ -2091,8 +2052,6 @@ pub(super) async fn unified_cross_platform_group_type_and_strict_pool_isolation_
         assert_eq!(v["error"]["code"], "key_group_mismatch", "{rid}: {v}");
     }
 
-    // 2. `group_type="anthropic"` calling OpenAI (`/v1/responses`, `/v1/chat/completions`) and
-    //    Gemini (`/v1beta/...`, `/v1/responses` with `gemini-*`) -> 403.
     let anthropic_key = ApiKeyAuthRecord {
         id: CompactString::const_new("key_anth_only"),
         role: CompactString::const_new("user"),
@@ -2156,8 +2115,6 @@ pub(super) async fn unified_cross_platform_group_type_and_strict_pool_isolation_
     let v_anth_v1beta: Value = serde_json::from_slice(&resp_anth_v1beta.body).unwrap();
     assert_eq!(v_anth_v1beta["error"]["status"], "PERMISSION_DENIED");
 
-    // 3. `group_type="openai"` calling Anthropic (`/v1/messages`) and Gemini (`/v1/responses`
-    //    with `gemini-*`, `/v1beta/...`) -> 403.
     let openai_key = ApiKeyAuthRecord {
         id: CompactString::const_new("key_oai_only_2"),
         role: CompactString::const_new("user"),
@@ -2194,8 +2151,6 @@ pub(super) async fn unified_cross_platform_group_type_and_strict_pool_isolation_
         assert_eq!(v["error"]["code"], "key_group_mismatch", "{rid}: {v}");
     }
 
-    // 4. `category="api"` + `group_type="gemini"` calling `/v1/responses` with a custom unrecognized
-    //    model (`ModelFamily::Other` -> effective `Openai`) MUST still be rejected with 403 `key_group_mismatch`.
     let api_gemini_key = ApiKeyAuthRecord {
         id: CompactString::const_new("key_api_gem"),
         role: CompactString::const_new("user"),
@@ -2227,8 +2182,6 @@ pub(super) async fn unified_cross_platform_group_type_and_strict_pool_isolation_
     let v_api_gem: Value = serde_json::from_slice(&resp_api_gem.body).unwrap();
     assert_eq!(v_api_gem["error"]["code"], "key_group_mismatch");
 
-    // 5. `strict_pool` bound to `pool_gemini_only` calling `/v1/responses` (`gpt-6.3-astra`) ->
-    //    403 `pool_unavailable` BEFORE hitting the scheduler (NOT `503 pool_exhausted`!).
     let strict_gem_pool_key = ApiKeyAuthRecord {
         id: CompactString::const_new("key_strict_gem"),
         role: CompactString::const_new("user"),
@@ -2258,9 +2211,6 @@ pub(super) async fn unified_cross_platform_group_type_and_strict_pool_isolation_
     let v_strict_gem: Value = serde_json::from_slice(&resp_strict_gem.body).unwrap();
     assert_eq!(v_strict_gem["error"]["code"], "pool_unavailable");
 
-    // 6. `strict_pool` bound to `pool_openai_only` WITH stale `group_type="gemini"` calling
-    //    `/v1/responses` (`gpt-6.3-astra`) MUST succeed on `ep_oai` (never hijacked to Gemini!),
-    //    and calling `/v1/messages` (`claude-sonnet-4-6`) or `/v1beta/...` MUST fail fast with 403!
     let strict_oai_stale_gem = ApiKeyAuthRecord {
         id: CompactString::const_new("key_strict_oai_stale_gem"),
         role: CompactString::const_new("user"),
@@ -2358,8 +2308,6 @@ pub(super) async fn unified_cross_platform_group_type_and_strict_pool_isolation_
     let v_strict_oai_gem: Value = serde_json::from_slice(&resp_strict_oai_gem.body).unwrap();
     assert_eq!(v_strict_oai_gem["error"]["status"], "PERMISSION_DENIED");
 
-    // 7. `group_type="all"` resolves each protocol to its matching virtual pool (verifying
-    //    `__virtual_codex__` / `__virtual_claude__` / `__virtual_gemini__` via classifier).
     let all_key = ApiKeyAuthRecord {
         id: CompactString::const_new("key_all"),
         role: CompactString::const_new("user"),
@@ -2402,7 +2350,6 @@ pub(super) async fn unified_cross_platform_group_type_and_strict_pool_isolation_
     ep_oai_task.abort();
 }
 
-/// A mock upstream account: answers `status` (0 = not before it changes), keeps every body it got.
 struct SealedUpstream {
     url: String,
     status: Arc<std::sync::atomic::AtomicU16>,
@@ -2410,7 +2357,6 @@ struct SealedUpstream {
 }
 
 impl SealedUpstream {
-    /// `issues` are the output items of every successful turn.
     async fn spawn(issues: Vec<serde_json::Value>) -> Self {
         use serde_json::json;
         let status = Arc::new(std::sync::atomic::AtomicU16::new(200));
@@ -2483,7 +2429,6 @@ impl SealedUpstream {
         self.status.store(status, Ordering::SeqCst);
     }
 
-    /// `(requests, requests holding text)` so far.
     fn got(&self, text: &str) -> (usize, usize) {
         let seen = self.seen.lock().unwrap();
         let holding = seen.iter().filter(|body| body.contains(text)).count();
@@ -2501,8 +2446,6 @@ impl SealedUpstream {
     }
 }
 
-/// Two accounts behind one gateway, `a` preferred. Ownership records are process-wide, so each test
-/// has a `tag` of its own.
 struct SealedRig {
     tag: String,
     model: &'static str,
@@ -2514,9 +2457,6 @@ struct SealedRig {
 }
 
 impl SealedRig {
-    /// `direct` = API endpoint protocol; `None` = Codex OAuth slots. `edit` changes the topology,
-    /// plus `sticky` (bindings a restart brought back), `routing` and `accounts`. `b` answers with
-    /// `issues`.
     async fn new(
         tag: &str,
         direct: Option<&str>,
@@ -2641,7 +2581,6 @@ impl SealedRig {
         }
     }
 
-    /// What the client gets: the status, and the body or the scheduler's verdict.
     async fn send(
         &self,
         key: &ApiKeyAuthRecord,
@@ -2678,7 +2617,6 @@ impl SealedRig {
                 String::from_utf8_lossy(&resp.body).into_owned(),
             ),
             Ok(_) => panic!("unexpected outcome"),
-            // The status the HTTP layer gives a scheduler refusal.
             Err(GatewayError::Schedule(err)) => {
                 let busy = crate::unified::schedule_busy_retry_after(&err).is_some();
                 (if busy { 429 } else { 503 }, format!("scheduler: {err:?}"))
@@ -2688,7 +2626,6 @@ impl SealedRig {
     }
 }
 
-/// Histories holding ciphertext that cannot be taken out: `(kind, ciphertext, items)`.
 fn sealed_histories(tag: &str) -> Vec<(&'static str, String, Vec<serde_json::Value>)> {
     use serde_json::json;
     let output = |kind: &str, blob: &str| {
@@ -2735,7 +2672,6 @@ fn sealed_histories(tag: &str) -> Vec<(&'static str, String, Vec<serde_json::Val
     .collect()
 }
 
-/// What went wrong, collected so that one run shows every case.
 struct SealedFaults(Vec<String>);
 
 impl SealedFaults {
@@ -2757,18 +2693,12 @@ fn is_sealed_refusal(got: &(u16, String)) -> bool {
     got.0 == 400 && got.1.contains("start a new conversation") && !got.1.contains("gAAAAA")
 }
 
-/// An account that is limited or failing keeps the sessions whose ciphertext only it can read: they
-/// get its real answer meanwhile, nothing goes to the other account, and they go on afterwards.
-/// Nobody recorded an issuer here, as after a gateway restart.
 pub(super) async fn codex_sealed_history_waits_for_its_account_and_then_goes_on() {
     use serde_json::json;
     let mut faults = SealedFaults(Vec::new());
-    // Overload is sent once more to the same account, then reaches clients as the pool-busy 429,
-    // like in any pool of one.
     for (failure, client, sends) in [(429u16, 429u16, 1), (500, 500, 1), (503, 429, 2)] {
         for rebuilt in [false, true] {
             for (kind, blob, history) in sealed_histories(&format!("wait-{failure}-{rebuilt}")) {
-                // The rebuilt shape carries no ciphertext but arguments and compactions.
                 if rebuilt && !matches!(kind, "argument" | "compaction") {
                     continue;
                 }
@@ -2792,7 +2722,6 @@ pub(super) async fn codex_sealed_history_waits_for_its_account_and_then_goes_on(
                 let sent = asked == (1 + sends, 1 + sends);
                 faults.check(&rig, "failing", got.0 == client && sent, &got);
                 if failure == 429 {
-                    // Cooling: the scheduler lets one probe through, then asks nobody.
                     let got = rig.send(&key, "s", &history).await;
                     let probed = rig.a.got(&blob) == (3, 3);
                     faults.check(&rig, "probe", got.0 == 429 && probed, &got);
@@ -2800,7 +2729,6 @@ pub(super) async fn codex_sealed_history_waits_for_its_account_and_then_goes_on(
                     let got = rig.send(&key, "s", &history).await;
                     let quiet = rig.a.got(&blob) == (3, 3);
                     faults.check(&rig, "cooling", got.0 == 429 && quiet, &got);
-                    // A conversation without ciphertext still moves to the healthy account.
                     let quiet = rig.b.got("") == (0, 0);
                     let got = rig.send(&key, "fresh", &[]).await;
                     let moved = got.0 == 200 && rig.b.got("") == (1, 1);
@@ -2815,7 +2743,6 @@ pub(super) async fn codex_sealed_history_waits_for_its_account_and_then_goes_on(
                 let sent = rig.a.last_input();
                 let same = rebuilt || history.iter().all(|item| sent.contains(item));
                 faults.check(&rig, "recovered", got.0 == 200 && once && same, &got);
-                // The conversation grows, with ciphertext nobody has a record of either.
                 let (_, more, items) = sealed_histories(&format!("{tag}-more"))
                     .into_iter()
                     .find(|(other, ..)| *other == kind)
@@ -2832,8 +2759,6 @@ pub(super) async fn codex_sealed_history_waits_for_its_account_and_then_goes_on(
     faults.none();
 }
 
-/// Nobody knows whose ciphertext it is, and the account it goes to first turns it down: that is the
-/// answer, the next account does not get it as well, and the first one keeps the conversation.
 pub(super) async fn codex_sealed_history_of_unknown_origin_goes_to_one_account_only() {
     let mut faults = SealedFaults(Vec::new());
     for (failure, client, sends) in [(429u16, 429u16, 1), (500, 500, 1), (503, 429, 2)] {
@@ -2854,8 +2779,6 @@ pub(super) async fn codex_sealed_history_of_unknown_origin_goes_to_one_account_o
     faults.none();
 }
 
-/// The upstream issues the ciphertext here. The scheduler prefers `a`, the conversation lives on
-/// `b`, and keeps doing so while `b` is limited or full.
 pub(super) async fn codex_sealed_history_stays_with_the_account_that_issued_it() {
     use serde_json::json;
     let mut faults = SealedFaults(Vec::new());
@@ -2879,7 +2802,6 @@ pub(super) async fn codex_sealed_history_stays_with_the_account_that_issued_it()
         .as_object_mut()
         .unwrap()
         .remove("encrypted_function_args");
-    // Neither the session ID nor the label is what decides.
     for (turn, (session, items)) in [("s", &history), ("s", &bare), ("other", &bare)]
         .into_iter()
         .enumerate()
@@ -2920,7 +2842,6 @@ pub(super) async fn codex_sealed_history_stays_with_the_account_that_issued_it()
     faults.none();
 }
 
-/// Ownership records are gone after a restart, the scheduler's bindings are not.
 pub(super) async fn codex_sealed_history_finds_its_account_after_a_restart() {
     use serde_json::json;
     let mut faults = SealedFaults(Vec::new());
@@ -2940,7 +2861,6 @@ pub(super) async fn codex_sealed_history_finds_its_account_after_a_restart() {
             let rig = SealedRig::new(&tag, None, restored, vec![]).await;
             let key = rig.key();
             if kind == "argument" {
-                // The label is lost as well, only the tool list tells.
                 history[0]
                     .as_object_mut()
                     .unwrap()
@@ -2972,7 +2892,6 @@ pub(super) async fn codex_sealed_history_finds_its_account_after_a_restart() {
     faults.none();
 }
 
-/// The account that has to serve is no way around what the key may use.
 pub(super) async fn codex_sealed_history_opens_no_account_the_key_may_not_use() {
     use gateway_proto::wire::openai_responses::record_codex_encrypted_content_owner;
     use serde_json::{Value, json};
@@ -3048,7 +2967,6 @@ pub(super) async fn codex_sealed_history_opens_no_account_the_key_may_not_use() 
         faults.check(&rig, "without ciphertext", served, &got);
     }
 
-    // Ciphertext of two accounts: neither may have it all.
     let tag = "denied-two-owners";
     let rig = SealedRig::new(tag, None, |_| {}, vec![]).await;
     let mut both = Vec::new();
@@ -3061,10 +2979,7 @@ pub(super) async fn codex_sealed_history_opens_no_account_the_key_may_not_use() 
     let quiet = rig.a.got("") == (0, 0) && rig.b.got("") == (0, 0);
     faults.check(&rig, "two owners", is_sealed_refusal(&got) && quiet, &got);
 
-    // Bindings carry no key. Another key's conversation under the same ID, on an account this key
-    // may not use, neither attracts this one nor gets in its way.
     let rig = SealedRig::new("same-id", None, |_| {}, vec![]).await;
-    // A lone message without tools counts as a side call, which binds nothing.
     let said = json!({"type": "message", "role": "assistant",
         "content": [{"type": "output_text", "text": "hi"}]});
     let got = rig.send(&rig.key(), "s", &[said]).await;
@@ -3083,7 +2998,6 @@ pub(super) async fn codex_sealed_history_opens_no_account_the_key_may_not_use() 
         faults.check(&rig, "second key", ok && rig.a.got("").0 == 1, &got);
     }
 
-    // A key for every account is not held to the pools it is bound to: this one only has `a`.
     let a_only = |cfg: &mut Value| {
         cfg["pools"][1]["members"][0] = cfg["pools"][0]["members"][0].clone();
     };
@@ -3095,8 +3009,6 @@ pub(super) async fn codex_sealed_history_opens_no_account_the_key_may_not_use() 
     let ok = got.0 == 200 && rig.b.got(&blob) == (1, 1) && rig.a.got("") == (0, 0);
     faults.check(&rig, "own account", ok, &got);
 
-    // Two slots of one workspace: either may have it, and the limited one is left alone. The
-    // scheduler knows a mapped model by the name it is mapped to.
     for model in ["gpt-5.4", "codex-auto-review"] {
         let tag = format!("team-{model}");
         let team = |cfg: &mut Value| cfg["accounts"] = json!({"a": "acct-team", "b": "acct-team"});
@@ -3118,7 +3030,6 @@ pub(super) async fn codex_sealed_history_opens_no_account_the_key_may_not_use() 
     faults.none();
 }
 
-/// An API endpoint is an account of its own, in both shapes it can be called in.
 pub(super) async fn openai_api_direct_gets_no_ciphertext_of_another_account() {
     use gateway_proto::wire::openai_responses::record_codex_encrypted_content_owner;
     use serde_json::json;
@@ -3134,7 +3045,6 @@ pub(super) async fn openai_api_direct_gets_no_ciphertext_of_another_account() {
             for label in ["labelled", "label gone"] {
                 let got = rig.send(&key, &format!("{kind}-{label}"), &history).await;
                 let clean = rig.a.got(&blob).1 == 0 && rig.b.got("") == (0, 0);
-                // Whatever else holds ciphertext is taken out of the rebuilt request.
                 let ok = if kind == "argument" {
                     is_sealed_refusal(&got) && rig.a.got("").0 == asked
                 } else {
@@ -3148,7 +3058,6 @@ pub(super) async fn openai_api_direct_gets_no_ciphertext_of_another_account() {
                     .remove("encrypted_function_args");
             }
         }
-        // Plain arguments and its own ciphertext go out as they are.
         let plain = json!({"type": "function_call", "call_id": "call_1", "name": "send_message",
             "arguments": r#"{ "message":"gone fishing" }"#, "encrypted_function_args": []});
         let result = json!({"type": "function_call_output", "call_id": "call_1", "output": "ok"});
@@ -3164,7 +3073,6 @@ pub(super) async fn openai_api_direct_gets_no_ciphertext_of_another_account() {
         record_codex_encrypted_content_owner(&own, &format!("{tag}-a"));
         let got = rig.send(&key, "own", &history).await;
         faults.check(&rig, "own", got.0 == 200 && rig.a.got(&own).1 == 1, &got);
-        // Unknown: goes to the endpoint it went to first, limited or not.
         let (_, unknown, history) = sealed("unknown").remove(0);
         for (step, status, client) in [
             ("first", 200, 200),
@@ -3183,9 +3091,6 @@ pub(super) async fn openai_api_direct_gets_no_ciphertext_of_another_account() {
     faults.none();
 }
 
-/// A session named the ciphertext once, on the account it went to first, and then lost the label and
-/// the tool declaration. Nobody recorded an issuer. What that session said still counts for it, on
-/// every way out, and for nobody else sending the same words.
 pub(super) async fn codex_sealed_argument_stays_known_to_its_session_without_the_label() {
     use gateway_proto::wire::openai_responses::codex_ciphertext_claim;
     use serde_json::json;
@@ -3201,7 +3106,6 @@ pub(super) async fn codex_sealed_argument_stays_known_to_its_session_without_the
                 &tag,
                 None,
                 |cfg| {
-                    // The first turn names its account by pool; weights differ between node types.
                     let mut first = cfg["pools"][0].clone();
                     first["id"] = json!("pool-a");
                     first["members"].as_array_mut().unwrap().truncate(1);
@@ -3251,12 +3155,10 @@ pub(super) async fn codex_sealed_argument_stays_known_to_its_session_without_the
             let first = key("one", "pool-a");
             check("marked", rig.send(&first, "s", &marked).await, 200, 1, 0);
             let owner = key("one", "both");
-            // The key is moved to a pool without that account.
             let moved = key("one", "pool-b");
             for turn in ["moved", "moved again"] {
                 check(turn, rig.send(&moved, "s", &bare).await, 400, 1, 0);
             }
-            // Nor does calling it plain afterwards undo what was said.
             let mut plain = bare.clone();
             plain[0]["encrypted_function_args"] = json!([]);
             check(
@@ -3267,13 +3169,11 @@ pub(super) async fn codex_sealed_argument_stays_known_to_its_session_without_the
                 0,
             );
             check("own account", rig.send(&owner, "s", &bare).await, 200, 2, 0);
-            // The limited account's own answer, not another account.
             rig.a.answers(429);
             check("limited", rig.send(&owner, "s", &bare).await, 429, 3, 0);
             rig.a.answers(200);
             rig.clock.advance_ms(3_600_000);
             check("back", rig.send(&owner, "s", &bare).await, 200, 4, 0);
-            // The same words of another session and of another key are just words.
             check(
                 "other session",
                 rig.send(&moved, "t", &bare).await,
@@ -3290,6 +3190,83 @@ pub(super) async fn codex_sealed_argument_stays_known_to_its_session_without_the
                 2,
             );
             check("still there", rig.send(&owner, "s", &bare).await, 200, 5, 2);
+        }
+    }
+    faults.none();
+}
+
+pub(super) async fn codex_sealed_history_survives_single_node_queue_wait_on_home_account() {
+    use serde_json::json;
+    let mut faults = SealedFaults(Vec::new());
+    for policy in ["wait_then_spill", "strict"] {
+        for (kind, blob, history) in sealed_histories(&format!("qwait-{policy}")) {
+            let tag = format!("qwait-{policy}-{}", kind.replace(' ', "-"));
+            let rig = SealedRig::new(
+                &tag,
+                None,
+                |cfg| {
+                    cfg["nodes"][0]["capacity"] = json!({"max_concurrency": 1});
+                    cfg["pools"][0]["session_overflow_policy"] = json!(policy);
+                    cfg["pools"][0]["session_busy_wait_ms"] = json!(5_000);
+                },
+                vec![],
+            )
+            .await;
+            let key = rig.key();
+
+            let said = json!({"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": "hi"}]});
+            let got = rig.send(&key, "s", std::slice::from_ref(&said)).await;
+            let bound_after_t1 = rig
+                .engine
+                .query_sticky(&Default::default())
+                .bindings
+                .iter()
+                .any(|b| b.node_key == format!("codex_vm:{tag}-a") && !b.stood_in);
+            faults.check(
+                &rig,
+                "turn 1 bind",
+                got.0 == 200 && rig.a.got("") == (1, 1) && bound_after_t1,
+                &got,
+            );
+
+            let key_a_only = ApiKeyAuthRecord {
+                allowed_vms: vec![format!("{tag}-a").into()],
+                ..key.clone()
+            };
+            rig.a.answers(0);
+            let blocker = rig.send(&key_a_only, "blocker", &[]);
+            let queued_turn = async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while rig.a.got("").0 < 2 {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "{tag}: blocker never reached a (a={:?}, b={:?})",
+                        rig.a.got(""),
+                        rig.b.got("")
+                    );
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                let t2 = rig.send(&key, "s", std::slice::from_ref(&said));
+                let wake = async {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    rig.a.answers(200);
+                };
+                let (got, ()) = tokio::join!(t2, wake);
+                got
+            };
+            let (blk_got, got2) = tokio::join!(blocker, queued_turn);
+            faults.check(&rig, "blocker", blk_got.0 == 200, &blk_got);
+            faults.check(
+                &rig,
+                "turn 2 after wait",
+                got2.0 == 200 && rig.a.got("").0 == 3 && rig.b.got("") == (0, 0),
+                &got2,
+            );
+
+            let got3 = rig.send(&key, "s", &history).await;
+            let ok3 = got3.0 == 200 && rig.a.got(&blob) == (4, 1) && rig.b.got("") == (0, 0);
+            faults.check(&rig, "turn 3 sealed on home", ok3, &got3);
         }
     }
     faults.none();

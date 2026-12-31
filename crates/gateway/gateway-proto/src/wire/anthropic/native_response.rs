@@ -152,10 +152,15 @@ fn record_message_signature_owners(msg: &Value, origin_account_id: Option<&str>)
     }
 }
 
-fn restore_json_strings_in_place(val: &mut Value, id_map: &gateway_ir::AttemptIdMap) -> bool {
+fn restore_json_strings_in_place(
+    val: &mut Value,
+    id_map: &gateway_ir::AttemptIdMap,
+    force_win_forward_slash: bool,
+) -> bool {
     match val {
         Value::String(s) => {
-            let restored = id_map.restore_virtual_paths_in_text(s);
+            let restored =
+                id_map.restore_virtual_paths_in_text_with_style(s, force_win_forward_slash);
             let restored = id_map.restore_git_shas_in_text(&restored);
             let restored = id_map.restore_brand_aliases_in_text(&restored);
             if restored != *s {
@@ -168,14 +173,14 @@ fn restore_json_strings_in_place(val: &mut Value, id_map: &gateway_ir::AttemptId
         Value::Array(arr) => {
             let mut changed = false;
             for item in arr {
-                changed |= restore_json_strings_in_place(item, id_map);
+                changed |= restore_json_strings_in_place(item, id_map, force_win_forward_slash);
             }
             changed
         }
         Value::Object(map) => {
             let mut changed = false;
             for v in map.values_mut() {
-                changed |= restore_json_strings_in_place(v, id_map);
+                changed |= restore_json_strings_in_place(v, id_map, force_win_forward_slash);
             }
             changed
         }
@@ -200,7 +205,7 @@ fn restore_text_paths_in_message(msg: &mut Value, id_map: &gateway_ir::AttemptId
         match btype {
             "text" => {
                 if let Some(Value::String(s)) = obj.get_mut("text") {
-                    let restored = id_map.restore_virtual_paths_in_text(s);
+                    let restored = id_map.restore_mapped_text_cow_for_response(s).into_owned();
                     let restored = id_map.restore_git_shas_in_text(&restored);
                     let restored = id_map.restore_brand_aliases_in_text(&restored);
                     if restored != *s {
@@ -211,7 +216,7 @@ fn restore_text_paths_in_message(msg: &mut Value, id_map: &gateway_ir::AttemptId
             }
             "thinking" => {
                 if let Some(Value::String(s)) = obj.get_mut("thinking") {
-                    let restored = id_map.restore_virtual_paths_in_text(s);
+                    let restored = id_map.restore_mapped_text_cow_for_response(s).into_owned();
                     let restored = id_map.restore_git_shas_in_text(&restored);
                     let restored = id_map.restore_brand_aliases_in_text(&restored);
                     if restored != *s {
@@ -221,8 +226,11 @@ fn restore_text_paths_in_message(msg: &mut Value, id_map: &gateway_ir::AttemptId
                 }
             }
             "tool_use" => {
+                let force_win_forward = obj.get("name").and_then(Value::as_str).is_some_and(|n| {
+                    gateway_ir::tool_prefers_win_forward_slash(id_map.to_client_tool_name(n))
+                });
                 if let Some(input) = obj.get_mut("input") {
-                    changed |= restore_json_strings_in_place(input, id_map);
+                    changed |= restore_json_strings_in_place(input, id_map, force_win_forward);
                 }
             }
             _ => {}
@@ -719,4 +727,117 @@ pub fn assemble_native_anthropic_message_from_sse_with_id_map(
         tool_name_restore,
         text_path_restore,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gateway_ir::AttemptIdMap;
+
+    #[test]
+    fn native_non_streaming_10_json_restores_full_text_and_embedded_json() {
+        let mut id_map = AttemptIdMap::new();
+        id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+        let upstream_text = concat!(
+            r#"cli-replay echo (turn 1, anthropic, model claude-sonnet-4-6): RG5288:10:json current /tmp/claude-501/-home-techacc-u3/工具/文件.txt with /home/techacc/中文/项目, /home/techacc-u2/项目, \\中文\项目, and JSON {"path":"/home/techacc/中文","quote":"\"","slash":"\\中文"}; also keep Japanese 日本語, emoji 🧪, combining é, and fullwidth punctuation：；（）"#
+        );
+        let upstream = serde_json::json!({
+            "id": "msg_test_native_10_json",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-6",
+            "content": [
+                {"type": "text", "text": upstream_text},
+                {"type": "thinking", "thinking": "thinking JSON {\"path\":\"/home/techacc/中文\"}"},
+                {"type": "tool_use", "id": "tool_1", "name": "read", "input": {"path": "/home/techacc/中文"}}
+            ],
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        });
+
+        let result =
+            build_native_message_result(upstream, None, None, None, None, None, Some(&id_map))
+                .expect("native response should restore");
+        let body: Value = serde_json::from_slice(&result.body_bytes).expect("valid response JSON");
+        let restored = body["content"][0]["text"].as_str().expect("text block");
+        assert_eq!(
+            restored,
+            concat!(
+                r#"cli-replay echo (turn 1, anthropic, model claude-sonnet-4-6): RG5288:10:json current /tmp/claude-501/-home-techacc-u3/工具/文件.txt with C:\Users\alice\中文\项目, /home/techacc-u2/项目, \\中文\项目, and JSON {"path":"C:\\Users\\alice\\中文","quote":"\"","slash":"\\中文"}; also keep Japanese 日本語, emoji 🧪, combining é, and fullwidth punctuation：；（）"#
+            )
+        );
+        let embedded = restored
+            .split_once("and JSON ")
+            .and_then(|(_, rest)| rest.split_once("; also keep"))
+            .map(|(json, _)| json)
+            .expect("embedded JSON fixture");
+        let parsed: Value = serde_json::from_str(embedded).expect("embedded JSON must parse");
+        assert_eq!(parsed["path"], r#"C:\Users\alice\中文"#);
+        assert_eq!(
+            body["content"][1]["thinking"],
+            r#"thinking JSON {"path":"C:\\Users\\alice\\中文"}"#
+        );
+        assert_eq!(
+            body["content"][2]["input"]["path"],
+            r#"C:\Users\alice\中文"#
+        );
+    }
+
+    #[test]
+    fn native_non_streaming_restores_bash_tool_forward_slash_and_other_tools_backslash() {
+        let mut id_map = AttemptIdMap::new();
+        id_map.record_path_mapping(r"C:\Users\alice", "/home/techacc");
+        id_map.record_path_mapping("D:", "/home/techacc/drives/d");
+        id_map.record_tool_name("Bash", "mcp__ext__Bash");
+
+        let upstream = serde_json::json!({
+            "id": "msg_test_5447_tools",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-6",
+            "content": [
+                {"type": "text", "text": r#"JSON {"path":"/home/techacc/中文/🧪/a.rs"}"#},
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cd /home/techacc/中文/🧪 && ls /home/techacc/drives/d/work/项目"}},
+                {"type": "tool_use", "id": "t2", "name": "Edit", "input": {"file_path": "/home/techacc/中文/🧪/src/main.rs", "old_string": "root = /home/techacc/中文/🧪"}},
+                {"type": "tool_use", "id": "t3", "name": "mcp__ext__Bash", "input": {"command": "cat /home/techacc/drives/d/work/项目/lib.rs"}},
+                {"type": "tool_use", "id": "t4", "name": "Read", "input": {"file_path": "/home/techacc/drives/d/work/项目/lib.rs"}}
+            ],
+            "stop_reason": "tool_use",
+            "stop_sequence": null,
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        });
+
+        let result =
+            build_native_message_result(upstream, None, None, None, None, None, Some(&id_map))
+                .expect("native response should restore");
+        let body: Value = serde_json::from_slice(&result.body_bytes).expect("valid response JSON");
+        let embedded = body["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("JSON ")
+            .unwrap();
+        let parsed: Value = serde_json::from_str(embedded).expect("embedded JSON valid");
+        assert_eq!(parsed["path"], r"C:\Users\alice\中文\🧪\a.rs");
+        assert_eq!(
+            body["content"][1]["input"]["command"],
+            "cd C:/Users/alice/中文/🧪 && ls D:/work/项目"
+        );
+        assert_eq!(
+            body["content"][2]["input"]["file_path"],
+            r"C:\Users\alice\中文\🧪\src\main.rs"
+        );
+        assert_eq!(
+            body["content"][2]["input"]["old_string"],
+            r"root = C:\Users\alice\中文\🧪"
+        );
+        assert_eq!(
+            body["content"][3]["input"]["command"],
+            "cat D:/work/项目/lib.rs"
+        );
+        assert_eq!(
+            body["content"][4]["input"]["file_path"],
+            r"D:\work\项目\lib.rs"
+        );
+    }
 }

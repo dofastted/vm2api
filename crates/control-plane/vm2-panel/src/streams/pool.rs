@@ -1,23 +1,3 @@
-//! `GET /api/panel/pool/stream` hub: port of `createPoolSeatStreamHub` (`pool-seat-stream.mjs:51-284`).
-//!
-//! One process-wide hub; a driver task runs only while at least one viewer is connected
-//! (`start()` / `stop()`), exactly like Node's timers:
-//!
-//! * on connect: an `event: proxy` frame right away (when a proxy pool exists), then an
-//!   `event: seats` frame from the shared single-flight snapshot fetch;
-//! * `notify_seat_change()` / `notify_proxy_change()` (PoolScheduler / ProxyPool `change`) arm a
-//!   250 ms throttle timer each;
-//! * every 1 s the seats are re-broadcast while the scheduler runtime has a live snapshot source;
-//! * every 15 s a hub-wide `: ping` goes to every viewer;
-//! * seat broadcasts never overlap: one requested while a fetch is in flight sets `seatsPending`
-//!   and runs once more after it (`broadcastSeats`).
-//!
-//! Admin/super viewers share one rendered payload per broadcast (`adminPayload`); tenants get a
-//! frame scoped to their visible slots through the 5-second per-tenant cache.
-//!
-//! Within one millisecond the driver runs every due timer first and only then completes the
-//! snapshot fetch, which is the order Node's goldens (mocked timers) record.
-
 use super::{SeatSnapshot, VisibleSlots, build_seat_frame};
 use crate::sse::{TENANT_VISIBLE_VM_CACHE_TTL_MS, VisibleSetCache, scope_by_visible};
 use crate::state::Clock;
@@ -36,26 +16,18 @@ use tokio::time::Instant;
 pub const SEAT_STREAM_THROTTLE_MS: u64 = 250;
 pub const SEAT_STREAM_POLL_MS: u64 = 1_000;
 pub const SEAT_STREAM_PING_MS: u64 = 15_000;
-/// Frames buffered for one viewer before it is treated as dead and disconnected (Node buffers
-/// without bound in the socket; see DIFFERENCES.md).
 pub const SUBSCRIBER_QUEUE: usize = 256;
 
 const PING: &[u8] = b": ping\n\n";
 
-/// Data the hub reads (`ctx.poolScheduler`, the scheduler runtime and `proxyPool`).
 #[async_trait]
 pub trait PoolSeatSource: Send + Sync {
-    /// `resolveRuntime()?.fetchLiveSnapshot` exists: enables the 1-second poll.
     fn has_live_runtime(&self) -> bool;
-    /// `scheduler?.seatSnapshot?.(await rt.fetchLiveSnapshot().catch(() => null)) || {}`.
     async fn seat_snapshot(&self) -> SeatSnapshot;
-    /// A proxy pool is wired (`proxyPool` not null): enables `event: proxy` frames.
     fn has_proxy_pool(&self) -> bool;
-    /// `proxyPool.liveStatusByVm?.() || {}`.
     fn proxy_status(&self) -> Map<String, Value>;
 }
 
-/// No scheduler, no runtime, no proxy pool: viewers get the empty seats frame and pings.
 pub struct NoPoolSource;
 
 #[async_trait]
@@ -74,7 +46,6 @@ impl PoolSeatSource for NoPoolSource {
     }
 }
 
-/// Hub timers (`throttleMs`, `pollMs`, `pingMs`; 0 disables poll / ping like Node).
 #[derive(Clone, Copy, Debug)]
 pub struct PoolHubTiming {
     pub throttle: Duration,
@@ -92,8 +63,6 @@ impl Default for PoolHubTiming {
     }
 }
 
-/// A tenant viewer (`role === 'user'`): cache key `user:<id>` and the owner passed to
-/// [`VisibleSlots::visible_vm_ids`].
 #[derive(Clone, Debug)]
 pub struct TenantView {
     pub cache_key: String,
@@ -118,7 +87,6 @@ struct Sub {
 struct Inner {
     subs: BTreeMap<u64, Sub>,
     next_id: u64,
-    /// Subscribers waiting for their initial seats frame (picked up by the driver).
     initial: Vec<u64>,
     driver: Option<tokio::task::AbortHandle>,
 }
@@ -136,7 +104,6 @@ struct Shared {
     wake: Notify,
 }
 
-/// The process-wide pool stream hub.
 pub struct PoolStreamHub {
     shared: Arc<Shared>,
 }
@@ -152,8 +119,6 @@ impl Default for PoolStreamHub {
     }
 }
 
-/// One connected viewer: frames arrive on [`PoolSubscription::recv`]; dropping it unsubscribes
-/// (`sub.close()` on `req`/`res` close).
 pub struct PoolSubscription {
     id: u64,
     rx: mpsc::Receiver<Bytes>,
@@ -161,7 +126,6 @@ pub struct PoolSubscription {
 }
 
 impl PoolSubscription {
-    /// Next chunk (`None` once the hub dropped this viewer).
     pub async fn recv(&mut self) -> Option<Bytes> {
         self.rx.recv().await
     }
@@ -170,7 +134,6 @@ impl PoolSubscription {
         self.rx.try_recv().ok()
     }
 
-    /// As a chunk stream (the subscription stays registered until the stream is dropped).
     pub fn into_stream(self) -> impl futures_util::Stream<Item = Bytes> + Send + 'static {
         futures_util::stream::unfold(
             self,
@@ -208,8 +171,6 @@ impl PoolStreamHub {
         }
     }
 
-    /// `subscribe({ visibleVmIds, visibleVmIdsCacheKey, ... })`: `None` = admin/super (every slot).
-    /// Must be called inside a tokio runtime (the first viewer starts the driver task).
     pub fn subscribe(&self, tenant: Option<TenantView>) -> PoolSubscription {
         let (tx, rx) = mpsc::channel(SUBSCRIBER_QUEUE);
         let sh = &self.shared;
@@ -223,11 +184,10 @@ impl PoolStreamHub {
                 let task = tokio::spawn(drive(sh.clone()));
                 g.driver = Some(task.abort_handle());
             }
-            // Initial snapshot via the single flight (delivered by the driver)...
             g.initial.push(id);
             id
         };
-        // ...while the proxy frame is written synchronously, so it comes first.
+        // Send proxy frame synchronously so it arrives before the driver's initial seats snapshot.
         if sh.source.has_proxy_pool() {
             sh.send_proxies(Some(&[id]));
         }
@@ -239,7 +199,6 @@ impl PoolStreamHub {
         }
     }
 
-    /// PoolScheduler `change` (acquire/release paths: only arms a timer).
     pub fn notify_seat_change(&self) {
         if self.shared.count.load(Ordering::Acquire) == 0 {
             return;
@@ -248,7 +207,6 @@ impl PoolStreamHub {
         self.shared.wake.notify_one();
     }
 
-    /// ProxyPool `change`.
     pub fn notify_proxy_change(&self) {
         if self.shared.count.load(Ordering::Acquire) == 0 {
             return;
@@ -257,9 +215,6 @@ impl PoolStreamHub {
         self.shared.wake.notify_one();
     }
 
-    /// `quotaFeed` listener (`pool-seat-stream.mjs:281`): write one coalesced `event: quota`
-    /// frame (`{ <vm_id>: { utilization_5h, reset_5h, ... } }`) to every viewer, scoped to the
-    /// slots each tenant can see. Viewers that see none of the changed slots get nothing.
     pub fn push_quota(&self, changes: &Map<String, Value>) {
         let sh = &self.shared;
         if changes.is_empty() || !sh.has_subs() {
@@ -293,12 +248,10 @@ impl PoolStreamHub {
         self.shared.count.load(Ordering::Acquire)
     }
 
-    /// Driver running (`isActive()`).
     pub fn is_active(&self) -> bool {
         self.shared.inner.lock().driver.is_some()
     }
 
-    /// `invalidateVisibleVmCache()`.
     pub fn invalidate_visible_cache(&self) {
         self.shared.visible.clear();
     }
@@ -313,7 +266,6 @@ impl Shared {
         g.initial.retain(|x| *x != id);
         self.count.store(g.subs.len(), Ordering::Release);
         if g.subs.is_empty() {
-            // `stop()`: timers, listeners and the visible-set cache go with the last viewer.
             if let Some(h) = g.driver.take() {
                 h.abort();
             }
@@ -324,7 +276,6 @@ impl Shared {
         }
     }
 
-    /// `resolveSubscriberVisible(sub, now)`.
     fn visible_for(&self, tenant: &TenantView, now: i64) -> Arc<HashSet<String>> {
         let slots = &self.visible_slots;
         self.visible.get_or_load(
@@ -335,12 +286,10 @@ impl Shared {
         )
     }
 
-    /// Write to the given viewers (`None` = all); viewers whose queue is full or gone are dropped.
     fn write_each(&self, targets: Option<&[u64]>, mut render: impl FnMut(&Sub) -> Bytes) {
         self.write_each_id(targets, |_, sub| render(sub));
     }
 
-    /// [`Self::write_each`] whose renderer also receives the viewer id.
     fn write_each_id(&self, targets: Option<&[u64]>, mut render: impl FnMut(u64, &Sub) -> Bytes) {
         let mut dead = Vec::new();
         {
@@ -363,7 +312,6 @@ impl Shared {
         }
     }
 
-    /// `deliverSeatsToTargets(snap, targets)`.
     fn deliver_seats(&self, snap: &SeatSnapshot, targets: Option<&[u64]>) {
         let now = (self.clock)();
         let mut admin: Option<Bytes> = None;
@@ -378,7 +326,6 @@ impl Shared {
         });
     }
 
-    /// `sendProxiesToTargets(targets)`.
     fn send_proxies(&self, targets: Option<&[u64]>) {
         let now = (self.clock)();
         let raw = self.source.proxy_status();
@@ -404,7 +351,7 @@ impl Shared {
     }
 }
 
-/// Each hub chunk is a single complete event or heartbeat. Apply the policy outside hub locks.
+/// Apply frame filter outside hub locks.
 pub(crate) fn filter_frame(
     ext: &dyn crate::ext::PanelExtension,
     auth: &crate::auth::AuthContext,
@@ -428,7 +375,7 @@ fn sse_event(name: &str, data: &Value) -> Bytes {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Timer {
-    // Creation order of Node's timers decides ties inside one millisecond.
+    // Variant order breaks same-millisecond timer ties.
     Poll,
     Ping,
     Seat,
@@ -542,7 +489,7 @@ impl Driver {
             self.join_fetch(Waiter::Initial(id));
         }
         let now = Instant::now();
-        // `onSeatChange` / `onProxyChange`: arm once, never re-arm while pending.
+        // Arm throttle timer once; never re-arm while pending.
         if self.sh.seat_change.swap(false, Ordering::AcqRel)
             && self.seat_timer.is_none()
             && self.sh.has_subs()
@@ -557,7 +504,6 @@ impl Driver {
         }
     }
 
-    /// `broadcastSeats()`.
     fn broadcast_seats(&mut self) {
         if !self.sh.has_subs() {
             return;
@@ -571,7 +517,6 @@ impl Driver {
         self.join_fetch(Waiter::Broadcast);
     }
 
-    /// `fetchSeatSnapshotSingleflight()`.
     fn join_fetch(&mut self, waiter: Waiter) {
         if self.inflight.is_none() {
             let src = self.sh.source.clone();
@@ -581,7 +526,7 @@ impl Driver {
     }
 
     fn fetched(&mut self, snap: Box<SeatSnapshot>) {
-        // `.finally(() => inflightSeatFetch = null)` runs before the waiters' continuations.
+        // Clear `inflight` before waking waiters so re-entrant joins start a new fetch.
         self.inflight = None;
         for w in std::mem::take(&mut self.waiters) {
             match w {
@@ -604,7 +549,6 @@ impl Driver {
     }
 }
 
-/// Next interval deadline after `now` (a stalled runtime skips missed ticks).
 fn advance(mut at: Instant, period: Duration, now: Instant) -> Instant {
     while at <= now {
         at += period;
@@ -650,8 +594,6 @@ mod quota_frame_tests {
         out
     }
 
-    /// #4016: passive window updates reach the panel as `event: quota` frames; admins see every
-    /// slot, a tenant only its own, and a tenant without any changed slot gets no frame.
     #[tokio::test]
     async fn quota_frames_are_scoped_per_viewer() {
         let hub = hub();

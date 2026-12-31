@@ -1,9 +1,7 @@
-//! Anthropic warmup / haiku-ping / suggestion-mode intercept detection and mock response synthesis.
-
 use serde_json::{Value, json};
 
 const WARMUP_TITLE_PROMPT: &str = "Please write a 5-10 word title for the following conversation:";
-// The CLI text starts with "Analyze"; the matcher omits the first letter (1:1 with warmup-intercept.mjs).
+// CLI text starts with "Analyze"; intentionally omits the leading 'A' for case-tolerant matching.
 const WARMUP_TOPIC_SYSTEM: &str = "nalyze if this message indicates a new conversation topic. If it does, extract a 2-3 word title";
 const WARMUP_SUGGESTION_PREFIX: &str = "[SUGGESTION MODE:";
 
@@ -159,7 +157,6 @@ fn typed_parse_warmup_request(
     Some(TypedWarmupRequest { messages, system })
 }
 
-/// Exact 1:1 Rust port of `src/lib/protocol/warmup-intercept.mjs::detectWarmupIntercept`.
 pub fn detect_warmup_intercept(
     body: &Value,
     verified_official: bool,
@@ -220,7 +217,6 @@ pub fn detect_warmup_intercept(
     None
 }
 
-/// Exact 1:1 Rust port of `src/lib/protocol/warmup-intercept.mjs::warmupMockMessage`.
 pub fn warmup_mock_message(kind: WarmupInterceptKind, model: &str) -> Value {
     let (text, output_tokens, stop_reason) = match kind {
         WarmupInterceptKind::Suggestion => ("", 1_u64, "end_turn"),
@@ -249,7 +245,6 @@ pub fn warmup_mock_message(kind: WarmupInterceptKind, model: &str) -> Value {
     })
 }
 
-/// Exact 1:1 Rust port of `src/lib/protocol/warmup-intercept.mjs::formatWarmupSse`.
 pub fn format_warmup_sse(kind: WarmupInterceptKind, model: &str) -> String {
     let suggestion = matches!(kind, WarmupInterceptKind::Suggestion);
     let output_tokens = if suggestion { 1_u64 } else { 2_u64 };

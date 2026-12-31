@@ -1,22 +1,8 @@
-//! `FlatTextVisitor` — structured, scope-filtered mutable text visitor over [`AttemptDraft`].
-//!
-//! Guarantees:
-//! - Single-pass, non-recursive code-fence (` ``` ` + inline `` ` ``) and `<pasted_content id="xxxx">`
-//!   placeholder protection via [`crate::protection::transform_with_protection`].
-//! - Physically skips `FlatMedia` (base64/URL), `SealedBlob`, `VendorSignature`, `InlineToolOp`,
-//!   `ToolCall.call_id`, `ToolCall.name`, `ToolResult.call_id`, `FlatToolDef.name`, and
-//!   `FlatToolDef.input_schema`.
-//! - Signed or sealed `Thinking` blocks (`signature.is_some() || sealed.is_some()`) are strictly
-//!   read-only and never visited.
-//! - True COW preservation: inspects slices read-only first and only triggers `AttemptDraft`
-//!   section cloning when the visitor closure actually mutates a slice.
-
 use crate::draft::AttemptDraft;
 use crate::model::{DirectiveOrigin, DirectivePos, FlatBlock, FlatRole};
 use crate::protection::{FenceProtectionMode, transform_with_protection};
 use std::borrow::Cow;
 
-/// Identifies which structural slot a visited text slice belongs to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum TextSlotKind {
     Directive {
@@ -49,7 +35,6 @@ pub enum TextSlotKind {
     },
 }
 
-/// Configurable scope filter for [`FlatTextVisitor`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TextVisitorScope {
     pub visit_directives: bool,
@@ -59,11 +44,7 @@ pub struct TextVisitorScope {
     pub visit_tool_result_output: bool,
     pub visit_unsigned_thinking: bool,
     pub visit_tools: bool,
-    /// When true, restricts directives and items strictly to system-context slices
-    /// (`SystemDirective` + `FlatItem { is_system_context: true }`).
     pub only_system_context: bool,
-    /// When true, restricts directives to `DirectivePos::Leading` and items to those
-    /// strictly preceding the first `Assistant` turn (KV-Cache prefix freeze).
     pub only_leading: bool,
     pub fence_protection: FenceProtectionMode,
 }
@@ -86,14 +67,10 @@ impl Default for TextVisitorScope {
 }
 
 impl TextVisitorScope {
-    /// Default all-mutable-text scope (skips `OfficialHarness` templates, signed thinking,
-    /// tool schemas/names/IDs, and protects fenced + inline code blocks).
     pub fn all_mutable() -> Self {
         Self::default()
     }
 
-    /// Scope restricted to `is_system_context` slices (`SystemDirective` + system-context `FlatItem`s),
-    /// e.g. for `# userEmail` purification (`c09a05fc2`).
     pub fn system_context_only() -> Self {
         Self {
             visit_directives: true,
@@ -110,8 +87,6 @@ impl TextVisitorScope {
     }
 
     #[cfg(test)]
-    /// Scope restricted to `Leading` directives and items before the first `Assistant` turn
-    /// (KV-Cache prefix-frozen System track).
     pub fn leading_only() -> Self {
         Self {
             visit_directives: true,
@@ -128,7 +103,6 @@ impl TextVisitorScope {
     }
 
     #[cfg(test)]
-    /// Scope restricted solely to `tools[].description` (never touches `name` or `input_schema`).
     pub fn tools_only() -> Self {
         Self {
             visit_directives: false,
@@ -170,7 +144,6 @@ impl TextVisitorScope {
     }
 }
 
-/// Configurable visitor over mutable text fields of an [`AttemptDraft`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FlatTextVisitor {
     scope: TextVisitorScope,
@@ -181,17 +154,13 @@ impl FlatTextVisitor {
         Self { scope }
     }
 
-    /// Visits all matching mutable text slices in `draft`, applying `f` with code-fence and
-    /// `<pasted_content id="xxxx">` protection. Returns the count of slices that were modified.
-    ///
-    /// Preserves Copy-on-Write: if `f` makes zero edits in a section, that section is never cloned.
+    /// Preserves COW: sections clone only when `f` returns `Cow::Owned`. Signed/sealed blocks are skipped.
     pub fn visit_draft<F>(&self, draft: &mut AttemptDraft, mut f: F) -> usize
     where
         F: FnMut(TextSlotKind, &str) -> Cow<'_, str>,
     {
         let mut modified_count = 0usize;
 
-        // 1. Directives
         if self.scope.visit_directives {
             let mut pending_edits: Vec<(usize, String)> = Vec::new();
             for (idx, dir) in draft.directives().iter().enumerate() {
@@ -226,7 +195,6 @@ impl FlatTextVisitor {
             }
         }
 
-        // 2. Items (physically skips `Media`, `InlineToolOp`, signed/sealed `Thinking`, `call_id`, `name`)
         if self.scope.visit_items
             || self.scope.visit_tool_call_args
             || self.scope.visit_tool_result_output
@@ -350,7 +318,6 @@ impl FlatTextVisitor {
             }
         }
 
-        // 3. Tools (`description` only; `name` and `input_schema` are never touched)
         if self.scope.visit_tools && !self.scope.only_system_context && !self.scope.only_leading {
             let mut pending_tool_edits: Vec<(usize, String)> = Vec::new();
             for (t_idx, tool) in draft.tools().iter().enumerate() {

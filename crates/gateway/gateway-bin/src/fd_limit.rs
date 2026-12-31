@@ -1,15 +1,8 @@
-//! Open-file limit: raise it at boot and warn before it runs out.
-//!
-//! Running out does not fail loudly: license checks report `license_unconfigured`, slot relays
-//! reject connections and the pool looks exhausted.
-
 use std::time::Duration;
 
-/// Warn once usage passes this share of the soft limit.
 const WARN_PERCENT: u64 = 60;
 const CHECK_EVERY: Duration = Duration::from_secs(60);
 
-/// Raise the soft `RLIMIT_NOFILE` to the hard limit. Containers default to 1024 soft.
 #[cfg(unix)]
 pub fn raise_nofile_limit() -> std::io::Result<u64> {
     // SAFETY: `lim` is a valid out-pointer and `setrlimit` only reads it.
@@ -35,8 +28,6 @@ fn is_high(open: u64, limit: u64) -> bool {
     open.saturating_mul(100) >= limit.saturating_mul(WARN_PERCENT)
 }
 
-/// Check `/proc/self/fd` every minute; `alert` receives `(open, limit)` while usage stays high,
-/// at most once an hour. No-op where `/proc` is absent.
 #[cfg(unix)]
 pub fn spawn_fd_monitor(limit: u64, alert: impl Fn(u64, u64) + Send + 'static) {
     tokio::spawn(async move {

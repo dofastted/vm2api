@@ -1,29 +1,7 @@
-//! Delete and reset (the two operations that used to lose data).
-//!
-//! * delete — `DELETE /vms/:id[?force=1]` (panel-routes.mjs:7492): recycle-bin
-//!   entry prepared (same filesystem proven, nothing moved) → confirmed
-//!   teardown → **recycle bin** (record + whole `vms/<id>/`, all or nothing) →
-//!   exit unbind → events → active pointer → **PG row delete** (persistently
-//!   retried). Node removes the directory and the record outright
-//!   (DIFFERENCES.md D3) and unbinds the exit before it (panel-routes.mjs:7523);
-//!   here the exit is released only once the files are in the bin, so a
-//!   failed move leaves the slot whole: record, directory, exit binding and PG
-//!   row as they were (SLOTDEL, DIFFERENCES.md D3b).
-//! * reset — `POST /vms/:id/reset { mode }` (:7601) with `recreateVmFiles` /
-//!   `buildRecreatedVmRecord` / `wipeSlotHome` (vm/vm-recreate.mjs:44-377):
-//!   teardown → the old tree goes to the recycle bin → a fresh `vms/<id>/`
-//!   gets the KEEP_HOME files back (keep mode) → new record (same id, same
-//!   `vm.proxy`; keep mode also the same machine identity) → seed → boot
-//!   through the exit rule (never a new exit for a slot that has one).
-//!
-//! Codex records are refused (`CodexUnsupported`), Codex KEEP_HOME entries
-//! dropped (user decision 12-10).
-
 use std::fs;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 
-/// Generate a strictly unique durable generation token for slot creation and reset (`N2`).
 pub fn fresh_slot_generation() -> String {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let nanos = std::time::SystemTime::now()
@@ -48,7 +26,6 @@ use crate::vm_file::{Patch, is_valid_vm_id};
 
 use super::{Done, SlotLifecycle, StartOpts, StepError, pending_auto_stop};
 
-/// `KEEP_HOME` (vm-recreate.mjs:44).
 pub const KEEP_HOME: [&str; 16] = [
     "cli-home/.claude.json",
     "cli-home/.claude/.claude.json",
@@ -68,18 +45,10 @@ pub const KEEP_HOME: [&str; 16] = [
     "kvm/fingerprint",
 ];
 
-/// Identity generators of a traits reset (S2 identity package; random parts).
 pub trait IdentitySource: Send + Sync {
-    /// `assignComputerFingerprint(projectRoot, prev, { taken })` → the generated pack
-    /// (hostname, guest_machine_id, device_id, session_id, sku, linux_kernel,
-    /// timezone, locale, generated_at, reset_at, username?, guest_uid?, guest_gid?).
-    /// `Err` = kin-computer missing / failed / collision (Node throws; the reset stops).
     fn computer_pack(&self, prev: &JsObject) -> Result<JsObject, StepError>;
-    /// `regenerateMachineIdentity(machine)`: new MAC / SMBIOS / disk serial, sizing kept.
     fn regenerate_machine(&self, machine: Option<&JsObject>) -> JsObject;
-    /// `projectProfileToVmFingerprint(profile, fingerprint)`.
     fn project_profile(&self, profile: &JsObject, fingerprint: &JsObject) -> JsObject;
-    /// `deriveSlotMachineProfile(...)` for the rotated 3-OS profile of a traits reset.
     fn rotate_machine_profile(
         &self,
         prev: &JsObject,
@@ -87,12 +56,7 @@ pub trait IdentitySource: Send + Sync {
         timezone: &JsValue,
         locale: Option<&JsValue>,
     ) -> JsObject;
-    /// `crypto.randomBytes(8).toString('hex')`.
     fn nonce_hex(&self) -> String;
-    /// `createUnifiedComputerIdentity({ provider: "codex", platform: "linux", ... })`.
-    /// Returns `Ok(Some(profile))` when unified identity was created, `Ok(None)` when
-    /// `kin-computer` is absent (caller falls back to a UUIDv4 `device_id`/`installation_id`).
-    /// `proxy_geo` / `proxy_ip`: `resolveProxyGeoAndIp` of the bound exit (pool row first).
     fn ensure_codex_identity(
         &self,
         _id: &str,
@@ -103,21 +67,16 @@ pub trait IdentitySource: Send + Sync {
     ) -> Result<Option<JsObject>, StepError> {
         Ok(None)
     }
-    /// Whether [`Self::computer_pack`] can rebuild `prev`'s computer, checked before the slot is
-    /// torn down: a pinned spec / corpus copy that is missing or altered, or a kin-computer that
-    /// cannot take it, refuses the reset (409) while the slot still runs.
     fn preflight_rebuild(&self, _prev: &JsObject) -> Result<(), StepError> {
         Ok(())
     }
 }
 
-/// `applyGeneratedFingerprint(prev, generated)` (identity/workstation-fingerprint.mjs:88).
 pub fn apply_generated_fingerprint(prev: &JsObject, generated: &JsObject) -> JsObject {
     let mut next = prev.clone();
     fn put(next: &mut JsObject, k: &str, v: Option<&JsValue>) {
         match v {
             Some(v) => next.set(k, v.clone()),
-            // `undefined`: dropped by JSON.stringify.
             None => {
                 next.remove(k);
             }
@@ -205,7 +164,6 @@ fn minutes_of(v: Option<&JsValue>) -> Option<u32> {
         .then_some(h * 60 + m)
 }
 
-/// `activeHoursOf({ policy })` (pool/active-hours.mjs:68).
 pub fn active_hours_of(policy: &JsObject) -> Option<JsObject> {
     let raw = plain(policy.get("active_hours"))?;
     let start = minutes_of(raw.get("start"))?;
@@ -243,7 +201,6 @@ pub fn active_hours_of(policy: &JsObject) -> Option<JsObject> {
     Some(out)
 }
 
-/// `manualScheduleLevelOf(vm)`.
 fn manual_level(policy: &JsObject) -> Option<f64> {
     let v = policy.get("priority")?;
     if v.is_null() {
@@ -257,7 +214,6 @@ fn manual_level(policy: &JsObject) -> Option<f64> {
     (n.fract() == 0.0 && (1.0..=10.0).contains(&n)).then_some(n)
 }
 
-/// `pickScheduleFields(prev)` (pool/schedule-state.mjs:309).
 fn pick_schedule_fields(prev: &JsObject) -> JsObject {
     let mut copy = JsObject::new();
     for k in [
@@ -341,8 +297,6 @@ fn recreated_machine(prev: &JsObject, keep: bool, ids: &dyn IdentitySource) -> O
     (machine.is_some() || kvm).then(|| ids.regenerate_machine(machine))
 }
 
-/// `buildRecreatedVmRecord(prev, generated, { mode })` for a Claude slot.
-/// `now_ms` = `Date.now()`; `pack` = `assignComputerFingerprint(...)` (traits only).
 pub fn build_recreated_vm_record(
     prev: &JsObject,
     keep: bool,
@@ -617,8 +571,7 @@ pub fn build_recreated_vm_record(
         truthy(prev.get("created_at")).unwrap_or_else(|| JsValue::from(now.clone())),
     );
     next.set("updated_at", now.clone());
-    // N2: Always rotate `slot_generation` on reset/recreation so B4 deferred cleanup can
-    // unambiguously distinguish the rebuilt remote directory from any prior archived slot.
+    // Always rotate `slot_generation` on reset so deferred remote cleanup distinguishes the rebuilt dir.
     next.set("slot_generation", fresh_slot_generation());
     next.set("proxy_cli_enabled", has_bound_exit(prev.get("proxy")));
     next.set(
@@ -662,7 +615,6 @@ pub fn build_recreated_vm_record(
         "dataplane",
         "crag_kernel_version",
         "persona_preset",
-        // A slot built from a hand-filled spec / user corpus rebuilds from its pinned copy.
         "computer_source",
         "computer_spec_id",
         "computer_db_id",
@@ -727,7 +679,6 @@ pub fn build_recreated_vm_record(
     next
 }
 
-/// `defaultSeedPolicy(partial)` (protocol/seed-policy.mjs:153).
 pub fn default_seed_policy(partial: Option<&JsObject>) -> JsObject {
     let empty = JsObject::new();
     let p = partial.unwrap_or(&empty);
@@ -779,13 +730,10 @@ pub fn default_seed_policy(partial: Option<&JsObject>) -> JsObject {
     o
 }
 
-/// A recycle-bin failure as the route's error (`slot_trash_failed`, 500). The message says
-/// whether the slot is untouched.
 fn trash_failed(e: &TrashError) -> StepError {
     StepError::new(500, "slot_trash_failed", &e.to_string())
 }
 
-/// Copy one kept entry, keeping modes and owners (`copyKept`).
 fn copy_kept(src: &Path, dest: &Path) -> std::io::Result<()> {
     let st = fs::symlink_metadata(src)?;
     if st.file_type().is_symlink() {
@@ -812,7 +760,6 @@ fn copy_kept(src: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 impl SlotLifecycle {
-    /// `DELETE /vms/:id[?force=1]`.
     pub(crate) async fn delete_route(
         &self,
         id: &str,
@@ -840,18 +787,14 @@ impl SlotLifecycle {
                 "本机槽位不能强制删除",
             ));
         }
-        // SLOTDEL: the recycle-bin entry first. It proves the slot's files can be renamed into
-        // the bin (same filesystem) before anything irreversible happens; a refusal here leaves
-        // the container, the exit binding, the record and the PG row exactly as they were.
+        // Prepare bin entry first to prove same-filesystem rename before any irreversible teardown.
         let prepared = self
             .deps
             .trash
             .prepare(id, TrashReason::Delete, actor)
             .map_err(|e| trash_failed(&e))?;
         let (gone, node_state) = if force {
-            // `forgetNodeSlot`: the cluster manager must confirm the node is unreachable; then
-            // only local relays go, the node's container is never touched, and the slot is
-            // forgotten as if the node had confirmed the teardown (DIFFERENCES.md S6-10).
+            // Forced delete requires confirmed unreachable node; drops local relays only without touching remote container.
             let Some(cluster) = &self.deps.cluster else {
                 self.deps.trash.abandon(prepared);
                 return Err(StepError::new(503, "cluster_unavailable", "集群未初始化"));
@@ -888,16 +831,11 @@ impl SlotLifecycle {
             }
             (gone, None)
         };
-        // Record + vms/<id>/ into the bin (24 h), all or nothing. A failure here (after a
-        // confirmed teardown) leaves the slot a stopped slot with its exit, record and PG row;
-        // deleting it again finishes the job.
         let entry = self.commit_after_teardown(prepared, &vm, !force).await?;
         self.forget_after_trash(id, &vm, entry, gone, node_state)
             .await
     }
 
-    /// Everything after the slot's files are in the recycle bin: exit, trackers, active pointer,
-    /// PG row. `node_state` marks a forced delete of a node slot.
     async fn forget_after_trash(
         &self,
         id: &str,
@@ -909,9 +847,7 @@ impl SlotLifecycle {
         let vm = vm.clone();
         let actor = entry.actor.clone();
         let actor = actor.as_str();
-        // Only this slot leaves its exit row (`unbindVm(id)`); other slots on the same SOCKS5
-        // keep theirs. Done only now that the record is gone: no path re-binds a slot without
-        // a record, so this cannot be undone by a failure further down.
+        // Unbind exit only after the record is in the bin so a prior failure cannot leave a live slot unbound.
         self.deps.exit.slot_deleted(id);
         let provider = Self::provider_of(&vm);
         if let Some(p) = pending_auto_stop(&vm) {
@@ -927,9 +863,7 @@ impl SlotLifecycle {
         self.deps.scheduler.mark_slot_inactive(id, provider);
         self.deps.panel.supplier_tag_remove(id);
         self.deps.panel.test_schedule_remove(id);
-        // P1-5 + P2-2 (N3): Serialize `active.json` clear through the shared pointer lock,
-        // emit `active_cleared()` ONLY after confirmed removal on disk, and record any lock/unlink
-        // error in the response metadata so disk and runtime never silently disagree!
+        // Serialize `active.json` clear under pointer lock and emit `active_cleared` only after disk removal.
         let active_path = jspath::join(&[&self.deps.project_root, "vms", "active.json"]);
         let active_pointer_error = crate::vm_file::clear_active_pointer_if_matches(
             &active_path,
@@ -938,8 +872,7 @@ impl SlotLifecycle {
             || self.deps.panel.active_cleared(),
         )
         .err();
-        // Second half of the double delete: the PG mirror row. A failure is
-        // queued by the mirror (persistent) and reported, never ignored.
+        // PG delete failures are persistently queued by the mirror so reconcile cannot resurrect the slot.
         let pg = self.deps.mirror.delete(id).await;
         let chat = jspath::join(&[&self.deps.project_root, "vms", &format!("{id}-chat.json")]);
         let _ = fs::remove_file(chat);
@@ -995,8 +928,7 @@ impl SlotLifecycle {
             Ok(entry) => Ok(entry),
             Err(e) => {
                 let err = trash_failed(&e);
-                // A failed bin move leaves the live record in place after remote teardown.
-                // Reuse reset recovery so the new generation also reaches the PG mirror.
+                // Failed bin move after remote teardown leaves live record in place; rotate generation via reset rollback.
                 if destroyed && prev.get("node_id").is_some_and(JsValue::truthy) {
                     return Err(self.roll_back_reset(prev, None, err).await);
                 }
@@ -1005,10 +937,6 @@ impl SlotLifecycle {
         }
     }
 
-    /// `recreateVmFiles(projectRoot, prev, { mode })` with the recycle bin. `prepared` is the
-    /// bin entry [`Self::reset_route`] made before the teardown (`None`: no `vms/<id>/`).
-    /// Returns the rebuilt record and the bin entry holding the old tree: the caller keeps it
-    /// as the backup until the slot is up again ([`Self::roll_back_reset`] on any failure).
     async fn recreate_files(
         &self,
         prev: &JsObject,
@@ -1030,11 +958,6 @@ impl SlotLifecycle {
         }
     }
 
-    /// Undo a reset that failed after the teardown (rebuild, exit boot or start): whatever was
-    /// rebuilt goes, the old tree comes back from the bin entry, the old record is written back,
-    /// and only then is the entry removed. Returns the error to answer with: `err` itself, or
-    /// `reset_rollback_failed` when the old tree or record could not be put back — the bin entry
-    /// is then kept with its `record.json` and `computer-spec/` backups (Codex round 3 P1-5).
     async fn roll_back_reset(
         &self,
         prev: &JsObject,
@@ -1057,7 +980,7 @@ impl SlotLifecycle {
         }
         let mut restored = prev.clone();
         if prev.get("node_id").is_some_and(JsValue::truthy) {
-            // Remote teardown retired this directory generation even when rebuilding failed.
+            // Remote teardown retired this directory generation even though rebuild failed.
             restored.set("slot_generation", fresh_slot_generation());
         }
         if self.read(&id).as_ref() != Some(&restored) {
@@ -1078,7 +1001,6 @@ impl SlotLifecycle {
         err
     }
 
-    /// The part of [`Self::recreate_files`] after the old tree is in the bin.
     async fn rebuild_files(
         &self,
         prev: &JsObject,
@@ -1253,10 +1175,6 @@ impl SlotLifecycle {
         Ok(vm)
     }
 
-    /// Undo a reset's move into the bin: anything the rebuild left in `vms/<id>/` goes and the
-    /// old tree comes back from the entry. The entry itself (old `record.json`, `computer-spec/`)
-    /// stays until the old record is written back ([`Self::roll_back_reset`]).
-    /// `true`: the old tree is back.
     fn put_back_reset_tree(&self, slot_dir: &Path, entry: &crate::trash::TrashEntry) -> bool {
         let from = Path::new(&self.deps.trash.trash_dir())
             .join(&entry.entry)
@@ -1268,7 +1186,6 @@ impl SlotLifecycle {
         fs::rename(&from, slot_dir).is_ok()
     }
 
-    /// `POST /vms/:id/reset { mode }` (exclusive job).
     pub(crate) async fn reset_route(
         &self,
         id: &str,
@@ -1288,13 +1205,10 @@ impl SlotLifecycle {
             .or_else(|| prev.get("account_uuid"))
             .filter(|v| v.truthy())
             .map(JsValue::to_js_string);
-        // A traits reset rebuilds the computer: everything that rebuild needs is checked while
-        // the slot still runs (Codex round 1 P1-5).
         if !keep && !is_host_runtime(&prev_val) {
             self.deps.identity.preflight_rebuild(&prev)?;
         }
-        // SLOTDEL: the bin entry for the old tree before the teardown, so a bin that cannot take
-        // it (other filesystem) refuses the reset while the slot is still running.
+        // Prepare bin entry before teardown so cross-filesystem failure aborts while slot is still running.
         let slot_dir = Path::new(&self.deps.project_root).join("vms").join(id);
         let prepared = if slot_dir.exists() {
             Some(
@@ -1320,8 +1234,7 @@ impl SlotLifecycle {
         let (mut vm, backup) = match self.recreate_files(&prev, keep, prepared).await {
             Ok(v) => v,
             Err(err) => {
-                // Container is already gone; leave the rolled-back record stopped,
-                // unschedulable and carrying the destroy action (same as exit.boot / !boot.ok).
+                // Container is already gone; mark rolled-back record stopped and unschedulable.
                 self.patch(id, |r| {
                     r.set("status", "stopped");
                     Patch::Mutated
@@ -1383,10 +1296,8 @@ impl SlotLifecycle {
         {
             let mut err = super::power::exit_error(e);
             if err.code == "proxy_required" {
-                // The reset route's own wording (panel-routes.mjs:7678), not powerOnSlot's.
                 err.message = "No healthy SOCKS5 is available for this VM".into();
             }
-            // The old tree and record come back (Codex round 2 P1-5), then stay stopped.
             let err = self.roll_back_reset(&prev, backup.as_ref(), err).await;
             self.note_reset_failure(id, &gone.action);
             vm = self
@@ -1396,7 +1307,6 @@ impl SlotLifecycle {
                 })
                 .await
                 .unwrap_or(vm);
-            // The exit controller already marked `proxy_required` for an unusable bound exit.
             if !vm
                 .get("unschedulable")
                 .is_some_and(|u| str_or_empty(u.get("reason")) == "proxy_required")
@@ -1423,8 +1333,6 @@ impl SlotLifecycle {
             )
             .await;
         if !boot.ok {
-            // Whatever the start left running goes, then the old tree and record come back
-            // (Codex round 2 P1-5): a reset either completes or leaves the slot as it was.
             let err = StepError::new(
                 500,
                 boot.code.as_deref().unwrap_or("runtime_start_failed"),
@@ -1471,8 +1379,7 @@ impl SlotLifecycle {
         if !keep {
             self.mark_unschedulable(id, "no_credential", None).await;
         }
-        // The reset is done (nothing rolls back past here): only now does the old chat go, so a
-        // failed reset leaves it with the old tree (Codex round 3 P1-5).
+        // Remove chat file only after the point of no rollback so a failed reset preserves it.
         let chat = jspath::join(&[&self.deps.project_root, "vms", &format!("{id}-chat.json")]);
         let _ = fs::remove_file(chat);
         extra.set("recreated", true);
@@ -1484,9 +1391,7 @@ impl SlotLifecycle {
     }
 }
 
-/// `stripWorkerCredentialEmail(cli-home)` (oauth-credentials.mjs:464): drop
-/// email keys from a kept `credentials.json` (top level, `claudeAiOauth`,
-/// `anthropicApiKey`) without rewriting a clean file; the mode is restored.
+/// Strips email keys from kept `credentials.json` without rewriting clean files; preserves file mode.
 fn strip_credential_email(home: &Path) {
     let file = home.join(".claude").join("credentials.json");
     let Ok(st) = fs::symlink_metadata(&file) else {
@@ -1786,7 +1691,6 @@ mod tests {
             assert_eq!(lc.take_reset_failure(id), None);
         };
 
-        // Case 1: recreate_files fails before writing the new record (computer_pack failure).
         store.write(id, &running_slot_record(id)).unwrap();
         let err = lc
             .execute(
@@ -1804,7 +1708,6 @@ mod tests {
         );
         assert_failed_reset_state("kin-computer failed");
 
-        // Case 2: recreate_files fails after writing the new record (seed_fresh_home failure).
         store.write(id, &running_slot_record(id)).unwrap();
         mirror.upserts.lock().unwrap().clear();
         identity.fail_pack.store(false, Ordering::SeqCst);
@@ -1822,7 +1725,6 @@ mod tests {
         assert_eq!((err.status, err.code.as_str()), (500, "seed_failed"));
         assert_failed_reset_state("seed failed");
 
-        // Force the move to fail after prepare, as if remote teardown already retired G1.
         let mut remote = running_slot_record(id);
         remote.set("node_id", "node");
         remote.set("slot_generation", "G1");
@@ -1904,10 +1806,6 @@ mod tests {
             cluster: None,
         });
 
-        // Race owning `SlotLifecycle::restore_from_trash` against real `SlotTrash::maintain()`
-        // across 8 expired entries: per-entry coordination lock + shared `SlotExecutor` ensure
-        // either restore wins completely (dir + record both restored) or maintain wins completely
-        // (neither dir nor record restored, zero maintenance errors).
         for i in 0..8 {
             let sid = format!("vm-race-p21-{i}");
             let ename = format!("{sid}.1000.aa{i:02x}");
@@ -1968,7 +1866,6 @@ mod tests {
             }
         }
 
-        // Round 8 P1-6 (N2): Verify `fresh_slot_generation` rotates strictly on every call!
         let g1 = super::fresh_slot_generation();
         let g2 = super::fresh_slot_generation();
         assert!(!g1.is_empty() && !g2.is_empty() && g1 != g2);
@@ -2057,11 +1954,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(done.status, 200);
-        // Retired persona artifacts are scrubbed cleanly.
         assert!(!fp_dir.join("macos_persona.json").exists());
         assert!(!fp_dir.join("SystemVersion.plist").exists());
         assert!(!fp_dir.join("persona").exists());
-        // Core computer files, OAuth credentials, and identity fields remain intact.
         assert!(fp_dir.join("identity.json").is_file());
         assert!(fp_dir.join("qemu-smbios.args").is_file());
         assert!(

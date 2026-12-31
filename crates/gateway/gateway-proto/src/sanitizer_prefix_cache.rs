@@ -1,28 +1,3 @@
-//! Diff-only multi-turn sanitizer prefix cache + Layer-1 stateless block cache (SSOT).
-//!
-//! Byte-for-byte parity with Node `src/lib/protocol/sanitizer-prefix-cache.mjs` (`v1.5.154`, PR #3098)
-//! and validated against the shared golden fixture `test/fixtures/sanitizer-prefix-cache-golden.json`.
-//!
-//! Design invariants:
-//! 1. Volatile `cache_control` immunity: [`strip_volatile_cache_control`] recursively removes
-//!    `cache_control` keys without mutating the input before SHA-256 hashing
-//!    (`sha256_hex16_strip_cache_control`), and [`reattach_cache_control`] syncs the caller's
-//!    current `cache_control` markers onto cached `Override` segments so moving Anthropic cache
-//!    breakpoints never causes a miss or leaks stale breakpoints.
-//! 2. Diff-only zero-image hoarding: unchanged segments are stored as lightweight `Passthrough`
-//!    metadata (`96` bytes, `sanitized = None` — base64 images and large tool outputs are never
-//!    copied into memory). Mutated segments store `Override` bounded by
-//!    [`SANITIZER_MAX_ENTRY_BYTES`] (`512 KiB`), falling back to deterministic rescan when exceeded.
-//! 3. KV-cache lock across hot-reloads: once a session prefix (`system`, `tools`, `turns[0..k-1]`)
-//!    is confirmed upstream, matching `raw_digest` entries are reused byte-for-byte even if
-//!    `policy_digest` changes mid-session, while newly appended or edited tail turns (`k..N-1`)
-//!    and brand-new sessions use the live policy.
-//! 4. Two-stage commit (`prepare` -> `confirm`): failed or aborted upstream attempts never mutate
-//!    or pollute confirmed session snapshots or Layer-1 shared blocks.
-//! 5. Hard-exempt channels ([`SanitizerChannel::OfficialCcPassthrough`],
-//!    [`SanitizerChannel::AnthropicDirect`], [`SanitizerChannel::GoogleDirect`],
-//!    [`SanitizerChannel::OfficialAgyCli`]) 100% skip sanitization and never read or write the cache.
-
 use crate::crypto_util::{hex_encode_lower, sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -41,13 +16,9 @@ const PASSTHROUGH_META_BYTES: usize = 96;
 const OVERRIDE_META_BYTES: usize = 160;
 const SESSION_BASE_BYTES: usize = 128;
 
-/// Normalized sanitizer state carried across prefix segments (e.g. `codemodeRemaining`).
 pub type SanitizerState = BTreeMap<String, Value>;
 
-/// Traffic channel classification for sanitizer prefix cache hard-exemption boundary (SSOT).
-///
-/// The four hard-exempt channels (`OfficialCcPassthrough`, `AnthropicDirect`, `GoogleDirect`,
-/// `OfficialAgyCli`) MUST 100% skip sanitization and never read or write the prefix cache.
+/// Hard-exempt channels must bypass sanitization and never read, write, or mutate cache stats.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SanitizerChannel {
@@ -60,8 +31,6 @@ pub enum SanitizerChannel {
 }
 
 impl SanitizerChannel {
-    /// Returns `true` for the four hard-exempt channels that must 100% bypass sanitization
-    /// and never touch the prefix cache (0 reads, 0 writes, 0 stats mutations).
     pub const fn is_exempt(self) -> bool {
         matches!(
             self,
@@ -83,7 +52,6 @@ impl SanitizerChannel {
         }
     }
 
-    /// Classify an Anthropic `/v1/messages` ingress request (mirrors `handle-protocol.mjs`).
     pub const fn from_anthropic_ingress(
         anthropic_direct: bool,
         official_traffic: bool,
@@ -99,7 +67,6 @@ impl SanitizerChannel {
         }
     }
 
-    /// Classify a Gemini / Antigravity ingress request.
     pub const fn from_gemini_ingress(google_direct: bool, official_agy_cli: bool) -> Self {
         if google_direct {
             Self::GoogleDirect
@@ -111,7 +78,6 @@ impl SanitizerChannel {
     }
 }
 
-/// Recursively strip all `cache_control` keys from JSON objects without mutating `value`.
 pub fn strip_volatile_cache_control(value: &Value) -> Value {
     match value {
         Value::Array(items) => {
@@ -131,10 +97,6 @@ pub fn strip_volatile_cache_control(value: &Value) -> Value {
     }
 }
 
-/// Synchronize `cache_control` markers from `raw_caller` onto `sanitized` without mutating inputs.
-///
-/// - Removes any stale `cache_control` stored in `sanitized` when `raw_caller` no longer carries it.
-/// - Attaches `raw_caller`'s current `cache_control` at matching structural positions.
 pub fn reattach_cache_control(sanitized: &Value, raw_caller: &Value) -> Value {
     match sanitized {
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => sanitized.clone(),
@@ -197,16 +159,12 @@ fn sha256_hex16(bytes: &[u8]) -> String {
     hex_encode_lower(&digest[..8])
 }
 
-/// Compute deterministic 16-hex SHA-256 digest of `value` after stripping volatile `cache_control`
-/// keys. Byte-for-byte identical to Node `computeSegmentDigest` (`sha256_hex16_strip_cache_control`).
 pub fn compute_segment_digest(value: &Value) -> String {
     let clean = strip_volatile_cache_control(value);
     let serialized = serde_json::to_string(&clean).unwrap_or_else(|_| "null".to_owned());
     sha256_hex16(serialized.as_bytes())
 }
 
-/// Compute deterministic 16-hex SHA-256 digest of a sanitizer policy/configuration value with
-/// canonical lexicographical key ordering.
 pub fn compute_policy_digest(policy: &Value) -> String {
     let canonical = canonicalize_for_digest(policy);
     let serialized = serde_json::to_string(&canonical).unwrap_or_else(|_| "null".to_owned());
@@ -254,15 +212,10 @@ pub struct CustomMatchRecord {
     pub locations: Vec<String>,
 }
 
-/// Diff-only cache record for a single sanitized segment (`system`, `tools`, or `turns[i]`).
-///
-/// For `SegmentMode::Passthrough`, `sanitized` is always `None` and `bytes` is
-/// `PASSTHROUGH_META_BYTES` plus operator indices, with no retained image/text payload.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SegmentRecord {
     pub raw_digest: String,
-    /// Per-attempt operator positions belong to the frozen system segment, including
-    /// passthrough segments. The cached payload already holds the actual text.
+    /// Per-attempt operator positions belong to the frozen system segment, including passthrough.
     pub gateway_injected_system_indices: Box<[usize]>,
     pub mode: SegmentMode,
     pub sanitized: Option<Value>,
@@ -275,7 +228,6 @@ pub struct SegmentRecord {
     pub bytes: usize,
 }
 
-/// Input parameters for building a diff-only [`SegmentRecord`].
 #[derive(Clone, Debug)]
 pub struct BuildSegmentRecordInput<'a> {
     pub raw_digest: &'a str,
@@ -309,9 +261,6 @@ impl<'a> BuildSegmentRecordInput<'a> {
     }
 }
 
-/// Materialize a cached segment record against the caller's current raw segment:
-/// - `Passthrough`: returns `raw_caller.clone()` (preserving caller `cache_control` and untouched payload).
-/// - `Override`: returns cached `sanitized` with `raw_caller`'s current `cache_control` markers synced.
 pub fn materialize_cached_segment(record: Option<&SegmentRecord>, raw_caller: &Value) -> Value {
     let Some(rec) = record else {
         return raw_caller.clone();
@@ -325,7 +274,6 @@ pub fn materialize_cached_segment(record: Option<&SegmentRecord>, raw_caller: &V
     }
 }
 
-/// Optional per-call or store-wide capacity & TTL overrides.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SanitizerPrefixLimits {
     #[serde(alias = "idleMs")]
@@ -390,7 +338,6 @@ impl EffectiveLimits {
     }
 }
 
-/// Runtime observability statistics (exact field parity with Node `getSanitizerPrefixCacheStats`).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SanitizerPrefixCacheStats {
     pub sessions: usize,
@@ -411,7 +358,6 @@ pub struct SanitizerPrefixCacheStats {
     pub oversized_skips: u64,
 }
 
-/// Confirmed session snapshot stored in the LRU pool.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionSnapshot {
     pub namespace: String,
@@ -431,8 +377,6 @@ struct SharedBlockEntry {
     bytes: usize,
 }
 
-/// Insertion-order LRU map backed by `HashMap` + `VecDeque` (same pattern as
-/// `ConversationCacheTtlPin` in `body_prep.rs`), mirroring JS `Map` iteration/eviction order.
 #[derive(Debug)]
 struct LruMap<V> {
     entries: HashMap<String, V>,
@@ -504,7 +448,6 @@ impl<V> LruMap<V> {
     }
 }
 
-/// Request arguments for [`SanitizerPrefixCache::prepare`].
 #[derive(Clone, Debug)]
 pub struct PreparePrefixRequest<'a> {
     pub system_digest: Option<&'a str>,
@@ -516,7 +459,6 @@ pub struct PreparePrefixRequest<'a> {
     pub limits: Option<SanitizerPrefixLimits>,
 }
 
-/// Matched prefix turns and carried state immediately preceding the tail to be scanned.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TurnPrefixMatch {
     pub matched_turn_count: usize,
@@ -524,7 +466,6 @@ pub struct TurnPrefixMatch {
     pub state_before_tail: Option<SanitizerState>,
 }
 
-/// Result of Stage-1 read-only [`SanitizerPrefixCache::prepare`].
 #[derive(Clone, Debug)]
 pub struct PreparedSanitizerPrefix {
     pub has_session_snapshot: bool,
@@ -540,8 +481,6 @@ pub struct PreparedSanitizerPrefix {
 }
 
 impl PreparedSanitizerPrefix {
-    /// Resolve matching prefix turns given the post-system sanitizer state (e.g. after scanning a
-    /// missed `system` block that consumed part of `codemodeRemaining`).
     pub fn resolve_turn_prefix(
         &self,
         state_after_system: Option<&SanitizerState>,
@@ -558,7 +497,6 @@ impl PreparedSanitizerPrefix {
     }
 }
 
-/// Builder staged during Stage-1 sanitization to assemble an unconfirmed [`SanitizerPrefixCommit`].
 #[derive(Clone, Debug)]
 pub struct SanitizerPrefixCommitBuilder {
     namespace: String,
@@ -614,7 +552,6 @@ impl SanitizerPrefixCommitBuilder {
         self.turns_chain_broken = true;
     }
 
-    /// Account turn reuse/scan metrics once per prepared request (idempotent).
     pub fn record_turn_metrics(
         &mut self,
         cache: &mut SanitizerPrefixCache,
@@ -629,7 +566,6 @@ impl SanitizerPrefixCommitBuilder {
         cache.stats.turns_scanned += scanned_count as u64;
     }
 
-    /// Build an unconfirmed commit handle for Stage-2 [`SanitizerPrefixCache::confirm`].
     pub fn build(&self) -> SanitizerPrefixCommit {
         let mut bytes = SESSION_BASE_BYTES;
         if let Some(sys) = &self.staged_system {
@@ -670,10 +606,7 @@ impl SanitizerPrefixCommitBuilder {
     }
 }
 
-/// Unconfirmed two-stage commit handle produced by [`SanitizerPrefixCommitBuilder::build`].
-///
-/// Must ONLY be passed to [`SanitizerPrefixCache::confirm`] after the upstream attempt succeeds
-/// (`verified`). Dropping without calling `confirm` leaves the cache completely untouched.
+/// Pass to `confirm` only after upstream succeeds; dropping leaves cache untouched.
 #[derive(Clone, Debug)]
 pub struct SanitizerPrefixCommit {
     pub namespace: String,
@@ -697,7 +630,6 @@ impl SanitizerPrefixCommit {
     }
 }
 
-/// Diff-only multi-turn sanitizer prefix cache + Layer-1 shared block cache store.
 #[derive(Debug)]
 pub struct SanitizerPrefixCache {
     defaults: EffectiveLimits,
@@ -730,12 +662,6 @@ impl SanitizerPrefixCache {
         }
     }
 
-    /// Build a diff-only [`SegmentRecord`].
-    ///
-    /// - Returns a `Passthrough` record (`sanitized = None`, `bytes = 96`) when unchanged.
-    /// - Returns an `Override` record when mutated and within `max_entry_bytes` (`512 KiB` default).
-    /// - Returns `None` and increments `oversized_skips` when serialized UTF-8 payload exceeds
-    ///   `max_entry_bytes`, prompting the caller to fall back to deterministic rescan.
     pub fn build_segment_record(
         &mut self,
         input: BuildSegmentRecordInput<'_>,
@@ -831,8 +757,6 @@ impl SanitizerPrefixCache {
         }))
     }
 
-    /// Channel-guarded Stage-1 `prepare`: hard-exempt channels immediately return `None` with
-    /// zero cache reads, zero LRU touches, and zero stats mutations.
     pub fn prepare_for_channel(
         &mut self,
         channel: SanitizerChannel,
@@ -846,8 +770,6 @@ impl SanitizerPrefixCache {
         self.prepare(namespace, session_key, req)
     }
 
-    /// Stage-1 read-only inspection of confirmed session prefix + Layer-1 shared block cache.
-    /// Never writes or overwrites confirmed session snapshots or shared blocks.
     pub fn prepare(
         &mut self,
         namespace: &str,
@@ -877,8 +799,7 @@ impl SanitizerPrefixCache {
         let mut system_hit: Option<Arc<SegmentRecord>> = None;
         let mut system_hit_source: Option<HitSource> = None;
         if let Some(sys_digest) = req.system_digest.filter(|s| !s.is_empty()) {
-            // KV-cache lock: confirmed session prefix matches by `raw_digest` + `state_in`
-            // regardless of `policy_digest` hot-reloads.
+            // KV-cache lock: confirmed session prefix matches by `raw_digest` + `state_in` across policy hot-reloads.
             let session_matched = snapshot
                 .as_ref()
                 .and_then(|s| s.system.as_ref())
@@ -989,8 +910,6 @@ impl SanitizerPrefixCache {
         })
     }
 
-    /// Channel-guarded Stage-2 `confirm`: hard-exempt channels immediately return `false` with
-    /// zero cache or stats mutations.
     pub fn confirm_for_channel(
         &mut self,
         channel: SanitizerChannel,
@@ -1004,9 +923,6 @@ impl SanitizerPrefixCache {
         self.confirm(commit, now_ms, limits)
     }
 
-    /// Stage-2 commit: persist a prepared [`SanitizerPrefixCommit`] into the confirmed session
-    /// LRU pool and Layer-1 shared block cache. Must ONLY be called after upstream success
-    /// (`verified`). Idempotent if called more than once on the same handle.
     pub fn confirm(
         &mut self,
         commit: &mut SanitizerPrefixCommit,
@@ -1089,7 +1005,6 @@ impl SanitizerPrefixCache {
         true
     }
 
-    /// Read-only inspection of a confirmed session snapshot without refreshing LRU order.
     pub fn peek(
         &self,
         namespace: &str,

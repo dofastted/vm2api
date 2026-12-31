@@ -1,4 +1,3 @@
-//! Isolated CLI-replay experiment. Run as the only test in this process.
 use super::*;
 use axum::{body::Body, http::Request};
 use futures_util::StreamExt;
@@ -64,7 +63,6 @@ struct Timeline {
     lookup_us: u64,
 }
 impl Timeline {
-    // Worker CPU is a diagnostic only. An await can yield to another task.
     fn worker_us(&self, start: &str, end: &str) -> Option<u64> {
         let (a, t) = self.cpu.get(start)?;
         let (b, u) = self.cpu.get(end)?;
@@ -87,8 +85,6 @@ impl Probe {
         } else if phase == "risk_publish" {
             assert_eq!(t.ban_task.take(), tokio::task::try_id());
         }
-        // The fused engine checks Tier 1 again during review. Attribute
-        // only the first config read to the pre-dispatch refusal check.
         let phase = if phase == "risk_config_ready" && t.marks.contains_key("risk_snapshot") {
             "review_config_ready"
         } else {
@@ -140,8 +136,6 @@ impl Probe {
 impl<S: Subscriber> Layer<S> for Probe {
     fn on_event(&self, e: &tracing::Event<'_>, _: Context<'_, S>) {
         let now = Instant::now();
-        // SSE can spawn a separate task below the HTTP middleware. Match
-        // the inline store call within the actual gate task on any worker.
         if e.metadata().target() == "gateway_risk::ban_reload" {
             let Some(task) = tokio::task::try_id() else {
                 return;
@@ -161,8 +155,6 @@ impl<S: Subscriber> Layer<S> for Probe {
         };
         let mut f = Fields::default();
         e.record(&mut f);
-        // Batch, lease and commit events carry other identities. They are not
-        // phases of one request, and would all collide on the empty ID.
         if f.request_id.is_empty() {
             return;
         }
@@ -170,8 +162,6 @@ impl<S: Subscriber> Layer<S> for Probe {
     }
 }
 
-// The first hop receives the real serialized request; delay only AFTER receipt.
-// cli-replay echo supplies the protocol frames and terminal usage for both paths.
 async fn upstream(pg: &TestPg, probe: Probe) -> tokio::task::JoinHandle<()> {
     let port: u16 = env::var("DISPATCH_REPLAY_PORT").unwrap().parse().unwrap();
     let http = reqwest::Client::builder()
@@ -293,8 +283,6 @@ async fn one(
     let end = Instant::now();
     let text = String::from_utf8(buf).unwrap();
     let coordination = if let (Some(b), Some((trigger, task))) = (board, release) {
-        // A local pool rejection has no upstream body and will never signal EOF.
-        // Do not infer a refund from an ambiguous timeout or transport error.
         let rejected =
             status == StatusCode::TOO_MANY_REQUESTS && text.contains("pool_overloaded") && {
                 let timelines = probe.0.lock();
@@ -491,8 +479,6 @@ async fn dispatch_bench() {
 }
 
 async fn prepare(pg: &TestPg) {
-    // The minimal single-request fixture otherwise aborts auth refresh transactions
-    // on missing scheduler_pools and makes evidence writes fail under load.
     pg.pool
         .get()
         .await

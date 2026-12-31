@@ -76,7 +76,6 @@ async fn final_only_stream_emits_english_immediately_and_translates_once_before_
             assert_eq!(transcript, "回显EOF textDone.");
         }
     }
-    // final_only 整轮译文在流收尾一次发生：第二批（EndTurn）编码未被翻译阻塞。
     let Some(crate::reply_injection::ReplyDisplay::Suffix { index, text }) =
         reply.finalize_final().await
     else {
@@ -258,7 +257,6 @@ async fn late_citations_and_signatures_exclude_their_text_from_the_provider() {
     }
 }
 
-/// 翻译一直不返回；开始等待时通知测试。
 #[derive(Default)]
 struct PendingFinal(Arc<tokio::sync::Notify>);
 #[async_trait::async_trait]
@@ -287,7 +285,6 @@ async fn same_batch_english_arrives_before_translation_and_disconnect_cancels_it
     let mut mask = GenericStreamMaskState::default();
     let mut reason = None;
     let mut limiter = None;
-    // 同批英文与 Stop 不被翻译阻塞：encode 在 EndTurn 只置位，全部事件一次性编完返回。
     let bytes = tokio::time::timeout(
         Duration::from_secs(3),
         encode_stream_events(
@@ -310,11 +307,9 @@ async fn same_batch_english_arrives_before_translation_and_disconnect_cancels_it
     .unwrap();
     let english = std::str::from_utf8(&bytes).unwrap();
     assert!(english.contains("EOF text"));
-    // OpenAI 风格终止帧：finish_reason 已随同批发出，未被翻译阻塞。
     assert!(english.contains("\"finish_reason\":\"stop\""));
     assert_eq!(mask.raw_usage.output_tokens, Some(2));
     assert!(reason.is_some());
-    // 客户端断开后整轮翻译立即取消，收尾返回空。
     drop(rx);
     let stall = reply.finalize_final().await;
     assert!(stall.is_none());
@@ -347,7 +342,6 @@ impl crate::prompt_translation::PromptTranslator for ReplyOnly {
     }
 }
 
-/// 按客户端收到的顺序拼出正文，结束帧记为 `<stop>`。
 fn transcript(wire: &str) -> String {
     wire.lines()
         .filter_map(|line| line.strip_prefix("data: "))
@@ -359,8 +353,6 @@ fn transcript(wire: &str) -> String {
         .collect()
 }
 
-/// Claude 主链路走完整的流任务和真实编码器：译文先于结束帧到达；工具轮照常结束；
-/// 等译文时客户端断开，立即释放执行位并按取消计费。
 #[tokio::test]
 async fn claude_stream_delivers_the_translation_before_stop_and_settles_a_disconnect() {
     use super::super::support::{CaptureLogSink, StubFleetStore};
@@ -495,7 +487,6 @@ async fn claude_stream_delivers_the_translation_before_stop_and_settles_a_discon
         };
         tokio::time::timeout(Duration::from_secs(10), async {
             if disconnect {
-                // 先读完已到达的数据：开始翻译前，英文必须已经发出。
                 tokio::select! {
                     biased;
                     () = read => {}

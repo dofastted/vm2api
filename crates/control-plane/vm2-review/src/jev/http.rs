@@ -91,7 +91,12 @@ pub struct JudgeRequest {
 #[derive(Clone, Debug, PartialEq)]
 pub enum JudgeReply {
     /// 2xx and the whole body read before the deadline.
-    Ok { status: u16, body: Vec<u8> },
+    Ok {
+        status: u16,
+        body: Vec<u8>,
+        /// Upstream `X-Request-Id` response header when present (bounded to 256 chars).
+        request_id: Option<String>,
+    },
     /// Non-2xx. Never propagate response text to a log or the requesting client.
     Status { status: u16, outcome: &'static str },
     /// 2xx headers arrived, then reading the body failed (deadline or connection lost): Node has
@@ -170,10 +175,18 @@ impl JudgeTransport for ReqwestTransport {
                 let outcome = read_http_error(resp, req.deadline).await;
                 return Ok(JudgeReply::Status { status, outcome });
             }
+            let request_id = resp
+                .headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+                .map(str::to_owned);
             match tokio::time::timeout_at(req.deadline, resp.bytes()).await {
                 Ok(Ok(body)) => Ok(JudgeReply::Ok {
                     status,
                     body: body.to_vec(),
+                    request_id,
                 }),
                 Ok(Err(_)) => Ok(JudgeReply::BodyFailed {
                     status,

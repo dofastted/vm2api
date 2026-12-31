@@ -1,13 +1,3 @@
-//! vm2-kernelops' [`ReadinessDocker`] (the Docker steps of `subscriptionTargetChecks`,
-//! vm-runtime.mjs:449-519) on the slot's own host:
-//!
-//! * `running` — `docker inspect --format INSPECT_FORMAT <slot>` → `Some(running)` when found;
-//!   missing (Engine 404 naming it) **and** daemon errors are `None` (Node: `found.status !==
-//!   'found'` refuses the target either way);
-//! * `mounts` — `docker inspect --format '{{json .Mounts}}' <slot>` → `{ ok, stdout }`;
-//! * `exec` — `docker <slotExecArgv(vm, argv, { user })>` with its timeout → `{ ok, stdout }`
-//!   (stdout trimmed like `sh`).
-
 use crate::BoxFut;
 use crate::host::DockerHosts;
 use serde_json::Value;
@@ -21,7 +11,7 @@ pub struct HostReadiness {
 }
 
 fn container(vm: &Value) -> String {
-    // `containerName(vm.id)` (the subscription checks name the slot by id, not runtime.container).
+    // Subscription checks target the slot by id, not runtime.container.
     vm2_slot::naming::container_name(vm.get("id").and_then(Value::as_str).unwrap_or(""))
 }
 
@@ -53,7 +43,6 @@ impl ReadinessDocker for HostReadiness {
             match tokio::time::timeout(Duration::from_secs(3), inspect).await {
                 Ok(Ok(Some(doc))) => Step {
                     ok: true,
-                    // `{{json .Mounts}}`: compact JSON of the array (`null` when absent).
                     stdout: serde_json::to_string(doc.get("Mounts").unwrap_or(&Value::Null))
                         .unwrap_or_default(),
                 },

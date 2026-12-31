@@ -1,14 +1,3 @@
-//! `gateway-sanitize` — Zero-IO per-attempt pre-sanitizers operating on [`gateway_ir::AttemptDraft`].
-//!
-//! Hard boundaries enforced at this layer:
-//! - **API-Direct exemption (C2/C4)**: all `TargetChannel::ApiDirect(_)` requests bypass brand
-//!   scrubbing, persona injection, and Gemini WAF v2.
-//! - **Official CC passthrough exemption**: verified official CC traffic (when `!fixed_official`)
-//!   bypasses third-party brand scrubbing and persona replacement, while still running
-//!   `session_switch_purify` and cross-account signature filtering when `slot_switched` (C1).
-//! - **Fail-Closed redaction**: when `ctx.redaction_enabled` is true, [`redactor::NativeRedactor`]
-//!   must succeed or reject the request — never silently forwarding unredacted text.
-
 pub mod anthropic;
 pub mod codex;
 pub mod gemini_waf;
@@ -28,7 +17,6 @@ pub enum SanitizeError {
     Unimplemented(&'static str),
 }
 
-/// Step 3 per-platform pre-sanitizer operating strictly on a per-attempt [`AttemptDraft`].
 pub trait PlatformPreSanitizer: Send + Sync {
     fn sanitizer_name(&self) -> &'static str;
 
@@ -66,7 +54,6 @@ mod tests {
         let mut draft = AttemptDraft::from_shared(Arc::new(req));
         let mut ctx = SlotContext::new(channel, "slot-1");
         let mut routing = routing;
-        // Opt in explicitly for the brand fixtures. Production defaults stay off.
         if routing
             .pointer("/anthropic/brand_sanitizer/enabled")
             .is_none()
@@ -96,8 +83,6 @@ mod tests {
         draft
     }
 
-    /// Google WAF v2 keeps its one-way neutral identity with redaction on;
-    /// reversible identity placeholders belong to the CC CRAG lane only.
     #[test]
     fn gemini_waf_identity_rewrite_stays_one_way_with_redaction_on() {
         let draft = identity_draft(
@@ -146,8 +131,6 @@ mod tests {
         );
         assert!(text.contains("Claude Code"), "{text}");
         assert!(text.contains("Claude Code Profile-1"), "{text}");
-        // Ordinary user prose is never scanned for brand replacement, and non-domestic brands
-        // (Cursor / ChatGPT) stay untouched.
         assert_eq!(
             draft.items()[0].block,
             gateway_ir::FlatBlock::text("Compare Cursor and ChatGPT?")
@@ -305,7 +288,6 @@ mod tests {
                 .trim(),
             "Powered by Qwen2.5-Coder."
         );
-        // Non-domestic brands (Cursor, Codex, ChatGPT, Gemini, OpenCode) are untouched on Anthropic CC.
         let non_domestic = identity_draft(
             cc,
             "You are Cursor using Codex and ChatGPT with OpenCode and Gemini.",

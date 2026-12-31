@@ -1,22 +1,3 @@
-//! PG18 reads that feed `vm2-schedcfg`'s topology builder when `kin-gateway` owns the scheduler
-//! topology (`KIN_SCHEDULER_TOPOLOGY_OWNER=rust`).
-//!
-//! Every loader returns the exact JSON object shape the Node control plane hands to
-//! `SchedulerRuntime.buildConfigSnapshot` (src/lib/scheduler/scheduler-runtime.mjs), so the
-//! builder ported from Node reads the same fields:
-//! - [`SchedulerPersistenceStore::load_topology_db_pools`][]: `listSchedulerPoolsPgAsync`
-//!   (scheduler-pools-repo.mjs:1050, `rowToPool` + `rowToMember`, 031 `allowed_models`,
-//!   032 `prompt_mask_mode` / member `prompt_mask_override`).
-//! - [`SchedulerPersistenceStore::load_topology_account_snapshots`][]: `listAllSnapshotsAsync`
-//!   (account-runtime-repo.mjs:191, `rowToAccount` + `mergeState` of `accounts` / `account_runtime`).
-//! - [`SchedulerPersistenceStore::load_topology_api_endpoints`][]: `#queryApiEndpointsPgAsync`
-//!   (scheduler-runtime.mjs:2946).
-//! - [`SchedulerPersistenceStore::load_topology_codex_runtime`][]: decoded `codex_slot_runtime`
-//!   rows (codex-runtime-repo.mjs) keyed by `vm_id`.
-//!
-//! Rows are read with `row_to_json`, so a column added by a later migration (or missing on an
-//! older schema) never breaks the read; a missing table reads as empty, like Node's `.catch`.
-
 use crate::auth::{current_time_ms, ms_to_iso};
 use crate::db::StoreDatabase;
 use crate::error::StoreError;
@@ -55,9 +36,6 @@ async fn query_json_rows(
         .collect())
 }
 
-/// `Number(x)` of a PG column read through `row_to_json`: SQL NULL → `0`, numeric text parsed,
-/// anything else (including a missing column, JS `undefined`) → `null` (JS `NaN`, which every
-/// `clampInt` in the builder maps to its fallback, as Node does).
 fn js_number(row: &Map<String, Value>, key: &str) -> Value {
     match row.get(key) {
         None => Value::Null,
@@ -80,12 +58,10 @@ fn js_number(row: &Map<String, Value>, key: &str) -> Value {
     }
 }
 
-/// `Boolean(Number(x))`.
 fn js_bool_num(row: &Map<String, Value>, key: &str) -> bool {
     js_number(row, key).as_f64().is_some_and(|x| x != 0.0)
 }
 
-/// `row.x ?? fallback` for a nullable column.
 fn nullish(row: &Map<String, Value>, key: &str, fallback: Value) -> Value {
     match row.get(key) {
         None | Some(Value::Null) => fallback,
@@ -93,12 +69,10 @@ fn nullish(row: &Map<String, Value>, key: &str, fallback: Value) -> Value {
     }
 }
 
-/// `row.x` as-is (`undefined` for a missing column is dropped by the builder's truthiness reads).
 fn raw(row: &Map<String, Value>, key: &str) -> Value {
     row.get(key).cloned().unwrap_or(Value::Null)
 }
 
-/// `parseJsonArray(raw)` (scheduler-pools-repo.mjs:154).
 fn parse_json_array(v: Option<&Value>) -> Value {
     match v {
         Some(Value::Array(a)) => Value::Array(a.clone()),
@@ -110,7 +84,6 @@ fn parse_json_array(v: Option<&Value>) -> Value {
     }
 }
 
-/// `normalizePromptMaskMode(raw)` (scheduler-pools-repo.mjs:93).
 fn normalize_prompt_mask_mode(v: Option<&Value>) -> &'static str {
     match v
         .and_then(Value::as_str)
@@ -135,7 +108,6 @@ fn normalize_thinking_signature_replace_mode(v: Option<&Value>) -> &'static str 
     }
 }
 
-/// `normalizePromptMaskOverride(raw)` (scheduler-pools-repo.mjs:101).
 fn normalize_prompt_mask_override(v: Option<&Value>) -> Value {
     match v
         .and_then(Value::as_str)
@@ -148,7 +120,6 @@ fn normalize_prompt_mask_override(v: Option<&Value>) -> Value {
     }
 }
 
-/// `rowToMember(row)` (scheduler-pools-repo.mjs:177).
 fn row_to_member(row: &Map<String, Value>) -> Value {
     let opt_num = |k: &str| match row.get(k) {
         None | Some(Value::Null) => Value::Null,
@@ -172,7 +143,6 @@ pub(crate) fn valid_pool_model_rules(raw: &str) -> bool {
         .is_ok_and(|ids| ids.iter().all(|id| !id.trim().is_empty()))
 }
 
-/// `rowToPool(row, members)` (scheduler-pools-repo.mjs:194): the fields `buildConfigSnapshot` reads.
 fn row_to_pool(row: &Map<String, Value>, members: Vec<Value>) -> Value {
     let idle = match row.get("unbound_idle_first_window_seconds") {
         None | Some(Value::Null) => Value::Null,
@@ -231,7 +201,6 @@ fn row_to_pool(row: &Map<String, Value>, members: Vec<Value>) -> Value {
     pool
 }
 
-/// `{ '5h': {...}, '7d': {...}, ... }` (`DEFAULT_UNIFIED`, accounts-repo.mjs:25).
 fn default_unified() -> Value {
     json!({
         "5h": { "utilization": 0, "reset": null, "status": "active" },
@@ -242,7 +211,6 @@ fn default_unified() -> Value {
     })
 }
 
-/// `rowToAccount(row)` (accounts-repo.mjs:33).
 fn row_to_account(row: &Map<String, Value>) -> Value {
     let extra: Value = match row.get("extra") {
         Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
@@ -283,7 +251,6 @@ impl SchedulerPersistenceStore {
             .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))
     }
 
-    /// `listSchedulerPoolsPgAsync(pgPool)`: every pool in `rowToPool` shape with its members.
     pub async fn load_topology_db_pools(&self) -> Result<Vec<Value>, StoreError> {
         let client = self.topology_client().await?;
         let pools = query_json_rows(
@@ -317,9 +284,6 @@ impl SchedulerPersistenceStore {
             .collect())
     }
 
-    /// `listAllSnapshotsAsync(pgPool)` (account-runtime-repo.mjs:191): `accounts FULL JOIN
-    /// account_runtime` keyed by `accounts.id ?? account_runtime.account_id`, each entry
-    /// `(key, rowToAccount(account) | null, mergeState(runtime, account) | null)`.
     pub async fn load_topology_account_snapshots(
         &self,
     ) -> Result<Vec<(String, Option<Value>, Option<Value>)>, StoreError> {
@@ -373,8 +337,6 @@ impl SchedulerPersistenceStore {
         Ok(out)
     }
 
-    /// `#queryApiEndpointsPgAsync(pgPool)` (scheduler-runtime.mjs:2946) in Node's `ep` shape, plus
-    /// `cooldown_until_ms` (`Date.parse(cooldown_until)`) on every key entry.
     pub async fn load_topology_api_endpoints(&self) -> Result<Vec<Value>, StoreError> {
         let client = self.topology_client().await?;
         let eps = query_json_rows(
@@ -454,7 +416,6 @@ impl SchedulerPersistenceStore {
             .collect())
     }
 
-    /// `geminiOwnersRepo.ownerMap()` (gemini-owners-repo.mjs:91): `env_id -> owner_user_id`.
     pub async fn load_topology_gemini_owners(&self) -> Result<Vec<(String, String)>, StoreError> {
         let client = self.topology_client().await?;
         let rows = query_json_rows(
@@ -472,7 +433,6 @@ impl SchedulerPersistenceStore {
             .collect())
     }
 
-    /// Every `codex_slot_runtime` row as read from PG (`row_to_json`), keyed by `vm_id`.
     pub async fn load_topology_codex_runtime_rows(
         &self,
     ) -> Result<Vec<(String, Map<String, Value>)>, StoreError> {
@@ -488,8 +448,6 @@ impl SchedulerPersistenceStore {
             .collect())
     }
 
-    /// `listAllCodexRuntimeAsync(pgPool)` (codex-runtime-repo.mjs:258): decoded
-    /// `codex_slot_runtime` rows keyed by `vm_id`, ready for `vm2_schedcfg::TopologyInput`.
     pub async fn load_topology_codex_runtime(&self) -> Result<HashMap<String, Value>, StoreError> {
         let rows = self.load_topology_codex_runtime_rows().await?;
         let mut out = HashMap::with_capacity(rows.len());
@@ -501,7 +459,6 @@ impl SchedulerPersistenceStore {
         Ok(out)
     }
 
-    /// Active proxy rows (`SELECT * FROM proxies WHERE deleted_at IS NULL`) for `vmProxyReady`.
     pub async fn load_topology_proxies(&self) -> Result<Vec<Value>, StoreError> {
         let client = self.topology_client().await?;
         let rows =
@@ -509,8 +466,6 @@ impl SchedulerPersistenceStore {
         Ok(rows.into_iter().map(Value::Object).collect())
     }
 
-    /// Today's distinct Anthropic & OpenAI/Codex session creations per `account_key`
-    /// (`vm_daily_session_creations`) for `day_key` (`YYYY-MM-DD` in the daily-session gate's reset timezone).
     pub async fn load_topology_daily_sessions_used(
         &self,
         day_key: &str,
@@ -551,9 +506,6 @@ impl SchedulerPersistenceStore {
         Ok(out)
     }
 
-    /// Today's Codex image counts per `usage_account_id` (`openai:<account id>`), or
-    /// `codex_vm:<id>` for a slot without one, from `usage_logs`
-    /// starting at `day_start_iso` (UTC RFC3339 start of the gate's reset-timezone day).
     pub async fn load_topology_codex_daily_images_used(
         &self,
         day_start_iso: &str,
@@ -578,7 +530,6 @@ impl SchedulerPersistenceStore {
                 if e.as_db_error()
                     .is_some_and(|db| db.code().code() == "42703") =>
             {
-                // Older schema without `image_billing_snapshot`: fall back to row count.
                 match client
                     .query(TOPOLOGY_CODEX_DAILY_IMAGES_USED_FALLBACK_SQL, &[&trimmed])
                     .await
@@ -621,12 +572,6 @@ impl SchedulerPersistenceStore {
         Ok(out)
     }
 
-    /// Registered cluster node IDs (`cluster_nodes.id`) for offline detection when live
-    /// `ClusterManager` state (`live_sources`) is not attached.
-    ///
-    /// Note: PG18 `cluster_nodes` stores static SSH node definitions only (no `status` column).
-    /// Live cluster node reachability (`Ssh` / `Direct` / `Offline`) is owned in-memory by
-    /// `vm2_cluster::manager::ClusterManager::slot_data_path` via `live_sources.cluster`.
     pub async fn load_topology_cluster_node_ids(&self) -> Result<HashSet<String>, StoreError> {
         let client = self.topology_client().await?;
         let rows = query_json_rows(&client, "SELECT id FROM cluster_nodes").await?;
@@ -640,8 +585,6 @@ impl SchedulerPersistenceStore {
         Ok(out)
     }
 
-    /// Same predicate as `openai_degraded::needs_recovery`. Keep the admission bit separate.
-    /// Tolerates pre-migration databases (`42P01` undefined_table / `42703` undefined_column).
     pub async fn load_topology_openai_degraded(
         &self,
     ) -> Result<Option<HashMap<String, bool>>, StoreError> {
@@ -659,7 +602,7 @@ impl SchedulerPersistenceStore {
                 if e.as_db_error()
                     .is_some_and(|db| matches!(db.code().code(), "42P01" | "42703")) =>
             {
-                // An unavailable schema cannot confirm that a restriction was lifted.
+                // Unavailable schema cannot confirm a restriction was lifted (fail-closed).
                 return Ok(None);
             }
             Err(e) => {
@@ -794,7 +737,6 @@ fn codex_clean_ms(val: Option<&Value>) -> Value {
     }
 }
 
-/// `decodeCodexRuntimeRow(row)` (`src/lib/db/repos/codex-runtime-repo.mjs:184`).
 pub fn decode_codex_runtime_row(row: &Map<String, Value>) -> Option<Value> {
     let vm_id = row
         .get("vm_id")
@@ -838,7 +780,6 @@ fn value_to_key(v: &Value) -> String {
     }
 }
 
-/// `toMs(iso)`: `Date.parse` of a timestamp column (`null` when absent / unparsable).
 fn to_ms(row: Option<&Map<String, Value>>, key: &str) -> Value {
     match row.and_then(|r| r.get(key)) {
         Some(Value::String(s)) => {
@@ -849,7 +790,6 @@ fn to_ms(row: Option<&Map<String, Value>>, key: &str) -> Value {
     }
 }
 
-/// `parse(text, fallback)` of a JSON text column.
 fn parse_text(row: Option<&Map<String, Value>>, key: &str, fallback: Value) -> Value {
     match row.and_then(|r| r.get(key)) {
         Some(Value::String(s)) => serde_json::from_str(s).unwrap_or(fallback),
@@ -858,7 +798,6 @@ fn parse_text(row: Option<&Map<String, Value>>, key: &str, fallback: Value) -> V
     }
 }
 
-/// `mergeState(rt, acc)` (account-runtime-repo.mjs:63).
 fn merge_state(rt: Option<&Map<String, Value>>, acc: Option<&Map<String, Value>>) -> Option<Value> {
     if rt.is_none() && acc.is_none() {
         return None;
@@ -908,13 +847,16 @@ fn merge_state(rt: Option<&Map<String, Value>>, acc: Option<&Map<String, Value>>
 
 const TOPOLOGY_DAILY_SESSIONS_USED_SQL: &str =
     "SELECT account_key, COUNT(DISTINCT session_id)::bigint AS used
-     FROM vm_daily_session_creations
-     WHERE platform IN ('anthropic', 'openai') AND day_key = $1
+     FROM (
+         (SELECT account_key, session_id FROM vm_daily_session_creations
+          WHERE platform = 'anthropic' AND day_key = $1 ORDER BY account_key, session_id)
+         UNION ALL
+         (SELECT account_key, session_id FROM vm_daily_session_creations
+          WHERE platform = 'openai' AND day_key = $1 ORDER BY account_key, session_id)
+         ORDER BY account_key, session_id
+     ) AS sessions
      GROUP BY account_key";
 
-/// Rows of image-only keys carry `delivered_images` whatever the terminal status; the other keys
-/// log `image_usage.generated_images` when a successful request made a number other than one.
-/// Grouped by the account that made the images: a slot can change accounts during the day.
 const TOPOLOGY_CODEX_DAILY_IMAGES_USED_SQL: &str =
     "SELECT COALESCE(NULLIF(usage_account_id, ''), 'codex_vm:' || vm_id) AS account,
             SUM(CASE
@@ -953,11 +895,40 @@ mod daily_sessions_sql_tests {
         assert!(super::valid_pool_model_rules("[\"*\"]"));
     }
 
-    #[test]
-    fn topology_daily_sessions_sql_covers_both_anthropic_and_openai() {
-        assert!(TOPOLOGY_DAILY_SESSIONS_USED_SQL.contains("'anthropic'"));
-        assert!(TOPOLOGY_DAILY_SESSIONS_USED_SQL.contains("'openai'"));
-        assert!(!TOPOLOGY_DAILY_SESSIONS_USED_SQL.contains("platform = 'anthropic'"));
+    #[tokio::test]
+    async fn topology_daily_sessions_sql_covers_both_anthropic_and_openai() {
+        let Some(pg) = crate::db::test_pg::IsolatedPgSchema::open("dailycounts", 2).await else {
+            return;
+        };
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(include_str!(
+                "../../../../migrations/018_vm_daily_session_creations.sql"
+            ))
+            .await
+            .unwrap();
+        client
+            .batch_execute(
+                "INSERT INTO vm_daily_session_creations VALUES
+            ('anthropic','a','2026-12-31','same','v1',1),
+            ('openai','a','2026-12-31','same','v2',2),
+            ('openai','a','2026-12-31','other','v2',3),
+            ('anthropic','a','2026-12-31','third','v1',4),
+            ('anthropic','b','2026-12-31','same','v3',5),
+            ('openai','b','2026-12-30','old','v3',6),
+            ('google','b','2026-12-31','extra','v3',7)",
+            )
+            .await
+            .unwrap();
+        let rows = client
+            .query(TOPOLOGY_DAILY_SESSIONS_USED_SQL, &[&"2026-12-31"])
+            .await
+            .unwrap();
+        let counts: std::collections::HashMap<String, i64> =
+            rows.iter().map(|row| (row.get(0), row.get(1))).collect();
+        drop(client);
+        pg.cleanup().await;
+        assert_eq!(counts, [("a".into(), 3), ("b".into(), 1)].into());
     }
 
     #[test]

@@ -1,23 +1,4 @@
-//! Credential-writing and seed routes of a slot (package P6b; Node `admin/panel-routes.mjs`):
-//!
-//! | route | Node | here |
-//! |---|---|---|
-//! | `PUT /vms/:id/oauth/credential` | :10379 | edit.rs |
-//! | `POST /vms/:id/oauth/to-setup-token` | :10423 | edit.rs |
-//! | `POST /vms/:id/credential/clear` | :7729 | clear.rs |
-//! | `POST /vms/:id/oauth/refresh` | :10507 | refresh.rs |
-//! | `POST /vms/:id/oauth/generate-auth-url` | :10123 | authlink.rs |
-//! | `POST /vms/:id/oauth/exchange-code` | :10207 | authlink.rs |
-//! | `POST /vms/import` | :9924 | import.rs |
-//! | `POST /codex/batch/preview`, `GET /codex/batch/capacity` | — | batch.rs |
-//! | `GET /vms/:id/seed-settings` | :8267 | seed.rs |
-//! | `PUT /vms/:id/seed-settings` | :8300 | seed.rs |
-//! | `POST /vms/:id/reset-fingerprint` | :7945 | fingerprint.rs |
-//!
-//! The import commit (`ctx.commitImportedOauth`, oauth/import-commit.mjs) is [`commit`]; the
-//! execution layer is [`port::SlotCredRuntime`]. Credential files are written only by vm2-oauth's
-//! [`vm2_oauth::refresh::RefreshCoordinator`] (single writer, host lock + Go file lock).
-
+pub mod account_import;
 pub mod authlink;
 pub mod batch;
 pub mod clear;
@@ -71,7 +52,6 @@ pub(crate) fn vm_not_found() -> Response {
     err(404, "vm_not_found", "VM not found")
 }
 
-/// `panelIdentity(req).user || panelIdentity(req).role || 'operator'`.
 pub(crate) fn actor_of(auth: &AuthContext) -> String {
     let i = auth.identity();
     let user = i.user.filter(|u| !u.is_empty());
@@ -84,7 +64,6 @@ pub(crate) fn actor_of(auth: &AuthContext) -> String {
     }
 }
 
-/// The commit context of a request (503 when vm2d did not wire the P6b services).
 pub(crate) fn commit_ctx(state: &PanelState) -> Result<CommitCtx, Response> {
     let svc = service(state).ok_or_else(unavailable)?;
     let unwired = || {
@@ -109,7 +88,6 @@ pub(crate) fn commit_ctx(state: &PanelState) -> Result<CommitCtx, Response> {
     })
 }
 
-/// `getVm` / `JSON.parse(readFileSync(vmPath))` with `existing.id = existing.id || id`.
 pub(crate) fn read_existing(cx: &CommitCtx, id: &str) -> Option<Value> {
     if !vm2_slot::vm_file::is_valid_vm_id(id) {
         return None;
@@ -130,8 +108,6 @@ pub(crate) fn read_existing(cx: &CommitCtx, id: &str) -> Option<Value> {
     Some(v)
 }
 
-/// `{ vm: summarizeVm(existing), oauth_email, has_refresh, official_cc_bootstrap, telemetry_error? }`
-/// (`has_refresh` is left out when the record has none, like `JSON.stringify` drops `undefined`).
 pub(crate) fn committed_answer(
     cx: &CommitCtx,
     existing: &Value,
@@ -169,7 +145,6 @@ pub(crate) fn committed_answer(
     d
 }
 
-/// `summarizeVm(existing, project, routing)`.
 pub(crate) fn summary(cx: &CommitCtx, existing: &Value) -> Value {
     super::summary::summarize_vm(existing, cx.now() as f64)
 }

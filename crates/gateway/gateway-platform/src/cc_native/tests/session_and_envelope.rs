@@ -51,7 +51,6 @@ pub(super) fn cc_native_outbound_session_honors_rebuild_passthrough_seed_and_sta
     let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-10");
     ctx.account_id = CompactString::const_new("acct-10");
 
-    // 1. Default `rebuild` mode: rewrites raw UUIDv4 to deterministic rebuilt UUID (`session_id != outbound_session_id`).
     let rebuild_opts = CcNativeBuildOptions {
         outbound_session_mode: Some("rebuild".to_owned()),
         outbound_epoch: Some("vm:vm-10:acct-10".to_owned()),
@@ -80,9 +79,6 @@ pub(super) fn cc_native_outbound_session_honors_rebuild_passthrough_seed_and_sta
         .unwrap();
     assert!(meta_uid.contains(&rebuilt_sid));
 
-    // 2. Stage 3 CRAG wire parity: `outbound_session_mode: "passthrough"` is disabled on
-    //    managed CRAG/SHM slots — ALWAYS synthesizes slot-isolated `X-Claude-Code-Session-Id`
-    //    and `metadata.user_id` (matching `rebuild` mode), and stays stable across followups.
     let pt_opts = CcNativeBuildOptions {
         outbound_session_mode: Some("passthrough".to_owned()),
         outbound_epoch: Some("vm:vm-10:acct-10".to_owned()),
@@ -116,8 +112,6 @@ pub(super) fn cc_native_outbound_session_honors_rebuild_passthrough_seed_and_sta
         .to_owned();
     assert_ne!(switched_sid.as_str(), client_uuid);
 
-    // 2b. Post-switch Turn N+1 (`slot_switched = false`, `session_purified = true`) retains
-    //     slot-isolated outbound session UUID & rebuilt metadata rather than leaking caller UUID.
     let mut purified_followup_ctx = ctx.clone();
     purified_followup_ctx.slot_switched = false;
     purified_followup_ctx.session_purified = true;
@@ -136,7 +130,6 @@ pub(super) fn cc_native_outbound_session_honors_rebuild_passthrough_seed_and_sta
     );
     assert_ne!(t3_sid.as_str(), client_uuid);
 
-    // 3. Per-slot `session_id_seed` derives slot-isolated HMAC UUIDv4 distinct across epochs.
     let seed_opts = CcNativeBuildOptions {
         outbound_session_mode: Some("rebuild".to_owned()),
         session_id_seed: Some("f".repeat(64)),
@@ -156,8 +149,6 @@ pub(super) fn cc_native_outbound_session_honors_rebuild_passthrough_seed_and_sta
     assert_ne!(seeded_sid, rebuilt_sid);
     assert!(is_uuid_v4_lower(&seeded_sid));
 
-    // 4. Two stateless requests with empty first user text but distinct `scheduler_session_id`
-    //    must NEVER collide onto the same outbound session ID on the same slot!
     let raw_empty = serde_json::to_vec(&json!({
         "model": "claude-sonnet-4-6",
         "max_tokens": 64,
@@ -207,12 +198,6 @@ pub(super) fn cc_native_outbound_session_honors_rebuild_passthrough_seed_and_sta
 }
 
 pub(super) fn cc_2_1_337_interactive_cli_full_rebuild_contract_parity() {
-    // 1. Official multi-block CC inbound stripped cleanly (billing, CLI/SDK, # Harness,
-    //    # Session-specific guidance, # Memory, # Environment, # Context management), custom
-    //    instructions relocated into `messages[0]` `<system-reminder>`, fresh random
-    //    `x-client-request-id` per attempt, human-turn `x-claude-code-prompt-id`, semicolon
-    //    `prev-tool-durations` latch fix, cumulative `sandy-plover` with `"mcp": true`,
-    //    and `ToolCall`/`ToolResult` exact key orders + `slot_switched` diagnostics reset.
     use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
 
     let make_turn2_req = |prompt_id: Option<&str>, prev_dur: Option<&str>| {
@@ -279,8 +264,6 @@ pub(super) fn cc_2_1_337_interactive_cli_full_rebuild_contract_parity() {
     let out_tr_a = CcNativeBuilder.fill(&draft_tr, &ctx).unwrap();
     let out_tr_b = CcNativeBuilder.fill(&draft_tr, &ctx).unwrap();
 
-    // Always `2.1.354 (external, cli)`, stream=true, Plan A 128000 for claude-fable-5-2,
-    // `display: "updates"`, 16 interactive betas!
     assert_eq!(
         out_tr_a.headers.get("user-agent").unwrap(),
         "claude-cli/2.1.354 (external, cli)"
@@ -302,12 +285,10 @@ pub(super) fn cc_2_1_337_interactive_cli_full_rebuild_contract_parity() {
             .count(),
         16
     );
-    // `slot_switched` clears `diagnostics.previous_message_id` to null!
     assert_eq!(
         out_tr_a.payload.diagnostics,
         Some(json!({"previous_message_id": null}))
     );
-    // Fresh random `x-client-request-id` per attempt!
     assert_ne!(
         out_tr_a.headers.get("x-client-request-id").unwrap(),
         out_tr_b.headers.get("x-client-request-id").unwrap()
@@ -316,9 +297,6 @@ pub(super) fn cc_2_1_337_interactive_cli_full_rebuild_contract_parity() {
         out_tr_a.payload.tools.as_ref().unwrap()[0]["input_schema"]["type"],
         "object"
     );
-    // Stage 3 CRAG wire parity: caller `prev-tool-durations` (`Read=216;mcp__ext__bash=298`)
-    // is NOT forwarded; Turn 2+ synthesizes slot-local durations (`11..78ms`) for the
-    // preceding turn's tools, and caller auxiliary/wiggly-dove/compaction headers are stripped!
     let synth_dur = out_tr_a
         .headers
         .get("x-claude-code-prev-tool-durations")
@@ -348,13 +326,11 @@ pub(super) fn cc_2_1_337_interactive_cli_full_rebuild_contract_parity() {
             .is_none()
     );
 
-    // `messages[0]` holds custom guide only (official CC boilerplate stripped, no duplication)
     let msg0_json = serde_json::to_string(&out_tr_a.payload.messages[0]).unwrap();
     assert!(msg0_json.contains("Custom team style guide only."));
     assert!(!msg0_json.contains("# Session-specific guidance"));
     assert!(!msg0_json.contains("x-anthropic-billing-header"));
 
-    // `tool_use` key order: type, id, name, input, caller; `tool_result` key order: tool_use_id, type, content
     let asst_raw = serde_json::to_string(&out_tr_a.payload.messages[1]["content"][1]).unwrap();
     let tr_raw = serde_json::to_string(&out_tr_a.payload.messages[2]["content"][0]).unwrap();
     let tu_keys = extract_top_level_json_keys(&asst_raw);
@@ -362,10 +338,6 @@ pub(super) fn cc_2_1_337_interactive_cli_full_rebuild_contract_parity() {
     assert_eq!(tu_keys, vec!["type", "id", "name", "input", "caller"]);
     assert_eq!(tr_keys, vec!["tool_use_id", "type", "content"]);
 
-    // 2. Compare Turn 1 -> ToolResult continuation -> Prompt 2 prompt_id, prev-tool-durations latch, & sandy-plover!
-    // Also verify adaptive thinking preserves thinking/betas across normal bare tool_use turns
-    // (eliminating 17<->13 beta oscillation), while an explicit unsigned thinking block or
-    // fixed-budget `enabled` thinking without signed history strips thinking + thinking betas atomically.
     let make_turn = |with_prompt2: bool, unsigned_asst: bool| {
         let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
             WireProtocol::Anthropic,
@@ -501,7 +473,6 @@ pub(super) fn cc_2_1_337_interactive_cli_full_rebuild_contract_parity() {
     let out_unsigned = CcNativeBuilder.fill(&draft_unsigned, &clean_ctx).unwrap();
 
     assert_eq!(out_t1.payload.max_tokens, 128_000);
-    // `prompt_id` stays identical across ToolResult continuation & rotates on Prompt 2!
     assert_eq!(
         out_t1.headers.get("x-claude-code-prompt-id").unwrap(),
         out_t2.headers.get("x-claude-code-prompt-id").unwrap()
@@ -510,7 +481,6 @@ pub(super) fn cc_2_1_337_interactive_cli_full_rebuild_contract_parity() {
         out_t2.headers.get("x-claude-code-prompt-id").unwrap(),
         out_p2.headers.get("x-claude-code-prompt-id").unwrap()
     );
-    // Prompt 2 omits `prev-tool-durations` (latch bug fixed!) while keeping cumulative `sandy-plover`!
     assert!(
         out_t2
             .headers
@@ -527,7 +497,6 @@ pub(super) fn cc_2_1_337_interactive_cli_full_rebuild_contract_parity() {
         out_p2.headers.get("x-claude-code-sandy-plover").unwrap(),
         r#"[{"name":"mcp__ext__bash","mcp":true}]"#
     );
-    // Adaptive model with bare `tool_use` (normal Claude adaptive skip) MUST preserve adaptive thinking + thinking betas!
     assert_eq!(
         out_adaptive_bare
             .payload
@@ -544,9 +513,7 @@ pub(super) fn cc_2_1_337_interactive_cli_full_rebuild_contract_parity() {
         .to_str()
         .unwrap();
     assert!(adaptive_betas.contains("interleaved-thinking-"));
-    // Non-adaptive `enabled` unsigned open loop STILL strips thinking -> `None` AND strips `thinking-*` & `interleaved-thinking-*` betas atomically!
     assert!(out_unsigned.payload.thinking.is_none());
-    // Adaptive model with an empty-signature Anthropic Thinking block MUST STILL strip thinking (prevents upstream 400).
     let mut req_empty_sig = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-4-6",
@@ -620,9 +587,6 @@ pub(super) fn cc_2_1_337_interactive_cli_full_rebuild_contract_parity() {
     assert!(!unsigned_betas.contains("thinking-"));
     assert!(!unsigned_betas.contains("interleaved-thinking-"));
 
-    // 3. Stage 3 CRAG wire parity: caller `prompt_id` & `agent_id` MUST NOT leak onto CRAG slots —
-    //    always generates fresh slot-isolated `x-claude-code-prompt-id`, emits `main`/`main`,
-    //    omits `x-claude-code-agent-id`, and preserves `"auto"` baseline `32000`.
     let custom_pid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
     let mut req_agent =
         NormalizedFlatRequest::new(RoutingFacts::new(WireProtocol::Anthropic, "auto", true));
@@ -725,8 +689,6 @@ pub(super) fn cc_2_1_337_p3_subagent_wire_parse_and_rebuild_preserves_subagent_t
     let cch = compute_claude_code_cch(project_billing_fields(&placeholder).as_bytes());
     let sealed_raw = placeholder.replacen("cch=00000;", &format!("cch={cch};"), 1);
 
-    // P3 inbound omits BOTH `x-claude-1p-request-class` AND `x-claude-code-request-class`,
-    // providing only `x-claude-code-agent-id` + `x-claude-code-agent-type`.
     let mut headers = HeaderMap::new();
     headers.insert(
         "user-agent",
@@ -780,9 +742,6 @@ pub(super) fn cc_2_1_337_p3_subagent_wire_parse_and_rebuild_preserves_subagent_t
     parsed.after_parse();
     let draft = AttemptDraft::from_shared(Arc::new(parsed));
 
-    // 1. Stage 3 CRAG wire parity: custom subagents (`Explore`) run as standard `main`/`main`
-    //    with `builtin_task_kind: None` — caller `agent-id`/`agent-type`/`cc_is_subagent=true`
-    //    do NOT leak to CRAG, while `first_user_prefix` and #4195 cache-breakpoint invariants hold.
     let crag_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-p3");
     let crag_out = CcNativeBuilder
         .fill_with_options(&draft, &crag_ctx, &CcNativeBuildOptions::default())
@@ -812,10 +771,6 @@ pub(super) fn cc_2_1_337_p3_subagent_wire_parse_and_rebuild_preserves_subagent_t
             .and_then(Value::as_str),
         Some("Reply with SUBAGENT_OK")
     );
-    // P3 Turn 1 CRAG UDS: Scheme A (#4195) omits the static breakpoint on relocated
-    // `system[2]` (`blocks[0]`), while Invariant 2 carries stripped `messages[1]`
-    // `# Environment`'s breakpoint backward onto `messages[0]`'s tail block so total
-    // `messages[0]` breakpoints remains 1 (no double-stamping, leaving budget for CRAG).
     let crag_msg0_blocks = crag_out.payload.messages[0]["content"].as_array().unwrap();
     let crag_msg0_ccs: usize = crag_msg0_blocks
         .iter()
@@ -842,7 +797,6 @@ pub(super) fn cc_2_1_337_p3_subagent_wire_parse_and_rebuild_preserves_subagent_t
         "messages[1] remains pure-control awaiting CRAG # Environment injection"
     );
 
-    // 2. Fixed-system mode also omits `cc_is_subagent=true;` on `system[0]`.
     let fixed_opts = CcNativeBuildOptions {
         emit_fixed_system_on_crag: true,
         ..CcNativeBuildOptions::default()
@@ -857,9 +811,6 @@ pub(super) fn cc_2_1_337_p3_subagent_wire_parse_and_rebuild_preserves_subagent_t
 }
 
 pub(super) fn transport_envelope_caps_huge_first_user_prefix_to_32_utf16_units() {
-    // Regression test for ph24 P0 (`SHM actor channel unavailable`): a 200 KiB first user
-    // prompt must NEVER be copied verbatim into `transport_envelope.first_user_prefix`, which
-    // would inflate CRAG's `DataKind::RequestHead` frame beyond `MAX_DATA_PAYLOAD_BYTES` (128 KiB).
     let huge_prompt = format!("Hello🚀World! {}", "x".repeat(200_000));
     let body = json!({
         "model": "claude-sonnet-5-5",
@@ -932,7 +883,6 @@ pub(super) fn cc_native_builder_chains_previous_message_id_and_resets_on_slot_sw
 
 pub(super) fn cc_native_transport_envelope_propagates_real_caller_cwd_and_never_forges_tmp_workspace()
  {
-    // 1. Caller facts travel with the user, with the validated PWD also on the envelope.
     let mut req_with_pwd = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-4-6",
@@ -987,8 +937,6 @@ pub(super) fn cc_native_transport_envelope_propagates_real_caller_cwd_and_never_
     let text = serde_json::to_string(&configured.payload.messages).unwrap();
     assert!(!text.contains("Europe/Berlin") && !text.contains("de-DE"));
     assert!(text.contains("Language: Rust"));
-    // Cross-OS caller `# Environment` MUST NOT be injected into `messages[0]`;
-    // CRAG owns the single slot-aligned `# Environment` (5.x `messages[1]` / 4.x `system[3]`).
     assert!(!text.contains("# Environment"));
     assert!(!text.contains("Platform: darwin"));
     assert!(!text.contains("OS Version: Darwin 25"));
@@ -1046,8 +994,6 @@ pub(super) fn cc_native_transport_envelope_propagates_real_caller_cwd_and_never_
             .get("slot_defaults")
             .is_none()
     );
-    // vm2api#4806: no client memory dir is forwarded unless the sanitizer set one (new workers
-    // only), and a set one travels verbatim, independent of `environment.enabled`.
     assert!(
         env_with_pwd["crag_prompt_spec"]["sections"]["environment"]
             .get("memory_dir")
@@ -1074,8 +1020,6 @@ pub(super) fn cc_native_transport_envelope_propagates_real_caller_cwd_and_never_
         );
     }
 
-    // `PWD=` inside stripped `# Environment` is recovered into `caller_cwd` + `sections.environment.cwd`
-    // while internal probe paths (`/run/kin/work`) are rejected.
     for (facts, expected_cwd) in [
         ("PWD=C:\\Projects\\example", Some("C:\\Projects\\example")),
         ("PWD=/run/kin/work", None),
@@ -1100,8 +1044,6 @@ pub(super) fn cc_native_transport_envelope_propagates_real_caller_cwd_and_never_
         assert!(!msg_text.contains("/run/kin/work"));
     }
 
-    // 2. Request with NO `pwd` (both `virtual_cwd == None` and `virtual_cwd == Some(...)`):
-    //    omits `caller_cwd`, `virtual_cwd`, and `sections.environment.cwd`; NEVER emits `/tmp/workspace`!
     let mut req_no_pwd = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-4-6",
@@ -1143,8 +1085,6 @@ pub(super) fn cc_native_transport_envelope_propagates_real_caller_cwd_and_never_
         );
     }
 
-    // 3. The local fixed template (`emit_fixed_system_on_crag: true`, e.g. http_mock / legacy count_tokens)
-    //    preserves `# Memory` and `# Context management` while never leaking `/run/kin/work`.
     let out_local = CcNativeBuilder
         .fill_with_options(
             &draft_no_pwd,
@@ -1251,7 +1191,6 @@ pub(super) fn cc_native_auxiliary_reuses_main_session_uuid_while_preserving_isol
         "auxiliary on the same pinned slot must reuse main session UUID"
     );
 
-    // Concurrent independent session on the same slot stays isolated.
     let mut other_hdrs = HeaderMap::new();
     other_hdrs.insert(
         "x-claude-code-session-id",
@@ -1271,7 +1210,6 @@ pub(super) fn cc_native_auxiliary_reuses_main_session_uuid_while_preserving_isol
         main_sid
     );
 
-    // Slot switch (`acc-a -> acc-b`) mints a fresh session UUID.
     let mut ctx_b = SlotContext::new(TargetChannel::CcNativeCrag, "acc-b");
     ctx_b.account_id = acct_b.into();
     ctx_b.slot_switched = true;

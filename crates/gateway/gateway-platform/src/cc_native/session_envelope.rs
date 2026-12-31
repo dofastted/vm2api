@@ -1,5 +1,3 @@
-//! Session UUID isolation, outbound `metadata`, and `crag_prompt_spec` transport envelope builders.
-
 use super::headers::resolve_validated_compaction_trigger;
 use super::protocol::first_real_user_text_from_draft;
 use super::{CC_CLI_IDENTITY, CcNativeBuildOptions, CcPromptMode, CcPromptSectionsConfig};
@@ -44,9 +42,6 @@ pub(super) fn resolve_cc_session_uuid(
         ctx.channel,
         TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
     );
-    // Stage 3 CRAG wire parity: always synthesize slot-isolated `X-Claude-Code-Session-Id`
-    // on managed CRAG/SHM slots (disable raw `outbound_session == "passthrough"` & strict
-    // passthrough session forwarding).
     let mode = if is_crag_native {
         "rebuild"
     } else {
@@ -122,9 +117,7 @@ pub(super) fn build_cc_metadata(
         ctx.channel,
         TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
     );
-    // Preserve valid official caller metadata only on non-CRAG/SHM channels when neither
-    // switching accounts nor post-switch purified. Managed CRAG/SHM slots ALWAYS synthesize
-    // slot-isolated `device_id` + `account_uuid` + `session_id` so raw caller identity never leaks.
+    // Managed CRAG/SHM slots always synthesize slot-isolated metadata so raw caller identity never leaks.
     if !is_crag_native && !ctx.slot_switched && !ctx.session_purified {
         if let Some(Value::Object(meta)) = &draft.passthrough().anthropic_metadata {
             if let Some(Value::String(uid)) = meta.get("user_id") {
@@ -260,8 +253,7 @@ pub(super) fn build_cc_transport_envelope(
         ),
     );
 
-    // Emit `crag_prompt_spec` for BOTH `CcNativeCrag` AND `CcNativeShm` so SHM never falls back
-    // to default preserve+prepend dual-prompt assembly!
+    // Emit `crag_prompt_spec` for both `CcNativeCrag` and `CcNativeShm` so SHM never falls back to dual-prompt assembly.
     if matches!(
         ctx.channel,
         TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
@@ -367,7 +359,6 @@ pub(super) fn build_cc_transport_envelope(
                 env_sec.insert("cwd".to_owned(), Value::String(cwd.clone()));
             }
         }
-        // Set by the sanitizer only for `caller_paths_verbatim_v1` workers (vm2api#4806).
         if let Some(mem) = draft
             .outbound_client_memory_dir
             .as_deref()

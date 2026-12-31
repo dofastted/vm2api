@@ -777,7 +777,8 @@ impl ControlPlaneRuntime {
 
         // 7. P6Runtime + AccountQuotaBook (hydrated from PG) + Usage plane + PR #4294 Codex.
         let quota_flusher = QuotaFlusher::new(vm2_store.clone());
-        let account_quota_book = AccountQuotaBook::new(Some(quota_flusher.clone()));
+        let account_quota_book =
+            AccountQuotaBook::with_store(Some(quota_flusher.clone()), vm2_store.clone());
         hydrate_account_book(&vm2_store, &account_quota_book).await;
         let codex_cred = Arc::new(
             GatewaySlotCredRuntime::new(
@@ -792,6 +793,10 @@ impl ControlPlaneRuntime {
             )
             .with_codex_per_slot_refresher(Arc::clone(&wired.codex_per_slot_refresher)),
         );
+        wired
+            .dataplane
+            .failover
+            .set_siwc_provider(Arc::new(codex_cred.siwc()));
         let update_degraded = wired.degraded_update_callback();
         let p6_runtime = P6Runtime::new(P6Inputs {
             update_degraded: Arc::clone(&update_degraded),

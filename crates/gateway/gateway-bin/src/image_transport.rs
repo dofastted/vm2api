@@ -1,5 +1,3 @@
-//! HTTP/1 vectored writes retain each Bytes allocation until it leaves Hyper's queue.
-//! Track only those allocations, never a connection-wide byte count or body poll.
 use axum::extract::connect_info::Connected;
 use axum::serve::{IncomingStream, Listener};
 use bytes::Bytes;
@@ -24,12 +22,9 @@ use tokio::time::Instant;
 
 pub struct GatewayListener(pub TcpListener);
 
-/// Every client connection of this process, upgraded ones included.
 #[cfg(unix)]
 static OPEN: Mutex<BTreeSet<RawFd>> = Mutex::new(BTreeSet::new());
 
-/// Ends every client connection. To the requests on them it looks like their clients left, so
-/// each route settles by its own rule for that. Returns how many connections were open.
 pub(crate) fn disconnect_clients() -> usize {
     #[cfg(unix)]
     {
@@ -156,8 +151,7 @@ impl Drop for TrackedBytes {
 }
 
 impl GatewayConnection {
-    /// HTTP/1 runs one handler at a time. Never install a connection-wide
-    /// watch for a multiplexed HTTP/2 request.
+    /// Never install a connection-wide EOF watch on multiplexed HTTP/2.
     pub(crate) fn defer_eof(
         version: http::Version,
         extensions: &http::Extensions,
@@ -195,8 +189,6 @@ impl GatewayConnection {
         )
     }
 
-    /// Bytes written so far of the tracked data at address `start`, until it is
-    /// dropped. Final once its deadline has passed: nothing is written after that.
     pub(crate) fn written(&self, start: usize) -> Option<usize> {
         self.writes.lock().get(&start).map(|p| p.written)
     }
@@ -213,8 +205,7 @@ impl AsyncRead for GatewaySocket {
         if buf.filled().len() != before || buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        // Hyper can deliver the last body frame and check EOF in the same
-        // poll, before the service has even run. Give it a turn to claim EOF.
+        // Hyper can deliver the last body frame and check EOF in the same poll before the service runs.
         if !self.deferred_eof {
             self.deferred_eof = true;
             cx.waker().wake_by_ref();
@@ -230,6 +221,11 @@ impl AsyncRead for GatewaySocket {
 }
 
 impl GatewaySocket {
+    #[cfg(test)]
+    pub(crate) fn connection(&self) -> &GatewayConnection {
+        &self.connection
+    }
+
     fn check_peer(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
         if let Some(timer) = &mut self.recheck
             && timer.as_mut().poll(cx).is_pending()
@@ -241,7 +237,6 @@ impl GatewaySocket {
             let Poll::Ready(peek) = self.tcp.poll_peek(cx, &mut ReadBuf::new(&mut byte)) else {
                 return Ok(());
             };
-            // READ_CLOSED can arrive behind a pipelined request still in the kernel.
             if peek? == 0
                 || self
                     .tcp
@@ -250,9 +245,7 @@ impl GatewaySocket {
                     .transpose()?
                     .is_some_and(|r| r.is_read_closed())
             {
-                // FIN alone also means shutdown(SHUT_WR). A single informational
-                // response elicits a reset from a closed peer without committing
-                // a final status or interrupting a client still reading.
+                // FIN alone can mean shutdown(SHUT_WR); send 102 Processing to elicit RST from a closed peer.
                 self.probe = b"HTTP/1.1 102 Processing\r\n\r\n";
                 self.checked_fin = true;
             }
@@ -269,7 +262,6 @@ impl GatewaySocket {
         {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        // Unread data and EOF both stay readable. Avoid spinning on readiness.
         let next = Instant::now() + Duration::from_millis(50);
         let timer = self
             .recheck
@@ -338,15 +330,12 @@ impl AsyncWrite for GatewaySocket {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // Hyper polls flush even while the service is pending, including when
-        // its read buffer is nonempty and it stops checking for EOF. An I/O
-        // error here drops the handler and its normal cancellation guards.
+        // Hyper polls flush while pending even with unread input; returning Err drops the handler.
         if self.connection.http1.phase.load(Ordering::Acquire) == WAITING {
             self.check_peer(cx)?;
             std::task::ready!(self.flush_probe(cx))?;
         } else if self.checked_fin {
-            // The service returning doesn't mean Hyper has written the reply.
-            // Exposing EOF earlier truncates large responses under backpressure.
+            // Exposing EOF before Hyper finishes writing truncates large responses under backpressure.
             self.checked_fin = false;
             self.deferred_eof = false;
             self.connection.http1.reader.wake();
@@ -412,7 +401,6 @@ mod tests {
     #[tokio::test]
     async fn a_stalled_write_reports_a_final_count_after_its_deadline() {
         let mut listener = GatewayListener(TcpListener::bind("127.0.0.1:0").await.unwrap());
-        // It never reads, so the socket buffers fill up.
         let _client = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();

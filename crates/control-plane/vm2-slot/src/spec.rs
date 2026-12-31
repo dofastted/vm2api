@@ -1,24 +1,3 @@
-//! Container specs of slot containers — the structured form of the
-//! `docker run` argv the Node control plane builds (2.0.148.2):
-//!
-//! * Docker slots: `startVmRuntimeAdmitted` `vm/vm-runtime.mjs:1996-2011,2241-2354`
-//!   with `dockerSlotResourceArgs` :1850, `dockerSlotUserArgs` :1559,
-//!   `cragDockerSandboxArgs` :584, `cragDockerAppArmorProfile` :178,
-//!   `cragCustomOsDockerMountArgs` :608, `computerDockerArgs` :1526,
-//!   `slotGuestBinMountArgs` :1480, `cragSlotProfileEnvArgs` :1839,
-//!   `slotContainerCommand` :751 (`kernelCpuCommand`, `vm/kernel-cpu.mjs`),
-//!   `dockerLxcfsMountArgs` (`vm/custom-os-runtime.mjs:236`),
-//!   `slotNetworkArgs` (`vm/egress.mjs:2914`).
-//! * KVM runners: `buildKvmRunArgs` :1623 with `kvmEnvPairs` :1233,
-//!   `kvmMachineFields` (`vm/kvm-machine.mjs:157`), `readFingerprintSmbios`
-//!   :1293, `kvmVsockSecurityArgs` :693, `kvmContainerMemory` :189.
-//!   Legacy 9p is what production runs (33 of 33 slots); the custom-erofs
-//!   branch is ported but **not used in production**.
-//!
-//! [`crate::engine_create::create_body`] translates the ordered arguments into an Engine API
-//! request. Host probes (files, AppArmor, vsock, uid) are explicit inputs ([`HostFacts`],
-//! [`SlotFacts`]), so the builder is a pure function.
-
 use std::sync::OnceLock;
 
 use crate::capacity::{
@@ -45,9 +24,6 @@ use crate::naming::{
     pinned_kvm_image, slot_guest_bin_dir, slot_network_for_vm, slot_paths,
 };
 use crate::owner::{runtime_user, socks_uid_for};
-
-// ---------------------------------------------------------------------------
-// Constants (vm-runtime.mjs / custom-os-runtime.mjs)
 
 pub const KVM_CAPS: [&str; 6] = [
     "SETUID",
@@ -78,17 +54,13 @@ pub const KVM_GUEST_BIN_DIR: &str = "/opt/kin-guest/usr/local/bin";
 pub const CRAG_V2_SECCOMP_FILE: &str = "crag-v2-seccomp.json";
 pub const KVM_VSOCK_SECCOMP_FILE: &str = "kvm-vsock-seccomp.json";
 
-/// `docker/kin-kvm/guest/kin-kernel-cpu` (the CPU wrapper of non-CRAG kin-kernel).
 pub const KERNEL_CPU_SCRIPT: &str = include_str!("../data/slotdrv/kin-kernel-cpu");
 const CRAG_V2_SECCOMP_TEXT: &str = include_str!("../data/slotdrv/crag-v2-seccomp.json");
 const KVM_VSOCK_SECCOMP_TEXT: &str = include_str!("../data/slotdrv/kvm-vsock-seccomp.json");
 
-/// A seccomp profile shipped with the control plane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeccompProfile {
-    /// `crag-v2-seccomp.json`: CRAG v2 Docker slots (user namespaces).
     CragV2,
-    /// `kvm-vsock-seccomp.json`: custom-erofs runners with vhost-vsock (Docker default + AF_VSOCK).
     KvmVsock,
 }
 
@@ -100,7 +72,7 @@ impl SeccompProfile {
         }
     }
 
-    /// The profile file bytes (the Docker CLI sends the *content*; so must the Engine API).
+    /// Engine API expects the raw profile JSON content, not a file path.
     pub fn text(self) -> &'static str {
         match self {
             SeccompProfile::CragV2 => CRAG_V2_SECCOMP_TEXT,
@@ -108,7 +80,6 @@ impl SeccompProfile {
         }
     }
 
-    /// Parsed profile (for comparing with what `docker inspect` reports).
     pub fn json(self) -> &'static JsValue {
         static CRAG: OnceLock<JsValue> = OnceLock::new();
         static VSOCK: OnceLock<JsValue> = OnceLock::new();
@@ -120,7 +91,6 @@ impl SeccompProfile {
     }
 }
 
-/// One `--security-opt`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecurityOpt {
     NoNewPrivileges,
@@ -129,10 +99,7 @@ pub enum SecurityOpt {
 }
 
 impl SecurityOpt {
-    /// The `HostConfig.SecurityOpt` value for the Engine API: the Docker CLI
-    /// replaces `seccomp=<file>` by `seccomp=<compact JSON of the file>`
-    /// (`parseSecurityOpts`, `json.Compact`), which is also what `docker
-    /// inspect` reports back and what the rebuild check compares.
+    /// Compact JSON matches Docker CLI's `HostConfig.SecurityOpt` and what `docker inspect` returns.
     pub fn engine_value(&self) -> String {
         match self {
             SecurityOpt::Seccomp(profile) => {
@@ -144,7 +111,6 @@ impl SecurityOpt {
     }
 }
 
-/// Go `json.Compact`: drop insignificant whitespace, keep everything else byte for byte.
 pub fn json_compact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let (mut in_str, mut esc) = (false, false);
@@ -168,7 +134,6 @@ pub fn json_compact(text: &str) -> String {
     out
 }
 
-/// One element of the `docker run` command line, in Node's order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunArg {
     Detach,
@@ -199,13 +164,11 @@ pub enum RunArg {
         key: String,
         value: String,
     },
-    /// `-v src:dst[:ro]`.
     Volume {
         source: String,
         target: String,
         readonly: bool,
     },
-    /// `--mount type=bind,source=…,target=…[,readonly]`.
     BindMount {
         source: String,
         target: String,
@@ -219,32 +182,25 @@ pub enum RunArg {
     Workdir(String),
 }
 
-/// What the container is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpecKind {
     DockerSlot,
     KvmRunner,
 }
 
-/// Where the image reference came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageSource {
-    /// Catalog tag (`imageForKernel` / `kvmImageForKernel`): mutable.
     Catalog,
-    /// `vm.machine.kvm_image_id` (Node: compat point 8).
     Pinned,
-    /// Image ID of the runner being replaced (Rust-only, DIFFERENCES.md D11).
     InheritedFromRunner,
 }
 
-/// The image a container is created from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageChoice {
     pub image: String,
     pub source: ImageSource,
 }
 
-/// A slot container to create.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContainerSpec {
     pub kind: SpecKind,
@@ -295,46 +251,25 @@ impl ContainerSpec {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Inputs
-
-/// The kernel's DMI directory, also the bind target of a Docker slot's own DMI files.
 pub const SYS_DMI_ID: &str = "/sys/devices/virtual/dmi/id";
 
-/// Host-level facts Node probes at call time.
 #[derive(Clone, Debug)]
 pub struct HostFacts {
-    /// Project root as the control plane sees it (Node `projectRoot`).
     pub project_root: String,
-    /// Working directory for `path.resolve` (the control plane runs with `/`).
     pub cwd: String,
-    /// Container → host path map (`hostMapEntries`, see [`crate::host_path`]).
     pub host_map: Vec<MountEntry>,
-    /// `process.getuid() === 0`.
     pub running_as_root: bool,
-    /// `process.getgid()` (only used when not root: `--group-add`).
     pub gid: u32,
-    /// Directory holding `crag-v2-seccomp.json` / `kvm-vsock-seccomp.json` on the
-    /// host (Node: the module directory `src/lib/vm`).
     pub seccomp_dir: String,
-    /// `process.platform === 'linux'`.
     pub linux: bool,
-    /// `/sys/module/apparmor/parameters/enabled` is `Y`.
     pub apparmor_enabled: bool,
-    /// `/proc/sys/kernel/apparmor_restrict_unprivileged_userns` is `1`.
     pub userns_restricted: bool,
-    /// `/dev/vhost-vsock` opens read-write.
     pub vhost_vsock_usable: bool,
-    /// `/dev/vsock` exists.
     pub vsock_device: bool,
-    /// All four `/var/lib/lxcfs/proc/*` files exist.
     pub lxcfs_files: bool,
-    /// [`SYS_DMI_ID`] exists. WSL2 and some ARM kernels lack it, and runc cannot create a mount
-    /// point inside sysfs, so binding over it there would fail the container start.
+    /// WSL2 and some ARM kernels lack `/sys/devices/virtual/dmi/id`, and runc cannot create mount points in sysfs.
     pub sys_dmi_id: bool,
-    /// `KIN_KERNEL_BIN` is set and exists (`mountKernel`).
     pub kernel_bin: bool,
-    /// `oauthAuthBinPath(projectRoot)` exists.
     pub oauth_helper: bool,
 }
 
@@ -344,34 +279,21 @@ impl HostFacts {
     }
 }
 
-/// Per-slot facts gathered by the driver before building.
 #[derive(Clone, Debug, Default)]
 pub struct SlotFacts {
-    /// `ensureSlotComputer` result: MAC (Docker slots) and hostname.
     pub computer_mac: String,
     pub computer_hostname: String,
-    /// `vms/<id>/cli-home/.kin/kin-kernel` exists (wrap CLI sample).
     pub wrap_kernel: bool,
-    /// The image carries `org.vm2api.regular-etc-targets=1`.
     pub regular_etc_targets: bool,
-    /// Which of `os-release`, `localtime`, `timezone` under the computer's
-    /// `system/etc` are regular (non-symlink) files.
     pub etc_regular_files: Vec<String>,
-    /// `activeCragManifestForSlot(...).capabilities` (raw).
     pub active_crag_caps: Option<JsValue>,
-    /// Contents of `vms/<id>/kvm/fingerprint/qemu-smbios.args`.
     pub smbios_args: Option<String>,
-    /// Value Node would get from `crypto.randomUUID()` for an invalid SMBIOS UUID.
     pub fallback_uuid: String,
-    /// Resolved accelerator of a KVM runner (`kvm` | `tcg`).
     pub accel: String,
-    /// custom-erofs / custom-OS facts (not used in production).
     pub custom: CustomFacts,
-    /// Read-only physical-machine persona overrides (`/sys/devices/virtual/dmi/id`, `/proc/cpuinfo`, etc.).
     pub physical_persona: PhysicalPersonaFacts,
 }
 
-/// Which physical-machine persona files/dirs exist and should be mounted read-only into a Docker slot.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PhysicalPersonaFacts {
     pub sys_dmi_id: bool,
@@ -406,8 +328,7 @@ fn write_atomic_0644(path: &std::path::Path, content: &str) -> std::io::Result<(
     Ok(())
 }
 
-/// Materialize per-slot bare-metal `system/proc/{cpuinfo,meminfo}` from `system/hardware/*`.
-/// Never emits a `hypervisor` CPUID flag. Returns `(cpuinfo_ready, meminfo_ready)`.
+/// Materialize bare-metal `system/proc/{cpuinfo,meminfo}` without a `hypervisor` CPUID flag.
 pub fn ensure_persona_proc_files(fingerprint_dir: &std::path::Path) -> (bool, bool) {
     let hw = fingerprint_dir.join("system").join("hardware");
     if !hw.is_dir() {
@@ -551,22 +472,15 @@ Hugepagesize:       2048 kB
     (cpu_ok, mem_ok)
 }
 
-/// Facts only the custom-OS branches read (production runs none of them).
 #[derive(Clone, Debug, Default)]
 pub struct CustomFacts {
-    /// The shared store dir ([`shared_store_dir`]) exists after the shared-store sync.
     pub store_dir: bool,
-    /// Files present in [`crag_debian13_os_dir`].
     pub os_assets: Vec<String>,
-    /// `<computer>/system/etc/claude-code/managed-settings.d` exists.
     pub managed_settings: bool,
-    /// `ensureSlotAgentToken(kvmDir)`.
     pub agent_token: String,
-    /// `allocateCid(vm.id)` when vhost-vsock is usable.
     pub vsock_cid: Option<u32>,
 }
 
-/// Why no spec could be built (each maps to a Node failure).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SpecError {
     #[error("host-runtime slots do not run in a Docker/KVM container")]
@@ -585,28 +499,21 @@ pub enum SpecError {
     VmIdRequired,
 }
 
-/// Inputs of [`build_spec`].
 pub struct SpecInput<'a> {
-    /// The record after [`prepare_for_start`].
     pub vm: &'a JsValue,
     pub routing: &'a JsValue,
     pub env: &'a SlotEnv,
     pub host: &'a HostFacts,
     pub slot: &'a SlotFacts,
-    /// `validTimezone(vm.timezone)` from [`prepare_for_start`].
     pub zone: &'a str,
     pub image: ImageChoice,
 }
 
-/// What [`prepare_for_start`] did to the record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prepared {
     pub zone: String,
 }
 
-/// The record mutations `startVmRuntimeAdmitted` makes before building argv
-/// (vm-runtime.mjs:1999-2003, :2030): catalog kernel, valid time zone,
-/// default locale, shared-egress address.
 pub fn prepare_for_start(vm: &mut JsValue, shared_ip: Option<&str>) -> Prepared {
     let JsValue::Object(o) = vm else {
         return Prepared {
@@ -637,7 +544,6 @@ pub fn prepare_for_start(vm: &mut JsValue, shared_ip: Option<&str>) -> Prepared 
     Prepared { zone }
 }
 
-/// The image `startVmRuntimeAdmitted` starts from (vm-runtime.mjs:2007-2011).
 pub fn start_image(vm: &JsValue, env: &SlotEnv) -> ImageChoice {
     if let Some(pin) = pinned_kvm_image(vm) {
         return ImageChoice {
@@ -657,7 +563,6 @@ pub fn start_image(vm: &JsValue, env: &SlotEnv) -> ImageChoice {
     }
 }
 
-/// `slotRestartPolicy(vm, routing)`.
 pub fn slot_restart_policy(vm: &JsValue, routing: &JsValue) -> &'static str {
     if resolve_kernel_dataplane(vm, routing) == Some("crag")
         || !is_local_egress_proxy(vm.get("proxy"))
@@ -668,7 +573,6 @@ pub fn slot_restart_policy(vm: &JsValue, routing: &JsValue) -> &'static str {
     }
 }
 
-/// `slotNetworkArgs(vm)` + the host/bridge refusal of the start path.
 pub fn slot_network_args(vm: &JsValue) -> Result<(String, Option<String>), SpecError> {
     let network = slot_network_for_vm(vm);
     if network.is_empty() {
@@ -689,7 +593,6 @@ pub fn slot_network_args(vm: &JsValue) -> Result<(String, Option<String>), SpecE
     Ok((network, ip))
 }
 
-/// `cragDockerAppArmorProfile(options)` from the two host probes.
 pub fn crag_docker_apparmor_profile(
     apparmor_enabled: bool,
     userns_restricted: bool,
@@ -703,7 +606,6 @@ pub fn crag_docker_apparmor_profile(
     }
 }
 
-/// `isV4CustomOsDockerSlot(vm, routing, { capabilities })`.
 pub fn is_v4_custom_os_docker_slot(
     vm: &JsValue,
     routing: &JsValue,
@@ -726,7 +628,6 @@ pub fn is_v4_custom_os_docker_slot(
     is_crag_debian13_kernel(&str_or_empty(vm.get("kernel"))) && !explicit_caps
 }
 
-/// `slotContainerCommand(vm, { wrapKernel, routing })`.
 pub fn slot_container_command(
     vm: &JsValue,
     routing: &JsValue,
@@ -836,7 +737,6 @@ fn native_profile_env(
     out
 }
 
-/// `resolveHostSharedStoreDir(projectRoot)`: `KIN_SHARED_STORE_DIR` or `<project>/store`.
 pub fn shared_store_dir(h: &HostFacts, env: &SlotEnv, vm: &JsValue) -> String {
     vm2_core::crag_target::store_dir(
         shared_store_base(h, env),
@@ -853,7 +753,6 @@ pub fn shared_store_base(h: &HostFacts, env: &SlotEnv) -> String {
     }
 }
 
-/// `resolveHostCragDebian13OsDir(projectRoot)`: `KIN_CRAG_DEBIAN13_OS_DIR` or `<project>/share/os/crag-debian13`.
 pub fn crag_debian13_os_dir(h: &HostFacts, env: &SlotEnv) -> String {
     let explicit = env.trimmed("KIN_CRAG_DEBIAN13_OS_DIR");
     if explicit.is_empty() {
@@ -863,12 +762,10 @@ pub fn crag_debian13_os_dir(h: &HostFacts, env: &SlotEnv) -> String {
     }
 }
 
-/// Fingerprint directory of a slot (`fingerprintDir`).
 pub fn fingerprint_dir(project_root: &str, vm_id: &str) -> String {
     jspath::join(&[project_root, "vms", vm_id, "kvm", "fingerprint"])
 }
 
-/// `ensureGuestMachineIdFile` path when the record carries a valid guest machine-id.
 pub fn guest_machine_id_file(project_root: &str, vm: &JsValue) -> Option<String> {
     let id = trimmed(
         vm.get("fingerprint")
@@ -880,7 +777,6 @@ pub fn guest_machine_id_file(project_root: &str, vm: &JsValue) -> Option<String>
         .then(|| guest_machine_id_path(project_root, &vm_id))
 }
 
-/// Build the container spec for a local slot (Docker slot or KVM runner).
 pub fn build_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     if i.host.project_root.is_empty() {
         return Err(SpecError::ProjectRootRequired);
@@ -925,7 +821,6 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
         a.push(RunArg::Ip(ip));
     }
     a.push(RunArg::Restart(slot_restart_policy(vm, routing).into()));
-    // dockerSlotResourceArgs
     let limits = slot_creation_limits(vm, routing, &opts, env);
     a.push(RunArg::Memory(limits.memory.clone()));
     a.push(RunArg::MemorySwap(limits.memory.clone()));
@@ -949,7 +844,6 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
             if native { "64m" } else { "32m" }
         ),
     });
-    // cragDockerSandboxArgs
     a.push(RunArg::SecurityOpt(SecurityOpt::NoNewPrivileges));
     if is_crag_v2(vm, routing) {
         a.push(RunArg::Init);
@@ -976,7 +870,6 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
             value: crate::recreate::CODEX_SLOT_ROLE.into(),
         });
     }
-    // dockerSlotUserArgs
     let user = slot_user(vm, &mode, env);
     let user_home = format!("/home/{user}");
     let claude_dir = format!("{user_home}/.claude");
@@ -1002,7 +895,6 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     }
     a.push(vol(h.host_of(&paths.run_dir), "/run/kin", false));
     a.extend(guest_bin_args(h, DOCKER_GUEST_BIN_DIR));
-    // machineMounts
     if let Some(file) = guest_machine_id_file(&h.project_root, vm) {
         a.push(vol(h.host_of(&file), "/etc/machine-id", true));
         a.push(vol(h.host_of(&file), "/var/lib/dbus/machine-id", true));
@@ -1015,7 +907,6 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
             readonly: true,
         });
     }
-    // computerDockerArgs
     let computer_dir = fingerprint_dir(&h.project_root, &id);
     let etc = jspath::join(&[&computer_dir, "system", "etc"]);
     a.push(RunArg::MacAddress(s.computer_mac.clone()));
@@ -1079,7 +970,6 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
             js_trim(&s.computer_hostname)
         )));
     }
-    // cragCustomOsDockerMountArgs (custom OS — not used in production)
     if is_v4_custom_os_docker_slot(vm, routing, caps, env) {
         a.push(RunArg::Tmpfs {
             path: CUSTOM_OS_BRIDGE_TMPFS_DIR.into(),
@@ -1108,7 +998,6 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
             });
         }
     }
-    // dockerLxcfsMountArgs
     let lxcfs = js_trim(env.get_or_empty("KIN_DOCKER_LXCFS")).to_lowercase();
     if matches!(lxcfs.as_str(), "1" | "true" | "yes") && h.lxcfs_files {
         for f in LXCFS_PROC_FILES {
@@ -1196,7 +1085,6 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     })
 }
 
-/// SMBIOS type-1 identity of a runner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Smbios {
     pub manufacturer: String,
@@ -1207,7 +1095,6 @@ pub struct Smbios {
     pub uuid: String,
 }
 
-/// `coerceRfc4122Uuid(value)`; `fallback` stands in for `crypto.randomUUID()`.
 pub fn coerce_rfc4122_uuid(value: &str, fallback: &str) -> String {
     let s = js_trim(value);
     let b = s.as_bytes();
@@ -1227,7 +1114,6 @@ pub fn coerce_rfc4122_uuid(value: &str, fallback: &str) -> String {
     }
 }
 
-/// `splitSmbios(body)`: `,` separates, `,,` is a literal comma.
 pub fn split_smbios(body: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut cur = String::new();
@@ -1248,7 +1134,6 @@ pub fn split_smbios(body: &str) -> Vec<String> {
     parts
 }
 
-/// `readFingerprintSmbios(kvmDir)` on the file contents.
 pub fn read_fingerprint_smbios(text: &str, fallback_uuid: &str) -> Option<Smbios> {
     let lines: Vec<&str> = text
         .split('\n')
@@ -1315,7 +1200,6 @@ pub fn read_fingerprint_smbios(text: &str, fallback_uuid: &str) -> Option<Smbios
     })
 }
 
-/// `macOk(value)`: lower-cased `xx:xx:xx:xx:xx:xx` or `""`.
 pub fn mac_ok(v: Option<&JsValue>) -> String {
     let text = match v {
         None | Some(JsValue::Null) => return String::new(),
@@ -1333,7 +1217,6 @@ pub fn mac_ok(v: Option<&JsValue>) -> String {
     if ok { text } else { String::new() }
 }
 
-/// `diskSerialOk(value)`: 1–64 printable ASCII, no comma, or `""`.
 pub fn disk_serial_ok(v: Option<&JsValue>) -> String {
     let text = match v {
         None | Some(JsValue::Null) => return String::new(),
@@ -1353,7 +1236,6 @@ fn truthy_str(v: Option<&JsValue>, fallback: &str) -> String {
     }
 }
 
-/// `kvmMachineFields(vm, routing)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KvmMachineFields {
     pub vcpus: String,
@@ -1441,7 +1323,6 @@ fn kvm_runner_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     };
     let vsock_active = has_vhost && cid.is_some();
 
-    // kvmEnvPairs
     let m = kvm_machine_fields(vm, routing);
     let smbios = s
         .smbios_args
@@ -1525,7 +1406,6 @@ fn kvm_runner_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     }
     envs.extend(native_profile_env(vm, routing, &CragOpts::none(), env));
 
-    // custom-erofs (ported, not used in production)
     let mut custom_mounts = Vec::new();
     if custom {
         let (guest_uid, guest_gid) = slot_guest_uid_gid(vm, &mode, env);
@@ -1543,7 +1423,7 @@ fn kvm_runner_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
         envs.push(format!(
             "KIN_KVM_AGENT_VSOCK_PORT={DEFAULT_KVM_AGENT_VSOCK_PORT}"
         ));
-        // `storeMode` defaults to 'auto' in buildKvmRunArgs, so KIN_KVM_STORE_MODE never applies here.
+        // `storeMode` defaults to 'auto' here, so KIN_KVM_STORE_MODE is intentionally bypassed.
         envs.push(format!("KIN_KVM_STORE_MODE={DEFAULT_KVM_STORE_MODE}"));
         envs.push(format!("KIN_KVM_STORE_DIR={CUSTOM_OS_STORE_GUEST_DIR}"));
         envs.push("KIN_KVM_AGENT_SOCK=/slot/kvm/agent.sock".into());
@@ -1739,9 +1619,6 @@ mod tests {
         }
     }
 
-    /// `LANG` / `LC_ALL` carry a locale the guest image compiles (the stock images only
-    /// ship `C.UTF-8`), so `/bin/bash` never prints `setlocale` warnings; `vm.locale` is
-    /// left as the slot's language tag.
     #[test]
     fn docker_and_kvm_locale_env_is_guest_safe() {
         for (kernel, locale, want) in [
@@ -1794,8 +1671,6 @@ mod tests {
         }
     }
 
-    /// Docker slots are strictly Linux-only: never mount `/Users`, `/System`, `/Library`,
-    /// or inject `CLAUDE_CODE_HOST_PLATFORM=darwin`.
     #[test]
     fn docker_slot_never_projects_macos_persona() {
         let vm = slot_vm();
@@ -1914,12 +1789,10 @@ mod tests {
             a,
             RunArg::AddHost(h) if h == "deskmini-x300-series-149b50:127.0.1.1"
         )));
-        // The image's own UTC data must survive: `TZ=UTC` and `ZoneInfo("UTC")` read it.
         assert!(!spec.args.iter().any(|a| matches!(
             a,
             RunArg::Volume { target, .. } if target.starts_with("/usr/share/zoneinfo")
         )));
-        // A host kernel without DMI (WSL2, some ARM) loses only the sysfs bind.
         host.sys_dmi_id = false;
         let without_dmi = build(&host);
         let expected: Vec<_> = spec

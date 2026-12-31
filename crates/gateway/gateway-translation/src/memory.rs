@@ -1,13 +1,3 @@
-//! What each translated block was sent as.
-//!
-//! The client replays its history as the user typed it. A turn that went out translated would
-//! return in the source language on the next request: the prompt cache is lost from that turn on,
-//! and the model sees a conversation it never had. The gateway therefore keeps the text it sent
-//! and puts it back. A block without a record went out as typed and stays as typed.
-//!
-//! A record is addressed by the direction, the original text and the assistant message before it,
-//! so an equal prompt elsewhere in the conversation has a record of its own.
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
 
@@ -19,13 +9,10 @@ use vm2_jscompat::string;
 use crate::config::Mode;
 use crate::prompt::{MAX_ANSWER, is_text_slot};
 
-/// Records kept in the process, whatever the shared store does.
 const MAX_LOCAL: usize = 20_000;
 
-/// The store that outlives the process. It may lose records: a lost one only costs cache.
 #[async_trait]
 pub trait SentStore: Send + Sync {
-    /// One answer per key, in order.
     async fn get(&self, keys: &[String]) -> Vec<Option<String>>;
     async fn put(&self, entries: &[(String, String)]);
 }
@@ -81,7 +68,6 @@ impl Memory {
         found
     }
 
-    /// Put back what was sent before; the indices of the restored items.
     pub async fn recall(&self, items: &mut [FlatItem], slots: &[Slot]) -> Vec<usize> {
         let keys: Vec<String> = slots.iter().map(|slot| slot.key.clone()).collect();
         let mut restored = Vec::new();
@@ -94,9 +80,7 @@ impl Memory {
         restored
     }
 
-    /// The blocks before `turn` that have no record in `mode` and were sent under another one:
-    /// the conversation came from an account with another rule, whose prompt cache is of no use
-    /// here. Any other block without a record was sent as typed, and has to stay that way.
+    /// Blocks before `turn` sent under another mode; blocks without a record stayed as typed.
     pub async fn sent_elsewhere<'a>(
         &self,
         slots: &'a [Slot],
@@ -119,7 +103,6 @@ impl Memory {
             .collect()
     }
 
-    /// Record under which direction the prompts of the current turn go out.
     pub async fn mark(&self, items: &[FlatItem], slots: &[Slot], mode: Mode, turn: usize) {
         let entries = slots
             .iter()
@@ -141,11 +124,9 @@ impl Memory {
     }
 }
 
-/// A user block that may have been translated, and the address of its record.
 pub struct Slot {
     pub item: usize,
     pub key: String,
-    /// Address of the direction the block was first sent under, translated or not.
     origin: String,
 }
 
@@ -153,7 +134,6 @@ fn key(kind: &str, place: &str, text: &str) -> String {
     string::sha256_hex(&string::w(&format!("{kind}\0{place}\0{text}")))
 }
 
-/// The text of a block the plugin may rewrite: a prompt, or a typed answer inside a tool result.
 pub fn body(item: &FlatItem) -> Option<&str> {
     match &item.block {
         FlatBlock::Text { text, .. } if is_text_slot(item) => Some(text),
@@ -174,10 +154,9 @@ fn body_mut(item: &mut FlatItem) -> Option<&mut String> {
     }
 }
 
-/// Every block of the conversation that may have a record. Read before anything is rewritten.
+/// Must run before rewriting `items`; keys bind each block to its preceding assistant message.
 pub fn slots(items: &[FlatItem], mode: Mode) -> Vec<Slot> {
     let mut out = Vec::new();
-    // The assistant message before the current run, and where the run starts.
     let mut before = String::new();
     let mut digest: Option<String> = None;
     let mut run = 0;
@@ -202,7 +181,6 @@ pub fn slots(items: &[FlatItem], mode: Mode) -> Vec<Slot> {
             continue;
         }
         let Some(text) = body(item) else { continue };
-        // Nothing but English in it: only `en-zh` translates that.
         if mode != Mode::EnZh && text.is_ascii() {
             continue;
         }

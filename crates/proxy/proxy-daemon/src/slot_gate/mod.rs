@@ -1,12 +1,3 @@
-//! `kin-proxy slot-gate`: the node side of the cluster direct link, a port of
-//! `worker/internal/slotgate`. One TLS 1.3 listener the control plane dials once per
-//! request; each connection names a slot and one of its two sockets, and the gate
-//! splices it to `<root>/vms/<vm>/run/<kind>.sock` and nothing else.
-//!
-//! Preface: `KSG1 <token> <vm> <kernel|worker|ping|codex-continuation>\n`. Only
-//! `codex-continuation` appends a 32-byte workspace digest to `OK\n`.
-//! Client side: `gateway-upstream/src/cluster_direct.rs`.
-
 mod cert;
 mod codex;
 
@@ -36,18 +27,16 @@ const PREFACE_MAX: usize = 512;
 const PREFACE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_CONNS: usize = 512;
 const COPY_BUF: usize = 32 * 1024;
-/// How long a shutdown waits for clients to take their `close_notify`.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const USAGE: &str = "Usage: kin-proxy slot-gate -config PATH";
 
-/// `gate.json`, written by the control plane. No `Debug`: it holds the token.
+/// No `Debug`: holds the bearer token.
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub listen: String,
     pub root: PathBuf,
     pub token: String,
-    /// Holds `key.pem` / `cert.pem`, created on first start.
     pub tls_dir: PathBuf,
 }
 
@@ -79,8 +68,6 @@ impl SlotGate {
         })
     }
 
-    /// Accept until `shutdown` resolves, then close the listener and every
-    /// connection at once. Nothing is drained and streams have no idle timeout.
     pub async fn serve(
         self,
         listener: TcpListener,
@@ -97,7 +84,6 @@ impl SlotGate {
                 Some(_) = conns.join_next(), if !conns.is_empty() => {}
                 accepted = listener.accept() => match accepted {
                     Ok((tcp, _)) => {
-                        // Over the limit: dropping `tcp` closes it.
                         let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
                             continue;
                         };
@@ -128,7 +114,6 @@ impl SlotGate {
     }
 
     async fn handle(&self, tcp: TcpStream, mut stopped: watch::Receiver<()>) {
-        // The handshake and preface share one deadline; the splice has none.
         let opened = tokio::select! {
             opened = tokio::time::timeout(PREFACE_TIMEOUT, self.open(tcp)) => opened,
             _ = stopped.changed() => return,
@@ -149,14 +134,10 @@ impl SlotGate {
         if let Some(e) = &failed {
             warn!(error = %e, "slotgate splice");
         }
-        // Whatever ended it, the slot closes first; the client then gets
-        // `close_notify`, as from Go's `Close`.
         drop(target);
         let _ = tokio::time::timeout(PREFACE_TIMEOUT, client.shutdown()).await;
     }
 
-    /// TLS handshake, preface and reply. Returns the pair to splice plus the bytes
-    /// the client sent behind its preface, or `None` once the connection is done.
     async fn open(&self, tcp: TcpStream) -> Option<(TlsStream<TcpStream>, UnixStream, Vec<u8>)> {
         let mut client = self.tls.accept(tcp).await.ok()?;
         let mut buf = [0u8; PREFACE_MAX];
@@ -189,7 +170,6 @@ impl SlotGate {
         None
     }
 
-    /// `Ok(None)` is a ping; `Err` is the code of the `ERR` reply.
     async fn answer(&self, line: &[u8]) -> Result<Option<(Vec<u8>, UnixStream)>, &'static str> {
         let line = String::from_utf8_lossy(line);
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -229,17 +209,14 @@ fn is_vm_id(vm: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Never follow a planted symlink: the guest can create entries in `run/`, so the
-/// final component is opened `O_PATH|O_NOFOLLOW`, checked to be a socket, and
-/// connected through its `/proc` fd with no second path lookup.
+/// Open `O_PATH|O_NOFOLLOW` and connect via `/proc` fd so guest-planted symlinks are never followed.
 #[cfg(target_os = "linux")]
 async fn dial_slot_socket(path: &Path) -> io::Result<UnixStream> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::FileTypeExt;
 
-    // Not `OpenOptions::custom_flags`: it masks `O_ACCMODE`, which on musl covers
-    // `O_PATH`, so the static node binary would silently drop the flag.
+    // Don't use OpenOptions::custom_flags: on musl it masks O_ACCMODE and silently drops O_PATH.
     let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // SAFETY: `name` is NUL-terminated and outlives the call.
@@ -255,7 +232,6 @@ async fn dial_slot_socket(path: &Path) -> io::Result<UnixStream> {
     UnixStream::connect(format!("/proc/self/fd/{}", pinned.as_raw_fd())).await
 }
 
-/// Nodes are Linux; this keeps the module testable elsewhere (lstat, then dial).
 #[cfg(not(target_os = "linux"))]
 async fn dial_slot_socket(path: &Path) -> io::Result<UnixStream> {
     use std::os::unix::fs::FileTypeExt;
@@ -266,8 +242,7 @@ async fn dial_slot_socket(path: &Path) -> io::Result<UnixStream> {
     UnixStream::connect(path).await
 }
 
-/// Go reads a TCP FIN without `close_notify` as end of stream. rustls reports it
-/// as an error, which would cut the reply to a client that only half-closed TCP.
+/// Treat TCP FIN without `close_notify` as clean EOF so half-closed clients still get replies.
 struct LaxEof(TlsStream<TcpStream>);
 
 impl AsyncRead for LaxEof {
@@ -301,7 +276,6 @@ impl AsyncWrite for LaxEof {
     }
 }
 
-/// What Go's `ListenConfig{KeepAlive: 30s}` sets on an accepted connection.
 fn tune(tcp: &TcpStream) {
     let _ = tcp.set_nodelay(true);
     let keepalive = TcpKeepalive::new()
@@ -311,8 +285,6 @@ fn tune(tcp: &TcpStream) {
     let _ = SockRef::from(tcp).set_tcp_keepalive(&keepalive);
 }
 
-/// Listen like Go's `net.Listen("tcp", …)`: an empty or unspecified host, `0.0.0.0`
-/// included, is one dual-stack socket.
 pub async fn bind(listen: &str) -> io::Result<TcpListener> {
     let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg.to_owned());
     let addr = match listen.strip_prefix(':') {
@@ -330,7 +302,6 @@ pub async fn bind(listen: &str) -> io::Result<TcpListener> {
         }
     };
     if addr.ip().is_unspecified() {
-        // Hosts without IPv6 fall back to IPv4.
         let dual = SocketAddr::from((Ipv6Addr::UNSPECIFIED, addr.port()));
         match listen_on(dual) {
             Err(e) if e.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
@@ -350,14 +321,11 @@ fn listen_on(addr: SocketAddr) -> io::Result<TcpListener> {
     }
     socket.set_reuse_address(true)?;
     socket.bind(&addr.into())?;
-    // The kernel caps this at somaxconn, which is what Go asks for.
     socket.listen(65_535)?;
     socket.set_nonblocking(true)?;
     TcpListener::from_std(socket.into())
 }
 
-/// Go's runtime raises the soft fd limit to the hard one. Without this a container
-/// default of 1024 runs out before `MAX_CONNS` pairs of sockets.
 pub fn raise_fd_limit() {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -373,8 +341,6 @@ pub fn raise_fd_limit() {
     }
 }
 
-/// Entry point of the subcommand; `args` is what follows `slot-gate`.
-/// Returns the process exit code.
 pub async fn run(args: &[String]) -> i32 {
     let config_path = match parse_args(args) {
         Ok(Some(path)) => path,
@@ -404,7 +370,6 @@ pub async fn run(args: &[String]) -> i32 {
     }
 }
 
-/// `-config PATH`, `--config PATH` or `=PATH`. `Ok(None)` asks for help.
 fn parse_args(args: &[String]) -> Result<Option<String>, String> {
     let mut config = String::new();
     let mut rest = args.iter();

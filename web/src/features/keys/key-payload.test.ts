@@ -8,6 +8,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ApiKeyItem, KeyScopeSummary } from '@/types/panel-keys'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import { ChoiceTiles } from '@/components/choice-tiles'
 import { AMOUNT_ERROR, KeyLimitsDialog, parseAmount } from './key-limits-dialog'
 import {
   keyDraftOf,
@@ -23,11 +24,13 @@ import {
   scopeChangeText,
   scopeSentence,
 } from './key-scope'
+import { keyVmOptions } from './key-vm-selection'
 
 const formMock = vi.hoisted(() => ({
   enabled: false,
   values: [] as unknown[],
   cursor: 0,
+  chooseScope: undefined as undefined | ((mode: string) => void),
   inputs: [] as Array<InputHTMLAttributes<HTMLInputElement>>,
   forms: [] as Array<{ onSubmit?: (e: FormEvent<HTMLFormElement>) => void }>,
 }))
@@ -86,7 +89,11 @@ function captureFormNodes<Rest extends unknown[], Result>(
 ) {
   return (type: ElementType, props: unknown, ...rest: Rest) => {
     if (formMock.enabled) {
-      if (type === 'input') {
+      if (type === ChoiceTiles) {
+        formMock.chooseScope = (
+          props as { onChange: (mode: string) => void }
+        ).onChange
+      } else if (type === 'input') {
         formMock.inputs.push(props as InputHTMLAttributes<HTMLInputElement>)
       } else if (type === 'form') {
         formMock.forms.push(
@@ -173,6 +180,51 @@ function legacy(equivalent: boolean): ApiKeyItem {
 }
 
 describe('API key payload', () => {
+  it('pins a single VM without mixing in platform or pool fields', () => {
+    const vms = [
+      { id: 'vm-a-01', platform: 'anthropic' },
+      { id: 'vm-c-02', platform: 'openai', owner_user_id: 'u1' },
+      { id: 'other', owner_user_id: 'u2' },
+      { id: 'sign-in', credential_mode: 'siwc' },
+      { id: 'google', platform: 'google' },
+    ]
+    expect(keyVmOptions(vms, true, null).map((v) => v.pin)).toEqual([
+      { id: 'vm-a-01', group: 'anthropic' },
+    ])
+    const options = keyVmOptions(vms, true, 'u1')
+    expect(options).toHaveLength(1)
+    expect(options[0].label).toContain('GPT · vm-c-02')
+    const draft: KeyDraft = {
+      ...keyDraftOf(),
+      name: 'pin',
+      vmPins: [options[0].pin],
+      scope: {
+        access_mode: 'scoped',
+        platforms: ['anthropic'],
+        allowed_pool_ids: ['old-pool'],
+        default_pool_id: 'old-pool',
+        owner_id: 'u1',
+      },
+    }
+    expect(keyPayload(draft, admin)).toEqual({
+      name: 'pin',
+      expires_in_days: 30,
+      category: 'oauth',
+      group_type: 'openai',
+      allowed_vms: ['vm-c-02'],
+      owner_id: 'u1',
+    })
+    expect(() => keyPayload({ ...draft, vmPins: [] }, admin)).toThrow(
+      '至少选择一台 VM'
+    )
+    expect(() =>
+      keyPayload(draft, { ...admin, initial: { id: 'existing' } })
+    ).toThrow('仅新建')
+    expect(keyPayload({ ...draft, vmPins: undefined }, admin)).toMatchObject(
+      draft.scope!
+    )
+  })
+
   it('creates an all-accounts key and leaves concurrency to the system default', () => {
     const draft = { ...keyDraftOf(), name: ' ops ' }
     expect(keyPayload(draft, admin)).toEqual({
@@ -218,6 +270,43 @@ describe('API key payload', () => {
       scope: { ...draft.scope!, platforms: [], allowed_pool_ids: [] },
     }
     expect(() => keyPayload(empty, admin)).toThrow('平台或分组池')
+  })
+
+  it('keeps multiple slots in the legacy scope and rejects mixed platforms', () => {
+    const draft: KeyDraft = {
+      ...keyDraftOf(),
+      name: 'ops',
+      vmPins: [
+        { id: 'vm-1', group: 'openai' },
+        { id: 'vm-1', group: 'openai' },
+        { id: 'vm-2', group: 'openai' },
+      ],
+    }
+    const payload = keyPayload(draft, admin)
+    expect(payload).toMatchObject({
+      category: 'oauth',
+      group_type: 'openai',
+      allowed_vms: ['vm-1', 'vm-2'],
+    })
+    expect(payload).not.toHaveProperty('access_mode')
+    expect(payload).not.toHaveProperty('platforms')
+    expect(payload).not.toHaveProperty('allowed_pool_ids')
+    draft.vmPins!.push({ id: 'vm-3', group: 'anthropic' })
+    expect(() => keyPayload(draft, admin)).toThrow('同一平台')
+  })
+
+  it('drops legacy VM pins from both preview and save when converting a key', () => {
+    const initial = { ...legacy(false), allowed_vms: ['vm-openai-1'] }
+    const scope = convertedScope(initial)
+    expect(scope).not.toHaveProperty('allowed_vms')
+    for (const next of [scope, keyDraftOf().scope]) {
+      const payload = keyPayload(
+        { ...keyDraftOf(initial), scope: next },
+        { ...admin, initial }
+      )
+      expect(payload.access_mode).toBe(next!.access_mode)
+      expect(payload).not.toHaveProperty('allowed_vms')
+    }
   })
 
   it('never sends admin-only fields for a normal user', () => {
@@ -380,6 +469,30 @@ describe('API key payload', () => {
 })
 
 describe('key scope wording', () => {
+  it('shows the bound VM and preserves it when changing a limit', () => {
+    const initial: ApiKeyItem = {
+      id: 'pinned',
+      name: 'pin',
+      category: 'oauth',
+      group_type: 'openai',
+      allowed_vms: ['vm-c-02'],
+      scope_summary: summary({ kind: 'legacy', pool_ids: [], pools: [] }),
+    }
+    expect(keyScopeView(initial)).toMatchObject({
+      text: 'OpenAI · 1 台 · vm-c-02',
+    })
+    expect(
+      keyScopeView({
+        ...initial,
+        group_type: 'anthropic',
+        allowed_vms: ['vm-a-01'],
+      })
+    ).toMatchObject({ text: 'Anthropic · 1 台 · vm-a-01' })
+    expect(
+      keyPayload({ ...keyDraftOf(initial), rpm: 10 }, { ...admin, initial })
+    ).toEqual({ rpm: 10 })
+  })
+
   it('shows proven-identical legacy keys in the new style and marks the rest', () => {
     expect(keyScopeView(legacy(true))).toMatchObject({
       kind: 'scope',
@@ -445,6 +558,126 @@ describe('key scope wording', () => {
 })
 
 describe('key editor', () => {
+  it('sorts healthy accounts first and surfaces status badges and platform lock hint in 指定账号 mode', () => {
+    const options = keyVmOptions(
+      [
+        {
+          id: 'vm-empty',
+          platform: 'anthropic',
+          has_token: false,
+          availability_state: 'unavailable',
+        },
+        {
+          id: 'vm-dead',
+          platform: 'anthropic',
+          has_token: true,
+          availability_state: 'unavailable',
+        },
+        {
+          id: 'vm-ok',
+          platform: 'anthropic',
+          has_token: true,
+          availability_state: 'available',
+          schedulable: true,
+        },
+      ],
+      false,
+      null
+    )
+    expect(options.map((o) => o.pin.id)).toEqual([
+      'vm-ok',
+      'vm-dead',
+      'vm-empty',
+    ])
+    expect(options.map((o) => o.statusText)).toEqual([
+      null,
+      '不可用',
+      '未导入凭证',
+    ])
+  })
+
+  it('requires a visible slot before submitting a VM key', () => {
+    const client = new QueryClient()
+    const slots = [
+      {
+        id: 'vm-a-01',
+        platform: 'anthropic',
+        owner_user_id: 'u1',
+        has_token: true,
+        availability_state: 'available' as const,
+        schedulable: true,
+      },
+      {
+        id: 'vm-c-01',
+        platform: 'openai',
+        owner_user_id: 'u1',
+        has_token: false,
+        availability_state: 'unavailable' as const,
+      },
+    ]
+    const submitted: KeyDraft[] = []
+    formMock.enabled = true
+    formMock.values = []
+    try {
+      const render = (vms = slots) => {
+        formMock.cursor = 0
+        formMock.inputs = []
+        formMock.forms = []
+        return renderToStaticMarkup(
+          createElement(
+            QueryClientProvider,
+            { client },
+            createElement(KeyLimitsDialog, {
+              open: true,
+              startName: 'pin',
+              vms,
+              vmsReady: true,
+              isAdmin: false,
+              pending: false,
+              onOpenChange: () => {},
+              onSubmit: (draft) => submitted.push(draft),
+            })
+          )
+        )
+      }
+      const submit = () =>
+        formMock.forms[0].onSubmit!({ preventDefault() {} } as never)
+      const initial = render()
+      expect(initial).toContain('指定账号')
+      expect(initial).not.toContain('绑定 VM 槽位')
+      formMock.chooseScope!('vm')
+      const single = render()
+      expect(single).toContain('指定账号（已选 0 / 2）')
+      expect(single).toContain('未导入凭证')
+      expect(single).not.toContain('绑定 VM 槽位')
+      submit()
+      expect(submitted).toHaveLength(0)
+      formMock.inputs.find((i) => i.value === 'vm-a-01')!.onChange!({} as never)
+      const selected = render()
+      expect(selected).toContain('指定账号（已选 1 / 2）')
+      expect(selected).toContain('已限定 Anthropic 平台')
+      expect(selected).toContain('仅可使用 Claude')
+      render([])
+      submit()
+      expect(submitted).toHaveLength(0)
+      render()
+      submit()
+      expect(submitted).toHaveLength(1)
+      expect(keyPayload(submitted[0], { isAdmin: false })).toEqual({
+        name: 'pin',
+        expires_in_days: 30,
+        category: 'oauth',
+        group_type: 'anthropic',
+        allowed_vms: ['vm-a-01'],
+      })
+    } finally {
+      formMock.enabled = false
+      formMock.values = []
+      formMock.chooseScope = undefined
+      client.clear()
+    }
+  })
+
   it('rejects bad amounts on submit instead of saving them as unlimited', () => {
     expect(parseAmount('')).toBe(0)
     expect(parseAmount('12.5')).toBe(12.5)

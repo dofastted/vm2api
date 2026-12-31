@@ -1,6 +1,3 @@
-//! Data-driven inbound/outbound/response HTTP header allowlist & wire ordering
-//! sourced from `ClaudeCodeSpec` (`wire_defaults.headers` and `wire_defaults.static_headers`).
-
 use crate::spec::{ClaudeCodeSpec, FORBIDDEN_INBOUND_FORWARD_HEADERS, current_spec};
 use http::{HeaderMap, HeaderName};
 use std::collections::{BTreeMap, HashSet};
@@ -29,8 +26,6 @@ fn is_valid_header_name(name: &str) -> bool {
     !name.is_empty() && HeaderName::from_bytes(name.as_bytes()).is_ok()
 }
 
-/// Returns true if `lower_name` is an allowlisted upstream response header under `spec`
-/// and NOT a reserved gateway header.
 pub fn is_allowed_upstream_response_header_with_spec(
     lower_name: &str,
     spec: &ClaudeCodeSpec,
@@ -47,13 +42,7 @@ pub fn is_allowed_upstream_response_header_with_spec(
             .any(|prefix| key.starts_with(prefix.as_str()))
 }
 
-/// Returns true if an inbound caller header may be forwarded upstream under `spec`.
-///
-/// Security invariant:
-/// - Always blocks hop-by-hop, credential, and `x-kin-*` gateway headers.
-/// - `x-claude-1p-*` headers (including `x-claude-1p-request-class`) are ONLY permitted
-///   for verified official Claude Code requests (`verified_official == true`); spoofed
-///   `x-claude-1p-*` headers from non-official callers are ALWAYS stripped!
+/// `x-claude-1p-*` headers are only forwarded for verified official Claude Code callers.
 pub fn is_allowed_inbound_forward_header(
     lower_name: &str,
     verified_official: bool,
@@ -77,9 +66,6 @@ pub fn is_allowed_inbound_forward_header(
             .any(|prefix| key.starts_with(prefix.as_str()))
 }
 
-/// Filter inbound caller HTTP headers per `spec.wire_defaults.headers`
-/// (`inbound_forward_exact` and `inbound_forward_prefixes`), stripping spoofed
-/// `x-claude-1p-*` headers when `verified_official == false` and rejecting CR/LF values.
 pub fn filter_inbound_forward_headers(
     headers: &HeaderMap,
     verified_official: bool,
@@ -109,15 +95,10 @@ pub fn filter_inbound_forward_headers(
         .collect()
 }
 
-/// Return static default headers defined in `spec.wire_defaults.static_headers`
-/// (e.g. `x-claude-1p-request-class: main`, `x-claude-code-sandy-plover: []`).
 pub fn static_default_headers(spec: &ClaudeCodeSpec) -> &BTreeMap<String, String> {
     &spec.wire_defaults.static_headers
 }
 
-/// Order a set of headers according to `spec.wire_defaults.headers.wire_order` (case-insensitive
-/// match preserving canonical wire-order casing when matched), followed by any remaining headers
-/// in deterministic lexicographical order.
 pub fn order_headers_by_wire_order(
     headers: &BTreeMap<String, String>,
     spec: &ClaudeCodeSpec,
@@ -160,7 +141,6 @@ pub fn order_headers_by_wire_order(
     out
 }
 
-/// Extract allowlisted official upstream response headers using an explicit `ClaudeCodeSpec`.
 pub fn extract_official_response_headers_with_spec(
     upstream: &HeaderMap,
     spec: &ClaudeCodeSpec,
@@ -189,8 +169,6 @@ pub fn extract_official_response_headers_with_spec(
         .collect()
 }
 
-/// Extract and order allowlisted official upstream response headers per `spec.wire_defaults.headers`
-/// (`response_allow_exact` / `response_allow_prefixes` & `wire_order`).
 pub fn extract_ordered_official_response_headers(
     upstream: &HeaderMap,
     spec: &ClaudeCodeSpec,
@@ -199,7 +177,6 @@ pub fn extract_ordered_official_response_headers(
     order_headers_by_wire_order(&filtered, spec)
 }
 
-/// Extract allowlisted official response headers from a JSON object (e.g. `response_headers` SSE frame).
 pub fn extract_official_response_headers_from_json(
     headers: &serde_json::Map<String, serde_json::Value>,
 ) -> BTreeMap<String, String> {
@@ -207,7 +184,6 @@ pub fn extract_official_response_headers_from_json(
     extract_official_response_headers_from_json_with_spec(headers, &spec)
 }
 
-/// Extract allowlisted official response headers from a JSON object using an explicit `ClaudeCodeSpec`.
 pub fn extract_official_response_headers_from_json_with_spec(
     headers: &serde_json::Map<String, serde_json::Value>,
     spec: &ClaudeCodeSpec,

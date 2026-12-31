@@ -1,6 +1,3 @@
-//! Supplier tags for Gemini environments (afo/supplier-tags.mjs `SupplierTagStore`, kind
-//! `gemini`): settings key `afo_supplier_tags`, entries `gemini:<envId>`.
-
 use crate::jsv::{iso, slice16, to_js_string, trim};
 use crate::prefs::SettingsKv;
 use parking_lot::Mutex;
@@ -11,12 +8,9 @@ pub const AFO_SUPPLIER_TAGS_KEY: &str = "afo_supplier_tags";
 
 type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
-/// `cleanStr` returned `undefined`: the value is neither a string nor a number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NotText;
 
-/// supplier-tags.mjs `cleanStr(value, maxLen)`: `Ok(None)` = null/empty, `Err(NotText)` = not
-/// a string or number (`undefined` in Node).
 pub fn clean_str(v: Option<&Value>, max: usize) -> Result<Option<String>, NotText> {
     let s = match v {
         None | Some(Value::Null) => return Ok(None),
@@ -36,12 +30,10 @@ fn cs(v: Option<&Value>, max: usize) -> Option<String> {
     clean_str(v, max).ok().flatten()
 }
 
-/// `a ?? b` over optional JSON values.
 fn nn<'v>(a: Option<&'v Value>, b: Option<&'v Value>) -> Option<&'v Value> {
     crate::jsv::coalesce(a, b)
 }
 
-/// `sanitizeStoredTag(raw)`.
 pub fn sanitize_stored_tag(raw: Option<&Value>, now_ms: i64) -> Option<Value> {
     let r = crate::jsv::object(raw)?;
     let id = cs(nn(r.get("supplier_id"), r.get("id")), 128)?;
@@ -76,7 +68,6 @@ pub fn sanitize_stored_tag(raw: Option<&Value>, now_ms: i64) -> Option<Value> {
     Some(Value::Object(m))
 }
 
-/// `attachSupplierFields({}, tag)`.
 pub fn supplier_fields(tag: Option<&Value>, now_ms: i64) -> Map<String, Value> {
     let normalized = sanitize_stored_tag(tag, now_ms);
     let get = |k: &str| {
@@ -93,7 +84,6 @@ pub fn supplier_fields(tag: Option<&Value>, now_ms: i64) -> Map<String, Value> {
     m
 }
 
-/// A thrown `parseSupplierTagInput` error (`status`, `code`, `message`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TagError {
     pub status: u16,
@@ -109,7 +99,6 @@ fn tag_error(message: &'static str) -> TagError {
     }
 }
 
-/// `parseSupplierTagInput(body, { fallbackOwnerId, defaultSource })` -> (present, clear, tag).
 pub fn parse_tag_input(
     body: &Value,
     fallback_owner: Option<&str>,
@@ -183,7 +172,6 @@ pub fn parse_tag_input(
     Ok((true, false, Some(Value::Object(m))))
 }
 
-/// `SupplierTagStore` restricted to Gemini environments.
 pub struct SupplierTagStore {
     settings: Option<Arc<dyn SettingsKv>>,
     memory: Mutex<Map<String, Value>>,
@@ -225,18 +213,15 @@ impl SupplierTagStore {
         *self.memory.lock() = next;
     }
 
-    /// The raw stored map (keys `gemini:<id>` / `vm:<id>`).
     pub fn all(&self) -> Map<String, Value> {
         self.read_all()
     }
 
-    /// `get('gemini', id)`.
     pub fn get(&self, env_id: &str) -> Option<Value> {
         let k = key(env_id)?;
         sanitize_stored_tag(self.read_all().get(&k), self.now())
     }
 
-    /// `mapFor('gemini')`: every Gemini tag from one read (keyed by the trimmed env id).
     pub fn map(&self) -> std::collections::HashMap<String, Value> {
         let now = self.now();
         self.read_all()
@@ -248,7 +233,6 @@ impl SupplierTagStore {
             .collect()
     }
 
-    /// `set('gemini', id, tag)`.
     pub fn set(&self, env_id: &str, tag: &Value) -> Option<Value> {
         let k = key(env_id)?;
         let mut merged = Map::new();
@@ -267,7 +251,6 @@ impl SupplierTagStore {
         Some(normalized)
     }
 
-    /// `remove('gemini', id)`.
     pub fn remove(&self, env_id: &str) {
         let Some(k) = key(env_id) else { return };
         let mut store = self.read_all();
@@ -276,7 +259,6 @@ impl SupplierTagStore {
         }
     }
 
-    /// `applyFromBody('gemini', id, body, { fallbackOwnerId, afoMode: false, defaultSource })`.
     pub fn apply_from_body(
         &self,
         env_id: &str,

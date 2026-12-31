@@ -1,12 +1,3 @@
-//! The slot exit as the start path sees it (Node `vm-runtime.mjs:2026-2031`).
-//!
-//! With the exit executor attached ([`EgressHost::exec`], I2b: vm2-hostports `egress`), the start
-//! path runs Node's `ensureProxyEgress(projectRoot, vm.proxy)` for the exit **recorded on the
-//! slot** — network, iptables chain and kin-egress helper of that one exit — and boots on its
-//! network. Nothing here picks, changes or rebinds an exit, or touches another exit's plumbing.
-//! Without an executor it only *checks*: the exit must be usable and its network must exist, else
-//! Node's refusal text.
-
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
@@ -15,13 +6,7 @@ use vm2_slot::docker_engine::{Engine, UnixConnector};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::from_serde;
 
-/// `resolveEgressBin({ projectRoot, cluster })` (egress.mjs:91): explicit env first, then the
-/// first existing `kin-proxy` (`cluster-bin-amd64/`, `<project>/bin`, `/opt/vm2api/bin`,
-/// `/opt/kin-gateway/bin`).
-///
-/// A panel upgrade never rewrites compose files or `.env`, and they may still pin
-/// `KIN_EGRESS_BIN` / `KIN_CLUSTER_EGRESS_BIN` to a default `kin-egress`: such a value counts
-/// as unset.
+/// Treats default `kin-egress` values in `KIN_EGRESS_BIN` / `KIN_CLUSTER_EGRESS_BIN` as unset.
 pub fn resolve_egress_bin(env: &EnvMap, project_root: &Path, cluster: bool) -> PathBuf {
     let get = |k: &str| env.get(k).map(str::trim).filter(|v| !v.is_empty());
     let default_bin_dirs = [
@@ -72,26 +57,20 @@ pub fn resolve_egress_bin(env: &EnvMap, project_root: &Path, cluster: bool) -> P
         .unwrap_or_else(|| candidates[0].clone())
 }
 
-/// The start path's exit (see module docs).
 pub struct EgressHost {
     pub engine: Arc<Engine<UnixConnector>>,
-    /// The exit executor; `None` = check only.
     pub exec: Option<Arc<dyn vm2_hostports::egress::VmEgress>>,
-    /// `settings.proxy_pool_config` as the pool currently holds it.
     pub pool_config: Option<PoolConfigFn>,
 }
 
-/// Reads the pool's `proxy_pool_config`.
 pub type PoolConfigFn =
     Arc<dyn Fn() -> vm2_hostports::BoxFut<'static, Option<JsObject>> + Send + Sync>;
 
-/// `proxy_pool_config.ipv6_enabled`; a config that cannot be read counts as off.
 pub fn ipv6_enabled(pool_config: Option<&JsObject>) -> bool {
     pool_config.and_then(|c| c.get("ipv6_enabled")) == Some(&JsValue::Bool(true))
 }
 
 impl EgressHost {
-    /// Check-only (no executor).
     pub fn check_only(engine: Arc<Engine<UnixConnector>>) -> Self {
         Self {
             engine,
@@ -100,8 +79,7 @@ impl EgressHost {
         }
     }
 
-    /// The pool's config as it is now (`None` = cannot be read). One start or reload reads it once
-    /// and hands it to every step, so the steps agree when the settings change meanwhile.
+    /// Reads `pool_config` once per start/reload so every step sees a consistent snapshot.
     pub async fn pool_config(&self) -> Option<JsObject> {
         match &self.pool_config {
             Some(f) => f().await,
@@ -109,10 +87,6 @@ impl EgressHost {
         }
     }
 
-    /// The start path (`startVmRuntimeAdmitted` :2026, BOOT-A11 closed): `{ ok: true, network }`
-    /// once the slot's bound exit is up on its network; otherwise Node's refusal
-    /// (`ipv6_disabled` / `egress network missing; refusing host fallback` / the executor's
-    /// error). Without an executor: [`Self::check_for_vm`].
     pub async fn ensure_for_vm(&self, vm: &Value, pool_config: Option<&JsObject>) -> Value {
         if let Some(exec) = &self.exec {
             return exec.ensure_for_vm(vm, pool_config).await;
@@ -120,8 +94,7 @@ impl EgressHost {
         self.check_for_vm(vm, pool_config).await
     }
 
-    /// Check only: the exit is usable and its network exists (never builds anything). The
-    /// reload path uses this — Node's `reloadSlotWorker` never runs the exit executor.
+    /// Check-only: verifies the bound exit and network exist without building anything (used by reload).
     pub async fn check_for_vm(&self, vm: &Value, pool_config: Option<&JsObject>) -> Value {
         let js = from_serde(vm);
         let reason =
@@ -265,9 +238,6 @@ fn cluster_egress_override_stays_and_old_defaults_are_ignored() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// The layout of the v2.0.261 ARM64 image: with no amd64 `kin-proxy` in `cluster-bin-amd64/`,
-/// node slots get the control plane's own (aarch64) one. The image supplies the missing file
-/// (`test/unit/proxy-packaging.test.mjs`).
 #[test]
 fn cluster_resolution_falls_back_to_the_native_program_without_an_amd64_one() {
     let root = proxy_tree("no-cluster-proxy");
@@ -330,8 +300,6 @@ async fn bridge_recovery_recognizes_compose_helpers_without_gateway_pid_files() 
     std::fs::remove_dir_all(tmp).unwrap();
 }
 
-/// The production exit executor of this host (`resolveEgressBin`, `KIN_EGRESS_CMD_PREFIX`,
-/// `KIN_PROXY_INTERNAL_PROBE`).
 pub fn host_executor(
     env: &EnvMap,
     project_root: &Path,

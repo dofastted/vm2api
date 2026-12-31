@@ -1,20 +1,3 @@
-//! `NormalizedFlatRequest::after_parse(&mut self)` — enforces the 5 canonical IR invariants:
-//!
-//! 1. **KV-Cache prefix boundary**: strictly splits `Leading` vs `MidTurnContext` directives at
-//!    the first `Assistant` item so mid-turn system/developer messages never hoist to the head.
-//! 2. **Strong `ToolCall` / `ToolResult` pairing**: drops nameless calls, coerces `ToolResult`
-//!    role to `User` (fixing Gemini `functionResponse` under `model`), fills missing IDs via
-//!    per-`tool_name` FIFO (with global FIFO fallback), repairs orphan `ToolCall`s with synthetic
-//!    `ToolResult`s and downgrades orphan `ToolResult`s to `Text`, and merges consecutive same-role
-//!    segments into monotonic `turn_index` values.
-//! 3. **Explicit trailing-turn semantics**: sets `semantics.last_is_turn` for OpenAI Chat/Responses
-//!    vs Anthropic continuation prefill.
-//! 4. **Illegal attribute & placeholder scrub**: removes Cherry Studio `"[undefined]"` placeholders
-//!    (outside code fences and `<pasted_content>`) and strips `cache_control.scope == "global"`
-//!    from all non-top-level-official blocks (`#3084`).
-//! 5. **Read-only asset isolation**: marks `Media`, `SealedBlob`, `VendorSignature`, `InlineToolOp`,
-//!    and `<pasted_content id="xxxx">` blocks as protected and syncs `RoutingFacts` flags.
-
 use crate::model::{
     DirectiveOrigin, DirectivePos, FlatBlock, FlatItem, FlatMedia, FlatRole, NormalizedFlatRequest,
     OfficialHarnessKind,
@@ -27,8 +10,7 @@ const UNDEFINED_PLACEHOLDER: &str = "[undefined]";
 const SYNTHETIC_TOOL_RESULT_TEXT: &str = "[tool_result unavailable]";
 
 impl NormalizedFlatRequest {
-    /// Canonical post-parse normalization pass establishing all 5 `gateway-ir` invariants.
-    /// Idempotent: calling `after_parse()` multiple times produces an identical IR state.
+    /// Idempotent post-parse normalization; `strip_illegal_global_cache_scope` must run after directive positions settle.
     pub fn after_parse(&mut self) {
         self.enforce_tool_pairing_and_turns();
         self.scrub_undefined_placeholders();
@@ -38,8 +20,6 @@ impl NormalizedFlatRequest {
         self.lock_readonly_assets_and_sync_facts();
     }
 
-    /// Invariant 2: Strong `ToolCall` / `ToolResult` pairing, role coercion, FIFO missing-ID
-    /// backfill, orphan repair, split-call turn merging, and `AfterItem(idx)` index remapping.
     fn enforce_tool_pairing_and_turns(&mut self) {
         let has_any_tool_block = self.items.iter().any(|it| {
             matches!(
@@ -54,7 +34,6 @@ impl NormalizedFlatRequest {
         let old_items = std::mem::take(&mut self.items);
         let old_len = old_items.len();
 
-        // Step 2a: Per-item role coercion, nameless call filtering, and empty `args_json` repair.
         let mut dropped_nameless_ids: HashSet<String> = HashSet::new();
         let mut staged: Vec<(usize, FlatItem)> = Vec::with_capacity(old_len);
 
@@ -86,7 +65,6 @@ impl NormalizedFlatRequest {
             staged.push((old_idx, item));
         }
 
-        // Step 2b: Pair Assistant `ToolCall` runs with the immediately following `User` run.
         let mut used_ids: HashSet<String> = staged
             .iter()
             .filter_map(|(_, it)| match &it.block {
@@ -107,12 +85,9 @@ impl NormalizedFlatRequest {
             }
         };
 
-        // Maps each original index `old_idx` to the last emitted index in `repaired`.
         let mut old_to_new_last: Vec<Option<usize>> = vec![None; old_len];
         let mut repaired: Vec<FlatItem> = Vec::with_capacity(staged.len());
 
-        // Active unconsumed tool calls from the immediately preceding `Assistant` segment:
-        // `(call_id, tool_name, consumed)`.
         let mut pending_calls: Vec<(String, String, bool)> = Vec::new();
         let mut last_assistant_old_idx: Option<usize> = None;
 
@@ -127,8 +102,6 @@ impl NormalizedFlatRequest {
 
             match seg_role {
                 FlatRole::Assistant => {
-                    // If a previous Assistant segment still had unclosed calls (e.g. empty User gap),
-                    // flush synthetic results before starting another Assistant segment.
                     flush_unpaired_calls(
                         &mut pending_calls,
                         &mut repaired,
@@ -152,9 +125,7 @@ impl NormalizedFlatRequest {
                     }
                 }
                 FlatRole::User => {
-                    // Partition into paired ToolResults (kept at the front of the User turn so
-                    // Anthropic/OpenAI tool_result ordering is always valid) and regular User items,
-                    // while converting orphan ToolResults to safe Text (+ Media attachments).
+                    // Place paired ToolResults before regular User text to satisfy Anthropic/OpenAI ordering.
                     let mut paired_results: Vec<(usize, FlatItem)> = Vec::new();
                     let mut regular_items: Vec<(usize, FlatItem)> = Vec::new();
 
@@ -183,7 +154,6 @@ impl NormalizedFlatRequest {
                         }
 
                         let matched_idx = if call_id.trim().is_empty() {
-                            // Prefer FIFO match by `tool_name`, falling back to global FIFO.
                             let by_name = tool_name.as_deref().and_then(|tname| {
                                 pending_calls
                                     .iter()
@@ -207,8 +177,6 @@ impl NormalizedFlatRequest {
                             }
                             paired_results.push((*old_idx, item.clone()));
                         } else {
-                            // Orphan `ToolResult`: downgrade to plain `Text` (+ preserved `Media`)
-                            // so no downstream platform rejects an unpaired `tool_result`.
                             let label = tool_name
                                 .as_deref()
                                 .filter(|s| !s.is_empty())
@@ -243,8 +211,6 @@ impl NormalizedFlatRequest {
                         }
                     }
 
-                    // Emit paired ToolResults first, then synthesize any missing ToolResults for
-                    // still-unpaired calls from the preceding Assistant turn, then regular User items.
                     for (old_idx, pitem) in paired_results {
                         let new_idx = repaired.len();
                         repaired.push(pitem);
@@ -265,8 +231,6 @@ impl NormalizedFlatRequest {
             }
         }
 
-        // If the entire conversation ended with an Assistant turn carrying unpaired ToolCalls,
-        // synthesize closing ToolResults so the history is 100% tool-pair closed.
         flush_unpaired_calls(
             &mut pending_calls,
             &mut repaired,
@@ -279,9 +243,6 @@ impl NormalizedFlatRequest {
         self.recompute_turn_indices();
     }
 
-    /// Invariant 4: Scrub Cherry Studio `"[undefined]"` placeholders (respecting code fences and
-    /// `<pasted_content>`) and strip `cache_control.scope == "global"` on all blocks except
-    /// leading `OfficialHarness(TopSystemBoilerplate)` (`#3084`).
     fn scrub_undefined_placeholders(&mut self) {
         let any_undefined = self
             .directives
@@ -311,12 +272,10 @@ impl NormalizedFlatRequest {
             return;
         }
 
-        // 1. Directives: clean `"[undefined]"` placeholders.
         for dir in &mut self.directives {
             dir.text = scrub_undefined_protected(&dir.text).into_owned();
         }
 
-        // 2. Items: clean `"[undefined]"` and drop pure-`"[undefined]"` text blocks, remapping `AfterItem`.
         let old_len = self.items.len();
         let mut old_to_new_last: Vec<Option<usize>> = vec![None; old_len];
         let mut kept: Vec<FlatItem> = Vec::with_capacity(old_len);
@@ -358,7 +317,6 @@ impl NormalizedFlatRequest {
         self.remap_directive_positions(&old_to_new_last);
         self.recompute_turn_indices();
 
-        // 3. Tools: clean `description`.
         for tool in &mut self.tools {
             if let Some(desc) = &mut tool.description {
                 if let Cow::Owned(updated) = scrub_undefined_protected(desc) {
@@ -368,9 +326,6 @@ impl NormalizedFlatRequest {
         }
     }
 
-    /// Enforce `#3084`: strip `cache_control.scope == "global"` on all blocks except leading
-    /// `OfficialHarness(TopSystemBoilerplate)` AFTER placeholder drops and directive position
-    /// normalization have settled final `DirectivePos` and `DirectiveOrigin`.
     fn strip_illegal_global_cache_scope(&mut self) {
         for dir in &mut self.directives {
             let allow_global_scope = dir.position == DirectivePos::Leading
@@ -409,14 +364,11 @@ impl NormalizedFlatRequest {
         }
     }
 
-    /// Invariant 1: Split `Leading` vs `MidTurnContext` directives strictly around the first
-    /// `Assistant` item so post-assistant instructions never mutate the cached prefix.
     fn enforce_directive_leading_vs_mid_turn_split(&mut self) {
         let first_assistant = self.first_assistant_index();
         let items_len = self.items.len();
 
         for dir in &mut self.directives {
-            // Clamp any out-of-range `AfterItem(idx)` to the last valid item (or `Leading` if empty).
             if let DirectivePos::AfterItem(idx) = dir.position {
                 if items_len == 0 {
                     dir.position = DirectivePos::Leading;
@@ -428,12 +380,11 @@ impl NormalizedFlatRequest {
             let is_official = matches!(dir.origin, DirectiveOrigin::OfficialHarness(_));
 
             match (dir.position, first_assistant) {
-                // Placed at or after the first `Assistant` item -> MUST be `MidTurnContext`.
+                // Post-assistant directives stay MidTurnContext so they never mutate the cached prefix.
                 (DirectivePos::AfterItem(idx), Some(first_asst)) if idx >= first_asst => {
                     if !is_official {
                         dir.origin = DirectiveOrigin::MidTurnContext;
                     }
-                    // Also re-check `#3084`: mid-turn directives can never hold `"global"` scope.
                     if let Some(cc) = &mut dir.cache_control {
                         cc.strip_global_scope();
                     }
@@ -443,8 +394,6 @@ impl NormalizedFlatRequest {
                         }
                     }
                 }
-                // Placed before the first `Assistant` (or no `Assistant` exists yet):
-                // non-official directives without explicit turn controls normalize to `Leading` + `CustomSystem`.
                 (DirectivePos::AfterItem(_), _) => {
                     if !is_official {
                         let has_turn_ctrl = dir
@@ -468,7 +417,6 @@ impl NormalizedFlatRequest {
         }
     }
 
-    /// Invariant 3: Populate protocol-level trailing-turn and client-cache semantics.
     fn enforce_protocol_semantics(&mut self) {
         self.semantics.last_is_turn = self
             .facts
@@ -490,8 +438,6 @@ impl NormalizedFlatRequest {
             || root_cache;
     }
 
-    /// Invariant 5: Lock `readonly_protected` on non-text / signed / sealed / `<pasted_content>`
-    /// items and synchronize `RoutingFacts` summary flags.
     fn lock_readonly_assets_and_sync_facts(&mut self) {
         let mut has_media = false;
         let mut has_remote_images = false;
@@ -565,7 +511,6 @@ impl NormalizedFlatRequest {
         for dir in &mut self.directives {
             if let DirectivePos::AfterItem(old_idx) = dir.position {
                 let capped = old_idx.min(old_to_new_last.len() - 1);
-                // Walk backwards from `capped` to find the nearest surviving predecessor item.
                 let mapped = (0..=capped).rev().find_map(|idx| old_to_new_last[idx]);
                 dir.position = match mapped {
                     Some(new_idx) => DirectivePos::AfterItem(new_idx),
@@ -714,8 +659,6 @@ mod tests {
 
         req.after_parse();
 
-        // Pure `"[undefined]"` item 0 was dropped, remapping `AfterItem(0)` -> `Leading`,
-        // so the official `TopSystemBoilerplate` directive retains `scope: "global"`.
         assert_eq!(req.directives[0].position, DirectivePos::Leading);
         assert_eq!(
             req.directives[0]
@@ -725,8 +668,6 @@ mod tests {
             Some("global")
         );
 
-        // Mid-turn directive's `turn_controls.cache_control` must have `"global"` stripped (#3084),
-        // while preserving its `1h` TTL.
         let mid_tc_cc = req.directives[1]
             .turn_controls
             .as_ref()

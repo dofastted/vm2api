@@ -10,8 +10,6 @@ impl ApiKeyAuthRecord {
         self.policy_str("access_mode").is_some()
     }
 
-    /// Only explicit, current bindings authorize custom pools. Virtual pools are
-    /// internal account selectors and can never be requested by a client.
     pub fn resource_routes(
         &self,
         snapshot: &ConfigSnapshot,
@@ -113,8 +111,7 @@ impl ApiKeyAuthRecord {
         passes.into_iter().map(|(_, route)| route).collect()
     }
 
-    /// Preserve operation-specific restrictions (e.g. CRAG-only or pinned continuations).
-    /// An empty intersection must never become the scheduler's unrestricted empty list.
+    /// Empty intersection must never collapse into the scheduler's unrestricted empty list.
     pub fn resource_scheduler_scope(
         &self,
         mut routes: Vec<ResourceRoute>,
@@ -155,8 +152,7 @@ impl ApiKeyAuthRecord {
     }
 }
 
-/// A positive node allowlist. Explicit emptiness is a denial, including for legacy keys
-/// whose empty scheduler allowlist normally means unrestricted.
+/// Explicit emptiness denies access (unlike legacy empty allowlists which mean unrestricted).
 #[derive(Default, Clone, Debug)]
 pub struct ScopeOverride {
     pub nodes: HashSet<scheduler_proto::NodeKey>,

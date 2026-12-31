@@ -1,4 +1,3 @@
-//! Process-local assembly point. Extension implementations depend on the panel ports.
 use crate::cp_wire::{host::HostPlane, p6r::P6Runtime, slots::SlotPlane};
 use serde_json::Value;
 use std::sync::Arc;

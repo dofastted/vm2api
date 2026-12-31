@@ -21,14 +21,53 @@ fn catalog_fixture() -> (GatewayHttpState, GatewayDataPlane) {
     #[async_trait::async_trait]
     impl AuthStore for Store {
         async fn read_setting_json(&self, key: &str) -> Result<Option<Value>, StoreError> {
-            Ok((key == "gpt_model_policy").then(|| json!({"models": {
-                "gpt-a": {"display_name":"A", "expose_fast":true, "catalog": {
-                    "service_tiers":[{"id":"priority", "name":"Fast"}],
-                    "supported_reasoning_levels":["low", "high"], "default_reasoning_level":"high",
-                    "input_modalities":["text", "image", "future"], "supports_search_tool":true
-                }},
-                "gpt-b": {}, "gpt-c": {}, "gpt-disabled": {"enabled":false}
-            }})))
+            match key {
+                "gpt_model_policy" => Ok(Some(json!({"models": {
+                    "gpt-a": {"display_name":"A", "expose_fast":true, "catalog": {
+                        "service_tiers":[{"id":"priority", "name":"Fast"}],
+                        "supported_reasoning_levels":["low", "high"], "default_reasoning_level":"high",
+                        "input_modalities":["text", "image", "future"], "supports_search_tool":true
+                    }},
+                    "gpt-b": {}, "gpt-c": {}, "gpt-disabled": {"enabled":false}
+                }}))),
+                "gemini_model_policy" => {
+                    let mut policy = vm2_catalog::gemini::seed("");
+                    policy["models"]["gemini-custom-override"] = json!({
+                        "id": "gemini-custom-override",
+                        "display_name": "Gemini Custom High",
+                        "family": "gemini",
+                        "enabled": true,
+                        "sort": 99,
+                        "capabilities": {
+                            "context_window": 1000000,
+                            "supports_thinking": true,
+                            "supports_effort": true,
+                            "supported_efforts": ["low", "LOW", "unsupported", "high", "off"]
+                        },
+                        "params": {
+                            "default_effort": "high"
+                        }
+                    });
+                    policy["models"]["gemini-custom-first"] = json!({
+                        "id": "gemini-custom-first",
+                        "display_name": "Gemini Custom First",
+                        "family": "gemini",
+                        "enabled": true,
+                        "sort": 100,
+                        "capabilities": {
+                            "context_window": 1000000,
+                            "supports_thinking": true,
+                            "supports_effort": true,
+                            "supported_efforts": ["low", "high"]
+                        },
+                        "params": {
+                            "default_effort": "off"
+                        }
+                    });
+                    Ok(Some(policy))
+                }
+                _ => Ok(None),
+            }
         }
         async fn authenticate_api_key(
             &self,
@@ -71,6 +110,23 @@ fn catalog_fixture() -> (GatewayHttpState, GatewayDataPlane) {
                         "category":"oauth", "group_type":"all", "permission_tier":"platform",
                         "pool_binding_mode":"all_resources"
                     }));
+                }
+                "gemini_codex" => {
+                    key.allowed_models = [
+                        "gpt-a",
+                        "gemini-4-carbon",
+                        "gemini-4-neon",
+                        "gemini-4-hydrogen",
+                        "gemini-helium",
+                        "gemini-pro-orchestrator",
+                        "gemini-pro-orchestrator-neon",
+                        "gemini-3.1-flash-image",
+                        "gemini-nano-banana-3",
+                        "gemini-custom-override",
+                        "gemini-custom-first",
+                    ]
+                    .map(CompactString::from)
+                    .into();
                 }
                 _ => return Ok(None),
             }
@@ -259,7 +315,6 @@ async fn codex_catalog_is_additive_and_preserves_filtered_order() {
 async fn codex_discovery_respects_key_pool_and_policy_and_image_only_scope() {
     let fixture = catalog_fixture();
     let scoped = catalog_get(&fixture, "scoped", "/models?limit=1&client_version=dev").await;
-    // Only the pool excludes b, only the key excludes c, and both allow the disabled id.
     assert_eq!(scoped["data"].as_array().unwrap().len(), 1);
     assert_eq!(scoped["models"].as_array().unwrap().len(), 1);
     assert_eq!(scoped["models"][0]["slug"], "gpt-a");
@@ -277,6 +332,89 @@ async fn codex_hint_does_not_change_google_or_single_model_routes() {
         let plain = catalog_get(&fixture, "mixed", path).await;
         let query = format!("{path}?client_version=0.180.0");
         assert_eq!(catalog_get(&fixture, "mixed", &query).await, plain);
+    }
+}
+
+#[tokio::test]
+async fn codex_catalog_exposes_gemini_reasoning_levels_and_preserves_gpt_and_image_models() {
+    let fixture = catalog_fixture();
+    let plain = catalog_get(&fixture, "gemini_codex", "/v1/models").await;
+    let mut body = catalog_get(
+        &fixture,
+        "gemini_codex",
+        "/v1/models?client_version=0.180.0",
+    )
+    .await;
+    let models = body
+        .as_object_mut()
+        .unwrap()
+        .remove("models")
+        .expect("models array");
+    assert_eq!(body, plain);
+    let models = models.as_array().expect("models array");
+    let find_model = |slug: &str| {
+        models
+            .iter()
+            .find(|m| m["slug"] == slug)
+            .unwrap_or_else(|| panic!("missing model {slug} in {models:?}"))
+    };
+    fn effort_names(m: &Value) -> Vec<&str> {
+        m["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|lvl| {
+                let effort = lvl["effort"].as_str().unwrap();
+                assert_eq!(lvl["description"].as_str(), Some(effort));
+                effort
+            })
+            .collect()
+    }
+
+    for (slug, expected_efforts, expected_default) in [
+        (
+            "gemini-4-carbon",
+            vec!["low", "medium", "high"],
+            Some("medium"),
+        ),
+        (
+            "gemini-4-neon",
+            vec!["low", "medium", "high", "xhigh"],
+            Some("medium"),
+        ),
+        (
+            "gemini-4-hydrogen",
+            vec!["low", "medium", "high", "xhigh"],
+            Some("medium"),
+        ),
+        (
+            "gemini-helium",
+            vec!["minimal", "low", "medium", "high", "xhigh"],
+            Some("medium"),
+        ),
+        (
+            "gemini-pro-orchestrator",
+            vec!["low", "medium", "high"],
+            Some("medium"),
+        ),
+        (
+            "gemini-pro-orchestrator-neon",
+            vec!["low", "medium", "high", "xhigh"],
+            Some("medium"),
+        ),
+        ("gemini-custom-override", vec!["low", "high"], Some("high")),
+        ("gemini-custom-first", vec!["low", "high"], Some("low")),
+        ("gemini-3.1-flash-image", vec![], None),
+        ("gemini-nano-banana-3", vec![], None),
+        ("gpt-a", vec!["low", "high"], Some("high")),
+    ] {
+        let m = find_model(slug);
+        assert_eq!(effort_names(m), expected_efforts, "levels for {slug}");
+        assert_eq!(
+            m["default_reasoning_level"].as_str(),
+            expected_default,
+            "default for {slug}"
+        );
     }
 }
 
@@ -343,7 +481,6 @@ fn api_endpoints_catalog_respects_prefix_force_prefix_and_official_only_expansio
     let claude = vec![json!({ "id": "claude-sonnet-4-6" })];
     let gemini = vec![json!({ "id": "gemini-2.5-flash" })];
 
-    // Third-party OpenAI-protocol endpoint MUST NOT expand full GPT public models.
     let third_party = make_endpoint(
         "relay-1",
         "https://relay.example.com/v1",
@@ -358,7 +495,6 @@ fn api_endpoints_catalog_respects_prefix_force_prefix_and_official_only_expansio
     let ids_forced = model_ids_for_api_endpoint(&third_party, &claude, &gpt_public, &gemini, true);
     assert_eq!(ids_forced, vec!["acme/deepseek-v3"]);
 
-    // Official OpenAI endpoint DOES expand full GPT public models (including -fast) with prefix.
     let official_openai = make_endpoint(
         "official-oai",
         "https://api.openai.com/v1",
@@ -378,7 +514,6 @@ fn api_endpoints_catalog_respects_prefix_force_prefix_and_official_only_expansio
         ]
     );
 
-    // `build_api_endpoints_catalog` honors endpoint pins & merges for `backend === 'all'`.
     let eps = vec![third_party, official_openai];
     let pin = vec![CompactString::const_new("api_endpoint:relay-1")];
     let pinned_cat = build_api_endpoints_catalog(

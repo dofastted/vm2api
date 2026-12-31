@@ -1,37 +1,3 @@
-//! Complete Leader-gated background job assembly on `vm2-jobs`, ported from `vm2d/src/wire/jobs.rs`
-//! onto `kin-gateway`'s shared runtime (zero `vm2-dataplane` dependency):
-//!
-//! - **S9 / S9b / S9c / PROBE slot loops** (`vm2_slotjobs::register::register_all`):
-//!   `pool-maintenance`, `slot-capacity-reconciler`, `kernel-watchdog` (with `BridgeHealer` +
-//!   `ExecEgressPort` + `KernelFaults`), `cli-node-guard`, `crag-zombie-guard`, `dead-slot-reaper`,
-//!   `slot-revive`, `kernel-install-resume`, `host-memory-pressure` (shared with `LiveSources`),
-//!   `warmup-monitor`, `vm-test-schedule`, `health-probe` + `health-probe:openai` + `health-probe:google`,
-//!   `catalog-monitor` (updates shared `PriceCatalog` + PG `settings` + Redis invalidation),
-//!   `proxy-pool-probe`, `credential-refresh-monitor` (`vm2-oauth`), `restart-policy-sync`,
-//!   and `idle-reload`;
-//! - **CRAG Shop & subscription refresh** (`vm2_crag::shop::jobs::register`,
-//!   `register_subscription_refresh`);
-//! - **Gemini background loops** (`cp_wire::gemini::register_jobs`: `gemini_subscription_maintain`,
-//!   `gemini_prewarm`, `gemini_account_check`, `gemini_usage_probe`);
-//! - **Official Claude usage probe monitor** (`usage-probe-monitor`, dynamic interval from live
-//!   `routing.usage_probe`);
-//! - **ChatGPT sign-in keep-alive** (`siwc-keepalive`, daily leader);
-//! - **Codex credential keep-alive** (`codex-credential-keepalive`, dynamic leader interval);
-//! - **Dashboard usage aggregator** (`vm2_panel::aggregator::register_job`, 60 s);
-//! - **Scheduled backups** (`backup-scheduler`, 10 min check / 5 s boot delay, deferred while
-//!   `role.is_overlap()`);
-//! - **Cluster health + direct-link probes** (`vm2_cluster::jobs::register`);
-//! - **Credential lifecycle flusher** (`credential-lifecycle-flush`, 2.5 s `any_role` →
-//!   `LifecycleFlusher`) and **account quota flusher** (`account-quota-flusher`, 1 s leader →
-//!   `QuotaFlusher`);
-//! - **Slot trash maintenance** (`slot-trash-maintain`, 10 min leader) and **PG pending-delete
-//!   retry** (`vm-pg-delete-retry`, 60 s leader).
-//!
-//! Strictly **excludes** `scheduler-persistence-drain`, `scheduler-topology-tick`,
-//! `scheduler-lease-heartbeat`, and `scheduler-lease-reaper` — those are owned authoritatively by
-//! `gateway-bin/src/wiring.rs` (`scheduler_persistence_flusher`, `rust_topology_syncer`) and
-//! `gateway-bin/src/scheduler_runtime.rs`.
-
 use crate::cp_wire::gemini::GeminiPlane;
 use crate::cp_wire::host::HostPlane;
 use crate::cp_wire::inference::KernelSlots;
@@ -56,10 +22,8 @@ use vm2_slotjobs::world::{
     KernelPort, NodeHooks, PatchFn, SchedulerHooks, SlotRecords,
 };
 
-/// Embedded `SchedulerEngine` as the S9 slot loops see it.
 pub struct EngineSchedulerHooks(pub Arc<SchedulerEngine>);
 
-/// `waitForSlotDrain` poll interval.
 pub const DRAIN_POLL_MS: u64 = 250;
 
 impl SchedulerHooks for EngineSchedulerHooks {
@@ -109,7 +73,6 @@ fn process_arch() -> &'static str {
     }
 }
 
-/// `VM2D_REFRESH_FIRST_DELAY`: `600s`, `10m`, `600000ms` or plain seconds (`600`).
 pub fn parse_delay(raw: Option<&str>) -> Option<Duration> {
     let s = raw?.trim();
     if s.is_empty() {
@@ -130,7 +93,6 @@ pub fn parse_delay(raw: Option<&str>) -> Option<Duration> {
     (v.is_finite() && v >= 0.0).then(|| Duration::from_secs_f64(v * mult))
 }
 
-/// Slot records as S9 loops read/write them (`vm.json` + PG mirror + slot serial queue).
 pub struct FileRecords {
     pub plane: Arc<SlotPlane>,
     pub routing: Arc<dyn Fn() -> Arc<JsValue> + Send + Sync>,
@@ -169,8 +131,6 @@ impl SlotRecords for FileRecords {
     }
 }
 
-/// Kernel health over the slot's UDS via `vm2_sched_helpers::dataplane::uds::KernelClient`;
-/// ensure / restart through `HostPlane.supervisor`.
 pub struct UdsKernel {
     pub plane: Arc<SlotPlane>,
     pub client: vm2_sched_helpers::dataplane::uds::KernelClient,
@@ -204,7 +164,6 @@ impl UdsKernel {
         KernelSlots::of(root, &self.env, process_arch(), vm, routing, health)
     }
 
-    /// `launchRustKernel`: the current slot count first, then the start.
     async fn relaunch(&self, vm: &Value, timeout_ms: u64) -> Value {
         let routing = vm2_slot::json_bridge::from_serde(&(self.host.routing)());
         if let Some(slots) = self.slots(vm, &routing, &Value::Null) {
@@ -282,7 +241,6 @@ impl KernelPort for UdsKernel {
     fn slot_mismatch(&self, vm: &JsObject, health: &Value, routing: &JsValue) -> Option<f64> {
         let v = vm2_slot::json_bridge::to_serde(&JsValue::Object(vm.clone()));
         let slots = self.slots(&v, routing, health)?;
-        // A reload that is already queued applies the new count as well.
         let queued = (self.plane.runtime.idle_reload.get())
             .is_some_and(|idle| idle.is_pending(v["id"].as_str().unwrap_or_default()));
         if queued || slots.uses_cc_node() {
@@ -302,20 +260,11 @@ impl KernelPort for UdsKernel {
         sched.node_inflight(&format!("claude_vm:{vm_id}"))
     }
 
-    /// The supervisor's start control (`starts`): a create / credential import / install boot of
-    /// this slot is launching its kernel right now (the watchdog must not launch over it).
     fn starting(&self, vm_id: &str) -> bool {
         self.host.supervisor.starting(vm_id)
     }
 }
 
-/// The watchdog's CRAG gates (kernel-watchdog.mjs:286-292): `checkCragLicense(root, vm, routing)`
-/// first (an unlicensed CRAG slot is repaired by activation, never by a container restart), then
-/// the restart inside `withCragRuntimeAdmission(vm, root, { routing, action: 'recovery' })` — the
-/// subscription's start admission (`HostSubscription::with_runtime_admission`, install and bind
-/// off): a host-bound slot whose own start holds its reservation (a credential import booting the
-/// kernel, a panel start, an install) is refused with `crag_slot_start_busy`, and the seat stays
-/// reserved while the restart runs.
 pub struct WatchdogCragGate {
     pub host: Arc<HostPlane>,
 }
@@ -373,7 +322,6 @@ impl vm2_slotjobs::world::CragGate for WatchdogCragGate {
     }
 }
 
-/// Container state over the local Docker Engine or the remote node's Engine via `ClusterManager`.
 pub struct EngineContainers {
     pub engine: Arc<vm2_slot::docker_engine::Engine<vm2_slot::docker_engine::UnixConnector>>,
     pub cluster: Option<Arc<vm2_cluster::manager::ClusterManager>>,
@@ -478,7 +426,6 @@ impl ContainerPort for EngineContainers {
     }
 }
 
-/// Watchdog bridge-healer egress port over [`HostEgress`].
 pub struct ExecEgressPort(pub Arc<HostEgress>);
 
 impl ExecEgressPort {
@@ -543,7 +490,6 @@ impl vm2_slotjobs::world::EgressPort for ExecEgressPort {
     }
 }
 
-/// Revive boots through `SlotLifecycle` (`SlotCmd::Start { by: StartBy::Auto }`).
 pub struct LifecycleBoot(pub Arc<vm2_slot::lifecycle::SlotLifecycle>);
 
 impl BootPort for LifecycleBoot {
@@ -563,15 +509,11 @@ impl BootPort for LifecycleBoot {
         })
     }
 
-    /// H12-KVMREBOOT: the watchdog's VM reboot of a local KVM slot whose guest kernel did not come
-    /// back, as one command on the slot's queue (`SlotCmd::Reboot`: still recorded running →
-    /// runtime stop → `power_on(StartBy::Auto)`, the bound exit kept or the boot refused).
     fn reboot<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, Result<(), StepError>> {
         Box::pin(async move { self.0.execute(vm_id, SlotCmd::Reboot).await.map(|_| ()) })
     }
 }
 
-/// `vm2-oauth` refresh monitor host over slot files + `cp_wire::refresh_record`.
 pub struct RefreshHost {
     pub plane: Arc<SlotPlane>,
     pub routing: Arc<dyn Fn() -> Arc<JsValue> + Send + Sync>,
@@ -607,7 +549,6 @@ impl vm2_oauth::monitor::MonitorHost for RefreshHost {
     }
 }
 
-/// `vm2-oauth` slot record writer routed through `SlotLifecycle::exec` (single writer).
 pub struct QueueRecordWriter(pub Arc<SlotPlane>);
 
 #[async_trait::async_trait]
@@ -632,7 +573,6 @@ impl vm2_oauth::refresh::SlotRecordWriter for QueueRecordWriter {
     }
 }
 
-/// Leadership view for `vm2-oauth::monitor::RefreshMonitor`.
 pub struct RoleLeadership(pub tokio::sync::watch::Receiver<vm2_core::RoleState>);
 
 impl vm2_oauth::leader::Leadership for RoleLeadership {
@@ -642,16 +582,11 @@ impl vm2_oauth::leader::Leadership for RoleLeadership {
     }
 }
 
-// ----------------------------------------------------------------------------- S9b loops
-
-/// `crag-zombie-guard.mjs` `postScanRetryDelayMs` default.
 pub const ZOMBIE_POST_SCAN_RETRY_MS: u64 = 1500;
 
-/// `backup-scheduler` check interval and boot catch-up delay.
 pub const BACKUP_CHECK_INTERVAL: Duration = Duration::from_secs(600);
 pub const BACKUP_BOOT_DELAY: Duration = Duration::from_secs(5);
 
-/// Inputs of [`s9b_loops`].
 pub struct S9bInputs<'a> {
     pub env: &'a vm2_core::EnvMap,
     pub slots: &'a Arc<SlotPlane>,
@@ -672,7 +607,6 @@ pub struct S9bInputs<'a> {
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
-/// S9b loops wired via `vm2-jobports`.
 pub struct S9bLoops {
     pub capacity: Arc<vm2_slotjobs::capacity::CapacityReconciler>,
     pub cli_guard: Arc<vm2_slotjobs::guards::CliNodeGuard>,
@@ -690,7 +624,6 @@ pub fn s9b_loops(i: S9bInputs<'_>) -> S9bLoops {
     let senv = crate::cp_wire::slots::slot_env(i.env);
     let hosts = i.host.docker.clone();
 
-    // slot-capacity-reconciler
     let root = slots.project_root.to_string_lossy().into_owned();
     let cenv = senv.clone();
     let caps: CragCapabilities = Arc::new(move |vm: &JsObject| {
@@ -723,7 +656,6 @@ pub fn s9b_loops(i: S9bInputs<'_>) -> S9bLoops {
             env: senv.clone(),
         });
 
-    // cli-node-guard & crag-zombie-guard
     let shell_state = i.panel_state.shell.clone();
     let shell = Arc::new(vm2_jobports::shell::HostSlotShell {
         hosts,
@@ -778,7 +710,6 @@ pub fn s9b_loops(i: S9bInputs<'_>) -> S9bLoops {
         ZOMBIE_POST_SCAN_RETRY_MS,
     );
 
-    // dead-slot-reaper
     let reaper = vm2_slotjobs::reaper::DeadSlotReaper::new(vm2_slotjobs::reaper::ReaperDeps {
         records: i.records,
         stop: Arc::new(vm2_jobports::reaper::RuntimeStop(
@@ -793,7 +724,6 @@ pub fn s9b_loops(i: S9bInputs<'_>) -> S9bLoops {
         concurrency: vm2_slotjobs::reaper::CONCURRENCY,
     });
 
-    // catalog-monitor → shared PriceCatalog + PG settings + GatewayStore Redis invalidation.
     let apply =
         crate::cp_wire::panelwb::models_dev_apply(i.price_catalog, i.store, i.gateway_store);
     let mut catalog = vm2_jobports::catalog::CatalogSync::new(apply);
@@ -823,8 +753,6 @@ pub fn s9b_loops(i: S9bInputs<'_>) -> S9bLoops {
     }
 }
 
-/// `backup-scheduler`: once peer draining overlap clears, runs `clean_staging()` once and then
-/// executes scheduled backups whenever `should_run_scheduled()` returns true.
 pub fn register_backup_scheduler(
     runner: &Arc<JobRunner>,
     backup: Arc<vm2_panel::backup::BackupService>,
@@ -866,8 +794,6 @@ pub fn register_backup_scheduler(
     );
 }
 
-/// `usage-probe-monitor` (leader): ticks every 5 s, re-reading `routing.usage_probe` so routing
-/// saves apply without restart, and runs `run_once` whenever `interval_sec` has elapsed.
 pub fn register_usage_probe(
     runner: &Arc<JobRunner>,
     usage: Arc<Usage>,
@@ -907,7 +833,6 @@ pub fn register_usage_probe(
     );
 }
 
-/// Independent of usage probes: renew near-expiry Codex credentials through their existing owner.
 pub fn register_codex_credential_keepalive(
     runner: &Arc<JobRunner>,
     codex_cred: Arc<crate::cp_routes::codex_cred_runtime::GatewaySlotCredRuntime>,
@@ -964,8 +889,6 @@ pub fn register_codex_credential_keepalive(
     );
 }
 
-/// `siwc-keepalive` (leader, daily): refreshes ChatGPT sign-in credentials that have not rotated for
-/// 7 days, so the 30-day refresh token never lapses on an idle slot.
 pub fn register_siwc_keepalive(
     runner: &Arc<JobRunner>,
     codex_cred: Arc<crate::cp_routes::codex_cred_runtime::GatewaySlotCredRuntime>,
@@ -991,7 +914,6 @@ pub fn register_siwc_keepalive(
     );
 }
 
-/// Inputs of [`register`].
 pub struct JobRegisterInputs<'a> {
     pub env: &'a vm2_core::EnvMap,
     pub role: Arc<RoleCell>,
@@ -1017,8 +939,7 @@ pub struct JobRegisterInputs<'a> {
     pub crs_mock: bool,
 }
 
-/// Register the complete control-plane background job suite (excluding scheduler drain/topology/upkeep
-/// loops already owned by `wiring.rs` and `scheduler_runtime.rs`). Returns the S9 registrations.
+/// Registers control-plane jobs; excludes scheduler drain/topology/lease loops owned by `wiring.rs` and `scheduler_runtime.rs`.
 pub fn register(
     runner: &Arc<JobRunner>,
     i: JobRegisterInputs<'_>,
@@ -1176,17 +1097,14 @@ pub fn register(
         },
     );
 
-    // CRAG shop polling + subscription expiry refresh (Leader-only).
     if let Some(shop) = i.shop {
         vm2_crag::shop::jobs::register(runner, shop, i.gemini_plane.shop.clone(), i.crs_mock);
     }
     vm2_crag::shop::jobs::register_subscription_refresh(runner, Arc::clone(&i.host.subscription));
     vm2_crag::shop::jobs::register_seat_settlement(runner, Arc::clone(&i.host.subscription));
 
-    // All 4 Gemini background loops (Leader-only).
     crate::cp_wire::gemini::register_jobs(runner, i.gemini_plane, i.crs_mock);
 
-    // Official Claude usage probe monitor (Leader-only, dynamic interval).
     register_usage_probe(runner, i.usage_plane, Arc::clone(&i.live_routing));
 
     register_codex_credential_keepalive(
@@ -1196,17 +1114,14 @@ pub fn register(
         Arc::clone(&i.role),
     );
 
-    // ChatGPT sign-in keep-alive (Leader-only, daily).
     register_siwc_keepalive(runner, i.codex_cred);
 
-    // Dashboard usage aggregator (Leader-only, 60 s).
     vm2_panel::aggregator::register_job(
         runner,
         Arc::clone(&i.usage_deps),
         Arc::clone(&i.usage_deps.agg),
     );
 
-    // Scheduled backups (Leader-only; deferred while old leader drains during handover).
     let role_overlap = Arc::clone(&i.role);
     register_backup_scheduler(
         runner,
@@ -1214,10 +1129,8 @@ pub fn register(
         Arc::new(move || role_overlap.is_overlap()),
     );
 
-    // Cluster health + direct-link probes (Leader-only).
     vm2_cluster::jobs::register(runner, Arc::clone(&slots.cluster));
 
-    // Credential lifecycle tracker write-behind flush (2.5 s, any role).
     let tracker = Arc::clone(&slots.tracker);
     let lstore = Arc::new(FlusherLifecycleStore(i.lifecycle_flusher));
     runner.register(
@@ -1234,13 +1147,8 @@ pub fn register(
         }),
     );
 
-    // Account quota write-behind (`account-quota-flusher`, 1 s, Leader): drains the rows the
-    // account book queued (passive header windows #4016, official probes, tier / limit edits)
-    // into PG `accounts`. Without it they only reached PG at shutdown or demote.
     register_quota_flusher(runner, i.quota_flusher);
 
-    // 24-hour slot recycle bin maintenance (Leader-only, 10 min, blocking thread). Then drop
-    // `/specs` pinned copies whose slot has no record and no recycle-bin entry left.
     let trash = Arc::clone(&slots.trash);
     let identity = Arc::clone(&slots.identity);
     let vm_store = Arc::clone(&slots.vm_store);
@@ -1284,7 +1192,6 @@ pub fn register(
         }),
     );
 
-    // PG pending-delete queue retry (Leader-only, 60 s).
     let mirror = Arc::clone(&slots.mirror);
     runner.register(
         JobSpec::leader("vm-pg-delete-retry", Duration::from_secs(60))
@@ -1323,8 +1230,7 @@ fn register_quota_flusher(
     );
 }
 
-/// A blocked PG write must not consume the handover release deadline. Give the final
-/// drain one tick; if it is still blocked the old process keeps the batch for shutdown.
+/// Cap the handover flush to one tick so a blocked PG write cannot stall release; shutdown retries it.
 pub(crate) async fn flush_quota_on_demote(flusher: &vm2_store::flushers::QuotaFlusher) {
     match tokio::time::timeout(QUOTA_FLUSH_INTERVAL, flusher.flush()).await {
         Ok(Ok(_)) => {}
@@ -1406,7 +1312,6 @@ mod tests {
         .expect("quota writer did not reach PG")
     }
 
-    /// Writers which still wait for `table`, once PG had time to learn that they were given up.
     async fn abandoned_writers(c: &deadpool_postgres::Object, table: &str) -> i64 {
         let mut waiting = 0;
         for _ in 0..40 {
@@ -1505,7 +1410,6 @@ mod tests {
             };
             f.allocation("a", sample.clone());
             let c = store.db().write().await.unwrap();
-            // Stop the server inside COMMIT, then let it commit without polling the caller again.
             c.batch_execute(
                 "CREATE FUNCTION hold_commit() RETURNS trigger LANGUAGE plpgsql AS $$
                     BEGIN LOCK TABLE account_runtime IN ACCESS SHARE MODE; RETURN NEW; END $$;

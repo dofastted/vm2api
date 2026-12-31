@@ -1,5 +1,4 @@
-//! A panel hold is provisional until the drain succeeds. Unlinking one locked marker commits
-//! the entire batch, so a restart never has to guess from the age or the public tag of a hold.
+//! Provisional panel hold committed by unlinking one locked marker file.
 
 use std::fs::{self, File, TryLockError};
 use std::io;
@@ -33,7 +32,7 @@ impl PendingDrain {
             .mode(0o600)
             .open(&path)?;
         marker.try_lock()?;
-        // A recovering leader might have claimed this empty marker before try_lock.
+        // A recovering leader may have unlinked this marker before `try_lock`.
         fs::metadata(&path)?;
         Ok(Self {
             store,
@@ -55,8 +54,7 @@ impl PendingDrain {
         id: String,
         tag: &str,
     ) -> Result<(), ()> {
-        // SlotExecutor jobs outlive their receivers. Track even the in-flight submission and
-        // check cancellation under the same record lock as rollback, before any late write.
+        // SlotExecutor jobs outlive receivers; check cancellation under the record lock before late writes.
         self.ids.push(id.clone());
         let (store, watchdog) = (self.store.clone(), lc.deps.watchdog.clone());
         let (slot, owner, cancelled) = (id.clone(), self.owner.clone(), self.cancelled.clone());
@@ -133,7 +131,7 @@ fn rollback(store: &VmStore, ids: &[String], owner: &str, path: &Path) -> usize 
                 cleared = true;
                 return Patch::Mutated;
             }
-            // Nested maintenance may restore the old hold long after this request is gone.
+            // Nested maintenance may restore the old hold after this request ends.
             if let Some(JsValue::Object(op)) = vm.get_mut("kernel_operation")
                 && op.get("previous_hold").and_then(panel_hold_id) == Some(owner)
             {
@@ -165,7 +163,6 @@ fn rollback(store: &VmStore, ids: &[String], owner: &str, path: &Path) -> usize 
     restored
 }
 
-/// Called by the leader after restoring any missing records from the mirror.
 pub fn recover_pending_drains(store: &VmStore) -> io::Result<()> {
     let dir = store.vms_dir();
     let entries = match fs::read_dir(&dir) {
@@ -199,7 +196,7 @@ pub fn recover_pending_drains(store: &VmStore) -> io::Result<()> {
             Err(TryLockError::Error(e)) => return Err(e),
             Ok(()) => {}
         }
-        // Success could have unlinked the marker between open and lock.
+        // A concurrent commit may have unlinked the marker between open and lock.
         if !path.try_exists()? {
             continue;
         }

@@ -76,7 +76,6 @@ pub struct NodePenaltyDto {
     pub node_key: NodeKey,
     pub node_type: NodeType,
     pub node_id: CompactString,
-    /// `"*"` for node-level cooldown, or specific model name for model-level cooldown.
     pub model_scope: CompactString,
     pub reason: CompactString,
     pub cooldown_until_ms: u64,
@@ -95,7 +94,6 @@ pub struct PenaltyDeleteKeyDto {
     pub model_scope: CompactString,
 }
 
-/// Per-model-group quota telemetry (used natively for Gemini model groups).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelGroupQuotaTelemetry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,7 +121,7 @@ pub struct NodeTelemetryUpdate {
     pub active_hours_ok: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_util_5h_pct: Option<f32>,
-    /// The zero used for admission represents a retired window, not an observed 0%.
+    /// Marks a retired 5h window (not an observed 0%).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub codex_5h_absent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -148,60 +146,32 @@ pub struct NodeTelemetryUpdate {
         with = "crate::serde_patch::double_option"
     )]
     pub quota_reset_fable_7d_at_ms: Option<Option<u64>>,
-    /// Bounded scheduling expiry for a rejected 5h/7d/7d_oi reading that lacked a real upstream
-    /// window reset timestamp (#4590). Applied only when no valid future `quota_reset_*_at_ms`
-    /// exists so real upstream window resets (and `Auto7dReset` weight tiers) are strictly
-    /// preserved while a cold-started or restarted slot cannot remain permanently bricked at 100%.
+    /// Bounded expiry applied only when no valid future upstream reset timestamp exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_5h_fallback_expires_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_7d_fallback_expires_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_fable_7d_fallback_expires_at_ms: Option<u64>,
-    /// True when the quota fields of this update come from the official `/usage` probe
-    /// (an admission fact), not from a passive response-header observation. The node
-    /// state keeps such readings out of the passive `quota_samples` cache: a probe
-    /// sample merged back into `unified.headers` would look newer than the probe itself
-    /// and suppress every later probe for that window.
+    /// Official `/usage` probe fact; kept out of passive cache so it never suppresses later probes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_official_probe: Option<bool>,
-    /// Epoch ms at which an official probe reading was sampled upstream (not when it is
-    /// pushed). With it, each of the 5h / 7d / credits fields that already holds a newer
-    /// reading for the node's current account (a traffic response's ingress time, or another
-    /// official reading's sample time) keeps that reading: a probe that started before a traffic
-    /// response, or a probe answer that arrives after a later one, must not overwrite it.
-    /// Without it the probe applies unconditionally.
+    /// Upstream sample time; omitted applies unconditionally, present never overwrites newer fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_sampled_at_ms: Option<u64>,
-    /// Per-window clocks for control-plane snapshots assembled from several Codex samples.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_window_sampled_at_ms: Option<[Option<u64>; 2]>,
-    /// Older producers date resets with the corresponding window utilization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_reset_sampled_at_ms: Option<[Option<u64>; 2]>,
-    /// Epoch ms at which the credits reading in this update was fetched upstream (an official
-    /// probe's credits, or the vm.json / runtime-row credits a control-plane tick re-reads). With
-    /// it the credits fields are ordered against the node's current credits reading by this time,
-    /// like the windows by `quota_sampled_at_ms`: a "none spendable" reading has no expiry but
-    /// still has a fetch time. An official reading without it orders its credits by
-    /// `quota_sampled_at_ms`; a control-plane tick without it keeps the expiry comparison.
+    /// Upstream fetch time for credits; official readings fall back to `quota_sampled_at_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_credits_sampled_at_ms: Option<u64>,
-    /// Local restart/promotion seed only: the persisted per-field future high-water marks
-    /// (indexed by `QuotaField`). The producer clock never determines a field's order or TTL.
     #[serde(skip)]
     pub codex_quota_future: [Option<crate::codex_quota::FutureClamp>; 5],
-    /// Local restart/promotion seed only: the update re-enters a persisted reading of this origin
-    /// (vm.json or the runtime row at a revision). At an equal sample time
-    /// [`crate::codex_quota::QuotaOrigin::seed_wins_tie`] decides whether it replaces the held
-    /// value: a held official copy yes, as a cold start would pick it; a passive frame this node
-    /// took itself and has not seen committed, or a newer row revision, never.
     #[serde(skip)]
     pub codex_seed_origin: Option<crate::codex_quota::QuotaOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_memory_pressure: Option<bool>,
-    /// 238 exhaustion_guard `continuing` band: only sessions already pinned to
-    /// this node may use it; new conversations go elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_sessions_blocked: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -212,11 +182,8 @@ pub struct NodeTelemetryUpdate {
     pub proxy_ready: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crag_license_ok: Option<bool>,
-    /// External in-flight load (e.g. blue/green handover-load.json).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_in_flight: Option<u32>,
-    /// Dynamic per-slot concurrency ceiling reported by the slot runtime
-    /// (e.g., CRAG Mode B adaptive builders under host CPU/RAM pressure).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -225,34 +192,24 @@ pub struct NodeTelemetryUpdate {
     pub runtime_max_concurrency: Option<Option<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_slots: Option<KernelSlots>,
-    /// Kernel-wide busy or CLI recovery blocks dispatch including sticky turns.
-    /// Pure process-slot exhaustion travels separately in `kernel_ready_slots`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_busy: Option<bool>,
-    /// Free process slots of the wrap kernel (`ready_slots` from `/internal/health`),
-    /// when it reports a number. `Some(Some(0))` means every resident `cli-node`
-    /// process slot is taken, so a NEW session would be refused by the kernel itself;
-    /// `Some(None)` explicitly withdraws a previous numeric report (kernel switched or
-    /// downgraded); a missing field is an incremental update that keeps the old value.
+    /// `Some(Some(0))` blocks new sessions; `Some(None)` withdraws prior report; `None` keeps existing.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "crate::serde_patch::double_option"
     )]
     pub kernel_ready_slots: Option<Option<u32>>,
-    /// Lifetime of this numeric sample only. Omitted by older senders (30 s health window).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_ready_slots_ttl_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_capabilities: Option<BTreeMap<String, bool>>,
-    /// Atomic additive runtime-capability delta merged under the node lock: inserts `cap -> true`
-    /// only when absent, never overwriting explicit `false` entries or concurrently pushed caps.
+    /// Additive delta merged under node lock; inserts only when absent, never overwrites `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_capabilities_add: Option<BTreeMap<String, bool>>,
-    /// In-process health probe decisions that take precedence over topology snapshots.
     #[serde(skip)]
     pub worker_capability_overrides: BTreeMap<String, bool>,
-    /// How long `worker_capability_overrides` stays the worker's live report (in-process only).
     #[serde(skip)]
     pub worker_capability_ttl_ms: Option<u64>,
     #[serde(
@@ -293,43 +250,29 @@ pub struct NodeTelemetryUpdate {
     pub model_allowlist: Option<Option<Vec<CompactString>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_group_quotas: Option<BTreeMap<String, ModelGroupQuotaTelemetry>>,
-    /// Whether this Codex node currently has spendable credits waiving 5h/7d quota windows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_spendable_credits: Option<bool>,
-    /// Epoch ms until which `has_spendable_credits == Some(true)` remains valid (`fetched_at + 10m`).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "crate::serde_patch::double_option"
     )]
     pub codex_credits_expires_at_ms: Option<Option<u64>>,
-    /// Optional raw decimal credit balance string reported by Codex (`x-codex-credits-balance`).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "crate::serde_patch::double_option"
     )]
     pub codex_credits_balance: Option<Option<CompactString>>,
-    /// Whether the `openai-degraded` plugin has placed this Codex slot into scheduling
-    /// restriction (`RestrictReason::OpenaiDegraded`), blocking regular API key traffic while
-    /// exempting admin diagnostics/probes and image requests regardless of key mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openai_degraded_restricted: Option<bool>,
-    /// Persisted plugin verdict, independent of whether the admission gate is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openai_degraded: Option<bool>,
-    /// Ranking-only weekly boundary from the control plane (zero clears the fallback).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_weight_reset_7d_at_ms: Option<u64>,
-    /// Epoch ms of the slot's latest OAuth credential rotation. The control plane keeps it
-    /// current from `vm.claude.refreshed_at`; the data plane compares it with an attempt's
-    /// start time to tell a stale-token 401 from a genuinely rejected credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_rotated_at_ms: Option<u64>,
-    /// Epoch ms at which the upstream attempt behind this update began. The data plane stamps
-    /// it on an `auth_dead` observation: a 401 from an attempt that began before the slot's
-    /// latest rotation reports the access token that rotation replaced, not the credential
-    /// now in use.
+    /// Attempts started before `credential_rotated_at_ms` report a stale token, not current credentials.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_started_at_ms: Option<u64>,
 }
@@ -357,7 +300,6 @@ pub struct TelemetryBatchResponse {
     pub updated: usize,
 }
 
-/// Persistent daily session creation row mirroring `vm_daily_session_creations`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DailySessionCreationDto {
     pub platform: CompactString,
@@ -416,7 +358,6 @@ pub struct ConfigSyncResponse {
     pub config_version: u64,
 }
 
-/// Optional gateway evidence for one candidate. The request-wide estimate stays cold.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VerifiedQuotaRead {
     pub node_key: NodeKey,
@@ -440,7 +381,6 @@ pub struct AcquireRequest {
     #[serde(default)]
     pub api_key_scope: ApiKeyScope,
     pub model: CompactString,
-    /// True when the request contains input audio and requires audio-capable Codex nodes.
     #[serde(default)]
     pub input_audio: bool,
     #[serde(default)]
@@ -450,11 +390,8 @@ pub struct AcquireRequest {
     #[serde(default)]
     pub machine_id: Option<CompactString>,
     pub session_id: CompactString,
-    /// Original caller ID of a verified child with a derived scheduling ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_session_id: Option<CompactString>,
-    /// Optional previous v1 derived session ID for read-only sticky lookup fallback
-    /// during rolling upgrades from v1 to v2 session derivation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_session_id: Option<CompactString>,
     #[serde(default)]
@@ -471,75 +408,43 @@ pub struct AcquireRequest {
     pub pin_node_key: Option<NodeKey>,
     #[serde(default)]
     pub exclude_nodes: Vec<NodeKey>,
-    /// Nodes already attempted during the current non-blocking pass due to transient
-    /// capacity/429/503/timeout faults. Excluded during fast-pass scanning across pools,
-    /// and automatically cleared when entering `PoolAdmissionQueue` recovery waiting.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transient_tried_nodes: Vec<NodeKey>,
-    /// True when the current turn is an active mid-tool-loop continuation (`ToolResult` turn)
-    /// that should preserve degraded (`Standby`) session affinity until the next fresh user turn.
     #[serde(default)]
     pub is_tool_continuation: bool,
-    /// True only when the inbound turn actually ends in a `tool_result` (excludes pure-text
-    /// turns that merely carry `previous_response_id`).
     #[serde(default)]
     pub has_trailing_tool_results: bool,
-    /// Verified issuing slot for this response, independent of the session's text affinity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_response_node: Option<NodeKey>,
-    /// Gateway-verified self-contained Responses history, never a wire hint.
     #[serde(skip)]
     pub self_contained_responses: bool,
-    /// 238 `pool.keep_pin_on_model_gate`: when the session's pinned node is out
-    /// only because it cannot serve this model, the request borrows another node
-    /// and the session / machine pins stay home.
     #[serde(default)]
     pub keep_pin_on_model_gate: bool,
-    /// Nodes the caller dropped from `allowed_node_keys` for a model reason
-    /// (plan gate, per-model wait). Rust cannot tell these from scope filtering.
+    /// Caller-dropped model-gated nodes, kept distinct from scope filtering.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_gated_node_keys: Vec<NodeKey>,
-    /// Batch-group member (238 batchMember): sticky and counted like a session,
-    /// but concurrent requests of one member are not serialized by SessionGate.
     #[serde(default)]
     pub skip_session_gate: bool,
-    /// Pool-level `session_affinity_first` (defaults to `true`): for a `stood_in` spill
-    /// that does not borrow a busy home pin, controls whether commit moves the existing pin.
-    /// A transient busy spill always borrows the home pin and remains a temporary stand-in.
     #[serde(default = "default_true")]
     pub session_affinity_first: bool,
-    /// Nodes where `session_id` was already committed on an earlier calendar day
-    /// (verified from persistent DB), exempting those nodes from `new_sessions_blocked`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub continuing_node_keys: Vec<NodeKey>,
-    /// Optional provider quota bucket for family/group-scoped cooldown checks
-    /// (e.g. `"gemini"`, `"3p"`, `"gemini-argon-wtu"` for `gemini_env`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_group: Option<CompactString>,
-    /// True when this request is a large cold prompt (for Anthropic critical-band guard).
     #[serde(default)]
     pub is_large_cold: bool,
-    /// Optional marginal uncached input token estimate (for Anthropic critical-band guard).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_uncached_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_quota_read: Option<VerifiedQuotaRead>,
-    /// True when the requested model belongs to the Anthropic Fable family.
     #[serde(default)]
     pub is_fable_model: bool,
-    /// Optional model group key (e.g. `"gemini"`, `"gemini-argon-wtu"`, `"3p"`) for native group quota enforcement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_group: Option<String>,
-    /// True when third-party / exempt traffic bypasses Gemini model-group quota checks.
     #[serde(default)]
     pub bypass_model_group_quota: bool,
-    /// Optional remaining caller deadline in milliseconds (bounds SessionGate wait, slot-switch
-    /// enqueue buffer, and pool/recovery queue waits so scheduling never outlives the caller).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_wait_ms: Option<u64>,
-    /// Number of generated images requested by this call (`0` for non-image requests).
-    /// When `> 0`, Codex nodes with an active `daily_image_limit` check and reserve this count
-    /// atomically against their per-account daily image ledger without affecting text requests.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub requested_image_count: u32,
 }
@@ -602,8 +507,6 @@ pub struct CodexGrant {
     pub version: Option<u64>,
 }
 impl CodexGrant {
-    /// An empty account in a known Codex slot is its fallback, including ABI 1
-    /// records written before grant versions. Outside a slot it stays empty.
     pub fn for_slot(mut self, id: &str) -> Self {
         if self.account_key.is_empty() && !id.is_empty() {
             self.account_key = format!("codex_vm:{id}").into();
@@ -611,8 +514,6 @@ impl CodexGrant {
         self
     }
 
-    /// Only quota observations captured before a versioned slot learned its ID
-    /// can follow that binding. Administrative writes still require equality.
     pub fn completes(&self, previous: &Self) -> bool {
         self.version.is_some()
             && self.version == previous.version
@@ -620,9 +521,7 @@ impl CodexGrant {
             && crate::codex_quota::quota_account(&previous.account_key).is_none()
     }
 
-    /// Resolve evidence against the confirmed owner of this slot. Only a
-    /// versioned binding proves that an anonymous observation belongs to a
-    /// known account. Never infer a binding in the opposite direction.
+    /// Only a versioned binding maps an anonymous observation to a known account, never vice versa.
     pub fn resolve(&self, slot: &str, sampled: &Self) -> Option<Self> {
         if self.version != sampled.version {
             return None;
@@ -654,7 +553,6 @@ impl CodexGrant {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SelectedNodeInfo {
-    /// The exact binding at admission. A later snapshot may already name a new credential.
     #[serde(skip)]
     pub gemini_binding: Option<Box<GeminiTurnBinding>>,
     #[serde(skip)]
@@ -714,9 +612,7 @@ pub struct QuotaHeaders {
     pub reset_7d_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_fable_7d_at_ms: Option<u64>,
-    /// When true, this payload carries failure-classification metadata only (rejection flags and
-    /// cooldown reset timestamps); live utilization/reset telemetry was already ingested in real
-    /// time by a stream tap and MUST NOT be replayed onto live `NodeRuntimeState` (#4590).
+    /// Failure metadata only; stream tap already ingested live telemetry so do not replay it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_live_telemetry: bool,
 }
@@ -735,12 +631,9 @@ pub struct FailureReport {
     pub retry_after_sec: Option<u64>,
     #[serde(default)]
     pub quota_headers: Option<QuotaHeaders>,
-    /// Optional target cooldown scope override (`"*"`, `"group:gemini"`, `"group:3p"`,
-    /// `"group:gemini-argon-wtu"`, or a specific model name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooldown_scope: Option<CompactString>,
-    /// Optional egress exit identity (e.g. `proxy_id`) so `poison_tracker` does not
-    /// misclassify shared-IP edge errors across co-located slots as poison requests.
+    /// Egress exit ID so `poison_tracker` does not misclassify shared-IP edge errors as poison.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_id: Option<String>,
     #[serde(default)]
@@ -812,10 +705,8 @@ pub struct ReleaseRequest {
     pub tokens_used: Option<u64>,
     #[serde(default)]
     pub quota_headers: Option<QuotaHeaders>,
-    /// Optional target cooldown scope override for failure releases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooldown_scope: Option<CompactString>,
-    /// Optional egress exit identity (e.g. `proxy_id`) for failure releases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_id: Option<String>,
     #[serde(default)]
@@ -893,8 +784,7 @@ pub struct DrainResponse {
     pub credential_health_upserts: Vec<PersistedCredentialHealthDto>,
     #[serde(default)]
     pub credential_health_deletes: Vec<CredentialHealthDeleteKeyDto>,
-    /// Ring revisions in upserts-then-deletes order, before grant aliases
-    /// collapse onto the same database key. Legacy batches omit these.
+    /// Ring revisions in upserts-then-deletes order before grant aliases collapse onto one DB key.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub penalty_revisions: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1021,7 +911,6 @@ pub struct LiveSessionEntry {
     pub subagents_queued: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<CompactString>,
-    /// Codex history display deadline. This entry consumes no idle seat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent_until_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1036,24 +925,17 @@ pub struct LiveModelCooldownEntry {
     pub cooldown_left_ms: u64,
 }
 
-/// Requests a slot's kernel can run at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KernelSlots {
-    /// In the running kernel.
     pub running: u32,
-    /// After its next reload, with the memory and pids the slot has.
     pub planned: u32,
 }
 
-/// Why returning sessions get fewer extra requests than `sticky_overflow`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StickyOverflowLimit {
-    /// The slot's memory, pids or kernel type leave no room. A reload does not help.
     KernelCapacity,
-    /// The running kernel still has its old limit.
     KernelNotReloaded,
-    /// The kernel lowered its own limit for now (memory pressure).
     KernelPressure,
 }
 
@@ -1071,7 +953,6 @@ pub struct LiveNodeSnapshot {
     pub max_concurrency: u32,
     #[serde(default)]
     pub effective_max_concurrency: u32,
-    /// Extra requests of returning sessions: configured, usable now, and why fewer.
     #[serde(default)]
     pub sticky_overflow: u32,
     #[serde(default)]
@@ -1093,9 +974,7 @@ pub struct LiveNodeSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_subagents_per_session: Option<u32>,
     pub sessions: Vec<LiveSessionEntry>,
-    /// Requests waiting for THIS node: later turns behind its sticky session gate, and
-    /// pool-queue requests no other node may take. A request another node may still take
-    /// counts only in the pool-level `queue_depth`.
+    /// Waiters exclusive to this node; multi-node candidates count only in pool `queue_depth`.
     #[serde(default)]
     pub session_queue_depth: u32,
     #[serde(default)]

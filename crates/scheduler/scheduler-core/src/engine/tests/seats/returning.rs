@@ -2,8 +2,6 @@ use super::*;
 use scheduler_proto::AcquireResponse;
 use std::time::{Duration, Instant};
 
-/// Every vendor. OpenAI also with a conversation window as large as the limit, and with
-/// one that fills while this many more requests could still run.
 const CASES: [(NodeType, Option<u32>); 5] = [
     (NodeType::ClaudeVm, None),
     (NodeType::CodexVm, None),
@@ -24,7 +22,6 @@ fn windowed(kind: NodeType, spare: Option<u32>, limit: u32, overflow: u32) -> Bo
     cfg
 }
 
-/// The Google host reports the limit its kernel runs with.
 fn report_limit(engine: &SchedulerEngine, limit: Option<u32>) {
     engine.update_telemetry_from(
         TelemetrySource::ControlPlane,
@@ -41,7 +38,6 @@ fn report_limit(engine: &SchedulerEngine, limit: Option<u32>) {
     );
 }
 
-/// `bootstrap` with kernels that have room for the extra requests.
 fn boot(engine: &SchedulerEngine, cfg: BootstrapRequest) {
     let node = &cfg.config_snapshot.nodes[0];
     let limit = node.capacity.max_concurrency + node.capacity.sticky_overflow;
@@ -52,8 +48,6 @@ fn boot(engine: &SchedulerEngine, cfg: BootstrapRequest) {
     }
 }
 
-/// Two accounts with one seat each and `overflow` extra for returning sessions.
-/// B is only a fallback: a lower tier.
 fn accounts(kind: NodeType, limit: u32, overflow: u32) -> BootstrapRequest {
     let codex = kind == NodeType::CodexVm;
     let mut cfg = two_vms(codex, true);
@@ -69,7 +63,6 @@ fn accounts(kind: NodeType, limit: u32, overflow: u32) -> BootstrapRequest {
         }
         node.capacity = scheduler_proto::NodeCapacityConfig {
             max_concurrency: limit,
-            // As the panel sends them: only OpenAI has no session window by default.
             max_sessions: if codex { 0 } else { limit },
             max_primary_sessions: Some(limit),
             sticky_overflow: overflow,
@@ -150,10 +143,8 @@ async fn a_returning_session_may_exceed_the_limit_and_new_ones_never_do() {
         assert_eq!(running(&engine), [2, 0], "{kind:?} {window:?}");
         let c = start(&engine, ask(kind, "C", "c")).await;
         assert_eq!(c.selected_node.node_id, "B", "{kind:?} {window:?}");
-        // The extra seat is taken, and B is full too.
         assert!(engine.acquire(ask(kind, "D", "d2")).await.is_err());
         finish(&engine, &c, ReleaseOutcome::Aborted);
-        // Back at the limit is still full for a new session.
         finish(&engine, &a, ReleaseOutcome::Aborted);
         assert_eq!(running(&engine), [1, 0]);
         let e = start(&engine, ask(kind, "E", "e")).await;
@@ -232,7 +223,6 @@ async fn restart_keeps_the_home_without_occupying_it() {
         assert_eq!(old.selected_node.node_id, "A", "{kind:?} {window:?}");
         assert_eq!(running(&engine), [2, 0]);
 
-        // A home that cannot serve still loses the session.
         let engine = SchedulerEngine::new(EngineOptions::default());
         cfg.config_snapshot.nodes[0].enabled = false;
         boot(&engine, cfg);
@@ -286,7 +276,6 @@ async fn a_queued_returning_session_takes_a_freed_extra_seat_before_new_ones() {
     }
 }
 
-/// The built-in mixed pool carries Anthropic's settings. A request there follows its own vendor.
 #[tokio::test]
 async fn a_mixed_pool_keeps_the_record_by_the_settings_of_the_request_vendor() {
     for (kind, own, ttl) in [
@@ -337,7 +326,6 @@ async fn a_kernel_without_room_reports_the_usable_extra_seats_and_why() {
     use scheduler_proto::{KernelSlots, NodeTelemetryUpdate, StickyOverflowLimit as Limit};
     let engine = SchedulerEngine::new(EngineOptions::default());
     engine.bootstrap(accounts(NodeType::ClaudeVm, 2, 3));
-    // Kernel slots now, after a reload, the kernel's own live limit.
     for (running, planned, live, usable, limit) in [
         (5, 5, 5, 3, None),
         (2, 2, 2, 0, Some(Limit::KernelCapacity)),
@@ -370,7 +358,6 @@ async fn a_kernel_without_room_reports_the_usable_extra_seats_and_why() {
     }
 }
 
-/// An older Google host does not say which limit its kernels run with.
 #[tokio::test]
 async fn a_google_host_without_a_kernel_limit_only_loses_the_extra_seats() {
     use scheduler_proto::StickyOverflowLimit as Limit;
@@ -390,7 +377,6 @@ async fn a_google_host_without_a_kernel_limit_only_loses_the_extra_seats() {
     let old_host = (2, 0, Some(Limit::KernelNotReloaded));
     assert_eq!(usable(), old_host);
     turn(&engine, ask(kind, "A", "seed"), ReleaseOutcome::Ok).await;
-    // New sessions still fill the whole limit.
     let mut busy = Vec::new();
     for sid in ["B", "C"] {
         busy.push(start(&engine, ask(kind, sid, sid)).await);
@@ -400,7 +386,6 @@ async fn a_google_host_without_a_kernel_limit_only_loses_the_extra_seats() {
     assert_eq!(a.selected_node.node_id, "B");
     finish(&engine, &a, ReleaseOutcome::Aborted);
 
-    // The updated host reports, without a restart here.
     report_limit(&engine, Some(3));
     assert_eq!(usable(), (2, 1, None));
     let a = start(&engine, ask(kind, "A", "a3")).await;
@@ -408,10 +393,8 @@ async fn a_google_host_without_a_kernel_limit_only_loses_the_extra_seats() {
     assert_eq!(running(&engine), [3, 0]);
     finish(&engine, &a, ReleaseOutcome::Aborted);
 
-    // The kernel still runs with less than the new plan limit.
     report_limit(&engine, Some(1));
     assert_eq!(usable(), (1, 0, Some(Limit::KernelNotReloaded)));
-    // The host was rolled back.
     report_limit(&engine, None);
     assert_eq!(usable(), old_host);
 }
@@ -430,7 +413,6 @@ async fn a_google_limit_at_the_kernel_maximum_is_not_an_outdated_host() {
     );
 }
 
-/// The window fills before the execution limit. Both take the same extra number, once.
 #[tokio::test]
 async fn a_full_conversation_window_lets_returning_sessions_in_and_new_ones_out() {
     let engine = SchedulerEngine::new(EngineOptions::default());
@@ -457,19 +439,16 @@ async fn a_full_conversation_window_lets_returning_sessions_in_and_new_ones_out(
         (node.sticky_overflow_usable, node.sticky_overflow_limit),
         (1, None)
     );
-    // The one extra place is taken: the next returning session and a new one go elsewhere.
     for sid in ["Q", "new"] {
         let lease = start(&engine, ask(sid, &format!("{sid}-9"))).await;
         assert_eq!(lease.selected_node.node_id, "B", "{sid}");
         finish(&engine, &lease, ReleaseOutcome::Aborted);
     }
-    // A child agent of a new conversation has no extra place either.
     let mut child = ask("child", "child");
     child.parent_session_id = Some("root".into());
     let lease = start(&engine, child).await;
     assert_eq!(lease.selected_node.node_id, "B");
     finish(&engine, &lease, ReleaseOutcome::Aborted);
-    // At the limit the window is still full for a new session. Below it, it is not.
     finish(&engine, &p, ReleaseOutcome::Ok);
     let lease = start(&engine, ask("late", "late")).await;
     assert_eq!(lease.selected_node.node_id, "B");
@@ -495,14 +474,12 @@ async fn a_waking_node_runs_one_request_even_for_returning_sessions() {
     boot(&engine, cfg);
     turn(&engine, ask(kind, "old", "seed"), ReleaseOutcome::Ok).await;
 
-    // Idle long enough to be woken with one request at a time.
     clock.advance_ms(crate::risk_guards::COLD_NODE_IDLE_THRESHOLD_MS + 1);
     assert_eq!(engine.arm_cold_node_canaries(clock.current_ms(), 0, 0), 1);
     let limit = || engine.live_snapshot().nodes[0].effective_max_concurrency;
     assert_eq!(limit(), 1);
     let probe = start(&engine, ask(kind, "new", "probe")).await;
     assert!(engine.acquire(ask(kind, "old", "back")).await.is_err());
-    // A request that may queue waits for the probe instead of failing.
     let waiter = tokio::spawn({
         let engine = engine.clone();
         let mut req = ask(kind, "next", "queued");
@@ -519,8 +496,6 @@ async fn a_waking_node_runs_one_request_even_for_returning_sessions() {
     assert_eq!(limit(), 4);
 }
 
-/// The busy wait stacks with the extra seats: within them a returning session does not
-/// wait, beyond them it waits for its account and then moves on.
 #[tokio::test]
 async fn a_returning_session_waits_for_its_account_only_beyond_the_extra_seats() {
     const WAIT: Duration = Duration::from_millis(500);
@@ -562,7 +537,6 @@ async fn a_returning_session_waits_for_its_account_only_beyond_the_extra_seats()
     assert_eq!(o3.selected_node.node_id, "B");
     assert!(since.elapsed() >= WAIT, "{:?}", since.elapsed());
 
-    // With every account full, the wait ends in the ordinary queue, not in an error.
     let mut again = back("o1");
     again.request_id = "o1-again".into();
     let waiter = tokio::spawn({

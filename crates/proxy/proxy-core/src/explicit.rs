@@ -16,10 +16,6 @@ use tokio::net::TcpStream;
 
 const EXPLICIT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Handle one explicit SOCKS5 proxy client connection.
-/// Username (RFC 1929 method `0x02`) selects `route_key` / `entity_id` / `proxy_id`.
-/// Single-exit configs also allow no-auth (`0x00`); multi-route configs fail closed
-/// unless a valid routing username is supplied.
 pub async fn handle_explicit_socks5(
     engine: Arc<ProxyEngine>,
     mut client: TcpStream,
@@ -186,8 +182,6 @@ pub async fn handle_explicit_socks5(
     .await
 }
 
-/// Handle one explicit HTTP/1.1 CONNECT proxy client connection.
-/// `Proxy-Authorization: Basic <base64(route_key:...)>` selects the target entity/proxy.
 pub async fn handle_explicit_http_connect(
     engine: Arc<ProxyEngine>,
     mut client: TcpStream,

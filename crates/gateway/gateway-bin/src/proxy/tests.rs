@@ -341,7 +341,6 @@ async fn pre_commit_keepalive_keeps_real_status_for_failures_before_the_delay() 
 
 #[tokio::test(start_paused = true)]
 async fn pre_commit_keepalive_outlives_the_55s_cap_and_streams_the_tail() {
-    // Upstream first byte at 170s (> 55s silent cap, < 180s first-byte budget).
     let task = tokio::spawn(async {
         tokio::time::sleep(std::time::Duration::from_millis(170_000)).await;
         "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]}}]}\n\n"
@@ -362,7 +361,6 @@ async fn pre_commit_keepalive_outlives_the_55s_cap_and_streams_the_tail() {
     assert_eq!(started.elapsed(), std::time::Duration::from_millis(50_000));
     let chunks = drain(rx).await;
     let (beats, tail) = chunks.split_at(chunks.len() - 1);
-    // t=50s first beat, then every 10s up to 170s: 50,60,...,170 -> 13 beats max.
     assert!(beats.len() >= 12, "beats={}", beats.len());
     assert!(beats.iter().all(|b| &b[..] == frame));
     assert!(
@@ -422,13 +420,11 @@ async fn pre_commit_keepalive_stream_tail_propagates_client_disconnect_immediate
     else {
         panic!("expected commit");
     };
-    // Consume initial beat, then advance past task completion so bridge enters PreCommitTail::Stream.
     assert!(rx.recv().await.is_some());
     tokio::time::advance(std::time::Duration::from_millis(15_000)).await;
     for _ in 0..10 {
         tokio::task::yield_now().await;
     }
-    // Client disconnects while upstream body_tx is idle (no chunks being sent).
     drop(rx);
     tokio::time::timeout(std::time::Duration::from_millis(50), body_tx.closed())
         .await
@@ -457,7 +453,6 @@ fn committed_failure_is_reencoded_as_protocol_sse_error_with_original_code() {
     );
     let text = String::from_utf8(sse.to_vec()).unwrap();
     assert!(text.starts_with("event: error\n"), "{text}");
-    // Anthropic SSE `error` events carry `type` + `message` only.
     assert!(text.contains("\"type\":\"timeout_error\""), "{text}");
     assert!(text.contains("native first byte timed out"), "{text}");
 
@@ -628,8 +623,6 @@ fn interrupt_finishes_once_and_preserves_only_done_items() {
     finished.observe_frame_str(r#"{"type":"response.completed"}"#);
     assert!(finished.interrupt().is_none());
 
-    // Fallback interrupt frame omits `usage` when none was observed and includes observed
-    // `usage` verbatim when an earlier frame reported it (never fabricates).
     assert!(frame["response"].get("usage").is_none());
     let mut with_usage = WsTurnObserver::default();
     with_usage.observe_frame_str(
@@ -811,8 +804,6 @@ fn ws_local_codex_compaction_keeps_owner_and_replaces_only_implicit_history() {
             |_| Some(account.into()),
         )
     };
-    // Codex summarizes on a separate socket. The original socket sees only the
-    // next numbered window, with no structured compaction or assistant items.
     for global in [false, true] {
         let mut replay = WsConnectionReplay::new(4, 65536);
         let mut old = codex_frame(0);
@@ -842,8 +833,6 @@ fn ws_local_codex_compaction_keeps_owner_and_replaces_only_implicit_history() {
         assert_eq!(resolved.metadata.as_ref(), Some(&owner));
         assert!(!resolved.used_prev_store_fallback);
 
-        // Only a completed response advances the snapshot. An implicit delta
-        // must see the new window exactly once, including after a global restore.
         let mut retry = expected.clone();
         resolve(&replay, &mut retry, "account").unwrap();
         assert_eq!(retry, expected);
@@ -981,7 +970,6 @@ fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
         Default::default(),
     );
 
-    // 1. Implicit multi-turn WITHOUT `previous_response_id` auto-chains Turn 1 + output + defaults
     let mut turn2_implicit = decode_ws_response_create_frame(
         br#"{"type":"response.create","model":"gpt-5.4","input":"Follow up"}"#,
     )
@@ -1001,7 +989,6 @@ fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
     assert_eq!(items[1]["role"], "assistant");
     assert_eq!(items[2]["content"], "Follow up");
 
-    // 1b. Explicit `previous_response_id` to a completed turn keeps tools config, NOT instructions
     let mut turn2_explicit_completed = decode_ws_response_create_frame(
         br#"{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_1","input":"Follow up"}"#,
     )
@@ -1019,7 +1006,6 @@ fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
         3
     );
 
-    // 2. Full-history resend WITHOUT `previous_response_id` is NOT duplicated
     let mut full_resend = decode_ws_response_create_frame(
         br#"{"type":"response.create","model":"gpt-5.4","input":[{"type":"message","role":"user","content":"Hello"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hi!"}]},{"type":"message","role":"user","content":"Next"}]}"#,
     )
@@ -1029,7 +1015,6 @@ fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
         .unwrap();
     assert_eq!(full_resend["input"].as_array().unwrap().len(), 3);
 
-    // 3. Explicit unknown `previous_response_id` returns 400 `previous_response_not_found`
     let mut bad_prev = decode_ws_response_create_frame(
         br#"{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_other_conn","input":"x"}"#,
     )
@@ -1041,7 +1026,6 @@ fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
     assert_eq!(err["status"], 400);
     assert_eq!(err["error"]["code"], "previous_response_not_found");
 
-    // 4. Warmup snapshot with explicit `previous_response_id` inherits instructions unless explicitly cleared/overridden
     replay.remember(
         "resp_warmup_1",
         json!([{"type":"message","role":"developer","content":"Dev rule"}]),
@@ -1073,7 +1057,6 @@ fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
     assert_eq!(after_warmup_cleared["instructions"], "");
     assert_eq!(after_warmup_cleared["tools"], defaults["tools"]);
 
-    // 5. FIFO eviction when exceeding max_items (2)
     for (id, input) in [("resp_2", "Two"), ("resp_3", "Three")] {
         replay.remember(
             id,
@@ -1095,7 +1078,6 @@ fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
 #[test]
 fn ws_connection_replay_never_self_evicts_oversized_latest_turn_or_duplicates_mutated_full_history()
 {
-    // A single turn larger than max_bytes must remain resolvable instead of self-evicting.
     let mut replay = WsConnectionReplay::new(4, 128);
     let big_text = "x".repeat(512);
     replay.remember(
@@ -1112,8 +1094,6 @@ fn ws_connection_replay_never_self_evicts_oversized_latest_turn_or_duplicates_mu
     );
     assert!(replay.resolve_explicit("resp_big").is_ok());
 
-    // Full resend with slightly modified first item (breaking exact starts_with) still
-    // contains prior assistant turns and must NOT be duplicated by implicit prepending.
     let mut mutated_full = decode_ws_response_create_frame(
         br#"{"type":"response.create","model":"gpt-5.4","input":[{"type":"message","role":"user","content":"edited prefix"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]},{"type":"message","role":"user","content":"next"}]}"#,
     )
@@ -1296,7 +1276,6 @@ fn ws_reconnect_turn2_fallback_preserves_turn1_history_and_tools_on_turn3() {
     let prev_store = PreviousResponseStore::new();
     let empty_headers = http::HeaderMap::new();
 
-    // Turn 1 on WS #1 carries initial user history, tools, and session identity.
     let turn1_body = decode_ws_response_create_frame(
         br#"{"type":"response.create","model":"gpt-5.4","session_id":"sess_reconnect","tools":[{"type":"function","name":"lookup_weather","parameters":{"type":"object","properties":{}}}],"input":"Turn 1 secret context"}"#,
     )
@@ -1338,10 +1317,8 @@ fn ws_reconnect_turn2_fallback_preserves_turn1_history_and_tools_on_turn3() {
         true,
     );
 
-    // WS #1 disconnects; WS #2 opens with a fresh empty connection replay cache.
     let mut replay_ws2 = WsConnectionReplay::new(32, 1024 * 1024);
 
-    // Turn 2 on WS #2 sends only delta input + previous_response_id = resp_1 (no tools/Turn 1).
     let mut turn2_body = decode_ws_response_create_frame(
         br#"{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_1","input":"Turn 2 follow-up"}"#,
     )
@@ -1368,7 +1345,6 @@ fn ws_reconnect_turn2_fallback_preserves_turn1_history_and_tools_on_turn3() {
     let turn2_defaults = ws_extract_request_defaults(&turn2_body);
     let turn2_bytes = serde_json::to_vec(&serde_json::Value::Object(turn2_body)).unwrap();
 
-    // Simulate `execute_unified` expanding Turn 2 via `PreviousResponseStore` and recording resp_2.
     let mut turn2_flat = OpenAiResponsesWireParser
         .parse(&turn2_bytes, &empty_headers)
         .unwrap();
@@ -1415,8 +1391,6 @@ fn ws_reconnect_turn2_fallback_preserves_turn1_history_and_tools_on_turn3() {
         metadata,
     );
 
-    // Turn 3 on WS #2 chains on resp_2 with delta input only. It must NOT hit a truncated
-    // Turn-2-only snapshot in `replay_ws2`; Turn 1 history and tools must remain intact.
     let mut turn3_body = decode_ws_response_create_frame(
         br#"{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_2","input":"Turn 3 final question"}"#,
     )
@@ -1550,6 +1524,50 @@ fn agent_session_extra_billing_extracts_cache_ttl_speed_tier_and_web_search() {
     );
 }
 
+#[test]
+fn agent_session_model_usage_counts_each_cache_write_once() {
+    let nested = json!({"ephemeral_5m_input_tokens":1000,"ephemeral_1h_input_tokens":2000});
+    let catalog = PriceCatalog::new();
+    for models in [
+        json!({"a":{"cache_creation":nested}}),
+        json!({"a":{"cacheCreation5mTokens":1000,"cacheCreation1hTokens":2000}}),
+        json!({"a":{"cache_creation":nested,"cache_creation_5m_tokens":1000,"cache_creation_1h_tokens":2000}}),
+        json!({"a":{"cacheCreation":{"ephemeral5mInputTokens":600},"cacheCreation5mTokens":500},
+               "b":{"cache_creation_5m_tokens":400,"cacheCreation":{"ephemeral1hInputTokens":500},"cacheCreation1hTokens":2000}}),
+    ] {
+        let response = json!({"type":"result","modelUsage":models});
+        let mut observer = AgentSessionExtraBillingObserver::default();
+        for chunk in format!("data: {response}\n\n").as_bytes().chunks(17) {
+            observer.observe_bytes(chunk);
+        }
+        observer.finish();
+        for extra in [
+            AgentSessionExtraBilling::from_response_json(&response),
+            observer.extra,
+        ] {
+            let cost = catalog.calculate_cost(
+                "claude-sonnet-4-6",
+                &gateway_upstream::UnifiedPricingInput {
+                    cache_creation_tokens: 3000,
+                    cache_creation_5m_tokens: extra.cache_creation_5m_tokens,
+                    cache_creation_1h_tokens: extra.cache_creation_1h_tokens,
+                    ..Default::default()
+                },
+                1.0,
+                0,
+            );
+            assert_eq!(cost.actual_cost, 0.01575, "{models}");
+            assert_eq!(
+                (
+                    extra.cache_creation_5m_tokens,
+                    extra.cache_creation_1h_tokens
+                ),
+                (1000, 2000)
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn agent_session_billing_ctx_passes_extra_fields_and_writes_none_when_unpriced() {
     use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};
@@ -1668,7 +1686,6 @@ async fn agent_session_billing_ctx_passes_extra_fields_and_writes_none_when_unpr
         observability: None,
     };
 
-    // 1. Known model with 1h cache creation + web_search_requests + upstream service_tier.
     let ctx_priced = AgentSessionBillingCtx {
         dp: dp.clone(),
         request_id: CompactString::const_new("req-agent-priced"),
@@ -1722,7 +1739,6 @@ async fn agent_session_billing_ctx_passes_extra_fields_and_writes_none_when_unpr
         )
         .await;
 
-    // 2. Unknown/unpriced model without official_cost_usd -> cost columns must be None, NOT Some(0.0).
     let ctx_unpriced = AgentSessionBillingCtx {
         dp,
         request_id: CompactString::const_new("req-agent-unpriced"),
@@ -1778,8 +1794,50 @@ async fn agent_session_billing_ctx_passes_extra_fields_and_writes_none_when_unpr
         assert_eq!(deltas.len(), before + 1);
         assert_eq!(deltas.last().unwrap().requests, 1);
     }
+    assert_eq!(sink.rows.lock().unwrap().len(), 4);
+    let mut priced = ctx_priced;
+    let mut usage = AgentSessionTerminalUsage {
+        cache_creation_tokens: 3000,
+        model: Some(priced.requested_model.clone()),
+        ..Default::default()
+    };
+    let extra = AgentSessionExtraBilling::from_response_json(&json!({"modelUsage":{"a":{
+        "cache_creation":{"ephemeral_5m_input_tokens":1000,"ephemeral_1h_input_tokens":2000},
+        "cache_creation_5m_tokens":1000,"cache_creation_1h_tokens":2000
+    }}}));
+    for (i, (rate, official, expected)) in [
+        (1.0, Some(0.50), 0.50),
+        (1.5, Some(0.50), 0.75),
+        (0.0, Some(0.50), 0.50),
+        (0.0, None, 0.01575),
+        (1.5, None, 0.023625),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        priced.api_key.rate_multiplier = rate;
+        priced.request_id = format!("priced-{i}").into();
+        usage.official_cost_usd = official;
+        let count = auth.deltas.lock().unwrap().len();
+        priced
+            .record_outcome(200, Some(&usage), Some(&extra), None, None, None)
+            .await;
+        let deltas = auth.deltas.lock().unwrap();
+        let rows = sink.rows.lock().unwrap();
+        assert_eq!(deltas.len(), count + 1);
+        assert_eq!(rows.len(), 5 + i);
+        let row = rows.last().unwrap();
+        assert_eq!(deltas[count].requests, 1);
+        assert_eq!(deltas[count].cost_usd, expected, "{rate} {official:?}");
+        assert_eq!(row.actual_cost, Some(expected));
+        assert_eq!(row.total_cost, Some(official.unwrap_or(0.01575)));
+        assert_eq!(
+            row.rate_multiplier,
+            Some(if rate == 0.0 { 1.0 } else { rate })
+        );
+    }
     let rows = sink.rows.lock().unwrap();
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 9);
     assert_eq!(rows[2].status, Some(502));
     assert_eq!(rows[3].status, Some(200));
 
@@ -1788,7 +1846,6 @@ async fn agent_session_billing_ctx_passes_extra_fields_and_writes_none_when_unpr
     assert_eq!(r0.cache_creation_5m_tokens, 0);
     assert_eq!(r0.web_search_requests, 2);
     assert!(r0.web_search_cost.unwrap_or(0.0) > 0.0);
-    // 1M tokens of 1h cache creation on claude-sonnet-4-6 ($3 base * 2.0 = $6.0, vs 5m $3.75).
     assert!(r0.cache_creation_cost.unwrap_or(0.0) > 5.5);
     assert!(r0.total_cost.is_some());
     assert!(r0.actual_cost.is_some());

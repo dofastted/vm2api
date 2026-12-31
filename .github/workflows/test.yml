@@ -25,6 +25,7 @@ concurrency:
 permissions:
   contents: read
   pull-requests: read
+  actions: read
 
 jobs:
   changes:
@@ -32,10 +33,20 @@ jobs:
     outputs:
       backend: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.backend == 'true' }}
       local_video: ${{ inputs.full || steps.filter.outputs.local_video == 'true' }}
-      rust_scheduler: ${{ inputs.full || steps.filter.outputs.rust_scheduler == 'true' }}
+      rust_scheduler: ${{ inputs.full || steps.rust_fp.outputs.rust_required == 'true' }}
       # PR caches are scoped to one merge ref. Only seed them for workflow changes
       # so a rerun can measure warm caches without writing three copies per PR.
       rust_cache_write: ${{ github.ref == 'refs/heads/dev' || contains(fromJSON(steps.filter.outputs.rust_scheduler_files || '[]'), '.github/workflows/test.yml') }}
+      base_sha: ${{ steps.base.outputs.sha }}
+      can_stamp: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+      rust_core_fp: ${{ steps.rust_fp.outputs.rust_core_fp }}
+      rust_gateway_fp: ${{ steps.rust_fp.outputs.rust_gateway_fp }}
+      rust_lock_fp: ${{ steps.rust_fp.outputs.rust_lock_fp }}
+      rust_ws_deps_fp: ${{ steps.rust_fp.outputs.rust_ws_deps_fp }}
+      rust_lint_reuse_run: ${{ steps.rust_fp.outputs.rust_lint_reuse_run }}
+      rust_test_reuse_run: ${{ steps.rust_fp.outputs.rust_test_reuse_run }}
+      rust_test_quota_reuse_run: ${{ steps.rust_fp.outputs.rust_test_quota_reuse_run }}
+      rust_gateway_reuse_run: ${{ steps.rust_fp.outputs.rust_gateway_reuse_run }}
       web: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.web == 'true' }}
       packaging: ${{ inputs.full || steps.filter.outputs.packaging == 'true' }}
       wrap_reader: ${{ inputs.full || steps.filter.outputs.wrap_reader == 'true' }}
@@ -57,7 +68,6 @@ jobs:
             backend:
               - 'config/**'
               - 'migrations/**'
-              - 'deploy/payload.json'
               # bg-deploy.sh is tested against the handover events this file emits.
               - 'crates/gateway/gateway-bin/src/events.rs'
               # gemini-host-bundle-compat.test.mjs reads the host bundle versions here.
@@ -69,10 +79,7 @@ jobs:
               - 'deploy/**'
               - 'docker/**'
               - 'Dockerfile'
-              - 'scripts/**/*.mjs'
-              - 'tools/**/*.mjs'
               - 'contracts/**'
-              - 'tools/ci/**'
               - 'package.json'
               - 'package-lock.json'
               - 'pnpm-lock.yaml'
@@ -83,13 +90,20 @@ jobs:
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - 'mise.toml'
+              - 'VERSION'
               - 'crates/**'
               - 'config/**'
               - 'migrations/**'
-              # vm2-crag tests the CRAG pin in this file against its catalogue.
+              # vm2-crag & gateway-bin read the CRAG/Gemini pins in this file.
               - 'deploy/payload.json'
+              # gateway-bin embeds kin-kvm-entry and tests docker-entrypoint.sh; vm2-monitors reads dubias worker.
+              - 'docker/kin-kvm/kin-kvm-entry'
+              - 'scripts/docker-entrypoint.sh'
+              - 'tools/dubias/worker.py'
+              - 'test/fixtures/**'
               - 'contracts/**'
               - 'tools/ci/**'
+              - '.cargo/**'
               - '.github/workflows/test.yml'
             web:
               - 'web/**'
@@ -128,6 +142,29 @@ jobs:
             web_src:
               - added|modified: 'web/src/**/*.ts'
               - added|modified: 'web/src/**/*.tsx'
+      - name: merge current base
+        id: base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags origin "$BASE_REF"
+          echo "sha=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+          git -c user.name=ci -c user.email=ci@localhost merge --no-edit FETCH_HEAD
+      - name: rust fingerprint and verified pass reuse
+        id: rust_fp
+        if: inputs.full || steps.filter.outputs.rust_scheduler == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUST_SCHEDULER_FILES: ${{ steps.filter.outputs.rust_scheduler_files }}
+        run: |
+          args=(--check-reuse --github-output "$GITHUB_OUTPUT")
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            args+=(--no-reuse)
+          else
+            args+=(--changed-files-env RUST_SCHEDULER_FILES)
+          fi
+          node tools/ci/rust-fingerprint.mjs "${args[@]}"
 
   backend:
     needs: changes
@@ -193,7 +230,7 @@ jobs:
 
   rust-lint:
     needs: changes
-    if: &rust-required ${{ !cancelled() && (needs.changes.outputs.rust_scheduler == 'true' || inputs.full) }}
+    if: ${{ !cancelled() && (needs.changes.outputs.rust_scheduler == 'true' || inputs.full) && (needs.changes.outputs.rust_lint_reuse_run == '' || inputs.full) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -206,34 +243,174 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ needs.changes.outputs.base_sha }}
         run: |
           git fetch --no-tags origin "$BASE_REF"
-          git -c user.name=ci -c user.email=ci@localhost merge --no-edit FETCH_HEAD
+          if [ -n "$BASE_SHA" ] && ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$BASE_SHA"
+          fi
+          git -c user.name=ci -c user.email=ci@localhost merge --no-edit "${BASE_SHA:-FETCH_HEAD}"
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
           components: rustfmt, clippy
-      # rust-cache includes the job ID in its key by default.
-      - &rust-cache
-        uses: Swatinem/rust-cache@v2
+      - name: restore rolling Rust lint cache
+        id: rust_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: &rust-cache-paths |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/registry/src/
+            ~/.cargo/git/db/
+            target/
+            /tmp/vm2api-ws-cache
+          key: rust-ws-lint-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          restore-keys: |
+            rust-ws-lint-v4-${{ needs.changes.outputs.rust_lock_fp }}-
+            rust-ws-lint-v4-
+      - name: restore unchanged workspace file mtimes
+        run: node tools/ci/rust-workspace-cache.mjs restore
+      - run: cargo fmt --check
         env: &rust-env
           RUSTUP_TOOLCHAIN: '1.98.0'
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+      - run: cargo clippy --workspace --all-targets --locked --features scheduler-proto/ci-feature-unify -- -D warnings
+        env: *rust-env
+      - name: stamp and prune rolling Rust lint cache
+        if: success() && needs.changes.outputs.rust_cache_write == 'true' && steps.rust_cache.outputs.cache-hit != 'true'
+        run: node tools/ci/rust-workspace-cache.mjs stamp --prune-target target/debug --built-workspace --built-targets all --drop-crates gateway-bin
+      - name: save rolling Rust lint cache
+        if: success() && needs.changes.outputs.rust_cache_write == 'true' && steps.rust_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
         with:
-          workspaces: .
-          save-if: ${{ needs.changes.outputs.rust_cache_write }}
-      - run: cargo fmt --check
-        env: *rust-env
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-        env: *rust-env
+          path: *rust-cache-paths
+          key: rust-ws-lint-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+      - name: write rust-lint pass receipt
+        if: success() && needs.changes.outputs.can_stamp == 'true' && needs.changes.outputs.rust_core_fp != ''
+        env:
+          FP: ${{ needs.changes.outputs.rust_core_fp }}
+        run: |
+          mkdir -p /tmp/rust-pass
+          printf '{"job":"rust-lint","fp":"%s","run_id":"%s","sha":"%s"}\n' \
+            "$FP" "$GITHUB_RUN_ID" "$GITHUB_SHA" > /tmp/rust-pass/receipt.json
+      - name: upload rust-lint pass receipt
+        if: success() && needs.changes.outputs.can_stamp == 'true' && needs.changes.outputs.rust_core_fp != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-pass-v1-rust-lint-${{ needs.changes.outputs.rust_core_fp }}
+          path: /tmp/rust-pass/receipt.json
+          retention-days: 30
+          if-no-files-found: error
 
   rust-test:
+    name: rust-test (${{ matrix.shard }})
     needs: changes
-    if: *rust-required
+    if: ${{ !cancelled() && (needs.changes.outputs.rust_scheduler == 'true' || inputs.full) && (needs.changes.outputs.rust_test_reuse_run == '' || inputs.full) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # Exhaustive disjoint 6-shard partition of workspace tests (paired with the
+        # remaining gateway-bin bin/integration tests and workspace doc-tests in
+        # rust-gateway). Each shard runs on its own PostgreSQL 18; panel-cp groups
+        # vm2-panel with its 7 dependent crates so workspace-rest never compiles
+        # vm2-panel, pg-stores hosts proxy-daemon to keep socket2/all out of
+        # workspace-rest, and workspace-core isolates gateway-upstream + scheduler-core
+        # under cargo test (preserving in-process execution for tight-deadline tests).
+        include:
+          - shard: gateway-bin-unit
+            cmd: 'cargo nextest run --locked --features scheduler-proto/ci-feature-unify -p gateway-bin --lib --no-fail-fast --retries 0 --test-threads 6'
+            save_cache: 'true'
+          - shard: gateway-bin-e2e
+            cmd: 'cargo nextest run --locked --features scheduler-proto/ci-feature-unify -p gateway-bin --test e2e_gateway_integration --no-fail-fast --retries 0 --test-threads 6'
+            save_cache: 'false'
+          - shard: panel-cp
+            cmd: 'cargo nextest run --locked --features scheduler-proto/ci-feature-unify -p vm2-panel -p vm2-gemini-admin -p vm2-hostports -p vm2-jobports -p vm2-kernelops -p vm2-monitors -p vm2-notify -p vm2-proxyprobe --no-fail-fast --retries 0 --test-threads 6'
+            save_cache: 'false'
+          - shard: pg-stores
+            cmd: 'cargo nextest run --locked --features scheduler-proto/ci-feature-unify -p gateway-store -p vm2-store -p proxy-daemon --no-fail-fast --retries 0 --test-threads 6'
+            save_cache: 'false'
+          - shard: workspace-core
+            cmd: 'cargo test --locked --features scheduler-proto/ci-feature-unify -p gateway-upstream -p scheduler-core --lib --bins --tests --no-fail-fast'
+            save_cache: 'false'
+          - shard: workspace-rest
+            cmd: 'cargo test --workspace --exclude gateway-bin --exclude vm2-panel --exclude vm2-gemini-admin --exclude vm2-hostports --exclude vm2-jobports --exclude vm2-kernelops --exclude vm2-monitors --exclude vm2-notify --exclude vm2-proxyprobe --exclude gateway-store --exclude vm2-store --exclude proxy-daemon --exclude gateway-upstream --exclude scheduler-core --features scheduler-proto/ci-feature-unify --lib --bins --tests --locked --no-fail-fast'
+            save_cache: 'false'
     services:
       postgres:
         image: postgres:18-alpine
         # Every test builds its own migrated schema; the default 64 runs out of shared memory.
+        command: -c max_locks_per_transaction=512 -c max_connections=300
+        env:
+          POSTGRES_USER: vm2api
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: vm2api
+        ports:
+          - 5432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql
+          --health-cmd="pg_isready -U vm2api -d vm2api"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - *rust-checkout
+      - *rust-merge
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,mold
+      - name: restore rolling Rust build cache
+        id: rust_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: *rust-cache-paths
+          key: rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          restore-keys: |
+            rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-
+            rust-ws-d0-mold-v4-
+      - name: restore unchanged workspace file mtimes
+        run: node tools/ci/rust-workspace-cache.mjs restore
+      - name: workspace shard tests with PostgreSQL 18 (${{ matrix.shard }})
+        env:
+          RUSTUP_TOOLCHAIN: '1.98.0'
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_PROFILE_DEV_CODEGEN_UNITS: '64'
+          CARGO_PROFILE_TEST_CODEGEN_UNITS: '64'
+          RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
+          VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
+        run: |
+          locks=$(psql "${VM2API_TEST_PG_URL:?}" -X -tAc 'SHOW max_locks_per_transaction')
+          echo "max_locks_per_transaction=$locks"
+          test "$locks" = 512
+          ${{ matrix.cmd }}
+          psql "$VM2API_TEST_PG_URL" -X -c "SELECT n_tup_ins AS schemas_created, n_tup_del AS schemas_dropped
+            FROM pg_stat_sys_tables WHERE relname = 'pg_namespace'"
+      - name: stamp and prune rolling Rust build cache
+        if: success() && needs.changes.outputs.rust_cache_write == 'true' && matrix.save_cache == 'true' && steps.rust_cache.outputs.cache-hit != 'true'
+        run: node tools/ci/rust-workspace-cache.mjs stamp --prune-target target/debug --built-closure gateway-bin --include-root-dev-deps --built-targets lib --drop-crates gateway-bin
+      - name: save rolling Rust build cache
+        if: success() && needs.changes.outputs.rust_cache_write == 'true' && matrix.save_cache == 'true' && steps.rust_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: *rust-cache-paths
+          key: rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+
+  rust-test-quota:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.outputs.rust_scheduler == 'true' || inputs.full) && (needs.changes.outputs.rust_test_quota_reuse_run == '' || inputs.full) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18-alpine
         command: -c max_locks_per_transaction=512
         env:
           POSTGRES_USER: vm2api
@@ -259,42 +436,136 @@ jobs:
       - *rust-checkout
       - *rust-merge
       - uses: dtolnay/rust-toolchain@1.98.0
-      - *rust-cache
-      # One run for the whole workspace: tests that need PostgreSQL panic in CI without the address.
-      - name: workspace tests with PostgreSQL 18
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: mold
+      - name: restore rolling Rust build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: *rust-cache-paths
+          key: rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          restore-keys: |
+            rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-
+            rust-ws-d0-mold-v4-
+      - name: restore unchanged workspace file mtimes
+        run: node tools/ci/rust-workspace-cache.mjs restore
+      # Runs in parallel with the workspace shards, compiling only gateway-store --lib;
+      # covers fault injection, ignored recovery/permit suites, and Redis.
+      - name: Quota faults, recovery and permits on PostgreSQL 18 and Redis
         env:
           RUSTUP_TOOLCHAIN: '1.98.0'
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_PROFILE_DEV_CODEGEN_UNITS: '64'
+          CARGO_PROFILE_TEST_CODEGEN_UNITS: '64'
+          RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
+          VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
+          VM2API_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+          VM2API_TEST_REDIS_STATE_URL: redis://127.0.0.1:6380/0
+          QUOTA_AFTER_WORKSPACE: '1'
+        run: |
+          QUOTA_TEST_BIN=$(cargo test --locked --features scheduler-proto/ci-feature-unify -p gateway-store --lib --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and (.target.name == "gateway_store" or .target.name == "gateway-store") and (.target.kind | index("lib")) and .profile.test == true and .executable != null) | .executable' \
+            | tail -n 1)
+          test -x "$QUOTA_TEST_BIN"
+          export QUOTA_TEST_BIN
+          bash tools/ci/quota-pg.sh
+      - name: write rust-test-quota pass receipt
+        if: success() && needs.changes.outputs.can_stamp == 'true' && needs.changes.outputs.rust_core_fp != ''
+        env:
+          FP: ${{ needs.changes.outputs.rust_core_fp }}
+        run: |
+          mkdir -p /tmp/rust-pass
+          printf '{"job":"rust-test-quota","fp":"%s","run_id":"%s","sha":"%s"}\n' \
+            "$FP" "$GITHUB_RUN_ID" "$GITHUB_SHA" > /tmp/rust-pass/receipt.json
+      - name: upload rust-test-quota pass receipt
+        if: success() && needs.changes.outputs.can_stamp == 'true' && needs.changes.outputs.rust_core_fp != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-pass-v1-rust-test-quota-${{ needs.changes.outputs.rust_core_fp }}
+          path: /tmp/rust-pass/receipt.json
+          retention-days: 30
+          if-no-files-found: error
+
+  rust-gateway:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.outputs.rust_scheduler == 'true' || inputs.full) && (needs.changes.outputs.rust_gateway_reuse_run == '' || inputs.full) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18-alpine
+        command: -c max_locks_per_transaction=512 -c max_connections=200
+        env:
+          POSTGRES_USER: vm2api
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: vm2api
+        ports:
+          - 5432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql
+          --health-cmd="pg_isready -U vm2api -d vm2api"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - *rust-checkout
+      - *rust-merge
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,mold
+      - name: restore rolling Rust build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: *rust-cache-paths
+          key: rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          restore-keys: |
+            rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-
+            rust-ws-d0-mold-v4-
+      - name: restore unchanged workspace file mtimes
+        run: node tools/ci/rust-workspace-cache.mjs restore
+      # Builds gateway_bin.rlib + target/debug/kin-gateway + all gateway-bin bin and
+      # non-e2e_gateway_integration test targets (e2e_gateway_integration runs in parallel
+      # in rust-test (gateway-bin-e2e)), then reuses that exact kin-gateway binary for
+      # workspace doc-tests and the route-ownership gate (eliminating the duplicate
+      # `cargo build --bin kin-gateway` and tokio feature-mismatch recompile).
+      - name: gateway-bin integration & bin tests with PostgreSQL 18
+        env:
+          RUSTUP_TOOLCHAIN: '1.98.0'
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_PROFILE_DEV_CODEGEN_UNITS: '64'
+          CARGO_PROFILE_TEST_CODEGEN_UNITS: '64'
+          RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
           VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
         run: |
           locks=$(psql "${VM2API_TEST_PG_URL:?}" -X -tAc 'SHOW max_locks_per_transaction')
           echo "max_locks_per_transaction=$locks"
           test "$locks" = 512
-          cargo test --workspace --locked --no-fail-fast
+          args=(--locked --features scheduler-proto/ci-feature-unify -p gateway-bin --bins)
+          for f in crates/gateway/gateway-bin/tests/*.rs; do
+            name=$(basename "$f" .rs)
+            [ "$name" = "e2e_gateway_integration" ] && continue
+            args+=(--test "$name")
+          done
+          cargo nextest run "${args[@]}" --no-fail-fast --retries 0 --test-threads 6
+          test -x target/debug/kin-gateway
           psql "$VM2API_TEST_PG_URL" -X -c "SELECT n_tup_ins AS schemas_created, n_tup_del AS schemas_dropped
             FROM pg_stat_sys_tables WHERE relname = 'pg_namespace'"
-      # The step above has no Redis and skips ignored tests. This one adds them and
-      # repeats only the four fault cases, serially and with their passes counted.
-      - name: Quota faults, recovery and permits on PostgreSQL 18 and Redis
-        env:
+      - name: workspace doc-tests
+        env: &rust-build-env
           RUSTUP_TOOLCHAIN: '1.98.0'
-          VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
-          VM2API_TEST_REDIS_URL: redis://127.0.0.1:6379/0
-          VM2API_TEST_REDIS_STATE_URL: redis://127.0.0.1:6380/0
-          QUOTA_AFTER_WORKSPACE: '1'
-        run: bash tools/ci/quota-pg.sh
-
-  rust-gateway:
-    needs: changes
-    if: *rust-required
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - *rust-checkout
-      - *rust-merge
-      - uses: dtolnay/rust-toolchain@1.98.0
-      - *rust-cache
-      - run: cargo build --locked --bin kin-gateway
-        env: *rust-env
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_PROFILE_DEV_CODEGEN_UNITS: '64'
+          CARGO_PROFILE_TEST_CODEGEN_UNITS: '64'
+          RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
+        run: cargo test --workspace --locked --features scheduler-proto/ci-feature-unify --doc --no-fail-fast
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
@@ -309,6 +580,23 @@ jobs:
           node tools/ci/check-data-ownership.mjs
           node tools/ci/check-surfaces.mjs
           bash tools/ci/route-ownership/ci.sh
+      - name: write rust-gateway pass receipt
+        if: success() && needs.changes.outputs.can_stamp == 'true' && needs.changes.outputs.rust_gateway_fp != ''
+        env:
+          FP: ${{ needs.changes.outputs.rust_gateway_fp }}
+        run: |
+          mkdir -p /tmp/rust-pass
+          printf '{"job":"rust-gateway","fp":"%s","run_id":"%s","sha":"%s"}\n' \
+            "$FP" "$GITHUB_RUN_ID" "$GITHUB_SHA" > /tmp/rust-pass/receipt.json
+      - name: upload rust-gateway pass receipt
+        if: success() && needs.changes.outputs.can_stamp == 'true' && needs.changes.outputs.rust_gateway_fp != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-pass-v1-rust-gateway-${{ needs.changes.outputs.rust_gateway_fp }}
+          path: /tmp/rust-pass/receipt.json
+          retention-days: 30
+          if-no-files-found: error
 
   # Thin LTO and the debug test suite have independent build graphs. A cold
   # full run can exceed the job budget when the two run sequentially.
@@ -387,34 +675,187 @@ jobs:
           fi
 
   ci:
-    needs: [changes, backend, rust-lint, rust-test, rust-gateway, rust-release, web]
+    needs: [changes, backend, rust-lint, rust-test, rust-test-quota, rust-gateway, rust-release, web]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: write rust-test pass receipt
+        if: >-
+          needs.changes.result == 'success' &&
+          needs.changes.outputs.can_stamp == 'true' &&
+          needs.changes.outputs.rust_core_fp != '' &&
+          needs.changes.outputs.rust_test_reuse_run == '' &&
+          needs.rust-test.result == 'success'
+        env:
+          FP: ${{ needs.changes.outputs.rust_core_fp }}
+        run: |
+          mkdir -p /tmp/rust-pass
+          printf '{"job":"rust-test","fp":"%s","run_id":"%s","sha":"%s"}\n' \
+            "$FP" "$GITHUB_RUN_ID" "$GITHUB_SHA" > /tmp/rust-pass/receipt.json
+      - name: upload rust-test pass receipt
+        if: >-
+          needs.changes.result == 'success' &&
+          needs.changes.outputs.can_stamp == 'true' &&
+          needs.changes.outputs.rust_core_fp != '' &&
+          needs.changes.outputs.rust_test_reuse_run == '' &&
+          needs.rust-test.result == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-pass-v1-rust-test-${{ needs.changes.outputs.rust_core_fp }}
+          path: /tmp/rust-pass/receipt.json
+          retention-days: 30
+          if-no-files-found: error
       - name: verify required jobs
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           BACKEND_RESULT: ${{ needs.backend.result }}
           RUST_REQUIRED: ${{ needs.changes.outputs.rust_scheduler }}
+          RUST_CORE_FP: ${{ needs.changes.outputs.rust_core_fp }}
+          RUST_GATEWAY_FP: ${{ needs.changes.outputs.rust_gateway_fp }}
           RUST_LINT_RESULT: ${{ needs.rust-lint.result }}
+          RUST_LINT_REUSE: ${{ needs.changes.outputs.rust_lint_reuse_run }}
           RUST_TEST_RESULT: ${{ needs.rust-test.result }}
+          RUST_TEST_REUSE: ${{ needs.changes.outputs.rust_test_reuse_run }}
+          RUST_TEST_QUOTA_RESULT: ${{ needs.rust-test-quota.result }}
+          RUST_TEST_QUOTA_REUSE: ${{ needs.changes.outputs.rust_test_quota_reuse_run }}
           RUST_GATEWAY_RESULT: ${{ needs.rust-gateway.result }}
+          RUST_GATEWAY_REUSE: ${{ needs.changes.outputs.rust_gateway_reuse_run }}
           RUST_RELEASE_RESULT: ${{ needs.rust-release.result }}
           WEB_RESULT: ${{ needs.web.result }}
+          REPO: ${{ github.repository }}
         run: |
           test "$CHANGES_RESULT" = success
           case "$RUST_REQUIRED" in
-            true) expected=success ;;
-            false) expected=skipped ;;
+            true|false) ;;
             *) echo "Invalid rust_scheduler output: $RUST_REQUIRED"; exit 1 ;;
           esac
-          for r in "$RUST_LINT_RESULT" "$RUST_TEST_RESULT" "$RUST_GATEWAY_RESULT"; do
-            test "$r" = "$expected"
-          done
+          check_rust_job() {
+            name="$1"
+            result="$2"
+            reuse="$3"
+            fp="$4"
+            if [ "$RUST_REQUIRED" = "false" ]; then
+              test "$result" = skipped
+              echo "[ci] $name: skipped (no Rust inputs changed)"
+              return
+            fi
+            if [ -n "$reuse" ]; then
+              test "$result" = skipped
+              echo "[ci] $name: PASS (reused verified run #$reuse: https://github.com/$REPO/actions/runs/$reuse fp=$fp)"
+            else
+              test "$result" = success
+              echo "[ci] $name: PASS (executed fresh fp=$fp)"
+            fi
+          }
+          check_rust_job rust-lint "$RUST_LINT_RESULT" "$RUST_LINT_REUSE" "$RUST_CORE_FP"
+          check_rust_job rust-test "$RUST_TEST_RESULT" "$RUST_TEST_REUSE" "$RUST_CORE_FP"
+          check_rust_job rust-test-quota "$RUST_TEST_QUOTA_RESULT" "$RUST_TEST_QUOTA_REUSE" "$RUST_CORE_FP"
+          check_rust_job rust-gateway "$RUST_GATEWAY_RESULT" "$RUST_GATEWAY_REUSE" "$RUST_GATEWAY_FP"
           for r in "$BACKEND_RESULT" "$RUST_RELEASE_RESULT" "$WEB_RESULT"; do
             test "$r" = success -o "$r" = skipped
           done
+
+  # Keep refs/heads/dev shared Rust caches warm when B2 reuses a PR's verified
+  # pass (skipping rust-test / rust-lint on a Rust-changing dev push). Only runs
+  # when rust_scheduler == 'true' and reuse skipped the fresh job (never on
+  # non-Rust dev pushes). Warms all upstream workspace crates (excluding
+  # gateway-bin) with `scheduler-proto/ci-feature-unify` so the cached `.rlib`s
+  # match every shard's Cargo feature hash 1:1 and refresh finishes well under 3m.
+  # Intentionally NOT in `ci.needs` so cache warming never blocks or fails the
+  # required check and never stamps receipts.
+  rust-cache-warm-test:
+    needs: changes
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.changes.outputs.rust_scheduler == 'true' && needs.changes.outputs.rust_test_reuse_run != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: probe rolling Rust build cache on dev
+        id: probe
+        uses: actions/cache/restore@v4
+        with:
+          path: *rust-cache-paths
+          key: rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          lookup-only: true
+      - uses: dtolnay/rust-toolchain@1.98.0
+        if: steps.probe.outputs.cache-hit != 'true'
+      - uses: taiki-e/install-action@v2
+        if: steps.probe.outputs.cache-hit != 'true'
+        with:
+          tool: mold
+      - name: restore fallback rolling Rust build cache
+        if: steps.probe.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: *rust-cache-paths
+          key: rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          restore-keys: |
+            rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-
+            rust-ws-d0-mold-v4-
+      - name: restore unchanged workspace file mtimes
+        if: steps.probe.outputs.cache-hit != 'true'
+        run: node tools/ci/rust-workspace-cache.mjs restore
+      - name: warm upstream workspace crates (lib compile only, excluding gateway-bin)
+        if: steps.probe.outputs.cache-hit != 'true'
+        env: *rust-build-env
+        run: cargo build --workspace --exclude gateway-bin --lib --locked --features scheduler-proto/ci-feature-unify
+      - name: stamp and prune rolling Rust build cache
+        if: steps.probe.outputs.cache-hit != 'true'
+        run: node tools/ci/rust-workspace-cache.mjs stamp --prune-target target/debug --built-workspace --built-targets lib --drop-crates gateway-bin
+      - name: save rolling Rust build cache
+        if: steps.probe.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: *rust-cache-paths
+          key: rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+
+  rust-cache-warm-lint:
+    needs: changes
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.changes.outputs.rust_scheduler == 'true' && needs.changes.outputs.rust_lint_reuse_run != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: probe rolling Rust lint cache on dev
+        id: probe
+        uses: actions/cache/restore@v4
+        with:
+          path: *rust-cache-paths
+          key: rust-ws-lint-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          lookup-only: true
+      - uses: dtolnay/rust-toolchain@1.98.0
+        if: steps.probe.outputs.cache-hit != 'true'
+        with:
+          components: clippy
+      - name: restore fallback rolling Rust lint cache
+        if: steps.probe.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: *rust-cache-paths
+          key: rust-ws-lint-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          restore-keys: |
+            rust-ws-lint-v4-${{ needs.changes.outputs.rust_lock_fp }}-
+            rust-ws-lint-v4-
+      - name: restore unchanged workspace file mtimes
+        if: steps.probe.outputs.cache-hit != 'true'
+        run: node tools/ci/rust-workspace-cache.mjs restore
+      - name: warm upstream workspace lint metadata (check only, excluding gateway-bin)
+        if: steps.probe.outputs.cache-hit != 'true'
+        env: *rust-env
+        run: cargo clippy --workspace --exclude gateway-bin --all-targets --locked --features scheduler-proto/ci-feature-unify
+      - name: stamp and prune rolling Rust lint cache
+        if: steps.probe.outputs.cache-hit != 'true'
+        run: node tools/ci/rust-workspace-cache.mjs stamp --prune-target target/debug --built-workspace --built-targets all --drop-crates gateway-bin
+      - name: save rolling Rust lint cache
+        if: steps.probe.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: *rust-cache-paths
+          key: rust-ws-lint-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
 
   arm64-native-cli:
     if: github.event_name == 'workflow_dispatch' && inputs.arm64

@@ -1,19 +1,4 @@
-//! R2: what an expired 30s transient ban (Timeout / Server5xx) does next — design §13.2 and
-//! ted's decisions on Q1 / Q2 (task `12-12-scheduler-rust-redesign`, design.md「决定」).
-//!
-//! - `enforce` (the default): only Account-scoped credential-health findings count; model and
-//!   quota-group findings never keep a whole node banned.
-//!   - no Account finding -> release;
-//!   - `Recovery::UserAction` / `Recovery::Manual` -> held (not released);
-//!   - `Recovery::Auto { until_ms }` -> wait until `until_ms`;
-//!   - `Recovery::Probe` -> half-open: one real request probes the node (Q1 = B). The probe
-//!     still passes every other gate (e.g. a `ban_suspected` / `auth_error` cooldown keeps it
-//!     out until that cooldown ends).
-//! - `off` / `shadow`: the minimal fallback ted asked for (Q2) — invalid account or permanent
-//!   ban -> held; a live node cooldown or quota park -> wait until it ends; anything else ->
-//!   release.
-//!
-//! Pure functions; `SchedulerEngine::resolve_transient_ban` applies the decision.
+//! In `enforce` mode only Account-scoped findings hold a node; model/quota findings never keep a node banned.
 
 use crate::admission::{
     is_hard_non_quota_park_reason, is_node_state_account_invalid, temp_park_until_live,
@@ -25,7 +10,7 @@ use scheduler_proto::BackendNodeConfig;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BanExpiryDecision {
     Release,
-    /// Keep the node unavailable until `until_ms`, then resolve again.
+    /// Keep unavailable until `until_ms`, then re-evaluate.
     WaitUntil {
         until_ms: u64,
         reason: &'static str,
@@ -34,7 +19,6 @@ pub enum BanExpiryDecision {
     Held(&'static str),
 }
 
-/// `enforce`: decide from the node's credential-health verdict (Account scope only).
 pub fn decide_enforce(verdict: Option<&Verdict>, now_ms: u64) -> BanExpiryDecision {
     match verdict {
         Some(v) => decide_enforce_findings(&v.findings, now_ms),
@@ -42,7 +26,7 @@ pub fn decide_enforce(verdict: Option<&Verdict>, now_ms: u64) -> BanExpiryDecisi
     }
 }
 
-/// `enforce` core: a held finding wins over a wait, a wait over a probe, a probe over release.
+/// Precedence: held > wait > probe > release.
 pub fn decide_enforce_findings(findings: &[Finding], now_ms: u64) -> BanExpiryDecision {
     let mut wait: Option<(u64, &'static str)> = None;
     let mut probe = false;
@@ -66,7 +50,6 @@ pub fn decide_enforce_findings(findings: &[Finding], now_ms: u64) -> BanExpiryDe
     }
 }
 
-/// `off` / `shadow`: decide from the scheduler's own state (Q2 minimal fallback).
 pub fn decide_fallback(
     st: &NodeMutable,
     node_cfg: Option<&BackendNodeConfig>,
@@ -127,7 +110,6 @@ mod tests {
             decide_enforce_findings(&[], NOW),
             BanExpiryDecision::Release
         );
-        // Model / quota-group findings never keep the whole node banned (Q2).
         let scoped = [
             finding(Scope::Model("m".into()), Recovery::Manual),
             finding(
@@ -196,7 +178,6 @@ mod tests {
                     until_ms: NOW + 9_000,
                 },
             ),
-            // An already-elapsed Auto recovery does not extend the ban.
             finding(Scope::Account, Recovery::Auto { until_ms: NOW }),
         ];
         assert_eq!(
@@ -259,7 +240,6 @@ mod tests {
                 reason: "node_cooldown"
             }
         );
-        // An elapsed cooldown does not hold the ban.
         cooling.node_cooldown_until_ms = NOW;
         assert_eq!(
             decide_fallback(&cooling, None, NOW),
@@ -281,7 +261,6 @@ mod tests {
             }
         );
 
-        // A hard non-quota park is not a quota wait (it is handled by its own gate).
         let hard = NodeMutable {
             temp_park_live_authoritative: true,
             temp_unschedulable_until_ms: Some(NOW + 20_000),

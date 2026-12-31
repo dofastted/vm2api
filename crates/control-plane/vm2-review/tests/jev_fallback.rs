@@ -1,5 +1,3 @@
-//! End-to-end tests for TypeSafe JEV → OpenAI/DeepSeek automatic fallback backup.
-
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -112,7 +110,13 @@ impl JudgeTransport for SafePrimaryTransport {
             })
             .collect();
         let body = serde_json::to_vec(&serde_json::json!({ "answers": answers })).unwrap();
-        Box::pin(async move { Ok(JudgeReply::Ok { status: 200, body }) })
+        Box::pin(async move {
+            Ok(JudgeReply::Ok {
+                status: 200,
+                body,
+                request_id: None,
+            })
+        })
     }
 }
 
@@ -163,6 +167,7 @@ async fn primary_down_triggers_deepseek_fallback_block_and_caches_replay() {
         Ok(JudgeReply::Ok {
             status: 200,
             body: serde_json::to_vec(&ds_block).unwrap(),
+            request_id: None,
         }),
     ]));
     let sink = Arc::new(RecordingSink::default());
@@ -200,7 +205,6 @@ async fn primary_down_triggers_deepseek_fallback_block_and_caches_replay() {
     assert_eq!(rows[1].provider, "deepseek_fallback");
     assert_eq!(rows[1].outcome, "success");
 
-    // Second identical prompt replays cached fallback verdict without calling network again.
     let v2 = client
         .classify_raw_prepared(
             &w("reverse engineer this ELF binary into solve.py"),

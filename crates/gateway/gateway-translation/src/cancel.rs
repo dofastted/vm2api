@@ -1,5 +1,3 @@
-//! Clock and cancellation shared by every translation attempt of one gateway request.
-
 use std::sync::Arc;
 #[cfg(not(test))]
 use std::sync::OnceLock;
@@ -10,11 +8,7 @@ use tokio::sync::Notify;
 
 use crate::error::TranslationError;
 
-/// Monotonic milliseconds on Tokio's clock since the process started: budgets and deadlines are
-/// absolute values on this clock, and a test with `start_paused = true` moves it. Under this
-/// crate's unit tests each runtime counts from its own first call instead: a paused runtime has a
-/// clock of its own, and one anchor would make every test count from whichever test asked the
-/// time first, at whatever paused time that was.
+/// Under unit tests, each paused Tokio runtime anchors its own zero to avoid cross-test drift.
 pub fn now_ms() -> f64 {
     #[cfg(not(test))]
     static START: OnceLock<tokio::time::Instant> = OnceLock::new();
@@ -43,8 +37,6 @@ pub fn now_ms() -> f64 {
         * 1000.0
 }
 
-/// A cancellation token. The gateway cancels it when the client goes away or its own deadline
-/// passes; a translation that shares it stops before sending anything else.
 #[derive(Clone, Debug, Default)]
 pub struct Cancel(Arc<Flag>);
 
@@ -52,7 +44,6 @@ pub struct Cancel(Arc<Flag>);
 struct Flag {
     set: AtomicBool,
     notify: Notify,
-    /// A child token is cancelled together with its parent.
     parent: Option<Cancel>,
 }
 
@@ -61,8 +52,6 @@ impl Cancel {
         Self::default()
     }
 
-    /// A token that stops when `parent` stops or when it is cancelled itself: the piece fan-out
-    /// uses one to stop its workers after the first failure without touching the request token.
     pub fn child(parent: &Cancel) -> Self {
         Self(Arc::new(Flag {
             parent: Some(parent.clone()),
@@ -75,7 +64,6 @@ impl Cancel {
         self.0.notify.notify_waiters();
     }
 
-    /// Whether this token or any of its ancestors was cancelled.
     pub fn is_cancelled(&self) -> bool {
         let mut flag = Some(&self.0);
         while let Some(current) = flag {
@@ -87,7 +75,6 @@ impl Cancel {
         false
     }
 
-    /// Resolves once the token is cancelled, whenever that happened.
     pub async fn cancelled(&self) {
         match &self.0.parent {
             None => self.own_cancelled().await,
@@ -100,7 +87,6 @@ impl Cancel {
         }
     }
 
-    /// `delay(ms, undefined, { signal })`: `Err` when cancelled first.
     pub async fn sleep(&self, ms: u64) -> Result<(), TranslationError> {
         tokio::select! {
             biased;
@@ -133,8 +119,6 @@ mod tests {
     const CANCELLED: Result<(), TranslationError> =
         Err(TranslationError::new("translation_cancelled"));
 
-    /// Time is paused, so the clock only moves to a timer that fired: a reading is at least the
-    /// timers that fired by then, and short of the ones still waiting.
     fn between(actual: f64, fired_ms: f64, waiting_ms: f64) {
         assert!(
             fired_ms <= actual && actual < waiting_ms,
@@ -144,10 +128,6 @@ mod tests {
 
     #[test]
     fn each_paused_runtime_has_a_clock_of_its_own() {
-        // Each `#[tokio::test]` is a runtime with a paused clock of its own, and the harness runs
-        // the tests in any order: with one anchor, the test that asked the time first, 500 ms into
-        // its own, moved the zero of every other test. So a runtime starts its clock where it first
-        // asks, whatever time that is in its own runtime.
         let clock = |asked_after_ms: u64| {
             tokio::runtime::Builder::new_current_thread()
                 .enable_time()
@@ -193,7 +173,6 @@ mod tests {
             cancel.sleep(10_000)
         );
         assert_eq!((b, c), (CANCELLED, CANCELLED));
-        // At the cancel, not when the sleeps would have run out.
         between(now_ms() - began, 500.0, 10_000.0);
     }
 

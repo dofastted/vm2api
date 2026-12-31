@@ -134,6 +134,9 @@ fn message(code: &str, action: &str) -> &'static str {
         "crag_subscription_storage_unavailable" => {
             "Check the host subscription data directory before retrying."
         }
+        "crag_subscription_busy" => {
+            "Another host subscription operation is in progress. Wait a moment and retry."
+        }
         "crag_subscription_host_package_unready" => {
             "Install or restore the trusted CRAG host package before retrying."
         }
@@ -161,6 +164,9 @@ fn message(code: &str, action: &str) -> &'static str {
         "not_found" => "No host subscription or slot was found at the authorization service.",
         "redeem_unavailable" => {
             "This voucher code is invalid, expired, or already used. Check the code before retrying."
+        }
+        "slot_limit_reached" => {
+            "All host subscription slots are currently in use. Stop an existing CRAG slot or purchase additional slots before retrying."
         }
         "vm_not_found" => "VM not found.",
         _ => "The host subscription operation failed. Refresh its status before retrying.",

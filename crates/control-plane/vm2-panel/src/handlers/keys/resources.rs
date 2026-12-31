@@ -94,7 +94,6 @@ impl Resources {
         result
     }
 
-    /// (accounts, channels) that `self` has and `other` lacks.
     fn beyond(&self, other: &Self) -> (usize, usize) {
         (
             self.accounts.difference(&other.accounts).count(),
@@ -108,7 +107,6 @@ impl Resources {
     }
 }
 
-/// The stored row as the gateway would authenticate it.
 fn auth_record(raw: &Value, ids: &[String], role: Option<&str>) -> ApiKeyAuthRecord {
     let mut policy = json!({});
     for k in [
@@ -150,7 +148,6 @@ fn auth_record(raw: &Value, ids: &[String], role: Option<&str>) -> ApiKeyAuthRec
     key
 }
 
-/// The tier every new-rule save stores; it decides whose resources the key may use.
 fn saved_tier(owner_id: Option<&str>) -> &'static str {
     if owner_id.is_some() {
         "tenant"
@@ -159,9 +156,6 @@ fn saved_tier(owner_id: Option<&str>) -> &'static str {
     }
 }
 
-/// Why a legacy key's scope is not exactly its suggested conversion; `None` = identical now and
-/// for resources added later. Anything not proven identical gets a reason. Selection order is
-/// not part of the scope.
 fn conversion_reason(
     key: &ApiKeyAuthRecord,
     mode: &str,
@@ -346,6 +340,16 @@ pub(super) fn normalize(
         Some(value) => list(value)?,
         None => bound.to_vec(),
     };
+    // A resource scope replaces legacy VM pins. Never silently discard an explicit restriction.
+    if let Some(value) = body.get("allowed_vms")
+        && !list(value)?.is_empty()
+    {
+        return Err(KeyError::new(
+            "invalid_resource_scope",
+            "请单独选择「可用 VM」，不能同时设置全部可用、平台或分组池",
+        )
+        .with_status(400));
+    }
     if !admin
         && (!ids.is_empty()
             || !bound.is_empty()
@@ -446,11 +450,7 @@ pub(super) fn apply(
     Ok(())
 }
 
-/// `POST /api/panel/api-keys/scope-preview { key_id?, access_mode, platforms?, allowed_pool_ids?,
-/// default_pool_id?, owner_id? }`: what the selection would grant once saved. Saves nothing.
-///
-/// Permissions follow create / update (the caller's), counts follow the key's owner. An empty
-/// selection answers zero here and is still refused on save.
+/// Permissions follow the caller; counts follow the key's owner (empty selection previews 0 but fails on save).
 pub(super) async fn preview(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,

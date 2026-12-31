@@ -1,8 +1,3 @@
-//! `codex_slot_runtime`: dedicated high-frequency runtime/quota/health state table for Codex VMs.
-//!
-//! Port of `src/lib/db/repos/codex-runtime-repo.mjs` (`013_codex_slot_runtime.sql`).
-//! OAuth `access_token`, `refresh_token`, and `id_token` are NEVER persisted here.
-
 use super::{Committed, committed, committed_if};
 use crate::Store;
 use crate::error::Result;
@@ -176,8 +171,6 @@ const UPSERT_SQL: &str = "INSERT INTO codex_slot_runtime ( \
                updated_at = EXCLUDED.updated_at \
              WHERE codex_slot_runtime.updated_at <= EXCLUDED.updated_at";
 
-/// [`UPSERT_SQL`] without the row-level time guard: the caller holds the row lock and has merged
-/// field by field (`merge_with`).
 const UPSERT_LOCKED_SQL: &str = "INSERT INTO codex_slot_runtime ( \
                vm_id, chatgpt_account_id, email, plan_type, chatgpt_plan_type, \
                subscription_active_until, extra_json, credits_json, reset_credits_json, \
@@ -219,12 +212,9 @@ WHERE vm_id = $1 \
   AND updated_at <= $2 \
   AND (refresh_error_at IS NULL OR refresh_error_at <= $2)";
 
-/// The `extra_json` key naming the account (`account_session_key`) a refresh error belongs to.
-/// Same literal as `vm2_schedcfg::codex_quota_record::REFRESH_ERROR_ACCOUNT_KEY`.
 pub const REFRESH_ERROR_ACCOUNT_KEY: &str = "codex_refresh_error_account";
 
-// The owner is recorded next to the error in the same statement, so the error and its account
-// can never be paired with another write. A malformed legacy `extra_json` is replaced.
+// Store owner alongside error atomically; replace malformed legacy `extra_json`.
 const SET_REFRESH_ERROR_SQL: &str = "\
 INSERT INTO codex_slot_runtime (vm_id, refresh_error, refresh_error_at, updated_at, extra_json) \
 VALUES ($1, $2, $3, $3, \
@@ -240,23 +230,17 @@ ON CONFLICT (vm_id) DO UPDATE SET \
   updated_at = EXCLUDED.updated_at \
 WHERE codex_slot_runtime.updated_at <= EXCLUDED.updated_at";
 
-/// The `extra_json` key of a row's commit revision: each locked quota merge ([`CodexSlotRuntimeRepo::merge_with`])
-/// writes the revision it read plus one, so two committed readings of the same sample time are
-/// ordered (#4680 review P1-2 / P1-3). Same literal as
-/// `vm2_schedcfg::codex_quota_record::ROW_REVISION_KEY`.
+/// Monotonic commit revision ordering equal-timestamp quota merges.
 pub const ROW_REVISION_KEY: &str = "codex_row_rev";
 
-/// The commit revision of `row` (`0` without a row or for a row written before revisions).
 pub fn row_revision(row: Option<&CodexSlotRuntimeRecord>) -> u64 {
     row.and_then(|r| r.extra.get(ROW_REVISION_KEY))
         .and_then(Value::as_u64)
         .unwrap_or(0)
 }
 
-/// Stamp the revision a merge commits.
 pub fn set_row_revision(row: &mut CodexSlotRuntimeRecord, revision: u64) {
-    // A metadata-only row has no reading to order. Preserve its legacy extra verbatim,
-    // but never lose the high-water mark of a slot that already had a revision.
+    // Metadata-only rows keep legacy extra verbatim unless the slot already had a revision.
     if revision == 1
         && row.used_5h_pct.is_none()
         && row.used_7d_pct.is_none()
@@ -284,8 +268,6 @@ fn resolve_refresh_error_at_iso(at_iso: &str, fallback: impl FnOnce() -> String)
     }
 }
 
-/// Strip transient cooldown / temp-park fields from a `CodexSlotRuntimeRecord`, returning `true`
-/// if any field changed.
 pub fn strip_codex_runtime_cooldown_fields(rec: &mut CodexSlotRuntimeRecord) -> bool {
     let mut changed = rec.limited_until_ms.take().is_some();
     if rec.temp_unschedulable_until_ms.take().is_some() {
@@ -420,7 +402,7 @@ fn stamp_grant(row: &mut CodexSlotRuntimeRecord, grant: &CodexGrant) {
     }
 }
 
-// FOR UPDATE cannot lock a missing row. Both paths that can create it must take this lock first.
+// FOR UPDATE cannot lock a missing row; creators must take this advisory lock first.
 async fn lock_slot(tx: &deadpool_postgres::Transaction<'_>, id: &str) -> Result<()> {
     tx.query_one(
         "SELECT pg_advisory_xact_lock(hashtext('codex_slot_runtime'), hashtext($1))",
@@ -430,8 +412,7 @@ async fn lock_slot(tx: &deadpool_postgres::Transaction<'_>, id: &str) -> Result<
     Ok(())
 }
 
-/// Keep the generation reserved through the kernel/file write. Dropping the
-/// guard on a failed write rolls back without retiring the previous grant.
+/// Holds generation reservation through file write; Drop rolls back without retiring prior grant.
 pub struct CodexReplacement<'a> {
     tx: deadpool_postgres::Transaction<'a>,
     id: &'a str,
@@ -454,7 +435,7 @@ impl<'a> CodexReplacement<'a> {
             )
             .await?;
         let version = row.map_or(candidate, |row| candidate.max(row.get(0)));
-        // vm.json passes through a JS number, so an increment must remain exact.
+        // Exact JS safe integer bound (`vm.json` round-trips through JSON numbers).
         if !(1.0..=9_007_199_254_740_991.0).contains(&version) || version.fract() != 0.0 {
             return Err(crate::StoreError::Invalid(
                 "invalid Codex grant generation".into(),
@@ -500,7 +481,6 @@ impl CodexSlotRuntimeRepo {
         Ok(rows.iter().map(decode_row).collect())
     }
 
-    /// [`Self::get`] for many slots in one statement (the VM list reads every Codex slot).
     pub async fn list_by_ids(
         &self,
         vm_ids: &[String],
@@ -546,11 +526,7 @@ impl CodexSlotRuntimeRepo {
         Ok(committed(Some(saved), &["codex_slot_runtime"]))
     }
 
-    /// Read-modify-write of one row under its row lock: `merge` gets the current row (`None` when
-    /// there is none) and returns the row to write, or `None` to leave it. Two writers of the
-    /// same slot (an official probe and the data plane's write-behind) serialize here, so neither
-    /// overwrites a field the other merged in between. The merge itself decides which value is
-    /// newer field by field; there is no row-level time guard.
+    /// Serializes probe and write-behind under row lock; merge decides per-field recency without a row time guard.
     pub async fn merge_with<F>(
         &self,
         vm_id: &str,
@@ -564,8 +540,7 @@ impl CodexSlotRuntimeRepo {
             .await
     }
 
-    /// A queued passive observation can predate the authenticated binding. Resolve
-    /// it against the locked revision before merging even if no runtime row exists.
+    /// Resolves queued passive observation against locked revision before merging even if no row exists.
     pub async fn merge_passive<F>(
         &self,
         vm_id: &str,
@@ -650,8 +625,7 @@ impl CodexSlotRuntimeRepo {
         Ok(committed(Some(saved), &["codex_slot_runtime"]))
     }
 
-    /// Only an authenticated refresh/probe may resolve the slot fallback. Never
-    /// let an ordinary observation choose an account for a claimed generation.
+    /// Only authenticated refresh/probe may resolve slot fallback for a claimed generation.
     pub async fn bind_refresh_account(&self, id: &str, grant: &CodexGrant) -> Result<bool> {
         let Some(version) = grant.version else {
             return Ok(false);
@@ -661,7 +635,6 @@ impl CodexSlotRuntimeRepo {
         }
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
-        // claim holds both the advisory and revision locks even on mismatch.
         if claim_codex_grant(&tx, id, grant).await? {
             tx.commit().await?;
             return Ok(true);
@@ -681,8 +654,7 @@ impl CodexSlotRuntimeRepo {
                 &serde_json::json!(grant).to_string(),
             )
             .await?;
-            // Windows accumulated before identity discovery belong to this same
-            // generation. Tag them before a partial frame merges into the row.
+            // Tag pre-discovery windows to this generation before partial frames merge.
             tx.execute(
                 "UPDATE codex_slot_runtime SET extra_json=jsonb_set(extra_json::jsonb,
                 '{codex_quota_account}',to_jsonb($3::text))::text WHERE vm_id=$1
@@ -696,7 +668,6 @@ impl CodexSlotRuntimeRepo {
         Ok(accepted)
     }
 
-    /// An explicitly requested name can outlive both the VM file and the deletion queue.
     pub async fn has_slot_history(&self, id: &str) -> Result<bool> {
         let db = self.store.db().write().await?;
         let row = db.query_one(
@@ -709,7 +680,6 @@ impl CodexSlotRuntimeRepo {
         Ok(row.get(0))
     }
 
-    /// All Codex slot IDs that still have revision, runtime, penalty, or credential-health history.
     pub async fn list_historic_slot_ids(&self) -> Result<Vec<String>> {
         let db = self.store.db().write().await?;
         let rows = db
@@ -727,7 +697,7 @@ impl CodexSlotRuntimeRepo {
         Ok(rows.into_iter().map(|r| r.get::<_, String>(0)).collect())
     }
 
-    /// Preview only. Writers must keep `CodexReplacement` until commit.
+    /// Preview only; writers must hold `CodexReplacement` until commit.
     pub async fn replacement_version(&self, id: &str, candidate: f64) -> Result<f64> {
         let mut db = self.store.db().write().await?;
         Ok(CodexReplacement::begin(&mut db, id, candidate)
@@ -799,8 +769,6 @@ impl CodexSlotRuntimeRepo {
         Ok(committed_if(n > 0, n > 0, &["codex_slot_runtime"]))
     }
 
-    /// Record a refresh error of the account `account` (its `account_session_key`; `None` when
-    /// the writer does not know it). Readers show the error only to that account.
     pub async fn set_refresh_error(
         &self,
         vm_id: &str,
@@ -847,7 +815,6 @@ impl CodexSlotRuntimeRepo {
             .unwrap_or_else(|| Committed::new(false, super::Invalidation::none())))
     }
 
-    /// Distinguish a rejected grant from an accepted clear with no row to update.
     pub async fn clear_cooldown_for_grant(
         &self,
         vm_id: &str,
@@ -953,7 +920,6 @@ mod tests {
             rec.extra.get("codex_7d_reset_at"),
             Some(&serde_json::json!("2026-12-25T00:00:00.000Z"))
         );
-        // Second call is idempotent no-op.
         assert!(!strip_codex_runtime_cooldown_fields(&mut rec));
         assert!(CLEAR_COOLDOWN_SELECT_FOR_UPDATE_SQL.contains(SELECT_COLUMNS));
         assert!(CLEAR_COOLDOWN_SELECT_FOR_UPDATE_SQL.ends_with("WHERE vm_id = $1 FOR UPDATE"));

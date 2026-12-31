@@ -1,20 +1,3 @@
-//! The leader-only Gemini background tasks of server.mjs:3444-3663, on vm2-jobs:
-//!
-//! | Node | job | cadence |
-//! |---|---|---|
-//! | `maintainGeminiSub` (subscription recover + expired-quota refresh) | `gemini_subscription_maintain` | 15 s, first run at activation |
-//! | `warmGemini` (`warmGeminiEnvironments` + scheduler reconcile) | `gemini_prewarm` | 30 s, first run at activation |
-//! | `runStartupGeminiWarm` (bounded retries 5/10/20 s until the host lists environments) | inside `gemini_prewarm` | once per activation |
-//! | `checkGemini` (`checkGeminiAccounts`) | `gemini_account_check` | 60 s, first run one period after activation |
-//! | `geminiUsageProbeMonitor.start({ immediate: false })` | `gemini_usage_probe` | 1 s driver of the monitor's own timer |
-//!
-//! All four are single-flight (Node's `warmingGemini` / `checkingGeminiAccounts` /
-//! `maintainingGeminiSub` flags) and stop with leadership (`onLeaderStop`). Node skips the warm
-//! and the checks under `KIN_CRS_MOCK=1`; so does [`register`].
-//!
-//! Ported functions: `warmGeminiEnvironments` (routes.mjs:2036-2103), `checkGeminiAccounts`
-//! (:2431-2645), `createGeminiPanelUsageProbeMonitor` (:2650-2740).
-
 use crate::collab::{ProxyPoolView, SchedulerView, SlotSync};
 use crate::envview::{ProxyForOpts, proxy_for, sha256_hex};
 use crate::error::PanelError;
@@ -38,9 +21,6 @@ pub const ACCOUNT_CHECK_EVERY: Duration = Duration::from_secs(60);
 pub const USAGE_PROBE_TICK: Duration = Duration::from_secs(1);
 pub const STARTUP_RETRY_DELAYS_MS: [u64; 3] = [5_000, 10_000, 20_000];
 
-/// Jobs Node runs once right at leader activation (`maintainGeminiSub()` after `setInterval`):
-/// integration calls `JobRunner::trigger` for these from its activation hook. Prewarm and the
-/// usage-probe driver tick every second and detect activation themselves.
 pub const ACTIVATION_JOBS: &[&str] = &["gemini_subscription_maintain"];
 
 fn obj(entries: Vec<(&str, Value)>) -> Value {
@@ -51,8 +31,6 @@ fn obj(entries: Vec<(&str, Value)>) -> Value {
     Value::Object(m)
 }
 
-/// Whether an action Google asks for can lift the rejection without a new login. Such accounts
-/// are tested again every hour, so they never count as quarantined here.
 fn is_retested_action(action: &Value) -> bool {
     matches!(
         action.as_str(),
@@ -60,8 +38,6 @@ fn is_retested_action(action: &Value) -> bool {
     )
 }
 
-/// Whether a live node's `health_verdict` indicates a state no background test can lift
-/// (`AccountBanned` / `CredentialRevoked` / `BanSuspected` / `reauth_required`).
 pub fn is_quarantined_health_verdict(verdict: &Value) -> bool {
     if !verdict.is_object() {
         return false;
@@ -122,7 +98,6 @@ pub fn is_quarantined_health_verdict(verdict: &Value) -> bool {
     false
 }
 
-/// The pieces of the panel world the background tasks share with the panel.
 #[derive(Clone)]
 pub struct Background {
     pub panel: Arc<GeminiPanel>,
@@ -153,7 +128,6 @@ impl Background {
         normalize_owner_id(self.panel.env_owner_of(id).as_deref())
     }
 
-    /// `{ proxy_id, proxy_url, egress_options? }` for an environment's bound proxy.
     fn target(
         &self,
         env: &Value,
@@ -171,7 +145,6 @@ impl Background {
         Ok((url, self.panel.egress_options_for(&proxy_id, owner)))
     }
 
-    /// `warmGeminiEnvironments({ callHost, proxyPool, geminiOwnersRepo })` -> report.
     pub async fn warm_environments(&self) -> Value {
         let mut warmed = 0;
         let mut warming = 0;
@@ -270,7 +243,6 @@ impl Background {
         report(warmed, warming, skipped)
     }
 
-    /// `syncGeminiEnvsToScheduler(view, reason, { forceConfigSync })` -> environment count.
     async fn sync_envs_to_scheduler(
         &self,
         view: &Value,
@@ -288,7 +260,6 @@ impl Background {
         enriched.len()
     }
 
-    /// One `warmGemini` pass; returns the number of environments the scheduler now knows.
     pub async fn prewarm_once(&self, prev_count: usize) -> Result<usize, PanelError> {
         self.warm_environments().await;
         let view = self.host().call("list", empty()).await?;
@@ -305,7 +276,6 @@ impl Background {
             .await)
     }
 
-    /// `runStartupGeminiWarm` once; `Ok(count)`.
     pub async fn startup_warm_once(&self) -> Result<usize, PanelError> {
         let view = self.host().call("list", empty()).await?;
         Ok(self
@@ -313,7 +283,6 @@ impl Background {
             .await)
     }
 
-    /// `checkGeminiAccounts({ ..., force: false })` -> report.
     pub async fn check_accounts(&self, token_refresh_stagger: Duration) -> Value {
         let mut checked = 0;
         let mut ok_n = 0;
@@ -560,20 +529,17 @@ impl Background {
                 .sync_config_now("gemini_token_recovered")
                 .await;
         }
-        // A slot an operator stopped is not tested in the background.
         if self.prefs().resolved(id)["schedulable"] == false {
             return;
         }
         if crate::onboarding::resumable(&after["onboarding"]) {
             return;
         }
-        // check_models owns deadlines and group selection. Refreshing an access
-        // token alone does not invalidate the current credential's verdict.
+        // check_models owns deadlines and group selection; token refresh alone does not invalidate the verdict.
         let recovered =
             before["auth_state"] == "reauth_required" && after["auth_state"] == "authorized";
         if !changed && !recovered {
-            // A successful usage probe can renew an authorized host despite a
-            // stale reauth verdict. Only the ensuing model test can admit it.
+            // A usage probe can renew an authorized host despite a stale reauth verdict; only the model test admits it.
             if needs_login {
                 if after["auth_state"] != "authorized"
                     || after["error_code"] == "gemini_account_ineligible"
@@ -640,8 +606,7 @@ impl Background {
             }
             let health = &verdict["gemini"];
             if env["auth_state"] != "authorized" {
-                // A markerless refresh-only profile still has an agy recovery path.
-                // Only a bound host has a Gemini verdict to reconcile.
+                // Markerless refresh-only profiles still have an agy recovery path; only bound hosts have a verdict to reconcile.
                 if env["auth_state"] == "reauth_required"
                     && health.is_object()
                     && env["credential_state"]["state"] != "refreshable"
@@ -705,8 +670,7 @@ impl Background {
             let requested = if missing || (initial_limit && !due) || proxy_retry {
                 let after = health["last_test"]["model"].as_str().filter(|_| missing);
                 let Some(model) = self.panel.next_probe_model(env, after, groups, now) else {
-                    // All visible groups may still be waiting. Check the binding
-                    // locally without using a quota-limited model as a probe.
+                    // All visible groups may be waiting; check binding locally instead of probing a quota-limited model.
                     if proxy_retry
                         && self.panel.test_runs.is_leader()
                         && self.panel.model_test_proxy(id, env).is_ok()
@@ -726,8 +690,7 @@ impl Background {
             } else if initial_limit {
                 None
             } else {
-                // Only keep a scheduler-suggested recheck model if this account can actually see it;
-                // otherwise let `retest` pick from the environment's visible models (neon > helium > gemini-*).
+                // Only use the scheduler's suggested recheck model if visible to this account; otherwise fall back in retest.
                 self.scheduler().recheck_model(id).and_then(|suggested| {
                     self.panel
                         .test_model(env, Some(&suggested), None, |m| m == suggested)
@@ -808,7 +771,6 @@ impl Background {
     }
 }
 
-/// `createGeminiPanelUsageProbeMonitor`: the monitor backend over the panel's host client.
 pub struct PanelProbeBackend {
     pub bg: Background,
 }
@@ -939,18 +901,15 @@ fn probe_err(e: PanelError) -> ProbeError {
     }
 }
 
-/// The Gemini CRAG subscription as the maintenance job drives it.
 #[async_trait]
 pub trait SubscriptionMaintenance: Send + Sync {
     fn has_sync_pending(&self) -> bool;
     fn has_deferred_releases(&self) -> bool;
     async fn recover(&self) -> Result<(), PanelError>;
     async fn refresh_expired_entitlement(&self) -> Result<(), PanelError>;
-    /// Seats for the bound Google OAuth environments that lack one.
     async fn reconcile_seats(&self) -> Result<(), PanelError>;
 }
 
-/// Prewarm's startup retry state (`runStartupGeminiWarm`'s bounded retries).
 #[derive(Default)]
 struct StartupWarm {
     next_warm_at: Option<i64>,
@@ -960,7 +919,6 @@ struct StartupWarm {
     last_seen: Option<i64>,
 }
 
-/// Registers the Gemini jobs. `crs_mock` = `KIN_CRS_MOCK=1` (no warm / checks / probe).
 pub fn register(
     runner: &Arc<JobRunner>,
     bg: Background,
@@ -1073,9 +1031,6 @@ pub fn register(
     );
 }
 
-/// The prewarm job runs every second and keeps Node's timeline per leadership term:
-/// `warmGemini` at activation and every 30 s after, plus `runStartupGeminiWarm` at activation
-/// with retries after 5, 10 and 20 s while the host lists no environment.
 async fn prewarm_tick(bg: &Background, startup: &Mutex<StartupWarm>) {
     let now = bg.panel.now();
     let (run_startup, run_warm) = {
@@ -1092,7 +1047,6 @@ async fn prewarm_tick(bg: &Background, startup: &Mutex<StartupWarm>) {
         let every = PREWARM_EVERY.as_millis() as i64;
         let warm_due = s.next_warm_at.is_some_and(|t| now >= t);
         if warm_due {
-            // setInterval keeps its phase; a tick missed while a pass ran is skipped.
             let mut next = s.next_warm_at.unwrap_or(now) + every;
             while next <= now {
                 next += every;
@@ -1123,7 +1077,6 @@ async fn prewarm_tick(bg: &Background, startup: &Mutex<StartupWarm>) {
 }
 
 impl Background {
-    /// `geminiScheduler.listEnvironments().length` (0 when the scheduler knows none).
     fn scheduler_env_count(&self) -> usize {
         self.scheduler().known_environment_count()
     }
@@ -1382,7 +1335,6 @@ mod quarantine_tests {
         let tested = Arc::new(Mutex::new(Vec::new()));
         let sched = Arc::new(QuotaScheduler {
             restrictions,
-            // Even if scheduler suggests gemini-4-neon (unavailable on Starter), fallback must pick visible model.
             recheck_suggestion: Some("gemini-4-neon".into()),
             results: Mutex::new(Vec::new()),
         });
@@ -1406,7 +1358,6 @@ mod quarantine_tests {
         bg.check_models().await.expect("check_models succeeds");
         assert_eq!(*tested.lock(), vec!["gemini-helium".to_owned()]);
 
-        // If gemini-helium itself is rejected with 409 by model resolver, retest falls back to gemini-2.5-flash.
         tested.lock().clear();
         let envs2 = json!([{
             "id": "starter-env-2",

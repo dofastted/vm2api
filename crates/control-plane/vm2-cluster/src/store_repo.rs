@@ -1,7 +1,3 @@
-//! [`NodeRepo`] over vm2-store's `ClusterNodesRepo` (PG `cluster_nodes` /
-//! `cluster_node_direct_links`; secrets decrypted only through `get_secrets`). Every write
-//! publishes its cache invalidation like the other vm2-store callers.
-
 use serde_json::Value;
 use vm2_store::Store;
 use vm2_store::repos::cluster_nodes::{ClusterNodeInput, CreatedBy};
@@ -13,7 +9,6 @@ use crate::ssh::session::BoxFut;
 
 pub struct StoreRepo {
     store: Store,
-    /// `created_by` of nodes added through this repo (the panel fills it per request).
     pub created_by: Option<CreatedBy>,
 }
 
@@ -157,7 +152,6 @@ impl NodeRepo for StoreRepo {
                 .await
             {
                 Ok(c) => c,
-                // The unique (host, port, username) index (`UNIQUE constraint failed` in Node).
                 Err(e)
                     if e.to_string().contains("duplicate key")
                         || e.to_string().contains("unique") =>
@@ -297,5 +291,4 @@ impl NodeRepo for StoreRepo {
     }
 }
 
-/// Unused-import anchor for `Value` in docs.
 pub type Row = Value;

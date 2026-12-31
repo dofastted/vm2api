@@ -1,12 +1,5 @@
-//! Unified `SchedulerEngine` facade orchestrating all 5 scheduling stages, SessionGate,
-//! atomic `/schedule/switch`, per-pool `PoolAdmissionQueue` O(1) direct handoff, native
-//! Anthropic/Codex/Gemini gates, injectable `Clock`, telemetry, persistence drain, SSE events,
-//! and lease reaping.
-//!
-//! Strict lock-order invariant:
-//! - `session_gates` (`DashMap` shard lock), `NodeMutable` (`Mutex`), `PoolAdmissionQueue::inner`
-//!   (`Mutex`), `DailySessionLedger` (`Mutex`), and `SwrrRound` (`Mutex`) are NEVER nested
-//!   simultaneously and NEVER held across `.await`.
+//! Lock order: `session_gates` shard lock, `NodeMutable`, `PoolAdmissionQueue::inner`,
+//! `DailySessionLedger`, and `SwrrRound` are never nested and never held across `.await`.
 
 mod acquire;
 mod health_ops;
@@ -57,12 +50,6 @@ use tokio::sync::{Notify, broadcast, watch};
 const RESET_WATERMARK_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const RESET_WATERMARK_MAX_ENTRIES: usize = 4096;
 
-/// R8 (design §4.1 stage 8, sub2api `openAIAccountSelectionProbeLimit`): one scheduling decision
-/// probes (tries to reserve a seat on) at most this many distinct nodes. Re-trying a node that
-/// was already probed (e.g. the LRU-evict pass) does not consume budget. Once spent, the rest
-/// of the candidates count as "no candidate this round" and the request queues or exhausts.
-pub const SELECTION_PROBE_LIMIT: usize = 64;
-
 #[derive(Clone, Debug)]
 struct LatestSessionStick {
     pool_id: PoolId,
@@ -78,29 +65,25 @@ struct WaitablePoolPlan {
     s_key: ScopedSessionKey,
     continuing_node: Option<NodeKey>,
     own_continuing_node: Option<NodeKey>,
+    own_stick_stood_in: bool,
     preserve_machine_home: bool,
     machine_home_key: Option<NodeKey>,
     borrow_session_pin: bool,
     wait_ms: u64,
-    /// `Capacity` when a seat was waitable, else `Recovery` (R9 `queue_kind`).
     queue_kind: QueueKind,
 }
 
-/// R8: distinct nodes probed by one scheduling decision, capped at `SELECTION_PROBE_LIMIT`.
 #[derive(Default)]
 struct SelectionProbeBudget {
     credit_check: Option<watch::Receiver<bool>>,
     allow_credit_check: bool,
-    probed: SmallVec<[NodeKey; 8]>,
+    limit: usize,
+    probed: std::collections::HashSet<NodeKey>,
     blocked: SmallVec<[NodeKey; 8]>,
-    /// The part of `blocked` where only the shared board has no unit left.
     full: Vec<NodeKey>,
-    /// Compatible nodes beyond the probe limit. Collected for a shared line only.
     unprobed: Vec<NodeKey>,
-    /// Place in the shared line, and the nodes it offered for this round.
     ticket: u64,
     turns: Vec<NodeKey>,
-    /// Nodes this session may return to above their ordinary limit.
     returning: SmallVec<[NodeKey; 2]>,
     blocked_index: std::collections::HashSet<NodeKey>,
     pending_roots: Vec<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>>,
@@ -114,8 +97,6 @@ struct SelectionProbeBudget {
 }
 
 impl SelectionProbeBudget {
-    // Preserve the ordered wake subscription, but avoid a quadratic scan when
-    // a busy tier has many more nodes than the inline list holds.
     fn is_blocked(&self, key: &NodeKey) -> bool {
         if self.blocked_index.is_empty() {
             self.blocked.contains(key)
@@ -143,8 +124,6 @@ impl SelectionProbeBudget {
         }
     }
 
-    /// This gateway already runs all units it may. If the board nevertheless
-    /// offered one, step out of the line so that a peer can take it.
     fn block_local(&mut self, key: &NodeKey) {
         if self.turns.contains(key) {
             self.block(key);
@@ -160,28 +139,24 @@ impl SelectionProbeBudget {
         self.blocked_index.clear();
     }
 
-    /// `true` when `node_key` may be probed: it was already probed in this decision, or the
-    /// budget still has room for one more distinct node.
     fn admit(&mut self, node_key: &NodeKey) -> bool {
         if self.probed.contains(node_key) {
             return true;
         }
-        if self.probed.len() >= SELECTION_PROBE_LIMIT {
+        if self.probed.len() >= self.limit {
             self.exhausted = true;
             return false;
         }
-        self.probed.push(node_key.clone());
+        self.probed.insert(node_key.clone());
         true
     }
 
-    /// `true` when `node_key` may be probed while still keeping at least one slot
-    /// in the R8 budget reserved for `fallback` if `fallback` has not yet been probed.
     fn can_probe_preserving_fallback(&self, node_key: &NodeKey, fallback: &NodeKey) -> bool {
         if self.probed.contains(node_key) {
             return true;
         }
         let reserve = usize::from(!self.probed.contains(fallback));
-        self.probed.len().saturating_add(reserve) < SELECTION_PROBE_LIMIT
+        self.probed.len().saturating_add(reserve) < self.limit
     }
 
     fn used(&self) -> usize {
@@ -189,9 +164,6 @@ impl SelectionProbeBudget {
     }
 }
 
-/// RAII rollback guard ensuring an `AtomicNodeFast` CAS `in_flight` increment (and the
-/// account-level reservation taken right after it) is always rolled back if any subsequent
-/// cold check returns early.
 struct InflightCasGuard<'a> {
     rt: &'a NodeRuntimeState,
     accounts: Option<&'a AccountConcurrency>,
@@ -209,8 +181,6 @@ impl<'a> InflightCasGuard<'a> {
         }
     }
 
-    /// Attach an account-level reservation already taken on `key`; it is released with the
-    /// node reservation on every early return, exactly like `in_flight`.
     fn with_account(mut self, accounts: &'a AccountConcurrency, key: CompactString) -> Self {
         self.accounts = Some(accounts);
         self.account_key = Some(key);
@@ -243,12 +213,7 @@ impl Drop for InflightCasGuard<'_> {
 pub struct EngineOptions {
     pub lease_ttl_ms: u64,
     pub config_barrier_timeout_ms: u64,
-    /// Percentage (`0..=90`) of healthy pool concurrency reserved against
-    /// `reserved_headroom_yield_keys` for non-yielding callers (e.g. `30` keeps
-    /// 30% free for them). `0` disables the reservation.
     pub reserved_headroom_pct: u8,
-    /// API key IDs that yield new requests once free healthy capacity falls to
-    /// or below `ceil(total_cap * reserved_headroom_pct / 100)`.
     pub reserved_headroom_yield_keys: Vec<CompactString>,
 }
 
@@ -263,25 +228,14 @@ impl Default for EngineOptions {
     }
 }
 
-/// Version-neutral augmentation applied to an existing node in `base_snapshot` (e.g. a shared
-/// CRAGGemini account with ready Google AI Plan OAuth credentials).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ExistingNodeAugment {
     pub node_key: NodeKey,
-    /// Models appended to `node.supported_models` ONLY when `node.supported_models` is already
-    /// non-empty (preserving empty `supported_models` wildcard semantics).
     pub extra_supported_models: Vec<CompactString>,
-    /// When `true`, re-enables a CRAG-side disabled `BackendNodeConfig` (and its members inside
-    /// the overlay's `pool_ids`) while still honoring explicit manual `NodeRuntimeState.schedulable == false`.
     pub force_enable_if_disabled: bool,
-    /// When `true`, bypasses `NodeMutable.crag_license_ok == false` so an explicitly
-    /// `google_ai_plan`-routed account can serve Google AI Plan without an active CRAG seat.
     pub bypass_crag_license_gate: bool,
 }
 
-/// What an unbind clears (design §12-3): a slot switch / ban / temporary unschedulable / sticky
-/// escape releases only the L1 session pin; L2 device stickiness is dropped only when the node
-/// is removed or its account is invalid (`admission::is_node_state_account_invalid`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UnbindScope {
     SessionOnly,
@@ -300,25 +254,20 @@ struct SessionLink {
     path: Arc<crate::lease::SessionAncestor>,
     root: ScopedSessionKey,
     expires_at_ms: u64,
-    // Only a link-only publication needs its own reset filters. Sticky
-    // publications use the binding's filters under its existing shard lock.
     unbound: Option<Arc<LinkOwner>>,
-    // A long stream can renew only the publication it still owns. A weak
-    // handle lets the reaper distinguish expiry from explicit revocation.
+    // Weak handle lets a long stream renew only what it owns and lets the reaper distinguish expiry from revocation.
     publisher: std::sync::Weak<Mutex<crate::lease::SessionPublication>>,
 }
 
-/// Start or join the gateway's read-only quota query. Dropping the receiver never cancels it.
 pub type CodexCreditRecheck =
     dyn Fn(&str, scheduler_proto::CodexGrant) -> Option<watch::Receiver<bool>> + Send + Sync;
 
 pub type CodexReimportRefresh = dyn Fn(CompactString, scheduler_proto::CodexGrant) + Send + Sync;
 
-/// In-process only. A wire caller cannot attest to independent text history.
 #[derive(Clone, Copy)]
 pub enum CodexTurn {
     Serial,
-    /// Full CLI messages may carry IDs. Never use them for cross-slot spill.
+    /// Full CLI messages may carry IDs; never use them for cross-slot spill.
     Cli {
         current: [u8; 32],
         prefix: Option<[u8; 32]>,
@@ -335,7 +284,6 @@ struct CancelledTurn {
     expires_at_ms: u64,
     node: NodeKey,
     grant: scheduler_proto::CodexGrant,
-    /// A completed resume can hand off once, only under the original live holder.
     holder: Option<crate::GateToken>,
 }
 
@@ -347,8 +295,6 @@ pub struct SchedulerEngine {
     started_at: Instant,
     boot_nonce: u64,
     bootstrapped: AtomicBool,
-    // A gateway needs installed node/grant identities to restore persisted state.
-    // Config syncs and external overlays may bootstrap the graph during that read.
     startup_hydration_pending: AtomicBool,
     control_plane_bootstrapped: AtomicBool,
     role: Mutex<Role>,
@@ -360,15 +306,10 @@ pub struct SchedulerEngine {
     pub session_gates: Arc<SessionGateTable>,
     cancelled_turns: Mutex<std::collections::HashMap<ScopedSessionKey, CancelledTurn>>,
     nodes: DashMap<NodeKey, Arc<NodeRuntimeState>>,
-    // Parent identity is independent of routing affinity. Both raw and derived
-    // names resolve to a scoped root, which must still be online or held.
     session_links: DashMap<ScopedSessionKey, SessionLink>,
-    // Legacy session bindings lack caller identity. Keep them out of every L1 lookup.
+    // Legacy session bindings lack caller identity; keep them out of L1 lookups.
     route_hints: DashMap<ScopedSessionKey, scheduler_proto::StickyBindingDto>,
     session_sticks: DashMap<ScopedSessionKey, SessionStick>,
-    /// O(1) secondary index `(model_family, api_key_id, session_id) -> latest stick`,
-    /// eliminating full-table `session_sticks` scans in `resolve_prior_session_stick`
-    /// and `resolve_parent_node_key`.
     session_latest_stick: DashMap<(ModelFamily, CompactString, CompactString), LatestSessionStick>,
     machine_sticks: DashMap<ScopedMachineKey, MachineStick>,
     reset_watermarks: DashMap<CompactString, StickyResetWatermarkDto>,
@@ -381,20 +322,14 @@ pub struct SchedulerEngine {
     provider_last_healthy: DashMap<Provider, AtomicU64>,
     pool_queues: PoolQueueTable,
     cooldown_wakeups: Arc<CooldownWakeupHeap>,
-    /// Nodes carrying an R1 transient ban (any phase); swept by `reap_expired` (R2).
     transient_bans: DashMap<NodeKey, ()>,
     pool_last_probe_at_ms: DashMap<PoolId, Arc<AtomicU64>>,
-    /// R7 per-node quality EWMA (memory only, Leader only; cleared on role change).
     quality: QualityStats,
-    /// R7 (#4280): per-session escape cooldown deadlines (`cooldown_until_ms`), Leader-only memory.
     session_escape_cooldowns: DashMap<ScopedSessionKey, u64>,
-    /// Per-node 10m sliding-window tracker for protective cooldown on 2+ real upstream refusals.
     refusal_cooldowns: Mutex<crate::risk_guards::NodeRefusalCooldownTracker>,
-    /// Per-`/24` 24h sliding-window tracker for same-subnet Claude A-class ban cascades.
     subnet_cascade_tracker: Mutex<crate::risk_guards::SubnetCascadeTracker>,
     daily_ledger: DailySessionLedger,
     daily_image_ledger: DailyImageLedger,
-    /// Live per-account in-flight counters behind `codex.quota.account_max_concurrency`.
     account_caps: AccountConcurrency,
     health_tracker: CredentialHealthTracker,
     delta_ring: Arc<DirtyDeltaRing>,
@@ -471,8 +406,6 @@ impl SchedulerEngine {
         }
     }
 
-    /// Live in-flight lease count across every node sharing the upstream account `key`
-    /// (`codex.quota.account_max_concurrency`). Read-only; `0` when nothing is reserved.
     pub fn account_concurrency_in_flight(&self, key: &str) -> u32 {
         self.account_caps.in_flight(key)
     }
@@ -482,19 +415,15 @@ impl SchedulerEngine {
         self.clock.now_ms()
     }
 
-    /// Current scheduler role (`Leader` or `Standby`).
     #[inline]
     pub fn role(&self) -> Role {
         *self.role.lock()
     }
 
-    /// Transition scheduler role (used by embedded gateway startup and blue-green handover).
-    /// Returns the previous role.
     pub fn set_role(&self, role: Role) -> Role {
         let mut guard = self.role.lock();
         let prev = std::mem::replace(&mut *guard, role);
         if prev != role {
-            // R7: the quality EWMA is Leader-only and in-memory; a new term starts from zero.
             self.quality.clear();
             self.session_escape_cooldowns.clear();
             self.cancelled_turns.lock().clear();
@@ -502,12 +431,10 @@ impl SchedulerEngine {
         prev
     }
 
-    /// R7: in-memory quality EWMA for `node_key` (`None` until it reported an attempt).
     pub fn node_quality(&self, node_key: &str) -> Option<NodeQuality> {
         self.quality.snapshot(node_key)
     }
 
-    /// R7: record one finished attempt. Only the Leader maintains the EWMA.
     fn in_escape_cooldown(
         &self,
         s_key: &ScopedSessionKey,
@@ -534,8 +461,6 @@ impl SchedulerEngine {
         }
     }
 
-    /// Notification handle woken whenever an admin mutation (`unrest` / `delete_sticky`) records
-    /// dirty persistence deltas that should flush promptly instead of waiting for the 1s tick.
     #[inline]
     pub fn persistence_wake(&self) -> Arc<Notify> {
         Arc::clone(&self.persistence_wake)
@@ -555,9 +480,6 @@ impl SchedulerEngine {
         self.config.load_full()
     }
 
-    /// Resolve the tenant `owner_user_id` of a dispatched VM or Gemini environment
-    /// (matching Node `UsageLogsRepo.vmOwnerOf`: returns `None` for `"__platform__"`,
-    /// empty owners, or `api_endpoint` IDs).
     pub fn resolve_vm_owner_user_id(&self, vm_id: Option<&str>) -> Option<String> {
         let raw = vm_id?.trim();
         if raw.is_empty() {
@@ -622,7 +544,6 @@ impl SchedulerEngine {
             .clone()
     }
 
-    /// Close admission before installing the first topology, including external overlays.
     pub fn begin_startup_hydration(&self) {
         self.startup_hydration_pending
             .store(true, Ordering::Release);
@@ -658,17 +579,14 @@ impl SchedulerEngine {
         self.control_plane_bootstrapped.load(Ordering::Acquire)
     }
 
-    /// Slot-switch tickets currently waiting in `pool_id`'s switch lane (R5).
     pub fn pool_switch_queue_depth(&self, pool_id: &str) -> u32 {
         self.pool_queues.pool_switch_depth(pool_id)
     }
 
-    /// Tickets currently counted against `pool_id`'s `queue_max`.
     pub fn pool_queue_depth(&self, pool_id: &str) -> u32 {
         self.pool_queues.pool_depth(pool_id)
     }
 
-    /// `/internal/v1/persistence/drain`: Leader-only dirty delta pull + ACK.
     pub fn drain_persistence(&self, req: DrainRequest) -> Result<DrainResponse, ScheduleError> {
         if *self.role.lock() == Role::Standby {
             return Err(ScheduleError::StandbyDrainForbidden);
@@ -678,7 +596,6 @@ impl SchedulerEngine {
             .drain(req.max_items, req.ack_batch_id, req.ack_only))
     }
 
-    /// `GET /internal/v1/events?after=<epoch:seq>`
     pub fn subscribe_events(
         &self,
         after: Option<&str>,
@@ -686,9 +603,6 @@ impl SchedulerEngine {
         self.events.subscribe(after)
     }
 
-    /// Background reaper: expires overdue leases (simultaneously releasing node slots +
-    /// SessionGates!), purges stale 60s idempotency entries, 120s poison windows, expired sticks,
-    /// and attempts handoff on waiting pools (e.g. if a cooldown or temp park expired).
     pub fn reap_expired(&self) -> usize {
         self.reap_with_hook(|| {})
     }

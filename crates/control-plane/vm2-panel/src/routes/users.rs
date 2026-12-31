@@ -1,5 +1,3 @@
-//! Route table: 用户/租户 (8 endpoints, inventory/panel-api.json).
-
 use super::spec::*;
 
 pub const ROUTES: &[RouteSpec] = &[

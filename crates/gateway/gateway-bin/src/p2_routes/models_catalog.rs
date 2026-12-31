@@ -1,5 +1,3 @@
-//! Model catalog endpoints (`GET /v1/models`, `/models`, `/v1beta/models`, and single-model `GET`).
-
 use super::percent_decode;
 use crate::proxy::{
     GatewayDataPlane, GatewayHttpState, authenticate_and_peek_quota, localized_error_response,
@@ -16,10 +14,6 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use vm2_sched_helpers::dataplane::catalog::build_parity_entry;
-
-// ============================================================================
-// Models Catalog (`GET /v1/models`, `/models`, `/v1beta/models`, single-model)
-// ============================================================================
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ModelsEndpointRoute {
@@ -327,136 +321,8 @@ pub(super) fn default_gpt_seed_models() -> Vec<Value> {
 }
 
 fn default_gemini_seed_models() -> Vec<Value> {
-    let entries: &[(&str, &str, bool, &[&str])] = &[
-        (
-            "gemini-4-neon",
-            "Gemini 4 Neon",
-            true,
-            &["low", "medium", "high", "xhigh"],
-        ),
-        (
-            "gemini-4-argon",
-            "Gemini 4 Argon",
-            true,
-            &["low", "medium", "high"],
-        ),
-        (
-            "gemini-helium",
-            "Gemini Helium",
-            true,
-            &["minimal", "low", "medium", "high", "xhigh"],
-        ),
-        (
-            "gemini-4-hydrogen",
-            "Gemini 4 Hydrogen",
-            true,
-            &["low", "medium", "high", "xhigh"],
-        ),
-        (
-            "gemini-4-carbon",
-            "Gemini 4 Carbon",
-            true,
-            &["low", "medium", "high"],
-        ),
-        (
-            "gemini-3.5-flash-lite",
-            "Gemini 3.5 Flash-Lite",
-            true,
-            &["minimal", "low", "medium", "high"],
-        ),
-        (
-            "gemini-3.8-flash",
-            "Gemini 3.8 Flash",
-            true,
-            &["low", "medium", "high"],
-        ),
-        (
-            "gemini-3.7-flash",
-            "Gemini 3.7 Flash",
-            true,
-            &["low", "medium", "high"],
-        ),
-        (
-            "gemini-3.6-flash",
-            "Gemini 3.6 Flash",
-            true,
-            &["low", "medium", "high"],
-        ),
-        (
-            "gemini-3.1-pro",
-            "Gemini 3.1 Pro",
-            true,
-            &["low", "medium", "high"],
-        ),
-        ("gemini-3.1-flash-image", "Nano Banana 2", false, &[]),
-        (
-            "anti-claude-opus-4-6",
-            "Claude Opus 4.6",
-            true,
-            &["low", "medium", "high", "xhigh"],
-        ),
-        (
-            "anti-claude-sonnet-4-6",
-            "Claude Sonnet 4.6",
-            true,
-            &["low", "medium", "high"],
-        ),
-        ("anti-claude-haiku-4-5", "Claude Haiku 4.5", true, &[]),
-        (
-            "ag-gpt-oss-120b-medium",
-            "GPT-OSS 120B (Medium)",
-            true,
-            &["low", "medium", "high"],
-        ),
-    ];
-    entries
-        .iter()
-        .map(|(id, display_name, thinking, efforts)| {
-            let owned_by = if id.starts_with("anti-claude-") {
-                "anthropic"
-            } else if id.starts_with("ag-gpt-") {
-                "openai"
-            } else {
-                "google"
-            };
-            let has_effort = *thinking && !efforts.is_empty();
-            let has = |k: &str| has_effort && efforts.contains(&k);
-            let xhigh = has("xhigh") || has("max");
-            let mut effort_caps = serde_json::Map::new();
-            effort_caps.insert("supported".to_owned(), json!(has_effort));
-            if has("minimal") {
-                effort_caps.insert("minimal".to_owned(), json!({ "supported": true }));
-            }
-            effort_caps.insert("low".to_owned(), json!({ "supported": has("low") }));
-            effort_caps.insert("medium".to_owned(), json!({ "supported": has("medium") }));
-            effort_caps.insert("high".to_owned(), json!({ "supported": has("high") }));
-            effort_caps.insert("xhigh".to_owned(), json!({ "supported": xhigh }));
-            effort_caps.insert("max".to_owned(), json!({ "supported": xhigh }));
-            json!({
-                "id": id,
-                "object": "model",
-                "type": "model",
-                "display_name": display_name,
-                "owned_by": owned_by,
-                "family": if id.starts_with("anti-") || id.starts_with("ag-") { "antigravity" } else { "gemini" },
-                "enabled": true,
-                "source": "gemini-model-policy",
-                "capabilities": {
-                    "supports_thinking": thinking,
-                    "supports_effort": has_effort,
-                    "supported_efforts": efforts,
-                    "thinking": {
-                        "supported": thinking,
-                        "types": {
-                            "adaptive": { "supported": thinking },
-                            "enabled": { "supported": thinking },
-                        }
-                    },
-                    "effort": Value::Object(effort_caps)
-                }
-            })
-        })
-        .collect()
+    let seed = vm2_catalog::gemini::seed("");
+    models_from_policy_setting(&seed, "google", "gemini", "gemini-model-policy")
 }
 
 fn models_from_policy_setting(
@@ -667,14 +533,12 @@ fn is_openai_catalog_model(model_id: &str) -> bool {
         || lower.starts_with("o4")
 }
 
-/// The model policy laid over what a set of Google accounts was probed to offer.
 pub(crate) struct ProbedGeminiAccounts {
     pub(crate) catalog: vm2_catalog::gemini::ProbedCatalog,
     nodes: Vec<NodeKey>,
 }
 
 impl ProbedGeminiAccounts {
-    /// Lower-cased model ids by account.
     fn by_node(&self) -> HashMap<NodeKey, HashSet<String>> {
         let ids = |ids: &Vec<String>| ids.iter().map(|id| id.to_lowercase()).collect();
         self.nodes
@@ -685,8 +549,6 @@ impl ProbedGeminiAccounts {
     }
 }
 
-/// Collect the probe results of the accounts among `nodes` that are switched on and pass the health
-/// verdict. `None` = nothing usable was probed; callers then list the policy as it is.
 pub(crate) fn probed_gemini_accounts<'a>(
     engine: &scheduler_core::SchedulerEngine,
     fleet: &dyn gateway_store::FleetSnapshotStore,
@@ -700,7 +562,6 @@ pub(crate) fn probed_gemini_accounts<'a>(
                 && engine.is_gemini_account_verified(&n.node_key)
         })
         .filter_map(|n| {
-            // Google AI Plan accounts are not probed; their node carries the plan's fixed models.
             let raw = match fleet.gemini_models(&n.node_key) {
                 Some(models) => models.as_ref().clone(),
                 None => n.supported_models.iter().map(|m| m.to_string()).collect(),
@@ -856,10 +717,6 @@ fn is_official_gemini_endpoint(ep: &gateway_store::ApiEndpointRecord) -> bool {
         .eq_ignore_ascii_case("https://generativelanguage.googleapis.com")
 }
 
-/// Build `(gpt_public_models, gpt_image_models)` from a `gpt_model_policy` document:
-/// - `gpt_public_models`: enabled GPT models + generated `<id>-fast` aliases (excluding collisions
-///   with actual policy ids or `codex.model_mappings` keys);
-/// - `gpt_image_models`: enabled `gpt-image-2*` tool models.
 pub(super) fn build_gpt_public_and_image_models(
     gpt_doc: &Value,
     mapping_keys: &[String],
@@ -893,10 +750,6 @@ pub(super) fn build_gpt_public_and_image_models(
     (public_models, image_models)
 }
 
-/// Mirrors `modelIdsForEndpoint(ep, { forcePrefix })` (`legacy/node/src/lib/pool/api-scheduler.mjs:60-98`):
-/// - Emits `<alias>` (unless `force_prefix && !prefix.is_empty()`) and `<prefix>/<alias>` (when `prefix` is non-empty);
-/// - Expands full Claude / GPT / Gemini public model catalogs ONLY for official endpoints, never for
-///   third-party endpoints sharing the same wire protocol.
 pub(super) fn model_ids_for_api_endpoint(
     ep: &gateway_store::ApiEndpointRecord,
     claude_models: &[Value],
@@ -955,7 +808,6 @@ pub(super) fn model_ids_for_api_endpoint(
     ids
 }
 
-/// Mirrors `ApiScheduler.catalog(...)` (`legacy/node/src/lib/pool/api-scheduler.mjs:272-291`).
 pub(super) fn build_api_endpoints_catalog(
     endpoints: &[Arc<gateway_store::ApiEndpointRecord>],
     group_type: &str,
@@ -1023,28 +875,93 @@ pub(super) fn build_api_endpoints_catalog(
     out
 }
 
-fn codex_model_info(item: &Value, policy: &Value, index: usize) -> Value {
-    let id = &item["id"];
-    // Only policy rows and their generated -fast aliases own this metadata. An API
-    // endpoint can publish an unrelated model under the same public id.
-    let meta = if item["source"] == "gpt-model-policy" {
-        let base = item.get("alias_of").unwrap_or(id);
-        base.as_str()
-            .map(|key| &policy["models"][key]["catalog"])
-            .unwrap_or(&Value::Null)
-    } else {
-        &Value::Null
-    };
-    // Sync stores just the effort names. Codex requires a description on every
-    // reasoning preset and service tier, and rejects unknown input modalities.
-    let levels: Vec<_> = meta["supported_reasoning_levels"]
+fn gemini_codex_reasoning(item: &Value, gemini_policy: &Value) -> (Vec<Value>, Option<String>) {
+    let caps = &item["capabilities"];
+    if caps["supports_effort"].as_bool() != Some(true) {
+        return (Vec::new(), None);
+    }
+    let mut efforts: Vec<String> = Vec::new();
+    for raw in caps["supported_efforts"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .filter(|s| !s.is_empty())
+    {
+        let norm = raw.trim().to_ascii_lowercase();
+        if matches!(
+            norm.as_str(),
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+        ) && !efforts.iter().any(|e| e == &norm)
+        {
+            efforts.push(norm);
+        }
+    }
+    if efforts.is_empty() {
+        return (Vec::new(), None);
+    }
+    let default_level = item["id"]
+        .as_str()
+        .and_then(|id| {
+            let raw = gemini_policy["models"][id]["params"]["default_effort"]
+                .as_str()
+                .or_else(|| {
+                    id.strip_prefix("anti-claude-").and_then(|suffix| {
+                        gemini_policy["models"][format!("ag-claude-{suffix}")]["params"]
+                            ["default_effort"]
+                            .as_str()
+                    })
+                })?;
+            let norm = raw.trim().to_ascii_lowercase();
+            efforts.iter().any(|e| e == &norm).then_some(norm)
+        })
+        .or_else(|| {
+            efforts
+                .iter()
+                .find(|e| e.as_str() == "medium")
+                .cloned()
+                .or_else(|| efforts.first().cloned())
+        });
+    let levels = efforts
+        .into_iter()
         .map(|effort| json!({"effort": effort, "description": effort}))
         .collect();
+    (levels, default_level)
+}
+
+fn codex_model_info(
+    item: &Value,
+    gpt_policy: &Value,
+    gemini_policy: &Value,
+    index: usize,
+) -> Value {
+    let id = &item["id"];
+    // Only gpt-model-policy rows own this metadata; API endpoints may reuse the same public id.
+    let meta = if item["source"] == "gpt-model-policy" {
+        let base = item.get("alias_of").unwrap_or(id);
+        base.as_str()
+            .map(|key| &gpt_policy["models"][key]["catalog"])
+            .unwrap_or(&Value::Null)
+    } else {
+        &Value::Null
+    };
+    // Codex requires a description on every reasoning preset/tier and rejects unknown input modalities.
+    let (levels, default_reasoning_level) = if item["source"] == "gemini-model-policy" {
+        gemini_codex_reasoning(item, gemini_policy)
+    } else {
+        let levels = meta["supported_reasoning_levels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|effort| json!({"effort": effort, "description": effort}))
+            .collect();
+        let default = meta["default_reasoning_level"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        (levels, default)
+    };
     let tiers: Vec<_> = meta["service_tiers"]
         .as_array()
         .into_iter()
@@ -1088,7 +1005,7 @@ fn codex_model_info(item: &Value, policy: &Value, index: usize) -> Value {
         "visibility": visibility.unwrap_or("list"),
         "supported_in_api": meta["supported_in_api"].as_bool().unwrap_or(true),
         "priority": priority,
-        "default_reasoning_level": meta["default_reasoning_level"].as_str().filter(|s| !s.is_empty()),
+        "default_reasoning_level": default_reasoning_level,
         "supported_reasoning_levels": levels,
         "service_tiers": tiers,
         "input_modalities": modalities,
@@ -1104,17 +1021,22 @@ fn codex_model_info(item: &Value, policy: &Value, index: usize) -> Value {
     })
 }
 
-fn openai_models_list(uri: &Uri, catalog: Vec<Value>, gpt_policy: Option<&Value>) -> Value {
+fn openai_models_list(
+    uri: &Uri,
+    catalog: Vec<Value>,
+    gpt_policy: Option<&Value>,
+    gemini_policy: Option<&Value>,
+) -> Value {
     let mut body = json!({"object":"list"});
     if url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
         .any(|(name, value)| name == "client_version" && !value.is_empty())
     {
-        // Derive both formats from the same authorized rows, including an empty list.
-        let policy = gpt_policy.unwrap_or(&Value::Null);
+        let gpt = gpt_policy.unwrap_or(&Value::Null);
+        let gemini = gemini_policy.unwrap_or(&Value::Null);
         body["models"] = catalog
             .iter()
             .enumerate()
-            .map(|(i, item)| codex_model_info(item, policy, i))
+            .map(|(i, item)| codex_model_info(item, gpt, gemini, i))
             .collect();
     }
     body["data"] = Value::Array(catalog);
@@ -1187,7 +1109,7 @@ pub(crate) async fn image_models_response(
         let body = if google_only {
             json!({"models":items})
         } else if matches!(route, ModelsEndpointRoute::ListOpenAi { .. }) {
-            openai_models_list(uri, items, None)
+            openai_models_list(uri, items, None, None)
         } else {
             json!({"object":"list", "data":items})
         };
@@ -1291,8 +1213,6 @@ pub async fn handle_models_route(
             "No authorized Gemini accounts",
         );
     }
-    // `GET /v1/gemini/sessions` requires a Gemini or all-access key (or a bound pool with Gemini envs),
-    // matching `src/lib/gemini/routes.mjs:8469-8496`.
     if is_gemini_sessions {
         let group = api_key.effective_group_type();
         let pool_grants_gemini = pool_bound
@@ -1367,12 +1287,26 @@ pub async fn handle_models_route(
     let (gpt_public_models, gpt_image_models) =
         build_gpt_public_and_image_models(&gpt_doc, &codex_mapping_keys);
     let gemini_setting = gemini_setting.ok().flatten();
-    let gemini_models = gemini_setting
-        .as_ref()
-        .map(|v| models_from_policy_setting(v, "google", "gemini", "gemini-model-policy"))
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(default_gemini_seed_models);
-    // What this key's Google accounts really offer. API endpoints keep the policy list above.
+    let gemini_policy = vm2_catalog::gemini::load(gemini_setting.as_ref(), "").0;
+    let gemini_models = {
+        let rows: serde_json::Map<String, Value> = vm2_catalog::gemini::list_models(&gemini_policy)
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| Some((m["id"].as_str()?.to_owned(), m.clone())))
+            .collect();
+        let list = models_from_policy_setting(
+            &json!({ "models": rows }),
+            "google",
+            "gemini",
+            "gemini-model-policy",
+        );
+        if list.is_empty() && gemini_setting.is_none() {
+            default_gemini_seed_models()
+        } else {
+            list
+        }
+    };
     let probed_gemini = {
         let nodes: Vec<&BackendNodeConfig> = if api_key.has_resource_scope() {
             routes
@@ -1404,11 +1338,10 @@ pub async fn handle_models_route(
                 })
                 .collect()
         };
-        let policy = vm2_catalog::gemini::load(gemini_setting.as_ref(), "").0;
         probed_gemini_accounts(
             &dp.engine,
             dp.fleet_store.as_ref(),
-            &policy,
+            &gemini_policy,
             nodes.into_iter().filter(|n| {
                 overlay
                     .as_ref()
@@ -1555,9 +1488,7 @@ pub async fn handle_models_route(
             }
         }
     } else if pool_bound {
-        // Pool-bound keys authorize via resolved pool membership (aligned with pre_dispatch.rs);
-        // start from the full candidate set so stale group_type never masks pool members, then
-        // `filterModelsForPoolAccess` below retains only models served by enabled pool members.
+        // Start pool-bound keys from full candidates so stale group_type never masks pool members.
         for m in &gpt_public_models {
             push_unique(m.clone());
         }
@@ -1623,7 +1554,6 @@ pub async fn handle_models_route(
         }
     }
 
-    // 1. Key `allowed_models` filter (`filterModelCatalogForKey`)
     if !api_key.is_master_session() && !api_key.allowed_models.is_empty() {
         catalog.retain(|item| {
             item.get("id")
@@ -1632,9 +1562,6 @@ pub async fn handle_models_route(
         });
     }
 
-    // 1b. Unbound legacy-scope resource / VM pin filtering:
-    // - For `permission_tier = "resource"`, restrict families to pinned VMs / Gemini envs / endpoints.
-    // - For pinned OpenAI VMs, if every pinned VM resolves to a known Free-plan CodexVm, omit `gpt-image-*`.
     if !pool_bound && !api_key.is_master_session() && !backend_api && !is_gemini_sessions {
         let vm_pins = api_key.constrained_vm_pins();
         let gem_pins = api_key.constrained_gemini_env_pins();
@@ -1713,7 +1640,6 @@ pub async fn handle_models_route(
             })
         });
     }
-    // 2. Pool-bound member model filtering (`filterModelsForPoolAccess`)
     if api_key.has_resource_scope() {
         catalog.retain(|item| {
             item["id"].as_str().is_some_and(|id| {
@@ -1802,7 +1728,11 @@ pub async fn handle_models_route(
                 "data": catalog,
             })
         } else {
-            openai_models_list(uri, catalog, Some(&gpt_doc))
+            let effective_gemini_policy = probed_gemini
+                .as_ref()
+                .map(|probed| &probed.catalog.policy)
+                .unwrap_or(&gemini_policy);
+            openai_models_list(uri, catalog, Some(&gpt_doc), Some(effective_gemini_policy))
         }),
     )
         .into_response();

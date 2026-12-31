@@ -17,10 +17,11 @@ use super::{
     Value, VmRuntimeRecord, WireError, WireProtocol, apply_pool_prompt_policy_to_draft,
     build_unified_outbound_epoch, collect_model_gated_nodes_for_request,
     continuation_binding_matches_inbound, derive_scoped_gemini_conversation_id_with_reset,
-    gemini_attempt_is_zero_mode, has_compact_header, is_codex_compaction_request,
-    is_compact_flat_request, is_google_ai_plan_model, isolate_trailing_branch_tool_call_ids,
-    lookup_session_last_message_id, materialize_remote_image_sources, populate_acp_extra_fields,
-    quota_reads, request_prep::AnthropicPromptRisk, resolve_continuing_node_keys_for_family,
+    dispatch::siwc_request_requires_ordinary_codex, gemini_attempt_is_zero_mode,
+    has_compact_header, is_codex_compaction_request, is_compact_flat_request,
+    is_google_ai_plan_model, isolate_trailing_branch_tool_call_ids, lookup_session_last_message_id,
+    materialize_remote_image_sources, populate_acp_extra_fields, quota_reads,
+    request_prep::AnthropicPromptRisk, resolve_continuing_node_keys_for_family,
     resolve_gemini_target_channel_plan, resolve_legacy_allowed_node_keys_for_request,
     resolve_slot_prompt_flags, resolve_stable_outbound_epoch_generation,
     restore_gemini_idless_continuation_call_ids, run_sanitizer_with_prefix_cache,
@@ -46,6 +47,10 @@ pub(super) fn gemini_model_supports_native_pdf(model: &str) -> bool {
         .unwrap_or(model.trim())
         .to_ascii_lowercase();
     bare.starts_with("gemini-") && !bare.contains("image") && !bare.contains("nano-banana")
+}
+
+pub(super) fn gemini_model_supports_native_office_documents(model: &str) -> bool {
+    gemini_model_supports_native_pdf(model)
 }
 
 // Only inline text history can move without resolving response, tool or file ownership.
@@ -482,6 +487,7 @@ pub(super) struct AcquireRequestBuildCtx<'a> {
     pub(super) gemini_transport_override: Option<GeminiTransportOverride>,
     pub(super) inbound_body_json: &'a Value,
     pub(super) has_previous_response_id: bool,
+    pub(super) previous_response_expanded: bool,
     pub(super) input_audio: bool,
     pub(super) is_ephemeral_probe: bool,
     pub(super) has_stable_scheduler_session: bool,
@@ -618,6 +624,15 @@ impl FailoverRunner {
         let has_inline_pdf = gateway_proto::wire::request_has_inline_pdf(shared_flat);
         let has_pdf_media = gateway_proto::wire::request_has_pdf_media(shared_flat);
         let has_non_inline_pdf = gateway_proto::wire::request_has_non_inline_pdf(shared_flat);
+        let has_inline_office_documents =
+            gateway_proto::wire::request_has_inline_office_documents(shared_flat);
+        let has_office_documents = gateway_proto::wire::request_has_office_documents(shared_flat);
+        let has_non_inline_office_documents =
+            gateway_proto::wire::request_has_non_inline_office_documents(shared_flat);
+        let has_native_media_options =
+            gateway_proto::wire::request_has_native_media_options(shared_flat);
+        let has_native_document_options =
+            gateway_proto::wire::request_has_native_document_options(shared_flat);
         let compat = &routing_snap.raw["compatibility"];
         let passthrough = slot_ctx.official_passthrough
             || (facts.client_origin.is_verified_official_cc()
@@ -971,8 +986,29 @@ impl FailoverRunner {
                 },
             ));
         }
+        if has_office_documents
+            && matches!(
+                target_channel,
+                TargetChannel::GeminiCrag | TargetChannel::GoogleAiPlan
+            )
+            && !gemini_model_supports_native_office_documents(facts.requested_model.as_str())
+        {
+            return Err((
+                "unsupported_media_type",
+                CanonicalStreamError {
+                    code: "unsupported_media_type".into(),
+                    message: "unsupported_media_type: native Office/OpenDocument files are unavailable for the requested Gemini model family".to_owned(),
+                    status: 400,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                },
+            ));
+        }
         if target_channel == TargetChannel::GeminiCrag
-            && (gemini_attempt_is_zero_mode(slot_ctx, &draft, gemini_waf_cfg) || has_pdf_media)
+            && (gemini_attempt_is_zero_mode(slot_ctx, &draft, gemini_waf_cfg)
+                || has_pdf_media
+                || has_office_documents
+                || has_native_media_options)
         {
             let caps_path = if slot_ctx.account_id.is_empty() {
                 "/internal/v1/messages".to_owned()
@@ -1047,6 +1083,76 @@ impl FailoverRunner {
                     CanonicalStreamError {
                         code: "unsupported_media_type".into(),
                         message: "unsupported_media_type: native PDF requires a CRAGGemini worker advertising native_pdf_v1; target worker is too old or unavailable".to_owned(),
+                        status: 400,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    },
+                ));
+            }
+            if has_non_inline_office_documents {
+                return Err((
+                    "unsupported_media_type",
+                    CanonicalStreamError {
+                        code: "unsupported_media_type".into(),
+                        message: "unsupported_media_type: CRAGGemini requires inline Office/OpenDocument data and does not accept fileData or file_id Office references".to_owned(),
+                        status: 400,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    },
+                ));
+            }
+            if has_inline_office_documents
+                && worker_caps.and_then(|caps| caps.native_office_documents_runtime_ready)
+                    != Some(true)
+            {
+                return Err((
+                    "unsupported_media_type",
+                    CanonicalStreamError {
+                        code: "unsupported_media_type".into(),
+                        message: "unsupported_media_type: target CRAGGemini worker lacks verified native_office_documents_runtime_ready=true".to_owned(),
+                        status: 400,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    },
+                ));
+            }
+            if has_inline_office_documents
+                && worker_caps.and_then(|caps| caps.native_office_documents_v1) != Some(true)
+            {
+                return Err((
+                    "unsupported_media_type",
+                    CanonicalStreamError {
+                        code: "unsupported_media_type".into(),
+                        message: "unsupported_media_type: native Office/OpenDocument files require a CRAGGemini worker advertising native_office_documents_v1; target worker is too old or unavailable".to_owned(),
+                        status: 400,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    },
+                ));
+            }
+            if has_native_document_options
+                && worker_caps.and_then(|caps| caps.native_media_options_runtime_ready)
+                    != Some(true)
+            {
+                return Err((
+                    "unsupported_media_type",
+                    CanonicalStreamError {
+                        code: "unsupported_media_type".into(),
+                        message: "unsupported_media_type: target CRAGGemini worker lacks verified native_media_options_runtime_ready=true for agy 1.6.1 media options".to_owned(),
+                        status: 400,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    },
+                ));
+            }
+            if has_native_document_options
+                && worker_caps.and_then(|caps| caps.native_media_options_v1) != Some(true)
+            {
+                return Err((
+                    "unsupported_media_type",
+                    CanonicalStreamError {
+                        code: "unsupported_media_type".into(),
+                        message: "unsupported_media_type: agy 1.6.1 media options require a CRAGGemini worker advertising native_media_options_v1; target worker is too old or unavailable".to_owned(),
                         status: 400,
                         retryable: false,
                         is_context_length_exceeded: false,
@@ -1452,16 +1558,27 @@ impl FailoverRunner {
                 .as_ref()
                 .is_some_and(|b| b.account_id != *account_id);
         let mut prior_node = acquired.prior_node_key.as_ref();
-        if target_channel == TargetChannel::CodexOAuth {
+        if matches!(
+            target_channel,
+            TargetChannel::CodexOAuth | TargetChannel::Siwc
+        ) {
             prior_node = prior_node.or(acquired.parent_node_key.as_ref());
         }
+        // The scheduler keeps stood_in on the replacement's sticky binding. Once
+        // Gemini resumes that node, keep purifying history without resetting it again.
+        let resuming_gemini_stand_in = target_channel == TargetChannel::GeminiCrag
+            && acquired.stood_in
+            && prior_node == Some(&node.node_key)
+            && acquired.reset_generation == 0;
         // A borrowed slot can resume its own response, including a metadata-only
         // turn whose raw ID would otherwise be stripped by session purification.
         let sticky_switched = (!resumes_codex_owner
+            && !resuming_gemini_stand_in
             && (prior_node.is_some_and(|pk| pk != node.node_key) || acquired.stood_in))
             || attempt_idx > 1
             || continuation_account_changed;
         let session_purified = sticky_switched
+            || resuming_gemini_stand_in
             || (!resumes_codex_owner && acquired.sticky_generation > 1)
             || acquired.reset_generation > 0;
         let stable_epoch_generation = resolve_stable_outbound_epoch_generation(
@@ -1606,9 +1723,12 @@ impl FailoverRunner {
                 && target_channel != TargetChannel::GoogleAiPlan,
             persona_preset: resolved_persona_preset,
             model_override: api_model_override.map(|s| s.to_string()).or_else(|| {
-                (target_channel == TargetChannel::CodexOAuth)
-                    .then(|| codex_mapped_model.clone())
-                    .flatten()
+                matches!(
+                    target_channel,
+                    TargetChannel::CodexOAuth | TargetChannel::Siwc
+                )
+                .then(|| codex_mapped_model.clone())
+                .flatten()
             }),
             previous_message_id: if !is_official_aux
                 && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
@@ -1832,6 +1952,22 @@ impl FailoverRunner {
         }
         let lower_model = acq.facts.requested_model.to_ascii_lowercase();
         let now_ms = self.engine().now_ms();
+        if acq.model_family == ModelFamily::Openai
+            && siwc_request_requires_ordinary_codex(
+                acq.inbound_body_json,
+                acq.input_audio,
+                acq.previous_response_expanded,
+            )
+        {
+            for vm in self.fleet_store().list_vms() {
+                if vm.siwc_present
+                    && !vm.codex_credential_present
+                    && !excluded.contains(&vm.node_key)
+                {
+                    excluded.push(vm.node_key.clone());
+                }
+            }
+        }
         let mut model_gated_node_keys = collect_model_gated_nodes_for_request(
             self.fleet_store().as_ref(),
             acq.sched_model,

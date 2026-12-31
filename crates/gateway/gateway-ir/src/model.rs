@@ -1,6 +1,3 @@
-//! Core normalized flat request model (`NormalizedFlatRequest`, `SystemDirective`,
-//! `FlatItem`, `FlatBlock`, `SealedBlob`, `VendorSignature`, and tool/generation types).
-
 use crate::facts::RoutingFacts;
 use compact_str::CompactString;
 use regex::Regex;
@@ -10,8 +7,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 use thiserror::Error;
 
-/// CC `2.1.337` `CLAUDE.md` override preamble (`MHi`) used when wrapping third-party
-/// custom system instructions into `messages[0].content[0]`.
 pub const CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE: &str = "Codebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.";
 
 static ID_SYSTEM_REMINDER_OPEN_RE: LazyLock<Regex> =
@@ -39,7 +34,6 @@ pub enum IrError {
     },
 }
 
-/// Prompt cache TTL (`5m`, `1h`, or `Omitted` for bare `{"type":"ephemeral"}`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum CacheTtl {
     #[serde(rename = "5m")]
@@ -47,7 +41,7 @@ pub enum CacheTtl {
     #[default]
     #[serde(rename = "1h")]
     OneHour,
-    /// Bare `{"type":"ephemeral"}` without an explicit `ttl` field: inherits slot/route default TTL.
+    /// Bare `{"type":"ephemeral"}` without explicit `ttl`; inherits slot/route default.
     #[serde(rename = "ephemeral")]
     Omitted,
 }
@@ -60,9 +54,6 @@ impl CacheTtl {
         }
     }
 
-    /// Resolves this breakpoint TTL against the effective route/slot default TTL:
-    /// explicit `5m` stays `5m`; `default_ttl == FiveMin` caps all breakpoints to `5m`;
-    /// omitted TTL (`CacheTtl::Omitted`) inherits `default_ttl` (`1h` when allowed).
     pub fn resolve_with_default(self, default_ttl: Self) -> Self {
         let fallback = match default_ttl {
             Self::FiveMin => Self::FiveMin,
@@ -80,12 +71,9 @@ impl CacheTtl {
     }
 }
 
-/// Structured Anthropic-style `cache_control` metadata attached to directives, blocks, or tools.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CacheControlMark {
     pub ttl: Option<CacheTtl>,
-    /// Optional cache scope (e.g. `"global"`). Only official top-level `system` blocks may
-    /// retain `"global"`; relocated/non-top blocks have `"global"` stripped in `after_parse` (#3084).
     pub scope: Option<CompactString>,
 }
 
@@ -118,22 +106,15 @@ impl CacheControlMark {
     }
 }
 
-/// Specific official harness boilerplate classification so `CcNativeBuilder` and
-/// `GeminiWafPreSanitizer` can strip exact templates without false positives.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OfficialHarnessKind {
-    /// CC `system[0..3]` fixed billing header / SDK identity / `# Harness` / model guidance.
     TopSystemBoilerplate,
-    /// CC `2.1.337` `messages[1]` (`role: "system"`) `# Environment` block.
     OfficialEnvBlock,
-    /// CC `messages[0]` official commit/PR attribution block.
     OfficialAttributionBlock,
-    /// Antigravity CLI `<identity> You are Antigravity...` prompt block.
     AgyCliIdentity,
 }
 
-/// Provenance of a flattened system or developer directive.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DirectiveOrigin {
@@ -142,7 +123,6 @@ pub enum DirectiveOrigin {
     MidTurnContext,
 }
 
-/// Original wire role of a system directive (`system` vs `developer`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DirectiveRole {
@@ -151,35 +131,24 @@ pub enum DirectiveRole {
     Developer,
 }
 
-/// Anchored position of a `SystemDirective` relative to `NormalizedFlatRequest::items`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DirectivePos {
-    /// Appears before the first `Assistant` turn (eligible for top-level / `messages[0]` placement).
     #[default]
     Leading,
-    /// Appears mid-conversation immediately after `items[idx]` (never hoisted to leading prefix).
     AfterItem(usize),
 }
 
-/// Wrapper envelope observed on an inbound reminder/system directive (CC `2.1.337` compatible).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReminderWrapper {
     #[default]
     Plain,
-    /// Classic `<system-reminder>...</system-reminder>`.
     BareSystemReminder,
-    /// CC `2.1.337` paired hex ID `<system-reminder id="<16..32hex>">...</system-reminder id="<same>">`.
     IdSystemReminder(String),
 }
 
 impl ReminderWrapper {
-    /// Detects whether `raw` is already wrapped in `<system-reminder>` or
-    /// `<system-reminder id="<16..32hex>">...</system-reminder id="<same>">` and returns
-    /// `(detected_wrapper, inner_text)`.
-    ///
-    /// Preserves idempotency so wrapped blocks are never double-wrapped.
     pub fn detect_and_unwrap(raw: &str) -> (Self, &str) {
         let trimmed = raw.trim();
         if let Some(body_after_open) = trimmed.strip_prefix("<system-reminder>") {
@@ -211,8 +180,6 @@ impl ReminderWrapper {
         (Self::Plain, raw)
     }
 
-    /// Finds the byte offset right after a leading balanced `<system-reminder...>` envelope
-    /// (allowing arbitrary valid nested `<system-reminder>` tags inside).
     pub fn find_leading_balanced_reminder_end(s: &str) -> Option<usize> {
         let trimmed_start = s.trim_start();
         let ws_len = s.len() - trimmed_start.len();
@@ -267,9 +234,6 @@ impl ReminderWrapper {
         None
     }
 
-    /// Idempotently renders `text` into a `<system-reminder>` envelope.
-    /// If `text` itself already carries one or more balanced `<system-reminder>` envelopes,
-    /// `text` is returned verbatim without double-wrapping.
     pub fn wrap_idempotent(&self, text: &str, include_override_preamble: bool) -> String {
         let (existing_in_text, _) = Self::detect_and_unwrap(text);
         if existing_in_text != Self::Plain || is_balanced_multi_reminder_sequence(text) {
@@ -292,9 +256,6 @@ impl ReminderWrapper {
         }
     }
 
-    /// Wraps third-party `CustomSystem` / `MidTurnContext` instructions in a canonical bare
-    /// `<system-reminder>` tag (never synthesizing a random `id=`), aligning with CC `2.1.337`
-    /// `CLAUDE.md` capture (`root-cwd-turn1.json:124`) and preserving `cli-replay` fingerprint parity.
     pub fn wrap_bare_idempotent(text: &str, include_override_preamble: bool) -> String {
         Self::BareSystemReminder.wrap_idempotent(text, include_override_preamble)
     }
@@ -355,7 +316,6 @@ fn is_balanced_multi_reminder_sequence(raw: &str) -> bool {
     count >= 1
 }
 
-/// CC `2.1.337` per-turn control metadata (`per-turn-control-2026-07-01` / `clear_at`).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TurnControls {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -371,15 +331,12 @@ impl TurnControls {
         self.output_config.is_some() || self.clear_at.is_some() || self.cache_control.is_some()
     }
 
-    /// C3 invariant helper: a mid-conversation `role: "system"` turn with empty text and
-    /// `output_config` only is a pure control turn exempt from `user -> system -> user`
-    /// sandwich rejection.
+    /// Pure control turn (empty text + `output_config`), exempt from `user -> system -> user` rejection.
     pub fn is_pure_output_control(&self, directive_text: &str) -> bool {
         directive_text.trim().is_empty() && self.output_config.is_some()
     }
 }
 
-/// Flattened system/developer instruction entry.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SystemDirective {
     pub origin: DirectiveOrigin,
@@ -424,8 +381,6 @@ impl SystemDirective {
     }
 }
 
-/// Strict two-sided conversation role in `NormalizedFlatRequest::items`
-/// (`system`/`developer` live in `directives`; `ToolResult` always belongs to `User`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FlatRole {
@@ -434,7 +389,6 @@ pub enum FlatRole {
     Assistant,
 }
 
-/// Upstream vendor protocol that issued a cryptographic signature or sealed reasoning blob.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VendorProto {
@@ -444,8 +398,6 @@ pub enum VendorProto {
     Gemini,
 }
 
-/// Vendor signature attached to `Thinking`, `Text`, or `ToolCall` (`thoughtSignature`).
-/// Immutable across text sanitizers; stripped when switching to a foreign account/vendor.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct VendorSignature {
     pub proto: VendorProto,
@@ -479,7 +431,6 @@ impl VendorSignature {
     }
 }
 
-/// Tamper-evident vendor-sealed reasoning or state payload. Never scanned or mutated by text visitors.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SealedBlob {
@@ -492,8 +443,7 @@ pub enum SealedBlob {
         encrypted_content: String,
         summary: Vec<String>,
     },
-    /// Stream-only reservation for a Responses callback item (video or tool search). The final
-    /// item is carried as `Opaque(OpenAiResponses)`, just like its subsequent replay.
+    /// Stream-only reservation; the finalized item arrives as `Opaque(OpenAiResponses)`.
     #[serde(alias = "responses_video_item_added")]
     ResponsesCallbackItemAdded {
         item: Value,
@@ -533,7 +483,6 @@ pub fn is_remote_http_url_str(url: &str) -> bool {
             .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
 }
 
-/// Returns `true` when `url` uses Codex/ChatGPT's native `sediment://` image asset URI scheme.
 #[inline]
 pub fn is_sediment_uri_str(url: &str) -> bool {
     let trimmed = url.trim();
@@ -590,7 +539,6 @@ impl MediaSource {
     }
 }
 
-/// Classifies a MIME type into a [`MediaKind`] (`image/*`, `audio/*`, `video/*`, else document).
 pub fn media_kind_from_mime(mime: &str) -> MediaKind {
     let lower = mime.trim();
     let starts = |p: &str| {
@@ -609,8 +557,6 @@ pub fn media_kind_from_mime(mime: &str) -> MediaKind {
     }
 }
 
-/// Infers `(kind, mime)` for audio/video file names or URL paths by extension
-/// (query/fragment stripped). Returns `None` for every other extension.
 pub fn audio_video_mime_from_name(name: &str) -> Option<(MediaKind, &'static str)> {
     let path = name.split(['?', '#']).next().unwrap_or(name);
     let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
@@ -637,8 +583,6 @@ pub fn audio_video_mime_from_name(name: &str) -> Option<(MediaKind, &'static str
     Some((media_kind_from_mime(mime), mime))
 }
 
-/// Canonical Codex / Responses `input_audio` MIME (the five forms accepted by the official
-/// Codex `utils/audio` `canonical_audio_mime`). `None` means Responses cannot ingest it inline.
 pub fn canonical_codex_audio_mime(mime: &str) -> Option<&'static str> {
     let m = mime
         .split(';')
@@ -657,7 +601,6 @@ pub fn canonical_codex_audio_mime(mime: &str) -> Option<&'static str> {
     }
 }
 
-/// Normalizes an audio MIME / OpenAI `format` token onto the Gemini-supported audio MIME set.
 pub fn normalize_gemini_audio_mime(raw: &str) -> CompactString {
     let m = raw
         .split(';')
@@ -680,7 +623,6 @@ pub fn normalize_gemini_audio_mime(raw: &str) -> CompactString {
     CompactString::const_new(canon)
 }
 
-/// Normalizes a video MIME / extension token onto the Gemini-supported video MIME set.
 pub fn normalize_gemini_video_mime(raw: &str) -> CompactString {
     let m = raw
         .split(';')
@@ -705,8 +647,6 @@ pub fn normalize_gemini_video_mime(raw: &str) -> CompactString {
     CompactString::const_new(canon)
 }
 
-/// Multi-tenant LFI guard: `true` for `file:` URIs and bare filesystem paths (absolute,
-/// relative, home, or Windows drive / UNC). The server never reads such references from disk.
 pub fn is_local_file_reference(raw: &str) -> bool {
     let s = raw.trim();
     if s.is_empty() {
@@ -727,7 +667,6 @@ pub fn is_local_file_reference(raw: &str) -> bool {
             && matches!(b[2], b'\\' | b'/'))
 }
 
-/// Gemini Part-level `videoMetadata` (`startOffset` / `endOffset` Duration strings + `fps`).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FlatVideoMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -736,16 +675,41 @@ pub struct FlatVideoMetadata {
     pub end_offset: Option<CompactString>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fps: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_layers: Option<Vec<CompactString>>,
 }
 
 impl FlatVideoMetadata {
     pub fn is_empty(&self) -> bool {
-        self.start_offset.is_none() && self.end_offset.is_none() && self.fps.is_none()
+        self.start_offset.is_none()
+            && self.end_offset.is_none()
+            && self.fps.is_none()
+            && self.content_layers.is_none()
     }
 }
 
-/// Isolated multimodal asset (`Image` / `Document` / `Audio` / `Video`).
-/// Physically separated from `String` text blocks so base64/URLs are never touched by regexes.
+/// Keep unset fields `None` so upstream defaults are never synthesized here.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FlatMediaOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_metadata: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spreadsheet_metadata: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_metadata: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_processing: Option<Value>,
+}
+
+impl FlatMediaOptions {
+    pub fn is_empty(&self) -> bool {
+        self.document_metadata.is_none()
+            && self.spreadsheet_metadata.is_none()
+            && self.audio_metadata.is_none()
+            && self.media_processing.is_none()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FlatMedia {
     pub kind: MediaKind,
@@ -757,15 +721,14 @@ pub struct FlatMedia {
     pub context: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub citations: Option<Value>,
-    /// Gemini Part-level `videoMetadata` (clip offsets / sampling fps), carried losslessly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_metadata: Option<FlatVideoMetadata>,
-    /// Gemini Part-level `mediaResolution` (string enum or `{level}` object), carried verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_resolution: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_options: Option<FlatMediaOptions>,
 }
 
-/// Non-text inline tool protocol operations (CC `2.1.337` `tool_addition` / `tool_removal` / `tool_reference`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum InlineToolOp {
@@ -782,7 +745,6 @@ pub enum InlineToolOp {
     },
 }
 
-/// Atomic block inside a [`FlatItem`] (single-level enum, zero recursive message AST).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FlatBlock {
@@ -790,7 +752,6 @@ pub enum FlatBlock {
         text: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         signature: Option<VendorSignature>,
-        /// Optional OpenAI Responses assistant message phase (e.g. `"commentary"` or `"final_answer"`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         phase: Option<CompactString>,
     },
@@ -834,8 +795,6 @@ impl FlatBlock {
         }
     }
 
-    /// True if this block contains non-mutable binary/cryptographic/protocol state
-    /// that must never be modified by text sanitizers (Invariant 5).
     pub fn has_readonly_asset(&self) -> bool {
         match self {
             Self::Media(_) | Self::InlineToolOp(_) => true,
@@ -851,7 +810,6 @@ impl FlatBlock {
     }
 }
 
-/// Checks if `text` (trimmed) is an entire CC `2.1.337` `<pasted_content id="xxxx">...</pasted_content>` block.
 pub fn is_pure_pasted_content_block(text: &str) -> bool {
     let trimmed = text.trim();
     if !trimmed.starts_with("<pasted_content") {
@@ -862,7 +820,6 @@ pub fn is_pure_pasted_content_block(text: &str) -> bool {
         .is_some_and(|m| m.start() == 0 && m.end() == trimmed.len())
 }
 
-/// Single linear conversation element in [`NormalizedFlatRequest::items`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FlatItem {
     pub turn_index: u32,
@@ -872,11 +829,7 @@ pub struct FlatItem {
     pub cache_ttl: Option<CacheTtl>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_scope: Option<CompactString>,
-    /// True when this block originated from system context / `<system-reminder>` so
-    /// `# userEmail` purification stays strictly scoped (`c09a05fc2`).
     pub is_system_context: bool,
-    /// Set by `after_parse()` when block carries protected media, sealed blobs, signatures,
-    /// or pure `<pasted_content id="xxxx">` payload (Invariant 5).
     #[serde(default)]
     pub readonly_protected: bool,
 }
@@ -909,7 +862,6 @@ impl FlatItem {
     }
 }
 
-/// Normalized tool definition (`input_schema` is locked against text-visitor mutation).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FlatToolDef {
     pub name: String,
@@ -921,24 +873,14 @@ pub struct FlatToolDef {
     pub cache_ttl: Option<CacheTtl>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_scope: Option<CompactString>,
-    /// True when the tool is an OpenAI freeform custom tool (`{"type": "custom", ...}`).
-    /// Non-Responses upstreams still see the synthesized `{"input": string}` `input_schema`,
-    /// while Responses builders preserve `"type": "custom"` (and optional `"format"` grammar).
     #[serde(default, skip_serializing_if = "is_false")]
     pub custom_tool: bool,
-    /// Optional OpenAI Responses tool namespace (e.g. `"collaboration"` from
-    /// `{"type": "namespace", "name": "collaboration", "tools": [...]}`).
-    /// `name` stays qualified (`"collaboration__spawn_agent"`) so non-Responses protocols
-    /// keep unique flat tool names unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<CompactString>,
-    /// Unqualified wire name inside [`Self::namespace`] (e.g. `"spawn_agent"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace_raw_name: Option<String>,
-    /// Optional description from the enclosing `{"type": "namespace", ...}` wrapper.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace_description: Option<String>,
-    /// Present for Anthropic/OpenAI built-in server tools (e.g. `web_search_20250305`).
     pub server_tool_type: Option<CompactString>,
     pub raw_server_spec: Option<Value>,
 }
@@ -947,8 +889,6 @@ fn is_false(flag: &bool) -> bool {
     !*flag
 }
 
-/// Unwraps the freeform string payload from a normalized `custom_tool_call` `args_json`
-/// (`{"input": "<raw>"}`), preserving non-wrapped payloads without loss.
 pub fn extract_custom_tool_raw_input(args_json: &str) -> String {
     let trimmed = args_json.trim();
     if trimmed.is_empty() || trimmed == "{}" {
@@ -1030,7 +970,6 @@ pub enum ThinkingMode {
     },
 }
 
-/// Unified SSOT effort-to-budget mapping shared across all 4 protocol builders.
 pub fn effort_to_budget_tokens(effort: &str) -> Option<u32> {
     match effort.trim().to_ascii_lowercase().as_str() {
         "minimal" | "min" => Some(1_024),
@@ -1042,9 +981,6 @@ pub fn effort_to_budget_tokens(effort: &str) -> Option<u32> {
     }
 }
 
-/// Protocol-neutral generation parameters.
-/// Note (C2): `OpenAiApiDirectBuilder` preserves `temperature`/`max_tokens`, whereas
-/// `CodexOAuthBuilder` omits them during Step 4 struct filling without mutating `NormalizedFlatRequest`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GenerationParams {
     pub max_tokens: Option<u32>,
@@ -1054,15 +990,12 @@ pub struct GenerationParams {
     pub stop_sequences: Vec<String>,
     pub effort: Option<CompactString>,
     pub thinking: ThinkingMode,
-    /// Anthropic `thinking.block_binding` control (requires `thinking-binding-controls-2026-08-01` beta).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_block_binding: Option<CompactString>,
     pub parallel_tool_calls: Option<bool>,
     pub response_format: Option<Value>,
-    /// Anthropic `speed` parameter (`"fast"` | `"standard"`), separated from OpenAI `service_tier`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<CompactString>,
-    /// OpenAI `service_tier` (`"priority"` | `"auto"` | `"default"` | `"flex"`).
     pub service_tier: Option<CompactString>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frequency_penalty: Option<f64>,
@@ -1079,7 +1012,6 @@ pub struct ProtocolSemantics {
     pub is_count_tokens: bool,
 }
 
-/// Isolated platform-specific passthrough slots (never mixed into core `items` semantics).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PlatformPassthrough {
     pub anthropic_metadata: Option<Value>,
@@ -1093,39 +1025,22 @@ pub struct PlatformPassthrough {
     pub gemini_google_tools: Vec<Value>,
     pub gemini_safety_settings: Option<Value>,
     pub safeguards: Option<Value>,
-    /// Call IDs observed as inbound `custom_tool_call` / `custom_tool_call_output` (or Chat
-    /// `type: "custom"` tool_calls) so Responses history builders preserve custom call framing.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub custom_tool_call_ids: BTreeSet<String>,
-    /// Tool names declared as `"type": "custom"` or observed in `custom_tool_call` history.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub custom_tool_names: BTreeSet<String>,
-    /// Qualified tool name (`"collaboration__spawn_agent"`) -> `(namespace, raw_name)` observed
-    /// in `tools` or inbound `function_call` / `custom_tool_call` history, so Responses
-    /// outbound history and downstream encoders restore `name` + `namespace` even on
-    /// toolless continuation turns.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub namespaced_tools: BTreeMap<String, (CompactString, String)>,
-    /// Inbound `function_call.encrypted_function_args` by `call_id`: the parameters whose value in
-    /// `args_json` is ciphertext only the issuing Codex account may receive. An empty list says all
-    /// of them are plain text, which a call without an entry leaves open.
+    /// Empty list means all args are plaintext; an absent key leaves it unknown.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sealed_tool_args: BTreeMap<String, Vec<String>>,
-    /// True when an OpenAI Responses request explicitly declared a top-level `tools` array
-    /// (even if empty `[]`), distinguishing full replacement from `input[].additional_tools`
-    /// incremental additions during `previous_response_id` expansion.
     #[serde(default, skip_serializing_if = "is_false")]
     pub responses_explicit_tools: bool,
-    /// True when `PreviousResponseStore::expand_into_request` locally materialized a
-    /// `previous_response_id` turn into flat IR, so downstream native Responses builders must
-    /// emit the expanded IR rather than passing the unexpanded raw inbound JSON through.
     #[serde(default, skip_serializing_if = "is_false")]
     pub responses_prev_expanded: bool,
     pub extra_fields: BTreeMap<String, Value>,
 }
 
-/// Step 2 immutable normalized flat request (parsed once per request, wrapped in `Arc`
-/// and shared read-only across all failover attempts).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NormalizedFlatRequest {
     pub facts: RoutingFacts,
@@ -1151,16 +1066,13 @@ impl NormalizedFlatRequest {
         }
     }
 
-    /// Index of the first `FlatRole::Assistant` item, if any.
     pub fn first_assistant_index(&self) -> Option<usize> {
         self.items
             .iter()
             .position(|item| item.role == FlatRole::Assistant)
     }
 
-    /// C3 helper: returns the first non-`is_system_context` `User` text in the leading turn
-    /// for computing CC `2.1.337` `system[0]` `fp3` (`[4, 7, 20]` byte fingerprint),
-    /// ensuring prepended `<system-reminder>` blocks are never sampled.
+    /// Skips `is_system_context` items so prepended `<system-reminder>` blocks are never sampled.
     pub fn first_real_user_text_for_fp3(&self) -> Option<&str> {
         let bound = self.first_assistant_index().unwrap_or(self.items.len());
         for item in &self.items[..bound] {
@@ -1173,8 +1085,6 @@ impl NormalizedFlatRequest {
         None
     }
 
-    /// Client-facing names of freeform custom tools (`{"type": "custom", ...}`) declared on
-    /// `tools` or observed in inbound `custom_tool_call` history.
     pub fn effective_custom_tool_names(&self) -> BTreeSet<String> {
         let mut out = self.passthrough.custom_tool_names.clone();
         for tool in &self.tools {
@@ -1185,8 +1095,6 @@ impl NormalizedFlatRequest {
         out
     }
 
-    /// Qualified client tool name -> `(namespace, raw_name)` for namespaced tools declared on
-    /// `tools` or observed in inbound `function_call` / `custom_tool_call` history.
     pub fn effective_namespaced_tools(&self) -> BTreeMap<String, (CompactString, String)> {
         let mut out = self.passthrough.namespaced_tools.clone();
         for tool in &self.tools {

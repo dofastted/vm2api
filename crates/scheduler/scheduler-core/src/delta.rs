@@ -1,10 +1,4 @@
-//! Deduplicating dirty-delta ring for Node single-writer persistence (`/persistence/drain`).
-//!
-//! Guarantees:
-//! - Multiple updates to the same sticky/penalty key coalesce into one latest delta.
-//! - Failed DB writes (missing `ack_batch_id`) keep un-ACKed deltas for retry.
-//! - Mutations arriving AFTER a drain snapshot carry a newer `rev` and are NOT erased
-//!   when the earlier `batch_id` is ACKed.
+//! Mutations arriving after a drain carry a newer `rev` and must not be erased when an older batch is ACKed.
 
 use compact_str::CompactString;
 use parking_lot::Mutex;
@@ -229,7 +223,6 @@ impl DirtyDeltaRing {
         );
     }
 
-    /// Acknowledge an optional previous `ack_batch_id` and optionally drain up to `max_items`.
     pub fn drain(
         &self,
         max_items: usize,
@@ -320,8 +313,7 @@ impl DirtyDeltaRing {
             taken += 1;
         }
 
-        // Drain earlier operations first even if the limit splits two aliases
-        // across batches. Retain the original revision across the DTO split.
+        // Drain earlier ops first even when max_items splits aliases across batches; retain original `rev`.
         let mut penalties: Vec<_> = g.penalties.iter().collect();
         penalties.sort_unstable_by_key(|(_, v)| v.rev);
         let mut penalty_revisions = Vec::new();
@@ -390,7 +382,6 @@ impl DirtyDeltaRing {
         } else {
             g.next_batch_id += 1;
             let bid = g.next_batch_id;
-            // Keep bounded inflight batch history in case old callers crashed without ACK.
             if g.inflight_batches.len() > 64 {
                 if let Some(&oldest_bid) = g.inflight_batches.keys().min() {
                     g.inflight_batches.remove(&oldest_bid);

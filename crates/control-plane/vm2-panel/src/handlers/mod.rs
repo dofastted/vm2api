@@ -1,6 +1,3 @@
-//! Implemented endpoint handlers. Each group adds its `(method, path) -> MethodRouter` pairs to
-//! [`registry`]; anything listed in the route table without an entry here answers 501.
-
 pub mod analytics;
 pub mod auth;
 pub mod backups;
@@ -28,6 +25,7 @@ pub mod request_logs;
 pub mod risk;
 pub mod scheduler_pools;
 pub mod settings;
+pub mod siwc_terms;
 pub mod slots;
 pub mod statistics;
 pub mod streams;
@@ -42,35 +40,27 @@ use crate::routes::spec::Method;
 use crate::state::PanelState;
 use axum::routing::MethodRouter;
 
-/// Per-request facts captured by the gate before routing (request extension).
 #[derive(Clone, Debug)]
 pub struct RequestMeta {
     pub method: String,
-    /// Request target exactly as received (`req.url`).
     pub raw_url: String,
-    /// WHATWG-normalized pathname (`url.pathname`), what routing and the ACL see.
     pub path: String,
-    /// `url.search` (`?...` or empty).
     pub search: String,
     pub headers: NodeHeaders,
     pub remote_addr: Option<String>,
-    /// TLS terminated in this process (`req.socket.encrypted`).
     pub encrypted: bool,
 }
 
 impl RequestMeta {
-    /// `clientIp(req)`.
     pub fn client_ip(&self) -> String {
         crate::origin::client_ip(&self.headers, self.remote_addr.as_deref())
     }
 
-    /// `sameOriginPost(req, cfg.base_url)`.
     pub fn same_origin_post(&self, base_url: Option<&str>) -> bool {
         crate::origin::same_origin_post(&self.headers, self.encrypted, base_url)
     }
 }
 
-/// Handlers keyed by `(method, path pattern)` exactly as written in the route table.
 pub fn registry() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     let mut out = Vec::new();
     out.extend(auth::handlers());
@@ -93,6 +83,7 @@ pub fn registry() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     out.extend(risk::handlers());
     out.extend(backups::handlers());
     out.extend(settings::handlers());
+    out.extend(siwc_terms::handlers());
     out.extend(vm_pools::handlers());
     out.extend(proxies::handlers());
     out.extend(cluster::handlers());

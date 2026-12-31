@@ -1,18 +1,3 @@
-//! Direct Upstream API Builders (`AnthropicApiDirectBuilder`, `OpenAiApiDirectBuilder`,
-//! `GeminiApiDirectBuilder`) and `OpenAiChatUpstreamEventDecoder` — replacing Go `bin/kin-api-kernel`
-//! in Phase 4.
-//!
-//! C2 & C4 compliance:
-//! - Preserves caller `system` instructions without injecting CC `2.1.337` 4-block templates or
-//!   Gemini WAF v2 identity replacements.
-//! - [`OpenAiApiDirectBuilder`] is physically distinct from [`crate::codex_oauth::CodexOAuthBuilder`]:
-//!   it preserves `temperature`, `top_p`, `max_tokens`, `max_output_tokens`, `response_format`,
-//!   `store`, and `stream` verbatim, and supports both `/v1/chat/completions` (enforcing `#22`
-//!   Iron Rule 4 `role:"tool"` split & no empty trailing `user`) and `/v1/responses` wire modes.
-//! - [`OpenAiChatUpstreamEventDecoder`] decodes OpenAI Chat Completions SSE (`data: {...}` &
-//!   `data: [DONE]`), extracting `reasoning_content`, code-fence-protected `<think>...</think>`
-//!   blocks, concurrent indexed `tool_calls`, and uncached `PromptTokens` usage (`#22` Iron Rule 6).
-
 use crate::codex_oauth::{
     build_codex_function_tools, build_responses_instructions_and_input_for_slot,
     build_responses_text_config, build_responses_tool_choice, flat_ciphertext_items,
@@ -46,10 +31,6 @@ const BETA_STRUCTURED_OUTPUTS: &str = "structured-outputs-2025-12-15";
 const BETA_ADVANCED_TOOL_USE: &str = "advanced-tool-use-2025-11-20";
 const BETA_TASK_BUDGETS: &str = "task-budgets-2026-03-13";
 
-/// Resolve Anthropic sampling parameters (`temperature`, `top_p`, `top_k`) aligned with
-/// `gateway_proto::body_prep::align_sampling_with_thinking_in_place` (SSOT):
-/// extended thinking (`enabled` / `adaptive` / `between_tools`) rejects custom `temperature`,
-/// `top_p < 0.95`, and `top_k`, so all three are stripped (`None`) when `thinking_active`.
 pub(crate) fn resolve_anthropic_sampling(
     params: &gateway_ir::GenerationParams,
     thinking_active: bool,
@@ -77,9 +58,7 @@ pub(crate) fn is_anthropic_thinking_active(thinking: Option<&Value>) -> bool {
         })
 }
 
-/// Anthropic's `clear_thinking_20251015` context-management strategy is only accepted when
-/// `thinking.type` is `"enabled"` or `"adaptive"` (rejected alongside `disabled`, omitted
-/// `thinking`, or `"between_tools"`).
+/// Anthropic accepts `clear_thinking_20251015` only when `thinking.type` is `"enabled"` or `"adaptive"`.
 pub(crate) fn is_anthropic_clear_thinking_supported(thinking: Option<&Value>) -> bool {
     thinking
         .and_then(|t| t.get("type"))
@@ -106,9 +85,6 @@ fn strip_clear_thinking_edits(context_management: &mut Option<Value>) {
     }
 }
 
-/// Resolves the target upstream model using `SlotContext::model_override`, builder `model_map`,
-/// or `passthrough.extra_fields["model_map"]` (supporting exact, case-insensitive, bare-slug, and
-/// `"*"` wildcard mappings).
 pub fn resolve_api_direct_model(
     draft: &AttemptDraft,
     ctx: &SlotContext,
@@ -214,10 +190,6 @@ fn lookup_model_in_json_map(raw: &str, map: &Map<String, Value>) -> Option<Strin
         .map(|v| v.trim().to_owned())
 }
 
-// ============================================================================
-// 1. Anthropic API-Direct (`AnthropicApiDirectBuilder`)
-// ============================================================================
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AnthropicApiDirectPayload {
     pub model: String,
@@ -251,9 +223,6 @@ pub struct AnthropicApiDirectPayload {
 #[derive(Clone, Debug, Default)]
 pub struct AnthropicApiDirectBuilder {
     pub model_map: BTreeMap<String, String>,
-    /// Optional resolved & conversation-pinned prompt cache TTL (`x-kin-cache-ttl` -> body ->
-    /// `routing.compatibility.cache_ttl` -> `1h`). When `Some(CacheTtl::FiveMin)`, caps `1h`
-    /// breakpoints to `5m`; when `fill_missing_cache_ttl` is true, fills omitted top-level TTL.
     pub cache_ttl: Option<CacheTtl>,
     pub fill_missing_cache_ttl: bool,
 }
@@ -299,12 +268,9 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
         };
         let mut cache_budget_used = 0usize;
 
-        // 1) Tools (normalizing root schema unions, capping total `cache_control <= 4`, zero `scope: "global"`)
         let mut tools = build_anthropic_direct_tools(draft, &mut cache_budget_used)?;
         let has_tools = tools.as_ref().is_some_and(|t| !t.is_empty());
 
-        // 2) Top-level `system` (preserves caller custom system verbatim; never injects CC 4-block
-        //    templates or `<system-reminder>` override preambles, C4)
         let mut mid_turn_dirs: HashMap<usize, Vec<&SystemDirective>> = HashMap::new();
         let mut system_blocks: Vec<Value> = Vec::new();
         for dir in draft.directives() {
@@ -352,14 +318,9 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
         }
         let mut system = (!system_blocks.is_empty()).then_some(system_blocks);
 
-        // 3) Messages (strictly alternating `user` / `assistant`, `tool_result` first in `user`,
-        //    trailing-assistant prefill guard when `semantics.last_is_turn`)
         let mut messages =
             build_anthropic_direct_messages(draft, ctx, &mid_turn_dirs, &mut cache_budget_used);
 
-        // 3b) Preserve CC 2.1.328+ top-level automatic `body.cache_control` within the global
-        //     `<= 4` breakpoint budget and enforce monotonic TTL / sticky-beta capping across
-        //     `tools -> system -> messages -> top-level`.
         let allow_extended_ttl = !ctx
             .sticky_rejected_betas
             .iter()
@@ -395,7 +356,6 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
             .map(|b| b.to_ascii_lowercase())
             .collect();
 
-        // Auto-add `compact_20260112` edit when compaction history is present & beta is active.
         let has_compaction_history = draft.items().iter().any(|item| {
             matches!(
                 &item.block,
@@ -425,9 +385,7 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
             }
         }
 
-        // 4) Thinking & generation parameters
-        // When caller explicitly specifies forced `tool_choice` (`any` or `tool`), prioritize
-        // preserving `tool_choice` and automatically disable conflicting extended thinking.
+        // When caller forces `tool_choice` (`any` or `tool`), preserve it by disabling conflicting thinking.
         let has_unsigned_open_loop =
             crate::cc_native::has_assistant_without_signed_thinking_in_open_loop(draft, ctx);
         let has_unsigned_thinking_block =
@@ -459,8 +417,7 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
         if max_tokens == 0 {
             max_tokens = DEFAULT_ANTHROPIC_DIRECT_MAX_TOKENS;
         }
-        // Raising a small request before resolving thinking could suppress the
-        // existing 4096-token allowance. Apply the floor to the resolved value.
+        // Apply output floor after resolving thinking so a raised budget never suppresses the 4096 allowance.
         max_tokens = max_tokens.max(draft.anthropic_output_floor.unwrap_or_default());
 
         let output_config = build_anthropic_direct_output_config(draft);
@@ -1001,7 +958,7 @@ fn resolve_anthropic_direct_thinking_and_max_tokens(
         .max_tokens
         .unwrap_or(DEFAULT_ANTHROPIC_DIRECT_MAX_TOKENS)
         .max(1);
-    // Resolve after endpoint model mapping, so aliases receive the target's thinking policy.
+    // Resolve after endpoint model mapping so aliases receive the target's thinking policy.
     let mut mode = &draft.params().thinking;
     let adaptive;
     if gateway_proto::is_claude_56_model_id(&model_lower)
@@ -1412,8 +1369,6 @@ fn build_anthropic_direct_messages(
         }
     }
 
-    // Ensure every `user` message places `tool_result` blocks first, and every `assistant`
-    // message places `thinking`/`redacted_thinking` blocks first.
     for (role, blocks) in &mut out_messages {
         match role {
             FlatRole::User => {
@@ -1422,9 +1377,7 @@ fn build_anthropic_direct_messages(
                 });
             }
             FlatRole::Assistant => {
-                // Only promote thinking blocks when the message does not already start with
-                // `thinking`, `redacted_thinking`, or `compaction` — preserving interleaved
-                // thinking block order (`thinking -> tool_use -> thinking -> text`).
+                // Only promote thinking blocks if not already leading with thinking/compaction, preserving interleaved order.
                 let already_starts_with_thinking_or_compaction = blocks.first().is_some_and(|b| {
                     matches!(
                         b.get("type").and_then(Value::as_str),
@@ -1443,7 +1396,6 @@ fn build_anthropic_direct_messages(
         }
     }
 
-    // Ensure first message is `user` (`messages[0].role != "assistant"`).
     if out_messages
         .first()
         .is_none_or(|(role, _)| *role != FlatRole::User)
@@ -1454,8 +1406,7 @@ fn build_anthropic_direct_messages(
         );
     }
 
-    // Invariant 3: Prevent accidental Anthropic continuation prefill when inbound was OpenAI
-    // Chat/Responses (`last_is_turn == true`) and conversation ended on an `assistant` turn.
+    // Prevent accidental Anthropic continuation prefill when inbound ended on an `assistant` turn (`last_is_turn`).
     if draft.semantics().last_is_turn
         && out_messages
             .last()
@@ -1704,10 +1655,6 @@ fn flat_media_to_anthropic_block(media: &FlatMedia) -> Option<Map<String, Value>
     }
 }
 
-// ============================================================================
-// 2. OpenAI API-Direct (`OpenAiApiDirectBuilder` — ChatCompletions & Responses, C2)
-// ============================================================================
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum OpenAiDirectWireMode {
     #[default]
@@ -1726,8 +1673,6 @@ fn prompt_cache_key_for_slot(draft: &AttemptDraft, ctx: &SlotContext) -> Option<
     Some(key.clone())
 }
 
-/// Extended standard OpenAI `/v1/responses` payload carrying `store`, structured output `text`,
-/// and session fields while preserving full C2 parameter fidelity.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OpenAiStandardResponsesPayload {
     pub model: String,
@@ -2114,8 +2059,7 @@ fn normalize_openai_chat_response_format(rf: &Value) -> Option<Value> {
     match ty {
         "json_object" => Some(json!({ "type": "json_object" })),
         "text" => Some(json!({ "type": "text" })),
-        // Gemini `text/x.enum` (`{"type":"enum","values":[...]}`) is not valid for OpenAI Chat
-        // `response_format`; enforced via system prompt directive in `build_openai_chat_messages`.
+        // OpenAI Chat rejects `type: "enum"` in `response_format`; enforced via system prompt directive instead.
         "enum" => None,
         "json_schema" => {
             if obj.get("json_schema").is_some_and(Value::is_object) {
@@ -2226,14 +2170,6 @@ fn build_openai_chat_tool_choice(draft: &AttemptDraft, has_tools: bool) -> Optio
     }
 }
 
-/// Builds OpenAI Chat Completions `messages[]`, enforcing `#22` Iron Rule 4:
-/// 1. `Leading` directives emit as `role: "system" | "developer"`.
-/// 2. When a `User` turn carries both `ToolResult` and `Text`/`Media`, independent `role: "tool"`
-///    messages (`tool_call_id` + non-null string `content`, zero extra `name`) are emitted FIRST,
-///    followed by the remaining `role: "user"` message (with any `ToolResult` image attachments
-///    promoted into that `user` message).
-/// 3. When a `User` turn carries ONLY `ToolResult`(s) and no remaining text/attachments, NO
-///    trailing empty `role: "user"` message is emitted!
 fn build_openai_chat_messages(draft: &AttemptDraft) -> Vec<Value> {
     let mut messages: Vec<Value> = Vec::with_capacity(draft.items().len() + 2);
     let mut after_item_dirs: HashMap<usize, Vec<&SystemDirective>> = HashMap::new();
@@ -2293,9 +2229,7 @@ fn build_openai_chat_messages(draft: &AttemptDraft) -> Vec<Value> {
 
     let items = draft.items();
     let mut cursor = 0usize;
-    // Mid-turn directives landing right after an Assistant `tool_calls` message must wait until
-    // after the answering `role: "tool"` messages so strict Chat upstreams never see a system
-    // message wedged between `tool_calls` and `tool`!
+    // Hold mid-turn directives until after answering `role: "tool"` messages so none wedge between `tool_calls` and `tool`.
     let mut deferred_mid_dirs: Vec<&SystemDirective> = Vec::new();
 
     while cursor < items.len() {
@@ -2304,8 +2238,6 @@ fn build_openai_chat_messages(draft: &AttemptDraft) -> Vec<Value> {
         while cursor < items.len() && items[cursor].role == seg_role {
             let cur = cursor;
             cursor += 1;
-            // Break same-role User segment at an explicit `AfterItem(cur)` boundary so mid-turn
-            // developer/system context stays in exact conversation order.
             if seg_role == FlatRole::User && after_item_dirs.contains_key(&cur) {
                 break;
             }
@@ -2357,7 +2289,6 @@ fn build_openai_chat_messages(draft: &AttemptDraft) -> Vec<Value> {
 
                 messages.extend(tool_msgs);
 
-                // Flush any mid-turn directives that were held across the `tool_calls -> tool` bridge.
                 for dir in deferred_mid_dirs.drain(..) {
                     emit_chat_directive(&mut messages, dir);
                 }
@@ -2387,7 +2318,6 @@ fn build_openai_chat_messages(draft: &AttemptDraft) -> Vec<Value> {
                     }
                 }
 
-                // Emit mid-turn directives anchored within this User segment.
                 for idx in seg_start..cursor {
                     if let Some(dirs) = after_item_dirs.get(&idx) {
                         for dir in dirs {
@@ -2598,12 +2528,7 @@ fn flat_media_to_chat_part(media: &FlatMedia) -> Value {
     }
 }
 
-// ============================================================================
-// 3. OpenAI Chat Completions Upstream SSE Decoder (`OpenAiChatUpstreamEventDecoder`)
-// ============================================================================
-
-/// Tracks Markdown inline backtick spans and fenced code blocks across arbitrary SSE chunk splits
-/// so `<think>` closing tags quoted as code examples (`#2634`) never terminate reasoning early.
+/// Tracks Markdown backticks/fences across chunks so quoted `</think>` tags never close reasoning early.
 #[derive(Clone, Debug, Default)]
 struct MdCodeTracker {
     span_ticks: usize,
@@ -2612,9 +2537,6 @@ struct MdCodeTracker {
 }
 
 impl MdCodeTracker {
-    /// Finds the byte index of `close_tag` outside Markdown code in `s`.
-    /// When `is_final` is `false`, returns `(None, hold_bytes)` for trailing partial backtick runs
-    /// or partial `close_tag` prefixes that must wait for the next chunk.
     fn find_outside_code(
         &mut self,
         s: &str,
@@ -2681,8 +2603,6 @@ impl MdCodeTracker {
     }
 }
 
-/// Incremental JSON balance tracker used to detect when an open `tool_calls` argument stream has
-/// formed a complete JSON object/array so a subsequent indexed tool call can start cleanly.
 #[derive(Clone, Debug, Default)]
 struct JsonWholeTracker {
     depth: i32,
@@ -2767,14 +2687,12 @@ pub struct OpenAiChatUpstreamEventDecoder {
     thinking_started: bool,
     text_flat_index: Option<u32>,
     selected_choice_index: Option<u64>,
-    // Fence-protected `<think>...</think>` state machine:
     lead_buf: String,
     in_think_tag: bool,
     think_close_tag: &'static str,
     md_code: MdCodeTracker,
     past_leading_think: bool,
     trim_post_think_newlines: bool,
-    // Concurrent indexed `tool_calls` aggregation:
     active_tool: Option<ActiveChatToolCall>,
     held_tools: Vec<HeldChatToolCall>,
 }
@@ -2835,7 +2753,6 @@ impl OpenAiChatUpstreamEventDecoder {
         if piece.is_empty() {
             return;
         }
-        // Close any completed text-preceding thinking context cleanly by allocating distinct flat index.
         let idx = match self.text_flat_index {
             Some(i) => i,
             None => {
@@ -2860,7 +2777,6 @@ impl OpenAiChatUpstreamEventDecoder {
             if trimmed_lead.is_empty() {
                 return;
             }
-            // Wait if `trimmed_lead` is still a strict prefix of any `<think>`/`<thinking>`/`<thought>` tag.
             for (open_tag, _) in LEADING_THINK_TAGS {
                 if trimmed_lead.len() < open_tag.len() && open_tag.starts_with(trimmed_lead) {
                     return;
@@ -2976,7 +2892,6 @@ impl OpenAiChatUpstreamEventDecoder {
             .unwrap_or("");
         let google_sig = extract_google_extra_signature(tc.get("extra_content"));
 
-        // 1) Check if this delta belongs to a tool call already held in `held_tools`.
         if let Some(held) = self.held_tools.iter_mut().rev().find(|h| {
             h.chat_index == chat_index
                 && (raw_id.is_empty() || h.call_id.is_empty() || raw_id == h.call_id)
@@ -2994,7 +2909,6 @@ impl OpenAiChatUpstreamEventDecoder {
             return;
         }
 
-        // 2) Check if this delta continues the currently open `active_tool`.
         if let Some(active) = &mut self.active_tool {
             let same_call =
                 active.chat_index == chat_index && (raw_id.is_empty() || raw_id == active.call_id);
@@ -3010,9 +2924,7 @@ impl OpenAiChatUpstreamEventDecoder {
                 return;
             }
 
-            // A different tool call arrived: if `active_tool` is NOT yet complete JSON (or other
-            // held calls are already queued), buffer the new call in `held_tools` to prevent
-            // interleaved broken fragments (`index: 0, 1, 0, 1`).
+            // Buffer concurrent tool calls while `active_tool` JSON is incomplete to avoid interleaved argument fragments.
             if !active.is_json_complete || !self.held_tools.is_empty() {
                 let mut held_args = String::new();
                 held_args.push_str(args_piece);
@@ -3026,11 +2938,9 @@ impl OpenAiChatUpstreamEventDecoder {
                 return;
             }
 
-            // `active_tool` already formed complete JSON and queue is empty -> close it cleanly!
             self.close_active_tool(out);
         }
 
-        // 3) Open this tool call immediately on the stream.
         let flat_index = self.alloc_index();
         let call_id = self.ids.resolve(raw_id, "call_", flat_index as usize);
         let mut whole = JsonWholeTracker::default();
@@ -3150,8 +3060,6 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
             return Ok(());
         }
 
-        // Fast typed decode for the 95%+ hot path: single-choice text/reasoning/tool-args delta
-        // with no error/usage/finish_reason/extra_content/annotations/function_call.
         if !trimmed.contains("\"error\"")
             && !trimmed.contains("\"usage\"")
             && !trimmed.contains("\"function_call\"")
@@ -3328,8 +3236,7 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
                     if !explicit_reasoning.is_empty() {
                         self.emit_thinking_piece(&explicit_reasoning, out);
                         if !self.in_think_tag && self.lead_buf.is_empty() {
-                            // Dedicated `reasoning_content` field is in use: any literal `<think>`
-                            // appearing inside `delta.content` is the model's visible answer (#2634).
+                            // Once `reasoning_content` is used, any literal `<think>` in `delta.content` is visible output.
                             self.past_leading_think = true;
                         }
                     }
@@ -3397,10 +3304,8 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
     }
 
     fn finish(&mut self, out: &mut Vec<FlatStreamEvent>) -> Result<(), DecodeError> {
-        // Defer `FlatStreamEvent::Stop` until `[DONE]` or clean EOF so trailing `usage` chunks
-        // (and same-chunk `usage` fields) always precede `Stop` for downstream stream encoders.
-        // If neither `finish_reason` nor `[DONE]` arrived, leave `Stop` un-emitted so downstream
-        // detects TCP stream truncation (`#22` Iron Rule 6).
+        // Defer `Stop` until `[DONE]`/EOF so trailing `usage` chunks precede `Stop`;
+        // leave `Stop` un-emitted if truncated so downstream detects TCP truncation.
         if !self.terminated {
             if let Some(mut reason) = self.pending_stop_reason.take() {
                 self.flush_held_text_lead(out);
@@ -3443,7 +3348,6 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
             model,
             role: FlatRole::Assistant,
         });
-        // Thinking, text, and each tool call occupy distinct sequential block indices.
         let mut next_idx = 0u32;
         let mut reason = FlatStopReason::EndTurn;
         if let Some(choice) = val
@@ -3548,8 +3452,6 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
     }
 }
 
-/// Non-streaming `extra_content.google.thought_signature` (Gemini OpenAI-compat) on a message or
-/// tool call; trimmed, ignoring empty and mock signatures.
 fn json_google_extra_signature(extra: Option<&Value>) -> Option<VendorSignature> {
     let google = extra?.get("google")?;
     let sig = google
@@ -3629,8 +3531,7 @@ fn map_chat_finish_reason(fr: &str, saw_tool_call: bool) -> FlatStopReason {
     }
 }
 
-/// Extracts `FlatUsage` from a Chat Completions `usage` object, subtracting `cached_tokens` +
-/// `cache_write_tokens` from OpenAI's inclusive `prompt_tokens` (`#22` Iron Rule 6).
+/// Subtracts cached/cache-write tokens from OpenAI's inclusive `prompt_tokens`.
 fn extract_chat_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> {
     let usage = usage_val?.as_object()?;
     let prompt_tokens = usage
@@ -3677,8 +3578,7 @@ fn extract_chat_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> {
         if open_cached.is_some() || open_write.is_some() {
             (open_cached, open_write, true)
         } else if anthropic_disjoint_read.is_some() || anthropic_disjoint_write.is_some() {
-            // Relays forwarding Anthropic disjoint cache fields without `prompt_tokens_details`:
-            // only subtract when `prompt_tokens` clearly summed them (`chat.go:1216-1221`).
+            // Relays with Anthropic disjoint cache fields: only subtract when `prompt_tokens` clearly summed them.
             let sum = anthropic_disjoint_read.unwrap_or(0) + anthropic_disjoint_write.unwrap_or(0);
             let inclusive =
                 prompt_tokens.is_some_and(|p| usage.contains_key("prompt_tokens") && p >= sum);

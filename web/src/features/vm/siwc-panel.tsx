@@ -13,15 +13,19 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { StatusMark } from '@/components/status-mark'
+import { Switch } from '@/components/ui/switch'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import type { CommitResult } from '@/features/vm/credential-panel'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 import {
   exchangeSiwcCallback,
   generateSiwcLink,
+  isSiwcTermsRequiredError,
   SIWC_AGENT_NAME,
+  siwcTermsQueryOptions,
   type SiwcLink,
 } from './siwc'
+import { SiwcTermsGate, useSiwcTerms } from './siwc-terms-gate'
 
 export function SiwcLinkActions({ link }: { link: SiwcLink }) {
   return (
@@ -66,18 +70,23 @@ function LinkCountdown({ expiresAt }: { expiresAt: number }) {
 export function SiwcPanel({
   vm,
   onCommitted,
+  canToggle = false,
 }: {
   vm: Vm
   onCommitted?: (data: CommitResult, vmId: string, what: string) => void
+  canToggle?: boolean
 }) {
   const qc = useQueryClient()
+  const terms = useSiwcTerms()
   const [agentName, setAgentName] = useState(SIWC_AGENT_NAME)
   const [link, setLink] = useState<SiwcLink | null>(null)
   const [callback, setCallback] = useState('')
+  const [showReauthTerms, setShowReauthTerms] = useState(false)
 
   useEffect(() => {
     setLink(null)
     setCallback('')
+    setShowReauthTerms(false)
   }, [vm.id])
 
   // SIWC 账号不读额度，这里只更新槽位信息。
@@ -88,6 +97,14 @@ export function SiwcPanel({
       qc.invalidateQueries({ queryKey: vmQueryOptions(vm.id).queryKey }),
     ])
 
+  const onSiwcError = (error: Error) => {
+    if (isSiwcTermsRequiredError(error)) {
+      void qc.invalidateQueries({ queryKey: siwcTermsQueryOptions().queryKey })
+      if (vm.siwc) setShowReauthTerms(true)
+    }
+    toast.error(error.message)
+  }
+
   const generate = useMutation({
     meta: { vmWrite: true },
     mutationFn: () => generateSiwcLink(vm.id, agentName),
@@ -95,7 +112,7 @@ export function SiwcPanel({
       setLink(next)
       setCallback('')
     },
-    onError: (error: Error) => toast.error(error.message),
+    onError: onSiwcError,
   })
 
   const exchange = useMutation({
@@ -123,56 +140,72 @@ export function SiwcPanel({
     onSettled: invalidate,
   })
 
-  const busy = generate.isPending || exchange.isPending || refresh.isPending
-  const siwc = vm.siwc
+  const admission = useMutation({
+    meta: { vmWrite: true },
+    mutationFn: (enabled: boolean) =>
+      api(`/api/panel/vms/${encodeURIComponent(vm.id)}/siwc/enabled`, {
+        method: 'POST',
+        body: JSON.stringify({ enabled }),
+      }),
+    onSuccess: async () => {
+      await invalidate()
+      toast.success('已更新 SIWC 推理号池开关')
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
 
-  return (
-    <div className='space-y-3'>
-      {siwc ? (
-        <div className='space-y-2 rounded-md border px-3 py-2.5'>
-          <StatusMark tone={siwcTone(vm)!} variant='pill' />
-          <dl className='grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs'>
-            <dt className='text-muted-foreground'>账号</dt>
-            <dd className='break-all'>{siwc.email || '—'}</dd>
-            <dt className='text-muted-foreground'>上次刷新</dt>
-            <dd>{fmtExpiresAt(siwc.refreshed_at)}</dd>
-            <dt className='text-muted-foreground'>Access 到期</dt>
-            <dd>{fmtExpiresAt(siwc.expires_at)}</dd>
-          </dl>
-          {siwc.refresh_error === 'unavailable' ? (
-            <p className='text-xs text-[color:var(--status-caution)]'>
-              上次刷新没有成功，凭证已保留，可稍后重试。
-            </p>
-          ) : null}
-          <div className='flex flex-wrap items-center gap-2'>
-            <Button
-              size='sm'
-              variant='outline'
-              disabled={busy || siwc.refresh_error === 'reauth_required'}
-              loading={refresh.isPending}
-              onClick={() => refresh.mutate()}
-            >
-              刷新凭证
-            </Button>
-            <Button
-              size='sm'
-              variant='ghost'
-              disabled={busy}
-              loading={generate.isPending}
-              onClick={() => generate.mutate()}
-            >
-              重新授权
-            </Button>
-          </div>
+  const busy =
+    generate.isPending ||
+    exchange.isPending ||
+    refresh.isPending ||
+    admission.isPending
+  const siwc = vm.siwc
+  const termsUsable = Boolean(terms.query.data?.usable)
+
+  const linkSection = link ? (
+    <div className='space-y-2'>
+      <SiwcLinkActions link={link} />
+      <div className='space-y-1'>
+        <Label htmlFor='siwc-callback'>回调地址</Label>
+        <Textarea
+          id='siwc-callback'
+          rows={3}
+          value={callback}
+          disabled={busy}
+          onChange={(event) => setCallback(event.target.value)}
+          placeholder='http://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=...'
+        />
+      </div>
+      <div className='flex flex-wrap items-center gap-2'>
+        <Button
+          size='sm'
+          disabled={!callback.trim() || busy}
+          loading={exchange.isPending}
+          onClick={() => exchange.mutate(link)}
+        >
+          完成授权
+        </Button>
+        <Button
+          size='sm'
+          variant='ghost'
+          disabled={busy}
+          onClick={() => generate.mutate()}
+        >
+          重新生成
+        </Button>
+      </div>
+      <p className='text-xs text-muted-foreground'>
+        授权后浏览器会打不开页面，把地址栏里的完整地址粘贴到这里。
+      </p>
+    </div>
+  ) : null
+
+  if (!siwc) {
+    return (
+      <SiwcTermsGate compact>
+        <div className='space-y-3'>
           <p className='text-xs text-muted-foreground'>
-            满 7 天自动刷新。断开授权请到 ChatGPT
-            设置里操作，清除凭证只删除本机文件。
-          </p>
-        </div>
-      ) : (
-        <>
-          <p className='text-xs text-muted-foreground'>
-            用 ChatGPT 账号登录并保存授权。目前只上号，不参与调度。
+            用 ChatGPT 账号登录并保存授权。登录完成后，管理员还需打开 SIWC 推理号池开关。
           </p>
           <div className='space-y-1'>
             <Label htmlFor='siwc-agent-name'>应用名</Label>
@@ -195,44 +228,79 @@ export function SiwcPanel({
               生成授权链接
             </Button>
           )}
-        </>
-      )}
-      {link ? (
-        <div className='space-y-2'>
-          <SiwcLinkActions link={link} />
-          <div className='space-y-1'>
-            <Label htmlFor='siwc-callback'>回调地址</Label>
-            <Textarea
-              id='siwc-callback'
-              rows={3}
-              value={callback}
+          {linkSection}
+        </div>
+      </SiwcTermsGate>
+    )
+  }
+
+  return (
+    <div className='space-y-3'>
+      <div className='space-y-2 rounded-md border px-3 py-2.5'>
+        <StatusMark tone={siwcTone(vm)!} variant='pill' />
+        <dl className='grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs'>
+          <dt className='text-muted-foreground'>账号</dt>
+          <dd className='break-all'>{siwc.email || '—'}</dd>
+          <dt className='text-muted-foreground'>上次刷新</dt>
+          <dd>{fmtExpiresAt(siwc.refreshed_at)}</dd>
+          <dt className='text-muted-foreground'>Access 到期</dt>
+          <dd>{fmtExpiresAt(siwc.expires_at)}</dd>
+        </dl>
+        {canToggle ? (
+          <div className='flex items-center justify-between gap-3 rounded-md bg-muted/30 px-2.5 py-2'>
+            <div className='space-y-0.5'>
+              <Label htmlFor='siwc-enabled'>加入 SIWC 推理号池</Label>
+              <p className='text-xs text-muted-foreground'>
+                关闭只停用 SIWC 推理，槽位上的普通 Codex 凭证仍可继续使用。
+              </p>
+            </div>
+            <Switch
+              id='siwc-enabled'
+              checked={siwc.enabled === true}
               disabled={busy}
-              onChange={(event) => setCallback(event.target.value)}
-              placeholder='http://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=...'
+              onCheckedChange={(next) => admission.mutate(next)}
+              aria-label='加入 SIWC 推理号池'
             />
           </div>
-          <div className='flex flex-wrap items-center gap-2'>
-            <Button
-              size='sm'
-              disabled={!callback.trim() || busy}
-              loading={exchange.isPending}
-              onClick={() => exchange.mutate(link)}
-            >
-              完成授权
-            </Button>
-            <Button
-              size='sm'
-              variant='ghost'
-              disabled={busy}
-              onClick={() => generate.mutate()}
-            >
-              重新生成
-            </Button>
-          </div>
-          <p className='text-xs text-muted-foreground'>
-            授权后浏览器会打不开页面，把地址栏里的完整地址粘贴到这里。
+        ) : null}
+        {siwc.refresh_error === 'unavailable' ? (
+          <p className='text-xs text-[color:var(--status-caution)]'>
+            上次刷新没有成功，凭证已保留，可稍后重试。
           </p>
+        ) : null}
+        <div className='flex flex-wrap items-center gap-2'>
+          <Button
+            size='sm'
+            variant='outline'
+            disabled={busy || siwc.refresh_error === 'reauth_required'}
+            loading={refresh.isPending}
+            onClick={() => refresh.mutate()}
+          >
+            刷新凭证
+          </Button>
+          <Button
+            size='sm'
+            variant='ghost'
+            disabled={busy}
+            loading={generate.isPending}
+            onClick={() => {
+              if (!termsUsable) {
+                setShowReauthTerms(true)
+                return
+              }
+              generate.mutate()
+            }}
+          >
+            重新授权
+          </Button>
         </div>
+        <p className='text-xs text-muted-foreground'>
+          满 7 天自动刷新。断开授权请到 ChatGPT
+          设置里操作，清除凭证只删除本机文件。
+        </p>
+      </div>
+      {showReauthTerms || termsUsable ? (
+        <SiwcTermsGate compact>{linkSection}</SiwcTermsGate>
       ) : null}
     </div>
   )

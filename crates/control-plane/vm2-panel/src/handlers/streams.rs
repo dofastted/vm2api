@@ -1,6 +1,3 @@
-//! `GET /api/panel/pool/stream` and `GET /api/panel/scheduler/events` (transport only; the data
-//! comes from [`crate::streams`] hubs that other packages publish into).
-
 use super::RequestMeta;
 use crate::acl::PanelRole;
 use crate::auth::AuthContext;
@@ -58,7 +55,6 @@ async fn scheduler_events(
     Extension(meta): Extension<RequestMeta>,
 ) -> Response {
     let Some(hub) = state.scheduler_events.clone() else {
-        // `sendSchedulerError(res, new SchedulerUnavailableError(...))` (scheduler-client.mjs:61-75).
         let mut res = json(
             StatusCode::SERVICE_UNAVAILABLE,
             &json!({

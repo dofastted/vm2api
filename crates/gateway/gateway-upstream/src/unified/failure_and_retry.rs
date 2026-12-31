@@ -1,5 +1,3 @@
-//! Pre-commit failure classification, attempt diagnostics, failover resolution, terminal error rendering, and retry helpers.
-
 use super::{
     Arc, BTreeMap, Bytes, CanonicalStreamError, CcEchoHeaders, CodexOverload, CompactString,
     DebugOutboundCapture, Duration, ErrorClass, ExtraBillingUsage, FailoverConfig, FailureReport,
@@ -16,8 +14,6 @@ use super::{
 
 pub(super) const MAX_ERROR_SNIPPET_BYTES: usize = 64 * 1024;
 
-/// Seconds left on CRAG's own principal cooldown, when its 429 says the local gate refused the
-/// request. A marker without a positive count is not recognised.
 pub(super) fn crag_local_cooldown_sec(body: &Value) -> Option<u64> {
     let details = &body["error"]["details"];
     (details["cooldown_source"] == "crag_local_gate")
@@ -26,9 +22,7 @@ pub(super) fn crag_local_cooldown_sec(body: &Value) -> Option<u64> {
         .filter(|&sec| sec > 0)
 }
 
-/// On authenticated `/internal/v1/messages`, CRAG attaches `x-kin-provider-result` to
-/// provider errors, even when the provider has no request ID. CRAG 6.0.26 has no
-/// positive local marker, so only accept its bare validation shape for private fields.
+/// CRAG marks provider errors with `x-kin-provider-result`; accept bare local validation only without it.
 pub(super) fn is_crag_local_validation(headers: &HeaderMap, body: &Value) -> bool {
     if headers.contains_key("x-kin-provider-result")
         || headers.get("x-kin-upstream-sent").is_some_and(|v| v == "1")
@@ -56,26 +50,6 @@ pub(super) fn is_crag_local_validation(headers: &HeaderMap, body: &Value) -> boo
     )
 }
 
-/// Classify retryable Gemini turn-isolation 503 errors (`"Gemini turn unavailable"`) so they
-/// enter `resolve_unified_pre_commit_failure` and activate account failover instead of returning
-/// 503 immediately.
-///
-/// Returns `Some((error_class, hard_exclude_node))`:
-/// - `gemini_environment_conflict`: the scheduler briefly excludes this stale environment
-///   and unbinds the failed session without revoking the credential.
-/// - Account-scoped `gemini_operation_busy` (host admission 409) / `gemini_turn_state_unavailable`:
-///   `ErrorClass::KernelBusy` (zero node health penalty; excludes this node for the remainder of
-///   the request and switches to another eligible account).
-/// - Session-scoped `gemini_operation_busy` (`session_turn_busy == true`, from `TurnPool`):
-///   returns `None` because the lock key is account-independent and switching healthy nodes
-///   cannot succeed.
-/// - `gemini_submission_uncertain` / `gemini_turn_binding_unavailable` /
-///   `gemini_environment_required`: `ErrorClass::Server5xx` + hard-exclude this node so we never
-///   replay onto an uncertain or misconfigured account, switching immediately to another account.
-///
-/// Non-retryable hard blocks (e.g. Claude `license_binding_mismatch` 403, `gemini_waf_required`,
-/// `google_ai_plan_reauth_required`, `gemini_turn_envelope_required`, `gemini_cancel_target_invalid`)
-/// return `None` and stay terminal `Blocked`.
 pub(super) fn classify_retryable_gemini_turn_blocked(
     target_channel: TargetChannel,
     http_status: u16,
@@ -87,16 +61,13 @@ pub(super) fn classify_retryable_gemini_turn_blocked(
         && http_status == 504
         && code == GEMINI_FIRST_BYTE_TIMEOUT_CODE
     {
-        // The kernel turn was cancelled; exclude this account for the rest of the request so the
-        // still-running turn is never re-submitted, but it is a slow turn, not an account fault
-        // (`scheduler_core::health` exempts first-byte timeouts from ban/cooldown).
+        // Hard-exclude this account for this request so the cancelled turn is never re-submitted; `Timeout` avoids transient ban.
         return Some((ErrorClass::Timeout, true));
     }
     if target_channel != TargetChannel::GeminiCrag || http_status != 503 {
         return None;
     }
     match code {
-        // Pinned diagnostics keep the existing terminal rendering and health accounting.
         "gemini_maintenance_draining" if pinned => Some((ErrorClass::KernelBusy, false)),
         "gemini_operation_busy" if session_turn_busy => None,
         "gemini_admission_unavailable"
@@ -111,9 +82,6 @@ pub(super) fn classify_retryable_gemini_turn_blocked(
     }
 }
 
-/// Whether a Gemini pre-dispatch `GatewayError::Blocked` code guarantees the turn was never
-/// submitted to the upstream kernel and the bound account remains valid, so existing
-/// `GeminiToolContinuationStore` bindings should be preserved for the client's retry.
 pub(super) fn preserves_gemini_tool_continuations_on_blocked(code: &str) -> bool {
     matches!(
         code,
@@ -137,18 +105,12 @@ pub(super) fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     s[..end].to_owned()
 }
 
-/// The one client wording for "the pool cannot take this request right now". Same text as
-/// `CLIENT_POOL_BUSY_MESSAGE` in `vm2-core`.
 pub const CLIENT_POOL_BUSY_MESSAGE: &str = "号池负载过高，稍后再试";
 
-/// Every key of the channel is bound to a proxy that was deleted, disabled or has no address.
 pub(super) const KEY_PROXY_UNAVAILABLE: &str = "api_key_proxy_unavailable";
 
-/// Cooldown expiry can be days away; clients must not sleep that long.
 const BUSY_RETRY_AFTER_MAX_SEC: u64 = 60;
 
-/// `429 pool_overloaded`: replaces every internal capacity / account-pool error in client replies.
-/// Usage logs keep the original code and explain.
 pub fn pool_busy_canonical() -> CanonicalStreamError {
     CanonicalStreamError {
         code: CompactString::const_new("pool_overloaded"),
@@ -159,8 +121,6 @@ pub fn pool_busy_canonical() -> CanonicalStreamError {
     }
 }
 
-/// `Some(retry_after_sec)` when the scheduler could not give the request an execution position.
-/// Authorization, bad-request and unsupported-model rejections keep their own answers.
 pub fn schedule_busy_retry_after(sched_err: &scheduler_proto::ScheduleError) -> Option<u64> {
     use scheduler_proto::ScheduleError as E;
     match sched_err {
@@ -192,9 +152,7 @@ pub fn schedule_busy_retry_after(sched_err: &scheduler_proto::ScheduleError) -> 
     }
 }
 
-/// An explicit upstream content-policy refusal (usage policy, content filter, "unable to
-/// respond") judges the prompt, not the account. It keeps its request-level handling even when
-/// it arrives with a 403 that the status-only classifier files under `AuthError`.
+/// Explicit content-policy refusals judge the prompt, not the account, even when upstream returns 403.
 pub(super) fn is_explicit_policy_refusal(canonical: &CanonicalStreamError) -> bool {
     if canonical.code.as_str() == "refusal_guard" {
         return true;
@@ -213,8 +171,6 @@ pub(super) fn is_explicit_policy_refusal(canonical: &CanonicalStreamError) -> bo
     .is_some_and(|verdict| verdict.is_policy_refusal)
 }
 
-/// Failures that describe the selected account rather than the request: switch accounts, and
-/// never show the upstream text to the client.
 pub(super) fn is_account_side_failure_class(class: ErrorClass) -> bool {
     matches!(
         class,
@@ -225,10 +181,6 @@ pub(super) fn is_account_side_failure_class(class: ErrorClass) -> bool {
     )
 }
 
-/// A Codex slot answered HTTP 400 `... is not supported when using Codex with a ChatGPT account`:
-/// the account behind the slot cannot serve the requested model (seat revoked, plan downgraded,
-/// account catalog without the model). It describes the account, so the request must switch to
-/// another node. The wording is Codex-specific and only honoured on the Codex channel.
 pub(super) fn is_codex_account_model_unsupported(
     channel: TargetChannel,
     canonical: &CanonicalStreamError,
@@ -240,7 +192,7 @@ pub(super) fn is_codex_account_model_unsupported(
         )
 }
 
-/// A recognized capability rejection still gates the slot if replay was explicitly vetoed.
+/// Recognized capability rejections still gate the slot even when replay is vetoed.
 pub(super) fn codex_audio_failover(payload: &Value) -> Option<bool> {
     let permits_retry = |body: &Value| {
         body["failoverable"] != false
@@ -248,7 +200,7 @@ pub(super) fn codex_audio_failover(payload: &Value) -> Option<bool> {
             && body["error"]["details"]["retryable"] != false
     };
     let mut retry = permits_retry(payload);
-    // Kernel HTTP rejections embed the upstream JSON. First-event WS errors are direct.
+    // Kernel HTTP rejections wrap upstream JSON under `upstream_status`; first-event WS errors are flat.
     let nested: Value;
     let error = if payload["error"]["code"] == "upstream_status" {
         let raw = payload["error"]["message"]
@@ -278,6 +230,7 @@ pub(super) struct PendingAttemptFailure {
     pub(super) error_class: ErrorClass,
     pub(super) scheduler_signature: Option<CompactString>,
     pub(super) retry_after_sec: Option<u64>,
+    pub(super) client_retry_after_sec: Option<u64>,
     pub(super) quota_headers: Option<QuotaHeaders>,
     pub(super) cooldown_scope: Option<CompactString>,
     pub(super) retry_same_account: bool,
@@ -291,7 +244,7 @@ pub(super) struct PendingAttemptFailure {
 }
 
 impl PendingAttemptFailure {
-    /// Apply last so a quota or auth classification cannot re-enable replay.
+    /// Apply last so quota/auth classification cannot re-enable replay.
     pub(super) fn with_retry_veto(mut self, veto: bool) -> Self {
         if veto {
             self.canonical.retryable = false;
@@ -320,8 +273,6 @@ impl PendingAttemptFailure {
         let html_or_edge_403 =
             canonical.status == 403 && crate::quota_headers::is_proxy_edge_403(&combined);
         let action_url = crate::quota_headers::extract_google_action_url(&canonical.message);
-        // Keep these in step with `classify_upstream_http_response`, which sorts the same upstream
-        // failures when they arrive as a plain HTTP error instead of a pre-first-frame SSE error.
         let lower_msg = canonical.message.to_ascii_lowercase();
         let single_model_capacity = matches!(canonical.status, 429 | 502 | 503)
             && crate::quota_headers::is_single_model_capacity_body(&combined);
@@ -340,10 +291,7 @@ impl PendingAttemptFailure {
         } else if matches!(canonical.status, 500..=599)
             && crate::quota_headers::is_overloaded_text(&combined)
         {
-            // An upstream overload that arrives as a pre-first-frame stream error (Codex
-            // `server_is_overloaded`, Anthropic `overloaded_error`) is the same failure the HTTP
-            // path already sorts as `Overloaded529`; without this it fell through to `Server5xx`
-            // (30s transient ban plus the node cooldown ladder).
+            // Map pre-first-frame stream overload to `Overloaded529` so it does not trigger `Server5xx` 30s ban.
             ErrorClass::Overloaded529
         } else if html_or_edge_403 {
             ErrorClass::Transport
@@ -383,8 +331,7 @@ impl PendingAttemptFailure {
         } else {
             Some(CompactString::const_new("auth_dead"))
         };
-        // A pre-first-frame SSE `authentication_error`/`permission_error` arrives non-retryable,
-        // but it describes this account, not the request: another account can still serve it.
+        // Account-side pre-first-frame auth errors are retryable on another account unless explicit policy refusal.
         if is_account_side_failure_class(error_class) && !is_explicit_policy_refusal(&canonical) {
             canonical.retryable = true;
         }
@@ -398,6 +345,7 @@ impl PendingAttemptFailure {
                 )
             }),
             retry_after_sec: None,
+            client_retry_after_sec: None,
             quota_headers,
             cooldown_scope,
             retry_same_account: retry_same_account && !single_model_capacity,
@@ -436,8 +384,7 @@ impl PendingAttemptFailure {
         quota_headers: Option<QuotaHeaders>,
         error_json: Option<&str>,
     ) -> Self {
-        // PERMISSION_DENIED can carry the only account evidence in details[].reason.
-        // Classify the frame like HTTP without copying its JSON into the wire message.
+        // Gemini 403 evidence can live in `details[].reason`; classify raw JSON without leaking it to wire message.
         let class = match (canonical.status, error_json) {
             (403, Some(raw)) => crate::quota_headers::classify_gemini_upstream_response(
                 StatusCode::FORBIDDEN,
@@ -488,10 +435,9 @@ impl PendingAttemptFailure {
         Self {
             canonical,
             error_class: class.error_class,
-            // Preserve the original wire code for diagnostics. The scheduler
-            // consumes the same normalized signature as the HTTP path.
             scheduler_signature: Some(class.reason),
             retry_after_sec: class.retry_after_sec,
+            client_retry_after_sec: None,
             quota_headers,
             cooldown_scope: None,
             retry_same_account: class.retry_same_account,
@@ -514,17 +460,12 @@ impl PendingAttemptFailure {
         self
     }
 
-    /// What the client sees when this failure ends the request. Account-side failures (ban,
-    /// revoked/unverified/unlicensed account, account quota or rate limit) describe the pool's
-    /// accounts, not the request, so the client gets the pool-busy answer; the upstream text stays
-    /// in usage logs and failure reports.
     pub(super) fn client_canonical(&self) -> std::borrow::Cow<'_, CanonicalStreamError> {
         let c = &self.canonical;
         if is_explicit_policy_refusal(c) {
             return std::borrow::Cow::Borrowed(c);
         }
-        // The Google AI Plan per-model limits carry the gateway's own wording (which model, when it
-        // resets, switch models), not the account's upstream text, and it is actionable.
+        // Keep gateway-authored Google AI Plan per-model limit wording instead of replacing with `pool_overloaded`.
         if matches!(
             c.code.as_str(),
             "google_ai_plan_rate_limit" | "google_ai_plan_daily_limit"
@@ -547,8 +488,6 @@ impl PendingAttemptFailure {
         channel: TargetChannel,
         upstream_is_sse: bool,
     ) -> Self {
-        // CRAG emits this exact error when its first-output timer expires before any output.
-        // Preserve the wire error and use the scheduler's existing no-cooldown signature.
         if upstream_is_sse
             && channel == TargetChannel::CcNativeCrag
             && self.error_class == ErrorClass::Timeout
@@ -561,8 +500,7 @@ impl PendingAttemptFailure {
         self
     }
 
-    /// Report a zero-output idle timeout. With `cooldown_sec` 0 this only sinks the slot within its
-    /// tier: one long silent step must not ban a healthy account.
+    /// `cooldown_sec == 0` only demotes the slot within its tier so a single silent step never bans a healthy account.
     pub(super) fn with_codex_zero_output_stall(mut self, cooldown_sec: u64) -> Self {
         self.error_class = ErrorClass::Transport;
         self.retry_after_sec = Some(cooldown_sec);
@@ -572,10 +510,7 @@ impl PendingAttemptFailure {
         self
     }
 
-    /// Make a Codex account-level "model not supported" 400 retryable so the request switches to
-    /// another node, and stamp the scheduler signature that cools this model on this node.
-    /// `error_class` stays `Client4xx`: the account is alive, and a caller that runs out of nodes
-    /// still gets the original 400 with the original message.
+    /// Keep `error_class` as `Client4xx` while retrying other nodes so exhausting the pool still returns the original 400.
     pub(super) fn with_codex_account_model_unsupported(mut self, channel: TargetChannel) -> Self {
         if is_codex_account_model_unsupported(channel, &self.canonical) {
             self.canonical.retryable = true;
@@ -585,8 +520,6 @@ impl PendingAttemptFailure {
         self
     }
 
-    /// Enrich an in-band SSE failure with `Retry-After` and rejected-window classification from
-    /// any `response_headers` / `codex.rate_limits` frame observed on the same stream (#4590).
     pub(super) fn with_frame_observation(
         mut self,
         obs: Option<&crate::codex_rate_limits::FrameQuotaObservation>,
@@ -640,7 +573,7 @@ impl PendingAttemptFailure {
                 self.scheduler_signature
                     .as_deref()
                     .unwrap_or_else(|| match self.canonical.code.as_str() {
-                        // Only the structured validator can issue this internal signature.
+                        // Only the structured validator may emit this internal signature.
                         scheduler_core::health::CODEX_AUDIO_UNSUPPORTED_SIGNATURE => {
                             "invalid_request"
                         }
@@ -824,8 +757,6 @@ pub(super) fn selection_notes(
     (!notes.is_empty()).then(|| Value::Array(notes).to_string())
 }
 
-/// Keep the scheduler identity through streaming. Logged slot IDs and public
-/// model aliases may differ from the keys used for cooldowns.
 #[derive(Clone, Debug)]
 pub(super) struct AttemptCooldownScope {
     pub(super) node_key: NodeKey,
@@ -847,7 +778,6 @@ impl AttemptCooldownScope {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct AttemptDiagnostics {
-    /// Only Anthropic SSE attempts track a veto, even when attempt logging is off.
     pub(super) anthropic_retry_veto: Option<bool>,
     pub(super) refusal_details: Option<Value>,
     pub(super) cooldown_scope: Option<AttemptCooldownScope>,
@@ -861,7 +791,6 @@ pub(super) struct AttemptDiagnostics {
     pub(super) request_id: Option<String>,
     pub(super) fallback_id: Option<String>,
     pub(super) upstream_type: Option<String>,
-    /// Why reading the upstream body failed, when it did.
     pub(super) stream_transport_error: Option<crate::error::UpstreamTransportKind>,
     pub(super) error_details: serde_json::Map<String, Value>,
 }
@@ -963,9 +892,7 @@ impl AttemptDiagnostics {
                     "source",
                     "root_cause",
                     "sub_category",
-                    // CRAG answered from its own principal cooldown; nothing went upstream.
-                    // Log-only: this `error_scope` is CRAG's, not the attempt row's column, and
-                    // these stay out of `PARTIAL_CONTINUATION_DETAIL_KEYS`, which reaches clients.
+                    // Log-only CRAG principal cooldown keys; keep out of `PARTIAL_CONTINUATION_DETAIL_KEYS` sent to clients.
                     "error_scope",
                     "cooldown_source",
                     "cooldown_remaining_sec",
@@ -1059,7 +986,6 @@ impl AttemptDiagnostics {
     }
 
     pub(super) fn observe_frame(&mut self, name: Option<&str>, data: &str) {
-        // Data-only Anthropic frames identify the event by their JSON type.
         let unnamed =
             self.anthropic_retry_veto == Some(false) && name.is_none_or(|s| s.trim().is_empty());
         if (unnamed
@@ -1111,8 +1037,6 @@ impl AttemptDiagnostics {
     }
 }
 
-// Raw passthrough owns its decoder. Bound the diagnostic copy and resume at the
-// next frame separator even if a content block spans many transport chunks.
 #[derive(Default)]
 pub(super) struct RawAttemptTelemetry {
     pub(super) frame: Vec<u8>,
@@ -1303,9 +1227,7 @@ fn merge_observed_sse_event_json(
     observed_extra_billing.merge_from_json(val);
 }
 
-/// `decide_us` includes SessionGate residence and pool capacity/recovery waits.
-/// Keep the logged split exclusive so `wait_ms = queue_wait_ms + scheduling_ms`;
-/// `scheduling_ms` captures remaining scheduling overhead outside `queue_wait_ms`.
+/// Keep logged split exclusive so `wait_ms = queue_wait_ms + scheduling_ms`.
 pub(super) fn scheduler_attempt_timings(
     decide_us: u64,
     queue_wait_ms: u64,
@@ -1484,7 +1406,6 @@ pub(super) fn has_untried_backup_candidate(
         // L1 sticky hits / queue wakes skip `rank_candidates_with_context`, so inspect the resolved pool itself.
         Some(acquired.resolved_pool_id.clone())
     } else {
-        // `explain.order` already covered `resolved_pool_id`; check fallback pools only.
         find_pool(&acquired.resolved_pool_id).and_then(|p| p.fallback_pool_id.clone())
     };
     while let Some(pid) = next_pool_id {
@@ -1537,8 +1458,6 @@ pub(super) async fn resolve_unified_pre_commit_failure(
     inbound_proto: WireProtocol,
     attempt_log: Option<&UnifiedAttemptLogCtx<'_>>,
 ) -> UnifiedAttemptFailureAction {
-    // How many distinct nodes already answered this request with the Codex account-level
-    // "model not supported" wording. Counted here so every call site shares one ledger.
     let is_account_model_unsupported = pending.scheduler_signature.as_deref()
         == Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
     let prior_account_model_unsupported_nodes = if is_account_model_unsupported {
@@ -1777,8 +1696,7 @@ pub(super) fn render_pending_terminal_response(
     panel_diagnostics: bool,
     is_pinned_diagnostic: bool,
 ) -> RenderedClientResponse {
-    // Only the kernel classifier sets this signature. The model may be
-    // discussing context limits or policy in its reply.
+    // Only the kernel classifier sets this signature; model text discussing policy must not trigger it.
     if pending.scheduler_signature.as_deref()
         == Some(crate::quota_headers::IMAGE_GENERATION_BLOCKED)
     {
@@ -1787,40 +1705,53 @@ pub(super) fn render_pending_terminal_response(
             &pending.canonical,
         ));
     }
-    // Pinned admin diagnostics see the upstream error verbatim (dev `client_canonical_for`).
     if is_pinned_diagnostic {
         let mut rendered = write_error_as(inbound_proto, &pending.canonical);
         if inbound_proto == WireProtocol::Gemini {
             rendered = enrich_gemini_diagnostic_error_response(rendered, pending);
         }
+        if let Some(sec) = pending.client_retry_after_sec.filter(|&s| s > 0)
+            && !rendered.headers.contains_key(http::header::RETRY_AFTER)
+            && let Ok(val) = HeaderValue::from_str(&sec.to_string())
+        {
+            rendered.headers.insert(http::header::RETRY_AFTER, val);
+        }
         return rendered;
     }
-    // Account-side failures (429 / quota / auth / ban) use the generic pool wording from
-    // `client_canonical` (dev #92204cfb2, kept in step with `errors.mjs`). Only what that mapping
-    // leaves verbatim and is still capacity exhaustion (529 overload, an upstream
-    // `pool_capacity_exhausted`) gets the #3755 desensitized pool-busy 429 + Retry-After.
     let client = pending.client_canonical();
     let keeps_gateway_wording = is_explicit_policy_refusal(&pending.canonical)
         || matches!(
             pending.canonical.code.as_str(),
             "google_ai_plan_rate_limit" | "google_ai_plan_daily_limit"
-        );
+        )
+        || (pending.scheduler_signature.as_deref() == Some("gemini_submission_uncertain")
+            && !pending.canonical.retryable);
     if matches!(client, std::borrow::Cow::Borrowed(_))
         && !keeps_gateway_wording
         && is_capacity_exhaustion_failure(pending)
     {
-        return desensitized_capacity_exhausted_response(
+        let mut rendered = desensitized_capacity_exhausted_response(
             inbound_proto,
             pending.retry_after_sec,
             panel_diagnostics,
             &pending.canonical,
         );
+        if let Some(sec) = pending.client_retry_after_sec.filter(|&s| s > 0)
+            && let Ok(val) = HeaderValue::from_str(&sec.to_string())
+        {
+            rendered.headers.insert(http::header::RETRY_AFTER, val);
+        }
+        return rendered;
     }
     let pool_busy = client.code.as_str() == "pool_overloaded";
     let mut rendered = write_error_as(inbound_proto, &client);
-    // #3755: exhausted 429 / quota answers carry Retry-After so clients back off instead of
-    // hammering a cooling pool. Terminal `gemini_admission_unavailable` also carries Retry-After: 1.
-    if (pool_busy || pending.canonical.code.as_str() == "gemini_admission_unavailable")
+    if let Some(sec) = pending.client_retry_after_sec.filter(|&s| s > 0)
+        && !rendered.headers.contains_key(http::header::RETRY_AFTER)
+    {
+        if let Ok(val) = HeaderValue::from_str(&sec.to_string()) {
+            rendered.headers.insert(http::header::RETRY_AFTER, val);
+        }
+    } else if (pool_busy || pending.canonical.code.as_str() == "gemini_admission_unavailable")
         && !rendered.headers.contains_key(http::header::RETRY_AFTER)
     {
         let retry_sec = if pending.canonical.code.as_str() == "gemini_admission_unavailable" {
@@ -1886,8 +1817,6 @@ pub(super) fn pending_from_pre_commit_sse_error(
             | ErrorClass::AuthError
             | ErrorClass::PermanentBan
     );
-    // Same account-side bookkeeping as `PendingAttemptFailure::from_canonical`, keyed on the
-    // class the SSE processor already assigned.
     let combined = format!("{} {}", sse_err.error_type, sse_err.message).to_ascii_lowercase();
     let single_model_capacity = matches!(status, 429 | 502 | 503)
         && crate::quota_headers::is_single_model_capacity_body(&combined);
@@ -1933,6 +1862,7 @@ pub(super) fn pending_from_pre_commit_sse_error(
             CompactString::const_new(scheduler_core::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE)
         }),
         retry_after_sec: None,
+        client_retry_after_sec: None,
         quota_headers,
         cooldown_scope,
         retry_same_account: !single_model_capacity
@@ -1977,10 +1907,6 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
     let now = Instant::now();
     let account_model_unsupported = pending.scheduler_signature.as_deref()
         == Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
-    // Break `keep_session_home` lock immediately on account-side failures (429 / QuotaExhausted /
-    // AuthError / PermanentBan) and `model_not_found`, while retaining home wait/retry on
-    // `KernelBusy` (529) and transient `5xx`. A Codex account-level "model not supported" 400
-    // breaks it too: the home node cannot serve this model, so the retry must leave it.
     let break_home_lock = is_account_side_failure_class(pending.error_class)
         || matches!(
             pending.canonical.code.as_str(),
@@ -1992,8 +1918,6 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
     if is_home_node && !break_home_lock {
         if !pending.canonical.retryable {
             release_active_lease_with_failure(active_lease, pending, exit_id);
-            // Rendered like any other last failure: a capacity exhaustion the upstream marked
-            // `x-should-failover: false` must not leak the kernel's own wording.
             return UnifiedAttemptFailureAction::ReturnImmediate(render_pending_terminal_response(
                 inbound_proto,
                 pending,
@@ -2016,10 +1940,7 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
                 if sleep_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
                 }
-                // The wait may have used up the whole budget (the default
-                // `home_slot_busy_max_wait_ms` is 0: wait until the deadline). Dispatching again
-                // with under a millisecond left could only time out, which would charge the home
-                // node a timeout failure for a slot that is merely busy.
+                // Never dispatch with <1ms remaining after waiting, or the timeout charges a merely busy home node.
                 if deadline.saturating_duration_since(Instant::now()) >= Duration::from_millis(1) {
                     return UnifiedAttemptFailureAction::RetrySameSlot;
                 }
@@ -2050,8 +1971,6 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
             }
             return UnifiedAttemptFailureAction::RetrySameSlot;
         }
-        // When `keep_session_home` retries on transient upstream overload are exhausted, allow
-        // spilling to another healthy candidate instead of hard-failing with 503.
         if pending.error_class == ErrorClass::Overloaded529
             && pending.canonical.retryable
             && distinct_nodes_count < effective_node_cap
@@ -2068,11 +1987,7 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
         ));
     }
 
-    // #4504 follow-up: the wording is identical when NO account can serve the model (retired or
-    // bare model id). One distinct account saying so still switches (a revoked seat or a free
-    // account); a second distinct account answering the same stops the failover, so the client
-    // gets its 400 immediately instead of re-uploading the full prompt to the rest of the pool
-    // and cooling healthy slots for a model nobody has.
+    // Stop failover after 2 distinct accounts reject the model so a retired/unknown model does not cool the whole pool.
     let stop_account_model_fanout =
         account_model_unsupported && prior_account_model_unsupported_nodes >= 1;
     let can_switch_next = !stop_account_model_fanout
@@ -2080,12 +1995,7 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
         && distinct_nodes_count < effective_node_cap
         && now < deadline;
 
-    // For OpenAI/Codex transient upstream overload (`503 server_is_overloaded`), switch
-    // immediately when an untried backup candidate exists (preserving #4374), but when no
-    // backup candidate remains (e.g. single-slot pool or small pool where every candidate is
-    // overloaded even though `distinct_nodes_count < effective_node_cap`), absorb brief spikes
-    // with up to 2 short same-slot retries before failing terminally. Anthropic
-    // `overloaded_error` is excluded and keeps immediate-switch-only behavior unchanged.
+    // Codex 503 overload switches while backups exist; when none remain, absorb spikes with up to 2 same-slot retries (not Anthropic).
     let is_codex_overload = (matches!(
         inbound_proto,
         WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
@@ -2205,11 +2115,6 @@ pub(super) const PARTIAL_CONTINUATION_DETAIL_KEYS: &[&str] = &[
     "recovery_exhausted",
 ];
 
-/// Mirror Node's `terminalRelayDetails` (`src/lib/core/errors.mjs`) + `respond.mjs`
-/// `x-should-retry: false` & `Retry-After` forwarding on terminal upstream errors
-/// (CRAG 409 `partial_provider_output_nonretryable` / `refused_continuation_conflict` /
-/// `tool_continuation_account_changed`, 410 `continuation_gone`, or explicit
-/// `error.details.retryable === false` on non-capacity statuses).
 pub(super) fn apply_terminal_upstream_error_relay(
     mut rendered: RenderedClientResponse,
     up_status: StatusCode,
@@ -2217,7 +2122,6 @@ pub(super) fn apply_terminal_upstream_error_relay(
     err_text: &str,
 ) -> RenderedClientResponse {
     let status_u16 = up_status.as_u16();
-    // Capacity errors (429 / 529) are excluded on purpose: clients are meant to retry them.
     if matches!(status_u16, 429 | 529) {
         return rendered;
     }
@@ -2331,12 +2235,6 @@ pub(super) fn apply_terminal_upstream_error_relay(
 
 const QUOTA_GUARD_REQUEST_TOO_LARGE_MESSAGE: &str = "临近额度闸线，本请求预估未命中缓存过大，未发往上游。请缩短上下文、等待窗口重置，或改用其他模型。Near the quota safety line, this large uncached request is not eligible on any account; shorten the context, wait for the window to reset, or switch to another model.";
 
-/// PANEL_API `guard_large_cold`: when every account that could take this request was excluded
-/// by the large-cold quota guard, the client gets a local non-retryable 429 instead of a
-/// retryable `pool_exhausted`. Any admitted candidate (even a busy one that spilled out of
-/// `order`) or any other blocking exclusion keeps the original error. Only members that could
-/// never serve the request (missing from the snapshot, disabled, outside the key scope or
-/// tenant) are ignored.
 pub(super) fn quota_guard_rejection(
     sched_err: &scheduler_proto::ScheduleError,
 ) -> Option<CanonicalStreamError> {
@@ -2370,7 +2268,6 @@ pub(super) fn quota_guard_rejection(
     })
 }
 
-/// Format a compact structured log summary and serialized JSON `error_details` from [`scheduler_proto::ScheduleError`].
 pub fn summarize_schedule_error(
     sched_err: &scheduler_proto::ScheduleError,
 ) -> (String, Option<String>) {
@@ -2475,19 +2372,38 @@ pub(super) fn gemini_429_flavour_details_json(
     Some(Value::Object(map).to_string())
 }
 
+const GEMINI_USAGE_ERROR_DETAIL_KEYS: &[&str] = &[
+    "gemini_lineage_telemetry",
+    "gemini_lock_reason",
+    "gemini_session_lock_quarantined",
+    "gemini_cancel_confirmed",
+    "gemini_cancel_timed_out",
+    "gemini_session_lock_retained",
+    "gemini_submission_uncertain",
+    "gemini_retry_after_sec",
+];
+
 pub(super) fn merge_gemini_lineage_telemetry_for_error(
     attempt_details: &serde_json::Map<String, Value>,
     existing_json: Option<String>,
 ) -> Option<String> {
-    let Some(tel) = attempt_details.get("gemini_lineage_telemetry") else {
+    let mut extras = Vec::new();
+    for &key in GEMINI_USAGE_ERROR_DETAIL_KEYS {
+        if let Some(val) = attempt_details.get(key) {
+            extras.push((key, val));
+        }
+    }
+    if extras.is_empty() {
         return existing_json;
-    };
+    }
     let mut map = existing_json
         .as_deref()
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    map.insert("gemini_lineage_telemetry".to_owned(), tel.clone());
+    for (key, val) in extras {
+        map.insert(key.to_owned(), val.clone());
+    }
     serde_json::to_string(&Value::Object(map)).ok()
 }
 
@@ -2508,8 +2424,7 @@ pub(super) fn extract_readable_upstream_error(
         if let Some(msg) = val.get("message").and_then(Value::as_str) {
             return msg.to_owned();
         }
-        // Don't stringify an internal identity-bearing object into the public
-        // error message. Only the separately projected fields may cross over.
+        // Never stringify an identity-bearing object into the public error message.
         if managed_cc && val.is_object() {
             return format!("Upstream returned HTTP {}", status.as_u16());
         }
@@ -2553,8 +2468,7 @@ pub(super) fn is_advisor_tool_result_unprocessable_400(
 }
 
 pub(super) fn is_invalid_thinking_signature_400(status: StatusCode, body_text: &str) -> bool {
-    // Anthropic may quote `signature` and `thinking` with backticks or single quotes. A thinking
-    // block bound to a different conversation opens with the same sentence and is not this fault.
+    // Anthropic quotes `signature`/`thinking` inconsistently; a cross-conversation thinking block opens similarly and is not this fault.
     let lower = body_text.to_ascii_lowercase().replace(['`', '\''], "");
     status == StatusCode::BAD_REQUEST
         && lower.contains("invalid signature in thinking")
@@ -2604,6 +2518,7 @@ mod diagnostic_enrichment_tests {
             error_class: ErrorClass::AuthError,
             scheduler_signature: None,
             retry_after_sec: None,
+            client_retry_after_sec: None,
             quota_headers: None,
             cooldown_scope: None,
             retry_same_account: false,
@@ -2737,6 +2652,7 @@ mod overload_retry_tests {
             error_class: ErrorClass::Overloaded529,
             scheduler_signature: None,
             retry_after_sec: None,
+            client_retry_after_sec: None,
             quota_headers: None,
             cooldown_scope: None,
             retry_same_account: true,
@@ -2759,7 +2675,6 @@ mod overload_retry_tests {
         let mut retries = 0usize;
         let mut lease = None;
 
-        // When healthy backup nodes remain and keep_session_home is off, switch immediately.
         let switched = resolve_unified_pre_commit_failure_inner(
             &pending,
             false,
@@ -2789,9 +2704,6 @@ mod overload_retry_tests {
         ));
         assert_eq!(retries, 0);
 
-        // Single-node / small-pool exhausted scenario with real default `effective_node_cap = 4`
-        // (`distinct_nodes_count = 1 < 4`, `has_backup_candidate = false`): must absorb brief
-        // overload with up to 2 short same-slot retries instead of returning `SwitchToNextNode`.
         for expected in 1..=2 {
             let action = resolve_unified_pre_commit_failure_inner(
                 &pending,
@@ -2820,7 +2732,6 @@ mod overload_retry_tests {
             assert_eq!(retries, expected);
         }
 
-        // Third consecutive overload terminates cleanly instead of looping forever.
         let third = resolve_unified_pre_commit_failure_inner(
             &pending,
             false,
@@ -2863,6 +2774,7 @@ mod overload_retry_tests {
             error_class: ErrorClass::Overloaded529,
             scheduler_signature: None,
             retry_after_sec: None,
+            client_retry_after_sec: None,
             quota_headers: None,
             cooldown_scope: None,
             retry_same_account: true,

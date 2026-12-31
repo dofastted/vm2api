@@ -1,5 +1,3 @@
-//! `refusal_session_blocks` adapter over `GatewayStore`'s PG pool.
-
 use super::js_compat::{js_trim, utf16_prefix};
 use super::{RISK_BANS_SESSION_PREFIX, Vm2Result, Vm2RiskStore, clamp_limit, map_pg_err};
 use serde::{Deserialize, Serialize};

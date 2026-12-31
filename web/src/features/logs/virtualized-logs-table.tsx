@@ -417,6 +417,56 @@ const LogRow = memo(function LogRow({
       >
         <RelativeTime date={row.createdAt} mode={timeMode} fallback='-' />
       </div>
+      <div
+        data-col='status'
+        style={columnStyles.status}
+        role='cell'
+        className='logs-text-body truncate px-1.5'
+      >
+        <div className='flex max-w-full items-center gap-1.5'>
+          <RowDetailButton
+            row={row}
+            inFlight={inFlight}
+            live={live}
+            inlineError={inlineError}
+            onClick={openRow}
+          />
+          {!inlineError && toolContinuations.length > 0 ? (
+            <Tooltip delayDuration={250}>
+              <TooltipTrigger asChild>
+                <ToolContinuationsButton
+                  count={toolContinuations.length}
+                  onClick={(event) =>
+                    onOpenDetail(row, {
+                      tab: 'logic-trace',
+                      event,
+                      triggerEl: event.currentTarget,
+                    })
+                  }
+                />
+              </TooltipTrigger>
+              <TooltipContent
+                side='bottom'
+                className='max-w-xs space-y-1 text-xs'
+              >
+                <div className='font-medium'>
+                  已合并 {toolContinuations.length} 次零 Token 工具调用
+                </div>
+                {mergedToolNames.length > 0 ? (
+                  <div className='font-mono text-[11px] text-muted-foreground'>
+                    工具: {mergedToolNames.join(', ')}
+                  </div>
+                ) : null}
+                {mergedToolDurationMs > 0 ? (
+                  <div className='text-muted-foreground'>
+                    续接耗时: {formatDuration(mergedToolDurationMs)}
+                  </div>
+                ) : null}
+              </TooltipContent>
+            </Tooltip>
+          ) : null}
+        </div>
+      </div>
       {hidden('user') ? null : (
         <div
           data-col='user'
@@ -774,56 +824,6 @@ const LogRow = memo(function LogRow({
           </TooltipButton>
         </div>
       )}
-      <div
-        data-col='status'
-        style={columnStyles.status}
-        role='cell'
-        className='logs-text-body truncate pr-3 pl-1.5'
-      >
-        <div className='flex max-w-full items-center gap-1.5'>
-          <RowDetailButton
-            row={row}
-            inFlight={inFlight}
-            live={live}
-            inlineError={inlineError}
-            onClick={openRow}
-          />
-          {!inlineError && toolContinuations.length > 0 ? (
-            <Tooltip delayDuration={250}>
-              <TooltipTrigger asChild>
-                <ToolContinuationsButton
-                  count={toolContinuations.length}
-                  onClick={(event) =>
-                    onOpenDetail(row, {
-                      tab: 'logic-trace',
-                      event,
-                      triggerEl: event.currentTarget,
-                    })
-                  }
-                />
-              </TooltipTrigger>
-              <TooltipContent
-                side='bottom'
-                className='max-w-xs space-y-1 text-xs'
-              >
-                <div className='font-medium'>
-                  已合并 {toolContinuations.length} 次零 Token 工具调用
-                </div>
-                {mergedToolNames.length > 0 ? (
-                  <div className='font-mono text-[11px] text-muted-foreground'>
-                    工具: {mergedToolNames.join(', ')}
-                  </div>
-                ) : null}
-                {mergedToolDurationMs > 0 ? (
-                  <div className='text-muted-foreground'>
-                    续接耗时: {formatDuration(mergedToolDurationMs)}
-                  </div>
-                ) : null}
-              </TooltipContent>
-            </Tooltip>
-          ) : null}
-        </div>
-      </div>
     </>
   )
 })
@@ -1914,6 +1914,16 @@ export function VirtualizedLogsTable({
                       {timeMode === 'absolute' ? '时刻' : '时间'}
                     </button>
                   </HeadCell>
+                  <HeadCell
+                    col='status'
+                    style={columnStyles.status}
+                    isResizing={resizingCol === 'status'}
+                    onResizePointerDown={handleResizePointerDown}
+                    onResizeDoubleClick={handleResizeDoubleClick}
+                    onResizeKeyDown={handleResizeKeyDown}
+                  >
+                    状态
+                  </HeadCell>
                   {isHidden('user') ? null : (
                     <HeadCell
                       col='user'
@@ -2061,17 +2071,6 @@ export function VirtualizedLogsTable({
                       性能
                     </HeadCell>
                   )}
-                  <HeadCell
-                    col='status'
-                    style={columnStyles.status}
-                    className='pr-3 pl-1.5'
-                    isResizing={resizingCol === 'status'}
-                    onResizePointerDown={handleResizePointerDown}
-                    onResizeDoubleClick={handleResizeDoubleClick}
-                    onResizeKeyDown={handleResizeKeyDown}
-                  >
-                    状态
-                  </HeadCell>
                 </div>
               </div>
             )}

@@ -1,9 +1,3 @@
-//! Optional OpenAI-compatible DeepSeek fallback judge invoked ONLY when primary TypeSafe JEV
-//! returns `Unavailable` (401/402/429/5xx/timeout/network error).
-//!
-//! Normal traffic never hits this path: zero extra latency and zero fallback tokens while the
-//! primary JEV judge is healthy.
-
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -11,6 +5,7 @@ use vm2_jscompat::json::{Object, Value};
 use vm2_jscompat::string::{JsString, lossy, slice_head, trim, w};
 
 use super::client::{AbortSignal, MsClock};
+use super::config::is_safe_jev_url;
 use super::http::{JudgeReply, JudgeRequest, JudgeTransport};
 use super::usage::{AttemptUsage, UsageRecorder, jev_key_fingerprint};
 use super::verdict::{Hit, Verdict};
@@ -118,8 +113,7 @@ fn allow_private_fallback_from_env() -> bool {
         .unwrap_or(false)
 }
 
-/// Addresses that must ALWAYS be rejected regardless of `VM2_JEV_FALLBACK_ALLOW_PRIVATE`
-/// (cloud metadata endpoints, link-local, unspecified, broadcast, multicast, documentation).
+/// Always rejected even when `VM2_JEV_FALLBACK_ALLOW_PRIVATE=1` (cloud metadata, link-local, multicast, etc.).
 fn is_always_disallowed_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
@@ -129,7 +123,7 @@ fn is_always_disallowed_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_broadcast()
                 || v4.is_multicast()
                 || v4.is_documentation()
-                // Alibaba Cloud IMDS (100.100.100.200) sits inside 100.64.0.0/10
+                // Alibaba Cloud IMDS (inside 100.64.0.0/10)
                 || oct == [100, 100, 100, 200]
         }
         std::net::IpAddr::V6(v6) => {
@@ -140,35 +134,26 @@ fn is_always_disallowed_ip(ip: std::net::IpAddr) -> bool {
             let seg0 = segs[0];
             v6.is_unspecified()
                 || v6.is_multicast()
-                // Link-local fe80::/10
                 || (seg0 & 0xffc0) == 0xfe80
-                // Deprecated site-local fec0::/10
                 || (seg0 & 0xffc0) == 0xfec0
-                // AWS IPv6 IMDS fd00:ec2::254 sits inside fc00::/7
+                // AWS IPv6 IMDS (inside fc00::/7)
                 || segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
         }
     }
 }
 
-/// Private/loopback/Tailscale addresses rejected by default, optionally permitted when
-/// `VM2_JEV_FALLBACK_ALLOW_PRIVATE=1` is set for self-hosted internal relays.
 fn is_private_or_loopback_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let oct = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                // Carrier-grade NAT / Tailscale 100.64.0.0/10
-                || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
+            v4.is_loopback() || v4.is_private() || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
         }
         std::net::IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_private_or_loopback_ip(std::net::IpAddr::V4(v4));
             }
             let seg0 = v6.segments()[0];
-            v6.is_loopback()
-                // Unique local fc00::/7
-                || (seg0 & 0xfe00) == 0xfc00
+            v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00
         }
     }
 }
@@ -362,8 +347,12 @@ pub fn validate_fallback_patch(raw: Option<&Value>, problems: &mut Vec<JsString>
         match obj.get("url") {
             Some(Value::String(u)) => {
                 let t = trim(u);
-                if !t.is_empty() && !url_ok(t) {
-                    problems.push(w("fallback.url 必须是 http(s) 地址"));
+                if !t.is_empty() {
+                    if is_safe_jev_url(&lossy(t)) {
+                        problems.push(w("fallback.url 不能指向 Safe-JEV（jevtest.tersemind.cn）"));
+                    } else if !url_ok(t) {
+                        problems.push(w("fallback.url 必须是 http(s) 地址"));
+                    }
                 }
             }
             _ => problems.push(w("fallback.url 必须是字符串")),
@@ -404,7 +393,7 @@ pub fn merge_fallback_patch(current: Option<&Value>, patch: Option<&Value>) -> O
                 .cloned()
                 .unwrap_or_default();
             for (k, v) in p.iter() {
-                // Omitted or empty api_key keeps saved secret unless explicitly cleared via null.
+                // Omitted or empty api_key keeps saved secret; only explicit null clears it.
                 if vm2_jscompat::string::eq_str(k, "api_key") {
                     match v {
                         Value::Null => merged.set("api_key", Value::str("")),
@@ -432,7 +421,6 @@ fn strip_thinking_blocks(input: &str) -> String {
             let end = start + 7 + rel_end + 8;
             out.replace_range(start..end, "");
         } else {
-            // Unclosed think tag: strip to end if nothing JSON-like follows.
             out.truncate(start);
             break;
         }
@@ -591,8 +579,6 @@ pub fn parse_openai_fallback_verdict(body: &[u8], threshold: f64) -> Option<Pars
     })
 }
 
-/// Execute one OpenAI-compatible DeepSeek fallback classification call.
-/// Returns `None` if the fallback itself fails, times out, or returns unparseable output.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_openai_fallback(
     transport: &dyn JudgeTransport,
@@ -686,7 +672,7 @@ pub async fn run_openai_fallback(
                 usage_rec.http_status = (status != 0).then_some(f64::from(status));
                 usage_rec.outcome = "invalid_response";
             }
-            JudgeReply::Ok { status, body } => {
+            JudgeReply::Ok { status, body, .. } => {
                 usage_rec.http_status = Some(f64::from(status));
                 if let Some(parsed) = parse_openai_fallback_verdict(&body, cfg.threshold) {
                     usage_rec.outcome = "success";
@@ -807,28 +793,24 @@ mod tests {
             "http://8.8.8.8/v1",
         ];
 
-        // Default (allow_private = false): reject both cloud metadata and private relays.
         for bad in always_blocked.iter().chain(private_relays.iter()) {
             assert!(
                 !is_allowed_fallback_url_with_private(bad, false),
                 "URL must be rejected by default: {bad}"
             );
         }
-        // Escape hatch (allow_private = true): cloud metadata and non-http(s) remain ALWAYS rejected.
         for bad in always_blocked {
             assert!(
                 !is_allowed_fallback_url_with_private(bad, true),
                 "cloud metadata / non-http(s) URL must ALWAYS be rejected even with allow_private=true: {bad}"
             );
         }
-        // Escape hatch (allow_private = true): RFC1918 / loopback / Tailscale / internal relays are allowed.
         for priv_url in private_relays {
             assert!(
                 is_allowed_fallback_url_with_private(priv_url, true),
                 "private/loopback/Tailscale URL must be allowed when allow_private=true: {priv_url}"
             );
         }
-        // Public URLs are always allowed.
         for good in public_urls {
             assert!(
                 is_allowed_fallback_url_with_private(good, false),

@@ -238,8 +238,6 @@ async fn pipelined_hold_observes_prior_writer_and_rejects_unlocked_keys() {
         loop {
             tokio::select! {
                 _ = &mut pending => panic!("reservation bypassed the row lock"),
-                // pg_stat_activity may retain the pre-checkout backend list
-                // throughout this transaction. Inspect the live wait instead.
                 blocked = tx.query_one(
                     "SELECT EXISTS (SELECT FROM pg_locks
                       WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))", &[]
@@ -453,12 +451,10 @@ async fn process_exit_leaves_unknown_held_and_terminal_recoverable() {
             .get::<_, i64>(0),
             1
         );
-        // Model abrupt loss of the originating instance, including its local queue.
         std::process::exit(42);
     }
     let pg = fixture().await.expect("isolated PG required");
     assert!(crate::db::test_pg::is_loopback(&pg.url));
-    // The child takes the production cold-snapshot path before flushing.
     pg.pool
         .get()
         .await
@@ -470,8 +466,6 @@ async fn process_exit_leaves_unknown_held_and_terminal_recoverable() {
         )
         .await
         .unwrap();
-    // An explicitly supplied older gateway-store test executable writes the same
-    // fixture for the rolling-upgrade case. The recovering process is always new.
     let origin = std::env::var_os("VM2API_TEST_QUOTA_ORIGIN_BIN")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::current_exe().unwrap());
@@ -516,8 +510,6 @@ async fn process_exit_leaves_unknown_held_and_terminal_recoverable() {
 
 async fn released(pg: &IsolatedPgSchema) {
     tokio::time::timeout(Duration::from_secs(3), async {
-        // Refunds run independently. An intermediate sample may contain
-        // several rows from the same committed batch.
         while pg
             .pool
             .get()
@@ -599,8 +591,6 @@ async fn queued_hash_reads_share_only_the_checkout_and_cancel_safely() {
         assert_eq!(record.unwrap().unwrap().id.as_str(), "k");
     }
     assert!(auth.pending_reads.lock().is_empty());
-    // The MVCC snapshot includes the local overlay. Neither the ordinary
-    // checkout group nor a later request may reuse that snapshot.
     let mut busy = Vec::new();
     for _ in 0..pg.pool.status().max_size {
         busy.push(pg.pool.get().await.unwrap());
@@ -676,7 +666,6 @@ async fn cached_key_reads_pick_up_policy_columns_after_migration() {
             .unwrap();
         assert_eq!(old.tier_policy.unwrap()["device_id_trust"], "trusted");
     }
-    // An existing NULL is malformed, unlike a missing legacy column.
     db.batch_execute(
         "ALTER TABLE api_keys ADD COLUMN device_id_trust text DEFAULT 'untrusted',
          ADD COLUMN key_mode text, ADD COLUMN image_billing jsonb,
@@ -746,6 +735,396 @@ async fn auth_binding_profile_join_never_grants_fallback_candidates() {
     assert_eq!(legacy.allowed_pool_ids[0].as_str(), "legacy");
     assert_eq!(legacy.tier_policy.unwrap()["jev_profile"], "bypass_trusted");
     drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn scoped_key_read_preserves_bindings_under_concurrent_settlement() {
+    let Some(pg) = fixture().await else { return };
+    let redis_url = std::env::var("VM2API_TEST_REDIS_URL")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let cache = Arc::new(
+        GatewayCache::connect(GatewayCacheConfig {
+            key_prefix: format!("s201-race-{}:", uuid::Uuid::new_v4().simple()),
+            redis_url: redis_url.clone(),
+            ..GatewayCacheConfig::default()
+        })
+        .await,
+    );
+    let auth = GatewayAuthStore::new(pg.db(), cache.clone(), AuthStoreConfig::default());
+    let scoped_raw = "sk-scoped-concurrent-settlement";
+    let image_raw = "sk-image-concurrent-settlement";
+    let scoped_hash = auth.hash_api_key(scoped_raw);
+    let image_hash = auth.hash_api_key(image_raw);
+    {
+        let db = pg.pool.get().await.unwrap();
+        db.batch_execute(
+            "ALTER TABLE api_keys ADD COLUMN owner_id text, ADD COLUMN permission_tier text,
+             ADD COLUMN default_pool_id text, ADD COLUMN pool_binding_mode text,
+             ADD COLUMN allowed_endpoints text, ADD COLUMN allowed_gemini_envs text,
+             ADD COLUMN device_id_trust text DEFAULT 'trusted',
+             ADD COLUMN key_mode text DEFAULT 'standard',
+             ADD COLUMN image_billing jsonb,
+             ADD COLUMN access_mode text,
+             ADD COLUMN platforms jsonb;
+             CREATE TABLE api_key_pool_bindings(api_key_id text, pool_id text, is_default integer);
+             CREATE TABLE scheduler_pools(id text PRIMARY KEY, jev_profile text);
+             INSERT INTO scheduler_pools VALUES ('pool-custom', 'enforce');",
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO api_keys (id, key, key_hash, status, category, group_type, key_mode, access_mode, platforms, pool_binding_mode, default_pool_id, quota, quota_used, requests)
+             VALUES ('k-scoped', 'hmac:' || $1, 'scope:' || $1, 'active', 'oauth', 'all', 'standard', 'scoped', '[]'::jsonb, 'strict_pool', 'pool-custom', 100.0, 0.0, 0),
+                    ('k-image', 'hmac:' || $2, $2, 'active', 'oauth', 'all', 'image_only', NULL, NULL, 'strict_pool', 'pool-custom', 100.0, 0.0, 0)",
+            &[&scoped_hash, &image_hash],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE api_keys SET allowed_models = '[\"gpt-image-2.6-flare\"]', image_billing = '{\"mode\":\"actual\"}'::jsonb WHERE id = 'k-image'",
+            &[],
+        )
+        .await
+        .unwrap();
+        db.batch_execute(
+            "INSERT INTO api_key_pool_bindings VALUES ('k-scoped', 'pool-custom', 1), ('k-image', 'pool-custom', 1);",
+        )
+        .await
+        .unwrap();
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut writers = Vec::new();
+    for key_id in ["k-scoped", "k-image"] {
+        let pool = pg.pool.clone();
+        let stop = Arc::clone(&stop);
+        writers.push(tokio::spawn(async move {
+            let db = pool.get().await.unwrap();
+            let stmt = db
+                .prepare_cached(
+                    "UPDATE api_keys SET quota_used = quota_used + 0.001, requests = requests + 1 WHERE id = $1",
+                )
+                .await
+                .unwrap();
+            while !stop.load(Ordering::Relaxed) {
+                db.execute(&stmt, &[&key_id]).await.unwrap();
+            }
+        }));
+    }
+
+    let cache_key = format!("{APIKEY_AUTH_PREFIX}{scoped_hash}");
+    for iter in 0..250usize {
+        cache.delete_l1(&cache_key);
+        if redis_url.is_some() {
+            let _ = cache
+                .invalidate_key_checked(&cache_key, &[APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX])
+                .await;
+        }
+        let rec = auth
+            .authenticate_api_key(scoped_raw)
+            .await
+            .unwrap_or_else(|e| panic!("iter {iter}: scoped auth failed: {e}"))
+            .expect("scoped key must exist");
+        assert_eq!(
+            rec.allowed_pool_ids
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>(),
+            ["pool-custom"],
+            "iter {iter}: authenticate_api_key lost allowed_pool_ids under concurrent settlement"
+        );
+        assert_eq!(
+            rec.policy_str("default_pool_id"),
+            Some("pool-custom"),
+            "iter {iter}: authenticate_api_key lost default_pool_id"
+        );
+        let policy = rec.tier_policy.as_ref().unwrap();
+        assert_eq!(
+            policy["jev_profile"], "enforce",
+            "iter {iter}: authenticate_api_key lost default jev_profile"
+        );
+        assert_eq!(
+            policy["pool_jev_profiles"]["pool-custom"], "enforce",
+            "iter {iter}: authenticate_api_key lost pool_jev_profiles"
+        );
+
+        let refreshed = crate::auth::pg::refresh_api_keys_pg(&pg.pool, &["k-scoped".into()]).await;
+        assert!(
+            refreshed.refresh_failed_ids.is_empty(),
+            "iter {iter}: refresh failed: {:?}",
+            refreshed.refresh_failed_ids
+        );
+        let r_rec = &refreshed.refreshed[0];
+        assert_eq!(
+            r_rec
+                .allowed_pool_ids
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>(),
+            ["pool-custom"],
+            "iter {iter}: refresh_api_keys_pg lost allowed_pool_ids under concurrent settlement"
+        );
+
+        let img_rec = load_api_key_pg(&pg.pool, "k-image", true)
+            .await
+            .unwrap_or_else(|e| {
+                panic!("iter {iter}: image_only read failed under concurrent settlement: {e}")
+            })
+            .expect("image key must exist");
+        assert_eq!(
+            img_rec
+                .allowed_pool_ids
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>(),
+            ["pool-custom"],
+            "iter {iter}: image_only read lost allowed_pool_ids"
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for w in writers {
+        w.await.unwrap();
+    }
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn legacy_key_scope_migration_read_never_widens_across_snapshots() {
+    let Some(pg) = fixture().await else { return };
+    let hash = "legacy-widen-hash";
+    {
+        let db = pg.pool.get().await.unwrap();
+        db.batch_execute(
+            "ALTER TABLE api_keys ADD COLUMN owner_id text, ADD COLUMN permission_tier text,
+             ADD COLUMN default_pool_id text, ADD COLUMN pool_binding_mode text,
+             ADD COLUMN allowed_endpoints text, ADD COLUMN allowed_gemini_envs text,
+             ADD COLUMN device_id_trust text DEFAULT 'trusted',
+             ADD COLUMN key_mode text DEFAULT 'standard',
+             ADD COLUMN image_billing jsonb,
+             ADD COLUMN access_mode text,
+             ADD COLUMN platforms jsonb;
+             CREATE TABLE api_key_pool_bindings(api_key_id text, pool_id text, is_default integer);
+             CREATE TABLE scheduler_pools(id text PRIMARY KEY, jev_profile text);
+             INSERT INTO scheduler_pools VALUES ('pool-a', 'enforce');",
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO api_keys (id, key, key_hash, status, category, group_type, key_mode, access_mode, platforms, pool_binding_mode, default_pool_id)
+             VALUES ('k-widen', 'hmac:' || $1, $1, 'active', 'oauth', 'all', 'standard', NULL, NULL, 'legacy_scope', NULL)",
+            &[&hash],
+        )
+        .await
+        .unwrap();
+        db.batch_execute("INSERT INTO api_key_pool_bindings VALUES ('k-widen', 'pool-a', 0);")
+            .await
+            .unwrap();
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_pool = pg.pool.clone();
+    let writer_stop = Arc::clone(&stop);
+    let writer = tokio::spawn(async move {
+        let mut db = writer_pool.get().await.unwrap();
+        let mut to_scoped = true;
+        while !writer_stop.load(Ordering::Relaxed) {
+            let tx = db.transaction().await.unwrap();
+            if to_scoped {
+                tx.execute(
+                    "UPDATE api_keys SET access_mode='scoped', platforms='[\"anthropic\"]'::jsonb, pool_binding_mode='strict_pool', key_hash='scope:' || $1 WHERE id='k-widen'",
+                    &[&hash],
+                )
+                .await
+                .unwrap();
+                tx.execute(
+                    "DELETE FROM api_key_pool_bindings WHERE api_key_id='k-widen'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            } else {
+                tx.execute(
+                    "UPDATE api_keys SET access_mode=NULL, platforms=NULL, pool_binding_mode='legacy_scope', key_hash=$1 WHERE id='k-widen'",
+                    &[&hash],
+                )
+                .await
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO api_key_pool_bindings VALUES ('k-widen', 'pool-a', 0)",
+                    &[],
+                )
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
+            to_scoped = !to_scoped;
+        }
+    });
+
+    let db = pg.pool.get().await.unwrap();
+    for iter in 0..400usize {
+        let rec = load_api_key_pg_with_client(&db, hash, false)
+            .await
+            .unwrap_or_else(|e| panic!("iter {iter}: atomic read failed: {e}"))
+            .expect("key must exist");
+        let mode = rec.policy_str("access_mode");
+        let pools: Vec<&str> = rec.allowed_pool_ids.iter().map(|p| p.as_str()).collect();
+        match mode {
+            None => assert_eq!(
+                pools,
+                ["pool-a"],
+                "iter {iter}: PRIVILEGE WIDENING! legacy key read saw empty allowed_pool_ids from post-migration snapshot"
+            ),
+            Some("scoped") => assert!(
+                pools.is_empty(),
+                "iter {iter}: torn snapshot! scoped key read saw pre-migration binding {pools:?}"
+            ),
+            other => panic!("iter {iter}: unexpected access_mode {other:?}"),
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    writer.await.unwrap();
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn upgrade_rejects_stale_v3_corrupted_scoped_cache_in_redis_and_l1() {
+    let Some(pg) = fixture().await else { return };
+    let redis_url = std::env::var("VM2API_TEST_REDIS_URL")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let cache = Arc::new(
+        GatewayCache::connect(GatewayCacheConfig {
+            key_prefix: format!("s201-v3-{}:", uuid::Uuid::new_v4().simple()),
+            redis_url: redis_url.clone(),
+            ..GatewayCacheConfig::default()
+        })
+        .await,
+    );
+    let auth = GatewayAuthStore::new(pg.db(), cache.clone(), AuthStoreConfig::default());
+    let raw = "sk-scoped-v3-stale-upgrade";
+    let hash = auth.hash_api_key(raw);
+    {
+        let db = pg.pool.get().await.unwrap();
+        db.batch_execute(
+            "ALTER TABLE api_keys ADD COLUMN owner_id text, ADD COLUMN permission_tier text,
+             ADD COLUMN default_pool_id text, ADD COLUMN pool_binding_mode text,
+             ADD COLUMN allowed_endpoints text, ADD COLUMN allowed_gemini_envs text,
+             ADD COLUMN device_id_trust text DEFAULT 'trusted',
+             ADD COLUMN key_mode text DEFAULT 'standard',
+             ADD COLUMN image_billing jsonb,
+             ADD COLUMN access_mode text,
+             ADD COLUMN platforms jsonb;
+             CREATE TABLE api_key_pool_bindings(api_key_id text, pool_id text, is_default integer);
+             CREATE TABLE scheduler_pools(id text PRIMARY KEY, jev_profile text);
+             INSERT INTO scheduler_pools VALUES ('pool-custom', 'enforce');",
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO api_keys (id, key, key_hash, status, category, group_type, key_mode, access_mode, platforms, pool_binding_mode, default_pool_id)
+             VALUES ('k-v3-stale', 'hmac:' || $1, 'scope:' || $1, 'active', 'oauth', 'all', 'standard', 'scoped', '[]'::jsonb, 'strict_pool', 'pool-custom')",
+            &[&hash],
+        )
+        .await
+        .unwrap();
+        db.batch_execute(
+            "INSERT INTO api_key_pool_bindings VALUES ('k-v3-stale', 'pool-custom', 1);",
+        )
+        .await
+        .unwrap();
+    }
+
+    let mut corrupted = load_api_key_pg(&pg.pool, "k-v3-stale", true)
+        .await
+        .unwrap()
+        .unwrap();
+    corrupted.allowed_pool_ids.clear();
+    if let Some(obj) = corrupted
+        .tier_policy
+        .as_mut()
+        .and_then(|v| v.as_object_mut())
+    {
+        obj.insert("default_pool_id".into(), serde_json::Value::Null);
+        obj.insert("jev_profile".into(), serde_json::Value::Null);
+        obj.insert("pool_jev_profiles".into(), serde_json::json!({}));
+    }
+    let stale_v3 = serde_json::json!({"v": 3, "data": corrupted});
+    let cache_key = format!("{APIKEY_AUTH_PREFIX}{hash}");
+    cache
+        .set(
+            &cache_key,
+            &stale_v3,
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+            &[APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX],
+        )
+        .await;
+
+    let healed_from_l1 = auth.authenticate_api_key(raw).await.unwrap().unwrap();
+    assert_eq!(
+        healed_from_l1
+            .allowed_pool_ids
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>(),
+        ["pool-custom"]
+    );
+    assert_eq!(
+        healed_from_l1.policy_str("default_pool_id"),
+        Some("pool-custom")
+    );
+    let l1_after =
+        serde_json::from_str::<serde_json::Value>(&cache.get_l1_raw(&cache_key).unwrap()).unwrap();
+    assert_eq!(l1_after["v"], 4);
+
+    if redis_url.is_some() {
+        cache
+            .set(
+                &cache_key,
+                &stale_v3,
+                Duration::from_secs(60),
+                Duration::from_secs(300),
+                &[APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX],
+            )
+            .await;
+        cache.delete_l1(&cache_key);
+        let healed_from_l2 = auth.authenticate_api_key(raw).await.unwrap().unwrap();
+        assert_eq!(
+            healed_from_l2
+                .allowed_pool_ids
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>(),
+            ["pool-custom"]
+        );
+        assert_eq!(
+            healed_from_l2.policy_str("default_pool_id"),
+            Some("pool-custom")
+        );
+        assert_eq!(
+            healed_from_l2.tier_policy.as_ref().unwrap()["jev_profile"],
+            "enforce"
+        );
+        cache.delete_l1(&cache_key);
+        let l2_hits_before = cache.l2_hit_count();
+        let l2_hit = auth.authenticate_api_key(raw).await.unwrap().unwrap();
+        assert_eq!(cache.l2_hit_count(), l2_hits_before + 1);
+        assert_eq!(
+            l2_hit
+                .allowed_pool_ids
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>(),
+            ["pool-custom"]
+        );
+    }
+
     pg.cleanup().await;
 }
 
@@ -894,7 +1273,6 @@ async fn pool_wait_during_reconcile_does_not_block_overlay_retirement() {
     {
         let lookup = auth.authenticate_with_mvcc_reconcile("missing", "test", 0);
         tokio::pin!(lookup);
-        // Drive exactly one poll. No timing assumptions or background tasks.
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(std::future::Future::poll(lookup.as_mut(), &mut cx).is_pending());
         assert_eq!(pg.pool.status().waiting, 1);
@@ -928,13 +1306,10 @@ async fn parallel_last_unit_refund_late_replay_and_exactly_one_charge() {
     let Some(pg) = fixture().await else { return };
     let a = store(&pg);
     let b = store(&pg);
-    // Same caller-supplied ID is deliberately reused. Only the server op owns the hold.
     let mut tasks = tokio::task::JoinSet::new();
     for i in 0..32 {
         let store = if i % 2 == 0 { a.clone() } else { b.clone() };
         tasks.spawn(async move {
-            // Half the contenders observed an empty hint before anyone committed.
-            // The later PG lock must still serialize both paths.
             if i % 2 == 0 {
                 store
                     .reserve_after_admission("k", "same-id", true)
@@ -1136,8 +1511,6 @@ async fn dispatch_batch_recovers_exact_intents_without_replaying_writes() {
     db.execute("UPDATE api_keys SET quota_requests=3 WHERE id='k'", &[])
         .await
         .unwrap();
-    // The isolated fault proxy also runs this test, cutting the connection
-    // after PG acknowledges the transaction containing UPDATE 3.
     let (a, b, c, d) = tokio::join!(biased;
         auth.reserve_for_dispatch("k","same","sa",true),
         auth.reserve_for_dispatch("k","same","sb",true),
@@ -1195,8 +1568,6 @@ async fn hot_writer_drains_one_more_batch_without_polling_or_overdraft() {
             assert!(f.as_mut().poll(&mut cx).is_pending());
         }
     }
-    // Cancel one registered follower. The remaining 64 still form two full
-    // batches. Only the first leader will be polled until both have committed.
     drop(calls.remove(40));
     drop(busy.pop());
     let leader = calls.remove(0).await.unwrap().unwrap();
@@ -1234,7 +1605,6 @@ async fn hot_writer_drains_one_more_batch_without_polling_or_overdraft() {
 async fn drain_yields_a_contended_client_then_finishes_without_polling_callers() {
     let Some(pg) = fixture().await else { return };
     let auth = store(&pg);
-    // Another key owns the resident seat, so this writer has to yield.
     let seat = auth.reservation_lanes.resident_seat();
     let _resident = seat.try_lock().unwrap();
     let mut busy = Vec::new();
@@ -1262,7 +1632,6 @@ async fn drain_yields_a_contended_client_then_finishes_without_polling_callers()
                  WHERE scheduler_request_id IS NOT NULL";
     drop(busy.pop());
     let leader = calls.remove(0).await.unwrap().unwrap();
-    // Two full batches, then the unrelated waiter owns the only free client.
     let client = tokio::time::timeout(Duration::from_secs(3), other)
         .await
         .unwrap()
@@ -1270,8 +1639,6 @@ async fn drain_yields_a_contended_client_then_finishes_without_polling_callers()
     let row = busy[0].query_one(armed, &[]).await.unwrap();
     assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (64, 2));
     drop(client);
-    // The final caller hasn't been polled since it queued. Its batch of one
-    // must still reserve and arm in two separate transactions.
     let row = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let row = busy[0].query_one(armed, &[]).await.unwrap();
@@ -1321,13 +1688,10 @@ async fn resident_writer_finishes_its_backlog_on_one_contended_client() {
     }
     drop(busy.pop());
     let leader = calls.remove(0).await.unwrap().unwrap();
-    // The unrelated waiter still gets the client, after a bounded run.
     let client = tokio::time::timeout(Duration::from_secs(3), other)
         .await
         .unwrap()
         .unwrap();
-    // The last caller is answered while no client is free. Its batch already
-    // ran on the resident client, and the hard quota refused it.
     let last = tokio::time::timeout(Duration::from_secs(1), calls.pop().unwrap())
         .await
         .expect("the third batch queued for the pool again")
@@ -1349,7 +1713,6 @@ async fn resident_writer_finishes_its_backlog_on_one_contended_client() {
         ),
         (64, 2, 64)
     );
-    // The seat is free again for whichever key needs it next.
     assert!(auth.reservation_lanes.resident_seat().try_lock().is_ok());
     let mut held = vec![leader];
     for call in calls {
@@ -1361,7 +1724,6 @@ async fn resident_writer_finishes_its_backlog_on_one_contended_client() {
     pg.cleanup().await;
 }
 
-// Columns the key loader requires on top of the initial schema.
 const LOADER_COLUMNS: &str =
     "ALTER TABLE api_keys ADD COLUMN owner_id text, ADD COLUMN permission_tier text,
      ADD COLUMN default_pool_id text, ADD COLUMN pool_binding_mode text,
@@ -1414,8 +1776,6 @@ async fn settlement_refreshes_its_key_without_a_second_pool_queue() {
         .await
         .unwrap()
         .unwrap();
-    // The unrelated waiter keeps the only free client. The refreshed row is
-    // the only source of this hash, so the read cannot have queued again.
     tokio::time::timeout(Duration::from_secs(1), async {
         while auth
             .handed_off_keys
@@ -1427,7 +1787,6 @@ async fn settlement_refreshes_its_key_without_a_second_pool_queue() {
     })
     .await
     .expect("post-commit refresh queued for the pool again");
-    // Without Redis the invalidation itself still needs one client for NOTIFY.
     drop(client);
     tokio::time::timeout(Duration::from_secs(3), settling)
         .await
@@ -1483,7 +1842,6 @@ async fn settlement_never_holds_a_client_while_waiting_for_the_cache_lock() {
         tokio::spawn(async move { held.record_billing_delta_with_stage(delta, true).await });
     wait_for_pool_waiters(&pg, 1).await;
     drop(busy.pop());
-    // The bill commits, then the client comes back although the lock is held.
     let client = tokio::time::timeout(Duration::from_secs(3), pg.pool.get())
         .await
         .expect("settlement kept its client behind the cache lock")
@@ -1530,7 +1888,6 @@ async fn committed_settlement_serves_a_snapshot_reader_only_without_a_writer() {
         .unwrap()
         .unwrap()
         .unwrap();
-    // No writer is waiting now. The reader is next, ahead of the pool queue.
     lane.offer_committed(busy.pop().unwrap());
     let (client, donated) = tokio::time::timeout(Duration::from_secs(2), reader)
         .await
@@ -1606,8 +1963,6 @@ async fn committed_batch_arms_live_siblings_before_receipt_polling() {
     drop(cancelled);
     tx.commit().await.unwrap();
     let first = leader.await.unwrap().unwrap();
-    // The late sibling hasn't been polled since queuing. Verify both durable
-    // transitions and retain any accidental intent even after a refund.
     let row = probe
         .query_one(
             "SELECT array_agg(id ORDER BY id), count(DISTINCT prepare_xid),
@@ -1694,7 +2049,6 @@ async fn live_intents_share_prepared_connection_and_fence_stale_peer() {
         .unwrap();
     let release = async {
         tokio::task::yield_now().await;
-        // One writer must serve all four even with just one free connection.
         drop(busy.pop());
     };
     let (a, b, c, d, _) = tokio::join!(biased;
@@ -1789,8 +2143,6 @@ async fn settled_peer_does_not_claim_a_later_batch_or_skip_failed_commit() {
         .unwrap();
     assert_eq!(counts().await, [2, 2, 84, 1, 2]);
 
-    // The original caller was delayed after staging. Its exact op was
-    // committed by its peer. It must not flush the next caller's work.
     assert!(held[2].stage_billing_overlay(&delta()));
     held[0]
         .record_billing_delta_with_stage(delta(), true)
@@ -1819,8 +2171,6 @@ async fn saturated_key_shares_commit_without_overspending_or_arming_cancelled_re
         .batch_execute("UPDATE api_keys SET quota_requests=4 WHERE id='k'")
         .await
         .unwrap();
-    // Poll each call up to the pool or lane wait. All use the same external
-    // correlation label, which must never be used as the ownership token.
     let mut tasks = Vec::new();
     for _ in 0..10 {
         let mut future = Box::pin(a.prepare_request("k", "repeated", true));
@@ -1835,8 +2185,6 @@ async fn saturated_key_shares_commit_without_overspending_or_arming_cancelled_re
     let probe = pool.pop().unwrap();
     drop(pool);
     let mut held = Vec::new();
-    // Poll concurrently. A writer may take another caller's ticket.
-    // The tasks borrow the store, so drive them with a single polling scope.
     let mut active: Vec<_> = tasks.into_iter().map(Some).collect();
     tokio::time::timeout(
         Duration::from_secs(5),
@@ -2022,7 +2370,6 @@ async fn overflow_rejoins_shared_reservation_after_candidate_cancellation() {
     for _ in 0..72 {
         pending.push(Box::pin(auth.prepare_request("k", "same", true)));
     }
-    // Only the original writer and the seven overflow callers survive.
     {
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         for call in &mut pending {
@@ -2226,7 +2573,6 @@ async fn busy_key_does_not_fan_out_after_two_seconds_of_pool_pressure() {
         .await
         .unwrap();
     let mut calls = Vec::new();
-    // Exercise both the bounded peer list and callers beyond its capacity.
     for _ in 0..72 {
         calls.push(Box::pin(auth.prepare_request("k", "same", true)));
     }
@@ -2240,8 +2586,6 @@ async fn busy_key_does_not_fan_out_after_two_seconds_of_pool_pressure() {
         }
         assert_eq!(pg.pool.status().waiting, 1, "one same-key PG checkout");
     }
-    // Cancel overflow and the original writer. The next live caller must
-    // collect only the remaining peers, including identical correlation IDs.
     calls.truncate(9);
     drop(calls.remove(0));
     let probe = busy.pop().unwrap();
@@ -2324,7 +2668,6 @@ async fn hot_key_waiters_leave_pool_room_and_cancel_without_charging() {
     .expect("unrelated key must not wait behind the hot row")
     .unwrap()
     .unwrap();
-    // Blocker, one hot writer and the unrelated key.
     assert!(pg.pool.status().size <= 3);
     hot.shutdown().await;
     drop(other);
@@ -2362,7 +2705,6 @@ async fn cancel_during_pg_admission_does_not_orphan_the_hold() {
     task.abort();
     assert!(task.await.is_err());
     tx.commit().await.unwrap();
-    // A second key lock queues behind the detached transaction before checking cleanup.
     db.query_one("SELECT id FROM api_keys WHERE id='k' FOR UPDATE", &[])
         .await
         .unwrap();
@@ -2461,7 +2803,6 @@ async fn reconciled_bill_never_exposes_the_stale_redis_window() {
         [key.window_5h.used, key.window_1d.used, key.window_7d.used]
     };
     assert_eq!(windows().await, [0.0; 3]);
-    // The record from before the charge has to be in Redis, not only in L1.
     let cache_key = format!("{APIKEY_AUTH_PREFIX}{hash}");
     let prefixes = [APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX];
     cache.delete_l1(&cache_key);
@@ -2473,7 +2814,6 @@ async fn reconciled_bill_never_exposes_the_stale_redis_window() {
     let held = auth.reserve_request_quota("k", "a").await.unwrap().unwrap();
     let refresh = auth.post_commit_cache_lock.lock().await;
     let settling = charge_before_refresh(&held).await;
-    // The first read retires the bill, which its refresh has yet to do.
     assert_eq!(auth.pending_overlay.len(), 1);
     assert_eq!(windows().await, [0.25; 3]);
     assert!(auth.pending_overlay.is_empty());
@@ -2516,8 +2856,6 @@ async fn reservation_and_settlement_do_not_wait_for_each_other() {
     db.batch_execute("UPDATE api_keys SET quota_requests=2 WHERE id='k'")
         .await
         .unwrap();
-    // A settlement holds the row across its COMMIT. It has not freed anything
-    // yet, so the reservation must succeed without waiting and without excess.
     let tx = db.transaction().await.unwrap();
     tx.batch_execute("UPDATE api_keys SET quota_requests_used=quota_requests_used+1 WHERE id='k'")
         .await
@@ -2549,8 +2887,6 @@ async fn reservation_locks_the_key_before_the_hold_foreign_key_check() {
     let auth = store(&pg);
     let mut gate = pg.pool.get().await.unwrap();
     let mut peer = pg.pool.get().await.unwrap();
-    // A completed INSERT would already hold KEY SHARE through the foreign key,
-    // masking a missing lock in the gateway's preceding SELECT.
     gate.batch_execute(
         "ALTER TABLE api_keys ADD COLUMN key_mode text DEFAULT 'standard';
          UPDATE api_keys SET quota_requests=2 WHERE id='k';
@@ -2650,8 +2986,6 @@ async fn row_locking_gateway_cannot_overdraw_beside_a_new_one() {
     )
     .await
     .unwrap();
-    // The previous protocol, verbatim: row lock, then a counting INSERT whose
-    // snapshot cannot contain the open transaction above.
     let peer = tokio::spawn(async move {
         let tx = old.transaction().await.unwrap();
         tx.execute("SELECT 1 FROM api_keys WHERE id='k' FOR NO KEY UPDATE", &[])
@@ -2675,7 +3009,6 @@ async fn row_locking_gateway_cannot_overdraw_beside_a_new_one() {
     tx.commit().await.unwrap();
     assert_eq!(peer.await.unwrap(), 0, "both gateways took the last unit");
     assert_eq!(live_op(&pg).await.as_deref(), Some("req:new"));
-    // Alone it still gets its unit, with the same causal evidence.
     for sql in [
         "DELETE FROM request_quota_holds",
         "INSERT INTO request_quota_holds(op_id,api_key_id,request_id,owner_id,prepare_until)
@@ -2746,21 +3079,17 @@ async fn forged_or_premature_intents_are_rejected_by_the_database() {
     let violates = |err: tokio_postgres::Error| {
         assert_eq!(err.code().unwrap().code(), "23514", "{err:?}");
     };
-    // Intent inside the reservation's own transaction.
     violates(
         db.batch_execute(&format!("BEGIN;{hold}{arm}COMMIT"))
             .await
             .unwrap_err(),
     );
     db.batch_execute("ROLLBACK").await.unwrap();
-    // An uncommitted hold is invisible to a peer: nothing to arm.
     let peer = pg.pool.get().await.unwrap();
     let tx = db.transaction().await.unwrap();
     tx.batch_execute(hold).await.unwrap();
     assert_eq!(peer.execute(arm, &[]).await.unwrap(), 0);
     tx.commit().await.unwrap();
-    // Evidence cannot be omitted, borrowed from the wrong snapshot, or rewritten
-    // to a hold which that snapshot had not seen.
     assert_eq!(peer.execute(arm, &[]).await.unwrap(), 1);
     for forged in [
         "intent_xid=NULL,intent_snapshot=NULL",
@@ -2824,7 +3153,6 @@ async fn administrator_lock_is_not_starved_by_continuous_reservations() {
     pg.cleanup().await;
 }
 
-/// Keys with their own token and dollar amounts. The first letter names the group.
 async fn add_keys(pg: &IsolatedPgSchema, group: &str, count: i32) {
     let db = pg.pool.get().await.unwrap();
     db.execute(
@@ -2834,7 +3162,6 @@ async fn add_keys(pg: &IsolatedPgSchema, group: &str, count: i32) {
     )
     .await
     .unwrap();
-    // The ledger table is otherwise created by the first settlement.
     ensure_billing_ops_table_pg(&db, &AtomicBool::new(false))
         .await
         .unwrap();
@@ -2870,7 +3197,6 @@ async fn hold_keys(
     held
 }
 
-/// Queue every operation while another batch runs, then let one owner take them.
 async fn settle_together(
     auth: &Arc<GatewayAuthStore>,
     held: &[(String, Arc<dyn AuthStore>)],
@@ -2896,7 +3222,6 @@ async fn settle_together(
     results
 }
 
-/// Requests, used units, ledger entries and open holds of one key.
 async fn charged(pg: &IsolatedPgSchema, key: &str) -> [i64; 4] {
     let row = pg
         .pool
@@ -2951,14 +3276,12 @@ async fn hundred_keys_share_commits_and_match_single_settlement_exactly() {
     };
     let keys = |group: &'static str| (0..100).map(move |i| format!("{group}{i:03}"));
 
-    // Everything queued behind one batch is one journal and one accounting commit.
     let held = hold_keys(&auth, keys("b")).await;
     let results = settle_together(&auth, &held).await;
     assert!(results.values().all(Result::is_ok), "{results:?}");
     assert_eq!(results.len(), 100);
     assert_eq!(commits().await, (1, 1));
 
-    // Without help the pace alone bounds the number of batches.
     let held = hold_keys(&auth, keys("b")).await;
     let started = std::time::Instant::now();
     let mut calls = tokio::task::JoinSet::new();
@@ -2975,7 +3298,6 @@ async fn hundred_keys_share_commits_and_match_single_settlement_exactly() {
         "{journals} {charges} of {allowed}"
     );
 
-    // The reference: every operation in its own two commits.
     let single = store(&pg);
     for _ in 0..2 {
         let held = hold_keys(&single, keys("s")).await;
@@ -3034,7 +3356,6 @@ async fn bad_operations_fail_alone_and_are_charged_once_after_repair() {
     .await
     .unwrap();
     let held = hold_keys(&auth, (0..8).map(|i| format!("b{i:03}"))).await;
-    // Evidence which nobody can read, and an operation which no hold can cover.
     db.execute(
         "UPDATE request_quota_holds SET terminal_delta='{}',recover_after=now()+interval '1 hour'
          WHERE api_key_id='b005'",
@@ -3060,7 +3381,6 @@ async fn bad_operations_fail_alone_and_are_charged_once_after_repair() {
     }
     assert_eq!(auth.pending_local_dirty_count(), 1);
 
-    // The refused key stays apart and cannot spoil the next shared batch.
     let next = hold_keys(&auth, ["b000".to_owned(), "b001".to_owned()]).await;
     let results = settle_together(&auth, &next).await;
     assert!(results.values().all(Result::is_ok), "{results:?}");
@@ -3085,7 +3405,6 @@ async fn repeated_database_error_on_one_key_does_not_stop_the_others() {
     add_keys(&pg, "b", 8).await;
     let held = hold_keys(&auth, (0..8).map(|i| format!("b{i:03}"))).await;
     let db = pg.pool.get().await.unwrap();
-    // RAISE without a code reports P0001.
     db.batch_execute(
         "CREATE FUNCTION raise_one() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN RAISE EXCEPTION 'refused by a trigger'; END $$;
@@ -3196,7 +3515,6 @@ async fn journaled_but_uncharged_batch_replays_to_exactly_one_charge() {
     )
     .await
     .unwrap();
-    // A peer finishes the journal while the origin replays its queue.
     let peer = store(&pg);
     let (recovered, drained) = tokio::join!(
         peer.recover_requests(),
@@ -3223,7 +3541,6 @@ async fn two_gateways_settle_the_same_keys_without_deadlock_or_double_charge() {
     for round in 1..=3 {
         let left = hold_keys(&a, (0..40).map(|i| format!("b{i:03}"))).await;
         let right = hold_keys(&b, (0..40).rev().map(|i| format!("b{i:03}"))).await;
-        // Both also replay every operation, in opposite orders.
         let mut replay: Vec<_> = pg
             .pool
             .get()
@@ -3252,7 +3569,6 @@ async fn two_gateways_settle_the_same_keys_without_deadlock_or_double_charge() {
         })
         .await
         .expect("settlements blocked each other");
-        // A deadlock or lock timeout would surface as an error here.
         p.unwrap();
         q.unwrap();
         for (key, result) in x.iter().chain(&y) {
@@ -3285,7 +3601,6 @@ async fn release_and_settlement_of_one_hold_have_a_single_winner() {
             .unwrap()
             .get(0);
         let release = async {
-            // Cover both fixed orders as well as the race between them.
             if round == 1 {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -3310,7 +3625,6 @@ async fn release_and_settlement_of_one_hold_have_a_single_winner() {
             assert_eq!(result.is_ok(), round == 1);
         }
         assert_eq!(charged(&pg, &key).await, [settled, settled, settled, 0]);
-        // A late repeat cannot change the answer.
         let again = hold.record_billing_delta(usage_of(&key)).await;
         assert_eq!(again.is_ok(), expected == SettlementOutcome::Applied);
         assert_eq!(charged(&pg, &key).await, [settled, settled, settled, 0]);
@@ -3319,7 +3633,6 @@ async fn release_and_settlement_of_one_hold_have_a_single_winner() {
     pg.cleanup().await;
 }
 
-/// Finish as many requests of one key as it may have uncharged.
 async fn fill_key_backlog(
     auth: &Arc<GatewayAuthStore>,
     key: &'static str,
@@ -3362,7 +3675,6 @@ async fn charged_bills_of_one_key_do_not_refuse_its_next_request() {
     add_keys(&pg, "b", 2).await;
     let count = billing::MAX_KEY_BACKLOG;
     let _held = fill_key_backlog(&auth, "b001").await;
-    // Without a hold it is no request in the backlog, but it is in memory.
     assert!(auth.stage_billing_overlay(&usage_of("b000")));
     let counts = || {
         [
@@ -3383,7 +3695,6 @@ async fn charged_bills_of_one_key_do_not_refuse_its_next_request() {
         })
     };
     wait_for_backlog(&auth, 0).await;
-    // Every bill of the key still waits for its cache refresh.
     assert_eq!(auth.pending_overlay.get("b001").unwrap().len(), count);
     assert_eq!(counts(), [2, 0, count + 1]);
     let next = auth.reserve_request_quota("b001", "next").await.unwrap();
@@ -3430,8 +3741,6 @@ async fn foreign_charge_leaves_the_backlog_exactly_once() {
     }
     assert_eq!(auth.staged_bill_count(), 1);
 
-    // The drain replays the first bill. The second one is charged here, and
-    // its broadcast overtakes the cache refresh.
     let refresh = auth.post_commit_cache_lock.lock().await;
     let draining = {
         let auth = auth.clone();
@@ -3467,7 +3776,6 @@ async fn backlog_of_one_refused_key_stops_only_that_key() {
     .unwrap();
     let count = billing::MAX_KEY_BACKLOG;
     let held = fill_key_backlog(&auth, "b001").await;
-    // PG refuses every attempt, and nothing of the finished work is dropped.
     let refused = held[0].record_billing_delta(usage_of("b001")).await;
     assert!(refused.is_err());
     assert!(auth.reserve_request_quota("b001", "late").await.is_err());
@@ -3501,7 +3809,6 @@ async fn settled_requests_leave_the_backlog_before_their_cache_refresh() {
     let auth = store(&pg);
     add_keys(&pg, "b", 3).await;
     let held = hold_keys(&auth, (0..3).map(|i| format!("b{i:03}"))).await;
-    // Nobody can read this evidence. The bill is set aside for review.
     let db = pg.pool.get().await.unwrap();
     db.execute(
         "UPDATE request_quota_holds SET terminal_delta='{}',recover_after=now()+interval '1 hour'
@@ -3535,7 +3842,6 @@ async fn settled_requests_leave_the_backlog_before_their_cache_refresh() {
         let charged = settled == SettlementOutcome::Applied;
         assert_eq!(charged, key != "b002", "{key} {settled:?}");
     }
-    // Still held in memory, but nothing is left to charge.
     assert_eq!(auth.pending_overlay.len(), 3);
     assert_eq!(backlog.load(Ordering::Acquire), 0);
     drop(cache);
@@ -3546,13 +3852,11 @@ async fn settled_requests_leave_the_backlog_before_their_cache_refresh() {
     auth.drain_billing_with_timeout(Duration::from_secs(5))
         .await
         .unwrap();
-    // The refresh does not count them a second time.
     assert!(auth.pending_overlay.is_empty());
     assert_eq!(backlog.load(Ordering::Acquire), 0);
     pg.cleanup().await;
 }
 
-/// A client which still waits for its last query must not serve the next caller.
 async fn idle_clients_answer(pg: &IsolatedPgSchema) {
     pool_answers(&pg.pool).await;
 }
@@ -3569,7 +3873,6 @@ async fn pool_answers(pool: &crate::PgPool) {
     }
 }
 
-/// Charge one unit of `hold`, whose cache refresh has to end as well.
 async fn charge_and_refresh(auth: &Arc<GatewayAuthStore>, key: &str, hold: &Arc<dyn AuthStore>) {
     let delta = BillingDelta {
         api_key_id: key.into(),
@@ -3584,7 +3887,6 @@ async fn charge_and_refresh(auth: &Arc<GatewayAuthStore>, key: &str, hold: &Arc<
     assert!(auth.key_snapshots.contains_key(key));
 }
 
-/// Charge `k`, whose cache refresh then waits for the lock the caller holds.
 async fn charge_before_refresh(
     hold: &Arc<dyn AuthStore>,
 ) -> tokio::task::JoinHandle<Result<(), StoreError>> {
@@ -3607,8 +3909,6 @@ async fn charge_before_refresh(
     settling
 }
 
-/// A closed client frees its place in the pool. If PG kept the query, every
-/// retry would add one more backend.
 async fn nobody_waits_for_a_lock_on(pg: &IsolatedPgSchema, table: &str) {
     let db = pg.pool.get().await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -3631,7 +3931,6 @@ async fn nobody_waits_for_a_lock_on(pg: &IsolatedPgSchema, table: &str) {
     .expect("PG still runs the query nobody waits for");
 }
 
-/// A gateway with one connection, whose backend PG lists under this name.
 fn single_client_gateway(pg: &IsolatedPgSchema, name: &str) -> Arc<GatewayAuthStore> {
     let options = crate::PgPoolOptions {
         max_size: 2,
@@ -3660,7 +3959,6 @@ async fn authentication_which_pg_ends_keeps_a_clean_connection() {
         .await
         .expect("the authentication never ended");
     assert!(matches!(read, Err(StoreError::Database(_))), "{read:?}");
-    // PG has answered, so there is no reason to close the connection.
     assert_eq!(auth.db.pool().status().size, 1);
     pool_answers(auth.db.pool()).await;
     locker.batch_execute("ROLLBACK").await.unwrap();
@@ -3673,7 +3971,6 @@ async fn authentication_which_pg_ends_keeps_a_clean_connection() {
         .await
         .unwrap();
     assert_eq!((row.get(0), row.get(1)), ("0", "0"));
-    // PG accepts it only inside a transaction, which must be over.
     assert!(client.batch_execute("SAVEPOINT open").await.is_err());
     drop(client);
     let key = auth
@@ -3738,8 +4035,6 @@ async fn lookup_keeps_a_stale_mark_which_came_in_while_it_read() {
     pg.cleanup().await;
 }
 
-/// PG takes one global lock per COMMIT with a NOTIFY and keeps it until the WAL
-/// is flushed. Slow flushes of many sessions make a queue of about 5 seconds.
 #[tokio::test]
 #[ignore = "needs 50 connections at the same time and a superuser"]
 async fn notify_behind_a_long_commit_queue_ends_in_pg_as_well() {
@@ -3840,7 +4135,6 @@ async fn stuck_key_read_ends_and_frees_the_cache_refresh() {
     idle_clients_answer(&pg).await;
     nobody_waits_for_a_lock_on(&pg, "api_keys").await;
 
-    // The same on the client of a settlement. The limit covers all its keys.
     let keys: Vec<String> = (0..16).map(|i| format!("b{i:03}")).collect();
     let own = crate::auth::pg::BillingCheckout::get(&pg.pool, None)
         .await
@@ -3876,7 +4170,6 @@ async fn stuck_authentication_read_ends_and_frees_the_cache_refresh() {
         .unwrap();
     let refresh = auth.post_commit_cache_lock.lock().await;
     let settling = charge_before_refresh(&held).await;
-    // Only the reconciliation reads this table, the cache refresh does not.
     locker
         .batch_execute("BEGIN; LOCK TABLE billing_applied_ops IN ACCESS EXCLUSIVE MODE")
         .await
@@ -3920,7 +4213,6 @@ async fn slow_key_read_keeps_the_keys_it_already_has() {
     add_keys(&pg, "b", 4).await;
     let db = pg.pool.get().await.unwrap();
     db.batch_execute(LOADER_COLUMNS).await.unwrap();
-    // Only the read of b002 is slow. The cost makes PG check the id first.
     db.batch_execute(
         "CREATE FUNCTION slow_key(id text) RETURNS boolean LANGUAGE plpgsql COST 1000 AS $$
          BEGIN IF id='b002' THEN PERFORM pg_sleep(5); END IF; RETURN true; END $$;
@@ -3938,7 +4230,6 @@ async fn slow_key_read_keeps_the_keys_it_already_has() {
         .unwrap();
     let read = own.refresh(&pg.pool, &keys).await;
     let refreshed: Vec<&str> = read.refreshed.iter().map(|key| key.id.as_str()).collect();
-    // PG gives up on b002 shortly before the limit, so b003 still gets its turn.
     assert_eq!(refreshed, ["b000", "b001", "b003"]);
     assert_eq!(read.refresh_failed_ids, ["b002"]);
     idle_clients_answer(&pg).await;
@@ -3983,7 +4274,6 @@ async fn blocked_quota_statements_end_in_time_in_pg_as_well() {
         matches!(refund, Ok(Err(StoreError::Database(_)))),
         matches!(confirm, Ok(Err(StoreError::Database(_)))),
     ];
-    // PG learns of it a moment later.
     let mut waiting = 0_i64;
     for _ in 0..40 {
         waiting = locker
@@ -4031,13 +4321,11 @@ async fn lock_waiters(db: &deadpool_postgres::Client, table: &str) -> i64 {
     .get(0)
 }
 
-/// Statements which PG still runs, and busy clients which the pool would hand out.
 async fn left_behind(
     db: &deadpool_postgres::Client,
     table: &str,
     pool: &crate::PgPool,
 ) -> (i64, usize) {
-    // PG learns of it a moment later.
     for _ in 0..40 {
         if lock_waiters(db, table).await == 0 {
             break;
@@ -4094,8 +4382,6 @@ async fn confirmation_whose_caller_leaves_ends_in_pg_and_closes_its_connection()
     pg.cleanup().await;
 }
 
-/// Holds back every COMMIT with this `event` on a hold until `locker` rolls back. PG no
-/// longer applies statement_timeout once COMMIT has begun.
 async fn block_commits(locker: &deadpool_postgres::Client, event: &str) {
     locker
         .batch_execute(&format!(
@@ -4107,15 +4393,12 @@ async fn block_commits(locker: &deadpool_postgres::Client, event: &str) {
         ))
         .await
         .unwrap();
-    // On its own: a BEGIN in the same batch would take the statements above with it.
     locker
         .batch_execute("BEGIN; LOCK TABLE gate IN ACCESS EXCLUSIVE MODE")
         .await
         .unwrap();
 }
 
-// Simulate a slow accounting COMMIT. Only the test's deferred trigger may
-// wait longer than the normal lock timeout, after the hold has been consumed.
 async fn block_accounting(locker: &deadpool_postgres::Client) {
     locker.batch_execute(LOADER_COLUMNS).await.unwrap();
     locker
@@ -4153,7 +4436,6 @@ async fn settlement_owner_isolated_flush_wakes_the_exact_waiter() {
     })
     .await
     .unwrap();
-    // A second DELETE of this hold would hit lock_timeout before the COMMIT.
     let mut waiter = hold.record_billing_delta_with_stage(usage_of(key), true);
     let early = tokio::time::timeout(Duration::from_millis(1500), &mut waiter).await;
     locker.batch_execute("ROLLBACK").await.unwrap();
@@ -4186,8 +4468,6 @@ async fn settlement_owner_keeps_split_batch_out_of_recovery() {
         .unwrap();
     let worker = auth.clone();
     let flush = tokio::spawn(async move { worker.flush_pending_billing(32).await });
-    // The shared batch timed out and is retrying b000 alone. The other half
-    // has a durable journal but owns no PG lock while it awaits its turn.
     tokio::time::timeout(Duration::from_secs(4), async {
         while !auth.settlements.isolated.lock().contains_key("b001") {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -4311,7 +4591,6 @@ async fn refund_stuck_in_its_commit_ends_in_pg_as_well() {
         "statements left in PG; busy clients in the pool"
     );
     locker.batch_execute("ROLLBACK").await.unwrap();
-    // Given up means given up: the first refund does not commit later.
     assert!(live_op(&pg).await.is_some());
     super::request_quota::release(&pool, "k", "req:stuck", "me")
         .await
@@ -4326,7 +4605,6 @@ async fn panic_in_a_key_refresh_leaves_no_open_transaction_in_the_pool() {
     let Some(pg) = fixture().await else { return };
     let db = pg.pool.get().await.unwrap();
     db.batch_execute(LOADER_COLUMNS).await.unwrap();
-    // The loader expects text here and panics on the row, after BEGIN.
     db.batch_execute(
         "ALTER TABLE api_keys ALTER COLUMN window_5h_start TYPE integer USING NULL::integer",
     )
@@ -4423,8 +4701,6 @@ async fn drain_charges_a_bill_which_arrives_while_it_waits_for_a_refresh() {
         })
     };
     wait_for_backlog(&auth, 0).await;
-    // By now the drain only waits for the refresh. A bill, new or put back by a
-    // failed settlement, wakes nobody.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(held[1].1.stage_billing_overlay(&usage_of("b001")));
     assert_eq!(auth.settlements.backlog.load(Ordering::Acquire), 1);
@@ -4442,7 +4718,6 @@ async fn drain_charges_a_bill_which_arrives_while_it_waits_for_a_refresh() {
 async fn drain_charges_every_batch_before_any_cache_refresh() {
     let Some(pg) = fixture().await else { return };
     let auth = store(&pg);
-    // More than one batch of 512.
     let count = 600;
     add_keys(&pg, "b", count).await;
     let held = hold_keys(&auth, (0..count).map(|i| format!("b{i:03}"))).await;
@@ -4469,14 +4744,12 @@ async fn drain_charges_every_batch_before_any_cache_refresh() {
         .unwrap();
     let charged: [i64; 3] = std::array::from_fn(|i| row.get(i));
     assert_eq!(charged, [i64::from(count), i64::from(count), 0]);
-    // The refresh is still blocked, so the drain is not complete.
     let left = drained.unwrap_err().to_string();
     assert!(left.contains("no bill is left to charge"), "{left}");
     drop(refresh);
     auth.drain_billing_with_timeout(Duration::from_secs(30))
         .await
         .unwrap();
-    // With time left it waits for the refresh.
     assert!(auth.pending_overlay.is_empty());
     assert_eq!(auth.settlements.backlog.load(Ordering::Acquire), 0);
     pg.cleanup().await;
@@ -4505,11 +4778,8 @@ async fn full_batches_reach_every_queued_key_while_others_stay_busy() {
         }
     }
     assert_eq!(seen.len(), 20);
-    // A batch with room takes everything, also what came in meanwhile, although
-    // it starts in the middle of a pass.
     assert_eq!(take(100).len(), 20);
     assert!(auth.local_dirty_queue.is_empty());
-    // A key which fills a batch alone keeps the rest for the next one.
     for round in 0..6 {
         queue("b000", round);
     }
@@ -4538,7 +4808,6 @@ fn refresh_passes_over_no_key_while_others_stay_busy() {
         queue(&mut refresh, 20);
     }
     assert_eq!(seen.len(), 40);
-    // What came in meanwhile is not lost.
     assert_eq!(refresh.next_keys().unwrap().1.len(), 16 * 3);
     assert_eq!(refresh.next_keys().unwrap().1.len(), 4 * 3);
     assert!(refresh.next_keys().is_none());
@@ -4573,7 +4842,6 @@ async fn full_settlement_backlog_refuses_new_requests_but_keeps_finished_ones() 
 #[tokio::test]
 async fn blocked_stop_refund_ends_in_time_and_closes_its_connection() {
     let Some(pg) = fixture().await else { return };
-    // Its own pool, so that the counts below are only about the refund.
     let pool = crate::build_pg_pool(&pg.url, 2).unwrap();
     let auth = GatewayAuthStore::new(
         StoreDatabase::Postgres(pool.clone()),
@@ -4589,7 +4857,6 @@ async fn blocked_stop_refund_ends_in_time_and_closes_its_connection() {
         )
         .await
         .unwrap();
-    // One open connection, which the refund has to take.
     drop(pool.get().await.unwrap());
     assert_eq!((pool.status().size, pool.status().available), (1, 1));
     locker
@@ -4607,7 +4874,6 @@ async fn blocked_stop_refund_ends_in_time_and_closes_its_connection() {
     assert_eq!(pool.status().size, 0, "a busy connection went back");
 
     locker.batch_execute("ROLLBACK").await.unwrap();
-    // Given up means given up: the first statement does not refund later.
     assert!(live_op(&pg).await.is_some());
     let refund = auth.refund_unbilled_holds(Duration::from_secs(3));
     assert_eq!(refund.await.unwrap(), 1);

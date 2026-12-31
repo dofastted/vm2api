@@ -1,5 +1,3 @@
-//! Translate provider evidence without applying health policy.
-
 pub mod claude;
 pub mod codex;
 pub mod gemini;

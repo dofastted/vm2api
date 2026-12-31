@@ -1,6 +1,3 @@
-//! vm2api#4806 re-review: caller working directory facts through the real inbound chain
-//! (`AnthropicWireParser` → `AnthropicPreSanitizer` → `CcNativeBuilder`).
-
 use gateway_ir::{AttemptDraft, SlotContext, TargetChannel};
 use gateway_platform::cc_native::{CcNativeBuildOptions, CcNativeBuilder, CcPromptSectionsConfig};
 use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
@@ -71,9 +68,6 @@ fn caller_cwd(out: &Out) -> Option<&str> {
     out.envelope.get("caller_cwd").and_then(Value::as_str)
 }
 
-/// Bare `cwd:` inside the caller's `# Environment` (or `<env>`) is the working directory, the same
-/// as the `Primary working directory:` label, on every gate/OS combination; outside an environment
-/// section it is ordinary prose and never becomes a cwd.
 pub(super) fn bare_cwd_key_in_environment_is_the_caller_working_directory() {
     let env = |key: &str, eol: &str| {
         format!(
@@ -108,7 +102,6 @@ pub(super) fn bare_cwd_key_in_environment_is_the_caller_working_directory() {
                     out.draft.outbound_caller_cwd, reference.draft.outbound_caller_cwd,
                     "{label} {text:?}"
                 );
-                // Whatever went out maps back to exactly what the client sent.
                 let sent = caller_cwd(&out).unwrap();
                 assert_eq!(
                     out.draft.id_map.restore_virtual_paths_in_json(
@@ -132,10 +125,6 @@ pub(super) fn bare_cwd_key_in_environment_is_the_caller_working_directory() {
     }
 }
 
-/// P2-1 wire contract with CRAG (crag#137 renders it): whatever prompt mode, the caller's cwd
-/// travels as the top-level `caller_cwd` and, for `caller_paths_verbatim_v1` workers, its memory
-/// dir as `crag_prompt_spec.sections.environment.memory_dir`, both verbatim. Absent facts stay
-/// absent: nothing is derived from the slot and no `# Environment` is synthesized.
 pub(super) fn caller_path_facts_reach_crag_in_every_prompt_mode_and_are_never_synthesized() {
     let mem = "/home/localuser/.claude/projects/-client-different-project/memory";
     let memory = format!("# Memory\nYou have a persistent file-based memory at `{mem}/`.");
@@ -190,9 +179,6 @@ pub(super) fn caller_path_facts_reach_crag_in_every_prompt_mode_and_are_never_sy
     }
 }
 
-/// r3 review: a bare `cwd:` inside a Markdown code fence or an unclosed `<env>` is the user's own
-/// example, never the working directory. On an old kernel (cross-OS mapping on) the text must
-/// also reach CRAG byte for byte, from `system` and from the first user message alike.
 pub(super) fn bare_cwd_in_code_fences_or_unclosed_env_is_not_a_working_directory() {
     let p = "/Users/example/repo";
     for text in [
@@ -267,15 +253,6 @@ async fn drain_stream_body(mut rx: tokio::sync::mpsc::Receiver<bytes::Bytes>) ->
     String::from_utf8(out).expect("utf8 stream")
 }
 
-/// End-to-end `FailoverRunner::execute_unified` verification of `compatibility.home_path_unify`
-/// on CRAG VM/KVM slots:
-/// - Windows caller (`C:\Users\admin`) -> Linux KVM (`/home/techacc`), streaming SSE with split
-///   tool-call `input_json_delta` AND inline `content_block_start` tool input, plus
-///   `caller_paths_verbatim_v1` memory dir unification.
-/// - Turn 2 incremental multi-turn on the same session with `SanitizerPrefixCache`.
-/// - Windows WSL (`\\wsl.localhost\Ubuntu-24.04\home\admin`, `/mnt/c/Users/admin`, `D:\shared`)
-///   -> Linux KVM (`/home/techacc`), non-streaming JSON.
-/// - Linux caller (`/home/admin`) -> native macOS slot (`/Users/techacc`).
 pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_turn() {
     use super::super::*;
     use super::support::{QaAllowAllGate, QaTestAuthStore, QaTestLogSink};
@@ -289,7 +266,6 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
         PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
     };
 
-    // Confirm shipped `config/routing.json` enables `compatibility.home_path_unify` by default.
     let shipped_routing: Value = serde_json::from_slice(
         &std::fs::read(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config/routing.json"),
@@ -516,8 +492,6 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
         ..Default::default()
     };
 
-    // Case 1: Windows caller (`C:\Users\admin`) -> Linux KVM (`/home/techacc`), streaming SSE
-    // with split tool JSON delta AND inline `content_block_start` tool input.
     let sse_turn1 = concat!(
         "event: message_start\n",
         "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_hpu_t1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":20,\"output_tokens\":1}}}\n\n",
@@ -588,7 +562,6 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
     };
     let sse_out1 = drain_stream_body(stream1.body_rx).await;
 
-    // Verify upstream received 2-layer unified slot paths and ZERO Windows caller paths.
     let cap1 = captured.lock().unwrap()[0].clone();
     assert_eq!(cap1["caller_cwd"], "/home/techacc/workspace/app");
     assert_eq!(
@@ -610,8 +583,6 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
         "upstream must not leak Windows caller home: {cap1_str}"
     );
 
-    // Parse SSE frames and verify decoded text & assembled tool JSON values (proving valid JSON
-    // double-escaping across split `input_json_delta` and restored inline `tool_use.input`).
     let parse_anthropic_sse = |sse: &str| -> (String, std::collections::BTreeMap<usize, Value>) {
         let mut text = String::new();
         let mut tool_bufs: std::collections::BTreeMap<usize, String> =
@@ -672,13 +643,12 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
         t1_tools[&1]["file_path"],
         r"C:\Users\admin\workspace\app\src\main.rs"
     );
-    assert_eq!(t1_tools[&2]["command"], r"cat C:\Users\admin\notes.txt");
+    assert_eq!(t1_tools[&2]["command"], "cat C:/Users/admin/notes.txt");
     assert!(
         !sse_out1.contains("/home/techacc"),
         "client SSE must not leak slot home: {sse_out1}"
     );
 
-    // Case 2: Turn 2 incremental request on SAME session (`SanitizerPrefixCache` + `SessionHomePathStore`).
     let sse_turn2 = concat!(
         "event: message_start\n",
         "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_hpu_t2\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":30,\"output_tokens\":1}}}\n\n",
@@ -753,7 +723,6 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
         "turn2 SSE must not leak slot home: {sse_out2}"
     );
 
-    // Case 3: Windows WSL UNC + `/mnt/c/Users/admin` + `D:\shared` -> Linux KVM (non-streaming JSON).
     let wsl_json_resp = json!({
         "id": "msg_hpu_wsl",
         "type": "message",
@@ -831,7 +800,6 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
         r"D:\shared\data.json"
     );
 
-    // Case 4: Linux caller (`/home/admin/repo`) -> native macOS slot (`/Users/techacc`).
     {
         let mut guard = fleet.vms.lock().unwrap();
         guard[0].is_kvm = false;
@@ -899,9 +867,6 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
         "/home/admin/repo/src/lib.rs"
     );
 
-    // Case 5: Linux caller (`/home/admin/app`) -> native Win32 host slot (`C:\Users\techacc`),
-    // verifying JSON `tool_result` preservation on inbound AND streamed `input_json_delta` with
-    // JSON double-escaped `C:\\Users\\techacc\\app\\main.rs` + `\n` restoration on outbound.
     {
         let mut guard = fleet.vms.lock().unwrap();
         guard[0].is_kvm = false;
@@ -1003,10 +968,6 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
         .unwrap_or_else(|e| panic!("restored win32 tool JSON invalid ({e}): {win_tool}"));
     assert_eq!(parsed_win_tool["cmd"], "echo ok\n/home/admin/app/main.rs");
 
-    // Case 6: Cross-session `SanitizerPrefixCache` isolation under `home_path_unify`:
-    // Session A (`system` mentions `/Users/bob/docs`, primary cwd `/Users/alice/app` -> `bob` gets
-    // `/home/techacc-u2`) MUST NOT poison Session B (identical `system`, primary cwd `/Users/bob/app`
-    // -> `bob` gets `/home/techacc`).
     {
         let mut guard = fleet.vms.lock().unwrap();
         guard[0].is_kvm = true;
@@ -1092,9 +1053,6 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
         assert_eq!(rj["content"][0]["text"], expected_reply, "{req_id}");
     }
 
-    // Case 7: CRAG without inbound `# Memory` block + `\\?\` extended-length Windows paths +
-    // Cygwin `/cygdrive/d/...` + model-emitted `file://` URI + CRAG-synthesized `# Memory` slug
-    // + IPv6/double-slash/prefix boundary guards.
     let c7_reply = concat!(
         "See [main.rs](file:///home/techacc/projects/demo/main.rs) ",
         "and /home/techacc/.claude/projects/-home-techacc-projects-demo/memory/MEMORY.md ",
@@ -1184,12 +1142,6 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
     srv_handle.abort();
 }
 
-/// End-to-end `FailoverRunner::execute_unified` verification of `compatibility.home_path_unify`
-/// across:
-/// 1. Codex OAuth multi-turn including path-less incremental Turn 2 (`previous_response_id`
-///    restoration via `SessionHomePathStore`'s `resp:{wire_id}` alias).
-/// 2. CRAGGemini managed slot (`GeminiCrag`) path unification & tool-call restoration.
-/// 3. `ApiDirect` hard exemption even when `compatibility.home_path_unify == true`.
 pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_exempt() {
     use super::super::*;
     use super::support::{QaAllowAllGate, QaTestAuthStore, QaTestLogSink};
@@ -1203,7 +1155,6 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
         NodeCapacityConfig, PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
     };
 
-    // --- 1. Codex OAuth Turn 1 + path-less incremental Turn 2 (`previous_response_id`) ---
     let codex_sock = std::path::PathBuf::from(format!(
         "/tmp/hpu-codex-{}.sock",
         &uuid::Uuid::new_v4().simple().to_string()[..12]
@@ -1252,7 +1203,6 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
         }
     });
 
-    // --- 2. Gemini CRAG UDS mock ---
     let gem_dir = std::path::PathBuf::from(format!(
         "/tmp/hpu-gem-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..10]
@@ -1324,7 +1274,6 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
         }
     });
 
-    // --- 3. ApiDirect mock HTTP server ---
     let direct_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let direct_addr = direct_listener.local_addr().unwrap();
     let direct_captured: Arc<std::sync::Mutex<Vec<Value>>> =
@@ -1668,7 +1617,6 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
     let gem_api_key = api_key_for("__virtual_gemini__");
     let direct_api_key = api_key_for("__virtual_claude__");
 
-    // --- 1a. Codex Turn 1: Windows caller (`C:\Users\admin\repo`) -> Linux VM (`/home/techacc`) ---
     let codex_sse_t1 = concat!(
         "event: response.created\n",
         "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_codex_hpu_t1\",\"status\":\"in_progress\",\"model\":\"gpt-5.4\"}}\n\n",
@@ -1722,10 +1670,6 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
         serde_json::from_str(resp_c1_json["output"][0]["arguments"].as_str().unwrap()).unwrap();
     assert_eq!(c1_args["path"], r"C:\Users\admin\repo\main.rs");
 
-    // --- 1b. Codex Turn 2: incremental delta with ONLY `previous_response_id` and ZERO paths ---
-    // Evict the cached turn body in `PreviousResponseStore` (keeping lightweight ownership
-    // metadata) so Turn 2 genuinely carries NO paths from Turn 1 in its input, proving
-    // `SessionHomePathStore`'s `resp:{wire_id}` alias seeds restoration on incremental turns!
     {
         let mut prev = runner.previous_responses().inner.lock().unwrap();
         prev.map.clear();
@@ -1782,12 +1726,6 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
         "path-less incremental turn2 must still restore slot path via resp-id home binding"
     );
 
-    // --- 1b-2. Codex explicit `x-session-id` stays canonical across `previous_response_id` turns ---
-    // Turn 1 sets header `x-session-id: sess-hdr-prev-1` (no `previous_response_id`) with `/Users/alice/app`.
-    // Turn 2 sends `x-session-id: sess-hdr-prev-1` + `previous_response_id: resp_hdr_t1` introducing
-    // `/Users/bob/side`. `facts.session_key` becomes `resp_hdr_t1`, while `effective_pre_session_id`
-    // stays `sess-hdr-prev-1`. Turn 3 sends short `"status?"` with ONLY `x-session-id: sess-hdr-prev-1`
-    // and MUST restore BOTH `/home/techacc` -> `/Users/alice` AND `/home/techacc-u2` -> `/Users/bob`.
     {
         let mut hdrs = HeaderMap::new();
         hdrs.insert("x-session-id", HeaderValue::from_static("sess-hdr-prev-1"));
@@ -1878,8 +1816,6 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
         }
     }
 
-    // --- 1b-3. PR #5410 (`encrypted_content` + `encrypted_function_args` + multi-part reasoning)
-    //     × `home_path_unify` streaming SSE + Turn 2 replay ---
     {
         let mut hdrs = HeaderMap::new();
         hdrs.insert("x-session-id", HeaderValue::from_static("sess-hpu-5410"));
@@ -1988,9 +1924,6 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
             "modified message must not retain stale encrypted_content: {msg_done}"
         );
 
-        // Turn 2: Client replays the restored multi-part reasoning item + encrypted_content with
-        // a path-less user message. Upstream Codex must receive the unified `/home/techacc`
-        // summary + untouched `encrypted_content` and ZERO `/Users/alice`.
         let sse_5410_t2 = concat!(
             "event: response.created\n",
             "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_5410_t2\",\"status\":\"in_progress\",\"model\":\"gpt-5.4\"}}\n\n",
@@ -2066,11 +1999,6 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
         );
     }
 
-    // --- 1c. Codex WebSocket (`OpenAiResponsesWs`) 2-turn streaming incremental delta ---
-    // Turn 1 streams `resp_ws_hpu_t1` over `OpenAiResponsesWs`; Turn 2 sends an unexpanded WS
-    // `response.create` delta with `previous_response_id` + `configuration_update` +
-    // `client_metadata` and ZERO paths, verifying native passthrough preservation AND streaming
-    // restoration of both `function_call_arguments.delta` and `custom_tool_call_input.delta`.
     let ws_sse_t1 = concat!(
         "event: response.created\n",
         "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ws_hpu_t1\",\"status\":\"in_progress\",\"model\":\"gpt-5.4\"}}\n\n",
@@ -2131,7 +2059,6 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
         .expect("valid restored ws turn1 args JSON");
     assert_eq!(ws1_args["path"], r"C:\Users\admin\wsrepo\main.rs");
 
-    // Evict cached turn body so WS Turn 2 is genuinely path-less and unexpanded.
     {
         let mut prev = runner.previous_responses().inner.lock().unwrap();
         prev.map.clear();
@@ -2209,9 +2136,6 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
         "path-less WS Turn 2 must stay on native passthrough and preserve configuration_update: {ws2_captured}"
     );
 
-    // --- 1d. Codex Responses local tool callback items (`shell_call`, `local_shell_call`,
-    //         `apply_patch_call`, `*_output`) inbound unification & outbound restoration across
-    //         both streaming SSE (`.added` + `.done` + `response.completed`) and non-streaming JSON ---
     let codex_cb_sse = concat!(
         "event: response.created\n",
         "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_cb_hpu_1\",\"status\":\"in_progress\",\"model\":\"gpt-5.4\"}}\n\n",
@@ -2245,7 +2169,6 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
         })
     };
 
-    // Streaming SSE verification
     codex_responses
         .lock()
         .unwrap()
@@ -2325,7 +2248,6 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
         r"C:\Users\admin\cbproj"
     );
 
-    // Non-streaming JSON verification
     codex_responses
         .lock()
         .unwrap()
@@ -2363,7 +2285,6 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
         r"C:\Users\admin\cbproj"
     );
 
-    // --- 2. Gemini CRAG (`GeminiCrag`) path unification & restoration ---
     let signature = "opaque-sig-keep-1234567890==";
     let text_signature = "opaque-text-sig-keep-1234567890==";
     let thought = json!({
@@ -2461,7 +2382,6 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
         r"C:\Users\admin\gemapp\index.ts"
     );
 
-    // --- 3. ApiDirect hard exemption even with `compatibility.home_path_unify == true` ---
     let direct_body = json!({
         "model": "claude-sonnet-4-6",
         "stream": false,
@@ -2500,22 +2420,6 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
     direct_srv.abort();
 }
 
-/// End-to-end `FailoverRunner::execute_unified` regression suite covering all 6 live-reproduced
-/// `compatibility.home_path_unify` bugs:
-/// - Bug #1: Anthropic outbound `server_tool_use`, `mcp_tool_use`, and all 4 `*_tool_result`
-///   blocks across raw SSE, native non-stream, decoded SSE (`client_output_limiter`), and decoded
-///   non-stream (`client_output_limiter`).
-/// - Bug #2: Explicit-session short non-tool turns (`is_ephemeral_probe == true`) persist on Turn 1
-///   and restore via `SessionHomePathStore` on Turn 2.
-/// - Bug #3: Inbound Anthropic `server_tool_use`, `mcp_tool_use`, and 4 `*_tool_result` history
-///   blocks unify raw caller paths while preserving signatures/IDs/encrypted blocks.
-/// - Bug #4: Data-plane default fails ON when `compatibility.home_path_unify` is omitted or `null`,
-///   and disables when explicitly `false`.
-/// - Bug #5: Lowercase REST routes (`/users/profile`, `/users/me`, `/users/123/sessions`) stay
-///   verbatim and never steal primary `/home/<slot>` from `/Users/realmac`.
-/// - Bug #6: Production `GeminiCrag` with `get_vm() == None` or DB-synthesized `VmRuntimeRecord`
-///   uses `gemini_host_profile` (native macOS/Windows or Linux bwrap `/home/agy`) and defaults
-///   Linux bwrap `GeminiCrag` to `/home/agy` instead of `/home/user`.
 pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
     use super::super::*;
     use super::support::{QaAllowAllGate, QaTestAuthStore, QaTestLogSink};
@@ -2537,7 +2441,6 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
         }
     }
 
-    // 1. Mock CRAG UDS server (Anthropic SSE).
     let crag_sock = std::path::PathBuf::from(format!(
         "/tmp/hpu-6b-crag-{}.sock",
         &uuid::Uuid::new_v4().simple().to_string()[..12]
@@ -2596,7 +2499,6 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
         }
     });
 
-    // 2. Mock CRAGGemini UDS server (returns echoing slot paths for each OS target).
     let gem_dir = std::path::PathBuf::from(format!(
         "/tmp/hpu-6b-gem-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..12]
@@ -2746,10 +2648,7 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
         ..Default::default()
     };
 
-    // Note: Intentionally NO `vms/*.json` record for `genv-6b` (mirrors real production
-    // `KIN_GEMINI_HOST_SOCKET` `POST /list`).
     let fleet = Arc::new(SixBugFleet {
-        // Start with OMITTED `compatibility.home_path_unify` to verify Bug #4 fail-ON default!
         routing_raw: std::sync::Mutex::new(json!({})),
         vms: std::sync::Mutex::new(vec![claude_vm]),
         gemini_profiles: std::sync::Mutex::new(HashMap::new()),
@@ -2921,8 +2820,6 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
         ..Default::default()
     };
 
-    // A document locks the media, but its sibling text and the safeguards paths still
-    // describe the same workspace as the tool invocation.
     for enabled in [false, true] {
         *fleet.routing_raw.lock().unwrap() = json!({"compatibility":{"home_path_unify":enabled}});
         let path = "/Users/Test 张/app/main.rs".to_owned();
@@ -3016,7 +2913,6 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
         assert_eq!(reply["content"][0]["text"], format!("Checked {returned}"));
     }
 
-    // --- Bug #4: Omitted / null `compatibility.home_path_unify` fails ON; explicit `false` fails OFF ---
     for (label, routing_val, expect_unified) in [
         ("omitted", json!({}), true),
         (
@@ -3076,7 +2972,6 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
     }
     *fleet.routing_raw.lock().unwrap() = json!({});
 
-    // --- Bug #1 + Bug #3: Inbound Anthropic opaque history + Outbound across ALL 4 paths ---
     let all_blocks_sse = concat!(
         "event: message_start\n",
         "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_b1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"content\":[],\"usage\":{\"input_tokens\":20,\"output_tokens\":1}}}\n\n",
@@ -3118,8 +3013,6 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
         "data: {\"type\":\"message_stop\"}\n\n",
     );
 
-    // 4 outbound modes: raw SSE, native non-stream, decoded SSE (client_output_limiter via max_tokens=256),
-    // decoded non-stream (client_output_limiter via max_tokens=256).
     for (mode_label, stream, max_tokens) in [
         ("raw_sse", true, 128000u64),
         ("native_nonstream", false, 128000u64),
@@ -3167,7 +3060,6 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
             .await
             .unwrap();
 
-        // Verify Bug #3 inbound unification on the upstream CRAG envelope.
         let sent_env = crag_captured.lock().unwrap()[before].clone();
         let asst_blocks = sent_env["body"]["messages"][1]["content"]
             .as_array()
@@ -3205,7 +3097,6 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
             "{mode_label}: compaction untouched"
         );
 
-        // Verify Bug #1 outbound restoration across all 4 modes.
         let wire_text = match out {
             UnifiedExecutionOutcome::Immediate(resp) => {
                 assert_eq!(resp.status, StatusCode::OK, "{mode_label}");
@@ -3241,7 +3132,6 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
         );
     }
 
-    // --- Bug #5: Lowercase REST routes stay intact & `/Users/realmac` gets primary `/home/techacc` ---
     {
         let before = crag_captured.lock().unwrap().len();
         let req_body = json!({
@@ -3283,7 +3173,6 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
         assert!(!sent_msg.contains("/home/techacc-u4"), "{sent_msg}");
     }
 
-    // --- Bug #2: Short non-tool Turn 1 (`is_ephemeral_probe == true`) persists & Turn 2 (`"status?"`) restores ---
     {
         let mut sess_hdrs = HeaderMap::new();
         sess_hdrs.insert(
@@ -3322,7 +3211,6 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
         let v1: Value = serde_json::from_slice(&r1.body).unwrap();
         assert_eq!(v1["content"][0]["text"], "Checked /Users/alice/app/main.rs");
 
-        // Turn 2: Short non-tool prompt `"status?"` with NO paths on the same explicit session.
         let t2_body = json!({
             "model": "claude-opus-4-6",
             "stream": false,
@@ -3357,7 +3245,6 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
             "Turn 2 short non-tool prompt on explicit session must restore from SessionHomePathStore"
         );
 
-        // Turn 2b: Anonymous short probe (no session header) MUST NOT reuse or pollute the store.
         let anon_out = runner
             .execute_unified(UnifiedRequestContext {
                 request_id: CompactString::const_new("req-b2-anon"),
@@ -3383,7 +3270,6 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
         );
     }
 
-    // --- Bug #2b: Shared Gemini `cachedContent` without an explicit session MUST NOT share bindings across callers ---
     {
         fleet.gemini_profiles.lock().unwrap().insert(
             "gemini_env:genv-6b".to_owned(),
@@ -3477,7 +3363,6 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
         );
     }
 
-    // --- Bug #6: Production `GeminiCrag` with no `vms/*.json` (and DB-synthesized empty `VmRuntimeRecord`) ---
     for (label, profile_opt, synth_empty_vm, caller_path, expected_slot_path) in [
         (
             "bwrap_from_host_profile",

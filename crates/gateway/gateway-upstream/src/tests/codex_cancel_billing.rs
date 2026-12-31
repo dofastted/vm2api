@@ -6,12 +6,8 @@ use std::time::Instant;
 use tokio::net::UnixListener;
 
 enum MockInterruptMode {
-    /// Respond 204 to `/internal/v1/interrupt` and emit `response.interrupt.accepted` +
-    /// `response.incomplete` with real usage on the active stream.
     DeliverTerminalUsage,
-    /// Respond 204 to `/internal/v1/interrupt` but never send a terminal frame (simulates timeout).
     HangAfterAccept,
-    /// Advertise `x-tap-interrupt: unavailable` (HTTP-only kernel turn).
     Unavailable,
 }
 
@@ -193,8 +189,6 @@ fn codex_uds_runner(
     codex_uds_runner_for_slot(tmp_dir, sock_path, routing_raw, "cvm-cancel-1", idle_ms)
 }
 
-/// Same runner for a chosen slot. Stall counts are process-wide per node, so a test that checks
-/// them needs a slot of its own.
 pub(super) fn codex_uds_runner_for_slot(
     tmp_dir: &Path,
     sock_path: &Path,
@@ -215,7 +209,6 @@ pub(super) fn codex_uds_runner_for_slot(
     )
 }
 
-/// Same runner for several slots, preferred in the given order.
 pub(super) fn codex_uds_runner_for_slots(
     tmp_dir: &Path,
     slots: &[(&str, &Path)],
@@ -400,7 +393,6 @@ async fn check_shared_continuation(cases: &[(u16, &'static str, bool)]) {
                         let mut posts = captured.lock().unwrap();
                         let mut response = Response::builder();
                         let body = if accounts {
-                            // The kernel swaps to W2 while the fleet still reports W1.
                             let generation = if with_binding && posts.len() >= 2 {
                                 2
                             } else {
@@ -465,7 +457,6 @@ async fn check_shared_continuation(cases: &[(u16, &'static str, bool)]) {
     }
 }
 
-/// The slot is released before the final usage arrives, so billing has its own signal.
 async fn wait_for_usage_row(logs: &MockLogSink, timeout_ms: u64) {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     while logs.usage.lock().unwrap().is_empty() && Instant::now() < deadline {
@@ -492,7 +483,6 @@ async fn codex_uds_http_sse_disconnect_interrupts_and_bills_terminal_usage() {
         panic!("expected Stream outcome");
     };
 
-    // Confirm first SSE delta reached the client before disconnecting.
     let first = tokio::time::timeout(Duration::from_secs(2), stream_resp.body_rx.recv())
         .await
         .expect("timed out waiting for first SSE chunk")
@@ -503,7 +493,6 @@ async fn codex_uds_http_sse_disconnect_interrupts_and_bills_terminal_usage() {
         "expected delta frame before disconnect, got: {first_str}"
     );
 
-    // Simulate HTTP SSE client disconnect.
     drop(stream_resp);
     wait_until_zero_leases(&engine, 3000).await;
     wait_for_usage_row(&logs, 3000).await;

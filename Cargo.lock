@@ -1262,6 +1262,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "compact_str",
+ "flate2",
  "gateway-ir",
  "http",
  "memchr",
@@ -3220,9 +3221,21 @@ dependencies = [
 name = "scheduler-proto"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "compact_str",
+ "ed25519-dalek 2.2.0",
+ "hmac 0.12.1",
+ "rayon",
+ "redis",
+ "reqwest",
+ "russh",
  "serde",
  "serde_json",
+ "tokio",
+ "tracing-subscriber",
+ "x25519-dalek",
+ "zhconv",
+ "zstd",
 ]
 
 [[package]]
@@ -4195,6 +4208,7 @@ dependencies = [
  "hkdf 0.12.4",
  "hmac 0.12.1",
  "httparse",
+ "inotify",
  "libc",
  "rustls",
  "ryu-js",
@@ -4500,9 +4514,12 @@ version = "0.1.0"
 dependencies = [
  "aho-corasick",
  "bytes",
+ "flate2",
  "hex",
  "parking_lot",
+ "regex",
  "reqwest",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",

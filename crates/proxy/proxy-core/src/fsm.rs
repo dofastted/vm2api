@@ -4,9 +4,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
-/// Retry pace of a process's only exit while it is failing. Refusing traffic there cannot
-/// move it elsewhere, it only stretches the outage, so one attempt per interval reaches the
-/// upstream and the rest fail closed. TLS verify failures are not retried.
+/// Sole-exit retry pace (1/interval); refusing all traffic cannot fail over. TLS verify never retries.
 const SOLE_EXIT_RETRY_MS: u64 = 1_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,8 +33,6 @@ impl FailureKind {
     pub fn is_immediate_quarantine(self) -> bool {
         matches!(self, Self::AuthFailed | Self::TlsVerifyFailed)
     }
-    /// Network-class quarantines (the exit was unreachable) get a timed `HALF_OPEN` trial;
-    /// auth and TLS-verify quarantines need an operator.
     pub fn quarantine_rechecks(self) -> bool {
         !self.is_immediate_quarantine()
     }
@@ -92,9 +88,7 @@ pub struct TransitionOutcome {
     pub is_active: bool,
 }
 
-/// Ticket returned when a caller passes `check_admissible` or starts a probe.
-/// If `acquired_half_open` is true, the caller owns the single-flight `HALF_OPEN`
-/// slot and must either call `record_success`/`record_failure` or `release_half_open_ticket`.
+/// When `acquired_half_open` is true, caller must report success/failure or call `release_half_open_ticket`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdmissionPermit {
     pub acquired_half_open: bool,
@@ -117,12 +111,8 @@ struct FsmInner {
     boot_at_ms: u64,
     changed_at_ms: u64,
     cfg: FsmConfig,
-    /// The routing snapshot holds no other exit.
     sole_exit: bool,
-    /// Bumped by every success and counted failure; see `record_failure_from`.
     round: u64,
-    /// Sole exit only: consecutive rounds of boot-grace timeouts. They never touch `state` or
-    /// `consecutive_failures`; from `cooldown_threshold` on they only pace attempts.
     boot_timeout_rounds: u32,
     boot_retry_at_ms: u64,
 }
@@ -136,8 +126,6 @@ impl FsmInner {
         self.sole_exit && self.boot_timeout_rounds >= self.cfg.cooldown_threshold.max(1)
     }
 
-    /// `None` unless boot-grace timeouts are pacing a sole exit whose state still admits
-    /// traffic; otherwise whether the caller got the next retry slot.
     fn claim_boot_retry(&mut self, now_ms: u64) -> Option<bool> {
         let admitting = matches!(
             self.state,
@@ -153,16 +141,13 @@ impl FsmInner {
         Some(true)
     }
 
-    /// `None` unless this is a sole exit in a penalised state. Otherwise whether the caller
-    /// got the next retry slot: the state becomes `COOLDOWN` with `until_ms` one interval
-    /// ahead, so an attempt that hangs never holds back the one after it.
+    /// Paces sole-exit retries via `COOLDOWN` so a hanging attempt never blocks the next slot.
     fn claim_sole_retry(&mut self, now_ms: u64) -> Option<bool> {
         if !self.sole_exit {
             return None;
         }
         let reason = match self.state {
             ExitHealthState::Cooldown { reason, until_ms } => {
-                // A longer wait is left over from when there were more exits.
                 if now_ms < until_ms && until_ms - now_ms <= SOLE_EXIT_RETRY_MS {
                     return Some(false);
                 }
@@ -183,11 +168,6 @@ impl FsmInner {
         Some(true)
     }
 
-    /// A network-class `QUARANTINED` exit that has waited `quarantine_recheck_ms` moves to
-    /// `HALF_OPEN` and the caller takes the single-flight trial ticket. Without this, an exit
-    /// quarantined during an upstream outage stays dead after the upstream comes back:
-    /// traffic is refused before it reaches the exit, the active prober skips it, and only a
-    /// manual probe or manual enable could clear it.
     fn try_start_quarantine_trial(&mut self, now_ms: u64) -> bool {
         let ExitHealthState::Quarantined { reason } = self.state else {
             return false;
@@ -206,7 +186,6 @@ impl FsmInner {
     }
 }
 
-/// Per-exit thread-safe health FSM.
 pub struct ExitFsm {
     inner: Mutex<FsmInner>,
 }
@@ -255,12 +234,10 @@ impl ExitFsm {
         self.inner.lock().sole_exit
     }
 
-    /// Read before admission and handed back to `record_failure_from`.
     pub(crate) fn round(&self) -> u64 {
         self.inner.lock().round
     }
 
-    /// Returns `(was_active, is_active)` so callers can maintain O(1) active exit counters.
     pub fn set_policy_blocked(&self, blocked: bool) -> (bool, bool) {
         let mut inner = self.inner.lock();
         let was_active = inner.is_active();
@@ -295,13 +272,9 @@ impl ExitFsm {
         }
     }
 
-    /// Release a previously acquired single-flight `HALF_OPEN` trial ticket if the
-    /// caller exits early (cancellation, capacity rejection, ambiguous domain, etc.)
-    /// without reporting success or failure.
     pub fn release_half_open_ticket(&self) {
         let mut inner = self.inner.lock();
         inner.half_open_probe_in_flight = false;
-        // A sole exit's ticket is its retry slot: nothing reached the upstream, hand it back.
         if inner.sole_exit {
             inner.boot_retry_at_ms = 0;
             if let ExitHealthState::Cooldown { reason, .. } = inner.state {
@@ -313,11 +286,6 @@ impl ExitFsm {
         }
     }
 
-    /// Check whether this exit may accept new traffic at `now_ms`.
-    /// Expired `COOLDOWN` automatically advances to `HALF_OPEN` with single-flight gating:
-    /// only **one** trial request/probe proceeds while others receive `Err("half_open_busy")`.
-    /// A network-class `QUARANTINED` exit does the same once `quarantine_recheck_ms` has passed.
-    /// A sole exit instead lets one attempt through per `SOLE_EXIT_RETRY_MS`.
     pub fn check_admissible(&self, now_ms: u64) -> Result<AdmissionPermit, &'static str> {
         let mut inner = self.inner.lock();
         if inner.policy_blocked {
@@ -382,8 +350,6 @@ impl ExitFsm {
         }
     }
 
-    /// Evaluate active probe eligibility with passive-freshness skipping and
-    /// single-flight `HALF_OPEN` ticket acquisition.
     pub fn try_claim_active_probe(&self, now_ms: u64, interval_ms: u64) -> ProbeEligibility {
         let mut inner = self.inner.lock();
         if let Some(claimed) = inner.claim_sole_retry(now_ms) {
@@ -453,11 +419,6 @@ impl ExitFsm {
         }
     }
 
-    /// Record a passive or active probe success.
-    /// **Invariant**: `MANUALLY_DISABLED` is NEVER resurrected by automatic/passive success.
-    /// `QUARANTINED` is only cleared here if `allow_quarantine_recovery` is explicitly true (manual probe);
-    /// automatic recovery goes through the timed `HALF_OPEN` trial (`quarantine_recheck_ms`).
-    /// A sole exit also clears a non-TLS quarantine, which only an earlier exit count can leave.
     pub fn record_success(
         &self,
         now_ms: u64,
@@ -514,9 +475,7 @@ impl ExitFsm {
         }
     }
 
-    /// Record a failure with optional fleet circuit breaker suppression.
-    /// Note: `FailureKind::TlsVerifyFailed` (suspected MITM) is **never** downgraded
-    /// to `COOLDOWN` even when `fleet_suspect == true`.
+    /// `TlsVerifyFailed` is never downgraded to `COOLDOWN` even when `fleet_suspect` is true.
     pub fn record_failure(
         &self,
         now_ms: u64,
@@ -527,9 +486,7 @@ impl ExitFsm {
         self.record_failure_from(None, now_ms, kind, message, fleet_suspect)
     }
 
-    /// `record_failure` for an attempt admitted at `round`. On a sole exit it counts only if
-    /// nothing was recorded since: a batch of concurrent failures is one failure, and a late
-    /// one cannot undo a recovery. TLS verify failures always count.
+    /// On a sole exit, only failures from the current `round` count so concurrent/late failures cannot stack or undo recovery.
     pub(crate) fn record_failure_from(
         &self,
         round: Option<u64>,
@@ -542,8 +499,7 @@ impl ExitFsm {
         let prev = inner.state;
         let was_active = inner.is_active();
         inner.half_open_probe_in_flight = false;
-        // A late failure from another in-flight request must not make a 407 or
-        // TLS quarantine retryable. Preserve the original operator diagnostic.
+        // Late failures must not overwrite a 407 or TLS quarantine into a retryable state.
         if matches!(prev, ExitHealthState::ManuallyDisabled)
             || matches!(prev, ExitHealthState::Quarantined { reason } if reason.is_immediate_quarantine())
         {
@@ -569,7 +525,6 @@ impl ExitFsm {
 
         inner.last_error = Some(message.to_owned());
 
-        // `boot_grace_ms` strictly exempts Timeout failures only.
         let in_boot_grace = now_ms.saturating_sub(inner.boot_at_ms) < inner.cfg.boot_grace_ms;
         if kind == FailureKind::Timeout && in_boot_grace {
             if inner.sole_exit {
@@ -636,7 +591,6 @@ impl ExitFsm {
         }
     }
 
-    /// Operator manual disable: forces `MANUALLY_DISABLED` and clears `last_error = None`.
     pub fn manual_disable(&self, now_ms: u64) -> TransitionOutcome {
         let mut inner = self.inner.lock();
         let prev = inner.state;
@@ -660,8 +614,6 @@ impl ExitFsm {
         }
     }
 
-    /// Operator manual enable: transitions out of `MANUALLY_DISABLED` / `QUARANTINED` / `COOLDOWN`
-    /// back to `UNKNOWN` ready for fresh traffic/probes.
     pub fn manual_enable(&self, now_ms: u64) -> TransitionOutcome {
         let mut inner = self.inner.lock();
         let prev = inner.state;
@@ -714,10 +666,6 @@ struct FleetInner {
     min_active: usize,
 }
 
-/// Sliding-window Fleet Circuit Breaker.
-/// When ≥ `threshold_pct`% (default 25%) of active exits fail within `window_ms` (default 60s),
-/// enters `HOST_EGRESS_SUSPECT` and freezes automatic `QUARANTINED` transitions to prevent
-/// mass false-positive lockouts across 5,000+ accounts during host network blips.
 pub struct FleetCircuitBreaker {
     inner: Mutex<FleetInner>,
 }
@@ -743,7 +691,6 @@ impl FleetCircuitBreaker {
         inner.min_active = cfg.fleet_min_active.max(1);
     }
 
-    /// Record an exit failure and return `(is_suspect, transitioned)`.
     pub fn record_failure(
         &self,
         exit_id: &str,
@@ -758,7 +705,6 @@ impl FleetCircuitBreaker {
         inner.evaluate(active_exits)
     }
 
-    /// Re-evaluate sliding window without adding a failure. Returns `(is_suspect, transitioned)`.
     pub fn evaluate(&self, now_ms: u64, active_exits: usize) -> (bool, Option<bool>) {
         let mut inner = self.inner.lock();
         inner.prune(now_ms);

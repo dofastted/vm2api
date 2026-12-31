@@ -818,6 +818,11 @@ async fn gemini_cold_start_400_retry_isolates_trailing_call_ids_against_real_own
 }
 
 #[tokio::test]
+async fn gemini_stand_in_session_hits_do_not_repeat_the_switch_reset() {
+    gemini_tool_continuation::gemini_stand_in_session_hits_do_not_repeat_the_switch_reset().await;
+}
+
+#[tokio::test]
 async fn gemini_lineage_state_transitions_branch_isolation_and_stream_settlement_ordering() {
     gemini_tool_continuation::gemini_lineage_state_transitions_branch_isolation_and_stream_settlement_ordering().await;
 }
@@ -858,6 +863,11 @@ async fn gemini_stream_lost_after_stop_keeps_stop_reason_without_continuation() 
 async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_worker_health_without_routing_flag()
  {
     google_and_gemini_failover::unified_gemini_zero_auto_negotiates_acp_custom_agent_from_worker_health_without_routing_flag().await;
+}
+
+#[tokio::test]
+async fn gemini_media_options_negotiate_for_new_and_legacy_workers() {
+    google_and_gemini_failover::gemini_media_options_negotiate_for_new_and_legacy_workers().await;
 }
 
 #[tokio::test]
@@ -939,4 +949,10 @@ async fn codex_sealed_history_of_unknown_origin_goes_to_one_account_only() {
 #[tokio::test]
 async fn codex_sealed_argument_stays_known_to_its_session_without_the_label() {
     routing_and_policy::codex_sealed_argument_stays_known_to_its_session_without_the_label().await;
+}
+
+#[tokio::test]
+async fn codex_sealed_history_survives_single_node_queue_wait_on_home_account() {
+    routing_and_policy::codex_sealed_history_survives_single_node_queue_wait_on_home_account()
+        .await;
 }

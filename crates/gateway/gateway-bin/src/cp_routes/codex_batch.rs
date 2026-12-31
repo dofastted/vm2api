@@ -1,6 +1,3 @@
-//! Codex batch onboarding: the read-only account preview, the duplicate-account rule and the
-//! node's remaining room. Slots and credentials still go through the single-slot routes.
-
 use super::CpRoutesState;
 use super::codex_cred_runtime::{
     GatewaySlotCredRuntime, ParsedCodexTokens, collect_import_candidates, decode_openai_jwt_full,
@@ -18,7 +15,7 @@ use vm2_slotjobs::host_memory::{PressureConfig, read_local_meminfo};
 
 pub(super) const CODEX_BATCH_MAX: usize = 200;
 
-/// What tells two Codex credentials apart. Never serialized: it carries tokens.
+/// Never serialize: carries raw tokens.
 #[derive(Default)]
 struct Identity {
     email: Option<String>,
@@ -43,8 +40,7 @@ impl Identity {
         }
     }
 
-    /// Members of one team workspace share the account id, so two different emails are two
-    /// accounts; without an account id on both sides the email decides.
+    /// Team workspaces share account_id, so different emails are distinct accounts.
     fn same_account(&self, other: &Self) -> bool {
         let same_token = |a: &str, b: &str| !a.is_empty() && a == b;
         if same_token(&self.refresh_token, &other.refresh_token)
@@ -92,13 +88,41 @@ fn text_at(v: &Value, pointer: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// An account exported for another provider (`accounts[].platform`), which the single-slot parser
-/// would accept because it only looks for token fields.
 fn foreign_platform(candidate: &Value) -> bool {
     ["/platform", "/provider"].iter().any(|p| {
-        text_at(candidate, p)
-            .is_some_and(|s| !matches!(s.to_ascii_lowercase().as_str(), "openai" | "codex"))
+        text_at(candidate, p).is_some_and(|s| {
+            !matches!(
+                s.to_ascii_lowercase().as_str(),
+                "openai" | "codex" | "chatgpt"
+            )
+        })
     })
+}
+
+fn parse_preview_documents(text: &str) -> Option<Vec<(String, Value)>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(doc) = serde_json::from_str::<Value>(trimmed) {
+        return Some(vec![(String::new(), doc)]);
+    }
+    let mut docs = Vec::new();
+    for parsed in serde_json::Deserializer::from_str(trimmed).into_iter::<Value>() {
+        match parsed {
+            Ok(val) => docs.push(val),
+            Err(_) => return None,
+        }
+    }
+    if docs.len() < 2 {
+        return None;
+    }
+    Some(
+        docs.into_iter()
+            .enumerate()
+            .map(|(i, d)| (format!("/__ndjson/{i}"), d))
+            .collect(),
+    )
 }
 
 fn preview_tokens(candidate: &Value, now_ms: i64) -> Result<ParsedCodexTokens, CodexCredError> {
@@ -124,7 +148,6 @@ fn preview_tokens(candidate: &Value, now_ms: i64) -> Result<ParsedCodexTokens, C
 }
 
 impl GatewaySlotCredRuntime {
-    /// Codex slots (every node) that hold a credential, except `exclude`.
     fn known_accounts(&self, exclude: &str) -> Vec<KnownAccount> {
         let dir = self.project_root.join("vms");
         vm2_slot::vm_file::scan_vm_records(&dir.to_string_lossy())
@@ -160,7 +183,6 @@ impl GatewaySlotCredRuntime {
             .collect()
     }
 
-    /// `skip_existing`: refuse a credential whose account another slot already holds.
     pub(super) fn refuse_existing_account(
         &self,
         vm_id: &str,
@@ -178,8 +200,6 @@ impl GatewaySlotCredRuntime {
         }
     }
 
-    /// List the accounts in `files: [{ name, text }]` without exchanging or storing anything.
-    /// Each item points back into its file (`source`, JSON pointer); tokens are never returned.
     pub(super) fn preview_accounts(&self, body: &Value) -> Result<Value, CodexCredError> {
         let files = body
             .get("files")
@@ -198,12 +218,14 @@ impl GatewaySlotCredRuntime {
                     "status": "invalid", "code": code, "message": message,
                 }));
             };
-            let Ok(doc) = serde_json::from_str::<Value>(text.trim()) else {
+            let Some(docs) = parse_preview_documents(text) else {
                 invalid("", "invalid_json", "不是合法 JSON");
                 continue;
             };
             let mut candidates = Vec::new();
-            collect_import_candidates(&doc, "", &mut candidates, 0);
+            for (prefix, doc) in &docs {
+                collect_import_candidates(doc, prefix, &mut candidates, 0);
+            }
             if candidates.is_empty() {
                 invalid("", "no_account", "没有识别到 Codex 账号");
                 continue;
@@ -246,7 +268,6 @@ impl GatewaySlotCredRuntime {
         Ok(json!({ "items": items }))
     }
 
-    /// Room for new local Codex slots, given the free seats of the chosen exits.
     pub(crate) fn batch_capacity(&self, exit_seats: usize) -> Value {
         let mut limits = vec![(exit_seats, format!("出口空位剩 {exit_seats} 个"))];
         if self.codex_supervisor.mode() == CodexKernelMode::Shared {

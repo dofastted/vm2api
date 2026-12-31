@@ -1,21 +1,5 @@
-//! `cli-home/.claude/credentials.json` (compat point 2) — port of
-//! `writeWorkerCredentialFile` (`oauth/oauth-credentials.mjs:1055-1164`) with
-//! `normalizeOauth` (:328), `flattenOauthIdentity` / `subscriptionTypeFromOauthRaw`
-//! (`oauth/oauth-identity.mjs`), `credentialModeFromOauth` /
-//! `isOfficialSetupTokenGrant` (`oauth/credential-mode.mjs`), `resolveAuthScheme`
-//! (`oauth/auth-scheme.mjs`), `sealSlotCredentialFile` and the
-//! `.credentials.json -> credentials.json` relative link of
-//! `ensureOfficialCredentialLink` (:547, `adoptOfficial: false`).
-//!
-//! Byte contract: `JSON.stringify(doc, null, 2)` **without** trailing newline
-//! (written through `atomicWriteJson`), keys
-//! `type, authScheme, kinGeneration, claudeAiOauth{accessToken, refreshToken?,
-//! expiresAt?, accountUuid?, orgUuid?, scopes?, type?, subscriptionType?,
-//! rateLimitTier?, kinGeneration}, machineProfile?` — never an email; then
-//! chown to the slot uid, mode 0444, and a relative symlink for the official CLI.
-//!
-//! Only the control plane writes this file; refreshes stay with
-//! `kin-worker oauth refresh --attempt-guard` (design D4).
+//! `credentials.json` must omit trailing newline and never contain email;
+//! written 0600 temp+rename, chowned, chmod 0444, with relative `.credentials.json` symlink.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
@@ -38,7 +22,6 @@ fn obj_of(v: Option<&JsValue>) -> Option<&JsValue> {
     v.filter(|x| matches!(x, JsValue::Object(_)))
 }
 
-/// `normalizeSubscriptionType`.
 pub fn normalize_subscription_type(v: Option<&JsValue>) -> Option<String> {
     let k = js_trim(&str_or_empty(v)).to_lowercase();
     SUBSCRIPTION_TYPES.contains(&k.as_str()).then_some(k)
@@ -96,7 +79,6 @@ fn subscription_from_text(text: &str) -> Option<String> {
     if blob.is_empty() {
         return None;
     }
-    // JS `\b` is ASCII-only and JS `\s` is its own set; spell both out.
     const S: &str = r"[\t\n\x0B\x0C\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]";
     let re = |p: String| {
         regex::Regex::new(&p)
@@ -115,7 +97,6 @@ fn subscription_from_text(text: &str) -> Option<String> {
     None
 }
 
-/// `subscriptionTypeFromOauthRaw(raw)`.
 pub fn subscription_type_from_oauth_raw(raw: &JsValue) -> Option<String> {
     match raw {
         JsValue::Null => None,
@@ -150,7 +131,6 @@ pub fn subscription_type_from_oauth_raw(raw: &JsValue) -> Option<String> {
     }
 }
 
-/// Identity fields of `flattenOauthIdentity(raw)` used by the credential file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OauthIdentity {
     pub account_uuid: Option<String>,
@@ -205,7 +185,6 @@ pub fn flatten_oauth_identity(raw: &JsValue) -> OauthIdentity {
     }
 }
 
-/// `normalizeCredentialMode(raw)`.
 pub fn normalize_credential_mode(raw: &str) -> &'static str {
     let s = js_trim(raw).to_lowercase().replace('_', "-");
     match s.as_str() {
@@ -234,7 +213,6 @@ fn first_truthy<'a>(o: &'a JsValue, keys: &[&str]) -> Option<&'a JsValue> {
     keys.iter().filter_map(|k| o.get(k)).find(|v| v.truthy())
 }
 
-/// `isOfficialSetupTokenGrant(oauth)`.
 pub fn is_official_setup_token_grant(o: &JsValue) -> bool {
     let labeled = normalize_credential_mode(&str_or_empty(first_truthy(
         o,
@@ -270,7 +248,6 @@ pub fn is_official_setup_token_grant(o: &JsValue) -> bool {
     !scopes.is_empty() && scopes.iter().all(|s| s == "user:inference")
 }
 
-/// `credentialModeFromOauth(oauth)`.
 pub fn credential_mode_from_oauth(o: &JsValue) -> &'static str {
     let typed = first_truthy(o, &["type", "mode", "credential_mode"]);
     let labeled = typed.map(|t| normalize_credential_mode(&t.to_js_string()));
@@ -304,8 +281,6 @@ pub fn credential_mode_from_oauth(o: &JsValue) -> &'static str {
     labeled.unwrap_or("oauth")
 }
 
-/// Write the document like Node: 0600 temp + rename, chown, chmod 0444, then
-/// the relative `.credentials.json -> credentials.json` link (temp + rename).
 pub fn write_credentials_file(
     home_dir: &str,
     doc: &JsObject,

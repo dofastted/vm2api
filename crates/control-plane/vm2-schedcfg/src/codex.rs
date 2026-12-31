@@ -1766,7 +1766,7 @@ pub fn build_codex_node(
     } else {
         String::new()
     };
-    let enabled = !codex_status_is_down(&status_lower);
+    let enabled = !codex_status_is_down(&status_lower) && siwc_admission_enabled(vm, ctx.routing);
     let allowlist = normalize_model_allowlist(vm);
     let active_hours = build_active_hours_window(vm, ctx.now);
 
@@ -1887,6 +1887,46 @@ fn is_leftover_quota_schedule_off(vm: &Value) -> bool {
     })
 }
 
+/// Routing switch for SIWC. The feature stays enabled unless an operator explicitly sets it to
+/// false, preserving the existing default while allowing an immediate fleet-wide stop.
+pub fn siwc_global_enabled(routing: &Value) -> bool {
+    routing
+        .pointer("/codex/siwc/enabled")
+        .and_then(Value::as_bool)
+        != Some(false)
+}
+
+fn siwc_metadata(vm: &Value) -> Option<&Value> {
+    vm.get("codex")
+        .and_then(|codex| codex.get("siwc"))
+        .filter(|metadata| metadata.is_object())
+}
+
+fn siwc_present(vm: &Value) -> bool {
+    siwc_metadata(vm).is_some()
+}
+
+fn siwc_explicitly_enabled(vm: &Value) -> bool {
+    siwc_metadata(vm)
+        .and_then(|metadata| metadata.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+fn ordinary_codex_credential_present(vm: &Value) -> bool {
+    let codex = vm.get("codex");
+    vm2_sched_helpers::panel::slots::summary::has_access_presence(codex)
+        || vm2_sched_helpers::panel::slots::summary::has_refresh_presence(codex)
+        || truthy(vm.get("has_token"))
+        || truthy(vm.get("has_refresh"))
+}
+
+fn siwc_admission_enabled(vm: &Value, routing: &Value) -> bool {
+    !siwc_present(vm)
+        || ordinary_codex_credential_present(vm)
+        || (siwc_global_enabled(routing) && siwc_explicitly_enabled(vm))
+}
+
 /// The Codex branch of `buildTelemetryBatch` (scheduler-runtime.mjs:3847-3982): the
 /// `NodeTelemetryUpdate` of one Codex slot, Node's key order. `None` when `raw_vm` has no `id` or
 /// is not a Codex slot.
@@ -1924,11 +1964,27 @@ pub fn codex_telemetry_update(
     } else {
         String::new()
     };
-    let sched_off =
-        prop(v, "schedulable") == Some(&Value::Bool(false)) && !is_leftover_quota_schedule_off(vm);
+    let legacy_siwc_no_credential = siwc_explicitly_enabled(vm)
+        && prop(v, "unschedulable")
+            .and_then(|u| prop(Some(u), "reason"))
+            .and_then(Value::as_str)
+            == Some("no_credential");
+    let sched_off = prop(v, "schedulable") == Some(&Value::Bool(false))
+        && !is_leftover_quota_schedule_off(vm)
+        && !legacy_siwc_no_credential;
     let mut schedulable = true;
     let mut reason: Option<String> = None;
-    if truthy(prop(v, "unschedulable")) {
+    if siwc_present(vm) && !siwc_admission_enabled(vm, ctx.routing) {
+        schedulable = false;
+        reason = Some(if !siwc_global_enabled(ctx.routing) {
+            "siwc_global_disabled".into()
+        } else {
+            "siwc_disabled".into()
+        });
+    } else if siwc_present(vm) && !ordinary_codex_credential_present(vm) && !proxy_ready {
+        schedulable = false;
+        reason = Some("proxy_required".into());
+    } else if truthy(prop(v, "unschedulable")) && !legacy_siwc_no_credential {
         schedulable = false;
         let u = prop(v, "unschedulable");
         reason = Some(match u {
@@ -2439,6 +2495,115 @@ mod codex_credits_tests {
                 "telemetry: {status}"
             );
         }
+    }
+
+    #[test]
+    fn siwc_admission_requires_explicit_slot_enable_and_honors_global_switch() {
+        let input = crate::TopologyInput::default();
+        assert!(siwc_global_enabled(&input.routing));
+        assert!(!siwc_global_enabled(&json!({
+            "codex": { "siwc": { "enabled": false } }
+        })));
+        let routing_js = vm2_sched_helpers::slot::json_bridge::from_serde(&input.routing);
+        let ctx = SlotCtx {
+            routing: &input.routing,
+            routing_js: &routing_js,
+            env: &input.slot_env,
+            project_root: &input.project_root,
+            process_arch: "x86_64",
+            manifest_fs: input.manifest_fs.as_ref(),
+            health: None,
+            now: 1_700_000_000_000.0,
+            reset_priority: true,
+            default_vm_rpm: None,
+            default_primary_sessions: None,
+            default_subagents: None,
+        };
+        let mut vm = json!({
+            "id": "siwc-admission",
+            "platform": "openai",
+            "codex_kernel": true,
+            "status": "running",
+            "schedulable": true,
+            "codex": { "siwc": { "enabled": false } }
+        });
+        let disabled = build_codex_node(&vm, None, 0, None, None, &ctx).unwrap();
+        assert_eq!(disabled.node["enabled"], json!(false));
+        assert_eq!(
+            codex_telemetry_update(&vm, None, None, ctx.now, true, false, 0.0, true, &ctx, None)
+                .unwrap()["schedulable"],
+            json!(false)
+        );
+
+        vm["codex"]["has_access"] = json!(true);
+        let dual_disabled = build_codex_node(&vm, None, 0, None, None, &ctx).unwrap();
+        assert_eq!(dual_disabled.node["enabled"], json!(true));
+        assert_eq!(
+            codex_telemetry_update(
+                &vm, None, None, ctx.now, false, false, 0.0, true, &ctx, None
+            )
+            .unwrap()["schedulable"],
+            json!(true)
+        );
+
+        vm["codex"]["siwc"]["enabled"] = json!(true);
+        let enabled = build_codex_node(&vm, None, 0, None, None, &ctx).unwrap();
+        assert_eq!(enabled.node["enabled"], json!(true));
+        assert_eq!(
+            codex_telemetry_update(&vm, None, None, ctx.now, true, false, 0.0, true, &ctx, None)
+                .unwrap()["schedulable"],
+            json!(true)
+        );
+
+        let routing_off = json!({ "codex": { "siwc": { "enabled": false } } });
+        let routing_js_off = vm2_sched_helpers::slot::json_bridge::from_serde(&routing_off);
+        let ctx_off = SlotCtx {
+            routing: &routing_off,
+            routing_js: &routing_js_off,
+            ..ctx
+        };
+        vm["codex"]["has_access"] = json!(false);
+        vm["codex"]["siwc"]["enabled"] = json!(true);
+        let pure_global_disabled = build_codex_node(&vm, None, 0, None, None, &ctx_off).unwrap();
+        assert_eq!(pure_global_disabled.node["enabled"], json!(false));
+        assert_eq!(
+            codex_telemetry_update(
+                &vm,
+                None,
+                None,
+                ctx_off.now,
+                false,
+                false,
+                0.0,
+                true,
+                &ctx_off,
+                None,
+            )
+            .unwrap()["schedulable"],
+            json!(false)
+        );
+        vm["codex"]["has_access"] = json!(true);
+        let global_off = build_codex_node(&vm, None, 0, None, None, &ctx_off).unwrap();
+        assert_eq!(global_off.node["enabled"], json!(true));
+        let telemetry_off = codex_telemetry_update(
+            &vm,
+            None,
+            None,
+            ctx_off.now,
+            false,
+            false,
+            0.0,
+            true,
+            &ctx_off,
+            None,
+        )
+        .unwrap();
+        assert_eq!(telemetry_off["schedulable"], json!(true));
+        assert!(
+            telemetry_off
+                .get("unschedulable_reason")
+                .is_none_or(Value::is_null)
+        );
     }
 
     #[test]

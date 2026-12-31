@@ -31,10 +31,9 @@ use state::{
     ActiveSetOwnerGuard, BoundedKeyWriteSeq, EpochEntry, L1Entry, NegEntry,
     PendingKeyInvalidationSet,
 };
-pub use turn_lease::TurnLeaseOp;
+pub use turn_lease::{TurnLeaseClaim, TurnLeaseOp};
 
-/// Race a single write with positive, nonce-specific evidence. The caller's
-/// timeout surrounds both futures. A miss never authorizes a second write.
+/// Race one write with nonce-specific evidence; a miss never authorizes a second write.
 pub async fn confirm_redis_write<T>(
     budget: Duration,
     write: impl Future<Output = redis::RedisResult<T>>,
@@ -69,8 +68,6 @@ pub async fn confirm_redis_write<T>(
     }
 }
 
-/// One sequenced entry persisted in `{key_prefix}usage_logs:journal` for provable cross-instance
-/// continuity and gap detection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageLogsJournalEntry {
     #[serde(default, rename = "gen")]
@@ -90,7 +87,6 @@ pub struct UsageLogsJournalEntry {
     pub gap: bool,
 }
 
-/// Atomic `(publisher_gen, seq)` watermark snapshot read from Redis.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsageLogsWatermark {
     pub generation: Option<String>,
@@ -225,9 +221,6 @@ pub struct GatewayCacheConfig {
     pub l1_max_items: usize,
     pub neg_max_items: usize,
     pub redis_url: Option<String>,
-    /// Optional dedicated stateful Redis (`redis-state`, `noeviction` + AOF) URL.
-    /// When `None`, empty, or equivalent to `redis_url`, stateful keys reuse the primary
-    /// `redis_url` connection with zero extra connections.
     pub redis_state_url: Option<String>,
     pub command_timeout: Duration,
     pub connect_timeout: Duration,
@@ -251,11 +244,6 @@ impl Default for GatewayCacheConfig {
     }
 }
 
-/// Multi-tier L1 (`DashMap`) + optional L2 Redis (`ConnectionManager`) cache runtime
-/// with O(1) prefix-epoch versioning, optional dual-Redis (`redis-cache` vs `redis-state`)
-/// isolation with independent fail-open circuit breakers, and cross-instance
-/// PG `LISTEN`/`NOTIFY` + Redis Pub/Sub invalidation byte-compatible with Node's
-/// `MultiTierCacheClient`.
 pub struct GatewayCache {
     instance_id: String,
     key_prefix: String,
@@ -271,13 +259,10 @@ pub struct GatewayCache {
     l2_skip_keys_until: DashMap<String, Instant>,
     l2_skip_all_until: Mutex<Option<Instant>>,
     cache_slot: Arc<RedisSlot>,
-    // Logical command counts stay separate even when the physical circuit is shared.
     cache_commands: AtomicU64,
     cache_command_errors: AtomicU64,
     state_commands: AtomicU64,
     state_command_errors: AtomicU64,
-    /// `Some` only when a dedicated `redis_state_url` distinct from `redis_url` is configured.
-    /// `None` aliases `cache_slot` (zero extra connections in single-Redis mode).
     state_slot: RwLock<Option<Arc<RedisSlot>>>,
     listeners: RwLock<Vec<InvalidationListener>>,
     remote_payload_listeners: RwLock<Vec<RemotePayloadListener>>,
@@ -371,10 +356,6 @@ impl GatewayCache {
         }
     }
 
-    /// Build a cache instance and attempt best-effort Redis connections if `redis_url`
-    /// and/or a distinct `redis_state_url` are configured.
-    /// Redis is fail-open: connection errors trip the disconnect marker and L1 continues operating
-    /// cleanly while the background reconnect supervisor brings Redis online once available.
     pub async fn connect(config: GatewayCacheConfig) -> Self {
         let cache = Self::new(config);
         let cache_url = cache.configured_redis_url();
@@ -401,7 +382,6 @@ impl GatewayCache {
             .cache_slot
             .connect(redis_url, self.connect_timeout, self.command_timeout)
             .await?;
-        // If a separate state slot had been configured with an equivalent URL, collapse to alias.
         let should_collapse = self
             .state_slot
             .read()
@@ -417,9 +397,6 @@ impl GatewayCache {
         Ok(())
     }
 
-    /// Connect (or reconnect) the dedicated stateful Redis (`redis-state`).
-    /// When `redis_url` is equivalent to the primary cache Redis URL, aliases the primary
-    /// connection with zero extra sockets.
     pub async fn connect_state_redis(&self, redis_url: &str) -> Result<(), StoreError> {
         let trimmed = redis_url.trim();
         if trimmed.is_empty() {
@@ -473,29 +450,22 @@ impl GatewayCache {
         format!("{}invalidation", self.key_prefix)
     }
 
-    /// Cache-Redis Pub/Sub channel used to hint other processes when a batch of
-    /// `usage_logs` / `request_attempts` / `live:recent` IDs has been committed.
     pub fn usage_logs_notify_channel(&self) -> String {
         format!("{}usage_logs:committed", self.key_prefix)
     }
 
-    /// Monotonic cross-instance sequence key proving continuity of usage-log notifications.
     pub fn usage_logs_seq_key(&self) -> String {
         format!("{}usage_logs:seq", self.key_prefix)
     }
 
-    /// Publisher generation key rotated atomically whenever `usage_logs:seq` resets or regresses,
-    /// or when Redis is flushed/restarted, so subscribers never mistake a reset seq for continuity.
     pub fn usage_logs_gen_key(&self) -> String {
         format!("{}usage_logs:gen", self.key_prefix)
     }
 
-    /// Bounded ZSET journal keyed by monotonic `seq` enabling exact gap detection & backfill.
     pub fn usage_logs_journal_key(&self) -> String {
         format!("{}usage_logs:journal", self.key_prefix)
     }
 
-    /// Fail-open publish of a usage-logs committed/recent batch hint on the cache Redis.
     pub async fn publish_usage_logs_hint(&self, payload: &str) -> bool {
         let Some(mut conn) = self.redis_connection() else {
             return false;
@@ -513,13 +483,6 @@ impl GatewayCache {
         res.is_some()
     }
 
-    /// Atomically assign the next monotonic sequence (`INCR usage_logs:seq`) under a publisher
-    /// generation (`usage_logs:gen`), rotating the generation and clearing stale journal entries
-    /// whenever `seq` resets/regresses or Redis was flushed. Records the event in the bounded ZSET
-    /// journal (`usage_logs:journal`, max 4,096 entries, 120 s TTL) and publishes the sequenced
-    /// hint on `usage_logs:committed`.
-    ///
-    /// Returns `Some(seq)` on success, or `None` when Redis is unavailable or errors.
     pub async fn publish_usage_logs_event(
         &self,
         ids: &[String],
@@ -602,8 +565,6 @@ return seq
         u64::try_from(seq).ok()
     }
 
-    /// Atomically read the current global usage-logs `(publisher_gen, seq)` watermark via `MGET`
-    /// (`seq == 0` when unset, `None` on Redis error).
     pub async fn read_usage_logs_watermark(&self) -> Option<UsageLogsWatermark> {
         let mut conn = self.redis_connection()?;
         let gen_key = self.usage_logs_gen_key();
@@ -630,8 +591,6 @@ return seq
         Some(UsageLogsWatermark { generation, seq })
     }
 
-    /// Read sequenced journal entries in `[min_seq, max_seq]` (inclusive, ordered by `seq ASC`).
-    /// Returns `None` on Redis failure so callers fail closed / reset epoch.
     pub async fn read_usage_logs_journal_range(
         &self,
         min_seq: u64,
@@ -662,8 +621,6 @@ return seq
         Some(out)
     }
 
-    /// Test helper: advance `usage_logs:seq` without writing journal entries to simulate an
-    /// evicted/unprovable cross-instance gap.
     #[doc(hidden)]
     pub async fn bump_usage_logs_seq_without_journal(&self, delta: i64) -> Option<u64> {
         let mut conn = self.redis_connection()?;
@@ -680,8 +637,6 @@ return seq
         u64::try_from(next).ok()
     }
 
-    /// Test helper: delete `usage_logs:seq` (and optionally `usage_logs:journal` / `usage_logs:gen`)
-    /// to simulate seq reset or Redis flush in integration tests.
     #[doc(hidden)]
     pub async fn delete_usage_logs_keys(&self, delete_all: bool) -> Option<i64> {
         let mut conn = self.redis_connection()?;
@@ -699,7 +654,6 @@ return seq
         .await
     }
 
-    /// Batch-`MGET` `{prefix}live:recent:req:{id}` for specific request IDs.
     pub async fn mget_live_recent_entries(
         &self,
         request_ids: &[String],
@@ -744,8 +698,6 @@ return seq
         self.state_slot.read().clone()
     }
 
-    /// Returns `true` when `redis_state_url` is configured to a distinct Redis instance/db
-    /// separate from the primary cache `redis_url`.
     pub fn has_separate_state_redis(&self) -> bool {
         self.state_slot.read().is_some()
     }
@@ -774,14 +726,10 @@ return seq
         }
     }
 
-    /// Returns `true` while the primary cache Redis fail-open circuit breaker is open.
-    /// Fast path is a single atomic load (~1ns) when healthy.
     pub fn is_redis_circuit_open(&self) -> bool {
         self.cache_slot.is_circuit_open()
     }
 
-    /// Returns `true` while the stateful Redis fail-open circuit breaker is open.
-    /// Aliases `is_redis_circuit_open()` when running in single-Redis mode.
     pub fn is_state_redis_circuit_open(&self) -> bool {
         if let Some(slot) = self.separate_state_slot() {
             slot.is_circuit_open()
@@ -802,15 +750,10 @@ return seq
         }
     }
 
-    /// Return the primary cache Redis `ConnectionManager` for hot-path operations, or `None`
-    /// immediately (0µs) when Redis is unconfigured or the fail-open circuit breaker is open.
     pub fn redis_connection(&self) -> Option<ConnectionManager> {
         self.cache_slot.connection()
     }
 
-    /// Return the stateful Redis (`redis-state`) `ConnectionManager` for durable/stateful keys
-    /// (`billing:keyusage:*`, `conc:*`, `live:sess:conc:*`). Automatically aliases the primary
-    /// `redis_connection()` in single-Redis mode (zero extra connections).
     pub fn state_redis_connection(&self) -> Option<ConnectionManager> {
         if let Some(slot) = self.separate_state_slot() {
             slot.connection()
@@ -819,12 +762,10 @@ return seq
         }
     }
 
-    /// Return the underlying cache `ConnectionManager` bypassing circuit-open gating (for health probes).
     pub fn raw_redis_connection(&self) -> Option<ConnectionManager> {
         self.cache_slot.raw_connection()
     }
 
-    /// Return the underlying state `ConnectionManager` bypassing circuit-open gating (for health probes).
     pub fn raw_state_redis_connection(&self) -> Option<ConnectionManager> {
         if let Some(slot) = self.separate_state_slot() {
             slot.raw_connection()
@@ -927,8 +868,6 @@ return seq
         self.cache_slot.record_miss();
     }
 
-    /// Snapshot live L1 + dual-Redis L2 cache metrics aligned with Node's
-    /// `MultiTierCacheClient.stats()` / `cacheRuntime.stats()` for `/api/panel/database/metrics`.
     pub fn metrics_snapshot(&self, pg_notify_active: bool) -> serde_json::Value {
         let l1_hits = self.l1_hit_count();
         let l1_misses = self.l1_miss_count();
@@ -983,7 +922,6 @@ return seq
         out
     }
 
-    /// Best-effort live `PING` probe against the primary cache Redis connection.
     pub async fn ping_redis(&self) -> Option<(bool, Option<f64>)> {
         let mut conn = self.redis_connection()?;
         let started = Instant::now();
@@ -1023,8 +961,6 @@ return seq
         }
     }
 
-    /// Execute any cache Redis async command under `self.command_timeout` with automatic
-    /// circuit-breaker accounting. Returns `None` on timeout or Redis error (fail-open).
     pub async fn redis_op<T, Fut>(&self, fut: Fut) -> Option<T>
     where
         Fut: Future<Output = Result<T, redis::RedisError>>,
@@ -1043,8 +979,6 @@ return seq
         }
     }
 
-    /// Execute any stateful Redis (`redis-state`) async command under `self.command_timeout`
-    /// with independent circuit-breaker accounting (or primary cache circuit when aliased).
     pub async fn state_redis_op<T, Fut>(&self, fut: Fut) -> Option<T>
     where
         Fut: Future<Output = Result<T, redis::RedisError>>,
@@ -1063,8 +997,6 @@ return seq
         }
     }
 
-    /// Clear all L1 caches, reset epoch sync timestamps, and broadcast `ALL_CACHE_PREFIXES`
-    /// to local listeners after a Redis / PG-NOTIFY reconnect so no stale entries survive a partition.
     pub fn invalidate_all_after_reconnect(&self, reason: &str) -> usize {
         let mut removed = {
             let _g = self.l1_invalidation_gate.write();
@@ -1085,12 +1017,6 @@ return seq
         removed
     }
 
-    /// Apply a remote cross-instance invalidation message received from PG `LISTEN vm2api_cache_invalidate`
-    /// or Redis Pub/Sub `{key_prefix}invalidation`.
-    ///
-    /// Wire format matches `src/lib/cache/cache-client.mjs`:
-    /// `{"origin":"<id>","prefixes":["apikey:",...],"keys":[...],"epochs":{"apikey:":3}}`.
-    /// Self-origin messages (`origin == self.instance_id`) are ignored.
     pub fn apply_remote_invalidation(&self, raw_json: &str) -> usize {
         let Ok(mut payload) = serde_json::from_str::<RemoteInvalidationPayload>(raw_json) else {
             return 0;
@@ -1240,9 +1166,6 @@ return seq
         removed
     }
 
-    /// Broadcast an invalidation event to peer instances (including Node control plane):
-    /// publishes to Redis `{key_prefix}invalidation` when Redis is available, or falls back
-    /// to PostgreSQL `SELECT pg_notify('vm2api_cache_invalidate', $1)` when PG is configured.
     pub async fn publish_invalidation(&self, prefixes: &[String], db: Option<&StoreDatabase>) {
         self.publish_invalidation_with_keys(&[], prefixes, db).await;
     }
@@ -1329,7 +1252,7 @@ return seq
                 .await;
             published_redis = pub_res.is_some();
         }
-        // Only skip PG NOTIFY when Redis PUBLISH succeeded AND no L2 bypass needs reliable cross-worker propagation.
+        // Skip PG NOTIFY only when Redis PUBLISH succeeded and no L2 bypass needs reliable delivery.
         if published_redis && clean_bypass_keys.is_empty() && !bypass_all_l2 {
             return;
         }
@@ -1371,8 +1294,7 @@ return seq
                 };
                 let send = async {
                     let tx = client.transaction().await?;
-                    // COMMIT waits for a lock which all notifying sessions
-                    // share. statement_timeout no longer applies there.
+                    // COMMIT waits on global NOTIFY lock where `statement_timeout` no longer applies.
                     let limit = tx.batch_execute("SET LOCAL lock_timeout='2500ms'");
                     let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
                         &[&PG_NOTIFY_CHANNEL, &pg_msg];
@@ -1394,8 +1316,6 @@ return seq
         }
     }
 
-    /// Extract hierarchical colon-delimited prefixes (up to depth 3) plus explicit prefixes.
-    /// Matches `MultiTierCacheClient._extractKeyPrefixes`.
     pub fn extract_key_prefixes(key: &str, extra_prefixes: &[&str]) -> Vec<String> {
         let mut out = BTreeSet::new();
         let bytes = key.as_bytes();
@@ -1417,7 +1337,6 @@ return seq
         out.into_iter().collect()
     }
 
-    /// Return hierarchical/explicit prefixes, falling back to `BARE_KEY_EPOCH_PREFIX` for prefixless keys.
     fn effective_key_prefixes(key: &str, extra_prefixes: &[&str]) -> Vec<String> {
         let prefixes = Self::extract_key_prefixes(key, extra_prefixes);
         if prefixes.is_empty() {
@@ -1427,8 +1346,6 @@ return seq
         }
     }
 
-    /// Compute the 10-hex-char SHA-1 prefix-epoch tag for `key`, matching Node's
-    /// `_computeEpochTag`.
     pub fn compute_epoch_tag_local(&self, key: &str, extra_prefixes: &[&str]) -> String {
         let prefixes = Self::effective_key_prefixes(key, extra_prefixes);
         let mut active = Vec::new();
@@ -1494,7 +1411,6 @@ return seq
         }
     }
 
-    /// Caller must hold `l1_invalidation_gate` write guard.
     fn mark_global_bypass_locked(&self, now: Instant) -> usize {
         *self.l2_skip_all_until.lock() = Some(now + DEFAULT_L2_SKIP_TTL);
         if !self.is_redis_configured() {
@@ -1519,7 +1435,6 @@ return seq
         removed
     }
 
-    /// Caller must hold `l1_invalidation_gate` write guard.
     fn mark_key_invalidation_pending_locked(&self, key: &str, extra_prefixes: &[&str]) -> usize {
         if !self.is_redis_configured() || key.is_empty() {
             return 0;
@@ -1973,7 +1888,6 @@ return seq
         }
     }
 
-    /// Local L1 lookup returning raw JSON string.
     pub fn get_l1_raw(&self, key: &str) -> Option<Arc<String>> {
         self.get_l1_raw_with_hook(key, || {})
     }
@@ -1987,7 +1901,6 @@ return seq
         self.get_l1_raw_locked(key, before_lookup)
     }
 
-    /// Caller must hold `l1_invalidation_gate` read or write guard.
     fn get_l1_raw_locked<F: FnOnce()>(&self, key: &str, before_lookup: F) -> Option<Arc<String>> {
         if self.is_key_l2_skipped(key) || self.pending_key_invalidations.lock().contains(key) {
             return None;
@@ -2035,8 +1948,7 @@ return seq
         serde_json::from_str(&raw).ok()
     }
 
-    /// Read-through for DB-backed domains. A late load may answer its original caller,
-    /// but cannot repopulate L1 across an invalidation or replace a newer same-key write.
+    /// Late load answers caller without repopulating L1 across invalidations or newer writes.
     pub async fn get_or_load_l1<T, E, F, Fut>(
         &self,
         key: String,
@@ -2076,7 +1988,6 @@ return seq
             .wrapping_add(1)
     }
 
-    /// Caller must hold `l1_invalidation_gate` write guard.
     fn set_l1_raw_locked(
         &self,
         key: String,
@@ -2110,7 +2021,6 @@ return seq
         );
     }
 
-    /// Caller must hold `l1_invalidation_gate` write guard.
     fn remove_owned_l1_locked(&self, key: &str, owner_seq: u64) {
         self.l1.remove_if(key, |_, cur| cur.write_seq == owner_seq);
         self.active_set_owners
@@ -2118,7 +2028,6 @@ return seq
         self.l1_key_write_seq.lock().record(key);
     }
 
-    /// Caller must hold `l1_invalidation_gate` write guard.
     fn remove_l1_older_than_locked(&self, key: &str, max_write_seq: u64) {
         self.l1
             .remove_if(key, |_, cur| cur.write_seq < max_write_seq);
@@ -2203,7 +2112,6 @@ return seq
             self.l1.remove(&k);
         }
         if self.l1.len() >= self.l1_max_items {
-            // Bounded drop of ~1/16th of entries to amortize eviction under load.
             let drop_count = (self.l1_max_items / 16).max(1);
             let victims: Vec<String> = self
                 .l1
@@ -2219,7 +2127,6 @@ return seq
         }
     }
 
-    /// Read from L1, falling back to epoch-versioned L2 Redis with remaining PTTL backfill.
     pub async fn get<T: DeserializeOwned>(
         &self,
         key: &str,
@@ -2368,7 +2275,6 @@ return seq
         }
     }
 
-    /// Write to L1 and epoch-versioned L2 Redis (if connected and circuit closed).
     pub async fn set<T: Serialize>(
         &self,
         key: &str,
@@ -2382,7 +2288,6 @@ return seq
             .await;
     }
 
-    /// Write to L1 and epoch-versioned L2 Redis, returning `false` when L2 is configured but unreachable/errors.
     pub async fn set_checked<T: Serialize>(
         &self,
         key: &str,
@@ -2786,7 +2691,6 @@ return seq
         })
     }
 
-    /// Write to L1 and L2 Redis only while `invalidate_epoch` still equals `expected_epoch`.
     pub async fn set_checked_if_epoch<T: Serialize>(
         &self,
         key: &str,
@@ -2812,7 +2716,6 @@ return seq
         )
     }
 
-    /// Write to L1 and L2 Redis only while local `invalidate_epoch` and Redis key/prefix generations match.
     #[allow(clippy::too_many_arguments)]
     pub async fn set_checked_if_epoch_and_gen<T: Serialize>(
         &self,
@@ -2948,13 +2851,11 @@ return seq
         }
     }
 
-    /// Invalidate a single exact key in L1 (positive + negative) and best-effort delete in L2 Redis.
     pub async fn invalidate_key(&self, key: &str, extra_prefixes: &[&str]) {
         let _ = self.invalidate_key_checked(key, extra_prefixes).await;
     }
 
-    /// Invalidate a single exact key in L1 and delete in L2 Redis with generation bump,
-    /// re-evicting L1 after Redis DEL so concurrent L2->L1 backfills during the DEL window cannot survive.
+    /// Re-evicts L1 after Redis DEL so concurrent L2->L1 backfills during DEL cannot survive.
     pub async fn invalidate_key_checked(&self, key: &str, extra_prefixes: &[&str]) -> bool {
         self.invalidate_key_checked_with_hook(key, extra_prefixes, |_attempt| async {})
             .await
@@ -3043,7 +2944,6 @@ return seq
             }
             ok
         };
-        // Second L1 eviction + skip-state update atomically under l1_invalidation_gate.
         {
             let _g = self.l1_invalidation_gate.write();
             self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
@@ -3068,8 +2968,6 @@ return seq
         l2_ok
     }
 
-    /// Async prefix invalidation: bumps local & Redis prefix epochs (`INCR vm2api:epoch:<prefix>`),
-    /// evicts matching L1 entries, and notifies all registered listeners.
     pub async fn invalidate_prefixes_async(
         &self,
         prefixes: &[String],
@@ -3080,7 +2978,6 @@ return seq
             .0
     }
 
-    /// Async prefix invalidation returning `(local_removed, l2_ok)`.
     pub async fn invalidate_prefixes_async_checked(
         &self,
         prefixes: &[String],
@@ -3135,12 +3032,7 @@ return seq
         (removed, l2_ok)
     }
 
-    /// Control-plane write fan-out. Synchronously drops `keys` / `prefixes` from L1 + negative L1
-    /// and notifies listeners (auth snapshots, metadata wake, …); with Redis configured they stay
-    /// marked pending, so no L2 read can serve the pre-write value, until a spawned task completes
-    /// the Redis DEL / epoch INCR and broadcasts to peers (Redis Pub/Sub, PG NOTIFY fallback; keys
-    /// whose Redis DEL failed also go out as `bypass_l2_keys`). Outside a Tokio runtime only the
-    /// local part runs; pending bumps then flush on the next L2 read.
+    /// Marks keys pending before async Redis DEL/INCR so L2 reads cannot serve pre-write values.
     pub fn invalidate_and_publish(
         self: &Arc<Self>,
         keys: Vec<String>,
@@ -3172,7 +3064,6 @@ return seq
         removed += self
             .invalidate_prefixes_internal(&prefixes, reason, self.is_redis_configured())
             .0;
-        // Keys notify listeners with their own namespace (`apikey:auth:`, `entity:user:id:`, …).
         let key_namespaces: Vec<String> = keys
             .iter()
             .filter_map(|k| Self::extract_key_prefixes(k, &[]).pop())
@@ -3255,8 +3146,6 @@ return seq
         removed
     }
 
-    /// Helper: delete all L1 positive and negative entries matching `prefix`
-    /// and record a speculative local epoch bump without discarding `confirmed_epoch`.
     fn invalidate_prefix_local(&self, prefix: &str, pending_redis_bump: bool) -> (usize, u64) {
         let removed = self.evict_l1_by_prefix(prefix);
         if prefix.is_empty() {
