@@ -9,6 +9,9 @@ SELECT json_build_object(
     SELECT request_id,attempt_no,vm_id,account_id,upstream_status FROM request_attempts ORDER BY request_id,attempt_no
   ) a),
   'holds', ARRAY(SELECT json_build_array(request_id,api_key_id,op_id,dispatch_intent_at IS NOT NULL) FROM request_quota_holds),
+  'unresolved', ARRAY(SELECT op_id FROM request_quota_holds WHERE dispatch_intent_at IS NOT NULL
+                      AND prepare_until IS NULL AND terminal_delta IS NULL AND recover_after IS NULL ORDER BY op_id),
+  'states', (SELECT json_object_agg(request_id,final_state) FROM usage_logs),
   'ops', ARRAY(SELECT json_build_array(api_key_id,op_id) FROM billing_applied_ops ORDER BY op_id),
   'keys', (SELECT json_object_agg(id,json_build_object('requests',requests,'debited',quota_requests_used,
                          'cost',round(quota_used::numeric * 1000000000),'input',tokens_in,'output',tokens_out,
