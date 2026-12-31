@@ -1,11 +1,18 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { toast } from 'sonner'
 import { copyText } from '@/lib/clipboard'
 import { GEMINI_MAINTENANCE_SECTION_ID } from '@/lib/gemini-recovery'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import { useGeminiBusy } from '@/features/import/gemini-operations'
 import {
+  geminiHostSyncBusy,
   geminiHostUpgradeHint,
   maintenanceQueryOptions,
   startMaintenance,
@@ -22,16 +29,34 @@ const UNKNOWN_REASONS = {
 export function GeminiHostUpgradeNotice() {
   const qc = useQueryClient()
   const status = useQuery(maintenanceQueryOptions)
+  const geminiBusy = useGeminiBusy()
+  const statusKey = maintenanceQueryOptions.queryKey
+  const mutationKey = [...statusKey, 'start']
+  const startMutating = useIsMutating({ mutationKey }) > 0
   const syncHost = useMutation({
+    mutationKey,
     mutationFn: () => startMaintenance({ action: 'sync_host' }),
-    onSuccess: (snapshot) => {
-      qc.setQueryData(maintenanceQueryOptions.queryKey, snapshot)
+    networkMode: 'always',
+    retry: false,
+    onSuccess: async (snapshot) => {
+      await qc.cancelQueries({ queryKey: statusKey })
+      qc.setQueryData(statusKey, snapshot)
       toast.success('已发起宿主脚本同步')
     },
     onError: (error: Error) => {
+      void qc.invalidateQueries({ queryKey: statusKey })
       toast.error(error.message)
     },
   })
+  const snapshot = status.data?.available ? status.data : undefined
+  const running =
+    snapshot?.job?.status === 'running' || geminiHostSyncBusy(snapshot)
+  const syncDisabled =
+    status.isError ||
+    running ||
+    syncHost.isPending ||
+    startMutating ||
+    geminiBusy
   const hint = geminiHostUpgradeHint(status.data, status.isError)
   if (!hint) return null
 
@@ -113,9 +138,13 @@ export function GeminiHostUpgradeNotice() {
             <Button
               type='button'
               size='sm'
-              disabled={syncHost.isPending}
+              disabled={syncDisabled}
               loading={syncHost.isPending}
-              onClick={() => syncHost.mutate()}
+              onClick={() => {
+                if (!syncDisabled && !qc.isMutating({ mutationKey })) {
+                  syncHost.mutate()
+                }
+              }}
             >
               立即同步宿主脚本
             </Button>

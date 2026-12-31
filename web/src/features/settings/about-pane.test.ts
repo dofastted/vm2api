@@ -505,6 +505,37 @@ describe('Google host notice in the panel upgrade result', () => {
     expect(html).toContain('前往宿主维护')
     expect(html).toContain('href="/settings/google-host#gemini-maintenance"')
   })
+
+  it('disables one-click host sync when another maintenance job is running', () => {
+    const html = renderStatus(
+      upgraded(),
+      hostSnapshot('2.0.261', {
+        ...outdated,
+        job: {
+          id: 'job-running',
+          action: 'diagnose',
+          status: 'running',
+          phase: 'checking',
+          error_code: null,
+          started_at: '2026-12-31T00:00:00Z',
+          finished_at: null,
+        },
+        host_sync: {
+          state: 'failed',
+          reason: 'gemini_maintenance_sync_apply_failed',
+          runtime: 'pending',
+          stage: 'maintenance',
+          phase: null,
+          gave_up: true,
+          queued_update: false,
+          queue_error: null,
+        },
+      })
+    )
+    expect(html).toMatch(
+      /<button[^>]*disabled=""[^>]*>(?:(?!<\/button>)[\s\S])*立即同步宿主脚本/
+    )
+  })
 })
 
 describe('sidebar version and update links', () => {
