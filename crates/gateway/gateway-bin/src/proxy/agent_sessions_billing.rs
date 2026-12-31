@@ -194,32 +194,28 @@ impl AgentSessionExtraBilling {
                 let Some(row) = row_val.as_object() else {
                     continue;
                 };
+                let mut row_5m =
+                    json_u64_either(row, "cache_creation_5m_tokens", "cacheCreation5mTokens");
+                let mut row_1h =
+                    json_u64_either(row, "cache_creation_1h_tokens", "cacheCreation1hTokens");
                 if let Some(cc) = row
                     .get("cache_creation")
                     .or_else(|| row.get("cacheCreation"))
                     .and_then(serde_json::Value::as_object)
                 {
-                    sum_5m = sum_5m.saturating_add(json_u64_either(
+                    row_5m = row_5m.max(json_u64_either(
                         cc,
                         "ephemeral_5m_input_tokens",
                         "ephemeral5mInputTokens",
                     ));
-                    sum_1h = sum_1h.saturating_add(json_u64_either(
+                    row_1h = row_1h.max(json_u64_either(
                         cc,
                         "ephemeral_1h_input_tokens",
                         "ephemeral1hInputTokens",
                     ));
                 }
-                sum_5m = sum_5m.saturating_add(json_u64_either(
-                    row,
-                    "cache_creation_5m_tokens",
-                    "cacheCreation5mTokens",
-                ));
-                sum_1h = sum_1h.saturating_add(json_u64_either(
-                    row,
-                    "cache_creation_1h_tokens",
-                    "cacheCreation1hTokens",
-                ));
+                sum_5m = sum_5m.saturating_add(row_5m);
+                sum_1h = sum_1h.saturating_add(row_1h);
                 let row_ws = row
                     .get("server_tool_use")
                     .or_else(|| row.get("serverToolUse"))
@@ -443,15 +439,9 @@ impl AgentSessionBillingCtx {
         }
         let has_official_cost = official_cost.is_some_and(|c| c.is_finite() && c > 0.0);
         if let Some(off) = official_cost.filter(|c| c.is_finite() && *c > 0.0) {
-            let mult = if self.api_key.rate_multiplier.is_finite()
-                && self.api_key.rate_multiplier >= 0.0
-            {
-                self.api_key.rate_multiplier
-            } else {
-                1.0
-            };
             cost.total_cost = off;
-            cost.actual_cost = (off * mult * 1_000_000.0).round() / 1_000_000.0;
+            cost.actual_cost =
+                (off * cost.effective_rate_multiplier * 1_000_000.0).round() / 1_000_000.0;
         }
 
         let has_billable = in_tok > 0

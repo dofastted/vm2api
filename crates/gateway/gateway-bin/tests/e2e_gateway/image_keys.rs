@@ -1569,6 +1569,45 @@ async fn panel_issue_and_call(
     use gateway_bin::image_transport::{GatewayConnection, GatewayListener};
     use tokio::net::{TcpListener, UnixListener};
     let db = pg.pool.get().await.unwrap();
+    db.batch_execute("UPDATE groups SET rate_multiplier=0 WHERE id=1")
+        .await
+        .unwrap();
+    let (status, candidates) = panel_request(
+        app,
+        Request::get("/api/panel/models?purpose=image_only&pool_ids=p1,p2"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "{}", candidates["error"]);
+    assert_eq!(candidates["data"]["rate_multiplier"], 1.0);
+    assert!(
+        candidates["data"]["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["id"] == 1 && g["rate_multiplier"] == 1.0)
+    );
+    let (status, created) = panel_request(app, Request::post("/api/panel/api-keys"), json!({
+        "name":"zero-rate", "key_mode":"image_only", "group_id":1, "pool_binding_mode":"strict_pool",
+        "default_pool_id":"p1", "allowed_pool_ids":["p1"], "allowed_models":["gpt-image-2.6-flare"],
+        "image_billing":{"mode":"actual"}
+    })).await;
+    assert_eq!(status, 201, "{}", created["error"]);
+    let key = wired
+        .dataplane
+        .auth_store
+        .authenticate_api_key(created["item"]["key"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(key.rate_multiplier, 1.0);
+    assert_eq!(
+        db.query_one("SELECT rate_multiplier FROM groups WHERE id=1", &[])
+            .await
+            .unwrap()
+            .get::<_, f64>(0),
+        0.0
+    );
     db.batch_execute("UPDATE groups SET rate_multiplier=1.2 WHERE id=1")
         .await
         .unwrap();
