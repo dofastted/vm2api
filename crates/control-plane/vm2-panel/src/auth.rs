@@ -1,12 +1,4 @@
-//! Who is calling: panel session, master key, integration delegation, managed key.
-//!
-//! Ports `requireAuthAsync` (`src/server.mjs:1594-1723`), `rejectAuth` (:1444),
-//! `resolveActivePanelSessionSubject` (`src/lib/core/security.mjs:1293-1323`),
-//! `sessionBuyerOwner` (`src/lib/admin/crag-shop.mjs:175-192`), `panelIdentity`
-//! (`src/lib/admin/panel-acl.mjs:72-81`) and `verifyPanelLogin` (`security.mjs:1328-1340`) with
-//! `PanelUserStore.authenticate` / `bootstrapFromEnv` (`src/lib/admin/panel-users.mjs:198-262`).
-//!
-//! This module is the only place that answers 401 (the console treats any 401 as a dead session).
+//! Only this module answers 401; the web console treats any 401 as an expired session.
 
 use crate::acl::{PanelIdentity, PanelRole, normalize_panel_role};
 use crate::config::PanelAdmin;
@@ -20,35 +12,23 @@ use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use serde_json::{Value, json};
 
-/// How the request authenticated (`req.apiKeyKind` / session).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthKind {
-    /// Panel session (`req.panelUser` set).
     Session,
-    /// Master key (`apiKeyKind = 'master'`, user `master`).
     Master,
-    /// Integration token delegation (`apiKeyKind = 'master'`, user `integration`).
     Integration,
-    /// Managed client key (`apiKeyKind = 'managed'`); never allowed into the panel itself.
     Managed,
 }
 
-/// Request extension carrying the authenticated caller.
 #[derive(Clone, Debug)]
 pub struct AuthContext {
     pub scope: Option<std::sync::Arc<crate::ext::RequestScope>>,
     pub kind: AuthKind,
-    /// `req.panelUser`.
     pub user: Option<String>,
-    /// `req.panelRole` (raw; normalize with [`Self::identity`]).
     pub role: Option<String>,
-    /// `req.panelUserId`.
     pub user_id: Option<String>,
-    /// `req.panelVmCreateQuota`.
     pub vm_create_quota: Option<f64>,
-    /// `req.panelBuyerOwner` (CRAG shop buyer sessions only).
     pub buyer_owner: Option<String>,
-    /// The panel token that authenticated this request (empty for keys).
     pub token: String,
 }
 
@@ -66,7 +46,6 @@ impl AuthContext {
         }
     }
 
-    /// `req[INTEGRATION_DELEGATED]`: admin identity named `integration` (panel-routes.mjs:3073-3077).
     pub fn integration() -> Self {
         Self {
             kind: AuthKind::Integration,
@@ -75,17 +54,14 @@ impl AuthContext {
         }
     }
 
-    /// `req.apiKeyKind` is `'master'` for both the master key and integration delegation.
     pub fn is_master_kind(&self) -> bool {
         matches!(self.kind, AuthKind::Master | AuthKind::Integration)
     }
 
-    /// `req.apiKeyKind` is set at all (master / integration / managed).
     pub fn has_api_key_kind(&self) -> bool {
         !matches!(self.kind, AuthKind::Session)
     }
 
-    /// `panelIdentity(req)`.
     pub fn identity(&self) -> PanelIdentity {
         if self.is_master_kind() {
             return PanelIdentity {
@@ -106,20 +82,15 @@ impl AuthContext {
         }
     }
 
-    /// `!!req.panelUser || req.apiKeyKind === 'master'` (panel-routes.mjs:3082).
     pub fn is_panel_operator(&self) -> bool {
         self.user.as_deref().is_some_and(|u| !u.is_empty()) || self.is_master_kind()
     }
 }
 
-// ------------------------------------------------------------------------------- subjects
-
-/// The user record fields `resolveActivePanelSessionSubject` reads.
 #[derive(Clone, Debug, Default)]
 pub struct SubjectRecord {
     pub id: Option<String>,
     pub role: String,
-    /// `rec.enabled === false || rec.enabled === 0` -> disabled.
     pub disabled: bool,
     pub vm_create_quota: Option<f64>,
 }
@@ -146,7 +117,6 @@ impl From<&SessionSubjectRow> for SubjectRecord {
     }
 }
 
-/// `{ user, role, userId, vmCreateQuota, isEnvAdmin }`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Subject {
     pub user: String,
@@ -156,7 +126,6 @@ pub struct Subject {
     pub is_env_admin: bool,
 }
 
-/// `resolveActivePanelSessionSubject(session, rec, configuredAdmin)`.
 pub fn resolve_active_subject(
     session_user: &str,
     session_role: Option<&str>,
@@ -203,7 +172,6 @@ pub fn resolve_active_subject(
     })
 }
 
-/// `sessionBuyerOwner(session, record, configuredAdmin)`.
 pub fn session_buyer_owner(
     session_user: &str,
     buyer: Option<&Value>,
@@ -231,25 +199,16 @@ pub fn session_buyer_owner(
     None
 }
 
-// ------------------------------------------------------------------------------- responses
-
-/// Status of a rejected/expired 2FA sign-in challenge (`TwoFactorError(..., 401)` in panel-2fa.mjs).
-/// Only rendered on the public login endpoint, where a 401 is an authentication failure.
 pub const CHALLENGE_REJECTED_STATUS: u16 = 401;
 
-/// Status of a missing / unknown integration token on `/api/integration/*` (integration-tokens.mjs
-/// `authenticate`: `missing_integration_token`, `invalid_integration_token`). Outside the panel
-/// prefix; a genuine authentication failure of the Integration API's own credential.
 pub const INTEGRATION_REJECTED_STATUS: StatusCode = StatusCode::UNAUTHORIZED;
 
-/// The one place that turns a JSON body into a 401.
 fn unauthorized_json(body: &Value) -> Response {
     let mut res = crate::response::json(StatusCode::OK, body);
     *res.status_mut() = StatusCode::UNAUTHORIZED;
     res
 }
 
-/// JSON with a status that may legitimately be 401 here (2FA challenge failures, key-store rejections).
 fn json_auth_status(status: StatusCode, body: &Value) -> Response {
     if status == StatusCode::UNAUTHORIZED {
         unauthorized_json(body)
@@ -264,12 +223,10 @@ fn unauthorized(code: &str, message: &str) -> Response {
     )
 }
 
-/// The Integration API's own 401 (`missing_integration_token` / `invalid_integration_token`).
 pub fn integration_rejected(body: &Value) -> Response {
     unauthorized_json(body)
 }
 
-/// 401 `missing_api_key`.
 pub fn missing_credentials() -> Response {
     unauthorized(
         "missing_api_key",
@@ -277,19 +234,16 @@ pub fn missing_credentials() -> Response {
     )
 }
 
-/// 401 `invalid_api_key`.
 pub fn invalid_credentials() -> Response {
     unauthorized("invalid_api_key", "Invalid credentials")
 }
 
-/// 401 for `POST /api/panel/login` with a wrong username/password.
 pub fn login_rejected() -> Response {
     unauthorized_json(
         &json!({ "ok": false, "error": { "message": "用户名或密码错误", "type": "auth" } }),
     )
 }
 
-/// 401 telling the client to post a TOTP code (`totp_required`), with the challenge.
 pub fn totp_required(challenge: &str, expires_in: i64) -> Response {
     unauthorized_json(&json!({
         "ok": false,
@@ -300,7 +254,6 @@ pub fn totp_required(challenge: &str, expires_in: i64) -> Response {
     }))
 }
 
-/// The `twoFactorFailure` renderer; 401 only for challenge failures (`TwoFactorError.status`).
 pub fn two_factor_failure(err: &crate::twofa::TwoFactorError) -> Response {
     let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_REQUEST);
     json_auth_status(
@@ -309,7 +262,6 @@ pub fn two_factor_failure(err: &crate::twofa::TwoFactorError) -> Response {
     )
 }
 
-/// A WebSocket upgrade with a missing/expired/foreign one-time ticket (`rejectUpgrade(socket, 401)`).
 pub fn ws_ticket_rejected() -> Response {
     let mut res = Response::new(axum::body::Body::empty());
     *res.status_mut() = StatusCode::UNAUTHORIZED;
@@ -327,13 +279,10 @@ fn rate_limited() -> Response {
     )
 }
 
-// ------------------------------------------------------------------------------- authenticate
-
-/// `requireAuthAsync` options.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthMode {
     Standard,
-    /// CRAG shop buyer: only panel sessions; `optional` = public catalogue fallback.
+    /// CRAG shop buyer session; `optional` falls back to anonymous.
     Buyer {
         optional: bool,
     },
@@ -341,21 +290,17 @@ pub enum AuthMode {
 
 pub enum AuthOutcome {
     Authenticated(AuthContext),
-    /// Optional buyer without a usable session: continue anonymously.
     Anonymous,
     Rejected(Response),
 }
 
-/// Request facts the authenticator needs.
 pub struct AuthRequest<'a> {
     pub headers: &'a crate::node_headers::NodeHeaders,
-    /// Request target as received (for `?key=` on Gemini paths).
     pub raw_url: &'a str,
     pub method: &'a str,
     pub path: &'a str,
 }
 
-/// `requireAuthAsync(req, res, { buyer, optionalBuyer })`.
 pub async fn authenticate(
     state: &PanelState,
     req: &AuthRequest<'_>,
@@ -498,40 +443,21 @@ pub async fn authenticate(
     }
 }
 
-// ------------------------------------------------------------------------------- password login
-
-/// `verifyPanelLogin(username, password)` result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoginIdentity {
     pub username: String,
     pub role: String,
     pub id: Option<String>,
-    /// `source: 'env'` for the configured env admin.
     pub from_env: bool,
 }
 
-/// The password vm2api used to ship as the factory admin credential.
-///
-/// It is public knowledge (README, `.env.example`, one-click installer), so it must never buy an
-/// admin session on an existing install either — #4459 only stopped *new* installs from being
-/// seeded with it (#4436). Recovery for an operator who is still on it is host-side and does not
-/// go through this password: set a different `VM2API_ADMIN_PASSWORD` in the 0600 `.env` and
-/// restart; startup then rotates the stored hash onto that value
-/// (see [`bootstrap_env_admin`]).
+/// Publicly known factory password; refused on login even if still stored in DB or env.
 pub const PUBLIC_DEFAULT_ADMIN_PASSWORD: &str = "123456";
 
-/// Is this the publicly known factory password?
 pub fn is_public_default_password(password: &str) -> bool {
     timing_safe_equal_str(password, PUBLIC_DEFAULT_ADMIN_PASSWORD)
 }
 
-/// `PanelUserStore.authenticate` + `verifyPanelLogin`.
-///
-/// On top of Node's semantics: a login that only succeeds because the account still carries the
-/// public factory password is refused, whether that password lives in the DB hash or in the env
-/// admin config (#4436). The caller sees the ordinary "invalid credentials" answer — the network
-/// learns nothing about which deployments are still on the default — and the operator gets the
-/// recovery instructions from the startup log and `docs/DEPLOY.md`.
 pub async fn verify_panel_login(
     state: &PanelState,
     username: &str,
@@ -584,7 +510,6 @@ pub async fn verify_panel_login(
     }))
 }
 
-/// One rate-limited log line telling the host operator how to recover; never logs the password.
 fn warn_public_default_blocked(username: &str) {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -607,7 +532,6 @@ fn warn_public_default_blocked(username: &str) {
     );
 }
 
-/// `panelUsers.bootstrapFromEnv({ username, password })` -> the DB id of the env admin.
 pub async fn bootstrap_env_admin(
     state: &PanelState,
     username: &str,
@@ -649,24 +573,8 @@ pub async fn bootstrap_env_admin(
     }
 }
 
-/// Host-side recovery for an install whose admin row still holds the public factory password.
-///
-/// Runs at leader startup, right after [`bootstrap_env_admin`]. When the operator has put a
-/// different (non-default, non-empty) `VM2API_ADMIN_PASSWORD` in the 0600 `.env` and restarted,
-/// the stored hash is rotated onto it, so the account that [`verify_panel_login`] now refuses
-/// becomes usable again with the operator's own password. Only someone who can write that file
-/// and restart the panel can trigger it — the old password is never the credential.
-///
-/// Nothing else is touched: a custom password, a disabled account, the role and every other
-/// column stay as they are, and an account that is not on the factory password is left alone.
-/// Returns `true` when a rotation happened.
-///
-/// `VM2API_ADMIN_USER` only names a username, so the row it resolves to is not necessarily the
-/// administrator: an ordinary account can carry that name. The rotation therefore applies only to
-/// a row whose role is `admin`, and the write re-checks both that role and the exact hash this
-/// function read ([`crate::store::UserStore::compare_and_set_password_hash`]). A password set by
-/// another session between the read and the write wins — recovery is skipped rather than
-/// clobbering it.
+/// Rotates a factory-default admin hash at startup using CAS on `(role = 'admin', old_hash)` so
+/// concurrent password changes win and non-admin accounts sharing the username are untouched.
 pub async fn rotate_public_default_admin_password(state: &PanelState) -> bool {
     let admin = &state.config.admin;
     if admin.password.is_empty() || is_public_default_password(&admin.password) {
@@ -711,7 +619,6 @@ pub async fn rotate_public_default_admin_password(state: &PanelState) -> bool {
     }
 }
 
-/// `USERNAME_RE = /^[a-zA-Z][a-zA-Z0-9._-]{1,31}$/`.
 pub fn is_valid_username(name: &str) -> bool {
     let b = name.as_bytes();
     (2..=32).contains(&b.len())
@@ -721,7 +628,6 @@ pub fn is_valid_username(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
-/// Wrap a response-building error into an axum response.
 pub fn reject(res: Response) -> Response {
     res.into_response()
 }
@@ -1029,7 +935,6 @@ mod p0_auth_tests {
         };
         let t0 = fx.clock.load(Ordering::SeqCst);
 
-        // 1. Regular user hot request: must execute 1 SQL query (0 separate user lookups).
         fx.insert_user("u1", "alice", "user", "active", 3, None)
             .await;
         let token = fx
@@ -1063,7 +968,6 @@ mod p0_auth_tests {
             "hot PG session auth must use 1 joined SELECT and 0 extra UserStore lookups"
         );
 
-        // 2. Buyer mode on regular user: still 1 SQL query and preserves buyer_owner.
         fx.reset_counts();
         match fx
             .auth_request(&token, AuthMode::Buyer { optional: false })
@@ -1076,7 +980,6 @@ mod p0_auth_tests {
         }
         assert_eq!((fx.sessions.take_reads(), fx.users.take_lookups()), (1, 0));
 
-        // 3. Configured env admin (no row in users): still authenticates in 1 SQL query.
         let env_token = fx
             .state
             .sessions
@@ -1109,7 +1012,6 @@ mod p0_auth_tests {
         }
         assert_eq!((fx.sessions.take_reads(), fx.users.take_lookups()), (1, 0));
 
-        // 4. Role change in DB takes effect immediately in 1 SQL query.
         {
             let c = fx.pool.get().await.unwrap();
             c.execute("UPDATE users SET role = 'admin' WHERE id = 'u1'", &[])
@@ -1125,7 +1027,6 @@ mod p0_auth_tests {
         }
         assert_eq!((fx.sessions.take_reads(), fx.users.take_lookups()), (1, 0));
 
-        // 5. Disabled user is rejected with 401 (optional buyer -> Anonymous) in 1 SQL query.
         {
             let c = fx.pool.get().await.unwrap();
             c.execute("UPDATE users SET status = 'disabled' WHERE id = 'u1'", &[])
@@ -1144,8 +1045,6 @@ mod p0_auth_tests {
             AuthOutcome::Anonymous
         ));
 
-        // 6. Username reuse: soft-delete u1, create new active u2 with username 'alice';
-        // u1's old session (bound to u1) must be rejected with 401 in 1 SQL query.
         {
             let c = fx.pool.get().await.unwrap();
             c.execute(
@@ -1164,7 +1063,6 @@ mod p0_auth_tests {
         }
         assert_eq!((fx.sessions.take_reads(), fx.users.take_lookups()), (1, 0));
 
-        // 7. Sliding renewal for u2 when less than half of TTL remains.
         let token_u2 = fx
             .state
             .sessions
@@ -1187,12 +1085,10 @@ mod p0_auth_tests {
             _ => panic!("expected u2 session to renew and authenticate"),
         }
         assert_eq!((fx.sessions.take_reads(), fx.users.take_lookups()), (1, 0));
-        // Verify PG expires_at was extended to t_renew + SESSION_TTL_MS.
         let hash_u2 = crate::security::hash_key(&token_u2);
         let row_u2 = fx.sessions.inner.read(&hash_u2).await.unwrap().unwrap();
         assert_eq!(row_u2.exp_ms, t_renew + SESSION_TTL_MS);
 
-        // 8. Expiry: advancing clock past renewed exp_ms rejects with 401 and deletes session row.
         fx.clock
             .store(t_renew + SESSION_TTL_MS + 1_000, Ordering::SeqCst);
         match fx.auth_request(&token_u2, AuthMode::Standard).await {
@@ -1201,7 +1097,6 @@ mod p0_auth_tests {
         }
         assert!(fx.sessions.inner.read(&hash_u2).await.unwrap().is_none());
 
-        // 9. Revocation: revoked session rejected with 401 and subsequent call hits neg_cache (0 SQL).
         let t_now = fx.clock.load(Ordering::SeqCst);
         let token_rev = fx
             .state
@@ -1256,8 +1151,6 @@ mod p0_auth_tests {
             )
             .await;
 
-        // 1. Simulate PG outage on an existing PG session: must return 500 (not 401)
-        // and must NOT populate negative cache.
         fx.sessions.set_fail(true);
         fx.users.set_fail(true);
         match fx.auth_request(&token, AuthMode::Standard).await {
@@ -1271,7 +1164,6 @@ mod p0_auth_tests {
             _ => panic!("expected DB outage to reject with 500"),
         }
 
-        // 2. PG recovers immediately (same timestamp t0, within 3s neg-cache window): must succeed!
         fx.sessions.set_fail(false);
         fx.users.set_fail(false);
         fx.reset_counts();
@@ -1284,8 +1176,6 @@ mod p0_auth_tests {
         }
         assert_eq!((fx.sessions.take_reads(), fx.users.take_lookups()), (1, 0));
 
-        // 3. Fallback session created during PG outage: returns 500 while PG still down,
-        // then promotes to PG and authenticates once PG recovers.
         fx.sessions.set_fail(true);
         fx.users.set_fail(true);
         let fb_token = fx
@@ -1317,7 +1207,6 @@ mod p0_auth_tests {
         let fb_hash = crate::security::hash_key(&fb_token);
         assert!(fx.sessions.inner.read(&fb_hash).await.unwrap().is_some());
 
-        // 4. Contrast with missing user (DB healthy, user soft-deleted): must return 401 (not 500).
         {
             let c = fx.pool.get().await.unwrap();
             c.execute(

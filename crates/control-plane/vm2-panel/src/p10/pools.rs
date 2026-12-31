@@ -1,19 +1,3 @@
-//! Scheduler pools: `GET|POST /api/panel/pools`, `GET|PATCH /api/panel/pools/:id`,
-//! `PUT /api/panel/pools/:id/members` (the P7 leftovers; DELETE / keys / sticky are P7's).
-//!
-//! Ports admin/scheduler-pools-routes.mjs: validation (:62-170 `badRequest`, `parseIntInRange`,
-//! `normalizeStringListField`, `validatePromptPolicy`; :368-573 `validateAndNormalizePoolInput`;
-//! :575-644 `normalizeMemberListInput`), :171-252 `validateFallbackChain`, :254-340
-//! `runtimeKindOfVm` + `evaluatePoolMemberConflicts`, :646-1070 the live member view
-//! (`resolveMemberTwoState`, `buildEnrichedMember`, `enrichPoolView`), :1365-1897 the routes
-//! (`loadPoolsBaseline` SWR + ETag, `assembleLiveContext`), panel-api.mjs:3219-3289
-//! (`findAccount`), pool/credential-weight.mjs (`resolveCredentialScheduleLevel`) and
-//! vm-registry.mjs:174 (`effectiveSlotWeight`).
-//!
-//! Rows go through vm2-store (`SchedulerPoolsRepo`, P7's store) and `api_endpoints()` for real
-//! `epById` metadata; live state (scheduler snapshot, Gemini environments / preferences, slot
-//! capacity, slot identities, config sync) through the [`super::PoolLive`] port.
-
 use super::{P10Deps, PoolLive};
 use crate::body::read_json_body_or_empty;
 use crate::handlers::RequestMeta;
@@ -56,19 +40,14 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     ]
 }
 
-// ------------------------------------------------------------------------- JS helpers
-
-/// `Number(x)` of an optional property (`undefined` → NaN).
 fn num(v: Option<&Value>) -> f64 {
     v.map_or(f64::NAN, to_number)
 }
 
-/// `a ?? b` over optional properties.
 fn nn(v: Option<&Value>) -> Option<&Value> {
     v.filter(|x| !x.is_null())
 }
 
-/// `Number(x) || fallback`.
 fn num_or(v: Option<&Value>, fallback: f64) -> f64 {
     let x = num(v);
     if x == 0.0 || x.is_nan() { fallback } else { x }
@@ -78,7 +57,6 @@ fn n(x: f64) -> Value {
     number_value(x)
 }
 
-/// `obj?.a?.b` on serde values.
 fn at<'a>(v: Option<&'a Value>, path: &[&str]) -> Option<&'a Value> {
     let mut cur = v?;
     for k in path {
@@ -87,7 +65,6 @@ fn at<'a>(v: Option<&'a Value>, path: &[&str]) -> Option<&'a Value> {
     Some(cur)
 }
 
-/// `a || b || ... || null` (first truthy).
 fn first_truthy(vals: &[Option<&Value>]) -> Value {
     vals.iter()
         .flatten()
@@ -96,7 +73,6 @@ fn first_truthy(vals: &[Option<&Value>]) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// `String(x)` (JS conversion of any value; objects `[object Object]`).
 fn js_str(v: &Value) -> String {
     match v {
         Value::Object(_) => "[object Object]".into(),
@@ -115,9 +91,6 @@ fn js_str(v: &Value) -> String {
     }
 }
 
-// ------------------------------------------------------------------------- errors
-
-/// A thrown pool error (`{ code, status?, conflicting_pools? }`).
 #[derive(Clone, Debug)]
 pub struct PoolErr {
     pub status: Option<u16>,
@@ -146,7 +119,6 @@ impl From<StoreError> for PoolErr {
     }
 }
 
-/// `httpStatusForPoolError(err)` + the route's error body.
 fn pool_failure(e: &PoolErr, fallback: &str) -> Response {
     let status = e.status.unwrap_or(match e.code.as_str() {
         "pool_not_found" | "vm_pool_not_found" => 404,
@@ -174,8 +146,6 @@ fn pool_not_found() -> Response {
         &json!({ "ok": false, "error": { "code": "pool_not_found", "message": "分组池不存在" } }),
     )
 }
-
-// ------------------------------------------------------------------------- validation
 
 const NAME_MAX: usize = 64;
 const SLUG_MAX: usize = 64;
@@ -210,7 +180,6 @@ const VALID_JEV_PROFILES: [&str; 4] = [
 ];
 const VALID_NODE_TYPES: [&str; 4] = ["claude_vm", "codex_vm", "gemini_env", "api_endpoint"];
 
-/// `SCHEDULER_POOL_DEFAULTS` (scheduler-pools-repo.mjs:20).
 fn default_of(k: &str) -> Value {
     match k {
         "description" | "system_prompt_text" => json!(""),
@@ -235,7 +204,6 @@ fn default_of(k: &str) -> Value {
     }
 }
 
-/// `parseIntInRange(value, min, max, field)`.
 fn parse_int_in_range(v: &Value, min: f64, max: f64, field: &str) -> Result<f64, PoolErr> {
     let x = to_number(v);
     if !x.is_finite() || x.fract() != 0.0 || x < min || x > max {
@@ -251,7 +219,6 @@ fn parse_int_in_range(v: &Value, min: f64, max: f64, field: &str) -> Result<f64,
     Ok(x)
 }
 
-/// `/^[a-z0-9_.:-]{1,64}$/i`.
 fn runtime_capability_ok(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
@@ -259,10 +226,8 @@ fn runtime_capability_ok(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
 }
 
-/// An item pattern and its message.
 type Pattern<'a> = Option<(fn(&str) -> bool, &'a str)>;
 
-/// `normalizeStringListField(raw, { code, invalidMessage, pattern, invalidItemMessage })`.
 fn string_list(
     raw: &Value,
     code: &str,
@@ -330,7 +295,6 @@ fn string_list(
     }
 }
 
-/// `validatePromptPolicy({ provider_scope, system_prompt_mode, system_prompt_text })`.
 fn validate_prompt_policy(scope: &str, mode: &str, text: &str) -> Result<(), PoolErr> {
     if !VALID_PROMPT_MODES.contains(&mode) {
         return Err(bad(
@@ -362,7 +326,6 @@ fn validate_prompt_policy(scope: &str, mode: &str, text: &str) -> Result<(), Poo
     Ok(())
 }
 
-/// `clampDefaultInt(raw, min, max, fallback)`.
 fn clamp_default_int(raw: Option<&Value>, min: f64, max: f64, fallback: f64) -> f64 {
     match raw {
         None | Some(Value::Null) | Some(Value::Bool(_)) => fallback,
@@ -378,9 +341,6 @@ fn clamp_default_int(raw: Option<&Value>, min: f64, max: f64, fallback: f64) -> 
     }
 }
 
-/// `validateAndNormalizePoolInput` helper for `intra_tier_strategy`: new pools default to
-/// `"inherit"`, PATCH preserves existing values when omitted, and `null`/`""`/case-insensitive
-/// `"inherit"` normalize to `"inherit"`.
 fn normalize_intra_tier_strategy_input(
     raw: Option<&Value>,
     existing: Option<&Value>,
@@ -424,7 +384,6 @@ fn normalize_intra_tier_strategy_input(
     ))
 }
 
-/// `validateAndNormalizePoolInput(body, { existing, routing })` → the normalized input object.
 pub fn validate_pool_input(
     body: &Value,
     existing: Option<&Value>,
@@ -437,7 +396,6 @@ pub fn validate_pool_input(
     let ex_or_default = |k: &str| nn(ex(k)).cloned().unwrap_or_else(|| default_of(k));
     let s = |v: &Value| js_str(v);
 
-    // String(raw.name || '').trim()
     let name = if has("name") {
         let v = &raw["name"];
         js_trim(&if truthy(v) { s(v) } else { String::new() }).to_owned()
@@ -533,7 +491,6 @@ pub fn validate_pool_input(
         } else {
             ex_or_default(k)
         };
-        // String(undefined) never happens here: the default is a string.
         js_trim(&if v.is_null() && has(k) {
             "null".to_owned()
         } else {
@@ -570,7 +527,6 @@ pub fn validate_pool_input(
     };
     validate_prompt_policy(&provider_scope, &system_prompt_mode, &system_prompt_text)?;
 
-    // Sticky TTL defaults: the global routing.sticky values for a new pool.
     let sticky = routing.get("sticky").filter(|v| v.is_object());
     let sticky_default = |k: &str| -> Value {
         if existing.is_some() {
@@ -872,7 +828,6 @@ pub fn validate_pool_input(
     Ok(out)
 }
 
-/// `validateFallbackChain({ poolId, nextFallbackId, sourcePool, allPools })` → warnings.
 pub fn validate_fallback_chain(
     pool_id: &str,
     next_fallback: Option<&str>,
@@ -886,7 +841,6 @@ pub fn validate_fallback_chain(
             .filter(|v| truthy(v))
             .map(to_js_string)
     };
-    // `simulated`: every pool, the source replaced (or appended) with the next fallback.
     let mut simulated: Vec<(String, Value)> = all.iter().map(|p| (id_of(p), p.clone())).collect();
     let mut src = source.clone();
     if let Some(o) = src.as_object_mut() {
@@ -1011,18 +965,15 @@ fn as_js(v: &Value) -> vm2_slot::jscompat_local::json::JsValue {
     vm2_slot::json_bridge::from_serde(v)
 }
 
-/// `isCodexVm(vm)`.
 fn is_codex_vm(vm: &Value) -> bool {
     vm2_slot::kind::is_codex_vm(&as_js(vm))
 }
 
-/// `resolveKernelDataplane(vm, routing)`.
 fn kernel_dataplane(vm: &Value, routing: &Value) -> Value {
     vm2_slot::engine::resolve_kernel_dataplane(&as_js(vm), &as_js(routing))
         .map_or(Value::Null, |s| json!(s))
 }
 
-/// `runtimeKindOfVm(vm, routing)`.
 pub fn runtime_kind_of_vm(vm: Option<&Value>, routing: &Value) -> Value {
     let Some(vm) = vm else {
         return Value::Null;
@@ -1046,7 +997,6 @@ pub fn runtime_kind_of_vm(vm: Option<&Value>, routing: &Value) -> Value {
     json!("cli-node")
 }
 
-/// `evaluatePoolMemberConflicts({ targetPool, members, allPools, vmById, routing })` → warnings.
 pub fn evaluate_member_conflicts(
     target: &Value,
     members: &[Value],
@@ -1171,16 +1121,13 @@ pub fn evaluate_member_conflicts(
     Ok(warnings)
 }
 
-/// Whether a pool sends its members' requests without the official system prompt.
 fn is_zero_inject(pool: &Value) -> bool {
     pool.get("system_prompt_mode")
         .and_then(Value::as_str)
         .is_some_and(|mode| mode.eq_ignore_ascii_case("zero_inject"))
 }
 
-/// The Claude slots this write moves into zero-inject: every member when the pool is created with
-/// it or switches to it, otherwise only the members it did not have. Disabled members count, so
-/// enabling one later needs no second check.
+/// Includes disabled members entering zero-inject so enabling one later needs no second check.
 fn slots_entering_zero_inject(
     existing: Option<&Value>,
     target: &Value,
@@ -1206,11 +1153,6 @@ fn slots_entering_zero_inject(
     entering
 }
 
-/// Enforce proxy `/24` exclusivity, zero-inject datacenter ISP restriction, and legacy
-/// `official_full` -> `zero_inject` account switch guard across active Claude VM members.
-///
-/// Prefers the in-memory `ProxyService::cached_copy()` snapshot when available to avoid
-/// full-table `proxies().load_all()` PG queries on every pool write.
 #[allow(clippy::too_many_arguments)]
 async fn evaluate_pool_risk_guards(
     p7: &crate::p7::P7Deps,
@@ -1321,10 +1263,6 @@ async fn evaluate_pool_risk_guards(
     Ok(warnings)
 }
 
-/// Evaluate same-pool `/24` subnet collision and zero-inject datacenter ISP risk over loaded
-/// proxy rows. Defaults to warn-only (`enforce == false`): logs structured warnings and returns
-/// them in `Ok(warnings)` so downstream UIs can highlight risk in red; returns 409 CONFLICT only
-/// when `KIN_PROXY_RISK_ENFORCE` is explicitly enabled (`enforce == true`).
 fn evaluate_pool_proxy_risk(
     pool_id: &str,
     pool_name: &str,
@@ -1451,7 +1389,6 @@ fn evaluate_pool_proxy_risk(
     Ok(warnings)
 }
 
-/// `normalizeMemberListInput(rawMembers, { vmById, epById })`.
 pub fn normalize_member_list(
     raw: Option<&Value>,
     vm_by_id: &HashMap<String, Value>,
@@ -1569,9 +1506,6 @@ pub fn normalize_member_list(
     Ok(out)
 }
 
-// ------------------------------------------------------------------------- live member view
-
-/// `assembleLiveContext(...)` result.
 pub struct LiveCtx {
     pub routing: Value,
     pub vms: Vec<Value>,
@@ -1583,16 +1517,12 @@ pub struct LiveCtx {
     pub live_nodes: HashMap<String, Value>,
     pub gemini_by_id: HashMap<String, Value>,
     pub gemini_prefs: Value,
-    /// node key → `(cooldown_until_ms, reason)` of the longest active penalty.
     pub penalties: HashMap<String, (i64, String)>,
-    /// PG 034 `scheduler_credential_health_states` keyed by `node_key`.
     pub credential_health: HashMap<String, Value>,
-    /// `slotIdentitiesByKey` (`None` = no slot registry).
     pub slot_identities: Option<HashMap<String, Value>>,
     pub now_ms: i64,
 }
 
-/// `buildLiveContextAsync(repo, db, { bypass })` / `buildLiveContext(repo)`.
 pub async fn build_live_ctx(
     d: &P10Deps,
     store: &vm2_store::Store,
@@ -1603,8 +1533,6 @@ pub async fn build_live_ctx(
         .as_ref()
         .map(|r| (*r.current()).clone())
         .unwrap_or_else(|| json!({}));
-    // The slot list, endpoints, account snapshot, Gemini prefs and the two scheduler tables are
-    // independent reads: run them at once (the pools page used to pay their sum).
     let live = &d.pool_live;
     let pools_repo = store.scheduler_pools();
     let endpoints_repo = store.api_endpoints();
@@ -1691,7 +1619,6 @@ pub async fn build_live_ctx(
     })
 }
 
-/// `loadSlotIdentitiesForPoolsAsync(pools)` (+ the `gemini:` aliases of Gemini members).
 async fn load_slot_identities(
     live: &dyn PoolLive,
     pools: &[Value],
@@ -1727,7 +1654,6 @@ async fn load_slot_identities(
     live.slot_identities(&ids).await
 }
 
-/// `isSeedAccountRow(account)`.
 fn is_seed_account_row(a: &Value) -> bool {
     let unified = a.get("unified").cloned().unwrap_or(json!({}));
     let probe = nn(a.get("last_probe")).or_else(|| nn(unified.get("last_probe")));
@@ -1756,7 +1682,6 @@ fn is_seed_account_row(a: &Value) -> bool {
         && !unified.get("official").is_some_and(truthy)
 }
 
-/// `findAccount(accountQuota, vm, snap)`.
 pub fn find_account_in<'a>(snap: &'a Value, vm: &Value) -> Option<&'a Value> {
     find_account(snap, vm)
 }
@@ -1801,7 +1726,6 @@ fn find_account<'a>(snap: &'a Value, vm: &Value) -> Option<&'a Value> {
         })
 }
 
-/// `normalizedManualLevel(value)`.
 fn manual_level(v: Option<&Value>) -> Option<f64> {
     let v = nn(v)?;
     if v.as_str()
@@ -1813,7 +1737,6 @@ fn manual_level(v: Option<&Value>) -> Option<f64> {
     (x.is_finite() && x.fract() == 0.0 && (1.0..=10.0).contains(&x)).then_some(x)
 }
 
-/// `weeklyResetAt(unified, now)` → the reset value (`> now`) or `None`.
 fn weekly_reset_at(unified: &Value, now: i64) -> Option<Value> {
     let has_data = |w: Option<&Value>| {
         w.is_some_and(|w| {
@@ -1827,7 +1750,6 @@ fn weekly_reset_at(unified: &Value, now: i64) -> Option<Value> {
     let parse = |v: Option<&Value>| vm2_sched_helpers::dataplane::parse_reset_ms(v);
     let header = at(Some(unified), &["headers", "7d"]).filter(|w| has_data(Some(w)));
     if let Some(h) = header {
-        // headerWindowOrEmpty keeps `reset` only (no `resets_at`).
         let r = nn(h.get("reset"));
         if parse(r) > now as f64 {
             return r.cloned();
@@ -1850,7 +1772,6 @@ fn weekly_reset_at(unified: &Value, now: i64) -> Option<Value> {
     (parse(r) > now as f64).then(|| r.cloned()).flatten()
 }
 
-/// `resolveCredentialScheduleLevel({ vm, manualLevel, unified, resetPriority })` → (level, auto).
 fn schedule_level(
     vm: Option<&Value>,
     unified: &Value,
@@ -1873,14 +1794,12 @@ fn schedule_level(
     (1.0_f64.max(7.0_f64.min(7.0 - days)), true)
 }
 
-/// Non-negative finite number extraction (`saturation.mjs` `count(value)`).
 fn saturation_count(v: Option<&Value>) -> Option<f64> {
     let v = v.filter(|x| !x.is_null())?;
     let n = to_number(v);
     (n.is_finite() && n >= 0.0).then_some(n)
 }
 
-/// First usable number among `node`'s own fields (`saturation.mjs` `nodeCount`).
 fn saturation_node_count(node: &Value, keys: &[&str]) -> Option<f64> {
     for key in keys {
         if let Some(n) = saturation_count(node.get(*key)) {
@@ -1890,16 +1809,6 @@ fn saturation_node_count(node: &Value, keys: &[&str]) -> Option<f64> {
     None
 }
 
-/// `attributeSaturation(reasons, node)` (`src/lib/pool/saturation.mjs:33-54`, #4167).
-///
-/// Renames the kernel's `seats_full` to `concurrency_full` only when the evidence is complete:
-/// both the seat book (`active_sessions < max_sessions`) and primary-session book
-/// (`active_primary_sessions < max_primary_sessions`, when bounded) are demonstrably below
-/// their caps while in-flight requests have reached the enforced concurrency cap.
-///
-/// Since the scheduler saturation split (per-condition restrict reasons), a live node that
-/// is concurrency-saturated already reports `concurrency_full` itself and never reports the
-/// collapsed `seats_full`; the rewrite below only fires on legacy single-reason snapshots.
 pub fn attribute_saturation(reasons: Option<&Value>, node: Option<&Value>) -> Vec<String> {
     let mut list: Vec<String> = reasons
         .and_then(Value::as_array)
@@ -1960,9 +1869,7 @@ fn session_limit_val(v: Option<&Value>, min: f64) -> Option<f64> {
     }
 }
 
-/// Family-mode seat cap (`familyLimitsOf(vm, routing)`): returns `Some(limits.seats)` when
-/// family mode (`max_subagents_per_session != null`) is active, so physical live `seats_max`
-/// never overrides the primary-session cap (#4167).
+/// Return family primary-session cap when active so physical `seats_max` never overrides it.
 fn family_primary_seat_cap(vm: &Value, routing: &Value) -> Option<f64> {
     let pool = routing.get("pool");
     let child_ov = nn(at(Some(vm), &["policy", "maxSubagentsPerSessionOverride"]))
@@ -2016,7 +1923,6 @@ fn positive_int_val(v: Option<&Value>) -> Option<f64> {
     (n.is_finite() && n.fract() == 0.0 && n > 0.0).then_some(n)
 }
 
-/// `resolveMemberTwoState(...)` → (availability_state, restricted, restrict_reasons, unavailable_reasons).
 fn two_state(
     live: Option<&Value>,
     schedulable: bool,
@@ -2080,8 +1986,7 @@ fn two_state(
     let mut reasons = Vec::new();
     if let Some((_, reason)) = penalty {
         let r = reason.to_lowercase();
-        // Upstream overload (529 / "no capacity" 503) is provider-level, not a per-account
-        // rate limit: badge it as upstream overload so the panel does not read 429 限流.
+        // Provider overload (529/503) is not per-account rate limiting; badge separately from 429.
         reasons.push(if r.contains("quota") {
             "quota_gate_reached"
         } else if r.contains("overloaded") || r.contains("529") {
@@ -2091,7 +1996,6 @@ fn two_state(
         });
     }
     if max_concurrency > 0.0 && inflight >= max_concurrency {
-        // In-flight requests saturating the concurrency cap is not a seat-book condition (#4167).
         reasons.push("concurrency_full");
     }
     (
@@ -2102,7 +2006,6 @@ fn two_state(
     )
 }
 
-/// `mainPoolForNodeType(nodeType, provider)`.
 fn main_pool_for_node_type(t: &str, provider: &str) -> Value {
     match t {
         "claude_vm" => json!("anthropic"),
@@ -2113,7 +2016,6 @@ fn main_pool_for_node_type(t: &str, provider: &str) -> Value {
     }
 }
 
-/// `buildEnrichedMember(member, liveCtx)`.
 pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Value {
     let t = member
         .get("node_type")
@@ -2240,7 +2142,6 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
         };
         let policy = vm.and_then(|v| v.get("policy")).filter(|p| truthy(p));
         let raw_weight = if policy.is_some_and(|p| nn(p.get("weight")).is_some()) {
-            // effectiveSlotWeight(policy)
             let p = policy.unwrap();
             let w = p.get("weight").unwrap();
             if w.as_f64() == Some(1.0) && p.get("weightPinned") != Some(&Value::Bool(true)) {
@@ -2673,7 +2574,6 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
         return Value::Object(out);
     }
 
-    // api_endpoint
     let ep = ctx.ep_by_id.get(&id);
     let ev = |k: &str| ep.and_then(|e| e.get(k));
     let chain = |vals: &[Option<&Value>]| {
@@ -2769,7 +2669,6 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
     Value::Object(out)
 }
 
-/// `enrichPoolView(pool, boundKeys, liveCtx)`.
 pub fn enrich_pool_view(
     pool: &Value,
     bound_keys: Vec<Value>,
@@ -2882,9 +2781,6 @@ pub fn enrich_pool_view(
     Value::Object(out)
 }
 
-// ------------------------------------------------------------------------- routes
-
-/// Both deps: the store (P7) and the live ports (P10).
 fn both(state: &PanelState) -> Result<(Arc<crate::p7::P7Deps>, Arc<P10Deps>), Box<Response>> {
     match (state.p7.clone(), state.p10.clone()) {
         (Some(a), Some(b)) => Ok((a, b)),
@@ -2931,12 +2827,10 @@ fn query(meta: &RequestMeta, name: &str) -> Option<String> {
         .map(|(_, v)| v.into_owned())
 }
 
-/// `decodeURIComponent(seg)`; `None` = URIError (the server's 500).
 fn seg(meta: &RequestMeta, idx: usize) -> Option<String> {
     crate::jscompat_local::decode_uri_component(meta.path.split('/').nth(idx).unwrap_or(""))
 }
 
-/// `deriveEtag(baseEtag, tag, parts)`.
 pub fn derive_etag(base: &str, tag: &str, parts: &Value) -> Option<String> {
     use sha2::Digest;
     if !base.ends_with('"') {
@@ -2950,7 +2844,6 @@ pub fn derive_etag(base: &str, tag: &str, parts: &Value) -> Option<String> {
     ))
 }
 
-/// `loadPoolsBaseline(repo, db, { bypass })`: the shared SWR baseline of `GET /pools[/:id]`.
 async fn pools_baseline(
     p7: &Arc<crate::p7::P7Deps>,
     d: &Arc<P10Deps>,
@@ -2962,7 +2855,6 @@ async fn pools_baseline(
         let (store, deps) = (store.clone(), deps.clone());
         Box::pin(async move {
             let repo = store.scheduler_pools();
-            // Pools, bound keys and the live context are independent: load them together.
             let (raw, bound, ctx) = tokio::join!(
                 repo.list(),
                 repo.list_all_bound_key_summaries(),
@@ -3019,8 +2911,6 @@ async fn pools_baseline(
         .await
 }
 
-/// `GET /api/panel/pools` (filters `provider_scope`, `pool_role`, `system_prompt_mode`,
-/// `plan_tag`, `enabled`; `refresh=1` bypasses the cache).
 async fn pools_list(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -3114,7 +3004,6 @@ async fn pools_list(
     )
 }
 
-/// `GET /api/panel/pools/:id`.
 async fn pool_get(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -3176,13 +3065,11 @@ async fn pool_get(
     pool_not_found()
 }
 
-/// `invalidatePoolsCache(...)` + `syncRuntimeConfig(reason)`.
 async fn after_write(d: &P10Deps, reason: &str) {
     d.pool_cache.invalidate_namespace("panel");
     d.pool_live.sync_config(reason).await;
 }
 
-/// `POST /api/panel/pools/presets/reset` (scheduler-pools-routes.mjs:1785-1820).
 async fn pool_presets_reset(State(state): State<PanelState>) -> Response {
     let (p7, d) = both_or_return!(state);
     let now_ms = state.now();
@@ -3375,7 +3262,6 @@ async fn pool_presets_reset(State(state): State<PanelState>) -> Response {
     }
 }
 
-/// `POST /api/panel/pools` (body ≤ 128 KiB, unreadable → `{}`).
 async fn pool_create(State(state): State<PanelState>, body: Body) -> Response {
     let (p7, d) = both_or_return!(state);
     let body = read_json_body_or_empty(body, 128 * 1024).await;
@@ -3463,7 +3349,6 @@ async fn pool_create(State(state): State<PanelState>, body: Body) -> Response {
     }
 }
 
-/// `PATCH /api/panel/pools/:id`.
 async fn pool_patch(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -3500,7 +3385,7 @@ async fn pool_patch(
             )?);
         }
         let ctx = build_live_ctx(&d, &p7.store, now).await?;
-        // PATCH 带 members 时整表替换，冲突和风控都必须检查即将保存的名单。
+        // PATCH with members replaces the full list; validate conflicts and risk against the new list.
         let member_list = body
             .get("members")
             .map(|raw| normalize_member_list(Some(raw), &ctx.vm_by_id, &ctx.ep_by_id))
@@ -3562,14 +3447,13 @@ async fn pool_patch(
                     }
                 }
                 Err(e) => {
-                    // set_members 失败回滚池配置（同 Node 版 update(id, existing)）。
+                    // Roll back pool config if set_members fails.
                     let rollback = existing.as_object().cloned().unwrap_or_default();
                     let _ = repo.update(&id, &rollback).await;
                     return Err(e.into());
                 }
             }
         }
-        // Keep the legacy vm_pools row in sync (errors ignored, like Node).
         if let Ok(c) = p7.store.db().write().await {
             let _ = c
                 .execute(
@@ -3599,7 +3483,6 @@ async fn pool_patch(
     }
 }
 
-/// `PUT /api/panel/pools/:id/members` (body array or `{ members }`, 256 KiB).
 async fn pool_members(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -3767,8 +3650,7 @@ fn push_pool_health_reasons(val: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// Resolve the highest-priority unschedulable reason for a Gemini pool member so terminal
-/// health/remediation reasons never collapse to `model_test_pending`.
+/// Resolve highest-priority reason so terminal health/remediation states never collapse to `model_test_pending`.
 fn resolve_pool_gemini_unschedulable_reason(
     ln: Option<&Value>,
     env: Option<&Value>,
@@ -3822,8 +3704,6 @@ mod saturation_attribute_tests {
     use super::attribute_saturation;
     use serde_json::json;
 
-    /// Legacy collapsed snapshot (pre-split): `seats_full` with full concurrency
-    /// evidence still gets renamed to `concurrency_full` (#4167 behavior unchanged).
     #[test]
     fn legacy_single_seats_full_still_renamed() {
         let reasons = json!(["seats_full"]);
@@ -3838,7 +3718,6 @@ mod saturation_attribute_tests {
         );
     }
 
-    /// Legacy snapshot with a genuinely full seat book keeps `seats_full`.
     #[test]
     fn legacy_full_seat_book_keeps_seats_full() {
         let reasons = json!(["seats_full"]);
@@ -3852,9 +3731,6 @@ mod saturation_attribute_tests {
         );
     }
 
-    /// Split snapshot (post-split): the kernel already names its saturation causes,
-    /// so a co-reported `seats_full` is a real seat-book condition and must NOT be
-    /// rewritten (would otherwise produce two `concurrency_full` entries).
     #[test]
     fn split_snapshot_is_never_rewritten() {
         let reasons = json!(["concurrency_full", "seats_full"]);
@@ -3869,7 +3745,6 @@ mod saturation_attribute_tests {
         );
     }
 
-    /// Split snapshot with kernel_busy / rpm_full / sessions_full passes through as-is.
     #[test]
     fn split_kernel_busy_rpm_pass_through() {
         let reasons = json!(["kernel_busy", "rpm_full"]);
@@ -3918,7 +3793,6 @@ mod saturation_attribute_tests {
     fn zero_inject_thinking_signature_replace_mode_validates_and_normalizes() {
         use super::validate_pool_input;
 
-        // Default is inherit.
         let created = validate_pool_input(
             &json!({"name": "ZeroPool", "provider_scope": "anthropic", "system_prompt_mode": "zero_inject"}),
             None,
@@ -3927,7 +3801,6 @@ mod saturation_attribute_tests {
         .unwrap();
         assert_eq!(created["thinking_signature_replace_mode"], "inherit");
 
-        // On / Off / Inherit accepted and preserved on partial updates while in zero_inject mode.
         for mode in ["on", "off", "inherit"] {
             let out = validate_pool_input(
                 &json!({
@@ -3958,7 +3831,6 @@ mod saturation_attribute_tests {
         .unwrap();
         assert_eq!(renamed["thinking_signature_replace_mode"], "on");
 
-        // Switching away from zero_inject normalizes back to inherit so no stale override sticks.
         let switched_official = validate_pool_input(
             &json!({"system_prompt_mode": "official"}),
             Some(&existing_zero),
@@ -3970,7 +3842,6 @@ mod saturation_attribute_tests {
             "inherit"
         );
 
-        // Non-zero_inject pool forces inherit even if caller passes "on".
         let official_with_on = validate_pool_input(
             &json!({
                 "name": "OfficialPool",
@@ -3987,7 +3858,6 @@ mod saturation_attribute_tests {
             "inherit"
         );
 
-        // Invalid values are rejected fail-closed regardless of mode.
         let err = validate_pool_input(
             &json!({
                 "name": "ZeroPool",
@@ -4175,7 +4045,6 @@ mod saturation_attribute_tests {
             }),
         );
 
-        // Manual override on Gemini stays manual.
         ctx.gemini_prefs =
             json!({ "gem-1": { "schedule_level": 8, "schedule_level_mode": "manual" } });
         let gem_man = enrich_member(
@@ -4188,7 +4057,6 @@ mod saturation_attribute_tests {
         assert_eq!(gem_man["schedulable"], false);
         assert_eq!(gem_man["unschedulable_reason"], "reauth_required");
 
-        // Genuine 6.5d weekly reset (P1) must NOT be clobbered by a stale live_node weight_tier.
         ctx.vm_by_id.insert(
             "vm-c-p1".into(),
             json!({
@@ -4265,7 +4133,6 @@ mod saturation_attribute_tests {
         ];
         let members = vec!["vm-a".to_owned(), "vm-b".to_owned()];
 
-        // Default warn-only mode (enforce=false): allows pool mutation and returns structured warnings.
         let warnings =
             super::evaluate_pool_proxy_risk("pool-zero", "零注入池", true, &members, &rows, false)
                 .expect("default warn-only mode must allow /24 conflict and DC ISP with warnings");
@@ -4275,7 +4142,6 @@ mod saturation_attribute_tests {
         assert_eq!(warnings[1]["code"], json!("proxy_datacenter_isp_risk"));
         assert_eq!(warnings[1]["severity"], json!("danger"));
 
-        // Explicit enforce=true returns 409 CONFLICT.
         let err_subnet =
             super::evaluate_pool_proxy_risk("pool-zero", "零注入池", true, &members, &rows, true)
                 .expect_err("enforce=true must reject /24 conflict with 409");

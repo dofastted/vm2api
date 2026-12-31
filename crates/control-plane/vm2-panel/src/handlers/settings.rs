@@ -1,8 +1,3 @@
-//! 设置 + 通知 groups: `GET` / `PUT /api/panel/routing` and the 7 notify routes.
-//!
-//! Ports panel-routes.mjs:11123-11141, :11178-11197 (routing) and :11428-11590 (notify) over
-//! [`crate::routing::RoutingRuntime`] and [`crate::notify::NotifyService`].
-
 use crate::body::{read_finite_json_body, read_json_body, read_json_body_or_empty};
 use crate::p5::unavailable;
 use crate::response::{json, ok};
@@ -52,7 +47,6 @@ fn store_failed(e: &vm2_store::StoreError) -> Response {
     crate::response::internal_error()
 }
 
-/// `GET /api/panel/routing`.
 async fn routing_get(State(state): State<PanelState>) -> Response {
     let Some(rt) = state.p5.as_ref().and_then(|d| d.routing.clone()) else {
         return unavailable();
@@ -60,7 +54,6 @@ async fn routing_get(State(state): State<PanelState>) -> Response {
     json(StatusCode::OK, &rt.view().await)
 }
 
-/// `PUT /api/panel/routing`.
 async fn routing_put(State(state): State<PanelState>, body: Body) -> Response {
     let Some(rt) = state.p5.as_ref().and_then(|d| d.routing.clone()) else {
         return unavailable();
@@ -82,7 +75,6 @@ fn notify(state: &PanelState) -> Option<std::sync::Arc<crate::notify::NotifyServ
     state.p5.as_ref().and_then(|d| d.notify.clone())
 }
 
-/// `GET /api/panel/notify`.
 async fn notify_get(State(state): State<PanelState>) -> Response {
     let Some(n) = notify(&state) else {
         return unavailable();
@@ -93,7 +85,6 @@ async fn notify_get(State(state): State<PanelState>) -> Response {
     }
 }
 
-/// `GET /api/panel/notify/efficiency?range=`.
 async fn notify_efficiency(
     State(state): State<PanelState>,
     Extension(meta): Extension<super::RequestMeta>,
@@ -118,7 +109,6 @@ async fn notify_efficiency(
     }
 }
 
-/// `GET /api/panel/notify/deliveries`.
 async fn notify_deliveries(
     State(state): State<PanelState>,
     Extension(meta): Extension<super::RequestMeta>,
@@ -157,17 +147,14 @@ fn bad(code: &str, message: &str) -> Response {
     )
 }
 
-/// `String(body?.type || 'daily').toLowerCase()`.
 fn kind_of(body: &Value) -> String {
     lower(&str_truthy_or(prop(Some(body), "type"), "daily"))
 }
 
 fn no_monitor() -> Response {
-    // Node with no monitor throws `Cannot read properties of null` here (500).
     crate::response::internal_error()
 }
 
-/// `POST /api/panel/notify/preview`.
 async fn notify_preview(State(state): State<PanelState>, body: Body) -> Response {
     let Some(n) = notify(&state) else {
         return unavailable();
@@ -192,7 +179,6 @@ async fn notify_preview(State(state): State<PanelState>, body: Body) -> Response
     }
 }
 
-/// `POST /api/panel/notify/send-report`.
 async fn notify_send_report(State(state): State<PanelState>, body: Body) -> Response {
     let Some(n) = notify(&state) else {
         return unavailable();
@@ -222,7 +208,6 @@ async fn notify_send_report(State(state): State<PanelState>, body: Body) -> Resp
     }
 }
 
-/// `POST /api/panel/notify/check`.
 async fn notify_check(State(state): State<PanelState>, body: Body) -> Response {
     let Some(n) = notify(&state) else {
         return unavailable();
@@ -249,7 +234,6 @@ async fn notify_check(State(state): State<PanelState>, body: Body) -> Response {
     json(StatusCode::OK, &ok(Value::Object(out)))
 }
 
-/// `POST /api/panel/notify/test` `{ channel, [channel]: {...} }`.
 async fn notify_test(State(state): State<PanelState>, body: Body) -> Response {
     let Some(n) = notify(&state) else {
         return unavailable();

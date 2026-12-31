@@ -1,14 +1,8 @@
-//! Slot kind, runtime kind, KVM mode and slot OS user — ports of
-//! `vm/vm-kind.mjs`, `vm/runtime-kind.mjs`, the mode resolvers of
-//! `vm/custom-os-runtime.mjs:46-114,285-295` and `vm/slot-identity.mjs`.
-
 use crate::env::SlotEnv;
 use crate::jscompat_local::json::{JsObject, JsValue, js_trim};
 
-/// Container role label (`kin.vm.role`) for legacy Docker Codex slots (`vm/vm-runtime.mjs:742`).
 pub const CODEX_SLOT_ROLE: &str = "codex";
 
-/// `String(v || '')`: falsy → `""`, otherwise `String(v)`.
 pub fn str_or_empty(v: Option<&JsValue>) -> String {
     match v {
         Some(v) if v.truthy() => v.to_js_string(),
@@ -16,7 +10,6 @@ pub fn str_or_empty(v: Option<&JsValue>) -> String {
     }
 }
 
-/// `String(v || '').trim()`.
 pub fn trimmed(v: Option<&JsValue>) -> String {
     js_trim(&str_or_empty(v)).to_string()
 }
@@ -36,7 +29,6 @@ fn is_claude_label(v: &str) -> bool {
     matches!(v, "anthropic" | "claude" | "claude_vm")
 }
 
-/// Credential platform of a slot record (`normalizeVmKind(vm).platform`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VmKind {
     Claude,
@@ -59,7 +51,6 @@ impl VmKind {
     }
 }
 
-/// `normalizeVmKind(vm)`.
 pub fn normalize_vm_kind(vm: &JsValue) -> VmKind {
     let platform = label_of(vm, "platform");
     let family = label_of(vm, "family");
@@ -97,7 +88,6 @@ pub fn is_codex_vm(vm: &JsValue) -> bool {
     normalize_vm_kind(vm) == VmKind::Codex
 }
 
-/// `stampVmKind(vm, input = vm)` (`vm/vm-kind.mjs:61-75`).
 pub fn stamp_vm_kind(vm: &mut JsObject, input: &JsValue) -> VmKind {
     let kind = normalize_vm_kind(input);
     vm.set("platform", kind.platform());
@@ -121,7 +111,6 @@ pub fn stamp_vm_kind(vm: &mut JsObject, input: &JsValue) -> VmKind {
     kind
 }
 
-/// Slot hypervisor kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuntimeKind {
     Docker,
@@ -139,7 +128,6 @@ impl RuntimeKind {
     }
 }
 
-/// `normalizeRuntimeType(raw, fallback)`.
 pub fn normalize_runtime_type(raw: &str) -> Option<RuntimeKind> {
     let s = js_trim(raw).to_lowercase();
     match s.as_str() {
@@ -150,7 +138,6 @@ pub fn normalize_runtime_type(raw: &str) -> Option<RuntimeKind> {
     }
 }
 
-/// `runtimeKind(vm)`: `runtime.type || runtime_type`, default docker.
 pub fn runtime_kind(vm: &JsValue) -> RuntimeKind {
     let mut raw = str_or_empty(vm.get("runtime").and_then(|r| r.get("type")));
     if raw.is_empty() {
@@ -171,10 +158,6 @@ pub fn is_host_codex_slot(vm: &JsValue) -> bool {
     is_codex_vm(vm) && is_host_runtime(vm)
 }
 
-/// `usesHostCodexRuntime(vm, { env })` (`vm/runtime-kind.mjs:44-49`).
-/// Host-first Codex execution: all Codex slots run on the host Rust Codex kernel
-/// without requiring a Docker/KVM container unless `KIN_CODEX_REQUIRE_VM=1` opts
-/// legacy `docker`/`kvm` Codex slots back into container checks.
 pub fn uses_host_codex_runtime(vm: &JsValue, env: &SlotEnv) -> bool {
     if !is_codex_vm(vm) {
         return false;
@@ -190,9 +173,6 @@ pub const CUSTOM_OS_DEBIAN13_KERNEL: &str = "debian-13";
 pub const KVM_MODE_LEGACY: &str = "legacy";
 pub const KVM_MODE_CUSTOM_EROFS: &str = "custom-erofs";
 
-/// Per-call overrides the Node launchers pass to the mode resolvers
-/// (`{ mode, kvmMode, runtimeMode, customOsRuntimeMode, kernel }`). `None` means
-/// the key is absent (`??` falls through), and the env is consulted last.
 #[derive(Clone, Debug, Default)]
 pub struct ModeOpts {
     pub mode: Option<String>,
@@ -207,11 +187,8 @@ pub fn is_crag_debian13_kernel(kernel: &str) -> bool {
     v == CUSTOM_OS_DEFAULT_KERNEL || v == CUSTOM_OS_DEBIAN13_KERNEL
 }
 
-/// The glibc locale a Linux guest of `kernel` can actually load for the slot's
-/// `locale` (`vm.locale` stays the identity / persona language tag). Only the
-/// `crag-debian13` image compiles `en_US.UTF-8`; the other catalog images ship
-/// `C.UTF-8` alone, so any other value set as `LANG` / `LC_ALL` makes
-/// `/bin/bash` print `setlocale: LC_ALL: cannot change locale` on every start.
+/// Only `crag-debian13` compiles `en_US.UTF-8`; other catalog images ship `C.UTF-8` only,
+/// so non-C locales trigger bash `setlocale` warnings on every start.
 pub fn guest_safe_locale(kernel: &str, locale: &str) -> String {
     let l = js_trim(locale);
     let norm = l.to_lowercase().replace(['-', '_'], "");
@@ -222,7 +199,6 @@ pub fn guest_safe_locale(kernel: &str, locale: &str) -> String {
     }
 }
 
-/// `normalizeKvmMode`.
 pub fn normalize_kvm_mode(raw: &str) -> &'static str {
     let v = js_trim(raw).to_lowercase().replace('_', "-");
     match v.as_str() {
@@ -232,7 +208,6 @@ pub fn normalize_kvm_mode(raw: &str) -> &'static str {
     }
 }
 
-/// `normalizeCustomOsRuntimeMode`.
 pub fn normalize_custom_os_runtime_mode(raw: &str) -> &'static str {
     let v = js_trim(raw).to_lowercase().replace('_', "-");
     match v.as_str() {
@@ -253,7 +228,6 @@ fn explicit_custom_os_runtime_mode(opts: &ModeOpts, env: &SlotEnv) -> &'static s
     normalize_custom_os_runtime_mode(&raw)
 }
 
-/// `resolveKvmMode({ ...opts, vm })`.
 pub fn resolve_kvm_mode(vm: &JsValue, opts: &ModeOpts, env: &SlotEnv) -> &'static str {
     let explicit_raw = opts
         .mode
@@ -285,7 +259,6 @@ pub fn is_custom_kvm_mode(vm: &JsValue, opts: &ModeOpts, env: &SlotEnv) -> bool 
     resolve_kvm_mode(vm, opts, env) == KVM_MODE_CUSTOM_EROFS
 }
 
-/// `isCustomOsSlot(vm, options)`.
 pub fn is_custom_os_slot(vm: &JsValue, opts: &ModeOpts, env: &SlotEnv) -> bool {
     match explicit_custom_os_runtime_mode(opts, env) {
         "legacy" => return false,
@@ -301,7 +274,6 @@ pub fn is_custom_os_slot(vm: &JsValue, opts: &ModeOpts, env: &SlotEnv) -> bool {
     }
     let runtime = vm.get("runtime");
     if let Some(rm) = runtime.and_then(|r| r.get("runtime_mode")) {
-        // `vm.runtime.runtime_mode !== undefined` (null counts as present)
         return normalize_custom_os_runtime_mode(&str_or_empty(Some(rm))) == "custom-os";
     }
     runtime.and_then(|r| r.get("custom_os")) == Some(&JsValue::Bool(true))
@@ -394,7 +366,6 @@ const RESERVED_SLOT_USERNAMES: &[&str] = &[
     "devbox",
 ];
 
-/// `isValidSlotUsername`.
 pub fn is_valid_slot_username(name: &JsValue) -> bool {
     let Some(name) = name.as_str() else {
         return false;
@@ -421,12 +392,7 @@ pub fn is_valid_slot_username(name: &JsValue) -> bool {
     !RESERVED_SLOT_USERNAMES.contains(&name)
 }
 
-/// `slotUser(vm, mode)`.
-///
-/// Legacy 9p KVM slots created before persona-user support omit `fingerprint.kvm_custom_user`
-/// and stay on `kincli` so existing guest overlays keep mounting `/home/kincli`; newly created
-/// Legacy 9p KVM slots carry `fingerprint.kvm_custom_user = true` and adopt their `kin-computer`
-/// persona username.
+/// Legacy 9p KVM slots without `fingerprint.kvm_custom_user` stay on `kincli` so overlays keep `/home/kincli`.
 pub fn slot_user(vm: &JsValue, opts: &ModeOpts, env: &SlotEnv) -> String {
     if is_kvm_runtime(vm) && !is_custom_kvm_mode(vm, opts, env) {
         let legacy_custom_user = vm.get("fingerprint").and_then(|f| f.get("kvm_custom_user"))
@@ -443,8 +409,7 @@ pub fn slot_user(vm: &JsValue, opts: &ModeOpts, env: &SlotEnv) -> String {
     }
 }
 
-/// A new fingerprint for a slot whose guest is kept: the runner's `KIN_SLOT_USER` was fixed when
-/// it was created, so a legacy `kincli` guest must not be marked as a persona-user one.
+/// Preserve guest user mode across fingerprint regen so a legacy `kincli` guest keeps its home.
 pub fn keep_guest_user(prev: &JsObject, generated: &mut JsObject) {
     let custom = prev
         .get("fingerprint")
@@ -480,7 +445,6 @@ fn positive_uid_gid(v: Option<&JsValue>) -> Option<u32> {
     }
 }
 
-/// `slotGuestUidGid(vm, mode)`: explicit fingerprint ids, else kincli 999:987, custom 1000:1000.
 pub fn slot_guest_uid_gid(vm: &JsValue, opts: &ModeOpts, env: &SlotEnv) -> (u32, u32) {
     let fp = vm.get("fingerprint");
     let uid = positive_uid_gid(fp.and_then(|f| f.get("guest_uid")));
@@ -521,7 +485,6 @@ mod slot_user_tests {
         let env = SlotEnv::default();
         let opts = ModeOpts::default();
 
-        // Existing legacy 9p KVM slot (no kvm_custom_user flag): must stay `kincli`!
         let old_legacy = JsValue::Object(
             JsObject::new()
                 .with(
@@ -536,7 +499,6 @@ mod slot_user_tests {
         );
         assert_eq!(slot_user(&old_legacy, &opts, &env), "kincli");
 
-        // Newly created legacy 9p KVM slot (`kvm_custom_user: true`): uses persona username!
         let new_legacy = JsValue::Object(
             JsObject::new()
                 .with(
@@ -555,7 +517,6 @@ mod slot_user_tests {
         );
         assert_eq!(slot_user(&new_legacy, &opts, &env), "alexchen");
 
-        // A new fingerprint on the kept guest does not move its home.
         for (vm, user) in [(&old_legacy, "kincli"), (&new_legacy, "alexchen")] {
             let mut vm = vm.as_object().unwrap().clone();
             let mut generated = JsObject::new()

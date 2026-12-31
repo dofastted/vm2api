@@ -1,11 +1,3 @@
-//! Cluster node terminal (`/api/panel/cluster/nodes/:id/shell`): port of `attachShell`
-//! (`cluster-routes.mjs:337-405`).
-//!
-//! Same client frames as the slot shell (`{t:'d'}`, `{t:'r', c, r}`); `{t:'ping'}` gets no answer
-//! here (Node ignores it). Output (stdout and stderr) as binary frames, `{t:'exit', code}` when the
-//! remote shell exits, close 1000 when the channel closes, `{t:'error'}` + close 1011 when the
-//! channel cannot open or errors. No session limit, no protocol heartbeat (as Node).
-
 use super::console::{NodeConsole, NodeShellEvent, NodeShellInput};
 use super::shell::{ClientFrame, MAX_PENDING, clamp_int, parse_client_frame};
 use crate::state::PanelState;
@@ -45,7 +37,6 @@ async fn apply(input: &mpsc::Sender<NodeShellInput>, f: ClientFrame) {
     }
 }
 
-/// `attachShell(ws, id, { cols, rows })`.
 pub async fn attach(
     console: Arc<dyn NodeConsole>,
     state: PanelState,
@@ -77,7 +68,7 @@ pub async fn attach(
         }
     };
     let Some(opened) = opened else {
-        // `if (closed) { stream.close(); return }`: the shell, if it opens, is dropped.
+        // Client closed before shell opened; await and drop the opened shell to clean up.
         drop((&mut open).await);
         return;
     };

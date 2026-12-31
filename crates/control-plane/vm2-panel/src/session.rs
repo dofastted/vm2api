@@ -1,15 +1,4 @@
-//! Panel sessions with PG `panel_sessions` as the source of truth.
-//!
-//! Port of the PG write-through path of `src/lib/core/security.mjs` (Node's default
-//! `VM2API_SESSION_STORE=redis` with no Redis configured, which is what production runs):
-//! `buildNewSession` :978, `createPanelSessionAsync` :1018, `verifyPanelSessionAsync` :1086,
-//! `revokePanelSessionAsync` :1201, `revokeUserSessionsAsync` :1251, `resolveSessionRole` :266,
-//! `extractUserId` :277, `pruneExpiredPanelSessionsAsync` :885 (10-minute throttle, batches of 500),
-//! the 3-second negative cache (:110) and sliding renewal (renew to 7 days once less than half is left).
-//!
-//! Not ported: the Redis tier (`session:panel:*`, `panel:user_sess:*`) and the legacy
-//! `data/panel-sessions.json` file. A session whose PG write fails is kept in an in-process
-//! fallback map (Node writes it to that file instead) and promoted to PG on its next successful use.
+//! Sessions whose PG write fails live in an in-process fallback map and promote to PG on next use.
 
 use crate::jscompat_local::{random_bytes, truthy};
 use crate::security::{PANEL_TOKEN_PREFIX, hash_key};
@@ -26,7 +15,6 @@ const PRUNE_INTERVAL_MS: i64 = 10 * 60_000;
 const PRUNE_BATCH: i64 = 500;
 const MAX_CACHE_ENTRIES: usize = 10_000;
 
-/// A verified session (`{ user, role, buyer, exp, user_id? }`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionEntry {
     pub user: String,
@@ -36,7 +24,6 @@ pub struct SessionEntry {
     pub user_id: Option<String>,
 }
 
-/// Verified session paired with the optional joined user subject from the backend read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VerifiedSession {
     pub session: SessionEntry,
@@ -44,7 +31,6 @@ pub struct VerifiedSession {
 }
 
 impl SessionEntry {
-    /// `session.user_id ?? session.buyer?.id` (non-empty).
     pub fn bound_user_id(&self) -> Option<String> {
         if let Some(id) = self.user_id.as_ref() {
             return Some(id.clone());
@@ -60,7 +46,6 @@ impl SessionEntry {
     }
 }
 
-/// Fields accepted by `createPanelSessionAsync(username, { role, buyer, userId | user_id })`.
 #[derive(Clone, Debug, Default)]
 pub struct NewSession {
     pub role: Option<String>,
@@ -68,7 +53,6 @@ pub struct NewSession {
     pub user_id: Option<Value>,
 }
 
-/// `extractUserId(extra)`.
 fn extract_user_id(extra: &NewSession) -> Option<String> {
     if let Some(explicit) = extra.user_id.as_ref().filter(|v| !v.is_null()) {
         let s = crate::jscompat_local::js_string(Some(explicit));
@@ -114,12 +98,10 @@ fn from_row(row: SessionRow) -> SessionEntry {
     }
 }
 
-/// Session service used by the auth layer and the login/logout/2FA handlers.
 pub struct SessionService {
     prefixes: &'static [(&'static str, &'static str)],
     backend: Arc<dyn SessionBackend>,
     users: Arc<dyn UserStore>,
-    /// Env admin username (`getPanelAdmin().username`) for role fallback.
     admin_username: String,
     neg_cache: Mutex<HashMap<String, i64>>,
     fallback: Mutex<HashMap<String, SessionEntry>>,
@@ -187,7 +169,6 @@ impl SessionService {
         }
     }
 
-    /// `createPanelSessionAsync(username, ttlMs, extra)` -> token.
     pub async fn create(
         &self,
         username: &str,
@@ -201,7 +182,6 @@ impl SessionService {
         token
     }
 
-    /// Deterministic core of [`Self::create`] (golden replays pass Node's token).
     #[doc(hidden)]
     pub async fn create_with_token(
         &self,
@@ -263,7 +243,6 @@ impl SessionService {
         }
     }
 
-    /// `verifyPanelSessionAsync(token)`.
     pub async fn verify(&self, token: &str, now: i64) -> Option<SessionEntry> {
         self.verify_with_subject(token, now)
             .await
@@ -272,8 +251,6 @@ impl SessionService {
             .map(|v| v.session)
     }
 
-    /// `verifyPanelSessionAsync(token)` returning any joined user subject from the same PG read
-    /// and surfacing backend outages (`Err`) distinctly from missing sessions (`Ok(None)`).
     pub async fn verify_with_subject(
         &self,
         token: &str,
@@ -365,9 +342,7 @@ impl SessionService {
         }))
     }
 
-    /// Read-only counterpart of [`Self::verify_with_subject`]: reuses the backend's single-query
-    /// `read_with_subject` LEFT JOIN to return both [`SessionEntry`] and [`SessionUserLookup`]
-    /// without sliding renewal, PG writes/prunes, or cache mutation.
+    /// Read-only lookup: no sliding renewal, PG writes/prunes, or cache mutation.
     pub async fn verify_readonly_with_subject(
         &self,
         token: &str,
@@ -426,7 +401,6 @@ impl SessionService {
         }
     }
 
-    /// `revokePanelSessionAsync(token)`.
     pub async fn revoke(&self, token: &str) -> bool {
         if token.is_empty() {
             return false;
@@ -438,7 +412,6 @@ impl SessionService {
         removed || existing
     }
 
-    /// `revokeUserSessionsAsync(username, { exceptToken })` -> number revoked.
     pub async fn revoke_user(&self, username: &str, except_token: Option<&str>) -> usize {
         if username.is_empty() {
             return 0;
@@ -480,7 +453,6 @@ impl SessionService {
         revoked.len()
     }
 
-    /// Whether any truthy buyer id is present (helper for `sessionBuyerOwner`).
     pub fn buyer_id(entry: &SessionEntry) -> Option<&Value> {
         entry
             .buyer
@@ -491,7 +463,7 @@ impl SessionService {
     }
 }
 
-/// Convert a backend error into a log-only degradation (callers never surface PG errors as 401).
+/// Log-only degradation: callers must never surface PG errors as 401.
 pub fn degraded(e: &StoreError) -> String {
     e.to_string()
 }

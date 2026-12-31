@@ -1,17 +1,4 @@
-//! `PATCH /vms/:id` (panel-routes.mjs:6443): the orchestrated part.
-//!
-//! * a body `id` different from the slot id → 400 `slot_id_immutable`
-//!   (Node renames the slot: new container, moved directory, rewritten
-//!   tables — DIFFERENCES.md D2; the physical id is bound to the CRAG permit,
-//!   the run dir, the uid and the container name);
-//! * `name` (`parseVmDisplayName`, `patchVmRecord({ name })` when it differs);
-//! * `weight` (`null` → 10 and unpinned, else pinned).
-//!
-//! The many scheduling knobs of the same route (concurrency, rpm, session
-//! caps, allowed models, schedule level, active hours, timezone, memory,
-//! engine policy …) are validated and applied by the panel package through
-//! the same serial queue; the orchestrator reports them in
-//! `extra.unhandled` instead of silently dropping them.
+//! Slot IDs are immutable (bound to CRAG permit, run dir, uid, and container name).
 
 use crate::jscompat_local::json::{JsObject, JsValue};
 use crate::slot_code::{
@@ -27,7 +14,6 @@ impl SlotLifecycle {
             .read(id)
             .ok_or_else(|| StepError::new(404, "vm_not_found", "vm not found"))?;
         let body_v = JsValue::Object(body.clone());
-        // `String(body.id ?? '').trim()` non-empty and different → refused.
         let requested = body
             .get("id")
             .map(|v| {

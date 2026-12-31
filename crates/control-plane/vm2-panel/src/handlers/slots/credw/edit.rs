@@ -1,7 +1,3 @@
-//! `PUT /vms/:id/oauth/credential` (panel-routes.mjs:10379) and `POST /vms/:id/oauth/to-setup-token`
-//! (:10423): replace the slot's credential with an edited account export, or relabel the live OAuth
-//! grant as a full setup-token. Both commit through [`super::commit`] with `skipOfficialCc`.
-
 use super::commit::{CommitArgs, commit_imported_oauth};
 use super::{
     actor_of, commit_ctx, committed_answer, err, ok, read_existing, seg4, st, summary, vm_not_found,
@@ -27,7 +23,6 @@ fn plain(v: Option<&Value>) -> Option<&serde_json::Map<String, Value>> {
     v.and_then(Value::as_object)
 }
 
-/// `credHasToken(cred, depth)` (oauth/sub2api-account.mjs:233).
 pub fn cred_has_token(cred: Option<&Value>, depth: usize) -> bool {
     let Some(c) = plain(cred) else {
         return false;
@@ -53,7 +48,6 @@ pub fn cred_has_token(cred: Option<&Value>, depth: usize) -> bool {
     .any(|k| truthy(c.get(*k)))
 }
 
-/// `isSub2apiAccountExport(doc, depth)` (:248).
 pub fn is_sub2api_account_export(doc: Option<&Value>, depth: usize) -> bool {
     let Some(d) = plain(doc) else {
         return false;
@@ -101,7 +95,6 @@ pub fn is_sub2api_account_export(doc: Option<&Value>, depth: usize) -> bool {
     false
 }
 
-/// `sub2apiAccountToOauth(doc, existing)` (vm2-slot's port; `existing` fills missing identity).
 pub fn sub2api_account_to_oauth(doc: &Value, existing: &Value, now_ms: i64) -> Value {
     let JsValue::Object(o) = from_serde(doc) else {
         return json!({});
@@ -129,8 +122,6 @@ pub fn sub2api_account_to_oauth(doc: &Value, existing: &Value, now_ms: i64) -> V
     out
 }
 
-/// `parseCredentialEdit(doc)` (:373): GET payload, full export, single account, credentials.json,
-/// vm-package, or raw oauth fields.
 pub fn parse_credential_edit(doc: &Value, now_ms: i64) -> Option<Value> {
     let d = plain(Some(doc))?;
     let nested = plain(d.get("export"))
@@ -145,7 +136,6 @@ pub fn parse_credential_edit(doc: &Value, now_ms: i64) -> Option<Value> {
     None
 }
 
-/// `PUT /api/panel/vms/:id/oauth/credential`.
 pub async fn put_credential(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -262,7 +252,6 @@ pub async fn put_credential(
     ok(Value::Object(answer))
 }
 
-/// `POST /api/panel/vms/:id/oauth/to-setup-token`.
 pub async fn to_setup_token(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,

@@ -1,26 +1,4 @@
-//! Proxy pool state model — the operator half of `vm/proxy-pool.mjs`.
-//!
-//! [`crate::exit::ProxyPool`] already carries the binding half (bound-slot
-//! encoding, `bind`/`unbind`/`allocateForVm`). This module adds what the
-//! operator and the probe loop do to the rows:
-//!
-//! | Node (`vm/proxy-pool.mjs`) | here |
-//! |---|---|
-//! | `DEFAULT_CONFIG` :79, `load()` :837 (`{...DEFAULT_CONFIG, ...stored}`), `hydrateProxy` :332 | [`default_pool_config`], [`Pool::load`], [`hydrate_row`] |
-//! | `isLocalForwarderHost` :138, `proxyScheme` :381, `socks5Record` :391, `parseSocks5Fields` :409, `parseSocks5Line` :431 | same names |
-//! | `importLines` :1479, `importParsed` :1507, `ensureSocks` :1462, `findSocks` :1452 | [`Pool::import_lines`], [`Pool::import_parsed`], [`Pool::ensure_socks`] |
-//! | `setEnabled` :1695, `remove` :1715, `update` :1738, `updateConfig` :1876, `_applyDnsDisableSvcbHttps` :1844 | same names |
-//! | `_applyProbeResultInner` :2884, `_bootGraceActive` :2953, `bootStormShaped` :348, `probeAll` row filter :2686 | [`Pool::apply_probe_result`], [`Pool::boot_grace_active`], [`boot_storm_shaped`], [`Pool::probe_candidates`] |
-//! | `startScheduler` :2964 (interval) | [`Pool::probe_interval_ms`] |
-//!
-//! **Invariant (design D5):** nothing in this module changes which slot is
-//! bound to which row. Probe verdicts only touch `status` / `enabled` /
-//! `consecutive_failures` / `last_error` / latency fields and report schedule
-//! holds ([`Cascade`]); operator edits touch one row's own columns. Bindings
-//! move only through [`crate::exit::ProxyPool::bind`] / `unbind` /
-//! `allocate_for_vm`, which the slot side calls from the two allowed entries
-//! (explicit rebind, first exit of an exit-less slot) — see
-//! [`crate::exit_control`].
+//! Pool mutations and probes update row state/holds only; they never rebind slots.
 
 use crate::exit::{PoolConfig, ProxyPool, bound_vm_ids_of, clamp_bind_limit};
 use crate::jscompat_local::json::{
@@ -34,7 +12,6 @@ use crate::socks::{ip_family, normalize_socks_host, socks_endpoint};
 pub const PROXY_LABEL_MAX: usize = 64;
 const PROBE_INTERVALS: [f64; 4] = [5.0, 10.0, 30.0, 60.0];
 
-/// `DEFAULT_CONFIG` (key order as in Node, which is the order `save()` writes).
 pub fn default_pool_config() -> JsObject {
     let mut o = JsObject::new();
     o.set("probe_interval_min", 10.0);
@@ -52,7 +29,6 @@ pub fn default_pool_config() -> JsObject {
     o
 }
 
-/// `Number(value)` on a JS value (`undefined` → NaN).
 pub fn js_number(v: Option<&JsValue>) -> f64 {
     match v {
         None => f64::NAN,
@@ -69,7 +45,6 @@ fn is_nullish(v: Option<&JsValue>) -> bool {
     matches!(v, None | Some(JsValue::Null))
 }
 
-/// `a ?? b` over optional JS values.
 fn coalesce<'a>(a: Option<&'a JsValue>, b: Option<&'a JsValue>) -> Option<&'a JsValue> {
     if is_nullish(a) { b } else { a }
 }
@@ -78,10 +53,6 @@ fn is_integer(n: f64) -> bool {
     n.is_finite() && n.fract() == 0.0
 }
 
-// ---------------------------------------------------------------------------
-// Parsing (import, edit)
-
-/// `isLocalForwarderHost(value)`: loopback / RFC1918 / link-local / ULA host.
 pub fn is_local_forwarder_host(value: &str) -> bool {
     let lower = js_trim(value).to_lowercase();
     let host = lower.strip_prefix('[').unwrap_or(&lower);
@@ -110,7 +81,6 @@ pub fn is_local_forwarder_host(value: &str) -> bool {
     }
     let hb = host.as_bytes();
     let hexish = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
-    // /^f[cd][0-9a-f]{0,2}:/
     if hb.len() >= 3 && hb[0] == b'f' && (hb[1] == b'c' || hb[1] == b'd') {
         let rest = &hb[2..];
         let n = rest.iter().take(2).take_while(|b| hexish(**b)).count();
@@ -118,7 +88,6 @@ pub fn is_local_forwarder_host(value: &str) -> bool {
             return true;
         }
     }
-    // /^fe[89ab][0-9a-f]?:/
     if hb.len() >= 4 && hb[0] == b'f' && hb[1] == b'e' && matches!(hb[2], b'8' | b'9' | b'a' | b'b')
     {
         let rest = &hb[3..];
@@ -131,14 +100,12 @@ pub fn is_local_forwarder_host(value: &str) -> bool {
     false
 }
 
-/// `proxyScheme(value)`: `socks5` (also `''`, `socks`, `socks5h`) or `http`; anything else `None`.
 pub fn proxy_scheme(value: Option<&JsValue>) -> Option<&'static str> {
     let raw = match value {
         None | Some(JsValue::Null) => String::new(),
         Some(v) => v.to_js_string(),
     };
     let mut s = js_trim(&raw).to_lowercase();
-    // .replace(/:\/*$/, '')
     let trimmed_slashes = s.trim_end_matches('/').len();
     if s[..trimmed_slashes].ends_with(':') {
         s.truncate(trimmed_slashes - 1);
@@ -150,7 +117,6 @@ pub fn proxy_scheme(value: Option<&JsValue>) -> Option<&'static str> {
     }
 }
 
-/// A validated proxy endpoint (`socks5Record` output).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParsedProxy {
     pub scheme: &'static str,
@@ -162,7 +128,6 @@ pub struct ParsedProxy {
 }
 
 impl ParsedProxy {
-    /// `JSON.stringify([scheme || 'socks5', host, port, username || '', password || ''])` — the dedup key.
     pub fn key(&self) -> String {
         dedup_key(
             &JsValue::from(self.scheme),
@@ -209,7 +174,6 @@ fn dedup_key(
     ]))
 }
 
-/// Dedup key of an existing row (`proxyKey` / `_findSocksRow` key).
 pub fn row_dedup_key(row: &JsObject) -> String {
     let g = |k: &str| row.get(k).cloned().unwrap_or(JsValue::Null);
     dedup_key(
@@ -231,7 +195,6 @@ fn looks_like_host(v: &str) -> bool {
     !h.is_empty() && !h.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// `socks5Record({ host, port, username, password, raw, scheme })`.
 pub fn socks5_record(
     host: Option<&JsValue>,
     port: Option<&JsValue>,
@@ -240,7 +203,6 @@ pub fn socks5_record(
     raw: Option<&JsValue>,
     scheme: Option<&JsValue>,
 ) -> Option<ParsedProxy> {
-    // Destructuring defaults: `scheme = 'socks5'` applies to undefined only.
     let scheme = match scheme {
         None => Some("socks5"),
         Some(v) => proxy_scheme(Some(v)),
@@ -274,7 +236,6 @@ pub fn socks5_record(
     })
 }
 
-/// `parseSocks5Fields(fields)`: structured host / port / username / password import.
 pub fn parse_socks5_fields(fields: &JsObject) -> Option<ParsedProxy> {
     socks5_record(
         fields.get("host"),
@@ -289,7 +250,6 @@ pub fn parse_socks5_fields(fields: &JsObject) -> Option<ParsedProxy> {
     )
 }
 
-/// `decodeURIComponent` (`None` = URIError).
 pub fn decode_uri_component(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -319,7 +279,6 @@ fn starts_with_ci(s: &str, prefix: &str) -> bool {
         && s[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
-/// `/^[a-z][a-z0-9+.-]*:\/\//i`
 fn has_scheme_prefix(s: &str) -> bool {
     let b = s.as_bytes();
     if b.first().is_none_or(|c| !c.is_ascii_alphabetic()) {
@@ -340,7 +299,6 @@ fn sv(s: &str) -> JsValue {
     JsValue::from(s)
 }
 
-/// `parseSocks5Line(line, defaultScheme)`; `None` for comments, blanks and anything unparseable.
 pub fn parse_socks5_line(line: &str, default_scheme: &str) -> Option<ParsedProxy> {
     let raw = js_trim(line);
     if raw.is_empty() || raw.starts_with('#') {
@@ -414,7 +372,6 @@ pub fn parse_socks5_line(line: &str, default_scheme: &str) -> Option<ParsedProxy
     if let Some(at) = raw.rfind('@').filter(|a| *a > 0) {
         let cred = &raw[..at];
         let host_port = &raw[at + 1..];
-        // /^(\[[^\]]+\]|[^:]+):(\d+)$/
         let (host, port) = split_host_port(host_port)?;
         let (user, pass) = match cred.find(':') {
             Some(c) => (&cred[..c], &cred[c + 1..]),
@@ -430,7 +387,6 @@ pub fn parse_socks5_line(line: &str, default_scheme: &str) -> Option<ParsedProxy
         );
     }
     if raw.contains('[') || raw.contains(']') {
-        // /^\[([^\]]+)\]:(\d+)(?::([^:]*)(?::(.*))?)?$/
         let rest = raw.strip_prefix('[')?;
         let close = rest.find(']')?;
         let inner = &rest[..close];
@@ -470,7 +426,6 @@ pub fn parse_socks5_line(line: &str, default_scheme: &str) -> Option<ParsedProxy
     }
     let before_last_colon = match raw.rfind(':') {
         Some(i) => &raw[..i],
-        // slice(0, -1): everything but the last UTF-16 unit; a colon-less string is never IPv6.
         None => "",
     };
     if ip_family(&raw) == 6 || ip_family(before_last_colon) == 6 {
@@ -521,7 +476,6 @@ fn split_host_port(s: &str) -> Option<(&str, &str)> {
     let (head, port) = s.split_at(s.len() - digits);
     let host = head.strip_suffix(':')?;
     if host.starts_with('[') {
-        // \[[^\]]+\] — exactly one bracket pair, non-empty inside.
         let inner = host.strip_prefix('[')?.strip_suffix(']')?;
         if inner.is_empty() || inner.contains(']') {
             return None;
@@ -534,7 +488,6 @@ fn split_host_port(s: &str) -> Option<(&str, &str)> {
     Some((host, port))
 }
 
-/// `isRemoteSocksProbeRow(proxy)`: a SOCKS row on a public host (greeting-only probe).
 pub fn is_remote_socks_probe_row(row: &JsObject) -> bool {
     let v = JsValue::Object(row.clone());
     if is_local_egress_proxy(Some(&v)) || row.get("scheme") == Some(&JsValue::from("http")) {
@@ -544,14 +497,12 @@ pub fn is_remote_socks_probe_row(row: &JsObject) -> bool {
     !host.is_empty() && !is_local_forwarder_host(&host)
 }
 
-/// `bootStormShaped(error)`: `/^(?:[a-z_]+_)?timeout(?:：|$)/`.
 pub fn boot_storm_shaped(error: &str) -> bool {
     let b = error.as_bytes();
     let run = b
         .iter()
         .take_while(|c| c.is_ascii_lowercase() || **c == b'_')
         .count();
-    // Prefix length k: 0, or ≥ 2 characters of [a-z_] ending in '_'.
     (0..=run).any(|k| {
         (k == 0 || (k >= 2 && b[k - 1] == b'_'))
             && error[k..].starts_with("timeout")
@@ -559,7 +510,6 @@ pub fn boot_storm_shaped(error: &str) -> bool {
     })
 }
 
-/// `normalizeLatencyValue(value)`.
 pub fn normalize_latency_value(v: Option<&JsValue>) -> JsValue {
     match v {
         None | Some(JsValue::Null) => JsValue::Null,
@@ -575,7 +525,6 @@ pub fn normalize_latency_value(v: Option<&JsValue>) -> JsValue {
     }
 }
 
-/// `Math.round` (ties toward +∞).
 fn js_round(n: f64) -> f64 {
     (n + 0.5).floor()
 }
@@ -595,7 +544,6 @@ const LATENCY_ERROR_CODES: [&str; 12] = [
     "unknown_error",
 ];
 
-/// `sanitizeLatencyError(value)` (`vm/proxy-latency.mjs:51`).
 pub fn sanitize_latency_error(v: Option<&JsValue>) -> JsValue {
     match v {
         None | Some(JsValue::Null) => JsValue::Null,
@@ -611,7 +559,6 @@ pub fn sanitize_latency_error(v: Option<&JsValue>) -> JsValue {
     }
 }
 
-/// `hydrateProxy(row)` on load: normalised host, `bound_vm_ids` array + first id.
 pub fn hydrate_row(row: &JsObject) -> JsObject {
     let mut out = row.clone();
     let ids = bound_vm_ids_of(row);
@@ -634,7 +581,6 @@ pub fn hydrate_row(row: &JsObject) -> JsObject {
     out
 }
 
-/// `normalizeOwnerId(id)`.
 pub fn normalize_owner_id(v: Option<&JsValue>) -> JsValue {
     let s = trimmed(v);
     if s.is_empty() {
@@ -644,10 +590,6 @@ pub fn normalize_owner_id(v: Option<&JsValue>) -> JsValue {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Probe verdicts
-
-/// `result.scope` of a probe (`probeOne` / `_probeRow`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeScope {
     Policy,
@@ -674,8 +616,6 @@ impl ProbeScope {
     }
 }
 
-/// One probe outcome as `_applyProbeResultInner` reads it. Latency fields stay
-/// JS values so the row gets exactly what Node would store.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProbeResult {
     pub ok: bool,
@@ -710,7 +650,6 @@ impl ProbeResult {
         }
     }
 
-    /// From the JSON shape `probeOne` returns.
     pub fn from_js(v: &JsValue) -> Option<Self> {
         let scope = ProbeScope::parse(&str_or_empty(v.get("scope")))?;
         let f = |k: &str| v.get(k).cloned().unwrap_or(JsValue::Null);
@@ -730,9 +669,6 @@ impl ProbeResult {
     }
 }
 
-/// Schedule-hold side effects of a verdict (`onDisableVm` / `onEnableVm` →
-/// `reconcileProxyScheduleHold`). They put or lift a `proxy_cooldown` hold;
-/// they never touch `vm.proxy`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cascade {
     Disable {
@@ -747,31 +683,19 @@ pub enum Cascade {
     },
 }
 
-/// Options of `_applyProbeResultInner`.
 #[derive(Clone, Debug, Default)]
 pub struct ApplyOpts {
-    /// `cascade` (default true; runtime failures pass false).
     pub no_cascade: bool,
-    /// `vmIds`: the site this verdict belongs to; `None` = every bound slot.
     pub vm_ids: Option<Vec<String>>,
 }
 
-/// `usesHostEgress(vmId, proxyId)`.
 pub type UsesHostEgress = Box<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
-// ---------------------------------------------------------------------------
-// The pool
-
-/// Result of `importParsed`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImportResult {
-    /// New rows, in insertion order.
     pub added: Vec<JsObject>,
-    /// Every skipped record (`skip_details` is the first 20).
     pub skipped: Vec<JsObject>,
-    /// Ids of the rows the duplicate records matched (by the dedup key, credentials included).
     pub matched_ids: Vec<String>,
-    /// Rows this import put on the `degraded_pool_ids` list (`extra.degradedPool`).
     pub degraded_pool_added: usize,
 }
 
@@ -781,25 +705,20 @@ impl ImportResult {
     }
 }
 
-/// One record handed to [`Pool::import_parsed`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum ImportRecord {
     Parsed(ParsedProxy),
-    /// `{ __invalid: label }`.
     Invalid(String),
 }
 
-/// Result of [`Pool::update`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct UpdateOutcome {
     pub row: JsObject,
-    /// Host/port/scheme/credentials changed: every bound slot's exit changed with it.
     pub connection_changed: bool,
     pub domain_forward_changed: bool,
     pub dns_disable_svcb_https_changed: bool,
 }
 
-/// Errors of the operator operations (Node's `{ ok: false, error }` codes).
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum PoolError {
     #[error("{code}")]
@@ -824,22 +743,15 @@ impl PoolError {
     }
 }
 
-/// The working set of `ProxyPool`: rows with their binding semantics
-/// ([`ProxyPool`]) plus the full `proxy_pool_config`.
 pub struct Pool {
     pub pool: ProxyPool,
     pub config: JsObject,
-    /// `_bootAt` — the process start the boot grace is measured from.
     pub boot_at_ms: i64,
-    /// `uid('px')` (`px-` + 8 hex).
     pub new_id: Box<dyn FnMut() -> String + Send + Sync>,
     pub uses_host_egress: UsesHostEgress,
-    /// Row identity per id ([`Pool::row_identity`]); assigned on first use. Public only so a
-    /// struct literal can start it empty (`Default::default()`); never edit it directly.
     pub identities: std::collections::HashMap<String, u64>,
 }
 
-/// Process-wide source of row identities (a reload never reuses one).
 static NEXT_ROW_IDENTITY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn next_row_identity() -> u64 {
@@ -855,7 +767,6 @@ fn default_new_id() -> String {
 }
 
 impl Pool {
-    /// `load()`: `{ ...DEFAULT_CONFIG, ...stored }` and hydrated rows.
     pub fn load(rows: &[JsObject], stored_config: Option<&JsObject>, boot_at_ms: i64) -> Self {
         let mut config = default_pool_config();
         if let Some(c) = stored_config {
@@ -878,12 +789,8 @@ impl Pool {
         &self.pool.rows
     }
 
-    /// Identity of the row `id` as Node's probe sees it (`this.state.proxies.includes(proxy)`):
-    /// Node replaces the row *object* on `setEnabled`, on a connection `update` and on `load`, and
-    /// drops it on `remove`; a probe result from before such an operator action must not undo it.
-    /// The probe loop captures this before its network I/O and drops its verdict when it changed
-    /// (vm2-proxyprobe `stillCurrent`). `None` = no such row. A reload ([`Pool::load`]) starts a
-    /// fresh map, and identities are never reused within the process.
+    /// Monotonic per-process row identity, rotated on `set_enabled`/connection-update/reload
+    /// so stale in-flight probe results are dropped instead of undoing operator actions.
     pub fn row_identity(&mut self, id: &str) -> Option<u64> {
         self.index_of(id)?;
         Some(
@@ -894,7 +801,6 @@ impl Pool {
         )
     }
 
-    /// The row object was replaced (Node: `{ ...p }` / `updated`).
     fn replace_identity(&mut self, id: &str) {
         self.identities.insert(id.to_string(), next_row_identity());
     }
@@ -918,7 +824,6 @@ impl Pool {
             .position(|r| r.get("id") == Some(&JsValue::from(id)))
     }
 
-    /// `startScheduler` interval: `probe_interval_min || 10` minutes; `None` when probing is off.
     pub fn probe_interval_ms(&self) -> Option<i64> {
         if !self.config.get("enabled").is_some_and(JsValue::truthy) {
             return None;
@@ -932,13 +837,7 @@ impl Pool {
         Some((m * 60_000.0) as i64)
     }
 
-    // -- import ------------------------------------------------------------
-
-    /// `importLines(text, extra)`. `extra` is the route's object (`defaultScheme`,
-    /// `fields`/`proxies`/`entries`, `host`, `port`, `username`, `password`, `ownerUserId`,
-    /// `degradedPool`: put the new and the matched rows on the `degraded_pool_ids` list).
     pub fn import_lines(&mut self, text: &str, extra: &JsObject) -> ImportResult {
-        // proxyScheme(undefined) is 'socks5'; an invalid value falls back to SOCKS5.
         let default_scheme = proxy_scheme(extra.get("defaultScheme")).unwrap_or("socks5");
         let mut parsed: Vec<ImportRecord> = Vec::new();
         for line in split_lines(text) {
@@ -987,7 +886,6 @@ impl Pool {
                         )),
                     });
                 }
-                // Arrays are objects to `typeof`, and have no host/port.
                 JsValue::Array(_) => parsed.push(ImportRecord::Invalid(":".into())),
                 _ => {}
             }
@@ -1026,7 +924,6 @@ impl Pool {
         out
     }
 
-    /// Put non-local rows on the `degraded_pool_ids` list; returns how many were not on it yet.
     fn add_degraded_pool_ids(&mut self, ids: &[String]) -> usize {
         let mut list = degraded_pool_ids_of(&self.config);
         let before = list.len();
@@ -1047,7 +944,6 @@ impl Pool {
         added
     }
 
-    /// Whether a degraded slot may be switched to `id` under the list as it is now.
     pub fn allows_degraded_switch(&self, id: &str) -> bool {
         let list = degraded_pool_ids_of(&self.config);
         list.is_empty() || list.iter().any(|x| x == id)
@@ -1060,9 +956,7 @@ impl Pool {
         );
     }
 
-    /// The list after `patch`, `None` when the patch leaves it alone. `degraded_pool_ids`
-    /// replaces it; `degraded_pool_remove`, then `degraded_pool_add`, edit the list as it is
-    /// now, so two administrators keep each other's changes.
+    /// Applies remove then add on top of current/replaced list so concurrent admins do not clobber edits.
     fn patched_degraded_pool(&self, patch: &JsObject) -> Result<Option<Vec<String>>, PoolError> {
         let get = |key: &str| patch.get(key).filter(|v| !is_nullish(Some(v)));
         let replace = get("degraded_pool_ids");
@@ -1089,8 +983,6 @@ impl Pool {
         Ok(Some(ids))
     }
 
-    /// Ids to put on the list: trimmed, without blanks and repeats. A new id must name a
-    /// non-local row; an id already on the list stays valid after its row was deleted.
     fn parse_degraded_pool_ids(&self, value: &JsValue) -> Result<Vec<String>, PoolError> {
         let current = degraded_pool_ids_of(&self.config);
         let ids = parse_id_list(value)?;
@@ -1112,15 +1004,12 @@ impl Pool {
         Ok(ids)
     }
 
-    /// `importParsed(records, { ownerUserId })`. New rows only; existing rows and
-    /// every binding are untouched.
     pub fn import_parsed(
         &mut self,
         records: &[ImportRecord],
         owner: Option<&JsValue>,
     ) -> ImportResult {
         let mut out = ImportResult::default();
-        // Dedup key -> id of the first row that has it.
         let mut existing: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         for r in &self.pool.rows {
@@ -1188,8 +1077,6 @@ impl Pool {
         out
     }
 
-    /// `ensureSocks(fields, { ownerUserId, label })`: the row with these
-    /// credentials, created when absent (same credentials never get a second id).
     pub fn ensure_socks(
         &mut self,
         fields: &JsObject,
@@ -1218,9 +1105,6 @@ impl Pool {
         Ok((true, self.pool.rows[idx].clone()))
     }
 
-    // -- operator edits ----------------------------------------------------
-
-    /// Manual disable has no probe error. The controller applies holds from the slot records.
     pub fn set_enabled(&mut self, proxy_id: &str, on: bool) -> Result<JsObject, PoolError> {
         let idx = self
             .index_of(proxy_id)
@@ -1238,8 +1122,6 @@ impl Pool {
         Ok(row.clone())
     }
 
-    /// `remove(proxyId)`: the row goes; the slots that listed it keep their
-    /// `vm.proxy` (Rust: they now boot to `proxy_unavailable`, see `exit_control`).
     pub fn remove(&mut self, proxy_id: &str) -> Result<JsObject, PoolError> {
         let idx = self
             .index_of(proxy_id)
@@ -1248,9 +1130,6 @@ impl Pool {
         Ok(self.pool.rows.remove(idx))
     }
 
-    /// `update(proxyId, patch)` — `PUT /proxies/:id`. Only keys present in
-    /// `patch` are touched; a connection change keeps the id (and the bindings)
-    /// but changes where every bound slot leaves from.
     pub fn update(&mut self, proxy_id: &str, patch: &JsObject) -> Result<UpdateOutcome, PoolError> {
         let idx = self
             .index_of(proxy_id)
@@ -1391,7 +1270,6 @@ impl Pool {
         })
     }
 
-    /// `_applyDnsDisableSvcbHttps(value)`: the flipped ids and the eligible count.
     pub fn apply_dns_disable_svcb_https(&mut self, value: bool) -> (Vec<String>, usize) {
         let mut changed = Vec::new();
         let mut eligible = 0;
@@ -1410,8 +1288,7 @@ impl Pool {
         (changed, eligible)
     }
 
-    /// `updateConfig(patch)`. Returns the ids whose SVCB switch flipped. Like Node,
-    /// a validation error after an earlier key was applied leaves that key applied.
+    /// Applies keys sequentially; a later validation error leaves earlier valid keys applied.
     pub fn update_config(&mut self, patch: &JsObject) -> Result<Vec<String>, PoolError> {
         let present = |k: &str| !is_nullish(patch.get(k));
         let with_range = |code: &str, min: f64, max: f64| {
@@ -1518,9 +1395,6 @@ impl Pool {
         Ok(changed)
     }
 
-    // -- probe verdicts ----------------------------------------------------
-
-    /// `_bootGraceActive(now)`.
     pub fn boot_grace_active(&self, now_ms: i64) -> bool {
         let min = js_number(self.config.get("boot_grace_min"));
         if !min.is_finite() || min <= 0.0 {
@@ -1529,8 +1403,6 @@ impl Pool {
         ((now_ms - self.boot_at_ms) as f64) < min * 60_000.0
     }
 
-    /// Rows `probeAll({ onlyEnabled })` measures: not policy-blocked, and enabled
-    /// or recoverable (`fail`, or `dead` by a probe — never an operator disable).
     pub fn probe_candidates(&self, only_enabled: bool) -> Vec<String> {
         let v6 = self.ipv6_enabled();
         self.pool
@@ -1552,8 +1424,6 @@ impl Pool {
             .collect()
     }
 
-    /// `probeAll` order: local / forwarder rows first, then remote SOCKS rows
-    /// (Node staggers the latter 400 ms apart).
     pub fn probe_order(&self, only_enabled: bool) -> Vec<String> {
         let ids = self.probe_candidates(only_enabled);
         let remote = |id: &String| self.pool.row(id).is_some_and(is_remote_socks_probe_row);
@@ -1570,8 +1440,6 @@ impl Pool {
             .collect()
     }
 
-    /// `_applyProbeResultInner(p, result, { cascade, vmIds })` at `now_ms`.
-    /// Changes only the row's own health columns; returns the schedule-hold side effects.
     pub fn apply_probe_result(
         &mut self,
         proxy_id: &str,
@@ -1723,7 +1591,6 @@ impl Pool {
 }
 
 fn split_lines(text: &str) -> impl Iterator<Item = &str> {
-    // String(text).split(/\r?\n/)
     text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l))
 }
 
@@ -1731,7 +1598,6 @@ fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-/// `s.slice(0, n)` in UTF-16 units (a split surrogate pair is dropped whole).
 fn utf16_prefix(s: &str, n: usize) -> String {
     let mut used = 0;
     let mut out = String::new();
@@ -1749,7 +1615,6 @@ fn or_number(n: f64, fallback: f64) -> f64 {
     if n == 0.0 || n.is_nan() { fallback } else { n }
 }
 
-/// `Math.max(a, b)` (NaN-propagating).
 fn js_max(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         f64::NAN
@@ -1758,16 +1623,13 @@ fn js_max(a: f64, b: f64) -> f64 {
     }
 }
 
-/// Older clients read these aliases. Only `bind_limit` is writable.
 fn set_bind_limit(config: &mut JsObject, limit: f64) {
     config.set("bind_limit", limit);
     config.set("bind_limit_codex", limit);
     config.set("bind_limit_gemini", limit);
 }
 
-/// `proxy_pool_config.degraded_pool_ids`: the only rows a degraded account may be switched to,
-/// kept out of auto-allocation. Empty (or missing) = no dedicated rows, the whole pool is used.
-/// Ids of deleted rows stay on the list, so losing the last row never reopens the whole pool.
+/// Keep deleted row ids listed so losing the last row never reopens the whole pool.
 pub fn degraded_pool_ids_of(config: &JsObject) -> Vec<String> {
     match config.get("degraded_pool_ids") {
         Some(JsValue::Array(items)) => id_list(items),
@@ -1775,7 +1637,6 @@ pub fn degraded_pool_ids_of(config: &JsObject) -> Vec<String> {
     }
 }
 
-/// A `degraded_pool_*` patch value: an array of strings.
 fn parse_id_list(value: &JsValue) -> Result<Vec<String>, PoolError> {
     match value {
         JsValue::Array(items) if items.iter().all(|v| matches!(v, JsValue::String(_))) => {
@@ -1785,7 +1646,6 @@ fn parse_id_list(value: &JsValue) -> Result<Vec<String>, PoolError> {
     }
 }
 
-/// The string items, trimmed, without blanks and repeats, in order.
 fn id_list(items: &[JsValue]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for id in items.iter().filter_map(JsValue::as_str).map(js_trim) {
@@ -1796,7 +1656,6 @@ fn id_list(items: &[JsValue]) -> Vec<String> {
     out
 }
 
-/// The binding-relevant subset of `proxy_pool_config`.
 pub fn pool_config_of(config: &JsObject) -> PoolConfig {
     PoolConfig {
         bind_limit: config.get("bind_limit").cloned().unwrap_or(JsValue::Null),
@@ -1805,7 +1664,6 @@ pub fn pool_config_of(config: &JsObject) -> PoolConfig {
     }
 }
 
-/// `bindLimit()` of a config object.
 pub fn bind_limit_of(config: &JsObject) -> f64 {
     clamp_bind_limit(
         config.get("bind_limit").unwrap_or(&JsValue::Null),

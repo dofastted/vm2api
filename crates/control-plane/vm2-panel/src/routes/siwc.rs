@@ -1,5 +1,3 @@
-//! Route table for the SIWC risk terms and consent state.
-
 use super::spec::*;
 
 pub const ROUTES: &[RouteSpec] = &[

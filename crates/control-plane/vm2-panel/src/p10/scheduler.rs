@@ -1,14 +1,3 @@
-//! `POST /api/panel/scheduler/explain` and `POST /api/panel/scheduler/nodes/:id/unrest`
-//! (scheduler-pools-routes.mjs:2032-2350 + `sendSchedulerError` :1431-1448,
-//! scheduler-runtime.mjs:349-412 `parseNodeKey` / `inferModelFamily` / `resolveVirtualPoolId`,
-//! :580-627 `formatSchedulerError`, resource-owner.mjs:122 `ownerScopeFromApiKey`).
-//!
-//! The dispatch simulation, the pool access resolution and the node un-rest are the embedded
-//! scheduler's / data plane's ([`super::SchedulerControl`]); without it both routes answer Node's
-//! "runtime missing" 503. The panel validates the request, resolves the API key, builds the live
-//! context and shapes the answer (node names / slot codes / e-mails, order, exclusions, session
-//! gate, affinity, prompt policy) exactly like Node.
-
 use super::pools::{LiveCtx, build_live_ctx};
 use super::{P10Deps, SchedulerFailure};
 use crate::body::read_json_body_or_empty;
@@ -37,7 +26,6 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     ]
 }
 
-/// `sendSchedulerError(res, err, fallbackCode)` over `formatSchedulerError(err)`.
 pub fn scheduler_error(err: &SchedulerFailure, fallback: &str) -> Response {
     let (status, code, message, retry, explain) = match err {
         SchedulerFailure::Unavailable(message) => (
@@ -100,7 +88,6 @@ fn runtime_missing() -> Response {
     )
 }
 
-/// `parseNodeKey(nodeKey)` → `(node_type, node_id)`.
 pub fn parse_node_key(raw: &str) -> Option<(String, String)> {
     let raw = js_trim(raw);
     let idx = raw.find(':')?;
@@ -113,7 +100,6 @@ pub fn parse_node_key(raw: &str) -> Option<(String, String)> {
     ))
 }
 
-/// `inferModelFamily(model, protocol)`.
 pub fn infer_model_family(model: &str, protocol: &str) -> &'static str {
     let lower = js_trim(model).to_lowercase();
     let m = lower.strip_prefix("models/").unwrap_or(&lower);
@@ -155,7 +141,6 @@ pub fn infer_model_family(model: &str, protocol: &str) -> &'static str {
     "other"
 }
 
-/// `resolveVirtualPoolId({ modelFamily, provider })`.
 pub fn resolve_virtual_pool_id(model_family: &str, provider: &str) -> &'static str {
     match js_trim(provider).to_lowercase().as_str() {
         "anthropic" | "claude" => return "__virtual_claude__",
@@ -172,7 +157,6 @@ pub fn resolve_virtual_pool_id(model_family: &str, provider: &str) -> &'static s
     }
 }
 
-/// `ownerScopeFromApiKey(record, { apiKeyKind })` (no owner role passed by the route).
 pub fn owner_scope(record: Option<&Value>, kind: &str) -> Value {
     let platform = json!({ "type": "platform" });
     if kind == "master" {
@@ -195,14 +179,12 @@ pub fn owner_scope(record: Option<&Value>, kind: &str) -> Value {
     }
 }
 
-/// `String(x).trim()` of a truthy body field (`body?.x ? String(body.x).trim() : fallback`).
 fn opt_trim(body: &Value, k: &str) -> Option<String> {
     body.get(k)
         .filter(|v| truthy(v))
         .map(|v| js_trim(&to_js_string(v)).to_owned())
 }
 
-/// `nodeMetaOf(nodeKey)` → `{ name, slot_code, email }`.
 fn node_meta(ctx: &LiveCtx, nk: &Value) -> (Value, Value, Value) {
     let raw = if nk.is_null() {
         String::new()
@@ -306,7 +288,6 @@ fn empty_explain(origin: Value, code: Value, message: Value) -> Response {
     )
 }
 
-/// `POST /api/panel/scheduler/explain` (body ≤ 64 KiB, unreadable → `{}`).
 async fn explain(State(state): State<PanelState>, body: Body) -> Response {
     let Some((p7, d)) = deps2(&state) else {
         return crate::response::internal_error();
@@ -427,7 +408,6 @@ async fn explain(State(state): State<PanelState>, body: Body) -> Response {
         .filter(|v| truthy(v))
         .cloned()
         .unwrap_or(json!({}));
-    // `slotRegistry.resolveSlotIdentity(id)` for every node the answer names.
     let mut ctx = ctx;
     let mut ids: Vec<String> = Vec::new();
     let named = rust
@@ -734,7 +714,6 @@ async fn explain(State(state): State<PanelState>, body: Body) -> Response {
     json(StatusCode::OK, &ok(payload))
 }
 
-/// `POST /api/panel/scheduler/nodes/:nodeKey/unrest` (`{ model_scope? }`, 16 KiB).
 async fn unrest(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,

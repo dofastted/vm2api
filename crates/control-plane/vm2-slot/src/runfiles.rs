@@ -1,28 +1,5 @@
-//! `run/worker.json`, `run/kernel.json`, `run/internal.token` (compat point 3).
-//!
-//! Ports of `writeWorkerFiles` (`vm/vm-runtime.mjs:1109-1209`),
-//! `writeKernelConfig` / `writeKernelJsonAtomically` / `kernelConfigText`
-//! (`transport/rust-kernel-supervisor.mjs:1434-1823`) and
-//! `replaceSlotOwnedFile` / `chownSlotRuntimeFile`
-//! (`oauth/oauth-credentials.mjs:718-751`).
-//!
-//! Byte contract:
-//! * body = `JSON.stringify(config, null, 2) + "\n"`, keys in the exact order
-//!   below (any reordering makes every slot look changed → sync/restart);
-//! * worker.json / kernel.json are only rewritten when the bytes differ
-//!   (otherwise only the owner is corrected); internal.token is always
-//!   rewritten (`<64 hex>\n`, same value);
-//! * every write is `<file>.<pid>.<Date.now()>.tmp` (mode 0600) → chown →
-//!   rename; afterwards files are `0600` (root) / `0640` (non-root), the token
-//!   always `0600`, the run dir `0700` (root) / `02770` (non-root);
-//! * owner = slot uid:gid as root, `-1:<our gid>` otherwise ([`crate::owner`]).
-//!
-//! What is *not* here: the routing/policy resolvers that pick the values
-//! (`resolveSlotClaude`, `buildNativeTelemetry`, `wrapSlotCount`,
-//! `resolveSlotPersonaPreset`, cache TTL / thinking / effort tables, …). They
-//! are inputs ([`KernelConfigInput`]) — this module guarantees that the same
-//! resolved values produce the same bytes, in the same order, under the same
-//! conditions as Node.
+//! Key order is significant (reordering triggers spurious sync/restart);
+//! `worker.json`/`kernel.json` rewrite only on byte diff, while `internal.token` always rewrites.
 
 use std::fs;
 use std::io::Write as _;
@@ -43,7 +20,6 @@ pub const NATIVE_MULTISESSION_PROFILE: &str = "native_multisession";
 pub const CUSTOM_OS_PROFILES_DIR: &str = "/opt/kin/store/profiles";
 pub const CUSTOM_OS_BRIDGE_TMPFS_DIR: &str = "/run/kin/bridge";
 
-/// `kernelConfigText` / worker body: pretty JSON plus a trailing newline.
 pub fn config_text(config: &JsObject) -> String {
     let mut s = jsjson::stringify_pretty(&JsValue::Object(config.clone()));
     s.push('\n');
@@ -60,35 +36,23 @@ pub enum RunFilesError {
     Io(#[from] std::io::Error),
 }
 
-/// Node-side paths of a cluster/native node slot (`slotHost(vm).slotPaths(vm)`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodePaths {
     pub run: String,
     pub claude: String,
 }
 
-// ---------------------------------------------------------------------------
-// worker.json
-
-/// Inputs of `writeWorkerFiles` that come from outside the record.
 #[derive(Clone, Debug)]
 pub struct WorkerConfigInput {
-    /// `transparent` option (`None` = derive from networks).
     pub transparent: Option<bool>,
-    /// `inspectContainer(kin-<id>).networkMode` (driver supplies; `None` when absent).
     pub live_network_mode: Option<String>,
     pub node_paths: Option<NodePaths>,
-    /// `streamIdleTimeoutMs(routing)`.
     pub idle_timeout_ms: f64,
-    /// `maxRequestBytes(routing)`.
     pub max_request_bytes: f64,
-    /// `profileForPreset(resolveSlotPersonaPreset(vm, routing)).cliVersion`.
     pub cli_version: JsValue,
-    /// `proxy_pool_config.ipv6_enabled`.
     pub ipv6_enabled: bool,
 }
 
-/// The decided egress of a slot for its worker/kernel configs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerEgress {
     pub on_egress: bool,
@@ -100,7 +64,6 @@ fn proxy_required_flag(vm: &JsValue) -> bool {
     vm.get("proxy_required") != Some(&JsValue::Bool(false))
 }
 
-/// `vmWantsOuterSocks(vm)`.
 pub fn vm_wants_outer_socks(vm: &JsValue) -> bool {
     let proxy = vm.get("proxy");
     if is_local_egress_proxy(proxy) {
@@ -113,7 +76,6 @@ pub fn vm_wants_outer_socks(vm: &JsValue) -> bool {
         })
 }
 
-/// `workerProxyUrl(vm)`.
 pub fn worker_proxy_url(vm: &JsValue, ipv6_enabled: bool) -> Result<Option<String>, ProxyUrlError> {
     if !vm_wants_outer_socks(vm) {
         return Ok(None);
@@ -122,8 +84,6 @@ pub fn worker_proxy_url(vm: &JsValue, ipv6_enabled: bool) -> Result<Option<Strin
     Ok((!url.is_empty()).then_some(url))
 }
 
-/// Egress decision of `writeWorkerFiles` (lines 1134-1140), including the
-/// `assertProxyAllowed` gate at the top of the function.
 pub fn decide_worker_egress(
     vm: &JsValue,
     input: &WorkerConfigInput,
@@ -152,7 +112,6 @@ pub fn decide_worker_egress(
     })
 }
 
-/// The worker.json object (`workerConfig`, vm-runtime.mjs:1144-1169).
 pub fn build_worker_config(
     vm: &JsValue,
     token: &str,
@@ -221,61 +180,38 @@ pub fn build_worker_config(
     c
 }
 
-// ---------------------------------------------------------------------------
-// kernel.json
-
-/// Shared-memory profile emitted by the CRAG v2 block.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShmBlock {
-    /// Any other (or no) profile: nothing is emitted.
     None,
-    /// `native_multisession` + `memory_high_mib`.
     NativeMultisession { memory_high_mib: JsValue },
-    /// `co_located_256m`.
     CoLocated,
 }
 
-/// How the CRAG v2 block rebuilds `telemetry` (rust-kernel-supervisor.mjs:1734-1766).
 #[derive(Clone, Debug, PartialEq)]
 pub enum TelemetryIdentity {
-    /// Telemetry disabled by seed policy, or a custom-erofs node guest: untouched.
     Untouched,
-    /// A KVM node guest without a profile: `enabled` only, the kernel probes the identity.
     GuestOwn,
-    /// 3-OS profile emitted: drop `dmi_dir`, `enabled: true`, identity from the profile.
     FromProfile(JsObject),
-    /// Legacy workstation identity: `enabled`, `dmi_dir: /etc/kin-dmi`, six workstation fields.
     Workstation(JsObject),
 }
 
-/// Values only present on a CRAG v2 kernel (`dataplane === 'crag'` and kernel version v2).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CragV2Block {
-    /// `telemetryAuditRetentionDays(routing, projectRoot)`.
     pub audit_retention_days: JsValue,
-    /// `requestedCragSessionSlots(target, routing, kernelRouting)` before the min().
     pub requested_session_slots: f64,
     pub prewarm_enabled: bool,
     pub shm: ShmBlock,
-    /// `normalizeModeBBuilderProfile(...)`.
     pub mode_b_builder_profile: String,
-    /// `supportsModeBAdaptiveBuildersKernel(...)`.
     pub kernel_supports_mode_b_adaptive: bool,
-    /// `normalizeModeBMaxBuilders(...)` (`None` = null).
     pub mode_b_max_builders: Option<f64>,
-    /// `(wire_profile_readonly_dir, bridge_socket_dir)` when the slot runs a custom OS.
     pub custom_os: Option<(String, String)>,
-    /// `Some(listen_vsock_port)` on a custom-erofs KVM slot.
     pub custom_kvm: Option<Option<f64>>,
     pub telemetry_identity: TelemetryIdentity,
-    /// True when the target CRAG kernel advertises `crag_native_tui_telemetry_v1` or
-    /// `crag_shm_inmem_telemetry_v1`: omit `upload_interval_seconds` from `kernel.json.telemetry`
-    /// so native CC (companion PTY or single-PID SHM in-memory) keeps its natural ~10s +
-    /// GrowthBook cadence instead of a 600s batch override.
+    /// Omit `upload_interval_seconds` when the CRAG kernel advertises native TUI/SHM telemetry
+    /// so native CC keeps its natural cadence instead of a 600s batch override.
     pub native_tui_telemetry: bool,
 }
 
-/// Resolved inputs of `writeKernelConfig`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KernelConfigInput {
     pub vm_id: JsValue,
@@ -299,20 +235,15 @@ pub struct KernelConfigInput {
     pub cch_enabled: bool,
     pub auto_compact_window: JsValue,
     pub model_effort: JsValue,
-    /// `buildNativeTelemetry(...)`; `None` on native nodes (and Codex).
     pub telemetry: Option<JsObject>,
     pub crag_v2: Option<CragV2Block>,
-    /// `(toPublicSlotMachineProfile(profile), buildTelemetryIdentityFromProfile(profile))`
-    /// when `emitMachineProfileToKernel`.
     pub machine_profile: Option<(JsObject, JsObject)>,
-    /// `""` = omitted.
     pub timezone: String,
     pub locale: String,
     pub anthropic_base_url: String,
     pub oauth_token_url: String,
 }
 
-/// `normalizeAutoCompactWindow` (rust-kernel-supervisor.mjs:105).
 pub fn normalize_auto_compact_window(value: &JsValue) -> JsValue {
     let n = match value {
         JsValue::Number(n) => *n,
@@ -328,7 +259,6 @@ pub fn normalize_auto_compact_window(value: &JsValue) -> JsValue {
     }
 }
 
-/// The kernel.json object, built in Node's exact mutation order.
 pub fn build_kernel_config(i: &KernelConfigInput) -> JsObject {
     let mut c = JsObject::new();
     c.set("vm_id", i.vm_id.clone());
@@ -378,7 +308,7 @@ pub fn build_kernel_config(i: &KernelConfigInput) -> JsObject {
             }
             t.set("audit_retention_days", v2.audit_retention_days.clone());
         }
-        // Math.min propagates NaN (f64::min does not).
+        // Propagate NaN like JS `Math.min` (`f64::min` suppresses NaN).
         let (a, b) = (v2.requested_session_slots, i.slots_per_worker);
         c.set(
             "session_slots",
@@ -466,7 +396,6 @@ pub fn build_kernel_config(i: &KernelConfigInput) -> JsObject {
                         "terminal",
                         "package_managers",
                     ] {
-                        // A missing workstation field is `undefined` in Node and dropped by JSON.stringify.
                         if let Some(v) = ws.get(key) {
                             id.set(key, v.clone());
                         }
@@ -510,7 +439,6 @@ pub fn build_kernel_config(i: &KernelConfigInput) -> JsObject {
     c
 }
 
-/// `sessionPolicyChanged` of writeKernelConfig's result (when the file changed).
 pub fn session_policy_changed(previous: &JsObject, config: &JsObject) -> bool {
     let undef_or = |o: &JsObject, k: &str| o.get(k).cloned();
     let s = |o: &JsObject, k: &str, d: &str| match o.get(k) {
@@ -530,7 +458,6 @@ pub fn session_policy_changed(previous: &JsObject, config: &JsObject) -> bool {
             || nn(previous, "mode_b_max_builders") != nn(config, "mode_b_max_builders"))
 }
 
-/// `socket_path` / `credential_path` of kernel.json (lines 1610-1617).
 pub fn kernel_paths(
     vm: &JsValue,
     node_paths: Option<&NodePaths>,
@@ -553,10 +480,6 @@ pub fn kernel_paths(
     }
 }
 
-// ---------------------------------------------------------------------------
-// File operations
-
-/// Privilege context of the control plane (`process.getuid() === 0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Privilege {
     pub root: bool,
@@ -584,7 +507,6 @@ fn chown_opt(path: &str, ids: (Option<u32>, Option<u32>)) -> std::io::Result<()>
     std::os::unix::fs::chown(path, ids.0, ids.1)
 }
 
-/// `replaceSlotOwnedFile(filePath, body, vm)`.
 pub fn replace_slot_owned_file(
     path: &str,
     body: &str,
@@ -610,7 +532,6 @@ pub fn replace_slot_owned_file(
     res
 }
 
-/// `chownSlotRuntimeFile(filePath, vm)` — only when the owner differs; best effort.
 pub fn chown_slot_runtime_file(path: &str, owner: FileOwner) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     let (uid, gid) = owner.chown_ids();
@@ -623,7 +544,6 @@ pub fn chown_slot_runtime_file(path: &str, owner: FileOwner) -> bool {
     chown_opt(path, (uid, gid)).is_ok()
 }
 
-/// `writeKernelJsonAtomically` (also the worker.json rule): write when the bytes differ.
 pub fn write_config_if_changed(
     path: &str,
     body: &str,
@@ -638,7 +558,6 @@ pub fn write_config_if_changed(
     Ok(true)
 }
 
-/// `mkdirSync(runDir, { recursive, mode }) + chmod + chown` (both writers).
 pub fn ensure_run_dir(
     run_dir: &str,
     owner: FileOwner,
@@ -738,8 +657,6 @@ mod stage3_telemetry_cadence_tests {
             Some(&caps_without)
         ));
 
-        // Companion PTY native TUI telemetry kernel omits forced 600s `upload_interval_seconds`
-        // while keeping `audit_retention_days`, `enabled`, `proxy_url`, and `identity` intact.
         let cfg_native = build_kernel_config(&sample_kernel_input(true));
         let tel_native = cfg_native
             .get("telemetry")
@@ -756,7 +673,6 @@ mod stage3_telemetry_cadence_tests {
         assert_eq!(tel_native.get("enabled"), Some(&JsValue::Bool(true)));
         assert!(tel_native.get("identity").is_some());
 
-        // Legacy CRAG v2 kernel retains exact 600s `upload_interval_seconds`.
         let cfg_legacy = build_kernel_config(&sample_kernel_input(false));
         let tel_legacy = cfg_legacy
             .get("telemetry")
@@ -771,8 +687,6 @@ mod stage3_telemetry_cadence_tests {
             Some(&JsValue::from(7.0))
         );
 
-        // Newer manifest without `crag_native_tui_telemetry_v1` MUST NOT be overridden by stale
-        // persisted capabilities on the target VM record!
         let mut stale_worker = JsObject::new();
         stale_worker.set("capabilities", caps_with.clone());
         let target_with_stale = JsValue::Object(
@@ -790,8 +704,6 @@ mod stage3_telemetry_cadence_tests {
             "authoritative manifest must not be overridden by stale persisted capabilities"
         );
 
-        // Without manifest, `null` / non-array / empty `capabilities` MUST be skipped to reach
-        // `worker_status.capabilities` or `runtime.capabilities`.
         assert!(
             resolve_crag_native_tui_telemetry_capability(None, None, &target_with_stale),
             "null top-level capabilities must fall through to worker_status.capabilities"

@@ -1,18 +1,3 @@
-//! kin-slot-agent client (custom-erofs KVM guests; not used by the legacy-9p
-//! production slots, kept and tested).
-//!
-//! Port of `vm/kvm-slot-agent-client.mjs` (`callAgentRpc` :109,
-//! `createKvmSlotAgentClient` :253, the token file :76-107,
-//! `resolveSlotAgentConnection` :399, `syncCustomKvmSlotFiles` :414,
-//! `pushCustomKvmClaudeProfile` :569, the cleanup helpers :610-662),
-//! `vm/remote-kvm-agent.mjs` (relay through `docker exec -i -u 0 … python3`)
-//! and the `sync_preset_tz` request of `identity/slot-computer.mjs:691`.
-//!
-//! Wire: one request line `{"id","token","op","params"}\n` (JSON.stringify
-//! bytes, ≤ 2 MiB), one reply line matched by `id`; file payloads are base64 +
-//! sha256, ≤ 1 MiB decoded. Replies are kept as the same JS objects Node
-//! resolves (key order included), so callers and goldens see identical shapes.
-
 use std::future::Future;
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -32,7 +17,6 @@ pub use crate::protocols::{
     AGENT_DEFAULT_TIMEOUT_MS, AGENT_MAX_CONTENT_BYTES, AGENT_MAX_LINE_BYTES,
 };
 
-/// `sync_file` targets the client accepts.
 pub const SYNC_TARGETS: [&str; 5] = [
     "credentials",
     "kernel_config",
@@ -40,19 +24,15 @@ pub const SYNC_TARGETS: [&str; 5] = [
     "managed_preset",
     "claude_profile",
 ];
-/// `DEFAULT_SLOT_SYNC_TARGETS`.
 pub const DEFAULT_SLOT_SYNC_TARGETS: [&str; 4] = [
     "kernel_config",
     "worker_config",
     "credentials",
     "managed_preset",
 ];
-/// `pushLiveSlotTimezoneSync` default timeout.
 pub const PRESET_TZ_TIMEOUT_MS: u64 = 5_000;
-/// `MAX_LOCALTIME_BYTES`.
 pub const MAX_LOCALTIME_BYTES: usize = 64 * 1024;
 
-/// `REMOTE_AGENT_RELAY` (`vm/remote-kvm-agent.mjs:16`), run as `python3 -c` in the slot container.
 pub const REMOTE_AGENT_RELAY: &str = r#"
 import json, os, socket, sys, time
 req = json.loads(sys.stdin.read())
@@ -89,9 +69,6 @@ fn is_hex64(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The object a call resolves to (Node never rejects): `{ ok, id, result }`,
-/// `{ ok: false, id, error, message }`, the client-side `{ ok: false, error, message }`,
-/// or — over the remote relay — the agent's reply line as parsed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentReply(pub JsObject);
 
@@ -110,7 +87,6 @@ impl AgentReply {
         self.0.get("ok") == Some(&JsValue::Bool(true))
     }
 
-    /// The `error` code (`""` when ok).
     pub fn error(&self) -> String {
         match self.0.get("error") {
             Some(e) if !self.ok() => e.to_js_string(),
@@ -134,7 +110,6 @@ impl AgentReply {
     }
 }
 
-/// One RPC transport (`rpc({ op, params, id, timeoutMs })`).
 pub trait AgentRpc: Send + Sync {
     fn call(
         &self,
@@ -145,7 +120,6 @@ pub trait AgentRpc: Send + Sync {
     ) -> impl Future<Output = AgentReply> + Send;
 }
 
-/// A fresh request id (`crypto.randomUUID()`).
 pub fn new_request_id() -> String {
     let mut b = crate::util::random_bytes(16).unwrap_or_else(|_| {
         let n = std::time::SystemTime::now()
@@ -167,10 +141,6 @@ pub fn new_request_id() -> String {
     )
 }
 
-// ---------------------------------------------------------------------------
-// Local socket transport (`callAgentRpc`)
-
-/// Build the validated single-line NDJSON request payload (`<= AGENT_MAX_LINE_BYTES`).
 fn build_agent_request_line(
     token: &str,
     op: &str,
@@ -221,7 +191,6 @@ fn rpc_wait_duration(timeout_ms: u64) -> Duration {
     })
 }
 
-/// `callAgentRpc({ socketPath, token, op, params, id, timeoutMs })` over `kvm/agent.sock`.
 pub async fn call_agent_rpc(
     socket_path: &str,
     token: &str,
@@ -255,8 +224,6 @@ pub async fn call_agent_rpc(
     }
 }
 
-/// Execute one `kin-slot-agent` RPC call over an already-connected async stream (for example
-/// an SSH `direct-streamlocal` stream forwarded to a remote node's `<slot_dir>/kvm/agent.sock`).
 pub async fn call_agent_rpc_on_stream<S>(
     stream: S,
     token: &str,
@@ -303,8 +270,6 @@ async fn exchange_line(sock: &str, line: Vec<u8>, id: &str) -> AgentReply {
     exchange_line_io(s, &line, id).await
 }
 
-/// Exchange one NDJSON request/reply line over an async read/write stream, enforcing
-/// `AGENT_MAX_LINE_BYTES` (2 MiB) and matching the reply `id`.
 pub async fn exchange_line_io<S>(mut s: S, line: &[u8], id: &str) -> AgentReply
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -354,7 +319,6 @@ where
     }
 }
 
-/// The resolution of one received line (`callAgentRpc`'s data handler).
 pub fn reply_from_line(raw_line: &str, id: &str) -> AgentReply {
     let parsed = match jsjson::parse(raw_line) {
         Ok(v) => v,
@@ -407,7 +371,6 @@ pub fn reply_from_line(raw_line: &str, id: &str) -> AgentReply {
     AgentReply::fail(Some(id), &error, message)
 }
 
-/// The local transport: a socket path and the slot's token.
 #[derive(Clone, Debug)]
 pub struct UnixAgentRpc {
     pub socket_path: String,
@@ -420,11 +383,7 @@ impl AgentRpc for UnixAgentRpc {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Remote relay (`createRemoteKvmAgentRpc`)
-
-/// `docker exec -i -u 0 <slot> python3 -c REMOTE_AGENT_RELAY` with the request on stdin;
-/// the token is read inside the slot container and never leaves the node.
+/// Relays RPC via `docker exec python3` so the agent token stays inside the slot container.
 pub struct RemoteAgentRpc<C> {
     pub engine: Engine<C>,
     pub container: String,
@@ -439,7 +398,6 @@ impl<C> RemoteAgentRpc<C> {
     }
 }
 
-/// argv Node passes to the docker CLI for one relayed call.
 pub fn remote_relay_argv(container: &str) -> Vec<String> {
     [
         "exec",
@@ -456,7 +414,6 @@ pub fn remote_relay_argv(container: &str) -> Vec<String> {
     .collect()
 }
 
-/// stdin of one relayed call: `JSON.stringify({ id, op, params, timeout: timeoutMs / 1000 })`.
 pub fn remote_relay_input(id: &str, op: &str, params: &JsObject, timeout_ms: u64) -> String {
     jsjson::stringify(&JsValue::Object(
         JsObject::new()
@@ -467,23 +424,17 @@ pub fn remote_relay_input(id: &str, op: &str, params: &JsObject, timeout_ms: u64
     ))
 }
 
-/// How a relayed call ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RelayOutcome {
-    /// Exit 0 with this stdout.
     Done(String),
-    /// Killed on the deadline or the relay's own exit 3.
     TimedOut,
-    /// Anything else (no docker, no container, relay crashed).
     Failed,
 }
 
-/// The resolution of a relayed call (`createRemoteKvmAgentRpc`'s callback).
 pub fn remote_reply(op: &str, id: &str, outcome: &RelayOutcome) -> AgentReply {
     match outcome {
         RelayOutcome::Done(stdout) => match jsjson::parse(stdout) {
             Ok(JsValue::Object(o)) => AgentReply(o),
-            // Node resolves a non-object JSON value as is; nothing in it says `ok`.
             Ok(_) => AgentReply(JsObject::new()),
             Err(_) => AgentReply::fail(
                 Some(id),
@@ -535,18 +486,12 @@ impl<C: DockerConnector> AgentRpc for RemoteAgentRpc<C> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Payload encoding
-
-/// File content for `sync_file` / `publish`: raw bytes or a base64 string.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Content {
     Bytes(Vec<u8>),
-    /// `Buffer.from(b64, 'base64')`: URL-safe accepted, other characters skipped, stops at `=`.
     Base64(String),
 }
 
-/// Node's lenient base64 decoding.
 pub fn node_base64_decode(s: &str) -> Vec<u8> {
     let mut sextets = Vec::with_capacity(s.len());
     for b in s.bytes() {
@@ -579,7 +524,6 @@ pub fn node_base64_decode(s: &str) -> Vec<u8> {
     out
 }
 
-/// `encodeContentEntry`: `{ content_b64, sha256 }` after the size and checksum checks.
 pub fn encode_content_entry(content: &Content, sha256: Option<&str>) -> Result<JsObject, String> {
     let raw = match content {
         Content::Bytes(b) => b.clone(),
@@ -608,13 +552,11 @@ pub fn encode_content_entry(content: &Content, sha256: Option<&str>) -> Result<J
         .with("sha256", computed))
 }
 
-/// `SAFE_PRESET_NAME_RE`: `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json$`.
 pub fn safe_preset_name(name: &str) -> bool {
     name.strip_suffix(".json")
         .is_some_and(|stem| safe_rel_name(stem) && stem.len() <= 128)
 }
 
-/// `SAFE_REL_NAME_RE`: `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`.
 pub fn safe_rel_name(name: &str) -> bool {
     let b = name.as_bytes();
     !b.is_empty()
@@ -624,7 +566,6 @@ pub fn safe_rel_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
-/// One `publish` file (`{ rel, content | content_b64, sha256? }`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublishFile {
     pub rel: String,
@@ -632,7 +573,6 @@ pub struct PublishFile {
     pub sha256: Option<String>,
 }
 
-/// `normalizePublishFiles(files)`.
 pub fn normalize_publish_files(files: &[PublishFile]) -> Result<JsValue, String> {
     if files.is_empty() {
         return Err("files must be a non-empty array".into());
@@ -655,28 +595,20 @@ pub fn normalize_publish_files(files: &[PublishFile]) -> Result<JsValue, String>
     Ok(JsValue::Array(out))
 }
 
-// ---------------------------------------------------------------------------
-// Client (`createKvmSlotAgentClient`)
-
-/// Per-call options (`{ id, timeoutMs }`).
 #[derive(Clone, Debug, Default)]
 pub struct CallOpts {
     pub id: Option<String>,
     pub timeout_ms: Option<u64>,
 }
 
-/// Request ids for calls without an explicit one.
 pub type IdSource = Box<dyn Fn() -> String + Send + Sync>;
 
-/// The op methods over a transport (`createKvmSlotAgentClient`).
 pub struct AgentClient<R> {
     pub rpc: R,
     pub timeout_ms: u64,
-    /// `crypto.randomUUID` (replaceable for recordings).
     pub ids: IdSource,
 }
 
-/// Alias matching the architecture contract (`KvmSlotAgentClient`).
 pub type KvmSlotAgentClient<R> = AgentClient<R>;
 
 fn invalid(error: &str, message: impl Into<String>) -> AgentReply {
@@ -692,7 +624,6 @@ impl<R: AgentRpc> AgentClient<R> {
         }
     }
 
-    /// `invoke(op, params, opts)`.
     pub async fn invoke(&self, op: &str, params: JsObject, o: &CallOpts) -> AgentReply {
         let id = o.id.clone().unwrap_or_else(|| (self.ids)());
         self.rpc
@@ -700,7 +631,6 @@ impl<R: AgentRpc> AgentClient<R> {
             .await
     }
 
-    /// `syncFile({ target, name, content | content_b64, sha256 })`.
     pub async fn sync_file(
         &self,
         target: &str,
@@ -764,7 +694,6 @@ impl<R: AgentRpc> AgentClient<R> {
         }
     }
 
-    /// `publishSubscription({ scope = 'license', files })` (`None` scope = default; `Some("")` = Node's `''`).
     pub async fn publish(
         &self,
         scope: Option<&str>,
@@ -775,7 +704,6 @@ impl<R: AgentRpc> AgentClient<R> {
         self.publish_op("publish", &scope, files, o).await
     }
 
-    /// `publishUniversal({ scope = 'license', files })` (`String(scope || 'license')`).
     pub async fn publish_universal(
         &self,
         scope: Option<&str>,
@@ -786,7 +714,6 @@ impl<R: AgentRpc> AgentClient<R> {
         self.publish_op("publish_universal", &scope, files, o).await
     }
 
-    /// `blockSubscription({ scope = 'all', reason = '' })`.
     pub async fn block(&self, scope: Option<&str>, reason: &str, o: &CallOpts) -> AgentReply {
         let scope = js_trim(scope.filter(|s| !s.is_empty()).unwrap_or("all")).to_string();
         if !matches!(scope.as_str(), "license" | "host" | "all") {
@@ -799,7 +726,6 @@ impl<R: AgentRpc> AgentClient<R> {
         self.invoke("block", params, o).await
     }
 
-    /// `clearSubscription({ scope = 'all' })`.
     pub async fn clear(&self, scope: Option<&str>, o: &CallOpts) -> AgentReply {
         let scope = js_trim(scope.filter(|s| !s.is_empty()).unwrap_or("all")).to_string();
         if !matches!(scope.as_str(), "license" | "host" | "all") {
@@ -821,13 +747,11 @@ impl<R: AgentRpc> AgentClient<R> {
         self.invoke("reset_session_state", JsObject::new(), o).await
     }
 
-    /// `wipeSlotCredentials` (and its alias `clearSlotState`).
     pub async fn wipe_slot_credentials(&self, o: &CallOpts) -> AgentReply {
         self.invoke("wipe_slot_credentials", JsObject::new(), o)
             .await
     }
 
-    /// `coreCheck({ expectedSha256 })`.
     pub async fn core_check(&self, expected_sha256: Option<&str>, o: &CallOpts) -> AgentReply {
         let mut params = JsObject::new();
         if let Some(sha) = expected_sha256.filter(|s| !s.is_empty()) {
@@ -843,7 +767,6 @@ impl<R: AgentRpc> AgentClient<R> {
         self.invoke("core_check", params, o).await
     }
 
-    /// `sync_preset_tz` with params from [`preset_tz_params`] (default timeout 5 s).
     pub async fn sync_preset_tz(&self, params: JsObject, o: &CallOpts) -> AgentReply {
         let o = CallOpts {
             id: o.id.clone(),
@@ -853,9 +776,6 @@ impl<R: AgentRpc> AgentClient<R> {
     }
 }
 
-/// `pushLiveSlotTimezoneSync`'s request params, `None` when there is nothing to push.
-/// `timezone` must already be `validTimezone(...)`; the preset is sent when non-empty,
-/// localtime only as a TZif file of 44..=64 KiB.
 pub fn preset_tz_params(
     timezone: &str,
     preset: Option<&[u8]>,
@@ -881,11 +801,6 @@ pub fn preset_tz_params(
         .then_some(p)
 }
 
-/// `pushLiveSlotTimezoneSync(projectRoot, vm, null, { requirePreset, timeoutMs })`
-/// (`identity/slot-computer.mjs:691`): push the time zone, `/etc/localtime` and
-/// `10-slot-preset.json` of `vms/<id>/kvm/fingerprint/system/etc` to a running
-/// custom-erofs guest. Returns the object Node returns (a skip, a client-side error or the
-/// agent reply). `id` stands in for `crypto.randomUUID()`.
 pub async fn push_live_slot_timezone_sync(
     project_root: &Path,
     vm: &JsValue,
@@ -908,11 +823,6 @@ pub async fn push_live_slot_timezone_sync(
     .await
 }
 
-/// `pushLiveSlotTimezoneSync(projectRoot, vm, syncResult, opts)` with the result of
-/// `syncSlotIdentityTimezoneAndPreset` (`identity::projection::sync_slot_identity_timezone_and_preset`)
-/// as `sync_result` — what the package / OAuth import, the seed-policy PATCH and the official
-/// fingerprint paths pass (panel-routes.mjs:8027/:8453, import-commit.mjs:543): its `timezone`
-/// wins over the record's, its `presetPath` / `localtimePath` name the files to send (G6).
 #[allow(clippy::too_many_arguments)] // Node's (projectRoot, vm, syncResult, opts) + the request id
 pub async fn push_live_slot_timezone_sync_with(
     project_root: &Path,
@@ -965,7 +875,6 @@ pub async fn push_live_slot_timezone_sync_with(
             ("reason", "agent_unavailable".into()),
         ]);
     }
-    // `syncResult?.timezone ?? vm.timezone ?? vm.fingerprint?.timezone ?? vm.machine_profile?.timezone`
     let raw_zone = [
         sync_result.and_then(|s| s.get("timezone")),
         vm.get("timezone"),
@@ -978,7 +887,6 @@ pub async fn push_live_slot_timezone_sync_with(
     .map(JsValue::to_js_string)
     .unwrap_or_default();
     let zone = crate::machine_profile::valid_timezone(&raw_zone);
-    // `syncResult?.presetPath || <etc>/claude-code/...` and `syncResult?.localtimePath || <etc>/localtime`.
     let from_sync = |k: &str| {
         sync_result
             .and_then(|s| s.get(k))
@@ -1038,15 +946,10 @@ pub async fn push_live_slot_timezone_sync_with(
     reply.to_js()
 }
 
-// ---------------------------------------------------------------------------
-// Token file and connection
-
-/// `kvm/.agent-token`.
 pub fn agent_token_path(kvm_dir: &Path) -> PathBuf {
     kvm_dir.join(".agent-token")
 }
 
-/// `readSlotAgentToken(kvmDir)`: the trimmed lower-cased token, `""` when absent or invalid.
 pub fn read_slot_agent_token(kvm_dir: &Path) -> String {
     std::fs::read(agent_token_path(kvm_dir))
         .ok()
@@ -1055,8 +958,6 @@ pub fn read_slot_agent_token(kvm_dir: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// `ensureSlotAgentToken(kvmDir)`: keep a valid token (re-chmod 0600), else write a new
-/// 64-hex one (`<token>\n`, 0600, temp file + rename).
 pub fn ensure_slot_agent_token(kvm_dir: &Path) -> std::io::Result<String> {
     std::fs::create_dir_all(kvm_dir)?;
     let path = agent_token_path(kvm_dir);
@@ -1084,7 +985,6 @@ pub fn ensure_slot_agent_token(kvm_dir: &Path) -> std::io::Result<String> {
     Ok(token)
 }
 
-/// `resolveSlotAgentConnection(projectRoot, vm, opts)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentConnection {
     pub kvm_dir: PathBuf,
@@ -1092,12 +992,11 @@ pub struct AgentConnection {
     pub token: String,
 }
 
-/// The `opts` overrides of `resolveSlotAgentConnection` (`kvmDir`, `socketPath`, `token`).
 #[derive(Clone, Debug, Default)]
 pub struct AgentConnOverrides {
     pub kvm_dir: Option<PathBuf>,
     pub socket_path: Option<String>,
-    /// Taken as is (trimmed, lower-cased), not validated — like Node.
+    /// Explicit token override is trimmed/lowercased without validation.
     pub token: Option<String>,
 }
 
@@ -1131,10 +1030,6 @@ pub fn resolve_slot_agent_connection(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Slot file sync (`syncCustomKvmSlotFiles`) and cleanup helpers
-
-/// `readRegularFileBytes`: a regular file's bytes (symlinks followed, as `statSync`).
 fn read_regular(path: &Path) -> Option<Vec<u8>> {
     let st = std::fs::metadata(path).ok()?;
     if !st.is_file() {
@@ -1143,7 +1038,6 @@ fn read_regular(path: &Path) -> Option<Vec<u8>> {
     std::fs::read(path).ok()
 }
 
-/// Result of [`sync_custom_kvm_slot_files`] (`{ ok, synced }` or `{ ok:false, target, error, message, synced }`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SyncOutcome {
     pub ok: bool,
@@ -1193,11 +1087,6 @@ impl SyncOutcome {
     }
 }
 
-/// `syncCustomKvmSlotFiles(projectRoot, vm, { targets, requiredTargets, timeoutMs })` with a
-/// ready client: push `run/kernel.json`, `run/worker.json`, `cli-home/.claude/credentials.json`
-/// (or `.credentials.json`), the `.claude.json` profile and every safe
-/// `kvm/fingerprint/system/etc/claude-code/managed-settings.d/*.json`, in target order; an
-/// agent refusal stops the sync, a missing optional file is skipped.
 pub async fn sync_custom_kvm_slot_files<R: AgentRpc>(
     client: &AgentClient<R>,
     slot_dir: &Path,
@@ -1213,8 +1102,6 @@ pub async fn sync_custom_kvm_slot_files<R: AgentRpc>(
     .await
 }
 
-/// [`sync_custom_kvm_slot_files`] with explicit `home_dir` and `run_dir` overrides
-/// (e.g. `vm.runtime.worker_run_dir` from `slot-host.mjs:203`).
 pub async fn sync_custom_kvm_slot_files_in<R: AgentRpc>(
     client: &AgentClient<R>,
     slot_dir: &Path,
@@ -1338,8 +1225,7 @@ pub async fn sync_custom_kvm_slot_files_in<R: AgentRpc>(
     SyncOutcome::done(synced)
 }
 
-/// `runCustomKvmStateCleanup`'s mapping of a reply: an old agent (`unknown_op` /
-/// `invalid_params`) or an unreachable one is a skip, not a failure.
+/// Treat unreachable or older agents (`unknown_op`/`invalid_params`) as skipped, not failed.
 pub fn cleanup_outcome(reply: &AgentReply, fallback_error: &str) -> JsValue {
     if reply.ok() {
         let cleared = reply
@@ -1386,21 +1272,12 @@ pub fn cleanup_outcome(reply: &AgentReply, fallback_error: &str) -> JsValue {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Custom-EROFS KVM credential projection (`pushCustomKvmSlotCredentials`)
-
-/// Outcome of [`push_custom_kvm_slot_credentials_local`] /
-/// [`push_custom_kvm_slot_credentials_with_client`] (`vm/slot-host.mjs:182-232`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CustomKvmPushOutcome {
-    /// Guest `kin-slot-agent` wrote `0440` credentials (and optional `kernel_config`) + relative
-    /// `.credentials.json` symlink.
     Pushed { synced: Vec<String> },
-    /// Cleanly skipped (e.g. `local_missing` or `slot_stopped` when container is not running).
     Skipped { reason: &'static str },
 }
 
-/// Fail-closed error from a custom-erofs KVM credential push while the slot is running.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CustomKvmPushError {
     pub code: String,
@@ -1415,8 +1292,6 @@ impl std::fmt::Display for CustomKvmPushError {
 
 impl std::error::Error for CustomKvmPushError {}
 
-/// `isLocalSlotContainerRunning(vm)` (`vm/slot-host.mjs:164-173`): inspects Docker
-/// `State.Running === true`, falling back to `vm.status === 'running'` on transport errors.
 pub async fn is_slot_container_running<C: DockerConnector>(
     engine: &Engine<C>,
     vm: &JsObject,
@@ -1450,17 +1325,7 @@ pub async fn is_slot_container_running<C: DockerConnector>(
     }
 }
 
-/// Push sanitized `credentials.json` (and `kernel.json` when present) to a custom-erofs KVM
-/// guest through a ready [`KvmSlotAgentClient`] (local Unix socket, SSH `direct-streamlocal`,
-/// or container relay).
-///
-/// Mirrors `pushCustomKvmSlotCredentials` (`src/lib/vm/slot-host.mjs:182-232`):
-/// - strips PII `email` via `vm2_oauth::credfile::strip_worker_credential_email`;
-/// - returns `Skipped { reason: "local_missing" }` when no local credential file exists;
-/// - returns `Skipped { reason: "slot_stopped" }` when the agent is unreachable and the slot
-///   container is stopped;
-/// - fails closed (`Err`) when the slot container is running and the agent is unreachable or
-///   rejects the sync.
+/// Strips email PII and fails closed if the slot container is running while the agent is unreachable.
 pub async fn push_custom_kvm_slot_credentials_with_client<R, F, Fut>(
     vm: &JsObject,
     slot_dir: &Path,
@@ -1530,8 +1395,6 @@ where
     Ok(CustomKvmPushOutcome::Pushed { synced: pushed })
 }
 
-/// Push sanitized `credentials.json` to a **local** custom-erofs KVM slot over
-/// `<slot_dir>/kvm/agent.sock` authenticated by `<slot_dir>/kvm/.agent-token` (64-hex `0600`).
 pub async fn push_custom_kvm_slot_credentials_local<F, Fut>(
     vm: &JsObject,
     slot_dir: &Path,

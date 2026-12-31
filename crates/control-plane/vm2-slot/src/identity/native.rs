@@ -1,19 +1,3 @@
-//! The native (newly drawn) Gemini & Codex computer identity —
-//! identity/unified-identity.mjs `resolveGeoProfile` (:395), `buildComputerSeed`
-//! (:410), `deriveDeviceIdentifiers` (:434), `createUnifiedComputerIdentity`
-//! (:658), `deriveCodexIdentityFromComputerProfile` (:815),
-//! `syncUnifiedIdentityNetwork` (:876), and identity/slot-computer.mjs
-//! `computerWritesIdentity` (:166).
-//!
-//! `createUnifiedComputerIdentity` drives `kin-computer` (through
-//! [`ensure_computer_dir`]) for a Windows (Gemini) or Linux x86_64 (Codex)
-//! computer seeded by `<envId>:<initial ip>:v<rev>`, derives the device /
-//! telemetry identifiers from the `identity.json` it wrote, and persists
-//! `computer-profile.json`. `syncUnifiedIdentityNetwork` only moves the egress
-//! IP / geo / timezone of an existing profile (hardware ids and
-//! `installation_id` stay); it reads the proxy's facts it is given and never
-//! binds or changes a proxy.
-
 use hmac::{Hmac, Mac as _};
 use sha2::{Digest as _, Sha256};
 
@@ -36,9 +20,6 @@ use super::unified::{
 };
 use super::workstation::is_machine_id;
 
-/// `computerWritesIdentity(bin)`: whether this `kin-computer` writes the
-/// `identity.json` the unified identity needs (its `create --help` lists
-/// `--tz`). Unknown support (help unreadable) keeps upstream behaviour (true).
 pub fn computer_writes_identity(tool: &dyn ComputerTool) -> bool {
     tool.create_flags().is_none_or(|f| f.contains("--tz"))
 }
@@ -50,12 +31,10 @@ fn plain_error(message: impl Into<String>) -> ComputerError {
     }
 }
 
-/// `typeof v === 'object' && v !== null` (arrays included).
 fn js_object_like(v: Option<&JsValue>) -> bool {
     matches!(v, Some(JsValue::Object(_) | JsValue::Array(_)))
 }
 
-/// `String(a || b || … || '')`.
 fn first_truthy_string(chain: &[Option<&JsValue>]) -> String {
     chain
         .iter()
@@ -282,8 +261,6 @@ fn normalize_codex_linux_release(
     }
 }
 
-/// Pure derivation of Rust `kin-codex-kernel` identity fields from a unified `computer-profile.json`
-/// (`deriveCodexIdentityFromComputerProfile`, unified-identity.mjs:815).
 pub fn derive_codex_identity_from_computer_profile(
     computer_profile: Option<&JsValue>,
     fallback_opts: Option<&JsValue>,
@@ -365,7 +342,6 @@ pub fn derive_codex_identity_from_computer_profile(
     out
 }
 
-/// `UUID_V4_RE.test(String(v ?? '').trim())`.
 fn is_uuid_v4(v: Option<&JsValue>) -> bool {
     let s = js_trim(&str_nullish(v)).to_lowercase();
     let b = s.as_bytes();
@@ -378,7 +354,6 @@ fn is_uuid_v4(v: Option<&JsValue>) -> bool {
         })
 }
 
-/// `resolvePreservedInstallationId(value)`.
 fn resolve_preserved_installation_id(v: Option<&JsValue>) -> Result<Option<String>, ComputerError> {
     let Some(v) = v.filter(|v| !v.is_null()) else {
         return Ok(None);
@@ -396,7 +371,6 @@ fn resolve_preserved_installation_id(v: Option<&JsValue>) -> Result<Option<Strin
     Ok(Some(trimmed.to_lowercase()))
 }
 
-/// `Number(v)` → integer ≥ 1, else 1 (`fingerprintRev`).
 fn fingerprint_rev(v: Option<&JsValue>) -> f64 {
     let n = match v {
         None => 1.0, // default parameter
@@ -413,8 +387,6 @@ fn rev_text(rev: f64) -> String {
     jsjson::stringify(&JsValue::Number(rev))
 }
 
-/// `resolveGeoProfile({ proxyGeo, explicitGeo, fallbackSeed })`: explicit, then
-/// the proxy's measured geo, then the NY / LA / OR fallback.
 pub fn resolve_geo_profile(
     proxy_geo: Option<&JsValue>,
     explicit_geo: Option<&JsValue>,
@@ -426,7 +398,6 @@ pub fn resolve_geo_profile(
         .unwrap_or_else(|| pick_fallback_geo(fallback_seed, r))
 }
 
-/// `buildComputerSeed(envId, initialIp, fingerprintRev)` → `<envId>:<ip|noip>:v<rev>`.
 pub fn build_computer_seed(
     env_id: &str,
     initial_ip: Option<&JsValue>,
@@ -468,7 +439,6 @@ fn hmac_sha256(key: &str, data: &str) -> Vec<u8> {
 }
 
 fn is_mac_address(s: &str) -> bool {
-    // MAC_RE = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/
     let b = s.as_bytes();
     b.len() == 17
         && b.iter().enumerate().all(|(i, c)| {
@@ -480,22 +450,17 @@ fn is_mac_address(s: &str) -> bool {
         })
 }
 
-/// `deriveDeviceIdentifiers({...})` options (Gemini and Codex).
 #[derive(Clone, Debug, Default)]
 pub struct DeviceIdArgs<'a> {
     pub seed_id: &'a str,
     pub identity_json: Option<&'a JsValue>,
     pub fallback_mac: &'a str,
-    /// `provider` (`"codex"` / `"openai"` vs `"gemini"`).
     pub provider: Option<&'a JsValue>,
-    /// `platform` (`null` → windows for Gemini, linux for Codex).
     pub platform: Option<&'a JsValue>,
     pub preserve_installation_id: Option<&'a JsValue>,
     pub term: Option<&'a JsValue>,
 }
 
-/// `deriveDeviceIdentifiers({...})`: hardware / device / installation ids derived
-/// from a `kin-computer` `identity.json` (HMAC-SHA256 / SHA-256, no randomness).
 pub fn derive_device_identifiers(a: &DeviceIdArgs<'_>) -> Result<JsObject, ComputerError> {
     let seed = js_trim(a.seed_id).to_string();
     if seed.is_empty() {
@@ -637,9 +602,6 @@ pub fn derive_device_identifiers(a: &DeviceIdArgs<'_>) -> Result<JsObject, Compu
     Ok(o)
 }
 
-/// `createUnifiedComputerIdentity({...})` options (the JS option names in
-/// [`CreateIdentityArgs::from_js`]). `out_dir` is resolved by the caller
-/// (`computerDirFor(envId)`); `runtime` is Node's default `docker`.
 #[derive(Clone, Debug, Default)]
 pub struct CreateIdentityArgs {
     pub env_id: String,
@@ -659,15 +621,10 @@ pub struct CreateIdentityArgs {
     pub fallback_seed: Option<JsValue>,
     pub force: Option<JsValue>,
     pub term: Option<JsValue>,
-    /// `zoneinfoRoot` (`None` = `/usr/share/zoneinfo`).
     pub zoneinfo_root: Option<String>,
 }
 
 impl CreateIdentityArgs {
-    /// From the Node option object (`boundIp`, `requestIp`, `proxyGeo`,
-    /// `explicitGeo`, `fingerprintRev`, `telemetryEnabled`, `telemetryMode`,
-    /// `account`, `platform`, `runtime`, `fallbackSeed`, `force`, `provider`,
-    /// `preserveInstallationId`, `zoneinfoRoot`).
     pub fn from_js(out_dir: &str, env_id: &str, o: &JsValue) -> Self {
         let g = |k: &str| o.get(k).cloned();
         Self {
@@ -700,19 +657,16 @@ fn ip_value(ip: Option<String>) -> JsValue {
     ip.map(JsValue::from).unwrap_or(JsValue::Null)
 }
 
-/// `normalizeIp(a) || normalizeIp(b) || …` (`None` when all are blank).
 fn first_ip(chain: &[Option<&JsValue>]) -> Option<String> {
     chain
         .iter()
         .find_map(|v| normalize_ip(*v).filter(|s| !s.is_empty()))
 }
 
-/// `proxyGeo?.ip`.
 fn geo_ip(v: Option<&JsValue>) -> Option<&JsValue> {
     v.filter(|v| !v.is_null()).and_then(|g| g.get("ip"))
 }
 
-/// `atomicWriteJson(path, "<pretty>\n", { mode: 0o644 })`.
 fn write_profile(path: &str, profile: &JsObject) -> Result<(), ComputerError> {
     let text = format!(
         "{}\n",
@@ -722,10 +676,6 @@ fn write_profile(path: &str, profile: &JsObject) -> Result<(), ComputerError> {
         .map_err(|e| plain_error(e.to_string()))
 }
 
-/// `createUnifiedComputerIdentity({...})` (Gemini) → `{ profile, computerDir,
-/// profilePath, systemFiles, created }`. `now_iso` = `new Date().toISOString()`.
-/// Draws: `crypto.randomInt(0, 3)` only for the geo fallback without a seed
-/// (and the KVM UUID repair of [`ensure_computer_dir`], not used here).
 pub fn create_unified_computer_identity(
     a: &CreateIdentityArgs,
     ce: &ComputerEnv<'_>,
@@ -933,22 +883,18 @@ pub fn create_unified_computer_identity(
     Ok(out)
 }
 
-/// `syncUnifiedIdentityNetwork({...})` options.
 #[derive(Clone, Debug, Default)]
 pub struct SyncNetworkArgs {
-    /// `computerDir` (`None` = no directory).
     pub computer_dir: Option<String>,
     pub existing_profile: Option<JsValue>,
     pub request_ip: Option<JsValue>,
     pub proxy_geo: Option<JsValue>,
     pub explicit_geo: Option<JsValue>,
     pub fallback_seed: Option<JsValue>,
-    /// `persist` (default true).
     pub persist: bool,
     pub zoneinfo_root: Option<String>,
 }
 
-/// `{ ...v }` of an object-typed value (arrays spread their indices).
 fn spread(v: Option<&JsValue>) -> JsObject {
     match v {
         Some(JsValue::Object(o)) => o.clone(),
@@ -963,11 +909,7 @@ fn spread(v: Option<&JsValue>) -> JsObject {
     }
 }
 
-/// `syncUnifiedIdentityNetwork({...})` → `{ profile, computerDir, profilePath,
-/// systemFiles, timezoneSync }`: the new egress IP / geo / timezone / locale on
-/// the existing profile; hardware ids and `installation_id` are kept. Writes
-/// (`system/etc/{timezone,localtime}`, `computer-profile.json`) only with a
-/// directory and `persist`. Reads the geo / IP it is given; binds nothing.
+/// Updates egress IP/geo/timezone only while preserving hardware IDs and `installation_id`; never binds proxies.
 pub fn sync_unified_identity_network(
     a: &SyncNetworkArgs,
     now_iso: &str,
@@ -1119,8 +1061,6 @@ pub fn sync_unified_identity_network(
     Ok(out)
 }
 
-/// Pure-Rust deterministic fallback for host Codex `identity.json` + `computer-profile.json`
-/// when `kin-computer` is not installed (e.g. unit tests or minimal hosts).
 fn write_synthetic_codex_identity_json(
     out_dir: &str,
     seed_id: &str,
@@ -1178,10 +1118,6 @@ fn write_synthetic_codex_identity_json(
     Ok((id_obj, mac))
 }
 
-/// Initialize (or refresh) a host Codex slot's unified computer identity under
-/// `<project_root>/data/computers/<env_id>`. Uses `kin-computer` when installed on the host
-/// (1:1 with Node `createUnifiedComputerIdentity`), and falls back to deterministic Linux
-/// identity synthesis through [`derive_device_identifiers`] when the binary is absent.
 pub fn init_host_codex_computer_identity(
     project_root: &str,
     env_id: &str,

@@ -1,9 +1,3 @@
-//! `POST /api/panel/vms/create` (panel-routes.mjs:8870-9627) over vm2-slot's S6b create
-//! (`SlotLifecycle::create` + a [`RecordFactory`]). The panel keeps the route-level parts: the
-//! tenant create quota, the admin supplier-tag check and write, the id request, and the response
-//! (`publicVmBootView` + slot code / kernel / dataplane / owner + supplier, `allocated_proxy`,
-//! `start_error`, `proxy_error`). Record assembly, id allocation, exit, seed and start are vm2-slot's.
-
 use super::js::truthy;
 use super::lifecycle::{
     attach_supplier, no_lifecycle, public_allocated_proxy, public_vm_boot_view,
@@ -27,28 +21,19 @@ use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::lifecycle::create::{Caller, CreateSpec, RecordFactory};
 
-/// The vm2d side of a create.
 #[async_trait]
 pub trait SlotCreateRuntime: Send + Sync {
-    /// The record factory for this request (vm2-slot `BodyFactory` over the vm2d `CreateEnv`, with
-    /// the routing config and the AFO defaults resolved).
     async fn factory(&self, body: &JsObject, caller: Caller) -> Box<dyn RecordFactory + '_>;
-    /// Ids a new slot must not take: account rows, slot identities, and Codex history of deleted slots.
     async fn historic_ids(&self) -> Vec<String>;
     async fn codex_id_in_use(&self, id: &str) -> Result<bool, String>;
-    /// `panelUsers.getById(id).vm_create_quota` (`None` = no such user).
     fn user_vm_create_quota(&self, id: &str) -> Option<f64>;
-    /// `afoBackendModeStore.getConfig().enabled`.
     fn afo_enabled(&self) -> bool;
-    /// `parseSupplierTagInput(body, ...)` validation → `Err((status, code, message))`.
     fn check_supplier(
         &self,
         body: &Value,
         owner: Option<&str>,
     ) -> Result<(), (u16, String, String)>;
-    /// `supplierTagStore.applyFromBody('vm', id, body, ...)` → the stored tag.
     fn apply_supplier(&self, vm_id: &str, body: &Value, owner: Option<&str>) -> Option<Value>;
-    /// The pool row bound to the new slot's exit (`publicAllocatedProxy` input), if any.
     fn exit_row(&self, vm_id: &str, proxy_id: &str) -> Option<Value>;
 }
 
@@ -59,7 +44,6 @@ fn err(status: u16, body: Value) -> Response {
     )
 }
 
-/// `clampVmCreateQuota(value, 0)`.
 fn clamp_quota(v: Option<f64>) -> f64 {
     match v {
         Some(n) if n.is_finite() => n.trunc().clamp(0.0, 1000.0),
@@ -67,7 +51,6 @@ fn clamp_quota(v: Option<f64>) -> f64 {
     }
 }
 
-/// `POST /api/panel/vms/create`.
 pub async fn create(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -130,7 +113,7 @@ pub async fn create(
         JsValue::Object(o) => o,
         _ => JsObject::new(),
     };
-    // createBindSubscription: master key, or a same-origin admin session.
+    // Only master key or same-origin admin session may bind a host subscription seat.
     let bind = auth.is_master_kind()
         || (!auth.has_api_key_kind()
             && role == PanelRole::Admin
@@ -166,14 +149,12 @@ pub async fn create(
     let done = match lc.create(spec, factory.as_ref()).await {
         Ok(d) => d,
         Err(e) => {
-            // Node answers these two with `{ message }` only.
             if matches!(e.code.as_str(), "invalid_id" | "vm_id_exists") {
                 return err(
                     e.status,
                     json!({ "ok": false, "error": { "message": e.message } }),
                 );
             }
-            // These three carry Node's `type` (and `param` for the name), from the route's own bodies.
             let mut error = json!({ "code": e.code, "message": e.message });
             if matches!(
                 e.code.as_str(),
@@ -214,7 +195,6 @@ pub async fn create(
     view["kernel"] = super::js::or_null(&[summary.get("kernel")]);
     view["dataplane"] = super::js::or_null(&[summary.get("dataplane")]);
     view["owner_user_id"] = nullish(g("owner_user_id"));
-    // Host Codex create: the sanitized Linux computer profile (`savedComputerProfile`).
     if let Some(p) = done.extra.get("computer_profile").filter(|v| v.truthy()) {
         view["computer_profile"] = to_serde(p);
     }

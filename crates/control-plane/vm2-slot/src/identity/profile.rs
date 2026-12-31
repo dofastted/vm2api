@@ -1,14 +1,3 @@
-//! 3-OS machine profile on a slot record — identity/slot-machine-profile.mjs:
-//! `isLegacySlotWithoutMachineProfile` (:163), `shouldEnable3OsMachineProfile`
-//! (:179), `projectProfileToVmFingerprint` (:1496), `isCompleteProfile`,
-//! `ensureVmSlotMachineProfile` (:1616), `cloneSafeProfileValue`,
-//! `exportPortableSlotMachineProfile`, `restoreSlotMachineProfile` (:1778).
-//! The derivation itself is [`crate::machine_profile`].
-//!
-//! Hints and options are taken as the JS objects Node receives (`JsValue`),
-//! with `undefined` = absent key and `null` kept distinct, because the
-//! `??` chains of the Node code treat them differently.
-
 use crate::env::SlotEnv;
 use crate::jscompat_local::json::{JsObject, JsValue, js_number_to_string, js_trim};
 use crate::machine_profile::{
@@ -18,8 +7,6 @@ use crate::machine_profile::{
 
 use super::workstation::{STANDARD_LOCALE, is_device_id};
 
-/// `a ?? b ?? …`: the first operand that is neither `undefined` nor `null`, else
-/// the last operand as it is (`null` stays `null`, missing stays missing).
 pub(crate) fn nullish<'a>(chain: &[Option<&'a JsValue>]) -> Option<&'a JsValue> {
     for v in chain.iter().flatten() {
         if !v.is_null() {
@@ -29,7 +16,6 @@ pub(crate) fn nullish<'a>(chain: &[Option<&'a JsValue>]) -> Option<&'a JsValue> 
     chain.last().copied().flatten()
 }
 
-/// `String(v ?? '')`.
 pub(crate) fn string_nullish(v: Option<&JsValue>) -> String {
     match v {
         None | Some(JsValue::Null) => String::new(),
@@ -37,19 +23,16 @@ pub(crate) fn string_nullish(v: Option<&JsValue>) -> String {
     }
 }
 
-/// `String(v || '')`.
 pub(crate) fn string_or_empty(v: Option<&JsValue>) -> String {
     v.filter(|v| v.truthy())
         .map(JsValue::to_js_string)
         .unwrap_or_default()
 }
 
-/// `v && typeof v === 'object'` (arrays included).
 fn is_object_like(v: Option<&JsValue>) -> bool {
     matches!(v, Some(JsValue::Object(_) | JsValue::Array(_)))
 }
 
-/// `{ ...v }` for an object-ish value (arrays spread their indexes).
 fn spread(v: Option<&JsValue>) -> JsObject {
     match v {
         Some(JsValue::Object(o)) => o.clone(),
@@ -64,7 +47,6 @@ fn spread(v: Option<&JsValue>) -> JsObject {
     }
 }
 
-/// `next[k] = v` where `v` may be `undefined` (then the key drops out of JSON).
 fn put(next: &mut JsObject, k: &str, v: Option<&JsValue>) {
     match v {
         Some(v) => next.set(k, v.clone()),
@@ -74,7 +56,6 @@ fn put(next: &mut JsObject, k: &str, v: Option<&JsValue>) {
     }
 }
 
-/// `projectProfileToVmFingerprint(profile, existingFingerprint)`.
 pub fn project_profile_to_vm_fingerprint(
     profile: &JsValue,
     existing: Option<&JsValue>,
@@ -154,7 +135,6 @@ pub fn project_profile_to_vm_fingerprint(
     next
 }
 
-/// `isLegacySlotWithoutMachineProfile(vm)`.
 pub fn is_legacy_slot_without_machine_profile(vm: &JsValue) -> bool {
     if !matches!(vm, JsValue::Object(_) | JsValue::Array(_)) {
         return false;
@@ -170,8 +150,7 @@ pub fn is_legacy_slot_without_machine_profile(vm: &JsValue) -> bool {
     {
         return false;
     }
-    // A slot created with a computer system choice is never a legacy slot: its profile
-    // follows that system even when the record has no profile yet.
+    // Slots with an explicit computer OS choice are never treated as pre-profile legacy slots.
     if let JsValue::Object(o) = vm {
         if !record_computer_os_family(o).is_empty() {
             return false;
@@ -185,7 +164,6 @@ pub fn is_legacy_slot_without_machine_profile(vm: &JsValue) -> bool {
         .any(|k| matches!(fp.get(k), Some(JsValue::String(s)) if !js_trim(s).is_empty()))
 }
 
-/// `shouldEnable3OsMachineProfile(vm, options)`.
 pub fn should_enable_3os_machine_profile(vm: &JsValue, opts: &JsValue) -> bool {
     let t = |k: &str| opts.get(k) == Some(&JsValue::Bool(true));
     if t("optIn") || t("allowLegacyMigration") || t("forceReseed") {
@@ -216,7 +194,6 @@ fn str_of_len(v: Option<&JsValue>, n: usize) -> bool {
     matches!(v, Some(JsValue::String(s)) if js_len(s) == n)
 }
 
-/// `isCompleteProfile(profile)`: requires a valid Linux profile with Linux paths.
 pub fn is_complete_profile(profile: Option<&JsValue>) -> bool {
     let Some(p) = profile.filter(|v| is_object_like(Some(v))) else {
         return false;
@@ -237,7 +214,6 @@ pub fn is_complete_profile(profile: Option<&JsValue>) -> bool {
         && str_of_len(p.get("git_persona").and_then(|g| g.get("feistel_seed")), 64)
 }
 
-/// `Number.parseInt(s, 10)` (NaN when no digits).
 fn parse_int10(s: &str) -> f64 {
     let t = s.trim_start_matches(crate::jscompat_local::json::is_js_whitespace);
     let (neg, rest) = match t.as_bytes().first() {
@@ -253,9 +229,6 @@ fn parse_int10(s: &str) -> f64 {
     if neg { -n } else { n }
 }
 
-/// The `os_family` a slot's computer system pins its machine profile to: `"linux"` whenever
-/// `target_computer_os` or `computer_os` is present (including retired legacy `macos`/`windows`/
-/// `auto` values), or `""` for pre-choice legacy slots.
 pub fn record_computer_os_family(vm: &JsObject) -> &'static str {
     let chosen = |k: &str| {
         crate::machine_spec::coerce_legacy_computer_os(vm.get(k).and_then(JsValue::as_str))
@@ -266,8 +239,6 @@ pub fn record_computer_os_family(vm: &JsObject) -> &'static str {
         .unwrap_or("")
 }
 
-/// Transparently coerce retired 3-OS fields on a persisted `vms/*.json` record to Linux and
-/// strip stale `fingerprint.macos_persona` / non-Linux paths. Returns `true` if modified.
 fn coerce_legacy_vm_os_fields(vm: &mut JsObject) -> bool {
     let mut changed = false;
     if vm
@@ -311,7 +282,6 @@ fn coerce_legacy_vm_os_fields(vm: &mut JsObject) -> bool {
     changed
 }
 
-/// What `ensureVmSlotMachineProfile` returns.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Ensured {
     pub profile: Option<JsObject>,
@@ -320,8 +290,6 @@ pub struct Ensured {
     pub legacy_preserved: bool,
 }
 
-/// `ensureVmSlotMachineProfile(vm, accountHints, options)` with the resolved
-/// installation pepper (`options.pepper` is not read: callers resolve it).
 pub fn ensure_vm_slot_machine_profile(
     vm: &mut JsObject,
     hints: &JsValue,
@@ -458,9 +426,6 @@ pub fn ensure_vm_slot_machine_profile(
         observed_at: o("now").filter(|v| v.truthy()).map(JsValue::to_js_string),
     };
     let mut profile = derive_slot_machine_profile(&input);
-    // Transparently coercing a legacy non-Linux profile on disk: keep its stable identity
-    // fields (`device_id`, `account_key`, seeds) when the account did not change and no reseed
-    // was requested so existing VMs migrate to Linux without identity churn.
     let coercing_legacy_non_linux = ex_obj
         && !force
         && !account_changed
@@ -511,10 +476,6 @@ pub fn ensure_vm_slot_machine_profile(
     }
 }
 
-/// The machine profile of a new Claude slot that chose a computer system, drawn when the
-/// slot is created (account-less, `fallbackSeed` = the slot id, the record's timezone as
-/// hint) so its first kernel.json carries the profile. Slots without a computer system
-/// choice are left alone (`None`).
 pub fn ensure_new_slot_machine_profile(
     vm: &mut JsObject,
     pepper: &str,
@@ -540,8 +501,6 @@ pub fn ensure_new_slot_machine_profile(
     ensured.profile
 }
 
-/// `cloneSafeProfileValue(value)` (= `cloneSafeIdentityValue`): plain JSON
-/// values up to depth 8, prototype keys dropped. `None` = `undefined`.
 pub fn clone_safe(value: &JsValue, depth: usize) -> Option<JsValue> {
     if depth > 8 {
         return None;
@@ -566,7 +525,6 @@ pub fn clone_safe(value: &JsValue, depth: usize) -> Option<JsValue> {
     })
 }
 
-/// `optionalHex64(value)` → `(present, valid, value)`.
 fn optional_hex64(v: Option<&JsValue>) -> (bool, bool, String) {
     match v {
         None | Some(JsValue::Null) => (false, true, String::new()),
@@ -583,12 +541,6 @@ fn optional_hex64(v: Option<&JsValue>) -> (bool, bool, String) {
     }
 }
 
-/// `restoreSlotMachineProfile(imported, accountHints, options)` with the
-/// resolved pepper. `None` when the structural checks fail.
-///
-/// Legacy `darwin`/`win32` profiles (or profiles with macOS/Windows paths) are transparently
-/// coerced to a clean Linux profile while preserving `device_id`, `account_key`, `reseed_nonce`,
-/// `timezone`, `locale`, and seeds.
 pub fn restore_slot_machine_profile(
     imported: &JsValue,
     hints: &JsValue,

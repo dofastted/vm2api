@@ -1,5 +1,3 @@
-//! Route table: 通知 (7 endpoints, inventory/panel-api.json).
-
 use super::spec::*;
 
 pub const ROUTES: &[RouteSpec] = &[

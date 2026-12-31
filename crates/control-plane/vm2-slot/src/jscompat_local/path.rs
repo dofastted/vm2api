@@ -1,13 +1,3 @@
-//! Node `path.posix` string semantics (`join`, `normalize`, `resolve`,
-//! `relative`, `dirname`, `basename`).
-//!
-//! Paths the control plane records (`runtime.worker_run_dir`, `-v` mount
-//! sources, the CRAG directories) are produced by these functions in Node, so
-//! the Rust side applies the same string algorithm instead of `std::path`
-//! (which neither collapses `..` nor keeps Node's trailing-slash rules).
-//! Separators and dots are ASCII, so working on UTF-8 bytes equals Node's
-//! UTF-16 code-unit loop.
-
 fn normalize_string(path: &str, allow_above_root: bool) -> String {
     let b = path.as_bytes();
     let mut res = String::new();
@@ -27,7 +17,6 @@ fn normalize_string(path: &str, allow_above_root: bool) -> String {
         }
         if code == b'/' {
             if last_slash == i as isize - 1 || dots == 1 {
-                // noop
             } else if dots == 2 {
                 let rb = res.as_bytes();
                 if res.len() < 2
@@ -43,7 +32,6 @@ fn normalize_string(path: &str, allow_above_root: bool) -> String {
                             }
                             Some(idx) => {
                                 res.truncate(idx);
-                                // res.length - 1 - res.lastIndexOf('/'); lastIndexOf = -1 gives res.length
                                 last_segment_length = match res.rfind('/') {
                                     Some(p) => res.len() - 1 - p,
                                     None => res.len(),
@@ -91,7 +79,6 @@ fn normalize_string(path: &str, allow_above_root: bool) -> String {
     res
 }
 
-/// `path.posix.normalize`.
 pub fn normalize(path: &str) -> String {
     if path.is_empty() {
         return ".".into();
@@ -111,7 +98,6 @@ pub fn normalize(path: &str) -> String {
     if is_absolute { format!("/{p}") } else { p }
 }
 
-/// `path.posix.join(...parts)`.
 pub fn join(parts: &[&str]) -> String {
     let kept: Vec<&str> = parts.iter().copied().filter(|p| !p.is_empty()).collect();
     if kept.is_empty() {
@@ -120,7 +106,6 @@ pub fn join(parts: &[&str]) -> String {
     normalize(&kept.join("/"))
 }
 
-/// `path.posix.resolve(...parts)` with an explicit `cwd` (Node uses `process.cwd()`).
 pub fn resolve(cwd: &str, parts: &[&str]) -> String {
     let mut resolved = String::new();
     let mut absolute = false;
@@ -144,7 +129,6 @@ pub fn resolve(cwd: &str, parts: &[&str]) -> String {
     }
 }
 
-/// `path.posix.relative(from, to)` with an explicit `cwd`.
 pub fn relative(cwd: &str, from: &str, to: &str) -> String {
     if from == to {
         return String::new();
@@ -201,7 +185,6 @@ pub fn relative(cwd: &str, from: &str, to: &str) -> String {
     format!("{out}{}", &to[tail_start..])
 }
 
-/// `path.posix.dirname`.
 pub fn dirname(path: &str) -> String {
     let b = path.as_bytes();
     if b.is_empty() {
@@ -231,7 +214,6 @@ pub fn dirname(path: &str) -> String {
     path[..end as usize].to_string()
 }
 
-/// `path.posix.basename` (no suffix argument).
 pub fn basename(path: &str) -> String {
     let b = path.as_bytes();
     let mut start = 0usize;

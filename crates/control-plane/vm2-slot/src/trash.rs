@@ -1,46 +1,4 @@
-//! Slot recycle bin (user decision U3, 12-10): delete and reset move the
-//! slot's files into a recycle area and keep them for 24 hours, then purge.
-//!
-//! Node removes `vms/<id>/` outright (`wipeSlotHome`, vm-recreate.mjs:80;
-//! delete via panel-routes.mjs:7526), losing the KVM disk, the agent token and
-//! the guest SSH key. Here:
-//!
-//! * the recycle area is `<project>/vms/.slot-trash/` (mode 0700): **inside
-//!   the same directory as the slots**, so moving a slot in or out is one
-//!   `rename(2)` on one mount — instant, no copy, no extra disk while kept.
-//!   (SLOTDEL 12-13: the first bin lived in `<project>/data/slot-trash/`; in
-//!   production `vms/` and `data/` are two bind mounts of the vm2api
-//!   container, so every delete failed with `EXDEV` after the exit had already
-//!   been released.) Nothing that scans `vms/` takes a dot entry for a slot:
-//!   every slot listing (Rust `vm_file::list_vm_record_files` /
-//!   `scan_vm_records`, Node `listVmRecordFiles` / `isVmRecordFile`, the PG
-//!   reconcile and watch, backups, `slot-inventory`) wants `<id>.json` files
-//!   that do not start with `.`, and `.slot-trash` is not a valid slot id
-//!   either (`tests/slotdel_scan.rs` checks every scanner, Rust and Node);
-//! * one entry per operation: `<id>.<epoch ms>.<8 hex>/` holding
-//!   `meta.json`, `record.json` (the vm.json bytes, when there was one) and
-//!   `slot/` (the whole former `vms/<id>/` tree);
-//! * `meta.json` (0600) says who/why/when and the size, so the panel can list
-//!   entries and count them against disk quota;
-//! * an operation is two steps: [`SlotTrash::prepare`] writes the entry and
-//!   proves the move can be done (same filesystem) **before** the caller
-//!   touches anything else (container, exit, PG row); [`SlotTrash::commit`]
-//!   does the renames and puts everything back if one of them fails. A failed
-//!   or abandoned entry is removed again ([`SlotTrash::abandon`]); an entry
-//!   left by a crash between the two steps has only `meta.json` and is purged
-//!   by [`SlotTrash::maintain`] (`meta_only`), never restored;
-//! * restore renames everything back, only when the slot id is free (no record
-//!   and no directory); reset entries restore over nothing, so a reset slot
-//!   must be deleted (trashed) first — the caller decides;
-//! * [`SlotTrash::maintain`] is the clean-up job (startup + periodic, leader
-//!   only): expiry = `trashed_at + 24 h`; entries of the old area
-//!   `data/slot-trash/` are still listed, restorable (when on the same mount)
-//!   and purged — moved into the new area when that is a plain rename, purged
-//!   right away when they hold nothing (meta only), otherwise purged on expiry.
-//!
-//! What is *not* moved: the container (destroyed first by the driver, with
-//! 404 confirmation), the PG `vms` row (deleted by the store layer; a restore
-//! re-inserts it from `record.json`), the egress binding, CRAG seats.
+//! Lives at `vms/.slot-trash/` (same mount as `vms/`) so moves are atomic `rename(2)` without EXDEV.
 
 use std::fs;
 use std::io::Write as _;
@@ -54,28 +12,19 @@ use crate::jscompat_local::time::iso_from_ms;
 use crate::util::{Clock, random_hex};
 use crate::vm_file::is_valid_vm_id;
 
-/// Retention of a trashed slot.
 pub const TRASH_RETENTION_MS: i64 = 24 * 3600 * 1000;
-/// [`SlotTrash::maintain`] leaves an unfinished entry (meta only, or a commit cut between its
-/// renames) alone for this long after `trashed_at`: a teardown of another process (handover,
-/// standby) may still be running between its prepare and its commit.
+/// Grace period before `maintain` purges unfinished entries that another process may still be committing.
 pub const UNFINISHED_GRACE_MS: i64 = 30 * 60 * 1000;
-/// Recycle area relative to the project root: next to the slots, same mount (SLOTDEL).
 pub const TRASH_DIR: &str = "vms/.slot-trash";
-/// The first recycle area (12-10 … 12-13): outside `vms/`, a different mount in production.
-/// Only read, migrated and purged.
 pub const LEGACY_TRASH_DIR: &str = "data/slot-trash";
 pub const META_FILE: &str = "meta.json";
 pub const RECORD_FILE: &str = "record.json";
 pub const SLOT_SUBDIR: &str = "slot";
-/// A deleted slot's pinned custom spec / database copy (`/specs` store `slots/<id>/`).
 pub const PIN_SUBDIR: &str = "computer-spec";
 
-/// Why a slot went to the bin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrashReason {
     Delete,
-    /// Reset (both modes): the old tree is kept; the slot is rebuilt under the same id.
     Reset,
 }
 
@@ -88,19 +37,14 @@ impl TrashReason {
     }
 }
 
-/// Which recycle area an entry lives in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrashArea {
-    /// `vms/.slot-trash/`.
     Current,
-    /// `data/slot-trash/` (before SLOTDEL).
     Legacy,
 }
 
-/// One recycle-bin entry (`meta.json`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrashEntry {
-    /// Directory name under the recycle area.
     pub entry: String,
     pub slot_id: String,
     pub reason: String,
@@ -109,7 +53,6 @@ pub struct TrashEntry {
     pub bytes: u64,
     pub had_record: bool,
     pub had_dir: bool,
-    /// Free text from the caller (operator, request id …).
     pub actor: String,
 }
 
@@ -151,17 +94,11 @@ impl TrashEntry {
     }
 }
 
-/// One listed entry.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Listed {
     pub area: TrashArea,
-    /// Directory name under its area.
     pub name: String,
-    /// `None`: no readable `meta.json`.
     pub meta: Option<TrashEntry>,
-    /// Neither `record.json` nor `slot/` is present: nothing to restore. A crash between
-    /// [`SlotTrash::prepare`] and [`SlotTrash::commit`], or a commit that failed and could not
-    /// remove its entry (the two 12-13 production leftovers of the half-deleted slot).
     pub meta_only: bool,
 }
 
@@ -177,18 +114,14 @@ pub enum TrashError {
     SlotIdTaken(String),
     #[error("trash entry {0} is damaged")]
     Damaged(String),
-    /// The recycle area is not on the slot's filesystem: a move would be a copy. Nothing moved.
     #[error("recycle bin {bin} is on another filesystem than {slot}; nothing was moved")]
     CrossDevice { bin: String, slot: String },
-    /// A rename failed and the steps already done were put back (the slot is as before).
     #[error("moving {what} into the recycle bin failed ({source}); nothing was moved")]
     MoveFailed {
         what: &'static str,
         #[source]
         source: std::io::Error,
     },
-    /// A rename failed and putting the completed steps back failed too: `left` names what is
-    /// still in the entry (never deleted automatically; restore or move it back by hand).
     #[error(
         "moving {what} into the recycle bin failed ({source}); rollback failed ({rollback}); {left}"
     )]
@@ -202,7 +135,6 @@ pub enum TrashError {
     Io(#[from] std::io::Error),
 }
 
-/// A prepared entry: `meta.json` written, same filesystem proven, nothing of the slot moved yet.
 #[derive(Debug)]
 pub struct Prepared {
     pub meta: TrashEntry,
@@ -218,22 +150,15 @@ impl Prepared {
     }
 }
 
-/// What [`SlotTrash::maintain`] did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Maintenance {
-    /// Commits cut off between their two renames (crash / power cut): the directory was put
-    /// back next to its record and the entry removed (slot ids).
     pub rolled_back: Vec<String>,
-    /// Legacy entries renamed into the current area.
     pub migrated: Vec<String>,
-    /// Entries removed (expired, meta-only, damaged and old), `area/name`.
     pub purged: Vec<String>,
-    /// Entries that could not be handled this pass (`area/name: error`); retried next pass.
     pub failed: Vec<String>,
 }
 
-/// Fixed-size striped lock table count for [`SlotTrash`] (`P2-1 / N5`) so swept or missing
-/// entry names can never accumulate unboundedly in memory.
+/// Fixed stripe count keeps entry lock memory O(1) regardless of swept/missing entry names.
 const ENTRY_LOCK_STRIPES: usize = 64;
 
 fn entry_lock_stripe(entry: &str) -> usize {
@@ -245,20 +170,13 @@ fn entry_lock_stripe(entry: &str) -> usize {
     (h as usize) % ENTRY_LOCK_STRIPES
 }
 
-/// The recycle bin of one project.
 pub struct SlotTrash {
     project_root: String,
     clock: Arc<dyn Clock>,
-    /// Entries between [`SlotTrash::prepare`] and [`SlotTrash::commit`] / [`SlotTrash::abandon`]
-    /// in this process: [`SlotTrash::maintain`] leaves them alone (they look meta-only while the
-    /// teardown runs).
+    /// Entries between `prepare` and `commit`/`abandon`; `maintain` skips them while teardown runs.
     in_flight: std::sync::Mutex<std::collections::BTreeSet<String>>,
-    /// Bounded fixed-size hash-striped coordination locks (`P2-1 / N5`) shared across
-    /// [`Self::restore_with_executor`] (initial snapshot & commit), [`Self::maintain`],
-    /// [`Self::purge_expired`], and [`Self::purge`] so memory stays strictly O(1) while preventing
-    /// concurrent sweeps from removing an entry mid-read or mid-restore!
+    /// Hash-striped locks coordinating restore against concurrent `maintain`/`purge` sweeps.
     entry_locks: Vec<std::sync::Mutex<()>>,
-    /// The `/specs` store root whose `slots/<id>/` pinned copies travel with a deleted slot.
     pinned_specs: Option<std::path::PathBuf>,
 }
 
@@ -271,7 +189,7 @@ fn dir_size(path: &Path) -> u64 {
             .map(|rd| rd.filter_map(|e| e.ok()).map(|e| dir_size(&e.path())).sum())
             .unwrap_or(0)
     } else {
-        // Allocated blocks: sparse qcow2 / ext4 images count what they occupy.
+        // Allocated blocks so sparse qcow2/ext4 images count actual disk usage.
         meta.blocks() * 512
     }
 }
@@ -286,7 +204,6 @@ fn write_private(path: &str, body: &str) -> std::io::Result<()> {
     f.sync_all()
 }
 
-/// fsync a directory so a rename into or out of it survives a power cut.
 fn sync_dir(path: &str) {
     if let Ok(f) = fs::File::open(path) {
         let _ = f.sync_all();
@@ -301,10 +218,8 @@ fn is_exdev(e: &std::io::Error) -> bool {
     e.raw_os_error() == Some(libc::EXDEV)
 }
 
-/// Prove that a rename from `from_dir` into `to_dir` works: a probe file created in `from_dir`
-/// is renamed into `to_dir`, then removed. Comparing `st_dev` is not enough: two bind mounts of
-/// one disk (the vm2api container's `vms/` and `data/`) have the same device number, and a
-/// rename between them still fails with `EXDEV`.
+/// Probe with a real `rename(2)` rather than `st_dev`: separate bind mounts of the same
+/// disk (e.g. `vms/` and `data/`) share `st_dev` yet still fail rename with EXDEV.
 fn probe_rename(from_dir: &str, to_dir: &str) -> std::io::Result<()> {
     let name = format!(
         ".slot-trash-probe.{}.{}",
@@ -324,7 +239,6 @@ fn probe_rename(from_dir: &str, to_dir: &str) -> std::io::Result<()> {
     r
 }
 
-/// Entry names are `<id>.<ms>.<hex>`: no separators, no leading dot.
 fn valid_entry_name(entry: &str) -> bool {
     !entry.is_empty()
         && !entry.starts_with('.')
@@ -370,9 +284,6 @@ impl SlotTrash {
             .contains(entry)
     }
 
-    /// The `/specs` store whose `slots/<id>/` pinned copies travel with a slot: a delete copies
-    /// them into the entry (`computer-spec/`, the store may be on another mount) and drops them
-    /// from the store once committed; a restore verifies and puts them back first.
     pub fn with_pinned_specs(mut self, root: impl Into<std::path::PathBuf>) -> Self {
         self.pinned_specs = Some(root.into());
         self
@@ -420,7 +331,6 @@ impl SlotTrash {
         Ok(dir)
     }
 
-    /// Path of an entry's directory (current area first, then the legacy area).
     pub fn entry_path(&self, entry: &str) -> Option<String> {
         if !valid_entry_name(entry) {
             return None;
@@ -431,9 +341,6 @@ impl SlotTrash {
             .find(|p| Path::new(p).is_dir())
     }
 
-    /// Step 1 of a move into the bin: check the slot, create the entry with its `meta.json`, and
-    /// prove that the record and the directory can be *renamed* into it (same filesystem).
-    /// Nothing of the slot is moved. On any error the entry is gone again.
     pub fn prepare(
         &self,
         slot_id: &str,
@@ -451,7 +358,6 @@ impl SlotTrash {
             return Err(TrashError::NothingToTrash(slot_id.into()));
         }
         let base = self.ensure_trash_dir()?;
-        // Same filesystem or nothing: a cross-device "move" would copy a multi-GB disk.
         let bin_dev = device_of(&base)?;
         for (present, path) in [(had_record, &record), (had_dir, &dir)] {
             if present && device_of(path)? != bin_dev {
@@ -485,9 +391,6 @@ impl SlotTrash {
         }
     }
 
-    /// The fallible part of [`Self::prepare`] once the entry directory exists: a rename probe
-    /// from `vms/` (where the record and the slot directory live) into the entry, then
-    /// `meta.json`. Nothing is written into the slot's own tree.
     fn prepare_entry(
         &self,
         entry_dir: &str,
@@ -532,7 +435,7 @@ impl SlotTrash {
             had_dir,
             actor: actor.to_string(),
         };
-        // Metadata first: a crash after this point leaves a listable, purgeable entry.
+        // Write metadata first so a crash after this leaves a listable, purgeable entry.
         write_private(
             &jspath::join(&[entry_dir, META_FILE]),
             &jsjson::stringify_pretty(&JsValue::Object(meta.to_json())),
@@ -540,17 +443,12 @@ impl SlotTrash {
         Ok(meta)
     }
 
-    /// Drop a prepared entry that will not be committed (the caller's next step failed).
     pub fn abandon(&self, p: Prepared) {
         let _ = fs::remove_dir_all(&p.entry_dir);
         self.set_in_flight(&p.meta.entry, false);
     }
 
-    /// Step 2: move `vms/<id>.json` (delete) or copy its bytes (reset) and `vms/<id>/` into the
-    /// prepared entry. All or nothing: a failed rename puts back what was already moved and
-    /// removes the entry; only when that rollback fails too is the entry kept (and named in the
-    /// error). A delete moves the directory first and the record last, so the slot "exists"
-    /// (has its record) until the very last step.
+    /// Delete moves `slot/` before `record.json` so the slot appears present until the final rename.
     pub fn commit(&self, p: Prepared) -> Result<TrashEntry, TrashError> {
         let r = self.copy_pin(&p).and_then(|()| self.commit_moves(&p));
         if r.is_ok() && p.reason == TrashReason::Delete {
@@ -565,10 +463,6 @@ impl SlotTrash {
         r.map(|()| p.meta)
     }
 
-    /// Every entry keeps the slot's pinned copy (`computer-spec/`), so it restores on its own
-    /// even after the live slot and its pin are gone. A reset copies it and leaves the live pin
-    /// in the store (the rebuild reads it); a delete's live pin is dropped after the commit.
-    /// Nothing of the slot is moved yet when this fails.
     fn copy_pin(&self, p: &Prepared) -> Result<(), TrashError> {
         let Some(store) = self.spec_store() else {
             return Ok(());
@@ -632,7 +526,6 @@ impl SlotTrash {
         Ok(())
     }
 
-    /// [`Self::prepare`] + [`Self::commit`] (callers with nothing to do in between).
     pub fn trash(
         &self,
         slot_id: &str,
@@ -673,10 +566,8 @@ impl SlotTrash {
             .collect())
     }
 
-    /// Every entry of both areas, oldest first.
     pub fn list_all(&self) -> Result<Vec<Listed>, TrashError> {
         let mut out = self.list_area(TrashArea::Current)?;
-        // The legacy area is best effort: an unreadable old directory must not hide the new one.
         out.extend(self.list_area(TrashArea::Legacy).unwrap_or_default());
         out.sort_by_key(|l| {
             (
@@ -687,8 +578,6 @@ impl SlotTrash {
         Ok(out)
     }
 
-    /// All entries (both areas), oldest first. Damaged entries (no readable meta) are reported
-    /// with `None`.
     pub fn list(&self) -> Result<Vec<(String, Option<TrashEntry>)>, TrashError> {
         Ok(self
             .list_all()?
@@ -697,9 +586,6 @@ impl SlotTrash {
             .collect())
     }
 
-    /// Snapshot a single entry directly while the caller holds [`Self::lock_entry`] (`P2-2 / N6`)
-    /// so concurrent maintenance removal can never interleave between directory check and `meta.json`
-    /// read to produce a spurious `Damaged` error instead of `NoSuchEntry`.
     fn snapshot_entry_locked(&self, entry: &str) -> Result<Listed, TrashError> {
         if !valid_entry_name(entry) {
             return Err(TrashError::NoSuchEntry(entry.into()));
@@ -730,22 +616,13 @@ impl SlotTrash {
         Err(TrashError::NoSuchEntry(entry.into()))
     }
 
-    /// Put an entry back while holding the target slot's shared [`crate::executor::SlotExecutor`]
-    /// exclusively AND this trash bin's bounded entry coordination lock (`P2-1` + `P2-2`),
-    /// serializing BOTH the initial snapshot AND final restore commit against concurrent
-    /// retirement, create, post-trash sweep, [`Self::maintain`], [`Self::purge_expired`], and
-    /// [`Self::purge`] on the exact same entry.
-    ///
-    /// Restricted to `pub(crate)`: external callers MUST go through
-    /// [`crate::lifecycle::SlotLifecycle::restore_from_trash`] so the owning lifecycle's executor
-    /// is always used.
+    /// `pub(crate)` so callers go through `SlotLifecycle::restore_from_trash` with the owning `SlotExecutor`.
     pub(crate) async fn restore_with_executor(
         &self,
         entry: &str,
         exec: &crate::executor::SlotExecutor,
     ) -> Result<TrashEntry, TrashError> {
-        // P2-2 (N6): Take the entry guard briefly for the initial snapshot, then release it
-        // BEFORE awaiting `exec.acquire_exclusive` and revalidate inside the guard at commit!
+        // Release entry lock before awaiting `exec.acquire_exclusive` to avoid deadlock, then revalidate.
         let (expected_slot_id, expected_trashed_at_ms, expected_area) = {
             let _snap_guard = self.lock_entry(entry);
             let listed = self.snapshot_entry_locked(entry)?;
@@ -765,8 +642,7 @@ impl SlotTrash {
                     "slot executor unavailable for {expected_slot_id}: {e}"
                 )))
             })?;
-        // Coordinate per-entry with `maintain()`, `purge_expired()`, and `purge()` so an expired
-        // entry can never be purged mid-restore between directory rename and record rename!
+        // Hold entry lock across restore so `maintain`/`purge` cannot remove the entry mid-rename.
         let _entry_guard = self.lock_entry(entry);
         self.restore_unlocked(
             entry,
@@ -779,9 +655,6 @@ impl SlotTrash {
         self.restore_unlocked(entry, None)
     }
 
-    /// Unlocked restore implementation — ONLY reachable through [`Self::restore_with_executor`]
-    /// (or `SlotLifecycle::restore_from_trash`) in non-test builds so trash restoration always
-    /// serializes on the shared `SlotExecutor` and re-validates identity inside the lock.
     fn restore_unlocked(
         &self,
         entry: &str,
@@ -823,8 +696,6 @@ impl SlotTrash {
         if device_of(&entry_dir)? != device_of(&vms)? {
             return Err(cross(std::io::Error::from_raw_os_error(libc::EXDEV)));
         }
-        // The pinned copy first, verified against the record it belongs to: a copy that is
-        // missing or altered refuses the restore with nothing moved.
         let (pinned, remote_record) =
             self.restore_pin(&name, &entry_dir, &rec_src, &meta.slot_id)?;
         let unpin = || {
@@ -841,10 +712,9 @@ impl SlotTrash {
                 return Err(cross(e));
             }
         }
-        // The record goes last: a slot only "exists" again once its record is back.
+        // Restore record last so the slot only becomes visible once its files and pin are back.
         let publish = if let Some(mut vm) = remote_record {
-            // Publish a new generation atomically. The original backup remains retryable
-            // until the replacement record is durable in the live tree.
+            // Publish new generation atomically so backup stays retryable until durable in live tree.
             vm.set(
                 "slot_generation",
                 crate::lifecycle::remove::fresh_slot_generation(),
@@ -871,11 +741,6 @@ impl SlotTrash {
         Ok(meta)
     }
 
-    /// Put the entry's `computer-spec/` copy back into the store when the entry's record pins
-    /// a file. Return the pin status and any remote record needing a fresh generation.
-    /// A record that pins a file needs `computer-spec/<file>` with
-    /// the record's digest: without it the entry is damaged (refused, kept), never restored
-    /// into a slot that cannot rebuild its computer.
     fn restore_pin(
         &self,
         name: &str,
@@ -884,9 +749,7 @@ impl SlotTrash {
         slot_id: &str,
     ) -> Result<(bool, Option<JsObject>), TrashError> {
         let damaged = || TrashError::Damaged(name.to_string());
-        // Nothing of an entry is followed through a symlink (Codex round 4 P2-2): `record.json`
-        // must be a regular file, `slot/` and `computer-spec/` real directories, when present.
-        // A dangling `record.json` link is damage, never "no record".
+        // Refuse symlinks (`symlink_metadata`): a dangling `record.json` link is damage, not absent.
         let present = |path: &str, want_file: bool| match fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(_) => Err(damaged()),
@@ -898,9 +761,7 @@ impl SlotTrash {
         let has_record = present(rec_src, true)?;
         present(&jspath::join(&[entry_dir, SLOT_SUBDIR]), false)?;
         let has_copy = present(&pin_src, false)?;
-        // A `record.json` that is there but cannot be read as a record is damage: the restore
-        // is refused and the entry kept, never restored as a record without a pin (Codex
-        // round 3 P2).
+        // Unparseable `record.json` is damage; refuse restore rather than dropping its pin check.
         let record = if has_record {
             match fs::read_to_string(rec_src).map(|t| jsjson::parse(&t)) {
                 Ok(Ok(JsValue::Object(v))) => Some(v),
@@ -955,10 +816,6 @@ impl SlotTrash {
         }
     }
 
-    /// Delete entries whose retention has passed (and damaged ones older than the retention by
-    /// their directory mtime), in both areas. Returns the purged entry names.
-    /// P2-2 (N6): Coordinates per-entry through the same bounded stripe lock as `restore_with_executor`
-    /// and `maintain`.
     pub fn purge_expired(&self) -> Result<Vec<String>, TrashError> {
         let now = self.clock.now_ms();
         let mut purged = Vec::new();
@@ -982,9 +839,6 @@ impl SlotTrash {
         Ok(purged)
     }
 
-    /// The slot id when `l` is a current-area commit cut off after the directory rename: the
-    /// slot had a record, the entry has `slot/` but no `record.json`, the record is still in
-    /// `vms/` and `vms/<id>/` is free.
     fn interrupted_commit(&self, l: &Listed) -> Option<String> {
         let m = l.meta.as_ref()?;
         if l.area != TrashArea::Current || !m.had_record || !is_valid_vm_id(&m.slot_id) {
@@ -1001,16 +855,6 @@ impl SlotTrash {
         .then(|| m.slot_id.clone())
     }
 
-    /// The clean-up job (vm2d: once at startup and every few minutes, leader only):
-    /// * a commit cut off between its two renames is undone (directory back next to its record);
-    /// * meta-only entries (nothing to restore) are removed at once;
-    /// * expired entries (and damaged ones older than the retention) are removed;
-    /// * the remaining entries of the old `data/slot-trash/` area move into `vms/.slot-trash/`
-    ///   when that is a rename (same filesystem); otherwise they stay where they are (still
-    ///   listed, purged on expiry — never copied);
-    /// * the old area itself is removed once it is empty.
-    ///
-    /// Never fails as a whole: per-entry errors are reported in `failed` and retried next pass.
     pub fn maintain(&self) -> Maintenance {
         let now = self.clock.now_ms();
         let mut out = Maintenance::default();
@@ -1030,16 +874,11 @@ impl SlotTrash {
             let _entry_guard = self.lock_entry(&l.name);
             let path = jspath::join(&[&self.area_dir(l.area), &l.name]);
             if !Path::new(&path).exists() {
-                // Restored or purged concurrently while waiting for `entry_lock`.
                 continue;
             }
             if l.area == TrashArea::Current && self.is_in_flight(&l.name) {
-                // A delete / reset of this process is between prepare and commit.
                 continue;
             }
-            // Unfinished entries of the current area younger than the grace may belong to a
-            // teardown still running elsewhere (handover): leave them for a later pass. The old
-            // area is never written any more, so its leftovers go at once.
             let young = l.area == TrashArea::Current
                 && l.meta
                     .as_ref()
@@ -1048,10 +887,6 @@ impl SlotTrash {
                 continue;
             }
             if let Some(id) = self.interrupted_commit(&l) {
-                // `commit` moves the directory first and the record (or its copy) second; an
-                // entry with `slot/` but no `record.json` although the slot had a record is a
-                // commit that never finished. The record is still in `vms/`: put the directory
-                // back next to it (one rename) and drop the entry.
                 let r = fs::rename(jspath::join(&[&path, SLOT_SUBDIR]), self.vm_dir(&id))
                     .and_then(|()| fs::remove_dir_all(&path));
                 match r {
@@ -1068,7 +903,7 @@ impl SlotTrash {
                 continue;
             }
             if l.area == TrashArea::Legacy {
-                // A real rename probe, not `st_dev`: production's two bind mounts share it.
+                // Probe via rename, not `st_dev` (separate bind mounts on one disk share `st_dev`).
                 let same = *legacy_mount.get_or_insert_with(|| {
                     self.ensure_trash_dir()
                         .and_then(|bin| probe_rename(&self.legacy_trash_dir(), &bin))
@@ -1087,7 +922,6 @@ impl SlotTrash {
                 }
             }
         }
-        // The old area goes once nothing is left in it (the directory only, never a file in it).
         let legacy = self.legacy_trash_dir();
         if fs::read_dir(&legacy).is_ok_and(|mut rd| rd.next().is_none()) {
             let _ = fs::remove_dir(&legacy);
@@ -1095,12 +929,6 @@ impl SlotTrash {
         out
     }
 
-    /// Slot ids deleted into the bin (full `reason: delete` entries, either area) that have no
-    /// record and no directory in `vms/` any more. vm2d releases their exit rows at startup: a
-    /// delete cut off after its files reached the bin but before the exit was released (the
-    /// delete releases it only after the move, SLOTDEL) would otherwise leave the id listed.
-    /// Nothing here can belong to an existing slot: an id with a record or a directory is left
-    /// out (restored, or re-created under the same id).
     pub fn deleted_ids_without_record(&self) -> Vec<String> {
         let mut ids: Vec<String> = self
             .list_all()
@@ -1120,7 +948,6 @@ impl SlotTrash {
         ids
     }
 
-    /// Delete one entry now (operator "empty this item"), in either area.
     pub fn purge(&self, entry: &str) -> Result<(), TrashError> {
         let _entry_guard = self.lock_entry(entry);
         let path = self
@@ -1189,7 +1016,6 @@ mod p2_1_trash_executor_tests {
         ));
         let exec = Arc::new(crate::executor::SlotExecutor::new());
 
-        // Seed a valid trash entry for `vm-tr-1`.
         let entry_name = "vm-tr-1.1700000000000.abcd";
         let entry_dir = PathBuf::from(trash.trash_dir()).join(entry_name);
         fs::create_dir_all(entry_dir.join(SLOT_SUBDIR)).unwrap();
@@ -1215,7 +1041,6 @@ mod p2_1_trash_executor_tests {
         )
         .unwrap();
 
-        // Hold exclusive executor lock on `vm-tr-1` while restore starts!
         let hold = exec.acquire_exclusive("vm-tr-1").await.unwrap();
         let t_clone = Arc::clone(&trash);
         let e_clone = Arc::clone(&exec);
@@ -1227,7 +1052,6 @@ mod p2_1_trash_executor_tests {
             "restore_with_executor must wait on shared SlotExecutor"
         );
 
-        // Mutate the trash entry's generation (`trashed_at_ms`) while lock is held!
         let meta2 = TrashEntry {
             entry: entry_name.into(),
             slot_id: "vm-tr-1".into(),
@@ -1259,9 +1083,6 @@ mod p2_1_trash_executor_tests {
             "swapped trash entry must NOT be restored to vms/"
         );
 
-        // P2-1 (Round 7): Deterministic lock coordination — hold per-entry lock (simulating active
-        // restore), launch real `maintain()` on a blocking thread, assert `maintain()` blocks on
-        // the exact same per-entry lock until released, and finishes with 0 errors!
         let exp_entry = "vm-tr-exp.1000.beef";
         let exp_dir = PathBuf::from(trash.trash_dir()).join(exp_entry);
         fs::create_dir_all(exp_dir.join(SLOT_SUBDIR)).unwrap();
@@ -1300,15 +1121,11 @@ mod p2_1_trash_executor_tests {
         let maint_res = maint_handle.join().unwrap();
         assert!(maint_res.failed.is_empty());
 
-        // P2-1 (N5): Verify lock table stays strictly O(1) bounded regardless of missing/purged names!
         for k in 0..256 {
             let _ = trash.purge(&format!("missing-entry-{k}.1000.aaaa"));
         }
         assert_eq!(trash.entry_locks.len(), ENTRY_LOCK_STRIPES);
 
-        // P2-2 (N6): Gate initial metadata-read interleaving AND `purge_expired` coordination —
-        // when `purge_expired` holds the entry lock, `restore_with_executor` waits at the initial
-        // snapshot and sees clean `NoSuchEntry` (NEVER `Damaged`) once `purge_expired` removes it!
         let exp2 = "vm-tr-exp2.1000.cafe";
         let exp2_dir = PathBuf::from(trash.trash_dir()).join(exp2);
         fs::create_dir_all(exp2_dir.join(SLOT_SUBDIR)).unwrap();
@@ -1338,7 +1155,6 @@ mod p2_1_trash_executor_tests {
             !pe_handle.is_finished(),
             "P2-2/N6: purge_expired() must coordinate on the entry stripe lock"
         );
-        // Simulate maintenance winning right before restore reads metadata:
         fs::remove_dir_all(&exp2_dir).unwrap();
         drop(guard2);
         let _ = pe_handle.join().unwrap().unwrap();

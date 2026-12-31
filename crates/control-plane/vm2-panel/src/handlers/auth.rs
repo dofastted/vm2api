@@ -1,10 +1,3 @@
-//! Login, two-factor sign-in, logout, `/me` and self-service 2FA.
-//!
-//! Ports `src/lib/admin/panel-routes.mjs:2905-3038` (login guard wrapper, `grantPanelSession`,
-//! `twoFactorFailure`, `POST /login`, `POST /login/totp`, `POST /logout`) and :3096-3153
-//! (`GET /me`, `/2fa*`). The gate in [`crate::app`] has already authenticated `/me` and `/2fa*`
-//! (both run before the RBAC check, as in Node).
-
 use super::RequestMeta;
 use crate::acl::{capabilities_for_role, me_payload, views_for_role};
 use crate::auth::{
@@ -75,7 +68,6 @@ fn login_rate_limited(reason: &str, retry_after: i64) -> Response {
     res
 }
 
-/// `grantPanelSession(authed, { password })`.
 async fn grant_panel_session(
     state: &PanelState,
     meta: &RequestMeta,
@@ -132,7 +124,6 @@ async fn grant_panel_session(
     res
 }
 
-/// `POST /api/panel/login`.
 async fn login(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -143,7 +134,6 @@ async fn login(
         Err(e) => return e.into_response(),
     };
     if body.is_null() {
-        // Node reads `body.username` on `null` and fails with a TypeError -> 500.
         return crate::response::internal_error();
     }
     let username = body_field(&body, &["username", "user", "u"]);
@@ -202,7 +192,6 @@ async fn login(
     grant_panel_session(&state, &meta, &authed, &password).await
 }
 
-/// `POST /api/panel/login/totp`.
 async fn login_totp(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -281,7 +270,6 @@ async fn login_totp(
     grant_panel_session(&state, &meta, &authed, "").await
 }
 
-/// `POST /api/panel/logout`.
 async fn logout(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -298,7 +286,6 @@ async fn logout(
     res
 }
 
-/// `GET /api/panel/me`: the payload twice, top level and under `data`.
 async fn me(State(state): State<PanelState>, Extension(auth): Extension<AuthContext>) -> Response {
     let identity = auth.identity();
     let quota = if auth.is_master_kind() {
@@ -311,9 +298,6 @@ async fn me(State(state): State<PanelState>, Extension(auth): Extension<AuthCont
         Ok(Value::Object(m)) => m,
         _ => Map::new(),
     };
-    // `runningVersion = readLocalVersion(project)` (panel-routes.mjs:1313): the configured value,
-    // else the one P4's release deps read at boot (P9: vm2d never set `config.version`, so the
-    // console showed an empty version).
     let version = if !state.config.version.is_empty() {
         state.config.version.clone()
     } else {
@@ -324,9 +308,6 @@ async fn me(State(state): State<PanelState>, Extension(auth): Extension<AuthCont
             .unwrap_or_default()
     };
     payload.insert("version".into(), json!(version));
-    // `...afoBackendModeStore.getView()` (`backend_mode`, `afo_mode`): the embedder's extras, else
-    // the slot ops runtime that also serves `GET /api/panel/afo/mode` (P9: the console reads
-    // `me.backend_mode` / `me.afo_mode` for the AFO banner and slot list; vm2d set no extras).
     let mut extras = state.me_extras.extras();
     if extras.is_empty() {
         if let Some(Value::Object(view)) = crate::handlers::slots::list::service(&state)
@@ -348,13 +329,7 @@ async fn me(State(state): State<PanelState>, Extension(auth): Extension<AuthCont
     json(StatusCode::OK, &Value::Object(out))
 }
 
-// ------------------------------------------------------------------------------- 2FA
-
-/// `String(req.panelUser || '')`, or the 403 Node answers without one.
-///
-/// Difference from Node (DIFFERENCES.md #1): only panel sessions qualify. Node's `requireAuth` sets
-/// `panelUser = 'master'` for the master key (and `'integration'` for delegation), so Node let those
-/// manage the 2FA of a DB account literally named `master`, contrary to its own comment.
+/// Only real panel sessions qualify for self-service 2FA (never master or integration keys).
 pub fn two_factor_self(auth: &AuthContext) -> Option<String> {
     let session_user = match auth.kind {
         crate::auth::AuthKind::Session => auth.user.as_deref(),
@@ -363,7 +338,6 @@ pub fn two_factor_self(auth: &AuthContext) -> Option<String> {
     session_user.filter(|u| !u.is_empty()).map(str::to_owned)
 }
 
-/// The 403 for 2FA management without a panel session.
 pub fn panel_session_required() -> Response {
     json(
         StatusCode::FORBIDDEN,
@@ -371,7 +345,7 @@ pub fn panel_session_required() -> Response {
     )
 }
 
-/// `reauth(body)`: changing a second factor must prove the first one again.
+/// Changing a second factor requires re-verifying the password.
 async fn reauth(state: &PanelState, user: &str, body: &Value) -> Result<(), TwoFactorError> {
     let password = body_field(body, &["password", "pass"]);
     if password.is_empty() {
@@ -529,11 +503,6 @@ async fn two_factor_recovery(
 
 #[cfg(test)]
 mod tests {
-    //! #4436: the public factory password must not buy an admin session on an existing install.
-    //!
-    //! Every case drives the real `POST /api/panel/login` route through [`crate::app::panel_app`]
-    //! — the same gate, rate limiter, handler and session grant production uses. In-memory stores
-    //! and synthetic credentials only: no database, no network, no real deployment.
     use crate::auth::{PUBLIC_DEFAULT_ADMIN_PASSWORD, rotate_public_default_admin_password};
     use crate::config::{Env, PanelConfig};
     use crate::password::{hash_password, verify_password};
@@ -553,7 +522,6 @@ mod tests {
         users: Arc<MemoryUsers>,
     }
 
-    /// A panel whose env admin is `admin` with `env_password`, plus the DB rows given.
     fn fixture(env_password: &str, rows: Vec<PanelUserRecord>) -> Fixture {
         let users = Arc::new(MemoryUsers::new());
         for r in rows {
@@ -584,9 +552,7 @@ mod tests {
         }
     }
 
-    /// `POST /api/panel/login` exactly as a browser sends it. Returns (status, body).
     async fn login(state: &PanelState, username: &str, password: &str) -> (StatusCode, Value) {
-        // A fresh client IP per call so the login guard never masks the answer under test.
         let ip = format!("198.51.100.{}", (rand_octet() % 250) + 1);
         let req = Request::builder()
             .method("POST")
@@ -620,8 +586,6 @@ mod tests {
         body.get("ok") == Some(&Value::Bool(true)) && body.get("token").is_some()
     }
 
-    // ------------------------------------------------------------------ the hole #4459 left open
-
     #[tokio::test]
     async fn db_admin_still_on_the_public_default_cannot_sign_in() {
         let fx = fixture("", vec![db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD)]);
@@ -635,7 +599,6 @@ mod tests {
 
     #[tokio::test]
     async fn env_admin_still_on_the_public_default_cannot_sign_in() {
-        // No DB row at all: the env admin path is what answers here.
         let fx = fixture(PUBLIC_DEFAULT_ADMIN_PASSWORD, Vec::new());
         let (status, body) = login(&fx.state, "admin", PUBLIC_DEFAULT_ADMIN_PASSWORD).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
@@ -677,8 +640,6 @@ mod tests {
         );
     }
 
-    // ------------------------------------------------------------------------- nothing else moves
-
     #[tokio::test]
     async fn a_custom_db_password_still_signs_in() {
         let fx = fixture("", vec![db_admin(CUSTOM)]);
@@ -694,7 +655,6 @@ mod tests {
         let (status, body) = login(&fx.state, "admin", CUSTOM).await;
         assert_eq!(status, StatusCode::OK, "body: {body}");
         assert!(granted(&body));
-        // `bootstrapFromEnv` still imports the env admin into the DB on first login.
         assert!(fx.users.get_by_username_sync("admin").is_some());
     }
 
@@ -731,11 +691,8 @@ mod tests {
         );
     }
 
-    // ------------------------------------------------------------------------- host-side recovery
-
     #[tokio::test]
     async fn the_operator_recovers_by_setting_a_new_env_password_and_restarting() {
-        // A legacy install: the DB row still hashes the factory password, so login is refused.
         let fx = fixture(CUSTOM, vec![db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD)]);
         let (before, _) = login(&fx.state, "admin", CUSTOM).await;
         assert_eq!(
@@ -744,7 +701,6 @@ mod tests {
             "before the restart the DB hash is authoritative and still the default"
         );
 
-        // The host admin writes a new VM2API_ADMIN_PASSWORD into the 0600 .env and restarts.
         assert!(rotate_public_default_admin_password(&fx.state).await);
 
         let (after, body) = login(&fx.state, "admin", CUSTOM).await;
@@ -815,8 +771,6 @@ mod tests {
         assert!(!rotate_public_default_admin_password(&fx.state).await);
     }
 
-    /// `VM2API_ADMIN_USER` names a username, not a role. An ordinary account that happens to
-    /// carry that name must not have its password rewritten by the administrator's recovery.
     #[tokio::test]
     async fn recovery_never_rewrites_a_same_named_non_admin_account() {
         let mut rec = db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD);
@@ -835,19 +789,15 @@ mod tests {
         assert_eq!(after.role, "user", "and its role must not change either");
     }
 
-    /// The read and the write are separate awaits. If another session sets a real password in
-    /// between, that password wins: the stale rotation must not overwrite it.
     #[tokio::test]
     async fn a_password_set_between_the_read_and_the_write_is_not_clobbered() {
         let fx = fixture(CUSTOM, vec![db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD)]);
         let rec = fx.users.get_by_username_sync("admin").expect("row");
 
-        // Another session (panel "change password") lands first.
         let mut changed = rec.clone();
         changed.password_hash = hash_password("chosen-by-the-operator");
         fx.users.upsert(changed);
 
-        // The in-flight rotation now carries the hash it read before that change.
         let wrote = fx
             .state
             .users
@@ -868,8 +818,6 @@ mod tests {
         );
     }
 
-    /// The role guard also lives in the write itself, not only in the caller, so a row whose
-    /// role changed after it was read still cannot be rewritten.
     #[tokio::test]
     async fn compare_and_set_refuses_a_non_admin_row_on_its_own() {
         let mut rec = db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD);
@@ -890,7 +838,6 @@ mod tests {
         assert!(!wrote, "the write itself must refuse a non-admin row");
     }
 
-    /// The ordinary path still has to work: same row, unchanged hash, admin role.
     #[tokio::test]
     async fn compare_and_set_writes_when_the_row_is_unchanged() {
         let fx = fixture(CUSTOM, vec![db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD)]);

@@ -1,12 +1,3 @@
-//! Panel password hashes and at-rest string encryption.
-//!
-//! * `hash_password` / `verify_password` — port of `src/lib/admin/panel-users.mjs:19-22,61-87`
-//!   (`scrypt$N$r$p$salt_hex$hash_hex`, N=16384 r=8 p=1, 32-byte key, 16-byte salt), including
-//!   Node's parameter rejections (OpenSSL: N a power of two > 1, 32 MiB `maxmem`).
-//! * `encrypt_string` / `decrypt_string` — port of `src/lib/db/secure.mjs:25-61`
-//!   (`enc:v1:<iv_b64>:<tag_b64>:<ct_b64>`, AES-256-GCM, key = SHA-256(secret)). Without
-//!   `VM2API_DB_SECRET` Node derives the key from the string `"undefined"`; so does this port.
-
 use crate::jscompat_local::{node_base64_decode, node_hex_decode, random_bytes, timing_safe_eq};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -17,11 +8,9 @@ const SCRYPT_N: u64 = 16_384;
 const SCRYPT_R: u32 = 8;
 const SCRYPT_P: u32 = 1;
 const KEYLEN: usize = 32;
-/// Node's default `maxmem` for `crypto.scrypt`.
 const SCRYPT_MAXMEM: u128 = 32 * 1024 * 1024;
 
 fn scrypt_raw(password: &[u8], salt: &[u8], n: u64, r: u32, p: u32, len: usize) -> Option<Vec<u8>> {
-    // OpenSSL EVP_PBE_scrypt_ex parameter checks, as surfaced by Node.
     if n < 2 || !n.is_power_of_two() || r == 0 || p == 0 {
         return None;
     }
@@ -44,7 +33,6 @@ fn scrypt_raw(password: &[u8], salt: &[u8], n: u64, r: u32, p: u32, len: usize) 
     Some(out)
 }
 
-/// `hashPassword(password)`.
 pub fn hash_password(password: &str) -> String {
     let salt = random_bytes::<16>();
     let hash = scrypt_raw(
@@ -63,13 +51,11 @@ pub fn hash_password(password: &str) -> String {
     )
 }
 
-/// Parse a JS `Number(part)` that must be a finite integer for scrypt.
 fn scrypt_param(part: &str) -> Option<f64> {
     let n = crate::config::js_number(part);
     n.is_finite().then_some(n)
 }
 
-/// `verifyPassword(password, stored)`.
 pub fn verify_password(password: &str, stored: Option<&str>) -> bool {
     let stored = stored.unwrap_or("");
     let parts: Vec<&str> = stored.split('$').collect();
@@ -88,8 +74,6 @@ pub fn verify_password(password: &str, stored: Option<&str>) -> bool {
     if salt.is_empty() || expected.is_empty() {
         return false;
     }
-    // Node/OpenSSL truncate non-integer parameters through uint64/uint32 conversions; anything
-    // fractional or out of range simply fails the checks below.
     if n.fract() != 0.0 || r.fract() != 0.0 || p.fract() != 0.0 || n < 0.0 || r < 0.0 || p < 0.0 {
         return false;
     }
@@ -111,7 +95,7 @@ pub fn verify_password(password: &str, stored: Option<&str>) -> bool {
 
 const ENC_PREFIX: &str = "enc:v1:";
 
-/// The secret Node would use: `VM2API_DB_SECRET || KIN_DB_SECRET`, else the literal `"undefined"`.
+/// Fallback literal `"undefined"` preserves compatibility with existing encrypted DB values.
 pub fn db_secret_from_env(env: &crate::config::Env) -> String {
     env.first_non_empty(&["VM2API_DB_SECRET", "KIN_DB_SECRET"])
         .unwrap_or("undefined")
@@ -122,7 +106,6 @@ fn derive_key(secret: &str) -> [u8; 32] {
     Sha256::digest(secret.as_bytes()).into()
 }
 
-/// `encryptString(plain, secret)`.
 pub fn encrypt_string(plain: &str, secret: &str) -> String {
     let cipher = Aes256Gcm::new_from_slice(&derive_key(secret)).expect("32-byte key");
     let iv = random_bytes::<12>();
@@ -139,7 +122,6 @@ pub fn encrypt_string(plain: &str, secret: &str) -> String {
     )
 }
 
-/// `decryptString(value, secret)`: plaintext passes through; errors mirror Node's messages.
 pub fn decrypt_string(value: &str, secret: &str) -> Result<String, String> {
     let Some(rest) = value.strip_prefix(ENC_PREFIX) else {
         return Ok(value.to_owned());
@@ -174,6 +156,5 @@ pub fn decrypt_string(value: &str, secret: &str) -> Result<String, String> {
             },
         )
         .map_err(|_| "Unsupported state or unable to authenticate data".to_owned())?;
-    // Node decodes with `toString('utf8')`, replacing invalid sequences.
     Ok(String::from_utf8_lossy(&plain).into_owned())
 }

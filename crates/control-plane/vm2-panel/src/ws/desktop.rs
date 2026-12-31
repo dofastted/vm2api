@@ -1,12 +1,3 @@
-//! Slot remote desktop (`/api/panel/vms/:id/desktop/ws`): port of `createSlotDesktop`'s ticket,
-//! upgrade and viewer bridge (`slot-desktop.mjs:338-506`).
-//!
-//! noVNC speaks raw RFB: subprotocol `binary` (chosen when offered), every client message (text
-//! or binary) is forwarded as bytes, server output is binary. Up to 1 MiB of viewer input is
-//! queued before the exec stream opens (overflow -> close 1009 `desktop_input_overflow`); attach
-//! failure -> close 1011 `desktop_unavailable`; stream end -> close without a code. Dead peers
-//! (3 missed protocol pongs, 20 s apart) are terminated. 8 viewers, 4 MiB max message.
-
 use super::WsKind;
 use super::console::{DesktopConsole, DesktopSlot, Refusal};
 use crate::state::PanelState;
@@ -42,7 +33,6 @@ impl SlotDesktop {
         self.viewers.load(Ordering::Acquire)
     }
 
-    /// `issueTicket(vmId)`.
     pub async fn issue_ticket(
         &self,
         state: &PanelState,
@@ -79,7 +69,6 @@ impl SlotDesktop {
             .map_err(|_| Refusal::new(429, "desktop_limit", "桌面 ticket 过多，请稍后再试"))
     }
 
-    /// `handleUpgrade` after the path matched: `Err(None)` = bad ticket, `Err(Some(status))`.
     pub fn admit(&self, state: &PanelState, vm_id: &str, query: &str) -> Result<(), Option<u16>> {
         let ticket = super::ticket_from_query(Some(query));
         if state
@@ -114,7 +103,6 @@ fn close(code: u16, reason: &'static str) -> Message {
     }))
 }
 
-/// `attach(ws, vm)`.
 pub async fn attach(
     desktop: Arc<SlotDesktop>,
     state: PanelState,
@@ -202,7 +190,6 @@ pub async fn attach(
                     }
                 }
                 None => {
-                    // `close()` -> `ws.close()` (no status code).
                     let _ = tx.send(Message::Close(None)).await;
                     return;
                 }

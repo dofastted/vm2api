@@ -1,4 +1,3 @@
-//! Host-supplied panel capabilities. Registration is local to a panel instance.
 use crate::{
     acl::{AclDecision, PanelRole},
     auth::AuthContext,
@@ -33,12 +32,9 @@ pub struct KeyWriteContext<'a> {
     pub deleting: bool,
 }
 
-/// A single registration keeps role declarations, guards and response policy together.
 #[async_trait::async_trait]
 pub trait PanelExtension: Send + Sync {
-    /// Register background work on the same role-aware runner as the host jobs.
     fn register_jobs(&self, _jobs: &Arc<vm2_jobs::JobRunner>) {}
-    /// Token prefix and hash domain for extension-issued panel sessions.
     fn session_token_prefixes(&self) -> &'static [(&'static str, &'static str)] {
         &[]
     }
@@ -145,7 +141,6 @@ pub enum BodySanitizer {
     GeminiPatch,
     ApiEndpointWrite,
     ApiKeyCreate,
-    /// The raw `:id` path segment of the key being patched.
     ApiKeyPatch(String),
 }
 
@@ -179,7 +174,6 @@ pub trait IntegrationExt: Send + Sync {
     }
 }
 
-/// Host services for lifecycle extensions. Keep concrete gateway planes on the host side.
 #[async_trait::async_trait]
 pub trait SlotHost: Send + Sync {
     fn lifecycle(&self) -> Arc<vm2_slot::lifecycle::SlotLifecycle>;

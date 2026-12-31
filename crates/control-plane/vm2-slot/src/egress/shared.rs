@@ -1,10 +1,7 @@
-//! Shared egress mode and the `vm_ip → proxy_url` routes sent to each node's helper.
-
 use super::subnet::parse_cidr;
 use crate::jscompat_local::json::{self as jsjson, JsObject, JsValue};
 use crate::kind::trimmed;
 
-/// `normalizeNetworkMode(value, fallback)`.
 pub fn normalize_network_mode(value: Option<&JsValue>) -> &'static str {
     match trimmed(value).as_str() {
         "shared" => "shared",
@@ -12,7 +9,6 @@ pub fn normalize_network_mode(value: Option<&JsValue>) -> &'static str {
     }
 }
 
-/// One member of a node's shared helper.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Member {
     pub vm_id: String,
@@ -31,8 +27,7 @@ fn route(vm_ip: &str, proxy_url: &str) -> JsValue {
     JsValue::Object(o)
 }
 
-/// `sharedRoutes(members)`: one route per address (first wins), sorted by address;
-/// members without an address or upstream are left out (refused fail-closed).
+/// One route per address (first wins), sorted; members lacking address or upstream are omitted (fail-closed).
 pub fn shared_routes(members: &[Member]) -> Vec<JsValue> {
     let mut seen: Vec<String> = Vec::new();
     let mut out: Vec<(u32, JsValue)> = Vec::new();
@@ -45,7 +40,6 @@ pub fn shared_routes(members: &[Member]) -> Vec<JsValue> {
         seen.push(ip.clone());
         out.push((ip_to_int(&ip).unwrap_or(0), route(&ip, &url)));
     }
-    // Array.prototype.sort is stable.
     out.sort_by_key(|(k, _)| *k);
     out.into_iter().map(|(_, r)| r).collect()
 }

@@ -1,8 +1,3 @@
-//! `POST /vms/:id/oauth/generate-auth-url` (panel-routes.mjs:10123) and
-//! `POST /vms/:id/oauth/exchange-code` (:10207): the browser OAuth link flow. The PKCE session store
-//! and the exchange (`kin-oauth-auth`, in the slot or on the controller) are vm2-oauth's, behind
-//! [`super::port::SlotCredRuntime`]; the grant is committed with [`super::commit`].
-
 use super::commit::{CommitArgs, commit_imported_oauth};
 use super::port::HelperError;
 use super::{actor_of, commit_ctx, err, ok, read_existing, seg4, st, summary};
@@ -22,12 +17,10 @@ use std::sync::LazyLock;
 use vm2_oauth::setup_token::{SETUP_TOKEN_FLAVOR, looks_like_official_setup_token};
 use vm2_slot::json_bridge::from_serde;
 
-/// `{ ok:false, error:{ message:'vm not found, 请先创建种子虚拟机' } }`.
 fn seed_vm_missing() -> Response {
     super::msg(404, "vm not found, 请先创建种子虚拟机")
 }
 
-/// `normalizeOauthFlavor(raw)` (oauth/oauth-auth-url.mjs:88).
 pub fn normalize_oauth_flavor(raw: &str) -> &'static str {
     let raw = if raw.is_empty() { "cai" } else { raw };
     let key = crate::handlers::slots::js::trim(raw)
@@ -40,7 +33,6 @@ pub fn normalize_oauth_flavor(raw: &str) -> &'static str {
     }
 }
 
-/// `a || b || ...` over body fields as a JS string (`String(x)` of the first truthy one).
 fn first_str(body: &Value, keys: &[&str], default: &str) -> String {
     keys.iter()
         .find_map(|k| body.get(*k).filter(|v| truthy(Some(v))))
@@ -48,7 +40,6 @@ fn first_str(body: &Value, keys: &[&str], default: &str) -> String {
         .unwrap_or_else(|| default.to_owned())
 }
 
-/// `slotProxyHint(px, label)` (panel-routes.mjs:1148).
 fn slot_proxy_hint(px: &Value, label: Option<String>) -> Value {
     if !truthy(px.get("host")) {
         return Value::Null;
@@ -63,7 +54,6 @@ fn slot_proxy_hint(px: &Value, label: Option<String>) -> Value {
     }
 }
 
-/// `String(e.message || e).slice(0, 240)`.
 fn slice240(s: &str) -> String {
     vm2_oauth::js::slice_utf16(s, 240)
 }
@@ -78,7 +68,6 @@ pub(super) fn codex_err_response(e: super::port::CodexCredError) -> Response {
     err(e.status, &e.code, &slice240(&e.message))
 }
 
-/// `POST /api/panel/vms/:id/oauth/generate-auth-url`.
 pub async fn generate_auth_url(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -152,7 +141,6 @@ pub async fn generate_auth_url(
 static NATIVE_SESSION: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^native-[a-f0-9]{32}$").expect("regex"));
 
-/// The exchange's failure answer (`catch (e)` of the route).
 fn exchange_failure(e: &HelperError) -> Response {
     let code = e.code.as_deref().unwrap_or("");
     if matches!(
@@ -167,7 +155,6 @@ fn exchange_failure(e: &HelperError) -> Response {
     json(st(status), &json!({ "ok": false, "error": error }))
 }
 
-/// `POST /api/panel/vms/:id/oauth/exchange-code`.
 pub async fn exchange_code(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,

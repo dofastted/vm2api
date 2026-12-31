@@ -1,8 +1,4 @@
-//! Read-only analytics endpoints for external control planes (`GET /api/panel/analytics/pool-mortality`,
-//! also delegated from `GET /api/integration/v1/analytics/pool-mortality`).
-//!
-//! All request-rate denominators strictly use `upstream_200_reqs`, excluding local `refusal_guard`
-//! 400 interceptions so mortality and refusal rates are never diluted.
+//! Denominators use upstream_200_reqs (excluding local refusal_guard 400s) so mortality/refusal rates are not diluted.
 
 use super::RequestMeta;
 use crate::response::{json, make_error_body};
@@ -208,8 +204,6 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Strictly parse an RFC3339 UTC/offset timestamp into epoch milliseconds (rejecting calendar
-/// rollover such as `2026-02-30` and offset-less timestamps).
 pub fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
     let s = raw.trim();
     let b = s.as_bytes();
@@ -525,7 +519,6 @@ fn median_f64(values: &mut [i64]) -> f64 {
     }
 }
 
-/// Pure aggregation combining compact per-VM counters into all 5 contract dimensions.
 pub fn aggregate_pool_mortality(
     q: &PoolMortalityQuery,
     now_ms: i64,
@@ -634,7 +627,6 @@ pub fn aggregate_pool_mortality(
             m.pool_name.clone()
         };
 
-        // Proxy ISP / /24 subnet dimension.
         let isp = if m.geo_isp.trim().is_empty() {
             "Unknown".to_owned()
         } else {
@@ -658,7 +650,6 @@ pub fn aggregate_pool_mortality(
         }
         s_row.total_cost_usd += cost;
 
-        // Email domain group dimension.
         let domain_group = normalize_email_domain_group(&m.email);
         let d_row = domain_map
             .entry((m.pool_id.clone(), domain_group.clone()))
@@ -678,7 +669,6 @@ pub fn aggregate_pool_mortality(
         d_row.upstream_200_reqs += upstream_200;
         d_row.total_cost_usd += cost;
 
-        // Subscription plan dimension.
         let plan = if m.plan.trim().is_empty() {
             "unknown".to_owned()
         } else {
@@ -702,7 +692,6 @@ pub fn aggregate_pool_mortality(
         p_row.upstream_200_reqs += upstream_200;
         p_row.total_cost_usd += cost;
 
-        // Account age bucket & migration source dimension.
         let age_bucket = compute_age_bucket(&m.vm_created_at, now_ms).to_owned();
         let migration_source =
             compute_migration_source(&m.vm_created_at, &m.joined_pool_at).to_owned();
@@ -1245,7 +1234,6 @@ mod tests {
                 .code,
             "invalid_time_range"
         );
-        // Reject calendar rollover and offset-less strings.
         assert_eq!(
             parse_pool_mortality_query(
                 "?window=custom&from=2026-02-30T00:00:00Z&to=2026-03-01T00:00:00Z",
@@ -1264,7 +1252,6 @@ mod tests {
             .code,
             "invalid_time_range"
         );
-        // Reject from >= to.
         assert_eq!(
             parse_pool_mortality_query(
                 "?window=custom&from=2026-12-22T00:00:00Z&to=2026-12-22T00:00:00Z",
@@ -1274,7 +1261,6 @@ mod tests {
             .code,
             "invalid_time_range"
         );
-        // Reject > 90 day span.
         assert_eq!(
             parse_pool_mortality_query(
                 "?window=custom&from=2026-09-01T00:00:00Z&to=2026-12-24T00:00:00Z",
@@ -1284,7 +1270,6 @@ mod tests {
             .code,
             "window_too_large"
         );
-        // Reject > 100 pool IDs.
         let many = (0..101)
             .map(|i| format!("p{i}"))
             .collect::<Vec<_>>()
@@ -1445,7 +1430,6 @@ mod tests {
         assert_eq!(p.cache_1h_write_tokens, 6000);
         assert_eq!(p.cache_5m_write_tokens, 19000);
 
-        // Proxy subnet collapses both Cogent /24 IPs together and handles invalid IP cleanly.
         assert_eq!(res.proxy_subnets.len(), 2);
         let cogent = res
             .proxy_subnets
@@ -1462,7 +1446,6 @@ mod tests {
             .unwrap();
         assert_eq!(unknown_px.isp, "Unknown");
 
-        // Email domain grouping.
         assert_eq!(res.email_domains.len(), 3);
         assert!(
             res.email_domains
@@ -1480,7 +1463,6 @@ mod tests {
                 .any(|d| d.domain_group == "privaterelay.appleid.com" && d.dead_accounts == 0)
         );
 
-        // Subscription plans.
         assert_eq!(res.subscription_plans.len(), 2);
         let max_plan = res
             .subscription_plans
@@ -1491,7 +1473,6 @@ mod tests {
         assert_eq!(max_plan.dead_accounts, 2);
         assert_eq!(max_plan.upstream_200_reqs, 1500);
 
-        // Age & migration cohorts.
         assert_eq!(res.age_migrations.len(), 3);
         assert!(
             res.age_migrations

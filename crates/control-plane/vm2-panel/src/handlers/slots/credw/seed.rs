@@ -1,10 +1,3 @@
-//! `GET /vms/:id/seed-settings` (panel-routes.mjs:8267) and `PUT /vms/:id/seed-settings` (:8300):
-//! the slot's seed policy (telemetry contract, timezone / locale) and the observed seed files.
-//! `readSeedSettings` (:12229) and the unsupported-host publication run here over the slot host
-//! seams; `applyNativeTelemetry` (vm/fleet-update.mjs:150), the CRAG telemetry readers and the
-//! proxy timezone lookup are [`super::port::SlotCredRuntime`] calls. Credential files are rewritten
-//! only through vm2-oauth's single writer.
-
 use super::commit::CommitCtx;
 use super::{commit_ctx, err, msg, ok, seg4};
 use crate::body::read_json_body;
@@ -23,7 +16,6 @@ use vm2_slot::json_bridge::{from_serde, to_serde};
 
 const SLOT_LOCALES: [&str; 4] = ["en_US.UTF-8", "zh_CN.UTF-8", "ja_JP.UTF-8", "C.UTF-8"];
 
-/// `defaultSeedPolicy(partial)` (protocol/seed-policy.mjs:153, vm2-slot's port).
 pub fn default_seed_policy(partial: &Value) -> Value {
     let p = match from_serde(partial) {
         JsValue::Object(o) => Some(o),
@@ -38,7 +30,6 @@ fn telemetry_enabled(policy: &Value) -> bool {
     policy.get("telemetry_disabled") == Some(&json!(false))
 }
 
-/// `seedTelemetryContract(pol, { disableNonessentialTraffic })` (protocol/seed-policy.mjs:132).
 pub fn seed_telemetry_contract(policy: &Value, disable_nonessential: bool) -> Map<String, Value> {
     let enabled = telemetry_enabled(policy);
     let mut env = Map::new();
@@ -70,7 +61,6 @@ pub fn seed_telemetry_contract(policy: &Value, disable_nonessential: bool) -> Ma
     m
 }
 
-/// `telemetryDisableNonessentialTraffic(routing)`.
 fn disable_nonessential(routing: &Value) -> bool {
     routing
         .get("telemetry")
@@ -78,7 +68,6 @@ fn disable_nonessential(routing: &Value) -> bool {
         == Some(&json!(true))
 }
 
-/// `readSeedSettings(projectRoot, vm)` (panel-routes.mjs:12229).
 async fn read_seed_settings(cx: &CommitCtx, vm: &Value) -> Map<String, Value> {
     let mut files = Map::new();
     for k in ["settings_json", "claude_setting", "kin_seed"] {
@@ -152,7 +141,6 @@ fn debug_query(search: &str) -> bool {
         .is_some_and(|(_, v)| v == "1")
 }
 
-/// `GET /api/panel/vms/:id/seed-settings`.
 pub async fn get_seed_settings(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -205,7 +193,6 @@ pub async fn get_seed_settings(
     ok(Value::Object(p))
 }
 
-/// `JSON.stringify([record.node_id, record.runtime, record.seed_policy, record.timezone, record.locale])`.
 fn revision(v: &Value) -> Value {
     json!([
         v.get("node_id").cloned().unwrap_or(Value::Null),
@@ -230,7 +217,6 @@ enum Persisted {
     },
 }
 
-/// `PUT /api/panel/vms/:id/seed-settings`.
 pub async fn put_seed_settings(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -356,7 +342,6 @@ pub async fn put_seed_settings(
         }
         timezone = Some(string_or_empty(synced.get("timezone")));
     }
-    // Only owned fields on the latest record, on the slot queue.
     let (cx2, id2, tz2, loc2) = (cx.clone(), id.clone(), timezone.clone(), locale.clone());
     let patch2 = patch.clone();
     let persisted = cx
@@ -529,9 +514,6 @@ pub async fn put_seed_settings(
     ok(Value::Object(data))
 }
 
-/// The unsupported-host seed publication (`withVmLock('seed-publication:...')` block): observe the
-/// slot's seed files, write the seed on the latest record, publish it, and give up if the record
-/// changed underneath (superseded).
 async fn publish_unsupported(cx: &CommitCtx, id: &str, vm: &Value, replace_env: bool) -> Value {
     let mut outcome = Map::new();
     outcome.insert("ok".into(), json!(false));
@@ -554,8 +536,6 @@ async fn publish_unsupported(cx: &CommitCtx, id: &str, vm: &Value, replace_env: 
         let seed = cx
             .rt
             .write_seed_files(&fresh, Some(&settings), Some(replace_env));
-        // panel-routes.mjs:8475: a throwing `writeSlotSeedFiles` goes straight to the catch
-        // (`seed_publish_failed`); nothing is published (`{ wrote: false, error }` = that throw).
         if seed.get("error").is_some() {
             return Err("seed_write_failed".to_owned());
         }

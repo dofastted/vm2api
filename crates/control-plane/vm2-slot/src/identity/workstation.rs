@@ -1,22 +1,9 @@
-//! The control-plane half of a slot's computer identity —
-//! identity/workstation-fingerprint.mjs (`takenFingerprintKeys` :31,
-//! `generateWorkstationFingerprint` :55, `ensureGuestMachineIdFile` :128) and
-//! the Linux workstation portrait of identity/workstation-profile.mjs
-//! (`slotIndex` :65, `workstationFamily` :71, `workstationSkuId` :81,
-//! `workstationKernel` :87).
-//!
-//! `device_id` stays a control-plane 64-hex value (never the SMBIOS UUID); the
-//! hostname / machine-id drawn here are replaced by the kin-computer ones in
-//! [`super::computer::assign_computer_fingerprint`]. Every draw goes through
-//! [`MachineRandom`] in Node's order.
-
 use crate::jscompat_local::json::{JsObject, JsValue, js_trim};
 use crate::machine_profile::valid_timezone;
 use crate::machine_spec::MachineRandom;
 
 pub const STANDARD_LOCALE: &str = "en_US.UTF-8";
 
-/// `HOSTNAME_RE` = `/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/`.
 pub fn is_hostname(s: &str) -> bool {
     let b = s.as_bytes();
     let ok = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit();
@@ -34,17 +21,15 @@ fn is_hex_len(s: &str, n: usize) -> bool {
     s.len() == n && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-/// `MACHINE_ID_RE` = `/^[0-9a-f]{32}$/i`.
 pub fn is_machine_id(s: &str) -> bool {
     is_hex_len(s, 32)
 }
 
-/// `DEVICE_ID_RE` = `/^[0-9a-f]{64}$/i`.
 pub fn is_device_id(s: &str) -> bool {
     is_hex_len(s, 64)
 }
 
-/// A JS `Set` of strings (insertion order kept: `--exclude-usernames` lists it).
+/// Insertion-ordered string set (order matters for `--exclude-usernames`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeySet(Vec<String>);
 
@@ -82,7 +67,6 @@ impl FromIterator<String> for KeySet {
     }
 }
 
-/// `takenFingerprintKeys(vms, { exceptId })`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TakenKeys {
     pub hostname: KeySet,
@@ -131,12 +115,10 @@ fn js_str(v: Option<&JsValue>) -> String {
         .unwrap_or_default()
 }
 
-/// `slotIndex(vm)`: `vm-<n>` or an all-digit id, else 0.
 pub fn slot_index(vm: &JsValue) -> f64 {
     let raw = js_str(vm.get("id").filter(|v| v.truthy()).or(vm.get("vmId")));
     let raw = js_trim(&raw);
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
-    // `/^vm-(\d+)$/i`, then `/^0*(\d+)$/` (= the whole all-digit id).
     let tail = raw
         .get(..3)
         .filter(|p| p.eq_ignore_ascii_case("vm-"))
@@ -148,7 +130,6 @@ pub fn slot_index(vm: &JsValue) -> f64 {
     }
 }
 
-/// `workstationFamily(vm)`.
 pub fn workstation_family(vm: &JsValue) -> &'static str {
     let fp = vm.get("fingerprint");
     let os_id = js_str(fp.and_then(|f| f.get("os_id"))).to_lowercase();
@@ -166,7 +147,6 @@ pub fn workstation_family(vm: &JsValue) -> &'static str {
     "ubuntu"
 }
 
-/// `workstationSkuId(vm)`.
 pub fn workstation_sku_id(vm: &JsValue) -> &'static str {
     let n = slot_index(vm);
     if n == 0.0 || n % 2.0 == 0.0 {
@@ -190,7 +170,6 @@ fn family_kernels(family: &str) -> &'static [&'static str] {
     }
 }
 
-/// `workstationKernel(vm)`.
 pub fn workstation_kernel(vm: &JsValue) -> &'static str {
     let list = family_kernels(workstation_family(vm));
     let n = slot_index(vm);
@@ -198,7 +177,6 @@ pub fn workstation_kernel(vm: &JsValue) -> &'static str {
     list[(n % list.len() as f64) as usize]
 }
 
-/// `generateWorkstationFingerprint(vm, { taken, now })`.
 pub fn generate_workstation_fingerprint(
     vm: &JsValue,
     taken: &TakenKeys,
@@ -248,8 +226,6 @@ pub fn generate_workstation_fingerprint(
     Ok(out)
 }
 
-/// `ensureGuestMachineIdFile(projectRoot, vm)`: `vms/<id>/machine-id` follows
-/// the record (rewritten when its content differs). `Ok(None)` = nothing to do.
 pub fn ensure_guest_machine_id_file(
     project_root: &str,
     vm: &JsValue,

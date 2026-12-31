@@ -1,5 +1,3 @@
-//! Route table: 机器 (plain Docker and KVM machines; `:host` = `local` or a node id).
-
 use super::spec::*;
 
 pub const ROUTES: &[RouteSpec] = &[

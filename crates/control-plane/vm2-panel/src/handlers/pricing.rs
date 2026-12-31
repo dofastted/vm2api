@@ -1,17 +1,5 @@
-//! `POST /api/panel/pricing/reprice` (panel-routes.mjs:11008-11027): rewrite the official cost
-//! columns of every `usage_logs` row in `[since, until]` with today's prices, then rewind the
-//! dashboard watermark and re-aggregate.
-//!
-//! Ports usage-logs-repo.mjs `_usageForPrice` / `_imageForPrice` / `_computeRepriceBatch` /
-//! `_applyPgRepriceUpdatesAsync` (write_actual_cost = false) / `repriceRangeAsync` /
-//! `invalidateBillingCache` (:953-1300, :1479-1555, :2010-2017). Prices come from the shared
-//! engine (`gateway_upstream::pricing::PriceCatalog::cost_columns_from_usage`, the Rust port of
-//! pricing.mjs `costColumnsFromUsage`, loaded with the same settings rows Node reads).
-//!
-//! Load shaping (the reason this exists in Rust): pages of 2000 rows read on the heavy pool, one
-//! `UNNEST` UPDATE per page in id order (no deadlocks with the log writer), and a pause between
-//! pages (`REPRICE_PAGE_PAUSE`) so a year of history never saturates PostgreSQL. A second reprice
-//! while one runs is refused with 409 (`reprice_busy`) instead of doubling the load.
+//! Paged UNNEST updates in id order (avoids deadlocks with the log writer) with REPRICE_PAGE_PAUSE
+//! between pages; concurrent reprices are rejected with 409.
 
 use super::RequestMeta;
 use crate::body::read_json_body_or_empty;
@@ -37,10 +25,8 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
 }
 
 const PAGE_SIZE: i64 = 2000;
-/// Pause between pages: bounds the write rate to ~2000 rows / (query time + 50 ms).
 pub const REPRICE_PAGE_PAUSE: Duration = Duration::from_millis(50);
 
-/// Aggregate of one reprice run (`{ rows, changed, still_unpriced, delta_usd }`).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct RepriceResult {
     pub rows: i64,
@@ -66,7 +52,6 @@ fn str_of(v: Option<&Value>) -> Option<String> {
     v.and_then(Value::as_str).map(str::to_owned)
 }
 
-/// One row's update tuple (`updates.push({...})`).
 struct Update {
     id: String,
     input_cost: Option<f64>,
@@ -87,7 +72,6 @@ fn opt_f64(v: Option<&Value>) -> Option<f64> {
     v.filter(|v| !v.is_null()).map(to_number)
 }
 
-/// `_computeRepriceBatch(rows, { writeActualCost: false })`.
 fn compute_batch(engine: &dyn PriceEngine, rows: &[Value]) -> (RepriceResult, Vec<Update>) {
     let mut out = RepriceResult::default();
     let mut updates = Vec::new();
@@ -227,7 +211,6 @@ const UPDATE_SQL: &str = "
              AND u.price_source IS DISTINCT FROM 'media_per_call'
         ";
 
-/// `_applyPgRepriceUpdatesAsync(pool, updates)` (id-sorted, one statement).
 async fn apply_updates(d: &UsageDeps, mut ups: Vec<Update>) -> Result<u64, String> {
     if ups.is_empty() {
         return Ok(0);
@@ -262,7 +245,6 @@ async fn apply_updates(d: &UsageDeps, mut ups: Vec<Update>) -> Result<u64, Strin
     .map_err(|e| e.to_string())
 }
 
-/// `repriceRangeAsync({ since, until })` on the heavy pool, paced.
 pub async fn reprice_range(
     d: &std::sync::Arc<UsageDeps>,
     engine: &dyn PriceEngine,
@@ -325,7 +307,6 @@ pub async fn reprice_range(
     out.delta_usd = vm2_store::jscompat_local::math_round(out.delta_usd * 1e8) / 1e8;
     if out.changed > 0 || out.rows > 0 {
         let _ = crate::aggregator::reset_watermark_before(d, &d.agg, Some(since_ms)).await;
-        // `invalidateBillingCache()`.
         for ns in [
             "billing-stats",
             "panel",
@@ -353,7 +334,6 @@ async fn reprice(
     let Some(d) = state.usage.clone() else {
         return unavailable();
     };
-    // `readBody(req, 8192)`: an unreadable / oversize body throws in Node (500); treated as `{}` → 400 here.
     let b = read_json_body_or_empty(body, 8192).await;
     let since = b
         .get("since")
@@ -456,7 +436,6 @@ mod tests {
         assert!(REPRICE_SELECT_COLUMNS.contains("advisor_usage"));
 
         let rows = vec![
-            // `upstream_model` unpriced -> falls back to `model`
             json!({
                 "id": "r1",
                 "created_at": "2026-12-17T00:00:00.000Z",
@@ -468,7 +447,6 @@ mod tests {
                 "total_cost": 0.01,
                 "pricing_model": "claude-sonnet-5",
             }),
-            // `upstream_model` and `model` both unpriced -> falls back to `requested_model`
             json!({
                 "id": "r2",
                 "created_at": "2026-12-17T00:00:01.000Z",
@@ -478,7 +456,6 @@ mod tests {
                 "total_cost": null,
                 "pricing_model": "unpriced",
             }),
-            // A media call keeps its per-call price.
             json!({
                 "id": "r3",
                 "created_at": "2026-12-17T00:00:02.000Z",
