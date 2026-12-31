@@ -1,19 +1,7 @@
-//! Exit plumbing sequences — ports of `ensureEgressNetwork` (:768),
-//! `ensureLocalProxyEgress` (:2366), `startProxyEgress` (:2422),
-//! `startEgressProcess` (:1786) / `startEgressContainer` (:1649),
-//! `stopEgressProcess` (:1934), `stopProxyEgress` (:2866),
-//! `inspectEgressProcessProcfs` (:2097) and `runExclusiveProxyEgress` (:2402),
-//! plus the vm2d-only startup claim.
-//!
-//! Every Docker call goes through [`EgressDocker`], every iptables/ip call
-//! through [`HostNet`], every process fact/action through [`HostProcs`], so a
-//! test can record the exact sequence and compare it with Node's.
-
 use std::sync::OnceLock;
 use std::time::Duration;
 
-/// Process-wide async mutex serializing `start_proxy_egress` and `stop_proxy_egress`
-/// to eliminate TOCTOU races on on-disk `egress.json` port allocation and cleanup.
+/// Process-wide lock serializing start/stop to prevent TOCTOU races on on-disk port allocation and cleanup.
 fn egress_lifecycle_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -41,14 +29,12 @@ use crate::naming::{
 };
 use crate::socks::{bound_proxy_url, proxy_blocked_reason};
 
-/// Where control-plane helpers run (`egressRuntime()`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Runtime {
     Process,
     Container,
 }
 
-/// `inspectEgressNetwork` result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EgressNet {
     pub name: String,
@@ -58,30 +44,21 @@ pub struct EgressNet {
     pub reused: bool,
 }
 
-/// Everything the exit sequences need from the host and the pool settings.
 pub struct Egress<'a, D: EgressDocker, H: HostNet, P: HostProcs> {
     pub docker: &'a D,
     pub host: &'a H,
     pub procs: &'a P,
     pub project_root: &'a str,
-    /// `settings.proxy_pool_config` (subnet pool, DNS primary, SVCB default, probe/fsm fields, ipv6).
     pub pool_config: Option<&'a JsObject>,
     pub runtime: Runtime,
-    /// Resolved helper binary (`resolveEgressBin`).
     pub bin: &'a str,
-    /// `KIN_PROXY_INTERNAL_PROBE=1`.
     pub internal_probe_env: bool,
-    /// Container → host path (`toHostPath`), for helper container mounts.
     pub host_root: &'a str,
-    /// `nativeDockerPlatform()`.
     pub platform: &'a str,
-    /// `VM2API_CONTAINER_NAME || 'vm2api'` (helper image source in container runtime).
     pub self_container: &'a str,
-    /// Poll interval of the listener / exit waits (Node: 50 ms; tests use 0).
     pub poll: Duration,
 }
 
-/// Outcome of starting (or reusing) one exit helper.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Started {
     pub network: String,
@@ -89,27 +66,24 @@ pub struct Started {
     pub subnet: String,
     pub gateway: String,
     pub ports: PortPair,
-    /// 0 in container runtime (the PID is in another namespace).
     pub pid: u32,
     pub reused: bool,
     pub reloaded: bool,
 }
 
-/// Startup claim of one helper (vm2d never rebuilds a helper on restart).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Claim {
-    /// Running with exactly the config and binary vm2d would start it with.
+    /// Config and binary match; left running untouched.
     Claimed { pid: u32 },
-    /// Running, but its config or binary differs: reported, left alone (a
-    /// rebuild would cut every connection through this exit).
+    /// Config or binary differs: reported only, never rebuilt (rebuilding cuts active connections).
     Drift {
         pid: u32,
         config_differs: bool,
         binary_differs: bool,
     },
-    /// No owned helper: the exit is down until a boot/repair starts it.
+    /// No owned helper running.
     NotRunning,
-    /// Local egress: no helper by design.
+    /// Local egress (no helper).
     Direct,
 }
 
@@ -117,7 +91,6 @@ fn ipv6_enabled(cfg: Option<&JsObject>) -> bool {
     cfg.and_then(|c| c.get("ipv6_enabled")) == Some(&JsValue::Bool(true))
 }
 
-/// `configuredDnsUpstream()`.
 pub fn configured_dns_upstream(cfg: Option<&JsObject>) -> String {
     match cfg.and_then(|c| c.get("dns_primary")) {
         Some(v) => super::config::dns_upstream_chain(v),
@@ -125,7 +98,6 @@ pub fn configured_dns_upstream(cfg: Option<&JsObject>) -> String {
     }
 }
 
-/// `{{range .IPAM.Config}}{{.Subnet}}|{{.Gateway}}{{end}}` split on `|`, as Node parses it.
 fn ipam_pair(view: &NetworkView) -> (String, String) {
     let text: String = view.ipam.iter().map(|(s, g)| format!("{s}|{g}")).collect();
     let mut parts = text.split('|');
@@ -145,7 +117,6 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
         }
     }
 
-    /// `inspectEgressNetwork(proxyId)`; `None` when absent or unreadable.
     pub async fn inspect_egress_network(&self, proxy_id: &str) -> Option<EgressNet> {
         let name = network_name(proxy_id);
         if name.is_empty() {
@@ -167,7 +138,6 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
         })
     }
 
-    /// `subnetArgsOrFallback`: `Ok(None)` = let the daemon pick (bad override).
     async fn subnet_for(
         &self,
         key: &str,
@@ -206,7 +176,6 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
             vm_label: None,
         };
         if let Err(e) = self.docker.network_create(&req).await {
-            // Node returns the CLI's stderr (`Error response from daemon: …`) as the error.
             return Err(match e {
                 crate::docker_api::DockerError::Api { message, .. } if !message.is_empty() => {
                     message
@@ -228,12 +197,10 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
         }
     }
 
-    /// `ensureEgressNetwork(proxyId)`: reuse, else create on a deterministic subnet.
     pub async fn ensure_egress_network(&self, proxy_id: &str) -> Result<EgressNet, String> {
         self.create_network(proxy_id, false).await
     }
 
-    /// `ensureLocalProxyEgress(proxy)`: the masquerade bridge of a local row (no helper).
     pub async fn ensure_local_proxy_egress(&self, proxy: &JsValue) -> Result<EgressNet, String> {
         let id = match proxy.get("id").filter(|v| v.truthy()) {
             Some(v) => v.to_js_string(),
@@ -242,7 +209,6 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
         self.create_network(&id, true).await
     }
 
-    /// `ensureProxyEgress(projectRoot, proxy)` under the exit's lane.
     pub async fn ensure_proxy_egress(
         &self,
         ops: &NetOps,
@@ -258,7 +224,6 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
         .await
     }
 
-    /// The config `startProxyEgress` would write for `proxy` on `ports` / `listen_host`.
     pub fn wanted_config(
         &self,
         proxy: &JsValue,
@@ -284,7 +249,6 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
         })
     }
 
-    /// `startProxyEgress(projectRoot, proxy, { ports })`: network → iptables → helper → listening.
     pub async fn start_proxy_egress(
         &self,
         proxy: &JsValue,
@@ -348,7 +312,6 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
         })
     }
 
-    /// `waitForEgressListen(host, port, ownerPid)`: up to 8 s.
     async fn wait_for_listen(&self, host: &str, port: u32, owner: u32) -> Option<bool> {
         let attempts = if self.poll.is_zero() {
             1
@@ -364,7 +327,6 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
         Some(false)
     }
 
-    /// `waitPortReleased(host, port)`: up to 3 s.
     async fn wait_port_released(&self, host: &str, port: u32) -> Result<(), String> {
         let attempts = if self.poll.is_zero() {
             1
@@ -403,7 +365,6 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
             .unwrap_or(0)
     }
 
-    /// `egressPidsForProxyConfig(projectRoot, proxyId)`.
     pub fn egress_pids_for_proxy_config(&self, proxy_id: &str) -> Vec<u32> {
         let dir = self.run_dir(proxy_id);
         let cfg = jspath::join(&[&dir, "egress.json"]);
@@ -415,7 +376,6 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
         pids
     }
 
-    /// `stopOwnedEgress(pid)`: TERM, wait up to 8 s, KILL, wait up to 3 s.
     async fn stop_owned(&self, pid: u32) -> Result<(), String> {
         if !self.procs.signal(pid, "TERM") && self.procs.alive(pid) {
             return Err("egress_stop_failed".into());
@@ -459,7 +419,6 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
         }
     }
 
-    /// `startEgressProcess(...)` for a per-exit helper: `(pid, reused, reloaded)`.
     pub async fn start_egress_process(
         &self,
         proxy_id: &str,
@@ -471,7 +430,6 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
             return Err("egress listen host required".into());
         }
         let dir = self.run_dir(proxy_id);
-        // `fs.mkdirSync(dir, { recursive: true, mode: 0o700 })` (egress.mjs:1817).
         {
             use std::os::unix::fs::DirBuilderExt as _;
             let _ = std::fs::DirBuilder::new()
@@ -687,7 +645,6 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
         Ok((0, false, false))
     }
 
-    /// `stopEgressProcess(projectRoot, proxyId)`: pending pids (still exiting) or done.
     pub async fn stop_egress_process(&self, proxy_id: &str) -> Result<Vec<u32>, String> {
         let dir = self.run_dir(proxy_id);
         let cfg_path = jspath::join(&[&dir, "egress.json"]);
@@ -722,7 +679,6 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
         Ok(pending)
     }
 
-    /// `stopProxyEgress(projectRoot, proxyId, { subnet })`: rules, helper, network.
     pub async fn stop_proxy_egress(
         &self,
         proxy_id: &str,
@@ -768,9 +724,7 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
             dns_port: ports.dns,
         });
         if tcp_collides || dns_collides {
-            // Skip only the specific port-keyed INPUT rule(s) whose fallback port collides:
-            // - TCP multiport rule (`--dports {tcp},{dns}`) depends on both tcp & dns
-            // - UDP rule (`--dport {dns}`) depends only on dns
+            // Skip only the INPUT rule(s) whose fallback port collides with another proxy.
             plan.del.retain(|args| {
                 if !args.iter().any(|a| a == "INPUT") {
                     return true;
@@ -785,9 +739,7 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
         }
         remove_iptables(&plan, self.host).await;
         if tcp_collides || dns_collides {
-            // Bridge-scoped exact cleanup: inspect `filter/INPUT` and delete only rules bound to
-            // this proxy's unique bridge interface (`-i <bridge>`), preventing host rule residue
-            // without ever touching another proxy's rules.
+            // Delete only filter/INPUT rules bound to this proxy's bridge (`-i <bridge>`) to avoid touching other proxies.
             let list_args: Vec<String> = ["-t", "filter", "-S", "INPUT"]
                 .iter()
                 .map(|s| (*s).to_string())
@@ -815,7 +767,6 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
         Ok(true)
     }
 
-    /// `inspectEgressProcessProcfs(projectRoot, proxyId)`: `(pid, listen_tcp)` of an owned helper.
     pub fn helper_status(&self, proxy_id: &str) -> Option<(u32, String)> {
         let dir = self.run_dir(proxy_id);
         let pid = Self::read_pid(&jspath::join(&[&dir, "egress.pid"]));
@@ -829,9 +780,7 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
         ))
     }
 
-    /// vm2d startup: claim the helper of each exit in use. Reads only — no
-    /// signal, no spawn, no docker mutation — so a control-plane restart never
-    /// cuts a slot's connections or moves its exit.
+    /// Startup claim is read-only (no signal/spawn/docker mutation) so restarts never drop active connections.
     pub async fn claim(&self, proxy: &JsValue) -> Claim {
         if is_local_egress_proxy(Some(proxy)) {
             return Claim::Direct;
@@ -884,8 +833,6 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
         }
     }
 
-    /// The body a start would write now, using the started port pair and the
-    /// live network's gateway (no allocation, no creation).
     async fn claim_wanted_body(&self, proxy: &JsValue, proxy_id: &str) -> Option<String> {
         let v6 = ipv6_enabled(self.pool_config);
         let url = bound_proxy_url(Some(proxy), v6).ok()?;
@@ -920,7 +867,6 @@ fn write_0600(path: &str, body: &str) -> Result<(), String> {
     f.write_all(body.as_bytes()).map_err(|e| e.to_string())
 }
 
-/// `writeConfigAtomic(file, body)`: 0600 temp file + rename.
 fn write_atomic(path: &str, body: &str) -> Result<(), String> {
     let hex = crate::util::random_hex(4).map_err(|e| e.to_string())?;
     let tmp = format!("{path}.{}.{hex}.tmp", std::process::id());
@@ -1084,8 +1030,6 @@ mod stop_proxy_egress_tests {
         let other_id = "px-other";
         let fallback = ports_for_proxy(target_id);
 
-        // Simulate `px-other` holding the exact fallback TCP/DNS port pair of `px-target`,
-        // while `px-target` has no persisted `egress.json`.
         let other_dir = egress_run_dir(&root, other_id);
         std::fs::create_dir_all(&other_dir).unwrap();
         std::fs::write(
@@ -1128,7 +1072,6 @@ mod stop_proxy_egress_tests {
             "port-keyed INPUT -D deletions must be skipped when fallback ports collide: {calls:?}"
         );
 
-        // Partial collision: only TCP collides, DNS does not -> UDP INPUT rule is still deleted.
         std::fs::write(
             jspath::join(&[&other_dir, "egress.json"]),
             format!(
@@ -1157,7 +1100,6 @@ mod stop_proxy_egress_tests {
             "colliding TCP INPUT rule must be skipped: {partial_calls:?}"
         );
 
-        // Bridge-scoped exact cleanup when `-S INPUT` reports live rules for both target & other.
         let target_bridge = bridge_name(target_id);
         let other_bridge = bridge_name(other_id);
         *host.input_rules_stdout.lock().unwrap() = format!(
@@ -1195,7 +1137,6 @@ mod stop_proxy_egress_tests {
         );
         host.input_rules_stdout.lock().unwrap().clear();
 
-        // Remove the colliding proxy's config -> fallback no longer collides, INPUT rules deleted.
         std::fs::remove_dir_all(&other_dir).unwrap();
         host.calls.lock().unwrap().clear();
         assert!(egress.stop_proxy_egress(target_id, None).await.unwrap());

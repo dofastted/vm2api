@@ -1,15 +1,3 @@
-//! 用户/租户: first-install onboarding (`GET/PUT /api/panel/onboarding`).
-//!
-//! Ports `src/lib/admin/panel-routes.mjs:3350-3389` (route), :538 (`tenantOwnerIdOrSentinel`),
-//! :562-600 (`collectOnboardingFacts`, `onboardingPayloadFor`) and `src/lib/admin/onboarding.mjs`
-//! (`stepsForRole`, `onboardingUserOf`, `onboardingRoleOf`, `panelBaseUrl`, `adminPasswordDone`,
-//! `vmStepFacts`, `isStepDone`, `buildOnboardingPayload`, `recordOf`, `applyOnboardingAction`,
-//! `setOnboardingProfile`, `loadOnboardingState`/`saveOnboardingState`).
-//!
-//! `action=profile` applies a usage profile (routing + distill + JEV + refusal hot reload,
-//! usage-profile.mjs) through the [`crate::services::UsageProfiles`] port, which the settings
-//! package (P5) implements; mode validation happens here exactly like Node.
-
 use super::keyscope::{get, normalize_owner_id};
 use crate::acl::normalize_panel_role;
 use crate::auth::{AuthContext, AuthKind};
@@ -42,7 +30,6 @@ pub const MASTER_ONBOARDING_USER: &str = "__master__";
 const DEFAULT_ADMIN_PASSWORD: &str = "123456";
 const MISSING_TENANT_SENTINEL: &str = "__missing_tenant_id__";
 
-/// `stepsForRole(role)`.
 fn steps_for_role(role: &str) -> &'static [&'static str] {
     match role {
         "admin" => &[
@@ -64,7 +51,6 @@ fn steps_for_role(role: &str) -> &'static [&'static str] {
     }
 }
 
-/// `onboardingUserOf(req)`.
 fn onboarding_user_of(auth: &AuthContext) -> String {
     if auth.is_master_kind() {
         return MASTER_ONBOARDING_USER.to_owned();
@@ -77,7 +63,6 @@ fn onboarding_user_of(auth: &AuthContext) -> String {
     }
 }
 
-/// `onboardingRoleOf(req)`.
 fn onboarding_role_of(auth: &AuthContext) -> String {
     if auth.is_master_kind() {
         return "admin".into();
@@ -87,13 +72,11 @@ fn onboarding_role_of(auth: &AuthContext) -> String {
         .to_owned()
 }
 
-/// `panelBaseUrl(raw)`.
 fn panel_base_url(raw: Option<&str>) -> Option<String> {
     let s = js_trim(raw?).trim_end_matches('/').to_owned();
     (!s.is_empty()).then_some(s)
 }
 
-/// `chosenProfile(value)`.
 fn chosen_profile(v: Option<&Value>) -> Option<&'static str> {
     match v.and_then(Value::as_str) {
         Some("personal") => Some("personal"),
@@ -102,7 +85,6 @@ fn chosen_profile(v: Option<&Value>) -> Option<&'static str> {
     }
 }
 
-/// `recordOf(state, username)`.
 struct Rec {
     status: String,
     profile: Option<&'static str>,
@@ -131,7 +113,6 @@ fn record_of(state: &Map<String, Value>, user: &str) -> Rec {
     }
 }
 
-/// `loadOnboardingState(settings)`.
 async fn load_state(data: &PanelData) -> Map<String, Value> {
     match data.store.settings().get(ONBOARDING_STATE_KEY).await {
         Ok(Some(Value::Object(m))) => m,
@@ -139,7 +120,6 @@ async fn load_state(data: &PanelData) -> Map<String, Value> {
     }
 }
 
-/// `statusRecord(state, username, status, now, guide_used)`.
 fn status_record(state: &Map<String, Value>, user: &str, status: &str, now: &str) -> Value {
     let prev = record_of(state, user);
     let mut rec = Map::new();
@@ -152,7 +132,6 @@ fn status_record(state: &Map<String, Value>, user: &str, status: &str, now: &str
     Value::Object(rec)
 }
 
-/// Facts for `isStepDone` (`collectOnboardingFacts`).
 struct Facts {
     admin_password_done: bool,
     proxy_count: usize,
@@ -210,7 +189,6 @@ async fn collect_facts(state: &PanelState, data: &PanelData, auth: &AuthContext)
         .iter()
         .filter(|k| {
             let owner = normalize_owner_id(k.user_id.as_ref().map(|s| json!(s)).as_ref());
-            // `role === 'user' ? keys.filter(panelOwnsKey) : keys`
             let mine = if !tenant || matches!(auth.kind, AuthKind::Integration) {
                 true
             } else if auth.is_master_kind() {
@@ -242,7 +220,6 @@ async fn collect_facts(state: &PanelState, data: &PanelData, auth: &AuthContext)
     }
 }
 
-/// `isStepDone(id, facts)`.
 fn is_step_done(id: &str, f: &Facts) -> bool {
     match id {
         "admin_password" => f.admin_password_done,
@@ -255,7 +232,6 @@ fn is_step_done(id: &str, f: &Facts) -> bool {
     }
 }
 
-/// `onboardingPayloadFor(req, ctx)` -> `buildOnboardingPayload(...)`.
 async fn payload(state: &PanelState, data: &PanelData, auth: &AuthContext) -> Value {
     let user = onboarding_user_of(auth);
     let role = onboarding_role_of(auth);
@@ -276,7 +252,6 @@ async fn payload(state: &PanelState, data: &PanelData, auth: &AuthContext) -> Va
         "user": user,
         "role": role,
         "status": status,
-        // `updated_at` is never passed to buildOnboardingPayload by the route (Node quirk).
         "updated_at": null,
         "needs_welcome": !rec.guide_used,
         "base_url": panel_base_url(state.config.env.get("PUBLIC_BASE_URL").filter(|s| !s.is_empty())),
@@ -295,7 +270,6 @@ fn bad_request(code: &str, message: &str) -> Response {
     )
 }
 
-/// `GET /api/panel/onboarding`.
 async fn onboarding_get(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -306,7 +280,6 @@ async fn onboarding_get(
     json(StatusCode::OK, &ok(payload(&state, data, &auth).await))
 }
 
-/// `PUT /api/panel/onboarding`.
 async fn onboarding_put(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -335,8 +308,6 @@ async fn onboarding_put(
         let Some(profile) = chosen_profile(mode) else {
             return bad_request("invalid_profile", "mode 必须是 personal 或 relay");
         };
-        // PANELGAPS (P3-07): `applyUsageProfile` over the P5 runtime (routing patch, distill
-        // rules, JEV, refusal guards); without P5 the onboarding facts port answers.
         let applied = match state.p5.clone() {
             Some(d) if d.routing.is_some() => {
                 let result = crate::usage_profile::apply_usage_profile(&d, profile).await;

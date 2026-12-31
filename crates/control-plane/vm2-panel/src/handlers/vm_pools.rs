@@ -1,12 +1,3 @@
-//! Legacy account pools (`/api/panel/vm-pools`), mirrored into `scheduler_pools`:
-//!
-//! * routes — `panel-routes.mjs:3568-3640`;
-//! * validation — `admin/vm-pools.mjs` (`normalizePoolName`, `normalizePoolMembers` with the
-//!   Gemini Gemini members, `normalizePoolClientPolicy`, `parsePoolPatch`, `vmPoolHttpStatus`);
-//! * the dual write inside the `vm_pools` transaction — `syncVmPoolToSchedulerPoolPgTx`
-//!   (`scheduler-pools-routes.mjs:1140-1363`: `mapSchedulerSyncConstraint`,
-//!   `buildSyncedVmPoolMembers`, `disambiguateLegacyPoolSlug`).
-
 use super::p7util::{decode_last_segment, deps_or_500, js_string_of, utf16_len};
 use crate::body::read_json_body_or_empty;
 use crate::p7::P7Deps;
@@ -41,7 +32,6 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
 const NAME_MAX: usize = 40;
 const POOL_CLIENT_POLICIES: &[&str] = &["off", "claude_code", "claude_code_or_omp"];
 
-/// A thrown `Object.assign(new Error(message), { code })`.
 #[derive(Debug)]
 struct PoolErr {
     code: String,
@@ -66,7 +56,6 @@ impl From<StoreError> for PoolErr {
     }
 }
 
-/// `vmPoolHttpStatus(code)`.
 pub fn vm_pool_http_status(code: &str) -> StatusCode {
     match code {
         "vm_pool_not_found" => StatusCode::NOT_FOUND,
@@ -91,7 +80,6 @@ fn fail(e: &PoolErr, fallback: &str) -> Response {
     )
 }
 
-/// `normalizePoolName(value)`.
 fn normalize_pool_name(value: Option<&Value>) -> Result<String, PoolErr> {
     let raw = match value {
         None | Some(Value::Null) => String::new(),
@@ -107,7 +95,6 @@ fn normalize_pool_name(value: Option<&Value>) -> Result<String, PoolErr> {
     Ok(name)
 }
 
-/// `normalizePoolMembers(value, vms, { geminiEnvIds, keepIds })`; `Ok(None)` for `null`/absent.
 fn normalize_pool_members(
     value: Option<&Value>,
     known: &HashSet<String>,
@@ -124,7 +111,6 @@ fn normalize_pool_members(
     let mut ids: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for item in arr {
-        // String(item || '').trim()
         let s = if vm2_store::jscompat_local::truthy(item) {
             js_string_of(item)
         } else {
@@ -169,7 +155,6 @@ fn normalize_pool_members(
     Ok(Some(ids))
 }
 
-/// `normalizePoolClientPolicy(value)`.
 fn normalize_pool_client_policy(value: Option<&Value>) -> Result<Option<String>, PoolErr> {
     match value {
         None | Some(Value::Null) => Ok(None),
@@ -182,7 +167,6 @@ fn normalize_pool_client_policy(value: Option<&Value>) -> Result<Option<String>,
     }
 }
 
-/// `geminiEnvIdsForPools(body?.vm_ids)`: asked only when a submitted member looks like a Gemini id.
 async fn gemini_ids_for(deps: &P7Deps, vm_ids: Option<&Value>) -> Option<HashSet<String>> {
     let arr = vm_ids?.as_array()?;
     if !arr.iter().any(|v| v.as_str().is_some_and(is_gemini_env_id)) {
@@ -216,9 +200,6 @@ fn pool_json(p: &VmPoolRecord) -> Value {
     })
 }
 
-// ----------------------------------------------------------------------------- scheduler mirror
-
-/// `mapSchedulerSyncConstraint(error, { op })`.
 fn map_scheduler_sync_constraint(e: StoreError, remove: bool) -> StoreError {
     let Some(code) = e.sqlstate().map(str::to_owned) else {
         return e;
@@ -248,7 +229,6 @@ fn map_scheduler_sync_constraint(e: StoreError, remove: bool) -> StoreError {
     e
 }
 
-/// `isCodexVm(vm)`: GPT slots are not part of the Rust rewrite; only the recorded kind is read.
 fn is_codex_vm(vm: &Value) -> bool {
     let s = |k: &str| vm.get(k).and_then(Value::as_str).unwrap_or("");
     s("platform") == "openai"
@@ -256,7 +236,6 @@ fn is_codex_vm(vm: &Value) -> bool {
         || vm.get("codex_kernel") == Some(&Value::Bool(true))
 }
 
-/// `disambiguateLegacyPoolSlug(baseSlug, poolId, isTaken)`.
 fn disambiguate_legacy_pool_slug(base: &str, pool_id: &str, taken: &HashSet<String>) -> String {
     let is_taken = |c: &str| taken.contains(&c.to_lowercase());
     if !is_taken(base) {
@@ -297,7 +276,6 @@ struct MemberRow {
     created_at: Option<String>,
 }
 
-/// `syncVmPoolToSchedulerPoolPgTx(client, 'upsert', pool, vms)`.
 async fn sync_upsert(
     tx: &tokio_postgres::Transaction<'_>,
     pool: &VmPoolRecord,
@@ -355,7 +333,6 @@ async fn sync_upsert(
         )
         .await?;
     }
-    // `Array.isArray(pool.vm_ids)` always holds for a repo record.
     let rows = tx
         .query(
             "SELECT node_type, node_id, enabled, member_role, weight_tier_override, sub_weight_override, member_order, created_at FROM scheduler_pool_members WHERE pool_id = $1 ORDER BY member_order, node_type, node_id",
@@ -406,7 +383,6 @@ async fn sync_upsert(
     ])
 }
 
-/// `buildSyncedVmPoolMembers(existingMembers, vmIds, vms)`.
 fn build_synced_vm_pool_members(
     existing: Vec<MemberRow>,
     vm_ids: &[String],
@@ -418,7 +394,6 @@ fn build_synced_vm_pool_members(
     let mut prev_by_vm: std::collections::HashMap<String, MemberRow> =
         std::collections::HashMap::new();
     for m in vm_rows {
-        // `new Map(...)`: a later entry with the same key wins.
         prev_by_vm.insert(m.node_id.clone(), m);
     }
     let mut out: Vec<MemberRow> = Vec::new();
@@ -456,7 +431,6 @@ fn build_synced_vm_pool_members(
     out
 }
 
-/// `syncVmPoolToSchedulerPoolPgTx(client, 'delete', { id })`.
 async fn sync_delete(
     tx: &tokio_postgres::Transaction<'_>,
     id: &str,
@@ -531,7 +505,7 @@ async fn sync_delete(
     ])
 }
 
-/// Pins a closure to the higher-ranked [`vm2_store::repos::TxHook`] signature.
+/// Pins a closure to the higher-ranked `TxHook` signature.
 fn tx_hook<T, F>(f: F) -> F
 where
     F: for<'a> Fn(&'a tokio_postgres::Transaction<'a>, &'a T) -> HookFuture<'a> + Send + Sync,
@@ -539,7 +513,6 @@ where
     f
 }
 
-/// `/^pool_[a-f0-9]{8}$/`.
 fn is_legacy_pool_id(s: &str) -> bool {
     s.strip_prefix("pool_").is_some_and(|h| {
         h.len() == 8
@@ -548,9 +521,6 @@ fn is_legacy_pool_id(s: &str) -> bool {
     })
 }
 
-// ----------------------------------------------------------------------------- routes
-
-/// `GET /api/panel/vm-pools`.
 async fn list(State(state): State<PanelState>) -> Response {
     let Some(deps) = deps_or_500(&state) else {
         return crate::p7::missing();
@@ -564,7 +534,6 @@ async fn list(State(state): State<PanelState>) -> Response {
     }
 }
 
-/// `POST /api/panel/vm-pools`.
 async fn create(State(state): State<PanelState>, body: Body) -> Response {
     let Some(deps) = deps_or_500(&state) else {
         return crate::p7::missing();
@@ -581,7 +550,6 @@ async fn create(State(state): State<PanelState>, body: Body) -> Response {
             gemini.as_ref(),
             &HashSet::new(),
         )?;
-        // `{ enabled = true }` then `enabled !== false`.
         let enabled = body.get("enabled") != Some(&Value::Bool(false));
         let id_values: Option<Vec<Value>> = ids.map(|v| v.into_iter().map(Value::String).collect());
         let store = deps.store.clone();
@@ -616,7 +584,6 @@ async fn create(State(state): State<PanelState>, body: Body) -> Response {
     }
 }
 
-/// `PATCH /api/panel/vm-pools/:id`.
 async fn update(
     State(state): State<PanelState>,
     Extension(meta): Extension<super::RequestMeta>,
@@ -637,7 +604,6 @@ async fn update(
         let Some(pool) = repo.get(&id).await? else {
             return Ok(None);
         };
-        // parsePoolPatch
         let has_name = patch.get("name").is_some_and(|v| !v.is_null());
         let has_enabled = patch.get("enabled").is_some_and(|v| !v.is_null());
         let has_vm_ids = patch.contains_key("vm_ids");
@@ -729,7 +695,6 @@ async fn update(
     }
 }
 
-/// `DELETE /api/panel/vm-pools/:id`.
 async fn remove(
     State(state): State<PanelState>,
     Extension(meta): Extension<super::RequestMeta>,
@@ -740,8 +705,7 @@ async fn remove(
     let Some(id) = decode_last_segment(&meta.path) else {
         return crate::response::internal_error();
     };
-    // Reject missing and in-use pools before revoking any live bindings.
-    // delete_if_unused repeats both checks under the pool reference lock.
+    // Pre-check missing/in-use before revoking live bindings; delete_if_unused re-checks under the lock.
     let repo = deps.store.vm_pools();
     match repo.get(&id).await {
         Ok(Some(_)) => {}

@@ -1,5 +1,3 @@
-//! Route table: 插件 (8 endpoints).
-
 use super::spec::*;
 
 pub const ROUTES: &[RouteSpec] = &[

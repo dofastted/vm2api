@@ -1,28 +1,12 @@
-//! Response envelopes and error bodies, as the Node panel writes them.
-//!
-//! * `panel.ok(data, meta)` -> `{ ok: true, data, meta? }` (`src/lib/admin/panel-api.mjs:168`).
-//! * `makeError({ type, code, message, status, ... })` -> `{ error: { type, code, message, param?, details? } }`
-//!   (`src/lib/core/errors.mjs:562`).
-//! * Panel-style failures -> `{ ok: false, error: { code, message, ... } }`.
-//! * `negotiateEncoding` (`src/lib/http/respond.mjs:34-90`) and the JSON compression rules of
-//!   `json()` (`respond.mjs:425-508`) are applied by the outer layer in [`crate::app`].
-//!
-//! 401 is reserved for authentication failures: [`json`] refuses to build it (it would make the
-//! web console drop the session); the only 401 builders live in [`crate::auth`].
-
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
 use http::{HeaderValue, StatusCode, header};
 use serde_json::{Value, json};
 
-/// Marker extension: the body is a JSON document produced by [`json`] (eligible for compression).
 #[derive(Clone, Copy, Debug)]
 pub struct JsonBody;
 
-/// Serialize `body` as `application/json; charset=utf-8`.
-///
-/// A 401 status is turned into 500 (and asserts in debug builds): only `crate::auth` answers 401,
-/// and `tests/no_stray_401.rs` checks that no other module names the status.
+/// Converts 401 to 500 (asserts in debug): only `crate::auth` may emit 401.
 pub fn json(status: StatusCode, body: &Value) -> Response {
     let status = if status == StatusCode::UNAUTHORIZED {
         debug_assert!(false, "unauthorized status outside crate::auth");
@@ -45,22 +29,18 @@ fn build_json(status: StatusCode, body: &Value) -> Response {
     res
 }
 
-/// `panel.ok(data)`.
 pub fn ok(data: Value) -> Value {
     json!({ "ok": true, "data": data })
 }
 
-/// `makeError({ type, code, message })` body.
 pub fn make_error_body(kind: &str, code: &str, message: &str) -> Value {
     json!({ "error": { "type": kind, "code": code, "message": message } })
 }
 
-/// `{ ok: false, error: { code, message } }`.
 pub fn fail_body(code: &str, message: &str) -> Value {
     json!({ "ok": false, "error": { "code": code, "message": message } })
 }
 
-/// The panel 404 at the end of the `/api/panel` block (`panel-routes.mjs:12141`).
 pub fn panel_route_not_found() -> Response {
     json(
         StatusCode::NOT_FOUND,
@@ -68,7 +48,6 @@ pub fn panel_route_not_found() -> Response {
     )
 }
 
-/// The server-wide 404 for unknown `/admin/*` paths (`server.mjs:3204`).
 pub fn server_not_found(path: &str) -> Response {
     json(
         StatusCode::NOT_FOUND,
@@ -76,7 +55,7 @@ pub fn server_not_found(path: &str) -> Response {
     )
 }
 
-/// Registered-but-not-yet-ported endpoint. 501, never 404/401, so the console shows a plain error.
+/// Registered-but-not-yet-ported endpoint: 501, never 404/401, so the console keeps the session.
 pub fn not_implemented(method: &str, path_pattern: &str) -> Response {
     json(
         StatusCode::NOT_IMPLEMENTED,
@@ -92,7 +71,6 @@ pub fn not_implemented(method: &str, path_pattern: &str) -> Response {
     )
 }
 
-/// `server.mjs:3205-3217`: an unexpected failure (no structured body) -> 500 `internal error`.
 pub fn internal_error() -> Response {
     json(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -100,7 +78,6 @@ pub fn internal_error() -> Response {
     )
 }
 
-/// A response built from an explicit status, body and extra headers (handlers' error path).
 #[derive(Clone, Debug)]
 pub struct ApiError {
     pub status: StatusCode,
@@ -117,12 +94,10 @@ impl ApiError {
         }
     }
 
-    /// `makeError({ type, code, message, status })`.
     pub fn make(status: StatusCode, kind: &str, code: &str, message: &str) -> Self {
         Self::new(status, make_error_body(kind, code, message))
     }
 
-    /// `{ ok:false, error:{ code, message } }`.
     pub fn fail(status: StatusCode, code: &str, message: &str) -> Self {
         Self::new(status, fail_body(code, message))
     }
@@ -138,12 +113,10 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Accept-Encoding negotiation (`negotiateEncoding(header, ['br','gzip'])`).
 pub fn negotiate_encoding(header: Option<&str>) -> Option<&'static str> {
     negotiate_encoding_with_identity(header).0
 }
 
-/// The preferred encoding and whether a caller may fall back to an uncompressed response.
 pub fn negotiate_encoding_with_identity(header: Option<&str>) -> (Option<&'static str>, bool) {
     let Some(header) = header.filter(|h| !h.is_empty()) else {
         return (None, true);
@@ -214,7 +187,6 @@ pub fn negotiate_encoding_with_identity(header: Option<&str>) -> (Option<&'stati
     (best, identity.or(wildcard) != Some(0.0))
 }
 
-/// `/^(?:0(?:\.\d+)?|1(?:\.0+)?)$/`.
 fn is_rfc_qvalue(v: &str) -> bool {
     let b = v.as_bytes();
     match b.first() {

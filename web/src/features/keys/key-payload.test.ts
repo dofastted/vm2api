@@ -558,10 +558,62 @@ describe('key scope wording', () => {
 })
 
 describe('key editor', () => {
+  it('sorts healthy accounts first and surfaces status badges and platform lock hint in 指定账号 mode', () => {
+    const options = keyVmOptions(
+      [
+        {
+          id: 'vm-empty',
+          platform: 'anthropic',
+          has_token: false,
+          availability_state: 'unavailable',
+        },
+        {
+          id: 'vm-dead',
+          platform: 'anthropic',
+          has_token: true,
+          availability_state: 'unavailable',
+        },
+        {
+          id: 'vm-ok',
+          platform: 'anthropic',
+          has_token: true,
+          availability_state: 'available',
+          schedulable: true,
+        },
+      ],
+      false,
+      null
+    )
+    expect(options.map((o) => o.pin.id)).toEqual([
+      'vm-ok',
+      'vm-dead',
+      'vm-empty',
+    ])
+    expect(options.map((o) => o.statusText)).toEqual([
+      null,
+      '不可用',
+      '未导入凭证',
+    ])
+  })
+
   it('requires a visible slot before submitting a VM key', () => {
     const client = new QueryClient()
     const slots = [
-      { id: 'vm-a-01', platform: 'anthropic', owner_user_id: 'u1' },
+      {
+        id: 'vm-a-01',
+        platform: 'anthropic',
+        owner_user_id: 'u1',
+        has_token: true,
+        availability_state: 'available' as const,
+        schedulable: true,
+      },
+      {
+        id: 'vm-c-01',
+        platform: 'openai',
+        owner_user_id: 'u1',
+        has_token: false,
+        availability_state: 'unavailable' as const,
+      },
     ]
     const submitted: KeyDraft[] = []
     formMock.enabled = true
@@ -591,17 +643,19 @@ describe('key editor', () => {
       const submit = () =>
         formMock.forms[0].onSubmit!({ preventDefault() {} } as never)
       const initial = render()
-      expect(initial).toContain('可用 VM')
+      expect(initial).toContain('指定账号')
       expect(initial).not.toContain('绑定 VM 槽位')
       formMock.chooseScope!('vm')
       const single = render()
-      expect(single).toContain('可用 VM（已选 0 / 1）')
+      expect(single).toContain('指定账号（已选 0 / 2）')
+      expect(single).toContain('未导入凭证')
       expect(single).not.toContain('绑定 VM 槽位')
       submit()
       expect(submitted).toHaveLength(0)
       formMock.inputs.find((i) => i.value === 'vm-a-01')!.onChange!({} as never)
       const selected = render()
-      expect(selected).toContain('可用 VM（已选 1 / 1）')
+      expect(selected).toContain('指定账号（已选 1 / 2）')
+      expect(selected).toContain('已限定 Anthropic 平台')
       expect(selected).toContain('仅可使用 Claude')
       render([])
       submit()

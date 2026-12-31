@@ -1,13 +1,3 @@
-//! 密钥 / 集成: admin management of the external Integration API (`/api/panel/integration/*`).
-//!
-//! Ports `src/lib/admin/integration-routes.mjs:775-865` (`handleIntegrationAdminRoute`) and the
-//! store half of `src/lib/admin/integration-tokens.mjs` (`IntegrationTokenStore.getConfig`,
-//! `updateConfig`, `listTokens`, `createToken`, `updateToken`, `deleteToken`, `normalizeScopes`,
-//! `normalizeAllowedIps`, `normalizeCustomAuthHeader`, `publicIntegrationTokenView`). State lives
-//! in `settings` (`integration_api_config`, `integration_api_tokens`, JSON); tokens are stored as
-//! HMAC-SHA256 hashes only. Not reachable through integration delegation (Node dispatches it only
-//! for `!delegated`; the gate's delegated path falls through to the 404/ACL like Node).
-
 use super::jsval::{is_nullish, js_len};
 use crate::auth::{AuthContext, AuthKind};
 use crate::jscompat_local::{js_string, js_trim, truthy};
@@ -99,7 +89,6 @@ static HEADER_NAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9-]{0,63}$").expect("header regex"));
 static SPLIT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\s,]+").expect("split regex"));
 
-/// `Object.assign(new Error(message), { code })`.
 #[derive(Debug)]
 struct IntError {
     code: &'static str,
@@ -113,7 +102,6 @@ fn err(code: &'static str, message: impl Into<String>) -> IntError {
     }
 }
 
-/// `errBody(code, message)`.
 fn err_body(status: StatusCode, code: &str, message: &str) -> Response {
     json(
         status,
@@ -121,9 +109,6 @@ fn err_body(status: StatusCode, code: &str, message: &str) -> Response {
     )
 }
 
-// ------------------------------------------------------------------------------- normalizers
-
-/// `String(s).split(/[\s,]+/).map(trim).filter(Boolean)` for a string, the array as-is, else None.
 fn raw_list(input: &Value) -> Option<Vec<Value>> {
     match input {
         Value::Array(items) => Some(items.clone()),
@@ -139,7 +124,6 @@ fn raw_list(input: &Value) -> Option<Vec<Value>> {
     }
 }
 
-/// `String(item || '').trim()`.
 fn item_text(v: &Value) -> String {
     if truthy(Some(v)) {
         js_trim(&js_string(Some(v))).to_owned()
@@ -148,7 +132,6 @@ fn item_text(v: &Value) -> String {
     }
 }
 
-/// `normalizeScopes(input, { fallback })`.
 fn normalize_scopes(input: Option<&Value>) -> Result<Vec<String>, IntError> {
     let Some(input) = input.filter(|v| !v.is_null()) else {
         return Ok(DEFAULT_SCOPES.iter().map(|s| (*s).to_owned()).collect());
@@ -184,9 +167,6 @@ fn normalize_scopes(input: Option<&Value>) -> Result<Vec<String>, IntError> {
     Ok(out)
 }
 
-/// `normalizeRemoteIp(raw)`: whitespace, `[...]` and `%zone` removed, every IPv4-mapped IPv6
-/// spelling back to dotted IPv4, other IPv6 in RFC 5952 form (`Ipv6Addr` display). Non-IP input is
-/// lowercased.
 pub fn normalize_remote_ip(raw: &str) -> String {
     let mut addr = js_trim(raw);
     if let Some(inner) = addr.strip_prefix('[').and_then(|a| a.strip_suffix(']')) {
@@ -210,7 +190,6 @@ pub fn normalize_remote_ip(raw: &str) -> String {
     }
 }
 
-/// `net.isIP(s) === 4` (dotted quad, no leading zeros beyond a single 0).
 pub fn is_ipv4(s: &str) -> bool {
     let parts: Vec<&str> = s.split('.').collect();
     parts.len() == 4
@@ -223,12 +202,10 @@ pub fn is_ipv4(s: &str) -> bool {
         })
 }
 
-/// `net.isIP(s) !== 0`.
 pub fn is_ip(s: &str) -> bool {
     is_ipv4(s) || (s.contains(':') && s.parse::<IpAddr>().is_ok())
 }
 
-/// `normalizeAllowedIps(input)`.
 fn normalize_allowed_ips(input: Option<&Value>) -> Result<Vec<String>, IntError> {
     let Some(input) = input.filter(|v| !v.is_null()) else {
         return Ok(Vec::new());
@@ -266,7 +243,6 @@ fn normalize_allowed_ips(input: Option<&Value>) -> Result<Vec<String>, IntError>
     Ok(out)
 }
 
-/// `normalizeCustomAuthHeader(value)`.
 fn normalize_custom_auth_header(v: Option<&Value>) -> Result<Option<String>, IntError> {
     if is_nullish(v) || js_trim(&js_string(v)).is_empty() {
         return Ok(None);
@@ -290,7 +266,6 @@ fn normalize_custom_auth_header(v: Option<&Value>) -> Result<Option<String>, Int
     Ok(Some(name))
 }
 
-/// `envBool(raw)`.
 fn env_bool(raw: Option<&str>) -> Option<bool> {
     let v = js_trim(raw?).to_lowercase();
     match v.as_str() {
@@ -301,14 +276,11 @@ fn env_bool(raw: Option<&str>) -> Option<bool> {
     }
 }
 
-// ------------------------------------------------------------------------------- store
-
 struct Store<'a> {
     data: &'a PanelData,
     env: &'a crate::config::Env,
 }
 
-/// The token hash secret (`IntegrationTokenStore` constructor, integration-tokens.mjs:211-223).
 pub fn hash_secret(env: &crate::config::Env) -> String {
     for k in [
         "VM2API_INTEGRATION_HASH_SECRET",
@@ -326,7 +298,6 @@ pub fn hash_secret(env: &crate::config::Env) -> String {
     "vm2api-integration-token-hash-secret".to_owned()
 }
 
-/// `_hash(token)`: HMAC-SHA256 hex.
 pub fn hmac_hex(secret: &str, token: &str) -> String {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes())
         .unwrap_or_else(|_| unreachable!("HMAC accepts keys of any length"));
@@ -334,7 +305,6 @@ pub fn hmac_hex(secret: &str, token: &str) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
-/// `_envTokenRecord()`.
 fn env_token_record(env: &crate::config::Env) -> Option<Value> {
     let raw = js_trim(env.get("VM2API_INTEGRATION_TOKEN").unwrap_or("")).to_owned();
     if raw.is_empty() || js_len(&raw) < 24 {
@@ -366,7 +336,6 @@ fn env_token_record(env: &crate::config::Env) -> Option<Value> {
     }))
 }
 
-/// `{ ...DEFAULT_CONFIG, ...stored }` (no database: the defaults, as Node's `catch`).
 async fn base_config_of(data: Option<&PanelData>) -> Map<String, Value> {
     let mut base = Map::new();
     base.insert("enabled".into(), json!(true));
@@ -385,7 +354,6 @@ async fn base_config_of(data: Option<&PanelData>) -> Map<String, Value> {
     base
 }
 
-/// `getConfig()`.
 async fn config_view(data: Option<&PanelData>, env: &crate::config::Env) -> Value {
     let base = base_config_of(data).await;
     let env_enabled = env_bool(env.get("VM2API_INTEGRATION_ENABLED"));
@@ -426,22 +394,18 @@ impl Store<'_> {
         hmac_hex(&hash_secret(self.env), token)
     }
 
-    /// `_envTokenRecord()`.
     fn env_token(&self) -> Option<Value> {
         env_token_record(self.env)
     }
 
-    /// `{ ...DEFAULT_CONFIG, ...stored }`.
     async fn base_config(&self) -> Map<String, Value> {
         base_config_of(Some(self.data)).await
     }
 
-    /// `getConfig()`.
     async fn get_config(&self) -> Value {
         config_view(Some(self.data), self.env).await
     }
 
-    /// `updateConfig(patch)`.
     async fn update_config(&self, patch: &Value) -> Result<Value, IntError> {
         let Some(p) = patch.as_object() else {
             return Err(err("invalid_config", "config patch must be an object"));
@@ -480,7 +444,6 @@ impl Store<'_> {
         Ok(self.get_config().await)
     }
 
-    /// `_readRecords()`.
     async fn records(&self) -> Vec<Value> {
         match self.data.store.settings().get(INTEGRATION_TOKENS_KEY).await {
             Ok(Some(Value::Array(list))) => list,
@@ -499,20 +462,15 @@ impl Store<'_> {
     }
 }
 
-// ------------------------------------------------------------------- /api/integration/* gate
-
-/// `isLoopbackAddress(raw)` (integration-tokens.mjs): judged on the normalized address only.
 pub fn is_loopback(raw: &str) -> bool {
     let ip = normalize_remote_ip(raw);
     ip == "::1" || (is_ipv4(&ip) && ip.starts_with("127."))
 }
 
-/// `extractIntegrationToken(req, { customHeader })` (integration-tokens.mjs:184).
 fn presented_token(headers: &crate::node_headers::NodeHeaders, custom: Option<&str>) -> String {
     if let Some(name) = custom {
         let v = js_trim(headers.get(&name.to_ascii_lowercase()).unwrap_or(""));
         if !v.is_empty() {
-            // `v.slice(7)`: the 7 bytes matched the ASCII `bearer ` prefix, so 7 is a char boundary.
             return if v
                 .get(..7)
                 .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
@@ -540,17 +498,6 @@ fn presented_token(headers: &crate::node_headers::NodeHeaders, custom: Option<&s
     js_trim(headers.get("x-api-key").unwrap_or("")).to_owned()
 }
 
-/// What the external Integration API (`/api/integration/*`, integration-routes.mjs:626
-/// `handleIntegration`) answers. The API itself (scoped delegation into the panel handlers) is not
-/// ported: production has neither `integration_api_config` nor `integration_api_tokens` (plan §6.2
-/// R-10), so Node never gets past `tokenStore.authenticate(req)` there. This ports that refusal
-/// path exactly — `checkNetworkAccess` (disabled 404, loopback-only / IP allowlist 403), then
-/// `hasAnyActiveToken` (503 `integration_unconfigured`), the token extraction (401 missing) and
-/// the env / stored token match (401 invalid, 403 disabled / expired). A request Node would accept
-/// (a valid token) gets 501 `integration_not_ported` instead of being executed (DIFFERENCES P9-03).
-///
-/// `remote_addr` is the socket peer (`req.socket.remoteAddress`); proxy headers are ignored like
-/// Node. Returns `(status, body)`; the caller adds `Cache-Control: no-store` and the JSON headers.
 pub async fn integration_api_answer(
     data: Option<&PanelData>,
     env: &crate::config::Env,
@@ -564,8 +511,6 @@ pub async fn integration_api_answer(
             json!({ "ok": false, "error": { "code": code, "message": message } }),
         )
     };
-    // Without a database Node's `_repo().get(...)` throws and `getConfig` / `_readRecords` fall
-    // back to the defaults / `[]`; the read helpers here do the same through `Option`.
     let cfg = config_view(data, env).await;
     if cfg["enabled"] != Value::Bool(true) {
         return refuse(
@@ -670,9 +615,6 @@ pub async fn integration_api_answer(
     )
 }
 
-/// The whole `/api/integration/*` response as Node sends it: `Cache-Control: no-store` (set before
-/// authentication, integration-routes.mjs:633), then `json()` (CORS headers incl. `vary`,
-/// `content-type`, `x-kin-rewrite`). The baseline security headers are the server's (vm2d).
 pub async fn integration_response(
     state: &PanelState,
     headers: &crate::node_headers::NodeHeaders,
@@ -713,7 +655,6 @@ pub async fn integration_response(
     res
 }
 
-/// `publicIntegrationTokenView(rec)`.
 fn public_view(rec: &Value) -> Value {
     if is_nullish(Some(rec)) || !truthy(Some(rec)) {
         return Value::Null;
@@ -752,7 +693,6 @@ fn public_view(rec: &Value) -> Value {
     })
 }
 
-/// `Date.parse(String(v))` -> ms.
 fn date_parse(v: &Value) -> Option<i64> {
     vm2_store::jscompat_local::parse_date_ms(js_trim(&js_string(Some(v))))
 }
@@ -761,8 +701,6 @@ fn iso(ms: i64) -> Option<String> {
     vm2_store::jscompat_local::try_iso_from_ms(ms)
 }
 
-/// `expires_at`: null / blank string is "none"; otherwise it must be a timestamp string (no
-/// booleans, numbers, arrays or objects coerced through `String(v)`).
 fn expires_at_input(v: Option<&Value>) -> Result<Option<i64>, IntError> {
     match v {
         None | Some(Value::Null) => Ok(None),
@@ -777,7 +715,6 @@ fn expires_at_input(v: Option<&Value>) -> Result<Option<i64>, IntError> {
     }
 }
 
-/// `expires_in_days`: a finite number or a plain decimal string, 0 < days <= 3650.
 fn expires_in_days_input(v: Option<&Value>) -> Result<f64, IntError> {
     let days = match v {
         Some(Value::Number(n)) => n.as_f64(),
@@ -804,7 +741,6 @@ fn expires_in_days_input(v: Option<&Value>) -> Result<f64, IntError> {
     }
 }
 
-/// `String(x || '').trim().slice(0, 80)`.
 fn token_name(v: Option<&Value>) -> String {
     let s = if truthy(v) {
         js_string(v)
@@ -814,10 +750,7 @@ fn token_name(v: Option<&Value>) -> String {
     crate::jscompat_local::js_slice_utf16(js_trim(&s), 80).to_owned()
 }
 
-// ------------------------------------------------------------------------------- handlers
-
-/// Node dispatches these routes only when the request is not integration-delegated
-/// (panel-routes.mjs:3180); delegated calls fall through to the panel 404.
+/// Integration-delegated requests cannot manage integration admin routes (404).
 fn ctx<'a>(state: &'a PanelState, auth: &AuthContext) -> Result<Store<'a>, Box<Response>> {
     if matches!(auth.kind, AuthKind::Integration) {
         return Err(Box::new(crate::response::panel_route_not_found()));
@@ -832,7 +765,6 @@ fn ctx<'a>(state: &'a PanelState, auth: &AuthContext) -> Result<Store<'a>, Box<R
     })
 }
 
-/// `readBody(req, 16 KiB).catch(() => null)` + the object check (arrays and scalars are refused).
 async fn object_body(body: Body) -> Option<Value> {
     match crate::body::read_json_body(body, 16 * 1024).await {
         Ok(v @ Value::Object(_)) => Some(v),
@@ -848,7 +780,6 @@ fn invalid_json() -> Response {
     )
 }
 
-/// `GET /api/panel/integration/config`.
 async fn get_config(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -863,7 +794,6 @@ async fn get_config(
     )
 }
 
-/// `PUT /api/panel/integration/config`.
 async fn put_config(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -882,7 +812,6 @@ async fn put_config(
     }
 }
 
-/// `GET /api/panel/integration/tokens`.
 async fn list_tokens(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -901,7 +830,6 @@ async fn list_tokens(
     )
 }
 
-/// `POST /api/panel/integration/tokens`.
 async fn create_token(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -979,7 +907,6 @@ async fn create(s: &Store<'_>, input: &Value) -> Result<(Value, String), IntErro
     Ok((public_view(&rec), plaintext))
 }
 
-/// `PATCH /api/panel/integration/tokens/:id`.
 async fn update_token(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -1064,7 +991,6 @@ async fn update(s: &Store<'_>, id: &str, patch: &Value) -> Result<Option<Value>,
     Ok(Some(view))
 }
 
-/// `DELETE /api/panel/integration/tokens/:id`.
 async fn delete_token(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -1106,7 +1032,6 @@ async fn delete_token(
 
 #[cfg(test)]
 mod tests {
-    //! Shared vectors with `legacy/node/test/unit/integration-api.test.mjs`.
     use super::*;
 
     fn golden() -> Value {

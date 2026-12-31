@@ -1,13 +1,3 @@
-//! Request headers as Node's `IncomingMessage.headers` sees them.
-//!
-//! Node folds duplicate request headers before any panel code runs (verified by the
-//! `header_folding` golden, which round-trips raw requests through `node:http`):
-//! * a fixed set (authorization, host, user-agent, ...) keeps the first value;
-//! * `cookie` joins with `"; "`; `set-cookie` stays a list;
-//! * everything else joins with `", "`.
-//!
-//! Values are decoded as latin1, as Node does.
-
 use http::HeaderMap;
 use std::collections::BTreeMap;
 
@@ -32,7 +22,6 @@ const FIRST_WINS: &[&str] = &[
     "user-agent",
 ];
 
-/// Lower-cased header name -> folded value.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NodeHeaders {
     map: BTreeMap<String, String>,
@@ -60,7 +49,6 @@ impl NodeHeaders {
         Self { map }
     }
 
-    /// Build from already-folded pairs (tests / golden replays).
     pub fn from_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
         Self {
             map: pairs
@@ -74,12 +62,10 @@ impl NodeHeaders {
         self.map.remove(&name.to_ascii_lowercase());
     }
 
-    /// `req.headers[name]` (`undefined` -> `None`).
     pub fn get(&self, name: &str) -> Option<&str> {
         self.map.get(name).map(String::as_str)
     }
 
-    /// `req.headers[name] || ''`.
     pub fn get_or_empty(&self, name: &str) -> &str {
         self.get(name).unwrap_or("")
     }

@@ -1,12 +1,4 @@
-//! `GET /api/panel/dashboard` and `GET /api/panel/usage`, both behind the 5 s / 15 s `panel` SWR.
-//!
-//! Request, token, cache and cost totals of both views come from one usage-log aggregate
-//! ([`UsageTotals::billing_stats`]), so they always cover the same rows. The counters on the
-//! `accounts` table have no writer and are never read here. A failed aggregate is reported as
-//! null, never as 0.
-//!
-//! The slot views, the host stats and the proxy pool come from [`DashboardFacts`], the quota
-//! windows from [`super::AccountQuota`].
+//! Totals come from usage-log aggregates (never `accounts` counters); failed aggregates report null, never 0.
 
 use super::{P10Deps, deps};
 use crate::handlers::RequestMeta;
@@ -34,22 +26,17 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     ]
 }
 
-/// The usage-log side of the dashboard / usage views.
 #[async_trait]
 pub trait UsageTotals: Send + Sync {
-    /// The usage-log billing aggregate over `account_windows`; `None` = it could not be read.
     async fn billing_stats(&self, account_windows: &[Value], bypass: bool) -> Option<Value>;
-    /// Service quality since `since_iso` (`null` on failure).
     async fn window_stats(&self, _since_iso: &str, _bypass: bool) -> Value {
         Value::Null
     }
-    /// `requestLog.mutedErrorClasses` (`None` = not an array: the key is omitted).
     fn muted_error_classes(&self) -> Option<Vec<String>> {
         None
     }
 }
 
-/// No request log.
 pub struct NoUsageTotals;
 
 #[async_trait]
@@ -59,8 +46,6 @@ impl UsageTotals for NoUsageTotals {
     }
 }
 
-/// Production adapter: window stats and muted classes from the request log, the billing
-/// aggregate from `billing`.
 pub struct P4Totals {
     pub usage: Arc<crate::usage::UsageDeps>,
     pub billing: Option<Arc<dyn UsageTotals>>,
@@ -87,12 +72,8 @@ impl UsageTotals for P4Totals {
     }
 }
 
-/// Process / slot facts of the dashboard.
 #[async_trait]
 pub trait DashboardFacts: Send + Sync {
-    /// `enrichVm(v, accountQuota, active, { role: 'admin', ... })` for every listed slot (P6's
-    /// slot list item; must include `fable_inflight` and the quota fields `applyCostFields` reads).
-    /// The default returns the listed summaries unchanged.
     async fn vm_views(
         &self,
         listed: Vec<Value>,
@@ -109,28 +90,22 @@ pub trait DashboardFacts: Send + Sync {
     ) -> (Vec<Value>, bool) {
         (self.vm_views(listed, active, bypass).await, true)
     }
-    /// `hostStats()`.
     fn host_stats(&self) -> Value {
         json!({})
     }
-    /// `proxyPool.snapshot()` (`None` = no proxy pool).
     fn proxy_snapshot(&self) -> Option<Value> {
         None
     }
 }
 
-/// Defaults only.
 pub struct NoDashboardFacts;
 
 impl DashboardFacts for NoDashboardFacts {}
-
-// ------------------------------------------------------------------------- JS helpers
 
 fn n(x: f64) -> Value {
     number_value(x)
 }
 
-/// `Number(x || 0)` / `Number(x) || 0`.
 fn num0(v: Option<&Value>) -> f64 {
     match v {
         Some(x) if truthy(x) => {
@@ -141,12 +116,10 @@ fn num0(v: Option<&Value>) -> f64 {
     }
 }
 
-/// `x || 0` keeping the original value when truthy.
 fn or0(v: Option<&Value>) -> Value {
     v.filter(|x| truthy(x)).cloned().unwrap_or(json!(0))
 }
 
-/// `x ?? fallback`.
 fn nn(v: Option<&Value>) -> Option<&Value> {
     v.filter(|x| !x.is_null())
 }
@@ -168,7 +141,6 @@ fn date_parse(v: Option<&Value>) -> f64 {
         .unwrap_or(f64::NAN)
 }
 
-/// `cacheHitStats({ input_tokens, cache_read_tokens, cache_creation_tokens, prompt_tokens })`.
 pub fn cache_hit_stats(src: &Value) -> Map<String, Value> {
     let input = num0(src.get("input_tokens"));
     let read = num0(src.get("cache_read_tokens"));
@@ -193,8 +165,6 @@ pub fn cache_hit_stats(src: &Value) -> Map<String, Value> {
     m
 }
 
-/// The request / token counters of one usage-log aggregate row under the summary's key names.
-/// `None` = the aggregate could not be read: every counter is null.
 fn usage_counts(row: Option<&Value>) -> Map<String, Value> {
     [
         ("requests", "requests"),
@@ -208,7 +178,6 @@ fn usage_counts(row: Option<&Value>) -> Map<String, Value> {
     .collect()
 }
 
-/// [`usage_counts`] plus the cache hit rate of the same row.
 fn usage_summary(total: Option<&Value>) -> Map<String, Value> {
     let mut m = cache_hit_stats(total.unwrap_or(&Value::Null));
     if total.is_none() {
@@ -218,19 +187,16 @@ fn usage_summary(total: Option<&Value>) -> Map<String, Value> {
     m
 }
 
-/// The charged amount of one bucket; null when the aggregate could not be read.
 fn usage_cost(billing: Option<&Value>, bucket: &str) -> Value {
     billing.map_or(Value::Null, |b| {
         or0(b.get(bucket).and_then(|t| t.get("total_cost")))
     })
 }
 
-/// `usedRatioOf(value)`.
 fn used_ratio_of(v: Option<&Value>) -> Option<f64> {
     vm2_sched_helpers::dataplane::to_percent_used(v).map(|p| p / 100.0)
 }
 
-/// `estimateWindow({ spentUsd, tokens, usedRatio, reset, windowStart, coveredSince, unpricedRequests, now })`.
 #[allow(clippy::too_many_arguments)]
 pub fn estimate_window(
     spent: Option<&Value>,
@@ -288,7 +254,6 @@ pub fn estimate_window(
     with("ok", base)
 }
 
-/// `windowEstimates(quota, cost, coveredSince, codex)`.
 pub fn window_estimates(
     quota: &Value,
     cost: Option<&Value>,
@@ -350,7 +315,6 @@ pub fn window_estimates(
     m
 }
 
-/// `tokenTotal(row)`.
 fn token_total(row: Option<&Value>) -> f64 {
     [
         "input_tokens",
@@ -363,14 +327,12 @@ fn token_total(row: Option<&Value>) -> f64 {
     .sum()
 }
 
-/// `indexBillingAccounts(billing)`: share slot-scoped matching with the VM list/detail.
 pub fn index_billing(billing: Option<&Value>) -> std::collections::HashMap<String, Value> {
     billing
         .map(crate::handlers::slots::billing::index_billing_accounts)
         .unwrap_or_default()
 }
 
-/// `lookupBilling(index, accOrVm)`.
 pub fn lookup_billing<'a>(
     index: &'a std::collections::HashMap<String, Value>,
     x: &Value,
@@ -378,7 +340,6 @@ pub fn lookup_billing<'a>(
     crate::handlers::slots::billing::lookup_billing(index, x)
 }
 
-/// `attachBillingMeta(billing, accounts)`.
 pub fn attach_billing_meta(billing: Option<&Value>, accounts: &[Value]) -> Value {
     let Some(b) = billing.filter(|b| truthy(b)) else {
         return Value::Null;
@@ -436,7 +397,6 @@ pub fn attach_billing_meta(billing: Option<&Value>, accounts: &[Value]) -> Value
     Value::Object(o)
 }
 
-/// `liveAccounts(accounts, vms)`.
 fn live_accounts(accounts: &[Value], vms: &[Value]) -> Vec<Value> {
     let index = crate::handlers::slots::view::AccountIndex::new(accounts);
     let slots: std::collections::HashMap<_, _> = vms
@@ -467,7 +427,6 @@ fn is_codex_vm(vm: &Value) -> bool {
     vm2_slot::kind::is_codex_vm(&vm2_slot::json_bridge::from_serde(vm))
 }
 
-/// `accountWindowsForBilling(accountQuota, vms, snap)` (+ `billingWindowOf`).
 fn account_windows(d: &P10Deps, snap: &Value, listed: &[Value]) -> Vec<Value> {
     let accounts = snap
         .get("accounts")
@@ -495,7 +454,6 @@ fn account_windows(d: &P10Deps, snap: &Value, listed: &[Value]) -> Vec<Value> {
                 .cloned()
                 .unwrap_or(Value::Null)
         };
-        // `undefined` ids (an account row without `vm_id`) are omitted, like JSON.stringify.
         let mut o = Map::new();
         if let Some(a) = aid {
             o.insert("account_id".into(), a);
@@ -563,7 +521,6 @@ fn account_windows(d: &P10Deps, snap: &Value, listed: &[Value]) -> Vec<Value> {
     out
 }
 
-/// `buildUsage({ accountQuota, cfg, requestLog, billing, snap, listed })` → `ok(...)`.
 pub async fn build_usage(d: &P10Deps, bypass: bool, now: i64) -> Value {
     let snap = d.accounts.snapshot().await;
     let listed = d.slots.list().await;
@@ -746,7 +703,6 @@ pub async fn build_usage(d: &P10Deps, bypass: bool, now: i64) -> Value {
     ok(Value::Object(out))
 }
 
-/// `applyCostFields(target, cost, { coveredSince })`.
 fn apply_cost_fields(
     t: &mut Map<String, Value>,
     cost: Option<&Value>,
@@ -812,7 +768,6 @@ fn apply_cost_fields(
     t.extend(window_estimates(&snapshot, cost, covered, codex, now));
 }
 
-/// `stampVmBilling(vms, billing, accounts)`.
 fn stamp_vm_billing(
     vms: &mut [Value],
     billing: Option<&Value>,
@@ -837,7 +792,6 @@ fn stamp_vm_billing(
     attach_billing_meta(Some(b), accounts)
 }
 
-/// `buildDashboard({...})` → `ok(...)`.
 pub async fn build_dashboard(state: &PanelState, d: &P10Deps, bypass: bool, now: i64) -> Value {
     let routing = d
         .routing
@@ -966,7 +920,6 @@ async fn cached(state: PanelState, meta: RequestMeta, ep: &'static str) -> Respo
     }
 }
 
-/// `GET /api/panel/dashboard` (`refresh=1` bypasses the 5 s / 15 s SWR).
 async fn dashboard(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -974,7 +927,6 @@ async fn dashboard(
     cached(state, meta, "dashboard").await
 }
 
-/// `GET /api/panel/usage`.
 async fn usage(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -982,12 +934,10 @@ async fn usage(
     cached(state, meta, "usage").await
 }
 
-/// NOTIFY3: `account_windows` for the notify monitor's pool snapshot (`snapshotAccountPool`).
 pub fn account_windows_pub(d: &P10Deps, snap: &Value, listed: &[Value]) -> Vec<Value> {
     account_windows(d, snap, listed)
 }
 
-/// NOTIFY3: `stampVmBilling(vms, rawBilling, accounts)` for the notify monitor's pool snapshot.
 pub fn stamp_vm_billing_pub(
     vms: &mut [Value],
     billing: Option<&Value>,
@@ -1005,7 +955,6 @@ mod tests {
     use crate::state::PanelStateBuilder;
     use crate::store::{MemorySessions, MemorySettings, MemoryUsers};
 
-    /// An account row whose own counters stopped moving long ago.
     struct StaleCounters;
 
     #[async_trait]

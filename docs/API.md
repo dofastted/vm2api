@@ -80,7 +80,7 @@ Images 接口按计价目录识别后缀。`gpt-image-2-fast`、`gpt-image-2-pre
 `multipart/form-data` 字段：`file`（必填，单个文件）、`model`（必填）、`language`（ISO-639-1，可选）、`prompt`（可选，作为拼写/上下文提示）、`response_format`（`json` 默认 · `text` · `verbose_json` · `srt` · `vtt`）、`temperature`（0–1）。不支持 `stream: true`。
 
 - **鉴权与计费**：先鉴权再读上传体，未带 Key 直接 401。转录经统一数据面以 Gemini `generateContent` 执行，与普通 Gemini 请求同样经过 Key Scope、RPM/额度、并发、选号、切号与计费；用量日志的路径记为 `/v1/audio/transcriptions`。Key 的 `allowed_models` 按**实际执行的 Gemini 模型**校验。
-- **模型路由**：`whisper-1`、`gpt-4o-transcribe`、`gpt-4o-mini-transcribe` 映射到 `gemini-3.8-flash`；也可直接传支持音频的 `gemini-*` 模型。图像、嵌入、TTS、Live 类模型与非 Gemini 模型返回 400 `model_not_supported`。
+- **模型路由**：`whisper-1`、`gpt-4o-transcribe`、`gpt-4o-mini-transcribe` 映射到 `gemini-3-flash`；也可直接传支持音频的 `gemini-*` 模型。图像、嵌入、TTS、Live 类模型与非 Gemini 模型返回 400 `model_not_supported`。
 - **文件校验**：以容器魔数判定类型（WAV、MP3/MPEG 帧、AAC ADTS、M4A/MP4 `ftyp`、Ogg/Opus、FLAC、WebM/Matroska、AIFF），扩展名与 `Content-Type` 只做白名单检查；改了扩展名的非音频内容返回 400 `invalid_audio_file`，不产生上游请求。文件上限 25 MiB，且不超过当前入站体积上限换算成 base64 后可容纳的大小（默认 32 MiB 入站上限下约 24 MiB），超限返回 413 `file_too_large`。
 - **结果过滤**：丢弃 `thought` 分片；无正文返回 502 `transcription_empty`；不足 320 字符且含“请提供音频”类话术的回复视为模型未读到音频，返回 502 `transcription_refused`。
 - **时间轴**：Gemini 不返回分段时间。`verbose_json` / `srt` / `vtt` 只给一个从 0 开始的分段；WAV、FLAC 由文件头算出精确时长作为结束时间，其他容器 `duration` / `end` 为 `null`，字幕结束时间写 `99:59:59`。

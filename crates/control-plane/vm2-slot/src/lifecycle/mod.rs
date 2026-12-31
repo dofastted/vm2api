@@ -1,38 +1,3 @@
-//! Slot lifecycle operations (plan S6): the orchestration layer between the
-//! panel routes / background jobs and the execution layer.
-//!
-//! Every operation is a [`SlotCmd`] executed on the slot's serial queue
-//! ([`crate::executor::SlotExecutor`], Node's `withVmLock`); reset and the
-//! long jobs run as exclusive jobs. The orchestration decides *what* happens
-//! to the record, the recycle bin, the PG mirror, the exit, the scheduler and
-//! the lifecycle trail; the execution layer ([`ports::SlotRuntime`]) does the
-//! container / guest / file-payload work.
-//!
-//! Hard rules kept here (and tested in `tests/s6_*.rs`):
-//! * the exit of an existing slot never changes on its own — every boot goes
-//!   through [`ports::ExitPort::boot`] (keeps / refuses / first-assigns);
-//! * reset keeps `vm.proxy`, the KVM identity (`machine.mac`, `disk_serial`,
-//!   `kvm_image_id`) in keep mode and the slot id in both modes;
-//! * `PATCH` with a different `id` is refused (`slot_id_immutable`);
-//! * delete and reset move the slot's files into the 24-hour recycle bin
-//!   ([`crate::trash`]) instead of removing them; delete removes the record
-//!   *and* the PG row (a failed PG delete is queued persistently), so neither
-//!   Node's reconcile nor vm2d's can bring the slot back;
-//! * a delete only proceeds after the execution layer confirmed the container
-//!   is gone (Engine 404, [`crate::teardown`]);
-//! * create reserves its id before anything else and rolls the reservation,
-//!   the record and the first exit back when the record write fails;
-//! * kernel installs journal `kernel_operation` in the record and resume after
-//!   a restart ([`kernel_op`]).
-//!
-//! Node sources (2.0.148.2): admin/panel-routes.mjs (create :8870, start
-//! :9629, recover :9738, stop :9781, reload :6205, DELETE :7492, reset :7601,
-//! PATCH :6443), vm/slot-recovery.mjs (`powerOnSlot` :451, `recoverSlot`
-//! :562), vm/slot-maintenance.mjs (`withSlotMaintenance` :70),
-//! vm/vm-recreate.mjs, vm/vm-registry.mjs (`patchVmRecord` :1295,
-//! `markUnschedulable` :848), vm/dead-slot-reaper.mjs (`sanitizeAutoStop` :282),
-//! vm/kernel-install.mjs (journal and resume).
-
 pub mod create;
 pub mod exit_adapter;
 pub mod kernel_op;
@@ -58,31 +23,21 @@ use crate::vm_file::{Patch, VmStore};
 
 pub use ports::*;
 
-/// Who asked for a power-on (`powerOnSlot`'s `by`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartBy {
-    /// Operator `POST /vms/:id/start`: reopens 关机 and a failed boot.
     Start,
-    /// Operator 恢复服务 succeeded: reopens any 不可调度.
     RecoverOk,
-    /// Migration start: leaves 不可调度 alone.
     Migration,
-    /// Automatic boots (recover's own power-on, revive): `by = null`.
     Auto,
-    /// `POST /vms/:id/restart` (`by: 'restart'`): like an automatic boot for the record.
     Restart,
 }
 
-/// Reset mode (`body.mode === 'keep' ? 'keep' : 'traits'`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResetMode {
-    /// Keep the account, identity and settings (KEEP_HOME files survive).
     Keep,
-    /// New traits: fresh fingerprint, no credential.
     Traits,
 }
 
-/// One lifecycle command (architecture §8.2).
 #[derive(Clone, Debug, PartialEq)]
 pub enum SlotCmd {
     Start {
@@ -108,15 +63,11 @@ pub enum SlotCmd {
     Patch {
         body: JsObject,
     },
-    /// `POST /vms/:id/restart` (afo/integration-ext.mjs:610): stop, record 关机, power on.
     Restart {
         bind_subscription: bool,
     },
-    /// H12-KVMREBOOT (kernel watchdog only, no Node counterpart): runtime stop then an automatic
-    /// power-on of a slot still recorded `running`; the record is never marked 关机.
+    /// Watchdog KVM reboot: stops runner and auto-boots without marking the record stopped.
     Reboot,
-    /// `POST /vms/:id/maintain`: inspect one slot and, with `apply`, remediate it
-    /// ([`crate::maintain`]). On the slot queue, so no start or stop runs in between.
     Maintain {
         options: crate::maintain::Options,
     },
@@ -138,25 +89,20 @@ impl SlotCmd {
         }
     }
 
-    /// Long operations own the slot (other submissions get `migration_busy`).
     pub fn exclusive(&self) -> bool {
         matches!(self, SlotCmd::Reset { .. })
     }
 }
 
-/// Successful outcome: the final record plus operation-specific fields
-/// (the panel package shapes them into Node's response bodies).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Done {
     pub vm: Option<JsObject>,
     pub extra: JsObject,
-    /// HTTP status Node answers with (200 unless noted, e.g. reset with an absent container).
     pub status: u16,
 }
 
 pub type CmdResult = Result<Done, StepError>;
 
-/// Everything the orchestrator drives.
 pub struct Deps {
     pub project_root: String,
     pub store: Arc<VmStore>,
@@ -172,28 +118,21 @@ pub struct Deps {
     pub identity: Arc<dyn remove::IdentitySource>,
     pub clock: Arc<dyn Clock>,
     pub env: SlotEnv,
-    /// `BOOT_SETTLE_MS` of recover (Node waits before diagnosing; 0 in tests).
     pub recover_settle_ms: u64,
-    /// Cluster manager for node slots (S10); `None` = not initialised.
     pub cluster: Option<Arc<dyn ClusterPort>>,
 }
 
-/// The lifecycle orchestrator of one control plane.
 pub struct SlotLifecycle {
     pub policy: std::sync::OnceLock<Arc<dyn LifecyclePolicy>>,
     pub deps: Arc<Deps>,
     pub exec: SlotExecutor,
     recovering: Mutex<BTreeSet<String>>,
-    /// Ids reserved by creates in flight (`reserveVmId`).
     reserved: Mutex<BTreeSet<String>>,
-    /// PG mirror failures swallowed (Node `getVmDbSyncFailureCount`).
     mirror_failures: std::sync::atomic::AtomicU64,
-    /// `destroyed` action of the last reset that failed after its destroy, per slot (the panel
-    /// adds it to the error body like Node's reset route; taken once).
+    /// One-shot `destroyed` action from the last failed post-destroy reset, consumed by panel error reporting.
     reset_failures: Mutex<std::collections::BTreeMap<String, String>>,
 }
 
-/// Additional lifecycle state is evaluated on the slot queue against the current record.
 pub trait LifecyclePolicy: Send + Sync {
     fn check(&self, _record: &JsObject, _command: &SlotCmd) -> Result<(), StepError> {
         Ok(())
@@ -222,7 +161,6 @@ impl SlotLifecycle {
         }
     }
 
-    /// The `destroyed` action of the last failed reset of `id` (see `reset_failures`).
     pub fn take_reset_failure(&self, id: &str) -> Option<String> {
         self.reset_failures.lock().ok()?.remove(id)
     }
@@ -232,7 +170,6 @@ impl SlotLifecycle {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Run one command on the slot's queue.
     pub async fn execute(self: &Arc<Self>, vm_id: &str, cmd: SlotCmd) -> CmdResult {
         let this = self.clone();
         let id = vm_id.to_string();
@@ -253,8 +190,7 @@ impl SlotLifecycle {
         })
     }
 
-    /// Run an arbitrary async closure exclusively on `vm_id`'s shared slot executor (`P1-C` / `P1-H`),
-    /// serializing retirement, post-trash pending cleanup, and B4 remote teardown with create/restore.
+    /// Runs exclusively on `vm_id`'s slot queue to serialize teardown/cleanup with create/restore.
     pub async fn run_exclusive_op<F, Fut, T>(
         &self,
         vm_id: &str,
@@ -268,8 +204,6 @@ impl SlotLifecycle {
         Ok(f().await)
     }
 
-    /// Restore a trashed slot entry through this owning `SlotLifecycle`'s shared `SlotExecutor`
-    /// (`P2-1`), guaranteeing exclusive serialization and post-lock identity re-validation.
     pub async fn restore_from_trash(
         &self,
         entry: &str,
@@ -280,7 +214,6 @@ impl SlotLifecycle {
             .await
     }
 
-    /// The command body (already on the slot's queue).
     pub async fn run(&self, vm_id: &str, cmd: SlotCmd) -> CmdResult {
         if let Some(vm) = self.read(vm_id) {
             if migration_blocks(&vm) {
@@ -314,8 +247,6 @@ impl SlotLifecycle {
         }
     }
 
-    // -- record helpers -----------------------------------------------------
-
     pub(crate) fn now(&self) -> i64 {
         self.deps.clock.now_ms()
     }
@@ -331,9 +262,8 @@ impl SlotLifecycle {
         }
     }
 
-    /// `atomicWriteJson(vms/<id>.json, vm, { mode: 0o600 })` + PG write-through.
     pub(crate) async fn write(&self, id: &str, vm: &JsObject) -> Result<(), StepError> {
-        // The PG row mirrors what landed on disk (SLOTRISK: the exit on disk may have been kept).
+        // Mirror the exact record that landed on disk (disk write may have preserved the existing exit).
         let written = self
             .deps
             .store
@@ -343,7 +273,6 @@ impl SlotLifecycle {
         Ok(())
     }
 
-    /// `patchVmRecord(projectRoot, id, fn)` + PG write-through.
     pub(crate) async fn patch<F>(&self, id: &str, f: F) -> Option<JsObject>
     where
         F: FnOnce(&mut JsObject) -> Patch,
@@ -355,14 +284,10 @@ impl SlotLifecycle {
         out
     }
 
-    /// `getVm(projectRoot, id)` for execution layers outside this crate (S6c installer).
     pub fn read_record(&self, id: &str) -> Option<JsObject> {
         self.read(id)
     }
 
-    /// `patchVmRecord(projectRoot, id, fn)` + PG write-through, for execution layers outside
-    /// this crate (S6c installer). Call it from a job already on the slot's queue.
-    /// `Ok(None)` = no record (Node `null`); `Err` = the write failed (Node throws).
     pub async fn patch_record<F>(&self, id: &str, f: F) -> Result<Option<JsObject>, String>
     where
         F: FnOnce(&mut JsObject) -> Patch,
@@ -374,11 +299,7 @@ impl SlotLifecycle {
         Ok(out)
     }
 
-    /// `markUnschedulable(projectRoot, id, reason, detail)` for the
-    /// non-terminal reasons the lifecycle uses (`proxy_required`,
-    /// `runtime_start_failed`, `no_credential`) and the CRAG zombie guard's
-    /// `maintenance_failed` (vm2-slotjobs): no `updated_at` stamp. Never use it
-    /// for a terminal account-death reason (no auto-stop arming here).
+    /// Non-terminal unschedulable reasons only (no `updated_at` stamp, no auto-stop arming).
     pub async fn mark_unschedulable(&self, id: &str, reason: &str, detail: Option<JsValue>) {
         let Some(mut vm) = self.read(id) else {
             return;
@@ -404,7 +325,6 @@ impl SlotLifecycle {
         }
     }
 
-    /// `auto_close_cancelled` event of a pending auto-stop the operation ended.
     pub(crate) fn auto_close_cancelled(
         &self,
         vm: &JsObject,
@@ -461,7 +381,6 @@ impl SlotLifecycle {
     }
 }
 
-/// `(isCodexVm(vm) ? vm.codex?.email : vm.claude?.email) || vm.email || null`.
 pub fn vm_email(vm: &JsObject) -> JsValue {
     let v = JsValue::Object(vm.clone());
     let primary = if is_codex_vm(&v) {
@@ -476,7 +395,6 @@ pub fn vm_email(vm: &JsObject) -> JsValue {
         .unwrap_or(JsValue::Null)
 }
 
-/// `normalizeOwnerId(v)` (admin/resource-owner.mjs): trimmed string or null.
 pub fn normalize_owner_id(v: Option<&JsValue>) -> JsValue {
     match v.filter(|v| v.truthy()) {
         None => JsValue::Null,
@@ -491,7 +409,6 @@ pub fn normalize_owner_id(v: Option<&JsValue>) -> JsValue {
     }
 }
 
-/// `toIsoOrNull(val)` of dead-slot-reaper.mjs for the ISO strings it writes.
 fn iso_or_null(v: Option<&JsValue>) -> Option<String> {
     match v {
         Some(JsValue::String(s)) => {
@@ -504,8 +421,6 @@ fn iso_or_null(v: Option<&JsValue>) -> Option<String> {
     }
 }
 
-/// `Date.parse` for `YYYY-MM-DDTHH:MM:SS(.fff)Z` / `±HH:MM` and `YYYY-MM-DD`
-/// (the shapes vm2 writes; DIFFERENCES.md S6-5).
 pub fn parse_iso_ms(s: &str) -> Option<i64> {
     if !s.is_ascii() {
         return None;
@@ -593,7 +508,6 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
-/// `sanitizeAutoStop(raw)?.state === 'pending'` → the sanitised record.
 pub fn pending_auto_stop(vm: &JsObject) -> Option<JsObject> {
     let raw = vm.get("auto_stop")?.as_object()?;
     let state = raw

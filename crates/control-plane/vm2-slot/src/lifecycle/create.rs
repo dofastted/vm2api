@@ -1,21 +1,3 @@
-//! `POST /vms/create` (panel-routes.mjs:8870-9627): id allocation and
-//! reservation, the new record, the first write, the first exit, seed and the
-//! optional start.
-//!
-//! Allocation (`nextNumericIndex` over live records, historic usage ids, PG
-//! rows still queued for deletion and creates in flight; `reserveVmId`)
-//! happens under one process-wide lock, so two concurrent creates can never
-//! pick the same number (Node relied on its single thread). The reservation
-//! is released when the record is written or the create fails before that; a
-//! failed first write leaves no record and no exit behind.
-//!
-//! The record comes from a [`RecordFactory`]. [`BodyFactory`] is the port of
-//! the route's record assembly for Claude slots (KVM CRAG and Docker), with the
-//! host checks (KVM probe, kernel packages, CRAG placement), the computer
-//! identity and the slot-code registry behind [`CreateEnv`]. The Node route's
-//! cluster placement (`node_id`, auto placement) is S10 and refused here with
-//! the route's own 403/409 codes; Codex/host runtimes are not ported.
-
 use std::collections::BTreeSet;
 
 use crate::identity::custom_spec::{
@@ -33,39 +15,24 @@ use crate::vm_file::{Patch, is_valid_vm_id};
 
 use super::{BoxFut, Done, SlotLifecycle, StartOpts, StepError};
 
-/// The record to write and what the rest of the create needs from it.
 #[derive(Clone, Debug, Default)]
 pub struct BuiltRecord {
     pub record: JsObject,
-    /// Guest machine-id for `vms/<id>/machine-id`.
     pub machine_id: Option<String>,
-    /// Derived from the body: start right away (`start !== false && …`).
     pub start_now: bool,
-    /// `body.auto_allocate_proxy === true || startNow || !!pickedProxyId || require_proxy`.
     pub want_proxy: bool,
-    /// `body.require_proxy === true`: fail and roll back instead of leaving an exit-less or
-    /// fail-status Codex slot behind.
     pub require_proxy: bool,
-    /// The operator picked this exit (`body.proxy_id`, already resolved).
     pub picked_proxy: Option<String>,
-    /// CRAG selected: licence-type boot failures leave the slot stopped.
     pub crag_selected: bool,
-    /// `preinstallBoth` (seed lays out cli-node and CRAG).
     pub preinstall_both: bool,
     pub bind_subscription: bool,
-    /// `body.activate === true`.
     pub activate: bool,
-    /// `ensureSlot` display name (explicit name only).
     pub display_name: Option<String>,
-    /// Host-runtime Codex slot (`platform: "openai"`, `runtime.type: "host"`).
     pub host_codex: bool,
-    /// Explicit geo hint (`body.geo` or `{ timezone, locale }`) for Codex unified identity.
     pub explicit_geo: Option<JsValue>,
-    /// `vms/<id>/` did not exist before this create built the computer in it.
     pub fresh_slot_dir: bool,
 }
 
-/// Builds the new record (Node create route lines 8893-9337), after the id is reserved.
 pub trait RecordFactory: Send + Sync {
     fn build<'a>(
         &'a self,
@@ -74,8 +41,6 @@ pub trait RecordFactory: Send + Sync {
         live: &'a [JsObject],
     ) -> BoxFut<'a, Result<BuiltRecord, StepError>>;
 
-    /// Variant receiving the lifecycle's cluster port so explicit `node_id` placement can
-    /// preflight remote nodes (Node `panel-routes.mjs:9184-9221`).
     fn build_with_cluster<'a>(
         &'a self,
         id: &'a str,
@@ -87,25 +52,17 @@ pub trait RecordFactory: Send + Sync {
         self.build(id, index, live)
     }
 
-    /// Undo what [`Self::build`] made on disk outside the record (the computer) when the
-    /// record write fails afterwards.
     fn discard(&self, _id: &str, _built: &BuiltRecord) {}
 
-    /// Write the slot's guest machine-id file (after the record).
     fn write_machine_id(&self, path: &str, machine_id: &str) -> std::io::Result<()> {
         crate::protocols::write_guest_machine_id(path, machine_id)
     }
 }
 
-/// Create request (the part the route reads before the factory).
 #[derive(Clone, Debug, Default)]
 pub struct CreateSpec {
-    /// `body.id` (sanitised to `[A-Za-z0-9_-]`).
     pub requested_id: Option<String>,
-    /// Ids still referenced by usage / billing rows of deleted slots.
     pub historic_ids: Vec<String>,
-    /// Kept for callers that build the record themselves (overridden by
-    /// [`BuiltRecord`] values when the factory sets them).
     pub start_now: bool,
     pub want_proxy: bool,
     pub owner_user_id: Option<String>,
@@ -113,29 +70,21 @@ pub struct CreateSpec {
     pub bind_subscription: bool,
 }
 
-/// Host checks, identity and registry the record assembly needs (vm2d glue).
 pub trait CreateEnv: Send + Sync {
-    /// `probeLocalKvm({ routing })` → `Err(message)` when KVM is unusable.
     fn probe_kvm<'a>(&'a self) -> BoxFut<'a, Result<(), String>>;
-    /// Native Linux CRAG support on the control-plane host.
     fn local_crag_supported(&self) -> bool;
-    /// `preflightFreshClaudeKernels(project, vm)` → `Err(code)`.
     fn preflight_kernels(&self, vm: &JsObject) -> Result<(), String>;
-    /// `assignComputerFingerprint(project, {id, kernel, timezone, locale, runtime}, {taken})`
-    /// → the generated pack (or `Err((code, message))`).
     fn computer_pack(
         &self,
         probe: &JsObject,
         live: &[JsObject],
     ) -> Result<JsObject, (String, String)>;
-    /// `slotRegistry.ensureSlot(...)` → `(slot_code, slot_seq)`.
     fn ensure_slot(
         &self,
         id: &str,
         display_name: Option<&str>,
         created_at: &str,
     ) -> Option<(String, f64)>;
-    /// `slotRegistry.ensureSlot({ rawId, provider, displayName, createdAt })` → `(slot_code, slot_seq)`.
     fn ensure_slot_for_provider(
         &self,
         id: &str,
@@ -145,36 +94,20 @@ pub trait CreateEnv: Send + Sync {
     ) -> Option<(String, f64)> {
         self.ensure_slot(id, display_name, created_at)
     }
-    /// `slotRegistry.syncSlotMetadata({ rawId, provider, displayName })`.
     fn sync_slot_display_name(&self, _id: &str, _provider: &str, _display_name: &str) {}
-    /// Give back the registry row [`Self::ensure_slot_for_provider`] activated for a create
-    /// that was rolled back (`slotRegistry.markSlotInactive(id, provider)`): the code stays
-    /// with the id, and a retry under the same id reactivates it.
     fn release_slot(&self, _id: &str, _provider: &str) {}
-    /// `ensureVmSlotMachineProfile(vm, { timezoneHint })` for a new Claude slot that chose a
-    /// computer system: its profile is drawn at create time, so the first kernel.json already
-    /// carries it. Hosts without the identity half leave the record as it is.
     fn ensure_profile(&self, _vm: &mut JsObject) {}
-    /// Proxy row for a picked exit: `Some(true)` usable, `Some(false)` disabled /
-    /// dead / blocked / full, `None` missing or not bindable by this owner.
     fn picked_proxy_state(&self, proxy_id: &str, owner: Option<&str>, role: &str) -> Option<bool>;
-    /// The machine identity draws.
     fn random(&self) -> &dyn MachineRandom;
-    /// The `/specs` store a non-builtin `computer_source` resolves and pins through. `None` =
-    /// this host cannot build from user specs (the create is refused, never downgraded).
     fn computer_specs(&self) -> Option<ComputerSpecStore> {
         None
     }
-    /// Whether `vms/<id>/` exists (asked before a create builds the computer).
     fn slot_dir_exists(&self, _id: &str) -> bool {
         false
     }
-    /// Remove the computer a failed create built for `id`: its fingerprint directory, and the
-    /// whole `vms/<id>/` when the create made it (`slot_dir_existed == false`).
     fn discard_computer(&self, _id: &str, _slot_dir_existed: bool) {}
 }
 
-/// Removes the computer a create built when the create fails before it returns the record.
 struct ComputerGuard<'a> {
     env: Option<&'a dyn CreateEnv>,
     id: String,
@@ -189,29 +122,20 @@ impl Drop for ComputerGuard<'_> {
     }
 }
 
-/// Who calls (`panelIdentity(req)` + the request flags the route reads).
 #[derive(Clone, Debug, Default)]
 pub struct Caller {
-    /// `admin` / `super` / `user`.
     pub role: String,
-    /// Panel user id (tenants).
     pub user_id: Option<String>,
-    /// Same-origin admin session or master key with auto-bind (route's `createBindSubscription`).
     pub bind_subscription: bool,
-    /// `req[INTEGRATION_TOKEN_ID]` of a delegated integration call.
     pub integration_token_id: Option<String>,
 }
 
-/// AFO backend mode (`afoBackendModeStore.getConfig()` when `enabled`): the
-/// panel resolves these (`resolveDefaultAnthropicRuntime` probes KVM and the
-/// erofs assets) and passes them in; `None` = routing `vm` defaults.
 #[derive(Clone, Debug, Default)]
 pub struct CreateDefaults {
     pub runtime: Option<String>,
     pub kernel: Option<String>,
 }
 
-/// The create body + routing (`POST /vms/create`).
 pub struct BodyFactory<'e> {
     pub body: JsObject,
     pub routing: JsValue,
@@ -233,7 +157,6 @@ fn strict_int(v: Option<&JsValue>, min: f64, max: f64) -> bool {
     matches!(v, Some(JsValue::Number(n)) if n.is_finite() && n.fract() == 0.0 && *n >= min && *n <= max)
 }
 
-/// `normalizeOwnerId(v)`: trimmed string or null.
 fn owner_of(v: Option<&JsValue>) -> Option<String> {
     let s = match v {
         Some(v) if v.truthy() => v.to_js_string(),
@@ -243,7 +166,6 @@ fn owner_of(v: Option<&JsValue>) -> Option<String> {
     (!t.is_empty()).then_some(t)
 }
 
-/// `kernelForIndex(i)` over the general (non CRAG-only) OS list.
 pub fn kernel_for_index(i: u64) -> &'static str {
     let pool: Vec<&str> = crate::naming::OS_ORDER
         .iter()
@@ -267,8 +189,6 @@ fn trimmed_id(v: Option<&JsValue>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// `computer_source` + `computer_spec_id` (`custom_spec`) / optional `computer_db_id` (database
-/// sources: the shared database, so absent or `shared`) of a create body (absent = builtin).
 pub fn parse_source_request(body: &JsObject) -> Result<SourceRequest, StepError> {
     let source = match body.get("computer_source") {
         None | Some(JsValue::Null) => ComputerSource::Builtin,
@@ -292,7 +212,6 @@ pub fn parse_source_request(body: &JsObject) -> Result<SourceRequest, StepError>
     }
 }
 
-/// Removes a slot's pinned spec copy unless the create got as far as the record.
 struct PinGuard {
     store: Option<ComputerSpecStore>,
     id: String,
@@ -312,17 +231,14 @@ impl Drop for PinGuard {
     }
 }
 
-/// `SLOT_LOCALES`.
 pub const SLOT_LOCALES: [&str; 4] = ["en_US.UTF-8", "zh_CN.UTF-8", "ja_JP.UTF-8", "C.UTF-8"];
 
-/// `standardSeedPolicy({}, { defaultEnabled })`.
 pub fn standard_seed_policy(default_enabled: bool) -> JsObject {
     let mut partial = JsObject::new();
     partial.set("telemetry_disabled", !default_enabled);
     super::remove::default_seed_policy(Some(&partial))
 }
 
-/// OpenAI/Codex quota defaults (`pool/openai-quota-policy.mjs:10-24`).
 fn openai_quota_defaults(routing: &JsValue) -> (f64, f64, f64) {
     let q = routing.get("codex").and_then(|c| c.get("quota"));
     let clamp_int = |key: &str, def: f64, min: f64, max: f64| match q.and_then(|o| o.get(key)) {
@@ -372,7 +288,6 @@ impl BodyFactory<'_> {
         let body = &self.body;
         let role = self.caller.role.as_str();
         let now_iso = iso_from_ms(self.now_ms);
-        // Tenants: quota is the panel's (P3); never reach here over quota.
         let start_now = body.get("start") != Some(&JsValue::Bool(false))
             && body.get("auto_start") != Some(&JsValue::Bool(false))
             && body.get("status").and_then(JsValue::as_str) != Some("stopped");
@@ -486,8 +401,6 @@ impl BodyFactory<'_> {
                     .map_err(|e| bad(400, "invalid_machine", &e.0))?,
             )
         };
-        // `computer_os`: 3-OS emulation is retired; only `linux` (or omitted) is accepted
-        // on Claude slots (Codex slots ignore `computer_os`).
         if !codex_create {
             match body.get("computer_os") {
                 None | Some(JsValue::Null) => {}
@@ -499,8 +412,6 @@ impl BodyFactory<'_> {
                 Some(_) => return Err(bad(400, "invalid_computer_os", INVALID_COMPUTER_OS)),
             }
         }
-        // `computer_source`: builtin (default, unchanged behaviour) or a user spec / database the
-        // caller may see.
         let source_req = parse_source_request(body)?;
         let custom = source_req.source != ComputerSource::Builtin;
         let mut source_doc: Option<(ComputerSpecStore, serde_json::Value)> = None;
@@ -536,8 +447,6 @@ impl BodyFactory<'_> {
         }
         let computer_os: Option<(&'static str, &'static str)> =
             (!codex_create).then_some(("linux", "linux"));
-        // `user_db` needs templates for Linux; `merged_prefer_user` falls back to the
-        // bundled pool and records that (`computer_spec_snapshot.entries = 0`).
         if let (Some((_, doc)), Some((_, target))) = (&source_doc, computer_os) {
             if source_req.source == ComputerSource::UserDb && !database_supports(doc, target) {
                 return Err(spec_error(database_empty(target)));
@@ -566,8 +475,7 @@ impl BodyFactory<'_> {
                 ));
             }
             if custom {
-                // Node agents build computers with their own kin-computer and no copy of the
-                // user's spec; refusing beats a builtin computer the caller did not ask for.
+                // Remote nodes lack the user's pinned spec; refuse instead of silently falling back to builtin.
                 return Err(bad(
                     400,
                     "remote_unsupported",
@@ -617,7 +525,6 @@ impl BodyFactory<'_> {
             }
             want_kernel = Some("debian-12".into());
         }
-        // Pre-dual-arch images may only have wrap. Keep those slots usable.
         let preinstall_both = !codex_create && crag_supported && (!local_arm || crag_selected);
         let mut picked = body
             .get("proxy_id")
@@ -625,7 +532,7 @@ impl BodyFactory<'_> {
             .map(|s| js_trim(s).to_string())
             .unwrap_or_default();
         if !picked.is_empty() && is_local_egress_id(&picked) {
-            // Local egress is per machine: generic id resolves to the target host's row.
+            // Local egress is per host; resolve the generic ID to the target node's row.
             picked = match node_id.as_deref() {
                 Some(nid) => crate::naming::local_egress_id_for_node(nid),
                 None => crate::naming::LOCAL_EGRESS_ID.to_string(),
@@ -670,8 +577,7 @@ impl BodyFactory<'_> {
                 ));
             }
         }
-        // A custom spec's preset fills what the request leaves out: explicit slot value > spec
-        // preset > global default (Codex round 1 P2-4). Builtin slots have no preset.
+        // Precedence: explicit slot value > custom spec preset > global default.
         let preset = |k: &str| -> Option<String> {
             source_doc
                 .as_ref()
@@ -690,8 +596,6 @@ impl BodyFactory<'_> {
                 .or_else(|| preset("timezone"))
                 .unwrap_or_default(),
         );
-        // A custom-spec create leaves `locale` out when the user did not pick one: the preset,
-        // then the global `vm.default_locale` (a builtin create always sends it, as before).
         let fallback_locale = || {
             preset("locale").unwrap_or_else(|| {
                 if source_req.source == ComputerSource::CustomSpec {
@@ -753,8 +657,7 @@ impl BodyFactory<'_> {
         let invalid = |v: Option<&JsValue>, min: f64, max: f64| {
             !matches!(v, Some(JsValue::Null)) && !strict_int(v, min, max)
         };
-        // Every check that can refuse the create runs before anything is pinned or built
-        // (Codex round 1 P1-4): a refusal leaves no spec copy and no computer behind.
+        // Run all rejecting checks before pinning specs or building a computer so refusals leave no artifacts.
         let schedule_bad = if codex_create {
             (has_conc && invalid(raw_conc, 1.0, 256.0))
                 || (has_rpm && invalid(raw_rpm, 0.0, 1e6))
@@ -776,7 +679,6 @@ impl BodyFactory<'_> {
             ));
         }
         if preinstall_both {
-            // The kernel preflight reads the slot's id, runtime and placement only.
             let mut probe = JsObject::new();
             probe.set("id", id);
             probe.set("runtime", JsObject::new().with("type", runtime.as_str()));
@@ -799,7 +701,6 @@ impl BodyFactory<'_> {
                 )
             })?;
         }
-        // Pin the chosen spec / corpus for this slot before its computer is built from it.
         let mut pin_guard = PinGuard {
             store: None,
             id: id.to_string(),
@@ -812,8 +713,6 @@ impl BodyFactory<'_> {
             pin_guard.store = Some(ComputerSpecStore::new(store.root()));
             source_snapshot = Some(crate::json_bridge::from_serde(&snap));
         }
-        // A computer this create builds is removed again when the create fails afterwards; the
-        // slot directory too when this create made it.
         let slot_dir_existed = self.env.slot_dir_exists(id);
         let mut computer_guard = ComputerGuard {
             env: None,
@@ -853,7 +752,6 @@ impl BodyFactory<'_> {
                 )
             })?)
         };
-        // The record, key for key in Node's order.
         let mut vm = JsObject::new();
         vm.set("id", id);
         vm.set("name", label.as_str());
@@ -917,12 +815,10 @@ impl BodyFactory<'_> {
                 .unwrap_or_else(|| JsValue::from(default_note)),
         );
         vm.set("proxy", JsValue::Null);
-        // `Math.max(1, Math.min(100, Number(body.weight ?? 10)))` (NaN stays NaN → null).
         let w = match body.get("weight") {
             None | Some(JsValue::Null) => 10.0,
             v => crate::engine::js_number(v),
         };
-        // `Math.max(1, Math.min(100, NaN))` is NaN (written as null); clamp keeps NaN too.
         let weight = w.clamp(1.0, 100.0);
         let mut policy = JsObject::new();
         policy.set("maxConcurrency", 0.0);
@@ -974,7 +870,7 @@ impl BodyFactory<'_> {
             == Some(&JsValue::Bool(true));
         let mut seed_policy = standard_seed_policy(telemetry_default);
         if let Some(theme) = &preset_theme {
-            // Persisted: a reset rebuilds with the spec's theme, not `dark`.
+            // Persist preset theme in seed_policy so resets rebuild with it instead of `dark`.
             seed_policy.set("theme", theme.as_str());
         }
         vm.set("seed_policy", seed_policy);
@@ -988,10 +884,9 @@ impl BodyFactory<'_> {
         if let Some((mode, target)) = computer_os {
             vm.set("computer_os", mode);
             vm.set("target_computer_os", target);
-            // The profile follows the computer system from the first boot on.
             self.env.ensure_profile(&mut vm);
         }
-        // Builtin records stay exactly as before (no new keys).
+        // Builtin records must omit computer_source keys to preserve existing record schema.
         if let Some(snap) = &source_snapshot {
             vm.set("computer_source", source_req.source.as_str());
             match source_req.source {
@@ -1040,7 +935,7 @@ impl BodyFactory<'_> {
         }
         if crag_selected {
             vm.set("crag_kernel_version", "v2");
-            // Do not publish a running record before the selected CRAG has passed licensing.
+            // Keep status stopped until the selected CRAG kernel passes licensing.
             vm.set("status", "stopped");
         }
         if codex_create {
@@ -1173,30 +1068,22 @@ impl BodyFactory<'_> {
         if !built.host_codex {
             self.env.discard_computer(id, !built.fresh_slot_dir);
         }
-        // Every create activated the id's registry row (`ensure_slot_for_provider`).
         self.env
             .release_slot(id, SlotLifecycle::provider_of(&built.record));
     }
 }
 
-/// Rolls a create back once its record is built, until it is handed to the slot's queue job:
-/// on an error ([`Self::run`]) and when the create future is dropped at any await (`Drop`). No
-/// record, no PG row, no computer, no pinned copy, no exit, no active registry row is left, and
-/// the id is free again afterwards.
 struct CreateUndo<'a> {
     lc: std::sync::Arc<SlotLifecycle>,
     factory: &'a dyn RecordFactory,
     built: &'a BuiltRecord,
     reservation: Reservation<'a>,
-    /// `vms/<id>.json` may exist (this create holds the slot's queue, so it is its own).
     wrote: bool,
-    /// The PG row may exist.
     mirrored: bool,
     armed: bool,
 }
 
 impl CreateUndo<'_> {
-    /// Everything but the PG row (synchronous, so `Drop` can run it).
     fn undo_local(&self) {
         let id = self.reservation.id.as_str();
         if self.wrote {
@@ -1213,7 +1100,6 @@ impl CreateUndo<'_> {
         self.lc.deps.exit.release_create(id);
     }
 
-    /// The rollback of a step that failed.
     async fn run(mut self) {
         if self.mirrored {
             if self
@@ -1235,7 +1121,6 @@ impl CreateUndo<'_> {
         self.reservation.release();
     }
 
-    /// The record and the machine-id are written: the queue job owns the slot from here.
     fn disarm(&mut self) {
         self.armed = false;
         self.reservation.release();
@@ -1251,8 +1136,7 @@ impl Drop for CreateUndo<'_> {
         if !self.mirrored {
             return;
         }
-        // The PG delete is async: it runs on the runtime, and the id stays reserved until it
-        // is done, so a retry under the same id cannot have its fresh row deleted.
+        // Keep ID reserved until async PG delete finishes so a concurrent retry cannot lose its fresh row.
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let lc = self.lc.clone();
             let id = self.reservation.id.clone();
@@ -1285,7 +1169,6 @@ fn deferred_crag(code: &str) -> bool {
         )
 }
 
-/// Releases a reservation on drop.
 struct Reservation<'a> {
     set: &'a std::sync::Mutex<BTreeSet<String>>,
     id: String,
@@ -1316,7 +1199,6 @@ pub fn sanitize_requested_id(raw: &str) -> String {
 }
 
 impl SlotLifecycle {
-    /// Pick the id: `body.id` or `vm-<pad(nextNumericIndex)>`; reserve it.
     pub fn allocate_id(&self, spec: &CreateSpec) -> Result<(String, u64), StepError> {
         let pending = self.deps.mirror.pending_deletes();
         let mut reserved = self.reserved.lock().expect("reserved lock");
@@ -1324,7 +1206,7 @@ impl SlotLifecycle {
         for f in crate::vm_file::list_vm_record_files(&self.deps.store.vms_dir()) {
             let stem = f.trim_end_matches(".json");
             if let Some(vm) = self.read(stem) {
-                // A file whose content id differs still occupies its own name (S6-11).
+                // A file whose internal id differs still occupies its filename stem.
                 if vm.get("id").map(JsValue::to_js_string).as_deref() != Some(stem) {
                     let mut o = JsObject::new();
                     o.set("id", stem);
@@ -1333,8 +1215,6 @@ impl SlotLifecycle {
                 seen.push(JsValue::Object(vm));
             }
         }
-        // Deleted slots whose PG row is still queued for deletion keep their id
-        // out of circulation, like the usage-history ids.
         for h in spec
             .historic_ids
             .iter()
@@ -1358,7 +1238,7 @@ impl SlotLifecycle {
         if self.deps.store.exists(&id) || reserved.contains(&id) || pending.contains(&id) {
             return Err(StepError::new(409, "vm_id_exists", "vm id exists"));
         }
-        // Checked and taken under the same lock: no two creates get one id.
+        // Check and insert under the same lock so concurrent creates cannot claim the same ID.
         reserved.insert(id.clone());
         Ok((id, idx))
     }
@@ -1371,7 +1251,6 @@ impl SlotLifecycle {
             .collect()
     }
 
-    /// Create a slot. Runs on the new id's serial queue after allocation.
     pub async fn create(
         self: &std::sync::Arc<Self>,
         spec: CreateSpec,
@@ -1383,13 +1262,8 @@ impl SlotLifecycle {
             id: id.clone(),
             held: true,
         };
-        // The whole create runs on the slot's queue (Codex round 3 P1-4, round 4 P2-1): the
-        // job is queued first and holds the queue while this future builds the record (the
-        // computer, the pinned spec copy, the slot-code registry row), writes it and the
-        // machine-id, then runs the steps after them. A queue that refuses the job (an
-        // exclusive job owns the id), or a caller that goes away while it waits, refuses the
-        // create before anything is built: nothing is left to clean up. `build_with_cluster`
-        // never submits to this slot's queue itself (no deadlock).
+        // Queue the job first so it owns the slot lock across build/write;
+        // `build_with_cluster` must never submit to this slot's queue (deadlock).
         let (in_tx, in_rx) = tokio::sync::oneshot::channel::<()>();
         let (go_tx, go_rx) = tokio::sync::oneshot::channel::<AfterWrite>();
         let job = {
@@ -1400,7 +1274,6 @@ impl SlotLifecycle {
                 let id3 = id2.clone();
                 exec.run(&id3, move || async move {
                     let _ = in_tx.send(());
-                    // A dropped sender: the writes failed and were rolled back; the queue moves on.
                     match go_rx.await {
                         Ok(spec2) => Some(this.create_after_write(&id2, &spec2).await),
                         Err(_) => None,
@@ -1419,16 +1292,10 @@ impl SlotLifecycle {
                 Err(e) => slot_job_failed(&e),
             });
         }
-        // A build that fails (or is cancelled) undoes its own steps (`PinGuard`,
-        // `ComputerGuard`); dropping `go_tx` lets the queued job end.
         let live = self.live_records();
         let built = factory
             .build_with_cluster(&id, idx, &live, self.deps.cluster.as_deref())
             .await?;
-        // From here every failure, and the caller dropping this future at any await, rolls the
-        // create back (round 4 P2-1): no record (nor its PG row), no computer, no exit, no
-        // pinned spec copy, no active registry row; the id is free again. Disarmed only when
-        // the record and the machine-id are written, right before the hand-over.
         let mut undo = CreateUndo {
             lc: self.clone(),
             factory,
@@ -1438,11 +1305,10 @@ impl SlotLifecycle {
             mirrored: false,
             armed: true,
         };
-        // `write` stores the record, then mirrors it: either may be done when it is cancelled.
+        // Mark both flags before awaiting write so cancellation rolls back whichever half landed.
         undo.wrote = true;
         undo.mirrored = true;
         if let Err(e) = self.write(&id, &built.record).await {
-            // The record write failed before the mirror was reached.
             undo.mirrored = false;
             undo.run().await;
             return Err(e);
@@ -1459,7 +1325,6 @@ impl SlotLifecycle {
             }
         }
         undo.disarm();
-        // `create_after_write` answers 200 with `start_error` when only the boot failed.
         let _ = go_tx.send(merge_spec(&spec, &built));
         match job.await {
             Ok(Ok(Some(r))) => r,
@@ -1484,12 +1349,10 @@ impl SlotLifecycle {
                     .create_exit(id, spec.owner_user_id.as_deref()),
             };
             match r {
-                // Node `bindVmProxy` (patchVmRecord): stamp and mirror the record the exit rewrote.
                 Ok(Some(_)) => {
                     self.patch(id, |_| Patch::Mutated).await;
                 }
                 Ok(None) => {}
-                // Node: a failed auto-allocation is silent; a failed pick reports its error.
                 Err(crate::exit_control::ControlError::Pool(code)) => {
                     if spec.picked_proxy.is_some() {
                         extra.set("proxy_error", code.as_str());
@@ -1567,9 +1430,7 @@ impl SlotLifecycle {
                     &format!("初始化 Codex 槽位运行目录失败: {e}"),
                 ));
             }
-            // `resolveProxyGeoAndIp(proxyPool, allocated?.id || pickedProxyId, preboundProxy)`
-            // (panel-routes.mjs:9512): the bound exit's pool row has the geo and exit IP the
-            // identity's network section is drawn from; `vm.proxy` has neither.
+            // Draw network geo/IP from the exit's pool row; `vm.proxy` carries neither.
             let row = crate::exit::bound_proxy_id(&JsValue::Object(vm.clone()))
                 .and_then(|pid| self.deps.exit.proxy_row(&pid));
             let (proxy_geo, proxy_ip) =
@@ -1731,10 +1592,7 @@ impl SlotLifecycle {
         }
         let mut active_pointer_error: Option<String> = None;
         if start_error.is_none() && spec.activate {
-            // `setActiveVm` (vms/active.json, mirrored to settings.active_vm) + the panel's reload.
-            // P1-5 (N1) + P2-2 (N3): Serialize through the shared `active.json` pointer lock and
-            // record any activation failure SEPARATELY from `start_error` so the requested slot
-            // boot is NEVER skipped and saved `status` accurately reflects boot outcome!
+            // Serialize active.json under pointer lock and report failures separately from `start_error` so boot status stays accurate.
             let mut a = JsObject::new();
             a.set("active_vm", id);
             a.set("updated_at", self.iso_now());
@@ -1839,7 +1697,6 @@ impl SlotLifecycle {
     }
 }
 
-/// What the steps after the first write need.
 #[derive(Clone, Debug, Default)]
 struct AfterWrite {
     start_now: bool,
@@ -1969,12 +1826,8 @@ pub(crate) mod codex_lifecycle_tests {
 
     pub(crate) struct StubRuntime {
         pub(crate) ops: Mutex<Vec<String>>,
-        /// `seed_fresh_home` fails (a reset step after the record write).
         pub(crate) fail_seed: std::sync::atomic::AtomicBool,
-        /// `start_ready` fails (a reset's boot after the rebuild).
         pub(crate) fail_start: std::sync::atomic::AtomicBool,
-        /// With `fail_start`: this record path becomes a directory, so writing the old record
-        /// back fails (no chmod: tests may run as root).
         pub(crate) break_record_on_start: Mutex<Option<String>>,
     }
     impl StubRuntime {
@@ -2139,7 +1992,6 @@ pub(crate) mod codex_lifecycle_tests {
         fn slot_deleted(&self, _vm_id: &str) {}
         fn release_create(&self, _vm_id: &str) {}
         fn proxy_row(&self, proxy_id: &str) -> Option<JsObject> {
-            // The pool row has the exit's geo columns; the record's `vm.proxy` has none.
             (proxy_id == "px-ok").then(|| {
                 let mut r = JsObject::new();
                 r.set("id", "px-ok");
@@ -2223,7 +2075,6 @@ pub(crate) mod codex_lifecycle_tests {
         fn active_cleared(&self) {}
     }
 
-    /// The `(proxy_geo.timezone, proxy_ip)` each Codex identity creation received.
     static CODEX_IDENTITY_NET: Mutex<Vec<(Option<String>, Option<String>)>> =
         Mutex::new(Vec::new());
 
@@ -2307,9 +2158,6 @@ pub(crate) mod codex_lifecycle_tests {
         (lc, runtime, sched)
     }
 
-    /// `computer_os`: Claude slots record the chosen system and the concrete computer the
-    /// probe builds; `auto` resolves through the slot's 3-OS draw; bad values are a 400;
-    /// Codex slots ignore it.
     #[tokio::test]
     async fn claude_create_records_the_computer_system() {
         let env = TestCreateEnv::new();
@@ -2341,7 +2189,6 @@ pub(crate) mod codex_lifecycle_tests {
             .unwrap();
         assert_eq!(s(&built.record, "region").as_deref(), Some("us"));
 
-        // Default (`routing.vm.default_computer_os` unset) is Linux.
         let built = build(JsObject::new(), no_routing.clone()).await.unwrap();
         assert_eq!(s(&built.record, "computer_os").as_deref(), Some("linux"));
         assert_eq!(
@@ -2355,7 +2202,6 @@ pub(crate) mod codex_lifecycle_tests {
         let probe = env.probes.lock().unwrap().last().cloned().unwrap();
         assert_eq!(s(&probe, "target_computer_os").as_deref(), Some("linux"));
 
-        // Legacy persisted routing defaults (`win32`, `macos`, `auto`) coerce transparently to Linux.
         let routing = JsValue::Object(
             JsObject::new().with("vm", JsObject::new().with("default_computer_os", "win32")),
         );
@@ -2373,7 +2219,6 @@ pub(crate) mod codex_lifecycle_tests {
             Some("linux")
         );
 
-        // Non-linux explicit computer_os values are rejected on new VM creation.
         for bad in [
             JsValue::from("macos"),
             JsValue::from("windows"),
@@ -2389,7 +2234,6 @@ pub(crate) mod codex_lifecycle_tests {
             );
         }
 
-        // Codex slots keep their Linux computer and never record a system choice.
         let body = JsObject::new()
             .with("platform", "openai")
             .with("runtime_type", "docker")
@@ -2439,7 +2283,6 @@ pub(crate) mod codex_lifecycle_tests {
         let (lc, rt, sched) = make_lifecycle(&tmp);
         let env = TestCreateEnv::new();
 
-        // 1. Validation: Codex rejects dataplane, crag-debian13, and bad OpenAI schedule bounds.
         let mut bad_dp = JsObject::new();
         bad_dp.set("platform", "openai");
         bad_dp.set("dataplane", "crag");
@@ -2474,7 +2317,6 @@ pub(crate) mod codex_lifecycle_tests {
         let err = lc.create(CreateSpec::default(), &f).await.unwrap_err();
         assert_eq!(err.code, "invalid_create_schedule");
 
-        // 2. Create standard host Codex slot (defaults to runtime_type="host", kernel=null, vm-c-01).
         let mut body = JsObject::new();
         body.set("platform", "openai");
         body.set("max_concurrency", 4.0);
@@ -2535,8 +2377,6 @@ pub(crate) mod codex_lifecycle_tests {
             .join("run")
             .join("codex-installation-id");
         assert_eq!(std::fs::read_to_string(&inst_file).unwrap().trim(), inst_id);
-        // The identity's network section is drawn from the bound exit's pool row
-        // (`resolveProxyGeoAndIp`), not from `vm.proxy` (which carries no geo).
         assert!(
             CODEX_IDENTITY_NET
                 .lock()
@@ -2545,12 +2385,10 @@ pub(crate) mod codex_lifecycle_tests {
             "codex identity got {:?}",
             CODEX_IDENTITY_NET.lock().unwrap()
         );
-        // Host Codex skips Claude seed_fresh_home_with, and ran start_ready.
         let ops = rt.ops.lock().unwrap().clone();
         assert!(ops.contains(&format!("start:{id}")));
         assert!(!ops.iter().any(|o| o.starts_with("seed:")));
 
-        // 3. Stop -> Start -> Reload -> Reset (keep & traits) -> Delete without CodexUnsupported.
         let stopped = lc
             .execute(
                 &id,
@@ -2583,10 +2421,8 @@ pub(crate) mod codex_lifecycle_tests {
             .await
             .expect("reload codex");
 
-        // Write a codex-credentials.json and verify keep reset preserves it while traits clears it.
         let cred_path = tmp.join("vms").join(&id).join("codex-credentials.json");
         std::fs::write(&cred_path, r#"{"accounts":[{"access_token":"at-keep"}]}"#).unwrap();
-        // A ChatGPT sign-in follows the same rule, file and metadata together.
         let siwc_path = tmp.join("vms").join(&id).join(crate::siwc::CREDENTIAL_FILE);
         std::fs::write(&siwc_path, r#"{"refresh_token":"rt-keep"}"#).unwrap();
         lc.deps
@@ -2830,7 +2666,6 @@ pub(crate) mod codex_lifecycle_tests {
 
         let env = TestCreateEnv::new();
 
-        // 1. Non-admin placing on node_id -> 403 placement_forbidden.
         let lc_host = make_lc(SlotEnv::empty(), Some(cluster.clone()));
         let mut body = JsObject::new();
         body.set("platform", "openai");
@@ -2850,7 +2685,6 @@ pub(crate) mod codex_lifecycle_tests {
         assert_eq!(err.status, 403);
         assert_eq!(err.code, "placement_forbidden");
 
-        // 2. Admin creating host Codex with node_id -> 400 remote_unsupported (not silently local).
         let f = BodyFactory {
             body: body.clone(),
             routing: JsValue::Object(JsObject::new()),
@@ -2866,7 +2700,6 @@ pub(crate) mod codex_lifecycle_tests {
         assert_eq!(err.status, 400);
         assert_eq!(err.code, "remote_unsupported");
 
-        // 3. Docker Codex with node_id and no cluster -> 503 cluster_unavailable.
         let require_vm_env = SlotEnv::empty().with("KIN_CODEX_REQUIRE_VM", "1");
         let lc_no_cluster = make_lc(require_vm_env.clone(), None);
         let mut docker_body = JsObject::new();
@@ -2892,7 +2725,6 @@ pub(crate) mod codex_lifecycle_tests {
         assert_eq!(err.status, 503);
         assert_eq!(err.code, "cluster_unavailable");
 
-        // 4. Docker Codex with node_id and cluster -> succeeds, preflight called, node_id & remote local egress set.
         let lc_docker = make_lc(require_vm_env, Some(cluster.clone()));
         let created = lc_docker
             .create(CreateSpec::default(), &f)
@@ -3034,7 +2866,6 @@ pub(crate) mod codex_lifecycle_tests {
         std::fs::create_dir_all(&comp_dir).unwrap();
         std::fs::write(comp_dir.join("profile.json"), r#"{"old":true}"#).unwrap();
 
-        // Keep mode preserves run/codex-installation-id.
         lc.execute(
             &id,
             SlotCmd::Reset {
@@ -3049,7 +2880,6 @@ pub(crate) mod codex_lifecycle_tests {
             "inst-keep-123"
         );
 
-        // Traits mode removes old data/computers/<id> and reconstructs identity + installation_id.
         let traits = lc
             .execute(
                 &id,
@@ -3078,8 +2908,6 @@ pub(crate) mod codex_lifecycle_tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
-
-    // ------------------------------------------------------------ computer_source on create
 
     async fn build_as(
         env: &TestCreateEnv,
@@ -3115,7 +2943,6 @@ pub(crate) mod codex_lifecycle_tests {
         let now = "2026-01-01T00:00:00.000Z";
         let pc: &str =
             include_str!("../../tests/fixtures/computer-corpus/pc_dmi_profiles.sample.json");
-        // User A fills in a Linux spec; nothing is in the shared database yet.
         let (spec, _) = store
             .create_spec(
                 Some("u-a"),
@@ -3128,7 +2955,6 @@ pub(crate) mod codex_lifecycle_tests {
         let id = |v: &serde_json::Value| v["id"].as_str().unwrap().to_string();
         let s = |o: &JsObject, k: &str| o.get(k).and_then(JsValue::as_str).map(str::to_owned);
 
-        // builtin (absent or explicit) writes none of the new keys and pins nothing.
         let plain = build_as(&env, "user", Some("u-a"), JsObject::new())
             .await
             .unwrap();
@@ -3150,13 +2976,10 @@ pub(crate) mod codex_lifecycle_tests {
                 assert!(b.record.get(k).is_none(), "{k} on a builtin record");
             }
         }
-        // Same record shape (random machine draws and the slot counter aside).
         let keys = |o: &JsObject| o.keys().map(str::to_string).collect::<Vec<_>>();
         assert_eq!(keys(&plain.record), keys(&explicit.record));
         assert!(!root.join("slots").exists());
 
-        // The shared database is empty: user_db is a clear 400, merged falls back to builtin and
-        // records that it did.
         let e = build_as(
             &env,
             "user",
@@ -3182,12 +3005,10 @@ pub(crate) mod codex_lifecycle_tests {
         assert_eq!(snap.get("entries").and_then(JsValue::as_f64), Some(0.0));
         assert!(snap.get("file").is_some_and(JsValue::is_null));
 
-        // A imports PC templates into the shared database.
         store
             .import_database(Some("u-a"), &serde_json::json!({ "content": pc }), now)
             .unwrap();
 
-        // custom_spec: B builds from A's Linux spec.
         let built = build_as(
             &env,
             "user",
@@ -3215,7 +3036,6 @@ pub(crate) mod codex_lifecycle_tests {
         assert!(root.join("slots/vm-a-07/spec.json").exists());
         let probe = env.probes.lock().unwrap().last().cloned().unwrap();
         assert_eq!(s(&probe, "computer_source").as_deref(), Some("custom_spec"));
-        // A non-linux explicit system is refused.
         let e = build_as(
             &env,
             "user",
@@ -3229,8 +3049,6 @@ pub(crate) mod codex_lifecycle_tests {
         .unwrap_err();
         assert_eq!((e.status, e.code.as_str()), (400, "invalid_computer_os"));
 
-        // user_db (and its shared_db alias) / merged_prefer_user against the shared database,
-        // with or without `computer_db_id: "shared"`.
         let built = build_as(
             &env,
             "user",
@@ -3284,7 +3102,6 @@ pub(crate) mod codex_lifecycle_tests {
         );
         assert_eq!(snap.get("entries").and_then(JsValue::as_f64), Some(3.0));
 
-        // Validation and placement.
         for (body, status, code) in [
             (
                 JsObject::new().with("computer_source", "nope"),
@@ -3343,7 +3160,6 @@ pub(crate) mod codex_lifecycle_tests {
         .await
         .unwrap_err();
         assert_eq!(e.code, "computer_source_unsupported");
-        // A host without the store refuses instead of building a builtin computer.
         let bare = TestCreateEnv::new();
         let e = build_as(
             &bare,
@@ -3359,7 +3175,6 @@ pub(crate) mod codex_lifecycle_tests {
             (e.status, e.code.as_str()),
             (503, "computer_source_unavailable")
         );
-        // Emptying the database leaves the pinned copy of the slot (last built: pc) alone.
         store.clear_database(Some("u-a"), "all", now).unwrap();
         assert!(root.join("slots/vm-a-07/pc-corpus.json").exists());
         let _ = std::fs::remove_dir_all(root);
@@ -3373,15 +3188,11 @@ pub(crate) mod codex_lifecycle_tests {
         ));
         let vms = tmp.join("vms");
         std::fs::create_dir_all(&vms).unwrap();
-        // Force `.active.json.lock` open failure by placing a directory at the lockfile path.
         std::fs::create_dir_all(vms.join(".active.json.lock")).unwrap();
 
         let (lc, rt, _sched) = make_lifecycle(&tmp);
         let env = TestCreateEnv::new();
 
-        // Case 1: `activate=true` fails on pointer lock, `start=true` on non-CRAG slot MUST still
-        // boot (`start_ready`), record `status="running"`, leave `start_error` absent, and expose
-        // `active_pointer_error` separately.
         let mut body1 = JsObject::new();
         body1.set("name", "p15-boot-ok");
         body1.set("activate", true);
@@ -3444,8 +3255,6 @@ pub(crate) mod codex_lifecycle_tests {
             "unexpected active_pointer_error: {ptr_err1}"
         );
 
-        // Case 2: Both `activate=true` AND `start_ready` fail -> saved `status="error"`, BOTH
-        // `start_error` and `active_pointer_error` are accurately reported.
         rt.fail_start
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut body2 = JsObject::new();
@@ -3527,7 +3336,6 @@ pub(crate) mod codex_lifecycle_tests {
             rec
         };
 
-        // Case A: running + schedulable slot restarted via restart_route stays running & schedulable.
         let id_a = "vm-restart-a";
         lc.deps
             .store
@@ -3553,7 +3361,6 @@ pub(crate) mod codex_lifecycle_tests {
         assert_eq!(vm_a.get("schedule_manual"), Some(&JsValue::Bool(false)));
         assert_eq!(vm_a.get("schedule_disabled_reason"), Some(&JsValue::Null));
 
-        // Case B1: slot manually turned off with explicit reason (`manual`) preserves manual off across restart.
         let id_b1 = "vm-restart-b-manual";
         let mut rec_b1 = seed_slot(id_b1, "running", true);
         apply_schedule_off(&mut rec_b1, true, Some("manual"), now, true);
@@ -3585,7 +3392,6 @@ pub(crate) mod codex_lifecycle_tests {
             Some("manual")
         );
 
-        // Case B2: slot manually turned off via default panel toggle (no reason -> `disabled`) preserves off across restart.
         let id_b2 = "vm-restart-b-disabled";
         let mut rec_b2 = seed_slot(id_b2, "running", true);
         apply_schedule_off(&mut rec_b2, true, None, now, true);
@@ -3614,7 +3420,6 @@ pub(crate) mod codex_lifecycle_tests {
             Some("disabled")
         );
 
-        // Case C1: stopped slot (`schedule_off_reason = "stopped"`) becomes schedulable on both Start and Restart.
         let id_c1_start = "vm-restart-c1-start";
         let mut rec_c1_start = seed_slot(id_c1_start, "stopped", true);
         apply_schedule_off(&mut rec_c1_start, true, Some("stopped"), now, true);
@@ -3669,7 +3474,6 @@ pub(crate) mod codex_lifecycle_tests {
             Some(&JsValue::Null)
         );
 
-        // Case C2: stopped slot without credentials stays unschedulable (`no_credential`) after restart.
         let id_c2 = "vm-restart-c2-nocred";
         let mut rec_c2 = seed_slot(id_c2, "stopped", false);
         apply_schedule_off(&mut rec_c2, true, Some("stopped"), now, true);
@@ -3705,7 +3509,6 @@ pub(crate) mod codex_lifecycle_tests {
             Some("no_credential")
         );
 
-        // Case C3: slot with `unschedulable.reason = "runtime_start_failed"` and credentials recovers cleanly on restart.
         let id_c3 = "vm-restart-c3-start-failed";
         let mut rec_c3 = seed_slot(id_c3, "stopped", true);
         apply_unschedulable(&mut rec_c3, "runtime_start_failed", None, now).unwrap();
@@ -3898,7 +3701,6 @@ pub(crate) mod codex_lifecycle_tests {
         });
         let env = TestCreateEnv::new();
 
-        // 1. Auto-allocate with no proxies available -> 409 proxy_required and no orphan slot file.
         let mut body_none = JsObject::new();
         body_none.set("platform", "openai");
         body_none.set("family", "codex");
@@ -3928,7 +3730,6 @@ pub(crate) mod codex_lifecycle_tests {
             "orphan slot must be rolled back"
         );
 
-        // 2. Explicit proxy hits concurrent bind_limit race inside create_after_write -> 409 proxy_bind_limit and no orphan slot.
         *exit.mode.lock().unwrap() = ExitMode::BindLimit;
         let mut body_full = JsObject::new();
         body_full.set("platform", "openai");
@@ -3960,7 +3761,6 @@ pub(crate) mod codex_lifecycle_tests {
             "orphan slot must be rolled back on bind_limit"
         );
 
-        // 3. Explicit proxy with status='fail' on Codex require_proxy -> 409 proxy_unavailable and no orphan slot.
         *exit.mode.lock().unwrap() = ExitMode::FailStatus;
         let mut body_fail = JsObject::new();
         body_fail.set("platform", "openai");

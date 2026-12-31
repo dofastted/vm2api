@@ -776,7 +776,7 @@ pub async fn handle_gemini_session_post(
 }
 
 pub const MAX_TRANSCRIPTION_FILE_BYTES: usize = 25 * 1024 * 1024;
-pub const DEFAULT_TRANSCRIPTION_MODEL: &str = "gemini-3.8-flash";
+pub const DEFAULT_TRANSCRIPTION_MODEL: &str = "gemini-3-flash";
 const DEFAULT_TRANSCRIPTION_INSTRUCTION: &str = "Generate a transcript of the speech.";
 const TRANSCRIPTION_ENVELOPE_RESERVE_BYTES: usize = 64 * 1024;
 const MAX_TRANSCRIPTION_PROMPT_BYTES: usize = 16 * 1024;
@@ -3386,16 +3386,28 @@ mod tests {
 
     #[test]
     fn transcription_model_routing_maps_openai_aliases_to_gemini_flash() {
-        for alias in ["whisper-1", "gpt-4o-transcribe", "GPT-4o-mini-transcribe"] {
-            assert_eq!(
-                resolve_transcription_model(alias).unwrap(),
-                DEFAULT_TRANSCRIPTION_MODEL
+        let seed = vm2_catalog::gemini::seed("2026-01-01T00:00:00Z");
+        let active_models = vm2_catalog::gemini::catalog_ids(&seed, true);
+        for alias in [
+            "whisper-1",
+            "gpt-4o-transcribe",
+            "gpt-4o-mini-transcribe",
+            "GPT-4o-mini-transcribe",
+        ] {
+            let resolved = resolve_transcription_model(alias).unwrap();
+            assert_eq!(resolved, DEFAULT_TRANSCRIPTION_MODEL);
+            assert!(
+                active_models.contains(&resolved),
+                "transcription alias '{alias}' mapped to inactive/deprecated model '{resolved}'"
+            );
+            assert!(
+                vm2_catalog::gemini::is_default_supported(&resolved),
+                "transcription alias '{alias}' mapped to unsupported model '{resolved}'"
             );
         }
-        assert_eq!(
-            resolve_transcription_model("gemini-3.1-pro").unwrap(),
-            "gemini-3.1-pro"
-        );
+        for explicit in ["gemini-3-flash", "gemini-2.5-pro", "gemini-3.1-pro"] {
+            assert_eq!(resolve_transcription_model(explicit).unwrap(), explicit);
+        }
         for bad in [
             "gpt-5.4",
             "gemini-3.8-flash-image",

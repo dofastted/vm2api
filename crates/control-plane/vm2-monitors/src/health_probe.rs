@@ -187,7 +187,7 @@ fn antigravity_spec(raw_id: &str) -> (String, String) {
         .or_else(|| stripped.strip_prefix("AG-"))
         .unwrap_or(stripped);
     let is_claude_base = core.len() > 7
-        && core[..7].eq_ignore_ascii_case("claude-")
+        && core.as_bytes()[..7].eq_ignore_ascii_case(b"claude-")
         && core.as_bytes()[7].is_ascii_alphanumeric();
     if is_claude_base && base.to_lowercase().ends_with("-thinking") && base.len() > 9 {
         base.truncate(base.len() - 9);
@@ -251,7 +251,11 @@ pub fn canonical_key(policy: &ModelPolicy, platform: &str, raw_model: &str) -> S
 
 fn strip_google_prefix(raw: &str) -> &str {
     for p in ["google/", "gemini/"] {
-        if raw.len() >= p.len() && raw[..p.len()].eq_ignore_ascii_case(p) {
+        if raw
+            .as_bytes()
+            .get(..p.len())
+            .is_some_and(|b| b.eq_ignore_ascii_case(p.as_bytes()))
+        {
             return &raw[p.len()..];
         }
     }
@@ -2594,5 +2598,27 @@ mod openai_health_probe_tests {
         assert_eq!(models[0]["vm_id"], "codex-slot-1");
         assert_eq!(models[0]["model"], "gpt-5.4");
         assert_eq!(models[1]["model"], "gpt-5.4-mini");
+    }
+
+    #[test]
+    fn v2_p2_health_probe_multibyte_model_id_does_not_panic() {
+        let policy = ModelPolicy::new(json!({ "models": {} }));
+        assert_eq!(
+            canonical_key(&policy, "google", "一二三/gemini-2.5-flash"),
+            "gemini-2.5-flash"
+        );
+        assert_eq!(
+            google_base_key("一二三/gemini-2.5-flash"),
+            "gemini-2.5-flash"
+        );
+        assert_eq!(
+            canonical_key(&policy, "google", "ag-一二三/gemini-2.5-flash"),
+            "gemini-2.5-flash"
+        );
+        assert_eq!(google_base_key("ag-一二三测试"), "ag-一二三测试");
+        assert_eq!(
+            canonical_key(&policy, "google", "google/gemini-2.5-flash"),
+            "gemini-2.5-flash"
+        );
     }
 }

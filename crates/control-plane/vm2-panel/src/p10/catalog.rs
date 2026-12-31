@@ -1,13 +1,3 @@
-//! 模型目录 / 计费价目: `GET /api/panel/models`, the five `model-policy` routes and the three
-//! `pricing` routes P4 left (`pricing/reprice` is P4's).
-//!
-//! Ports panel-routes.mjs:10826-10990 (models, model-policy GET / PUT / reset / sync-worker),
-//! :10991-11005 (pricing GET / overrides / sync), :11079-11120 (sync-gemini) and
-//! admin/pricing-view.mjs (`buildPricing`, `policyPrices`), usage-logs-repo.mjs:1557
-//! (`unpricedModels`). The policy store / catalog syncs are the [`super::ModelCatalog`] port, the
-//! price catalog is D4's [`super::PriceCatalog`]. Supports `anthropic`, `google`, and `openai`
-//! (`openai` / `gpt` / `codex`).
-
 use super::{ModelCatalog, deps};
 use crate::body::{read_json_body, read_json_body_or_empty};
 use crate::handlers::RequestMeta;
@@ -62,7 +52,6 @@ macro_rules! deps_or_return {
     };
 }
 
-/// An optional port or 503 `{ ok:false, error:{ code } }` (not wired by vm2d).
 macro_rules! need {
     ($opt:expr, $code:literal) => {
         match $opt.as_deref() {
@@ -77,7 +66,6 @@ macro_rules! need {
     };
 }
 
-/// The three model policy platforms supported by `/api/panel/model-policy`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
     Anthropic,
@@ -85,7 +73,6 @@ pub enum Platform {
     OpenAi,
 }
 
-/// `String(x || '').toLowerCase()` → platform.
 fn platform_of(raw: &str) -> Platform {
     match raw.to_lowercase().as_str() {
         "openai" | "gpt" | "codex" => Platform::OpenAi,
@@ -100,7 +87,6 @@ fn query(meta: &RequestMeta, name: &str) -> Option<String> {
         .map(|(_, v)| v.into_owned())
 }
 
-/// `{ policy, models, effective, platform }` of one platform.
 fn policy_payload(c: &dyn ModelCatalog, p: Platform, policy: Value) -> Map<String, Value> {
     let mut o = Map::new();
     o.insert("policy".into(), policy);
@@ -130,7 +116,6 @@ fn policy_payload(c: &dyn ModelCatalog, p: Platform, policy: Value) -> Map<Strin
     o
 }
 
-/// `GET /api/panel/models` → `panel.ok(await fetchWorkerModels())`.
 async fn models(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -144,7 +129,6 @@ async fn models(
     json(StatusCode::OK, &ok(c.worker_models().await))
 }
 
-/// `GET /api/panel/model-policy?platform=`.
 async fn policy_get(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -159,7 +143,6 @@ async fn policy_get(
     json(StatusCode::OK, &ok(Value::Object(body)))
 }
 
-/// `String(body.platform || url.searchParams.get('platform') || '')`.
 fn body_platform(body: &Value, meta: &RequestMeta) -> String {
     body.get("platform")
         .filter(|v| truthy(v))
@@ -168,7 +151,6 @@ fn body_platform(body: &Value, meta: &RequestMeta) -> String {
         .unwrap_or_default()
 }
 
-/// `PUT /api/panel/model-policy` (`body.policy || body`, 2 MiB).
 async fn policy_put(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -188,7 +170,6 @@ async fn policy_put(
     let c = need!(d.models, "model_catalog_unavailable");
     let saved = c.save_policy(p, &next);
     if p == Platform::Anthropic {
-        // seedModelCatalog() + syncClaudeKernelConfigs(project, routing)
         c.after_claude_policy_change();
     }
     json(
@@ -197,7 +178,6 @@ async fn policy_put(
     )
 }
 
-/// `POST /api/panel/model-policy/reset` (body ≤ 8 KiB, unreadable → `{}`).
 async fn policy_reset(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -217,7 +197,6 @@ async fn policy_reset(
     )
 }
 
-/// The failed catalog sync answer (`{ ok:false, error:{ code, message }, data:{ synced:0, catalog_sync } }`).
 fn sync_failed(status: StatusCode, code: &Value, catalog_sync: Value) -> Response {
     json(
         status,
@@ -229,7 +208,6 @@ fn sync_failed(status: StatusCode, code: &Value, catalog_sync: Value) -> Respons
     )
 }
 
-/// `POST /api/panel/model-policy/sync-worker` (live Anthropic `/v1/models` through a slot).
 async fn sync_worker(State(state): State<PanelState>) -> Response {
     let d = deps_or_return!(state);
     let c = need!(d.models, "model_catalog_unavailable");
@@ -253,7 +231,6 @@ async fn sync_worker(State(state): State<PanelState>) -> Response {
     json(StatusCode::OK, &ok(Value::Object(o)))
 }
 
-/// `POST /api/panel/model-policy/sync-gemini`.
 async fn sync_gemini(State(state): State<PanelState>) -> Response {
     let d = deps_or_return!(state);
     let c = need!(d.models, "model_catalog_unavailable");
@@ -285,7 +262,6 @@ async fn sync_gemini(State(state): State<PanelState>) -> Response {
     json(StatusCode::OK, &ok(Value::Object(o)))
 }
 
-/// usage-logs-repo.mjs:1557 `unpricedModels()`: models of rows priced `unpriced`.
 pub async fn unpriced_models(db: &vm2_store::pool::Db) -> Result<Vec<Value>, String> {
     let c = db.heavy().await.map_err(|e| e.to_string())?;
     let rows = c
@@ -313,7 +289,6 @@ pub async fn unpriced_models(db: &vm2_store::pool::Db) -> Result<Vec<Value>, Str
         .collect())
 }
 
-/// `GET /api/panel/pricing` (`buildPricing({ requestLog })`).
 async fn pricing_get(State(state): State<PanelState>) -> Response {
     let d = deps_or_return!(state);
     let pc = need!(d.prices, "price_catalog_unavailable");
@@ -368,7 +343,6 @@ async fn pricing_get(State(state): State<PanelState>) -> Response {
     )
 }
 
-/// `PUT /api/panel/pricing/overrides { key, price|null }` (256 KiB).
 async fn pricing_overrides(
     State(state): State<PanelState>,
     Extension(auth): Extension<crate::auth::AuthContext>,
@@ -385,7 +359,6 @@ async fn pricing_overrides(
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    // `String(body?.key || '')`, `body?.price ?? null`.
     let key = body
         .get("key")
         .filter(|v| truthy(v))
@@ -416,7 +389,6 @@ async fn pricing_overrides(
     )
 }
 
-/// `POST /api/panel/pricing/sync` → `{ models_dev: await syncModelsDev() }`.
 async fn pricing_sync(State(state): State<PanelState>) -> Response {
     let d = deps_or_return!(state);
     let pc = need!(d.prices, "price_catalog_unavailable");

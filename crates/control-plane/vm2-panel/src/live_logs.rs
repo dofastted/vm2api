@@ -1,9 +1,3 @@
-//! In-flight / just-finished requests for the log page, and the readers that merge them into log pages
-//! and into the active-session list.
-//!
-//! The data plane publishes into [`LiveLogs`] (`start` / `update_phase` / `finish`); the panel only
-//! reads. Everything is O(entries) under a short mutex, never awaited while held.
-
 use crate::logview::{self, Names, nullable_num, num};
 use crate::usage::UsageDeps;
 use indexmap::IndexMap;
@@ -117,12 +111,11 @@ struct Inner {
     recent_lookup_steps: usize,
 }
 
-/// Live in-flight and recently finished requests.
 #[derive(Default)]
 pub struct LiveLogs {
     inner: Mutex<Inner>,
     inflight_len: AtomicUsize,
-    /// The gateway's RAII guards own these entries until completion, even on long streams.
+    /// Gateway RAII guards own these entries until completion, even on long streams.
     pub gateway_inflight: std::sync::OnceLock<Box<dyn Fn() -> Vec<Value> + Send + Sync>>,
 }
 
@@ -130,7 +123,6 @@ fn n_or(v: Option<&Value>) -> Option<f64> {
     v.map(to_number).filter(|n| n.is_finite() && *n != 0.0)
 }
 
-/// `resolveSessionKey(entry)`.
 fn resolve_session_key(e: &Map<String, Value>) -> Option<String> {
     for k in [
         "sessionKey",
@@ -146,7 +138,6 @@ fn resolve_session_key(e: &Map<String, Value>) -> Option<String> {
     None
 }
 
-/// `buildLivePayload(entry)`.
 fn build_live(e: &Map<String, Value>, now: i64) -> Map<String, Value> {
     let live = e
         .get("_live")
@@ -219,12 +210,10 @@ impl LiveLogs {
         self.inflight_len.store(g.inflight.len(), Ordering::Release);
     }
 
-    /// Lock-free check for whether `LiveLogs`'s local `inflight` map currently holds any entries.
     pub fn has_local_inflight(&self) -> bool {
         self.inflight_len.load(Ordering::Acquire) > 0
     }
 
-    /// `startRequest(requestId, entry)`.
     pub fn start(&self, request_id: &str, entry: Map<String, Value>, now: i64) {
         if request_id.is_empty() {
             return;
@@ -235,19 +224,16 @@ impl LiveLogs {
         self.sync_inflight_len(&g);
     }
 
-    /// `updatePhase(requestId, patch)`.
     pub fn update_phase(&self, request_id: &str, patch: &Map<String, Value>) {
         self.update_phase_at(request_id, patch, vm2_store::time::system_now_ms());
     }
 
     pub(crate) fn update_phase_at(&self, request_id: &str, patch: &Map<String, Value>, now: i64) {
         let mut g = self.inner.lock();
-        // finish removes the entry under this same lock. A late update cannot
-        // recreate it, so no separate history of finished IDs is needed.
+        // `finish` removes under this same lock, so a late update cannot resurrect a finished entry.
         apply_update_phase_locked(&mut g, request_id, patch, now);
     }
 
-    /// `finishRequest(requestId, completedSummary)`.
     pub fn finish(&self, request_id: &str, summary: Option<&Map<String, Value>>, now: i64) {
         if summary.is_none() && self.inflight_len.load(Ordering::Acquire) == 0 {
             return;
@@ -302,14 +288,12 @@ impl LiveLogs {
         prune_recent(&mut g, completed as i64);
     }
 
-    /// `clearLocal()`.
     pub fn clear(&self) {
         let mut g = self.inner.lock();
         *g = Inner::default();
         self.inflight_len.store(0, Ordering::Release);
     }
 
-    /// Number of entries currently retained in the bounded `recent` ring.
     pub fn recent_len(&self) -> usize {
         self.inner.lock().recent.len()
     }
@@ -334,9 +318,6 @@ impl LiveLogs {
             .unwrap_or(0)
     }
 
-    /// Upsert an in-flight request from gateway `mark_inflight`: starts it if new, updates phase
-    /// if already in-flight, and ignores late updates for an already-finished request.
-    /// Returns the formatted in-flight raw entry when applied (ready for SSE projection).
     pub fn upsert_inflight(
         &self,
         request_id: &str,
@@ -364,10 +345,6 @@ impl LiveLogs {
         snapshot.map(|e| Value::Object(format_inflight_owned(e, now)))
     }
 
-    /// Check in O(1) that `request_id` is not already in `recent`, and if not, return the
-    /// formatted in-flight entry for SSE projection WITHOUT duplicating the entry into
-    /// `LiveLogs.inflight` (used when `gateway_inflight` is already the single authoritative
-    /// in-flight source).
     pub fn format_inflight_if_not_recent(
         &self,
         request_id: &str,
@@ -388,8 +365,6 @@ impl LiveLogs {
         Some(Value::Object(format_inflight_owned(stored, now)))
     }
 
-    /// Snapshot all currently active in-flight raw entries (merging `gateway_inflight` and local
-    /// `LiveLogs.inflight`, excluding already-finished `recent` entries, with no limit truncation).
     pub fn snapshot_inflight(&self, now: i64) -> Vec<Value> {
         let gateway_entries = self
             .gateway_inflight
@@ -406,8 +381,6 @@ impl LiveLogs {
         by_id.into_values().collect()
     }
 
-    /// In-flight counts of `GET /api-keys`: the first 500 live rows
-    /// (`listLiveAndRecent({ limit: 500, includeRecent: false })`), counted per `api_key_id`.
     pub fn inflight_by_key(&self, now: i64) -> std::collections::HashMap<String, u64> {
         let mut out = std::collections::HashMap::new();
         for item in self.list_live_and_recent(500, false, now) {
@@ -422,7 +395,6 @@ impl LiveLogs {
         out
     }
 
-    /// `listLiveAndRecent({ limit, includeRecent, now })` (unscoped, as every panel caller asks).
     pub fn list_live_and_recent(&self, limit: usize, include_recent: bool, now: i64) -> Vec<Value> {
         let cap = limit.max(1);
         let gateway_entries = self
@@ -475,7 +447,6 @@ impl LiveLogs {
         merged
     }
 
-    /// `getInflightCount({ now })`.
     pub fn inflight_count(&self, now: i64) -> usize {
         let gateway_entries = self
             .gateway_inflight
@@ -499,7 +470,6 @@ impl LiveLogs {
         g.inflight.len() + gw_extra
     }
 
-    /// `getActiveSessionCounts(keys)`.
     pub fn session_counts(&self, keys: &[String]) -> HashMap<String, i64> {
         let gateway_entries = self
             .gateway_inflight
@@ -782,7 +752,6 @@ fn prune_recent(g: &mut Inner, now: i64) {
     }
 }
 
-/// `formatInflightEntry(raw, now)`.
 fn format_inflight(raw: &Map<String, Value>, now: i64) -> Map<String, Value> {
     format_inflight_owned(raw.clone(), now)
 }
@@ -824,7 +793,6 @@ fn format_inflight_owned(mut out: Map<String, Value>, now: i64) -> Map<String, V
     out
 }
 
-/// `formatRecentEntry(raw)`.
 fn format_recent(raw: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
     out.insert(
@@ -855,9 +823,6 @@ fn format_recent(raw: &Map<String, Value>) -> Map<String, Value> {
     out
 }
 
-// ------------------------------------------------------------------------------ readers
-
-/// `entryBelongsToOwner(entry, owner, keys)`.
 pub fn entry_belongs_to_owner(e: &Value, owner: Option<&str>, keys: &HashSet<String>) -> bool {
     let Some(owner) = owner.map(js_trim).filter(|o| !o.is_empty()) else {
         return true;
@@ -881,7 +846,6 @@ pub fn entry_belongs_to_owner(e: &Value, owner: Option<&str>, keys: &HashSet<Str
     }
 }
 
-/// `normalizeLiveRawEntry(entry, now)`.
 pub fn normalize_live_raw_entry(e: &Value, now: i64) -> Value {
     let live = e.get("_live").and_then(Value::as_object);
     let in_flight = e.get("in_flight") == Some(&Value::Bool(true));
@@ -995,12 +959,6 @@ pub fn normalize_live_raw_entry(e: &Value, now: i64) -> Value {
     }
 }
 
-/// `matchAndNormalizeLiveEntry(rawEntry, filters, defaultMuted, { now, getOwnerKeyIds })`.
-///
-/// Reuses `vm2_store::usage_logs_view::build_filter_with(...).matches_row(...)` so first-page
-/// live/in-flight merging shares one single source of truth with list SQL (including PostgreSQL
-/// `LIKE` wildcards/escapes for `q`, `risk_events`, `errors_only`, `failed_only`, and muted
-/// classes) and SSE filtering.
 pub fn match_and_normalize(
     raw: &Value,
     fl: &Map<String, Value>,
@@ -1039,7 +997,6 @@ pub(crate) fn match_with_sessions(
 
 const GENERIC_LIVE_PROVIDERS: [&str; 5] = ["claude", "anthropic", "openai", "codex", "gemini"];
 
-/// `liveEntryToUsageLogRow(rawEntry, names, now, normalizedRow)`.
 pub fn live_entry_to_row(raw: &Value, names: &Names, now: i64, row: &Value) -> Value {
     let in_flight = raw.get("in_flight") == Some(&Value::Bool(true));
     let mut view = logview::to_usage_log_row(row, names, Vec::new(), &[], &[]);
@@ -1167,8 +1124,7 @@ pub fn live_entry_to_row(raw: &Value, names: &Names, now: i64, row: &Value) -> V
     view
 }
 
-/// Keep only sort keys in the cursor snapshot. Recheck visibility and fetch current
-/// data on every page, including rows whose DB id and completion time have changed.
+/// Keep only sort keys in the cursor snapshot; recheck visibility and fetch current data per page.
 pub(crate) type PageKeys = std::collections::BTreeMap<String, (String, bool, String)>;
 const SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(900);
 
@@ -1283,7 +1239,6 @@ pub(crate) fn merge_page(
     Ok(json!({ "logs": logs, "nextCursor": next_cursor, "hasMore": has_more }))
 }
 
-/// `conversationKeyOf(entry)`.
 fn conversation_key_of(e: &Value) -> Option<String> {
     if let Value::String(s) = logview::client_session_id_of(e.get("session_id")) {
         return Some(s);
@@ -1301,7 +1256,6 @@ fn conversation_key_of(e: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Live overlay of `activeSessionsAsync` on the cached base.
 pub async fn overlay_active_sessions(
     d: &UsageDeps,
     base: &Value,
@@ -1588,8 +1542,6 @@ mod tests {
             "created_at": now,
         });
 
-        // q=% is a PostgreSQL LIKE wildcard (`%%%`) matching all non-empty paths/request_ids,
-        // matching both PG SQL and SSE Built::matches_row.
         let mut fl_pct = Map::new();
         fl_pct.insert("q".into(), json!("%"));
         assert!(
@@ -1601,7 +1553,6 @@ mod tests {
             "in-flight entry_b must match q=% via PG LIKE semantics"
         );
 
-        // q=a_b matches /v1/axb/messages via LIKE `_` single-char wildcard, not /v1/messages.
         let mut fl_under = Map::new();
         fl_under.insert("q".into(), json!("a_b"));
         assert!(
@@ -1613,7 +1564,6 @@ mod tests {
             "entry_b must match q=a_b via PG LIKE `_` wildcard"
         );
 
-        // Escaped `\%` matches literal `%` only.
         let mut fl_esc = Map::new();
         fl_esc.insert("q".into(), json!(r"\%"));
         assert!(
@@ -1654,13 +1604,11 @@ mod tests {
         local.insert("session_id".into(), json!("sess-b"));
         live.start("gw-dup", local, now - 400);
 
-        // gw-dup must not double-count, and sess-a must include gw-1 + gw-2.
         assert_eq!(live.inflight_count(now), 3);
         let counts = live.session_counts(&["sess-a".into(), "sess-b".into()]);
         assert_eq!(counts.get("sess-a").copied(), Some(2));
         assert_eq!(counts.get("sess-b").copied(), Some(1));
 
-        // Deterministic tie-breaking on equal started_at (gw-2 before gw-1).
         let listed = live.list_live_and_recent(10, false, now);
         let ids: Vec<&str> = listed
             .iter()
@@ -1668,7 +1616,6 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["gw-dup", "gw-2", "gw-1"]);
 
-        // Once gw-1 is recorded in recent, it is suppressed from inflight counts/lists.
         let mut summary = Map::new();
         summary.insert("request_id".into(), json!("gw-1"));
         summary.insert("status".into(), json!(200));
@@ -1704,7 +1651,6 @@ mod tests {
             m
         };
 
-        // 1. Baseline at 0 recent entries.
         let _ = live.take_recent_lookup_steps();
         assert!(
             live.upsert_inflight("req-probe-0", make_inflight("routing"), t0)
@@ -1716,7 +1662,6 @@ mod tests {
             "expected O(1) recent lookup at 0 recent entries, got {steps_at_0} steps"
         );
 
-        // 2. Populate 1,500 distinct recent entries and verify upsert lookup stays O(1).
         for i in 0..1_500usize {
             let id = format!("req-recent-{i:04}");
             live.finish(&id, Some(&make_summary(&id, t0)), t0);
@@ -1732,15 +1677,12 @@ mod tests {
             "upsert_inflight recent membership check must be O(1) independent of recent size (got {steps_at_1500} steps at 1500 recent entries)"
         );
 
-        // 3. Late heartbeat for an already-finished ID in recent MUST NOT resurrect it.
         assert!(
             live.upsert_inflight("req-recent-0042", make_inflight("streaming"), t0 + 100)
                 .is_none(),
             "late heartbeat must not resurrect a finished ID present in recent"
         );
 
-        // 4. Duplicate IDs in recent: first copy expires by TTL while second copy is still alive ->
-        //    refcount decrements from 2 to 1 and ID remains blocked until second copy expires.
         live.clear();
         live.finish("req-dup", Some(&make_summary("req-dup", t0)), t0);
         live.finish(
@@ -1751,7 +1693,6 @@ mod tests {
         assert_eq!(live.recent_len(), 2);
         assert_eq!(live.recent_distinct_count(), 1);
         assert_eq!(live.recent_refcount("req-dup"), 2);
-        // At t0 + RECENT_TTL_MS + 1, first copy expires, second copy (t0 + 5_000) is still valid.
         assert!(
             live.upsert_inflight(
                 "req-dup",
@@ -1764,7 +1705,6 @@ mod tests {
         assert_eq!(live.recent_len(), 1);
         assert_eq!(live.recent_distinct_count(), 1);
         assert_eq!(live.recent_refcount("req-dup"), 1);
-        // Once second copy expires too, req-dup is no longer blocked and recent index is empty.
         assert!(
             live.upsert_inflight(
                 "req-dup",
@@ -1778,7 +1718,6 @@ mod tests {
         assert_eq!(live.recent_distinct_count(), 0);
         assert_eq!(live.recent_refcount("req-dup"), 0);
 
-        // 5. Capacity eviction (> RECENT_MAX): evicted ID is removed without leaking.
         live.clear();
         for i in 0..=RECENT_MAX {
             let id = format!("req-cap-{i:04}");
@@ -1788,7 +1727,6 @@ mod tests {
         assert_eq!(live.recent_distinct_count(), RECENT_MAX);
         assert_eq!(live.recent_refcount("req-cap-0000"), 0);
         assert_eq!(live.recent_refcount("req-cap-0001"), 1);
-        // req-cap-0000 was evicted by capacity, while req-cap-0001..=2000 remain.
         assert!(
             live.upsert_inflight("req-cap-0000", make_inflight("routing"), t0)
                 .is_some(),

@@ -1,16 +1,10 @@
-//! PANELGAPS (P3-07): first-run usage profiles, port of src/lib/admin/usage-profile.mjs.
-//! `personal` opens slot quota to the panel maximum and turns the risk gates off; `relay` writes
-//! the shipped quota and risk defaults back. Only the fields named here change.
-
 use crate::routing::RoutingRuntime;
 use crate::routing::js::to_js_string_or_empty;
 use serde_json::{Map, Value, json};
 use vm2_core::routing::capacity::{self, STANDARD};
 
-/// `USAGE_PROFILES`.
 pub const USAGE_PROFILES: [&str; 2] = ["personal", "relay"];
 
-/// quota-tiers.mjs `DEFAULT_TIER_POLICIES` (the four fields the profile copies), in key order.
 const DEFAULT_TIERS: [(&str, &str, f64, f64, f64); 3] = [
     ("default", "anthropic_pro", 0.0, 0.85, 0.8),
     ("pro", "anthropic_pro", 0.0, 0.85, 0.8),
@@ -21,7 +15,6 @@ fn n(x: f64) -> Value {
     vm2_core::jscompat_local::json::num(x)
 }
 
-/// `tierPatch(source)`.
 fn tier_patch(personal: bool) -> Value {
     let mut out = Map::new();
     for (key, plan, rpm, l5, l7) in DEFAULT_TIERS {
@@ -35,7 +28,6 @@ fn tier_patch(personal: bool) -> Value {
     Value::Object(out)
 }
 
-/// `routingPatchForProfile(mode)`: the fragment passed to `persistRoutingPatch`.
 pub fn routing_patch_for_profile(mode: &str) -> Option<Value> {
     let personal = match mode {
         "personal" => true,
@@ -62,7 +54,6 @@ pub fn routing_patch_for_profile(mode: &str) -> Option<Value> {
     }))
 }
 
-/// `riskPatchForProfile(mode)`.
 pub fn risk_patch_for_profile(mode: &str) -> Option<Value> {
     let personal = match mode {
         "personal" => true,
@@ -84,12 +75,7 @@ pub fn risk_patch_for_profile(mode: &str) -> Option<Value> {
     }))
 }
 
-/// rev69 PANEL-2 (deliberate difference from usage-profile.mjs:91-122): both profiles write
-/// `jev.enabled = false` and a fixed `safety_threshold`, and reset concurrency / tier / quota /
-/// refusal guards. Node lets one click on the 首次使用 page do that to a running deployment; here
-/// a profile is refused, nothing written, while a JEV intercept is switched on (a configured
-/// deployment: its threshold and guards were chosen on the risk page). A fresh install (no JEV
-/// row, or JEV off) applies the profile exactly like Node.
+/// Refuse profile overwrite while JEV intercept is enabled so a live risk config cannot be wiped.
 async fn configured_jev_blocks_profile(d: &crate::p5::P5Deps) -> Option<String> {
     let stored = match d
         .store
@@ -111,8 +97,6 @@ async fn configured_jev_blocks_profile(d: &crate::p5::P5Deps) -> Option<String> 
     })
 }
 
-/// The routing half of a profile. Accounts take their request limit from the plan table, not from
-/// the `tiers` / `concurrency` / `codex.quota` numbers of the patch (DIFFERENCES P3-09).
 async fn apply_routing(routing: &RoutingRuntime, mode: &str) -> Result<(), String> {
     let Some(patch) = routing_patch_for_profile(mode) else {
         return Err("mode 必须是 personal 或 relay".into());
@@ -140,9 +124,6 @@ async fn apply_routing(routing: &RoutingRuntime, mode: &str) -> Result<(), Strin
     Ok(())
 }
 
-/// `applyUsageProfile({ mode, persistRouting, settings, distillFile, setDistill })` over the P5
-/// runtime (routing runtime, settings store, distill file). `Err` = the `invalid_profile`
-/// message. Order as in Node: routing, distill, JEV, refusal guards.
 pub async fn apply_usage_profile(d: &crate::p5::P5Deps, mode: &str) -> Result<(), String> {
     let Some(risk) = risk_patch_for_profile(mode) else {
         return Err("mode 必须是 personal 或 relay".into());
@@ -198,14 +179,11 @@ mod tests {
             };
             assert_eq!(limit(&json!({}), false), claude, "{mode}");
             assert_eq!(limit(&json!({}), true), gpt, "{mode}");
-            // An account with its own limit keeps it.
             assert_eq!(limit(&own, false), 4, "{mode}");
-            // New keys start with the Claude Pro limit.
             assert_eq!(
                 doc["concurrency"]["default_key_concurrency"], claude,
                 "{mode}"
             );
-            // Google, and every other number of the table, stay as saved.
             let mut expected = saved.clone();
             for (plan, row) in expected.as_object_mut().unwrap() {
                 if !plan.starts_with("gemini_") {

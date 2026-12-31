@@ -1,8 +1,4 @@
-//! Side panels of the scrolling log page: `/api/panel/usage-logs/{summary,filter-options,
-//! session-suggestions,active-sessions,overview}`.
-//!
-//! In every response here `*ActualCost` is the settled charge (`usage_logs.actual_cost`); `totalCost`
-//! of the summary is the base price before multipliers (`usage_logs.total_cost`).
+//! `*ActualCost` is the settled charge (`actual_cost`); `totalCost` is the base price before multipliers (`total_cost`).
 
 use super::RequestMeta;
 use super::logs::store_failed;
@@ -54,14 +50,12 @@ const OPTION_LIMIT: i64 = 200;
 pub const CLIENT_SESSION_SQL: &str = "NULLIF(NULLIF(session_id, ''), '第三方')";
 pub const PROMPT_TOKENS_SQL: &str = "COALESCE(input_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)";
 
-/// `CONVERSATION_KEY_SQL`.
 pub fn conversation_key_sql() -> String {
     format!(
         "COALESCE({CLIENT_SESSION_SQL}, CASE WHEN scheduler_session_id NOT LIKE '%:bg:%' THEN scheduler_session_id END, outbound_session_id)"
     )
 }
 
-/// A finished request without a counted error code.
 pub fn success_pred() -> String {
     format!(
         "(status < 400 AND (error_code IS NULL OR error_code = '' OR error_code IN ({})))",
@@ -69,7 +63,6 @@ pub fn success_pred() -> String {
     )
 }
 
-/// `ownerPredPg(owner, start)`: `(sql, bound owner)`.
 pub fn owner_pred_pg(owner: Option<&str>, idx: usize) -> Option<(String, String)> {
     let id = js_trim(owner.unwrap_or("")).to_owned();
     if id.is_empty() {
@@ -98,7 +91,6 @@ fn refs(p: &Params) -> Vec<&(dyn ToSql + Sync)> {
         .collect()
 }
 
-/// `clampInt(v, min, max, fallback)` on a query-string value.
 pub fn clamp_int(v: Option<&str>, min: i64, max: i64, fallback: i64) -> i64 {
     let Some(s) = v.filter(|s| !s.is_empty()) else {
         return fallback;
@@ -127,9 +119,6 @@ fn cache_failed(e: &str) -> Response {
     crate::response::internal_error()
 }
 
-// ------------------------------------------------------------------------------ summary
-
-/// `toSummary(row)`.
 fn to_summary(row: &Value) -> Value {
     let g = |k: &str| num(row.get(k));
     let input = g("input_tokens");
@@ -180,7 +169,6 @@ fn summary_select_columns() -> String {
     )
 }
 
-/// `aggregateScannedSummaryRows(rawRows, keep)`.
 fn aggregate_scanned(raw: &[Value], keep: impl Fn(&Value) -> bool) -> Value {
     let rows: Vec<Value> = raw
         .iter()
@@ -251,7 +239,6 @@ fn aggregate_scanned(raw: &[Value], keep: impl Fn(&Value) -> bool) -> Value {
     to_summary(&Value::Object(acc))
 }
 
-/// `_summaryPgAsync(pool, filters)`.
 pub async fn summary_data(d: &UsageDeps, filters: &Map<String, Value>) -> Result<Value, String> {
     let view = d.store.usage_logs_view(Some(d.muted()));
     let (sessions, _, _) = super::logs::session_context(d, &view, filters, false, d.store.now_ms())
@@ -321,12 +308,9 @@ async fn summary(
     }
 }
 
-// ------------------------------------------------------------------------------ filter options
-
 /// ICU root collation order of the ASCII punctuation that occurs in slot ids.
 const PUNCT_ORDER: &str = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$";
 
-/// `a.localeCompare(b)` approximated for ids (punctuation < digits < letters, case-insensitive first).
 pub fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
     let key = |s: &str| -> Vec<(u8, u32)> {
         s.chars()
@@ -346,13 +330,11 @@ pub fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
             .collect()
     };
     key(a).cmp(&key(b)).then_with(|| {
-        // Tertiary: lowercase before uppercase.
         let case = |s: &str| -> Vec<bool> { s.chars().map(char::is_uppercase).collect() };
         case(a).cmp(&case(b))
     })
 }
 
-/// `buildVmFilterOptions(vmIds, names)`.
 pub fn build_vm_filter_options(vm_ids: &[String], names: &Names) -> Vec<Value> {
     let order = |p: Option<&str>| match p {
         Some("anthropic") => 0,
@@ -393,7 +375,6 @@ fn cmp_js_default(a: &str, b: &str) -> std::cmp::Ordering {
     vm2_store::jscompat_local::cmp_utf16(a, b)
 }
 
-/// `filterOptionsAsync({ owner_user_id })` value (raw PG options + names).
 pub async fn filter_options_data(d: &UsageDeps, owner: Option<&str>) -> Result<Value, String> {
     let owner_id = owner
         .map(js_trim)
@@ -694,8 +675,6 @@ async fn filter_options(
     }
 }
 
-// ------------------------------------------------------------------------------ session suggestions
-
 pub async fn session_suggestions_data(
     d: &UsageDeps,
     q: &str,
@@ -765,9 +744,6 @@ async fn session_suggestions(
     }
 }
 
-// ------------------------------------------------------------------------------ active sessions
-
-/// `loadOwnerKeyIdsAsync(db, owner)` (errors → empty).
 pub async fn owner_key_ids(d: &UsageDeps, owner: &str) -> Vec<String> {
     if let Some(ids) = vm2_store::usage_logs_view::owner_key_scope(owner) {
         return ids;
@@ -915,7 +891,6 @@ fn active_sessions_sql(owner: bool, keys: bool, key_scope: bool) -> String {
     )
 }
 
-/// `mapRawActiveSessionRow(r, names)`.
 fn map_active_session(r: &Value, names: &Names) -> Value {
     let sv = logview::resolve_log_slot_view(r.get("vm_id"), r.get("account"), names);
     let name_of = |k: &str, map: &std::collections::HashMap<String, String>| match r.get(k) {
@@ -953,7 +928,6 @@ fn map_active_session(r: &Value, names: &Names) -> Value {
     })
 }
 
-/// `activeSessionsAsync` base (PG rows + names), before the live overlay.
 pub async fn active_sessions_base(
     d: &UsageDeps,
     mins: i64,
@@ -1054,9 +1028,6 @@ async fn active_sessions(
     send_cached_json(&meta, StatusCode::OK, &ok(data), None, None)
 }
 
-// ------------------------------------------------------------------------------ overview
-
-/// Overview payload; `yesterday*` covers yesterday up to the same time of day.
 fn format_overview(today: &Value, yesterday: &Value, active: &Value, rpm: &Value) -> Value {
     let t = |k: &str| num(today.get(k));
     let avg = |v: Option<&Value>| match v {
@@ -1090,7 +1061,6 @@ fn format_overview(today: &Value, yesterday: &Value, active: &Value, rpm: &Value
     })
 }
 
-/// `data` of `GET /api/panel/usage-logs/overview`, read from `usage_logs` only.
 pub async fn overview_data(
     d: &UsageDeps,
     zone: &str,

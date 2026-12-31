@@ -106,6 +106,15 @@ struct TextRewriteAcCache {
     git_shas: Option<Arc<CompiledAcTable>>,
 }
 
+impl TextRewriteAcCache {
+    fn clear_virtual_paths(&mut self) {
+        self.virtual_paths = None;
+        self.virtual_paths_forward = None;
+        self.virtual_paths_json = None;
+        self.virtual_paths_json_forward = None;
+    }
+}
+
 pub fn tool_prefers_win_forward_slash(tool_name: &str) -> bool {
     tool_name.trim().eq_ignore_ascii_case("bash")
 }
@@ -621,9 +630,7 @@ impl AttemptIdMap {
         slot_virtual_path: impl Into<String>,
     ) {
         self.virtual_paths.insert(client_path, slot_virtual_path);
-        let cache = self.ac_cache.get_mut();
-        cache.virtual_paths = None;
-        cache.virtual_paths_json = None;
+        self.ac_cache.get_mut().clear_virtual_paths();
     }
 
     /// Records an additional upstream-to-client reverse path alias (e.g. JSON-escaped or
@@ -640,9 +647,7 @@ impl AttemptIdMap {
             return;
         }
         self.virtual_paths.upstream_to_client.entry(u).or_insert(c);
-        let cache = self.ac_cache.get_mut();
-        cache.virtual_paths = None;
-        cache.virtual_paths_json = None;
+        self.ac_cache.get_mut().clear_virtual_paths();
     }
 
     /// Marks `slot_virtual_path` as restoring to forward-slash separators even when its mapped
@@ -654,9 +659,18 @@ impl AttemptIdMap {
             return;
         }
         self.virtual_path_forward_slash_slots.insert(u);
-        let cache = self.ac_cache.get_mut();
-        cache.virtual_paths = None;
-        cache.virtual_paths_json = None;
+        self.ac_cache.get_mut().clear_virtual_paths();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_virtual_path_tables(&self) -> (bool, bool, bool, bool) {
+        let guard = self.ac_cache.lock();
+        (
+            guard.virtual_paths.is_some(),
+            guard.virtual_paths_forward.is_some(),
+            guard.virtual_paths_json.is_some(),
+            guard.virtual_paths_json_forward.is_some(),
+        )
     }
 
     #[cfg(test)]

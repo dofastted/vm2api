@@ -1,0 +1,219 @@
+import argparse
+from contextlib import ExitStack
+import hashlib
+import json
+from pathlib import Path
+import select
+import shlex
+import subprocess
+import sys
+import time
+
+from cases import CASES
+from gate import check_state, idle, reconcile
+
+
+HERE = Path(__file__).resolve().parent
+SNAPSHOT = (HERE / "snapshot.sql").read_text()
+REDIS = """
+local result = {}
+for _,k in ipairs(redis.call('KEYS','*')) do
+    local t = redis.call('TYPE',k).ok
+    local cmd = {hash='HLEN', list='LLEN', zset='ZCARD', set='SCARD', string='GET', stream='XLEN'}
+    local value = redis.call(cmd[t],k)
+    if t == 'string' and not tonumber(value) and not string.match(k,':epoch$') then value = 'present' end
+    if string.match(k,'^loop:live:recent:req:') then
+        local row = cjson.decode(redis.call('GET',k))
+        local keep = {}
+        for _,field in ipairs({'request_id','api_key_id','status','vm_id','account_id','input_tokens',
+            'output_tokens','cache_read_tokens','cache_creation_tokens','cache_creation_5m_tokens',
+            'cache_creation_1h_tokens','attempt_count','in_flight'}) do keep[field] = row[field] end
+        if row.actual_cost then keep.cost = math.floor(row.actual_cost*1e9+0.5) end
+        if row.total_cost then keep.total = math.floor(row.total_cost*1e9+0.5) end
+        result[k] = keep
+    elseif string.match(k,'^loop:live:') or string.match(k,'^loop:conc:') or string.match(k,'{execution}') then
+        result[k] = {t,value}
+    end
+end
+return cjson.encode(result)
+"""
+
+
+def docker(*args, data=None):
+    return subprocess.run(
+        ["docker", *args], input=data, text=True, stdout=subprocess.PIPE, check=True, timeout=60
+    ).stdout.strip()
+
+
+def start(stack, *args):
+    cid = docker("run", "--pull=never", "-d", *args)
+    stack.callback(docker, "rm", "-fv", cid)
+    return cid
+
+
+def read(proc):
+    if not select.select([proc.stdout], [], [], 30)[0]:
+        raise TimeoutError("gateway lab stalled")
+    line = proc.stdout.readline()
+    if not line:
+        raise RuntimeError("gateway lab stopped")
+    return json.loads(line)
+
+
+def ask(proc, command):
+    proc.stdin.write((command if isinstance(command, str) else json.dumps(command)) + "\n")
+    proc.stdin.flush()
+    return read(proc)
+
+
+class Lab:
+    def __init__(self, stack, binary, image):
+        self.pg = start(stack, "--network=none", "-e", "POSTGRES_HOST_AUTH_METHOD=trust", "postgres:18-alpine")
+        net = "--network=container:" + self.pg
+        start(stack, net, "-v", f"{HERE / 'haproxy.cfg'}:/usr/local/etc/haproxy/haproxy.cfg:ro", "haproxy:3.0-alpine")
+        self.redis = {}
+        for port, policy in [("6379", "volatile-lru"), ("6380", "noeviction")]:
+            durability = ["--appendonly", "yes", "--appendfsync", "always"] if port == "6380" else []
+            self.redis[port] = start(
+                stack,
+                net,
+                "redis:8-alpine",
+                "redis-server",
+                "--port",
+                port,
+                "--save",
+                "",
+                "--maxmemory-policy",
+                policy,
+                *durability,
+            )
+        args = [net, "-v", f"{HERE}:/suite:ro", "--entrypoint", "sleep"]
+        if binary:
+            args.extend(["-v", f"{binary.resolve(strict=True)}:/gateway:ro"])
+            image = "python:3.13-slim-trixie"
+        image_id = docker("image", "inspect", "--format", "{{.Id}}", image)
+        self.identity = image_id
+        if binary:
+            with binary.open("rb") as stream:
+                self.identity = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+        gateway = start(stack, *args, image_id, "infinity")
+        until = time.monotonic() + 15
+        while subprocess.call(
+            ["docker", "exec", self.pg, "pg_isready", "-qh", "localhost", "-U", "postgres"], timeout=3
+        ):
+            if time.monotonic() >= until:
+                raise TimeoutError("PostgreSQL startup")
+            time.sleep(0.1)
+        binary_path = "/gateway" if binary else "/opt/vm2api/image-bin/kin-gateway"
+        self.proc = subprocess.Popen(
+            ["docker", "exec", "-i", gateway, "python3", "-B", "/suite/lab.py", binary_path],
+            text=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+        if not read(self.proc)["schema"]:
+            raise RuntimeError("gateway schema unavailable")
+        self.sql((HERE / "seed.sql").read_text())
+        errors = idle(ask(self.proc, "seeded")["ready"])
+        if errors:
+            raise RuntimeError(f"gateway not ready: {errors}")
+
+    def sql(self, query):
+        return docker("exec", "-i", self.pg, "psql", "-U", "postgres", "-XqAt", "-v", "ON_ERROR_STOP=1", data=query)
+
+    def snapshot(self):
+        state = json.loads(self.sql(SNAPSHOT))
+        for port, cid in self.redis.items():
+            state[port] = json.loads(docker("exec", cid, "redis-cli", "-p", port, "--raw", "EVAL", REDIS, "0"))
+        return state
+
+    def run(self, case, tool):
+        active = ask(self.proc, {"case": case, "tool": tool})
+        mid = self.snapshot()
+        result = ask(self.proc, "release")
+        deadline = time.monotonic() + 5
+        while True:
+            final = ask(self.proc, {"case": "stats"})
+            if not idle(final["stats"]) or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        after = self.snapshot()
+        return dict(case=case, active=active, mid=mid, result=result, after=after, final=final)
+
+    def close(self):
+        self.proc.stdin.close()
+        if self.proc.wait(timeout=15):
+            raise RuntimeError("lab shutdown failed")
+
+
+def main():
+    started = time.monotonic()
+    parser = argparse.ArgumentParser()
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--binary", type=Path)
+    target.add_argument("--image")
+    parser.add_argument("--case", choices=CASES, action="append")
+    parser.add_argument("--report", type=Path)
+    args = parser.parse_args()
+    selected = set(args.case or CASES)
+    if "claude-resume" in selected:
+        selected.add("claude-tool")
+    target_args = ["--binary", str(args.binary)] if args.binary else ["--image", args.image]
+    replay = shlex.join(["python3", sys.argv[0], *target_args])
+    rows = []
+    with ExitStack() as stack:
+        lab = Lab(stack, args.binary, args.image)
+        before = lab.snapshot()
+        if check_state(before) or any(before[k] for k in ("usage", "ops", "attempts", "sticky")):
+            raise RuntimeError("dirty initial state")
+        tool = None
+        calls = 0
+        for case in CASES:
+            if case not in selected:
+                continue
+            if case == "claude-resume" and not tool:
+                rows.append({"case": case, "errors": ["missing prerequisite tool call"]})
+                continue
+            begin = time.monotonic()
+            record = lab.run(case, tool)
+            row = reconcile(case, before, record)
+            calls += row["calls"]
+            if calls != record["final"]["calls"]:
+                row["errors"].append("unattributed upstream calls")
+            row["seconds"] = round(time.monotonic() - begin, 3)
+            row["replay"] = f"{replay} --case {case}"
+            rows.append(row)
+            before = record["after"]
+            if case == "claude-tool":
+                tool = row["client"].get("tool")
+            label = "FAIL" if row["errors"] else "PASS"
+            print(
+                f"{label} {case} HTTP {row['status']} upstream={row['calls']} usage={len(row['usage'])} "
+                f"ops={len(row['ops'])} debits={row['debit']['debited']} USD={row['debit']['cost'] / 1e9:.9f}",
+                flush=True,
+            )
+            if row["errors"]:
+                print("  " + "\n  ".join(row["errors"] + [row["replay"]]), flush=True)
+        lab.close()
+    elapsed = round(time.monotonic() - started, 3)
+    passed = sum(not row["errors"] for row in rows)
+    print(f"{passed}/{len(rows)} passed in {elapsed}s")
+    if args.report:
+        report = dict(
+            target=target_args[-1],
+            identity=lab.identity,
+            passed=passed,
+            seconds=elapsed,
+            cost_unit="0.000000001 USD",
+            results=rows,
+        )
+        args.report.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    return int(passed != len(rows))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
+        print(f"Lab error: {error}", file=sys.stderr)
+        sys.exit(2)

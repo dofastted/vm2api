@@ -1,7 +1,3 @@
-//! Built-in panel plugin management endpoints (`/api/panel/plugins*`).
-//!
-//! Admin-only (enforced by [`crate::acl::authorize_panel_route`]).
-
 use super::RequestMeta;
 use crate::body::{read_json_body, read_json_body_or_empty};
 use crate::response::{fail_body, json, ok};
@@ -210,7 +206,6 @@ async fn recover(
     }
 }
 
-/// Base64 of the largest accepted clip (4 MB) plus its answer and prompt.
 const AUDIO_BODY_LIMIT: usize = 6 * 1024 * 1024;
 
 async fn audio(
@@ -266,7 +261,6 @@ async fn delete_audio(
     }
 }
 
-/// Helper for wrapping a list of plugin summaries in `{ plugins: [...] }`.
 pub fn plugins_list_payload(plugins: Vec<Value>) -> Value {
     json!({ "plugins": plugins })
 }

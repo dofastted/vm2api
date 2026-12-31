@@ -1,9 +1,3 @@
-//! The per-exit helper (kin-proxy, shipped as `kin-egress` too) — pure parts of
-//! `vm/egress.mjs`: container spec and digest (:1459-1544), bin fingerprint
-//! (:1565), inspect format (:1586-1607), cmdline ownership (:635-660), listen
-//! port pairs (:352, :696-751) and the process-runtime reuse decision
-//! (`startEgressProcess` :1854-1885).
-
 use std::path::Path;
 
 use sha2::{Digest as _, Sha256};
@@ -20,11 +14,9 @@ use crate::naming::{
 pub const EGRESS_NOFILE: u64 = 1_048_576;
 pub const EGRESS_CONTAINER_CFG_DIR: &str = "/etc/kin-egress";
 pub const EGRESS_CONTAINER_BIN_DIR: &str = "/opt/kin-egress-bin";
-/// `EGRESS_INSPECT_FORMAT`.
 pub const EGRESS_INSPECT_FORMAT: &str = "{{.State.Running}}|{{.State.Restarting}}|{{.State.Pid}}|{{index .Config.Labels \"kin.egress.cfg\"}}|{{index .Config.Labels \"kin.egress.bin\"}}|{{index .Config.Labels \"kin.egress.reload\"}}";
 const PORT_SLOTS: u32 = 6000;
 
-/// `egressArtifactId(proxyId)`: every local row shares the `px-local` artifacts.
 pub fn egress_artifact_id(proxy_id: &str) -> &str {
     if is_local_egress_id(proxy_id) {
         LOCAL_EGRESS_ID
@@ -33,7 +25,6 @@ pub fn egress_artifact_id(proxy_id: &str) -> &str {
     }
 }
 
-/// `nativeDockerPlatform(arch)` (`process.arch` names).
 pub fn native_docker_platform(arch: &str) -> String {
     match arch {
         "x64" | "x86_64" => "linux/amd64".into(),
@@ -42,7 +33,7 @@ pub fn native_docker_platform(arch: &str) -> String {
     }
 }
 
-/// `egressRebuildKey(body)`: fields a running helper cannot take by SIGHUP.
+/// Fields a running helper cannot apply via SIGHUP (changes require restart).
 pub fn egress_rebuild_key(body: &str) -> String {
     match jsjson::parse(body) {
         Ok(cfg) => [
@@ -55,7 +46,6 @@ pub fn egress_rebuild_key(body: &str) -> String {
     }
 }
 
-/// `egressBinFingerprint(bin)`: first 16 hex of sha256(file bytes), `""` when unreadable.
 pub fn egress_bin_fingerprint(bin: &Path) -> String {
     match std::fs::read(bin) {
         Ok(bytes) => egress_fingerprint(&bytes),
@@ -63,12 +53,10 @@ pub fn egress_bin_fingerprint(bin: &Path) -> String {
     }
 }
 
-/// The form `egress.binfp` and the `kin.egress.bin` label use: first 16 hex of sha256.
 pub fn egress_fingerprint(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))[..16].to_string()
 }
 
-/// Inputs of `egressContainerSpec`.
 #[derive(Clone, Debug)]
 pub struct ContainerSpecInput<'a> {
     pub proxy_id: &'a str,
@@ -78,20 +66,16 @@ pub struct ContainerSpecInput<'a> {
     pub bin_name: &'a str,
     pub image: &'a str,
     pub bin_fingerprint: &'a str,
-    /// `nativeDockerPlatform()`; `""` = no `--platform`.
     pub platform: &'a str,
 }
 
-/// `{ name, digest, args }` of one helper container.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EgressContainerSpec {
     pub name: String,
     pub digest: String,
-    /// `docker run …` argv without `docker`.
     pub args: Vec<String>,
 }
 
-/// `egressContainerSpec(...)`.
 pub fn egress_container_spec(i: &ContainerSpecInput<'_>) -> EgressContainerSpec {
     let name = egress_container_name(i.proxy_id);
     let material = [
@@ -162,13 +146,10 @@ pub fn egress_container_spec(i: &ContainerSpecInput<'_>) -> EgressContainerSpec 
     EgressContainerSpec { name, digest, args }
 }
 
-/// `egressContainerHealthy(info)`: running and not in a restart loop.
 pub fn egress_container_healthy(info: Option<&EgressContainerState>) -> bool {
     info.is_some_and(|i| i.running && !i.restarting)
 }
 
-/// `egressCmdlineMatches(cmdline, configPath)`: a kin-proxy / kin-egress started
-/// with `-config <this run dir>/egress.json`.
 pub fn egress_cmdline_matches(cmdline: &str, config_path: &str) -> bool {
     let args: Vec<&str> = cmdline.split('\0').filter(|a| !a.is_empty()).collect();
     let Some(ci) = args.iter().position(|a| *a == "-config") else {
@@ -186,7 +167,6 @@ pub fn egress_cmdline_matches(cmdline: &str, config_path: &str) -> bool {
         && argument.contains(&jspath::basename(&jspath::dirname(config_path)))
 }
 
-/// `portFromListenSpec(spec)`: trailing `:port` (1–65535) or 0.
 pub fn port_from_listen_spec(spec: Option<&JsValue>) -> u32 {
     let s = str_or_empty(spec);
     let last = jsjson::js_trim(&s)
@@ -202,7 +182,6 @@ pub fn port_from_listen_spec(spec: Option<&JsValue>) -> u32 {
     }
 }
 
-/// `egressRunDir(projectRoot, proxyId)`.
 pub fn egress_run_dir(project_root: &str, proxy_id: &str) -> String {
     crate::naming::egress_run_dir(project_root, proxy_id)
 }
@@ -213,14 +192,12 @@ fn read_cfg(project_root: &str, proxy_id: &str) -> Option<JsValue> {
     jsjson::parse(&text).ok()
 }
 
-/// `readEgressListenTcp(projectRoot, proxyId)`.
 pub fn read_egress_listen_tcp(project_root: &str, proxy_id: &str) -> String {
     read_cfg(project_root, proxy_id)
         .map(|c| str_or_empty(c.get("listen_tcp")))
         .unwrap_or_default()
 }
 
-/// `persistedEgressPorts(projectRoot, proxyId)`: the pair a helper was started with.
 pub fn persisted_egress_ports(project_root: &str, proxy_id: &str) -> Option<PortPair> {
     let cfg = read_cfg(project_root, proxy_id)?;
     let tcp = port_from_listen_spec(cfg.get("listen_tcp"));
@@ -228,7 +205,6 @@ pub fn persisted_egress_ports(project_root: &str, proxy_id: &str) -> Option<Port
     (tcp != 0 && dns != 0).then_some(PortPair { tcp, dns })
 }
 
-/// `allocatedEgressPorts(projectRoot, exceptProxyId)`: ports other helpers hold.
 pub fn allocated_egress_ports(
     project_root: &str,
     except_proxy_id: &str,
@@ -263,8 +239,6 @@ pub fn allocated_egress_ports(
     used
 }
 
-/// `resolveEgressPorts(projectRoot, proxyId)`: keep the started pair, else probe
-/// past the pairs other helpers hold. `Err` = `egress_ports_exhausted`.
 pub fn resolve_egress_ports(project_root: &str, proxy_id: &str) -> Result<PortPair, String> {
     if let Some(p) = persisted_egress_ports(project_root, proxy_id) {
         return Ok(p);
@@ -281,33 +255,22 @@ pub fn resolve_egress_ports(project_root: &str, proxy_id: &str) -> Result<PortPa
     .ok_or_else(|| "egress_ports_exhausted: no free pair in 6000 slots from 20000".to_string())
 }
 
-/// Facts about a running process-runtime helper, as `startEgressProcess` gathers them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProcessFacts {
-    /// The pid file's process is alive, runs a non-deleted binary and its cmdline owns this config.
     pub config_matches: bool,
-    /// Body of the `egress.json` on disk (`None` = unreadable / not JSON).
     pub old_body: Option<String>,
-    /// `egress.binfp` (fingerprint the running helper was started from), `""` when absent.
     pub running_fp: String,
-    /// Fingerprint of `/proc/<pid>/exe` when `running_fp` is empty (legacy helpers), `""` otherwise.
     pub legacy_exe_fp: String,
-    /// Other live processes owning this config.
     pub stale_pids: usize,
 }
 
-/// What to do with the helper of one exit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessAction {
-    /// Same binary, same config, nobody else on it: leave it alone.
     Reuse,
-    /// Same listeners and a reload-capable binary: rewrite config + SIGHUP.
     Reload,
-    /// Anything else: stop the owners and spawn anew.
     Restart,
 }
 
-/// The reuse decision of `startEgressProcess` (process runtime).
 pub fn process_action(
     facts: &ProcessFacts,
     wanted_body: &str,

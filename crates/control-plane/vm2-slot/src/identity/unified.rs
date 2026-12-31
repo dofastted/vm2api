@@ -1,14 +1,3 @@
-//! The unified computer identity of a Gemini or Codex environment —
-//! identity/unified-identity.mjs: `sanitizeComputerProfileForApi` (:1039),
-//! `readComputerProfile` (:635), `collectComputerSystemFiles` (:581),
-//! `materializeUnifiedComputerIdentity` (:1313) with its helpers
-//! (`normalizeGeoCandidate`, `pickFallbackGeo`, `normalizeIso3166`,
-//! `normalizeBcp47Locale`, `toPosixLocale`, `normalizeIp`,
-//! `normalizeAccountMeta`, `ensureSafeSubdir`, `writeSafeSystemTextFile`,
-//! `cloneSafeIdentityValue`), and identity/slot-computer.mjs
-//! `syncComputerSystemTimezone` (:573) with `readValidatedZoneinfoBytes` /
-//! `overwriteRegularFileInPlaceOrCreate`.
-
 use std::fs;
 use std::io::{Seek as _, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -27,15 +16,12 @@ pub const CODEX_DEFAULT_PLATFORM: &str = "linux";
 pub const CODEX_MACHINE_ARCH: &str = "x86_64";
 pub const CODEX_SUPPORTED_OS_IDS: [&str; 3] = ["debian", "ubuntu", "fedora"];
 pub const COMPUTER_PROFILE_FILENAME: &str = "computer-profile.json";
-/// `DEFAULT_TIMEZONE` (core/timezone.mjs).
 pub const DEFAULT_TIMEZONE: &str = "America/Los_Angeles";
 const MAX_SYSTEM_FILE_BYTES: usize = 64 * 1024;
 const MAX_RESTORE_SYSFILE_ENTRIES: usize = 128;
 const MAX_LOCALTIME_BYTES: u64 = 64 * 1024;
-/// The zoneinfo tree Node reads (`/usr/share/zoneinfo`).
 pub const ZONEINFO_ROOT: &str = concat!("/usr", "/share", "/zoneinfo");
 
-/// `FALLBACK_US_GEOS`: (region, region_code, city, timezone).
 const FALLBACK_US_GEOS: [(&str, &str, &str, &str); 3] = [
     ("New York", "NY", "New York", "America/New_York"),
     ("California", "CA", "Los Angeles", "America/Los_Angeles"),
@@ -110,8 +96,6 @@ fn us_region_code(key: &str) -> Option<&'static str> {
     })
 }
 
-/// A failure with Node's `err.code` (`invalid_computer_profile` /
-/// `invalid_computer_file`, `None` = plain `Error`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnifiedError {
     pub code: Option<&'static str>,
@@ -140,15 +124,10 @@ fn io_err(e: std::io::Error) -> UnifiedError {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Small JS helpers
-
-/// `String(v ?? '')`.
 pub(super) fn str_nullish(v: Option<&JsValue>) -> String {
     super::profile::string_nullish(v)
 }
 
-/// `cleanText(value)`: trimmed string or `null`.
 pub(super) fn clean_text(v: Option<&JsValue>) -> JsValue {
     let s = js_trim(&str_nullish(v)).to_string();
     if s.is_empty() {
@@ -165,7 +144,6 @@ pub(super) fn clean_str(v: Option<&JsValue>) -> Option<String> {
     }
 }
 
-/// `a || b || …` over values (first truthy, else the last).
 pub(super) fn or<'a>(chain: &[Option<&'a JsValue>]) -> Option<&'a JsValue> {
     for v in chain.iter().flatten() {
         if v.truthy() {
@@ -182,7 +160,6 @@ pub(super) fn plain(v: Option<&JsValue>) -> Option<&JsObject> {
     }
 }
 
-/// `typeof v === 'boolean' ? v : d`.
 fn bool_or(v: Option<&JsValue>, d: JsValue) -> JsValue {
     match v {
         Some(JsValue::Bool(b)) => JsValue::Bool(*b),
@@ -194,7 +171,6 @@ fn is_ascii_alpha_len(s: &str, lo: usize, hi: usize) -> bool {
     (lo..=hi).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_alphabetic())
 }
 
-/// `normalizeTelemetryMode(mode)`.
 pub(super) fn normalize_telemetry_mode(v: Option<&JsValue>) -> &'static str {
     let raw = match v {
         None | Some(JsValue::Null) => "inherit".to_string(),
@@ -207,7 +183,6 @@ pub(super) fn normalize_telemetry_mode(v: Option<&JsValue>) -> &'static str {
     }
 }
 
-/// `normalizeIso3166(value, countryName)`.
 pub(super) fn normalize_iso3166(value: Option<&JsValue>, country: Option<&JsValue>) -> JsValue {
     let raw = js_trim(&str_nullish(value)).to_uppercase();
     if raw.len() == 2 && raw.bytes().all(|c| c.is_ascii_uppercase()) {
@@ -220,7 +195,6 @@ pub(super) fn normalize_iso3166(value: Option<&JsValue>, country: Option<&JsValu
     JsValue::Null
 }
 
-/// `normalizeBcp47Locale(value, iso3166)`.
 pub(super) fn normalize_bcp47_locale(value: Option<&JsValue>, iso: Option<&str>) -> String {
     let raw = js_trim(&str_nullish(value)).to_string();
     if !raw.is_empty() {
@@ -249,12 +223,10 @@ pub(super) fn normalize_bcp47_locale(value: Option<&JsValue>, iso: Option<&str>)
     "en-US".into()
 }
 
-/// `toPosixLocale(locale)` (unified-identity.mjs:300).
 pub fn to_posix_locale(v: Option<&JsValue>) -> String {
     crate::machine_profile::to_posix_locale(&str_nullish(v))
 }
 
-/// `normalizeIp(value)`: trimmed, `[v6]` unwrapped when it is an IP; `None` when blank.
 pub(super) fn normalize_ip(v: Option<&JsValue>) -> Option<String> {
     let s = js_trim(&str_nullish(v)).to_string();
     if s.is_empty() {
@@ -295,7 +267,6 @@ fn geo_object(
     g
 }
 
-/// `normalizeGeoCandidate(raw, source)`.
 pub(super) fn normalize_geo_candidate(raw: Option<&JsValue>, source: &str) -> Option<JsObject> {
     let r = plain(raw)?;
     let country = clean_text(or(&[r.get("country"), r.get("country_name")]));
@@ -343,7 +314,6 @@ pub(super) fn normalize_geo_candidate(raw: Option<&JsValue>, source: &str) -> Op
     let timezone = if !tz.is_empty() {
         tz
     } else {
-        // inferFallbackTimezoneForCandidate
         let rk = js_trim(&str_nullish(Some(&region))).to_lowercase();
         let ck = js_trim(&str_nullish(Some(&city))).to_lowercase();
         FALLBACK_US_GEOS
@@ -383,13 +353,10 @@ impl IsString for JsValue {
     }
 }
 
-/// `String(v || '')`.
 pub(super) fn str_or_empty(v: Option<&JsValue>) -> String {
     super::profile::string_or_empty(v)
 }
 
-/// `pickFallbackGeo({ fallbackSeed })`: SHA-256 of the seed picks NY / LA / OR;
-/// without a seed `crypto.randomInt(0, 3)`.
 pub(super) fn pick_fallback_geo(seed: Option<&JsValue>, r: &dyn MachineRandom) -> JsObject {
     use sha2::{Digest as _, Sha256};
     let seed_s = match seed {
@@ -416,7 +383,6 @@ pub(super) fn pick_fallback_geo(seed: Option<&JsValue>, r: &dyn MachineRandom) -
     )
 }
 
-/// `normalizeProvider(provider)`: `codex` / `openai` → `codex`, else `gemini`.
 pub(super) fn normalize_provider(v: Option<&JsValue>) -> &'static str {
     match js_trim(&str_nullish(v)).to_lowercase().as_str() {
         "codex" | "openai" => "codex",
@@ -424,7 +390,6 @@ pub(super) fn normalize_provider(v: Option<&JsValue>) -> &'static str {
     }
 }
 
-/// `normalizeAccountMeta(account, provider)`.
 pub(super) fn normalize_account_meta(src: &JsObject, provider: &str) -> JsObject {
     let mut o = JsObject::new();
     if provider == "codex" {
@@ -459,10 +424,6 @@ pub(super) fn normalize_account_meta(src: &JsObject, provider: &str) -> JsObject
     o
 }
 
-// ---------------------------------------------------------------------------
-// sanitizeComputerProfileForApi / readComputerProfile / collectComputerSystemFiles
-
-/// `Number(v) || d` and the `fingerprint_rev` rule.
 fn num_or(v: Option<&JsValue>, d: f64) -> f64 {
     let n = crate::engine::js_number(v);
     if n.is_nan() || n == 0.0 { d } else { n }
@@ -477,7 +438,6 @@ fn rev_of(v: Option<&JsValue>, min1: bool) -> f64 {
     }
 }
 
-/// `sanitizeComputerProfileForApi(profile)` (Gemini and Codex shapes).
 pub fn sanitize_computer_profile_for_api(profile: &JsValue) -> Option<JsObject> {
     let p = plain(Some(profile))?;
     let is_codex = normalize_provider(p.get("provider")) == "codex";
@@ -491,7 +451,6 @@ pub fn sanitize_computer_profile_for_api(profile: &JsValue) -> Option<JsObject> 
     let device = obj_of("device");
     let account = obj_of("account");
     let telemetry = obj_of("telemetry");
-    // `geo && typeof geo === 'object'`: an array counts (all fields null).
     let geo = match egress.get("geo") {
         Some(g @ (JsValue::Object(_) | JsValue::Array(_))) => {
             let mut o = JsObject::new();
@@ -680,7 +639,6 @@ pub fn sanitize_computer_profile_for_api(profile: &JsValue) -> Option<JsObject> 
     Some(out)
 }
 
-/// `readComputerProfile(computerDir)`.
 pub fn read_computer_profile(computer_dir: &str) -> Option<JsObject> {
     if computer_dir.is_empty() {
         return None;
@@ -700,7 +658,6 @@ fn safe_basename(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
-/// `readSmallTextFile(path)`.
 fn read_small_text(path: &str) -> Option<String> {
     let st = fs::symlink_metadata(path).ok()?;
     if !st.is_file() || st.len() > MAX_SYSTEM_FILE_BYTES as u64 {
@@ -719,7 +676,6 @@ fn read_flat_text_dir(dir: &str) -> JsObject {
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
-    // `Array.prototype.sort()`: UTF-16 code-unit order.
     names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
     for name in names {
         if !safe_basename(&name) {
@@ -732,7 +688,6 @@ fn read_flat_text_dir(dir: &str) -> JsObject {
     out
 }
 
-/// `collectComputerSystemFiles(computerDir, { timezone, locale })`.
 pub fn collect_computer_system_files(
     computer_dir: &str,
     timezone: Option<&JsValue>,
@@ -768,10 +723,6 @@ pub fn collect_computer_system_files(
     o
 }
 
-// ---------------------------------------------------------------------------
-// Safe writes
-
-/// `assertNotSymlinkPath(path)` → the metadata, `None` when missing.
 fn assert_not_symlink(path: &str) -> Result<Option<fs::Metadata>, UnifiedError> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => Err(file_err(format!(
@@ -788,7 +739,6 @@ fn chmod(path: &str, mode: u32) -> Result<(), UnifiedError> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(io_err)
 }
 
-/// `ensureSafeSubdir(rootDir, segments)`.
 fn ensure_safe_subdir(root: &str, segments: &[&str]) -> Result<String, UnifiedError> {
     let root_st = assert_not_symlink(root)?;
     if root_st.as_ref().is_some_and(|m| !m.is_dir()) {
@@ -853,7 +803,6 @@ fn write_tmp_rename(dest: &str, tmp: &str, bytes: &[u8], mode: u32) -> Result<()
     Ok(())
 }
 
-/// `writeSafeSystemTextFile(dirPath, fileName, text, { mode: 0o644 })`.
 fn write_safe_system_text_file(dir: &str, name: &str, text: &str) -> Result<(), UnifiedError> {
     if !safe_basename(name) {
         return Err(file_err(format!("invalid system file name: {name}")));
@@ -870,8 +819,6 @@ fn write_safe_system_text_file(dir: &str, name: &str, text: &str) -> Result<(), 
     write_tmp_rename(&dest, &tmp_name(dir, name), text.as_bytes(), 0o644)
 }
 
-/// `atomicWriteJson(path, "<pretty>\n", { mode: 0o644 })` + `chmod 0644`, refusing
-/// symlinks and non-files.
 fn write_json_file(path: &str, value: &JsObject, what: &str) -> Result<(), UnifiedError> {
     if assert_not_symlink(path)?.is_some_and(|m| !m.is_file()) {
         return Err(file_err(format!("{what} target is not a regular file")));
@@ -884,11 +831,7 @@ fn write_json_file(path: &str, value: &JsObject, what: &str) -> Result<(), Unifi
     chmod(path, 0o644)
 }
 
-// ---------------------------------------------------------------------------
-// syncComputerSystemTimezone
-
 fn safe_tz(zone: &str) -> bool {
-    // SAFE_TZ_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/
     !zone.is_empty()
         && zone.split('/').all(|seg| {
             !seg.is_empty()
@@ -902,7 +845,6 @@ fn inside(root: &Path, p: &Path) -> bool {
     p != root && p.starts_with(root)
 }
 
-/// `readValidatedZoneinfoBytes(zone, zoneinfoRoot)`.
 fn read_validated_zoneinfo(zone: &str, root: &str) -> Option<Vec<u8>> {
     let clean = js_trim(zone);
     if clean.is_empty()
@@ -929,8 +871,6 @@ fn read_validated_zoneinfo(zone: &str, root: &str) -> Option<Vec<u8>> {
     (buf.get(..4) == Some(b"TZif")).then_some(buf)
 }
 
-/// `writeFileAtomicMode644(dest, data)` (slot-computer.mjs:428): parent 0755,
-/// `<dest>.tmp.<pid>.<rand>` written 0644, renamed over `dest`.
 pub(crate) fn write_file_atomic_mode_644(dest: &str, bytes: &[u8]) -> std::io::Result<()> {
     super::mkdir_p_755(&jspath::dirname(dest))?;
     let rnd = crate::util::random_hex(4)?;
@@ -938,8 +878,7 @@ pub(crate) fn write_file_atomic_mode_644(dest: &str, bytes: &[u8]) -> std::io::R
     write_tmp_rename(dest, &tmp, bytes, 0o644).map_err(|e| std::io::Error::other(e.message))
 }
 
-/// `overwriteRegularFileInPlaceOrCreate(dest, bytes)`: an existing regular file
-/// keeps its inode (single-file `:ro` bind mounts); otherwise temp + rename 0644.
+/// Overwrites existing regular files in place to preserve the inode for single-file `:ro` bind mounts.
 pub(crate) fn overwrite_in_place_or_create(dest: &str, bytes: &[u8]) -> std::io::Result<()> {
     let dir = jspath::dirname(dest);
     super::mkdir_p_755(&dir)?;
@@ -967,7 +906,6 @@ pub(crate) fn overwrite_in_place_or_create(dest: &str, bytes: &[u8]) -> std::io:
     fs::set_permissions(dest, fs::Permissions::from_mode(0o644))
 }
 
-/// `syncComputerSystemTimezone(computerDir, timezone, { zoneinfoRoot })`.
 pub fn sync_computer_system_timezone(
     computer_dir: &str,
     timezone: &str,
@@ -1019,11 +957,6 @@ pub fn sync_computer_system_timezone(
     out
 }
 
-// ---------------------------------------------------------------------------
-// materializeUnifiedComputerIdentity
-
-/// `materializeUnifiedComputerIdentity({...})` arguments (the JS option names
-/// in [`MaterializeArgs::from_js`]).
 #[derive(Clone, Debug, Default)]
 pub struct MaterializeArgs {
     pub out_dir: String,
@@ -1042,9 +975,6 @@ pub struct MaterializeArgs {
 }
 
 impl MaterializeArgs {
-    /// From the Node option object (`computerProfile`, `systemFiles`, `identityJson`,
-    /// `requestIp`, `proxyGeo`, `telemetryEnabled`, `telemetryMode`, `account`,
-    /// `fallbackSeed`, `provider`).
     pub fn from_js(out_dir: &str, env_id: &str, o: &JsValue) -> Self {
         let g = |k: &str| o.get(k).cloned();
         Self {
@@ -1079,8 +1009,6 @@ fn byte_len_js(v: &JsValue) -> usize {
     v.to_js_string().len()
 }
 
-/// `materializeUnifiedComputerIdentity(args)` → `{ profile, computerDir,
-/// profilePath, systemFiles, timezoneSync }`. `now_iso` = `new Date().toISOString()`.
 pub fn materialize_unified_computer_identity(
     a: &MaterializeArgs,
     now_iso: &str,
@@ -1131,7 +1059,6 @@ pub fn materialize_unified_computer_identity(
                 &prev_tz,
                 &normalize_bcp47_locale(
                     or(&[g.get("locale"), device.get("locale")]),
-                    // Node passes the raw `prevGeo.iso3166` here.
                     g.get("iso3166").and_then(JsValue::as_str),
                 ),
                 &clean_str(g.get("source")).unwrap_or_else(|| "imported".into()),
@@ -1281,7 +1208,7 @@ pub fn materialize_unified_computer_identity(
     }
     next.set("telemetry", tel);
 
-    // Pre-validate systemFiles before touching the disk.
+    // Pre-validate systemFiles before touching disk so partial writes cannot occur.
     let sf = plain(a.system_files.as_ref()).cloned().unwrap_or_default();
     for k in [
         "hostname",

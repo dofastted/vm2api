@@ -1,10 +1,6 @@
-//! Panel configuration resolved from the environment the same way the Node process does
-//! (`src/lib/core/config.mjs:116-171,233-276`, `src/lib/core/security.mjs:99-104`).
-
 use crate::jscompat_local::js_trim;
 use std::collections::BTreeMap;
 
-/// A snapshot of environment variables (so tests and goldens can pass synthetic envs).
 #[derive(Clone, Debug, Default)]
 pub struct Env {
     vars: BTreeMap<String, String>,
@@ -26,12 +22,10 @@ impl Env {
         }
     }
 
-    /// `env.NAME` (`undefined` -> `None`).
     pub fn get(&self, name: &str) -> Option<&str> {
         self.vars.get(name).map(String::as_str)
     }
 
-    /// `env.A || env.B || ...` (first non-empty).
     pub fn first_non_empty(&self, names: &[&str]) -> Option<&str> {
         names
             .iter()
@@ -39,7 +33,6 @@ impl Env {
     }
 }
 
-/// JavaScript `Number(string)`.
 pub fn js_number(raw: &str) -> f64 {
     let s = js_trim(raw);
     if s.is_empty() {
@@ -61,7 +54,6 @@ pub fn js_number(raw: &str) -> f64 {
             });
         }
     }
-    // StrDecimalLiteral: [+-] (digits [. digits?] | . digits) [e [+-] digits]
     let bytes = s.as_bytes();
     let mut i = 0;
     if matches!(bytes.first(), Some(b'+' | b'-')) {
@@ -103,7 +95,6 @@ pub fn js_number(raw: &str) -> f64 {
     s.parse::<f64>().unwrap_or(f64::NAN)
 }
 
-/// `String(number)` for the values the panel formats (ports, counters).
 pub fn js_number_to_string(n: f64) -> String {
     if n.is_nan() {
         "NaN".to_owned()
@@ -124,12 +115,10 @@ pub fn js_number_to_string(n: f64) -> String {
 
 const BIND_WILDCARD_HOSTS: &[&str] = &["0.0.0.0", "::", "[::]"];
 
-/// `isBindWildcardHost(host)`.
 pub fn is_bind_wildcard_host(host: &str) -> bool {
     BIND_WILDCARD_HOSTS.contains(&js_trim(host).to_lowercase().as_str())
 }
 
-/// `resolvePublicHost(env)`.
 pub fn resolve_public_host(env: &Env) -> Option<String> {
     let host = js_trim(env.get("PUBLIC_HOST").unwrap_or(""));
     if host.is_empty() || is_bind_wildcard_host(host) {
@@ -138,7 +127,6 @@ pub fn resolve_public_host(env: &Env) -> Option<String> {
     Some(host.to_owned())
 }
 
-/// `embeddedGatewayEndpoint(env)?.port`.
 pub fn embedded_gateway_port(env: &Env) -> Option<u16> {
     if js_trim(env.get("KIN_GATEWAY_EMBEDDED").unwrap_or("")) != "1" {
         return None;
@@ -155,7 +143,6 @@ pub fn embedded_gateway_port(env: &Env) -> Option<u16> {
     Some(port as u16)
 }
 
-/// `resolvePublicBaseUrl(env)`.
 pub fn resolve_public_base_url(env: &Env) -> Option<String> {
     if let Some(raw) = env.get("PUBLIC_BASE_URL") {
         let trimmed = js_trim(raw).trim_end_matches('/');
@@ -186,7 +173,6 @@ pub fn resolve_public_base_url(env: &Env) -> Option<String> {
     }
 }
 
-/// `getPanelAdmin()`: env admin credentials (`VM2API_ADMIN_USER` / `KIN_ADMIN_USER`, default `admin`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PanelAdmin {
     pub username: String,
@@ -208,26 +194,18 @@ impl PanelAdmin {
     }
 }
 
-/// Everything the panel foundation needs from the process configuration.
 #[derive(Clone, Debug)]
 pub struct PanelConfig {
-    /// Master key (`VM2API_API_KEY` / `KIN_API_KEY`): Bearer access as admin `master`.
     pub api_key: Option<String>,
-    /// `cfg.base_url`.
     pub base_url: Option<String>,
-    /// `x-kin-rewrite` on JSON responses (`KIN_REWRITE`).
     pub rewrite_enabled: bool,
-    /// `KIN_RATE_CAP` (default 60) / `KIN_RATE_REFILL` (default 1/s) for `panel:<user>`.
     pub rate_capacity: f64,
     pub rate_refill_per_sec: f64,
     /// Master key is only throttled when `KIN_RATE_CAP` is set explicitly.
     pub rate_capacity_explicit: bool,
-    /// `KIN_MAX_BODY` (default 128 MiB).
     pub max_body_bytes: usize,
     pub admin: PanelAdmin,
-    /// The environment used for CORS / cookie decisions (`PANEL_CORS_ORIGINS`, `PUBLIC_*`).
     pub env: Env,
-    /// `VERSION` reported by `/api/panel/me`.
     pub version: String,
 }
 

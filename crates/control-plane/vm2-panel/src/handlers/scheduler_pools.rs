@@ -1,14 +1,3 @@
-//! Scheduler pools — the DB-backed routes of `admin/scheduler-pools-routes.mjs`:
-//!
-//! * `DELETE /api/panel/pools/:id` (:1816-1859, `force` / `migrate_to_pool_id`, mirror `vm_pools`
-//!   row removed);
-//! * `GET|POST /api/panel/pools/:id/keys`, `DELETE /api/panel/pools/:id/keys/:keyId`
-//!   (:1946-2029, strict_pool fail-closed, legacy `vm_pool_id` follow-up, Gemini keys untouched);
-//! * `POST /api/panel/pools/:id/reset-machine-sticky` (:1898-1943);
-//! * `GET|DELETE /api/panel/scheduler/sticky` (:2472-2575).
-//!
-//! Reads use PG. Deletions clear live bindings through P7 before returning.
-
 use super::RequestMeta;
 use super::p7util::deps_or_500;
 use crate::body::read_json_body_or_empty;
@@ -65,7 +54,6 @@ fn key_not_found() -> Response {
     )
 }
 
-/// `httpStatusForPoolError(err)`.
 fn pool_error_status(code: &str) -> StatusCode {
     match code {
         "scope_denied" => StatusCode::FORBIDDEN,
@@ -88,7 +76,6 @@ fn pool_failure(e: &StoreError, fallback: &str) -> Response {
     )
 }
 
-/// `decodeURIComponent(seg)`; `None` = URIError (the server's 500).
 fn seg(meta: &RequestMeta, idx: usize) -> Option<String> {
     crate::jscompat_local::decode_uri_component(meta.path.split('/').nth(idx).unwrap_or(""))
 }
@@ -99,7 +86,6 @@ fn query(meta: &RequestMeta, name: &str) -> Option<String> {
         .map(|(_, v)| v.into_owned())
 }
 
-/// `x || null` for a query value / body field.
 fn first_truthy(meta: &RequestMeta, body: &Value, name: &str) -> Option<String> {
     query(meta, name).filter(|s| !s.is_empty()).or_else(|| {
         body.get(name)
@@ -176,9 +162,6 @@ macro_rules! db {
     };
 }
 
-// ----------------------------------------------------------------------------- routes
-
-/// `DELETE /api/panel/pools/:id[?force=1][&migrate_to_pool_id=]`.
 async fn pool_delete(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -245,7 +228,6 @@ async fn pool_delete(
     )
 }
 
-/// `GET /api/panel/pools/:id/keys`.
 async fn keys_list(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -266,7 +248,6 @@ async fn keys_list(
     )
 }
 
-/// `POST /api/panel/pools/:id/keys { api_key_id, is_default?, pool_binding_mode? }`.
 async fn keys_bind(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -324,8 +305,7 @@ async fn keys_bind(
     )
 }
 
-/// `DELETE /api/panel/pools/:id/keys/:keyId` (a strict_pool key stays strict with no pool: fail
-/// closed).
+/// A strict_pool key remains strict with no pool (fail-closed).
 async fn keys_unbind(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -388,7 +368,6 @@ async fn change_resource_binding(
     )
 }
 
-/// `parseNodeKey(nodeKey)`.
 fn parse_node_key(raw: &str) -> Option<(String, String)> {
     let raw = raw.trim();
     let idx = raw.find(':')?;
@@ -401,7 +380,6 @@ fn parse_node_key(raw: &str) -> Option<(String, String)> {
     ))
 }
 
-/// `POST /api/panel/pools/:id/reset-machine-sticky { node_type?, node_id?, node_key? }`.
 async fn reset_machine_sticky(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -456,7 +434,6 @@ fn sticky_json(s: &vm2_store::repos::scheduler_pools::StickyBinding) -> Value {
     serde_json::to_value(s).unwrap_or(Value::Null)
 }
 
-/// `GET /api/panel/scheduler/sticky` (no-runtime branch: the PG table).
 async fn sticky_list(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -486,7 +463,6 @@ async fn sticky_list(
     )
 }
 
-/// `DELETE /api/panel/scheduler/sticky` (a filter, or `all`, is required).
 async fn sticky_delete(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,

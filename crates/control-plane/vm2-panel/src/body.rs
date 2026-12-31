@@ -1,7 +1,3 @@
-//! Request bodies, as `readBody(req, maxBytes)` reads them (`src/lib/http/respond.mjs:192-282`):
-//! over the limit -> 413 `body_too_large`; empty -> `{}`; otherwise `JSON.parse` of the UTF-8 text
-//! (invalid -> 400 `invalid_json`). Handlers choose the limit per route like Node does.
-
 use crate::response::ApiError;
 use axum::body::Body;
 use http::StatusCode;
@@ -9,7 +5,6 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use vm2_core::jscompat_local::json::{JsonError, parse, parse_finite};
 
-/// Collect at most `max` bytes.
 pub async fn read_raw_body(body: Body, max: usize) -> Result<Vec<u8>, ApiError> {
     let mut body = body;
     let mut buf: Vec<u8> = Vec::new();
@@ -41,9 +36,6 @@ pub async fn read_raw_body(body: Body, max: usize) -> Result<Vec<u8>, ApiError> 
     Ok(buf)
 }
 
-/// `JSON.parse(text)` as V8 does it: JS value semantics (vm2-core `jscompat_local::json`) and, on
-/// failure, V8's exact `SyntaxError` message (vm2-dataplane `v8json`, the same pair the data plane's
-/// body reader uses). P9 closed DIFFERENCES P8-02 / P7-1 with this (was serde_json's wording).
 pub fn js_json_parse(text: &str) -> Result<Value, String> {
     parse(text).map_err(|e| parse_error_message(text, e))
 }
@@ -52,7 +44,6 @@ fn parse_error_message(text: &str, error: JsonError) -> String {
     vm2_sched_helpers::dataplane::json_parse_error_message(text).unwrap_or(error.message)
 }
 
-/// `readBody(req, max)`.
 pub async fn read_json_body(body: Body, max: usize) -> Result<Value, ApiError> {
     read_json_body_with(body, max, parse).await
 }
@@ -103,7 +94,6 @@ async fn routing_rejects_overflow_before_it_can_reset_the_debug_limit() {
     assert_eq!(body, json!({"logging":{"debug_body_chars":null}}));
 }
 
-/// `readBody(req, max).catch(() => ({}))`.
 pub async fn read_json_body_or_empty(body: Body, max: usize) -> Value {
     read_json_body(body, max)
         .await

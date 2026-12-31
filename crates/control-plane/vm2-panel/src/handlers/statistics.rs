@@ -1,10 +1,3 @@
-//! `GET /api/panel/statistics`, `/statistics/leaderboard` and `/billing`.
-//!
-//! `actualCost` / `totalActualCost` is the settled charge (`usage_logs.actual_cost`); `totalCost` is
-//! the base price before multipliers (`usage_logs.total_cost`). Unscoped totals and the model
-//! dimension read the UTC rollups for hours the aggregator has finished with and `usage_logs` for the
-//! rest. Every other dimension and every owner scope reads `usage_logs` only.
-
 use super::RequestMeta;
 use super::usage_logs::{PROMPT_TOKENS_SQL, owner_pred_pg, success_pred};
 use crate::aggregator::{LOOKBACK_MS, read_rollup_state};
@@ -51,9 +44,7 @@ const OTHERS_ID: &str = "__others__";
 const OTHERS_NAME: &str = "其他";
 const NONE_ID: &str = "__none__";
 const NONE_NAME: &str = "未知";
-/// `NONE_ID` in an owner's `vm` dimension: their spend on slots they do not own.
 const NOT_OWNED_NAME: &str = "其他槽位";
-/// Response metric → row column.
 const METRICS: [(&str, &str); 3] = [
     ("actualCost", "actual_cost"),
     ("requests", "requests"),
@@ -95,13 +86,11 @@ async fn q(d: &UsageDeps, sql: &str, params: &Params) -> Result<Vec<Value>, Stri
         .map_err(|e| e.to_string())
 }
 
-/// `$n::timestamptz` / `::date` placeholders bound as text (what node-postgres sends).
 fn text_casts(sql: &str) -> String {
     sql.replace("::timestamptz", "::text::timestamptz")
         .replace("::date", "::text::date")
 }
 
-/// `(since, until, resolution, bucket starts)` of a range, on calendar days of `tz`.
 fn resolve_window(range: &str, tz: &str, now: i64) -> (i64, i64, &'static str, Vec<i64>) {
     let today = crate::tz::zoned_day_start_ms(tz, now, 0);
     if range == "today" {
@@ -299,9 +288,7 @@ impl Acc {
     }
 }
 
-/// `(end of the rollup hours to read, usage_logs_pruned_through)`. The aggregator recomputes its last
-/// `LOOKBACK_MS` on every pass because rows can land late (an image is stamped when it starts and
-/// stored when it settles), so those hours are read from `usage_logs` unless retention removed them.
+/// Aggregator recomputes its last LOOKBACK_MS for late-settling rows, so read those hours from usage_logs.
 async fn rollup_bounds(d: &UsageDeps) -> (Option<i64>, Option<i64>) {
     let Ok(c) = d.store.db().heavy().await else {
         return (None, None);
@@ -317,7 +304,6 @@ async fn rollup_bounds(d: &UsageDeps) -> (Option<i64>, Option<i64>) {
     )
 }
 
-/// (full UTC days as `[start, end)` dates, edge hour ranges).
 type SplitRanges = (Option<(String, String)>, Vec<(i64, i64)>);
 
 fn split_ranges(start: i64, end: i64) -> SplitRanges {
@@ -389,7 +375,6 @@ const PRE_TOTAL_COLS: &str = "COALESCE(SUM(total_requests), 0) AS total_requests
                       COALESCE(SUM(total_ttft_ms), 0) AS total_ttft_ms,
                       COALESCE(SUM(ttft_count), 0) AS ttft_count";
 
-/// Window totals from the rollups plus `usage_logs` at the edges; `None` when no rollup hour fits.
 async fn totals_from_pre_agg(
     d: &UsageDeps,
     since: i64,
@@ -450,7 +435,6 @@ async fn totals_from_pre_agg(
     Some(acc.finalize())
 }
 
-/// `WHERE` clause of a window and an optional owner scope (same predicate as the log page).
 fn scope_pg(since: i64, until: i64, owner: Option<&str>) -> (String, Params) {
     let mut cond = "WHERE created_at >= $1 AND created_at < $2".to_owned();
     let mut p: Params = vec![Box::new(iso_from_ms(since)), Box::new(iso_from_ms(until))];
@@ -481,14 +465,11 @@ async fn owned_gemini_ids(d: &UsageDeps, owner: &str) -> Vec<String> {
     }
 }
 
-/// The owner whose slots a `vm` dimension is limited to. A key scope owns no slots and sees the ids
-/// its own requests used.
 fn slot_owner<'a>(dim: &str, owner: Option<&'a str>) -> Option<&'a str> {
     owner.filter(|o| dim == "vm" && !o.starts_with(KEY_SCOPE_PREFIX))
 }
 
-/// SQL of the grouped id. An owner's `vm` dimension names only the slots they own; the rest of their
-/// spend stays in the result under an empty id, so the dimension still adds up to their total.
+/// Group non-owned slots under an empty id so an owner's vm dimension still sums to their total.
 async fn dimension_sql(
     d: &UsageDeps,
     dim: &str,
@@ -509,7 +490,6 @@ async fn dimension_sql(
     )
 }
 
-/// Totals of a window; owner scopes always read `usage_logs`.
 async fn totals(
     d: &UsageDeps,
     since: i64,
@@ -527,7 +507,6 @@ async fn totals(
     Ok(acc.finalize())
 }
 
-/// Display names of a dimension's ids.
 async fn names_for(
     d: &UsageDeps,
     dim: &str,
@@ -563,7 +542,6 @@ async fn names_for(
     })
 }
 
-/// Slot id → (code, email).
 async fn vm_slot_meta(d: &UsageDeps, ids: &[String]) -> HashMap<String, (Value, Value)> {
     let real: Vec<String> = ids
         .iter()
@@ -612,7 +590,6 @@ fn locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     super::usage_logs::locale_compare(a, b)
 }
 
-/// Start of what `usage_logs` still holds, when a window read from it begins earlier.
 fn detail_since(from_rollup: bool, pruned: Option<i64>, since: i64) -> Value {
     match pruned.filter(|p| !from_rollup && *p > since) {
         Some(p) => json!(iso_from_ms(p)),
@@ -620,7 +597,6 @@ fn detail_since(from_rollup: bool, pruned: Option<i64>, since: i64) -> Value {
     }
 }
 
-/// `data` of `GET /api/panel/statistics`.
 pub async fn statistics_data(
     d: &UsageDeps,
     range: &str,
@@ -809,7 +785,6 @@ pub async fn statistics_data(
     }))
 }
 
-/// Hourly model rows from the rollup, plus `usage_logs` after `sealed`.
 async fn model_series_from_pre_agg(
     d: &UsageDeps,
     since: i64,
@@ -864,7 +839,6 @@ async fn model_series_from_pre_agg(
     Some(rows)
 }
 
-/// Model leaderboard rows from the rollup merged with `usage_logs` after `sealed`.
 async fn model_leaderboard_from_pre_agg(
     d: &UsageDeps,
     since: i64,
@@ -1059,7 +1033,6 @@ async fn model_leaderboard_from_pre_agg(
     )
 }
 
-/// `data` of `GET /api/panel/statistics/leaderboard`.
 pub async fn leaderboard_data(
     d: &UsageDeps,
     range: &str,
@@ -1246,7 +1219,7 @@ pub async fn leaderboard_data(
     )
 }
 
-/// `(range, dimension, tz, owner)` of the query string; tenants may not group by user.
+/// Tenants may not group statistics by user.
 fn stats_params(
     auth: &AuthContext,
     q: &Query,
@@ -1437,9 +1410,6 @@ async fn leaderboard(
     )
 }
 
-// ------------------------------------------------------------------------------ billing
-
-/// `data` of `GET /api/panel/billing`: `cost_usd` is the settled charge, `official_cost_usd` the base price.
 pub async fn billing_data(
     d: &UsageDeps,
     owner: Option<&str>,

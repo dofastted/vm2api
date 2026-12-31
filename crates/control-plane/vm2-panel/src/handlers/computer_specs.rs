@@ -1,21 +1,3 @@
-//! `/specs` page: hand-filled computer specs and the shared computer database (Rust only; no
-//! Node counterpart). Storage, validation, credential refusal and identifier stripping are
-//! vm2-slot's [`vm2_slot::identity::custom_spec`]; this module maps HTTP to it.
-//!
-//! | route | who |
-//! |---|---|
-//! | `GET/POST /api/panel/computer-specs`, `PUT/DELETE /api/panel/computer-specs/:id` | admin, user, super |
-//! | `GET /api/panel/computer-databases` (shared database summary, no profile content) | admin, user, super |
-//! | `POST /api/panel/computer-databases` (import: `mode` = `append` (default) / `replace`) | admin, user, super |
-//! | `POST /api/panel/computer-databases/validate` (dry run, nothing stored) | admin, user, super |
-//! | `POST /api/panel/computer-databases/clear` (`kind` = `macos` / `pc` / `all`) | admin, user, super |
-//! | `DELETE /api/panel/computer-databases/:id` (one template, `ce_…`) | admin, user, super |
-//! | `GET /api/panel/computer-databases/template?kind=macos\|pc` | admin, user, super |
-//!
-//! There is one shared spec list and one shared database for the whole system: every signed-in
-//! panel member reads and changes the same items (no per-account visibility). `updated_by` /
-//! `created_by` keep who did it. Global routing defaults (`/api/panel/routing`) stay admin-only.
-
 use crate::auth::AuthContext;
 use crate::body::read_raw_body;
 use crate::handlers::RequestMeta;
@@ -80,7 +62,6 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     ]
 }
 
-/// The store, when the slot services are wired (`None`: 503).
 fn store(state: &PanelState) -> Result<std::sync::Arc<ComputerSpecStore>, Response> {
     state
         .slots
@@ -95,7 +76,6 @@ fn store(state: &PanelState) -> Result<std::sync::Arc<ComputerSpecStore>, Respon
         })
 }
 
-/// Who did it (`updated_by` / `created_by`): the panel user id, else the user name.
 fn actor(auth: &AuthContext) -> Option<String> {
     [auth.user_id.as_deref(), auth.user.as_deref()]
         .into_iter()
@@ -126,7 +106,6 @@ fn now(state: &PanelState) -> String {
     vm2_slot::util::iso_from_ms(state.now())
 }
 
-/// The JSON body, capped at 2 MiB. Parse errors never echo the content.
 async fn body_json(body: Body) -> Result<Value, Response> {
     let raw = match read_raw_body(body, MAX_PAYLOAD_BYTES).await {
         Ok(r) => r,
@@ -162,8 +141,6 @@ macro_rules! try_resp {
         }
     };
 }
-
-// ------------------------------------------------------------------------------- specs
 
 async fn list_specs(State(state): State<PanelState>) -> Response {
     let st = try_resp!(store(&state));
@@ -208,8 +185,6 @@ async fn delete_spec(State(state): State<PanelState>, Path(id): Path<String>) ->
     }
 }
 
-// ----------------------------------------------------------------------- shared database
-
 async fn database_summary(State(state): State<PanelState>) -> Response {
     let st = try_resp!(store(&state));
     match st.database_summary() {
@@ -218,8 +193,6 @@ async fn database_summary(State(state): State<PanelState>) -> Response {
     }
 }
 
-/// Dry run: parse, scan and rebuild, then judge the database the import would leave in the
-/// requested `mode` (`append` by default); answers the report, stores nothing.
 async fn validate_database(State(state): State<PanelState>, body: Body) -> Response {
     let st = try_resp!(store(&state));
     let body = try_resp!(body_json(body).await);
@@ -297,18 +270,17 @@ async fn template(Extension(meta): Extension<RequestMeta>) -> Response {
     }
 }
 
-/// `GET /vms/create-options` additions: the shared specs and the shared database counts.
 pub fn create_options_sources(state: &PanelState) -> Value {
     let Some(st) = state.slots.as_ref().and_then(|s| s.computer_specs.clone()) else {
         return json!({ "custom_specs": [], "computer_database": null });
     };
-    // An unreadable spec list is unavailable (`null`) too, never an empty one.
+    // Unreadable spec list must surface as null (unavailable), never empty.
     let specs = st.list_specs().ok().map(|list| {
         list.into_iter()
             .map(|s| json!({ "id": s["id"], "name": s["name"], "os": s["os"] }))
             .collect::<Vec<Value>>()
     });
-    // An unreadable database is shown as unavailable (`null`), never as an empty one.
+    // Unreadable database must surface as null (unavailable), never empty.
     let database = st.database_summary().ok().map(|db| {
         json!({
             "id": db["id"], "name": db["name"], "entries": db["entries"],
@@ -376,7 +348,6 @@ mod tests {
         }
     }
 
-    /// The handler table mounted directly (the ACL gate is covered by `acl` tests).
     async fn call(
         st: &PanelState,
         auth: AuthContext,
@@ -454,7 +425,6 @@ mod tests {
             who("super", "u-s"),
             who("admin", "u-admin"),
         );
-        // Legacy macOS spec creation is rejected.
         let (s, _) = call(
             &st,
             a.clone(),
@@ -467,7 +437,6 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
 
-        // A fills in a Linux PC spec (identifiers stripped) and imports PC templates.
         let (s, body) = call(
             &st,
             a.clone(),
@@ -502,7 +471,6 @@ mod tests {
             "no profile content goes back"
         );
 
-        // B, super and the admin see the same spec and database immediately.
         for who in [&b, &sup, &adm] {
             let (_, list) = call(
                 &st,
@@ -526,7 +494,6 @@ mod tests {
             assert_eq!(opts["custom_specs"][0]["id"], spec_id.as_str());
             assert_eq!(opts["computer_database"]["distribution"]["pc"], 3);
         }
-        // B edits A's spec; super deletes one template; B replaces the PC templates.
         let mut edited = pc_spec();
         edited["name"] = json!("OptiPlex (B)");
         let (s, body) = call(
@@ -575,7 +542,6 @@ mod tests {
             ),
             (Some(2), Some(3))
         );
-        // Clear by system, then everything; unknown ids answer 404.
         let (s, body) = call(
             &st,
             adm.clone(),
@@ -620,7 +586,6 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::OK);
-        // On disk: one flat store, no per-account directories.
         assert!(root.join("database.json").exists() && !root.join("users").exists());
         let _ = std::fs::remove_dir_all(root);
     }
@@ -652,7 +617,6 @@ mod tests {
         );
         assert!(!root.exists() || std::fs::read_dir(&root).unwrap().next().is_none());
 
-        // Dry run of a clean database: counts, distribution, nothing written.
         let (s, body) = call(
             &st,
             a.clone(),
@@ -666,7 +630,6 @@ mod tests {
         assert_eq!(body["data"]["distribution"], json!({ "macos": 0, "pc": 3 }));
         assert!(!root.exists() || std::fs::read_dir(&root).unwrap().next().is_none());
 
-        // Over 2 MiB.
         let big = json!({ "content": "x".repeat(2 * 1024 * 1024 + 16) });
         let (s, body) = call(
             &st,
@@ -680,7 +643,6 @@ mod tests {
             (s, body["error"]["code"].as_str()),
             (StatusCode::PAYLOAD_TOO_LARGE, Some("payload_too_large"))
         );
-        // Template download: pc works, macos and traversal are rejected.
         let (s, _) = call(
             &st,
             a.clone(),
@@ -704,7 +666,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// 3-OS retirement: macOS database templates are rejected during dry-run validate and import.
     #[tokio::test]
     async fn macos_database_templates_are_rejected_without_writing() {
         const MAC_SAMPLE: &str = include_str!(
@@ -737,8 +698,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Codex round 1 P1-2: github_pat_ / ghs_ / socks4 logins / credential key names refuse the
-    /// whole batch; neither the key name nor the value comes back, nothing is stored.
     #[tokio::test]
     async fn kin_credential_patterns_are_refused_without_echo() {
         let root = scratch();

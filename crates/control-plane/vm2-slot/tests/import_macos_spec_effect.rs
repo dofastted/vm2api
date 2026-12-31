@@ -1,12 +1,3 @@
-//! 导入 macOS 特征值 / 导入页选 macOS 的后端契约与实际生效（合成数据）。
-//!
-//! 输入取自 web 端 `specPayload` / `packageImportBody` 产出的请求体（`mac-spec-import*.test.ts`、
-//! `vm-package-card-ui.test.tsx` 断言过的同一份），走后端真实的入库校验、落盘、固定副本、
-//! 建计算机流程；`kin-computer` 换成只记录 argv 的替身（不执行真实二进制）。
-//!
-//! 临时目录：每个用例在系统临时目录下新建一个唯一目录（用例名 + 进程号 + 纳秒），
-//! 只往里写，用例结束（含 panic）时由 [`TempRoot`] 的 `Drop` 整个删除；不碰其他夹具或共享目录。不联网。
-
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
@@ -27,10 +18,6 @@ use vm2_slot::package_import::parse_vm_package;
 
 const NOW: &str = "2026-12-22T00:00:00.000Z";
 
-/// 本用例独占的临时目录，`Drop` 时删除。
-///
-/// 末级目录用 `create_dir`（不是 `create_dir_all`）：同名目录已存在就直接失败，
-/// 保证删除的只会是本用例自己刚建的目录。
 struct TempRoot(PathBuf);
 
 impl TempRoot {
@@ -54,8 +41,6 @@ impl Drop for TempRoot {
     }
 }
 
-/// web 端「导入 macOS 特征值 → 保存」发出的 POST /api/panel/computer-specs 请求体
-/// （与 `mac-spec-import-ui.test.tsx` 断言的完全一致，board_id 为导入后手改的值）。
 fn web_spec_body() -> Value {
     json!({
         "name": "合成 Pro M3",
@@ -81,7 +66,6 @@ fn web_spec_body() -> Value {
     })
 }
 
-/// `kin-computer` 替身：声明支持自定义规格参数，记录 argv，写出最小可用的计算机目录。
 struct RecordingTool {
     runs: Mutex<Vec<Vec<String>>>,
 }
@@ -163,14 +147,12 @@ fn linux_spec_is_stored_pinned_and_non_linux_spec_is_rejected() {
     let env = SlotEnv::empty();
     let store = ComputerSpecStore::new(computer_specs_root(&root_str, &env));
 
-    // 1) macOS / Windows specs are rejected on new creation after 3-OS retirement.
     let err = store
         .create_spec(Some("u-synthetic"), &web_spec_body(), NOW)
         .unwrap_err();
     assert_eq!(err.status, 400);
     assert_eq!(err.path.as_deref(), Some("os"));
 
-    // 2) Linux PC spec is stored, pinned, and drives kin-computer without `--os macos`.
     let linux_spec = json!({
         "name": "合成 PC",
         "os": "linux",
@@ -253,7 +235,6 @@ fn backend_rejects_non_linux_specs_and_accepts_linux_pc_spec() {
     assert_eq!(sanitize_spec_input(&pc).unwrap().os, "linux");
 }
 
-/// 导入页发出的包体。
 fn web_package(vm_extra: Value) -> JsValue {
     let mut vm = json!({ "platform": "anthropic" });
     for (k, v) in vm_extra.as_object().unwrap() {
@@ -277,7 +258,6 @@ fn package_import_coerces_legacy_os_to_linux_and_rejects_unknown_os() {
                 .map(str::to_string),
         )
     };
-    // 旧包里带的 macos / windows / auto 均透明归一为 linux。
     assert_eq!(
         named(&web_package(
             json!({ "computer_os": "macos", "target_computer_os": "macos" })
@@ -295,7 +275,6 @@ fn package_import_coerces_legacy_os_to_linux_and_rejects_unknown_os() {
         named(&web_package(json!({ "computer_os": "auto" }))),
         (Some("linux".into()), None)
     );
-    // 无效系统名：校验失败。
     assert!(
         parse_vm_package(
             &web_package(json!({ "computer_os": "solaris" })),

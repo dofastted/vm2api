@@ -1,30 +1,3 @@
-//! PANELSTATS: the usage-log reads behind the stats dialogs.
-//!
-//! Ports usage-logs-repo.mjs (2.0.148.3):
-//! - `costByModel({ vmId, accountId, since, until })` (:1690) — settled cost grouped by upstream
-//!   model and billing band (slot detail `billing.by_model`, Gemini `/environments/:id/stats`);
-//! - `vmUsageStats({ vmId, days })` (:1746) and `keyUsageStats({ apiKeyId, days })` (:1757) over the
-//!   shared `_usageWindow` (:1929) — per-Shanghai-day history plus model / endpoint / slot ranks
-//!   (Gemini stats dialog `usage_stats`, `GET /api/panel/api-keys/:id/stats`);
-//! - `filterCond` (:463) / `timeCond` (:350) / `vmIdMatchCond` (:449, vm2-store `usage_health`).
-//!
-//! Node runs these on its synchronous PG path (`pg-sync-worker.mjs` → `translateSqliteToPg`): `?` →
-//! `$n` in order and `strftime('%Y-%m-%d', created_at, '+8 hours')` →
-//! `to_char((created_at)::timestamptz AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD')`
-//! (sql-compat.mjs:322-356). The statements below are that translated text; parameters are text
-//! (node-postgres sends strings untyped and every compared column is TEXT), so the same indexes
-//! serve them: `idx_reqlog_key (api_key_id, created_at DESC)` for a key, `idx_reqlog_vm (vm_id,
-//! created_at DESC)` for a slot (a `gemini:` id is a BitmapOr of two `vm_id` probes), with the same
-//! time window (`created_at >= <Shanghai day start - (days-1)>`; `costByModel` has no window in Node
-//! and none here). Rows go through [`crate::pgrow`] (node-postgres' INT8 / NUMERIC → number) and the
-//! `Number(x || 0)` shaping of Node, in Node's key order.
-//!
-//! Differences: the three `_usageWindow` statements (and `costByModel`, which has no time window)
-//! run in one read-only READ COMMITTED transaction with `SET LOCAL jit = off` (BILLPERF,
-//! 75a841b0f): a heavy key's 30-day aggregate can cross `jit_above_cost`, and JIT only adds the LLVM
-//! compile — the plan, row order and every sum are the same. READ COMMITTED gives each statement its
-//! own snapshot, like Node's separate pool queries.
-
 use crate::pgrow::rows_json;
 use serde_json::{Map, Value, json};
 use tokio_postgres::types::ToSql;
@@ -34,14 +7,11 @@ use vm2_store::usage_health::{sla_error_pred, vm_id_match_cond};
 
 const PROMPT_TOKENS_SQL: &str = "COALESCE(input_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)";
 const TOTAL_TOKENS_SQL: &str = "COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)";
-/// `UNPRICED_MODEL` (usage-log-preds.mjs:12).
 const UNPRICED_MODEL: &str = "unpriced";
-/// The model column of `costByModel` / `_usageWindow`'s `models` rank.
 pub(crate) const MODEL_EXPR: &str =
     "COALESCE(NULLIF(upstream_model, ''), NULLIF(model, ''), NULLIF(requested_model, ''), '—')";
 const DAY_MS: i64 = 86_400_000;
 
-/// A filter of `filterCond({ since, until, vmId, accountId, apiKeyId })`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Filter<'a> {
     pub since: Option<&'a str>,
@@ -51,17 +21,13 @@ pub struct Filter<'a> {
     pub api_key_id: Option<&'a str>,
 }
 
-/// `new Date(x).toISOString()` of a bound (`None` = `Invalid Date` → Node's `toISOString` throws).
 fn iso_bound(s: &str) -> Option<String> {
     vm2_store::jscompat_local::parse_date_ms(s).and_then(vm2_store::jscompat_local::try_iso_from_ms)
 }
 
-/// `filterCond(...)` → `(cond, params)` with `$n` placeholders from `$1`; `Err` where Node's
-/// `new Date(bound).toISOString()` throws.
 pub fn filter_cond(f: &Filter<'_>) -> Result<(String, Vec<String>), String> {
     let mut parts: Vec<String> = Vec::new();
     let mut params: Vec<String> = Vec::new();
-    // `timeCond`: `if (since)` / `if (until)` (empty string is falsy).
     if let Some(s) = f.since.filter(|s| !s.is_empty()) {
         params.push(iso_bound(s).ok_or("Invalid time value")?);
         parts.push(format!("created_at >= ${}", params.len()));
@@ -96,7 +62,6 @@ pub fn filter_cond(f: &Filter<'_>) -> Result<(String, Vec<String>), String> {
     Ok((cond, params))
 }
 
-/// The `costByModel` statement for a filter condition.
 pub fn cost_by_model_sql(cond: &str) -> String {
     format!(
         "
@@ -128,7 +93,6 @@ pub fn cost_by_model_sql(cond: &str) -> String {
     )
 }
 
-/// `_usageWindow`'s per-day history statement (after `translateSqliteToPg`).
 pub fn history_sql(cond: &str) -> String {
     format!(
         "
@@ -150,7 +114,6 @@ pub fn history_sql(cond: &str) -> String {
     )
 }
 
-/// `_usageWindow`'s `group(expr, limit)` statement.
 pub fn group_sql(expr: &str, cond: &str, limit: u32) -> String {
     format!(
         "
@@ -164,12 +127,9 @@ pub fn group_sql(expr: &str, cond: &str, limit: u32) -> String {
     )
 }
 
-/// The third rank of `_usageWindow`: `endpoints` (slot) or `vms` (key).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rank {
-    /// `vmUsageStats`: `COALESCE(NULLIF(path, ''), '—')`, 8 rows.
     Endpoints,
-    /// `keyUsageStats`: `COALESCE(NULLIF(vm_id, ''), '—')`, 12 rows.
     Vms,
 }
 
@@ -194,21 +154,18 @@ impl Rank {
     }
 }
 
-/// `Math.max(1, Math.min(90, Math.floor(Number(days)) || 30))`.
 pub fn window_span(days: f64) -> i64 {
     let f = days.floor();
     let d = if f == 0.0 || f.is_nan() { 30.0 } else { f };
     d.clamp(1.0, 90.0) as i64
 }
 
-/// `new Date(Date.parse(shanghaiDayStartIso()) - (span - 1) * 86400_000).toISOString()`.
 pub fn window_since(now_ms: i64, span: i64) -> String {
     let day_start = crate::billing_stats::shanghai_day_start_iso(now_ms);
     let start = vm2_store::jscompat_local::parse_date_ms(&day_start).unwrap_or(0);
     iso_from_ms(start - (span - 1) * DAY_MS)
 }
 
-/// `Number(r[k] || 0)`.
 fn n(r: &Value, k: &str) -> Value {
     match r.get(k) {
         Some(v) if truthy(v) => number_value(to_number(v)),
@@ -216,7 +173,6 @@ fn n(r: &Value, k: &str) -> Value {
     }
 }
 
-/// `r[k] || null`.
 fn or_null(r: &Value, k: &str) -> Value {
     match r.get(k) {
         Some(v) if truthy(v) => v.clone(),
@@ -232,7 +188,6 @@ fn obj(pairs: Vec<(&str, Value)>) -> Value {
     Value::Object(m)
 }
 
-/// `costByModel`'s row mapping.
 pub(crate) fn cost_row(r: &Value) -> Value {
     obj(vec![
         ("model", r.get("model").cloned().unwrap_or(Value::Null)),
@@ -279,7 +234,6 @@ pub(crate) fn group_row(r: &Value) -> Value {
     ])
 }
 
-/// `{ days: 0, since: null, history: [], models: [], [rankKey]: [] }`.
 fn empty_window(rank: Rank) -> Value {
     obj(vec![
         ("days", json!(0)),
@@ -300,10 +254,7 @@ async fn query<C: deadpool_postgres::GenericClient>(
     Ok(rows_json(&rows))
 }
 
-/// A read-only READ COMMITTED transaction with `SET LOCAL jit = off` (BILLPERF, 75a841b0f): each
-/// statement still takes its own snapshot like Node's separate pool queries, the plan and every sum
-/// are the same, only the LLVM compile of a large aggregate goes; `SET LOCAL` ends with the
-/// transaction, so the pooled connection goes back clean.
+/// Read-only READ COMMITTED tx with `SET LOCAL jit = off` to avoid LLVM JIT overhead on heavy scans.
 async fn jit_off_tx(
     conn: &mut deadpool_postgres::Object,
 ) -> Result<deadpool_postgres::Transaction<'_>, String> {
@@ -319,7 +270,6 @@ async fn jit_off_tx(
     Ok(tx)
 }
 
-/// The stats reads over the store's heavy pool (the pool the other dashboard aggregates use).
 #[derive(Clone)]
 pub struct UsageStats {
     store: Store,
@@ -330,8 +280,6 @@ impl UsageStats {
         Self { store }
     }
 
-    /// `costByModel(filter)` (`Err` where Node's statement / `toISOString` throws). No time window
-    /// (Node has none: the slot's whole retained history), so it runs with `jit = off` too.
     pub async fn cost_by_model(&self, f: &Filter<'_>) -> Result<Value, String> {
         let (cond, params) = filter_cond(f)?;
         let mut conn = self.store.db().heavy().await.map_err(|e| e.to_string())?;
@@ -341,12 +289,10 @@ impl UsageStats {
         Ok(Value::Array(rows.iter().map(cost_row).collect()))
     }
 
-    /// `vmUsageStats({ vmId, days })`.
     pub async fn vm_usage_stats(&self, vm_id: Option<&str>, days: f64) -> Result<Value, String> {
         self.usage_window(vm_id, None, days, Rank::Endpoints).await
     }
 
-    /// `keyUsageStats({ apiKeyId, days })`.
     pub async fn key_usage_stats(
         &self,
         api_key_id: Option<&str>,
@@ -355,7 +301,6 @@ impl UsageStats {
         self.usage_window(None, api_key_id, days, Rank::Vms).await
     }
 
-    /// `_usageWindow({ vmId, apiKeyId, days, rankExpr, rankKey, rankLimit })`.
     pub async fn usage_window(
         &self,
         vm_id: Option<&str>,
@@ -381,7 +326,7 @@ impl UsageStats {
         let history = query(&tx, &history_sql(&cond), &params).await?;
         let models = query(&tx, &group_sql(MODEL_EXPR, &cond, 12), &params).await?;
         let ranked = query(&tx, &group_sql(rank.expr(), &cond, rank.limit()), &params).await?;
-        // Read-only: ending it either way changes nothing; commit keeps the pooled connection clean.
+        // Commit keeps the pooled connection clean after `SET LOCAL`.
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(obj(vec![
             ("days", json!(span)),
@@ -402,7 +347,6 @@ impl UsageStats {
     }
 }
 
-/// `requestLog.keyUsageStats({ apiKeyId, days })` for `GET /api/panel/api-keys/:id/stats`.
 pub struct PgKeyUsage(pub UsageStats);
 
 #[async_trait::async_trait]

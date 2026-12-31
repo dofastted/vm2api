@@ -504,7 +504,7 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
         let caps = captured.lock().unwrap();
         assert_eq!(caps.len(), 1);
         let env = caps[0].to_string();
-        assert!(env.contains("gemini-3.8-flash"), "{env}");
+        assert!(env.contains("gemini-3-flash"), "{env}");
         assert!(env.contains("audio/wav"), "{env}");
         assert!(env.contains(&gateway_bin::encode_base64_std(&wav[..300])[..200]));
     }

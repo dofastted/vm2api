@@ -1,13 +1,3 @@
-//! In-process SWR for `GET /api/panel/vms` (`dashboard.getOrSetSWRWithMeta('panel', ..., { freshTtlMs:
-//! 5000, ttlMs: 15000, bypass })`, cache-client.mjs:1073) with Node's ETag (`computeEtag` = first 32
-//! hex of sha256(`stableStringify(value)`)) and `deriveEtag` for filtered views (respond.mjs:144).
-//!
-//! Each entry keeps the value *and* its serialized body bytes, so a fresh hit / 304 never
-//! re-serializes 350 slots. Fresh (≤5 s) → served; stale (≤15 s) → served and one background
-//! refresh per key; older or missing → loaded once per key (single-flight). A write to any slot
-//! (`invalidate`) drops every entry, like Node's `invalidateNamespaces(['panel', ...])`; a passive
-//! quota update (`mark_stale`) only ages the entries past fresh.
-
 use parking_lot::Mutex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -19,7 +9,6 @@ use std::sync::Arc;
 pub const FRESH_MS: i64 = 5_000;
 pub const TTL_MS: i64 = 15_000;
 
-/// `stableStringify(value)` (cache-client.mjs:44).
 pub fn stable_stringify(v: &Value) -> String {
     let mut out = String::with_capacity(4096);
     write_stable(v, &mut out);
@@ -66,7 +55,6 @@ fn write_stable(v: &Value, out: &mut String) {
     }
 }
 
-/// `JSON.stringify(string)` (V8 escapes: `"`, `\\`, `\b\f\n\r\t`, other C0 controls as `\u00xx`).
 fn write_json_str(s: &str, out: &mut String) {
     out.push('"');
     let mut start = 0;
@@ -94,7 +82,6 @@ fn write_json_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
-/// `computeEtag(value)`.
 pub fn compute_etag(v: &Value) -> String {
     let raw = match v {
         Value::String(s) => s.clone(),
@@ -104,7 +91,6 @@ pub fn compute_etag(v: &Value) -> String {
     format!("\"{}\"", &hex::encode(digest)[..32])
 }
 
-/// `deriveEtag(baseEtag, tag, parts)` (`JSON.stringify(parts)` of strings).
 pub fn derive_etag(base: &str, tag: &str, parts: &[&str]) -> Option<String> {
     if !base.ends_with('"') {
         return None;
@@ -114,7 +100,6 @@ pub fn derive_etag(base: &str, tag: &str, parts: &[&str]) -> Option<String> {
     Some(format!("{}-{tag}:{suffix}\"", &base[..base.len() - 1]))
 }
 
-/// `matchesEtag(ifNoneMatch, etag)`.
 pub fn matches_etag(if_none_match: &str, etag: &str) -> bool {
     let raw = super::js::trim(if_none_match);
     if raw.is_empty() || etag.is_empty() {
@@ -135,7 +120,6 @@ pub fn matches_etag(if_none_match: &str, etag: &str) -> bool {
     raw.split(',').any(|c| norm(c) == target)
 }
 
-/// A built list (value + serialized body + ETag).
 #[derive(Clone, Debug)]
 pub struct Built {
     pub value: Arc<Value>,
@@ -146,7 +130,6 @@ pub struct Built {
 
 impl Built {
     pub fn new(value: Value) -> Self {
-        // The ETag (stable stringify + sha256) and the body bytes are independent: build both at once.
         let (etag, body) = std::thread::scope(|sc| {
             let h = sc.spawn(|| compute_etag(&value));
             let body =
@@ -180,8 +163,7 @@ struct Inner {
     seq: u64,
 }
 
-/// Ensures an inflight/refreshing registration is removed (only if its token still owns the slot)
-/// even if the spawned load task fails or panics.
+/// Drops an inflight/refreshing slot only if its token still owns it, even on task panic.
 struct FlightCleanup {
     cache: Arc<ListCache>,
     key: String,
@@ -216,14 +198,12 @@ impl Drop for FlightCleanup {
             }
             g.inflight.remove(&self.key);
         }
-        // Failed or cancelled loads leave the panel copy usable only for display.
         if let Some(entry) = g.map.get_mut(&self.key) {
             entry.built.refresh_failed = true;
         }
     }
 }
 
-/// The SWR store (one per panel process).
 pub struct ListCache {
     inner: Mutex<Inner>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
@@ -239,8 +219,7 @@ impl ListCache {
         }
     }
 
-    /// Drop every entry (`invalidateNamespaces(['panel', ...])`); loads already running do not
-    /// store their (pre-write) result.
+    /// Drops all entries; in-flight loads started before invalidation will not store their result.
     pub fn invalidate(&self) {
         let mut g = self.inner.lock();
         g.map.clear();
@@ -250,15 +229,12 @@ impl ListCache {
         g.generation += 1;
     }
 
-    /// A soft change (a passive quota window moved): every entry turns stale so the next read
-    /// serves it once and refreshes in the background. Unlike [`ListCache::invalidate`] it keeps
-    /// loads in flight (and lets them store their result): the quota feed fires many times a
-    /// minute, and dropping the in-flight load turned every poll into a fresh, serial rebuild.
+    /// Ages entries past fresh without dropping in-flight loads so frequent quota updates do not serialize rebuilds.
     pub fn mark_stale(&self) {
         let stale_at = (self.clock)() - FRESH_MS - 1;
         let mut g = self.inner.lock();
         for s in g.map.values_mut() {
-            // Only ever age an entry: one already stale keeps its (older) time and expiry.
+            // Only ever age an entry; an already-stale entry keeps its older timestamp and expiry.
             s.at = s.at.min(stale_at);
         }
     }
@@ -303,7 +279,6 @@ impl ListCache {
         }
     }
 
-    /// `getOrSetSWRWithMeta` → `(built, cacheStatus)`.
     pub async fn get_or_load(
         self: &Arc<Self>,
         key: &str,
@@ -356,9 +331,7 @@ impl ListCache {
             match step {
                 Some(s) => s,
                 None => {
-                    // Atomically register the shared inflight slot while holding the lock so two
-                    // concurrent misses never race into separate loader invocations. Bumping
-                    // `key_gen` supersedes any earlier background refresh or superseded bypass.
+                    // Register inflight under the lock so concurrent misses coalesce; bumping `key_gen` supersedes earlier refreshes.
                     g.seq += 1;
                     let token = g.seq;
                     let start_gen = g.generation;
@@ -488,7 +461,6 @@ mod tests {
         let first =
             tokio::spawn(async move { c1.get_or_load("k", false, || counting(&l, Some(g))).await });
         tokio::task::yield_now().await;
-        // A quota update lands while the first load runs: it must not orphan the load.
         c.mark_stale();
         let (l2, g2) = (loads.clone(), gate.clone());
         let c2 = c.clone();
@@ -507,7 +479,6 @@ mod tests {
         );
         assert_eq!((sa, sb), ("miss", "hit"));
         assert_eq!(a.etag, b.etag);
-        // ... and its result was stored.
         let (_, s) = c
             .get_or_load("k", false, || counting(&loads, None))
             .await
@@ -541,7 +512,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((s, fresh.value["n"].clone()), ("hit", json!(2)));
-        // Marking never extends an entry's life: an expired entry stays expired.
         clock.fetch_add(TTL_MS + 1, Ordering::SeqCst);
         c.mark_stale();
         let (_, s) = c
@@ -581,7 +551,6 @@ mod tests {
             .await;
         assert!(err.is_err());
         assert_eq!(loads.load(Ordering::SeqCst), 1);
-        // Subsequent load must NOT reuse the failed future: it retries and succeeds.
         let (b, s) = c
             .get_or_load("k", false, || counting(&loads, None))
             .await
@@ -617,7 +586,6 @@ mod tests {
         assert_eq!(stale.value["n"], json!(1));
         bg_entered.notified().await;
 
-        // While stale-bg is running, a bypass load starts and finishes with newer data.
         let bypass_gate = Arc::new(tokio::sync::Notify::new());
         let bypass_entered = Arc::new(tokio::sync::Notify::new());
         let (be, bg, c_b) = (bypass_entered.clone(), bypass_gate.clone(), c.clone());
@@ -633,18 +601,13 @@ mod tests {
         });
         bypass_entered.notified().await;
 
-        // Release stale-bg while bypass is STILL in flight: stale-bg must neither overwrite `map`
-        // nor remove the bypass flight from `inflight`.
         bg_release.notify_one();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-        // A concurrent non-bypass miss should join the running bypass flight (proving stale-bg
-        // did NOT delete bypass's inflight entry).
         let c_join = c.clone();
         let joined_calls = Arc::new(AtomicUsize::new(0));
         let jc = joined_calls.clone();
         let join_task = tokio::spawn(async move {
-            // Make map entry hard-expired so this reader goes to inflight.
             c_join.inner.lock().map.clear();
             c_join.get_or_load("k", false, || counting(&jc, None)).await
         });
@@ -659,7 +622,6 @@ mod tests {
         assert_eq!(j_res.value["from"], json!("bypass"));
         assert_eq!(joined_calls.load(Ordering::SeqCst), 0);
 
-        // Cache holds the bypass value, never overwritten by stale-bg.
         let (cur, cur_st) = c
             .get_or_load("k", false, || counting(&loads, None))
             .await
@@ -692,7 +654,6 @@ mod tests {
         assert_eq!(st, "stale");
         bg_entered.notified().await;
 
-        // Hard-expire the entry and complete a fresh miss load.
         clock.fetch_add(TTL_MS + 1, Ordering::SeqCst);
         let (fresh, fst) = c
             .get_or_load("k", false, || {
@@ -703,7 +664,6 @@ mod tests {
         assert_eq!(fst, "miss");
         assert_eq!(fresh.value["from"], json!("fresh-miss"));
 
-        // Now let old-bg finish: it must NOT overwrite the fresher miss result.
         bg_release.notify_one();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         let (cur, cst) = c
@@ -723,7 +683,6 @@ mod tests {
             .unwrap();
         c.mark_stale();
 
-        // Start a bypass=true load while the cached entry is in the stale window.
         let bypass_entered = Arc::new(tokio::sync::Notify::new());
         let bypass_release = Arc::new(tokio::sync::Notify::new());
         let (be, br, cb) = (bypass_entered.clone(), bypass_release.clone(), c.clone());
@@ -739,9 +698,6 @@ mod tests {
         });
         bypass_entered.notified().await;
 
-        // A concurrent non-bypass read in the stale window serves the stale entry immediately,
-        // MUST NOT spawn a redundant non-bypass background refresh while `bypass` is in flight,
-        // and therefore cannot overwrite `map["k"]` after `bypass` completes.
         let extra_bg_calls = Arc::new(AtomicUsize::new(0));
         let ebc = extra_bg_calls.clone();
         let (stale, st) = c

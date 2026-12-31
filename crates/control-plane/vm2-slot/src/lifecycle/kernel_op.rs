@@ -1,24 +1,9 @@
-//! The kernel-install journal `vm.kernel_operation` and its resume rule
-//! (vm/kernel-install.mjs:77-92 `clearInstallHold` /
-//! `releaseKernelInstallSafetyHold`, :587-605 the journal written before the
-//! switch, :975-985 the failure update, :1005-1050 `resumePendingKernelInstalls`).
-//!
-//! The journal is what makes an install survive a control-plane restart: it
-//! is written (with a maintenance hold tagged by the operation id) before the
-//! slot is stopped, and cleared on success even for an offline update. After a
-//! restart every `phase: pending` journal is either re-run (same operation
-//! id) or parked as `failed` with a reason an operator must look at — never
-//! replayed blindly when the slot's running intent is unknown, a rollback
-//! package was already published, three attempts were used, or an operator
-//! switched scheduling off meanwhile.
-
 use crate::jscompat_local::json::{JsObject, JsValue};
 use crate::kind::str_or_empty;
 use crate::schedule_state::{
     HOLD_MAINTENANCE, apply_clear_hold, apply_hold, derive_schedule_fields, migrate_schedule_record,
 };
 
-/// One install target (`installKernelTargets` `targets[]`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KernelTarget {
     pub kernel: String,
@@ -28,23 +13,17 @@ pub struct KernelTarget {
     pub keep_stopped: bool,
 }
 
-/// What resume decides for one record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResumeDecision {
-    /// No pending journal.
     Nothing,
-    /// The slot lives on a cluster node whose link is not up yet: try later.
     WaitForNode,
-    /// Park as failed with this code (operator must look).
     Park(&'static str),
-    /// Re-run the install with the same operation id.
     Resume {
         operation_id: String,
         target: KernelTarget,
     },
 }
 
-/// `resumePendingKernelInstalls` per record.
 pub fn resume_decision(vm: &JsObject, node_ready: impl Fn(&str) -> bool) -> ResumeDecision {
     let Some(pending) = vm.get("kernel_operation").and_then(JsValue::as_object) else {
         return ResumeDecision::Nothing;
@@ -60,7 +39,7 @@ pub fn resume_decision(vm: &JsObject, node_ready: impl Fn(&str) -> bool) -> Resu
     let was_running = pending.get("was_running") == Some(&JsValue::Bool(true));
     let status = vm.get("status").and_then(JsValue::as_str);
     let keep_stopped = pending.get("keep_stopped") == Some(&JsValue::Bool(true));
-    // Only an explicit offline CRAG update can finish without any intent to start.
+    // Only an explicit offline CRAG update can finish without start intent.
     let update_stopped = status == Some("stopped")
         && pending.get("kernel").and_then(JsValue::as_str) == Some("crag")
         && pending.get("update_existing") == Some(&JsValue::Bool(true))
@@ -98,7 +77,6 @@ pub fn resume_decision(vm: &JsObject, node_ready: impl Fn(&str) -> bool) -> Resu
     }
 }
 
-/// The journal written before the switch (`switchKernel`, kernel-install.mjs:587).
 pub fn begin_journal(
     record: &mut JsObject,
     operation_id: &str,
@@ -171,7 +149,6 @@ pub fn begin_journal(
     let _ = apply_hold(record, HOLD_MAINTENANCE, Some(JsValue::Object(d)), now_ms);
 }
 
-/// `clearInstallHold(record)`: drop the journal, restore the hold it replaced.
 pub fn clear_install_hold(record: &mut JsObject, now_ms: i64) {
     let op = record
         .get("kernel_operation")

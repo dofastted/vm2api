@@ -1,19 +1,3 @@
-//! CRAG license, host subscription and shop routes (package P8).
-//!
-//! * `/api/panel/crag-shop/*`, `/crag-shop/device/*`, `/gemini/crag-shop/*` →
-//!   `vm2_crag::shop::ShopService::handle` (admin/crag-shop.mjs `handleCragShop`, dispatched from
-//!   panel-routes.mjs:3040-3070). The gate already did the buyer authentication and the RBAC
-//!   check; this adapter builds the request facts (`ShopRequest`), passes the route name and
-//!   renders the answer. Response headers (`Cache-Control`, `ETag`, `X-Snapshot-Cache`,
-//!   `Set-Cookie`) come from the service; CORS is the gate's, on the 304 as well
-//!   (`corsHeadersForRequest(req, {...})` in `servePlans`).
-//! * `/api/panel/crag-subscription*`, `POST /api/panel/vms/:id/crag-license/bind` →
-//!   `vm2_crag::routes::handle_crag_subscription` (admin/crag-subscription-routes.mjs).
-//! * `GET|POST /api/panel/vms/:id/crag-license` (panel-routes.mjs:6332-6412).
-//!
-//! The Gemini `crag-subscription*` / `environments/:id/crag-license*` routes belong to
-//! vm2-gemini-admin (G4) and are registered through its adapter, not here.
-
 use super::RequestMeta;
 use crate::auth::AuthContext;
 use crate::p8::{LicenseFailure, P8Deps, unconfigured};
@@ -31,9 +15,7 @@ use std::sync::Arc;
 use vm2_crag::shop::view::ShopRequest;
 use vm2_crag::shop::{ShopResponse, ShopService};
 
-/// `MAX_BODY` of crag-shop.mjs (`readRawBody(req, 4096)`).
 const SHOP_MAX_BODY: usize = 4096;
-/// `readRawBody(req, 8192)` of crag-subscription-routes.mjs.
 const SUBSCRIPTION_MAX_BODY: usize = 8192;
 
 const SHOP_ROUTES: &[(Method, &str)] = &[
@@ -160,15 +142,12 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     out
 }
 
-/// Number of routes this module registers (route-table bookkeeping).
 pub const ROUTE_COUNT: usize = 22 + 10 + 10 + 2;
 
 pub(crate) fn p8(state: &PanelState) -> Option<Arc<P8Deps>> {
     state.p8.clone()
 }
 
-/// The request facts the CRAG services read (`req.apiKeyKind`, `req.panelUser`,
-/// `req.panelBuyerOwner`, `req.panelRole`, headers, socket, raw body).
 pub fn shop_request(
     meta: &RequestMeta,
     auth: Option<&AuthContext>,
@@ -221,8 +200,6 @@ pub fn shop_request(
     }
 }
 
-/// `readRawBody(req, max)`: `(bytes, None)`, or `(…, Some(413))` over the limit, `Some(400)` on
-/// a stream failure.
 pub async fn raw_body(body: Body, max: usize) -> (Vec<u8>, Option<u16>) {
     match crate::body::read_raw_body(body, max).await {
         Ok(b) => (b, None),
@@ -233,7 +210,6 @@ pub async fn raw_body(body: Body, max: usize) -> (Vec<u8>, Option<u16>) {
     }
 }
 
-/// Render a shop answer: JSON body with the service headers, or a bare 304.
 pub fn render_shop(resp: ShopResponse) -> Response {
     let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut res = match &resp.body {
@@ -367,7 +343,6 @@ fn license_failure_response(e: &LicenseFailure) -> Response {
     )
 }
 
-/// `/^[a-z][a-z0-9_]{1,63}$/`.
 pub(crate) fn coded(code: &str) -> bool {
     let b = code.as_bytes();
     (2..=64).contains(&b.len())
@@ -383,7 +358,6 @@ fn no_store(mut res: Response) -> Response {
     res
 }
 
-/// `GET|POST /api/panel/vms/:id/crag-license` (panel-routes.mjs:6332-6412).
 async fn slot_license(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -438,8 +412,6 @@ async fn slot_license_inner(
     if meta.method == "GET" {
         return json(StatusCode::OK, &ok(licenses.get(&vm, true, true)));
     }
-    // `readBody` throws inside the route's try: its coded error (400 `invalid_json`, 413
-    // `body_too_large`) goes through the same catch as an activation failure.
     let b = match crate::body::read_json_body(body, 32_768).await {
         Ok(b) => b,
         Err(e) => {
@@ -529,13 +501,10 @@ fn truthy(v: Option<&Value>) -> bool {
     crate::jscompat_local::truthy(v)
 }
 
-/// `isCodexVm(vm)` (vm-kind.mjs `normalizeVmKind`): the Rust panel has no Codex slots, but a
-/// stray record still gets Node's answer.
 pub(crate) fn is_codex(vm: &Value) -> bool {
     vm2_slot::kind::is_codex_vm(&vm2_slot::json_bridge::from_serde(vm))
 }
 
-/// `isKvmRuntime(vm)` (runtime-kind.mjs).
 pub(crate) fn is_kvm(vm: &Value) -> bool {
     vm2_crag::subscription::is_kvm_runtime(vm)
 }

@@ -1,12 +1,3 @@
-//! Controller role and shutdown gate for the panel (`src/server.mjs:2724-2781`).
-//!
-//! * `standby` answers every panel/admin request with 503 `controller_standby`;
-//! * `draining` (handed over, finishing in-flight work) answers 503 `controller_draining`;
-//! * while shutting down: 503 `server_shutting_down`.
-//!
-//! All three set `Connection: close`. Long-lived panel streams are ended through
-//! [`crate::sse::PanelStreams::close_all`] when the role leaves `leader` or shutdown begins.
-
 use parking_lot::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -32,11 +23,9 @@ impl Default for Lifecycle {
     }
 }
 
-/// What the gate decided for a panel/admin request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gate {
     Open,
-    /// 503 with this `error.code` and message.
     Closed(&'static str, &'static str),
 }
 
@@ -64,7 +53,6 @@ impl Lifecycle {
         self.shutting_down.store(true, Ordering::Release);
     }
 
-    /// Decision for `/api/panel*`, `/admin*` and `/api/integration*` paths.
     pub fn gate(&self) -> Gate {
         match self.role() {
             HandoverRole::Standby => Gate::Closed(
