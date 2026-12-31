@@ -629,7 +629,9 @@ function scheduler(v: VendorId): SettingPage {
         G('用量保护', [
           S('5 小时上限生效', 'quota.block_on_5h'),
           S('每周上限生效', 'quota.block_on_7d'),
-          PCT('老会话用量可超出', 'quota.gate_overshoot', 0, 10),
+          PCT('老会话用量可超出', 'quota.gate_overshoot', 0, 100, {
+            hint: '按百分点增加，最高到 100%。开启耗尽保护时，较早的停用线生效。',
+          }),
           S('不把额度用到底', 'quota.exhaustion_guard'),
           PCT('到此不接新会话', 'quota.exhaustion_guard_new_session', 50, 99, {
             needs: 'quota.exhaustion_guard',

@@ -456,12 +456,16 @@ impl SchedulerEngine {
             }
             Authorization::Local | Authorization::Shared(..) => {}
         }
-        let member = pool
-            .members
-            .iter()
-            .find(|m| m.node_key == cand.node_key)
-            .cloned()
-            .unwrap_or(PoolMemberConfig {
+        let fallback_member;
+        let member = if let Some(m) = cand
+            .member_index
+            .and_then(|i| pool.members.get(i))
+            .filter(|m| m.node_key == cand.node_key)
+            .or_else(|| pool.members.iter().find(|m| m.node_key == cand.node_key))
+        {
+            m
+        } else {
+            fallback_member = PoolMemberConfig {
                 node_key: cand.node_key.clone(),
                 node_type: cand.node_type,
                 node_id: cand.node_id.clone(),
@@ -471,12 +475,14 @@ impl SchedulerEngine {
                 sub_weight_override: Some(cand.sub_weight),
                 prompt_mask_override: None,
                 member_order: cand.member_order,
-            });
+            };
+            &fallback_member
+        };
         let mut deferred_idle = false;
         let slot = self.try_reserve_slot(
             snap,
             pool,
-            &member,
+            member,
             cand.node_cfg,
             rt,
             req,

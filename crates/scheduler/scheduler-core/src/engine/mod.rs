@@ -50,8 +50,6 @@ use tokio::sync::{Notify, broadcast, watch};
 const RESET_WATERMARK_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const RESET_WATERMARK_MAX_ENTRIES: usize = 4096;
 
-pub const SELECTION_PROBE_LIMIT: usize = 64;
-
 #[derive(Clone, Debug)]
 struct LatestSessionStick {
     pool_id: PoolId,
@@ -79,7 +77,8 @@ struct WaitablePoolPlan {
 struct SelectionProbeBudget {
     credit_check: Option<watch::Receiver<bool>>,
     allow_credit_check: bool,
-    probed: SmallVec<[NodeKey; 8]>,
+    limit: usize,
+    probed: std::collections::HashSet<NodeKey>,
     blocked: SmallVec<[NodeKey; 8]>,
     full: Vec<NodeKey>,
     unprobed: Vec<NodeKey>,
@@ -144,11 +143,11 @@ impl SelectionProbeBudget {
         if self.probed.contains(node_key) {
             return true;
         }
-        if self.probed.len() >= SELECTION_PROBE_LIMIT {
+        if self.probed.len() >= self.limit {
             self.exhausted = true;
             return false;
         }
-        self.probed.push(node_key.clone());
+        self.probed.insert(node_key.clone());
         true
     }
 
@@ -157,7 +156,7 @@ impl SelectionProbeBudget {
             return true;
         }
         let reserve = usize::from(!self.probed.contains(fallback));
-        self.probed.len().saturating_add(reserve) < SELECTION_PROBE_LIMIT
+        self.probed.len().saturating_add(reserve) < self.limit
     }
 
     fn used(&self) -> usize {

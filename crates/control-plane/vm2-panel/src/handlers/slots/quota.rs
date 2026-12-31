@@ -448,60 +448,10 @@ pub fn to_percent_used(v: Option<&Value>) -> Option<f64> {
 
 // ------------------------------------------------------------------------------ quota-gate.mjs
 
-pub const GATE_OPEN: &str = "open";
-pub const GATE_DRAINING: &str = "draining";
-pub const GATE_GATED: &str = "gated";
-
-#[derive(Clone, Copy, Debug)]
-pub struct Gate {
-    pub band: f64,
-    pub overshoot: f64,
-}
-
-pub fn critical_band_of(q: Option<&Value>) -> f64 {
-    let n = number(at(q, "critical_band"));
-    if n.is_finite() && (0.0..=0.5).contains(&n) {
-        n
-    } else {
-        0.05
-    }
-}
-
-pub fn gate_overshoot_of(q: Option<&Value>) -> f64 {
-    let raw = at(q, "gate_overshoot");
-    if !present(raw) || raw.and_then(Value::as_str) == Some("") {
-        return 0.05;
-    }
-    let n = number(raw);
-    if n.is_finite() && (0.0..=0.1).contains(&n) {
-        n
-    } else {
-        0.05
-    }
-}
-
-pub fn quota_gate_of(q: Option<&Value>) -> Gate {
-    Gate {
-        band: critical_band_of(q),
-        overshoot: gate_overshoot_of(q),
-    }
-}
-
-/// `gateZone(util, limit, gate)`.
-pub fn gate_zone(util: f64, limit: f64, g: Gate) -> &'static str {
-    // Node `!(limit > 0) || !(util > 0)`: NaN counts as not positive.
-    let positive = |n: f64| n.partial_cmp(&0.0) == Some(std::cmp::Ordering::Greater);
-    if !positive(limit) || !positive(util) {
-        return GATE_OPEN;
-    }
-    if util + 1e-9 >= limit + g.overshoot {
-        return GATE_GATED;
-    }
-    if util + 1e-9 >= limit - g.band {
-        return GATE_DRAINING;
-    }
-    GATE_OPEN
-}
+pub use vm2_sched_helpers::panel::slots::quota::{
+    GATE_DRAINING, GATE_GATED, GATE_OPEN, Gate, critical_band_of, gate_overshoot_of, gate_zone,
+    quota_gate_of,
+};
 
 // ----------------------------------------------------------------------------- quota-tiers.mjs
 

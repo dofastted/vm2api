@@ -468,16 +468,9 @@ pub fn critical_band_of(q: Option<&Value>) -> f64 {
 }
 
 pub fn gate_overshoot_of(q: Option<&Value>) -> f64 {
-    let raw = at(q, "gate_overshoot");
-    if !present(raw) || raw.and_then(Value::as_str) == Some("") {
-        return 0.05;
-    }
-    let n = number(raw);
-    if n.is_finite() && (0.0..=0.1).contains(&n) {
-        n
-    } else {
-        0.05
-    }
+    let raw = at(q, "gate_overshoot")
+        .filter(|v| v.is_number() || v.as_str().is_some_and(|s| !s.trim().is_empty()));
+    scheduler_proto::normalize_gate_overshoot(number(raw))
 }
 
 pub fn quota_gate_of(q: Option<&Value>) -> Gate {
@@ -494,13 +487,29 @@ pub fn gate_zone(util: f64, limit: f64, g: Gate) -> &'static str {
     if !positive(limit) || !positive(util) {
         return GATE_OPEN;
     }
-    if util + 1e-9 >= limit + g.overshoot {
+    if util + 1e-9 >= (limit + g.overshoot).min(1.0) {
         return GATE_GATED;
     }
     if util + 1e-9 >= limit - g.band {
         return GATE_DRAINING;
     }
     GATE_OPEN
+}
+
+#[test]
+fn gate_overshoot_accepts_percentage_points_and_caps_the_stop() {
+    for (input, expected) in [(0., 0.), (0.35, 0.35), (1., 1.), (1.01, 0.05), (-0.1, 0.05)] {
+        let gate = quota_gate_of(Some(&json!({"gate_overshoot": input})));
+        assert_eq!(gate.overshoot, expected);
+        assert_eq!(gate_zone(1., 0.65, gate), GATE_GATED);
+    }
+    assert_eq!(gate_overshoot_of(None), 0.05);
+    for invalid in [json!(true), json!(""), Value::Null, json!([1])] {
+        assert_eq!(
+            gate_overshoot_of(Some(&json!({"gate_overshoot": invalid}))),
+            0.05
+        );
+    }
 }
 
 // ----------------------------------------------------------------------------- quota-tiers.mjs

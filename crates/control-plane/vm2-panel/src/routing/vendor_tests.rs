@@ -404,6 +404,7 @@ async fn omitted_settings_are_projected_in_both_receipts_without_persisting_them
         ("/quota/exhaustion_guard", json!(false)),
         ("/quota/exhaustion_guard_new_session", json!(0.85)),
         ("/quota/exhaustion_guard_stop", json!(0.95)),
+        ("/quota/gate_overshoot", json!(0.05)),
         ("/inference/prewarm_enabled", json!(false)),
         ("/codex/quota/daily_session_limit", json!(0)),
         ("/codex/quota/daily_image_limit", json!(0)),
@@ -437,6 +438,11 @@ async fn omitted_settings_are_projected_in_both_receipts_without_persisting_them
         }
         assert!(file.pointer(key).is_none(), "persisted {key}");
     }
+    let saved = rt.put(json!({"quota":{"gate_overshoot":0.35,"exhaustion_guard":true,"exhaustion_guard_stop":0.97}})).await.unwrap();
+    let policy = vm2_schedcfg::pools::anthropic_quota_policy(&rt.current(), None);
+    assert_eq!(policy["quota"]["gate_overshoot"], 0.35);
+    assert_eq!(policy["quota"]["exhaustion_guard_stop"], 0.97);
+    assert_eq!(saved["quota"]["gate_overshoot"], 0.35);
     let changed = rt
         .put(json!({"gemini":{"default_google_search":false}}))
         .await

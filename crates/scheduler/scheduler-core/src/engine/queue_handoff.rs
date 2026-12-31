@@ -455,6 +455,7 @@ impl SchedulerEngine {
                     sub_weight,
                     member_role: member.member_role,
                     member_order: member.member_order,
+                    member_index: Some(member_idx),
                     is_probe_one: false,
                     is_ban_probe: cls.ban_probe,
                     node_cfg: node,

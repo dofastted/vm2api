@@ -752,8 +752,14 @@ async fn full_board_queues_for_every_compatible_node_and_uses_the_one_offered() 
         let line = board.lines.lock().last().unwrap().clone();
         assert_eq!(line.len(), 100, "hinted={hinted_full}");
         let probed: Vec<NodeKey> = board.claims.lock().drain(..).map(|c| c.0).collect();
-        assert!(probed.len() <= crate::engine::SELECTION_PROBE_LIMIT);
-        let offer = line.iter().find(|n| !probed.contains(n)).unwrap().clone();
+        assert_eq!(probed.len(), if hinted_full { 1 } else { line.len() });
+        let offer = if hinted_full {
+            line.iter().find(|n| !probed.contains(n)).unwrap()
+        } else {
+            assert!(line.iter().all(|n| probed.contains(n)));
+            line.last().unwrap()
+        }
+        .clone();
         board.open.lock().push(offer.clone());
         board.turns.lock().push(offer.clone());
         events.send(offer.clone()).unwrap();
