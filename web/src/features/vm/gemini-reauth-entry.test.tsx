@@ -193,22 +193,58 @@ describe('Gemini regular reauth direct entries on VM list views', () => {
     expect(harness.openReauth).toHaveBeenCalledWith(vm, null)
   })
 
-  it('explains why the Gemini maintenance link appears on all-platform VM views and keeps .ve-head wrappable', () => {
+  it('explains Gemini maintenance notice accurately by state without overstating impact and keeps .ve-head wrappable', () => {
     const qc = new QueryClient()
     qc.setQueryData(['panel', 'me'], { role: 'admin', user: 'admin' })
-    const html = renderToStaticMarkup(
-      <QueryClientProvider client={qc}>
-        <GeminiListNotice
-          kind='all'
-          isAdmin
-          failed={false}
-          inventory={undefined}
-          needsMaintenance
-        />
-      </QueryClientProvider>
-    )
-    expect(html).toContain('Google 宿主组件需要同步或维护')
-    expect(html).toContain('设置 › Google › 宿主')
+    const renderNotice = (
+      props: Partial<React.ComponentProps<typeof GeminiListNotice>> = {}
+    ) =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={qc}>
+          <GeminiListNotice
+            kind='all'
+            isAdmin
+            failed={false}
+            inventory={undefined}
+            needsMaintenance
+            {...props}
+          />
+        </QueryClientProvider>
+      )
+
+    const optionalHtml = renderNotice({
+      inventory: {
+        available: true,
+        payload_state: 'installed',
+        environments: [],
+      },
+    })
+    expect(optionalHtml).toContain('Google 宿主组件有待维护或更新项')
+    expect(optionalHtml).not.toContain('部分 Gemini 操作受限')
+    expect(optionalHtml).toContain('设置 › Google › 宿主')
+
+    const failedHtml = renderNotice({ failed: true })
+    expect(failedHtml).toContain('读取 Gemini 环境失败')
+    expect(failedHtml).toContain('设置 › Google › 宿主')
+
+    const missingAgyHtml = renderNotice({
+      inventory: {
+        available: true,
+        payload_state: 'invalid',
+        payload_issue: 'gemini_agy_missing',
+        environments: [],
+      },
+    })
+    expect(missingAgyHtml).toContain('缺少 Antigravity CLI（agy）')
+
+    const unavailableHtml = renderNotice({
+      inventory: {
+        available: false,
+        host_message: '宿主维护服务未启动。',
+        environments: [],
+      },
+    })
+    expect(unavailableHtml).toContain('宿主维护服务未启动')
 
     const css = readFileSync(
       new URL('./vm-editorial.css', import.meta.url),
