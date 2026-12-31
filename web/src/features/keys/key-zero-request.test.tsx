@@ -301,8 +301,11 @@ describe('key zero request wording', () => {
 
   it('shows ready-to-copy client commands with the created key in KeyRevealDialog', () => {
     vi.stubGlobal('location', { origin: 'https://gw.example.test' })
-    try {
-      const html = renderToStaticMarkup(
+    keysHarness.hooks = { values: [], cursor: 0 }
+    const renderReveal = (tab: 'claude' | 'codex' | 'curl') => {
+      keysHarness.hooks!.values = [tab, false]
+      keysHarness.hooks!.cursor = 0
+      return renderToStaticMarkup(
         <KeyRevealDialog
           value={{
             title: '密钥已创建',
@@ -312,12 +315,32 @@ describe('key zero request wording', () => {
           onClose={() => undefined}
         />
       )
-      expect(html).toContain('立即接入')
-      expect(html).toContain('ANTHROPIC_BASE_URL=https://gw.example.test')
-      expect(html).toContain('ANTHROPIC_AUTH_TOKEN=sk-vm-ready-key-1234')
-      expect(html).toContain('复制接入命令')
-      expect(html).toContain('去日志看请求')
+    }
+    try {
+      const claudeHtml = renderReveal('claude')
+      expect(claudeHtml).toContain('立即接入')
+      expect(claudeHtml).toContain('ANTHROPIC_BASE_URL=https://gw.example.test')
+      expect(claudeHtml).toContain('ANTHROPIC_AUTH_TOKEN=sk-vm-ready-key-1234')
+      expect(claudeHtml).toContain('复制接入命令')
+      expect(claudeHtml).toContain('去日志看请求')
+
+      const codexHtml = renderReveal('codex')
+      expect(codexHtml).toContain('~/.codex/config.toml')
+      expect(codexHtml).toContain('model_provider = &quot;vm2api&quot;')
+      expect(codexHtml).toContain(
+        'base_url = &quot;https://gw.example.test/v1&quot;'
+      )
+      expect(codexHtml).toContain('env_key = &quot;VM2API_KEY&quot;')
+      expect(codexHtml).toContain('wire_api = &quot;responses&quot;')
+      expect(codexHtml).toContain('export VM2API_KEY=sk-vm-ready-key-1234')
+
+      const curlHtml = renderReveal('curl')
+      expect(curlHtml).toContain('Authorization: Bearer sk-vm-ready-key-1234')
+      expect(curlHtml).toContain(
+        '&quot;model&quot;: &quot;claude-sonnet-5&quot;'
+      )
     } finally {
+      keysHarness.hooks = null
       vi.unstubAllGlobals()
     }
   })

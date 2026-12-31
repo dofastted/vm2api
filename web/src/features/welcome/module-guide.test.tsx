@@ -53,7 +53,6 @@ describe('API module guide', () => {
     expect(snippetsHtml).toContain('role="region"')
     expect(snippetsHtml).toContain('tabindex="0"')
     expect(snippetsHtml).toContain('（新窗口打开）')
-    expect(snippetsHtml).not.toContain('claude-sonnet-5')
   })
 
   it('offers a direct jump to client snippets on the unfinished first_request checklist step', () => {

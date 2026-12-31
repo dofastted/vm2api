@@ -3,6 +3,10 @@ import { Link } from '@tanstack/react-router'
 import { ArrowRight, Check, Copy, Terminal } from 'lucide-react'
 import { toast } from 'sonner'
 import { NO_AUTOFILL_INPUT_PROPS } from '@/lib/autofill'
+import {
+  buildClientSnippets,
+  type ClientSnippetId,
+} from '@/lib/client-snippets'
 import { copyText } from '@/lib/clipboard'
 import { apiBase } from '@/lib/session'
 import { Button } from '@/components/ui/button'
@@ -42,29 +46,13 @@ export function KeyRevealDialog({
 }) {
   const plain = value?.key || ''
   const fieldRef = useRef<HTMLTextAreaElement>(null)
-  const [snippetTab, setSnippetTab] = useState<'claude' | 'codex' | 'curl'>(
-    'claude'
-  )
-  const [copiedSnippet, setCopiedSnippet] = useState(false)
+  const [snippetTab, setSnippetTab] = useState<ClientSnippetId>('claude')
+  const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const base = gatewayOrigin()
 
-  const snippets = {
-    claude: [
-      `export ANTHROPIC_BASE_URL=${base}`,
-      `export ANTHROPIC_AUTH_TOKEN=${plain}`,
-      'claude',
-    ].join('\n'),
-    codex: [
-      `export VM2API_KEY=${plain}`,
-      `# ~/.codex/config.toml 中设置 base_url = "${base}/v1"`,
-    ].join('\n'),
-    curl: [
-      `curl -sS ${base}/v1/messages \\`,
-      `  -H "Authorization: Bearer ${plain}" \\`,
-      '  -H "content-type: application/json" \\',
-      '  -d \'{"model":"claude-sonnet-4-6","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}\'',
-    ].join('\n'),
-  }
+  const snippets = buildClientSnippets({ baseUrl: base, apiKey: plain })
+  const activeSnippet =
+    snippets.find((item) => item.id === snippetTab) ?? snippets[0]
 
   function selectKey() {
     fieldRef.current?.focus()
@@ -86,12 +74,12 @@ export function KeyRevealDialog({
     )
   }
 
-  async function copySnippet() {
-    const ok = await copyText(snippets[snippetTab])
+  async function copyCode(text: string, marker: string, successText: string) {
+    const ok = await copyText(text)
     if (ok) {
-      setCopiedSnippet(true)
-      toast.success('已复制接入命令')
-      window.setTimeout(() => setCopiedSnippet(false), 1800)
+      setCopiedKey(marker)
+      toast.success(successText)
+      window.setTimeout(() => setCopiedKey(null), 1800)
     } else {
       toast.error('复制失败，请手动选中命令复制')
     }
@@ -140,42 +128,94 @@ export function KeyRevealDialog({
             </div>
             <Tabs
               value={snippetTab}
-              onValueChange={(v) =>
-                setSnippetTab(v as 'claude' | 'codex' | 'curl')
-              }
+              onValueChange={(v) => setSnippetTab(v as ClientSnippetId)}
             >
               <div className='flex flex-wrap items-center justify-between gap-2'>
                 <TabsList className='h-8'>
-                  <TabsTrigger value='claude' className='text-xs'>
-                    Claude Code
-                  </TabsTrigger>
-                  <TabsTrigger value='codex' className='text-xs'>
-                    Codex
-                  </TabsTrigger>
-                  <TabsTrigger value='curl' className='text-xs'>
-                    curl
-                  </TabsTrigger>
+                  {snippets.map((item) => (
+                    <TabsTrigger
+                      key={item.id}
+                      value={item.id}
+                      className='text-xs'
+                    >
+                      {item.label}
+                    </TabsTrigger>
+                  ))}
                 </TabsList>
                 <Button
                   type='button'
                   size='sm'
                   variant='outline'
                   className='h-7 text-xs'
-                  onClick={() => void copySnippet()}
+                  onClick={() =>
+                    void copyCode(
+                      activeSnippet.code,
+                      `main:${activeSnippet.id}`,
+                      activeSnippet.id === 'codex'
+                        ? '已复制 config.toml'
+                        : '已复制接入命令'
+                    )
+                  }
                 >
-                  {copiedSnippet ? (
+                  {copiedKey === `main:${activeSnippet.id}` ? (
                     <Check aria-hidden className='size-3.5' />
                   ) : (
                     <Copy aria-hidden className='size-3.5' />
                   )}
-                  {copiedSnippet ? '已复制' : '复制接入命令'}
+                  {copiedKey === `main:${activeSnippet.id}`
+                    ? '已复制'
+                    : activeSnippet.id === 'codex'
+                      ? '复制配置'
+                      : '复制接入命令'}
                 </Button>
               </div>
-              {(['claude', 'codex', 'curl'] as const).map((tab) => (
-                <TabsContent key={tab} value={tab} className='mt-2'>
-                  <pre className='max-h-32 overflow-x-auto rounded-md border bg-background p-2.5 font-mono text-[11.5px] leading-relaxed'>
-                    {snippets[tab]}
+              {snippets.map((item) => (
+                <TabsContent
+                  key={item.id}
+                  value={item.id}
+                  className='mt-2 space-y-2'
+                >
+                  <div className='flex items-center justify-between gap-2 text-[11px] text-muted-foreground'>
+                    <code className='font-mono'>{item.file}</code>
+                    <span className='truncate'>{item.hint}</span>
+                  </div>
+                  <pre className='max-h-44 overflow-x-auto rounded-md border bg-background p-2.5 font-mono text-[11.5px] leading-relaxed'>
+                    {item.code}
                   </pre>
+                  {item.envCommand ? (
+                    <div className='space-y-1'>
+                      <div className='flex items-center justify-between gap-2'>
+                        <span className='text-[11px] text-muted-foreground'>
+                          终端环境变量（配合上方配置使用）
+                        </span>
+                        <Button
+                          type='button'
+                          size='sm'
+                          variant='outline'
+                          className='h-6 px-2 text-[11px]'
+                          onClick={() =>
+                            void copyCode(
+                              item.envCommand!,
+                              `env:${item.id}`,
+                              '已复制环境变量命令'
+                            )
+                          }
+                        >
+                          {copiedKey === `env:${item.id}` ? (
+                            <Check aria-hidden className='size-3' />
+                          ) : (
+                            <Copy aria-hidden className='size-3' />
+                          )}
+                          {copiedKey === `env:${item.id}`
+                            ? '已复制'
+                            : '复制环境变量'}
+                        </Button>
+                      </div>
+                      <pre className='overflow-x-auto rounded-md border bg-background p-2 font-mono text-[11.5px] leading-relaxed'>
+                        {item.envCommand}
+                      </pre>
+                    </div>
+                  ) : null}
                 </TabsContent>
               ))}
             </Tabs>
