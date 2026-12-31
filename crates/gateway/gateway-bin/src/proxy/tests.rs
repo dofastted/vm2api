@@ -1524,6 +1524,50 @@ fn agent_session_extra_billing_extracts_cache_ttl_speed_tier_and_web_search() {
     );
 }
 
+#[test]
+fn agent_session_model_usage_counts_each_cache_write_once() {
+    let nested = json!({"ephemeral_5m_input_tokens":1000,"ephemeral_1h_input_tokens":2000});
+    let catalog = PriceCatalog::new();
+    for models in [
+        json!({"a":{"cache_creation":nested}}),
+        json!({"a":{"cacheCreation5mTokens":1000,"cacheCreation1hTokens":2000}}),
+        json!({"a":{"cache_creation":nested,"cache_creation_5m_tokens":1000,"cache_creation_1h_tokens":2000}}),
+        json!({"a":{"cacheCreation":{"ephemeral5mInputTokens":600},"cacheCreation5mTokens":500},
+               "b":{"cache_creation_5m_tokens":400,"cacheCreation":{"ephemeral1hInputTokens":500},"cacheCreation1hTokens":2000}}),
+    ] {
+        let response = json!({"type":"result","modelUsage":models});
+        let mut observer = AgentSessionExtraBillingObserver::default();
+        for chunk in format!("data: {response}\n\n").as_bytes().chunks(17) {
+            observer.observe_bytes(chunk);
+        }
+        observer.finish();
+        for extra in [
+            AgentSessionExtraBilling::from_response_json(&response),
+            observer.extra,
+        ] {
+            let cost = catalog.calculate_cost(
+                "claude-sonnet-4-6",
+                &gateway_upstream::UnifiedPricingInput {
+                    cache_creation_tokens: 3000,
+                    cache_creation_5m_tokens: extra.cache_creation_5m_tokens,
+                    cache_creation_1h_tokens: extra.cache_creation_1h_tokens,
+                    ..Default::default()
+                },
+                1.0,
+                0,
+            );
+            assert_eq!(cost.actual_cost, 0.01575, "{models}");
+            assert_eq!(
+                (
+                    extra.cache_creation_5m_tokens,
+                    extra.cache_creation_1h_tokens
+                ),
+                (1000, 2000)
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn agent_session_billing_ctx_passes_extra_fields_and_writes_none_when_unpriced() {
     use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};

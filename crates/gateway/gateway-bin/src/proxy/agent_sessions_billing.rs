@@ -194,32 +194,28 @@ impl AgentSessionExtraBilling {
                 let Some(row) = row_val.as_object() else {
                     continue;
                 };
+                let mut row_5m =
+                    json_u64_either(row, "cache_creation_5m_tokens", "cacheCreation5mTokens");
+                let mut row_1h =
+                    json_u64_either(row, "cache_creation_1h_tokens", "cacheCreation1hTokens");
                 if let Some(cc) = row
                     .get("cache_creation")
                     .or_else(|| row.get("cacheCreation"))
                     .and_then(serde_json::Value::as_object)
                 {
-                    sum_5m = sum_5m.saturating_add(json_u64_either(
+                    row_5m = row_5m.max(json_u64_either(
                         cc,
                         "ephemeral_5m_input_tokens",
                         "ephemeral5mInputTokens",
                     ));
-                    sum_1h = sum_1h.saturating_add(json_u64_either(
+                    row_1h = row_1h.max(json_u64_either(
                         cc,
                         "ephemeral_1h_input_tokens",
                         "ephemeral1hInputTokens",
                     ));
                 }
-                sum_5m = sum_5m.saturating_add(json_u64_either(
-                    row,
-                    "cache_creation_5m_tokens",
-                    "cacheCreation5mTokens",
-                ));
-                sum_1h = sum_1h.saturating_add(json_u64_either(
-                    row,
-                    "cache_creation_1h_tokens",
-                    "cacheCreation1hTokens",
-                ));
+                sum_5m = sum_5m.saturating_add(row_5m);
+                sum_1h = sum_1h.saturating_add(row_1h);
                 let row_ws = row
                     .get("server_tool_use")
                     .or_else(|| row.get("serverToolUse"))
