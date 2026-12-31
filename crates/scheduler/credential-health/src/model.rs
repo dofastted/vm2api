@@ -83,6 +83,7 @@ pub enum ReasonCode {
     PathRestored,
     CapacityAvailable,
     Reauth,
+    IdentityDrift,
     VerifyAccount,
     LocationUnsupported,
     ClientUnsupported,
@@ -111,6 +112,7 @@ impl ReasonCode {
         Self::PathRestored,
         Self::CapacityAvailable,
         Self::Reauth,
+        Self::IdentityDrift,
         Self::VerifyAccount,
         Self::LocationUnsupported,
         Self::ClientUnsupported,
@@ -149,6 +151,7 @@ impl ReasonCode {
                 "credential_missing",
                 "oauth_refresh_required",
             ],
+            IdentityDrift => &["principal_identity_drift"],
             VerifyAccount => &[
                 "verification_required",
                 "account_verification",
@@ -425,6 +428,14 @@ pub struct Verdict {
     pub operator_pause: Option<OperatorPause>,
     pub schedulability: Schedulability,
     pub findings: Vec<Finding>,
+}
+
+impl Verdict {
+    pub fn has_identity_drift(&self) -> bool {
+        self.findings
+            .iter()
+            .any(|f| f.code == ReasonCode::IdentityDrift)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

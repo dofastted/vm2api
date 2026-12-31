@@ -797,6 +797,11 @@ impl ControlPlaneRuntime {
             .dataplane
             .failover
             .set_siwc_provider(Arc::new(codex_cred.siwc()));
+        wired
+            .dataplane
+            .failover
+            .codex_client()
+            .set_identity_sync(codex_cred.clone());
         let update_degraded = wired.degraded_update_callback();
         let p6_runtime = P6Runtime::new(P6Inputs {
             update_degraded: Arc::clone(&update_degraded),
@@ -2175,6 +2180,83 @@ mod tests {
             .await
             .unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn identity_drift_package_updates_only_unlock_after_credential_commit() {
+        use axum::{Extension, body::Body, extract::State};
+        use scheduler_proto::{BootstrapRequest, HealthObserveRequest, Role};
+        use vm2_panel::handlers::{RequestMeta, slots::fleet::put_package};
+        use vm2_slot::jscompat_local::json::JsValue;
+
+        with_leader(false, async |cp, _, _| {
+            let slots = [
+                ("vm-401", "claude_vm", "anthropic"),
+                ("vm-402", "codex_vm", "openai"),
+            ];
+            let nodes = slots.map(|(id, kind, platform)| {
+                json!({"node_id": id, "node_type": kind, "node_key": format!("{kind}:{id}"), "provider": platform})
+            });
+            cp.engine.bootstrap(BootstrapRequest {
+                controller_epoch: "package".into(),
+                role: Role::Leader,
+                config_snapshot: serde_json::from_value(json!({"nodes": nodes})).unwrap(),
+                ..Default::default()
+            });
+            for (id, kind, platform) in slots {
+                let key = format!("{kind}:{id}");
+                let home = std::path::Path::new(&cp.vm_store.vms_dir()).join(id).join("cli-home");
+                std::fs::create_dir_all(home).unwrap();
+                let vm = json!({
+                    "id": id, "name": id, "platform": platform, "status": "stopped",
+                    "runtime_type": if platform == "openai" { "host" } else { "docker" }
+                });
+                let JsValue::Object(record) = vm2_slot::json_bridge::from_serde(&vm) else {
+                    unreachable!()
+                };
+                cp.vm_store.write(id, &record).unwrap();
+                cp.engine.observe_health(HealthObserveRequest {
+                    node_key: key.clone().into(),
+                    source: "inference".into(),
+                    http_status: Some(409),
+                    error_code: Some("principal_identity_drift".into()),
+                    ..Default::default()
+                });
+                assert!(cp.engine.identity_drift_locked(&key));
+                let credential = json!({
+                    "platform": platform, "access_token": "fixture-access", "refresh_token": "fixture-refresh"
+                });
+                for (credential, expected, unlock) in [
+                    (Some(json!({"platform": platform})), 400, false),
+                    (None, 200, false),
+                    (Some(credential), 200, true),
+                ] {
+                    let path = format!("/api/panel/vms/{id}/package");
+                    let meta = RequestMeta {
+                        method: "PUT".into(),
+                        raw_url: path.clone(),
+                        path,
+                        search: String::new(),
+                        headers: Default::default(),
+                        remote_addr: None,
+                        encrypted: false,
+                    };
+                    let mut doc = json!({"type": "vm2api-vm-package", "version": 2, "vm": vm});
+                    if let Some(cred) = credential {
+                        doc["credential"] = cred;
+                    }
+                    let resp = put_package(
+                        State(cp.panel_state.clone()),
+                        Extension(meta),
+                        Extension(vm2_panel::auth::AuthContext::master()),
+                        Body::from(doc.to_string()),
+                    ).await;
+                    assert_eq!(resp.status().as_u16(), expected, "{kind}");
+                    assert_eq!(cp.engine.identity_drift_locked(&key), !unlock, "{kind}");
+                    assert_eq!(cp.engine.is_node_effectively_schedulable(&key), unlock, "{kind}");
+                }
+            }
+        }).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

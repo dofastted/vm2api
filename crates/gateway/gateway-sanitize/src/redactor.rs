@@ -1265,17 +1265,16 @@ enum StreamBufKey {
 #[derive(Clone, Debug, Default)]
 struct StreamChunkBuf {
     redact_buf: String,
-    vp_buf: String,
+    args: gateway_ir::JsonPathStreamRestorer,
     sha_buf: String,
     brand_buf: String,
-    prev_context: String,
     response_paths: ResponseTextPathRestorer,
 }
 
 impl StreamChunkBuf {
     fn is_empty(&self) -> bool {
         self.redact_buf.is_empty()
-            && self.vp_buf.is_empty()
+            && self.args.is_empty()
             && self.sha_buf.is_empty()
             && self.brand_buf.is_empty()
             && self.response_paths.is_empty()
@@ -1598,66 +1597,10 @@ impl SseRedactionRestorer {
             chunk.to_owned()
         };
 
-        // Stage 2: Virtual-path restoration in its own `vp_buf`. Splitting off incomplete
-        // prefixes and unterminated cross-OS tails BEFORE restoring ensures restored client
-        // paths are NEVER re-scanned or double-rewritten even when they collide with another
-        // slot key in `id_map`.
-        let max_vp_hold = id_map.max_virtual_path_hold_bytes();
-        let vp_restored = if !is_json_args {
-            state.response_paths.push(&unmasked, id_map)
-        } else if max_vp_hold > 0 || !state.vp_buf.is_empty() {
-            state.vp_buf.push_str(&unmasked);
-            let vp_hold = if max_vp_hold > 0 {
-                id_map
-                    .find_trailing_incomplete_virtual_path_start(&state.vp_buf, max_vp_hold)
-                    .into_iter()
-                    .chain(
-                        id_map
-                            .find_trailing_unterminated_cross_os_virtual_path_with_prefix_and_style(
-                                &state.prev_context,
-                                &state.vp_buf,
-                                is_json_args,
-                                force_win_forward_slash,
-                            ),
-                    )
-                    .min()
-            } else {
-                None
-            };
-            let ready = match vp_hold {
-                Some(0) => String::new(),
-                Some(pos) => {
-                    let head = state.vp_buf[..pos].to_owned();
-                    let tail = state.vp_buf[pos..].to_owned();
-                    state.vp_buf = tail;
-                    head
-                }
-                None => std::mem::take(&mut state.vp_buf),
-            };
-            if ready.is_empty() {
-                String::new()
-            } else {
-                let restored = id_map.restore_virtual_paths_in_json_with_prefix_and_style(
-                    &state.prev_context,
-                    &ready,
-                    force_win_forward_slash,
-                );
-                gateway_ir::advance_stream_boundary_context(
-                    &mut state.prev_context,
-                    &restored,
-                    is_json_args,
-                );
-                restored
-            }
+        let vp_restored = if is_json_args {
+            state.args.push(&unmasked, id_map, force_win_forward_slash)
         } else {
-            if !unmasked.is_empty() {
-                gateway_ir::advance_stream_boundary_context(
-                    &mut state.prev_context,
-                    &unmasked,
-                    is_json_args,
-                );
-            }
-            unmasked
+            state.response_paths.push(&unmasked, id_map)
         };
 
         // Stage 3: Git-SHA restoration strictly downstream in its own `sha_buf`.
@@ -1668,11 +1611,7 @@ impl SseRedactionRestorer {
             if state.sha_buf.is_empty() {
                 String::new()
             } else {
-                let next_is_non_hex = state
-                    .vp_buf
-                    .as_bytes()
-                    .first()
-                    .is_some_and(|b| !b.is_ascii_hexdigit());
+                let next_is_non_hex = state.args.pending_starts_with_non_hex();
                 let sha_hold = if next_is_non_hex || !id_map.has_git_shas() {
                     None
                 } else {
@@ -1733,7 +1672,6 @@ impl SseRedactionRestorer {
         force_win_forward_slash: bool,
     ) -> String {
         if state.is_empty() {
-            state.prev_context.clear();
             return String::new();
         }
         let raw_redact = std::mem::take(&mut state.redact_buf);
@@ -1741,21 +1679,13 @@ impl SseRedactionRestorer {
         if !raw_redact.is_empty() {
             let unmasked = Self::unmask_fragment(id_map, is_json_args, &raw_redact);
             if is_json_args {
-                state.vp_buf.push_str(&unmasked);
+                vp_restored.push_str(&state.args.push(&unmasked, id_map, force_win_forward_slash));
             } else {
                 vp_restored.push_str(&state.response_paths.push(&unmasked, id_map));
             }
         }
         if is_json_args {
-            let raw_vp = std::mem::take(&mut state.vp_buf);
-            let prev = std::mem::take(&mut state.prev_context);
-            if !raw_vp.is_empty() {
-                vp_restored.push_str(&id_map.restore_virtual_paths_in_json_with_prefix_and_style(
-                    &prev,
-                    &raw_vp,
-                    force_win_forward_slash,
-                ));
-            }
+            vp_restored.push_str(&state.args.flush(id_map, force_win_forward_slash));
         } else {
             vp_restored.push_str(&state.response_paths.flush(id_map));
         }
@@ -2447,6 +2377,38 @@ mod tests {
             out7,
             "See /Users/alice/my-app. Also /Users/alice/apple/x, /Users/alice/app.bak, <cwd>/Users/alice/my-app</cwd>, **/Users/alice/my-app**"
         );
+    }
+
+    #[test]
+    fn nested_json_paths_in_fragmented_tool_arguments() {
+        let mut map = AttemptIdMap::new();
+        map.record_path_mapping(r"D:\中文", "/home/slot");
+        let inner = serde_json::json!(["/home/slot/日本語/🧪.rs"]).to_string();
+        let middle = serde_json::json!({"inner": inner}).to_string();
+        let input = serde_json::json!({"payload": middle, "plain": "{not json} /home/slot/a"});
+        let mut stream = SseRedactionRestorer::new();
+        let mut out = String::new();
+        let mut flushed = Vec::new();
+        for ch in input.to_string().chars() {
+            let mut event = FlatStreamEvent::ToolCallArgsDelta {
+                index: 0,
+                call_id: None,
+                partial_json: ch.to_string(),
+            };
+            stream.restore_stream_event(&mut event, &map, &mut flushed);
+            let FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } = event else {
+                panic!("expected tool arguments");
+            };
+            out.push_str(&partial_json);
+        }
+        assert!(flushed.is_empty());
+        let outer: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(outer["plain"], r"{not json} D:\中文\a");
+        let middle: serde_json::Value =
+            serde_json::from_str(outer["payload"].as_str().unwrap()).unwrap();
+        let inner: serde_json::Value =
+            serde_json::from_str(middle["inner"].as_str().unwrap()).unwrap();
+        assert_eq!(inner[0], r"D:\中文\日本語\🧪.rs");
     }
 
     #[test]

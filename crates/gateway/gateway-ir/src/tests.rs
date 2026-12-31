@@ -62,6 +62,95 @@ log path C:\Users\alice\中文\service.log
 }
 
 #[test]
+fn nested_json_paths_round_trip_at_every_split() {
+    let mut map = AttemptIdMap::new();
+    map.record_path_mapping(r"C:\Users\用户", "/home/slot");
+    let mut input = r"/home/slot/中文\日本語/🧪/main.rs".to_owned();
+    let path = r"C:\Users\用户\中文\日本語\🧪\main.rs";
+    let mut expected = path.to_owned();
+    for depth in 0..=3 {
+        let actual = map.restore_mapped_text_cow_for_response(&input);
+        assert_eq!(actual, expected, "depth {depth}");
+        if depth > 0 {
+            assert_eq!(map.restore_virtual_paths_in_json(&input), expected);
+            let mut value = actual.into_owned();
+            for _ in 0..depth {
+                let parsed: serde_json::Value = serde_json::from_str(&value).unwrap();
+                value = parsed["payload"][0].as_str().unwrap().to_owned();
+            }
+            assert_eq!(value, path);
+        }
+        for tool in [false, true] {
+            if tool && depth == 0 {
+                continue;
+            }
+            for split in input.char_indices().map(|(i, _)| i).chain([input.len()]) {
+                let mut stream = StreamingPathAndShaRestorer::new();
+                let mut out = stream.push(&input[..split], &map, tool);
+                out.push_str(&stream.push(&input[split..], &map, tool));
+                out.push_str(&stream.flush(&map, tool));
+                assert_eq!(out, expected, "depth {depth}, tool {tool}, split {split}");
+            }
+        }
+        let wrap = |payload: &str, root: &str| {
+            json!({
+                "payload": [payload, format!("{root}\nnext"), format!("{root}\"end")],
+                "ordinary": format!("{{not json}} {root} [not {root}]"),
+                "sibling": root
+            })
+            .to_string()
+        };
+        input = wrap(&input, "/home/slot/a");
+        expected = wrap(&expected, r"C:\Users\用户\a");
+    }
+}
+
+#[test]
+fn nested_json_paths_keep_prose_and_sibling_boundaries() {
+    let mut map = AttemptIdMap::new();
+    map.record_path_mapping(r"C:\Users\用户", "/home/slot");
+    let payload = |path: &str| {
+        let object = json!({(path): path}).to_string();
+        let array = format!("[1, true,\n{}]", json!([path]));
+        json!({
+            "text": format!("{path} {object} {{not json: {path}}} {array} {path}"),
+            "other": format!("{{\"bad\": nope {path}}} \"{path}\""),
+        })
+        .to_string()
+    };
+    let input = payload("/home/slot/日本語/🧪");
+    let escaped = r#"{"payload":"\u007b\u0022p\u0022: \u0022/home/slot/日本語/🧪\u0022\u007d"}"#;
+    let mut streamed = StreamingPathAndShaRestorer::new();
+    let mut restored = String::new();
+    for ch in escaped.chars() {
+        restored.push_str(&streamed.push(&ch.to_string(), &map, true));
+    }
+    restored.push_str(&streamed.flush(&map, true));
+    assert_eq!(restored, map.restore_virtual_paths_in_json(escaped));
+    let outer: serde_json::Value = serde_json::from_str(&restored).unwrap();
+    let inner: serde_json::Value =
+        serde_json::from_str(outer["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(inner["p"], r"C:\Users\用户\日本語\🧪");
+    for (forward, expected) in [
+        (false, r"C:\Users\用户\日本語\🧪"),
+        (true, "C:/Users/用户/日本語/🧪"),
+    ] {
+        let mut stream = StreamingPathAndShaRestorer::new();
+        let mut out = String::new();
+        for ch in input.chars() {
+            out.push_str(&stream.push_with_win_forward_slash(&ch.to_string(), &map, true, forward));
+        }
+        out.push_str(&stream.flush_with_win_forward_slash(&map, true, forward));
+        assert_eq!(out, payload(expected));
+    }
+    map.mark_virtual_path_forward_slash("/home/slot");
+    assert_eq!(
+        map.restore_virtual_paths_in_json(&input),
+        payload("C:/Users/用户/日本語/🧪")
+    );
+}
+
+#[test]
 fn response_path_streams_large_incomplete_json_prefix_with_bounded_hold() {
     const MAX_UNEMITTED_BYTES: usize = 16 * 1024;
 

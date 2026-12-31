@@ -731,6 +731,58 @@ async fn every_request_leaves_through_the_exit_of_the_slot() {
 }
 
 #[tokio::test]
+async fn identity_drift_is_cleared_by_siwc_reauthorization_but_not_token_refresh() {
+    use scheduler_proto::{
+        BootstrapRequest, ConfigSyncRequest, CredentialHealthMode, HealthObserveRequest, Role,
+    };
+    let f = fixture().await;
+    f.sign_in("vm-c-01").await;
+    let key = "codex_vm:vm-c-01";
+    let engine = &f.rt.engine;
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "siwc".into(),
+        role: Role::Leader,
+        config_snapshot: serde_json::from_value(json!({
+            "nodes":[{"node_key":key,"node_id":"vm-c-01","node_type":"codex_vm","provider":"openai"}]
+        })).unwrap(),
+        ..Default::default()
+    });
+    let drift = || {
+        engine.observe_health(HealthObserveRequest {
+            node_key: key.into(),
+            source: "inference".into(),
+            http_status: Some(409),
+            error_code: Some("principal_identity_drift".into()),
+            ..Default::default()
+        })
+    };
+    drift();
+    assert!(engine.identity_drift_locked(key));
+    f.edit_stored("vm-c-01", |c| c.refreshed_at -= DAY_MS);
+    f.mock.push(200, &answer(2, None));
+    assert_eq!(f.refresh("vm-c-01").await.unwrap()["refreshed"], true);
+    assert!(engine.identity_drift_locked(key));
+    f.sign_in("vm-c-01").await;
+    assert!(!engine.identity_drift_locked(key));
+
+    let switch = |config_version, mode| {
+        let mut config_snapshot = engine.config_snapshot().raw.clone();
+        config_snapshot.credential_health.codex = mode;
+        engine.sync_config(ConfigSyncRequest {
+            config_version,
+            config_snapshot,
+        });
+    };
+    drift();
+    assert!(engine.identity_drift_locked(key));
+    switch(2, CredentialHealthMode::Shadow);
+    assert!(!engine.identity_drift_locked(key));
+    f.sign_in("vm-c-01").await;
+    switch(3, CredentialHealthMode::Enforce);
+    assert!(!engine.identity_drift_locked(key));
+}
+
+#[tokio::test]
 async fn a_refresh_rotates_the_token_and_only_a_dead_grant_asks_for_a_new_sign_in() {
     let f = fixture().await;
     f.sign_in("vm-c-01").await;
