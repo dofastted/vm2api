@@ -2530,6 +2530,7 @@ fn apply_gemini_generation_config(
     if let Some(raw_tc) = gc
         .get("thinkingConfig")
         .or_else(|| gc.get("thinking_config"))
+        .filter(|v| !v.is_null())
     {
         let Some(tc) = raw_tc.as_object() else {
             req.params.effort = Some(CompactString::const_new("auto"));
@@ -2832,6 +2833,12 @@ fn write_gemini_chunk_typed<T: Serialize>(
     }
 }
 
+fn is_grounding_metadata(payload: &Value) -> bool {
+    payload
+        .as_object()
+        .is_some_and(|obj| !obj.is_empty() && !obj.contains_key("type"))
+}
+
 impl ClientStreamEncoder for GeminiStreamEncoder {
     fn wire_protocol(&self) -> WireProtocol {
         WireProtocol::Gemini
@@ -2880,7 +2887,7 @@ impl ClientStreamEncoder for GeminiStreamEncoder {
             }
             FlatStreamEvent::SealedThinking { .. } => {}
             FlatStreamEvent::SearchResult { payload, .. } => {
-                if payload.as_object().is_some_and(|o| !o.is_empty()) {
+                if is_grounding_metadata(&payload) {
                     let resp_id = self.effective_response_id();
                     let chunk = json!({
                         "candidates": [{
@@ -3339,6 +3346,14 @@ impl ClientResponseRenderer for GeminiResponseRenderer {
                 "index": 0,
             }]),
         );
+        if let Some((_, metadata)) = response
+            .search_results
+            .iter()
+            .rev()
+            .find(|(_, payload)| is_grounding_metadata(payload))
+        {
+            resp_obj["candidates"][0]["groundingMetadata"] = metadata.clone();
+        }
         if let Some(usage_meta) = build_gemini_usage_metadata(&response.usage) {
             resp_obj.insert("usageMetadata".to_owned(), usage_meta);
         }
@@ -4089,6 +4104,44 @@ mod tests {
         assert!(norm.directives.is_empty());
         assert!(!norm.facts.client_origin.is_agy_cli());
         assert_eq!(norm.items.len(), 1);
+    }
+
+    #[test]
+    fn gemini_json_keeps_last_nonempty_grounding_metadata() {
+        let mut collector = FlatResultCollector::new();
+        let metadata = json!({"webSearchQueries":["example"]});
+        for payload in [
+            json!({"webSearchQueries":["old"]}),
+            metadata.clone(),
+            json!({}),
+            json!({"type":"web_search_call","action":{"query":"foreign"}}),
+        ] {
+            collector.push(FlatStreamEvent::SearchResult {
+                index: 0,
+                query: None,
+                payload,
+            });
+        }
+        collector.push(FlatStreamEvent::Stop {
+            reason: FlatStopReason::EndTurn,
+            stop_sequence: None,
+            safeguard_results: None,
+        });
+        let rendered = GeminiResponseRenderer
+            .render(&collector.finish().unwrap())
+            .unwrap();
+        let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+        assert_eq!(body["candidates"][0]["groundingMetadata"], metadata);
+    }
+
+    #[test]
+    fn gemini_null_thinking_config_leaves_thinking_unspecified() {
+        let raw = json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":null}});
+        let req = GeminiWireParser::new(Some("gemini-3-pro".into()), false)
+            .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &HeaderMap::new())
+            .unwrap();
+        assert_eq!(req.params.thinking, ThinkingMode::Unspecified);
+        assert_eq!(req.params.effort, None);
     }
 
     #[test]

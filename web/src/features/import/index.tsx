@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Link, useSearch } from '@tanstack/react-router'
+import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { VIEW_TITLES, hasPanelView } from '@/config/nav'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { PageHeader } from '@/components/page-header'
@@ -94,6 +94,7 @@ export function ImportPage() {
     from: '/_authenticated/import',
     select: (search) => search.spec,
   })
+  const navigate = useNavigate()
   const [selected, setSelected] = useState<{
     requested?: string
     tab: string
@@ -144,7 +145,22 @@ export function ImportPage() {
           if (nextTab === 'onboard') setOnboardVisited(true)
           if (nextTab === 'siwc') setSiwcVisited(true)
           if (nextTab === 'account') setAccountVisited(true)
-          setSelected({ requested, tab: nextTab })
+          if (
+            nextTab !== 'codex' &&
+            nextTab !== 'siwc' &&
+            requested !== 'codex' &&
+            requested !== 'siwc'
+          ) {
+            setSelected({ requested, tab: nextTab })
+            return
+          }
+          setSelected(undefined)
+          void navigate({
+            to: '/import',
+            search: { tab: nextTab as NonNullable<typeof requested> },
+            replace: true,
+            resetScroll: false,
+          })
         }}
         className='max-w-6xl gap-6'
       >

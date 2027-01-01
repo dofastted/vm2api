@@ -4718,10 +4718,11 @@ impl FailoverRunner {
                         && !audio_unsupported
                         && !crag_local_validation
                         && refusal::is_safe_jev_non_2xx_policy_rejection(
+                            risk_platform,
+                            target_channel,
                             up_status.as_u16(),
                             Some(canonical.code.as_str()),
                             &err_text,
-                            class.refusal,
                             canonical.is_context_length_exceeded,
                         )
                     {

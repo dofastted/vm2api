@@ -42,8 +42,10 @@ impl JudgeTarget {
         format!("{}\0{}", self.url, self.api_key)
     }
 
-    /// Masked label: the host part of the URL and at most the key's last four characters.
     pub fn label(&self) -> String {
+        if crate::jev::config::is_safe_jev_url(&self.url) {
+            return "jevtest.tersemind.cn (builtin)".to_owned();
+        }
         let host = self
             .url
             .split("://")
@@ -301,19 +303,19 @@ impl JudgeHealth {
         self.entries.lock().get(&target.id()).cloned()
     }
 
-    /// `pauseJevKey(id, status, now)`: a 401 pauses a key-bearing `target` until resumed; a
-    /// 429/529 starts the next cooldown of [`PAUSE_BACKOFF_MS`], unless the key is already paused
-    /// by a 401. Other statuses are ignored.
     pub fn mark_retired(&self, target: &JudgeTarget, status: u16, at_ms: i64) {
-        if target.api_key.is_empty() || !ErrorClass::Http(status).retires() {
+        let is_safe_jev_auth =
+            crate::jev::config::is_safe_jev_url(&target.url) && matches!(status, 401 | 403);
+        if target.api_key.is_empty() || (!ErrorClass::Http(status).retires() && !is_safe_jev_auth) {
             return;
         }
+        let permanent = status == 401 || is_safe_jev_auth;
         let mut pauses = self.pauses.lock();
-        if status != 401 && pauses.get(&target.id()).is_some_and(Pause::until_resumed) {
+        if !permanent && pauses.get(&target.id()).is_some_and(Pause::until_resumed) {
             return;
         }
         let strikes = pauses.get(&target.id()).map_or(0, |p| p.strikes) + 1;
-        let until_ms = (status != 401).then(|| {
+        let until_ms = (!permanent).then(|| {
             let i = (strikes as usize - 1).min(PAUSE_BACKOFF_MS.len() - 1);
             at_ms + PAUSE_BACKOFF_MS[i]
         });

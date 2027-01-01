@@ -1,16 +1,30 @@
 import { Suspense, lazy, useCallback, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useBlocker, useNavigate, useSearch } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
+import type { JevInterceptConfig } from '@/types/panel-routing'
 import type { UsageLogRow } from '@/types/panel-usage-logs'
 import {
   Activity,
   ChevronRight,
   ShieldBan,
+  ShieldCheck,
   SlidersHorizontal,
 } from 'lucide-react'
+import { toast } from 'sonner'
+import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
-import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ConfirmDialog } from '@/components/confirm-dialog'
@@ -120,6 +134,7 @@ export function RiskAuditPage() {
         activeView={view}
         onNavigate={(nextView, nextSection) => go(nextView, nextSection)}
       />
+      <FreeJevEntryBanner onOpenTier3={() => go('policy', 'tier3')} />
       <Tabs
         value={view}
         activationMode='manual'
@@ -324,5 +339,185 @@ function PipelineStrip({
         </div>
       ))}
     </nav>
+  )
+}
+
+const FREE_JEV_FALLBACK_CONSENT_VERSION = 'safe-jev-test-v2'
+const FREE_JEV_FALLBACK_CONSENT_TEXT =
+  'Safe-JEV 为内置密钥的免费第三方测试判定服务，启用前请确认：\n' +
+  '1. 判定时，待审核文本将发送至 jevtest.tersemind.cn。\n' +
+  '2. 启用后自动生效：经 Safe-JEV 放行、随后被 Anthropic 以内容策略拒绝的请求，会自动上传脱敏后的完整对话、系统提示、工具内容与上游报错，对方会保存并用于模型训练。\n' +
+  '3. 数据回传是免费使用 Safe-JEV 的必要条件，不能单独关闭；不同意请勿启用。\n' +
+  '4. 以上条款适用于审核范围内的所有请求（含下游用户请求），数据一旦发出无法撤回。'
+
+function FreeJevEntryBanner({ onOpenTier3 }: { onOpenTier3: () => void }) {
+  const qc = useQueryClient()
+  const jev = useQuery(jevInterceptQueryOptions())
+  const [open, setOpen] = useState(false)
+  const [accepted, setAccepted] = useState(false)
+
+  const enableFreeJev = useMutation({
+    mutationFn: () => {
+      const requiredVersion =
+        jev.data?.safe_jev?.consent_required_version ||
+        FREE_JEV_FALLBACK_CONSENT_VERSION
+      return api<JevInterceptConfig>('/api/panel/jev-intercept', {
+        method: 'PUT',
+        body: JSON.stringify({
+          enabled: true,
+          provider: 'safe_jev',
+          safe_jev: {
+            consent_accepted: true,
+            consent_version: requiredVersion,
+          },
+        }),
+      })
+    },
+    onSuccess: (data) => {
+      qc.setQueryData(jevInterceptQueryOptions().queryKey, data)
+      toast.success('已启用免费 JEV 语义审核')
+      setAccepted(false)
+      setOpen(false)
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
+
+  if (jev.isError || !jev.data || jev.data.enabled) return null
+
+  const sj = jev.data.safe_jev
+  const builtinReady = sj?.builtin_key_configured !== false
+  const consentText = sj?.consent_text || FREE_JEV_FALLBACK_CONSENT_TEXT
+
+  return (
+    <>
+      <div
+        data-testid='free-jev-banner'
+        className='mb-4 flex flex-col gap-3 rounded-xl border border-primary/30 bg-primary/5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between'
+      >
+        <div className='flex min-w-0 items-start gap-2.5'>
+          <ShieldCheck
+            aria-hidden='true'
+            className='mt-0.5 size-4 shrink-0 text-primary'
+          />
+          <div className='min-w-0 space-y-1'>
+            <div className='flex flex-wrap items-center gap-2'>
+              <span className='text-sm font-medium text-foreground'>
+                免费 JEV 语义审核
+              </span>
+              <Badge variant='secondary' className='px-1.5 py-0 text-[11px]'>
+                {builtinReady
+                  ? '内置密钥 · 免填地址与密钥'
+                  : '当前构建未内置密钥'}
+              </Badge>
+            </div>
+            <p className='text-xs leading-5 text-muted-foreground'>
+              在前置硬规则放行后，对复杂越狱、NSFW、滥用与蒸馏请求做语义复核，免填地址与密钥；默认关闭，确认条款后即可启用。
+            </p>
+          </div>
+        </div>
+        <div className='flex shrink-0 flex-wrap items-center gap-2'>
+          <Button
+            type='button'
+            size='sm'
+            data-testid='free-jev-open-dialog'
+            className='cursor-pointer'
+            onClick={() => {
+              setAccepted(false)
+              setOpen(true)
+            }}
+          >
+            确认条款并启用
+          </Button>
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            className='cursor-pointer'
+            onClick={onOpenTier3}
+          >
+            查看配置
+          </Button>
+        </div>
+      </div>
+
+      <Dialog
+        open={open}
+        onOpenChange={(next) => {
+          setOpen(next)
+          if (!next) setAccepted(false)
+        }}
+      >
+        <DialogContent
+          className='sm:max-w-lg'
+          data-testid='free-jev-consent-dialog'
+        >
+          <DialogHeader>
+            <DialogTitle>开启免费 JEV 语义审核</DialogTitle>
+            <DialogDescription>
+              使用版本内置密钥直连 jevtest.tersemind.cn（固定模型
+              M84），无需配置地址和密钥。请先阅读并确认条款。
+            </DialogDescription>
+          </DialogHeader>
+          <div className='space-y-3'>
+            {!builtinReady ? (
+              <p
+                role='alert'
+                className='rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive'
+              >
+                当前版本未内置 Safe-JEV 密钥，无法启用；请使用官方发布镜像。
+              </p>
+            ) : null}
+            <div className='rounded-lg border bg-muted/30 p-3 text-xs leading-5 whitespace-pre-line text-foreground'>
+              {consentText}
+            </div>
+            <label className='flex cursor-pointer items-start gap-2.5 text-xs leading-5'>
+              <Checkbox
+                id='free-jev-dialog-consent'
+                checked={accepted}
+                disabled={!builtinReady || enableFreeJev.isPending}
+                onCheckedChange={(checked) => setAccepted(checked === true)}
+              />
+              <span>
+                我已阅读并同意上述免费 JEV 使用条款（启用后默认自动回传
+                Anthropic 漏判脱敏样本，覆盖审核范围内含下游用户的请求）
+              </span>
+            </label>
+          </div>
+          <DialogFooter className='gap-2 sm:justify-between'>
+            <Button
+              type='button'
+              variant='ghost'
+              className='cursor-pointer'
+              onClick={() => {
+                setOpen(false)
+                onOpenTier3()
+              }}
+            >
+              前往详细配置
+            </Button>
+            <div className='flex flex-wrap justify-end gap-2'>
+              <Button
+                type='button'
+                variant='outline'
+                className='cursor-pointer'
+                onClick={() => setOpen(false)}
+              >
+                取消
+              </Button>
+              <Button
+                type='button'
+                data-testid='free-jev-confirm-enable'
+                className='cursor-pointer'
+                loading={enableFreeJev.isPending}
+                disabled={!builtinReady || !accepted || enableFreeJev.isPending}
+                onClick={() => enableFreeJev.mutate()}
+              >
+                确认条款并启用免费 JEV
+              </Button>
+            </div>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
   )
 }

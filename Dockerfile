@@ -25,7 +25,19 @@ COPY config/capacity-defaults.json ./config/capacity-defaults.json
 COPY config/claude-code-spec.json ./config/claude-code-spec.json
 COPY migrations/ ./migrations/
 COPY config/codex-kernel-updates.json ./config/codex-kernel-updates.json
-RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-gateway \
+ARG REQUIRE_SAFE_JEV_BUILTIN_KEY=0
+RUN --mount=type=secret,id=safe_jev_builtin_api_key,required=false \
+  set -eu; \
+  SAFE_JEV_BUILTIN_API_KEY=""; \
+  if [ -f /run/secrets/safe_jev_builtin_api_key ]; then \
+    SAFE_JEV_BUILTIN_API_KEY="$(tr -d '\r\n' < /run/secrets/safe_jev_builtin_api_key)"; \
+  fi; \
+  if [ "${REQUIRE_SAFE_JEV_BUILTIN_KEY}" = "1" ] && [ -z "$(printf '%s' "${SAFE_JEV_BUILTIN_API_KEY}" | tr -d '[:space:]')" ]; then \
+    echo "ERROR: SAFE_JEV_BUILTIN_API_KEY secret mount is missing or empty" >&2; \
+    exit 1; \
+  fi; \
+  SAFE_JEV_BUILTIN_API_KEY="${SAFE_JEV_BUILTIN_API_KEY}" \
+    RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-gateway \
   && CC_x86_64_unknown_linux_musl=musl-gcc \
      RUSTFLAGS="-C target-feature=+crt-static" \
      RUSTUP_TOOLCHAIN="${RUST_VERSION}" \

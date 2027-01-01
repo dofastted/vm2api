@@ -8,6 +8,136 @@ use std::sync::Arc;
 mod media_options;
 
 #[test]
+fn gemini_generation_maps_chat_penalties_and_respects_model_minimum() {
+    use crate::api_direct::GeminiApiDirectBuilder;
+    use gateway_proto::wire::{InboundParser, openai_chat::OpenAiChatWireParser};
+    for (model, budget) in [("gemini-2.5-pro", 128), ("gemini-2.5-flash", 0)] {
+        let raw = json!({
+            "model":model, "messages":[{"role":"user","content":"hello"}],
+            "reasoning_effort":"off", "frequency_penalty":0.5, "presence_penalty":-0.25,
+            "response_format":{"type":"json_schema","json_schema":{"name":"result","schema":{
+                "type":"OBJECT","properties":{"type":{"type":"STRING"}}
+            }}}
+        });
+        let req = OpenAiChatWireParser
+            .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &HeaderMap::new())
+            .unwrap();
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let direct = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Gemini), "test");
+        let crag = SlotContext::new(TargetChannel::GeminiCrag, "test");
+        let native = GeminiNativeBuilder::default();
+        let direct_cfg = GeminiApiDirectBuilder::default()
+            .fill(&draft, &direct)
+            .unwrap()
+            .payload
+            .generation_config
+            .unwrap();
+        let native_cfg = native
+            .fill(&draft, &direct)
+            .unwrap()
+            .payload
+            .generation_config
+            .unwrap();
+        let crag_cfg = native
+            .fill(&draft, &crag)
+            .unwrap()
+            .payload
+            .generation_config
+            .unwrap();
+        assert_eq!(
+            direct_cfg["responseJsonSchema"]["properties"]["type"]["type"],
+            "string"
+        );
+        for cfg in [&native_cfg, &direct_cfg, &crag_cfg] {
+            assert_eq!(
+                cfg["thinkingConfig"]["thinkingBudget"], budget,
+                "{model}: {cfg}"
+            );
+        }
+        for cfg in [native_cfg, direct_cfg] {
+            assert_eq!(cfg["frequencyPenalty"], 0.5);
+            assert_eq!(cfg["presencePenalty"], -0.25);
+        }
+        assert!(
+            crag_cfg.get("frequencyPenalty").is_none() && crag_cfg.get("presencePenalty").is_none()
+        );
+    }
+}
+
+#[test]
+fn gemini_allowed_tools_narrow_function_declarations_for_auto() {
+    use crate::api_direct::GeminiApiDirectBuilder;
+    use crate::google_interactions::GoogleInteractionsBuilder;
+    use gateway_proto::wire::{InboundParser, openai_responses::OpenAiResponsesWireParser};
+    let raw = json!({"model":"gemini-4-hydrogen","input":"test","tools":[
+        {"type":"function","name":"read","parameters":{"type":"object"}},
+        {"type":"function","name":"write","parameters":{"type":"object"}}],
+        "tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"read"}]}});
+    let req = OpenAiResponsesWireParser
+        .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &HeaderMap::new())
+        .unwrap();
+    let draft = AttemptDraft::from_shared(Arc::new(req));
+    let direct = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Gemini), "test");
+    let plan = SlotContext::new(TargetChannel::GoogleAiPlan, "test");
+    let interaction = GoogleInteractionsBuilder::new(GoogleAiPlanConfig::default())
+        .fill(&draft, &plan)
+        .unwrap();
+    let value = serde_json::to_value(interaction.payload).unwrap();
+    assert_eq!(value["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(value["tools"][0]["name"], "read");
+    for val in [
+        serde_json::to_value(
+            GeminiNativeBuilder::default()
+                .fill(&draft, &direct)
+                .unwrap()
+                .payload,
+        )
+        .unwrap(),
+        serde_json::to_value(
+            GeminiApiDirectBuilder::default()
+                .fill(&draft, &direct)
+                .unwrap()
+                .payload,
+        )
+        .unwrap(),
+    ] {
+        let functions = val["tools"][0]["functionDeclarations"].as_array().unwrap();
+        assert_eq!(functions.len(), 1);
+        assert_eq!(functions[0]["name"], "read");
+        assert_eq!(
+            val["toolConfig"]["functionCallingConfig"],
+            json!({"mode":"AUTO"})
+        );
+    }
+}
+
+#[test]
+fn gemini_tools_keep_referenced_and_nullable_parameter_types() {
+    let schema = json!({"type":"object","$defs":{"Filter":{"type":"object","properties":{"q":{"type":"string"},"child":{"$ref":"#/$defs/Filter"}}}},"properties":{
+        "filter":{"$ref":"#/$defs/Filter"},
+        "remote":{"$ref":"https://example.invalid/schema"},
+        "tag":{"anyOf":[{"type":"string"},{"type":"null"}]},
+        "value":{"type":["string","integer","null"]},
+        "id":{"oneOf":[{"type":"string"},{"type":"integer"}]},
+        "both":{"allOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"type":"object","properties":{"b":{"type":"string"}}}]}
+    }});
+    let props = &sanitize_gemini_parameters_schema(&schema, 0)["properties"];
+    assert_eq!(
+        props["filter"]["properties"]["q"]["type"], "string",
+        "{props}"
+    );
+    assert_eq!(props["filter"]["properties"]["child"], json!({}));
+    assert_eq!(props["remote"], json!({}));
+    assert_eq!(props["tag"], json!({"type":"string","nullable":true}));
+    assert_eq!(
+        props["value"]["anyOf"],
+        json!([{"type":"string"},{"type":"integer"}])
+    );
+    assert_eq!(props["id"]["anyOf"], props["value"]["anyOf"]);
+    assert_eq!(props["both"]["properties"].as_object().unwrap().len(), 2);
+}
+
+#[test]
 fn gemini_native_keeps_pdf_inside_function_response_parts() {
     use crate::api_direct::GeminiApiDirectBuilder;
     use gateway_proto::wire::InboundParser;
