@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode } from 'react'
+import { use, useEffect, useId, useState, type ReactNode } from 'react'
 import {
   useMutation,
   useQuery,
@@ -51,6 +51,7 @@ import {
   createLocaleField,
   databaseCountForOs,
 } from '@/features/specs/custom-spec-model'
+import { ImportSpecContext } from '@/features/specs/import-spec'
 import {
   CreateExitField,
   useCreateExit,
@@ -297,8 +298,9 @@ export function useCreateVmDraft({
 } = {}): CreateVmDraft {
   const qc = useQueryClient()
   const navigate = useNavigate()
+  const importSpec = pinnedAfter === 'idle' ? use(ImportSpecContext) : null
   const [platformOverride, setPlatformOverride] = useState<Platform | null>(
-    null
+    importSpec ? 'anthropic' : null
   )
   const [dataplaneOverride, setDataplaneOverride] =
     useState<CreateVmDataplane | null>(null)
@@ -310,9 +312,10 @@ export function useCreateVmDraft({
   const [runtimeOverride, setRuntimeOverride] = useState<RuntimeType | null>(
     null
   )
-  const [computerSource, setComputerSource] =
-    useState<ComputerSource>('builtin')
-  const [computerSpecId, setComputerSpecId] = useState('')
+  const [computerSource, setComputerSource] = useState<ComputerSource>(
+    importSpec?.source ?? 'builtin'
+  )
+  const [computerSpecId, setComputerSpecId] = useState(importSpec?.specId ?? '')
   const [memoryOverride, setMemoryOverride] = useState<string | null>(null)
   const [vcpusOverride, setVcpusOverride] = useState<number | null>(null)
   const [diskOverride, setDiskOverride] = useState<number | null>(null)
@@ -842,6 +845,29 @@ export function CreateVmForm({
         if (!d.create.isPending && !d.blocked) d.create.mutate()
       }}
     >
+      {variant === 'flow' && d.platform === 'anthropic' ? (
+        <div className='flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/30 px-3 py-2 text-sm'>
+          <span className='min-w-0 wrap-anywhere'>
+            本次新建 ·{' '}
+            {d.computerSource === 'custom_spec'
+              ? d.customSpecs.find((spec) => spec.id === d.computerSpecId)
+                  ?.name || '请选择自定义规格'
+              : COMPUTER_SOURCE_OPTIONS.find(
+                  ([key]) => key === d.computerSource
+                )?.[1]}
+          </span>
+          <Button
+            variant='outline'
+            type='button'
+            className='max-sm:min-h-11'
+            onClick={() =>
+              document.getElementById('vm-computer-source')?.focus()
+            }
+          >
+            切换规格
+          </Button>
+        </div>
+      ) : null}
       <Section
         id='jump-slot-platform'
         title='平台'
@@ -1293,7 +1319,7 @@ export function ComputerSourceSection({ d }: { d: CreateVmDraft }) {
               <SelectTrigger
                 id='vm-computer-spec'
                 aria-label='自定义规格'
-                className='w-64'
+                className='w-full max-w-64'
               >
                 <SelectValue placeholder='请选择' />
               </SelectTrigger>

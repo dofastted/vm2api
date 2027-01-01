@@ -1,13 +1,18 @@
 import { lazy, Suspense, useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { useSearch } from '@tanstack/react-router'
-import { VIEW_TITLES } from '@/config/nav'
+import { Link, useSearch } from '@tanstack/react-router'
+import { VIEW_TITLES, hasPanelView } from '@/config/nav'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { PageHeader } from '@/components/page-header'
 import { SectionSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
 import { dashboardQueryOptions } from '@/features/overview/queries'
+import {
+  ImportSpecContext,
+  resolveImportSpec,
+} from '@/features/specs/import-spec'
+import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
 import { VmPackageImportCard } from './vm-package-card'
 
 const OnboardFlow = lazy(() =>
@@ -32,6 +37,51 @@ const SiwcBatch = lazy(() =>
 
 const ADMIN_TABS = ['account', 'gemini', 'codex', 'siwc']
 
+function OnboardWithSpec({
+  spec,
+  canViewSpecs,
+}: {
+  spec: string
+  canViewSpecs: boolean
+}) {
+  const options = useQuery({
+    ...vmCreateOptionsQueryOptions(),
+    refetchOnMount: 'always',
+  })
+  const choice = options.data ? resolveImportSpec(spec, options.data) : null
+  return (
+    <QueryGate
+      loading={!options.isFetchedAfterMount && !options.isError}
+      error={options.error}
+      onRetry={() => void options.refetch()}
+    >
+      {typeof choice === 'string' ? (
+        <div role='alert' className='space-y-2 rounded-lg border p-4 text-sm'>
+          <p>{choice}</p>
+          <div className='flex flex-wrap gap-4'>
+            {canViewSpecs ? (
+              <Link className='underline' to='/specs'>
+                重新选择规格
+              </Link>
+            ) : null}
+            <Link
+              className='underline'
+              to='/import'
+              search={{ tab: 'onboard' }}
+            >
+              使用默认设置
+            </Link>
+          </div>
+        </div>
+      ) : (
+        <ImportSpecContext value={choice}>
+          <OnboardFlow />
+        </ImportSpecContext>
+      )}
+    </QueryGate>
+  )
+}
+
 export function ImportPage() {
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
@@ -39,6 +89,10 @@ export function ImportPage() {
   const requested = useSearch({
     from: '/_authenticated/import',
     select: (search) => search.tab,
+  })
+  const spec = useSearch({
+    from: '/_authenticated/import',
+    select: (search) => search.spec,
   })
   const [selected, setSelected] = useState<{
     requested?: string
@@ -131,7 +185,15 @@ export function ImportPage() {
                   />
                 }
               >
-                <OnboardFlow />
+                {spec ? (
+                  <OnboardWithSpec
+                    key={spec}
+                    spec={spec}
+                    canViewSpecs={hasPanelView(me.data?.views, 'specs')}
+                  />
+                ) : (
+                  <OnboardFlow />
+                )}
               </Suspense>
             </QueryGate>
           ) : null}

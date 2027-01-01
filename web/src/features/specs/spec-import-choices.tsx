@@ -1,0 +1,91 @@
+import { useQuery } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
+import { ArrowRight } from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import { QueryGate } from '@/components/query-gate'
+import { normalizeVmConfig } from '@/features/vm/machine-spec'
+import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
+import { databaseCountForOs } from './custom-spec-model'
+
+export function SpecImportChoices() {
+  const options = useQuery({
+    ...vmCreateOptionsQueryOptions(),
+    refetchOnMount: 'always',
+  })
+  const cfg = normalizeVmConfig(options.data?.vm)
+  const count = databaseCountForOs(options.data?.computer_database, 'linux')
+  const choices = [
+    {
+      id: 'default',
+      name: '已保存的默认设置',
+      detail: `${cfg.default_platform === 'openai' ? 'GPT · 宿主机' : `Claude · ${cfg.default_runtime === 'kvm' ? '虚拟机' : '容器'}`} · ${cfg.default_locale}`,
+    },
+    ...(count
+      ? [
+          {
+            id: 'user_db',
+            name: '共享真机数据库',
+            detail: `Claude · 本机 · 从 ${count} 条 Linux 模板中选取`,
+          },
+        ]
+      : []),
+    ...(options.data?.custom_specs ?? [])
+      .filter((s) => s.os === 'linux')
+      .map((s) => ({
+        id: s.id,
+        name: s.name,
+        detail: 'Claude · 本机 · Linux 自定义规格',
+      })),
+  ]
+  return (
+    <section
+      className='max-w-6xl space-y-3'
+      aria-labelledby='spec-import-title'
+    >
+      <div className='space-y-1'>
+        <h2 id='spec-import-title' className='text-sm font-semibold'>
+          选择规格，带去导入
+        </h2>
+        <p className='text-sm text-muted-foreground'>
+          按步骤建槽和快捷建槽都可选用。带去导入只预填本次新建，不修改全局设置。
+        </p>
+        <p className='text-xs text-muted-foreground'>
+          Codex 和 ChatGPT 批量只沿用默认区域与语言。Gemini 使用独立宿主环境。
+        </p>
+      </div>
+      <QueryGate
+        loading={options.isPending}
+        error={options.error}
+        onRetry={() => void options.refetch()}
+      >
+        <ul className='max-h-72 divide-y overflow-auto rounded-lg border bg-card'>
+          {choices.map(({ id, name, detail }) => (
+            <li
+              key={id}
+              className='flex flex-wrap items-center justify-between gap-3 p-3'
+            >
+              <div className='min-w-0 flex-1 basis-44 space-y-1 text-start'>
+                <h3 className='text-sm font-medium wrap-anywhere'>{name}</h3>
+                <p className='text-xs text-muted-foreground'>{detail}</p>
+              </div>
+              <Button
+                asChild
+                variant={id === 'default' ? 'default' : 'outline'}
+                className='max-sm:min-h-11'
+              >
+                <Link
+                  to='/import'
+                  search={{ tab: 'onboard', spec: id }}
+                  aria-label={`带去导入，${name}`}
+                >
+                  带去导入
+                  <ArrowRight aria-hidden='true' />
+                </Link>
+              </Button>
+            </li>
+          ))}
+        </ul>
+      </QueryGate>
+    </section>
+  )
+}
