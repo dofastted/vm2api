@@ -2053,9 +2053,9 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
     };
 
     GeminiPlane {
+        host: panel.host_api(),
         panel,
         host_client,
-        host,
         prefs,
         kv: kv_pg,
         owners_cache,
@@ -2864,6 +2864,74 @@ mod tests {
         assert_eq!(hidden["data"]["pagination"]["total"], 0);
         let (_, all) = resp_json(get_proxies(&app, admin_auth(), "").await).await;
         assert_eq!(all["data"]["proxies"][1]["bound_vm_id"], "foreign-vm");
+    }
+
+    async fn check_slow_proxy_inventory(delay_ms: u64) {
+        struct DelayedList(Duration, AtomicUsize);
+        #[async_trait]
+        impl HostApi for DelayedList {
+            async fn call(&self, op: &str, _: Value) -> Result<Value, PanelError> {
+                assert_eq!(op, "list");
+                self.1.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(self.0).await;
+                Ok(json!({"environments":[{"id":"active","proxy_id":"px-used"}]}))
+            }
+        }
+        let host = Arc::new(DelayedList(
+            Duration::from_millis(delay_ms),
+            AtomicUsize::new(0),
+        ));
+        let (svc, _) = make_proxy_service(vec![
+            proxy_row_for_list("px-used"),
+            proxy_row_for_list("px-free"),
+        ]);
+        svc.ctl
+            .lock()
+            .await
+            .pool
+            .update_config(&JsObject::new().with("bind_limit", 1.0))
+            .unwrap();
+        let panel = Arc::new(GeminiPanel::new(GeminiPanelDeps::new(
+            host.clone(),
+            Arc::new(StubMaintenance),
+        )));
+        let app = proxy_list_app(svc, panel);
+        let start = tokio::time::Instant::now();
+        for at in [0, 60, delay_ms + 5, delay_ms + 100, delay_ms + 500] {
+            tokio::time::sleep_until(start + Duration::from_millis(at)).await;
+            let opened = tokio::time::Instant::now();
+            let (status, body) = resp_json(get_proxies(&app, admin_auth(), "").await).await;
+            assert_eq!(status, http::StatusCode::OK);
+            assert!(opened.elapsed() <= Duration::from_millis(55));
+            let rows = &body["data"]["proxies"];
+            assert_eq!(rows[0]["eligibility"]["claude"]["selectable"], true);
+            if at < delay_ms {
+                assert_eq!(rows[0]["seats"]["gemini"]["used"], Value::Null);
+                assert_eq!(rows[1]["eligibility"]["gemini"]["selectable"], false);
+                continue;
+            }
+            assert_eq!(
+                rows[0]["seats"]["gemini"]["used"], 1,
+                "delay={delay_ms} at={at}"
+            );
+            assert_eq!(rows[0]["eligibility"]["gemini"]["selectable"], false);
+            assert_eq!(rows[1]["seats"]["gemini"]["used"], 0);
+            assert_eq!(
+                rows[1]["eligibility"]["gemini"],
+                json!({"selectable":true,"reason":null})
+            );
+        }
+        assert_eq!(host.1.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_list_retains_150ms_inventory() {
+        check_slow_proxy_inventory(150).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_list_retains_450ms_inventory() {
+        check_slow_proxy_inventory(450).await;
     }
 
     #[tokio::test(start_paused = true)]

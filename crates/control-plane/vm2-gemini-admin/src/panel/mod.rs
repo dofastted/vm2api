@@ -242,7 +242,7 @@ pub struct GeminiPanel {
     inventory_observer: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     inventory_cpu: Arc<tokio::sync::Semaphore>,
     seat_selection: tokio::sync::Mutex<()>,
-    proxy_inventory: tokio::sync::Mutex<Option<proxy::ProxyInventory>>,
+    proxy_inventory: Arc<proxy::ProxyInventory>,
     pending_seats: Mutex<Vec<Arc<proxy::PendingSeat>>>,
     pub(crate) test_runs: Arc<crate::testchat::TestRuns>,
     pub(crate) usage_probe: Mutex<Option<Arc<crate::usage_probe::UsageProbeMonitor>>>,
@@ -261,8 +261,10 @@ impl GeminiPanel {
         self.test_runs.set_leader(leader)
     }
 
-    pub fn new(deps: GeminiPanelDeps) -> Self {
+    pub fn new(mut deps: GeminiPanelDeps) -> Self {
         let clock = deps.clock.clone();
+        let proxy_inventory = Arc::new(proxy::ProxyInventory::new(deps.host.clone()));
+        deps.host = proxy_inventory.clone();
         let host_sync = Arc::new(crate::gemini_host::host_sync::HostSync::new(
             Arc::clone(&deps.maintenance),
             deps.official_release.clone(),
@@ -279,7 +281,7 @@ impl GeminiPanel {
             inventory_cpu: Arc::new(tokio::sync::Semaphore::new(2)),
             usage_probe: Mutex::new(None),
             seat_selection: tokio::sync::Mutex::new(()),
-            proxy_inventory: Default::default(),
+            proxy_inventory,
             pending_seats: Mutex::new(Vec::new()),
             test_runs: Arc::new(crate::testchat::TestRuns::new(clock)),
             onboarding: Arc::default(),
@@ -293,6 +295,10 @@ impl GeminiPanel {
 
     pub fn now(&self) -> i64 {
         (self.deps.clock)()
+    }
+
+    pub fn host_api(&self) -> Arc<dyn HostApi> {
+        self.deps.host.clone()
     }
 
     pub fn attach_usage_probe(self: &Arc<Self>) -> Arc<crate::usage_probe::UsageProbeMonitor> {
