@@ -4,6 +4,7 @@ import type { ScheduleState, Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { expiresAtToMs } from '@/lib/fable-status'
+import { slotActionLabel } from '@/lib/vm-kind'
 import {
   availabilityStateOf,
   isRestrictedSchedule,
@@ -16,6 +17,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { usePanelCapabilities } from '@/features/auth/capabilities'
 import {
   GEMINI_INVENTORY_KEY,
@@ -36,6 +38,7 @@ export function vmSchedulableProps(vm: Vm) {
   const scheduleState: ScheduleState | undefined = vm.schedule_state
   return {
     vmId: vm.id,
+    targetLabel: slotActionLabel(vm),
     isGemini: Boolean(vm.gemini),
     disabled:
       Boolean(vm.siwc) ||
@@ -57,6 +60,7 @@ export function vmSchedulableProps(vm: Vm) {
 
 export function SchedulableSwitch({
   vmId,
+  targetLabel = vmId,
   isGemini = false,
   disabled = false,
   schedulable,
@@ -69,6 +73,7 @@ export function SchedulableSwitch({
   readOnly: readOnlyProp,
 }: {
   vmId: string
+  targetLabel?: string
   isGemini?: boolean
   disabled?: boolean
   schedulable: boolean
@@ -86,6 +91,7 @@ export function SchedulableSwitch({
   const qc = useQueryClient()
   const restricted = restrictedProp ?? scheduleState === 'restricted'
   const [optimistic, setOptimistic] = useState<boolean | null>(null)
+  const [pauseId, setPauseId] = useState<string | null>(null)
   const checked = optimistic ?? schedulable
   const mutation = useMutation({
     meta: { vmWrite: true },
@@ -153,9 +159,25 @@ export function SchedulableSwitch({
           <Switch
             checked={checked}
             disabled={disabled || mutation.isPending}
-            onCheckedChange={(next) => mutation.mutate(next)}
+            onCheckedChange={(next) =>
+              next ? mutation.mutate(true) : setPauseId(vmId)
+            }
             aria-label={tooltip}
           />
+          {pauseId === vmId && (
+            <ConfirmDialog
+              open
+              onOpenChange={() => setPauseId(null)}
+              title='暂停调度'
+              desc={`确认暂停 ${targetLabel} 的调度？该槽将不再接收新请求。`}
+              confirmText='暂停调度'
+              disabled={disabled || mutation.isPending || !checked}
+              handleConfirm={() => {
+                setPauseId(null)
+                mutation.mutate(false)
+              }}
+            />
+          )}
         </span>
       </TooltipTrigger>
       <TooltipContent>{tooltip}</TooltipContent>

@@ -44,7 +44,11 @@ export function ActiveFiltersDisplay({
     chips.push({
       key: 'vmId',
       label: '虚拟机',
-      value: matchedVm?.code || matchedVm?.name || filters.vmId,
+      value:
+        matchedVm?.displayCode ||
+        matchedVm?.code ||
+        matchedVm?.name ||
+        filters.vmId,
     })
   }
   if (filters.sessionId)

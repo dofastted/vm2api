@@ -3,6 +3,18 @@ export type BadgeToneMeta = {
   cls: string
 }
 
+export function lifecycleSlotLabel(row: {
+  slot_code?: string | null
+  display_slot_code?: string | null
+  slot_id?: string | null
+}) {
+  const current = row.display_slot_code
+  const original = row.slot_code
+  if (current && original && current !== original)
+    return `${current} · 原号 ${original}`
+  return current || original || row.slot_id || '—'
+}
+
 export const LIFECYCLE_STATUS_META: Record<string, BadgeToneMeta> = {
   active: {
     label: '使用中',

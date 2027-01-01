@@ -80,6 +80,7 @@ import {
   type ListViewFilters,
   type VmListMode,
 } from './list-view-state'
+import { SlotNumberNotice, SlotNumbers } from './slot-number'
 import { useVmSlots, useVmSortRevision } from './use-vm-slots'
 import { useVmBatch, VmBatchToolbar } from './vm-batch'
 import { VmBriefList, type SlotExtraRender } from './vm-brief-list'
@@ -456,7 +457,7 @@ export function VmListPage({
   const summary = VmSummary ? (
     <VmSummary vms={scoped} list={vmsQ.data} />
   ) : undefined
-  return (
+  const content = (
     <Main
       fluid
       fixed={isTable}
@@ -562,6 +563,7 @@ export function VmListPage({
           </div>
         ) : null}
       </header>
+      <SlotNumberNotice vms={slots} />
       <QueryGate
         loading={
           kind === 'gemini'
@@ -917,5 +919,10 @@ export function VmListPage({
         ? null
         : renderVmListDialogs({ dialogs, batch, vms, showSlotCode })}
     </Main>
+  )
+  return (
+    <SlotNumbers vms={list} query={q}>
+      {content}
+    </SlotNumbers>
   )
 }

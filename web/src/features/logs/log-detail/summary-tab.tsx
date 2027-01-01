@@ -833,7 +833,11 @@ export function SummaryTab({
   const committedFailure = isCommittedFailure(row.statusCode, row.finalState)
   const success = !committedFailure && isSuccessStatus(row.statusCode)
   const slotCode =
-    row.vmCode || row.vmId || row.vmName || row.providerChain?.length
+    row.displayVmCode ||
+    row.vmCode ||
+    row.vmId ||
+    row.vmName ||
+    row.providerChain?.length
       ? finalProviderName(row)
       : null
   const clientSession = clientSessionLabel(row)
@@ -1127,6 +1131,13 @@ export function SummaryTab({
                   )}
                 </span>
               ) : null}
+              {row.displayVmCode === slotCode &&
+                row.vmCode &&
+                row.vmCode !== slotCode && (
+                  <span>
+                    原号 {row.vmCode} · {row.vmId}
+                  </span>
+                )}
               {slotEmail && slotEmail !== slotCode ? (
                 <span
                   className='max-w-full min-w-0 break-all sm:truncate'

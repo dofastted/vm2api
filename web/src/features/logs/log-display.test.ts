@@ -698,6 +698,31 @@ describe('in-flight log helpers and stable row key', () => {
   })
 
   it('prefers vmCode in log display helpers, strips double gemini prefix, and classifies provider dots', () => {
+    const row = {
+      vmId: 'vm-70',
+      vmCode: 'vm-a-19',
+      displayVmCode: 'vm-a-70',
+    } as UsageLogRow
+    expect(slotCodeFromLog(row)).toBe('vm-a-70')
+    expect(liveProviderName(row)).toBe('vm-a-70')
+    expect(
+      finalProviderName({
+        ...row,
+        providerChain: [attempt({ ...row, downstreamCommitted: true })],
+      })
+    ).toBe('vm-a-70')
+    expect(
+      liveProviderName({
+        ...row,
+        _live: { vm_id: 'vm-19', vm_code: 'vm-a-07', displayVmCode: 'vm-a-19' },
+      } as UsageLogRow)
+    ).toBe('vm-a-19')
+    expect(
+      liveProviderName({
+        ...row,
+        _live: { vm_id: 'vm-19', vm_code: 'vm-a-07' },
+      } as UsageLogRow)
+    ).toBe('vm-a-07')
     expect(
       slotCodeFromLog({
         vmCode: 'g-01',

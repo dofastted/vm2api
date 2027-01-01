@@ -11,12 +11,7 @@ import { fmtNum, fmtUsd } from '@/lib/format'
 import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
 import { fmtHealthPct, healthSummary } from '@/lib/vm-health'
-import {
-  slotCodeOf,
-  slotDisplayTitle,
-  slotListName,
-  slotListTip,
-} from '@/lib/vm-kind'
+import { slotCodeOf, slotDisplayTitle, slotListTip } from '@/lib/vm-kind'
 import { seatTitle, vmManuallyOff, vmSessionOccupancy } from '@/lib/vm-status'
 import { vmTodayStats } from '@/lib/vm-usage'
 import { useIsMobile } from '@/hooks/use-mobile'
@@ -32,6 +27,7 @@ import { ActiveVmBadge } from './active-vm-badge'
 import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { degradationKey } from './openai-degradation-state'
 import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
+import { SlotListLabel } from './slot-number'
 import { SubscriptionExpiryBadge } from './subscription-expiry-badge'
 import { PlatformMark, SlotCodeBadge } from './vm-account-identity'
 import { VmActionMenu } from './vm-action-menu'
@@ -158,7 +154,7 @@ const BriefRow = memo(function BriefRow({
             title={slotListTip(vm)}
             onClick={() => onOpen(vm)}
           >
-            {slotListName(vm)}
+            <SlotListLabel vm={vm} />
           </button>
           <TierBadge vm={vm} />
           <KernelTag vm={vm} />

@@ -182,22 +182,41 @@ function slotNumber(value: string): number | null {
   return parseVmNum(value)
 }
 
+type DisplayNumber = Pick<Vm, 'display_slot_code' | 'display_slot_seq'>
+
+function displayNumber(vm: DisplayNumber) {
+  const seq = vm.display_slot_seq
+  const code = vm.display_slot_code?.trim()
+  return code &&
+    typeof seq === 'number' &&
+    Number.isSafeInteger(seq) &&
+    seq > 0 &&
+    parseSlotCode(code)?.seq === seq
+    ? { code, seq }
+    : null
+}
+
 export function slotCodeOf(
-  vm?: Pick<
-    Vm,
-    | 'id'
-    | 'name'
-    | 'slot_code'
-    | 'slot_seq'
-    | 'gemini'
-    | 'platform'
-    | 'family'
-    | 'codex_kernel'
-    | 'inference_engine'
-    | 'runtime'
-  > | null
+  vm?:
+    | (Pick<
+        Vm,
+        | 'id'
+        | 'name'
+        | 'slot_code'
+        | 'slot_seq'
+        | 'gemini'
+        | 'platform'
+        | 'family'
+        | 'codex_kernel'
+        | 'inference_engine'
+        | 'runtime'
+      > &
+        DisplayNumber)
+    | null
 ): string {
   if (!vm) return ''
+  const display = !vm.gemini && displayNumber(vm)
+  if (display) return display.code
   const direct = String(vm.slot_code || vm.gemini?.slot_code || '').trim()
   if (direct) return direct
   const seq =
@@ -231,9 +250,14 @@ export function slotCodeOf(
 }
 
 export function slotSeqOf(
-  vm?: Pick<Vm, 'id' | 'name' | 'slot_code' | 'slot_seq' | 'gemini'> | null
+  vm?:
+    | (Pick<Vm, 'id' | 'name' | 'slot_code' | 'slot_seq' | 'gemini'> &
+        DisplayNumber)
+    | null
 ): number | null {
   if (!vm) return null
+  const display = !vm.gemini && displayNumber(vm)
+  if (display) return display.seq
   if (
     typeof vm.slot_seq === 'number' &&
     Number.isFinite(vm.slot_seq) &&
@@ -271,9 +295,10 @@ export function compareSlotOrder(a: Vm, b: Vm): number {
   const ca = slotCodeOf(a)
   const cb = slotCodeOf(b)
   if (ca !== cb) return ca.localeCompare(cb, undefined, { numeric: true })
-  return String(a.id || '').localeCompare(String(b.id || ''), undefined, {
-    numeric: true,
-  })
+  return (
+    a.id.localeCompare(b.id, undefined, { numeric: true }) ||
+    a.id.localeCompare(b.id)
+  )
 }
 
 export function slotRawEmail(
@@ -368,8 +393,26 @@ export function slotListName(vm: Vm): string {
 }
 
 export function slotListTip(vm: Vm): string {
-  const parts = [slotCodeOf(vm), slotRawEmail(vm), slotCustomName(vm), vm.id]
+  const parts = [
+    slotCodeOf(vm),
+    originalSlotLabel(vm),
+    slotRawEmail(vm),
+    slotCustomName(vm),
+    vm.id,
+  ]
   return Array.from(new Set(parts.filter(Boolean))).join(' · ')
+}
+
+export function originalSlotLabel(vm: Vm): string {
+  return vm.slot_code && vm.slot_code !== slotCodeOf(vm)
+    ? `原号 ${vm.slot_code}`
+    : ''
+}
+
+export function slotActionLabel(vm: Vm): string {
+  return [
+    ...new Set([slotCodeOf(vm), slotCustomName(vm), vm.id].filter(Boolean)),
+  ].join(' · ')
 }
 
 export function isGptCatalogId(id: string, family?: string) {

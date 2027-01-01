@@ -23,6 +23,7 @@ import {
   lifecycleEventTypeMeta,
   lifecycleGeminiEnvId,
   lifecycleProviderKind,
+  lifecycleSlotLabel,
   lifecycleVmRouteId,
 } from './labels'
 import {
@@ -91,9 +92,7 @@ function EventTimelineItem({ event }: { event: CredentialLifecycleEvent }) {
       <div className='mt-1 flex flex-wrap items-center gap-x-2 text-[11px] text-muted-foreground'>
         <span>操作人：{lifecycleActorLabel(event.actor)}</span>
         {event.slot_code || event.slot_id ? (
-          <span className='font-mono'>
-            槽位：{event.slot_code || event.slot_id}
-          </span>
+          <span className='font-mono'>槽位：{lifecycleSlotLabel(event)}</span>
         ) : null}
       </div>
     </li>
@@ -160,7 +159,7 @@ export function LifecycleDetailSheet({
             ) : null}
             {record?.slot_code || record?.slot_id ? (
               <span className='rounded border border-border/70 bg-muted/60 px-1.5 py-0.5 font-mono text-xs text-muted-foreground'>
-                {record.slot_code || record.slot_id}
+                {lifecycleSlotLabel(record)}
               </span>
             ) : null}
             <SheetTitle className='truncate text-base'>

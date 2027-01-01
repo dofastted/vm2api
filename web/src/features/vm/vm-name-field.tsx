@@ -1,6 +1,11 @@
 import { useEffect, useState } from 'react'
 import type { Vm } from '@/types/panel-vm'
-import { isAutoSlotName, slotCodeOf, slotCustomName } from '@/lib/vm-kind'
+import {
+  isAutoSlotName,
+  originalSlotLabel,
+  slotCodeOf,
+  slotCustomName,
+} from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -16,6 +21,7 @@ type VmNameFieldProps = {
 
 export function VmNameField({ vm, canEdit, saving, onSave }: VmNameFieldProps) {
   const code = slotCodeOf(vm)
+  const original = originalSlotLabel(vm)
   const custom = slotCustomName(vm)
   const current =
     custom || (isAutoSlotName(vm.name) ? '' : String(vm.name || '').trim())
@@ -36,6 +42,7 @@ export function VmNameField({ vm, canEdit, saving, onSave }: VmNameFieldProps) {
             <span className='font-mono text-xs text-foreground'>{code}</span>
           </span>
         ) : null}
+        {original && <span>{original}</span>}
         <span>
           自定义名称 <span className='font-medium'>{current || '—'}</span>
         </span>
@@ -57,7 +64,7 @@ export function VmNameField({ vm, canEdit, saving, onSave }: VmNameFieldProps) {
           if (next) {
             onSave(next)
           } else if (canClearToCode) {
-            onSave(code)
+            onSave(vm.slot_code || vm.id)
           }
         }}
       >
@@ -90,7 +97,10 @@ export function VmNameField({ vm, canEdit, saving, onSave }: VmNameFieldProps) {
           保存名称
         </Button>
       </form>
-      <p className='text-xs text-muted-foreground'>名称只用于面板显示。</p>
+      <p className='text-xs text-muted-foreground'>
+        {original && `现号 ${code} · ${original} · ID ${vm.id}。`}
+        名称只用于面板显示。
+      </p>
       {tooLong ? (
         <p className='text-xs text-[color:var(--status-bad)]'>
           名称最长 {VM_DISPLAY_NAME_MAX} 个字符

@@ -27,7 +27,6 @@ import {
   slotCodeOf,
   slotCustomName,
   slotDisplayTitle,
-  slotListName,
   slotListTip,
   slotProviderOrder,
   slotRawEmail,
@@ -83,6 +82,7 @@ import {
 import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { degradationReason } from './openai-degradation-tooltip'
 import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
+import { SlotListLabel } from './slot-number'
 import { SubscriptionExpiryBadge } from './subscription-expiry-badge'
 import { PlatformMark, SlotCodeBadge } from './vm-account-identity'
 import { VmActionMenu } from './vm-action-menu'
@@ -192,7 +192,7 @@ const SORT_VALUE = {
   /** 先分厂牌再按序号，和「编号顺序」一致。 */
   code: (r: RowData) => {
     const seq = slotSeqOf(r.vm)
-    return seq == null ? null : slotProviderOrder(r.vm) * 1e9 + seq
+    return seq == null ? null : slotProviderOrder(r.vm) * 2 ** 31 + seq
   },
   name: (r: RowData) => slotDisplayTitle(r.vm).toLowerCase(),
   health: (r: RowData) => r.health,
@@ -397,7 +397,7 @@ function IdentityCell({
           title={slotListTip(vm)}
           onClick={() => onOpen(vm)}
         >
-          {slotListName(vm)}
+          <SlotListLabel vm={vm} />
         </button>
         <div className='sub'>
           <TierBadge vm={vm} />

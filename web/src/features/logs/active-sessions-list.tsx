@@ -75,8 +75,13 @@ function SessionListItem({
     !inProgress && session.lastStatus != null && session.lastStatus >= 400
   const StatusIcon = inProgress ? Loader2 : failed ? XCircle : CheckCircle
   const slotCode =
-    session.vmCode || session.vmName || session.vmId || session.providerName
+    session.displayVmCode ||
+    session.vmCode ||
+    session.vmName ||
+    session.vmId ||
+    session.providerName
       ? slotCodeFromLog({
+          displayVmCode: session.displayVmCode,
           vmCode: session.vmCode,
           vmId: session.vmId,
           vmName: session.vmName,
@@ -135,6 +140,9 @@ function SessionListItem({
                 title={
                   [
                     slotCode,
+                    session.vmCode && session.vmCode !== slotCode
+                      ? `原号 ${session.vmCode}`
+                      : null,
                     session.vmEmail || session.providerName,
                     session.vmId,
                   ]

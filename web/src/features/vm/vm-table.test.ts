@@ -13,6 +13,33 @@ function vm(over: Partial<Vm> = {}): Vm {
 }
 
 describe('filterVms fleet chips', () => {
+  it('同时列出原号和现号，默认按现号定位，旧接口仍按原号', () => {
+    const a = vm({
+      id: 'vm-70',
+      slot_seq: 19,
+      slot_code: 'vm-a-19',
+      display_slot_code: 'vm-a-70',
+      display_slot_seq: 70,
+    })
+    const b = vm({
+      id: 'vm-19',
+      slot_seq: 71,
+      slot_code: 'vm-a-71',
+      display_slot_code: 'vm-a-19',
+      display_slot_seq: 19,
+    })
+    const find = (items: Vm[]) =>
+      sortVms(filterVms(items, 'VM-A-19', 'all'), 'slot', 'asc').map(
+        (v) => v.id
+      )
+    expect(find([a, b])).toEqual(['vm-19', 'vm-70'])
+    expect(find([a])).toEqual(['vm-70'])
+    expect(find([b])).toEqual(['vm-19'])
+    expect(
+      find([vm({ id: 'vm-70', slot_seq: 19, slot_code: 'vm-a-19' })])
+    ).toEqual(['vm-70'])
+  })
+
   it('sorts total spend key by lifetime cost', () => {
     const high = vm({
       id: 'high',
