@@ -42,10 +42,17 @@ export function AboutPane() {
   })
   const changelog = useQuery(changelogQueryOptions())
   const [confirmOpen, setConfirmOpen] = useState(false)
+  const [forceOpen, setForceOpen] = useState(false)
   const data = version.data
   const maintenance = data?.maintenance
   const automatic = maintenance?.mode === 'upgrade'
   const manual = maintenance?.mode === 'manual'
+  const canForce =
+    automatic &&
+    data?.upgrade?.state !== 'running' &&
+    (data?.upgrade?.state === 'failed' ||
+      data?.upgrade?.state === 'succeeded' ||
+      maintenance.lease_expired)
   const updateRunning = !!upgradeTarget || data?.upgrade?.state === 'running'
   const restartingDuringUpgrade =
     updateRunning &&
@@ -82,16 +89,22 @@ export function AboutPane() {
   })
 
   const toggle = useMutation({
-    mutationFn: () =>
+    mutationFn: (action: 'enable' | 'disable' | 'force_resume') =>
       api<Pick<ReleaseStatus, 'maintenance'>>('/api/panel/update', {
         method: 'POST',
         body: JSON.stringify({
           confirm: true,
-          maintenance: manual ? 'disable' : 'enable',
+          maintenance: action,
+          force_confirm: action === 'force_resume',
           message: notice,
         }),
       }),
-    onSuccess: (result) => {
+    onSuccess: (result, action) => {
+      if (action === 'force_resume') {
+        setForceOpen(false)
+        setUpgradeTarget(null)
+        toast.success('已强制恢复放行')
+      }
       qc.setQueryData<ReleaseStatus>(
         versionQueryOptions().queryKey,
         (prev) => prev && { ...prev, maintenance: result.maintenance }
@@ -302,26 +315,35 @@ export function AboutPane() {
                 </p>
                 <Button
                   size='sm'
-                  variant='outline'
+                  variant={canForce ? 'destructive' : 'outline'}
                   loading={toggle.isPending}
                   disabled={
-                    automatic ||
-                    updateRunning ||
+                    (automatic ? !canForce : updateRunning) ||
                     toggle.isPending ||
                     upgrade.isPending
                   }
-                  onClick={() => toggle.mutate()}
+                  onClick={() =>
+                    canForce
+                      ? setForceOpen(true)
+                      : toggle.mutate(manual ? 'disable' : 'enable')
+                  }
                 >
-                  {manual ? '恢复放行' : '开启维护'}
+                  {canForce
+                    ? '强制恢复放行'
+                    : automatic
+                      ? '升级维护中'
+                      : manual
+                        ? '恢复放行'
+                        : '开启维护'}
                 </Button>
               </div>
               {maintenance.timed_out ? (
                 <p role='alert' className='text-destructive'>
                   排空超时，升级已取消，已恢复放行。
                 </p>
-              ) : automatic && data.upgrade?.state === 'failed' ? (
+              ) : canForce ? (
                 <p role='alert' className='text-destructive'>
-                  升级或回退未完成验证，仍在维护。请立即检查更新日志和槽位健康状态。
+                  自动验证尚未通过。请先检查升级日志、运行版本和槽位健康状态，再决定是否恢复放行。
                 </p>
               ) : null}
               {maintenance.busy_slots.length > 0 ? (
@@ -426,6 +448,18 @@ export function AboutPane() {
         </CardContent>
       </Card>
 
+      {canForce && (
+        <ConfirmDialog
+          open={forceOpen}
+          onOpenChange={setForceOpen}
+          title='强制恢复放行？'
+          desc='此操作会清除维护记录并立即接受新模型请求。版本或槽位仍有异常时，请求可能失败。请确认已人工检查服务状态。'
+          confirmText='确认强制恢复'
+          destructive
+          isLoading={toggle.isPending}
+          handleConfirm={() => toggle.mutate('force_resume')}
+        />
+      )}
       <ConfirmDialog
         open={confirmOpen}
         onOpenChange={setConfirmOpen}

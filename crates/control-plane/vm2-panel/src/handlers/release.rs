@@ -452,6 +452,7 @@ async fn changelog(State(state): State<PanelState>) -> Response {
 async fn update(
     State(state): State<PanelState>,
     gate: Option<Extension<Arc<dyn UpgradeMaintenance>>>,
+    auth: Option<Extension<crate::auth::AuthContext>>,
     body: Body,
 ) -> Response {
     let Some(r) = release_deps(&state) else {
@@ -489,6 +490,27 @@ async fn update(
                 "请确认维护操作",
                 None,
             );
+        }
+        if b["maintenance"] == "force_resume" {
+            if !auth.is_some_and(|Extension(ctx)| {
+                matches!(
+                    ctx.kind,
+                    crate::auth::AuthKind::Session | crate::auth::AuthKind::Master
+                ) && ctx.identity().role == crate::acl::PanelRole::Admin
+            }) {
+                return fail(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "仅管理员可强制恢复放行",
+                    None,
+                );
+            }
+            b["helper_state"] = r
+                .source
+                .upgrade_status()
+                .await
+                .and_then(|v| v.get("state").cloned())
+                .unwrap_or(Value::Null);
         }
         b["previous"] = json!(format!("v{}", r.running_version));
         if let Err(message) = gate

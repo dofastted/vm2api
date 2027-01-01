@@ -105,6 +105,31 @@ function renderStatus(
 }
 
 describe('release check display', () => {
+  it('offers a confirmed force release only for an ended helper or an expired orphan', () => {
+    const maintenance = {
+      mode: 'upgrade' as const,
+      in_flight: 0,
+      busy_slots: [],
+      timed_out: false,
+      message: '维护中',
+      lease_expired: true,
+    }
+    const upgrade = {
+      state: 'running' as const,
+      target: 'v1.3.180',
+      exit_code: null,
+      log_command: '',
+    }
+    expect(renderStatus({ maintenance, upgrade })).not.toContain('强制恢复放行')
+    expect(
+      renderStatus({ maintenance: { ...maintenance, lease_expired: false } })
+    ).not.toContain('强制恢复放行')
+    expect(
+      renderStatus({ maintenance, upgrade: { ...upgrade, state: 'failed' } })
+    ).toContain('强制恢复放行')
+    expect(renderStatus({ maintenance })).toContain('强制恢复放行')
+  })
+
   it('shows the current drain count, busy slots and the manual maintenance action', () => {
     const html = renderStatus({
       maintenance: {

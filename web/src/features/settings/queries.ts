@@ -45,6 +45,7 @@ export type ReleaseStatus = {
   message?: string
   maintenance?: {
     mode: 'off' | 'manual' | 'upgrade'
+    lease_expired?: boolean
     in_flight: number
     busy_slots: string[]
     timed_out: boolean

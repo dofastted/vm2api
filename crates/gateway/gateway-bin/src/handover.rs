@@ -1168,6 +1168,83 @@ mod tests {
     use std::future::Future;
     use std::task::{Context, Poll, Waker};
 
+    fn maintenance_fixture(dir: &std::path::Path) -> maintenance::Maintenance {
+        maintenance::Maintenance::open(
+            dir,
+            Arc::new(SchedulerEngine::new(Default::default())),
+            Arc::new(crate::RouteOwnership::embedded_default()),
+            false,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn maintenance_corrupt_record_does_not_prevent_startup() {
+        use vm2_panel::handlers::release::UpgradeMaintenance;
+        let dir = std::env::temp_dir().join(format!("corrupt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        for bytes in ["", "{", "{}"] {
+            std::fs::write(dir.join("panel-upgrade.json"), bytes).unwrap();
+            let gate = maintenance_fixture(&dir);
+            assert!(gate.admit().is_err());
+            assert_eq!(gate.status()["lease_expired"], true);
+            gate.command("force_resume", &serde_json::json!({"force_confirm":true}))
+                .await
+                .unwrap();
+            assert!(gate.admit().is_ok());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn maintenance_force_requires_confirmation_and_finished_helper_or_expiry() {
+        use serde_json::json;
+        use vm2_panel::handlers::release::UpgradeMaintenance;
+        let dir = std::env::temp_dir().join(format!("force-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let task = json!({"owner":"one", "previous":"v1.0.0", "target":"v1.0.1", "baseline":"[]"});
+        for helper in ["failed", "succeeded", "unknown"] {
+            maintenance_fixture(&dir)
+                .command("drain", &task)
+                .await
+                .unwrap();
+            let gate = maintenance_fixture(&dir);
+            let force =
+                |helper, confirmed| json!({"helper_state":helper, "force_confirm":confirmed});
+            assert!(
+                gate.command("force_resume", &force(helper, false))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                gate.command("force_resume", &force("running", true))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                gate.command("force_resume", &force("unknown", true))
+                    .await
+                    .is_err()
+            );
+            if helper == "unknown" {
+                tokio::time::advance(Duration::from_secs(1801)).await;
+                assert!(
+                    gate.command("force_resume", &force("running", true))
+                        .await
+                        .is_err()
+                );
+            }
+            assert!(gate.admit().is_err());
+            gate.command("force_resume", &force(helper, true))
+                .await
+                .unwrap();
+            assert!(!dir.join("panel-upgrade.json").exists());
+            assert!(gate.admit().is_ok());
+            assert!(maintenance_fixture(&dir).admit().is_ok());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn maintenance_cancels_on_timeout_persists_only_the_cutover_and_expires() {
         use serde_json::json;
@@ -1198,7 +1275,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(601)).await;
         assert!(gate.admit().is_ok());
         gate.command("drain", &task).await.unwrap();
-        let restarted = open(false);
+        let restarted = Arc::new(open(false));
         assert_eq!(restarted.status()["message"], "等待更新");
         assert!(restarted.admit().is_err());
         assert!(open(true).admit().is_ok());
@@ -1213,9 +1290,46 @@ mod tests {
         assert!(restarted.admit().is_err());
         restarted.command("resume", &task).await.unwrap();
         assert!(open(false).admit().is_ok());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let env = vm2_slot::env::SlotEnv::empty()
+            .with("PORT", &listener.local_addr().unwrap().port().to_string())
+            .with("KIN_RATE_REFILL", "1000");
+        let panel = axum::Router::new()
+            .route("/health", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/api/panel/version",
+                axum::routing::get(|| async { axum::Json(json!({"current_tag":"v1.0.0"})) }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, panel).await.unwrap() });
+        restarted.start_recovery(env.clone());
         restarted.command("drain", &task).await.unwrap();
+        assert!(restarted.admit().is_err());
         tokio::time::advance(Duration::from_secs(1801)).await;
+        tokio::time::resume();
+        let wait_for_release = |gate: Arc<maintenance::Maintenance>| async move {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while gate.admit().is_err() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        wait_for_release(restarted.clone()).await;
         assert!(restarted.admit().is_ok());
+        assert!(
+            !dir.join("panel-upgrade.json").exists(),
+            "expired record still on disk"
+        );
+        assert!(open(false).admit().is_ok());
+        let file = dir.join("panel-upgrade.json");
+        std::fs::write(&file, json!({"owner":"stale", "previous":"v1.0.0", "target":"v1.0.1", "baseline":"[]", "message":"", "expires":0}).to_string()).unwrap();
+        let expired = Arc::new(open(false));
+        assert!(expired.admit().is_err());
+        expired.start_recovery(env);
+        wait_for_release(expired).await;
+        assert!(!file.exists());
+        server.abort();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

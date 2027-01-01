@@ -13,8 +13,11 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::watch;
 use tokio::time::Instant;
 use vm2_panel::handlers::release::UpgradeMaintenance;
+use vm2_slot::env::SlotEnv;
 
 const DEFAULT_MESSAGE: &str = "系统正在升级，请 10 分钟后重试";
 const DRAIN: Duration = Duration::from_secs(120);
@@ -34,11 +37,17 @@ struct Lease {
 struct Admission {
     message: String,
     until: Option<Instant>,
+    lease_deadline: Option<Instant>,
     owner: Option<String>,
     timeout_slots: Option<Vec<String>>,
 }
 
 impl Admission {
+    fn lease_expired(&self) -> bool {
+        self.lease_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
     fn active(&mut self) -> bool {
         if self.until.is_some_and(|end| Instant::now() >= end) {
             self.until = None;
@@ -64,7 +73,7 @@ pub struct Maintenance {
     engine: Arc<SchedulerEngine>,
     routes: Arc<RouteOwnership>,
     bluegreen: bool,
-    recovery: Mutex<Option<Lease>>,
+    recovery: watch::Sender<Option<(Instant, Arc<Lease>)>>,
 }
 
 fn now() -> u64 {
@@ -89,16 +98,27 @@ impl Maintenance {
             requests: Arc::default(),
             admission: Mutex::default(),
             commands: tokio::sync::Mutex::default(),
-            recovery: Mutex::default(),
+            recovery: watch::channel(None).0,
         };
         if !bluegreen {
             match std::fs::read(&gate.file) {
                 Ok(bytes) => {
-                    let lease: Lease = serde_json::from_slice(&bytes)?;
                     let state = gate.admission.get_mut();
+                    let Ok(lease) = serde_json::from_slice::<Lease>(&bytes) else {
+                        tracing::error!(
+                            "invalid panel upgrade record; administrator confirmation required to restore model traffic"
+                        );
+                        state.owner = Some(String::new());
+                        state.lease_deadline = Some(Instant::now());
+                        return Ok(gate);
+                    };
+                    let deadline = Instant::now()
+                        + Duration::from_secs(lease.expires.saturating_sub(now())).min(RECOVERY);
                     state.message = lease.message.clone();
                     state.owner = Some(lease.owner.clone());
-                    *gate.recovery.get_mut() = Some(lease);
+                    state.lease_deadline = Some(deadline);
+                    gate.recovery
+                        .send_replace(Some((deadline, Arc::new(lease))));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
@@ -107,37 +127,49 @@ impl Maintenance {
         Ok(gate)
     }
 
-    pub fn wrap(self: Arc<Self>, router: Router) -> Router {
-        if let Some(lease) = self.recovery.lock().take() {
-            let gate = Arc::downgrade(&self);
-            tokio::spawn(async move {
-                let remaining =
-                    Duration::from_secs(lease.expires.saturating_sub(now())).min(RECOVERY);
-                tokio::time::sleep(remaining).await;
-                while let Some(gate) = gate.upgrade() {
-                    if gate.admission.lock().owner.as_ref() != Some(&lease.owner) {
-                        break;
+    pub fn start_recovery(self: &Arc<Self>, env: SlotEnv) {
+        let mut leases = self.recovery.subscribe();
+        let gate = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let current = leases.borrow_and_update().clone();
+                let verify = async {
+                    let Some((deadline, lease)) = current else {
+                        return std::future::pending().await;
+                    };
+                    tokio::time::sleep_until(deadline).await;
+                    loop {
+                        if crate::cli_ops::upgrade_probe::verify_recovery(
+                            &env,
+                            &lease.previous,
+                            &lease.target,
+                            &lease.baseline,
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            return lease;
+                        }
+                        tracing::warn!("upgrade recovery not verified; keeping maintenance active");
+                        tokio::time::sleep(Duration::from_secs(60)).await;
                     }
-                    if crate::cli_ops::upgrade_probe::verify_recovery(
-                        &crate::cli_ops::upgrade_probe::process_env(),
-                        &lease.previous,
-                        &lease.target,
-                        &lease.baseline,
-                    )
-                    .await
-                    .is_ok()
-                        && gate
-                            .command("resume", &json!({"owner":lease.owner}))
-                            .await
-                            .is_ok()
-                    {
-                        break;
+                };
+                tokio::select! {
+                    biased;
+                    changed = leases.changed() => if changed.is_err() { break; },
+                    lease = verify => {
+                        let Some(gate) = gate.upgrade() else { break; };
+                        if gate.command("resume", &json!({"owner":lease.owner})).await.is_err() {
+                            tracing::warn!("could not release verified upgrade maintenance");
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                        }
                     }
-                    tracing::warn!("upgrade recovery not verified; keeping maintenance active");
-                    tokio::time::sleep(Duration::from_secs(60)).await;
                 }
-            });
-        }
+            }
+        });
+    }
+
+    pub fn wrap(self: Arc<Self>, router: Router) -> Router {
         router.layer(axum::middleware::from_fn_with_state(self, ingress))
     }
 
@@ -231,7 +263,9 @@ impl Maintenance {
             .file
             .with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
         let result = async {
-            tokio::fs::write(&tmp, serde_json::to_vec(&lease)?).await?;
+            let mut file = tokio::fs::File::create_new(&tmp).await?;
+            file.write_all(&serde_json::to_vec(&lease)?).await?;
+            file.sync_all().await?;
             tokio::fs::rename(&tmp, &self.file).await
         }
         .await;
@@ -247,7 +281,11 @@ impl Maintenance {
             state.until = None;
             return Err("无法保存维护状态，升级已取消");
         }
-        state.until = Some(Instant::now() + RECOVERY);
+        let deadline = Instant::now() + RECOVERY;
+        state.until = None;
+        state.lease_deadline = Some(deadline);
+        self.recovery
+            .send_replace(Some((deadline, Arc::new(lease))));
         Ok(())
     }
 }
@@ -266,7 +304,7 @@ impl UpgradeMaintenance for Maintenance {
         };
         json!({"mode":mode, "message":state.message(), "in_flight":self.requests.count(),
             "busy_slots":state.timeout_slots.as_ref().unwrap_or(&busy), "timed_out":state.timeout_slots.is_some(),
-            "bluegreen":self.bluegreen})
+            "bluegreen":self.bluegreen, "lease_expired":state.lease_expired()})
     }
 
     async fn command(&self, action: &str, input: &Value) -> Result<(), &'static str> {
@@ -279,7 +317,10 @@ impl UpgradeMaintenance for Maintenance {
             .filter(|s| !s.is_empty() && s.len() <= 128);
         {
             let mut state = self.admission.lock();
-            if state.active() && state.owner.is_some() && action != "resume" {
+            if state.active()
+                && state.owner.is_some()
+                && !matches!(action, "resume" | "force_resume")
+            {
                 return Err("升级仍在验证，不能更改维护状态");
             }
             match action {
@@ -304,6 +345,14 @@ impl UpgradeMaintenance for Maintenance {
                     return Ok(());
                 }
                 "resume" if owner.is_some() && state.owner.as_deref() == owner => {}
+                "force_resume" if state.owner.is_some() && input["force_confirm"] == true => {
+                    match input["helper_state"].as_str() {
+                        Some("running") => return Err("升级助手仍在运行，不能强制恢复"),
+                        Some("failed" | "succeeded") => {}
+                        _ if state.lease_expired() => {}
+                        _ => return Err("升级助手状态未知，维护租约尚未到期"),
+                    }
+                }
                 "drain" if owner.is_some() => {}
                 _ => return Err("无效的维护操作或升级任务已失效"),
             }
@@ -311,12 +360,21 @@ impl UpgradeMaintenance for Maintenance {
         if action == "drain" {
             return self.drain(owner.ok_or("缺少任务标识")?, input).await;
         }
-        tokio::fs::remove_file(&self.file)
-            .await
-            .map_err(|_| "无法清除升级维护状态")?;
+        if let Err(error) = tokio::fs::remove_file(&self.file).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err("无法清除升级维护状态");
+        }
+        if action == "force_resume" {
+            tracing::warn!(
+                "administrator forced model traffic to resume without automatic upgrade verification"
+            );
+        }
         let mut state = self.admission.lock();
         state.owner = None;
         state.until = None;
+        state.lease_deadline = None;
+        self.recovery.send_replace(None);
         Ok(())
     }
 }

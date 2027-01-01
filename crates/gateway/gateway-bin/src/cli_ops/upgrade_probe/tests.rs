@@ -55,6 +55,15 @@ async fn serve(panel: Arc<Panel>) -> SlotEnv {
         .route(
             "/api/panel/vms/{id}",
             get(|Path(id): Path<String>| async move {
+                if matches!(id.as_str(), "vm-deleted" | "vm-unknown") {
+                    let code = if id == "vm-deleted" {
+                        "vm_not_found"
+                    } else {
+                        "not_found"
+                    };
+                    return (StatusCode::NOT_FOUND, Json(json!({"error":{"code":code}})))
+                        .into_response();
+                }
                 let kernel = match id.as_str() {
                     "vm-ok" => json!({ "rust_health": { "status": 200, "healthy": true } }),
                     "vm-codex" => json!({ "codex_health": { "status": 200 } }),
@@ -63,7 +72,7 @@ async fn serve(panel: Arc<Panel>) -> SlotEnv {
                     }
                     _ => Value::Null,
                 };
-                Json(json!({ "data": { "kernel": kernel } }))
+                Json(json!({ "data": { "kernel": kernel } })).into_response()
             }),
         )
         .with_state(panel);
@@ -73,6 +82,48 @@ async fn serve(panel: Arc<Panel>) -> SlotEnv {
         .with("KIN_RATE_REFILL", "1000");
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     env
+}
+
+#[tokio::test]
+async fn maintenance_recovery_skips_only_confirmed_deletions() {
+    let env = serve(Arc::new(Panel::default())).await;
+    let verify = |baseline| verify_recovery(&env, "v9.0.0", "v9.0.1", baseline);
+    for id in ["vm-unknown", "vm-down", "vm-off"] {
+        assert!(
+            verify_recovery(&env, "v9.0.0", "v9.0.1", &json!([id]).to_string())
+                .await
+                .is_err(),
+            "{id}"
+        );
+    }
+    assert!(
+        verify_recovery(&env, "v8.0.0", "v8.0.1", "[]")
+            .await
+            .is_err()
+    );
+    assert_eq!(verify(r#"["vm-deleted","vm-ok"]"#).await, Ok(()));
+    assert!(verify(r#"["vm-deleted","vm-down"]"#).await.is_err());
+    assert!(
+        probe(
+            &env,
+            Mode::Verify {
+                tag: "v9.0.0",
+                baseline: r#"["vm-deleted"]"#
+            }
+        )
+        .await
+        .is_err()
+    );
+    let running = serve(Arc::new(Panel {
+        upgrade: json!({"state":"running"}),
+        ..Panel::default()
+    }))
+    .await;
+    assert!(
+        verify_recovery(&running, "v9.0.0", "v9.0.1", "[]")
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -187,6 +238,32 @@ async fn maintenance_probe_uses_panel_auth_and_preserves_admin_and_health_routes
         Ok(None)
     );
     assert!(gate.admit().is_ok());
+    assert_eq!(probe(&env, drain).await, Ok(None));
+    let gateway = Gateway::new(&env).unwrap();
+    let force = json!({"maintenance":"force_resume","confirm":true,"force_confirm":true,"helper_state":"failed"});
+    let path = "/api/panel/update";
+    let timeout = Duration::from_secs(2);
+    assert!(matches!(
+        gateway.post(path, &force, timeout).await,
+        Err(ApiError::Refused { status: 409, .. })
+    ));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1801)).await;
+    tokio::time::resume();
+    assert!(gate.admit().is_err());
+    assert!(
+        gateway
+            .post(
+                path,
+                &json!({"maintenance":"force_resume","confirm":true}),
+                timeout
+            )
+            .await
+            .is_err()
+    );
+    assert!(gateway.post(path, &force, timeout).await.is_ok());
+    assert!(gate.admit().is_ok());
+    assert!(!dir.join("panel-upgrade.json").exists());
     server.abort();
     std::fs::remove_dir_all(dir).unwrap();
 }

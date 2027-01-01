@@ -263,6 +263,33 @@ maintenance() {
   docker exec "$CONTAINER" "$GATEWAY_CLI" upgrade-probe "$@"
 }
 
+resume_verified_target() {
+  rc=0
+  maintenance resume "$PREVIOUS_ID" || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    64)
+      help=$(maintenance --help) || return 1
+      case "$help" in
+        *'upgrade-probe resume'*) return 1 ;;
+        *'upgrade-probe verify'*) ;;
+        *) return 1 ;;
+      esac ;;
+    126|127) docker exec "$CONTAINER" test ! -x "$GATEWAY_CLI" || return 1 ;;
+    *) return 1 ;;
+  esac
+  docker exec "$CONTAINER" python3 -c '
+import json, os, pathlib, sys
+path = pathlib.Path(os.environ.get("KIN_DATA_DIR") or "/opt/vm2api/data") / "panel-upgrade.json"
+try:
+    if json.loads(path.read_bytes()).get("owner") != sys.argv[1]:
+        sys.exit("Maintenance record belongs to another operation")
+    path.unlink()
+except (OSError, ValueError, AttributeError):
+    sys.exit("Cannot clear legacy upgrade maintenance record")
+' "$PREVIOUS_ID"
+}
+
 restore_backend() {
   COMPOSE_FILE_LIST=$ORIGINAL_FILES
   rollback_image="vm2api-rollback:${OLD_IMAGE#sha256:}"
@@ -325,6 +352,8 @@ finish_upgrade() {
     if [ "$restored" != yes ] || ! restore_backend; then
       echo 'Rollback could not be verified. Maintenance not released; check the control plane immediately.' >&2
     fi
+  elif [ "$DRAIN_ATTEMPTED" = yes ]; then
+    maintenance resume "$PREVIOUS_ID" || echo 'No matching drain could be released; check maintenance status.' >&2
   fi
   [ "$restored" != yes ] || rm -rf "$SOURCE_SNAPSHOT"
   exit "$status"
@@ -337,6 +366,7 @@ ORIGINAL_FILES=$COMPOSE_FILE_LIST
 OLD_IMAGE=$(docker inspect --format '{{.Image}}' "$PREVIOUS_ID")
 printf '%s\n' "$OLD_IMAGE" | grep -Eq '^sha256:[a-f0-9]{64}$' || exit 1
 RECREATE_ATTEMPTED=no
+DRAIN_ATTEMPTED=no
 VERIFIED=no
 SOURCE_SWITCHED=image
 SOURCE_SNAPSHOT=$(mktemp -d)
@@ -469,7 +499,9 @@ resolve_stop_grace_seconds() {
 }
 
 STOP_GRACE_SECONDS=$(resolve_stop_grace_seconds)
+DRAIN_ATTEMPTED=yes
 OLD_TAG=$(maintenance drain "$PREVIOUS_ID" "$TAG" "$BASELINE")
+printf '%s\n' "$OLD_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || exit 1
 RECREATE_ATTEMPTED=yes
 compose up -d --no-deps --force-recreate -t "$STOP_GRACE_SECONDS" vm2api
 CURRENT_ID=$(docker inspect --format '{{.Id}}' "$CONTAINER")
@@ -482,7 +514,7 @@ attempt=0
 while [ "$attempt" -lt 45 ]; do
   if probe verify "$TAG" "$BASELINE"; then
     VERIFIED=yes
-    maintenance resume "$PREVIOUS_ID" || exit 75
+    resume_verified_target || exit 75
     [ -e .git ] || printf '%s\n' "${TAG#v}" > VERSION
     if [ ! -e .git ]; then
       INSTALLER_URL="https://raw.githubusercontent.com/${VM2API_GITHUB_REPO:-dofastted/vm2api}/$TAG/deploy/install.sh"

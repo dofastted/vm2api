@@ -76,10 +76,24 @@ if (args[0] === 'compose') {
         console.error('drain timeout: vm-01')
         process.exit(1)
       }
+      if (process.env.LOST_DRAIN || process.env.LEGACY_TARGET) {
+        fs.mkdirSync('data', { recursive: true })
+        fs.writeFileSync('data/panel-upgrade.json', JSON.stringify({owner: process.env.OTHER_OWNER || fullCmd[3]}))
+      }
+      if (process.env.LOST_DRAIN) process.exit(1)
       console.log('v1.2.6')
       process.exit(0)
     }
-    if (sub === 'upgrade-probe' && mode === 'resume') process.exit(process.env.FAIL_RESUME === '1' ? 1 : 0)
+    if (sub === 'upgrade-probe' && mode === 'resume') {
+      if (upgraded && process.env.LEGACY_TARGET) process.exit(hasCli ? 64 : 127)
+      if (process.env.FAIL_RESUME) process.exit(1)
+      if (process.env.LOST_DRAIN) fs.unlinkSync('data/panel-upgrade.json')
+      process.exit(0)
+    }
+    if (sub === 'upgrade-probe' && mode === '--help') {
+      console.log(upgraded && process.env.LEGACY_TARGET ? 'upgrade-probe verify' : 'upgrade-probe resume <operation>')
+      process.exit(0)
+    }
     if (!hasCli) process.exit(99)
     if (sub === 'upgrade-probe' && mode === 'verify') {
       if (fullCmd[3] !== fs.readFileSync(process.env.BOOT_VERSION, 'utf8')) process.exit(1)
@@ -91,6 +105,7 @@ if (args[0] === 'compose') {
     if (sub === 'vm-maintain' && process.env.FAIL_VM_MAINTAIN === '1') process.exit(1)
     process.exit(0)
   }
+  if (fullCmd[0] === 'test' && fullCmd[1] === '!' && fullCmd[2] === '-x') process.exit(hasCli ? 1 : 0)
   if (fullCmd[0] === 'test' && fullCmd[1] === '-f' && String(fullCmd[2]).includes('update-crag.mjs')) {
     process.exit(process.env.HAS_UPDATE_CRAG === '1' ? 0 : 1)
   }
@@ -290,6 +305,7 @@ exec ${realGit} "$@"
             TMPDIR: root,
             TEST_LOG: log,
             BOOT_VERSION: bootVersion,
+            KIN_DATA_DIR: path.join(root, 'data'),
             PORT: String(server.address().port),
             VM2API_API_KEY: 'test-key',
             KIN_RATE_REFILL: '1000',
@@ -305,6 +321,7 @@ exec ${realGit} "$@"
     return {
       ...result,
       root,
+      lease: fs.existsSync(path.join(root, 'data/panel-upgrade.json')),
       calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) : [],
       env: fs.readFileSync(path.join(root, '.env'), 'utf8'),
       installer: fs.existsSync(path.join(root, 'deploy/install.sh'))
@@ -334,6 +351,28 @@ exec ${realGit} "$@"
     fs.rmSync(root, { recursive: true, force: true })
   }
 }
+
+test('lost drain acknowledgement releases the old gateway without recreating it', async () => {
+  const result = await runUpgrade({ source: false, env: { FAKE_GATEWAY_CLI: 'both', LOST_DRAIN: '1' } })
+  assert.equal(result.code, 1)
+  assert.equal(result.calls.filter((args) => args.includes('up')).length, 0)
+  assert.deepEqual([result.lease, cliCalls(result).at(-1)], [false, ['upgrade-probe', 'resume', 'old-id']])
+})
+
+test('verified legacy downgrade cleans only the matching maintenance record', async () => {
+  for (const [cli, owner] of [
+    ['both', ''],
+    ['both', 'someone-else'],
+    ['before', ''],
+  ]) {
+    const result = await runUpgrade({
+      source: false,
+      env: { FAKE_GATEWAY_CLI: cli, LEGACY_TARGET: '1', OTHER_OWNER: owner },
+    })
+    assert.deepEqual([result.code, result.lease], [owner ? 75 : 0, !!owner])
+    assert.ok(result.calls.some((args) => args.includes('verify')))
+  }
+})
 
 test('one-click upgrade drains after preparation and releases maintenance immediately after verification', async () => {
   const result = await runUpgrade({ source: false, env: { FAKE_GATEWAY_CLI: 'both' } })
