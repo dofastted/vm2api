@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -50,7 +49,7 @@ impl JevClient {
         health.configure(targets, changed);
         if !enabled {
             *worker = None;
-            health.auto_probe.store(false, Ordering::Release);
+            *health.probe_task.lock() = None;
             return;
         }
         let settings = Arc::new(Settings {
@@ -71,23 +70,37 @@ impl JevClient {
         }
         *worker = None;
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
-            health.auto_probe.store(false, Ordering::Release);
+            *health.probe_task.lock() = None;
             tracing::warn!("JEV automatic probes require a running Tokio runtime");
             return;
         };
-        health.auto_probe.store(true, Ordering::Release);
         let state = Arc::clone(&self.state);
         let cfg = Arc::clone(&settings);
         let task = rt.spawn(async move {
+            let mut attempts = tokio::task::JoinSet::new();
             loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 for (target, pause) in state.health.due_probes(state.clock.now_ms()) {
-                    if cfg.targets.contains(&target) {
-                        probe(&state, &cfg, &target, pause).await;
+                    if !cfg.targets.contains(&target) {
+                        continue;
+                    }
+                    let (s, settings, key) = (state.clone(), cfg.clone(), target.clone());
+                    attempts.spawn(async move { probe(&s, &settings, &key, pause).await });
+                    if let Some(Err(_)) = attempts.join_next().await {
+                        tracing::warn!("JEV probe task exited unexpectedly");
+                        state.health.finish_probe(
+                            &target,
+                            pause,
+                            state.clock.now_ms(),
+                            false,
+                            None,
+                            None,
+                        );
                     }
                 }
             }
         });
+        *health.probe_task.lock() = Some(task.abort_handle());
         *worker = Some(Worker { settings, task });
     }
 }
@@ -104,6 +117,7 @@ async fn probe(state: &State, cfg: &Settings, target: &JudgeTarget, pause: Pause
     let Some(since) = iso_millis(pause.at_ms as f64) else {
         return;
     };
+    let mut observed = None;
     let attempt = async {
         if !state.health.probe_current(target, pause) {
             return None;
@@ -169,6 +183,11 @@ async fn probe(state: &State, cfg: &Settings, target: &JudgeTarget, pause: Pause
             _ => {}
         }
         usage.duration_ms = state.clock.now_ms().saturating_sub(started_ms).max(0) as f64;
+        observed = Some((
+            usage.outcome == "success",
+            usage.http_status.map(|s| s as u16),
+            retry,
+        ));
         usage.request_id = Some(Value::str(&format!("{scope}{}", retry.unwrap_or(-1))));
         let id = uuid::Builder::from_custom_bytes(*uuid::Uuid::new_v4().as_bytes()).into_uuid();
         Some(normalize_jev_usage(
@@ -204,10 +223,14 @@ async fn probe(state: &State, cfg: &Settings, target: &JudgeTarget, pause: Pause
         }
         Ok(Ok(None)) => {}
         _ => {
-            tracing::warn!("JEV probe coordination failed, deferring retry");
-            state
-                .health
-                .finish_probe(target, pause, now, false, None, None);
+            tracing::warn!("JEV probe coordination or recording failed");
+            if let Some((success, status, retry)) = observed {
+                state
+                    .health
+                    .finish_probe(target, pause, now, success, status, retry);
+            } else {
+                state.health.defer_coordination(target, pause, now);
+            }
         }
     }
 }

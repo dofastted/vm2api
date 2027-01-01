@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
@@ -25,6 +25,7 @@ pub const WINDOW_LONG: Duration = Duration::from_secs(60 * 60);
 pub const RING_CAPACITY: usize = 4096;
 /// Cooldown after the n-th consecutive 429/529 strike (Node `PAUSE_BACKOFF_MS`).
 pub const PAUSE_BACKOFF_MS: [i64; 4] = [30_000, 60_000, 120_000, 300_000];
+const MAX_RETRY_AFTER_MS: i64 = 60 * 60 * 1000;
 /// "host_error_recent" lasts this long after a network/timeout/non-retiring HTTP error with no
 /// success since.
 pub const HOST_ERROR_RECENT: Duration = Duration::from_secs(5 * 60);
@@ -150,6 +151,7 @@ pub(super) struct Pause {
     status: u16,
     pub(super) at_ms: i64,
     until_ms: Option<i64>,
+    coordination_retry_ms: Option<i64>,
     strikes: u32,
 }
 
@@ -160,7 +162,8 @@ impl Pause {
     }
 
     fn active(&self, now_ms: i64, auto_probe: bool) -> bool {
-        auto_probe || self.until_ms.is_none_or(|until| now_ms < until)
+        (auto_probe && self.coordination_retry_ms.is_none())
+            || self.until_ms.is_none_or(|until| now_ms < until)
     }
 }
 
@@ -255,7 +258,7 @@ pub struct JudgeHealth {
     order: Mutex<Vec<String>>,
     /// Paused target ids. Kept across config changes, like Node's process-wide map.
     pauses: Mutex<HashMap<String, Pause>>,
-    pub(super) auto_probe: AtomicBool,
+    pub(super) probe_task: Mutex<Option<tokio::task::AbortHandle>>,
     pub(super) fail_open_count: AtomicU64,
 }
 
@@ -314,6 +317,13 @@ impl JudgeHealth {
         self.pause_for(target, status, at_ms, None);
     }
 
+    fn worker_running(&self) -> bool {
+        self.probe_task
+            .lock()
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+    }
+
     pub fn pause_for(
         &self,
         target: &JudgeTarget,
@@ -352,12 +362,14 @@ impl JudgeHealth {
         let strikes = previous.map_or(1, |p| p.strikes.saturating_add(1));
         let until_ms = (!permanent).then(|| {
             let i = (strikes as usize - 1).min(PAUSE_BACKOFF_MS.len() - 1);
-            if !self.auto_probe.load(Ordering::Acquire) {
+            if !self.worker_running() {
                 return at_ms.saturating_add(PAUSE_BACKOFF_MS[i]);
             }
             let free = super::config::is_safe_jev_url(&target.url);
             let floor = if free { 300_000 } else { 1_000 };
-            let delay = retry_after_ms.unwrap_or(PAUSE_BACKOFF_MS[i]).max(floor);
+            let delay = retry_after_ms
+                .unwrap_or(PAUSE_BACKOFF_MS[i])
+                .clamp(floor, MAX_RETRY_AFTER_MS);
             let jitter =
                 (uuid::Uuid::new_v4().as_u128() % if free { 30_000 } else { 3_000 }) as i64;
             let deadline = at_ms.saturating_add(delay).saturating_add(jitter);
@@ -371,6 +383,7 @@ impl JudgeHealth {
                 status,
                 at_ms,
                 until_ms,
+                coordination_retry_ms: None,
                 strikes,
             },
         );
@@ -387,15 +400,25 @@ impl JudgeHealth {
             .iter()
             .filter_map(|(id, e)| {
                 let pause = *pauses.get(id)?;
-                (pause.until_ms? <= now).then(|| (e.target.clone(), pause))
+                (pause.coordination_retry_ms.or(pause.until_ms)? <= now)
+                    .then(|| (e.target.clone(), pause))
             })
             .collect()
     }
 
     pub(super) fn probe_current(&self, target: &JudgeTarget, expected: Pause) -> bool {
-        self.auto_probe.load(Ordering::Acquire)
+        self.worker_running()
             && self.entry(target).is_some()
             && self.pauses.lock().get(&target.id()) == Some(&expected)
+    }
+
+    pub(super) fn defer_coordination(&self, target: &JudgeTarget, expected: Pause, now_ms: i64) {
+        if let Some(pause) = self.pauses.lock().get_mut(&target.id())
+            && *pause == expected
+            && !pause.until_resumed()
+        {
+            pause.coordination_retry_ms = Some(now_ms.saturating_add(5_000));
+        }
     }
 
     pub(super) fn finish_probe(
@@ -410,7 +433,7 @@ impl JudgeHealth {
         let Some(e) = self.entry(target) else { return };
         let mut pauses = self.pauses.lock();
         let id = target.id();
-        if !self.auto_probe.load(Ordering::Acquire) || pauses.get(&id) != Some(&expected) {
+        if !self.worker_running() || pauses.get(&id) != Some(&expected) {
             return;
         }
         if success {
@@ -452,7 +475,7 @@ impl JudgeHealth {
             .lock()
             .get(id)
             .copied()
-            .filter(|p| p.active(now_ms, self.auto_probe.load(Ordering::Acquire)))
+            .filter(|p| p.active(now_ms, self.worker_running()))
     }
 
     /// Clear any pause on a single target, a 401 included (a probe that got valid scores).
@@ -473,7 +496,7 @@ impl JudgeHealth {
             }
             let was_paused = pauses
                 .remove(id)
-                .is_some_and(|p| p.active(now_ms, self.auto_probe.load(Ordering::Acquire)));
+                .is_some_and(|p| p.active(now_ms, self.worker_running()));
             if was_paused && !resumed.contains(&fp) {
                 resumed.push(fp);
             }
@@ -504,10 +527,13 @@ impl JudgeHealth {
         at_ms: i64,
         observation_only: bool,
     ) {
-        if !self.auto_probe.load(Ordering::Acquire) {
+        {
             let mut pauses = self.pauses.lock();
-            if pauses.get(&target.id()).is_some_and(|p| !p.until_resumed()) {
-                pauses.remove(&target.id());
+            let id = target.id();
+            if pauses.get(&id).is_some_and(|p| {
+                !p.until_resumed() && (!self.worker_running() || p.coordination_retry_ms.is_some())
+            }) {
+                pauses.remove(&id);
             }
         }
         let Some(e) = self.entry(target) else { return };
@@ -587,7 +613,7 @@ impl JudgeHealth {
                         e,
                         pauses
                             .get(id)
-                            .filter(|p| p.active(now_ms, self.auto_probe.load(Ordering::Acquire))),
+                            .filter(|p| p.active(now_ms, self.worker_running())),
                     )
                 })
             })

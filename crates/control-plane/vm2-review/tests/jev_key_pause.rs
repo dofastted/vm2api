@@ -9,7 +9,7 @@ use vm2_review::jev::client::{ClientOptions, JevClient, MsClock, PolicyOptions};
 use vm2_review::jev::config::{JevConfig, PatchOutcome, apply_jev_patch, read_jev_config};
 use vm2_review::jev::health::{ErrorClass, JudgeTarget};
 use vm2_review::jev::http::{JudgeFuture, JudgeReply, JudgeRequest, JudgeTransport};
-use vm2_review::jev::usage::NoUsageSink;
+use vm2_review::jev::usage::{JevUsageEvent, JevUsageSink, NoUsageSink, ProbeAttempt, ProbeFuture};
 
 struct ManualClock(AtomicI64);
 
@@ -61,6 +61,13 @@ impl JudgeTransport for Judge {
 const KEY: &str = "sk-judge-test-1";
 
 fn setup(first: u16) -> (JevClient, Arc<Judge>, Arc<ManualClock>, json::Value) {
+    setup_with_sink(first, Arc::new(NoUsageSink))
+}
+
+fn setup_with_sink(
+    first: u16,
+    sink: Arc<dyn JevUsageSink>,
+) -> (JevClient, Arc<Judge>, Arc<ManualClock>, json::Value) {
     let judge = Arc::new(Judge {
         first,
         calls: AtomicUsize::new(0),
@@ -71,7 +78,7 @@ fn setup(first: u16) -> (JevClient, Arc<Judge>, Arc<ManualClock>, json::Value) {
     let client = JevClient::new(
         Arc::new(JevBuiltins::fallback_graceful()),
         judge.clone(),
-        Arc::new(NoUsageSink),
+        sink,
         FailureWatch::new(),
         clock.clone(),
         ClientOptions::default(),
@@ -82,6 +89,167 @@ fn setup(first: u16) -> (JevClient, Arc<Judge>, Arc<ManualClock>, json::Value) {
     .unwrap();
     client.configure(&JevConfig::from_raw(client.builtins(), Some(&cfg)), true);
     (client, judge, clock, cfg)
+}
+
+struct FirstProbeFault {
+    panic: bool,
+    calls: AtomicUsize,
+}
+
+impl JevUsageSink for FirstProbeFault {
+    fn record(&self, _: JevUsageEvent) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn probe_once<'a>(
+        &'a self,
+        fp: &'a str,
+        scope: &'a str,
+        since: &'a str,
+        attempt: ProbeAttempt<'a>,
+    ) -> ProbeFuture<'a> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Box::pin(async move {
+                assert!(!self.panic, "injected probe panic");
+                Err("injected coordination outage".into())
+            });
+        }
+        NoUsageSink.probe_once(fp, scope, since, attempt)
+    }
+}
+
+#[tokio::test]
+async fn recovery_survives_a_panicking_probe_without_reconfigure() {
+    let sink = Arc::new(FirstProbeFault {
+        panic: true,
+        calls: AtomicUsize::new(0),
+    });
+    let (client, judge, clock, cfg) = setup_with_sink(529, sink.clone());
+    let cfg = save(&client, &cfg, r#"{"auto_probe":true}"#);
+    client.classify_raw(&w("before"), Some(&cfg), None).await;
+    clock.0.fetch_add(40_000, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert_eq!(sink.calls.load(Ordering::SeqCst), 1);
+    clock.0.fetch_add(3_600_000, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let v = client.classify_raw(&w("after"), Some(&cfg), None).await;
+    assert_eq!(v.judge_request_id.as_deref(), Some("judge-2"));
+    assert_eq!(judge.calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn recovery_dead_runtime_does_not_make_timed_pauses_permanent() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (client, clock) = rt.block_on(async {
+        let (client, _, clock, cfg) = setup(529);
+        let cfg = save(&client, &cfg, r#"{"auto_probe":true}"#);
+        client.classify_raw(&w("before"), Some(&cfg), None).await;
+        (client, clock)
+    });
+    drop(rt);
+    let now = clock.now_ms();
+    assert_eq!(
+        client.health().snapshot_at(now)[0].retired_reason,
+        Some(529)
+    );
+    assert_eq!(
+        client.health().snapshot_at(now + 3_600_000)[0].retired_reason,
+        None
+    );
+}
+
+#[tokio::test]
+async fn recovery_coordination_failure_does_not_extend_the_business_cooldown() {
+    let sink = Arc::new(FirstProbeFault {
+        panic: false,
+        calls: AtomicUsize::new(0),
+    });
+    let (client, judge, clock, cfg) = setup_with_sink(429, sink.clone());
+    let cfg = save(&client, &cfg, r#"{"auto_probe":true,"fail_open":false}"#);
+    assert!(
+        client
+            .classify_raw(&w("before"), Some(&cfg), None)
+            .await
+            .is_block()
+    );
+    clock.0.fetch_add(40_000, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert_eq!(sink.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        judge.calls.load(Ordering::SeqCst),
+        1,
+        "no uncoordinated probe"
+    );
+    let snap = client.health().snapshot_at(clock.now_ms()).remove(0);
+    assert_eq!(snap.last_probe_success_at_ms, None);
+    let v = client.classify_raw(&w("after"), Some(&cfg), None).await;
+    assert_eq!(
+        v.judge_request_id.as_deref(),
+        Some("judge-1"),
+        "retry after outage: {:?}",
+        snap.seconds_left
+    );
+    assert_eq!(client.health().fail_open_count(), 0);
+}
+
+#[tokio::test]
+async fn recovery_recording_error_cannot_discard_a_probe_401() {
+    struct RecordingFailure;
+    impl JevUsageSink for RecordingFailure {
+        fn record(&self, _: JevUsageEvent) -> Result<(), String> {
+            Err("injected storage error".into())
+        }
+    }
+    let (client, judge, clock, cfg) = setup_with_sink(401, Arc::new(RecordingFailure));
+    let _ = save(&client, &cfg, r#"{"auto_probe":true}"#);
+    let target = JudgeTarget {
+        url: "https://judge.example/v1/systemone".into(),
+        api_key: KEY.into(),
+    };
+    client.health().mark_retired(&target, 529, clock.now_ms());
+    clock.0.fetch_add(40_000, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert_eq!(judge.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        client
+            .health()
+            .retired_status_at(&target, clock.now_ms() + 3_600_000),
+        Some(401)
+    );
+}
+
+#[tokio::test]
+async fn recovery_caps_huge_retry_after_including_http_dates() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let (client, _, clock, cfg) = setup(529);
+    let _ = save(&client, &cfg, r#"{"auto_probe":true}"#);
+    let target = JudgeTarget {
+        url: "https://judge.example/v1/systemone".into(),
+        api_key: KEY.into(),
+    };
+    let start = clock.now_ms();
+    for raw in ["31536000", "Sun, 01 Jan 2040 00:00:00 GMT"] {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after", raw.parse().unwrap());
+        let delay = vm2_review::jev::http::retry_after_ms(
+            &headers,
+            UNIX_EPOCH + Duration::from_millis(start as u64),
+        );
+        assert!(delay.is_some());
+        client.health().pause_for(&target, 529, start, delay);
+        let until = client.health().snapshot_at(start)[0]
+            .next_retry_at_ms
+            .unwrap();
+        assert!(
+            (3_600_000..3_603_000).contains(&(until - start)),
+            "{raw}: {} ms",
+            until - start
+        );
+        client.health().clear_retired(&target);
+    }
 }
 
 #[tokio::test]
