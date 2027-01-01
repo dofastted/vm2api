@@ -67,6 +67,13 @@ pub(super) fn safe_jev_upstream_provider_name(
     }
 }
 
+pub(super) fn is_safe_jev_anthropic_upstream(
+    platform: Option<&str>,
+    target: TargetChannel,
+) -> bool {
+    safe_jev_upstream_provider_name(platform, target) == "anthropic"
+}
+
 fn is_third_party_client_billing_text(lower: &str) -> bool {
     lower.contains("third-party apps")
         || lower.contains("third party apps")
@@ -74,23 +81,17 @@ fn is_third_party_client_billing_text(lower: &str) -> bool {
         || (lower.contains("extra usage") && lower.contains("third-party"))
 }
 
-/// Reliable classifier for non-2xx upstream content-policy rejections eligible for Safe-JEV
-/// feedback. Covers:
-/// - Anthropic HTTP 400 policy refusals (`classify_upstream_400_error().is_policy_refusal`),
-/// - OpenAI / API-direct HTTP 400 & 403 content-policy errors (`content_policy_violation`,
-///   `content_filter`, `content_moderation`, `usage_policy`, etc. via `is_api_content_policy_error_text`),
-/// - Gemini HTTP 400/403 content rejections (`class.refusal` / `gemini_content_rejected` /
-///   `PROHIBITED_CONTENT` / `blocked by safety`).
-///
-/// Explicitly excludes 401/402/404/429/5xx, context-length overflows, third-party client
-/// billing errors, and local gateway validation errors.
 pub(super) fn is_safe_jev_non_2xx_policy_rejection(
+    platform: Option<&str>,
+    target: TargetChannel,
     http_status: u16,
     error_code: Option<&str>,
     error_message: &str,
-    is_gemini_refusal: bool,
     is_context_length_exceeded: bool,
 ) -> bool {
+    if !is_safe_jev_anthropic_upstream(platform, target) {
+        return false;
+    }
     if is_context_length_exceeded || !matches!(http_status, 400 | 403) {
         return false;
     }
@@ -113,53 +114,22 @@ pub(super) fn is_safe_jev_non_2xx_policy_rejection(
     {
         return true;
     }
-    if is_api_content_policy_error_text(&combined) {
-        return true;
-    }
-    is_gemini_refusal
+    is_api_content_policy_error_text(&combined)
 }
 
-/// Reliable classifier for HTTP 200 structured upstream content-policy stop reasons eligible for
-/// Safe-JEV feedback (NEVER triggers on normal `end_turn` / `stop` / `completed` model text
-/// refusals, and NEVER triggers on Gemini `RECITATION` or `LANGUAGE`).
 pub(super) fn is_safe_jev_200_policy_stop(
     stop_reason: Option<&FlatStopReason>,
     stop_reason_str: Option<&str>,
     target_channel: TargetChannel,
-    gemini_raw_finish_reason: Option<&str>,
+    _gemini_raw_finish_reason: Option<&str>,
 ) -> Option<&'static str> {
-    let is_gemini = matches!(
+    if !matches!(
         target_channel,
-        TargetChannel::GeminiCrag
-            | TargetChannel::GoogleAiPlan
-            | TargetChannel::ApiDirect(WireProtocol::Gemini)
-    );
-    if is_gemini {
-        if let Some(raw) = gemini_raw_finish_reason.map(str::trim) {
-            return match raw.to_ascii_uppercase().as_str() {
-                "SAFETY" => Some("SAFETY"),
-                "PROHIBITED_CONTENT" => Some("PROHIBITED_CONTENT"),
-                "BLOCKLIST" => Some("BLOCKLIST"),
-                "SPII" => Some("SPII"),
-                "IMAGE_SAFETY" => Some("IMAGE_SAFETY"),
-                "CONTENT_FILTER" => Some("CONTENT_FILTER"),
-                // RECITATION (copyright) and LANGUAGE (unsupported language) are NOT content
-                // safety policy rejections, even though Gemini wire mapping folds them into Refusal.
-                _ => None,
-            };
-        }
-        // Without the raw Gemini finishReason we can only trust explicit ContentFilter, never
-        // ambiguous FlatStopReason::Refusal (which could be RECITATION/LANGUAGE).
-        return match stop_reason {
-            Some(FlatStopReason::ContentFilter) => Some("CONTENT_FILTER"),
-            _ if stop_reason_str
-                .map(str::trim)
-                .is_some_and(|s| s.eq_ignore_ascii_case("content_filter")) =>
-            {
-                Some("CONTENT_FILTER")
-            }
-            _ => None,
-        };
+        TargetChannel::CcNativeCrag
+            | TargetChannel::CcNativeShm
+            | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+    ) {
+        return None;
     }
 
     match stop_reason {
@@ -179,8 +149,6 @@ pub(super) fn is_safe_jev_200_policy_stop(
     }
 }
 
-/// Submit an O(1) non-blocking Safe-JEV upstream policy rejection report (no JSON clone, parse,
-/// regex, serialize, or gzip on the request path).
 #[expect(
     clippy::too_many_arguments,
     reason = "Safe-JEV feedback reporting needs request metadata, protocol, channel, and raw/parsed body handles"
@@ -197,6 +165,9 @@ pub(super) fn report_safe_jev_policy_rejection(
     upstream_error_body: gateway_risk::FeedbackJsonInput,
     error_bytes_hint: usize,
 ) -> bool {
+    if !is_safe_jev_anthropic_upstream(platform, target) {
+        return false;
+    }
     let original_request = if let Some(arc) = inbound_json {
         gateway_risk::FeedbackJsonInput::Parsed(Arc::clone(arc))
     } else if !raw_body.is_empty() {
@@ -304,10 +275,11 @@ impl Upstream400Guard {
             error.code.as_str()
         };
         let safe_jev_policy = is_safe_jev_non_2xx_policy_rejection(
+            Some(self.platform),
+            self.target,
             error.status,
             Some(code),
             text,
-            false,
             error.is_context_length_exceeded,
         );
         if safe_jev_policy {
@@ -602,7 +574,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn safe_jev_feedback_covers_openai_content_policy_violation_400() {
+    async fn safe_jev_feedback_ignores_openai_and_gemini_non_2xx_policy_rejections() {
         let inbound = json!({
             "model": "gpt-5.4",
             "messages": [{"role": "user", "content": "Original OpenAI prompt"}],
@@ -626,66 +598,75 @@ mod tests {
         let _ = guard
             .evaluate(&ctx, &oai_err, Some(oai_policy_body), None)
             .await;
-        let reports = gate.reports.lock().unwrap();
-        assert_eq!(
-            reports.len(),
-            1,
-            "OpenAI content_policy_violation 400 must trigger Safe-JEV feedback"
+        assert!(
+            gate.reports.lock().unwrap().is_empty(),
+            "OpenAI content_policy_violation must NOT trigger Safe-JEV feedback"
         );
-        assert_eq!(reports[0].original_protocol, "openai_chat_completions");
-        assert_eq!(reports[0].upstream_provider, "openai");
     }
 
     #[test]
-    fn safe_jev_non_2xx_and_200_policy_classifiers_cover_platforms_and_exclude_model_text_refusals()
-    {
-        // Non-2xx: OpenAI 400/403 content_filter & content_policy_violation, Gemini 400 refusal.
+    fn safe_jev_non_2xx_and_200_policy_classifiers_cover_anthropic_only_and_exclude_model_text_refusals()
+     {
+        // Non-2xx: Anthropic 400/403 content policy triggers; OpenAI & Gemini do NOT trigger.
         assert!(is_safe_jev_non_2xx_policy_rejection(
+            Some("claude"),
+            TargetChannel::CcNativeCrag,
+            400,
+            Some("invalid_request_error"),
+            "Output blocked by content filtering policy",
+            false
+        ));
+        assert!(is_safe_jev_non_2xx_policy_rejection(
+            Some("claude"),
+            TargetChannel::ApiDirect(WireProtocol::Anthropic),
+            403,
+            Some("content_filter"),
+            "Request blocked by content moderation policy",
+            false
+        ));
+        assert!(!is_safe_jev_non_2xx_policy_rejection(
+            Some("gpt"),
+            TargetChannel::ApiDirect(WireProtocol::OpenAiChat),
             400,
             Some("content_policy_violation"),
             "Your request was rejected as a result of our safety system.",
-            false,
             false
         ));
-        assert!(is_safe_jev_non_2xx_policy_rejection(
-            403,
-            Some("content_filter"),
-            "The response was filtered due to the prompt triggering Azure OpenAI's content management policy.",
-            false,
-            false
-        ));
-        assert!(is_safe_jev_non_2xx_policy_rejection(
+        assert!(!is_safe_jev_non_2xx_policy_rejection(
+            Some("google"),
+            TargetChannel::GeminiCrag,
             400,
             Some("gemini_content_rejected"),
             r#"{"error":{"code":"gemini_content_rejected","message":"PROHIBITED_CONTENT"}}"#,
-            true,
             false
         ));
-        // Non-2xx exclusions: 401/429/500, context overflow, third-party billing, syntax 400.
+        // Non-2xx exclusions: 429, context overflow, third-party billing.
         assert!(!is_safe_jev_non_2xx_policy_rejection(
+            Some("claude"),
+            TargetChannel::CcNativeCrag,
             429,
             Some("rate_limit_error"),
             "content_filter",
-            false,
             false
         ));
         assert!(!is_safe_jev_non_2xx_policy_rejection(
+            Some("claude"),
+            TargetChannel::CcNativeCrag,
             400,
             Some("invalid_request_error"),
             "Extra usage is required for third-party apps",
-            false,
             false
         ));
         assert!(!is_safe_jev_non_2xx_policy_rejection(
+            Some("claude"),
+            TargetChannel::CcNativeCrag,
             400,
             Some("context_length_exceeded"),
             "prompt is too long",
-            false,
             true
         ));
 
-        // HTTP 200 structured policy stops:
-        // 1. Anthropic stop_reason=refusal / content_filter (non-stream & stream)
+        // HTTP 200 structured policy stops: ONLY Anthropic refusal / content_filter.
         assert_eq!(
             is_safe_jev_200_policy_stop(
                 Some(&FlatStopReason::Refusal),
@@ -708,73 +689,12 @@ mod tests {
             ),
             Some("content_filter")
         );
-        // 2. OpenAI Chat & Codex Responses content_filter
-        assert_eq!(
-            is_safe_jev_200_policy_stop(
-                Some(&FlatStopReason::ContentFilter),
-                None,
-                TargetChannel::ApiDirect(WireProtocol::OpenAiChat),
-                None
-            ),
-            Some("content_filter")
-        );
-        assert_eq!(
-            is_safe_jev_200_policy_stop(
-                Some(&FlatStopReason::Refusal),
-                None,
-                TargetChannel::CodexOAuth,
-                None
-            ),
-            Some("refusal")
-        );
-        // 3. Gemini SAFETY / PROHIBITED_CONTENT / BLOCKLIST / SPII / IMAGE_SAFETY / CONTENT_FILTER
-        for fr in [
-            "SAFETY",
-            "PROHIBITED_CONTENT",
-            "BLOCKLIST",
-            "SPII",
-            "IMAGE_SAFETY",
-            "CONTENT_FILTER",
-        ] {
-            assert_eq!(
-                is_safe_jev_200_policy_stop(
-                    Some(&FlatStopReason::Refusal),
-                    None,
-                    TargetChannel::GeminiCrag,
-                    Some(fr)
-                ),
-                Some(fr),
-                "Gemini {fr} must be recognized as upstream content policy rejection"
-            );
-        }
-        // 4. Exclusions: Gemini RECITATION & LANGUAGE must NOT trigger.
-        for non_policy_fr in ["RECITATION", "LANGUAGE", "STOP", "MAX_TOKENS"] {
-            assert_eq!(
-                is_safe_jev_200_policy_stop(
-                    Some(&FlatStopReason::Refusal),
-                    None,
-                    TargetChannel::GeminiCrag,
-                    Some(non_policy_fr)
-                ),
-                None,
-                "Gemini {non_policy_fr} must NOT trigger Safe-JEV content-policy feedback"
-            );
-        }
-        // 5. Exclusions: Model's own polite text refusal (EndTurn / end_turn / stop / max_tokens) MUST NOT trigger.
+        // Exclusions: Model's own polite text refusal (EndTurn / end_turn / max_tokens) MUST NOT trigger.
         assert_eq!(
             is_safe_jev_200_policy_stop(
                 Some(&FlatStopReason::EndTurn),
                 Some("end_turn"),
                 TargetChannel::CcNativeCrag,
-                None
-            ),
-            None
-        );
-        assert_eq!(
-            is_safe_jev_200_policy_stop(
-                Some(&FlatStopReason::EndTurn),
-                Some("stop"),
-                TargetChannel::CodexOAuth,
                 None
             ),
             None
@@ -840,5 +760,60 @@ mod tests {
             }
             other => panic!("expected structured 200 policy stop body, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn safe_jev_feedback_narrows_to_anthropic_and_ignores_openai_and_gemini() {
+        let inbound = json!({
+            "model": "gpt-5.4",
+            "messages": [{"role": "user", "content": "test"}]
+        });
+        let ctx = test_ctx(&inbound);
+        let gate = RecordingGate::new();
+        let inbound_arc = Arc::new(inbound);
+
+        assert_eq!(
+            is_safe_jev_200_policy_stop(
+                Some(&FlatStopReason::ContentFilter),
+                Some("content_filter"),
+                TargetChannel::ApiDirect(WireProtocol::OpenAiChat),
+                None,
+            ),
+            None,
+            "OpenAI Chat content_filter must NOT trigger Safe-JEV feedback"
+        );
+        assert_eq!(
+            is_safe_jev_200_policy_stop(
+                Some(&FlatStopReason::Refusal),
+                Some("refusal"),
+                TargetChannel::CodexOAuth,
+                None,
+            ),
+            None,
+            "Codex content_filter must NOT trigger Safe-JEV feedback"
+        );
+        assert_eq!(
+            is_safe_jev_200_policy_stop(
+                Some(&FlatStopReason::Refusal),
+                Some("refusal"),
+                TargetChannel::GeminiCrag,
+                Some("SAFETY"),
+            ),
+            None,
+            "Gemini SAFETY must NOT trigger Safe-JEV feedback"
+        );
+        assert!(!maybe_report_safe_jev_200_policy_stop(
+            gate.as_ref(),
+            &ctx,
+            WireProtocol::OpenAiChat,
+            Some("gpt"),
+            TargetChannel::ApiDirect(WireProtocol::OpenAiChat),
+            Some(&inbound_arc),
+            Some(&FlatStopReason::ContentFilter),
+            Some("content_filter"),
+            None,
+            None,
+        ));
+        assert!(gate.reports.lock().unwrap().is_empty());
     }
 }

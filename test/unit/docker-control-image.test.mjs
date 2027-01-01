@@ -161,3 +161,72 @@ test('findUncoveredRustIncludes flags missing Dockerfile COPY and ignores #[cfg(
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('release builds inject SAFE_JEV_BUILTIN_API_KEY via BuildKit secret mount only and fail fast when empty', () => {
+  const release = fs.readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8')
+  const testCi = fs.readFileSync(path.join(root, '.github/workflows/test.yml'), 'utf8')
+  const job = (id) => {
+    const body = release.match(new RegExp(`^  ${id}:\\n((?:    .*\\n|\\n)+)`, 'm'))?.[1]
+    assert.ok(body, `missing job ${id}`)
+    return body
+  }
+
+  const verify = job('verify')
+  assert.ok(
+    verify.includes('SAFE_JEV_BUILTIN_API_KEY: ${{ secrets.SAFE_JEV_BUILTIN_API_KEY }}'),
+    'verify job must check SAFE_JEV_BUILTIN_API_KEY secret presence',
+  )
+  assert.match(verify, /if \[ -z "\$key" \]; then[\s\S]*exit 1/)
+
+  for (const arch of ['amd64', 'arm64']) {
+    const build = job(`build-${arch}`)
+    assert.ok(
+      build.includes('SAFE_JEV_BUILTIN_API_KEY: ${{ secrets.SAFE_JEV_BUILTIN_API_KEY }}'),
+      `build-${arch} must pass SAFE_JEV_BUILTIN_API_KEY via env`,
+    )
+    assert.ok(
+      build.includes('REQUIRE_SAFE_JEV_BUILTIN_KEY=1'),
+      `build-${arch} must require builtin Safe-JEV key during release build`,
+    )
+    assert.match(
+      build,
+      /secret-envs:\s*\|\s*\n\s*safe_jev_builtin_api_key=SAFE_JEV_BUILTIN_API_KEY/,
+      `build-${arch} must mount SAFE_JEV_BUILTIN_API_KEY via BuildKit secret-envs`,
+    )
+    assert.doesNotMatch(
+      build,
+      /build-args:[\s\S]*SAFE_JEV_BUILTIN_API_KEY=/,
+      `build-${arch} must NEVER pass SAFE_JEV_BUILTIN_API_KEY as a Docker build-arg`,
+    )
+  }
+
+  assert.doesNotMatch(
+    testCi,
+    /REQUIRE_SAFE_JEV_BUILTIN_KEY=1/,
+    'ordinary PR and fork CI must not require SAFE_JEV_BUILTIN_API_KEY',
+  )
+
+  for (const rel of SCHEDULER_DOCKERFILES) {
+    const content = fs.readFileSync(path.join(root, rel), 'utf8')
+    assert.doesNotMatch(
+      content,
+      /^\s*(ARG|ENV)\s+SAFE_JEV_BUILTIN_API_KEY\b/m,
+      `${rel} must NEVER declare ARG or ENV SAFE_JEV_BUILTIN_API_KEY`,
+    )
+    assert.match(
+      content,
+      /ARG REQUIRE_SAFE_JEV_BUILTIN_KEY=0/,
+      `${rel} must default REQUIRE_SAFE_JEV_BUILTIN_KEY=0 for local/PR/fork builds`,
+    )
+    assert.match(
+      content,
+      /RUN --mount=type=secret,id=safe_jev_builtin_api_key,required=false[\s\S]*\/run\/secrets\/safe_jev_builtin_api_key[\s\S]*SAFE_JEV_BUILTIN_API_KEY="\$\{SAFE_JEV_BUILTIN_API_KEY\}"[\s\S]*cargo build --release --locked --bin kin-gateway/,
+      `${rel} must mount safe_jev_builtin_api_key via BuildKit secret only in the kin-gateway build step`,
+    )
+    assert.match(
+      content,
+      /REQUIRE_SAFE_JEV_BUILTIN_KEY.*=.*"1"[\s\S]*exit 1/,
+      `${rel} must fail fast when REQUIRE_SAFE_JEV_BUILTIN_KEY=1 and secret is empty`,
+    )
+  }
+})

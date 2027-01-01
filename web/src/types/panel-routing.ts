@@ -397,10 +397,13 @@ export interface SafeJevConfig {
   consent_accepted: boolean
   consent_version: string
   consent_required_version: string
+  consent_reconfirm_required?: boolean
   consent_text: string
-  feedback_enabled: boolean
-  feedback_api_key_ids: string[]
-  feedback_api_key_count: number
+  feedback_active: boolean
+  builtin_key_configured?: boolean
+  builtin_key_invalid?: boolean
+  builtin_key_http_status?: number | null
+  builtin_key_error_message?: string | null
   stats?: SafeJevFeedbackStats
 }
 
