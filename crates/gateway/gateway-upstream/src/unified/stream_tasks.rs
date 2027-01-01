@@ -185,6 +185,7 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) delivery_mode: SseMode,
     pub(super) quota_hdrs: Option<QuotaHeaders>,
     pub(super) pending_read: Option<quota_reads::PendingRead>,
+    pub(super) pending_context_baseline: Option<crate::context_limit::PendingContextBaseline>,
     pub(super) raw_persona_hide: Option<PersonaHideConfig>,
     pub(super) guard_400: Option<super::refusal::Upstream400Guard>,
     pub(super) pre_dispatch_gate: Arc<dyn gateway_risk::PreDispatchGate>,
@@ -195,6 +196,9 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) slot_id_str: String,
     pub(super) outbound_epoch_str: String,
     pub(super) req_service_tier_clone: Option<String>,
+    pub(super) service_tier_policy: gateway_ir::PoolServiceTierPolicy,
+    pub(super) outbound_service_tier: Option<String>,
+    pub(super) service_tier_trace: Option<super::billing_and_logging::ServiceTierTrace>,
     pub(super) raw_outbound_capture: Option<DebugOutboundCapture>,
     pub(super) resp_headers_for_debug: HeaderMap,
     pub(super) auth_store: Arc<dyn gateway_store::AuthStore>,
@@ -260,6 +264,7 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         delivery_mode,
         quota_hdrs,
         pending_read,
+        pending_context_baseline,
         raw_persona_hide,
         guard_400,
         pre_dispatch_gate,
@@ -270,6 +275,9 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         slot_id_str,
         outbound_epoch_str,
         req_service_tier_clone,
+        service_tier_policy,
+        outbound_service_tier,
+        service_tier_trace,
         mut raw_outbound_capture,
         resp_headers_for_debug,
         auth_store,
@@ -376,6 +384,9 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                                 fast_mode: effective_fast_mode,
                                 service_tier: cancel_eff_tier,
                                 upstream_service_tier: telemetry.observed_service_tier.as_deref(),
+                                service_tier_policy,
+                                outbound_service_tier: outbound_service_tier.as_deref(),
+                                service_tier_trace: service_tier_trace.as_ref(),
                             }),
                         ) {
                             let _ = auth_store
@@ -431,6 +442,9 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                         fast_mode: effective_fast_mode,
                         service_tier: cancel_eff_tier,
                         upstream_service_tier: telemetry.observed_service_tier.as_deref(),
+                        service_tier_policy,
+                        outbound_service_tier: outbound_service_tier.as_deref(),
+                        service_tier_trace: service_tier_trace.as_ref(),
                     }),
                 ) {
                     let _ = auth_store
@@ -498,6 +512,9 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                             fast_mode: effective_fast_mode,
                             service_tier: cancel_eff_tier,
                             upstream_service_tier: telemetry.observed_service_tier.as_deref(),
+                            service_tier_policy,
+                            outbound_service_tier: outbound_service_tier.as_deref(),
+                            service_tier_trace: service_tier_trace.as_ref(),
                         }),
                     ) {
                         let _ = auth_store
@@ -614,10 +631,30 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         }
         // Report per-hop TTFT to scheduler quality stats so queue wait and earlier retries do not
         // penalize the node that served the stream.
+        let history_restored = history.as_ref().is_some_and(|ticket| ticket.restored);
         if outcome.as_ref().is_some_and(|o| o.terminal_verified)
             && let Some(ticket) = history
         {
             ticket.commit(raw_history_usage);
+        }
+        if outcome.as_ref().is_some_and(|o| o.terminal_verified)
+            && let Some(ctx_base) = pending_context_baseline
+        {
+            let has_multi_iter = outcome.as_ref().is_some_and(|o| {
+                o.web_search_requests > 0
+                    || o.usage_iterations.as_ref().is_some_and(|i| !i.is_empty())
+            }) || telemetry.observed_extra_billing.web_search_requests > 0
+                || !telemetry.observed_extra_billing.advisor_usage.is_empty();
+            if let Some(obs) = ctx_base.commit(
+                raw_history_usage,
+                outcome.as_ref().and_then(|o| o.message_id.as_deref()),
+                has_multi_iter,
+                history_restored,
+            ) {
+                stream_diagnostics
+                    .error_details
+                    .insert("context_limit_observe".into(), obs);
+            }
         }
         let _ = lease_guard.release_ok(Some(raw_hop_first_byte_ms.max(0) as u64), None, quota_hdrs);
     }
@@ -802,6 +839,9 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
             error_code,
             error_message,
             upstream_service_tier: raw_upstream_service_tier,
+            service_tier_policy,
+            outbound_service_tier,
+            service_tier_trace,
             log_cfg,
             outbound_capture: raw_outbound_capture,
             response_capture,
@@ -877,6 +917,7 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) framer: Utf8SseFrameDecoder,
     pub(super) utf8_rem: Vec<u8>,
     pub(super) pending_read: Option<quota_reads::PendingRead>,
+    pub(super) pending_context_baseline: Option<crate::context_limit::PendingContextBaseline>,
     pub(super) base_items: Vec<FlatItem>,
     pub(super) base_custom_call_ids: BTreeSet<String>,
     pub(super) stream_custom_tool_names: BTreeSet<String>,
@@ -897,6 +938,9 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) outbound_epoch_str: String,
     pub(super) initial_upstream_service_tier: Option<String>,
     pub(super) req_service_tier_conv: Option<String>,
+    pub(super) service_tier_policy: gateway_ir::PoolServiceTierPolicy,
+    pub(super) outbound_service_tier: Option<String>,
+    pub(super) service_tier_trace: Option<super::billing_and_logging::ServiceTierTrace>,
     pub(super) stream_session_id_for_cont: String,
     pub(super) stream_continuation_binding: Option<GeminiToolContinuationEntry>,
     pub(super) stream_has_trailing_tool_results: bool,
@@ -1276,6 +1320,7 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         mut framer,
         mut utf8_rem,
         pending_read,
+        pending_context_baseline,
         base_items,
         base_custom_call_ids,
         stream_custom_tool_names,
@@ -1296,6 +1341,9 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         outbound_epoch_str,
         initial_upstream_service_tier,
         req_service_tier_conv,
+        service_tier_policy,
+        outbound_service_tier,
+        service_tier_trace,
         stream_session_id_for_cont,
         stream_continuation_binding,
         stream_has_trailing_tool_results,
@@ -1378,6 +1426,9 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 fast_mode: effective_fast_mode,
                 service_tier: eff_tier,
                 upstream_service_tier: up_tier,
+                service_tier_policy,
+                outbound_service_tier: outbound_service_tier.as_deref(),
+                service_tier_trace: service_tier_trace.as_ref(),
             }),
         )
     };
@@ -2120,6 +2171,27 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     } else {
         None
     };
+    let history_restored = history.as_ref().is_some_and(|ticket| ticket.restored);
+    if !truncated
+        && !saw_error_event
+        && !limiter_triggered
+        && let Some(ctx_base) = pending_context_baseline
+    {
+        let resp_id = collected_opt
+            .as_ref()
+            .map(|c| c.message_id.as_str())
+            .filter(|s| !s.is_empty());
+        if let Some(obs) = ctx_base.commit(
+            raw_history_usage,
+            resp_id,
+            extra_billing.web_search_requests > 0 || !extra_billing.advisor_usage.is_empty(),
+            history_restored,
+        ) {
+            stream_diagnostics
+                .error_details
+                .insert("context_limit_observe".into(), obs);
+        }
+    }
     // Recorded before the client sees the error event: its own retry can arrive right after.
     let mut codex_stall_cooldown_sec = None;
     if target_channel == TargetChannel::CodexOAuth
@@ -2616,6 +2688,9 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         .responses_tier()
                         .map(|s| s.to_string())
                         .or(final_upstream_service_tier),
+                    service_tier_policy,
+                    outbound_service_tier,
+                    service_tier_trace,
                     log_cfg,
                     outbound_capture: stream_outbound_capture,
                     response_capture: debug_resp_tap,

@@ -49,6 +49,7 @@ pub(crate) type DegradedUpdate = Arc<dyn Fn(&PluginSlotStateRecord) + Send + Syn
 pub struct GatewayOpenAiDegradedWorld {
     pub slots: Arc<SlotPlane>,
     pub(crate) update_degraded: DegradedUpdate,
+    pub(crate) update_image_policy: Arc<dyn Fn(bool) + Send + Sync>,
     pub monitors_shared: MonitorShared,
     pub patch_runtime: Option<Arc<dyn SlotPatchRuntime>>,
     pub cp_routes: Arc<CpRoutesState>,
@@ -495,6 +496,13 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
                             != expected
                                 .as_ref()
                                 .is_some_and(vm2_monitors::openai_degraded::needs_recovery)
+                        || vm2_monitors::openai_degraded::parse_recovery_warmup(
+                            rec.last_signals.as_ref(),
+                        ) != expected.as_ref().and_then(|r| {
+                            vm2_monitors::openai_degraded::parse_recovery_warmup(
+                                r.last_signals.as_ref(),
+                            )
+                        })
                     {
                         world.publish_degradation(&rec);
                     }
@@ -508,6 +516,10 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
     fn publish_degradation(&self, rec: &PluginSlotStateRecord) {
         (self.update_degraded)(rec);
         (self.on_resync)("plugin_openai_degraded_restrict");
+    }
+
+    fn publish_image_policy(&self, pause: bool) {
+        (self.update_image_policy)(pause);
     }
 
     fn insert_run<'a>(

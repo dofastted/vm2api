@@ -4,11 +4,13 @@ use reqwest::header::RETRY_AFTER;
 use serde_json::Value;
 use vm2_slot::env::SlotEnv;
 
-use super::panel_client::Gateway;
+use super::panel_client::{ApiError, Gateway};
 
 const USAGE: &str = "\
 Usage: kin-gateway upgrade-probe snapshot <tag>
        kin-gateway upgrade-probe verify <tag> <baseline>
+       kin-gateway upgrade-probe drain <operation> <tag> <baseline>
+       kin-gateway upgrade-probe resume <operation>
 
 snapshot prints the running slots whose kernel is healthy as a JSON array.
 verify fails unless the panel reports <tag> and every slot of <baseline> is still healthy.
@@ -35,6 +37,12 @@ pub fn run(args: &[String]) -> i32 {
     let mode = match words.as_slice() {
         ["snapshot", _] => Mode::Snapshot,
         ["verify", tag, baseline] => Mode::Verify { tag, baseline },
+        ["drain", owner, target, baseline] => Mode::Drain {
+            owner,
+            target,
+            baseline,
+        },
+        ["resume", owner] => Mode::Resume { owner },
         _ => {
             eprint!("{USAGE}");
             return 64;
@@ -64,7 +72,7 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
-fn process_env() -> SlotEnv {
+pub fn process_env() -> SlotEnv {
     ENV_KEYS
         .into_iter()
         .fold(SlotEnv::from_process(), |env, key| {
@@ -78,7 +86,18 @@ fn process_env() -> SlotEnv {
 #[derive(Clone, Copy)]
 enum Mode<'a> {
     Snapshot,
-    Verify { tag: &'a str, baseline: &'a str },
+    Verify {
+        tag: &'a str,
+        baseline: &'a str,
+    },
+    Drain {
+        owner: &'a str,
+        target: &'a str,
+        baseline: &'a str,
+    },
+    Resume {
+        owner: &'a str,
+    },
 }
 
 struct Reader {
@@ -103,6 +122,12 @@ impl Reader {
     }
 
     async fn json(&mut self, path: &str) -> Result<Value, String> {
+        self.read_json(path)
+            .await?
+            .ok_or_else(|| format!("{path}: HTTP 404"))
+    }
+
+    async fn read_json(&mut self, path: &str) -> Result<Option<Value>, String> {
         let mut attempt = 0;
         loop {
             tokio::time::sleep(self.next.saturating_duration_since(Instant::now())).await;
@@ -115,10 +140,20 @@ impl Reader {
             let status = response.status().as_u16();
             if response.status().is_success() {
                 let mut body: Value = response.json().await.map_err(|e| format!("{path}: {e}"))?;
-                return Ok(match body.get_mut("data") {
+                return Ok(Some(match body.get_mut("data") {
                     Some(data) if !data.is_null() => data.take(),
                     _ => body,
-                });
+                }));
+            }
+            if status == 404 && path.starts_with("/api/panel/vms/") {
+                let body: Value = response
+                    .json()
+                    .await
+                    .map_err(|_| format!("{path}: HTTP 404"))?;
+                if body["error"]["code"] == "vm_not_found" {
+                    return Ok(None);
+                }
+                return Err(format!("{path}: HTTP 404"));
             }
             if status != 429 || attempt >= 3 {
                 return Err(format!("{path}: HTTP {status}"));
@@ -143,10 +178,13 @@ impl Reader {
         }
     }
 
-    async fn slot_healthy(&mut self, id: &str) -> Result<bool, String> {
+    async fn slot_healthy(&mut self, id: &str, recovery: bool) -> Result<bool, String> {
         let id: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
-        let detail = self.json(&format!("/api/panel/vms/{id}")).await?;
-        Ok(kernel_healthy(&detail))
+        match self.read_json(&format!("/api/panel/vms/{id}")).await? {
+            Some(detail) => Ok(kernel_healthy(&detail)),
+            None if recovery => Ok(true),
+            None => Err(format!("/api/panel/vms/{id}: HTTP 404")),
+        }
     }
 }
 
@@ -161,9 +199,71 @@ fn kernel_healthy(detail: &Value) -> bool {
         })
 }
 
+pub(crate) async fn verify_recovery(
+    env: &SlotEnv,
+    previous: &str,
+    target: &str,
+    baseline: &str,
+) -> Result<(), String> {
+    let version = Reader::new(env)?.json("/api/panel/version").await?;
+    if version["upgrade"]["state"] == "running" {
+        return Err("upgrade helper still running".into());
+    }
+    let tag = version["current_tag"].as_str().ok_or("missing version")?;
+    const VERIFIED_RESUME_FAILED: u64 = 75;
+    let rollback = version["upgrade"]["state"] == "failed"
+        && version["upgrade"]["exit_code"] != VERIFIED_RESUME_FAILED;
+    if tag != previous && (tag != target || rollback) {
+        return Err("previous version has not been restored".into());
+    }
+    verify(&mut Reader::new(env)?, tag, baseline, true).await
+}
+
 async fn probe(env: &SlotEnv, mode: Mode<'_>) -> Result<Option<Vec<String>>, String> {
     let mut reader = Reader::new(env)?;
     match mode {
+        Mode::Drain { owner, .. } | Mode::Resume { owner } => {
+            let (action, target, baseline) = if let Mode::Drain {
+                target, baseline, ..
+            } = mode
+            {
+                ("drain", target, baseline)
+            } else {
+                ("resume", "", "")
+            };
+            let result = reader
+                .gateway
+                .post(
+                    "/api/panel/update",
+                    &serde_json::json!({"maintenance":action, "owner":owner, "confirm":true, "target":target, "baseline":baseline}),
+                    Duration::from_secs(135),
+                )
+                .await
+                .map_err(|error| match error {
+                    ApiError::Unanswered(message) => message,
+                    ApiError::Refused {
+                        status,
+                        message,
+                        data,
+                        ..
+                    } => format!(
+                        "{action}: HTTP {status}: {message}, busy slots: {}",
+                        data["busy_slots"]
+                    ),
+                })?;
+            let expected = if action == "drain" { "upgrade" } else { "off" };
+            if result["maintenance"]["mode"] != expected {
+                return Err(format!("{action}: unexpected maintenance state"));
+            }
+            if action == "drain" {
+                let tag = result["current_tag"]
+                    .as_str()
+                    .filter(|tag| vm2_panel::handlers::release::is_release_tag(tag))
+                    .ok_or("Invalid current release tag")?;
+                println!("{tag}");
+            }
+            Ok(None)
+        }
         Mode::Snapshot => {
             let list = reader.json("/api/panel/vms").await?;
             let vms = list
@@ -173,35 +273,45 @@ async fn probe(env: &SlotEnv, mode: Mode<'_>) -> Result<Option<Vec<String>>, Str
             let mut healthy = Vec::new();
             for vm in vms.iter().filter(|vm| vm["status"] == "running") {
                 let id = vm["id"].as_str().ok_or("Invalid slot list")?;
-                if reader.slot_healthy(id).await? {
+                if reader.slot_healthy(id, false).await? {
                     healthy.push(id.to_owned());
                 }
             }
             Ok(Some(healthy))
         }
         Mode::Verify { tag, baseline } => {
-            match reader.gateway.health(Duration::from_secs(4)).await {
-                Ok(200..=299) => {}
-                Ok(status) => return Err(format!("Backend health: HTTP {status}")),
-                Err(e) => return Err(format!("Backend health: {e}")),
-            }
-            let version = reader.json("/api/panel/version").await?;
-            if version["current_tag"] != tag {
-                let current = version["current_tag"].as_str().unwrap_or("unknown");
-                return Err(format!("Backend still at {current}"));
-            }
-            let ids: Vec<String> = serde_json::from_str(baseline)
-                .map_err(|_| "Invalid baseline slot list".to_owned())?;
-            for id in ids {
-                if !reader.slot_healthy(&id).await? {
-                    return Err(format!(
-                        "Previously healthy slot {id} failed kernel verification"
-                    ));
-                }
-            }
+            verify(&mut reader, tag, baseline, false).await?;
             Ok(None)
         }
     }
+}
+
+async fn verify(
+    reader: &mut Reader,
+    tag: &str,
+    baseline: &str,
+    recovery: bool,
+) -> Result<(), String> {
+    match reader.gateway.health(Duration::from_secs(4)).await {
+        Ok(200..=299) => {}
+        Ok(status) => return Err(format!("Backend health: HTTP {status}")),
+        Err(e) => return Err(format!("Backend health: {e}")),
+    }
+    let version = reader.json("/api/panel/version").await?;
+    if version["current_tag"] != tag {
+        let current = version["current_tag"].as_str().unwrap_or("unknown");
+        return Err(format!("Backend still at {current}"));
+    }
+    let ids: Vec<String> =
+        serde_json::from_str(baseline).map_err(|_| "Invalid baseline slot list".to_owned())?;
+    for id in ids {
+        if !reader.slot_healthy(&id, recovery).await? {
+            return Err(format!(
+                "Previously healthy slot {id} failed kernel verification"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -587,16 +587,18 @@ impl SchedulerPersistenceStore {
 
     pub async fn load_topology_openai_degraded(
         &self,
-    ) -> Result<Option<HashMap<String, bool>>, StoreError> {
+    ) -> Result<Option<OpenAiDegradedTopology>, StoreError> {
         let client = self.topology_client().await?;
-        let rows = match client
-            .query(
-                "SELECT vm_id, restricted FROM plugin_slot_states \
-                 WHERE plugin_id = 'openai-degraded' AND (restricted OR status = 'degraded')",
+        let (rows, enabled_plugin) = match tokio::try_join!(
+            client.query(
+                "SELECT vm_id, status, restricted, last_signals_json FROM plugin_slot_states \
+                 WHERE plugin_id = 'openai-degraded' \
+                   AND (restricted OR status = 'degraded' \
+                        OR (last_signals_json IS NOT NULL AND last_signals_json LIKE '%recovery_warmup%'))",
                 &[],
-            )
-            .await
-        {
+            ),
+            client.query_opt("SELECT config_json FROM plugins WHERE id = 'openai-degraded' AND enabled", &[]),
+        ) {
             Ok(rows) => rows,
             Err(e)
                 if e.as_db_error()
@@ -613,20 +615,114 @@ impl SchedulerPersistenceStore {
                 ));
             }
         };
-        let mut out = HashMap::with_capacity(rows.len());
+        let mut out = OpenAiDegradedTopology::default();
+        if let Some(plugin) = enabled_plugin {
+            let raw = plugin
+                .try_get::<_, Option<&str>>(0)
+                .map_err(|e| StoreError::Database(format!("plugins.config_json: {e}")))?;
+            out.restrict_images_on_degraded = raw
+                .and_then(|s| serde_json::from_str::<Map<String, Value>>(s).ok())
+                .and_then(|cfg| match cfg.get("restrict_images_on_degraded") {
+                    None => Some(false),
+                    Some(value) => value.as_bool(),
+                });
+            if out.restrict_images_on_degraded.is_none() {
+                tracing::warn!(
+                    "invalid openai-degraded plugin config, preserving live image policy"
+                );
+            }
+        }
         for row in rows {
             let vm_id = row
                 .try_get::<_, &str>(0)
                 .map_err(|e| StoreError::Database(format!("plugin_slot_states.vm_id: {e}")))?;
             let id = vm_id.trim();
-            if !id.is_empty() {
-                let restricted = row.try_get::<_, bool>(1).map_err(|e| {
-                    StoreError::Database(format!("plugin_slot_states.restricted: {e}"))
-                })?;
-                out.insert(id.to_owned(), restricted);
+            if id.is_empty() {
+                continue;
+            }
+            let status = row
+                .try_get::<_, &str>(1)
+                .map_err(|e| StoreError::Database(format!("plugin_slot_states.status: {e}")))?;
+            let restricted = row
+                .try_get::<_, bool>(2)
+                .map_err(|e| StoreError::Database(format!("plugin_slot_states.restricted: {e}")))?;
+            if restricted || status.trim() == "degraded" {
+                out.degraded.insert(id.to_owned(), restricted);
+                continue;
+            }
+            let signals_raw = row.try_get::<_, Option<&str>>(3).map_err(|e| {
+                StoreError::Database(format!("plugin_slot_states.last_signals_json: {e}"))
+            })?;
+            if let Some(warmup) = signals_raw.and_then(parse_recovery_warmup_json) {
+                out.recovery_warmup.insert(id.to_owned(), warmup);
             }
         }
         Ok(Some(out))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenAiDegradedTopology {
+    pub restrict_images_on_degraded: Option<bool>,
+    pub degraded: HashMap<String, bool>,
+    pub recovery_warmup: HashMap<String, scheduler_proto::RecoveryWarmupTelemetry>,
+}
+
+impl Default for OpenAiDegradedTopology {
+    fn default() -> Self {
+        Self {
+            restrict_images_on_degraded: Some(false),
+            degraded: HashMap::new(),
+            recovery_warmup: HashMap::new(),
+        }
+    }
+}
+
+fn parse_recovery_warmup_json(raw: &str) -> Option<scheduler_proto::RecoveryWarmupTelemetry> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let obj = val.get("recovery_warmup")?.as_object()?;
+    let max_concurrency = obj.get("max_concurrency").and_then(Value::as_u64)?;
+    let until_ms = obj.get("until_ms").and_then(Value::as_u64)?;
+    if max_concurrency == 0 || max_concurrency > 64 || until_ms == 0 {
+        return None;
+    }
+    Some(scheduler_proto::RecoveryWarmupTelemetry {
+        max_concurrency: max_concurrency as u32,
+        until_ms,
+    })
+}
+
+#[cfg(test)]
+mod recovery_warmup_tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_recovery_warmup_and_rejects_disabled_or_invalid() {
+        let valid = r#"{"decision_id":"d1","recovery_warmup":{"max_concurrency":1,"until_ms":1800000000000}}"#;
+        assert_eq!(
+            parse_recovery_warmup_json(valid),
+            Some(scheduler_proto::RecoveryWarmupTelemetry {
+                max_concurrency: 1,
+                until_ms: 1_800_000_000_000,
+            })
+        );
+        assert_eq!(
+            parse_recovery_warmup_json(
+                r#"{"recovery_warmup":{"max_concurrency":0,"until_ms":1800000000000}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_recovery_warmup_json(
+                r#"{"recovery_warmup":{"max_concurrency":65,"until_ms":1800000000000}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_recovery_warmup_json(r#"{"recovery_warmup":{"max_concurrency":1,"until_ms":0}}"#),
+            None
+        );
+        assert_eq!(parse_recovery_warmup_json("not json"), None);
     }
 }
 

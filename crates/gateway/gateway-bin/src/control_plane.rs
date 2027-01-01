@@ -464,6 +464,44 @@ impl ControlPlaneRuntime {
             }));
         let gpt_policy =
             GptPolicyCache::load(vm2_store.clone(), tokio::runtime::Handle::current()).await;
+        {
+            let ps_for_ctx = Arc::clone(&policy_store);
+            let gpt_for_ctx = Arc::clone(&gpt_policy);
+            let _ = wired.dataplane.failover.model_context_window.set(Arc::new(
+                move |family, raw_model, wants_1m| match family {
+                    scheduler_proto::ModelFamily::Claude => {
+                        gateway_upstream::context_limit::resolve_claude_context_window_from_doc(
+                            &ps_for_ctx.claude_doc(),
+                            raw_model,
+                            wants_1m,
+                        )
+                    }
+                    scheduler_proto::ModelFamily::Gemini => {
+                        gateway_upstream::context_limit::resolve_gemini_context_window_from_doc(
+                            &ps_for_ctx.gemini_doc(),
+                            raw_model,
+                        )
+                    }
+                    scheduler_proto::ModelFamily::Openai => {
+                        gateway_upstream::context_limit::resolve_openai_context_window_from_doc(
+                            &gpt_for_ctx.policy(),
+                            raw_model,
+                        )
+                    }
+                    scheduler_proto::ModelFamily::Other => None,
+                },
+            ));
+            let gpt_for_tier = Arc::clone(&gpt_policy);
+            let _ = wired
+                .dataplane
+                .failover
+                .gpt_priority_supported
+                .set(Arc::new(move |raw_model| {
+                    gpt_for_tier.with_policy(|doc| {
+                        gateway_upstream::model_supports_priority_in_gpt_policy(doc, raw_model)
+                    })
+                }));
+        }
         let codex_supervisor = Arc::new(CodexKernelSupervisor::for_gateway(cfg));
 
         // 3. Shared `UsageDeps` with `GatewayPriceEngine`, PR #4294 `codex_metrics`, and live
@@ -1280,6 +1318,7 @@ impl ControlPlaneRuntime {
         let plugin_world = Arc::new(GatewayOpenAiDegradedWorld {
             slots: Arc::clone(&slot_plane),
             update_degraded,
+            update_image_policy: wired.degraded_image_policy_callback(),
             monitors_shared: monitors.shared.clone(),
             patch_runtime: panel_parts
                 .state
@@ -2090,6 +2129,24 @@ mod tests {
         bluegreen: bool,
         test: impl AsyncFnOnce(&Arc<ControlPlaneRuntime>, &deadpool_postgres::Object, &str),
     ) {
+        with_leader_runtime(bluegreen, async |cp, sql, schema, wired| {
+            test(cp, sql, schema).await;
+            wired
+                .stop_background_jobs_graceful(Duration::from_secs(2))
+                .await;
+        })
+        .await;
+    }
+
+    async fn with_leader_runtime(
+        bluegreen: bool,
+        test: impl AsyncFnOnce(
+            &Arc<ControlPlaneRuntime>,
+            &deadpool_postgres::Object,
+            &str,
+            &mut WiredGatewayRuntime,
+        ),
+    ) {
         let Some(base) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
@@ -2143,11 +2200,7 @@ mod tests {
         )
         .await;
         handover.set_role(GatewayRole::Leader);
-        test(&cp, &sql, schema.as_str()).await;
-
-        wired
-            .stop_background_jobs_graceful(Duration::from_secs(2))
-            .await;
+        test(&cp, &sql, schema.as_str(), &mut wired).await;
         sql.batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
             .await
             .unwrap();
@@ -2161,7 +2214,8 @@ mod tests {
         use vm2_panel::handlers::{RequestMeta, slots::fleet::put_package};
         use vm2_slot::jscompat_local::json::JsValue;
 
-        with_leader(false, async |cp, _, _| {
+        with_leader_runtime(false, async |cp, _, _, wired| {
+            wired.stop_background_jobs_graceful(Duration::from_secs(2)).await;
             let slots = [
                 ("vm-401", "claude_vm", "anthropic"),
                 ("vm-402", "codex_vm", "openai"),
@@ -2177,6 +2231,8 @@ mod tests {
             });
             for (id, kind, platform) in slots {
                 let key = format!("{kind}:{id}");
+                assert!(cp.engine.config_snapshot().get_node(&key).is_some(), "{kind}");
+                assert!(cp.engine.is_node_effectively_schedulable(&key), "{kind}");
                 let home = std::path::Path::new(&cp.vm_store.vms_dir()).join(id).join("cli-home");
                 std::fs::create_dir_all(home).unwrap();
                 let vm = json!({
@@ -2213,7 +2269,10 @@ mod tests {
                         remote_addr: None,
                         encrypted: false,
                     };
-                    let mut doc = json!({"type": "vm2api-vm-package", "version": 2, "vm": vm});
+                    let mut doc = json!({
+                        "type": "vm2api-vm-package", "version": 2, "vm": vm,
+                        "proxy": {"kind": "local"}
+                    });
                     if let Some(cred) = credential {
                         doc["credential"] = cred;
                     }
@@ -2224,9 +2283,32 @@ mod tests {
                         Body::from(doc.to_string()),
                     ).await;
                     assert_eq!(resp.status().as_u16(), expected, "{kind}");
+                    assert!(cp.engine.config_snapshot().get_node(&key).is_some(), "{kind}");
                     assert_eq!(cp.engine.identity_drift_locked(&key), !unlock, "{kind}");
                     assert_eq!(cp.engine.is_node_effectively_schedulable(&key), unlock, "{kind}");
                 }
+            }
+            wired.sync_topology_now("package_stopped").await.unwrap();
+            for (id, kind, _) in slots {
+                let key = format!("{kind}:{id}");
+                let live = cp.engine.live_snapshot();
+                let node = live.nodes.iter().find(|n| n.node_key.as_str() == key).unwrap();
+                assert_eq!(node.unschedulable_reason.as_deref(), Some("vm_status_stopped"), "{kind}");
+                assert!(!cp.engine.identity_drift_locked(&key), "{kind}");
+                assert!(!cp.engine.is_node_effectively_schedulable(&key), "{kind}");
+                cp.vm_store.patch(id, |vm| {
+                    vm.set("status", "running");
+                    vm2_slot::vm_file::Patch::Mutated
+                }).unwrap().unwrap();
+            }
+            wired.sync_topology_now("package_running").await.unwrap();
+            for (id, kind, _) in slots {
+                let key = format!("{kind}:{id}");
+                let live = cp.engine.live_snapshot();
+                let node = live.nodes.iter().find(|n| n.node_key.as_str() == key).unwrap();
+                assert!(node.enabled, "{kind}");
+                assert!(!cp.engine.identity_drift_locked(&key), "{kind}");
+                assert!(cp.engine.is_node_effectively_schedulable(&key), "{kind} {:?}", node.unschedulable_reason);
             }
         }).await;
     }

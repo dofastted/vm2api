@@ -526,6 +526,10 @@ pub(crate) fn guess_image_media_type(url: &str) -> CompactString {
         CompactString::const_new("image/webp")
     } else if path.ends_with(".gif") {
         CompactString::const_new("image/gif")
+    } else if path.ends_with(".heic") {
+        CompactString::const_new("image/heic")
+    } else if path.ends_with(".heif") {
+        CompactString::const_new("image/heif")
     } else {
         CompactString::const_new("image/png")
     }
@@ -2438,12 +2442,12 @@ fn parse_anthropic_media_block(kind: MediaKind, bobj: &Map<String, Value>) -> Op
         MediaKind::Audio => "audio/wav",
         MediaKind::Video => "video/mp4",
     };
-    let raw_mime = src
+    let explicit_mime = src
         .get("media_type")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_mime);
+        .filter(|s| !s.is_empty());
+    let mut embedded_mime = None;
     let filename = bobj
         .get("title")
         .or_else(|| src.get("filename"))
@@ -2457,7 +2461,10 @@ fn parse_anthropic_media_block(kind: MediaKind, bobj: &Map<String, Value>) -> Op
             if url.is_empty() {
                 return None;
             }
-            if let Some((_data_mime, data)) = split_data_url(url) {
+            if let Some((mime, data)) = split_data_url(url) {
+                if mime != "application/octet-stream" {
+                    embedded_mime = Some(mime);
+                }
                 MediaSource::Base64 { data }
             } else {
                 MediaSource::Url {
@@ -2516,7 +2523,10 @@ fn parse_anthropic_media_block(kind: MediaKind, bobj: &Map<String, Value>) -> Op
     let media_type = if src_type == "text" && src.get("media_type").is_none() {
         CompactString::const_new("text/plain")
     } else {
-        CompactString::from(raw_mime)
+        explicit_mime
+            .map(CompactString::from)
+            .or(embedded_mime)
+            .unwrap_or_else(|| CompactString::from(default_mime))
     };
 
     let detail = bobj

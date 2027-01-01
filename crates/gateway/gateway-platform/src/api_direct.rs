@@ -1719,6 +1719,8 @@ pub enum OpenAiApiDirectPayload {
         #[serde(skip_serializing_if = "Option::is_none")]
         tool_choice: Option<Value>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        parallel_tool_calls: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         temperature: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         top_p: Option<f64>,
@@ -1808,10 +1810,35 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
     ) -> Result<OutboundRequest<Self::NativePayload>, BuildError> {
         let (raw_model, explicitly_mapped) =
             resolve_api_direct_model_ex(draft, ctx, &self.model_map)?;
-        let model = if explicitly_mapped {
+        let normalized_model = if explicitly_mapped {
             raw_model
         } else {
             gateway_proto::normalize_claude_dotted_model_alias(&raw_model).into_owned()
+        };
+        let strip_fast_alias = match ctx.service_tier_policy {
+            gateway_ir::PoolServiceTierPolicy::FollowClient => false,
+            gateway_ir::PoolServiceTierPolicy::ForceStandard => true,
+            gateway_ir::PoolServiceTierPolicy::ForceFast => {
+                !explicitly_mapped || ctx.service_tier_priority_supported == Some(false)
+            }
+        };
+        let model = if strip_fast_alias {
+            crate::codex_oauth::resolve_codex_fast_alias(&normalized_model).0
+        } else {
+            normalized_model
+        };
+        let resolved_service_tier = match ctx.service_tier_policy {
+            gateway_ir::PoolServiceTierPolicy::FollowClient => {
+                crate::sanitize_openai_direct_service_tier(draft.params().service_tier.as_deref())
+            }
+            gateway_ir::PoolServiceTierPolicy::ForceFast => {
+                if ctx.service_tier_priority_supported == Some(false) {
+                    None
+                } else {
+                    crate::sanitize_openai_direct_service_tier(Some("priority"))
+                }
+            }
+            gateway_ir::PoolServiceTierPolicy::ForceStandard => None,
         };
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -1873,9 +1900,7 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                     None
                 };
 
-                let service_tier = crate::sanitize_openai_direct_service_tier(
-                    draft.params().service_tier.as_deref(),
-                );
+                let service_tier = resolved_service_tier;
                 let chat_inbound = draft.facts().inbound_proto == WireProtocol::OpenAiChat;
                 let store = chat_inbound
                     .then(|| {
@@ -1893,6 +1918,10 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                 let payload = OpenAiApiDirectPayload::ChatCompletions {
                     model,
                     messages,
+                    parallel_tool_calls: draft
+                        .params()
+                        .parallel_tool_calls
+                        .filter(|_| !tools.is_empty()),
                     tools,
                     tool_choice,
                     temperature: draft.params().temperature,
@@ -1945,9 +1974,7 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                     .params()
                     .parallel_tool_calls
                     .filter(|_| !tools.is_empty());
-                let service_tier = crate::sanitize_openai_direct_service_tier(
-                    draft.params().service_tier.as_deref(),
-                );
+                let service_tier = resolved_service_tier;
                 let include = draft.passthrough().responses_include.clone();
                 let switched_or_purified = ctx.slot_switched || ctx.session_purified;
                 let previous_response_id = if switched_or_purified {
@@ -2015,7 +2042,7 @@ fn resolve_openai_direct_effort(draft: &AttemptDraft) -> Option<String> {
     if draft.params().thinking == ThinkingMode::Disabled {
         return None;
     }
-    draft
+    let raw = draft
         .params()
         .effort
         .as_deref()
@@ -2024,8 +2051,20 @@ fn resolve_openai_direct_effort(draft: &AttemptDraft) -> Option<String> {
             _ => None,
         })
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+        .filter(|s| !s.is_empty())?;
+    if matches!(
+        draft.facts().inbound_proto,
+        WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses
+    ) {
+        return Some(raw.to_owned());
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "auto" | "adaptive" => None,
+        "max" | "ultra" => Some("xhigh".to_owned()),
+        "off" | "disabled" | "0" => Some("none".to_owned()),
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" => Some(raw.to_ascii_lowercase()),
+        _ => None,
+    }
 }
 
 fn build_standard_responses_reasoning(draft: &AttemptDraft) -> Option<Value> {
@@ -3356,30 +3395,29 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
             .and_then(|c| c.first())
         {
             if let Some(msg) = choice.get("message").and_then(Value::as_object) {
-                if let Some(rc) = msg
+                let (content, part_thinking) = extract_delta_content(msg.get("content"));
+                let mut reasoning = msg
                     .get("reasoning_content")
                     .or_else(|| msg.get("reasoning"))
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
+                    .unwrap_or_default()
+                    .to_owned();
+                reasoning.push_str(&part_thinking);
+                if !reasoning.is_empty() {
                     out.push(FlatStreamEvent::ThinkingStart {
                         index: next_idx,
                         item_id: None,
                     });
                     out.push(FlatStreamEvent::ThinkingDelta {
                         index: next_idx,
-                        text: rc.to_owned(),
+                        text: reasoning,
                     });
                     next_idx += 1;
                 }
-                if let Some(content) = msg
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
+                if !content.is_empty() {
                     out.push(FlatStreamEvent::TextDelta {
                         index: next_idx,
-                        text: content.to_owned(),
+                        text: content,
                         phase: None,
                     });
                     if let Some(signature) = json_google_extra_signature(msg.get("extra_content")) {
@@ -3390,7 +3428,17 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
                     }
                     next_idx += 1;
                 }
-                if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+                if let Some(tcs) = msg
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .filter(|calls| !calls.is_empty())
+                    .map(Vec::as_slice)
+                    .or_else(|| {
+                        msg.get("function_call")
+                            .filter(|call| call.is_object())
+                            .map(std::slice::from_ref)
+                    })
+                {
                     for tc in tcs {
                         let raw_id = tc.get("id").and_then(Value::as_str).unwrap_or_default();
                         let cid = ids.resolve(raw_id, "call_", next_idx as usize);
@@ -3403,6 +3451,10 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_owned();
+                        if name.trim().is_empty() {
+                            continue;
+                        }
+                        reason = FlatStopReason::ToolUse;
                         let args = fn_obj
                             .and_then(|f| f.get("arguments"))
                             .and_then(Value::as_str)
@@ -3434,7 +3486,7 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
                     "tool_calls" | "function_call" => FlatStopReason::ToolUse,
                     "length" => FlatStopReason::MaxTokens,
                     "content_filter" => FlatStopReason::ContentFilter,
-                    _ => FlatStopReason::EndTurn,
+                    _ => reason,
                 };
             }
         }
@@ -3489,6 +3541,10 @@ fn extract_delta_content(raw: Option<&Value>) -> (String, String) {
     let mut text = String::new();
     let mut thinking = String::new();
     for part in arr {
+        if let Some(s) = part.as_str() {
+            text.push_str(s);
+            continue;
+        }
         let ptype = part.get("type").and_then(Value::as_str).unwrap_or("");
         match ptype {
             "thinking" | "reasoning" => {
@@ -3500,6 +3556,7 @@ fn extract_delta_content(raw: Option<&Value>) -> (String, String) {
                     thinking.push_str(t);
                 }
             }
+            "image" | "image_url" | "input_image" | "audio" | "input_audio" => {}
             _ => {
                 if let Some(t) = part.get("text").and_then(Value::as_str) {
                     text.push_str(t);

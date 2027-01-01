@@ -320,9 +320,14 @@ pub enum IntraTierStrategy {
     Fill,
     CacheFirst,
     Ordered,
+    QuotaBalanced,
 }
 
 impl IntraTierStrategy {
+    pub fn is_balanced(self) -> bool {
+        matches!(self.canonical(), Self::Balanced | Self::QuotaBalanced)
+    }
+
     #[inline]
     pub fn canonical(self) -> Self {
         match self {
@@ -390,6 +395,25 @@ pub enum ThinkingSignatureReplaceMode {
     Inherit,
     On,
     Off,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceTierPolicy {
+    #[default]
+    FollowClient,
+    ForceFast,
+    ForceStandard,
+}
+
+impl ServiceTierPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FollowClient => "follow_client",
+            Self::ForceFast => "force_fast",
+            Self::ForceStandard => "force_standard",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]

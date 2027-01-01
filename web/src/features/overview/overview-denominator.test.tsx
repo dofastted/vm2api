@@ -53,6 +53,7 @@ vi.mock('@/components/layout/authenticated-layout', async () => {
 
 const mockQueryState = vi.hoisted(() => ({
   useRealQuery: false,
+  reconciliation: { pending: 0, uncertain: 0 },
   role: 'user' as 'admin' | 'super' | 'user',
   geminiEnvironments: [] as Array<Record<string, unknown>>,
   geminiCalls: [] as Array<{ enabled?: boolean; refetchInterval?: unknown }>,
@@ -124,6 +125,9 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
       if (mockQueryState.useRealQuery) {
         return actual.useQuery(options as UseQueryOptions<unknown>)
       }
+      if (key.includes('quota-reconciliation')) {
+        return { data: mockQueryState.reconciliation }
+      }
       if (key.includes('me')) {
         return {
           data: { user: 'u1', role: mockQueryState.role },
@@ -158,6 +162,22 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
         error: null,
       }
     },
+  }
+})
+
+it('only alerts administrators to actionable quota holds on the overview', () => {
+  mockQueryState.role = 'admin'
+  try {
+    mockQueryState.reconciliation = { pending: 0, uncertain: 123 }
+    const old = renderToStaticMarkup(<OverviewPage />)
+    expect(old).not.toMatch(/请求次数待核对|还不能确定/)
+    mockQueryState.reconciliation.pending = 2
+    const mixed = renderToStaticMarkup(<OverviewPage />)
+    expect(mixed).toContain('请求次数待核对 2 条')
+    expect(mixed).not.toContain('还不能确定')
+  } finally {
+    mockQueryState.reconciliation = { pending: 0, uncertain: 0 }
+    mockQueryState.role = 'user'
   }
 })
 

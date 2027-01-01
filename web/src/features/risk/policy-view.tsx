@@ -106,6 +106,20 @@ export function RiskPolicyView({
 
   useEffect(() => onDirtyChange(anyDirty), [anyDirty, onDirtyChange])
 
+  useEffect(() => {
+    if (
+      focusSection !== 'tier1' &&
+      focusSection !== 'tier2' &&
+      focusSection !== 'tier3'
+    ) {
+      return
+    }
+    const el = document.getElementById(`jump-${focusSection}`)
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }
+  }, [focusSection])
+
   return (
     <div className='space-y-6'>
       <JumpBar

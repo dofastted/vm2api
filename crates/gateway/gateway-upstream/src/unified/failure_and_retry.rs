@@ -1696,6 +1696,9 @@ pub(super) fn render_pending_terminal_response(
     panel_diagnostics: bool,
     is_pinned_diagnostic: bool,
 ) -> RenderedClientResponse {
+    if pending.canonical.code == "codex_submission_uncertain" && !pending.canonical.retryable {
+        return with_no_retry_header(write_error_as(inbound_proto, &pending.canonical));
+    }
     // Only the kernel classifier sets this signature; model text discussing policy must not trigger it.
     if pending.scheduler_signature.as_deref()
         == Some(crate::quota_headers::IMAGE_GENERATION_BLOCKED)
@@ -1704,6 +1707,11 @@ pub(super) fn render_pending_terminal_response(
             inbound_proto,
             &pending.canonical,
         ));
+    }
+    if pending.canonical.code == crate::google_ai_plan::GOOGLE_AI_PLAN_UNCERTAIN
+        && !pending.canonical.retryable
+    {
+        return with_no_retry_header(write_error_as(inbound_proto, &pending.canonical));
     }
     if is_pinned_diagnostic {
         let mut rendered = write_error_as(inbound_proto, &pending.canonical);

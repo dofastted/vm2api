@@ -1780,7 +1780,7 @@ mod tests {
         ));
         let view = crate::cp_wire::p6r::PoolProxies(svc.clone());
         let picked = || {
-            view.auto_import_proxy_row(false)
+            view.auto_import_proxy_row()
                 .map(|r| r.get("id").unwrap().to_js_string())
         };
         assert_eq!(picked().as_deref(), Some("px-external"));

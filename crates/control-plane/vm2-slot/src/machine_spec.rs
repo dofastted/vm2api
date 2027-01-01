@@ -21,66 +21,9 @@ pub const VM_DISK_GB_MIN: f64 = 1.0;
 pub const VM_DISK_GB_MAX: f64 = 200.0;
 const SERIAL_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
-pub const SMBIOS_CATALOG: [[&str; 4]; 18] = [
-    ["Dell Inc.", "OptiPlex 7090", "1.0", "OptiPlex"],
-    ["Dell Inc.", "Latitude 5440", "1.0", "Latitude"],
-    ["Dell Inc.", "XPS 15 9530", "1.0", "XPS"],
-    [
-        "LENOVO",
-        "ThinkPad T14 Gen 3",
-        "ThinkPad T14 Gen 3",
-        "ThinkPad T14 Gen 3",
-    ],
-    [
-        "LENOVO",
-        "ThinkPad X1 Carbon Gen 11",
-        "ThinkPad X1 Carbon Gen 11",
-        "ThinkPad X1 Carbon Gen 11",
-    ],
-    [
-        "HP",
-        "HP EliteBook 840 G8",
-        "1.0",
-        "103C_5336AN HP EliteBook",
-    ],
-    ["HP", "HP ProBook 450 G9", "1.0", "103C_5336AN HP ProBook"],
-    [
-        "ASUSTeK COMPUTER INC.",
-        "ExpertBook B1502CBA",
-        "1.0",
-        "ExpertBook",
-    ],
-    ["Acer", "TravelMate P215-54", "V1.0", "TravelMate"],
-    ["Framework", "Laptop 13", "1.0", "Laptop"],
-    [
-        "Micro-Star International Co. Ltd.",
-        "Modern 15 A11MU",
-        "1.0",
-        "Modern",
-    ],
-    ["GIGABYTE", "AERO 16 YE5", "1.0", "AERO"],
-    ["Dell Inc.", "Precision 3560", "1.0", "Precision"],
-    ["Dell Inc.", "Inspiron 15 3520", "1.0", "Inspiron"],
-    [
-        "LENOVO",
-        "ThinkCentre M70q Gen 3",
-        "ThinkCentre M70q Gen 3",
-        "ThinkCentre M70q",
-    ],
-    [
-        "HP",
-        "HP EliteDesk 800 G6",
-        "1.0",
-        "103C_53307F HP EliteDesk",
-    ],
-    [
-        "ASUSTeK COMPUTER INC.",
-        "VivoBook 15 X1502ZA",
-        "1.0",
-        "VivoBook",
-    ],
-    ["Acer", "Veriton N4670G", "V1.0", "Veriton"],
-];
+/// Generic synthetic fallback SMBIOS entry; real OEM hardware DBs live only in closed-source kin-computer backup.
+pub const SMBIOS_CATALOG: [[&str; 4]; 1] =
+    [["Standard PC Systems", "Workstation", "1.0", "Workstation"]];
 
 pub trait MachineRandom: Send + Sync {
     fn int_below(&self, n: usize) -> usize;
@@ -169,23 +112,35 @@ pub const DEFAULT_COMPUTER_OS: &str = "linux";
 pub fn normalize_computer_os(raw: Option<&str>) -> Option<&'static str> {
     match js_trim(raw?).to_lowercase().as_str() {
         "linux" => Some("linux"),
+        "macos" | "darwin" | "mac" => Some("macos"),
+        "windows" | "win32" | "win" => Some("windows"),
         _ => None,
     }
 }
 
 pub fn coerce_legacy_computer_os(raw: Option<&str>) -> Option<&'static str> {
     match js_trim(raw?).to_lowercase().as_str() {
-        "linux" | "macos" | "darwin" | "windows" | "win32" | "auto" => Some("linux"),
+        "linux" | "auto" => Some("linux"),
+        "macos" | "darwin" | "mac" => Some("macos"),
+        "windows" | "win32" | "win" => Some("windows"),
         _ => None,
     }
 }
 
-pub fn computer_os_family(_os: &str) -> &'static str {
-    "linux"
+pub fn computer_os_family(os: &str) -> &'static str {
+    match js_trim(os).to_lowercase().as_str() {
+        "macos" | "darwin" | "mac" => "darwin",
+        "windows" | "win32" | "win" => "win32",
+        _ => "linux",
+    }
 }
 
-pub fn computer_os_of_family(_family: &str) -> &'static str {
-    "linux"
+pub fn computer_os_of_family(family: &str) -> &'static str {
+    match js_trim(family).to_lowercase().as_str() {
+        "darwin" | "macos" | "mac" => "macos",
+        "win32" | "windows" | "win" => "windows",
+        _ => "linux",
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

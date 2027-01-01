@@ -1652,3 +1652,317 @@ pub(crate) async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_a
     assert_eq!(t7.explain.affinity.why, Some(AffinityWhy::TierRanked));
     release_ok(&eng, &t7.lease_id);
 }
+
+pub(crate) async fn openai_recovery_warmup_caps_effective_concurrency_until_expiry_or_redegrade() {
+    let now_ms = 1_770_000_000_000u64;
+    let clock = Arc::new(scheduler_core::ManualClock::new(now_ms));
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    let mut node_big = node_cfg(
+        "codex_vm:vm_big",
+        NodeType::CodexVm,
+        "vm_big",
+        Provider::Openai,
+        6,
+        3,
+        16,
+    );
+    node_big.capacity.sticky_overflow = 2;
+    let node_small = node_cfg(
+        "codex_vm:vm_small",
+        NodeType::CodexVm,
+        "vm_small",
+        Provider::Openai,
+        6,
+        1,
+        16,
+    );
+    let snap = ConfigSnapshot {
+        config_version: 1,
+        pools: vec![
+            PoolConfig {
+                id: CompactString::const_new("pool_big"),
+                session_overflow_policy: SessionOverflowPolicy::Strict,
+                session_busy_wait_ms: 0,
+                queue_wait_ms: 0,
+                unbound_idle_first_window_seconds: 0,
+                members: vec![member_cfg(
+                    "codex_vm:vm_big",
+                    NodeType::CodexVm,
+                    "vm_big",
+                    0,
+                )],
+                ..Default::default()
+            },
+            PoolConfig {
+                id: CompactString::const_new("pool_small"),
+                session_overflow_policy: SessionOverflowPolicy::Strict,
+                session_busy_wait_ms: 0,
+                queue_wait_ms: 0,
+                unbound_idle_first_window_seconds: 0,
+                members: vec![member_cfg(
+                    "codex_vm:vm_small",
+                    NodeType::CodexVm,
+                    "vm_small",
+                    0,
+                )],
+                ..Default::default()
+            },
+        ],
+        nodes: vec![node_big, node_small],
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_warmup"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap,
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+        ..Default::default()
+    });
+
+    let warmup_until = now_ms + 24 * 3_600_000;
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("codex_vm:vm_big"),
+                openai_degraded: Some(false),
+                openai_degraded_restricted: Some(false),
+                openai_recovery_warmup: Some(Some(RecoveryWarmupTelemetry {
+                    max_concurrency: 1,
+                    until_ms: warmup_until,
+                })),
+                ..Default::default()
+            },
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("codex_vm:vm_small"),
+                openai_degraded: Some(false),
+                openai_degraded_restricted: Some(false),
+                openai_recovery_warmup: Some(Some(RecoveryWarmupTelemetry {
+                    max_concurrency: 2,
+                    until_ms: warmup_until,
+                })),
+                ..Default::default()
+            },
+        ],
+    });
+
+    let live = eng.live_snapshot();
+    let big_live = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "codex_vm:vm_big")
+        .unwrap();
+    assert_eq!(big_live.max_concurrency, 3);
+    assert_eq!(big_live.effective_max_concurrency, 1);
+    assert_eq!(big_live.sticky_overflow_usable, 0);
+
+    let small_live = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "codex_vm:vm_small")
+        .unwrap();
+    assert_eq!(small_live.max_concurrency, 1);
+    assert_eq!(small_live.effective_max_concurrency, 1);
+
+    let mk_req = |rid: &str, pool: &str, sid: &str| {
+        let mut r = base_req(rid, pool, "gpt-5.4", ModelFamily::Openai, sid, None);
+        r.no_queue = true;
+        r
+    };
+
+    let l1 = eng.acquire(mk_req("r1", "pool_big", "s1")).await.unwrap();
+    let err2 = eng
+        .acquire(mk_req("r2", "pool_big", "s2"))
+        .await
+        .unwrap_err();
+    assert_eq!(err2.code(), ErrorCode::PoolExhausted);
+
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::DataPlane,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("codex_vm:vm_big"),
+            ..Default::default()
+        }],
+    });
+    let err2_partial = eng
+        .acquire(mk_req("r2_partial", "pool_big", "s2"))
+        .await
+        .unwrap_err();
+    assert_eq!(err2_partial.code(), ErrorCode::PoolExhausted);
+
+    clock.set(warmup_until);
+    let live_after_expiry = eng.live_snapshot();
+    let big_after_expiry = live_after_expiry
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "codex_vm:vm_big")
+        .unwrap();
+    assert_eq!(big_after_expiry.max_concurrency, 3);
+    assert_eq!(big_after_expiry.effective_max_concurrency, 3);
+    assert_eq!(big_after_expiry.sticky_overflow_usable, 2);
+
+    let l2 = eng
+        .acquire(mk_req("r2_ok", "pool_big", "s2"))
+        .await
+        .unwrap();
+    let l3 = eng
+        .acquire(mk_req("r3_ok", "pool_big", "s3"))
+        .await
+        .unwrap();
+    release_ok(&eng, &l1.lease_id);
+    release_ok(&eng, &l2.lease_id);
+    release_ok(&eng, &l3.lease_id);
+
+    let warmup_until_2 = warmup_until + 3_600_000;
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("codex_vm:vm_big"),
+            openai_recovery_warmup: Some(Some(RecoveryWarmupTelemetry {
+                max_concurrency: 1,
+                until_ms: warmup_until_2,
+            })),
+            ..Default::default()
+        }],
+    });
+    assert_eq!(
+        eng.live_snapshot()
+            .nodes
+            .iter()
+            .find(|n| n.node_key == "codex_vm:vm_big")
+            .unwrap()
+            .effective_max_concurrency,
+        1
+    );
+
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("codex_vm:vm_big"),
+            openai_degraded: Some(true),
+            openai_degraded_restricted: Some(true),
+            ..Default::default()
+        }],
+    });
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("codex_vm:vm_big"),
+            openai_degraded: Some(false),
+            openai_degraded_restricted: Some(false),
+            ..Default::default()
+        }],
+    });
+    assert_eq!(
+        eng.live_snapshot()
+            .nodes
+            .iter()
+            .find(|n| n.node_key == "codex_vm:vm_big")
+            .unwrap()
+            .effective_max_concurrency,
+        3
+    );
+}
+
+pub(crate) async fn openai_recovery_warmup_expiry_wakes_queued_waiter_without_telemetry() {
+    let now_ms = 1_770_000_000_000u64;
+    let clock = Arc::new(scheduler_core::ManualClock::new(now_ms));
+    let eng = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+    ));
+    let snap = ConfigSnapshot {
+        config_version: 1,
+        pools: vec![PoolConfig {
+            id: CompactString::const_new("pool_warmup_wake"),
+            queue_max: 8,
+            queue_wait_ms: 2_500,
+            recovery_wait_ms: 2_500,
+            session_overflow_policy: SessionOverflowPolicy::Strict,
+            session_busy_wait_ms: 0,
+            unbound_idle_first_window_seconds: 0,
+            members: vec![member_cfg(
+                "codex_vm:vm_wake",
+                NodeType::CodexVm,
+                "vm_wake",
+                0,
+            )],
+            ..Default::default()
+        }],
+        nodes: vec![node_cfg(
+            "codex_vm:vm_wake",
+            NodeType::CodexVm,
+            "vm_wake",
+            Provider::Openai,
+            6,
+            3,
+            16,
+        )],
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_warmup_wake"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap,
+        ..Default::default()
+    });
+
+    let warmup_until = now_ms + 500;
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("codex_vm:vm_wake"),
+            openai_recovery_warmup: Some(Some(RecoveryWarmupTelemetry {
+                max_concurrency: 1,
+                until_ms: warmup_until,
+            })),
+            ..Default::default()
+        }],
+    });
+
+    let l1 = eng
+        .acquire(base_req(
+            "req_1",
+            "pool_warmup_wake",
+            "gpt-5.4",
+            ModelFamily::Openai,
+            "s1",
+            None,
+        ))
+        .await
+        .unwrap();
+
+    let waiter = tokio::spawn({
+        let eng = Arc::clone(&eng);
+        async move {
+            eng.acquire(base_req(
+                "req_2",
+                "pool_warmup_wake",
+                "gpt-5.4",
+                ModelFamily::Openai,
+                "s2",
+                None,
+            ))
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!waiter.is_finished());
+    assert_eq!(eng.live_snapshot().pools[0].queue_depth, 1);
+
+    clock.advance_ms(600);
+    let acq = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("warmup expiry must wake queued waiter via cooldown heap")
+        .unwrap()
+        .expect("waiter must acquire once warmup expires without telemetry");
+    assert_eq!(acq.selected_node.node_key, "codex_vm:vm_wake");
+    release_ok(&eng, &l1.lease_id);
+    release_ok(&eng, &acq.lease_id);
+}

@@ -2211,6 +2211,52 @@ pub(super) fn populate_acp_extra_fields(
         .or_else(|| cap_list_has_native_media_options_runtime_ready.then_some(true))
         .or_else(|| worker_caps.and_then(|c| c.native_media_options_runtime_ready));
 
+    let cap_list_has_native_heic_images = routing_raw
+        .get("capabilities")
+        .or_else(|| gemini_obj.and_then(|g| g.get("capabilities")))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|s| matches!(s.trim(), "native_heic_images_v1" | "supports_heic_images"))
+        });
+    let native_heic_images = caps_obj
+        .as_ref()
+        .and_then(|c| {
+            c.get("native_heic_images_v1")
+                .or_else(|| c.get("supports_heic_images"))
+        })
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            routing_raw
+                .get("native_heic_images_v1")
+                .or_else(|| routing_raw.get("supports_heic_images"))
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| cap_list_has_native_heic_images.then_some(true))
+        .or_else(|| worker_caps.and_then(|c| c.native_heic_images_v1));
+
+    let cap_list_has_native_heic_runtime_ready = routing_raw
+        .get("capabilities")
+        .or_else(|| gemini_obj.and_then(|g| g.get("capabilities")))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|s| s.trim() == "native_heic_images_runtime_ready")
+        });
+    let native_heic_images_runtime_ready = caps_obj
+        .as_ref()
+        .and_then(|c| c.get("native_heic_images_runtime_ready"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            routing_raw
+                .get("native_heic_images_runtime_ready")
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| cap_list_has_native_heic_runtime_ready.then_some(true))
+        .or_else(|| worker_caps.and_then(|c| c.native_heic_images_runtime_ready));
+
     let mut merged_caps = caps_obj;
     if let Some(supported) = acp_admission {
         extra.insert("acp_admission_v1".to_owned(), Value::Bool(supported));
@@ -2277,6 +2323,24 @@ pub(super) fn populate_acp_extra_fields(
         let map = merged_caps.get_or_insert_with(Default::default);
         map.insert(
             "native_media_options_runtime_ready".to_owned(),
+            Value::Bool(ready),
+        );
+    }
+    if let Some(supported) = native_heic_images {
+        extra.insert("native_heic_images_v1".to_owned(), Value::Bool(supported));
+        extra.insert("supports_heic_images".to_owned(), Value::Bool(supported));
+        let map = merged_caps.get_or_insert_with(Default::default);
+        map.insert("native_heic_images_v1".to_owned(), Value::Bool(supported));
+        map.insert("supports_heic_images".to_owned(), Value::Bool(supported));
+    }
+    if let Some(ready) = native_heic_images_runtime_ready {
+        extra.insert(
+            "native_heic_images_runtime_ready".to_owned(),
+            Value::Bool(ready),
+        );
+        let map = merged_caps.get_or_insert_with(Default::default);
+        map.insert(
+            "native_heic_images_runtime_ready".to_owned(),
             Value::Bool(ready),
         );
     }

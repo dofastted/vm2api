@@ -11,9 +11,9 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use vm2_review::jev::config::{
-    SAFE_JEV_DEFAULT_MODEL, SAFE_JEV_MAX_QUESTIONS, SAFE_JEV_PROVIDER, is_safe_jev_url,
-    is_safe_jev_verdict_url, is_typesafe_base, is_typesafe_key_line, target_matches_provider,
-    timeout_limit,
+    SAFE_JEV_CONSENT_VERSION, SAFE_JEV_DEFAULT_BASE_URL, SAFE_JEV_DEFAULT_MODEL,
+    SAFE_JEV_MAX_QUESTIONS, SAFE_JEV_PROVIDER, is_safe_jev_verdict_url, is_typesafe_base,
+    is_typesafe_key_line, safe_jev_builtin_api_key, target_matches_provider, timeout_limit,
 };
 use vm2_review::jev::http::{
     LONG_CONTEXT_HEADER, MAX_TOKENS_EXCEEDED, http_error_outcome, is_typesafe_systemone,
@@ -285,6 +285,7 @@ struct NormalizedJevRuntimeConfig {
     base_url: String,
     model: Option<String>,
     api_keys: Vec<String>,
+    safe_jev_consent_ok: bool,
     safety_threshold: f64,
     block_if_below: bool,
     timeout_ms: u64,
@@ -299,6 +300,7 @@ pub struct RemoteHttpJevClassifier<T> {
     cursor: AtomicUsize,
     paused_keys: RwLock<HashMap<String, PausedKeyState>>,
     verdict_cache: RwLock<VerdictCache>,
+    safe_jev_builtin_api_key: Option<String>,
 }
 
 impl<T: JevHttpTransport> RemoteHttpJevClassifier<T> {
@@ -308,7 +310,16 @@ impl<T: JevHttpTransport> RemoteHttpJevClassifier<T> {
             cursor: AtomicUsize::new(0),
             paused_keys: RwLock::new(HashMap::new()),
             verdict_cache: RwLock::new(VerdictCache::default()),
+            safe_jev_builtin_api_key: safe_jev_builtin_api_key(),
         }
+    }
+
+    pub fn with_safe_jev_builtin_api_key(mut self, key: Option<&str>) -> Self {
+        self.safe_jev_builtin_api_key = key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self
     }
 
     pub fn transport(&self) -> &T {
@@ -330,7 +341,7 @@ impl<T: JevHttpTransport> RemoteHttpJevClassifier<T> {
 
     fn pause_key(&self, id: &str, status: u16, now: Instant) {
         let reason = match status {
-            401 => PauseReason::Auth,
+            401 | 403 => PauseReason::Auth,
             429 => PauseReason::RateLimited,
             529 => PauseReason::Overloaded,
             _ => return,
@@ -383,7 +394,11 @@ impl<T: JevHttpTransport> RemoteHttpJevClassifier<T> {
         if has_cooling {
             "上游限流，冷却中".to_owned()
         } else if has_auth {
-            "密钥失效".to_owned()
+            if all.iter().any(|t| is_safe_jev_verdict_url(&t.url)) {
+                "Safe-JEV 内置密钥已失效，请升级版本".to_owned()
+            } else {
+                "密钥失效".to_owned()
+            }
         } else {
             "服务暂不可用".to_owned()
         }
@@ -407,7 +422,19 @@ impl<T: JevHttpTransport> JevClassifier for RemoteHttpJevClassifier<T> {
         }
 
         let cfg = parse_runtime_config(jev_config);
-        let all_targets = build_jev_targets(&cfg);
+        if cfg.provider == SAFE_JEV_PROVIDER {
+            if !cfg.safe_jev_consent_ok {
+                return Ok(JevClassification::unavailable(
+                    "Safe-JEV 条款已更新，请重新确认",
+                ));
+            }
+            if self.safe_jev_builtin_api_key.is_none() {
+                return Ok(JevClassification::unavailable(
+                    "当前版本未内置 Safe-JEV 密钥",
+                ));
+            }
+        }
+        let all_targets = build_jev_targets(&cfg, self.safe_jev_builtin_api_key.as_deref());
         if all_targets.is_empty() {
             return Ok(JevClassification::safe(None, None));
         }
@@ -484,6 +511,16 @@ impl<T: JevHttpTransport> JevClassifier for RemoteHttpJevClassifier<T> {
             match self.transport.post_json(req).await {
                 Ok(resp) => {
                     if !resp.is_success() {
+                        if cfg.provider == SAFE_JEV_PROVIDER && matches!(resp.status, 401 | 403) {
+                            if !target.api_key.is_empty() {
+                                self.pause_key(&target.id, resp.status, Instant::now());
+                            }
+                            skipped_urls.insert(target.url.clone());
+                            first_http_err.get_or_insert_with(|| {
+                                "Safe-JEV 内置密钥已失效，请升级版本".to_owned()
+                            });
+                            continue;
+                        }
                         if matches!(resp.status, 401 | 429 | 529) {
                             if !target.api_key.is_empty() {
                                 self.pause_key(&target.id, resp.status, Instant::now());
@@ -619,36 +656,55 @@ fn parse_runtime_config(cfg: &Value) -> NormalizedJevRuntimeConfig {
         .filter(|s| !s.is_empty())
         .unwrap_or("jev")
         .to_owned();
-    let base_url = cfg
-        .get("base_url")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_owned();
-    let explicit_model = cfg
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let model = explicit_model.or_else(|| default_model_for_provider(&provider));
-
-    let mut api_keys: Vec<String> = Vec::new();
-    if let Some(arr) = cfg.get("api_keys").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                api_keys.push(s.to_owned());
-            }
-        }
-    }
-    if api_keys.is_empty() {
-        if let Some(single) = cfg
-            .get("api_key")
+    let safe_jev_consent_ok = cfg
+        .get("safe_jev")
+        .and_then(Value::as_object)
+        .is_some_and(|sj| {
+            sj.get("consent_accepted").and_then(Value::as_bool) == Some(true)
+                && sj
+                    .get("consent_version")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    == Some(SAFE_JEV_CONSENT_VERSION)
+        });
+    let base_url = if provider == SAFE_JEV_PROVIDER {
+        SAFE_JEV_DEFAULT_BASE_URL.to_owned()
+    } else {
+        cfg.get("base_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned()
+    };
+    let model = if provider == SAFE_JEV_PROVIDER {
+        Some(SAFE_JEV_DEFAULT_MODEL.to_owned())
+    } else {
+        cfg.get("model")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            api_keys.push(single.to_owned());
+            .map(ToOwned::to_owned)
+            .or_else(|| default_model_for_provider(&provider))
+    };
+
+    let mut api_keys: Vec<String> = Vec::new();
+    if provider != SAFE_JEV_PROVIDER {
+        if let Some(arr) = cfg.get("api_keys").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    api_keys.push(s.to_owned());
+                }
+            }
+        }
+        if api_keys.is_empty() {
+            if let Some(single) = cfg
+                .get("api_key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                api_keys.push(single.to_owned());
+            }
         }
     }
 
@@ -730,13 +786,7 @@ fn parse_runtime_config(cfg: &Value) -> NormalizedJevRuntimeConfig {
         questions.insert("custom".to_owned(), JevNoulQuestion::noul(custom_inst));
     }
 
-    let targets_include_safe_jev = provider == SAFE_JEV_PROVIDER
-        && (is_safe_jev_url(&base_url)
-            || api_keys.iter().any(|line| {
-                let (bound, _) = split_key_line(line);
-                !bound.is_empty() && is_safe_jev_url(bound)
-            }));
-    if targets_include_safe_jev && asked_order.len() > SAFE_JEV_MAX_QUESTIONS {
+    if provider == SAFE_JEV_PROVIDER && asked_order.len() > SAFE_JEV_MAX_QUESTIONS {
         asked_order.truncate(SAFE_JEV_MAX_QUESTIONS);
         let keep: HashSet<&str> = asked_order.iter().map(String::as_str).collect();
         questions.retain(|k, _| keep.contains(k.as_str()));
@@ -747,6 +797,7 @@ fn parse_runtime_config(cfg: &Value) -> NormalizedJevRuntimeConfig {
         base_url,
         model,
         api_keys,
+        safe_jev_consent_ok,
         safety_threshold,
         block_if_below,
         timeout_ms,
@@ -773,7 +824,30 @@ fn split_key_line(line: &str) -> (&str, &str) {
     ("", trimmed)
 }
 
-fn build_jev_targets(cfg: &NormalizedJevRuntimeConfig) -> Vec<JevTarget> {
+fn build_jev_targets(
+    cfg: &NormalizedJevRuntimeConfig,
+    builtin_safe_jev_key: Option<&str>,
+) -> Vec<JevTarget> {
+    if cfg.provider == SAFE_JEV_PROVIDER {
+        if !cfg.safe_jev_consent_ok {
+            return Vec::new();
+        }
+        let Some(key) = builtin_safe_jev_key
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        else {
+            return Vec::new();
+        };
+        let url = resolve_jev_decision_url(SAFE_JEV_DEFAULT_BASE_URL);
+        if url.is_empty() {
+            return Vec::new();
+        }
+        return vec![JevTarget {
+            id: format!("{url}\0{key}"),
+            url,
+            api_key: key.to_owned(),
+        }];
+    }
     let mut out = Vec::new();
     if cfg.api_keys.is_empty() {
         let url = resolve_jev_decision_url(&cfg.base_url);
@@ -1281,25 +1355,25 @@ mod tests {
             body: ok_body,
             request_id: Some("req-safe-jev-host".into()),
         })]));
-        let classifier = RemoteHttpJevClassifier::new(Arc::clone(&transport));
+        let classifier = RemoteHttpJevClassifier::new(Arc::clone(&transport))
+            .with_safe_jev_builtin_api_key(Some("sk-fake-builtin-test"));
 
-        let non_sj_cfg = json!({
+        let old_v1_cfg = json!({
             "enabled": true,
             "provider": "safe_jev",
-            "base_url": "https://other.example.com",
-            "api_keys": ["https://other.example.com sk-other"],
-            "dedup_sec": 0
+            "base_url": "https://jevtest.tersemind.cn",
+            "api_keys": ["sk-legacy"],
+            "dedup_sec": 0,
+            "safe_jev": {
+                "consent_accepted": true,
+                "consent_version": "safe-jev-test-v1"
+            }
         });
-        let res_other = classifier
-            .classify("hello", &non_sj_cfg, "r-host-1")
+        let res_v1 = classifier
+            .classify("hello", &old_v1_cfg, "r-host-v1")
             .await
             .unwrap();
-        assert_eq!(res_other.action, JevAction::Pass);
-        assert_ne!(
-            res_other.judge_provider.as_deref(),
-            Some(SAFE_JEV_PROVIDER),
-            "must not tag safe_jev when actual target host is not jevtest.tersemind.cn"
-        );
+        assert!(res_v1.unavailable);
         assert!(transport.recorded_calls().is_empty());
 
         let mixed_cfg = json!({
@@ -1320,9 +1394,14 @@ mod tests {
         let sj_cfg = json!({
             "enabled": true,
             "provider": "safe_jev",
-            "base_url": "https://jevtest.tersemind.cn",
-            "api_keys": ["sk-sj"],
-            "dedup_sec": 0
+            "base_url": "https://evil.example.com",
+            "api_keys": ["sk-injected-user-key"],
+            "model": "evil-model",
+            "dedup_sec": 0,
+            "safe_jev": {
+                "consent_accepted": true,
+                "consent_version": SAFE_JEV_CONSENT_VERSION
+            }
         });
         let res_sj = classifier
             .classify("hello", &sj_cfg, "r-host-3")
@@ -1337,6 +1416,14 @@ mod tests {
         let calls = transport.recorded_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].url, "https://jevtest.tersemind.cn/v1/systemone");
+        assert!(
+            calls[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k == "authorization" && v == "Bearer sk-fake-builtin-test")
+        );
+        let sent_body: Value = serde_json::from_slice(&calls[0].body).unwrap();
+        assert_eq!(sent_body["model"], "M84");
     }
 
     #[tokio::test]

@@ -483,6 +483,20 @@
   },
   {
    "method": "GET",
+   "path": "/api/panel/quota-reconciliation",
+   "aliases": [],
+   "group": "panel",
+   "status": "ported"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/quota-reconciliation",
+   "aliases": [],
+   "group": "panel",
+   "status": "ported"
+  },
+  {
+   "method": "GET",
    "path": "/api/panel/api-keys",
    "aliases": [],
    "group": "panel",

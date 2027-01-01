@@ -685,8 +685,63 @@ pub fn normalize_gemini_waf_sanitizer_config(raw: Js<'_>) -> Value {
     })
 }
 
-pub const DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS: u64 = 1_000_000;
+pub const DEFAULT_CONTEXT_LIMIT_TOKENS: u64 = 970_000;
+pub const LEGACY_DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS: u64 = 1_000_000;
+pub const DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS: u64 = DEFAULT_CONTEXT_LIMIT_TOKENS;
 pub const MAX_ANTHROPIC_MAX_CONTEXT_TOKENS: u64 = 100_000_000;
+
+pub fn normalize_context_limit_config(raw: Js<'_>, legacy_anthropic: Js<'_>) -> Value {
+    let src = raw.filter(|v| plain_object(Some(v)).is_some());
+    let legacy_src = legacy_anthropic.filter(|v| plain_object(Some(v)).is_some());
+    let legacy_max = as_num(prop(legacy_src, "max_context_tokens")).and_then(|v| {
+        (is_safe_integer(v) && (0.0..=MAX_ANTHROPIC_MAX_CONTEXT_TOKENS as f64).contains(&v))
+            .then_some(v as u64)
+    });
+
+    if src.is_none() {
+        let (action, threshold_tokens) = match legacy_max {
+            Some(0) => ("off", 0),
+            Some(LEGACY_DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS) | None => {
+                ("block", DEFAULT_CONTEXT_LIMIT_TOKENS)
+            }
+            Some(custom) => ("block", custom),
+        };
+        return json!({
+            "action": action,
+            "threshold_tokens": threshold_tokens,
+        });
+    }
+
+    let threshold_tokens = match as_num(prop(src, "threshold_tokens")) {
+        Some(v)
+            if is_safe_integer(v)
+                && (0.0..=MAX_ANTHROPIC_MAX_CONTEXT_TOKENS as f64).contains(&v) =>
+        {
+            v as u64
+        }
+        _ => match legacy_max {
+            Some(0) => 0,
+            Some(LEGACY_DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS) | None => {
+                DEFAULT_CONTEXT_LIMIT_TOKENS
+            }
+            Some(custom) => custom,
+        },
+    };
+    let default_action = if threshold_tokens == 0 {
+        "off"
+    } else {
+        "block"
+    };
+    let action = one_of(
+        as_str(prop(src, "action")),
+        &["off", "observe", "block", "compress"],
+        default_action,
+    );
+    json!({
+        "action": action,
+        "threshold_tokens": threshold_tokens,
+    })
+}
 
 pub fn normalize_anthropic_brand_sanitizer_config(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| plain_object(Some(v)).is_some());
@@ -815,7 +870,12 @@ pub fn normalize_anthropic_routing(raw: Js<'_>) -> Value {
             if is_safe_integer(v)
                 && (0.0..=MAX_ANTHROPIC_MAX_CONTEXT_TOKENS as f64).contains(&v) =>
         {
-            v as u64
+            let n = v as u64;
+            if n == LEGACY_DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS {
+                DEFAULT_CONTEXT_LIMIT_TOKENS
+            } else {
+                n
+            }
         }
         _ => DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS,
     };
@@ -965,7 +1025,9 @@ pub const DEFAULT_COMPUTER_OS: &str = "linux";
 
 pub fn normalize_computer_os(raw: Option<&str>) -> Option<&'static str> {
     match js_lower(js_trim(raw?)).as_str() {
-        "linux" => Some("linux"),
+        "macos" | "darwin" => Some("macos"),
+        "linux" | "auto" => Some("linux"),
+        "windows" | "win32" => Some("windows"),
         _ => None,
     }
 }
@@ -1318,15 +1380,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vm_config_default_computer_os_coerces_legacy_values_to_linux() {
+    fn vm_config_default_computer_os_normalizes_aliases_and_falls_back_to_linux() {
         let pick = |raw: Value| normalize_vm_config(Some(&raw))["default_computer_os"].clone();
         assert_eq!(normalize_vm_config(None)["default_computer_os"], "linux");
         assert_eq!(pick(json!({})), "linux");
-        assert_eq!(pick(json!({"default_computer_os": "darwin"})), "linux");
-        assert_eq!(pick(json!({"default_computer_os": "macos"})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": "darwin"})), "macos");
+        assert_eq!(pick(json!({"default_computer_os": "macos"})), "macos");
         assert_eq!(pick(json!({"default_computer_os": " Linux "})), "linux");
-        assert_eq!(pick(json!({"default_computer_os": "win32"})), "linux");
-        assert_eq!(pick(json!({"default_computer_os": "windows"})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": "win32"})), "windows");
+        assert_eq!(pick(json!({"default_computer_os": "windows"})), "windows");
         assert_eq!(pick(json!({"default_computer_os": "auto"})), "linux");
         assert_eq!(pick(json!({"default_computer_os": "beos"})), "linux");
         assert_eq!(pick(json!({"default_computer_os": 3})), "linux");
@@ -1475,6 +1537,40 @@ mod tests {
         assert_eq!(
             explicit_disable["max_context_tokens"],
             json!(DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS)
+        );
+    }
+
+    #[test]
+    fn context_limit_config_migrates_legacy_defaults_and_preserves_custom_values() {
+        assert_eq!(
+            normalize_context_limit_config(None, None),
+            json!({ "action": "block", "threshold_tokens": 970_000 })
+        );
+        assert_eq!(
+            normalize_context_limit_config(None, Some(&json!({ "max_context_tokens": 1_000_000 }))),
+            json!({ "action": "block", "threshold_tokens": 970_000 })
+        );
+        assert_eq!(
+            normalize_context_limit_config(None, Some(&json!({ "max_context_tokens": 0 }))),
+            json!({ "action": "off", "threshold_tokens": 0 })
+        );
+        assert_eq!(
+            normalize_context_limit_config(None, Some(&json!({ "max_context_tokens": 850_000 }))),
+            json!({ "action": "block", "threshold_tokens": 850_000 })
+        );
+        assert_eq!(
+            normalize_context_limit_config(
+                Some(&json!({ "action": "observe", "threshold_tokens": 950_000 })),
+                Some(&json!({ "max_context_tokens": 1_000_000 }))
+            ),
+            json!({ "action": "observe", "threshold_tokens": 950_000 })
+        );
+        assert_eq!(
+            normalize_context_limit_config(
+                Some(&json!({ "action": "compress", "threshold_tokens": 970_000 })),
+                None
+            ),
+            json!({ "action": "compress", "threshold_tokens": 970_000 })
         );
     }
 }

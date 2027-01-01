@@ -281,6 +281,74 @@ async fn native_office_worker_gate_is_explicit_and_non_retryable() {
 }
 
 #[tokio::test]
+async fn native_heic_requires_worker_and_runtime_support_before_dispatch() {
+    for (tag, caps, supported) in [
+        ("old", json!({"native_office_documents_v1":true}), false),
+        (
+            "cli",
+            json!({"native_heic_images_v1":true,"native_heic_images_runtime_ready":false}),
+            false,
+        ),
+        (
+            "off",
+            json!({"native_heic_images_v1":false,"native_heic_images_runtime_ready":true}),
+            false,
+        ),
+        (
+            "new",
+            json!({"native_heic_images_v1":true,"native_heic_images_runtime_ready":true}),
+            true,
+        ),
+    ] {
+        let mock = media_gateway(tag, caps);
+        *mock.reply.lock().unwrap() = r#"[{"text":"image received"}]"#.to_owned();
+        let embedded = format!("AAAAGGZ0eXBoZWlj{}", "A".repeat(8192));
+        for (mime, data, in_text) in [
+            ("image/heic", "AAAAGGZ0eXBoZWljAAAAAAAAAAAA", false),
+            ("image/heif", "AAAAGGZ0eXBtaWYxAAAAAAAAAAAA", false),
+            ("image/heic", embedded.as_str(), true),
+        ] {
+            let image = json!({"mimeType":mime,"data":data});
+            let part = if in_text {
+                json!({"text":format!("data:{mime};base64,{data}")})
+            } else {
+                json!({"inlineData":image})
+            };
+            let body = json!({"contents":[{"role":"user","parts":[{"text":"describe"},part]}]});
+            let request = Request::post("/v1beta/models/gemini-3.8-flash:generateContent")
+                .header("authorization", "Bearer sk-user-all")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = mock.app.clone().oneshot(request).await.unwrap();
+            let (parts, body) = response.into_parts();
+            let bytes = body.collect().await.unwrap().to_bytes();
+            let text = String::from_utf8_lossy(&bytes);
+            let mut captured = mock.captured.lock().unwrap();
+            if !supported {
+                assert_eq!(parts.status, StatusCode::BAD_REQUEST, "{tag} {text}");
+                assert_eq!(parts.headers["x-should-retry"], "false");
+                assert!(text.contains("unsupported_media_type") && text.contains("native_heic"));
+                assert!(captured.is_empty());
+                continue;
+            }
+            assert_eq!(parts.status, StatusCode::OK, "{text}");
+            assert!(text.contains("image received"));
+            assert_eq!(captured.len(), 1);
+            let sent = captured.pop().unwrap();
+            assert!(
+                sent["body"]["contents"][0]["parts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["inlineData"] == image)
+            );
+        }
+        std::fs::remove_dir_all(mock.dir).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn native_pdf_worker_gate_bytes_and_usage() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use sha2::{Digest, Sha256};

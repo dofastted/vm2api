@@ -826,6 +826,16 @@ pub(crate) fn schedule_error_to_response(err: ScheduleError) -> Response {
         }
         return resp;
     }
+    if let ScheduleError::PoolExhausted { explain, .. } = &err
+        && explain.degraded_images_exhausted
+    {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            scheduler_core::admission::DEGRADED_IMAGES_PAUSED,
+            "降智受限账号已暂停生图，当前号池没有其他可用账号。请稍后再试。",
+        );
+    }
     if let Some(sec) = gateway_upstream::schedule_busy_retry_after(&err) {
         tracing::warn!(error_code = err.code().as_str(), excluded_summary = %summary, "scheduler rejected request");
         return pool_busy_response(WireProtocol::OpenAiResponses, sec);

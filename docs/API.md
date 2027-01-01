@@ -56,7 +56,7 @@ x-api-key: sk-vm-…
 | `GET` | `/health` · `/` · `/v1/meta` | 无鉴权 | 能力 / 限制 / 计数 |
 
 上游 hop **永远** `stream: true`。客户端 `stream: true` 收 SSE；`stream: false` 或 `x-kin-delivery: verified` 由网关聚合成 JSON。
-OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 `service_tiers[].id = "priority"` 的模型生效。客户端使用 `<model>-fast` 时，网关在调度前还原基模型并发送 `service_tier: "priority"`；普通模型 ID 和普通档位不改写。图像目录包含启用的 `gpt-image-2`（及 `gpt-image-2-2026-04-21` 快照）、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst`；Images 请求直连 Codex Images 槽位，Free 套餐槽位不参与。
+OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 `service_tiers[].id = "priority"` 的模型生效。客户端使用 `<model>-fast` 时，网关在调度前还原基模型并发送 `service_tier: "priority"`；普通模型 ID 和普通档位不改写。OpenAI 分组池（`provider_scope = "openai"`）另支持配置池级推理速度策略 `service_tier_policy`（`follow_client` 默认跟随客户端、`force_fast` 强制 Fast 写入 `service_tier: "priority"`、`force_standard` 强制 Standard 还原基模型并剥离 Fast 档位），统一作用于 HTTP 流式、非流式及 WebSocket 每次 `response.create`，跨池溢出/重试按最终命中的池重新求值；模型或端点不支持 Fast 时自动回退到标准档并记入请求日志，计费遵循实际档位且不改动既有单价规则。图像目录包含启用的 `gpt-image-2`（及 `gpt-image-2-2026-04-21` 快照）、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst`；Images 请求直连 Codex Images 槽位，Free 套餐槽位不参与。
 
 普通密钥调用 `/v1/images/generations`（JSON）或 `/v1/images/edits`（JSON 或 multipart）时，网关按名称最后一段识别生图模型、别名、快照和精确配置了图片费率的自定义模型。`openai/gpt-image-2` 和 `openai/gpt-image-studio`（已配置图片费率）保留原名发给 Codex，分别按 `gpt-image-2` 和 `gpt-image-studio` 计价。`google/gemini-3.1-flash-image` 和 `google/nano-banana-2` 都发送并按 `gemini-3.1-flash-image` 计价。
 
@@ -637,6 +637,8 @@ Claude Code Usage Policy `API Error`（含内核报成 400 的）不换号、不
 | 已经执行过、最后一跳失败 | 上游本义 | 上游错误码（如 `incomplete_response`、429、401） | 上游本义 |
 
 `pool_overloaded` 是 HTTP 429，总带 `retry-after`（1–60 秒）。`type` 一般为 `rate_limit_error`，原会话槽忙为 `overloaded_error`。内部原因和节点明细只写请求日志，不返回给客户端。排队时长按设置取值：内置号池为「设置 → 排队 → 最长等待」（按厂商），自定义号池为号池编辑器的「全池满载抢槽等待」。排队已满时立即返回，不入队。密钥范围、模型白名单、停用等原因导致且没有恢复时刻时不排队，直接返回。主 HTTP 入口的面板诊断请求看到原始错误；`strict_pool` 的 Google AI Plan 配置提示保持原样。续接 `previous_response_id` 的 Responses 请求只能在原 GPT 账号上继续；该账号已不可用时返回 `409 response_not_portable`，请带完整上下文重新发起。
+
+Google AI Plan 推理请求发出后，若等待响应头超时或提交给客户端前断流，且未收到上游明确的失败结果，网关返回 502 或 504，并设置 `x-should-retry: false`。请求可能已经在上游运行，请手动重试。此时网关不会换号或自动切到 CRAGGemini。建连失败或上游明确拒绝时，仍可按原配置回退。
 
 客户端断开不计 SLA、不处罚账号。
 

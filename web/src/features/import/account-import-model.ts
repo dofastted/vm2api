@@ -198,6 +198,13 @@ export function validateAccountImportForm(
         error: '已认证的 OAuth 草稿与当前平台不一致，请重新认证或切回原平台',
       }
     }
+    if (
+      isCodex &&
+      state.draft.profile.proxy_id &&
+      state.draft.profile.proxy_id !== state.proxyId
+    ) {
+      return { ok: false, error: '代理已更改，请重新生成授权链接并认证' }
+    }
   } else {
     if (isCodex) {
       if (state.codexManualKind === 'auth_json') {

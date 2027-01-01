@@ -68,6 +68,23 @@ pub(super) fn codex_err_response(e: super::port::CodexCredError) -> Response {
     err(e.status, &e.code, &slice240(&e.message))
 }
 
+pub(super) fn proxy_mismatch() -> Response {
+    err(
+        409,
+        "session_proxy_mismatch",
+        "槽位代理与登录代理不一致，请核对绑定后重新生成授权链接或重试",
+    )
+}
+
+pub(super) fn codex_proxy_matches(cx: &super::CommitCtx, vm: &Value, body: &Value) -> bool {
+    let expected = body.get("expected_proxy_id");
+    expected.is_none_or(|id| id.is_string() && Some(id) == vm.pointer("/proxy/id"))
+        && !cx.rt.proxy_desynced(vm)
+        && !["proxy_url", "proxyUrl"]
+            .iter()
+            .any(|key| truthy(body.get(*key)))
+}
+
 pub async fn generate_auth_url(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -91,17 +108,22 @@ pub async fn generate_auth_url(
     let Some(existing) = read_existing(&cx, &id) else {
         return seed_vm_missing();
     };
+    let codex = vm2_slot::kind::is_codex_vm(&from_serde(&existing));
+    if codex && !codex_proxy_matches(&cx, &existing, &body) {
+        return proxy_mismatch();
+    }
     let proxy_url = match cx.rt.require_slot_proxy(&existing, &body) {
         Ok(u) => u,
         Err(r) => return err(r.status, "proxy_required", &r.message),
     };
-    if vm2_slot::kind::is_codex_vm(&from_serde(&existing)) {
+    if codex {
         return match cx.rt.codex_generate_auth_url(&id, &proxy_url, &body).await {
             Ok(generated) => {
                 let px = existing.get("proxy").cloned().unwrap_or(json!({}));
                 let px = if px.is_object() { px } else { json!({}) };
                 let label = cx.rt.proxy_label(px.get("id").and_then(Value::as_str));
                 let mut out = generated.as_object().cloned().unwrap_or_default();
+                out.insert("proxy_id".into(), json!(px.get("id")));
                 out.insert("proxy_hint".into(), slot_proxy_hint(&px, label));
                 ok(Value::Object(out))
             }
@@ -173,8 +195,13 @@ pub async fn exchange_code(
     let Some(mut existing) = read_existing(&cx, &id) else {
         return seed_vm_missing();
     };
+    let codex = vm2_slot::kind::is_codex_vm(&from_serde(&existing));
+    if codex && !codex_proxy_matches(&cx, &existing, &body) {
+        return proxy_mismatch();
+    }
     let proxy_url = match cx.rt.require_slot_proxy(&existing, &body) {
         Ok(u) => u,
+        Err(_) if codex && existing.pointer("/proxy/id").is_none() => return proxy_mismatch(),
         Err(r) => return err(r.status, "proxy_required", &r.message),
     };
     let code = first_str(
@@ -184,7 +211,7 @@ pub async fn exchange_code(
     );
     let flavor = first_str(&body, &["flavor", "type"], "");
     let session = first_str(&body, &["session_id", "sessionId"], "");
-    if vm2_slot::kind::is_codex_vm(&from_serde(&existing)) {
+    if codex {
         let actor = actor_of(&auth);
         return match cx
             .rt

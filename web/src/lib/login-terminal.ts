@@ -39,6 +39,8 @@ export function geminiAuthWaitMessage(
   connected: boolean,
   timedOut: boolean
 ): string {
+  if (!connected && timedOut)
+    return `等待 ${GEMINI_AUTH_LINK_TIMEOUT_MS / 1000} 秒仍未连上授权终端。请检查网络与宿主服务，再点击“重启终端”。`
   if (!connected) return '正在连接 agy CLI 授权终端…'
   if (timedOut) {
     return `agy CLI 已连接，但 ${GEMINI_AUTH_LINK_TIMEOUT_MS / 1000} 秒内没有输出 Google 授权链接。请点击“重启终端”生成新链接。`
@@ -226,6 +228,20 @@ export function terminalPastePlan(
     text: value.replace(/[\r\n]+$/, ''),
     submit: '\r',
     focus: !officialLogin,
+  }
+}
+
+export function createLoginUrlPublisher(
+  provider: LoginAuthProvider,
+  onUrl: (url: string) => void
+) {
+  let seenUrl = ''
+  return (url: string) => {
+    if (!url || url === seenUrl) return
+    if (provider === 'gemini' && seenUrl.startsWith(url.replace(/…$/, '')))
+      return
+    seenUrl = url
+    onUrl(url)
   }
 }
 

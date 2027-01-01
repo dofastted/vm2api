@@ -36,6 +36,8 @@ mod lua;
 mod panel_session;
 mod pg;
 mod quota;
+mod request_owner;
+pub use request_owner::{RequestOwnerState, request_owner_id, request_owner_state};
 mod request_quota;
 pub use request_quota::SettlementOutcome;
 mod self_usage;
@@ -270,7 +272,7 @@ impl GatewayAuthStore {
             .unwrap_or_else(resolve_panel_admin_from_env);
         let store = Arc::new(Self {
             request_hold: None,
-            instance_id: uuid::Uuid::new_v4().simple().to_string(),
+            instance_id: request_owner_id(),
             next_op_seq: Arc::new(AtomicU64::new(1)),
             db,
             cache: Arc::clone(&cache),

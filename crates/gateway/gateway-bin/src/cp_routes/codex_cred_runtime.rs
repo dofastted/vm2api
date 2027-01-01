@@ -125,6 +125,10 @@ impl GptPolicyCache {
         self.doc.read().clone()
     }
 
+    pub fn with_policy<R>(&self, f: impl FnOnce(&Value) -> R) -> R {
+        f(&self.doc.read())
+    }
+
     pub fn models(&self) -> Value {
         let p = self.doc.read();
         Value::Array(list_gpt_policy_models(&p))
@@ -218,8 +222,41 @@ struct CodexPkceSession {
     state: String,
     code_verifier: String,
     vm_id: String,
+    proxy: LoginProxy,
     created_at_ms: i64,
     expires_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LoginProxy {
+    id: Option<String>,
+    endpoint: String,
+}
+
+impl LoginProxy {
+    fn new(id: Option<String>, url: &str) -> Self {
+        Self {
+            id,
+            endpoint: sha256_b64url(&normalize_proxy_url(Some(url)).unwrap_or_default()),
+        }
+    }
+
+    pub(super) fn for_slot(vm: &Value) -> Result<Self, CodexCredError> {
+        let url = credential_proxy(vm)?.ok_or_else(proxy_changed)?;
+        Ok(Self::new(clean_opt_str(vm.pointer("/proxy/id")), &url))
+    }
+
+    pub(super) fn matches_url(&self, url: &str) -> bool {
+        self.endpoint == Self::new(None, url).endpoint
+    }
+}
+
+pub(super) fn proxy_changed() -> CodexCredError {
+    CodexCredError::new(
+        409,
+        "session_proxy_mismatch",
+        "槽位代理已更改或与登录代理不一致，请核对绑定后重新生成授权链接",
+    )
 }
 
 pub(super) fn random_b64url_32() -> String {
@@ -2787,13 +2824,31 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
     async fn codex_generate_auth_url(
         &self,
         vm_id: &str,
-        _proxy_url: &str,
+        proxy_url: &str,
         body: &Value,
     ) -> Result<Value, CodexCredError> {
         if codex_siwc::is_siwc_flavor(body) {
-            return self.siwc().generate(vm_id, body);
+            return self.siwc().generate(vm_id, proxy_url, body);
         }
         self.siwc().refuse_codex(vm_id)?;
+        let proxy = match self
+            .vm_store
+            .read(vm_id)
+            .map_err(|_| CodexCredError::new(500, "vm_read_failed", "读取槽位记录失败"))?
+        {
+            Some(record) => {
+                let proxy = LoginProxy::for_slot(&to_serde(&JsValue::Object(record)))?;
+                if !proxy.matches_url(proxy_url)
+                    || clean_opt_str(body.get("expected_proxy_id"))
+                        .is_some_and(|id| Some(id) != proxy.id)
+                {
+                    return Err(proxy_changed());
+                }
+                proxy
+            }
+            None if vm_id.starts_with("draft-") => LoginProxy::new(None, proxy_url),
+            None => return Err(CodexCredError::new(404, "vm_not_found", "槽位不存在")),
+        };
         let now_ms = CpRoutesState::now_ms();
         let state = random_b64url_32();
         let code_verifier = random_b64url_32();
@@ -2849,6 +2904,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             guard.insert(
                 session_id.clone(),
                 CodexPkceSession {
+                    proxy,
                     state: state.clone(),
                     code_verifier,
                     vm_id: vm_id.to_owned(),
@@ -2929,11 +2985,11 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             ));
         }
 
-        let effective_px = if !proxy_url.trim().is_empty() {
-            Some(proxy_url.trim().to_owned())
-        } else {
-            credential_proxy(vm)?
-        };
+        if !session.proxy.matches_url(proxy_url) || LoginProxy::for_slot(vm)? != session.proxy {
+            self.pkce_sessions.lock().remove(session_id);
+            return Err(proxy_changed());
+        }
+        let effective_px = normalize_proxy_url(Some(proxy_url));
         let routing_cur = self.routing.current();
         let ua = codex_user_agent_override(&routing_cur);
         let client = self
@@ -3002,6 +3058,14 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             .map(|s| CpRoutesState::now_ms() + (s * 1000.0) as i64);
 
         self.pkce_sessions.lock().remove(session_id);
+        let current = self
+            .vm_store
+            .read(vm_id)
+            .map_err(|_| proxy_changed())?
+            .ok_or_else(proxy_changed)?;
+        if LoginProxy::for_slot(&to_serde(&JsValue::Object(current)))? != session.proxy {
+            return Err(proxy_changed());
+        }
         let tokens = ParsedCodexTokens {
             access_token: access_token.to_owned(),
             refresh_token: refresh_token.to_owned(),
@@ -3166,6 +3230,10 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
                 "state_mismatch",
                 "回调 state 与授权会话不匹配",
             ));
+        }
+        if !session.proxy.matches_url(proxy_url) {
+            self.pkce_sessions.lock().remove(session_id);
+            return Err(proxy_changed());
         }
         let effective_px = (!proxy_url.trim().is_empty()).then(|| proxy_url.trim());
         let routing_cur = self.routing.current();
@@ -4218,6 +4286,49 @@ pub(crate) mod tests {
         .unwrap();
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn codex_login_proxy_change_invalidates_slot_and_draft_before_exchange() {
+        let (dir, rt, _) = build_test_runtime(json!({})).await;
+        let id = "vm-proxy";
+        let mut vm = batch_slot(&rt, id);
+        let link = rt
+            .codex_generate_auth_url(id, "", &json!({}))
+            .await
+            .unwrap();
+        let sid = link["session_id"].as_str().unwrap();
+        let (url, server) = spawn_mock_oauth_server(vec![(502, json!({}))]).await;
+        rt.set_token_url_override(url);
+        vm["proxy"]["id"] = json!("px-other");
+        rt.vm_store
+            .write_exit(id, from_serde(&vm).as_object().unwrap())
+            .unwrap();
+        let err = rt
+            .codex_exchange_auth_code(&vm, sid, "code", "", &json!({}), "admin")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.status, err.code.as_str()),
+            (409, "session_proxy_mismatch")
+        );
+        assert!(!rt.pkce_sessions.lock().contains_key(sid));
+        let draft = rt
+            .codex_generate_auth_url("draft-test", "http://localhost:1234", &json!({}))
+            .await
+            .unwrap();
+        let sid = draft["session_id"].as_str().unwrap();
+        let err = rt
+            .draft_exchange_codex("draft-test", sid, "code", "")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.status, err.code.as_str()),
+            (409, "session_proxy_mismatch")
+        );
+        assert!(!rt.pkce_sessions.lock().contains_key(sid));
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

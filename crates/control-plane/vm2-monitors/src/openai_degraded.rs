@@ -66,9 +66,18 @@ pub const DEFAULT_AUTO_SWITCH_PROXY: bool = true;
 pub const DEFAULT_PASSIVE_DETECT_ENABLED: bool = true;
 pub const DEFAULT_SCHEDULED_PROBE_ENABLED: bool = true;
 pub const DEFAULT_RESTRICT_ON_DEGRADED: bool = true;
+pub const DEFAULT_RECOVERY_WARMUP_CONCURRENCY: u32 = 0;
+pub const MAX_RECOVERY_WARMUP_CONCURRENCY: u32 = 64;
+pub const DEFAULT_RECOVERY_WARMUP_HOURS: u32 = 24;
+pub const MIN_RECOVERY_WARMUP_HOURS: u32 = 1;
+pub const MAX_RECOVERY_WARMUP_HOURS: u32 = 720;
 
 fn default_scheduled_probe_enabled() -> bool {
     DEFAULT_SCHEDULED_PROBE_ENABLED
+}
+
+fn default_recovery_warmup_hours() -> u32 {
+    DEFAULT_RECOVERY_WARMUP_HOURS
 }
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 45_000;
@@ -98,6 +107,12 @@ pub struct OpenAiDegradedConfig {
     pub scheduled_probe_enabled: bool,
     pub restrict_on_degraded: bool,
     #[serde(default)]
+    pub restrict_images_on_degraded: bool,
+    #[serde(default)]
+    pub recovery_warmup_concurrency: u32,
+    #[serde(default = "default_recovery_warmup_hours")]
+    pub recovery_warmup_hours: u32,
+    #[serde(default)]
     pub test_question_on_normal: bool,
     #[serde(default)]
     pub custom_question: Option<CustomQuestion>,
@@ -118,6 +133,9 @@ impl Default for OpenAiDegradedConfig {
             passive_detect_enabled: DEFAULT_PASSIVE_DETECT_ENABLED,
             scheduled_probe_enabled: DEFAULT_SCHEDULED_PROBE_ENABLED,
             restrict_on_degraded: DEFAULT_RESTRICT_ON_DEGRADED,
+            restrict_images_on_degraded: false,
+            recovery_warmup_concurrency: DEFAULT_RECOVERY_WARMUP_CONCURRENCY,
+            recovery_warmup_hours: DEFAULT_RECOVERY_WARMUP_HOURS,
             test_question_on_normal: false,
             custom_question: None,
             timeout_ms: DEFAULT_TIMEOUT_MS,
@@ -167,6 +185,25 @@ impl OpenAiDegradedConfig {
         }
         if let Some(v) = obj.get("restrict_on_degraded").and_then(Value::as_bool) {
             cfg.restrict_on_degraded = v;
+        }
+        if let Some(v) = obj
+            .get("restrict_images_on_degraded")
+            .and_then(Value::as_bool)
+        {
+            cfg.restrict_images_on_degraded = v;
+        }
+        if let Some(v) = obj
+            .get("recovery_warmup_concurrency")
+            .and_then(Value::as_u64)
+        {
+            cfg.recovery_warmup_concurrency =
+                v.min(u64::from(MAX_RECOVERY_WARMUP_CONCURRENCY)) as u32;
+        }
+        if let Some(v) = obj.get("recovery_warmup_hours").and_then(Value::as_u64) {
+            cfg.recovery_warmup_hours = v.clamp(
+                u64::from(MIN_RECOVERY_WARMUP_HOURS),
+                u64::from(MAX_RECOVERY_WARMUP_HOURS),
+            ) as u32;
         }
         if let Some(v) = obj.get("test_question_on_normal").and_then(Value::as_bool) {
             cfg.test_question_on_normal = v;
@@ -258,6 +295,35 @@ impl OpenAiDegradedConfig {
                 .as_bool()
                 .ok_or_else(|| "restrict_on_degraded must be a boolean".to_owned())?;
         }
+        if let Some(v) = obj.get("restrict_images_on_degraded") {
+            next.restrict_images_on_degraded = v
+                .as_bool()
+                .ok_or_else(|| "restrict_images_on_degraded must be a boolean".to_owned())?;
+        }
+        if let Some(v) = obj.get("recovery_warmup_concurrency") {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "recovery_warmup_concurrency must be an integer".to_owned())?;
+            if n > u64::from(MAX_RECOVERY_WARMUP_CONCURRENCY) {
+                return Err(format!(
+                    "recovery_warmup_concurrency must be between 0 and {MAX_RECOVERY_WARMUP_CONCURRENCY}"
+                ));
+            }
+            next.recovery_warmup_concurrency = n as u32;
+        }
+        if let Some(v) = obj.get("recovery_warmup_hours") {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "recovery_warmup_hours must be an integer".to_owned())?;
+            if !(u64::from(MIN_RECOVERY_WARMUP_HOURS)..=u64::from(MAX_RECOVERY_WARMUP_HOURS))
+                .contains(&n)
+            {
+                return Err(format!(
+                    "recovery_warmup_hours must be between {MIN_RECOVERY_WARMUP_HOURS} and {MAX_RECOVERY_WARMUP_HOURS}"
+                ));
+            }
+            next.recovery_warmup_hours = n as u32;
+        }
         if let Some(v) = obj.get("test_question_on_normal") {
             next.test_question_on_normal = v.as_bool().ok_or("普通探测加测开关须为布尔值")?;
         }
@@ -287,6 +353,73 @@ impl OpenAiDegradedConfig {
                 .map_err(|_| "probe_audio must be minimal, digits or custom".to_owned())?;
         }
         Ok(next)
+    }
+
+    pub fn recovery_warmup_window(&self, now_ms: i64) -> Option<RecoveryWarmup> {
+        if self.recovery_warmup_concurrency == 0 || self.recovery_warmup_hours == 0 {
+            return None;
+        }
+        let duration_ms = i64::from(self.recovery_warmup_hours).saturating_mul(3_600_000);
+        Some(RecoveryWarmup {
+            max_concurrency: self.recovery_warmup_concurrency,
+            until_ms: now_ms.saturating_add(duration_ms),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoveryWarmup {
+    pub max_concurrency: u32,
+    pub until_ms: i64,
+}
+
+pub fn parse_recovery_warmup(signals: Option<&Value>) -> Option<RecoveryWarmup> {
+    let w = signals?.get("recovery_warmup")?.as_object()?;
+    let max_concurrency = w.get("max_concurrency").and_then(Value::as_u64)?;
+    if max_concurrency == 0 || max_concurrency > u64::from(MAX_RECOVERY_WARMUP_CONCURRENCY) {
+        return None;
+    }
+    let until_ms = w.get("until_ms").and_then(Value::as_i64).or_else(|| {
+        w.get("until")
+            .and_then(Value::as_str)
+            .and_then(crate::js::date_parse)
+            .filter(|v| v.is_finite())
+            .map(|v| v as i64)
+    })?;
+    if until_ms <= 0 {
+        return None;
+    }
+    Some(RecoveryWarmup {
+        max_concurrency: max_concurrency as u32,
+        until_ms,
+    })
+}
+
+pub fn active_recovery_warmup(rec: &PluginSlotStateRecord, now_ms: i64) -> Option<RecoveryWarmup> {
+    if needs_recovery(rec) {
+        return None;
+    }
+    parse_recovery_warmup(rec.last_signals.as_ref()).filter(|w| w.until_ms > now_ms)
+}
+
+fn write_recovery_warmup(
+    signals: &mut serde_json::Map<String, Value>,
+    warmup: Option<RecoveryWarmup>,
+) {
+    match warmup {
+        Some(w) if w.max_concurrency > 0 && w.until_ms > 0 => {
+            signals.insert(
+                "recovery_warmup".into(),
+                json!({
+                    "max_concurrency": w.max_concurrency,
+                    "until_ms": w.until_ms,
+                    "until": vm2_slot::util::iso_from_ms(w.until_ms),
+                }),
+            );
+        }
+        _ => {
+            signals.remove("recovery_warmup");
+        }
     }
 }
 
@@ -360,6 +493,7 @@ pub struct ScheduleContext {
     pub enabled: bool,
     pub cfg: OpenAiDegradedConfig,
     pub next_run_ms: Option<i64>,
+    pub now_ms: i64,
 }
 
 impl ScheduleContext {
@@ -376,6 +510,7 @@ impl ScheduleContext {
             enabled,
             cfg,
             next_run_ms,
+            now_ms,
         }
     }
 
@@ -387,11 +522,15 @@ impl ScheduleContext {
     /// the signal threshold, and whether dedicated image keys still reach it while restricted.
     pub fn slot_fields(&self, vm_status: &str, st: Option<&PluginSlotStateRecord>) -> Value {
         let eligible = scheduled_eligible(vm_status, st);
+        let warmup = st.and_then(|r| active_recovery_warmup(r, self.now_ms));
         json!({
             "scheduled_eligible": eligible,
             "next_scheduled_probe_at": if eligible { self.next_run_at() } else { None },
             "degraded_threshold": self.cfg.degraded_threshold,
-            "image_key_available": st.is_some_and(|r| r.restricted),
+            "image_key_available": st.is_some_and(|r| r.restricted) && !(self.enabled && self.cfg.restrict_images_on_degraded),
+            "warmup_max_concurrency": warmup.map(|w| w.max_concurrency),
+            "warmup_until": warmup.map(|w| vm2_slot::util::iso_from_ms(w.until_ms)),
+            "warmup_until_ms": warmup.map(|w| w.until_ms),
         })
     }
 
@@ -488,6 +627,14 @@ impl ProbeRound {
 
 /// Both administrator entry points must invalidate older probes, including after a passive OK.
 pub fn apply_manual_recovery(st: &mut PluginSlotStateRecord, now: String) {
+    apply_manual_recovery_with_warmup(st, now, None);
+}
+
+pub fn apply_manual_recovery_with_warmup(
+    st: &mut PluginSlotStateRecord,
+    now: String,
+    warmup: Option<RecoveryWarmup>,
+) {
     st.restricted = false;
     st.restricted_at = None;
     st.restricted_reason = None;
@@ -504,6 +651,7 @@ pub fn apply_manual_recovery(st: &mut PluginSlotStateRecord, now: String) {
         "decision_id".into(),
         json!(uuid::Uuid::new_v4().to_string()),
     );
+    write_recovery_warmup(&mut signals, warmup);
     st.last_signals = Some(Value::Object(signals));
     st.updated_at = now;
 }
@@ -773,6 +921,7 @@ pub trait OpenAiDegradedWorld: Send + Sync {
         expected: Option<&'a PluginSlotStateRecord>,
     ) -> BoxFut<'a, Result<(), String>>;
     fn publish_degradation(&self, rec: &PluginSlotStateRecord);
+    fn publish_image_policy(&self, pause: bool);
     fn insert_run<'a>(
         &'a self,
         rec: &'a PluginRunRecord,
@@ -1066,6 +1215,7 @@ impl OpenAiDegradedMonitor {
                 }
             };
 
+            let was_paused = cur_enabled && cur_cfg.restrict_images_on_degraded;
             let next_cfg = match obj.get("config") {
                 None | Some(Value::Null) => cur_cfg,
                 Some(patch) => OpenAiDegradedConfig::apply_patch(&cur_cfg, patch)
@@ -1102,6 +1252,33 @@ impl OpenAiDegradedMonitor {
                 .save_plugin(&rec)
                 .await
                 .map_err(PluginRunError::internal)?;
+            let pause = enabled && next_cfg.restrict_images_on_degraded;
+            if pause != was_paused {
+                self.world.publish_image_policy(pause);
+            }
+            if !enabled || next_cfg.recovery_warmup_concurrency == 0 {
+                let states = self
+                    .world
+                    .load_slot_states()
+                    .await
+                    .map_err(PluginRunError::internal)?;
+                let ts = self.now_iso();
+                for mut st in states.into_values() {
+                    if parse_recovery_warmup(st.last_signals.as_ref()).is_some() {
+                        if let Some(signals) =
+                            st.last_signals.as_mut().and_then(Value::as_object_mut)
+                        {
+                            signals.remove("recovery_warmup");
+                        }
+                        st.updated_at = ts.clone();
+                        self.world
+                            .save_slot_state(&st)
+                            .await
+                            .map_err(PluginRunError::internal)?;
+                        self.world.publish_degradation(&st);
+                    }
+                }
+            }
         }
         self.world.on_state_changed();
         self.detail(50).await
@@ -1238,7 +1415,8 @@ impl OpenAiDegradedMonitor {
         if !enabled || !cfg.passive_detect_enabled {
             return Ok(None);
         }
-        let ts = self.now_iso();
+        let now_ms = self.now_ms();
+        let ts = vm2_slot::util::iso_from_ms(now_ms);
         let mut st_rec =
             self.world
                 .get_slot_state(&vm_id)
@@ -1258,6 +1436,8 @@ impl OpenAiDegradedMonitor {
         st_rec.vm_id = vm_id.clone();
 
         let previous = (needs_recovery(&st_rec), st_rec.restricted);
+        let prev_warmup = parse_recovery_warmup(st_rec.last_signals.as_ref());
+        let existing_warmup = active_recovery_warmup(&st_rec, now_ms);
         st_rec.detection_source = Some("passive".to_owned());
         // A passive normal resets the streak and replaces the signal payload. Carry forward
         // the previous decision so a degradation followed by normal still invalidates a probe.
@@ -1270,14 +1450,13 @@ impl OpenAiDegradedMonitor {
         } else if let Some(id) = st_rec.decision_id() {
             signals.insert("decision_id".into(), json!(id));
         }
-        st_rec.last_signals = Some(Value::Object(signals));
         st_rec.last_probe_at = Some(ts.clone());
         st_rec.last_model = Some(input.model);
         st_rec.last_error = None;
         st_rec.last_error_at = None;
         st_rec.updated_at = ts.clone();
 
-        if input.degraded {
+        let next_warmup = if input.degraded {
             let reached_threshold = record_degraded_signal(&mut st_rec, cfg.degraded_threshold);
             st_rec.last_probe_detail = Some(input.detail);
             if reached_threshold && cfg.restrict_on_degraded {
@@ -1293,20 +1472,31 @@ impl OpenAiDegradedMonitor {
                     st_rec.consecutive_degraded, cfg.degraded_threshold
                 ));
             }
+            if reached_threshold {
+                None
+            } else {
+                existing_warmup
+            }
         } else {
             st_rec.consecutive_degraded = 0;
             st_rec.last_probe_result = Some("normal".to_owned());
             st_rec.last_probe_detail = Some(input.detail);
             if needs_recovery(&st_rec) {
                 st_rec.last_action = Some("PASSIVE_OK (等待音频和答题双测)".to_owned());
+                None
             } else {
                 st_rec.status = "normal".to_owned();
                 st_rec.last_action = Some("PASSIVE_OK".to_owned());
+                existing_warmup
             }
-        }
+        };
+        write_recovery_warmup(&mut signals, next_warmup);
+        st_rec.last_signals = Some(Value::Object(signals));
 
         self.world.save_slot_state(&st_rec).await?;
-        if previous != (needs_recovery(&st_rec), st_rec.restricted) {
+        if previous != (needs_recovery(&st_rec), st_rec.restricted)
+            || prev_warmup != parse_recovery_warmup(st_rec.last_signals.as_ref())
+        {
             self.world.publish_degradation(&st_rec);
         }
         self.world.on_state_changed();
@@ -1318,7 +1508,8 @@ impl OpenAiDegradedMonitor {
     /// automatic restriction.
     pub async fn apply_manual_review(&self, vm_id: &str, degraded: bool) -> Result<(), String> {
         let _state_guard = self.state_lock.lock().await;
-        let ts = self.now_iso();
+        let now_ms = self.now_ms();
+        let ts = vm2_slot::util::iso_from_ms(now_ms);
         let mut rec =
             self.world
                 .get_slot_state(vm_id)
@@ -1339,10 +1530,17 @@ impl OpenAiDegradedMonitor {
             rec.consecutive_degraded = 0;
             if let Some(signals) = rec.last_signals.as_mut().and_then(Value::as_object_mut) {
                 signals.remove("quality");
+                signals.remove("recovery_warmup");
             }
             rec.updated_at = ts;
         } else if is_manual_pelican_hold(&rec) {
-            apply_manual_recovery(&mut rec, ts);
+            let (enabled, cfg, _) = self.load_effective_record().await?;
+            let warmup = if enabled {
+                cfg.recovery_warmup_window(now_ms)
+            } else {
+                None
+            };
+            apply_manual_recovery_with_warmup(&mut rec, ts, warmup);
         } else {
             return Ok(());
         }
@@ -1421,7 +1619,12 @@ impl OpenAiDegradedMonitor {
             ));
         }
 
-        let ts = self.now_iso();
+        let (enabled, cfg, _) = self
+            .load_effective_record()
+            .await
+            .map_err(PluginRunError::internal)?;
+        let now_ms = self.now_ms();
+        let ts = vm2_slot::util::iso_from_ms(now_ms);
         let mut st_rec = existing.unwrap_or_else(|| PluginSlotStateRecord {
             plugin_id: PLUGIN_ID.to_owned(),
             vm_id: vm_id.to_owned(),
@@ -1431,7 +1634,13 @@ impl OpenAiDegradedMonitor {
         st_rec.plugin_id = PLUGIN_ID.to_owned();
         st_rec.vm_id = vm_id.to_owned();
         let was_restricted = st_rec.restricted;
-        apply_manual_recovery(&mut st_rec, ts);
+        let was_needs_recovery = needs_recovery(&st_rec);
+        let warmup = if enabled && was_needs_recovery {
+            cfg.recovery_warmup_window(now_ms)
+        } else {
+            None
+        };
+        apply_manual_recovery_with_warmup(&mut st_rec, ts, warmup);
 
         self.world
             .save_slot_state(&st_rec)
@@ -1445,7 +1654,7 @@ impl OpenAiDegradedMonitor {
             "vm_id": vm_id,
             "recovered": true,
             "was_restricted": was_restricted,
-            "slot": vm_degradation_view(&st_rec),
+            "slot": vm_degradation_view_at(&st_rec, now_ms),
         }))
     }
 
@@ -1704,7 +1913,8 @@ impl OpenAiDegradedMonitor {
             let ProbeRound {
                 outcome, source, ..
             } = round;
-            let ts = self.now_iso();
+            let now_ms = self.now_ms();
+            let ts = vm2_slot::util::iso_from_ms(now_ms);
             let mut st_rec = current.clone().unwrap_or_else(|| PluginSlotStateRecord {
                 status: "unknown".to_owned(),
                 ..Default::default()
@@ -1724,8 +1934,10 @@ impl OpenAiDegradedMonitor {
             }
 
             let was_restricted = st_rec.restricted;
+            let was_needs_recovery = needs_recovery(&st_rec);
+            let existing_warmup = active_recovery_warmup(&st_rec, now_ms);
             let mut refresh_quota = false;
-            let (result_label, detail_str, action_str) = match outcome {
+            let (result_label, detail_str, action_str, next_warmup) = match outcome {
                 ProbeOutcome::Normal { detail } => {
                     st_rec.status = "normal".to_owned();
                     st_rec.consecutive_degraded = 0;
@@ -1742,7 +1954,12 @@ impl OpenAiDegradedMonitor {
                     } else {
                         "-".to_owned()
                     };
-                    ("normal", detail, action)
+                    let warmup = if was_needs_recovery {
+                        cfg.recovery_warmup_window(now_ms)
+                    } else {
+                        existing_warmup
+                    };
+                    ("normal", detail, action, warmup)
                 }
                 ProbeOutcome::Degraded { detail } => {
                     let reached_threshold =
@@ -1829,7 +2046,12 @@ impl OpenAiDegradedMonitor {
                             action.push_str("; RESTRICTED");
                         }
                     }
-                    ("degraded", detail, action)
+                    let warmup = if reached_threshold {
+                        None
+                    } else {
+                        existing_warmup
+                    };
+                    ("degraded", detail, action, warmup)
                 }
                 ProbeOutcome::TransientError { error, .. } => {
                     // Do NOT overwrite `st_rec.status` and do NOT increment `consecutive_degraded`.
@@ -1847,19 +2069,27 @@ impl OpenAiDegradedMonitor {
                         "error",
                         detail,
                         "TRANSIENT_ERR (streak unchanged)".to_owned(),
+                        existing_warmup,
                     )
                 }
             };
 
             st_rec.detection_source = Some(source.to_owned());
             st_rec.last_probe_detail = Some(detail_str.clone());
-            st_rec.last_signals = Some(json!({
-                "decision_id": uuid::Uuid::new_v4().to_string(),
-                "source": source,
-                "audio": cfg.probe_audio,
-                "degraded": (result_label != "error").then_some(result_label == "degraded"),
-                "detail": detail_str,
-            }));
+            let mut probe_signals = serde_json::Map::new();
+            probe_signals.insert(
+                "decision_id".into(),
+                json!(uuid::Uuid::new_v4().to_string()),
+            );
+            probe_signals.insert("source".into(), json!(source));
+            probe_signals.insert("audio".into(), json!(cfg.probe_audio));
+            probe_signals.insert(
+                "degraded".into(),
+                json!((result_label != "error").then_some(result_label == "degraded")),
+            );
+            probe_signals.insert("detail".into(), json!(detail_str));
+            write_recovery_warmup(&mut probe_signals, next_warmup);
+            st_rec.last_signals = Some(Value::Object(probe_signals));
             st_rec.last_probe_at = Some(ts.clone());
             st_rec.last_model = Some(cfg.model.clone());
             st_rec.last_action = Some(action_str.clone());
@@ -1985,6 +2215,23 @@ pub fn vm_degradation_view(rec: &PluginSlotStateRecord) -> Value {
         "restricted_at": rec.restricted_at,
         "restricted_reason": rec.restricted_reason,
     })
+}
+
+pub fn vm_degradation_view_at(rec: &PluginSlotStateRecord, now_ms: i64) -> Value {
+    let mut view = vm_degradation_view(rec);
+    let warmup = active_recovery_warmup(rec, now_ms);
+    if let Some(obj) = view.as_object_mut() {
+        obj.insert(
+            "warmup_max_concurrency".into(),
+            json!(warmup.map(|w| w.max_concurrency)),
+        );
+        obj.insert(
+            "warmup_until".into(),
+            json!(warmup.map(|w| vm2_slot::util::iso_from_ms(w.until_ms))),
+        );
+        obj.insert("warmup_until_ms".into(), json!(warmup.map(|w| w.until_ms)));
+    }
+    view
 }
 
 #[cfg(test)]
@@ -2276,6 +2523,7 @@ mod tests {
         refusing_proxies: Vec<String>,
         quota_refresh_calls: Vec<String>,
         restrict_calls: Vec<(String, bool, Option<String>)>,
+        image_policy_changes: Vec<bool>,
         changes: usize,
     }
 
@@ -2389,6 +2637,10 @@ mod tests {
         fn refresh_openai_quota<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, Result<(), String>> {
             self.st.lock().quota_refresh_calls.push(vm_id.to_owned());
             Box::pin(async { Ok(()) })
+        }
+
+        fn publish_image_policy(&self, pause: bool) {
+            self.st.lock().image_policy_changes.push(pause);
         }
 
         fn publish_degradation(&self, rec: &PluginSlotStateRecord) {
@@ -3114,11 +3366,30 @@ mod tests {
         });
         let clock_ms = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
         let mon = zero_delay_monitor(world.clone(), &clock_ms);
-        let _ = mon
-            .update(&json!({ "enabled": true, "config": { "interval_sec": 300 } }))
+        let initial = mon.detail(1).await.unwrap();
+        assert_eq!(initial["slots"][0]["image_key_available"], true);
+        let paused = mon
+            .update(&json!({ "enabled": true, "config": {
+                "interval_sec": 300, "restrict_images_on_degraded": true,
+                "recovery_warmup_concurrency": 1,
+            } }))
             .await
             .unwrap();
-
+        assert_eq!(paused["slots"][0]["image_key_available"], false);
+        assert_eq!(paused["slots"][0]["schedulable"], true);
+        assert_eq!(paused["slots"][1]["restricted"], false);
+        assert_eq!(paused["config"]["restrict_images_on_degraded"], true);
+        assert_eq!(initial["config"]["restrict_images_on_degraded"], false);
+        assert_eq!(world.st.lock().image_policy_changes, [true]);
+        assert!(
+            mon.update(&json!({"config":{"restrict_images_on_degraded":1}}))
+                .await
+                .is_err()
+        );
+        let disabled = mon.update(&json!({"enabled":false})).await.unwrap();
+        assert_eq!(disabled["slots"][0]["image_key_available"], true);
+        mon.update(&json!({"enabled":true})).await.unwrap();
+        assert_eq!(world.st.lock().image_policy_changes, [true, false, true]);
         let res = mon
             .maybe_run_scheduled()
             .await
@@ -3139,6 +3410,13 @@ mod tests {
             assert_eq!(r.restricted_at, None);
             assert_eq!(r.restricted_reason, None);
             assert_eq!(r.last_action.as_deref(), Some("AUTO_RECOVER"));
+            assert!(st.slots[0].schedulable);
+            assert_eq!(
+                active_recovery_warmup(r, clock_ms.load(Ordering::SeqCst))
+                    .unwrap()
+                    .max_concurrency,
+                1
+            );
             assert_eq!(st.restrict_calls.len(), 2);
             for id in ["vm-r", "vm-d"] {
                 assert!(st.restrict_calls.contains(&(id.into(), false, None)));
@@ -4220,5 +4498,264 @@ mod tests {
         let scheduled = mon.maybe_run_scheduled().await;
         assert!(scheduled.is_some());
         assert_eq!(scheduled.unwrap().run.trigger_kind, "scheduled");
+    }
+
+    #[tokio::test]
+    async fn recovery_warmup_defaults_off_activates_on_recovery_and_clears_on_redegrade() {
+        let def = OpenAiDegradedConfig::default();
+        assert_eq!(def.to_json()["recovery_warmup_concurrency"], 0);
+        assert_eq!(def.to_json()["recovery_warmup_hours"], 24);
+        assert!(
+            OpenAiDegradedConfig::apply_patch(&def, &json!({ "recovery_warmup_concurrency": 65 }))
+                .is_err()
+        );
+        assert!(
+            OpenAiDegradedConfig::apply_patch(&def, &json!({ "recovery_warmup_hours": 0 }))
+                .is_err()
+        );
+        assert!(
+            OpenAiDegradedConfig::apply_patch(&def, &json!({ "recovery_warmup_hours": 721 }))
+                .is_err()
+        );
+
+        let now_start = 1_770_000_000_000i64;
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(now_start));
+        let world = FakeWorld::new(FakeWorldState {
+            plugin: Some(PluginRecord {
+                id: PLUGIN_ID.into(),
+                enabled: true,
+                config: json!({
+                    "interval_sec": 300,
+                    "restrict_on_degraded": true,
+                    "auto_switch_proxy": false,
+                    "recovery_warmup_concurrency": 0,
+                    "recovery_warmup_hours": 24,
+                }),
+                ..Default::default()
+            }),
+            slots: vec![slot("vm-off", "running"), slot("vm-warm", "running")],
+            slot_states: HashMap::from([
+                ("vm-off".into(), state("vm-off", "degraded", true, 3)),
+                ("vm-warm".into(), state("vm-warm", "degraded", true, 3)),
+            ]),
+            probe_replies: HashMap::from([
+                (
+                    "vm-off".into(),
+                    VecDeque::from([
+                        json!({"ok":true,"status":200,"duration_ms":20,"text":"742","usage":{"input_tokens":40}}),
+                        json!({"ok":true,"status":200,"duration_ms":20,"text":"21","usage":{"input_tokens":20}}),
+                    ]),
+                ),
+                (
+                    "vm-warm".into(),
+                    VecDeque::from([
+                        json!({"ok":true,"status":200,"duration_ms":20,"text":"742","usage":{"input_tokens":40}}),
+                        json!({"ok":true,"status":200,"duration_ms":20,"text":"21","usage":{"input_tokens":20}}),
+                        json!({"ok":true,"status":200,"duration_ms":20,"text":"742","usage":{"input_tokens":40}}),
+                    ]),
+                ),
+            ]),
+            ..Default::default()
+        });
+        let mon = zero_delay_monitor(world.clone(), &clock);
+
+        mon.run_now(Some("vm-off")).await.unwrap();
+        let off_detail = mon.detail(10).await.unwrap();
+        let off_slot = off_detail["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["vm_id"] == "vm-off")
+            .unwrap();
+        assert_eq!(off_slot["status"], "normal");
+        assert_eq!(off_slot["restricted"], false);
+        assert_eq!(off_slot["warmup_max_concurrency"], Value::Null);
+        assert_eq!(off_slot["warmup_until"], Value::Null);
+
+        mon.update(&json!({
+            "config": {
+                "recovery_warmup_concurrency": 1,
+                "recovery_warmup_hours": 12,
+            }
+        }))
+        .await
+        .unwrap();
+
+        mon.run_now(Some("vm-warm")).await.unwrap();
+        let expected_until_ms = now_start + 12 * 3_600_000;
+        let warm_detail = mon.detail(10).await.unwrap();
+        let warm_slot = warm_detail["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["vm_id"] == "vm-warm")
+            .unwrap();
+        assert_eq!(warm_slot["status"], "normal");
+        assert_eq!(warm_slot["restricted"], false);
+        assert_eq!(warm_slot["warmup_max_concurrency"], 1);
+        assert_eq!(warm_slot["warmup_until_ms"], expected_until_ms);
+
+        let sched_ctx = ScheduleContext::from_record(
+            world.st.lock().plugin.as_ref(),
+            clock.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let vm_view = sched_ctx.vm_view("running", world.st.lock().slot_states.get("vm-warm"));
+        assert_eq!(vm_view["warmup_max_concurrency"], 1);
+        assert_eq!(vm_view["warmup_until_ms"], expected_until_ms);
+
+        mon.record_passive_observation(PassiveDegradationInput {
+            vm_id: "vm-warm".into(),
+            degraded: false,
+            model: DEFAULT_MODEL.into(),
+            detail: "ok".into(),
+            signals: json!({ "degraded": false }),
+        })
+        .await
+        .unwrap();
+        let after_ok = mon.detail(10).await.unwrap();
+        let warm_slot_after_ok = after_ok["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["vm_id"] == "vm-warm")
+            .unwrap();
+        assert_eq!(warm_slot_after_ok["warmup_max_concurrency"], 1);
+        assert_eq!(warm_slot_after_ok["warmup_until_ms"], expected_until_ms);
+
+        mon.run_now(Some("vm-warm")).await.unwrap();
+        let after_probe = mon.detail(10).await.unwrap();
+        let warm_slot_after_probe = after_probe["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["vm_id"] == "vm-warm")
+            .unwrap();
+        assert_eq!(warm_slot_after_probe["warmup_max_concurrency"], 1);
+        assert_eq!(warm_slot_after_probe["warmup_until_ms"], expected_until_ms);
+
+        for hit in 0..2 {
+            mon.record_passive_observation(PassiveDegradationInput {
+                vm_id: "vm-warm".into(),
+                degraded: true,
+                model: DEFAULT_MODEL.into(),
+                detail: format!("hit-{hit}"),
+                signals: json!({ "degraded": true }),
+            })
+            .await
+            .unwrap();
+        }
+        let before_threshold = mon.detail(10).await.unwrap();
+        let warm_before_threshold = before_threshold["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["vm_id"] == "vm-warm")
+            .unwrap();
+        assert_eq!(warm_before_threshold["warmup_max_concurrency"], 1);
+
+        mon.record_passive_observation(PassiveDegradationInput {
+            vm_id: "vm-warm".into(),
+            degraded: true,
+            model: DEFAULT_MODEL.into(),
+            detail: "hit-3".into(),
+            signals: json!({ "degraded": true }),
+        })
+        .await
+        .unwrap();
+        let after_redegrade = mon.detail(10).await.unwrap();
+        let warm_after_redegrade = after_redegrade["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["vm_id"] == "vm-warm")
+            .unwrap();
+        assert_eq!(warm_after_redegrade["restricted"], true);
+        assert_eq!(warm_after_redegrade["warmup_max_concurrency"], Value::Null);
+        assert_eq!(warm_after_redegrade["warmup_until"], Value::Null);
+        assert_eq!(
+            parse_recovery_warmup(world.st.lock().slot_states["vm-warm"].last_signals.as_ref()),
+            None
+        );
+
+        clock.fetch_add(60_000, std::sync::atomic::Ordering::Relaxed);
+        let manual_recovered = mon.recover_slot("vm-warm").await.unwrap();
+        let expected_manual_until = now_start + 60_000 + 12 * 3_600_000;
+        assert_eq!(manual_recovered["slot"]["warmup_max_concurrency"], 1);
+        assert_eq!(
+            manual_recovered["slot"]["warmup_until_ms"],
+            expected_manual_until
+        );
+
+        clock.store(expected_manual_until, std::sync::atomic::Ordering::Relaxed);
+        let after_expiry = mon.detail(10).await.unwrap();
+        let warm_after_expiry = after_expiry["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["vm_id"] == "vm-warm")
+            .unwrap();
+        assert_eq!(warm_after_expiry["warmup_max_concurrency"], Value::Null);
+        assert_eq!(warm_after_expiry["warmup_until"], Value::Null);
+
+        world
+            .st
+            .lock()
+            .slot_states
+            .insert("vm-warm".into(), state("vm-warm", "degraded", true, 3));
+        let rec_again = mon.recover_slot("vm-warm").await.unwrap();
+        assert_eq!(rec_again["slot"]["warmup_max_concurrency"], 1);
+        let publish_before_zero = world.st.lock().restrict_calls.len();
+        let detail_after_zero = mon
+            .update(&json!({ "config": { "recovery_warmup_concurrency": 0 } }))
+            .await
+            .unwrap();
+        assert_eq!(
+            parse_recovery_warmup(world.st.lock().slot_states["vm-warm"].last_signals.as_ref()),
+            None
+        );
+        let slot_after_zero = detail_after_zero["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["vm_id"] == "vm-warm")
+            .unwrap();
+        assert_eq!(slot_after_zero["warmup_max_concurrency"], Value::Null);
+        assert_eq!(slot_after_zero["warmup_until"], Value::Null);
+        let vm_view_after_zero = {
+            let st = world.st.lock();
+            ScheduleContext::from_record(
+                st.plugin.as_ref(),
+                clock.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .vm_view("running", st.slot_states.get("vm-warm"))
+        };
+        assert_eq!(vm_view_after_zero["warmup_max_concurrency"], Value::Null);
+        assert!(world.st.lock().restrict_calls.len() > publish_before_zero);
+
+        mon.update(&json!({ "config": { "recovery_warmup_concurrency": 1 } }))
+            .await
+            .unwrap();
+        world
+            .st
+            .lock()
+            .slot_states
+            .insert("vm-warm".into(), state("vm-warm", "degraded", true, 3));
+        let rec_before_disable = mon.recover_slot("vm-warm").await.unwrap();
+        assert_eq!(rec_before_disable["slot"]["warmup_max_concurrency"], 1);
+        let publish_before_disable = world.st.lock().restrict_calls.len();
+        let detail_after_disable = mon.update(&json!({ "enabled": false })).await.unwrap();
+        assert_eq!(
+            parse_recovery_warmup(world.st.lock().slot_states["vm-warm"].last_signals.as_ref()),
+            None
+        );
+        let slot_after_disable = detail_after_disable["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["vm_id"] == "vm-warm")
+            .unwrap();
+        assert_eq!(slot_after_disable["warmup_max_concurrency"], Value::Null);
+        assert_eq!(slot_after_disable["warmup_until"], Value::Null);
+        assert!(world.st.lock().restrict_calls.len() > publish_before_disable);
     }
 }

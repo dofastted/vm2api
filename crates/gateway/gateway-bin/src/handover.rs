@@ -20,6 +20,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
+pub mod maintenance;
+
 pub const MUST_FINISH_WAIT: Duration = Duration::from_secs(15);
 /// `bg-deploy.sh` waits 20s for `handover-released` after `SIGUSR1`.
 pub const HANDOVER_RELEASE_DEADLINE: Duration = Duration::from_secs(17);
@@ -285,23 +287,41 @@ pub struct GatewayHealthPayload {
 }
 
 pub struct InflightGuard {
-    coordinator: Arc<HandoverCoordinator>,
+    counter: Arc<InflightCounter>,
 }
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        let prev = self.coordinator.in_flight.fetch_sub(1, Ordering::AcqRel);
+        let prev = self.counter.in_flight.fetch_sub(1, Ordering::AcqRel);
         if prev <= 1 {
-            self.coordinator.drain_notify.notify_waiters();
+            self.counter.drain_notify.notify_waiters();
         }
+    }
+}
+
+#[derive(Default)]
+struct InflightCounter {
+    in_flight: AtomicUsize,
+    drain_notify: Notify,
+}
+
+impl InflightCounter {
+    fn track(self: &Arc<Self>) -> InflightGuard {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        InflightGuard {
+            counter: Arc::clone(self),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
     }
 }
 
 pub struct HandoverCoordinator {
     role: AtomicU8,
     shutting_down: AtomicBool,
-    in_flight: AtomicUsize,
-    drain_notify: Notify,
+    requests: Arc<InflightCounter>,
     lock_fd: AtomicI32,
     owns_lock_fd: AtomicBool,
     data_dir: PathBuf,
@@ -368,8 +388,7 @@ impl HandoverCoordinator {
         Self {
             role: AtomicU8::new(initial_role as u8),
             shutting_down: AtomicBool::new(false),
-            in_flight: AtomicUsize::new(0),
-            drain_notify: Notify::new(),
+            requests: Arc::default(),
             lock_fd: AtomicI32::new(fd),
             owns_lock_fd: AtomicBool::new(false),
             data_dir,
@@ -525,14 +544,11 @@ impl HandoverCoordinator {
     }
 
     pub fn in_flight_count(&self) -> usize {
-        self.in_flight.load(Ordering::Acquire)
+        self.requests.count()
     }
 
     pub fn track_request(self: &Arc<Self>) -> InflightGuard {
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
-        InflightGuard {
-            coordinator: Arc::clone(self),
-        }
+        self.requests.track()
     }
 
     pub fn bootstrap_lock_fd(&self) -> Option<i32> {
@@ -585,6 +601,12 @@ impl HandoverCoordinator {
     }
 
     pub async fn wait_inflight_drain(&self, timeout: Duration) -> bool {
+        self.requests.wait(timeout).await
+    }
+}
+
+impl InflightCounter {
+    async fn wait(&self, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let notified = self.drain_notify.notified();
@@ -601,7 +623,9 @@ impl HandoverCoordinator {
             let _ = tokio::time::timeout(remaining, notified).await;
         }
     }
+}
 
+impl HandoverCoordinator {
     #[cfg(unix)]
     fn ensure_lock_fd(&self) -> std::io::Result<i32> {
         let existing = self.lock_fd.load(Ordering::Acquire);
@@ -1143,6 +1167,279 @@ mod tests {
     use super::*;
     use std::future::Future;
     use std::task::{Context, Poll, Waker};
+
+    fn maintenance_fixture(dir: &std::path::Path) -> maintenance::Maintenance {
+        maintenance::Maintenance::open(
+            dir,
+            Arc::new(SchedulerEngine::new(Default::default())),
+            Arc::new(crate::RouteOwnership::embedded_default()),
+            false,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn maintenance_corrupt_record_does_not_prevent_startup() {
+        use vm2_panel::handlers::release::UpgradeMaintenance;
+        let dir = std::env::temp_dir().join(format!("corrupt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        for bytes in ["", "{", "{}"] {
+            std::fs::write(dir.join("panel-upgrade.json"), bytes).unwrap();
+            let gate = maintenance_fixture(&dir);
+            assert!(gate.admit().is_err());
+            assert_eq!(gate.status()["lease_expired"], true);
+            gate.command("force_resume", &serde_json::json!({"force_confirm":true}))
+                .await
+                .unwrap();
+            assert!(gate.admit().is_ok());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn maintenance_force_requires_confirmation_and_finished_helper_or_expiry() {
+        use serde_json::json;
+        use vm2_panel::handlers::release::UpgradeMaintenance;
+        let dir = std::env::temp_dir().join(format!("force-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let task = json!({"owner":"one", "previous":"v1.0.0", "target":"v1.0.1", "baseline":"[]"});
+        for helper in ["failed", "succeeded", "unknown"] {
+            maintenance_fixture(&dir)
+                .command("drain", &task)
+                .await
+                .unwrap();
+            let gate = maintenance_fixture(&dir);
+            let force =
+                |helper, confirmed| json!({"helper_state":helper, "force_confirm":confirmed});
+            assert!(
+                gate.command("force_resume", &force(helper, false))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                gate.command("force_resume", &force("running", true))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                gate.command("force_resume", &force("unknown", true))
+                    .await
+                    .is_err()
+            );
+            if helper == "unknown" {
+                tokio::time::advance(Duration::from_secs(1801)).await;
+                assert!(
+                    gate.command("force_resume", &force("running", true))
+                        .await
+                        .is_err()
+                );
+            }
+            assert!(gate.admit().is_err());
+            gate.command("force_resume", &force(helper, true))
+                .await
+                .unwrap();
+            assert!(!dir.join("panel-upgrade.json").exists());
+            assert!(gate.admit().is_ok());
+            assert!(maintenance_fixture(&dir).admit().is_ok());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn maintenance_cancels_on_timeout_persists_only_the_cutover_and_expires() {
+        use serde_json::json;
+        use vm2_panel::handlers::release::UpgradeMaintenance;
+        let dir = std::env::temp_dir().join(format!("upgrade-gate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let open = |bg| {
+            maintenance::Maintenance::open(
+                &dir,
+                Arc::new(SchedulerEngine::new(Default::default())),
+                Arc::new(crate::RouteOwnership::embedded_default()),
+                bg,
+            )
+            .unwrap()
+        };
+        let gate = open(false);
+        let task = json!({"owner":"one", "previous":"v1.0.0", "target":"v1.0.1", "baseline":"[]"});
+        let hold = gate.admit().unwrap();
+        assert!(gate.command("drain", &task).await.is_err());
+        assert_eq!(gate.status()["timed_out"], true);
+        assert_eq!(gate.status()["mode"], "off");
+        assert!(gate.admit().is_ok());
+        drop(hold);
+        gate.command("enable", &json!({"message":"等待更新"}))
+            .await
+            .unwrap();
+        assert!(open(false).admit().is_ok());
+        tokio::time::advance(Duration::from_secs(601)).await;
+        assert!(gate.admit().is_ok());
+        gate.command("drain", &task).await.unwrap();
+        let restarted = Arc::new(open(false));
+        assert_eq!(restarted.status()["message"], "等待更新");
+        assert!(restarted.admit().is_err());
+        assert!(open(true).admit().is_ok());
+        assert!(open(true).command("drain", &task).await.is_err());
+        assert!(restarted.command("disable", &Value::Null).await.is_err());
+        assert!(
+            restarted
+                .command("resume", &json!({"owner":"two"}))
+                .await
+                .is_err()
+        );
+        assert!(restarted.admit().is_err());
+        restarted.command("resume", &task).await.unwrap();
+        assert!(open(false).admit().is_ok());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let env = vm2_slot::env::SlotEnv::empty()
+            .with("PORT", &listener.local_addr().unwrap().port().to_string())
+            .with("KIN_RATE_REFILL", "1000");
+        let panel = axum::Router::new()
+            .route("/health", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/api/panel/version",
+                axum::routing::get(|| async { axum::Json(json!({"current_tag":"v1.0.0"})) }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, panel).await.unwrap() });
+        restarted.start_recovery(env.clone());
+        restarted.command("drain", &task).await.unwrap();
+        assert!(restarted.admit().is_err());
+        tokio::time::advance(Duration::from_secs(1801)).await;
+        tokio::time::resume();
+        let wait_for_release = |gate: Arc<maintenance::Maintenance>| async move {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while gate.admit().is_err() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        wait_for_release(restarted.clone()).await;
+        assert!(restarted.admit().is_ok());
+        assert!(
+            !dir.join("panel-upgrade.json").exists(),
+            "expired record still on disk"
+        );
+        assert!(open(false).admit().is_ok());
+        let file = dir.join("panel-upgrade.json");
+        std::fs::write(&file, json!({"owner":"stale", "previous":"v1.0.0", "target":"v1.0.1", "baseline":"[]", "message":"", "expires":0}).to_string()).unwrap();
+        let expired = Arc::new(open(false));
+        assert!(expired.admit().is_err());
+        expired.start_recovery(env);
+        wait_for_release(expired).await;
+        assert!(!file.exists());
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn maintenance_on_one_http2_connection_drains_sse_and_rejects_only_new_turns() {
+        use axum::body::{Body, Bytes};
+        use axum::http::Request;
+        use axum::routing::post;
+        use http_body_util::BodyExt;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use tower::ServiceExt;
+        use vm2_panel::handlers::release::UpgradeMaintenance;
+
+        let gate = Arc::new(
+            maintenance::Maintenance::open(
+                &std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()),
+                Arc::new(SchedulerEngine::new(Default::default())),
+                Arc::new(crate::RouteOwnership::embedded_default()),
+                false,
+            )
+            .unwrap(),
+        );
+        let eof = Arc::new(Notify::new());
+        let hold = eof.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let upstream = calls.clone();
+        let app = crate::build_gateway_router(crate::GatewayHttpState::new(
+            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            None,
+        ))
+        .route(
+            "/v1/messages",
+            post(move || async move {
+                if upstream.fetch_add(1, Ordering::Relaxed) != 0 {
+                    return ([("content-type", "text/plain")], Body::from("ok"));
+                }
+                let stream = Body::from_stream(futures_util::stream::unfold(0, move |n| {
+                    let hold = hold.clone();
+                    async move {
+                        if n == 2 {
+                            return None;
+                        }
+                        let data = if n == 0 {
+                            "data: start\n\n"
+                        } else {
+                            hold.notified().await;
+                            "data: [DONE]\n\n"
+                        };
+                        Some((Ok::<_, std::convert::Infallible>(Bytes::from(data)), n + 1))
+                    }
+                }));
+                ([("content-type", "text/event-stream")], stream)
+            }),
+        );
+        let app = gate.clone().wrap(app);
+        let (client, server) = tokio::io::duplex(65536);
+        tokio::spawn(async move {
+            hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(
+                    TokioIo::new(server),
+                    hyper::service::service_fn(move |req| app.clone().oneshot(req.map(Body::new))),
+                )
+                .await
+                .unwrap();
+        });
+        let (mut tx, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(client))
+                .await
+                .unwrap();
+        tokio::spawn(conn);
+        let turn = || {
+            Request::post("http://localhost/v1/messages")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let first = tx.send_request(turn()).await.unwrap();
+        assert_eq!(first.status(), 200);
+        assert_eq!(first.headers()["content-type"], "text/event-stream");
+        let mut first = first.into_body();
+        assert_eq!(
+            first.frame().await.unwrap().unwrap().into_data().unwrap(),
+            "data: start\n\n"
+        );
+        gate.command("enable", &serde_json::json!({"message":"升级中"}))
+            .await
+            .unwrap();
+        assert_eq!(gate.status()["in_flight"], 1);
+        let rejected = tokio::time::timeout(Duration::from_secs(1), tx.send_request(turn()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rejected.status(), 503);
+        assert_eq!(rejected.headers()["retry-after"], "600");
+        let body: Value =
+            serde_json::from_slice(&rejected.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["error"]["message"], "升级中");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        eof.notify_one();
+        assert_eq!(
+            first.collect().await.unwrap().to_bytes(),
+            "data: [DONE]\n\n"
+        );
+        assert_eq!(gate.status()["in_flight"], 0);
+        gate.command("disable", &Value::Null).await.unwrap();
+        let next = tx.send_request(turn()).await.unwrap();
+        assert_eq!(next.status(), 200);
+        assert_eq!(next.into_body().collect().await.unwrap().to_bytes(), "ok");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
 
     #[tokio::test]
     async fn wait_inflight_drain_never_loses_wakeup_and_respects_timeout() {

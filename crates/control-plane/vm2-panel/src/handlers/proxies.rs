@@ -2750,6 +2750,7 @@ mod proxy_risk_guard_tests {
             allowed_models_json: "[]".into(),
             prompt_mask_mode: "inherit".into(),
             thinking_signature_replace_mode: "inherit".into(),
+            service_tier_policy: "follow_client".into(),
             claude_client_policy: None,
             reject_foreign_session: None,
             config_version: 1,

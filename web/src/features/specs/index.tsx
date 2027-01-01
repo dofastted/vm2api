@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { VIEW_TITLES } from '@/config/nav'
+import { VIEW_TITLES, hasPanelView } from '@/config/nav'
 import type { VmRoutingConfig } from '@/types/panel-routing'
 import type { StatusTone } from '@/types/status'
 import { ChevronRight } from 'lucide-react'
@@ -35,8 +35,10 @@ import { SaveBar } from '@/features/settings/save-bar'
 import {
   CRAG_DEBIAN13_SLOT_NOTICE,
   KERNELS,
+  VM_COMPUTER_OS_OPTIONS,
   VM_LOCALES,
   VM_REGIONS,
+  computerOsLabel,
   isCragDebian13Kernel,
   kernelProfile,
 } from '@/features/vm/create-options'
@@ -58,6 +60,7 @@ import {
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
 import { ComputerDatabaseManager } from './computer-database-manager'
 import { CustomSpecManager } from './custom-spec-manager'
+import { SpecImportChoices } from './spec-import-choices'
 
 type Draft = Record<string, unknown>
 
@@ -185,6 +188,14 @@ function SlotDefaultsReadout({ cfg }: { cfg: VmRoutingConfig }) {
         ? `宿主机免镜像（容器回退：${kernelProfile(cfg.default_kernel)?.name || cfg.default_kernel}）`
         : kernelProfile(cfg.default_kernel)?.name || cfg.default_kernel,
     ],
+    ...(cfg.default_platform === 'anthropic'
+      ? [
+          ['目标环境', computerOsLabel(cfg.default_computer_os)] as [
+            string,
+            string,
+          ],
+        ]
+      : []),
     ['区域', regionLabel(cfg.default_region)],
     ['语言', localeLabel(cfg.default_locale)],
   ]
@@ -478,6 +489,23 @@ function AdminDefaults() {
                   <FieldError text={errors.default_kernel} />
                 </div>
                 <div className='divide-y border-t pt-1'>
+                  <SettingRow
+                    label='目标计算机系统'
+                    desc='新建 Claude 槽位默认模拟的目标操作系统（Linux / macOS / Windows）。'
+                  >
+                    <div className='space-y-1'>
+                      <Segmented
+                        label='默认目标计算机系统'
+                        value={cfg.default_computer_os ?? 'linux'}
+                        onChange={(next) => set({ default_computer_os: next })}
+                        options={VM_COMPUTER_OS_OPTIONS.map(([id, label]) => ({
+                          value: id,
+                          label,
+                        }))}
+                      />
+                      <FieldError text={errors.default_computer_os} />
+                    </div>
+                  </SettingRow>
                   <SettingRow
                     label='区域'
                     desc='写进槽位的地区标签，不影响出口选择。'
@@ -786,6 +814,9 @@ export function SpecsPage() {
         skeleton={<SectionSkeleton titleWidth='w-24' rows={6} />}
       >
         <div className='space-y-8'>
+          {me.data && hasPanelView(me.data.views, 'import') ? (
+            <SpecImportChoices />
+          ) : null}
           {isAdmin ? <AdminDefaults /> : null}
           <SpecSection
             title='自定义规格（全员共享）'
@@ -795,7 +826,7 @@ export function SpecsPage() {
           </SpecSection>
           <SpecSection
             title='共享真机数据库'
-            desc='系统唯一的一份真机库，按 macOS / PC 分类保存脱敏后的模板，所有成员共同维护。'
+            desc='系统唯一的一份真机库，按 Linux / macOS / Windows 分类保存脱敏后的模板，所有成员共同维护。'
           >
             <ComputerDatabaseManager />
           </SpecSection>

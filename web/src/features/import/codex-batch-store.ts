@@ -1,26 +1,32 @@
 import type { QueryClient } from '@tanstack/react-query'
 import { create } from 'zustand'
 import { useAuthStore } from '@/stores/auth-store'
-import { ApiError, api, isApiError } from '@/lib/api'
+import { api, isApiError } from '@/lib/api'
 import { importErrorMessage } from '@/lib/import-errors'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
-import { VM_REGION_AUTO } from '@/features/vm/create-options'
 import { vmDeletePath } from '@/features/vm/delete-vm'
 import { bootOutcome } from '@/features/vm/detail-today'
-import { normalizeVmConfig } from '@/features/vm/machine-spec'
+import { vmsListQueryOptions } from '@/features/vm/queries'
 import {
-  vmCreateOptionsQueryOptions,
-  vmsListQueryOptions,
-} from '@/features/vm/queries'
+  batchProgress,
+  checkProgress,
+  liveSession,
+  needsLink,
+  checkRows,
+  restoreRow,
+  saveNewRow,
+  type Progress,
+} from './batch-progress'
 import {
   extractBatchProxyPool,
-  formatCreateProxyError,
   NO_RANDOM_PROXY_MESSAGE,
   PROXY_RANDOM,
   resolveBatchProxies,
+  verifyProxy,
   type BatchProxyChoice,
 } from './batch-proxy'
+import { ensureBatchSlot, verifySlot, type BatchSpec } from './batch-slot'
 import { trackVmWrite } from './gemini-operations'
 
 export const CODEX_BATCH_MAX = 200
@@ -41,7 +47,7 @@ export type CodexPreview = { sources: CodexSource[]; items: CodexPreviewItem[] }
 
 type BatchMethod = 'oauth' | 'file'
 
-export type BatchRow = {
+export type BatchRow = Progress & {
   key: string
   method: BatchMethod
   label: string
@@ -60,13 +66,73 @@ export type BatchRow = {
 
 type BatchState = { rows: BatchRow[] }
 
-export const useCodexBatch = create<BatchState>()(() => ({ rows: [] }))
-
-useAuthStore.subscribe((auth) => {
-  if (!auth.token) useCodexBatch.setState({ rows: [] })
+const progress = batchProgress('codex')
+let nextKey = 0
+export const useCodexBatch = create<BatchState>()(() => ({
+  rows: progress.load().map((row, i) => ({
+    ...restoreRow(row),
+    key: `codex-${++nextKey}`,
+    method: row.file ? 'file' : 'oauth',
+    label: `账号 ${i + 1}`,
+    proxyChoice:
+      row.source === 'random' ? PROXY_RANDOM : (row.proxyId ?? PROXY_RANDOM),
+    proxySource: row.source === 'random' ? 'random' : 'manual',
+  })),
+}))
+useCodexBatch.subscribe(({ rows }) => {
+  progress.save(rows.map(saveNewRow))
 })
 
-let nextKey = 0
+export async function reconcileCodexBatch(key?: string) {
+  const rows = useCodexBatch
+    .getState()
+    .rows.filter((r) =>
+      key ? r.key === key && r.recovery === 'blocked' : r.recovery === 'check'
+    )
+  if (!rows.length) return
+  const keys = new Set(rows.map((r) => r.key))
+  useCodexBatch.setState((state) => ({
+    rows: state.rows.map((r) =>
+      keys.has(r.key)
+        ? {
+            ...r,
+            status: 'running',
+            recovery: undefined,
+            wasComplete: undefined,
+            message: '正在核对原槽位',
+          }
+        : r
+    ),
+  }))
+  await checkRows(
+    rows.map((row) => async () => {
+      if (!row.vmId || !rowOf(row.key)) return
+      const result = await checkProgress('codex', row.vmId, row.proxyId, {
+        file: row.method === 'file',
+        failed: row.wasFailed,
+      })
+      const resume =
+        result.status === 'waiting' ? liveSession(row.resume) : undefined
+      patch(row.key, {
+        ...result,
+        resume: undefined,
+        wasFailed: undefined,
+        link: resume ? { ...resume, url: '' } : undefined,
+        message: resume
+          ? '已核对原槽位，可直接粘贴旧回调或重新生成链接'
+          : result.message,
+      })
+    })
+  )
+}
+
+useAuthStore.subscribe((auth, prev) => {
+  if (
+    !auth.token ||
+    (prev.token && (auth.token !== prev.token || auth.user !== prev.user))
+  )
+    useCodexBatch.setState({ rows: [] })
+})
 
 function rowOf(key: string): BatchRow | undefined {
   return useCodexBatch.getState().rows.find((row) => row.key === key)
@@ -91,6 +157,8 @@ export function previewItemKey(
 }
 
 export function setRowProxyChoice(key: string, choice: BatchProxyChoice) {
+  const row = rowOf(key)
+  if (!row || row.recovery || row.vmId || row.status !== 'failed') return
   patch(key, {
     proxyChoice: choice,
     proxyChanged: true,
@@ -198,65 +266,58 @@ export function previewItemLabel(
   return at ? `${name} #${Number(at[0]) + 1}` : name
 }
 
-async function ensureSlot(client: QueryClient, key: string): Promise<string> {
-  const row = rowOf(key)
-  if (row?.vmId) return row.vmId
-  if (!row?.proxyId) {
-    throw new Error(NO_RANDOM_PROXY_MESSAGE)
-  }
-  patch(key, { message: '建槽' })
-  const options = await client.fetchQuery(vmCreateOptionsQueryOptions())
-  const { default_locale, default_region } = normalizeVmConfig(options.vm)
-  const created = await post<{
-    vm: { id: string }
-    allocated_proxy?: unknown
-    proxy_error?: string
-  }>('/api/panel/vms/create', {
-    locale: default_locale,
-    region: default_region === VM_REGION_AUTO ? undefined : default_region,
-    start: false,
-    auto_allocate_proxy: false,
-    require_proxy: true,
-    activate: false,
-    platform: 'openai',
-    family: 'codex',
-    runtime_type: 'host',
-    proxy_id: row.proxyId,
-  }).catch((error: unknown) => {
-    if (isApiError(error)) {
-      throw new ApiError(
-        formatCreateProxyError(
-          row.proxyLabel,
-          error.code,
-          importErrorMessage(error)
-        ),
-        error.status,
-        { code: error.code }
-      )
-    }
-    throw error
-  })
-  const vmId = created.vm.id
-  patch(key, { vmId })
-  if (!created.allocated_proxy) {
-    await removeEmptySlot(key).catch(() => undefined)
-    throw new Error(
-      formatCreateProxyError(
-        row.proxyLabel,
-        created.proxy_error,
-        '没有分配到出口，请检查代理池'
-      )
-    )
-  }
-  return vmId
+export function forgetUnknownCodexRow(key: string) {
+  useCodexBatch.setState(({ rows }) => ({
+    rows: rows.filter(
+      (row) => row.key !== key || row.recovery !== 'unknown' || !!row.vmId
+    ),
+  }))
 }
 
-async function removeEmptySlot(key: string): Promise<boolean> {
+export async function resetCodexProxy(client: QueryClient, key: string) {
+  const row = rowOf(key)
+  if (
+    !row?.vmId ||
+    row.status !== 'failed' ||
+    row.recovery === 'unknown' ||
+    row.credentialed
+  )
+    return
+  patch(key, { status: 'running', link: undefined, message: '正在核对空槽' })
+  try {
+    if (await removeEmptySlot(key, true))
+      patch(key, {
+        status: 'failed',
+        recovery: undefined,
+        proxyId: null,
+        proxyLabel: '未分配',
+        proxyChoice: PROXY_RANDOM,
+        proxyChanged: true,
+        proxySource: 'random',
+        message: '已清理本行空槽，请选择代理后重试',
+      })
+  } catch (error) {
+    patch(key, {
+      status: 'failed',
+      message: `未清理槽位：${importErrorMessage(error)}`,
+    })
+  }
+  await refreshLists(client)
+}
+
+async function removeEmptySlot(key: string, single = false): Promise<boolean> {
   const vmId = rowOf(key)?.vmId
   if (!vmId) return true
   const { vm } = await api<{
-    vm?: { has_token?: boolean; has_refresh?: boolean; siwc?: object }
+    vm?: {
+      id?: string
+      has_token?: boolean
+      has_refresh?: boolean
+      siwc?: object
+    }
   }>(vmPath(vmId, '?refresh=1'))
+  if (!vm || rowOf(key)?.vmId !== vmId || (single && vm.id !== vmId))
+    throw new Error('无法确认原槽位，已停止删除')
   if (vm?.has_token || vm?.has_refresh || vm?.siwc) {
     patch(key, {
       credentialed: true,
@@ -285,25 +346,40 @@ async function bringOnline(
     message: '开机',
     ...(email ? { label: email } : {}),
   })
-  const boot = bootOutcome(await post(vmPath(vmId, '/start')))
+  const proxyId = rowOf(key)?.proxyId
+  if (!proxyId) throw new Error('无法确认登录代理，已停止开机')
+  await verifySlot(vmId, proxyId, (next) => patch(key, next))
+  const started = await post<{ allocated_proxy?: { id?: string } }>(
+    vmPath(vmId, '/start'),
+    { expected_proxy_id: proxyId }
+  )
+  const boot = bootOutcome(started)
   if (!boot.ok) throw new Error(boot.message)
+  verifyProxy(proxyId, started.allocated_proxy?.id)
   patch(key, { status: 'done', message: '已上线' })
   void post(vmPath(vmId, '/openai-quota/refresh')).catch(() => undefined)
 }
 
 const STEPS = {
   link: async (client: QueryClient, key: string) => {
-    const vmId = await ensureSlot(client, key)
+    const { vmId, proxyId } = await ensureBatchSlot(
+      client,
+      rowOf(key),
+      (next) => patch(key, next)
+    )
     patch(key, { message: '生成链接' })
     const link = await post<{
       auth_url: string
       session_id: string
       state: string
       expires_at: number
+      proxy_id: string
     }>(vmPath(vmId, '/oauth/generate-auth-url'), {
       flavor: 'codex',
       batch: true,
+      expected_proxy_id: proxyId,
     })
+    verifyProxy(proxyId, link.proxy_id)
     patch(key, {
       status: 'waiting',
       message: '',
@@ -316,10 +392,15 @@ const STEPS = {
     })
   },
   file: async (client: QueryClient, key: string) => {
-    const vmId = await ensureSlot(client, key)
+    const { vmId, proxyId } = await ensureBatchSlot(
+      client,
+      rowOf(key),
+      (next) => patch(key, next)
+    )
     patch(key, { message: '写入凭据' })
     const committed = await post<object>('/api/panel/vms/import', {
       vm_id: vmId,
+      expected_proxy_id: proxyId,
       type: 'codex',
       mode: 'json',
       auth_json: rowOf(key)?.auth,
@@ -350,7 +431,11 @@ async function runRow(
       )
       return
     }
-    patch(key, { status: 'failed', message })
+    patch(key, {
+      status: 'failed',
+      message,
+      ...(rowOf(key)?.creating ? { recovery: 'unknown' as const } : {}),
+    })
   }
 }
 
@@ -382,7 +467,8 @@ async function refreshLists(client: QueryClient) {
 export async function startFileBatch(
   client: QueryClient,
   preview: CodexPreview,
-  proxyChoices: Record<string, BatchProxyChoice>
+  proxyChoices: Record<string, BatchProxyChoice>,
+  spec?: BatchSpec
 ) {
   const readyItems = preview.items.filter((item) => item.status === 'ready')
   if (readyItems.length > CODEX_BATCH_MAX) {
@@ -409,6 +495,7 @@ export async function startFileBatch(
       if (ready && res?.error) {
         return {
           method: 'file' as const,
+          spec,
           label: previewItemLabel(preview, item),
           status: 'failed' as const,
           message: res.error,
@@ -421,6 +508,7 @@ export async function startFileBatch(
       }
       return {
         method: 'file' as const,
+        spec,
         label: previewItemLabel(preview, item),
         status: ready
           ? ('running' as const)
@@ -447,7 +535,8 @@ export async function startFileBatch(
 
 export async function startOauthBatch(
   client: QueryClient,
-  proxyChoices: readonly BatchProxyChoice[]
+  proxyChoices: readonly BatchProxyChoice[],
+  spec?: BatchSpec
 ) {
   if (proxyChoices.length > CODEX_BATCH_MAX) {
     throw new Error(`单次最多 ${CODEX_BATCH_MAX} 个账号`)
@@ -461,12 +550,14 @@ export async function startOauthBatch(
     pool
   )
 
+  const offset = useCodexBatch.getState().rows.length
   const keys = addRows(
     proxyChoices.map((choice, i) => {
       const res = resolved.get(String(i))!
       return {
         method: 'oauth' as const,
-        label: `账号 ${i + 1}`,
+        spec,
+        label: `账号 ${offset + i + 1}`,
         status: res.error ? ('failed' as const) : ('running' as const),
         message: res.error ?? '排队',
         proxyChoice: choice || PROXY_RANDOM,
@@ -484,6 +575,11 @@ export async function startOauthBatch(
 }
 
 export function submitCallbacks(client: QueryClient, text: string): string[] {
+  return submitBatchCallbacks(client, text).problems
+}
+
+export function submitBatchCallbacks(client: QueryClient, text: string) {
+  const remaining: string[] = []
   const problems: string[] = []
   const jobs: Parameters<typeof runAll>[1] = []
   const { rows } = useCodexBatch.getState()
@@ -499,10 +595,13 @@ export function submitCallbacks(client: QueryClient, text: string): string[] {
         ? '找不到对应的授权链接'
         : rowOf(row.key)?.status === 'running'
           ? '重复或正在处理'
-          : !params.get('code')
-            ? `${row.label} 没有完成授权，可用原链接重新登录`
-            : ''
+          : row.status !== 'waiting' || !liveSession(row.link)
+            ? '授权链接已过期，请重新生成'
+            : !params.get('code')
+              ? `${row.label} 没有完成授权，可用原链接重新登录`
+              : ''
     if (problem || !row) {
+      remaining.push(raw)
       problems.push(`第 ${i + 1} 行：${problem}`)
       return
     }
@@ -510,13 +609,16 @@ export function submitCallbacks(client: QueryClient, text: string): string[] {
     jobs.push({
       key: row.key,
       step: async (_client, key) => {
-        const { vmId, link } = rowOf(key) ?? {}
-        if (!vmId || !link) return
+        const { vmId, link, proxyId } = rowOf(key) ?? {}
+        if (!vmId || !link || !proxyId || !liveSession(link))
+          throw new Error('请重新生成授权链接')
         patch(key, { message: '换票', link: undefined })
+        await verifySlot(vmId, proxyId, (next) => patch(key, next))
         const committed = await post<object>(
           vmPath(vmId, '/oauth/exchange-code'),
           {
             session_id: link.sessionId,
+            expected_proxy_id: proxyId,
             code: line,
             flavor: 'codex',
             skip_existing: true,
@@ -527,13 +629,57 @@ export function submitCallbacks(client: QueryClient, text: string): string[] {
     })
   })
   void runAll(client, jobs)
-  return problems
+  return { problems, remainingText: remaining.join('\n') }
+}
+
+export async function regenerateCodexLinks(client: QueryClient) {
+  const now = Date.now()
+  const jobs = useCodexBatch
+    .getState()
+    .rows.filter(
+      (row) =>
+        row.method === 'oauth' &&
+        row.vmId &&
+        !row.recovery &&
+        needsLink(row.status, row.link?.url, row.link?.expiresAt, now)
+    )
+    .map((row) => ({ key: row.key, step: STEPS.link }))
+  if (!jobs.length) return
+  const keys = new Set(jobs.map((j) => j.key))
+  useCodexBatch.setState(({ rows }) => ({
+    rows: rows.map((row) =>
+      keys.has(row.key)
+        ? {
+            ...row,
+            status: 'running',
+            link: undefined,
+            message: '排队重新生成',
+          }
+        : row
+    ),
+  }))
+  await runAll(client, jobs)
 }
 
 export async function retryRow(client: QueryClient, row: BatchRow) {
-  const current = rowOf(row.key) ?? row
+  const current = rowOf(row.key)
+  if (
+    !current ||
+    current.recovery ||
+    !['waiting', 'failed'].includes(current.status)
+  )
+    return
+  if (current.method === 'file' && !current.auth && !current.credentialed)
+    return
+  patch(current.key, { status: 'running', link: undefined })
   if (!current.vmId) {
-    const pool = await fetchFreshProxyPool(client)
+    const pool = await fetchFreshProxyPool(client).catch((error: unknown) => {
+      patch(current.key, {
+        status: 'failed',
+        message: importErrorMessage(error),
+      })
+    })
+    if (!pool) return
     const stickyProxyId = current.proxyChanged ? null : current.proxyId
     const res = resolveBatchProxies(
       [{ key: current.key, choice: current.proxyChoice, stickyProxyId }],
@@ -570,6 +716,7 @@ export async function retryRowWithFile(
   row: BatchRow,
   source: CodexSource
 ) {
+  if (rowOf(row.key)?.recovery) return
   const preview = await previewCodexAccounts([source])
   if (preview.items.length !== 1) throw new Error('请选择只含一个账号的文件')
   const [item] = preview.items
@@ -588,7 +735,8 @@ export async function retryRowWithFile(
 
 export function leftoverRows(rows: BatchRow[]): BatchRow[] {
   return rows.filter(
-    (row) => row.vmId && !row.credentialed && row.status !== 'running'
+    (row) =>
+      row.vmId && !row.recovery && !row.credentialed && row.status !== 'running'
   )
 }
 

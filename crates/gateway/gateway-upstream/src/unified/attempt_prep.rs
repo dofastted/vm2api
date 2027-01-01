@@ -1004,17 +1004,29 @@ impl FailoverRunner {
                 },
             ));
         }
-        if target_channel == TargetChannel::GeminiCrag
-            && (gemini_attempt_is_zero_mode(slot_ctx, &draft, gemini_waf_cfg)
-                || has_pdf_media
-                || has_office_documents
-                || has_native_media_options)
-        {
-            let caps_path = if slot_ctx.account_id.is_empty() {
+        let has_heic_images = target_channel == TargetChannel::GeminiCrag
+            && gateway_proto::wire::has_heic_images(&shared_flat.items);
+        let live_caps = async || {
+            let path = if slot_ctx.account_id.is_empty() {
                 "/internal/v1/messages".to_owned()
             } else {
                 format!("/internal/v1/accounts/{}/messages", slot_ctx.account_id)
             };
+            self.gemini_client()
+                .resolve_target_capabilities(
+                    vm_rec.as_deref(),
+                    &path,
+                    facts.requested_model.as_str(),
+                )
+                .await
+        };
+        if target_channel == TargetChannel::GeminiCrag
+            && (gemini_attempt_is_zero_mode(slot_ctx, &draft, gemini_waf_cfg)
+                || has_pdf_media
+                || has_office_documents
+                || has_native_media_options
+                || has_heic_images)
+        {
             let session_keyed = freeze_session_key.is_some() || freeze_conv_id.is_some();
             let presets = self.gemini_session_presets();
             // Per-session freeze: a session keeps the ACP decision of its first zero-mode
@@ -1031,14 +1043,7 @@ impl FailoverRunner {
             let worker_caps = match frozen {
                 Some(caps) => caps,
                 None => {
-                    let live = self
-                        .gemini_client()
-                        .resolve_target_capabilities(
-                            vm_rec.as_deref(),
-                            &caps_path,
-                            facts.requested_model.as_str(),
-                        )
-                        .await;
+                    let live = live_caps().await;
                     if session_keyed {
                         presets.freeze_acp(
                             freeze_session_key.as_deref(),
@@ -1342,6 +1347,29 @@ impl FailoverRunner {
                 return Err(("sanitize_rejected", err));
             }
         };
+        if target_channel == TargetChannel::GeminiCrag
+            && (has_heic_images || gateway_proto::wire::has_heic_images(draft.items()))
+        {
+            let caps = match &session_acp {
+                Some(session) => session.caps,
+                None => live_caps().await,
+            };
+            if !caps.is_some_and(|c| {
+                c.native_heic_images_v1 == Some(true)
+                    && c.native_heic_images_runtime_ready == Some(true)
+            }) {
+                return Err((
+                    "unsupported_media_type",
+                    CanonicalStreamError {
+                        code: "unsupported_media_type".into(),
+                        message: "unsupported_media_type: HEIC/HEIF images require a CRAGGemini worker with native_heic_images_v1 and native_heic_images_runtime_ready (agy 1.6.5+)".to_owned(),
+                        status: 400,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    },
+                ));
+            }
+        }
         let pending_home_path_commit =
             draft
                 .home_path_result
@@ -1507,7 +1535,64 @@ pub(super) struct SlotContextAssemblyInput<'a> {
     pub(super) redaction_enabled: bool,
     pub(super) home_path_unify: bool,
     pub(super) codex_mapped_model: &'a Option<String>,
+    pub(super) jev_downgrade_model: Option<&'a str>,
     pub(super) ciphertext_scope: &'a CompactString,
+    pub(super) gpt_model_policy: Option<&'a Value>,
+}
+
+pub fn model_supports_priority_in_gpt_policy(gpt_policy: &Value, model: &str) -> Option<bool> {
+    let base = gateway_platform::codex_oauth::resolve_codex_fast_alias(model).0;
+    let bare = base
+        .split('/')
+        .rfind(|s| !s.is_empty())
+        .unwrap_or(base.as_str())
+        .trim();
+    if bare.is_empty() {
+        return None;
+    }
+    let models = gpt_policy.get("models").and_then(Value::as_object)?;
+    let row = models.get(bare).or_else(|| {
+        models
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(bare))
+            .map(|(_, v)| v)
+    })?;
+    let tiers = row
+        .get("catalog")
+        .and_then(|c| c.get("service_tiers"))
+        .and_then(Value::as_array)?;
+    if tiers.is_empty() {
+        return None;
+    }
+    Some(tiers.iter().any(|t| {
+        t.get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.eq_ignore_ascii_case("priority"))
+    }))
+}
+
+pub(super) fn is_unsupported_service_tier_400(status: http::StatusCode, err_text: &str) -> bool {
+    if !matches!(
+        status,
+        http::StatusCode::BAD_REQUEST | http::StatusCode::UNPROCESSABLE_ENTITY
+    ) {
+        return false;
+    }
+    let lower = err_text.to_ascii_lowercase();
+    if !lower.contains("service_tier") {
+        return false;
+    }
+    lower.contains("unsupported")
+        || lower.contains("not supported")
+        || lower.contains("does not support")
+        || lower.contains("unknown parameter")
+        || lower.contains("unrecognized")
+        || lower.contains("not available")
+        || lower.contains("not allowed")
+        || lower.contains("invalid value")
+        || lower.contains("invalid_value")
+        || lower.contains("invalid service_tier")
+        || lower.contains("invalid parameter")
 }
 
 pub(super) struct AssembledAttemptSlotContext {
@@ -1551,7 +1636,9 @@ impl FailoverRunner {
             redaction_enabled,
             home_path_unify,
             codex_mapped_model,
+            jev_downgrade_model,
             ciphertext_scope,
+            gpt_model_policy,
         } = input;
         let continuation_account_changed = target_channel == TargetChannel::GeminiCrag
             && direct_continuation_binding
@@ -1667,16 +1754,57 @@ impl FailoverRunner {
         let crag_caller_paths_verbatim = vm_rec.as_ref().is_some_and(|v| {
             super::request_prep::vm_supports_caller_paths_verbatim(self.engine(), v)
         });
+        let resolved_service_tier_policy = if matches!(
+            target_channel,
+            TargetChannel::CodexOAuth
+                | TargetChannel::Siwc
+                | TargetChannel::ApiDirect(
+                    WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
+                )
+        ) {
+            match acquired.prompt_policy.service_tier_policy {
+                scheduler_proto::ServiceTierPolicy::FollowClient => {
+                    gateway_ir::PoolServiceTierPolicy::FollowClient
+                }
+                scheduler_proto::ServiceTierPolicy::ForceFast => {
+                    gateway_ir::PoolServiceTierPolicy::ForceFast
+                }
+                scheduler_proto::ServiceTierPolicy::ForceStandard => {
+                    gateway_ir::PoolServiceTierPolicy::ForceStandard
+                }
+            }
+        } else {
+            gateway_ir::PoolServiceTierPolicy::FollowClient
+        };
         let api_model_override = if matches!(target_channel, TargetChannel::ApiDirect(_)) {
             ep_rec.as_ref().map(|ep| {
+                let explicit_pool =
+                    !super::resolve_upstream_pool(ep, facts.requested_model.as_str()).is_empty();
                 let selected = self
                     .api_direct_client()
                     .select_upstream_model(ep, facts.requested_model.as_str());
                 let normalized = if target_channel
                     == TargetChannel::ApiDirect(WireProtocol::Anthropic)
-                    && super::resolve_upstream_pool(ep, facts.requested_model.as_str()).is_empty()
+                    && !explicit_pool
                 {
                     gateway_proto::normalize_claude_dotted_model_alias(&selected).into_owned()
+                } else if matches!(
+                    target_channel,
+                    TargetChannel::ApiDirect(
+                        WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
+                    )
+                ) && (resolved_service_tier_policy
+                    == gateway_ir::PoolServiceTierPolicy::ForceStandard
+                    || (!explicit_pool
+                        && resolved_service_tier_policy
+                            == gateway_ir::PoolServiceTierPolicy::ForceFast))
+                {
+                    let base = gateway_platform::codex_oauth::resolve_codex_fast_alias(&selected).0;
+                    if base != selected && !explicit_pool {
+                        self.api_direct_client().select_upstream_model(ep, &base)
+                    } else {
+                        base
+                    }
                 } else {
                     selected
                 };
@@ -1756,8 +1884,61 @@ impl FailoverRunner {
             } else {
                 None
             },
+            service_tier_policy: resolved_service_tier_policy,
+            service_tier_priority_supported: None,
+            service_tier_fallback_reason: None,
             ciphertext_scope: ciphertext_scope.clone(),
         };
+        let mut slot_ctx = slot_ctx;
+        if let Some(model) = jev_downgrade_model {
+            slot_ctx.model_override = Some(model.to_owned());
+        }
+        if slot_ctx.service_tier_policy == gateway_ir::PoolServiceTierPolicy::ForceFast {
+            let effective_model = slot_ctx
+                .model_override
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(facts.requested_model.as_str());
+            let priority_supported = self
+                .gpt_priority_supported
+                .get()
+                .and_then(|resolver| resolver(effective_model))
+                .or_else(|| {
+                    gpt_model_policy
+                        .and_then(|p| model_supports_priority_in_gpt_policy(p, effective_model))
+                });
+            if priority_supported == Some(false) {
+                slot_ctx.service_tier_priority_supported = Some(false);
+                slot_ctx.service_tier_fallback_reason =
+                    Some(CompactString::const_new("model_unsupported"));
+            } else {
+                let scope = if !slot_ctx.slot_id.is_empty() {
+                    slot_ctx.slot_id.as_str()
+                } else if target_channel.is_api_direct() {
+                    "openai_api_direct"
+                } else {
+                    "codex_vm"
+                };
+                let base_model =
+                    gateway_platform::codex_oauth::resolve_codex_fast_alias(effective_model).0;
+                if self.unfit_cache().is_unfit(
+                    &gateway_platform::UnfitFeatureKey::UnsupportedField {
+                        target_scope: CompactString::new(scope),
+                        model: CompactString::new(base_model),
+                        field_name: CompactString::const_new("service_tier:priority"),
+                    },
+                ) {
+                    slot_ctx.service_tier_priority_supported = Some(false);
+                    slot_ctx.service_tier_fallback_reason = Some(CompactString::const_new(
+                        if target_channel.is_api_direct() {
+                            "endpoint_unsupported"
+                        } else {
+                            "account_unsupported"
+                        },
+                    ));
+                }
+            }
+        }
         AssembledAttemptSlotContext {
             sticky_switched,
             session_purified,

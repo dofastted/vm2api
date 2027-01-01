@@ -1,6 +1,7 @@
 use super::record_anthropic_signature_owner;
 use crate::wire::ResponseIds;
 use crate::wire::error_localize::is_context_length_exceeded_message;
+use crate::wire::gemini::is_real_gemini_thought_signature;
 use crate::wire::{ClientResponseRenderer, ClientStreamEncoder, RenderedClientResponse, WireError};
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
@@ -27,13 +28,6 @@ struct OpenAnthropicBlock {
     open: bool,
     emitted_args: bool,
     emitted_signature: bool,
-}
-
-fn is_real_gemini_thought_signature(sig: &VendorSignature) -> bool {
-    sig.proto == VendorProto::Gemini
-        && !sig.raw_signature.is_empty()
-        && !crate::wire::gemini::is_mock_thought_signature(&sig.raw_signature)
-        && !crate::wire::gemini::is_forged_gemini_thought_signature(&sig.raw_signature)
 }
 
 fn is_anthropic_citation(value: &Value) -> bool {
@@ -207,19 +201,12 @@ impl AnthropicStreamEncoder {
         write_named_sse(out, "message_start", &payload);
     }
 
-    fn close_open_blocks(
-        &mut self,
-        out: &mut BytesMut,
-        except_upstream: Option<u32>,
-        include_tools: bool,
-    ) {
+    fn close_open_blocks(&mut self, out: &mut BytesMut, include_tools: bool) {
         let mut to_close: Vec<(u32, u32)> = self
             .upstream_to_client
             .iter()
-            .filter(|(u_idx, blk)| {
-                blk.open
-                    && Some(**u_idx) != except_upstream
-                    && (include_tools || blk.kind != AnthropicBlockKind::ToolUse)
+            .filter(|(_, blk)| {
+                blk.open && (include_tools || blk.kind != AnthropicBlockKind::ToolUse)
             })
             .map(|(u_idx, blk)| (blk.client_index, *u_idx))
             .collect();
@@ -267,7 +254,7 @@ impl AnthropicStreamEncoder {
             }
         }
         self.ensure_message_start(out);
-        self.close_open_blocks(out, Some(upstream_index), false);
+        self.close_open_blocks(out, false);
         let c_idx = self.next_client_index;
         self.next_client_index += 1;
 
@@ -309,7 +296,7 @@ impl AnthropicStreamEncoder {
 
     fn emit_signed_thinking_block(&mut self, out: &mut BytesMut, sig: &str) {
         self.ensure_message_start(out);
-        self.close_open_blocks(out, None, false);
+        self.close_open_blocks(out, false);
         let c_idx = self.next_client_index;
         self.next_client_index += 1;
         write_named_sse(
@@ -460,7 +447,9 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 if signature.raw_signature.is_empty() {
                     return Ok(());
                 }
-                if let Some(ref acct) = signature.origin_account_id {
+                if signature.proto == VendorProto::Anthropic
+                    && let Some(ref acct) = signature.origin_account_id
+                {
                     record_anthropic_signature_owner(&signature.raw_signature, acct);
                 }
                 let is_open_thinking_at_index = self
@@ -502,7 +491,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                             record_anthropic_signature_owner(&data, acct);
                         }
                         self.ensure_message_start(out);
-                        self.close_open_blocks(out, None, false);
+                        self.close_open_blocks(out, false);
                         let c_idx = self.next_client_index;
                         self.next_client_index += 1;
                         write_named_sse(
@@ -531,7 +520,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                         payload,
                     } => {
                         self.ensure_message_start(out);
-                        self.close_open_blocks(out, None, false);
+                        self.close_open_blocks(out, false);
                         let c_idx = self.next_client_index;
                         self.next_client_index += 1;
                         let blk_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
@@ -718,7 +707,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 if let Some(pending_sig) = self.pending_gemini_thought_signature.take() {
                     self.attach_or_emit_gemini_thought_signature(out, &pending_sig, true);
                 }
-                self.close_open_blocks(out, None, false);
+                self.close_open_blocks(out, false);
                 let c_idx = self.next_client_index;
                 self.next_client_index += 1;
                 let id = if call_id.trim().is_empty() {
@@ -842,7 +831,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 safeguard_results,
             } => {
                 self.ensure_message_start(out);
-                self.close_open_blocks(out, None, true);
+                self.close_open_blocks(out, true);
                 if let Some(sig) = self.pending_gemini_thought_signature.take()
                     && self.has_tool_call
                 {
@@ -1092,10 +1081,11 @@ impl AnthropicResponseRenderer {
                         }
                     }
                     let thought_str = text.as_deref().unwrap_or("");
-                    if let Some(sig) = signature {
-                        if let Some(ref acct) = sig.origin_account_id {
-                            record_anthropic_signature_owner(&sig.raw_signature, acct);
-                        }
+                    if let Some(sig) = signature
+                        && sig.proto == VendorProto::Anthropic
+                        && let Some(ref acct) = sig.origin_account_id
+                    {
+                        record_anthropic_signature_owner(&sig.raw_signature, acct);
                     }
                     let lookahead_sig = if signature
                         .as_ref()

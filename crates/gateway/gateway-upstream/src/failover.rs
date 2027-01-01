@@ -457,11 +457,21 @@ impl AnthropicSanitizerConfigCache {
 /// `true` when the administrator switched off the Gemini model a caller asked for, in any spelling.
 pub type GeminiModelDisabled = dyn Fn(&str) -> bool + Send + Sync;
 
+pub type GptPrioritySupportResolver = dyn Fn(&str) -> Option<bool> + Send + Sync;
+
+type GptPolicyFallbackCache =
+    Arc<parking_lot::Mutex<Option<(std::time::Instant, Option<serde_json::Value>)>>>;
+
 pub struct FailoverRunner {
     pub(crate) tool_history: Arc<parking_lot::Mutex<crate::tool_history::History>>,
     pub live_probe: std::sync::OnceLock<Arc<LiveProbe>>,
     /// The panel's model policy. Unset (no control plane) = nothing is switched off.
     pub gemini_model_disabled: std::sync::OnceLock<Arc<GeminiModelDisabled>>,
+    /// Live per-model context-window resolver wired from `PolicyStore` + `GptPolicyCache`.
+    /// Unset (no control plane) falls back to embedded seed catalogs.
+    pub model_context_window:
+        std::sync::OnceLock<Arc<crate::context_limit::ModelContextWindowResolver>>,
+    pub gpt_priority_supported: std::sync::OnceLock<Arc<GptPrioritySupportResolver>>,
     pub claude_auth_dead_hook: std::sync::OnceLock<ClaudeAuthDeadHook>,
     engine: Arc<SchedulerEngine>,
     auth_store: Arc<dyn AuthStore>,
@@ -478,6 +488,7 @@ pub struct FailoverRunner {
     observability: Option<Arc<dyn SidebandObservabilitySink>>,
     sticky_rejected_betas: DashMap<CompactString, HashSet<String>>,
     unfit_cache: Arc<gateway_platform::UnfitFeatureCache>,
+    gpt_policy_fallback_cache: GptPolicyFallbackCache,
     anthropic_sanitizer_cache: Arc<AnthropicSanitizerConfigCache>,
     sanitizer_prefix_cache: Arc<std::sync::Mutex<gateway_proto::SanitizerPrefixCache>>,
     conversation_cache_ttl_pin: Arc<std::sync::Mutex<gateway_proto::ConversationCacheTtlPin>>,
@@ -490,6 +501,8 @@ pub struct FailoverRunner {
     gemini_session_presets: Arc<crate::unified::GeminiSessionPresetStore>,
     session_home_paths: Arc<crate::unified::SessionHomePathStore>,
     session_brands: Arc<crate::unified::SessionBrandStore>,
+    session_context_usage: Arc<crate::context_limit::SessionContextUsageStore>,
+    context_calibration: Arc<crate::context_limit::ContextCalibrationStore>,
     codex_files: Arc<crate::codex_uds::CodexFileOwnershipRegistry>,
     codex_realtime: Arc<crate::codex_uds::CodexRealtimeCallRegistry>,
     codex_runtime_persist_hook: Option<CodexRuntimePersistHook>,
@@ -682,6 +695,8 @@ impl FailoverRunner {
         Self {
             live_probe: std::sync::OnceLock::new(),
             gemini_model_disabled: std::sync::OnceLock::new(),
+            model_context_window: std::sync::OnceLock::new(),
+            gpt_priority_supported: std::sync::OnceLock::new(),
             claude_auth_dead_hook: std::sync::OnceLock::new(),
             tool_history: Arc::default(),
             engine,
@@ -699,6 +714,7 @@ impl FailoverRunner {
             observability: None,
             sticky_rejected_betas: DashMap::new(),
             unfit_cache: Arc::new(gateway_platform::UnfitFeatureCache::default()),
+            gpt_policy_fallback_cache: Arc::new(parking_lot::Mutex::new(None)),
             anthropic_sanitizer_cache: Arc::new(AnthropicSanitizerConfigCache::new()),
             sanitizer_prefix_cache: Arc::new(std::sync::Mutex::new(
                 gateway_proto::SanitizerPrefixCache::new(),
@@ -721,6 +737,8 @@ impl FailoverRunner {
             gemini_session_presets: Arc::new(crate::unified::GeminiSessionPresetStore::new()),
             session_home_paths: Arc::new(crate::unified::SessionHomePathStore::new()),
             session_brands: Arc::new(crate::unified::SessionBrandStore::new()),
+            session_context_usage: Arc::new(crate::context_limit::SessionContextUsageStore::new()),
+            context_calibration: Arc::new(crate::context_limit::ContextCalibrationStore::new()),
             codex_files: Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default()),
             codex_realtime: Arc::new(crate::codex_uds::CodexRealtimeCallRegistry::default()),
             codex_runtime_persist_hook: None,
@@ -848,6 +866,46 @@ impl FailoverRunner {
         &self,
     ) -> Option<&crate::codex_degraded::CodexDegradedPassiveHook> {
         self.codex_degraded_passive_hook.as_ref()
+    }
+
+    pub(crate) async fn load_gpt_model_policy_fallback(&self) -> Option<serde_json::Value> {
+        const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+        const NEGATIVE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+        const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+        let now = std::time::Instant::now();
+        if let Some((expires_at, cached)) = self.gpt_policy_fallback_cache.lock().as_ref() {
+            if *expires_at > now {
+                return cached.clone();
+            }
+        }
+        match tokio::time::timeout(
+            READ_TIMEOUT,
+            self.auth_store.read_setting_json("gpt_model_policy"),
+        )
+        .await
+        {
+            Ok(Ok(val)) => {
+                *self.gpt_policy_fallback_cache.lock() = Some((now + CACHE_TTL, val.clone()));
+                val
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to read gpt_model_policy for service_tier check; failing open"
+                );
+                *self.gpt_policy_fallback_cache.lock() = Some((now + NEGATIVE_BACKOFF, None));
+                None
+            }
+            Err(_) => {
+                tracing::warn!(
+                    timeout_ms = READ_TIMEOUT.as_millis() as u64,
+                    "timed out reading gpt_model_policy for service_tier check; failing open"
+                );
+                *self.gpt_policy_fallback_cache.lock() = Some((now + NEGATIVE_BACKOFF, None));
+                None
+            }
+        }
     }
 
     /// Apply a Codex upstream response to the scheduler node and emit its parsed runtime
@@ -1227,6 +1285,16 @@ impl FailoverRunner {
 
     pub fn session_brands(&self) -> &Arc<crate::unified::SessionBrandStore> {
         &self.session_brands
+    }
+
+    pub(crate) fn session_context_usage(
+        &self,
+    ) -> &Arc<crate::context_limit::SessionContextUsageStore> {
+        &self.session_context_usage
+    }
+
+    pub fn context_calibration(&self) -> &Arc<crate::context_limit::ContextCalibrationStore> {
+        &self.context_calibration
     }
 
     pub fn gemini_session_presets(&self) -> &Arc<crate::unified::GeminiSessionPresetStore> {

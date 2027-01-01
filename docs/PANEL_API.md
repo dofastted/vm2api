@@ -8,6 +8,14 @@
 
 `/admin/*` 仅 master / admin 角色。恢复备份期间协议口 503。
 
+## 升级维护
+
+沿用面板升级权限。`GET /api/panel/version` 的 `data.maintenance` 包含 `mode`（`off`、`manual`、`upgrade`）、`message`、`in_flight`、`busy_slots`、`timed_out` 和 `bluegreen`。在途数只统计模型入口，包含正在发送的流式响应。`timed_out` 为真时，`busy_slots` 保留超时当时的槽位。
+
+手动开启时向 `POST /api/panel/update` 提交 `{"confirm":true,"maintenance":"enable","message":"系统维护中，请稍后重试"}`。关闭用 `{"confirm":true,"maintenance":"disable"}`。提示最多 200 个字符，留空使用默认提示。正常一键升级请求也可以带 `message`。自动排空和验证期间普通手动操作返回 `409 maintenance_failed`。
+
+管理员人工核实后可向同一接口提交 `{"confirm":true,"maintenance":"force_resume","force_confirm":true}`。服务端重新查询升级助手。助手已结束或失败，或状态未知且 `data.maintenance.lease_expired` 为真时可强制放行。助手仍在运行时拒绝。详见[升级流程](DEPLOY.md#面板一键升级与维护模式)。
+
 ## RBAC
 
 | 角色 | 页面 | 能力 |
@@ -190,6 +198,14 @@
 `account.runtime_window`：`rate_limited_at` / `rate_limit_reset_at` / `overload_until` / `session_window_start|end|status`。
 
 `schedule_level` 是当前有效调度等级，范围 1–10；`schedule_level_mode` 为 `manual` 或 `auto`。`PATCH {"schedule_level": 1..10}` 写入手动等级，`null` 或 `"auto"` 清除手动值。Claude 和 Codex 的自动模式按各自 7D 重置剩余时间滚动分档：不足 24h 为 7，之后每 24h 降一级，144h 及以上或无有效重置时间为 1。有效的会话绑定优先，调高其它 VM 的等级或权重不会迁移续轮。新分配和失去粘性后的换槽先比较可承接请求的 VM 的等级；设备和父会话亲和、Claude 的 `balanced` / `fill`、Codex 的 `weight` 和选槽策略只在同级内生效。显式指定的 VM、仍在使用的 Claude 会话占位及绑定原 VM 的 `previous_response_id` 不重新选槽。整池改等级或权重用 `POST /vms/pool-policy`（只写记录，不重建槽详情）。
+
+### OpenAI 降级受限与生图
+
+`PUT /api/panel/plugins/openai-degraded` 的 `config.restrict_images_on_degraded` 是布尔值，默认 `false`。插件启用且设为 `true` 时，已受限的 Codex 槽位暂停文本和生图请求，保留管理员诊断和恢复探针。仅记录降级、未受限的槽位不受此开关影响。关闭开关或停用插件后，已受限槽位恢复原有的生图豁免。
+
+受限槽的 `image_key_available` 表示降级限制是否放行生图。同池其他账号仍按原有规则排队、等待冷却恢复或报告每日生图限额。当前池仅剩暂停生图的账号时，不转入备用池，但仍尝试密钥显式授权的其他路由。若最终仅因暂停生图而无可用账号，返回 `503 openai_degraded_images_paused`，不扣费。
+
+自动受限的槽位在同一轮通过音频和答题复测后解除限制。若 `recovery_warmup_concurrency` 大于 0，恢复后按它和原并发上限的较小值运行 `recovery_warmup_hours` 小时，随后自动回到原并发。整个过程不修改 `schedulable` 或 `max_concurrency`。
 
 ### 调度状态（四态）
 
@@ -636,20 +652,18 @@ Claude `routing.quota` 的 5h/7d 闸分三段。`critical_band` 和 `gate_oversh
 
 四个后端走同一套 `/v1/systemone`。题库存在 `questions`：可增删改，缺省是内置四题（`usage_policy` 使用政策、`nsfw` 色情、`abuse` 破限与攻击、`distill` 思维链提取与蒸馏）。每题都是「是否安全」，默认高分安全（`block_if_below: true`），启用的题目一起问，任一题 `noul < threshold`（默认 0.5）即判拦（非 `nsfw` 且非 `distill` 的单题在阈值下 `0.08` 近失带内放行）。`safety_instruction` 非空时再多问一题自定义要求。`POST /jev-intercept/models` 用地址、可选 `provider` 和 Key（留空则仅按匹配主机与服务商从当前配置或 `provider_profiles` 取已存 Key，不跨主机/跨服务商泄漏）请求 `{base}/v1/models`；`provider` 与目标地址或绑定 Key 地址混用 Safe-JEV 与其他服务商时返回 400 `invalid_jev_intercept`，上游失败回 502，不会把上游 401 当成面板登出。
 
-**Safe-JEV（测试用预设，`provider: "safe_jev"`）与服务商单选互斥**：
-- **单选互斥**：`safe_jev` 与其他 JEV 服务商（`jev` / `laya` / `modernbert`）二选一；选了 `safe_jev` 只请求 `jevtest.tersemind.cn`，选了其他服务商绝不请求 `jevtest.tersemind.cn`（包括 `fallback.url` 亦禁止指向 `jevtest.tersemind.cn`，PUT 校验与运行时均拦截）。同一组 `base_url` / `api_keys` / `endpoints` 内混用两类服务商或与所选 `provider` 冲突时，前后端均会拒绝保存（HTTP 400 `invalid_jev_intercept`）。Safe-JEV 不可用时按 `fail_open` 放行或返回 503，绝不回落到 `fallback` 或其他服务商。
-- **切换保留与旧配置升级**：切换 `provider` 时后端自动将各服务商的地址、Key 和模型保存在 `settings.jev_intercept.provider_profiles` 中（无需数据库迁移；GET/PUT 仅返回脱敏 Key 与统计，绝不回传明文 Key），切回来无需重填。升级前已存在的混用配置在读取时保持当前 `provider` 与 `enabled` 开关不变，自动隔离非当前服务商地址到 `provider_profiles` 不再混发请求，并通过 `legacy_mixed_notice` 在面板给出提示，重新保存后清除提示。
-- 默认地址 `https://jevtest.tersemind.cn`，默认模型 `M84`，单次最多 16 题（超出时配置校验拒绝，运行时亦只针对 `safe_jev` 做 16 题截断，不影响其他服务商出站字节），不支持 `typesafe_long_context`。
-- `safe_jev` 字段：`consent_accepted`（布尔，默认 `false`）、`consent_version`（启用或设置 `consent_accepted: true` 时必填，须与 `safe-jev-test-v1` 一致，缺失或为空一律视为未确认并由 PUT 拒绝）、`feedback_enabled`（布尔，默认 `false`，仅为独立漏判回传选项，不是第二个 JEV 审核开关）、`feedback_api_key_ids`（允许回传的 API Key 记录 ID 列表，默认空数组 `[]`）。GET/PUT 额外返回 `consent_required_version`、`consent_text`、`feedback_api_key_count` 及运行态计数 `stats: { sent, failed, dropped, queued }`。
-- **启用前确认**：选用 `safe_jev` 或目标地址指向 `jevtest.tersemind.cn` 时，未确认 `consent_accepted: true` 且显式带有效 `consent_version` 会被后端拒绝启用（HTTP 400 `invalid_jev_intercept`）；未选用 `safe_jev` 或未配置实际 `jevtest.tersemind.cn` 目标时亦禁止开启回传。
-- **漏判回传（固定 `POST https://jevtest.tersemind.cn/v1/feedbacks`，免鉴权 + gzip，不跟随跳转）**：
-  - **严格主机绑定**：仅当当前 `provider == "safe_jev"` 且实际返回判定结果的 `target.url` 为 `https://jevtest.tersemind.cn` 才记为 Safe-JEV 放行；回传地址固定为 `https://jevtest.tersemind.cn/v1/feedbacks`，绝不从任意 `base_url` 推导。切换离开 `safe_jev` 后立即停用回传并清空未发送队列。
-  - **触发条件**：默认关闭，且 `feedback_api_key_ids` 为空时不回传。仅在请求经 Safe-JEV 判定放行（携带判定响应头 `X-Request-Id`）且随后被上游因内容策略拒绝时触发，同一网关请求重试或换槽最多回传一次：
-    - 非 2xx：Anthropic 400 内容策略拒答、OpenAI/API-direct 400/403（`content_policy_violation` / `content_filter` / `content_moderation` / `usage_policy` 等）、Gemini 400/403（`gemini_content_rejected` / `PROHIBITED_CONTENT` / 安全过滤）。
-    - HTTP 200（流式与非流式，仅用于 Safe-JEV 回传，绝不触发会话/设备封禁）：Anthropic `stop_reason = refusal | content_filter`、OpenAI Chat `finish_reason = content_filter | sensitive`、OpenAI Responses/Codex `incomplete_details.reason = content_filter`、Gemini 原始 `finishReason = SAFETY | PROHIBITED_CONTENT | BLOCKLIST | SPII | IMAGE_SAFETY | CONTENT_FILTER`。
-    - 明确不触发：模型自身正常文本婉拒（`end_turn` / `stop` / `completed` / `STOP`）、Gemini `RECITATION`（版权）与 `LANGUAGE`（语言）、401/402/404/429/5xx、上下文超长、第三方客户端计费 400、参数语法或本地网关校验失败、其他服务商判定或降级放行。
+**Safe-JEV（免费内置测试服务，`provider: "safe_jev"`）与服务商单选互斥**：
+- **内置密钥与零配置**：选中 `safe_jev` 后固定请求 `https://jevtest.tersemind.cn/v1/systemone`、固定模型 `M84`、单次最多 16 题（超出时配置校验拒绝，运行时亦只针对 `safe_jev` 做 16 题截断，不影响其他服务商出站字节），不支持 `typesafe_long_context`。使用版本内置密钥（正式发版时由 `.github/workflows/release.yml` 将 GitHub Secret `SAFE_JEV_BUILTIN_API_KEY` 通过 BuildKit secret mount 仅在 `Dockerfile` / `deploy/Dockerfile.arm64-control` 编译 `kin-gateway` 一步注入，不通过 `ARG`/`ENV` 写入镜像层；发版缺失或为空时构建直接失败，普通 PR/fork CI 无需密钥照常通过），后端忽略接口传入的 `base_url` / `api_keys` / `endpoints` / `model` 并自动清理历史为 Safe-JEV 保存的用户地址与密钥；内置密钥只发往 `https://jevtest.tersemind.cn`（不跟随跳转），绝不出现在任何接口响应、脱敏字段或日志中。当前版本未内置密钥时，PUT 启用返回 400 错误且运行时按 `fail_open` 处理（不静默放行）；对方返回 401/403 停用该密钥时，面板与接口明确提示「内置密钥已失效，请升级版本」。
+- **单选互斥**：`safe_jev` 与其他 JEV 服务商（`jev` / `laya` / `modernbert`）二选一；选了 `safe_jev` 只请求 `jevtest.tersemind.cn`，选了其他服务商绝不请求 `jevtest.tersemind.cn`（包括 `fallback.url` 亦禁止指向 `jevtest.tersemind.cn`，PUT 校验与运行时均拦截）。其他服务商仍可通过 `provider_profiles` 在切换时保留各自地址、Key 与模型；存量混用配置升级后保留当前 `provider` 与 `enabled`、隔离非当前服务商目标，并在面板通过 `legacy_mixed_notice` 提示。Safe-JEV 不可用时按 `fail_open` 放行或返回 503，绝不回落到 `fallback` 或其他服务商。
+- **单次条款确认与版本升级（`safe-jev-test-v2`）**：已去掉独立的回传开关与 API Key 多选，回传并入使用条款。`safe_jev` 入参仅需 `consent_accepted`（布尔，默认 `false`）和 `consent_version`（启用或确认时必填，须等于 `safe-jev-test-v2`，缺失/为空/旧版本均视为未确认并由 PUT 拒绝）。GET/PUT 额外返回 `consent_required_version`、`consent_reconfirm_required`、`consent_text`、`feedback_active`、`builtin_key_configured`、`builtin_key_invalid`、`builtin_key_http_status`、`builtin_key_error_message` 及运行态计数 `stats: { sent, failed, dropped, queued }`。旧版已同意 `safe-jev-test-v1` 的配置升级后不视作同意新版：`consent_reconfirm_required: true`、重新确认前零外发（既不发判定也不发回传），请求按当前 `fail_open` 处理。
+- **Anthropic 漏判回传（固定 `POST https://jevtest.tersemind.cn/v1/feedbacks`，免鉴权 + gzip，不跟随跳转）**：
+  - **随条款自动生效**：启用 Safe-JEV 且已确认 `safe-jev-test-v2`（且内置密钥存在）后自动开启；关掉 JEV（`enabled: false`）或切换到其他服务商后立即停发并清空队列（丢弃项计入 `dropped`）。审核范围设置（`account_platform_plans` / `account_ids` 等）保留，未经过 Safe-JEV 判定的请求不回传。
+  - **触发条件（仅 Anthropic）**：仅在请求经 `https://jevtest.tersemind.cn` Safe-JEV 判定放行（携带判定响应头 `X-Request-Id`）且随后被 **Anthropic** 上游因内容策略拒绝时触发，同一网关请求重试或换槽最多回传一次：
+    - 非 2xx：Anthropic 400/403 内容策略拒答（如 `Output blocked by content filtering policy` / `content_filter` / `usage_policy` 等）。
+    - HTTP 200（流式与非流式，仅用于 Safe-JEV 回传，绝不触发会话/设备封禁）：Anthropic `stop_reason = refusal | content_filter`。
+    - 明确不触发：OpenAI / Codex / Gemini 的任何拒绝、模型自身正常文本婉拒（`end_turn` / `max_tokens`）、401/402/404/429/5xx、上下文超长、第三方客户端计费 400、参数语法或本地网关校验失败、其他服务商判定或降级放行。
   - **全协议脱敏清单**：发送前在后台 `spawn_blocking` 对键名做 camelCase / PascalCase / kebab-case / 前导下划线到 `snake_case` 归一，递归剔除：请求头与凭据（`headers`/`request_headers`/`raw_headers`/`authorization`/`proxy_authorization`/`x_api_key`/`api_key`/`apikey`/`access_token`/`refresh_token`/`id_token`/`session_token`/`auth_token`/`token`/`secret`/`client_secret`/`password`/`passwd`/`cookie`/`set_cookie`）、身份与追踪字段（字符串 `user`/`user_id`/`end_user_id`/`account_id`/`_kinAccountId`/`account_email`/`email`/`org_id`/`organization_id`/`tenant_id`/`customer_id`/`client_id`/`project_id`/`api_key_id`/`device_id`/`machine_id`/`safety_identifier`）、会话与缓存关联字段（`session_id`/`conversation`/`conversation_id`/`thread`/`thread_id`/`prompt_cache_key`/`previous_response_id`）、IP 字段（`client_ip`/`remote_ip`/`remote_addr`/`ip`/`ip_address`/`x_forwarded_for`/`x_real_ip`/`cf_connecting_ip`）、内部拓扑字段（`slot_id`/`slot_name`/`vm_id`/`node_id`/`node_key`/`pool_id`/`lease_id`/`exit_id`/`worker_id`），清空后为空的 `metadata` / `client_metadata` 一并删除，并对正文字符串中的 `Bearer`、API Key、JWT、IPv4/IPv6 做正则打码。
-  - **性能与即时停止**：用户请求路径仅做资格校验、去重和 O(1) 轻量入队（传 `Arc<Value>` / `Bytes`），脱敏、序列化与 gzip 全部在后台 `spawn_blocking` 执行；内存队列受 64 条与 32 MiB 总字节双重上限保护（单条压缩前上限 16 MiB），超限即丢弃并计入 `dropped`；单次 10s 超时投递不无限重试；关闭开关或从白名单移除某个 Key 后立即清理队列中对应未发项并取消在途请求。日志仅记次数、字节大小、结果与关联 ID，不记正文。
+  - **性能与即时停止**：用户请求路径仅做资格校验、去重和 O(1) 轻量入队（传 `Arc<Value>` / `Bytes`），脱敏、序列化与 gzip 全部在后台 `spawn_blocking` 执行；内存队列受 64 条与 32 MiB 总字节双重上限保护（单条压缩前上限 16 MiB），超限即丢弃并计入 `dropped`；单次 10s 超时投递不无限重试；关闭 JEV 或切换服务商后立即丢弃队列中未发项并取消在途请求。日志仅记次数、字节大小、结果与关联 ID，不记正文与密钥。
 
 面板按所选判定服务商单选管理地址（Safe-JEV 与其他 JEV 互斥，切换时自动保留各自地址与 Key）。`PUT` 可带 `endpoints`（0–20 项）：`base_url`、可选 `from_base_url`、可选 `api_keys`、可选 `append`。省略 `api_keys` 保留该地址原来的 Key（切换服务商时自动从 `provider_profiles` 中还原），地址变了就改绑；`append: true` 把新 Key 追加到后面；`api_keys: []` 清空。第一项是主 `base_url`。同一个决策地址不能重复。后面的项可以只有 URL、没有 Key，请求仍会打到那里。GET 的 `endpoints` 与 `provider_profiles[*].endpoints` 含地址、脱敏 Key、指纹、`retired` 和最近 `status`，不含明文密钥。
 
@@ -802,7 +816,9 @@ Claude 槽测试走官方 CC 入站（`/v1/messages`）。GPT/Codex 槽测试走
 
 `PUT /proxies/config` 的 `bind_limit` 统一设置 Claude、Codex 和 Gemini 每条代理的绑定上限，默认 5，接受 1–32 的整数。`GET /proxies` 和 `GET /proxies/config` 仍回显 `bind_limit_codex` 和 `bind_limit_gemini`，值与 `bind_limit` 相同。单独写入旧字段或数据库里残留的旧值均不影响上限。
 
-代理行的 `bound_vm_ids` 合计所有平台的槽位。Gemini 宿主环境沿用独立清单，按同一上限计算未禁用的环境和正在分配的名额。手动选择和自动分配（`auto_allocate_proxy`）均可使用尚有空位的代理。上限为 1 时，手动选择保留 `/24` 互斥，自动分配要求出口 IP 未被占用。手动绑定已满的代理返回 `409 gemini_proxy_seat_taken`，已在该代理上的环境保留原名额。
+Claude 和 Codex 共用代理行的 `bound_vm_ids` 名额。Gemini 宿主环境沿用独立清单，按同一上限计算未禁用的环境和正在分配的名额。手动选择和自动分配（`auto_allocate_proxy`）均可使用尚有空位的代理。Gemini 上限为 1 时，手动选择保留 `/24` 互斥，自动分配要求出口 IP 未被占用。手动绑定已满的代理返回 `409 gemini_proxy_seat_taken`，已在该代理上的环境保留原名额。宿主清单不可用时暂停分配。自动分配跳过宿主不支持的 IPv6 地址。
+
+重新启用已停用的 Gemini 环境时，原代理探测为 `fail` 仍可按原绑定申请名额并复测。新绑仍拒绝 `fail`。代理已停用、删除、标为 `dead`、指向本机出口或地址不受支持时，启用失败并保留原引用。等待代理分配锁超过 5 秒返回 `503 gemini_host_busy`，可稍后重试。
 
 `PUT /proxies/config` 的 `dns_primary` 保持字符串（默认 `auto`）：远程 SOCKS5 透明出口优先使用的 DNS 上游，可选 `auto`、`https://1.1.1.1/dns-query`、`https://8.8.8.8/dns-query`、`8.8.8.8:53`、`1.1.1.1:53`，或自定义 HTTPS DoH URL（如 `https://cloudflare-dns.com/dns-query`、`https://[2606:4700:4700::1111]/dns-query`）。URL 可包含路径、查询参数和 1–65535 的显式端口，主机须为有效域名或 IP literal；不允许 userinfo、fragment、空白、反斜杠或原始逗号（上游链用逗号分隔，参数中的逗号须编码为 `%2C`）。非法值返回 `invalid_dns_primary`，不改动原设置。所选上游排第一，其余内置上游按默认顺序排在其后作为自动 fallback；自定义 URL 后依次为 `https://1.1.1.1/dns-query`、`https://8.8.8.8/dns-query`、`8.8.8.8:53`、`1.1.1.1:53`，`auto` 直接用 kin-egress 内置顺序。DoH 经 SOCKS5 出口访问，域名由 SOCKS5 代理解析；`IP:53` 为经 SOCKS 转发的 DNS-over-TCP，出口到 DNS 服务器之间明文。变更后重载本机已绑定的 `kin-egress`（先 SIGTERM 等待旧进程退出并释放监听端口，超时后 SIGKILL，再启动新进程；启动失败时 `egress` 数组报告错误），不重建槽位；集群节点出口在下次槽位启动 / 重载时读取新设置。本地直连出口不使用此设置。
 
@@ -832,7 +848,7 @@ kin-egress 的 UDP DNS 与 TCP 一致：上游全部不可达或解析失败时�
 
 本地代理按机器拆分：控制面是 `px-local`，每个集群节点一条 `px-local-<节点 id>`（行上带 `node_id`；管理员另带 `node_name`，租户不返回节点名）。启用了本地代理（`px-local` 存在）后，接入节点时自动建立该节点的行，删除节点时清掉没有绑定的行；升级后首次启动会把仍挂在 `px-local` 上的节点槽迁到各自节点的行，并改写槽位记录里的 `proxy.id`，槽位所在机器的 docker 网络不变。
 
-- **绑定**：`bind_limit` 按行计，即每台 VPS 各自计数。绑定、创建（`proxy_id`）、导入时传通用的 `px-local` 会落到槽位所在机器的那一行；把别的机器的本地代理绑给槽位返回 `local_proxy_node_mismatch`。自动分配只考虑槽位自己机器的本地代理。
+- **绑定**：`bind_limit` 按行计，即每台 VPS 各自计数。绑定、创建（`proxy_id`）、导入时传通用的 `px-local` 会落到槽位所在机器的那一行。把别的机器的本地代理绑给槽位返回 `local_proxy_node_mismatch`。自动分配只选外部代理，全部不可用或已满时不会回退到本机直连。原有本地绑定保持不变。
 - **探测**：`px-local` 仍视为直连成功；节点行按该节点的 SSH 链路判定，延迟为链路 RTT。链路不通只把该行标为 `fail`，不会禁用代理或停掉槽位调度（节点健康由集群负责）。
 - **地理**：节点行经该节点本机出网查询，`px-local` 经控制面默认路由查询；节点槽的跟随时区读取它所在节点那一行的地理。
 

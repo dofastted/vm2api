@@ -63,6 +63,7 @@ pub struct ResponsesUpstreamEventDecoder {
     saw_stream_activity: bool,
     output_started: bool,
     terminated: bool,
+    received_terminal_event: bool,
     emitted_stop: bool,
     saw_tool_call: bool,
     next_flat_index: u32,
@@ -106,6 +107,10 @@ impl ResponsesUpstreamEventDecoder {
 
     pub fn has_emitted_stop(&self) -> bool {
         self.emitted_stop
+    }
+
+    pub fn received_terminal_event(&self) -> bool {
+        self.received_terminal_event
     }
 
     pub fn response_id(&self) -> Option<&str> {
@@ -1240,6 +1245,7 @@ impl ResponsesUpstreamEventDecoder {
         ) && (resp.get("status").and_then(Value::as_str) == Some("failed")
             || resp.get("error").is_some_and(|e| !e.is_null()));
         if matches!(ev_type, "response.failed" | "response.error" | "error") || failed_terminal {
+            self.received_terminal_event = true;
             if let Some(open_idx) = self.open_tool_slot {
                 self.close_tool_slot(open_idx, out);
             }
@@ -1462,6 +1468,7 @@ impl ResponsesUpstreamEventDecoder {
                 self.reconcile_tool_done_args(slot_idx, full_args, true, out);
             }
             "response.completed" | "response.done" | "response.incomplete" => {
+                self.received_terminal_event = true;
                 self.ensure_message_started(out);
 
                 if let Some(output_arr) = resp.get("output").and_then(Value::as_array) {

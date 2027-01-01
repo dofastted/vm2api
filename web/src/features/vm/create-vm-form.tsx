@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode } from 'react'
+import { use, useEffect, useId, useState, type ReactNode } from 'react'
 import {
   useMutation,
   useQuery,
@@ -8,11 +8,16 @@ import {
 import { Link, useNavigate } from '@tanstack/react-router'
 import type { PreflightCheck } from '@/types/panel-cluster'
 import type {
+  ComputerCapabilities,
   ComputerSource,
   CreateOptionDatabase,
   CreateOptionSpec,
 } from '@/types/panel-computer-specs'
-import type { ComputerOsOption, VmRoutingConfig } from '@/types/panel-routing'
+import type {
+  ComputerArchOption,
+  ComputerOsOption,
+  VmRoutingConfig,
+} from '@/types/panel-routing'
 import type { RuntimeType } from '@/types/panel-vm'
 import { ChevronRight } from 'lucide-react'
 import { toast } from 'sonner'
@@ -46,11 +51,14 @@ import {
 } from '@/features/proxies/account-proxy'
 import {
   COMPUTER_SOURCE_OPTIONS,
+  builtinCountForOs,
   claudeComputerFields,
   computerSourceBlockedReason,
   createLocaleField,
   databaseCountForOs,
+  visibleComputerSourceOptions,
 } from '@/features/specs/custom-spec-model'
+import { ImportSpecContext } from '@/features/specs/import-spec'
 import {
   CreateExitField,
   useCreateExit,
@@ -59,6 +67,8 @@ import {
 import {
   CRAG_DEBIAN13_SLOT_NOTICE,
   KERNELS,
+  VM_COMPUTER_ARCH_OPTIONS,
+  VM_COMPUTER_OS_OPTIONS,
   VM_CREATE_AFTER,
   VM_LOCALES,
   VM_REGION_AUTO,
@@ -181,12 +191,16 @@ export interface CreateVmDraft {
   locale: string
   setLocale: (next: string) => void
   computerOs: ComputerOsOption
+  setComputerOs?: (next: ComputerOsOption) => void
+  computerArch?: ComputerArchOption
+  setComputerArch?: (next: ComputerArchOption) => void
   computerSource: ComputerSource
   setComputerSource: (next: ComputerSource) => void
   computerSpecId: string
   setComputerSpecId: (next: string) => void
   customSpecs: CreateOptionSpec[]
   computerDatabase: CreateOptionDatabase | null
+  computerCapabilities?: ComputerCapabilities | null
   computerSourceBlocked: string | null
   runtimeType: RuntimeType
   setRuntime: (next: RuntimeType) => void
@@ -249,7 +263,10 @@ export function resolveCreateVmDefaults(input: {
       : 'wrap'
   const region = input.regionOverride ?? input.vmCfg.default_region
   const locale = input.localeOverride ?? input.vmCfg.default_locale
-  const computerOs: ComputerOsOption = DEFAULT_COMPUTER_OS
+  const computerOs: ComputerOsOption =
+    input.computerOsOverride ??
+    input.vmCfg.default_computer_os ??
+    DEFAULT_COMPUTER_OS
   return {
     platform,
     kernel,
@@ -297,8 +314,9 @@ export function useCreateVmDraft({
 } = {}): CreateVmDraft {
   const qc = useQueryClient()
   const navigate = useNavigate()
+  const importSpec = pinnedAfter === 'idle' ? use(ImportSpecContext) : null
   const [platformOverride, setPlatformOverride] = useState<Platform | null>(
-    null
+    importSpec ? 'anthropic' : null
   )
   const [dataplaneOverride, setDataplaneOverride] =
     useState<CreateVmDataplane | null>(null)
@@ -310,9 +328,13 @@ export function useCreateVmDraft({
   const [runtimeOverride, setRuntimeOverride] = useState<RuntimeType | null>(
     null
   )
-  const [computerSource, setComputerSource] =
-    useState<ComputerSource>('builtin')
-  const [computerSpecId, setComputerSpecId] = useState('')
+  const [computerOsOverride, setComputerOsOverride] =
+    useState<ComputerOsOption | null>(importSpec?.computerOs ?? null)
+  const [computerArch, setComputerArch] = useState<ComputerArchOption>('any')
+  const [computerSource, setComputerSource] = useState<ComputerSource>(
+    importSpec?.source ?? 'synthetic'
+  )
+  const [computerSpecId, setComputerSpecId] = useState(importSpec?.specId ?? '')
   const [memoryOverride, setMemoryOverride] = useState<string | null>(null)
   const [vcpusOverride, setVcpusOverride] = useState<number | null>(null)
   const [diskOverride, setDiskOverride] = useState<number | null>(null)
@@ -350,6 +372,7 @@ export function useCreateVmDraft({
     kernelOverride,
     regionOverride,
     localeOverride,
+    computerOsOverride,
     cragDisabledReason: disabledReason,
   })
   const {
@@ -409,19 +432,25 @@ export function useCreateVmDraft({
     kvmAvail.status === 'loading'
   const exit = useCreateExit(platform === 'openai' ? '' : placement.nodeId)
   const customSpecs = (createOptions.data?.custom_specs ?? []).filter(
-    (s) => s.os === 'linux'
+    (s) => s.os === computerOs
   )
   const computerDatabase = createOptions.data?.computer_database ?? null
+  const computerCapabilities = createOptions.data?.computer_capabilities ?? null
+  const needsLocalStore =
+    computerSource === 'user_db' ||
+    computerSource === 'merged_prefer_user' ||
+    computerSource === 'custom_spec'
   const computerSourceBlocked =
-    platform !== 'anthropic' || computerSource === 'builtin'
+    platform !== 'anthropic'
       ? null
-      : placement.nodeId
+      : placement.nodeId && needsLocalStore
         ? '自定义规格 / 共享真机数据库只能在本机建槽'
         : computerSourceBlockedReason({
             source: computerSource,
             specId: computerSpecId,
             specs: customSpecs,
             database: computerDatabase,
+            capabilities: computerCapabilities,
             computerOs,
           })
   const wantsExit = after !== 'idle'
@@ -474,6 +503,7 @@ export function useCreateVmDraft({
               ? claudeComputerFields({
                   dataplane,
                   computerOs,
+                  computerArch,
                   source: computerSource,
                   specId: computerSpecId,
                   specs: customSpecs,
@@ -564,12 +594,19 @@ export function useCreateVmDraft({
     locale,
     setLocale: (next: string) => setLocaleOverride(next),
     computerOs,
+    setComputerOs: (next: ComputerOsOption) => {
+      setComputerOsOverride(next)
+      setComputerSpecId('')
+    },
+    computerArch,
+    setComputerArch,
     computerSource,
     setComputerSource,
     computerSpecId,
     setComputerSpecId,
     customSpecs,
     computerDatabase,
+    computerCapabilities,
     computerSourceBlocked,
     runtimeType,
     setRuntime: (next: RuntimeType) => setRuntimeOverride(next),
@@ -644,6 +681,13 @@ export function SpecSheet({
   )
 }
 
+function computerSourceName(d: CreateVmDraft) {
+  return d.computerSource === 'custom_spec'
+    ? d.customSpecs.find((spec) => spec.id === d.computerSpecId)?.name ||
+        '请选择自定义规格'
+    : COMPUTER_SOURCE_OPTIONS.find(([key]) => key === d.computerSource)?.[1]
+}
+
 export function draftSpecRows(d: CreateVmDraft): SpecRow[] {
   const isHostCodex = d.platform === 'openai' && d.runtimeType === 'host'
   const node =
@@ -680,7 +724,10 @@ export function draftSpecRows(d: CreateVmDraft): SpecRow[] {
       ),
     },
     ...(d.platform === 'anthropic'
-      ? [{ label: '推理内核', value: DATAPLANE_LABEL[d.dataplane] }]
+      ? [
+          { label: '推理内核', value: DATAPLANE_LABEL[d.dataplane] },
+          { label: '机器来源', value: computerSourceName(d) },
+        ]
       : []),
     {
       label: '形态',
@@ -697,6 +744,23 @@ export function draftSpecRows(d: CreateVmDraft): SpecRow[] {
         ? `${kernelProfile(d.kernel)?.name || d.kernel}（占用 CRAG 槽位）`
         : kernelProfile(d.kernel)?.name || d.kernel,
     },
+    ...(d.platform === 'anthropic'
+      ? [
+          {
+            label: '目标环境',
+            value:
+              d.computerOs === 'macos'
+                ? `${computerOsLabel(d.computerOs)} · ${
+                    d.computerArch === 'arm64'
+                      ? 'Apple Silicon'
+                      : d.computerArch === 'x64'
+                        ? 'Intel x64'
+                        : '随机架构'
+                  }`
+                : computerOsLabel(d.computerOs),
+          },
+        ]
+      : []),
     {
       label: '规格',
       value: machineLine(d.runtimeType, d.memory, d.vcpus, d.diskGb),
@@ -842,6 +906,23 @@ export function CreateVmForm({
         if (!d.create.isPending && !d.blocked) d.create.mutate()
       }}
     >
+      {variant === 'flow' && d.platform === 'anthropic' ? (
+        <div className='flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/30 px-3 py-2 text-sm'>
+          <span className='min-w-0 wrap-anywhere'>
+            本次新建 · {computerSourceName(d)}
+          </span>
+          <Button
+            variant='outline'
+            type='button'
+            className='max-sm:min-h-11'
+            onClick={() =>
+              document.getElementById('vm-computer-source')?.focus()
+            }
+          >
+            切换规格
+          </Button>
+        </div>
+      ) : null}
       <Section
         id='jump-slot-platform'
         title='平台'
@@ -1243,82 +1324,138 @@ export function ComputerSourceSection({ d }: { d: CreateVmDraft }) {
   const isSpec = d.computerSource === 'custom_spec'
   const usesDb =
     d.computerSource === 'user_db' || d.computerSource === 'merged_prefer_user'
+  const usesBuiltin =
+    d.computerSource === 'builtin' || d.computerSource === 'merged_prefer_user'
   const dbCount = databaseCountForOs(d.computerDatabase, d.computerOs)
+  const builtinCount = builtinCountForOs(d.computerCapabilities, d.computerOs)
+  const osName = computerOsLabel(d.computerOs)
   const dbLine = d.computerDatabase
-    ? `共享真机数据库：PC（Linux）${dbCount} 条`
+    ? `用户共享真机库：${osName} ${dbCount} 条`
     : '本机未启用共享真机数据库'
+  const builtinLine = d.computerCapabilities
+    ? d.computerCapabilities.builtin_backup_enabled
+      ? `内置备份库：${osName} ${builtinCount ?? 0} 条${
+          d.computerOs === 'macos'
+            ? `（arm64 ${d.computerCapabilities.builtin_counts.macos_arm64} / x64 ${d.computerCapabilities.builtin_counts.macos_x64}）`
+            : ''
+        }`
+      : '内置真机库（Backup）未启用'
+    : null
   return (
     <Section
-      title='规格来源'
-      hint='机器身份从哪份真机规格里抽：内置真机池，或全员共享的真机数据库 / 自定义规格。创建时固定一份副本到槽位。'
+      title='模拟计算机环境与特征来源'
+      hint='选择目标模拟系统与特征来源：可使用算法生成的虚拟机环境，或用户自建真机数据库 / 自定义规格；内置真机库仅作为闭源备份选项。创建时固定一份副本到槽位。'
       action={
         <Link
           to='/specs'
           className='m-tap text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline'
         >
-          管理共享规格
+          管理共享规格与真机库
         </Link>
       }
     >
-      <div className='flex flex-wrap items-end gap-x-6 gap-y-3'>
-        <div className='space-y-1.5'>
-          <Label htmlFor='vm-computer-source'>来源</Label>
-          <Select
-            value={d.computerSource}
-            onValueChange={(v) => d.setComputerSource(v as ComputerSource)}
-          >
-            <SelectTrigger
-              id='vm-computer-source'
-              aria-label='规格来源'
-              className='w-60'
-            >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {COMPUTER_SOURCE_OPTIONS.map(([value, label]) => (
-                <SelectItem key={value} value={value}>
-                  {label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-        {isSpec && d.customSpecs.length ? (
+      <div className='space-y-3'>
+        {d.setComputerOs ? (
           <div className='space-y-1.5'>
-            <Label htmlFor='vm-computer-spec'>自定义规格</Label>
+            <Label>目标计算机系统</Label>
+            <Segmented
+              label='目标计算机系统'
+              value={d.computerOs}
+              onChange={d.setComputerOs}
+              options={VM_COMPUTER_OS_OPTIONS.map(([value, label]) => ({
+                value,
+                label,
+              }))}
+            />
+          </div>
+        ) : null}
+        {d.computerOs === 'macos' && d.setComputerArch ? (
+          <div className='space-y-1.5'>
+            <Label>macOS 架构</Label>
+            <Segmented
+              label='macOS 架构'
+              value={d.computerArch ?? 'any'}
+              onChange={d.setComputerArch}
+              options={VM_COMPUTER_ARCH_OPTIONS.map(([value, label]) => ({
+                value,
+                label,
+              }))}
+            />
+          </div>
+        ) : null}
+        <div className='flex flex-wrap items-end gap-x-6 gap-y-3'>
+          <div className='space-y-1.5'>
+            <Label htmlFor='vm-computer-source'>特征来源</Label>
             <Select
-              value={d.computerSpecId || undefined}
-              onValueChange={d.setComputerSpecId}
+              value={d.computerSource}
+              onValueChange={(v) => d.setComputerSource(v as ComputerSource)}
             >
               <SelectTrigger
-                id='vm-computer-spec'
-                aria-label='自定义规格'
-                className='w-64'
+                id='vm-computer-source'
+                aria-label='特征来源'
+                className='w-full max-w-64'
               >
-                <SelectValue placeholder='请选择' />
+                <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {d.customSpecs.map((s) => (
-                  <SelectItem key={s.id} value={s.id}>
-                    {s.name} · {computerOsLabel(s.os)}
+                {visibleComputerSourceOptions(
+                  d.computerCapabilities,
+                  d.computerSource
+                ).map(([value, label]) => (
+                  <SelectItem key={value} value={value}>
+                    {label}
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
           </div>
-        ) : null}
+          {isSpec && d.customSpecs.length ? (
+            <div className='space-y-1.5'>
+              <Label htmlFor='vm-computer-spec'>自定义规格</Label>
+              <Select
+                value={d.computerSpecId || undefined}
+                onValueChange={d.setComputerSpecId}
+              >
+                <SelectTrigger
+                  id='vm-computer-spec'
+                  aria-label='自定义规格'
+                  className='w-full max-w-64'
+                >
+                  <SelectValue placeholder='请选择' />
+                </SelectTrigger>
+                <SelectContent>
+                  {d.customSpecs.map((s) => (
+                    <SelectItem key={s.id} value={s.id}>
+                      {s.name} · {computerOsLabel(s.os)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          ) : null}
+        </div>
       </div>
-      {usesDb ? (
+      {d.computerSource === 'synthetic' ? (
+        <p className='text-xs text-muted-foreground'>
+          由内置合成算法按所选系统（{osName}
+          ）生成对齐的硬件、路径与遥测特征，不依赖外部真机库。
+        </p>
+      ) : null}
+      {usesDb || (usesBuiltin && builtinLine) ? (
         <p className='text-xs text-muted-foreground tabular-nums'>
-          {dbLine}
-          {d.computerSource === 'merged_prefer_user' && dbCount === 0
-            ? '；当前系统没有共享模板，将回落内置真机池。'
+          {[usesDb ? dbLine : null, usesBuiltin ? builtinLine : null]
+            .filter(Boolean)
+            .join(' · ')}
+          {d.computerSource === 'merged_prefer_user' &&
+          dbCount === 0 &&
+          (builtinCount == null || builtinCount > 0)
+            ? '；当前系统没有用户模板，将回落内置备份库。'
             : ''}
         </p>
       ) : null}
       {isSpec && !d.customSpecs.length ? (
         <p className='text-xs text-muted-foreground'>
-          还没有自定义规格，先到{' '}
+          还没有 {osName} 自定义规格，先到{' '}
           <Link to='/specs' className='underline underline-offset-4'>
             规格页
           </Link>{' '}

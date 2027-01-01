@@ -2214,3 +2214,90 @@ pub(super) async fn aborted_release_with_error_message_never_cools_or_sinks_node
     );
     assert!(n.schedulable);
 }
+
+/// A blue/green switch starts a process without the in-memory credential lock. The persisted
+/// penalty must keep a dead Codex account out of it until a new credential is imported.
+pub(super) async fn dead_codex_credential_stays_out_across_restart_until_reimport() {
+    let boot = |grant_version: u64, active_penalties: Vec<NodePenaltyDto>| {
+        let codex = |id: &str, tier: u16| BackendNodeConfig {
+            node_type: NodeType::CodexVm,
+            provider: Provider::Openai,
+            ..node_cfg(&format!("codex_vm:{id}"), id, tier, 10, 4, 4)
+        };
+        let codex_member = |id: &str, order: i32| PoolMemberConfig {
+            node_type: NodeType::CodexVm,
+            ..member(&format!("codex_vm:{id}"), id, MemberRole::Active, order)
+        };
+        let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        eng.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep1"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("p1"),
+                    queue_wait_ms: 0,
+                    members: vec![codex_member("first", 1), codex_member("second", 2)],
+                    ..Default::default()
+                }],
+                nodes: vec![codex("first", 9), codex("second", 5)],
+                codex_grant_versions: [
+                    (CompactString::const_new("codex_vm:first"), grant_version),
+                    (CompactString::const_new("codex_vm:second"), 1),
+                ]
+                .into(),
+                ..Default::default()
+            },
+            active_penalties,
+            ..Default::default()
+        });
+        eng
+    };
+    let codex_req = |id: &str| AcquireRequest {
+        model_family: ModelFamily::Openai,
+        protocol: CompactString::const_new("openai"),
+        ..req(id, "p1", "gpt-6.3-astra", id)
+    };
+    let fail_401 = |eng: &SchedulerEngine, lease_id: CompactString, signature: &str| {
+        eng.release(ReleaseRequest {
+            lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(401),
+            error_class: Some(ErrorClass::AuthError),
+            error_signature: Some(signature.to_owned()),
+            ..Default::default()
+        });
+        eng.drain_persistence(DrainRequest::default())
+            .unwrap()
+            .penalty_upserts
+    };
+
+    // An expired access token is refreshable: short in-memory cooldown, nothing persisted.
+    let eng = boot(1, vec![]);
+    let lease = eng.acquire(codex_req("expired")).await.unwrap();
+    assert_eq!(lease.selected_node.node_key, "codex_vm:first");
+    assert!(fail_401(&eng, lease.lease_id, "oauth_refresh_required").is_empty());
+
+    let eng = boot(1, vec![]);
+    let lease = eng.acquire(codex_req("dead")).await.unwrap();
+    assert_eq!(lease.selected_node.node_key, "codex_vm:first");
+    let before = scheduler_core::now_ms();
+    let penalties = fail_401(&eng, lease.lease_id, "auth_dead");
+    assert_eq!(penalties.len(), 1, "the first final 401 must persist");
+    assert_eq!(penalties[0].node_key, "codex_vm:first");
+    assert_eq!(penalties[0].model_scope, "*");
+    assert!(!penalties[0].permanent);
+    assert!(
+        penalties[0].cooldown_until_ms
+            >= before + scheduler_core::health::CODEX_DEAD_CREDENTIAL_COOLDOWN_MS
+    );
+
+    let restarted = boot(1, penalties.clone());
+    let lease = restarted.acquire(codex_req("restarted")).await.unwrap();
+    assert_eq!(lease.selected_node.node_key, "codex_vm:second");
+
+    let reimported = boot(2, penalties);
+    let lease = reimported.acquire(codex_req("reimported")).await.unwrap();
+    assert_eq!(lease.selected_node.node_key, "codex_vm:first");
+}

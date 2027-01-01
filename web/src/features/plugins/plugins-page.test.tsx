@@ -498,9 +498,26 @@ describe('/plugins openai-degraded panel (UI review round 2)', () => {
   })
 
   it('shows 生图可用 only when image_key_available === true (items 5/11)', () => {
+    mounted.tabs = ['config', 'slots']
     const html = renderPage()
     expect(rowOf(html, 'vm-res-deg')).toContain('data-slot-image-key="true"')
     expect(rowOf(html, 'vm-res-zero')).not.toContain('生图可用')
+    const toggle = (page: string) =>
+      page.match(/<button[^>]*id="cfg-restrict-images"[^>]*>/)?.[0]
+    expect(toggle(html)).toContain('aria-checked="false"')
+    const pausedSlot = slot({
+      vm_id: 'vm-paused',
+      restricted: true,
+      image_key_available: false,
+    })
+    const paused = renderPage({
+      ...detail,
+      config: { ...cfg, restrict_images_on_degraded: true },
+      slots: [pausedSlot],
+    })
+    expect(toggle(paused)).toContain('aria-checked="true"')
+    expect(rowOf(paused, 'vm-paused')).toContain('生图暂停')
+    expect(detailOf(pausedSlot)).toContain('生图暂停')
   })
 
   it('gives narrow-screen controls 44px targets and opaque focus rings (items 9/10)', () => {
@@ -828,5 +845,52 @@ describe('/plugins openai-degraded probe audio', () => {
     expect(item(html, 'custom')).not.toContain('disabled=""')
     expect(html).toContain('mine.wav · 1.0 秒')
     expect(html).toContain('试听自定义音频')
+  })
+})
+
+describe('/plugins openai-degraded recovery warmup', () => {
+  it('renders warmup config inputs and displays active warmup in slot list and detail', () => {
+    mounted.tabs = ['config', 'slots']
+    const warmingUntil = '2099-01-01T12:00:00.000Z'
+    const warmSlot = slot({
+      vm_id: 'vm-warming',
+      status: 'normal',
+      restricted: false,
+      warmup_max_concurrency: 1,
+      warmup_until: warmingUntil,
+      warmup_until_ms: Date.parse(warmingUntil),
+    })
+    const html = renderPage({
+      ...detail,
+      config: {
+        ...cfg,
+        recovery_warmup_concurrency: 1,
+        recovery_warmup_hours: 24,
+      },
+      slots: [warmSlot],
+    })
+    expect(html).toContain('id="cfg-recovery-warmup-concurrency"')
+    expect(html).toContain('id="cfg-recovery-warmup-hours"')
+    expect(html).toContain('恢复预热中')
+    expect(html).toContain('并发 1')
+
+    const detailHtml = renderToStaticMarkup(
+      <SlotDetail
+        slot={warmSlot}
+        probe={probeText(warmSlot)}
+        labels={{ state: null, weight: 'auto', proxy: '未绑定' }}
+        clock={() => '01-01 12:00:00'}
+        max={3}
+        config={{
+          ...cfg,
+          recovery_warmup_concurrency: 1,
+          recovery_warmup_hours: 24,
+        }}
+        enabled={true}
+        now={Date.parse('2099-01-01T00:00:00.000Z')}
+      />
+    )
+    expect(detailHtml).toContain('恢复预热')
+    expect(detailHtml).toContain('并发上限 1')
   })
 })

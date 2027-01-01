@@ -73,8 +73,8 @@ fn normalize_intra_tier_strategy(raw: Js<'_>, fallback: &str) -> String {
         Some(Value::String(x)) => js_trim(x).to_lowercase(),
         _ => String::new(),
     };
-    if v == "ordered" {
-        return "ordered".into();
+    if matches!(v.as_str(), "ordered" | "quota_balanced") {
+        return v;
     }
     if v.is_empty() || v == "inherit" {
         return fallback.into();
@@ -318,6 +318,19 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value 
             match prop(pv, "thinking_signature_replace_mode").and_then(Value::as_str) {
                 Some(mode @ ("on" | "off")) => mode,
                 _ => "inherit",
+            },
+        ),
+    );
+    m.insert(
+        "service_tier_policy".into(),
+        s(
+            if m.get("provider_scope").and_then(Value::as_str) == Some("openai") {
+                match prop(pv, "service_tier_policy").and_then(Value::as_str) {
+                    Some(policy @ ("force_fast" | "force_standard")) => policy,
+                    _ => "follow_client",
+                }
+            } else {
+                "follow_client"
             },
         ),
     );
@@ -1116,6 +1129,7 @@ fn db_pools_and_virtual_pools_resolve_global_and_provider_strategy_inheritance()
 
     for (raw, expected) in [
         ("balanced", "balanced"),
+        ("quota_balanced", "quota_balanced"),
         ("least_inflight_swrr", "balanced"),
         ("fill", "fill"),
         ("cache_first", "cache_first"),

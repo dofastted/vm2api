@@ -102,6 +102,12 @@ pub trait CreateEnv: Send + Sync {
     fn computer_specs(&self) -> Option<ComputerSpecStore> {
         None
     }
+    fn builtin_backup_enabled(&self) -> bool {
+        true
+    }
+    fn builtin_supports_os(&self, _os: &str) -> bool {
+        self.builtin_backup_enabled()
+    }
     fn slot_dir_exists(&self, _id: &str) -> bool {
         false
     }
@@ -176,8 +182,9 @@ pub fn kernel_for_index(i: u64) -> &'static str {
     pool[n]
 }
 
-const INVALID_COMPUTER_OS: &str = "computer_os 仅支持 linux";
-const INVALID_COMPUTER_SOURCE: &str = "computer_source 必须是 builtin、user_db（共享真机数据库，别名 shared_db）、merged_prefer_user 或 custom_spec";
+const INVALID_COMPUTER_OS: &str = "computer_os 仅支持 linux、macos 或 windows";
+const INVALID_COMPUTER_ARCH: &str = "computer_arch 仅支持 any、arm64 或 x64";
+const INVALID_COMPUTER_SOURCE: &str = "computer_source 必须是 synthetic、builtin、user_db（共享真机数据库，别名 shared_db）、merged_prefer_user 或 custom_spec";
 
 fn spec_error(e: SpecError) -> StepError {
     StepError::new(e.status, e.code, &e.message)
@@ -190,9 +197,16 @@ fn trimmed_id(v: Option<&JsValue>) -> Option<String> {
 }
 
 pub fn parse_source_request(body: &JsObject) -> Result<SourceRequest, StepError> {
+    parse_source_request_with_default(body, ComputerSource::Builtin)
+}
+
+pub fn parse_source_request_with_default(
+    body: &JsObject,
+    default_source: ComputerSource,
+) -> Result<SourceRequest, StepError> {
     let source = match body.get("computer_source") {
-        None | Some(JsValue::Null) => ComputerSource::Builtin,
-        Some(JsValue::String(s)) if js_trim(s).is_empty() => ComputerSource::Builtin,
+        None | Some(JsValue::Null) => default_source,
+        Some(JsValue::String(s)) if js_trim(s).is_empty() => default_source,
         Some(JsValue::String(s)) => ComputerSource::parse(s)
             .ok_or_else(|| bad(400, "invalid_computer_source", INVALID_COMPUTER_SOURCE))?,
         Some(_) => return Err(bad(400, "invalid_computer_source", INVALID_COMPUTER_SOURCE)),
@@ -401,21 +415,55 @@ impl BodyFactory<'_> {
                     .map_err(|e| bad(400, "invalid_machine", &e.0))?,
             )
         };
+        let mut requested_os: Option<&'static str> = None;
+        let mut requested_arch: Option<String> = None;
         if !codex_create {
             match body.get("computer_os") {
                 None | Some(JsValue::Null) => {}
                 Some(JsValue::String(s)) if js_trim(s).is_empty() => {}
                 Some(JsValue::String(s)) => {
-                    normalize_computer_os(Some(s))
-                        .ok_or_else(|| bad(400, "invalid_computer_os", INVALID_COMPUTER_OS))?;
+                    let t = js_trim(s).to_lowercase();
+                    if t != "auto" {
+                        requested_os =
+                            Some(normalize_computer_os(Some(&t)).ok_or_else(|| {
+                                bad(400, "invalid_computer_os", INVALID_COMPUTER_OS)
+                            })?);
+                    }
                 }
                 Some(_) => return Err(bad(400, "invalid_computer_os", INVALID_COMPUTER_OS)),
             }
+            match body.get("computer_arch") {
+                None | Some(JsValue::Null) => {}
+                Some(JsValue::String(s)) if js_trim(s).is_empty() => {}
+                Some(JsValue::String(s)) => {
+                    let t = js_trim(s).to_lowercase();
+                    if matches!(t.as_str(), "any" | "arm64" | "x64") {
+                        requested_arch = Some(t);
+                    } else {
+                        return Err(bad(400, "invalid_computer_arch", INVALID_COMPUTER_ARCH));
+                    }
+                }
+                Some(_) => return Err(bad(400, "invalid_computer_arch", INVALID_COMPUTER_ARCH)),
+            }
         }
-        let source_req = parse_source_request(body)?;
-        let custom = source_req.source != ComputerSource::Builtin;
+        let explicit_source = match body.get("computer_source") {
+            None | Some(JsValue::Null) => false,
+            Some(JsValue::String(s)) => !js_trim(s).is_empty(),
+            Some(_) => true,
+        };
+        let backup_enabled = self.env.builtin_backup_enabled();
+        let default_source = if backup_enabled || host_codex_create {
+            ComputerSource::Builtin
+        } else {
+            ComputerSource::Synthetic
+        };
+        let mut source_req = parse_source_request_with_default(body, default_source)?;
+        let needs_store = matches!(
+            source_req.source,
+            ComputerSource::UserDb | ComputerSource::MergedPreferUser | ComputerSource::CustomSpec
+        );
         let mut source_doc: Option<(ComputerSpecStore, serde_json::Value)> = None;
-        if custom {
+        if needs_store {
             if codex_create {
                 return Err(bad(
                     400,
@@ -433,20 +481,43 @@ impl BodyFactory<'_> {
             let doc = store.resolve(&source_req).map_err(spec_error)?;
             source_doc = Some((store, doc));
         }
-        if source_req.source == ComputerSource::CustomSpec {
-            let spec_os = source_doc.as_ref().and_then(|(_, d)| {
-                normalize_computer_os(d.get("os").and_then(serde_json::Value::as_str))
-            });
-            if spec_os != Some("linux") {
-                return Err(bad(
-                    400,
-                    "invalid_computer_os",
-                    "仅支持 Linux 自定义规格，已停止支持 macOS / Windows 模拟计算机",
-                ));
+        if explicit_source && source_req.source == ComputerSource::Synthetic && codex_create {
+            return Err(bad(
+                400,
+                "computer_source_unsupported",
+                "GPT (Codex) 槽位不支持自定义计算机来源",
+            ));
+        }
+        let default_os =
+            normalize_computer_os(Some(vm_cfg.default_computer_os.as_str())).unwrap_or("linux");
+        let resolved_os = if source_req.source == ComputerSource::CustomSpec {
+            let spec_os = source_doc
+                .as_ref()
+                .and_then(|(_, d)| {
+                    normalize_computer_os(d.get("os").and_then(serde_json::Value::as_str))
+                })
+                .ok_or_else(|| bad(400, "invalid_computer_os", INVALID_COMPUTER_OS))?;
+            if let Some(req) = requested_os {
+                if req != spec_os {
+                    return Err(bad(
+                        400,
+                        "computer_os_mismatch",
+                        "模拟计算机系统与所选自定义规格的系统不一致",
+                    ));
+                }
             }
+            spec_os
+        } else {
+            requested_os.unwrap_or(default_os)
+        };
+        if !codex_create && !explicit_source && !self.env.builtin_supports_os(resolved_os) {
+            // Bundled backup DB is disabled or has 0 templates for this OS; omitted computer_source defaults cleanly to synthetic.
+            source_req.source = ComputerSource::Synthetic;
         }
         let computer_os: Option<(&'static str, &'static str)> =
-            (!codex_create).then_some(("linux", "linux"));
+            (!codex_create).then_some((resolved_os, resolved_os));
+        let computer_arch: Option<String> = (!codex_create && resolved_os == "macos")
+            .then(|| requested_arch.unwrap_or_else(|| "any".into()));
         if let (Some((_, doc)), Some((_, target))) = (&source_doc, computer_os) {
             if source_req.source == ComputerSource::UserDb && !database_supports(doc, target) {
                 return Err(spec_error(database_empty(target)));
@@ -474,12 +545,12 @@ impl BodyFactory<'_> {
                     "宿主机模式 Codex 槽位不支持放到集群节点，请改用 docker 运行时",
                 ));
             }
-            if custom {
-                // Remote nodes lack the user's pinned spec; refuse instead of silently falling back to builtin.
+            if needs_store {
+                // Remote nodes lack the user's pinned spec; refuse instead of silently falling back.
                 return Err(bad(
                     400,
                     "remote_unsupported",
-                    "集群节点暂不支持自定义规格 / 共享真机数据库，请在本机创建或改用内置真机池",
+                    "集群节点暂不支持自定义规格 / 共享真机数据库，请在本机创建或改用算法生成的虚拟机环境",
                 ));
             }
             let Some(cluster_port) = cluster else {
@@ -495,6 +566,49 @@ impl BodyFactory<'_> {
                 )
                 .await?;
             node_id = Some(nid);
+        }
+        if !codex_create {
+            let target = computer_os.map(|(_, t)| t).unwrap_or("linux");
+            if !backup_enabled {
+                if source_req.source == ComputerSource::Builtin {
+                    return Err(bad(
+                        400,
+                        "builtin_backup_disabled",
+                        "内置真机库（Backup）未启用，请改用「算法生成的虚拟机环境」或「用户自建真机数据库」",
+                    ));
+                }
+                if source_req.source == ComputerSource::MergedPreferUser {
+                    return Err(bad(
+                        400,
+                        "builtin_backup_disabled",
+                        "内置真机库（Backup）未启用，不支持「优先用户库，不足回落内置备份」，请改用「用户自建真机数据库」或「算法生成的虚拟机环境」",
+                    ));
+                }
+            } else if !self.env.builtin_supports_os(target) {
+                if source_req.source == ComputerSource::Builtin {
+                    return Err(bad(
+                        400,
+                        "builtin_backup_unsupported_os",
+                        if target == "windows" {
+                            "内置真机库暂不含 Windows 模板，请改用「算法生成的虚拟机环境」或导入用户 Windows 真机数据库"
+                        } else {
+                            "内置真机库不含当前系统模板，请改用「算法生成的虚拟机环境」或「用户自建真机数据库」"
+                        },
+                    ));
+                }
+                if source_req.source == ComputerSource::MergedPreferUser {
+                    let has_user = source_doc
+                        .as_ref()
+                        .is_some_and(|(_, doc)| database_supports(doc, target));
+                    if !has_user {
+                        return Err(bad(
+                            400,
+                            "builtin_backup_unsupported_os",
+                            "共享真机数据库和内置备份库均不含当前系统模板，请改用「算法生成的虚拟机环境」或先导入对应系统模板",
+                        ));
+                    }
+                }
+            }
         }
         let crag_supported = if node_id.is_some() {
             node_crag_capable
@@ -736,7 +850,12 @@ impl BodyFactory<'_> {
                 probe.set("computer_os", target);
                 probe.set("target_computer_os", target);
             }
-            if let Some(snap) = &source_snapshot {
+            if let Some(ref arch) = computer_arch {
+                probe.set("computer_arch", arch.as_str());
+            }
+            if source_req.source == ComputerSource::Synthetic {
+                probe.set("computer_source", source_req.source.as_str());
+            } else if let Some(snap) = &source_snapshot {
                 probe.set("computer_source", source_req.source.as_str());
                 probe.set("computer_spec_snapshot", snap.clone());
             }
@@ -832,7 +951,7 @@ impl BodyFactory<'_> {
         vm.set("policy", policy);
         vm.set("claude", JsObject::new());
         if !codex_create {
-            vm.set("machine_profile_mode", "linux");
+            vm.set("machine_profile_mode", "3os");
         }
         if let Some(ref g) = generated {
             vm.set(
@@ -884,10 +1003,15 @@ impl BodyFactory<'_> {
         if let Some((mode, target)) = computer_os {
             vm.set("computer_os", mode);
             vm.set("target_computer_os", target);
+            if let Some(ref arch) = computer_arch {
+                vm.set("computer_arch", arch.as_str());
+            }
             self.env.ensure_profile(&mut vm);
         }
-        // Builtin records must omit computer_source keys to preserve existing record schema.
-        if let Some(snap) = &source_snapshot {
+        // Builtin records omit computer_source keys to preserve existing record schema.
+        if source_req.source == ComputerSource::Synthetic {
+            vm.set("computer_source", source_req.source.as_str());
+        } else if let Some(snap) = &source_snapshot {
             vm.set("computer_source", source_req.source.as_str());
             match source_req.source {
                 ComputerSource::CustomSpec => {
@@ -1334,6 +1458,18 @@ impl SlotLifecycle {
         }
     }
 
+    async fn rollback_bound_create(&self, id: &str, vm: &JsObject) {
+        self.deps.exit.release_create(id);
+        let _ = std::fs::remove_file(self.deps.store.record_path(id));
+        if self.deps.mirror.delete(id).await.is_err() {
+            self.mirror_failures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.deps
+            .scheduler
+            .mark_slot_inactive(id, Self::provider_of(vm));
+    }
+
     async fn create_after_write(&self, id: &str, spec: &AfterWrite) -> Result<Done, StepError> {
         let mut extra = JsObject::new();
         let vm = self
@@ -1386,34 +1522,43 @@ impl SlotLifecycle {
                     }
                     None => StepError::new(409, "proxy_required", "没有可用代理，未创建槽位"),
                 });
-            } else if crate::kind::is_codex_vm(&JsValue::Object(cur_vm.clone()))
-                && !is_local_egress_proxy(cur_vm.get("proxy"))
-            {
+            } else if !is_local_egress_proxy(cur_vm.get("proxy")) {
                 let row = crate::exit::bound_proxy_id(&JsValue::Object(cur_vm.clone()))
                     .and_then(|pid| self.deps.exit.proxy_row(&pid));
-                let row_status = row
-                    .as_ref()
-                    .and_then(|r| r.get("status"))
-                    .and_then(JsValue::as_str);
-                let vm_status = cur_vm
-                    .get("proxy")
-                    .and_then(|p| p.get("status"))
-                    .and_then(JsValue::as_str);
-                if matches!(row_status.or(vm_status), Some("fail" | "dead")) {
-                    reject = Some(StepError::new(
-                        409,
-                        "proxy_unavailable",
-                        "所选代理探测失败，暂不可用于导入凭证，请更换代理或重新探测",
-                    ));
-                }
+                reject = match row {
+                    None => Some(StepError::new(
+                        404,
+                        "proxy_not_found",
+                        "所选出口不存在或不能绑到此槽位",
+                    )),
+                    Some(row) => {
+                        let status = row
+                            .get("status")
+                            .or_else(|| cur_vm.get("proxy").and_then(|p| p.get("status")))
+                            .and_then(JsValue::as_str);
+                        let codex = crate::kind::is_codex_vm(&JsValue::Object(cur_vm.clone()));
+                        if row.get("enabled") == Some(&JsValue::Bool(false))
+                            || status == Some("dead")
+                        {
+                            Some(StepError::new(
+                                409,
+                                "proxy_unavailable",
+                                "所选代理已禁用或失效，请更换代理",
+                            ))
+                        } else if codex && status == Some("fail") {
+                            Some(StepError::new(
+                                409,
+                                "proxy_unavailable",
+                                "所选代理探测失败，暂不可用于导入凭证，请更换代理或重新探测",
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                };
             }
             if let Some(err) = reject {
-                self.deps.exit.release_create(id);
-                let _ = std::fs::remove_file(self.deps.store.record_path(id));
-                let _ = self.deps.mirror.delete(id).await;
-                self.deps
-                    .scheduler
-                    .mark_slot_inactive(id, Self::provider_of(&cur_vm));
+                self.rollback_bound_create(id, &cur_vm).await;
                 return Err(err);
             }
         }
@@ -1424,6 +1569,7 @@ impl SlotLifecycle {
             let run_dir =
                 crate::jscompat_local::path::join(&[&self.deps.project_root, "vms", id, "run"]);
             if let Err(e) = std::fs::create_dir_all(&run_dir) {
+                self.rollback_bound_create(id, &vm).await;
                 return Err(StepError::new(
                     500,
                     "codex_dir_init_failed",
@@ -1479,8 +1625,7 @@ impl SlotLifecycle {
                                 id,
                             ]);
                             let _ = std::fs::remove_dir_all(&comp_dir);
-                            self.deps.exit.release_create(id);
-                            let _ = std::fs::remove_file(self.deps.store.record_path(id));
+                            self.rollback_bound_create(id, &vm).await;
                             return Err(StepError::new(
                                 400,
                                 e.code.as_deref().unwrap_or("computer_create_failed"),
@@ -1497,8 +1642,7 @@ impl SlotLifecycle {
                         id,
                     ]);
                     let _ = std::fs::remove_dir_all(&comp_dir);
-                    self.deps.exit.release_create(id);
-                    let _ = std::fs::remove_file(self.deps.store.record_path(id));
+                    self.rollback_bound_create(id, &vm).await;
                     return Err(e);
                 }
             };
@@ -1754,6 +1898,8 @@ pub(crate) mod codex_lifecycle_tests {
         providers: Mutex<Vec<String>>,
         probes: Mutex<Vec<JsObject>>,
         specs_root: Option<std::path::PathBuf>,
+        backup_enabled: bool,
+        backup_supports_windows: bool,
     }
     impl TestCreateEnv {
         fn new() -> Self {
@@ -1761,6 +1907,8 @@ pub(crate) mod codex_lifecycle_tests {
                 providers: Mutex::new(Vec::new()),
                 probes: Mutex::new(Vec::new()),
                 specs_root: None,
+                backup_enabled: true,
+                backup_supports_windows: true,
             }
         }
     }
@@ -1821,6 +1969,18 @@ pub(crate) mod codex_lifecycle_tests {
         }
         fn computer_specs(&self) -> Option<ComputerSpecStore> {
             self.specs_root.as_ref().map(ComputerSpecStore::new)
+        }
+        fn builtin_backup_enabled(&self) -> bool {
+            self.backup_enabled
+        }
+        fn builtin_supports_os(&self, os: &str) -> bool {
+            if !self.backup_enabled {
+                return false;
+            }
+            if os == "windows" {
+                return self.backup_supports_windows;
+            }
+            true
         }
     }
 
@@ -2197,7 +2357,7 @@ pub(crate) mod codex_lifecycle_tests {
         );
         assert_eq!(
             s(&built.record, "machine_profile_mode").as_deref(),
-            Some("linux")
+            Some("3os")
         );
         let probe = env.probes.lock().unwrap().last().cloned().unwrap();
         assert_eq!(s(&probe, "target_computer_os").as_deref(), Some("linux"));
@@ -2206,10 +2366,10 @@ pub(crate) mod codex_lifecycle_tests {
             JsObject::new().with("vm", JsObject::new().with("default_computer_os", "win32")),
         );
         let built = build(JsObject::new(), routing.clone()).await.unwrap();
-        assert_eq!(s(&built.record, "computer_os").as_deref(), Some("linux"));
+        assert_eq!(s(&built.record, "computer_os").as_deref(), Some("windows"));
         assert_eq!(
             s(&built.record, "target_computer_os").as_deref(),
-            Some("linux")
+            Some("windows")
         );
         let body = JsObject::new().with("computer_os", "Linux");
         let built = build(body, routing).await.unwrap();
@@ -2219,13 +2379,7 @@ pub(crate) mod codex_lifecycle_tests {
             Some("linux")
         );
 
-        for bad in [
-            JsValue::from("macos"),
-            JsValue::from("windows"),
-            JsValue::from("auto"),
-            JsValue::from("solaris"),
-            JsValue::Number(1.0),
-        ] {
+        for bad in [JsValue::from("solaris"), JsValue::Number(1.0)] {
             let body = JsObject::new().with("computer_os", bad);
             let err = build(body, no_routing.clone()).await.unwrap_err();
             assert_eq!(
@@ -3047,7 +3201,7 @@ pub(crate) mod codex_lifecycle_tests {
         )
         .await
         .unwrap_err();
-        assert_eq!((e.status, e.code.as_str()), (400, "invalid_computer_os"));
+        assert_eq!((e.status, e.code.as_str()), (400, "computer_os_mismatch"));
 
         let built = build_as(
             &env,
@@ -3074,7 +3228,7 @@ pub(crate) mod codex_lifecycle_tests {
         );
         assert_eq!(
             snap.get("file").and_then(JsValue::as_str),
-            Some("pc-corpus.json")
+            Some("linux-corpus.json")
         );
         assert!(
             !root.join("slots/vm-a-07/spec.json").exists(),
@@ -3098,7 +3252,7 @@ pub(crate) mod codex_lifecycle_tests {
         );
         assert_eq!(
             snap.get("file").and_then(JsValue::as_str),
-            Some("pc-corpus.json")
+            Some("linux-corpus.json")
         );
         assert_eq!(snap.get("entries").and_then(JsValue::as_f64), Some(3.0));
 
@@ -3148,6 +3302,11 @@ pub(crate) mod codex_lifecycle_tests {
         .await
         .unwrap_err();
         assert_eq!((e.status, e.code.as_str()), (400, "remote_unsupported"));
+        assert!(
+            e.message.contains("改用算法生成的虚拟机环境") && !e.message.contains("改用内置真机池"),
+            "unexpected remote_unsupported copy: {}",
+            e.message
+        );
         let e = build_as(
             &env,
             "admin",
@@ -3176,7 +3335,209 @@ pub(crate) mod codex_lifecycle_tests {
             (503, "computer_source_unavailable")
         );
         store.clear_database(Some("u-a"), "all", now).unwrap();
-        assert!(root.join("slots/vm-a-07/pc-corpus.json").exists());
+        assert!(root.join("slots/vm-a-07/linux-corpus.json").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn open_source_backup_disabled_defaults_omitted_source_to_synthetic_and_gates_builtin() {
+        let root = std::env::temp_dir().join(format!(
+            "vm2-slot-create-oss-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(4).unwrap()
+        ));
+        let mut env = TestCreateEnv::new();
+        env.specs_root = Some(root.clone());
+        env.backup_enabled = false;
+        let s = |o: &JsObject, k: &str| o.get(k).and_then(JsValue::as_str).map(str::to_owned);
+
+        // Omitting computer_source on an open-source build (backup disabled) defaults cleanly to synthetic.
+        for os in ["linux", "macos", "windows"] {
+            let built = build_as(
+                &env,
+                "user",
+                Some("u-a"),
+                JsObject::new().with("computer_os", os),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                s(&built.record, "computer_source").as_deref(),
+                Some("synthetic"),
+                "{os} omitted source should default to synthetic when backup disabled"
+            );
+            let probe = env.probes.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(s(&probe, "computer_source").as_deref(), Some("synthetic"));
+        }
+
+        // Explicit builtin fails with builtin_backup_disabled.
+        let e = build_as(
+            &env,
+            "user",
+            Some("u-a"),
+            JsObject::new()
+                .with("computer_os", "linux")
+                .with("computer_source", "builtin"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (e.status, e.code.as_str()),
+            (400, "builtin_backup_disabled")
+        );
+
+        // merged_prefer_user fails with builtin_backup_disabled when backup is disabled (empty or populated DB).
+        let e = build_as(
+            &env,
+            "user",
+            Some("u-a"),
+            JsObject::new()
+                .with("computer_os", "linux")
+                .with("computer_source", "merged_prefer_user"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (e.status, e.code.as_str()),
+            (400, "builtin_backup_disabled")
+        );
+
+        let store = ComputerSpecStore::new(&root);
+        let pc = include_str!("../../tests/fixtures/computer-corpus/pc_dmi_profiles.sample.json");
+        store
+            .import_database(
+                Some("u-a"),
+                &serde_json::json!({ "content": pc }),
+                "2026-12-31T00:00:00.000Z",
+            )
+            .unwrap();
+        let e = build_as(
+            &env,
+            "user",
+            Some("u-a"),
+            JsObject::new()
+                .with("computer_os", "linux")
+                .with("computer_source", "merged_prefer_user"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (e.status, e.code.as_str()),
+            (400, "builtin_backup_disabled")
+        );
+
+        // Remote-node placement also rejects explicit builtin when controller backup is disabled.
+        struct AllowCluster;
+        impl crate::lifecycle::ClusterPort for AllowCluster {
+            fn ensure_link_ready<'a>(
+                &'a self,
+                _node_id: &'a str,
+            ) -> BoxFut<'a, Result<(), StepError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn heal_slot_bridges<'a>(
+                &'a self,
+                _node_id: &'a str,
+                _vm_id: &'a str,
+            ) -> BoxFut<'a, Result<Vec<String>, StepError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn confirm_node_unreachable<'a>(
+                &'a self,
+                _node_id: &'a str,
+            ) -> BoxFut<'a, Result<String, StepError>> {
+                Box::pin(async { Ok(String::new()) })
+            }
+            fn drop_slot_relays(&self, _vm_id: &str) {}
+            fn preflight_create<'a>(
+                &'a self,
+                _node_id: &'a str,
+                _codex: bool,
+                _crag: bool,
+                _runtime: &'a str,
+                _kernel: Option<&'a str>,
+            ) -> BoxFut<'a, Result<bool, StepError>> {
+                Box::pin(async { Ok(true) })
+            }
+        }
+        let remote_factory = BodyFactory {
+            body: JsObject::new()
+                .with("computer_os", "linux")
+                .with("computer_source", "builtin")
+                .with("node_id", "node-2"),
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "admin".into(),
+                user_id: None,
+                bind_subscription: false,
+                integration_token_id: None,
+            },
+            env: &env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let e = remote_factory
+            .build_with_cluster("vm-a-08", 8, &[], Some(&AllowCluster))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (e.status, e.code.as_str()),
+            (400, "builtin_backup_disabled")
+        );
+
+        // Even when backup_enabled=true, omitted computer_source for Windows defaults cleanly to synthetic when backup has 0 Windows templates,
+        // while explicit builtin or empty-DB merged_prefer_user for Windows fails upfront with builtin_backup_unsupported_os.
+        env.backup_enabled = true;
+        env.backup_supports_windows = false;
+        let win = build_as(
+            &env,
+            "user",
+            Some("u-a"),
+            JsObject::new().with("computer_os", "windows"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s(&win.record, "computer_source").as_deref(),
+            Some("synthetic")
+        );
+        for src in ["builtin", "merged_prefer_user"] {
+            let e = build_as(
+                &env,
+                "user",
+                Some("u-a"),
+                JsObject::new()
+                    .with("computer_os", "windows")
+                    .with("computer_source", src),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                (e.status, e.code.as_str()),
+                (400, "builtin_backup_unsupported_os"),
+                "windows explicit {src} should be rejected upfront"
+            );
+        }
+
+        // Codex Docker create with omitted computer_source still succeeds when backup_enabled=false.
+        env.backup_enabled = false;
+        let codex = build_as(
+            &env,
+            "admin",
+            None,
+            JsObject::new()
+                .with("platform", "openai")
+                .with("runtime_type", "docker"),
+        )
+        .await
+        .unwrap();
+        let probe = env.probes.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(s(&probe, "computer_source").as_deref(), Some("synthetic"));
+        assert_eq!(
+            s(&codex.record, "computer_source").as_deref(),
+            Some("synthetic")
+        );
+
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -3589,6 +3950,9 @@ pub(crate) mod codex_lifecycle_tests {
             NoneAvailable,
             BindLimit,
             FailStatus,
+            RunDirBlocked,
+            Deleted,
+            Disabled,
         }
         struct ModeExit {
             store: Arc<VmStore>,
@@ -3622,12 +3986,24 @@ pub(crate) mod codex_lifecycle_tests {
                 match *self.mode.lock().unwrap() {
                     ExitMode::NoneAvailable => Ok(None),
                     ExitMode::BindLimit => Err(ControlError::Pool("proxy_bind_limit".into())),
-                    ExitMode::FailStatus => {
+                    mode => {
+                        if matches!(mode, ExitMode::RunDirBlocked) {
+                            let dir = std::path::Path::new(&self.store.vms_dir()).join(vm_id);
+                            std::fs::create_dir_all(&dir).unwrap();
+                            std::fs::write(dir.join("run"), b"blocked").unwrap();
+                        }
                         if let Ok(Some(mut r)) = self.store.read(vm_id) {
                             let mut p = JsObject::new();
                             p.set("id", proxy_id);
                             p.set("url", "socks5://198.51.100.1:1080");
-                            p.set("status", "fail");
+                            p.set(
+                                "status",
+                                if matches!(mode, ExitMode::FailStatus) {
+                                    "fail"
+                                } else {
+                                    "ok"
+                                },
+                            );
                             r.set("proxy", p);
                             let _ = self.store.write_exit(vm_id, &r);
                         }
@@ -3649,10 +4025,14 @@ pub(crate) mod codex_lifecycle_tests {
                 self.released.lock().unwrap().push(vm_id.to_owned());
             }
             fn proxy_row(&self, proxy_id: &str) -> Option<JsObject> {
+                let mode = *self.mode.lock().unwrap();
+                if matches!(mode, ExitMode::Deleted) {
+                    return None;
+                }
                 let mut r = JsObject::new();
                 r.set("id", proxy_id);
                 r.set("host", "198.51.100.1");
-                r.set("enabled", true);
+                r.set("enabled", !matches!(mode, ExitMode::Disabled));
                 r.set(
                     "status",
                     match *self.mode.lock().unwrap() {
@@ -3793,6 +4173,31 @@ pub(crate) mod codex_lifecycle_tests {
         );
         assert!(exit.released.lock().unwrap().iter().any(|id| id == "vm-01"));
 
+        let mut outcomes = Vec::new();
+        for mode in [
+            ExitMode::RunDirBlocked,
+            ExitMode::Disabled,
+            ExitMode::Deleted,
+        ] {
+            exit.released.lock().unwrap().clear();
+            *exit.mode.lock().unwrap() = mode;
+            let result = lc.create(CreateSpec::default(), &f_full).await;
+            outcomes.push((
+                result.err().map(|err| err.code),
+                exit.released.lock().unwrap().clone(),
+                lc.live_records().len(),
+            ));
+        }
+
         let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(
+            outcomes,
+            [
+                "codex_dir_init_failed",
+                "proxy_unavailable",
+                "proxy_not_found"
+            ]
+            .map(|code| (Some(code.into()), vec!["vm-01".into()], 0))
+        );
     }
 }

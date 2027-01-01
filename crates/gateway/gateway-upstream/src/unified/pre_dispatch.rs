@@ -20,8 +20,7 @@ use super::{
     decide_health_probe_intercept, derive_gemini_prefix_seed_from_json,
     derive_gemini_stateless_session_id, derive_scoped_gemini_conversation_id,
     detect_warmup_intercept, effective_pre_commit_deadline_ms, effective_target_model_family,
-    estimate_anthropic_large_cold, estimate_calibrated_flat_input_tokens,
-    evaluate_inbound_gates_from_parts, extract_device_id_from_body,
+    estimate_anthropic_large_cold, evaluate_inbound_gates_from_parts, extract_device_id_from_body,
     extract_inbound_parent_session_id, extract_trailing_tool_result_call_ids,
     flatten_headers_lowercase, format_warmup_sse, has_compact_header, is_count_tokens_enabled,
     is_gemini_scope_model, is_google_ai_plan_model, is_panel_diagnostics_request,
@@ -40,385 +39,9 @@ use super::{
 };
 use scheduler_core::admission::tenant_owner_mismatch;
 
-/// Default pre-dispatch hard token ceiling for Anthropic/Claude requests (1,000,000 tokens).
-/// Configurable via `routing.anthropic.max_context_tokens` (`0` disables the local guard).
-pub const DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS: u64 = 1_000_000;
-
-const CONTEXT_ESTIMATOR_MAX_JSON_NODES: usize = 250_000;
-const CONTEXT_ESTIMATOR_BINARY_MEDIA_TOKENS: u64 = 1_600;
-
-/// Resolves the pre-dispatch Anthropic context-length guard threshold from `routing.json`.
-/// Defaults to [`DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS`] (`1_000_000`); explicit `0` disables.
-pub(crate) fn resolve_anthropic_max_context_tokens(routing_raw: &Value) -> u64 {
-    routing_raw
-        .pointer("/anthropic/max_context_tokens")
-        .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
-        })
-        .unwrap_or(DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS)
-}
-
-#[inline]
-fn is_cjk_or_wide_token_char(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x3040..=0x30FF
-            | 0x3400..=0x4DBF
-            | 0x4E00..=0x9FFF
-            | 0xAC00..=0xD7AF
-            | 0xF900..=0xFAFF
-            | 0xFF00..=0xFFEF
-            | 0x20000..=0x2FA1F
-    )
-}
-
-#[inline]
-fn estimate_conservative_text_tokens(s: &str) -> u64 {
-    if s.is_empty() {
-        return 0;
-    }
-    if s.is_ascii() {
-        return (s.len() as u64) / 4;
-    }
-    let mut cjk_chars = 0u64;
-    let mut cjk_bytes = 0usize;
-    for ch in s.chars() {
-        if is_cjk_or_wide_token_char(ch) {
-            cjk_chars += 1;
-            cjk_bytes += ch.len_utf8();
-        }
-    }
-    let non_cjk_bytes = s.len().saturating_sub(cjk_bytes) as u64;
-    cjk_chars.saturating_add(non_cjk_bytes / 4)
-}
-
-#[inline]
-fn is_data_uri_base64(s: &str) -> bool {
-    s.starts_with("data:") && s.contains(";base64,")
-}
-
-#[inline]
-fn looks_like_base64_blob(s: &str) -> bool {
-    if is_data_uri_base64(s) {
-        return true;
-    }
-    if s.len() < 512 {
-        return false;
-    }
-    let mut non_ws = 0usize;
-    for &b in s.as_bytes().iter().take(256) {
-        if matches!(b, b'\r' | b'\n') {
-            continue;
-        }
-        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_') {
-            non_ws += 1;
-        } else {
-            return false;
-        }
-    }
-    non_ws >= 64
-}
-
-#[inline]
-fn is_binary_media_payload_key(key: &str) -> bool {
-    matches!(
-        key,
-        "data" | "b64_json" | "file_data" | "inline_data" | "image_bytes"
-    )
-}
-
-#[inline]
-fn should_skip_context_key(key: &str) -> bool {
-    matches!(
-        key,
-        "signature"
-            | "encrypted_content"
-            | "thought_signature"
-            | "thoughtSignature"
-            | "cache_control"
-    )
-}
-
-/// Conservative, DoS-bounded pre-dispatch token estimator for inbound Anthropic/Claude requests
-/// (covering Anthropic Messages, OpenAI Chat, and OpenAI Responses payloads targeting Claude).
-///
-/// Design invariants:
-/// - Lower-bound conservative density (`cjk_chars + non_cjk_bytes / 4`) so valid 200k–900k
-///   requests are NEVER false-rejected.
-/// - Images and binary/base64 documents count as a fixed `1_600` tokens (never raw base64 bytes).
-/// - Plain-text documents (`source.type == "text"`) are counted as text.
-/// - Prior-turn `thinking` / `redacted_thinking` / `reasoning` / `signature` / `encrypted_content`
-///   blobs are excluded (matching Anthropic's context accounting).
-/// - Iterative stack capped at 250,000 JSON nodes with immediate early-exit once
-///   `tokens > early_stop_limit`.
-pub(crate) fn estimate_anthropic_context_tokens_conservative(
-    body: &Value,
-    early_stop_limit: u64,
-) -> u64 {
-    enum WorkItem<'a> {
-        Generic(&'a Value),
-        ContentBlock(&'a Value),
-        Message(&'a Value),
-        ToolDef(&'a Value),
-    }
-
-    let Some(root) = body.as_object() else {
-        return 0;
-    };
-    let mut stack: Vec<WorkItem<'_>> = Vec::with_capacity(64);
-    if let Some(sys) = root.get("system") {
-        match sys {
-            Value::Array(arr) => {
-                for item in arr {
-                    stack.push(WorkItem::ContentBlock(item));
-                }
-            }
-            other => stack.push(WorkItem::Generic(other)),
-        }
-    }
-    if let Some(instr) = root.get("instructions") {
-        stack.push(WorkItem::Generic(instr));
-    }
-    if let Some(tools) = root.get("tools").and_then(Value::as_array) {
-        for tool in tools {
-            stack.push(WorkItem::ToolDef(tool));
-        }
-    }
-    for msg_key in ["messages", "input", "contents"] {
-        if let Some(val) = root.get(msg_key) {
-            match val {
-                Value::Array(arr) => {
-                    for msg in arr {
-                        stack.push(WorkItem::Message(msg));
-                    }
-                }
-                Value::String(_) => stack.push(WorkItem::Generic(val)),
-                _ => {}
-            }
-        }
-    }
-
-    let mut tokens = 0u64;
-    let mut visited = 0usize;
-
-    while let Some(item) = stack.pop() {
-        if tokens > early_stop_limit || visited >= CONTEXT_ESTIMATOR_MAX_JSON_NODES {
-            break;
-        }
-        visited += 1;
-
-        match item {
-            WorkItem::ToolDef(val) => {
-                tokens = tokens.saturating_add(16);
-                stack.push(WorkItem::Generic(val));
-            }
-            WorkItem::Message(val) => match val {
-                Value::String(s) => {
-                    tokens = tokens.saturating_add(estimate_conservative_text_tokens(s));
-                }
-                Value::Object(obj) => {
-                    tokens = tokens.saturating_add(4);
-                    if let Some(ty) = obj.get("type").and_then(Value::as_str) {
-                        match ty {
-                            "thinking" | "redacted_thinking" | "reasoning" => continue,
-                            "function_call" | "custom_tool_call" => {
-                                tokens = tokens.saturating_add(16);
-                                if let Some(name) = obj.get("name").and_then(Value::as_str) {
-                                    tokens = tokens
-                                        .saturating_add(estimate_conservative_text_tokens(name));
-                                }
-                                if let Some(args) =
-                                    obj.get("arguments").or_else(|| obj.get("input"))
-                                {
-                                    stack.push(WorkItem::Generic(args));
-                                }
-                                continue;
-                            }
-                            "function_call_output" | "custom_tool_call_output" => {
-                                tokens = tokens.saturating_add(12);
-                                if let Some(output) = obj.get("output") {
-                                    match output {
-                                        Value::Array(parts) => {
-                                            for part in parts {
-                                                stack.push(WorkItem::ContentBlock(part));
-                                            }
-                                        }
-                                        other => stack.push(WorkItem::Generic(other)),
-                                    }
-                                }
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let Some(content) = obj.get("content") {
-                        match content {
-                            Value::String(s) => {
-                                tokens =
-                                    tokens.saturating_add(estimate_conservative_text_tokens(s));
-                            }
-                            Value::Array(blocks) => {
-                                for blk in blocks {
-                                    stack.push(WorkItem::ContentBlock(blk));
-                                }
-                            }
-                            other => stack.push(WorkItem::Generic(other)),
-                        }
-                    }
-                    if let Some(parts) = obj.get("parts").and_then(Value::as_array) {
-                        for part in parts {
-                            stack.push(WorkItem::ContentBlock(part));
-                        }
-                    }
-                    if let Some(tool_calls) = obj.get("tool_calls").and_then(Value::as_array) {
-                        for tc in tool_calls {
-                            tokens = tokens.saturating_add(16);
-                            stack.push(WorkItem::Generic(tc));
-                        }
-                    }
-                }
-                _ => {}
-            },
-            WorkItem::ContentBlock(val) => match val {
-                Value::String(s) => {
-                    tokens = tokens.saturating_add(estimate_conservative_text_tokens(s));
-                }
-                Value::Object(obj) => {
-                    let blk_ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
-                    match blk_ty {
-                        "thinking" | "redacted_thinking" | "reasoning" => continue,
-                        "image" | "image_url" | "input_image" => {
-                            tokens = tokens.saturating_add(CONTEXT_ESTIMATOR_BINARY_MEDIA_TOKENS);
-                            continue;
-                        }
-                        "document" | "file" | "input_file" => {
-                            let is_text_doc = obj
-                                .get("source")
-                                .and_then(|s| s.get("type"))
-                                .and_then(Value::as_str)
-                                == Some("text");
-                            if is_text_doc {
-                                if let Some(text_data) = obj
-                                    .get("source")
-                                    .and_then(|s| s.get("data"))
-                                    .and_then(Value::as_str)
-                                {
-                                    tokens = tokens.saturating_add(
-                                        estimate_conservative_text_tokens(text_data),
-                                    );
-                                }
-                                for meta_k in ["title", "context"] {
-                                    if let Some(ms) = obj.get(meta_k).and_then(Value::as_str) {
-                                        tokens = tokens
-                                            .saturating_add(estimate_conservative_text_tokens(ms));
-                                    }
-                                }
-                            } else {
-                                tokens =
-                                    tokens.saturating_add(CONTEXT_ESTIMATOR_BINARY_MEDIA_TOKENS);
-                            }
-                            continue;
-                        }
-                        "text" | "input_text" | "output_text" => {
-                            if let Some(t) = obj.get("text").and_then(Value::as_str) {
-                                tokens =
-                                    tokens.saturating_add(estimate_conservative_text_tokens(t));
-                            }
-                            continue;
-                        }
-                        "tool_use" | "server_tool_use" | "mcp_tool_use" => {
-                            tokens = tokens.saturating_add(16);
-                            if let Some(name) = obj.get("name").and_then(Value::as_str) {
-                                tokens =
-                                    tokens.saturating_add(estimate_conservative_text_tokens(name));
-                            }
-                            if let Some(input) = obj.get("input") {
-                                stack.push(WorkItem::Generic(input));
-                            }
-                            continue;
-                        }
-                        "tool_result" => {
-                            tokens = tokens.saturating_add(12);
-                            if let Some(content) = obj.get("content") {
-                                match content {
-                                    Value::String(s) => {
-                                        tokens = tokens
-                                            .saturating_add(estimate_conservative_text_tokens(s));
-                                    }
-                                    Value::Array(inner) => {
-                                        for part in inner {
-                                            stack.push(WorkItem::ContentBlock(part));
-                                        }
-                                    }
-                                    other => stack.push(WorkItem::Generic(other)),
-                                }
-                            }
-                            continue;
-                        }
-                        ty if ty.ends_with("_tool_result") || ty == "advisor_redacted_result" => {
-                            tokens = tokens.saturating_add(12);
-                            if let Some(content) = obj.get("content") {
-                                stack.push(WorkItem::Generic(content));
-                            }
-                            continue;
-                        }
-                        _ => {
-                            // Gemini inlineData / fileData blocks
-                            if obj.contains_key("inlineData")
-                                || obj.contains_key("inline_data")
-                                || obj.contains_key("fileData")
-                                || obj.contains_key("file_data")
-                            {
-                                tokens =
-                                    tokens.saturating_add(CONTEXT_ESTIMATOR_BINARY_MEDIA_TOKENS);
-                                continue;
-                            }
-                            stack.push(WorkItem::Generic(val));
-                        }
-                    }
-                }
-                _ => {}
-            },
-            WorkItem::Generic(val) => match val {
-                Value::String(s) => {
-                    if is_data_uri_base64(s) {
-                        tokens = tokens.saturating_add(CONTEXT_ESTIMATOR_BINARY_MEDIA_TOKENS);
-                    } else {
-                        tokens = tokens.saturating_add(estimate_conservative_text_tokens(s));
-                    }
-                }
-                Value::Array(arr) => {
-                    for el in arr {
-                        stack.push(WorkItem::Generic(el));
-                    }
-                }
-                Value::Object(map) => {
-                    for (k, v) in map {
-                        if should_skip_context_key(k) {
-                            continue;
-                        }
-                        if is_binary_media_payload_key(k)
-                            && v.as_str().is_some_and(looks_like_base64_blob)
-                        {
-                            tokens = tokens.saturating_add(CONTEXT_ESTIMATOR_BINARY_MEDIA_TOKENS);
-                            continue;
-                        }
-                        tokens = tokens
-                            .saturating_add(estimate_conservative_text_tokens(k).saturating_add(1));
-                        stack.push(WorkItem::Generic(v));
-                    }
-                }
-                Value::Number(_) | Value::Bool(_) => {
-                    tokens = tokens.saturating_add(1);
-                }
-                Value::Null => {}
-            },
-        }
-    }
-
-    tokens
-}
+pub use crate::context_limit::DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS;
+#[cfg(test)]
+use crate::context_limit::{estimate_request_context_tokens, resolve_anthropic_max_context_tokens};
 
 pub(super) struct PreDispatchIngressState {
     pub(super) parsed_inbound: Arc<ParsedInbound>,
@@ -458,6 +81,7 @@ pub(super) struct PreDispatchIngressState {
     pub(super) gemini_ban_model: String,
     pub(super) gemini_ban_session_id: Option<CompactString>,
     pub(super) gemini_system_prefix_key: Option<(CompactString, CompactString)>,
+    pub(super) pending_context_baseline: Option<crate::context_limit::PendingContextBaseline>,
 }
 
 pub(super) enum PreDispatchIngressOutcome {
@@ -1801,32 +1425,74 @@ impl FailoverRunner {
             };
         let has_trailing_tool_results = trailing_tool_result_count > 0;
 
-        // Local pre-dispatch >1,000,000 token context length guard for Claude/Anthropic requests
-        // (runs BEFORE scheduling/upstream dispatch so >1M requests never burn account quota or
-        // trigger upstream 400s on Claude OAuth accounts).
-        if model_family == ModelFamily::Claude
-            && !panel_diagnostics
-            && !ctx.endpoint_kind.is_count_tokens()
-        {
-            let max_ctx_tokens = resolve_anthropic_max_context_tokens(&routing_snap.raw);
-            let fast_skip_bytes = max_ctx_tokens.saturating_mul(3) / 2;
-            if max_ctx_tokens > 0 && (ctx.raw_body.len() as u64) >= fast_skip_bytes {
-                let estimated = estimate_anthropic_context_tokens_conservative(
-                    inbound_body_json,
-                    max_ctx_tokens,
-                );
-                if estimated > max_ctx_tokens {
-                    let message = format!(
-                        "prompt is too long: estimated {estimated} tokens > {max_ctx_tokens} maximum"
+        // Local pre-dispatch per-model context-window guard across all protocols & model families.
+        // Runs BEFORE scheduling/slot acquisition/billing so oversized prompts never acquire a
+        // slot, trigger retries/failover/cooldowns/session bans, or burn upstream quota.
+        let mut pending_context_baseline = None;
+        if !panel_diagnostics && !ctx.endpoint_kind.is_count_tokens() {
+            let ctx_session_id = effective_pre_session_id
+                .as_deref()
+                .or(effective_client_session_id.as_deref())
+                .or(facts.session_key.as_deref());
+            let effective_ctx_model = codex_mapped_model
+                .as_deref()
+                .unwrap_or(facts.requested_model.as_str());
+            match crate::context_limit::evaluate_pre_dispatch_context_limit(
+                crate::context_limit::ContextLimitEvalInput {
+                    endpoint_kind: &ctx.endpoint_kind,
+                    family: model_family,
+                    raw_model: effective_ctx_model,
+                    headers: &ctx.headers,
+                    raw_body_len: ctx.raw_body.len(),
+                    body: eff_body,
+                    api_key_id: ctx.api_key.id.as_str(),
+                    session_id: ctx_session_id,
+                    previous_response_id: previous_id,
+                    track_response_id: inbound_proto == WireProtocol::OpenAiResponses,
+                    live_resolver: self.model_context_window.get().map(Arc::as_ref),
+                    routing_raw: &routing_snap.raw,
+                    usage_store: self.session_context_usage(),
+                    calibration_store: self.context_calibration(),
+                },
+            ) {
+                crate::context_limit::ContextLimitDecision::Allow { pending_baseline } => {
+                    pending_context_baseline = pending_baseline;
+                }
+                crate::context_limit::ContextLimitDecision::Reject(rej) => {
+                    let user_agent = ctx
+                        .headers
+                        .get(http::header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default();
+                    let (rendered, message) = crate::context_limit::render_context_limit_error(
+                        &ctx.endpoint_kind,
+                        facts.stream,
+                        user_agent,
+                        &rej,
                     );
-                    let err = CanonicalStreamError {
-                        code: CompactString::const_new("context_length_exceeded"),
-                        message: message.clone(),
-                        status: 400,
-                        retryable: false,
-                        is_context_length_exceeded: true,
-                    };
-                    let rendered = with_no_retry_header(write_error_as(inbound_proto, &err));
+                    let details_json = crate::context_limit::build_context_limit_error_details_json(
+                        &rej,
+                        ctx.raw_body.len(),
+                    );
+                    tracing::info!(
+                        request_id = %ctx.request_id,
+                        protocol = ctx.endpoint_kind.log_protocol(),
+                        model = %rej.canonical_model,
+                        decision_method = rej.decision_method,
+                        estimated_tokens = rej.reported_tokens,
+                        raw_estimated_tokens = rej.raw_estimated_tokens,
+                        calibrated_tokens = rej.calibrated_tokens,
+                        threshold_tokens = rej.threshold_tokens,
+                        max_context_tokens = rej.max_context_tokens,
+                        calibration_ready = rej.calibration_ready,
+                        calibration_factor = rej.calibration_factor,
+                        calibration_samples = rej.calibration_samples,
+                        calibration_small_samples = rej.calibration_small_samples,
+                        calibration_scope = rej.calibration_scope,
+                        calibration_min_raw_tokens = rej.calibration_min_raw_tokens,
+                        limit_source = rej.limit_source,
+                        "local pre-dispatch context limit guard rejected oversized request"
+                    );
                     self.record_inbound_gate_log(
                         ctx,
                         &facts,
@@ -1836,17 +1502,12 @@ impl FailoverRunner {
                         inbound_body_json,
                         &rendered,
                         UsageLogRow {
+                            via: Some("local_context_guard".to_owned()),
                             final_state: Some("context_length_exceeded".to_owned()),
                             error_code: Some("context_length_exceeded".to_owned()),
                             error_message: Some(message),
-                            error_details: Some(
-                                json!({
-                                    "estimated_tokens": estimated,
-                                    "max_context_tokens": max_ctx_tokens,
-                                    "raw_body_bytes": ctx.raw_body.len(),
-                                })
-                                .to_string(),
-                            ),
+                            attempt_count: Some(0),
+                            error_details: Some(details_json),
                             ..UsageLogRow::default()
                         },
                     );
@@ -1972,7 +1633,7 @@ impl FailoverRunner {
             // A shared prompt does not identify a returning session. In balanced
             // pools leave the caller's own v1 fallback intact for sticky migration.
             && self.engine().config_snapshot().get_vendor_pool(&origin_pool_id, model_family)
-                .is_some_and(|pool| pool.intra_tier_strategy.canonical() != scheduler_proto::IntraTierStrategy::Balanced)
+                .is_some_and(|pool| !pool.intra_tier_strategy.is_balanced())
         {
             gateway_proto::session_identity::static_system_prefix_affinity_key(eff_body).map(
                 |sys_fp| {
@@ -2086,6 +1747,7 @@ impl FailoverRunner {
                 gemini_ban_model,
                 gemini_ban_session_id,
                 gemini_system_prefix_key,
+                pending_context_baseline,
             },
         )))
     }
@@ -2307,9 +1969,37 @@ impl FailoverRunner {
             }
         };
         self.previous_responses().expand_and_finalize(&mut parsed);
-        let is_gemini_ct = model_family == ModelFamily::Gemini
-            || matches!(ctx.endpoint_kind, InboundEndpointKind::Gemini { .. });
-        let tokens = estimate_calibrated_flat_input_tokens(&parsed, is_gemini_ct);
+        let est_family = if model_family == ModelFamily::Gemini
+            || matches!(ctx.endpoint_kind, InboundEndpointKind::Gemini { .. })
+        {
+            gateway_proto::TokenEstimatorFamily::Gemini
+        } else if model_family == ModelFamily::Openai {
+            gateway_proto::TokenEstimatorFamily::OpenAi
+        } else {
+            gateway_proto::TokenEstimatorFamily::Claude
+        };
+        let raw_tokens =
+            gateway_proto::estimate_calibrated_flat_input_tokens_for_family(&parsed, est_family);
+        let routing_snap = self.fleet_store().routing();
+        let (canonical, large_min_raw) =
+            crate::context_limit::resolve_count_tokens_calibration_params(
+                model_family,
+                parsed.facts.requested_model.as_str(),
+                &ctx.headers,
+                self.model_context_window.get().map(Arc::as_ref),
+                &routing_snap.raw,
+            );
+        let cal = self.context_calibration().lookup_for_count_tokens(
+            canonical.as_str(),
+            ctx.api_key.id.as_str(),
+            raw_tokens,
+            large_min_raw,
+        );
+        let tokens = if cal.ready {
+            ((raw_tokens as f64) * cal.factor).round().max(1.0) as u64
+        } else {
+            raw_tokens
+        };
         let rendered = match ctx.endpoint_kind {
             InboundEndpointKind::AnthropicCountTokens => render_anthropic_count_tokens(tokens),
             InboundEndpointKind::OpenAiResponsesInputTokens => {
@@ -3295,46 +2985,38 @@ mod tests {
         );
 
         let limit = DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS;
+        let est =
+            |body: &Value| estimate_request_context_tokens(body, ModelFamily::Claude).raw_tokens;
 
-        // 1. Valid 200k and 900k ASCII prompts must NOT be false-rejected.
         let ok_200k = json!({
             "model": "claude-sonnet-5-5",
-            "messages": [{ "role": "user", "content": "a".repeat(800_000) }]
+            "messages": [{ "role": "user", "content": "hello world ".repeat(100_000) }]
         });
-        assert!(estimate_anthropic_context_tokens_conservative(&ok_200k, limit) <= limit);
+        assert!(est(&ok_200k) <= limit);
 
         let ok_900k = json!({
             "model": "claude-sonnet-5-5",
-            "messages": [{ "role": "user", "content": "b".repeat(3_600_000) }]
+            "messages": [{ "role": "user", "content": "The quick brown fox jumps over the lazy dog. ".repeat(85_000) }]
         });
-        let est_900k = estimate_anthropic_context_tokens_conservative(&ok_900k, limit);
+        let est_900k = est(&ok_900k);
         assert!(
-            (850_000..=limit).contains(&est_900k),
-            "900k ASCII prompt should estimate ~900k without false rejection, got {est_900k}"
+            est_900k <= limit && est_900k > 650_000,
+            "~900k English prompt should estimate near real count below limit, got {est_900k}"
         );
 
-        // 2. >1M ASCII prompt is rejected locally.
         let over_1m_ascii = json!({
             "model": "claude-sonnet-5-5",
-            "messages": [{ "role": "user", "content": "x".repeat(4_200_000) }]
+            "messages": [{ "role": "user", "content": "alpha beta gamma delta 12345 ".repeat(200_000) }]
         });
-        assert!(
-            estimate_anthropic_context_tokens_conservative(&over_1m_ascii, limit) > limit,
-            ">1M ASCII prompt must exceed 1,000,000 token threshold"
-        );
+        assert!(est(&over_1m_ascii) > limit);
 
-        // 3. >1M CJK prompt is rejected locally (each CJK char ~1 token, NOT bytes/4).
         let over_1m_cjk = json!({
             "model": "claude-sonnet-5-5",
-            "messages": [{ "role": "user", "content": "中".repeat(1_050_000) }]
+            "messages": [{ "role": "user", "content": "中文测试".repeat(250_000) }]
         });
-        assert!(
-            estimate_anthropic_context_tokens_conservative(&over_1m_cjk, limit) > limit,
-            ">1M CJK prompt must exceed 1,000,000 token threshold"
-        );
+        assert!(est(&over_1m_cjk) > limit);
 
-        // 4. Huge base64 PNG/PDF + large thinking/signature blobs do NOT cause false rejection!
-        let huge_base64 = "QUFB".repeat(2_000_000); // 8 MB base64 image (~2M bytes/4 if wrongly counted as text)
+        let huge_base64 = "QUFB".repeat(2_000_000);
         let huge_sig = "S".repeat(5_000_000);
         let media_and_thinking = json!({
             "model": "claude-opus-5-5",
@@ -3357,15 +3039,10 @@ mod tests {
                 }
             ]
         });
-        let est_media = estimate_anthropic_context_tokens_conservative(&media_and_thinking, limit);
-        assert!(
-            est_media < 10_000,
-            "base64 media + prior thinking/signatures must not inflate context estimate: {est_media}"
-        );
+        assert!(est(&media_and_thinking) < 10_000);
 
-        // 5. Large tool definitions + tool_result text combined over 1M triggers rejection.
-        let large_tool_desc = "t".repeat(2_200_000);
-        let large_tool_result = "r".repeat(2_200_000);
+        let large_tool_desc = "tool param spec 12345 ".repeat(140_000);
+        let large_tool_result = "result line ok 67890 ".repeat(140_000);
         let over_1m_tools = json!({
             "model": "claude-sonnet-5-5",
             "tools": [{
@@ -3379,22 +3056,14 @@ mod tests {
                 { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_1", "content": large_tool_result }] }
             ]
         });
-        assert!(
-            estimate_anthropic_context_tokens_conservative(&over_1m_tools, limit) > limit,
-            "combined tools + tool_result exceeding 1M must trigger guard"
-        );
+        assert!(est(&over_1m_tools) > limit);
 
-        // 6. Long whitespace-free strings in `instructions` / `tool_use.input` are NOT misclassified
-        //    as base64 blobs, while `data:*;base64,...` data URIs and `b64_json` fields ARE capped.
         let minified_over_1m = json!({
             "model": "claude-sonnet-5-5",
-            "instructions": "A".repeat(4_200_000),
+            "instructions": "a1b2c3d4e5f6g7h8".repeat(120_000),
             "messages": [{ "role": "user", "content": "ok" }]
         });
-        assert!(
-            estimate_anthropic_context_tokens_conservative(&minified_over_1m, limit) > limit,
-            "whitespace-free instructions over 1M must not bypass guard as base64"
-        );
+        assert!(est(&minified_over_1m) > limit);
         let mime_wrapped_b64 = format!("{}\r\n", "QUFB".repeat(19)).repeat(80_000);
         let data_uri_media = json!({
             "model": "claude-sonnet-5-5",
@@ -3413,7 +3082,7 @@ mod tests {
             }]
         });
         assert!(
-            estimate_anthropic_context_tokens_conservative(&data_uri_media, limit) < 10_000,
+            est(&data_uri_media) < 10_000,
             "data URI, b64_json, and MIME-wrapped base64 must be capped as fixed media tokens"
         );
     }

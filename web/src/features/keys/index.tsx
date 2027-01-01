@@ -82,6 +82,7 @@ import { ICON, KeyPlatformIcon, RowIcon } from './key-icons'
 import type { KeyDraft } from './key-payload'
 import { KeyRevealDialog, type RevealedKey } from './key-reveal-dialog'
 import { KEY_PLATFORM_LABELS, keyScopeView } from './key-scope'
+import { QuotaReminder } from './quota-reconciliation'
 
 const KeyStatsDialog = lazy(() =>
   import('./key-stats-dialog').then((m) => ({ default: m.KeyStatsDialog }))
@@ -523,6 +524,7 @@ export function KeysPage({
           }
         >
           <KeyStatsDialog
+            isAdmin={isAdmin}
             item={keys.find((k) => k.id === statsId) || null}
             vms={vmItems}
             vmsLoading={Boolean(statsId) && vms.isPending && !vms.data}
@@ -628,6 +630,7 @@ export function KeysPage({
       description={KEYS_DESCRIPTION}
       extra={
         <>
+          {isAdmin && <QuotaReminder onDemand />}
           {isAdmin ? (
             <Button
               variant='outline'

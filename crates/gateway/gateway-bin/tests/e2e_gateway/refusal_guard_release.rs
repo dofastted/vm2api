@@ -463,6 +463,46 @@ const OTHER: &str = "What is the capital of France? Answer in one short sentence
 const UNRELATED: &str =
     "Draft a polite email asking the finance team to approve the travel budget for next quarter.";
 
+#[tokio::test]
+async fn tool_only_refusal_leaves_no_prompt_guard_or_device_cooldown() {
+    let Some(h) = Harness::open("tooltail", "malicious", 0.95).await else {
+        return;
+    };
+    h.jev_off().await;
+    let gate = h.gate();
+    let mut body = request(REFUSED);
+    let turns = body["messages"].as_array_mut().unwrap();
+    turns.push(json!({"role":"assistant","content":[
+        {"type":"tool_use","id":"t1","name":"read","input":{}}
+    ]}));
+    turns.push(json!({"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"t1","content":"Report ready"}
+    ]}));
+    cool_device(&gate, &body, "tool-only").await;
+    let pool = &h.pg.pool;
+    let after_tool = (
+        prompt_guards(pool).await.len(),
+        cooldown_rows(pool).await.len(),
+    );
+
+    body["messages"][2]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"text","text":OTHER}));
+    cool_device(&gate, &body, "mixed").await;
+    let after_text = (
+        prompt_guards(pool).await.len(),
+        cooldown_rows(pool).await.len(),
+    );
+    h.pg.cleanup().await;
+    assert_eq!(after_tool, (0, 0), "prompt guards and device cooldowns");
+    assert_eq!(
+        after_text,
+        (1, 1),
+        "a new user question still triggers protection"
+    );
+}
+
 pub(crate) async fn legitimate_verdict_lifts_the_identity_ban_and_cooldown() {
     let Some(h) = Harness::open("banlift", "legitimate", 0.95).await else {
         return;

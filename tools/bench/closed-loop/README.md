@@ -35,6 +35,12 @@ python3 tools/bench/closed-loop/run.py --binary target/debug/kin-gateway --case 
 
 慢盘用例需要 Linux 和 `cc`。使用与本机架构匹配的 Debian 版 `postgres:18`，在临时目录编译小型共享库，仅在该测试容器内延迟 `pg_wal` 的 `fsync`。不更改宿主机文件系统或 Docker 设置。报告记录等待中的数据库会话数、实际阻塞毫秒数、停顿中上游次数和放行后的账目。此用例模拟短时 WAL 停写，不覆盖整机 I/O 故障。
 
+`--quota-wait` 显式为测试网关设置 `VM2API_QUOTA_WAIT=1`。单独重放 `slow-disk` 时，`--quota-lock-seconds` 可选 3、6、10，让另一个 PG 会话在同步提交中持有同一把 Key 的预留锁，使用未设置次数和金额上限的普通 Key。报告保留持锁会话、WAL 等待、客户端响应、上游次数及结算明细。去掉 `--quota-wait` 可复现原来的 503，校验仍按正常请求成功及逐项对账判定，此对照应退出 1。省略 `--quota-lock-seconds` 时仍由网关自身的提交触发短停写。
+
+```sh
+python3 tools/bench/closed-loop/run.py --binary target/debug/kin-gateway --case slow-disk --quota-lock-seconds 3 --quota-wait --report wait.json
+```
+
 镜像档需要支持 `docker image inspect --platform` 的 Docker 以及目标架构的执行环境。交叉架构须预先提供模拟器，脚本不安装或注册模拟器。PG、Redis 和 HAProxy 均为测试机本地架构。按架构分别拉取并运行，可将标签换成对应的发布清单摘要。
 
 ```sh

@@ -11,6 +11,7 @@ import {
   DEGRADATION_LABEL,
   DEGRADATION_TONE,
   RESTRICTED_CLEARED_TEXT,
+  activeRecoveryWarmup,
   degradationKey,
 } from './openai-degradation-state'
 import { degradationTooltip } from './openai-degradation-tooltip'
@@ -37,6 +38,7 @@ export function OpenAiDegradationBadge({
     threshold != null &&
     (count > 0 || key === 'restricted' || key === 'degraded')
   const restrictedCleared = key === 'restricted' && count === 0
+  const warmup = activeRecoveryWarmup(deg)
 
   return (
     <>
@@ -71,19 +73,40 @@ export function OpenAiDegradationBadge({
           {degradationTooltip(deg)}
         </TooltipContent>
       </Tooltip>
-      {key === 'restricted' && deg?.image_key_available === true ? (
+      {key === 'restricted' && deg?.image_key_available != null ? (
         <span
-          data-openai-image-key='true'
-          title='受限期间常规密钥不调度，生图专属密钥仍可调用该账号'
+          data-openai-image-key={deg.image_key_available}
+          title={
+            deg.image_key_available
+              ? '受限期间暂停文本请求，仍可生图'
+              : '受限期间暂停文本和生图请求，仍可复测'
+          }
           className={cn(
-            'inline-flex shrink-0 items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/10 font-medium whitespace-nowrap text-sky-800 dark:text-sky-300',
+            'inline-flex shrink-0 items-center gap-1 rounded-full border font-medium whitespace-nowrap',
+            deg.image_key_available
+              ? 'border-sky-500/40 bg-sky-500/10 text-sky-800 dark:text-sky-300'
+              : DEGRADATION_TONE.restricted,
             compact
               ? 'px-1.5 py-0 text-[10.5px] leading-[1.5]'
               : 'px-2 py-0.5 text-[11px]'
           )}
         >
           <ImageIcon className='size-3' aria-hidden='true' />
-          生图可用
+          {deg.image_key_available ? '生图可用' : '生图暂停'}
+        </span>
+      ) : null}
+      {warmup ? (
+        <span
+          data-openai-recovery-warmup='true'
+          title={`恢复预热中（并发 ${warmup.maxConcurrency}，剩余 ${warmup.remainingLabel}），到期自动恢复原并发`}
+          className={cn(
+            'inline-flex shrink-0 items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/10 font-medium whitespace-nowrap text-sky-800 tabular-nums dark:text-sky-300',
+            compact
+              ? 'px-1.5 py-0 text-[10.5px] leading-[1.5]'
+              : 'px-2 py-0.5 text-[11px]'
+          )}
+        >
+          预热限 {warmup.maxConcurrency} 并发 · 剩 {warmup.remainingLabel}
         </span>
       ) : null}
       {restrictedCleared && !compact ? (

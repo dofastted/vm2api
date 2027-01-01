@@ -25,9 +25,10 @@ use super::builtins::JevBuiltins;
 use super::cache::{CacheConfig, KeyDigest, LaneCaches, Source, Storage, VerdictCache};
 pub use super::config::split_key_line;
 use super::config::{
-    JevConfig, POLICY_NOUL_BAND, SAFE_JEV_MAX_QUESTIONS, SAFE_JEV_PROVIDER, decision_url,
-    is_safe_jev_url, is_safe_jev_verdict_url, provider_profiles_from_normalized, questions_for,
-    questions_value, target_matches_provider,
+    JevConfig, POLICY_NOUL_BAND, SAFE_JEV_DEFAULT_BASE_URL, SAFE_JEV_DEFAULT_MODEL,
+    SAFE_JEV_MAX_QUESTIONS, SAFE_JEV_PROVIDER, decision_url, is_safe_jev_url,
+    is_safe_jev_verdict_url, provider_profiles_from_normalized, questions_for, questions_value,
+    target_matches_provider,
 };
 use super::fallback::{JevFallbackConfig, run_openai_fallback};
 use super::health::{ErrorClass, JudgeHealth, JudgeTarget};
@@ -44,6 +45,8 @@ use crate::document::{
 use crate::js::is_true;
 use crate::prepare::{PrepareOptions, PreparedText, prepare_intercept_text};
 use crate::sensitive::population::{ScanSource, population_egress_scan};
+
+mod recovery;
 
 // ------------------------------------------------------------------------------------- abort
 
@@ -237,17 +240,44 @@ pub fn jev_targets(api_keys: &[JsString], base_url: &[u16]) -> Vec<Target> {
     out
 }
 
-/// Provider-scoped targets: when `provider == "safe_jev"`, only Safe-JEV (`jevtest.tersemind.cn`)
-/// targets are returned; for any other provider, Safe-JEV targets are excluded.
 pub fn jev_targets_for_provider(
     provider: &str,
     api_keys: &[JsString],
     base_url: &[u16],
 ) -> Vec<Target> {
+    if provider == SAFE_JEV_PROVIDER {
+        return Vec::new();
+    }
     jev_targets(api_keys, base_url)
         .into_iter()
         .filter(|t| target_matches_provider(provider, &lossy(&t.url)))
         .collect()
+}
+
+pub fn jev_targets_for_config(
+    config: &JevConfig,
+    builtin_safe_jev_key: Option<&str>,
+) -> Vec<Target> {
+    if config.provider == SAFE_JEV_PROVIDER {
+        if !config.safe_jev.has_valid_consent() {
+            return Vec::new();
+        }
+        let Some(key) = builtin_safe_jev_key
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        else {
+            return Vec::new();
+        };
+        let url = decision_url(&w(SAFE_JEV_DEFAULT_BASE_URL));
+        if url.is_empty() {
+            return Vec::new();
+        }
+        return vec![Target {
+            url,
+            api_key: w(key),
+        }];
+    }
+    jev_targets_for_provider(config.provider, &config.api_keys, &config.base_url)
 }
 
 /// Resolve saved API keys whose target `decision_url` exactly matches `base_url`.
@@ -260,6 +290,10 @@ pub fn saved_keys_for_base_url(
     provider: Option<&str>,
     base_url: &str,
 ) -> Vec<String> {
+    let req_provider = provider.map(str::trim).filter(|p| !p.is_empty());
+    if req_provider == Some(SAFE_JEV_PROVIDER) || is_safe_jev_url(base_url) {
+        return Vec::new();
+    }
     let want_decision = decision_url(&w(base_url));
     if want_decision.is_empty() {
         return Vec::new();
@@ -276,7 +310,6 @@ pub fn saved_keys_for_base_url(
             }
         }
     };
-    let req_provider = provider.map(str::trim).filter(|p| !p.is_empty());
     if let Some(pid) = req_provider {
         if cfg.provider == pid {
             collect(jev_targets_for_provider(
@@ -362,6 +395,7 @@ pub struct JevClient {
     caches: LaneCaches<Shared>,
     state: Arc<State>,
     feedback: Arc<SafeJevFeedbackService>,
+    recovery: parking_lot::Mutex<Option<recovery::Worker>>,
     opts: ClientOptions,
 }
 
@@ -417,6 +451,7 @@ impl JevClient {
                 transport,
             }),
             feedback: Arc::new(SafeJevFeedbackService::new()),
+            recovery: parking_lot::Mutex::default(),
             opts,
         }
     }
@@ -441,15 +476,16 @@ impl JevClient {
         &self.caches
     }
 
-    /// Install a normalized config. Explicit key edits re-arm only newly configured targets.
     pub fn configure(&self, config: &JevConfig, api_keys_changed: bool) {
-        let health: Vec<JudgeTarget> =
-            jev_targets_for_provider(config.provider, &config.api_keys, &config.base_url)
-                .iter()
-                .map(Target::health_target)
-                .collect();
-        self.state.health.configure(&health, api_keys_changed);
-        self.feedback.configure(config);
+        let builtin_key = self.builtins.safe_jev_builtin_api_key.as_deref();
+        let health: Vec<JudgeTarget> = jev_targets_for_config(config, builtin_key)
+            .iter()
+            .map(Target::health_target)
+            .collect();
+        self.configure_recovery(config, &health, api_keys_changed);
+        let has_builtin = builtin_key.is_some_and(|k| !k.trim().is_empty());
+        self.feedback
+            .configure_with_builtin_key(config, has_builtin);
     }
 
     /// `resumeJevKeys(config, fingerprint)`: clear the pauses of `config`'s targets (all, or those
@@ -600,20 +636,17 @@ impl JevClient {
             Some(d) => truthy(d, "source_text_truncated") || truthy(d, "tool_evidence_truncated"),
             None => document.len() < prepared.len(),
         };
-        let model = config.resolved_model();
+        let model = if config.provider == SAFE_JEV_PROVIDER {
+            w(SAFE_JEV_DEFAULT_MODEL)
+        } else {
+            config.resolved_model()
+        };
         let mut asked = questions_for(
             b,
             &config.questions,
             Some(&Value::String(config.safety_instruction.clone())),
         );
-        // Safe-JEV `/v1/systemone` accepts 1..=16 questions. Cap only when Safe-JEV is selected
-        // while preserving `tool_evidence` when required; other providers stay untouched.
-        let targets_include_safe_jev = config.provider == SAFE_JEV_PROVIDER
-            && (is_safe_jev_url(&lossy(&config.base_url))
-                || jev_targets_for_provider(config.provider, &config.api_keys, &config.base_url)
-                    .iter()
-                    .any(|t| is_safe_jev_url(&lossy(&t.url))));
-        if targets_include_safe_jev && asked.len() > SAFE_JEV_MAX_QUESTIONS {
+        if config.provider == SAFE_JEV_PROVIDER && asked.len() > SAFE_JEV_MAX_QUESTIONS {
             let tool_ev = asked
                 .iter()
                 .position(|(id, _)| vm2_jscompat::string::eq_str(id, "tool_evidence"))
@@ -743,6 +776,12 @@ impl JevClient {
             v
         };
         let unavailable_verdict = |detail: &[u16], aborted: bool| {
+            if config.fail_open && !aborted && !opts.observation_only {
+                self.state
+                    .health
+                    .fail_open_count
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             finish(
                 Verdict::unavailable(config.fail_open, detail),
                 &[],
@@ -751,7 +790,20 @@ impl JevClient {
                 true,
             )
         };
-        if !config.enabled || config.base_url.is_empty() {
+        if !config.enabled {
+            return finish(Verdict::pass("skip"), &[], false, None, false);
+        }
+        if config.provider == SAFE_JEV_PROVIDER {
+            if !config.safe_jev.has_valid_consent() {
+                return unavailable_verdict(&w("Safe-JEV 条款已更新，请重新确认"), opts.aborted());
+            }
+            if b.safe_jev_builtin_api_key
+                .as_deref()
+                .is_none_or(|k| k.trim().is_empty())
+            {
+                return unavailable_verdict(&w("当前版本未内置 Safe-JEV 密钥"), opts.aborted());
+            }
+        } else if config.base_url.is_empty() {
             return finish(Verdict::pass("skip"), &[], false, None, false);
         }
         let tool_evidence_len = source_doc
@@ -777,7 +829,11 @@ impl JevClient {
         if document.is_empty() {
             return finish(Verdict::pass("skip"), &[], false, None, false);
         }
-        let url = decision_url(&config.base_url);
+        let url = if config.provider == SAFE_JEV_PROVIDER {
+            decision_url(&w(SAFE_JEV_DEFAULT_BASE_URL))
+        } else {
+            decision_url(&config.base_url)
+        };
         if url.is_empty() {
             return finish(Verdict::pass("skip"), &[], false, None, false);
         }
@@ -839,7 +895,7 @@ impl JevClient {
                 ),
             };
         }
-        let all = jev_targets_for_provider(config.provider, &config.api_keys, &config.base_url);
+        let all = jev_targets_for_config(&config, b.safe_jev_builtin_api_key.as_deref());
         if all.is_empty() {
             return finish(Verdict::pass("skip"), &[], false, None, false);
         }
@@ -1039,6 +1095,7 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
         };
         let mut result: Option<Shared> = None;
         let mut health: Option<Result<(), ErrorClass>> = None;
+        let mut retry_after = None;
         match sent {
             None => result = Some(unavailable(Vec::new())),
             Some(Err(failure)) => {
@@ -1080,15 +1137,28 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
                         super::http::JudgeReply::Status {
                             status: 400,
                             outcome,
+                            ..
                         } if outcome == super::http::MAX_TOKENS_EXCEEDED
                             || plan.typesafe_long_context =>
                         {
                             // Record the attempt, but do not try another target with the same input.
                             result = Some(Shared::ReviewIncomplete);
                         }
-                        super::http::JudgeReply::Status { status, .. } => {
+                        super::http::JudgeReply::Status {
+                            status,
+                            retry_after_ms,
+                            ..
+                        } => {
+                            retry_after = retry_after_ms;
                             health = Some(Err(ErrorClass::Http(status)));
-                            if !ErrorClass::Http(status).retires() {
+                            let safe_jev_auth =
+                                plan.provider == SAFE_JEV_PROVIDER && matches!(status, 401 | 403);
+                            if safe_jev_auth {
+                                skip_url.push(target.url.clone());
+                                if http.is_empty() {
+                                    http = w("Safe-JEV 内置密钥已失效，请升级版本");
+                                }
+                            } else if !ErrorClass::Http(status).retires() {
                                 skip_url.push(target.url.clone());
                                 if http.is_empty() {
                                     http = match status {
@@ -1157,17 +1227,19 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
         // success, on the client's clock.
         let now_ms = state.clock.now_ms();
         match health {
-            Some(Ok(())) => {
-                state
-                    .health
-                    .record_success_at(&health_target, started.elapsed(), now_ms)
-            }
-            Some(Err(class)) => state.health.record_failure_at(
+            Some(Ok(())) => state.health.record_decision(
+                &health_target,
+                started.elapsed(),
+                now_ms,
+                plan.observation_only,
+            ),
+            Some(Err(class)) => state.health.record_error(
                 &health_target,
                 class,
                 started.elapsed(),
                 plan.observation_only,
                 now_ms,
+                retry_after,
             ),
             None => {}
         }
@@ -1226,14 +1298,19 @@ fn paused_detail(state: &State, all: &[Target]) -> JsString {
         return Vec::new();
     }
     let now_ms = state.clock.now_ms();
+    let is_safe_jev = all.iter().any(|t| is_safe_jev_verdict_url(&lossy(&t.url)));
     let statuses: Vec<u16> = all
         .iter()
         .filter_map(|t| state.health.retired_status_at(&t.health_target(), now_ms))
         .collect();
-    if statuses.iter().any(|s| *s != 401) {
+    if statuses.iter().any(|s| !matches!(*s, 401 | 403)) {
         w("上游限流，冷却中")
     } else if !statuses.is_empty() {
-        w("密钥失效")
+        if is_safe_jev {
+            w("Safe-JEV 内置密钥已失效，请升级版本")
+        } else {
+            w("密钥失效")
+        }
     } else {
         w("服务暂不可用")
     }

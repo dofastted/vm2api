@@ -187,6 +187,24 @@ pub fn sync_slot_identity_timezone_and_preset(
         );
         let _ = write_file_atomic_mode_644(&preset_path, next_raw.as_bytes());
     }
+    // Mirror the slot preset into macOS ClaudeCode managed-settings path when this is a macOS slot.
+    if super::computer::slot_computer_os(vm, None) == "macos"
+        && Path::new(&jspath::join(&[&comp, "macos_persona.json"])).is_file()
+    {
+        let mac_dir = jspath::join(&[
+            &comp,
+            "system",
+            "Library",
+            "Application Support",
+            "ClaudeCode",
+            "managed-settings.d",
+        ]);
+        let mac_path = jspath::join(&[&mac_dir, "10-slot-preset.json"]);
+        if fs::read(&mac_path).ok().as_deref() != Some(next_raw.as_bytes()) {
+            let _ = super::mkdir_p_755(&mac_dir);
+            let _ = write_file_atomic_mode_644(&mac_path, next_raw.as_bytes());
+        }
+    }
     let zoneinfo = opts
         .zoneinfo_root
         .clone()
@@ -556,6 +574,17 @@ mod runtime_etc_tests {
                 .unwrap()
                 .contains("Asia/Tokyo")
         );
+
+        // A macOS slot with macos_persona.json mirrors the preset into system/Library/... too.
+        let mac_vm = JsValue::Object(
+            JsObject::new()
+                .with("id", "vm-07")
+                .with("target_computer_os", "macos")
+                .with("timezone", "Asia/Tokyo")
+                .with("locale", "ja_JP.UTF-8"),
+        );
+        sync_slot_identity_timezone_and_preset(&root_s, &mac_vm, &opts);
+        assert_eq!(fs::read(&lib).unwrap(), fs::read(&etc).unwrap());
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -11,9 +11,9 @@ import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { StatusMark } from '@/components/status-mark'
-import { Switch } from '@/components/ui/switch'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import type { CommitResult } from '@/features/vm/credential-panel'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
@@ -105,7 +105,8 @@ export function SiwcPanel({
 
   const generate = useMutation({
     meta: { vmWrite: true },
-    mutationFn: () => generateSiwcLink(vm.id, agentName),
+    mutationFn: () =>
+      generateSiwcLink(vm.id, agentName, vm.proxy_id || vm.proxy?.id),
     onSuccess: (next) => {
       setLink(next)
       setCallback('')
@@ -203,7 +204,8 @@ export function SiwcPanel({
       <SiwcTermsGate compact>
         <div className='space-y-3'>
           <p className='text-xs text-muted-foreground'>
-            用 ChatGPT 账号登录并保存授权。登录完成后，管理员还需打开 SIWC 推理号池开关。
+            用 ChatGPT 账号登录并保存授权。登录完成后，管理员还需打开 SIWC
+            推理号池开关。
           </p>
           <div className='space-y-1'>
             <Label htmlFor='siwc-agent-name'>应用名</Label>

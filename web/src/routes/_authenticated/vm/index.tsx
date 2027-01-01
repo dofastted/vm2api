@@ -1,7 +1,8 @@
-import { lazy, Suspense } from 'react'
+import { Suspense } from 'react'
 import { createFileRoute, getRouteApi } from '@tanstack/react-router'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { meQueryOptions } from '@/features/auth/queries'
+import { MobileVmPage } from '@/features/mobile/route-pages'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { VmListPage } from '@/features/vm/list-page'
 import { VmListSkeleton } from '@/features/vm/list-skeleton'
@@ -9,12 +10,6 @@ import { vmsListQueryOptions } from '@/features/vm/queries'
 import { parsePlatform, type VmPlatform } from '@/features/vm/vm-platform'
 
 const vmRoute = getRouteApi('/_authenticated/vm/')
-
-const MobileVmPage = lazy(() =>
-  import('@/features/mobile/vm-page').then((m) => ({
-    default: m.MobileVmPage,
-  }))
-)
 
 function VmListRoute() {
   const { platform } = vmRoute.useSearch()

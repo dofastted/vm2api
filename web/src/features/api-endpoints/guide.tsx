@@ -49,7 +49,6 @@ import {
   type Protocol,
   protocolOf,
   PROTOCOLS,
-  selectableProxies,
 } from './channel-model'
 import { type Failure, type FailKind, FAILS, sentence } from './failures'
 import {
@@ -822,7 +821,6 @@ export function ChannelGuide({
                             { proxy_id: form.proxy_id },
                             proxies
                           )}
-                          proxies={selectableProxies(proxies)}
                           onChange={(proxy_id) => change({ proxy_id })}
                         />
                       </Field>

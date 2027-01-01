@@ -80,10 +80,13 @@ const PACKAGE_SECRET_KEYS: &[&str] = &[
 
 const VM_CREATE_ALLOWED: &[&str] = &[
     "computer_os",
+    "computer_arch",
     "computer_source",
     "computer_db_id",
     "computer_spec_id",
     "node_id",
+    "machine_profile_mode",
+    "enable_3os",
     "machine_profile_opt_in",
     "proxy_cli_enabled",
     "desktop",
@@ -1298,6 +1301,18 @@ enum MatchedRoute {
         any_of_scopes: &'static [&'static str],
         panel_path: String,
     },
+}
+
+impl MatchedRoute {
+    fn has_canonical_path(&self) -> bool {
+        match self {
+            Self::Ping => true,
+            Self::Delegate { panel_path, .. } | Self::DelegateAnyScope { panel_path, .. } => {
+                vm2_panel::origin::parse_request_url(panel_path, None)
+                    .is_some_and(|(path, _)| path == *panel_path)
+            }
+        }
+    }
 }
 
 fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<MatchedRoute> {
@@ -3306,22 +3321,24 @@ impl IntegrationRuntime {
 
     pub async fn dispatch(&self, req: Request<Body>) -> Response {
         let budget = ListBudget::new(&WIRE_POOL);
-        let route = match_integration_route(req.method(), req.uri().path()).or_else(|| {
-            let rest = req.uri().path().strip_prefix("/api/integration/v1/")?;
-            let segs = rest.split('/').collect::<Vec<_>>();
-            let route = self.extension.as_ref()?.match_route(req.method(), &segs)?;
-            if !route.panel_path.starts_with("/api/panel/") || route.scopes.is_empty() {
-                return None;
-            }
-            Some(MatchedRoute::Delegate {
-                scopes: route.scopes,
-                panel_path: route.panel_path,
-                require_proxy_write_when_inline: false,
-                unwrap_item: false,
-                sanitizer: route.sanitizer,
-                projector: None,
+        let route = match_integration_route(req.method(), req.uri().path())
+            .or_else(|| {
+                let rest = req.uri().path().strip_prefix("/api/integration/v1/")?;
+                let segs = rest.split('/').collect::<Vec<_>>();
+                let route = self.extension.as_ref()?.match_route(req.method(), &segs)?;
+                if !route.panel_path.starts_with("/api/panel/") || route.scopes.is_empty() {
+                    return None;
+                }
+                Some(MatchedRoute::Delegate {
+                    scopes: route.scopes,
+                    panel_path: route.panel_path,
+                    require_proxy_write_when_inline: false,
+                    unwrap_item: false,
+                    sanitizer: route.sanitizer,
+                    projector: None,
+                })
             })
-        });
+            .filter(MatchedRoute::has_canonical_path);
         if req.method() == HttpMethod::GET
             && matches!(&route, Some(MatchedRoute::Delegate {panel_path, ..}) if CACHED_LIST_PATHS.contains(&panel_path.as_str()))
         {
@@ -3593,14 +3610,14 @@ impl IntegrationRuntime {
                         Some(BodySanitizer::VmCreate) => {
                             let mut picked = pick_allowed(&parsed, VM_CREATE_ALLOWED, extra);
                             if let Some(obj) = picked.as_object_mut() {
-                                if let Some(coerced) = obj
+                                if let Some(norm) = obj
                                     .get("computer_os")
                                     .and_then(Value::as_str)
                                     .and_then(|s| {
-                                        vm2_slot::machine_spec::coerce_legacy_computer_os(Some(s))
+                                        vm2_slot::machine_spec::normalize_computer_os(Some(s))
                                     })
                                 {
-                                    obj.insert("computer_os".into(), Value::String(coerced.into()));
+                                    obj.insert("computer_os".into(), Value::String(norm.into()));
                                 }
                             }
                             picked

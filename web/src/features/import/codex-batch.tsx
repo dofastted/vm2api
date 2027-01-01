@@ -1,10 +1,8 @@
-import { useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { Link, useBlocker } from '@tanstack/react-router'
+import { useBlocker } from '@tanstack/react-router'
 import type { StatusTone } from '@/types/status'
-import { Copy, ExternalLink } from 'lucide-react'
 import { toast } from 'sonner'
-import { copyText } from '@/lib/clipboard'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -20,27 +18,42 @@ import { Textarea } from '@/components/ui/textarea'
 import { Segmented } from '@/components/choice-tiles'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StatusMark } from '@/components/status-mark'
-import { PROXY_RANDOM, type BatchProxyChoice } from './batch-proxy'
+import {
+  BatchResults,
+  BatchRepair,
+  BatchSteps,
+  BatchSetup,
+  BatchSettings,
+} from './batch-flow'
+import {
+  currentBatchProxy,
+  PROXY_RANDOM,
+  type BatchProxyChoice,
+} from './batch-proxy'
 import {
   BatchApplyAllProxyBar,
-  BatchProxyPoolBanner,
   BatchProxySelect,
   useBatchProxyOptions,
   type BatchProxyOptionsState,
 } from './batch-proxy-select'
+import type { BatchSpec } from './batch-slot'
 import {
   CODEX_BATCH_MAX,
   leftoverRows,
   previewCodexAccounts,
   previewItemKey,
   previewItemLabel,
+  reconcileCodexBatch,
+  regenerateCodexLinks,
+  resetCodexProxy,
+  forgetUnknownCodexRow,
   removeLeftovers,
   retryRow,
   retryRowWithFile,
   setRowProxyChoice,
   startFileBatch,
   startOauthBatch,
-  submitCallbacks,
+  submitBatchCallbacks,
   useCodexBatch,
   type BatchRow,
   type CodexPreview,
@@ -48,8 +61,8 @@ import {
 } from './codex-batch-store'
 
 const METHODS = [
-  { value: 'oauth', label: 'OAuth 授权', Panel: OauthPanel },
-  { value: 'file', label: '账号文件 / 粘贴 JSON', Panel: FilePanel },
+  { value: 'oauth', label: 'OAuth 授权' },
+  { value: 'file', label: '账号文件 / 粘贴 JSON' },
 ] as const
 
 const tone = (cls: StatusTone['cls'], text: string): StatusTone => ({
@@ -57,14 +70,6 @@ const tone = (cls: StatusTone['cls'], text: string): StatusTone => ({
   cls,
   text,
 })
-
-const ROW_TONE = {
-  running: tone('caution', '进行中'),
-  waiting: tone('none', '待登录'),
-  done: tone('ok', '成功'),
-  skipped: tone('off', '跳过'),
-  failed: tone('bad', '失败'),
-}
 
 const PREVIEW_TONE = {
   ready: tone('ok', '可导入'),
@@ -81,39 +86,6 @@ const readFiles = (files: FileList): Promise<CodexSource[]> =>
     }))
   )
 
-async function copyLinks(urls: string[]) {
-  if (await copyText(urls.join('\n'))) {
-    toast.success(urls.length > 1 ? `已复制 ${urls.length} 条链接` : '已复制')
-  } else {
-    toast.error('复制失败')
-  }
-}
-
-function Step({
-  n,
-  title,
-  children,
-}: {
-  n: number
-  title: string
-  children: ReactNode
-}) {
-  return (
-    <section
-      aria-label={`步骤 ${n}：${title}`}
-      className='space-y-3 rounded-lg border border-border/80 bg-card/50 p-3 sm:p-4'
-    >
-      <div className='flex items-center gap-2'>
-        <span className='inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-xs font-semibold text-primary tabular-nums max-md:text-foreground'>
-          {n}
-        </span>
-        <h3 className='text-sm font-semibold'>{title}</h3>
-      </div>
-      {children}
-    </section>
-  )
-}
-
 function ErrorText({ error }: { error: Error | null }) {
   return error ? (
     <p role='alert' className='text-sm text-destructive'>
@@ -126,152 +98,84 @@ export function CodexBatch() {
   const proxyState = useBatchProxyOptions()
   const [method, setMethod] =
     useState<(typeof METHODS)[number]['value']>('oauth')
-  const { Panel } = METHODS.find((m) => m.value === method) ?? METHODS[0]
+  const client = useQueryClient()
+  const [adding, setAdding] = useState(false)
   const rows = useCodexBatch((state) => state.rows)
+  useEffect(() => {
+    void reconcileCodexBatch()
+  }, [])
   useBlocker({
-    enableBeforeUnload: () => rows.some((row) => row.status === 'waiting'),
+    enableBeforeUnload: () =>
+      rows.some((r) => r.status === 'waiting' || r.status === 'running'),
     shouldBlockFn: () => false,
   })
+  const showSetup = !rows.length || adding
   return (
-    <div className='space-y-4'>
-      <Step n={1} title='上号方式与代理池'>
-        <Segmented
-          label='上号方式'
-          value={method}
-          onChange={setMethod}
-          options={METHODS.map(({ value, label }) => ({ value, label }))}
+    <div className='max-w-4xl space-y-3'>
+      {showSetup ? (
+        <>
+          <BatchSteps step={method === 'file' ? 1 : 2} />
+          <Segmented
+            label='上号方式'
+            value={method}
+            onChange={setMethod}
+            options={[...METHODS]}
+          />
+          {method === 'oauth' ? (
+            <BatchSetup
+              kind='codex'
+              max={CODEX_BATCH_MAX}
+              proxyState={proxyState}
+              onStart={async (choices, spec) => {
+                await startOauthBatch(client, choices, spec)
+                setAdding(false)
+              }}
+            />
+          ) : (
+            <FilePanel
+              proxyState={proxyState}
+              onAdded={() => setAdding(false)}
+            />
+          )}
+          {rows.length ? (
+            <Button variant='outline' onClick={() => setAdding(false)}>
+              返回当前批次
+            </Button>
+          ) : null}
+        </>
+      ) : (
+        <Results
+          rows={rows}
+          proxyState={proxyState}
+          onAdd={() => setAdding(true)}
         />
-        <BatchProxyPoolBanner state={proxyState} />
-      </Step>
-      <Step n={2} title='添加账号与逐个选代理'>
-        <Panel proxyState={proxyState} />
-      </Step>
-      {rows.length ? <Results rows={rows} proxyState={proxyState} /> : null}
+      )}
     </div>
   )
 }
 
-function OauthPanel({ proxyState }: { proxyState: BatchProxyOptionsState }) {
+function Callbacks() {
   const client = useQueryClient()
-  const [count, setCount] = useState('3')
-  const [overrides, setOverrides] = useState<Record<number, BatchProxyChoice>>(
-    {}
-  )
   const [callbacks, setCallbacks] = useState('')
   const [problems, setProblems] = useState<string[]>([])
-  const links = useCodexBatch((state) => state.rows).flatMap((row) =>
-    row.status === 'waiting' && row.link ? [row.link.url] : []
-  )
-  const n = Number(count)
-  const valid = Number.isInteger(n) && n >= 1 && n <= CODEX_BATCH_MAX
-  const choices = useMemo(
-    () =>
-      valid
-        ? Array.from({ length: n }, (_, i) => overrides[i] ?? PROXY_RANDOM)
-        : [],
-    [valid, n, overrides]
-  )
-  const start = useMutation({
-    mutationFn: () => startOauthBatch(client, choices),
-  })
-  const applyAll = (choice: BatchProxyChoice) => {
-    const next: Record<number, BatchProxyChoice> = {}
-    for (let i = 0; i < choices.length; i += 1) next[i] = choice
-    setOverrides(next)
-  }
   return (
-    <div className='space-y-4'>
-      <form
-        autoComplete='off'
-        className='space-y-3'
-        onSubmit={(event) => {
-          event.preventDefault()
-          if (valid) start.mutate()
-        }}
-      >
-        <div className='space-y-1.5'>
-          <Label htmlFor='codex-batch-count'>
-            账号数（最多 {CODEX_BATCH_MAX}）
-          </Label>
-          <div className='flex flex-wrap items-center gap-2'>
-            <Input
-              id='codex-batch-count'
-              type='number'
-              min={1}
-              max={CODEX_BATCH_MAX}
-              className='w-28'
-              value={count}
-              onChange={(event) => setCount(event.target.value)}
-            />
-            <Button
-              type='submit'
-              disabled={!valid || start.isPending}
-              loading={start.isPending}
-            >
-              生成授权链接
-            </Button>
-            {links.length ? (
-              <Button
-                type='button'
-                variant='outline'
-                onClick={() => void copyLinks(links)}
-              >
-                <Copy className='size-3.5' aria-hidden='true' />
-                复制全部 {links.length} 条
-              </Button>
-            ) : null}
-          </div>
-        </div>
-
-        {choices.length ? (
-          <div className='space-y-2'>
-            <BatchApplyAllProxyBar
-              state={proxyState}
-              count={choices.length}
-              disabled={start.isPending}
-              onApplyAll={applyAll}
-            />
-            <ul className='max-h-72 divide-y overflow-y-auto rounded-md border'>
-              {choices.map((choice, idx) => (
-                <li
-                  key={idx}
-                  className='flex flex-col gap-2 px-3 py-2 sm:flex-row sm:items-center sm:justify-between'
-                >
-                  <span className='text-sm font-medium tabular-nums'>
-                    账号 {idx + 1}
-                  </span>
-                  <BatchProxySelect
-                    value={choice}
-                    onChange={(next) =>
-                      setOverrides((prev) => ({ ...prev, [idx]: next }))
-                    }
-                    state={proxyState}
-                    disabled={start.isPending}
-                    ariaLabel={`账号 ${idx + 1} 的代理`}
-                    className='w-full min-w-0 sm:w-64'
-                  />
-                </li>
-              ))}
-            </ul>
-          </div>
-        ) : null}
-      </form>
-      <ErrorText error={start.error} />
+    <div className='space-y-2'>
       <form
         autoComplete='off'
         className='space-y-1.5'
         onSubmit={(event) => {
           event.preventDefault()
-          setProblems(submitCallbacks(client, callbacks))
-          setCallbacks('')
+          const result = submitBatchCallbacks(client, callbacks)
+          setProblems(result.problems)
+          setCallbacks(result.remainingText)
         }}
       >
         <Label htmlFor='codex-batch-callbacks'>
-          回调地址（一行一条，顺序不限）
+          粘贴回调地址（可批量回填，每行一条，顺序不限）
         </Label>
         <Textarea
           id='codex-batch-callbacks'
-          rows={5}
+          rows={2}
           spellCheck={false}
           autoComplete='off'
           className='font-mono text-xs'
@@ -294,7 +198,14 @@ function OauthPanel({ proxyState }: { proxyState: BatchProxyOptionsState }) {
   )
 }
 
-function FilePanel({ proxyState }: { proxyState: BatchProxyOptionsState }) {
+function FilePanel({
+  proxyState,
+  onAdded,
+}: {
+  proxyState: BatchProxyOptionsState
+  onAdded: () => void
+}) {
+  const [spec, setSpec] = useState<BatchSpec>({})
   const client = useQueryClient()
   const [files, setFiles] = useState<CodexSource[]>([])
   const [text, setText] = useState('')
@@ -321,8 +232,11 @@ function FilePanel({ proxyState }: { proxyState: BatchProxyOptionsState }) {
   const start = useMutation({
     gcTime: 0,
     mutationFn: (preview: CodexPreview) =>
-      startFileBatch(client, preview, proxyChoices),
-    onSuccess: reset,
+      startFileBatch(client, preview, proxyChoices, spec),
+    onSuccess: () => {
+      reset()
+      onAdded()
+    },
   })
   const preview = parse.data
   const readyItems =
@@ -342,6 +256,13 @@ function FilePanel({ proxyState }: { proxyState: BatchProxyOptionsState }) {
         <p role='status' className='text-sm text-muted-foreground'>
           识别到 {preview.items.length} 个账号，{ready} 个可导入
         </p>
+        <BatchSettings
+          state={proxyState}
+          spec={spec}
+          change={setSpec}
+          count={ready}
+          disabled={start.isPending}
+        />
         {ready > 0 ? (
           <BatchApplyAllProxyBar
             state={proxyState}
@@ -519,6 +440,19 @@ export function ProxyCell({
   row: BatchRow
   proxyState: BatchProxyOptionsState
 }) {
+  if (
+    row.status === 'failed' &&
+    !row.credentialed &&
+    (row.vmId || row.recovery === 'unknown')
+  )
+    return (
+      <BatchRepair
+        key={row.key}
+        row={row}
+        reset={resetCodexProxy}
+        forget={forgetUnknownCodexRow}
+      />
+    )
   if (row.status === 'failed' && !row.vmId) {
     return (
       <div className='space-y-1'>
@@ -545,14 +479,9 @@ export function ProxyCell({
   return (
     <div className='space-y-0.5'>
       <span className='text-xs text-muted-foreground'>
-        {row.proxyLabel || '—'}
+        {currentBatchProxy(row, proxyState.pool) || '—'}
         {row.proxyId && row.proxySource === 'random' ? ' · 随机' : ''}
       </span>
-      {row.status === 'failed' && row.vmId && !row.credentialed ? (
-        <p className='text-[11px] whitespace-normal text-amber-700 dark:text-amber-300'>
-          槽已建好并绑定此代理，如需换代理请先清理空槽再重试
-        </p>
-      ) : null}
     </div>
   )
 }
@@ -560,120 +489,77 @@ export function ProxyCell({
 function Results({
   rows,
   proxyState,
+  onAdd,
 }: {
   rows: BatchRow[]
   proxyState: BatchProxyOptionsState
+  onAdd: () => void
 }) {
   const client = useQueryClient()
   const [confirming, setConfirming] = useState(false)
-  const count = (status: BatchRow['status']) =>
-    rows.filter((row) => row.status === status).length
   const leftovers = leftoverRows(rows).length
   const cleanup = useMutation({
     mutationFn: () => removeLeftovers(client),
     onSettled: () => setConfirming(false),
   })
-  const summary = [
-    `成功 ${count('done')} / ${rows.length}`,
-    ...(['failed', 'skipped', 'waiting', 'running'] as const).flatMap(
-      (status) =>
-        count(status) ? [`${ROW_TONE[status].text} ${count(status)}`] : []
-    ),
-  ].join(' · ')
+  const items = rows.map((row) => ({
+    ...row,
+    proxy: currentBatchProxy(row, proxyState.pool),
+    url: row.status === 'waiting' ? row.link?.url : undefined,
+    expiresAt: row.link?.expiresAt,
+  }))
   return (
-    <Step n={3} title='结果'>
-      <div className='flex flex-wrap items-center justify-between gap-2'>
-        <p role='status' className='text-sm text-muted-foreground tabular-nums'>
-          {summary}
-        </p>
-        <div className='flex flex-wrap gap-2'>
-          {leftovers ? (
+    <>
+      <BatchResults
+        rows={items}
+        regenerate={() => regenerateCodexLinks(client)}
+        complete='已上线'
+        actions={(row, follow) => (
+          <div className='space-y-2 text-sm'>
+            {row.message ? (
+              <p role={row.status === 'failed' ? 'alert' : undefined}>
+                {row.message}
+              </p>
+            ) : null}
+            {row.status === 'failed' ? (
+              <ProxyCell row={row} proxyState={proxyState} />
+            ) : null}
+            <RowActions row={row} follow={follow} />
+          </div>
+        )}
+        callbacks={
+          rows.some((row) => row.status === 'waiting' && !!row.link) ? (
+            <Callbacks />
+          ) : null
+        }
+        tools={
+          <>
+            <Button size='sm' variant='outline' onClick={onAdd}>
+              继续添加账号
+            </Button>
+            {leftovers ? (
+              <Button
+                size='sm'
+                variant='outline'
+                disabled={cleanup.isPending}
+                onClick={() => setConfirming(true)}
+              >
+                清理空槽 {leftovers}
+              </Button>
+            ) : null}
             <Button
               size='sm'
               variant='outline'
-              onClick={() => setConfirming(true)}
+              disabled={
+                leftovers > 0 || rows.some((r) => r.status === 'running')
+              }
+              onClick={() => useCodexBatch.setState({ rows: [] })}
             >
-              清理空槽 {leftovers}
+              清空列表
             </Button>
-          ) : null}
-          <Button
-            size='sm'
-            variant='outline'
-            disabled={leftovers > 0 || count('running') > 0}
-            onClick={() => useCodexBatch.setState({ rows: [] })}
-          >
-            清空列表
-          </Button>
-        </div>
-      </div>
-
-      <div className='hidden max-h-[32rem] overflow-auto rounded-md border md:block'>
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>账号</TableHead>
-              <TableHead>代理</TableHead>
-              <TableHead>槽位</TableHead>
-              <TableHead>状态</TableHead>
-              <TableHead>说明</TableHead>
-              <TableHead className='text-end'>操作</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {rows.map((row) => (
-              <TableRow key={row.key}>
-                <TableCell className='font-medium'>{row.label}</TableCell>
-                <TableCell>
-                  <ProxyCell row={row} proxyState={proxyState} />
-                </TableCell>
-                <TableCell className='text-muted-foreground'>
-                  {row.vmId ? <Link to='/vm'>{row.vmId}</Link> : '—'}
-                </TableCell>
-                <TableCell>
-                  <StatusMark tone={ROW_TONE[row.status]} />
-                </TableCell>
-                <TableCell className='whitespace-normal text-muted-foreground'>
-                  {row.status === 'waiting' && row.link
-                    ? `${new Date(row.link.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} 前有效`
-                    : row.message}
-                </TableCell>
-                <TableCell>
-                  <RowActions row={row} />
-                </TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-      </div>
-
-      <ul className='max-h-[36rem] divide-y overflow-y-auto rounded-md border md:hidden'>
-        {rows.map((row) => (
-          <li key={row.key} className='space-y-2 p-3'>
-            <div className='flex items-start justify-between gap-2'>
-              <div className='min-w-0'>
-                <p className='truncate text-sm font-medium'>{row.label}</p>
-                {row.vmId ? (
-                  <Link
-                    to='/vm'
-                    className='text-xs text-muted-foreground underline'
-                  >
-                    槽位：{row.vmId}
-                  </Link>
-                ) : null}
-              </div>
-              <StatusMark tone={ROW_TONE[row.status]} />
-            </div>
-            <ProxyCell row={row} proxyState={proxyState} />
-            <p className='text-xs break-words text-muted-foreground'>
-              {row.status === 'waiting' && row.link
-                ? `${new Date(row.link.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} 前有效`
-                : row.message}
-            </p>
-            <RowActions row={row} alignStart />
-          </li>
-        ))}
-      </ul>
-
+          </>
+        }
+      />
       <ConfirmDialog
         open={confirming}
         onOpenChange={setConfirming}
@@ -684,17 +570,11 @@ function Results({
         isLoading={cleanup.isPending}
         handleConfirm={() => cleanup.mutate()}
       />
-    </Step>
+    </>
   )
 }
 
-function RowActions({
-  row,
-  alignStart = false,
-}: {
-  row: BatchRow
-  alignStart?: boolean
-}) {
+function RowActions({ row, follow }: { row: BatchRow; follow: () => void }) {
   const client = useQueryClient()
   const fileRef = useRef<HTMLInputElement>(null)
   const swap = useMutation({
@@ -705,40 +585,45 @@ function RowActions({
     },
     onError: (error: Error) => toast.error(error.message),
   })
-  const align = alignStart ? 'justify-start' : 'justify-end'
-  if (row.status === 'waiting' && row.link) {
-    const { url } = row.link
+  if (row.recovery === 'blocked')
     return (
-      <div className={`flex flex-wrap gap-1 ${align}`}>
+      <Button
+        size='sm'
+        variant='outline'
+        onClick={() => void reconcileCodexBatch(row.key)}
+      >
+        重新核对
+      </Button>
+    )
+  if (row.recovery) return null
+  if (row.status === 'waiting')
+    return (
+      <div className='flex flex-wrap items-center gap-2'>
+        {row.link ? (
+          <span className='text-xs text-muted-foreground'>
+            {new Date(row.link.expiresAt).toLocaleTimeString([], {
+              hour: '2-digit',
+              minute: '2-digit',
+            })}{' '}
+            前有效
+          </span>
+        ) : null}
         <Button
           size='sm'
-          variant='ghost'
-          aria-label={`复制 ${row.label} 的链接`}
-          onClick={() => void copyLinks([url])}
-        >
-          <Copy className='size-3.5' aria-hidden='true' />
-          复制
-        </Button>
-        <Button size='sm' variant='ghost' asChild>
-          <a href={url} target='_blank' rel='noreferrer'>
-            <ExternalLink className='size-3.5' aria-hidden='true' />
-            打开
-          </a>
-        </Button>
-        <Button
-          size='sm'
-          variant='ghost'
-          onClick={() => void retryRow(client, row)}
+          variant='outline'
+          onClick={() => {
+            if (row.method === 'oauth' && !row.credentialed) follow()
+            void retryRow(client, row)
+          }}
         >
           重新生成
         </Button>
       </div>
     )
-  }
   if (row.status !== 'failed') return null
   const swappable = row.method === 'file' && !row.credentialed
   return (
-    <div className={`flex flex-wrap gap-1 ${align}`}>
+    <div className='flex flex-wrap gap-1'>
       <input
         ref={fileRef}
         type='file'
@@ -765,11 +650,16 @@ function RowActions({
           size='sm'
           variant='outline'
           disabled={swap.isPending}
-          onClick={() => void retryRow(client, row)}
+          onClick={() => {
+            if (row.method === 'oauth' && !row.credentialed) follow()
+            void retryRow(client, row)
+          }}
         >
-          {row.method === 'oauth' && !row.credentialed && row.vmId
-            ? '重新生成链接'
-            : '重试'}
+          {row.credentialed
+            ? '重试开机'
+            : row.method === 'oauth' && row.vmId
+              ? '重新生成链接'
+              : '重试'}
         </Button>
       ) : null}
     </div>

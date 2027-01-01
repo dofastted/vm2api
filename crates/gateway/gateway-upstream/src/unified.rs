@@ -21,6 +21,7 @@
 //!    on truncated streams) or `FlatResultCollector` + `ClientResponseRenderer` + `write_error_as`.
 
 mod attempt_prep;
+pub use attempt_prep::model_supports_priority_in_gpt_policy;
 mod billing_and_logging;
 mod codex_overload;
 mod codex_ws_fallback;
@@ -141,6 +142,9 @@ use crate::failover::{
     acquired_with_session_pin, build_session_home_slot_busy_payload, emit_sideband_observability,
     extract_rejected_betas_from_error_body, fable_cooldown_scope, is_zero_execution_slot_busy,
 };
+use crate::google_ai_plan::{
+    GOOGLE_AI_PLAN_UNCERTAIN, GOOGLE_AI_PLAN_UNCERTAIN_MESSAGE, GoogleAiPlanSubmission,
+};
 use crate::lease_guard::LeaseGuard;
 use crate::log_fields::{
     api_key_kind_for_log, compute_model_mismatch, extract_device_id_from_body,
@@ -197,6 +201,8 @@ use gateway_platform::google_interactions::{
 };
 use gateway_platform::{AnyUpstreamDecoder, DecodeError, PlatformBuilder};
 use gateway_proto::cc_identity::{CcEchoHeaders, CcIdentity};
+#[cfg(test)]
+use gateway_proto::estimate_calibrated_flat_input_tokens;
 use gateway_proto::health_probe::{
     HEALTH_VIA_CACHE, HealthProbeConfig, HealthProbeProtocol, PROBE_BLOCK_VIA,
     decide_health_probe_intercept, decide_probe_block_with_cfg, render_health_probe_http_response,
@@ -225,8 +231,8 @@ use gateway_proto::{
     SanitizerChannel, SanitizerPrefixCommit, SessionIdentityInput, SseMode, SseProcessorConfig,
     SseStreamProcessor, SseTransformOptions, SseTransformPlan, StreamOutcome, blocked_client_for,
     claude_code_only_from_routing, compute_policy_digest, compute_segment_digest,
-    estimate_calibrated_flat_input_tokens, evaluate_inbound_gates_from_parts,
-    evaluate_raw_sse_fast_path_parity, hide_persona_usage_in_place, is_codex_compaction_request,
+    evaluate_inbound_gates_from_parts, evaluate_raw_sse_fast_path_parity,
+    hide_persona_usage_in_place, is_codex_compaction_request,
     is_count_tokens_enabled as proto_is_count_tokens_enabled, is_official_auxiliary_request,
     is_session_side_call, is_valid_previous_response_id, mask_persona_response_message_in_place,
     mask_persona_response_text, materialize_cached_segment, outbound_session_mode_from_routing,
@@ -534,6 +540,16 @@ use gateway_proto::convert::{
 
 pub use crate::craggemini_client::GEMINI_FIRST_BYTE_TIMEOUT_CODE;
 
+fn google_plan_uncertain_error(status: u16) -> CanonicalStreamError {
+    CanonicalStreamError {
+        code: CompactString::const_new(GOOGLE_AI_PLAN_UNCERTAIN),
+        message: GOOGLE_AI_PLAN_UNCERTAIN_MESSAGE.to_owned(),
+        status: if status == 504 { 504 } else { 502 },
+        retryable: false,
+        is_context_length_exceeded: false,
+    }
+}
+
 /// Honors the documented `x-kin-queue: off` header (PROTOCOL.md) by skipping the
 /// pool-wide wait queue and home busy-wait. Same-session FIFO serialization is
 /// enforced independently in `SchedulerEngine::acquire` and is unaffected.
@@ -574,6 +590,30 @@ mod kin_queue_header_tests {
             );
         }
         assert!(!header_disables_pool_queue(&HeaderMap::new()));
+    }
+}
+
+fn is_native_compaction_item(item: &FlatItem) -> bool {
+    use gateway_proto::wire::openai_responses::{SELF_COMPACTION_PREFIX, is_compaction_block_type};
+
+    let FlatBlock::Thinking {
+        sealed:
+            Some(SealedBlob::Opaque {
+                proto: VendorProto::OpenAiResponses,
+                payload,
+            }),
+        ..
+    } = &item.block
+    else {
+        return false;
+    };
+    match payload["type"].as_str() {
+        Some("compaction_trigger") => payload.as_object().is_some_and(|fields| fields.len() == 1),
+        Some(kind) if is_compaction_block_type(kind) => payload["encrypted_content"]
+            .as_str()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && !s.starts_with(SELF_COMPACTION_PREFIX)),
+        _ => false,
     }
 }
 
@@ -776,6 +816,7 @@ impl FailoverRunner {
             gemini_ban_model,
             gemini_ban_session_id,
             gemini_system_prefix_key,
+            mut pending_context_baseline,
         } = match self
             .run_pre_dispatch_ingress(
                 &ctx,
@@ -1016,6 +1057,7 @@ impl FailoverRunner {
         let mut sched_model = sched_model_owned.as_ref();
         let mut shared_flat_opt: Option<Arc<NormalizedFlatRequest>> = None;
         let mut shared_flat_direction: Option<&'static str> = None;
+        let mut cached_gpt_model_policy: Option<Option<Value>> = None;
         // The response side of `claude-translation`, set when the rewritten request promised
         // a bilingual transcript: the stream task and the non-streaming finaliser append each
         // block's Chinese segment through it.
@@ -1916,6 +1958,17 @@ impl FailoverRunner {
                 }
                 return Ok(previous_response_not_found(inbound_proto));
             }
+            let gpt_model_policy_ref = if acquired.prompt_policy.service_tier_policy
+                == scheduler_proto::ServiceTierPolicy::ForceFast
+                && self.gpt_priority_supported.get().is_none()
+            {
+                if cached_gpt_model_policy.is_none() {
+                    cached_gpt_model_policy = Some(self.load_gpt_model_policy_fallback().await);
+                }
+                cached_gpt_model_policy.as_ref().and_then(Option::as_ref)
+            } else {
+                None
+            };
             let attempt_prep::AssembledAttemptSlotContext {
                 sticky_switched,
                 session_purified,
@@ -1943,11 +1996,10 @@ impl FailoverRunner {
                     &routing_snap.raw,
                 ),
                 codex_mapped_model: &codex_mapped_model,
+                jev_downgrade_model: jev_downgrade.get().and_then(|d| d.model.as_deref()),
                 ciphertext_scope: &ciphertext_scope,
+                gpt_model_policy: gpt_model_policy_ref,
             });
-            if let Some(model) = jev_downgrade.get().and_then(|d| d.model.as_ref()) {
-                slot_ctx.model_override = Some(model.to_string());
-            }
 
             // Step 2: Parse & normalize once into `Arc<NormalizedFlatRequest>` (+ C4 async image materialization).
             tracing::debug!(target: "gateway_dispatch::slot_ready", request_id = %ctx.request_id);
@@ -2082,6 +2134,21 @@ impl FailoverRunner {
             }
             let shared_flat = Arc::clone(shared_flat_opt.as_ref().unwrap());
             tracing::debug!(target:"gateway_dispatch::materialized", request_id = %ctx.request_id);
+            // Chat can't request or replay a native checkpoint. Check the expanded history
+            // here so a previous_response_id continuation also keeps the Responses wire.
+            if inbound_proto == WireProtocol::OpenAiResponses
+                && target_channel == TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
+                && ep_rec
+                    .as_ref()
+                    .is_some_and(|ep| ep.protocol.eq_ignore_ascii_case("openai"))
+                && shared_flat
+                    .items
+                    .iter()
+                    .rev()
+                    .any(is_native_compaction_item)
+            {
+                target_channel = TargetChannel::ApiDirect(WireProtocol::OpenAiResponses);
+            }
             let raw_previous = shared_flat.passthrough.previous_response_id.as_deref();
             // A text session may have borrowed another slot for this response.
             // Only an explicit pin or a single configured VM permits a cold raw ID.
@@ -2139,6 +2206,7 @@ impl FailoverRunner {
             // `ApiEndpoint` multi-subkey rotation on retryable errors!
             let mut codex_schema_retried = false;
             let mut codex_enc_retried = false;
+            let mut service_tier_fallback_retried = false;
             let mut codex_401_refreshed = false;
             let mut siwc_401_refreshed = false;
             let mut siwc_refresh_rejected = false;
@@ -2569,12 +2637,14 @@ impl FailoverRunner {
                 // the debug poll frame shared by all unified request paths.
                 let mut gemini_turn_meta =
                     crate::craggemini_client::GeminiTurnDispatchMeta::default();
+                let mut google_submission = GoogleAiPlanSubmission::default();
                 let dispatched = match tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
                     Box::pin(self.dispatch_built_attempt_with_sub_key(
                         &mut diagnostics.hop_request_id,
                         &mut codex_http_fallback,
                         &mut gemini_turn_meta,
+                        &mut google_submission,
                         &ctx,
                         &parsed_inbound,
                         &draft,
@@ -3111,6 +3181,16 @@ impl FailoverRunner {
                             return Ok(UnifiedExecutionOutcome::Immediate(rendered_err));
                         }
                         Err(e) => {
+                            let codex_cancel_unconfirmed = target_channel
+                                == TargetChannel::CodexOAuth
+                                && !self
+                                    .release_codex_kernel_turn(
+                                        &codex_http_fallback,
+                                        vm_rec.as_deref(),
+                                        ctx.request_id.as_str(),
+                                        None,
+                                    )
+                                    .await;
                             if target_channel == TargetChannel::CodexOAuth
                                 && codex_http_fallback.is_ws_dispatch_timeout(&e)
                             {
@@ -3119,24 +3199,23 @@ impl FailoverRunner {
                                     slot_ctx.slot_id.as_str(),
                                     Instant::now(),
                                 );
-                                if codex_http_fallback.claim(deadline) {
+                                if !codex_cancel_unconfirmed && codex_http_fallback.claim(deadline)
+                                {
                                     tracing::warn!(
                                         request_id = %ctx.request_id,
                                         vm_id = %node.node_id,
                                         error = %e,
                                         "codex upstream websocket gave no first event; resending once over http"
                                     );
-                                    self.release_codex_kernel_turn(
-                                        vm_rec.as_deref(),
-                                        ctx.request_id.as_str(),
-                                    )
-                                    .await;
                                     continue;
                                 }
                             }
+                            let google_uncertain =
+                                google_submission == GoogleAiPlanSubmission::InFlight;
                             let before_deadline = Instant::now() < deadline;
                             if before_deadline
                                 && target_channel == TargetChannel::GoogleAiPlan
+                                && !google_uncertain
                                 && allow_fallback_to_crag
                                 && !auto_fallback_to_crag_used
                             {
@@ -3200,19 +3279,23 @@ impl FailoverRunner {
                             };
                             let pending = PendingAttemptFailure {
                                 scheduler_signature: None,
-                                canonical: CanonicalStreamError {
-                                    code,
-                                    message: err_msg,
-                                    status,
-                                    retryable: true,
-                                    is_context_length_exceeded: false,
+                                canonical: if google_uncertain {
+                                    google_plan_uncertain_error(status)
+                                } else {
+                                    CanonicalStreamError {
+                                        code,
+                                        message: err_msg,
+                                        status,
+                                        retryable: true,
+                                        is_context_length_exceeded: false,
+                                    }
                                 },
                                 error_class,
                                 retry_after_sec: None,
                                 client_retry_after_sec: None,
                                 quota_headers: None,
                                 cooldown_scope: None,
-                                retry_same_account: true,
+                                retry_same_account: !google_uncertain,
                                 wording_only_ban: false,
                                 upstream_reason: None,
                                 action_url: None,
@@ -3220,6 +3303,11 @@ impl FailoverRunner {
                                 quota_exhausted_confirmed: None,
                                 auth_dead: false,
                                 auth_dead_reason: None,
+                            };
+                            let pending = if codex_cancel_unconfirmed {
+                                pending.with_unconfirmed_codex_cancel()
+                            } else {
+                                pending
                             };
                             let attempt_log =
                                 make_attempt_log(&diagnostics, None, None, "transport", None);
@@ -3366,6 +3454,9 @@ impl FailoverRunner {
                 let attempt_persona_hide = attempt_meta.persona_hide;
                 let attempt_persona_mask = attempt_meta.persona_mask;
                 let attempt_codex_interrupt_transport = attempt_meta.codex_interrupt_transport;
+                let attempt_service_tier_policy = attempt_meta.service_tier_policy;
+                let attempt_outbound_service_tier = attempt_meta.outbound_service_tier;
+                let attempt_service_tier_trace = attempt_meta.service_tier_trace;
                 macro_rules! gemini_429_stop_loss_ctx {
                     ($outbound_cap:expr) => {
                         Gemini429StopLossLogCtx {
@@ -3448,6 +3539,9 @@ impl FailoverRunner {
                 cancel_state.persona_hide = attempt_persona_hide.clone();
                 cancel_state.cache_ttl = attempt_meta.effective_cache_ttl;
                 cancel_state.fast_mode = false;
+                cancel_state.service_tier_policy = attempt_service_tier_policy;
+                cancel_state.outbound_service_tier = attempt_outbound_service_tier.clone();
+                cancel_state.service_tier_trace = attempt_service_tier_trace.clone();
 
                 // #4496: WebSocket turns report the account windows in-stream
                 // (`codex.rate_limits`), not in per-turn response headers. Observe the body for
@@ -3954,6 +4048,49 @@ impl FailoverRunner {
                             marked_invalid = marked,
                             "anthropic advisor tool result unprocessable; retrying once on same slot with advisor history stripped"
                         );
+                        continue;
+                    }
+
+                    if matches!(
+                        target_channel,
+                        TargetChannel::CodexOAuth
+                            | TargetChannel::Siwc
+                            | TargetChannel::ApiDirect(
+                                WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
+                            )
+                    ) && attempt_service_tier_policy
+                        == gateway_ir::PoolServiceTierPolicy::ForceFast
+                        && attempt_outbound_service_tier.as_deref() == Some("priority")
+                        && !service_tier_fallback_retried
+                        && attempt_prep::is_unsupported_service_tier_400(up_status, &err_text)
+                    {
+                        service_tier_fallback_retried = true;
+                        let scope = if !slot_ctx.slot_id.is_empty() {
+                            slot_ctx.slot_id.as_str()
+                        } else if target_channel.is_api_direct() {
+                            "openai_api_direct"
+                        } else {
+                            "codex_vm"
+                        };
+                        let base_model = gateway_platform::codex_oauth::resolve_codex_fast_alias(
+                            &upstream_model,
+                        )
+                        .0;
+                        self.unfit_cache().mark_unfit(
+                            gateway_platform::UnfitFeatureKey::UnsupportedField {
+                                target_scope: CompactString::new(scope),
+                                model: CompactString::new(base_model),
+                                field_name: CompactString::const_new("service_tier:priority"),
+                            },
+                        );
+                        slot_ctx.service_tier_priority_supported = Some(false);
+                        slot_ctx.service_tier_fallback_reason = Some(CompactString::const_new(
+                            if target_channel.is_api_direct() {
+                                "endpoint_unsupported"
+                            } else {
+                                "account_unsupported"
+                            },
+                        ));
                         continue;
                     }
 
@@ -4575,10 +4712,11 @@ impl FailoverRunner {
                         && !audio_unsupported
                         && !crag_local_validation
                         && refusal::is_safe_jev_non_2xx_policy_rejection(
+                            risk_platform,
+                            target_channel,
                             up_status.as_u16(),
                             Some(canonical.code.as_str()),
                             &err_text,
-                            class.refusal,
                             canonical.is_context_length_exceeded,
                         )
                     {
@@ -4648,12 +4786,24 @@ impl FailoverRunner {
                             Value::Object(obj).to_string()
                         });
 
+                    let context_overflow_observe_details = if is_ctx_overflow
+                        && let Some(ctx_base) = pending_context_baseline.take()
+                    {
+                        ctx_base
+                            .commit_upstream_overflow(&canonical.message)
+                            .and_then(|v| {
+                                serde_json::to_string(&json!({ "context_limit_observe": v })).ok()
+                            })
+                    } else {
+                        None
+                    };
                     let failure_snapshot = || LastAttemptLogSnapshot {
                         upstream_error_message: Some(raw_upstream_error_message),
                         error_details: refusal_block_details
                             .clone()
                             .or_else(|| gem_error_details.clone())
-                            .or_else(|| crag_cooldown_details.clone()),
+                            .or_else(|| crag_cooldown_details.clone())
+                            .or_else(|| context_overflow_observe_details.clone()),
                         ..make_post_dispatch_log_snap(
                             Some(up_status.as_u16() as i32),
                             extract_upstream_error_type(&err_text),
@@ -4913,11 +5063,26 @@ impl FailoverRunner {
                 let effective_cache_ttl = attempt_meta
                     .effective_cache_ttl
                     .or_else(|| Some(resolve_proto_cache_ttl(&draft, &routing_snap.raw)));
-                let effective_fast_mode =
+                let effective_fast_mode = if matches!(
+                    target_channel,
+                    TargetChannel::CodexOAuth
+                        | TargetChannel::Siwc
+                        | TargetChannel::ApiDirect(
+                            WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
+                        )
+                ) && attempt_service_tier_policy
+                    != gateway_ir::PoolServiceTierPolicy::FollowClient
+                {
+                    attempt_outbound_service_tier.as_deref().is_some_and(|st| {
+                        let lower = st.trim().to_ascii_lowercase();
+                        lower == "priority" || lower == "fast"
+                    })
+                } else {
                     draft.params().service_tier.as_deref().is_some_and(|st| {
                         let lower = st.trim().to_ascii_lowercase();
                         lower == "priority" || lower == "fast"
-                    });
+                    })
+                };
                 cancel_state.cache_ttl = effective_cache_ttl;
                 cancel_state.fast_mode = effective_fast_mode;
                 cancel_state.persona_hide = attempt_persona_hide.clone();
@@ -5039,8 +5204,23 @@ impl FailoverRunner {
                                     // request clock (queue wait + earlier attempts + the whole response).
                                     // Report no TTFT, so a long non-streaming job cannot look like a slow
                                     // node in the quality EWMA and trip the sticky escape.
+                                    let history_restored =
+                                        history.as_ref().is_some_and(|ticket| ticket.restored);
                                     if let Some(ticket) = history.take() {
                                         ticket.commit(native.usage);
+                                    }
+                                    if let Some(ctx_base) = pending_context_baseline.take() {
+                                        if let Some(obs) = ctx_base.commit(
+                                            native.usage,
+                                            native.message_id.as_deref(),
+                                            native.web_search_requests > 0
+                                                || native.usage_iterations.is_some(),
+                                            history_restored,
+                                        ) {
+                                            diagnostics
+                                                .error_details
+                                                .insert("context_limit_observe".into(), obs);
+                                        }
                                     }
                                     let _ = guard.release_ok(None, None, quota_hdrs);
                                 }
@@ -5305,8 +5485,24 @@ impl FailoverRunner {
                                 // request clock (queue wait + earlier attempts + the whole response).
                                 // Report no TTFT, so a long non-streaming job cannot look like a slow
                                 // node in the quality EWMA and trip the sticky escape.
+                                let history_restored =
+                                    history.as_ref().is_some_and(|ticket| ticket.restored);
                                 if let Some(ticket) = history.take() {
                                     ticket.commit(collected.usage);
+                                }
+                                if let Some(ctx_base) = pending_context_baseline.take() {
+                                    if let Some(obs) = ctx_base.commit(
+                                        collected.usage,
+                                        Some(collected.message_id.as_str())
+                                            .filter(|s| !s.is_empty()),
+                                        extra_billing.web_search_requests > 0
+                                            || !extra_billing.advisor_usage.is_empty(),
+                                        history_restored,
+                                    ) {
+                                        diagnostics
+                                            .error_details
+                                            .insert("context_limit_observe".into(), obs);
+                                    }
                                 }
                                 if target_channel == TargetChannel::CodexOAuth {
                                     stream_tasks::clear_codex_zero_output_stalls(
@@ -5375,6 +5571,10 @@ impl FailoverRunner {
                                             .as_deref(),
                                         effective_cache_ttl,
                                         effective_fast_mode,
+                                        service_tier_policy: attempt_service_tier_policy,
+                                        outbound_service_tier: attempt_outbound_service_tier
+                                            .clone(),
+                                        service_tier_trace: attempt_service_tier_trace.clone(),
                                         jev_state: &jev_state,
                                         intercept: &attempt_intercept,
                                         started_at,
@@ -5406,7 +5606,18 @@ impl FailoverRunner {
                                 .flatten();
                             let codex_stall_cooldown_sec =
                                 codex_zero_output.and_then(|f| f.stall_cooldown_sec);
-                            if codex_zero_output.is_some()
+                            let codex_cancel_unconfirmed = target_channel
+                                == TargetChannel::CodexOAuth
+                                && !self
+                                    .release_codex_kernel_turn(
+                                        &codex_http_fallback,
+                                        vm_rec.as_deref(),
+                                        ctx.request_id.as_str(),
+                                        Some((&decoder, &mut up_stream)),
+                                    )
+                                    .await;
+                            if !codex_cancel_unconfirmed
+                                && codex_zero_output.is_some()
                                 && codex_ws_hop
                                 && codex_http_fallback.claim(deadline)
                             {
@@ -5416,12 +5627,6 @@ impl FailoverRunner {
                                     error = %err.message,
                                     "codex upstream websocket failed before any output; resending once over http"
                                 );
-                                drop(up_stream);
-                                self.release_codex_kernel_turn(
-                                    vm_rec.as_deref(),
-                                    ctx.request_id.as_str(),
-                                )
-                                .await;
                                 continue;
                             }
                             let image_failure = PendingAttemptFailure::from_craggemini_image_error(
@@ -5477,7 +5682,11 @@ impl FailoverRunner {
                                 );
                                 continue;
                             }
-                            if target_channel == TargetChannel::GoogleAiPlan
+                            let err = if target_channel == TargetChannel::GoogleAiPlan
+                                && !matches!(&decoder, AnyUpstreamDecoder::GoogleInteractions(d) if d.received_terminal_error())
+                            {
+                                google_plan_uncertain_error(err.status)
+                            } else if target_channel == TargetChannel::GoogleAiPlan
                                 && allow_fallback_to_crag
                                 && !auto_fallback_to_crag_used
                                 && !err.is_context_length_exceeded
@@ -5491,7 +5700,9 @@ impl FailoverRunner {
                                 auto_fallback_to_crag_used = true;
                                 target_channel = TargetChannel::GeminiCrag;
                                 continue;
-                            }
+                            } else {
+                                err
+                            };
                             if !panel_diagnostics
                                 && target_channel == TargetChannel::GeminiCrag
                                 && risk_platform.is_some()
@@ -5692,6 +5903,9 @@ impl FailoverRunner {
                             );
                             if let Some(sec) = codex_stall_cooldown_sec {
                                 pending = pending.with_codex_zero_output_stall(sec);
+                            }
+                            if codex_cancel_unconfirmed {
+                                pending = pending.with_unconfirmed_codex_cancel();
                             }
                             push_pre_commit_auth_dead_telemetry_with_hook(
                                 self.engine(),
@@ -5932,6 +6146,13 @@ impl FailoverRunner {
                                                             .as_ref(),
                                                         effective_cache_ttl,
                                                         effective_fast_mode,
+                                                        service_tier_policy:
+                                                            attempt_service_tier_policy,
+                                                        outbound_service_tier:
+                                                            attempt_outbound_service_tier
+                                                                .as_deref(),
+                                                        service_tier_trace:
+                                                            attempt_service_tier_trace.as_ref(),
                                                     },
                                                     &mut telemetry,
                                                     &mut diagnostics,
@@ -6060,6 +6281,10 @@ impl FailoverRunner {
                                             attempt_persona_hide: attempt_persona_hide.as_ref(),
                                             effective_cache_ttl,
                                             effective_fast_mode,
+                                            service_tier_policy: attempt_service_tier_policy,
+                                            outbound_service_tier: attempt_outbound_service_tier
+                                                .as_deref(),
+                                            service_tier_trace: attempt_service_tier_trace.as_ref(),
                                         },
                                         &mut telemetry,
                                         &mut diagnostics,
@@ -6504,6 +6729,7 @@ impl FailoverRunner {
                                 delivery_mode,
                                 quota_hdrs,
                                 pending_read,
+                                pending_context_baseline: pending_context_baseline.take(),
                                 raw_persona_hide,
                                 guard_400,
                                 pre_dispatch_gate: Arc::clone(self.pre_dispatch()),
@@ -6514,6 +6740,9 @@ impl FailoverRunner {
                                 slot_id_str,
                                 outbound_epoch_str,
                                 req_service_tier_clone,
+                                service_tier_policy: attempt_service_tier_policy,
+                                outbound_service_tier: attempt_outbound_service_tier.clone(),
+                                service_tier_trace: attempt_service_tier_trace.clone(),
                                 raw_outbound_capture,
                                 resp_headers_for_debug,
                                 auth_store,
@@ -6586,7 +6815,17 @@ impl FailoverRunner {
                                 .flatten();
                             let codex_stall_cooldown_sec =
                                 codex_zero_output.and_then(|f| f.stall_cooldown_sec);
-                            if codex_zero_output.is_some() {
+                            let codex_cancel_unconfirmed = target_channel
+                                == TargetChannel::CodexOAuth
+                                && !self
+                                    .release_codex_kernel_turn(
+                                        &codex_http_fallback,
+                                        vm_rec.as_deref(),
+                                        ctx.request_id.as_str(),
+                                        Some((&decoder, &mut up_stream)),
+                                    )
+                                    .await;
+                            if !codex_cancel_unconfirmed && codex_zero_output.is_some() {
                                 // A stall follows the account: leave the slot when another one is free.
                                 let leave_slot = codex_stall_cooldown_sec.is_some()
                                     && has_backup_candidate
@@ -6600,20 +6839,7 @@ impl FailoverRunner {
                                         error = %err.message,
                                         "codex upstream websocket failed before any output; resending once over http"
                                     );
-                                    drop(up_stream);
-                                    self.release_codex_kernel_turn(
-                                        vm_rec.as_deref(),
-                                        ctx.request_id.as_str(),
-                                    )
-                                    .await;
                                     continue;
-                                }
-                                if leave_slot {
-                                    self.release_codex_kernel_turn(
-                                        vm_rec.as_deref(),
-                                        ctx.request_id.as_str(),
-                                    )
-                                    .await;
                                 }
                             }
                             let image_failure = PendingAttemptFailure::from_craggemini_image_error(
@@ -6669,7 +6895,11 @@ impl FailoverRunner {
                                 );
                                 continue;
                             }
-                            if target_channel == TargetChannel::GoogleAiPlan
+                            let err = if target_channel == TargetChannel::GoogleAiPlan
+                                && !matches!(&decoder, AnyUpstreamDecoder::GoogleInteractions(d) if d.received_terminal_error())
+                            {
+                                google_plan_uncertain_error(err.status)
+                            } else if target_channel == TargetChannel::GoogleAiPlan
                                 && allow_fallback_to_crag
                                 && !auto_fallback_to_crag_used
                                 && !err.is_context_length_exceeded
@@ -6683,7 +6913,9 @@ impl FailoverRunner {
                                 auto_fallback_to_crag_used = true;
                                 target_channel = TargetChannel::GeminiCrag;
                                 continue;
-                            }
+                            } else {
+                                err
+                            };
                             if !panel_diagnostics
                                 && target_channel == TargetChannel::GeminiCrag
                                 && risk_platform.is_some()
@@ -6907,6 +7139,9 @@ impl FailoverRunner {
                             );
                             if let Some(sec) = codex_stall_cooldown_sec {
                                 pending = pending.with_codex_zero_output_stall(sec);
+                            }
+                            if codex_cancel_unconfirmed {
+                                pending = pending.with_unconfirmed_codex_cancel();
                             }
                             push_pre_commit_auth_dead_telemetry_with_hook(
                                 self.engine(),
@@ -7271,6 +7506,7 @@ impl FailoverRunner {
                             framer,
                             utf8_rem,
                             pending_read,
+                            pending_context_baseline: pending_context_baseline.take(),
                             base_items,
                             base_custom_call_ids,
                             stream_custom_tool_names,
@@ -7291,6 +7527,9 @@ impl FailoverRunner {
                             outbound_epoch_str,
                             initial_upstream_service_tier,
                             req_service_tier_conv,
+                            service_tier_policy: attempt_service_tier_policy,
+                            outbound_service_tier: attempt_outbound_service_tier.clone(),
+                            service_tier_trace: attempt_service_tier_trace.clone(),
                             stream_session_id_for_cont,
                             stream_continuation_binding,
                             stream_has_trailing_tool_results,

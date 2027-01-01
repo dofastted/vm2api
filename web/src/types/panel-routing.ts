@@ -397,10 +397,13 @@ export interface SafeJevConfig {
   consent_accepted: boolean
   consent_version: string
   consent_required_version: string
+  consent_reconfirm_required?: boolean
   consent_text: string
-  feedback_enabled: boolean
-  feedback_api_key_ids: string[]
-  feedback_api_key_count: number
+  feedback_active: boolean
+  builtin_key_configured?: boolean
+  builtin_key_invalid?: boolean
+  builtin_key_http_status?: number | null
+  builtin_key_error_message?: string | null
   stats?: SafeJevFeedbackStats
 }
 
@@ -437,6 +440,7 @@ export type JevInterceptConfig = {
     safety_threshold: number
     block_if_below: boolean
     fail_open: boolean
+    auto_probe?: boolean
     dedup_sec: number
     typesafe_long_context?: boolean
     max_state_chars: number
@@ -459,6 +463,7 @@ export type JevInterceptConfig = {
   safety_threshold: number
   block_if_below: boolean
   fail_open: boolean
+  auto_probe?: boolean
   dedup_sec: number
   typesafe_long_context?: boolean
   max_state_chars: number
@@ -855,8 +860,10 @@ export type VmRoutingSmbios = {
 
 export type VmDefaultPlatform = 'anthropic' | 'openai'
 export type VmDefaultDataplane = 'wrap' | 'crag'
-/** 3-OS 模拟已下线，槽位计算机系统统一为 Linux。 */
-export type ComputerOsOption = 'linux'
+/** 槽位计算机模拟系统（支持 Linux / macOS / Windows，或 auto）。 */
+export type ComputerOsOption = 'linux' | 'macos' | 'windows' | 'auto'
+/** macOS 架构偏好：随机（Intel x64 / Apple Silicon）、Apple Silicon 或 Intel x64。 */
+export type ComputerArchOption = 'any' | 'arm64' | 'x64'
 
 export type VmRoutingConfig = {
   default_platform: VmDefaultPlatform

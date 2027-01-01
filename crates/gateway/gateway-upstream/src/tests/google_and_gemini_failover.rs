@@ -1,5 +1,281 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PlanReply {
+    ConnectRefused,
+    Rejected,
+    ErrorFrame,
+    NoHeaders,
+    Truncated,
+}
+
+#[tokio::test]
+async fn google_plan_header_timeout_stops_fallback() {
+    check_plan_failover(PlanReply::NoHeaders, false, "auto_fallback").await;
+}
+
+#[tokio::test]
+async fn google_plan_header_timeout_stops_account_switch() {
+    check_plan_failover(PlanReply::NoHeaders, true, "google_ai_plan").await;
+}
+
+#[tokio::test]
+async fn google_plan_truncated_stream_stops_fallback() {
+    check_plan_failover(PlanReply::Truncated, true, "auto_fallback").await;
+}
+
+#[tokio::test]
+async fn google_plan_truncated_nonstream_stops_fallback() {
+    check_plan_failover(PlanReply::Truncated, false, "auto_fallback").await;
+}
+
+#[tokio::test]
+async fn google_plan_connect_failure_and_rejection_allow_fallback() {
+    for reply in [
+        PlanReply::ConnectRefused,
+        PlanReply::Rejected,
+        PlanReply::ErrorFrame,
+    ] {
+        check_plan_failover(reply, false, "auto_fallback").await;
+    }
+    check_plan_failover(PlanReply::Rejected, false, "google_ai_plan").await;
+}
+
+async fn check_plan_failover(reply: PlanReply, stream: bool, mode: &str) {
+    use serde_json::json;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let plan_addr = if reply == PlanReply::ConnectRefused {
+        TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    } else {
+        addr
+    };
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let seen = hits.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let seen = seen.clone();
+            let service = service_fn(move |req: Request<Incoming>| {
+                let seen = seen.clone();
+                async move {
+                    let path = req.uri().path().to_owned();
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    let (status, data) = if path.ends_with("/interactions:createPerUserQuota") {
+                        assert!(!body.is_empty());
+                        seen.lock().unwrap().push("plan");
+                        match reply {
+                            PlanReply::NoHeaders => std::future::pending().await,
+                            PlanReply::Truncated => (200, ": opening\n\n"),
+                            PlanReply::Rejected => {
+                                (503, r#"{"error":{"code":503,"status":"UNAVAILABLE"}}"#)
+                            }
+                            PlanReply::ErrorFrame => (
+                                200,
+                                "data: {\"event_type\":\"error\",\"error\":{\"code\":\"unavailable\",\"message\":\"Unavailable\"}}\n\n",
+                            ),
+                            PlanReply::ConnectRefused => unreachable!(),
+                        }
+                    } else if path == "/internal/health" {
+                        (200, "{}")
+                    } else {
+                        seen.lock().unwrap().push("crag");
+                        (
+                            200,
+                            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"RECOVERED\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+                        )
+                    };
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(status)
+                            .header("content-type", "text/event-stream")
+                            .body(http_body_util::Full::new(Bytes::from_static(
+                                data.as_bytes(),
+                            )))
+                            .unwrap(),
+                    )
+                }
+            });
+            tokio::spawn(
+                hyper_http1::Builder::new().serve_connection(TokioIo::new(socket), service),
+            );
+        }
+    });
+
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let store = GoogleAiPlanStore::new(dir.clone(), None).unwrap();
+    let now = crate::google_ai_plan::current_time_ms();
+    store
+        .save_credential(
+            "gem-a",
+            StoredGoogleAiPlanCredential {
+                access_token: "fixture".into(),
+                refresh_token: "fixture".into(),
+                expires_at_ms: now + 3_600_000,
+                dpop_key: generate_dpop_key().unwrap(),
+                dpop_nonce: None,
+                granted_scopes: vec![],
+                email: None,
+                sub: None,
+                reauth_required: false,
+                last_error: None,
+                updated_at_ms: now,
+            },
+        )
+        .await
+        .unwrap();
+    let mut fleet = MockFleetStore {
+        routing_raw: json!({
+            "gemini": {"official_forward": {"enabled":true, "base_url":format!("http://{plan_addr}/v1beta"), "default_transport": mode}},
+            "failover": {"first_byte_timeout_ms":400,"total_retry_deadline_ms":10_000}
+        }),
+        ..Default::default()
+    };
+    let mut pool = PoolConfig {
+        id: "__virtual_gemini__".into(),
+        ..Default::default()
+    };
+    let mut nodes = vec![];
+    for (id, tier) in [("gem-a", 10), ("gem-b", 5)] {
+        let key = CompactString::from(format!("gemini_env:{id}"));
+        nodes.push(
+            serde_json::from_value(json!({
+                "node_key":key, "node_id":id, "node_type":NodeType::GeminiEnv,
+                "provider":Provider::Google, "weight_tier":tier, "capacity":{"max_concurrency":4}
+            }))
+            .unwrap(),
+        );
+        pool.members.push(PoolMemberConfig {
+            node_key: key.clone(),
+            node_type: NodeType::GeminiEnv,
+            node_id: id.into(),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: Some(tier),
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: 1,
+        });
+        fleet.vms.insert(
+            id.into(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: id.into(),
+                node_key: key,
+                account_id: Some(id.into()),
+                dataplane: "http_mock".into(),
+                proxy_url: Some(format!("http://{addr}")),
+                schedulable: true,
+                ..Default::default()
+            }),
+        );
+    }
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "plan-test".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes,
+            pools: vec![pool],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+    let logs = Arc::new(MockLogSink::default());
+    let runner = FailoverRunner::new(
+        engine.clone(),
+        Arc::new(MockAuthStore::default()),
+        fleet.clone(),
+        logs.clone(),
+        Arc::new(NoopPreDispatchGate),
+        Arc::new(CragUdsClient::new(
+            dir.clone(),
+            fleet.clone(),
+            Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+        )),
+        Arc::new(ApiDirectClient::default()),
+    )
+    .with_google_ai_plan_client(GoogleAiPlanClient::new(store, fleet));
+    let outcome = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: "plan-test".into(),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                serde_json::to_vec(
+                    &json!({"model":"gemini-4-neon","max_tokens":64,"stream":stream,
+            "messages":[{"role":"user","content":"hello"}]}),
+                )
+                .unwrap(),
+            ),
+            api_key: ApiKeyAuthRecord {
+                id: "plan-test".into(),
+                tier_policy: Some(json!({"group_type":"gemini"})),
+                rate_multiplier: 1.0,
+                ..Default::default()
+            },
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    server.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+    let expected: &[&str] = match reply {
+        PlanReply::ConnectRefused => &["crag"],
+        PlanReply::Rejected | PlanReply::ErrorFrame => &["plan", "crag"],
+        _ => &["plan"],
+    };
+    assert_eq!(hits.lock().unwrap().as_slice(), expected, "{reply:?}");
+    let UnifiedExecutionOutcome::Immediate(resp) = outcome else {
+        panic!("expected immediate response")
+    };
+    wait_until_zero_leases(&engine, 3000).await;
+    let body = String::from_utf8_lossy(&resp.body);
+    if matches!(
+        reply,
+        PlanReply::ConnectRefused | PlanReply::Rejected | PlanReply::ErrorFrame
+    ) {
+        assert_eq!(resp.status, StatusCode::OK, "{body}");
+        assert!(body.contains("RECOVERED"), "{body}");
+        let account = if mode == "auto_fallback" {
+            "gem-a"
+        } else {
+            "gem-b"
+        };
+        assert_eq!(
+            logs.usage.lock().unwrap()[0].final_account_id.as_deref(),
+            Some(account)
+        );
+        return;
+    }
+    assert_eq!(resp.headers["x-should-retry"], "false");
+    assert_eq!(
+        resp.status,
+        if reply == PlanReply::NoHeaders {
+            StatusCode::GATEWAY_TIMEOUT
+        } else {
+            StatusCode::BAD_GATEWAY
+        }
+    );
+    assert!(
+        body.contains("可能已") && body.contains("手动重试"),
+        "{body}"
+    );
+    assert_eq!(
+        logs.usage.lock().unwrap()[0].error_code.as_deref(),
+        Some("google_ai_plan_submission_uncertain")
+    );
+}
+
 pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
     use gateway_risk::{GEMINI_429_BLOCK_MESSAGE, UnifiedPreDispatchGate};
     use gateway_store::{

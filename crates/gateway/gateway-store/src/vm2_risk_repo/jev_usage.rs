@@ -172,6 +172,65 @@ impl JevUsageRepo {
     }
 
     async fn write(&self, rows: &[(&JevUsageEvent, String)]) -> Vm2Result<()> {
+        let c = self.store.get_conn().await?;
+        Self::write_rows(&c, rows).await
+    }
+
+    pub async fn probe_once(
+        &self,
+        fingerprint: &str,
+        scope: &str,
+        since: &str,
+        attempt: impl Future<Output = Option<JevUsageEvent>> + Send,
+    ) -> Vm2Result<Option<JevUsageEvent>> {
+        let pooled = tokio::time::timeout(Duration::from_millis(250), self.store.get_conn())
+            .await
+            .map_err(|_| StoreError::Timeout("JEV probe pool checkout timed out".into()))??;
+        let session = deadpool_postgres::Object::take(pooled);
+        let locked: bool = session
+            .query_one(
+                "SELECT pg_try_advisory_lock(hashtextextended('jev:probe:' || $1::text, 0))",
+                &[&fingerprint],
+            )
+            .await
+            .map_err(map_pg_err)?
+            .get(0);
+        if !locked {
+            return Ok(None);
+        }
+        let prior = session
+            .query_opt(
+                "SELECT created_at, request_id, http_status, outcome, duration_ms FROM jev_usage_events
+             WHERE key_fingerprint = $1 AND created_at > $2 AND starts_with(request_id, $3)
+               AND substr(id, 15, 1) = '8'
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+                &[&fingerprint, &since, &scope],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        if let Some(row) = prior {
+            return Ok(Some(JevUsageEvent {
+                created_at: row.get(0),
+                request_id: row.get(1),
+                http_status: row.get(2),
+                outcome: row.get(3),
+                duration_ms: row.get(4),
+                ..Default::default()
+            }));
+        }
+        let Some(event) = attempt.await else {
+            return Ok(None);
+        };
+        let day = usage_day(&event)
+            .ok_or_else(|| StoreError::Database("invalid JEV probe timestamp".into()))?;
+        Self::write_rows(&session, &[(&event, day)]).await?;
+        Ok(Some(event))
+    }
+
+    async fn write_rows(
+        c: &tokio_postgres::Client,
+        rows: &[(&JevUsageEvent, String)],
+    ) -> Vm2Result<()> {
         fn col<'a, T>(
             rows: &'a [(&'a JevUsageEvent, String)],
             f: impl Fn(&'a JevUsageEvent) -> T,
@@ -181,7 +240,6 @@ impl JevUsageRepo {
         let days: Vec<&str> = rows.iter().map(|(_, day)| day.as_str()).collect();
         let amounts = col(rows, JevTotals::of_event);
         let sum = |f: fn(&JevTotals) -> i64| amounts.iter().map(f).collect::<Vec<i64>>();
-        let c = self.store.get_conn().await?;
         c.execute(
             RECORD_SQL,
             &[
@@ -352,6 +410,138 @@ mod tests {
             .unwrap()
             .as_millis() as i64;
         [iso_from_ms(now - 86_400_000), iso_from_ms(now)]
+    }
+
+    #[tokio::test]
+    async fn recovery_slow_probe_leaves_pool_capacity_for_business() {
+        let Some((pg, repo)) = open("jev_capacity").await else {
+            return;
+        };
+        let [since, now] = two_days();
+        let held = pg.pool.get().await.unwrap();
+        let attempt = async {
+            let business = tokio::time::timeout(Duration::from_millis(500), pg.pool.get()).await;
+            assert!(
+                business.is_ok(),
+                "a slow probe monopolized the last pool slot"
+            );
+            let available = business.unwrap().unwrap();
+            assert_eq!(
+                available
+                    .query_one("SELECT 1::int", &[])
+                    .await
+                    .unwrap()
+                    .get::<_, i32>(0),
+                1
+            );
+            let in_tx: bool = held.query_one(
+                "SELECT a.xact_start IS NOT NULL FROM pg_stat_activity a JOIN pg_locks l USING (pid)
+                 WHERE a.datname=current_database() AND l.locktype='advisory' AND l.granted
+                   AND l.objid=(hashtextextended('jev:probe:capacitykey',0) & 4294967295)::oid",
+                &[],
+            ).await.unwrap().get(0);
+            assert!(!in_tx, "HTTP must not hold an idle transaction");
+            Some(event("probe-capacity", &now))
+        };
+        let result = repo
+            .probe_once("capacitykey", "auto-probe:capacity:", &since, attempt)
+            .await
+            .unwrap();
+        assert!(result.is_some());
+        drop(held);
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn recovery_pool_exhaustion_and_cancellation_never_leak_a_probe_lock() {
+        let Some((pg, repo)) = open("jev_cancel").await else {
+            return;
+        };
+        let [since, _] = two_days();
+        let held = (pg.pool.get().await.unwrap(), pg.pool.get().await.unwrap());
+        let fp = "cancelkey";
+        let scope = "auto-probe:cancel:";
+        let blocked = repo.probe_once(fp, scope, &since, async { panic!("uncoordinated probe") });
+        let err = tokio::time::timeout(Duration::from_secs(1), blocked)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Timeout(_)));
+        drop(held);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let signal = started.clone();
+        let task = tokio::spawn(async move {
+            repo.probe_once(fp, scope, &since, async {
+                signal.notify_one();
+                std::future::pending().await
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let business = pg.pool.get().await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            business.query_one(
+                "SELECT pg_advisory_xact_lock(hashtextextended('jev:probe:' || $1::text,0))",
+                &[&fp],
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(business);
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_probes_share_one_attempt_and_committed_result() {
+        let Some((pg, repo)) = open("jev_probe").await else {
+            return;
+        };
+        let [since, now] = two_days();
+        let fp = "abcdef123456";
+        let scope = "auto-probe:example:";
+        let notification = tokio::sync::Notify::new();
+        let release = tokio::sync::Notify::new();
+        let winner = repo.probe_once(fp, scope, &since, async {
+            notification.notify_one();
+            release.notified().await;
+            Some(JevUsageEvent {
+                key_fingerprint: fp.into(),
+                request_id: format!("{scope}-1"),
+                ..event("00000000-0000-8000-8000-000000000001", &now)
+            })
+        });
+        let loser = async {
+            notification.notified().await;
+            let other = repo
+                .probe_once(fp, scope, &since, async { panic!("duplicate attempt") })
+                .await
+                .unwrap();
+            assert!(other.is_none());
+            release.notify_one();
+        };
+        let (result, _) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(winner, loser)
+        })
+        .await
+        .unwrap();
+        let result = result.unwrap().unwrap();
+        assert_eq!(result.outcome, "success");
+        let reused = repo
+            .probe_once(fp, scope, &since, async { panic!("jitter duplicate") })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused.outcome, "success");
+        assert_eq!(reused.created_at, result.created_at);
+        assert_eq!(reused.duration_ms, result.duration_ms);
+        assert_eq!(totals(&pg, "all").await[0], 1);
+        pg.cleanup().await;
     }
 
     #[tokio::test]

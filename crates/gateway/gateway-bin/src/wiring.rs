@@ -703,12 +703,20 @@ impl ManifestFs for StdManifestFs {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DegradedChange {
+    degraded: bool,
+    restricted: bool,
+    warmup: Option<scheduler_proto::RecoveryWarmupTelemetry>,
+}
+
 #[derive(Default)]
 struct PushedTelemetryState {
     by_key: HashMap<String, String>,
     last_full_at: u64,
     // Plugin decisions committed after this topology read started supersede its PG snapshot.
-    degraded_changes: HashMap<CompactString, (bool, bool)>,
+    degraded_changes: HashMap<CompactString, DegradedChange>,
+    image_policy_change: Option<bool>,
 }
 
 impl PushedTelemetryState {
@@ -717,18 +725,39 @@ impl PushedTelemetryState {
         self.last_full_at = 0;
     }
 
-    fn select(&mut self, mut batch: Vec<Value>, now_ms: u64, diff: bool) -> Vec<Value> {
+    fn select(
+        &mut self,
+        mut batch: Vec<Value>,
+        now_ms: u64,
+        diff: bool,
+        image_policy: Option<bool>,
+    ) -> Vec<Value> {
         if batch.is_empty() {
             self.by_key.clear();
             return batch;
         }
-        if !self.degraded_changes.is_empty() {
+        let image_policy = self.image_policy_change.or(image_policy);
+        if image_policy.is_some() || !self.degraded_changes.is_empty() {
             for row in &mut batch {
-                if let Some(key) = row["node_key"].as_str()
-                    && let Some(&(degraded, restricted)) = self.degraded_changes.get(key)
+                if let Some(pause) = image_policy
+                    && row["node_key"]
+                        .as_str()
+                        .is_some_and(|k| k.starts_with("codex_vm:"))
                 {
-                    row["openai_degraded"] = Value::Bool(degraded);
-                    row["openai_degraded_restricted"] = Value::Bool(restricted);
+                    row["restrict_images_on_degraded"] = Value::Bool(pause);
+                }
+                if let Some(key) = row["node_key"].as_str()
+                    && let Some(&change) = self.degraded_changes.get(key)
+                {
+                    row["openai_degraded"] = Value::Bool(change.degraded);
+                    row["openai_degraded_restricted"] = Value::Bool(change.restricted);
+                    row["openai_recovery_warmup"] = match change.warmup {
+                        Some(w) => serde_json::json!({
+                            "max_concurrency": w.max_concurrency,
+                            "until_ms": w.until_ms,
+                        }),
+                        None => Value::Null,
+                    };
                 }
             }
         }
@@ -959,7 +988,8 @@ impl GeminiHostCache {
 type AccountSnapshotRow = (String, Option<Value>, Option<Value>);
 
 struct PgTopologyReads {
-    openai_degraded_res: Result<Option<HashMap<String, bool>>, String>,
+    openai_degraded_res:
+        Result<Option<gateway_store::topology_inputs::OpenAiDegradedTopology>, String>,
     pools_res: Result<Vec<Value>, String>,
     accounts_res: Result<Vec<AccountSnapshotRow>, String>,
     endpoints_res: Result<Vec<Value>, String>,
@@ -975,7 +1005,7 @@ struct PgTopologyReads {
 }
 
 struct ValidatedPgTopologyReads {
-    openai_degraded: Option<HashMap<String, bool>>,
+    openai_degraded: Option<gateway_store::topology_inputs::OpenAiDegradedTopology>,
     db_pools: Vec<Value>,
     account_snaps: Vec<AccountSnapshotRow>,
     api_endpoints: Vec<Value>,
@@ -1215,6 +1245,7 @@ impl GeminiHostInventory {
 
 struct GatheredTopology {
     routing_snapshot: Arc<gateway_store::RoutingSnapshot>,
+    restrict_images_on_degraded: Option<bool>,
     input: TopologyInput,
     records_fingerprint: u64,
     routing_version: u64,
@@ -1836,7 +1867,11 @@ impl RustTopologyController {
             }
         };
 
-        self.inner.pushed.lock().degraded_changes.clear();
+        {
+            let mut pushed = self.inner.pushed.lock();
+            pushed.degraded_changes.clear();
+            pushed.image_policy_change = None;
+        }
         let (disk_res, pg_reads, gemini_fetch_opt) = tokio::join!(
             disk_fut,
             self.inner.data_port.load_pg(&day_key),
@@ -2077,6 +2112,14 @@ impl RustTopologyController {
         };
         let daily_gate = Some(gate_cfg);
 
+        let restrict_images_on_degraded = pg
+            .openai_degraded
+            .as_ref()
+            .and_then(|topo| topo.restrict_images_on_degraded);
+        let (openai_degraded, openai_recovery_warmup) = match pg.openai_degraded {
+            Some(topo) => (Some(topo.degraded), Some(topo.recovery_warmup)),
+            None => (None, None),
+        };
         let input = TopologyInput {
             vms,
             codex_runtime,
@@ -2098,13 +2141,15 @@ impl RustTopologyController {
                 .live_sources
                 .get()
                 .and_then(|ls| ls.health.snapshot_map_nonempty()),
-            openai_degraded: pg.openai_degraded,
+            openai_degraded,
+            openai_recovery_warmup,
             config_version,
             now_ms: now_f64,
         };
 
         Ok(GatheredTopology {
             routing_snapshot: routing_snap,
+            restrict_images_on_degraded,
             input,
             records_fingerprint: disk.records_fingerprint,
             routing_version,
@@ -2374,7 +2419,7 @@ impl RustTopologyController {
         let batch = vm2_schedcfg::telemetry::build_telemetry_batch(&gathered.input, &batch_live);
         // Serialize with engine publication (no I/O under lock) so a newer plugin push is not overwritten.
         let mut pushed = self.inner.pushed.lock();
-        let to_push = pushed.select(batch, now_u64, diff);
+        let to_push = pushed.select(batch, now_u64, diff, gathered.restrict_images_on_degraded);
         let mut nodes = Vec::with_capacity(to_push.len());
         let mut complete = true;
         for row in to_push {
@@ -4620,6 +4665,34 @@ impl WiredGatewayRuntime {
         Ok(())
     }
 
+    pub(crate) fn degraded_image_policy_callback(&self) -> Arc<dyn Fn(bool) + Send + Sync> {
+        let engine = Arc::clone(&self.engine);
+        let controller = self.rust_topology_controller.clone();
+        Arc::new(move |pause| {
+            let mut pushed = controller.as_ref().map(|ctrl| ctrl.inner.pushed.lock());
+            if let Some(state) = &mut pushed {
+                state.image_policy_change = Some(pause);
+                state.reset();
+            }
+            let snapshot = engine.config_snapshot();
+            let nodes = snapshot
+                .raw
+                .nodes
+                .iter()
+                .filter(|node| node.node_type == NodeType::CodexVm)
+                .map(|node| NodeTelemetryUpdate {
+                    node_key: node.node_key.clone(),
+                    restrict_images_on_degraded: Some(pause),
+                    ..Default::default()
+                })
+                .collect();
+            engine.update_telemetry(TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes,
+            });
+        })
+    }
+
     pub(crate) fn degraded_update_callback(&self) -> crate::cp_wire::plugins::DegradedUpdate {
         let engine = Arc::clone(&self.engine);
         let controller = self.rust_topology_controller.clone();
@@ -4627,12 +4700,25 @@ impl WiredGatewayRuntime {
             let node_key = CompactString::from(format!("codex_vm:{}", record.vm_id));
             let degraded = vm2_monitors::openai_degraded::needs_recovery(record);
             let restricted = record.restricted;
+            let now_ms = current_epoch_ms() as i64;
+            let warmup =
+                vm2_monitors::openai_degraded::active_recovery_warmup(record, now_ms).map(|w| {
+                    scheduler_proto::RecoveryWarmupTelemetry {
+                        max_concurrency: w.max_concurrency,
+                        until_ms: w.until_ms as u64,
+                    }
+                });
             let mut pushed = controller.as_ref().map(|ctrl| ctrl.inner.pushed.lock());
             if let Some(state) = &mut pushed {
                 state.by_key.remove(node_key.as_str());
-                state
-                    .degraded_changes
-                    .insert(node_key.clone(), (degraded, restricted));
+                state.degraded_changes.insert(
+                    node_key.clone(),
+                    DegradedChange {
+                        degraded,
+                        restricted,
+                        warmup,
+                    },
+                );
             }
             engine.update_telemetry(TelemetryBatchRequest {
                 source: TelemetrySource::Full,
@@ -4640,6 +4726,7 @@ impl WiredGatewayRuntime {
                     node_key,
                     openai_degraded: Some(degraded),
                     openai_degraded_restricted: Some(restricted),
+                    openai_recovery_warmup: Some(warmup),
                     ..Default::default()
                 }],
             });
@@ -6397,7 +6484,7 @@ mod tests {
         async fn load_pg(&self, _day_key: &str) -> PgTopologyReads {
             let st = self.state.lock();
             PgTopologyReads {
-                openai_degraded_res: Ok(Some(HashMap::new())),
+                openai_degraded_res: Ok(Some(Default::default())),
                 pools_res: st.pools_res.clone(),
                 accounts_res: Ok(Vec::new()),
                 endpoints_res: Ok(Vec::new()),
@@ -7766,17 +7853,48 @@ mod tests {
     #[test]
     fn in_flight_topology_preserves_newer_plugin_restriction_and_recovery() {
         let mut state = PushedTelemetryState::default();
-        for (degraded, restricted) in [(true, false), (true, true), (false, false)] {
-            state
-                .degraded_changes
-                .insert("codex_vm:a".into(), (degraded, restricted));
+        let warmup = Some(scheduler_proto::RecoveryWarmupTelemetry {
+            max_concurrency: 1,
+            until_ms: 1_800_000_000_000,
+        });
+        for (degraded, restricted, w) in [
+            (true, false, None),
+            (true, true, None),
+            (false, false, warmup),
+            (false, false, None),
+        ] {
+            state.degraded_changes.insert(
+                "codex_vm:a".into(),
+                DegradedChange {
+                    degraded,
+                    restricted,
+                    warmup: w,
+                },
+            );
             state.reset();
             let stale = serde_json::json!({
-                "node_key": "codex_vm:a", "openai_degraded_restricted": !restricted
+                "node_key": "codex_vm:a",
+                "openai_degraded_restricted": !restricted,
+                "openai_recovery_warmup": serde_json::json!({"max_concurrency": 2, "until_ms": 99}),
             });
-            let selected = state.select(vec![stale], 1, false);
+            state.image_policy_change = Some(restricted);
+            let selected = state.select(vec![stale], 1, false, Some(!restricted));
+            assert_eq!(selected[0]["restrict_images_on_degraded"], restricted);
             assert_eq!(selected[0]["openai_degraded"], degraded);
             assert_eq!(selected[0]["openai_degraded_restricted"], restricted);
+            match w {
+                Some(expected) => {
+                    assert_eq!(
+                        selected[0]["openai_recovery_warmup"]["max_concurrency"],
+                        expected.max_concurrency
+                    );
+                    assert_eq!(
+                        selected[0]["openai_recovery_warmup"]["until_ms"],
+                        expected.until_ms
+                    );
+                }
+                None => assert!(selected[0]["openai_recovery_warmup"].is_null()),
+            }
         }
     }
 
@@ -7948,7 +8066,7 @@ mod tests {
             let validated = reads
                 .try_into_validated()
                 .map_err(|(q, err)| format!("PG query `{q}` failed on real PG18: {err}"))?;
-            if validated.openai_degraded != Some(HashMap::new()) {
+            if validated.openai_degraded != Some(Default::default()) {
                 return Err("expected an authoritative empty plugin restriction set".into());
             }
             if validated.db_pools.len() != 1 {
@@ -8071,7 +8189,7 @@ mod tests {
                 store.plugins().upsert_slot_state(&state).await.map_err(|e| e.to_string())?
                     .publish(store.cache().as_ref());
                 let loaded = gw.scheduler_store.load_topology_openai_degraded().await.map_err(|e| e.to_string())?;
-                if loaded.as_ref().and_then(|m| m.get(&record.vm_id)) != Some(&restricted)
+                if loaded.as_ref().and_then(|m| m.degraded.get(&record.vm_id)) != Some(&restricted)
                     || !ctrl.sync_topology("resync_wake").await || tier() != Some((1, Some(true))) {
                     return Err("plugin verdict lost during topology reload".into());
                 }
@@ -8091,7 +8209,7 @@ mod tests {
             if published.get() != Some(&("vm-codex-pg18".into(), false))
                 || !ctrl.sync_topology("resync_wake").await || tier() != Some((6, Some(false)))
                 || gw.scheduler_store.load_topology_openai_degraded().await
-                    .map_err(|e| e.to_string())? != Some(HashMap::new())
+                    .map_err(|e| e.to_string())? != Some(Default::default())
                 || !recovered_row.as_ref().is_some_and(|r| {
                     r.status == "normal"
                         && !r.restricted
@@ -8101,6 +8219,90 @@ mod tests {
             {
                 return Err(format!(
                     "VM cooldown clear must commit normal state and push recovery immediately: {recovered_row:?}"
+                ));
+            }
+
+            let orig_max_conc = engine
+                .live_snapshot()
+                .nodes
+                .into_iter()
+                .find(|n| n.node_key == "codex_vm:vm-codex-pg18")
+                .map(|n| n.max_concurrency)
+                .ok_or_else(|| "missing vm-codex-pg18 live snapshot".to_owned())?;
+            store
+                .plugins()
+                .upsert_plugin(&vm2_store::repos::plugins::PluginRecord {
+                    id: vm2_monitors::openai_degraded::PLUGIN_ID.into(),
+                    enabled: true,
+                    config: serde_json::json!({
+                        "restrict_images_on_degraded": true,
+                        "recovery_warmup_concurrency": 1,
+                        "recovery_warmup_hours": 12,
+                    }),
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .publish(store.cache().as_ref());
+            store
+                .plugins()
+                .upsert_slot_state(&record)
+                .await
+                .map_err(|e| e.to_string())?
+                .publish(store.cache().as_ref());
+            let image_policy = || engine.config_snapshot().get_node_rt("codex_vm:vm-codex-pg18")
+                .map(|rt| rt.inner.lock().restrict_images_on_degraded);
+            if image_policy() != Some(false) || !ctrl.sync_topology("resync_wake").await || image_policy() != Some(true) {
+                return Err("PG image policy was not applied to the restricted slot".into());
+            }
+            let client = admin.get().await.map_err(|e| e.to_string())?;
+            let plugin = format!("\"{schema}\".plugins");
+            let original: String = client.query_one(&format!("SELECT config_json FROM {plugin} WHERE id='openai-degraded'"), &[])
+                .await.map_err(|e| e.to_string())?.get(0);
+            client.batch_execute(&format!("ALTER TABLE {plugin} ALTER COLUMN config_json DROP NOT NULL"))
+                .await.map_err(|e| e.to_string())?;
+            for invalid in [Some("{"), Some(""), None, Some("null"), Some(r#"{"restrict_images_on_degraded":"bad"}"#)] {
+                client.execute(&format!("UPDATE {plugin} SET config_json=$1 WHERE id='openai-degraded'"), &[&invalid]).await.map_err(|e| e.to_string())?;
+                if !ctrl.sync_topology("resync_wake").await || image_policy() != Some(true) {
+                    return Err("malformed plugin config must preserve the live image policy without blocking topology sync".into());
+                }
+            }
+            for (enabled, config, expected) in [(false, &original[..], false), (true, &original[..], true), (true, "{}", false), (true, &original[..], true)] {
+                client.execute(&format!("UPDATE {plugin} SET enabled=$1,config_json=$2 WHERE id='openai-degraded'"), &[&enabled, &config]).await.map_err(|e| e.to_string())?;
+                if !ctrl.sync_topology("resync_wake").await || image_policy() != Some(expected) {
+                    return Err("valid plugin config or disable must refresh image policy".into());
+                }
+            }
+            drop(client);
+            let noop_update: crate::cp_wire::plugins::DegradedUpdate = Arc::new(|_| {});
+            crate::cp_wire::p6r::recover_degraded_slot(&store, &record.vm_id, &noop_update)
+                .await
+                .map_err(|e| e.to_string())?;
+            let warmed_topo = gw
+                .scheduler_store
+                .load_topology_openai_degraded()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !warmed_topo.as_ref().is_some_and(|t| {
+                t.degraded.is_empty()
+                    && t.recovery_warmup
+                        .get(&record.vm_id)
+                        .is_some_and(|w| w.max_concurrency == 1 && w.until_ms > engine.now_ms())
+            }) || !ctrl.sync_topology("resync_wake").await
+            {
+                return Err(format!(
+                    "recovery warmup must persist to PG and load into topology: {warmed_topo:?}"
+                ));
+            }
+            let warmed_live = engine
+                .live_snapshot()
+                .nodes
+                .into_iter()
+                .find(|n| n.node_key == "codex_vm:vm-codex-pg18")
+                .map(|n| (n.max_concurrency, n.effective_max_concurrency));
+            if warmed_live != Some((orig_max_conc, orig_max_conc.min(1))) {
+                return Err(format!(
+                    "recovery warmup must cap effective_max_concurrency without overwriting max_concurrency: {warmed_live:?}"
                 ));
             }
 

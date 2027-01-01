@@ -1193,17 +1193,6 @@ const ACCESS_ANTHROPIC: SettingPage = {
     ]),
     G('请求', [
       S('保留 Claude Code 自带提示词', c('official_cc_passthrough')),
-      N(
-        '本地上下文上限',
-        'anthropic.max_context_tokens',
-        'token',
-        0,
-        100000000,
-        {
-          read: (raw) => (raw === undefined ? 1000000 : raw),
-          hint: '超过该阈值在转发给 Anthropic 前本地返回 400；默认 1000000，填 0 关闭本地拦截。',
-        }
-      ),
       C('自动压缩窗口', c('auto_compact_window'), [
         [null, '按模型'],
         [200000, '200K'],
@@ -1900,6 +1889,42 @@ const SYSTEM: readonly SettingPage[] = [
           maxAt: 'max_body_mib',
           hint: '三家共用。',
         }),
+      ]),
+      G('上下文超限', [
+        C(
+          '超出时怎么处理',
+          'context_limit.action',
+          [
+            ['off', '关闭'],
+            ['observe', '只记录'],
+            ['block', '拦截'],
+            ['compress', '压缩（暂未启用，按只记录运行）'],
+          ],
+          {
+            read: (raw) => (raw === undefined ? 'block' : raw),
+            hint: '超过拦截线时本地提前处理，不占账号槽位也不计费。校准样本不够的模型先只记录不拦截；压缩请求会自动放行。',
+            say: {
+              off: '不做本地上下文拦截，全部交给上游判断。',
+              observe:
+                '不拦截请求，在日志里记下估算值、校准值、上游真实值和是否会拦截，方便对账。',
+              block:
+                '在选号前返回与上游一致的超限错误，让客户端自动压缩；校准样本不够的模型会先只记录。',
+              compress:
+                '服务端压缩暂未上线，当前会按只记录放行并记日志，不会误拦请求。',
+            },
+          }
+        ),
+        N(
+          '100 万窗口拦截线',
+          'context_limit.threshold_tokens',
+          'token',
+          0,
+          100000000,
+          {
+            read: (raw) => (raw === undefined ? 970000 : raw),
+            hint: '默认 970000。窗口不是 100 万的模型按已核实窗口的 97% 算，窗口不明的不拦；填 0 表示关闭。',
+          }
+        ),
       ]),
     ],
     more: [],

@@ -1,7 +1,22 @@
 export type CustomSpecOs = 'macos' | 'linux' | 'windows'
 
 export type ComputerSource =
-  'builtin' | 'user_db' | 'merged_prefer_user' | 'custom_spec'
+  'synthetic' | 'user_db' | 'merged_prefer_user' | 'custom_spec' | 'builtin'
+
+/** `kin-computer capabilities` 返回的内置备份库能力与各系统条目计数。 */
+export type ComputerCapabilities = {
+  schema_version: number
+  builtin_backup_enabled: boolean
+  builtin_counts: {
+    linux: number
+    macos: number
+    macos_arm64: number
+    macos_x64: number
+    windows: number
+  }
+  supported_os?: string[]
+  algorithms?: string[]
+}
 
 export type CustomSpecHardware = Record<string, string | number>
 
@@ -32,7 +47,14 @@ export type CustomSpecInput = {
   mac_oui?: string
 }
 
-export type ComputerDatabaseKind = 'macos' | 'pc'
+export type ComputerDatabaseKind = 'linux' | 'windows' | 'macos' | 'pc'
+
+export type ComputerDatabaseDistribution = {
+  linux?: number
+  windows?: number
+  macos: number
+  pc: number
+}
 
 export type SharedDatabaseItem = {
   id: string
@@ -47,7 +69,8 @@ export type SharedDatabase = {
   entries: number
   limit: number
   kinds: ComputerDatabaseKind[]
-  distribution: { macos: number; pc: number }
+  distribution: ComputerDatabaseDistribution
+  capabilities?: ComputerCapabilities
   stripped_fields: Record<string, number>
   updated_at: string | null
   updated_by: string | null
@@ -61,7 +84,7 @@ export type ComputerDatabaseReport = {
   total: number
   entries: number
   kinds: ComputerDatabaseKind[]
-  distribution: { macos: number; pc: number }
+  distribution: ComputerDatabaseDistribution
   stripped_fields: Record<string, number>
   ignored_fields: Record<string, number>
   warnings: string[]

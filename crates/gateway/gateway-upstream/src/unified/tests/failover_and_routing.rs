@@ -3863,7 +3863,7 @@ fn claude_retry_veto_survives_both_sse_decoders() {
 async fn claude_retry_veto_before_first_sse_frame() {
     use super::thinking_signature_repair::exec_anthropic_json_or_sse;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     for veto in ["none", "header", "response_headers"] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3888,12 +3888,31 @@ async fn claude_retry_veto_before_first_sse_frame() {
                 body.len() + 200
             );
             while let Ok((mut socket, _)) = listener.accept().await {
-                let mut buf = [0u8; 16384];
-                if socket.read(&mut buf).await.unwrap() != 0 {
-                    seen.fetch_add(1, Ordering::SeqCst);
-                    socket.write_all(response.as_bytes()).await.unwrap();
-                    socket.shutdown().await.unwrap();
+                let mut lines = BufReader::new(&mut socket).lines();
+                if lines.next_line().await.unwrap().is_none() {
+                    continue;
                 }
+                seen.fetch_add(1, Ordering::SeqCst);
+                let mut content_length = None;
+                loop {
+                    let line = lines.next_line().await.unwrap().expect("request headers");
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = Some(value.trim().parse::<u64>().unwrap());
+                    }
+                }
+                let len = content_length.expect("request Content-Length");
+                let mut request = lines.into_inner().take(len);
+                let read = tokio::io::copy(&mut request, &mut tokio::io::sink())
+                    .await
+                    .unwrap();
+                assert_eq!(read, len);
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
             }
         });
         let (runner, _) = claude_slot_pair(
@@ -3906,11 +3925,12 @@ async fn claude_retry_veto_before_first_sse_frame() {
             "req-disconnect",
             json!({
                 "model":"claude-sonnet-4-6", "stream":true,"max_tokens":128000,
-                "messages":[{"role":"user", "content":"hello"}]
+                "messages":[{"role":"user", "content":"x".repeat(16 * 1024)}]
             }),
         )
         .await;
         server.abort();
+        assert!(server.await.unwrap_err().is_cancelled(), "veto={veto}");
         assert!(status >= 400);
         assert_eq!(
             hits.load(Ordering::SeqCst),

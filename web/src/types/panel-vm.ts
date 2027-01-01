@@ -1,4 +1,5 @@
 import type {
+  ComputerCapabilities,
   CreateOptionDatabase,
   CreateOptionSpec,
 } from '@/types/panel-computer-specs'
@@ -249,6 +250,9 @@ export type OpenAiDegradationState = {
   degraded_threshold?: number
   /** 受限期间生图专属密钥仍可调用该槽位。 */
   image_key_available?: boolean
+  warmup_max_concurrency?: number | null
+  warmup_until?: string | null
+  warmup_until_ms?: number | null
   manual_hold?: boolean | null
 }
 
@@ -459,6 +463,8 @@ export type VmCreateOptions = {
   /** 当前用户可选的自有真机库（本人 + 管理员共享）。旧后端缺省。 */
   /** 系统唯一的共享真机数据库（条目统计）；未启用时为 null。 */
   computer_database?: CreateOptionDatabase | null
+  /** `kin-computer capabilities` 返回的内置备份库能力与条目计数。 */
+  computer_capabilities?: ComputerCapabilities | null
 }
 
 export type VmSmbios = {
@@ -1404,11 +1410,11 @@ export type AccountImportAuthUrlResponse = {
   auth_url: string
   session_id: string
   draft_scope_id: string
+  expires_at: number
   platform: 'anthropic' | 'openai'
   flavor?: string
   proxy_id?: string | null
   proxy_hint?: string | null
-  expires_in?: number
 }
 
 export type AccountImportExchangeResponse = {

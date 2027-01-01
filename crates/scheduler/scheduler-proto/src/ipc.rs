@@ -106,6 +106,12 @@ pub struct ModelGroupQuotaTelemetry {
     pub paused_until_ms: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryWarmupTelemetry {
+    pub max_concurrency: u32,
+    pub until_ms: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct NodeTelemetryUpdate {
     pub node_key: NodeKey,
@@ -267,7 +273,15 @@ pub struct NodeTelemetryUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openai_degraded_restricted: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restrict_images_on_degraded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openai_degraded: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::serde_patch::double_option"
+    )]
+    pub openai_recovery_warmup: Option<Option<RecoveryWarmupTelemetry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_weight_reset_7d_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

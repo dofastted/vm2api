@@ -71,6 +71,7 @@ import {
   WsTerminal,
 } from '@/components/ws-terminal-lazy'
 import type { SupplierTag } from '@/features/afo/types'
+import { usePendingLogin } from '@/features/auth/pending-login'
 import { GeminiRedeemDialog } from '@/features/billing/gemini-redeem-dialog'
 import {
   buildNodePoolsIndex,
@@ -1617,6 +1618,10 @@ export function GeminiLogin({
   const [loggedIn, setLoggedIn] = useState(false)
   const [credentialStepStarted, setCredentialStepStarted] = useState(false)
   const [authWaitTimedOut, setAuthWaitTimedOut] = useState(false)
+  const [connectionError, setConnectionError] = useState('')
+  const [attempt, setAttempt] = useState(0)
+  const linkPanel = useRef<HTMLDivElement>(null)
+  const linkText = useRef<HTMLTextAreaElement>(null)
   const [onboarding, setOnboarding] = useState<{
     initial: GeminiOnboarding | null
   } | null>(null)
@@ -1656,9 +1661,12 @@ export function GeminiLogin({
   }
 
   const resetConnection = () => {
+    setAttempt((value) => value + 1)
     setConnected(false)
+    setConnectionError('')
+    setCodeInput('')
     setAuthWaitTimedOut(false)
-    setAuthUrl(initialAuthUrl)
+    setAuthUrl('')
     setCodeError(null)
     setCopyState(null)
     setSubmitted(false)
@@ -1676,7 +1684,21 @@ export function GeminiLogin({
   }
 
   useEffect(() => {
-    if (!canStart || !connected || authUrl || loggedIn) {
+    const field = linkText.current
+    if (!authUrl || !field) return
+    const fit = () => {
+      field.style.height = 'auto'
+      field.style.height = `${field.scrollHeight + 2}px`
+    }
+    fit()
+    linkPanel.current?.scrollIntoView({ block: 'start' })
+    const observer = new ResizeObserver(fit)
+    if (field.parentElement) observer.observe(field.parentElement)
+    return () => observer.disconnect()
+  }, [authUrl])
+
+  useEffect(() => {
+    if (!canStart || connectionError || authUrl || loggedIn) {
       setAuthWaitTimedOut(false)
       return
     }
@@ -1685,7 +1707,7 @@ export function GeminiLogin({
       GEMINI_AUTH_LINK_TIMEOUT_MS
     )
     return () => window.clearTimeout(timer)
-  }, [authUrl, canStart, connected, loggedIn])
+  }, [attempt, authUrl, canStart, connectionError, loggedIn])
 
   const loginStep = loggedIn
     ? 4
@@ -1694,12 +1716,19 @@ export function GeminiLogin({
       : authUrl
         ? 2
         : 1
-  const loginStepLabels = [
-    '准备中',
-    '打开链接登录',
-    '粘贴回调链接或授权码',
-    '完成',
-  ]
+  const interrupted = !!connectionError || authWaitTimedOut || !canStart
+  usePendingLogin(
+    !loggedIn && !interrupted && (connected || !!authUrl || submitted)
+  )
+  const status = interrupted
+    ? '授权已暂停，请检查提示后重试。'
+    : submitted
+      ? '已回填授权码，正在等待登录完成。'
+      : loginStep === 3
+        ? '请粘贴回调链接或授权码。'
+        : authUrl
+          ? '请打开链接登录 Google 账号。'
+          : '正在准备 Google 授权链接…'
 
   if (onboarding) {
     return (
@@ -1722,31 +1751,14 @@ export function GeminiLogin({
 
   return (
     <div data-gemini-cli-login='' className='space-y-3'>
-      <p className='text-xs text-muted-foreground'>
-        在隔离沙箱中运行 <span className='font-mono'>agy</span> CLI 终端完成
-        Google OAuth 授权。系统会自动选择 Google
-        登录并生成链接，遇到无法识别的页面会停下等待你的操作。
-      </p>
-      <ol
+      <p
+        role='status'
         aria-label='Google 授权进度'
         data-gemini-login-step={loginStep}
-        className='grid grid-cols-2 gap-2 text-xs sm:grid-cols-4'
+        className='text-sm font-medium'
       >
-        {loginStepLabels.map((label, index) => {
-          const step = index + 1
-          const active = step === loginStep
-          const complete = step < loginStep
-          return (
-            <li
-              key={label}
-              className={`rounded-md border px-2 py-1.5 ${active ? 'border-primary bg-primary/10 text-foreground' : complete ? 'border-border/80 text-muted-foreground' : 'border-border/50 text-muted-foreground/70'}`}
-              aria-current={active ? 'step' : undefined}
-            >
-              {step}. {label}
-            </li>
-          )
-        })}
-      </ol>
+        {status}
+      </p>
       {oauthBlockedReason ? (
         <p role='alert' className='text-xs text-destructive'>
           {oauthBlockedReason}
@@ -1759,43 +1771,51 @@ export function GeminiLogin({
       ) : null}
 
       {authUrl ? (
-        <div className='space-y-2 rounded-md border border-primary/50 bg-primary/5 p-3'>
-          <Label htmlFor={`gemini-auth-url-${environmentId}`}>
-            Google 授权链接
-          </Label>
-          <Input
+        <div
+          ref={linkPanel}
+          className='scroll-my-20 space-y-2 rounded-lg border border-primary/50 bg-primary/5 p-3 max-sm:scroll-mt-52'
+        >
+          <div className='flex flex-wrap items-center justify-between gap-2'>
+            <Label htmlFor={`gemini-auth-url-${environmentId}`}>
+              Google 授权链接
+            </Label>
+            <div className='flex flex-wrap items-center gap-2'>
+              <Button asChild className='max-sm:min-h-11'>
+                <a
+                  href={authUrl}
+                  target='_blank'
+                  rel='noreferrer'
+                  onClick={() => setCredentialStepStarted(true)}
+                >
+                  <ExternalLink className='size-4' aria-hidden='true' />
+                  打开 Google 授权页
+                </a>
+              </Button>
+              <Button
+                type='button'
+                className='max-sm:min-h-11'
+                variant='outline'
+                onClick={handleCopy}
+              >
+                {copyState === 'copied' ? (
+                  <Check className='size-4' aria-hidden='true' />
+                ) : (
+                  <Copy className='size-4' aria-hidden='true' />
+                )}
+                {copyState === 'copied' ? '已复制链接' : '复制链接'}
+              </Button>
+            </div>
+          </div>
+          <textarea
+            ref={linkText}
             id={`gemini-auth-url-${environmentId}`}
             readOnly
+            autoComplete='off'
+            spellCheck={false}
             value={authUrl}
-            className='font-mono text-xs'
+            className='block w-full resize-none rounded-md border border-input bg-background px-3 py-2 font-mono text-xs break-all'
             onFocus={(event) => event.currentTarget.select()}
           />
-          <div className='flex flex-wrap items-center gap-2'>
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              onClick={handleCopy}
-            >
-              {copyState === 'copied' ? (
-                <Check className='size-4' aria-hidden='true' />
-              ) : (
-                <Copy className='size-4' aria-hidden='true' />
-              )}
-              {copyState === 'copied' ? '已复制链接' : '复制链接'}
-            </Button>
-            <Button asChild size='sm' variant='outline'>
-              <a
-                href={authUrl}
-                target='_blank'
-                rel='noreferrer'
-                onClick={() => setCredentialStepStarted(true)}
-              >
-                <ExternalLink className='size-4' aria-hidden='true' />
-                打开 Google 授权页
-              </a>
-            </Button>
-          </div>
           {copyState === 'copied' ? (
             <p role='status' className='text-xs text-muted-foreground'>
               已复制授权链接，请在使用此环境绑定代理的浏览器中打开。
@@ -1812,21 +1832,13 @@ export function GeminiLogin({
         </div>
       ) : canStart ? (
         <div
-          role={authWaitTimedOut ? 'alert' : 'status'}
+          role={authWaitTimedOut || connectionError ? 'alert' : 'status'}
           className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'
         >
-          <span>{geminiAuthWaitMessage(connected, authWaitTimedOut)}</span>
-          {authWaitTimedOut ? (
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              onClick={restartTerminal}
-              disabled={!canStart || loggedIn}
-            >
-              重启终端
-            </Button>
-          ) : null}
+          <span>
+            {connectionError ||
+              geminiAuthWaitMessage(connected, authWaitTimedOut)}
+          </span>
         </div>
       ) : null}
 
@@ -1849,8 +1861,8 @@ export function GeminiLogin({
             maxLength={3500}
             value={codeInput}
             placeholder='粘贴 https://antigravity.google/oauth-callback?code=... 或授权码'
-            disabled={submitted || loggedIn}
-            className='min-w-0 flex-1 font-mono text-xs'
+            disabled={!connected || submitted || loggedIn}
+            className='min-w-0 flex-1 basis-56 font-mono text-xs max-sm:min-h-11'
             onChange={(event) => {
               setCodeInput(event.target.value)
               if (event.target.value.trim()) setCredentialStepStarted(true)
@@ -1878,67 +1890,75 @@ export function GeminiLogin({
           <p role='alert' className='text-xs text-destructive'>
             {codeError}
           </p>
-        ) : submitted && !loggedIn ? (
-          <p role='status' className='text-xs text-muted-foreground'>
-            已将授权码回填至 agy CLI 终端，正在等待凭据落地与环境同步…
-          </p>
         ) : null}
       </form>
 
       {canStart ? (
-        <div
-          aria-label='agy CLI 授权终端'
-          className='h-[min(360px,55dvh)] rounded-md border border-border/80 bg-black/95 p-1'
-        >
-          <WsTerminal
-            key={environmentId}
-            ref={terminalRef}
-            officialLogin
-            authProvider='gemini'
-            ticketPath={`${resource}/terminal-ticket`}
-            socketPath={`${resource}/terminal/ws`}
-            canReconnect={canStart && !loggedIn}
-            onReconnect={resetConnection}
-            onAuthUrl={(url) => {
-              if (url) {
-                setAuthWaitTimedOut(false)
-                setAuthUrl(url)
+        <details className='rounded-md border px-3'>
+          <summary className='cursor-pointer py-3 text-sm font-medium'>
+            查看终端
+          </summary>
+          <p className='pb-2 text-xs text-muted-foreground'>
+            agy CLI 自动生成链接。仅在需要检查连接或手动操作时使用终端。
+          </p>
+          <div
+            aria-label='agy CLI 授权终端'
+            className='h-[min(360px,55dvh)] rounded-md border border-border/80 bg-black/95 p-1'
+          >
+            <WsTerminal
+              key={environmentId}
+              ref={terminalRef}
+              officialLogin
+              authProvider='gemini'
+              ticketPath={`${resource}/terminal-ticket`}
+              socketPath={`${resource}/terminal/ws`}
+              canReconnect={canStart && !loggedIn}
+              onReconnect={resetConnection}
+              onAuthUrl={(url) => {
+                if (url) {
+                  setCodeInput('')
+                  setCodeError(null)
+                  setCopyState(null)
+                  setConnectionError('')
+                  setAuthWaitTimedOut(false)
+                  setAuthUrl(url)
+                  setCredentialStepStarted(false)
+                  setSubmitted(false)
+                }
+              }}
+              onAuthError={(message) => {
+                setConnectionError(message)
+                setAuthUrl('')
+                setCodeInput('')
                 setCredentialStepStarted(false)
-                setSubmitted(false)
-              }
-            }}
-            onAuthError={(message) => {
-              setAuthWaitTimedOut(false)
-              setSubmitted(false)
-              setCodeError(message)
-            }}
-            onConnectionChange={(next) => {
-              setConnected(next)
-              if (!next) {
                 setAuthWaitTimedOut(false)
-                if (connected && !loggedIn)
-                  setCodeError(
-                    (previous) =>
-                      previous ||
-                      '授权终端已断开，当前链接可能已过期。请点击“重启终端”生成新链接后再试'
-                  )
                 setSubmitted(false)
-              }
-            }}
-            onLogin={(result) => {
-              setSubmitted(false)
-              setLoggedIn(true)
-              toast.success('已完成 Google 授权换票，开始接入验证')
-              const updated =
-                result?.environment &&
-                typeof result.environment === 'object' &&
-                'id' in result.environment
-                  ? (result.environment as GeminiEnvironment)
-                  : null
-              setOnboarding({ initial: updated?.onboarding ?? null })
-            }}
-          />
-        </div>
+                setCodeError(null)
+              }}
+              onConnectionChange={(next) => {
+                setConnected(next)
+                if (next) setConnectionError('')
+                if (!next) {
+                  setAuthWaitTimedOut(false)
+                  if (connected && !loggedIn) setAuthUrl('')
+                  setSubmitted(false)
+                }
+              }}
+              onLogin={(result) => {
+                setSubmitted(false)
+                setLoggedIn(true)
+                toast.success('已完成 Google 授权换票，开始接入验证')
+                const updated =
+                  result?.environment &&
+                  typeof result.environment === 'object' &&
+                  'id' in result.environment
+                    ? (result.environment as GeminiEnvironment)
+                    : null
+                setOnboarding({ initial: updated?.onboarding ?? null })
+              }}
+            />
+          </div>
+        </details>
       ) : null}
     </div>
   )
@@ -2739,6 +2759,7 @@ export function GeminiEnvironments({
   const importCompleted =
     isImport &&
     (Boolean(batchImportSummary) || (Boolean(createdId) && !isOAuthInProgress))
+  const authorizing = Boolean(createdId && loginEnvId === createdId)
 
   const hasValidProxyInput =
     (proxyId === PROXY_RANDOM && randomReady) ||
@@ -2750,6 +2771,12 @@ export function GeminiEnvironments({
     : !canInstall
       ? '请先安装并激活 Gemini 载荷后再使用 agy CLI 终端授权。'
       : null
+  const importStep =
+    importCompleted || (authorizing && environment?.auth_state === 'authorized')
+      ? 4
+      : authorizing || hasValidProxyInput
+        ? 3
+        : 2
   const handleLoggedIn = (updated?: GeminiEnvironment | null) => {
     if (
       updated?.onboarding?.status !== 'completed' ||
@@ -3060,13 +3087,32 @@ export function GeminiEnvironments({
       aria-label='Gemini 宿主环境'
     >
       {isImport ? (
-        <p className='text-sm text-muted-foreground'>
-          在宿主机导入 Gemini 账号，不创建虚拟机。已有账号在{' '}
-          <Link to='/vm' className='text-primary underline'>
-            虚拟机
-          </Link>{' '}
-          管理。
-        </p>
+        <div className='space-y-3'>
+          <ol
+            aria-label='Gemini 导入进度'
+            className='grid grid-cols-4 gap-1 rounded-lg border bg-card p-1 text-xs sm:text-sm'
+          >
+            {['账号', '代理和规格', '登录', '上线验证'].map((label, index) => (
+              <li
+                key={label}
+                className='flex flex-col items-center gap-1 rounded-md p-2 text-center text-muted-foreground aria-[current=step]:bg-accent aria-[current=step]:font-medium aria-[current=step]:text-accent-foreground sm:flex-row sm:gap-2'
+                aria-current={importStep === index + 1 ? 'step' : undefined}
+              >
+                <span className='inline-flex size-5 items-center justify-center rounded-full border bg-background text-foreground'>
+                  {index + 1}
+                </span>
+                {label}
+              </li>
+            ))}
+          </ol>
+          <p className='text-sm text-muted-foreground'>
+            在宿主机导入 Gemini 账号，不创建虚拟机。已有账号在{' '}
+            <Link to='/vm' className='text-primary underline'>
+              虚拟机
+            </Link>{' '}
+            管理。
+          </p>
+        </div>
       ) : null}
       <GeminiStartupStatus inventory={inventory.data} />
       {isImport && isCragSubscription && cragSub?.sync_pending ? (
@@ -3209,67 +3255,89 @@ export function GeminiEnvironments({
           </section>
         ) : (
           <div className='space-y-4'>
-            <GeminiImportProxy
-              options={proxyOptions}
-              exits={exits}
-              openExits={openExits}
-              seats={seats}
-              proxyId={proxyId}
-              onSelectProxy={handleSelectProxy}
-              pasteText={proxyPasteText}
-              onPasteTextChange={setProxyPasteText}
-              disabled={busy}
-              proxiesError={proxies.isError}
-              createdId={createdId}
-            />
+            {!authorizing ? (
+              <>
+                <fieldset className='space-y-2'>
+                  <legend className='text-sm font-semibold'>
+                    1. 选择账号导入方式
+                  </legend>
+                  <div className='flex flex-wrap gap-2 text-sm'>
+                    <label className='flex min-h-11 cursor-pointer items-center gap-2 rounded-md border px-3 has-checked:border-primary has-checked:bg-accent'>
+                      <input
+                        type='radio'
+                        name='gemini-auth-method'
+                        checked={authMethod === 'oauth'}
+                        disabled={busy}
+                        onChange={() => {
+                          setAuthMethod('oauth')
+                          resetAccountImport()
+                        }}
+                      />
+                      Google 授权
+                    </label>
+                    <label className='flex min-h-11 cursor-pointer items-center gap-2 rounded-md border px-3 has-checked:border-primary has-checked:bg-accent'>
+                      <input
+                        type='radio'
+                        name='gemini-auth-method'
+                        checked={authMethod === 'oauth_file'}
+                        disabled={busy}
+                        onChange={() => {
+                          setAuthMethod('oauth_file')
+                          updateCreatedDraft(null)
+                          setLoginEnvId(null)
+                        }}
+                      />
+                      使用 RT 或者 JSON 格式导入
+                    </label>
+                  </div>
+                </fieldset>
+                <GeminiImportProxy
+                  options={proxyOptions}
+                  exits={exits}
+                  openExits={openExits}
+                  seats={seats}
+                  proxyId={proxyId}
+                  onSelectProxy={handleSelectProxy}
+                  pasteText={proxyPasteText}
+                  onPasteTextChange={setProxyPasteText}
+                  disabled={busy}
+                  proxiesError={proxies.isError}
+                  createdId={createdId}
+                />
+              </>
+            ) : null}
             <section
-              aria-label='步骤 2：授权与导入账号'
+              aria-label='步骤 3：授权与导入账号'
               className='space-y-3 rounded-lg border border-border/80 bg-card/50 p-4'
             >
-              <div className='flex flex-wrap items-center justify-between gap-2'>
-                <div className='flex items-center gap-2'>
-                  <span className='inline-flex size-5 items-center justify-center rounded-full bg-primary/12 text-xs font-semibold text-primary tabular-nums max-md:text-foreground'>
-                    2
-                  </span>
-                  <h3 className='text-sm font-semibold'>授权与导入账号</h3>
-                </div>
-              </div>
-              <fieldset className='space-y-2'>
-                <legend className='sr-only'>导入方式</legend>
-                <div className='flex flex-wrap gap-4 text-sm'>
-                  <label className='flex items-center gap-2'>
-                    <input
-                      type='radio'
-                      name='gemini-auth-method'
-                      checked={authMethod === 'oauth'}
-                      disabled={busy}
-                      onChange={() => {
-                        setAuthMethod('oauth')
-                        resetAccountImport()
-                      }}
-                    />
-                    Google 授权
-                  </label>
-                  <label className='flex items-center gap-2'>
-                    <input
-                      type='radio'
-                      name='gemini-auth-method'
-                      checked={authMethod === 'oauth_file'}
-                      disabled={busy}
-                      onChange={() => {
-                        setAuthMethod('oauth_file')
-                        updateCreatedDraft(null)
-                        setLoginEnvId(null)
-                      }}
-                    />
-                    使用 RT 或者 JSON 格式导入
-                  </label>
-                </div>
-              </fieldset>
-
               {authMethod === 'oauth' ? (
                 createdId && loginEnvId === createdId ? (
                   <div className='space-y-3'>
+                    <div className='flex flex-wrap items-center justify-between gap-2'>
+                      <div className='min-w-0 space-y-1 wrap-anywhere'>
+                        <h3 className='text-sm font-semibold'>
+                          {environment?.account?.email ||
+                            environment?.name ||
+                            createdId}
+                        </h3>
+                        <p className='text-xs text-muted-foreground'>
+                          Gemini 宿主 ·{' '}
+                          {boundProxy
+                            ? geminiProxyOptionLabel(boundProxy)
+                            : (environment?.proxy_id ?? '正在核对代理')}
+                        </p>
+                      </div>
+                      {environment?.auth_state !== 'authorized' ? (
+                        <Button
+                          type='button'
+                          variant='outline'
+                          disabled={busy}
+                          onClick={() => setLoginEnvId(null)}
+                        >
+                          返回修改代理
+                        </Button>
+                      ) : null}
+                    </div>
                     <GeminiLogin
                       key={createdId}
                       environmentId={createdId}
@@ -3304,9 +3372,11 @@ export function GeminiEnvironments({
                       }
                     }}
                   >
+                    <h3 className='text-sm font-semibold'>
+                      3. 登录 Google 账号
+                    </h3>
                     <p className='text-sm text-muted-foreground'>
-                      通过所选代理在隔离沙箱中启动 agy CLI
-                      终端，输出官方授权链接并在浏览器登录后，回填授权码或回调链接即可完成导入。
+                      每次授权一个账号。点击后会自动显示完整链接，无需操作终端。登录后粘贴回调链接或授权码，系统会自动验证接入。
                     </p>
                     <div className='flex flex-wrap items-center gap-2'>
                       <Button
@@ -3315,7 +3385,13 @@ export function GeminiEnvironments({
                           operation.isPending &&
                           operation.variables?.type === 'start_oauth_import'
                         }
-                        disabled={busy || !canInstall || !hasValidProxyInput}
+                        className='max-sm:min-h-11 max-sm:w-full'
+                        disabled={
+                          busy ||
+                          !canInstall ||
+                          !hasValidProxyInput ||
+                          Boolean(inventory.data.oauth_runtime_issue)
+                        }
                       >
                         {createdId
                           ? '重新启动 Google 授权终端'

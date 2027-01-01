@@ -28,7 +28,7 @@ int fsync(int fd) {
         dprintf(marker, "%d %lld\n", getpid(), begin);
         close(marker);
     }
-    while (access("/tmp/loop-delay", F_OK) == 0 && now_ms() - begin < 10000) {
+    while (access("/tmp/loop-delay", F_OK) == 0 && now_ms() - begin < 15000) {
         usleep(10000);
     }
     int result = real_sync(fd);

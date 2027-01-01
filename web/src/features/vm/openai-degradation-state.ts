@@ -40,3 +40,52 @@ export const DEGRADATION_TONE: Record<DegradationKey, string> = {
     'border-[color:color-mix(in_oklch,var(--status-ok)_35%,transparent)] bg-[color:var(--status-ok-bg)] text-[color:var(--status-ok)]',
   unknown: 'border-border/70 bg-muted/60 text-muted-foreground',
 }
+
+export type ActiveRecoveryWarmup = {
+  maxConcurrency: number
+  until: string
+  untilMs: number
+  remainingLabel: string
+}
+
+export function activeRecoveryWarmup(
+  state:
+    | {
+        status?: string | null
+        restricted?: boolean | null
+        warmup_max_concurrency?: number | null
+        warmup_until?: string | null
+        warmup_until_ms?: number | null
+      }
+    | null
+    | undefined,
+  now: number = Date.now()
+): ActiveRecoveryWarmup | null {
+  if (!state || state.restricted || state.status === 'degraded') return null
+  const maxConcurrency = state.warmup_max_concurrency
+  if (
+    maxConcurrency == null ||
+    !Number.isFinite(maxConcurrency) ||
+    maxConcurrency <= 0
+  ) {
+    return null
+  }
+  const untilMs =
+    state.warmup_until_ms != null && Number.isFinite(state.warmup_until_ms)
+      ? state.warmup_until_ms
+      : state.warmup_until
+        ? Date.parse(state.warmup_until)
+        : Number.NaN
+  if (!Number.isFinite(untilMs) || untilMs <= now) return null
+  const remainingMs = untilMs - now
+  const remainingLabel =
+    remainingMs >= 3_600_000
+      ? `${Math.ceil(remainingMs / 3_600_000)}h`
+      : `${Math.max(1, Math.ceil(remainingMs / 60_000))}m`
+  return {
+    maxConcurrency,
+    until: state.warmup_until ?? new Date(untilMs).toISOString(),
+    untilMs,
+    remainingLabel,
+  }
+}

@@ -1,4 +1,4 @@
-import type { RefObject } from 'react'
+import { type RefObject, useEffect, useRef } from 'react'
 import {
   Dialog,
   DialogContent,
@@ -54,10 +54,18 @@ export function CreateVmBody({
   onDone: () => void
 }) {
   const draft = useCreateVmDraft({ onCreated: onDone, nodeId })
+  const form = useRef<HTMLDivElement>(null)
+  const lastExit = useRef(draft.exit.value)
+  useEffect(() => {
+    if (lastExit.current === draft.exit.value) return
+    lastExit.current = draft.exit.value
+    const body = form.current?.parentElement
+    if (body) body.scrollTop = body.scrollHeight
+  }, [draft.exit.value])
   return (
-    <>
+    <div ref={form} className='contents'>
       {draft.create.isPending ? <BlockLeave /> : null}
       <CreateVmForm draft={draft} variant='dialog' onCancel={onDone} />
-    </>
+    </div>
   )
 }

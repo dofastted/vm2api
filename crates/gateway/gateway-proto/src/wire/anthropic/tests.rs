@@ -8,6 +8,62 @@ use gateway_ir::{
 use http::HeaderValue;
 
 #[test]
+fn data_url_media_keeps_embedded_mime_and_explicit_override() {
+    let raw = json!({"model":"claude-test","max_tokens":32,"messages":[{"role":"user","content":[
+        {"type":"image","source":{"type":"url","url":"data:image/heic;base64,YQ=="}},
+        {"type":"image","source":{"type":"url","url":"data:image/jpeg;base64,YQ==","media_type":"image/webp"}},
+        {"type":"image","source":{"type":"url","url":"data:;base64,YQ=="}}
+    ]}]});
+    let req = AnthropicWireParser
+        .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &HeaderMap::new())
+        .unwrap();
+    let mimes: Vec<_> = req.items.iter().filter_map(|item| match &item.block {
+        FlatBlock::Media(media) if matches!(&media.source, MediaSource::Base64{data} if data == "YQ==") => Some(media.media_type.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(mimes, ["image/heic", "image/webp", "image/png"]);
+}
+
+#[test]
+fn same_index_kind_change_closes_thinking_before_text() {
+    let mut encoder = AnthropicStreamEncoder::new();
+    let mut out = BytesMut::new();
+    for event in [
+        FlatStreamEvent::ThinkingDelta {
+            index: 0,
+            text: "plan".into(),
+        },
+        FlatStreamEvent::TextDelta {
+            index: 0,
+            text: "done".into(),
+            phase: None,
+        },
+        FlatStreamEvent::Stop {
+            reason: FlatStopReason::EndTurn,
+            stop_sequence: None,
+            safeguard_results: None,
+        },
+    ] {
+        encoder.encode(event, &mut out).unwrap();
+    }
+    let frames = parse_sse_frames(&out);
+    let order: Vec<_> = frames
+        .iter()
+        .filter(|(ty, _)| matches!(ty.as_str(), "content_block_start" | "content_block_stop"))
+        .map(|(ty, v)| (ty.as_str(), v["index"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("content_block_start", 0),
+            ("content_block_stop", 0),
+            ("content_block_start", 1),
+            ("content_block_stop", 1)
+        ]
+    );
+}
+
+#[test]
 fn advisor_encrypted_content_extraction_owner_lineage_and_native_json_recording() {
     let std_blk = json!({"type": "advisor_tool_result", "tool_use_id": "srvtoolu_x",
         "content": {"type": "advisor_redacted_result", "encrypted_content": "enc_adv_std_0001"}});
@@ -2755,6 +2811,28 @@ fn google_ai_plan_leading_empty_thinking_before_text_remains_compatible_4159() {
     assert_eq!(content[0]["signature"], google_sig);
     assert_eq!(content[1]["type"], "text");
     assert_eq!(content[1]["text"], "Hello from Google AI Plan");
+}
+
+#[test]
+fn gemini_signature_does_not_acquire_an_anthropic_owner() {
+    let sig = "CiQBIx_gemini_not_anthropic_5577";
+    let (_, _, body) = run_anthropic_sse_and_json_4159(vec![
+        FlatStreamEvent::ThinkingDelta {
+            index: 0,
+            text: "plan".into(),
+        },
+        FlatStreamEvent::ThinkingSignature {
+            index: 0,
+            signature: VendorSignature::new(VendorProto::Gemini, Some("gem-5577".into()), sig),
+        },
+        FlatStreamEvent::Stop {
+            reason: FlatStopReason::EndTurn,
+            stop_sequence: None,
+            safeguard_results: None,
+        },
+    ]);
+    assert_eq!(body["content"][0]["signature"], sig);
+    assert_eq!(lookup_anthropic_signature_owner(sig), None);
 }
 
 #[test]

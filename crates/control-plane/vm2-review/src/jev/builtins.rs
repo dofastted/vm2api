@@ -50,6 +50,7 @@ pub struct JevBuiltins {
     pub legacy_rule_sources: Vec<(JsString, HardRule)>,
     /// `process.env.VM2_POLICY_MODE` (read once at startup; Node reads it on every normalization).
     pub policy_mode_env: Option<JsString>,
+    pub safe_jev_builtin_api_key: Option<String>,
 }
 
 fn text(v: &Value, key: &str) -> Result<JsString, String> {
@@ -141,6 +142,7 @@ impl JevBuiltins {
             hard_rules,
             legacy_rule_sources,
             policy_mode_env: None,
+            safe_jev_builtin_api_key: crate::jev::config::safe_jev_builtin_api_key(),
         })
     }
 
@@ -163,12 +165,21 @@ impl JevBuiltins {
             hard_rules: builtin_hard_rules(),
             legacy_rule_sources: Vec::new(),
             policy_mode_env: std::env::var("VM2_POLICY_MODE").ok().map(|s| w(&s)),
+            safe_jev_builtin_api_key: crate::jev::config::safe_jev_builtin_api_key(),
         }
     }
 
     /// Set the `VM2_POLICY_MODE` override (`None` = unset).
     pub fn with_policy_mode_env(mut self, value: Option<&str>) -> Self {
         self.policy_mode_env = value.map(w);
+        self
+    }
+
+    pub fn with_safe_jev_builtin_api_key(mut self, value: Option<&str>) -> Self {
+        self.safe_jev_builtin_api_key = value
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         self
     }
 

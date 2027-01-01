@@ -520,6 +520,7 @@ impl FailoverRunner {
         hop_request_id: &mut Option<String>,
         codex_http_fallback: &mut super::codex_ws_fallback::CodexHttpFallback,
         gemini_turn_meta: &mut crate::craggemini_client::GeminiTurnDispatchMeta,
+        google_submission: &mut crate::google_ai_plan::GoogleAiPlanSubmission,
         ctx: &UnifiedRequestContext,
         inbound: &ParsedInbound,
         draft: &AttemptDraft,
@@ -837,6 +838,9 @@ impl FailoverRunner {
                         persona_mask: attempt_persona_mask.clone(),
                         codex_kernel_account: None,
                         codex_interrupt_transport: None,
+                        service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                        outbound_service_tier: None,
+                        service_tier_trace: None,
                     };
                     let ep = ApiEndpointRecord {
                         id: slot_ctx.slot_id.clone(),
@@ -932,6 +936,9 @@ impl FailoverRunner {
                     persona_mask: attempt_persona_mask,
                     codex_kernel_account: None,
                     codex_interrupt_transport: None,
+                    service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                    outbound_service_tier: None,
+                    service_tier_trace: None,
                 };
                 let mut hdr_map = BTreeMap::new();
                 for (k, v) in &outbound.headers {
@@ -1235,6 +1242,14 @@ impl FailoverRunner {
                     None,
                 );
                 let has_tools = !draft.tools().is_empty() || envelope.body.has_any_tools();
+                let outbound_service_tier = envelope.body.service_tier.clone();
+                let service_tier_trace = super::billing_and_logging::build_service_tier_trace(
+                    slot_ctx.service_tier_policy,
+                    &draft.facts().requested_model,
+                    draft.params().service_tier.as_deref(),
+                    outbound_service_tier.as_deref(),
+                    slot_ctx.service_tier_fallback_reason.as_deref(),
+                );
                 let mut attempt_meta = DispatchedAttemptMeta {
                     upstream_model,
                     outbound_session_id,
@@ -1247,6 +1262,9 @@ impl FailoverRunner {
                     persona_mask: None,
                     codex_kernel_account: None,
                     codex_interrupt_transport: None,
+                    service_tier_policy: slot_ctx.service_tier_policy,
+                    outbound_service_tier,
+                    service_tier_trace,
                 };
 
                 let default_vm;
@@ -1281,6 +1299,7 @@ impl FailoverRunner {
                         fb_timeout,
                         idle_timeout,
                         Some(direct_ws_cancel.clone()),
+                        &mut codex_http_fallback.kernel_turn,
                     )
                     .await?;
                 attempt_meta.codex_kernel_account = envelope.account;
@@ -1405,6 +1424,17 @@ impl FailoverRunner {
                 }
                 let reasoning_effort =
                     resolve_codex_logged_reasoning_effort(body.get("reasoning"), None);
+                let outbound_service_tier = body
+                    .get("service_tier")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let service_tier_trace = super::billing_and_logging::build_service_tier_trace(
+                    slot_ctx.service_tier_policy,
+                    &draft.facts().requested_model,
+                    draft.params().service_tier.as_deref(),
+                    outbound_service_tier.as_deref(),
+                    slot_ctx.service_tier_fallback_reason.as_deref(),
+                );
                 let attempt_meta = DispatchedAttemptMeta {
                     upstream_model: upstream_model.clone(),
                     outbound_session_id,
@@ -1422,6 +1452,9 @@ impl FailoverRunner {
                     persona_mask: None,
                     codex_kernel_account: None,
                     codex_interrupt_transport: None,
+                    service_tier_policy: slot_ctx.service_tier_policy,
+                    outbound_service_tier,
+                    service_tier_trace,
                 };
                 let resp = self
                     .api_direct_client()
@@ -1622,6 +1655,9 @@ impl FailoverRunner {
                     persona_mask,
                     codex_kernel_account: None,
                     codex_interrupt_transport: None,
+                    service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                    outbound_service_tier: None,
+                    service_tier_trace: None,
                 };
                 Ok((
                     resp.status,
@@ -1680,6 +1716,7 @@ impl FailoverRunner {
                         Some(Duration::from_millis(
                             gap_cfg.effective_stream_idle_timeout_ms(routing_raw),
                         )),
+                        google_submission,
                     )
                     .await?;
                 let dec = GoogleInteractionsUpstreamEventDecoder::new(upstream_model.clone())
@@ -1699,6 +1736,9 @@ impl FailoverRunner {
                     persona_mask,
                     codex_kernel_account: None,
                     codex_interrupt_transport: None,
+                    service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                    outbound_service_tier: None,
+                    service_tier_trace: None,
                 };
                 Ok((
                     resp.status,
@@ -1803,6 +1843,9 @@ impl FailoverRunner {
                             persona_mask: None,
                             codex_kernel_account: None,
                             codex_interrupt_transport: None,
+                            service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                            outbound_service_tier: None,
+                            service_tier_trace: None,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
                         let mut resp = self
@@ -1868,6 +1911,23 @@ impl FailoverRunner {
                             headers: Some(flatten_headers_lowercase(&outbound.headers)),
                             cli_final_headers: None,
                         });
+                        let outbound_service_tier = match &outbound.payload {
+                            OpenAiApiDirectPayload::ChatCompletions { service_tier, .. } => {
+                                service_tier.clone()
+                            }
+                            OpenAiApiDirectPayload::StandardResponses(sr) => {
+                                sr.service_tier.clone()
+                            }
+                            OpenAiApiDirectPayload::Responses { .. } => None,
+                        };
+                        let service_tier_trace =
+                            super::billing_and_logging::build_service_tier_trace(
+                                slot_ctx.service_tier_policy,
+                                &draft.facts().requested_model,
+                                draft.params().service_tier.as_deref(),
+                                outbound_service_tier.as_deref(),
+                                slot_ctx.service_tier_fallback_reason.as_deref(),
+                            );
                         let attempt_meta = DispatchedAttemptMeta {
                             upstream_model: upstream_model.clone(),
                             outbound_session_id: session_id_for_log(
@@ -1886,6 +1946,9 @@ impl FailoverRunner {
                             persona_mask: None,
                             codex_kernel_account: None,
                             codex_interrupt_transport: None,
+                            service_tier_policy: slot_ctx.service_tier_policy,
+                            outbound_service_tier,
+                            service_tier_trace,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
                         let resp = self
@@ -1965,6 +2028,23 @@ impl FailoverRunner {
                             headers: Some(flatten_headers_lowercase(&outbound.headers)),
                             cli_final_headers: None,
                         });
+                        let outbound_service_tier = match &outbound.payload {
+                            OpenAiApiDirectPayload::ChatCompletions { service_tier, .. } => {
+                                service_tier.clone()
+                            }
+                            OpenAiApiDirectPayload::StandardResponses(sr) => {
+                                sr.service_tier.clone()
+                            }
+                            OpenAiApiDirectPayload::Responses { .. } => None,
+                        };
+                        let service_tier_trace =
+                            super::billing_and_logging::build_service_tier_trace(
+                                slot_ctx.service_tier_policy,
+                                &draft.facts().requested_model,
+                                draft.params().service_tier.as_deref(),
+                                outbound_service_tier.as_deref(),
+                                slot_ctx.service_tier_fallback_reason.as_deref(),
+                            );
                         let attempt_meta = DispatchedAttemptMeta {
                             upstream_model: upstream_model.clone(),
                             outbound_session_id,
@@ -1977,6 +2057,9 @@ impl FailoverRunner {
                             persona_mask: None,
                             codex_kernel_account: None,
                             codex_interrupt_transport: None,
+                            service_tier_policy: slot_ctx.service_tier_policy,
+                            outbound_service_tier,
+                            service_tier_trace,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
                         let resp = self
@@ -2050,6 +2133,9 @@ impl FailoverRunner {
                             persona_mask: None,
                             codex_kernel_account: None,
                             codex_interrupt_transport: None,
+                            service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                            outbound_service_tier: None,
+                            service_tier_trace: None,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
                         let resp = self

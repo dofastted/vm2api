@@ -34,14 +34,17 @@ import {
   TrendChart,
 } from '@/features/vm/vm-stats-dialog'
 import { summarizeUsageStats } from '@/features/vm/vm-stats-model'
+import { QuotaReminder } from './quota-reconciliation'
 
 export function KeyStatsDialog({
+  isAdmin = false,
   item,
   vms,
   vmsLoading = false,
   onOpenChange,
   onCloseAutoFocus,
 }: {
+  isAdmin?: boolean
   item: ApiKeyItem | null
   vms: Vm[]
   vmsLoading?: boolean
@@ -73,6 +76,9 @@ export function KeyStatsDialog({
           aria-label='密钥用量统计'
           className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3'
         >
+          {isAdmin && item && item.key_mode !== 'image_only' && (
+            <QuotaReminder keyId={item.id} />
+          )}
           {item ? (
             <StatsBody
               key={item.id}
