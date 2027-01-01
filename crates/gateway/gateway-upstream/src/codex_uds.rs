@@ -789,10 +789,19 @@ pub struct CodexRealtimeHangupRequest {
     pub body: Bytes,
 }
 
-struct ResolvedCodexTarget {
+#[derive(Clone)]
+pub(crate) struct ResolvedCodexTarget {
     socket_path: PathBuf,
     token: Option<Arc<str>>,
     is_shared: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CodexCancelOutcome {
+    Cancelled,
+    AlreadyEnded,
+    Unconfirmed,
+    NotAttempted,
 }
 
 pub fn is_codex_per_slot_mode() -> bool {
@@ -1645,30 +1654,61 @@ impl CodexUdsClient {
         }
     }
 
-    pub async fn cancel_request(&self, vm: &VmRuntimeRecord, request_id: &str) {
+    pub async fn cancel_request(
+        &self,
+        vm: &VmRuntimeRecord,
+        request_id: &str,
+    ) -> CodexCancelOutcome {
+        let target = self.resolve_codex_target(vm);
+        self.cancel_request_at(vm, &target, request_id).await
+    }
+
+    pub(crate) async fn cancel_request_at(
+        &self,
+        vm: &VmRuntimeRecord,
+        target: &ResolvedCodexTarget,
+        request_id: &str,
+    ) -> CodexCancelOutcome {
         let req_id = request_id.trim();
         if req_id.is_empty() {
-            return;
+            return CodexCancelOutcome::NotAttempted;
         }
-        let target = self.resolve_codex_target(vm);
         let Ok(payload) = serde_json::to_vec(&serde_json::json!({
             "request_id": req_id,
         })) else {
-            return;
+            return CodexCancelOutcome::NotAttempted;
         };
         let timeout = Duration::from_secs(1);
-        if let Ok(mut resp) = self
-            .send_uds_post_bytes_resolved(
-                vm,
-                &target,
-                CODEX_KERNEL_CANCEL_PATH,
-                Bytes::from(payload),
-                timeout,
-                timeout,
-            )
-            .await
-        {
-            let _ = resp.body.collect_bounded(4096).await;
+        let result = tokio::time::timeout(timeout, async {
+            let mut resp = self
+                .send_uds_post_bytes_resolved(
+                    vm,
+                    target,
+                    CODEX_KERNEL_CANCEL_PATH,
+                    Bytes::from(payload),
+                    timeout,
+                    timeout,
+                )
+                .await
+                .ok()?;
+            if resp.status != StatusCode::OK {
+                return None;
+            }
+            let bytes = resp.body.collect_bounded(4097).await.ok()?;
+            if bytes.len() > 4096 {
+                return None;
+            }
+            let ack: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            if ack["ok"] != true {
+                return None;
+            }
+            ack["cancelled"].as_bool()
+        })
+        .await;
+        match result {
+            Ok(Some(true)) => CodexCancelOutcome::Cancelled,
+            Ok(Some(false)) => CodexCancelOutcome::AlreadyEnded,
+            _ => CodexCancelOutcome::Unconfirmed,
         }
     }
 
@@ -1690,6 +1730,7 @@ impl CodexUdsClient {
             first_byte_timeout,
             stream_idle_timeout,
             cancel,
+            &mut None,
         )
         .await
     }
@@ -1809,6 +1850,7 @@ impl CodexUdsClient {
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
         cancel: Option<crate::codex_ws::CancelToken>,
+        kernel_turn: &mut Option<ResolvedCodexTarget>,
     ) -> Result<CodexUpstreamResponse, GatewayError> {
         let account_ref = prepared_envelope
             .account
@@ -1929,6 +1971,7 @@ impl CodexUdsClient {
             // Handshake/checkout can outlive slot binding; leave no `.await` between these checks and `send_request`.
             self.verify_response_owner(vm, owner, prepared_envelope.account.as_ref())?;
             self.verify_file_owner(vm, file, binding)?;
+            *kernel_turn = Some(target.clone());
             let mut resp = self
                 .send_uds_request_on_connection(
                     connection,
@@ -1941,10 +1984,11 @@ impl CodexUdsClient {
                     stream_idle_timeout,
                 )
                 .await?;
-            if !shared
-                || !header_upstream_sent_is_zero(&resp.headers)
-                || !matches!(resp.status, StatusCode::CONFLICT | StatusCode::NOT_FOUND)
-            {
+            if !header_upstream_sent_is_zero(&resp.headers) {
+                return Ok(resp);
+            }
+            *kernel_turn = None;
+            if !shared || !matches!(resp.status, StatusCode::CONFLICT | StatusCode::NOT_FOUND) {
                 return Ok(resp);
             }
             let err_bytes = resp

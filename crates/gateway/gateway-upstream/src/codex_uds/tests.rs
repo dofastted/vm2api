@@ -216,6 +216,7 @@ async fn assert_dedicated_workspace_swap_blocked(remote_only: bool) {
             timeout,
             timeout,
             None,
+            &mut None,
         )
         .await;
     let read = tokio::time::timeout(timeout, gate).await.unwrap().unwrap();
@@ -880,6 +881,7 @@ async fn codex_uds_retries_safe_409_generation_mismatch_only_when_upstream_sent_
             timeout,
             timeout,
             None,
+            &mut None,
         )
         .await;
     assert_eq!(post_attempts.load(Ordering::SeqCst), 4);
@@ -2422,6 +2424,7 @@ async fn codex_uds_files_never_reach_kernels_without_login_bindings() {
                     timeout,
                     timeout,
                     None,
+                    &mut None,
                 )
                 .await;
             let edit = client
@@ -2566,6 +2569,7 @@ async fn codex_uds_files_stay_local_when_the_slot_moves_to_another_node_mid_requ
             timeout,
             timeout,
             None,
+            &mut None,
         )
         .await;
     let edit = fresh()
