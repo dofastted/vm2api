@@ -2509,6 +2509,38 @@ fn cc_memory_dir_for(project: &str, home: &str, target_os: gateway_ir::CwdOsFami
     }
 }
 
+fn record_project_slug_prefixes(draft: &mut AttemptDraft) {
+    use crate::home_path_unify::cc_project_slug;
+
+    let Some(state) = &draft.home_path_result else {
+        return;
+    };
+    let homes = state
+        .bindings
+        .iter()
+        .filter(|b| b.kind == gateway_ir::HomePathBindingKind::Home);
+    let primary = homes
+        .clone()
+        .find(|b| b.slot_native == state.target_slot_home);
+    for home in homes {
+        let slot = format!(".claude/projects/{}", cc_project_slug(&home.slot_native));
+        let client = format!(".claude/projects/{}", cc_project_slug(&home.client_native));
+        for root in
+            std::iter::once(home).chain(primary.filter(|b| b.slot_native != home.slot_native))
+        {
+            let target = if root.client_uses_backslash {
+                format!(r"{}\{}", root.client_native, client.replace('/', "\\"))
+            } else {
+                format!("{}/{}", root.client_native, client)
+            };
+            draft
+                .id_map
+                .record_project_slug_prefix(format!("{}/{}", root.slot_native, slot), target);
+        }
+        draft.id_map.record_project_slug_prefix(slot, client);
+    }
+}
+
 fn crag_memory_dirs(
     cwd: &str,
     target_os: gateway_ir::CwdOsFamily,
@@ -4744,6 +4776,9 @@ impl AnthropicPreSanitizer {
                     .id_map
                     .record_reverse_path_alias(alias, client_mem.clone());
             }
+        }
+        if ctx.home_path_unify {
+            record_project_slug_prefixes(draft);
         }
         draft.outbound_caller_cwd = outbound_cwd;
         draft.caller_cwd_resolved = true;

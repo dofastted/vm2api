@@ -2895,6 +2895,119 @@ fn cross_os_cwd_b1_b2_b3_b4_and_lowercase_users_regressions() {
     );
 }
 
+fn project_slug_draft(cwd: &str, message: &str) -> AttemptDraft {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        true,
+    ));
+    req.directives.push(SystemDirective {
+        origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock),
+        role_hint: DirectiveRole::System,
+        position: DirectivePos::Leading,
+        wrapper: ReminderWrapper::Plain,
+        text: format!("# Environment\n - Primary working directory: {cwd}"),
+        cache_control: None,
+        turn_controls: None,
+    });
+    req.items.push(FlatItem::user_text(0, message));
+    req.after_parse();
+    let mut draft = AttemptDraft::from_shared(Arc::new(req));
+    let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-linux");
+    ctx.home_path_unify = true;
+    ctx.slot_guest_home = Some("/home/slot".to_owned());
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+    draft
+}
+
+#[test]
+fn project_slug_restores_repo_root_outside_the_bound_cwd() {
+    let draft = project_slug_draft("/Users/alice/work/my-project/src", "Read memory");
+    assert_eq!(
+        draft.outbound_caller_cwd.as_deref(),
+        Some("/home/slot/work/my-project/src")
+    );
+    let input = "/home/slot/.claude/projects/-home-slot-work-my-project/memory/MEMORY.md";
+    assert_eq!(
+        draft.id_map.restore_virtual_paths_in_text(input),
+        "/Users/alice/.claude/projects/-Users-alice-work-my-project/memory/MEMORY.md"
+    );
+}
+
+#[test]
+fn project_slug_prefers_exact_mapping_without_reinterpreting_longer_siblings() {
+    let draft = project_slug_draft(
+        "/Users/alice/repo/src",
+        "/Users/alice/.claude/projects/-Users-alice-work-cursor/memory/",
+    );
+    let input = ".claude/projects/-home-slot-work-ws/memory .claude/projects/-home-slot-work-ws--中文/memory";
+    assert_eq!(
+        draft.id_map.restore_virtual_paths_in_text(input),
+        ".claude/projects/-Users-alice-work-cursor/memory .claude/projects/-Users-alice-work-ws--中文/memory"
+    );
+}
+
+#[test]
+fn project_slug_streams_worktree_memory_in_text_and_nested_tool_json() {
+    let draft = project_slug_draft(r"C:\Users\小明\工作树\feature", "Read memory");
+    let path = "/home/slot/.claude/projects/-home-slot----my--repo-2/memory/中文.md";
+    let expected = r"C:\Users\小明\.claude\projects\C--Users-------my--repo-2\memory\中文.md";
+    let nested = |p: &str| json!({"payload":json!({"file_path":p}).to_string()}).to_string();
+    assert_eq!(
+        draft
+            .id_map
+            .restore_virtual_paths_in_json_with_style(&nested(path), true),
+        nested(&expected.replace('\\', "/"))
+    );
+    for (args, input, want) in [
+        (false, path.to_owned(), expected.to_owned()),
+        (true, nested(path), nested(expected)),
+    ] {
+        for (cut, _) in input.char_indices() {
+            let mut stream = gateway_ir::StreamingPathAndShaRestorer::new();
+            let mut output = stream.push(&input[..cut], &draft.id_map, args);
+            output.push_str(&stream.push(&input[cut..], &draft.id_map, args));
+            output.push_str(&stream.flush(&draft.id_map, args));
+            assert_eq!(output, want, "args={args} cut={cut}");
+        }
+    }
+}
+
+#[test]
+fn project_slug_uses_longest_bound_home_only_in_project_directories() {
+    let draft = project_slug_draft(
+        "/home/amy/repo/src",
+        "/home/amy/repo/src and /home/amy2/other",
+    );
+    let input = ".claude/projects/-home-slot-repo .claude/projects/-home-slot-u2-repo";
+    assert_eq!(
+        draft.id_map.restore_virtual_paths_in_text(input),
+        ".claude/projects/-home-amy-repo .claude/projects/-home-amy2-repo"
+    );
+    assert_eq!(
+        draft
+            .id_map
+            .restore_virtual_paths_in_text("/home/slot/.claude/projects/-home-slot-u2-repo/memory"),
+        "/home/amy/.claude/projects/-home-amy2-repo/memory"
+    );
+    for unchanged in [
+        "-home-slot-repo",
+        "other/-home-slot-repo",
+        "x.claude/projects/-home-slot-repo",
+        ".claude/projects/-home-slot2-repo",
+        ".claude/projects/-home-slot甲-repo",
+        ".claude/projects/other/-home-slot-repo",
+        "https://example.com/.claude/projects/-home-slot-repo",
+    ] {
+        assert_eq!(
+            draft.id_map.restore_virtual_paths_in_text(unchanged),
+            unchanged
+        );
+    }
+    let unbound = project_slug_draft("/opt/demo", "Read memory");
+    assert_eq!(unbound.id_map.restore_virtual_paths_in_text(input), input);
+}
+
 #[test]
 fn windows_home_with_multibyte_virtual_cwd_uses_default_home() {
     let mut req = NormalizedFlatRequest::new(RoutingFacts::new(

@@ -89,6 +89,7 @@ struct CompiledPathAcTable {
     ac: AhoCorasick,
     patterns: Vec<String>,
     replacements: Vec<String>,
+    project_slug_prefixes: Vec<bool>,
     tail_modes: Vec<TailSepMode>,
     pattern_is_json_escaped: Vec<bool>,
     has_cross_os: bool,
@@ -125,6 +126,7 @@ pub struct AttemptIdMap {
     tool_params_to_upstream: HashMap<(String, String), String>,
     tool_params_to_client: HashMap<(String, String), String>,
     virtual_paths: BidirectionalMap,
+    project_slug_prefixes: HashSet<String>,
     /// Slot virtual paths whose client-side separator style is explicitly forward-slash
     /// (e.g. `D:/work` or Git Bash `Shell: bash` Windows drives where `client_path` is bare `D:`).
     virtual_path_forward_slash_slots: HashSet<String>,
@@ -151,6 +153,7 @@ impl Clone for AttemptIdMap {
             tool_params_to_upstream: self.tool_params_to_upstream.clone(),
             tool_params_to_client: self.tool_params_to_client.clone(),
             virtual_paths: self.virtual_paths.clone(),
+            project_slug_prefixes: self.project_slug_prefixes.clone(),
             virtual_path_forward_slash_slots: self.virtual_path_forward_slash_slots.clone(),
             tool_dir_aliases: self.tool_dir_aliases.clone(),
             brand_aliases: self.brand_aliases.clone(),
@@ -170,6 +173,7 @@ impl PartialEq for AttemptIdMap {
             && self.tool_params_to_upstream == other.tool_params_to_upstream
             && self.tool_params_to_client == other.tool_params_to_client
             && self.virtual_paths == other.virtual_paths
+            && self.project_slug_prefixes == other.project_slug_prefixes
             && self.virtual_path_forward_slash_slots == other.virtual_path_forward_slash_slots
             && self.tool_dir_aliases == other.tool_dir_aliases
             && self.brand_aliases == other.brand_aliases
@@ -452,6 +456,7 @@ impl AttemptIdMap {
         }
         let compiled = Arc::new(compile_path_ac_table(
             &self.virtual_paths.upstream_to_client,
+            &self.project_slug_prefixes,
             &self.virtual_path_forward_slash_slots,
             depth,
             force_win_forward_slash,
@@ -625,6 +630,14 @@ impl AttemptIdMap {
     ) {
         self.virtual_paths.insert(client_path, slot_virtual_path);
         self.ac_cache.get_mut().clear_virtual_paths();
+    }
+
+    pub fn record_project_slug_prefix(&mut self, slot_path: String, client_path: String) {
+        if slot_path == client_path {
+            return;
+        }
+        self.project_slug_prefixes.insert(slot_path.clone());
+        self.record_reverse_path_alias(slot_path, client_path);
     }
 
     /// Records an additional upstream-to-client reverse path alias (e.g. JSON-escaped or
@@ -1494,6 +1507,7 @@ fn ends_with_line_start_diff_minus(before: &str, is_json: bool) -> bool {
 
 fn compile_path_ac_table(
     map: &HashMap<String, String>,
+    project_slug_prefixes: &HashSet<String>,
     forward_slash_slots: &HashSet<String>,
     depth: usize,
     force_win_forward_slash: bool,
@@ -1548,6 +1562,10 @@ fn compile_path_ac_table(
         .expect("AhoCorasick build for AttemptIdMap virtual_paths");
     CompiledPathAcTable {
         ac,
+        project_slug_prefixes: patterns
+            .iter()
+            .map(|p| project_slug_prefixes.contains(p))
+            .collect(),
         patterns,
         replacements,
         tail_modes,
@@ -1625,7 +1643,7 @@ fn is_unterminated_path_tail(tail: &str, depth: usize) -> bool {
         return true;
     }
     let bytes = tail.as_bytes();
-    if !matches!(bytes[0], b'/' | b'\\') {
+    if !matches!(bytes[0], b'/' | b'\\' | b'-') {
         return false;
     }
     let mut i = 0usize;
@@ -1668,7 +1686,7 @@ fn append_normalized_path_tail(
         return 0;
     }
     let bytes = rest.as_bytes();
-    if !matches!(bytes[0], b'/' | b'\\') {
+    if !matches!(bytes[0], b'/' | b'\\' | b'-') {
         return 0;
     }
     let backslash = &r"\\\\\\\\"[..1 << depth];
@@ -1999,7 +2017,15 @@ fn resolve_path_ac_match_with_prefix(
     if is_url_or_mid_word_before(&before, matched, &table.replacements[pat], pat_is_json) {
         return None;
     }
-    if boundary_after_ok(&text[end..]) {
+    let boundary_ok = |index: usize, tail: &str| {
+        if table.project_slug_prefixes[index] {
+            return tail.is_empty()
+                || tail.starts_with(['-', '/', '\\'])
+                || is_path_tail_terminator_byte(tail.as_bytes()[0]);
+        }
+        boundary_after_ok(tail)
+    };
+    if boundary_ok(pat, &text[end..]) {
         return Some((pat, end));
     }
     for alt_pat in (pat + 1)..table.patterns.len() {
@@ -2027,7 +2053,7 @@ fn resolve_path_ac_match_with_prefix(
             continue;
         }
         let alt_end = start + shorter.len();
-        if boundary_after_ok(&text[alt_end..]) {
+        if boundary_ok(alt_pat, &text[alt_end..]) {
             return Some((alt_pat, alt_end));
         }
     }

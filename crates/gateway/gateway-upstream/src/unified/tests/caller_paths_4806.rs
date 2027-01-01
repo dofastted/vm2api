@@ -1056,6 +1056,7 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
     let c7_reply = concat!(
         "See [main.rs](file:///home/techacc/projects/demo/main.rs) ",
         "and /home/techacc/.claude/projects/-home-techacc-projects-demo/memory/MEMORY.md ",
+        "root /home/techacc/.claude/projects/-home-techacc-projects/memory/中文.md ",
         "and /home/techacc/drives/d/work/lib.rs ",
         "keep https://[::1]/home/techacc https://example.com//home/techacc /var/log//home/techacc my-app-/home/techacc"
     );
@@ -1130,6 +1131,7 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
         concat!(
             "See [main.rs](file:///C:/Users/admin/projects/demo/main.rs) ",
             r"and C:\Users\admin\.claude\projects\C--Users-admin-projects-demo\memory\MEMORY.md ",
+            r"root C:\Users\admin\.claude\projects\C--Users-admin-projects\memory\中文.md ",
             "and /cygdrive/d/work/lib.rs ",
             "keep https://[::1]/home/techacc https://example.com//home/techacc /var/log//home/techacc my-app-/home/techacc"
         )
