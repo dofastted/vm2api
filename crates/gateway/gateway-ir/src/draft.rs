@@ -2019,9 +2019,8 @@ fn resolve_path_ac_match_with_prefix(
     }
     let boundary_ok = |index: usize, tail: &str| {
         if table.project_slug_prefixes[index] {
-            return tail.is_empty()
-                || tail.starts_with(['-', '/', '\\'])
-                || is_path_tail_terminator_byte(tail.as_bytes()[0]);
+            return tail.starts_with('-')
+                || (boundary_after_ok(tail) && !tail.starts_with(char::is_alphanumeric));
         }
         boundary_after_ok(tail)
     };

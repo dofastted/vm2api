@@ -2921,6 +2921,41 @@ fn project_slug_draft(cwd: &str, message: &str) -> AttemptDraft {
 }
 
 #[test]
+fn project_slug_preserves_home_cwd_exact_matches_before_punctuation() {
+    let draft = project_slug_draft("/Users/alice", "Read memory");
+    let slot = "/home/slot/.claude/projects/-home-slot";
+    let client = "/Users/alice/.claude/projects/-Users-alice";
+    assert_eq!(draft.id_map.to_client_path(slot), client);
+    let line = |path: &str| format!("{path}. {path}。{path}，{path}）");
+    let input = line(slot);
+    let expected = line(client);
+    assert_eq!(draft.id_map.restore_virtual_paths_in_text(&input), expected);
+    let mut stream = gateway_ir::StreamingPathAndShaRestorer::new();
+    let mut output = String::new();
+    for ch in input.chars() {
+        output.push_str(&stream.push(&ch.to_string(), &draft.id_map, false));
+    }
+    output.push_str(&stream.flush(&draft.id_map, false));
+    assert_eq!(output, expected);
+}
+
+#[test]
+fn project_slug_does_not_delay_ordinary_hyphenated_paths() {
+    let draft = project_slug_draft(r"C:\Users\alice\repo", "Read memory");
+    for args in [false, true] {
+        for suffix in ["-", "-other", "-中文", "-other/notes.md"] {
+            let mut stream = gateway_ir::StreamingPathAndShaRestorer::new();
+            let start = if args { r#"{"path":""# } else { "read " };
+            let first = stream.push(&format!("{start}/home/slot"), &draft.id_map, args);
+            assert_eq!(first, start);
+            let next = stream.push(suffix, &draft.id_map, args);
+            assert_eq!(next, format!("/home/slot{suffix}"));
+            assert!(stream.flush(&draft.id_map, args).is_empty());
+        }
+    }
+}
+
+#[test]
 fn project_slug_restores_repo_root_outside_the_bound_cwd() {
     let draft = project_slug_draft("/Users/alice/work/my-project/src", "Read memory");
     assert_eq!(
