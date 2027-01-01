@@ -1,8 +1,3 @@
-//! The slot list / detail view: `enrichVm` (src/lib/admin/panel-api.mjs:2641-3189) and the parts of
-//! `buildVmList` (:1126) that shape the response, fed by a [`ListInputs`] snapshot that the service
-//! layer fills from its live sources (slot records, account snapshot, runtime states, pool seats,
-//! proxy pool, supplier tags, slot identities, credential lifecycles, billing).
-
 use super::availability::{
     EvalInput, SlotStateIn, cred_status_from_availability, evaluate_account,
     is_leftover_grant_revoke_runtime, is_leftover_quota_schedule_off, is_quota_window_reason,
@@ -24,79 +19,41 @@ use std::collections::HashMap;
 use vm2_sched_helpers::claude;
 use vm2_slot::json_bridge::from_serde;
 
-/// Everything `buildVmList` / `buildVmDetail` read from live state, gathered once per request.
 #[derive(Clone, Debug, Default)]
 pub struct ListInputs {
-    /// `getActiveVmId(projectRoot)`.
     pub active_vm: Option<String>,
-    /// Routing config (`ctx.routingConfig`).
     pub routing: Value,
-    /// `accountQuota.snapshot()` (`{ accounts: [...] }`), `None` when unavailable.
     pub account_snapshot: Option<Value>,
-    /// `accountQuota.config` (global quota config fallback).
     pub quota_config: Value,
-    /// `accountQuota.tiers` / `.concurrency` fallbacks.
     pub tiers: Option<Value>,
     pub concurrency: Option<Value>,
-    /// Runtime states by account key (`prefetchRuntimeMapAsync`); `None` = no runtime repo.
     pub runtime_by_id: Option<HashMap<String, Value>>,
-    /// Missing runtime data after a failed read cannot prove that the account is unblocked.
+    /// Failed runtime read must fail closed rather than treating the account as unblocked.
     pub runtime_unavailable: bool,
-    /// `poolScheduler.snapshot(liveSnap)` (`seats`, `pool_queue`, `inflight_family`, `main_pools`, ...).
     pub pool: Value,
-    /// `liveSnap.nodes` keyed by `node_key` (scheduler live snapshot).
     pub live_nodes: HashMap<String, Value>,
-    /// `liveSnap.main_pools`.
     pub live_main_pools: Option<Value>,
-    /// `poolScheduler.nodePenalties()` by vm id.
     pub node_penalties: HashMap<String, Value>,
-    /// `proxyPool.snapshot()` (`proxies`, `totals`, `config`), `None` without a proxy pool.
     pub proxy_pool: Option<Value>,
-    /// IPv6 exits allowed (`proxy_pool_config.ipv6_enabled`).
     pub ipv6_enabled: bool,
-    /// Raw kernel `/internal/health` answers by vm id (`rustKernelHealth`), projected per build
-    /// with [`public_live_credential`] (panel-live-credentials.mjs `collectLivePanelCredentials`).
     pub live_health: HashMap<String, Value>,
-    /// Slot `cli-home/.claude/credentials.json` identities (`readSlotCredentialIdentity`) by vm id.
     pub credential_files: HashMap<String, Value>,
-    /// Sanitized `data/computers/<id>/computer-profile.json` of Codex slots
-    /// (`readSanitizedCodexComputerProfile`) by vm id.
     pub codex_computer_profiles: HashMap<String, Value>,
-    /// Persisted `openai-degraded` plugin state per OpenAI/Codex slot id (`plugin_slot_states`).
     pub openai_degradation: HashMap<String, Value>,
-    /// `clusterManager.list()`.
     pub cluster_nodes: Vec<Value>,
-    /// `supplierTagStore.mapFor('vm')`.
     pub supplier_tags: HashMap<String, Value>,
-    /// `slotRegistry.prefetchSlotIdentitiesAsync` (`{ slot_code, slot_seq, email }` by id).
     pub slot_identities: Option<HashMap<String, Value>>,
-    /// `lifecycleTracker.prefetchSlotLifecycleSummariesAsync`; `None` = no tracker (field omitted).
     pub lifecycles: Option<HashMap<String, Value>>,
-    /// Slots that changed tenants with their account unchanged, and when (ms; `None` = unknown):
-    /// only their current lifecycle counts, archived account totals include the previous tenant's
-    /// spend.
+    /// Slots that changed tenants on the same account; only current lifecycle counts, not archived totals.
     pub billing_restarted: HashMap<String, Option<i64>>,
-    /// Set when the caller is a tenant and `billing_restarted` has slots of theirs: `{ accounts }`
-    /// counted since the change, replacing [`Self::billing`] for those slots (`Null` = unknown).
     pub billing_since_change: Option<Value>,
-    /// `dailySessionGate.statusForVm(vm, now)` results by vm id (`None` = no live gate).
     pub daily_sessions: Option<HashMap<String, Value>>,
-    /// Kernel watchdog faults (`kernelFaults`) by vm id.
     pub kernel_faults: HashMap<String, Value>,
-    /// Slot credential identity (`readSlotCredentialIdentity(cli-home)`) account uuid by vm id.
     pub slot_account_uuids: HashMap<String, String>,
-    /// `requestLog.billingStatsAsync(...)` result (`None` = unavailable).
     pub billing: Option<Value>,
-    /// Cluster nodes on darwin (`nodePlatform(id) === 'darwin'`).
     pub darwin_nodes: Vec<String>,
-    /// PANELPERF: how long each input took to gather (`(phase, ms)` in gathering order), for the
-    /// slow-build log only; never part of a response.
     pub phase_ms: Vec<(&'static str, u64)>,
-    /// [`AccountIndex`] over `account_snapshot.accounts`, built on the first lookup of a build so
-    /// every slot's `find_account` is a hash probe instead of a scan of all accounts.
     pub account_index: std::sync::OnceLock<AccountIndex>,
-    /// [`ProxyIndex`] over `proxy_pool.proxies`, built on the first lookup of a build so every
-    /// slot's `merge_vm_proxy` is an O(1) hash probe instead of scanning 1000+ proxies twice.
     pub proxy_index: std::sync::OnceLock<ProxyIndex>,
 }
 
@@ -156,7 +113,6 @@ fn is_seed_account_row(a: &Value) -> bool {
     util == 0.0 && (status == "active" || !truthy(at(w5, "status"))) && !truthy(u.get("official"))
 }
 
-/// `findAccount(accountQuota, vm, snap)`.
 pub fn find_account<'a>(accs: &'a [Value], vm: &Value) -> Option<&'a Value> {
     let key = claude::account_session_key_for_vm(vm);
     if claude::scoped_identity(&key).is_some() {
@@ -185,10 +141,6 @@ pub fn find_account<'a>(accs: &'a [Value], vm: &Value) -> Option<&'a Value> {
         .or_else(|| uuid.and_then(|u| accs.iter().find(|a| a.get("account_id") == Some(u))))
 }
 
-/// Positions of the accounts by their string `account_id` / `vm_id`, ascending, so
-/// [`AccountIndex::find`] answers exactly what [`find_account`] answers (first match in snapshot
-/// order) without scanning every account per slot. Keys that are not strings, or a slice that no
-/// longer has the indexed length, take the [`find_account`] scan.
 #[derive(Clone, Debug, Default)]
 pub struct AccountIndex {
     len: usize,
@@ -220,7 +172,6 @@ impl AccountIndex {
             .map(|&n| &accs[n])
     }
 
-    /// [`find_account`] through the index.
     pub fn find<'a>(&self, accs: &'a [Value], vm: &Value) -> Option<&'a Value> {
         let uuid = or(&[
             vm.get("account_uuid"),
@@ -246,7 +197,6 @@ impl AccountIndex {
         let empty = Vec::new();
         let by_vm = self.by_vm.get(id.as_str()).unwrap_or(&empty);
         let by_acc = self.by_account.get(id.as_str()).unwrap_or(&empty);
-        // Walk both ascending position lists merged, i.e. in snapshot order.
         let (mut x, mut y) = (0, 0);
         while x < by_vm.len() || y < by_acc.len() {
             let n = match (by_vm.get(x), by_acc.get(y)) {
@@ -285,7 +235,6 @@ static LEFTOVER_ERR_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock:
     regex::Regex::new(r"(?i)invalid_grant|refresh token not found|oauth_revoked|credential_refresh_failed|token_revoked|invalidated oauth token").expect("re")
 });
 
-/// `findRuntime(...)` + `freshenRuntimeState(state, vm)` (panel-api.mjs:3395-3491).
 fn find_runtime(i: &ListInputs, vm: &Value, acc: Option<&Value>, now: f64) -> Option<Value> {
     let map = i.runtime_by_id.as_ref()?;
     let key = claude::account_session_key_for_vm(vm);
@@ -412,7 +361,6 @@ fn freshen_runtime_state(mut state: Value, vm: &Value, now: f64) -> Value {
     Value::Object(m)
 }
 
-/// Remove `null`s that stand for JS `undefined` in a flat argument object.
 fn strip_undefined(v: Value) -> Value {
     v
 }
@@ -490,7 +438,6 @@ fn expires_at_to_ms_panel(v: Option<&Value>) -> f64 {
     }
 }
 
-/// `normalizePanelExpiresAt(expiresAt, workerExpiresAt)`.
 fn normalize_panel_expires_at(a: Option<&Value>, b: Option<&Value>) -> Value {
     let best = expires_at_to_ms_panel(a).max(expires_at_to_ms_panel(b));
     if best != 0.0 { num(best) } else { Value::Null }
@@ -564,8 +511,6 @@ fn node_name_of(nodes: &[Value], id: &str) -> Value {
     }
 }
 
-/// First-seen positions of proxies by bound VM id and string proxy id, so [`merge_vm_proxy`]
-/// resolves each slot in O(1) instead of scanning every proxy and rebuilding `bound_vm_ids` per slot.
 #[derive(Clone, Debug, Default)]
 pub struct ProxyIndex {
     len: usize,
@@ -619,7 +564,6 @@ fn find_proxy_linear<'a>(proxies: &'a [Value], vid: &str, id: Option<&Value>) ->
         .find(|p| !vid.is_empty() && bound_vm_ids(p).contains(&vid.to_owned()))
 }
 
-/// `mergeVmProxy(v, poolSnap, { role, nodes })`.
 fn merge_vm_proxy(v: &Value, i: &ListInputs, role: &str) -> (Value, bool, bool) {
     let list = i
         .proxy_pool
@@ -820,7 +764,7 @@ fn can_import_credential(v: &Value, hit: Option<&Value>, base: &Value, ipv6: boo
         || truthy(v.get("proxy_id"))
 }
 
-/// Panel-only correlation label. Raw caller identifiers stay on the scheduler wire.
+/// Panel-only hashed correlation label; never expose raw caller identifiers.
 pub fn seat_session_label(value: Option<&Value>) -> Option<String> {
     use sha2::{Digest, Sha256};
     let raw = value?.as_str().filter(|id| !id.is_empty())?;
@@ -843,7 +787,6 @@ fn normalize_session_slots(v: Option<&Value>, fallback: Option<&Value>) -> f64 {
     )
 }
 
-/// `resolveSessionSlots(vm, routing)` on a summary (`policy.sessionSlots ?? session_slots`).
 fn resolve_session_slots(v: &Value, routing: &Value) -> f64 {
     normalize_session_slots(
         coalesce(&[
@@ -854,7 +797,6 @@ fn resolve_session_slots(v: &Value, routing: &Value) -> f64 {
     )
 }
 
-/// `familyLimitsOf(vm, { ...routing.pool, default_session_slots })` on a summary.
 fn family_limits(
     v: &Value,
     routing: &Value,
@@ -1064,9 +1006,6 @@ fn is_anthropic_session_vm(vm: &Value) -> bool {
     true
 }
 
-/// Build the `daily_sessions` panel view for one Claude or Codex slot given live `(used, pending)`
-/// counts from `SchedulerEngine`. Returns `None` when the slot does not participate in a daily
-/// session gate (e.g. Codex with `daily_session_limit == 0`).
 pub fn build_daily_session_view(
     vm: &Value,
     routing: &Value,
@@ -1136,8 +1075,6 @@ pub fn build_daily_session_view(
     }))
 }
 
-/// Add the rolling-hour gate (`hourly_*` fields) to a `daily_sessions` view. Claude only; the
-/// hourly limit always comes from the tier table (per-VM overrides cover the daily limit only).
 pub fn attach_hourly_session_view(
     view: &mut Value,
     vm: &Value,
@@ -1213,7 +1150,6 @@ fn circuit_view(i: &ListInputs, v: &Value, node_penalty: Option<&Value>, now: f6
         .get(&vid)
         .cloned()
         .map(Value::String)
-        // Node reads the full record (`getVm`): `claude.account_uuid` there is `account_uuid` here.
         .or_else(|| {
             or(&[v.get("account_uuid"), v.get("id")])
                 .filter(|x| truthy(Some(x)))
@@ -1300,7 +1236,6 @@ fn first_int(vals: &[Option<&Value>]) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// `publicPhysicalFeatures(vm)` (panel-api.mjs:312).
 pub fn public_physical_features(vm: &Value) -> Value {
     let obj = |v: Option<&Value>| match v {
         Some(x @ Value::Object(_)) => x.clone(),
@@ -1506,7 +1441,6 @@ fn clean_str(v: Option<&Value>, max: usize) -> Option<String> {
     ))
 }
 
-/// `sanitizeStoredTag(raw)` (afo/supplier-tags.mjs:36); `updated_at` must be stored (it always is).
 pub fn sanitize_stored_tag(raw: Option<&Value>) -> Option<Value> {
     let Some(Value::Object(_)) = raw else {
         return None;
@@ -1522,7 +1456,6 @@ pub fn sanitize_stored_tag(raw: Option<&Value>) -> Option<Value> {
     }))
 }
 
-/// `pickScheduleFields(fresh)` + `migrateScheduleRecord` for a leftover quota schedule-off record.
 fn migrated_schedule_view(v: &Value) -> Value {
     let mut rec = vm2_slot::jscompat_local::json::JsObject::new();
     if let Value::Object(m) = v {
@@ -1547,31 +1480,20 @@ fn migrated_schedule_view(v: &Value) -> Value {
     vm2_slot::json_bridge::to_serde(&vm2_slot::jscompat_local::json::JsValue::Object(rec))
 }
 
-/// PANELSLOT 3: `configuredIpv6Enabled()` (vm/proxy-policy.mjs:5) =
-/// `settings.proxy_pool_config.ipv6_enabled === true`, read from the pool snapshot the list
-/// inputs already carry (`proxyPool.snapshot().config` spreads the stored config, proxy-pool.mjs
-/// :1193; vm2-panel `proxy_view::public_config`). Strict `true`: a missing snapshot, a missing key
-/// or any other value is off, like Node's `=== true` (and like the closed DB: `isDbOpen() && ...`).
 pub fn ipv6_enabled_of(proxy_pool: Option<&Value>) -> bool {
     proxy_pool.and_then(|p| p.pointer("/config/ipv6_enabled")) == Some(&Value::Bool(true))
 }
 
-/// `enrichVm(v, accountQuota, active, extras)` for one listed (summarized) slot.
 pub fn enrich_vm(raw_v: &Value, i: &ListInputs, role: &str, now: f64) -> Value {
     enrich_vm_with(raw_v, i, role, now, &DetailExtras::default())
 }
 
-/// `enrichVm` extras only the detail view passes (`credentialLifecycle` / `credentialAggregate` /
-/// `credentialHistory` from `lifecycleTracker.getSlotLifecycleDetailAsync`; `supplierTag` from
-/// `supplierTagStore.get`). `Some(...)` overrides the list sources; `None` keeps them.
 #[derive(Clone, Debug, Default)]
 pub struct DetailExtras {
     pub lifecycle: Option<Value>,
     pub aggregate: Option<Value>,
     pub history: Option<Value>,
-    /// `supplierTagStore.get('vm', id)` (detail) instead of the list's `mapFor('vm')`.
     pub supplier_tag: Option<Option<Value>>,
-    /// `slotRegistry.resolveSlotIdentity(id)` (detail) instead of the prefetched identity.
     pub slot_identity: Option<Option<Value>>,
 }
 
@@ -1585,7 +1507,6 @@ pub fn enrich_vm_with(
     let routing = &i.routing;
     let mut v = raw_v.clone();
     if is_leftover_quota_schedule_off(&v, None) {
-        // Node migrates the record on disk (`migrateVmSchedule`) and re-reads it; the view is the same.
         let fresh = migrated_schedule_view(&v);
         if let (Value::Object(m), Value::Object(f)) = (&mut v, &fresh) {
             for k in ["schedulable", "schedule_manual", "schedule_disabled_reason"] {
@@ -1848,8 +1769,7 @@ pub fn enrich_vm_with(
     let week_spent =
         live_codex_reasons.is_some_and(|reasons| reasons.iter().any(|r| r == "quota_7d_exhausted"));
     let codex_eval_q = if is_codex {
-        // Only the scheduler knows whether fresh credits still cover a spent plan.
-        // Keep the actual meter reading for display when the gate has already lifted.
+        // Only the scheduler knows if fresh credits cover a spent plan; keep actual meter when gate lifted.
         let weekly = match live_codex_reasons {
             Some(_) if week_spent => json!(1.0),
             Some(_) if number(Some(&u7)) >= 1.0 => Value::Null,
@@ -2023,7 +1943,6 @@ pub fn enrich_vm_with(
             at(live_node, "active_sessions"),
         ])),
     };
-    // Idle conversations count only against the conversation window (`max_sessions`).
     let codex_open = split.map_or(codex_active, |(online, held)| (online + held) as f64);
     let codex_full = if codex_window > 0.0 && codex_open >= codex_window {
         (codex_open, codex_window)
@@ -2137,7 +2056,7 @@ pub fn enrich_vm_with(
     let kernel_ready_slots = at(live_node, "kernel_ready_slots").and_then(Value::as_u64);
     let only_new_kernel_sessions =
         kernel_ready_slots == Some(0) && at(live_node, "kernel_busy") == Some(&Value::Bool(false));
-    // The earliest retry of a concurrent short cooldown cannot restore a spent week.
+    // A short cooldown retry cannot override a spent weekly reset.
     let weekly_reset = live_reset_7d_ms.filter(|ms| week_spent && *ms > now);
     let eff_restriction_until = match (weekly_reset, triad.get("restriction_until")) {
         (Some(reset), _) => num(reset),
@@ -2158,7 +2077,6 @@ pub fn enrich_vm_with(
             .as_ref()
             .map(|m| m.get(&vid).cloned().unwrap_or(Value::Null)),
     };
-    // `resolveInferenceEngine`: every Claude alias and the global fallback normalize to `rust`.
     let resolved_engine = "rust";
     let jv = from_serde(&v);
     let jr = from_serde(routing);
@@ -2841,8 +2759,7 @@ pub fn enrich_vm_with(
         .unwrap_or_default();
     let kernel_limited = reasons.iter().any(|r| r == "kernel_busy");
     let rr0 = reasons.first().cloned();
-    // The scheduler reports every new-session gate as the generic `new_sessions_blocked`; the
-    // local triad knows which one (daily / hourly session limit), so its text wins there.
+    // Scheduler reports generic `new_sessions_blocked`; local triad text distinguishes daily vs hourly limit.
     let triad_text = || {
         triad
             .get("restriction_text")
@@ -2876,17 +2793,13 @@ pub fn enrich_vm_with(
     )
     .set("restriction_until", eff_restriction_until)
     .set(
-        // Prefer the LIVE reason text: the local triad can carry a stale restriction
-        // (e.g. an old seats_full from before the saturation split) while the merged
-        // `two.restrict_reasons` already name the real cause. Fall back to the triad
-        // only when the live side has nothing to say.
+        // Prefer live reason text over potentially stale local triad restriction.
         "restriction_text",
         restriction_text.clone(),
     )
     .set("restriction_label", restriction_text)
     .set(
-        // `kernel_busy` covers both hard busy and a kernel with no free processes.
-        // A resident session can still reuse its own process in the latter case.
+        // `kernel_busy` includes no-free-process states where resident sessions can still reuse their own process.
         "restriction_scope",
         {
             if week_spent
@@ -3173,7 +3086,6 @@ fn auto_stop_for_role(a: Option<&Value>, role: &str) -> Value {
     }
 }
 
-/// `healthUsable(health)` (panel-live-credentials.mjs:81).
 fn health_usable(h: Option<&Value>) -> bool {
     truthy(h)
         && !truthy(at(h, "transportError"))
@@ -3181,7 +3093,6 @@ fn health_usable(h: Option<&Value>) -> bool {
         && (truthy(at(h, "credential")) || at(h, "ok") == Some(&Value::Bool(true)))
 }
 
-/// `publicLiveCredential(health, fileIdentity, now)` (panel-live-credentials.mjs:90).
 pub fn public_live_credential(health: Option<&Value>, file: Option<&Value>, now: f64) -> Value {
     let usable = health_usable(health);
     let empty = json!({});
@@ -3270,7 +3181,6 @@ pub fn public_live_credential(health: Option<&Value>, file: Option<&Value>, now:
     })
 }
 
-/// `probeSingleVmCredential` result for one slot (`null` when nothing is known).
 fn live_credential(i: &ListInputs, vid: &str, now: f64) -> Option<Value> {
     let health = i
         .live_health
@@ -3310,7 +3220,6 @@ mod codex_computer_profile_tests {
         assert_eq!(out["max_primary_sessions"], 100);
         assert_eq!(out["max_subagents_per_session"], 101);
         assert_eq!(out["scheduling_inherited"]["max_primary_sessions"], 200);
-        // Claude still ignores anything above 20.
         high["platform"] = json!("anthropic");
         high.as_object_mut().unwrap().remove("codex");
         inputs.routing = Value::Null;
@@ -3339,7 +3248,6 @@ mod codex_computer_profile_tests {
         let codex = json!({ "id": "vm-c1", "platform": "openai", "codex": {} });
         let out = enrich_vm(&codex, &i, "admin", 0.0);
         assert_eq!(out["computer_profile"], profile);
-        // A slot without a profile (a Claude slot) keeps `null`.
         let claude = json!({ "id": "vm-a1", "platform": "anthropic" });
         assert_eq!(
             enrich_vm(&claude, &i, "admin", 0.0)["computer_profile"],
@@ -3519,11 +3427,9 @@ mod codex_computer_profile_tests {
             ..ListInputs::default()
         };
         let out = enrich_vm(&codex, &i, "admin", now);
-        // 2.5d remaining -> full_days = 2 -> tier = 7 - 2 = 5 (NOT hardcoded 1!).
         assert_eq!(out["schedule_level"], json!(5));
         assert_eq!(out["schedule_level_mode"], json!("auto"));
 
-        // Live node quota_reset_7d_at_ms fallback when summary lacks reset_7d.
         let codex_live_only = json!({ "id": "vm-c-live", "platform": "openai", "codex": {} });
         i.live_nodes.insert(
             "codex_vm:vm-c-live".into(),
@@ -3533,7 +3439,6 @@ mod codex_computer_profile_tests {
         assert_eq!(out_live["schedule_level"], json!(7));
         assert_eq!(out_live["schedule_level_mode"], json!("auto"));
 
-        // Neither legacy manual settings nor the old switch can disable weekly ranking.
         let codex_manual = json!({
             "id": "vm-c-man",
             "platform": "openai",
@@ -3598,7 +3503,6 @@ mod codex_computer_profile_tests {
         assert_eq!(out["restriction_text"], "7 天额度已用尽");
         assert_eq!(out["restriction_until"].as_f64(), Some(reset));
 
-        // A fresh credit balance can lift the live gate while stored utilization is still 100%.
         i.live_nodes.insert(
             "codex_vm:vm-c9".into(),
             json!({
@@ -3661,10 +3565,8 @@ mod codex_computer_profile_tests {
         assert_eq!(out["rpm"], json!(19));
         assert_eq!(out["inflight"], json!(1));
         assert_eq!(out["effective_max_concurrency"], json!(2));
-        // The idle session is listed but takes no seat.
         assert_eq!(out["session_active"], json!(1));
         assert_eq!(out["sessions"]["active"], json!(1));
-        // The pool's two primary seats bind before the six total seats.
         assert_eq!(out["sessions"]["max"], json!(2));
         assert_eq!(out["sessions"]["items"].as_array().unwrap().len(), 2);
         assert_eq!(out["sessions"]["items"][0]["state"], json!("active"));
@@ -3722,7 +3624,6 @@ mod codex_computer_profile_tests {
             ..ListInputs::default()
         };
 
-        // Case A: primary is 7d (10080) with null reset, secondary has omitted minutes (defaults to 5h).
         let codex_5h_secondary = json!({
             "id": "vm-cx-5h-sec",
             "platform": "openai",
@@ -3743,7 +3644,6 @@ mod codex_computer_profile_tests {
         assert_eq!(out_a["schedule_level"], json!(1));
         assert_eq!(out_a["schedule_level_mode"], json!("auto"));
 
-        // Case B: both primary and secondary explicitly 300m (5h) -> must not be treated as 7d.
         let codex_both_5h = json!({
             "id": "vm-cx-both-5h",
             "platform": "openai",
@@ -3760,7 +3660,6 @@ mod codex_computer_profile_tests {
             None
         );
 
-        // Case C: primary is 5h (300) and secondary has omitted minutes -> secondary IS 7d.
         let codex_inferred_7d = json!({
             "id": "vm-cx-inf-7d",
             "platform": "openai",
@@ -3777,7 +3676,6 @@ mod codex_computer_profile_tests {
             Some(now + 4.5 * 86_400_000.0)
         );
         let out_c = enrich_vm(&codex_inferred_7d, &i, "admin", now);
-        // 4.5d -> full_days = 4 -> tier = 7 - 4 = 3
         assert_eq!(out_c["schedule_level"], json!(3));
     }
 
@@ -3793,20 +3691,15 @@ mod codex_computer_profile_tests {
             a
         };
         let accs = vec![
-            // vm-1: a seed row first, then a leftover vm-keyed row, then the real account.
             row(json!("acct-seed"), json!("vm-1"), None, &seed),
             row(json!("vm-1"), Value::Null, None, &probed),
             row(json!("acct-1"), json!("vm-1"), Some("a@x"), &probed),
             row(json!("acct-1"), json!("vm-9"), Some("dup@x"), &probed),
-            // vm-2 only matches by account_id == vm id.
             row(json!("vm-2"), json!("vm-x"), Some("b@x"), &probed),
-            // A seed row reachable only through the uuid fallback.
             row(json!("acct-3"), Value::Null, None, &seed),
-            // Non-string keys take the scan.
             row(json!(7), json!(7), Some("n@x"), &probed),
             row(json!("acct-4"), json!("vm-4"), Some("c@x"), &seed),
             row(json!("vm-4"), json!("vm-4"), Some("d@x"), &probed),
-            // vm-5: a vm_id match ahead of an account_id match, both usable.
             row(json!("acct-5"), json!("vm-5"), Some("e@x"), &probed),
             row(json!("vm-5"), Value::Null, Some("f@x"), &probed),
         ];
@@ -3831,16 +3724,12 @@ mod codex_computer_profile_tests {
             let hit = ix.find(&accs, vm).map(|a| a as *const Value);
             assert_eq!(hit, scan, "vm {vm}");
         }
-        // With an unknown uuid the real account wins over the seed and leftover rows ahead of it.
         assert_eq!(ix.find(&accs, &vms[3]), Some(&accs[2]));
-        // Without a uuid the vm-keyed row is not a leftover and is the first match.
         assert_eq!(ix.find(&accs, &vms[0]), Some(&accs[1]));
-        // A slice that is not the indexed one falls back to the scan.
         assert_eq!(
             ix.find(&accs[..2], &vms[0]),
             find_account(&accs[..2], &vms[0])
         );
-        // The list build memoizes the index over the snapshot.
         let i = ListInputs {
             account_snapshot: Some(json!({ "accounts": accs.clone() })),
             ..Default::default()
@@ -3883,12 +3772,10 @@ mod codex_computer_profile_tests {
                 .map(|p| p as *const Value);
             assert_eq!(hit, scan, "vid={vid:?} pid={pid:?}");
         }
-        // Length mismatch falls back safely to linear lookup.
         assert_eq!(
             ix.find(&proxies[..2], "vm-2", None),
             find_proxy_linear(&proxies[..2], "vm-2", None)
         );
-        // Enriching a VM memoizes proxy_index on ListInputs.
         let i = ListInputs {
             proxy_pool: Some(json!({ "proxies": proxies })),
             ..Default::default()
@@ -3901,7 +3788,6 @@ mod codex_computer_profile_tests {
         );
         assert!(i.proxy_index.get().is_some());
         assert_eq!(out["proxy"]["host"], "2.2.2.2");
-        // A leftover reverse listing must not replace the slot's current or deleted exit.
         for id in ["px-free", "px-missing"] {
             let vm = json!({"id":"vm-2", "proxy_id":"px-2", "proxy":{"id":id}});
             let out = enrich_vm(&vm, &i, "admin", 0.0);

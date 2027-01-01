@@ -875,26 +875,93 @@ pub(super) fn build_api_endpoints_catalog(
     out
 }
 
-fn codex_model_info(item: &Value, policy: &Value, index: usize) -> Value {
+fn gemini_codex_reasoning(item: &Value, gemini_policy: &Value) -> (Vec<Value>, Option<String>) {
+    let caps = &item["capabilities"];
+    if caps["supports_effort"].as_bool() != Some(true) {
+        return (Vec::new(), None);
+    }
+    let mut efforts: Vec<String> = Vec::new();
+    for raw in caps["supported_efforts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let norm = raw.trim().to_ascii_lowercase();
+        if matches!(
+            norm.as_str(),
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+        ) && !efforts.iter().any(|e| e == &norm)
+        {
+            efforts.push(norm);
+        }
+    }
+    if efforts.is_empty() {
+        return (Vec::new(), None);
+    }
+    let default_level = item["id"]
+        .as_str()
+        .and_then(|id| {
+            let raw = gemini_policy["models"][id]["params"]["default_effort"]
+                .as_str()
+                .or_else(|| {
+                    id.strip_prefix("anti-claude-").and_then(|suffix| {
+                        gemini_policy["models"][format!("ag-claude-{suffix}")]["params"]
+                            ["default_effort"]
+                            .as_str()
+                    })
+                })?;
+            let norm = raw.trim().to_ascii_lowercase();
+            efforts.iter().any(|e| e == &norm).then_some(norm)
+        })
+        .or_else(|| {
+            efforts
+                .iter()
+                .find(|e| e.as_str() == "medium")
+                .cloned()
+                .or_else(|| efforts.first().cloned())
+        });
+    let levels = efforts
+        .into_iter()
+        .map(|effort| json!({"effort": effort, "description": effort}))
+        .collect();
+    (levels, default_level)
+}
+
+fn codex_model_info(
+    item: &Value,
+    gpt_policy: &Value,
+    gemini_policy: &Value,
+    index: usize,
+) -> Value {
     let id = &item["id"];
     // Only gpt-model-policy rows own this metadata; API endpoints may reuse the same public id.
     let meta = if item["source"] == "gpt-model-policy" {
         let base = item.get("alias_of").unwrap_or(id);
         base.as_str()
-            .map(|key| &policy["models"][key]["catalog"])
+            .map(|key| &gpt_policy["models"][key]["catalog"])
             .unwrap_or(&Value::Null)
     } else {
         &Value::Null
     };
     // Codex requires a description on every reasoning preset/tier and rejects unknown input modalities.
-    let levels: Vec<_> = meta["supported_reasoning_levels"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(|effort| json!({"effort": effort, "description": effort}))
-        .collect();
+    let (levels, default_reasoning_level) = if item["source"] == "gemini-model-policy" {
+        gemini_codex_reasoning(item, gemini_policy)
+    } else {
+        let levels = meta["supported_reasoning_levels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|effort| json!({"effort": effort, "description": effort}))
+            .collect();
+        let default = meta["default_reasoning_level"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        (levels, default)
+    };
     let tiers: Vec<_> = meta["service_tiers"]
         .as_array()
         .into_iter()
@@ -938,7 +1005,7 @@ fn codex_model_info(item: &Value, policy: &Value, index: usize) -> Value {
         "visibility": visibility.unwrap_or("list"),
         "supported_in_api": meta["supported_in_api"].as_bool().unwrap_or(true),
         "priority": priority,
-        "default_reasoning_level": meta["default_reasoning_level"].as_str().filter(|s| !s.is_empty()),
+        "default_reasoning_level": default_reasoning_level,
         "supported_reasoning_levels": levels,
         "service_tiers": tiers,
         "input_modalities": modalities,
@@ -954,16 +1021,22 @@ fn codex_model_info(item: &Value, policy: &Value, index: usize) -> Value {
     })
 }
 
-fn openai_models_list(uri: &Uri, catalog: Vec<Value>, gpt_policy: Option<&Value>) -> Value {
+fn openai_models_list(
+    uri: &Uri,
+    catalog: Vec<Value>,
+    gpt_policy: Option<&Value>,
+    gemini_policy: Option<&Value>,
+) -> Value {
     let mut body = json!({"object":"list"});
     if url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
         .any(|(name, value)| name == "client_version" && !value.is_empty())
     {
-        let policy = gpt_policy.unwrap_or(&Value::Null);
+        let gpt = gpt_policy.unwrap_or(&Value::Null);
+        let gemini = gemini_policy.unwrap_or(&Value::Null);
         body["models"] = catalog
             .iter()
             .enumerate()
-            .map(|(i, item)| codex_model_info(item, policy, i))
+            .map(|(i, item)| codex_model_info(item, gpt, gemini, i))
             .collect();
     }
     body["data"] = Value::Array(catalog);
@@ -1036,7 +1109,7 @@ pub(crate) async fn image_models_response(
         let body = if google_only {
             json!({"models":items})
         } else if matches!(route, ModelsEndpointRoute::ListOpenAi { .. }) {
-            openai_models_list(uri, items, None)
+            openai_models_list(uri, items, None, None)
         } else {
             json!({"object":"list", "data":items})
         };
@@ -1655,7 +1728,11 @@ pub async fn handle_models_route(
                 "data": catalog,
             })
         } else {
-            openai_models_list(uri, catalog, Some(&gpt_doc))
+            let effective_gemini_policy = probed_gemini
+                .as_ref()
+                .map(|probed| &probed.catalog.policy)
+                .unwrap_or(&gemini_policy);
+            openai_models_list(uri, catalog, Some(&gpt_doc), Some(effective_gemini_policy))
         }),
     )
         .into_response();

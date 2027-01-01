@@ -24,9 +24,7 @@ from mcp.server.stdio import stdio_server
 
 LIMIT = 512 * 1024 * 1024
 HEARTBEAT = 5
-# A call may run as long as bytes keep moving, and fails after this long without progress.
 STALL = 300
-# Probe idle sockets so NATs and proxies keep them while the server is still working.
 KEEPALIVE = [
     (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
     (socket.IPPROTO_TCP, getattr(socket, 'TCP_KEEPIDLE', None) or socket.TCP_KEEPALIVE, 15),
@@ -81,7 +79,6 @@ async def tools():
                 'additionalProperties': False,
                 'required': ['source_ref'],
                 'properties': {
-                    # Codex normalizes away pattern, numeric bounds and uniqueItems on the wire.
                     'source_ref': {
                         'type': 'string',
                         'pattern': f'^{SOURCE}$',
@@ -148,7 +145,6 @@ class Selection:
             or not str(requested).isprintable()
         ):
             raise VideoError(PROVIDE_PATH)
-        # Walk the grant by descriptor so a concurrent symlink swap cannot escape it.
         folder = os.dup(self.directory)
         try:
             for part in requested.relative_to(self.root).parts[:-1]:
@@ -172,7 +168,6 @@ class Selection:
         return requested, os.fdopen(fd, 'rb', buffering=0), fingerprint(info)
 
 
-# Probe only the selected descriptor, with a forced demuxer and no URL access.
 PROBE = """
 import av, sys
 with av.open(sys.stdin.buffer, format=sys.argv[1], options={'protocol_whitelist': 'pipe'}) as video:
@@ -211,7 +206,6 @@ async def validate(file, extension):
 
 
 def connect(**options):
-    # The kernel allows a video tool 90 seconds, so reads must outlast it.
     return httpx.AsyncClient(
         trust_env=False,
         timeout=httpx.Timeout(60, read=120),
@@ -258,7 +252,6 @@ async def upload(created, file, extension, identity, alive=lambda message: None)
             yield data
             alive(f'已上传 {(size - remaining) / 2**20:.1f} / {size / 2**20:.1f} MiB')
 
-    # Put Blob replaces the whole object, so resending it after a dropped connection is safe.
     for attempt in range(4):
         file.seek(0)
         try:
@@ -314,7 +307,6 @@ class Gateway:
                             raise VideoError(
                                 '原 Key 下的引用不可用或已过期。请用户提供当前可用的引用或重新选择文件。'
                             )
-                        # A repeated create at worst leaves an empty upload slot that expires unused.
                         if response.status_code != 503 or attempt == 3:
                             if not response.is_success:
                                 raise VideoError(f'视频网关请求失败 (HTTP {response.status_code})。')
@@ -402,7 +394,6 @@ class Gateway:
                 'codex_model': self.model,
             }
             if self.session:
-                # The gateway prefers the account this conversation already runs on.
                 request['codex_thread_id'] = self.session
             created = await self.post('files', request)
             file_id = created['file_id']
@@ -434,7 +425,6 @@ class Gateway:
 
 
 async def main():
-    # HTTP client diagnostics can contain signed URLs. stdout is exclusively MCP.
     logging.disable(logging.CRITICAL)
     lock = asyncio.Lock()
     gateway = selection = None
@@ -442,7 +432,6 @@ async def main():
         try:
             selection = Selection(Path(sys.argv[1]))
         except (OSError, VideoError):
-            # An inaccessible local grant must not block an existing attachment reference.
             selection = None
 
     @server.call_tool()
@@ -465,7 +454,6 @@ async def main():
 
         beating = asyncio.create_task(heartbeat()) if token is not None else None
         try:
-            # Waiting behind another upload must not use up this call's time.
             async with lock, asyncio.timeout(STALL) as deadline:
 
                 def alive(message):
@@ -493,7 +481,6 @@ async def main():
         except (KeyError, tomllib.TOMLDecodeError):
             message = '请核对 Codex 的 vm2api provider、model 和 env_vars，以及视频接口版本。'
         except Exception as exc:
-            # The SDK serializes uncaught exceptions, including URLs and validation inputs.
             raise VideoError('视频请求失败，请检查文件权限、网络和网关响应。') from exc
         finally:
             if beating:

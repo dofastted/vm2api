@@ -26,7 +26,6 @@ export function Logo({ className, ...props }: SVGProps<SVGSVGElement>) {
         </linearGradient>
       </defs>
 
-      {/* Terminal Chevron > */}
       <path
         d='M12 12 L24 24 L12 36'
         stroke='currentColor'
@@ -35,7 +34,6 @@ export function Logo({ className, ...props }: SVGProps<SVGSVGElement>) {
         strokeLinejoin='round'
       />
 
-      {/* Neon Cyan Slash / */}
       <path
         d='M28 36 L36 12'
         stroke='url(#vm2api-cyan)'

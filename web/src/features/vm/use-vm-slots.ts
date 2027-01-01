@@ -1,4 +1,4 @@
-import { useMemo, useRef } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { PoolBriefRef } from '@/types/panel-pools'
 import type { Vm, VmProxySnap } from '@/types/panel-vm'
@@ -22,23 +22,36 @@ import {
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
 
-/** 只要台数、不看细节时隔多久刷新一次。 */
-const BACKGROUND_POLL_MS = 60_000
+const LIVE_POLL_MS = 5000
+const LIVE_SSE_RECONCILE_MS = 30_000
+export const BACKGROUND_POLL_MS = 60_000
 
-/**
- * 当前账号的全部槽位：虚拟机列表，管理员再接上 Gemini 环境和所在分组池。列表页、
- * 待办页和底部导航的数量都从这里取，几处的台数才对得上。
- *
- * `live` 为 false 时只要台数：放慢轮询，不连占位推送，也不取代理和分组池。
- */
+export function vmSlotsPollIntervals({
+  live,
+  streamConnected,
+}: {
+  live: boolean
+  streamConnected: boolean
+}): { vmsPollMs: number; geminiPollMs: number } {
+  if (!live) {
+    return { vmsPollMs: BACKGROUND_POLL_MS, geminiPollMs: BACKGROUND_POLL_MS }
+  }
+  const pollMs = streamConnected ? LIVE_SSE_RECONCILE_MS : LIVE_POLL_MS
+  return { vmsPollMs: pollMs, geminiPollMs: pollMs }
+}
+
 export function useVmSlots({ live = true }: { live?: boolean } = {}) {
+  const [seatStreamLive, setSeatStreamLive] = useState(false)
+  const { vmsPollMs, geminiPollMs } = vmSlotsPollIntervals({
+    live,
+    streamConnected: live && seatStreamLive,
+  })
   const me = useQuery(meQueryOptions())
-  const vmsQ = useQuery(vmsListQueryOptions(live ? 5000 : BACKGROUND_POLL_MS))
+  const vmsQ = useQuery(vmsListQueryOptions(vmsPollMs))
   const isAdmin = me.data?.role === 'admin'
-  // 与布局的 PanelCapabilitiesProvider 同源（同一份 `/me`）。
   const readOnly = me.data != null && capabilitiesFor(me.data).readOnly
   const gemini = useQuery({
-    ...geminiInventoryOptions(),
+    ...geminiInventoryOptions(geminiPollMs),
     enabled: isAdmin,
   })
   const proxies = useQuery({
@@ -50,9 +63,7 @@ export function useVmSlots({ live = true }: { live?: boolean } = {}) {
     enabled: isAdmin && live,
     retry: false,
   })
-  usePoolSeatStream(live)
-  // `stampVmBilling` 写入了今日/5h/7d/累计计费字段但未单独回传 `today_output_tokens`，
-  // 直接由 `today_tokens` 扣除输入与缓存反推，免去每 5s 冗余轮询 `/api/panel/usage`。
+  usePoolSeatStream(live, setSeatStreamLive)
   const vms: Vm[] = useMemo(
     () =>
       (vmsQ.data?.items || []).map((vm) => {
@@ -194,10 +205,8 @@ export function useVmSlots({ live = true }: { live?: boolean } = {}) {
     poolsReady: isAdmin && schedulerPools.data !== undefined,
     poolsFailed: isAdmin && schedulerPools.isError,
     readOnly,
-    /** 不含 Gemini 环境。 */
     vms,
     slots,
-    /** 两份清单都有了结果，可以恢复滚动位置、校验筛选。 */
     loaded: vmsQ.data !== undefined && (!isAdmin || gemini.isFetched),
   }
 }

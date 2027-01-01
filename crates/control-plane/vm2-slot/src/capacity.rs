@@ -1,20 +1,3 @@
-//! Container sizing — ports of `vm/machine-spec.mjs` (`slotMemory` :428,
-//! `slotDiskGb` :435, `memoryMiB` :441, `slotDockerCpus` :330, `isMaxTierVm`
-//! :341, `tierMinDiskGb` :354, the memory/disk/vcpus parts of
-//! `normalizeVmConfig` :202, `VM_CONFIG_DEFAULTS` :48) and
-//! `vm/slot-capacity.mjs` (`slotCreationLimits` :371, `effectiveSlotCount`
-//! :339, `slotCapacityTarget` :357, `resolveNativeMultisessionCapacity` :196,
-//! `normalizeSlotCapacityConfig` :214, `slotCapacityConfig` :254,
-//! `slotPlanOf` :266, `planSlots` :288, `resourcesForSlots` :297,
-//! `slotsForLimits` :318, `recordedPidsLimit` :312).
-//!
-//! Module state in Node: `slot-capacity.mjs` keeps the last
-//! `configureSlotCapacity(routing.slot_capacity)` and uses it when a caller
-//! passes no `slot_capacity`. Here the routing handed in *is* the loaded
-//! routing, so that state equals `routing.slot_capacity` and is not modelled
-//! separately. `KIN_SLOT_CAPACITY_DEFAULT_ENABLED` (read at module load; `0`
-//! in the production image) comes from [`SlotEnv`].
-
 use crate::engine::{
     CragOpts, KERNEL_NATIVE_SLOT_COUNT, NATIVE_MULTISESSION_PROFILE, is_headless_bridge_slot,
     is_legacy_tui_caps, is_native_multisession_slot, js_number, js_round, resolve_session_slots,
@@ -31,7 +14,6 @@ pub const VM_DISK_GB_MIN: f64 = 1.0;
 pub const VM_DISK_GB_MAX: f64 = 200.0;
 pub const VM_DISK_GB_DEFAULT: f64 = 1.0;
 pub const VM_DISK_GB_MAX_TIER: f64 = 2.0;
-/// `VM_CONFIG_DEFAULTS` fields the runner uses.
 pub const DEFAULT_MEMORY: &str = "512m";
 pub const DEFAULT_VCPUS: f64 = 2.0;
 pub const DEFAULT_CPU_MODEL: &str = "host";
@@ -53,7 +35,6 @@ fn lower_trim(v: Option<&JsValue>) -> String {
     js_trim(&str_or_empty(v)).to_lowercase()
 }
 
-/// `typeof v === 'number' && Number.isInteger(v) && min <= v <= max`.
 pub fn is_int_in_range(v: Option<&JsValue>, min: f64, max: f64) -> Option<f64> {
     match v {
         Some(JsValue::Number(n)) if n.is_finite() && n.fract() == 0.0 && *n >= min && *n <= max => {
@@ -63,7 +44,6 @@ pub fn is_int_in_range(v: Option<&JsValue>, min: f64, max: f64) -> Option<f64> {
     }
 }
 
-/// `memoryOk(value)`.
 pub fn memory_ok(v: Option<&JsValue>) -> Option<String> {
     let m = lower_trim(v);
     VM_MEMORY_OPTIONS.contains(&m.as_str()).then_some(m)
@@ -76,12 +56,10 @@ fn routing_vm(routing: &JsValue) -> Option<&JsValue> {
     }
 }
 
-/// `normalizeVmConfig(routing?.vm).memory`.
 pub fn config_memory(routing: &JsValue) -> String {
     memory_ok(get(routing_vm(routing), "memory")).unwrap_or_else(|| DEFAULT_MEMORY.to_string())
 }
 
-/// `normalizeVmConfig(routing?.vm).disk_gb`.
 pub fn config_disk_gb(routing: &JsValue) -> f64 {
     is_int_in_range(
         get(routing_vm(routing), "disk_gb"),
@@ -91,12 +69,10 @@ pub fn config_disk_gb(routing: &JsValue) -> f64 {
     .unwrap_or(VM_DISK_GB_DEFAULT)
 }
 
-/// `slotMemory(vm, routing)`.
 pub fn slot_memory(vm: &JsValue, routing: &JsValue) -> String {
     memory_ok(get(vm.get("machine"), "memory")).unwrap_or_else(|| config_memory(routing))
 }
 
-/// `isMaxTierVm(vm)`.
 pub fn is_max_tier_vm(vm: &JsValue) -> bool {
     if !matches!(vm, JsValue::Object(_)) {
         return false;
@@ -129,7 +105,6 @@ pub fn is_max_tier_vm(vm: &JsValue) -> bool {
         .any(|m| rlt.contains(m))
 }
 
-/// `slotDiskGb(vm, routing)`.
 pub fn slot_disk_gb(vm: &JsValue, routing: &JsValue) -> f64 {
     let base = is_int_in_range(
         get(vm.get("machine"), "disk_gb"),
@@ -145,7 +120,6 @@ pub fn slot_disk_gb(vm: &JsValue, routing: &JsValue) -> f64 {
     base.max(min)
 }
 
-/// `memoryMiB(str)`: `^(\d+(?:\.\d+)?)\s*([kmg]?)b?$` (case-insensitive), rounded.
 pub fn memory_mib(raw: &str) -> f64 {
     let s = js_trim(raw);
     let b = s.as_bytes();
@@ -169,7 +143,6 @@ pub fn memory_mib(raw: &str) -> f64 {
     }
     let num = &s[..i];
     let mut k = i;
-    // `\s*` uses the JS whitespace class.
     while let Some(c) = s[k..].chars().next() {
         if crate::jscompat_local::json::is_js_whitespace(c) {
             k += c.len_utf8();
@@ -197,12 +170,10 @@ pub fn memory_mib(raw: &str) -> f64 {
     js_round(n * mult)
 }
 
-/// `invalid_machine` (400) from `slotDockerCpus`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("docker_cpus must be 0 (unlimited) or a number from 0.01 to 16")]
 pub struct InvalidMachine;
 
-/// `slotDockerCpus(vm)`: explicit Docker CPU quota, 0 = unlimited.
 pub fn slot_docker_cpus(vm: &JsValue) -> Result<f64, InvalidMachine> {
     let Some(machine) = vm.get("machine").filter(|m| m.truthy()) else {
         return Ok(0.0);
@@ -221,7 +192,6 @@ pub fn slot_docker_cpus(vm: &JsValue) -> Result<f64, InvalidMachine> {
     }
 }
 
-/// `recordedPidsLimit(vm)`.
 pub fn recorded_pids_limit(vm: &JsValue) -> f64 {
     let n = js_number(get(vm.get("machine"), "pids_limit"));
     if n.is_finite() && n.fract() == 0.0 && n > 0.0 {
@@ -231,7 +201,6 @@ pub fn recorded_pids_limit(vm: &JsValue) -> f64 {
     }
 }
 
-/// `softMemoryHighMiB(memOrMiB)` for a memory string.
 pub fn soft_memory_high_mib(memory: &str) -> f64 {
     let mib = memory_mib(memory);
     if !mib.is_finite() || mib <= 0.0 {
@@ -240,7 +209,6 @@ pub fn soft_memory_high_mib(memory: &str) -> f64 {
     js_round(mib * NATIVE_MULTISESSION_SOFT_MEMORY_RATIO)
 }
 
-/// One `NATIVE_MULTISESSION_TIER_SPECS` row.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TierSpec {
     pub memory: &'static str,
@@ -248,7 +216,6 @@ pub struct TierSpec {
 }
 
 impl TierSpec {
-    /// `NATIVE_MULTISESSION_TIER_SPECS[tier].memoryHighMiB` (slot-capacity.mjs:55-80).
     pub fn memory_high_mib(&self) -> f64 {
         match self.memory {
             "2g" => 1700.0,
@@ -275,7 +242,6 @@ fn tier_spec(tier: &str) -> TierSpec {
     }
 }
 
-/// `normalizeNativeMultisessionMemory(value)`.
 pub fn normalize_native_multisession_memory(v: Option<&JsValue>) -> Option<&'static str> {
     match v {
         None | Some(JsValue::Null) => None,
@@ -311,7 +277,6 @@ fn explicit_native_multisession_memory(vm: &JsValue, routing: &JsValue) -> Optio
     .find_map(normalize_native_multisession_memory)
 }
 
-/// `slotPlanOf(vm)`: `pro` / `max_5x` / `max_20x` / `default`.
 pub fn slot_plan_of(vm: &JsValue) -> &'static str {
     let c = vm.get("claude");
     let rlt = {
@@ -346,7 +311,6 @@ pub fn slot_plan_of(vm: &JsValue) -> &'static str {
     }
 }
 
-/// `resolveNativeMultisessionCapacity(vm, routing, options)` → tier spec.
 pub fn resolve_native_multisession_capacity(vm: &JsValue, routing: &JsValue) -> TierSpec {
     let plan = slot_plan_of(vm);
     let explicit = explicit_native_multisession_memory(vm, routing);
@@ -364,7 +328,6 @@ pub fn resolve_native_multisession_capacity(vm: &JsValue, routing: &JsValue) -> 
     tier_spec(plan_tier)
 }
 
-/// `normalizeSlotCapacityConfig(raw, { headlessBridge })`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SlotCapacityConfig {
     pub enabled: bool,
@@ -373,7 +336,6 @@ pub struct SlotCapacityConfig {
     pub per_session_pids: f64,
     pub base_pids: f64,
     pub host_memory_ratio: f64,
-    /// pro, max_5x, max_20x, default
     pub plans: [f64; 4],
 }
 
@@ -404,7 +366,6 @@ fn ratio_in(v: Option<&JsValue>, fallback: f64) -> f64 {
     3.0f64.min(0.3f64.max(n))
 }
 
-/// `FORK_SLOT_CAPACITY_DEFAULT_ENABLED` (module load).
 pub fn capacity_default_enabled(env: &SlotEnv) -> bool {
     let v = js_trim(env.get_or_empty("KIN_SLOT_CAPACITY_DEFAULT_ENABLED")).to_lowercase();
     !matches!(v.as_str(), "0" | "false" | "off")
@@ -419,7 +380,6 @@ pub fn normalize_slot_capacity_config(
         Some(v @ JsValue::Object(_)) => Some(v),
         _ => None,
     };
-    // `src.plans && typeof src.plans === 'object'` (arrays count too).
     let plans_src = match get(src, "plans") {
         Some(p @ (JsValue::Object(_) | JsValue::Array(_))) => Some(p),
         _ => None,
@@ -467,7 +427,6 @@ pub fn normalize_slot_capacity_config(
     }
 }
 
-/// `slotCapacityConfig(routing, options)` (options carry `vm`).
 pub fn slot_capacity_config(
     routing: &JsValue,
     vm: Option<&JsValue>,
@@ -478,9 +437,7 @@ pub fn slot_capacity_config(
     normalize_slot_capacity_config(routing.get("slot_capacity"), headless, env)
 }
 
-/// `planSlots(vm, routing)`.
 pub fn plan_slots(vm: &JsValue, routing: &JsValue, env: &SlotEnv) -> f64 {
-    // Older installations may have an explicit per-plan physical allocation.
     let plan = slot_plan_of(vm);
     if routing.get("capacity_defaults").is_none()
         && get(get(routing.get("slot_capacity"), "plans"), plan).is_some()
@@ -492,7 +449,6 @@ pub fn plan_slots(vm: &JsValue, routing: &JsValue, env: &SlotEnv) -> f64 {
     resolve_session_slots(vm, routing)
 }
 
-/// `resourcesForSlots(slots, routing, options)` → (memory step, pids).
 pub fn resources_for_slots(slots: f64, cfg: &SlotCapacityConfig) -> (String, f64) {
     let n = int_in(
         Some(&JsValue::Number(slots)),
@@ -511,24 +467,20 @@ pub fn resources_for_slots(slots: f64, cfg: &SlotCapacityConfig) -> (String, f64
     )
 }
 
-/// Limits of a new container (`slotCreationLimits`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreationLimits {
     pub memory: String,
     pub pids: f64,
-    /// Set on CRAG native-multisession slots (`memoryHighMiB` / `memoryHigh`).
     pub memory_high_mib: Option<f64>,
 }
 
 impl CreationLimits {
-    /// `memoryHigh` (`${highMiB}m`).
     pub fn memory_high(&self) -> Option<String> {
         self.memory_high_mib
             .map(|m| format!("{}m", crate::jscompat_local::json::js_number_to_string(m)))
     }
 }
 
-/// `slotCreationLimits(vm, routing, options)`.
 pub fn slot_creation_limits(
     vm: &JsValue,
     routing: &JsValue,
@@ -544,7 +496,6 @@ pub fn slot_creation_limits(
             memory_high_mib: None,
         };
     }
-    // `resolvedOptions` is always an object here.
     let resolved = CragOpts {
         present: true,
         ..*opts
@@ -591,7 +542,6 @@ pub fn slot_creation_limits(
     }
 }
 
-/// `effectiveSlotCount(vm, routing, options)`: kernel slots / seats of a slot.
 pub fn effective_slot_count(
     vm: &JsValue,
     routing: &JsValue,
@@ -601,9 +551,7 @@ pub fn effective_slot_count(
     slot_count_and_fit(vm, routing, opts, env).0
 }
 
-/// The kernel's `slots_per_worker`: the slot's own count, and the same with the
-/// extra requests of returning sessions. The extra ones must fit the memory and
-/// pids the slot already has; they never enlarge it.
+/// Kernel `slots_per_worker`: returning-session overflow must fit existing memory/pids and never enlarges the slot.
 pub fn kernel_slot_counts(
     vm: &JsValue,
     routing: &JsValue,
@@ -662,5 +610,4 @@ fn slot_count_and_fit(
     )
 }
 
-/// `NATIVE_MULTISESSION_PROFILE` re-export for the env of runner specs.
 pub const SHM_PROFILE_ENV_VALUE: &str = NATIVE_MULTISESSION_PROFILE;

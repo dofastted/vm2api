@@ -1,14 +1,3 @@
-//! The fork's exact-resend guard for requests that ended in an upstream HTTP 400
-//! (protocol/upstream-400-replay.mjs, fork 1.4.316.1; key from the body digest since 2.0.148.2).
-//!
-//! It replaces upstream's 10-minute caller-session ban: only a byte-identical resend (same API
-//! key, protocol and path) within 10 minutes is refused, with a non-retryable 400, before review
-//! and scheduling. Process-local and bounded (20 000 entries); a restart forgets everything.
-//!
-//! Key (`upstream400ReplayKey` :34): sha256(apiKeyId || 'master' \0 protocol \0 path-before-'?' \0
-//! bytes) where bytes is the received body, or `"sha256:" + hex digest of it` (2.0.148.2, what the
-//! live handler passes: `requestBodyDigest(req)`), or `JSON.stringify(inbound)`.
-
 use crate::js::{Obj, vs};
 use crate::upstream::classify_upstream_400;
 use parking_lot::Mutex;
@@ -21,19 +10,13 @@ pub const UPSTREAM_400_REPLAY_TTL_MS: i64 = 10 * 60_000;
 pub const UPSTREAM_400_REPLAY_MAX_ENTRIES: usize = 20_000;
 pub const UPSTREAM_400_REPLAY_CODE: &str = "upstream_400_replay";
 
-/// What stands in for the request bytes.
 #[derive(Clone, Copy, Debug)]
 pub enum ReplayBody<'a> {
-    /// The body bytes as received (`rawBody` Buffer / string).
     Raw(&'a [u8]),
-    /// Hex SHA-256 of the received body (`rawDigest`); ignored unless 64 lowercase hex digits.
     Digest(&'a str),
-    /// The parsed body, re-serialized with `JSON.stringify`.
     Parsed(&'a Value),
 }
 
-/// `upstream400ReplayKey({ apiKeyId, protocol, path, rawBody | rawDigest | inbound })`. The Node
-/// precedence is raw bytes, then a valid digest, then the parsed body; pass them in that order.
 pub fn upstream_400_replay_key(
     api_key_id: Option<&str>,
     protocol: &str,
@@ -79,12 +62,10 @@ pub fn upstream_400_replay_key(
     Some(hex::encode(h.finalize()))
 }
 
-/// Hex SHA-256 of the received body (`recordAdmissionBody` → `requestBodyDigest`).
 pub fn request_body_digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// One remembered upstream 400.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReplayEntry {
     pub category: String,
@@ -94,18 +75,13 @@ pub struct ReplayEntry {
     pub expires_at: i64,
 }
 
-/// What `rememberUpstream400Replay` writes into `logBag.upstream_400_replay`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RememberOutcome {
-    /// Not a real upstream 400 (nothing logged).
     NotUpstream400,
-    /// `skipped:<category>` (category not session-poisoning, or `policy_refusal`).
     Skipped(String),
-    /// `remembered:<category>`.
     Remembered(ReplayEntry),
 }
 
-/// Insertion-ordered map with Node `Map` semantics (delete + set moves a key to the end).
 #[derive(Default)]
 struct Ordered {
     map: HashMap<String, (u64, ReplayEntry)>,
@@ -129,7 +105,6 @@ impl Ordered {
         self.order.push_back((self.seq, k.clone()));
         self.map.insert(k, (self.seq, e));
     }
-    /// Drop stale order slots once they outnumber live keys.
     fn compact(&mut self) {
         if self.order.len() > 2 * self.map.len() + 64 {
             let map = &self.map;
@@ -137,7 +112,6 @@ impl Ordered {
                 .retain(|(s, k)| map.get(k).is_some_and(|(seq, _)| seq == s));
         }
     }
-    /// The oldest live key (`entries.keys().next().value`).
     fn oldest(&mut self) -> Option<String> {
         while let Some((s, k)) = self.order.front() {
             if self.map.get(k).is_some_and(|(seq, _)| seq == s) {
@@ -161,7 +135,6 @@ impl Ordered {
     }
 }
 
-/// The process-wide replay table (Node module state `entries`).
 pub struct Upstream400Replay {
     inner: Mutex<Ordered>,
     max_entries: usize,
@@ -181,7 +154,6 @@ impl Upstream400Replay {
         }
     }
 
-    /// `findUpstream400Replay(key, now)`: the live entry; an expired one is dropped.
     pub fn find(&self, key: Option<&str>, now: i64) -> Option<ReplayEntry> {
         let key = key.filter(|k| !k.is_empty())?;
         let mut g = self.inner.lock();
@@ -193,7 +165,6 @@ impl Upstream400Replay {
         Some(e)
     }
 
-    /// `rememberUpstream400Replay(key, result, { classifier, phrases, requestId, now })`.
     pub fn remember(
         &self,
         key: Option<&str>,
@@ -232,7 +203,6 @@ impl Upstream400Replay {
         RememberOutcome::Remembered(entry)
     }
 
-    /// `upstream400ReplaySize()`.
     pub fn len(&self) -> usize {
         self.inner.lock().len()
     }
@@ -241,13 +211,11 @@ impl Upstream400Replay {
         self.len() == 0
     }
 
-    /// `resetUpstream400Replay()`.
     pub fn reset(&self) {
         *self.inner.lock() = Ordered::default();
     }
 }
 
-/// `upstream400ReplayError(entry, now)`: `{ status: 400, body }` (Anthropic error envelope).
 pub fn upstream_400_replay_error(entry: Option<&ReplayEntry>, now: i64) -> (u16, Value) {
     let expires = entry.map_or(now, |e| if e.expires_at == 0 { now } else { e.expires_at });
     let ttl = ((expires - now) as f64 / 1000.0).ceil().max(1.0);

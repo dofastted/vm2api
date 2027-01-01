@@ -1,18 +1,3 @@
-//! Administrator-initiated cold KVM migration between nodes (`cluster/slot-migration.mjs`).
-//!
-//! Journal + maintenance hold are one atomic record write. Phases: preflight → draining (≤ 120 s,
-//! two quiet 3 s polls) → stopping (record goes `stopped` first, so watchdog and revive leave the
-//! slot alone across a restart) → preserve (old container renamed aside, restart policy `no`) →
-//! copying (only between nodes: SSH stream, 1 MiB/s, 30 min, SHA-256 receipt) → switching
-//! (publish, record points at the target) → starting → verifying → cleanup. Any failure after
-//! the source was touched rolls back automatically (replacement removed, original restored and
-//! booted, diagnosed); a failed rollback leaves `needs_attention` with the maintenance hold in
-//! place. While `slot_migration.status` is `running` or `needs_attention`, every lifecycle
-//! command, revive and the watchdog stay away ([`migration_blocks`]).
-//!
-//! The remote primitives are behind [`MigrationOps`] (Node's `ops` injection points); the
-//! node implementation is [`crate::migration_remote`].
-
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -39,13 +24,10 @@ pub fn migration_error(code: &str, message: &str, status: u16) -> ClusterError {
     ClusterError::new(status, code, message)
 }
 
-/// `migrationActive(vm)`: a migration is running or interrupted.
 pub fn migration_active(vm: &JsObject) -> bool {
     vm2_slot::state::migration_blocks(vm)
 }
 
-/// The guard revive and the watchdog apply (`slot-recovery.mjs:739`, `kernel-watchdog.mjs:115`):
-/// a slot with `migration_pending` or a running / interrupted migration is never touched.
 pub fn migration_blocks(vm: &JsObject) -> bool {
     vm.get("migration_pending").is_some_and(JsValue::truthy) || migration_active(vm)
 }
@@ -57,7 +39,6 @@ fn obj_str(vm: &JsObject, k: &str) -> String {
     }
 }
 
-/// `migrationRequest(vm, body, routing)` → `(target_node_id, memory)`.
 pub fn migration_request(
     vm: Option<&JsObject>,
     body: &JsValue,
@@ -163,35 +144,26 @@ pub fn migration_request(
     Ok((target, memory))
 }
 
-/// What preflight hands to the later steps.
 #[derive(Clone, Debug)]
 pub struct MigrationPlan {
     pub same_node: bool,
-    /// `plan.backupName` (`<container>-migration-<job>`): the preserved source container.
     pub backup_name: String,
     pub backup_dir: String,
     pub from: String,
-    /// `sourceInfo.Image` (the runner image the replacement must boot on).
     pub source_image: Option<String>,
-    /// Fields merged into the public job (`plan.summary`).
     pub summary: JsObject,
-    /// Opaque state of the remote implementation.
     pub state: Arc<dyn std::any::Any + Send + Sync>,
 }
 
-/// Result of a boot (`powerOnSlot`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BootOutcome {
     pub ok: bool,
     pub code: Option<String>,
     pub cause_code: Option<String>,
-    /// `boot.rust_ok === false`.
     pub rust_not_ready: bool,
-    /// `boot.kernel.ok === false`.
     pub kernel_not_ready: bool,
 }
 
-/// `bootFailure(result)`.
 pub fn boot_failure(r: &BootOutcome) -> String {
     if !r.ok {
         let cause = r
@@ -212,7 +184,6 @@ pub fn boot_failure(r: &BootOutcome) -> String {
     .into()
 }
 
-/// The steps of one migration (Node's `ops`).
 pub trait MigrationOps: Send + Sync {
     fn preflight<'a>(
         &'a self,
@@ -223,13 +194,11 @@ pub trait MigrationOps: Send + Sync {
     ) -> BoxFut<'a, Result<MigrationPlan, ClusterError>>;
     fn stop<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, bool>;
     fn preserve<'a>(&'a self, plan: &'a MigrationPlan) -> BoxFut<'a, Result<(), ClusterError>>;
-    /// `→ (copied_bytes, sha256)`.
     fn copy<'a>(
         &'a self,
         plan: &'a MigrationPlan,
     ) -> BoxFut<'a, Result<(f64, String), ClusterError>>;
     fn publish<'a>(&'a self, plan: &'a MigrationPlan) -> BoxFut<'a, Result<(), ClusterError>>;
-    /// `powerOnSlot({ by: 'migration', runtimeOptions: { pinnedImageId, bindSubscription } })`.
     fn power_on<'a>(
         &'a self,
         vm_id: &'a str,
@@ -246,9 +215,7 @@ pub trait MigrationOps: Send + Sync {
     fn now_ms(&self) -> i64;
 }
 
-/// `poolScheduler` as the drain sees it: `None` = no way to count in-flight requests.
 pub trait DrainSource: Send + Sync {
-    /// In-flight requests on the slot, or `None` when the authoritative snapshot is unavailable.
     fn inflight(&self, vm_id: &str) -> Option<f64>;
 }
 
@@ -258,7 +225,6 @@ pub trait MigrationWatchdog: Send + Sync {
     fn reset(&self, vm_id: &str);
 }
 
-/// `redactSecrets(text)` (`slot-recovery.mjs:90`).
 pub fn redact_secrets(text: &str) -> String {
     use std::sync::LazyLock;
     static URL: LazyLock<regex::Regex> =
@@ -279,14 +245,12 @@ pub fn redact_secrets(text: &str) -> String {
     SK.replace_all(&t, "sk-***").into_owned()
 }
 
-/// The in-memory job (`job.public`).
 #[derive(Clone, Debug, Default)]
 pub struct Job {
     pub vm_id: String,
     pub public: JsObject,
 }
 
-/// One migration at a time per control plane (`active` map keyed by project root).
 #[derive(Default)]
 pub struct Migrations {
     active: Mutex<Option<Arc<Mutex<Job>>>>,
@@ -297,7 +261,6 @@ impl Migrations {
         Arc::new(Self::default())
     }
 
-    /// `slotMigrationBusy(projectRoot, id)`.
     pub fn busy(&self, store: &VmStore, id: &str) -> bool {
         if self
             .active
@@ -314,8 +277,6 @@ impl Migrations {
             .is_some_and(|vm| migration_active(&vm))
     }
 
-    /// `slotMigrationJob(projectRoot, id)`: the live job, or the journal (a record still `running`
-    /// was interrupted by a controller restart and reads as `needs_attention`).
     pub fn job_view(&self, store: &VmStore, id: &str) -> Option<JsObject> {
         if let Some(j) = self.active.lock().as_ref() {
             let j = j.lock();
@@ -339,7 +300,6 @@ impl Migrations {
     }
 }
 
-/// Everything one run needs.
 pub struct MigrationArgs {
     pub store: Arc<VmStore>,
     pub id: String,
@@ -349,12 +309,9 @@ pub struct MigrationArgs {
     pub watchdog: Option<Arc<dyn MigrationWatchdog>>,
     pub scheduler: Option<Arc<dyn DrainSource>>,
     pub bind_subscription: bool,
-    /// The job id (`crypto.randomUUID()`).
     pub job_id: String,
 }
 
-/// `startSlotMigration(args)` → the initial job and the run (the caller holds the slot's
-/// serial queue — vm2-slot's executor — for the run, like Node's `withVmLock`).
 pub fn start_slot_migration(
     reg: &Arc<Migrations>,
     args: MigrationArgs,
@@ -414,7 +371,6 @@ impl Run<'_> {
         self.args.ops.now_ms()
     }
 
-    /// `update(patch, persist)`: merge into the job and, when persisting, into `vm.slot_migration`.
     fn update(&self, patch: &[(&str, JsValue)], persist: bool) {
         let public = {
             let mut j = self.job.lock();
@@ -442,8 +398,7 @@ impl Run<'_> {
     }
 }
 
-/// `patchVmRecord` with an injected clock (`updated_at`). Read → patch → write under the record
-/// lock (`VmStore::update`, SLOTRISK): no other writer lands in between, the exit never moves.
+/// Read-patch-write under the record lock so no concurrent writer lands in between.
 fn patch_record(
     store: &VmStore,
     id: &str,
@@ -463,7 +418,6 @@ fn patch_record(
         .map_err(|e| e.to_string())
 }
 
-/// `writeSchedule` (no `updated_at` bump beyond the schedule stamp), under the record lock.
 fn write_schedule(store: &VmStore, id: &str, f: impl FnOnce(&mut JsObject) -> bool) {
     let _ = store.update(id, |vm| {
         vm2_slot::schedule_state::migrate_schedule_record(vm);
@@ -523,8 +477,6 @@ fn str_val(s: impl Into<String>) -> JsValue {
     JsValue::String(s.into())
 }
 
-/// `runMigration(args, job)`. `Err` only for failures outside the guarded body (Node's
-/// `job.done.catch`), which the caller turns into `needs_attention`.
 async fn run_migration(args: &MigrationArgs, job: &Arc<Mutex<Job>>) -> Result<(), String> {
     let r = Run { args, job };
     let ops = &args.ops;
@@ -565,8 +517,7 @@ async fn run_migration(args: &MigrationArgs, job: &Arc<Mutex<Job>>) -> Result<()
         let vm = vm.unwrap_or_default();
         r.update(&[("phase", str_val("preflight"))], false);
         let p = ops.preflight(&vm, &target, &memory, &job_id).await?;
-        // `{ node_id, machine, runtime: runtime || {}, status }`; an absent field stays absent
-        // (JS `undefined` is dropped by JSON and by the later `Object.assign` + write).
+        // Keep absent fields omitted so later Object.assign + write does not inject nulls.
         let mut orig = JsObject::new();
         if let Some(n) = vm.get("node_id") {
             orig.set("node_id", n.clone());

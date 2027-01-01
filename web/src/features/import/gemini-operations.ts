@@ -23,19 +23,19 @@ const TRANSIENT_GEMINI_INVENTORY_ERRORS = new Set([
   'gemini_host_socket_missing',
 ])
 
-/** 仅交互授权期间加快轮询。实时在途由 SSE 推送。 */
 export const GEMINI_AUTH_POLL_MS = 1500
 export const GEMINI_NORMAL_POLL_MS = 5000
 
 export function geminiInventoryRefetchInterval(
   status: string,
-  inventory?: GeminiInventory
+  inventory?: GeminiInventory,
+  normalPollMs = GEMINI_NORMAL_POLL_MS
 ): number | false {
-  if (status === 'error') return GEMINI_NORMAL_POLL_MS
+  if (status === 'error') return normalPollMs
   if (!inventory?.available) {
     return inventory?.host_error &&
       TRANSIENT_GEMINI_INVENTORY_ERRORS.has(inventory.host_error)
-      ? GEMINI_NORMAL_POLL_MS
+      ? normalPollMs
       : false
   }
   if (
@@ -45,10 +45,10 @@ export function geminiInventoryRefetchInterval(
   ) {
     return GEMINI_AUTH_POLL_MS
   }
-  return GEMINI_NORMAL_POLL_MS
+  return normalPollMs
 }
 
-export function geminiInventoryOptions() {
+export function geminiInventoryOptions(normalPollMs = GEMINI_NORMAL_POLL_MS) {
   return queryOptions({
     queryKey: GEMINI_INVENTORY_KEY,
     queryFn: ({ signal }) => api<GeminiInventory>(GEMINI_ROOT, { signal }),
@@ -56,7 +56,11 @@ export function geminiInventoryOptions() {
     refetchOnWindowFocus: false,
     retry: false,
     refetchInterval: ({ state }) => {
-      const interval = geminiInventoryRefetchInterval(state.status, state.data)
+      const interval = geminiInventoryRefetchInterval(
+        state.status,
+        state.data,
+        normalPollMs
+      )
       return interval && untilNextPoll(state, interval)
     },
   })
@@ -90,7 +94,6 @@ export const geminiProxyOptions = queryOptions({
   queryFn: ({ signal }) =>
     api<{
       proxies: GeminiProxy[]
-      /** `bind_limit` is present when the server caps Gemini environments per row. */
       config?: {
         bind_limit?: number | null
         degraded_pool_ids?: string[]
@@ -109,9 +112,6 @@ export function isGeminiProxy(
     .toLowerCase()
   const targetOwner = options?.ownerUserId?.trim() || null
   const proxyOwner = proxy.owner_user_id?.trim() || null
-  // Mirror `vm2-gemini-admin/src/envview.rs` (`proxy_for`):
-  // - Platform Gemini environments (`targetOwner == null`) may only use platform proxies.
-  // - Tenant-owned Gemini environments may use platform proxies OR their own tenant proxies.
   const ownerAllowed = targetOwner
     ? !proxyOwner || proxyOwner === targetOwner
     : !proxyOwner
@@ -126,7 +126,6 @@ export function isGeminiProxy(
   )
 }
 
-/** Public proxy address (`host:port`) without ever reading credentials. */
 export function geminiProxyAddress(
   proxy: Pick<GeminiProxy, 'host' | 'port'> | null | undefined
 ): string | null {
@@ -138,12 +137,7 @@ export function geminiProxyAddress(
   return port != null && String(port).trim() !== '' ? `${host}:${port}` : host
 }
 
-/**
- * Human-readable proxy option label for Gemini selectors & summary cards.
- * Shows label (if set), `host:port`, distinct probed exit IP, region, latency,
- * and proxy ID so unlabeled `px-*` entries remain immediately identifiable.
- */
-export function geminiProxyOptionLabel(proxy: GeminiProxy): string {
+export function geminiProxyOptionLabel(proxy: Partial<GeminiProxy>): string {
   const parts: string[] = []
   const id = String(proxy.id || '').trim()
   const label = String(proxy.label || '').trim()
@@ -169,19 +163,13 @@ export function geminiProxyOptionLabel(proxy: GeminiProxy): string {
   return parts.join(' · ') || id
 }
 
-/**
- * Gemini seats per proxy row. The cap is the pool's `bind_limit`; the use
- * is counted from the Gemini inventory itself (nothing is stored on the row).
- */
 export type GeminiSeats = {
   limit: number
-  /** proxy id -> ids of the Gemini environments on that row */
   use: ReadonlyMap<string, string[]>
-  /** environment id -> display name */
+  inactive: ReadonlyMap<string, string[]>
   names: ReadonlyMap<string, string>
 }
 
-/** `null` when the server reports no cap (older server) or the inventory is missing. */
 export function geminiSeats(
   limit: number | null | undefined,
   environments:
@@ -199,18 +187,18 @@ export function geminiSeats(
     return null
   }
   const use = new Map<string, string[]>()
+  const inactive = new Map<string, string[]>()
   const names = new Map<string, string>()
   for (const env of environments) {
-    if (env.auth_state === 'disabled') continue
     if (env.name) names.set(env.id, env.name)
     const proxyId = env.proxy_id?.trim()
     if (!proxyId) continue
-    use.set(proxyId, [...(use.get(proxyId) ?? []), env.id])
+    const group = env.auth_state === 'disabled' ? inactive : use
+    group.set(proxyId, [...(group.get(proxyId) ?? []), env.id])
   }
-  return { limit: cap, use, names }
+  return { limit: cap, use, inactive, names }
 }
 
-/** One row's Gemini seats: the environments on it, the cap, and what is left. */
 export function geminiSeatsOf(proxyId: string, seats: GeminiSeats) {
   const ids = seats.use.get(proxyId) ?? []
   return {
@@ -221,10 +209,6 @@ export function geminiSeatsOf(proxyId: string, seats: GeminiSeats) {
   }
 }
 
-/**
- * May environment `envId` (omit for a new one) use this row? A free seat, or it
- * already holds one there. Unknown seats keep every row, as before.
- */
 export function geminiProxyHasSeat(
   proxyId: string,
   seats: GeminiSeats | null | undefined,
@@ -236,23 +220,15 @@ export function geminiProxyHasSeat(
   return holders.length < seats.limit
 }
 
-/** Shown when every usable row's Gemini seats are taken. */
 export function geminiSeatsFullText(limit: number) {
   return `每条代理的 Gemini 环境名额都已占用（每条 ${limit} 个）。`
 }
 
-/**
- * Batch import: the row for each of `count` new accounts. The chosen row first,
- * then the other rows with free Gemini seats in list order, one entry per free
- * seat; `null` means no seat is left. Unknown seats put every account on the
- * chosen row, as before.
- */
 export function geminiBatchProxyIds(
   chosenId: string,
   rows: readonly { id: string }[],
   count: number,
   seats: GeminiSeats | null | undefined,
-  /** Rows kept for degraded accounts: used only when chosen by hand. */
   dedicatedIds: readonly string[] = []
 ): (string | null)[] {
   if (!seats) return Array.from({ length: count }, () => chosenId || null)
@@ -289,13 +265,11 @@ export function useGeminiMutation<T, V>(
   return {
     ...mutation,
     mutate: (variables: V) => {
-      // The mutation cache marks pending synchronously, including before a UI rerender.
       if (!client.isMutating(mutationFilter)) mutation.mutate(variables)
     },
   }
 }
 
-/** 没走 useMutation 的写请求也登记到缓存，弹窗关闭和离开拦截才看得到它。 */
 export function trackVmWrite<T>(client: QueryClient, run: () => Promise<T>) {
   const started = run()
   return client
@@ -470,7 +444,6 @@ export function geminiError(error: unknown, fallback: string): GeminiError {
     : { message: fallback }
 }
 
-/** Generate a clean, backend-compliant environment name without requiring user input. */
 export function defaultGeminiEnvName(
   proxy?: Pick<GeminiProxy, 'id' | 'label' | 'host' | 'port'> | null,
   suggestedName?: string | null
@@ -492,7 +465,6 @@ export function defaultGeminiEnvName(
   return base.slice(0, 80)
 }
 
-/** Extract `host` & `port` from the first non-empty proxy line for duplicate lookup. */
 export function parseGeminiProxyHint(
   text: string
 ): { host: string; port: string } | null {
@@ -532,10 +504,6 @@ type ProxyImportResponse = {
   skip_details?: Array<{ line?: string; reason?: string }>
 }
 
-/**
- * Import a single SOCKS5 / HTTP proxy without binding a Claude/Codex VM,
- * falling back to matching an existing pool entry when the server reports `duplicate`.
- */
 export async function importGeminiProxyText({
   client,
   text,
@@ -641,11 +609,6 @@ export type GeminiOAuthDraft = {
   proxyId: string
 }
 
-/**
- * Idempotently ensure a Gemini OAuth environment exists (reusing `draft.id`
- * on retry and rebinding proxy if changed). The Google login itself runs in the
- * environment's agy CLI terminal, which the caller opens afterwards.
- */
 export async function ensureGeminiOAuthImport({
   client,
   proxy,

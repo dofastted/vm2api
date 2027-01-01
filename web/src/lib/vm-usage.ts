@@ -13,12 +13,6 @@ function num(v: unknown): number {
   return Number.isFinite(n) ? n : 0
 }
 
-/**
- * A usage row keyed by the slot id rather than the account uuid, with no email —
- * left behind by an earlier credential on the same slot. Not this account's data.
- * No uuid (GPT / unbound) is the live row, not leftover — same as
- * `isLeftoverVmKeyedAccount`.
- */
 export function isLeftoverUsageRow(row: UsageAccountRow, vm: Vm): boolean {
   const id = String(row.account_id || '')
   if (!id) return false
@@ -102,11 +96,6 @@ export function usageAccountForVm(
   )
 }
 
-/**
- * Merge the dashboard's today counters with the richer /usage account row.
- * The usage row wins only when it actually carries more, so a stale or empty
- * account row can never erase live dashboard numbers.
- */
 export function vmTodayView(vm: Vm, accounts?: UsageAccountRow[]): Vm {
   const acc = usageAccountForVm(vm, accounts)
   const t = acc?.today && typeof acc.today === 'object' ? acc.today : null
@@ -168,8 +157,6 @@ export function vmTodayView(vm: Vm, accounts?: UsageAccountRow[]): Vm {
   }
 }
 
-/** `null` means no prompt tokens at all — distinct from a real 0% hit rate.
- *  Input is disjoint (excludes cache) on every platform. */
 export function cacheHitPct(
   input: unknown,
   read: unknown,
@@ -180,7 +167,6 @@ export function cacheHitPct(
   return Math.min(100, (num(read) / prompt) * 100)
 }
 
-/** Prefers the gateway's own `cache_hit_rate` (0–1) and falls back to local math. */
 export function vmCacheHitPct(
   vm: Vm,
   accounts?: UsageAccountRow[]
@@ -222,7 +208,6 @@ export function vmTodayStats(vm: Vm, accounts?: UsageAccountRow[]) {
   }
 }
 
-/** 近 7 天官方计费窗口的成功 / 失败。缺字段时 `known` 为 false，列表不编造失败数。 */
 export type VmWeekOutcome = {
   known: boolean
   success: number
@@ -251,7 +236,6 @@ export function vmWeekOutcome(
   }
 }
 
-/** 5h / 7d 窗口的实扣合计。用量行有字段时优先，否则用槽位快照。 */
 export function vmWindowCosts(
   vm: Vm,
   accounts?: UsageAccountRow[]
@@ -263,7 +247,6 @@ export function vmWindowCosts(
   }
 }
 
-/** 5h / 7d 窗口 token（含缓存）。取值顺序同 `vmWindowCosts`。 */
 export function vmWindowTokens(
   vm: Vm,
   accounts?: UsageAccountRow[]
@@ -308,7 +291,6 @@ export function vmTotalCost(vm: Vm, accounts?: UsageAccountRow[]): number {
   )
 }
 
-/** 累计 token，与 `vmTotalCost` 同源同取舍。 */
 export function vmTotalTokens(vm: Vm, accounts?: UsageAccountRow[]): number {
   if (shouldUseLifecycleTotals(vm)) {
     return num(vm.credential_lifecycle?.total_tokens)
@@ -320,7 +302,6 @@ export function vmTotalTokens(vm: Vm, accounts?: UsageAccountRow[]): number {
   )
 }
 
-/** 累计请求数，与 `vmTotalCost` 同源同取舍。 */
 export function vmTotalRequests(vm: Vm, accounts?: UsageAccountRow[]): number {
   if (shouldUseLifecycleTotals(vm)) {
     return num(vm.credential_lifecycle?.requests)
@@ -358,7 +339,6 @@ export function sumVmLifetimeUsage(vms: Vm[], accounts?: UsageAccountRow[]) {
   return { cost, tokens }
 }
 
-/** 将生命周期毫秒时长格式化为紧凑中文时长（如 `3天4时` / `2时15分` / `45分`）。 */
 export function formatLifecycleDuration(ms: number | null | undefined): string {
   if (ms == null || !Number.isFinite(ms) || ms < 0) return '—'
   if (ms === 0) return '0秒'
@@ -373,7 +353,6 @@ export function formatLifecycleDuration(ms: number | null | undefined): string {
   return remHours > 0 ? `${days}天${remHours}时` : `${days}天`
 }
 
-/** 凭证全生命周期悬停摘要（用于列表与账本总计行 tooltip）。 */
 export function credentialLifecycleTooltip(
   lc: CredentialLifecycleSummary | null | undefined
 ): string {
@@ -411,13 +390,11 @@ export function vmLifetimeCostTooltip(vm: Vm): string {
 export type VmLedgerRow = {
   key: '5h' | '7d' | 'total'
   label: string
-  /** 总计行口径的完整措辞，作为悬停提示补充 `label`，不承载 `label` 缺少的信息。 */
   note?: string
   cost: number
   tokens: number
 }
 
-/** 一台槽位的费用与 token 只走这一份：5H / 7D 窗口 + 凭证累计/账号总计。 */
 export function vmCostLedger(
   vm: Vm,
   accounts?: UsageAccountRow[]
@@ -430,7 +407,6 @@ export function vmCostLedger(
     { key: '7d', label: '7D', cost: cost.d7, tokens: tok.d7 },
     {
       key: 'total',
-      // 可见标签直接区分口径：凭证累计（全生命周期）> 账号总计（归档累计）> 日志合计（保留日志下界）。
       label: hasLifecycle
         ? '凭证累计'
         : vm.lifetime_usage
@@ -504,7 +480,6 @@ export function formatWindowSpend(
   }
 }
 
-/** 窗口起止 `MM-DD HH:mm – HH:mm`；跨天时结束端也带日期。本地时区，与重置时刻同口径。 */
 export function fmtWindowSpan(start: string, end: string): string {
   const a = new Date(start)
   const b = new Date(end)
@@ -516,7 +491,6 @@ export function fmtWindowSpan(start: string, end: string): string {
   return `${day(a)} ${clock(a)} – ${tail}`
 }
 
-/** 上个窗口一行说明：起止 · 实扣 · 请求数。 */
 export function closedWindowHint(w: VmClosedWindow): string {
   return [
     fmtWindowSpan(w.start, w.end),

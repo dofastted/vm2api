@@ -17,7 +17,6 @@ import type {
   ThinkingSignatureReplaceMode,
 } from '@/types/panel-pools'
 
-/** PRD v4 §4.2 & §7.3 锁定默认值（D1/D2/D3/D4）。 */
 export const POOL_LOCKED_DEFAULTS = {
   enabled: true,
   exclusive_members: false, // D1: 允许 Anthropic CRAG VM 跨不同 Prompt 池复用（UI 强警告）
@@ -36,8 +35,8 @@ export const POOL_LOCKED_DEFAULTS = {
   machine_ttl_seconds: 604800, // 7 天
   session_sticky_enabled: true,
   session_ttl_seconds: 86400, // 24 小时
-  session_overflow_policy: 'spill_immediately' as SessionOverflowPolicy, // D2: 满了就换
-  session_busy_wait_ms: 0, // D2: 零干等
+  session_overflow_policy: 'wait_then_spill' as SessionOverflowPolicy,
+  session_busy_wait_ms: 5000,
   unbound_idle_first_window_seconds: null as number | null,
   system_prompt_mode: 'inherit_global' as SystemPromptMode,
   system_prompt_preset: 'official_full' as SystemPromptPreset,
@@ -121,7 +120,6 @@ export const SYSTEM_PROMPT_PRESET_LABELS: Record<SystemPromptPreset, string> = {
   official: 'official（官方提示词 · 仅身份默认）',
 }
 
-/** 规范化分组池官方人设预设：退役的 `official_303` 读时自动归一化为 `official_full`。 */
 export function normalizePoolPromptPreset(raw: unknown): SystemPromptPreset {
   const s = String(raw || '')
     .trim()
@@ -169,8 +167,8 @@ export const SESSION_OVERFLOW_POLICY_LABELS: Record<
   SessionOverflowPolicy,
   string
 > = {
-  spill_immediately: '满了就换（spill_immediately · 默认）',
-  wait_then_spill: '短等后切（wait_then_spill）',
+  spill_immediately: '满了就换（spill_immediately）',
+  wait_then_spill: '短等后切（wait_then_spill · 默认）',
   strict: '严格守槽（strict）',
 }
 
@@ -256,7 +254,6 @@ export function utf8ByteLength(text: string): number {
   return utf8Encoder.encode(text || '').length
 }
 
-/** 规范化 provider_scope，兼容别名 `gemini` -> `google`。 */
 export function normalizeProviderScope(raw: string | undefined): ProviderScope {
   const s = String(raw || '')
     .trim()
@@ -268,7 +265,6 @@ export function normalizeProviderScope(raw: string | undefined): ProviderScope {
   return 'mixed'
 }
 
-/** PRD §4.2: openai / google 分组池不做池级 System Prompt 注入，强制锁定 passthrough。 */
 export function isPromptLockedProvider(
   scope: ProviderScope | string | undefined
 ): boolean {
@@ -484,7 +480,6 @@ export function validatePoolPromptPolicy(input: {
   return { ok: true, bytes }
 }
 
-/** 构造提交到 POST/PATCH /api/panel/pools 的净化载荷（OpenAI/Google 强锁 passthrough）。 */
 export function buildPoolPayload(
   draft: SchedulerPoolDraft
 ): Record<string, unknown> {
@@ -605,8 +600,6 @@ function clampInt(
   return Math.min(max, Math.max(min, Math.round(value)))
 }
 
-// ── TTL 单位换算（天 / 时 / 分）────────────────────────────────────────────────
-
 export type TtlUnit = 'minutes' | 'hours' | 'days'
 
 export const TTL_UNIT_SECONDS: Record<TtlUnit, number> = {
@@ -643,7 +636,6 @@ export function secondsToTtlParts(
   return { value: Math.max(1, Math.round(s / 60)), unit: 'minutes' }
 }
 
-/** 人类可读粘性时长：`7 天` / `24 小时` / `1 天 12 小时` / `30 分钟`。 */
 export function formatTtlLabel(seconds: number): string {
   const s = Math.max(0, Math.round(Number(seconds) || 0))
   if (s === 0) return '0 秒'
@@ -663,8 +655,6 @@ export function formatTtlLabel(seconds: number): string {
   }
   return `${Math.round(s / 60)} 分钟`
 }
-
-// ── 成员跨池冲突与 D1 风控判定 ────────────────────────────────────────────────
 
 export type MemberConflictResult =
   | { level: 'ok' }
@@ -694,13 +684,6 @@ export function nodeKeyOf(nodeType: PoolNodeType | string, nodeId: string) {
   return `${nodeType}:${nodeId}`
 }
 
-/**
- * PRD §4.2 & §7.3 D1:
- * - 开启 `exclusive_members`（目标池或其他持有池）→ 硬拦截；
- * - 旧式 Anthropic `cli-node` 跨不同 `system_prompt_mode` 启用池 → 硬拦截；
- * - Anthropic CRAG VM 跨不同 `system_prompt_mode` 启用池 → 允许添加，但给出强风控警告（D1）；
- * - OpenAI (`codex_vm`) / Google (`gemini_env`) 不涉及 Prompt 冲突。
- */
 export function analyzeMemberConflicts(params: {
   targetPool: Pick<
     SchedulerPool,
@@ -764,7 +747,6 @@ export function analyzeMemberConflicts(params: {
     }
   }
 
-  // System Prompt 冲突仅针对 Anthropic VM（claude_vm）
   if (
     candidate.node_type === 'claude_vm' &&
     !isPromptLockedProvider(targetPool.provider_scope)
@@ -811,8 +793,6 @@ export function analyzeMemberConflicts(params: {
 
   return { level: 'ok' }
 }
-
-// ── Fallback 链防环 / 最大深度 3 / 跨 Prompt 校验 ──────────────────────────────
 
 export type FallbackValidation = {
   ok: boolean
@@ -872,7 +852,6 @@ export function validateFallbackPool(params: {
     cur = byId.get(cur)?.fallback_pool_id ?? null
   }
 
-  // Anthropic 跨 Prompt 回落校验
   const involvesAnthropic =
     !isPromptLockedProvider(sourcePool.provider_scope) &&
     !isPromptLockedProvider(target.provider_scope)
@@ -897,8 +876,6 @@ export function validateFallbackPool(params: {
 
   return { ok: true, chain }
 }
-
-// ── Explain 结果中文格式化 ────────────────────────────────────────────────────
 
 const AFFINITY_WHY_LABELS: Record<
   string,
@@ -1047,7 +1024,6 @@ export function formatExplainSummary(
   }
 }
 
-/** 聚合提取池指标（兼容嵌套 metrics 与扁平字段）。 */
 export function poolSummaryMetrics(pool: SchedulerPool) {
   const m = pool.metrics || {}
   const totalMembers =
@@ -1139,7 +1115,6 @@ function clampPoolStickyTtl(
   return Math.min(max, Math.max(min, Math.trunc(n)))
 }
 
-/** 从全局 `/api/panel/routing` 的 `sticky` 段提取新建分组池的默认 TTL（开关不拷贝，保持池级缺省）。 */
 export function resolveGlobalStickyPoolDefaults(
   routing: Record<string, unknown> | null | undefined
 ): Pick<SchedulerPoolDraft, 'machine_ttl_seconds' | 'session_ttl_seconds'> {
@@ -1318,7 +1293,6 @@ export function candidateMatchesProviderScope(
   return true
 }
 
-/** 仅在池 ID 切换或当前页签无未保存草稿时，才允许后台轮询刷新覆盖本地编辑态。 */
 export function shouldResetPoolDraft({
   dirty,
   syncedPoolId,

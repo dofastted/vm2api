@@ -1540,6 +1540,10 @@ pub struct GoogleInteractionsUpstreamEventDecoder {
 }
 
 impl GoogleInteractionsUpstreamEventDecoder {
+    pub fn received_terminal_error(&self) -> bool {
+        self.terminal_error
+    }
+
     pub fn new(model: impl Into<String>) -> Self {
         Self {
             ids: Default::default(),

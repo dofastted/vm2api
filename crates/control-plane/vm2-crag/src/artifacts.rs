@@ -1,11 +1,3 @@
-//! Purchased CRAG & CRAGGemini artifact broker client, grant verification, presigned link
-//! issuance, and offline `.tar.gz` package builder.
-//!
-//! 1:1 port of:
-//! - `src/lib/gemini/artifact-grant.mjs`
-//! - `src/lib/admin/artifact-download.mjs`
-//! - `src/lib/admin/artifact-routes.mjs` (service layer)
-
 use crate::authority::AUTHORITY;
 use crate::fetch::{Fetch, FetchRequest, NodeFetch};
 use crate::host_id::{DMI_UUID_FILE, NET_DIRECTORY, dmi_device_raw, mac_device_raw};
@@ -551,7 +543,6 @@ pub async fn get_purchased_artifact_broker(
     let origin = resolve_authority_origin(product)?;
     let fetch = NodeFetch;
 
-    // If credential is missing, attempt placeholder bootstrap from authority `status` + `recover`.
     if credential.is_none() {
         if let Ok(remote) =
             call_subscription_authority(&fetch, &origin, "status", &host_id, None, json!({})).await
@@ -1382,7 +1373,6 @@ pub async fn build_purchased_craggemini_package(
     })
 }
 
-/// Resolve the data directory matching Node (`KIN_DATA_DIR || <project_root>/src/data`).
 pub fn resolve_subscription_data_dir(
     project_root: &Path,
     explicit_data_dir: Option<&Path>,
@@ -1399,25 +1389,21 @@ pub fn resolve_subscription_data_dir(
     project_root.join("src").join("data")
 }
 
-/// SHA-256 raw 32-byte digest.
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(&Sha256::digest(data));
     out
 }
 
-/// Lowercase hex SHA-256 digest.
 pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
-/// Decode base64url (tolerating optional padding) for JWT payload inspection.
 pub fn b64url_decode_lax(input: &str) -> Option<Vec<u8>> {
     let trimmed = input.trim().trim_end_matches('=');
     URL_SAFE_NO_PAD.decode(trimmed.as_bytes()).ok()
 }
 
-/// Generate `n` cryptographically random bytes encoded as lowercase hex.
 pub fn random_hex_bytes(n: usize) -> String {
     let mut buf = vec![0u8; n];
     let _ = getrandom::getrandom(&mut buf);
@@ -1430,14 +1416,10 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
     use std::process::Command;
 
-    // #4773: the offline package used to copy the host's old agy next to a kernel that needs a
-    // newer one. Run the generated install.sh end to end against a fake agy (no host fetcher).
     #[test]
     fn offline_install_refuses_an_agy_below_the_payload_minimum() {
         let mut script =
             build_craggemini_install_script("payload-2026.12.20-gemini-0.6.52", "0.6.52");
-        // Run the real entry unprivileged: drop the root gate and root ownership, and
-        // leave no host fetcher so the script's own min_agy_version check decides.
         for (from, to) in [
             (
                 r#"if [[ "${EUID:-$(id -u)}" -ne 0 ]]"#,
@@ -1464,12 +1446,10 @@ mod tests {
             std::fs::write(path, body).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
-        // Exercise the complete platform gate even on ARM64 or macOS test hosts.
         write_exec(
             &bin.join("uname"),
             "#!/bin/sh\ncase $1 in -s) echo Linux ;; -m) echo x86_64 ;; *) exit 1 ;; esac\n",
         );
-        // No systemd unit: the script ends with the "installed to $TARGET" branch.
         write_exec(&bin.join("systemctl"), "#!/bin/sh\nexit 1\n");
         write_exec(&pkg.join("install.sh"), &script);
         let mut sha = serde_json::Map::new();
@@ -1549,8 +1529,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // Regression: Bash IFS whitespace (`\t`) strips leading delimiters when min_agy_version is
-    // omitted, shifting max_agy_version into min so 1.6.1 falsely passes and 1.5.27 falsely fails.
     #[test]
     fn offline_install_enforces_ceiling_when_min_agy_version_is_absent() {
         let mut script =

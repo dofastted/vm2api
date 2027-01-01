@@ -1,7 +1,3 @@
-//! `measureHttpsTtfb` (vm/proxy-latency.mjs:133) and `classifyLatencyError` (:68): one HTTPS GET of
-//! the fixed target through the proxy, the TLS handshake time as the panel number. Advisory only:
-//! a failure is a `latency_error` code, never row health.
-
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -16,7 +12,6 @@ pub const LATENCY_TARGET_DEFAULT: &str = "https://www.gstatic.com/generate_204";
 pub const DEFAULT_LATENCY_TIMEOUT_MS: u64 = 8000;
 pub const MAX_LATENCY_BODY_BYTES: u64 = 64 * 1024;
 
-/// Result of one measurement (`{ ok, latency_ms, ttfb_ms?, status }` / `{ ok: false, error }`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Measured {
     Ok {
@@ -33,7 +28,6 @@ impl Measured {
     }
 }
 
-/// What failed, in the terms `classifyLatencyError` reads (`name`, `code`, `type`, `message`).
 #[derive(Clone, Debug, Default)]
 pub struct JsErr {
     pub name: String,
@@ -47,7 +41,6 @@ fn has_ci(hay: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| h.contains(n))
 }
 
-/// `classifyLatencyError(error, { timedOut })`.
 pub fn classify_latency_error(e: &JsErr, timed_out: bool) -> &'static str {
     if timed_out {
         return "timeout";
@@ -132,7 +125,6 @@ pub fn classify_latency_error(e: &JsErr, timed_out: bool) -> &'static str {
     "unknown_error"
 }
 
-/// `/socks.*closed/i`.
 fn socks_closed(m: &str) -> bool {
     m.find("socks").is_some_and(|i| m[i..].contains("closed"))
 }
@@ -144,7 +136,6 @@ fn clamp_timeout(ms: Option<u64>) -> u64 {
     }
 }
 
-/// `normalizeLatencyTarget(target)`: https without userinfo.
 pub fn normalize_latency_target(target: &str) -> Option<url::Url> {
     let mut u = url::Url::parse(if target.is_empty() {
         LATENCY_TARGET_DEFAULT
@@ -159,15 +150,11 @@ pub fn normalize_latency_target(target: &str) -> Option<url::Url> {
     Some(u)
 }
 
-/// One latency measurement through a proxy (`latencyProbe` / `measureHttpsTtfb`). Injected so the
-/// pool tests never reach the public target.
 #[async_trait]
 pub trait LatencyProbe: Send + Sync {
-    /// `proxy_url`: `socksProxyUrl(proxy, 'socks5h')` (empty = no URL).
     async fn measure(&self, proxy_url: &str, target: &str, timeout_ms: Option<u64>) -> Measured;
 }
 
-/// The production measurement.
 pub struct HttpsTtfb {
     pub dialer: std::sync::Arc<dyn Dialer>,
     pub trust: Trust,
@@ -189,7 +176,6 @@ impl LatencyProbe for HttpsTtfb {
     }
 }
 
-/// `measureHttpsTtfb({ proxy, target, timeoutMs })` with the proxy already as its URL.
 pub async fn measure_https_ttfb(
     dialer: &dyn Dialer,
     trust: &Trust,
@@ -212,7 +198,6 @@ pub async fn measure_https_ttfb(
     let port = t.port_or_known_default().unwrap_or(443);
     let started = now();
     let run = async {
-        // The agent's own bound (`{ timeout }`) covers the SOCKS connect + negotiation.
         let tunnel = match proxy.kind {
             ProxyKind::Http => match http_connect(dialer, &proxy, &host, port).await {
                 Ok(s) => s,
@@ -323,8 +308,6 @@ where
     }
 }
 
-/// A transport error before the response: node-fetch wraps it as `FetchError(type: 'system')`
-/// with the original `code` (empty for the `socks` library's errors).
 pub fn classify_node(e: &NodeError) -> &'static str {
     classify_latency_error(
         &JsErr {

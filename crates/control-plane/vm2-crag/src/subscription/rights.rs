@@ -1,7 +1,3 @@
-//! Signed host rights: the stored entitlement (`current`), what the Authority answers about it
-//! (`verifyRights` / `projection` / `quotaGrants`, crag-subscription.mjs:302-398, :1616), the
-//! seats the panel may show (`availableSeats`) and the cached local view (`readLocalRights`).
-
 use super::files::MAX_REDEEM_INTENT_BYTES;
 use super::{HostSubscription, fail, invalid_rights};
 use crate::authority::MAX_CRAG_HOST_ENTITLEMENT_BYTES;
@@ -12,14 +8,12 @@ use serde_json::{Map, Value};
 
 const MAX_QUOTA_GRANTS: usize = 256;
 
-/// `{ code, claims }` of the stored entitlement.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Previous {
     pub code: String,
     pub claims: HostClaims,
 }
 
-/// `verifyRights` result: `{ code, claims, rights }`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Confirmed {
     pub code: String,
@@ -36,7 +30,6 @@ impl Confirmed {
     }
 }
 
-/// `readLocalRights()`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LocalRights {
     pub host_id: String,
@@ -48,7 +41,6 @@ pub struct LocalRights {
 }
 
 impl LocalRights {
-    /// `unchangedRights(before, after)`.
     pub fn unchanged(&self, after: &LocalRights) -> bool {
         self.host_id == after.host_id
             && self.pending == after.pending
@@ -74,7 +66,6 @@ fn limit_num(claims: &HostClaims) -> Option<i64> {
     }
 }
 
-/// `projection(data, claims)`.
 pub fn projection(data: &Value, claims: &HostClaims) -> CragResult<Map<String, Value>> {
     let reclaim = claims.version == 2;
     let roster_len = claims.roster().len() as i64;
@@ -145,8 +136,7 @@ pub fn projection(data: &Value, claims: &HostClaims) -> CragResult<Map<String, V
     Ok(r)
 }
 
-/// `quotaGrants(grants, claims)`: the unsigned per-voucher windows must reconcile exactly with
-/// the signed aggregate.
+/// Unsigned per-voucher windows must reconcile exactly with the signed aggregate.
 pub fn quota_grants(grants: &Value, claims: &HostClaims) -> CragResult<Vec<Value>> {
     let Some(list) = grants
         .as_array()
@@ -160,7 +150,6 @@ pub fn quota_grants(grants: &Value, claims: &HostClaims) -> CragResult<Vec<Value
     let mut clean = Vec::new();
     for g in list {
         if g.is_null() {
-            // `grant.expires_at` on null throws a TypeError in Node (not a coded failure).
             return Err(CragError::raw(
                 "TypeError",
                 "Cannot read properties of null",
@@ -210,7 +199,6 @@ pub fn quota_grants(grants: &Value, claims: &HostClaims) -> CragResult<Vec<Value
     Ok(clean)
 }
 
-/// `availableSeats(claims, rights, active)`.
 pub fn available_seats(
     claims: Option<&HostClaims>,
     rights: &Map<String, Value>,
@@ -239,7 +227,6 @@ pub fn available_seats(
 }
 
 impl HostSubscription {
-    /// `current(hostId, vm)`.
     pub fn current(&self, host_id: &str, vm: Option<&Value>) -> CragResult<Option<Previous>> {
         let saved = self.load(&self.paths.host_file, Some(0o644), 64, None)?;
         if saved.as_deref().is_some_and(|s| s != host_id) {
@@ -261,7 +248,6 @@ impl HostSubscription {
         Ok(Some(Previous { code, claims }))
     }
 
-    /// `verifyRights(hostId, data, previous, vm)`.
     pub fn verify_rights(
         &self,
         host_id: &str,
@@ -301,8 +287,6 @@ impl HostSubscription {
         })
     }
 
-    /// `readLocalRights()` (uncached; the file-stat signature cache of Node is an optimization
-    /// over the same reads).
     pub fn read_local_rights(&self) -> CragResult<LocalRights> {
         let id = self.device_identity()?;
         let previous = self.current(&id.host_id, None)?;

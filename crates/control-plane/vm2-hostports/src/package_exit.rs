@@ -1,17 +1,3 @@
-//! vm2-slot's [`PackageExit`] over the process's one exit controller (vm2-panel
-//! `ProxyService`): `attachProxy` of a package commit (vm-package.mjs:2105-2205).
-//!
-//! A package commit is an operator command on the slot it writes (import creates the slot, a
-//! write-back (PUT) replaces its package). Every exit change goes through the controller's
-//! write door with an audit (`explicit_*` kinds, actor `package`), never as a silent rebind:
-//! * the record is written with `ExitChange::Explicit` (an import of an existing slot with
-//!   another exit) or `AssignWhenUnbound` (a brand-new record);
-//! * a failed create rolls back: the slot leaves every row and a row this commit created is
-//!   removed (Node `revertEnsuredProxy` + `unbindVm`).
-//!
-//! Pool changes are saved like the proxy routes do (`ProxyPersistence::save`); the egress of a
-//! bound row is ensured by the slot's next boot (`bringUpImportedVm` → start), as in Node.
-
 use parking_lot::Mutex;
 use std::sync::Arc;
 use vm2_panel::handlers::proxies::{ProxyService, SharedSlots};
@@ -25,9 +11,7 @@ use vm2_slot::schedule_state::{apply_clear_unschedulable, apply_unschedulable};
 
 pub struct ControllerPackageExit {
     pub svc: Arc<ProxyService>,
-    /// `afoBackendModeStore.getConfig().allow_platform_proxy_fallback` (admin import).
     pub allow_platform_fallback: Arc<dyn Fn() -> bool + Send + Sync>,
-    /// Audits of the last commit (tests / the panel's lifecycle sink).
     pub audits: Mutex<Vec<ExitAudit>>,
 }
 
@@ -58,10 +42,8 @@ impl ControllerPackageExit {
         }
     }
 
-    /// Run `f` on the controller (the trait is synchronous; the lifecycle runs on the
-    /// multi-thread runtime, same pattern as vm2d's `ProxyExit`) and persist a pool change.
     fn with<R>(&self, f: impl FnOnce(&mut Ctl) -> R) -> R {
-        // Lock order (SLOTRISK): controller, then record lock.
+        // Lock order: controller, then record lock.
         debug_assert!(
             !vm2_slot::vm_file::record_lock_held(),
             "exit controller taken while holding a vm.json record lock"
@@ -86,7 +68,6 @@ impl ControllerPackageExit {
         tokio::task::block_in_place(run)
     }
 
-    /// `bindVmProxy(projectRoot, id, getProxyByIdWithAuth(row))` through the controller's door.
     fn write_bound(
         ctl: &mut Ctl,
         vm_id: &str,
@@ -100,8 +81,7 @@ impl ControllerPackageExit {
         apply_bind_vm_proxy(&mut next, row.map(with_auth).as_ref());
         let now = (ctl.now_ms)();
         match row {
-            // SAFEFIX M1: clearing the exit marks the record like the panel's unbind
-            // (`proxy_required` + `exit_released:<old id>`): no boot gives it a new exit.
+            // Clearing the exit sets `proxy_required` + `exit_released:<id>` so no boot auto-assigns a new exit.
             None if vm2_slot::naming::has_bound_exit(vm.get("proxy")) => {
                 let from = vm2_slot::exit::bound_proxy_id(&JsValue::Object(vm.clone()))
                     .unwrap_or_default();
@@ -112,7 +92,6 @@ impl ControllerPackageExit {
                     now,
                 );
             }
-            // A new exit lifts the released / unusable marker (`proxy_rebind`, as the panel's bind).
             Some(_)
                 if next.get("unschedulable").is_some_and(|u| {
                     let d = u
@@ -212,7 +191,6 @@ impl PackageExit for ControllerPackageExit {
                         fail(e.code_str(), &format!("{kind} 无法写入"))
                     })?;
             let id = row.get("id").map(JsValue::to_js_string).unwrap_or_default();
-            // domain_forward / dns_disable_svcb_https flags of a new or unbound row.
             let mut flag_patch = JsObject::new();
             let mut prev = JsObject::new();
             for k in ["domain_forward", "dns_disable_svcb_https"] {

@@ -1,16 +1,8 @@
 import type { ProxyAnthropicProbe, VmProxySnap } from '@/types/panel-vm'
 import { fmtAgo } from '@/lib/format'
 
-/**
- * 偏慢阈值。不复用代理握手的 `PROXY_LATENCY_WARN_MS`（300ms）：那是到代理一次握手；
- * 这里是连代理 + 代理解析域名 + 目标 TCP + TLS，至少 3–4 个往返，经代理的常态约 500ms。
- */
 export const ANTHROPIC_LATENCY_WARN_MS = 1000
 
-/**
- * 经代理到 `api.anthropic.com:443` 做 TLS 握手的检测（纯信息，不参与代理健康判定）。
- * 后端错误码是稳定枚举，文案只在这里翻译一次：徽章提示与批量汇总共用。
- */
 export const ANTHROPIC_PROBE_CODES = [
   'proxy_connect_failed',
   'proxy_auth_required',
@@ -41,7 +33,6 @@ const CODE_TEXT: Record<AnthropicProbeCode, string> = {
   node_egress_unavailable: '节点出口转发未就绪，暂时连不上',
 }
 
-/** 控制面本机行没有代理，直连失败时这两个码说的是控制面主机，不是代理。 */
 const DIRECT_CODE_TEXT: Partial<Record<AnthropicProbeCode, string>> = {
   target_unreachable: '控制面本机连不上 api.anthropic.com',
   timeout: '控制面本机连接 api.anthropic.com 超时',
@@ -49,7 +40,6 @@ const DIRECT_CODE_TEXT: Partial<Record<AnthropicProbeCode, string>> = {
 
 const GENERIC_FAILURE = '检测失败'
 
-/** 失败原因（中文）。错误码已知时翻译；服务端的原文只在比错误码多说了点什么时才附上。 */
 export function anthropicFailureText(a: ProxyAnthropicProbe): string {
   const code = a.code as AnthropicProbeCode | null
   const known =
@@ -65,13 +55,9 @@ export type AnthropicBadgeKind = 'idle' | 'ok' | 'failed' | 'unsupported'
 
 export type AnthropicBadgeView = {
   kind: AnthropicBadgeKind
-  /** 徽章上的可见文字。 */
   text: string
-  /** 延迟高于 `ANTHROPIC_LATENCY_WARN_MS`：徽章上另加形状标记，不只靠颜色。 */
   slow: boolean
-  /** 悬停提示。 */
   title: string
-  /** 读屏文案，包含可见文字之外的全部信息。 */
   aria: string
 }
 
@@ -81,10 +67,6 @@ function blockedText(proxy: VmProxySnap): string {
     : '受策略限制'
 }
 
-/**
- * 一条代理的 Anthropic 徽章该显示什么。策略屏蔽的行即使有旧结果也按「不支持」显示：
- * 这些行已经无法再检测，旧延迟只会误导。节点本机行与普通代理一样显示自己的结果。
- */
 export function anthropicBadgeView(proxy: VmProxySnap): AnthropicBadgeView {
   const prefix = 'Anthropic 连通性：'
   if (proxy.blocked_reason) {

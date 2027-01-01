@@ -1,29 +1,3 @@
-//! Usage-log billing aggregate: `UsageLogsRepo.billingStatsAsync` (src/lib/db/repos/usage-logs-repo.mjs:2088)
-//! and everything it calls on the PostgreSQL path:
-//! `billingStatsCacheKey` (:296), `buildAlignedWindowValuesCte` / `buildAlignedWindowJoins` (:98-224),
-//! `rollupBucketColumnsSql` (:226), `readRollupBucket` (:248), `mergeCostBucketPair` (:275),
-//! `sumCostBuckets` (:315), `resolveAccountWindow` (:368), `_billingRollupQuery` (:2140),
-//! `_billingRollupFromAccountAggQuery` (:2263), `_unpackBillingRollupRows` (:2482),
-//! `_assembleBillingStats` (:2560), `_computeBillingStatsAsync` (:2789),
-//! `_healthBucketsGroupedQuery` / `_formatHealthBuckets` (:2979-3043), plus `cacheHitStats`
-//! (admin/cache-metrics.mjs:7), `sumCostBuckets` / `emptyCostBucket` / `round8` /
-//! `shanghaiDayStartIso` (admin/pricing.mjs) and `extraWindowSince` (pool/quota-window.mjs:20).
-//!
-//! The SQL text is Node's after `translateSqliteToPg` (only `?` → `$n` applies to these queries);
-//! every parameter is bound as text (node-postgres sends text and the server casts), so the
-//! server-side sums, casts and row order are Node's. Results go through [`crate::pgrow`] (Node's
-//! INT8 / NUMERIC → number parsers) and the JS post-processing runs in Node's order, so the
-//! floating-point accumulation is the same.
-//!
-//! Cache: `getCacheRuntime().dashboard.getOrSetSWR('billing-stats', { ep, scope, winKey }, …,
-//! { freshTtlMs: 15 000, ttlMs: 60 000, bypass })` over P4's [`crate::swr::PanelCache`], plus the
-//! in-process single-flight (also under `bypass`), and the 60 s `_coverageMetaCache`.
-//!
-//! Not ported (vm2d DIFFERENCES BILLING-01…03): the `> 250` aligned-window event path
-//! (`_costEventsSince` + `bucketEventsSince`; vm2d answers through the SQL rollup like the ≤ 250
-//! case), the detached NULL-price backfill (`_scheduleBillingBackfillAsync`; vm2d prices every row
-//! when it writes it and has `pricing/reprice`), and the SQLite paths.
-
 use crate::usage::UsageDeps;
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
@@ -39,23 +13,16 @@ pub const WINDOW_7D_MS: i64 = 7 * 24 * 3_600_000;
 const ROLLUP_HOUR_MS: i64 = 3_600_000;
 const DB_CREATED_AT_KEY: &str = "usage_logs_db_created_at";
 const PRUNED_THROUGH_KEY: &str = "usage_logs_pruned_through";
-/// `MAX_INLINE_ALIGNED_WINDOWS`.
 pub const MAX_INLINE_ALIGNED_WINDOWS: usize = 250;
 pub const SWR_NAMESPACE: &str = "billing-stats";
 const FRESH_TTL_MS: i64 = 15_000;
 const HARD_TTL_MS: i64 = 60_000;
 const COVERAGE_META_TTL_MS: i64 = 60_000;
-/// BILLPERF: `compute()` at or above this logs its per-statement timings.
 const SLOW_COMPUTE_MS: u128 = 1_000;
-
-// ------------------------------------------------------------------------------- SQL pieces
 
 const PROMPT_TOKENS_SQL: &str = "COALESCE(input_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)";
 const TOTAL_TOKENS_SQL: &str = "COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)";
 const VALID_ISO_TS_SQL: &str = "(created_at IS NOT NULL AND LENGTH(created_at) >= 19 AND created_at >= '0000-01-01T00:00:00' AND created_at < '9999-12-31T23:59:59Z' AND SUBSTR(created_at, 5, 1) = '-' AND SUBSTR(created_at, 8, 1) = '-' AND SUBSTR(created_at, 11, 1) = 'T')";
-/// [`VALID_ISO_TS_SQL`] adapted to the minute-bucket CTE of [`health_query`]: the bucket is
-/// `SUBSTR(created_at, 1, 16)`, so the guards run on the bucket text (same acceptance set for
-/// any row that also passes the window bounds — the checks are all prefix/length based).
 const VALID_ISO_TS_BUCKET: &str = "(LENGTH(bucket) = 16 AND bucket >= '0000-01-01T00:00' AND bucket < '9999-12-31T23:59' AND SUBSTR(bucket, 5, 1) = '-' AND SUBSTR(bucket, 8, 1) = '-' AND SUBSTR(bucket, 11, 1) = 'T')";
 const FABLE_PRED_SQL: &str =
     "LOWER(COALESCE(NULLIF(TRIM(upstream_model), ''), TRIM(model), '')) LIKE '%fable%'";
@@ -98,17 +65,14 @@ fn sla_ok_pred() -> String {
     )
 }
 
-/// `SLA_SUCCESS_PRED`.
 pub fn sla_success_pred() -> String {
     format!("({} OR {})", success_pred(), sla_ok_pred())
 }
 
-/// `SLA_ERROR_PRED`.
 pub fn sla_error_pred() -> String {
     format!("({} AND NOT ({}))", error_pred(), sla_ok_pred())
 }
 
-/// Positional parameters, all text (`None` = SQL NULL), numbered in push order.
 #[derive(Default, Debug, Clone)]
 pub struct Params(pub Vec<Option<String>>);
 
@@ -123,7 +87,6 @@ impl Params {
     }
 }
 
-/// A built statement (`{ sql, params, wantFable }`).
 #[derive(Debug, Clone)]
 pub struct Query {
     pub sql: String,
@@ -131,7 +94,6 @@ pub struct Query {
     pub want_fable: bool,
 }
 
-/// One account window (`{ account_id, vm_id, reset_5h, reset_7d, reset_7d_oi }`).
 fn win_str(w: &Value, k: &str) -> String {
     match w.get(k) {
         Some(v) if truthy(v) => to_js_string(v),
@@ -139,7 +101,6 @@ fn win_str(w: &Value, k: &str) -> String {
     }
 }
 
-/// `extraWindowSince(reset, durationMs, now)`.
 pub fn extra_window_since(reset: Option<&Value>, duration_ms: i64, now: i64) -> Option<i64> {
     let r = crate::handlers::slots::quota::parse_reset_ms(reset);
     if !r.is_finite() || duration_ms <= 0 {
@@ -149,7 +110,6 @@ pub fn extra_window_since(reset: Option<&Value>, duration_ms: i64, now: i64) -> 
     Some(if r > now { r - duration_ms } else { r })
 }
 
-/// JS `new Date(ms).toISOString()` for window starts.
 fn iso(ms: i64) -> String {
     iso_from_ms(ms)
 }
@@ -168,8 +128,6 @@ struct WindowJoins {
     boundary_instants_ms: Vec<i64>,
 }
 
-/// Encodes nullable text values as a PostgreSQL `text[]` literal (`{"a",NULL,"NULL","x\"y\\z"}`).
-/// Quoted `"NULL"` stays the 4-char string `"NULL"`, while unquoted `NULL` becomes SQL NULL.
 fn pg_opt_text_array(items: &[Option<String>]) -> String {
     let mut out = String::with_capacity(items.len() * 16 + 2);
     out.push('{');
@@ -195,9 +153,6 @@ fn pg_opt_text_array(items: &[Option<String>]) -> String {
     out
 }
 
-/// `buildAlignedWindowValuesCte(name, cols, rows, params)`: passes each column as one `text[]`
-/// array parameter via `unnest(...)` instead of `rows * cols` individual `$N` parameters, keeping
-/// query text and bind counts O(cols) even with hundreds of aligned account windows.
 fn values_cte(
     name: &str,
     cols: &[&str],
@@ -224,9 +179,6 @@ fn values_cte(
     ))
 }
 
-/// `buildAlignedWindowJoins(accountWindows, { fiveHStart, sevenDStart, now })`; the raw-path
-/// parameter order (`[...cteParams, today, ...w5Params, ...w7Params]`) equals the push order
-/// here because the CTEs come first in the text.
 fn aligned_window_joins(
     windows: &[Value],
     five_h_start: &str,
@@ -362,7 +314,6 @@ fn aligned_window_joins(
     }
 }
 
-/// `rollupBucketColumnsSql(prefix, filterExpr, { clampPositive, sumReqCount })`.
 fn bucket_columns(prefix: &str, f: &str, clamp: bool, sum_req: bool) -> String {
     let num = |c: &str| {
         if clamp {
@@ -422,18 +373,13 @@ fn fable_cols(sum_req: bool) -> String {
     )
 }
 
-/// Inputs shared by both rollup builders.
 pub struct Bounds<'a> {
     pub windows: &'a [Value],
     pub today_start: &'a str,
     pub five_h_start: &'a str,
     pub seven_d_start: &'a str,
     pub now: i64,
-    /// BILLFIX: `(slot id, current account)` of every Claude slot whose account is known. Rows a
-    /// slot-keyed writer left with `account_id == vm_id` count for that account (see [`slot_fold`]);
-    /// empty = Node's statement unchanged.
     pub slot_accounts: &'a [(String, String)],
-    /// The statement will run through [`cut_query`].
     pub cut: bool,
 }
 
@@ -443,9 +389,7 @@ impl Bounds<'_> {
     }
 }
 
-/// BILLFIX: vm2d up to this fix wrote `usage_logs.account_id / final_account_id` = the slot id
-/// where Node writes the slot's account (`accountIdOf(vm)`). Fold these rows for window
-/// attribution only; their recorded lifetime identity must match Node and retention.
+/// Fold slot-keyed `usage_logs` onto current accounts for window attribution only, preserving lifetime identity.
 struct Fold {
     cte: String,
     join: String,
@@ -469,7 +413,6 @@ fn slot_fold(slots: &[(String, String)], p: &mut Params) -> Option<Fold> {
     })
 }
 
-/// The `scoped` pieces with the fold applied: (select of account / vm / lifetime, FROM tail).
 fn scoped_head(fold: Option<&Fold>, win_join: &str) -> (String, String) {
     match fold {
         None => (
@@ -487,12 +430,10 @@ fn scoped_head(fold: Option<&Fold>, win_join: &str) -> (String, String) {
     }
 }
 
-/// `_billingRollupQuery(...)` after `translateSqliteToPg`.
 pub fn rollup_query(b: &Bounds<'_>) -> Query {
     let aligned = b.aligned();
     let mut p = Params::default();
     let win = if aligned {
-        // Raw path: CTE values come first in the text; w5/w7 fallbacks follow `today`.
         let mut cte_p = Params::default();
         let mut w = aligned_window_joins(
             b.windows,
@@ -501,7 +442,6 @@ pub fn rollup_query(b: &Bounds<'_>) -> Query {
             b.now,
             &mut cte_p,
         );
-        // Re-number: cte params, today, w5 fallback, w7 fallback (= textual order).
         let n_cte = cte_p.0.len() - 2;
         let fb5 = cte_p.0[n_cte].clone();
         let fb7 = cte_p.0[n_cte + 1].clone();
@@ -653,7 +593,6 @@ pub fn rollup_query(b: &Bounds<'_>) -> Query {
     }
 }
 
-/// Replace the trailing placeholder `$<old>` of a fallback expression with `new`.
 fn renumber_tail(expr: &str, old: usize, new_ph: &str) -> String {
     let old_ph = format!("CAST(${old} AS TEXT)");
     match expr.rfind(&old_ph) {
@@ -666,13 +605,9 @@ fn renumber_tail(expr: &str, old: usize, new_ph: &str) -> String {
     }
 }
 
-/// Hourly rollup rows replaced by their raw `usage_logs` rows (`split_keys`) are excluded from
-/// the rollup branch by their full primary key.
 const SPLIT_KEY_ANTI_JOIN: &str = "NOT EXISTS (SELECT 1 FROM split_keys k WHERE k.k_bucket = r.bucket_start AND k.k_acc = r.account_id AND k.k_vm = r.vm_id AND k.k_life = r.lifetime_account_id AND k.k_fable = r.is_fable)";
 
-/// A raw `usage_logs u` row of hour `sh` belongs to a replaced rollup tuple; the key expressions
-/// are the aggregator's (`aggregator.rs` `ins_hourly_accounts`), so every raw row maps onto
-/// exactly the rollup row that summed it.
+/// Must match `aggregator.rs`'s `ins_hourly_accounts` key expressions 1:1.
 fn split_key_match_sql() -> String {
     format!(
         "EXISTS (SELECT 1 FROM split_keys k WHERE k.k_bucket = sh.bucket_start \
@@ -684,27 +619,15 @@ fn split_key_match_sql() -> String {
     )
 }
 
-/// Inputs of [`split_ctes`].
 struct SplitPlan<'a> {
-    /// Placeholder of the `timestamptz[]` of the sealed, unpruned hours containing a
-    /// non-whole-hour window boundary.
     split_hours: Option<String>,
-    /// Aligned windows clamp per row: unpruned sealed `has_negative = 1` tuples go raw.
     negative: bool,
     sealed_ts: &'a str,
     unpruned_ts: Option<&'a str>,
-    /// The `scoped` window joins (fold applied) over `base.account_id` / `base.vm_id`.
     win_join: &'a str,
-    /// `today`, `w5`, `w7`, `wf` start expressions (`wf` only applies to fable rows).
     bounds: [Option<&'a str>; 4],
 }
 
-/// `split_keys` / `split_hours` / `split_hours_novm`: the hourly rollup tuples whose own
-/// effective window boundary (resolved through the same `win_exact` / `win_acc` / `win_vm`
-/// joins and slot fold as `scoped`) falls strictly inside their hour, plus aligned negative
-/// tuples. Only those tuples are recomputed from `usage_logs`; every other account keeps its
-/// hourly row, so one account's mid-hour reset no longer re-reads the whole hour of every
-/// account.
 fn split_ctes(s: &SplitPlan<'_>) -> Vec<String> {
     let hour_iso =
         |e: &str| format!("to_char({e} AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')");
@@ -718,8 +641,6 @@ fn split_ctes(s: &SplitPlan<'_>) -> Vec<String> {
         if let Some(wf) = wf {
             any.push(format!("(base.k_fable = 1 AND {})", inside(wf)));
         }
-        // Every effective boundary is one of the instants the split hours were built from, so
-        // a boundary strictly inside a scoped tuple's hour implies that hour is a split hour.
         keep.push(format!("({})", any.join(" OR ")));
     }
     if s.negative {
@@ -794,10 +715,8 @@ fn split_ctes(s: &SplitPlan<'_>) -> Vec<String> {
     vec![keys, hours, novm]
 }
 
-/// `_billingRollupFromAccountAggQuery(...)`; preserves all pre-prune sealed
-/// `usage_dashboard_hourly_accounts` buckets in `accounts[]` / `total` while counting only
-/// surviving unpruned rows toward `lifetime_accounts` (preventing double-counting with
-/// `account_lifetime_usage_archive`).
+/// Preserves pre-prune sealed hourly buckets in `accounts[]`/`total` while counting only unpruned
+/// rows in `lifetime_accounts` so `account_lifetime_usage_archive` is never double-counted.
 pub fn agg_rollup_query(
     b: &Bounds<'_>,
     sealed_hour_ms: i64,
@@ -956,8 +875,6 @@ pub fn agg_rollup_query(
         rollup_conds.join(" AND ")
     )];
     if need_split {
-        // Only the raw rows of the replaced `(hour, account, vm, lifetime, fable)` tuples, read
-        // through `idx_reqlog_vm (vm_id, created_at)` per replaced (hour, slot).
         let key_match = split_key_match_sql();
         for (from, vm_pred) in [
             ("split_hours sh", "u.vm_id = ANY(sh.vm_ids)"),
@@ -985,7 +902,6 @@ pub fn agg_rollup_query(
         true,
     ));
     if b.cut {
-        // The hours [`cut_query`] keeps off the rollup.
         let unpruned = unpruned_hour
             .map(|u| format!(" AND u.created_at >= {}::text", p.add(iso(u))))
             .unwrap_or_default();
@@ -1086,8 +1002,6 @@ pub fn agg_rollup_query(
     })
 }
 
-/// The rollup statement `_computeBillingStatsAsync` runs: the hourly-account rollup when
-/// `readDashboardRollupStateAsync` says ready and it can serve, else the `usage_logs` scan.
 pub fn select_query(b: &Bounds<'_>, state: Option<&crate::aggregator::RollupState>) -> Query {
     state
         .filter(|s| s.ready)
@@ -1099,7 +1013,6 @@ pub fn select_query(b: &Bounds<'_>, state: Option<&crate::aggregator::RollupStat
 }
 
 fn ceil_hour(ms: i64) -> i64 {
-    // `Math.ceil(ms / HOUR) * HOUR`
     let q = ms.div_euclid(ROLLUP_HOUR_MS);
     if ms.rem_euclid(ROLLUP_HOUR_MS) == 0 {
         q * ROLLUP_HOUR_MS
@@ -1108,7 +1021,6 @@ fn ceil_hour(ms: i64) -> i64 {
     }
 }
 
-/// node-postgres `prepareValue(array)` → `{"a","b"}`.
 fn pg_text_array(items: &[String]) -> String {
     let inner: Vec<String> = items
         .iter()
@@ -1117,22 +1029,7 @@ fn pg_text_array(items: &[String]) -> String {
     format!("{{{}}}", inner.join(","))
 }
 
-/// `_healthBucketsGroupedQuery({ now, slots, slotMin, vmId: null })` (PostgreSQL branch).
-///
-/// BILLPERF: two-stage aggregation. The original statement kept
-/// `EXTRACT(EPOCH FROM created_at::timestamptz)` in the GROUP BY key, so PostgreSQL parsed
-/// the text timestamp for **every** row in the window (~134k rows on a 41-slot production
-/// panel, ~0.5 s of pure per-row expression evaluation — the dominant cost of the whole
-/// `billingStats` compute). Grouping the raw rows by the timestamp *text prefix* first
-/// (`SUBSTR(created_at, 1, 16)`, one group per minute) shrinks the set that needs the epoch
-/// extraction to the ~1k minute buckets; the outer stage folds those into the configured
-/// slots. `SUBSTR(created_at, 1, 16)` preserves the ordering semantics of the original
-/// expression: rows whose text prefix differs always fall into different buckets of the
-/// original slot grid too (a slot boundary at `start + k * slot_ms` with `slot_ms >= 60_000`
-/// never splits inside one minute bucket), so the result set is identical.
-/// The bucket text drops the `Z` suffix, so it is re-anchored as `bucket || ':00Z'` before the
-/// cast; a bare `bucket::timestamptz` would be read in the PG session `TimeZone` (compose `TZ`)
-/// and shift every slot by the zone offset.
+/// Re-anchor truncated minute buckets with `:00Z` before `::timestamptz` so PG `TimeZone` never shifts slots.
 pub fn health_query(now: i64, slots: i64, slot_min: i64) -> (Query, i64, i64) {
     let slot_ms = slot_min * 60_000;
     let start = now - slots * slot_ms;
@@ -1183,24 +1080,16 @@ pub fn health_query(now: i64, slots: i64, slot_min: i64) -> (Query, i64, i64) {
     )
 }
 
-/// A slot that went to another tenant with its account unchanged, and when that last happened.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnerCut {
-    /// Canonical slot id (`gemini:<id>` for a Gemini environment).
     pub vm: String,
     pub since_ms: i64,
 }
 
-/// End of the first day after an owner change, on a whole hour. A request started before the change
-/// is the previous tenant's; like the lifecycle counters (`CLOSED_LIFECYCLE_TTL_MS`), one that
-/// completes after this is not looked for.
 fn first_day_end_ms(since_ms: i64) -> i64 {
     ceil_hour(since_ms + 24 * ROLLUP_HOUR_MS)
 }
 
-/// The `usage_logs` rows (`alias` = `""` or `"u."`) of requests started at or after `since`
-/// (`created_at` is when a request completed; on an image key's rows, when it started).
-/// `day_end` is [`first_day_end_ms`].
 fn started_since_sql(alias: &str, since: &str, day_end: &str) -> String {
     format!(
         "{alias}created_at >= {since} AND ({alias}created_at >= {day_end} \
@@ -1210,7 +1099,6 @@ fn started_since_sql(alias: &str, since: &str, day_end: &str) -> String {
     )
 }
 
-/// [`started_since_sql`] for a statement over `usage_logs` with text parameters from `$first` on.
 pub(crate) fn started_since_cond(since_ms: i64, first: usize) -> (String, [String; 2]) {
     (
         started_since_sql("", &format!("${first}"), &format!("${}", first + 1)),
@@ -1218,13 +1106,8 @@ pub(crate) fn started_since_cond(since_ms: i64, first: usize) -> (String, [Strin
     )
 }
 
-/// Runs `q` ([`select_query`] with [`Bounds::cut`], or [`health_query`]) over only what the current
-/// tenants of `cuts` spent, by putting CTEs with the names of its two source tables in front.
-///
-/// An hourly rollup row cannot be split by tenant, so the first day after the change is read from
-/// `usage_logs`. Where those are pruned, the rollup counts from the first hour after the last
-/// request the previous tenant left running (`last_used_at` of the lifecycle the change ended):
-/// earlier hours are left out rather than shown to the wrong tenant.
+/// Hourly rollups cannot split by tenant: read the first day post-transfer from `usage_logs`, and where
+/// pruned skip earlier hours rather than attributing them to the wrong tenant.
 fn cut_query(mut q: Query, cuts: &[OwnerCut], pruned_through_ms: Option<i64>) -> Query {
     let p = &mut q.params;
     let mut col = |f: &dyn Fn(&OwnerCut) -> String| {
@@ -1268,13 +1151,10 @@ fn cut_query(mut q: Query, cuts: &[OwnerCut], pruned_through_ms: Option<i64>) ->
         canonical = canonical_vm_id_sql("u.vm_id", "u.via"),
         started = started_since_sql("u.", "c.since", "c.day_end"),
     );
-    // Both builders open with their own `WITH`.
     q.sql = q.sql.replacen("WITH ", &ctes, 1);
     q
 }
 
-/// Bind every placeholder as text: `$n` → `$n::text` (node-postgres sends untyped text; the
-/// server's casts — `::timestamptz`, `CAST(… AS INTEGER)` — then parse it exactly as for Node).
 pub fn text_bound_sql(sql: &str) -> String {
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len() + 64);
@@ -1312,7 +1192,7 @@ async fn run<C: deadpool_postgres::GenericClient>(c: &C, q: &Query) -> Result<Ve
     Ok(crate::pgrow::rows_json(&rows))
 }
 
-/// `read_rollup_state` under a savepoint, so that a missing table does not abort the transaction.
+/// Runs under a savepoint so a missing rollup table does not abort the outer transaction.
 async fn rollup_state(
     c: &mut deadpool_postgres::Transaction<'_>,
 ) -> Result<Option<crate::aggregator::RollupState>, String> {
@@ -1329,13 +1209,10 @@ async fn rollup_state(
     Ok(state)
 }
 
-// ----------------------------------------------------------------------------- JS helpers
-
 fn jn(x: f64) -> Value {
     number_value(x)
 }
 
-/// `Number(v || 0)`.
 fn num_or0(v: Option<&Value>) -> f64 {
     match v {
         Some(x) if truthy(x) => to_number(x),
@@ -1343,7 +1220,6 @@ fn num_or0(v: Option<&Value>) -> f64 {
     }
 }
 
-/// `Number(v) || 0`.
 fn num_or0_after(v: Option<&Value>) -> f64 {
     let x = match v {
         None => f64::NAN,
@@ -1352,7 +1228,6 @@ fn num_or0_after(v: Option<&Value>) -> f64 {
     if x.is_nan() || x == 0.0 { 0.0 } else { x }
 }
 
-/// pricing.mjs `n(v)`: finite and positive, else 0.
 fn pos(v: Option<&Value>) -> f64 {
     let x = match v {
         None => f64::NAN,
@@ -1382,7 +1257,6 @@ const COST_KEYS: [&str; 5] = [
     "total_cost",
 ];
 
-/// `emptyCostBucket()`.
 fn empty_cost_bucket() -> Obj {
     let mut m = Obj::new();
     for k in COUNT_KEYS.iter().chain(COST_KEYS.iter()) {
@@ -1397,7 +1271,6 @@ fn empty_with_unpriced() -> Obj {
     m
 }
 
-/// The repo's `sumCostBuckets(rows)`: pricing.mjs `sumCostBuckets` + `prompt_tokens`.
 fn sum_cost_buckets(rows: &[&Obj]) -> Obj {
     let mut counts = [0f64; 7];
     let mut costs = [0f64; 5];
@@ -1423,7 +1296,6 @@ fn sum_cost_buckets(rows: &[&Obj]) -> Obj {
     m
 }
 
-/// `{ ...a, ...b }`.
 fn spread(mut a: Obj, b: Obj) -> Obj {
     for (k, v) in b {
         a.insert(k, v);
@@ -1431,13 +1303,11 @@ fn spread(mut a: Obj, b: Obj) -> Obj {
     a
 }
 
-/// `{ ...bucket, ...cacheHitStats(bucket) }`.
 fn with_hit_stats(bucket: Obj) -> Obj {
     let stats = crate::p10::dashboard::cache_hit_stats(&Value::Object(bucket.clone()));
     spread(bucket, stats)
 }
 
-/// `readRollupBucket(row, prefix, { roundCosts, emptyWithoutPrompt })`.
 fn read_rollup_bucket(row: &Value, prefix: &str, round: bool, empty_wo: bool) -> Obj {
     let g = |k: &str| row.get(format!("{prefix}_{k}"));
     let requests = num_or0(g("requests"));
@@ -1468,7 +1338,6 @@ fn read_rollup_bucket(row: &Value, prefix: &str, round: bool, empty_wo: bool) ->
     m
 }
 
-/// `mergeCostBucketPair(a, b, { roundCosts, emptyWithoutPrompt })`.
 fn merge_pair(a: Option<Obj>, b: Obj, round: bool, empty_wo: bool) -> Obj {
     let Some(a) = a else { return b };
     let requests = num_or0(a.get("requests")) + num_or0(b.get("requests"));
@@ -1487,7 +1356,6 @@ fn merge_pair(a: Option<Obj>, b: Obj, round: bool, empty_wo: bool) -> Obj {
     merged
 }
 
-/// `totalTokens(row)`.
 fn total_tokens(r: &Obj) -> f64 {
     [
         "input_tokens",
@@ -1509,7 +1377,6 @@ fn key_of(account_id: &Value, vm_id: &Value) -> String {
     format!("{acc}\0{vm}")
 }
 
-/// `resolveAccountWindow(windows, row)`.
 fn resolve_window<'a>(windows: &'a [Value], row: &Obj) -> Option<&'a Value> {
     let null = Value::Null;
     let acc = row.get("account_id").unwrap_or(&null);
@@ -1535,16 +1402,12 @@ fn resolve_window<'a>(windows: &'a [Value], row: &Obj) -> Option<&'a Value> {
         })
 }
 
-/// `shanghaiDayStartIso(new Date(now))`: Asia/Shanghai is UTC+8 without DST.
 pub fn shanghai_day_start_iso(now: i64) -> String {
     const OFF: i64 = 8 * 3_600_000;
     const DAY: i64 = 86_400_000;
     iso((now + OFF).div_euclid(DAY) * DAY - OFF)
 }
 
-// --------------------------------------------------------------------------- unpack / assemble
-
-/// One unpacked rollup row: raw row, optional (5h, 7d, fable) utilisation, assembled object.
 type UnpackedRow = (Value, Option<(f64, f64, f64)>, Obj);
 
 struct Unpacked {
@@ -1557,7 +1420,6 @@ struct Unpacked {
     w7_fallback: Option<Obj>,
 }
 
-/// `_unpackBillingRollupRows(rows, { aligned, wantFable })`.
 fn unpack(rows: &[Value], aligned: bool, want_fable: bool) -> Unpacked {
     let mut all_rows = Vec::new();
     let mut today: indexmap::IndexMap<String, Obj> = indexmap::IndexMap::new();
@@ -1671,8 +1533,6 @@ fn unpack(rows: &[Value], aligned: bool, want_fable: bool) -> Unpacked {
     }
 }
 
-/// BILLFIX: [`slot_fold`] for the health rows (keyed by the same `(account_id, vm_id)`);
-/// [`format_health`] then adds the folded buckets onto the account's.
 fn fold_health_rows(mut rows: Vec<Value>, slots: &[(String, String)]) -> Vec<Value> {
     if slots.is_empty() {
         return rows;
@@ -1697,7 +1557,6 @@ fn fold_health_rows(mut rows: Vec<Value>, slots: &[(String, String)]) -> Vec<Val
     rows
 }
 
-/// `_formatHealthBuckets(rows, { now, slots, slotMs, start, vmId: null })`.
 fn format_health(rows: &[Value], slots: i64) -> HashMap<String, Vec<[f64; 2]>> {
     let mut out: HashMap<String, Vec<[f64; 2]>> = HashMap::new();
     for row in rows {
@@ -1714,8 +1573,6 @@ fn format_health(rows: &[Value], slots: i64) -> HashMap<String, Vec<[f64; 2]>> {
                 }
                 x as usize
             }
-            // The grouped query always yields slot_idx; Node's created_at fallback is the
-            // ungrouped query's.
             _ => continue,
         };
         let key = key_of(
@@ -1741,7 +1598,6 @@ pub struct Assemble<'a> {
     pub coverage: Option<String>,
 }
 
-/// `_assembleBillingStats(...)` for the SQL-rollup path (`events == null`).
 fn assemble(a: Assemble<'_>, u: Unpacked, health: HashMap<String, Vec<[f64; 2]>>) -> Value {
     let aligned = !a.windows.is_empty();
     let mut by_slot: indexmap::IndexMap<String, Obj> = indexmap::IndexMap::new();
@@ -1812,7 +1668,6 @@ fn assemble(a: Assemble<'_>, u: Unpacked, health: HashMap<String, Vec<[f64; 2]>>
         }
     }
     let mut accounts_total: Vec<Obj> = by_slot.into_values().collect();
-    // Stable sort, `right.total_cost - left.total_cost`.
     accounts_total.sort_by(|l, r| {
         let d = num_or0_after(r.get("total_cost")) - num_or0_after(l.get("total_cost"));
         d.partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal)
@@ -2040,14 +1895,11 @@ mod tests {
             w("acct-2", "vm-2", "2027-01-15T13:30:00.000Z"),
         ];
         let disjoint_rev = [disjoint[1].clone(), disjoint[0].clone()];
-        // Disjoint (account, vm) rows keep an order-independent key.
         assert_eq!(cache_key(&disjoint), cache_key(&disjoint_rev));
         assert_eq!(
             cache_key_at(&disjoint, now),
             cache_key_at(&disjoint_rev, now)
         );
-        // Duplicate (account, vm) keys follow SQL's first-seen-wins rule: swapping the winner
-        // changes the computed window and MUST change the cache key.
         let dup_a = [
             w("acct-1", "vm-1", "2027-01-15T12:00:00.000Z"),
             w("acct-1", "vm-1", "2027-01-15T14:00:00.000Z"),
@@ -2055,7 +1907,6 @@ mod tests {
         let dup_b = [dup_a[1].clone(), dup_a[0].clone()];
         assert_ne!(cache_key(&dup_a), cache_key(&dup_b));
         assert_ne!(cache_key_at(&dup_a, now), cache_key_at(&dup_b, now));
-        // Duplicate account_id across different vm_ids changes `win_acc` first-seen winner.
         let acc_dup_a = [
             w("acct-1", "vm-1", "2027-01-15T12:00:00.000Z"),
             w("acct-1", "vm-2", "2027-01-15T14:00:00.000Z"),
@@ -2063,8 +1914,6 @@ mod tests {
         let acc_dup_b = [acc_dup_a[1].clone(), acc_dup_a[0].clone()];
         assert_ne!(cache_key(&acc_dup_a), cache_key(&acc_dup_b));
         assert_ne!(cache_key_at(&acc_dup_a, now), cache_key_at(&acc_dup_b, now));
-        // Exact window starts (no 60s flooring): sub-minute shifts and past vs future resets
-        // straddling `now` inside the same minute MUST produce distinct keys.
         let past_in_minute = [w("acct-1", "vm-1", "2027-01-15T10:00:10.000Z")];
         let future_in_minute = [w("acct-1", "vm-1", "2027-01-15T10:00:50.000Z")];
         let shifted_1s = [w("acct-1", "vm-1", "2027-01-15T10:00:51.000Z")];
@@ -2078,7 +1927,6 @@ mod tests {
             cache_key_at(&shifted_1s, now),
             "exact window start must not be coarsened to a minute"
         );
-        // Equivalent representations of the same instant (epoch seconds vs ISO) share one key.
         let epoch_s = [json!({"account_id": "acct-2", "vm_id": "vm-2", "reset_5h": 1_800_000_000})];
         let iso_s =
             [json!({"account_id": "acct-2", "vm_id": "vm-2", "reset_5h": iso(1_800_000_000_000)})];
@@ -2116,8 +1964,6 @@ mod tests {
                 let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
                 let snap = current.lock().clone();
                 if n == 3 {
-                    // Signal that the slow scan started before account switch, then wait for
-                    // invalidate_slot_bindings() to run before returning the stale snapshot.
                     if let Some(tx) = entered_tx.lock().take() {
                         let _ = tx.send(());
                     }
@@ -2128,30 +1974,24 @@ mod tests {
                 vec![("vm-1".to_owned(), snap)]
             }));
         }
-        // 1. Initial load caches acct-a within the 5s TTL.
         assert_eq!(
             stats.slot_accounts(1_000, false).await.as_slice(),
             &[("vm-1".to_owned(), "acct-a".to_owned())]
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // 2. Account switches A -> B within 5s: bypass=true must NOT reuse cached acct-a.
         *current.lock() = "acct-b".to_owned();
         assert_eq!(
             stats.slot_accounts(2_000, true).await.as_slice(),
             &[("vm-1".to_owned(), "acct-b".to_owned())]
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        // Cached value is now acct-b.
         assert_eq!(
             stats.slot_accounts(2_500, false).await.as_slice(),
             &[("vm-1".to_owned(), "acct-b".to_owned())]
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-        // 3. Slow scan #3 starts while account is acct-b, then account switches to acct-c and
-        //    invalidate_slot_bindings() runs BEFORE scan #3 finishes. Scan #3 must NOT backfill
-        //    stale acct-b into the cache.
         stats.invalidate_slot_bindings();
         let s3 = stats.clone();
         let inflight = tokio::spawn(async move { s3.slot_accounts(3_000, false).await });
@@ -2164,7 +2004,6 @@ mod tests {
             stale_ret.as_slice(),
             &[("vm-1".to_owned(), "acct-b".to_owned())]
         );
-        // Next non-bypass read must scan fresh acct-c (not cached stale acct-b).
         assert_eq!(
             stats.slot_accounts(3_100, false).await.as_slice(),
             &[("vm-1".to_owned(), "acct-c".to_owned())]
@@ -2217,8 +2056,6 @@ mod tests {
             }));
         }
 
-        // Start a singleflight compute and drop its sole caller mid-flight (simulating an HTTP
-        // disconnect or outer timeout while PG transactions are in flight).
         let caller = {
             let stats = stats.clone();
             tokio::spawn(async move {
@@ -2238,8 +2075,6 @@ mod tests {
         caller.abort();
         let _ = caller.await;
 
-        // Release the blocked step: the flight must still run to completion on its own task and
-        // remove itself from `inflight` instead of staying frozen forever holding PG connections.
         release_tx.send(()).expect("release slot_accounts");
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         while stats.inflight.lock().contains_key("dropped-key") {
@@ -2254,8 +2089,6 @@ mod tests {
 
     #[test]
     fn health_query_minute_bucket_is_anchored_to_utc() {
-        // `SUBSTR(created_at, 1, 16)` drops the `Z`; casting it bare would read it in the PG
-        // session TimeZone (compose `TZ`) and shift every health slot by the zone offset.
         let (q, _, _) = health_query(1_797_487_200_000, 48, 30);
         assert!(
             q.sql.contains("(bucket || ':00Z')::timestamptz"),
@@ -2323,7 +2156,6 @@ mod tests {
             cut: false,
         };
         let q = agg_rollup_query(&b, sealed, Some(pruned)).expect("rollup query must stay active");
-        // Must NOT drop pre-prune hourly_accounts buckets with `r.bucket_start >= ...` in WHERE.
         let rollup_where = q
             .sql
             .split("FROM usage_dashboard_hourly_accounts r")
@@ -2344,10 +2176,8 @@ mod tests {
             "surviving mid-hour head scan must feed lifetime only:\n{}",
             q.sql
         );
-        // Even when pruned_through is in/after sealed hour, rollup still serves pre-prune history.
         assert!(agg_rollup_query(&b, sealed, Some(sealed + 60_000)).is_some());
 
-        // Assemble must preserve pre-prune account totals without double-counting archive in lifetime_accounts.
         let rows = vec![json!({
             "account_id": "acct-1",
             "vm_id": "vm-1",
@@ -2392,8 +2222,6 @@ mod tests {
             json!({"account_id": "acct-1", "vm_id": "vm-1",
                 "reset_5h": iso(now + 2 * 3_600_000 + 17 * 60_000 + 13_000),
                 "reset_7d": iso(now + 3 * 86_400_000 + 41 * 60_000),
-                // A past reset is the window start itself: a fable-only boundary in an hour (08:00)
-                // holding both a fable (g=55) and a non-fable (g=61) acct-1 row.
                 "reset_7d_oi": iso(now - 6 * 3_600_000 - 50 * 60_000)}),
             json!({"account_id": "acct-2", "vm_id": "vm-2",
                 "reset_5h": iso(now + 3_600_000 + 29 * 60_000)}),
@@ -2416,8 +2244,6 @@ mod tests {
             cut: false,
         };
         let q = agg_rollup_query(&b, sealed, None).expect("rollup");
-        // Rollup rows leave by their full key, never by the hour alone (the old anti-join dropped
-        // every account of a split hour and re-read the whole hour from usage_logs).
         assert!(q.sql.contains(SPLIT_KEY_ANTI_JOIN), "{}", q.sql);
         assert!(
             !q.sql.contains(
@@ -2426,17 +2252,13 @@ mod tests {
             "{}",
             q.sql
         );
-        // The replaced tuples are chosen after window resolution (same joins + slot fold as
-        // `scoped`), and fable boundaries only replace fable tuples.
         let keys = q.sql.split("split_hours(").next().unwrap_or("");
         assert!(keys.contains("LEFT JOIN win_exact we"), "{keys}");
         assert!(keys.contains("LEFT JOIN slot_acct fa"), "{keys}");
         assert!(keys.contains("base.k_fable = 1 AND"), "{keys}");
         assert!(keys.contains("r.has_negative = 1"), "{keys}");
-        // Raw rows are read per replaced slot and matched to the aggregator's key expressions.
         assert!(q.sql.contains("u.vm_id = ANY(sh.vm_ids)"), "{}", q.sql);
         assert!(q.sql.contains(&split_key_match_sql()), "{}", q.sql);
-        // Rolling (no windows) has no negative split and only the global boundaries.
         let rolling = Bounds { windows: &[], ..b };
         let rq = agg_rollup_query(&rolling, sealed, None).expect("rollup");
         assert!(!rq.sql.contains("has_negative = 1"), "{}", rq.sql);
@@ -2484,8 +2306,6 @@ mod tests {
         assert!(q.sql.contains("SELECT * FROM unnest("), "{}", q.sql);
     }
 
-    /// A migrated schema of its own (`None` without `VM2API_TEST_PG_URL`): the admin pool, the
-    /// schema's name, its pool and its store.
     async fn pg_schema(
         tag: &str,
     ) -> Option<(
@@ -2549,8 +2369,6 @@ mod tests {
             .expect("drop schema");
     }
 
-    /// The aggregator's lock covers the database, not the schema: tests that aggregate at the same
-    /// time make each other skip.
     async fn aggregate(deps: &crate::usage::UsageDeps) {
         let state = crate::aggregator::AggState::new();
         let opts = crate::aggregator::AggOptions {
@@ -2567,8 +2385,6 @@ mod tests {
         }
     }
 
-    /// Old (`split_hours` by hour), new (`split_keys` by tuple) and raw statements over one live
-    /// PG18 dataset: every value must agree. Needs `VM2API_TEST_PG_URL` (skips otherwise).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pg_split_hours_rewrite_matches_raw_scan() {
         let Some((admin, schema, pool, store)) = pg_schema("billsplit").await else {
@@ -2576,8 +2392,6 @@ mod tests {
         };
         let c = pool.get().await.expect("conn");
         let now = parse_iso("2026-12-17T15:20:00.000Z").unwrap();
-        // 6 slots (one Gemini, one with a slot-keyed account), 5 days of rows every 7 minutes,
-        // fable rows, an error, a vm-less row, a negative adjustment, and the live tail.
         c.batch_execute(&format!(
             "INSERT INTO usage_logs (id, request_id, created_at, status, vm_id, via, account_id, final_account_id,
                usage_account_id, model, pricing_model, input_tokens, output_tokens, cache_read_tokens,
@@ -2625,7 +2439,6 @@ mod tests {
             .await
             .expect("state");
         assert!(state.ready, "rollup must be ready");
-        // Watermark is "now": seal the current hour boundary the way production reads it.
         let sealed = state.sealed_hour_ms.expect("sealed");
         let windows = split_windows(now);
         let five = iso(now - WINDOW_5H_MS);
@@ -2670,7 +2483,6 @@ mod tests {
                     }
                 }
             }
-            // The executed plan replaces per-tuple keys (split_keys), not whole split hours.
             if label == "aligned" {
                 let plan: Value = c
                     .query_one(
@@ -2691,8 +2503,6 @@ mod tests {
                 assert!(plan.to_string().contains("split_keys"), "{plan}");
             }
         }
-        // The full compute runs its statements on two connections; `/vms` folds slot-keyed rows
-        // through the slot source, `/gemini`'s unfolded read never calls it (no cli-home scan).
         let stats = BillingStats::new(Arc::new(deps));
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = calls.clone();
@@ -2719,14 +2529,12 @@ mod tests {
                 .map(|r| to_js_string(&r["account_id"]))
                 .collect()
         };
-        // Only the folded read renames vm-3's slot-keyed rows to its current account.
         assert!(acc_ids(&vms).iter().any(|a| a == "acct-3b"), "{vms}");
         assert!(!acc_ids(&gemini).iter().any(|a| a == "acct-3b"), "{gemini}");
         drop(c);
         drop_schema(&admin, &schema).await;
     }
 
-    /// Every request costs another power of two, so a sum tells which ones it counts.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pg_usage_since_owner_change_leaves_out_the_previous_tenant() {
         let Some((admin, schema, pool, store)) = pg_schema("billowner").await else {
@@ -2789,10 +2597,8 @@ mod tests {
                     since_ms,
                 }
             });
-        // The account's window opened at 12:58.
         let aligned = [json!({"account_id": "acct", "vm_id": "vm-1",
             "reset_5h": "2026-12-17T17:58:00.000Z"})];
-        // `[total, today, 7d, 5h]` per slot.
         let costs = |out: &Value| -> std::collections::BTreeMap<String, [f64; 4]> {
             out["accounts"]
                 .as_array()
@@ -2819,8 +2625,6 @@ mod tests {
             buckets.iter().map(|b| b[0].as_f64().unwrap()).sum()
         };
         for (step, vm_2) in [
-            // Without a rollup, with one, and with the logs of the first days pruned: 10:00-11:00
-            // on the 14th holds both tenants' requests and counts for neither.
             ("logs", 4.0 + 64.0 + 16.0 + 32.0),
             ("rollup", 4.0 + 64.0 + 16.0 + 32.0),
             ("pruned", 64.0 + 16.0 + 32.0),
@@ -2857,7 +2661,6 @@ mod tests {
                     "{step}"
                 );
                 assert_eq!(health(&out, "vm-1"), 5.0, "{step}");
-                // Everybody else still sees both tenants.
                 let shared = stats.compute(windows, now, true).await.unwrap();
                 let all = costs(&shared);
                 assert_eq!(all["vm-1"][0], 511.0, "{step}");
@@ -2865,7 +2668,6 @@ mod tests {
                 assert_eq!(all["vm-3"], [3.0, 2.0, 3.0, 2.0], "{step}");
                 assert_eq!(health(&shared, "vm-1"), 8.0, "{step}");
             }
-            // The drawer's own reads.
             let (vm, day) = (Some("vm-1"), json!(1));
             let hour = [
                 json!("2026-12-17T12:00:00.000Z"),
@@ -2923,7 +2725,6 @@ mod tests {
     }
 }
 
-/// `previous?.total_cost || 0`.
 fn num_or_0_js(v: Option<&Value>) -> f64 {
     match v {
         Some(x) if truthy(x) => to_number(x),
@@ -2931,11 +2732,6 @@ fn num_or_0_js(v: Option<&Value>) -> f64 {
     }
 }
 
-// --------------------------------------------------------------------------------- service
-
-/// `billingStatsCacheKey(accountWindows)` (cache identity only): deduplicates by SQL
-/// [`aligned_window_joins`]'s exact first-seen-wins rules (`exact`, `acc`, `vm`) and sorts each
-/// unique-key table so disjoint reorders share one key while duplicate-key order changes stay distinct.
 pub fn cache_key(windows: &[Value]) -> String {
     if windows.is_empty() {
         return "rolling".into();
@@ -2993,9 +2789,6 @@ pub fn cache_key(windows: &[Value]) -> String {
         .unwrap_or_default()
 }
 
-/// Exact cache key matching SQL [`aligned_window_joins`]: applies first-seen-wins deduplication
-/// per `(account, vm)`, `account`, and `vm`, and keys on the exact resolved window starts from
-/// [`extra_window_since`] (no minute rounding, distinguishing past `r <= now` from future `r > now`).
 pub fn cache_key_at(windows: &[Value], now: i64) -> String {
     if windows.is_empty() {
         return "rolling".into();
@@ -3067,7 +2860,6 @@ pub fn cache_key_at(windows: &[Value], now: i64) -> String {
 
 #[derive(Default, Clone)]
 struct CoverageMeta {
-    /// `undefined` = never read.
     schema_row: Option<Option<String>>,
     origin_row: Option<String>,
     pruned_row: Option<String>,
@@ -3076,8 +2868,6 @@ struct CoverageMeta {
 
 type Flight = Shared<BoxFuture<'static, Result<Arc<Value>, String>>>;
 
-/// BILLFIX: `(slot id, current account id)` of the Claude slots (vm2d: `accountIdOf(vm)` over the
-/// slot records), read once per uncached compute. See [`slot_fold`].
 pub type SlotAccountsFn = Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>;
 
 #[derive(Default)]
@@ -3086,26 +2876,20 @@ struct SlotAccountsCache {
     entry: Option<(i64, SlotAccounts)>,
 }
 
-/// `requestLog.billingStatsAsync` over the P4 store.
 pub struct BillingStats {
     pub usage: Arc<UsageDeps>,
     meta: parking_lot::Mutex<(CoverageMeta, u64)>,
     inflight: parking_lot::Mutex<HashMap<String, (u64, Flight)>>,
     flight_seq: std::sync::atomic::AtomicU64,
     slot_accounts: std::sync::OnceLock<SlotAccountsFn>,
-    /// Last slot → account read and when (ms) with generation guard: a burst of computes shares
-    /// one scan, while `bypass` skips the cache and invalidation bumps `generation` so a
-    /// pre-switch scan cannot backfill stale bindings after completion.
+    /// Generation guard prevents a pre-invalidation scan from backfilling stale slot bindings.
     slot_accounts_cache: parking_lot::Mutex<SlotAccountsCache>,
 }
 
-/// How long one slot → account read is reused.
 const SLOT_ACCOUNTS_TTL_MS: i64 = 5_000;
 
-/// A [`SlotAccountsFn`] result shared by the computes inside one TTL.
 type SlotAccounts = Arc<Vec<(String, String)>>;
 
-/// Whether a compute folds slot-keyed rows onto the slot's current account ([`slot_fold`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotFold {
     Slots,
@@ -3139,9 +2923,6 @@ impl BillingStats {
         })
     }
 
-    /// The slot → account fold input, off the async workers (file I/O) and cached briefly.
-    /// `bypass` skips cached reads; `generation` prevents scans started before an invalidation
-    /// from backfilling stale account bindings after completion.
     async fn slot_accounts(&self, now: i64, bypass: bool) -> SlotAccounts {
         let Some(f) = self.slot_accounts.get().cloned() else {
             return Arc::default();
@@ -3168,27 +2949,21 @@ impl BillingStats {
         v
     }
 
-    /// BILLFIX: attach the slot → account source (first call wins). Unset = Node's statements.
     pub fn set_slot_accounts(&self, f: SlotAccountsFn) {
         let _ = self.slot_accounts.set(f);
     }
 
-    /// Drop the cached slot → account mapping and bump its generation so any scan that started
-    /// before an account switch cannot backfill stale bindings after completion.
     pub fn invalidate_slot_accounts(&self) {
         let mut g = self.slot_accounts_cache.lock();
         g.entry = None;
         g.generation = g.generation.wrapping_add(1);
     }
 
-    /// Invalidate slot → account mappings and cached `billing-stats` entries on account/binding
-    /// changes so post-switch reads never reuse old slot folds or cached responses.
     pub fn invalidate_slot_bindings(&self) {
         self.invalidate_slot_accounts();
         self.usage.cache.invalidate_namespace(SWR_NAMESPACE);
     }
 
-    /// `invalidateBillingCache()`.
     pub fn invalidate(&self) {
         self.invalidate_slot_accounts();
         let mut g = self.meta.lock();
@@ -3206,7 +2981,6 @@ impl BillingStats {
         }
     }
 
-    /// `billingStatsAsync({ accountWindows, bypass })`.
     pub async fn get(
         self: &Arc<Self>,
         windows: &[Value],
@@ -3215,9 +2989,7 @@ impl BillingStats {
         self.get_with(windows, bypass, SlotFold::Slots).await
     }
 
-    /// The rolling aggregate without the slot → account fold, for readers that only look at
-    /// rows of their own (non-slot) ids — `/api/panel/gemini` reads `gemini:<env>` rows and
-    /// lifetimes — so a Gemini poll never scans the Claude slots' `cli-home` credential files.
+    /// Skips the slot->account fold so non-slot callers (e.g. `/gemini`) avoid scanning Claude `cli-home` files.
     pub async fn get_rolling_unfolded(
         self: &Arc<Self>,
         bypass: bool,
@@ -3265,9 +3037,6 @@ impl BillingStats {
         Ok(entry.value)
     }
 
-    /// `{ accounts }` like [`Self::get`], counting only what the current tenants of `cuts` spent.
-    /// One read for all of them, cached apart from the shared aggregate (the key names the cuts)
-    /// but dropped together with it.
     pub async fn get_since_owner_change(
         self: &Arc<Self>,
         windows: &[Value],
@@ -3327,7 +3096,6 @@ impl BillingStats {
             slot_accounts: &slot_accounts,
             cut: true,
         };
-        // One snapshot for logs and rollup, as in `compute_with`.
         let mut conn = self
             .usage
             .store
@@ -3387,11 +3155,8 @@ impl BillingStats {
                     + 1;
                 let me = self.clone();
                 let k = key.to_owned();
-                // Run the compute on its own task so dropping the sole caller (HTTP disconnect or
-                // outer timeout) never leaves a lazy `Shared` future parked in `self.inflight`
-                // holding open PostgreSQL transactions and pool connections forever.
-                // Registered in `self.inflight` below before releasing `g`, so `InflightGuard`
-                // always observes and removes its own entry on normal exit, error, or panic.
+                // Run on a detached task so a dropped caller never leaves a lazy `Shared` future holding PG connections;
+                // registered under `g` first so `InflightGuard` always cleans up on exit or panic.
                 let task = crate::swr::spawn_load(async move {
                     let _guard = InflightGuard {
                         stats: me.clone(),
@@ -3417,7 +3182,6 @@ impl BillingStats {
         fut.await
     }
 
-    /// `_computeBillingStatsAsync({ accountWindows, now, bypass })` (uncached).
     pub async fn compute(
         &self,
         windows: &[Value],
@@ -3467,12 +3231,8 @@ impl BillingStats {
         let t_all = std::time::Instant::now();
         let ms = |t: std::time::Instant| t.elapsed().as_millis();
         let db = self.usage.store.db();
-        // BILLPERF: run watermark + main rollup + `account_lifetime_usage_archive` + coverage
-        // metadata inside ONE `REPEATABLE READ READ ONLY` transaction with `SET LOCAL jit = off`
-        // so retention cleanup cannot cause double-counting or gaps between `usage_logs`,
-        // `usage_dashboard_hourly_accounts`, and `account_lifetime_usage_archive`. Only the
-        // independent 24h health scan runs in parallel on a second heavy connection (also in a
-        // read-only transaction with `SET LOCAL jit = off`).
+        // Run watermark, rollup, archive, and coverage in one `REPEATABLE READ READ ONLY` tx (`jit = off`) so
+        // concurrent retention cannot double-count or leave gaps; health scan runs on a second heavy conn.
         let main_side = async {
             let t = std::time::Instant::now();
             let mut conn = db.heavy().await.map_err(|e| e.to_string())?;
@@ -3487,10 +3247,7 @@ impl BillingStats {
             c.batch_execute("SET LOCAL jit = off")
                 .await
                 .map_err(|e| e.to_string())?;
-            // `windows.length > MAX_INLINE_ALIGNED_WINDOWS` takes Node's event path; vm2d keeps the
-            // SQL rollup (BILLING-01). Run `read_rollup_state` under a savepoint inside the
-            // REPEATABLE READ snapshot: if the watermark table is missing, rolling back the
-            // savepoint falls back to raw scan without aborting the transaction.
+            // Savepoint lets a missing watermark table fall back to raw scan without aborting REPEATABLE READ.
             let t = std::time::Instant::now();
             let state = rollup_state(&mut c).await?;
             let q = select_query(&b, state.as_ref());
@@ -3551,7 +3308,6 @@ impl BillingStats {
                 cached.schema_row.clone().flatten()
             };
             let schema_ms = ms(t);
-            // Read-only: commit only ends the transaction (and the `SET LOCAL`).
             c.commit().await.map_err(|e| e.to_string())?;
             Ok::<_, String>((
                 q,
@@ -3639,8 +3395,6 @@ impl BillingStats {
         phases.push(("assemble", ms(t_assemble)));
         let total = t_all.elapsed().as_millis();
         if total >= SLOW_COMPUTE_MS {
-            // BILLPERF: per-statement timings (`state=1 lifetime=0 main=4100 health=40 ...`), so a
-            // slow production load names its statement without another round of guessing.
             let phases_ms = phases
                 .iter()
                 .map(|(k, ms)| format!("{k}={ms}"))
@@ -3664,7 +3418,6 @@ impl BillingStats {
     }
 }
 
-/// `Date.parse(parseSetting(row) || '')` with `parseSetting` = `JSON.parse(row.value)` (null on error).
 fn setting_ms(raw: Option<&str>) -> Option<f64> {
     let v: Value = serde_json::from_str(raw?).unwrap_or(Value::Null);
     if !truthy(&v) {
@@ -3673,7 +3426,6 @@ fn setting_ms(raw: Option<&str>) -> Option<f64> {
     vm2_core::jscompat_local::time::date_parse(&to_js_string(&v)).filter(|x| x.is_finite())
 }
 
-/// The coverage tail of `_computeBillingStatsAsync`.
 pub fn coverage_start(
     origin: Option<&str>,
     schema: Option<&str>,
@@ -3695,7 +3447,6 @@ pub fn coverage_start(
     start.is_finite().then(|| iso(start as i64))
 }
 
-/// [`crate::p10::dashboard::UsageTotals`] billing half for vm2d (`P4Totals.billing`).
 pub struct BillingTotals(pub Arc<BillingStats>);
 
 #[async_trait::async_trait]

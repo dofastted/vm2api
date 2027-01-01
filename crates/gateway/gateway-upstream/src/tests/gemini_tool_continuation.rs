@@ -188,7 +188,6 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
         ..Default::default()
     };
 
-    // --- 1. Anthropic stream: Turn 1 (parent) -> Turn 2 (header drain) -> Turn 3 (chained craggeminiMeta drain) -> Turn 4 (final normal answer) ---
     scripted.lock().unwrap().push_back(MockGemReply {
         headers: vec![],
         sse_body: concat!(
@@ -234,7 +233,6 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
         {"name": "run_cmd", "input_schema": {"type": "object"}},
         {"name": "write_file", "input_schema": {"type": "object"}}
     ]);
-    // Turn 1
     let out1 = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req-anth-1"),
@@ -270,7 +268,6 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
     assert_eq!(auth_store.deltas.lock().unwrap().len(), 1);
     assert_eq!(log_sink.merges.lock().unwrap().len(), 0);
 
-    // Turn 2 (header-based local_tool_drain, stateless caller)
     let out2 = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req-anth-2"),
@@ -329,7 +326,6 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
         assert_eq!(merges[0].2.tools, vec!["run_cmd".to_owned()]);
     }
 
-    // Turn 3 (chained craggeminiMeta drain MUST fold into root parent `req-anth-1`)
     let out3 = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req-anth-3"),
@@ -379,7 +375,6 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
         assert_eq!(merges[1].2.tools, vec!["write_file".to_owned()]);
     }
 
-    // Turn 4 (final normal answer logs normally & clears continuation)
     let out4 = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req-anth-4"),
@@ -422,7 +417,6 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
             .is_none()
     );
 
-    // --- 2. OpenAI Chat (stream: false, non-streaming drain via SSE kin_provider_result) ---
     scripted.lock().unwrap().push_back(MockGemReply {
         headers: vec![],
         sse_body: concat!(
@@ -516,7 +510,6 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
         assert_eq!(merges[2].2.tools, vec!["get_time".to_owned()]);
     }
 
-    // --- 3. OpenAI Responses (stream: true, function_call_output drain) ---
     scripted.lock().unwrap().push_back(MockGemReply {
         headers: vec![],
         sse_body: concat!(
@@ -618,7 +611,6 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
         assert_eq!(merges[3].2.tools, vec!["fetch_doc".to_owned()]);
     }
 
-    // --- 4. Gemini native (functionResponse WITHOUT explicit `id` -> `by_conv_id` fallback) ---
     scripted.lock().unwrap().push_back(MockGemReply {
         headers: vec![],
         sse_body: concat!(
@@ -898,7 +890,6 @@ pub(super) async fn gemini_tool_continuation_negative_guards_never_false_fold() 
         }
     };
 
-    // 1. Non-zero tokens -> MUST NOT fold
     seed_binding("call_neg_tok", "gem-neg");
     scripted.lock().unwrap().push_back(
         concat!(
@@ -911,7 +902,6 @@ pub(super) async fn gemini_tool_continuation_negative_guards_never_false_fold() 
     );
     let _ = run_tool_result_turn("req-neg-tok", "call_neg_tok").await;
 
-    // 2. Native `modelVersion` WITHOUT explicit `local_tool_drain: true` (#2435) -> MUST NOT fold
     seed_binding("call_neg_mv", "gem-neg");
     scripted.lock().unwrap().push_back(
         concat!(
@@ -924,7 +914,6 @@ pub(super) async fn gemini_tool_continuation_negative_guards_never_false_fold() 
     );
     let _ = run_tool_result_turn("req-neg-mv", "call_neg_mv").await;
 
-    // 3. Account mismatch (`other-acct` vs `gem-neg`) -> MUST NOT fold
     seed_binding("call_neg_acct", "other-acct");
     scripted.lock().unwrap().push_back(
         concat!(
@@ -937,7 +926,6 @@ pub(super) async fn gemini_tool_continuation_negative_guards_never_false_fold() 
     );
     let _ = run_tool_result_turn("req-neg-acct", "call_neg_acct").await;
 
-    // 4. `awaiting_tool_results: false` -> MUST NOT fold
     seed_binding("call_neg_await", "gem-neg");
     scripted.lock().unwrap().push_back(
         concat!(
@@ -950,7 +938,6 @@ pub(super) async fn gemini_tool_continuation_negative_guards_never_false_fold() 
     );
     let _ = run_tool_result_turn("req-neg-await", "call_neg_await").await;
 
-    // 5. No tool calls emitted -> MUST NOT fold
     seed_binding("call_neg_notool", "gem-neg");
     scripted.lock().unwrap().push_back(
         concat!(
@@ -1129,7 +1116,6 @@ pub(super) async fn gemini_idless_multi_tool_continuation_restores_upstream_call
         h
     };
 
-    // Turn 1: initial user prompt -> CRAGGemini emits 2 parallel functionCalls (`Read`, `Glob`).
     scripted.lock().unwrap().push_back(
         concat!(
             "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[",
@@ -1174,8 +1160,6 @@ pub(super) async fn gemini_idless_multi_tool_continuation_restores_upstream_call
     wait_until_zero_leases(&engine, 500).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
 
-    // Turn 2: New API Go client omits BOTH `functionCall.id` and `functionResponse.id` AND
-    // returns results in REVERSED order (`Glob`, `Read`). CRAGGemini then emits 3x `Read` + 1x `Bash`.
     scripted.lock().unwrap().push_back(
         concat!(
             "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[",
@@ -1230,8 +1214,6 @@ pub(super) async fn gemini_idless_multi_tool_continuation_restores_upstream_call
     wait_until_zero_leases(&engine, 500).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
 
-    // Turn 3: Multi-turn history with duplicate same-name batch (3x `Read` + 1x `Bash`)
-    // returned reordered (`Bash`, `Read`, `Read`, `Read`), all id-less.
     scripted.lock().unwrap().push_back(
         concat!(
             "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"done\"}]},\"finishReason\":\"STOP\"}]}\n\n",
@@ -1303,7 +1285,6 @@ pub(super) async fn gemini_idless_multi_tool_continuation_restores_upstream_call
             .expect("captured CRAGGemini request must carry contents array")
     }
 
-    // Verify Turn 2 outbound restored exact upstream IDs onto reversed `Glob`, `Read` results.
     let t2_contents = extract_contents(&bodies[1]);
     let t2_model_parts = t2_contents[1]["parts"].as_array().unwrap();
     assert_eq!(
@@ -1324,8 +1305,6 @@ pub(super) async fn gemini_idless_multi_tool_continuation_restores_upstream_call
         Some("call_1092aadf21cd4e9491fb8cbc421d553b")
     );
 
-    // Verify Turn 3 outbound left Turn 1 history untouched (no id) and restored Turn 2's
-    // duplicate same-name batch `[3x Read + 1x Bash]` accurately across reordered responses.
     let t3_contents = extract_contents(&bodies[2]);
     let t3_old_model = t3_contents[1]["parts"].as_array().unwrap();
     assert!(t3_old_model[0]["functionCall"].get("id").is_none());
@@ -1525,7 +1504,6 @@ pub(super) async fn gemini_idless_continuation_call_id_restore_negative_guards()
         let api_key = api_key.clone();
         let tools_json = tools_json.clone();
         async move {
-            // Seed Turn 1 via real `execute_unified` so `by_conv_id` holds exact pending `[Read, Glob]`.
             scripted.lock().unwrap().push_back(
                 concat!(
                     "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[",
@@ -1609,7 +1587,6 @@ pub(super) async fn gemini_idless_continuation_call_id_restore_negative_guards()
         }
     };
 
-    // Counterexample 1: partial-ID malformed batch (`id` present on one result, omitted on the other)
     run_case(
         "neg-partial-id",
         serde_json::json!([
@@ -1626,8 +1603,6 @@ pub(super) async fn gemini_idless_continuation_call_id_restore_negative_guards()
     )
     .await;
 
-    // Counterexample 2: incomplete batch (only 1 functionResponse for 2 pending tools;
-    // `flush_unpaired_calls` synthesizes the 2nd ToolResult, raw count guard must reject restore)
     run_case(
         "neg-incomplete",
         serde_json::json!([
@@ -1643,7 +1618,6 @@ pub(super) async fn gemini_idless_continuation_call_id_restore_negative_guards()
     )
     .await;
 
-    // Counterexample 3: mismatched tool name (`Write` instead of `Glob`)
     run_case(
         "neg-wrong-name",
         serde_json::json!([
@@ -1660,7 +1634,6 @@ pub(super) async fn gemini_idless_continuation_call_id_restore_negative_guards()
     )
     .await;
 
-    // Counterexample 4: explicit distinct IDs already provided -> never overwritten
     run_case(
         "neg-explicit-ids",
         serde_json::json!([
@@ -1688,14 +1661,12 @@ pub(super) async fn gemini_idless_continuation_call_id_restore_negative_guards()
             .expect("captured CRAGGemini request must carry contents array")
     }
 
-    // 1. Partial-ID: 2nd functionResponse MUST stay without `call_p2_*`
     let b1_user = extract_contents(&bodies[1])[2]["parts"].as_array().unwrap();
     assert!(
         b1_user[1]["functionResponse"].get("id").is_none(),
         "partial-ID batch must never synthesize/restore missing second id: {b1_user:?}"
     );
 
-    // 2. Incomplete batch: NEITHER functionResponse may receive pending `call_p1_*` / `call_p2_*`
     let b2_user = extract_contents(&bodies[3])[2]["parts"].as_array().unwrap();
     for p in b2_user {
         assert!(
@@ -1704,7 +1675,6 @@ pub(super) async fn gemini_idless_continuation_call_id_restore_negative_guards()
         );
     }
 
-    // 3. Mismatched tool name: NEITHER functionResponse may receive pending `call_p1_*` / `call_p2_*`
     let b3_user = extract_contents(&bodies[5])[2]["parts"].as_array().unwrap();
     for p in b3_user {
         assert!(
@@ -1713,7 +1683,6 @@ pub(super) async fn gemini_idless_continuation_call_id_restore_negative_guards()
         );
     }
 
-    // 4. Explicit IDs: must NOT be overwritten with `call_p1_*` / `call_p2_*`
     let b4_user = extract_contents(&bodies[7])[2]["parts"].as_array().unwrap();
     for p in b4_user {
         let id = p["functionResponse"]["id"].as_str().unwrap_or("");
@@ -1921,7 +1890,6 @@ pub(super) async fn gemini_lineage_isolates_concurrent_branches_and_preserves_mu
         }
     };
 
-    // Branch 1 Turn 1: emits pending tool call `call_b1_1` on `base_conv_id`
     scripted.lock().unwrap().push_back(
         concat!(
             "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_b1_1\",\"name\":\"read_file\",\"args\":{\"path\":\"a.rs\"}}}]},\"finishReason\":\"STOP\"}]}\n\n",
@@ -1948,8 +1916,6 @@ pub(super) async fn gemini_lineage_isolates_concurrent_branches_and_preserves_mu
         .clone()
         .expect("b1 t1 must emit conversation_id");
 
-    // Branch 2 Turn 2 (shares X-Session-Id while Branch 1 awaits `call_b1_1`):
-    // self-consistent tool pair with DIFFERENT explicit ID `call_b2_1`, settles as plain text.
     scripted.lock().unwrap().push_back(
         concat!(
             "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Branch 2 answer\"}]},\"finishReason\":\"STOP\"}]}\n\n",
@@ -1990,8 +1956,6 @@ pub(super) async fn gemini_lineage_isolates_concurrent_branches_and_preserves_mu
     assert_ne!(branch_conv_id, base_conv_id);
     assert_eq!(log_sink.merges.lock().unwrap().len(), 0);
 
-    // Branch 2 Turn 3: plain-text follow-up echoing Turn 1 + Turn 2 (after plain-text settlement!)
-    // MUST stay on the exact same `branch_conv_id` (not snap back to `base_conv_id`).
     scripted.lock().unwrap().push_back(
         concat!(
             "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Branch 2 turn 3\"}]},\"finishReason\":\"STOP\"}]}\n\n",
@@ -2025,7 +1989,6 @@ pub(super) async fn gemini_lineage_isolates_concurrent_branches_and_preserves_mu
         "Branch 2 Turn 3 must stay on branch conversation_id after plain-text settlement"
     );
 
-    // Branch 2 Turn 4 (streaming): continues on `branch_conv_id` with another tool batch
     scripted.lock().unwrap().push_back(
         concat!(
             "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Branch 2 turn 4\"}]},\"finishReason\":\"STOP\"}]}\n\n",
@@ -2063,7 +2026,6 @@ pub(super) async fn gemini_lineage_isolates_concurrent_branches_and_preserves_mu
         "Branch 2 Turn 4 must stay on branch conversation_id"
     );
 
-    // Branch 1 Turn 2: now sends `call_b1_1` tool result -> MUST still route to `base_conv_id` and fold!
     scripted.lock().unwrap().push_back(
         concat!(
             "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_b1_2\",\"name\":\"read_file\",\"args\":{\"path\":\"c.rs\"}}}]},\"finishReason\":\"STOP\"}]}\n\n",
@@ -2381,7 +2343,6 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
             cap[1].conv_id.clone()
         };
 
-        // Follow-up turn continues on the healed `cs_<24hex>` branch without hitting 400 again!
         let t2_messages = serde_json::json!([
             {"role": "user", "content": "Read foo.rs"},
             {"role": "assistant", "content": [{"type": "tool_use", "id": "call_cold_1", "name": "read_file", "input": {"path": "foo.rs"}}]},
@@ -2433,7 +2394,6 @@ pub(super) async fn gemini_validator_rejects_broken_histories_without_reactive_r
         validate_gemini_tool_history_strictly_paired(proto, Some(&body), &draft)
     };
 
-    // 1. Missing 1 of 2 tool results (invariants.rs synthesizes `[tool_result unavailable]`)
     assert!(
         !parse_and_validate(
             WireProtocol::Anthropic,
@@ -2454,7 +2414,6 @@ pub(super) async fn gemini_validator_rejects_broken_histories_without_reactive_r
         .is_self_consistent()
     );
 
-    // 2. Orphan tool result (invariants.rs downgrades to `[tool_result (...)]: ...` text)
     assert!(
         !parse_and_validate(
             WireProtocol::Anthropic,
@@ -2470,7 +2429,6 @@ pub(super) async fn gemini_validator_rejects_broken_histories_without_reactive_r
         .is_self_consistent()
     );
 
-    // 3. Id-less Gemini functionResponse
     assert_eq!(
         parse_and_validate(
             WireProtocol::Gemini,
@@ -2485,7 +2443,6 @@ pub(super) async fn gemini_validator_rejects_broken_histories_without_reactive_r
         DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds
     );
 
-    // 4. Unresolved previous_response_id
     assert_eq!(
         parse_and_validate(
             WireProtocol::OpenAiResponses,
@@ -2498,10 +2455,6 @@ pub(super) async fn gemini_validator_rejects_broken_histories_without_reactive_r
         DraftToolHistoryValidation::UnresolvedPreviousResponseId
     );
 
-    // End-to-end: mock returns CRAGGemini 400 unmatched_tool_result.
-    // - Broken client histories make EXACTLY 1 hop (zero reactive retry).
-    // - Self-consistent history exhausting its 1 reactive retry records `state_reference_invalid`
-    //   into PreDispatchGate (never `tool_pair_broken` or `unmatched_tool_result`).
     struct RecordingGate {
         replay_codes: Mutex<Vec<Option<String>>>,
         refusal_codes: Mutex<Vec<Option<String>>>,
@@ -2741,7 +2694,6 @@ pub(super) async fn gemini_validator_rejects_broken_histories_without_reactive_r
         );
     }
 
-    // Broken cases must NOT receive the `state_reference_invalid` override.
     assert!(
         gate.replay_codes
             .lock()
@@ -2750,7 +2702,6 @@ pub(super) async fn gemini_validator_rejects_broken_histories_without_reactive_r
             .all(|c| c.as_deref() != Some("state_reference_invalid"))
     );
 
-    // Self-consistent history that still gets 400 on retry hop MUST pass `state_reference_invalid`.
     gate.replay_codes.lock().unwrap().clear();
     gate.refusal_codes.lock().unwrap().clear();
     hits.store(0, Ordering::SeqCst);
@@ -2799,9 +2750,6 @@ pub(super) async fn gemini_validator_rejects_broken_histories_without_reactive_r
 
     server.abort();
 
-    // P1-1: Broken client history returning "tool result has no matching call in this conversation"
-    // must NOT be de-poisoned via text matching — unified.rs leaves the upstream code unoverridden
-    // and gateway-risk classifies it as blockable `tool_pair_broken`.
     let no_match_hits = Arc::new(AtomicUsize::new(0));
     let nm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let nm_addr = nm_listener.local_addr().unwrap();
@@ -2960,7 +2908,6 @@ pub(super) async fn gemini_lineage_isolates_concurrent_inflight_requests_before_
                             .to_owned();
                         seen.lock().unwrap().push(conv_id);
                         if use_barrier.load(Ordering::SeqCst) {
-                            // Hold both concurrent requests in-flight simultaneously before returning.
                             let _ =
                                 tokio::time::timeout(Duration::from_secs(5), barrier.wait()).await;
                         }
@@ -3115,7 +3062,6 @@ pub(super) async fn gemini_lineage_isolates_concurrent_inflight_requests_before_
             0,
         );
 
-    // Case A: Two concurrent Turn-1 requests with identical initial prompt MUST receive distinct conv IDs.
     let (r1, r2) = tokio::join!(
         runner.execute_unified(make_req(
             "req-inf-a1",
@@ -3143,8 +3089,6 @@ pub(super) async fn gemini_lineage_isolates_concurrent_inflight_requests_before_
         "one concurrent Turn-1 request should claim base_conv_id: {pair_a:?}"
     );
 
-    // Case B: Two concurrent Turn-2 forks from the exact same settled Turn-1 prefix
-    // MUST receive distinct conversation IDs (in-flight lease prevents both reusing `base_conv_id`).
     seen_conv_ids.lock().unwrap().clear();
     let (f1, f2) = tokio::join!(
         runner.execute_unified(make_req(
@@ -3226,9 +3170,7 @@ struct OwnershipSeenReq {
     historical_result_texts: Vec<String>,
 }
 
-/// `(name, call_id)` pairs in wire order.
 type ToolIds = Vec<(String, String)>;
-/// `(call_ids to park, SSE body)` replies served in order.
 type ScriptedReplies = std::collections::VecDeque<(Vec<String>, String)>;
 
 fn extract_trailing_fc_fr(req_json: &serde_json::Value) -> (ToolIds, ToolIds, Vec<String>) {
@@ -3615,7 +3557,6 @@ pub(super) async fn gemini_mutated_batch_split_tool_call_proactively_isolates_wi
     assert_eq!(r1.status, StatusCode::OK);
     let conv_a = seen.lock().unwrap()[0].conv_id.clone();
 
-    // Turn 2: client splits tool_call into [c1, c_synth, c2]. Must proactively isolate onto B on Hop 1!
     scripted.lock().unwrap().push_back((
         vec![c_next.to_owned()],
         format!(
@@ -3678,7 +3619,6 @@ pub(super) async fn gemini_mutated_batch_split_tool_call_proactively_isolates_wi
         t2.conv_id.clone()
     };
 
-    // Turn 3 on branch B continues cleanly with untouched c_next.
     scripted.lock().unwrap().push_back((
         vec![],
         "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Branch B done\"}]},\"finishReason\":\"STOP\"}]}\n\nevent: kin_provider_result\ndata: {\"awaiting_tool_results\":false}\n\ndata: [DONE]\n\n".to_owned(),
@@ -3714,7 +3654,6 @@ pub(super) async fn gemini_mutated_batch_split_tool_call_proactively_isolates_wi
     assert_eq!(r3.status, StatusCode::OK);
     assert_eq!(seen.lock().unwrap()[2].conv_id, conv_b);
 
-    // Sibling Turn 2b returning the exact original [c1, c2] MUST still route to conv_a and fold!
     scripted.lock().unwrap().push_back((
         vec![],
         "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Sibling A done\"}]},\"finishReason\":\"STOP\"}]}\n\nevent: kin_provider_result\ndata: {\"awaiting_tool_results\":false,\"local_tool_drain\":true}\n\ndata: [DONE]\n\n".to_owned(),
@@ -3976,7 +3915,6 @@ pub(super) async fn gemini_stand_in_session_hits_do_not_repeat_the_switch_reset(
         assert_eq!(reply.status, StatusCode::OK);
     };
 
-    // Restore the scheduler's actual session key as a committed A -> B replacement.
     let (first, _, original) = build_single_gemini_runner("gem-a", addr, vec![], vec![]);
     let mut contents =
         vec![serde_json::json!({"role":"user","parts":[{"text":"Review this file"}]})];
@@ -3991,7 +3929,6 @@ pub(super) async fn gemini_stand_in_session_hits_do_not_repeat_the_switch_reset(
     binding.node_id = CompactString::const_new("gem-b");
     binding.stood_in = true;
     binding.generation = 2;
-    // A pending explicit reset must still fire once, then the same binding should stay warm.
     let reset = scheduler_proto::StickyResetWatermarkDto {
         scope_key: CompactString::const_new("all"),
         reset_generation: 3,
@@ -4075,7 +4012,6 @@ pub(super) async fn gemini_lineage_state_transitions_branch_isolation_and_stream
         }
     };
 
-    // (a) sticky_generation > 1 & reset watermark telemetry + base_conv_id rotation.
     let (_e0, log0, r0) = build_single_gemini_runner("gem-st", addr, vec![], vec![]);
     scripted.lock().unwrap().push_back((
         vec![],
@@ -4147,8 +4083,6 @@ pub(super) async fn gemini_lineage_state_transitions_branch_isolation_and_stream
         log1.usage.lock().unwrap()[0].error_details.is_none(),
         "ordinary healthy Gemini 200 row with sticky_generation/reset_generation must not bloat error_details"
     );
-    // Trigger an actual lineage branch on r1 so the notable event persists telemetry
-    // including session_purified / sticky_generation / reset_generation context.
     scripted.lock().unwrap().push_back((
         vec![],
         "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"g2-branch\"}]},\"finishReason\":\"STOP\"}]}\n\nevent: kin_provider_result\ndata: {\"awaiting_tool_results\":false}\n\ndata: [DONE]\n\n".to_owned(),
@@ -4182,7 +4116,6 @@ pub(super) async fn gemini_lineage_state_transitions_branch_isolation_and_stream
                 >= 3
     );
 
-    // (b) Large historical tool result + isolated branch trailing-ID rewrite.
     let (_ew, _logw, rw) = build_single_gemini_runner("gem-st", addr, vec![], vec![]);
     let cw1 = "call_waf_1111111111111111111111111111111";
     let cw2 = "call_waf_2222222222222222222222222222222";
@@ -4270,7 +4203,6 @@ pub(super) async fn gemini_lineage_state_transitions_branch_isolation_and_stream
         );
     }
 
-    // (c) Streaming Turn 1 followed IMMEDIATELY upon EOF (zero sleep!) by Turn 2.
     let (_es, _logs, rs) = build_single_gemini_runner("gem-st", addr, vec![], vec![]);
     let cs1 = "call_stream_settle_1111111111111111";
     scripted.lock().unwrap().push_back((
@@ -4300,7 +4232,6 @@ pub(super) async fn gemini_lineage_state_transitions_branch_isolation_and_stream
         panic!("expected stream response");
     };
     let _ = collect_rx_bytes(s1.body_rx).await;
-    // Zero sleep: continuation store MUST already contain cs1 right when EOF/[DONE] arrived!
     assert!(
         rs.gemini_tool_continuations()
             .resolve_by_call_ids(&[cs1.to_owned()])
@@ -4409,7 +4340,6 @@ pub(super) async fn gemini_partial_overlap_broken_batch_never_proactively_isolat
     assert_eq!(r1.status, StatusCode::OK);
     let conv_a = seen.lock().unwrap()[0].conv_id.clone();
 
-    // Turn 2: partial overlap with c1 + orphan tool_result (no matching tool_use).
     let UnifiedExecutionOutcome::Immediate(r2) = runner
         .execute_unified(make_req(
             "req-brk-t2",
@@ -4476,7 +4406,6 @@ pub(super) fn gemini_isolate_trailing_branch_ids_unit_edge_cases() {
     };
     let branch = "cs_111122223333444455556666";
 
-    // 1. Valid 2-call trailing batch after an earlier historical batch.
     let mut draft = parse_draft(serde_json::json!([
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": [
@@ -4545,7 +4474,6 @@ pub(super) fn gemini_isolate_trailing_branch_ids_unit_edge_cases() {
         ]))
     };
 
-    // 2. Duplicate trailing ToolCall ID -> fail-open (0, untouched).
     let mut dup_fc = make_clean_two_call();
     for idx in [1usize, 2] {
         if let FlatBlock::ToolCall { call_id, .. } = &mut dup_fc.items_mut()[idx].block {
@@ -4562,7 +4490,6 @@ pub(super) fn gemini_isolate_trailing_branch_ids_unit_edge_cases() {
         matches!(&dup_fc.items()[1].block, FlatBlock::ToolCall { call_id, .. } if call_id == "call_dup")
     );
 
-    // 3. Duplicate trailing ToolResult ID -> fail-open (0, untouched).
     let mut dup_fr = make_clean_two_call();
     for idx in [3usize, 4] {
         if let FlatBlock::ToolResult { call_id, .. } = &mut dup_fr.items_mut()[idx].block {
@@ -4577,7 +4504,6 @@ pub(super) fn gemini_isolate_trailing_branch_ids_unit_edge_cases() {
         matches!(&dup_fr.items()[1].block, FlatBlock::ToolCall { call_id, .. } if call_id == "call_u1")
     );
 
-    // 4. Unpaired/orphan ToolResult -> fail-open (0, untouched).
     let mut orphan = make_clean_two_call();
     if let FlatBlock::ToolResult { call_id, .. } = &mut orphan.items_mut()[4].block {
         *call_id = "call_orphan".to_owned();
@@ -4590,7 +4516,6 @@ pub(super) fn gemini_isolate_trailing_branch_ids_unit_edge_cases() {
         matches!(&orphan.items()[1].block, FlatBlock::ToolCall { call_id, .. } if call_id == "call_u1")
     );
 
-    // 5. Synthetic `call_auto_1` ID -> fail-open (0, untouched).
     let mut synth = make_clean_one_call();
     if let FlatBlock::ToolCall { call_id, .. } = &mut synth.items_mut()[1].block {
         *call_id = "call_auto_1".to_owned();
@@ -4603,7 +4528,6 @@ pub(super) fn gemini_isolate_trailing_branch_ids_unit_edge_cases() {
         matches!(&synth.items()[1].block, FlatBlock::ToolCall { call_id, .. } if call_id == "call_auto_1")
     );
 
-    // 6. Empty call_id -> fail-open (0, untouched).
     let mut empty_id = make_clean_one_call();
     if let FlatBlock::ToolCall { call_id, .. } = &mut empty_id.items_mut()[1].block {
         call_id.clear();
@@ -4619,7 +4543,6 @@ pub(super) fn gemini_isolate_trailing_branch_ids_unit_edge_cases() {
         matches!(&empty_id.items()[1].block, FlatBlock::ToolCall { call_id, .. } if call_id.is_empty())
     );
 
-    // 7. Trailing plain user text (no trailing tool results) -> fail-open (0).
     let mut plain_tail = parse_draft(serde_json::json!([
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "hello"},
@@ -4658,7 +4581,6 @@ pub(super) fn gemini_lineage_avoid_conv_id_fallback_and_prefix_route_idless_cont
     ]));
     let full_digest = compute_gemini_items_lineage_digest(&shared_items).unwrap();
 
-    // (a) Regular fallback path (`force_branch_salt = None`) skips `avoid_conv_id`.
     let store = GeminiConversationLineageStore::new();
     store.mark_conv_conflicted(acct, base, base);
     let mut occupied = std::collections::HashSet::new();
@@ -4687,7 +4609,6 @@ pub(super) fn gemini_lineage_avoid_conv_id_fallback_and_prefix_route_idless_cont
     assert!(!occupied.contains(&res.routed_conv_id));
     drop(res.inflight_guard);
 
-    // (b) `force_branch_salt` fallback path also skips `avoid_conv_id`.
     let store_salt = GeminiConversationLineageStore::new();
     store_salt.mark_conv_conflicted(acct, base, base);
     let mut occupied_salt = std::collections::HashSet::new();
@@ -4717,7 +4638,6 @@ pub(super) fn gemini_lineage_avoid_conv_id_fallback_and_prefix_route_idless_cont
     assert!(!occupied_salt.contains(&res_salt.routed_conv_id));
     drop(res_salt.inflight_guard);
 
-    // (c) `lookup_prefix_route_conv_id` resolves a settled branch for id-less continuation.
     let branch_b = "cs_11223344556677889900aabb";
     let prefix_req_items = parse_items(serde_json::json!([
         {"role": "user", "content": "start"}
@@ -4752,7 +4672,6 @@ pub(super) fn gemini_lineage_avoid_conv_id_fallback_and_prefix_route_idless_cont
         "conflicted branch must not be returned by lookup_prefix_route_conv_id"
     );
 
-    // (d) 64-step exhaustion + active inflight guard -> bounded UUID v4 fallback.
     let store_exhaust = GeminiConversationLineageStore::new();
     store_exhaust.mark_conv_conflicted(acct, base, base);
     let mut occupied_all = std::collections::HashSet::new();
@@ -4949,7 +4868,6 @@ pub(super) async fn gemini_cold_start_400_sse_error_retries_both_nonstream_and_s
         }
     };
 
-    // (a) Non-stream SSE collection retry site (`unified.rs:3911`).
     let (_e1, log1, r1) = build_single_gemini_runner("gem-sse-ns", addr, vec![], vec![]);
     let c_ns_1 = "call_ns_sse_111111111111111111111111";
     let c_ns_2 = "call_ns_sse_222222222222222222222222";
@@ -5011,7 +4929,6 @@ pub(super) async fn gemini_cold_start_400_sse_error_retries_both_nonstream_and_s
         );
     }
 
-    // (b) Pre-commit SSE streaming retry site (`unified.rs:4845`).
     let (_e2, log2, r2) = build_single_gemini_runner("gem-sse-st", addr, vec![], vec![]);
     let c_st_1 = "call_st_sse_111111111111111111111111";
     let c_st_2 = "call_st_sse_222222222222222222222222";
@@ -5275,9 +5192,6 @@ pub(super) async fn gemini_stream_terminal_disconnect_marks_conv_conflicted_and_
         }
     };
 
-    // With `stream_channel_capacity: 1` and a full SSE body, `first_bytes` fills the 1/1 slot
-    // and the terminal frame (`encoder.finish()`) parks deterministically inside
-    // `tx.reserve().await` BEFORE committing continuation/lineage.
     let UnifiedExecutionOutcome::Stream(s1) = runner
         .execute_unified(make_req("req-disc-1", true))
         .await
@@ -5299,9 +5213,6 @@ pub(super) async fn gemini_stream_terminal_disconnect_marks_conv_conflicted_and_
         "continuation must NOT be exposed before tx.reserve() succeeds"
     );
 
-    // A concurrent lineage resolution while `s1` is parked in `tx.reserve().await` must NOT
-    // collide with uncommitted `conv_a` (its inflight lineage lease is still held even though
-    // `stream_tasks` has not committed yet).
     let probe_items = gateway_proto::convert::parse_inbound_normalized(
         &InboundEndpointKind::AnthropicMessages,
         &Bytes::from(
@@ -5337,8 +5248,6 @@ pub(super) async fn gemini_stream_terminal_disconnect_marks_conv_conflicted_and_
     );
     drop(conc_res.inflight_guard);
 
-    // Drop `body_rx` without reading so `tx.reserve().await` wakes with `Err`, skipping commit
-    // and marking `conv_a` conflicted.
     drop(s1.body_rx);
     tokio::time::sleep(Duration::from_millis(80)).await;
 
@@ -5375,8 +5284,6 @@ pub(super) async fn gemini_stream_terminal_disconnect_marks_conv_conflicted_and_
     server.abort();
 }
 
-/// The connection breaks after `[DONE]` but before the clean EOF. The answer is complete, so the
-/// client still gets its stop reason, while the unsettled conversation must not be resumed.
 pub(super) async fn gemini_stream_lost_after_stop_keeps_stop_reason_without_continuation() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let call_id = "call_lost_eof_1111111111111111111111";

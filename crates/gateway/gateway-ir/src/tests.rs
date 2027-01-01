@@ -62,6 +62,95 @@ log path C:\Users\alice\中文\service.log
 }
 
 #[test]
+fn nested_json_paths_round_trip_at_every_split() {
+    let mut map = AttemptIdMap::new();
+    map.record_path_mapping(r"C:\Users\用户", "/home/slot");
+    let mut input = r"/home/slot/中文\日本語/🧪/main.rs".to_owned();
+    let path = r"C:\Users\用户\中文\日本語\🧪\main.rs";
+    let mut expected = path.to_owned();
+    for depth in 0..=3 {
+        let actual = map.restore_mapped_text_cow_for_response(&input);
+        assert_eq!(actual, expected, "depth {depth}");
+        if depth > 0 {
+            assert_eq!(map.restore_virtual_paths_in_json(&input), expected);
+            let mut value = actual.into_owned();
+            for _ in 0..depth {
+                let parsed: serde_json::Value = serde_json::from_str(&value).unwrap();
+                value = parsed["payload"][0].as_str().unwrap().to_owned();
+            }
+            assert_eq!(value, path);
+        }
+        for tool in [false, true] {
+            if tool && depth == 0 {
+                continue;
+            }
+            for split in input.char_indices().map(|(i, _)| i).chain([input.len()]) {
+                let mut stream = StreamingPathAndShaRestorer::new();
+                let mut out = stream.push(&input[..split], &map, tool);
+                out.push_str(&stream.push(&input[split..], &map, tool));
+                out.push_str(&stream.flush(&map, tool));
+                assert_eq!(out, expected, "depth {depth}, tool {tool}, split {split}");
+            }
+        }
+        let wrap = |payload: &str, root: &str| {
+            json!({
+                "payload": [payload, format!("{root}\nnext"), format!("{root}\"end")],
+                "ordinary": format!("{{not json}} {root} [not {root}]"),
+                "sibling": root
+            })
+            .to_string()
+        };
+        input = wrap(&input, "/home/slot/a");
+        expected = wrap(&expected, r"C:\Users\用户\a");
+    }
+}
+
+#[test]
+fn nested_json_paths_keep_prose_and_sibling_boundaries() {
+    let mut map = AttemptIdMap::new();
+    map.record_path_mapping(r"C:\Users\用户", "/home/slot");
+    let payload = |path: &str| {
+        let object = json!({(path): path}).to_string();
+        let array = format!("[1, true,\n{}]", json!([path]));
+        json!({
+            "text": format!("{path} {object} {{not json: {path}}} {array} {path}"),
+            "other": format!("{{\"bad\": nope {path}}} \"{path}\""),
+        })
+        .to_string()
+    };
+    let input = payload("/home/slot/日本語/🧪");
+    let escaped = r#"{"payload":"\u007b\u0022p\u0022: \u0022/home/slot/日本語/🧪\u0022\u007d"}"#;
+    let mut streamed = StreamingPathAndShaRestorer::new();
+    let mut restored = String::new();
+    for ch in escaped.chars() {
+        restored.push_str(&streamed.push(&ch.to_string(), &map, true));
+    }
+    restored.push_str(&streamed.flush(&map, true));
+    assert_eq!(restored, map.restore_virtual_paths_in_json(escaped));
+    let outer: serde_json::Value = serde_json::from_str(&restored).unwrap();
+    let inner: serde_json::Value =
+        serde_json::from_str(outer["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(inner["p"], r"C:\Users\用户\日本語\🧪");
+    for (forward, expected) in [
+        (false, r"C:\Users\用户\日本語\🧪"),
+        (true, "C:/Users/用户/日本語/🧪"),
+    ] {
+        let mut stream = StreamingPathAndShaRestorer::new();
+        let mut out = String::new();
+        for ch in input.chars() {
+            out.push_str(&stream.push_with_win_forward_slash(&ch.to_string(), &map, true, forward));
+        }
+        out.push_str(&stream.flush_with_win_forward_slash(&map, true, forward));
+        assert_eq!(out, payload(expected));
+    }
+    map.mark_virtual_path_forward_slash("/home/slot");
+    assert_eq!(
+        map.restore_virtual_paths_in_json(&input),
+        payload("C:/Users/用户/日本語/🧪")
+    );
+}
+
+#[test]
 fn response_path_streams_large_incomplete_json_prefix_with_bounded_hold() {
     const MAX_UNEMITTED_BYTES: usize = 16 * 1024;
 
@@ -2323,4 +2412,113 @@ fn apply_reverse_mappings_restores_anthropic_opaque_tool_blocks_only() {
             "non-tool/encrypted block must stay untouched"
         );
     }
+}
+
+#[test]
+fn virtual_path_mutations_invalidate_forward_slash_ac_caches_for_text_and_json() {
+    let mut id_map = AttemptIdMap::default();
+    id_map.record_path_mapping(r"C:\Users\张伟\项目\🚀", "/home/slot/proj");
+
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text_with_style("cd /home/slot/proj/src/main.rs", true),
+        "cd C:/Users/张伟/项目/🚀/src/main.rs"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json_with_style(
+            r#"{"command":"cd /home/slot/proj/src/main.rs"}"#,
+            true
+        ),
+        r#"{"command":"cd C:/Users/张伟/项目/🚀/src/main.rs"}"#
+    );
+    assert_eq!(
+        id_map.cached_virtual_path_tables(),
+        (false, true, false, true)
+    );
+
+    id_map.record_path_mapping(r"D:\资料\🧪", "/home/slot/drives/d");
+    assert_eq!(
+        id_map.cached_virtual_path_tables(),
+        (false, false, false, false)
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text_with_style(
+            "cd /home/slot/proj/代码 && ls /home/slot/drives/d/报告.md",
+            true
+        ),
+        "cd C:/Users/张伟/项目/🚀/代码 && ls D:/资料/🧪/报告.md"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json_with_style(
+            r#"{"command":"cd /home/slot/proj/代码 && ls /home/slot/drives/d/报告.md"}"#,
+            true
+        ),
+        r#"{"command":"cd C:/Users/张伟/项目/🚀/代码 && ls D:/资料/🧪/报告.md"}"#
+    );
+
+    id_map.record_reverse_path_alias("/home/slot/别名/🎉", r"E:\工具\🎉");
+    assert_eq!(
+        id_map.cached_virtual_path_tables(),
+        (false, false, false, false)
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text_with_style("cat /home/slot/别名/🎉/说明.txt", true),
+        "cat E:/工具/🎉/说明.txt"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json_with_style(
+            r#"{"command":"cat /home/slot/别名/🎉/说明.txt"}"#,
+            true
+        ),
+        r#"{"command":"cat E:/工具/🎉/说明.txt"}"#
+    );
+
+    id_map.record_path_mapping("F:", "/home/slot/drives/f");
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text("cd /home/slot/drives/f/文档/🔥"),
+        r"cd F:\文档\🔥"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json(r#"{"path":"/home/slot/drives/f/文档/🔥"}"#),
+        r#"{"path":"F:\\文档\\🔥"}"#
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text_with_style("cd /home/slot/drives/f/文档/🔥", true),
+        "cd F:/文档/🔥"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json_with_style(
+            r#"{"command":"cd /home/slot/drives/f/文档/🔥"}"#,
+            true
+        ),
+        r#"{"command":"cd F:/文档/🔥"}"#
+    );
+    assert_eq!(
+        id_map.cached_virtual_path_tables(),
+        (true, true, true, true)
+    );
+
+    id_map.mark_virtual_path_forward_slash("/home/slot/drives/f");
+    assert_eq!(
+        id_map.cached_virtual_path_tables(),
+        (false, false, false, false)
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text("cd /home/slot/drives/f/文档/🔥"),
+        "cd F:/文档/🔥"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json(r#"{"path":"/home/slot/drives/f/文档/🔥"}"#),
+        r#"{"path":"F:/文档/🔥"}"#
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text_with_style("cd /home/slot/drives/f/文档/🔥", true),
+        "cd F:/文档/🔥"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json_with_style(
+            r#"{"command":"cd /home/slot/drives/f/文档/🔥"}"#,
+            true
+        ),
+        r#"{"command":"cd F:/文档/🔥"}"#
+    );
 }

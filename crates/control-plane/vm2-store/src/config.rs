@@ -1,20 +1,13 @@
-//! Configuration resolved from the same environment variables as the Node build
-//! (`src/lib/db/pg/config.mjs` `resolveCacheConfig`). PostgreSQL connection settings are not
-//! resolved here: the repositories borrow the gateway-store pool (see [`crate::pool::Db`]) and the
-//! migration runner opens its own session with [`crate::pool::connect_direct`].
-
 use crate::jscompat_local::{js_trim, parse_int10};
 use serde_json::Value;
 
 const DEFAULT_CACHE_L1_MAX_ITEMS: i64 = 8_192;
 const EMBEDDED_DEFAULT_CACHE_L1_MAX_ITEMS: i64 = 1_024;
 
-/// Environment lookup; tests pass a map, production uses the process environment.
 pub trait Env {
     fn get(&self, key: &str) -> Option<String>;
 }
 
-/// The real process environment.
 pub struct ProcessEnv;
 
 impl Env for ProcessEnv {
@@ -38,7 +31,6 @@ impl Env for serde_json::Map<String, Value> {
     }
 }
 
-/// `parseIntClamped(raw, fallback, min, max)`.
 pub fn parse_int_clamped(raw: Option<&str>, fallback: i64, min: i64, max: i64) -> i64 {
     let Some(raw) = raw else { return fallback };
     if raw.is_empty() {
@@ -50,7 +42,6 @@ pub fn parse_int_clamped(raw: Option<&str>, fallback: i64, min: i64, max: i64) -
     }
 }
 
-/// `parseBool(raw, fallback)`.
 pub fn parse_bool(raw: Option<&str>, fallback: bool) -> bool {
     let Some(raw) = raw else { return fallback };
     if raw.is_empty() {
@@ -69,7 +60,6 @@ fn is_gateway_embedded(env: &dyn Env) -> bool {
         .unwrap_or(false)
 }
 
-/// `resolveCacheConfig(env)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheConfig {
     pub disabled: bool,
@@ -142,8 +132,6 @@ impl CacheConfig {
     }
 }
 
-/// `resolveLockTimeoutMs()` (`src/lib/db/pg/migrations-runner.mjs`):
-/// `VM2API_PG_MIGRATION_LOCK_TIMEOUT_MS`, default 3000, `0` disables `lock_timeout`.
 pub fn migration_lock_timeout_ms(env: &dyn Env) -> i64 {
     const DEFAULT: i64 = 3_000;
     let Some(raw) = env.get("VM2API_PG_MIGRATION_LOCK_TIMEOUT_MS") else {

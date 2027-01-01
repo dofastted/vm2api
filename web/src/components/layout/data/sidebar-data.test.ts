@@ -24,7 +24,6 @@ describe('sidebar permissions', () => {
   })
 
   it('keeps the monitoring pages together in hub order', () => {
-    // A stale `usage` capability from an older server must not resurrect the removed page.
     const groups = navGroupsFor([
       'usage',
       'logs',
@@ -39,7 +38,6 @@ describe('sidebar permissions', () => {
       '/statistics',
       '/logs',
     ])
-    // 账号生命周期是独立视图：裸 `vm` 不再带出它，归一后的 `/me` 会补上。
     expect(groups[1].items.map((item) => item.url)).toEqual(['/vm'])
     expect(
       navGroupsFor(['vm', 'lifecycles'])[0].items.map((item) => item.url)

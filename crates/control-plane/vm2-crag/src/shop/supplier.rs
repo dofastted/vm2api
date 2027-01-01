@@ -1,7 +1,3 @@
-//! CRAG shop supplier client (`admin/crag-shop-supplier.mjs`): request shapes and every reply
-//! validator (`publicPlan`, `priceSnapshot`, `publicQuote`, `publicOrder`, `checkout`,
-//! `parsePlans`), the commerce / status error mapping and the pilot credential file.
-
 use crate::env::HostEnv;
 use crate::fetch::{Fetch, FetchRequest, FetchResponse};
 use crate::js;
@@ -19,7 +15,6 @@ const PLANS_TIMEOUT: Duration = Duration::from_millis(15000);
 const PILOT_TOKEN_LENGTH: usize = 43;
 pub const ORDER_STATES: [&str; 4] = ["reserved", "pending", "paid", "fulfilled"];
 
-/// `ShopError(status, code, message)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShopError {
     pub status: u16,
@@ -52,8 +47,6 @@ pub fn invalid_reply() -> ShopError {
     ShopError::new(502, "shop_invalid_reply", "Invalid response from CRAG shop")
 }
 
-// ------------------------------------------------------------------ validators (exported in Node)
-
 pub fn is_payment_method(v: &Value) -> bool {
     matches!(v.as_str(), Some("wxpay" | "alipay"))
 }
@@ -83,13 +76,11 @@ pub fn is_host_id(v: &Value) -> bool {
 pub fn is_reference_order_id(v: &Value) -> bool {
     v.as_str().is_some_and(crate::subscription::valid_order_id)
 }
-/// `Number.isInteger(v) && 1 <= v <= 2147483647`.
 pub fn is_quantity(v: &Value) -> bool {
     js::is_integer(v)
         && v.as_f64()
             .is_some_and(|f| (1.0..=2_147_483_647.0).contains(&f))
 }
-/// `Number.isSafeInteger(v) && v >= 1`.
 pub fn is_amount(v: &Value) -> bool {
     js::safe_int(v).is_some_and(|i| i >= 1)
 }
@@ -101,7 +92,6 @@ fn get<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a Value> {
     m.get(k)
 }
 
-/// `publicPlan(value)`.
 pub fn public_plan(value: &Value) -> ShopResult<Map<String, Value>> {
     let v = value.as_object().ok_or_else(invalid_reply)?;
     let sku = get(v, "sku").cloned().unwrap_or(Value::Null);
@@ -147,7 +137,6 @@ pub fn public_plan(value: &Value) -> ShopResult<Map<String, Value>> {
     Ok(plan)
 }
 
-/// `priceSnapshot(value, required)`.
 fn price_snapshot(v: &Map<String, Value>, required: bool) -> ShopResult<Map<String, Value>> {
     let mut snap = Map::new();
     for key in ["months", "subtotal_minor", "discount_minor"] {
@@ -198,7 +187,6 @@ fn merge(a: &mut Map<String, Value>, b: Map<String, Value>) {
     }
 }
 
-/// `publicQuote(value, input)`.
 pub fn public_quote(value: &Value, input: &Map<String, Value>) -> ShopResult<Map<String, Value>> {
     let mut plan = public_plan(value)?;
     plan.shift_remove("renewable");
@@ -226,7 +214,6 @@ pub fn public_quote(value: &Value, input: &Map<String, Value>) -> ShopResult<Map
     Ok(out)
 }
 
-/// `===` on JSON values (numbers by value).
 pub fn js_strict_eq(a: Option<&Value>, b: Option<&Value>) -> bool {
     match (a, b) {
         (Some(Value::Number(x)), Some(Value::Number(y))) => x.as_f64() == y.as_f64(),
@@ -241,7 +228,6 @@ pub fn js_strict_eq(a: Option<&Value>, b: Option<&Value>) -> bool {
     }
 }
 
-/// The local order row fields `publicOrder` compares against.
 #[derive(Clone, Debug, Default)]
 pub struct RowRef {
     pub order_id: String,
@@ -251,7 +237,6 @@ pub struct RowRef {
     pub expected_amount_minor: Option<i64>,
 }
 
-/// `publicOrder(value, row)`.
 pub fn public_order(value: &Value, row: &RowRef) -> ShopResult<Map<String, Value>> {
     let plan = public_plan(value)?;
     let v = value.as_object().ok_or_else(invalid_reply)?;
@@ -316,7 +301,6 @@ const FORM_KEYS: [&str; 10] = [
     "sign",
 ];
 
-/// `validGateway(value)`.
 fn valid_gateway(value: &str) -> bool {
     if value.encode_utf16().count() > 300 {
         return false;
@@ -324,7 +308,6 @@ fn valid_gateway(value: &str) -> bool {
     let Some(rest) = value.strip_prefix("https://") else {
         return false;
     };
-    // host[:port](/seg)*/submit.php
     let host_end = rest.find(['/', ':']).unwrap_or(rest.len());
     let host = &rest[..host_end];
     if host.is_empty()
@@ -398,7 +381,6 @@ fn has_cc(s: &str) -> bool {
     s.chars().any(char::is_control)
 }
 
-/// `checkout(value, order, receipt, pathPrefix)` → the payment form or `None`.
 pub fn checkout(
     value: &Value,
     order: &Map<String, Value>,
@@ -473,7 +455,6 @@ pub fn checkout(
     ))
 }
 
-/// `commerceErrors`.
 fn commerce_error(code: &str) -> Option<(u16, &'static str, &'static str)> {
     Some(match code {
         "amount_out_of_range" => (
@@ -507,7 +488,6 @@ fn commerce_error(code: &str) -> Option<(u16, &'static str, &'static str)> {
     })
 }
 
-/// `supplierError(status, operation)`.
 fn supplier_error(status: u16, op: &str) -> ShopError {
     let cq = op == "create" || op == "quote";
     if status == 404 && cq {
@@ -565,7 +545,6 @@ fn unavailable() -> ShopError {
     )
 }
 
-/// `readReply(res, maxBytes)`.
 fn read_reply(resp: &FetchResponse, max: usize) -> ShopResult<Value> {
     if matches!(resp.status, 101 | 204 | 205 | 304)
         || !js::is_json_content_type(&resp.header("content-type").unwrap_or_default())
@@ -585,7 +564,6 @@ fn read_reply(resp: &FetchResponse, max: usize) -> ShopResult<Value> {
     js::parse(&text).ok_or_else(invalid_reply)
 }
 
-/// `Number(string)` for a header value (NaN → NaN).
 fn js_number(s: &str) -> f64 {
     let t = crate::host_id::js_trim(s);
     if t.is_empty() {
@@ -594,7 +572,6 @@ fn js_number(s: &str) -> f64 {
     t.parse::<f64>().unwrap_or(f64::NAN)
 }
 
-/// `readPilotToken(file)`.
 fn read_pilot_token(file: &std::path::Path, euid: u32) -> Option<String> {
     let mut f = crate::fsx::open_read_nofollow(file).ok()?;
     let st = crate::fsx::fstat(&f).ok()?;
@@ -621,7 +598,6 @@ fn read_pilot_token(file: &std::path::Path, euid: u32) -> Option<String> {
     Some(token)
 }
 
-/// What `fetchPlans` returns.
 #[derive(Clone, Debug)]
 pub enum PlansReply {
     NotModified {
@@ -633,13 +609,11 @@ pub enum PlansReply {
     },
 }
 
-/// `createShopSupplier(fetchImpl, { pathPrefix })`.
 #[derive(Clone)]
 pub struct Supplier {
     root: String,
     prefix: String,
     fetch: Arc<dyn Fetch>,
-    /// `VM2API_CRAG_SHOP_PILOT_TOKEN_FILE`.
     pub pilot_token_file: Option<PathBuf>,
     euid: u32,
 }
@@ -662,7 +636,6 @@ struct Send<'a> {
 }
 
 impl Supplier {
-    /// `root` is `https://www.vm2api.org` in production (tests point it at a fake).
     pub fn new(
         fetch: Arc<dyn Fetch>,
         root: &str,
@@ -845,7 +818,6 @@ impl Supplier {
         shop.unwrap_or_else(unavailable)
     }
 
-    /// `plans({ allowPilot })`.
     pub async fn plans(&self, allow_pilot: bool) -> ShopResult<Value> {
         let (v, _, _) = self
             .send(
@@ -863,7 +835,6 @@ impl Supplier {
         parse_plans(&v)
     }
 
-    /// `fetchPlans({ allowPilot, ifNoneMatch })`.
     pub async fn fetch_plans(
         &self,
         allow_pilot: bool,
@@ -891,7 +862,6 @@ impl Supplier {
         })
     }
 
-    /// `accessPassStatus(hostId)`.
     pub async fn access_pass_status(&self, host_id: &str) -> ShopResult<Value> {
         if !crate::subscription::is_digest(host_id) {
             return Err(invalid_reply());
@@ -937,7 +907,6 @@ impl Supplier {
         Ok(Value::Object(out))
     }
 
-    /// `quote(input, renewalProof, { allowPilot })`.
     pub async fn quote(
         &self,
         input: &Map<String, Value>,
@@ -964,7 +933,6 @@ impl Supplier {
         public_quote(&v, input)
     }
 
-    /// `create(row, receipt, renewalProof, purchase, { allowPilot })` → `{ order, form }`.
     pub async fn create(
         &self,
         row: &RowRef,
@@ -1006,7 +974,6 @@ impl Supplier {
         Ok((order, form))
     }
 
-    /// `resume(row, receipt, { allowPilot })`.
     pub async fn resume(
         &self,
         row: &RowRef,
@@ -1032,7 +999,6 @@ impl Supplier {
         Ok((order, form))
     }
 
-    /// `status(row, receipt)`.
     pub async fn status(&self, row: &RowRef, receipt: &str) -> ShopResult<Map<String, Value>> {
         let path = format!("/shop/orders/{}", row.order_id);
         let (v, _, _) = self
@@ -1051,7 +1017,6 @@ impl Supplier {
         public_order(&v, row)
     }
 
-    /// `claim(row, receipt)` → the voucher.
     pub async fn claim(&self, row: &RowRef, receipt: &str) -> ShopResult<String> {
         let path = format!("/shop/orders/{}/claim", row.order_id);
         let (v, _, _) = self
@@ -1081,7 +1046,6 @@ impl Supplier {
     }
 }
 
-/// `auditPath(path)`: shorten every UUID to its first 8 hex digits.
 pub fn audit_path(path: &str) -> String {
     let mut out = String::new();
     let mut i = 0;
@@ -1142,7 +1106,6 @@ fn public_layout(v: &Map<String, Value>) -> Map<String, Value> {
     l
 }
 
-/// `parsePlans(value)`.
 pub fn parse_plans(value: &Value) -> ShopResult<Value> {
     let v = value.as_object().ok_or_else(invalid_reply)?;
     let plans = v

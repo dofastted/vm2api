@@ -302,7 +302,6 @@ def main():
         print("CRAG guest setup is not ready", file=sys.stderr)
         return 75
     except Exception:
-        # Input contains the device private key; never print exception data or the snapshot.
         print("CRAG guest subscription projection failed", file=sys.stderr)
         return 1
 

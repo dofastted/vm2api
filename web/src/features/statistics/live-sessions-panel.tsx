@@ -23,7 +23,6 @@ const NAME_COLOR: Record<string, string> = {
   IDLE: 'text-muted-foreground',
 }
 
-/** 终端风格的近 5 分钟活跃会话（hub LiveSessionsPanel）。点一行跳到按该会话过滤的日志。 */
 export function LiveSessionsPanel({ className }: { className?: string }) {
   const navigate = useNavigate()
   const query = useQuery(activeSessionsQueryOptions())

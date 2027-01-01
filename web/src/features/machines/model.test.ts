@@ -37,7 +37,6 @@ describe('用量如实显示', () => {
     expect(usageOf(data, false, 'bad')).toBeNull()
     expect(usageOf(data, false, 'new')).toBeUndefined()
     expect(usageOf(undefined, false, 'ok')).toBeUndefined()
-    // 整台宿主机都读不到。
     expect(usageOf(undefined, true, 'ok')).toBeNull()
   })
 
@@ -96,7 +95,6 @@ it('SSH 有响应之前不给登录命令，也不说可以登录', () => {
     machineTone(m, usage(ssh), now).text,
     sshCommand(m, usage(ssh), '192.0.2.1'),
   ]
-  // 端口会被后来的机器重用，主机密钥按机器记，不按端口记。
   expect(seen(true)).toEqual([
     '可登录',
     'ssh -p 12200 debian@192.0.2.1 -o HostKeyAlias=abcdef012345',
@@ -186,13 +184,11 @@ describe('分得清「没读到」和「没设上限」', () => {
     expect(html).toMatch(
       /<button[^>]* disabled=""[^>]*>(<span[^>]*>)?改成这个大小/
     )
-    // 设过上限的照常选中现在的大小。
     const set = resize(row({ inspected: true, cpus: 1, memory: 1024 ** 3 }))
     expect(set).toContain('aria-checked="true"')
   })
 
   it('显示的是旧数据时不能改大小，并说明原因', () => {
-    // 不是整 MB：预填的大小和现在不同，按钮本来是可以点的。
     const limits = { inspected: true, cpus: 1, memory: 1024 ** 3 + 4096 }
     const button = /<button[^>]* disabled=""[^>]*>(<span[^>]*>)?改成这个大小/
     const html = resize(row(limits, '列表刷新失败：超时'))
@@ -214,7 +210,6 @@ describe('分得清「没读到」和「没设上限」', () => {
       memory_mb: 2048,
       current: { cpus: 1, memory: null },
     })
-    // KVM 还要带上磁盘。
     const vm = { id: 'm2', cpus: 1, memory: 1024 ** 3, disk_gb: 20 }
     await resizeMachine('local', vm, { cpus: 2, memory_mb: 2048, disk_gb: 30 })
     const sent = JSON.parse(vi.mocked(api).mock.lastCall![1]!.body as string)
@@ -223,7 +218,6 @@ describe('分得清「没读到」和「没设上限」', () => {
 })
 
 describe('SSH 公钥', () => {
-  // 手工拼的假公钥：内容全是 0，不对应任何真实密钥。
   const field = (text: string) =>
     `\0\0${String.fromCharCode(text.length >> 8, text.length & 255)}${text}`
   const ed = `ssh-ed25519 ${btoa(field('ssh-ed25519') + field('\0'.repeat(32)))} me@laptop`
@@ -286,7 +280,6 @@ describe('SSH 公钥', () => {
   })
 
   it('断行的 RSA 公钥里碰巧有一行像 PEM 正文，不当成私钥', () => {
-    // 换掉的几个字都在模数里，还是一条完整的公钥。
     const wrapped = `${rsa.slice(0, 150)}\nMII${rsa.slice(153)}`
     expect(wrapped).toMatch(/^MII/m)
     expect(isPrivateKey(wrapped)).toBe(false)
@@ -325,7 +318,6 @@ describe('端口', () => {
     expect(problem('8080:80')).toContain('8082')
     expect(problem('127.0.0.1:8080:80')).toContain('「blog」')
     expect(problem('12200:80')).toContain('「vm」')
-    // 协议不同、网卡不同、对方关着：都能建。
     expect(problem('8080:80/udp')).toBeNull()
     expect(problem('5353:53')).toBeNull()
     expect(problem('192.0.2.1:6379:6379')).toBeNull()
@@ -367,12 +359,10 @@ describe('创建的进度和结果', () => {
     expect(phaseOf('j1', [job({ status: 'failed' })], []).at).toBe('failed')
     expect(phaseOf('j1', [], [row('running')]).at).toBe('ready')
     expect(phaseOf('j1', [], []).at).toBe('missing')
-    // 面板重启后任务丢了，留下没建完的；没清理掉的失败也归列表管。
     expect(phaseOf('j1', [], [row('created')]).at).toBe('listed')
     expect(
       phaseOf('j1', [job({ status: 'failed' })], [row('created')]).at
     ).toBe('listed')
-    // 建好但马上退出：后端留了提醒，要显示出来。
     const done = job({ status: 'done', machine: 'c1', notice: '退出了' })
     expect(phaseOf('j1', [done], [row('exited')])).toMatchObject({
       at: 'ready',

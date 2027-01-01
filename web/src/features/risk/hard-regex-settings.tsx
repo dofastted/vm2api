@@ -94,7 +94,6 @@ function draftDiffers(draft: Draft, saved: Draft) {
   )
 }
 
-/** The stored hit carries `rule.source.slice(0, 120)`; find the rule it came from. */
 function ruleIndexOf(rules: PolicyRule[], source: string) {
   const want = source.trim()
   if (!want) return -1
@@ -105,7 +104,6 @@ export function HardRegexSettings({
   focusRule,
   onDirtyChange,
 }: {
-  /** Rule source picked from today's hits; scrolled to and highlighted. */
   focusRule: string | null
   onDirtyChange: (dirty: boolean) => void
 }) {
@@ -150,7 +148,6 @@ export function HardRegexSettings({
       const builtin = q.data?.builtin_rules || []
       const current = draft.rules.filter((rule) => rule.source.trim())
       if (q.data?.rules_customized || ruleKey(current) !== ruleKey(builtin)) {
-        // null resets to the shipped list so later builtin updates still apply.
         body.rules = ruleKey(current) === ruleKey(builtin) ? null : current
       }
       return api<JevInterceptConfig>('/api/panel/jev-intercept', {

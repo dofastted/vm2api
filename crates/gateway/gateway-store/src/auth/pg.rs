@@ -343,14 +343,13 @@ pub(super) async fn load_api_key_pg_with_schema(
         .get()
         .await
         .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
-    let read = load_api_key_pg_with_client_schema(&client, lookup, by_id, full_schema);
-    match tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, read).await {
-        Ok(record) => record,
-        Err(_) => {
-            crate::db::abandon(client);
-            Err(StoreError::Database("api key read timed out".into()))
-        }
-    }
+    let client = crate::db::InUse::new(client);
+    let read = load_api_key_pg_with_client_schema(&*client, lookup, by_id, full_schema);
+    let record = tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, read)
+        .await
+        .map_err(|_| StoreError::Database("api key read timed out".into()))??;
+    drop(client.release());
+    Ok(record)
 }
 
 pub(super) async fn load_api_key_pg_with_client(
@@ -440,7 +439,7 @@ pub(super) async fn load_api_key_pg_with_client_schema(
     let quota_requests_used: i64 = row.get(24);
     let rpm: i32 = row.get(25);
     let owner_role: Option<String> = row.get(27);
-    let rate_multiplier: f64 = row.get(28);
+    let rate_multiplier = super::effective_group_rate(row.get(28));
     let key_owner_id: Option<String> = row
         .get::<_, Option<String>>(29)
         .filter(|s| !s.is_empty())

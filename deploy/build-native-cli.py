@@ -88,7 +88,6 @@ def build(payload, output, manifest, lib_dir, cache):
         raise ValueError('output already exists; use a fresh staging directory')
     output.parent.mkdir(parents=True, exist_ok=True)
     cache.mkdir(parents=True, exist_ok=True)
-    # Stage all output before publishing the directory. A failed build leaves no overlay.
     with tempfile.TemporaryDirectory(prefix='native-cli-', dir=output.parent) as temp:
         work = Path(temp)
         upx_tool = manifest['upx']

@@ -1,7 +1,3 @@
-//! `slot_identities`: stable provider-scoped slot codes (`vm-a-01`, `g-01`) for physical slot ids.
-//! Port of `src/lib/db/repos/slot-identities-repo.mjs`. Retired rows stay with `active = 0` so old
-//! logs keep resolving to their code.
-
 use super::{Committed, committed, committed_if};
 use crate::Store;
 use crate::error::Result;
@@ -14,7 +10,6 @@ use tokio_postgres::Row;
 
 const SELECT_COLS: &str = "slot_id, raw_id, provider, slot_seq, slot_code, email, display_name, active, created_at, updated_at";
 
-/// `cleanProvider(val)`.
 pub fn clean_provider(v: &str) -> &'static str {
     match js_trim(v).to_lowercase().as_str() {
         "anthropic" | "claude" => "anthropic",
@@ -24,7 +19,6 @@ pub fn clean_provider(v: &str) -> &'static str {
     }
 }
 
-/// `cleanPositiveInt(val)`.
 fn clean_positive_int(v: Option<&Value>) -> Option<i64> {
     let n = to_number(v?);
     (n.is_finite() && n >= 1.0).then(|| n.floor() as i64)
@@ -51,7 +45,6 @@ pub struct SlotIdentity {
     pub updated_at: String,
 }
 
-/// Input row for [`SlotIdentitiesRepo::ensure_missing_for_provider`].
 #[derive(Clone, Debug)]
 pub struct NewSlotIdentity {
     pub slot_id: String,
@@ -61,7 +54,6 @@ pub struct NewSlotIdentity {
     pub created_at: Option<String>,
 }
 
-/// `decodeSlotIdentityRow(row)` (`None` for rows missing provider / seq / code).
 fn decode(r: &Row, now_iso: &str) -> Option<SlotIdentity> {
     let slot_id: String = r.get("slot_id");
     if slot_id.is_empty() {
@@ -89,7 +81,6 @@ fn decode(r: &Row, now_iso: &str) -> Option<SlotIdentity> {
     })
 }
 
-/// Normalized record ready to write (`normalizeSlotIdentityRecord`).
 #[derive(Clone, Debug, PartialEq)]
 struct Norm {
     slot_id: String,
@@ -182,7 +173,6 @@ impl SlotIdentitiesRepo {
         .await
     }
 
-    /// `getByCode(slotCode, { activeOnly })`.
     pub async fn get_by_code(&self, code: &str, active_only: bool) -> Result<Option<SlotIdentity>> {
         if code.is_empty() {
             return Ok(None);
@@ -199,7 +189,6 @@ impl SlotIdentitiesRepo {
         self.one(&sql, js_trim(code)).await
     }
 
-    /// `list({ provider, activeOnly })` / `listAllSlotIdentitiesPgAsync`.
     pub async fn list(
         &self,
         provider: Option<&str>,
@@ -231,7 +220,6 @@ impl SlotIdentitiesRepo {
         Ok(rows.iter().filter_map(|r| decode(r, &now)).collect())
     }
 
-    /// `listSlotIdentitiesByIdsPgAsync(ids)`: exact `slot_id` matches win over `raw_id` matches.
     pub async fn list_by_ids(&self, ids: &[String]) -> Result<BTreeMap<String, SlotIdentity>> {
         let mut cleaned: Vec<String> = Vec::new();
         for id in ids {
@@ -266,7 +254,6 @@ impl SlotIdentitiesRepo {
         Ok(map)
     }
 
-    /// `maxSeqByProvider()`.
     pub async fn max_seq_by_provider(&self) -> Result<BTreeMap<String, i64>> {
         let mut out: BTreeMap<String, i64> = [
             ("anthropic".to_string(), 0),
@@ -303,7 +290,7 @@ impl SlotIdentitiesRepo {
         let sql = format!(
             "{UNNEST_UPSERT}{meta}active = EXCLUDED.active, updated_at = EXCLUDED.updated_at"
         );
-        // Last record per slot id wins (one UNNEST statement cannot touch a row twice).
+        // Deduplicate by `slot_id` (last wins); one UNNEST cannot update the same row twice.
         let mut by_id: Vec<Norm> = Vec::new();
         for n in list {
             match by_id.iter_mut().find(|x| x.slot_id == n.slot_id) {
@@ -332,7 +319,6 @@ impl SlotIdentitiesRepo {
         Ok(by_id.len())
     }
 
-    /// `upsert(record, { replaceMetadata })`.
     pub async fn upsert(
         &self,
         rec: &Map<String, Value>,
@@ -346,7 +332,6 @@ impl SlotIdentitiesRepo {
         Ok(committed(self.get(&id).await?, &["slot_identities"]))
     }
 
-    /// `upsertMany(records, { replaceMetadata })` / `upsertSlotIdentitiesBatchPgAsync`.
     pub async fn upsert_many(
         &self,
         recs: &[Map<String, Value>],
@@ -358,7 +343,6 @@ impl SlotIdentitiesRepo {
         Ok(committed_if(n, n > 0, &["slot_identities"]))
     }
 
-    /// `updateMetadata(slotId, { email, display_name|displayName, updated_at })`.
     pub async fn update_metadata(
         &self,
         slot_id: &str,
@@ -407,9 +391,6 @@ impl SlotIdentitiesRepo {
         Ok(committed(self.get(slot_id).await?, &["slot_identities"]))
     }
 
-    /// [`Self::update_metadata`] for many slots in one statement, touching only rows whose
-    /// `email` / `display_name` actually change (`None` keeps the stored value). Returns the
-    /// number of rows written: 0 when everything already matches.
     pub async fn sync_metadata_many(
         &self,
         rows: &[(String, Option<String>, Option<String>)],
@@ -445,10 +426,7 @@ impl SlotIdentitiesRepo {
         Ok(committed_if(n, n > 0, &["slot_identities"]))
     }
 
-    /// Insert only truly missing rows for `provider` inside a single transaction serialized by a
-    /// provider-scoped advisory lock (`pg_advisory_xact_lock`), so concurrent callers never
-    /// allocate duplicate `slot_seq` / `slot_code` values or overwrite an existing row. Returns
-    /// the exact number of rows actually inserted.
+    /// Serializes missing-row allocation per provider via `pg_advisory_xact_lock` to prevent duplicate `slot_seq`/`slot_code`.
     pub async fn ensure_missing_for_provider(
         &self,
         provider: &str,
@@ -541,7 +519,6 @@ impl SlotIdentitiesRepo {
         Ok(committed_if(inserted, inserted > 0, &["slot_identities"]))
     }
 
-    /// `markInactive(slotId, nowIso)`.
     pub async fn mark_inactive(
         &self,
         slot_id: &str,
@@ -563,7 +540,6 @@ impl SlotIdentitiesRepo {
         Ok(committed_if(n > 0, n > 0, &["slot_identities"]))
     }
 
-    /// `retargetSlotId(from, to, { rawId, nowIso })`.
     pub async fn retarget_slot_id(
         &self,
         from: &str,

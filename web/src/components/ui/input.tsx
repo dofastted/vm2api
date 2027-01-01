@@ -7,7 +7,6 @@ import {
 import { cn } from '@/lib/utils'
 
 type InputProps = React.ComponentProps<'input'> & {
-  /** 仅鉴权登录表单显式开启；其余页面默认禁止 Chrome 自动填充。 */
   allowAutofill?: boolean
 }
 

@@ -1,16 +1,3 @@
-//! Slot terminal (`/api/panel/vms/:id/shell`): port of `createSlotShell` (`slot-shell.mjs:318-712`).
-//!
-//! Wire protocol (shared with the cluster node shell):
-//! * client -> `{t:'d', d}` input · `{t:'r', c, r}` resize · `{t:'ping'}` keepalive (text JSON);
-//!   binary client frames are ignored;
-//! * server -> TTY output as **binary** frames · `{t:'pong'}` · `{t:'exit', code}` ·
-//!   `{t:'error', message}` · `{t:'login', ok:true, official_cc_bootstrap}` (text JSON);
-//! * closes: 1000 after `exit`, 1011 when the shell cannot open; a dead peer (missed protocol
-//!   pongs: 3 x 20 s, login 20 x 15 s) is terminated without a close frame.
-//!
-//! Limits: 8 concurrent sessions (ticket and upgrade 429), one login session per slot (409),
-//! 256 frames queued before the exec opens, 1 MiB max message.
-
 use super::console::{
     ClaudeCheckError, ClaudeCheckReason, LoginCommit, SlotConsole, SlotShellCheck, SyncOutcome,
 };
@@ -39,7 +26,6 @@ pub const MAX_MESSAGE: usize = 1 << 20;
 
 pub const LOGIN_COMMIT_TIMEOUT_MESSAGE: &str = "凭证确认超时（节点链路无响应）。请稍后在实例详情确认凭证是否已写入；未写入则重新生成授权链接。";
 
-/// `clampInt(v, lo, hi, dflt)`: `Number.parseInt(v, 10)` then clamp.
 pub fn clamp_int(v: Option<&Value>, lo: i64, hi: i64, dflt: i64) -> i64 {
     let s = match v {
         None | Some(Value::Null) => return dflt,
@@ -54,7 +40,6 @@ pub fn clamp_int(v: Option<&Value>, lo: i64, hi: i64, dflt: i64) -> i64 {
     }
 }
 
-/// `Number.parseInt(s, 10)`: leading whitespace, optional sign, leading digits.
 fn parse_int(s: &str) -> Option<i64> {
     let t = crate::jscompat_local::js_trim(s);
     let (neg, rest) = match t.as_bytes().first() {
@@ -66,19 +51,16 @@ fn parse_int(s: &str) -> Option<i64> {
     if digits.is_empty() {
         return None;
     }
-    // Beyond i64 the clamp saturates anyway.
     let n = digits.parse::<i64>().unwrap_or(i64::MAX);
     Some(if neg { -n } else { n })
 }
 
-/// Query parameter as `url.searchParams.get(name)` (first occurrence, form-decoded).
 pub fn query_param(query: &str, name: &str) -> Option<String> {
     url::form_urlencoded::parse(query.as_bytes())
         .find(|(k, _)| k == name)
         .map(|(_, v)| v.into_owned())
 }
 
-/// Process-wide slot shell state (`createSlotShell` closure: sessions, activeLogins, liveTokens).
 pub struct SlotShell {
     pub console: Arc<dyn SlotConsole>,
     sessions: AtomicUsize,
@@ -87,10 +69,8 @@ pub struct SlotShell {
     heartbeat_override: Option<Duration>,
 }
 
-/// What the upgrade decided (`handleUpgrade`).
 #[derive(Debug, PartialEq, Eq)]
 pub enum ShellAdmit {
-    /// Missing, expired, used or foreign ticket (`rejectUpgrade(socket, 401)`, built in `auth.rs`).
     BadTicket,
     Reject(u16),
     Accept(ShellSize),
@@ -119,12 +99,11 @@ impl SlotShell {
         self.sessions.load(Ordering::Acquire)
     }
 
-    /// `liveShellTokens()` (the slot reaper must not kill these sessions' processes).
+    /// Active shell tokens that the slot reaper must not kill.
     pub fn live_tokens(&self) -> Vec<String> {
         self.live_tokens.lock().iter().cloned().collect()
     }
 
-    /// `issueTicket(vmId, { login, actor })`: `(ticket, expires_in, cli_bin)`.
     pub fn issue_ticket(
         &self,
         state: &PanelState,
@@ -195,7 +174,6 @@ impl SlotShell {
         }
     }
 
-    /// `handleUpgrade` after the path matched: ticket, slot, login flag, capacity.
     pub fn admit(&self, state: &PanelState, vm_id: &str, query: &str) -> ShellAdmit {
         let ticket = ticket_from_query(Some(query));
         let Some(entry) = state
@@ -230,7 +208,6 @@ impl SlotShell {
         })
     }
 
-    /// `wss.handleUpgrade(..., ws => { sessions += 1; if (login) activeLogins.add(vmId) })`.
     pub fn begin(&self, vm_id: &str, size: &ShellSize) -> SessionGuard<'_> {
         self.sessions.fetch_add(1, Ordering::AcqRel);
         if size.login {
@@ -246,7 +223,6 @@ impl SlotShell {
     }
 }
 
-/// `release()`: undoes `begin` exactly once.
 pub struct SessionGuard<'a> {
     shell: &'a SlotShell,
     vm_id: String,
@@ -290,7 +266,6 @@ fn error_frame(message: &str) -> Message {
     text(json!({ "t": "error", "message": message }))
 }
 
-/// [`error_frame`] plus the machine-readable `reason` when there is one.
 fn check_error_frame(message: &str, reason: Option<ClaudeCheckReason>) -> Message {
     match reason {
         None => error_frame(message),
@@ -298,13 +273,11 @@ fn check_error_frame(message: &str, reason: Option<ClaudeCheckReason>) -> Messag
     }
 }
 
-/// A parsed client frame (`JSON.parse` of a text message; anything else is dropped).
 #[derive(Debug, PartialEq)]
 pub enum ClientFrame {
     Ping,
     Data(String),
     Resize(Option<Value>, Option<Value>),
-    /// Any other object (still resets the missed-pong counter only for d/r).
     Other,
 }
 
@@ -332,7 +305,6 @@ enum Event {
     Closed,
 }
 
-/// `attach(ws, vm, size)`: runs the session to its end.
 pub async fn attach(
     shell: Arc<SlotShell>,
     state: PanelState,
@@ -361,7 +333,6 @@ pub async fn attach(
     let mut pending: Vec<ClientFrame> = Vec::new();
     let mut last_sync_error = String::new();
 
-    // Open phase: claude check / credential sync, then the TTY. Client frames keep flowing.
     let open = {
         let console = console.clone();
         let vm = vm_id.clone();
@@ -425,7 +396,7 @@ pub async fn attach(
                 }
                 Some(Ok(Message::Pong(_))) => missed = 0,
                 Some(Ok(_)) => {}
-                // Closed before the shell opened: Node waits for the open, then reaps.
+                // Client closed before shell opened: wait for open to finish, then reap.
                 _ => break None,
             },
             _ = beat.tick() => {
@@ -443,7 +414,6 @@ pub async fn attach(
     let (notes, session, sync) = match opened {
         Some(r) => r,
         None => {
-            // `if (closed) { release(); return }` / `session.stream.destroy(); closeExec()`.
             let r = (&mut open).await;
             if r.1.is_ok() {
                 console.reap(&vm_id, &token, size.login).await;
@@ -477,7 +447,7 @@ pub async fn attach(
             return;
         }
     };
-    // ConsoleSize on exec start is API >= 1.42; resize covers older daemons.
+    // `ConsoleSize` on exec start requires Docker API >= 1.42; resize covers older daemons.
     console
         .resize(&vm_id, &session.exec_id, size.cols, size.rows)
         .await;
@@ -512,7 +482,6 @@ pub async fn attach(
             },
             Event::Client(Some(Ok(Message::Pong(_)))) => missed = 0,
             Event::Client(Some(Ok(_))) => {}
-            // Viewer gone (or handover): destroy the stream and reap the session processes.
             Event::Client(_) | Event::Closed => {
                 drop(session);
                 console.reap(&vm_id, &token, size.login).await;
@@ -528,7 +497,6 @@ pub async fn attach(
                 return;
             }
             Event::Output(Some(chunk)) => {
-                // Binary frames; the socket sink applies backpressure (Node: 8 MiB high water).
                 if tx.send(Message::Binary(chunk)).await.is_err() {
                     drop(session);
                     console.reap(&vm_id, &token, size.login).await;
@@ -549,7 +517,6 @@ pub async fn attach(
             }
             Event::Beat => {
                 if missed >= max_missed {
-                    // `ws.terminate()`: no close frame.
                     drop(session);
                     console.reap(&vm_id, &token, size.login).await;
                     guard.release();
@@ -595,7 +562,7 @@ async fn apply(
         ClientFrame::Resize(c, r) => {
             let cols = clamp_int(c.as_ref(), 10, 500, 80) as u32;
             let rows = clamp_int(r.as_ref(), 5, 200, 24) as u32;
-            // Keep input/resize order: wait until the TTY writer has taken all queued input.
+            // Drain queued input before resizing to preserve input/resize order.
             wait_drained(input).await;
             console.resize(vm_id, exec_id, cols, rows).await;
         }
@@ -603,7 +570,6 @@ async fn apply(
     }
 }
 
-/// Until every queued keystroke has been taken by the TTY writer (bounded wait).
 async fn wait_drained(input: &mpsc::Sender<Bytes>) {
     for _ in 0..200 {
         if input.capacity() == input.max_capacity() || input.is_closed() {
@@ -614,7 +580,6 @@ async fn wait_drained(input: &mpsc::Sender<Bytes>) {
     }
 }
 
-/// `onEnd`: exit code, login commit, reap, `{t:'exit'}`.
 async fn on_end(
     console: &Arc<dyn SlotConsole>,
     vm_id: &str,
@@ -678,7 +643,6 @@ async fn on_end(
     let _ = tx.send(text(json!({ "t": "exit", "code": code }))).await;
 }
 
-/// `crypto.randomBytes(12).toString('hex')`.
 fn hex_token() -> String {
     hex::encode(crate::jscompat_local::random_bytes::<12>())
 }

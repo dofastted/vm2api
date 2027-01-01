@@ -1,16 +1,3 @@
-//! Background batch writers (architecture §5.4). Each one is an in-process accumulator plus a
-//! periodic drain task; a failed batch is put back (merged with anything recorded meanwhile) so
-//! nothing is lost, like Node's restore-on-failure paths.
-//!
-//! | writer | Node origin | interval | batch |
-//! |---|---|---|---|
-//! | [`QuotaFlusher`] | `AccountQuota.flushQuota` → `_applyQuotaBatchToPg` (pool/account-quota.mjs:497-790) | 1 s | accounts/windows by id, ≤500 allocs, 16 rounds |
-//! | [`JevUsageAccumulator`] | `JevUsageRepo.record` (5 round trips per call) | 1 s | events + summed totals |
-//! | [`LifecycleFlusher`] | `credential-lifecycle-tracker.mjs` flush (structural / deltas / events) | 2.5 s | everything pending |
-//!
-//! Every flusher has `flush()` (one drain; callers use it at shutdown) and `spawn(interval)`
-//! returning a task handle plus a stop sender.
-
 use crate::Store;
 use crate::error::Result;
 use crate::repos::accounts::{ALLOC_TRIM_EVERY, AllocationInput, PendingAllocation, WindowUpdate};
@@ -26,7 +13,6 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-/// Run `step` every `every` until the stop flag flips, then once more (final drain).
 fn spawn_loop<F, Fut>(every: Duration, mut step: F) -> (JoinHandle<()>, watch::Sender<bool>)
 where
     F: FnMut() -> Fut + Send + 'static,
@@ -49,8 +35,6 @@ where
     (h, tx)
 }
 
-// ------------------------------------------------------------------ quota
-
 #[derive(Default)]
 struct QuotaState {
     accounts: BTreeMap<String, Map<String, Value>>,
@@ -59,7 +43,7 @@ struct QuotaState {
     insert_counts: HashMap<String, u32>,
 }
 
-/// A timeout or leader change can drop the write future without returning a PG error.
+/// Drop restores unwritten batch on error, timeout, or handover cancellation.
 struct QuotaBatch<'a> {
     st: &'a Mutex<QuotaState>,
     accounts: BTreeMap<String, Map<String, Value>>,
@@ -87,18 +71,14 @@ impl Drop for QuotaBatch<'_> {
     }
 }
 
-/// Quota write-back for `accounts` / `account_allocations` (`AccountQuota.flushQuota`): the
-/// latest state per account wins, windows are merged per account, allocations are capped at
-/// 10 000 pending (oldest dropped, like Node) and trimmed every 10 inserts per account.
 #[derive(Clone)]
 pub struct QuotaFlusher {
     store: Store,
     st: Arc<Mutex<QuotaState>>,
-    /// A final drain must see the cancelled job's batch before taking newer rows.
+    /// Serializes flushes so a final drain sees a cancelled batch before newer rows.
     flushing: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// `MAX_PENDING_ALLOCS` (account-quota.mjs:88).
 pub const MAX_PENDING_ALLOCS: usize = 10_000;
 
 impl QuotaFlusher {
@@ -110,7 +90,6 @@ impl QuotaFlusher {
         }
     }
 
-    /// Mark an account dirty (full object, like `_dirtyAccounts.set(id, clone)`).
     pub fn account(&self, acc: Map<String, Value>) {
         let id = acc
             .get("account_id")
@@ -140,13 +119,11 @@ impl QuotaFlusher {
         (st.accounts.len(), st.windows.len(), st.allocs.len())
     }
 
-    /// `flushQuota()`: up to 16 rounds; on failure the batch is restored (newer entries win).
     pub async fn flush(&self) -> Result<(usize, usize, usize)> {
         self.write_pending(false).await
     }
 
-    /// For an instance which is no longer the leader. The new one writes the same accounts, and
-    /// the rows here could replace newer ones: drop them and write only the allocations.
+    /// Drops account rows (new leader owns them) and flushes only allocations.
     pub async fn flush_after_handover(&self) -> Result<(usize, usize, usize)> {
         self.write_pending(true).await
     }
@@ -221,20 +198,13 @@ impl QuotaFlusher {
     }
 }
 
-// ------------------------------------------------------------------ JEV usage
-
 #[derive(Default)]
 struct JevState {
     events: Vec<JevUsageEvent>,
-    /// Keyed by `period` only: `jev_usage_totals` keeps its upstream `(period)` primary key and
-    /// merges both phases (`phase` is a `jev_usage_events` column, migration 037).
+    /// Keyed by `period` only (`jev_usage_totals` PK merges both phases).
     totals: BTreeMap<String, JevTotals>,
 }
 
-/// JEV usage accumulator: the review path only appends to memory; once a second one statement
-/// inserts the events (`UNNEST`) and adds the summed amounts to `jev_usage_totals` with
-/// `ON CONFLICT (period) DO UPDATE SET x = t.x + EXCLUDED.x`. The totals equal Node's
-/// per-call additions (integer sums are order independent).
 #[derive(Clone)]
 pub struct JevUsageAccumulator {
     store: Store,
@@ -280,7 +250,6 @@ impl JevUsageAccumulator {
         }
     }
 
-    /// Queue one JEV call; rejects an unparsable `created_at` like Node (`shanghaiUsageDay`).
     pub fn record(&self, mut e: JevUsageEvent) -> Result<()> {
         let day = shanghai_usage_day(&e.created_at)
             .filter(|d| !d.is_empty() && d != "all")
@@ -303,7 +272,6 @@ impl JevUsageAccumulator {
         self.st.lock().events.len()
     }
 
-    /// One statement for everything queued; restored on failure.
     pub async fn flush(&self) -> Result<usize> {
         let (events, totals) = {
             let mut st = self.st.lock();
@@ -318,7 +286,6 @@ impl JevUsageAccumulator {
         let res = self.write(&events, &totals).await;
         match res {
             Ok(()) => {
-                // Same bounded prune cadence as the per-call path.
                 let _ = self.store.jev_usage().maybe_prune().await;
                 Ok(events.len())
             }
@@ -395,8 +362,6 @@ impl JevUsageAccumulator {
     }
 }
 
-// ------------------------------------------------------------------ credential lifecycles
-
 #[derive(Default)]
 struct LifecycleState {
     structural: BTreeMap<String, Lifecycle>,
@@ -405,10 +370,7 @@ struct LifecycleState {
     event_keys: std::collections::HashSet<String>,
 }
 
-/// A batch being written. Unless the write succeeded, dropping it (error, timeout or abort)
-/// restores it like `restoreFailedBatch`: pending structural rows win, deltas are added back,
-/// events prepended. A write cut off during its commit may have landed; rows and events are then
-/// written again without effect, only deltas would count twice.
+/// Drop restores unwritten batch on error/timeout/abort (rows/events are idempotent; interrupted commits may double-count deltas).
 struct LifecycleBatch<'a> {
     st: &'a Mutex<LifecycleState>,
     structural: Vec<Lifecycle>,
@@ -448,15 +410,11 @@ impl Drop for LifecycleBatch<'_> {
     }
 }
 
-/// Credential-lifecycle write-back (`credential-lifecycle-tracker.mjs` flush): structural rows
-/// (latest wins), additive deltas (merged per lifecycle) and events (deduplicated by
-/// idempotency key) written in one transaction every 2.5 s; an unwritten batch is restored
-/// ([`LifecycleBatch`]).
 #[derive(Clone)]
 pub struct LifecycleFlusher {
     store: Store,
     st: Arc<Mutex<LifecycleState>>,
-    /// One flush at a time: a batch restored late must not replace what a newer flush wrote.
+    /// One flush at a time so a restored batch cannot overwrite a newer flush.
     flushing: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -504,8 +462,6 @@ impl LifecycleFlusher {
         (st.structural.len(), st.deltas.len(), st.events.len())
     }
 
-    /// One flush; returns `(structural, deltas, events inserted)`. Cancel safe: an unwritten
-    /// batch goes back to the buffer.
     pub async fn flush(&self) -> Result<(usize, usize, u64)> {
         let _flushing = self.flushing.lock().await;
         let mut batch = {

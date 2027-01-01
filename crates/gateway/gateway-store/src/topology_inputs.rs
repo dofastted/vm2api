@@ -587,12 +587,14 @@ impl SchedulerPersistenceStore {
 
     pub async fn load_topology_openai_degraded(
         &self,
-    ) -> Result<Option<HashMap<String, bool>>, StoreError> {
+    ) -> Result<Option<OpenAiDegradedTopology>, StoreError> {
         let client = self.topology_client().await?;
         let rows = match client
             .query(
-                "SELECT vm_id, restricted FROM plugin_slot_states \
-                 WHERE plugin_id = 'openai-degraded' AND (restricted OR status = 'degraded')",
+                "SELECT vm_id, status, restricted, last_signals_json FROM plugin_slot_states \
+                 WHERE plugin_id = 'openai-degraded' \
+                   AND (restricted OR status = 'degraded' \
+                        OR (last_signals_json IS NOT NULL AND last_signals_json LIKE '%recovery_warmup%'))",
                 &[],
             )
             .await
@@ -613,20 +615,87 @@ impl SchedulerPersistenceStore {
                 ));
             }
         };
-        let mut out = HashMap::with_capacity(rows.len());
+        let mut out = OpenAiDegradedTopology::default();
         for row in rows {
             let vm_id = row
                 .try_get::<_, &str>(0)
                 .map_err(|e| StoreError::Database(format!("plugin_slot_states.vm_id: {e}")))?;
             let id = vm_id.trim();
-            if !id.is_empty() {
-                let restricted = row.try_get::<_, bool>(1).map_err(|e| {
-                    StoreError::Database(format!("plugin_slot_states.restricted: {e}"))
-                })?;
-                out.insert(id.to_owned(), restricted);
+            if id.is_empty() {
+                continue;
+            }
+            let status = row
+                .try_get::<_, &str>(1)
+                .map_err(|e| StoreError::Database(format!("plugin_slot_states.status: {e}")))?;
+            let restricted = row
+                .try_get::<_, bool>(2)
+                .map_err(|e| StoreError::Database(format!("plugin_slot_states.restricted: {e}")))?;
+            if restricted || status.trim() == "degraded" {
+                out.degraded.insert(id.to_owned(), restricted);
+                continue;
+            }
+            let signals_raw = row.try_get::<_, Option<&str>>(3).map_err(|e| {
+                StoreError::Database(format!("plugin_slot_states.last_signals_json: {e}"))
+            })?;
+            if let Some(warmup) = signals_raw.and_then(parse_recovery_warmup_json) {
+                out.recovery_warmup.insert(id.to_owned(), warmup);
             }
         }
         Ok(Some(out))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenAiDegradedTopology {
+    pub degraded: HashMap<String, bool>,
+    pub recovery_warmup: HashMap<String, scheduler_proto::RecoveryWarmupTelemetry>,
+}
+
+fn parse_recovery_warmup_json(raw: &str) -> Option<scheduler_proto::RecoveryWarmupTelemetry> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let obj = val.get("recovery_warmup")?.as_object()?;
+    let max_concurrency = obj.get("max_concurrency").and_then(Value::as_u64)?;
+    let until_ms = obj.get("until_ms").and_then(Value::as_u64)?;
+    if max_concurrency == 0 || max_concurrency > 64 || until_ms == 0 {
+        return None;
+    }
+    Some(scheduler_proto::RecoveryWarmupTelemetry {
+        max_concurrency: max_concurrency as u32,
+        until_ms,
+    })
+}
+
+#[cfg(test)]
+mod recovery_warmup_tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_recovery_warmup_and_rejects_disabled_or_invalid() {
+        let valid = r#"{"decision_id":"d1","recovery_warmup":{"max_concurrency":1,"until_ms":1800000000000}}"#;
+        assert_eq!(
+            parse_recovery_warmup_json(valid),
+            Some(scheduler_proto::RecoveryWarmupTelemetry {
+                max_concurrency: 1,
+                until_ms: 1_800_000_000_000,
+            })
+        );
+        assert_eq!(
+            parse_recovery_warmup_json(
+                r#"{"recovery_warmup":{"max_concurrency":0,"until_ms":1800000000000}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_recovery_warmup_json(
+                r#"{"recovery_warmup":{"max_concurrency":65,"until_ms":1800000000000}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_recovery_warmup_json(r#"{"recovery_warmup":{"max_concurrency":1,"until_ms":0}}"#),
+            None
+        );
+        assert_eq!(parse_recovery_warmup_json("not json"), None);
     }
 }
 
@@ -847,8 +916,14 @@ fn merge_state(rt: Option<&Map<String, Value>>, acc: Option<&Map<String, Value>>
 
 const TOPOLOGY_DAILY_SESSIONS_USED_SQL: &str =
     "SELECT account_key, COUNT(DISTINCT session_id)::bigint AS used
-     FROM vm_daily_session_creations
-     WHERE platform IN ('anthropic', 'openai') AND day_key = $1
+     FROM (
+         (SELECT account_key, session_id FROM vm_daily_session_creations
+          WHERE platform = 'anthropic' AND day_key = $1 ORDER BY account_key, session_id)
+         UNION ALL
+         (SELECT account_key, session_id FROM vm_daily_session_creations
+          WHERE platform = 'openai' AND day_key = $1 ORDER BY account_key, session_id)
+         ORDER BY account_key, session_id
+     ) AS sessions
      GROUP BY account_key";
 
 const TOPOLOGY_CODEX_DAILY_IMAGES_USED_SQL: &str =
@@ -889,11 +964,40 @@ mod daily_sessions_sql_tests {
         assert!(super::valid_pool_model_rules("[\"*\"]"));
     }
 
-    #[test]
-    fn topology_daily_sessions_sql_covers_both_anthropic_and_openai() {
-        assert!(TOPOLOGY_DAILY_SESSIONS_USED_SQL.contains("'anthropic'"));
-        assert!(TOPOLOGY_DAILY_SESSIONS_USED_SQL.contains("'openai'"));
-        assert!(!TOPOLOGY_DAILY_SESSIONS_USED_SQL.contains("platform = 'anthropic'"));
+    #[tokio::test]
+    async fn topology_daily_sessions_sql_covers_both_anthropic_and_openai() {
+        let Some(pg) = crate::db::test_pg::IsolatedPgSchema::open("dailycounts", 2).await else {
+            return;
+        };
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(include_str!(
+                "../../../../migrations/018_vm_daily_session_creations.sql"
+            ))
+            .await
+            .unwrap();
+        client
+            .batch_execute(
+                "INSERT INTO vm_daily_session_creations VALUES
+            ('anthropic','a','2026-12-31','same','v1',1),
+            ('openai','a','2026-12-31','same','v2',2),
+            ('openai','a','2026-12-31','other','v2',3),
+            ('anthropic','a','2026-12-31','third','v1',4),
+            ('anthropic','b','2026-12-31','same','v3',5),
+            ('openai','b','2026-12-30','old','v3',6),
+            ('google','b','2026-12-31','extra','v3',7)",
+            )
+            .await
+            .unwrap();
+        let rows = client
+            .query(TOPOLOGY_DAILY_SESSIONS_USED_SQL, &[&"2026-12-31"])
+            .await
+            .unwrap();
+        let counts: std::collections::HashMap<String, i64> =
+            rows.iter().map(|row| (row.get(0), row.get(1))).collect();
+        drop(client);
+        pg.cleanup().await;
+        assert_eq!(counts, [("a".into(), 3), ("b".into(), 1)].into());
     }
 
     #[test]

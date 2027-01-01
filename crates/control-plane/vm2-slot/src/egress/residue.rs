@@ -1,12 +1,5 @@
-//! Egress residue: what retired exits leave behind — port of
-//! `vm/egress-residue.mjs` (scan, judgement, cleanup plan) and the gates of
-//! `vm/egress-maintenance.mjs` (`collectLiveSet` / `sweepEgress`).
-//!
-//! Safety rules carried over: a network with any container attached is never
-//! an orphan; the shared local bridge `kin-eg-px-local` is never residue; a
-//! class that could not be read makes the host "unknown", not clean; and a
-//! sweep refuses outright when the live set (proxies + slots) is incomplete,
-//! because then every exit in use would look abandoned.
+//! Fail-closed residue scan: attached networks and `kin-eg-px-local` are never orphans;
+//! any unreadable inventory marks the host unavailable and blocks orphan sweeps.
 
 use super::helper::port_from_listen_spec;
 use super::{ContainerRow, EgressDocker, HostNet, NetworkView};
@@ -18,7 +11,6 @@ use crate::naming::proxy_key;
 pub const RESIDUE_KINDS: [&str; 5] = ["network", "rundir", "container", "iptables", "bridge"];
 const CLEANUP_ORDER: [&str; 5] = ["container", "iptables", "network", "bridge", "rundir"];
 
-/// Live proxies and slots (`collectLiveSet`); `complete = false` when a source was unreadable.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LiveSet {
     pub proxy_ids: Vec<String>,
@@ -39,7 +31,6 @@ impl LiveSet {
     }
 }
 
-/// One scanned resource.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResidueItem {
     pub kind: &'static str,
@@ -60,7 +51,6 @@ pub struct ResidueItem {
     pub rules: Vec<String>,
 }
 
-/// `scanResidue` output.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Scan {
     pub networks: Vec<ResidueItem>,
@@ -72,13 +62,11 @@ pub struct Scan {
 }
 
 fn network_owned(name: &str) -> bool {
-    // ^(?:kin-eg-.+|kin-.+-net)$
     (name.len() > "kin-eg-".len() && name.starts_with("kin-eg-"))
         || (name.starts_with("kin-") && name.ends_with("-net") && name.len() > "kin--net".len())
 }
 
 fn container_owned(name: &str) -> bool {
-    // ^(?:kin-cp-egress-.+|kin-.+-egress|kin-egress-.+)$
     (name.starts_with("kin-cp-egress-") && name.len() > "kin-cp-egress-".len())
         || (name.starts_with("kin-")
             && name.ends_with("-egress")
@@ -99,12 +87,10 @@ fn is_bridge(s: &str) -> bool {
     alnum_tail(s, "keg")
 }
 
-/// `isProtectedNetwork(name)`: the folded local bridge.
 pub fn is_protected_network(name: &str) -> bool {
     name == format!("kin-eg-{}", proxy_key(crate::naming::LOCAL_EGRESS_ID))
 }
 
-/// `pickIpv4Config(blob)` on parsed IPAM pairs: first IPv4 subnet.
 pub fn pick_ipv4(ipam: &[(String, String)]) -> (String, String) {
     for (s, g) in ipam {
         let ok = s.split_once('/').is_some_and(|(a, p)| {
@@ -122,7 +108,6 @@ pub fn pick_ipv4(ipam: &[(String, String)]) -> (String, String) {
     (String::new(), String::new())
 }
 
-/// `scanNetworks` judgement over inspected networks (names already filtered).
 pub fn judge_networks(views: &[NetworkView], live: &LiveSet) -> Vec<ResidueItem> {
     views
         .iter()
@@ -161,7 +146,6 @@ pub fn judge_networks(views: &[NetworkView], live: &LiveSet) -> Vec<ResidueItem>
         .collect()
 }
 
-/// `scanRunDirs({ projectRoot, networks, live })`: `None` = unreadable tree.
 pub fn scan_run_dirs(
     project_root: &str,
     networks: &[ResidueItem],
@@ -223,7 +207,6 @@ pub fn scan_run_dirs(
     Some(out)
 }
 
-/// `scanContainers` judgement.
 pub fn judge_containers(
     rows: &[ContainerRow],
     networks: &[ResidueItem],
@@ -270,7 +253,6 @@ fn surviving_bridges(networks: &[ResidueItem]) -> Vec<String> {
         .collect()
 }
 
-/// `scanIptablesChains` judgement over `iptables -t <table> -S` outputs.
 pub fn judge_iptables(tables: &[(&str, &str)], networks: &[ResidueItem]) -> Vec<ResidueItem> {
     let expected = surviving_bridges(networks);
     let mut recs: Vec<ResidueItem> = Vec::new();
@@ -317,12 +299,10 @@ pub fn judge_iptables(tables: &[(&str, &str)], networks: &[ResidueItem]) -> Vec<
     recs
 }
 
-/// `scanBridges` judgement over `ip -o link show`.
 pub fn judge_bridges(text: &str, networks: &[ResidueItem]) -> Vec<ResidueItem> {
     let expected = surviving_bridges(networks);
     let mut out = Vec::new();
     for line in text.split('\n').map(str::trim).filter(|l| !l.is_empty()) {
-        // ^\d+:\s*([^:@\s]+)
         let digits = line.bytes().take_while(u8::is_ascii_digit).count();
         if digits == 0 || line.as_bytes().get(digits) != Some(&b':') {
             continue;
@@ -351,7 +331,6 @@ pub fn judge_bridges(text: &str, networks: &[ResidueItem]) -> Vec<ResidueItem> {
     out
 }
 
-/// `scanResidue(...)`: networks first (the rest are judged against them).
 pub async fn scan_residue<D: EgressDocker, H: HostNet>(
     project_root: &str,
     docker: &D,
@@ -373,10 +352,7 @@ pub async fn scan_residue<D: EgressDocker, H: HostNet>(
                     {
                         views.push(v);
                     }
-                    // P1-2 (P1-B): A listed owned network (`kin-eg-*` OR `kin-<id>-net`) returning
-                    // None, Err, a mismatched Name or immutable Id, or an empty bridge leaves
-                    // network inventory incomplete; mark `ok = false` so dependent bridges,
-                    // iptables chains, containers, and rundirs are NEVER classified as orphaned!
+                    // Any incomplete/mismatched owned network marks inventory unavailable so live dependents never look orphaned.
                     Ok(Some(_)) | Ok(None) | Err(_) => ok = false,
                 }
             }
@@ -389,10 +365,7 @@ pub async fn scan_residue<D: EgressDocker, H: HostNet>(
         }
         Err(_) => scan.unavailable.push("network"),
     }
-    // P1-B: `rundir`, `container`, `iptables`, and `bridge` orphan classification all depend on
-    // a COMPLETE Docker network inventory! When Docker network listing/inspection failed
-    // (`!network_ok`), NEVER classify live bridges, firewall chains, containers, or rundirs as
-    // orphaned against an empty/partial network set.
+    // Dependent orphan checks require a complete network inventory; never flag orphans when !network_ok.
     match scan_run_dirs(project_root, &scan.networks, live) {
         Some(mut items) => {
             if !network_ok {
@@ -460,7 +433,6 @@ fn kind_items<'a>(scan: &'a Scan, kind: &str) -> &'a [ResidueItem] {
     }
 }
 
-/// `residueItems(scan, { orphansOnly })`.
 pub fn residue_items(scan: &Scan, orphans_only: bool) -> Vec<&ResidueItem> {
     RESIDUE_KINDS
         .iter()
@@ -469,7 +441,6 @@ pub fn residue_items(scan: &Scan, orphans_only: bool) -> Vec<&ResidueItem> {
         .collect()
 }
 
-/// One cleanup action (`cleanupPlan` entry).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CleanupEntry {
     pub kind: &'static str,
@@ -518,9 +489,8 @@ fn iptables_steps(item: &ResidueItem) -> Vec<Vec<String>> {
     steps
 }
 
-/// `cleanupPlan(scan, { orphansOnly })`, in dependency order.
 pub fn cleanup_plan(scan: &Scan, orphans_only: bool) -> Vec<CleanupEntry> {
-    // P1-B: Never emit orphan deletions when ANY dependent inventory source failed to load.
+    // Never emit orphan deletions when any inventory source was unavailable.
     if orphans_only && !scan.unavailable.is_empty() {
         return Vec::new();
     }
@@ -548,7 +518,6 @@ pub fn cleanup_plan(scan: &Scan, orphans_only: bool) -> Vec<CleanupEntry> {
     plan
 }
 
-/// `sweepEgress` gate: refuse on an incomplete live set unless forced.
 pub fn sweep_refusal(live: &LiveSet, force: bool) -> Option<String> {
     (!live.complete && !force).then(|| {
         format!(
@@ -692,7 +661,6 @@ mod p1_b_tests {
             reason: String::new(),
         };
 
-        // 1. Docker network_names() fails -> unavailable contains "network", ZERO orphans, empty plan.
         let d_list_fail = StubDocker {
             inner: MemoryDocker::new(),
             fail_names: true,
@@ -708,7 +676,6 @@ mod p1_b_tests {
         );
         assert!(cleanup_plan(&scan1, true).is_empty());
 
-        // 2. Docker network_inspect() fails -> unavailable contains "network", ZERO orphans, empty plan.
         let d_insp_fail = StubDocker {
             inner: MemoryDocker::new(),
             fail_names: false,
@@ -726,8 +693,6 @@ mod p1_b_tests {
         );
         assert!(cleanup_plan(&scan2, true).is_empty());
 
-        // 2b. P1-2 (P1-B): Listed network whose `network_inspect` returns `Ok(None)` MUST ALSO
-        // mark inventory incomplete (`unavailable` contains `"network"`) and emit ZERO orphans!
         let d_missing_insp = StubDocker {
             inner: MemoryDocker::new(),
             fail_names: false,
@@ -744,8 +709,6 @@ mod p1_b_tests {
         assert!(residue_items(&scan2b, true).is_empty());
         assert!(cleanup_plan(&scan2b, true).is_empty());
 
-        // 2c. P1-2 (Round 6): Empty-name row in `network_names` (e.g. `[{}]`) MUST mark network
-        // inventory unavailable and emit ZERO orphans!
         let d_empty_name_list = StubDocker {
             inner: MemoryDocker::new(),
             fail_names: false,
@@ -767,8 +730,6 @@ mod p1_b_tests {
         assert!(residue_items(&scan2c, true).is_empty());
         assert!(cleanup_plan(&scan2c, true).is_empty());
 
-        // 2d. P1-2 (Round 6): Empty-name NetworkView returned from `network_inspect` (e.g. `{}`)
-        // MUST mark network inventory unavailable instead of being silently dropped by judge_networks!
         let d_empty_view = StubDocker {
             inner: MemoryDocker::new(),
             fail_names: false,
@@ -784,8 +745,6 @@ mod p1_b_tests {
         assert!(residue_items(&scan2d, true).is_empty());
         assert!(cleanup_plan(&scan2d, true).is_empty());
 
-        // 2e. P1-2 (Round 7): Owned `kin-eg-px-live` returning `{Id, Name}` without bridge MUST
-        // populate `unavailable` and NEVER put `keglive123` or `KEGlive123` in the cleanup plan!
         let d_missing_bridge = StubDocker {
             inner: MemoryDocker::new(),
             fail_names: false,
@@ -812,9 +771,6 @@ mod p1_b_tests {
         assert!(residue_items(&scan2e, true).is_empty());
         assert!(cleanup_plan(&scan2e, true).is_empty());
 
-        // 2f. P1-2 (Round 7): List-vs-inspect identity mismatch (inspect returns a different
-        // network Name than the listed `kin-eg-px-live`) MUST populate `unavailable` and NEVER
-        // put `keglive123` or `KEGlive123` in the cleanup plan!
         struct MismatchViewDocker(MemoryDocker);
         impl DockerApi for MismatchViewDocker {
             async fn inspect(&self, name: &str) -> Result<ContainerDetails, DockerError> {
@@ -903,8 +859,6 @@ mod p1_b_tests {
         assert!(residue_items(&scan2f, true).is_empty());
         assert!(cleanup_plan(&scan2f, true).is_empty());
 
-        // 2g. P1-2: Owned per-slot `kin-<id>-net` network returning empty bridge MUST also mark
-        // `unavailable: ["network"]` so live `keglive123` bridge/chains are NOT classified as orphaned!
         let d_slot_net_no_bridge = StubDocker {
             inner: MemoryDocker::new(),
             fail_names: false,
@@ -932,7 +886,6 @@ mod p1_b_tests {
         assert!(residue_items(&scan2g, true).is_empty());
         assert!(cleanup_plan(&scan2g, true).is_empty());
 
-        // 3. Complete Docker scan with an unreferenced rundir under canonical `data/run/egress` DOES report it.
         let orphan_rundir = tmp.join("data/run/egress/px-orphan");
         std::fs::create_dir_all(&orphan_rundir).unwrap();
         let d_ok = StubDocker {

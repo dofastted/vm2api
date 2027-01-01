@@ -50,7 +50,7 @@ fn effect(code: ReasonCode) -> Option<Effect> {
         }
         PathRestored => Effect::Clear(Axis::Path),
         CapacityAvailable => Effect::Clear(Axis::Capacity),
-        Reauth => Effect::Action(UserAction::Reauth),
+        Reauth | IdentityDrift => Effect::Action(UserAction::Reauth),
         VerifyAccount => Effect::Action(UserAction::VerifyAccount),
         LocationUnsupported => Effect::Action(UserAction::ChangeLocation),
         ClientUnsupported => Effect::Action(UserAction::ChangeClient),
@@ -194,6 +194,12 @@ fn can_replace(
     }
     if previous.code == CredentialRevoked {
         return incoming.code == AccountBanned && (order == Greater || strength != Less);
+    }
+    if previous.code == IdentityDrift {
+        return matches!(incoming.code, AccountBanned | CredentialRevoked);
+    }
+    if incoming.code == IdentityDrift {
+        return true;
     }
     if previous.code == BanSuspected {
         return match incoming.code {
@@ -830,7 +836,9 @@ fn accept(
         }
     }
 
-    let (mut until_ms, confirm_deadline_ms) = if signal.code == BanSuspected {
+    let (mut until_ms, confirm_deadline_ms) = if signal.code == IdentityDrift {
+        (0, 0)
+    } else if signal.code == BanSuspected {
         let until_ms = signal
             .until_ms
             .unwrap_or_else(|| observed_at_ms.saturating_add(BAN_SUSPECT_QUARANTINE_MS))
@@ -900,8 +908,8 @@ pub fn is_long_lived_entry(
     now_ms: u64,
 ) -> bool {
     match code {
-        AccountBanned | CredentialRevoked | BanSuspected | Reauth | VerifyAccount
-        | LocationUnsupported | ClientUnsupported | AccountIneligible => true,
+        AccountBanned | CredentialRevoked | BanSuspected | Reauth | IdentityDrift
+        | VerifyAccount | LocationUnsupported | ClientUnsupported | AccountIneligible => true,
         RateLimited | QuotaExhausted | Overloaded => {
             until_ms > now_ms
                 && until_ms.saturating_sub(observed_at_ms) > LONG_LIVED_CAPACITY_THRESHOLD_MS

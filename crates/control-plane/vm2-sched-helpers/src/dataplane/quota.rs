@@ -1,13 +1,8 @@
-//! Pure numeric / time helpers that vm2-panel took from vm2-dataplane (`parse_reset_ms`,
-//! `to_percent_used`, `round8`). Reserved here for M3 so vm2-panel does not need vm2-dataplane.
-//! Bodies are byte-identical to the vm2-dataplane originals.
-
 use serde_json::Value;
 use vm2_core::jscompat_local::number::math_round;
 use vm2_core::jscompat_local::time::date_parse;
 use vm2_core::jscompat_local::value::to_number;
 
-/// quota-window.mjs:27 `parseResetMs(reset)`.
 pub fn parse_reset_ms(reset: Option<&Value>) -> f64 {
     match reset {
         None | Some(Value::Null) => f64::NAN,
@@ -45,7 +40,6 @@ pub fn parse_reset_ms(reset: Option<&Value>) -> f64 {
     }
 }
 
-/// pool/quota-window.mjs:385 `toPercentUsed(value)`.
 pub fn to_percent_used(v: Option<&Value>) -> Option<f64> {
     match v {
         None | Some(Value::Null) => return None,
@@ -67,7 +61,6 @@ pub fn to_percent_used(v: Option<&Value>) -> Option<f64> {
     })
 }
 
-/// `round8(v)`.
 pub fn round8(v: f64) -> f64 {
     let x = if v.is_nan() { 0.0 } else { v };
     math_round(x * 1e8) / 1e8

@@ -1,13 +1,9 @@
-//! `boundVmIdsOf(proxy)` / `parseBoundVmIds` (proxy-pool bindings), lifted from vm2-slot `exit.rs`.
-//! Only the pure parsing half; the bind/unbind operations stay with the slot control plane.
-
 use crate::slot::jscompat_local::json::{self as jsjson, JsObject, JsValue};
 
 pub const MAX_VMS_PER_PROXY: f64 = 5.0;
 pub const BIND_LIMIT_MIN: f64 = 1.0;
 pub const BIND_LIMIT_MAX: f64 = 32.0;
 
-/// `clampBindLimit(value, fallback)`.
 pub fn clamp_bind_limit(value: &JsValue, fallback: f64) -> f64 {
     let n = match value {
         JsValue::Number(n) => *n,
@@ -38,7 +34,6 @@ fn normalize_vm_ids(list: &[JsValue]) -> Vec<String> {
     out
 }
 
-/// `parseBoundVmIds(value)`: array, `{ids}`, JSON text, comma list or single id.
 pub fn parse_bound_vm_ids(value: Option<&JsValue>) -> Vec<String> {
     match value {
         None | Some(JsValue::Null) => Vec::new(),
@@ -71,7 +66,6 @@ fn parse_text(raw: &str) -> Vec<String> {
     normalize_vm_ids(&[JsValue::from(raw)])
 }
 
-/// `boundVmIdsOf(proxy)`.
 pub fn bound_vm_ids_of(row: &JsObject) -> Vec<String> {
     match row.get("bound_vm_ids") {
         Some(JsValue::Array(a)) if !a.is_empty() => parse_bound_vm_ids(row.get("bound_vm_ids")),

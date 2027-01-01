@@ -1,11 +1,3 @@
-//! Credential read routes of a slot (file reads only; the credential write flows are not ported
-//! here, see the route checklist):
-//!
-//! * `GET /vms/:id/oauth/credential` (panel-routes.mjs:10353) — the slot's credential as a sub2api
-//!   account export (`oauthToSub2apiExport`), admin-only by RBAC (tenants are denied by the ACL).
-//! * `GET /vms/:id/oauth/setup-token-session` (:10183, claude-setup-token.mjs:150) — the live
-//!   official setup-token login, if one is running.
-
 use super::js::truthy;
 use super::list::{service, unavailable};
 use crate::handlers::RequestMeta;
@@ -30,7 +22,6 @@ fn project_root(state: &PanelState) -> Option<PathBuf> {
     Some(PathBuf::from(lc.deps.store.project_root()))
 }
 
-/// `readWorkerCredentialFile(homeDir)` (the panel's own slot directory).
 fn read_cred(project: &Path, id: &str) -> Option<Value> {
     if !vm2_slot::vm_file::is_valid_vm_id(id) {
         return None;
@@ -39,7 +30,6 @@ fn read_cred(project: &Path, id: &str) -> Option<Value> {
     vm2_oauth::credfile::read_worker_credential_file(&home)
 }
 
-/// `GET /api/panel/vms/:id/oauth/credential`.
 pub async fn oauth_credential(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -63,7 +53,6 @@ pub async fn oauth_credential(
             .iter()
             .any(|k| truthy(c.get(*k)))
     });
-    // `{ ...vm, email, account_uuid, org_uuid, max_concurrency }` with the `claude` fallbacks.
     let mut input = vm.as_object().cloned().unwrap_or_default();
     let pick = |a: &str, b: &[&str]| {
         vm.get(a)
@@ -118,7 +107,6 @@ fn read_json(p: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(p).ok()?).ok()
 }
 
-/// `readPidFile` + `pidAlive` (`process.kill(pid, 0)`; EPERM throws there, so it is "not alive").
 fn pid_alive(file: &Path) -> bool {
     let Some(pid) = std::fs::read_to_string(file)
         .ok()
@@ -131,7 +119,6 @@ fn pid_alive(file: &Path) -> bool {
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
-/// `GET /api/panel/vms/:id/oauth/setup-token-session`.
 pub async fn setup_token_session(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -156,7 +143,6 @@ pub async fn setup_token_session(
     let Some(status) = read_json(&dir.join("status.json")) else {
         return inactive();
     };
-    // Node `pidAlive(process.kill(pid, 0))`: EPERM throws there, so only a signalable pid counts.
     let alive = pid_alive(&dir.join("pty.pid"));
     let expires = super::js::number(status.get("expires_at"));
     let expired = expires.is_finite() && expires != 0.0 && ((svc.clock)() as f64) > expires;

@@ -10,6 +10,7 @@ import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Main } from '@/components/layout/main'
 import { QueryGate } from '@/components/query-gate'
+import { QuotaReminder } from '@/features/keys/quota-reconciliation'
 import { GeminiListNotice } from '@/features/vm/gemini-list-notice'
 import { VmListSkeleton } from '@/features/vm/list-skeleton'
 import { useVmSlots } from '@/features/vm/use-vm-slots'
@@ -46,7 +47,6 @@ import { SlotStage } from './slot-stage'
 import { todoLists, waitingLine } from './todo-model'
 import type { OpenedSlot } from './vm-sheet'
 
-/** 「等待恢复」先列这么多台，其余点开再看。 */
 const WAITING_SHOWN = 4
 
 function TodoRow({
@@ -189,7 +189,6 @@ function PlatformQuota({
   )
 }
 
-/** 手机首页：先列要人处理的机器和该点的按钮，再看多久恢复、还剩多少、花了多少。 */
 export function TodoPage() {
   const now = useNow()
   const navigate = useNavigate()
@@ -260,6 +259,7 @@ export function TodoPage() {
             needsMaintenance={Boolean(data.geminiNeedsMaintenance)}
           />
         </header>
+        {isAdmin && <QuotaReminder />}
         <SlotStage
           data={data}
           dialogs={dialogs}

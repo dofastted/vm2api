@@ -280,7 +280,6 @@ describe('SIWC 槽的标识', () => {
     expect(vmHasAccount(empty)).toBe(false)
     expect(slotUnboundLabel({ siwc: signedIn.siwc })).toBe('未绑定邮箱')
     expect(availabilityStateOf(signedIn)).toBe('unavailable')
-    // 后端判定字段再乐观，也不能显示成可用。
     expect(
       availabilityStateOf({ ...signedIn, availability_state: 'available' })
     ).toBe('unavailable')
@@ -443,21 +442,18 @@ describe('SIWC 批量从零建槽与逐槽选代理', () => {
       new Set(['px-a', 'px-b'])
     )
 
-    // 未改选直接重试：沿用 px-full。
     await retrySiwcNewRow(client, after[0], 'vm2api')
     expect(useSiwcBatch.getState().newRows[0]).toMatchObject({
       status: 'failed',
       proxyId: 'px-full',
     })
 
-    // 改选 px-a 后重试成功建槽并生成链接。
     setSiwcRowProxyChoice(after[0].key, 'px-a')
     await retrySiwcNewRow(client, useSiwcBatch.getState().newRows[0], 'vm2api')
     const retried = useSiwcBatch.getState().newRows[0]
     expect(retried.status).toBe('waiting')
     expect(retried.vmId).toBe('vm-new-3')
 
-    // 提交回调给其中一台，再清理剩余空槽：已上号的不删，未上号的删掉。
     const cb = `http://127.0.0.1:1455/auth/callback?code=c1&state=${after[1].link!.state}&client_id=app_1`
     await submitAllSiwcCallbacks(client, cb, NOW)
     expect(useSiwcBatch.getState().newRows[1].status).toBe('done')
@@ -542,7 +538,6 @@ describe('SIWC 一次性风险提示门禁与接口对接', () => {
     expect(singleHtml).not.toContain('撤回同意')
     expect(singleHtml).not.toContain('重新阅读')
 
-    // 状态栏为纯只读入口，不含撤回同意按钮。
     const barHtml = render(<SiwcTermsStatusBar state={olderAccepted} />)
     expect(barHtml).toContain('查看风险提示')
     expect(barHtml).not.toContain('撤回同意')

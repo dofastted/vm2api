@@ -7,7 +7,6 @@ import {
   proxyIsInvalid,
 } from '@/features/proxies/proxy-sort'
 
-/** 高延迟阈值。超过就用警告黄，即使探测状态仍是 ok。 */
 export const PROXY_LATENCY_WARN_MS = 300
 
 export type ProxyFieldTone = 'ok' | 'caution' | 'danger' | 'none'
@@ -22,7 +21,6 @@ export function proxyLatencyTone(proxy: VmProxySnap): ProxyFieldTone {
   return 'none'
 }
 
-/** 槽位上的代理底色：有票无代理是 fail closed，不是「直连」。 */
 export function vmProxyTone(
   vm: Pick<Vm, 'has_token' | 'proxy' | 'proxy_id'>
 ): ProxyFieldTone {
@@ -58,10 +56,6 @@ export function proxySurfaceClass(tone: ProxyFieldTone): string {
   }
 }
 
-/**
- * 健康档 → 图形色（槽位格、分段条）。用 solid 变体：非文本图形 3:1 即可。
- * 未测走中性灰，禁用也走灰 —— 它们不是故障，不该占红色。
- */
 export const PROXY_HEALTH_SOLID: Record<ProxyHealthKey, string> = {
   ok: 'var(--status-ok-solid)',
   unknown: 'color-mix(in oklch, var(--status-none) 70%, transparent)',
@@ -78,7 +72,6 @@ const HEALTH_MARK: Record<ProxyHealthKey, string> = {
   off: 'off',
 }
 
-/** StatusMark 的形状编码：未测是虚线环，禁用是方块，不和故障混成一档。 */
 export function proxyStatusTone(proxy: VmProxySnap): StatusTone {
   const key = proxyHealthKey(proxy)
   return {
@@ -91,7 +84,6 @@ export function proxyStatusTone(proxy: VmProxySnap): StatusTone {
   }
 }
 
-/** 延迟信号格数：≤150ms 三格，≤告警阈值两格，更慢一格，失效或未测零格。 */
 export function proxySignalBars(proxy: VmProxySnap): number {
   if (proxyIsInvalid(proxy) || proxy.latency_ms == null) return 0
   if (proxy.latency_ms <= 150) return 3

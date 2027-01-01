@@ -1,20 +1,4 @@
-//! Host-global virtio-vsock guest CID leases (`CID 1000..=65535`) for
-//! custom-erofs KVM runners — port of `vm/kvm-vsock-cid.mjs` (2.0.148.2).
-//! Production runs legacy 9p (no vsock), so nothing calls this today; it is
-//! kept so a custom-erofs slot gets the same leases Node would hand out.
-//!
-//! Same file and lock as Node, so both control planes can share a host during
-//! the rollback window: `data/run/vsock-cids.json` (`JSON.stringify(table,
-//! null, 2) + "\n"`, `{schema_version: 1, next_cid, leases: {<vm>: {vm_id,
-//! cid, owner_pid, allocated_at, updated_at}}}`, 0600, temp file + fsync +
-//! rename) under `vsock-cids.json.lock` (`O_CREAT|O_EXCL`, content
-//! `<pid>\n<ms>\n`, 200 attempts 5 ms apart, a lock older than 30 s is broken).
-//! A CID is never recycled while its owner PID may be alive; a lease without
-//! an owner PID is kept.
-//!
-//! Every function returns the object Node returns (key order and the
-//! `undefined`-means-absent keys included) as a [`CidOutcome`]; what Node
-//! throws is a [`CidError`].
+//! Never recycle a CID while its owner PID may be alive; keep leases without an owner PID.
 
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -29,7 +13,6 @@ pub const VSOCK_CID_MAX: i64 = 65_535;
 const LOCK_STALE_MS: i64 = 30_000;
 const LOCK_RETRY_ATTEMPTS: u32 = 200;
 
-/// What Node throws.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct CidError(pub String);
@@ -40,7 +23,6 @@ impl From<std::io::Error> for CidError {
     }
 }
 
-/// The object a call resolves to.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CidOutcome(pub JsObject);
 
@@ -66,7 +48,6 @@ impl CidOutcome {
     }
 }
 
-/// `defaultVsockLeaseFile(projectRoot)`: `<project>/data/run/vsock-cids.json`.
 pub fn default_vsock_lease_file(project_root: &Path) -> PathBuf {
     project_root
         .join("data")
@@ -74,7 +55,6 @@ pub fn default_vsock_lease_file(project_root: &Path) -> PathBuf {
         .join("vsock-cids.json")
 }
 
-/// `defaultIsPidAlive(pid)`: `kill(pid, 0)` succeeds or fails with `EPERM`.
 pub fn default_is_pid_alive(pid: &JsValue) -> bool {
     let Some(n) = int_of(pid) else {
         return false;
@@ -87,7 +67,6 @@ pub fn default_is_pid_alive(pid: &JsValue) -> bool {
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-/// `Number.isInteger(v)` → the integer.
 fn int_of(v: &JsValue) -> Option<i64> {
     match v {
         JsValue::Number(n) if n.is_finite() && n.fract() == 0.0 && n.abs() < 9.0e15 => {
@@ -97,7 +76,6 @@ fn int_of(v: &JsValue) -> Option<i64> {
     }
 }
 
-/// `Number(v)` for the scalar inputs these functions take.
 fn js_number(v: &JsValue) -> f64 {
     match v {
         JsValue::Null => 0.0,
@@ -118,13 +96,11 @@ fn put(o: &mut JsObject, key: &str, v: Option<&JsValue>) {
     }
 }
 
-/// `String(v)` of a lease field inside a message (`undefined` when absent).
 fn text(v: Option<&JsValue>) -> String {
     v.map(JsValue::to_js_string)
         .unwrap_or_else(|| "undefined".into())
 }
 
-/// `normalizeOwnerPid(ownerPid)`.
 fn normalize_owner_pid(owner_pid: Option<&JsValue>) -> Result<Option<i64>, CidError> {
     match owner_pid {
         None | Some(JsValue::Null) => Ok(None),
@@ -144,7 +120,6 @@ fn vm_id_of(vm_id: &str) -> String {
     js_trim(vm_id).to_string()
 }
 
-/// `{ schema_version: 1, next_cid, leases }` as read (unknown top-level keys dropped, like Node).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LeaseTable {
     pub next_cid: i64,
@@ -162,12 +137,10 @@ impl LeaseTable {
     }
 }
 
-/// The lease table file plus the clock and PID probe the functions use.
 pub struct CidLeases<'a> {
     pub file: PathBuf,
     pub clock: &'a dyn Clock,
     pub is_pid_alive: &'a (dyn Fn(&JsValue) -> bool + Sync),
-    /// Pid written into the lock file (`process.pid`).
     pub lock_pid: u32,
 }
 
@@ -189,13 +162,11 @@ impl<'a> CidLeases<'a> {
         v.is_some_and(|v| (self.is_pid_alive)(v))
     }
 
-    /// `isLeaseConfirmedExited(lease, isPidAlive)`: not an object → exited; no owner → kept.
     fn confirmed_exited(&self, lease: &JsValue) -> bool {
         match lease {
             JsValue::Object(o) => {
                 !is_nullish(o.get("owner_pid")) && !self.alive(o.get("owner_pid"))
             }
-            // An array is an object without `owner_pid`.
             JsValue::Array(_) => false,
             _ => true,
         }
@@ -205,7 +176,6 @@ impl<'a> CidLeases<'a> {
         iso_from_ms(self.clock.now_ms())
     }
 
-    /// `withExclusiveLock(leaseFile, fn)`.
     fn locked<T>(&self, f: impl FnOnce() -> Result<T, CidError>) -> Result<T, CidError> {
         let dir = self.file.parent().unwrap_or(Path::new("."));
         if !dir.exists() {
@@ -255,7 +225,6 @@ impl<'a> CidLeases<'a> {
         out
     }
 
-    /// `readLeaseTable(leaseFile)`.
     pub fn read_table(&self) -> LeaseTable {
         let fallback = LeaseTable {
             next_cid: VSOCK_CID_MIN,
@@ -280,7 +249,6 @@ impl<'a> CidLeases<'a> {
         }
     }
 
-    /// `writeLeaseTableAtomic(leaseFile, table)`.
     fn write_table(&self, table: &LeaseTable) -> Result<(), CidError> {
         let dir = self.file.parent().unwrap_or(Path::new("."));
         let base = self
@@ -310,7 +278,6 @@ impl<'a> CidLeases<'a> {
         Ok(())
     }
 
-    /// `allocateCid(vmId, { ownerPid })`.
     pub fn allocate(
         &self,
         vm_id: &str,
@@ -429,7 +396,6 @@ impl<'a> CidLeases<'a> {
         })
     }
 
-    /// `releaseCid(vmId, { verifyExited })`.
     pub fn release(&self, vm_id: &str, verify_exited: bool) -> Result<CidOutcome, CidError> {
         let id = vm_id_of(vm_id);
         if id.is_empty() {

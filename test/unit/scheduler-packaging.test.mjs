@@ -387,7 +387,7 @@ test('findVerifiedPass reuses only complete same-repo successes and rejects fail
   )
 })
 
-test('dev push cache-warming jobs share rolling workspace cache keys, skip non-Rust pushes, and stay out of ci.needs', () => {
+test('Rust jobs share rolling caches and keep cache warming and the PR quick check outside ci.needs', () => {
   const ciYml = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/test.yml'), 'utf8')
   const extractJob = (jobId) => {
     const re = new RegExp(`^  ${jobId}:\\n([\\s\\S]*?)(?=^  [a-z0-9-]+:\\n|(?![\\s\\S]))`, 'm')
@@ -400,6 +400,7 @@ test('dev push cache-warming jobs share rolling workspace cache keys, skip non-R
   const needsLine = ciJob.match(/^\s+needs:\s*\[([^\]]+)\]/m)
   assert.ok(needsLine, 'ci job should declare needs')
   const ciNeeds = needsLine[1].split(',').map((s) => s.trim())
+  assert.ok(!ciNeeds.includes('closed-loop-quick'), 'ci must not wait for the advisory quick check')
   assert.ok(!ciNeeds.includes('rust-cache-warm-test'), 'ci.needs must not include rust-cache-warm-test')
   assert.ok(!ciNeeds.includes('rust-cache-warm-lint'), 'ci.needs must not include rust-cache-warm-lint')
 
@@ -407,6 +408,21 @@ test('dev push cache-warming jobs share rolling workspace cache keys, skip non-R
   const rustTest = extractJob('rust-test')
   const rustQuota = extractJob('rust-test-quota')
   const rustGateway = extractJob('rust-gateway')
+  const quick = extractJob('closed-loop-quick')
+  assert.match(quick, /github\.event_name == 'pull_request'/)
+  assert.match(quick, /needs: \[changes, rust-gateway\]/)
+  assert.match(quick, /^    continue-on-error: true$/m)
+  assert.match(quick, /^    permissions: \{\}$/m)
+  assert.doesNotMatch(quick, /cargo |secrets\.|github\.token|actions\/checkout/)
+  assert.match(quick, /artifact-ids: \$\{\{ needs\.rust-gateway\.outputs\.quick_input \}\}/)
+  assert.match(quick, /ci_report\.py/)
+  assert.match(quick, /path: closed-loop-quick\.json/)
+  assert.match(rustGateway, /id: quick_input\n +if: github\.event_name == 'pull_request'\n +continue-on-error: true/)
+  assert.match(
+    rustGateway,
+    /test -x target\/debug\/kin-gateway[\s\S]*?id: quick_input[\s\S]*?target\/debug\/kin-gateway/,
+  )
+  assert.match(extractJob('changes'), /closed-loop-quick.*skipped/)
   const rustRelease = extractJob('rust-release')
   const warmTest = extractJob('rust-cache-warm-test')
   const warmLint = extractJob('rust-cache-warm-lint')

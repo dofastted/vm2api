@@ -31,6 +31,14 @@ pub fn is_count_tokens_enabled(routing_raw: &Value) -> bool {
         != Some(false)
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TokenEstimatorFamily {
+    #[default]
+    Claude,
+    OpenAi,
+    Gemini,
+}
+
 #[inline]
 fn is_cjk_char(ch: char) -> bool {
     let cp = ch as u32;
@@ -38,39 +46,236 @@ fn is_cjk_char(ch: char) -> bool {
         || (0xAC00..=0xD7AF).contains(&cp)
         || (0xF900..=0xFAFF).contains(&cp)
         || (0xFE30..=0xFE4F).contains(&cp)
+        || (0xFF00..=0xFFEF).contains(&cp)
         || (0x20000..=0x2FA1F).contains(&cp)
 }
 
-pub fn estimate_calibrated_text_tokens(text: &str) -> u64 {
+pub fn estimate_bpe_text_tokens(text: &str, family: TokenEstimatorFamily) -> u64 {
     if text.is_empty() {
         return 0;
     }
-    let mut cjk = 0u64;
-    let mut non_cjk = 0u64;
-    for ch in text.chars() {
-        if is_cjk_char(ch) {
-            cjk += 1;
-        } else {
-            non_cjk += 1;
+    let (cjk_w, u4_w): (u64, u64) = match family {
+        TokenEstimatorFamily::OpenAi => (80, 140),
+        TokenEstimatorFamily::Claude => (120, 220),
+        TokenEstimatorFamily::Gemini => (100, 180),
+    };
+    let mut total: u64 = 0;
+    let mut in_alpha = false;
+    let mut alpha_len: usize = 0;
+    let mut digit_len: usize = 0;
+    let mut prev_is_lower = false;
+    let mut punct_run: usize = 0;
+
+    if text.is_ascii() {
+        let mut prev: u8 = 0;
+        let mut run: usize = 0;
+        for &b in text.as_bytes() {
+            if b == prev {
+                run += 1;
+            } else {
+                run = 1;
+            }
+            if b.is_ascii_alphabetic() {
+                digit_len = 0;
+                punct_run = 0;
+                let is_upper = b.is_ascii_uppercase();
+                if !in_alpha {
+                    total = total.saturating_add(if prev == b'\'' { 20 } else { 100 });
+                    in_alpha = true;
+                    alpha_len = 1;
+                } else if prev_is_lower && is_upper {
+                    total = total.saturating_add(90);
+                    alpha_len = 1;
+                } else {
+                    alpha_len += 1;
+                    if alpha_len > 11 {
+                        total = total.saturating_add(14);
+                    }
+                }
+                prev_is_lower = b.is_ascii_lowercase();
+            } else if b.is_ascii_digit() {
+                in_alpha = false;
+                alpha_len = 0;
+                prev_is_lower = false;
+                punct_run = 0;
+                digit_len += 1;
+                if digit_len % 3 == 1 {
+                    total = total.saturating_add(100);
+                }
+            } else {
+                in_alpha = false;
+                alpha_len = 0;
+                digit_len = 0;
+                prev_is_lower = false;
+                if b == b' ' {
+                    punct_run = 0;
+                    if run > 1 {
+                        total = total.saturating_add(if run <= 4 { 6 } else { 2 });
+                    }
+                } else if matches!(b, b'\n' | b'\r' | b'\t') {
+                    punct_run = 0;
+                    total = total.saturating_add(if run == 1 {
+                        60
+                    } else if run <= 4 {
+                        15
+                    } else {
+                        5
+                    });
+                } else {
+                    punct_run += 1;
+                    total = total.saturating_add(if run > 1 {
+                        if run <= 4 { 12 } else { 2 }
+                    } else if punct_run == 1 {
+                        65
+                    } else {
+                        25
+                    });
+                }
+            }
+            prev = b;
+        }
+    } else {
+        let mut prev_ch: char = '\0';
+        let mut run: usize = 0;
+        for ch in text.chars() {
+            if ch == prev_ch {
+                run += 1;
+            } else {
+                run = 1;
+            }
+            if ch.is_ascii() {
+                let b = ch as u8;
+                if b.is_ascii_alphabetic() {
+                    digit_len = 0;
+                    punct_run = 0;
+                    let is_upper = b.is_ascii_uppercase();
+                    if !in_alpha {
+                        total = total.saturating_add(if prev_ch == '\'' { 20 } else { 100 });
+                        in_alpha = true;
+                        alpha_len = 1;
+                    } else if prev_is_lower && is_upper {
+                        total = total.saturating_add(90);
+                        alpha_len = 1;
+                    } else {
+                        alpha_len += 1;
+                        if alpha_len > 11 {
+                            total = total.saturating_add(14);
+                        }
+                    }
+                    prev_is_lower = b.is_ascii_lowercase();
+                } else if b.is_ascii_digit() {
+                    in_alpha = false;
+                    alpha_len = 0;
+                    prev_is_lower = false;
+                    punct_run = 0;
+                    digit_len += 1;
+                    if digit_len % 3 == 1 {
+                        total = total.saturating_add(100);
+                    }
+                } else {
+                    in_alpha = false;
+                    alpha_len = 0;
+                    digit_len = 0;
+                    prev_is_lower = false;
+                    if b == b' ' {
+                        punct_run = 0;
+                        if run > 1 {
+                            total = total.saturating_add(if run <= 4 { 6 } else { 2 });
+                        }
+                    } else if matches!(b, b'\n' | b'\r' | b'\t') {
+                        punct_run = 0;
+                        total = total.saturating_add(if run == 1 {
+                            60
+                        } else if run <= 4 {
+                            15
+                        } else {
+                            5
+                        });
+                    } else {
+                        punct_run += 1;
+                        total = total.saturating_add(if run > 1 {
+                            if run <= 4 { 12 } else { 2 }
+                        } else if punct_run == 1 {
+                            65
+                        } else {
+                            25
+                        });
+                    }
+                }
+            } else {
+                digit_len = 0;
+                prev_is_lower = false;
+                punct_run = 0;
+                if is_cjk_char(ch) {
+                    in_alpha = false;
+                    alpha_len = 0;
+                    total = total.saturating_add(cjk_w);
+                } else if ch.is_alphabetic() {
+                    if !in_alpha {
+                        total = total.saturating_add(100);
+                        in_alpha = true;
+                        alpha_len = 1;
+                    } else {
+                        alpha_len += 1;
+                        if alpha_len > 6 {
+                            total = total.saturating_add(20);
+                        }
+                    }
+                } else {
+                    in_alpha = false;
+                    alpha_len = 0;
+                    if ch.is_whitespace() {
+                        if run > 1 {
+                            total = total.saturating_add(4);
+                        }
+                    } else if ch.len_utf8() >= 4 {
+                        total = total.saturating_add(u4_w);
+                    } else {
+                        total = total.saturating_add(if run == 1 { 70 } else { 10 });
+                    }
+                }
+            }
+            prev_ch = ch;
         }
     }
-    ((cjk as f64) * 1.5 + (non_cjk as f64) / 3.5).ceil() as u64
+
+    total.div_ceil(100)
+}
+
+pub fn estimate_calibrated_text_tokens(text: &str) -> u64 {
+    estimate_bpe_text_tokens(text, TokenEstimatorFamily::Claude)
 }
 
 pub fn estimate_calibrated_flat_input_tokens(req: &NormalizedFlatRequest, is_gemini: bool) -> u64 {
-    let media_tokens: u64 = if is_gemini { 258 } else { 1_600 };
+    let family = if is_gemini {
+        TokenEstimatorFamily::Gemini
+    } else {
+        TokenEstimatorFamily::Claude
+    };
+    estimate_calibrated_flat_input_tokens_for_family(req, family)
+}
+
+pub fn estimate_calibrated_flat_input_tokens_for_family(
+    req: &NormalizedFlatRequest,
+    family: TokenEstimatorFamily,
+) -> u64 {
+    let media_tokens: u64 = if family == TokenEstimatorFamily::Gemini {
+        258
+    } else {
+        1_600
+    };
     let mut total = 0u64;
 
     for d in &req.directives {
         if !d.text.trim().is_empty() {
-            total = total.saturating_add(estimate_calibrated_text_tokens(&d.text) + 4);
+            total = total.saturating_add(estimate_bpe_text_tokens(&d.text, family) + 4);
         }
     }
 
     for it in &req.items {
         total = total.saturating_add(4);
         let block_tokens = match &it.block {
-            FlatBlock::Text { text, .. } => estimate_calibrated_text_tokens(text),
+            FlatBlock::Text { text, .. } => estimate_bpe_text_tokens(text, family),
             FlatBlock::Thinking {
                 text: None,
                 sealed:
@@ -93,7 +298,6 @@ pub fn estimate_calibrated_flat_input_tokens(req: &NormalizedFlatRequest, is_gem
                 )
             ) =>
             {
-                // Only count visible output fields, never serialized media or sealed metadata.
                 let output = &payload["output"];
                 let parts = output
                     .as_array()
@@ -102,29 +306,29 @@ pub fn estimate_calibrated_flat_input_tokens(req: &NormalizedFlatRequest, is_gem
                     .iter()
                     .map(|part| {
                         if let Some(text) = part.as_str() {
-                            return estimate_calibrated_text_tokens(text);
+                            return estimate_bpe_text_tokens(text, family);
                         }
                         ["text", "stdout", "stderr"]
                             .iter()
                             .filter_map(|key| part.get(*key).and_then(Value::as_str))
-                            .map(estimate_calibrated_text_tokens)
+                            .map(|s| estimate_bpe_text_tokens(s, family))
                             .sum::<u64>()
                     })
                     .sum()
             }
-            FlatBlock::Thinking { text, .. } => {
-                text.as_deref().map_or(0, estimate_calibrated_text_tokens)
-            }
+            FlatBlock::Thinking { text, .. } => text
+                .as_deref()
+                .map_or(0, |t| estimate_bpe_text_tokens(t, family)),
             FlatBlock::ToolCall {
                 name, args_json, ..
-            } => estimate_calibrated_text_tokens(name)
-                .saturating_add(estimate_calibrated_text_tokens(args_json))
+            } => estimate_bpe_text_tokens(name, family)
+                .saturating_add(estimate_bpe_text_tokens(args_json, family))
                 .saturating_add(16),
             FlatBlock::ToolResult {
                 output_text,
                 attachments,
                 ..
-            } => estimate_calibrated_text_tokens(output_text)
+            } => estimate_bpe_text_tokens(output_text, family)
                 .saturating_add((attachments.len() as u64).saturating_mul(media_tokens))
                 .saturating_add(12),
             FlatBlock::Media(_) => media_tokens,
@@ -136,13 +340,16 @@ pub fn estimate_calibrated_flat_input_tokens(req: &NormalizedFlatRequest, is_gem
     if !req.tools.is_empty() {
         total = total.saturating_add(16);
         for t in &req.tools {
-            let tool_tok = estimate_calibrated_text_tokens(&t.name)
+            let tool_tok = estimate_bpe_text_tokens(&t.name, family)
                 .saturating_add(
                     t.description
                         .as_deref()
-                        .map_or(0, estimate_calibrated_text_tokens),
+                        .map_or(0, |d| estimate_bpe_text_tokens(d, family)),
                 )
-                .saturating_add(estimate_calibrated_text_tokens(&t.input_schema.to_string()))
+                .saturating_add(estimate_bpe_text_tokens(
+                    &t.input_schema.to_string(),
+                    family,
+                ))
                 .saturating_add(16);
             total = total.saturating_add(tool_tok);
         }
@@ -246,8 +453,16 @@ mod tests {
     fn calibrated_text_estimator_handles_cjk_and_ascii_accurately() {
         assert_eq!(estimate_calibrated_text_tokens(""), 0);
         assert_eq!(estimate_calibrated_text_tokens("hi"), 1);
-        assert_eq!(estimate_calibrated_text_tokens("你好世界"), 6);
-        assert_eq!(estimate_calibrated_text_tokens("你好hello"), 5);
+        assert_eq!(estimate_calibrated_text_tokens("你好世界"), 5);
+        assert_eq!(estimate_calibrated_text_tokens("你好hello"), 4);
+        assert!(
+            estimate_bpe_text_tokens("    ".repeat(500).as_str(), TokenEstimatorFamily::OpenAi)
+                < 100
+        );
+        assert_eq!(
+            estimate_bpe_text_tokens("123456789", TokenEstimatorFamily::OpenAi),
+            3
+        );
     }
 
     #[test]

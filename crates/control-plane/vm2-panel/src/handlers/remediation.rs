@@ -1,6 +1,3 @@
-//! Remediation recovery endpoint (`POST /api/panel/remediation/recover`, also delegated from
-//! `POST /api/integration/v1/remediation/recover`).
-
 use crate::auth::AuthContext;
 use crate::response::{json, make_error_body};
 use crate::routes::spec::Method;
@@ -27,9 +24,6 @@ pub struct RemediationRecoverRequest {
     pub force_unban: Option<bool>,
 }
 
-/// Host-provided hook that performs full account/environment recovery (resolving remediation
-/// records, clearing `scheduler_credential_health_states`, notifying `SchedulerEngine`,
-/// re-enabling the account/env, and enqueuing `account.recovered` into `afo_sync_outbox`).
 #[async_trait]
 pub trait RemediationRecoveryHook: Send + Sync {
     async fn recover(

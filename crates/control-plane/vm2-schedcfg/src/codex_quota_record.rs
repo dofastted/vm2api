@@ -1,19 +1,3 @@
-//! The persisted shape of a Codex quota reading (vm.json `codex.extra` + `codex.credits`, a
-//! `codex_slot_runtime` row's `extra` + `credits`) read into and written back from the one merge
-//! rule, [`scheduler_proto::codex_quota`]. Every writer of those records goes through
-//! [`merge_codex_reading`]; the restart / promotion seed reads them with [`codex_reading_fields`].
-//!
-//! Stored layout written by the merge (window by length, each with its own time):
-//! - `codex_primary_*` and `codex_secondary_*` carry explicit
-//!   `codex_<role>_window_minutes`; the normalized `codex_5h_*` / `codex_7d_*` copies;
-//! - `codex_5h_sampled_at` / `codex_7d_sampled_at`: each window's own sample time (epoch ms);
-//! - `codex_usage_updated_at`: the newest window time (what Node and the usage view read);
-//! - `codex_quota_account`: the account key (`account_session_key`) the windows belong to;
-//! - credits: `fetched_at` clamped to the writer's clock;
-//! - every field's producer high-water mark ([`future_key`]: `codex_credits_future`,
-//!   `codex_5h_future`, `codex_7d_reset_future`, …) so a replay of an earlier future stamp
-//!   neither wins again nor extends the credits TTL.
-
 use crate::codex::{CodexWindowReading, codex_window_id_from_minutes, codex_window_reading};
 use crate::js::opt_num;
 use scheduler_proto::codex_quota::{
@@ -23,18 +7,15 @@ use scheduler_proto::codex_quota::{
 use serde_json::{Map, Value, json};
 use vm2_core::jscompat_local::time::iso_millis;
 
-/// The extra key holding the account key of the stored windows.
 pub const ACCOUNT_KEY: &str = "codex_quota_account";
 pub const CREDITS_FUTURE_KEY: &str = "codex_credits_future";
 
-/// A weekly-only probe retires two independently ordered fields. Keep each clock until
-/// that field is observed again, including across a restart with one stale replica.
+/// Keep both 5h cleared clocks until re-observed so a stale replica cannot resurrect retired fields.
 pub const CLEARED_5H: [(QuotaField, &str); 2] = [
     (QuotaField::Window5h, "codex_5h_cleared_at"),
     (QuotaField::Reset5h, "codex_5h_reset_cleared_at"),
 ];
 
-/// The extra key holding a field's producer high-water mark.
 pub fn future_key(f: QuotaField) -> String {
     match f {
         QuotaField::Credits => CREDITS_FUTURE_KEY.to_owned(),
@@ -42,12 +23,8 @@ pub fn future_key(f: QuotaField) -> String {
         QuotaField::Window5h | QuotaField::Window7d => format!("codex_{}_future", f.id()),
     }
 }
-/// The runtime-row extra key naming the account a refresh error belongs to (written next to the
-/// error by `codex_slot_runtime::set_refresh_error`).
 pub const REFRESH_ERROR_ACCOUNT_KEY: &str = "codex_refresh_error_account";
 
-/// Whether the runtime row's refresh error is the slot owner's. An error recorded with its
-/// account shows only to that account; a legacy error without one follows the row's metadata.
 pub fn refresh_error_owned(
     owner: Option<&str>,
     extra: Option<&Value>,
@@ -62,7 +39,6 @@ pub fn refresh_error_owned(
     }
 }
 
-/// A stored or incoming field value: a window reading, or the credits object.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FieldValue {
     Window(CodexWindowReading),
@@ -70,7 +46,6 @@ pub enum FieldValue {
     Credits(Value),
 }
 
-/// The fields of one persisted reading (`extra`, `credits`).
 pub fn codex_reading_fields(
     extra: Option<&Value>,
     credits: Option<&Value>,
@@ -147,7 +122,6 @@ pub fn codex_reading_fields(
     out
 }
 
-/// Whether `extra` files a window of a length other than 5h / 7d under a role.
 pub fn has_custom_window(extra: &Map<String, Value>) -> bool {
     ["primary", "secondary"]
         .iter()
@@ -162,7 +136,6 @@ fn custom_role(extra: &Map<String, Value>, role: &str) -> bool {
         .is_some_and(|id| id != "5h" && id != "7d")
 }
 
-/// Preserve the upstream role layout when a complete pair explicitly reports 7d first.
 pub fn weekly_first(extra: &Map<String, Value>) -> bool {
     extra
         .get("codex_primary_window_minutes")
@@ -174,8 +147,6 @@ pub fn weekly_first(extra: &Map<String, Value>) -> bool {
             == QuotaField::Window5h.window_minutes()
 }
 
-/// A key of the window data the merge rewrites (role or normalized window fields, a window's own
-/// sample time, the reading time, the account). Other `codex_*` keys of a patch overlay as is.
 pub fn is_window_key(k: &str) -> bool {
     let window = [
         "codex_primary_",
@@ -204,22 +175,14 @@ pub fn is_window_key(k: &str) -> bool {
         || k == ROW_REVISION_KEY
 }
 
-/// The result of merging one incoming reading onto a stored one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MergedReading {
     pub extra: Map<String, Value>,
     pub credits: Option<Value>,
-    /// Which utilization, credits and reset fields the incoming reading replaced.
     pub applied: Applied,
-    /// A field's producer high-water mark moved (see [`write_future_clocks`]).
     pub future_clock_changed: bool,
 }
 
-/// Merge an incoming reading (`patch` in the role-keyed shape the probe parser and the passive
-/// parser write, `credits` the incoming credits object or `None`) onto the stored `held_extra` /
-/// `held_credits`, under the one rule. `account` is the slot's account key; `now_ms` the writer's
-/// clock. Keys of the patch that are not window data (`codex_limited_until`, the reached type, …)
-/// overlay as before.
 pub fn merge_codex_reading(
     held_extra: Option<&Value>,
     held_credits: Option<&Value>,
@@ -233,8 +196,7 @@ pub fn merge_codex_reading(
     let patch_value = Value::Object(patch.clone());
     let mut incoming = codex_reading_fields(Some(&patch_value), credits);
     incoming.account = account.filter(|a| !a.is_empty()).map(str::to_owned);
-    // A pre-marker disk reading has no owner. Assigning the slot's current ID to it
-    // would also assign that account every field missing from its first probe.
+    // Do not assign the current account ID to an unowned legacy disk reading.
     let switched = incoming.account.is_some() && held.account != incoming.account;
     let held = if switched {
         QuotaFields::default()
@@ -263,8 +225,7 @@ pub fn merge_codex_reading(
             extra.insert(k.clone(), v.clone());
         }
     }
-    // A third window can occupy one of the two upstream roles. Keep that role for
-    // compatibility, but never overlay its sibling or the normalized standard fields.
+    // Preserve a custom third window role without overlaying its sibling or normalized standard fields.
     let reversed = weekly_first(patch)
         || (custom_role(patch, "primary")
             && patch
@@ -407,7 +368,6 @@ pub(crate) fn write_windows(
     }
 }
 
-/// Store each field's producer high-water mark (a field without one keeps no key).
 pub fn write_future_clocks(extra: &mut Map<String, Value>, future: &[Option<FutureClamp>; 5]) {
     for (f, clock) in QuotaField::ALL.into_iter().zip(future) {
         match clock {
@@ -417,8 +377,7 @@ pub fn write_future_clocks(extra: &mut Map<String, Value>, future: &[Option<Futu
     }
 }
 
-/// Copy only the high-water marks of a merge that applied no field: the incoming reading lost,
-/// but its later producer stamp still orders the next replay.
+/// Keep advancing producer high-water marks even on a losing merge to order later replays.
 pub fn copy_future_clocks(extra: &mut Map<String, Value>, merged: &Map<String, Value>) {
     for f in QuotaField::ALL {
         let key = future_key(f);
@@ -429,8 +388,7 @@ pub fn copy_future_clocks(extra: &mut Map<String, Value>, merged: &Map<String, V
     }
 }
 
-/// Legacy slots may only have a usage view. When extra exists, usage is a projection of it
-/// that lost the individual window timestamps and cannot compete as an independent source.
+/// Ignore usage projection when extra exists; it lacks per-window timestamps.
 pub fn stored_windows(codex: &Value) -> Option<&Value> {
     codex
         .get("extra")
@@ -438,7 +396,6 @@ pub fn stored_windows(codex: &Value) -> Option<&Value> {
         .or_else(|| codex.get("usage"))
 }
 
-/// A legacy runtime row may have recorded the account only in the dedicated PG column.
 pub fn identify_runtime_extra(extra: &mut Value, account_id: Option<&str>) {
     if let Some(fields) = extra.as_object_mut()
         && !fields.contains_key(ACCOUNT_KEY)
@@ -448,8 +405,7 @@ pub fn identify_runtime_extra(extra: &mut Value, account_id: Option<&str>) {
     }
 }
 
-/// Older rows can have only the raw ID, only the quota marker, or (after a switch) a stale
-/// ID alongside the new marker. A marker alone can vouch for quota but cannot override an ID.
+/// A quota marker alone can vouch for quota but cannot override an explicit account ID.
 pub fn runtime_metadata_matches(
     owner: Option<&str>,
     extra: Option<&Value>,
@@ -463,8 +419,6 @@ pub fn runtime_metadata_matches(
     owner.is_none_or(|want| key == Some(want)) && marker.is_none_or(|m| key == Some(m))
 }
 
-/// The seed and control plane use the same sources and account identity, including rows
-/// written before the per-field account marker existed.
 pub fn newest_codex_reading(
     vm: &Value,
     runtime: Option<&Value>,
@@ -473,18 +427,15 @@ pub fn newest_codex_reading(
     newest_codex_reading_sourced(vm, runtime, now_ms).0
 }
 
-/// Which stored reading a field of [`newest_codex_reading_sourced`] came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadingSource {
     Disk,
     Row,
 }
 
-/// The extra key of the runtime row's commit revision, advanced by every locked merge
-/// (`codex_slot_runtime::merge_with`). It orders two committed readings of the same sample time.
+/// Commit revision advanced by locked merges to order committed readings with equal sample times.
 pub const ROW_REVISION_KEY: &str = "codex_row_rev";
 
-/// The commit revision of a runtime row (`0` for a row written before revisions existed).
 pub fn runtime_revision(runtime: &Value) -> u64 {
     runtime
         .get("extra")
@@ -493,7 +444,6 @@ pub fn runtime_revision(runtime: &Value) -> u64 {
         .unwrap_or(0)
 }
 
-/// [`newest_codex_reading`], also naming per field the source it was picked from.
 pub fn newest_codex_reading_sourced(
     vm: &Value,
     runtime: Option<&Value>,

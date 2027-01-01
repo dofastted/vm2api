@@ -118,7 +118,6 @@ const OWN_PATHS: Record<VendorId, string[]> = {
     inference.mode_b_max_builders inference.session_idle_ttl_seconds
     anthropic.brand_sanitizer.enabled anthropic.brand_sanitizer.custom_rules
     anthropic.third_party_system_prompt_scrub
-    anthropic.max_context_tokens
     anthropic.thinking_signature_pool.enabled
     anthropic.thinking_signature_pool.signatures
     anthropic.thinking_signature_pool.account_ids
@@ -758,6 +757,10 @@ describe('settings input', () => {
   }
 
   it('converts units and rejects values the backend would refuse', () => {
+    const extra = 'quota.gate_overshoot'
+    expect(parse('anthropic', extra, '35')).toEqual({ ok: true, value: 0.35 })
+    expect(parse('anthropic', extra, '100')).toEqual({ ok: true, value: 1 })
+    expect(parse('anthropic', extra, '101').ok).toBe(false)
     const wait = 'vendors.openai.scheduler.queue_timeout_ms'
     expect(parse('openai', wait, '45')).toEqual({ ok: true, value: 45000 })
     expect(parse('openai', wait, '')).toMatchObject({ ok: false })
@@ -1717,24 +1720,24 @@ describe('Anthropic thinking signature pool parser and settings model', () => {
     })
   })
 
-  it('defaults Anthropic brand / 3P system prompt scrub OFF and validates max_context_tokens', () => {
+  it('defaults Anthropic brand / 3P system prompt scrub OFF and validates system context limit settings', () => {
     const brandPath = 'anthropic.brand_sanitizer.enabled'
     const scrubPath = 'anthropic.third_party_system_prompt_scrub'
-    const maxCtxPath = 'anthropic.max_context_tokens'
+    const actionPath = 'context_limit.action'
+    const thresholdPath = 'context_limit.threshold_tokens'
 
-    // Routing not yet loaded: never guess defaults.
     const unloaded: ServerDocs = { routing: undefined }
     expect(serverValue(unloaded, 'anthropic', brandPath)).toBeUndefined()
     expect(serverValue(unloaded, 'anthropic', scrubPath)).toBeUndefined()
-    expect(serverValue(unloaded, 'anthropic', maxCtxPath)).toBeUndefined()
+    expect(serverValue(unloaded, 'system', actionPath)).toBeUndefined()
+    expect(serverValue(unloaded, 'system', thresholdPath)).toBeUndefined()
 
-    // Loaded routing omitting `anthropic`: strict opt-in OFF defaults + 1,000,000 context limit.
-    const omitted = docsOf({ anthropic: {} })
+    const omitted = docsOf({ anthropic: {}, context_limit: {} })
     expect(serverValue(omitted, 'anthropic', brandPath)).toBe(false)
     expect(serverValue(omitted, 'anthropic', scrubPath)).toBe(false)
-    expect(serverValue(omitted, 'anthropic', maxCtxPath)).toBe(1_000_000)
+    expect(serverValue(omitted, 'system', actionPath)).toBe('block')
+    expect(serverValue(omitted, 'system', thresholdPath)).toBe(970_000)
 
-    // Standalone 3P prompt scrub toggle submits cleanly even while brand_sanitizer.enabled stays false.
     expect(
       buildRequests(
         omitted,
@@ -1745,33 +1748,38 @@ describe('Anthropic thinking signature pool parser and settings model', () => {
       anthropic: { third_party_system_prompt_scrub: true },
     })
 
-    // Copy clearly scopes 3P prompt scrub to Anthropic model + Anthropic slot.
     const scrubRow = findRow('anthropic', scrubPath)!
     expect(scrubRow.label).toContain('Claude Code')
     expect(scrubRow.hint).toContain('Anthropic 模型')
     expect(scrubRow.hint).toContain('Anthropic 托管槽位')
 
-    // Local context limit accepts 0 (disable) and positive integers up to 100M, rejecting invalid inputs.
-    const maxCtxRow = findRow('anthropic', maxCtxPath) as NumRow
-    expect(parseNumber('0', maxCtxRow, maxCtxRow.scale)).toEqual({
+    const thresholdRow = findRow('system', thresholdPath) as NumRow
+    expect(parseNumber('0', thresholdRow, thresholdRow.scale)).toEqual({
       ok: true,
       value: 0,
     })
-    expect(parseNumber('1000000', maxCtxRow, maxCtxRow.scale)).toEqual({
+    expect(parseNumber('970000', thresholdRow, thresholdRow.scale)).toEqual({
       ok: true,
-      value: 1_000_000,
+      value: 970_000,
     })
-    expect(parseNumber('-1', maxCtxRow, maxCtxRow.scale).ok).toBe(false)
-    expect(parseNumber('100000001', maxCtxRow, maxCtxRow.scale).ok).toBe(false)
-    expect(parseNumber('100.5', maxCtxRow, maxCtxRow.scale).ok).toBe(false)
+    expect(parseNumber('-1', thresholdRow, thresholdRow.scale).ok).toBe(false)
+    expect(parseNumber('100000001', thresholdRow, thresholdRow.scale).ok).toBe(
+      false
+    )
+    expect(parseNumber('100.5', thresholdRow, thresholdRow.scale).ok).toBe(
+      false
+    )
     expect(
       buildRequests(
         omitted,
-        edit(omitted, 'anthropic', { [maxCtxPath]: 0 }),
-        'anthropic'
+        edit(omitted, 'system', {
+          [actionPath]: 'observe',
+          [thresholdPath]: 950_000,
+        }),
+        'system'
       ).routing
     ).toEqual({
-      anthropic: { max_context_tokens: 0 },
+      context_limit: { action: 'observe', threshold_tokens: 950_000 },
     })
   })
 

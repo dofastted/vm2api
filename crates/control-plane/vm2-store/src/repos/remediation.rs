@@ -1,5 +1,3 @@
-//! `account_remediation_actions` + `afo_sync_outbox` + reconciliation / orphan / watermark queries.
-
 use super::{Committed, committed_if};
 use crate::Store;
 use crate::error::Result;
@@ -9,7 +7,6 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use tokio_postgres::Row;
 
-/// Terminal reason codes handled by the remediation reconciler.
 pub const CLASS_A_CODES: &[&str] = &["account_banned", "credential_revoked"];
 pub const CLASS_B_CODES: &[&str] = &[
     "verify_account",
@@ -28,19 +25,15 @@ const ALL_TERMINAL_CODES: &[&str] = &[
     "account_ineligible",
 ];
 
-/// `settings` key prefix of the time (Unix ms) a person last enabled a node:
-/// `<prefix><node_type>:<node_id>`. The reconciler only acts on evidence newer than it.
+/// Reconciler ignores evidence older than this manual-enable timestamp.
 const MANUAL_ENABLE_KEY: &str = "remediation_manual_enable:";
 
-/// `accounts.id` of the Claude account that slot `v` runs now, NULL when unknown: SQL form of
-/// `vm2_sched_helpers::claude::account_session_key_for_vm`. A slot not observed since accounts
-/// were split by organization may still only have a row under the bare account uuid.
+/// Falls back to bare `account_uuid` for slots unobserved since org split.
 const SLOT_ACCOUNT_KEY: &str =
     "CASE WHEN COALESCE(v.account_uuid, '') <> '' AND COALESCE(v.org_uuid, '') <> ''
      THEN 'claude:' || v.account_uuid || ':' || v.org_uuid
      ELSE NULLIF(v.account_uuid, '') END";
 
-/// Classify a `scheduler_credential_health_states.code` into severity class `'A'` or `'B'`.
 pub fn classify_severity(code: &str) -> Option<&'static str> {
     if CLASS_A_CODES.contains(&code) {
         Some("A")
@@ -217,8 +210,6 @@ impl RemediationRepo {
         Self { store }
     }
 
-    /// Idempotently insert a remediation action. Returns `Ok(Some(id))` if newly inserted,
-    /// or `Ok(None)` if `idempotency_key` already existed.
     pub async fn insert_action_idempotent(&self, a: &NewRemediationAction) -> Result<Option<i64>> {
         let c = self.store.db().write().await?;
         let reclaim_secs = a.reclaim_after_hours.map(|h| h.max(1) as f64 * 3600.0);
@@ -285,7 +276,6 @@ impl RemediationRepo {
         Ok(rows.iter().map(RemediationActionRow::from_row).collect())
     }
 
-    /// Check if an open/reclaiming remediation action already exists for `(node_type, node_id, severity_class)`.
     pub async fn has_open_action_for_node(
         &self,
         node_type: &str,
@@ -307,7 +297,6 @@ impl RemediationRepo {
         Ok(row.is_some())
     }
 
-    /// Resolve a Claude account's canonical `(account_id, vm_id)` from either `id` or `vm_id`.
     pub async fn resolve_claude_account_ids(
         &self,
         id_or_vm_id: &str,
@@ -315,7 +304,6 @@ impl RemediationRepo {
         let c = self.store.db().hot().await?;
         let row = c
             .query_opt(
-                // A slot id can match earlier accounts too: the one the slot runs now comes first.
                 &format!(
                     "SELECT a.id, a.vm_id
                  FROM accounts a
@@ -338,7 +326,6 @@ impl RemediationRepo {
         }))
     }
 
-    /// Resolve all open/reclaiming remediation actions for a node.
     pub async fn resolve_open_for_node(&self, node_type: &str, node_id: &str) -> Result<u64> {
         let c = self.store.db().write().await?;
         let n = c
@@ -355,7 +342,6 @@ impl RemediationRepo {
         Ok(n)
     }
 
-    /// A person is enabling this node: evidence up to now no longer stops it.
     pub async fn stamp_manual_enable(&self, node_type: &str, node_id: &str) -> Result<()> {
         let key = format!("{MANUAL_ENABLE_KEY}{node_type}:{node_id}");
         self.store
@@ -365,9 +351,6 @@ impl RemediationRepo {
         Ok(())
     }
 
-    /// A person enabled this node: stamp it, undo what the reconciler wrote and resolve its
-    /// actions. `account_id` is the `accounts.id` of the Claude account when the slot mirror may
-    /// still show the previous one. Returns whether the reconciler had stopped the node.
     pub async fn finish_manual_enable(
         &self,
         node_type: &str,
@@ -378,8 +361,7 @@ impl RemediationRepo {
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
         let now = self.store.now_iso();
-        // Only the account the slot runs now, with its row from before accounts were split by
-        // organization: an earlier account of the slot stays stopped.
+        // Only re-enable the slot's current account (and pre-org-split row); earlier accounts stay stopped.
         let accounts: Vec<String> = if node_type == "claude_vm" {
             tx.query(
                 &format!(
@@ -431,7 +413,6 @@ impl RemediationRepo {
         Ok(committed_if(stopped, enabled > 0, &["accounts"]))
     }
 
-    /// List Class-A open remediation actions whose `reclaim_after_at <= NOW()`.
     pub async fn list_due_for_reclaim(&self, limit: i64) -> Result<Vec<RemediationActionRow>> {
         let c = self.store.db().hot().await?;
         let rows = c
@@ -453,7 +434,6 @@ impl RemediationRepo {
         Ok(rows.iter().map(RemediationActionRow::from_row).collect())
     }
 
-    /// Mark an open remediation action as `reclaimed` and append a note into `actions_taken_json`.
     pub async fn mark_reclaimed(&self, id: i64, action_entry: &str) -> Result<bool> {
         let c = self.store.db().write().await?;
         let patch = json!([action_entry]);
@@ -470,7 +450,6 @@ impl RemediationRepo {
         Ok(n > 0)
     }
 
-    /// Enqueue an AFO sync outbox event idempotently by `event_id`.
     pub async fn enqueue_outbox(
         &self,
         event_id: &str,
@@ -489,7 +468,6 @@ impl RemediationRepo {
         Ok(n > 0)
     }
 
-    /// Fetch pending outbox rows whose `next_attempt_at <= NOW()`.
     pub async fn list_due_outbox(&self, limit: i64) -> Result<Vec<OutboxRow>> {
         let c = self.store.db().hot().await?;
         let rows = c
@@ -550,8 +528,6 @@ impl RemediationRepo {
         Ok(())
     }
 
-    /// Query active/schedulable Claude accounts (or linked VMs that are still schedulable)
-    /// that have Class-A or Class-B terminal health states.
     pub async fn list_claude_terminal_candidates(&self) -> Result<Vec<ClaudeHealthCandidate>> {
         let c = self.store.db().hot().await?;
         let rows = c
@@ -638,7 +614,6 @@ impl RemediationRepo {
             .collect())
     }
 
-    /// Query Gemini environments with Class-A or Class-B terminal health states.
     pub async fn list_gemini_terminal_candidates(&self) -> Result<Vec<GeminiHealthCandidate>> {
         let c = self.store.db().hot().await?;
         let rows = c
@@ -686,7 +661,6 @@ impl RemediationRepo {
             .collect())
     }
 
-    /// Query active/schedulable Codex VMs that have Class-A or Class-B terminal health states.
     pub async fn list_codex_terminal_candidates(&self) -> Result<Vec<CodexHealthCandidate>> {
         let c = self.store.db().hot().await?;
         let rows = c
@@ -753,8 +727,6 @@ impl RemediationRepo {
             .collect())
     }
 
-    /// Reconcile a Codex `vms` row for Class A (`status='disabled', schedulable=0`)
-    /// or Class B (`schedulable=0`, preserving credentials and status).
     pub async fn apply_codex_vm_remediation(
         &self,
         vm_id: &str,
@@ -782,7 +754,6 @@ impl RemediationRepo {
         Ok(committed_if(n > 0, n > 0, &["vms"]))
     }
 
-    /// Re-enable a Codex VM (`status='running', schedulable=1`).
     pub async fn recover_codex_vm(&self, vm_id: &str) -> Result<Committed<bool>> {
         let c = self.store.db().write().await?;
         let now = self.store.now_iso();
@@ -799,7 +770,6 @@ impl RemediationRepo {
         Ok(committed_if(n > 0, n > 0, &["vms"]))
     }
 
-    /// Query pool watermark (`active / total`) for Codex VMs (scoped by pool name if non-empty).
     pub async fn codex_pool_watermark(&self, pool_name: &str) -> Result<PoolWatermark> {
         let c = self.store.db().hot().await?;
         let row = if pool_name.trim().is_empty() {
@@ -836,9 +806,6 @@ impl RemediationRepo {
         })
     }
 
-    /// Reconcile a Claude `accounts` row (and its linked `vms` row, if any) for
-    /// Class A (`status='disabled', schedulable=0`, `vms.schedulable=0`)
-    /// or Class B (`schedulable=0`, `vms.schedulable=0`, preserving credentials and status).
     pub async fn apply_claude_account_remediation(
         &self,
         account_id: &str,
@@ -889,8 +856,6 @@ impl RemediationRepo {
         Ok(committed_if(outcome, outcome.any_changed(), tables))
     }
 
-    /// Re-enable a Claude account (`status='active', schedulable=1`) and its linked VM
-    /// (`vms.schedulable=1`) by `id` or `vm_id`.
     pub async fn recover_claude_account(
         &self,
         node_id: &str,
@@ -938,7 +903,6 @@ impl RemediationRepo {
         Ok(committed_if(outcome, outcome.any_changed(), tables))
     }
 
-    /// Delete `scheduler_credential_health_states` rows for a node upon recovery.
     pub async fn clear_health_states_for_node(
         &self,
         node_type: &str,
@@ -955,10 +919,7 @@ impl RemediationRepo {
         Ok(n)
     }
 
-    /// Query orphan `scheduler_credential_health_states` rows:
-    /// - `node_type = 'account'` whose `node_id` is not in `accounts` (`id` or `vm_id`)
-    /// - `node_type = 'gemini_env'` whose `node_id` is not in `live_gemini_env_ids`
-    ///   (only evaluated when `live_gemini_env_ids` is `Some` so a host outage never triggers false orphans).
+    /// Evaluates `gemini_env` orphans only when `live_gemini_env_ids` is `Some` so host outages never trigger false orphans.
     pub async fn list_orphan_health_states(
         &self,
         live_gemini_env_ids: Option<&[String]>,
@@ -1006,7 +967,6 @@ impl RemediationRepo {
         Ok(out)
     }
 
-    /// Delete orphan `scheduler_credential_health_states` rows.
     pub async fn delete_orphan_health_states(
         &self,
         live_gemini_env_ids: Option<&[String]>,
@@ -1037,7 +997,6 @@ impl RemediationRepo {
         Ok(total)
     }
 
-    /// Count successful (2xx) requests in the last 24h for a given `node_id` (`account_id` or `vm_id`).
     pub async fn count_ok_requests_24h(&self, node_id: &str) -> Result<i64> {
         let c = self.store.db().hot().await?;
         let since = iso_from_ms(self.store.now_ms() - 86_400_000);
@@ -1054,7 +1013,6 @@ impl RemediationRepo {
         Ok(row.get::<_, i64>(0))
     }
 
-    /// Batch-count successful (2xx) requests in the last 24h for all given `node_ids` in a single query.
     pub async fn count_ok_requests_24h_batch(
         &self,
         node_ids: &[String],
@@ -1102,7 +1060,6 @@ impl RemediationRepo {
         Ok(counts)
     }
 
-    /// Query pool watermark (`active / total`) for Claude accounts (scoped by pool name if non-empty).
     pub async fn claude_pool_watermark(&self, pool_name: &str) -> Result<PoolWatermark> {
         let c = self.store.db().hot().await?;
         let row = if pool_name.trim().is_empty() {

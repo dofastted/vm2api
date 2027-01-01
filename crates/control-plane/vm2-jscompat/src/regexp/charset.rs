@@ -1,12 +1,8 @@
-//! Character sets over UTF-16 code units (non-unicode patterns) or code points (`u` flag), with the
-//! two ECMAScript case-insensitive canonicalizations.
-
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use regex_syntax::hir::{Class, ClassUnicode, ClassUnicodeRange, HirKind};
 
-/// Sorted, merged, inclusive ranges.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CharSet {
     ranges: Vec<(u32, u32)>,
@@ -66,7 +62,6 @@ impl CharSet {
             }
             return;
         }
-        // Linear merge of two sorted range lists (large Unicode classes).
         let mut out: Vec<(u32, u32)> = Vec::with_capacity(self.ranges.len() + other.ranges.len());
         let (mut i, mut j) = (0, 0);
         while i < self.ranges.len() || j < other.ranges.len() {
@@ -92,7 +87,6 @@ impl CharSet {
         idx < self.ranges.len() && self.ranges[idx].0 <= c
     }
 
-    /// Complement within `0..=max`.
     pub fn negate(&self, max: u32) -> CharSet {
         let mut out = Vec::new();
         let mut next = 0u32;
@@ -128,8 +122,6 @@ pub const SPACE: &[(u32, u32)] = &[
 ];
 pub const LINE_TERMINATORS: &[(u32, u32)] = &[(0x0A, 0x0A), (0x0D, 0x0D), (0x2028, 0x2029)];
 
-/// Non-unicode `Canonicalize`: `toUpperCase` of the single unit, unless that is not one unit or
-/// maps a non-ASCII unit into ASCII.
 fn canon_nonu_compute(c: u32) -> u32 {
     let Some(ch) = char::from_u32(c) else {
         return c;
@@ -148,7 +140,6 @@ fn canon_nonu_compute(c: u32) -> u32 {
 
 struct NonUnicodeFold {
     canon: Vec<u16>,
-    /// Units whose equivalence class has more than one member, sorted.
     cased: Vec<u16>,
     classes: HashMap<u16, Vec<u16>>,
 }
@@ -171,7 +162,6 @@ static NONU_FOLD: LazyLock<NonUnicodeFold> = LazyLock::new(|| {
     }
 });
 
-/// Non-unicode canonical form of a code unit.
 pub fn canon_nonu(c: u32) -> u32 {
     if c > 0xFFFF {
         c
@@ -180,20 +170,15 @@ pub fn canon_nonu(c: u32) -> u32 {
     }
 }
 
-/// Unicode-mode canonical form: simple case folding.
 pub fn canon_unicode(c: u32) -> u32 {
     let Some(ch) = char::from_u32(c) else {
         return c;
     };
     let mut cls = ClassUnicode::new([ClassUnicodeRange::new(ch, ch)]);
     cls.case_fold_simple();
-    // The simple case folding of ch is the member of its orbit that CaseFolding.txt maps to;
-    // every member of the orbit folds to the same code point, so the smallest lowercase-like
-    // representative is stable. Use the minimum as the canonical key.
     cls.iter().map(|r| r.start() as u32).min().unwrap_or(c)
 }
 
-/// Close `set` under the case-insensitive equivalence of the pattern mode.
 pub fn case_close(set: &CharSet, unicode: bool) -> CharSet {
     if unicode {
         let mut out = set.clone();
@@ -229,7 +214,6 @@ pub fn case_close(set: &CharSet, unicode: bool) -> CharSet {
             .map(|&(a, b)| u64::from(b.min(0xFFFF)).saturating_sub(u64::from(a)) + 1)
             .sum();
         if size <= 512 {
-            // Small sets (single characters, short classes): look up each member's class.
             for &(a, b) in set.ranges() {
                 for c in a..=b.min(0xFFFF) {
                     if let Some(members) = fold.classes.get(&fold.canon[c as usize]) {
@@ -255,7 +239,6 @@ pub fn case_close(set: &CharSet, unicode: bool) -> CharSet {
     }
 }
 
-/// `\p{...}` for unicode-mode patterns, resolved through regex-syntax's Unicode tables.
 pub fn unicode_property(name: &str, negated: bool) -> Option<CharSet> {
     let pattern = format!("\\p{{{name}}}");
     let hir = regex_syntax::ParserBuilder::new()
@@ -272,12 +255,10 @@ pub fn unicode_property(name: &str, negated: bool) -> Option<CharSet> {
     Some(if negated { set.negate(0x10FFFF) } else { set })
 }
 
-/// Fast membership: ASCII bitmap plus binary search.
 #[derive(Clone, Debug)]
 pub struct Matcher {
     ascii: [u64; 2],
     ranges: Box<[(u32, u32)]>,
-    /// Highest member (0 for the empty set): most sets are ASCII-only, most text is not.
     max: u32,
 }
 
@@ -309,8 +290,6 @@ impl Matcher {
     }
 }
 
-/// A character set with an O(1) lookup for every BMP character (an 8 KiB bitmap), for the search
-/// prefilter where every input position is tested; characters above U+FFFF fall back to ranges.
 pub struct DenseSet {
     bmp: Box<[u64; 1024]>,
     astral: Box<[(u32, u32)]>,

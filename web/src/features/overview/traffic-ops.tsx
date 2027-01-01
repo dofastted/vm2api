@@ -51,10 +51,6 @@ function modelFamilyOf(id: string | undefined): string {
   return 'other'
 }
 
-/**
- * 按模型家族聚合 `by_model`。「其他模型」取窗口总数减去各家族，表内合计因此等于
- * 窗口总数（后端只返回请求最多的 12 个模型，不能直接相加）。
- */
 function opsModelFamilyRows(
   byModel: OpsModelRow[],
   total: { requests: number; errors: number }
@@ -123,7 +119,6 @@ function opsModelFamilyRows(
   return rows
 }
 
-/** 近 1 小时服务质量与模型分布。`ops` 为空表示后端查询失败。 */
 export function TrafficOps({
   ops,
   showModels = false,
@@ -240,7 +235,6 @@ export function TrafficOps({
   return (
     <div className='space-y-3'>
       <PanelCard title='服务质量' meta='近 1 小时'>
-        {/* 10 格：2 列与 5 列都整除，避免 gap-px 网格尾行漏底色。 */}
         <div className='grid grid-cols-2 gap-px bg-border/60 xl:grid-cols-5'>
           {cells.map((c) => (
             <StatCell

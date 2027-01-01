@@ -1,7 +1,3 @@
-//! Test-only mock Docker Engine (HTTP over a Unix socket) shared by the kernel and console tests:
-//! container inspect, `exec_capture`, detached exec, container restart and the hijacked
-//! `REMOTE_AGENT_RELAY` stream.
-
 use crate::host::{DockerHosts, SlotDocker};
 use serde_json::{Value, json};
 use std::collections::HashMap;

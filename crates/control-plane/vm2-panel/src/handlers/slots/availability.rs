@@ -1,8 +1,3 @@
-//! One availability verdict per slot and its projection onto the panel's schedule states:
-//! `src/lib/pool/availability.mjs` (`evaluateAccount`, `credStatusFromAvailability`,
-//! `isLeftoverQuotaScheduleOff`), `pool/schedule-eligibility.mjs` (revoke / live-grant helpers),
-//! `pool/schedule-state.mjs` (`stateOfReason`, `resolveSlotState`, `projectTwoStateStatus`).
-
 use super::js::{
     Obj, at, num, number, number_or0, or, path, present, string, string_or_empty, trim, truthy,
 };
@@ -51,7 +46,6 @@ static QUOTA_WINDOW_REASON: LazyLock<Regex> = LazyLock::new(|| re(r"^quota_\d+[m
 static RATE_LIMITED_TEXT: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)rate limited|please try again later|too many requests"));
 
-/// `expiresAtToMs` of oauth-credentials.mjs:316 (`Number(x) || 0`, seconds → ms).
 pub fn expires_at_to_ms_num(v: Option<&Value>) -> f64 {
     let n = number_or0(v);
     if n == 0.0 {
@@ -59,8 +53,6 @@ pub fn expires_at_to_ms_num(v: Option<&Value>) -> f64 {
     }
     if n < 10_000_000_000.0 { n * 1000.0 } else { n }
 }
-
-// ----------------------------------------------------------------- schedule-eligibility.mjs
 
 const TEST_PROBE_SOURCES: [&str; 4] = [
     "test-chat",
@@ -78,7 +70,6 @@ pub fn is_auth_cooldown_reason(reason: Option<&Value>) -> bool {
     AUTH_COOLDOWN.is_match(&string_or_empty(reason))
 }
 
-/// `currentAccessOutlivesGrantError(vm, extras, now)`; `ex` keys as in Node.
 fn current_access_outlives_grant_error(vm: &Value, ex: &Value, now: f64) -> bool {
     let reason = string(Some(
         super::js::coalesce(&[
@@ -111,7 +102,6 @@ fn current_access_outlives_grant_error(vm: &Value, ex: &Value, now: f64) -> bool
         || truthy(path(Some(vm), &["claude", "has_access"]))
 }
 
-/// `isLiveDiskGrant(vm, extras)`.
 pub fn is_live_disk_grant(vm: &Value, ex: &Value) -> bool {
     let refresh_error = super::js::coalesce(&[
         ex.get("refresh_error"),
@@ -139,7 +129,6 @@ pub fn is_live_disk_grant(vm: &Value, ex: &Value) -> bool {
         || truthy(path(Some(vm), &["claude", "has_refresh"]))
 }
 
-/// `isLeftoverGrantRevokeRuntime(state, vm, extras)`.
 pub fn is_leftover_grant_revoke_runtime(state: Option<&Value>, vm: &Value, ex: &Value) -> bool {
     if !truthy(state) || !is_live_disk_grant(vm, ex) {
         return false;
@@ -148,7 +137,6 @@ pub fn is_leftover_grant_revoke_runtime(state: Option<&Value>, vm: &Value, ex: &
     GRANT_REVOKED.is_match(&reason) || FATAL_CREDENTIAL_COOLDOWN.is_match(&reason)
 }
 
-/// `probeOlderThanRefresh(extras, quota)`.
 fn probe_older_than_refresh(ex: &Value, quota: &Value) -> bool {
     let probe_at = super::js::date_parse(&string_or_empty(or(&[
         path(Some(ex), &["last_probe", "at"]),
@@ -163,7 +151,6 @@ fn probe_older_than_refresh(ex: &Value, quota: &Value) -> bool {
     matches!((probe_at, refreshed), (Some(p), Some(r)) if p < r)
 }
 
-/// `isGrantRevoked(extras, quota)`.
 fn is_grant_revoked(ex: &Value, quota: &Value, now: f64) -> bool {
     let vm = ex.get("vm").cloned().unwrap_or_else(|| json!({}));
     let live_disk = is_live_disk_grant(&vm, ex);
@@ -193,7 +180,6 @@ fn is_grant_revoked(ex: &Value, quota: &Value, now: f64) -> bool {
     GRANT_REVOKED.is_match(&join_bits(&bits))
 }
 
-/// `bits.filter(Boolean).join(' ')`.
 fn join_bits(bits: &[Option<&Value>]) -> String {
     bits.iter()
         .filter(|b| truthy(**b))
@@ -201,8 +187,6 @@ fn join_bits(bits: &[Option<&Value>]) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-
-// ---------------------------------------------------------------------------- availability.mjs
 
 fn usage_error_text(probe: Option<&Value>) -> String {
     let raw = or(&[
@@ -223,7 +207,6 @@ fn usage_error_text(probe: Option<&Value>) -> String {
         .unwrap_or_default()
 }
 
-/// `isOfficialUsageRateLimited(probe)`.
 fn is_official_usage_rate_limited(probe: Option<&Value>) -> bool {
     let Some(Value::Object(_)) = probe else {
         return false;
@@ -315,7 +298,6 @@ fn is_usage_refresh_success(probe: Option<&Value>) -> bool {
     USAGE_PROBE_SOURCES.contains(&string_or_empty(at(probe, "source")).as_str())
 }
 
-/// Inputs of `evaluateAccount` (only those `enrichVm` passes).
 pub struct EvalInput<'a> {
     pub vm: &'a Value,
     pub account: &'a Value,
@@ -338,8 +320,6 @@ pub struct EvalInput<'a> {
     pub now: f64,
 }
 
-/// `isCredentialRefreshFailed({ vm, now })` (availability.mjs:86 with only the record): the
-/// slot diagnosis's credential check (slot-recovery.mjs `credentialCheck`).
 pub fn credential_refresh_failed_for_vm(vm: &Value, now: f64) -> bool {
     is_credential_refresh_failed(vm, None, None, None, None, None, None, None, now)
 }
@@ -430,7 +410,6 @@ fn util_ratio(u: Option<&Value>) -> f64 {
     if n > 1.5 { n / 100.0 } else { n }
 }
 
-// Mirrors the Node helper's argument list (evaluateAccount result fields).
 #[allow(clippy::too_many_arguments)]
 fn finish(
     base: &Obj,
@@ -453,7 +432,6 @@ fn finish(
     o.build()
 }
 
-/// `quotaWindows(quota, account)` → the window inputs and `last_used_at`.
 fn quota_windows(quota: &Value, account: &Value, now: f64) -> Value {
     let u = account.get("unified");
     let w5 = header_window_or_empty(u, "5h", now);
@@ -520,7 +498,6 @@ fn reset_until_ms(reset: Option<&Value>, now: f64) -> Value {
     }
 }
 
-/// `evaluateAccount({...})` (availability.mjs:277).
 pub fn evaluate_account(i: &EvalInput) -> Value {
     let now = i.now;
     let vm = i.vm;
@@ -928,7 +905,6 @@ pub fn is_quota_window_reason(reason: Option<&Value>) -> bool {
     QUOTA_WINDOW_REASON.is_match(&string_or_empty(reason))
 }
 
-/// `isLeftoverQuotaScheduleOff(vm, scheduleDisabledReason)`.
 pub fn is_leftover_quota_schedule_off(vm: &Value, sdr: Option<&Value>) -> bool {
     if vm.get("schedule_manual") == Some(&Value::Bool(true)) {
         return false;
@@ -942,7 +918,6 @@ pub fn is_leftover_quota_schedule_off(vm: &Value, sdr: Option<&Value>) -> bool {
     ]))
 }
 
-/// `credStatusFromAvailability(av)`.
 pub fn cred_status_from_availability(av: &Value) -> Value {
     let key = av
         .get("key")
@@ -991,8 +966,6 @@ pub fn cred_status_from_availability(av: &Value) -> Value {
         "in_pool": truthy(av.get("in_pool")),
     })
 }
-
-// ---------------------------------------------------------------------------- schedule-state.mjs
 
 const UNSCHEDULABLE: &[(&str, &str)] = &[
     ("no_credential", "无凭证"),
@@ -1051,8 +1024,6 @@ static RESTRICTED_SLOT: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| 
         ),
         (re(r"^node_offline$"), "节点离线"),
         (re(r"^kernel_faulted$"), "内核故障"),
-        // Scheduler saturation split: each `!has_free_slot()` conjunct reports its own
-        // code; name them here so the panel says why instead of a generic restriction.
         (re(r"^kernel_busy$"), "内核会话槽已满"),
         (re(r"^rpm_full$"), "每分钟请求数已满"),
         (re(r"^license_crag_host_over_quota$"), "宿主订阅满额"),
@@ -1094,7 +1065,6 @@ static STATELESS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     .collect()
 });
 
-/// `stateOfReason(reason)` → `(state, scope, soft, text)`.
 pub fn state_of_reason(
     reason: Option<&Value>,
 ) -> Option<(&'static str, Option<&'static str>, bool, String)> {
@@ -1149,7 +1119,6 @@ static RESTRICT_QUOTA: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
-/// `mapRestrictReasonCode(raw, scope)`.
 pub fn map_restrict_reason_code(raw: Option<&Value>, scope: Option<&str>) -> Option<String> {
     let code = trim(&string_or_empty(raw)).to_lowercase();
     if code.is_empty() {
@@ -1206,7 +1175,6 @@ static UNAV_OFFLINE: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
-/// `mapUnavailableReasonCode(raw, scheduleState)`.
 pub fn map_unavailable_reason_code(raw: Option<&Value>, schedule_state: Option<&str>) -> String {
     if schedule_state == Some("off") {
         return "disabled".into();
@@ -1248,7 +1216,6 @@ pub fn map_unavailable_reason_code(raw: Option<&Value>, schedule_state: Option<&
     "hard_fault_cooldown".into()
 }
 
-/// Inputs of `resolveSlotState` (`resolveScheduleState`).
 pub struct SlotStateIn<'a> {
     pub vm: &'a Value,
     pub availability: &'a Value,
@@ -1272,7 +1239,6 @@ fn hard_down_reason(status: Option<&Value>) -> Option<&'static str> {
     }
 }
 
-/// `resolveSlotState({...})` (schedule-state.mjs:510).
 pub fn resolve_slot_state(i: &SlotStateIn) -> Value {
     let vm = i.vm;
     let ureason = path(Some(vm), &["unschedulable", "reason"]);
@@ -1510,7 +1476,6 @@ fn stale_proxy_hold_text(vm: &Value) -> Option<&'static str> {
     Some("历史代理遗留")
 }
 
-/// `projectTwoStateStatus({ triad, liveNode })`.
 pub fn project_two_state_status(triad: &Value, live: Option<&Value>) -> Value {
     let ss = triad.get("schedule_state").and_then(Value::as_str);
     let local_unavailable = matches!(ss, Some("off" | "unschedulable"));
@@ -1608,8 +1573,6 @@ pub fn project_two_state_status(triad: &Value, live: Option<&Value>) -> Value {
     })
 }
 
-/// Live reason code → display text for the merged two-state view. Split-aware
-/// (post-saturation-split) codes included; unknown codes pass through as-is.
 pub fn restriction_text_for(code: &str) -> String {
     match state_of_reason(Some(&Value::String(code.to_owned()))) {
         Some((_, _, _, t)) if !t.is_empty() => t,

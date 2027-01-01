@@ -1,6 +1,4 @@
-//! Repositories. Hot-path tables (F3) plus the configuration tables (F4) and the runtime / log /
-//! billing / risk tables (F5). Writes added in F4/F5 return [`Committed<T>`] carrying the cache
-//! invalidation the caller must publish (`Committed::publish(store.cache().as_ref())`).
+//! Writes returning `Committed<T>` require callers to publish cache invalidation after commit.
 
 pub mod account_runtime;
 pub mod accounts;
@@ -19,6 +17,7 @@ pub mod notify_audit;
 pub mod plugins;
 pub mod policy_device_cooldowns;
 pub mod proxies;
+pub mod quota_reconciliation;
 pub mod refusal_device_blocks;
 pub mod refusal_guards;
 pub mod refusal_session_blocks;
@@ -36,12 +35,10 @@ use std::future::Future;
 use std::pin::Pin;
 pub use vm2_core::{Committed, Invalidation};
 
-/// `value` committed by a write to `tables` (Node `notifyPrimaryTablesMutated(db, tables)`).
 pub(crate) fn committed<T>(value: T, tables: &[&str]) -> Committed<T> {
     Committed::new(value, crate::cache::CacheHub::tables_invalidation(tables))
 }
 
-/// A write that changed nothing publishes nothing.
 pub(crate) fn committed_if<T>(value: T, changed: bool, tables: &[&str]) -> Committed<T> {
     if changed {
         committed(value, tables)
@@ -50,17 +47,12 @@ pub(crate) fn committed_if<T>(value: T, changed: bool, tables: &[&str]) -> Commi
     }
 }
 
-/// Boxed future returned by a transaction hook.
 pub type HookFuture<'a> = Pin<Box<dyn Future<Output = Result<Vec<String>>> + Send + 'a>>;
 
-/// Node's `afterTx(client, value)`: runs inside the repository's transaction after its own
-/// statements (e.g. the `scheduler_pools` dual write of a `vm_pools` change) and returns the extra
-/// tables it mutated, which join the published invalidation.
 pub type TxHook<'h, T> = &'h (
         dyn for<'a> Fn(&'a tokio_postgres::Transaction<'a>, &'a T) -> HookFuture<'a> + Send + Sync
     );
 
-/// Union of a write's own tables and the tables a hook reported.
 pub(crate) fn with_extra_tables(base: &[&str], extra: &[String]) -> Vec<String> {
     let mut out: Vec<String> = base.iter().map(|t| t.to_string()).collect();
     for t in extra {
@@ -71,8 +63,6 @@ pub(crate) fn with_extra_tables(base: &[&str], extra: &[String]) -> Vec<String> 
     out
 }
 
-/// A row as node-postgres returns it (`{ ...row }`): TEXT → string, INT2/INT4/INT8 → number
-/// (vm2 parses INT8 as a JS number), FLOAT → number, BOOL → boolean, NULL → null.
 pub(crate) fn row_json(row: &tokio_postgres::Row) -> serde_json::Map<String, serde_json::Value> {
     use serde_json::Value;
     use tokio_postgres::types::Type;
@@ -104,8 +94,6 @@ pub(crate) fn row_json(row: &tokio_postgres::Row) -> serde_json::Map<String, ser
     m
 }
 
-/// A JS value bound to a TEXT parameter the way node-postgres sends it (`String(v)`; objects
-/// and arrays as JSON).
 pub(crate) fn text_param(v: Option<&serde_json::Value>) -> Option<String> {
     use serde_json::Value;
     match v {
@@ -118,7 +106,6 @@ pub(crate) fn text_param(v: Option<&serde_json::Value>) -> Option<String> {
     }
 }
 
-/// `crypto.randomBytes(n).toString('hex')`.
 pub(crate) fn random_hex(n: usize) -> String {
     use aes_gcm::aead::OsRng;
     use aes_gcm::aead::rand_core::RngCore;
@@ -132,7 +119,6 @@ pub(crate) fn committed_tables<T>(value: T, tables: &[String]) -> Committed<T> {
     committed(value, &refs)
 }
 
-/// Retries a unit of work that hit a deadlock / serialization failure (at most 3 attempts).
 pub(crate) async fn retry_conflicts<T, F, Fut>(mut f: F) -> Result<T>
 where
     F: FnMut() -> Fut,
@@ -150,7 +136,6 @@ where
     }
 }
 
-/// Clamp a list limit like `Math.min(500, Math.max(1, Number(limit) || 200))`.
 pub(crate) fn clamp_limit(limit: Option<i64>, default: i64, max: i64) -> i64 {
     match limit {
         Some(n) if n != 0 => n.clamp(1, max),

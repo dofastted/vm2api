@@ -11,8 +11,6 @@ import replay_io
 
 
 def snapshot_before_check(name, raw):
-    # The controller, not once.sh, owns the final Redis snapshot. Never
-    # replace missing evidence with zeroes or consume an earlier capture.
     check = b"python3 -B scripts/verify_burst.py joint >joint/out/short-verify.json || rc=$?"
     if name == "scripts/once.sh" and check in raw:
         if raw.count(check) != 1:
@@ -114,9 +112,6 @@ def stage(template, dest, tag, gateway, *, windows=False, minutes=False, steady=
         with (root / name).open("xb") as stream:
             stream.write(raw)
         manifest.append(f"{sha256(raw).hexdigest()}  {name}\n")
-    # The container's postgres UID must traverse the bind mount even if the
-    # operator stages the template with umask 077. Only the runtime gateway
-    # config is shared. Raw captures and fixture files keep their own modes.
     for directory in (root, root / "joint", root / "joint/out", root / "joint/config"):
         directory.chmod(directory.stat().st_mode | 0o011)
     with (dest / "harness.sha256").open("x") as out:

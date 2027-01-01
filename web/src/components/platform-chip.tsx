@@ -42,7 +42,6 @@ export function PlatformChip({
   )
 }
 
-/** `[Claude|GPT|Gemini] [编号] 邮箱`。优先展示完整邮箱（CSS truncate，不做破坏性截断）。 */
 export function SlotIdentity({
   vm,
   vmId,

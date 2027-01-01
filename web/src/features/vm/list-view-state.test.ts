@@ -23,7 +23,6 @@ const DEFAULTS: ListViewState = {
   tableSort: [],
   scrollY: 0,
 }
-/** 筛选项与页码；滚动位置由 trackListViewScroll 从窗口上记，不在这份里。 */
 const FILTERS: ListViewFilters = {
   mode: 'detail',
   q: 'vm-14',
@@ -85,7 +84,6 @@ describe('parseListViewState', () => {
     ).toEqual(DEFAULTS)
     expect(parseOf({ page: 0, scrollY: Number.NaN })).toEqual(DEFAULTS)
     expect(parseOf({ scrollY: '120' })).toEqual(DEFAULTS)
-    // 旧版本存下的视图没有页码，从第一页看起
     expect(parseOf({ q: 'vm-14' })).toEqual({ ...DEFAULTS, q: 'vm-14' })
     expect(parseOf({ dir: 'desc' })).toEqual({ ...DEFAULTS, dir: 'desc' })
   })
@@ -124,14 +122,12 @@ function sessionStorage(): Session & { map: Map<string, string> } {
   }
 }
 
-/** 登录用户名放在 localStorage 的 kin_console_user 里（见 lib/session）。 */
 function signIn(name: string | null) {
   vi.stubGlobal('localStorage', {
     getItem: (k: string) => (name && k === 'kin_console_user' ? name : null),
   })
 }
 
-/** 假窗口：scrollY 由测试直接改，改完要自己发 scroll 事件。 */
 function mountWindow(session: Session | null = null) {
   const listeners = new Map<string, Set<() => void>>()
   const win = {
@@ -146,7 +142,6 @@ function mountWindow(session: Session | null = null) {
     },
     removeEventListener: (type: string, fn: () => void) =>
       void listeners.get(type)?.delete(fn),
-    /** 只发给登记了 scroll 的监听器，登记错事件名就收不到。 */
     scrolled: () => {
       for (const fn of listeners.get('scroll') ?? []) fn()
     },
@@ -181,8 +176,6 @@ describe('readListViewState / trackListViewScroll', () => {
   })
 
   it('keeps the position the user scrolled to even if the page has shrunk by unmount', () => {
-    // 离开列表页时列表已经从文档里拿掉、新页面还没撑开，窗口的滚动位置会被夹小；
-    // 这一下夹小不经过 scroll 事件，留下的必须是用户真正滚到过的位置。
     const win = mountWindow(sessionStorage())
     signIn('alice')
     const leave = trackListViewScroll(() => FILTERS)
@@ -262,7 +255,6 @@ describe('换平台后的视图状态', () => {
 describe('选择当场就存', () => {
   afterEach(() => vi.unstubAllGlobals())
 
-  /** 同一个浏览器里的一个标签页：localStorage 共用，sessionStorage 各有一份。 */
   function openTab(shared: Session, name = 'alice') {
     const win = mountWindow(sessionStorage())
     Object.assign(win, { localStorage: shared })
@@ -275,7 +267,6 @@ describe('选择当场就存', () => {
     const shared = sessionStorage()
     openTab(shared)
     rememberListView(FILTERS)
-    // 没有经过卸载，和刷新页面一样。
     expect(readListViewState('gpt', 'detail')).toEqual({
       ...FILTERS,
       scrollY: 0,

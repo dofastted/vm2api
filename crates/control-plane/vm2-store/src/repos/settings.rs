@@ -1,19 +1,14 @@
-//! `settings` (key → JSON text). Port of `src/lib/db/repos/settings-repo.mjs`.
-//! Reads go through the 15 s L1 cache (`entity:setting:<key>`); writes invalidate that key.
-
 use crate::Store;
 use crate::error::Result;
 use crate::jscompat_local::json_stringify;
 use serde_json::{Map, Value};
 
-/// `parseSettingRow` result (cached, including "not found").
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SettingEntry {
     pub found: bool,
     pub value: Value,
 }
 
-/// `JSON.parse(row.value)`; a NULL column parses as `null` (JS stringifies it first).
 fn parse_value(raw: Option<&str>) -> SettingEntry {
     match serde_json::from_str::<Value>(raw.unwrap_or("null")) {
         Ok(v) => SettingEntry {
@@ -45,7 +40,6 @@ impl SettingsRepo {
             )]));
     }
 
-    /// Uncached read of one entry.
     pub async fn read_entry(&self, key: &str) -> Result<SettingEntry> {
         let c = self.store.db().hot().await?;
         let row = c
@@ -60,7 +54,6 @@ impl SettingsRepo {
         })
     }
 
-    /// `get(key)`: `None` when missing or unparseable (the caller applies its fallback).
     pub async fn get(&self, key: &str) -> Result<Option<Value>> {
         let entry = if key.is_empty() {
             self.read_entry(key).await?
@@ -74,13 +67,11 @@ impl SettingsRepo {
         Ok(entry.found.then_some(entry.value))
     }
 
-    /// `get(key, fallback)`.
     pub async fn get_or(&self, key: &str, fallback: Value) -> Result<Value> {
         Ok(self.get(key).await?.unwrap_or(fallback))
     }
 
-    /// Merge one catalog entry under the setting row lock. Concurrent edits to a
-    /// different model can proceed, while a stale version of this model conflicts.
+    /// Merges one catalog entry under row lock; concurrent edits to other models proceed while stale versions conflict.
     pub async fn set_price_override(
         &self,
         key: &str,
@@ -108,7 +99,7 @@ impl SettingsRepo {
         Ok(Some(value))
     }
 
-    /// A delayed usage touch must not restore revoked scopes, deleted tokens or an old hash.
+    /// Never restores revoked scopes, deleted tokens, or an older hash.
     pub async fn touch_integration_token(
         &self,
         key: &str,
@@ -128,7 +119,6 @@ impl SettingsRepo {
         Ok(())
     }
 
-    /// `set(key, value)`: upsert `JSON.stringify(value)`; returns the stored value.
     pub async fn set(&self, key: &str, value: &Value) -> Result<Value> {
         let text = json_stringify(value);
         let now = self.store.now_iso();
@@ -143,7 +133,6 @@ impl SettingsRepo {
         Ok(value.clone())
     }
 
-    /// `setIfAbsent(key, value)`: first writer wins; returns what is stored.
     pub async fn set_if_absent(&self, key: &str, value: &Value) -> Result<Value> {
         let text = json_stringify(value);
         let now = self.store.now_iso();
@@ -184,7 +173,6 @@ impl SettingsRepo {
         Ok(())
     }
 
-    /// `all()`: every key, unparseable values as `null`, ordered by key.
     pub async fn all(&self) -> Result<Map<String, Value>> {
         let c = self.store.db().heavy().await?;
         let rows = c
@@ -205,7 +193,6 @@ impl SettingsRepo {
         Ok(out)
     }
 
-    /// Raw `panel_2fa:*` rows for `twoFactorEnabledForAsync` (panel-2fa.mjs:240), same SQL.
     pub async fn two_factor_rows(&self) -> Result<Vec<(String, Option<String>)>> {
         let c = self.store.db().hot().await?;
         let rows = c

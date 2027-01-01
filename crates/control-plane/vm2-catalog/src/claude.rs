@@ -1,15 +1,3 @@
-//! The Claude model policy document (protocol/model-policy.mjs).
-//!
-//! Ports `seedDefaultPolicy` (:155, the embedded `claude_seed.json` dumped from Node), `entry`
-//! (:127), `deepMergeEntry` (:466), `normalizePolicy` (:483), `familyOfModelId` (:582),
-//! `heuristicCapabilities` (:593), `loadModelPolicy` (:609) with `persistOpus55Model` (:630) /
-//! `persistHaiku55Model` (:660), `saveModelPolicy` (:701), `resetModelPolicy` (:715),
-//! `listPolicyModels` (:1144), `syncWorkerModelsIntoPolicy` (:1156) and
-//! context-1m.mjs `normalizeContext1mWhitelist` / `shouldPassContext1m`.
-//!
-//! Every function is pure over `serde_json::Value` (insertion-ordered maps = JS object order);
-//! persistence is the caller's ([`crate::store`]).
-
 use serde_json::{Map, Value, json};
 use vm2_sched_helpers::dataplane::catalog::{
     CLAUDE_56_IDS, DOTTED_IDS, canonical_worker_id, is_catalog_model_id,
@@ -37,14 +25,12 @@ const DEFAULT_CONTEXT_1M_WHITELIST: [&str; 2] = ["claude-sonnet-5", "claude-sonn
 
 const SEED: &str = include_str!("claude_seed.json");
 
-/// `seedDefaultPolicy()` stamped `now_iso`.
 pub fn seed(now_iso: &str) -> Value {
     let mut doc: Value = serde_json::from_str(SEED).expect("claude seed json");
     doc["updated_at"] = json!(now_iso);
     doc
 }
 
-/// `entry(partial)` (model-policy.mjs:127).
 fn entry(p: &Value) -> Value {
     let g = |k: &str| p.get(k);
     let betas = g("betas");
@@ -96,7 +82,6 @@ fn entry(p: &Value) -> Value {
     }
     let caps = match g("capabilities") {
         Some(Value::Object(m)) => Value::Object(m.clone()),
-        // `{ ...undefined }` / `{ ...'str' }` → `{}` / index keys; only objects occur.
         _ => json!({}),
     };
     let display = g("display_name")
@@ -116,7 +101,6 @@ fn entry(p: &Value) -> Value {
     })
 }
 
-/// `{ ...a, ...b }` over objects (non-objects spread nothing).
 fn spread(a: Option<&Value>, b: Option<&Value>) -> Map<String, Value> {
     let mut out = obj(a);
     for (k, v) in obj(b) {
@@ -125,7 +109,6 @@ fn spread(a: Option<&Value>, b: Option<&Value>) -> Map<String, Value> {
     out
 }
 
-/// `deepMergeEntry(base, patch)`.
 pub fn deep_merge_entry(base: &Value, patch: Option<&Value>) -> Value {
     let Some(patch) = patch.filter(|p| is_obj(p)) else {
         return base.clone();
@@ -154,7 +137,6 @@ pub fn deep_merge_entry(base: &Value, patch: Option<&Value>) -> Value {
                 .or_else(|| bb.and_then(|x| x.get("drop")).cloned())
                 .unwrap_or(Value::Null),
         );
-        // `undefined` values are dropped by JSON.stringify: mirror by removing missing ones.
         if bb.and_then(|x| x.get("required")).is_none()
             && nn(pb.and_then(|x| x.get("required"))).is_none()
         {
@@ -178,7 +160,6 @@ pub fn deep_merge_entry(base: &Value, patch: Option<&Value>) -> Value {
     Value::Object(out)
 }
 
-/// `familyOfModelId(id)`.
 pub fn family_of_model_id(id: &str) -> &'static str {
     let s = id.to_lowercase();
     if s.starts_with("gpt-") || s.starts_with("codex-") {
@@ -192,13 +173,10 @@ pub fn family_of_model_id(id: &str) -> &'static str {
     "other"
 }
 
-/// The `heuristicCapabilities` shape of model-policy.mjs (CAP_46 for `claude-*-4-6` and the
-/// fallthrough); the data plane's port covers every branch.
 fn heuristic_caps(id: &str) -> Value {
     heuristic_capabilities(id)
 }
 
-/// `normalizeContext1mWhitelist(raw, fallback)`.
 fn normalize_whitelist(raw: Option<&Value>, fallback: &[&str]) -> Value {
     let Some(Value::Array(a)) = raw else {
         return json!(fallback);
@@ -218,7 +196,6 @@ fn normalize_whitelist(raw: Option<&Value>, fallback: &[&str]) -> Value {
     json!(out)
 }
 
-/// `shouldPassContext1m(model, whitelist)`.
 fn should_pass_context_1m(model: &str, whitelist: &Value) -> bool {
     let pats = normalize_whitelist(Some(whitelist), &DEFAULT_CONTEXT_1M_WHITELIST);
     pats.as_array()
@@ -235,7 +212,6 @@ fn alias_list(v: Option<&Value>) -> Vec<Value> {
     }
 }
 
-/// `[...new Set([...])]` over JSON values (SameValueZero on primitives).
 fn uniq(vals: Vec<Value>) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     for v in vals {
@@ -259,7 +235,6 @@ pub fn include_claude_56_models(setting: &mut Value) {
     }
 }
 
-/// `normalizePolicy(raw)` stamped `now_iso` where Node calls `new Date()`.
 pub fn normalize(raw: &Value, now_iso: &str) -> Value {
     let seed = seed(now_iso);
     if !is_obj(raw) {
@@ -402,7 +377,6 @@ pub fn normalize(raw: &Value, now_iso: &str) -> Value {
     })
 }
 
-/// `persistOpus55Model(repo, stored)` → `(next, dirty)`.
 fn persist_opus55(stored: &Value, now_iso: &str) -> (Value, bool) {
     if !is_obj(stored) {
         return (stored.clone(), false);
@@ -443,7 +417,6 @@ fn persist_opus55(stored: &Value, now_iso: &str) -> (Value, bool) {
     (Value::Object(next), true)
 }
 
-/// `persistHaiku55Model(repo, stored)` → `(next, dirty)`.
 fn persist_haiku55(stored: &Value, now_iso: &str) -> (Value, bool) {
     if !is_obj(stored) {
         return (stored.clone(), false);
@@ -488,7 +461,6 @@ fn persist_haiku55(stored: &Value, now_iso: &str) -> (Value, bool) {
     (Value::Object(next), true)
 }
 
-/// What `loadModelPolicy({ force })` does with the stored row: `(policy, rows to write in order)`.
 pub fn load(stored: Option<&Value>, now_iso: &str) -> (Value, Vec<Value>) {
     match stored.filter(|v| truthy(Some(v))) {
         Some(s) => {
@@ -514,7 +486,6 @@ pub fn load(stored: Option<&Value>, now_iso: &str) -> (Value, Vec<Value>) {
     }
 }
 
-/// `saveModelPolicy(next)`.
 pub fn save(next: &Value, now_iso: &str) -> Value {
     let mut p = normalize(next, now_iso);
     p["updated_at"] = json!(now_iso);
@@ -522,7 +493,6 @@ pub fn save(next: &Value, now_iso: &str) -> Value {
     p
 }
 
-/// `listPolicyModels()`.
 pub fn list_models(policy: &Value) -> Value {
     let mut rows: Vec<Value> = obj(policy.get("models"))
         .into_iter()
@@ -549,8 +519,6 @@ pub fn list_models(policy: &Value) -> Value {
     Value::Array(rows)
 }
 
-/// `syncWorkerModelsIntoPolicy(workerIds, { displayNameOf })` → `(policy, added)`; the caller
-/// persists when `added` is not empty.
 pub fn sync_worker_ids(
     policy: &Value,
     worker_ids: &[String],

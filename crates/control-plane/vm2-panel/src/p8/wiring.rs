@@ -1,20 +1,3 @@
-//! Startup wiring of the CRAG services for vm2d (server.mjs:2077-2150, :3441-3510), as functions
-//! vm2d calls — vm2d's main is not edited here.
-//!
-//! * [`DockerGuestTransport`]: vm2-crag's `GuestTransport` over vm2-slot's Docker Engine client
-//!   (`docker container inspect` → `inspect_container`, `slotExecArgv(... python3 -c ...)` →
-//!   `run_in_slot`) and the kin-slot-agent (`UnixAgentRpc` on `vms/<id>/kvm/agent.sock` with the
-//!   slot token; a cluster slot goes through `RemoteAgentRpc` when its node engine is given).
-//! * [`PanelShopAuth`]: the shop's identity seams (`isCragShopAdmin`, `allowRate('crag-shop:device')`,
-//!   `panelCookieSecure`) over the panel users store, the configured admin and the gateway rate
-//!   limiter.
-//! * [`boot`]: `cragSubscription.recover()` once (errors only logged, as server.mjs:3441), then
-//!   the shop polling jobs and the 15 s subscription expiry refresh (all leader-only vm2-jobs).
-//!
-//! Slot start wrapping (`with_runtime_admission`), `admit_inference` before a CRAG hop and
-//! `resync_slot_binding` on `license_invalid` are calls vm2d's start path / data plane make on the
-//! same `HostSubscription`; the seat is reclaimed only after a confirmed destroy (vm2-crag H2).
-
 use crate::config::PanelAdmin;
 use crate::limits::RateLimiter;
 use serde_json::Value;
@@ -29,7 +12,6 @@ use vm2_slot::jscompat_local::json::JsValue;
 use vm2_slot::slot_agent::{AgentConnOverrides, AgentRpc, UnixAgentRpc};
 use vm2_slot::slot_exec::{SlotExecOpts, SlotRun};
 
-/// `docker exec` + kin-slot-agent transport for the KVM CRAG projection.
 pub struct DockerGuestTransport<C> {
     pub engine: Arc<Engine<C>>,
     pub project_root: PathBuf,
@@ -61,7 +43,6 @@ impl<C: DockerConnector + 'static> GuestTransport for DockerGuestTransport<C> {
                 };
             }
             match self.engine.inspect_container(&container).await {
-                // `--format '{{json .State.Running}}'`.
                 Ok(Some(doc)) => {
                     let running = doc
                         .get("State")
@@ -75,7 +56,6 @@ impl<C: DockerConnector + 'static> GuestTransport for DockerGuestTransport<C> {
                         stderr: String::new(),
                     }
                 }
-                // The CLI's `Error: No such object: <name>` with exit 1.
                 Ok(None) => ExecResult {
                     ok: false,
                     code: Some(1),
@@ -171,16 +151,11 @@ impl<C: DockerConnector + 'static> GuestTransport for DockerGuestTransport<C> {
     }
 }
 
-/// Panel user lookups the shop needs (`panelUsers.getById` / `getByUsername`), sync like Node's
-/// cached `PanelUserStore`.
 pub trait ShopUsers: Send + Sync {
-    /// `(enabled, role)` of the user with this id.
     fn by_id(&self, id: &str) -> Option<(bool, String)>;
-    /// A DB user named `username` exists.
     fn username_exists(&self, username: &str) -> bool;
 }
 
-/// `isCragShopAdmin(owner)`, `allowRate('crag-shop:device')`, `panelCookieSecure(req)`.
 pub struct PanelShopAuth {
     pub users: Arc<dyn ShopUsers>,
     pub admin: PanelAdmin,
@@ -190,7 +165,6 @@ pub struct PanelShopAuth {
 }
 
 impl PanelShopAuth {
-    /// `isCragShopAdmin(owner)` (server.mjs:2103-2114).
     pub fn is_shop_admin(&self, owner: Option<&str>) -> bool {
         let Some(owner) = owner else { return false };
         if let Some(id) = owner.strip_prefix("panel:") {
@@ -221,17 +195,13 @@ impl ShopAuth for PanelShopAuth {
     }
 }
 
-/// The CRAG services vm2d assembles at startup.
 pub struct CragBoot {
     pub subscription: Arc<HostSubscription>,
     pub shop: Arc<ShopService>,
     pub gemini_shop: Option<Arc<ShopService>>,
-    /// `KIN_CRS_MOCK === '1'`.
     pub crs_mock: bool,
 }
 
-/// server.mjs:3441 + :3466-3510: `recover()` once (failure logged, never fatal), then the shop
-/// polling jobs and the subscription expiry refresh on the leader-only job runner.
 pub async fn boot(b: &CragBoot, runner: &Arc<vm2_jobs::JobRunner>) {
     if let Err(e) = b.subscription.recover(false).await {
         tracing::warn!(target: "crag-subscription", code = %e.code, "startup recovery deferred");
@@ -241,43 +211,27 @@ pub async fn boot(b: &CragBoot, runner: &Arc<vm2_jobs::JobRunner>) {
     vm2_crag::shop::jobs::register_seat_settlement(runner, b.subscription.clone());
 }
 
-/// `cragShopActivationEnabled` (server.mjs:2116): off under `KIN_CRS_MOCK=1` or
-/// `VM2API_CRAG_SHOP_AUTO_ACTIVATION=0`.
 pub fn shop_activation_enabled(env: &crate::config::Env) -> bool {
     env.get("KIN_CRS_MOCK") != Some("1") && env.get("VM2API_CRAG_SHOP_AUTO_ACTIVATION") != Some("0")
 }
 
-// ------------------------------------------------------------------------- runtime inventory
-
-/// The kernel side of the inventory probe: the authenticated `/health` call over the slot's
-/// kernel socket (D-package UDS client) and the slot facts `listTargets` / `resolveKernelDataplane`.
 pub trait KernelHealth: Send + Sync {
-    /// `listTargets()` (every slot record, `getVm` view).
     fn list_targets(&self) -> Vec<Value>;
-    /// `resolveKernelDataplane(vm, routing) === 'crag'`.
     fn selects_crag(&self, vm: &Value) -> bool;
-    /// `isNativeNodeVm(vm)`.
     fn is_native_node(&self, vm: &Value) -> bool;
-    /// `rustKernelPaths(exec).runDir` of the slot (None = no run dir).
     fn run_dir(&self, vm: &Value) -> Option<PathBuf>;
-    /// `rustKernelHealth(exec, { requireInternalToken: true })` + `rustKernelReachable`.
     fn health<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Option<(Value, bool)>>;
-    /// `checkCragLicense(projectRoot, { ...vm, dataplane: 'crag', crag_kernel_version: 'v2' })`.
     fn check_license(&self, vm: &Value) -> Value;
 }
 
-/// `createCragRuntimeInventory` probe over the local Docker Engine (`observeWatchdogContainer`)
-/// and the slot's published kernel.json (`publishedConfig`).
 pub struct DockerInventoryProbe<C> {
     pub engine: Arc<Engine<C>>,
     pub kernel: Arc<dyn KernelHealth>,
-    /// `exec.runRoot` (`KIN_SLOT_RUN_ROOT`), part of the cache key.
     pub run_root: String,
 }
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
-/// `publishedConfig(exec)` for a kernel.json path → (cache key, selects CRAG).
 pub fn published_config(path: Option<&std::path::Path>) -> (String, bool) {
     use std::io::Read;
     let Some(path) = path else {
@@ -323,7 +277,6 @@ pub fn published_config(path: Option<&std::path::Path>) -> (String, bool) {
     )
 }
 
-/// `observeWatchdogContainer(vm)` from an inspect document (`None` = 404).
 pub fn observe_state(doc: Option<&JsValue>) -> vm2_crag::inventory::Physical {
     use vm2_crag::inventory::Physical;
     let p = |s: &str, r: bool| Physical {
@@ -415,28 +368,17 @@ impl<C: DockerConnector + 'static> vm2_crag::inventory::InventoryProbe for Docke
     }
 }
 
-// ------------------------------------------------------------------------- slot licenses
-
-/// `projectRemoteGrant(vm, code)` for a cluster slot (vm2-cluster); local slots use
-/// `FsLicense::project_local_grant`.
 pub trait RemoteGrant: Send + Sync {
     fn project<'a>(&'a self, vm: &'a Value, code: &'a str) -> BoxFut<'a, Result<(), String>>;
 }
 
-/// `getVm(projectRoot, id)`.
 pub type GetVm = Arc<dyn Fn(&str) -> Option<Value> + Send + Sync>;
-/// `listVms(projectRoot).map(getVm)`.
 pub type ListVms = Arc<dyn Fn() -> Vec<Value> + Send + Sync>;
 
-/// The production [`crate::p8::SlotLicenses`]: vm2-crag's `FsLicense` (`getCragLicense`,
-/// `activateCragLicense`, `resolveCragVoucherKind`, `redeemCragDeviceVoucher`, universal grant
-/// distribution) and `HostSubscription::activate_voucher`.
 pub struct FsSlotLicenses {
     pub license: Arc<vm2_crag::license::slot::FsLicense>,
     pub subscription: Arc<HostSubscription>,
-    /// `getVm(projectRoot, id)` (re-read after a redemption: `getTarget`).
     pub get_vm: GetVm,
-    /// `listVms` → `getVm` for the grant distribution.
     pub list_vms: ListVms,
     pub remote: Option<Arc<dyn RemoteGrant>>,
 }
@@ -451,7 +393,6 @@ fn license_answer(
     let (lic, machine_code, key_id) = r;
     let mut o = serde_json::Map::new();
     o.insert("license".into(), lic.0);
-    // `machineExport(machine_code, keyId)`.
     let code = machine_code.unwrap_or_default();
     o.insert("machine_code".into(), Value::String(code.clone()));
     if !code.is_empty() {
@@ -488,9 +429,7 @@ impl crate::p8::SlotLicenses for FsSlotLicenses {
             initialize,
             prefer_installed,
         ));
-        // The host-side files say nothing about the guest: it may still sit behind a failed
-        // delivery's `sync-pending` fence on the old grant (#4793). Reported beside the license,
-        // not as a verdict on it: an unreachable guest agent is not proof the kernel refuses.
+        // Report guest `sync-pending` fence beside the license, not as a verdict on it.
         let id = vm.get("id").and_then(Value::as_str).unwrap_or("");
         if let Some(e) = self.subscription.kvm_sync_pending().get(id) {
             if let Some(o) = answer.as_object_mut() {
@@ -548,8 +487,6 @@ impl crate::p8::SlotLicenses for FsSlotLicenses {
             .map_err(lic_failure)
     }
     async fn distribute_universal(&self) {
-        // `distributeCragUniversalGrant(projectRoot)`: copy the installation grant to every slot
-        // (remote slots through the node); per-slot errors are collected and ignored by the route.
         let Ok(Some(code)) = self.license.read_universal_code() else {
             return;
         };
@@ -571,13 +508,6 @@ impl crate::p8::SlotLicenses for FsSlotLicenses {
     }
 }
 
-// ------------------------------------------------------------------------- kernel operations
-
-/// The installer / cache / fleet side of the kernel routes that stays with vm2-slot (S6/S6b):
-/// `installKernelTargets` (journalled and resumable),
-/// the cache pull, the binary writers, `syncInstalledKernels` (`SlotLifecycle::
-/// sync_installed_kernels` over `FleetOps`), the dataplane switch, wrap-cli repair and the
-/// official-CC execution layer. vm2d implements it; every result is Node's object.
 #[async_trait::async_trait]
 pub trait KernelInstaller: Send + Sync {
     async fn pull(&self, kernel: &str, tag: &str, latest: bool) -> Value;
@@ -601,23 +531,16 @@ pub trait KernelInstaller: Send + Sync {
     fn host_supports(&self, vm: &Value, cap: &str) -> bool;
     fn capture_wrap_sample(&self, vm: &Value) -> Value;
     async fn wrap_repair(&self, id: &str, mode: &str) -> (u16, Value);
-    /// `KernelSwitchRuntime` + routing for one switch (`SwitchCtx`).
     fn switch_ctx(&self, bind: bool) -> vm2_slot::lifecycle::kernel_switch::SwitchCtx;
-    /// The official-CC execution layer and the routing's `official_cc` config.
     fn official_cc(&self) -> (Arc<dyn vm2_slot::official_cc::OfficialCcExec>, Value);
-    /// `getCragLicense(...).license` x2 for `/kernels`.
     fn licenses(&self, vm: &Value) -> (Value, Value);
 }
 
-/// The production [`crate::handlers::kernels::KernelOps`]: catalogue / pins / release listing
-/// from vm2-crag, kernel switch and official CC on the vm2-slot `SlotLifecycle` (one queue per
-/// slot, exits never touched), the rest through [`KernelInstaller`].
 pub struct SlotKernelOps {
     pub lifecycle: Arc<vm2_slot::lifecycle::SlotLifecycle>,
     pub catalog: vm2_crag::kernel_catalog::CatalogEnv,
     pub trust: Arc<vm2_crag::package::FsPackageTrust>,
     pub fetch: Arc<dyn vm2_crag::fetch::Fetch>,
-    /// `GITHUB_TOKEN` / `VM2API_GITHUB_TOKEN`.
     pub github_token: Option<String>,
     pub installer: Arc<dyn KernelInstaller>,
     pub official_cc_jobs: Arc<vm2_slot::official_cc::OfficialCcJobs>,
@@ -716,7 +639,6 @@ impl crate::handlers::kernels::KernelOps for SlotKernelOps {
         };
         let this = self.lifecycle.clone();
         let vm_id = id.to_string();
-        // One command on the slot's serial queue (Node: the route's setImmediate job).
         let r = self
             .lifecycle
             .exec
@@ -774,7 +696,6 @@ impl crate::handlers::kernels::KernelOps for SlotKernelOps {
             .unwrap_or(Value::Null)
     }
     fn can_official_cc(&self, vm: &Value) -> bool {
-        // `canOfficialCc(vm.claude?.mode)` (the route reads `claude.mode` only).
         let mut probe = vm2_slot::jscompat_local::json::JsObject::new();
         if let Some(m) = vm.get("claude").and_then(|c| c.get("mode")) {
             let mut c = vm2_slot::jscompat_local::json::JsObject::new();

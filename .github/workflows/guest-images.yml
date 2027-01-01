@@ -1,4 +1,3 @@
-# Guest OS layers change independently of application releases.
 name: guest-images
 
 on:
@@ -73,7 +72,6 @@ jobs:
           cache-from: type=gha,scope=kin-os-${{ matrix.guest.directory }}-${{ matrix.arch }}
           cache-to: type=gha,scope=kin-os-${{ matrix.guest.directory }}-${{ matrix.arch }},mode=max
 
-  # Optional slot desktop companion (src/lib/vm/slot-desktop.mjs DESKTOP_IMAGE).
   desktop:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -100,7 +98,6 @@ jobs:
           cache-from: type=gha,scope=kin-desktop
           cache-to: type=gha,scope=kin-desktop,mode=max
 
-  # URLs must match src/lib/vm/os-catalog.mjs kvm.cloud_image.
   kvm:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -152,7 +149,6 @@ jobs:
           cache-from: type=gha,scope=kin-kvm-${{ matrix.family }}-${{ matrix.tag }}
           cache-to: type=gha,scope=kin-kvm-${{ matrix.family }}-${{ matrix.tag }},mode=max
 
-  # Optional Phase B pinned Linux 6.12 LTS custom KVM kernel (opt-in via workflow_dispatch).
   custom-kernel:
     if: github.event_name == 'workflow_dispatch' && inputs.build_custom_kernel == true
     runs-on: ubuntu-latest

@@ -72,10 +72,6 @@ function toInput(form: Form): ClusterNodeInput {
   }
 }
 
-/**
- * 两步接入：先探测拿主机指纹（顺带验证认证和 Docker），确认后再固定指纹写入。
- * 表单里的凭证只在这两次请求里出现，服务端不回传。
- */
 export function JoinVpsDialog({
   open,
   onOpenChange,
@@ -99,7 +95,6 @@ export function JoinVpsDialog({
 
   const set = <K extends keyof Form>(key: K, value: Form[K]) => {
     setForm((cur) => ({ ...cur, [key]: value }))
-    // Any edit invalidates the fingerprint the operator is about to confirm.
     setProbe(null)
   }
 

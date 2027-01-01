@@ -365,10 +365,15 @@ fn check_caller_frame(frame: &str, meta: &ParsedFrameMeta<'_>) -> Result<(), Pro
     Ok(())
 }
 
-fn restore_json_value_paths_and_shas(val: &mut Value, id_map: &gateway_ir::AttemptIdMap) -> bool {
+fn restore_json_value_paths_and_shas(
+    val: &mut Value,
+    id_map: &gateway_ir::AttemptIdMap,
+    force_win_forward_slash: bool,
+) -> bool {
     match val {
         Value::String(s) => {
-            let restored = id_map.restore_virtual_paths_in_text(s);
+            let restored =
+                id_map.restore_virtual_paths_in_text_with_style(s, force_win_forward_slash);
             let restored = id_map.restore_git_shas_in_text(&restored);
             let restored = id_map.restore_brand_aliases_in_text(&restored);
             if restored != *s {
@@ -381,14 +386,14 @@ fn restore_json_value_paths_and_shas(val: &mut Value, id_map: &gateway_ir::Attem
         Value::Array(arr) => {
             let mut changed = false;
             for item in arr {
-                changed |= restore_json_value_paths_and_shas(item, id_map);
+                changed |= restore_json_value_paths_and_shas(item, id_map, force_win_forward_slash);
             }
             changed
         }
         Value::Object(map) => {
             let mut changed = false;
             for v in map.values_mut() {
-                changed |= restore_json_value_paths_and_shas(v, id_map);
+                changed |= restore_json_value_paths_and_shas(v, id_map, force_win_forward_slash);
             }
             changed
         }
@@ -713,6 +718,7 @@ pub struct SseStreamProcessor {
     recovered_thinking_only: bool,
     path_restorers: BTreeMap<usize, gateway_ir::StreamingPathAndShaRestorer>,
     path_block_kinds: BTreeMap<usize, PathRestoreBlockKind>,
+    path_tool_win_forward_slash: BTreeMap<usize, bool>,
     persona_maskers: BTreeMap<usize, PersonaTextStreamMasker>,
     persona_block_types: BTreeMap<usize, CompactString>,
     json_parse_count: usize,
@@ -767,6 +773,7 @@ impl SseStreamProcessor {
             recovered_thinking_only: false,
             path_restorers: BTreeMap::new(),
             path_block_kinds: BTreeMap::new(),
+            path_tool_win_forward_slash: BTreeMap::new(),
             persona_maskers: BTreeMap::new(),
             persona_block_types: BTreeMap::new(),
             json_parse_count: 0,
@@ -1742,8 +1749,19 @@ impl SseStreamProcessor {
                     "tool_use" => {
                         self.path_block_kinds
                             .insert(idx, PathRestoreBlockKind::ToolUse);
+                        let force_win_forward =
+                            cb_val.get("name").and_then(Value::as_str).is_some_and(|n| {
+                                gateway_ir::tool_prefers_win_forward_slash(
+                                    id_map.to_client_tool_name(n),
+                                )
+                            });
+                        if force_win_forward {
+                            self.path_tool_win_forward_slash.insert(idx, true);
+                        } else {
+                            self.path_tool_win_forward_slash.remove(&idx);
+                        }
                         if let Some(input) = cb_val.as_object_mut().and_then(|o| o.get_mut("input"))
-                            && restore_json_value_paths_and_shas(input, &id_map)
+                            && restore_json_value_paths_and_shas(input, &id_map, force_win_forward)
                         {
                             return (true, false, Vec::new());
                         }
@@ -1794,8 +1812,19 @@ impl SseStreamProcessor {
                 self.path_block_kinds.insert(idx, kind);
                 if let Some(orig) = delta.get(field).and_then(Value::as_str).map(str::to_owned) {
                     if !orig.is_empty() {
+                        let force_win_forward = is_json
+                            && self
+                                .path_tool_win_forward_slash
+                                .get(&idx)
+                                .copied()
+                                .unwrap_or(false);
                         let restorer = self.path_restorers.entry(idx).or_default();
-                        let next = restorer.push(&orig, &id_map, is_json);
+                        let next = restorer.push_with_win_forward_slash(
+                            &orig,
+                            &id_map,
+                            is_json,
+                            force_win_forward,
+                        );
                         if next.is_empty() {
                             return (true, true, Vec::new());
                         }
@@ -1824,13 +1853,18 @@ impl SseStreamProcessor {
 
     fn flush_path_restorer(&mut self, idx: usize) -> Option<Bytes> {
         let id_map = self.text_path_id_map.clone()?;
+        let force_win_forward = self
+            .path_tool_win_forward_slash
+            .remove(&idx)
+            .unwrap_or(false);
         let mut restorer = self.path_restorers.remove(&idx)?;
         let kind = self
             .path_block_kinds
             .remove(&idx)
             .unwrap_or(PathRestoreBlockKind::Text);
         let is_json = kind == PathRestoreBlockKind::ToolUse;
-        let tail = restorer.flush(&id_map, is_json);
+        let tail =
+            restorer.flush_with_win_forward_slash(&id_map, is_json, is_json && force_win_forward);
         if tail.is_empty() {
             return None;
         }
@@ -3007,5 +3041,154 @@ mod tests {
             error_class_from_sse_error(&third_party),
             ErrorClass::Client4xx
         );
+    }
+
+    #[tokio::test]
+    async fn anthropic_sse_restores_bash_tool_forward_slash_and_other_tools_backslash() {
+        let mut id_map = gateway_ir::AttemptIdMap::new();
+        id_map.record_path_mapping(r"C:\Users\alice", "/home/techacc");
+        id_map.record_path_mapping("D:", "/home/techacc/drives/d");
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut proc =
+            SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
+                .with_text_path_id_map(Some(std::sync::Arc::new(id_map)));
+
+        let frames = [
+            (
+                "message_start",
+                serde_json::json!({
+                    "type": "message_start",
+                    "message": {"id":"msg_5447","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}
+                }),
+            ),
+            (
+                "content_block_start",
+                serde_json::json!({
+                    "type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": r#"JSON {"path":"/home/tech"#}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": r#"acc/中文/🧪/a.rs"}"#}
+                }),
+            ),
+            (
+                "content_block_stop",
+                serde_json::json!({"type": "content_block_stop", "index": 0}),
+            ),
+            (
+                "content_block_start",
+                serde_json::json!({
+                    "type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": r#"{"command":"cd /home/tech"#}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": r#"acc/中文/🧪 && ls /home/techacc/dri"#}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": r#"ves/d/work/项目"}"#}
+                }),
+            ),
+            (
+                "content_block_stop",
+                serde_json::json!({"type": "content_block_stop", "index": 1}),
+            ),
+            (
+                "content_block_start",
+                serde_json::json!({
+                    "type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_2", "name": "Edit", "input": {}}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": r#"{"file_path":"/home/tech"#}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": r#"acc/中文/🧪/src/main.rs","old_string":"/home/techacc/drives/d/work/项目","payload":"{\"path\":\"/home/tech"#}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": r#"acc/中文/日本語/🧪.rs\"}"}"#}
+                }),
+            ),
+            (
+                "content_block_stop",
+                serde_json::json!({"type": "content_block_stop", "index": 2}),
+            ),
+            ("message_stop", serde_json::json!({"type": "message_stop"})),
+        ];
+
+        for (ev_name, payload) in frames {
+            let wire = format!("event: {ev_name}\ndata: {payload}\n\n");
+            for byte in wire.as_bytes().chunks(1) {
+                proc.push_chunk(byte).await.unwrap();
+            }
+        }
+        proc.finish().await.unwrap();
+
+        let mut text_out = String::new();
+        let mut bash_json = String::new();
+        let mut edit_json = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            let s = std::str::from_utf8(&chunk).unwrap();
+            for line in s.lines() {
+                if let Some(data) = line.strip_prefix("data: ")
+                    && let Ok(v) = serde_json::from_str::<Value>(data)
+                    && v["type"] == "content_block_delta"
+                {
+                    match v["index"].as_u64() {
+                        Some(0) => text_out.push_str(v["delta"]["text"].as_str().unwrap_or("")),
+                        Some(1) => {
+                            bash_json.push_str(v["delta"]["partial_json"].as_str().unwrap_or(""))
+                        }
+                        Some(2) => {
+                            edit_json.push_str(v["delta"]["partial_json"].as_str().unwrap_or(""))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let embedded = text_out.strip_prefix("JSON ").expect("text prefix");
+        let embedded_v: Value =
+            serde_json::from_str(embedded).expect("embedded JSON must remain valid");
+        assert_eq!(embedded_v["path"], r"C:\Users\alice\中文\🧪\a.rs");
+
+        let bash_v: Value = serde_json::from_str(&bash_json).expect("valid bash json");
+        assert_eq!(
+            bash_v["command"],
+            "cd C:/Users/alice/中文/🧪 && ls D:/work/项目"
+        );
+
+        let edit_v: Value = serde_json::from_str(&edit_json).expect("valid edit json");
+        assert_eq!(edit_v["file_path"], r"C:\Users\alice\中文\🧪\src\main.rs");
+        assert_eq!(edit_v["old_string"], r"D:\work\项目");
+        let inner: Value = serde_json::from_str(edit_v["payload"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["path"], r"C:\Users\alice\中文\日本語\🧪.rs");
     }
 }

@@ -14,21 +14,11 @@ export type TierKey =
   | 'none'
   | 'unknown'
 
-/**
- * 账号等级的视觉皮肤。等级轴与健康状态轴正交：
- * 状态用形状 + 状态色（`StatusMark`），等级用色相——实心徽标、表格行首 2px、
- * 机架刀片左沿色标。等级是分类，状态才是运营信号，所以不再整卡染色。
- *
- * `none`（无凭证）不着色。Codex / GPT 槽用绿相，不走 Claude Pro/Max。
- */
 export type TierVisual = {
   key: TierKey
   label: string
-  /** 表格行左侧 2px 色条 + 行 hover 底色。 */
   row: string
-  /** 等级 badge：实心高饱身份色。淡底淡字在一屏十几张卡里认不出来。 */
   badge: string
-  /** 借用另一等级的色相时的取色键（Team 席位）；`key` 仍是真实等级，不参与统计。 */
   accent?: 'pro' | 'max'
 }
 
@@ -70,7 +60,6 @@ const SKIN: Record<'pro' | 'max' | 'codex' | 'gemini', TierVisual> = {
   },
 }
 
-/** Team 席位借用 Pro / Max 的色相：Standard 对 Pro，Premium 对 Max。 */
 const TEAM_SEAT_ACCENT: Record<'standard' | 'premium', 'pro' | 'max'> = {
   standard: 'pro',
   premium: 'max',
@@ -90,7 +79,6 @@ export function tierVisual(vm: Vm | undefined): TierVisual {
   const seat =
     key === 'team' ? teamSeat(vm?.verified_subscription?.seat_tier) : null
   if (seat) {
-    // 席位未验证的 Team 不猜档，仍走下面的灰色。
     const accent = TEAM_SEAT_ACCENT[seat]
     return { ...SKIN[accent], key: 'team', label: label || 'Team', accent }
   }

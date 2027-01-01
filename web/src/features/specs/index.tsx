@@ -59,13 +59,6 @@ import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
 import { ComputerDatabaseManager } from './computer-database-manager'
 import { CustomSpecManager } from './custom-spec-manager'
 
-/*
-THESIS: 规格 is the factory sheet every new slot is stamped from; the guest's own view of its hardware proves it.
-OWN-WORLD: Graphite Operate console. Teal only on the save action. StatusMark is the only health language.
-FIRST VIEWPORT: form groups left in decision order; right rail = host KVM state + the DMI readout the guest will see.
-ANTI-PATTERN: settings soup in one card, decorative chips, hero metrics.
-*/
-
 type Draft = Record<string, unknown>
 
 const SMBIOS_FIELDS = [
@@ -109,7 +102,6 @@ function Group({
   title: string
   desc?: ReactNode
   summary: ReactNode
-  /** 这一组有校验错误时展开，避免错误藏在收起的配置里。 */
   forceOpen?: boolean
   children: ReactNode
 }) {
@@ -158,7 +150,6 @@ function FieldError({ id, text }: { id?: string; text?: string }) {
   )
 }
 
-/** 宿主 KVM 的一句话状态：create-options 的探测是按已保存配置跑的。 */
 function hostTone(
   kvm: { ok: boolean; accel: 'kvm' | 'tcg' | null } | undefined
 ): StatusTone {
@@ -169,7 +160,6 @@ function hostTone(
   return { key: 'kvm', text: '不可用', cls: 'bad' }
 }
 
-/** 新建与导入页打开时默认预选的槽位项预览。 */
 function SlotDefaultsReadout({ cfg }: { cfg: VmRoutingConfig }) {
   const rows: [string, string][] = [
     ['平台', cfg.default_platform === 'openai' ? 'GPT (Codex)' : 'Claude'],
@@ -210,7 +200,6 @@ function SlotDefaultsReadout({ cfg }: { cfg: VmRoutingConfig }) {
   )
 }
 
-/** 客户机里 dmidecode / ip link 会读到的值。每槽随机的部分如实标出。 */
 function GuestReadout({ cfg }: { cfg: VmRoutingConfig }) {
   const rows: [string, string, boolean?][] = [
     ...SMBIOS_FIELDS.map(
@@ -253,7 +242,6 @@ function AdminDefaults() {
   const [draft, setDraft] = useState<Draft | null>(null)
   const hydrated = useRef(false)
 
-  // 首次拿到服务端值时落草稿；之后只在保存成功后重新对齐。
   useEffect(() => {
     if (hydrated.current || !routing.data) return
     hydrated.current = true
@@ -275,7 +263,6 @@ function AdminDefaults() {
       ? String(value.disk_gb)
       : String(cfg.disk_gb)
   const firstError = Object.values(errors)[0]
-  // 比较原始输入（MAC、磁盘可能处在非法的中间态），不比较归一后的值。
   const serverCfg = normalizeVmConfig(server)
   const dirty =
     draft !== null &&
@@ -780,10 +767,6 @@ function SpecSection({
   )
 }
 
-/**
- * 规格页（全部已登录成员可见）。管理员：全局默认（routing.vm）+ 共享自定义规格 + 共享真机数据库；
- * 非管理员（user / super）：只有两个共享区，不请求管理员专属的 /api/panel/routing。
- */
 export function SpecsPage() {
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'

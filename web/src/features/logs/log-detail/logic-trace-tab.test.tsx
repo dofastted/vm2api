@@ -132,7 +132,6 @@ describe('LogicTraceTab correlation and error diagnostics (#1845)', () => {
     expect(html).toContain('focus-visible:opacity-100')
     expect(html).toContain('pointer-coarse:opacity-100')
     expect(html).not.toContain('role="button"')
-    // 技术时间线标题仅出现一次（不再重复渲染）
     expect(html.match(/技术时间线/g)).toHaveLength(1)
   })
 

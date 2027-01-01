@@ -145,6 +145,17 @@ describe('isProxyFailedOrDead & quickSelectProxyIds', () => {
       quickSelectProxyIds([localIdle, bound, idle1, idle2], 'idle')
     ).toEqual(['px-idle-1', 'px-idle-2'])
   })
+
+  it('excludes Gemini-capable rows when idle status cannot be verified', () => {
+    const rows = [
+      px({ id: 'socks', kind: 'socks5' }),
+      px({ id: 'http', kind: 'http' }),
+      px({ id: 'v6', address_family: 6 }),
+      px({ id: 'bound', address_family: 6, bound_vm_ids: ['vm'] }),
+    ]
+    expect(quickSelectProxyIds(rows, 'idle', null)).toEqual(['v6'])
+    expect(quickSelectProxyIds(rows, 'idle')).toEqual(['socks', 'http', 'v6'])
+  })
 })
 
 describe('partitionProxyBatchTargets & summarizeProxyBatchImpact', () => {
@@ -200,6 +211,7 @@ describe('partitionProxyBatchTargets & summarizeProxyBatchImpact', () => {
     expect(impact).toEqual({
       boundProxies: 2,
       totalBoundVms: 3,
+      accounts: ['Claude · vm-1', 'Claude · vm-2', 'Claude · vm-3'],
       localCount: 1,
     })
   })
@@ -214,7 +226,6 @@ describe('selection & confirm phrase helpers', () => {
     const s2 = toggleProxyRangeSelection(ordered, s1, 'p3', 'p1', true)
     expect([...s2]).toEqual(['p1', 'p2', 'p3'])
 
-    // Shift-clicking an already selected item clears the range.
     const s3 = toggleProxyRangeSelection(ordered, s2, 'p2', 'p3', true)
     expect([...s3]).toEqual(['p1'])
   })
@@ -534,7 +545,6 @@ describe('anthropic failure text and keep-selected hint', () => {
       )
       expect(text).toMatch(/[\u4e00-\u9fa5]/)
       expect(text).not.toContain(code)
-      // 每个已登记的码都要有自己的文案，不能悄悄落到通用兜底。
       expect(text).not.toBe('检测失败')
     }
   })
@@ -579,7 +589,6 @@ describe('anthropic failure text and keep-selected hint', () => {
   })
 
   it('does not blame a proxy when the control plane dialled out directly', () => {
-    // The control-plane row has no proxy: "代理无法连到 / 连接代理超时" would name the wrong party.
     for (const code of ['target_unreachable', 'timeout'] as const) {
       const text = anthropicFailureText(
         anth({ ok: false, latency_ms: null, code, mode: 'direct' })
@@ -587,7 +596,6 @@ describe('anthropic failure text and keep-selected hint', () => {
       expect(text).toContain('api.anthropic.com')
       expect(text).not.toContain('代理')
     }
-    // Through a proxy the same codes still name the proxy.
     expect(
       anthropicFailureText(
         anth({ ok: false, latency_ms: null, code: 'timeout', mode: 'proxy' })
@@ -618,7 +626,6 @@ describe('anthropicBadgeView', () => {
     expect(ANTHROPIC_LATENCY_WARN_MS).toBe(1000)
     const view = (latency_ms: number) =>
       anthropicBadgeView({ ...base, anthropic: anth({ latency_ms }) })
-    // 300 是「到代理一次握手」的阈值；这条检测至少 3–4 个往返，490ms 是常态，不能标慢。
     for (const ms of [120, 300, 301, 490, 999, 1000]) {
       const v = view(ms)
       expect(v).toMatchObject({ kind: 'ok', text: `${ms}ms`, slow: false })

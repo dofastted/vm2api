@@ -29,7 +29,6 @@ type GeminiWindowPick = {
 function parseResetMs(resetAt: string | null | undefined): number {
   if (!resetAt) return NaN
   const ms = Date.parse(resetAt)
-  // Protobuf zero timestamps (`1970-01-01T00:00:00Z`) mean window not started, not expired.
   return Number.isFinite(ms) && ms > 0 ? ms : NaN
 }
 
@@ -40,8 +39,6 @@ function pickTightestWindow(
   }>,
   now: number
 ): GeminiWindowPick {
-  // Reset windows no longer describe current capacity. Missing or zero-epoch reset
-  // times retain their existing meaning, matching the scheduler's quota admission.
   const currentEntries = entries.filter((entry) => {
     const reset = parseResetMs(entry.reset_at)
     return !Number.isFinite(reset) || reset > now
@@ -86,10 +83,6 @@ export function geminiQuotaWindows(
   fiveHour: GeminiWindowPick
   weekly: GeminiWindowPick
 } {
-  // Hide numeric readings when no OAuth subscription exists or the snapshot
-  // was explicitly marked unknown. Stale snapshots retain their last valid
-  // non-expired window readings while surfacing stale copy via
-  // `geminiQuotaLabel` so cards never falsely collapse to "从未探测".
   if (
     environment.auth_method !== 'oauth' ||
     environment.quota_status?.snapshot_state === 'unknown' ||
@@ -101,8 +94,6 @@ export function geminiQuotaWindows(
     }
   }
   const groups = environment.account?.quota_groups ?? []
-  // /usage normalizes the period, but hosts can supply different bucket IDs.
-  // Prefer a usable canonical bucket; keep aliases from the shared group.
   const dedicated =
     /(?:^|[^a-z0-9])(?:3p|third[ _-]party|anthropic|openai|claude|gpt|argon)(?:[^a-z0-9]|$)/i
   const shared = groups.flatMap((group) =>
@@ -126,8 +117,6 @@ export function geminiQuotaWindows(
   const weekly = groupWindow('weekly')
   if (fiveHour && weekly) return { fiveHour, weekly }
 
-  // Older hosts only send per-model quotas. A partial group snapshot can
-  // fill a missing period from a shared Gemini model, never from a 3P model.
   const account = environment.account
   const quotas = (account?.quotas ?? []).filter((quota) => {
     if (isGeminiAuxTabModel(quota.model)) return false
@@ -164,10 +153,6 @@ export function buildProxyMap(
   return map
 }
 
-/**
- * 轻量时间边界状态值：仅统计 `restriction.until` 与配额窗口 `reset_at` 在 `now` 时已跨过的边界数。
- * 未跨边界时返回值恒定，列表缓存可安全复用原 `Vm` 引用；一旦跨过到期/重置边界即触发单条重算。
- */
 export function geminiSlotExpiryEpoch(
   environment: GeminiEnvironment,
   now: number
@@ -198,7 +183,6 @@ export function geminiSlotExpiryEpoch(
   return epoch
 }
 
-/** 是否存在尚未到期的 restriction 或配额 reset_at（用于按需启用共享 60s 刷新时钟）。 */
 export function hasGeminiPendingExpiry(
   environments?: readonly GeminiEnvironment[]
 ): boolean {

@@ -1866,7 +1866,7 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
         serde_json::from_slice(&ant_ct.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(
         ant_ct_json["input_tokens"].as_u64(),
-        Some(14),
+        Some(11),
         "Anthropic /v1/messages/count_tokens must estimate locally even under legacy calibrated mode"
     );
     assert_eq!(
@@ -1894,7 +1894,7 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
     let ant_ct_alias_json: Value =
         serde_json::from_slice(&ant_ct_alias.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
-    assert_eq!(ant_ct_alias_json["input_tokens"].as_u64(), Some(14));
+    assert_eq!(ant_ct_alias_json["input_tokens"].as_u64(), Some(11));
     assert_eq!(ant_ct_hits.load(Ordering::SeqCst), 0);
 
     let resp_ct = app

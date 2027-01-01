@@ -1,8 +1,3 @@
-//! Dashboard usage aggregator: rolls `usage_logs` up into `usage_dashboard_hourly`, `_daily`,
-//! `_hourly_users`, `_daily_users`, `_hourly_models`, `_hourly_accounts` under the PG advisory lock
-//! `vm2api_dashboard_aggregator_v1`. Buckets are UTC hours and UTC days. A leader job runs a pass every
-//! 60 s (first after 5 s) on one `heavy` pool connection.
-
 use crate::usage::UsageDeps;
 use deadpool_postgres::GenericClient;
 use serde_json::{Value, json};
@@ -17,7 +12,6 @@ pub const V2_WATERMARK_KEY: &str = "dashboard_rollup_v2_watermark";
 pub const BACKFILL_CURSOR_KEY: &str = "dashboard_rollup_v2_backfill_cursor";
 pub const SCHEMA_VERSION: i64 = 2;
 pub const PRUNED_THROUGH_KEY: &str = "usage_logs_pruned_through";
-/// Panel cache namespaces a finished pass invalidates.
 pub const INVALIDATE_NAMESPACES: [&str; 5] = [
     "stats",
     "stats-filtered",
@@ -30,11 +24,9 @@ const IDLE_RECONCILE_MS: i64 = 5 * 60_000;
 const DEFAULT_BACKFILL_DAYS_PER_TICK: i64 = 7;
 const OUTBOX_RETENTION_HOURS: i64 = 24;
 const HOUR_MS: i64 = 3_600_000;
-/// Every pass recomputes this much before the watermark, so rows that land late still count.
 pub const LOOKBACK_MS: i64 = 2 * HOUR_MS;
 const DAY_MS: i64 = 86_400_000;
 
-/// Idle state of `runDashboardAggregation` (`localUsageDirty`, `lastReconcileAt`).
 #[derive(Default)]
 pub struct AggState {
     dirty: AtomicBool,
@@ -48,7 +40,6 @@ impl AggState {
             last_reconcile_ms: AtomicI64::new(0),
         }
     }
-    /// `markDashboardUsageDirty()`.
     pub fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::SeqCst);
     }
@@ -99,7 +90,6 @@ fn sla_ok_pred() -> String {
     )
 }
 
-/// `parseSettingValue(raw)`.
 fn parse_setting(raw: Option<&str>) -> Value {
     match raw {
         None | Some("") => Value::Null,
@@ -107,7 +97,6 @@ fn parse_setting(raw: Option<&str>) -> Value {
     }
 }
 
-/// `parseSchemaVersion(raw)`.
 fn parse_schema_version(raw: Option<&str>) -> i64 {
     let n = match parse_setting(raw) {
         Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
@@ -132,9 +121,7 @@ fn setting_str(raw: Option<&str>) -> String {
 
 type PgErr = tokio_postgres::Error;
 
-/// node-postgres sends every parameter as text and lets the server cast (`$1::timestamptz`); a typed
-/// client would have to bind a timestamp. Cast placeholders through text so the bound `String`s work
-/// and the server performs exactly Node's conversion.
+/// Bind text params and cast via `::text` so PG parses timestamps/dates uniformly.
 fn text_params(sql: &str) -> String {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| {
@@ -177,7 +164,6 @@ async fn mark_schema_ready<C: GenericClient>(
     .map(|_| ())
 }
 
-/// Rollup readiness (`readDashboardRollupStateAsync`).
 #[derive(Clone, Debug, Default)]
 pub struct RollupState {
     pub version: i64,
@@ -227,7 +213,6 @@ pub async fn read_rollup_state<C: GenericClient>(c: &C) -> Option<RollupState> {
     })
 }
 
-/// `aggregateRangeInTx(client, { hourlySinceIso, hourlyUntilIso, dailySinceIso, dailyUntilIso })`.
 async fn aggregate_range<C: GenericClient>(
     c: &C,
     hourly_since: &str,
@@ -661,7 +646,6 @@ fn resolve_full_backfill_start_ms(
     Some(min_hour)
 }
 
-/// `runChunkedBackfill(client, { startMs, endMs, maxChunks, saveCursor })`.
 async fn chunked_backfill(
     c: &mut deadpool_postgres::Object,
     start_ms: i64,
@@ -726,7 +710,6 @@ async fn chunked_backfill(
     Ok(out)
 }
 
-/// Result of one pass (`runDashboardAggregation` return value).
 #[derive(Clone, Debug, PartialEq)]
 pub struct AggResult {
     pub skipped: bool,
@@ -754,7 +737,6 @@ impl AggResult {
     }
 }
 
-/// `runDashboardAggregation(pool, opts)`.
 pub async fn run_aggregation(
     d: &UsageDeps,
     state: &AggState,
@@ -1092,7 +1074,6 @@ async fn run_locked(
     })
 }
 
-/// `resetWatermarkBefore(pool, sinceIso)`.
 pub async fn reset_watermark_before(
     d: &UsageDeps,
     state: &AggState,
@@ -1135,8 +1116,6 @@ pub async fn reset_watermark_before(
     Ok(n > 0)
 }
 
-/// `startDashboardAggregator(pool)` as a vm2-jobs leader task (60 s; first run after 5 s;
-/// `VM2API_DASHBOARD_AGGREGATOR_DISABLED=1` registers nothing, like Node).
 pub fn register_job(runner: &Arc<vm2_jobs::JobRunner>, deps: Arc<UsageDeps>, state: Arc<AggState>) {
     if std::env::var("VM2API_DASHBOARD_AGGREGATOR_DISABLED").as_deref() == Ok("1") {
         return;
@@ -1165,9 +1144,6 @@ pub fn register_job(runner: &Arc<vm2_jobs::JobRunner>, deps: Arc<UsageDeps>, sta
     );
 }
 
-// ------------------------------------------------------------------------------ totals
-
-/// `_buildTotalsRollupQuery(state)` + run; `None` when the rollup is not ready (raw totals).
 pub async fn totals_from_rollup(d: &UsageDeps) -> Result<Option<Value>, String> {
     let c = d.store.db().heavy().await.map_err(|e| e.to_string())?;
     let Some(st) = read_rollup_state(&c).await else {
@@ -1314,7 +1290,6 @@ pub async fn totals_from_rollup(d: &UsageDeps) -> Result<Option<Value>, String> 
     ",
         branches.join("\n      UNION ALL\n")
     );
-    // `$n::date` / `::timestamptz` casts on text parameters: bind them as text.
     let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params
         .iter()
         .map(|s| s as &(dyn tokio_postgres::types::ToSql + Sync))
@@ -1338,19 +1313,15 @@ mod tests {
         let latest_ms = parse_date_ms("2026-12-17T15:00:00.000Z");
         let pruned_ms = parse_date_ms("2026-12-09T06:53:09.416Z");
 
-        // On v2 with pruned_through mid-hour, start at ceil(pruned_through) = 07:00Z so
-        // the already-aggregated 06:00Z bucket and all older pre-pruned buckets stay intact.
         assert_eq!(
             resolve_full_backfill_start_ms(min_ms, latest_ms, pruned_ms, SCHEMA_VERSION)
                 .map(iso_from_ms),
             Some("2026-12-09T07:00:00.000Z".to_owned())
         );
-        // On v1->v2 first backfill, start at floorHour(min_created_at) = 06:00Z (never wiping < 06:00Z).
         assert_eq!(
             resolve_full_backfill_start_ms(min_ms, latest_ms, pruned_ms, 1).map(iso_from_ms),
             Some("2026-12-09T06:00:00.000Z".to_owned())
         );
-        // Without pruning, start at floorHour(min_created_at).
         assert_eq!(
             resolve_full_backfill_start_ms(min_ms, latest_ms, None, SCHEMA_VERSION)
                 .map(iso_from_ms),

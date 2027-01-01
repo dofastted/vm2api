@@ -1,19 +1,3 @@
-//! Slot packages, fleet and engine-policy batch routes over the vm2-slot S6b services:
-//!
-//! * `GET /vms/:id/package` (panel-routes.mjs:8647) — `package::export_vm_package`
-//! * `PUT /vms/:id/package` (:8656) — `parse_vm_package` + `PackageCommit::commit` (write-back),
-//!   then the route-layer steps S6b leaves to the panel: timezone from the exit, worker reload
-//!   under a maintenance hold, schedule restore
-//! * `POST /vms/package` (:8716) — create from a package: tenant quota (`vm_create_quota`),
-//!   admin owner override, supplier tag, commit, timezone from the exit, start (`bringUpImportedVm`)
-//! * `POST /vms/fleet-update` (:5500) — `fleet::run_fleet_update`
-//! * `POST /fleet/reconcile` (:5511) — `fleet::parse_reconcile` + `reconcile_fleet`
-//! * `POST /vms/slot-policy` (:6057) — `apply_slot_policy` per slot
-//! * `POST /vms/reconcile-fingerprints` (:5497) — per-slot official fingerprint reconcile
-//!
-//! The execution-layer seams (installer, reload, identity, exits, users) are the [`SlotFleetRuntime`]
-//! port (vm2d implements it over vm2-slot's execution layer / exit controller / vm2-store).
-
 use super::js::{or, string_or_empty, trim, truthy};
 use super::lifecycle::no_lifecycle;
 use super::list::{service, unavailable};
@@ -40,9 +24,7 @@ use vm2_slot::package_import::{
     CommitOpts, PackageCommit, PackageCredentials, PackageExit, PackageIdentity, parse_vm_package,
 };
 
-/// SAFEFIX M3: package commits write `credentials.json` through vm2-oauth's single writer
-/// (`RefreshCoordinator::import_credential_guarded`: same-slot turn, host lock, Go's
-/// `credentials.json.lock`), the entry the panel's credential import uses — never directly.
+/// Writes `credentials.json` through `RefreshCoordinator` (single writer + host/file locks), never directly.
 pub struct CoordinatorPackageCredentials(pub Arc<vm2_oauth::refresh::RefreshCoordinator>);
 
 impl PackageCredentials for CoordinatorPackageCredentials {
@@ -62,9 +44,7 @@ impl PackageCredentials for CoordinatorPackageCredentials {
         let fut = self
             .0
             .import_credential_guarded(&slot, credential, opts, refuse_if_newer);
-        // The commit is synchronous (it runs on the slot queue inside the route's task). On the
-        // multi-thread runtime block in place (as the package exit door does); elsewhere (tests on
-        // a current-thread runtime) drive the import on a helper thread.
+        // Block in place on multi-thread runtime; use a helper thread on current-thread test runtimes.
         match tokio::runtime::Handle::try_current() {
             Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(|| h.block_on(fut))
@@ -94,48 +74,28 @@ impl PackageCredentials for CoordinatorPackageCredentials {
     }
 }
 
-/// Execution / store seams of the package and fleet routes.
 #[async_trait]
 pub trait SlotFleetRuntime: Send + Sync {
-    /// Exit rows for package export (`proxyPool.getProxyByIdWithAuth` / label).
     fn proxies(&self) -> &dyn PackageProxies;
-    /// Exit door for package commits (explicit, audited).
     fn package_exit(&self) -> &dyn PackageExit;
-    /// Identity sources for package commits.
     fn package_identity(&self) -> &dyn PackageIdentity;
-    /// The credential writer of package commits (SAFEFIX M3: vm2d passes
-    /// [`CoordinatorPackageCredentials`] over its refresh coordinator).
     fn package_credentials(&self) -> &dyn PackageCredentials;
-    /// Fleet execution ops (reload, health, collect, telemetry, installer, catalogue).
     fn fleet_ops(&self) -> &dyn vm2_slot::fleet::FleetOps;
-    /// Routing config.
     fn routing(&self) -> Value;
-    /// `panelUsers.getById(id)` → its `vm_create_quota` (`None` = no such user).
     fn user_vm_create_quota(&self, id: &str) -> Option<f64>;
-    /// `afoBackendModeStore.getConfig()`.
     fn afo_config(&self) -> Value;
-    /// Ids still referenced elsewhere (account rows, pending deletes) that a new slot must not take.
     fn occupied_ids(&self) -> Vec<String>;
-    /// `telemetryDefaultEnabled(routing)`.
     fn telemetry_default_enabled(&self) -> bool;
-    /// `supplierTagStore.applyFromBody('vm', id, options, ...)`; `Err((status, code, msg))` on bad input.
     fn check_supplier(
         &self,
         options: &Value,
         owner: Option<&str>,
     ) -> Result<bool, (u16, String, String)>;
     fn apply_supplier(&self, vm_id: &str, options: &Value, owner: Option<&str>);
-    /// `fillTimezoneFromExit(id)` (reads the bound exit's saved geo).
     async fn fill_timezone(&self, vm_id: &str);
-    /// `reloadSlotReady(vm)` → `(ok, error)`.
     async fn reload(&self, vm: &Value) -> (bool, Option<String>);
-    /// `bringUpImportedVm(id, { bindSubscription })` → `{ start_error, official_cc_bootstrap, probe }`.
     async fn bring_up(&self, vm_id: &str, bind_subscription: bool) -> Value;
-    /// `applyOfficialFingerprintToVm(vmPath, homeDir)` → `{ wrote, replaced_device, leftover }`.
     async fn reconcile_fingerprint(&self, vm_id: &str) -> Value;
-    /// Delegate a Gemini package posted to `POST /api/panel/vms/package` to the Gemini panel
-    /// (`POST /api/panel/gemini/package`, matching Node `panel-routes.mjs:8856-8875`). Returning
-    /// `None` keeps the fallback 409 when no Gemini panel is wired.
     async fn import_gemini_package(
         &self,
         _meta: &RequestMeta,
@@ -178,7 +138,6 @@ fn ok(data: Value) -> Response {
     json(StatusCode::OK, &json!({ "ok": true, "data": data }))
 }
 
-/// `unwrapPackageEnvelope(raw)` (vm-package.mjs:915).
 fn unwrap_envelope(raw: &Value) -> (Value, Map<String, Value>) {
     match raw {
         Value::Object(m) => match m.get("package") {
@@ -193,7 +152,6 @@ fn unwrap_envelope(raw: &Value) -> (Value, Map<String, Value>) {
     }
 }
 
-/// `readBody(req, 2 MiB)`: 413 → the route's own body; parse failure → `null`.
 async fn read_package_raw(body: Body) -> Result<(Vec<u8>, Value), Response> {
     match read_raw_body(body, 2 * 1024 * 1024).await {
         Ok(raw) if raw.is_empty() => Ok((Vec::new(), json!({}))),
@@ -212,7 +170,6 @@ async fn read_package_body(body: Body) -> Result<Value, Response> {
     read_package_raw(body).await.map(|(_, parsed)| parsed)
 }
 
-/// `GET /api/panel/vms/:id/package`.
 pub async fn export_package(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -249,10 +206,7 @@ pub async fn export_package(
 }
 
 fn pkg_fail(e: &vm2_slot::package_import::PkgError) -> Response {
-    // A 5xx refusal is a thrown error in Node (the computer identity of a package import:
-    // `assignComputerFingerprint` throws out of commitVmPackage): server.mjs:3205-3217 answers it
-    // with the bare `internal error` body, the code / message only reach the log (G6,
-    // vm2-slot tests/golden/g6_pkgfail.json).
+    // 5xx commit errors return a bare internal error body; keep internal details in logs only.
     if e.status >= 500 {
         tracing::warn!(code = %e.code, message = %e.message, "vm package commit failed");
         return crate::response::internal_error();
@@ -260,14 +214,13 @@ fn pkg_fail(e: &vm2_slot::package_import::PkgError) -> Response {
     fail(e.status, &e.code, &e.message)
 }
 
-/// `PUT /api/panel/vms/:id/package` (write-back).
 pub async fn put_package(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
     Extension(auth): Extension<AuthContext>,
     body: Body,
 ) -> Response {
-    let (_svc, lc, rt) = match ctx(&state) {
+    let (svc, lc, rt) = match ctx(&state) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -324,9 +277,20 @@ pub async fn put_package(
                 load_source: "vm_package_update".into(),
                 ..CommitOpts::default()
             };
-            commit
+            let committed = commit
                 .commit(&spec, Some(&id2), &opts, &|_| true)
-                .map_err(|e| pkg_fail(&e))
+                .map_err(|e| pkg_fail(&e))?;
+            if spec.credential.is_some()
+                && let Some(runtime) = &svc.cred_runtime
+            {
+                let vm = obj_value(&committed.vm);
+                let account_key = truthy(vm.pointer("/claude/account_uuid"))
+                    .then(|| vm2_schedcfg::claude::resolve_account_session_key(&vm));
+                runtime
+                    .credential_imported(&id2, account_key.as_deref())
+                    .await;
+            }
+            Ok(committed)
         })
         .await;
     let committed = match out {
@@ -337,7 +301,6 @@ pub async fn put_package(
     rt.fill_timezone(&id).await;
     let mut worker = Value::Null;
     if committed.vm.get("status").and_then(JsValue::as_str) == Some("running") {
-        // setScheduleHold(maintenance, package_update_worker_reload) → reload → restore when ready.
         let now = lc.deps.clock.now_ms();
         let _ = lc.deps.store.patch(&id, |vm| {
             vm2_slot::schedule_state::migrate_schedule_record(vm);
@@ -398,8 +361,6 @@ fn classify_package_platform(raw: Option<&Value>) -> Option<String> {
     }
 }
 
-/// `isGeminiPackageDoc(raw)` (`vm-package.mjs:953-958`): true when `raw` (bare package or
-/// `{ package }` envelope) is a `vm2api-vm-package` targeting Gemini.
 fn is_gemini_package(raw: &Value) -> bool {
     let (doc, _) = unwrap_envelope(raw);
     let Some(obj) = doc.as_object() else {
@@ -457,7 +418,6 @@ async fn maybe_delegate_gemini_package(
     ))
 }
 
-/// `POST /api/panel/vms/package` (create from a package).
 pub async fn post_package(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -628,7 +588,6 @@ async fn read_json(body: Body, max: usize) -> Value {
     crate::body::read_json_body_or_empty(body, max).await
 }
 
-/// `POST /api/panel/vms/fleet-update`.
 pub async fn fleet_update(State(state): State<PanelState>, body: Body) -> Response {
     let (_svc, lc, rt) = match ctx(&state) {
         Ok(v) => v,
@@ -653,7 +612,6 @@ pub async fn fleet_update(State(state): State<PanelState>, body: Body) -> Respon
     ok(obj_value(&report))
 }
 
-/// `POST /api/panel/fleet/reconcile`.
 pub async fn fleet_reconcile(State(state): State<PanelState>, body: Body) -> Response {
     let (_svc, lc, rt) = match ctx(&state) {
         Ok(v) => v,
@@ -687,7 +645,6 @@ pub async fn fleet_reconcile(State(state): State<PanelState>, body: Body) -> Res
     ok(obj_value(&report))
 }
 
-/// `parseSlotPolicyTargets(body)` (vm/slot-engine.mjs:861) → `Ok(Some(ids) | None = all)`.
 pub fn slot_policy_targets(body: &Value) -> Result<Option<Vec<String>>, &'static str> {
     if body.get("all") == Some(&Value::Bool(true)) {
         return Ok(None);
@@ -708,7 +665,6 @@ pub fn slot_policy_targets(body: &Value) -> Result<Option<Vec<String>>, &'static
     Ok(Some(ids))
 }
 
-/// `POST /api/panel/vms/slot-policy`.
 pub async fn slot_policy(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -778,7 +734,6 @@ pub async fn slot_policy(
     }))
 }
 
-/// `POST /api/panel/vms/reconcile-fingerprints` (`reconcileOfficialFingerprints`).
 pub async fn reconcile_fingerprints(State(state): State<PanelState>) -> Response {
     let (_svc, lc, rt) = match ctx(&state) {
         Ok(v) => v,
@@ -953,13 +908,11 @@ mod tests {
             "vm": {},
             "credential": { "platform": "gemini" }
         })));
-        // Conflicting platform vs family must fall through to parse_vm_package's conflict check.
         assert!(!is_gemini_package(&json!({
             "type": "vm2api-vm-package",
             "version": 2,
             "vm": { "platform": "gemini", "family": "anthropic" }
         })));
-        // Non-package JSON is not a Gemini package.
         assert!(!is_gemini_package(&json!({ "platform": "gemini" })));
         assert!(!is_gemini_package(&json!({
             "type": "vm2api-vm-package",
@@ -993,14 +946,12 @@ mod tests {
         let admin = auth_with_role("admin");
         let user = auth_with_role("user");
 
-        // Admin bare package delegates with exact bytes.
         let resp = maybe_delegate_gemini_package(&rt, &meta, &admin, &bare, bare_bytes.clone())
             .await
             .expect("bare gemini package should delegate");
         assert_eq!(resp.status(), StatusCode::CREATED);
         assert_eq!(body_json(resp).await["data"]["platform"], "gemini");
 
-        // Admin enveloped package delegates with exact envelope bytes intact.
         let resp = maybe_delegate_gemini_package(&rt, &meta, &admin, &envelope, env_bytes.clone())
             .await
             .expect("enveloped gemini package should delegate");
@@ -1010,7 +961,6 @@ mod tests {
             &[bare_bytes.clone(), env_bytes.clone()]
         );
 
-        // Non-admin is rejected with 403 for both bare and enveloped packages without delegating.
         for (doc, bytes) in [(&bare, bare_bytes.clone()), (&envelope, env_bytes.clone())] {
             let resp = maybe_delegate_gemini_package(&rt, &meta, &user, doc, bytes)
                 .await
@@ -1020,7 +970,6 @@ mod tests {
         }
         assert_eq!(rt.delegated_bodies.lock().len(), 2);
 
-        // Unwired runtime falls back to 409 credential_kind_mismatch.
         let unwired = StubFleetRuntime::new(false);
         let resp =
             maybe_delegate_gemini_package(&unwired, &meta, &admin, &bare, bare_bytes.clone())
@@ -1032,7 +981,6 @@ mod tests {
             "credential_kind_mismatch"
         );
 
-        // Non-Gemini package returns None so Claude/Codex handling proceeds.
         let claude = json!({
             "type": "vm2api-vm-package",
             "version": 2,

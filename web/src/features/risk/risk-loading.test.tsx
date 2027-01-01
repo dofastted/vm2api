@@ -227,10 +227,8 @@ describe('risk table skeletons and placeholder data (§4.6 ③)', () => {
       </QueryClientProvider>
     )
 
-    // Must not pair stale total_events ("共 99 条原始事件") with an in-flight filter change
     expect(html).not.toContain('共 99 条原始事件')
     expect(html).toContain('data-stale="true"')
-    // All write / disposal action buttons inside the stale cluster row must be disabled
     expect(html).toMatch(
       /<button[^>]*disabled=""[^>]*><span class="contents">停用自动规则<\/span><\/button>/
     )
@@ -259,7 +257,6 @@ describe('risk table skeletons and placeholder data (§4.6 ③)', () => {
     const { shouldNotifyQueryError } = await import('@/lib/query-error-policy')
     const err = new Error('network hiccup')
 
-    // Prefetch (no active observers) -> silent
     expect(
       shouldNotifyQueryError(err, {
         meta: undefined,
@@ -268,7 +265,6 @@ describe('risk table skeletons and placeholder data (§4.6 ③)', () => {
       })
     ).toBe(false)
 
-    // Background refresh / polling with existing cached data -> silent
     expect(
       shouldNotifyQueryError(err, {
         meta: undefined,
@@ -277,7 +273,6 @@ describe('risk table skeletons and placeholder data (§4.6 ③)', () => {
       })
     ).toBe(false)
 
-    // Explicit meta.silent -> silent
     expect(
       shouldNotifyQueryError(err, {
         meta: { silent: true },
@@ -286,7 +281,6 @@ describe('risk table skeletons and placeholder data (§4.6 ③)', () => {
       })
     ).toBe(false)
 
-    // Active foreground query without cached data and without silent -> notify
     expect(
       shouldNotifyQueryError(err, {
         meta: undefined,

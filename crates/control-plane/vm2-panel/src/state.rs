@@ -1,5 +1,3 @@
-//! Shared panel state handed to every handler.
-
 use crate::config::PanelConfig;
 use crate::handlers::ws::{NoWsBackend, WsAttach};
 use crate::lifecycle::Lifecycle;
@@ -27,7 +25,6 @@ use crate::ws::shell::SlotShell;
 use std::ops::Deref;
 use std::sync::Arc;
 
-/// Clock source (ms since epoch); tests swap it for a fake.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 pub struct PanelInner {
@@ -37,7 +34,6 @@ pub struct PanelInner {
     pub sessions: SessionService,
     pub two_factor: TwoFactorService,
     pub users: Arc<dyn UserStore>,
-    /// Existing settings key/value storage shared by panel handlers and 2FA.
     pub settings: Arc<dyn SettingsStore>,
     pub login_guard: LoginGuard,
     pub rate_limiter: RateLimiter,
@@ -49,45 +45,28 @@ pub struct PanelInner {
     pub migrations: Arc<dyn MigrationGate>,
     pub mutations: Arc<dyn MutationObserver>,
     pub me_extras: Arc<dyn MeExtras>,
-    /// Database + slot access for the business handlers (P3+).
     pub data: Option<crate::services::PanelData>,
     pub pool_stream: PoolStreamHub,
-    /// `None` = scheduler runtime missing (`/scheduler/events` answers 503).
     pub scheduler_events: Option<Arc<SchedulerEventHub>>,
     pub visible_slots: Arc<dyn VisibleSlots>,
-    /// Gemini environment terminal (G4).
     pub ws_attach: Arc<dyn WsAttach>,
-    /// Slot terminal sessions (`createSlotShell`).
     pub shell: Arc<SlotShell>,
-    /// Slot desktop viewers (`createSlotDesktop`).
     pub desktop: Arc<SlotDesktop>,
-    /// Cluster node SSH shells.
     pub node_console: Arc<dyn NodeConsole>,
-    /// SSE heartbeat period (15 s in Node).
     pub stream_ping_ms: u64,
     pub clock: Clock,
-    /// P4 logs / usage / billing / statistics data (`None`: those routes answer 503).
     pub usage: Option<Arc<crate::usage::UsageDeps>>,
-    /// Version / changelog / self-update (`None`: those routes answer 503).
     pub release: Option<Arc<crate::handlers::release::ReleaseDeps>>,
-    /// P8 CRAG / kernel services (`None`: those routes answer 503 `crag_unconfigured`).
     pub p8: Option<Arc<crate::p8::P8Deps>>,
-    /// P5 risk audit / settings / notify / backup (`None`: those routes answer 503).
     pub p5: Option<Arc<crate::p5::P5Deps>>,
-    /// P7 proxies / pools / cluster services (`None`: those routes answer 500).
     pub p7: Option<Arc<crate::p7::P7Deps>>,
-    /// P10 remaining routes (legacy `/admin/*`, previews, ...; `None`: those routes answer 500).
     pub p10: Option<Arc<crate::p10::P10Deps>>,
-    /// P6 slot views and lifecycle (`None`: slot data routes answer 503).
     pub slots: Option<Arc<crate::handlers::slots::SlotsService>>,
-    /// Built-in panel plugins (`None`: `/api/panel/plugins*` answers 503).
     pub plugins: Option<Arc<dyn crate::handlers::plugins::PluginRuntime>>,
-    /// Account remediation recovery hook (`POST /api/panel/remediation/recover`).
     pub remediation_recovery:
         Option<Arc<dyn crate::handlers::remediation::RemediationRecoveryHook>>,
 }
 
-/// Cheap-to-clone handle (`axum::extract::State`).
 #[derive(Clone)]
 pub struct PanelState(pub Arc<PanelInner>);
 
@@ -104,7 +83,6 @@ impl PanelState {
     }
 }
 
-/// Builder with conservative defaults for every service port.
 pub struct PanelStateBuilder {
     extension: Option<Arc<dyn crate::ext::PanelExtension>>,
     config: PanelConfig,
@@ -181,49 +159,41 @@ impl PanelStateBuilder {
         }
     }
 
-    /// Services behind the P8 CRAG / kernel routes.
     pub fn p8(mut self, v: Arc<crate::p8::P8Deps>) -> Self {
         self.p8 = Some(v);
         self
     }
 
-    /// Risk audit / settings / notify / backup routes (P5).
     pub fn p5(mut self, v: Arc<crate::p5::P5Deps>) -> Self {
         self.p5 = Some(v);
         self
     }
 
-    /// Version / changelog / update routes.
     pub fn release(mut self, v: Arc<crate::handlers::release::ReleaseDeps>) -> Self {
         self.release = Some(v);
         self
     }
 
-    /// Store behind the P4 log / usage / statistics routes.
     pub fn usage(mut self, v: Arc<crate::usage::UsageDeps>) -> Self {
         self.usage = Some(v);
         self
     }
 
-    /// Services behind the P10 routes (legacy `/admin/*`, previews, model policy, pricing, ...).
     pub fn p10(mut self, v: Arc<crate::p10::P10Deps>) -> Self {
         self.p10 = Some(v);
         self
     }
 
-    /// Services behind the P7 proxy / pool / cluster routes.
     pub fn p7(mut self, v: Arc<crate::p7::P7Deps>) -> Self {
         self.p7 = Some(v);
         self
     }
 
-    /// P6 slot services (data source behind `/api/panel/vms*`).
     pub fn slots(mut self, v: Arc<crate::handlers::slots::SlotsService>) -> Self {
         self.slots = Some(v);
         self
     }
 
-    /// Built-in panel plugins runtime (`/api/panel/plugins*`).
     pub fn plugins(mut self, v: Arc<dyn crate::handlers::plugins::PluginRuntime>) -> Self {
         self.plugins = Some(v);
         self
@@ -244,14 +214,12 @@ impl PanelStateBuilder {
         self
     }
 
-    /// Heartbeat of `/scheduler/events` and the pool hub's `: ping` (15 s in Node).
     pub fn stream_ping_ms(mut self, v: u64) -> Self {
         self.stream_ping_ms = v.max(1);
         self.pool_timing.ping = std::time::Duration::from_millis(self.stream_ping_ms);
         self
     }
 
-    /// Seats / proxy data behind `/api/panel/pool/stream`.
     pub fn pool_source(mut self, v: Arc<dyn PoolSeatSource>) -> Self {
         self.pool_source = v;
         self
@@ -262,7 +230,6 @@ impl PanelStateBuilder {
         self
     }
 
-    /// Slot side of the terminal (docker exec TTY / KVM agent).
     pub fn slot_console(mut self, v: Arc<dyn SlotConsole>) -> Self {
         self.slot_console = v;
         self
@@ -278,7 +245,6 @@ impl PanelStateBuilder {
         self
     }
 
-    /// Override the WebSocket protocol-ping period (Node: 20 s, login shell 15 s) — tests only.
     pub fn ws_heartbeat(mut self, v: std::time::Duration) -> Self {
         self.ws_heartbeat = Some(v);
         self

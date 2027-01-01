@@ -1,17 +1,8 @@
-//! Judge answers and verdict objects (jev-intercept.mjs :1132-1153 `scoreBlocks`,
-//! `dropLoneNearMiss`, `parsePolicyDecision`; :1336 `policyScores`; :1272 `unavailable`; the verdict
-//! literals of `classifyJev` :1440-1538).
-//!
-//! A [`Verdict`] keeps its public fields as a JS object in Node's key order, so the value R5 logs
-//! or compares is byte-identical to Node's; typed accessors read it.
-
 use vm2_jscompat::json::{Object, Value};
 use vm2_jscompat::string::{JsString, eq_str, w};
 
 use super::config::{POLICY_NOUL_BAND, policy_line};
 
-/// `policyScores(payload, cfg, questions)`: every asked id needs its own score in `[0, 1]`
-/// (`{ noul }`, optional `type: 'noul'`); extra answers are ignored. `None` = unusable reply.
 pub fn policy_scores(payload: &Value, ids: &[JsString]) -> Option<Vec<(JsString, f64)>> {
     let Value::Object(p) = payload else {
         return None;
@@ -36,7 +27,6 @@ pub fn policy_scores(payload: &Value, ids: &[JsString]) -> Option<Vec<(JsString,
                 return None;
             }
         }
-        // `scores[id] = …`: a repeated id keeps its first position (ids are unique in practice).
         match scores
             .iter_mut()
             .find(|(k, _): &&mut (JsString, f64)| k == id)
@@ -48,7 +38,6 @@ pub fn policy_scores(payload: &Value, ids: &[JsString]) -> Option<Vec<(JsString,
     Some(scores)
 }
 
-/// One blocking answer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hit {
     pub category: JsString,
@@ -64,14 +53,11 @@ impl Hit {
     }
 }
 
-/// `scoreBlocks(score, cfg)`.
 fn score_blocks(score: f64, threshold: f64, block_if_below: bool) -> bool {
     let below = score < policy_line(threshold);
     if block_if_below { below } else { !below }
 }
 
-/// `parsePolicyDecision(payload, cfg, questions)` → the hits (lowest score first, or highest when
-/// `block_if_below` is off), with a lone near-miss dropped; `None` when the reply is unusable.
 pub fn parse_policy_decision(
     payload: &Value,
     ids: &[JsString],
@@ -82,7 +68,6 @@ pub fn parse_policy_decision(
     Some(hits_of(&scores, threshold, block_if_below))
 }
 
-/// The hits for already validated scores (`parsePolicyDecision` after `policyScores`).
 pub fn hits_of(scores: &[(JsString, f64)], threshold: f64, block_if_below: bool) -> Vec<Hit> {
     let mut hits: Vec<Hit> = scores
         .iter()
@@ -92,7 +77,6 @@ pub fn hits_of(scores: &[(JsString, f64)], threshold: f64, block_if_below: bool)
             score: *s,
         })
         .collect();
-    // Array#sort is stable, like `sort_by`.
     hits.sort_by(|a, b| {
         let d = if block_if_below {
             a.score - b.score
@@ -101,7 +85,6 @@ pub fn hits_of(scores: &[(JsString, f64)], threshold: f64, block_if_below: bool)
         };
         d.partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal)
     });
-    // `dropLoneNearMiss`
     if hits.len() == 1
         && block_if_below
         && hits[0].score >= policy_line(threshold) - POLICY_NOUL_BAND
@@ -111,17 +94,13 @@ pub fn hits_of(scores: &[(JsString, f64)], threshold: f64, block_if_below: bool)
     hits
 }
 
-/// A `classifyJev` result. `fields` is the JS object Node returns (minus internal keys), in its
-/// key order; `scores` is `_policyEvidence.scores` (what a replay reports).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Verdict {
     pub fields: Object,
     pub scores: Vec<(JsString, f64)>,
-    /// Set for the population-guard block (`populationError` is built by the caller).
     pub population: Option<crate::sensitive::population::PopulationScan>,
-    /// Upstream judge `X-Request-Id` response header (excluded from `fields` for parity).
+    /// Upstream `X-Request-Id` header; excluded from `fields` for JSON parity.
     pub judge_request_id: Option<String>,
-    /// Provider preset that produced this decided verdict (e.g. `"safe_jev"`).
     pub judge_provider: Option<&'static str>,
 }
 
@@ -140,7 +119,6 @@ impl Verdict {
         }
     }
 
-    /// `{ action: 'pass', reason }`.
     pub fn pass(reason: &str) -> Self {
         let mut o = Object::new();
         o.set("action", s("pass"));
@@ -148,7 +126,6 @@ impl Verdict {
         Self::of(o)
     }
 
-    /// `{ action: 'skipped', reason }`.
     pub fn skipped(reason: &str) -> Self {
         let mut o = Object::new();
         o.set("action", s("skipped"));
@@ -156,8 +133,6 @@ impl Verdict {
         Self::of(o)
     }
 
-    /// The judge's decision: `{action:'block', category, categories, hits}` or
-    /// `{action:'pass', reason:'safe'}`.
     pub fn decided(hits: &[Hit], scores: Vec<(JsString, f64)>) -> Self {
         let mut o = Object::new();
         if hits.is_empty() {
@@ -185,7 +160,6 @@ impl Verdict {
         }
     }
 
-    /// `unavailable(config, detail)`: pass when `fail_open`, else a `safety` block.
     pub fn unavailable(fail_open: bool, detail: &[u16]) -> Self {
         let mut o = Object::new();
         if fail_open {
@@ -203,7 +177,6 @@ impl Verdict {
         Self::of(o)
     }
 
-    /// `{ action: 'block', reason: 'review_incomplete', detail }`.
     pub fn review_incomplete(tool_evidence: bool) -> Self {
         let mut o = Object::new();
         o.set("action", s("block"));
@@ -219,8 +192,6 @@ impl Verdict {
         Self::of(o)
     }
 
-    /// `{ action: 'block', reason: 'sensitive_population', category: 'sensitive_population',
-    /// populationError }` (the caller builds `populationError` from `population`).
     pub fn population_block(scan: crate::sensitive::population::PopulationScan) -> Self {
         let mut o = Object::new();
         o.set("action", s("block"));
@@ -232,7 +203,6 @@ impl Verdict {
         }
     }
 
-    /// `{ ...cached, reason: 'replay' }` (preserving `fallback_replay` for DeepSeek backup hits).
     pub fn replay(&self) -> Self {
         let mut v = self.clone();
         let is_fb = matches!(v.fields.get("fallback"), Some(Value::Bool(true)));
@@ -247,7 +217,6 @@ impl Verdict {
         self.fields.get(key).and_then(Value::as_str)
     }
 
-    /// `action`: `pass` | `block` | `skipped`.
     pub fn action(&self) -> &[u16] {
         self.str_field("action").unwrap_or(&[])
     }
@@ -272,7 +241,6 @@ impl Verdict {
         self.str_field("detail")
     }
 
-    /// `verdict.policyAudit?.unavailable === true`.
     pub fn audit_unavailable(&self) -> bool {
         matches!(
             self.fields
@@ -282,17 +250,14 @@ impl Verdict {
         )
     }
 
-    /// `verdict.reviewedDocument` (kept when `policy_keep_document`).
     pub fn reviewed_document(&self) -> Option<&[u16]> {
         self.str_field("reviewedDocument")
     }
 
-    /// The JS object Node returns.
     pub fn to_value(&self) -> Value {
         Value::Object(self.fields.clone())
     }
 
-    /// `finish`'s default reason: `raw.reason || 'policy'`.
     pub fn finish_reason(&self) -> JsString {
         match self.reason() {
             Some(r) if !r.is_empty() => r.to_vec(),
@@ -301,7 +266,6 @@ impl Verdict {
     }
 }
 
-/// `{ ...scores }` as a JS object.
 pub fn scores_value(scores: &[(JsString, f64)]) -> Value {
     let mut o = Object::new();
     for (k, v) in scores {

@@ -380,7 +380,6 @@ export function RiskBansView({
 
   return (
     <div className='space-y-5'>
-      {/* 上半区：设备与 Session 封禁管理台 */}
       <Panel
         title='设备与 Session 封禁管理台'
         hint={`共 ${unifiedBans.length} 条记录（生效中 ${activeBansCount} 条）；展示封禁理由、违规次数、档位与剩余有效期。`}
@@ -622,7 +621,6 @@ export function RiskBansView({
         )}
       </Panel>
 
-      {/* 下半区：400 自动回填动态规则库 */}
       <Panel
         title='400 自动回填动态规则库'
         hint='由 3A 跨主体聚类、3B JEV 特征提炼或人工补充生成，经金丝雀 0 误伤校验后在 Tier 2 执行单趟扫描。'
@@ -747,7 +745,6 @@ export function RiskBansView({
         )}
       </Panel>
 
-      {/* 底部可折叠区：原拒答指纹库 */}
       <Fold
         title='拒答指纹库（Tier 1 精确 & MinHash 近似缓存）'
         meta={`${data.count} 条指纹`}
@@ -839,7 +836,6 @@ export function RiskBansView({
         </div>
       </Fold>
 
-      {/* Dialogs */}
       <ManualBanDialog
         open={manualBanOpen}
         onOpenChange={setManualBanOpen}

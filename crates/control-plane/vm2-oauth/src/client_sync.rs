@@ -1,13 +1,4 @@
-//! `reconcileClaudeClientCredentials` (transport/go-worker-client.mjs:2930-3013) — the credential
-//! step before a terminal opens (`prepareClaudeClientCredentials`, :3021) and of `/sync`
-//! (`syncClaudeClientCredentials`, :3016): check the panel's credential, strip the email keys,
-//! keep `.credentials.json` a link onto it, refresh a due OAuth grant through the slot, then
-//! project the panel's copy one way down to the slot.
-//!
-//! Every write is the single writer's: the file steps run under the slot's credential turn
-//! ([`ClientSyncHooks::file_turn`], `RefreshCoordinator::with_slot_turn` in vm2d) and the refresh
-//! is `RefreshCoordinator::ensure` ([`ClientSyncHooks::refresh`]). Node holds one lock around the
-//! whole function; here the turn is released around the refresh because `ensure` takes it itself.
+//! The slot turn is released around refresh because `RefreshCoordinator::ensure` acquires it itself.
 
 use std::future::Future;
 use std::path::Path;
@@ -22,29 +13,19 @@ use crate::revocation;
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// A step under the slot's credential turn.
 pub type TurnStep<'a> = Box<dyn FnOnce() -> Value + Send + 'a>;
 
-/// What the reconcile needs from its caller.
 pub trait ClientSyncHooks: Send + Sync {
-    /// Run `step` under the slot's credential turn.
     fn file_turn<'a>(&'a self, step: TurnStep<'a>) -> BoxFut<'a, Value>;
-    /// `refreshInSlot(exec, 'refresh', { force: false })` → `{ ok, body: { refreshed, error } }`;
-    /// `Err` = it threw.
     fn refresh<'a>(&'a self) -> BoxFut<'a, Result<Value, ()>>;
-    /// `projectToSlot()`: `host.syncCredentials(vm, slotDir)` and, on a cluster node, the remote
-    /// `.credentials.json` link; `Err` = it threw / the link failed.
     fn project<'a>(&'a self) -> BoxFut<'a, Result<(), ()>>;
-    /// `Date.now()`.
     fn now_ms(&self) -> f64;
 }
 
-/// `clientCredentialRequired()`.
 pub fn client_credential_required() -> Value {
     json!({ "ok": false, "status": 409, "error": { "code": "credential_required", "message": "请先在面板导入凭证" } })
 }
 
-/// `staleClientCredential(result)`.
 pub fn stale_client_credential(result: Option<&Value>) -> Value {
     let code = revocation::refresh_error_code_of(result.unwrap_or(&Value::Null));
     let refresh_code = [
@@ -80,7 +61,6 @@ fn sync_failed() -> Value {
     } })
 }
 
-/// oauth-credentials.mjs `hasAccessPresence`.
 pub fn has_access_presence(c: &Value) -> bool {
     [
         "has_access",
@@ -94,14 +74,12 @@ pub fn has_access_presence(c: &Value) -> bool {
     .any(|k| truthy(c.get(*k)))
 }
 
-/// oauth-credentials.mjs `hasRefreshPresence`.
 pub fn has_refresh_presence(c: &Value) -> bool {
     ["has_refresh", "refresh_token", "refreshToken"]
         .iter()
         .any(|k| truthy(c.get(*k)))
 }
 
-/// `stripWorkerCredentialEmail(home)` + `repairLocalLink()` (`false` = the link failed).
 fn strip_and_link(home: &Path) -> bool {
     credfile::strip_worker_credential_email(home, None);
     link(home)
@@ -117,8 +95,6 @@ fn link(home: &Path) -> bool {
     .linked
 }
 
-/// `reconcileClaudeClientCredentials(exec, { refreshInSlot })` for the slot home `home`
-/// (`refresh_in_slot`: `prepareClaudeClientCredentials` passes `runSlotOauth`; `/sync` none).
 pub async fn reconcile_client_credentials(
     home: Option<&Path>,
     refresh_in_slot: bool,
@@ -128,7 +104,6 @@ pub async fn reconcile_client_credentials(
         return client_credential_required();
     };
     let home = home.to_path_buf();
-    // Phase 1 (one turn): read, presence checks, strip, link.
     let h1 = home.clone();
     let first = hooks
         .file_turn(Box::new(move || {

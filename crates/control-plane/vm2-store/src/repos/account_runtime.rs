@@ -1,12 +1,4 @@
-//! Account runtime state: persistent scheduling fields on `accounts` (ISO TEXT) merged with the
-//! worker transients of `account_runtime`, exposed in the historical ms-epoch shape. Port of
-//! `src/lib/db/repos/account-runtime-repo.mjs`.
-//!
-//! Every Node mutation (`upsert`, `markCooldown`, `clear*Cooldown`, `rollbackCooldown`,
-//! `updateWindow`, `clearExpired`) read the merged state, changed it in JS and wrote it back with
-//! no lock — atomic only because Node had one thread. Here each runs in one transaction holding
-//! `pg_advisory_xact_lock(hashtext('vm2store:account_runtime'), hashtext(account_id))`, re-reading
-//! the state under the lock (DIFFERENCES.md #15).
+//! Mutations serialize per `account_id` via `pg_advisory_xact_lock` and re-read under the lock.
 
 use super::accounts::AccountRecord;
 use super::{Committed, committed_if};
@@ -42,13 +34,11 @@ fn filtered_snapshot_sql() -> String {
     )
 }
 
-/// `AUTH_COOLDOWN`: stale-access 401 / 403 permission.
 fn is_auth_reason(s: &str) -> bool {
     let l = s.to_lowercase();
     l.contains("authentication_failed_after_refresh") || l.contains("permission_denied")
 }
 
-/// `GRANT_REVOKE_COOLDOWN`.
 fn is_grant_revoke_reason(s: &str) -> bool {
     let l = s.to_lowercase();
     [
@@ -64,7 +54,6 @@ fn is_grant_revoke_reason(s: &str) -> bool {
     .any(|p| l.contains(p))
 }
 
-/// Merged runtime state (`mergeState`), ms-epoch numbers.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeState {
     pub account_id: Option<String>,
@@ -94,7 +83,6 @@ impl RuntimeState {
         is_auth_reason(self.cooldown_reason.as_deref().unwrap_or(""))
     }
 
-    /// `isGrantRevokeCooldown(state)`.
     pub fn is_grant_revoke_cooldown(&self) -> bool {
         let reason = self.cooldown_reason.as_deref().unwrap_or("");
         is_grant_revoke_reason(reason)
@@ -114,7 +102,6 @@ impl RuntimeState {
     }
 }
 
-/// One snapshot entry (`{ account, state }`; the full listing adds `runtime` = `state`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub account: Option<AccountRecord>,
@@ -134,7 +121,6 @@ fn parse_json(raw: Option<String>, fallback: Value) -> Value {
     }
 }
 
-/// `decodeSnapshotRow(row)`.
 fn decode_snapshot_row(r: &Row) -> (Option<String>, Snapshot) {
     let acc_id: Option<String> = r.get("id");
     let rt_id: Option<String> = r.get("rt_account_id");
@@ -191,7 +177,6 @@ fn decode_snapshot_row(r: &Row) -> (Option<String>, Snapshot) {
     )
 }
 
-/// `toIso(ms)`.
 fn to_iso(v: Option<&Value>) -> Option<String> {
     let n = to_number(v.unwrap_or(&Value::Null));
     let n = match v {
@@ -240,7 +225,6 @@ impl AccountRuntimeRepo {
         Ok(out)
     }
 
-    /// `schedulingSnapshotAsync(accountIds)`: id → `{ account, state }`.
     pub async fn scheduling_snapshot(
         &self,
         account_ids: &[String],
@@ -258,7 +242,6 @@ impl AccountRuntimeRepo {
         Self::snapshot_on(&**c, &uniq).await
     }
 
-    /// `listAllSnapshotsAsync()` (`accounts FULL JOIN account_runtime`).
     pub async fn list_all_snapshots(&self) -> Result<BTreeMap<String, Snapshot>> {
         let c = self.store.db().heavy().await?;
         let rows = c
@@ -278,7 +261,6 @@ impl AccountRuntimeRepo {
         Ok(out)
     }
 
-    /// `get(accountId)`: merged state or `None`.
     pub async fn get(&self, account_id: &str) -> Result<Option<RuntimeState>> {
         Ok(self
             .scheduling_snapshot(&[account_id.to_string()])
@@ -287,7 +269,6 @@ impl AccountRuntimeRepo {
             .and_then(|s| s.state))
     }
 
-    /// `list()`: every merged state.
     pub async fn list(&self) -> Result<Vec<RuntimeState>> {
         Ok(self
             .list_all_snapshots()
@@ -297,7 +278,6 @@ impl AccountRuntimeRepo {
             .collect())
     }
 
-    /// Run `f(current)` → input under the per-account lock and apply it like Node's `upsert`.
     async fn modify<F>(&self, account_id: &str, f: F) -> Result<Committed<Option<RuntimeState>>>
     where
         F: FnOnce(Option<RuntimeState>) -> Option<Map<String, Value>>,
@@ -323,7 +303,6 @@ impl AccountRuntimeRepo {
         Ok(committed_if(out, changed, TABLES))
     }
 
-    /// Body of `upsert(input)` on an open transaction.
     async fn apply_upsert(
         tx: &tokio_postgres::Transaction<'_>,
         current: Option<RuntimeState>,
@@ -431,7 +410,6 @@ impl AccountRuntimeRepo {
             .and_then(|s| s.state))
     }
 
-    /// `upsert(input)`: merge `input` over the current state and write both tables.
     pub async fn upsert(
         &self,
         input: &Map<String, Value>,
@@ -483,7 +461,6 @@ impl AccountRuntimeRepo {
         Ok(out.map(|s| s.is_some()))
     }
 
-    /// `clearAuthCooldown(accountId, { vmId })`: drops only an auth leftover.
     pub async fn clear_auth_cooldown(
         &self,
         account_id: &str,
@@ -493,7 +470,6 @@ impl AccountRuntimeRepo {
             .await
     }
 
-    /// `clearGrantRevokeCooldown(accountId, { vmId })`.
     pub async fn clear_grant_revoke_cooldown(
         &self,
         account_id: &str,
@@ -508,7 +484,6 @@ impl AccountRuntimeRepo {
         .await
     }
 
-    /// `clearAccountCooldown(accountId, { vmId })`: account + per-model leftovers.
     pub async fn clear_account_cooldown(
         &self,
         account_id: &str,
@@ -517,7 +492,6 @@ impl AccountRuntimeRepo {
         self.reset_cooldown(account_id, vm_id, |_| true, true).await
     }
 
-    /// `remove(accountId)`: drop the transient row.
     pub async fn remove(&self, account_id: &str) -> Result<Committed<bool>> {
         let c = self.store.db().write().await?;
         let n = c

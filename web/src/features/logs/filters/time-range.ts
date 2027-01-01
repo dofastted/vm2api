@@ -1,8 +1,3 @@
-/**
- * 日志页时间范围工具，移植自 hub `_utils/time-range.ts` 与日期范围选择器。
- * hub 按服务端时区换算；面板全站按浏览器本地时区展示，这里统一用本地时区。
- * 结束时间一律是「不含」的毫秒戳 = 界面上的结束秒 + 1000。
- */
 import {
   addDays,
   differenceInCalendarDays,
@@ -30,7 +25,6 @@ export function formatDate(date: Date): string {
   return format(date, DATE_FMT)
 }
 
-/** `yyyy-MM-dd` → 本地零点；拒绝 02-30 这类越界日期。 */
 export function parseDate(value: string): Date {
   return parse(value, DATE_FMT, new Date())
 }
@@ -43,7 +37,6 @@ export function formatClock(timestamp: number): string {
   return format(new Date(timestamp), 'HH:mm:ss')
 }
 
-/** `yyyy-MM-dd` + `HH:mm[:ss]` → 本地毫秒戳；非法返回 undefined。 */
 export function dateWithClockToTimestamp(
   date: string,
   clock: string
@@ -89,7 +82,6 @@ export function detectQuickPeriod(
   return null
 }
 
-/** 按区间天数整体平移（上一周期 / 下一周期）。 */
 export function shiftDateRange(
   range: Required<DateRangeStrings>,
   direction: 'prev' | 'next'
@@ -104,7 +96,6 @@ export function shiftDateRange(
   }
 }
 
-/** 今天 / 本周（周一 ~ 周日，含未来日）→ `[start 00:00:00, end 23:59:59 + 1s)`。 */
 export function getQuickTimeRange(
   preset: QuickTimePreset,
   now = new Date()

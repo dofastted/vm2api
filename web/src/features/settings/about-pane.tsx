@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import { ArrowUpCircle, Copy, ExternalLink, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { ApiError, api, isApiError } from '@/lib/api'
@@ -21,7 +22,6 @@ import { GeminiHostUpgradeNotice } from './gemini-host-upgrade-notice'
 const DEFAULT_UPGRADE_COMMAND =
   'curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade'
 
-// How long a failing version poll still counts as "the control plane is restarting" during an in-panel upgrade.
 const UPGRADE_RESTART_GRACE_MS = 5 * 60 * 1000
 
 export function AboutPane() {
@@ -39,9 +39,6 @@ export function AboutPane() {
   const [confirmOpen, setConfirmOpen] = useState(false)
   const data = version.data
   const updateRunning = !!upgradeTarget || data?.upgrade?.state === 'running'
-  // A 502 / dropped connection while the control plane restarts is expected, but only for a while: `upgradeTarget`
-  // is cleared only when the backend answers again, so a control plane that never comes back would otherwise be
-  // shown as "restarting" forever. `dataUpdatedAt` stays at the last successful poll for the whole error streak.
   const restartingDuringUpgrade =
     updateRunning &&
     version.isError &&
@@ -226,10 +223,17 @@ export function AboutPane() {
           {data?.needs_wrap_cli_sync ? (
             <Alert>
               <AlertTitle>需要重装槽内 kernel</AlertTitle>
-              <AlertDescription>
-                此跨度 changelog 提到内核同步（兼容
-                API：/api/panel/wrap-cli/sync）。控制面升完后到内核页重装
-                kernel，或给 install.sh 加 --sync-wrap。
+              <AlertDescription className='space-y-2'>
+                <p>
+                  此跨度 changelog 提到内核同步（兼容
+                  API：/api/panel/wrap-cli/sync）。控制面升完后到内核页重装
+                  kernel，或给 install.sh 加 --sync-wrap。
+                </p>
+                <div>
+                  <Button asChild size='sm' variant='outline'>
+                    <Link to='/wrap'>前往内核页重装</Link>
+                  </Button>
+                </div>
               </AlertDescription>
             </Alert>
           ) : null}

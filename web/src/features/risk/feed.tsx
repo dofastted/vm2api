@@ -32,7 +32,6 @@ function who(row: UsageLogRow) {
   return parts.length ? parts.join(' · ') : row.userId || '未标识账号'
 }
 
-/** One line per request; the whole row opens the request detail. */
 export function RiskFeed({
   rows,
   loading,

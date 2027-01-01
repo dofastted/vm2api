@@ -241,7 +241,6 @@ describe('CragCloudOrdersPanel', () => {
     )
 
     expect(html).not.toContain('从旧机器迁入')
-    // 本机 ID 和迁入入口在「整机迁移」里，同一个面板换一个视图。
     const migrate = renderToStaticMarkup(
       <CragCloudOrdersPanel
         view='migrate'
@@ -530,18 +529,18 @@ describe('Tabs forceMount and GeminiRedeemDialog safety', () => {
   it('blocks concurrent redeem during rebuild-identity and preserves dialog error on failure', async () => {
     mockResponse.harness = true
     mockResponse.values = [
-      'CRAGR1.testtoken123456789012345678901234567890123', // code
-      undefined, // successMessage
+      'CRAGR1.testtoken123456789012345678901234567890123',
+      undefined,
       {
         message: '设备冲突',
         code: 'auth_forbidden',
         recovery: 'host_id_collision',
-      }, // error
-      false, // pending
-      false, // rebuilding
-      true, // confirmRebuild
-      null, // rebuildError
-      undefined, // rebuildNotice
+      },
+      false,
+      false,
+      true,
+      null,
+      undefined,
     ]
     const renderRedeem = () => {
       mockResponse.cursor = 0

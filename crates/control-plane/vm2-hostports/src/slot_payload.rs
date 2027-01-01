@@ -1,11 +1,3 @@
-//! Node image payload — port of `cluster/slot-image.mjs` `slotPayload` (:115) with `binOr` (:34)
-//! and `requireElf` (:39): every file baked into a cluster node's slot image (`opt/kin/*` kernel,
-//! CLI, glibc shim, CRAG v2 tree; `usr/local/bin/*` worker, oauth helper, egress helper, Codex
-//! kernel), as `vm2_cluster::slot_image::PayloadFile` entries for vm2-cluster's image builder.
-//! The CRAG part reuses [`crate::node_boot::crag_slot_payload`] (I2). Errors are Node's
-//! `slot_payload_missing` / `slot_payload_invalid` naming the offending path. Tests:
-//! `tests/slot_payload_golden.rs`.
-
 use crate::node_boot::crag_slot_payload;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,17 +5,12 @@ use vm2_cluster::error::{ClusterError, ClusterResult};
 use vm2_cluster::slot_image::{PayloadData, PayloadFile, SlotPayloadSource};
 use vm2_kernelops::wrap::{CC_NODE_BIN, WRAP_CLI_BIN, WRAP_GLIBC_DIR, WrapFiles};
 
-/// What the payload is built from.
 pub struct SlotPayloadEnv {
     pub project_root: PathBuf,
     pub wrap: WrapFiles,
     pub package: Arc<vm2_crag::package::FsPackageTrust>,
-    /// `process.env` reads (`KIN_OAUTH_AUTH_BIN`,
-    /// `KIN_CODEX_KERNEL_BIN`, `KIN_KERNEL_BIN`, `KIN_API_KERNEL_BIN`, egress keys).
     pub env: vm2_core::EnvMap,
-    /// `resolveEgressBin({ projectRoot, cluster: true })` → bin, or Node's error `(code, message)`.
     pub egress_bin: Arc<dyn Fn() -> Result<PathBuf, (String, String)> + Send + Sync>,
-    /// `process.cwd()` (`codexKernelBinPath`'s last fallback `path.resolve('bin/kin-codex-kernel')`).
     pub cwd: PathBuf,
 }
 
@@ -31,7 +18,6 @@ fn env_s(env: &vm2_core::EnvMap, k: &str) -> String {
     env.get(k).map(str::trim).unwrap_or("").to_owned()
 }
 
-/// `binOr(envKey, fallback)`: the env path when set and existing, else the fallback.
 fn bin_or(env: &vm2_core::EnvMap, key: &str, fallback: PathBuf) -> PathBuf {
     let v = env_s(env, key);
     if !v.is_empty() && Path::new(&v).exists() {
@@ -41,7 +27,6 @@ fn bin_or(env: &vm2_core::EnvMap, key: &str, fallback: PathBuf) -> PathBuf {
     }
 }
 
-/// `requireElf(file, label)`.
 fn require_elf(file: &Path, label: &str) -> ClusterResult<()> {
     use std::io::Read as _;
     let shown = file.to_string_lossy();
@@ -67,7 +52,6 @@ fn require_elf(file: &Path, label: &str) -> ClusterResult<()> {
             }
         }
     }
-    // `Buffer.alloc(64)` + readSync: a short file leaves zeros (the length check is on 64).
     let check = vm2_kernelops::wrap::inspect_linux_amd64_elf(&head);
     if check.get("ok") != Some(&serde_json::Value::Bool(true)) {
         return Err(ClusterError::new(
@@ -79,7 +63,6 @@ fn require_elf(file: &Path, label: &str) -> ClusterResult<()> {
     Ok(())
 }
 
-/// `existingBin(candidate)`: executable by us.
 fn existing_bin(p: &str) -> Option<PathBuf> {
     let p = p.trim();
     if p.is_empty() {
@@ -91,7 +74,6 @@ fn existing_bin(p: &str) -> Option<PathBuf> {
 }
 
 impl SlotPayloadEnv {
-    /// `codexKernelBinPath()`.
     fn codex_kernel_bin(&self) -> Option<PathBuf> {
         if let Some(b) = existing_bin(&env_s(&self.env, "KIN_CODEX_KERNEL_BIN")) {
             return Some(b);
@@ -112,7 +94,6 @@ impl SlotPayloadEnv {
         existing_bin(&self.cwd.join("bin/kin-codex-kernel").to_string_lossy())
     }
 
-    /// `slotPayload(projectRoot, { runtime, kernel })`.
     pub fn slot_payload(&self, runtime: &str, kernel: &str) -> ClusterResult<Vec<PayloadFile>> {
         let invalid = |v: serde_json::Value| {
             ClusterError::new(
@@ -174,7 +155,7 @@ impl SlotPayloadEnv {
                 .flatten()
                 .map(|e| e.file_name().to_string_lossy().into_owned())
                 .collect();
-            // `readdirSync(...).sort()`: UTF-16 code unit order.
+            // Sort in UTF-16 code unit order for deterministic payload hashes.
             names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
             for n in names {
                 let src = glibc.join(&n);
@@ -188,10 +169,6 @@ impl SlotPayloadEnv {
             }
         }
         let root = &self.project_root;
-        // `kin-worker` (slot-image.mjs:143-145) is not baked any more (vm2-hostports H-22): nothing
-        // in a node slot runs it — OAuth refresh / usage / profile run on the control plane's own
-        // `bin/kin-worker` through the slot's exit, vm2d's `kin-oauth-auth` runs on the controller,
-        // the in-slot telemetry was retired, and the slot's units / kin-slot-gate never name it.
         let oauth = bin_or(
             &self.env,
             "KIN_OAUTH_AUTH_BIN",

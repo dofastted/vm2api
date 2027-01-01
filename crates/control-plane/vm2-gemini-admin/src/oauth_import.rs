@@ -1,7 +1,3 @@
-//! Gemini OAuth / refresh-token import normalization (gemini/oauth-import.mjs): accepts a single
-//! account object (sub2api `credentials`, Antigravity `token`, flat), multi-account bundles,
-//! arrays, bare refresh-token text, and returns deduplicated minimal host credentials.
-
 use crate::jsv::{date_parse, trim};
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -135,7 +131,6 @@ fn seconds_from_numeric(n: f64) -> Option<i64> {
     valid_expiry(s)
 }
 
-/// `parseGeminiExpirySeconds(value)`.
 pub fn parse_expiry_seconds(v: Option<&Value>) -> Option<i64> {
     match v? {
         Value::Number(n) => seconds_from_numeric(n.as_f64()?),
@@ -199,7 +194,6 @@ fn extract_expiry(sources: &[Option<&Value>]) -> Option<i64> {
     None
 }
 
-/// `extractAccessToken`: the first non-empty string wins (valid or not).
 fn extract_access_token(sources: &[Option<&Value>]) -> Option<String> {
     for src in sources {
         let Some(src) = record(*src) else { continue };
@@ -216,7 +210,6 @@ fn extract_access_token(sources: &[Option<&Value>]) -> Option<String> {
     None
 }
 
-/// `normalizeGeminiRefreshToken(raw)`.
 pub fn normalize_refresh_token(raw: &str) -> Option<String> {
     let t = trim(raw);
     if t.is_empty() {
@@ -292,7 +285,6 @@ fn has_explicit_invalid_token(sources: &[Option<&Value>]) -> bool {
     false
 }
 
-/// `a ?? b ?? ...`.
 fn first<'v>(m: &'v Map<String, Value>, keys: &[&str]) -> Option<&'v Value> {
     keys.iter()
         .map(|k| m.get(*k))
@@ -363,9 +355,7 @@ fn extract_meta(
                 out.insert("tos_accepted".into(), Value::Bool(*b));
             }
         }
-        // `unified` marks an AGY >= 1.5.2x unified consumer token (#4392). Only an explicit
-        // boolean counts: a missing key stays missing, so the host never infers the account
-        // type from a bare refresh token or from whichever OAuth client accepted the refresh.
+        // Only preserve an explicit boolean `unified` flag; keep missing keys absent so the host never infers account type.
         if !out.contains_key("unified") {
             let raw = if doc.contains_key("unified") {
                 doc.get("unified")
@@ -590,7 +580,6 @@ fn collect(
     }
 }
 
-/// `normalizeGeminiOAuthImportList(input)`.
 pub fn normalize_import_list(input: &Value) -> Vec<Value> {
     if let Value::String(s) = input {
         let t = trim(s);
@@ -624,14 +613,11 @@ pub fn normalize_import_list(input: &Value) -> Vec<Value> {
     results
 }
 
-/// `normalizeGeminiOAuthImport(input, { accountIndex })`; `account_index` `None` = invalid.
 pub fn normalize_import(input: &Value, account_index: Option<usize>) -> Option<Value> {
     let idx = account_index?;
     normalize_import_list(input).into_iter().nth(idx)
 }
 
-/// Whether a create / re-credential body asks for a Gemini API key, which is retired: an
-/// explicit key or method, or an account document whose only Gemini accounts are API keys.
 pub fn requests_api_key(body: &Value, fallback_to_body: bool) -> bool {
     if body.get("auth_method").and_then(Value::as_str) == Some("api_key")
         || !crate::jsv::nullish(body.get("api_key"))
@@ -664,8 +650,6 @@ fn has_api_key_account(node: &Value) -> bool {
     }
 }
 
-/// `accountIndex` of a body (`body.oauth_account_index`, default 0): `Number.isSafeInteger &&
-/// >= 0`.
 pub fn account_index_of(v: Option<&Value>) -> Option<usize> {
     match v {
         None => Some(0),
@@ -685,7 +669,6 @@ fn has_present(v: Option<&Value>) -> bool {
     }
 }
 
-/// `hasGeminiOAuthImportInput(body)`.
 pub fn has_import_input(body: &Value) -> bool {
     let Value::Object(m) = body else { return false };
     if m.get("mode").and_then(Value::as_str) == Some("refresh_token") {
@@ -694,7 +677,6 @@ pub fn has_import_input(body: &Value) -> bool {
     TOP_LEVEL_KEYS.iter().any(|k| has_present(m.get(*k)))
 }
 
-/// `extractGeminiOAuthImportCandidate(body, { fallbackToBody })`.
 pub fn extract_import_candidate(body: &Value, fallback_to_body: bool) -> Option<Value> {
     let Value::Object(m) = body else { return None };
     if let Some(Value::String(raw)) = m.get("raw_json")
@@ -717,7 +699,6 @@ pub fn extract_import_candidate(body: &Value, fallback_to_body: bool) -> Option<
     None
 }
 
-/// `formatOAuthAccountForHost(normalizedImport)` (routes.mjs:1931).
 pub fn format_for_host(n: &Value) -> Value {
     let mut m = Map::new();
     let Value::Object(src) = n else {
@@ -756,7 +737,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    // Fabricated values only: structurally valid, matching no real account.
     const RT: &str = "1//synthetic-refresh-token-for-tests";
     const AT: &str = "ya29.synthetic-access-token-for-tests";
 
@@ -765,9 +745,6 @@ mod tests {
         format_for_host(&n)
     }
 
-    /// #4392: AGY's unified consumer export nests the credential under `token` and marks the
-    /// account with `unified: true`. That boolean must reach the host, or the host cannot tell a
-    /// unified consumer token from a GCP one once a cloud client accepts the refresh.
     #[test]
     fn unified_boolean_survives_nested_token_import() {
         let out = host_payload(&json!({
@@ -784,8 +761,6 @@ mod tests {
         assert_eq!(out.get("refresh_token").and_then(Value::as_str), Some(RT));
     }
 
-    /// `false` is a real answer ("explicitly not unified") and must not be dropped like a
-    /// missing key, which is what a truthiness filter would do.
     #[test]
     fn unified_false_is_preserved_and_missing_stays_missing() {
         let explicit_false = host_payload(&json!({
@@ -800,8 +775,6 @@ mod tests {
         );
     }
 
-    /// Only a real boolean counts. A string/number/null `unified` is ignored rather than
-    /// coerced, so no account type can be inferred from untrusted shapes.
     #[test]
     fn non_boolean_unified_is_ignored() {
         for raw in [json!("true"), json!(1), json!(null), json!({"v": true})] {
@@ -813,8 +786,6 @@ mod tests {
         }
     }
 
-    /// The marker also has to survive the wrapper/array shapes the panel accepts, including
-    /// inheritance from an enclosing account object.
     #[test]
     fn unified_survives_wrapper_and_credentials_shapes() {
         let wrapped = host_payload(&json!({
@@ -839,7 +810,6 @@ mod tests {
         );
     }
 
-    /// A bare refresh token carries no account evidence: nothing may be invented for it.
     #[test]
     fn bare_refresh_token_gets_no_unified_marker() {
         let out = host_payload(&json!(RT));

@@ -81,15 +81,36 @@ pub(super) fn fold_key_period_rows(
     out
 }
 
+async fn query_usage(
+    pool: &deadpool_postgres::Pool,
+    sql: &str,
+    params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+) -> Result<Vec<tokio_postgres::Row>, StoreError> {
+    let client = pool
+        .get()
+        .await
+        .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+    let mut client = crate::db::InUse::new(client);
+    let read = async {
+        let tx = client.transaction().await?;
+        tx.batch_execute(crate::db::LIMIT_STATEMENT_SQL).await?;
+        let rows = tx.query(sql, params).await?;
+        tx.commit().await?;
+        Ok::<_, tokio_postgres::Error>(rows)
+    };
+    let rows = tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, read)
+        .await
+        .map_err(|_| StoreError::Timeout("key usage query timed out".into()))?
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+    drop(client.release());
+    Ok(rows)
+}
+
 pub(super) async fn query_key_usage_periods_pg(
     pool: &deadpool_postgres::Pool,
     key_id: &str,
     sorted_periods: &[KeyUsagePeriodSpec],
 ) -> Result<Vec<RawKeyPeriodRow>, StoreError> {
-    let client = pool
-        .get()
-        .await
-        .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
     let mut params_str: Vec<String> = Vec::with_capacity(sorted_periods.len() + 2);
     let mut bands = String::new();
     for (i, p) in sorted_periods.iter().enumerate() {
@@ -129,10 +150,7 @@ pub(super) async fn query_key_usage_periods_pg(
         .iter()
         .map(|s| s as &(dyn tokio_postgres::types::ToSql + Sync))
         .collect();
-    let rows = client
-        .query(&sql, &param_refs)
-        .await
-        .map_err(|e| StoreError::Database(e.to_string()))?;
+    let rows = query_usage(pool, &sql, &param_refs).await?;
     Ok(rows
         .into_iter()
         .map(|r| RawKeyPeriodRow {
@@ -154,10 +172,6 @@ pub(super) async fn query_key_recent_requests_pg(
     limit: usize,
     before: Option<&KeyRecentCursor>,
 ) -> Result<KeyRecentRequestsPage, StoreError> {
-    let client = pool
-        .get()
-        .await
-        .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
     let mut str_params = vec![key_id.to_owned()];
     let mut where_parts = vec!["api_key_id = $1::text".to_owned()];
     if let Some(cur) = before {
@@ -196,10 +210,7 @@ pub(super) async fn query_key_recent_requests_pg(
         .collect();
     params.push(&limit_i64);
 
-    let rows = client
-        .query(&sql, &params)
-        .await
-        .map_err(|e| StoreError::Database(e.to_string()))?;
+    let rows = query_usage(pool, &sql, &params).await?;
     let mut all: Vec<KeyRecentRequestRow> = rows
         .into_iter()
         .map(|r| KeyRecentRequestRow {

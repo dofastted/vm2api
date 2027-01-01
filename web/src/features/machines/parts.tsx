@@ -19,7 +19,6 @@ import {
 import { CopyButton } from '@/components/copy-chip'
 import type { Guide, GuideStep } from './guide'
 
-/** 一条命令：整条显示，长了就换行，右边复制。 */
 export function Command({ text, label }: { text: string; label: string }) {
   return (
     <div className='flex min-w-0 items-start gap-1 rounded-md border bg-muted/50 py-1 ps-3 pe-1 dark:bg-muted/30'>
@@ -39,7 +38,6 @@ export function FieldError({ children }: { children: ReactNode }) {
   ) : null
 }
 
-/** 正在进行的一句话。 */
 export function Working({
   children,
   className,
@@ -64,7 +62,6 @@ export function Working({
   )
 }
 
-/** 收起来的一段，打开才渲染里面的内容。 */
 export function Fold({
   title,
   icon,
@@ -73,7 +70,6 @@ export function Fold({
 }: {
   title: ReactNode
   icon?: ReactNode
-  /** 变成 true 时自动打开；变回 false 不收起，免得正在改的内容忽然不见。 */
   open?: boolean
   children: ReactNode
 }) {
@@ -115,7 +111,6 @@ const WAITING = {
   unread: 'SSH 有响应后，这里会给出登录命令。',
 }
 
-/** 建好后怎么用：命令和地址都能直接复制，常见问题收在下面。 */
 export function HowTo({ guide, wide }: { guide: Guide; wide?: boolean }) {
   return (
     <div className='space-y-4'>

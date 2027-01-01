@@ -6,6 +6,7 @@ pub mod codex_degraded;
 pub mod codex_rate_limits;
 pub mod codex_uds;
 pub mod codex_ws;
+pub mod context_limit;
 pub mod crag_uds;
 pub mod craggemini_client;
 pub mod debug_log;

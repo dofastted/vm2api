@@ -1,15 +1,8 @@
-//! `activeCragManifestForSlot` (the cold-start capability fallback of `collectVmHealthCapabilities`)
-//! lifted from vm2-slot `kernel_config.rs`. The original read the filesystem directly; here every
-//! read goes through [`ManifestFs`] so this crate stays 0-IO and the caller (kin-gateway) injects a
-//! `std::fs` implementation. Path construction, size limits, pointer validation and candidate order
-//! are unchanged.
-
 use crate::slot::engine::str_nullish;
 use crate::slot::env::SlotEnv;
 use crate::slot::jscompat_local::json::{self as jsjson, JsObject, JsValue, js_trim};
 use crate::slot::jscompat_local::path as jspath;
 
-/// What a path is, as `fs.lstatSync` reports it (`None` from [`ManifestFs::lstat`] = missing).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ManifestStat {
     pub is_file: bool,
@@ -17,13 +10,11 @@ pub struct ManifestStat {
     pub len: u64,
 }
 
-/// The two filesystem reads the manifest lookup performs (`lstatSync` + `readFileSync`).
 pub trait ManifestFs {
     fn lstat(&self, path: &str) -> Option<ManifestStat>;
     fn read_to_string(&self, path: &str) -> Option<String>;
 }
 
-/// A reader that sees nothing (no manifests on disk).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoManifestFs;
 
@@ -40,7 +31,6 @@ fn get<'a>(v: Option<&'a JsValue>, key: &str) -> Option<&'a JsValue> {
     v.and_then(|v| v.get(key))
 }
 
-/// `a || b || …` over JSON values: the first truthy one.
 fn first_truthy<'a>(vals: impl IntoIterator<Item = Option<&'a JsValue>>) -> Option<&'a JsValue> {
     vals.into_iter().flatten().find(|v| v.truthy())
 }
@@ -53,7 +43,6 @@ fn plain_object(v: Option<&JsValue>) -> Option<&JsObject> {
 }
 
 fn is_crag_semver(v: &str) -> bool {
-    // ^\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?$
     let (core, pre) = match v.split_once('-') {
         Some((c, p)) => (c, Some(p)),
         None => (v, None),
@@ -68,13 +57,11 @@ fn is_crag_semver(v: &str) -> bool {
         })
 }
 
-/// `CRAG_CLAUDE_PATH_RE.exec(rel)` → version.
 fn crag_claude_path_version(rel: &str) -> Option<&str> {
     let v = rel.strip_prefix("claude-code-")?.strip_suffix("/claude")?;
     is_crag_semver(v).then_some(v)
 }
 
-/// `resolveManifestClaudePath(manifest)` → `(path, version)`.
 pub fn resolve_manifest_claude_path(manifest: Option<&JsValue>) -> Option<(String, String)> {
     let m = plain_object(manifest)?;
     if let Some(official) = m.get("officialClaude").filter(|v| !v.is_null()) {
@@ -96,7 +83,6 @@ pub fn resolve_manifest_claude_path(manifest: Option<&JsValue>) -> Option<(Strin
     (hits.len() == 1).then(|| hits.into_iter().next())?
 }
 
-/// `readManifestJsonFromDir(dir)`: regular file ≤ 64 KiB, a JSON object.
 pub fn read_manifest_json_from_dir(fs: &dyn ManifestFs, dir: &str) -> Option<JsObject> {
     if dir.is_empty() {
         return None;
@@ -113,7 +99,6 @@ pub fn read_manifest_json_from_dir(fs: &dyn ManifestFs, dir: &str) -> Option<JsO
 }
 
 fn is_package_pointer(value: &str, arch: &str) -> bool {
-    // ^packages/<arch>-[a-f0-9-]{36}$
     let Some(rest) = value.strip_prefix(&format!("packages/{arch}-")) else {
         return false;
     };
@@ -141,8 +126,6 @@ pub fn slot_crag_arch(vm: &JsValue, env: &SlotEnv, process_arch: &str) -> &'stat
     )
 }
 
-/// `activeCragManifestForSlot(projectRoot, vm, homeDir)`. `process_arch` is
-/// Node's `process.arch` of the control plane (`arm64` / `x64`).
 pub fn active_crag_manifest_for_slot(
     fs: &dyn ManifestFs,
     project_root: &str,

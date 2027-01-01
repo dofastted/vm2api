@@ -216,6 +216,7 @@ async fn assert_dedicated_workspace_swap_blocked(remote_only: bool) {
             timeout,
             timeout,
             None,
+            &mut None,
         )
         .await;
     let read = tokio::time::timeout(timeout, gate).await.unwrap().unwrap();
@@ -669,6 +670,10 @@ async fn codex_uds_retries_safe_409_generation_mismatch_only_when_upstream_sent_
     let shared_sock = run_dir.join("codex-shared-kernel.sock");
     let _ = std::fs::remove_file(&shared_sock);
     std::fs::write(run_dir.join("codex-shared-kernel.token"), "tok-409\n").unwrap();
+    let profile = project_root.join("data/computers/vm-01");
+    std::fs::create_dir_all(&profile).unwrap();
+    let profile_path = profile.join("computer-profile.json");
+    const RESET_ID: &str = "ba1eb12a-357d-482b-8302-6446e5019d8a";
 
     let live_gen = Arc::new(AtomicUsize::new(1));
     let post_attempts = Arc::new(AtomicUsize::new(0));
@@ -679,17 +684,20 @@ async fn codex_uds_retries_safe_409_generation_mismatch_only_when_upstream_sent_
         while let Ok((stream, _)) = listener.accept().await {
             let lg = Arc::clone(&srv_gen);
             let pa = Arc::clone(&srv_posts);
+            let profile_path = profile_path.clone();
             tokio::spawn(async move {
                 let svc = service_fn(move |req: Request<Incoming>| {
                     let lg = Arc::clone(&lg);
                     let pa = Arc::clone(&pa);
+                    let profile_path = profile_path.clone();
                     async move {
                         if req.method() == Method::GET
                             && req.uri().path() == "/internal/v1/accounts"
                         {
                             let g = lg.load(Ordering::SeqCst);
+                            let binding = if g >= 8 { 8 } else { 7 };
                             let body = serde_json::json!({
-                                "accounts": [{"ref": "vm-01", "env_generation": g}]
+                                "accounts": [{"ref": "vm-01", "env_generation": g, "binding_generation": binding}]
                             })
                             .to_string();
                             return Ok::<_, Infallible>(
@@ -721,6 +729,32 @@ async fn codex_uds_retries_safe_409_generation_mismatch_only_when_upstream_sent_
                                 .body(Full::new(Bytes::from_static(b"ok-after-refresh")))
                                 .unwrap());
                         }
+                        if attempt == 6 || attempt == 8 {
+                            assert_eq!(got_gen, if attempt == 6 { 4 } else { 5 });
+                            assert_eq!(parsed["options"]["installation_id"], RESET_ID);
+                            return Ok(Response::builder()
+                                .status(200)
+                                .body(Full::new(Bytes::from_static(b"synced")))
+                                .unwrap());
+                        }
+                        if attempt >= 4 {
+                            if attempt == 5 {
+                                std::fs::write(
+                                    &profile_path,
+                                    serde_json::json!({"device":{"installation_id":RESET_ID}})
+                                        .to_string(),
+                                )
+                                .unwrap();
+                                lg.store(4, Ordering::SeqCst);
+                            }
+                            return Ok(Response::builder()
+                                .status(StatusCode::CONFLICT)
+                                .header("x-kin-upstream-sent", "0")
+                                .body(Full::new(Bytes::from_static(
+                                    br#"{"error":{"code":"account_generation_mismatch","message":"account vm-01: request installation_id differs from the registered account"}}"#,
+                                )))
+                                .unwrap());
+                        }
                         lg.store(3, Ordering::SeqCst);
                         Ok(Response::builder()
                             .status(StatusCode::CONFLICT)
@@ -744,7 +778,12 @@ async fn codex_uds_retries_safe_409_generation_mismatch_only_when_upstream_sent_
             Arc::new(RoutingSnapshot::default())
         }
         fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
-            None
+            Some(Arc::new(VmRuntimeRecord {
+                vm_id: "vm-01".into(),
+                node_key: "codex_vm:vm-01".into(),
+                account_id: Some("demo".into()),
+                ..Default::default()
+            }))
         }
         fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
             vec![]
@@ -807,6 +846,100 @@ async fn codex_uds_retries_safe_409_generation_mismatch_only_when_upstream_sent_
             .unwrap()
             .contains("account_generation_mismatch")
     );
+
+    let timeout = Duration::from_secs(3);
+    struct Reset(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl CodexIdentitySync for Reset {
+        async fn sync_identity(&self, vm_id: &str, generation: u64) -> Option<u64> {
+            assert_eq!(vm_id, "vm-01");
+            assert_eq!(self.0.load(Ordering::SeqCst) as u64, generation);
+            if generation == 6 {
+                return None;
+            }
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Some(generation + 1)
+        }
+    }
+    client.set_identity_sync(Arc::new(Reset(live_gen.clone())));
+    let owner = CodexResponseOwner {
+        node_key: vm.node_key.clone(),
+        account_id: Some("demo".into()),
+        kernel_account: Some(CodexKernelAccount {
+            account_ref: "vm-01".into(),
+            env_generation: 3,
+            binding_generation: Some(7),
+        }),
+    };
+    let continuation = client
+        .dispatch_responses_in_place(
+            &vm,
+            &mut env.clone(),
+            Some(&owner),
+            None,
+            false,
+            timeout,
+            timeout,
+            None,
+            &mut None,
+        )
+        .await;
+    assert_eq!(post_attempts.load(Ordering::SeqCst), 4);
+    assert!(
+        matches!(continuation, Err(GatewayError::Blocked {http_status:400, ref code, ..}) if code == "previous_response_not_found")
+    );
+    let recovered = client
+        .dispatch_responses(&vm, &env, false, timeout, timeout)
+        .await
+        .unwrap();
+    assert_eq!(recovered.status, StatusCode::OK);
+    assert_eq!(post_attempts.load(Ordering::SeqCst), 6);
+    let synced = client
+        .dispatch_responses(&vm, &env, false, timeout, timeout)
+        .await
+        .unwrap();
+    assert_eq!(synced.status, StatusCode::OK);
+    assert_eq!(post_attempts.load(Ordering::SeqCst), 8);
+    let mut drift = client
+        .dispatch_responses(
+            &vm,
+            &env,
+            false,
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_attempts.load(Ordering::SeqCst), 10);
+    let body = drift.body.collect_bounded(1024).await.unwrap();
+    let class = crate::quota_headers::classify_upstream_http_response(
+        drift.status,
+        &drift.headers,
+        Some(std::str::from_utf8(&body).unwrap()),
+        0,
+    );
+    assert_eq!(class.reason, "principal_identity_drift");
+    assert_eq!(class.error_class, scheduler_proto::ErrorClass::AuthError);
+    assert!(class.retryable && !class.retry_same_account && !class.auth_dead);
+
+    let unavailable = client
+        .dispatch_responses(&vm, &env, false, timeout, timeout)
+        .await;
+    assert!(matches!(unavailable, Err(GatewayError::Upstream(_))));
+    assert_eq!(post_attempts.load(Ordering::SeqCst), 11);
+
+    live_gen.store(7, Ordering::SeqCst);
+    env.account = Some(CodexKernelAccount {
+        account_ref: "vm-01".into(),
+        env_generation: 7,
+        binding_generation: Some(7),
+    });
+    let rebound = client
+        .dispatch_responses(&vm, &env, false, timeout, timeout)
+        .await;
+    assert!(matches!(rebound, Err(GatewayError::Upstream(_))));
+    assert_eq!(live_gen.load(Ordering::SeqCst), 8);
+    assert_eq!(post_attempts.load(Ordering::SeqCst), 12);
 
     srv_task.abort();
     let _ = std::fs::remove_dir_all(&project_root);
@@ -2291,6 +2424,7 @@ async fn codex_uds_files_never_reach_kernels_without_login_bindings() {
                     timeout,
                     timeout,
                     None,
+                    &mut None,
                 )
                 .await;
             let edit = client
@@ -2435,6 +2569,7 @@ async fn codex_uds_files_stay_local_when_the_slot_moves_to_another_node_mid_requ
             timeout,
             timeout,
             None,
+            &mut None,
         )
         .await;
     let edit = fresh()

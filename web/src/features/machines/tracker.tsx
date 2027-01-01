@@ -9,7 +9,6 @@ import { nameOf } from './model'
 import { HowTo, Working } from './parts'
 import type { MachineJob, MachineKind } from './queries'
 
-/** 创建走到哪一段，下面是后端的原话；不认得的步骤只显示原话。 */
 function Progress({ job }: { job: MachineJob }) {
   const stage = stageOf(job.kind, job.step)
   if (!stage) return <Working>{job.step}</Working>
@@ -70,7 +69,6 @@ function Progress({ job }: { job: MachineJob }) {
   )
 }
 
-/** 任务和机器都查不到：多半只是差一次刷新，催一下；一直没有就照实说。 */
 function Missing({
   onRefresh,
   onClose,
@@ -100,7 +98,6 @@ function Missing({
   )
 }
 
-/** 刚建的那台：进度、失败和「接下来怎么用」都写在页面最上面，不弹窗。 */
 export function Tracker({
   name,
   kind,
@@ -115,11 +112,9 @@ export function Tracker({
   name: string
   kind: MachineKind
   phase: Exclude<Phase, { at: 'listed' }>
-  /** 创建时填的内容还在，可以改一下再建。 */
   saved: boolean
   onRefresh: () => void
   onRetry: (field?: string) => void
-  /** 清掉后端那条任务记录。 */
   onDismiss: () => void
   onClose: () => void
   onOpen: (row: Row, part?: Part) => void
@@ -171,7 +166,6 @@ export function Tracker({
     )
   } else if (phase.at === 'ready') {
     const { row, notice } = phase
-    // 刚建好只说最先要做的，其余在详情里。
     const all = guideOf(row)
     const guide = { ...all, steps: all.steps.filter((s) => !s.later) }
     const up = row.machine.state === 'running'

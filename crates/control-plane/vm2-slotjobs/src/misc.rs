@@ -1,18 +1,3 @@
-//! The smaller S9 loops. Each keeps Node's schedule (name, leader flag, interval / config key, single
-//! flight); the work behind it is a port implemented by the package that owns the data:
-//!
-//! | job | Node | work behind the port |
-//! |---|---|---|
-//! | kernel-install-resume | server.mjs:3514-3540 (15 s, `resuming` flag) | vm2-slot `resume_decision` + vm2-kernelops `Installer::install` |
-//! | restart-policy-sync | server.mjs:3408 → vm-runtime.mjs:727 `syncLocalSlotRestartPolicies` (one-shot) | Engine API `docker update --restart no` |
-//! | pool-maintenance | pool-scheduler.mjs:960-980 / `maintain()` :1360 (max(1 s, `worker_health_ttl_ms` 5 s)) | kernel health cache (dataplane D3) |
-//! | warmup-monitor | pool/warmup-monitor.mjs (`warmup.interval_sec` 600 s, default off) | usage-log counts + `applyWarmupAction` (P4/D4) |
-//! | vm-test-schedule | admin/vm-test-schedule.mjs (per-slot cron + 60 s renew sweep) | the test run itself (P6) |
-//! | health-probe | admin/health-probe.mjs:2172 (anthropic 600 s / google 3600 s) | probe requests (P5) |
-//! | catalog-monitor | admin/catalog-monitor.mjs:350 (boot 5 s, models.dev 24 h, upstream 6 h) | catalog sync (P5) |
-//! | proxy-pool-probe | vm/proxy-pool.mjs:2964 `startScheduler` (`probe_interval_min` 10) | probes + vm2-slot `Pool::apply_probe_result` (S5) |
-//! | credential-refresh-monitor | oauth/credential-refresh-monitor.mjs (300 s, concurrency 3) | vm2-oauth `RefreshMonitor::run_once` (S7) |
-
 use futures_util::{StreamExt as _, stream};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::kind::{RuntimeKind, runtime_kind};
@@ -21,9 +6,6 @@ use vm2_slot::naming::is_local_egress_proxy;
 use crate::common::{node_id, vm_id};
 use crate::world::{BoxFut, SlotRecords};
 
-// ---- restart-policy-sync ------------------------------------------------------------------------
-
-/// `slotRestartPolicy(vm, routing)`.
 pub fn slot_restart_policy(vm: &JsObject, routing: &JsValue) -> &'static str {
     let jv = JsValue::Object(vm.clone());
     if vm2_slot::engine::resolve_kernel_dataplane(&jv, routing) == Some("crag")
@@ -35,17 +17,12 @@ pub fn slot_restart_policy(vm: &JsObject, routing: &JsValue) -> &'static str {
     }
 }
 
-/// The container side of the restart-policy sync.
 pub trait RestartPolicyPort: Send + Sync {
-    /// `inspectContainerOutcome(kin-<id>)` → `Ok(None)` missing, `Ok(Some(policy))`, `Err` daemon error.
     fn current_policy<'a>(&'a self, vm: &'a JsObject)
     -> BoxFut<'a, Result<Option<String>, String>>;
-    /// `docker update --restart <policy> <name>`.
     fn update<'a>(&'a self, vm: &'a JsObject, policy: &'a str) -> BoxFut<'a, Result<(), String>>;
 }
 
-/// `syncLocalSlotRestartPolicies(vms, { routing })`: local, non-host slots whose policy should be `no`.
-/// Node throws on the first daemon error; so does this (the remaining slots are not touched).
 pub async fn sync_restart_policies(
     records: &dyn SlotRecords,
     port: &dyn RestartPolicyPort,
@@ -81,28 +58,19 @@ pub async fn sync_restart_policies(
     Ok(changed)
 }
 
-// ---- pool-maintenance ---------------------------------------------------------------------------
-
-/// The kernel health cache the scheduler reads (`getWorkerHealth`), refreshed by the maintenance pass.
 pub trait PoolHealthPort: Send + Sync {
-    /// `flushHealthWrites()` + the 30 s expired-row cleanup.
     fn housekeeping<'a>(&'a self) -> BoxFut<'a, ()>;
-    /// `getWorkerHealth(executionContext(vm, accountId), { state })` for one slot.
     fn refresh<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, ()>;
-    /// `vmNodeDataPath(vm) === 'offline'`.
     fn node_offline(&self, _vm: &JsObject) -> bool {
         false
     }
-    /// `config.worker_health_ttl_ms` (default 5000).
     fn health_ttl_ms(&self) -> u64 {
         5000
     }
 }
 
-/// Slots probed at the same time (Node fires all at once; DIFFERENCES S9-4).
 pub const POOL_MAINTENANCE_CONCURRENCY: usize = 32;
 
-/// `maintain()`: housekeeping, then every running, schedulable, non-Codex slot's health.
 pub async fn pool_maintenance(records: &dyn SlotRecords, port: &dyn PoolHealthPort) {
     port.housekeeping().await;
     let list = records.list();
@@ -118,9 +86,6 @@ pub async fn pool_maintenance(records: &dyn SlotRecords, port: &dyn PoolHealthPo
     port.housekeeping().await;
 }
 
-// ---- warmup / test schedule / health probe / catalog / proxy probe ------------------------------
-
-/// `normalizeWarmupConfig(routing.warmup)` (enabled, interval).
 pub fn warmup_config(routing: &JsValue) -> (bool, i64) {
     let w = routing.get("warmup");
     let enabled = match w.and_then(|w| w.get("enabled")) {
@@ -137,11 +102,9 @@ pub fn warmup_config(routing: &JsValue) -> (bool, i64) {
     } else {
         n.clamp(60.0, 3600.0)
     };
-    // `Math.round(clampNum(interval_sec, 60, 3600, 600))` seconds → ms.
     (enabled, (sec * 1000.0) as i64)
 }
 
-/// `warmupOf(vm)`: `policy.warmup` with `started_at`.
 pub fn is_warming(vm: &JsObject) -> bool {
     vm.get("policy")
         .and_then(|p| p.get("warmup"))
@@ -150,27 +113,19 @@ pub fn is_warming(vm: &JsObject) -> bool {
         .is_some_and(JsValue::truthy)
 }
 
-/// The warm-up monitor (S9c: vm2-monitors `WarmupMonitor`, warmup-monitor.mjs `createWarmupMonitor`).
-/// It owns its config (`setConfig` on routing saves), so the loop asks it for the period.
 pub trait WarmupPort: Send + Sync {
-    /// `clampNum(config.interval_sec, 60, 3600, 600) * 1000` of the live config.
     fn interval_ms(&self) -> i64;
-    /// One `tick()` (single flight inside the monitor, like Node's `run()`).
     fn tick<'a>(&'a self) -> BoxFut<'a, ()>;
 }
 
-/// VM test schedule: per-slot cron runs and the 60 s auto-renew sweep (P6 owns the run itself).
 pub trait TestSchedulePort: Send + Sync {
-    /// Slots whose cron fired since the previous call (`croner` in Node; one job per slot).
     fn due_runs(&self, now_ms: i64) -> Vec<String>;
     fn run<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, ()>;
-    /// `_sweepElapsedWindows()` (only when `nextWindowEnd` is wired).
     fn renew_sweep<'a>(&'a self) -> BoxFut<'a, ()>;
 }
 
 pub const TEST_SCHEDULE_SWEEP_MS: u64 = 60_000;
 
-/// Health probe platforms scheduled by the background job runner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbePlatform {
     Anthropic,
@@ -188,8 +143,6 @@ impl ProbePlatform {
     }
 }
 
-/// `normalizeHealthProbeConfig` (the fields the scheduler reads): `(enabled, interval_ms)` per platform
-/// and `realtime_probe`.
 pub fn health_probe_schedule(routing: &JsValue, p: ProbePlatform) -> Option<i64> {
     let hp = routing.get("health_probe");
     if hp.and_then(|h| {
@@ -223,20 +176,13 @@ pub fn health_probe_schedule(routing: &JsValue, p: ProbePlatform) -> Option<i64>
 }
 
 pub trait HealthProbePort: Send + Sync {
-    /// `runPlatformProbe(platform)`.
     fn probe<'a>(&'a self, p: ProbePlatform) -> BoxFut<'a, ()>;
-    /// The monitor's own schedule (S9c): `Some(interval_ms)` when `start()` would arm this
-    /// platform's timer under the live config (`realtime_probe`, platform `enabled`, a Gemini probe
-    /// present for google); `None` falls back to [`health_probe_schedule`] over routing.json.
     fn schedule(&self, _p: ProbePlatform) -> Option<Option<i64>> {
         None
     }
-    /// `start({ immediate: false, immediatePlatforms })` after `setConfig`: true once when the
-    /// platform was just enabled and `run_on_start` is on (Node fires it at once).
     fn take_kick(&self, _p: ProbePlatform) -> bool {
         false
     }
-    /// `config.run_on_start` of the live config (`None`: read routing.json).
     fn run_on_start(&self, _p: ProbePlatform) -> Option<bool> {
         None
     }
@@ -248,21 +194,15 @@ pub const CATALOG_UPSTREAM_MS: i64 = 6 * 3_600_000;
 
 pub trait CatalogPort: Send + Sync {
     fn sync_models_dev<'a>(&'a self) -> BoxFut<'a, ()>;
-    /// Claude + Gemini upstream catalogs (the GPT catalog is dropped).
     fn sync_upstream<'a>(&'a self) -> BoxFut<'a, ()>;
 }
 
-/// Proxy pool health probes (S5 verdicts; never rebinds a slot).
 pub trait ProxyProbePort: Send + Sync {
-    /// `probe_interval_min || 10` minutes; `None` when the pool is disabled.
     fn interval_ms(&self) -> Option<i64>;
-    /// `probeAll({ onlyEnabled: true })` then `probeAnthropicStale()`.
     fn probe_all<'a>(&'a self) -> BoxFut<'a, ()>;
 }
 
-/// Credential refresh pass (vm2-oauth `RefreshMonitor::run_once`).
 pub trait RefreshPort: Send + Sync {
-    /// `normalizeCredentialRefreshConfig(routing.credential_refresh)` → `(enabled, interval_ms)`.
     fn schedule(&self) -> (bool, i64);
     fn run_once<'a>(&'a self) -> BoxFut<'a, ()>;
 }
@@ -284,7 +224,6 @@ impl RefreshPort for vm2_oauth::monitor::RefreshMonitor {
     }
 }
 
-/// Kernel-install resume (vm2-slot owns the journal and the rules).
 pub trait KernelInstallResumePort: Send + Sync {
     fn resume<'a>(&'a self) -> BoxFut<'a, ()>;
 }
@@ -319,7 +258,6 @@ mod tests {
         }
     }
 
-    /// No kernel answers before every kernel has been asked.
     struct AskedTogether(tokio::sync::Barrier);
     impl PoolHealthPort for AskedTogether {
         fn housekeeping<'a>(&'a self) -> BoxFut<'a, ()> {

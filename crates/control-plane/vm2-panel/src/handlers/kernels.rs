@@ -1,20 +1,3 @@
-//! Kernel routes (package P8): catalogue, releases, pull, install / crag-update with the
-//! background job poll and cancel, wrap-cli sample / binaries / sync, dataplane switch, the
-//! per-slot kernel switch, wrap-cli promote / repair and the official-CC bootstrap.
-//!
-//! Ports the route bodies of `admin/panel-routes.mjs` :3273-3344 (kernel-switch), :5555-5743
-//! (kernels, releases, pull, install, install poll, cancel, wrap-cli), :5740-5920 (dataplane),
-//! :5921-6056 (wrap-cli binaries / release / sync), :8534-8641 (promote / repair / official CC):
-//! request validation in Node's order, the RBAC-independent identity rules
-//! (`mayBindSubscription`, `bindSubscription`), the tenant checks (`userMissesVmId`), the
-//! in-memory job tables (`kernelInstallJobs` with its 256 cap and 15-minute expiry,
-//! `kernelSwitchJobs` with one running job per slot) and every response shape.
-//!
-//! Everything that touches a slot, the package caches or GitHub is behind [`KernelOps`]: vm2d
-//! implements it on the vm2-slot service layer (kernel install journal + resume, kernel switch,
-//! fleet sync, official CC; S6/S6b) and the release fetcher. This module never writes vm.json,
-//! never touches a container and never changes an exit — those stay in vm2-slot.
-
 use super::RequestMeta;
 use crate::auth::AuthContext;
 use crate::p8::{P8Deps, unconfigured};
@@ -33,106 +16,66 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-/// Caller facts the kernel operations need (`bindSubscription` / `mayBindSubscription` decided by
-/// the route).
 #[derive(Clone, Debug, Default)]
 pub struct KernelCaller {
-    /// `mayBindSubscription` (install) / `bindSubscription` (switch, dataplane).
     pub bind_subscription: bool,
 }
 
-/// The slot / cache / release operations behind the kernel routes (vm2d: vm2-slot + release
-/// fetcher). Every method returns Node's result object for that call.
 #[async_trait]
 pub trait KernelOps: Send + Sync {
-    /// `describeKernelCatalog(projectRoot)`.
     fn catalog(&self) -> Value;
-    /// `cragReleasePin(projectRoot)` (`null` when absent).
     fn crag_pin(&self) -> Value;
-    /// `geminiReleasePin(projectRoot)`.
     fn gemini_pin(&self) -> Value;
-    /// `getCragLicense(projectRoot, vm, { initialize: false }).license` and
-    /// `getCragLicense(projectRoot, vm, { preferInstalled: false }).license`.
     fn licenses(&self, vm: &Value) -> (Value, Value);
-    /// `listKernelReleaseVersions()`; `Err` → 502 `kernel_releases_unavailable`.
     async fn release_versions(&self) -> Result<Value, ()>;
-    /// `pullKernelRelease(projectRoot, { kernel, tag, latest })` →
-    /// `{ ok, kernel?, release?, code?, error? }`.
     async fn pull(&self, kernel: &str, tag: &str, latest: bool) -> Value;
-    /// `installKernelTargets({ targets, preserveSelection, cragSubscription? })` → report.
     async fn install(
         &self,
         targets: Vec<Value>,
         preserve_selection: bool,
         caller: KernelCaller,
     ) -> Value;
-    /// `listActiveKernelInstalls()`.
     fn active_installs(&self) -> Vec<Value>;
-    /// `cancelKernelInstall(id, { batch })` → `{ ok, ... }` / `{ ok: false, code, error }`.
     fn cancel_install(&self, id: &str, batch: bool) -> Value;
-    /// `cancelAllKernelInstalls({ allow })` (ids the caller may manage).
     fn cancel_all_installs(&self, allow: &(dyn Fn(&str) -> bool + Sync)) -> Vec<Value>;
-    /// `describeWrapSample(projectRoot)`.
     fn wrap_sample(&self) -> Value;
-    /// `resolveKernelDataplane({}, routing) || 'wrap'`.
     fn default_dataplane(&self) -> String;
-    /// `replaceCragKernelBinary(projectRoot, raw)`.
     fn replace_crag_kernel(&self, raw: &[u8]) -> Value;
-    /// `makeWrapSample(projectRoot, { glibcFromDir })` (glibc source resolved from `glibc_vm`).
     fn make_wrap_sample(&self, glibc_vm: &str) -> Value;
-    /// `replaceKernelBinary(projectRoot, buf)`.
     fn replace_kernel(&self, raw: &[u8]) -> Value;
-    /// `POST /wrap-cli/kernel/release`: download + replace binaries + sync → `(status, body)`.
     async fn kernel_release(&self, body: &Value) -> (u16, Value);
-    /// `syncInstalledKernels(...)` (`POST /wrap-cli/sync`) → report.
     async fn sync(&self, body: &Value) -> Value;
-    /// `POST /dataplane` after validation: `(status, body)`.
     async fn dataplane(
         &self,
         value: &str,
         targets: DataplaneTargets,
         caller: KernelCaller,
     ) -> (u16, Value);
-    /// Run the kernel switch (`applySlotPolicyWithRuntime(id, patch, { bindSubscription })`) and
-    /// return the finished job fields (`status`, `error`, `reclaim_pending`, `deferred_*`).
     async fn kernel_switch(
         &self,
         id: &str,
         patch: &Map<String, Value>,
         caller: KernelCaller,
     ) -> SwitchOutcome;
-    /// `parseSlotEnginePolicyPatch({ dataplane, crag_kernel_version })`.
     fn parse_policy(&self, dataplane: &str, version: &Value) -> Result<Map<String, Value>, String>;
-    /// `isCragDebian13Kernel(vm.kernel)`.
     fn crag_debian13(&self, vm: &Value) -> bool;
-    /// `slotHost(vm).supports(cap)`.
     fn host_supports(&self, vm: &Value, cap: &str) -> bool;
-    /// `captureWrapSample(projectRoot, vm)`.
     fn capture_wrap_sample(&self, vm: &Value) -> Value;
-    /// `POST /vms/:id/wrap-cli/repair` under the slot lock → `(status, body)`.
     async fn wrap_repair(&self, id: &str, mode: &str) -> (u16, Value);
-    /// `readOfficialCcStatus(officialCcHome(projectRoot, id))` (`null` when absent).
     fn official_cc_status(&self, id: &str) -> Value;
-    /// `canOfficialCc(vm.claude?.mode)`.
     fn can_official_cc(&self, vm: &Value) -> bool;
-    /// `scheduleOfficialCcBootstrap({ vmId, force, manual: true, ... })` → its result.
     fn schedule_official_cc(&self, id: &str, force: bool) -> Value;
-    /// A new job / operation id (`randomUUID()`).
     fn uuid(&self) -> String;
-    /// `new Date().toISOString()`.
     fn now_iso(&self) -> String;
-    /// `Date.now()`.
     fn now_ms(&self) -> i64;
 }
 
-/// `parseSlotPolicyTargets({ ids, all })`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DataplaneTargets {
     All,
     Ids(Vec<String>),
 }
 
-/// The finished part of a kernel switch job.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SwitchOutcome {
     pub ok: bool,
@@ -149,11 +92,10 @@ struct InstallJob {
     targets: Vec<Value>,
     state: &'static str,
     report: Option<Value>,
-    /// `Infinity` while running.
+    /// `None` while running (never expires mid-job).
     expires_at: Option<i64>,
 }
 
-/// Services and job tables behind the kernel routes.
 pub struct KernelDeps {
     pub ops: Arc<dyn KernelOps>,
     install_jobs: Mutex<HashMap<String, InstallJob>>,
@@ -176,7 +118,6 @@ impl KernelDeps {
             .retain(|_, j| j.expires_at.is_none_or(|t| t > now));
     }
 
-    /// The last switch job of a slot (`kernelSwitchJobs.get(id)`).
     pub fn switch_job(&self, id: &str) -> Option<Map<String, Value>> {
         self.switch_jobs.lock().get(id).cloned()
     }
@@ -251,7 +192,6 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     ]
 }
 
-/// Number of routes this module registers.
 pub const ROUTE_COUNT: usize = 20;
 
 fn deps(state: &PanelState) -> Option<(Arc<P8Deps>, Arc<KernelDeps>)> {
@@ -277,19 +217,16 @@ fn err(status: u16, code: &str, message: &str) -> Response {
     json(status_of(status), &fail_body(code, message))
 }
 
-/// `readBody(req, max)`: the body or Node's `readBody` error (`httpError` → server catch).
 async fn read_body(body: Body, max: usize) -> Result<Value, Box<Response>> {
     crate::body::read_json_body(body, max)
         .await
         .map_err(|e| Box::new(axum::response::IntoResponse::into_response(e)))
 }
 
-/// `readBody(req, max).catch(() => ({}))`.
 async fn read_body_or_empty(body: Body, max: usize) -> Value {
     crate::body::read_json_body_or_empty(body, max).await
 }
 
-/// `!!panelIdentity(req).user && role === 'admin' && !req.apiKeyKind && sameOriginPost(...)`.
 fn session_admin_same_origin(state: &PanelState, auth: &AuthContext, meta: &RequestMeta) -> bool {
     let ident = auth.identity();
     !auth.has_api_key_kind()
@@ -298,7 +235,6 @@ fn session_admin_same_origin(state: &PanelState, auth: &AuthContext, meta: &Requ
         && meta.same_origin_post(state.config.base_url.as_deref())
 }
 
-/// `userMissesVmId(req, projectRoot, id)`.
 fn user_misses_vm(p8: &P8Deps, auth: &AuthContext, id: &str) -> bool {
     if auth.identity().role != crate::acl::PanelRole::User {
         return false;
@@ -329,7 +265,6 @@ fn owner_of(vm: &Value) -> Option<String> {
     (!t.is_empty()).then_some(t)
 }
 
-/// `GET /api/panel/kernels` (panel-routes.mjs:5555-5580).
 async fn kernels(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -341,7 +276,6 @@ async fn kernels(
     let mut install_licenses = Map::new();
     let mut installations = Map::new();
     for summary in p8.slots.list() {
-        // keyScopeVms(req) = filterVmsForPanel(listVms, { role, userId }), then !isCodexVm.
         let visible = match role {
             crate::acl::PanelRole::Admin | crate::acl::PanelRole::Super => true,
             _ => {
@@ -387,7 +321,6 @@ async fn kernels(
     )
 }
 
-/// `GET /api/panel/kernels/releases`.
 async fn releases(State(state): State<PanelState>) -> Response {
     let (_, k) = need!(state);
     match k.ops.release_versions().await {
@@ -396,12 +329,10 @@ async fn releases(State(state): State<PanelState>) -> Response {
     }
 }
 
-/// `kernelReleaseHttpStatus(code)` (release-kernel.mjs:56).
 pub fn kernel_release_http_status(code: &str) -> u16 {
     vm2_crag::release_kernel::kernel_release_http_status(code)
 }
 
-/// `POST /api/panel/kernels/pull` (:5593-5622).
 async fn pull(State(state): State<PanelState>, body: Body) -> Response {
     let (_, k) = need!(state);
     let b = match read_body(body, 8 * 1024).await {
@@ -448,17 +379,14 @@ async fn pull(State(state): State<PanelState>, body: Body) -> Response {
     json(StatusCode::OK, &ok(Value::Object(data)))
 }
 
-/// `isReleaseTag(value)`.
 fn is_release_tag(v: &str) -> bool {
     super::release::is_release_tag(v)
 }
 
-/// `isCragPayloadTag(tag)`: `payload-YYYY.MM.DD-crag-X.Y.Z(-legacy)?`.
 pub fn is_crag_payload_tag(tag: &str) -> bool {
     vm2_crag::kernel_catalog::is_crag_payload_tag(tag)
 }
 
-/// `validateKernelTargets(projectRoot, targets)` → `Err((status, code, message))`.
 fn validate_targets(
     p8: &P8Deps,
     targets: Option<&Value>,
@@ -506,7 +434,6 @@ fn validate_targets(
     Ok(())
 }
 
-/// `POST /api/panel/kernels/install` and `/crag-update` (:5624-5695).
 async fn install(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -631,7 +558,6 @@ async fn install(
     json(StatusCode::OK, &ok(report))
 }
 
-/// `GET /api/panel/kernels/install` (:5697-5710).
 async fn install_poll(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -682,7 +608,6 @@ async fn install_poll(
     json(StatusCode::OK, &ok(json!({ "items": items })))
 }
 
-/// `POST /api/panel/kernels/install/cancel` (:5712-5727).
 async fn cancel(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -716,7 +641,6 @@ async fn cancel(
     json(StatusCode::OK, &ok(result))
 }
 
-/// `GET /api/panel/wrap-cli` (:5729-5738).
 async fn wrap_cli(State(state): State<PanelState>) -> Response {
     let (_, k) = need!(state);
     let mut sample = k.ops.wrap_sample().as_object().cloned().unwrap_or_default();
@@ -724,7 +648,6 @@ async fn wrap_cli(State(state): State<PanelState>) -> Response {
     json(StatusCode::OK, &ok(Value::Object(sample)))
 }
 
-/// `parseKernelDataplanePatch(value)` → `Ok(value)` (`''` = inherit) / `Err(message)`.
 pub fn parse_kernel_dataplane_patch(v: Option<&Value>) -> Result<String, String> {
     match v {
         None | Some(Value::Null) => return Ok(String::new()),
@@ -749,7 +672,6 @@ pub fn parse_kernel_dataplane_patch(v: Option<&Value>) -> Result<String, String>
     Ok(parsed.to_owned())
 }
 
-/// `POST /api/panel/dataplane` (:5740-5920): validation here, the switch in `KernelOps`.
 async fn dataplane(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -804,7 +726,6 @@ async fn dataplane(
     json(status_of(status), &body)
 }
 
-/// `POST /api/panel/wrap-cli/crag-kernel` (:5921-5928).
 async fn crag_kernel(State(state): State<PanelState>, body: Body) -> Response {
     let (_, k) = need!(state);
     let raw = match crate::body::read_raw_body(body, 32 * 1024 * 1024).await {
@@ -825,7 +746,6 @@ fn replaced_answer(r: Value) -> Response {
     json(StatusCode::OK, &ok(r))
 }
 
-/// `POST /api/panel/wrap-cli/make` (:5929-5942).
 async fn wrap_make(State(state): State<PanelState>, body: Body) -> Response {
     let (_, k) = need!(state);
     let b = read_body_or_empty(body, 8 * 1024).await;
@@ -841,7 +761,6 @@ async fn wrap_make(State(state): State<PanelState>, body: Body) -> Response {
     replaced_answer(k.ops.make_wrap_sample(&glibc_vm))
 }
 
-/// `POST /api/panel/wrap-cli/kernel/release` (:5943-6020).
 async fn kernel_release(State(state): State<PanelState>, body: Body) -> Response {
     let (_, k) = need!(state);
     let b = read_body_or_empty(body, 8 * 1024).await;
@@ -849,14 +768,12 @@ async fn kernel_release(State(state): State<PanelState>, body: Body) -> Response
     json(status_of(status), &out)
 }
 
-/// `POST /api/panel/wrap-cli/kernel` (:6022-6040): raw binary upload.
 async fn kernel_upload(State(state): State<PanelState>, body: Body) -> Response {
     let (_, k) = need!(state);
     let max = state.config.max_body_bytes;
     let raw = match crate::body::read_raw_body(body, max).await {
         Ok(r) => r,
         Err(e) => {
-            // `json(res, status, { ok: false, ...error.body })`.
             let mut o = Map::new();
             o.insert("ok".into(), Value::Bool(false));
             if let Some(m) = e.body.as_object() {
@@ -873,7 +790,6 @@ async fn kernel_upload(State(state): State<PanelState>, body: Body) -> Response 
     replaced_answer(k.ops.replace_kernel(&raw))
 }
 
-/// `POST /api/panel/wrap-cli/sync` (:6042-6056).
 async fn wrap_sync(State(state): State<PanelState>, body: Body) -> Response {
     let (_, k) = need!(state);
     let b = read_body_or_empty(body, 32 * 1024).await;
@@ -886,7 +802,6 @@ async fn wrap_sync(State(state): State<PanelState>, body: Body) -> Response {
     json(status_of(status), &ok(report))
 }
 
-/// `GET|POST /api/panel/vms/:id/kernel-switch` (:3273-3344).
 async fn kernel_switch(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -1029,7 +944,6 @@ async fn kernel_switch(
     json(status_of(202), &ok(Value::Object(job)))
 }
 
-/// `POST /api/panel/vms/:id/wrap-cli/promote` (:8534-8541).
 async fn wrap_promote(State(state): State<PanelState>, Path(id): Path<String>) -> Response {
     let (p8, k) = need!(state);
     let Some(vm) = p8.slots.get(&id) else {
@@ -1053,7 +967,6 @@ fn remote_unsupported() -> Response {
     )
 }
 
-/// `POST /api/panel/vms/:id/wrap-cli/repair` (:8543-8597).
 async fn wrap_repair(
     State(state): State<PanelState>,
     Path(id): Path<String>,
@@ -1070,7 +983,6 @@ async fn wrap_repair(
     json(status_of(status), &out)
 }
 
-/// `GET|POST /api/panel/vms/:id/official-cc-bootstrap` (:8599-8641).
 async fn official_cc(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,

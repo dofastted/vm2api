@@ -1,16 +1,3 @@
-//! 密钥: managed API keys (`/api/panel/api-keys*`).
-//!
-//! Ports `src/lib/admin/panel-routes.mjs:3639-4194` (list with SWR/ETag, stats, create, patch,
-//! reveal, rotate, reset-quota, delete), `src/lib/admin/api-keys.mjs` (`maskApiKey`, `plainApiKey`,
-//! `publicKeyView`, `_buildCreateRecord`, `createAsync`, `_applyUpdatePatch`, `revealAsync`,
-//! `rotateAsync`, `removeAsync`), `panel-tenant.mjs:70-99` (`panelOwnsKey`,
-//! `denyIfUserMissesKeyAsync`), `scheduler-pools-routes.mjs:1091` (`enrichApiKeyViewsWithPools`),
-//! `cache-client.mjs:44-64` (`stableStringify`, `computeEtag`).
-//!
-//! Supports `oauth`, `api`, and `all` key categories and `api_endpoint_id` bindings backed by
-//! `vm2_store.api_endpoints()` (aligned 1:1 with `src/lib/admin/panel-routes.mjs`). Hashing
-//! (HMAC-SHA256 with the Node secret chain) and masking equal Node's.
-
 use super::RequestMeta;
 use super::jsval::{is_nullish, js_len, search_param, to_number};
 use super::keyscope::{self as ks, KeyError, PoolBinding, Scope, get, has_own, normalize_owner_id};
@@ -31,7 +18,7 @@ use http::{HeaderValue, StatusCode, header};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use vm2_store::repos::api_keys::{ApiKeyRecord, ImageWrite};
+use vm2_store::repos::api_keys::{ApiKeyRecord, ImageWrite, KeyScopePhase};
 
 pub mod image;
 mod resources;
@@ -83,9 +70,6 @@ const KEY_PREFIX: &str = "sk-vm-";
 const HASH_MARKER: &str = "hmac:";
 const API_KEY_BODY_MAX: usize = 32 * 1024;
 
-// ------------------------------------------------------------------------------- crypto
-
-/// `ApiKeyStore.hashSecret` (api-keys.mjs:224).
 pub fn hash_secret(env: &crate::config::Env) -> String {
     for k in [
         "VM2API_API_KEY_HASH_SECRET",
@@ -102,7 +86,6 @@ pub fn hash_secret(env: &crate::config::Env) -> String {
     "kin-development-api-key-hash-secret".to_owned()
 }
 
-/// `ApiKeyStore._hash(token)`.
 pub fn hash_key(secret: &str, token: &str) -> String {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes())
         .unwrap_or_else(|_| unreachable!("HMAC accepts keys of any length"));
@@ -110,7 +93,6 @@ pub fn hash_key(secret: &str, token: &str) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
-/// `generateApiKey()`.
 fn generate_api_key() -> String {
     format!(
         "{KEY_PREFIX}{}",
@@ -118,7 +100,6 @@ fn generate_api_key() -> String {
     )
 }
 
-/// JS `s.slice(0, n)` / `s.slice(-n)` on UTF-16 units.
 fn slice_start(s: &str, n: usize) -> String {
     crate::jscompat_local::js_slice_utf16(s, n).to_owned()
 }
@@ -128,7 +109,6 @@ fn slice_end(s: &str, n: usize) -> String {
     String::from_utf16_lossy(&units[start..])
 }
 
-/// `maskApiKey(key)`.
 pub fn mask_api_key(key: &str) -> String {
     if js_len(key) <= 12 {
         return format!("{}…", slice_start(key, 4));
@@ -136,10 +116,6 @@ pub fn mask_api_key(key: &str) -> String {
     format!("{}…{}", slice_start(key, 8), slice_end(key, 4))
 }
 
-// ------------------------------------------------------------------------------- records
-
-/// The row as a JS object (`{ ...row }`; the pool's type parser turns INT8 into numbers,
-/// pg-pool.mjs:22).
 fn rec_json(r: &ApiKeyRecord) -> Value {
     serde_json::to_value(r).unwrap_or(Value::Null)
 }
@@ -166,13 +142,11 @@ fn rec_from_json(v: &Value) -> Option<ApiKeyRecord> {
                 }
             }
         }
-        // Keep only the columns of the record type.
         o.retain(|k, _| ApiKeyRecord::COLUMNS.contains(&k.as_str()));
     }
     serde_json::from_value(v).ok()
 }
 
-/// JS `x ?? fallback` on a record field.
 fn or_default(rec: &Value, k: &str, fallback: Value) -> Value {
     match get(rec, k) {
         None | Some(Value::Null) => fallback,
@@ -180,7 +154,6 @@ fn or_default(rec: &Value, k: &str, fallback: Value) -> Value {
     }
 }
 
-/// JS `x || 0`.
 fn or_zero(rec: &Value, k: &str) -> Value {
     let v = get(rec, k);
     if truthy(v) {
@@ -190,7 +163,6 @@ fn or_zero(rec: &Value, k: &str) -> Value {
     }
 }
 
-/// `plainApiKey(rec)`.
 fn plain_api_key(rec: &Value, data: &PanelData) -> Option<String> {
     if let Some(p) = get(rec, "_plain_key").filter(|v| truthy(Some(v))) {
         return Some(js_string(Some(p)));
@@ -219,7 +191,6 @@ fn key_column_plain(rec: &Value) -> Option<String> {
     }
 }
 
-/// `publicKeyView(rec, { reveal })` (without `inflight`, which is `undefined` = absent).
 fn public_key_view(rec: &Value, reveal: bool, data: &PanelData) -> Map<String, Value> {
     let key_col = get(rec, "key");
     let has_inline_plain = truthy(get(rec, "_plain_key"))
@@ -403,7 +374,6 @@ fn index_bindings(
     index
 }
 
-/// `enrichApiKeyViewsWithPools(db, keys, rawById)`.
 async fn enrich_with_pools(
     data: &PanelData,
     items: Vec<Map<String, Value>>,
@@ -531,8 +501,6 @@ async fn enrich_with_pools(
     projected
 }
 
-// ------------------------------------------------------------------------------- helpers
-
 fn data_of(state: &PanelState) -> Result<&PanelData, NoData> {
     state.data.as_ref().ok_or(NoData)
 }
@@ -544,7 +512,6 @@ fn not_found() -> Response {
     )
 }
 
-/// `{ ok:false, error:{ code, message } }` with the code first (role gates).
 fn forbidden(code: &str, message: &str) -> Response {
     json(
         StatusCode::FORBIDDEN,
@@ -602,7 +569,6 @@ fn is_delegated(auth: &AuthContext) -> bool {
     matches!(auth.kind, crate::auth::AuthKind::Integration)
 }
 
-/// `panelOwnsKey(req, rec)`.
 fn panel_owns_key(auth: &AuthContext, rec: &Value) -> bool {
     let owner = normalize_owner_id(get(rec, "user_id"));
     panel_owns_row(auth, rec["key_mode"] == "image_only", owner.as_deref())
@@ -636,7 +602,6 @@ async fn load(data: &PanelData, id: &str) -> Result<Option<Value>, Box<Response>
         .map_err(|_| Box::new(crate::response::internal_error()))
 }
 
-/// `denyIfUserMissesKeyAsync`: the owned record, or the 404 response.
 async fn owned(data: &PanelData, auth: &AuthContext, id: &str) -> Result<Value, Box<Response>> {
     match load(data, id).await? {
         Some(rec) if panel_owns_key(auth, &rec) => Ok(rec),
@@ -644,7 +609,6 @@ async fn owned(data: &PanelData, auth: &AuthContext, id: &str) -> Result<Value, 
     }
 }
 
-/// `vmPoolHttpStatus(code)`.
 fn vm_pool_http_status(code: Option<&str>) -> StatusCode {
     match code {
         Some("vm_pool_not_found") => StatusCode::NOT_FOUND,
@@ -677,7 +641,6 @@ fn key_failure(e: KeyError, default_code: Option<&str>) -> Response {
         (None, Some(d)) => {
             err.insert("code".into(), json!(d));
         }
-        // `{ code: e.code }` with `undefined` is dropped by JSON.stringify.
         (None, None) => {}
     }
     json(status, &json!({ "ok": false, "error": Value::Object(err) }))
@@ -707,7 +670,6 @@ fn store_err(e: vm2_store::StoreError) -> KeyError {
     }
 }
 
-/// `isMixedOrApiCategory(value)` / `isApiCategory(value)`.
 fn category_text(v: Option<&Value>) -> String {
     if truthy(v) {
         js_trim(&js_string(v)).to_lowercase()
@@ -716,7 +678,6 @@ fn category_text(v: Option<&Value>) -> String {
     }
 }
 
-/// `validateKeyEndpoint(value, allowsEndpoint, previous)` (panel-routes.mjs:1725-1738).
 async fn validate_key_endpoint(
     data: &PanelData,
     value: Option<&Value>,
@@ -766,7 +727,6 @@ async fn api_endpoints_raw(data: &PanelData) -> Result<Vec<Value>, KeyError> {
         .collect())
 }
 
-/// `clampInt(n, min, max, fallback)`.
 fn clamp_int(v: Option<&Value>, min: f64, max: f64, fallback: Value) -> Value {
     let n = to_number(v);
     if !n.is_finite() {
@@ -775,7 +735,6 @@ fn clamp_int(v: Option<&Value>, min: f64, max: f64, fallback: Value) -> Value {
     num(n.floor().clamp(min, max))
 }
 
-/// A JS number as JSON.
 fn num(n: f64) -> Value {
     if n.fract() == 0.0 && n.abs() < 9.0e15 {
         json!(n as i64)
@@ -784,14 +743,12 @@ fn num(n: f64) -> Value {
     }
 }
 
-/// `Math.max(0, Number(v) || 0)`.
 fn non_neg(v: Option<&Value>) -> Value {
     let n = to_number(v);
     let n = if n.is_nan() || n == 0.0 { 0.0 } else { n };
     num(n.max(0.0))
 }
 
-/// `new Date(v).toISOString()` for a body value; `Err` = `RangeError: Invalid time value`.
 fn to_iso(v: &Value) -> Result<String, KeyError> {
     let invalid = || KeyError::plain("Invalid time value");
     let ms = match v {
@@ -812,7 +769,6 @@ fn json_text(v: &[String]) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "[]".into())
 }
 
-/// `normalizePanelApiKeyInput(body, req)`.
 fn normalize_panel_api_key_input(body: &Value, auth: &AuthContext, admin: bool) -> Value {
     let mut n = body.as_object().cloned().unwrap_or_default();
     let user_id = if is_master_req(auth) {
@@ -858,7 +814,6 @@ fn normalize_panel_api_key_input(body: &Value, auth: &AuthContext, admin: bool) 
     Value::Object(n)
 }
 
-/// Slots a key may be scoped to (`keyScopeVms(req)` / `filterVmsForPanel`).
 fn key_scope_vms(vms: &[Value], role: &str, user_id: Option<&str>) -> Vec<Value> {
     if role == "admin" || role == "super" {
         return vms.to_vec();
@@ -894,9 +849,6 @@ async fn pool_exists_maps(data: &PanelData) -> Result<(Vec<String>, Vec<String>)
     Ok((sched, legacy))
 }
 
-// ------------------------------------------------------------------------------- ETag / SWR
-
-/// `stableStringify(value)` (cache-client.mjs:44).
 pub fn stable_stringify(v: &Value) -> String {
     match v {
         Value::Null => "null".into(),
@@ -927,13 +879,11 @@ pub fn stable_stringify(v: &Value) -> String {
     }
 }
 
-/// `computeEtag(value)`.
 pub fn compute_etag(v: &Value) -> String {
     let digest = Sha256::digest(stable_stringify(v).as_bytes());
     format!("\"{}\"", &hex::encode(digest)[..32])
 }
 
-/// `matchesEtag(ifNoneMatch, etag)`.
 fn matches_etag(inm: &str, etag: &str) -> bool {
     let raw = inm.trim();
     if raw == "*" {
@@ -973,14 +923,6 @@ fn send_cached(meta: &RequestMeta, value: &Value, etag: &str, status: &str) -> R
     res
 }
 
-// ------------------------------------------------------------------------------- handlers
-
-/// `GET /api/panel/api-endpoints` (panel-routes.mjs:4196) as Node answers it with no endpoint
-/// (FIX1, P9b-01): API direct is gone (plan §6.1), so the endpoint store is always empty, but the
-/// console's pool member tab, key page and Anthropic page read this list on load and a 404 popped
-/// a "panel route not found" toast. `presets` is Node's constant `API_ENDPOINT_PRESETS`
-/// (pool/api-presets.mjs:5); the `owner_user_id` filter of an empty list is empty. Every other
-/// `/api/panel/api-endpoints*` route stays unregistered (404).
 async fn list_api_endpoints() -> Response {
     json(
         StatusCode::OK,
@@ -997,7 +939,6 @@ async fn list_api_endpoints() -> Response {
     )
 }
 
-/// `GET /api/panel/api-keys`.
 async fn list_keys(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -1072,7 +1013,6 @@ async fn build_key_list(
     auth: &AuthContext,
     filter_owner: Option<&str>,
 ) -> Result<Value, NoData> {
-    // `liveInflightByKey` is collected before the key rows are read (panel-routes.mjs:3655).
     let live_inflight = data.key_inflight.live_inflight_by_key();
     let rows = data
         .store
@@ -1086,8 +1026,7 @@ async fn build_key_list(
     let mut raw_by_id = HashMap::new();
     let mut mine = Vec::new();
     for (r, pools) in &rows {
-        // Apply the detail endpoint's ownership rule before materializing the
-        // entire row, including the secrets of unrelated tenants, as JSON.
+        // Enforce ownership before serializing rows so other tenants' secrets are never materialized.
         if !panel_owns_row(auth, r.key_mode == "image_only", r.user_id.as_deref()) {
             continue;
         }
@@ -1101,7 +1040,6 @@ async fn build_key_list(
                 continue;
             }
         }
-        // `Math.max(apiKeyStore.inflight?.get?.(rec.id) || 0, liveInflightByKey.get(rec.id) || 0)`.
         let inflight = data
             .key_inflight
             .process_inflight(&r.id)
@@ -1152,7 +1090,6 @@ async fn build_key_list(
     }))
 }
 
-/// `GET /api/panel/api-keys/:id/stats`.
 async fn key_stats(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -1166,8 +1103,6 @@ async fn key_stats(
         Ok(r) => r,
         Err(r) => return *r,
     };
-    // `requestLog?.keyUsageStats?.({ apiKeyId: id, days: 30 }) || null` (panel-routes.mjs:3730);
-    // a throw leaves the route (500 `internal error`, server.mjs:3205).
     let usage = match data.key_usage.key_usage_stats(&id, 30).await {
         Ok(v) if truthy(Some(&v)) => v,
         Ok(_) => Value::Null,
@@ -1190,7 +1125,6 @@ async fn key_stats(
     )
 }
 
-/// `POST /api/panel/api-keys/:id/reveal`.
 async fn reveal_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -1216,7 +1150,6 @@ async fn reveal_key(
     }
 }
 
-/// `POST /api/panel/api-keys/:id/rotate`.
 async fn rotate_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -1269,7 +1202,6 @@ async fn rotate_key(
     )
 }
 
-/// `POST /api/panel/api-keys/:id/reset-quota`.
 async fn reset_quota(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -1317,7 +1249,6 @@ fn prepare_key_write(
     Ok(prepared)
 }
 
-/// `DELETE /api/panel/api-keys/:id`.
 async fn delete_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -1361,7 +1292,6 @@ async fn delete_key(
         Err(e @ vm2_store::StoreError::Rejected { .. }) => return key_failure(store_err(e), None),
         Err(_) => return crate::response::internal_error(),
     }
-    // `try { deleteBindingsForKey } catch {}`
     if let Ok(c) = data
         .store
         .scheduler_pools()
@@ -1373,9 +1303,6 @@ async fn delete_key(
     json(StatusCode::OK, &json!({ "ok": true, "deleted": id }))
 }
 
-// ------------------------------------------------------------------------------- create
-
-/// `ApiKeyStore._buildCreateRecord(input)` + `createAsync`.
 fn build_record(
     state: &PanelState,
     data: &PanelData,
@@ -1513,7 +1440,6 @@ async fn create_record(
     Ok((stored, key))
 }
 
-/// Build the typed row; values PostgreSQL would reject surface with node-pg's message.
 fn coerce_record(v: &Value) -> Result<ApiKeyRecord, KeyError> {
     let int_text = |k: &str| -> Result<(), KeyError> {
         match get(v, k) {
@@ -1551,7 +1477,6 @@ fn coerce_record(v: &Value) -> Result<ApiKeyRecord, KeyError> {
     rec_from_json(&fixed).ok_or_else(|| KeyError::plain("invalid api key record"))
 }
 
-/// `POST /api/panel/api-keys`.
 async fn create_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -1893,9 +1818,6 @@ async fn gemini_owner_map(data: &PanelData) -> Result<BTreeMap<String, String>, 
         .map_err(store_err)
 }
 
-// ------------------------------------------------------------------------------- update
-
-/// `ApiKeyStore._applyUpdatePatch(id, rec, patch)` + `updateAsync`: `Ok(None)` = row gone.
 async fn apply_update(
     data: &PanelData,
     current: &Value,
@@ -1971,24 +1893,6 @@ async fn apply_update(
         Some(v) => {
             let iso = to_iso(v)?;
             set(&mut rec, "expires_at", json!(iso));
-        }
-    }
-    if p("reset_quota") == Some(&Value::Bool(true)) {
-        set(&mut rec, "quota_requests_used", json!(0));
-        set(&mut rec, "quota_used", json!(0));
-    }
-    let n = |rec: &Map<String, Value>, k: &str| -> f64 {
-        match rec.get(k) {
-            None | Some(Value::Null) => 0.0,
-            v => to_number(v),
-        }
-    };
-    if rec.get("status") == Some(&json!("quota_exhausted")) {
-        let usd_cap = n(&rec, "quota") > 0.0 && n(&rec, "quota_used") >= n(&rec, "quota");
-        let req_cap = to_number(rec.get("quota_requests")) > 0.0
-            && n(&rec, "quota_requests_used") >= to_number(rec.get("quota_requests"));
-        if !usd_cap && !req_cap {
-            set(&mut rec, "status", json!("active"));
         }
     }
     if current["key_mode"] == "image_only" {
@@ -2088,7 +1992,6 @@ fn scoped_data(
     })
 }
 
-/// `PATCH /api/panel/api-keys/:id`.
 async fn update_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -2120,13 +2023,19 @@ async fn update_key(
         }
         snapshot_data = data.clone();
         snapshot_data.store = data.store.with_key_edit_snapshot(key, ids.clone());
-        (&snapshot_data, current, Some(ids))
+        (&snapshot_data, current, ids)
     } else {
+        // Read before the row, so that a later change to either is noticed under the lock.
+        let pools = data.store.scheduler_pools().list_bindings_by_key(&id).await;
+        let Ok(pools) = pools else {
+            return crate::response::internal_error();
+        };
         let current = match owned(data, &auth, &id).await {
             Ok(r) => r,
             Err(r) => return *r,
         };
-        (data, current, None)
+        let ids = pools.into_iter().map(|b| b.pool_id).collect();
+        (data, current, ids)
     };
     let mut body = match image::read_body(body).await {
         Ok(body) => body,
@@ -2148,7 +2057,7 @@ async fn update_key(
         );
     }
     if current["key_mode"] == "image_only" {
-        // PR3's legacy quota-only PATCH uses USD here. It cannot alter the model or price policy.
+        // Legacy quota-only USD PATCH cannot alter model or price policy.
         if !is_delegated(&auth)
             && body.as_object().is_some_and(|map| map.len() == 1)
             && body["quota"].as_f64().is_some_and(|v| v >= 0.)
@@ -2209,7 +2118,7 @@ async fn update_key(
     if !admin && (cat == "api" || cat == "all") {
         return forbidden("key_category_forbidden", "只有管理员可以创建 API 直连密钥");
     }
-    match update_inner(data, &auth, admin, &id, &current, &body, bound.as_deref()).await {
+    match update_inner(data, &auth, admin, &id, &current, &body, bound).await {
         Ok(r) => r,
         Err(e) => key_failure(e, None),
     }
@@ -2222,11 +2131,10 @@ async fn update_inner(
     id: &str,
     current: &Value,
     body: &Value,
-    bound: Option<&[String]>,
+    bound: Vec<String>,
 ) -> Result<Response, KeyError> {
     let (sched_ids, legacy_ids) = pool_exists_maps(data).await?;
     let sched_exists = |pid: &str| sched_ids.iter().any(|p| p == pid);
-    let pools = data.store.scheduler_pools();
     let touches_binding = has_own(body, "pool_binding_mode")
         || has_own(body, "default_pool_id")
         || has_own(body, "allowed_pool_ids");
@@ -2250,24 +2158,9 @@ async fn update_inner(
         ]
         .iter()
         .any(|key| has_own(body, key));
-    let read_bindings;
-    let ids: &[String] = if let Some(bound) = bound {
-        bound
-    } else if (resource_edit && touches_scope) || (admin && touches_binding) {
-        read_bindings = pools
-            .list_bindings_by_key(id)
-            .await
-            .map_err(store_err)?
-            .into_iter()
-            .map(|b| b.pool_id)
-            .collect::<Vec<_>>();
-        &read_bindings
-    } else {
-        &[]
-    };
     let body = if resource_edit && touches_scope {
         prepared = body.clone();
-        resources::normalize(&mut prepared, admin, current, ids, &sched_ids, false)?;
+        resources::normalize(&mut prepared, admin, current, &bound, &sched_ids, false)?;
         &prepared
     } else {
         body
@@ -2277,7 +2170,7 @@ async fn update_inner(
             .then(|| resources::binding(body))
             .transpose()?
     } else if admin && touches_binding {
-        ks::normalize_key_pool_binding_input(body, Some(current), ids, true, &sched_exists)?
+        ks::normalize_key_pool_binding_input(body, Some(current), &bound, true, &sched_exists)?
     } else {
         None
     };
@@ -2504,6 +2397,23 @@ async fn update_inner(
             || truthy(get(current, "vm_pool_id"));
         (manual_change && bound).then(|| resources::legacy_binding(None, "legacy_scope"))
     };
+    // The pools are written as one list. Do not undo what another edit made of it in between.
+    let mut checked;
+    let data = match &binding {
+        Some(new) if !is_delegated(auth) => {
+            let new = new.allowed_pool_ids.clone();
+            let is = |now: &[String], ids: &[String]| {
+                now.len() == ids.len() && now.iter().all(|id| ids.contains(id))
+            };
+            let guard = move |phase: KeyScopePhase, _: &ApiKeyRecord, now: &[String]| {
+                !matches!(phase, KeyScopePhase::Locked) || is(now, &bound) || is(now, &new)
+            };
+            checked = data.clone();
+            checked.store = data.store.with_key_scope_guard(std::sync::Arc::new(guard));
+            &checked
+        }
+        _ => data,
+    };
     let Some(latest) = apply_update(data, current, &input, binding.as_ref()).await? else {
         return Ok(not_found());
     };
@@ -2594,7 +2504,6 @@ mod scope_equivalence_tests {
             assert!(got["reason"].is_null());
         }
         for (raw, ids, role, snap, reason) in [
-            // Every current account pinned: no difference today, but new accounts are not included.
             (
                 json!({"group_type":"openai","allowed_vms":["a"]}),
                 &[][..],
@@ -2645,7 +2554,6 @@ mod scope_equivalence_tests {
                 "pool_missing",
             ),
             (all.clone(), &[][..], None, &risky, "downgrade_channels"),
-            // Tenant tier without an owner is denied everything; saving it would open the platform.
             (
                 json!({"group_type":"all","permission_tier":"tenant"}),
                 &[][..],
@@ -2826,7 +2734,6 @@ mod p0_keys_cache_tests {
         let auth = session_auth("alice", "user", "u1");
         let meta = meta_with("", None);
 
-        // 1. Cold miss seeds V1 and checks ETag / 304 within fresh window.
         let (st, cs, etag_v1, body) = read_res(
             list_keys_with_loader(&data, &auth, &meta, |_, _, _| async {
                 Ok(key_payload("v1"))
@@ -2852,7 +2759,6 @@ mod p0_keys_cache_tests {
         assert_eq!(etag_304, etag_v1);
         assert_eq!(body_304, Value::Null);
 
-        // 2. Advance into stale window (5s < age <= 15s) and block loader on `gate`.
         clock.advance(6_000); // age = 8_000ms
         let gate = Arc::new(Notify::new());
         let started = Arc::new(Notify::new());
@@ -2882,7 +2788,6 @@ mod p0_keys_cache_tests {
             });
         }
 
-        // All 20 stale requests MUST return immediately while loader is still blocked.
         let responses = tokio::time::timeout(Duration::from_millis(500), async {
             let mut out = Vec::with_capacity(20);
             while let Some(res) = set.join_next().await {
@@ -2901,7 +2806,6 @@ mod p0_keys_cache_tests {
             assert_eq!(body["keys"][0]["id"], "v1");
         }
 
-        // Give the single background task a chance to start and verify loader ran exactly once.
         if calls.load(Ordering::SeqCst) == 0 {
             tokio::time::timeout(Duration::from_millis(500), started.notified())
                 .await
@@ -2913,7 +2817,6 @@ mod p0_keys_cache_tests {
             "20 concurrent stale requests must trigger exactly 1 background rebuild"
         );
 
-        // Unblock background rebuild and verify cache advances to V2.
         gate.notify_waiters();
         for _ in 0..50 {
             if data.key_list_cache.refreshing_count() == 0 {
@@ -2945,7 +2848,6 @@ mod p0_keys_cache_tests {
         let meta = meta_with("", None);
         let meta_bypass = meta_with("?refresh=1", None);
 
-        // --- Subcase 1: post-mutation (写后) ---
         let _ = list_keys_with_loader(&data, &user_a, &meta, |_, _, _| async {
             Ok(key_payload("a-v1"))
         })
@@ -2983,7 +2885,6 @@ mod p0_keys_cache_tests {
         assert_eq!(body["keys"][0]["id"], "a-v1");
         let _ = tokio::time::timeout(Duration::from_millis(500), started_mut.notified()).await;
 
-        // Mutation invalidates the `panel` namespace, then a fresh read loads a-v2.
         data.key_list_cache.invalidate_namespace("panel");
         let (_, cs_v2, _, body_v2) = read_res(
             list_keys_with_loader(&data, &user_a, &meta, |_, _, _| async {
@@ -2995,7 +2896,6 @@ mod p0_keys_cache_tests {
         assert_eq!(cs_v2, "miss");
         assert_eq!(body_v2["keys"][0]["id"], "a-v2-after-write");
 
-        // Now old background refresh finishes; it MUST NOT overwrite a-v2-after-write.
         gate_mut.notify_waiters();
         let _ = tokio::time::timeout(Duration::from_millis(500), finished_mut.notified()).await;
         tokio::task::yield_now().await;
@@ -3014,7 +2914,6 @@ mod p0_keys_cache_tests {
             "old background refresh must not overwrite post-mutation value"
         );
 
-        // --- Subcase 2: post-bypass (强刷后 refresh=1) ---
         clock.advance(8_000); // stale again
         let gate_byp = Arc::new(Notify::new());
         let started_byp = Arc::new(Notify::new());
@@ -3046,7 +2945,6 @@ mod p0_keys_cache_tests {
         assert_eq!(cs_s2, "stale");
         let _ = tokio::time::timeout(Duration::from_millis(500), started_byp.notified()).await;
 
-        // Forced refresh (refresh=1) writes a-v3-bypass.
         let (_, cs_byp, _, body_byp) = read_res(
             list_keys_with_loader(&data, &user_a, &meta_bypass, |_, _, _| async {
                 Ok(key_payload("a-v3-bypass"))
@@ -3057,7 +2955,6 @@ mod p0_keys_cache_tests {
         assert_eq!(cs_byp, "bypass");
         assert_eq!(body_byp["keys"][0]["id"], "a-v3-bypass");
 
-        // Unblock old background refresh; it MUST NOT overwrite a-v3-bypass.
         gate_byp.notify_waiters();
         let _ = tokio::time::timeout(Duration::from_millis(500), finished_byp.notified()).await;
         tokio::task::yield_now().await;
@@ -3076,7 +2973,6 @@ mod p0_keys_cache_tests {
             "old background refresh must not overwrite forced refresh=1 value"
         );
 
-        // --- Subcase 3: switch user / role / delegated / master / owner_id isolation (切换用户) ---
         clock.advance(8_000); // user_a becomes stale
         let gate_usr = Arc::new(Notify::new());
         let started_usr = Arc::new(Notify::new());
@@ -3104,7 +3000,6 @@ mod p0_keys_cache_tests {
         };
         let _ = tokio::time::timeout(Duration::from_millis(500), started_usr.notified()).await;
 
-        // Switch to user_b, admin+owner_id, delegated, master -> all independent cache keys.
         let (_, cs_b, _, body_b) = read_res(
             list_keys_with_loader(&data, &user_b, &meta, |_, _, _| async {
                 Ok(key_payload("b-v1"))
@@ -3147,7 +3042,6 @@ mod p0_keys_cache_tests {
         assert_eq!(cs_mas, "miss");
         assert_eq!(body_mas["keys"][0]["id"], "master-unowned");
 
-        // Unblock user_a's background refresh; user_b and others must stay completely untouched.
         gate_usr.notify_waiters();
         let _ = tokio::time::timeout(Duration::from_millis(500), finished_usr.notified()).await;
         tokio::task::yield_now().await;
@@ -3162,6 +3056,189 @@ mod p0_keys_cache_tests {
         .await;
         assert_eq!(cs_b2, "hit");
         assert_eq!(body_b2["keys"][0]["id"], "b-v1");
+    }
+
+    /// Every request has read the key before any of them writes it.
+    #[tokio::test]
+    async fn concurrent_edits_keep_each_change_and_reject_the_same_setting() {
+        use crate::config::{Env, PanelConfig};
+        use crate::state::PanelStateBuilder;
+        use crate::store::{MemorySessions, MemorySettings, MemoryUsers};
+        use axum::body::Body;
+        use tower::ServiceExt as _;
+
+        let Some(url) = gateway_store::test_pg_url() else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let schema = format!("p0_keys_race_{}_{nanos}", std::process::id());
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let url = format!("{url}{sep}options=-csearch_path%3D{schema}");
+        let pool = gateway_store::build_pg_pool(&url, 8).unwrap();
+        let db = pool.get().await.unwrap();
+        db.batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .unwrap();
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(url),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let app = crate::app::panel_app(
+            PanelStateBuilder::new(
+                PanelConfig::from_env(Env::from_pairs([("KIN_API_KEY", "sk-p0-keys-master")])),
+                Arc::new(MemorySettings::new()),
+                Arc::new(MemoryUsers::new()),
+                Arc::new(MemorySessions::new()),
+            )
+            .data(PanelData::new(store.clone(), Arc::new(NoSlots)))
+            .build(),
+        );
+        let patch = |body: Value| ("PATCH", "", body);
+        let disable = || patch(json!({"status":"disabled"}));
+        let rename = |name: &str| patch(json!({"name":name}));
+        let race = async |seed: &str, meanwhile: &str, requests: Vec<(&str, &str, Value)>| {
+            db.batch_execute(&format!(
+                "DELETE FROM api_key_pool_bindings; DELETE FROM api_keys;
+                 INSERT INTO api_keys(id,name,key,key_hash,status,quota,quota_used,updated_at)
+                 VALUES ('k','before','hmac:fixture','fixture','active',10,4,'2020-01-01');
+                 {seed}"
+            ))
+            .await
+            .unwrap();
+            let holder = pool.get().await.unwrap();
+            holder
+                .batch_execute("BEGIN; SELECT 1 FROM api_keys WHERE id='k' FOR UPDATE")
+                .await
+                .unwrap();
+            let pid = holder.query_one("SELECT pg_backend_pid()", &[]).await;
+            let pid: i32 = pid.unwrap().get(0);
+            let mut replies = Vec::new();
+            for (method, action, body) in requests {
+                let request = http::Request::builder()
+                    .method(method)
+                    .uri(format!("/api/panel/api-keys/k{action}"))
+                    .header("authorization", "Bearer sk-p0-keys-master")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                replies.push(tokio::spawn(app.clone().oneshot(request)));
+                // Queue it behind the ones before, so that they are served in this order.
+                let queued = async || {
+                    let sql = "WITH RECURSIVE queue(pid) AS (SELECT $1::int UNION
+                                 SELECT a.pid FROM pg_stat_activity a
+                                 JOIN queue q ON q.pid = ANY(pg_blocking_pids(a.pid)))
+                               SELECT count(*) - 1 FROM queue";
+                    let row = db.query_one(sql, &[&pid]).await.unwrap();
+                    row.get::<_, i64>(0) as usize
+                };
+                while !replies.last().unwrap().is_finished() && queued().await < replies.len() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            holder
+                .batch_execute(&format!("{meanwhile}; COMMIT"))
+                .await
+                .unwrap();
+            let mut results = Vec::new();
+            for reply in replies {
+                let (status, _, _, body) = read_res(reply.await.unwrap().unwrap()).await;
+                results.push((status.as_u16(), body["error"]["code"].clone()));
+            }
+            let key = store.api_keys().get_by_id("k").await.unwrap().unwrap();
+            (results, key)
+        };
+        let ok = || (200, Value::Null);
+        let conflict = || (409, json!("key_config_conflict"));
+
+        // The key stays disabled, whichever of the two is written last.
+        for requests in [
+            vec![disable(), rename("new")],
+            vec![rename("new"), disable()],
+        ] {
+            let (results, key) = race("", "", requests).await;
+            assert_eq!(results, [ok(), ok()]);
+            assert_eq!(key.name.as_deref(), Some("new"));
+            assert_eq!(key.status.as_deref(), Some("disabled"));
+        }
+        // Both change the name: the second is told, instead of undoing the first.
+        let (results, key) = race("", "", vec![rename("a"), rename("b")]).await;
+        assert_eq!(results, [ok(), conflict()]);
+        assert_eq!(key.name.as_deref(), Some("a"));
+        // Who may use the key for what is checked as a whole, and edited as a whole.
+        let requests = vec![
+            patch(json!({"group_type":"gemini"})),
+            patch(json!({"permission_tier":"tenant","owner_id":"u-b"})),
+            rename("new"),
+        ];
+        let (results, key) = race("", "", requests).await;
+        assert_eq!(results, [ok(), conflict(), ok()]);
+        assert_eq!(key.group_type.as_deref(), Some("gemini"));
+        assert_eq!(key.owner_id, None);
+        assert_eq!(key.name.as_deref(), Some("new"));
+        // So are its pools, although they are stored elsewhere.
+        db.batch_execute(
+            "INSERT INTO scheduler_pools(id,slug,name,created_at,updated_at)
+             SELECT p,p,p,'2020-01-01','2020-01-01' FROM unnest(ARRAY['a','b','c']) p",
+        )
+        .await
+        .unwrap();
+        let pools = |ids: [&str; 2]| patch(json!({"allowed_pool_ids":ids}));
+        let bound = "UPDATE api_keys SET default_pool_id='a', pool_binding_mode='strict_pool';
+                     INSERT INTO api_key_pool_bindings(api_key_id,pool_id,is_default,created_at)
+                     VALUES ('k','a',1,'2020-01-01')";
+        let requests = vec![pools(["a", "b"]), pools(["a", "c"]), rename("new")];
+        let (results, key) = race(bound, "", requests).await;
+        assert_eq!(results, [ok(), conflict(), ok()]);
+        assert_eq!(key.name.as_deref(), Some("new"));
+        let kept = store.scheduler_pools().list_bindings_by_key("k").await;
+        let kept: Vec<_> = kept.unwrap().into_iter().map(|b| b.pool_id).collect();
+        assert_eq!(kept, ["a", "b"]);
+        // Raising the limit frees an exhausted key, but not one disabled at the same time.
+        let raise = || patch(json!({"quota_usd":100}));
+        let exhausted = "UPDATE api_keys SET status='quota_exhausted', quota_used=12";
+        let (results, key) = race(exhausted, "", vec![disable(), raise()]).await;
+        assert_eq!(results, [ok(), ok()]);
+        assert_eq!(key.status.as_deref(), Some("disabled"));
+        assert_eq!(key.quota, Some(100.0));
+        // A settlement in between exhausts the key. It must not refuse the edit nor lose usage.
+        let settle = "UPDATE api_keys SET status='quota_exhausted', quota_used=12, requests=1,
+                      updated_at='2999-01-01'";
+        let reset = || ("POST", "/reset-quota", json!({}));
+        for (request, status, used) in [
+            (disable(), "disabled", 12.0),
+            (rename("new"), "quota_exhausted", 12.0),
+            (raise(), "active", 12.0),
+            (reset(), "active", 0.0),
+        ] {
+            let (results, key) = race("", settle, vec![request]).await;
+            assert_eq!(results, [ok()], "{status}");
+            assert_eq!(key.status.as_deref(), Some(status));
+            assert_eq!(key.quota_used, Some(used), "{status}");
+            assert_eq!(key.requests, Some(1));
+            assert_eq!(key.updated_at.as_deref(), Some("2999-01-01"));
+        }
+        db.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -3296,7 +3373,6 @@ mod p0_keys_cache_tests {
         .build();
         let app = crate::app::panel_app(state.clone());
 
-        // 1. Cold GET primes key_list_cache with strict_pool binding.
         let get_req = || {
             Request::builder()
                 .method("GET")
@@ -3313,14 +3389,11 @@ mod p0_keys_cache_tests {
         assert_eq!(b1["keys"][0]["default_pool_id"], "pool-strict-1");
         assert_eq!(b1["keys"][0]["allowed_pool_ids"], json!(["pool-strict-1"]));
 
-        // 2. Second GET confirms cache is warm (`hit`).
         let (st2, cs2, _, b2) = read_res(app.clone().oneshot(get_req()).await.unwrap()).await;
         assert_eq!(st2, StatusCode::OK);
         assert_eq!(cs2, "hit");
         assert_eq!(b2["keys"][0]["pool_binding_mode"], "strict_pool");
 
-        // 3. Admin PATCH changes scope (`group_type: "openai"`, `allowed_vms: ["vm-openai-1"]`),
-        //    hitting #4674's `update_inner` branch that clears strict pool bindings into `legacy_scope`.
         let patch_req = Request::builder()
             .method("PATCH")
             .uri("/api/panel/api-keys/k-strict-1")
@@ -3342,7 +3415,6 @@ mod p0_keys_cache_tests {
         assert!(bp["item"]["default_pool_id"].is_null());
         assert_eq!(bp["item"]["allowed_pool_ids"], json!([]));
 
-        // 4. Immediate GET must see cache invalidated (`miss`) and fresh cleared bindings.
         let (st3, cs3, _, b3) = read_res(app.clone().oneshot(get_req()).await.unwrap()).await;
         assert_eq!(st3, StatusCode::OK);
         assert_eq!(
@@ -3395,7 +3467,6 @@ mod p0_keys_cache_tests {
         let token = key["key"].as_str().unwrap();
         let digest = hash_key("sk-p0-keys-master", token);
         let db = pool.get().await.unwrap();
-        // Exact rollback lookup from LOAD_API_KEY_PG_BY_HASH_SQL before migration 061.
         assert!(
             db.query_opt(
                 "SELECT id FROM api_keys k WHERE k.key_hash = $1 AND k.deleted_at IS NULL LIMIT 1",
@@ -3466,7 +3537,6 @@ mod p0_keys_cache_tests {
             Some(())
         };
         assert!(legacy_lookup(default_token).await.is_some());
-        // Legacy JEV grants every member of a trusted downgrade pool, including channels.
         db.batch_execute(r#"INSERT INTO settings(key,value) VALUES ('risk_audit_policy','{"downgrade_pool":"pool-strict-1"}')
               ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value"#).await.unwrap();
         assert!(legacy_lookup(default_token).await.is_some());
@@ -3603,7 +3673,6 @@ mod p0_keys_cache_tests {
             .unwrap()
             .publish(store.cache().as_ref());
         db.execute("INSERT INTO scheduler_pools(id,slug,name,created_at,updated_at) VALUES('target','target','target','now','now')", &[]).await.unwrap();
-        // Exercise a legacy key in the same migration as the two resource-scoped keys.
         db.batch_execute(
             "INSERT INTO api_keys(id,name,key,status,max_concurrency,created_at,updated_at,key_hash,key_prefix,key_suffix,group_type,vm_pool_id)
              VALUES ('legacy-direct','legacy','legacy-test','active',1,'now','now','legacy-test','leg','test','all','pool-strict-1')",
@@ -3666,7 +3735,6 @@ mod p0_keys_cache_tests {
         assert_eq!(converted["item"]["allowed_vms"], json!([]));
         assert_eq!(converted["item"]["scope_summary"]["channel_count"], 0);
         assert_eq!(converted["item"]["scope_summary"]["account_count"], 1);
-        // Scope preview: same numbers as the saved summary, owner-checked, no side effects.
         let preview = "/api/panel/api-keys/scope-preview";
         for selection in [
             json!({"access_mode":"all"}),
@@ -3729,7 +3797,6 @@ mod p0_keys_cache_tests {
         assert_eq!(own["platforms"], json!({"anthropic":null,"openai":null}));
         let reset = json!({"access_mode":"all","platforms":[],"allowed_pool_ids":[]});
         assert_eq!(send("PATCH", &url, reset).await.0, StatusCode::OK);
-        // Fail after the key row has been written, inside the binding INSERT.
         db.batch_execute("ALTER TABLE api_key_pool_bindings ADD CHECK (pool_id <> 'target')")
             .await
             .unwrap();
@@ -3755,8 +3822,6 @@ mod p0_keys_cache_tests {
             Some("renamed")
         );
 
-        // The same panel handler with a request-scoped extension. The hook sees the
-        // updated row through its transaction; a rejection rolls back both changes.
         use vm2_store::repos::api_keys::{KeyMutation, KeyWriteHook};
         struct Hook {
             reject: bool,
@@ -3915,8 +3980,6 @@ mod p0_keys_cache_tests {
         )
         .await
         .unwrap();
-        // A gateway is between its INSERT and COMMIT when the key is deleted. The
-        // removal must wait for it and take that hold along, not fail on the key.
         let mut gateway = admin.get().await.unwrap();
         gateway
             .batch_execute(&format!(r#"SET search_path TO "{schema}""#))
@@ -3983,9 +4046,6 @@ mod p0_keys_cache_tests {
             3
         );
 
-        // Removal must not deadlock with another holder of the key: an old gateway
-        // which upgrades NO KEY UPDATE in the 067 fence, or settlement which locks
-        // the hold and then the key.
         for (id, setup, first, then) in [
             (
                 "k-legacy",
@@ -4048,8 +4108,6 @@ mod p0_keys_cache_tests {
             assert!(matches!(removed, Ok(true)), "{id} removal: {removed:?}");
         }
 
-        // A logical restore puts unresolved requests back as they were. They are debt,
-        // not new admissions: a key at or over its limit must not lose any of them.
         db.batch_execute(
             "UPDATE api_keys SET quota_requests=3, quota_requests_used=0 WHERE id='k-strict-1';
              INSERT INTO request_quota_holds(op_id,api_key_id,request_id,owner_id,prepare_until,hold_xid)
@@ -4080,7 +4138,6 @@ mod p0_keys_cache_tests {
         std::fs::remove_file(&file).unwrap();
         let after: Option<String> = db.query_one(debt, &[]).await.unwrap().get(0);
         assert_eq!(after.as_deref(), Some(before.as_str()));
-        // The exemption ends with the restore: an old gateway is still fenced.
         assert_eq!(
             db.execute(
                 "INSERT INTO request_quota_holds(op_id,api_key_id,request_id)

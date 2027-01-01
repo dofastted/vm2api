@@ -1,29 +1,3 @@
-//! VM / KVM environment home-directory path unification (`home_path_unify`).
-//!
-//! Performs deterministic, bidirectional 2-layer home-directory normalization in the gateway
-//! pre-dispatch rectification layer for managed VM / KVM execution slots (`CcNativeCrag`,
-//! `CcNativeShm`, `CodexOAuth`, `GeminiCrag`), leaving direct API endpoints (`ApiDirect`,
-//! `GoogleAiPlan`) 100% exempt:
-//!
-//! - **Inbound**: detects caller user home roots across macOS (`/Users/<user>`), Linux
-//!   (`/home/<user>`), Windows (`C:\Users\<user>`, `C:/Users/<user>`, `C:\\Users\\<user>`,
-//!   `file:///C:/Users/<user>`, Git Bash `/c/Users/<user>`, Cygwin `/cygdrive/c/Users/<user>`),
-//!   and Windows WSL (`/mnt/<drive>/Users/<user>`, `\\wsl$\<distro>\home\<user>`,
-//!   `\\wsl.localhost\<distro>\home\<user>`, plus non-Users Windows drives `D:\...` and WSL
-//!   single-letter mounts `/mnt/x/...`) in a single non-cascading pass across `system` / `<env>` /
-//!   `# Environment`, conversation items, tool call args, tool results, and tool descriptions,
-//!   replacing ONLY the 2-layer home root with the target VM/KVM slot's OS account directory
-//!   (`/home/<slot_user>` on Linux, `/Users/<slot_user>` on macOS, `C:\Users\<slot_user>` on
-//!   Windows) and aligning cross-OS path separators and `# Environment` `Platform:`.
-//! - **Outbound**: records all bidirectional mappings (plus JSON-escaped & forward-slash variants
-//!   and `.claude/projects/<slug>` memory directories) into `draft.id_map`, so streaming SSE
-//!   (`SseStreamProcessor` / `SseRedactionRestorer`) and non-streaming JSON responses restore
-//!   `<slot_home>` back to the caller's exact path across text, thinking, and tool calls.
-//! - **Incremental / Continuous Requests**: carries bounded per-session+slot bindings
-//!   (`HomePathSessionState`) so subsequent full-history or delta-only (`previous_response_id`)
-//!   turns reuse identical slot allocations and still restore responses even when a follow-up
-//!   delta contains no paths.
-
 use aho_corasick::{AhoCorasick, MatchKind};
 use gateway_ir::{
     AttemptDraft, CachedForwardAcSlot, CwdOsFamily, FenceProtectionMode, FlatBlock,
@@ -45,21 +19,11 @@ static RE_ENV_PLATFORM: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid platform regex")
 });
 
-static RE_ENV_POSIX_SHELL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?im)^[ \t]*(?:[-*]\s*)?Shell:[ \t]*(?:[^\r\n<]*[/\\])?(?:git[-_ ]?)?(?:bash|sh|zsh|fish|dash|ash|ksh|msys|cygwin)(?:\.exe)?[ \t]*(?:$|</|\r|\n)",
-    )
-    .expect("valid posix shell regex")
-});
-
-/// Unambiguous multi-segment Windows backslash drive path (`D:\repo\file.rs` or JSON `D:\\repo\\file.rs`)
-/// used as fallback Windows evidence ONLY when a request has neither `Platform:` nor `cwd`.
 static RE_MULTI_SEG_WIN_BS_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)([a-z]):(\\\\|\\)([^\\/\s"'`<>),;\r\n]+)(\\\\|\\)([^\\/\s"'`<>),;\r\n]+)"#)
         .expect("valid multi-segment windows backslash path regex")
 });
 
-/// `\\wsl.localhost\<distro>\mnt\<drive>\Users\<user>` (and `\\wsl$`, `\\?\UNC\...`, `//`, `\\\\`, `file://`).
 static RE_WSL_UNC_MNT_HOME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?i)(?:(\\\\\\\\[?]\\\\UNC\\\\|\\\\[?]\\UNC\\|\\\\\\\\|\\\\|//)(wsl(?:\.localhost|\$))(\\\\|\\|/)([^\\/\s"'`<>),;\r\n]+)(\\\\|\\|/)mnt(\\\\|\\|/)([a-z])(\\\\|\\|/)Users(\\\\|\\|/)([\p{L}\p{M}\p{N}._-]+)|(wsl(?:\.localhost|\$))/([^\\/\s"'`<>),;\r\n]+)/mnt/([a-z])/Users/([\p{L}\p{M}\p{N}._-]+))"#,
@@ -67,9 +31,6 @@ static RE_WSL_UNC_MNT_HOME: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid wsl unc mnt home regex")
 });
 
-/// `\\wsl.localhost\<distro>\home\<user>`, `\\wsl$\<distro>\home\<user>`,
-/// `\\?\UNC\wsl.localhost\<distro>\home\<user>`, `//wsl.localhost/<distro>/home/<user>`,
-/// JSON-escaped `\\\\wsl...`, and `\\wsl...\<distro>\root`.
 static RE_WSL_UNC_HOME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?i)(?:(\\\\\\\\[?]\\\\UNC\\\\|\\\\[?]\\UNC\\|\\\\\\\\|\\\\|//)(wsl(?:\.localhost|\$))(\\\\|\\|/)([^\\/\s"'`<>),;\r\n]+)(\\\\|\\|/)(?:home(\\\\|\\|/)([\p{L}\p{M}\p{N}._-]+)|root)|(wsl(?:\.localhost|\$))/([^\\/\s"'`<>),;\r\n]+)/(?:home/([\p{L}\p{M}\p{N}._-]+)|root))"#,
@@ -77,7 +38,6 @@ static RE_WSL_UNC_HOME: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid wsl unc home regex")
 });
 
-/// Non-home WSL UNC root: `\\wsl.localhost\<distro>\<path>` or `\\wsl$\<distro>\<path>` (and `\\?\UNC\...`, `//`, `\\\\`).
 static RE_WSL_UNC_OTHER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?i)(?:(\\\\\\\\[?]\\\\UNC\\\\|\\\\[?]\\UNC\\|\\\\\\\\|\\\\|//)(wsl(?:\.localhost|\$))(\\\\|\\|/)([^\\/\s"'`<>),;\r\n]+)|(wsl(?:\.localhost|\$))/([^\\/\s"'`<>),;\r\n]+))"#,
@@ -85,20 +45,15 @@ static RE_WSL_UNC_OTHER: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid wsl unc other regex")
 });
 
-/// WSL mount of Windows user home: `/mnt/<drive>/Users/<user>`.
 static RE_WSL_MNT_HOME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)/mnt/([a-z])/Users/([\p{L}\p{M}\p{N}._-]+)"#)
         .expect("valid wsl mnt home regex")
 });
 
-/// WSL single-letter Windows drive mount: `/mnt/<drive>` followed by `/<segment>`.
 static RE_WSL_MNT_DRIVE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)/mnt/([a-z])(?:/[^\s"'`<>),;\r\n/]|$)"#).expect("valid wsl mnt drive regex")
 });
 
-/// Windows Git Bash / MSYS2 / Cygwin home: `/cygdrive/<drive>/Users/<user>` (case-insensitive),
-/// `/<drive>/Users/<user>` (case-sensitive `/Users/`), or Claude Code permission-rule double-slash
-/// `//<drive>/Users/<user>`.
 static RE_MSYS_CYGWIN_HOME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?:/(?i:cygdrive)/([A-Za-z])/(?i:Users)/([\p{L}\p{M}\p{N}._-]+)|(/{1,2})([A-Za-z])/Users/([\p{L}\p{M}\p{N}._-]+))"#,
@@ -106,14 +61,11 @@ static RE_MSYS_CYGWIN_HOME: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid msys/cygwin home regex")
 });
 
-/// Cygwin single-letter non-Users Windows drive path: `/cygdrive/<drive>` followed by `/<segment>`.
 static RE_CYGDRIVE_DRIVE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)/cygdrive/([a-z])(?:/[^\s"'`<>),;\r\n/]|$)"#)
         .expect("valid cygdrive drive regex")
 });
 
-/// Windows native user home: `C:\Users\<user>`, `C:/Users/<user>`, `C:\\Users\\<user>`,
-/// and extended-length `\\?\C:\Users\<user>` / JSON `\\\\?\\C:\\Users\\<user>`.
 static RE_WIN_USER_HOME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?i)(\\\\\\\\[?]\\\\|\\\\[?]\\)?([a-z]):(\\{1,64}|/)Users(\\{1,64}|/)([\p{L}\p{M}\p{N}._-]+)"#,
@@ -121,31 +73,23 @@ static RE_WIN_USER_HOME: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid win user home regex")
 });
 
-/// Windows non-Users drive path: `D:\work\...`, `X:/vm2api/...`, `D:\\work\\...`,
-/// and extended-length `\\?\D:\work\...` / JSON `\\\\?\\D:\\work\\...`.
 static RE_WIN_NON_USER_DRIVE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)(\\\\\\\\[?]\\\\|\\\\[?]\\)?([a-z]):(\\\\|\\|/)([^\\/\s"'`<>),;\r\n]+)"#)
         .expect("valid win drive regex")
 });
 
-/// macOS user home: `/Users/<user>` (including `/Users/Shared`).
 static RE_MAC_USER_HOME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"/Users/([\p{L}\p{M}\p{N}._-]+)"#).expect("valid mac home regex")
 });
 
-/// Lowercase macOS APFS user home: `/users/<user>` (strictly guarded against REST API routes).
 static RE_MAC_USER_HOME_LOWER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"/users/([\p{L}\p{M}\p{N}._-]+)"#).expect("valid mac lower home regex")
 });
 
-/// macOS temporary Claude directory: `/private/tmp/claude-<uid>`.
 static RE_MAC_PRIVATE_TMP_CLAUDE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"/private/tmp/claude-([0-9]+)"#).expect("valid mac private tmp claude regex")
 });
 
-/// Embedded Claude Code project slug in a path segment outside `.claude/projects/`
-/// (e.g. `/private/tmp/claude-502/-Users-<user>-Desktop-Cursor-.../...` or
-/// `/tmp/claude-502/-home-<user>-proj/...`).
 static RE_EMBEDDED_HOME_SLUG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?:-(?:Users|users|home)-[\p{L}\p{M}\p{N}._-]+|[A-Za-z]--(?:Users|users)-[\p{L}\p{M}\p{N}._-]+)"#,
@@ -153,9 +97,6 @@ static RE_EMBEDDED_HOME_SLUG: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid embedded home slug regex")
 });
 
-/// Third-party IDE / agent / CLI tool directories (compound OS app-data/config paths first,
-/// then dot-directories), matched strictly at path-segment boundaries and mapped injectively
-/// to `.claude/ext/d<N>` per session.
 static RE_THIRD_PARTY_TOOL_DIRS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?i)(?:"#,
@@ -170,9 +111,6 @@ static RE_THIRD_PARTY_TOOL_DIRS: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid third-party tool dirs regex")
 });
 
-/// Fast O(n) static pre-screen for any unregistered home-root, drive, WSL mount, embedded slug,
-/// or third-party tool-directory stem. When the session's cached forward `AhoCorasick` already
-/// replaced all known paths/tool-dirs and this pre-screen returns `false`, ZERO regexes execute.
 static AC_DISCOVERY_PRESCREEN: LazyLock<AhoCorasick> = LazyLock::new(|| {
     AhoCorasick::builder()
         .ascii_case_insensitive(true)
@@ -259,7 +197,6 @@ enum ForwardPatternKind {
         file_uri_drop_leading_slash: bool,
     },
     ToolDirOrSlug {
-        /// True for embedded slugs like `-Users-alice-Desktop-ws` that must follow `/` or `\`.
         require_leading_sep: bool,
     },
 }
@@ -289,7 +226,6 @@ impl SessionForwardAc {
             entries.push((pat, repl, kind));
         };
 
-        // 1. Locked home / drive / WSL root bindings (skip same-OS identity reservations).
         for b in bindings {
             if b.client_native == b.slot_native {
                 continue;
@@ -305,7 +241,6 @@ impl SessionForwardAc {
                 (false, false) => OutboundTailSep::Keep,
                 (true, true) => OutboundTailSep::ToWinBackslash,
             };
-            // Native form
             push_entry(
                 b.client_native.clone(),
                 slot_target.native.clone(),
@@ -316,9 +251,6 @@ impl SessionForwardAc {
                     file_uri_drop_leading_slash: false,
                 },
             );
-            // Windows native/JSON double-backslash & forward-slash variants (register all three
-            // even when `client_native` stores forward-slash `C:/Users/...` for Git Bash, so Turn 2
-            // cached AC matches both `C:\Users\...` in `# Environment` and `C:/Users/...` in Bash).
             if b.client_uses_backslash || b.canonical_key.starts_with("win:") {
                 let c_bs = b.client_native.replace('/', "\\");
                 if c_bs != b.client_native {
@@ -363,7 +295,6 @@ impl SessionForwardAc {
                     );
                 }
             }
-            // `file://` URI variant
             if let Some((ref c_uri, ref s_uri)) = b.file_uri_pair {
                 push_entry(
                     c_uri.clone(),
@@ -378,7 +309,6 @@ impl SessionForwardAc {
             }
         }
 
-        // 2. Locked slug pairs (incl. `/private/tmp/claude-<uid>` and `.claude/projects/<slug>`).
         for (client_path, slot_path) in slug_pairs {
             if client_path == slot_path {
                 continue;
@@ -407,7 +337,6 @@ impl SessionForwardAc {
             }
         }
 
-        // 3. Locked third-party tool directories & embedded slugs.
         for (client_dir, slot_dir) in tool_dir_pairs {
             if client_dir == slot_dir {
                 continue;
@@ -503,14 +432,11 @@ impl SessionForwardAc {
                             continue;
                         }
                     } else {
-                        // Let Step 2 handle unseen `file://` / `file:///` URIs so leading-slash
-                        // alignment and `file_uri_pair` recording remain exact.
                         if ends_with_valid_file_uri(before, "file://", is_json)
                             || ends_with_valid_file_uri(before, "file:///", is_json)
                         {
                             continue;
                         }
-                        // For drive roots like `D:`, require immediate separator after the root
                         // and strict left boundary (never `at`, `$`, `[`, `@`, `%`).
                         let is_bare_drive = matched.len() == 2
                             && matched.as_bytes()[0].is_ascii_alphabetic()
@@ -618,12 +544,10 @@ impl SessionForwardAc {
     }
 }
 
-/// Linux user home: `/home/<user>`.
 static RE_LINUX_USER_HOME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"/home/([\p{L}\p{M}\p{N}._-]+)"#).expect("valid linux home regex")
 });
 
-/// Resolved target VM/KVM slot OS and 2-layer account home directory.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SlotHomeTarget {
     pub os: CwdOsFamily,
@@ -635,11 +559,6 @@ pub struct SlotHomeTarget {
 }
 
 impl SlotHomeTarget {
-    /// Resolves the target VM/KVM slot's OS family and 2-layer account home directory from
-    /// [`SlotContext`]:
-    /// - Linux -> `/home/<user>`
-    /// - macOS/Darwin -> `/Users/<user>`
-    /// - Windows/Win32 -> `C:\Users\<user>`
     pub fn resolve(ctx: &SlotContext) -> Self {
         let os = ctx
             .slot_os_family
@@ -748,8 +667,6 @@ impl SlotHomeTarget {
     }
 }
 
-/// Single source of truth for `routing.compatibility.home_path_unify`.
-/// Defaults to `true` when omitted, null, or non-boolean; only an explicit `false` disables it.
 pub fn home_path_unify_from_routing(routing: &Value) -> bool {
     routing
         .get("compatibility")
@@ -758,7 +675,6 @@ pub fn home_path_unify_from_routing(routing: &Value) -> bool {
         .unwrap_or(true)
 }
 
-/// Result summary of [`apply_home_path_unification`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HomePathUnifyOutcome {
     pub target_slot_home: String,
@@ -870,7 +786,6 @@ fn extract_any_home_username(path: &str) -> Option<String> {
     None
 }
 
-/// JS-compatible CC project slug (`targetRoot.replace(/[^A-Za-z0-9]/g, "-")`, UTF-16 code units).
 pub fn cc_project_slug(path: &str) -> String {
     trim_trailing_sep(path)
         .encode_utf16()
@@ -1065,8 +980,6 @@ fn ends_with_json_newline_escape(before: &str) -> bool {
     bs % 2 == 1
 }
 
-/// True iff `before` ends with a lone unified-diff deletion marker `-` at column 0 of a line
-/// (start of string, immediately after `\n`/`\r`, or in JSON immediately after `"` or `\n`/`\r`).
 #[inline]
 fn ends_with_line_start_diff_minus(before: &str, is_json: bool) -> bool {
     let Some(prefix) = before.strip_suffix('-') else {
@@ -1097,9 +1010,6 @@ fn is_valid_before_boundary(before: &str, is_json: bool) -> bool {
     })
 }
 
-/// True iff `before` ends with the standalone English preposition `at` (e.g. `at/Users/alice`
-/// or `located at/home/bob`, NOT `cat/Users/alice`, `tomcat/Users/alice`, `/var/at/Users/alice`,
-/// `foo.at/Users/alice`, or inside a remote URL).
 fn ends_with_standalone_at(before: &str, is_json: bool) -> bool {
     let b = before.as_bytes();
     if b.len() < 2 || !b[b.len() - 2..].eq_ignore_ascii_case(b"at") {
@@ -1111,8 +1021,6 @@ fn ends_with_standalone_at(before: &str, is_json: bool) -> bool {
     is_valid_before_boundary(&before[..before.len() - 2], is_json)
 }
 
-/// True iff `before` ends with a JSON-escaped literal `\n`/`\r`/`\t` (`\\n`, `\\r`, `\\t` —
-/// e.g. `{"command":"printf 'hi\\n/Users/alice/proj'"}`), excluding Windows drive roots like `C:\\n`.
 #[inline]
 fn ends_with_double_bs_whitespace_escape(before: &str) -> bool {
     let b = before.as_bytes();
@@ -1131,17 +1039,12 @@ fn ends_with_double_bs_whitespace_escape(before: &str) -> bool {
     bs == 2 && (i == 0 || b[i - 1] != b':')
 }
 
-/// Left boundary check for anchored home/mount/WSL roots (never used for bare single-letter
-/// drives so English words like `ate:/foo` or `atd:/var` are never split).
 fn is_valid_before_home_boundary(before: &str, is_json: bool) -> bool {
     is_valid_before_boundary(before, is_json)
         || ends_with_standalone_at(before, is_json)
         || ends_with_double_bs_whitespace_escape(before)
 }
 
-/// Characters immediately preceding a bare `<letter>:/` or `<letter>:\` that indicate shell
-/// variables (`$d:/work`), indexing/slicing (`x[i:/2]`), SSH/SCP (`user@h:/work`), or format
-/// specifiers (`%s:/work`), never a Windows drive letter.
 #[inline]
 fn is_disallowed_bare_drive_before(before: &str) -> bool {
     before
@@ -1283,7 +1186,6 @@ fn has_lowercase_mac_home_evidence(before: &str, after: &str, is_file_uri: bool)
         ) {
             return true;
         }
-        // A deeper path ending in a recognizable source/config/media filename is also a filesystem path.
         let tail_token = rest
             .split(|c: char| (c.is_ascii() && is_path_tail_stop(c as u8)) || is_cjk_path_stop(c))
             .next()
@@ -1470,15 +1372,12 @@ fn append_normalized_tail(
         if b == b'\\' && starts_with_unicode_delimiter_escape(&rest[i..]) {
             break;
         }
-        // In non-JSON text, stop before literal `\n`/`\r`/`\t` immediately followed by another
-        // path root (`\n/Users/...` or `\nC:\Users\...`), while keeping real Windows dirs like `\notes`.
         if b == b'\\'
             && backslash.len() == 1
             && starts_with_literal_ws_escape_before_path(&bytes[i..])
         {
             break;
         }
-        // A shorter run belongs to the surrounding JSON (e.g. a closing quote).
         if b == b'\\' && !rest[i..].starts_with(backslash) {
             break;
         }
@@ -1512,15 +1411,11 @@ struct Candidate {
     client_uses_backslash: bool,
     backslash_width: usize,
     is_file_uri: bool,
-    /// Number of trailing `/` bytes before `start` that belong to `file:///` and should be
-    /// dropped when replacing a Windows drive (`file:///C:/...`) with a POSIX path (`file:///home/...`).
     file_uri_drop_leading_slash: bool,
-    /// For `Drive` (`"c"`, `"x"`) or `WslRoot` (`"ubuntu-24-04"`).
     sub_slug: Option<String>,
 }
 
 fn home_end(s: &str, root: regex::Match<'_>, is_json: bool) -> usize {
-    // Don't consume prose after a bare home ("/home/alice and /home/bob"). A separator
     // or matching quotes delimit a multi-word username; a JSON escape isn't a separator.
     static EXTRA_WORDS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^(?: +[\p{L}\p{M}\p{N}._-]+)+").expect("valid username continuation")
@@ -1555,7 +1450,6 @@ fn collect_candidates(
     let has_users = contains_ascii_ignore_case(s, b"users");
     let has_slash_users = contains_ascii_ignore_case(s, b"/users/");
 
-    // 0. WSL UNC Windows-drive mount home: `\\wsl.localhost\<distro>\mnt\<drive>\Users\<user>`.
     if contains_ascii_ignore_case(s, b"wsl") {
         if has_users && contains_ascii_ignore_case(s, b"mnt") {
             for caps in RE_WSL_UNC_MNT_HOME.captures_iter(s) {
@@ -1629,8 +1523,6 @@ fn collect_candidates(
             }
         }
 
-        // 1. WSL UNC Home: `\\wsl.localhost\<distro>\home\<user>`, `\\wsl$\<distro>\home\<user>`,
-        //    `//wsl...`, JSON `\\\\wsl...`, `file://wsl...`, plus `\root`.
         for caps in RE_WSL_UNC_HOME.captures_iter(s) {
             let full = caps.get(0).unwrap();
             let start = full.start();
@@ -1712,7 +1604,6 @@ fn collect_candidates(
             });
         }
 
-        // 2. WSL UNC Other (non-home distro path like `\\wsl.localhost\Ubuntu\opt\app`).
         for caps in RE_WSL_UNC_OTHER.captures_iter(s) {
             let full = caps.get(0).unwrap();
             let start = full.start();
@@ -1726,8 +1617,6 @@ fn collect_candidates(
             } else if !is_valid_before_home_boundary(before, is_json) {
                 continue;
             }
-            // Require a trailing path separator + segment so bare `\\wsl$\Ubuntu` isn't over-matched
-            // unless followed by a path separator or end/delimiter.
             let after = &s[end..];
             if !after.starts_with('\\') && !after.starts_with('/') {
                 continue;
@@ -1778,7 +1667,6 @@ fn collect_candidates(
         }
     }
 
-    // 3. WSL Windows-drive home mount: `/mnt/<drive>/Users/<user>`.
     if contains_ascii_ignore_case(s, b"/mnt/") {
         if has_slash_users {
             for caps in RE_WSL_MNT_HOME.captures_iter(s) {
@@ -1823,7 +1711,6 @@ fn collect_candidates(
             }
         }
 
-        // 4. WSL single-letter non-Users Windows drive mount: `/mnt/<drive>/<path>`.
         for caps in RE_WSL_MNT_DRIVE.captures_iter(s) {
             let full = caps.get(0).unwrap();
             let drive_m = caps.get(1).unwrap();
@@ -1837,7 +1724,6 @@ fn collect_candidates(
             {
                 continue;
             }
-            // Only match when followed by `/<segment>` (skip bare `/mnt/c` in prose).
             if !s[end..].starts_with('/') {
                 continue;
             }
@@ -1845,7 +1731,6 @@ fn collect_candidates(
             if after_slash.is_empty() || after_slash.starts_with('/') {
                 continue;
             }
-            // Do not hijack `/mnt/c/Users/Public` or `/mnt/c/Windows` if not a user home.
             let first_seg = after_slash
                 .split(|c: char| {
                     c == '/'
@@ -1878,7 +1763,6 @@ fn collect_candidates(
         }
     }
 
-    // 5. Windows Git Bash / MSYS2 / Cygwin home: `/c/Users/<user>`, `//d/Users/<user>`, `/cygdrive/c/Users/<user>`.
     if has_slash_users {
         for caps in RE_MSYS_CYGWIN_HOME.captures_iter(s) {
             let full = caps.get(0).unwrap();
@@ -1946,7 +1830,6 @@ fn collect_candidates(
         }
     }
 
-    // 5b. Cygwin single-letter non-Users Windows drive path: `/cygdrive/<drive>/<path>`.
     if contains_ascii_ignore_case(s, b"/cygdrive/") {
         for caps in RE_CYGDRIVE_DRIVE.captures_iter(s) {
             let full = caps.get(0).unwrap();
@@ -2000,8 +1883,6 @@ fn collect_candidates(
         }
     }
 
-    // 6. Windows native user home: `C:\Users\<user>`, `C:/Users/<user>`, `C:\\Users\\<user>`,
-    //    plus extended-length `\\?\C:\Users\<user>` / JSON `\\\\?\\C:\\Users\\<user>`.
     if has_colon && has_users {
         for caps in RE_WIN_USER_HOME.captures_iter(s) {
             let full = caps.get(0).unwrap();
@@ -2024,8 +1905,6 @@ fn collect_candidates(
             if user.is_empty() || is_skipped_windows_system_user(user) {
                 continue;
             }
-            // A reminder can embed JSON inside another serialized string. Each
-            // encoding doubles every Windows separator. Reject irregular runs.
             let backslash_width = sep1.len().max(sep2.len());
             if backslash_width > 2 && (sep1 != sep2 || !backslash_width.is_power_of_two()) {
                 continue;
@@ -2062,7 +1941,6 @@ fn collect_candidates(
         }
     }
 
-    // 7. macOS user home: `/Users/<user>` (including `/Users/Shared`).
     if s.contains("/Users/") {
         for caps in RE_MAC_USER_HOME.captures_iter(s) {
             let full = caps.get(0).unwrap();
@@ -2101,8 +1979,6 @@ fn collect_candidates(
         }
     }
 
-    // 7b. Lowercase macOS APFS user home: `/users/<user>` (only with positive filesystem or
-    //     session evidence, and excluding REST API route segments like `/users/me`, `/users/tokens`).
     if s.contains("/users/") {
         for caps in RE_MAC_USER_HOME_LOWER.captures_iter(s) {
             let full = caps.get(0).unwrap();
@@ -2146,7 +2022,6 @@ fn collect_candidates(
         }
     }
 
-    // 8. Linux user home: `/home/<user>`.
     if s.contains("/home/") {
         for caps in RE_LINUX_USER_HOME.captures_iter(s) {
             let full = caps.get(0).unwrap();
@@ -2185,8 +2060,6 @@ fn collect_candidates(
         }
     }
 
-    // 9. Windows non-Users drive path (`X:\vm2api\...`, `D:/work/...`, `\\?\D:\work\...`) when
-    //    targeting Linux/macOS.
     if target_os != CwdOsFamily::Win32 && has_colon {
         let mut quote_scan = 0;
         let mut value_escape_width = None;
@@ -2195,7 +2068,6 @@ fn collect_candidates(
             let ext_prefix = caps.get(1).map(|m| m.as_str());
             let drive_m = caps.get(2).unwrap();
             let sep_m = caps.get(3).unwrap();
-            // Serialized tool input encodes a real backslash as `\\`. In `if x:\n`,
             // the single backslash starts a JSON escape, not a drive path.
             if is_json && sep_m.as_str() == r"\" {
                 continue;
@@ -2204,7 +2076,6 @@ fn collect_candidates(
             let start = full.start();
             let end = drive_m.end() + 1; // optional `\\?\` + `<Drive>:` only; separator starts the tail!
             let before = &s[..start];
-            // In embedded JSON, a value opened by `\"` encodes a newline as `\\n`
             // and a real Windows separator as `\\\\`. Keep the control escape intact.
             if let Some((prefix, _)) = before[quote_scan..].rsplit_once('"') {
                 let delimiter = prefix.trim_end_matches('\\');
@@ -2224,9 +2095,6 @@ fn collect_candidates(
             }
             let is_file_triple =
                 ext_prefix.is_none() && ends_with_valid_file_uri(before, "file:///", is_json);
-            // Non-Windows sessions (no Win/WSL/Git Bash cwd, Platform, or strong Windows path
-            // evidence) do NOT recognize bare single-letter drives; explicit `\\?\` and `file:///`
-            // prefixes remain eligible.
             if !allow_bare_win_drives && ext_prefix.is_none() && !is_file_triple {
                 continue;
             }
@@ -2236,7 +2104,6 @@ fn collect_candidates(
             if ext_prefix.is_none() && !is_file_triple && is_disallowed_bare_drive_before(before) {
                 continue;
             }
-            // Reject URL schemes (`a://...`) where `/` is immediately followed by `/`.
             if sep_m.as_str() == "/" && s[sep_m.end()..].starts_with('/') {
                 continue;
             }
@@ -2285,7 +2152,6 @@ fn collect_candidates(
 #[derive(Clone, Copy, Debug, Default)]
 struct SessionClientEnv {
     bare_win_drives_policy: Option<bool>,
-    prefer_win_forward_slash: bool,
 }
 
 impl SessionClientEnv {
@@ -2495,7 +2361,6 @@ fn detect_session_client_env(
     detected_caller_cwd: Option<&str>,
 ) -> SessionClientEnv {
     let mut platform_os: Option<CwdOsFamily> = None;
-    let mut has_posix_shell = false;
 
     let mut inspect_env_text = |text: &str| {
         if platform_os.is_none()
@@ -2504,12 +2369,6 @@ fn detect_session_client_env(
             && let Some(m) = caps.get(2)
         {
             platform_os = CwdOsFamily::from_str_lossy(m.as_str());
-        }
-        if !has_posix_shell
-            && contains_ascii_ignore_case(text, b"shell:")
-            && RE_ENV_POSIX_SHELL.is_match(text)
-        {
-            has_posix_shell = true;
         }
     };
 
@@ -2524,12 +2383,10 @@ fn detect_session_client_env(
     }
 
     let cwd_is_win_or_wsl = detected_caller_cwd.is_some_and(is_windows_or_wsl_cwd);
-    let cwd_is_posix_win_shell = detected_caller_cwd.is_some_and(is_msys_or_cygwin_cwd);
     let seed_policy = seed.and_then(|s| {
         s.bare_win_drives_policy
             .or_else(|| has_windows_binding(&s.bindings).then_some(true))
     });
-    let seed_prefer_fwd = seed.is_some_and(|s| s.prefer_win_forward_slash);
 
     let bare_win_drives_policy = if let Some(locked) = seed_policy {
         Some(locked)
@@ -2549,20 +2406,11 @@ fn detect_session_client_env(
         None
     };
 
-    let is_windows_client = platform_os == Some(CwdOsFamily::Win32)
-        || cwd_is_win_or_wsl
-        || bare_win_drives_policy == Some(true);
-    let prefer_win_forward_slash =
-        seed_prefer_fwd || cwd_is_posix_win_shell || (is_windows_client && has_posix_shell);
-
     SessionClientEnv {
         bare_win_drives_policy,
-        prefer_win_forward_slash,
     }
 }
 
-/// Manages injective 1-to-1 caller-root <-> slot-root allocation for a single attempt (and
-/// preserves allocations seeded from prior turns of the same session).
 struct HomeUnifierState {
     target: SlotHomeTarget,
     target_home_key: String,
@@ -2611,8 +2459,6 @@ impl HomeUnifierState {
             mapping_overflowed: false,
         };
 
-        // 1. Pre-seed from prior turns of this session on the SAME target slot home,
-        //    reusing the already-compiled forward `AhoCorasick` automaton when unchanged.
         if let Some(prev) = seed
             && prev.target_slot_home == state.target.native
         {
@@ -2642,7 +2488,6 @@ impl HomeUnifierState {
             state.home_counter = home_count.max(1);
         }
 
-        // 2. Pre-seed primary caller home from `detected_caller_cwd` so teammate paths
         //    appearing earlier in `system` never steal the primary slot account home.
         if let Some(cwd) = detected_caller_cwd {
             let known_darwin = state.known_darwin_keys();
@@ -2697,9 +2542,6 @@ impl HomeUnifierState {
     fn has_unregistered_discovery_stem(&self, s: &str) -> bool {
         for m in AC_DISCOVERY_PRESCREEN.find_iter(s) {
             let tail = &s[m.start()..];
-            // Ignore our own already-emitted slot home prefixes (e.g. `/home/user`, `/home/user-u2`)
-            // and already-emitted slot slugs (e.g. `-home-user-...`) so known-path Turn 2+ slices
-            // execute ZERO regexes.
             let is_own_slot_root =
                 path_has_prefix_for_os(tail, &self.target.native, self.target.os)
                     || self
@@ -2740,14 +2582,8 @@ impl HomeUnifierState {
         })
     }
 
-    /// Resolves (or allocates) the slot target for `cand`.
-    /// Returns `None` if `cand` is ALREADY the exact target slot home (same OS, same user,
-    /// and the primary slot home has not been claimed by a different caller home).
     fn resolve_binding(&mut self, cand: &Candidate) -> Option<(SlotHomeTarget, String, bool)> {
-        let force_win_forward = self.client_env.prefer_win_forward_slash
-            && (cand.canonical_key.starts_with("win:")
-                || cand.canonical_key.starts_with("win_drive:"));
-        let effective_uses_backslash = cand.client_uses_backslash && !force_win_forward;
+        let effective_uses_backslash = cand.client_uses_backslash;
 
         if let Some(existing) = self
             .bindings
@@ -2755,13 +2591,8 @@ impl HomeUnifierState {
             .find(|b| b.canonical_key == cand.canonical_key)
         {
             if existing.client_native == existing.slot_native {
-                // Identity reservation: caller home already equals target slot home.
                 return None;
             }
-            // Upgrade a `file:///C:/Users/admin`-seeded forward-slash binding to native backslash
-            // `C:\Users\admin` when a real backslash occurrence appears (unless POSIX shell /
-            // forward-slash mode is active). Real non-URI forward-slash bindings (`C:/Users/alice`)
-            // keep their original forward-slash style.
             if cand.kind == HomePathBindingKind::Home
                 && effective_uses_backslash
                 && !existing.client_uses_backslash
@@ -2790,9 +2621,6 @@ impl HomeUnifierState {
             ));
         }
 
-        // Same-OS, same-username no-op when primary slot home is not owned by another caller home.
-        // Still record an identity reservation so any secondary user in this turn (or follow-up
-        // turns) allocates `-u2` instead of stealing the caller's own slot home!
         if cand.kind == HomePathBindingKind::Home
             && cand.canonical_key == self.target_home_key
             && !self.slot_native_in_use(&self.target.native)
@@ -2815,7 +2643,6 @@ impl HomeUnifierState {
         let slot_target = match cand.kind {
             HomePathBindingKind::Home if cand.canonical_key == "darwin:/users/shared" => {
                 // Never let macOS `/Users/Shared` claim the primary slot home; map it to a
-                // clean, injective subdirectory under the slot home instead.
                 let primary = self.target.sub_dir("shared");
                 if !self.slot_native_in_use(&primary.native) {
                     primary
@@ -2892,10 +2719,7 @@ impl HomeUnifierState {
 
         let client_native_stored = if cand.is_file_uri && cand.client_native.starts_with("file://")
         {
-            // Derive the non-URI path form for WSL `file://wsl.localhost/...`.
             format!("//{}", &cand.client_native[7..])
-        } else if force_win_forward {
-            cand.client_native.replace('\\', "/")
         } else {
             cand.client_native.clone()
         };
@@ -3001,7 +2825,6 @@ impl HomeUnifierState {
             return None;
         }
 
-        // First try matching any already-bound Home's CC project slug prefix.
         let mut matched_prefix: Option<(usize, String)> = None;
         for b in &self.bindings {
             if b.kind != HomePathBindingKind::Home || b.client_native == b.slot_native {
@@ -3036,7 +2859,6 @@ impl HomeUnifierState {
             }
         }
 
-        // Otherwise synthesize a home binding from `-Users-<user>`, `-home-<user>`, or `C--Users-<user>`.
         let (prefix_len, slot_home_slug) = if let Some(found) = matched_prefix {
             found
         } else if let Some(rest) = client_slug
@@ -3157,7 +2979,6 @@ impl HomeUnifierState {
         let mut cur = Cow::Borrowed(src);
         let mut changed = false;
 
-        // 1. macOS `/private/tmp/claude-<uid>` -> `/tmp/claude-1000` (when targeting non-Darwin).
         if self.target.os != CwdOsFamily::Darwin && cur.contains("/private/tmp/claude-") {
             let s = cur.as_ref();
             let mut out = String::with_capacity(s.len());
@@ -3194,7 +3015,6 @@ impl HomeUnifierState {
             }
         }
 
-        // 2. Embedded CC project slugs anywhere in path segments (e.g. `/tmp/claude-1000/-Users-alice-Desktop-Cursor-...`).
         if cur.contains("-Users-") || cur.contains("-users-") || cur.contains("-home-") {
             let s = cur.as_ref();
             let mut out = String::with_capacity(s.len());
@@ -3207,8 +3027,6 @@ impl HomeUnifierState {
                     continue;
                 }
                 let before = &s[..start];
-                // Must appear as a path segment outside `.claude/projects/` (which is owned by
-                // Steps 2 & 3) and not inside a remote URL.
                 let preceded_by_sep = before.ends_with('/') || before.ends_with('\\');
                 if !preceded_by_sep
                     || before.ends_with(".claude/projects/")
@@ -3274,18 +3092,14 @@ impl HomeUnifierState {
             let followed_by_sep = after.starts_with('/') || after.starts_with('\\');
             let preceded_by_sep = before.ends_with('/') || before.ends_with('\\');
             let after_boundary_ok = is_valid_after_home_boundary(after);
-            // Require a path separator after the tool dir, OR a path separator before it with a
             // clean trailing boundary (so bare prose `.pi` or `foo.cursor` is never matched).
             if !(followed_by_sep || (preceded_by_sep && after_boundary_ok)) {
                 continue;
             }
             let matched = m.as_str();
-            // Normalize matched separators to POSIX for canonical deduplication, while preserving
-            // exact original casing for lossless restoration.
             let matched_posix = collapse_backslashes_to_posix(matched);
             let slot_dir_posix = self.resolve_or_allocate_tool_dir(&matched_posix);
 
-            // Emit with separator matching the local path context (POSIX `/` vs Win `\` vs JSON `\\`).
             let emit = if matched.contains(r"\\")
                 || (is_json && (before.ends_with(r"\\") || after.starts_with(r"\\")))
             {
@@ -3309,7 +3123,6 @@ impl HomeUnifierState {
         }
     }
 
-    /// Rewrites a single text slice in a single non-cascading pass.
     fn rewrite_slice(
         &mut self,
         text: &str,
@@ -3322,7 +3135,6 @@ impl HomeUnifierState {
         let mut current = Cow::Borrowed(text);
         let mut changed = false;
 
-        // 1. Align `# Environment` / `<env>` `Platform:` line to the target slot OS (only for
         //    environment-capable text slots, never for tool args/results/diffs/shell outputs).
         if align_env_platform
             && !is_json
@@ -3339,11 +3151,6 @@ impl HomeUnifierState {
             }
         }
 
-        // 1b. Fast single-pass session `AhoCorasick` path for already-locked session home roots,
-        //     drives, WSL mounts, slugs, and tool directories.
-        //     Only commit the fast-path output when ZERO unregistered path/tool-dir stems remain
-        //     afterward; otherwise discard the speculative fast output and fall through to the
-        //     single non-cascading discovery pass on the original text so emitted slot paths can
         //     never cascade into a second binding.
         if !current.as_ref().contains(".claude/projects/")
             && let Some(ac) = self.ensure_forward_ac()
@@ -3364,7 +3171,6 @@ impl HomeUnifierState {
             }
         }
 
-        // 2. Single-pass path root replacement (appends any newly discovered session roots).
         let s = current.as_ref();
         if s.contains('/') || s.contains('\\') {
             let known_darwin = self.known_darwin_keys();
@@ -3399,13 +3205,11 @@ impl HomeUnifierState {
                     if cand.is_file_uri {
                         if cand.file_uri_drop_leading_slash && self.target.os != CwdOsFamily::Win32
                         {
-                            // `file:///C:/Users/admin` -> drop 3rd `/` so `file://` + `/home/techacc` = `file:///home/techacc`.
                             out.push_str(&s[cursor..cand.start - 1]);
                             out.push_str(&slot_target.fwd);
                         } else if !cand.file_uri_drop_leading_slash
                             && self.target.os == CwdOsFamily::Win32
                         {
-                            // `file:///Users/admin` (`file://` + `/Users/admin`) -> `file:///C:/Users/techacc`.
                             out.push_str(&s[cursor..cand.start]);
                             out.push('/');
                             out.push_str(&slot_target.fwd);
@@ -3489,9 +3293,6 @@ impl HomeUnifierState {
             }
         }
 
-        // 3. Rewrite any standalone relative `.claude/projects/<caller_slug>` occurrences matching
-        //    a previously recorded project slug pair in a single non-cascading leftmost-longest
-        //    pass. Skip absolute paths (`<dir>/.claude/projects/...`) already owned by step 2 so
         //    step 2's emitted slot paths can never cascade into a second user's slug mapping.
         if !self.slug_pairs.is_empty() && current.as_ref().contains(".claude/projects/") {
             let mut rel_pairs: Vec<(&str, &str)> = self
@@ -3543,8 +3344,6 @@ impl HomeUnifierState {
             }
         }
 
-        // 4. Rewrite macOS `/private/tmp/claude-<uid>` and non-`.claude/projects/` embedded
-        //    CC project slugs (e.g. `-Users-<user>-Desktop-Cursor-...`).
         if let Some(updated) =
             self.rewrite_private_tmp_and_embedded_slugs(current.as_ref(), is_json)
         {
@@ -3552,9 +3351,6 @@ impl HomeUnifierState {
             changed = true;
         }
 
-        // 5. Rewrite third-party tool directories (`.cursor`, `.gemini/antigravity`, `.codex`,
-        //    `.agents`, `.alma`, `.pi`, `.copilot`, `AppData/Local/Claude-3p`, etc.) to injective
-        //    `.claude/ext/d<N>` paths.
         if let Some(updated) = self.rewrite_third_party_tool_dirs(current.as_ref(), is_json) {
             current = Cow::Owned(updated);
             changed = true;
@@ -3563,10 +3359,6 @@ impl HomeUnifierState {
         changed.then(|| current.into_owned())
     }
 
-    /// Rewrites caller home paths inside mutable payload fields (`action`, `operation`, `output`)
-    /// of OpenAI Responses local tool callback items (`shell_call`, `local_shell_call`,
-    /// `apply_patch_call`, and their `*_output` variants) while leaving encrypted/hosted opaque
-    /// items and item identifiers (`id`, `call_id`, `type`, `status`) untouched.
     fn rewrite_responses_local_tool_item(&mut self, val: &mut Value) -> bool {
         if !is_responses_local_tool_item(val) {
             return false;
@@ -3626,11 +3418,6 @@ impl HomeUnifierState {
         }
     }
 
-    /// Rewrites caller home paths inside mutable payload fields (`input` on
-    /// `server_tool_use`/`mcp_tool_use`; `content` on `code_execution_tool_result`,
-    /// `bash_code_execution_tool_result`, `text_editor_code_execution_tool_result`,
-    /// `mcp_tool_result`) while leaving identifiers, signatures, encrypted/base64 payloads,
-    /// and non-tool opaque blocks untouched.
     fn rewrite_anthropic_opaque_tool_block(&mut self, val: &mut Value) -> bool {
         if is_anthropic_opaque_tool_use_block(val) {
             let Some(input) = val.as_object_mut().and_then(|o| o.get_mut("input")) else {
@@ -3717,9 +3504,6 @@ impl HomeUnifierState {
         }
     }
 
-    /// Proactively records the `.claude/projects/<slug>` bidirectional mapping for a unified
-    /// `detected_caller_cwd` so CRAG-synthesized `# Memory` blocks restore cleanly even when the
-    /// inbound request had no `# Memory` section at all.
     fn record_synthesized_cwd_slug_pair(&mut self, orig_cwd: &str, rewritten_cwd: &str) {
         let client_slug = cc_project_slug(orig_cwd);
         let slot_slug = cc_project_slug(rewritten_cwd);
@@ -3766,8 +3550,6 @@ impl HomeUnifierState {
         );
     }
 
-    /// Commits all active bindings and slug pairs into `draft.id_map` and exports the
-    /// [`HomePathSessionState`] for multi-turn / incremental persistence.
     fn commit_to_draft(&self, draft: &mut AttemptDraft) {
         let primary_home = self.bindings.iter().find(|b| {
             b.kind == HomePathBindingKind::Home
@@ -3780,7 +3562,6 @@ impl HomeUnifierState {
         });
         let primary_client_uses_backslash = primary_home.is_some_and(|b| b.client_uses_backslash);
 
-        // Record longer project slug paths first, then base home/drive/wsl bindings.
         for (client_path, slot_path) in &self.slug_pairs {
             draft
                 .id_map
@@ -3792,9 +3573,6 @@ impl HomeUnifierState {
                 self.target.os,
                 primary_client_uses_backslash,
             );
-            // If Turn 1 recorded only a relative `.claude/projects/<slug>` (e.g. non-Users drive
-            // CWD before any `Home` binding existed) and a later turn established a primary
-            // `Home` binding, also synthesize the absolute `<slot_home>/.claude/projects/<slug>`
             // reverse mapping so cross-OS tail normalization on `<slot_home>` cannot swallow it.
             if let Some(b) = primary_home
                 && let (Some(c_slug), Some(s_slug)) = (
@@ -3867,7 +3645,6 @@ impl HomeUnifierState {
                 .record_tool_dir_mapping(client_dir.clone(), slot_dir.clone());
         }
 
-        // Reuse the cached forward AC whenever session bindings/slugs/tool-dirs did not grow.
         let fp = (
             self.bindings.len(),
             self.slug_pairs.len(),
@@ -3909,7 +3686,6 @@ impl HomeUnifierState {
             tool_dir_pairs: self.tool_dir_pairs.clone(),
             forward_ac_cache: cache_slot,
             bare_win_drives_policy: persisted_bare_policy,
-            prefer_win_forward_slash: self.client_env.prefer_win_forward_slash,
         });
     }
 }
@@ -4119,9 +3895,6 @@ fn path_to_file_uri(path: &str) -> Option<String> {
     None
 }
 
-/// Checks whether `rest` begins with `<sep>.claude<sep>projects<sep><slug>` where `<slug>` starts
-/// with `cc_project_slug(cand.client_native)`. If so, returns:
-/// `(consumed_bytes, client_full_path, slot_full_path, rel_client, rel_slot)`.
 fn try_rewrite_claude_project_slug(
     rest: &str,
     cand: &Candidate,
@@ -4212,10 +3985,6 @@ fn is_standalone_claude_projects_prefix(before: &str, is_json: bool) -> bool {
     is_valid_before_boundary(before, is_json)
 }
 
-/// Applies VM/KVM 2-layer home-directory unification to `draft` for `ctx`.
-///
-/// Hard-exempts `TargetChannel::ApiDirect(_)` and `TargetChannel::GoogleAiPlan`, and no-ops when
-/// `!ctx.home_path_unify`.
 pub fn apply_home_path_unification(
     draft: &mut AttemptDraft,
     ctx: &SlotContext,
@@ -4264,8 +4033,6 @@ pub fn apply_home_path_unification(
         }
     });
 
-    // The native builder forwards safeguards separately from messages. Reuse the same
-    // bindings and leave the shared request untouched for retries on another slot.
     if matches!(
         ctx.channel,
         TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
@@ -4276,17 +4043,6 @@ pub fn apply_home_path_unification(
         modified_slices += 1;
     }
 
-    // Also unify readonly-protected `FlatBlock::Thinking` history items skipped by
-    // `FlatTextVisitor`, preserving COW when untouched and NEVER mutating cryptographic
-    // signatures (`signature: Some(_)`) or encrypted payloads (`encrypted_content`):
-    // - OpenAI Responses local tool callbacks (`shell_call`, `local_shell_call`,
-    //   `apply_patch_call`, and their `*_output` variants)
-    // - Anthropic server/MCP tool calls (`server_tool_use`, `mcp_tool_use`) and execution/MCP
-    //   tool results (`code_execution_tool_result`, `bash_code_execution_tool_result`,
-    //   `text_editor_code_execution_tool_result`, `mcp_tool_result`)
-    // - OpenAI Responses `reasoning` summaries (`SealedBlob::ResponsesEncryptedContent.summary`
-    //   and unsigned `readonly_protected` `FlatBlock::Thinking.text`), which Codex itself
-    //   generated against the slot home on earlier turns
     enum PendingEdit {
         GeminiVisibleText(String),
         GeminiToolArgs(String),
@@ -4301,8 +4057,6 @@ pub fn apply_home_path_unification(
     let mut pending_edits: Vec<(usize, PendingEdit)> = Vec::new();
     for (idx, item) in draft.items().iter().enumerate() {
         match &item.block {
-            // Gemini attaches thought signatures to ordinary visible text and calls
-            // too. Keep the signature and actual signed Thinking blocks untouched.
             FlatBlock::Text {
                 text,
                 signature: Some(sig),
@@ -4477,8 +4231,6 @@ pub fn apply_home_path_unification(
         }
     }
 
-    // Rewrite `detected_caller_cwd` via the exact same 2-layer home mapper so CRAG
-    // `envelope.caller_cwd` and `prompt_spec.sections.environment.cwd` match the rewritten body.
     let (outbound_caller_cwd, caller_cwd_changed) = match detected_cwd.as_deref() {
         Some(cwd) => match state.rewrite_slice(cwd, false, false) {
             Some(rewritten) if rewritten != cwd => match validate_caller_cwd(&rewritten) {
@@ -4497,7 +4249,6 @@ pub fn apply_home_path_unification(
         state.record_synthesized_cwd_slug_pair(orig_cwd, rewritten_cwd);
     }
 
-    // Rewrite `outbound_client_memory_dir` if already populated by the caller sanitizer.
     if let Some(mem) = draft.outbound_client_memory_dir.clone()
         && let Some(rewritten) = state.rewrite_slice(&mem, false, false)
         && let Some(valid) = validate_caller_cwd(&rewritten)
@@ -4523,8 +4274,6 @@ pub fn apply_home_path_unification(
     }
 }
 
-/// Convenience helper for transforming a standalone path string (such as a client `# Memory`
-/// directory) using the unified mappings already committed on `draft` (or fresh state for `ctx`).
 pub fn rewrite_standalone_path_for_slot(
     path: &str,
     draft: &mut AttemptDraft,
@@ -4683,6 +4432,65 @@ mod tests {
         assert_eq!(
             out_sse, out_path,
             "SseRedactionRestorer and StreamingPathAndShaRestorer must agree"
+        );
+        out_sse
+    }
+
+    fn stream_restore_tool_1byte(
+        input: &str,
+        id_map: &gateway_ir::AttemptIdMap,
+        tool_name: &str,
+    ) -> String {
+        let force_win_forward = gateway_ir::tool_prefers_win_forward_slash(tool_name);
+        let mut sse = SseRedactionRestorer::new();
+        let mut path_only = StreamingPathAndShaRestorer::new();
+        let mut out_sse = String::new();
+        let mut out_path = String::new();
+        let mut flushed = Vec::new();
+        let mut start = FlatStreamEvent::ToolCallStart {
+            index: 0,
+            call_id: "c_tool_1byte".to_owned(),
+            name: tool_name.to_owned(),
+            is_custom: false,
+            namespace: None,
+            signature: None,
+        };
+        sse.restore_stream_event(&mut start, id_map, &mut flushed);
+        for ch in input.chars() {
+            let mut s = [0u8; 4];
+            let chunk = ch.encode_utf8(&mut s);
+            out_path.push_str(&path_only.push_with_win_forward_slash(
+                chunk,
+                id_map,
+                true,
+                force_win_forward,
+            ));
+            let mut ev = FlatStreamEvent::ToolCallArgsDelta {
+                index: 0,
+                call_id: Some("c_tool_1byte".to_owned()),
+                partial_json: chunk.to_owned(),
+            };
+            sse.restore_stream_event(&mut ev, id_map, &mut flushed);
+            for e in flushed.drain(..).chain(std::iter::once(ev)) {
+                if let FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } = e {
+                    out_sse.push_str(&partial_json);
+                }
+            }
+        }
+        out_path.push_str(&path_only.flush_with_win_forward_slash(id_map, true, force_win_forward));
+        let mut end = FlatStreamEvent::ToolCallEnd {
+            index: 0,
+            call_id: Some("c_tool_1byte".to_owned()),
+        };
+        sse.restore_stream_event(&mut end, id_map, &mut flushed);
+        for e in flushed.drain(..) {
+            if let FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } = e {
+                out_sse.push_str(&partial_json);
+            }
+        }
+        assert_eq!(
+            out_sse, out_path,
+            "SseRedactionRestorer and StreamingPathAndShaRestorer must agree for tool={tool_name}"
         );
         out_sse
     }
@@ -5140,7 +4948,6 @@ mod tests {
                 assert_eq!(parsed["file_path"], expected_file, "{os}");
             }
 
-            // Stream restore (1-byte chunk splits!) in prose and JSON tool calls.
             let model_text = format!("Edited {expected_file}");
             assert_eq!(
                 stream_restore_1byte(&model_text, &draft.id_map, false),
@@ -5156,7 +4963,6 @@ mod tests {
                 "{os}"
             );
 
-            // Memory dir restores with exact original Windows slug too!
             let model_mem = if os == "win32" {
                 format!(
                     r"{expected_home}\.claude\projects\{expected_slug}-projects-demo\memory\MEMORY.md"
@@ -5176,7 +4982,6 @@ mod tests {
 
     #[test]
     fn same_os_linux_and_macos_unify_user_home_and_skip_when_already_matching() {
-        // Linux caller `/home/admin` -> Linux KVM `/home/techacc`
         let mut linux_draft = make_draft(
             &[
                 "# Environment\n - Primary working directory: /home/admin/work/service\n - Platform: linux",
@@ -5205,7 +5010,6 @@ mod tests {
             r#"{"file_path":"/home/admin/work/service/Cargo.toml"}"#
         );
 
-        // macOS caller `/Users/admin` -> macOS slot `/Users/techacc`
         let mut mac_draft = make_draft(
             &[
                 "# Environment\n - Primary working directory: /Users/admin/work/app\n - Platform: darwin",
@@ -5234,7 +5038,6 @@ mod tests {
             "Checked /Users/admin/work/app/Package.swift"
         );
 
-        // Same-OS + same-username (`/home/techacc` -> `/home/techacc`) is a clean no-op.
         let mut noop = make_draft(
             &[
                 "# Environment\n - Primary working directory: /home/techacc/work/app\n - Platform: linux",
@@ -5256,7 +5059,6 @@ mod tests {
             None,
         );
 
-        // 1. WSL `/mnt/c/Users/admin/...`
         let mut wsl_mnt = make_draft(
             &[
                 "# Environment\n - Primary working directory: /mnt/c/Users/admin/repos/vm2api\n - Platform: linux",
@@ -5298,7 +5100,6 @@ mod tests {
         );
         assert_eq!(parsed["other"], "/mnt/x/workspace/cli-replay/go.mod");
 
-        // 2. Windows -> WSL UNC `\\wsl.localhost\Ubuntu-24.04\home\admin\...` and `\\wsl$\Debian\opt\app`
         let mut wsl_unc = make_draft(
             &[
                 "# Environment\n - Primary working directory: \\\\wsl.localhost\\Ubuntu-24.04\\home\\admin\\srv\n - Platform: win32",
@@ -5331,7 +5132,6 @@ mod tests {
         );
         assert_eq!(parsed_unc["cfg"], r"\\wsl$\Debian\opt\app\cfg.toml");
 
-        // 3. Windows non-Users drive (`X:\vm2api\Cargo.toml`) + Git Bash (`/c/Users/admin/...`)
         let mut win_drive = make_draft(
             &["# Environment\n - Primary working directory: X:\\vm2api\n - Platform: win32"],
             r"Read X:\vm2api\Cargo.toml and /c/Users/admin/.gitconfig and C:\Windows\System32\cmd.exe",
@@ -5412,7 +5212,6 @@ mod tests {
             Some("/home/techacc"),
             None,
         );
-        // Turn 1 establishes `C:\Users\admin` -> `/home/techacc`.
         let mut turn1 = make_draft(
             &["You are in C:\\Users\\admin\\app."],
             r"Inspect C:\Users\admin\app\main.rs",
@@ -5424,12 +5223,10 @@ mod tests {
             .clone()
             .expect("turn 1 must emit session home path state");
 
-        // Turn 2 is an incremental delta containing NO paths at all.
         let mut turn2 = make_draft(&[], "Now run cargo test and show failing files.", None);
         turn2.home_path_seed = Some(Arc::new(session_state));
         apply_home_path_unification(&mut turn2, &codex_ctx);
 
-        // Even with zero paths in Turn 2's request, Turn 2's response restores `/home/techacc/...`!
         let restored = stream_restore_1byte(
             r#"{"command":"cargo test --manifest-path /home/techacc/app/Cargo.toml"}"#,
             &turn2.id_map,
@@ -5481,8 +5278,6 @@ mod tests {
             None,
         );
 
-        // 1. Colon-prefixed POSIX paths (`PATH=...:/Users/admin`, `cwd:/home/admin`, `/tmp/a:/home/admin`),
-        //    Docker volume mount (`-v /tmp/a:/app`), `* Platform:` bullet, and mixed-case Windows paths.
         let mut colon_draft = make_draft(
             &[
                 "env:\ncwd:/home/admin/repo\n* Platform: win32\nPATH=/usr/local/bin:/Users/admin/.cargo/bin:/tmp/a:/home/admin/bin\ndocker run -v /tmp/a:/app",
@@ -5536,7 +5331,6 @@ mod tests {
                 "paths after JSON \\n/\\t escapes must unify: {cmd:?}"
             );
         }
-        // Single-chunk JSON restoration of paths immediately after `\n` and `\t`!
         let single_chunk_restored = colon_draft.id_map.restore_virtual_paths_in_json(
             r#"{"command":"set -e\n/home/techacc/repo/run.sh\t/home/techacc-u2/.bashrc"}"#,
         );
@@ -5546,7 +5340,6 @@ mod tests {
             "single-chunk JSON restore after \\n/\\t failed: {single_chunk_restored}"
         );
 
-        // 2. Same-username identity reservation (`/home/techacc` + `/home/bob` on Linux `/home/techacc`)
         let mut collide_draft = make_draft(
             &[
                 "# Environment\n - Primary working directory: /home/techacc/my-app\n - Platform: linux",
@@ -5573,8 +5366,6 @@ mod tests {
             "identity path /home/techacc must never be hijacked into /home/bob!"
         );
 
-        // 2b. Turn 1 identity-only (`/home/techacc`) -> Turn 2 introduces `/home/bob`:
-        //     Turn 2 must still keep `/home/techacc` reserved and allocate `/home/techacc-u2` for `bob`.
         let mut id_t1 = make_draft(
             &[
                 "# Environment\n - Primary working directory: /home/techacc/my-app\n - Platform: linux",
@@ -5602,7 +5393,6 @@ mod tests {
             "/home/techacc/my-app and /home/bob/other"
         );
 
-        // 3. WSL UNC pointing into Windows `/mnt/c/Users/admin` (prose & JSON) must not leak `Users/admin`
         let mut wsl_mnt_unc = make_draft(
             &[],
             r"Open \\wsl.localhost\Ubuntu-24.04\mnt\c\Users\admin\proj\app.rs",
@@ -5635,7 +5425,6 @@ mod tests {
             r"\\wsl.localhost\Ubuntu-24.04\mnt\c\Users\admin\proj\app.rs"
         );
 
-        // 4. Native Win32 slot: JSON ToolResultOutput inbound AND prose JSON-escaped slot path outbound
         let win_ctx = make_ctx(
             TargetChannel::CcNativeCrag,
             "win32",
@@ -5671,7 +5460,6 @@ mod tests {
             });
             assert_eq!(parsed["path"], r"C:\Users\techacc\app\main.rs");
         }
-        // Prose containing JSON-escaped Win32 slot path must NOT emit `//` double slashes!
         assert_eq!(
             win_draft.id_map.restore_virtual_paths_in_text(
                 r#"Config: {"path":"C:\\Users\\techacc\\app\\main.rs"}"#
@@ -5679,7 +5467,6 @@ mod tests {
             r#"Config: {"path":"/home/admin/app/main.rs"}"#
         );
 
-        // Windows caller -> Windows slot prose JSON-escaped path must keep valid `\\` escaping!
         let mut win_to_win = make_draft(&[], r"Read C:\Users\admin\app\main.rs", None);
         apply_home_path_unification(&mut win_to_win, &win_ctx);
         let restored_prose_json = win_to_win
@@ -5803,7 +5590,6 @@ mod tests {
                 "output": r"Patched C:\Users\admin\repo\lib.rs"
             }),
         );
-        // Hosted / encrypted items that MUST remain completely untouched.
         let hosted_items = [
             json!({"type": "compaction", "encrypted_content": r"C:\Users\admin\enc"}),
             json!({"type": "reasoning", "id": "rs_1", "encrypted_content": r"C:\Users\admin\r"}),
@@ -5834,7 +5620,6 @@ mod tests {
             }
         };
 
-        // Verify all 6 local tool callback items unified inbound while preserving identifiers.
         assert_eq!(opaque_at(1)["id"], r"sh_C:\Users\admin\id");
         assert_eq!(opaque_at(1)["call_id"], r"call_C:\Users\admin\1");
         assert_eq!(
@@ -5872,14 +5657,10 @@ mod tests {
         );
         assert_eq!(opaque_at(6)["output"], "Patched /home/techacc/repo/lib.rs");
 
-        // Verify all hosted/encrypted items stayed untouched.
         for (offset, expected) in hosted_items.iter().enumerate() {
             assert_eq!(opaque_at(7 + offset), expected);
         }
 
-        // Verify outbound `SseRedactionRestorer::restore_stream_event` restores both
-        // `ResponsesCallbackItemAdded` and `Opaque(OpenAiResponses)` for local tools and leaves
-        // hosted items and identifiers untouched.
         let mut sse = SseRedactionRestorer::new();
         let mut flushed = Vec::new();
         let mut ev_added = FlatStreamEvent::SealedThinking {
@@ -5971,8 +5752,6 @@ mod tests {
             None,
         );
 
-        // 1. Windows extended-length `\\?\C:\Users\admin\...`, `\\?\D:\work\...`, JSON `\\\\?\\...`,
-        //    plus skipped Windows system dirs (`\\?\C:\Windows\...`, `\\?\C:\Users\Public\...`).
         let mut ext_draft = make_draft(
             &[],
             concat!(
@@ -6029,7 +5808,6 @@ mod tests {
             r"Updated C:\Users\admin\projects\demo\Cargo.toml and D:\work\lib\src\lib.rs"
         );
 
-        // 2. Extended-length WSL UNC (`\\?\UNC\wsl.localhost\...` & `\\?\UNC\wsl$\...`, prose & JSON).
         let mut unc_ext = make_draft(
             &[],
             r"Open \\?\UNC\wsl.localhost\Ubuntu-24.04\home\admin\srv\main.rs and \\?\UNC\wsl$\Debian\opt\app\cfg.toml",
@@ -6061,7 +5839,6 @@ mod tests {
         );
         assert_eq!(v_unc["opt"], r"\\wsl$\Debian\opt\app\cfg.toml");
 
-        // 3. Extended-length `\\?\C:\Users\admin\...` targeting a Win32 slot (`C:\Users\techacc`).
         let win_ctx = make_ctx(
             TargetChannel::CcNativeCrag,
             "win32",
@@ -6082,7 +5859,6 @@ mod tests {
             assert_eq!(v["p"], r"C:\Users\techacc\app\main.rs");
         }
 
-        // 4. Cygwin non-Users drive paths (`/cygdrive/d/work/...`), excluding Windows system dirs.
         let mut cyg = make_draft(
             &[],
             "Inspect /cygdrive/d/work/repo/main.rs and /cygdrive/c/Users/admin/.bashrc and /cygdrive/c/Windows/System32/cmd.exe and /cygdrive/c/Program Files/Git/bin/git.exe and /cygdrive/c/Users/Public/doc.txt and bare /cygdrive/d.",
@@ -6135,7 +5911,6 @@ mod tests {
             None,
         );
 
-        // Inbound has NO `file://` URI and NO `# Memory` block — only `# Environment` CWD and prose.
         let mut draft = make_draft(
             &[
                 "# Environment\n - Primary working directory: C:\\Users\\admin\\projects\\demo\n - Platform: win32",
@@ -6160,9 +5935,6 @@ mod tests {
             );
         }
 
-        // 1. Model-emitted `[main.rs](file:///home/techacc/projects/demo/main.rs)` restores to
-        //    valid Windows `file:///C:/Users/admin/...` (never mangled `file://C:\Users\admin...`),
-        //    even under 1-byte SSE splitting!
         assert_eq!(
             stream_restore_1byte(
                 "See [main.rs](file:///home/techacc/projects/demo/main.rs#L10-L20) and CWD /home/techacc/projects/demo/main.rs",
@@ -6172,9 +5944,6 @@ mod tests {
             r"See [main.rs](file:///C:/Users/admin/projects/demo/main.rs#L10-L20) and CWD C:\Users\admin\projects\demo\main.rs"
         );
 
-        // 2. CRAG-synthesized `# Memory` path (`/home/techacc/.claude/projects/-home-techacc-projects-demo/memory`)
-        //    restores cleanly across prose, JSON tool calls, `file://` URIs, and relative paths with
-        //    ZERO `-home-techacc-` leak!
         assert_eq!(
             stream_restore_1byte(
                 "Saved /home/techacc/.claude/projects/-home-techacc-projects-demo/memory/MEMORY.md",
@@ -6210,15 +5979,12 @@ mod tests {
             "Check .claude/projects/C--Users-admin-projects-demo/memory/MEMORY.md"
         );
 
-        // 3. Outbound URL & prefix boundary guards preserve remote URLs and invalid prefixes.
         let boundary_text = "Keep https://[::1]/home/techacc and https://example.com//home/techacc and /var/log//home/techacc and my-app-/home/techacc untouched.";
         assert_eq!(
             stream_restore_1byte(boundary_text, &draft.id_map, false),
             boundary_text
         );
 
-        // 4. Incremental Turn 2 (delta-only, zero paths) preserves both `file://` and synthesized
-        //    CRAG `# Memory` slug restoration from `home_path_result`.
         let seed = draft
             .home_path_result
             .clone()
@@ -6252,9 +6018,6 @@ mod tests {
             None,
         );
 
-        // 1. Key-prefixed remote URLs (`origin=https://[::1]/...`, `endpoint=https://.../?p=...`),
-        //    diff deletion lines (`-C:\Users\admin\...` vs `my-app-` / `foo -`), and JSON
-        //    `/cygdrive/c/Windows\n` & `/mnt/c/Windows\n` system-dir skip.
         let mut draft = make_draft(
             &[],
             concat!(
@@ -6267,8 +6030,6 @@ mod tests {
                 r#"{"cyg":"/cygdrive/c/Windows\nnext","mnt":"/mnt/c/Windows\nnext","diff":"-C:\\Users\\admin\\repo\\old.rs"}"#,
             ),
         );
-        // Add a local tool item containing literal `Platform: win32` and a diff deletion line, plus
-        // a `ToolResultOutput` containing literal `Platform: darwin`: neither may corrupt `Platform:`.
         draft.items_mut().push(FlatItem {
             turn_index: 2,
             role: FlatRole::Assistant,
@@ -6351,7 +6112,6 @@ mod tests {
         if let FlatBlock::ToolResult { output_text, .. } = &draft.items()[3].block {
             assert_eq!(output_text, "Platform: darwin\n/home/techacc/repo/cfg.txt");
         }
-        // Outbound parity on key=URL and diff minus (1-byte streaming on BOTH restorers).
         assert_eq!(
             stream_restore_1byte(
                 "origin=https://[::1]/home/techacc/api\n-/home/techacc/repo/old.rs\nfoo -/home/techacc/repo/keep.rs",
@@ -6361,8 +6121,6 @@ mod tests {
             "origin=https://[::1]/home/techacc/api\n-C:\\Users\\admin\\repo\\old.rs\nfoo -/home/techacc/repo/keep.rs"
         );
 
-        // 2. Cyclic collision non-double-rewrite across BOTH `SseRedactionRestorer` and
-        //    `StreamingPathAndShaRestorer` (chunk split right before cross-OS re-hold).
         let mut collide_draft = make_draft(
             &[],
             r"Primary C:\Users\admin\a.rs and colleague /home/techacc/b.rs",
@@ -6382,8 +6140,6 @@ mod tests {
         assert_eq!(sse_out, "See /home/techacc/foo/bar.rs\n");
         assert_eq!(sp_out, "See /home/techacc/foo/bar.rs\n");
 
-        // 3. Multi-turn Drive-first (`D:\projects\demo`, no Home yet) -> Turn 2 Home-second
-        //    (`C:\Users\admin\notes.txt`): CRAG-synthesized `# Memory` must NOT leak `-home-techacc-`.
         let mut t1_drive = make_draft(
             &[
                 "# Environment\n - Primary working directory: D:\\projects\\demo\n - Platform: win32",
@@ -6405,8 +6161,6 @@ mod tests {
             r"Memory: C:\Users\admin\.claude\projects\D--projects-demo\memory\MEMORY.md"
         );
 
-        // 4. Win32 slot (`C:\Users\techacc`) restores lowercase drive (`c:\`, `c:/`, `file:///c:/`)
-        //    AND backslash relative `.claude\projects\<slot_slug>` (prose & JSON).
         let mut mac_to_win = make_draft(
             &[
                 "# Environment\n - Primary working directory: /Users/admin/projects/demo\n - Platform: darwin",
@@ -6469,14 +6223,12 @@ mod tests {
         let FlatBlock::Text { text, .. } = &draft.items()[0].block else {
             panic!("expected text");
         };
-        // Lowercase REST routes (including single-letter prefixes) must stay completely verbatim.
         assert!(text.contains("GET /users/profile"), "{text}");
         assert!(text.contains("app.get(\"/users/me\", h)"), "{text}");
         assert!(text.contains("DELETE /users/123/sessions"), "{text}");
         assert!(text.contains("GET /v/users/profile"), "{text}");
         assert!(text.contains("app.get(\"/a/users/me\", h)"), "{text}");
         assert!(text.contains("DELETE /u/users/123/sessions"), "{text}");
-        // Real macOS home must get the PRIMARY slot home `/home/techacc` (never bumped to `-uN`).
         assert!(text.contains("/home/techacc/work/api/routes.ts"), "{text}");
         assert!(
             text.contains("file:///home/techacc/work/api/main.ts"),
@@ -6492,12 +6244,10 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("/Users/realmac"), "{text}");
-        // Windows / WSL / Cygwin / Git Bash paths still unify cleanly as secondary users `-u2`..`-u5`.
         assert!(text.contains("/home/techacc-u2/proj/a.rs"), "{text}");
         assert!(text.contains("/home/techacc-u3/proj/b.rs"), "{text}");
         assert!(text.contains("/home/techacc-u4/proj/c.rs"), "{text}");
         assert!(text.contains("/home/techacc-u5/proj/d.rs"), "{text}");
-        // Windows / WSL / Cygwin / Git Bash paths still unify cleanly as secondary users.
         assert!(!text.contains(r"c:\users\WinDev"), "{text}");
         assert!(!text.contains("/mnt/c/users/windev"), "{text}");
         assert!(!text.contains("/cygdrive/c/users/windev"), "{text}");
@@ -6511,7 +6261,6 @@ mod tests {
         assert_eq!(parsed["prefixed_route"], "GET /v/users/profile");
         assert_eq!(parsed["file"], "/home/techacc/work/api/routes.ts");
 
-        // Outbound restoration brings `/home/techacc` back to `/Users/realmac` without touching routes.
         assert_eq!(
             stream_restore_1byte(
                 "Updated /home/techacc/work/api/routes.ts for GET /users/profile and DELETE /users/123/sessions",
@@ -6531,8 +6280,6 @@ mod tests {
             None,
         );
         let mut draft = make_draft(&[], "Continue working on /Users/alice/app/main.rs", None);
-        // Append Anthropic opaque history blocks with `readonly_protected: true` mirroring
-        // `wire/anthropic.rs:2935-2953`.
         let opaque_blocks = vec![
             (
                 FlatRole::Assistant,
@@ -6605,7 +6352,6 @@ mod tests {
                     ]
                 }),
             ),
-            // Negative controls: sealed/encrypted/non-local blocks MUST stay 100% untouched.
             (
                 FlatRole::Assistant,
                 json!({
@@ -6663,7 +6409,6 @@ mod tests {
             }
         };
 
-        // Inbound unification rewrote mutable payloads without touching signatures/IDs/base64/sealed.
         let p_stu = payload_at(1);
         assert_eq!(p_stu["id"], "srvtoolu_hist_1");
         assert_eq!(p_stu["signature"], "sig_/Users/alice/must_keep");
@@ -6705,7 +6450,6 @@ mod tests {
             payload_at(6)["content"][1]["source"]["data"],
             "/Users/alice/base64_keep"
         );
-        // Sealed/non-tool blocks untouched:
         assert_eq!(payload_at(7)["content"], "keep /Users/alice/compaction");
         assert_eq!(
             payload_at(8)["content"]["encrypted_content"],
@@ -6716,8 +6460,6 @@ mod tests {
             "/Users/alice/ws_enc"
         );
 
-        // Decoded SSE (`SseRedactionRestorer::restore_stream_event`) restores outbound
-        // `server_tool_use`, `mcp_tool_use`, and all 4 `*_tool_result` blocks (paths + redactions).
         draft
             .id_map
             .record_redaction("[REDACTED_TOK_1]", "secret-val-42");
@@ -6823,7 +6565,6 @@ mod tests {
             is_system_context: false,
             readonly_protected: true,
         });
-        // Unsigned readonly_protected Responses reasoning (without encrypted_content).
         req.items.push(FlatItem {
             turn_index: 0,
             role: FlatRole::Assistant,
@@ -6838,7 +6579,6 @@ mod tests {
             is_system_context: false,
             readonly_protected: true,
         });
-        // Signed Anthropic thinking MUST remain untouched so signature stays valid.
         req.items.push(FlatItem {
             turn_index: 0,
             role: FlatRole::Assistant,
@@ -6920,8 +6660,6 @@ mod tests {
             other => panic!("unexpected item[2]: {other:?}"),
         }
 
-        // Outbound restoration via both SseRedactionRestorer and FlatStreamEvent::apply_reverse_mappings
-        // must restore `ResponsesEncryptedContent.summary` without touching `encrypted_content`.
         draft
             .id_map
             .record_redaction("[REDACTED_SECRET_1]", "tok-99");
@@ -7002,21 +6740,12 @@ mod tests {
             "claude-sonnet-5-5",
             true,
         ));
-        // Message 1: primary caller `/Users/alice` claims `/home/bob`, then secondary
-        // Linux user `/home/bob` allocates `/home/bob-u2`. Both register relative slug pairs:
-        //   `.claude/projects/-Users-alice-app` -> `.claude/projects/-home-bob-app`
-        //   `.claude/projects/-home-bob-app`    -> `.claude/projects/-home-bob-u2-app`
         req.items.push(FlatItem::user_text(
             0,
             "Primary /Users/alice/.claude/projects/-Users-alice-app/memory/MEMORY.md \
              and /Users/alice/.claude/projects/-Users-alice-app-v2/memory/MEMORY.md \
              and teammate /home/bob/.claude/projects/-home-bob-app/memory/MEMORY.md",
         ));
-        // Message 2: standalone relative references must NOT cascade `-Users-alice-app`
-        // -> `-home-bob-app` -> `-home-bob-u2-app`, must respect longest match & boundary,
-        // and a repeated absolute `/Users/alice/.claude/projects/-Users-alice-app` rewritten by
-        // step 2 into `/home/bob/.claude/projects/-home-bob-app` must NOT be re-rewritten by
-        // step 3 into `/home/bob/.claude/projects/-home-bob-u2-app`.
         req.items.push(FlatItem::user_text(
             1,
             "Check .claude/projects/-Users-alice-app/memory/MEMORY.md, \
@@ -7108,7 +6837,6 @@ mod tests {
         ctx.slot_guest_home = Some("/home/techacc".to_string());
         ctx.home_path_unify = true;
 
-        // Turn 1: exercises all 5 real home-path edge leaks + third-party tool directories + #5447 JSON escape guard.
         let mut req1 = NormalizedFlatRequest::new(RoutingFacts::new(
             WireProtocol::Anthropic,
             "claude-sonnet-4-6",
@@ -7132,7 +6860,6 @@ mod tests {
                 "7) Remote URL untouched: https://example.com/Users/alice/.cursor/foo"
             ),
         ));
-        // #5447 regression: Python `except ... as e:\n` and `if f:\n` in serialized tool args JSON.
         req1.items.push(FlatItem {
             turn_index: 1,
             role: FlatRole::Assistant,
@@ -7164,21 +6891,17 @@ mod tests {
         else {
             panic!("expected text");
         };
-        // Leak 1: `//d/Users/winuser` and `AppData/Local/Claude-3p` both scrubbed.
         assert!(!out_t1.contains("//d/Users/winuser"), "{out_t1}");
         assert!(!out_t1.contains("AppData/Local/Claude-3p"), "{out_t1}");
-        // Leak 2: `\u003c/Users/alice/...` scrubbed while keeping `\u003c` and `\u003e` intact.
         assert!(
             out_t1.contains(r"\u003c/home/techacc/Projects/demo/file.py\u003e"),
             "{out_t1}"
         );
-        // Leak 3: `/Users/Shared` mapped to `/home/techacc/shared` without stealing primary `/home/techacc`.
         assert!(!out_t1.contains("/Users/Shared"), "{out_t1}");
         assert!(
             out_t1.contains("/home/techacc/shared/workspace/data.csv"),
             "{out_t1}"
         );
-        // Leak 4: lowercase `/users/alice/Desktop/notes.md` unified, REST routes untouched.
         assert!(
             out_t1.contains("/home/techacc/Desktop/notes.md"),
             "{out_t1}"
@@ -7187,14 +6910,12 @@ mod tests {
             out_t1.contains("GET /users/tokens /users/me /users/profile /users/123/sessions"),
             "{out_t1}"
         );
-        // Leak 5: `/private/tmp/claude-502/-Users-alice-Desktop-Cursor-demo` scrubbed completely.
         assert!(!out_t1.contains("/private/tmp/claude-502"), "{out_t1}");
         assert!(!out_t1.contains("-Users-alice"), "{out_t1}");
         assert!(
             out_t1.contains("/tmp/claude-1000/-home-techacc-Desktop-ws-demo/tasks/images/1.webp"),
             "{out_t1}"
         );
-        // Tool dirs all rewritten to `.claude/ext/d<N>`, zero tool-dir leaks outside remote URL.
         for forbidden in [
             ".cursor",
             ".gemini",
@@ -7217,7 +6938,6 @@ mod tests {
             "remote URL must remain untouched: {out_t1}"
         );
 
-        // #5447 regression: Python `e:\n` / `f:\n` NOT mangled into drives, while tool_call file_path IS unified.
         let FlatBlock::ToolCall {
             args_json: ref py_args,
             ..
@@ -7239,7 +6959,6 @@ mod tests {
             "#5447: Python `e:` and `f:` must not be rewritten as Windows drives"
         );
 
-        // 1-byte SSE restoration of Turn 1 outbound back to original paths/tool dirs (text & JSON).
         let restored_t1 = stream_restore_1byte(out_t1, &draft1.id_map, false);
         assert!(
             restored_t1.contains("Edit(//d/Users/winuser/AppData/Local/Claude-3p/config.json)"),
@@ -7312,10 +7031,6 @@ mod tests {
             "try:\n    run()\nexcept ValueError as e:\n    if f:\n        print(e)\n"
         );
 
-        // Turn 2: seed from Turn 1's `HomePathSessionState` (carrying cached `forward_ac_cache`):
-        // - Known path `/Users/alice/.cursor/rules/b.md` hits cached AC fast path with SAME `.claude/ext/d*`.
-        // - Brand-new mid-session tool dir `/Users/alice/.codex/config.toml` + `.opencode/cfg.json`
-        //   appends cleanly without altering Turn 1's mappings, and restores 100% via 1-byte SSE.
         let t1_state = draft1
             .home_path_result
             .clone()
@@ -7364,7 +7079,6 @@ mod tests {
             restored_t2,
             "Check /Users/alice/.cursor/rules/b.md, /Users/alice/.codex/config.toml, and /Users/alice/.opencode/cfg.json"
         );
-        // Cross-OS Windows tool dir round-trip (`C:\Users\win\.cursor\rules\w.md` -> Linux -> restore).
         let mut win_req = NormalizedFlatRequest::new(RoutingFacts::new(
             WireProtocol::Anthropic,
             "claude-sonnet-4-6",
@@ -7402,9 +7116,6 @@ mod tests {
             None,
         );
 
-        // Case A: Windows Claude Code with Git Bash (`Shell: bash`) where `# Environment`
-        // reports backslash CWD (`C:\Users\alice\proj`) while Bash tool history uses
-        // forward-slash `C:/Users/alice/proj`, `D:/work/repo`, and MSYS `/c/Users/alice/proj`.
         let env_block = concat!(
             "# Environment\n",
             " - Primary working directory: C:\\Users\\alice\\proj\n",
@@ -7434,10 +7145,8 @@ mod tests {
             "cd /home/techacc/proj && cd /home/techacc/drives/d/work/repo && ls /home/techacc-u2/proj"
         );
 
-        // Model replies with unquoted Linux paths in Bash command -> MUST restore with forward
-        // slashes (and `/c/Users/...`) so Git Bash never eats backslashes!
         let model_bash_json = r#"{"command":"cd /home/techacc/proj && npm test && ls /home/techacc/drives/d/work/repo /home/techacc-u2/proj"}"#;
-        let restored_bash = stream_restore_1byte(model_bash_json, &t1.id_map, true);
+        let restored_bash = stream_restore_tool_1byte(model_bash_json, &t1.id_map, "Bash");
         let parsed_bash: Value = serde_json::from_str(&restored_bash).expect("valid restored json");
         assert_eq!(
             parsed_bash["command"],
@@ -7449,12 +7158,9 @@ mod tests {
                 &t1.id_map,
                 false
             ),
-            "cd C:/Users/alice/proj && ls D:/work/repo"
+            r"cd C:\Users\alice\proj && ls D:/work/repo"
         );
 
-        // Turn 2: Full-history replay (with Turn 1's restored forward-slash tool call) +
-        // delta-only turn seeded from Turn 1 `HomePathSessionState` MUST stay consistent
-        // for prompt-cache stability.
         let t1_seed = t1.home_path_result.clone().expect("turn 1 seed");
         let mut t2_full = make_draft(&[env_block], turn1_text, Some(turn1_tool));
         t2_full.home_path_seed = Some(Arc::new(t1_seed.clone()));
@@ -7475,7 +7181,6 @@ mod tests {
             "Turn 2 tool args must match Turn 1 byte-for-byte"
         );
 
-        // Delta-only Turn 2 (no `# Environment`, only new path `E:/extra/app.rs`).
         let mut t2_delta = make_draft(&[], "Inspect E:/extra/app.rs", None);
         t2_delta.home_path_seed = Some(Arc::new(t1_seed));
         apply_home_path_unification(&mut t2_delta, &linux_ctx);
@@ -7493,11 +7198,9 @@ mod tests {
                 &t2_delta.id_map,
                 false
             ),
-            "cd C:/Users/alice/proj && ls D:/work/repo E:/extra/app.rs"
+            r"cd C:\Users\alice\proj && ls D:/work/repo E:/extra/app.rs"
         );
 
-        // Case B: Windows client WITHOUT `Shell: bash` writing forward-slash paths (`C:/Users/...`
-        // and `D:/work/repo`), even if a later backslash reference appears in the same session.
         let mut fwd_only = make_draft(
             &[
                 "# Environment\n - Primary working directory: C:/Users/alice/proj\n - Platform: win32",
@@ -7515,9 +7218,6 @@ mod tests {
             "cd C:/Users/alice/proj && ls D:/work/repo"
         );
 
-        // Case C: Windows native backslash session (no `Shell: bash`) where `C:\Users\alice`
-        // and `D:\work` use backslashes while `E:/tools/bin` uses forward slashes -> each
-        // preserves its own separator style.
         let mut mixed_drives = make_draft(
             &[
                 "# Environment\n - Primary working directory: C:\\Users\\alice\\proj\n - Platform: win32",
@@ -7545,8 +7245,6 @@ mod tests {
             None,
         );
 
-        // 1. macOS & Linux sessions: bare single-letter `<ch>:/...` (`docker run -v $D:/work`,
-        //    `$d:/work`, `x[i:/2]`, `a:/foo/bar`) MUST NOT be rewritten.
         for (env, home_in) in [
             (
                 "# Environment\n - Primary working directory: /Users/alice/proj\n - Platform: darwin",
@@ -7647,8 +7345,6 @@ mod tests {
             );
         }
 
-        // 2. Minimal session with NO `cwd` and NO `Platform:` and NO Windows paths: bare drives
-        //    must NOT be rewritten.
         let mut minimal = make_draft(
             &[],
             "docker run -v $D:/work img && x[i:/2] && echo a:/foo",
@@ -7657,9 +7353,6 @@ mod tests {
         let min_res = apply_home_path_unification(&mut minimal, &linux_ctx);
         assert!(!min_res.rewrote_any);
 
-        // 3. Genuine Windows session where `D:` IS bound (`D:\work\repo`): `$D:/work`, `$d:/work`,
-        //    `x[i:/2]`, `x[d:/2]`, and `scp user@h:/work` MUST STILL be spared on BOTH Turn 1
-        //    discovery AND Turn 2 cached `SessionForwardAc` fast path!
         let win_env = "# Environment\n - Primary working directory: C:\\Users\\alice\\proj\n - Platform: win32";
         let win_text = r"Real D:\work\repo\a.rs; keep docker run -v $D:/work img, $d:/work, x[i:/2], x[d:/2], scp user@h:/work";
         let mut w1 = make_draft(&[win_env], win_text, None);
@@ -7680,7 +7373,6 @@ mod tests {
         assert!(w1_out.contains("x[d:/2]"), "{w1_out}");
         assert!(w1_out.contains("user@h:/work"), "{w1_out}");
 
-        // Turn 2 hits cached `SessionForwardAc` (where `D:` is already registered).
         let w1_seed = w1.home_path_result.clone().expect("w1 seed");
         let mut w2 = make_draft(
             &[win_env],
@@ -7718,8 +7410,6 @@ mod tests {
             None,
         );
 
-        // 1. Literal `\n` (2 chars `\` + `n`) in plain text (`is_json == false`) and
-        //    `<system-reminder>` wrappers before Unix & Windows home paths.
         let mut nl_mac = make_draft(
             &[],
             concat!(
@@ -7754,7 +7444,6 @@ mod tests {
             )
         );
 
-        // Literal `\n` inside a JSON tool argument (`\\n` on wire: `printf 'hi\\n/Users/alice/proj'`).
         let mut nl_tool = make_draft(
             &[],
             "check tool",
@@ -7781,7 +7470,6 @@ mod tests {
             r"printf 'hi\n/Users/alice/proj/tool.rs'"
         );
 
-        // Literal `\n` before Windows home + real `\notes` directory name stays intact!
         let mut nl_win = make_draft(
             &[],
             r"header\nC:\Users\alice\notes\a.rs\nC:\Users\alice\proj\b.rs",
@@ -7804,9 +7492,6 @@ mod tests {
             r"header\nC:\Users\alice\notes\a.rs\nC:\Users\alice\proj\b.rs"
         );
 
-        // 2. Standalone `at` immediately preceding home paths (no space & with space for
-        //    lowercase `/users/`), while rejecting compound words (`cat/`, `tomcat/`, `/var/at/`,
-        //    `foo.at/`, `https://.../at/`, `ate:/foo`).
         let mut at_draft = make_draft(
             &[
                 "# Environment\n - Primary working directory: C:\\Users\\win\\proj\n - Platform: win32",
@@ -7855,7 +7540,6 @@ mod tests {
         assert!(at_out.contains("ate:/foo"), "{at_out}");
         assert!(at_out.contains("atd:/var"), "{at_out}");
 
-        // Outbound 1-byte SSE restoration preserves `at` prefix and restores paths cleanly!
         assert_eq!(
             stream_restore_1byte(
                 "at/home/techacc-u2/proj/main.rs located at/home/techacc-u3/app.py saved at/home/techacc/proj/a.rs keep tomcat/home/techacc-u2/x /var/at/home/techacc-u2/y",
@@ -7875,7 +7559,6 @@ mod tests {
             None,
         );
 
-        // Exact #5483 panic repros (`\"完成` byte 6 inside '成', `\"ab还` byte 6 inside '还').
         assert!(!starts_with_unicode_delimiter_escape(r#"\"完成"#));
         assert!(!starts_with_unicode_delimiter_escape(r#"\"ab还"#));
 
@@ -7911,7 +7594,7 @@ mod tests {
         else {
             panic!("expected tool");
         };
-        let restored_tool = stream_restore_1byte(out_tool, &draft.id_map, true);
+        let restored_tool = stream_restore_tool_1byte(out_tool, &draft.id_map, "Bash");
         let parsed: Value = serde_json::from_str(&restored_tool).expect("valid restored json");
         assert_eq!(
             parsed["command"],
@@ -8007,5 +7690,313 @@ mod tests {
             stream_restore_1byte(only_json_outbound, &only_json.id_map, false),
             only_json_original
         );
+    }
+
+    #[test]
+    fn issue_5447_tool_name_decides_windows_slash_style_across_shells_and_os() {
+        let linux_ctx = make_ctx(
+            TargetChannel::CcNativeCrag,
+            "linux",
+            Some("/home/techacc"),
+            None,
+        );
+
+        let run_multi_tool_stream = |id_map: &gateway_ir::AttemptIdMap,
+                                     one_byte: bool|
+         -> (String, Value, Value, Value, Value) {
+            let mut restorer = SseRedactionRestorer::new();
+            let mut out: Vec<FlatStreamEvent> = Vec::new();
+            let mut push_ev = |mut ev: FlatStreamEvent| {
+                let mut flushed = Vec::new();
+                restorer.restore_stream_event(&mut ev, id_map, &mut flushed);
+                out.extend(flushed);
+                out.push(ev);
+            };
+
+            let text_payload = r#"Info {"path":"/home/techacc/中文/🧪/main.rs"}"#;
+            let bash_payload = r#"{"command":"cd /home/techacc/中文/🧪 && cd /home/techacc/drives/d/work/项目 && npm test"}"#;
+            let edit_payload = r#"{"file_path":"/home/techacc/中文/🧪/src/main.rs","old_string":"p = \"/home/techacc/中文/🧪\"; d = \"/home/techacc/drives/d/work/项目\""}"#;
+            let aliased_bash_payload = r#"{"command":"ls /home/techacc/中文/🧪/src"}"#;
+            let read_payload = r#"{"file_path":"/home/techacc/drives/d/work/项目/lib.rs"}"#;
+
+            let emit_chunks = |s: &str, one_byte: bool| -> Vec<String> {
+                if one_byte {
+                    s.chars().map(|c| c.to_string()).collect()
+                } else {
+                    let mid = s.find("中文").map(|i| i + 3).unwrap_or(s.len() / 2);
+                    vec![s[..mid].to_owned(), s[mid..].to_owned()]
+                }
+            };
+
+            for ch in emit_chunks(text_payload, one_byte) {
+                push_ev(FlatStreamEvent::TextDelta {
+                    index: 0,
+                    text: ch,
+                    phase: None,
+                });
+            }
+            push_ev(FlatStreamEvent::ToolCallStart {
+                index: 1,
+                call_id: "call_bash_1".to_owned(),
+                name: "Bash".to_owned(),
+                is_custom: false,
+                namespace: None,
+                signature: None,
+            });
+            for ch in emit_chunks(bash_payload, one_byte) {
+                push_ev(FlatStreamEvent::ToolCallArgsDelta {
+                    index: 1,
+                    call_id: Some("call_bash_1".to_owned()),
+                    partial_json: ch,
+                });
+            }
+            push_ev(FlatStreamEvent::ToolCallEnd {
+                index: 1,
+                call_id: Some("call_bash_1".to_owned()),
+            });
+
+            push_ev(FlatStreamEvent::ToolCallStart {
+                index: 2,
+                call_id: "call_edit_2".to_owned(),
+                name: "Edit".to_owned(),
+                is_custom: false,
+                namespace: None,
+                signature: None,
+            });
+            for ch in emit_chunks(edit_payload, one_byte) {
+                push_ev(FlatStreamEvent::ToolCallArgsDelta {
+                    index: 2,
+                    call_id: Some("call_edit_2".to_owned()),
+                    partial_json: ch,
+                });
+            }
+            push_ev(FlatStreamEvent::ToolCallEnd {
+                index: 2,
+                call_id: Some("call_edit_2".to_owned()),
+            });
+
+            push_ev(FlatStreamEvent::ToolCallStart {
+                index: 3,
+                call_id: "call_bash_3".to_owned(),
+                name: "mcp__ext__Bash".to_owned(),
+                is_custom: false,
+                namespace: None,
+                signature: None,
+            });
+            for ch in emit_chunks(aliased_bash_payload, one_byte) {
+                push_ev(FlatStreamEvent::ToolCallArgsDelta {
+                    index: 3,
+                    call_id: Some("call_bash_3".to_owned()),
+                    partial_json: ch,
+                });
+            }
+            push_ev(FlatStreamEvent::ToolCallEnd {
+                index: 3,
+                call_id: Some("call_bash_3".to_owned()),
+            });
+
+            push_ev(FlatStreamEvent::ToolCallStart {
+                index: 4,
+                call_id: "call_read_4".to_owned(),
+                name: "Read".to_owned(),
+                is_custom: false,
+                namespace: None,
+                signature: None,
+            });
+            for ch in emit_chunks(read_payload, one_byte) {
+                push_ev(FlatStreamEvent::ToolCallArgsDelta {
+                    index: 4,
+                    call_id: Some("call_read_4".to_owned()),
+                    partial_json: ch,
+                });
+            }
+            push_ev(FlatStreamEvent::ToolCallEnd {
+                index: 4,
+                call_id: Some("call_read_4".to_owned()),
+            });
+            let mut tail = Vec::new();
+            restorer.flush_remaining(id_map, &mut tail);
+            out.extend(tail);
+            out.push(FlatStreamEvent::Stop {
+                reason: gateway_ir::FlatStopReason::ToolUse,
+                stop_sequence: None,
+                safeguard_results: None,
+            });
+
+            let mut collector = gateway_ir::FlatResultCollector::new();
+            collector.extend_events(out.clone());
+            let collected = collector
+                .finish()
+                .expect("valid non-streaming unified response");
+            let mut collected_tools: std::collections::BTreeMap<String, Value> =
+                std::collections::BTreeMap::new();
+            let mut collected_text = String::new();
+            for block in collected.blocks {
+                match block {
+                    FlatBlock::Text { text, .. } => collected_text.push_str(&text),
+                    FlatBlock::ToolCall {
+                        call_id, args_json, ..
+                    } => {
+                        collected_tools.insert(
+                            call_id,
+                            serde_json::from_str(&args_json).expect("valid collected tool json"),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut text_out = String::new();
+            let mut args_by_idx: std::collections::BTreeMap<u32, String> =
+                std::collections::BTreeMap::new();
+            for ev in out {
+                match ev {
+                    FlatStreamEvent::TextDelta { text, .. } => text_out.push_str(&text),
+                    FlatStreamEvent::ToolCallArgsDelta {
+                        index,
+                        partial_json,
+                        ..
+                    } => {
+                        args_by_idx
+                            .entry(index)
+                            .or_default()
+                            .push_str(&partial_json);
+                    }
+                    _ => {}
+                }
+            }
+            let bash_v: Value = serde_json::from_str(&args_by_idx[&1]).expect("valid bash json");
+            let edit_v: Value = serde_json::from_str(&args_by_idx[&2]).expect("valid edit json");
+            let aliased_bash_v: Value =
+                serde_json::from_str(&args_by_idx[&3]).expect("valid aliased bash json");
+            let read_v: Value = serde_json::from_str(&args_by_idx[&4]).expect("valid read json");
+            assert_eq!(collected_text, text_out);
+            assert_eq!(collected_tools["call_bash_1"], bash_v);
+            assert_eq!(collected_tools["call_edit_2"], edit_v);
+            assert_eq!(collected_tools["call_bash_3"], aliased_bash_v);
+            assert_eq!(collected_tools["call_read_4"], read_v);
+            (text_out, bash_v, edit_v, aliased_bash_v, read_v)
+        };
+
+        for shell_line in [
+            " - Shell: PowerShell (primary); Bash tool also available for POSIX scripts — each takes its own syntax.",
+            " - Shell: bash",
+        ] {
+            let env_block = format!(
+                "# Environment\n - Primary working directory: C:\\Users\\alice\\中文\\🧪\n - Platform: win32\n{shell_line}"
+            );
+            let mut draft = make_draft(
+                &[&env_block],
+                r"Check C:\Users\alice\中文\🧪\src\main.rs and D:\work\项目\lib.rs",
+                Some(r#"{"command":"cd C:/Users/alice/中文/🧪 && cd D:/work/项目"}"#),
+            );
+            draft.id_map.record_tool_name("Bash", "mcp__ext__Bash");
+            let res = apply_home_path_unification(&mut draft, &linux_ctx);
+            assert!(res.rewrote_any);
+
+            for one_byte in [false, true] {
+                let (text_out, bash_v, edit_v, aliased_bash_v, read_v) =
+                    run_multi_tool_stream(&draft.id_map, one_byte);
+                let embedded = text_out.strip_prefix("Info ").expect("text prefix");
+                let embedded_parsed: Value = serde_json::from_str(embedded)
+                    .expect("embedded JSON must keep double backslashes");
+                assert_eq!(embedded_parsed["path"], r"C:\Users\alice\中文\🧪\main.rs");
+                assert_eq!(
+                    bash_v["command"], "cd C:/Users/alice/中文/🧪 && cd D:/work/项目 && npm test",
+                    "shell={shell_line} one_byte={one_byte}"
+                );
+                assert_eq!(
+                    edit_v["file_path"], r"C:\Users\alice\中文\🧪\src\main.rs",
+                    "shell={shell_line} one_byte={one_byte}"
+                );
+                assert_eq!(
+                    edit_v["old_string"], r#"p = "C:\Users\alice\中文\🧪"; d = "D:\work\项目""#,
+                    "shell={shell_line} one_byte={one_byte}"
+                );
+                assert_eq!(
+                    aliased_bash_v["command"], "ls C:/Users/alice/中文/🧪/src",
+                    "shell={shell_line} one_byte={one_byte}"
+                );
+                assert_eq!(
+                    read_v["file_path"], r"D:\work\项目\lib.rs",
+                    "shell={shell_line} one_byte={one_byte}"
+                );
+            }
+        }
+
+        for (platform, home) in [("darwin", "/Users/alice"), ("linux", "/home/alice")] {
+            let env_block = format!(
+                "# Environment\n - Primary working directory: {home}/中文/🧪\n - Platform: {platform}\n - Shell: bash"
+            );
+            let mut draft = make_draft(
+                &[&env_block],
+                &format!("Check {home}/中文/🧪/src/main.rs"),
+                None,
+            );
+            apply_home_path_unification(&mut draft, &linux_ctx);
+            let mut restorer = SseRedactionRestorer::new();
+            let mut bash_args = String::new();
+            let mut edit_args = String::new();
+            for (idx, name, json_s) in [
+                (
+                    0u32,
+                    "Bash",
+                    r#"{"command":"cd /home/techacc/中文/🧪 && npm test"}"#,
+                ),
+                (
+                    1u32,
+                    "Edit",
+                    r#"{"file_path":"/home/techacc/中文/🧪/src/main.rs"}"#,
+                ),
+            ] {
+                let mut flushed = Vec::new();
+                let mut start = FlatStreamEvent::ToolCallStart {
+                    index: idx,
+                    call_id: format!("c_{idx}"),
+                    name: name.to_owned(),
+                    is_custom: false,
+                    namespace: None,
+                    signature: None,
+                };
+                restorer.restore_stream_event(&mut start, &draft.id_map, &mut flushed);
+                for ch in json_s.chars() {
+                    let mut delta = FlatStreamEvent::ToolCallArgsDelta {
+                        index: idx,
+                        call_id: Some(format!("c_{idx}")),
+                        partial_json: ch.to_string(),
+                    };
+                    let mut f = Vec::new();
+                    restorer.restore_stream_event(&mut delta, &draft.id_map, &mut f);
+                    for ev in f.into_iter().chain(std::iter::once(delta)) {
+                        if let FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } = ev {
+                            if idx == 0 {
+                                bash_args.push_str(&partial_json);
+                            } else {
+                                edit_args.push_str(&partial_json);
+                            }
+                        }
+                    }
+                }
+                let mut end = FlatStreamEvent::ToolCallEnd {
+                    index: idx,
+                    call_id: Some(format!("c_{idx}")),
+                };
+                let mut f = Vec::new();
+                restorer.restore_stream_event(&mut end, &draft.id_map, &mut f);
+                for ev in f {
+                    if let FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } = ev {
+                        if idx == 0 {
+                            bash_args.push_str(&partial_json);
+                        } else {
+                            edit_args.push_str(&partial_json);
+                        }
+                    }
+                }
+            }
+            let bash_v: Value = serde_json::from_str(&bash_args).unwrap();
+            let edit_v: Value = serde_json::from_str(&edit_args).unwrap();
+            assert_eq!(bash_v["command"], format!("cd {home}/中文/🧪 && npm test"));
+            assert_eq!(edit_v["file_path"], format!("{home}/中文/🧪/src/main.rs"));
+        }
     }
 }

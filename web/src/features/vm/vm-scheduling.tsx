@@ -103,7 +103,6 @@ function shortSession(id: string) {
   return `${id.slice(0, 8)}…${id.slice(-4)}`
 }
 
-/** Sessions actually holding a slot on this VM, including sticky holds with no live request. */
 function SeatSessionList({ sessions }: { sessions: Vm['seat_sessions'] }) {
   const rows = Array.isArray(sessions) ? [...sessions] : []
   if (!rows.length) return null
@@ -168,10 +167,6 @@ function Tile({
   )
 }
 
-/**
- * VM 内的「调度」块：会话占位、同时请求数、RPM、调度优先级与配额闸的生效值；
- * 当前实例覆盖的项高亮，悬停看全局值，一个弹窗改全部。
- */
 export function VmSchedulingBlock({
   vm,
   conc,
@@ -564,7 +559,6 @@ function KnobRow({
 export function VmSchedulingEditor({ vm }: { vm: Vm }) {
   const qc = useQueryClient()
   const [open, setOpen] = useState(false)
-  // 打开时的设置。保存只提交相对它改过的项，开着期间别处的改动不会被写回旧值。
   const [base, setBase] = useState(vm)
   const [draft, setDraft] = useState(() => draftOf(vm))
   const codex = isCodexVm(vm)
@@ -615,7 +609,6 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
       toast.error('WS 预热数必须是 0 到 128 的整数')
       return
     }
-    // 退格清掉一段时 <input type=time> 给出 ''；草稿留空，到这里再拦。
     if (
       draft.hours.own &&
       !(HHMM.test(draft.hours.start) && HHMM.test(draft.hours.end))

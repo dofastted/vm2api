@@ -5,8 +5,7 @@ import { onboardingQueryOptions } from '@/features/welcome/queries'
 
 export const Route = createFileRoute('/_authenticated/')({
   beforeLoad: async ({ context }) => {
-    // The router can still reach this hook after the layout redirect; a sessionless
-    // fetch would 401 and the global handler would bounce to the sign-in page.
+    // Guard: router can still run this hook after layout redirect; sessionless fetch would 401.
     if (!hasSession()) throw redirect({ to: '/welcome' })
     let needsWelcome = false
     try {

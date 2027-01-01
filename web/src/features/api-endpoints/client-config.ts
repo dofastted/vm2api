@@ -7,7 +7,6 @@ export type ClientConfig = {
   code: string
 }
 
-/** 各客户端照抄就能用的配置。`secret` 为空时用占位。 */
 export function clientConfigs(input: {
   protocol: Protocol
   gateway: string

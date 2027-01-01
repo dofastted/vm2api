@@ -945,6 +945,20 @@ pub fn merge_anthropic_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
     core::normalize_anthropic_routing(Some(&Value::Object(next)))
 }
 
+pub fn merge_context_limit_routing(prev: Js<'_>, legacy_anthropic: Js<'_>, patch: Js<'_>) -> Value {
+    let base = core::normalize_context_limit_config(prev, legacy_anthropic);
+    let Some(pm) = plain_object(patch) else {
+        return base;
+    };
+    let mut next = spread(Some(&base));
+    for k in ["action", "threshold_tokens"] {
+        if let Some(v) = pm.get(k) {
+            set(&mut next, k, v.clone());
+        }
+    }
+    core::normalize_context_limit_config(Some(&Value::Object(next)), legacy_anthropic)
+}
+
 // ------------------------------------------------------------------------------ health probe
 
 fn model_key(platform: &str, raw: &str) -> String {
@@ -1067,6 +1081,7 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
         "exhaustion_guard",
         "exhaustion_guard_new_session",
         "exhaustion_guard_stop",
+        "gate_overshoot",
     ] {
         data["quota"][field] = anthropic["quota"][field].clone();
     }
@@ -1101,6 +1116,10 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
         gateway_sanitize::anthropic::AnthropicSanitizerConfig::from_routing_json(routing);
     data["anthropic"] =
         vm2_core::routing::normalize::normalize_anthropic_routing(routing.get("anthropic"));
+    data["context_limit"] = vm2_core::routing::normalize::normalize_context_limit_config(
+        routing.get("context_limit"),
+        routing.get("anthropic"),
+    );
     let mut tsp_proj = serde_json::Map::new();
     tsp_proj.insert(
         "enabled".to_owned(),

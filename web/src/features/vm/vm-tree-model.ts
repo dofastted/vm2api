@@ -6,7 +6,6 @@ import { groupSlots, type SlotGroup } from './vm-brief-model'
 import { PLATFORM_LABELS, VM_PLATFORMS } from './vm-platform'
 import { moveCol } from './vm-table-columns'
 
-/** 列表页的两套主题：默认的列表，和按机器、厂牌或分组池展开的方格树。 */
 export const VM_THEMES = [
   ['list', '列表'],
   ['tree', '方格树'],
@@ -29,17 +28,12 @@ export function visibleTreeGroup(
   return preferred
 }
 
-/** 主题和方格树的个人偏好，刷新、新开标签页都沿用。 */
 export type TreePrefs = {
   theme: VmTheme
   groupBy: TreeGroupBy
-  /** 用自己拖出来的顺序，不按工具栏的排序。 */
   manual: boolean
-  /** 拖出来的方格顺序（槽位 ID）。换成别的排序也留着，随时能切回来。 */
   order: string[]
-  /** 拖出来的分支顺序。 */
   branches: string[]
-  /** 收起的分支和状态组。 */
   collapsed: string[]
 }
 
@@ -55,7 +49,6 @@ const strings = (raw: unknown): string[] =>
     ? [...new Set(raw.filter((v): v is string => typeof v === 'string'))]
     : []
 
-/** 逐项校验，读不懂的那一项按默认值算。 */
 export function parseTreePrefs(raw: string | null): TreePrefs {
   let o: Record<string, unknown> = {}
   try {
@@ -63,7 +56,7 @@ export function parseTreePrefs(raw: string | null): TreePrefs {
     if (parsed && typeof parsed === 'object')
       o = parsed as Record<string, unknown>
   } catch {
-    // 存坏了就从默认值开始
+    // ignore
   }
   const order = strings(o.order)
   return {
@@ -84,7 +77,6 @@ export function useTreePrefs() {
       return parseTreePrefs(null)
     }
   })
-  // 重画之前连着改几次，每次都要接着上一次的结果改。
   const latest = useRef(prefs)
   const patch = (
     next: Partial<TreePrefs> | ((prev: TreePrefs) => Partial<TreePrefs>)
@@ -99,7 +91,7 @@ export function useTreePrefs() {
     try {
       localStorage.setItem(prefsKey(), JSON.stringify(merged))
     } catch {
-      // 隐私模式写不进去，只在本次打开期间有效
+      // ignore
     }
   }
   return [prefs, patch] as const
@@ -108,13 +100,11 @@ export function useTreePrefs() {
 export type TreeBranch = {
   key: string
   label: string
-  /** 机器 ID 或分组池状态。 */
   hint: string | null
   vms: Vm[]
   groups: SlotGroup[]
 }
 
-/** 多池账号有多个详情按钮。优先回到点击处，原按钮已卸载时才找首个可见副本。 */
 export function rememberTreeTrigger(button: HTMLElement | null) {
   document.querySelector('[data-vm-origin]')?.removeAttribute('data-vm-origin')
   button?.setAttribute('data-vm-origin', '')
@@ -128,7 +118,6 @@ export function vmOpenButton(id: string) {
   )
 }
 
-/** 状态组的键，收起和拖动范围都用它。 */
 export const groupKey = (branch: TreeBranch, group: SlotGroup) =>
   `${branch.key}/${group.state}`
 
@@ -136,7 +125,6 @@ function branchesOf(vm: Vm, by: TreeGroupBy) {
   if (by === 'pool') {
     if (!vm.pools?.length)
       return [{ key: 'pool:', label: '未分组', hint: null }]
-    // 同一账号可加入多个池；按池 ID 去重，不按可能重名的显示名合并。
     const pools = new Map(vm.pools.map((pool) => [pool.id, pool]))
     return [...pools.values()].map((pool) => ({
       key: `pool:${pool.id}`,
@@ -161,7 +149,6 @@ function branchesOf(vm: Vm, by: TreeGroupBy) {
   ]
 }
 
-/** 按存下的顺序排；没存过的排在后面，保持原来的先后。 */
 function byStored<T>(
   items: T[],
   key: (item: T) => string,
@@ -173,10 +160,6 @@ function byStored<T>(
   return [...items].sort((a, b) => rank(a) - rank(b))
 }
 
-/**
- * 分支（机器、厂牌或分组池）→ 状态 → 方格。`vms` 已经筛选、排序好；状态组的先后和简明列表
- * 一致。拖动只改同一状态组里的先后：状态由后端决定，不能拖过去。
- */
 export function buildTree(
   vms: Vm[],
   {
@@ -213,7 +196,6 @@ export function buildTree(
   }))
 }
 
-/** 按已去重的池分支计数，不受折叠影响；手机全景图的非命中方格仍要显示归属。 */
 export function poolMembershipStats(
   tree: readonly TreeBranch[],
   hits?: ReadonlySet<string>
@@ -238,7 +220,6 @@ export function poolMembershipStats(
   return { members, unique, shared, names }
 }
 
-/** 屏幕上从上到下的槽位顺序；传了 `collapsed` 就跳过收起来的。 */
 export function treeIds(
   tree: readonly TreeBranch[],
   collapsed: readonly string[] = []
@@ -252,7 +233,6 @@ export function treeIds(
             : group.vms.map((vm) => vm.id)
         )
   )
-  // 同一账号只参与一次抽屉导航和手动排序，以第一个未折叠的位置为准。
   return [...new Set(ids)]
 }
 
@@ -263,10 +243,6 @@ export type TreeMove = {
   side: 'before' | 'after'
 }
 
-/**
- * 拖完之后要存的偏好。`all` 是没筛选过的整棵树：筛选着拖，看不见的槽也不会丢位置；
- * 暂时没加载出来的（如 Google 清单读取失败）接在后面，相互的先后还在。
- */
 export function applyTreeMove(
   all: readonly TreeBranch[],
   prefs: TreePrefs,

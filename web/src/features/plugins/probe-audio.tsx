@@ -36,7 +36,6 @@ function readBase64(file: File): Promise<string> {
   })
 }
 
-/** Fetches the clip only once someone asks to hear it. */
 function Listen({
   pluginId,
   kind,

@@ -576,7 +576,7 @@ export function SeedPolicyCard({
               setAskSave(false)
               setLocked(true)
             } catch {
-              // The mutation owner reports the error; preserve this editable draft.
+              // ignore
             }
           }}
         />

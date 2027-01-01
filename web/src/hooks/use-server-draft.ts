@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { resyncDraft } from './server-draft'
 
-/** `toDraft` 和 `differs` 须是稳定引用（模块级函数）。 */
 export function useServerDraft<S, D>(
   data: S | undefined,
   toDraft: (data: S) => D,

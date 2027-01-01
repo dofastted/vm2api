@@ -1,6 +1,3 @@
-//! `hasCredentialPresence(claude)` (vm2-oauth `monitor.rs`), the credential presence check the 238
-//! node gate reads. Pure over the slot record's `claude` block.
-
 use serde_json::Value;
 
 fn truthy(v: Option<&Value>) -> bool {
@@ -13,7 +10,6 @@ fn truthy(v: Option<&Value>) -> bool {
     }
 }
 
-/// `a || b || …`: the first truthy value, else the last one.
 fn or<'a>(values: &[Option<&'a Value>]) -> Option<&'a Value> {
     let mut last = None;
     for v in values {
@@ -51,7 +47,6 @@ fn has_access_presence(claude: Option<&Value>) -> bool {
     ]))
 }
 
-/// `hasCredentialPresence(claude)`.
 pub fn has_credential_presence(claude: Option<&Value>) -> bool {
     has_access_presence(claude) || has_refresh_presence(claude)
 }

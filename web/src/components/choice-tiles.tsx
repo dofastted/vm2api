@@ -7,15 +7,10 @@ export type Choice<T extends string> = {
   value: T
   title: ReactNode
   detail?: ReactNode
-  /** 右上角的附注（数量、标签）；选中标记会占同一位置，所以只放短内容。 */
   aside?: ReactNode
   disabled?: boolean
 }
 
-/**
- * 互斥选项的可读版：每个选项带一句结果说明。选中态走冷蓝选择轴
- * （--select-*），青绿只留给提交动作。键盘与读屏走 Radix RadioGroup。
- */
 export function ChoiceTiles<T extends string>({
   value,
   onChange,
@@ -29,7 +24,6 @@ export function ChoiceTiles<T extends string>({
   choices: Choice<T>[]
   label: string
   className?: string
-  /** grid：并排卡片；list：整行，适合条目信息较多的选择（如现有空槽）。 */
   layout?: 'grid' | 'list'
 }) {
   return (
@@ -84,7 +78,6 @@ export function ChoiceTiles<T extends string>({
 }
 ChoiceTiles.settingRowControl = false
 
-/** 紧凑的分段选择（一排短值，如内存档位）。与 ChoiceTiles 同一套选中语言。 */
 export function Segmented<T extends string>({
   value,
   onChange,
@@ -99,7 +92,6 @@ export function Segmented<T extends string>({
   options: { value: T; label: ReactNode }[]
   label: string
   className?: string
-  /** 追加到每个选项上，例如窄屏 44px 触控高度。 */
   itemClassName?: string
   disabled?: boolean
 }) {

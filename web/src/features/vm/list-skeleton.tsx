@@ -1,6 +1,5 @@
 import { Skeleton } from '@/components/ui/skeleton'
 
-/** 对应：平台分段 → 三段态势 → 工具栏 → 一组槽位。 */
 export function VmListSkeleton() {
   return (
     <div>

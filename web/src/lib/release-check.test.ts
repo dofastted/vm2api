@@ -13,7 +13,6 @@ describe('release-check', () => {
     expect(hasNewerRelease('1.4.109', latest, null)).toBe(true)
     expect(hasNewerRelease('1.4.110', latest, null)).toBe(false)
     expect(hasNewerRelease('1.4.109', latest, '1.4.110')).toBe(false)
-    // 关闭的是旧版本提示，再出更新的版本仍要提示
     expect(hasNewerRelease('1.4.109', latest, '1.4.109')).toBe(true)
     expect(hasNewerRelease(undefined, latest, null)).toBe(false)
   })

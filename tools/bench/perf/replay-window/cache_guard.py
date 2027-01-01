@@ -35,8 +35,6 @@ def observe(cargo, proc=Path("/proc")):
 
 def paths(observed, home=Path.home()):
     baseline = home / ".cargo" / LOCK
-    # The verification runner creates a private home per checkout. Re-scan at
-    # admission because a checkout can appear after the initial idle probe.
     candidates = set(observed) | set((home / "build").glob("*/.git/verify-cargo/" + LOCK))
     return [baseline] + sorted(p for p in candidates if p != baseline and p.exists())
 
@@ -126,5 +124,4 @@ def stop_if_contaminated(row, root):
             with target.open("x") as f:
                 json.dump(row, f)
         except FileExistsError:
-            # The memory guard may already have stopped the same sender.
             continue

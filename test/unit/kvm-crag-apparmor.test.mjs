@@ -11,7 +11,6 @@ const dropinPath = '/etc/systemd/system/kin-kernel.service.d/50-vm2api-crag-user
 const runtimeDropinPath = '/etc/systemd/system/kin-kernel.service.d/40-vm2api-guest-runtime.conf'
 const slotEnvPath = '/run/kin-guest/slot.env'
 const currentUnit = '[Service]\nUser=kincli\n'
-// Unit shipped by guest images before v1.4.133: stopping the kernel removed /run/kin-guest.
 const oldUnit =
   '[Service]\nUser=kincli\nRuntimeDirectory=kin-guest\nRuntimeDirectoryMode=0770\nEnvironmentFile=-/run/kin-guest/slot.env\n'
 const restrictionPath = '/proc/sys/kernel/apparmor_restrict_unprivileged_userns'
@@ -82,7 +81,6 @@ else:
   const clearCalls = () => fs.rmSync(file('/calls.jsonl'), { force: true })
   const run = ({ restart = false, env = {}, uid = 0, extraArgs = [] } = {}) => {
     const command = kvmCragAppArmorCommand({ restart })
-    // Tests stay inside a temporary root while exercising the production script and argv.
     command[2] = `import os\nos.geteuid = lambda: ${uid}\n${command[2]}`
     return spawnSync(command[0], [...command.slice(1), ...extraArgs], {
       env: { ...process.env, KIN_CRAG_APPARMOR_ROOT: root, PATH: file('/bin'), ...env },
@@ -428,7 +426,6 @@ unixTest('CRAG v2 mounts guest tmpfs over its work directory before the kernel r
   const dropin = fx.read(workDropinPath)
   assert.ok(dropin.startsWith(marker))
   const line = dropin.split('\n').find((entry) => entry.startsWith('ExecStartPre='))
-  // "-+": runs as root despite User=kincli, and a failed mount never keeps the kernel down.
   assert.match(line, /^ExecStartPre=-\+\/bin\/sh -c '/)
   assert.match(line, /\[ ! -L \/run\/kin\/work \] && \{ mountpoint -q \/run\/kin\/work \|\| /)
   assert.match(
@@ -439,7 +436,6 @@ unixTest('CRAG v2 mounts guest tmpfs over its work directory before the kernel r
   const inner = line.replace(/^ExecStartPre=-\+\/bin\/sh -c '/, '').replace(/'$/, '')
   const syntax = spawnSync('sh', ['-n', '-c', inner], { encoding: 'utf8' })
   assert.equal(syntax.status, 0, syntax.stderr)
-  // Symlink at /run/kin/work must be refused before mountpoint/mkdir/mount run.
   const target = fx.file('/symlink-target')
   fs.mkdirSync(target, { recursive: true })
   const workLink = fx.file('/run/kin/work')
@@ -455,7 +451,6 @@ unixTest('CRAG v2 mounts guest tmpfs over its work directory before the kernel r
   })
   assert.notEqual(refused.status, 0)
   assert.equal(fx.exists('/work-hook-calls.log'), false)
-  // Non-symlink path creates /run/kin/work and sets ownership atomically via mount options.
   fs.unlinkSync(workLink)
   fx.write('/work-bin/mountpoint', '#!/bin/sh\nexit 1\n', 0o755)
   fx.write(
@@ -549,7 +544,6 @@ function transcriptStubs(fx) {
   const log = fx.file('/transcript-hook-calls.log')
   fx.write('/transcript-bin/mountpoint', '#!/bin/sh\nexit 1\n', 0o755)
   fx.write('/transcript-bin/mount', `#!/bin/sh\necho "mount $*" >> '${log}'\nexit 0\n`, 0o755)
-  // install -d … <dir>: record the call and create the directory without needing a kincli account.
   fx.write(
     '/transcript-bin/install',
     `#!/bin/sh\necho "install $*" >> '${log}'\nfor last; do :; done\nmkdir -p "$last"\n`,
@@ -579,7 +573,6 @@ unixTest('CRAG v2 also mounts guest tmpfs over the CLI resume transcripts before
   assert.ok(dropin.startsWith(marker))
   assert.equal(fs.statSync(fx.file(transcriptDropinPath)).mode & 0o777, 0o644)
   const inner = transcriptHook(fx)
-  // systemd expands ${NAME} inside ExecStartPre; the hook must only use literal paths and $(…) substitutions.
   assert.doesNotMatch(inner, /\$\{/)
   assert.doesNotMatch(inner, /\bchown\b/)
   assert.match(
@@ -601,20 +594,17 @@ unixTest(
     const home = fx.file('/home/kincli')
     const rewritten = transcriptHook(fx).replaceAll('/home/kincli', home)
     const hook = transcriptStubs(fx)
-    // ~/.claude as a symlink: nothing runs.
     const target = fx.file('/elsewhere')
     fs.mkdirSync(target, { recursive: true })
     fs.mkdirSync(home, { recursive: true })
     fs.symlinkSync(target, path.join(home, '.claude'))
     assert.notEqual(hook.run(rewritten).status, 0)
     assert.deepEqual(hook.calls(), [])
-    // ~/.claude/projects as a symlink: nothing runs either.
     fs.unlinkSync(path.join(home, '.claude'))
     fs.mkdirSync(path.join(home, '.claude'))
     fs.symlinkSync(target, path.join(home, '.claude', 'projects'))
     assert.notEqual(hook.run(rewritten).status, 0)
     assert.deepEqual(hook.calls(), [])
-    // Existing ~/.claude (holds the credentials): left as is, only the missing projects directory is created.
     fs.unlinkSync(path.join(home, '.claude', 'projects'))
     const mounted = hook.run(rewritten)
     assert.equal(mounted.status, 0, mounted.stderr)
@@ -622,7 +612,6 @@ unixTest(
       `install -d -m 0700 -o kincli -g kincli ${home}/.claude/projects`,
       `mount -t tmpfs -o mode=0700,uid=1001,gid=1002,size=512m,nosuid,nodev vm2api-crag-transcripts ${home}/.claude/projects`,
     ])
-    // Fresh home: both directories are created before the mount.
     fs.rmSync(path.join(home, '.claude'), { recursive: true })
     fs.unlinkSync(fx.file('/transcript-hook-calls.log'))
     assert.equal(hook.run(rewritten).status, 0)
@@ -681,7 +670,6 @@ unixTest(
     assert.equal(successful(fx.run({ restart: true })).guest_9p_cache, 'upgraded-next-boot')
     assert.equal(fx.read(guestSetupPath), guestSetup('none'))
     assert.equal(fs.statSync(fx.file(guestSetupPath)).mode & 0o777, 0o755)
-    // Only the two home mounts change; kinpayload keeps cache=loose.
     assert.match(fx.read(guestSetupPath), /mount_9p kinpayload \/opt\/kin-payload loose/)
     assert.equal(successful(fx.run()).guest_9p_cache, 'current')
   },

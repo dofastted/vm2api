@@ -2,7 +2,6 @@ import { lazy, Suspense, useRef, useState, type RefObject } from 'react'
 import { Button } from '@/components/ui/button'
 
 const loadPanel = () => import('./gemini-redeem-panel')
-// 点开兑换入口才下载表单；静态渲染没有「点开」，直接同步输出。
 const Panel = import.meta.env.SSR
   ? (await loadPanel()).default
   : lazy(loadPanel)
@@ -21,7 +20,6 @@ export function GeminiRedeemDialog({
   onRedeemed: () => void
 }) {
   const [open, setOpen] = useState(false)
-  // 打开过就留在树上，关闭动画和焦点归还照常。
   const [opened, setOpened] = useState(false)
   const trigger = useRef<HTMLButtonElement>(null)
   return (

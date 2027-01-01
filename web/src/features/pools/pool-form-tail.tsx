@@ -424,10 +424,11 @@ export function PoolFormTail({
               const nextBusy =
                 policy === 'spill_immediately'
                   ? 0
-                  : parseClampedInt(
-                      numTexts.session_busy_wait_ms,
-                      [0, 30000, 3000]
-                    ) || 3000
+                  : parseClampedInt(numTexts.session_busy_wait_ms, [
+                      0,
+                      30000,
+                      POOL_LOCKED_DEFAULTS.session_busy_wait_ms,
+                    ]) || POOL_LOCKED_DEFAULTS.session_busy_wait_ms
               setNumTexts((prev) => ({
                 ...prev,
                 session_busy_wait_ms: String(nextBusy),

@@ -377,7 +377,6 @@ describe('keys page with another view', () => {
     const view = seen as unknown as KeysView
     expect(view.isAdmin).toBe(true)
     expect(view.shown.map((item) => item.name)).toEqual(['Tenant Key'])
-    // 停用要先确认，不能直接发请求。
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
     view.actionsFor(view.shown[0]).onToggle(null)

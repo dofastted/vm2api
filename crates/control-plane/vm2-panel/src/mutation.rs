@@ -1,11 +1,3 @@
-//! Post-mutation hooks run after every successful panel write (`handlePanel`, panel-routes.mjs:12209-12226).
-//!
-//! Ports of the closures in `src/lib/admin/panel-routes.mjs`:
-//! `shouldSyncSchedulerOnMutation` :2428, `isReadOnlyPanelPost` :2446 and the decision part of
-//! `invalidateCachesForPanelMutation` :2472-2640. The decision is returned as a [`MutationPlan`];
-//! executing it (cache invalidation, scheduler sync) belongs to the service layer behind
-//! [`crate::services::MutationObserver`].
-
 use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
@@ -18,7 +10,6 @@ fn is_read_method(method: &str) -> bool {
     matches!(method, "GET" | "HEAD" | "OPTIONS")
 }
 
-/// `shouldSyncSchedulerOnMutation(method, pathname)`.
 pub fn should_sync_scheduler(method: &str, pathname: &str) -> bool {
     if is_read_method(method) || pathname == KEY_SCOPE_PREVIEW {
         return false;
@@ -49,7 +40,6 @@ static RO_VM_TICKETS: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
-/// `isReadOnlyPanelPost(method, pathname)`.
 pub fn is_read_only_panel_post(method: &str, pathname: &str) -> bool {
     if method != "POST" {
         return false;
@@ -92,7 +82,6 @@ pub enum NamesScope {
     Table(&'static str),
 }
 
-/// What `invalidateCachesForPanelMutation` would invalidate, in Node's call order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MutationPlan {
     pub tables: Vec<&'static str>,
@@ -102,13 +91,11 @@ pub struct MutationPlan {
     pub clear_groups: bool,
     pub clear_pool_access: bool,
     pub risk_ban: Option<RiskBanScope>,
-    /// `invalidateVmOwner(id)` (decoded path id).
     pub vm_owner: Option<String>,
     pub names: Option<NamesScope>,
 }
 
 impl MutationPlan {
-    /// The cache calls Node makes, in order (golden comparison form).
     pub fn calls(&self) -> Vec<Value> {
         let mut out = vec![json!([
             "notifyDbTablesMutated",
@@ -153,15 +140,11 @@ impl MutationPlan {
         out
     }
 
-    /// The cache keys / prefixes [`MutationPlan::calls`] drop, as real cache-key prefixes
-    /// (`table_prefixes` for the tables, `dash:<alias>:` for the namespaces, the entity / billing /
-    /// risk domains of the `clear_*` flags), sorted and de-duplicated.
     pub fn invalidation(&self) -> Invalidation {
         use vm2_store::cache as c;
         let mut prefixes = c::table_prefixes(&self.tables);
         let mut namespaces = self.namespaces.clone();
         if self.clear_billing {
-            // `billing.invalidateAll()` + `requestLog.invalidateBillingCache()` namespaces.
             prefixes.extend(
                 [c::BILLING_BALANCE_PREFIX, c::BILLING_RATE_LIMIT_PREFIX].map(String::from),
             );
@@ -227,10 +210,7 @@ static VM_SEGMENT: LazyLock<Regex> =
 static BACKUP_RESTORE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/api/panel/backups/[^/]+/restore$").unwrap());
 
-/// Decision of `invalidateCachesForPanelMutation(method, pathname)`.
-///
-/// `Ok(None)`: nothing to do (reads, read-only POSTs, pool/scheduler routes).
-/// `Err(())`: Node throws (`decodeURIComponent` on a malformed vm id) and does nothing.
+/// `Err(())` indicates a malformed percent-encoded vm id (no invalidation run).
 #[allow(clippy::result_unit_err)]
 pub fn mutation_plan(method: &str, pathname: &str) -> Result<Option<MutationPlan>, ()> {
     if is_read_method(method) || is_read_only_panel_post(method, pathname) {
@@ -285,6 +265,13 @@ pub fn mutation_plan(method: &str, pathname: &str) -> Result<Option<MutationPlan
     } else if pathname == "/api/panel/proxies" || starts("/api/panel/proxies/") {
         p.tables = vec!["proxies", "settings"];
         p.namespaces = vec!["panel"];
+    } else if pathname == "/api/panel/quota-reconciliation" {
+        p.tables = vec![
+            "api_keys",
+            "request_quota_holds",
+            "request_quota_reconciliation",
+        ];
+        p.namespaces = vec!["panel", "stats"];
     } else if pathname == "/api/panel/api-keys" || starts("/api/panel/api-keys/") {
         p.tables = vec!["api_keys", "api_key_pool_bindings"];
         p.namespaces = vec!["panel", "stats", "filter-options"];

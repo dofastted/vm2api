@@ -1,6 +1,8 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { ApiDemo } from './api-demo'
+import { WelcomeChecklist } from './checklist'
 import { WelcomeClientSnippets } from './client-snippets'
 import { WelcomeModuleGuide } from './module-guide'
 
@@ -51,5 +53,37 @@ describe('API module guide', () => {
     expect(snippetsHtml).toContain('role="region"')
     expect(snippetsHtml).toContain('tabindex="0"')
     expect(snippetsHtml).toContain('（新窗口打开）')
+  })
+
+  it('offers a direct jump to client snippets on the unfinished first_request checklist step', () => {
+    const qc = new QueryClient()
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <WelcomeChecklist
+          views={null}
+          payload={{
+            user: 'admin',
+            role: 'admin',
+            status: 'pending',
+            updated_at: null,
+            needs_welcome: true,
+            base_url: 'https://gateway.example.com',
+            profile: null,
+            guide_used: false,
+            done_count: 5,
+            total: 6,
+            steps: [
+              { id: 'admin_password', done: true },
+              { id: 'egress', done: true },
+              { id: 'slot_account', done: true },
+              { id: 'schedulable', done: true },
+              { id: 'api_key', done: true },
+              { id: 'first_request', done: false },
+            ],
+          }}
+        />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('查看接入命令')
   })
 })

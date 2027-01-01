@@ -11,10 +11,6 @@ import {
 import { geminiResource } from '@/features/import/gemini-operations'
 import { firstRecoverFailure, type RecoverReport } from './vm-recovery-types'
 
-/**
- * 「清冷却」一个按钮收口：清运行时冷却；熔断未关闭时一并重置熔断。
- * 操作员不需要分辨槽位是在冷却还是在熔断。
- */
 export async function clearVmRestriction(
   vm: Vm,
   opts?: { clearBan?: boolean }
@@ -47,7 +43,6 @@ export async function clearVmRestriction(
   }
 }
 
-/** 冷却、熔断或受限状态未关闭时返回原因文案；无可恢复的限制返回 null。 */
 export function restrictionTitle(vm: Vm): string | null {
   if (vmCircuit(vm)) return vmCircuitTitle(vm)
   if (vmCooldown(vm)) return vmCooldownTitle(vm)
@@ -63,7 +58,6 @@ export function restrictionTitle(vm: Vm): string | null {
   return null
 }
 
-/** 单台「解除受限 / 清冷却」确认框与成功提示的文案；降智受限时讲清解除后果。 */
 export function recoverCopy(vm: Vm): {
   title: string
   desc: string

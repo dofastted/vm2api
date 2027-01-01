@@ -17,12 +17,6 @@ import {
 } from '@/components/ui/popover'
 import { proxyLabel } from './proxy-sort'
 
-/**
- * 给一条代理挑槽位。选中即绑定 —— 挑选本身就是明确动作，不再要求二次点「绑定」。
- *
- * 候选分两组：没接任何代理的槽位排前面（有凭证的会 fail closed，最需要处理）；
- * 已接别的代理的放后面并标出来源，选中等于从那条换绑过来。
- */
 export function ProxyBindPicker({
   vms,
   boundHere,
@@ -33,14 +27,10 @@ export function ProxyBindPicker({
   onBind,
 }: {
   vms: Vm[]
-  /** 已绑在这条代理上的槽位，不进候选。 */
   boundHere: string[]
-  /** 槽位 → 当前所在代理。 */
   ownerOf: Map<string, VmProxySnap>
-  /** 剩余可绑槽位数。 */
   free: number
   disabled: boolean
-  /** 表格行内用：只留「+ 空 n」。 */
   compact?: boolean
   onBind: (vmId: string) => void
 }) {

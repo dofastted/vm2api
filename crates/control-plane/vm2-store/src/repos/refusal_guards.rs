@@ -1,10 +1,4 @@
-//! `refusal_guards`: remembered refusal fingerprints + user-text MinHash signatures. Port of
-//! `src/lib/db/repos/refusal-guards-repo.mjs`.
-//!
-//! Lookups (`get`, `nearest`) are served from an in-process snapshot of all active rows,
-//! reloaded at most every 60 s and dropped on any `risk:guards:` invalidation (local or NOTIFY).
-//! Writes are single atomic statements; `remember` returns the row as stored (`RETURNING *`)
-//! and patches the warm snapshot under its lock instead of forcing a reload.
+//! Reads use an in-process 60s snapshot invalidated by `risk:guards:`; writes patch the warm snapshot under lock.
 
 use crate::Store;
 use crate::error::Result;
@@ -53,7 +47,6 @@ impl GuardRecord {
     }
 }
 
-/// `nearest()` hit: the record plus its similarity score.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GuardMatch {
     #[serde(flatten)]
@@ -67,7 +60,6 @@ struct Snapshot {
     signatures: Vec<(String, Vec<u32>, Option<i64>)>,
 }
 
-/// Shared snapshot slot (one per store); cleared by invalidation listeners.
 #[derive(Default)]
 pub struct GuardSnapshotCell {
     snap: Mutex<Option<Arc<Mutex<Snapshot>>>>,
@@ -83,7 +75,6 @@ fn expired(exp: Option<i64>, now: i64) -> bool {
     exp.is_some_and(|e| e <= now)
 }
 
-/// Arguments of `remember`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RememberInput {
     pub fingerprint: String,
@@ -108,7 +99,6 @@ impl RefusalGuardsRepo {
         &self.store.inner.guards
     }
 
-    /// Current snapshot, reloading when missing or older than 60 s.
     async fn snapshot(&self, now: i64) -> Result<Arc<Mutex<Snapshot>>> {
         if let Some(s) = self.cell().snap.lock().clone() {
             if now - s.lock().loaded_at < SNAPSHOT_TTL_MS {
@@ -148,7 +138,6 @@ impl RefusalGuardsRepo {
         Ok(snap)
     }
 
-    /// Exact fingerprint lookup from the snapshot; an expired hit is deleted.
     pub async fn get(&self, fingerprint: &str) -> Result<Option<GuardRecord>> {
         if fingerprint.is_empty() {
             return Ok(None);
@@ -166,7 +155,6 @@ impl RefusalGuardsRepo {
         }
     }
 
-    /// `remember(...)`: upsert, keep first-seen details, merge expiry (NULL = forever wins).
     pub async fn remember(&self, input: &RememberInput) -> Result<Option<GuardRecord>> {
         let fp = js_trim(&input.fingerprint).to_string();
         if fp.is_empty() {
@@ -238,14 +226,11 @@ impl RefusalGuardsRepo {
         Ok(if is_expired { None } else { Some(rec) })
     }
 
-    /// `hit` / `recordHit`: atomic counter bump; the warm snapshot is patched too.
     pub async fn hit(&self, fingerprint: &str) -> Result<Option<GuardRecord>> {
         let now = self.store.now_iso();
         self.hit_at(fingerprint, now).await
     }
 
-    /// [`Self::hit`] with the hit time taken by the caller: a write queued behind other
-    /// writes still records when the hit happened (Node stamps it synchronously).
     pub async fn hit_at(&self, fingerprint: &str, now: String) -> Result<Option<GuardRecord>> {
         let fp = js_trim(fingerprint);
         if fp.is_empty() {
@@ -273,7 +258,6 @@ impl RefusalGuardsRepo {
         self.get(fp).await
     }
 
-    /// Highest stored signature at or above `threshold` (from the snapshot).
     pub async fn nearest(
         &self,
         signature: &[u32],
@@ -342,7 +326,6 @@ impl RefusalGuardsRepo {
         .get(0))
     }
 
-    /// Bounded GC of expired rows (`pruneExpired`).
     pub async fn prune_expired(&self, limit: Option<i64>) -> Result<u64> {
         let n = match limit {
             Some(l) if l != 0 => l.clamp(1, 5_000),

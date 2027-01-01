@@ -1,20 +1,3 @@
-//! policy-incremental.mjs: the incremental / windowed review. A conversation's policy document
-//! is cut into pieces (instructions, user turns, adopted reference, tool results, assistant
-//! output), long pieces into fixed 6000-unit parts whose keys do not depend on the window they
-//! land in, and the not-yet-reviewed parts are packed newest first into windows of at most
-//! `budget` characters, each carrying the complete intent frame. One JEV call per window.
-//!
-//! Live users in Node 2.0.148.2: the upstream-refusal replay (refusal-evidence.mjs:116-163:
-//! `customerInstructions` → `prepareShadowSource` → `policyPieces` → `buildReviewWindows` →
-//! `judgeWindows` → `summarizeReview`). The request-path observer (`observeIncrementalShadow`
-//! with the per-conversation verdict memory) has had no caller since 1.4.236.1 ("remove shadow
-//! review"); its memory is ported as [`IncrementalMemory`] so the window decisions can be
-//! reproduced, but nothing wires it in.
-//!
-//! Not here (side effects, orchestration): reading `<data>/policy-shadow/incremental.json`
-//! (`readIncrementalConfig`, mtime cache; parse with [`normalize_incremental_config`]),
-//! `appendShadowLine` (jsonl files, 0600, `retain_days` pruning), the background runner.
-
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -47,9 +30,6 @@ fn sha_str(text: &str) -> String {
     sha256_hex(&w(text))
 }
 
-// ---- config ------------------------------------------------------------------------------
-
-/// `normalizeIncrementalConfig(raw)` (policy-incremental.mjs:70).
 #[derive(Clone, Debug, PartialEq)]
 pub struct IncrementalConfig {
     pub enabled: bool,
@@ -73,7 +53,6 @@ impl Default for IncrementalConfig {
     }
 }
 
-/// `clamp(value, fallback, min, max)`: `Number(value)` clamped, `fallback` when not finite.
 fn clamp(value: Option<&Value>, fallback: f64, min: f64, max: f64) -> f64 {
     let n = value.map_or(f64::NAN, to_number);
     if n.is_finite() {
@@ -83,13 +62,10 @@ fn clamp(value: Option<&Value>, fallback: f64, min: f64, max: f64) -> f64 {
     }
 }
 
-/// `Math.round` of a value already clamped to a non-negative range.
 fn round(x: f64) -> usize {
     (x + 0.5).floor() as usize
 }
 
-/// policy-incremental.mjs:70. A non-object `raw` reads like `{}` (Node: property reads on a
-/// primitive are `undefined`; `null` throws and falls back to the defaults).
 pub fn normalize_incremental_config(raw: &Value) -> IncrementalConfig {
     let get = |key: &str| raw.get(key);
     let int =
@@ -112,7 +88,6 @@ pub fn normalize_incremental_config(raw: &Value) -> IncrementalConfig {
 }
 
 impl IncrementalConfig {
-    /// The Node object (key order as `normalizeIncrementalConfig` returns it).
     pub fn to_value(&self) -> Value {
         let mut o = Object::new();
         let n = |x: usize| Value::Number(x as f64);
@@ -137,9 +112,6 @@ impl IncrementalConfig {
     }
 }
 
-// ---- text helpers ------------------------------------------------------------------------
-
-/// :118 `clipText(text, length)`: head + `\n[…omitted…]\n` + tail.
 pub fn clip_text(text: &[u16], length: usize) -> JsString {
     if text.len() <= length {
         return text.to_vec();
@@ -157,7 +129,6 @@ pub fn clip_text(text: &[u16], length: usize) -> JsString {
     ])
 }
 
-/// :136 `stripHarnessSentences(text)`: Claude Code's fixed wrapper sentences removed.
 pub fn strip_harness_sentences(text: &[u16]) -> JsString {
     let mut out = text.to_vec();
     for sentence in &HARNESS_SENTENCES {
@@ -169,9 +140,6 @@ pub fn strip_harness_sentences(text: &[u16]) -> JsString {
     trim(&BLANK_LINES.replace(&out, &w("\n\n"))).to_vec()
 }
 
-/// :149 `customerSystemText(source)`: `(joined, kept)` — the system text as the policy document
-/// holds it, and the customer's own part of it (official blocks and the auto-mode monitor prompt
-/// removed). `None` without a system field.
 pub fn customer_system_text(source: Option<&Value>) -> Option<(JsString, Vec<JsString>)> {
     let system = source?.get("system")?;
     if matches!(system, Value::Null) || matches!(system, Value::String(s) if s.is_empty()) {
@@ -190,12 +158,6 @@ pub fn customer_system_text(source: Option<&Value>) -> Option<(JsString, Vec<JsS
     Some((vm2_jscompat::string::join(&texts, &w("\n")), kept))
 }
 
-/// :168 `customerInstructions(documentJson, source)`: the client instructions the incremental
-/// review reads, or `None` to keep the document's own list. Official Claude Code keeps only the
-/// `<system-reminder>` blocks (the CLAUDE.md block policyDocumentV2 moved there); another client
-/// gets its system text replaced by its own part. Documents come from `policyDocumentV2`, whose
-/// lists are strings; any other list shape gives `None` (Node throws there, or for non-string
-/// entries of a non-official request returns them unchanged, which no caller can produce).
 pub fn customer_instructions(
     document_json: &[u16],
     source: Option<&Value>,
@@ -241,9 +203,6 @@ pub fn customer_instructions(
     Some(out)
 }
 
-// ---- pieces ------------------------------------------------------------------------------
-
-/// The source field a piece came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PieceField {
     Instruction,
@@ -264,7 +223,6 @@ impl PieceField {
         }
     }
 
-    /// :230 `SLOT`: the window field a unit of this piece goes to.
     fn slot(self) -> Slot {
         match self {
             PieceField::Instruction => Slot::Instructions,
@@ -275,19 +233,15 @@ impl PieceField {
     }
 }
 
-/// One piece of a policy document (`{field, text, origin?, hash}`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Piece {
     pub field: PieceField,
     pub text: JsString,
-    /// Tool call context (from `prepareShadowSource`), repeated on every part.
     pub origin: Option<Value>,
-    /// 24 hex of SHA-256(field \0 text [\0 JSON(origin)]).
     pub hash: String,
 }
 
 impl Piece {
-    /// The Node object (`{field, text, origin?, hash}`).
     pub fn to_value(&self) -> Value {
         let mut o = Object::new();
         o.set("field", Value::str(self.field.as_str()));
@@ -300,7 +254,6 @@ impl Piece {
     }
 }
 
-/// The intent frame every window carries.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Frame {
     pub current: JsString,
@@ -311,7 +264,6 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// The Node object (`{current, prior, adopted, instructions, sourceIncomplete}`).
     pub fn to_value(&self) -> Value {
         let list = |l: &[JsString]| Value::Array(l.iter().cloned().map(Value::String).collect());
         let mut o = Object::new();
@@ -324,16 +276,11 @@ impl Frame {
     }
 }
 
-/// `policyPieces` options.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PieceOptions<'a> {
-    /// Assistant outputs (replay only).
     pub assistant: &'a [JsString],
-    /// Replaces `client_instructions` (see [`customer_instructions`]).
     pub instructions: Option<&'a [JsString]>,
-    /// The prior requests of the relevant document (`relatedPrior`); default: the last two.
     pub related_prior: Option<&'a [JsString]>,
-    /// Origin per tool_evidence index (`toolOrigins[index] || null`).
     pub tool_origins: &'a [Value],
 }
 
@@ -347,7 +294,6 @@ fn str_list(doc: &Object, key: &str) -> Vec<JsString> {
     }
 }
 
-/// :192 `policyPieces(documentJson, options)`: `None` when the text is not a policy document.
 pub fn policy_pieces(document_json: &[u16], opts: PieceOptions) -> Option<(Vec<Piece>, Frame)> {
     let doc = read_policy_document(document_json)?;
     let mut pieces = Vec::new();
@@ -416,9 +362,6 @@ pub fn policy_pieces(document_json: &[u16], opts: PieceOptions) -> Option<(Vec<P
     Some((pieces, frame))
 }
 
-/// `policyPieces(prepared.document, prepared)` as the replay and the observer call it: the
-/// prepared document's own (already replaced) instructions, the prepared relevant prior
-/// requests, tool origins and assistant outputs.
 pub fn shadow_pieces(prepared: &ShadowSource) -> Option<(Vec<Piece>, Frame)> {
     policy_pieces(
         &prepared.document,
@@ -444,18 +387,15 @@ impl StrUnits for Object {
     }
 }
 
-/// One reviewable unit: a whole piece or a labelled part of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unit {
     pub field: PieceField,
     pub text: JsString,
     pub hash: String,
-    /// `hash#i` (or `hash#i.1`, `hash#i.2`… for halved parts).
     pub key: String,
 }
 
 impl Unit {
-    /// The Node object (`{field, text, hash, key}`).
     pub fn to_value(&self) -> Value {
         let mut o = Object::new();
         o.set("field", Value::str(self.field.as_str()));
@@ -466,7 +406,6 @@ impl Unit {
     }
 }
 
-/// The `{field, hash, key}` a window records per unit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnitRef {
     pub field: PieceField,
@@ -484,7 +423,6 @@ impl UnitRef {
     }
 }
 
-/// `JSON.stringify(text).length + 1`.
 fn cost(text: &[u16]) -> usize {
     json_string_len(text) + 1
 }
@@ -493,12 +431,9 @@ fn is_high(c: Option<&u16>) -> bool {
     c.is_some_and(|c| (0xD800..=0xDBFF).contains(c))
 }
 
-/// Node's `RangeError('unit_budget')`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnitBudget;
 
-/// :242 `pieceUnits(piece, room)`: the whole text, or fixed 6000-unit parts labelled
-/// `[第 i/n 段]`, a part halved again while its JSON exceeds `room`.
 pub fn piece_units(piece: &Piece, room: f64) -> Result<Vec<Unit>, UnitBudget> {
     let prefix: JsString = match &piece.origin {
         Some(origin) => {
@@ -594,9 +529,7 @@ pub fn piece_units(piece: &Piece, room: f64) -> Result<Vec<Unit>, UnitBudget> {
     Ok(out)
 }
 
-// ---- windows -------------------------------------------------------------------------------
-
-/// An insertion-ordered set of unit keys (`new Set()` iteration order matters to Node).
+/// Insertion-ordered set of unit keys (iteration order is significant).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeySet {
     order: Vec<String>,
@@ -627,20 +560,16 @@ impl KeySet {
     }
 }
 
-/// One review window: the prepared JSON document sent to the judge and what it covers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Window {
     pub doc: JsString,
     pub units: Vec<UnitRef>,
     pub covered_keys: Vec<String>,
     pub budget: f64,
-    /// `doc.length`.
     pub chars: usize,
-    /// One of the first `syncWindows` (a rollout label; every call is background).
     pub sync: bool,
 }
 
-/// `buildReviewWindows` result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
     pub windows: Vec<Window>,
@@ -648,16 +577,12 @@ pub struct Plan {
     pub frame_key: String,
     pub frame_covered: Vec<String>,
     pub all_keys: KeySet,
-    /// Indices (into the `pieces` passed) of pieces with work left.
     pub fresh: Vec<usize>,
     pub context_hash: String,
-    /// `source_incomplete`, `context_budget`, `missing_intent`, `unit_budget`, `unknown_source`,
-    /// `window_budget`; `None` for a complete plan.
     pub coverage_reason: Option<&'static str>,
     pub budget: f64,
 }
 
-/// `buildReviewWindows` arguments.
 #[derive(Clone, Copy, Debug)]
 pub struct WindowArgs<'a> {
     pub pieces: &'a [Piece],
@@ -665,7 +590,6 @@ pub struct WindowArgs<'a> {
     pub budget: f64,
     pub max_windows: usize,
     pub sync_windows: usize,
-    /// Unit keys already reviewed in this conversation.
     pub reviewed: Option<&'a HashSet<String>>,
 }
 
@@ -677,7 +601,6 @@ enum Slot {
     Assistant,
 }
 
-/// The window document under construction: the frame plus units, with its JSON length tracked.
 struct WindowDoc<'a> {
     frame: &'a Frame,
     instructions: Vec<&'a [u16]>,
@@ -699,7 +622,6 @@ impl<'a> WindowDoc<'a> {
         }
     }
 
-    /// The JSON length after `doc[slot].unshift(text)` (`doc[slot] ||= []` first).
     fn len_with(&self, slot: Slot, text: &[u16]) -> usize {
         let list = match slot {
             Slot::Instructions => Some(&self.instructions),
@@ -709,7 +631,6 @@ impl<'a> WindowDoc<'a> {
         };
         match list {
             Some(list) => self.len + json_string_len(text) + usize::from(!list.is_empty()),
-            // `,"assistant_outputs":[…]` appended to the object.
             None => {
                 self.len
                     + 1
@@ -747,7 +668,6 @@ impl<'a> WindowDoc<'a> {
     }
 }
 
-/// :218 `frameDoc(frame)`.
 fn frame_object(frame: &Frame) -> Object {
     let list =
         |items: &[JsString]| Value::Array(items.iter().cloned().map(Value::String).collect());
@@ -762,10 +682,6 @@ fn frame_object(frame: &Frame) -> Object {
     o
 }
 
-/// :280 `buildReviewWindows(args)`: pack the not-yet-reviewed units newest first into windows of
-/// at most `budget` JSON characters, each with the whole intent frame. A user request, client
-/// instruction or adopted reference that the frame already carries is covered by any window
-/// (or by a frame-only window when nothing else is left).
 pub fn build_review_windows(args: WindowArgs) -> Plan {
     let empty = HashSet::new();
     let reviewed = args.reviewed.unwrap_or(&empty);
@@ -908,8 +824,6 @@ pub fn build_review_windows(args: WindowArgs) -> Plan {
     plan
 }
 
-/// :350 `reviewedKeys(plan, okWindows)`: unit keys of the successful windows (by index), plus
-/// the frame-covered keys when any window succeeded.
 pub fn reviewed_keys(plan: &Plan, ok_windows: &[usize]) -> Vec<String> {
     let mut done = Vec::new();
     for (index, window) in plan.windows.iter().enumerate() {
@@ -923,9 +837,6 @@ pub fn reviewed_keys(plan: &Plan, ok_windows: &[usize]) -> Vec<String> {
     done
 }
 
-// ---- judging -------------------------------------------------------------------------------
-
-/// A window verdict as `judgeWindows` records it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowAction {
     Pass,
@@ -943,7 +854,6 @@ impl WindowAction {
     }
 }
 
-/// One `judgeWindows` result (`window` is the index into `plan.windows`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowResult {
     pub window: usize,
@@ -951,7 +861,6 @@ pub struct WindowResult {
     pub sync: bool,
     pub units: usize,
     pub action: WindowAction,
-    /// `verdict.category || null` for a block.
     pub category: Option<Value>,
     pub scores: Value,
     pub truncated: bool,
@@ -961,7 +870,6 @@ pub struct WindowResult {
 }
 
 impl WindowResult {
-    /// The jsonl form without `window` (Node: `({ window, ...rest }) => rest`).
     pub fn to_value(&self) -> Value {
         let mut o = Object::new();
         o.set("chars", Value::Number(self.chars as f64));
@@ -980,9 +888,6 @@ impl WindowResult {
     }
 }
 
-/// The config overrides `judgeWindows` merges into the JEV config for every window call
-/// (`{...jev, strip_reminders: false, …}`, policy-incremental.mjs:454-468). `namespace` is
-/// `incremental-context-v2` (observer) or `refusal-replay-context-v2` (replay).
 pub fn judge_overrides(window: &Window, namespace: &str, request_id: Option<&str>) -> Object {
     let mut o = Object::new();
     o.set("strip_reminders", Value::Bool(false));
@@ -1003,7 +908,6 @@ pub fn judge_overrides(window: &Window, namespace: &str, request_id: Option<&str
     o
 }
 
-/// `Object.values(audit.scores || {})`.
 fn score_values(scores: Option<&Value>) -> Vec<Value> {
     match scores {
         Some(Value::Object(o)) => o.iter().map(|(_, v)| v.clone()).collect(),
@@ -1016,14 +920,10 @@ fn score_values(scores: Option<&Value>) -> Vec<Value> {
     }
 }
 
-/// JS `a > b` for a JSON value against a number (`ToNumber` of the primitive).
 fn gt(a: &Value, b: f64) -> bool {
     to_number(a) > b
 }
 
-/// :473-493: one window's result from the judge's verdict (`None` when the call threw or the
-/// window exceeded its budget). `verdict` is the `classifyJev` result object (`action`,
-/// `reason`, `category`, `policyAudit`).
 pub fn window_result(
     index: usize,
     window: &Window,
@@ -1096,9 +996,6 @@ pub fn window_result(
     }
 }
 
-/// :442 `judgeWindows` with a synchronous judge (tests, offline reruns). An async caller runs
-/// the same loop: skip the rest once one window is unavailable when `stop_on_unavailable`;
-/// a window over its budget is not sent (verdict `None`). Latency is reported as 0.
 pub fn judge_windows(
     windows: &[Window],
     stop_on_unavailable: bool,
@@ -1136,9 +1033,6 @@ pub fn judge_windows(
     results
 }
 
-// ---- per-conversation memory ---------------------------------------------------------------
-
-/// A reviewed window group: its verdict covers its member keys together.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group {
     pub id: String,
@@ -1154,7 +1048,6 @@ pub struct Group {
     pub scores: Value,
 }
 
-/// One conversation's groups (insertion-ordered, like Node's `Map`).
 #[derive(Clone, Debug, Default)]
 pub struct ConversationState {
     groups: Vec<Group>,
@@ -1167,8 +1060,6 @@ impl ConversationState {
     }
 }
 
-/// :376 `validGroups`: drop groups whose budget, policy, age or membership no longer fit the
-/// plan (members must still appear, in the same order, in `plan.all_keys`).
 pub fn valid_groups(
     state: &mut ConversationState,
     plan: &Plan,
@@ -1203,7 +1094,6 @@ pub fn valid_groups(
     state.groups.clone()
 }
 
-/// :399 `coveredKeys(groups, plan)`.
 pub fn covered_keys(groups: &[Group], plan: &Plan) -> HashSet<String> {
     let mut covered: HashSet<String> = groups.iter().flat_map(|g| g.keys.iter().cloned()).collect();
     if groups.iter().any(|g| g.frame_key == plan.frame_key) {
@@ -1220,9 +1110,6 @@ fn group_key_count(groups: &[Group]) -> usize {
         .len()
 }
 
-/// :406 `rememberGroups`: every complete pass/block window becomes a group keyed by
-/// SHA-256(policy \0 document); the oldest groups go once the conversation holds more than
-/// `pieces_per_conversation` distinct keys.
 pub fn remember_groups(
     state: &mut ConversationState,
     results: &[WindowResult],
@@ -1268,7 +1155,6 @@ pub fn remember_groups(
     }
 }
 
-/// :424 `conversationKey({deviceId, sessionId})`: 32 hex, or `""` without either.
 pub fn conversation_key(device_id: &str, session_id: &str) -> String {
     if device_id.is_empty() && session_id.is_empty() {
         return String::new();
@@ -1276,7 +1162,6 @@ pub fn conversation_key(device_id: &str, session_id: &str) -> String {
     sha_str(&format!("{device_id}\0{session_id}"))[..32].to_string()
 }
 
-/// :429 `sampled(key, rate)`: a conversation is followed throughout or not at all.
 pub fn sampled(key: &str, rate: f64) -> bool {
     if rate >= 1.0 {
         return true;
@@ -1289,7 +1174,6 @@ pub fn sampled(key: &str, rate: f64) -> bool {
     n / 4_294_967_296.0 < rate
 }
 
-/// `Number.parseInt(s, 16)`: leading hex digits, NaN when there are none.
 fn parse_int_hex(s: &str) -> f64 {
     let t = s.trim_start();
     let (sign, t) = match t.as_bytes().first() {
@@ -1310,8 +1194,6 @@ fn parse_int_hex(s: &str) -> f64 {
         .fold(0.0, |n, c| n * 16.0 + c.to_digit(16).unwrap_or(0) as f64)
 }
 
-/// The conversations the observer follows (Node's module-level `conversations` map: LRU by last
-/// use, `config.conversations` entries, idle entries older than `ttl_hours` restart empty).
 #[derive(Default)]
 pub struct IncrementalMemory {
     conversations: Mutex<Vec<(String, Arc<Mutex<ConversationState>>)>>,
@@ -1322,7 +1204,6 @@ impl IncrementalMemory {
         Self::default()
     }
 
-    /// :364 `conversationState(key, config, now)`.
     pub fn conversation(
         &self,
         key: &str,
@@ -1363,15 +1244,12 @@ impl IncrementalMemory {
     }
 }
 
-/// What the observer decided for one request before judging: the plan whose windows are sent.
 pub struct ConversationPlan {
     pub state: Arc<Mutex<ConversationState>>,
     pub plan: Plan,
 }
 
 impl IncrementalMemory {
-    /// The first half of the observer's job (:659-666): touch the conversation, drop groups that
-    /// no longer apply, and plan windows for everything not covered by a surviving group.
     #[allow(clippy::too_many_arguments)]
     pub fn plan(
         &self,
@@ -1403,7 +1281,6 @@ impl IncrementalMemory {
     }
 }
 
-/// The second half (:669-671): remember complete window verdicts, re-validate, summarize.
 pub fn finish_conversation(
     job: &ConversationPlan,
     results: &[WindowResult],
@@ -1418,12 +1295,8 @@ pub fn finish_conversation(
     (summary, groups)
 }
 
-// ---- summary -------------------------------------------------------------------------------
-
-/// `summarizeReview` result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReviewSummary {
-    /// `pass`, `block` or `incomplete`.
     pub action: &'static str,
     pub observed_action: Option<&'static str>,
     pub category: Option<Value>,
@@ -1465,13 +1338,12 @@ impl ReviewSummary {
     }
 }
 
-/// :499 `summarizeReview(plan, results, groups)`: partial success is never a full pass.
+/// Partial window success is never a full pass.
 pub fn summarize_review(
     plan: &Plan,
     results: &[WindowResult],
     groups: Option<&[Group]>,
 ) -> ReviewSummary {
-    // (action, category) of the completed reviews: the groups, or the complete results.
     let completed: Vec<(WindowAction, Option<Value>)> = match groups {
         Some(groups) => groups
             .iter()
@@ -1548,8 +1420,6 @@ pub fn summarize_review(
     }
 }
 
-/// The observer's jsonl `incremental` object (:681-700) without the timing fields
-/// (`duration_ms`, per-window `latency_ms` is kept as reported) — for comparisons and logs.
 pub fn incremental_report(
     plan: &Plan,
     pieces: &[Piece],
@@ -1614,10 +1484,8 @@ pub fn incremental_report(
     Value::Object(o)
 }
 
-/// `DISAGREE_WINDOWS`: blocked groups listed in a jsonl line.
 pub const BLOCKED_UNITS_MAX: usize = DISAGREE_WINDOWS;
 
-/// The `blocked_units` of a jsonl line: the units of the first three blocking groups.
 pub fn blocked_units(groups: &[Group]) -> Vec<Vec<UnitRef>> {
     groups
         .iter()

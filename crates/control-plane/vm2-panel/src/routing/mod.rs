@@ -340,6 +340,10 @@ impl RoutingRuntime {
             "gemini": vm2_core::routing::normalize::normalize_gemini_routing(g("gemini")),
             "gemini_waf_catalog": Value::Object(waf),
             "anthropic": vm2_core::routing::normalize::normalize_anthropic_routing(g("anthropic")),
+            "context_limit": vm2_core::routing::normalize::normalize_context_limit_config(
+                g("context_limit"),
+                g("anthropic"),
+            ),
             "anthropic_brand_catalog": catalogs().get("anthropic_brand").cloned().unwrap_or(Value::Null),
             "official_cc": config::normalize_official_cc(g("official_cc")),
             "oauth": { "captcha_solver": config::public_captcha_solver(prop(g("oauth"), "captcha_solver")) },
@@ -499,6 +503,7 @@ impl RoutingRuntime {
             validate::websocket(&body)?;
             validate::gemini(&body)?;
             validate::anthropic(&body)?;
+            validate::context_limit(&body)?;
             validate::quota(&body, prop(Some(&cur), "quota"))?;
             validate::logging(&body, prop(Some(&cur), "logging"))?;
             validate::evidence(&body)?;
@@ -641,6 +646,7 @@ impl RoutingRuntime {
         validate::websocket(body)?;
         validate::gemini(body)?;
         validate::anthropic(body)?;
+        validate::context_limit(body)?;
         validate::quota(body, prop(c, "quota"))?;
         validate::logging(body, prop(c, "logging"))?;
         validate::evidence(body)?;
@@ -883,7 +889,43 @@ impl RoutingRuntime {
         }
         if let Some(v) = prop(b, "anthropic").filter(|v| truthy(Some(v))) {
             let m = config::merge_anthropic_routing(draft.get("anthropic"), Some(v));
+            let normalized_max = m.get("max_context_tokens").cloned();
             draft.insert("anthropic".into(), m);
+            if prop(b, "context_limit").is_none()
+                && prop(Some(v), "max_context_tokens").is_some()
+                && let Some(th) = normalized_max
+            {
+                let mut cl_patch = serde_json::Map::new();
+                cl_patch.insert("threshold_tokens".into(), th.clone());
+                if th.as_u64() == Some(0) {
+                    cl_patch.insert("action".into(), Value::String("off".into()));
+                } else if prop(draft.get("context_limit"), "action").and_then(Value::as_str)
+                    == Some("off")
+                {
+                    cl_patch.insert("action".into(), Value::String("block".into()));
+                }
+                let merged_cl = config::merge_context_limit_routing(
+                    draft.get("context_limit"),
+                    draft.get("anthropic"),
+                    Some(&Value::Object(cl_patch)),
+                );
+                draft.insert("context_limit".into(), merged_cl);
+            }
+        }
+        if let Some(v) = prop(b, "context_limit").filter(|v| truthy(Some(v))) {
+            let m = config::merge_context_limit_routing(
+                draft.get("context_limit"),
+                draft.get("anthropic"),
+                Some(v),
+            );
+            if let Some(th) = m.get("threshold_tokens").cloned() {
+                let mut ant = config::merge_anthropic_routing(draft.get("anthropic"), None);
+                if let Some(obj) = ant.as_object_mut() {
+                    obj.insert("max_context_tokens".into(), th);
+                }
+                draft.insert("anthropic".into(), ant);
+            }
+            draft.insert("context_limit".into(), m);
         }
         if let Some(v) = prop(b, "vm").filter(|v| truthy(Some(v))) {
             let prevv = draft.get("vm").filter(|v| is_objlike(Some(v))).cloned();
@@ -2491,12 +2533,12 @@ mod tests {
             unrelated["anthropic"]["third_party_system_prompt_scrub"],
             json!(false)
         );
+        assert_eq!(unrelated["anthropic"]["max_context_tokens"], json!(970_000));
         assert_eq!(
-            unrelated["anthropic"]["max_context_tokens"],
-            json!(1_000_000)
+            unrelated["context_limit"],
+            json!({ "action": "block", "threshold_tokens": 970_000 })
         );
 
-        // Standalone third_party_system_prompt_scrub & max_context_tokens validation + round-trip.
         let scrub_rec = rt_partial
             .put(json!({
                 "anthropic": {
@@ -2519,6 +2561,25 @@ mod tests {
             json!(true)
         );
         assert_eq!(scrub_rec["anthropic"]["max_context_tokens"], json!(0));
+        assert_eq!(
+            scrub_rec["context_limit"],
+            json!({ "action": "off", "threshold_tokens": 0 })
+        );
+
+        let cl_rec = rt_partial
+            .put(json!({
+                "context_limit": {
+                    "action": "observe",
+                    "threshold_tokens": 950_000
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            cl_rec["context_limit"],
+            json!({ "action": "observe", "threshold_tokens": 950_000 })
+        );
+        assert_eq!(cl_rec["anthropic"]["max_context_tokens"], json!(950_000));
 
         for bad_patch in [
             json!({ "anthropic": { "third_party_system_prompt_scrub": "yes" } }),
@@ -2530,6 +2591,9 @@ mod tests {
             json!({ "anthropic": { "max_context_tokens": -1 } }),
             json!({ "anthropic": { "max_context_tokens": 1.5 } }),
             json!({ "anthropic": { "max_context_tokens": 100_000_001 } }),
+            json!({ "context_limit": { "action": "bogus" } }),
+            json!({ "context_limit": { "threshold_tokens": -1 } }),
+            json!({ "context_limit": { "threshold_tokens": 100_000_001 } }),
         ] {
             let err = rt_partial.put(bad_patch).await.unwrap_err();
             assert_eq!(err.status, 400);

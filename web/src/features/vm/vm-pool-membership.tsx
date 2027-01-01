@@ -51,7 +51,6 @@ export function VmPoolMembershipEditor({ vm }: { vm: Vm }) {
     },
     onError: (error: Error) => toast.error(error.message),
     onSettled: async () => {
-      // 多个池并非事务，部分成功也必须同步列表和单槽详情。
       setConfirmation(null)
       await Promise.all([
         qc.invalidateQueries({ queryKey: SCHEDULER_POOLS_KEY }),

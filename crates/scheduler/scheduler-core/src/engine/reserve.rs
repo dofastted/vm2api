@@ -139,13 +139,15 @@ fn seat_limits(node: &BackendNodeConfig, overflow: u32) -> (u32, Option<u32>) {
     (max_sessions, max_primary)
 }
 
-fn available_capacity(node: &BackendNodeConfig, rt: &NodeRuntimeState) -> (u32, u32) {
-    let (local, external, effective, _) = rt.fast.load_packed();
-    let cap = node
-        .capacity
-        .max_concurrency
-        .min(u32::from(effective))
-        .saturating_sub(u32::from(external));
+fn available_capacity(node: &BackendNodeConfig, rt: &NodeRuntimeState, now_ms: u64) -> (u32, u32) {
+    let (local, external, effective, flags) = rt.fast.load_packed();
+    let mut eff = node.capacity.max_concurrency.min(u32::from(effective));
+    if (flags & crate::node_state::FLAG_RECOVERY_WARMUP) != 0
+        && let Some(warmup_cap) = rt.inner.lock().active_recovery_warmup_at(now_ms)
+    {
+        eff = eff.min(warmup_cap);
+    }
+    let cap = eff.saturating_sub(u32::from(external));
     (u32::from(local), cap)
 }
 
@@ -195,7 +197,12 @@ impl SchedulerEngine {
         if home.as_ref() != Some(&node.node_key) {
             return 0;
         }
-        rt.inner.lock().usable_overflow(node)
+        let st = rt.inner.lock();
+        if st.active_recovery_warmup_at(now).is_some() {
+            0
+        } else {
+            st.usable_overflow(node)
+        }
     }
 
     pub(super) async fn authorize_candidate(
@@ -222,8 +229,9 @@ impl SchedulerEngine {
                 cap.saturating_add(overflow)
             }
         };
+        let now_ms = self.now_ms();
         if let Some(mut held) = carried {
-            let (local, cap) = available_capacity(node, rt);
+            let (local, cap) = available_capacity(node, rt, now_ms);
             if let Some(permit) = held.permit.take() {
                 if held.node == node.node_key && held.capacity == limit(cap) && local < limit(cap) {
                     tracing::debug!(target: "gateway_execution::reuse", %request_id, node = %node.node_key);
@@ -233,7 +241,7 @@ impl SchedulerEngine {
                 permit.release_unbound().await?;
             }
         }
-        let (local, cap) = available_capacity(node, rt);
+        let (local, cap) = available_capacity(node, rt, now_ms);
         if local >= limit(cap) {
             return Ok(Authorization::LocalBusy);
         }
@@ -395,7 +403,7 @@ impl SchedulerEngine {
                 .is_none_or(|held| held.node != cand.node_key)
             && let Some(board) = self.execution.get()
         {
-            let (_, cap) = available_capacity(cand.node_cfg, rt);
+            let (_, cap) = available_capacity(cand.node_cfg, rt, now);
             if board.prefer_alternative(&cand.node_key, cap) {
                 tracing::debug!(target:"gateway_execution::redirect", node = %cand.node_key, request_id = %req.request_id);
                 tracing::debug!(target:"gateway_execution::suppressed", node = %cand.node_key, request_id = %req.request_id);
@@ -456,12 +464,16 @@ impl SchedulerEngine {
             }
             Authorization::Local | Authorization::Shared(..) => {}
         }
-        let member = pool
-            .members
-            .iter()
-            .find(|m| m.node_key == cand.node_key)
-            .cloned()
-            .unwrap_or(PoolMemberConfig {
+        let fallback_member;
+        let member = if let Some(m) = cand
+            .member_index
+            .and_then(|i| pool.members.get(i))
+            .filter(|m| m.node_key == cand.node_key)
+            .or_else(|| pool.members.iter().find(|m| m.node_key == cand.node_key))
+        {
+            m
+        } else {
+            fallback_member = PoolMemberConfig {
                 node_key: cand.node_key.clone(),
                 node_type: cand.node_type,
                 node_id: cand.node_id.clone(),
@@ -471,12 +483,14 @@ impl SchedulerEngine {
                 sub_weight_override: Some(cand.sub_weight),
                 prompt_mask_override: None,
                 member_order: cand.member_order,
-            });
+            };
+            &fallback_member
+        };
         let mut deferred_idle = false;
         let slot = self.try_reserve_slot(
             snap,
             pool,
-            &member,
+            member,
             cand.node_cfg,
             rt,
             req,

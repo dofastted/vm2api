@@ -1,7 +1,3 @@
-//! CRAGGemini token verification (gemini/subscription.mjs:105-398): host entitlements
-//! (`CRAGH1` seat counter, `CRAGH2` signed roster, `CRAGH3` time-boxed grants), slot permits
-//! (`CRAGS1`), machine codes (`CRAGM1`). Product `craggemini`.
-
 use super::{GResult, gfail};
 use base64::Engine as _;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
@@ -28,14 +24,13 @@ fn b64url_bytes(v: &str) -> Vec<u8> {
     base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(v.trim_end_matches('='))
         .or_else(|_| {
-            // Node decodes leniently (stray bits); the round-trip check below rejects those.
+            // Lenient decode; the round-trip re-encode check below rejects stray bits.
             let pad = (4 - v.len() % 4) % 4;
             base64::engine::general_purpose::URL_SAFE.decode(format!("{v}{}", "=".repeat(pad)))
         })
         .unwrap_or_default()
 }
 
-/// `decodeBase64Url(value, expectedLength)` (403 `license_invalid`).
 pub fn decode_b64url(v: &str, len: Option<usize>, status: u16) -> GResult<Vec<u8>> {
     if v.is_empty()
         || !v
@@ -52,7 +47,6 @@ pub fn decode_b64url(v: &str, len: Option<usize>, status: u16) -> GResult<Vec<u8
     Ok(bytes)
 }
 
-/// `validVoucher(code)`: `CRAGR1.<43 base64url chars>` that round-trips.
 pub fn valid_voucher(code: &str) -> bool {
     let Some(body) = code.strip_prefix("CRAGR1.") else {
         return false;
@@ -67,7 +61,6 @@ pub fn valid_voucher(code: &str) -> bool {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b64url_bytes(body)) == body
 }
 
-/// `validVmId(value)`.
 pub fn valid_vm_id(v: &str) -> bool {
     let n = v.encode_utf16().count();
     n > 0 && n <= 256 && !v.contains('\0') && vm2_catalog::gemini_policy::js::trim(v) == v
@@ -93,7 +86,6 @@ fn fatal_utf8_json(raw: &[u8], status: u16) -> GResult<Value> {
     serde_json::from_str(text).map_err(|_| gfail("license_invalid", status))
 }
 
-/// `verifyTokenEnvelope(code, prefix, domain, publicKey, maxBytes)`.
 fn verify_envelope(
     code: &str,
     prefix: &str,
@@ -120,7 +112,6 @@ fn verify_envelope(
     fatal_utf8_json(&raw, 403)
 }
 
-/// A slot limit: a seat count or `unlimited`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotLimit {
     Count(i64),
@@ -161,7 +152,6 @@ impl SlotLimit {
     }
 }
 
-/// Verified host entitlement claims.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostClaims {
     pub version: i64,
@@ -169,15 +159,11 @@ pub struct HostClaims {
     pub revision: i64,
     pub issued_at: i64,
     pub expires_at: i64,
-    /// v1 / v2.
     pub slot_limit: Option<SlotLimit>,
-    /// v2: `(seat, permit_sha256)`.
     pub roster: Vec<(i64, String)>,
-    /// v3: `(slots, expires_at)`.
     pub grants: Vec<(SlotLimit, i64)>,
 }
 
-/// `effectiveGrantedSlots(grants, now)`.
 pub fn effective_granted_slots(grants: &[(SlotLimit, i64)], now_s: i64) -> Option<SlotLimit> {
     let mut limit: Option<SlotLimit> = None;
     for (slots, exp) in grants {
@@ -213,7 +199,6 @@ fn common_fields(c: &Value, version: i64) -> GResult<(String, i64, i64, i64)> {
     ))
 }
 
-/// `verifyCragGeminiHostEntitlement(code, hostId, publicKey, { allowExpired, now })`.
 pub fn verify_host_entitlement(
     code: &str,
     host_id: &str,
@@ -366,8 +351,6 @@ pub fn verify_host_entitlement(
     Ok(claims)
 }
 
-/// `verifyCragGeminiSlotPermit(permit, claims, key, { expectedHostId, expectedVmId, expectedPayloadKeyId, now })`
-/// -> `(seat, permit_sha256)`.
 pub fn verify_slot_permit(
     permit_code: &str,
     claims: &HostClaims,
@@ -476,7 +459,6 @@ pub fn verify_slot_permit(
     Ok((seat, sha))
 }
 
-/// `parseCragGeminiMachineCode(code)` -> `vm_id`.
 pub fn parse_machine_code(code: &str) -> GResult<String> {
     if code.encode_utf16().count() > MAX_SUBSCRIPTION_TOKEN_BYTES || !code.starts_with("CRAGM1.") {
         return Err(gfail("license_invalid", 400));

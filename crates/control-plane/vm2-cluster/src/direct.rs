@@ -1,10 +1,3 @@
-//! KSG1 direct links to a node's kin-slot-gate (`cluster/direct-link.mjs`).
-//!
-//! TCP + TLS 1.3 to the node's gate, certificate pinned by SHA-256 of its DER (no CA, no SNI);
-//! only after the pin matched is the preface `KSG1 <token> <vm> <kernel|worker|ping>\n` sent,
-//! and the gate answers `OK\n` (then raw bytes) or `ERR <code>\n`. A failed dial before the
-//! preface leaves the SSH path untouched; the manager backs the node off for 30 s.
-
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -30,7 +23,6 @@ pub const PREFACE: &str = "KSG1";
 pub const REPLY_MAX: usize = 64;
 pub const PREFACE_MAX: usize = 512;
 
-/// `{ address, port, token, certSha256 }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GateLink {
     pub address: String,
@@ -39,7 +31,6 @@ pub struct GateLink {
     pub cert_sha256: Option<String>,
 }
 
-/// A gate failure (`err.code` of `gateError`).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{code}: {message}")]
 pub struct GateError {
@@ -54,12 +45,10 @@ fn gate_error(code: &str, message: impl Into<String>) -> GateError {
     }
 }
 
-/// `isSafePrefaceToken`: non-empty printable ASCII without spaces.
 pub fn is_safe_preface_token(v: &str) -> bool {
     !v.is_empty() && v.bytes().all(|c| c > 0x20 && c < 0x7f)
 }
 
-/// The preface line, or `gate_bad_request`.
 pub fn preface_line(token: &str, vm_id: &str, kind: &str) -> Result<String, GateError> {
     let line = format!("{PREFACE} {token} {vm_id} {kind}\n");
     if !is_safe_preface_token(token)
@@ -72,13 +61,11 @@ pub fn preface_line(token: &str, vm_id: &str, kind: &str) -> Result<String, Gate
     Ok(line)
 }
 
-/// Normalized pin (`trim`, drop `:`, lower case, 64 hex), else `None`.
 pub fn normalize_pin(pin: &str) -> Option<String> {
     let p = pin.trim().replace(':', "").to_lowercase();
     (p.len() == 64 && p.bytes().all(|b| b.is_ascii_hexdigit())).then_some(p)
 }
 
-/// The gate's reply line → `Ok` or the `gate_<code>` error (`onData`).
 pub fn parse_reply(line: &str) -> Result<(), GateError> {
     let reply = line.strip_suffix('\r').unwrap_or(line);
     if reply == "OK" {
@@ -94,12 +81,10 @@ pub fn parse_reply(line: &str) -> Result<(), GateError> {
     ))
 }
 
-/// `newGateToken()`.
 pub fn new_gate_token() -> String {
     vm2_slot::util::random_hex(32).unwrap_or_default()
 }
 
-/// `parseDirectLinkInput(body)`: an IP literal and a port 1024–65535 (default 7790).
 pub fn parse_direct_link_input(
     address: &str,
     port: Option<&serde_json::Value>,
@@ -185,7 +170,6 @@ impl ServerCertVerifier for PinVerifier {
     }
 }
 
-/// The workspace pins rustls with `ring` only (pure Rust, same as gateway-upstream).
 #[allow(deprecated)]
 fn ring_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
@@ -195,7 +179,6 @@ fn subtle_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// An authenticated gate stream with any bytes that followed `OK\n`.
 pub struct GateStream {
     inner: TlsStream<TcpStream>,
     pending: Vec<u8>,
@@ -233,18 +216,13 @@ impl AsyncWrite for GateStream {
     }
 }
 
-/// When the dial failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateStage {
-    /// Nothing was sent: the caller may use SSH (`rejectConn`).
+    /// Nothing was sent; caller may fall back to SSH.
     BeforePreface,
-    /// The preface went out and the gate refused or died (`rejectReady`).
     AfterPreface,
 }
 
-/// `dialGate({ ...link, vmId, kind, timeoutMs })` → the stream once the gate said `OK`.
-/// Node resolves at "preface written" and lets the caller pipe before the reply; the relay
-/// only splices after `OK`, so this waits for the reply (DIFFERENCES.md S10-03).
 pub async fn dial_gate(
     link: &GateLink,
     vm_id: &str,
@@ -351,7 +329,6 @@ pub async fn dial_gate(
     }
 }
 
-/// `pingGate(link)`: round trip of one authenticated ping, in ms.
 pub async fn ping_gate(link: &GateLink, timeout: Duration) -> Result<f64, GateError> {
     let t0 = std::time::Instant::now();
     let s = dial_gate(link, "-", "ping", timeout)
@@ -361,12 +338,10 @@ pub async fn ping_gate(link: &GateLink, timeout: Duration) -> Result<f64, GateEr
     Ok(t0.elapsed().as_secs_f64() * 1000.0)
 }
 
-/// `certSha256(pem)`: hex SHA-256 of the certificate DER.
 pub fn cert_sha256_of_der(der: &[u8]) -> String {
     hex::encode(Sha256::digest(der))
 }
 
-/// PEM → DER of the first certificate.
 pub fn pem_to_der(pem: &str) -> Option<Vec<u8>> {
     use base64::Engine as _;
     let start = pem.find("-----BEGIN CERTIFICATE-----")? + "-----BEGIN CERTIFICATE-----".len();

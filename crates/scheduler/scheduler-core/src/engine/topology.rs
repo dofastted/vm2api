@@ -1215,7 +1215,11 @@ impl SchedulerEngine {
             };
 
             let stale_auth_dead;
-            let effective_upd = if self.is_stale_auth_dead_observation(upd, source, now) {
+            let effective_upd = if self.is_stale_auth_dead_observation(upd, source, now)
+                || (source == TelemetrySource::DataPlane
+                    && (upd.schedulable.is_some() || upd.unschedulable_reason.is_some())
+                    && self.identity_drift_locked(&upd.node_key))
+            {
                 let mut clone = upd.clone();
                 clone.schedulable = None;
                 clone.unschedulable_reason = None;

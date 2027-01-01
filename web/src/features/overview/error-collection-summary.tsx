@@ -16,13 +16,8 @@ function toneStyle(id: string): React.CSSProperties {
   }
 }
 
-/** 后端只归类窗口内最近的这么多条错误（`window_stats` 的 `LIMIT`）。 */
 const COLLECTION_LIMIT = 2000
 
-/**
- * 近 1 小时的错误归类。含限流、鉴权等不影响成功率的错误，所以总数会大于「服务质量」里的
- * 错误数。分类 chip 跳到日志页，带上同一时间起点和 `error_class`。
- */
 export function ErrorCollectionSummary({
   collection,
   serverMuted,
@@ -30,7 +25,6 @@ export function ErrorCollectionSummary({
 }: {
   collection: ErrorCollection | null | undefined
   serverMuted?: string[]
-  /** 窗口起点，毫秒。 */
   since?: number
 }) {
   const bag = collection ?? null

@@ -56,7 +56,6 @@ test('deploy/payload.json crag_debian13_release & scripts/fetch-payload.mjs enfo
     }
   }
 
-  // Real HTTP download + --pin-crag-debian13 + --check + tamper fail-closed.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-d13-payload-'))
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
   const srcDest = path.join(tmp, 'src-dest')
@@ -75,7 +74,6 @@ test('deploy/payload.json crag_debian13_release & scripts/fetch-payload.mjs enfo
   const testManifestPath = path.join(tmp, 'payload.json')
   fs.writeFileSync(testManifestPath, JSON.stringify({ repo: 'dofastted/vm2api', release: 'r1', files: [] }, null, 2))
 
-  // 1. Pin local plaintext assets by size + sha256 only.
   const pinned = spawnSync(
     process.execPath,
     [FETCH_PAYLOAD_SCRIPT, '--manifest', testManifestPath, '--dest', srcDest, '--pin-crag-debian13', 'os-tag-1'],
@@ -88,7 +86,6 @@ test('deploy/payload.json crag_debian13_release & scripts/fetch-payload.mjs enfo
   assert.equal(pinnedManifest.crag_debian13_release.assets.vmlinuz.size, assetData.vmlinuz.length)
   assert.equal(pinnedManifest.crag_debian13_release.assets.vmlinuz.sha256, sha(assetData.vmlinuz))
 
-  // 2. Serve assets over local HTTP and fetch + verify size + sha256.
   let serveCorrupt = false
   const server = http.createServer((req, res) => {
     const assetName = path.posix.basename(req.url || '')
@@ -114,7 +111,6 @@ test('deploy/payload.json crag_debian13_release & scripts/fetch-payload.mjs enfo
     assert.deepEqual(fs.readFileSync(path.join(dlDest, 'share', 'os', 'crag-debian13', name)), bytes)
   }
 
-  // 3. Offline --check passes on clean files, fails closed on 1-byte tamper.
   const checkOk = spawnSync(
     process.execPath,
     [FETCH_PAYLOAD_SCRIPT, '--manifest', testManifestPath, '--dest', dlDest, '--check', '--crag-debian13'],
@@ -131,7 +127,6 @@ test('deploy/payload.json crag_debian13_release & scripts/fetch-payload.mjs enfo
   )
   assert.equal(checkTampered.status, 1)
 
-  // 4. Corrupt server response fails closed during fetch without writing target file.
   serveCorrupt = true
   const badDest = path.join(tmp, 'bad-dl')
   await assert.rejects(

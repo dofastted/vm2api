@@ -1,12 +1,3 @@
-//! Container lifecycle of node slots over the node's SSH Docker (`cluster/remote-slot.mjs`
-//! `stopRemoteSlot` :2299, `destroyRemoteSlot` :2320, `releaseRemoteEgress` :1188,
-//! `removeRemoteSlotDir`, the restart-policy update; `slot-migration-remote.mjs` preflight /
-//! preserve / publish / rollback / finish).
-//!
-//! Every call goes through vm2-slot's Engine client on an SSH `direct-streamlocal` stream, so
-//! the "gone only on an Engine 404 that names the container" rule (D12/X13) holds for node
-//! slots too: an unreachable node is never "removed".
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +15,6 @@ use crate::remote_fs::run_remote;
 use crate::ssh::link::Conn;
 use crate::ssh::session::shell_quote;
 
-/// `nodeSession(nodeId)`: ready link + host facts + Docker.
 #[derive(Clone)]
 pub struct NodeSession {
     pub node_id: String,
@@ -50,18 +40,15 @@ fn engine_err(e: EngineError) -> ClusterError {
     ClusterError::new(e.status, e.code, e.message)
 }
 
-/// `inspectContainerOrNull` as serde JSON.
 pub async fn inspect(s: &NodeSession, name: &str) -> ClusterResult<Option<Value>> {
     let doc = s.docker.inspect_container(name).await.map_err(engine_err)?;
     Ok(doc.map(|d| crate::js::to_serde(&d)))
 }
 
-/// `failure(err)` → `{ ok: false, code, error }`.
 pub fn failure(e: &ClusterError) -> Value {
     json!({"ok": false, "code": e.code, "error": e.message})
 }
 
-/// `stopRemoteSlot(vm)`.
 pub async fn stop_remote_slot(mgr: &Arc<ClusterManager>, vm: &JsObject) -> Value {
     let r: ClusterResult<Value> = async {
         let node = vm_node_id(vm)
@@ -72,7 +59,7 @@ pub async fn stop_remote_slot(mgr: &Arc<ClusterManager>, vm: &JsObject) -> Value
         let Some(info) = inspect(&s, &name).await? else {
             return Ok(json!({"ok": true, "action": "absent"}));
         };
-        // A controller-confirmed stop can make the old CRAG seat eligible for reclaim.
+        // Controller-confirmed stop makes the old CRAG seat eligible for reclaim.
         update_restart_policy(&s, &info, "no").await?;
         let kvm = is_kvm_runtime(&JsValue::Object(vm.clone()))
             || info
@@ -89,7 +76,6 @@ pub async fn stop_remote_slot(mgr: &Arc<ClusterManager>, vm: &JsObject) -> Value
     r.unwrap_or_else(|e| failure(&e))
 }
 
-/// `updateRemoteSlotRestartPolicy(docker, info, policy)`: only when it differs.
 pub async fn update_restart_policy(
     s: &NodeSession,
     info: &Value,
@@ -117,8 +103,6 @@ pub fn vm_node_id(vm: &JsObject) -> Option<String> {
         .map(JsValue::to_js_string)
 }
 
-/// `destroyRemoteSlot(vm)`: container (Engine 404 = absent), its exit network, the node-side
-/// slot tree and the local relays. `teardownConfirmed` only after all of that.
 pub async fn destroy_remote_slot(mgr: &Arc<ClusterManager>, vm: &JsObject) -> Value {
     let r: ClusterResult<Value> = async {
         let node = vm_node_id(vm).ok_or_else(|| ClusterError::new(400, "not_cluster_slot", "不是集群槽"))?;
@@ -146,8 +130,6 @@ pub async fn destroy_remote_slot(mgr: &Arc<ClusterManager>, vm: &JsObject) -> Va
     r.unwrap_or_else(|e| failure(&e))
 }
 
-/// Pure fail-closed identity check for B4 deferred remote cleanup (`P1-C`):
-/// refuses to destroy a remote container unless archived generation/identity matches.
 pub fn verify_deferred_remote_identity(
     inspected: &Value,
     expected_container_id: Option<&str>,
@@ -197,12 +179,8 @@ pub fn verify_deferred_remote_identity(
     Ok(())
 }
 
-/// Durable per-slot generation marker written by remote directory creation (`prepare_remote_dir`)
-/// and required by B4 deferred remote cleanup before removing a remote slot directory (`P1-3`).
 pub const REMOTE_SLOT_GEN_FILE: &str = ".kin-slot-gen";
 
-/// Canonical shared per-slot remote flock path used by BOTH slot creation (`prepare_remote_dir` /
-/// `prepare_remote_dir_script`) AND B4 deferred cleanup (`P1-3`).
 pub fn remote_slot_lock_path(dir: &str, vm_id: &str) -> String {
     let parent = std::path::Path::new(dir)
         .parent()
@@ -212,17 +190,13 @@ pub fn remote_slot_lock_path(dir: &str, vm_id: &str) -> String {
     format!("{parent}/.kin-slot-{vm_id}.lock")
 }
 
-// Keep the retirement fence outside the deleted tree. An SSH command already queued
-// behind cleanup can arrive on a fresh connection, with no Prepared cache entry.
+// Keep the retirement fence outside the deleted tree; queued SSH commands may arrive on a fresh connection.
 pub(crate) fn retired_generation_path(lock: &str, generation: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(generation.trim().as_bytes());
     format!("{lock}.retired-{digest:x}")
 }
 
-/// Build the creator-side remote directory preparation script (`P1-3`):
-/// acquires the shared per-slot `flock`, creates the directory layout, and writes the durable
-/// generation marker (`REMOTE_SLOT_GEN_FILE`) atomically inside the lock.
 pub fn build_prepare_remote_dir_script(dir: &str, lock_path: &str, generation: &str) -> String {
     let d_q = shell_quote(dir);
     let l_q = shell_quote(lock_path);
@@ -251,9 +225,6 @@ pub fn build_prepare_remote_dir_script(dir: &str, lock_path: &str, generation: &
     )
 }
 
-/// Build ONE single atomic remote shell script (`P1-3`) that verifies the remote slot directory's
-/// durable generation marker under the shared per-slot `flock` **BEFORE** any destructive container
-/// or network removal begins.
 pub fn build_verify_remote_dir_generation_script(
     dir: &str,
     lock_path: &str,
@@ -285,16 +256,12 @@ pub fn build_verify_remote_dir_generation_script(
     )
 }
 
-/// Outcome of [`build_verify_remote_dir_generation_script`] (`P1-2`): strictly distinguishes a
-/// verified on-disk generation match from an absent directory so an absent directory is NEVER
-/// treated as a generation match when a live container exists without an archived container ID!
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemoteDirGenerationCheck {
     Matched,
     Absent,
 }
 
-/// Interpret the output of [`build_verify_remote_dir_generation_script`] fail-closed.
 pub fn parse_verify_remote_dir_generation_outcome(
     stdout: &str,
 ) -> ClusterResult<RemoteDirGenerationCheck> {
@@ -313,17 +280,6 @@ pub fn parse_verify_remote_dir_generation_outcome(
     }
 }
 
-/// Build ONE single atomic remote shell script (`P1-2` + `P1-3`) that:
-/// 1. **Requires** acquiring the shared per-slot `flock` (`remote_slot_lock_path`) — NEVER
-///    proceeds if `flock` is unavailable or held by a concurrent creator;
-/// 2. When `container_name` is given, **requires** Docker inspect to unambiguously confirm
-///    container absence naming the exact target container (end-anchored — prefix-sharing names
-///    like `No such object: kin-A2` or `No such container: kin-A-egress` NEVER match `kin-A`, and
-///    generic errors like `dial unix /var/run/docker.sock: connect: no such file or directory` or
-///    `context not found` always defer!);
-/// 3. **Requires** a regular, readable durable generation marker (`REMOTE_SLOT_GEN_FILE`) matching
-///    `expected_generation` byte-for-byte — NEVER falls back to directory `mtime` or accepts a
-///    missing/unreadable marker!
 pub fn build_atomic_b4_dir_cleanup_script(
     dir: &str,
     lock_path: &str,
@@ -386,7 +342,6 @@ pub fn build_atomic_b4_dir_cleanup_script(
     )
 }
 
-/// Interpret the output of [`build_atomic_b4_dir_cleanup_script`] fail-closed.
 pub fn parse_atomic_b4_dir_cleanup_outcome(stdout: &str) -> ClusterResult<bool> {
     let token = stdout
         .lines()
@@ -483,7 +438,6 @@ async fn remove_remote_slot_dir_if_verified(
     parse_atomic_b4_dir_cleanup_outcome(&out)
 }
 
-/// Verified immutable remote network identity persisted before container removal (`P1-4`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingRemoteNetwork {
     pub id: String,
@@ -504,8 +458,7 @@ impl PendingRemoteNetwork {
         Value::Object(obj)
     }
 
-    /// Parse persisted `pending_network` marker strictly (rejects name-only legacy strings that
-    /// lack an immutable network ID so a same-name replacement network can never be deleted!).
+    /// Rejects legacy name-only strings lacking an immutable network ID so replacement networks are never deleted.
     pub fn from_json(v: &Value) -> ClusterResult<Option<Self>> {
         if v.is_null() {
             return Ok(None);
@@ -567,8 +520,6 @@ impl PendingRemoteNetwork {
     }
 }
 
-/// Abstract backend for [`destroy_deferred_remote_slot_with_backend`] so B4 guard ordering and
-/// partial-retry flows (`P1-3` + `P1-4`) can be unit-tested cleanly without live SSH.
 #[async_trait::async_trait]
 pub trait DeferredRemoteBackend: Send + Sync {
     async fn inspect_container(&self, name: &str) -> ClusterResult<Option<Value>>;
@@ -602,7 +553,6 @@ fn is_private_slot_network_name(name: &str) -> bool {
     name.starts_with("kin-") && name.ends_with("-net") && name.len() > "kin--net".len()
 }
 
-/// Inspect and build a verified [`PendingRemoteNetwork`] from an inspected Docker network object.
 fn build_verified_pending_network(
     vm_id: &str,
     expected_name: &str,
@@ -634,7 +584,6 @@ fn build_verified_pending_network(
         .map(str::to_owned);
     if let Some(ref owner) = owner_vm {
         if owner != vm_id {
-            // P1-5 (N1): NEVER collapse a conflicting owner into `Ok(None)` — defer fail-closed!
             return Err(ClusterError::new(
                 409,
                 "remote_network_owner_mismatch",
@@ -648,9 +597,7 @@ fn build_verified_pending_network(
             shared: false,
         }));
     }
-    // Round 10 P1-3: Private `kin-<slot>-net` networks MUST carry an affirmative
-    // `kin.egress.vm == vm_id` label; absent/blank labels fail closed BEFORE removing the main
-    // container so network persistence & helper cleanup can never be skipped!
+    // Private `kin-<slot>-net` networks require an affirmative `kin.egress.vm` label; fail closed before container removal.
     if is_private_slot_network_name(name) || is_private_slot_network_name(expected_name) {
         return Err(ClusterError::new(
             409,
@@ -669,13 +616,6 @@ fn build_verified_pending_network(
     Ok(None)
 }
 
-/// Verify that a remote network release outcome is genuinely settled (`P1-4`):
-/// - `released == true` -> removed;
-/// - `absent == true` -> confirmed already absent;
-/// - `reason == "in_use" && shared == true` -> intentional shared egress network serving other live slots.
-///
-/// Anything else (including `released: false, reason: "in_use"` on a per-slot/unshared network!)
-/// fails closed so B4 stays pending and is NOT cleared.
 fn ensure_remote_network_release_settled(res: &Value) -> ClusterResult<()> {
     if res.get("released").and_then(Value::as_bool) == Some(true) {
         return Ok(());
@@ -695,18 +635,6 @@ fn ensure_remote_network_release_settled(res: &Value) -> ClusterResult<()> {
     ))
 }
 
-/// Core B4 deferred-remote teardown state machine (`P1-3` + `P1-4`):
-/// 1. Verifies container identity (if present) AND verifies the remote slot directory generation
-///    marker under the shared `flock` **BEFORE** any destructive container or network mutation!
-/// 2. If container is present and uses an owned network, inspects the network, verifies ownership,
-///    and durably persists its immutable `PendingRemoteNetwork` (`id`, `name`, `owner_vm_id`,
-///    `shared`) BEFORE removing the container.
-/// 3. Removes the container strictly by immutable container ID, releases the network strictly by
-///    immutable network ID while verifying the release outcome (never discarding blocked `in_use`),
-///    and removes the remote directory under shared `flock` + generation marker.
-/// 4. On retry when the container is already absent, STILL verifies the remote generation guard,
-///    re-checks and releases any persisted `PendingRemoteNetwork` by immutable ID (rejecting
-///    same-name/different-ID replacements and blocked releases), and removes the directory.
 pub async fn destroy_deferred_remote_slot_with_backend<B: DeferredRemoteBackend>(
     backend: &B,
     vm_id: &str,
@@ -735,10 +663,7 @@ pub async fn destroy_deferred_remote_slot_with_backend<B: DeferredRemoteBackend>
                         "远端容器缺少不可变容器 ID，拒绝按名称删除",
                     )
                 })?;
-            // P1-2 / P1-3: Verify the remote directory generation marker under shared flock BEFORE
-            // mutating any container or network! Strictly distinguish `Absent` from `Matched`:
-            // NEVER treat an absent directory as a generation match when a live container exists
-            // without a verified archived container ID!
+            // Verify remote dir generation under flock before mutation; never treat Absent as Matched without archived container ID.
             let dir_check = backend
                 .verify_remote_slot_dir_generation(vm_id, dir_generation.as_deref())
                 .await?;
@@ -765,12 +690,10 @@ pub async fn destroy_deferred_remote_slot_with_backend<B: DeferredRemoteBackend>
             } else {
                 None
             };
-            // P1-4: Durably persist the verified immutable network ID & ownership BEFORE removing
-            // the container so a partial-failure retry removes strictly by immutable ID!
+            // Persist verified immutable network ID before removing the container so partial-failure retries remove by ID.
             if let Some(ref pnet) = verified_net {
                 backend.persist_pending_network(pnet).await?;
             }
-            // P1-3: Remove strictly by immutable inspected container ID (never reusable name!).
             backend.remove_container_by_id(live_cid).await?;
             if let Some(ref pnet) = verified_net {
                 let rel = backend.release_remote_egress_verified(vm_id, pnet).await?;
@@ -780,11 +703,9 @@ pub async fn destroy_deferred_remote_slot_with_backend<B: DeferredRemoteBackend>
                 .remove_remote_slot_dir_if_verified(vm_id, dir_generation.as_deref())
                 .await?;
         } else {
-            // P1-3: Verify generation guard BEFORE mutating any network on retry too!
             backend
                 .verify_remote_slot_dir_generation(vm_id, dir_generation.as_deref())
                 .await?;
-            // Container already absent: release/confirm persisted pending network by immutable ID.
             if let Some(pnet) = persisted_pending_network {
                 let rel = backend.release_remote_egress_verified(vm_id, pnet).await?;
                 ensure_remote_network_release_settled(&rel)?;
@@ -877,7 +798,6 @@ where
     }
 }
 
-/// Archived identity + partial-retry context for [`destroy_deferred_remote_slot`].
 #[derive(Clone, Debug, Default)]
 pub struct DeferredRemoteSpec<'a> {
     pub expected_container_id: Option<&'a str>,
@@ -886,7 +806,6 @@ pub struct DeferredRemoteSpec<'a> {
     pub persisted_pending_network: Option<PendingRemoteNetwork>,
 }
 
-/// Safe B4 deferred-remote cleanup (`P1-3` + `P1-4`).
 pub async fn destroy_deferred_remote_slot<F>(
     mgr: &Arc<ClusterManager>,
     vm_id: &str,
@@ -917,16 +836,6 @@ where
     .await
 }
 
-/// `P1-3` + `P1-5 (N1)`: Release a verified remote egress network strictly by its immutable
-/// network ID using any [`vm2_slot::docker_engine::Engine`], enforcing:
-/// 1. For private networks, BOTH the persisted `owner_vm_id` AND the live network's
-///    `Labels["kin.egress.vm"]` MUST equal the requested `vm_id` (deferring any cross-owner or
-///    conflicting record fail-closed!).
-/// 2. Any per-slot egress helper container MUST pass ownership label verification
-///    (`kin.egress == "1"` and `kin.egress.vm == vm_id`) and is removed strictly by its verified
-///    **immutable container ID** (never by reusable name!).
-/// 3. Network deletion uses [`vm2_slot::docker_engine::Engine::remove_network_strict`] so HTTP
-///    403 and 409 are NEVER silently mapped to `released: true`!
 pub async fn release_remote_egress_by_id_with_engine<
     C: vm2_slot::docker_engine::DockerConnector,
 >(
@@ -941,7 +850,6 @@ pub async fn release_remote_egress_by_id_with_engine<
             "远端网络缺少不可变网络 ID，拒绝按名称删除",
         ));
     }
-    // P1-5 (N1): Persisted owner on a private network MUST match the requested `vm_id`!
     if let Some(ref exp_owner) = net.owner_vm_id
         && exp_owner != vm_id
     {
@@ -976,8 +884,6 @@ pub async fn release_remote_egress_by_id_with_engine<
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|x| !x.is_empty());
-    // P1-5 (N1): Live owner label MUST match requested `vm_id` whenever present OR on any private
-    // network!
     if let Some(actual_owner) = label_owner
         && actual_owner != vm_id
     {
@@ -1016,8 +922,6 @@ pub async fn release_remote_egress_by_id_with_engine<
             "network_id": net.id,
         }));
     }
-    // P1-5 (N1): Inspect the per-slot egress helper container's labels & immutable ID first, and
-    // remove strictly by its verified immutable container ID (NEVER by reusable name!).
     if label_owner == Some(vm_id) {
         let helper = format!("{}-egress", container_name(vm_id));
         if let Some(hinfo) = docker
@@ -1071,7 +975,7 @@ pub async fn release_remote_egress_by_id_with_engine<
                 })?;
         }
     }
-    // P1-3: Strictly distinguish 204/404 from 403/409 so B4 NEVER clears when Docker refuses DELETE!
+    // Distinguish 204/404 from 403/409 so deferred cleanup never clears when Docker refuses DELETE.
     match docker
         .remove_network_strict(&net.id)
         .await
@@ -1088,8 +992,6 @@ pub async fn release_remote_egress_by_id_with_engine<
             "network_id": net.id,
         })),
         vm2_slot::docker_engine::NetworkDeleteOutcome::InUseOrForbidden(status) => {
-            // Re-inspect by immutable ID to distinguish a concurrent disappearance or an
-            // intentional shared network from a blocked release (403/409 on private or forbidden).
             if status == 409 && net.shared && label_owner.is_none() {
                 let recheck = docker.inspect_network(&net.id).await.map_err(engine_err)?;
                 match recheck {
@@ -1140,7 +1042,6 @@ pub async fn release_remote_egress_by_id_with_engine<
     }
 }
 
-/// `P1-4`: Release a verified remote egress network strictly by its immutable network ID.
 pub async fn release_remote_egress_by_id(
     s: &NodeSession,
     vm_id: &str,
@@ -1151,8 +1052,7 @@ pub async fn release_remote_egress_by_id(
 
 fn remove_slot_dir_script(dir: &str, vm_id: &str, generation: Option<&str>) -> String {
     let lock = remote_slot_lock_path(dir, vm_id);
-    // An unversioned legacy slot may have a remotely minted marker. Retire the
-    // empty generation under the same flock checked by both prepare scripts.
+    // Legacy slots may have a remotely minted marker; retire empty generation under the shared flock.
     let generation = generation.unwrap_or("").trim();
     let retired = shell_quote(&retired_generation_path(&lock, generation));
     format!(
@@ -1171,7 +1071,6 @@ fn remove_slot_dir_script(dir: &str, vm_id: &str, generation: Option<&str>) -> S
     )
 }
 
-/// `removeRemoteSlotDir(vm, session)`.
 async fn remove_remote_slot_dir(
     s: &NodeSession,
     vm_id: &str,
@@ -1188,8 +1087,6 @@ async fn remove_remote_slot_dir(
     Ok(())
 }
 
-/// `releaseRemoteEgress(session, networkMode)`: only an owned, empty exit network loses its
-/// helper container, iptables rows, network and config dir. Other networks are left alone.
 pub async fn release_remote_egress(s: &NodeSession, network: &str) -> ClusterResult<Value> {
     if network.is_empty() {
         return Ok(json!({"released": false}));
@@ -1217,7 +1114,6 @@ pub async fn release_remote_egress(s: &NodeSession, network: &str) -> ClusterRes
     {
         return Ok(json!({"released": false, "reason": "in_use"}));
     }
-    // Per-slot exits (`kin-<id>-net`): helper `kin-<id>-egress`, config `<slot>/egress`.
     if let Some(vm_id) = info
         .pointer("/Labels/kin.egress.vm")
         .and_then(Value::as_str)
@@ -1239,10 +1135,6 @@ pub async fn release_remote_egress(s: &NodeSession, network: &str) -> ClusterRes
     Ok(json!({"released": true, "network": network}))
 }
 
-/// The slot's local relay sockets and the node-side directory (`prepareRemoteDir`).
-/// P1-3: Acquires the shared per-slot `flock` (`remote_slot_lock_path`) and writes the durable
-/// generation marker (`REMOTE_SLOT_GEN_FILE`) atomically so B4 deferred cleanup can never delete
-/// a newly created or overlapping slot directory!
 pub async fn prepare_remote_dir(s: &NodeSession, vm_id: &str) -> ClusterResult<String> {
     let dir = remote_slot_dir(&s.host, vm_id);
     let lock_path = remote_slot_lock_path(&dir, vm_id);
@@ -1352,7 +1244,6 @@ mod p1_c_tests {
     fn p1_c_verify_deferred_remote_identity_refuses_reused_or_unverifiable_containers() {
         let arch_ms = vm2_slot::lifecycle::parse_iso_ms("2026-01-01T12:00:00Z").unwrap();
 
-        // Matching container ID + Created before archive -> OK
         let ok_inspected = json!({
             "Id": "ctr-old-1",
             "Created": "2026-01-01T11:00:00Z",
@@ -1362,7 +1253,6 @@ mod p1_c_tests {
                 .is_ok()
         );
 
-        // Mismatched container ID -> 409 remote_slot_reused_generation_mismatch
         let reused_cid = json!({
             "Id": "ctr-new-reused",
             "Created": "2026-01-01T11:00:00Z",
@@ -1371,7 +1261,6 @@ mod p1_c_tests {
             .unwrap_err();
         assert_eq!(err.code, "remote_slot_reused_generation_mismatch");
 
-        // Created AFTER archive -> 409 remote_slot_created_after_archive
         let newer = json!({
             "Id": "ctr-old-1",
             "Created": "2026-01-01T12:05:00Z",
@@ -1379,12 +1268,9 @@ mod p1_c_tests {
         let err = verify_deferred_remote_identity(&newer, None, Some(arch_ms)).unwrap_err();
         assert_eq!(err.code, "remote_slot_created_after_archive");
 
-        // Neither container ID nor archive timestamp -> 409 remote_slot_identity_unverifiable
         let err = verify_deferred_remote_identity(&ok_inspected, None, None).unwrap_err();
         assert_eq!(err.code, "remote_slot_identity_unverifiable");
 
-        // P1-3 (Round 7): Real shell script tests for shared creator flock, fail-closed Docker
-        // inspect, durable generation marker (NO mtime fallback!), and matching creator generation.
         let tmp = std::env::temp_dir().join(format!(
             "vm2-b4-script-r7-{}-{}",
             std::process::id(),
@@ -1397,11 +1283,6 @@ mod p1_c_tests {
         let slot_dir = tmp.join("vm-b4-r7");
         let lock_path = remote_slot_lock_path(slot_dir.to_str().unwrap(), "vm-b4-r7");
 
-        // Fake docker binaries:
-        // (a) `docker_err`: daemon connection failure (exit 1, NOT "No such object") -> MUST defer!
-        // (b) `docker_sock_enoent`: `dial unix /var/run/docker.sock: connect: no such file or directory` -> MUST defer (P1-3)!
-        // (c) `docker_ctx_not_found`: `context not found` -> MUST defer (P1-3)!
-        // (d) `docker_absent`: unambiguous "Error: No such object: kin-vm-b4-r7" (exit 1) -> confirmed absent!
         let docker_err = tmp.join("fake-docker-err");
         let docker_sock_enoent = tmp.join("fake-docker-sock-enoent");
         let docker_ctx_not_found = tmp.join("fake-docker-ctx-not-found");
@@ -1453,7 +1334,6 @@ mod p1_c_tests {
             }
         }
 
-        // 0. Real POSIX `sh -n` syntax validation on ALL generated remote_slot.rs shell scripts!
         for script in [
             build_prepare_remote_dir_script(slot_dir.to_str().unwrap(), &lock_path, "gen-1"),
             build_prepare_remote_dir_script(slot_dir.to_str().unwrap(), &lock_path, ""),
@@ -1490,8 +1370,6 @@ mod p1_c_tests {
             );
         }
 
-        // 1. Directory WITHOUT `.kin-slot-gen` marker MUST defer (`remote_dir_marker_missing`) —
-        // NEVER fall back to directory mtime!
         std::fs::create_dir_all(&slot_dir).unwrap();
         let script_no_marker = build_atomic_b4_dir_cleanup_script(
             slot_dir.to_str().unwrap(),
@@ -1513,8 +1391,6 @@ mod p1_c_tests {
         );
         assert!(slot_dir.exists(), "dir without marker must NOT be deleted");
 
-        // 2. Creator prepares directory with durable generation marker `gen-creator-1` under the
-        // shared per-slot flock!
         let prep_script = build_prepare_remote_dir_script(
             slot_dir.to_str().unwrap(),
             &lock_path,
@@ -1537,8 +1413,6 @@ mod p1_c_tests {
             "gen-creator-1"
         );
 
-        // 3. Creator overlap / shared flock contention: holding an exclusive flock on `lock_path`
-        // causes B4 cleanup to defer (`remote_dir_cleanup_locked`) without deleting `slot_dir`!
         let mut locker = std::process::Command::new("sh")
             .arg("-c")
             .arg(format!(
@@ -1570,8 +1444,6 @@ mod p1_c_tests {
         );
         assert!(slot_dir.exists(), "locked dir must NOT be deleted");
 
-        // 4. Failed Docker inspect — INCLUDING socket ENOENT, `context not found`, AND prefix-sharing
-        // non-target container names (`kin-vm-b4-r72`, `kin-vm-b4-r7-egress`, P1-2) — MUST defer!
         for fake_docker in [
             &docker_err,
             &docker_sock_enoent,
@@ -1606,7 +1478,6 @@ mod p1_c_tests {
             );
         }
 
-        // 5. Mismatched generation (creator overwrote dir with `gen-creator-2`) -> deferred!
         let script_mismatch = build_atomic_b4_dir_cleanup_script(
             slot_dir.to_str().unwrap(),
             &lock_path,
@@ -1627,7 +1498,6 @@ mod p1_c_tests {
         );
         assert!(slot_dir.exists(), "mismatched generation dir must remain");
 
-        // 6. Matching generation + confirmed Docker absence + shared flock acquired -> REMOVED!
         let out_ok = std::process::Command::new("sh")
             .arg("-c")
             .arg(&script_no_marker)
@@ -1717,8 +1587,6 @@ mod p1_c_tests {
                     .lock()
                     .push(format!("release_network:{}", network.id));
                 let cur_id = self.live_network_id.lock().clone();
-                // Simulate Docker inspect by immutable ID: a replacement network with a different
-                // ID is NOT matched by the old immutable ID!
                 if cur_id != network.id {
                     return Ok(json!({
                         "released": false,
@@ -1781,8 +1649,6 @@ mod p1_c_tests {
             events: SyncMutex::new(Vec::new()),
         };
 
-        // Attempt 0 (P1-3): Mismatched remote directory generation MUST abort BEFORE removing
-        // container or network!
         let r0 = destroy_deferred_remote_slot_with_backend(
             &backend,
             "vm-b4-net-retry",
@@ -1804,9 +1670,6 @@ mod p1_c_tests {
             "P1-3: zero destructive actions allowed before generation verification"
         );
 
-        // Attempt 0b (Round 9 P1-2): `ABSENT` directory + live container with NO archived
-        // container ID MUST defer (`remote_slot_live_container_dir_absent_unverifiable`), NOT
-        // treat `ABSENT` as a generation match and remove on timestamp alone!
         backend.generation_mismatch.store(false, Ordering::Release);
         backend.dir_absent.store(true, Ordering::Release);
         backend.events.lock().clear();
@@ -1830,8 +1693,6 @@ mod p1_c_tests {
         );
         backend.dir_absent.store(false, Ordering::Release);
 
-        // Attempt 1: generation matches; immutable network ID persisted BEFORE container removal;
-        // network removal fails!
         backend.events.lock().clear();
         let r1 = destroy_deferred_remote_slot_with_backend(
             &backend,
@@ -1874,8 +1735,6 @@ mod p1_c_tests {
             "verify_gen < persist_network < remove_container required: {ev1:?}"
         );
 
-        // Attempt 2a (P1-4): `released: false, reason: "in_use"` (non-shared) MUST keep B4 pending
-        // (`ok: false`, `remote_network_release_blocked`), NEVER cleared!
         backend.events.lock().clear();
         backend.return_blocked_in_use.store(true, Ordering::Release);
         let r2a = destroy_deferred_remote_slot_with_backend(
@@ -1897,8 +1756,6 @@ mod p1_c_tests {
             .return_blocked_in_use
             .store(false, Ordering::Release);
 
-        // Attempt 2b (P1-4): Same-name replacement network with DIFFERENT immutable ID
-        // (`net-id-replacement-999`) MUST NOT be deleted on retry!
         backend.events.lock().clear();
         backend.fail_network_release.store(false, Ordering::Release);
         *backend.live_network_id.lock() = "net-id-replacement-999".into();
@@ -1918,8 +1775,6 @@ mod p1_c_tests {
             "P1-4: same-name replacement network with different ID must NOT be deleted: {ev2b:?}"
         );
 
-        // Attempt 3: Original network ID still present & now removable -> removes strictly by
-        // immutable ID `net-id-orig-111`, cleans dir, confirms teardown!
         backend.events.lock().clear();
         *backend.live_network_id.lock() = "net-id-orig-111".into();
         let r3 = destroy_deferred_remote_slot_with_backend(
@@ -1949,7 +1804,6 @@ mod p1_c_tests {
             ]
         );
 
-        // Reject legacy name-only string pending_network without immutable ID!
         assert_eq!(
             PendingRemoteNetwork::from_json(&json!("kin-vm-b4-net"))
                 .unwrap_err()
@@ -1965,7 +1819,6 @@ mod p1_c_tests {
         use tokio::net::UnixListener;
         use vm2_slot::docker_engine::{Engine, UnixConnector};
 
-        // 1. First-pass conflicting owner MUST defer (`remote_network_owner_mismatch`), NOT `Ok(None)`!
         let conflict_err = build_verified_pending_network(
             "slot-A",
             "kin-slot-b-net",
@@ -1978,8 +1831,6 @@ mod p1_c_tests {
         .unwrap_err();
         assert_eq!(conflict_err.code, "remote_network_owner_mismatch");
 
-        // 1b. Round 10 P1-3: Private `kin-slot-A-net` with absent OR blank `kin.egress.vm` label
-        // MUST defer fail-closed BEFORE removing the main container (zero destructive calls)!
         for bad_labels in [json!({}), json!({ "kin.egress.vm": "   " })] {
             struct MissingLabelBackend {
                 labels: Value,
@@ -2175,8 +2026,6 @@ mod p1_c_tests {
 
         let eng = Engine::new(UnixConnector::new(&sock), "");
 
-        // 2. P1-5 (N1): Cross-owner retry — pending record for slot-A listing owner_vm_id="slot-B"
-        // while live network also says "slot-B" MUST defer and send ZERO DELETEs!
         let cross_net = PendingRemoteNetwork {
             id: "net-b-1".into(),
             name: "kin-slot-b-net".into(),
@@ -2192,8 +2041,6 @@ mod p1_c_tests {
             "P1-5: cross-owner retry must not delete B's helper or network"
         );
 
-        // 3. P1-5 (N1): Replaced helper container with mismatched owner ("slot-other") -> deferred,
-        // ZERO DELETE calls sent!
         state.lock().helper_owner = "slot-other".into();
         let net_a = PendingRemoteNetwork {
             id: "net-a-1".into(),
@@ -2210,7 +2057,6 @@ mod p1_c_tests {
             "P1-5: mismatched helper must NOT be deleted"
         );
 
-        // 4. P1-3: Real Engine HTTP 409 and HTTP 403 DELETE responses MUST NOT settle/clear B4!
         state.lock().helper_owner = "slot-A".into();
         for status in [409u16, 403u16] {
             state.lock().net_delete_status = status;
@@ -2241,7 +2087,6 @@ mod p1_c_tests {
             );
         }
 
-        // 5. P1-3: HTTP 404 DELETE confirms absence and settles cleanly!
         state.lock().net_delete_status = 404;
         state.lock().delete_paths.clear();
         let res_404 = release_remote_egress_by_id_with_engine(&eng, "slot-A", &net_a)

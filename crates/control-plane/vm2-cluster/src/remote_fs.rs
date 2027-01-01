@@ -1,10 +1,3 @@
-//! File operations on a node over its SSH link (`cluster/remote-fs.mjs`).
-//!
-//! Writes are temp + rename (kin-kernel hot-reloads kernel.json and must never see half a
-//! file); the temp is opened `O_EXCL` (never follows a planted symlink) and mode / owner are set
-//! on the open handle. Reads refuse symlinks (`iflag=nofollow`, or a regular-file check on BSD
-//! dd). Directory scripts never follow a final component.
-
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -14,24 +7,21 @@ use crate::ssh::session::{SshSession, exec_collect, shell_quote};
 use crate::ssh::sftp::{FX_NO_SUCH_FILE, Sftp, SftpError};
 use crate::ssh::text::{js_slice_tail, js_trim};
 
-/// SFTP WRITE payloads stay under the 32 KiB every server accepts.
+/// Keep SFTP WRITE chunks under 32 KiB for broad server compatibility.
 pub const WRITE_CHUNK: usize = 32 * 1024;
 pub const WRITE_WINDOW: usize = 32;
 
-/// Owner of a written file (`{ uid, gid }`, only for a root SSH session).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Owner {
     pub uid: u32,
     pub gid: u32,
 }
 
-/// Source of the random names (`crypto.randomBytes(8)` / `crypto.randomUUID()`); tests pin it.
 pub trait NameRng: Send + Sync {
     fn hex8(&self) -> String;
     fn uuid(&self) -> String;
 }
 
-/// OS randomness.
 pub struct OsRng;
 
 impl NameRng for OsRng {
@@ -47,7 +37,6 @@ fn sftp_error(err: &SftpError, what: &str) -> ClusterError {
     ClusterError::new(502, "sftp_failed", format!("{what}：{}", err.message))
 }
 
-/// `path.posix.dirname`.
 pub fn posix_dirname(p: &str) -> String {
     if p.is_empty() {
         return ".".into();
@@ -70,7 +59,6 @@ pub fn posix_dirname(p: &str) -> String {
     }
 }
 
-/// `writeRemoteFile(sftp, file, data, { mode, owner, timeoutMs })`.
 pub async fn write_remote_file(
     sftp: &dyn Sftp,
     rng: &dyn NameRng,
@@ -157,10 +145,9 @@ pub(crate) async fn write_body(
     }
 }
 
-/// `Promise.allSettled` over futures polled together (keeps request order on the wire).
 async fn futures_join_all<F: std::future::Future>(futs: Vec<F>) -> Vec<F::Output> {
     let mut pinned: Vec<_> = futs.into_iter().map(Box::pin).collect();
-    // Poll all of them concurrently; the first poll of each sends its request in index order.
+    // Poll concurrently so the first poll of each future dispatches requests in index order.
     let mut done: Vec<Option<F::Output>> = (0..pinned.len()).map(|_| None).collect();
     std::future::poll_fn(|cx| {
         let mut pending = false;
@@ -182,7 +169,6 @@ async fn futures_join_all<F: std::future::Future>(futs: Vec<F>) -> Vec<F::Output
     done.into_iter().flatten().collect()
 }
 
-/// `remoteFileSha256(client, file)`: regular-file hash, `None` when missing; a symlink is not hashed.
 pub async fn remote_file_sha256(s: &dyn SshSession, file: &str) -> ClusterResult<Option<String>> {
     let script = format!(
         "f={}; if [ -L \"$f\" ] || [ ! -f \"$f\" ]; then exit 3; fi; sha256sum \"$f\"",
@@ -230,7 +216,6 @@ pub async fn remote_file_sha256(s: &dyn SshSession, file: &str) -> ClusterResult
     Ok(Some(hash))
 }
 
-/// `` `exit ${code}` `` (`null` prints as `exit null`).
 pub fn exit_text(code: Option<i64>) -> String {
     match code {
         Some(c) => format!("exit {c}"),
@@ -238,7 +223,6 @@ pub fn exit_text(code: Option<i64>) -> String {
     }
 }
 
-/// The script of `readRemoteFileNoFollow` (exported for the goldens).
 pub fn read_no_follow_script(file: &str, cap: usize) -> String {
     let blocks = 1.max(cap.div_ceil(65536));
     [
@@ -256,7 +240,6 @@ pub fn read_no_follow_script(file: &str, cap: usize) -> String {
     .join(" ")
 }
 
-/// `readRemoteFileNoFollow(client, file, { maxBytes = 1 MiB })`.
 pub async fn read_remote_file_no_follow(
     s: &dyn SshSession,
     file: &str,
@@ -293,7 +276,6 @@ pub async fn read_remote_file_no_follow(
     Ok(Some(bytes))
 }
 
-/// `Buffer.from(s, 'base64')`: lenient (stops at the first invalid character, padding optional).
 pub fn node_base64_decode(s: &str) -> Vec<u8> {
     let clean: String = s
         .chars()
@@ -311,7 +293,6 @@ pub fn node_base64_decode(s: &str) -> Vec<u8> {
         .unwrap_or_default()
 }
 
-/// `remoteSymlink(sftp, target, linkPath)`: atomic replace, no-op when already right.
 pub async fn remote_symlink(
     sftp: &dyn Sftp,
     rng: &dyn NameRng,
@@ -348,7 +329,6 @@ pub async fn remote_symlink(
     }
 }
 
-/// `privateDirectoriesScript(dirs, owner)`.
 pub fn private_directories_script(dirs: &[String], owner: Option<Owner>) -> String {
     let own = match owner {
         None => String::new(),
@@ -376,7 +356,6 @@ pub fn private_directories_script(dirs: &[String], owner: Option<Owner>) -> Stri
         .join(" ")
 }
 
-/// `runRemote(client, script, { timeoutMs = 60_000, code })`: non-zero exit is an error with stderr.
 pub async fn run_remote(
     s: &dyn SshSession,
     script: &str,

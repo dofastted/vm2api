@@ -9,7 +9,6 @@ function pad2(n: number): string {
   return String(n).padStart(2, '0')
 }
 
-/** 解析槽位编号：`vm-a-01` / `vm-c-01` / `g-01` / 旧 `vm-01` / `vm-codex-01` / `gemini-01`。 */
 export function parseSlotCode(
   s: string | null | undefined
 ): ParsedSlotCode | null {
@@ -46,7 +45,6 @@ export function parseSlotCode(
   return null
 }
 
-/** 从 `vm-a-07` / `vm-c-07` / `g-07` / `vm-07` / `07` / `7` 里解析出序号，解析不出返回 null。 */
 export function parseVmNum(s: string | null | undefined): number | null {
   const parsed = parseSlotCode(s)
   if (parsed) return parsed.seq
@@ -55,12 +53,6 @@ export function parseVmNum(s: string | null | undefined): number | null {
   return m ? Number(m[1]) : null
 }
 
-/**
- * 由名称派生槽位 id：纯数字名或旧 `vm-NN` 走 `vm-NN`，
- * 规范编号 `vm-a-NN` / `vm-c-NN` / `g-NN` 保持原样，其余清洗掉非法字符。
- * 清洗后开头的 `-`/`_` 去掉（`张三-1` 以前会变成 `-1`，这种 id 的 CRAG 槽删不掉）；
- * 只剩数字或什么都不剩时返回空串，交给后端自动编号。
- */
 export function vmIdOf(name: string): string {
   const x = String(name || '').trim()
   const legacy = x.match(/^vm-0*(\d+)$/i) || x.match(/^0*(\d+)$/)

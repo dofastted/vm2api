@@ -87,6 +87,7 @@ pub struct AdmittedCandidate<'a> {
     pub sub_weight: u32,
     pub member_role: MemberRole,
     pub member_order: i32,
+    pub member_index: Option<usize>,
     pub is_probe_one: bool,
     pub is_ban_probe: bool,
     pub node_cfg: &'a BackendNodeConfig,
@@ -836,7 +837,7 @@ fn evaluate_anthropic_gates(
 
     let u5 = (metrics.quota_util_5h_pct as f64 / 100.0).clamp(0.0, 1.0);
     let u7 = (metrics.quota_util_7d_pct as f64 / 100.0).clamp(0.0, 1.0);
-    let overshoot = policy.quota.gate_overshoot.clamp(0.0, 0.10);
+    let overshoot = scheduler_proto::normalize_gate_overshoot(policy.quota.gate_overshoot);
     let eps = 1e-9;
 
     let mut hard_quota_gated = false;
@@ -2237,7 +2238,7 @@ pub(crate) fn filter_members_for_selection<'a>(
 
     let continuation_home = bound_continuation_home(req, continuing_node);
 
-    for member in &pool.members {
+    for (member_index, member) in pool.members.iter().enumerate() {
         if continuation_home.is_some_and(|home| *home != member.node_key) {
             continue;
         }
@@ -2506,6 +2507,7 @@ pub(crate) fn filter_members_for_selection<'a>(
             sub_weight,
             member_role: member.member_role,
             member_order: member.member_order,
+            member_index: Some(member_index),
             is_probe_one,
             is_ban_probe: cls.ban_probe && !is_probe_one,
             node_cfg: node,
@@ -3229,6 +3231,7 @@ pub(crate) fn evaluate_pool_member_live<'a>(
         sub_weight,
         member_role: member.member_role,
         member_order: member.member_order,
+        member_index: None,
         is_probe_one: false,
         is_ban_probe: cls.ban_probe,
         node_cfg: node,

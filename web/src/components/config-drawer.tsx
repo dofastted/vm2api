@@ -33,7 +33,6 @@ export function ConfigDrawer() {
   const { resetDir } = useDirection()
   const { resetTheme } = useTheme()
   const { resetLayout } = useLayout()
-  // 侧栏和布局只有电脑版在用；手机上不显示，也不能顺手重置掉。
   const isMobile = useIsMobile()
 
   const handleReset = () => {
@@ -100,7 +99,6 @@ function SectionTitle({
   title: string
   showReset?: boolean
   onReset?: () => void
-  /** Shown on the small per-section reset (RotateCcw) for accessibility and tests. */
   resetAriaLabel?: string
   className?: string
 }) {

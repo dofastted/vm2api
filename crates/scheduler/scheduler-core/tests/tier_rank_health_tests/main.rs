@@ -130,6 +130,12 @@ async fn kernel_busy_never_contributes_to_two_node_503_poison_abort() {
 }
 
 #[tokio::test]
+async fn dead_codex_credential_stays_out_across_restart_until_reimport() {
+    cooldown_sink_and_probe_one::dead_codex_credential_stays_out_across_restart_until_reimport()
+        .await;
+}
+
+#[tokio::test]
 async fn all_cooled_probe_one_allows_single_soonest_probe_and_recovers_on_success() {
     cooldown_sink_and_probe_one::all_cooled_probe_one_allows_single_soonest_probe_and_recovers_on_success().await;
 }
@@ -542,8 +548,8 @@ async fn fast_path_decays_expired_quota_before_ranking() {
 }
 
 #[tokio::test]
-async fn selection_probe_budget_caps_at_64() {
-    ranking_and_swrr::selection_probe_budget_caps_at_64().await;
+async fn selection_probe_budget_covers_each_distinct_candidate() {
+    ranking_and_swrr::selection_probe_budget_covers_each_distinct_candidate().await;
 }
 
 #[tokio::test]
@@ -762,4 +768,10 @@ async fn gemini_host_observe_health_200_recovers_while_fleet_breaker_tripped() {
 #[tokio::test]
 async fn hot_added_node_seeds_swrr_to_peer_median_and_rotates_evenly_despite_occupied_seats() {
     ranking_and_swrr::hot_added_node_seeds_swrr_to_peer_median_and_rotates_evenly_despite_occupied_seats().await;
+}
+
+#[tokio::test]
+async fn v2_s3_gemini_health_group_429_sets_cold_inspect_and_blocks_acquire() {
+    gemini_pool_and_quota::v2_s3_gemini_health_group_429_sets_cold_inspect_and_blocks_acquire()
+        .await;
 }

@@ -41,7 +41,6 @@ export type KeyActions = {
   test: (key: ApiKeyEntry) => void
   testAll: () => void
   add: () => void
-  /** 返回失败原因，成功时为空。 */
   replace: (key: ApiKeyEntry, value: string) => Promise<string>
   toggle: (key: ApiKeyEntry) => void
   setProxy: (key: ApiKeyEntry, proxyId: string) => void
@@ -165,14 +164,12 @@ function KeyRow({
   onReplacing: (on: boolean) => void
   actions: KeyActions
 }) {
-  // 选了「换密钥」后焦点要留在输入框里，不能被菜单收回去。
   const keepFocus = useRef(false)
   const status = keyStatus(apiKey, ctx)
   const result = ctx.results[apiKey.id] as TestResult | undefined
   const tail = apiKey.key_suffix || '????'
   const protocol = protocolOf(ep)
   const proxy = keyProxy(apiKey, ctx.proxies)
-  // 只有一把时，状态已经写在渠道名旁边，不重复。
   const same = keysOf(ep).length === 1 && health.label === status.label
   const cooledOk =
     status.id === 'cool' && result?.ok && ctx.now - result.at < JUST_NOW
@@ -341,7 +338,6 @@ function KeyRow({
   )
 }
 
-/** 密钥列表上面最多只有一句话：有情况说情况，没情况说多把怎么用。 */
 function listNote(ep: ApiEndpoint, health: Health): string {
   const many = keysOf(ep).length > 1
   if (health.id === 'alloff' && !ep.disabled)
@@ -366,7 +362,6 @@ export function KeyList({
   ctx: StatusContext
   health: Health
   batch: { done: number; total: number } | null
-  /** 正在保存的那几把。 */
   busyKeys: string[]
   model: string
   replacing: string | null

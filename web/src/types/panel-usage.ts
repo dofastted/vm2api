@@ -7,7 +7,6 @@ export type UsageAccountRow = {
   credential_mode?: 'oauth' | 'setup-token' | 'apikey' | string | null
   today_cost?: number
   total_cost?: number
-  /** 累计 token（含缓存），与 total_cost 同源。 */
   total_tokens?: number
   today_requests?: number
   today_input_tokens?: number

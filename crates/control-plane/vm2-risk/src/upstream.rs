@@ -1,17 +1,3 @@
-//! What counts as an upstream refusal, and how a real upstream HTTP 400 is classified.
-//!
-//! Ports (src/lib/core/refusal-guard.mjs unless noted):
-//! - `isUpstreamRefusal` :389, `classifyUpstreamRefusalSubtype` :430, `upstreamRiskReason` :458,
-//!   `classifyUpstream400` :616, `classifyUpstreamError` :731, the category table
-//!   `UPSTREAM_400_CATEGORIES` :47 and its reason helpers :94-116.
-//! - core/errors.mjs: `isUsagePolicyErrorMessage` :271, `isContentPolicyErrorCode` :295,
-//!   `isThirdPartyClientMessage` :304, `isUpstreamAuthenticationError` :649.
-//!
-//! The `result` argument is the Node hop result as a JSON value (`status`, `body`, `finalState`,
-//! `stopReason`, `upstreamError`, `providerResult.http_status`, `upstreamStatus`, `ok`,
-//! `upstreamExecutions`, `transportError`, `via`, `credential_ensure_failed`, `code`, `error_code`).
-//! Every regex runs on the JS (UTF-16) text with V8 semantics.
-
 use crate::js::{
     self, Obj, coalesce, get, is_str, is_true, join_truthy, number, path, string_or_empty, truthy,
 };
@@ -19,8 +5,6 @@ use std::borrow::Cow;
 use vm2_jscompat::json::Value;
 use vm2_jscompat::regexp::Re;
 use vm2_jscompat::string::{JsString, eq_str, to_lower, trim, w};
-
-// ------------------------------------------------------------------------------ errors.mjs
 
 static USAGE_POLICY_MESSAGE: Re = Re::new(
     r"usage policy|legal\/aup|unable to respond to this request|violate our usage|content_filter_refusal",
@@ -41,31 +25,25 @@ const CONTENT_POLICY_ERROR_CODES: &[&str] = &[
     "usage_policy",
 ];
 
-/// `ErrorCode.UPSTREAM_AUTH`.
 const UPSTREAM_AUTH_CODE: &str = "upstream_auth_error";
 
-/// errors.mjs:271 `isUsagePolicyErrorMessage(message)` on `String(message || '')`.
 pub fn is_usage_policy_error_message(text: &[u16]) -> bool {
     USAGE_POLICY_MESSAGE.test(text)
 }
 
-/// errors.mjs:304 `isThirdPartyClientMessage`.
 pub fn is_third_party_client_message(text: &[u16]) -> bool {
     THIRD_PARTY_CLIENT_MESSAGE.test(text) && !USAGE_POLICY_MESSAGE.test(text)
 }
 
-/// errors.mjs:295 `isContentPolicyErrorCode(code)`: `String(code || '').trim().toLowerCase()`.
 pub fn is_content_policy_error_code(code: Option<&Value>) -> bool {
     let s = to_lower(trim(&string_or_empty(code)));
     CONTENT_POLICY_ERROR_CODES.iter().any(|c| eq_str(&s, c))
 }
 
-/// errors.mjs:649 `isUpstreamAuthenticationError(status, body)`.
 pub fn is_upstream_authentication_error(status: Option<&Value>, body: Option<&Value>) -> bool {
     if number(status) == 401.0 {
         return true;
     }
-    // upstreamErrorType(body): body.error.type when truthy, 'error' for `{type:'error'}`, else null.
     let err_type = path(body, &["error", "type"]);
     let upstream_type_is_auth = if truthy(err_type) {
         is_str(err_type, "authentication_error")
@@ -82,8 +60,6 @@ pub fn is_upstream_authentication_error(status: Option<&Value>, body: Option<&Va
         .iter()
         .any(|v| is_str(*v, UPSTREAM_AUTH_CODE))
 }
-
-// ------------------------------------------------------------------------------ refusals
 
 fn is_reasoning_extraction_category(val: Option<&Value>) -> bool {
     let s = to_lower(trim(&string_or_empty(val)));
@@ -112,9 +88,7 @@ fn is_reasoning_extraction_text(lower_text: &[u16]) -> bool {
         )
 }
 
-/// refusal-guard.mjs:389 `isUpstreamRefusal(result, extra = {})`.
-/// Only genuine upstream HTTP 400 responses may be classified as upstream refusals;
-/// HTTP 200 `stop_reason == "refusal"`, 403, and 422 never poison refusal guards or bans.
+/// Only genuine upstream HTTP 400 responses count as refusals; 200/403/422 never poison guards.
 pub fn is_upstream_refusal(result: &Value, extra: Option<&Value>) -> bool {
     let r = Some(result);
     if http_status(result) != 400.0 {
@@ -174,7 +148,6 @@ pub fn is_upstream_refusal(result: &Value, extra: Option<&Value>) -> bool {
     codes.iter().any(|c| is_content_policy_error_code(*c))
 }
 
-/// `blocks.some(b => b?.type === 'refusal' && String(b.refusal || b.text || '').trim())`.
 fn has_refusal_block(body: Option<&Value>) -> bool {
     get(body, "content")
         .and_then(Value::as_array)
@@ -197,7 +170,6 @@ static UNABLE_TO_RESPOND_RE: Re = Re::new(
 );
 const API_REFUSAL_ERROR_CODES: &[&str] = &["content_filter_refusal", "content_filter", "refusal"];
 
-/// `[…].filter(v => typeof v === 'string' && v.trim()).map(v => v.trim().toLowerCase())`.
 fn string_codes(values: &[Option<&Value>]) -> Vec<JsString> {
     values
         .iter()
@@ -207,7 +179,6 @@ fn string_codes(values: &[Option<&Value>]) -> Vec<JsString> {
         .collect()
 }
 
-/// refusal-guard.mjs:430 `classifyUpstreamRefusalSubtype(result, lowerText)`.
 fn classify_upstream_refusal_subtype(result: &Value, lower_text: &[u16]) -> &'static str {
     let r = Some(result);
     let body = get(r, "body");
@@ -251,7 +222,6 @@ fn classify_upstream_refusal_subtype(result: &Value, lower_text: &[u16]) -> &'st
     "upstream:usage_policy"
 }
 
-/// The error text the classifiers read (type, codes, upstream error, messages, string body).
 fn error_text(result: &Value) -> JsString {
     let r = Some(result);
     let body = get(r, "body");
@@ -274,7 +244,6 @@ fn error_text(result: &Value) -> JsString {
     )
 }
 
-/// `Number(result?.providerResult?.http_status ?? result?.upstreamStatus ?? result?.status)`.
 fn http_status(result: &Value) -> f64 {
     let r = Some(result);
     number(coalesce(
@@ -291,7 +260,6 @@ static FLAGGED_SESSION_RE: Re = Re::new(
     "",
 );
 
-/// refusal-guard.mjs:458 `upstreamRiskReason(result, phrases)`; `""` when not a refusal.
 pub fn upstream_risk_reason(result: &Value, phrases: &[JsString]) -> &'static str {
     let r = Some(result);
     let status = number(get(r, "status"));
@@ -336,14 +304,9 @@ pub fn upstream_risk_reason(result: &Value, phrases: &[JsString]) -> &'static st
     }
 }
 
-// ------------------------------------------------------------------------------ HTTP 400
-
-/// `UPSTREAM_400_SESSION_REASON`.
 pub const UPSTREAM_400_SESSION_REASON: &str = "upstream_400";
-/// `UPSTREAM_400_SESSION_BLOCK_MS` (upstream's session ban; the fork uses it as the replay TTL).
 pub const UPSTREAM_400_SESSION_BLOCK_MS: i64 = 10 * 60_000;
 
-/// One row of `UPSTREAM_400_CATEGORIES`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Upstream400Category {
     pub key: &'static str,
@@ -365,7 +328,6 @@ const fn cat(key: &'static str, label: &'static str, block_session: bool) -> Ups
     }
 }
 
-/// refusal-guard.mjs:47 `UPSTREAM_400_CATEGORIES`, in declaration order.
 pub const UPSTREAM_400_CATEGORIES: &[Upstream400Category] = &[
     cat("auto_mode_classifier", "自动模式分类器侧请求", false),
     cat("gateway_local", "网关/内核本地前置拒绝", false),
@@ -400,7 +362,6 @@ pub const UPSTREAM_400_CATEGORIES: &[Upstream400Category] = &[
     cat("unknown", "其他上游 400 请求错误", false),
 ];
 
-/// `Object.hasOwn(UPSTREAM_400_CATEGORIES, key)`.
 pub fn upstream_400_category(key: &str) -> Option<&'static Upstream400Category> {
     UPSTREAM_400_CATEGORIES.iter().find(|c| c.key == key)
 }
@@ -410,12 +371,10 @@ fn category_or_unknown(key: &str) -> &'static Upstream400Category {
         .unwrap_or(&UPSTREAM_400_CATEGORIES[UPSTREAM_400_CATEGORIES.len() - 1])
 }
 
-/// :94 `isUpstream400Reason(reason)`.
 pub fn is_upstream_400_reason(reason: &str) -> bool {
     reason == UPSTREAM_400_SESSION_REASON || reason.starts_with("upstream_400:")
 }
 
-/// :101 `upstream400ReasonFor(category)`.
 pub fn upstream_400_reason_for(category: &str) -> String {
     format!(
         "{UPSTREAM_400_SESSION_REASON}:{}",
@@ -423,7 +382,6 @@ pub fn upstream_400_reason_for(category: &str) -> String {
     )
 }
 
-/// :106 `upstream400CategoryFromReason(reason)`.
 pub fn upstream_400_category_from_reason(reason: &str) -> &'static str {
     if !is_upstream_400_reason(reason) {
         return "";
@@ -435,12 +393,10 @@ pub fn upstream_400_category_from_reason(reason: &str) -> &'static str {
     category_or_unknown(&suffix).key
 }
 
-/// :113 `upstream400CategoryLabel(category)`.
 pub fn upstream_400_category_label(category: &str) -> &'static str {
     upstream_400_category(category).map_or("", |c| c.label)
 }
 
-/// `makeUpstream400Verdict(category, status)` result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Upstream400Verdict {
     pub status: f64,
@@ -470,7 +426,6 @@ impl Upstream400Verdict {
         }
     }
 
-    /// The Node object (`{status, category, group, blockSession, skipReason, reason, label}`).
     pub fn to_value(&self) -> Value {
         Obj::new()
             .num("status", self.status)
@@ -626,8 +581,7 @@ static BETA_OR_HEADER_RE: Re = Re::new(
     "i",
 );
 
-// Both raw JSON error bodies and decoded messages reach the classifiers. Match only the
-// header and its token list, so a neighbouring rejection survives in the same message.
+// Match only the anthropic-beta header and its token list so neighbouring rejections survive.
 static BETA_SEPARATORS_RE: Re = Re::new(r#"\\[nrt]|\\?["'`]"#, "g");
 static BETA_CLAUSE_RE: Re = Re::new(
     concat!(
@@ -646,8 +600,8 @@ static BETA_REJECTION_RE: Re = Re::new(
     "i",
 );
 
-/// `None` means the only beta error is a missing declaration. Mixed errors retain the
-/// rejected tokens for same-account recovery, without teaching the cache required tokens.
+/// `None` for a missing beta declaration alone; mixed errors keep rejected tokens for
+/// recovery without teaching the cache required tokens.
 pub fn beta_rejection_text(message: &str) -> Option<Cow<'_, str>> {
     if !message.to_ascii_lowercase().contains("anthropic-beta") {
         return Some(Cow::Borrowed(message));
@@ -669,14 +623,11 @@ pub fn beta_rejection_text(message: &str) -> Option<Cow<'_, str>> {
         .then(|| Cow::Owned(vm2_jscompat::string::lossy(&remaining)))
 }
 
-/// The model or account lacks a feature the request asks for, or Gemini wants a `thought_signature`
-/// the client did not replay. Neither is abuse, so the caller only needs the upstream's own answer.
 static CAPABILITY_RE: Re = Re::new(
     r"fast mode is not enabled|domains are not accessible|unsupported inline media mime type|audio input is not supported|tool batch requires (?:exactly )?one result|thought[_\s-]?signature",
     "i",
 );
 
-/// Whether an upstream 400 only reports an unsupported capability or parameter.
 pub fn is_capability_400(message: &str) -> bool {
     CAPABILITY_RE.test(&w(message))
 }
@@ -685,8 +636,6 @@ fn any_code(codes: &[JsString], set: &[&str]) -> bool {
     codes.iter().any(|c| set.iter().any(|s| eq_str(c, s)))
 }
 
-/// refusal-guard.mjs:616 `classifyUpstream400(result, { phrases, classifier })`: `None` when
-/// `result` is not a real upstream HTTP 400.
 pub fn classify_upstream_400(
     result: &Value,
     phrases: &[JsString],
@@ -799,7 +748,6 @@ pub fn classify_upstream_400(
     verdict("unknown")
 }
 
-/// refusal-guard.mjs:731 `classifyUpstreamError(result, phrases)` → `{ bucket, reason, status }`.
 pub fn classify_upstream_error(result: &Value, phrases: &[JsString]) -> Value {
     let status = {
         let n = http_status(result);
@@ -829,7 +777,6 @@ pub fn classify_upstream_error(result: &Value, phrases: &[JsString]) -> Value {
     out("other", "")
 }
 
-/// handle-protocol.mjs:346 `isUpstreamSessionBlockReason` (refusal-guard.mjs:264).
 pub fn is_upstream_session_block_reason(reason: &str) -> bool {
     matches!(
         reason,

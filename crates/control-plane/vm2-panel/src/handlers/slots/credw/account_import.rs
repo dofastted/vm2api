@@ -1,15 +1,3 @@
-//! Account-first unified import & configuration flow layered on the existing slot model:
-//!
-//! - `POST /api/panel/vms/account-import/auth-url`: starts a pre-slot Claude or Codex OAuth PKCE
-//!   flow through a chosen exit proxy (no slot required yet).
-//! - `POST /api/panel/vms/account-import/exchange`: exchanges the OAuth callback code server-side,
-//!   holds secret tokens ONLY inside the short-lived in-memory [`AuthDraftStore`] (15 min TTL,
-//!   caller-bound, single-use), and returns ONLY non-secret account metadata to auto-fill the UI.
-//! - `POST /api/panel/vms/account-import/commit`: validates ALL configuration fields upfront,
-//!   creates a new slot (or targets an existing slot), applies full manual/edited configuration
-//!   via [`super::super::patch::run_patch`], and commits either the server-side OAuth draft or
-//!   manual credentials atomically (with rollback cleanup of a newly created empty slot on error).
-
 use super::authlink::{codex_err_response, normalize_oauth_flavor};
 use super::commit::{CommitArgs, commit_imported_oauth};
 use super::edit::{is_sub2api_account_export, sub2api_account_to_oauth};
@@ -53,8 +41,6 @@ const SIWC_UNSUPPORTED_CODE: &str = "siwc_not_supported";
 const SIWC_UNSUPPORTED_MESSAGE: &str =
     "账号导入仅支持普通 Codex / Claude 账号；SIWC 请使用专用的 SIWC 授权入口";
 
-/// Detects explicit SIWC markers on an object (`flavor`, `type`, `mode`, `credential_mode`,
-/// `import_mode`, `source`, `authenticationKind`, `authentication_kind`).
 fn has_siwc_marker(v: &Value) -> bool {
     if crate::handlers::siwc_terms::is_siwc_request(v) {
         return true;
@@ -74,9 +60,6 @@ fn has_siwc_marker(v: &Value) -> bool {
     .any(|val| val.trim().eq_ignore_ascii_case("siwc"))
 }
 
-/// Recursively detects a SIWC credential payload (including JSON-encoded strings inside
-/// `manual_credential`, `authenticationKind`/`authentication_kind: "siwc"`, or
-/// `ext_agent_host_id`) so `account-import/commit` rejects SIWC before touching any slot.
 fn contains_siwc_payload(v: &Value, depth: usize) -> bool {
     if depth > 6 {
         return false;
@@ -115,7 +98,6 @@ fn random_hex_16() -> String {
     hex::encode(bytes)
 }
 
-/// Secret material held strictly in server memory until consumed by `commit` or expired.
 #[derive(Clone, Debug)]
 pub enum DraftSecret {
     Claude { grant: Grant, source: String },
@@ -158,7 +140,6 @@ impl AuthDraftStore {
         g.insert(draft.draft_id.clone(), draft);
     }
 
-    /// Verifies draft existence, TTL, caller binding, and platform WITHOUT consuming it yet.
     pub fn peek_verified(
         &self,
         draft_id: &str,
@@ -194,8 +175,7 @@ impl AuthDraftStore {
         Ok(draft.clone())
     }
 
-    /// Atomically verifies AND removes a draft in a single lock acquisition so concurrent
-    /// double-submits of the same `draft_id` can never both consume it.
+    /// Atomically verifies and removes a draft under one lock so concurrent submits cannot double-consume.
     pub fn take_verified(
         &self,
         draft_id: &str,
@@ -235,7 +215,6 @@ impl AuthDraftStore {
         ))
     }
 
-    /// Restores a draft when a commit fails transiently before consuming the credential.
     pub fn restore(&self, draft: AuthDraft, now_ms: i64) {
         if draft.expires_at_ms > now_ms {
             self.insert(draft, now_ms);
@@ -275,7 +254,6 @@ fn suggested_name_from_email(email: Option<&str>, fallback: Option<&str>) -> Opt
         .map(|s| s.chars().take(48).collect())
 }
 
-/// Builds strictly non-secret metadata from a Claude OAuth grant for frontend auto-fill.
 pub fn extract_claude_non_secret_profile(
     oauth: &Value,
     proxy_id: Option<&str>,
@@ -330,7 +308,6 @@ pub fn extract_claude_non_secret_profile(
     })
 }
 
-/// Sanitizes Codex draft profile metadata so ZERO token material can ever be echoed to the browser.
 pub fn sanitize_codex_non_secret_profile(
     raw: &Value,
     proxy_id: Option<&str>,
@@ -368,7 +345,6 @@ pub fn sanitize_codex_non_secret_profile(
     })
 }
 
-/// Validates every manual/edited configuration field BEFORE creating or mutating any slot.
 pub fn validate_account_config(
     config: &Map<String, Value>,
     is_codex: bool,
@@ -537,7 +513,6 @@ pub fn validate_account_config(
     Ok(())
 }
 
-/// Builds the subset of `config` keys accepted by `PATCH /api/panel/vms/:id`.
 fn extract_patch_body(config: &Map<String, Value>, is_codex: bool) -> Map<String, Value> {
     const ALLOWED_KEYS: &[&str] = &[
         "name",
@@ -590,7 +565,6 @@ fn extract_patch_body(config: &Map<String, Value>, is_codex: bool) -> Map<String
     out
 }
 
-/// `POST /api/panel/vms/account-import/auth-url`.
 pub async fn auth_url(State(state): State<PanelState>, body: Body) -> Response {
     let cx = match commit_ctx(&state) {
         Ok(c) => c,
@@ -668,7 +642,6 @@ pub async fn auth_url(State(state): State<PanelState>, body: Body) -> Response {
     }
 }
 
-/// `POST /api/panel/vms/account-import/exchange`.
 pub async fn exchange(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -1013,7 +986,6 @@ fn build_manual_claude_oauth(
     Ok(Some((Value::Object(o), None, inference)))
 }
 
-/// `POST /api/panel/vms/account-import/commit`.
 pub async fn commit(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -1057,7 +1029,6 @@ pub async fn commit(
         return siwc_not_supported();
     }
 
-    // 1. Resolve platform & target upfront before mutating anything.
     let existing_target = if let Some(ref tid) = target_vm_id {
         let Some(rec) = read_existing(&cx, tid) else {
             return err(404, "vm_not_found", "目标槽位不存在");
@@ -1080,9 +1051,20 @@ pub async fn commit(
     };
     let is_codex = platform == "openai";
 
-    // 2. Validate ALL manual/edited config fields BEFORE touching any slot or consuming draft.
     if let Err((status, code, message)) = validate_account_config(&config_obj, is_codex) {
         return err(status, &code, &message);
+    }
+    let patch_map = extract_patch_body(&config_obj, is_codex);
+    if target_vm_id.is_none()
+        && draft_id.is_none()
+        && create_obj.is_empty()
+        && patch_map.is_empty()
+        && manual_cred
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_none_or(Map::is_empty)
+    {
+        return err(400, "invalid_request", "请提供账号凭证、授权草稿或槽位配置");
     }
 
     let ident = auth.identity();
@@ -1094,7 +1076,6 @@ pub async fn commit(
             .as_ref(),
     );
     let now_ms = cx.now();
-    // Verify draft ownership, TTL, and platform upfront (without removing yet).
     let peeked_draft = if let Some(ref did) = draft_id {
         match AUTH_DRAFTS.peek_verified(
             did,
@@ -1110,7 +1091,6 @@ pub async fn commit(
         None
     };
 
-    // 3. Create slot when `target_vm_id` is omitted; otherwise reuse `existing_target`.
     let mut created_new = false;
     let mut allocated_proxy = Value::Null;
     let mut start_error = Value::Null;
@@ -1132,14 +1112,12 @@ pub async fn commit(
                 .entry("name".to_owned())
                 .or_insert_with(|| name.clone());
         }
-        // Carry draft proxy_id onto new slot unless operator explicitly picked another proxy.
         if !create_body.contains_key("proxy_id")
             && let Some(pid) = peeked_draft.as_ref().and_then(|d| d.proxy_id.clone())
         {
             create_body.insert("proxy_id".into(), json!(pid));
         }
-        // Always delay start until after credential commit + `run_patch` so the slot boots with
-        // all configured settings (timezone, active_hours, policy, schedulable) already written.
+        // Delay start until after credential commit and `run_patch` so the slot boots with all settings written.
         create_body.insert("start".into(), json!(false));
         let body_owner = normalize_owner(create_body.get("owner_user_id"));
         if role == PanelRole::Admin {
@@ -1247,9 +1225,7 @@ pub async fn commit(
         new_id
     };
 
-    // Helper: rollback newly created empty slot on fatal commit error.
-    // Must pass `force: false` because `vm2-slot::delete_route` rejects `force: true` on local slots
-    // (`force` is exclusively for forgetting unreachable remote cluster nodes).
+    // Rollback must pass `force: false`: `delete_route` rejects `force: true` on local slots.
     let rollback_actor = actor_of(&auth);
     let rollback_new_slot = |lc: std::sync::Arc<vm2_slot::lifecycle::SlotLifecycle>,
                              id: String,
@@ -1273,10 +1249,7 @@ pub async fn commit(
         }
     };
 
-    // 4. Commit credential FIRST (from server-side OAuth draft OR manual input) so subsequent
-    //    `patch::run_patch` binds `subscription_expires_account` to the new identity, syncs
-    //    `auth_scheme` onto the written credential, resolves the real tier, and lets explicit
-    //    `schedulable` take final precedence.
+    // Commit credential before `run_patch` so subscription expiry, `auth_scheme`, tier, and `schedulable` bind to the new identity.
     let mut credential_committed = false;
     let mut oauth_email = Value::Null;
     let mut official_cc_bootstrap = Value::Null;
@@ -1286,9 +1259,7 @@ pub async fn commit(
         None => return err(404, "vm_not_found", "槽位不存在"),
     };
 
-    // 3b. When targeting an EXISTING slot with an explicit `config.proxy_id`, rebind exit proxy
-    //     BEFORE credential commit so `require_slot_proxy` uses the newly selected proxy (and so
-    //     an unbound existing slot can receive both its proxy and credential in one commit).
+    // Rebind exit proxy before credential commit on existing slots so `require_slot_proxy` uses the new proxy.
     if !created_new && let Some(req_pid) = opt_str(config_obj.get("proxy_id")) {
         let cur_pid = opt_str(path(Some(&existing), &["proxy", "id"]))
             .or_else(|| opt_str(existing.get("proxy_id")));
@@ -1612,8 +1583,6 @@ pub async fn commit(
         }
     }
 
-    // 5. Apply full configuration patch via `patch::run_patch` AFTER credential commit.
-    let patch_map = extract_patch_body(&config_obj, is_codex);
     if !patch_map.is_empty() {
         let patch_resp = {
             let lc = cx.lc.clone();
@@ -1668,8 +1637,6 @@ pub async fn commit(
         }
     }
 
-    // 6. Optional auto-start when caller requested `start: true` on a newly created slot,
-    //    executed AFTER both credential commit and `run_patch` so all config is in place first.
     let wants_start = create_obj.get("start") == Some(&Value::Bool(true))
         || config_obj.get("start") == Some(&Value::Bool(true));
     if created_new && wants_start {
@@ -1761,15 +1728,12 @@ mod tests {
             now,
         );
 
-        // Wrong caller is rejected and draft remains intact for real owner.
         let wrong_user = store.peek_verified("d-1", Some("u-2"), "admin", Some("anthropic"), now);
         assert_eq!(wrong_user.unwrap_err().1, "draft_owner_mismatch");
 
-        // Wrong platform is rejected.
         let wrong_plat = store.peek_verified("d-1", Some("u-1"), "admin", Some("openai"), now);
         assert_eq!(wrong_plat.unwrap_err().1, "draft_platform_mismatch");
 
-        // Real owner consumes once; second take fails with draft_expired.
         let taken = store
             .take_verified("d-1", Some("u-1"), "admin", Some("anthropic"), now)
             .expect("owner can take draft");
@@ -1777,7 +1741,6 @@ mod tests {
         let second = store.take_verified("d-1", Some("u-1"), "admin", Some("anthropic"), now);
         assert_eq!(second.unwrap_err().1, "draft_expired");
 
-        // Expired draft is rejected.
         store.insert(
             mk_draft("d-exp", Some("u-1"), "admin", "anthropic", now + 1000),
             now,
@@ -2423,7 +2386,6 @@ mod tests {
             (status, text, val)
         };
 
-        // 1. Claude OAuth auth-url -> exchange (zero tokens leaked!) -> commit new slot + full config.
         let (st1, _, v1) = post_json(
             app.clone(),
             "/api/panel/vms/account-import/auth-url",
@@ -2492,7 +2454,6 @@ mod tests {
         assert_eq!(persisted_rec["policy"]["maxConcurrency"], json!(6));
         assert_eq!(persisted_rec["proxy"]["id"], json!("px-jp-01"));
 
-        // 2. Re-submitting the consumed draft_id MUST fail with 404 draft_expired.
         let (st_replay, _, v_replay) = post_json(
             app.clone(),
             "/api/panel/vms/account-import/commit",
@@ -2506,7 +2467,6 @@ mod tests {
         assert_eq!(st_replay, StatusCode::NOT_FOUND);
         assert_eq!(v_replay["error"]["code"], json!("draft_expired"));
 
-        // 3. Default minimal manual config commit (`config: { schedulable: true }`, no optional fields) MUST succeed.
         let (st_min, _, v_min) = post_json(
             app.clone(),
             "/api/panel/vms/account-import/commit",
@@ -2523,8 +2483,6 @@ mod tests {
             "minimal default commit response: {v_min}"
         );
 
-        // 4. Codex draft commit when slot proxy is refused MUST fail closed (409), delete the newly
-        //    created empty slot (rollback), AND restore the draft in AUTH_DRAFTS for retry.
         let (st_cx1, _, v_cx1) = post_json(
             app.clone(),
             "/api/panel/vms/account-import/auth-url",
@@ -2577,7 +2535,6 @@ mod tests {
             "failed new slot MUST be rolled back"
         );
 
-        // Re-enable proxy and retry using the SAME restored draft_id -> MUST succeed!
         cred_rt.refuse_slot_proxy.store(false, Ordering::SeqCst);
         let (st_cx_retry, _, v_cx_retry) = post_json(
             app.clone(),
@@ -2602,7 +2559,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn account_import_routes_reject_siwc_without_invoking_runtime_or_creating_slots() {
+    async fn account_import_rejects_siwc_and_empty_commits_before_side_effects() {
         use crate::IntegrationDelegated;
         use crate::app::panel_app;
         use crate::config::{Env, PanelConfig};
@@ -3009,7 +2966,6 @@ mod tests {
             (status, val)
         };
 
-        // 1. auth-url MUST reject every SIWC flavor/type variant (including mixed keys & case).
         for payload in [
             json!({ "platform": "openai", "flavor": "siwc" }),
             json!({ "platform": "openai", "type": "SIWC" }),
@@ -3033,7 +2989,6 @@ mod tests {
         assert_eq!(cred_rt.codex_auth_url_calls.load(Ordering::SeqCst), 0);
         assert_eq!(cred_rt.claude_auth_url_calls.load(Ordering::SeqCst), 0);
 
-        // 2. exchange MUST reject SIWC markers without calling runtime exchange.
         for payload in [
             json!({
                 "platform": "openai",
@@ -3061,7 +3016,6 @@ mod tests {
         }
         assert_eq!(cred_rt.codex_exchange_calls.load(Ordering::SeqCst), 0);
 
-        // 3. commit MUST reject SIWC markers in body, create, or manual_credential BEFORE creating any slot.
         for payload in [
             json!({
                 "platform": "openai",
@@ -3121,7 +3075,32 @@ mod tests {
         );
         assert_eq!(cred_rt.codex_import_calls.load(Ordering::SeqCst), 0);
 
-        // 4. Normal Codex & Claude auth-url flows remain untouched.
+        for payload in [
+            json!({}),
+            json!(null),
+            json!([]),
+            json!({ "platform": "openai" }),
+            json!({ "draft_id": "  ", "manual_credential": {}, "create": {}, "config": {} }),
+            json!({ "config": { "unknown": true } }),
+        ] {
+            let (status, response) = post_json(
+                app.clone(),
+                "/api/panel/vms/account-import/commit",
+                payload.clone(),
+            )
+            .await;
+            assert_eq!(
+                (
+                    status,
+                    create_calls.load(Ordering::SeqCst),
+                    std::fs::read_dir(lc.deps.store.vms_dir()).unwrap().count(),
+                ),
+                (StatusCode::BAD_REQUEST, 0, 0),
+                "payload={payload}"
+            );
+            assert_eq!(response["error"]["code"], "invalid_request");
+        }
+
         let (st_cx, v_cx) = post_json(
             app.clone(),
             "/api/panel/vms/account-import/auth-url",

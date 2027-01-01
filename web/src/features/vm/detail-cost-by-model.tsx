@@ -11,7 +11,6 @@ import {
   TableRow,
 } from '@/components/ui/table'
 
-/** 计费档位标签；标准档返回空数组。 */
 function billingBandLabels(row: VmBillingModelRow): string[] {
   const out: string[] = []
   if (row.service_tier === 'fast') out.push('Fast')
@@ -22,13 +21,11 @@ function billingBandLabels(row: VmBillingModelRow): string[] {
   return out
 }
 
-/** 按模型 × 计费档位的实扣费用拆分（累计）。 */
 export function VmCostByModel({
   rows,
   compact = false,
 }: {
   rows?: VmBillingModelRow[]
-  /** 弹窗里与其它信息卡同一内边距；详情页 Tab 保持默认。 */
   compact?: boolean
 }) {
   if (!rows?.length) return null

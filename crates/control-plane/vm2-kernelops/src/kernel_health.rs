@@ -1,11 +1,3 @@
-//! The production [`vm2_panel::p8::wiring::KernelHealth`]: the slot facts the CRAG runtime
-//! inventory reads (`listTargets`, `resolveKernelDataplane`, `isNativeNodeVm`,
-//! `rustKernelPaths(exec).runDir`) and the authenticated health probe of
-//! `createCragRuntimeInventory.probe` (vm/crag-runtime-inventory.mjs:221-262):
-//! `watchdogProbeVm` (cluster relay sockets), the KVM runner's run-mount socket, the
-//! inventory exec (`runRoot` = `KIN_SLOT_RUN_ROOT`), `rustKernelHealth(..., { requireInternalToken })`
-//! and the `directSocket` mark that lets the inventory read ENOENT/ECONNREFUSED as "not running".
-
 use crate::health::{HealthOpts, KernelExec, kernel_paths, reachable, rust_kernel_health};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -14,24 +6,18 @@ use std::time::Duration;
 use vm2_crag::subscription::BoxFut;
 use vm2_slot::json_bridge::from_serde;
 
-/// `listVms(projectRoot).map(getVm)` (records the registry can read).
 pub type ListTargets = Arc<dyn Fn() -> Vec<Value> + Send + Sync>;
-/// `routingConfig` as it is now.
 pub type Routing = Arc<dyn Fn() -> Value + Send + Sync>;
-/// The cluster relay sockets of a node slot: `(kernel, worker)`; `None` = not configured.
 pub type RelayPaths = Arc<dyn Fn(&str, &str) -> Option<(PathBuf, PathBuf)> + Send + Sync>;
-/// `checkCragLicense(projectRoot, vm, routing)` with the data plane already forced to CRAG v2.
 pub type CheckLicense = Arc<dyn Fn(&Value) -> Value + Send + Sync>;
 
 pub struct SlotKernelHealth {
     pub project_root: PathBuf,
     pub list: ListTargets,
     pub routing: Routing,
-    /// `KIN_SLOT_RUN_ROOT` (trimmed).
     pub run_root: String,
     pub relay_paths: Option<RelayPaths>,
     pub check: CheckLicense,
-    /// `process.platform === 'linux'` (`localDocker`).
     pub linux: bool,
     pub now_ms: Arc<dyn Fn() -> f64 + Send + Sync>,
 }
@@ -59,7 +45,6 @@ impl SlotKernelHealth {
         from_serde(vm)
     }
 
-    /// `watchdogProbeVm(vm, { exists })` (local slots unchanged; node slots on their relay).
     fn probe_target(&self, vm: &Value) -> Option<Value> {
         let Some(node) = node_id(vm) else {
             return Some(vm.clone());
@@ -81,7 +66,6 @@ impl SlotKernelHealth {
         Some(t)
     }
 
-    /// `directSocket(exec)`.
     fn direct_socket(&self, exec: &KernelExec) -> bool {
         let vm = &exec.vm;
         if !(self.linux && node_id(vm).is_none() && !vm2_slot::kind::is_kvm_runtime(&Self::js(vm)))
@@ -116,7 +100,6 @@ impl vm2_panel::p8::wiring::KernelHealth for SlotKernelHealth {
             == Some("crag")
     }
 
-    /// macOS native nodes are not supported by vm2d (user decision 12-10): never native.
     fn is_native_node(&self, _vm: &Value) -> bool {
         false
     }
@@ -132,7 +115,6 @@ impl vm2_panel::p8::wiring::KernelHealth for SlotKernelHealth {
             let target = self.probe_target(vm)?;
             let mut exec = KernelExec::new(&self.project_root, &target);
             exec.run_root = self.run_root.clone();
-            // A local KVM runner publishes the guest relay under its run mount.
             if node_id(&target).is_none() && vm2_slot::kind::is_kvm_runtime(&Self::js(&target)) {
                 let run_dir = kernel_paths(&exec).run_dir?;
                 let mut t = target.clone();

@@ -122,10 +122,6 @@ function hasLivePaidOpenaiPlan(vm: Vm): boolean {
   return Boolean(plan) && !FREE_OPENAI_PLANS.has(plan)
 }
 
-/**
- * Resolve unified subscription expiry metadata for list badges, rack cards,
- * sorting, and detail views. Returns `null` when no subscription expiry is known.
- */
 export function resolveSubscriptionExpiry(
   vm: Vm,
   now = Date.now()

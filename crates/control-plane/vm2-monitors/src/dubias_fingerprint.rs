@@ -1,14 +1,3 @@
-//! Built-in `dubias-fingerprint` plugin monitor based on the offline Dubias 89-model bank.
-//!
-//! Runs 3 independent number-sequence samples per slot through the pinned official Codex
-//! Responses transport, scores them offline via `tools/dubias/worker.py`, and always
-//! persists and exposes the highest-probability candidate model and calibrated probability
-//! (even when below the high-confidence threshold or belonging to another model family).
-//!
-//! Scheduling changes happen only on explicit manual verdicts. When `sync_manual_suspect` is
-//! enabled, a high-confidence match on a `manual_pelican_degraded` slot annotates it as
-//! `suspected_recovered` inside `openai-degraded` without lifting the restriction.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -173,8 +162,6 @@ pub fn format_pct(p: f64) -> String {
     }
 }
 
-/// Extract full ranking details from the offline Dubias worker output, always preserving
-/// the highest-probability model and probability even when confidence < threshold.
 pub fn interpret_score(
     target_model: &str,
     score: &Value,
@@ -338,7 +325,6 @@ pub(crate) fn is_manual_suspected(deg: Option<&PluginSlotStateRecord>) -> (bool,
     (true, at)
 }
 
-/// Status, probe time, probe result, detail and signals of an inherited round.
 type InheritedDubias = (
     String,
     Option<String>,
@@ -347,8 +333,6 @@ type InheritedDubias = (
     Value,
 );
 
-/// Fallback view: when a slot hasn't been probed directly inside `dubias-fingerprint` yet,
-/// project any scored Dubias round already saved on `openai-degraded`.
 fn inherited_dubias_from_degraded(deg: &PluginSlotStateRecord) -> Option<InheritedDubias> {
     let q = deg.last_signals.as_ref()?.get("quality")?;
     let last = q.get("last")?;
@@ -531,7 +515,6 @@ async fn probe_one_slot_with_world(
     ))
 }
 
-/// What one round probes, resolved before it starts.
 struct PreparedRun {
     enabled: bool,
     cfg: DubiasFingerprintConfig,

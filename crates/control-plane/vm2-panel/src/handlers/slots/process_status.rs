@@ -1,15 +1,3 @@
-//! PANELSLOT: `readSlotProcessStatus({ projectRoot, vm, routing, health, timeoutMs })`
-//! (src/lib/vm/slot-process-status.mjs:106) — the drawer's `kernel.telemetry` / `process_topology`
-//! — with `sanitizeCragTelemetryStatus` (transport/rust-kernel-client.mjs:868), the
-//! `supportsCragTelemetry*` capability checks (:822-836), `verifyCragTelemetryPolicy` (:962),
-//! `isTelemetryEnabled` (protocol/seed-policy.mjs:19) and `telemetryUploadInterval` /
-//! `telemetryAuditRetentionDays` (vm/native-telemetry.mjs:17-29).
-//!
-//! The kernel reads are ports: [`ProcessProbe::health`] is `rustKernelHealth(slotExec(vm),
-//! { timeoutMs })` (an `Err` is Node's thrown health call) and [`ProcessProbe::telemetry_apply`] is
-//! `callWorkerPost(exec, '/internal/v1/telemetry/apply', body, { requireInternalToken: true })` as
-//! `(status, body)`. Golden: tests/panelslot_detail.rs (gen/panelslot_detail.mjs, 360 cases).
-
 use super::detail::{crag_telemetry_status, named_kernel, to_public_kernel_health};
 use super::js::Obj;
 use async_trait::async_trait;
@@ -18,14 +6,10 @@ use vm2_slot::kernel_config::{
     CAP_CRAG_NATIVE_TUI_TELEMETRY_V1, CAP_CRAG_SHM_INMEM_TELEMETRY_V1, GuestIdentity,
 };
 
-/// The kernel side of `readSlotProcessStatus`.
 #[async_trait]
 pub trait ProcessProbe: Send + Sync {
-    /// `health(exec, { timeoutMs })`; `Err` = the call threw.
     async fn health(&self) -> Result<Value, ()>;
-    /// `callWorkerPost(exec, '/internal/v1/telemetry/apply', body, ...)` → `(status, body)`.
     async fn telemetry_apply(&self, body: Value) -> (u16, Value);
-    /// Whose identity this slot's telemetry would report (`KernelPlan::guest_identity`).
     fn guest_identity(&self) -> GuestIdentity;
 }
 
@@ -44,8 +28,7 @@ fn health_has_native_telemetry_cap(h: &Value) -> bool {
             })
 }
 
-/// Why a live apply must not turn telemetry on: the slot reports its guest's identity and the
-/// running kernel is not known to read it. Turning telemetry off is never held back.
+/// Hold back turning telemetry on for guest-identity slots unless the kernel declares native support; off is never held.
 pub fn telemetry_held_off(slot: GuestIdentity, health: Option<&Value>) -> Option<&'static str> {
     if health.is_some_and(health_has_native_telemetry_cap) {
         return None;
@@ -61,13 +44,9 @@ pub fn telemetry_held_off(slot: GuestIdentity, health: Option<&Value>) -> Option
     }
 }
 
-/// A guest-identity slot with a current kernel that is still off: a custom-erofs guest boots
-/// off, and a kernel-only restart pushes the node the `kernel.json` already on disk.
 const GUEST_KERNEL_BOOTED_OFF: &str =
     "虚拟机内核重启后遥测仍为关闭；解锁后点一次「写入配置」即可开启";
 
-/// `scope` values of an apply answer (CRAG 6.0.44 answers `native_tui`; zero-PTY SHM answers
-/// `shm_inmem`).
 pub const APPLY_SCOPES: [&str; 6] = [
     "native_claude_launch",
     "headless_bridge",
@@ -89,7 +68,6 @@ fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
 }
 
-/// `isTelemetryEnabled(vm.seed_policy)`; `Err` = Node's TypeError on a `null` policy.
 fn telemetry_enabled(vm: &Value) -> Result<bool, ()> {
     match vm.get("seed_policy") {
         None => Ok(false),
@@ -114,7 +92,6 @@ fn supports_log(h: &Value) -> bool {
     supports_apply(h) && is_true(h, "crag_telemetry_log_v1")
 }
 
-/// `cragStatus({...})`'s inputs (destructuring defaults: absent = `null` / `false`).
 #[derive(Default)]
 struct CragArgs {
     enabled: Value,
@@ -139,7 +116,6 @@ fn truthy(v: &Value) -> bool {
     super::js::truthy(Some(v))
 }
 
-/// `x ?? d`.
 fn nn(v: &Value, d: Value) -> Value {
     if v.is_null() { d } else { v.clone() }
 }
@@ -221,7 +197,6 @@ fn telemetry_error(v: Option<&Value>) -> Option<Value> {
     }
 }
 
-/// `cleanUpstreamTelemetryField(value, maxLen)`.
 fn clean_field(v: Option<&Value>, max: usize) -> String {
     let Some(Value::String(s)) = v else {
         return String::new();
@@ -250,7 +225,6 @@ fn clean_field(v: Option<&Value>, max: usize) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// `formatTelemetryErrorMessage(summary, reason, upstreamMessage)`.
 fn format_error(summary: &str, reason: &str, upstream: &str) -> String {
     let detail = if !reason.is_empty() && !upstream.is_empty() {
         if upstream.contains(reason) {
@@ -280,8 +254,6 @@ fn crag_error_text(code: &str) -> Option<&'static str> {
     }
 }
 
-/// `verifyCragTelemetryPolicy(exec, enabled, timeoutMs, auditRetentionDays)` over the apply answer,
-/// shaped straight into `cragStatus({ ...verified, upload_supported })`.
 fn verified_status(status: u16, body: &Value, enabled: bool, upload_supported: bool) -> Value {
     let scope_ok = body
         .get("scope")
@@ -343,7 +315,6 @@ fn verified_status(status: u16, body: &Value, enabled: bool, upload_supported: b
     })
 }
 
-/// `/^telemetry_[a-z0-9_]{1,64}$/`.
 fn is_telemetry_code(code: &str) -> bool {
     code.strip_prefix("telemetry_").is_some_and(|r| {
         !r.is_empty()
@@ -353,7 +324,6 @@ fn is_telemetry_code(code: &str) -> bool {
     })
 }
 
-/// `readSlotProcessStatus(...)`. `native` = `slotHost(vm).native` (a macOS native node slot).
 pub async fn read_slot_process_status(
     vm: &Value,
     routing: &Value,
@@ -472,7 +442,6 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    /// The 6.0.44 apply route: exactly `{enabled}`, anything else is a 400; scope `native_tui`.
     struct StrictKernel {
         health: Value,
         sent: Mutex<Vec<Value>>,
@@ -580,7 +549,6 @@ mod tests {
                 assert!(error.contains(advice), "{out}");
                 assert!(sent.is_empty(), "{sent:?}");
 
-                // Off is still confirmed, or applied when health carries no status.
                 let (out, sent) = guest_identity_status(slot, false, runtime, false).await;
                 assert_eq!(out["telemetry"]["error"], Value::Null, "{out}");
                 assert_eq!(sent.is_empty(), runtime, "{sent:?}");
@@ -598,7 +566,6 @@ mod tests {
             assert_eq!(out["telemetry"]["error"], GUEST_KERNEL_BOOTED_OFF, "{out}");
             assert!(sent.is_empty(), "{sent:?}");
 
-            // Without a runtime status the page applies on to a current kernel.
             let (out, sent) = guest_identity_status(slot, true, false, true).await;
             assert_eq!(out["telemetry"]["error"], Value::Null, "{out}");
             assert_eq!(sent, vec![json!({ "enabled": true })]);
@@ -650,8 +617,6 @@ mod tests {
             "seed_policy": { "telemetry_disabled": false },
         });
 
-        // 1. Live apply path: `crag_shm_inmem_telemetry_v1` (bool or capabilities array) unlocks
-        //    guest-identity slots and accepts `scope: "shm_inmem"` with `companion_pid: null`.
         for health in [
             json!({
                 "ok": true,
@@ -691,7 +656,6 @@ mod tests {
             }
         }
 
-        // 2. Inline runtime telemetry status with `backend: "shm_inmem"` and `companion_pid: null`.
         let inline_health = json!({
             "ok": true,
             "runtime_variant": "crag-v2",

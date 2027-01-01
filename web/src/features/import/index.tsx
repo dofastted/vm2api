@@ -10,7 +10,6 @@ import { meQueryOptions } from '@/features/auth/queries'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { VmPackageImportCard } from './vm-package-card'
 
-// 两个页签各自很大，只下载当前打开的那个。
 const OnboardFlow = lazy(() =>
   import('./onboard-flow').then((m) => ({ default: m.OnboardFlow }))
 )
@@ -45,10 +44,11 @@ export function ImportPage() {
     requested?: string
     tab: string
   }>()
+  const defaultTab = isAdmin ? 'account' : 'onboard'
   const tab =
     selected && selected.requested === requested
       ? selected.tab
-      : requested || 'onboard'
+      : requested || defaultTab
   const activeTab =
     ADMIN_TABS.includes(tab) && meResolved && !isAdmin ? 'onboard' : tab
   const onboardActive = activeTab === 'onboard'
@@ -59,7 +59,6 @@ export function ImportPage() {
     }
   }, [onboardActive, onboardVisited])
   const onboardMounted = onboardVisited || onboardActive
-  // 打开过就不卸载：切走再回来，已生成的授权链接还在。
   const siwcActive = activeTab === 'siwc'
   const [siwcVisited, setSiwcVisited] = useState(siwcActive)
   useEffect(() => {
@@ -96,15 +95,15 @@ export function ImportPage() {
         className='max-w-6xl gap-6'
       >
         <TabsList className='h-auto flex-wrap justify-start'>
-          <TabsTrigger value='onboard'>上线一台</TabsTrigger>
           {isAdmin ? <TabsTrigger value='account'>账号导入</TabsTrigger> : null}
+          <TabsTrigger value='onboard'>按步骤建槽</TabsTrigger>
           <TabsTrigger value='package'>导入 JSON 包</TabsTrigger>
           {isAdmin ? <TabsTrigger value='codex'>Codex 批量</TabsTrigger> : null}
-          {isAdmin ? <TabsTrigger value='siwc'>SIWC 批量</TabsTrigger> : null}
+          {isAdmin ? (
+            <TabsTrigger value='siwc'>ChatGPT 批量 (SIWC)</TabsTrigger>
+          ) : null}
           {isAdmin ? <TabsTrigger value='gemini'>Gemini</TabsTrigger> : null}
         </TabsList>
-        {/* 粘性 forceMount：直达 /import?tab=gemini 时不挂载也不拉取 dashboard；
-            进入过「上线一台」后切走再切回保持原生授权终端与流程状态不断联（PR #3416）。 */}
         <TabsContent
           value='onboard'
           forceMount={onboardMounted || undefined}

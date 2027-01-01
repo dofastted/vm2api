@@ -1,9 +1,5 @@
-//! `SlotCmd::Maintain`: one slot of `vm-maintain`, executed on the slot's queue.
-//!
-//! Record changes go through [`SlotLifecycle::patch_record`] and are decided on the record read
-//! inside the record lock. A disk expansion or a rebuild runs under `with_maintenance` (hold,
-//! watchdog hold, drain) and never goes through the stop / restart routes: those record 关机 and would
-//! turn scheduling back on at the next start.
+//! Disk expansion and rebuilds run under `with_maintenance`, never stop/restart routes
+//! (which record stopped and would re-enable scheduling on next start).
 
 use std::fs;
 use std::path::Path;
@@ -24,7 +20,6 @@ use crate::vm_file::Patch;
 
 const EXPAND_POLL: Duration = Duration::from_secs(1);
 
-/// What the inspection decided beyond the report.
 struct Plan {
     host: HostDisk,
     container: Result<Option<ContainerFacts>, String>,
@@ -106,7 +101,6 @@ impl SlotLifecycle {
                     item.push(f, Some("fix_disk_gb_config"));
                 }
             } else {
-                // Node reports no target for a slot without a host disk.
                 item.target_gb = None;
             }
             for (finding, action) in record_drift(vm, &ctx) {
@@ -181,7 +175,7 @@ impl SlotLifecycle {
                 .is_some_and(|t| t > item.config_gb.unwrap_or(0.0));
         if options.has("config") || grow {
             self.maintain_fix_record(id, options, item, plan).await;
-            // A record that was not written must not be followed by a disk or runner change.
+            // Abort disk/runner changes if the record write failed.
             if item.error.is_some() {
                 return;
             }
@@ -207,8 +201,7 @@ impl SlotLifecycle {
             .read(id)
             .is_some_and(|vm| str_or_empty(vm.get("status")) == "running");
         if options.has("disk") && plan.resize && !options.no_resize {
-            // custom-erofs expands only while booting, and an interrupted expansion leaves the
-            // runner stopped with the slot still recorded running: the rerun boots it again.
+            // custom-erofs expands only on boot; an interrupted run leaves the runner stopped while recorded running.
             let start_after =
                 running || (recorded_running && plan.host.kind == DiskKind::StateExt4);
             if plan.host.kind == DiskKind::StateExt4 && !start_after {
@@ -244,7 +237,6 @@ impl SlotLifecycle {
                 Err(e) => window_failed(item, e),
             }
         } else if options.has("runtime") && plan.needs_recreate && options.recreate_outdated {
-            // A stopped slot stays stopped; its next start evaluates the same drift.
             if !running && !recorded_running {
                 item.deferred = true;
             } else if let Err(e) = self.maintain_boot_check(id) {
@@ -327,7 +319,6 @@ impl SlotLifecycle {
         for action in applied {
             item.done(action);
         }
-        // What the record now says is what the disk is expanded to.
         if let Some(gb) = stored_gb {
             item.target_gb = Some(gb);
         }
@@ -347,8 +338,7 @@ impl SlotLifecycle {
         }
         if host.kind == DiskKind::Qcow2 {
             if let Err(mut e) = self.maintain_grow_overlay(port, id, &host, target_gb).await {
-                // The slot was stopped for this: whatever went wrong, boot it again (qemu-img
-                // leaves a readable image behind). Not while a guest still holds the disk.
+                // Restart the slot if it was stopped for resize, unless a guest still holds the disk.
                 if start_after && e.code != "slot_still_running" {
                     if let Err(again) = self.maintain_start(id, false).await {
                         e.message = format!(
@@ -363,8 +353,6 @@ impl SlotLifecycle {
         if !start_after {
             return Ok(());
         }
-        // custom-erofs: the rebuild decision of a stopped runner carries the new disk size and
-        // `kin-kvm-entry` expands the filesystem before the guest starts.
         let started = self.maintain_start(id, false).await;
         if host.kind != DiskKind::StateExt4 {
             return started;
@@ -383,7 +371,6 @@ impl SlotLifecycle {
         })
     }
 
-    /// `qemu-img resize` of a stopped slot's overlay, then its recorded size.
     async fn maintain_grow_overlay(
         &self,
         port: &dyn MaintainPort,
@@ -414,8 +401,7 @@ impl SlotLifecycle {
         .map_err(|e| StepError::new(500, "disk_resize_failed", &e))
     }
 
-    /// Whether a slot stopped now would boot again: the refusals a boot gives before the runner
-    /// starts. Read only (`exit.boot` itself marks the slot `proxy_required` when it refuses).
+    /// Read-only pre-stop boot check; `exit.boot` itself would mutate the record to `proxy_required`.
     pub(super) fn maintain_boot_check(&self, id: &str) -> Result<(), StepError> {
         let vm = self
             .read(id)
@@ -423,8 +409,7 @@ impl SlotLifecycle {
         self.check_boot_before_stop(id, &vm, false)
     }
 
-    /// Whether the boot would expand the state disk. Runners built before `kin-kvm-entry` learned
-    /// to expand keep the old size however often they are restarted, so such a slot is left alone.
+    /// Checks whether the boot image supports expanding `slot-state.ext4`; older runners would loop unchanged.
     async fn runner_expands(&self, port: &dyn MaintainPort, id: &str, item: &mut Item) -> bool {
         let Some(vm) = self.read(id) else {
             item.error = Some("vm not found".into());
@@ -450,7 +435,6 @@ impl SlotLifecycle {
         }
     }
 
-    /// A started runner container does not mean the filesystem was expanded.
     async fn wait_expanded(
         &self,
         id: &str,
@@ -502,8 +486,7 @@ impl SlotLifecycle {
         }
     }
 
-    /// Boot as the watchdog would (`StartBy::Auto`): the slot's scheduling switches stay as the
-    /// operator left them.
+    /// Boots via `StartBy::Auto` so operator scheduling switches remain untouched.
     async fn maintain_start(&self, id: &str, rebuild: bool) -> Result<(), StepError> {
         if rebuild {
             self.power_on_rebuilt(id, StartBy::Auto).await?;
@@ -514,7 +497,6 @@ impl SlotLifecycle {
     }
 }
 
-/// The slot would not come back: leave it and its disk alone, and say why.
 fn defer_refused_boot(item: &mut Item, e: &StepError) {
     item.deferred = true;
     item.findings.push(Finding {
@@ -527,8 +509,6 @@ fn defer_refused_boot(item: &mut Item, e: &StepError) {
     });
 }
 
-/// A maintenance window that could not be used. A drain timeout means nothing was touched:
-/// the next run does it.
 fn window_failed(item: &mut Item, e: StepError) {
     if e.code == "slot_drain_timeout" {
         item.deferred = true;
@@ -550,8 +530,7 @@ fn record_written(out: Result<Option<JsObject>, String>) -> Result<(), String> {
     }
 }
 
-/// `kin-kvm-entry` rebuilds (erases) the overlay when this file is missing or unreadable:
-/// write it only after a successful resize, whole.
+/// `kin-kvm-entry` wipes the overlay if this file is missing/corrupt; write atomically only after resize succeeds.
 fn write_overlay_size(host: &HostDisk, target_gb: u64) -> Result<(), String> {
     let dir = host
         .path

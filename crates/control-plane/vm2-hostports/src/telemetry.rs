@@ -1,18 +1,3 @@
-//! Native VM telemetry configuration, egress snapshot publication, legacy sender retirement,
-//! CRAG `/internal/v1/telemetry/{apply,log,audit}` verification, `applyNativeTelemetry`, and
-//! `syncTelemetryUploadInterval`.
-//!
-//! Ported from:
-//! - `legacy/node/src/lib/vm/native-telemetry.mjs`
-//! - `legacy/node/src/lib/vm/fleet-update.mjs` (`restartForCragTelemetry`, `applyNativeTelemetry`)
-//! - `legacy/node/src/lib/vm/slot-process-status.mjs` (`retireLegacyTelemetry`, `readSlotProcessStatus`)
-//! - `legacy/node/src/lib/transport/rust-kernel-client.mjs` (`verifyCragTelemetryPolicy`,
-//!   `fetchCragTelemetryLog`, `readCragTelemetryAudit`, `sanitizeCragTelemetryStatus`,
-//!   `sanitizeCragTelemetryLogEntries`)
-//! - `legacy/node/src/lib/admin/routing-runtime.mjs` (`syncTelemetryUploadInterval`)
-//! - `legacy/node/src/lib/admin/panel-routes.mjs` (`readCragTelemetryRuntime`,
-//!   `readTelemetryUploadLogWithStatus`)
-
 use crate::BoxFut;
 use crate::execution::ExecDeps;
 use crate::host::{DockerHosts, node_id};
@@ -59,17 +44,12 @@ const MAX_TELEMETRY_LOG_BYTES: usize = 65_536;
 const MAX_TELEMETRY_AUDIT_BYTES: usize = 512 * 1024;
 const MAX_TELEMETRY_APPLY_BYTES: usize = 16_384;
 
-/// Hook delegating UDS `POST /internal/v1/telemetry/apply` (e.g. `cp_wire::panel::kernel_telemetry_apply`).
 pub type TelemetryApplyFn =
     Arc<dyn Fn(PathBuf, Value, Value, u64) -> BoxFut<'static, (u16, Value)> + Send + Sync>;
-/// Look up the recorded proxy geo row for `vm` without actively probing.
 pub type GeoLookupFn = Arc<dyn Fn(Value) -> BoxFut<'static, Option<Value>> + Send + Sync>;
-/// Current inflight request count for `vm` (`wrapHopInflight`).
 pub type InflightFn = Arc<dyn Fn(&Value) -> f64 + Send + Sync>;
-/// Whether `vm` runs on a macOS native node (`slotHost(vm).native`).
 pub type HostNativeFn = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
 
-/// Process-level hooks injected into telemetry operations.
 #[derive(Clone, Default)]
 pub struct TelemetryHooks {
     pub apply_fn: Option<TelemetryApplyFn>,
@@ -149,7 +129,6 @@ fn int_exact(v: Option<&Value>) -> Option<i64> {
     }
 }
 
-/// `telemetryUploadInterval(routing)`: whole minutes within 60..=86400, default 600.
 pub fn telemetry_upload_interval(routing: Option<&Value>) -> i64 {
     let raw = routing
         .and_then(|r| r.get("telemetry"))
@@ -165,7 +144,6 @@ pub fn telemetry_upload_interval(routing: Option<&Value>) -> i64 {
     }
 }
 
-/// `telemetryDefaultEnabled(routing)`.
 pub fn telemetry_default_enabled(routing: Option<&Value>) -> bool {
     routing
         .and_then(|r| r.get("telemetry"))
@@ -173,7 +151,6 @@ pub fn telemetry_default_enabled(routing: Option<&Value>) -> bool {
         == Some(&Value::Bool(true))
 }
 
-/// `telemetryDisableNonessentialTraffic(routing)`.
 pub fn telemetry_disable_nonessential_traffic(routing: Option<&Value>) -> bool {
     routing
         .and_then(|r| r.get("telemetry"))
@@ -181,12 +158,8 @@ pub fn telemetry_disable_nonessential_traffic(routing: Option<&Value>) -> bool {
         == Some(&Value::Bool(true))
 }
 
-/// Capability advertised by CRAG kernels running companion PTY native TUI telemetry
-/// (native CC follows its natural ~10s + GrowthBook cadence without an artificial 600s batching override).
 pub const CAP_CRAG_NATIVE_TUI_TELEMETRY_V1: &str = "crag_native_tui_telemetry_v1";
 
-/// Capability advertised by CRAG kernels running zero-PTY single-process in-memory SHM telemetry
-/// (native CC follows its natural ~10s + GrowthBook cadence without an artificial 600s batching override).
 pub const CAP_CRAG_SHM_INMEM_TELEMETRY_V1: &str = "crag_shm_inmem_telemetry_v1";
 
 fn value_array_has_cap(val: Option<&Value>, cap: &str) -> bool {
@@ -211,10 +184,6 @@ fn non_empty_value_caps_array(val: Option<&Value>) -> Option<&Value> {
     }
 }
 
-/// True when a CRAG VM record advertises native CC telemetry
-/// (`crag_native_tui_telemetry_v1` or `crag_shm_inmem_telemetry_v1`), honoring manifest precedence
-/// and skipping `null`/non-array/empty capability fields during fallback. Explicitly non-CRAG
-/// dataplanes always return `false`.
 pub fn vm_supports_crag_native_tui_telemetry(vm: &Value) -> bool {
     if let Some(dp) = vm
         .get("dataplane")
@@ -227,8 +196,7 @@ pub fn vm_supports_crag_native_tui_telemetry(vm: &Value) -> bool {
             return false;
         }
     }
-    // Authoritative manifest (`manifest.capabilities` or `kernel_installation.manifest.capabilities`)
-    // takes precedence over any stale persisted capability fields on the VM record.
+    // Manifest capabilities take precedence over stale persisted fields on the VM record.
     for manifest_caps in [
         vm.pointer("/manifest/capabilities"),
         vm.pointer("/kernel_installation/manifest/capabilities"),
@@ -267,11 +235,7 @@ fn resolve_apply_crag_native_tui(
         || vm_supports_crag_native_tui_telemetry(fresh_record))
 }
 
-/// `buildNativeTelemetry(vm, projectRoot, routing)` (`native-telemetry.mjs:84`).
-///
-/// For CRAG kernels advertising `crag_native_tui_telemetry_v1` or `crag_shm_inmem_telemetry_v1`,
-/// omits `upload_interval_seconds` so native CC follows its natural ~10s + GrowthBook cadence
-/// instead of an artificial 600s batch override.
+/// Native TUI/SHM CRAG kernels omit `upload_interval_seconds` so CC keeps its natural cadence.
 pub fn build_native_telemetry(
     vm: &Value,
     project_root: Option<&Path>,
@@ -300,13 +264,11 @@ pub fn build_native_telemetry(
     Value::Object(obj)
 }
 
-/// `telemetryFactHash(value)`: SHA-256 of compact `JSON.stringify(value)` as lowercase hex.
 pub fn telemetry_fact_hash(value: &Value) -> String {
     let serialized = serde_json::to_string(value).unwrap_or_default();
     hex::encode(Sha256::digest(serialized.as_bytes()))
 }
 
-/// Normalize a proxy pool / PG row or embedded geo object into Node's `proxyGeoFromRow` shape.
 pub fn proxy_geo_from_row(row: &Value) -> Option<Value> {
     let map = row.as_object()?;
     if let Some(Value::Object(geo)) = map.get("geo") {
@@ -344,10 +306,8 @@ pub fn proxy_geo_from_row(row: &Value) -> Option<Value> {
     }))
 }
 
-/// Synchronous geo lookup callback used by [`read_vm_proxy_geo`].
 pub type SyncGeoLookup = dyn Fn(&Value) -> Option<Value> + Send + Sync;
 
-/// `readVmProxyGeo(vm, lookup)`: geo already recorded for the VM's selected proxy; never probes.
 pub fn read_vm_proxy_geo(vm: &Value, lookup: Option<&SyncGeoLookup>) -> Option<Value> {
     if let Some(embedded) = vm
         .get("proxy")
@@ -367,7 +327,6 @@ fn text_cap(value: Option<&Value>, max: usize) -> Option<String> {
     Some(trimmed.chars().take(max).collect())
 }
 
-/// `telemetryEgressSnapshot(vm, geo, now)` (`native-telemetry.mjs:131`).
 pub fn telemetry_egress_snapshot(vm: &Value, geo: Option<&Value>, now_ms: i64) -> Option<Value> {
     let vm_id = str_trimmed(vm.get("id"));
     if vm_id.is_empty() {
@@ -419,7 +378,6 @@ pub fn telemetry_egress_snapshot(vm: &Value, geo: Option<&Value>, now_ms: i64) -
     Some(Value::Object(out))
 }
 
-/// Outcome of `writeVmProxyTelemetryEgress`.
 #[derive(Clone, Debug)]
 pub struct EgressWriteResult {
     pub wrote: bool,
@@ -471,7 +429,6 @@ fn replace_owned_json(file: &Path, body: &str, vm: &Value, env: &SlotEnv) -> Res
     res
 }
 
-/// `writeVmProxyTelemetryEgress(projectRoot, vm, geo, now)` (`native-telemetry.mjs:187`).
 pub fn write_vm_proxy_telemetry_egress(
     project_root: &Path,
     env: &SlotEnv,
@@ -506,8 +463,6 @@ pub fn write_vm_proxy_telemetry_egress(
     })
 }
 
-// ------------------------------------------------------------------ CRAG capabilities & sanitizers
-
 pub fn crag_v2_kernel_active(health: &Value) -> bool {
     named_kernel(Some(health)) == "crag-v2"
 }
@@ -528,9 +483,6 @@ pub fn supports_crag_telemetry_audit(health: &Value) -> bool {
         && health.get("crag_telemetry_audit_v1") == Some(&Value::Bool(true))
 }
 
-/// True when a running CRAG v2 kernel advertises native CC telemetry
-/// (`crag_native_tui_telemetry_v1` or `crag_shm_inmem_telemetry_v1`), letting native CC manage
-/// its own ~10s + GrowthBook cadence.
 pub fn supports_crag_native_tui_telemetry(health: &Value) -> bool {
     health.get("ok") == Some(&Value::Bool(true))
         && crag_v2_kernel_active(health)
@@ -571,13 +523,11 @@ fn sanitize_telemetry_source(value: Option<&Value>) -> Option<String> {
     }
 }
 
-/// `sanitizeCragTelemetryStatus(raw)` (`rust-kernel-client.mjs:868`).
 pub fn sanitize_crag_telemetry_status(raw: Option<&Value>) -> Option<Value> {
     let v = crag_telemetry_status(raw);
     (!v.is_null()).then_some(v)
 }
 
-/// `sanitizeCragTelemetryLogEntries(rawEntries)` (`rust-kernel-client.mjs:885`).
 pub fn sanitize_crag_telemetry_log_entries(raw: Option<&Value>) -> Vec<String> {
     let Some(Value::Array(items)) = raw else {
         return Vec::new();
@@ -616,8 +566,6 @@ pub fn sanitize_crag_telemetry_log_entries(raw: Option<&Value>) -> Vec<String> {
     }
     out
 }
-
-// ------------------------------------------------------------------ minimal UDS HTTP/1.1 client
 
 fn decode_chunked(mut raw: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
@@ -756,7 +704,6 @@ async fn uds_http_json(
     }
 }
 
-/// Default UDS `POST /internal/v1/telemetry/apply` fallback when no custom `TelemetryApplyFn` is set.
 pub async fn uds_telemetry_apply(
     project_root: &Path,
     vm: &Value,
@@ -782,7 +729,6 @@ pub async fn uds_telemetry_apply(
     }
 }
 
-/// `fetchCragTelemetryLog(exec, timeoutMs)` (`rust-kernel-client.mjs:907`).
 pub async fn fetch_crag_telemetry_log(project_root: &Path, vm: &Value, timeout_ms: u64) -> Value {
     match uds_http_json(
         project_root,
@@ -826,7 +772,6 @@ pub async fn fetch_crag_telemetry_log(project_root: &Path, vm: &Value, timeout_m
     }
 }
 
-/// `readCragTelemetryAudit(exec, timeoutMs)` (`rust-kernel-client.mjs:838`).
 pub async fn read_crag_telemetry_audit(
     project_root: &Path,
     vm: &Value,
@@ -855,8 +800,6 @@ pub async fn read_crag_telemetry_audit(
         .collect();
     Ok(lines.join("\n"))
 }
-
-// ------------------------------------------------------------------ verifyCragTelemetryPolicy
 
 fn clean_upstream_telemetry_field(value: Option<&Value>, max_len: usize) -> String {
     let Some(Value::String(s)) = value else {
@@ -918,8 +861,6 @@ fn is_telemetry_error_code(code: &str) -> bool {
     })
 }
 
-/// `verifyCragTelemetryPolicy(exec, enabled, timeoutMs, auditRetentionDays)`
-/// (`rust-kernel-client.mjs:962`).
 pub async fn verify_crag_telemetry_policy(
     project_root: &Path,
     vm: &Value,
@@ -1029,8 +970,6 @@ pub async fn verify_crag_telemetry_policy(
     Value::Object(out)
 }
 
-// ------------------------------------------------------------------ runtime & log readers
-
 fn may_run_live_crag_slot(vm: &Value, routing: &Value, host_native: bool) -> bool {
     let js_vm = from_serde(vm);
     if is_codex_vm(&js_vm) || host_native {
@@ -1047,7 +986,6 @@ fn may_run_live_crag_slot(vm: &Value, routing: &Value, host_native: bool) -> boo
     vm2_slot::engine::resolve_kernel_dataplane(&js_vm, &from_serde(routing)) == Some("crag")
 }
 
-/// `readCragTelemetryRuntime(projectRoot, vm, routing)` (`panel-routes.mjs:12597`).
 pub async fn read_crag_telemetry_runtime(
     vm: &Value,
     routing: &Value,
@@ -1065,7 +1003,6 @@ pub async fn read_crag_telemetry_runtime(
     sanitize_crag_telemetry_status(observed.get("telemetry"))
 }
 
-/// `LOCAL_HOST.telemetryLog(vm, slotDir)` (`slot-host.mjs:339`): O_NOFOLLOW, regular file ≤ 64 KiB.
 pub fn read_local_telemetry_log(vm: &Value, slot_dir: &Path) -> Result<String, String> {
     let run_dir = vm
         .get("runtime")
@@ -1106,7 +1043,6 @@ pub fn read_local_telemetry_log(vm: &Value, slot_dir: &Path) -> Result<String, S
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// `slotHost(vm).telemetryLog(vm, slotDir)`: local or cluster node SFTP read.
 pub async fn read_slot_telemetry_log(
     seed_hosts: &SeedHosts,
     vm: &Value,
@@ -1136,7 +1072,6 @@ pub async fn read_slot_telemetry_log(
         .unwrap_or_default())
 }
 
-/// `readTelemetryUploadLogWithStatus(projectRoot, vm, routing)` (`panel-routes.mjs:12609`).
 pub async fn read_telemetry_upload_log_with_status(
     project_root: &Path,
     vm: &Value,
@@ -1217,13 +1152,10 @@ pub async fn read_telemetry_upload_log_with_status(
     Ok(json!({ "entries": entries, "status": null }))
 }
 
-// ------------------------------------------------------------------ retireLegacyTelemetry
-
 fn retire_script_verdict(code: Option<i64>, stdout: &str) -> bool {
     code.is_some() && stdout.contains(RETIRE_RAN_MARKER)
 }
 
-/// `retireLegacyTelemetry({ vm })` (`slot-process-status.mjs:56`).
 pub async fn retire_legacy_telemetry(
     docker: &dyn DockerHosts,
     vm: &Value,
@@ -1298,9 +1230,6 @@ pub async fn retire_legacy_telemetry(
     out
 }
 
-// ------------------------------------------------------------------ host.syncTelemetry & syncNativeTelemetry
-
-/// `LOCAL_HOST.syncTelemetry` / `nodeHost.syncTelemetry` (`slot-host.mjs:324, 425`).
 pub async fn sync_slot_telemetry_files(
     seed_hosts: &SeedHosts,
     vm: &Value,
@@ -1377,7 +1306,6 @@ pub async fn sync_slot_telemetry_files(
     Ok(json!({ "published": true }))
 }
 
-/// `syncNativeTelemetry(vm, projectRoot, routing, { publish: false })` (`vm-runtime.mjs:943`).
 pub fn sync_native_telemetry_config(
     deps: &ExecDeps,
     vm: &Value,
@@ -1418,8 +1346,7 @@ pub fn sync_native_telemetry_config(
     }
 }
 
-/// What a running CRAG kernel is sent once the slot's settings are published. An on that
-/// `telemetry_held_off` refuses is not sent; the saved setting stands.
+/// Refused `telemetry_held_off` enables are not sent to the kernel; the saved setting stands.
 async fn apply_live_crag_policy(
     project_root: &Path,
     record: &Value,
@@ -1440,8 +1367,6 @@ async fn apply_live_crag_policy(
     }
     verify_crag_telemetry_policy(project_root, record, enabled, timeout_ms, apply_fn).await
 }
-
-// ------------------------------------------------------------------ applyNativeTelemetry
 
 fn vm_kind_label(kind: VmKind) -> &'static str {
     match kind {
@@ -1698,8 +1623,6 @@ async fn restart_for_crag_telemetry(
     }
 }
 
-/// `applyNativeTelemetry({ projectRoot, vm, routing, timeoutMs, replaceEnv, lifecycle })`
-/// (`fleet-update.mjs:150-320`).
 pub async fn apply_native_telemetry(
     deps: &ExecDeps,
     vm: &Value,
@@ -1874,7 +1797,6 @@ pub async fn apply_native_telemetry(
         result.insert("seed".into(), seed_val);
         result.insert("wrote".into(), Value::Bool(seed_wrote));
 
-        // Publish guest proxy egress snapshot when recorded proxy geo is available.
         let geo = if let Some(embedded) = record
             .get("proxy")
             .and_then(|p| p.get("geo"))
@@ -2046,7 +1968,6 @@ pub async fn apply_native_telemetry(
             return Value::Object(result);
         }
 
-        // Non-CRAG native telemetry sender branch (wrap / kin-kernel).
         let written = sync_native_telemetry_config(deps, &record, routing, host_native);
         if written.get("supported") != Some(&Value::Bool(true))
             || written.get("wrote") != Some(&Value::Bool(true))
@@ -2150,9 +2071,6 @@ pub async fn apply_native_telemetry(
     .await
 }
 
-// ------------------------------------------------------------------ syncTelemetryUploadInterval
-
-/// `syncTelemetryUploadInterval(routingConfig, change)` (`routing-runtime.mjs:620-688`).
 pub async fn sync_telemetry_upload_interval(
     deps: &ExecDeps,
     routing: &Value,
@@ -2343,7 +2261,6 @@ mod stage3_telemetry_tests {
         );
         assert_eq!(cfg_tui["proxy_id"], "px-1");
 
-        // Empty / non-array capabilities fall through to `runtime.capabilities`
         let vm_runtime_fallback = json!({
             "id": "vm-tui-rt",
             "capabilities": [],
@@ -2352,7 +2269,6 @@ mod stage3_telemetry_tests {
         });
         assert!(vm_supports_crag_native_tui_telemetry(&vm_runtime_fallback));
 
-        // Newer manifest without `crag_native_tui_telemetry_v1` overrides stale worker_status caps
         let vm_newer_manifest = json!({
             "id": "vm-manifest-override",
             "manifest": { "capabilities": ["prompt_spec_v1"] },
@@ -2363,7 +2279,6 @@ mod stage3_telemetry_tests {
             "authoritative manifest must not be overridden by stale persisted capabilities"
         );
 
-        // Non-CRAG VM with stale caps MUST NOT enable native TUI telemetry or strip DISABLE_NONESSENTIAL_TRAFFIC
         let vm_non_crag = json!({
             "id": "vm-wrap-stale",
             "dataplane": "wrap",
@@ -2403,7 +2318,6 @@ mod stage3_telemetry_tests {
         assert!(!supports_crag_native_tui_telemetry(&health_legacy));
     }
 
-    /// The 6.0.44 apply route: exactly `{enabled}`, anything else is a 400; scope `native_tui`.
     fn strict_kernel(sent: Arc<std::sync::Mutex<Vec<Value>>>) -> TelemetryApplyFn {
         Arc::new(move |_root, _vm, req, _timeout| {
             sent.lock().unwrap().push(req.clone());
@@ -2455,7 +2369,6 @@ mod stage3_telemetry_tests {
                     )
                     .await;
                     assert_eq!(res["ok"], true, "{res}");
-                    // Only a guest-identity slot on an old or unread kernel is not turned on.
                     if enabled && slot != GuestIdentity::NotUsed && health != Some(&current) {
                         assert_eq!(res["applied"], false, "{res}");
                         assert!(sent.lock().unwrap().is_empty());
@@ -2523,7 +2436,6 @@ mod stage3_telemetry_tests {
         );
         assert_eq!(cfg_shm["proxy_id"], "px-shm");
 
-        // Boolean flag fallback and manifest precedence mirror `crag_native_tui_telemetry_v1`.
         let vm_shm_flag = json!({
             "id": "vm-shm-flag",
             "worker_status": { "crag_shm_inmem_telemetry_v1": true }
@@ -2546,7 +2458,6 @@ mod stage3_telemetry_tests {
         });
         assert!(!vm_supports_crag_native_tui_telemetry(&vm_non_crag));
 
-        // Health capability recognition (both `capabilities` array and top-level bool).
         let health_caps = json!({
             "ok": true,
             "runtime_variant": "crag-v2",
@@ -2574,7 +2485,6 @@ mod stage3_telemetry_tests {
             &vm_shm
         ));
 
-        // Guest-identity live apply accepts `crag_shm_inmem_telemetry_v1` + `scope: "shm_inmem"`.
         for health in [&health_caps, &health_flag] {
             for slot in [
                 GuestIdentity::NotUsed,
@@ -2617,7 +2527,6 @@ mod stage3_telemetry_tests {
             }
         }
 
-        // Single-PID status payload with `companion_pid: null` sanitizes cleanly.
         let status = sanitize_crag_telemetry_status(Some(&json!({
             "enabled": true,
             "opted_out": false,
@@ -2650,8 +2559,6 @@ mod stage3_telemetry_tests {
             clock: &clock,
         };
 
-        // 1. Telemetry enabled (`telemetry_disabled: false`) with `crag_native_telemetry: true`:
-        //    removes `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` and omits `CLAUDE_CODE_DISABLE_TELEMETRY`.
         let mut pol_on = JsObject::new();
         pol_on.set("telemetry_disabled", false);
         let vm_on = JsObject::new()
@@ -2682,8 +2589,6 @@ mod stage3_telemetry_tests {
         );
         assert!(env_on.get("CLAUDE_CODE_DISABLE_TELEMETRY").is_none());
 
-        // 2. Telemetry disabled (`telemetry_disabled: true`) with `crag_native_telemetry: true`:
-        //    sets `CLAUDE_CODE_DISABLE_TELEMETRY = "1"`.
         let mut pol_off = JsObject::new();
         pol_off.set("telemetry_disabled", true);
         let vm_off = JsObject::new()

@@ -1,9 +1,3 @@
-//! Controller role (core/handover.mjs): exactly one leader holds the data-dir flock and runs the
-//! background jobs; a blue/green peer is `standby` (booted, no lock, no jobs) or `draining` (gave the
-//! lock away, finishes its requests). While a peer drains, the leader is in *overlap*: work that would
-//! cut the peer's live streams is queued with [`RoleCell::defer_until_exclusive`] and runs on
-//! [`RoleCell::mark_exclusive`].
-
 use parking_lot::Mutex;
 use std::future::Future;
 use std::pin::Pin;
@@ -18,7 +12,6 @@ pub enum Role {
 }
 
 impl Role {
-    /// The string Node reports (`/health` `role`, logs).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Leader => "leader",
@@ -28,11 +21,9 @@ impl Role {
     }
 }
 
-/// What background work may run right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoleState {
     pub role: Role,
-    /// Leader-only jobs are allowed (false after `stopLeaderJobs`, during standby and shutdown).
     pub leader_jobs: bool,
     pub shutting_down: bool,
 }
@@ -76,7 +67,6 @@ impl RoleCell {
         self.tx.subscribe()
     }
 
-    /// `setHandoverRole`. Becoming leader re-enables leader jobs; leaving leadership stops them.
     pub fn set_role(&self, role: Role) {
         self.tx.send_modify(|s| {
             s.role = role;
@@ -84,7 +74,6 @@ impl RoleCell {
         });
     }
 
-    /// `stopLeaderJobs()` without a role change (SIGUSR1 step 1, shutdown `beforeDrain`).
     pub fn stop_leader_jobs(&self) {
         self.tx.send_modify(|s| s.leader_jobs = false);
     }
@@ -108,8 +97,7 @@ impl RoleCell {
         self.overlap.store(value, Ordering::Release);
     }
 
-    /// `deferUntilExclusive(key, fn)`: run now when there is no peer, else queue (same key replaces
-    /// the queued task and keeps its place). Returns the future to await when it runs now.
+    /// Run immediately outside overlap; otherwise queue (same key replaces in place).
     pub fn defer_until_exclusive(&self, key: &str, task: DeferredTask) -> Option<DeferredFuture> {
         if !self.is_overlap() {
             return Some(task());
@@ -122,7 +110,6 @@ impl RoleCell {
         None
     }
 
-    /// `deferredKeys()`.
     pub fn deferred_keys(&self) -> Vec<String> {
         self.deferred
             .lock()
@@ -131,8 +118,6 @@ impl RoleCell {
             .collect()
     }
 
-    /// `markExclusive()`: leave overlap and run everything held back, in order. Returns the keys that
-    /// succeeded; failures are logged and dropped.
     pub async fn mark_exclusive(&self) -> Vec<String> {
         if !self.is_overlap() {
             return Vec::new();

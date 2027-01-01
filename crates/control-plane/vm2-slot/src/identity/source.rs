@@ -1,15 +1,3 @@
-//! The production identity of the slot lifecycle: [`SlotIdentity`] implements
-//! `lifecycle::remove::IdentitySource` (traits reset), and overlays the
-//! identity half of the create route's `CreateEnv` ([`IdentityCreateEnv`])
-//! and of the package import's `PackageIdentity` ([`IdentityPackage`]); the
-//! host checks / registry / seeding parts of those two ports stay with the
-//! wrapped implementation (vm2d glue, S6c).
-//!
-//! The installation pepper comes from a [`PepperSource`]
-//! (`resolveMachineProfilePepper`: `KIN_MACHINE_PROFILE_PEPPER`, else the PG
-//! `settings.slot_machine_profile_pepper` row created once with 32 random
-//! bytes — the store layer owns that row).
-
 use std::sync::Arc;
 
 use crate::env::SlotEnv;
@@ -30,12 +18,10 @@ use super::profile::{
 };
 use super::workstation::{TakenKeys, taken_fingerprint_keys};
 
-/// `resolveMachineProfilePepper()` as resolved by the store layer.
 pub trait PepperSource: Send + Sync {
     fn pepper(&self) -> String;
 }
 
-/// A pepper known up front (env `KIN_MACHINE_PROFILE_PEPPER`, tests).
 pub struct FixedPepper(pub String);
 
 impl PepperSource for FixedPepper {
@@ -44,7 +30,6 @@ impl PepperSource for FixedPepper {
     }
 }
 
-/// `KIN_MACHINE_PROFILE_PEPPER` when set, else `fallback` (the settings row).
 pub struct EnvPepper {
     pub env: SlotEnv,
     pub fallback: Arc<dyn PepperSource>,
@@ -61,7 +46,6 @@ impl PepperSource for EnvPepper {
     }
 }
 
-/// Slot identity on one project root.
 pub struct SlotIdentity {
     pub project_root: String,
     pub tool: Arc<dyn ComputerTool>,
@@ -69,7 +53,6 @@ pub struct SlotIdentity {
     pub env: SlotEnv,
     pub pepper: Arc<dyn PepperSource>,
     pub clock: Arc<dyn Clock>,
-    /// `/proc/cpuinfo` (KVM `--cpu-vendor` detection).
     pub cpuinfo_path: String,
 }
 
@@ -114,7 +97,6 @@ impl SlotIdentity {
         iso_from_ms(self.clock.now_ms())
     }
 
-    /// `listVms(projectRoot)` as JS values.
     pub fn live_records(&self) -> Vec<JsValue> {
         let dir = crate::jscompat_local::path::join(&[&self.project_root, "vms"]);
         crate::vm_file::scan_vm_records(&dir)
@@ -124,13 +106,11 @@ impl SlotIdentity {
             .collect()
     }
 
-    /// `assignComputerFingerprint(projectRoot, vm, { taken })`.
     pub fn assign(&self, vm: &JsValue, taken: &TakenKeys) -> Result<JsObject, ComputerError> {
         self.assign_with(vm, taken, false)
     }
 
-    /// [`Self::assign`] for a new slot (`fresh`): a directory left under its id by an older
-    /// failed create is rebuilt, never reused.
+    /// With `fresh = true`, rebuilds rather than reusing an orphan dir from a failed create.
     pub fn assign_with(
         &self,
         vm: &JsValue,
@@ -149,8 +129,6 @@ impl SlotIdentity {
         .map(|(pack, _, _)| pack)
     }
 
-    /// `ensureSlotComputer(projectRoot, vm)` for the start path (the MAC and
-    /// hostname of `SlotFacts`); creates the computer once when missing.
     pub fn ensure_computer(&self, vm: &JsValue) -> Result<Computer, ComputerError> {
         ensure_slot_computer(
             &self.project_root,
@@ -161,13 +139,6 @@ impl SlotIdentity {
         .map(|(c, _)| c)
     }
 
-    /// The start path's identity step (vm-runtime.mjs:2177-2203):
-    /// `ensureSlotComputer` + `rememberComputer` (record and `vms/<id>.json`) +
-    /// `syncSlotIdentityTimezoneAndPreset` (best effort, as Node's `try {} catch {}`),
-    /// then `ensureGuestMachineIdFile`. Returns the computer (MAC / hostname for
-    /// `SlotFacts`) and the machine-id file path. The Docker custom-user
-    /// `runtime-etc/{passwd,group}` is written while building the container args
-    /// (`projection::ensure_docker_slot_passwd_files`, needs the runtime uid:gid).
     pub fn prepare_start(
         &self,
         vm: &mut JsObject,
@@ -201,7 +172,6 @@ impl SlotIdentity {
         Ok((computer, mid))
     }
 
-    /// `restoreSlotMachineProfile(imported, hints, { fallbackSeed })`.
     pub fn restore_profile(
         &self,
         imported: &JsValue,
@@ -217,7 +187,6 @@ impl SlotIdentity {
         )
     }
 
-    /// `ensureVmSlotMachineProfile(vm, hints, opts)`.
     pub fn ensure_profile(
         &self,
         vm: &mut JsObject,
@@ -235,8 +204,7 @@ impl IdentitySource for SlotIdentity {
         let taken = taken_fingerprint_keys(live.iter(), except);
         self.assign(&JsValue::Object(prev.clone()), &taken)
             .map_err(|e| {
-                // A refusal of the slot's source (pinned copy, kin-computer flags) is a conflict
-                // with the slot's state, not a server fault.
+                // Refusals from pinned spec / unsupported kin-computer flags are 409 slot-state conflicts, not 500s.
                 let status = match e.code.as_deref() {
                     Some("computer_spec_snapshot_missing")
                     | Some("kin_computer_custom_corpus_unsupported") => 409,
@@ -373,8 +341,6 @@ impl IdentitySource for SlotIdentity {
     }
 }
 
-/// The create route's `CreateEnv` with the computer identity and the machine
-/// draws from [`SlotIdentity`]; host checks and the slot-code registry from `host`.
 pub struct IdentityCreateEnv {
     pub identity: Arc<SlotIdentity>,
     pub host: Arc<dyn CreateEnv>,
@@ -484,9 +450,6 @@ impl CreateEnv for IdentityCreateEnv {
     }
 }
 
-/// The package import's `PackageIdentity` with the computer identity, machine
-/// spec and 3-OS profile from [`SlotIdentity`]; kernel capability, `.claude.json`
-/// sync, home seeding, slot codes and lifecycle events from `rest`.
 pub struct IdentityPackage {
     pub identity: Arc<SlotIdentity>,
     pub rest: Arc<dyn PackageIdentity>,
@@ -513,13 +476,11 @@ impl PackageIdentity for IdentityPackage {
             probe.set("computer_os", os);
             probe.set("target_computer_os", os);
         }
-        // A package's custom spec / database copy, already pinned for this slot.
         if let Some(src) = source {
             probe.assign(src);
         }
         let live = self.identity.live_records();
         let taken = taken_fingerprint_keys(live.iter(), None);
-        // A new slot of the import: an orphan directory under its id is rebuilt, never reused.
         self.identity
             .assign_with(&JsValue::Object(probe), &taken, true)
             .map_err(|e| PkgError {
@@ -543,7 +504,6 @@ impl PackageIdentity for IdentityPackage {
     }
 
     fn machine_spec(&self, runtime: &str) -> JsObject {
-        // vm-package.mjs: `resolveMachineSpec({ config: normalizeVmConfig(), runtime })` (defaults).
         let cfg = normalize_vm_config(None);
         resolve_machine_spec(&cfg, None, runtime, self.identity.random.as_ref()).unwrap_or_default()
     }
@@ -577,7 +537,6 @@ impl PackageIdentity for IdentityPackage {
     }
 
     fn ensure_profile(&self, vm: &mut JsObject, account_uuid: Option<&str>, email: Option<&str>) {
-        // vm-package.mjs:1974: timezoneHint = proxy geo timezone || vm.timezone || undefined.
         let mut hints = JsObject::new();
         hints.set(
             "accountUuid",

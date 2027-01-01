@@ -1,12 +1,3 @@
-//! `POST /vms/:id/reset-fingerprint` (panel-routes.mjs:7945-8059): give the slot a new generated
-//! workstation fingerprint (keeping the physical machine id), reseed the 3-OS machine profile for an
-//! account slot, rewrite the live credential's public machine profile through vm2-oauth's single
-//! writer, and republish to the kernel.
-//!
-//! The fingerprint pack comes from vm2-slot's [`vm2_slot::lifecycle::remove::IdentitySource`]
-//! (`assignComputerFingerprint`; its production implementation is S2b's). The record work runs on the
-//! slot's queue (Node `withVmLock(vmPath)`); never touches the slot's exit or id.
-
 use super::commit::CommitCtx;
 use super::{commit_ctx, msg, ok, seg4};
 use crate::handlers::RequestMeta;
@@ -30,7 +21,6 @@ fn bump(v: Option<&Value>) -> f64 {
     (if n.is_finite() && n != 0.0 { n } else { 0.0 }) + 1.0
 }
 
-/// `POST /api/panel/vms/:id/reset-fingerprint`.
 pub async fn reset_fingerprint(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -69,8 +59,6 @@ async fn reset_locked(cx: &CommitCtx, id: &str) -> Response {
         JsValue::Object(o) => o,
         _ => Default::default(),
     };
-    // `assignComputerFingerprint` throws when kin-computer fails; the route has no catch, so
-    // server.mjs answers its generic 500 and nothing is written (P6-17).
     let mut generated = match cx.lc.deps.identity.computer_pack(&prev_obj) {
         Ok(g) => g,
         Err(e) => {
@@ -78,7 +66,7 @@ async fn reset_locked(cx: &CommitCtx, id: &str) -> Response {
             return crate::response::internal_error();
         }
     };
-    // Only the kernel restarts below; the guest keeps the user it was created with.
+    // Only the kernel restarts below; the guest keeps its original user.
     vm2_slot::kind::keep_guest_user(&prev_obj, &mut generated);
     let physical = {
         let g = generated
@@ -104,7 +92,6 @@ async fn reset_locked(cx: &CommitCtx, id: &str) -> Response {
         fp["guest_machine_id"] = json!(physical);
     }
     vm["fingerprint"] = fp;
-    // `vm.updated_at = generated.reset_at` (undefined → dropped).
     match gen_v.get("reset_at") {
         Some(v) => vm["updated_at"] = v.clone(),
         None => {

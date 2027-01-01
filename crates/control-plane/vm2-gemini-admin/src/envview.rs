@@ -1,6 +1,3 @@
-//! `environmentView(value, opts)` (routes.mjs:1201-1700) and the proxy resolution it uses
-//! (`proxyRecordFor` / `proxyFor` / `inventoryProxyUrl`, :1726-1888).
-
 use crate::collab::{EnvCatalog, ProfileSanitizer, ProxyPoolView, SchedulerView};
 use crate::error::PanelError;
 use crate::inventory::normalize_owner_id;
@@ -359,7 +356,6 @@ mod tests {
             "source": "rust-live"
         });
         let live_view = environment_view(&env, &opts).unwrap();
-        // Fresh weekly reset (3.2d -> P4) takes precedence over stale live_node weight_tier (6).
         assert_eq!(live_view["schedule_level"], json!(4));
         assert_eq!(live_view["schedule_level_mode"], json!("auto"));
         assert_eq!(live_view["queue_depth"], json!(2));
@@ -367,7 +363,6 @@ mod tests {
         assert_eq!(live_view["active_sessions"], json!(3));
         assert_eq!(live_view["model_cooldowns"].as_array().unwrap().len(), 1);
 
-        // When env lacks quota reset timestamps, fall back to live_node.weight_tier (6).
         let env_no_quota = json!({
             "id": "gemini-auto-noquota",
             "proxy_id": "proxy-01",
@@ -381,19 +376,16 @@ mod tests {
         assert_eq!(live_fallback_view["schedule_level"], json!(6));
         assert_eq!(live_fallback_view["schedule_level_mode"], json!("auto"));
 
-        // Without live_node, fallback computes weekly auto tier: 3.2d -> full_days = 3 -> P4.
         opts.live_node = Value::Null;
         let fallback_view = environment_view(&env, &opts).unwrap();
         assert_eq!(fallback_view["schedule_level"], json!(4));
         assert_eq!(fallback_view["schedule_level_mode"], json!("auto"));
 
-        // Raw manual pref (schedule_level without schedule_level_mode) is respected as manual.
         opts.slot_pref = Some(json!({ "schedule_level": 8 }));
         let raw_manual_view = environment_view(&env, &opts).unwrap();
         assert_eq!(raw_manual_view["schedule_level"], json!(8));
         assert_eq!(raw_manual_view["schedule_level_mode"], json!("manual"));
 
-        // Manual override stays manual regardless of live_node.
         opts.slot_pref = Some(json!({ "schedule_level": 9, "schedule_level_mode": "manual" }));
         opts.live_node = json!({ "weight_tier": 2 });
         let manual_view = environment_view(&env, &opts).unwrap();
@@ -404,8 +396,6 @@ mod tests {
     #[test]
     fn disabled_env_preserves_terminal_reasons_by_priority_without_collapsing_to_model_test_pending()
      {
-        // Case 1: auth_state == "disabled", models not discovered, live_node has initializing/model_test_pending
-        // alongside terminal reasons in health_verdict / credential_health / account_health / remediation.
         let cases: &[(&str, Value, Value, &str)] = &[
             (
                 "health_verdict account_banned",
@@ -616,7 +606,6 @@ mod tests {
             ],
         };
 
-        // shared_slash24_env_ids detects active envs sharing 198.51.100.0/24 and ignores disabled envs.
         let envs = vec![
             json!({"id": "e1", "auth_state": "authorized", "proxy_id": "px-dc"}),
             json!({"id": "e2", "auth_state": "authorized", "proxy_id": "px-dc-peer"}),
@@ -629,7 +618,6 @@ mod tests {
         assert!(!shared.contains("e3"));
         assert!(!shared.contains("e4"));
 
-        // verification_required + proxy risk flags -> rebind_proxy_first
         let env_verify_risky = json!({"id": "e1", "auth_state": "authorized", "proxy_id": "px-dc"});
         let mut opts = EnvViewInput::bare(&ViewDefaults, &ViewDefaults, 1_800_000_000_000);
         opts.proxy_pool = Some(&pool);
@@ -645,7 +633,6 @@ mod tests {
         );
         assert_eq!(view["recommended_action"], "rebind_proxy_first");
 
-        // verification_required + clean proxy -> verify
         let env_verify_clean =
             json!({"id": "e3", "auth_state": "authorized", "proxy_id": "px-clean"});
         opts.shared_slash24 = false;
@@ -653,7 +640,6 @@ mod tests {
         assert_eq!(view["proxy_risk_flags"], json!([]));
         assert_eq!(view["recommended_action"], "verify");
 
-        // permanent_ban / account_ineligible -> replace_banned
         opts.live_node = json!({
             "schedulable": false,
             "health_verdict": { "credential": { "kind": "banned" } }
@@ -671,7 +657,6 @@ mod tests {
             "replace_banned"
         );
 
-        // reauth_required -> reauth
         opts.live_node = json!({
             "schedulable": false,
             "remediation": { "reason_code": "oauth_reauth_required" }
@@ -681,7 +666,6 @@ mod tests {
             "reauth"
         );
 
-        // gemini_proxy_unavailable -> rebind_proxy
         opts.live_node = json!({
             "schedulable": false,
             "health_verdict": { "gemini": { "status": "initializing", "runtime_fault": "gemini_proxy_unavailable" } }
@@ -691,7 +675,6 @@ mod tests {
             "rebind_proxy"
         );
 
-        // QUOTA_EXHAUSTED -> wait
         opts.live_node = json!({
             "schedulable": false,
             "health_verdict": { "gemini": { "status": "restricted", "reason": "QUOTA_EXHAUSTED" } }
@@ -701,7 +684,6 @@ mod tests {
             "wait"
         );
 
-        // available -> none
         opts.live_node = json!({
             "schedulable": true,
             "availability_state": "available",
@@ -723,12 +705,10 @@ static SPECIAL_V4: LazyLock<Regex> = LazyLock::new(|| {
         .expect("v4 regex")
 });
 
-/// `parseConcurrency(value)`.
 pub fn parse_concurrency(v: Option<&Value>) -> Option<i64> {
     safe_int(v).filter(|n| (1..=MAX_CONCURRENCY).contains(n))
 }
 
-/// `resolveEffectiveMaxConcurrency(value, liveNode)` (`routes.mjs:1239-1245`).
 pub fn resolve_effective_max_concurrency(value: &Value, live_node: &Value) -> Option<i64> {
     let configured = parse_concurrency(value.get("max_concurrency"));
     let live_max = safe_int(f(live_node, "effective_max_concurrency"))
@@ -737,13 +717,6 @@ pub fn resolve_effective_max_concurrency(value: &Value, live_node: &Value) -> Op
     live_max.or(configured)
 }
 
-/// `attributeGeminiSaturation(reasons, { inflight, maxConcurrency })`
-/// (`src/lib/pool/saturation.mjs:66-75`, #4167).
-///
-/// Gemini environments have no seat book: concurrency saturation is reported as
-/// `concurrency_full`, replacing any kernel `seats_full` so the two never appear side by side.
-/// Post-split snapshots already carry `concurrency_full` from the scheduler, so the
-/// append below is skipped to keep the list idempotent (never two identical codes).
 pub fn attribute_gemini_saturation(
     reasons: Option<&Value>,
     inflight: Option<i64>,
@@ -760,7 +733,6 @@ pub fn attribute_gemini_saturation(
         return list;
     }
     if list.iter().any(|r| r == "concurrency_full") {
-        // Already named by the split-aware scheduler; nothing to rewrite or append.
         return list;
     }
     if let Some(pos) = list.iter().position(|r| r == "seats_full") {
@@ -771,13 +743,12 @@ pub fn attribute_gemini_saturation(
     list
 }
 
-/// `net.isIP(s)`: 4, 6 or 0 (dotted-decimal IPv4 only, like Node).
 fn is_ip(s: &str) -> u8 {
     match s.parse::<IpAddr>() {
         Ok(IpAddr::V4(_)) => 4,
         Ok(IpAddr::V6(_)) => 6,
         Err(_) => {
-            // Node accepts IPv6 with a zone id (`fe80::1%eth0`).
+            // Accept IPv6 addresses with a zone id (e.g. `fe80::1%eth0`).
             match s.split_once('%') {
                 Some((a, z)) if !z.is_empty() && a.parse::<std::net::Ipv6Addr>().is_ok() => 6,
                 _ => 0,
@@ -786,7 +757,6 @@ fn is_ip(s: &str) -> u8 {
     }
 }
 
-/// `isAllowedProxyHost(hostname)`.
 pub fn is_allowed_proxy_host(host: &str) -> bool {
     if host.is_empty() || jsv::len16(host) > 253 {
         return false;
@@ -815,7 +785,6 @@ pub fn is_allowed_proxy_host(host: &str) -> bool {
     labels.iter().all(|l| LABEL.is_match(l))
 }
 
-/// `proxyRecordFor(proxyPool, proxyId, ownerUserId)`.
 pub fn proxy_record_for(
     pool: &dyn ProxyPoolView,
     proxy_id: &str,
@@ -839,7 +808,6 @@ fn owner_of(v: Option<&Value>) -> Option<String> {
     }
 }
 
-/// `geminiLoopbackProxyHost()` (`KIN_GEMINI_LOOPBACK_PROXY_HOST`).
 pub fn loopback_proxy_host() -> String {
     let v = std::env::var("KIN_GEMINI_LOOPBACK_PROXY_HOST").unwrap_or_default();
     let v = trim(&v).to_lowercase();
@@ -850,7 +818,6 @@ pub fn loopback_proxy_host() -> String {
     }
 }
 
-/// `rewriteGeminiLoopbackProxyUrl(rawUrl, relayHost)`.
 pub fn rewrite_loopback_proxy_url(raw: &str, relay: &str) -> String {
     if relay.is_empty() {
         return raw.to_owned();
@@ -871,7 +838,6 @@ fn proxy_unavailable() -> PanelError {
     PanelError::host("gemini_proxy_unavailable", 409)
 }
 
-/// Options of `proxyFor`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProxyForOpts<'a> {
     pub allow_unhealthy: bool,
@@ -879,8 +845,6 @@ pub struct ProxyForOpts<'a> {
     pub owner: Option<&'a str>,
 }
 
-/// `proxyFor(proxyPool, proxyId, opts)`: the proxy URL handed to the host, or
-/// `gemini_proxy_unavailable` (409).
 pub fn proxy_for(
     pool: Option<&dyn ProxyPoolView>,
     proxy_id: &str,
@@ -958,9 +922,6 @@ pub fn proxy_for(
     Err(proxy_unavailable())
 }
 
-/// `proxyEgressOptionsFor(pool, proxyId, { ownerUserId })` (routes.mjs:1761-1800); the panel and
-/// the scheduler's `resolveProxyEgressOptions` share it. `dns_upstream` is
-/// `configuredDnsUpstream()`.
 pub fn proxy_egress_options_for(
     pool: &dyn ProxyPoolView,
     proxy_id: &str,
@@ -1008,7 +969,6 @@ pub fn proxy_egress_options_for(
     (!m.is_empty()).then_some(Value::Object(m))
 }
 
-/// `proxyGeoOf(proxy)` (vm/proxy-pool.mjs:293).
 pub fn proxy_geo_of(proxy: Option<&Value>) -> Option<Value> {
     let p = proxy?;
     let g = |k: &str| {
@@ -1040,8 +1000,6 @@ pub fn proxy_geo_of(proxy: Option<&Value>) -> Option<Value> {
     Some(Value::Object(m))
 }
 
-/// `geminiProxyIpFor(proxyPool, proxyId, { ownerUserId })` (routes.mjs:546): the proxy's known
-/// geo IP (the `/infer` request IP), or `None`.
 pub fn proxy_ip_for(
     pool: &dyn ProxyPoolView,
     proxy_id: &str,
@@ -1077,7 +1035,6 @@ pub fn proxy_ip_for(
         .map(|_| unwrapped.to_owned())
 }
 
-/// `inventoryProxyUrl(proxyPool, proxyId, ownerUserId)`.
 pub fn inventory_proxy_url(
     pool: Option<&dyn ProxyPoolView>,
     proxy_id: &str,
@@ -1098,7 +1055,6 @@ pub fn sha256_hex(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
 
-/// Everything `environmentView` takes besides the host value (`undefined` options are `None`).
 pub struct EnvViewInput<'a> {
     pub id: Option<&'a str>,
     pub proxy_id: Option<&'a str>,
@@ -1106,7 +1062,6 @@ pub struct EnvViewInput<'a> {
     pub with_proxy_ready: bool,
     pub billing_ready: bool,
     pub owner_user_id: Option<String>,
-    /// `usage` (`geminiUsageView(...)`, `Value::Null` = none).
     pub usage: Value,
     pub inflight: Option<Value>,
     pub scheduler: Option<&'a dyn SchedulerView>,
@@ -1118,23 +1073,19 @@ pub struct EnvViewInput<'a> {
     pub circuit: Value,
     pub live_unschedulable: Value,
     pub live_node: Value,
-    /// `supplierTag`: `None` = undefined (no store), `Some(Null)` = no tag.
     pub supplier_tag: Option<Value>,
     pub slot_identity: Option<Value>,
     pub credential_lifecycle: Option<Value>,
-    /// Only the current lifecycle counts ([`crate::collab::SlotSync::billing_restarted`]).
     pub billing_restarted: bool,
     pub credential_aggregate: Option<Value>,
     pub credential_history: Option<Value>,
     pub lifetime_accounts: Option<&'a [(String, Value)]>,
-    /// Whether this environment's bound proxy shares a `/24` IPv4 subnet with another active env.
     pub shared_slash24: bool,
     pub catalog: &'a dyn EnvCatalog,
     pub profiles: &'a dyn ProfileSanitizer,
 }
 
 impl<'a> EnvViewInput<'a> {
-    /// `environmentView(value, {})` defaults.
     pub fn bare(
         catalog: &'a dyn EnvCatalog,
         profiles: &'a dyn ProfileSanitizer,
@@ -1172,16 +1123,6 @@ impl<'a> EnvViewInput<'a> {
     }
 }
 
-/// Canonicalize a raw reason/status/code token into `(priority, canonical_code)`.
-/// Lower priority number wins:
-/// 1: `permanent_ban`
-/// 2: `account_ineligible`
-/// 3: `verification_required`
-/// 4: `reauth_required`
-/// 5: `gemini_proxy_unavailable`
-/// 6: other explicit non-placeholder reason (e.g. `VALIDATION_REQUIRED`, `location_unsupported`)
-/// 7: `manual_off`
-/// 8: `model_test_pending`
 pub fn canonical_reason_priority(raw: &str) -> Option<(u8, String)> {
     let trimmed = trim(raw);
     if trimmed.is_empty() {
@@ -1222,7 +1163,6 @@ pub fn canonical_reason_priority(raw: &str) -> Option<(u8, String)> {
         }
         "manual_off" => Some((7, "manual_off".to_owned())),
         "model_test_pending" => Some((8, "model_test_pending".to_owned())),
-        // Non-blocking / generic status words are not failure reasons.
         "ok" | "available" | "ready" | "initializing" | "eligible" | "valid" | "restricted"
         | "unavailable" | "disabled" | "needs_user_action" | "needsuseraction" => None,
         _ => Some((6, trimmed.to_owned())),
@@ -1253,7 +1193,6 @@ fn push_credential_reason(cred: &Value, out: &mut Vec<String>) {
         (Some("suspected_ban"), _) => out.push("ban_suspected".to_owned()),
         _ => {}
     }
-    // Also handle serde externally-tagged enum shapes, e.g. `{"needs_user_action": {"action": "verify_account"}}`.
     for key in ["needs_user_action", "NeedsUserAction"] {
         if let Some(inner) = obj.get(key) {
             if let Some(act) = inner.get("action").and_then(Value::as_str) {
@@ -1346,8 +1285,6 @@ fn push_reason_list(val: Option<&Value>, out: &mut Vec<String>) {
     }
 }
 
-/// Resolve the highest-priority blocking/terminal reason across `health_verdict`,
-/// `credential_health`, `account_health`, `remediation`, and raw environment/node fields.
 fn resolve_unschedulable_reason(
     value: &Value,
     o: &EnvViewInput<'_>,
@@ -1362,7 +1299,6 @@ fn resolve_unschedulable_reason(
     let mut candidates: Vec<String> = Vec::new();
     let live_node = &o.live_node;
 
-    // 1. Live node health verdict, credential_health, account_health, remediation, and reason fields.
     if let Some(hv) = f(live_node, "health_verdict") {
         push_health_object_reasons(hv, &mut candidates);
     }
@@ -1379,10 +1315,8 @@ fn resolve_unschedulable_reason(
         push_reason_list(f(live_node, key), &mut candidates);
     }
 
-    // 2. Live unschedulable overlay.
     push_health_object_reasons(&o.live_unschedulable, &mut candidates);
 
-    // 3. Raw host environment health/remediation/account fields (preserved even when auth_state == "disabled").
     for key in [
         "health_verdict",
         "credential_health",
@@ -1415,7 +1349,6 @@ fn resolve_unschedulable_reason(
         push_reason_list(value.get(key), &mut candidates);
     }
 
-    // 4. Auth state and proxy readiness.
     if auth_state == "reauth_required" {
         candidates.push("reauth_required".to_owned());
     }
@@ -1440,8 +1373,6 @@ fn resolve_unschedulable_reason(
     }
 }
 
-/// Compute the set of active (non-disabled) environment IDs whose bound proxy shares an IPv4 `/24`
-/// exit subnet with at least one other active environment.
 pub fn shared_slash24_env_ids(
     envs: &[Value],
     pool: &dyn ProxyPoolView,
@@ -1490,8 +1421,6 @@ pub fn shared_slash24_env_ids(
     shared
 }
 
-/// Compute proxy risk flags (`shared_slash24`, `high_risk_isp`) for a proxy row, reusing
-/// `vm2_slot::proxy_risk` and any structured `risk_warnings` attached to the proxy.
 pub fn proxy_risk_flags_for(proxy: Option<&Value>, shared_slash24: bool) -> Vec<String> {
     let mut has_shared_slash24 = shared_slash24;
     let mut has_high_risk_isp = false;
@@ -1520,8 +1449,6 @@ pub fn proxy_risk_flags_for(proxy: Option<&Value>, shared_slash24: bool) -> Vec<
     flags
 }
 
-/// Derive the recommended supplier/operator remediation action aligned with `afo-claudify`.
-/// Enum values: `replace_banned` | `rebind_proxy_first` | `verify` | `reauth` | `rebind_proxy` | `wait` | `none`.
 pub fn derive_recommended_action(
     available: bool,
     reason: &str,
@@ -1591,7 +1518,6 @@ fn put(m: &mut Map<String, Value>, k: &str, v: impl Into<Value>) {
     m.insert(k.to_owned(), v.into());
 }
 
-/// `v?.[k]` on a JSON value that may be null.
 fn f<'v>(v: &'v Value, k: &str) -> Option<&'v Value> {
     match v {
         Value::Object(m) => m.get(k),
@@ -1599,7 +1525,6 @@ fn f<'v>(v: &'v Value, k: &str) -> Option<&'v Value> {
     }
 }
 
-/// `a || b` (JS truthiness) over optional values.
 fn or<'v>(a: Option<&'v Value>, b: Option<&'v Value>) -> Option<&'v Value> {
     match a {
         Some(x) if truthy(x) => Some(x),
@@ -1607,7 +1532,6 @@ fn or<'v>(a: Option<&'v Value>, b: Option<&'v Value>) -> Option<&'v Value> {
     }
 }
 
-/// `environmentView(value, opts)`.
 pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, PanelError> {
     let id = value
         .get("id")
@@ -1620,10 +1544,9 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     let (Some(id), Some(auth_state)) = (id, auth_state) else {
         return Err(PanelError::protocol());
     };
-    // A disabled environment can outlive its proxy binding.
     let proxy_id = match value.get("proxy_id") {
         Some(Value::String(s)) if valid_id(s) => Some(s.as_str()),
-        None | Some(Value::Null) if auth_state == "disabled" => None,
+        None | Some(Value::Null) if auth_state == "disabled" || o.with_proxy_ready => None,
         _ => return Err(PanelError::protocol()),
     };
     if o.id.is_some_and(|want| want != id) || o.proxy_id.is_some_and(|want| Some(want) != proxy_id)
@@ -1825,8 +1748,10 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     let cred = &live_node["health_verdict"]["credential"];
     let cred_kind = cred["kind"].as_str();
     let cred_action = cred["action"].as_str();
-    let proxy_missing =
-        proxy_id.is_some() && o.with_proxy_ready && o.proxy_pool.is_some() && proxy_url.is_none();
+    let proxy_missing = match proxy_id {
+        None => auth_state != "disabled",
+        Some(_) => o.with_proxy_ready && o.proxy_pool.is_some() && proxy_url.is_none(),
+    };
     let reason =
         resolve_unschedulable_reason(value, o, auth_state, retired, operator_off, proxy_missing);
     let raw_google_status = health["status"].as_str().unwrap_or("initializing");
@@ -1851,6 +1776,7 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     };
     let available = !operator_off
         && !retired
+        && proxy_id.is_some()
         && live_node["schedulable"] == true
         && live_node["availability_state"] != "unavailable";
     let env_status = if operator_off || retired {
@@ -2097,7 +2023,6 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
         "auto_stop".into(),
         summarize_auto_stop(f(pref, "auto_stop"), o.now_ms),
     );
-    // Post-login onboarding (absent on environments authorized before it existed).
     if let Some(ob) = sanitized_onboarding {
         m.insert("onboarding".into(), ob);
     }

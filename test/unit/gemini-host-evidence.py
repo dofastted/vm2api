@@ -58,7 +58,6 @@ def evidence(host, identifier=API):
 
 
 def bound(host, operation, identifier=API, **fields):
-    # Test the host operation without the root-only maintenance lock.
     return host._request(
         operation,
         {
@@ -125,7 +124,7 @@ with tempfile.TemporaryDirectory(prefix="gemini-evidence-") as temporary:
     with (
         patch.object(
             impl, "check_root_owned"
-        ),  # Local temp files need not be root-owned.
+        ),
         patch.object(
             impl, "read_root_file", side_effect=lambda path, limit: path.read_bytes()
         ),
@@ -186,7 +185,7 @@ with tempfile.TemporaryDirectory(prefix="gemini-evidence-") as temporary:
         assert listing[0]["last_inference_proxy_sha256"] == first_digest
         assert "last_inference_proxy_sha256" not in listing[1]
         process.poll.assert_not_called()
-        upstream.assert_called_once()  # Only explicit model discovery did upstream work.
+        upstream.assert_called_once()
 
         process.poll.return_value = COMPLETION
         clock.return_value = FINISHED
@@ -231,7 +230,7 @@ with tempfile.TemporaryDirectory(prefix="gemini-evidence-") as temporary:
             assert evidence(host, OAUTH)["error_code"] == projected
             assert host.request("test-chat-status", run) == failure(
                 code
-            )  # Existing wire outcome.
+            )
             assert host.request("test-chat-cancel", run) == {"cancelled": True}
             assert evidence(host, OAUTH)["state"] == state
 
@@ -284,7 +283,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-evidence-") as temporary:
         assert evidence(host, OAUTH)["state"] == "cancelled"
         assert bound(host, "models")["last_inference"] is None
         run = start(host)
-        # A payload version change invalidates active as well as completed evidence.
         host.fixture_version = "fixture-2"
         assert evidence(host) is None and evidence(host, OAUTH) is None
         host.fixture_version = "fixture-1"
@@ -292,7 +290,7 @@ with tempfile.TemporaryDirectory(prefix="gemini-evidence-") as temporary:
         assert host.request("test-chat-status", run) == COMPLETION
         assert (
             evidence(host) is None
-        )  # An in-flight old binding cannot restore evidence.
+        )
 
         rotated = PROXY.replace("private-proxy", "rotated-proxy")
         run = {
@@ -370,8 +368,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-evidence-") as temporary:
         assert [e["id"] for e in host.request("list", {})["environments"]] == [OAUTH]
         rejects(lambda: evidence(host), 404)
 
-# Persistent business evidence has a separate authorization generation: routine
-# account checks/model discovery must not erase it, while same-second changes do.
 with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporary:
     directory = Path(temporary)
     args = SimpleNamespace(
@@ -417,7 +413,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             return (instance or host).request("get", {"id": API})["inference_binding"]
 
         before = digest()
-        # Actually execute normal account refresh, not only the digest helper.
         bound(host, "refresh")
         assert digest() == before, "normal account refresh invalidated business evidence"
         bound(host, "models")
@@ -430,7 +425,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
         restarted = FixtureHost(args)
         assert digest(restarted) == before, "process restart invalidated business evidence"
 
-        # Timestamp is deliberately frozen throughout the remaining changes.
         bound(host, "proxy-bind", previous_proxy_id="first", proxy_id="second")
         rebound = digest()
         assert rebound != before
@@ -450,7 +444,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
         assert digest() != stable, "same-ID proxy credential change retained evidence"
         assert digest(FixtureHost(args)) == digest()
 
-        # Runtime cache disappears across restarts, but its egress identity must not.
         host = FixtureHost(args)
         before_restart_rebind = digest()
         bound(host, "proxy-bind", previous_proxy_id="first", proxy_id="first")
@@ -503,9 +496,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
         host._request("disable", {"id": API})
         assert digest() != stable
 
-        # Verify view() keeps models empty when models_discovered is False,
-        # OAuth pull_models updates checked_at/data_at even when account.state == "ok",
-        # and refresh_account syncs account.models into empty call_models.
         fresh_ts = "2026-12-02T12:34:56Z"
         (directory / OAUTH / PROFILE).mkdir(parents=True, exist_ok=True)
         host.environments[OAUTH] = {
@@ -562,7 +552,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             assert pulled["account"]["data_at"] == fresh_ts
             assert host.environments[OAUTH]["account"]["models_source"] == "agy_models"
 
-        # Subsequent refresh_account preserves authoritative agy_models list instead of clobbering with fetchAvailableModels.
         with (
             patch.object(impl, "now", return_value=fresh_ts),
             patch.object(host, "_profile_token_state", return_value=(True, False)),
@@ -582,7 +571,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             assert host.environments[OAUTH]["account"]["models"] == [MODEL, "claude-opus-5-5-high"]
             assert host.environments[OAUTH]["account"]["models_source"] == "agy_models"
 
-        # Reset call_models empty and verify refresh_account populates call_models from account.models when agy cannot run.
         host.environments[OAUTH]["call_models"] = []
         host.environments[OAUTH]["account"].pop("models_source", None)
         with (
@@ -603,9 +591,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             assert refreshed["models_discovered"] is True
             assert refreshed["models"] == [MODEL]
 
-        # `agy models` lists text/agent models only. Image-output models that the upstream
-        # catalog/quotas list must survive agy model pulls and later account refreshes;
-        # call_models feeds both the gateway catalog and the host infer-target gate.
         image_model = "gemini-3.1-flash-image"
         agy_models = [MODEL, "claude-opus-5-5-high"]
         with_image = [*agy_models, image_model]
@@ -646,7 +631,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             ):
                 return bound(host, "refresh", OAUTH)
 
-        # An empty `agy models` result still fails; upstream image models never mask it.
         rejects(lambda: pull_agy_models([]), 502, "gemini_models_empty")
         assert host.environments[OAUTH]["call_models"] == []
 
@@ -663,7 +647,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             "quota_group": "gemini",
         }
 
-        # A quota-only image model must survive both an agy pull and an upstream refresh.
         host.environments[OAUTH]["call_models"] = agy_models.copy()
         host.environments[OAUTH]["account"]["models"] = agy_models.copy()
         quota_only = pull_agy_models(agy_models)
@@ -676,22 +659,18 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
         assert host.environments[OAUTH]["call_models"] == with_image
         assert image_model in {row["id"] for row in host.environments[OAUTH]["account"]["model_catalog"]}
 
-        # Refresh keeps the agy text list and the image model the upstream read still lists.
         kept = refresh_upstream({"models": [MODEL, image_model, "gemini-legacy-from-api"], "quotas": upstream_quotas})
         assert kept["models"] == with_image, kept["models"]
         assert host.environments[OAUTH]["account"]["models"] == with_image
         assert host.environments[OAUTH]["account"]["models_source"] == "agy_models"
 
-        # A partial read without the upstream model list leaves call_models alone.
         kept = refresh_upstream({"state": "partial"})
         assert kept["models"] == with_image, kept["models"]
 
-        # Upstream stops listing the image model: only it is dropped.
         dropped = refresh_upstream({"models": [MODEL], "quotas": upstream_quotas[:1]})
         assert dropped["models"] == agy_models, dropped["models"]
         assert host.environments[OAUTH]["call_models"] == agy_models
 
-        # An account whose earlier agy pull dropped the image model recovers it on refresh.
         healed = refresh_upstream({"models": [MODEL, image_model], "quotas": upstream_quotas})
         assert healed["models"] == with_image, healed["models"]
         assert host.environments[OAUTH]["call_models"] == with_image
@@ -699,7 +678,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
         host.environments[OAUTH].update(saved_oauth)
         host.save()
 
-        # Verify parse_models & model_catalog_from_slugs on real agy 1.5.22 `agy models` output
         inf_mod = impl.invocation_module()
         real_agy_models_stdout = (
             "Fetching available models...\n"
@@ -729,8 +707,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             "quota_group": "gemini-argon-wtu",
         }
 
-        # Pro -> Ultra tier upgrade (and force_pull_models=True) must re-pull via agy models
-        # or unlock newly returned upstream models instead of keeping frozen Pro call_models.
         import copy as _copy
         saved_upgrade = _copy.deepcopy(host.environments[OAUTH])
         saved_egress = host.egress
@@ -774,7 +750,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             assert host.environments[OAUTH]["call_models"] == ultra_models
             assert host.environments[OAUTH]["account"]["plan_id"] == "g1-ultra-tier"
 
-        # When agy runtime is unavailable during tier upgrade, merge newly unlocked upstream models.
         host.environments[OAUTH]["call_models"] = pro_models.copy()
         host.environments[OAUTH]["account"] = {
             "state": "ok",
@@ -813,12 +788,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
         host.environments[OAUTH].update(saved_upgrade)
         host.save()
 
-        # Verify POST /usage-probe:
-        # 1. Parses real #23 `agy -p /usage --output-format json` payload, persists canonical quota_groups,
-        #    preserves existing quotas/models/business_evidence_generation, and syncs refreshed OAuth token.
-        # 2. Streaming stderr auth-required immediately kills subprocess (< 1s vs 60s hang), returns 401,
-        #    preserves previous quota_groups/quotas, and records usage_probe_error.
-        # 3. Failure/timeout preserves previous quota_groups/quotas and records usage_probe_error.
         import subprocess as _sub
         import sys as _sys
         import time as _time
@@ -950,7 +919,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             assert host.environments[OAUTH]["call_models"] == [MODEL]
             assert host.view(host.environments[OAUTH])["inference_binding"] == before_usage_binding
 
-        # 2. Auth-required stderr kills 60s blocking child immediately (< 2s) and preserves previous quota_groups!
         auth_err_ts = "2026-12-02T15:31:00Z"
         saved_groups = list(host.environments[OAUTH]["account"]["quota_groups"])
         t0 = _time.monotonic()
@@ -986,7 +954,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             "at": auth_err_ts,
         }
 
-        # 3. Non-auth failure preserves previous quota_groups/quotas and records usage_probe_error.
         fail_ts = "2026-12-02T15:32:00Z"
         with (
             patch.object(impl, "now", return_value=fail_ts),
@@ -1010,8 +977,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
         assert host.environments[OAUTH]["account"]["usage_probe_error"]["code"] == "gemini_proxy_error"
         assert host.environments[OAUTH]["account"]["usage_probe_error"]["at"] == fail_ts
 
-        # 4. Hard outer timeout_ms kills hanging child, returns 504 gemini_inference_timeout,
-        #    preserves previous quota_groups/quotas, and records usage_probe_error.
         timeout_ts = "2026-12-02T15:33:00Z"
         mono_ticks = iter([1000.0, 1025.0, 1025.0, 1025.0])
         with (
@@ -1038,8 +1003,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
         assert host.environments[OAUTH]["account"]["usage_probe_error"]["code"] == "gemini_inference_timeout"
         assert host.environments[OAUTH]["account"]["usage_probe_error"]["at"] == timeout_ts
 
-        # 5. _sync_profile_token must NOT clobber a concurrently rotated token on disk when
-        #    subprocess did not change its copy (initial_bytes == new_bytes) or has an older expiry.
         token_dir = directory / OAUTH / PROFILE / "home" / ".gemini" / "antigravity-cli"
         token_dir.mkdir(parents=True, exist_ok=True)
         run_dir = directory / "usage-run-sync-test"
@@ -1078,7 +1041,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             (cli / impl.TOKEN_NAME).chmod(0o600)
         fake_run = SimpleNamespace(directory=run_dir)
         env_obj = host.environments[OAUTH]
-        # This unprivileged fixture owns both profiles. Keep the real file and layout checks.
         token_directory = impl.token_directory
         with (
             patch.object(host, "env_uid", return_value=impl.os.getuid()),
@@ -1086,11 +1048,9 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             patch.object(impl.os, "chown"),
             patch.object(impl.os, "fchown"),
         ):
-            # 5a. Subprocess did not touch token (new_bytes == initial_bytes): must NOT clobber newer disk token.
             assert host._sync_profile_token(env_obj, fake_run, initial_bytes=old_bytes) is False
             assert (token_dir / impl.TOKEN_NAME).read_bytes() == newer_bytes
 
-            # 5b. Subprocess rotated to a token that is still older than concurrent disk refresh: keep disk token.
             slightly_newer = json.dumps(
                 {
                     "token": {
@@ -1104,20 +1064,16 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             assert host._sync_profile_token(env_obj, fake_run, initial_bytes=old_bytes) is False
             assert (token_dir / impl.TOKEN_NAME).read_bytes() == newer_bytes
 
-            # 5c. Subprocess rotated to a strictly newer expiry: persist to disk.
             (run_token_dir / impl.TOKEN_NAME).write_bytes(newest_bytes)
             assert host._sync_profile_token(env_obj, fake_run, initial_bytes=old_bytes) is True
             assert (token_dir / impl.TOKEN_NAME).read_bytes() == newest_bytes
 
-            # A markerless profile can recover with just its refresh token.
             refresh_only = json.dumps({"token": {"refresh_token": "1//valid-refresh-token"}}).encode()
             (token_dir / impl.TOKEN_NAME).write_bytes(refresh_only)
             assert host._profile_token_state(env_obj) == (True, True) and host._sync_profile_token(
                 env_obj, fake_run, initial_bytes=refresh_only
             )
 
-        # 6. refresh_account preserves agy_usage usage_groups on same tier and does NOT spawn
-        #    pull_models (kin-egress) when OAuth refresh fails with grant_revoked.
         ws_groups = [
             {"name": "Gemini Models", "description": "Admin managed", "buckets": []},
             {"name": "Third-Party Models", "description": "Pay-as-you-go", "buckets": []},
@@ -1153,8 +1109,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
         assert host.environments[OAUTH]["account"]["usage_groups"] == ws_groups
         assert host.environments[OAUTH]["account"]["usage_probed_at"] == "2030-01-01T00:05:00Z"
 
-        # 6b. Confirmed grant_revoked must NEVER spawn pull_models (no kin-egress churn),
-        #     and periodic refresh on already reauth_required must skip redundant 2nd confirm.
         host.environments[OAUTH]["auth_state"] = "reauth_required"
         pull_mock = Mock(side_effect=AssertionError("pull_models must not run on grant_revoked"))
         read_mock = Mock(
@@ -1178,7 +1132,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
         assert read_mock.call_count == 1
         assert host.environments[OAUTH]["account"]["error_kind"] == "grant_revoked"
 
-        # 6c. CragDaemonShard.sync_account_token returns False on OSError instead of raising.
         bad_shard = impl.CragDaemonShard.__new__(impl.CragDaemonShard)
         bad_shard._lock = impl.threading.RLock()
         bad_shard.members = {OAUTH}
@@ -1189,8 +1142,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
         ):
             assert bad_shard.sync_account_token(host.environments[OAUTH], b"{}") is False
 
-        # 6d. _sync_live_runtime_token_status reports (synced_any, all_ok), checks directory inode
-        #     equivalence for mounted profiles, and recycles idle workers when requested.
         profile_root = host.directory / OAUTH / host.environments[OAUTH]["profile"]
         profile_alias = Path(temporary) / "profile-alias-link"
         if not profile_alias.exists():
@@ -1228,7 +1179,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             ) == (True, False)
         assert lifecycle_calls == []
 
-        # 6e. token_refresh_request forwards recycle=(force and recycle) and reports runtime_synced.
         host._account_shard_map = {}
         host.daemon_shards = {}
         host.native_sessions = {}

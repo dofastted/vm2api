@@ -1,15 +1,3 @@
-//! The wrap-cli sample and kernel binary files of the control plane
-//! (vm/wrap-cli-runtime.mjs): `wrapKernelWrapperScript` (:55), `inspectLinuxAmd64Elf` (:1850),
-//! `inspectWrapCliDir` (:1870), `replaceFile` / `copyDir` (:1930-1971), `replaceCragKernelBinary`
-//! (:2000), `writeWrapper` (:2030), `copyWrapTree` (:2117), `captureWrapSample` (:2134),
-//! `describeWrapSample` (:2188), `makeWrapSample` (:2210), `writeKernelBytes` (:2258),
-//! `kernelWriteTargets` (:2272), `replaceKernelBinary` (:2290), `replaceNamedCliBinary` /
-//! `replaceCliNodeBinary` / `replaceCcNodeBinary` (:2336-2360), the payload descriptions
-//! (`describeKernelPayload` :1816, `describeCliPayload` :1830) and `wrapCliTemplateDir` (:1732,
-//! through vm2-crag's catalogue).
-//!
-//! Every answer is Node's object; file bytes, names and modes are Node's.
-
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -30,7 +18,6 @@ const SECRET_NAMES: [&str; 5] = [
     "internal.token",
 ];
 
-/// `wrapKernelWrapperScript()`.
 pub fn wrap_kernel_wrapper_script() -> String {
     format!(
         r#"#!/bin/sh
@@ -63,7 +50,6 @@ exec "$DIR/{wrapper}.real" "$@"
     )
 }
 
-/// `JSON.stringify(v, null, 2)`.
 fn pretty(v: &Value) -> String {
     vm2_slot::jscompat_local::json::stringify_pretty(&vm2_slot::json_bridge::from_serde(v))
 }
@@ -76,7 +62,6 @@ fn is_dir(p: &Path) -> bool {
     fs::metadata(p).is_ok_and(|m| m.is_dir())
 }
 
-/// `inspectLinuxAmd64Elf(buf)`.
 pub fn inspect_linux_amd64_elf(b: &[u8]) -> Value {
     let fail = |code: &str, error: &str| json!({ "ok": false, "code": code, "error": error });
     if b.len() < 64 {
@@ -100,7 +85,6 @@ pub fn inspect_linux_amd64_elf(b: &[u8]) -> Value {
     json!({ "ok": true, "size": b.len() })
 }
 
-/// `inspectWrapCliDir(dir)`.
 pub fn inspect_wrap_cli_dir(dir: &str) -> Value {
     if dir.is_empty() || !Path::new(dir).exists() {
         let shown = if dir.is_empty() { "(unset)" } else { dir };
@@ -137,8 +121,7 @@ fn files_equal(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// `replaceFile(src, dest)`: copy through `.<name>.<pid>.new` + rename (never unlink first: a
-/// bind-mounted file would drop out of the slot).
+/// Atomic copy + rename; never unlink dest first because bind-mounted files detach from slots.
 fn replace_file(src: &Path, dest: &Path) -> std::io::Result<bool> {
     if src == dest || same_file(src, dest) || files_equal(src, dest) {
         return Ok(false);
@@ -164,7 +147,6 @@ fn tmp_path(dest: &Path) -> PathBuf {
     dest.with_file_name(format!(".{name}.{}.new", std::process::id()))
 }
 
-/// `copyDir(src, dest)` (secrets skipped, regular files only).
 fn copy_dir(src: &Path, dest: &Path) -> std::io::Result<()> {
     if !is_dir(src) {
         return Ok(());
@@ -194,7 +176,6 @@ fn copy_dir(src: &Path, dest: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// `writeWrapper(destDir)`.
 fn write_wrapper(dest_dir: &Path) -> std::io::Result<()> {
     let wrapper = dest_dir.join(WRAP_KERNEL_WRAPPER);
     let body = wrap_kernel_wrapper_script();
@@ -214,7 +195,6 @@ fn write_wrapper(dest_dir: &Path) -> std::io::Result<()> {
     fs::rename(&tmp, &wrapper)
 }
 
-/// `fs.writeFileSync(p, bytes, { mode })` (the mode only applies when the file is created).
 fn write_mode(p: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -227,7 +207,6 @@ fn write_mode(p: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     f.write_all(bytes)
 }
 
-/// `writeKernelBytes(dest, bytes)`.
 fn write_kernel_bytes(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(p) = dest.parent() {
         fs::create_dir_all(p)?;
@@ -241,11 +220,9 @@ fn write_kernel_bytes(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The kernel / CLI payload files of one control plane.
 #[derive(Clone, Debug)]
 pub struct WrapFiles {
     pub catalog: CatalogEnv,
-    /// `KIN_NATIVE_CLI_ROOT` + arm64 host: native CLI slots refuse capture. `false` on amd64.
     pub native_cli_capture: bool,
     pub now_ms: fn() -> i64,
 }
@@ -254,7 +231,6 @@ fn io_err(e: std::io::Error) -> Value {
     json!({ "ok": false, "code": "kernel_write_failed", "error": e.to_string() })
 }
 
-/// `fileInfo(p)` → `{ path, size, mtime }`.
 fn file_info(p: &Path) -> Option<Value> {
     if !is_file(p) {
         return None;
@@ -284,7 +260,6 @@ impl WrapFiles {
         &self.catalog.package.project_root
     }
 
-    /// `wrapCliTemplateDir(projectRoot)` → `Err` = `kernel_cache_invalid`.
     pub fn template_dir(&self) -> Result<PathBuf, Value> {
         self.catalog.wrap_cli_template_dir().map_err(|_| {
             json!({ "ok": false, "code": "kernel_cache_invalid", "error": "内核缓存选择无效或不可读，请重新拉取内核" })
@@ -295,7 +270,6 @@ impl WrapFiles {
         self.catalog.kernel_bin.trim().to_string()
     }
 
-    /// `hasCustomKernelOverride(projectRoot)`.
     fn has_custom_override(&self) -> bool {
         let k = self.kernel_bin_env();
         !k.is_empty()
@@ -303,7 +277,6 @@ impl WrapFiles {
                 != vm2_crag::fsx::resolve(&self.root().join("bin").join("kin-kernel"))
     }
 
-    /// `configuredKernelPath(projectRoot)`.
     fn configured_kernel_path(&self) -> Result<Option<PathBuf>, Value> {
         if !self.has_custom_override() && self.catalog.wrap_cli_root.trim().is_empty() {
             let cached = vm2_crag::package::cached_package_root_pub(
@@ -328,7 +301,6 @@ impl WrapFiles {
         Ok(is_file(&bundled).then_some(bundled))
     }
 
-    /// `kernelPayloadPath(dir, projectRoot)`.
     pub fn kernel_payload_path(&self, dir: &Path) -> Result<PathBuf, Value> {
         if let Some(c) = self.configured_kernel_path()? {
             return Ok(c);
@@ -340,7 +312,6 @@ impl WrapFiles {
         Ok(dir.join(WRAP_KERNEL_WRAPPER))
     }
 
-    /// `describeKernelPayload(projectRoot)` (I2: public for vm2-hostports' node payload).
     pub fn describe_kernel_payload(&self, dir: &Path) -> Result<Value, Value> {
         let configured = self.configured_kernel_path()?;
         let bin = dir.join(WRAP_KERNEL_BIN);
@@ -370,7 +341,6 @@ impl WrapFiles {
         }))
     }
 
-    /// `cliPayloadPath(projectRoot, name, dir)` (I2: public for vm2-hostports' node payload).
     pub fn cli_payload_path(&self, name: &str, dir: &Path) -> PathBuf {
         let selected = dir.join(name);
         if is_file(&selected) || name != CC_NODE_BIN {
@@ -385,7 +355,6 @@ impl WrapFiles {
         factory.join(name)
     }
 
-    /// `describeWrapSample(projectRoot)`.
     pub fn describe(&self) -> Value {
         let dir = match self.template_dir() {
             Ok(d) => d,
@@ -433,8 +402,6 @@ impl WrapFiles {
         vm2_slot::util::iso_from_ms((self.now_ms)())
     }
 
-    /// `makeWrapSample(projectRoot, { glibcFromDir })`; `glibc_vm` = the slot whose
-    /// `<cli-home>/.kin/glibc239` may seed the shim (the route resolves the directory).
     pub fn make(&self, glibc_vm: &str) -> Value {
         let mut glibc_from = PathBuf::new();
         if !glibc_vm.is_empty() {
@@ -490,7 +457,6 @@ impl WrapFiles {
         run().unwrap_or_else(|e| e)
     }
 
-    /// `captureWrapSample(projectRoot, vm)`.
     pub fn capture(&self, vm: &Value) -> Value {
         let id = vm.get("id").and_then(Value::as_str).unwrap_or("");
         if id.is_empty() {
@@ -523,7 +489,6 @@ impl WrapFiles {
             (self.now_ms)()
         ));
         let run = || -> Result<Value, Value> {
-            // `fs.mkdtempSync(...)`: a fresh 0700 directory.
             {
                 use std::os::unix::fs::DirBuilderExt;
                 fs::DirBuilder::new()
@@ -560,7 +525,6 @@ impl WrapFiles {
         out
     }
 
-    /// `kernelWriteTargets(projectRoot)`.
     fn kernel_write_targets(&self, dest_dir: &Path) -> Vec<PathBuf> {
         let mut seen = Vec::<PathBuf>::new();
         let mut add = |p: PathBuf| {
@@ -582,7 +546,6 @@ impl WrapFiles {
         seen
     }
 
-    /// `replaceKernelBinary(projectRoot, buf, { source, release_tag })`.
     pub fn replace_kernel(&self, bytes: &[u8], source: &str, release_tag: &str) -> Value {
         let check = inspect_linux_amd64_elf(bytes);
         if check["ok"] != Value::Bool(true) {
@@ -628,7 +591,6 @@ impl WrapFiles {
             ] {
                 meta.insert(k.into(), v);
             }
-            // `release_tag: undefined` drops the key (JSON.stringify) at its old position.
             if tag.is_empty() {
                 meta.shift_remove("release_tag");
             } else {
@@ -650,7 +612,6 @@ impl WrapFiles {
         run().unwrap_or_else(|e| e)
     }
 
-    /// `replaceNamedCliBinary(projectRoot, buf, name)`.
     pub fn replace_cli(&self, bytes: &[u8], name: &str) -> Value {
         let check = inspect_linux_amd64_elf(bytes);
         if check["ok"] != Value::Bool(true) {
@@ -673,7 +634,6 @@ impl WrapFiles {
         run().unwrap_or_else(|e| e)
     }
 
-    /// `replaceCragKernelBinary(projectRoot, buf)`.
     pub fn replace_crag_kernel(&self, bytes: &[u8]) -> Value {
         let check = inspect_linux_amd64_elf(bytes);
         if check["ok"] != Value::Bool(true) {
@@ -692,12 +652,10 @@ impl WrapFiles {
     }
 }
 
-/// `/^v\d+\.\d+\.\d+$/` (untrimmed input already trimmed by the caller).
 fn is_release_tag_exact(t: &str) -> bool {
     vm2_crag::kernel_catalog::is_release_tag(t) && t == t.trim()
 }
 
-/// `copyWrapTree(src, dest)`.
 fn copy_wrap_tree(src: &Path, dest: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dest)?;
     for name in WRAP_CLI_FILES {
@@ -722,8 +680,6 @@ fn copy_wrap_tree(src: &Path, dest: &Path) -> std::io::Result<()> {
     write_wrapper(dest)
 }
 
-/// `fs.cpSync(src, dest, { recursive: true, force: true })`: files keep their mode and a created
-/// directory takes the source directory's mode (the 0700 `mkdtemp` staging dir included).
 fn cp_recursive(src: &Path, dest: &Path) -> std::io::Result<()> {
     let created = !dest.exists();
     fs::create_dir_all(dest)?;

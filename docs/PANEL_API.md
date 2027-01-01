@@ -575,15 +575,15 @@ Claude 号池的 `failover.max_accounts_per_request` 由 Web「设置 → Anthro
 
 本地软闸在实际普通准入生效：用量达到闸线即排除账号。提高阈值或窗口有效重置后重新评估，不能清除上游硬限制、人工关闭或凭证问题；已在飞的流和对话窗口不被重建。两个窗口独立判断，一个重置不代表另一个解除。
 
-Claude `routing.quota` 的 5h/7d 闸分三段（`critical_band` 默认 0.05，`gate_overshoot` 默认 0.05，范围 0–0.1）：
+Claude `routing.quota` 的 5h/7d 闸分三段。`critical_band` 和 `gate_overshoot` 默认均为 0.05。`gate_overshoot` 接受 0–1，面板输入 0–100 个百分点。硬停线 `stop = min(1, limit + gate_overshoot)`。
 
 | 用量 `u`（相对档位/VM 覆盖的闸线 `limit`） | 状态 | 行为 |
 |------|------|------|
 | `u < limit − critical_band` | 正常 | 照常调度 |
-| `limit − critical_band ≤ u < limit + gate_overshoot` | 临近闸线（`availability.key = drain`） | 已入座会话留在本 VM 继续（此区不额外限制同账号并发）；新会话优先开到其他正常 VM，没有时才开在这里；用量已过闸线时不再接新会话 |
-| `u ≥ limit + gate_overshoot` | 闸上（`quota_5h_safety` / `quota_7d_safety`，受限） | 老会话也换到其他 VM |
+| `limit − critical_band ≤ u < stop` | 临近闸线（`availability.key = drain`） | 已入座会话可继续。新会话优先用正常 VM，到达 `limit` 后停止接新会话 |
+| `u ≥ stop` | 闸上（受限） | 老会话也换到其他 VM |
 
-上游 rejected / 100% / 429 冷却永远先于上表。闸线 0.95 + 默认超出量 0.05 = 1.0 时，闸上与上游满额重合。
+上游拒绝、100% 满额和 429 冷却仍优先。闸线 65% 加 35 个百分点时，65% 停新，100% 硬停。若开启 `exhaustion_guard`，独立停用线仍生效，控制面缺省为 95%，显式设置 97% 则在 97% 停用。升级前请检查已保存的 `routing.quota.gate_overshoot`，原来大于 0.10 且不超过 1 的值将生效。若要保持旧版控制面对此类值的回退行为，请显式设为 0.05。
 
 临近闸线区另有大额冷请求保护（默认开）：`guard_large_cold`（bool）、`large_cold_uncached_tokens`（默认 100000）。比较的是边际缓存未命中的输入，不是输出上限：首轮 / 前缀变化 / 未确认缓存算整段 prompt，已确认热前缀只算最后一条 user。`max_tokens` 不计入（Claude Code 和缺省填充都是 128000，那是输出天花板，不是预计输出）。达到阈值时该账号本笔不接单，调度改选其他账号；全池都在临近闸线区则本地 HTTP 429 `quota_guard_request_too_large`，不打上游。临界区内成功结算后，下一次官方用量刷新前，下一笔同样大的未命中也不接。闸是尽力保护：缓存命中与最终输出无法精确预知，也不把美元换成官方百分比，更不会截短上下文。要拦住更小的冷写入，把 `large_cold_uncached_tokens` 调低，不要把输出上限加回去。
 

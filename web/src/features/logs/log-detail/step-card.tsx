@@ -27,7 +27,6 @@ const STYLES: Record<StepStatus, { dot: string; bg: string; text: string }> = {
   },
 }
 
-/** 决策链时间线的一步（hub `StepCard`）。 */
 export function StepCard({
   step,
   icon: Icon,
@@ -44,7 +43,6 @@ export function StepCard({
   title: string
   subtitle?: string | null
   status: StepStatus
-  /** 相对首次尝试开始的毫秒偏移，显示为 `+Nms`。 */
   offsetMs?: number | null
   details?: ReactNode
   isLast?: boolean
