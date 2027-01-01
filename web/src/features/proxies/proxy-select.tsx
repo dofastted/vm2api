@@ -1,9 +1,16 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Link } from '@tanstack/react-router'
-import { Check, ChevronsUpDown, Search } from 'lucide-react'
+import {
+  Check,
+  ChevronsUpDown,
+  Search,
+  Square,
+  SquareCheck,
+} from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { useVirtualizer } from '@/hooks/use-virtualizer'
+import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
   Popover,
@@ -53,14 +60,25 @@ function Health({ status }: { status: string }) {
   )
 }
 
-function ProxyMenu({
-  actions,
+type MenuProps = Pick<Props, 'choices' | 'status' | 'onChange'> & {
+  actions?: readonly ProxyAction[]
+  currentId?: string
+  value?: string
+  multiple?: {
+    selected: ReadonlySet<string>
+    onToggleAll: (rows: readonly ProxyChoice[], checked: boolean) => void
+  }
+}
+
+export function ProxyMenu({
+  actions = [],
   choices,
   status,
   currentId,
   value,
   onChange,
-}: Props) {
+  multiple,
+}: MenuProps) {
   const listId = useId()
   const scroll = useRef<HTMLDivElement>(null)
   const [query, setQuery] = useState('')
@@ -70,6 +88,10 @@ function ProxyMenu({
     [choices, currentId]
   )
   const rows = useMemo(() => matchingProxies(ordered, query), [ordered, query])
+  const selectable = multiple ? rows.filter((row) => !row.reason) : []
+  const allChecked =
+    selectable.length > 0 &&
+    selectable.every((row) => multiple?.selected.has(row.id))
   const items = [...actions, ...rows]
   const target = cursor ?? (query.trim() ? undefined : value)
   const active = items.findIndex(
@@ -112,7 +134,9 @@ function ProxyMenu({
     return {
       id: `${listId}-${index}`,
       role: 'option',
-      'aria-selected': value === item.id,
+      'aria-selected': multiple
+        ? multiple.selected.has(item.id)
+        : value === item.id,
       'aria-disabled': !!item.reason,
       'aria-posinset': index + 1,
       'aria-setsize': items.length,
@@ -169,27 +193,42 @@ function ProxyMenu({
           }}
         />
       </div>
+      {multiple && (
+        <Button
+          type='button'
+          variant='outline'
+          className='mx-3 min-h-11 shrink-0'
+          disabled={!selectable.length}
+          onClick={() => multiple.onToggleAll(selectable, !allChecked)}
+        >
+          {allChecked ? '取消' : '勾选'}全部 {selectable.length} 个
+          {query.trim() ? '搜索结果' : '节点'}
+        </Button>
+      )}
       <div
         id={listId}
         role='listbox'
+        aria-multiselectable={multiple ? true : undefined}
         aria-label='代理选项'
         className='flex min-h-0 flex-col px-1.5 pb-1.5'
       >
-        <div role='group' aria-label='出口方式' className='shrink-0'>
-          {actions.map((action, index) => (
-            <div key={action.id} {...option(index)}>
-              <span className='min-w-0 flex-1 truncate font-medium'>
-                {action.label}
-              </span>
-              {action.reason && (
-                <span className='text-end text-xs'>{action.reason}</span>
-              )}
-              {action.id === value && (
-                <Check aria-hidden className='size-4 shrink-0' />
-              )}
-            </div>
-          ))}
-        </div>
+        {!!actions.length && (
+          <div role='group' aria-label='出口方式' className='shrink-0'>
+            {actions.map((action, index) => (
+              <div key={action.id} {...option(index)}>
+                <span className='min-w-0 flex-1 truncate font-medium'>
+                  {action.label}
+                </span>
+                {action.reason && (
+                  <span className='text-end text-xs'>{action.reason}</span>
+                )}
+                {action.id === value && (
+                  <Check aria-hidden className='size-4 shrink-0' />
+                )}
+              </div>
+            ))}
+          </div>
+        )}
         <div className='mt-1 flex shrink-0 justify-between border-t px-2 py-2 text-xs text-muted-foreground'>
           <span>代理池</span>
           <span aria-live='polite'>{rows.length} 条</span>
@@ -201,6 +240,7 @@ function ProxyMenu({
           <div className='relative' style={{ height: virtual.getTotalSize() }}>
             {virtual.getVirtualItems().map(({ index, start, size }) => {
               const p = rows[index]
+              const Mark = multiple?.selected.has(p.id) ? SquareCheck : Square
               return (
                 <div
                   key={p.id}
@@ -214,6 +254,7 @@ function ProxyMenu({
                     transform: `translateY(${start}px)`,
                   }}
                 >
+                  {multiple && <Mark aria-hidden className='size-4 shrink-0' />}
                   <div className='grid min-w-0 flex-1 gap-1'>
                     <div className='flex items-center gap-2'>
                       {p.id === value && (
@@ -235,7 +276,11 @@ function ProxyMenu({
                     </div>
                   </div>
                   <span className='shrink-0 text-end text-xs font-medium tabular-nums'>
-                    {p.reason === p.status ? '不可选' : p.capacity}
+                    {multiple && p.remaining === 0
+                      ? '名额已满'
+                      : p.reason === p.status
+                        ? '不可选'
+                        : p.capacity}
                     {p.reason && p.remaining != null && (
                       <span className='block text-muted-foreground'>
                         余 {p.remaining} 个
@@ -268,11 +313,15 @@ function ProxyMenu({
   )
 }
 
-export function ProxySelect(props: Props) {
-  const { value, choices, status, label, disabled } = props
-  const mobile = useIsMobile()
-  const summaryId = useId()
-  const [open, setOpen] = useState(false)
+export function ProxySheetContent({
+  open,
+  label,
+  children,
+}: {
+  open: boolean
+  label: string
+  children: React.ReactNode
+}) {
   const sheet = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const viewport = window.visualViewport
@@ -293,7 +342,25 @@ export function ProxySelect(props: Props) {
       viewport.removeEventListener('resize', fit)
       viewport.removeEventListener('scroll', fit)
     }
-  }, [mobile, open])
+  }, [open])
+  return (
+    <SheetContent
+      ref={sheet}
+      side='bottom'
+      aria-describedby={undefined}
+      className='max-h-[85dvh] gap-0 rounded-t-xl [&>button.absolute]:end-1 [&>button.absolute]:top-1 [&>button.absolute]:m-0 [&>button.absolute]:grid [&>button.absolute]:size-11 [&>button.absolute]:place-items-center'
+    >
+      <SheetTitle className='px-4 pt-4 text-sm'>{label}</SheetTitle>
+      {children}
+    </SheetContent>
+  )
+}
+
+export function ProxySelect(props: Props) {
+  const { value, choices, status, label, disabled } = props
+  const mobile = useIsMobile()
+  const summaryId = useId()
+  const [open, setOpen] = useState(false)
   const chosen = choices.find((p) => p.id === value)
   const selected = chosen && proxySummary(chosen)
   const fallback =
@@ -374,15 +441,9 @@ export function ProxySelect(props: Props) {
     return (
       <Sheet {...control}>
         <SheetTrigger asChild>{trigger}</SheetTrigger>
-        <SheetContent
-          ref={sheet}
-          side='bottom'
-          aria-describedby={undefined}
-          className='max-h-[85dvh] gap-0 rounded-t-xl [&>button]:end-1 [&>button]:top-1 [&>button]:grid [&>button]:size-11 [&>button]:place-items-center'
-        >
-          <SheetTitle className='px-4 pt-4 text-sm'>{label}</SheetTitle>
+        <ProxySheetContent open={open} label={label}>
           {menu}
-        </SheetContent>
+        </ProxySheetContent>
       </Sheet>
     )
   return (
