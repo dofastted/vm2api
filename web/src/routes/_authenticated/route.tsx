@@ -114,10 +114,12 @@ function Authenticated() {
   const onKernelPage = useRouterState({
     select: (state) => state.location.pathname === '/wrap',
   })
-  const onOverviewPage = useRouterState({
+  const refreshGemini = useRouterState({
     select: (state) =>
       state.matches.some(
-        (match) => match.routeId === '/_authenticated/overview'
+        (match) =>
+          match.routeId === '/_authenticated/overview' ||
+          match.routeId === '/_authenticated/vm/'
       ),
   })
   const meQuery = useQuery(meQueryOptions())
@@ -144,7 +146,7 @@ function Authenticated() {
           onKernelPage ? null : (
             <FleetActions
               onRefresh={
-                onOverviewPage && isAdmin
+                refreshGemini && isAdmin
                   ? async (qc) => {
                       const { refreshOverviewGemini } =
                         await import('@/features/overview/refresh')

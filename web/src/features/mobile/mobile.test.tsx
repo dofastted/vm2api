@@ -201,6 +201,13 @@ describe('phone view preferences', () => {
     )
   })
 
+  it('旧偏好随其他字段写入的默认置顶不再生效，主动开启后保留', () => {
+    storage.set('kin.vm.mobile:ops', '{"sort":"remain","pin":true}')
+    expect(readMobileVmPrefs()).toMatchObject({ sort: 'remain', pin: false })
+    writeMobileVmPrefs({ ...readMobileVmPrefs(), pin: true })
+    expect(readMobileVmPrefs()).toMatchObject({ sort: 'remain', pin: true })
+  })
+
   it('keeps accounts apart', () => {
     writeMobileVmPrefs({ ...MOBILE_VM_DEFAULTS, sort: 'today' })
     storage.set(LS_USER, 'other')

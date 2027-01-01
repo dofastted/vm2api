@@ -483,7 +483,7 @@ describe('VM today sort wording and query convergence', () => {
       const view = await renderSaved(null)
       expect(view.search).toBe('')
       expect(view.html).toContain('data-vm-mode="brief"')
-      expect(view.rows.slice(0, 4)).toEqual(['vm-03', ...ids(26, 28)])
+      expect(view.rows.slice(0, 4)).toEqual(ids(26, 29))
     })
 
     it('restores the view the user left with', async () => {
@@ -498,13 +498,8 @@ describe('VM today sort wording and query convergence', () => {
         (await renderSaved(savedWith({ filter: 'unavailable' }))).rows
       ).toEqual(['vm-03'])
       const gpt = savedWith({ kind: 'gpt' })
-      expect((await renderSaved(gpt, 'gpt')).rows).toEqual([
-        'vm-03',
-        'vm-01',
-        'vm-02',
-        ...ids(4, 25),
-      ])
-      expect((await renderSaved(gpt)).rows.slice(1, 4)).toEqual(ids(26, 28))
+      expect((await renderSaved(gpt, 'gpt')).rows).toEqual(ids(1, 25))
+      expect((await renderSaved(gpt)).rows.slice(0, 3)).toEqual(ids(26, 28))
       expect(
         (await renderSaved(savedWith({ supplierFilter: 'vendor-b' }))).rows
       ).toEqual(['vm-27', 'vm-10'])
@@ -512,12 +507,7 @@ describe('VM today sort wording and query convergence', () => {
         (await renderSaved(null)).rows
       )
       const newest = await renderSaved(savedWith({ sort: 'slot', dir: 'desc' }))
-      expect(newest.rows.slice(0, 4)).toEqual([
-        'vm-03',
-        'vm-25',
-        'vm-24',
-        'vm-23',
-      ])
+      expect(newest.rows.slice(0, 4)).toEqual(ids(22, 25).reverse())
       expect(newest.html).toContain('当前降序，切到升序')
     })
 
@@ -2142,6 +2132,130 @@ describe('列表页的两种模式、平台和抽屉', () => {
   const call = (fn: unknown, ...args: unknown[]) =>
     (fn as (...args: unknown[]) => void)(...args)
 
+  it.each(['简明', '详细', '方格', '树', '手机'])(
+    '%s 刷新时只更新状态和用量，增删槽保留其余顺序',
+    async (view) => {
+      const phone = view === '手机'
+      const browser = stubBrowser({ mobile: phone })
+      browser.local.set('kin.vm.pin-attention', '1')
+      if (view === '详细' || view === '树')
+        browser.local.set('kin.vm.detail-mode', '1')
+      if (view === '方格' || view === '树')
+        browser.local.set('kin.vm.tree', '{"theme":"tree"}')
+      const h = await setupStatefulQueryHarness()
+      if (phone)
+        vi.doMock('@/lib/phone-view', () => ({ usePhoneView: () => true }))
+      h.apiMock.mockResolvedValue({})
+      h.client.setQueryData(['panel', 'me'], { role: 'user' })
+      const { VmListPage } = await import('./list-page')
+      const { MobileVmPage } = await import('../mobile/vm-page')
+      const slot = (n: number): Slot => ({
+        id: `vm-${n}`,
+        slot_seq: n,
+        has_token: true,
+        today_cost: n,
+      })
+      const draw = (items: Slot[]) => {
+        h.client.setQueryData(['panel', 'vms'], { items })
+        const page = h.render(phone ? MobileVmPage : VmListPage, {
+          onPlatformChange: vi.fn(),
+        })
+        type Group = { vms: Slot[] }
+        const { vms, groups, tree } = findAll(
+          page,
+          ({ props }) =>
+            ('onMove' in props && 'tree' in props) ||
+            ('onOpen' in props && ('groups' in props || 'vms' in props))
+        )[0].props as {
+          vms?: Slot[]
+          groups?: Group[]
+          tree?: { groups: Group[] }[]
+        }
+        if (vms) return vms
+        return (groups ?? tree!.flatMap((branch) => branch.groups)).flatMap(
+          (g) => g.vms
+        )
+      }
+      try {
+        for (const [i, state] of [
+          {},
+          {
+            availability_state: 'unavailable',
+            schedule_manual: true,
+            schedule_state: 'off',
+          },
+          { restricted: true },
+          {},
+        ].entries()) {
+          const updated = { ...slot(4), ...state, today_cost: 10 + i } as Slot
+          const rows = draw([slot(10), updated, slot(2)])
+          expect(rows.map((vm) => vm.id)).toEqual(['vm-2', 'vm-4', 'vm-10'])
+          expect(rows[1]).toMatchObject(updated)
+        }
+        expect(draw([slot(10), slot(3), slot(2)]).map((vm) => vm.id)).toEqual([
+          'vm-2',
+          'vm-3',
+          'vm-10',
+        ])
+      } finally {
+        if (phone) vi.doUnmock('@/lib/phone-view')
+        h.unmount()
+      }
+    }
+  )
+
+  it('今日花费随轮询更新，只有手动刷新完成或切换排序才重排', async () => {
+    const browser = stubBrowser()
+    browser.session.set(
+      'kin.vm.list-view-state',
+      '{"sort":"today","dir":"desc"}'
+    )
+    const h = await setupStatefulQueryHarness()
+    h.apiMock.mockResolvedValue({})
+    h.client.setQueryData(['panel', 'me'], { role: 'user' })
+    const { VmListPage } = await import('./list-page')
+    const update = (fleetRefresh: boolean) =>
+      h.client
+        .getMutationCache()
+        .build(h.client, {
+          meta: { fleetRefresh },
+          mutationFn: async () => undefined,
+        })
+        .execute(undefined)
+    let changeSort: unknown
+    const draw = (cost: number) => {
+      h.client.setQueryData(['panel', 'vms'], {
+        items: [
+          { id: 'vm-1', today_cost: cost },
+          { id: 'vm-2', today_cost: 2 },
+        ],
+      })
+      const page = h.render(VmListPage, {})
+      changeSort = findAll(
+        page,
+        (el) => el.props.value === 'today' && 'onValueChange' in el.props
+      )[0]?.props.onValueChange
+      const groups = findAll(page, (el) => 'groups' in el.props)[0].props
+        .groups as { vms: Slot[] }[]
+      return groups.flatMap((g) => g.vms.map((vm) => vm.today_cost))
+    }
+    try {
+      expect(draw(1)).toEqual([2, 1])
+      expect(draw(3)).toEqual([2, 3])
+      await update(false)
+      expect(draw(3)).toEqual([2, 3])
+      await update(true)
+      expect(draw(3)).toEqual([3, 2])
+      expect(draw(1)).toEqual([1, 2])
+      await update(true)
+      expect(draw(1)).toEqual([2, 1])
+      call(changeSort, 'slot')
+      expect(draw(1)).toEqual([1, 2])
+    } finally {
+      h.unmount()
+    }
+  })
+
   it('按 V 换模式：搜索、状态、供应商和已勾选的都还在，从顶部看起', async () => {
     const page = await mountList({ platform: 'gpt' })
     try {
@@ -2200,7 +2314,7 @@ describe('列表页的两种模式、平台和抽屉', () => {
     try {
       page.act(() => expect(page.browser.press('t')).toBe(true))
       expect(prefs().theme).toBe('tree')
-      expect(shown()).toEqual(['g-3', 'g-1', 'g-2'])
+      expect(shown()).toEqual(['g-1', 'g-2', 'g-3'])
       page.act(() =>
         call(tree()!.onMove, {
           kind: 'tile',
@@ -2209,7 +2323,7 @@ describe('列表页的两种模式、平台和抽屉', () => {
           side: 'before',
         })
       )
-      expect(shown()).toEqual(['g-3', 'g-2', 'g-1'])
+      expect(shown()).toEqual(['g-2', 'g-1', 'g-3'])
       expect(prefs().manual).toBe(true)
       expect(prefs().order).toContain('c-1')
 
@@ -2327,7 +2441,7 @@ describe('列表页的两种模式、平台和抽屉', () => {
       expect(page.drawer()).toMatchObject({
         vm: { id: 'g-1' },
         section: 'load',
-        order: ['g-3', 'g-1', 'g-2'],
+        order: ['g-1', 'g-2', 'g-3'],
       })
       expect(page.list().openId).toBe('g-1')
       page.act(() => call(page.drawer()!.onClose))

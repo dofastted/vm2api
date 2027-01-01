@@ -280,6 +280,7 @@ const BriefRow = memo(function BriefRow({
 })
 
 function groupNote({ state, attention }: SlotGroup, readOnly: boolean): string {
+  if (state === 'all') return ''
   if (state === 'normal') return '正在参与调度'
   if (state === 'restricted') {
     return readOnly ? '多数会自动恢复' : '多数会自动恢复，也可手动解除'
@@ -296,7 +297,7 @@ function GroupHead({
 }) {
   const readOnly = useVmActions().readOnly === true
   const { state, vms } = group
-  const label = VM_STATES[state].label
+  const label = state === 'all' ? '全部' : VM_STATES[state].label
   const picked = selection
     ? vms.filter((vm) => selection.selectedIds.has(vm.id)).length
     : 0
@@ -307,7 +308,7 @@ function GroupHead({
         <span className='flex'>
           <Checkbox
             checked={all ? true : picked ? 'indeterminate' : false}
-            aria-label={`选择${label}组`}
+            aria-label={state === 'all' ? '全选当前列表槽位' : `选择${label}组`}
             onCheckedChange={() =>
               selection.onToggleMany?.(
                 vms.map((vm) => vm.id),
@@ -318,7 +319,7 @@ function GroupHead({
         </span>
       ) : null}
       <span className='flex'>
-        <StateMark state={state} />
+        {state !== 'all' && <StateMark state={state} />}
       </span>
       <h2>
         {label} {vms.length}
@@ -397,7 +398,10 @@ export function VmBriefList({
           ) : null
         }
         return (
-          <section key={state} aria-label={VM_STATES[state].label}>
+          <section
+            key={state}
+            aria-label={state === 'all' ? '全部' : VM_STATES[state].label}
+          >
             <GroupHead group={group} selection={selection} />
             {count > LIST_VIRTUALIZE_THRESHOLD ? (
               <Suspense

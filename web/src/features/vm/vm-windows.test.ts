@@ -729,15 +729,11 @@ describe('简明巡检的额度、原因与主按钮', () => {
     ).toEqual(['cool', 'dead'])
     const order = (pin: boolean) =>
       groupSlots(slots, pin).map((g) => [g.state, g.vms.map((s) => s.id)])
-    expect(order(false)).toEqual([
-      ['normal', ['ok']],
+    expect(order(false)).toEqual([['all', ['ok', 'off', 'cool', 'dead']]])
+    expect(order(true)).toEqual([
       ['restricted', ['cool']],
       ['unavailable', ['dead', 'off']],
-    ])
-    expect(order(true).map(([state]) => state)).toEqual([
-      'restricted',
-      'unavailable',
-      'normal',
+      ['normal', ['ok']],
     ])
   })
 })
@@ -824,7 +820,7 @@ describe('降智账号不算正常', () => {
     }
   })
 
-  it('分组、计数和排序把降智账号放进受限', () => {
+  it('降智账号仍计为受限，默认按编号显示', () => {
     const ok = vm({ id: 'ok', platform: 'openai' })
     const slots = [
       { ...degraded, id: 'deg' },
@@ -837,11 +833,15 @@ describe('降智账号不算正常', () => {
       unavailable: 0,
     })
     expect(
-      groupSlots(slots, false).map((g) => [g.state, g.vms.map((v) => v.id)])
+      groupSlots(slots, true).map((g) => [g.state, g.vms.map((v) => v.id)])
     ).toEqual([
-      ['normal', ['ok']],
       ['restricted', ['deg', 'enf']],
+      ['normal', ['ok']],
     ])
-    expect(sortVms(slots, 'slot', 'asc').map((v) => v.id)[0]).toBe('ok')
+    expect(sortVms(slots, 'slot', 'asc').map((v) => v.id)).toEqual([
+      'deg',
+      'enf',
+      'ok',
+    ])
   })
 })
