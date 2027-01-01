@@ -409,12 +409,12 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
             Some(pid) => {
                 let (bound_id, bound_row, pool_config) = {
                     let mut ctl = self.proxies.write_pool().await;
-                    if degraded_switch && !ctl.pool.allows_degraded_switch(pid) {
-                        return Err("degraded_pool_changed".to_owned());
+                    let out = if degraded_switch {
+                        ctl.bind_degraded_exit(pid, vm_id, "slot_patch")
+                    } else {
+                        ctl.explicit_bind(pid, vm_id, "slot_patch")
                     }
-                    let out = ctl
-                        .explicit_bind(pid, vm_id, "slot_patch")
-                        .map_err(|e| e.to_string())?;
+                    .map_err(|e| e.to_string())?;
                     for audit in &out.audits {
                         (self.proxies.audit)(audit);
                     }

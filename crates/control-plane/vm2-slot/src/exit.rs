@@ -323,7 +323,7 @@ impl ProxyPool {
         clamp_bind_limit(&self.config.bind_limit, MAX_VMS_PER_PROXY)
     }
 
-    fn state<'a>(&self, row: &'a JsObject) -> ProxyState<'a> {
+    pub(crate) fn state<'a>(&self, row: &'a JsObject) -> ProxyState<'a> {
         let value = row_value(row);
         ProxyState {
             enabled: enabled(row),
@@ -498,7 +498,7 @@ impl ProxyPool {
                 .contains(&str_or_empty(row.get("id")))
     }
 
-    fn seats(&self, row: &JsObject) -> ProxySeats {
+    pub(crate) fn seats(&self, row: &JsObject) -> ProxySeats {
         ProxySeats::new(bound_vm_ids_of(row).len(), self.bind_limit())
     }
 
