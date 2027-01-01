@@ -462,11 +462,7 @@ export function AccountImportFlow({
     entryMode: mode === 'manual' ? 'manual' : 'oauth',
   })
   const [authSession, setAuthSession] = useState<
-    | (AccountImportAuthUrlResponse & {
-        previousProxyId?: string | null
-        expiresAt?: number
-      })
-    | null
+    (AccountImportAuthUrlResponse & { previousProxyId?: string | null }) | null
   >(null)
   const [callbackInput, setCallbackInput] = useState('')
   const [advancedOpen, setAdvancedOpen] = useState(false)
@@ -540,14 +536,9 @@ export function AccountImportFlow({
         }
       )
       if (isCodex || guided) verifyProxy(proxyId, session.proxy_id)
-      return {
-        ...session,
-        previousProxyId: target?.previous_proxy_id,
-        expiresAt:
-          session.expires_in != null
-            ? Date.now() + session.expires_in * 1000
-            : undefined,
-      }
+      if (!Number.isFinite(session.expires_at))
+        throw new Error('未收到有效的授权链接过期时间，请重新生成')
+      return { ...session, previousProxyId: target?.previous_proxy_id }
     },
     onSuccess: (res) => {
       if ((isCodex || guided) && res.proxy_id) patch({ proxyId: res.proxy_id })
@@ -565,11 +556,7 @@ export function AccountImportFlow({
     mutationFn: async () => {
       const code = callbackInput.trim()
       if (!code) throw new Error('请先粘贴授权回调链接或授权码')
-      if (
-        guided &&
-        authSession?.expiresAt != null &&
-        authSession.expiresAt <= Date.now()
-      )
+      if (authSession && authSession.expires_at <= Date.now())
         throw new Error('授权链接已过期，请重新生成')
       if (isCodex || guided) verifyProxy(state.proxyId, authSession?.proxy_id)
       if (target && target.previous_proxy_id !== authSession?.previousProxyId)
@@ -662,7 +649,7 @@ export function AccountImportFlow({
 
   const busy = startAuth.isPending || exchangeAuth.isPending || commit.isPending
   const expired =
-    (state.draft?.expires_at ?? authSession?.expiresAt ?? Infinity) <= now
+    (state.draft?.expires_at ?? authSession?.expires_at ?? Infinity) <= now
   const failure = startAuth.error ?? exchangeAuth.error ?? commit.error
   usePendingLogin(
     active &&
@@ -1091,7 +1078,11 @@ export function AccountImportFlow({
                     ) : null}
                   </div>
 
-                  {authSession ? (
+                  {authSession && expired ? (
+                    <p role='alert' className='text-sm'>
+                      授权已过期，请重新生成链接。
+                    </p>
+                  ) : authSession ? (
                     <div className='space-y-2.5 rounded-lg border border-border/80 bg-muted/20 p-3'>
                       <div className='flex flex-wrap items-center gap-2'>
                         <Input

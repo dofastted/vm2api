@@ -5,6 +5,7 @@ import {
   type UseMutationOptions,
   type useMutation as UseMutationFn,
 } from '@tanstack/react-query'
+import type { AccountImportAuthUrlResponse } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, onTestFinished, test, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
@@ -2119,9 +2120,12 @@ test('import guards only the active login and releases expired or failed attempt
     ).toBe(false)
     expect(render([...connected, false, true], gemini)).toBe(false)
     const claude = <AccountImportFlow mode='claude' />
-    const session = {
+    const session: AccountImportAuthUrlResponse = {
       auth_url: 'https://example.test/login',
-      expiresAt: Date.now() + 60000,
+      platform: 'anthropic',
+      draft_scope_id: 'draft-example',
+      session_id: 'example',
+      expires_at: Date.now() + 60000,
     }
     const form = INITIAL_ACCOUNT_IMPORT_FORM
     expect(render([form], claude)).toBe(false)
@@ -2132,17 +2136,10 @@ test('import guards only the active login and releases expired or failed attempt
         <AccountImportFlow mode='claude' active={false} />
       )
     ).toBe(false)
-    expect(render([form, { ...session, expiresAt: 1 }], claude)).toBe(false)
+    const expired = { ...session, expires_at: Date.now() - 1 }
+    expect(render([form, expired], claude)).toBe(false)
     const draft = { profile: {}, expires_at: Date.now() + 60000 }
-    expect(
-      render(
-        [
-          { ...form, draft },
-          { ...session, expiresAt: 1 },
-        ],
-        claude
-      )
-    ).toBe(true)
+    expect(render([{ ...form, draft }, expired], claude)).toBe(true)
     expect(
       render([{ ...form, draft: { ...draft, expires_at: 1 } }, session], claude)
     ).toBe(false)
