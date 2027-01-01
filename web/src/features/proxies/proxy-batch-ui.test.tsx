@@ -4,6 +4,7 @@ import type { ProxyAnthropicProbe, VmProxySnap } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { geminiSeats } from '@/features/import/gemini-operations'
+import { CreateExitField } from '@/features/vm/create-exit-field'
 import { ProxyBatchBar } from './proxy-batch-bar'
 import { ProxyBatchDialog } from './proxy-batch-dialog'
 import { proxyBatchPermissions } from './proxy-batch-model'
@@ -106,6 +107,36 @@ const emptyPending = {
   toggle: '',
   binding: false,
 }
+
+it('shows the chosen exit, region, health and remaining shared seats in a single trigger', () => {
+  const selected = {
+    ...sampleProxies[1],
+    geo: { country_code: 'US', city: '波士顿' },
+    bound_vm_ids: ['one', 'two'],
+  }
+  const html = wrap(
+    <CreateExitField
+      remote={false}
+      exit={{
+        visible: true,
+        value: 'px-us-1',
+        proxyId: 'px-us-1',
+        options: [
+          selected,
+          ...Array.from({ length: 12 }, (_, i) => ({ id: `other-${i}` })),
+        ],
+        setValue: vi.fn(),
+        poolLimit: 5,
+        labelOpts: {},
+      }}
+    />
+  )
+  expect(html).toContain('aria-expanded="false"')
+  expect(html).not.toContain('<input')
+  expect(html).not.toContain('other-')
+  for (const text of ['US-East-01', '波士顿', '连通', '还能绑 3 个'])
+    expect(html).toContain(text)
+})
 
 describe('Proxy batch UI components', () => {
   it.each([false, true])(
