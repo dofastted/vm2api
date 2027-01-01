@@ -2398,7 +2398,7 @@ fn parse_thinking_signature_replace_mode(
 }
 
 fn parse_service_tier_policy(raw: Option<&str>) -> scheduler_proto::ServiceTierPolicy {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+    match raw {
         Some("force_fast") => scheduler_proto::ServiceTierPolicy::ForceFast,
         Some("force_standard") => scheduler_proto::ServiceTierPolicy::ForceStandard,
         _ => scheduler_proto::ServiceTierPolicy::FollowClient,
@@ -2673,6 +2673,16 @@ pub(crate) fn assemble_proxy_url(
 mod strategy_resolution_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn invalid_stored_service_tier_policy_follows_client() {
+        for raw in [None, Some("unknown"), Some(" FORCE_FAST ")] {
+            assert_eq!(
+                parse_service_tier_policy(raw),
+                scheduler_proto::ServiceTierPolicy::FollowClient
+            );
+        }
+    }
 
     #[test]
     fn routing_strategies_and_db_inherit_resolve_without_hardcoded_balanced() {

@@ -4,8 +4,7 @@ import { ApiError, api, isApiError } from '@/lib/api'
 import type { ProxyChoice } from '@/features/proxies/proxy-choices'
 import type { ProxyScheme } from '@/features/proxies/proxy-scheme'
 import {
-  proxyBindLimit,
-  proxyBoundIds,
+  vmSeatsOf,
   proxyIsInvalid,
   proxyIsLocal,
   proxyLabel,
@@ -41,7 +40,7 @@ export function canSwitchTo(proxy: VmProxySnap | null, limit: number): boolean {
     proxy.enabled !== false &&
     proxy.status === 'ok' &&
     !proxy.blocked_reason &&
-    proxyBoundIds(proxy).length < proxyBindLimit(proxy, limit)
+    !!vmSeatsOf(proxy, limit).free
   )
 }
 
@@ -51,10 +50,7 @@ export function degradedPoolChoices(
 ): ProxyChoice[] {
   return proxies.flatMap((row) => {
     if (!row.id || proxyIsLocal(row)) return []
-    const remaining = Math.max(
-      0,
-      proxyBindLimit(row, limit) - proxyBoundIds(row).length
-    )
+    const remaining = vmSeatsOf(row, limit).free
     return [{ id: row.id, row, remaining }]
   })
 }
@@ -94,10 +90,7 @@ export function leavesNoneToAssign(
   limit: number
 ): boolean {
   const free = proxies.filter(
-    (p) =>
-      !proxyIsLocal(p) &&
-      !proxyIsInvalid(p) &&
-      proxyBoundIds(p).length < proxyBindLimit(p, limit)
+    (p) => !proxyIsLocal(p) && !proxyIsInvalid(p) && !!vmSeatsOf(p, limit).free
   )
   const outside = (listed: ReadonlySet<string>) =>
     free.some((p) => !listed.has(p.id || ''))

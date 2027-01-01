@@ -43,6 +43,7 @@ type Props = {
   actions: readonly ProxyAction[]
   choices: readonly ProxyChoice[]
   onChange: (id: string) => void
+  onRetry?: () => void
 }
 
 function Health({ status }: { status: string }) {
@@ -60,7 +61,7 @@ function Health({ status }: { status: string }) {
   )
 }
 
-type MenuProps = Pick<Props, 'choices' | 'status' | 'onChange'> & {
+type MenuProps = Pick<Props, 'choices' | 'status' | 'onChange' | 'onRetry'> & {
   actions?: readonly ProxyAction[]
   currentId?: string
   value?: string
@@ -77,9 +78,11 @@ export function ProxyMenu({
   currentId,
   value,
   onChange,
+  onRetry,
   multiple,
 }: MenuProps) {
   const listId = useId()
+  const search = useRef<HTMLInputElement>(null)
   const scroll = useRef<HTMLDivElement>(null)
   const [query, setQuery] = useState('')
   const [cursor, setCursor] = useState<string>()
@@ -164,6 +167,7 @@ export function ProxyMenu({
           className='pointer-events-none absolute start-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground'
         />
         <Input
+          ref={search}
           role='combobox'
           aria-label='搜索代理'
           aria-expanded
@@ -193,6 +197,23 @@ export function ProxyMenu({
           }}
         />
       </div>
+      {onRetry && (
+        <div className='mx-3 flex shrink-0 items-center justify-between gap-2 text-xs text-muted-foreground'>
+          <span role='status'>部分 Gemini 名额仍未知</span>
+          <Button
+            type='button'
+            variant='outline'
+            className='min-h-11 shrink-0'
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => {
+              search.current?.focus({ preventScroll: true })
+              onRetry()
+            }}
+          >
+            重新读取
+          </Button>
+        </div>
+      )}
       {multiple && (
         <Button
           type='button'
@@ -275,12 +296,19 @@ export function ProxyMenu({
                       <Health status={p.status} />
                     </div>
                   </div>
-                  <span className='shrink-0 text-end text-xs font-medium tabular-nums'>
+                  <span className='max-w-[46%] shrink-0 text-end text-xs font-medium tabular-nums'>
                     {multiple && p.remaining === 0
                       ? '名额已满'
                       : p.reason === p.status
                         ? '不可选'
                         : p.capacity}
+                    {p.reason &&
+                      p.remaining === undefined &&
+                      p.reason !== '名额未知' && (
+                        <span className='block text-muted-foreground'>
+                          名额未知
+                        </span>
+                      )}
                     {p.reason && p.remaining != null && (
                       <span className='block text-muted-foreground'>
                         余 {p.remaining} 个
@@ -402,6 +430,9 @@ export function ProxySelect(props: Props) {
           <span className='flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground'>
             <span>{selected.region}</span>
             <Health status={selected.status} />
+            {chosen?.reason &&
+              chosen.remaining === undefined &&
+              selected.capacity !== '名额未知' && <span>名额未知</span>}
             {selected.status !== selected.capacity && (
               <span>{selected.capacity}</span>
             )}

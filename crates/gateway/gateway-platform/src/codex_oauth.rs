@@ -1938,6 +1938,7 @@ fn compensate_missing_web_search_tool(obj: &mut Map<String, Value>, is_responses
                 insert_pos,
                 json!({
                     "type": "additional_tools",
+                    "role": "developer",
                     "tools": [{ "type": "web_search" }]
                 }),
             );

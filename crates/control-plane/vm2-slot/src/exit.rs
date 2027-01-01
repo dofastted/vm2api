@@ -66,6 +66,12 @@ pub struct ProxySeats {
     pub limit: usize,
 }
 
+pub struct GeminiBinding {
+    pub used: usize,
+    pub address_supported: bool,
+    pub subnet_conflict: bool,
+}
+
 impl ProxySeats {
     pub fn new(used: usize, limit: f64) -> Self {
         Self {
@@ -123,6 +129,40 @@ impl<'a> ProxyState<'a> {
             return Err(BindError::Blocked(reason.into()));
         }
         Ok(())
+    }
+
+    pub fn new_binding_reason(
+        self,
+        platform: BindPlatform,
+        vm: ProxySeats,
+        gemini: Option<&GeminiBinding>,
+    ) -> Option<&'static str> {
+        if let Err(error) = self.check(platform == BindPlatform::Claude) {
+            return Some(match error {
+                BindError::Blocked(ref reason) if reason == "ipv6_disabled" => "IPv6 出口已关闭",
+                BindError::Blocked(_) => "代理地址不可用",
+                _ if !self.enabled => "代理已停用",
+                _ => "代理探测失败",
+            });
+        }
+        if self.local {
+            return Some("本机出口须按槽位所在机器单独选择");
+        }
+        let seats = if platform == BindPlatform::Gemini {
+            let Some(binding) = gemini else {
+                return Some("Gemini 宿主清单不可用，请稍后重试");
+            };
+            if !binding.address_supported {
+                return Some("Gemini 不支持该代理地址");
+            }
+            if binding.subnet_conflict && binding.used == 0 {
+                return Some("Gemini 同一 /24 网段已有占用");
+            }
+            ProxySeats::new(binding.used, vm.limit as f64)
+        } else {
+            vm
+        };
+        seats.check().err().map(|_| "代理名额已满")
     }
 
     pub fn auto_rank(
@@ -323,7 +363,7 @@ impl ProxyPool {
         clamp_bind_limit(&self.config.bind_limit, MAX_VMS_PER_PROXY)
     }
 
-    fn state<'a>(&self, row: &'a JsObject) -> ProxyState<'a> {
+    pub(crate) fn state<'a>(&self, row: &'a JsObject) -> ProxyState<'a> {
         let value = row_value(row);
         ProxyState {
             enabled: enabled(row),
@@ -498,7 +538,7 @@ impl ProxyPool {
                 .contains(&str_or_empty(row.get("id")))
     }
 
-    fn seats(&self, row: &JsObject) -> ProxySeats {
+    pub(crate) fn seats(&self, row: &JsObject) -> ProxySeats {
         ProxySeats::new(bound_vm_ids_of(row).len(), self.bind_limit())
     }
 

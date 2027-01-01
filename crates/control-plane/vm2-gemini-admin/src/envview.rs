@@ -881,7 +881,11 @@ pub fn proxy_for(
         .with_auth(proxy_id)
         .and_then(|w| w.get("url").and_then(Value::as_str).map(str::to_owned))
         .ok_or_else(proxy_unavailable)?;
-    let raw = if p_owner.is_some() {
+    binding_url(raw, p_owner.is_some())
+}
+
+pub(crate) fn binding_url(raw: String, tenant_owned: bool) -> Result<String, PanelError> {
+    let raw = if tenant_owned {
         raw
     } else {
         rewrite_loopback_proxy_url(&raw, &loopback_proxy_host())

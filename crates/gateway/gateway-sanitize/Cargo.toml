@@ -16,6 +16,7 @@ aho-corasick.workspace = true
 gateway-ir.workspace = true
 gateway-proto.workspace = true
 regex.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

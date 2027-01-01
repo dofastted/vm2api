@@ -1,5 +1,7 @@
+import type { ProxyPoolRow } from '@/types/panel-proxy'
 import type { VmProxySnap } from '@/types/panel-vm'
 import { type LocalProxyLabelOpts, proxyHostLabel } from '@/lib/vm-status'
+import { seatUsage } from './proxy-binding'
 
 export type ProxySortKey =
   'status' | 'latency' | 'seats' | 'geo' | 'host' | 'label'
@@ -73,8 +75,34 @@ export function proxyLabel(
   return name ? `${name} · ${host}` : host
 }
 
-export function proxyBindable(prx: VmProxySnap): boolean {
+export function proxyBindable(
+  prx: ProxyPoolRow,
+  platform?: 'claude' | 'codex'
+): boolean {
+  if (!proxyIsLocal(prx) && prx.eligibility) {
+    const { claude, codex } = prx.eligibility
+    const selectable = platform
+      ? prx.eligibility[platform]?.selectable
+      : claude?.selectable || codex?.selectable
+    if (selectable != null) return selectable
+  }
   return !prx.blocked_reason && prx.enabled !== false && prx.status !== 'dead'
+}
+
+export function vmUsedSeats(row: ProxyPoolRow) {
+  const seats = row.seats?.claude_codex
+  return seats ? seats.used : proxyBoundIds(row).length
+}
+
+export function vmSeatsOf(row: ProxyPoolRow, fallback: number) {
+  return seatUsage({
+    used: vmUsedSeats(row),
+    limit: proxyBindLimit(row, fallback),
+  })
+}
+
+export function vmFreeSeats(row: ProxyPoolRow, fallback: number) {
+  return proxyBindable(row) ? (vmSeatsOf(row, fallback).free ?? 0) : 0
 }
 
 export function proxyBoundIds(prx: VmProxySnap | undefined): string[] {
@@ -86,10 +114,12 @@ export function proxyBoundIds(prx: VmProxySnap | undefined): string[] {
 }
 
 export function proxyBindLimit(
-  prx: VmProxySnap | undefined,
+  prx: ProxyPoolRow | undefined,
   fallback: number
 ): number {
-  const n = Number(prx?.bind_limit || fallback || 5)
+  const n = Number(
+    prx?.seats?.claude_codex?.limit ?? (prx?.bind_limit || fallback || 5)
+  )
   return Number.isFinite(n) && n > 0 ? n : 5
 }
 
@@ -147,7 +177,7 @@ export function sortedProxies(
   list: VmProxySnap[],
   key: ProxySortKey,
   dir: 'asc' | 'desc',
-  seatCount = (row: VmProxySnap) => proxyBoundIds(row).length
+  seatCount = vmUsedSeats
 ): VmProxySnap[] {
   const rows = list.slice()
   rows.sort((a, b) => {
@@ -183,6 +213,8 @@ export function sortedProxies(
     if (key === 'seats') {
       const sa = seatCount(a)
       const sb = seatCount(b)
+      if (sa == null || sb == null)
+        return Number(sa == null) - Number(sb == null) || byHost
       return cmp(sa, sb, dir) || byHost
     }
     const ga = a.geo?.country_code || a.geo?.country || '\uffff'
@@ -208,10 +240,8 @@ export function proxyInFilter(
   poolBindLimit: number
 ): boolean {
   if (filter === 'all') return true
-  const used = proxyBoundIds(prx).length
-  const limit = proxyBindLimit(prx, poolBindLimit)
-  if (filter === 'open') return proxyBindable(prx) && used < limit
-  if (filter === 'full') return used >= limit
+  if (filter === 'open') return vmFreeSeats(prx, poolBindLimit) > 0
+  if (filter === 'full') return vmSeatsOf(prx, poolBindLimit).free === 0
   return proxyHealthKey(prx) === filter
 }
 

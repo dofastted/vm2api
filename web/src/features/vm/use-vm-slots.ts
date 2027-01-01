@@ -1,5 +1,5 @@
-import { useMemo, useRef, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { PoolBriefRef } from '@/types/panel-pools'
 import type { Vm, VmProxySnap } from '@/types/panel-vm'
 import { useNow } from '@/hooks/use-now'
@@ -209,4 +209,24 @@ export function useVmSlots({ live = true }: { live?: boolean } = {}) {
     slots,
     loaded: vmsQ.data !== undefined && (!isAdmin || gemini.isFetched),
   }
+}
+
+export function useVmSortRevision(loaded: boolean) {
+  const qc = useQueryClient()
+  const [revision, setRevision] = useState(0)
+  useEffect(
+    () =>
+      qc.getMutationCache().subscribe((event) => {
+        if (
+          event.type === 'updated' &&
+          event.action.type === 'success' &&
+          event.mutation.meta?.fleetRefresh &&
+          qc.getQueryState(vmsListQueryOptions().queryKey)?.status === 'success'
+        ) {
+          setRevision((n) => n + 1)
+        }
+      }),
+    [qc]
+  )
+  return loaded ? revision : null
 }

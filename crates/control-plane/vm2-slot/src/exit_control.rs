@@ -441,6 +441,21 @@ impl<S: SlotRecords> ExitController<S> {
         Ok(self.record(a))
     }
 
+    pub fn bind_degraded_exit(
+        &mut self,
+        proxy_id: &str,
+        vm_id: &str,
+        actor: &str,
+    ) -> Result<ExplicitOutcome, ControlError> {
+        let row = self
+            .pool
+            .pool
+            .row(proxy_id)
+            .ok_or(crate::exit::BindError::NotFound)?;
+        self.pool.degraded_switch_seats(row)?;
+        self.explicit_bind(proxy_id, vm_id, actor)
+    }
+
     pub fn explicit_bind(
         &mut self,
         proxy_id: &str,
@@ -884,6 +899,54 @@ mod check_boot_tests {
 
         let (again, _) = c.import(text, &extra, None, "admin").unwrap();
         assert_eq!(again.degraded_pool_added, 0);
+    }
+
+    #[test]
+    fn degraded_switch_rechecks_health_without_changing_manual_binding() {
+        let vm = "vm-a-01";
+        let mut next = row(true, &[]);
+        next["id"] = json!("px-next");
+        next["host"] = json!("next.example");
+        let mut c = controller(Value::Null, vec![row(true, &[]), next]);
+        c.explicit_bind("px-1", vm, "admin").unwrap();
+        c.pool
+            .update_config(&object(json!({"degraded_pool_ids": ["px-next"]})))
+            .unwrap();
+        assert!(c.pool.allows_degraded_switch("px-next"));
+        for status in ["fail", "unknown"] {
+            c.pool.pool.rows[1].set("status", status);
+            let err = c
+                .bind_degraded_exit("px-next", vm, "slot_patch")
+                .unwrap_err();
+            assert_eq!(err.to_string(), "proxy_disabled", "switched to {status}");
+            assert_eq!(bound_vm_ids_of(&c.pool.pool.rows[0]), [vm]);
+            assert!(bound_vm_ids_of(&c.pool.pool.rows[1]).is_empty());
+        }
+        c.pool.pool.rows[1].set("status", "ok");
+        c.pool
+            .update_config(&object(json!({"degraded_pool_ids": ["px-1"]})))
+            .unwrap();
+        let err = c
+            .bind_degraded_exit("px-next", vm, "slot_patch")
+            .unwrap_err();
+        assert_eq!(err.to_string(), "degraded_pool_changed");
+        c.pool
+            .update_config(&object(json!({"degraded_pool_ids": [], "bind_limit": 1})))
+            .unwrap();
+        c.pool.pool.bind("px-next", "vm-codex", false).unwrap();
+        let err = c
+            .bind_degraded_exit("px-next", vm, "slot_patch")
+            .unwrap_err();
+        assert_eq!(err.to_string(), "proxy_bind_limit");
+        assert_eq!(bound_vm_ids_of(&c.pool.pool.rows[0]), [vm]);
+        c.pool.pool.unbind_vm("vm-codex");
+        c.bind_degraded_exit("px-next", vm, "slot_patch").unwrap();
+        assert!(bound_vm_ids_of(&c.pool.pool.rows[0]).is_empty());
+        assert_eq!(bound_vm_ids_of(&c.pool.pool.rows[1]), [vm]);
+        c.explicit_bind("px-1", vm, "admin").unwrap();
+        c.pool.pool.rows[1].set("status", "fail");
+        c.explicit_bind("px-next", vm, "admin").unwrap();
+        assert_eq!(bound_vm_ids_of(&c.pool.pool.rows[1]), [vm]);
     }
 
     #[test]

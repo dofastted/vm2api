@@ -41,16 +41,14 @@ export function useBatchProxyOptions(): BatchProxyOptionsState {
     pool.proxies.filter((row) => !pool.degradedPoolIds.has(row.id || '')),
     pool.poolLimit,
     {
+      platform: 'codex',
       nodeId: null,
       dedicated: pool.degradedPoolIds,
       labelOpts,
     }
   )
   const randomEligible = selection.options.filter((p) => p.random)
-  const randomSeats = randomEligible.reduce(
-    (n, p) => n + (p.limit ?? pool.poolLimit) - p.used,
-    0
-  )
+  const randomSeats = randomEligible.reduce((n, p) => n + (p.remaining ?? 0), 0)
   return {
     isLoading: px.isLoading,
     isError: px.isError,

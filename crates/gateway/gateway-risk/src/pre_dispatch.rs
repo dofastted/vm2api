@@ -2697,6 +2697,7 @@ pub fn is_gemini_non_ban_429_code(error_code: Option<&str>) -> bool {
         matches!(
             code.trim().to_ascii_lowercase().as_str(),
             "cooldown_fast_fail"
+                | "gemini_model_quota_exhausted"
                 | "gemini_pool_overloaded"
                 | "gemini_no_account"
                 | "pool_exhausted"

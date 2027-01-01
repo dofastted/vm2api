@@ -65,8 +65,9 @@ import {
 import { VM_STATES, type VmZoneFilter } from '@/features/vm/vm-rack-model'
 import {
   filterVms,
-  sortVms,
+  useSortedVms,
   type VmKindFilter,
+  type VmOrder,
   type VmSortKey,
 } from '@/features/vm/vm-table'
 import { VmWriteGuard } from '@/features/vm/vm-write-guard'
@@ -79,7 +80,7 @@ import {
   type ListViewFilters,
   type VmListMode,
 } from './list-view-state'
-import { useVmSlots } from './use-vm-slots'
+import { useVmSlots, useVmSortRevision } from './use-vm-slots'
 import { useVmBatch, VmBatchToolbar } from './vm-batch'
 import { VmBriefList, type SlotExtraRender } from './vm-brief-list'
 import { groupSlots } from './vm-brief-model'
@@ -116,7 +117,7 @@ const VmDrawer = lazy(() =>
   import('./vm-drawer').then((m) => ({ default: m.VmDrawer }))
 )
 export const SHOW_SLOT_CODE_STORAGE_KEY = 'kin.vm.show-slot-code'
-const PIN_ATTENTION_STORAGE_KEY = 'kin.vm.pin-attention'
+const PIN_ATTENTION_STORAGE_KEY = 'kin.vm.pin-attention.v2'
 export const DETAIL_MODE_STORAGE_KEY = 'kin.vm.detail-mode'
 
 const MODES: [VmListMode, string][] = [
@@ -223,6 +224,7 @@ export function VmListPage({
     slots,
     loaded: vmsLoaded,
   } = useVmSlots()
+  const sortRevision = useVmSortRevision(vmsLoaded)
   const VmSummary = extensionForRole(me.data?.role)?.slots?.vmSummary
   const googleDenied = platform === 'gemini' && !isAdmin
   const kind: VmKindFilter = googleDenied ? 'all' : (platform ?? 'all')
@@ -241,6 +243,7 @@ export function VmListPage({
     savedView?.supplierFilter ?? 'all'
   )
   const [tableSort, setTableSort] = useState(savedView?.tableSort ?? [])
+  const tableOrder = useRef<VmOrder | null>(null)
   const [sort, setSort] = useState<VmSortKey>(savedView?.sort ?? 'slot')
   const [dir, setDir] = useState<'asc' | 'desc'>(savedView?.dir ?? 'asc')
   const currentView: ListViewFilters = {
@@ -301,7 +304,7 @@ export function VmListPage({
   )
   const [pinAttention, setPinAttention] = useBoolFlag(
     PIN_ATTENTION_STORAGE_KEY,
-    true
+    false
   )
   const columns = useTableColumns(kind)
   const [openSlot, setOpenSlot] = useState<{
@@ -368,20 +371,21 @@ export function VmListPage({
     )
     if (!known) setSupplierFilter('all')
   }, [vmsLoaded, gemini.isError, supplierFilter, slots])
+  const sorted = useSortedVms(slots, sort, dir, sortRevision, !cards)
   const supplierScoped = useMemo(
     () =>
       readOnly
-        ? slots
-        : slots.filter((vm) => matchesSupplierFilter(vm, supplierFilter)),
-    [readOnly, slots, supplierFilter]
+        ? sorted
+        : sorted.filter((vm) => matchesSupplierFilter(vm, supplierFilter)),
+    [readOnly, sorted, supplierFilter]
   )
   const scoped = useMemo(
     () => filterVms(supplierScoped, '', 'all', kind),
     [supplierScoped, kind]
   )
   const list = useMemo(
-    () => sortVms(filterVms(supplierScoped, q, filter, kind), sort, dir),
-    [supplierScoped, q, filter, kind, sort, dir]
+    () => filterVms(supplierScoped, q, filter, kind),
+    [supplierScoped, q, filter, kind]
   )
   const showGoogleFirst = kind === 'all' && list.some((vm) => vm.gemini)
   const hasList = showGoogleFirst || vmsQ.data !== undefined
@@ -412,11 +416,7 @@ export function VmListPage({
   )
   const moveInTree = (move: TreeMove) =>
     setPrefs(
-      applyTreeMove(
-        buildTree(sortVms(slots, sort, dir), treeOptions, pinAttention),
-        prefs,
-        move
-      )
+      applyTreeMove(buildTree(sorted, treeOptions, pinAttention), prefs, move)
     )
   const orderedVisibleIds = useMemo(
     () =>
@@ -875,6 +875,9 @@ export function VmListPage({
               <VmTable
                 key={kind}
                 vms={list}
+                allVms={sorted}
+                sortRevision={sortRevision}
+                savedOrder={tableOrder}
                 scope={kind}
                 columns={columns}
                 sort={tableSort}

@@ -586,25 +586,34 @@ async fn list(
     let vms = facts_vms(&c.deps).await;
     let nodes = c.svc.nodes.nodes();
     let copy = c.svc.list_copy().await;
-    let anthropic = |p: &JsObject| anthropic_of(&c.svc, p);
-    let input = SnapshotInput {
-        rows: &copy.rows,
-        config: &copy.config,
-        facts: SlotFacts {
-            vms: &vms,
-            nodes: &nodes,
+    let mut snap = panel_snapshot(
+        &SnapshotInput {
+            rows: &copy.rows,
+            config: &copy.config,
+            facts: SlotFacts {
+                vms: &vms,
+                nodes: &nodes,
+            },
+            probing: false,
+            anthropic: &|p| anthropic_of(&c.svc, p),
         },
-        probing: false,
-        anthropic: &anthropic,
-    };
-    let owner = if role == "user" {
-        auth.user_id.clone()
-    } else {
-        None
-    };
-    let mut snap = panel_snapshot(&input, &role, owner.as_deref());
+        &role,
+        auth.user_id.as_deref(),
+    );
     shape_proxy_list(&mut snap, &role, &meta.search);
-    json(StatusCode::OK, &ok(Value::Object(snap)))
+    if let Some(Value::Array(rows)) = snap.get_mut("proxies")
+        && !rows.is_empty()
+    {
+        let limit = vm2_slot::proxy_pool::bind_limit_of(&copy.config) as usize;
+        let usage = c.deps.gemini.proxy_usage(&copy.rows, rows, limit).await;
+        for row in rows {
+            let gemini = usage.as_ref().and_then(|u| u.get(row["id"].as_str()?));
+            super::proxy_view::add_binding_options(row, limit, gemini);
+        }
+    }
+    let mut body = ok(Value::Null);
+    body["data"] = Value::Object(snap);
+    json(StatusCode::OK, &body)
 }
 
 fn normalize_proxy_query_terms(raw: &str) -> Vec<String> {

@@ -28,11 +28,7 @@ import {
 import type { ProxyScheme } from '@/features/proxies/proxy-scheme'
 import { ProxySchemeToggle } from '@/features/proxies/proxy-scheme-toggle'
 import { ProxyMenu, ProxySheetContent } from '@/features/proxies/proxy-select'
-import {
-  proxyBindLimit,
-  proxyBoundIds,
-  proxyLabel,
-} from '@/features/proxies/proxy-sort'
+import { vmSeatsOf, proxyLabel } from '@/features/proxies/proxy-sort'
 import {
   proxyFieldClass,
   proxyLatencyTone,
@@ -61,6 +57,7 @@ import {
 
 function ProxyFacts({ proxy, limit }: { proxy: VmProxySnap; limit: number }) {
   const tone = proxyStatusTone(proxy)
+  const usage = vmSeatsOf(proxy, limit)
   return (
     <span className='flex shrink-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs tabular-nums'>
       <StatusMark
@@ -70,7 +67,7 @@ function ProxyFacts({ proxy, limit }: { proxy: VmProxySnap; limit: number }) {
         {proxy.latency_ms != null ? `${proxy.latency_ms}ms` : '—'}
       </span>
       <span className='text-muted-foreground'>
-        已绑 {proxyBoundIds(proxy).length}/{proxyBindLimit(proxy, limit)}
+        {usage.used === null ? '名额未知' : `已绑 ${usage.used}/${usage.limit}`}
       </span>
     </span>
   )

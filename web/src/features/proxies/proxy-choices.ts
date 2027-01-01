@@ -1,11 +1,11 @@
-import type { VmProxySnap } from '@/types/panel-vm'
+import type { ProxyPoolRow } from '@/types/panel-proxy'
 import { proxyHostLabel } from '@/lib/vm-status'
 import { regionLabel } from './proxy-region'
 import { proxyHealthKey } from './proxy-sort'
 
 export type ProxyChoice = {
   id: string
-  row: VmProxySnap
+  row: ProxyPoolRow
   description?: string
   remaining: number | null | undefined
   reason?: string
@@ -13,7 +13,8 @@ export type ProxyChoice = {
 
 export type ProxyAction = { id: string; label: string; reason?: string }
 
-export function proxyHealthText(row: VmProxySnap) {
+export function proxyHealthText(row: ProxyPoolRow) {
+  if (row.eligibility && row.enabled === false) return '已停用'
   if (row.blocked_reason) return 'IPv6 已关闭'
   const health = proxyHealthKey(row)
   if (health === 'off') return row.last_error ? '不通' : '已停用'
@@ -76,6 +77,9 @@ export function orderedProxies(
         Number(b.id === currentId) - Number(a.id === currentId) ||
         Number(!!a.reason) - Number(!!b.reason) ||
         Number(b.status === '连通') - Number(a.status === '连通') ||
+        (a.reason
+          ? 0
+          : Number(b.status === '未测') - Number(a.status === '未测')) ||
         (b.remaining ?? 0) - (a.remaining ?? 0) ||
         (a.row.latency_ms ?? Infinity) - (b.row.latency_ms ?? Infinity) ||
         a.id.localeCompare(b.id)

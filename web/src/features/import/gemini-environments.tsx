@@ -85,6 +85,8 @@ import {
   randomProxyIds,
   resolveAccountProxy,
 } from '@/features/proxies/account-proxy'
+import { verifyProxy } from '@/features/proxies/proxy-binding'
+import { useGeminiSeatRetry } from '@/features/proxies/proxy-gemini-seats'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
 import { usersQueryOptions } from '@/features/users/queries'
 import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
@@ -2267,6 +2269,12 @@ export function GeminiEnvironments({
     ...geminiProxyOptions,
     enabled: inventory.data?.available === true,
   })
+  const retryGemini = useGeminiSeatRetry(
+    proxies,
+    isImport &&
+      inventory.data?.available === true &&
+      inventory.data.payload_state !== 'not_configured'
+  )
   const proxyPool = useMemo(
     () => proxies.data?.proxies ?? [],
     [proxies.data?.proxies]
@@ -2342,11 +2350,7 @@ export function GeminiEnvironments({
   const randomReady = proxyOptions.some((option) => option.random)
   const batchCount = batchImport ? (accountImport?.accounts.length ?? 0) : 0
   const randomSeats = proxyOptions.reduce(
-    (total, p) =>
-      p.random
-        ? total +
-          (p.limit === null ? batchCount : Math.max(0, p.limit - p.used))
-        : total,
+    (total, p) => (p.random ? total + (p.remaining ?? batchCount) : total),
     0
   )
   const batchSeatsShort =
@@ -2552,6 +2556,7 @@ export function GeminiEnvironments({
                   oauth_account: item.oauth_account,
                 }),
               })
+              verifyProxy(itemProxyId, env?.proxy_id)
               created.push(env)
               client.setQueryData<GeminiInventory>(
                 QUERY_KEY,
@@ -2609,6 +2614,7 @@ export function GeminiEnvironments({
             oauth_account: importedAccount.oauth_account,
           }),
         })
+        verifyProxy(chosenProxy.id, env?.proxy_id)
         client.setQueryData<GeminiInventory>(
           QUERY_KEY,
           (current) =>
@@ -2670,7 +2676,18 @@ export function GeminiEnvironments({
       setDeleteId(null)
       setDeleteInput('')
     },
-    onSettled: () => client.invalidateQueries({ queryKey: QUERY_KEY }),
+    onSettled: async (_, __, action) => {
+      await client.invalidateQueries({ queryKey: QUERY_KEY })
+      if (
+        ['create', 'start_oauth_import', 'enable', 'delete'].includes(
+          action.type
+        )
+      ) {
+        await client.invalidateQueries({
+          queryKey: geminiProxyOptions.queryKey,
+        })
+      }
+    },
   })
 
   if (inventory.isPending)
@@ -3282,6 +3299,7 @@ export function GeminiEnvironments({
                   </div>
                 </fieldset>
                 <GeminiImportProxy
+                  onRetry={retryGemini}
                   selection={selection}
                   seats={seats}
                   proxyId={proxyId}
@@ -3471,7 +3489,7 @@ export function GeminiEnvironments({
                                 }
                               />
                               批量导入全部 {accountImport.accounts.length}{' '}
-                              {seats
+                              {seats || proxyPool.some((p) => p.seats?.gemini)
                                 ? '个账号（每个账号各占一条代理的 Gemini 环境名额，从所选代理开始往下排）'
                                 : '个账号（共用所选代理）'}
                             </label>

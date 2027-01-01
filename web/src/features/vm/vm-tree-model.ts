@@ -4,6 +4,7 @@ import { storedUser } from '@/lib/session'
 import { isCodexVm } from '@/lib/vm-kind'
 import { groupSlots, type SlotGroup } from './vm-brief-model'
 import { PLATFORM_LABELS, VM_PLATFORMS } from './vm-platform'
+import { applyVmOrder } from './vm-table'
 import { moveCol } from './vm-table-columns'
 
 export const VM_THEMES = [
@@ -191,7 +192,7 @@ export function buildTree(
     ...branch,
     groups: groupSlots(branch.vms, pinAttention).map((group) => ({
       ...group,
-      vms: manual ? byStored(group.vms, (vm) => vm.id, order) : group.vms,
+      vms: manual ? applyVmOrder(group.vms, order) : group.vms,
     })),
   }))
 }

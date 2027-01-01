@@ -18,7 +18,7 @@ use vm2_store::error::StoreError;
 use vm2_store::jscompat_local::{js_trim, number_value, to_js_string, to_number, truthy};
 use vm2_store::repos::scheduler_pools::{
     SchedulerPool, default_system_prompt_mode_for_provider, is_prompt_locked_provider,
-    slugify_pool_name,
+    normalize_service_tier_policy, slugify_pool_name,
 };
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
@@ -785,33 +785,10 @@ pub fn validate_pool_input(
         parsed_thinking_sig_mode
     };
     let parsed_service_tier_policy = if has("service_tier_policy") {
-        let v = &raw["service_tier_policy"];
-        let s_raw = if v.is_null() {
-            String::new()
-        } else {
-            js_trim(&js_str(v)).to_ascii_lowercase()
-        };
-        match s_raw.as_str() {
-            "" | "follow_client" => "follow_client".to_owned(),
-            "force_fast" => "force_fast".to_owned(),
-            "force_standard" => "force_standard".to_owned(),
-            other => {
-                return Err(bad(
-                    "invalid_service_tier_policy",
-                    format!("不支持的 service_tier_policy: {other}"),
-                ));
-            }
-        }
+        normalize_service_tier_policy(raw.get("service_tier_policy"))?
     } else if provider_scope == "openai" {
-        ex("service_tier_policy")
-            .and_then(Value::as_str)
-            .map(|s| match s.trim().to_ascii_lowercase().as_str() {
-                "force_fast" => "force_fast",
-                "force_standard" => "force_standard",
-                _ => "follow_client",
-            })
-            .unwrap_or("follow_client")
-            .to_owned()
+        normalize_service_tier_policy(ex("service_tier_policy"))
+            .unwrap_or_else(|_| "follow_client".to_owned())
     } else {
         "follow_client".to_owned()
     };
@@ -3951,6 +3928,16 @@ mod saturation_attribute_tests {
             validate_pool_input(&json!({"name": "OpenAIPool2"}), Some(&existing), &json!({}))
                 .unwrap();
         assert_eq!(renamed["service_tier_policy"], "force_fast");
+
+        for policy in [json!("unknown"), json!(["force_fast"]), json!([])] {
+            let err = validate_pool_input(
+                &json!({ "service_tier_policy": policy }),
+                Some(&existing),
+                &json!({}),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "invalid_service_tier_policy");
+        }
 
         for scope in ["anthropic", "google", "mixed", "api"] {
             for policy in ["force_fast", "force_standard"] {

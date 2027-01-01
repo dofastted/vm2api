@@ -713,6 +713,12 @@ attempts：每次选中的 VM/账号、错误域、cooldown、提交边界、终
 以上是网关观测的流式时序，不是上游模型内部逐 token 的计算时间。迁移 043 之前的记录没有实测输出窗口；同一接收批次内完成、未收到生成内容/进度或流未正常终结时，速率不可测，页面不显示估算 tok/s。详情「总令牌数」=`inputTokens + outputTokens + cacheReadInputTokens + (cacheCreationInputTokens ?? 0)`，输入为不含缓存的互斥口径。OpenAI `reasoning_tokens` 已在 output 内，不能再累加。升级需同时更新 Node / web 和重新构建的 API 内核（SSE flush），无需更新 native CLI payload；历史写入 0 不自动改写为未知。
 
 
+### 分组池推理速度
+
+`POST /api/panel/pools` 和 `PATCH /api/panel/pools/:id` 接受字符串字段 `service_tier_policy`。新建时省略该字段默认 `follow_client`，修改时省略会保留原来的有效策略。只有 OpenAI 分组池可选 `force_fast` 和 `force_standard`。传入其他值、数组或 `null` 时返回 400 `invalid_service_tier_policy`。其他平台强制指定速度时返回 400 `pool_service_tier_unsupported_provider`。
+
+恢复备份时，旧备份可以缺少这一列。包含非法策略的备份会被拒绝。若数据库已有非法值，读取时按 `follow_client` 处理。
+
 ### 账号池
 
 | 方法 | 路径 |
@@ -817,6 +823,24 @@ Claude 槽测试走官方 CC 入站（`/v1/messages`）。GPT/Codex 槽测试走
 `PUT /proxies/config` 的 `bind_limit` 统一设置 Claude、Codex 和 Gemini 每条代理的绑定上限，默认 5，接受 1–32 的整数。`GET /proxies` 和 `GET /proxies/config` 仍回显 `bind_limit_codex` 和 `bind_limit_gemini`，值与 `bind_limit` 相同。单独写入旧字段或数据库里残留的旧值均不影响上限。
 
 Claude 和 Codex 共用代理行的 `bound_vm_ids` 名额。Gemini 宿主环境沿用独立清单，按同一上限计算未禁用的环境和正在分配的名额。手动选择和自动分配（`auto_allocate_proxy`）均可使用尚有空位的代理。Gemini 上限为 1 时，手动选择保留 `/24` 互斥，自动分配要求出口 IP 未被占用。手动绑定已满的代理返回 `409 gemini_proxy_seat_taken`，已在该代理上的环境保留原名额。宿主清单不可用时暂停分配。自动分配跳过宿主不支持的 IPv6 地址。
+
+`GET /api/panel/proxies` 在 `data.proxies[]` 每行保留原字段并补充两组信息。搜索、分页和代理可见范围不变。
+
+| 字段 | 类型与含义 |
+| --- | --- |
+| `seats.claude_codex` | `{used: number, limit: number}`，Claude 与 Codex 共用。满额时两者都不能新绑。 |
+| `seats.gemini` | `{used: number \| null, limit: number}`，只计未停用的宿主环境和在途预留。没有有效快照时 `used` 为 `null`，余量暂时未知。 |
+| `eligibility.claude`、`eligibility.codex`、`eligibility.gemini` | 均为 `{selectable: boolean, reason: string \| null}`。可选时 `reason` 为 `null`，不可选时给出可显示的原因。 |
+
+`used` 已知时，用对应的 `seats` 计算剩余名额 `max(0, limit - used)`。两组独立计数。列表只返回聚合的 Gemini 占用，不返回环境标识、代理账密或认证 URL。租户只能查看自己可见的代理和槽位标识。`bound_vm_ids` 可能只含部分槽位，按数组长度计算会高估余量。
+
+`selectable` 表示在归属匹配时，当前快照能否为新账号明确指定该外部代理。单次探测 `fail` 时 Claude 仍可手动选择，Codex 强制代理建槽和 Gemini 新绑拒绝。Gemini 还校验宿主支持的地址和单席时的 `/24` 冲突。其他平台的判断不依赖宿主。
+
+首次打开时若没有有效快照，同一次清单读取的所有列表请求共用 50 毫秒等待预算。超出预算时 Gemini 显示暂时未知、不可选，后台继续读取。清单成功后下次请求即可显示实际占用。例如宿主用时 150 或 450 毫秒时，可在首次打开约半秒后重读。接口不会主动推送更新。
+
+列表复用后台任务和环境页读取的完整宿主清单，只缓存聚合数，每次另计实时预留。快照从读取开始计时，2 秒内直接使用，之后查询会触发一次后台刷新，最多沿用 15 秒。由代理列表发起的刷新同时只跑一次，超时为 1 秒，失败后两次尝试间隔至少 1 秒。绑定、换绑、启停或删除成功后立即失效，写入前发出的旧清单不能恢复快照。
+
+此查询不预留名额。既有绑定、本机出口、渠道直连、自定义地址及降智专属池仍按对应入口处理。实际写入还会校验目标槽位、节点、权限、风险策略和最新余量。
 
 重新启用已停用的 Gemini 环境时，原代理探测为 `fail` 仍可按原绑定申请名额并复测。新绑仍拒绝 `fail`。代理已停用、删除、标为 `dead`、指向本机出口或地址不受支持时，启用失败并保留原引用。等待代理分配锁超过 5 秒返回 `503 gemini_host_busy`，可稍后重试。
 

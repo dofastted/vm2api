@@ -387,15 +387,15 @@ export function allowedAction(
 }
 
 export type SlotGroup = {
-  state: VmListState
+  state: VmListState | 'all'
   vms: Vm[]
   attention: number
 }
 
 export function groupSlots(vms: Vm[], pinAttention: boolean): SlotGroup[] {
-  const order: VmListState[] = pinAttention
-    ? ['restricted', 'unavailable', 'normal']
-    : ['normal', 'restricted', 'unavailable']
+  if (!pinAttention)
+    return vms.length ? [{ state: 'all', vms, attention: 0 }] : []
+  const order: VmListState[] = ['restricted', 'unavailable', 'normal']
   const byState = new Map<VmListState, Vm[]>(order.map((state) => [state, []]))
   for (const vm of vms) byState.get(vmListState(vm))?.push(vm)
   return order.flatMap((state) => {

@@ -460,6 +460,10 @@ impl PendingAttemptFailure {
         self
     }
 
+    pub(super) fn is_gemini_model_quota(&self) -> bool {
+        self.canonical.code == scheduler_core::health::GEMINI_MODEL_QUOTA_EXHAUSTED
+    }
+
     pub(super) fn client_canonical(&self) -> std::borrow::Cow<'_, CanonicalStreamError> {
         let c = &self.canonical;
         if is_explicit_policy_refusal(c) {
@@ -1688,6 +1692,19 @@ fn enrich_gemini_diagnostic_error_response(
         rendered.body = Bytes::from(bytes);
     }
     rendered
+}
+
+pub(super) fn render_gemini_pool_error(
+    inbound_proto: WireProtocol,
+    canonical: &CanonicalStreamError,
+    delay: u64,
+) -> RenderedClientResponse {
+    let mut response =
+        gateway_proto::wire::error_localize::write_error_verbatim(inbound_proto, canonical);
+    response
+        .headers
+        .insert(http::header::RETRY_AFTER, HeaderValue::from(delay));
+    response
 }
 
 pub(super) fn render_pending_terminal_response(

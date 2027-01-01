@@ -1,6 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { vmScopePills } from '@/lib/health-verdict'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import { GeminiRowDetailQuota } from './gemini-account-quota'
 import {
@@ -610,6 +611,23 @@ describe('Gemini quota window freshness', () => {
     expect(mapped.schedule_level_mode).toBe('auto')
     expect(mapped.health_mode).toBe('enforce')
     expect(mapped.model_cooldowns).toHaveLength(1)
+  })
+
+  it('shows a model quota reset in local time and removes it at expiry', () => {
+    const env = environment()
+    env.model_cooldowns = [
+      {
+        model_scope: 'gemini-nano-banana-3',
+        reason: 'quota_exhausted',
+        cooldown_until_ms: Date.parse(future),
+        cooldown_left_ms: Date.parse(future) - Date.parse(now),
+      },
+    ]
+    const vm = geminiSlot(env)
+    const [pill] = vmScopePills(vm, Date.parse(now))
+    expect(pill?.detail).toContain('gemini-nano-banana-3')
+    expect(pill?.detail).toContain(new Date(future).toLocaleString())
+    expect(vmScopePills(vm, Date.parse(future))).toEqual([])
   })
 
   it('resolves proxies via pre-built Map in O(1) with the same fallback behavior as array lookup', () => {

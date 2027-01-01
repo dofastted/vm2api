@@ -393,9 +393,12 @@ export function vmScopePills(
         mc.reason === 'quota_exhausted' || mc.reason === 'fable_rate_limited'
           ? 'warn'
           : 'caution',
-      detail: rem
-        ? `${scopeLabel}：${reasonText}，剩余 ${rem}`
-        : `${scopeLabel}：${reasonText}`,
+      detail:
+        mc.reason === 'quota_exhausted'
+          ? `${scopeLabel} 额度耗尽，预计 ${new Date(mc.cooldown_until_ms).toLocaleString()} 恢复`
+          : rem
+            ? `${scopeLabel}：${reasonText}，剩余 ${rem}`
+            : `${scopeLabel}：${reasonText}`,
       untilMs: mc.cooldown_until_ms,
     })
   }

@@ -18,6 +18,7 @@ import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { useLocalProxyLabelOpts } from '@/features/proxies/use-vps-ip'
 
 export type CreateExit = {
+  platform?: 'claude' | 'codex'
   visible: boolean
   status?: 'pending' | 'success' | 'error'
   value: string
@@ -29,7 +30,10 @@ export type CreateExit = {
   proxyId: string | null
 }
 
-export function useCreateExit(nodeId: string): CreateExit {
+export function useCreateExit(
+  nodeId: string,
+  platform: 'claude' | 'codex' = 'claude'
+): CreateExit {
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
   const px = useQuery({
@@ -53,6 +57,7 @@ export function useCreateExit(nodeId: string): CreateExit {
   }
   const value = isAdmin ? picked : PROXY_RANDOM
   return {
+    platform,
     visible: isAdmin,
     status: px.status,
     value,
@@ -73,6 +78,7 @@ export function CreateExitField({
   remote: boolean
 }) {
   const { choices, actions } = vmProxySelection(exit.options, exit.poolLimit, {
+    platform: exit.platform,
     dedicated: exit.dedicated,
     labelOpts: exit.labelOpts,
   })

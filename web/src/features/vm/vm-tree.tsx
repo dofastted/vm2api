@@ -515,7 +515,10 @@ export function VmTree({
               : branch.groups.map((group) => {
                   const key = groupKey(branch, group)
                   const shut = collapsed.includes(key)
-                  const label = VM_STATES[group.state].label
+                  const label =
+                    group.state === 'all'
+                      ? '全部'
+                      : VM_STATES[group.state].label
                   const picked = selection
                     ? group.vms.filter((vm) => selection.selectedIds.has(vm.id))
                         .length
@@ -529,7 +532,11 @@ export function VmTree({
                             checked={
                               all ? true : picked ? 'indeterminate' : false
                             }
-                            aria-label={`选择${branch.label}的${label}组`}
+                            aria-label={
+                              group.state === 'all'
+                                ? `全选${branch.label}的槽位`
+                                : `选择${branch.label}的${label}组`
+                            }
                             onCheckedChange={() =>
                               selection.onToggleMany?.(
                                 group.vms.map((vm) => vm.id),
@@ -545,7 +552,9 @@ export function VmTree({
                             onClick={() => onCollapse(key)}
                           >
                             <ChevronRight aria-hidden className='chev' />
-                            <StateMark state={group.state} />
+                            {group.state !== 'all' && (
+                              <StateMark state={group.state} />
+                            )}
                             {label} <b>{group.vms.length}</b>
                           </button>
                         </h3>
