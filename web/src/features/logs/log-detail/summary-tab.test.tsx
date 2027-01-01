@@ -6,7 +6,18 @@ import { ModelDisplayWithRedirect } from '../log-cells'
 import { SummaryTab } from './summary-tab'
 
 vi.mock('@tanstack/react-router', () => ({
-  Link: ({ children }: { children?: React.ReactNode }) => <a>{children}</a>,
+  Link: ({
+    children,
+    to,
+    search,
+  }: {
+    children?: React.ReactNode
+    to: string
+    search?: Record<string, string>
+  }) => {
+    const query = new URLSearchParams(search).toString()
+    return <a href={query ? `${to}?${query}` : to}>{children}</a>
+  },
 }))
 
 function baseRow(overrides: Partial<UsageLogRow> = {}): UsageLogRow {
@@ -690,6 +701,20 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
       </TooltipProvider>
     )
   }
+
+  it.each(['no_eligible_accounts', 'quota_5h_safety', 'upstream_rate_limit'])(
+    'opens platform selection from %s',
+    (errorCode) => {
+      const statusCode = errorCode === 'no_eligible_accounts' ? 503 : 429
+      const html = renderSummary({
+        statusCode,
+        upstreamStatus: statusCode,
+        errorCode,
+        errorDetails: {},
+      })
+      expect(html).toContain('href="/import">导入新账号')
+    }
+  )
 
   it('hoists error details with next-step resolution actions above metrics and hides zero-cost billing on failed requests', () => {
     const authHtml = renderSummary({
