@@ -5706,7 +5706,24 @@ pub(super) async fn pool_service_tier_policy_option_b_billing_cancel_and_trace_m
     )
     .await;
 
-    // 3) force_fast + client -fast alias + upstream echoes default -> bills fast (unchanged)
+    // 3) force_fast + client -fast alias + upstream echoes default -> Option B bills standard
+    let direct_tier = super::super::billing_and_logging::resolve_effective_billing_service_tier(
+        TargetChannel::CodexOAuth,
+        "gpt-5.4-fast",
+        "gpt-5.4",
+        PoolServiceTierPolicy::ForceFast,
+        Some("priority"),
+        Some("default"),
+        None,
+    );
+    assert_eq!(direct_tier, Some("default"));
+    assert!(
+        !super::super::billing_and_logging::resolve_effective_billing_fast_mode(
+            PoolServiceTierPolicy::ForceFast,
+            true,
+            direct_tier,
+        )
+    );
     record_usage_and_billing_standalone(
         None,
         &auth_store_dyn,
@@ -5734,6 +5751,44 @@ pub(super) async fn pool_service_tier_policy_option_b_billing_cancel_and_trace_m
             outbound_service_tier: Some("priority".to_owned()),
             service_tier_trace: build_service_tier_trace(
                 PoolServiceTierPolicy::ForceFast,
+                "gpt-5.5-fast",
+                None,
+                Some("priority"),
+                None,
+            ),
+            ..UnifiedUsageLogMeta::default()
+        },
+    )
+    .await;
+
+    // 3b) follow_client + client -fast alias + upstream echoes default -> bills fast (unchanged)
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store_dyn,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &make_ctx("req_follow_alias_echo_default"),
+        None,
+        "gpt-5.5-fast",
+        "gpt-5.5",
+        "vm-01",
+        "acct-1",
+        TargetChannel::CodexOAuth,
+        &usage,
+        &ExtraBillingUsage::default(),
+        true,
+        None,
+        true,
+        None,
+        150,
+        None,
+        UnifiedUsageLogMeta {
+            upstream_service_tier: Some("default".to_owned()),
+            service_tier_policy: PoolServiceTierPolicy::FollowClient,
+            outbound_service_tier: Some("priority".to_owned()),
+            service_tier_trace: build_service_tier_trace(
+                PoolServiceTierPolicy::FollowClient,
                 "gpt-5.5-fast",
                 None,
                 Some("priority"),
@@ -5821,8 +5876,8 @@ pub(super) async fn pool_service_tier_policy_option_b_billing_cancel_and_trace_m
 
     let rows = log_sink.take_usage_rows();
     let deltas = auth_store.take_deltas();
-    assert_eq!(rows.len(), 5);
-    assert_eq!(deltas.len(), 5);
+    assert_eq!(rows.len(), 6);
+    assert_eq!(deltas.len(), 6);
     for (row, delta) in rows.iter().zip(deltas.iter()) {
         assert!(
             (delta.cost_usd - row.actual_cost.unwrap_or(0.0)).abs() < 1e-12,
@@ -5841,20 +5896,79 @@ pub(super) async fn pool_service_tier_policy_option_b_billing_cancel_and_trace_m
     assert_eq!(rows[1].service_tier.as_deref(), Some("fast"));
     assert!((rows[1].total_cost.unwrap_or(0.0) - 2.025).abs() < 1e-6);
 
-    assert_eq!(rows[2].service_tier.as_deref(), Some("fast"));
-    assert!((rows[2].total_cost.unwrap_or(0.0) - 2.025).abs() < 1e-6);
+    assert_eq!(rows[2].service_tier.as_deref(), Some("standard"));
+    assert!((rows[2].total_cost.unwrap_or(0.0) - 0.81).abs() < 1e-6);
 
-    assert_eq!(rows[3].service_tier.as_deref(), Some("standard"));
-    assert!((rows[3].total_cost.unwrap_or(0.0) - 0.81).abs() < 1e-6);
-    let err3: Value = serde_json::from_str(rows[3].error_details.as_deref().unwrap()).unwrap();
-    assert_eq!(err3["service_tier_trace"]["policy"], "force_standard");
-    assert_eq!(err3["service_tier_trace"]["outbound"], "standard");
+    assert_eq!(rows[3].service_tier.as_deref(), Some("fast"));
+    assert!((rows[3].total_cost.unwrap_or(0.0) - 2.025).abs() < 1e-6);
 
     assert_eq!(rows[4].service_tier.as_deref(), Some("standard"));
+    assert!((rows[4].total_cost.unwrap_or(0.0) - 0.81).abs() < 1e-6);
+    let err4: Value = serde_json::from_str(rows[4].error_details.as_deref().unwrap()).unwrap();
+    assert_eq!(err4["service_tier_trace"]["policy"], "force_standard");
+    assert_eq!(err4["service_tier_trace"]["outbound"], "standard");
+
+    assert_eq!(rows[5].service_tier.as_deref(), Some("standard"));
     assert!(
-        rows[4].error_details.is_none(),
+        rows[5].error_details.is_none(),
         "plain follow_client request must not write service_tier_trace"
     );
+
+    // 5b) is_unsupported_service_tier_400 classifier precision
+    for (status, body) in [
+        (
+            http::StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"Unsupported parameter: 'service_tier' value 'priority'"}}"#,
+        ),
+        (
+            http::StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"Unknown parameter: 'service_tier'"}}"#,
+        ),
+        (
+            http::StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","code":"invalid_value","message":"Invalid value: 'priority' for 'service_tier'"}}"#,
+        ),
+        (
+            http::StatusCode::UNPROCESSABLE_ENTITY,
+            r#"{"error":{"message":"service_tier is not supported for this model"}}"#,
+        ),
+        (
+            http::StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"This endpoint does not support service_tier"}}"#,
+        ),
+        (
+            http::StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"service_tier is not available on this tier"}}"#,
+        ),
+    ] {
+        assert!(
+            super::super::attempt_prep::is_unsupported_service_tier_400(status, body),
+            "expected true for {status} {body}"
+        );
+    }
+    for (status, body) in [
+        (
+            http::StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"Insufficient balance for priority service_tier"}}"#,
+        ),
+        (
+            http::StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"Quota exceeded while serving service_tier=priority"}}"#,
+        ),
+        (
+            http::StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"Temporary capacity limit for service_tier priority"}}"#,
+        ),
+        (
+            http::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"message":"Unsupported parameter: 'service_tier'"}}"#,
+        ),
+    ] {
+        assert!(
+            !super::super::attempt_prep::is_unsupported_service_tier_400(status, body),
+            "expected false for {status} {body}"
+        );
+    }
 
     // 6) Cancel billing under force_standard (-fast alias) and force_fast (no echo vs default echo)
     let cancel_cases = [

@@ -1583,12 +1583,16 @@ pub(super) fn is_unsupported_service_tier_400(status: http::StatusCode, err_text
         return false;
     }
     lower.contains("unsupported")
+        || lower.contains("not supported")
+        || lower.contains("does not support")
         || lower.contains("unknown parameter")
         || lower.contains("unrecognized")
-        || lower.contains("invalid")
-        || lower.contains("not supported")
         || lower.contains("not available")
-        || lower.contains("priority")
+        || lower.contains("not allowed")
+        || lower.contains("invalid value")
+        || lower.contains("invalid_value")
+        || lower.contains("invalid service_tier")
+        || lower.contains("invalid parameter")
 }
 
 pub(super) struct AssembledAttemptSlotContext {

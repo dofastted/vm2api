@@ -372,8 +372,9 @@ pub(super) fn resolve_effective_billing_service_tier<'a>(
     let observed_norm = observed_service_tier
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let outbound_is_priority = outbound_norm
-        .is_some_and(|s| s.eq_ignore_ascii_case("priority") || s.eq_ignore_ascii_case("fast"));
+    if policy == gateway_ir::PoolServiceTierPolicy::ForceFast {
+        return observed_norm.or(outbound_norm).or(Some("default"));
+    }
     if matches!(
         target_channel,
         TargetChannel::CodexOAuth | TargetChannel::Siwc
@@ -383,12 +384,8 @@ pub(super) fn resolve_effective_billing_service_tier<'a>(
         || gateway_platform::codex_oauth::resolve_codex_fast_alias(up_model)
             .1
             .is_some())
-        && (policy == gateway_ir::PoolServiceTierPolicy::FollowClient || outbound_is_priority)
     {
         return Some("priority");
-    }
-    if policy == gateway_ir::PoolServiceTierPolicy::ForceFast {
-        return observed_norm.or(outbound_norm).or(Some("default"));
     }
     observed_norm.or(outbound_norm).or_else(|| {
         fallback_req_service_tier
