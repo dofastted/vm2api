@@ -108,21 +108,24 @@
       "image/png",
       "image/jpeg",
       "image/webp",
-      "image/gif"
+      "image/gif",
+      "image/heic",
+      "image/heif"
     ],
     "allowed_inline_document_mimes": [
-    "application/pdf",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    "application/vnd.oasis.opendocument.text",
-    "application/vnd.oasis.opendocument.spreadsheet",
-    "application/vnd.oasis.opendocument.presentation"
+      "application/pdf",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      "application/vnd.oasis.opendocument.text",
+      "application/vnd.oasis.opendocument.spreadsheet",
+      "application/vnd.oasis.opendocument.presentation"
     ],
     "native_av_min_agy_version": "1.5.27",
     "native_pdf_min_agy_version": "1.5.27",
-  "native_office_documents_min_agy_version": "1.6.1",
+    "native_office_documents_min_agy_version": "1.6.1",
     "native_media_options_min_agy_version": "1.6.1",
+    "native_heic_images_min_agy_version": "1.6.5",
     "allowed_inline_audio_mimes": [
       "audio/wav",
       "audio/mp3",
