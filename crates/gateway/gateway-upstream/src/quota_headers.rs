@@ -1999,11 +1999,40 @@ pub fn classify_upstream_http_response(
 
 const GOOGLE_MAX_RETRY_SEC: u64 = 30 * 86_400;
 
-pub fn gemini_model_quota_message(until_ms: u64) -> String {
-    format!(
+pub fn gemini_pool_quota_error(
+    reset_ms: Option<u64>,
+    now_ms: u64,
+) -> (gateway_ir::CanonicalStreamError, u64) {
+    let Some(until_ms) = reset_ms.filter(|at| *at > now_ms) else {
+        return (crate::pool_busy_canonical(), 1);
+    };
+    let message = format!(
         "当前可用账号的 Gemini 模型额度已用完，最早恢复时间为 {}（UTC）。",
         crate::error::format_utc_rfc3339_ms(until_ms)
+    );
+    (
+        gateway_ir::CanonicalStreamError {
+            code: scheduler_core::health::GEMINI_MODEL_QUOTA_EXHAUSTED.into(),
+            message,
+            status: 429,
+            retryable: true,
+            is_context_length_exceeded: false,
+        },
+        (until_ms - now_ms).div_ceil(1000),
     )
+}
+
+pub async fn gemini_pool_reset_after_release(
+    engine: &SchedulerEngine,
+    mut req: scheduler_proto::AcquireRequest,
+) -> Option<u64> {
+    req.no_queue = true;
+    req.max_wait_ms = Some(0);
+    let result = Box::pin(engine.explain(req)).await.ok()?;
+    if result.error_code != Some(scheduler_proto::ErrorCode::PoolExhausted) {
+        return None;
+    }
+    engine.gemini_pool_model_reset(&result.explain.model, &result.explain)
 }
 
 pub fn gemini_pool_reset_ms(

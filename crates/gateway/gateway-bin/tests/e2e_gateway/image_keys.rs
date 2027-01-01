@@ -1307,6 +1307,14 @@ async fn strict_pool_keeps_legacy_member_rules() {
 }
 
 fn wire_image_clients(wired: &mut WiredGatewayRuntime, tmp: &TempDir) {
+    wire_image_clients_with_config(wired, tmp, Default::default());
+}
+
+fn wire_image_clients_with_config(
+    wired: &mut WiredGatewayRuntime,
+    tmp: &TempDir,
+    config: gateway_upstream::FailoverConfig,
+) {
     let dir = tmp.path.join("data/run");
     let dp = &mut wired.dataplane;
     let gemini = gateway_upstream::CragGeminiClient::new(
@@ -1317,7 +1325,7 @@ fn wire_image_clients(wired: &mut WiredGatewayRuntime, tmp: &TempDir) {
     .with_host_socket(dir.join("craggemini.sock"))
     .with_craggemini_socket(dir.join("craggemini.sock"));
     dp.failover = Arc::new(
-        gateway_upstream::FailoverRunner::new(
+        gateway_upstream::FailoverRunner::with_config(
             dp.engine.clone(),
             dp.auth_store.clone(),
             dp.fleet_store.clone(),
@@ -1325,6 +1333,7 @@ fn wire_image_clients(wired: &mut WiredGatewayRuntime, tmp: &TempDir) {
             dp.pre_dispatch.clone(),
             dp.failover.crag_client().clone(),
             dp.failover.api_direct_client().clone(),
+            config,
         )
         .with_codex_client(dp.failover.codex_client().clone())
         .with_gemini_client(Arc::new(gemini)),
@@ -2692,8 +2701,19 @@ async fn check_image_rejections(spare: bool, cases: &[(u16, &str, Option<&str>, 
 #[tokio::test]
 async fn gemini_image_quota_parallel_routes() {
     use axum::{Json, response::IntoResponse, routing::post};
+    use scheduler_proto::{AcquireRequest, ApiKeyScope, ModelFamily};
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     const MODEL: &str = "gemini-nano-banana-3";
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Case {
+        Draw(usize),
+        Exhausted,
+        QueueTimeout,
+        NoQueue,
+        SwitchLimit,
+        SwitchDeadline,
+        EmptyQuotaEmpty,
+    }
     #[derive(Default)]
     struct Hits {
         by_account: [AtomicUsize; 4],
@@ -2710,7 +2730,20 @@ async fn gemini_image_quota_parallel_routes() {
         ("native", false, false),
         ("native", true, false),
     ] {
-        for count in [1, 2, 4, 8, 0] {
+        for case in [1, 2, 4, 8]
+            .map(Case::Draw)
+            .into_iter()
+            .chain([
+                Case::Exhausted,
+                Case::QueueTimeout,
+                Case::NoQueue,
+                Case::SwitchLimit,
+                Case::SwitchDeadline,
+            ])
+            .chain((route == "native" && stream).then_some(Case::EmptyQuotaEmpty))
+        {
+            let count = if let Case::Draw(n) = case { n } else { 0 };
+            let occupied = matches!(case, Case::QueueTimeout | Case::NoQueue);
             let Some(pg) = TestPg::open("gem_img").await else {
                 return;
             };
@@ -2745,7 +2778,15 @@ async fn gemini_image_quota_parallel_routes() {
                         let i = (1..=4).find(|i| uri.path().contains(&format!("g{i}/")))
                             .unwrap_or_else(|| panic!("{uri}")) - 1;
                         log.by_account[i].fetch_add(1, SeqCst);
-                        if i < 2 || count == 0 {
+                        if case == Case::EmptyQuotaEmpty && matches!(i, 0 | 2) {
+                            let sse = concat!(
+                                "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]}}]}}\n\n",
+                                "data: {\"response\":{\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":0}}}\n\n",
+                                "event: kin_provider_result\ndata: {\"finish_reason\":null,\"provider_complete\":true,\"visible_output\":false}\n\n",
+                            );
+                            return ([("content-type", "text/event-stream")], sse).into_response();
+                        }
+                        if i < 2 || case == Case::Exhausted {
                             let delay = ["3h55m24s", "55h37m48s", "45s", "1d"][i];
                             let denial = json!({
                                 "code":"rate_limit_exceeded", "retryable":true,
@@ -2759,7 +2800,7 @@ async fn gemini_image_quota_parallel_routes() {
                         tokio::time::sleep(Duration::from_millis(90)).await;
                         log.active.fetch_sub(1, SeqCst);
                         let text = body.to_string();
-                        let prompt = (0..count).map(|j| format!("draw-{j}"))
+                        let prompt = (0..count.max(1)).map(|j| format!("draw-{j}"))
                             .find(|p| text.contains(p)).unwrap();
                         log.successful.lock().unwrap().push(prompt);
                         if uri.path().contains("/images/") {
@@ -2779,7 +2820,11 @@ async fn gemini_image_quota_parallel_routes() {
                 }));
             let server = tokio::spawn(async move { axum::serve(socket, mock).await.unwrap() });
             let mut wired = image_runtime(&pg, &tmp).await;
-            wire_image_clients(&mut wired, &tmp);
+            let mut failover = gateway_upstream::FailoverConfig::default();
+            if case == Case::SwitchLimit {
+                failover.max_account_switches = 1;
+            }
+            wire_image_clients_with_config(&mut wired, &tmp, failover);
             let engine = &wired.dataplane.engine;
             let nodes: Vec<_> = (1..=4).map(|i| json!({
                 "node_key":format!("gemini_env:g{i}"),"node_type":"gemini_env",
@@ -2787,10 +2832,17 @@ async fn gemini_image_quota_parallel_routes() {
                 "weight_tier_mode":"manual","capacity":{"max_concurrency":2},"supported_models":[MODEL]
             })).collect();
             let version = engine.config_snapshot().config_version() + 1;
-            let config = json!({
+            let mut config = json!({
                 "config_version":version, "nodes":nodes,
                 "pools":[{"id":"p1","provider_scope":"google","members":nodes}]
             });
+            let queue_ms = if case == Case::NoQueue { 2_000 } else { 100 };
+            if occupied {
+                config["pools"][0]["queue_wait_ms"] = json!(queue_ms);
+                config["pools"][0]["recovery_wait_ms"] = json!(queue_ms);
+            } else if case == Case::SwitchDeadline {
+                config["pools"][0]["slot_switch_enqueue_buffer_ms"] = json!(600_000);
+            }
             assert!(
                 engine
                     .sync_config(scheduler_proto::ConfigSyncRequest {
@@ -2799,6 +2851,39 @@ async fn gemini_image_quota_parallel_routes() {
                     })
                     .applied
             );
+            let mut blockers = Vec::new();
+            if occupied {
+                for i in [3, 4] {
+                    for slot in 0..2 {
+                        let node = format!("gemini_env:g{i}");
+                        let lease = engine
+                            .acquire(AcquireRequest {
+                                request_id: format!("occupied-{i}-{slot}").into(),
+                                attempt_no: 1,
+                                origin_pool_id: "p1".into(),
+                                model: MODEL.into(),
+                                model_family: ModelFamily::Gemini,
+                                protocol: "openai.images".into(),
+                                api_key_scope: ApiKeyScope {
+                                    default_pool_id: Some("p1".into()),
+                                    allowed_node_keys: vec![node.clone().into()],
+                                    ..Default::default()
+                                },
+                                no_queue: true,
+                                ..Default::default()
+                            })
+                            .await
+                            .unwrap();
+                        assert_eq!(lease.selected_node.node_key, node);
+                        blockers.push(gateway_upstream::LeaseGuard::with_node(
+                            engine.clone(),
+                            lease.lease_id,
+                            lease.selected_node.node_key,
+                        ));
+                    }
+                }
+                assert_eq!(engine.health().active_leases, 4);
+            }
             let state = GatewayHttpState::new(
                 Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
                 Some(wired.dataplane.clone()),
@@ -2848,7 +2933,81 @@ async fn gemini_image_quota_parallel_routes() {
                     .bearer_auth(if dedicated { IMAGE } else { STANDARD })
                     .json(&body)
                     .timeout(Duration::from_secs(15));
-                if count == 0 {
+                if count == 0 && case != Case::Exhausted {
+                    let req = if case == Case::NoQueue {
+                        req.header("x-no-queue", "1")
+                    } else {
+                        req
+                    };
+                    if dedicated {
+                        let mut streaming = body.clone();
+                        streaming["stream"] = json!(true);
+                        let rejected = req
+                            .try_clone()
+                            .unwrap()
+                            .json(&streaming)
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(rejected.status(), 400);
+                        assert!(!rejected.headers().contains_key("retry-after"));
+                        assert!(
+                            rejected
+                                .text()
+                                .await
+                                .unwrap()
+                                .contains("image_stream_unsupported")
+                        );
+                        assert_eq!(hits.by_account.each_ref().map(|v| v.load(SeqCst)), [0; 4]);
+                    }
+                    let start = engine.now_ms();
+                    let res = req.send().await.unwrap();
+                    let status = res.status();
+                    let delay = res
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<u64>().ok());
+                    let text = res.text().await.unwrap();
+                    let elapsed = engine.now_ms().saturating_sub(start);
+                    let dist = hits.by_account.each_ref().map(|v| v.load(SeqCst));
+                    let cooldowns = [1, 2, 3, 4].map(|i| {
+                        engine
+                            .model_cooldown_until_ms(&format!("gemini_env:g{i}"), MODEL)
+                            .saturating_sub(start)
+                    });
+                    let second = case != Case::SwitchDeadline;
+                    let result = format!(
+                        "{case:?} {route} stream={stream} dedicated={dedicated} status={status} delay={delay:?} elapsed_ms={elapsed} dist={dist:?} cooldown_ms={cooldowns:?} body={text}"
+                    );
+                    eprintln!("{result}");
+                    if case == Case::EmptyQuotaEmpty {
+                        assert_eq!(status, 502);
+                        assert_eq!(dist, [1, 1, 1, 0]);
+                        assert_eq!(cooldowns[0], 0);
+                        assert!((200_268_000..=200_268_000 + elapsed).contains(&cooldowns[1]));
+                        assert_eq!(cooldowns[2..], [0, 0]);
+                        break;
+                    }
+                    if status != 429
+                        || delay != Some(1)
+                        || !text.contains(gateway_upstream::CLIENT_POOL_BUSY_MESSAGE)
+                        || text.contains("额度已用完")
+                        || text.contains("最早恢复")
+                        || dist != [1, usize::from(second), 0, 0]
+                        || (case == Case::QueueTimeout && elapsed < queue_ms)
+                        || (case == Case::NoQueue && elapsed >= queue_ms)
+                        || !(14_124_000..=14_124_000 + elapsed).contains(&cooldowns[0])
+                        || (second
+                            && !(200_268_000..=200_268_000 + elapsed).contains(&cooldowns[1]))
+                        || (!second && cooldowns[1] != 0)
+                        || cooldowns[2..] != [0, 0]
+                    {
+                        failures.push(result);
+                    }
+                    break;
+                }
+                if case == Case::Exhausted {
                     for pass in 0..2 {
                         let res = req.try_clone().unwrap().send().await.unwrap();
                         let status = res.status();
@@ -2920,6 +3079,14 @@ async fn gemini_image_quota_parallel_routes() {
                         .get(0)
                 })
                 .await;
+            } else {
+                until("request settlement", async || {
+                    db.query_one("SELECT NOT EXISTS (SELECT FROM request_quota_holds)", &[])
+                        .await
+                        .unwrap()
+                        .get(0)
+                })
+                .await;
             }
             wired
                 .dataplane
@@ -2932,7 +3099,9 @@ async fn gemini_image_quota_parallel_routes() {
                     "SELECT (SELECT count(*) FROM billing_applied_ops),
                         (SELECT count(*) FROM image_billing_holds),
                         (SELECT count(*) FROM usage_logs WHERE status=200),
-                        (SELECT max(attempt_count) FROM usage_logs)",
+                        (SELECT max(attempt_count) FROM usage_logs),
+                        (SELECT count(*) FROM request_quota_holds),
+                        (SELECT count(*) FROM api_keys WHERE quota_requests_used <> 0 OR quota_used <> 0)",
                     &[],
                 )
                 .await
@@ -2944,16 +3113,23 @@ async fn gemini_image_quota_parallel_routes() {
                 row.get::<_, Option<i32>>(3),
             );
             let dist = hits.by_account.each_ref().map(|x| x.load(SeqCst));
+            let request_holds = row.get::<_, i64>(4);
+            if count == 0 {
+                assert_eq!(row.get::<_, i64>(5), 0);
+            }
+            drop(blockers);
+            assert_eq!(engine.health().active_leases, 0);
             let peak = hits.peak.load(SeqCst);
             let mut successful = hits.successful.lock().unwrap().clone();
             successful.sort();
             let result = format!(
-                "{route} stream={stream} dedicated={dedicated} n={count} delivered={delivered} dist={dist:?} peak={peak} ops={ops} holds={holds} usage={usage} attempts={attempts:?} error={error:?}"
+                "{route} stream={stream} dedicated={dedicated} n={count} delivered={delivered} dist={dist:?} peak={peak} ops={ops} holds={holds} usage={usage} attempts={attempts:?} request_holds={request_holds} case={case:?} error={error:?}"
             );
             eprintln!("{result}");
             if delivered != count
                 || successful != (0..count).map(|j| format!("draw-{j}")).collect::<Vec<_>>()
                 || holds != 0
+                || request_holds != 0
                 || ops != count as i64
                 || usage != count as i64
                 || (count == 1 && (attempts != Some(3) || dist != [1, 1, 1, 0]))

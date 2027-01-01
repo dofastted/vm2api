@@ -397,7 +397,6 @@ impl ImageRequest {
             let cfg = dp.failover.config().resolve_with_routing(&routing.raw);
             let cap = super::images::gemini_image_attempts(&cfg, &routing.raw)
                 .min(next.api_key_scope.allowed_node_keys.len());
-            let mut earliest = None;
             let mut headers = HeaderMap::new();
             headers.insert(
                 "x-request-id",
@@ -434,12 +433,9 @@ impl ImageRequest {
                     .map_err(|_| error(504, "image_upstream_failed"))?
                     .map_err(|_| error(502, "image_upstream_failed"))?;
                 let raw = String::from_utf8_lossy(&bytes);
-                let Some(failure) = super::images::gemini_image_quota_failure(
-                    &headers,
-                    &raw,
-                    dp.engine.now_ms(),
-                    &mut earliest,
-                ) else {
+                let Some(failure) =
+                    super::images::gemini_image_quota_failure(&headers, &raw, dp.engine.now_ms())
+                else {
                     lease.release_failure(
                         ReleaseOutcome::Error,
                         action_failure_report(
@@ -454,7 +450,6 @@ impl ImageRequest {
                     );
                     return Err(error(429, "image_upstream_failed"));
                 };
-                let until = earliest.ok_or_else(invalid)?;
                 next.exclude_nodes
                     .push(selected.selected_node.node_key.clone());
                 if next.attempt_no as usize >= cap
@@ -464,8 +459,11 @@ impl ImageRequest {
                         .is_ok_and(|v| super::payload_image_count(&v) > 0)
                 {
                     lease.release_failure(ReleaseOutcome::Error, failure, None);
+                    let reset =
+                        gateway_upstream::gemini_pool_reset_after_release(&dp.engine, next.clone())
+                            .await;
                     return Err(super::images::image_quota_response(
-                        until,
+                        reset,
                         dp.engine.now_ms(),
                     ));
                 }
@@ -478,8 +476,7 @@ impl ImageRequest {
                             &dp.engine,
                             self.model.id,
                             &err,
-                        )
-                        .map_or(until, |at| at.min(until));
+                        );
                         super::images::image_quota_response(reset, dp.engine.now_ms())
                     })?;
                 selected = acquired;
