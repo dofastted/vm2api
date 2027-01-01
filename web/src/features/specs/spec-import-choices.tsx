@@ -3,7 +3,7 @@ import { Link } from '@tanstack/react-router'
 import { ArrowRight } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { QueryGate } from '@/components/query-gate'
-import { VM_LOCALES } from '@/features/vm/create-options'
+import { VM_LOCALES, computerOsLabel } from '@/features/vm/create-options'
 import { normalizeVmConfig } from '@/features/vm/machine-spec'
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
 import { databaseCountForOs } from './custom-spec-model'
@@ -17,28 +17,39 @@ export function SpecImportChoices() {
   const locale =
     VM_LOCALES.find(([value]) => value === cfg.default_locale)?.[1] ??
     cfg.default_locale
-  const count = databaseCountForOs(options.data?.computer_database, 'linux')
+  const db = options.data?.computer_database
+  const linuxCount = databaseCountForOs(db, 'linux')
+  const macosCount = databaseCountForOs(db, 'macos')
+  const windowsCount = databaseCountForOs(db, 'windows')
+  const totalCount = linuxCount + macosCount + windowsCount
+  const dbBreakdown = [
+    linuxCount ? `Linux ${linuxCount}` : null,
+    macosCount ? `macOS ${macosCount}` : null,
+    windowsCount ? `Windows ${windowsCount}` : null,
+  ]
+    .filter(Boolean)
+    .join(' / ')
   const choices = [
     {
       id: 'default',
       name: '已保存的默认设置',
       detail: `${cfg.default_platform === 'openai' ? 'GPT · 宿主机' : `Claude · ${cfg.default_runtime === 'kvm' ? '虚拟机' : '容器'}`} · ${locale}`,
     },
-    ...(count
+    ...(totalCount
       ? [
           {
             id: 'user_db',
             name: '共享真机数据库',
-            detail: `Claude · 本机 · 从 ${count} 条 Linux 模板中选取`,
+            detail: `Claude · 本机 · 从 ${totalCount} 条模板中选取（${dbBreakdown}）`,
           },
         ]
       : []),
     ...(options.data?.custom_specs ?? [])
-      .filter((s) => s.os === 'linux')
+      .filter((s) => s.os === 'linux' || s.os === 'macos' || s.os === 'windows')
       .map((s) => ({
         id: s.id,
         name: s.name,
-        detail: 'Claude · 本机 · Linux 自定义规格',
+        detail: `Claude · 本机 · ${computerOsLabel(s.os)} 自定义规格`,
       })),
   ]
   return (

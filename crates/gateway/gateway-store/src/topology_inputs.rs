@@ -589,16 +589,16 @@ impl SchedulerPersistenceStore {
         &self,
     ) -> Result<Option<OpenAiDegradedTopology>, StoreError> {
         let client = self.topology_client().await?;
-        let rows = match client
-            .query(
+        let (rows, enabled_plugin) = match tokio::try_join!(
+            client.query(
                 "SELECT vm_id, status, restricted, last_signals_json FROM plugin_slot_states \
                  WHERE plugin_id = 'openai-degraded' \
                    AND (restricted OR status = 'degraded' \
                         OR (last_signals_json IS NOT NULL AND last_signals_json LIKE '%recovery_warmup%'))",
                 &[],
-            )
-            .await
-        {
+            ),
+            client.query_opt("SELECT config_json FROM plugins WHERE id = 'openai-degraded' AND enabled", &[]),
+        ) {
             Ok(rows) => rows,
             Err(e)
                 if e.as_db_error()
@@ -616,6 +616,22 @@ impl SchedulerPersistenceStore {
             }
         };
         let mut out = OpenAiDegradedTopology::default();
+        if let Some(plugin) = enabled_plugin {
+            let raw = plugin
+                .try_get::<_, Option<&str>>(0)
+                .map_err(|e| StoreError::Database(format!("plugins.config_json: {e}")))?;
+            out.restrict_images_on_degraded = raw
+                .and_then(|s| serde_json::from_str::<Map<String, Value>>(s).ok())
+                .and_then(|cfg| match cfg.get("restrict_images_on_degraded") {
+                    None => Some(false),
+                    Some(value) => value.as_bool(),
+                });
+            if out.restrict_images_on_degraded.is_none() {
+                tracing::warn!(
+                    "invalid openai-degraded plugin config, preserving live image policy"
+                );
+            }
+        }
         for row in rows {
             let vm_id = row
                 .try_get::<_, &str>(0)
@@ -645,10 +661,21 @@ impl SchedulerPersistenceStore {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenAiDegradedTopology {
+    pub restrict_images_on_degraded: Option<bool>,
     pub degraded: HashMap<String, bool>,
     pub recovery_warmup: HashMap<String, scheduler_proto::RecoveryWarmupTelemetry>,
+}
+
+impl Default for OpenAiDegradedTopology {
+    fn default() -> Self {
+        Self {
+            restrict_images_on_degraded: Some(false),
+            degraded: HashMap::new(),
+            recovery_warmup: HashMap::new(),
+        }
+    }
 }
 
 fn parse_recovery_warmup_json(raw: &str) -> Option<scheduler_proto::RecoveryWarmupTelemetry> {

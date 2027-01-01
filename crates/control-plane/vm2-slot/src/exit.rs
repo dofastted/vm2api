@@ -50,10 +50,110 @@ pub fn clamp_bind_limit(value: &JsValue, fallback: f64) -> f64 {
         JsValue::Bool(b) => f64::from(u8::from(*b)),
         _ => f64::NAN,
     };
+    normalize_limit(n, fallback)
+}
+
+fn normalize_limit(n: f64, fallback: f64) -> f64 {
     if !n.is_finite() || n.fract() != 0.0 {
         return fallback;
     }
     n.clamp(BIND_LIMIT_MIN, BIND_LIMIT_MAX)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProxySeats {
+    pub used: usize,
+    pub limit: usize,
+}
+
+impl ProxySeats {
+    pub fn new(used: usize, limit: f64) -> Self {
+        Self {
+            used,
+            limit: normalize_limit(limit, MAX_VMS_PER_PROXY) as usize,
+        }
+    }
+
+    pub fn remaining(self) -> usize {
+        self.limit.saturating_sub(self.used)
+    }
+
+    pub fn check(self) -> Result<(), BindError> {
+        if self.remaining() == 0 {
+            return Err(BindError::BindLimit {
+                max: self.limit as u32,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ProxyState<'a> {
+    pub enabled: bool,
+    pub status: &'a str,
+    pub blocked: Option<&'a str>,
+    pub local: bool,
+}
+
+impl<'a> ProxyState<'a> {
+    pub fn from_public(row: &'a serde_json::Value) -> Self {
+        let text = |key: &str| {
+            row.get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+        };
+        let reason = text("blocked_reason");
+        Self {
+            enabled: row["enabled"] == true,
+            status: text("status"),
+            blocked: (!reason.is_empty()).then_some(reason),
+            local: is_local_egress_id(text("id"))
+                || ["host", "kind", "scheme"]
+                    .iter()
+                    .any(|k| text(k).eq_ignore_ascii_case("local")),
+        }
+    }
+
+    pub fn check(self, allow_failed: bool) -> Result<(), BindError> {
+        if !self.enabled || self.status == "dead" || (!allow_failed && self.status == "fail") {
+            return Err(BindError::Disabled);
+        }
+        if let Some(reason) = self.blocked {
+            return Err(BindError::Blocked(reason.into()));
+        }
+        Ok(())
+    }
+
+    pub fn auto_rank(
+        self,
+        seats: ProxySeats,
+        reserved: bool,
+        risk_rank: u8,
+        other_load: usize,
+    ) -> Option<(u8, u8, usize)> {
+        if self.local || reserved || seats.remaining() == 0 {
+            return None;
+        }
+        self.check(false).ok()?;
+        let health = match self.status {
+            "ok" => 0,
+            "unknown" => 1,
+            _ => 2,
+        };
+        Some((health, risk_rank, seats.used.saturating_add(other_load)))
+    }
+}
+
+pub fn public_vm_seats(row: &serde_json::Value) -> ProxySeats {
+    let used = row["bound_vm_ids"].as_array().map_or_else(
+        || row["bound_count"].as_f64().unwrap_or_default() as usize,
+        Vec::len,
+    );
+    ProxySeats::new(
+        used,
+        row["bind_limit"].as_f64().unwrap_or(MAX_VMS_PER_PROXY),
+    )
 }
 
 fn normalize_vm_ids(list: &[JsValue]) -> Vec<String> {
@@ -121,6 +221,20 @@ pub fn bound_vm_ids_of(row: &JsObject) -> Vec<String> {
         Some(JsValue::Array(a)) if !a.is_empty() => parse_bound_vm_ids(row.get("bound_vm_ids")),
         _ => parse_bound_vm_ids(row.get("bound_vm_id")),
     }
+}
+
+fn has_vm(row: &JsObject, vm_id: &str) -> bool {
+    if let Some(JsValue::Array(ids)) = row.get("bound_vm_ids")
+        && !ids.is_empty()
+        && ids.len() <= BIND_LIMIT_MAX as usize
+        && ids.iter().all(|id| matches!(id, JsValue::String(_)))
+    {
+        return !vm_id.is_empty()
+            && ids
+                .iter()
+                .any(|id| id.as_str().map(jsjson::js_trim) == Some(vm_id));
+    }
+    bound_vm_ids_of(row).iter().any(|v| v == vm_id)
 }
 
 fn set_bound_vm_ids(row: &mut JsObject, ids: &[String]) {
@@ -209,12 +323,14 @@ impl ProxyPool {
         clamp_bind_limit(&self.config.bind_limit, MAX_VMS_PER_PROXY)
     }
 
-    fn check_bind_capacity(&self, own: &[String]) -> Result<(), BindError> {
-        let max = self.bind_limit() as u32;
-        if own.len() >= max as usize {
-            return Err(BindError::BindLimit { max });
+    fn state<'a>(&self, row: &'a JsObject) -> ProxyState<'a> {
+        let value = row_value(row);
+        ProxyState {
+            enabled: enabled(row),
+            status: row.get("status").and_then(JsValue::as_str).unwrap_or(""),
+            blocked: proxy_blocked_reason(Some(&value), self.config.ipv6_enabled),
+            local: is_local_egress_proxy(Some(&value)),
         }
-        Ok(())
     }
 
     fn blocked(&self, row: &JsObject) -> Option<&'static str> {
@@ -235,14 +351,12 @@ impl ProxyPool {
         if vm_id.is_empty() {
             return None;
         }
-        self.rows
-            .iter()
-            .find(|r| bound_vm_ids_of(r).iter().any(|v| v == vm_id))
+        self.rows.iter().find(|r| has_vm(r, vm_id))
     }
 
     pub fn usable_proxy_for_vm(&self, vm_id: &str) -> Option<&JsObject> {
         let p = self.row_for_vm(vm_id)?;
-        (enabled(p) && status(p) != "dead" && self.blocked(p).is_none()).then_some(p)
+        self.state(p).check(true).ok().map(|_| p)
     }
 
     fn node_of(&self, vm_id: &str) -> Option<String> {
@@ -308,18 +422,17 @@ impl ProxyPool {
         }
         let idx = self.row_index(&proxy_id).ok_or(BindError::NotFound)?;
         let p = &self.rows[idx];
-        if !force && (!enabled(p) || status(p) == "dead") {
-            return Err(BindError::Disabled);
-        }
-        if let Some(b) = self.blocked(p) {
-            return Err(BindError::Blocked(b.into()));
+        if !force {
+            self.state(p).check(true)?;
+        } else if let Some(reason) = self.blocked(p) {
+            return Err(BindError::Blocked(reason.into()));
         }
         if vm.is_empty() {
             return Err(BindError::VmIdRequired);
         }
         let own = bound_vm_ids_of(p);
         if !force && !own.contains(&vm) {
-            self.check_bind_capacity(&own)?;
+            ProxySeats::new(own.len(), self.bind_limit()).check()?;
         }
         self.commit_bind(idx, &vm, own);
         Ok(self.rows[idx].clone())
@@ -375,48 +488,53 @@ impl ProxyPool {
         }
     }
 
-    fn allocatable(&self, p: &JsObject, owner: Option<&str>, local_target: &str) -> bool {
-        if self
-            .eligibility
+    fn reserved(&self, row: &JsObject, owner: Option<&str>) -> bool {
+        self.eligibility
             .as_ref()
-            .is_some_and(|e| e.reserved(p, owner))
-        {
-            return false;
-        }
-        if self
-            .config
-            .degraded_pool_ids
-            .contains(&str_or_empty(p.get("id")))
-        {
-            return false;
-        }
-        if is_local_egress_proxy(Some(&row_value(p))) && str_or_empty(p.get("id")) != local_target {
-            return false;
-        }
-        let st = status(p);
-        if !enabled(p) || st == "dead" || st == "fail" {
-            return false;
-        }
-        self.blocked(p).is_none()
+            .is_some_and(|e| e.reserved(row, owner))
+            || self
+                .config
+                .degraded_pool_ids
+                .contains(&str_or_empty(row.get("id")))
+    }
+
+    fn seats(&self, row: &JsObject) -> ProxySeats {
+        ProxySeats::new(bound_vm_ids_of(row).len(), self.bind_limit())
+    }
+
+    pub fn import_candidate(&self) -> Option<&JsObject> {
+        self.rows
+            .iter()
+            .filter_map(|row| {
+                let id = row.get("id")?.as_str()?.trim();
+                if id.is_empty() || owner_of(row).is_some() {
+                    return None;
+                }
+                let rank =
+                    self.state(row)
+                        .auto_rank(self.seats(row), self.reserved(row, None), 0, 0)?;
+                Some(((rank, id), row))
+            })
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, row)| row)
     }
 
     pub fn open_seats(&self, proxy_id: Option<&str>) -> usize {
-        let limit = self.bind_limit() as usize;
-        let free = |p: &JsObject| limit.saturating_sub(bound_vm_ids_of(p).len());
         match proxy_id {
             Some(id) => self
                 .row(id)
-                .filter(|p| {
-                    enabled(p)
-                        && !matches!(status(p).as_str(), "dead" | "fail")
-                        && self.blocked(p).is_none()
-                })
-                .map_or(0, free),
+                .filter(|p| self.state(p).check(false).is_ok())
+                .map_or(0, |p| self.seats(p).remaining()),
             None => self
                 .rows
                 .iter()
-                .filter(|p| owner_of(p).is_none() && self.allocatable(p, None, LOCAL_EGRESS_ID))
-                .map(free)
+                .filter(|p| owner_of(p).is_none())
+                .filter_map(|p| {
+                    let seats = self.seats(p);
+                    self.state(p)
+                        .auto_rank(seats, self.reserved(p, None), 0, 0)?;
+                    Some(seats.remaining())
+                })
                 .sum(),
         }
     }
@@ -464,23 +582,16 @@ impl ProxyPool {
         if self
             .rows
             .iter()
-            .any(|p| bound_vm_ids_of(p).iter().any(|v| v == vm_id) && self.blocked(p).is_some())
+            .any(|p| has_vm(p, vm_id) && self.blocked(p).is_some())
         {
             return None;
         }
-        if let Some(existing) = self.rows.iter().find(|p| {
-            enabled(p)
-                && self.blocked(p).is_none()
-                && owner_compatible(p)
-                && bound_vm_ids_of(p).iter().any(|v| v == vm_id)
-        }) {
+        if let Some(existing) = self
+            .rows
+            .iter()
+            .find(|p| has_vm(p, vm_id) && enabled(p) && owner_compatible(p))
+        {
             return Some(existing.clone());
-        }
-        let node = self.node_of(vm_id);
-        let local_target = local_egress_id_for_node(node.as_deref().unwrap_or(""));
-        if local_target != LOCAL_EGRESS_ID && self.row_index(LOCAL_EGRESS_ID).is_some() {
-            let n = local_egress_node_id(&local_target);
-            self.ensure_local_for_node(n.as_deref());
         }
         let isp_tier = |p: &JsObject| {
             crate::proxy_risk::classify_proxy_isp_tier(
@@ -503,46 +614,29 @@ impl ProxyPool {
                         .and_then(crate::proxy_risk::ipv4_slash24)
                 })
         };
-        let eligible = |p: &JsObject| {
-            if forbid_datacenter
-                && isp_tier(p) == crate::proxy_risk::ProxyIspTier::DatacenterHighRisk
-            {
-                return false;
-            }
-            if !forbidden_subnets.is_empty() {
-                if let Some(sub) = row_subnet(p) {
-                    if forbidden_subnets.contains(&sub) {
-                        return false;
-                    }
-                }
-            }
-            self.allocatable(p, owner.as_deref(), &local_target)
-                && self.check_bind_capacity(&bound_vm_ids_of(p)).is_ok()
-        };
-        let mut candidates: Vec<&JsObject> = self
+        let (_, row) = self
             .rows
             .iter()
-            .filter(|p| eligible(p) && owner_of(p) == owner)
-            .collect();
-        if candidates.is_empty() && owner.is_some() && allow_platform_fallback {
-            candidates = self
-                .rows
-                .iter()
-                .filter(|p| eligible(p) && owner_of(p).is_none())
-                .collect();
-        }
-        let score = |p: &JsObject| match status(p).as_str() {
-            "ok" => 0,
-            "unknown" => 1,
-            _ => 2,
-        };
-        candidates.sort_by(|a, b| {
-            score(a)
-                .cmp(&score(b))
-                .then(isp_tier(a).alloc_rank().cmp(&isp_tier(b).alloc_rank()))
-                .then(bound_vm_ids_of(a).len().cmp(&bound_vm_ids_of(b).len()))
-        });
-        let pick = str_or_empty(candidates.first()?.get("id"));
+            .filter(|p| owner_compatible(p))
+            .filter_map(|p| {
+                let tier = isp_tier(p);
+                if (forbid_datacenter
+                    && tier == crate::proxy_risk::ProxyIspTier::DatacenterHighRisk)
+                    || (!forbidden_subnets.is_empty()
+                        && row_subnet(p).is_some_and(|s| forbidden_subnets.contains(&s)))
+                {
+                    return None;
+                }
+                let rank = self.state(p).auto_rank(
+                    self.seats(p),
+                    self.reserved(p, owner.as_deref()),
+                    tier.alloc_rank(),
+                    0,
+                )?;
+                Some(((owner_of(p) != owner, rank), p))
+            })
+            .min_by_key(|(rank, _)| *rank)?;
+        let pick = str_or_empty(row.get("id"));
         self.bind(&pick, vm_id, false).ok()
     }
 }
@@ -562,6 +656,80 @@ mod risk_alloc_tests {
         o.set("geo_ip", host);
         o.set("geo_isp", isp);
         o
+    }
+
+    #[test]
+    fn bound_lookup_accepts_legacy_rows_and_respects_the_id_cap() {
+        let mut row = JsObject::new().with("bound_vm_id", "old");
+        assert!(has_vm(&row, "old"));
+        row.set(
+            "bound_vm_ids",
+            vec![JsValue::from(" abc "), JsValue::from("abc")],
+        );
+        assert!(has_vm(&row, "abc"));
+        assert!(!has_vm(&row, "old"));
+        row.set(
+            "bound_vm_ids",
+            (0..=32)
+                .map(|i| JsValue::from(format!("vm-{i}")))
+                .collect::<Vec<_>>(),
+        );
+        assert!(has_vm(&row, "vm-31"));
+        assert!(!has_vm(&row, "vm-32"));
+    }
+
+    #[test]
+    fn automatic_binding_never_spends_a_local_seat_when_external_pool_is_full() {
+        let mut pool = ProxyPool::new(
+            vec![mk_proxy("remote", "proxy.example.org", "")],
+            PoolConfig {
+                bind_limit: 0.0.into(),
+                ..Default::default()
+            },
+        );
+        let local = pool.ensure_local_for_node(None);
+        assert_eq!(pool.bind_limit(), 1.0);
+        pool.bind("remote", "claude", false).unwrap();
+        assert!(pool.allocate_for_vm("codex", None, true).is_none());
+        assert_eq!(pool.open_seats(None), 0);
+        pool.bind(&local, "codex", false).unwrap();
+        assert_eq!(
+            pool.allocate_for_vm("codex", None, false)
+                .unwrap()
+                .get("id"),
+            Some(&JsValue::from(local))
+        );
+    }
+
+    #[test]
+    fn failed_rebind_keeps_the_previous_seat_and_honours_ipv6() {
+        let mut pool = ProxyPool::new(
+            vec![
+                mk_proxy("old", "proxy.example.org", ""),
+                mk_proxy("new", "2001:db8::1", ""),
+            ],
+            PoolConfig {
+                bind_limit: 1.0.into(),
+                ..Default::default()
+            },
+        );
+        pool.bind("old", "claude", false).unwrap();
+        assert_eq!(
+            pool.bind("new", "claude", false),
+            Err(BindError::Blocked("ipv6_disabled".into()))
+        );
+        pool.config.ipv6_enabled = true;
+        pool.bind("new", "codex", false).unwrap();
+        assert_eq!(
+            pool.bind("new", "claude", false),
+            Err(BindError::BindLimit { max: 1 })
+        );
+        pool.unbind_vm("codex");
+        pool.rows[1].set("enabled", false);
+        assert_eq!(pool.bind("new", "claude", false), Err(BindError::Disabled));
+        pool.rows.pop();
+        assert_eq!(pool.bind("new", "claude", false), Err(BindError::NotFound));
+        assert_eq!(bound_vm_ids_of(&pool.rows[0]), ["claude"]);
     }
 
     #[test]

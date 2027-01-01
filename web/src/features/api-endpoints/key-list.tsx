@@ -23,7 +23,6 @@ import {
   parseKeys,
   protocolOf,
   PROTOCOLS,
-  selectableProxies,
   type StatusContext,
   type TestResult,
 } from './channel-model'
@@ -220,12 +219,10 @@ function KeyRow({
           代理
         </span>
         <ProxyPicker
-          short
           label={`尾号 ${tail} 走哪个代理`}
-          className='h-8! flex-1 px-2.5 text-[13px]'
+          className='flex-1 px-2.5 text-[13px]'
           disabled={busy}
           current={proxy}
-          proxies={selectableProxies(ctx.proxies)}
           onChange={(id) => actions.setProxy(apiKey, id)}
         />
       </span>

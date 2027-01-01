@@ -1245,6 +1245,14 @@ impl GeminiPanel {
         {
             self.with_mutation_lock(&format!("proxy:{proxy_id}"), async {
                 let _seat = self.claim_seat(proxy_id, Some(id)).await?;
+                proxy_for(
+                    self.deps.proxy_pool.as_deref(),
+                    proxy_id,
+                    ProxyForOpts {
+                        owner: owner.as_deref(),
+                        ..Default::default()
+                    },
+                )?;
                 enable().await
             })
             .await

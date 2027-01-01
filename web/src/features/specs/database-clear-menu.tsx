@@ -13,17 +13,26 @@ import { MoreHorizontalIcon } from './spec-icons'
 
 export default function DatabaseClearMenu({
   secondaryKind,
+  secondaryKinds,
   kindLabel,
   defaultOpen = false,
   triggerRef,
   onClear,
 }: {
-  secondaryKind: ComputerDatabaseKind
-  kindLabel: string
+  secondaryKind?: ComputerDatabaseKind
+  secondaryKinds?: readonly ComputerDatabaseKind[]
+  kindLabel: string | ((kind: ComputerDatabaseKind) => string)
   defaultOpen?: boolean
   triggerRef?: RefObject<HTMLButtonElement | null>
   onClear: (kind: ComputerDatabaseKind | 'all') => void
 }) {
+  const kinds = secondaryKinds?.length
+    ? secondaryKinds
+    : secondaryKind
+      ? [secondaryKind]
+      : []
+  const labelFor = (k: ComputerDatabaseKind) =>
+    typeof kindLabel === 'function' ? kindLabel(k) : kindLabel
   return (
     <DropdownMenu defaultOpen={defaultOpen}>
       <DropdownMenuTrigger asChild>
@@ -40,13 +49,16 @@ export default function DatabaseClearMenu({
       </DropdownMenuTrigger>
       <DropdownMenuContent align='end'>
         <DropdownMenuSeparator />
-        <DropdownMenuItem
-          variant='destructive'
-          onSelect={() => onClear(secondaryKind)}
-        >
-          <RotateCcw className='size-3.5' aria-hidden='true' />
-          清空 {kindLabel}
-        </DropdownMenuItem>
+        {kinds.map((k) => (
+          <DropdownMenuItem
+            key={k}
+            variant='destructive'
+            onSelect={() => onClear(k)}
+          >
+            <RotateCcw className='size-3.5' aria-hidden='true' />
+            清空 {labelFor(k)}
+          </DropdownMenuItem>
+        ))}
         <DropdownMenuSeparator />
         <DropdownMenuItem variant='destructive' onSelect={() => onClear('all')}>
           <RotateCcw className='size-3.5' aria-hidden='true' />

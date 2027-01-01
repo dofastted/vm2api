@@ -1,4 +1,7 @@
-import type { ComputerOsOption } from '@/types/panel-routing'
+import type {
+  ComputerArchOption,
+  ComputerOsOption,
+} from '@/types/panel-routing'
 
 export const KERNELS = [
   {
@@ -119,21 +122,31 @@ export function resolveTimezonePickerState(
 
 export const VM_COMPUTER_OS_OPTIONS: [ComputerOsOption, string][] = [
   ['linux', 'Linux (PC)'],
+  ['macos', 'macOS'],
+  ['windows', 'Windows (PC)'],
 ]
 
-const LEGACY_COMPUTER_OS_LABELS: Record<string, string> = {
+/** macOS 架构选项（默认随机在 Intel x64 与 Apple Silicon 之间抽取）。 */
+export const VM_COMPUTER_ARCH_OPTIONS: [ComputerArchOption, string][] = [
+  ['any', '随机（Intel x64 / Apple Silicon）'],
+  ['arm64', 'Apple Silicon (arm64)'],
+  ['x64', 'Intel (x64)'],
+]
+
+const COMPUTER_OS_LABELS: Record<string, string> = {
   linux: 'Linux (PC)',
-  macos: 'macOS（已停用）',
-  darwin: 'macOS（已停用）',
-  windows: 'Windows（已停用）',
-  win32: 'Windows（已停用）',
+  macos: 'macOS',
+  darwin: 'macOS',
+  windows: 'Windows (PC)',
+  win32: 'Windows (PC)',
+  auto: '自动',
 }
 
 export function computerOsLabel(value: string | undefined): string {
   const key = String(value || '')
     .trim()
     .toLowerCase()
-  return LEGACY_COMPUTER_OS_LABELS[key] ?? VM_COMPUTER_OS_OPTIONS[0][1]
+  return COMPUTER_OS_LABELS[key] ?? VM_COMPUTER_OS_OPTIONS[0][1]
 }
 
 export const VM_LOCALES: [string, string][] = [

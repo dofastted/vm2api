@@ -26,7 +26,6 @@ import {
   parseKeys,
   protocolOf,
   PROTOCOLS,
-  selectableProxies,
   type TestResult,
 } from './channel-model'
 import { FAILS, sentence } from './failures'
@@ -175,7 +174,6 @@ export function AddKeysDialog({
             id='add-proxy'
             disabled={busy}
             current={keyProxy({ proxy_id: proxyId }, proxies)}
-            proxies={selectableProxies(proxies)}
             onChange={setProxyId}
           />
         </Field>

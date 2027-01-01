@@ -1792,6 +1792,42 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
     expect(withoutExternal.observers).toBe(1)
   })
 
+  it('reveals the create buttons when an exit selection changes the form height', async () => {
+    const h = await setupStatefulQueryHarness()
+    h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+    h.client.setQueryData(['panel', 'proxies'], { proxies: [{ id: 'px-1' }] })
+    h.client.setQueryData(['panel', 'vms', 'create-options'], {
+      vm: { default_runtime: 'docker' },
+      kvm: { available: false },
+    })
+    const { CreateVmBody } =
+      await vi.importActual<typeof import('./create-vm-dialog')>(
+        './create-vm-dialog'
+      )
+    const props = { onDone: vi.fn() }
+    const body = { scrollTop: 12, scrollHeight: 870 }
+    try {
+      const tree = h.render(CreateVmBody, props) as ReactElement<{
+        ref?: { current: unknown }
+        children: [
+          unknown,
+          ReactElement<{ draft: { exit: { setValue: (id: string) => void } } }>,
+        ]
+      }>
+      if (tree.props.ref) tree.props.ref.current = { parentElement: body }
+      h.render(CreateVmBody, props)
+      expect(body.scrollTop).toBe(12)
+      tree.props.children[1].props.draft.exit.setValue('px-1')
+      h.render(CreateVmBody, props)
+      expect(body.scrollTop).toBe(body.scrollHeight)
+      body.scrollTop = 24
+      h.render(CreateVmBody, props)
+      expect(body.scrollTop).toBe(24)
+    } finally {
+      h.unmount()
+    }
+  })
+
   it('keeps exit.visible false and proxyId null without proxy_id in non-admin create submission', async () => {
     const h = await setupStatefulQueryHarness()
     h.client.setQueryData(['panel', 'me'], { role: 'user' })

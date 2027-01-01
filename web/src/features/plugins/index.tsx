@@ -110,6 +110,7 @@ type ConfigDraft = {
   auto_switch_proxy: boolean
   passive_detect_enabled: boolean
   restrict_on_degraded: boolean
+  restrict_images_on_degraded: boolean
   recovery_warmup_concurrency: string
   recovery_warmup_hours: string
   test_question_on_normal: boolean
@@ -126,6 +127,7 @@ function configToDraft(cfg: OpenAiDegradedConfig): ConfigDraft {
     auto_switch_proxy: cfg.auto_switch_proxy,
     passive_detect_enabled: cfg.passive_detect_enabled ?? true,
     restrict_on_degraded: cfg.restrict_on_degraded ?? true,
+    restrict_images_on_degraded: cfg.restrict_images_on_degraded ?? false,
     recovery_warmup_concurrency: String(cfg.recovery_warmup_concurrency ?? 0),
     recovery_warmup_hours: String(cfg.recovery_warmup_hours ?? 24),
     test_question_on_normal: cfg.test_question_on_normal ?? false,
@@ -344,6 +346,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
       auto_switch_proxy: draft.auto_switch_proxy,
       passive_detect_enabled: draft.passive_detect_enabled,
       restrict_on_degraded: draft.restrict_on_degraded,
+      restrict_images_on_degraded: draft.restrict_images_on_degraded,
       recovery_warmup_concurrency,
       recovery_warmup_hours,
     })
@@ -1041,7 +1044,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                         达阈值置入受限
                       </Label>
                       <p className='text-xs text-muted-foreground'>
-                        常规密钥暂停调度，测试、探针和生图专属密钥仍可调用。双测通过后自动解除，也可手动恢复。
+                        暂停文本请求，保留测试和探针。双测通过后自动解除，也可手动恢复。
                       </p>
                     </div>
                     <Switch
@@ -1051,6 +1054,31 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                         setDraft((d) => ({
                           ...d,
                           restrict_on_degraded: checked,
+                        }))
+                      }
+                    />
+                  </div>
+
+                  <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5'>
+                    <div className='space-y-0.5'>
+                      <Label htmlFor='cfg-restrict-images' className='text-sm'>
+                        受限期间暂停生图
+                      </Label>
+                      <p
+                        id='cfg-restrict-images-help'
+                        className='text-xs text-muted-foreground'
+                      >
+                        默认允许生图。开启后，受限槽位暂停文本和生图请求，不改总调度开关。恢复后沿用上方的预热设置。
+                      </p>
+                    </div>
+                    <Switch
+                      id='cfg-restrict-images'
+                      aria-describedby='cfg-restrict-images-help'
+                      checked={draft.restrict_images_on_degraded}
+                      onCheckedChange={(checked) =>
+                        setDraft((d) => ({
+                          ...d,
+                          restrict_images_on_degraded: checked,
                         }))
                       }
                     />

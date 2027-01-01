@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use vm2_slot::exit::{ProxyState, public_vm_seats};
 use vm2_slot::jscompat_local::json::JsObject;
 use vm2_slot::lifecycle::create::CreateEnv;
 use vm2_slot::machine_spec::MachineRandom;
@@ -375,28 +376,10 @@ impl CreateEnv for HostCreateEnv {
         if !can_bind_proxy_to_vm(p_owner, owner, role) {
             return None;
         }
-        let used = row
-            .get("bound_count")
-            .and_then(Value::as_f64)
-            .or_else(|| {
-                row.get("bound_vm_ids")
-                    .and_then(Value::as_array)
-                    .map(|a| a.len() as f64)
-            })
-            .unwrap_or(0.0);
-        let cap = row
-            .get("bind_limit")
-            .and_then(Value::as_f64)
-            .filter(|c| *c != 0.0)
-            .unwrap_or(5.0);
-        let enabled = row
-            .get("enabled")
-            .is_some_and(vm2_gemini_admin::jsv::truthy);
-        let dead = row.get("status").and_then(Value::as_str) == Some("dead");
-        let blocked = row
-            .get("blocked_reason")
-            .is_some_and(vm2_gemini_admin::jsv::truthy);
-        Some(enabled && !dead && !blocked && used < cap)
+        Some(
+            ProxyState::from_public(&row).check(true).is_ok()
+                && public_vm_seats(&row).remaining() > 0,
+        )
     }
 
     fn random(&self) -> &dyn MachineRandom {

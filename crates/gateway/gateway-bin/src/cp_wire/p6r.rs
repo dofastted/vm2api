@@ -1960,54 +1960,11 @@ impl PoolProxies {
         .unwrap_or(false)
     }
 
-    pub(super) fn auto_import_proxy_row(&self, ipv6: bool) -> Option<JsObject> {
+    pub(super) fn auto_import_proxy_row(&self) -> Option<JsObject> {
         let svc = self.0.clone();
         block(async move {
             let ctl = svc.ctl.lock().await;
-            let limit = vm2_slot::proxy_pool::bind_limit_of(&ctl.pool.config).max(1.0) as usize;
-            let mut remote: Vec<(usize, String, JsObject)> = Vec::new();
-            let dedicated = vm2_slot::proxy_pool::degraded_pool_ids_of(&ctl.pool.config);
-            for row in ctl.pool.rows() {
-                let id = row
-                    .get("id")
-                    .and_then(JsValue::as_str)
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .to_owned();
-                if id.is_empty() || dedicated.contains(&id) {
-                    continue;
-                }
-                // Platform-level auto-selection never borrows a tenant-owned proxy.
-                let has_owner = row
-                    .get("owner_user_id")
-                    .and_then(JsValue::as_str)
-                    .is_some_and(|s| !s.trim().is_empty());
-                if has_owner {
-                    continue;
-                }
-                let rv = JsValue::Object(row.clone());
-                if vm2_slot::socks::proxy_blocked_reason(Some(&rv), ipv6).is_some() {
-                    continue;
-                }
-                if vm2_slot::naming::is_local_egress_proxy(Some(&rv)) {
-                    continue;
-                }
-                let enabled = row.get("enabled").is_some_and(JsValue::truthy);
-                let dead = matches!(
-                    row.get("status").map(JsValue::to_js_string).as_deref(),
-                    Some("dead" | "fail")
-                );
-                if !enabled || dead {
-                    continue;
-                }
-                let bound_count = vm2_slot::exit::bound_vm_ids_of(row).len();
-                if bound_count >= limit {
-                    continue;
-                }
-                remote.push((bound_count, id, row.clone()));
-            }
-            remote.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            remote.into_iter().next().map(|(_, _, row)| row)
+            ctl.pool.pool.import_candidate().cloned()
         })
         .flatten()
     }
@@ -5386,7 +5343,7 @@ impl SlotCredRuntime for P6Runtime {
                 };
                 (id.to_owned(), row)
             }
-            None => match self.proxies_view.auto_import_proxy_row(ipv6) {
+            None => match self.proxies_view.auto_import_proxy_row() {
                 Some(row) => {
                     let id = row
                         .get("id")

@@ -8,6 +8,7 @@ import type { ApiKeyItem, KeyPlatform } from '@/types/panel-keys'
 import type { SchedulerPool } from '@/types/panel-pools'
 import type { VmProxySnap } from '@/types/panel-vm'
 import { keyIsDead } from '@/features/keys/key-format'
+import type { ProxyChoice } from '@/features/proxies/proxy-choices'
 import { proxyIsLocal, proxyLabel } from '@/features/proxies/proxy-sort'
 import { type FailKind, FAILS } from './failures'
 
@@ -196,15 +197,21 @@ export function proxyRoute(p: KeyProxy): string {
   return 'label' in p ? `走 ${p.label}` : ''
 }
 
-export function selectableProxies(proxies: VmProxySnap[] | undefined) {
-  return (proxies ?? [])
-    .filter((p) => p.id && !proxyIsOff(p) && !proxyIsLocal(p))
-    .map((p) => ({
-      id: p.id!,
-      short: shortProxyLabel(p),
-      full: proxyLabel(p),
-      dead: p.status === 'dead',
-    }))
+export function channelProxyChoices(
+  proxies: VmProxySnap[] | undefined
+): ProxyChoice[] {
+  return (proxies ?? []).flatMap((row) =>
+    row.id && !proxyIsLocal(row)
+      ? [
+          {
+            id: row.id,
+            row,
+            remaining: null,
+            reason: proxyIsOff(row) ? '已停用' : undefined,
+          },
+        ]
+      : []
+  )
 }
 
 export type TestResult = {

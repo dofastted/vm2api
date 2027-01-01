@@ -352,6 +352,7 @@ pub struct NodeMutable {
     pub new_sessions_blocked: bool,
     pub credential_rotated_at_ms: Option<u64>,
     pub openai_degraded_restricted: bool,
+    pub restrict_images_on_degraded: bool,
     pub openai_degraded: bool,
     pub recovery_warmup_max_concurrency: Option<u32>,
     pub recovery_warmup_until_ms: u64,
@@ -500,6 +501,7 @@ impl Default for NodeMutable {
             new_sessions_blocked: false,
             credential_rotated_at_ms: None,
             openai_degraded_restricted: false,
+            restrict_images_on_degraded: false,
             openai_degraded: false,
             recovery_warmup_max_concurrency: None,
             recovery_warmup_until_ms: 0,
@@ -1324,6 +1326,11 @@ impl NodeMutable {
                 became_freer = true;
             }
             self.openai_degraded_restricted = v;
+        }
+        if let Some(pause) = upd.restrict_images_on_degraded {
+            became_freer |=
+                self.openai_degraded_restricted && self.restrict_images_on_degraded && !pause;
+            self.restrict_images_on_degraded = pause;
         }
         if let Some(warmup_opt) = &upd.openai_recovery_warmup {
             let prev = (

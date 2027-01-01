@@ -61,10 +61,10 @@ describe('normalizeVmConfig', () => {
       },
     })
     expect(normalizeVmConfig({ default_computer_os: 'win32' })).toMatchObject({
-      default_computer_os: 'linux',
+      default_computer_os: 'windows',
     })
     expect(normalizeVmConfig({ default_computer_os: 'Darwin' })).toMatchObject({
-      default_computer_os: 'linux',
+      default_computer_os: 'macos',
     })
     expect(normalizeVmConfig({ default_computer_os: 'auto' })).toMatchObject({
       default_computer_os: 'linux',
@@ -110,12 +110,11 @@ describe('vmConfigFieldErrors', () => {
       vmConfigFieldErrors({ default_runtime: 'xen' }).default_runtime
     ).toBeTruthy()
     expect(vmConfigFieldErrors({ default_computer_os: 'linux' })).toEqual({})
-    expect(
-      vmConfigFieldErrors({ default_computer_os: 'macos' }).default_computer_os
-    ).toBe('仅支持 linux')
+    expect(vmConfigFieldErrors({ default_computer_os: 'macos' })).toEqual({})
+    expect(vmConfigFieldErrors({ default_computer_os: 'windows' })).toEqual({})
     expect(
       vmConfigFieldErrors({ default_computer_os: 'beos' }).default_computer_os
-    ).toBe('仅支持 linux')
+    ).toBe('须为 linux、macos、windows 或 auto')
     expect(vmConfigFieldErrors({ mac_oui: 'zz:zz:zz' }).mac_oui).toBeTruthy()
   })
 })

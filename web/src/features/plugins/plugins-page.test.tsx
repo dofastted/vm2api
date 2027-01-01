@@ -498,9 +498,26 @@ describe('/plugins openai-degraded panel (UI review round 2)', () => {
   })
 
   it('shows 生图可用 only when image_key_available === true (items 5/11)', () => {
+    mounted.tabs = ['config', 'slots']
     const html = renderPage()
     expect(rowOf(html, 'vm-res-deg')).toContain('data-slot-image-key="true"')
     expect(rowOf(html, 'vm-res-zero')).not.toContain('生图可用')
+    const toggle = (page: string) =>
+      page.match(/<button[^>]*id="cfg-restrict-images"[^>]*>/)?.[0]
+    expect(toggle(html)).toContain('aria-checked="false"')
+    const pausedSlot = slot({
+      vm_id: 'vm-paused',
+      restricted: true,
+      image_key_available: false,
+    })
+    const paused = renderPage({
+      ...detail,
+      config: { ...cfg, restrict_images_on_degraded: true },
+      slots: [pausedSlot],
+    })
+    expect(toggle(paused)).toContain('aria-checked="true"')
+    expect(rowOf(paused, 'vm-paused')).toContain('生图暂停')
+    expect(detailOf(pausedSlot)).toContain('生图暂停')
   })
 
   it('gives narrow-screen controls 44px targets and opaque focus rings (items 9/10)', () => {

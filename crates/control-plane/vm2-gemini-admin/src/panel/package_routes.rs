@@ -308,7 +308,6 @@ impl GeminiPanel {
                 &mut state,
             )
             .await;
-        self.release_auto_proxy(state.reserved_auto.as_deref(), state.reserved_ip.as_deref());
         let created = match result {
             Ok(Ok(c)) => c,
             Ok(Err(answer)) => {
@@ -366,17 +365,11 @@ impl GeminiPanel {
     ) -> Result<Result<Value, PanelAnswer>, PanelError> {
         let _ = req;
         let pool = self.deps.proxy_pool.clone();
+        let mut auto = None;
         if want_explicit_auto {
-            let Some((picked, ip)) = self.reserve_auto_proxy(owner.as_deref()).await else {
-                return Ok(Err(fail(
-                    409,
-                    "gemini_no_unique_proxy",
-                    "没有可用的 Gemini 代理名额",
-                )));
-            };
-            *proxy_id = picked.clone();
-            state.reserved_auto = Some(picked);
-            state.reserved_ip = ip;
+            let hold = self.reserve_auto_proxy(owner.as_deref()).await?;
+            proxy_id.clone_from(&hold.proxy_id);
+            auto = Some(hold);
         } else if proxy_id.is_empty()
             && let Some(sp) = spec.proxy.as_ref()
         {
@@ -472,10 +465,9 @@ impl GeminiPanel {
             },
         )?;
         let egress = self.egress_options_for(proxy_id, owner.as_deref());
-        let seat = if state.reserved_auto.is_none() {
-            Some(self.claim_seat(proxy_id, None).await?)
-        } else {
-            None
+        let seat = match auto {
+            Some(hold) => hold,
+            None => self.claim_seat(proxy_id, None).await?,
         };
         let explicit_ip = options
             .get("egress_ip")
@@ -485,13 +477,8 @@ impl GeminiPanel {
         let (geo, egress_ip) = self
             .proxy_geo_and_ip(proxy_id, owner.as_deref(), explicit_ip)
             .await;
-        if state.reserved_auto.is_some()
-            && state.reserved_ip.is_none()
-            && let Some(ip) = &egress_ip
-        {
-            state.reserved_ip = Some(ip.clone());
-            self.auto_reservations.lock().1.push(ip.clone());
-        }
+        seat.record_ip(egress_ip.as_deref())?;
+        self.check_binding(proxy_id, owner.as_deref(), &proxy_url)?;
         let account_payload = account_payload(normalized, spec.account.as_ref());
         let proxy_geo = if truthy(&geo) {
             geo
@@ -816,8 +803,6 @@ impl GeminiPanel {
 
 #[derive(Default)]
 struct ImportState {
-    reserved_auto: Option<String>,
-    reserved_ip: Option<String>,
     created_proxy: Option<String>,
     materialized: bool,
     fingerprint_preserved: bool,
