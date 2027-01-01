@@ -133,14 +133,23 @@ export function validateAgyAcpSpecObject(spec, sourceLabel = 'agy-acp-spec.json'
   if (!media.allowed_inline_document_mimes.some((mime) => mime.toLowerCase() === 'application/pdf')) {
     throw new Error(`${sourceLabel}: media.allowed_inline_document_mimes must include application/pdf`)
   }
-  if (
-    typeof media.native_pdf_min_agy_version !== 'string' ||
-    !SEMVER_RE.test(media.native_pdf_min_agy_version)
-  ) {
+  if (typeof media.native_pdf_min_agy_version !== 'string' || !SEMVER_RE.test(media.native_pdf_min_agy_version)) {
     throw new Error(`${sourceLabel}: invalid media.native_pdf_min_agy_version`)
   }
   if (typeof media.native_av_min_agy_version !== 'string' || !SEMVER_RE.test(media.native_av_min_agy_version)) {
     throw new Error(`${sourceLabel}: invalid media.native_av_min_agy_version`)
+  }
+  for (const optionalVersionKey of [
+    'native_office_documents_min_agy_version',
+    'native_media_options_min_agy_version',
+    'native_heic_images_min_agy_version',
+  ]) {
+    if (
+      media[optionalVersionKey] !== undefined &&
+      (typeof media[optionalVersionKey] !== 'string' || !SEMVER_RE.test(media[optionalVersionKey]))
+    ) {
+      throw new Error(`${sourceLabel}: invalid media.${optionalVersionKey}`)
+    }
   }
   assertStringArray(media.allowed_inline_audio_mimes, `${sourceLabel}: media.allowed_inline_audio_mimes`, {
     allowEmpty: false,

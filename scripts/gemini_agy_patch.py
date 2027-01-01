@@ -43,10 +43,20 @@ AGY_PATCHED_SHA256 = (
     "bca88dab4d2b921d95e1228326631837ff468efef505088d9ab5dbb057f26157"
 )
 
-AGY_DEFAULT_VERSION = "1.6.1"
-AGY_DEFAULT_CL = "1048171266"
+AGY_DEFAULT_VERSION = "1.6.7"
+AGY_DEFAULT_CL = "1055525670"
 AGY_DEFAULT_BUILD = (AGY_DEFAULT_VERSION, AGY_DEFAULT_CL)
 AGY_SUPPORTED = MappingProxyType({
+    "1.6.7": MappingProxyType({
+        "version": "1.6.7",
+        "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.7-6098544143237120/linux-x64/cli_linux_x64.tar.gz",
+        "archive_size": 134345772,
+        "archive_sha512": "2de21550d8eebf98b21e7c5bbb430dadece3dc66a1ae021cab3feeab2fe42b76fc5729f446f4d7158f645225034b78465dcbdbcda4b7cab20500744de58fba6b",
+        "binary_size": 378856448,
+        "unpatched_sha256": "aecc6f5f38c7b8176a3b8ce4e5bf43f400a07a23d81cd892cb24cfcf73ab2eb6",
+        "patched_sha256": "aecc6f5f38c7b8176a3b8ce4e5bf43f400a07a23d81cd892cb24cfcf73ab2eb6",
+        "patch_required": False,
+    }),
     "1.6.1": MappingProxyType({
         "version": "1.6.1",
         "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.1-5833254750781440/linux-x64/cli_linux_x64.tar.gz",
@@ -245,6 +255,8 @@ def resolve_payload_agy_policy(
             proto_caps.get("native_office_documents_min_agy_version"),
             manifest.get("native_media_options_min_agy_version"),
             proto_caps.get("native_media_options_min_agy_version"),
+            manifest.get("native_heic_images_min_agy_version"),
+            proto_caps.get("native_heic_images_min_agy_version"),
         ):
             if isinstance(raw_pref, str) and parse_agy_semver(raw_pref) is not None:
                 cleaned = raw_pref.strip()
