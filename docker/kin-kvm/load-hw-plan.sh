@@ -134,6 +134,21 @@ has_cpuid_tuple = family.isdigit() and model.isdigit() and stepping.isdigit()
 raw_model_id = hardware.get("cpu_model_id") or hardware.get("cpu_brand") or ""
 escaped_model_id = sanitize_model_id(raw_model_id)
 
+# A Mac target (identity.json target_guest_os, or a macos_persona.json beside it) runs a
+# Linux guest kernel on this x86_64 host: keep the host CPU vendor under KVM acceleration so
+# Apple Silicon or cross-vendor Intel Macs still boot cleanly, while Intel Macs on Intel hosts
+# keep their exact model-id.
+mac_target = str(identity.get("target_guest_os") or "").strip().lower() == "macos" or (
+    source.parent / "macos_persona.json"
+).is_file()
+if mac_target and accel != "tcg":
+    host_cpu = detect_host_vendor()
+    if host_cpu and raw_model_id and norm_vendor(raw_model_id) != host_cpu:
+        not_applied.append("macos_cpu_model")
+        raw_model_id = ""
+        escaped_model_id = ""
+        has_cpuid_tuple = False
+
 profile_vendor = norm_vendor(hardware.get("cpu_vendor") or hardware.get("cpuid_vendor"))
 if not profile_vendor and raw_model_id:
     profile_vendor = norm_vendor(raw_model_id)
@@ -394,14 +409,33 @@ PY
 import sys
 from pathlib import Path
 # Re-emit already-validated tokens as NUL-delimited stream without bash subshell NUL stripping.
-lines = [line.strip() for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if line.strip()]
+# When a validated sibling smbios-type3.bin exists (22+ byte DMTF DSP0134 Type 3 binary carrying
+# exact chassis_type byte), substitute `-smbios type=3,...` with `-smbios file=<abs>/smbios-type3.bin`.
+args_path = Path(sys.argv[1]).resolve()
+type3_bin = args_path.parent / "smbios-type3.bin"
+type3_file_arg = ""
+if type3_bin.is_file() and not type3_bin.is_symlink():
+    raw = type3_bin.read_bytes()
+    if 22 <= len(raw) <= 4096 and raw[0] == 3 and raw[1] >= 0x15 and raw.endswith(b"\x00\x00"):
+        path_str = str(type3_bin)
+        if not any(ord(c) < 32 or ord(c) == 127 for c in path_str):
+            type3_file_arg = "file=" + path_str.replace(",", ",,")
+
+lines = [line.strip() for line in args_path.read_text(encoding="utf-8").splitlines() if line.strip()]
 out = []
+replaced_type3 = False
 i = 0
 while i < len(lines):
     flag = lines[i]
     val = lines[i + 1]
-    out.extend([flag, val.lower() if flag == "-uuid" else val])
+    if flag == "-smbios" and type3_file_arg and (val == "type=3" or val.startswith("type=3,")):
+        out.extend(["-smbios", type3_file_arg])
+        replaced_type3 = True
+    else:
+        out.extend([flag, val.lower() if flag == "-uuid" else val])
     i += 2
+if type3_file_arg and not replaced_type3:
+    out.extend(["-smbios", type3_file_arg])
 sys.stdout.buffer.write(b"\0".join(s.encode("utf-8") for s in out) + b"\0")
 PY
   )

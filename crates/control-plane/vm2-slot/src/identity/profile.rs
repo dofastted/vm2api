@@ -2,7 +2,9 @@ use crate::env::SlotEnv;
 use crate::jscompat_local::json::{JsObject, JsValue, js_number_to_string, js_trim};
 use crate::machine_profile::{
     ProfileInput, SLOT_MACHINE_PROFILE_SCHEMA, compute_root_key, derive_slot_machine_profile,
-    hmac_hex, is_known_legacy_os_family, is_non_linux_home_path, to_posix_locale, valid_timezone,
+    hmac_hex, is_known_legacy_os_family, is_non_linux_home_path, normalize_os_family,
+    sanitize_official_package_managers, sanitize_official_runtimes, to_posix_locale,
+    valid_timezone,
 };
 
 use super::workstation::{STANDARD_LOCALE, is_device_id};
@@ -120,15 +122,38 @@ pub fn project_profile_to_vm_fingerprint(
         "terminal",
         "package_managers",
         "runtimes",
+        "boot_id",
+        "kernel_version",
     ] {
         put(&mut next, k, p(k));
     }
     next.set("hardware", hw);
-    next.remove("macos_persona");
-    let lk = p("linux_kernel")
-        .filter(|v| v.truthy())
-        .or(p("kernel_release"));
-    put(&mut next, "linux_kernel", lk);
+    let os_family = p("os_family")
+        .and_then(JsValue::as_str)
+        .map(normalize_os_family)
+        .unwrap_or("linux");
+    if os_family == "darwin" {
+        if let Some(mp) = p("macos_persona").filter(|v| is_object_like(Some(v))) {
+            next.set("macos_persona", mp.clone());
+        }
+        next.remove("linux_kernel");
+        next.remove("windows_current_build");
+    } else if os_family == "win32" {
+        next.remove("macos_persona");
+        next.remove("linux_kernel");
+        put(
+            &mut next,
+            "windows_current_build",
+            p("windows_current_build"),
+        );
+    } else {
+        next.remove("macos_persona");
+        next.remove("windows_current_build");
+        let lk = p("linux_kernel")
+            .filter(|v| v.truthy())
+            .or(p("kernel_release"));
+        put(&mut next, "linux_kernel", lk);
+    }
     if !prev.contains_key("username") {
         next.remove("username");
     }
@@ -198,16 +223,37 @@ pub fn is_complete_profile(profile: Option<&JsValue>) -> bool {
     let Some(p) = profile.filter(|v| is_object_like(Some(v))) else {
         return false;
     };
+    let os = p
+        .get("os_family")
+        .and_then(JsValue::as_str)
+        .map(normalize_os_family)
+        .unwrap_or("");
+    if os.is_empty() {
+        return false;
+    }
+    let home = p
+        .get("machine_home")
+        .and_then(JsValue::as_str)
+        .map(js_trim)
+        .unwrap_or("");
+    let home_ok = match os {
+        "darwin" => home.starts_with("/Users/"),
+        "win32" => {
+            let b = home.as_bytes();
+            b.len() >= 10 && b[0].is_ascii_alphabetic() && b[1] == b':'
+        }
+        _ => !home.is_empty() && !is_non_linux_home_path(home),
+    };
+    let stainless_ok = matches!(
+        (os, p.get("stainless_os").and_then(JsValue::as_str)),
+        ("darwin", Some("MacOS") | None)
+            | ("win32", Some("Windows") | None)
+            | ("linux", Some("Linux") | None)
+    );
     p.get("schema").and_then(JsValue::as_str) == Some(SLOT_MACHINE_PROFILE_SCHEMA)
-        && p.get("os_family").and_then(JsValue::as_str) == Some("linux")
-        && p.get("stainless_os")
-            .and_then(JsValue::as_str)
-            .is_none_or(|s| s == "Linux")
+        && stainless_ok
         && is_device_id(&string_or_empty(p.get("device_id")))
-        && matches!(p.get("machine_home"), Some(JsValue::String(s)) if !s.is_empty() && !is_non_linux_home_path(s))
-        && p.get("work_root")
-            .and_then(JsValue::as_str)
-            .is_none_or(|s| !is_non_linux_home_path(s))
+        && home_ok
         && str_of_len(p.get("tool_id_seed"), 64)
         && str_of_len(p.get("session_id_seed"), 64)
         && str_of_len(p.get("cwd_seed"), 64)
@@ -230,9 +276,8 @@ fn parse_int10(s: &str) -> f64 {
 }
 
 pub fn record_computer_os_family(vm: &JsObject) -> &'static str {
-    let chosen = |k: &str| {
-        crate::machine_spec::coerce_legacy_computer_os(vm.get(k).and_then(JsValue::as_str))
-    };
+    let chosen =
+        |k: &str| crate::machine_spec::normalize_computer_os(vm.get(k).and_then(JsValue::as_str));
     chosen("target_computer_os")
         .or_else(|| chosen("computer_os"))
         .map(crate::machine_spec::computer_os_family)
@@ -241,42 +286,28 @@ pub fn record_computer_os_family(vm: &JsObject) -> &'static str {
 
 fn coerce_legacy_vm_os_fields(vm: &mut JsObject) -> bool {
     let mut changed = false;
-    if vm
-        .get("machine_profile_mode")
-        .and_then(JsValue::as_str)
-        .is_some_and(|m| js_trim(m).eq_ignore_ascii_case("3os"))
-    {
-        vm.set("machine_profile_mode", "linux");
-        changed = true;
-    }
     for k in ["computer_os", "target_computer_os"] {
-        if let Some(raw) = vm.get(k).and_then(JsValue::as_str) {
-            if raw != "linux" && crate::machine_spec::coerce_legacy_computer_os(Some(raw)).is_some()
-            {
-                vm.set(k, "linux");
-                changed = true;
+        if let Some(raw) = vm.get(k).and_then(JsValue::as_str).map(str::to_owned) {
+            if let Some(canon) = crate::machine_spec::normalize_computer_os(Some(&raw)) {
+                if raw != canon {
+                    vm.set(k, canon);
+                    changed = true;
+                }
             }
         }
     }
-    if let Some(JsValue::Object(fp)) = vm.get_mut("fingerprint") {
-        if fp.remove("macos_persona").is_some() {
-            changed = true;
-        }
-        if fp
-            .get("os_family")
-            .and_then(JsValue::as_str)
-            .is_some_and(|f| f != "linux")
-        {
-            fp.set("os_family", "linux");
-            changed = true;
-        }
-        if fp
-            .get("machine_home")
-            .and_then(JsValue::as_str)
-            .is_some_and(is_non_linux_home_path)
-        {
-            fp.remove("machine_home");
-            changed = true;
+    let slot_family = record_computer_os_family(vm);
+    if slot_family != "darwin" {
+        if let Some(JsValue::Object(fp)) = vm.get_mut("fingerprint") {
+            let fp_os = fp
+                .get("os_family")
+                .and_then(JsValue::as_str)
+                .map(normalize_os_family)
+                .unwrap_or("");
+            if !slot_family.is_empty() && fp_os != "darwin" && fp.remove("macos_persona").is_some()
+            {
+                changed = true;
+            }
         }
     }
     changed
@@ -408,14 +439,33 @@ pub fn ensure_vm_slot_machine_profile(
         && !ex_ephemeral
         && has_real_account
         && ex("account_key").and_then(JsValue::as_str) != Some(account_key.as_str());
+    let desired_os = {
+        let rec = record_computer_os_family(vm);
+        if !rec.is_empty() {
+            rec.to_string()
+        } else {
+            let ex_os = normalize_os_family(&string_or_empty(ex("os_family")));
+            if !ex_os.is_empty() {
+                ex_os.to_string()
+            } else {
+                "linux".to_string()
+            }
+        }
+    };
+    let desired_arch = js_trim(&string_or_empty(nullish(&[
+        vm.get("computer_arch"),
+        ex("arch"),
+    ])))
+    .to_lowercase();
     let input = ProfileInput {
         account_uuid: hint_uuid,
         email: hint_email,
         reseed_nonce: next_nonce,
         fallback_seed,
         pepper: pepper.to_string(),
-        os_family: "linux".to_string(),
-        three_os: false,
+        os_family: desired_os.clone(),
+        arch: desired_arch,
+        three_os: true,
         timezone_hint: string_or_empty(nullish(&[
             h("timezoneHint"),
             h("timezone"),
@@ -426,41 +476,47 @@ pub fn ensure_vm_slot_machine_profile(
         observed_at: o("now").filter(|v| v.truthy()).map(JsValue::to_js_string),
     };
     let mut profile = derive_slot_machine_profile(&input);
-    let coercing_legacy_non_linux = ex_obj
-        && !force
-        && !account_changed
-        && (!has_real_account || !ex_ephemeral)
-        && (ex("os_family")
-            .and_then(JsValue::as_str)
-            .is_some_and(|f| f != "linux")
-            || ex("machine_home")
-                .and_then(JsValue::as_str)
-                .is_some_and(is_non_linux_home_path));
-    if coercing_legacy_non_linux {
-        for k in [
-            "device_id",
-            "machine_id",
-            "cwd_seed",
-            "tool_id_seed",
-            "session_id_seed",
-        ] {
-            let val = string_or_empty(ex(k)).to_lowercase();
-            if is_device_id(&val) {
-                profile.set(k, val);
-            }
-        }
-        if !has_real_account {
-            let ak = string_or_empty(ex("account_key")).to_lowercase();
-            if is_device_id(&ak) {
-                profile.set("account_key", ak);
-            }
-        }
-        if let Some(JsValue::Object(ex_git)) = ex("git_persona") {
-            let seed = string_or_empty(ex_git.get("feistel_seed")).to_lowercase();
-            if is_device_id(&seed) {
-                if let Some(JsValue::Object(g)) = profile.get_mut("git_persona") {
-                    g.set("feistel_seed", seed);
+    // Avoid post-login machine swap: when an existing slot already has a complete computer
+    // identity and logs into an account (ephemeral -> bound, or account change) without
+    // forceReseed, keep the slot's existing computer OS/hardware/hostname/username/home/kernel
+    // and only update the account-bound cryptographic seeds!
+    if complete && !force {
+        if let Some(JsValue::Object(prev)) = &existing {
+            let prev_os = normalize_os_family(&string_or_empty(prev.get("os_family")));
+            if prev_os == desired_os {
+                let mut kept = prev.clone();
+                for k in [
+                    "ephemeral",
+                    "account_key",
+                    "reseed_nonce",
+                    "device_id",
+                    "machine_id",
+                    "cwd_seed",
+                    "tool_id_seed",
+                    "session_id_seed",
+                ] {
+                    if let Some(v) = profile.get(k) {
+                        kept.set(k, v.clone());
+                    }
                 }
+                if let Some(JsValue::Object(new_git)) = profile.get("git_persona") {
+                    let mut g = match kept.get("git_persona") {
+                        Some(JsValue::Object(old_g)) => old_g.clone(),
+                        _ => new_git.clone(),
+                    };
+                    if let Some(seed) = new_git.get("feistel_seed") {
+                        g.set("feistel_seed", seed.clone());
+                    }
+                    kept.set("git_persona", g);
+                }
+                let tz = valid_timezone(&string_or_empty(nullish(&[
+                    h("timezoneHint"),
+                    h("timezone"),
+                ])));
+                if !tz.is_empty() {
+                    kept.set("timezone", tz);
+                }
+                profile = kept;
             }
         }
     }
@@ -641,54 +697,9 @@ pub fn restore_slot_machine_profile(
             hmac_hex(&root, label)
         }
     };
-    let needs_linux_coerce = raw_os != "linux"
-        || is_non_linux_home_path(&home)
-        || cloned
-            .get("work_root")
-            .and_then(JsValue::as_str)
-            .is_some_and(is_non_linux_home_path)
-        || cloned
-            .get("claude_config_dir")
-            .and_then(JsValue::as_str)
-            .is_some_and(is_non_linux_home_path);
-    if needs_linux_coerce {
-        let mut out = derive_slot_machine_profile(&ProfileInput {
-            account_uuid,
-            email,
-            reseed_nonce: nonce.clone(),
-            fallback_seed: fallback,
-            pepper: pepper.to_string(),
-            os_family: "linux".to_string(),
-            three_os: false,
-            timezone_hint: tz.clone(),
-            locale: locale.clone(),
-            observed_at: o("now").filter(|v| v.truthy()).map(JsValue::to_js_string),
-        });
-        out.set("schema", SLOT_MACHINE_PROFILE_SCHEMA);
-        out.set("ephemeral", ephemeral);
-        out.set("account_key", account_key);
-        out.set("reseed_nonce", nonce);
-        out.set("device_id", device_id.as_str());
-        out.set("machine_id", pick(&mid, "machine-id-v1"));
-        out.set("timezone", tz);
-        out.set("locale", locale);
-        out.set("cwd_seed", pick(&cwd, "cwd-mapper-seed-v1"));
-        out.set("tool_id_seed", pick(&tool, "tool-id-feistel-seed-v1"));
-        out.set("session_id_seed", pick(&sess, "session-id-seed-v1"));
-        let mut g = match out.get("git_persona") {
-            Some(JsValue::Object(base)) => base.clone(),
-            _ => JsObject::new(),
-        };
-        for gk in ["name", "email", "handle"] {
-            if let Some(JsValue::String(v)) = prev_git.get(gk) {
-                if !js_trim(v).is_empty() {
-                    g.set(gk, js_trim(v));
-                }
-            }
-        }
-        g.set("feistel_seed", pick(&git, "git-commit-feistel-seed-v1"));
-        out.set("git_persona", g);
-        return Some(out);
+    let os_family = normalize_os_family(&raw_os);
+    if os_family.is_empty() {
+        return None;
     }
     let or_default = |k: &str, d: &str| -> JsValue {
         cloned
@@ -697,19 +708,24 @@ pub fn restore_slot_machine_profile(
             .cloned()
             .unwrap_or_else(|| JsValue::from(d))
     };
-    let claude_dir = or_default("claude_config_dir", &format!("{home}/.claude"));
-    let work_root = or_default("work_root", &format!("{home}/work"));
+    let (platform, platform_raw, deploy, stainless_os, path_sep) = match os_family {
+        "darwin" => ("macos", "darwin", "unknown-darwin", "MacOS", "/"),
+        "win32" => ("windows", "win32", "unknown-win32", "Windows", "\\"),
+        _ => ("linux", "linux", "unknown-linux", "Linux", "/"),
+    };
+    let claude_dir = or_default("claude_config_dir", &format!("{home}{path_sep}.claude"));
+    let work_root = or_default("work_root", &format!("{home}{path_sep}work"));
     let mut out = cloned;
     out.set("schema", SLOT_MACHINE_PROFILE_SCHEMA);
     out.set("ephemeral", ephemeral);
     out.set("account_key", account_key);
     out.set("reseed_nonce", nonce);
-    out.set("os_family", "linux");
-    out.set("platform", "linux");
-    out.set("platform_raw", "linux");
-    out.set("deployment_environment", "unknown-linux");
-    out.set("stainless_os", "Linux");
-    out.set("path_sep", "/");
+    out.set("os_family", os_family);
+    out.set("platform", platform);
+    out.set("platform_raw", platform_raw);
+    out.set("deployment_environment", deploy);
+    out.set("stainless_os", stainless_os);
+    out.set("path_sep", path_sep);
     out.set("machine_home", home.as_str());
     out.set("claude_config_dir", claude_dir);
     out.set("work_root", work_root);
@@ -720,6 +736,25 @@ pub fn restore_slot_machine_profile(
     out.set("cwd_seed", pick(&cwd, "cwd-mapper-seed-v1"));
     out.set("tool_id_seed", pick(&tool, "tool-id-feistel-seed-v1"));
     out.set("session_id_seed", pick(&sess, "session-id-seed-v1"));
+    if let Some(pm) = out
+        .get("package_managers")
+        .and_then(JsValue::as_str)
+        .map(str::to_owned)
+    {
+        out.set("package_managers", sanitize_official_package_managers(&pm));
+    }
+    if let Some(rt) = out
+        .get("runtimes")
+        .and_then(JsValue::as_str)
+        .map(str::to_owned)
+    {
+        out.set("runtimes", sanitize_official_runtimes(&rt));
+    }
+    if os_family != "linux" {
+        out.remove("linux_distro_id");
+        out.remove("linux_distro_version");
+        out.remove("linux_kernel");
+    }
     let mut g = prev_git;
     g.set("feistel_seed", pick(&git, "git-commit-feistel-seed-v1"));
     out.set("git_persona", g);

@@ -72,17 +72,20 @@ fn clear_record(record: &mut JsObject, now: i64) {
             || record.get("machine_profile_opt_in") == Some(&JsValue::Bool(true))
             || record.get("machine_profile_mode") == Some(&JsValue::from("3os"));
         record.remove("machine_profile");
-        if record.get("machine_profile_mode") == Some(&JsValue::from("3os")) {
-            record.set("machine_profile_mode", "linux");
-        }
         record.remove("subscription_expires_at");
         record.remove("subscription_expires_account");
         if had_mp {
             record.set("machine_profile_opt_in", true);
+            let is_macos = vm2_slot::identity::computer::slot_computer_os(
+                &JsValue::Object(record.clone()),
+                None,
+            ) == "macos";
             if let Some(JsValue::Object(fp)) = record.get_mut("fingerprint") {
                 fp.remove("device_id");
                 fp.remove("os_family");
-                fp.remove("macos_persona");
+                if !is_macos {
+                    fp.remove("macos_persona");
+                }
             }
         }
     }

@@ -858,8 +858,10 @@ export type VmRoutingSmbios = {
 
 export type VmDefaultPlatform = 'anthropic' | 'openai'
 export type VmDefaultDataplane = 'wrap' | 'crag'
-/** 3-OS 模拟已下线，槽位计算机系统统一为 Linux。 */
-export type ComputerOsOption = 'linux'
+/** 槽位计算机模拟系统（支持 Linux / macOS / Windows，或 auto）。 */
+export type ComputerOsOption = 'linux' | 'macos' | 'windows' | 'auto'
+/** macOS 架构偏好：随机（Intel x64 / Apple Silicon）、Apple Silicon 或 Intel x64。 */
+export type ComputerArchOption = 'any' | 'arm64' | 'x64'
 
 export type VmRoutingConfig = {
   default_platform: VmDefaultPlatform

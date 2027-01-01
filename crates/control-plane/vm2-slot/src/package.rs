@@ -1283,7 +1283,6 @@ pub fn export_vm_package(
                 .and_then(|v| v.as_object().cloned())
                 .map(|mut f| {
                     f.remove("vm_id");
-                    f.remove("macos_persona");
                     f
                 }),
             _ => None,
@@ -1525,6 +1524,14 @@ fn build_vm_package_full(
             {
                 sec.set(k, os);
             }
+        }
+        if let Some(arch) = vm
+            .get("computer_arch")
+            .and_then(JsValue::as_str)
+            .map(|s| js_trim(s).to_lowercase())
+            .filter(|a| matches!(a.as_str(), "any" | "arm64" | "x64"))
+        {
+            sec.set("computer_arch", arch);
         }
     }
     sec.set(

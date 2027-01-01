@@ -80,10 +80,13 @@ const PACKAGE_SECRET_KEYS: &[&str] = &[
 
 const VM_CREATE_ALLOWED: &[&str] = &[
     "computer_os",
+    "computer_arch",
     "computer_source",
     "computer_db_id",
     "computer_spec_id",
     "node_id",
+    "machine_profile_mode",
+    "enable_3os",
     "machine_profile_opt_in",
     "proxy_cli_enabled",
     "desktop",
@@ -3607,14 +3610,14 @@ impl IntegrationRuntime {
                         Some(BodySanitizer::VmCreate) => {
                             let mut picked = pick_allowed(&parsed, VM_CREATE_ALLOWED, extra);
                             if let Some(obj) = picked.as_object_mut() {
-                                if let Some(coerced) = obj
+                                if let Some(norm) = obj
                                     .get("computer_os")
                                     .and_then(Value::as_str)
                                     .and_then(|s| {
-                                        vm2_slot::machine_spec::coerce_legacy_computer_os(Some(s))
+                                        vm2_slot::machine_spec::normalize_computer_os(Some(s))
                                     })
                                 {
-                                    obj.insert("computer_os".into(), Value::String(coerced.into()));
+                                    obj.insert("computer_os".into(), Value::String(norm.into()));
                                 }
                             }
                             picked

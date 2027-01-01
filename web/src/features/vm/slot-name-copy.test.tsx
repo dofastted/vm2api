@@ -53,7 +53,7 @@ const draft = {
 }
 
 describe('slot name wording', () => {
-  it('offers the computer source selector on Claude slots, defaulting to builtin', () => {
+  it('offers the computer source selector on Claude slots with 3-OS alignment', () => {
     const html = renderToStaticMarkup(
       <CreateVmForm
         draft={
@@ -61,23 +61,25 @@ describe('slot name wording', () => {
             ...draft,
             computerSource: 'user_db',
             computerOs: 'linux',
+            setComputerOs: () => {},
             computerDatabase: {
               id: 'shared',
               name: '共享真机数据库',
               entries: 3,
-              kinds: ['pc'],
-              distribution: { macos: 0, pc: 3 },
+              kinds: ['linux'],
+              distribution: { linux: 3, macos: 0, windows: 0, pc: 3 },
             },
-            computerSourceBlocked: '共享真机数据库还没有 Linux（PC）机型模板',
+            computerSourceBlocked:
+              '共享真机数据库还没有 Linux 模板，请先到「规格」页导入',
           } as never
         }
         variant='dialog'
       />
     )
-    expect(html).toContain('规格来源')
-    expect(html).toContain('共享真机数据库：PC（Linux）3 条')
-    expect(html).toContain('共享真机数据库还没有 Linux（PC）机型模板')
-    expect(html).toContain('管理共享规格')
+    expect(html).toContain('模拟计算机环境与特征来源')
+    expect(html).toContain('用户共享真机库：Linux (PC) 3 条')
+    expect(html).toContain('共享真机数据库还没有 Linux 模板')
+    expect(html).toContain('管理共享规格与真机库')
   })
 
   it('keeps the display-name explanation visible', () => {

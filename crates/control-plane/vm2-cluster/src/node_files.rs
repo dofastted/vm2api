@@ -962,7 +962,70 @@ pub async fn migrate_claude_dir(
 }
 
 const MAX_FILE_BYTES: u64 = 64 * 1024;
-const MAX_FILES: usize = 128;
+const MAX_FILES: usize = 256;
+
+const DMI_SECRET_NAMES: [&str; 4] = [
+    "product_uuid",
+    "product_serial",
+    "board_serial",
+    "chassis_serial",
+];
+
+fn remote_computer_file_mode(rel: &str) -> u32 {
+    if let Some(name) = rel
+        .strip_prefix("dmi/id/")
+        .or_else(|| rel.strip_prefix("system/dmi/id/"))
+    {
+        if DMI_SECRET_NAMES.contains(&name) {
+            return 0o400;
+        }
+    }
+    if rel.starts_with("persona/usr/local/bin/")
+        || rel.starts_with("persona/bin/")
+        || rel.starts_with("persona/sbin/")
+    {
+        return 0o755;
+    }
+    0o644
+}
+
+fn collect_recursive_regular(
+    root: &Path,
+    prefix: &str,
+    out: &mut Vec<(String, Vec<u8>)>,
+    max_total: usize,
+) {
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    for name in sorted_names(root).unwrap_or_default() {
+        if out.len() >= max_total || name.is_empty() || name.starts_with('.') {
+            continue;
+        }
+        let child = root.join(&name);
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let Ok(cm) = std::fs::symlink_metadata(&child) else {
+            continue;
+        };
+        if cm.file_type().is_symlink() {
+            continue;
+        }
+        if cm.is_dir() {
+            collect_recursive_regular(&child, &rel, out, max_total);
+        } else if cm.is_file() && cm.len() <= MAX_FILE_BYTES {
+            if let Ok(b) = std::fs::read(&child) {
+                out.push((rel, b));
+            }
+        }
+    }
+}
 
 fn regular_file(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE_BYTES)
@@ -1046,6 +1109,35 @@ pub fn local_computer_files(fingerprint_dir: &Path) -> Option<Vec<(String, Vec<u
             std::fs::read(system.join("etc").join(&name)).ok()?,
         ));
     }
+    let proc_dir = system.join("proc");
+    if std::fs::symlink_metadata(&proc_dir).is_ok_and(|m| m.is_dir()) {
+        for n in sorted_names(&proc_dir).unwrap_or_default() {
+            let f = proc_dir.join(&n);
+            if regular_file(&f) {
+                if let Ok(b) = std::fs::read(&f) {
+                    out.push((format!("proc/{n}"), b));
+                }
+            }
+        }
+    }
+    for top in [
+        "slot-machine-profile.json",
+        "macos_persona.json",
+        "SystemVersion.plist",
+    ] {
+        let f = fingerprint_dir.join(top);
+        if regular_file(&f) {
+            if let Ok(b) = std::fs::read(&f) {
+                out.push((top.to_string(), b));
+            }
+        }
+    }
+    collect_recursive_regular(
+        &fingerprint_dir.join("persona"),
+        "persona",
+        &mut out,
+        MAX_FILES,
+    );
     out.extend(local_managed_settings_files(fingerprint_dir));
     (out.len() <= MAX_FILES).then_some(out)
 }
@@ -1067,21 +1159,37 @@ pub async fn push_cluster_computer(
     let root = format!("{remote_dir}/computer");
     let ms = crate::node_spec::MANAGED_SETTINGS_D_REL;
     let has_managed = all.iter().any(|(r, _)| r.starts_with(&format!("{ms}/")));
-    let mut dirs = vec![
+    let mut dirs_set: BTreeSet<String> = [
         root.clone(),
         format!("{root}/etc"),
         format!("{root}/dmi"),
         format!("{root}/dmi/id"),
         format!("{root}/hardware"),
-    ];
+    ]
+    .into_iter()
+    .collect();
     if has_managed {
-        dirs.push(format!("{root}/Library/Application Support/ClaudeCode"));
-        dirs.push(format!("{root}/{ms}"));
+        dirs_set.insert(format!("{root}/Library/Application Support/ClaudeCode"));
+        dirs_set.insert(format!("{root}/{ms}"));
     }
     if has_rt {
-        dirs.push(format!("{root}/runtime-etc"));
+        dirs_set.insert(format!("{root}/runtime-etc"));
     }
-    let q = dirs
+    for (rel, _) in &all {
+        if let Some(parent) = Path::new(rel).parent() {
+            let mut cur = String::new();
+            for comp in parent.components() {
+                if let std::path::Component::Normal(seg) = comp {
+                    if !cur.is_empty() {
+                        cur.push('/');
+                    }
+                    cur.push_str(&seg.to_string_lossy());
+                    dirs_set.insert(format!("{root}/{cur}"));
+                }
+            }
+        }
+    }
+    let q = dirs_set
         .iter()
         .map(|d| shell_quote(d))
         .collect::<Vec<_>>()
@@ -1092,9 +1200,10 @@ pub async fn push_cluster_computer(
     run_remote(
         s,
         &format!(
-            "rm -rf {} {} {} {} && umask 022 && mkdir -p {q} && chmod 755 {q}{chown}",
+            "rm -rf {} {} {} {} {} && umask 022 && mkdir -p {q} && chmod 755 {q}{chown}",
             shell_quote(&format!("{root}/dmi/id")),
             shell_quote(&format!("{root}/hardware")),
+            shell_quote(&format!("{root}/persona")),
             shell_quote(&format!("{root}/{ms}")),
             shell_quote(&format!("{root}/runtime-etc")),
         ),
@@ -1109,7 +1218,7 @@ pub async fn push_cluster_computer(
             rng,
             &format!("{root}/{rel}"),
             data,
-            0o644,
+            remote_computer_file_mode(rel),
             owner,
             None,
         )
@@ -1120,7 +1229,16 @@ pub async fn push_cluster_computer(
 
 pub fn local_kvm_fingerprint_files(fingerprint_dir: &Path) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
-    for name in ["hardware.json", "qemu-smbios.args", "identity.json"] {
+    for name in [
+        "hardware.json",
+        "qemu-smbios.args",
+        "smbios-type3.bin",
+        "identity.json",
+        "slot-machine-profile.json",
+        "slot-hardware-manifest.json",
+        "macos_persona.json",
+        "SystemVersion.plist",
+    ] {
         let p = fingerprint_dir.join(name);
         if regular_file(&p) {
             if let Ok(b) = std::fs::read(&p) {
@@ -1129,7 +1247,7 @@ pub fn local_kvm_fingerprint_files(fingerprint_dir: &Path) -> Vec<(String, Vec<u
         }
     }
     let system_etc = fingerprint_dir.join("system").join("etc");
-    for name in ["os-release", "timezone", "localtime"] {
+    for name in ["os-release", "debian_version", "timezone", "localtime"] {
         let p = system_etc.join(name);
         if regular_file(&p) {
             if let Ok(b) = std::fs::read(&p) {
@@ -1137,6 +1255,29 @@ pub fn local_kvm_fingerprint_files(fingerprint_dir: &Path) -> Vec<(String, Vec<u
             }
         }
     }
+    let proc_dir = fingerprint_dir.join("system").join("proc");
+    for name in ["boot_id", "cpuinfo", "meminfo"] {
+        let p = proc_dir.join(name);
+        if regular_file(&p) {
+            if let Ok(b) = std::fs::read(&p) {
+                out.push((format!("system/proc/{name}"), b));
+            }
+        }
+    }
+    collect_recursive_regular(
+        &fingerprint_dir.join("system").join("dmi"),
+        "system/dmi",
+        &mut out,
+        MAX_FILES,
+    );
+    collect_recursive_regular(
+        &fingerprint_dir.join("system").join("hardware"),
+        "system/hardware",
+        &mut out,
+        MAX_FILES,
+    );
+    collect_recursive_regular(&fingerprint_dir.join("dmi"), "dmi", &mut out, MAX_FILES);
+    collect_recursive_regular(&fingerprint_dir.join("proc"), "proc", &mut out, MAX_FILES);
     let preset_dir = system_etc.join("claude-code").join("managed-settings.d");
     if let Some(names) = sorted_names(&preset_dir) {
         for name in names {
@@ -1154,6 +1295,12 @@ pub fn local_kvm_fingerprint_files(fingerprint_dir: &Path) -> Vec<(String, Vec<u
             }
         }
     }
+    collect_recursive_regular(
+        &fingerprint_dir.join("persona"),
+        "persona",
+        &mut out,
+        MAX_FILES,
+    );
     if out.len() > MAX_FILES {
         out.truncate(MAX_FILES);
     }
@@ -1171,20 +1318,22 @@ pub async fn push_cluster_kvm_fingerprint(
         return Ok(false);
     }
     let root = format!("{remote_dir}/kvm/fingerprint");
-    let mut dirs = vec![root.clone()];
-    let has_etc = files.iter().any(|(r, _)| r.starts_with("system/etc/"));
-    let has_preset = files
-        .iter()
-        .any(|(r, _)| r.starts_with("system/etc/claude-code/managed-settings.d/"));
-    if has_etc || has_preset {
-        dirs.push(format!("{root}/system"));
-        dirs.push(format!("{root}/system/etc"));
+    let mut dirs_set: BTreeSet<String> = [root.clone()].into_iter().collect();
+    for (rel, _) in &files {
+        if let Some(parent) = Path::new(rel).parent() {
+            let mut cur = String::new();
+            for comp in parent.components() {
+                if let std::path::Component::Normal(seg) = comp {
+                    if !cur.is_empty() {
+                        cur.push('/');
+                    }
+                    cur.push_str(&seg.to_string_lossy());
+                    dirs_set.insert(format!("{root}/{cur}"));
+                }
+            }
+        }
     }
-    if has_preset {
-        dirs.push(format!("{root}/system/etc/claude-code"));
-        dirs.push(format!("{root}/system/etc/claude-code/managed-settings.d"));
-    }
-    let q = dirs
+    let q = dirs_set
         .iter()
         .map(|d| shell_quote(d))
         .collect::<Vec<_>>()
@@ -1206,7 +1355,7 @@ pub async fn push_cluster_kvm_fingerprint(
             rng,
             &format!("{root}/{rel}"),
             data,
-            0o644,
+            remote_computer_file_mode(rel),
             owner,
             None,
         )
@@ -1781,6 +1930,79 @@ mod kvm_fp_tests {
                 "Round 12 P1-3: failed marker write must NOT cache {cache_key}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_kvm_fingerprint_files_preserves_persona_exec_and_dmi_secret_modes() {
+        let root =
+            std::env::temp_dir().join(format!("vm2-cluster-fp-modes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let fp = root.join("vms/vm-mode/kvm/fingerprint");
+        std::fs::create_dir_all(fp.join("system/dmi/id")).unwrap();
+        std::fs::create_dir_all(fp.join("system/hardware")).unwrap();
+        std::fs::create_dir_all(fp.join("system/proc")).unwrap();
+        std::fs::create_dir_all(fp.join("system/etc")).unwrap();
+        std::fs::create_dir_all(fp.join("persona/usr/local/bin")).unwrap();
+        std::fs::create_dir_all(fp.join("persona/usr/local/lib/kin-persona")).unwrap();
+        std::fs::write(
+            fp.join("system/dmi/id/product_uuid"),
+            "11111111-2222-3333-4444-555555555555\n",
+        )
+        .unwrap();
+        std::fs::write(fp.join("system/dmi/id/chassis_type"), "3\n").unwrap();
+        std::fs::write(fp.join("system/hardware/cpu_brand"), "Intel Core\n").unwrap();
+        std::fs::write(fp.join("system/proc/cpuinfo"), "processor\t: 0\n").unwrap();
+        std::fs::write(fp.join("system/etc/debian_version"), "12.9\n").unwrap();
+        std::fs::write(fp.join("smbios-type3.bin"), b"\x03\x15\x00\x03").unwrap();
+        std::fs::write(fp.join("slot-machine-profile.json"), "{}\n").unwrap();
+        std::fs::write(fp.join("macos_persona.json"), "{}\n").unwrap();
+        std::fs::write(fp.join("persona/usr/local/bin/ioreg"), "#!/bin/sh\n").unwrap();
+        std::fs::write(
+            fp.join("persona/usr/local/lib/kin-persona/helper.py"),
+            "# py\n",
+        )
+        .unwrap();
+
+        let files = local_kvm_fingerprint_files(&fp);
+        let has = |rel: &str| files.iter().any(|(r, _)| r == rel);
+        for rel in [
+            "system/dmi/id/product_uuid",
+            "system/dmi/id/chassis_type",
+            "system/hardware/cpu_brand",
+            "system/proc/cpuinfo",
+            "system/etc/debian_version",
+            "smbios-type3.bin",
+            "slot-machine-profile.json",
+            "macos_persona.json",
+            "persona/usr/local/bin/ioreg",
+            "persona/usr/local/lib/kin-persona/helper.py",
+        ] {
+            assert!(has(rel), "missing collected file {rel}");
+        }
+        assert_eq!(
+            remote_computer_file_mode("system/dmi/id/product_uuid"),
+            0o400
+        );
+        assert_eq!(
+            remote_computer_file_mode("system/dmi/id/chassis_type"),
+            0o644
+        );
+        assert_eq!(remote_computer_file_mode("dmi/id/product_uuid"), 0o400);
+        assert_eq!(remote_computer_file_mode("system/proc/cpuinfo"), 0o644);
+        assert_eq!(
+            remote_computer_file_mode("system/etc/debian_version"),
+            0o644
+        );
+        assert_eq!(
+            remote_computer_file_mode("persona/usr/local/bin/ioreg"),
+            0o755
+        );
+        assert_eq!(
+            remote_computer_file_mode("persona/usr/local/lib/kin-persona/helper.py"),
+            0o644
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
