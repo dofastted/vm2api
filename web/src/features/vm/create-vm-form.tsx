@@ -647,6 +647,13 @@ export function SpecSheet({
   )
 }
 
+function computerSourceName(d: CreateVmDraft) {
+  return d.computerSource === 'custom_spec'
+    ? d.customSpecs.find((spec) => spec.id === d.computerSpecId)?.name ||
+        '请选择自定义规格'
+    : COMPUTER_SOURCE_OPTIONS.find(([key]) => key === d.computerSource)?.[1]
+}
+
 export function draftSpecRows(d: CreateVmDraft): SpecRow[] {
   const isHostCodex = d.platform === 'openai' && d.runtimeType === 'host'
   const node =
@@ -683,7 +690,10 @@ export function draftSpecRows(d: CreateVmDraft): SpecRow[] {
       ),
     },
     ...(d.platform === 'anthropic'
-      ? [{ label: '推理内核', value: DATAPLANE_LABEL[d.dataplane] }]
+      ? [
+          { label: '推理内核', value: DATAPLANE_LABEL[d.dataplane] },
+          { label: '机器来源', value: computerSourceName(d) },
+        ]
       : []),
     {
       label: '形态',
@@ -848,13 +858,7 @@ export function CreateVmForm({
       {variant === 'flow' && d.platform === 'anthropic' ? (
         <div className='flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/30 px-3 py-2 text-sm'>
           <span className='min-w-0 wrap-anywhere'>
-            本次新建 ·{' '}
-            {d.computerSource === 'custom_spec'
-              ? d.customSpecs.find((spec) => spec.id === d.computerSpecId)
-                  ?.name || '请选择自定义规格'
-              : COMPUTER_SOURCE_OPTIONS.find(
-                  ([key]) => key === d.computerSource
-                )?.[1]}
+            本次新建 · {computerSourceName(d)}
           </span>
           <Button
             variant='outline'

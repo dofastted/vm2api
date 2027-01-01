@@ -71,6 +71,7 @@ import {
   WsTerminal,
 } from '@/components/ws-terminal-lazy'
 import type { SupplierTag } from '@/features/afo/types'
+import { usePendingLogin } from '@/features/auth/pending-login'
 import { GeminiRedeemDialog } from '@/features/billing/gemini-redeem-dialog'
 import {
   buildNodePoolsIndex,
@@ -1715,12 +1716,19 @@ export function GeminiLogin({
       : authUrl
         ? 2
         : 1
-  const loginStepLabels = [
-    '准备中',
-    '打开链接登录',
-    '粘贴回调链接或授权码',
-    '完成',
-  ]
+  const interrupted = !!connectionError || authWaitTimedOut || !canStart
+  usePendingLogin(
+    !loggedIn && !interrupted && (connected || !!authUrl || submitted)
+  )
+  const status = interrupted
+    ? '授权已暂停，请检查提示后重试。'
+    : submitted
+      ? '已回填授权码，正在等待登录完成。'
+      : loginStep === 3
+        ? '请粘贴回调链接或授权码。'
+        : authUrl
+          ? '请打开链接登录 Google 账号。'
+          : '正在准备 Google 授权链接…'
 
   if (onboarding) {
     return (
@@ -1743,26 +1751,14 @@ export function GeminiLogin({
 
   return (
     <div data-gemini-cli-login='' className='space-y-3'>
-      <ol
+      <p
+        role='status'
         aria-label='Google 授权进度'
         data-gemini-login-step={loginStep}
-        className='grid grid-cols-2 gap-2 text-xs sm:grid-cols-4'
+        className='text-sm font-medium'
       >
-        {loginStepLabels.map((label, index) => {
-          const step = index + 1
-          const active = step === loginStep
-          const complete = step < loginStep
-          return (
-            <li
-              key={label}
-              className={`rounded-md border px-2 py-1.5 ${active ? 'border-primary bg-primary/10 text-foreground' : complete ? 'border-border/80 text-muted-foreground' : 'border-border/50 text-muted-foreground'}`}
-              aria-current={active ? 'step' : undefined}
-            >
-              {step}. {label}
-            </li>
-          )
-        })}
-      </ol>
+        {status}
+      </p>
       {oauthBlockedReason ? (
         <p role='alert' className='text-xs text-destructive'>
           {oauthBlockedReason}
@@ -1777,7 +1773,7 @@ export function GeminiLogin({
       {authUrl ? (
         <div
           ref={linkPanel}
-          className='scroll-my-20 space-y-2 rounded-lg border border-primary/50 bg-primary/5 p-3'
+          className='scroll-my-20 space-y-2 rounded-lg border border-primary/50 bg-primary/5 p-3 max-sm:scroll-mt-52'
         >
           <div className='flex flex-wrap items-center justify-between gap-2'>
             <Label htmlFor={`gemini-auth-url-${environmentId}`}>
@@ -1893,10 +1889,6 @@ export function GeminiLogin({
         {codeError ? (
           <p role='alert' className='text-xs text-destructive'>
             {codeError}
-          </p>
-        ) : submitted && !loggedIn ? (
-          <p role='status' className='text-xs text-muted-foreground'>
-            已将授权码回填至 agy CLI 终端，正在等待凭据落地与环境同步…
           </p>
         ) : null}
       </form>

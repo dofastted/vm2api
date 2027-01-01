@@ -3,6 +3,7 @@ import { Link } from '@tanstack/react-router'
 import { ArrowRight } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { QueryGate } from '@/components/query-gate'
+import { VM_LOCALES } from '@/features/vm/create-options'
 import { normalizeVmConfig } from '@/features/vm/machine-spec'
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
 import { databaseCountForOs } from './custom-spec-model'
@@ -13,12 +14,15 @@ export function SpecImportChoices() {
     refetchOnMount: 'always',
   })
   const cfg = normalizeVmConfig(options.data?.vm)
+  const locale =
+    VM_LOCALES.find(([value]) => value === cfg.default_locale)?.[1] ??
+    cfg.default_locale
   const count = databaseCountForOs(options.data?.computer_database, 'linux')
   const choices = [
     {
       id: 'default',
       name: '已保存的默认设置',
-      detail: `${cfg.default_platform === 'openai' ? 'GPT · 宿主机' : `Claude · ${cfg.default_runtime === 'kvm' ? '虚拟机' : '容器'}`} · ${cfg.default_locale}`,
+      detail: `${cfg.default_platform === 'openai' ? 'GPT · 宿主机' : `Claude · ${cfg.default_runtime === 'kvm' ? '虚拟机' : '容器'}`} · ${locale}`,
     },
     ...(count
       ? [

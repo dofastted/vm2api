@@ -5,11 +5,13 @@ import {
   type UseMutationOptions,
   type useMutation as UseMutationFn,
 } from '@tanstack/react-query'
+import type { AccountImportAuthUrlResponse } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, onTestFinished, test, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
 import { ApiError } from '@/lib/api'
 import { setSession } from '@/lib/session'
+import * as loginGuard from '@/features/auth/pending-login'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import {
   GOOGLE_AI_PLAN_STATUS_KEY,
@@ -712,9 +714,10 @@ test('GeminiLogin exposes terminal OAuth instructions, backfill code form, and c
   expect(html).toContain('回填授权码')
   expect(html).toContain('Google 授权进度')
   expect(html).toContain('data-gemini-login-step="2"')
-  expect(html).toContain('aria-current="step"')
+  expect(html).not.toContain('aria-current="step"')
+  expect(html).toMatch(/role="status"[^>]*aria-label="Google 授权进度"/)
   expect(html).toContain('打开链接登录')
-  expect(html).toContain('粘贴回调链接或授权码')
+  expect(html).not.toContain('3. 粘贴回调链接或授权码')
   expect(html).toContain('使用此环境绑定代理的浏览器')
   expect(html).toContain('agy')
   expect(html).toContain('<details')
@@ -2071,6 +2074,114 @@ test('unifies geminiProxyOptions onto panel/proxies cache key and avoids 1.5s po
   ).toBe(GEMINI_NORMAL_POLL_MS)
 })
 
+test('Claude starts with the current account and proxy, keeping manual settings separate', async () => {
+  const { AccountImportFlow } = await import('./account-import-flow')
+  const client = new QueryClient()
+  client.setQueryData(['panel', 'proxies'], { proxies: [] })
+  const html = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <AccountImportFlow mode='claude' />
+    </QueryClientProvider>
+  )
+  expect(html).toContain('Claude 导入进度')
+  expect(html).toContain('代理和规格')
+  expect(html).toContain('粘贴添加代理')
+  expect(html).toContain('生成 Claude 授权链接')
+  expect(html).not.toContain('手动输入配置')
+  client.clear()
+})
+
+test('import guards only the active login and releases expired or failed attempts', async () => {
+  const { AccountImportFlow } = await import('./account-import-flow')
+  const { INITIAL_ACCOUNT_IMPORT_FORM } = await import('./account-import-model')
+  const client = new QueryClient()
+  const pending = vi.spyOn(loginGuard, 'usePendingLogin')
+  const render = (values: unknown[], node: ReactNode) => {
+    pending.mockClear()
+    geminiHarness.hooks = { values, cursor: 0 }
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>{node}</QueryClientProvider>
+    )
+    expect(pending).toHaveBeenCalledTimes(1)
+    return pending.mock.calls[0][0]
+  }
+  try {
+    const gemini = (
+      <GeminiLogin environmentId='gemini-one' oauthAvailable proxyReady />
+    )
+    const connected = ['', '', null, null, true]
+    expect(render(connected.slice(), gemini)).toBe(true)
+    expect(render(['https://example.test/login'], gemini)).toBe(true)
+    expect(render([...connected, false, false, false, true], gemini)).toBe(
+      false
+    )
+    expect(
+      render([...connected, false, false, false, false, 'failed'], gemini)
+    ).toBe(false)
+    expect(render([...connected, false, true], gemini)).toBe(false)
+    const claude = <AccountImportFlow mode='claude' />
+    const session: AccountImportAuthUrlResponse = {
+      auth_url: 'https://example.test/login',
+      platform: 'anthropic',
+      draft_scope_id: 'draft-example',
+      session_id: 'example',
+      expires_at: Date.now() + 60000,
+    }
+    const form = INITIAL_ACCOUNT_IMPORT_FORM
+    expect(render([form], claude)).toBe(false)
+    expect(render([form, session], claude)).toBe(true)
+    expect(
+      render(
+        [form, session],
+        <AccountImportFlow mode='claude' active={false} />
+      )
+    ).toBe(false)
+    const expired = { ...session, expires_at: Date.now() - 1 }
+    expect(render([form, expired], claude)).toBe(false)
+    const draft = { profile: {}, expires_at: Date.now() + 60000 }
+    expect(render([{ ...form, draft }, expired], claude)).toBe(true)
+    expect(
+      render([{ ...form, draft: { ...draft, expires_at: 1 } }, session], claude)
+    ).toBe(false)
+  } finally {
+    pending.mockRestore()
+    geminiHarness.hooks = null
+    client.clear()
+  }
+})
+
+test('ImportPage keeps the member entry limited to package and onboard for admin links', async () => {
+  const { ImportPage } = await import('./index')
+  const client = new QueryClient()
+  client.setQueryData(['panel', 'me'], { role: 'user' })
+  try {
+    for (const tab of [
+      undefined,
+      'claude',
+      'manual',
+      'account',
+      'codex',
+      'siwc',
+      'gemini',
+    ]) {
+      routerSearch.tab = tab
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ImportPage />
+        </QueryClientProvider>
+      )
+      expect(html).toContain('按步骤建槽')
+      expect(html).toContain('导入 JSON 包')
+      expect(html).not.toMatch(
+        /手动配置|Claude 导入进度|ChatGPT 登录|Gemini 宿主环境|高级参数/
+      )
+    }
+  } finally {
+    client.clear()
+    routerSearch.tab = undefined
+  }
+})
+
 test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mount OnboardFlow', async () => {
   const { ImportPage } = await import('./index')
   const client = new QueryClient({
@@ -2134,9 +2245,19 @@ test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mo
         <ImportPage />
       </QueryClientProvider>
     )
-    expect(defaultHtml).toContain('账号导入')
-    expect(defaultHtml).toContain('按步骤建槽')
-    expect(defaultHtml).toContain('ChatGPT 批量 (SIWC)')
+    for (const label of [
+      'Claude',
+      'Codex',
+      'Gemini',
+      '更多方式',
+      '按步骤建槽',
+      '手动配置',
+      '高级参数',
+      '导入 JSON 包',
+    ])
+      expect(defaultHtml).toContain(label)
+    expect(defaultHtml).not.toContain('ChatGPT 批量 (SIWC)')
+    expect(defaultHtml).not.toContain('账号来源与目标')
     expect(dashboardQueries()[0]?.enabled).toBe(false)
 
     geminiHarness.hooks = { values: [], cursor: 0 }
@@ -2155,12 +2276,13 @@ test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mo
     expect(dashboardQueries().length).toBeGreaterThanOrEqual(1)
     expect(dashboardQueries()[0]?.enabled).toBe(true)
     expect(firstOnboardHtml).toContain('将要创建')
-    geminiHarness.hooks.values[0] = { requested: 'onboard', tab: 'gemini' }
+    geminiHarness.hooks.values[0] = { spec: undefined }
+    routerSearch.tab = 'gemini'
     geminiHarness.queries = []
     const switchedToGeminiHtml = renderSticky()
     expect(switchedToGeminiHtml).toContain('Gemini 宿主环境')
     expect(switchedToGeminiHtml).toContain('将要创建')
-    expect(switchedToGeminiHtml).toContain('data-[state=inactive]:hidden')
+    expect(switchedToGeminiHtml).toMatch(/<div hidden="">.*将要创建/s)
     expect(dashboardQueries()[0]?.enabled).toBe(true)
   } finally {
     geminiHarness.hooks = null

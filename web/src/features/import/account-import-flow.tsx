@@ -53,6 +53,7 @@ import {
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { ChoiceTiles, Segmented } from '@/components/choice-tiles'
+import { usePendingLogin } from '@/features/auth/pending-login'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import {
   vmProxyOptions,
@@ -80,6 +81,8 @@ import {
   extractBatchProxyPool,
   verifyProxy,
 } from './batch-proxy'
+import { ClaudeImport } from './claude-import'
+import { BatchSteps } from './import-setup'
 
 const WEEKDAYS = [
   [0, '日'],
@@ -444,12 +447,20 @@ function AccountImportPreviewCard({
   )
 }
 
-export function AccountImportFlow() {
+export function AccountImportFlow({
+  mode = 'account',
+  active = true,
+}: {
+  mode?: 'account' | 'manual' | 'claude'
+  active?: boolean
+}) {
+  const guided = mode === 'claude'
   const qc = useQueryClient()
   const now = useNow(1000)
-  const [state, setState] = useState<AccountImportFormState>(
-    INITIAL_ACCOUNT_IMPORT_FORM
-  )
+  const [state, setState] = useState<AccountImportFormState>({
+    ...INITIAL_ACCOUNT_IMPORT_FORM,
+    entryMode: mode === 'manual' ? 'manual' : 'oauth',
+  })
   const [authSession, setAuthSession] = useState<
     (AccountImportAuthUrlResponse & { previousProxyId?: string | null }) | null
   >(null)
@@ -459,7 +470,7 @@ export function AccountImportFlow() {
     useState<AccountImportCommitResponse | null>(null)
 
   const proxiesQ = useQuery(proxiesQueryOptions())
-  const vmsQ = useQuery(vmsListQueryOptions())
+  const vmsQ = useQuery({ ...vmsListQueryOptions(), enabled: !guided })
 
   const proxies = proxiesQ.data?.proxies ?? []
   const matchingVms = (vmsQ.data?.items ?? []).filter((vm) =>
@@ -507,6 +518,7 @@ export function AccountImportFlow() {
   }
 
   const startAuth = useMutation({
+    gcTime: 0,
     meta: { vmWrite: true },
     mutationFn: async () => {
       const proxyId = resolveExit()
@@ -523,24 +535,30 @@ export function AccountImportFlow() {
           }),
         }
       )
-      if (isCodex) verifyProxy(proxyId, session.proxy_id)
+      if (isCodex || guided) verifyProxy(proxyId, session.proxy_id)
+      if (!Number.isFinite(session.expires_at))
+        throw new Error('未收到有效的授权链接过期时间，请重新生成')
       return { ...session, previousProxyId: target?.previous_proxy_id }
     },
     onSuccess: (res) => {
-      if (isCodex && res.proxy_id) patch({ proxyId: res.proxy_id })
+      if ((isCodex || guided) && res.proxy_id) patch({ proxyId: res.proxy_id })
       setAuthSession(res)
       setCallbackInput('')
+      if (guided) return
       toast.success('已生成 OAuth 授权链接，请在浏览器登录后粘贴回调链接')
     },
     onError: (err: Error) => toast.error(err.message || '生成授权链接失败'),
   })
 
   const exchangeAuth = useMutation({
+    gcTime: 0,
     meta: { vmWrite: true },
     mutationFn: async () => {
       const code = callbackInput.trim()
       if (!code) throw new Error('请先粘贴授权回调链接或授权码')
-      if (isCodex) verifyProxy(state.proxyId, authSession?.proxy_id)
+      if (authSession && authSession.expires_at <= Date.now())
+        throw new Error('授权链接已过期，请重新生成')
+      if (isCodex || guided) verifyProxy(state.proxyId, authSession?.proxy_id)
       if (target && target.previous_proxy_id !== authSession?.previousProxyId)
         throw new Error('目标槽位已换绑，请重新生成授权链接')
       const exchanged = await api<AccountImportExchangeResponse>(
@@ -558,7 +576,8 @@ export function AccountImportFlow() {
           }),
         }
       )
-      if (isCodex) verifyProxy(state.proxyId, exchanged.profile.proxy_id)
+      if (isCodex || guided)
+        verifyProxy(state.proxyId, exchanged.profile.proxy_id)
       return exchanged
     },
     onSuccess: (res) => {
@@ -569,6 +588,7 @@ export function AccountImportFlow() {
         )
       )
       setCallbackInput('')
+      if (guided) return
       toast.success(
         res.profile.email
           ? `已认证 ${res.profile.email} 并自动回填配置，请核对细节后提交`
@@ -583,6 +603,7 @@ export function AccountImportFlow() {
     mutationFn: async () => {
       const valid = validateAccountImportForm(state, Date.now())
       if (!valid.ok) throw new Error(valid.error)
+      if (guided) verifyProxy(state.proxyId, state.draft?.profile.proxy_id)
       if (
         target &&
         state.entryMode === 'oauth' &&
@@ -605,11 +626,12 @@ export function AccountImportFlow() {
     onSuccess: async (res) => {
       setCommitResult(res)
       setAuthSession(null)
-      toast.success(
-        res.created_new
-          ? `账号已创建并导入到 ${res.vm.id}`
-          : `已更新并导入账号到 ${res.vm.id}`
-      )
+      if (!guided)
+        toast.success(
+          res.created_new
+            ? `账号已创建并导入到 ${res.vm.id}`
+            : `已更新并导入账号到 ${res.vm.id}`
+        )
       await Promise.all([
         qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
         qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
@@ -618,6 +640,24 @@ export function AccountImportFlow() {
     },
     onError: (err: Error) => toast.error(err.message || '提交账号导入失败'),
   })
+
+  const generateLink = () => {
+    exchangeAuth.reset()
+    commit.reset()
+    startAuth.mutate()
+  }
+
+  const busy = startAuth.isPending || exchangeAuth.isPending || commit.isPending
+  const expired =
+    (state.draft?.expires_at ?? authSession?.expires_at ?? Infinity) <= now
+  const failure = startAuth.error ?? exchangeAuth.error ?? commit.error
+  usePendingLogin(
+    active &&
+      !isCodex &&
+      state.entryMode === 'oauth' &&
+      !commitResult &&
+      (busy || (!expired && !failure && !!(state.draft || authSession)))
+  )
 
   const handleJsonFileUpload = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
@@ -642,6 +682,9 @@ export function AccountImportFlow() {
   }
 
   const resetForNext = () => {
+    startAuth.reset()
+    exchangeAuth.reset()
+    commit.reset()
     setState({
       ...INITIAL_ACCOUNT_IMPORT_FORM,
       platform: state.platform,
@@ -657,59 +700,122 @@ export function AccountImportFlow() {
     const bound = commitResult.created_new
       ? commitResult.allocated_proxy
       : vm.proxy
+    const running =
+      vm.status === 'running' &&
+      commitResult.credential_committed &&
+      !commitResult.start_error &&
+      !commitResult.proxy_error
     return (
-      <div className='max-w-2xl rounded-xl border border-[color:var(--status-ok-border)] bg-card p-6'>
-        <div className='flex items-start gap-3'>
-          <span className='grid size-10 shrink-0 place-items-center rounded-lg bg-[color:var(--status-ok-bg)] text-[color:var(--status-ok)]'>
-            <CheckCircle2 className='size-5' aria-hidden />
-          </span>
-          <div className='min-w-0 flex-1'>
-            <h2 className='text-lg font-semibold'>
-              {commitResult.created_new
-                ? '账号已创建并导入'
-                : '账号配置与凭证已更新'}
-            </h2>
-            <p className='mt-1 text-sm text-muted-foreground'>
-              槽位{' '}
-              <span className='font-mono font-medium text-foreground'>
-                {vm.id}
-              </span>
-              {commitResult.oauth_email ? ` · ${commitResult.oauth_email}` : ''}
-              {commitResult.credential_committed
-                ? ' · 凭证已安全写入'
-                : ' · 已创建配置（未写凭证）'}
-            </p>
-            {isCodex && (bound || vm.proxy_id) ? (
-              <p className='mt-1 text-sm text-muted-foreground'>
-                已绑定代理{' '}
-                {batchProxyDisplayLabel(
-                  bound ?? undefined,
-                  vm.proxy_id ?? null
-                )}
+      <div className='max-w-3xl space-y-4'>
+        {guided ? <BatchSteps label='Claude 导入进度' step={4} /> : null}
+        <div
+          className={cn(
+            'rounded-xl border bg-card p-6',
+            guided && !running
+              ? 'border-[color:var(--status-caution-border)]'
+              : 'border-[color:var(--status-ok-border)]'
+          )}
+        >
+          <div className='flex items-start gap-3'>
+            <span
+              className={cn(
+                'grid size-10 shrink-0 place-items-center rounded-lg',
+                guided && !running
+                  ? 'bg-[color:var(--status-caution-bg)] text-[color:var(--status-caution)]'
+                  : 'bg-[color:var(--status-ok-bg)] text-[color:var(--status-ok)]'
+              )}
+            >
+              {guided && !running ? (
+                <Clock className='size-5' aria-hidden />
+              ) : (
+                <CheckCircle2 className='size-5' aria-hidden />
+              )}
+            </span>
+            <div className='min-w-0 flex-1'>
+              <h2 className='text-lg font-semibold'>
+                {commitResult.created_new
+                  ? '账号已创建并导入'
+                  : '账号配置与凭证已更新'}
+              </h2>
+              <p className='mt-1 text-sm wrap-anywhere text-muted-foreground'>
+                槽位{' '}
+                <span className='font-mono font-medium text-foreground'>
+                  {vm.id}
+                </span>
+                {commitResult.oauth_email
+                  ? ` · ${commitResult.oauth_email}`
+                  : ''}
+                {commitResult.credential_committed
+                  ? ' · 凭证已安全写入'
+                  : ' · 已创建配置（未写凭证）'}
               </p>
-            ) : null}
-            {commitResult.start_error ? (
-              <p className='mt-2 rounded-md border border-[color:var(--status-caution-border)] bg-[color:var(--status-caution-bg)] px-3 py-2 text-xs text-[color:var(--status-caution)]'>
-                自动开机未完成：{commitResult.start_error}
-                （配置与凭证已保存，可在详情页手动启动）
-              </p>
-            ) : null}
-            <div className='mt-4 flex flex-wrap items-center gap-2'>
-              <Button asChild>
-                <Link to='/vm/$id' params={{ id: vm.id }}>
-                  打开账号详情页
-                  <ArrowRight className='size-4' aria-hidden />
-                </Link>
-              </Button>
-              <Button variant='outline' onClick={resetForNext}>
-                继续导入下一个账号
-              </Button>
+              {guided ? (
+                <p role='status' className='mt-2 text-sm'>
+                  {running
+                    ? '槽位已启动，可在详情页测试账号。'
+                    : '尚未确认上线，请到详情页核对。'}
+                  {commitResult.proxy_error}
+                </p>
+              ) : null}
+              {(isCodex || guided) &&
+              !commitResult.proxy_error &&
+              (bound || vm.proxy_id) ? (
+                <p className='mt-1 text-sm text-muted-foreground'>
+                  已绑定代理{' '}
+                  {batchProxyDisplayLabel(
+                    bound ?? undefined,
+                    vm.proxy_id ?? null
+                  )}
+                </p>
+              ) : null}
+              {commitResult.start_error ? (
+                <p className='mt-2 rounded-md border border-[color:var(--status-caution-border)] bg-[color:var(--status-caution-bg)] px-3 py-2 text-xs text-[color:var(--status-caution)]'>
+                  自动开机未完成：{commitResult.start_error}
+                  （可在详情页核对配置后手动启动）
+                </p>
+              ) : null}
+              <div className='mt-4 flex flex-wrap items-center gap-2'>
+                <Button asChild>
+                  <Link to='/vm/$id' params={{ id: vm.id }}>
+                    打开账号详情页
+                    <ArrowRight className='size-4' aria-hidden />
+                  </Link>
+                </Button>
+                <Button variant='outline' onClick={resetForNext}>
+                  继续导入下一个账号
+                </Button>
+              </div>
             </div>
           </div>
         </div>
       </div>
     )
   }
+
+  if (guided)
+    return (
+      <ClaudeImport
+        state={state}
+        options={options}
+        loading={proxiesQ.isPending}
+        proxyError={proxiesQ.isError}
+        onRefresh={() => void proxiesQ.refetch()}
+        patch={patch}
+        link={authSession?.auth_url}
+        busy={busy}
+        expired={expired}
+        callback={callbackInput}
+        setCallback={setCallbackInput}
+        error={failure?.message}
+        generate={generateLink}
+        exchange={() => exchangeAuth.mutate()}
+        submit={() => commit.mutate()}
+        edit={() => {
+          resetForNext()
+          patch({ proxyId: state.proxyId, runtimeType: state.runtimeType })
+        }}
+      />
+    )
 
   return (
     <div className='grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1.45fr)_minmax(20rem,0.95fr)]'>
@@ -959,7 +1065,8 @@ export function AccountImportFlow() {
                       type='button'
                       size='sm'
                       loading={startAuth.isPending}
-                      onClick={() => startAuth.mutate()}
+                      disabled={exchangeAuth.isPending || commit.isPending}
+                      onClick={generateLink}
                     >
                       <ExternalLink className='size-3.5' aria-hidden />
                       生成 {isCodex ? 'Codex' : 'Claude'} OAuth 授权链接
@@ -971,7 +1078,11 @@ export function AccountImportFlow() {
                     ) : null}
                   </div>
 
-                  {authSession ? (
+                  {authSession && expired ? (
+                    <p role='alert' className='text-sm'>
+                      授权已过期，请重新生成链接。
+                    </p>
+                  ) : authSession ? (
                     <div className='space-y-2.5 rounded-lg border border-border/80 bg-muted/20 p-3'>
                       <div className='flex flex-wrap items-center gap-2'>
                         <Input

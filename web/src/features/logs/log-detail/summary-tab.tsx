@@ -747,11 +747,7 @@ function resolveFailureGuidance(
     const actions: FailureAction[] = []
     if (canOpenVm) actions.push({ label: '查看槽位额度', ...vmTarget })
     if (canImportAccount) {
-      actions.push({
-        label: '导入新账号',
-        to: '/import',
-        search: { tab: 'account' },
-      })
+      actions.push({ label: '导入新账号', to: '/import' })
     }
     return {
       hint: '上游账号触发额度上限或安全闸门，请查看槽位额度并等待重置，或增配账号分流。',
@@ -762,11 +758,7 @@ function resolveFailureGuidance(
     const actions: FailureAction[] = []
     if (canOpenVm) actions.push({ label: '查看槽位额度', ...vmTarget })
     if (canImportAccount) {
-      actions.push({
-        label: '导入新账号',
-        to: '/import',
-        search: { tab: 'account' },
-      })
+      actions.push({ label: '导入新账号', to: '/import' })
     }
     return {
       hint: '账号或分组池触发速率或会话限制，处于冷却窗口内，可稍后重试或查看槽位状态。',
@@ -777,11 +769,7 @@ function resolveFailureGuidance(
     const actions: FailureAction[] = []
     if (canOpenVm) actions.push({ label: '查看虚拟机状态', to: '/vm' })
     if (canImportAccount) {
-      actions.push({
-        label: '导入新账号',
-        to: '/import',
-        search: { tab: 'account' },
-      })
+      actions.push({ label: '导入新账号', to: '/import' })
     }
     return {
       hint: '当前没有可调度的空闲账号（可能已满载、限流或未开启调度）。',

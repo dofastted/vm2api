@@ -533,7 +533,7 @@ export function VmListPage({
               <Button asChild size='sm' variant='outline'>
                 <Link
                   to='/import'
-                  search={{ tab: 'account' }}
+                  search={{ tab: undefined }}
                   aria-label='导入账号'
                 >
                   <Import />
