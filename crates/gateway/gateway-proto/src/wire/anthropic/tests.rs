@@ -2814,6 +2814,28 @@ fn google_ai_plan_leading_empty_thinking_before_text_remains_compatible_4159() {
 }
 
 #[test]
+fn gemini_signature_does_not_acquire_an_anthropic_owner() {
+    let sig = "CiQBIx_gemini_not_anthropic_5577";
+    let (_, _, body) = run_anthropic_sse_and_json_4159(vec![
+        FlatStreamEvent::ThinkingDelta {
+            index: 0,
+            text: "plan".into(),
+        },
+        FlatStreamEvent::ThinkingSignature {
+            index: 0,
+            signature: VendorSignature::new(VendorProto::Gemini, Some("gem-5577".into()), sig),
+        },
+        FlatStreamEvent::Stop {
+            reason: FlatStopReason::EndTurn,
+            stop_sequence: None,
+            safeguard_results: None,
+        },
+    ]);
+    assert_eq!(body["content"][0]["signature"], sig);
+    assert_eq!(lookup_anthropic_signature_owner(sig), None);
+}
+
+#[test]
 fn anthropic_wire_parser_recognizes_recorded_gemini_thought_signature_on_roundtrip() {
     let gem_sig = "CiQBIx_recorded_gemini_sig_anthropic_roundtrip_v1";
     let anth_sig = "EqoBCgIYAiIA_recorded_anthropic_sig_roundtrip_v1";
