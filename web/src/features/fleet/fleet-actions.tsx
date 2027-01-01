@@ -81,6 +81,7 @@ export function FleetActions({
   const moreBtnRef = useRef<HTMLButtonElement>(null)
   const returnFocusRef = useRef<HTMLButtonElement | null>(null)
   const refresh = useMutation({
+    meta: { fleetRefresh: true },
     mutationFn: () => Promise.all([invalidateFleet(qc), onRefresh?.(qc)]),
     onSuccess: () => toast.success('已刷新'),
   })

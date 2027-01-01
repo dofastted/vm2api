@@ -22,7 +22,7 @@ export const MOBILE_VM_DEFAULTS: MobileVmPrefs = {
   sort: 'slot',
   dir: 'asc',
   supplier: 'all',
-  pin: true,
+  pin: false,
   showCode: true,
 }
 
@@ -51,6 +51,7 @@ export function parseMobileVmPrefs(raw: string | null): MobileVmPrefs {
   } catch {
     // ignore
   }
+  if (stored.pinChosen !== true) delete stored.pin
   const valid = Object.entries(stored).filter(
     ([key, value]) =>
       key in MOBILE_VM_DEFAULTS && ALLOWED[key as keyof MobileVmPrefs](value)
@@ -68,7 +69,10 @@ export function readMobileVmPrefs(): MobileVmPrefs {
 
 export function writeMobileVmPrefs(prefs: MobileVmPrefs) {
   try {
-    localStorage.setItem(prefsKey(), JSON.stringify(prefs))
+    localStorage.setItem(
+      prefsKey(),
+      JSON.stringify({ ...prefs, pinChosen: prefs.pin || undefined })
+    )
   } catch {
     // ignore
   }
