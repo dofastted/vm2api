@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { VIEW_TITLES } from '@/config/nav'
+import { VIEW_TITLES, hasPanelView } from '@/config/nav'
 import type { VmRoutingConfig } from '@/types/panel-routing'
 import type { StatusTone } from '@/types/status'
 import { ChevronRight } from 'lucide-react'
@@ -58,6 +58,7 @@ import {
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
 import { ComputerDatabaseManager } from './computer-database-manager'
 import { CustomSpecManager } from './custom-spec-manager'
+import { SpecImportChoices } from './spec-import-choices'
 
 type Draft = Record<string, unknown>
 
@@ -786,6 +787,9 @@ export function SpecsPage() {
         skeleton={<SectionSkeleton titleWidth='w-24' rows={6} />}
       >
         <div className='space-y-8'>
+          {me.data && hasPanelView(me.data.views, 'import') ? (
+            <SpecImportChoices />
+          ) : null}
           {isAdmin ? <AdminDefaults /> : null}
           <SpecSection
             title='自定义规格（全员共享）'
