@@ -86,6 +86,7 @@ const OWNED = [
   'safety_threshold',
   'block_if_below',
   'fail_open',
+  'auto_probe',
   'dedup_sec',
   'typesafe_long_context',
   'max_state_chars',
@@ -487,6 +488,7 @@ export function ModelSettings({
         safety_threshold: Number(draft.safety_threshold ?? 0.5),
         block_if_below: draft.block_if_below !== false,
         fail_open: draft.fail_open !== false,
+        auto_probe: draft.auto_probe === true,
         dedup_sec: Number(draft.dedup_sec ?? 60),
         max_state_chars: Number(stateChars),
         questions: draft.question_bank || [],
@@ -738,6 +740,7 @@ export function ModelSettings({
       safety_threshold: defaults?.safety_threshold ?? 0.5,
       block_if_below: defaults?.block_if_below !== false,
       fail_open: defaults?.fail_open !== false,
+      auto_probe: defaults?.auto_probe === true,
       dedup_sec: defaults?.dedup_sec ?? 60,
       max_state_chars: defaults?.max_state_chars ?? 16000,
     })
@@ -953,6 +956,16 @@ export function ModelSettings({
               aria-label='失败放行'
               checked={draft.fail_open !== false}
               onCheckedChange={(v) => setDraft({ ...draft, fail_open: v })}
+            />
+          </ToggleItem>
+          <ToggleItem
+            label='限流后自动探测'
+            desc='遇到 429 或 529，冷却结束后用固定样本探测一次，收到有效评分后恢复。探测可能产生用量，不发送用户内容。免费 JEV 至少间隔 5 分钟。'
+          >
+            <Switch
+              aria-label='限流后自动探测'
+              checked={draft.auto_probe === true}
+              onCheckedChange={(v) => setDraft({ ...draft, auto_probe: v })}
             />
           </ToggleItem>
           <ToggleItem label='低于阈值拦截' desc='关掉则高于阈值才拦'>

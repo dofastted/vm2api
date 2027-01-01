@@ -440,6 +440,7 @@ export type JevInterceptConfig = {
     safety_threshold: number
     block_if_below: boolean
     fail_open: boolean
+    auto_probe?: boolean
     dedup_sec: number
     typesafe_long_context?: boolean
     max_state_chars: number
@@ -462,6 +463,7 @@ export type JevInterceptConfig = {
   safety_threshold: number
   block_if_below: boolean
   fail_open: boolean
+  auto_probe?: boolean
   dedup_sec: number
   typesafe_long_context?: boolean
   max_state_chars: number

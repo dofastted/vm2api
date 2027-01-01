@@ -254,6 +254,9 @@ describe('JEV usage display', () => {
               retired: true,
               paused_reason: 'overloaded',
               seconds_left: 24,
+              last_probe_success_at: '2026-10-25T01:02:03.000Z',
+              last_business_success_at: '2026-10-25T00:01:02.000Z',
+              next_retry_at: '2026-10-25T01:03:04.000Z',
               requests: 1,
               successful: 1,
               estimated_cost_nano_usd: 0,
@@ -266,6 +269,7 @@ describe('JEV usage display', () => {
           total: counts,
           today: counts,
           storage_errors_since_start: 0,
+          fail_open_count_since_start: 37,
           rows: [],
           has_more: false,
           next_cursor: null,
@@ -284,6 +288,10 @@ describe('JEV usage display', () => {
         jevKeyStatusTone('cooling', { seconds_left: 24 }).text
       )
       expect(html).toContain('529')
+      expect(html).toMatch(/上次探测成功[^<]*09:02:03/)
+      expect(html).toMatch(/上次业务判决成功[^<]*08:01:02/)
+      expect(html).toMatch(/下次重试[^<]*09:03:04/)
+      expect(html).toContain('故障放行 37 次')
       expect(html).not.toContain(`>${jevKeyStatusTone('normal').text}`)
     } finally {
       client.clear()

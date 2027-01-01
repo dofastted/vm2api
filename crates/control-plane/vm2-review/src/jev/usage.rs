@@ -238,9 +238,44 @@ pub fn parse_iso_ms(iso: &str) -> Option<i64> {
     Some(((days * 24 + h) * 60 + mi) * 60_000 + s * 1000 + ms)
 }
 
-/// Must not block (called on request path).
+pub type ProbeAttempt<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Option<JevUsageEvent>> + Send + 'a>>;
+pub type ProbeFuture<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<Option<ProbeReceipt>, String>> + Send + 'a>>;
+
+pub struct ProbeReceipt {
+    pub created_at: String,
+    pub duration_ms: i64,
+    pub success: bool,
+    pub status: Option<i32>,
+    pub request_id: String,
+}
+
 pub trait JevUsageSink: Send + Sync {
     fn record(&self, event: JevUsageEvent) -> Result<(), String>;
+
+    fn probe_once<'a>(
+        &'a self,
+        _fingerprint: &'a str,
+        _scope: &'a str,
+        _since: &'a str,
+        attempt: ProbeAttempt<'a>,
+    ) -> ProbeFuture<'a> {
+        Box::pin(async move {
+            let Some(event) = attempt.await else {
+                return Ok(None);
+            };
+            let receipt = ProbeReceipt {
+                created_at: event.created_at.clone(),
+                duration_ms: event.duration_ms,
+                success: event.outcome == "success",
+                status: event.http_status,
+                request_id: event.request_id.clone(),
+            };
+            self.record(event)?;
+            Ok(Some(receipt))
+        })
+    }
 
     fn failed(&self) -> u64 {
         0
@@ -353,7 +388,7 @@ impl JevUsageSink for MemoryUsageSink {
 }
 
 pub struct UsageRecorder {
-    sink: Arc<dyn JevUsageSink>,
+    pub(super) sink: Arc<dyn JevUsageSink>,
     alerts: Arc<super::alert::FailureWatch>,
     storage_errors: AtomicU64,
 }

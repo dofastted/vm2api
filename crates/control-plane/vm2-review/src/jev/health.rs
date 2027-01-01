@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
@@ -145,10 +145,10 @@ impl Ring {
 }
 
 /// One paused key (Node `pausedJevKeys` row). `until_ms: None` = until resumed (401).
-#[derive(Clone, Copy, Debug)]
-struct Pause {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Pause {
     status: u16,
-    at_ms: i64,
+    pub(super) at_ms: i64,
     until_ms: Option<i64>,
     strikes: u32,
 }
@@ -159,8 +159,8 @@ impl Pause {
         self.until_ms.is_none()
     }
 
-    fn active(&self, now_ms: i64) -> bool {
-        self.until_ms.is_none_or(|until| now_ms < until)
+    fn active(&self, now_ms: i64, auto_probe: bool) -> bool {
+        auto_probe || self.until_ms.is_none_or(|until| now_ms < until)
     }
 }
 
@@ -168,6 +168,8 @@ impl Pause {
 struct KeyState {
     ring: Ring,
     last_success_ms: Option<i64>,
+    last_business_success_ms: Option<i64>,
+    last_probe_success_ms: Option<i64>,
     last_error: Option<(i64, ErrorClass)>,
 }
 
@@ -198,6 +200,9 @@ pub struct TargetSnapshot {
     /// Only timed pauses have a deadline. Round up while the target is still paused.
     pub seconds_left: Option<i64>,
     pub last_success_at_ms: Option<i64>,
+    pub last_business_success_at_ms: Option<i64>,
+    pub last_probe_success_at_ms: Option<i64>,
+    pub next_retry_at_ms: Option<i64>,
     pub last_error_at_ms: Option<i64>,
     pub last_error_class: Option<String>,
     pub window_15m: WindowStats,
@@ -250,6 +255,8 @@ pub struct JudgeHealth {
     order: Mutex<Vec<String>>,
     /// Paused target ids. Kept across config changes, like Node's process-wide map.
     pauses: Mutex<HashMap<String, Pause>>,
+    pub(super) auto_probe: AtomicBool,
+    pub(super) fail_open_count: AtomicU64,
 }
 
 /// Decrements the in-flight count when an attempt ends (also on cancellation).
@@ -304,23 +311,62 @@ impl JudgeHealth {
     }
 
     pub fn mark_retired(&self, target: &JudgeTarget, status: u16, at_ms: i64) {
+        self.pause_for(target, status, at_ms, None);
+    }
+
+    pub fn pause_for(
+        &self,
+        target: &JudgeTarget,
+        status: u16,
+        at_ms: i64,
+        retry_after_ms: Option<i64>,
+    ) {
+        self.pause_locked(
+            &mut self.pauses.lock(),
+            target,
+            status,
+            at_ms,
+            retry_after_ms,
+        );
+    }
+
+    fn pause_locked(
+        &self,
+        pauses: &mut HashMap<String, Pause>,
+        target: &JudgeTarget,
+        status: u16,
+        at_ms: i64,
+        retry_after_ms: Option<i64>,
+    ) {
         let is_safe_jev_auth =
             crate::jev::config::is_safe_jev_url(&target.url) && matches!(status, 401 | 403);
         if target.api_key.is_empty() || (!ErrorClass::Http(status).retires() && !is_safe_jev_auth) {
             return;
         }
         let permanent = status == 401 || is_safe_jev_auth;
-        let mut pauses = self.pauses.lock();
-        if !permanent && pauses.get(&target.id()).is_some_and(Pause::until_resumed) {
+        let id = target.id();
+        let previous = pauses.get(&id);
+        if !permanent && previous.is_some_and(Pause::until_resumed) {
             return;
         }
-        let strikes = pauses.get(&target.id()).map_or(0, |p| p.strikes) + 1;
+        let strikes = previous.map_or(1, |p| p.strikes.saturating_add(1));
         let until_ms = (!permanent).then(|| {
             let i = (strikes as usize - 1).min(PAUSE_BACKOFF_MS.len() - 1);
-            at_ms + PAUSE_BACKOFF_MS[i]
+            if !self.auto_probe.load(Ordering::Acquire) {
+                return at_ms.saturating_add(PAUSE_BACKOFF_MS[i]);
+            }
+            let free = super::config::is_safe_jev_url(&target.url);
+            let floor = if free { 300_000 } else { 1_000 };
+            let delay = retry_after_ms.unwrap_or(PAUSE_BACKOFF_MS[i]).max(floor);
+            let jitter =
+                (uuid::Uuid::new_v4().as_u128() % if free { 30_000 } else { 3_000 }) as i64;
+            let deadline = at_ms.saturating_add(delay).saturating_add(jitter);
+            previous
+                .and_then(|p| p.until_ms)
+                .map_or(deadline, |prev| prev.max(deadline))
         });
         pauses.insert(
-            target.id(),
+            id,
             Pause {
                 status,
                 at_ms,
@@ -328,6 +374,63 @@ impl JudgeHealth {
                 strikes,
             },
         );
+    }
+
+    pub fn fail_open_count(&self) -> u64 {
+        self.fail_open_count.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn due_probes(&self, now: i64) -> Vec<(JudgeTarget, Pause)> {
+        let entries = self.entries.lock();
+        let pauses = self.pauses.lock();
+        entries
+            .iter()
+            .filter_map(|(id, e)| {
+                let pause = *pauses.get(id)?;
+                (pause.until_ms? <= now).then(|| (e.target.clone(), pause))
+            })
+            .collect()
+    }
+
+    pub(super) fn probe_current(&self, target: &JudgeTarget, expected: Pause) -> bool {
+        self.auto_probe.load(Ordering::Acquire)
+            && self.entry(target).is_some()
+            && self.pauses.lock().get(&target.id()) == Some(&expected)
+    }
+
+    pub(super) fn finish_probe(
+        &self,
+        target: &JudgeTarget,
+        expected: Pause,
+        at_ms: i64,
+        success: bool,
+        status: Option<u16>,
+        retry_after_ms: Option<i64>,
+    ) {
+        let Some(e) = self.entry(target) else { return };
+        let mut pauses = self.pauses.lock();
+        let id = target.id();
+        if !self.auto_probe.load(Ordering::Acquire) || pauses.get(&id) != Some(&expected) {
+            return;
+        }
+        if success {
+            pauses.remove(&id);
+            e.state.lock().last_probe_success_ms = Some(at_ms);
+            return;
+        }
+        let reason = match status {
+            Some(s @ (401 | 429 | 529)) => s,
+            Some(403) if super::config::is_safe_jev_url(&target.url) => 403,
+            _ => expected.status,
+        };
+        self.pause_locked(&mut pauses, target, reason, at_ms, retry_after_ms);
+    }
+
+    pub fn manual_probe_success(&self, target: &JudgeTarget, at_ms: i64) {
+        self.clear_retired(target);
+        if let Some(e) = self.entry(target) {
+            e.state.lock().last_probe_success_ms = Some(at_ms);
+        }
     }
 
     /// `isPaused(id, now)`: the target filter.
@@ -349,7 +452,7 @@ impl JudgeHealth {
             .lock()
             .get(id)
             .copied()
-            .filter(|p| p.active(now_ms))
+            .filter(|p| p.active(now_ms, self.auto_probe.load(Ordering::Acquire)))
     }
 
     /// Clear any pause on a single target, a 401 included (a probe that got valid scores).
@@ -368,7 +471,9 @@ impl JudgeHealth {
             if fp.is_empty() || (!fingerprint.is_empty() && fp != fingerprint) {
                 continue;
             }
-            let was_paused = pauses.remove(id).is_some_and(|p| p.active(now_ms));
+            let was_paused = pauses
+                .remove(id)
+                .is_some_and(|p| p.active(now_ms, self.auto_probe.load(Ordering::Acquire)));
             if was_paused && !resumed.contains(&fp) {
                 resumed.push(fp);
             }
@@ -389,7 +494,17 @@ impl JudgeHealth {
 
     /// A review success ends a 429/529 cooldown; a 401 pause stays until it is resumed.
     pub fn record_success_at(&self, target: &JudgeTarget, latency: Duration, at_ms: i64) {
-        {
+        self.record_decision(target, latency, at_ms, false);
+    }
+
+    pub(super) fn record_decision(
+        &self,
+        target: &JudgeTarget,
+        latency: Duration,
+        at_ms: i64,
+        observation_only: bool,
+    ) {
+        if !self.auto_probe.load(Ordering::Acquire) {
             let mut pauses = self.pauses.lock();
             if pauses.get(&target.id()).is_some_and(|p| !p.until_resumed()) {
                 pauses.remove(&target.id());
@@ -403,6 +518,9 @@ impl JudgeHealth {
             ok: true,
         });
         st.last_success_ms = Some(at_ms);
+        if !observation_only {
+            st.last_business_success_ms = Some(at_ms);
+        }
     }
 
     /// Record a failed attempt. `observation_only` follows Node: only authoritative-lane
@@ -425,9 +543,21 @@ impl JudgeHealth {
         observation_only: bool,
         at_ms: i64,
     ) {
+        self.record_error(target, class, latency, observation_only, at_ms, None);
+    }
+
+    pub(super) fn record_error(
+        &self,
+        target: &JudgeTarget,
+        class: ErrorClass,
+        latency: Duration,
+        observation_only: bool,
+        at_ms: i64,
+        retry_after_ms: Option<i64>,
+    ) {
         if let ErrorClass::Http(status) = class {
             if !observation_only {
-                self.mark_retired(target, status, at_ms);
+                self.pause_for(target, status, at_ms, retry_after_ms);
             }
         }
         let Some(e) = self.entry(target) else { return };
@@ -452,9 +582,14 @@ impl JudgeHealth {
         order
             .iter()
             .filter_map(|id| {
-                entries
-                    .get(id)
-                    .map(|e| (e, pauses.get(id).filter(|p| p.active(now_ms))))
+                entries.get(id).map(|e| {
+                    (
+                        e,
+                        pauses
+                            .get(id)
+                            .filter(|p| p.active(now_ms, self.auto_probe.load(Ordering::Acquire))),
+                    )
+                })
             })
             .map(|(e, pause)| {
                 let st = e.state.lock();
@@ -476,10 +611,13 @@ impl JudgeHealth {
                     state,
                     retired_reason: pause.map(|p| p.status),
                     retired_at_ms: pause.map(|p| p.at_ms),
-                    seconds_left: pause
-                        .and_then(|p| p.until_ms)
-                        .map(|until| until.saturating_sub(now_ms).saturating_add(999) / 1000),
+                    seconds_left: pause.and_then(|p| p.until_ms).map(|until| {
+                        until.saturating_sub(now_ms).max(0).saturating_add(999) / 1000
+                    }),
                     last_success_at_ms: st.last_success_ms,
+                    last_probe_success_at_ms: st.last_probe_success_ms,
+                    last_business_success_at_ms: st.last_business_success_ms,
+                    next_retry_at_ms: pause.and_then(|p| p.until_ms),
                     last_error_at_ms: st.last_error.map(|(at, _)| at),
                     last_error_class: st.last_error.map(|(_, c)| c.as_str()),
                     window_15m: window(&st.ring, now_ms, WINDOW_SHORT),

@@ -5,7 +5,7 @@ use vm2_jscompat::json;
 use vm2_jscompat::string::{lossy, w};
 use vm2_review::jev::alert::FailureWatch;
 use vm2_review::jev::builtins::JevBuiltins;
-use vm2_review::jev::client::{ClientOptions, JevClient, MsClock};
+use vm2_review::jev::client::{ClientOptions, JevClient, MsClock, PolicyOptions};
 use vm2_review::jev::config::{JevConfig, PatchOutcome, apply_jev_patch, read_jev_config};
 use vm2_review::jev::health::{ErrorClass, JudgeTarget};
 use vm2_review::jev::http::{JudgeFuture, JudgeReply, JudgeRequest, JudgeTransport};
@@ -23,16 +23,21 @@ struct Judge {
     first: u16,
     calls: AtomicUsize,
     last_target: parking_lot::Mutex<(String, String)>,
+    bodies: parking_lot::Mutex<Vec<serde_json::Value>>,
 }
 
 impl JudgeTransport for Judge {
     fn send(&self, req: JudgeRequest) -> JudgeFuture<'_> {
         *self.last_target.lock() = (req.url, req.api_key);
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.bodies
+            .lock()
+            .push(serde_json::from_slice(&req.body).unwrap());
         let first = self.first;
         Box::pin(async move {
             if n == 0 {
                 return Ok(JudgeReply::Status {
+                    retry_after_ms: None,
                     status: first,
                     outcome: "http_error",
                 });
@@ -47,7 +52,7 @@ impl JudgeTransport for Judge {
             Ok(JudgeReply::Ok {
                 status: 200,
                 body: serde_json::to_vec(&serde_json::json!({ "answers": answers })).unwrap(),
-                request_id: None,
+                request_id: Some(format!("judge-{n}")),
             })
         })
     }
@@ -60,6 +65,7 @@ fn setup(first: u16) -> (JevClient, Arc<Judge>, Arc<ManualClock>, json::Value) {
         first,
         calls: AtomicUsize::new(0),
         last_target: parking_lot::Mutex::default(),
+        bodies: parking_lot::Mutex::default(),
     });
     let clock = Arc::new(ManualClock(AtomicI64::new(1_700_000_000_000)));
     let client = JevClient::new(
@@ -76,6 +82,221 @@ fn setup(first: u16) -> (JevClient, Arc<Judge>, Arc<ManualClock>, json::Value) {
     .unwrap();
     client.configure(&JevConfig::from_raw(client.builtins(), Some(&cfg)), true);
     (client, judge, clock, cfg)
+}
+
+#[tokio::test]
+async fn idle_529_probes_once_then_reviews_the_next_business_request() {
+    let (client, judge, clock, cfg) = setup(529);
+    let cfg = save(
+        &client,
+        &cfg,
+        r#"{"auto_probe":true,"safety_instruction":"private-rule"}"#,
+    );
+    let first = client
+        .classify_raw(&w("first-private-document"), Some(&cfg), None)
+        .await;
+    assert!(first.is_pass());
+    assert_eq!(first.reason(), Some(w("unavailable").as_slice()));
+    assert_eq!(judge.calls.load(Ordering::SeqCst), 1);
+    clock.0.fetch_add(40_000, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(1250)).await;
+    assert_eq!(judge.calls.load(Ordering::SeqCst), 2, "idle recovery probe");
+    let health = client.health().snapshot_at(clock.now_ms());
+    assert_eq!(health[0].last_probe_success_at_ms, Some(clock.now_ms()));
+    assert_eq!(health[0].last_business_success_at_ms, None);
+    assert_eq!(health[0].next_retry_at_ms, None);
+    assert_eq!(client.health().fail_open_count(), 1);
+    let probe = judge.bodies.lock()[1].clone();
+    assert_eq!(probe["questions"].as_object().unwrap().len(), 1);
+    assert!(!probe.to_string().contains("private"));
+    clock.0.fetch_add(1_000, Ordering::SeqCst);
+    let reviewed = client
+        .classify_raw(&w("next-private-document"), Some(&cfg), None)
+        .await;
+    assert_eq!(reviewed.reason(), Some(w("safe").as_slice()));
+    assert_eq!(reviewed.judge_request_id.as_deref(), Some("judge-2"));
+    let health = client.health().snapshot_at(clock.now_ms());
+    assert_eq!(health[0].last_business_success_at_ms, Some(clock.now_ms()));
+    assert_eq!(
+        health[0].last_probe_success_at_ms,
+        Some(clock.now_ms() - 1000)
+    );
+    assert_eq!(judge.calls.load(Ordering::SeqCst), 3);
+    assert!(
+        judge.bodies.lock()[2]["state"]
+            .as_str()
+            .unwrap()
+            .contains("next-private-document")
+    );
+}
+
+#[test]
+fn retry_after_requires_a_single_delay_or_future_http_date() {
+    use std::time::{Duration, UNIX_EPOCH};
+    use vm2_review::jev::http::retry_after_ms;
+    let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (value, expected) in [
+        ("61", Some(61_000)),
+        ("0", Some(0)),
+        ("-1", None),
+        ("1.2", None),
+        ("+1", None),
+        ("999999999999", None),
+        ("99999999999999999999", None),
+        ("Tue, 14 Nov 2023 22:14:20 GMT", Some(60_000)),
+        ("Tue, 14 Nov 2023 22:12:20 GMT", None),
+    ] {
+        headers.insert("retry-after", value.parse().unwrap());
+        assert_eq!(retry_after_ms(&headers, now), expected, "{value}");
+    }
+    headers.append("retry-after", "5".parse().unwrap());
+    assert_eq!(retry_after_ms(&headers, now), None);
+}
+
+#[tokio::test]
+async fn http_retry_after_reaches_the_worker_and_empty_scores_do_not_resume() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use vm2_review::jev::http::ReqwestTransport;
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for status in [
+            "529 Overloaded\r\nRetry-After: 90",
+            "200 OK",
+            "401 Unauthorized",
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 8192];
+            let mut request = String::new();
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0);
+                request.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if let Some((_, body)) = request.split_once("\r\n\r\n")
+                    && serde_json::from_str::<serde_json::Value>(body).is_ok()
+                {
+                    break;
+                }
+            }
+            assert!(request.starts_with("POST /v1/systemone "));
+            let response =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let start = 1_700_000_000_000;
+    let clock = Arc::new(ManualClock(AtomicI64::new(start)));
+    let client = JevClient::new(
+        Arc::new(JevBuiltins::fallback_graceful()),
+        Arc::new(ReqwestTransport::new().unwrap()),
+        Arc::new(NoUsageSink),
+        FailureWatch::new(),
+        clock.clone(),
+        ClientOptions::default(),
+    );
+    let raw = json::parse(&format!(
+        r#"{{"enabled":true,"auto_probe":true,"base_url":"http://{addr}","api_keys":["{KEY}"]}}"#
+    ))
+    .unwrap();
+    client.configure(&JevConfig::from_raw(client.builtins(), Some(&raw)), true);
+    let _ = client.classify_raw(&w("local"), Some(&raw), None).await;
+    let snapshot = || client.health().snapshot_at(clock.now_ms()).remove(0);
+    let due = snapshot().next_retry_at_ms.unwrap();
+    assert!((90_000..93_000).contains(&(due - start)));
+    clock.0.store(due, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while snapshot().next_retry_at_ms == Some(due) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let after_invalid = snapshot();
+    assert!(after_invalid.last_probe_success_at_ms.is_none());
+    assert!(after_invalid.last_business_success_at_ms.is_none());
+    let next = after_invalid.next_retry_at_ms.unwrap();
+    assert!((60_000..63_000).contains(&(next - due)));
+    clock.0.store(next, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while snapshot().retired_reason != Some(401) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(snapshot().next_retry_at_ms.is_none());
+}
+
+#[tokio::test]
+async fn retry_after_does_not_change_fail_closed_and_auth_is_never_probed() {
+    let (client, judge, clock, cfg) = setup(429);
+    let cfg = save(&client, &cfg, r#"{"auto_probe":true,"fail_open":false}"#);
+    let target = JudgeTarget {
+        url: "https://judge.example/v1/systemone".into(),
+        api_key: KEY.into(),
+    };
+    let now = clock.now_ms();
+    client.health().pause_for(&target, 429, now, Some(90_000));
+    client
+        .health()
+        .record_success_at(&target, std::time::Duration::from_millis(100), now + 1);
+    let until = client.health().snapshot_at(now)[0]
+        .next_retry_at_ms
+        .unwrap();
+    assert!((90_000..93_000).contains(&(until - now)));
+    clock.0.fetch_add(89_999, Ordering::SeqCst);
+    assert!(
+        client
+            .classify_raw(&w("test"), Some(&cfg), None)
+            .await
+            .is_block()
+    );
+    assert_eq!(client.health().fail_open_count(), 0);
+    client.health().mark_retired(&target, 401, clock.now_ms());
+    clock.0.fetch_add(1_000_000, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+    assert_eq!(judge.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        client.health().retired_status_at(&target, clock.now_ms()),
+        Some(401)
+    );
+}
+
+#[tokio::test]
+async fn a_cached_or_shadow_verdict_does_not_confirm_business_recovery() {
+    let (client, judge, clock, cfg) = setup(529);
+    let cfg = save(&client, &cfg, r#"{"dedup_sec":60}"#);
+    let config = JevConfig::from_normalized(&cfg);
+    assert!(!config.auto_probe);
+    let shadow = PolicyOptions {
+        observation_only: true,
+        ..Default::default()
+    };
+    let _ = client.classify(&w("shadow-one"), &config, &shadow).await;
+    let _ = client.classify(&w("shadow-two"), &config, &shadow).await;
+    assert_eq!(client.health().fail_open_count(), 0);
+    assert_eq!(
+        client.health().snapshot_at(clock.now_ms())[0].last_business_success_at_ms,
+        None
+    );
+    let now = clock.now_ms();
+    let _ = client.classify_raw(&w("cached"), Some(&cfg), None).await;
+    clock.0.fetch_add(1000, Ordering::SeqCst);
+    let _ = client.classify_raw(&w("cached"), Some(&cfg), None).await;
+    assert_eq!(judge.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        client.health().snapshot_at(clock.now_ms())[0].last_business_success_at_ms,
+        Some(now)
+    );
 }
 
 #[tokio::test]

@@ -13,6 +13,9 @@ pub trait JevRuntime: Send + Sync {
     fn configure(&self, config: &JevConfig, api_keys_changed: bool);
     fn health(&self) -> Vec<TargetSnapshot>;
     fn usage_storage_errors(&self) -> u64;
+    fn fail_open_count(&self) -> u64 {
+        0
+    }
     fn safe_jev_feedback_stats(&self) -> SafeJevFeedbackStats {
         SafeJevFeedbackStats::default()
     }
@@ -27,6 +30,9 @@ impl JevRuntime for vm2_review::jev::client::JevClient {
     }
     fn usage_storage_errors(&self) -> u64 {
         self.usage().storage_errors()
+    }
+    fn fail_open_count(&self) -> u64 {
+        self.health().fail_open_count()
     }
     fn safe_jev_feedback_stats(&self) -> SafeJevFeedbackStats {
         self.feedback().stats()

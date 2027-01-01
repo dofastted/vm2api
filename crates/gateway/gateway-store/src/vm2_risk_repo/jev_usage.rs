@@ -172,6 +172,64 @@ impl JevUsageRepo {
     }
 
     async fn write(&self, rows: &[(&JevUsageEvent, String)]) -> Vm2Result<()> {
+        let c = self.store.get_conn().await?;
+        Self::write_rows(&c, rows).await
+    }
+
+    pub async fn probe_once(
+        &self,
+        fingerprint: &str,
+        scope: &str,
+        since: &str,
+        attempt: impl Future<Output = Option<JevUsageEvent>> + Send,
+    ) -> Vm2Result<Option<JevUsageEvent>> {
+        let mut c = self.store.get_conn().await?;
+        let tx = c.transaction().await.map_err(map_pg_err)?;
+        let locked: bool = tx
+            .query_one(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended('jev:probe:' || $1::text, 0))",
+                &[&fingerprint],
+            )
+            .await
+            .map_err(map_pg_err)?
+            .get(0);
+        if !locked {
+            return Ok(None);
+        }
+        let prior = tx
+            .query_opt(
+                "SELECT created_at, request_id, http_status, outcome, duration_ms FROM jev_usage_events
+             WHERE key_fingerprint = $1 AND created_at > $2 AND starts_with(request_id, $3)
+               AND substr(id, 15, 1) = '8'
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+                &[&fingerprint, &since, &scope],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        if let Some(row) = prior {
+            return Ok(Some(JevUsageEvent {
+                created_at: row.get(0),
+                request_id: row.get(1),
+                http_status: row.get(2),
+                outcome: row.get(3),
+                duration_ms: row.get(4),
+                ..Default::default()
+            }));
+        }
+        let Some(event) = attempt.await else {
+            return Ok(None);
+        };
+        let day = usage_day(&event)
+            .ok_or_else(|| StoreError::Database("invalid JEV probe timestamp".into()))?;
+        Self::write_rows(&tx, &[(&event, day)]).await?;
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(Some(event))
+    }
+
+    async fn write_rows(
+        c: &impl deadpool_postgres::GenericClient,
+        rows: &[(&JevUsageEvent, String)],
+    ) -> Vm2Result<()> {
         fn col<'a, T>(
             rows: &'a [(&'a JevUsageEvent, String)],
             f: impl Fn(&'a JevUsageEvent) -> T,
@@ -181,7 +239,6 @@ impl JevUsageRepo {
         let days: Vec<&str> = rows.iter().map(|(_, day)| day.as_str()).collect();
         let amounts = col(rows, JevTotals::of_event);
         let sum = |f: fn(&JevTotals) -> i64| amounts.iter().map(f).collect::<Vec<i64>>();
-        let c = self.store.get_conn().await?;
         c.execute(
             RECORD_SQL,
             &[
@@ -352,6 +409,53 @@ mod tests {
             .unwrap()
             .as_millis() as i64;
         [iso_from_ms(now - 86_400_000), iso_from_ms(now)]
+    }
+
+    #[tokio::test]
+    async fn concurrent_probes_share_one_attempt_and_committed_result() {
+        let Some((pg, repo)) = open("jev_probe").await else {
+            return;
+        };
+        let [since, now] = two_days();
+        let fp = "abcdef123456";
+        let scope = "auto-probe:example:";
+        let notification = tokio::sync::Notify::new();
+        let release = tokio::sync::Notify::new();
+        let winner = repo.probe_once(fp, scope, &since, async {
+            notification.notify_one();
+            release.notified().await;
+            Some(JevUsageEvent {
+                key_fingerprint: fp.into(),
+                request_id: format!("{scope}-1"),
+                ..event("00000000-0000-8000-8000-000000000001", &now)
+            })
+        });
+        let loser = async {
+            notification.notified().await;
+            let other = repo
+                .probe_once(fp, scope, &since, async { panic!("duplicate attempt") })
+                .await
+                .unwrap();
+            assert!(other.is_none());
+            release.notify_one();
+        };
+        let (result, _) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(winner, loser)
+        })
+        .await
+        .unwrap();
+        let result = result.unwrap().unwrap();
+        assert_eq!(result.outcome, "success");
+        let reused = repo
+            .probe_once(fp, scope, &since, async { panic!("jitter duplicate") })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused.outcome, "success");
+        assert_eq!(reused.created_at, result.created_at);
+        assert_eq!(reused.duration_ms, result.duration_ms);
+        assert_eq!(totals(&pg, "all").await[0], 1);
+        pg.cleanup().await;
     }
 
     #[tokio::test]

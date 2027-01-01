@@ -223,6 +223,7 @@ async fn primary_down_and_fallback_down_honors_fail_open() {
     let builtins = Arc::new(JevBuiltins::fallback_graceful());
     let transport = Arc::new(ScriptedTransport::new(vec![
         Ok(JudgeReply::Status {
+            retry_after_ms: None,
             status: 429,
             outcome: "rate_limited",
         }),
