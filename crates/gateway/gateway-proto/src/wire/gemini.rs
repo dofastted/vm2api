@@ -108,6 +108,13 @@ pub fn is_mock_thought_signature(sig: &str) -> bool {
     sig.starts_with(MOCK_SIGNATURE_B64_PREFIX)
 }
 
+pub(super) fn is_real_gemini_thought_signature(sig: &VendorSignature) -> bool {
+    sig.proto == VendorProto::Gemini
+        && !sig.raw_signature.trim().is_empty()
+        && !is_mock_thought_signature(&sig.raw_signature)
+        && !is_forged_gemini_thought_signature(&sig.raw_signature)
+}
+
 pub fn normalize_gemini_image_config_value(val: &Value) -> Value {
     let Some(obj) = val.as_object() else {
         return val.clone();
@@ -2922,9 +2929,7 @@ impl ClientStreamEncoder for GeminiStreamEncoder {
                 );
             }
             FlatStreamEvent::ThinkingSignature { signature, .. } => {
-                if !signature.raw_signature.is_empty()
-                    && !is_mock_thought_signature(&signature.raw_signature)
-                {
+                if is_real_gemini_thought_signature(&signature) {
                     let part = json!({
                         "thought": true,
                         "text": "",
@@ -2943,9 +2948,7 @@ impl ClientStreamEncoder for GeminiStreamEncoder {
                 }
             }
             FlatStreamEvent::TextSignature { signature, .. } => {
-                if !signature.raw_signature.is_empty()
-                    && !is_mock_thought_signature(&signature.raw_signature)
-                {
+                if is_real_gemini_thought_signature(&signature) {
                     self.emit_parts_chunk(
                         out,
                         vec![json!({
@@ -2967,9 +2970,7 @@ impl ClientStreamEncoder for GeminiStreamEncoder {
                     return Ok(());
                 }
                 let sig = signature
-                    .filter(|s| {
-                        !s.raw_signature.is_empty() && !is_mock_thought_signature(&s.raw_signature)
-                    })
+                    .filter(is_real_gemini_thought_signature)
                     .map(|s| s.raw_signature);
                 self.pending_tools.insert(
                     index,
@@ -3262,8 +3263,8 @@ impl ClientResponseRenderer for GeminiResponseRenderer {
                     let thought_str = text.as_deref().unwrap_or("");
                     let real_sig = signature
                         .as_ref()
-                        .map(|s| s.raw_signature.as_str())
-                        .filter(|s| !s.is_empty() && !is_mock_thought_signature(s));
+                        .filter(|s| is_real_gemini_thought_signature(s))
+                        .map(|s| s.raw_signature.as_str());
                     if thought_str.is_empty() && real_sig.is_none() {
                         continue;
                     }
@@ -3283,8 +3284,8 @@ impl ClientResponseRenderer for GeminiResponseRenderer {
                 } => {
                     let real_sig = signature
                         .as_ref()
-                        .map(|s| s.raw_signature.as_str())
-                        .filter(|s| !s.is_empty() && !is_mock_thought_signature(s));
+                        .filter(|s| is_real_gemini_thought_signature(s))
+                        .map(|s| s.raw_signature.as_str());
                     if text.is_empty() && real_sig.is_none() {
                         continue;
                     }
@@ -3317,8 +3318,8 @@ impl ClientResponseRenderer for GeminiResponseRenderer {
                     part.insert("functionCall".to_owned(), Value::Object(fc));
                     if let Some(sig) = signature
                         .as_ref()
+                        .filter(|s| is_real_gemini_thought_signature(s))
                         .map(|s| s.raw_signature.as_str())
-                        .filter(|s| !s.is_empty() && !is_mock_thought_signature(s))
                     {
                         part.insert("thoughtSignature".to_owned(), Value::String(sig.to_owned()));
                     }
@@ -3911,6 +3912,61 @@ mod tests {
             strip_gemini_tool_transport_prefixes("mcp_crag_read_file"),
             "read_file"
         );
+    }
+
+    #[test]
+    fn gemini_signature_excludes_foreign_thinking_text_and_tool_blocks() {
+        let sig = VendorSignature::new(VendorProto::Anthropic, None, "foreign_signature_5577");
+        let mut enc = GeminiStreamEncoder::sse();
+        let mut out = BytesMut::new();
+        let mut collector = FlatResultCollector::new();
+        for ev in [
+            FlatStreamEvent::ThinkingDelta {
+                index: 0,
+                text: "plan".into(),
+            },
+            FlatStreamEvent::ThinkingSignature {
+                index: 0,
+                signature: sig.clone(),
+            },
+            FlatStreamEvent::TextDelta {
+                index: 1,
+                text: "ok".into(),
+                phase: None,
+            },
+            FlatStreamEvent::TextSignature {
+                index: 1,
+                signature: sig.clone(),
+            },
+            FlatStreamEvent::ToolCallStart {
+                index: 2,
+                call_id: "c1".into(),
+                name: "ping".into(),
+                signature: Some(sig),
+                is_custom: false,
+                namespace: None,
+            },
+            FlatStreamEvent::ToolCallEnd {
+                index: 2,
+                call_id: None,
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                stop_sequence: None,
+                safeguard_results: None,
+            },
+        ] {
+            collector.push(ev.clone());
+            enc.encode(ev, &mut out).unwrap();
+        }
+        let rendered = GeminiResponseRenderer
+            .render(&collector.finish().unwrap())
+            .unwrap();
+        for bytes in [&out[..], &rendered.body[..]] {
+            let body = std::str::from_utf8(bytes).unwrap();
+            assert!(body.contains("ping"));
+            assert!(!body.contains("foreign_signature_5577"), "{body}");
+        }
     }
 
     #[test]
