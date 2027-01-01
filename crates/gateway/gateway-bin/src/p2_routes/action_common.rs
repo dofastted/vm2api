@@ -827,7 +827,7 @@ pub(crate) fn schedule_error_to_response(err: ScheduleError) -> Response {
         return resp;
     }
     if let ScheduleError::PoolExhausted { explain, .. } = &err
-        && scheduler_core::admission::degraded_images_exhausted(explain)
+        && explain.degraded_images_exhausted
     {
         return localized_error_response(
             WireProtocol::OpenAiResponses,

@@ -1921,11 +1921,26 @@ pub fn classify_node_with_state(
 
 pub const DEGRADED_IMAGES_PAUSED: &str = "openai_degraded_images_paused";
 
-pub fn degraded_images_exhausted(explain: &scheduler_proto::DecisionExplain) -> bool {
-    !explain.admitted_before_rank
-        && explain.excluded.iter().any(|e| {
-            e.reason == ExcludeReason::NotSchedulable && e.detail == DEGRADED_IMAGES_PAUSED
-        })
+pub(crate) fn only_paused_image_slots(req: &AcquireRequest, excluded: &[ExcludedEntry]) -> bool {
+    use ExcludeReason as R;
+    let mut paused = false;
+    for entry in excluded {
+        match entry.reason {
+            R::NotSchedulable if entry.detail == DEGRADED_IMAGES_PAUSED => paused = true,
+            R::ExplicitExclude if req.exclude_nodes.contains(&entry.node) => {}
+            R::MemberDisabled
+            | R::NodeDisabled
+            | R::NodeMissing
+            | R::KeyScopeFiltered
+            | R::TenantMismatch
+            | R::ModelUnsupported
+            | R::CapabilityMismatch
+            | R::PermanentUnschedulable
+            | R::NotSchedulable => {}
+            _ => return false,
+        }
+    }
+    paused
 }
 
 pub(crate) fn openai_degraded_blocks(

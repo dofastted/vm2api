@@ -195,7 +195,7 @@
 
 `PUT /api/panel/plugins/openai-degraded` 的 `config.restrict_images_on_degraded` 是布尔值，默认 `false`。插件启用且设为 `true` 时，已受限的 Codex 槽位暂停文本和生图请求，保留管理员诊断和恢复探针。仅记录降级、未受限的槽位不受此开关影响。关闭开关或停用插件后，已受限槽位恢复原有的生图豁免。
 
-受限槽的 `image_key_available` 表示降级限制是否放行生图。调度器仍会检查密钥授权、套餐和额度。因暂停生图而在当前池没有其他可选账号时，立即返回 `503 openai_degraded_images_paused`，不转入备用池，不扣费。
+受限槽的 `image_key_available` 表示降级限制是否放行生图。同池其他账号仍按原有规则排队、等待冷却恢复或报告每日生图限额。当前池仅剩暂停生图的账号时，不转入备用池，但仍尝试密钥显式授权的其他路由。若最终仅因暂停生图而无可用账号，返回 `503 openai_degraded_images_paused`，不扣费。
 
 自动受限的槽位在同一轮通过音频和答题复测后解除限制。若 `recovery_warmup_concurrency` 大于 0，恢复后按它和原并发上限的较小值运行 `recovery_warmup_hours` 小时，随后自动回到原并发。整个过程不修改 `schedulable` 或 `max_concurrency`。
 
