@@ -44,9 +44,21 @@ if (args[0] === 'compose') {
     console.log(JSON.stringify({ services: { vm2api: { volumes } } }))
   }
   if (args.includes('up') && process.env.STALE_BACKEND !== '1') {
-    fs.writeFileSync(process.env.BOOT_VERSION, 'v1.2.7')
+    if (args.includes('--no-build')) {
+      if (process.env.FAIL_ROLLBACK === '1') process.exit(1)
+      fs.writeFileSync(process.env.BOOT_VERSION, 'v1.2.6')
+    } else {
+      fs.writeFileSync(process.env.BOOT_VERSION, 'v1.2.7')
+      if (process.env.FAIL_UP === '1') process.exit(1)
+    }
   }
+} else if (args[0] === 'image' && args[1] === 'tag') {
+  process.exit(args[2] === 'sha256:' + 'a'.repeat(64) && args[3] === 'vm2api-rollback:' + 'a'.repeat(64) ? 0 : 1)
 } else if (args[0] === 'inspect') {
+  if (args.includes('{{.Image}}')) {
+    console.log('sha256:' + 'a'.repeat(64))
+    process.exit(0)
+  }
   console.log(process.env.SAME_CONTAINER === '1' ? 'old-id' : 'new-id')
 } else if (args[0] === 'exec') {
   const interactive = args[1] === '-i'
@@ -58,8 +70,21 @@ if (args[0] === 'compose') {
   const hasCli = [upgraded ? 'after' : 'before', 'both'].includes(process.env.FAKE_GATEWAY_CLI)
   if (fullCmd[0] === 'sh' && String(fullCmd[2]).includes('grep -qaF')) process.exit(hasCli ? 0 : 1)
   if (fullCmd[0] === '/opt/vm2api/image-bin/kin-gateway') {
-    if (!hasCli) process.exit(99)
     const [, sub, mode] = fullCmd
+    if (sub === 'upgrade-probe' && mode === 'drain') {
+      if (process.env.DRAIN_TIMEOUT === '1') {
+        console.error('drain timeout: vm-01')
+        process.exit(1)
+      }
+      console.log('v1.2.6')
+      process.exit(0)
+    }
+    if (sub === 'upgrade-probe' && mode === 'resume') process.exit(process.env.FAIL_RESUME === '1' ? 1 : 0)
+    if (!hasCli) process.exit(99)
+    if (sub === 'upgrade-probe' && mode === 'verify') {
+      if (fullCmd[3] !== fs.readFileSync(process.env.BOOT_VERSION, 'utf8')) process.exit(1)
+      if (!upgraded && process.env.FAIL_OLD_VERIFY === '1') process.exit(1)
+    }
     if (sub === 'upgrade-probe' && mode === 'snapshot') console.log('["vm-01"]')
     if (sub === 'crag-os-sync' && fullCmd.includes('--check')) process.exit(process.env.CRAG_OS_UP_TO_DATE === '1' ? 0 : 1)
     if (sub === 'update-crag' && process.env.FAIL_UPDATE_CRAG === '1') process.exit(1)
@@ -310,6 +335,45 @@ exec ${realGit} "$@"
   }
 }
 
+test('one-click upgrade drains after preparation and releases maintenance immediately after verification', async () => {
+  const result = await runUpgrade({ source: false, env: { FAKE_GATEWAY_CLI: 'both' } })
+  assert.equal(result.code, 0, result.stderr)
+  const steps = ['pull', 'run', 'drain', 'up', 'verify', 'resume', 'fleet-services']
+  assert.deepEqual(
+    result.calls.flatMap((args) => steps.filter((step) => args.includes(step))),
+    steps,
+  )
+  const lost = await runUpgrade({ source: false, env: { FAKE_GATEWAY_CLI: 'both', FAIL_RESUME: '1' } })
+  assert.equal(lost.code, 75)
+  assert.equal(lost.calls.filter((args) => args.includes('up')).length, 1)
+})
+
+test('drain timeout leaves both types of installation on the old version', async () => {
+  for (const source of [true, false]) {
+    const result = await runUpgrade({ source, env: { DRAIN_TIMEOUT: '1', FAKE_GATEWAY_CLI: 'both' } })
+    assert.equal(result.code, 1)
+    assert.match(result.stderr, /vm-01/)
+    assert.equal(result.calls.filter((args) => args.includes('up')).length, 0)
+    assert.equal(result.version, '1.2.6\n')
+    assert.match(result.env, /^VM2API_IMAGE_TAG=v1\.2\.6$/m)
+    if (source) assert.equal(result.head, 'production')
+  }
+})
+
+test('failed replacement verifies the previous image before resuming and keeps failed rollbacks closed', async () => {
+  for (const fault of [{}, { FAIL_ROLLBACK: '1' }, { FAIL_OLD_VERIFY: '1' }]) {
+    const result = await runUpgrade({ source: false, env: { FAKE_GATEWAY_CLI: 'both', FAIL_UP: '1', ...fault } })
+    assert.equal(result.code, 1)
+    const replacements = result.calls.filter((args) => args.includes('up'))
+    assert.equal(replacements.length, 2)
+    assert.ok(replacements[1].includes('--no-build') && replacements[1].includes('--no-deps'))
+    assert.match(result.env, /^VM2API_IMAGE_TAG=v1\.2\.6$/m)
+    const resumed = result.calls.filter((args) => args.includes('resume'))
+    assert.equal(resumed.length, Object.keys(fault).length ? 0 : 1)
+    if (resumed.length) assert.deepEqual(cliCalls(result).at(-2), ['upgrade-probe', 'verify', 'v1.2.6', '["vm-01"]'])
+  }
+})
+
 test('source upgrade builds the backend, preserves overrides, recreates it, and verifies its HTTP version', async () => {
   const result = await runUpgrade()
   assert.equal(result.code, 0, result.stderr)
@@ -454,9 +518,10 @@ test('unchanged container ID cannot be reported as a successful restart', async 
   const result = await runUpgrade({ env: { SAME_CONTAINER: '1' } })
   assert.equal(result.code, 1)
   assert.match(result.stderr, /did not replace/)
-  assert.equal(result.version, '1.2.7\n', 'do not roll back source after container recreation was attempted')
-  assert.equal(result.head, '')
-  assert.ok(!result.calls.some((args) => args[0] === 'exec' && args.includes('verify')))
+  assert.equal(result.version, '1.2.6\n')
+  assert.equal(result.head, 'production')
+  assert.ok(!result.calls.some((args) => args.includes('verify') && args.includes('v1.2.7')))
+  assert.match(result.stderr, /Rolled back and verified v1\.2\.6/)
 })
 
 test('a healthy but stale backend is an upgrade failure', async () => {
@@ -472,6 +537,8 @@ test('a new backend version with broken kernel auth cannot report upgrade succes
   assert.match(result.stdout, /Recording healthy slot kernels before upgrade: \["vm-01"\]/)
   assert.match(result.stderr, /Previously healthy slot vm-01 failed kernel verification/)
   assert.equal(result.version, '1.2.6\n')
+  assert.match(result.stderr, /Rolled back and verified v1\.2\.6/)
+  assert.match(result.env, /^VM2API_IMAGE_TAG=v1\.2\.6$/m)
 })
 
 test('busy but healthy kernels survive upgrade verification', async () => {
@@ -872,7 +939,9 @@ test('upgrading to an image with the subcommands probes the old one with Node an
   assert.equal(result.code, 0, result.stderr)
   assert.ok(result.calls.some((args) => args[2] === 'node' && args.includes('snapshot')))
   assert.deepEqual(cliCalls(result), [
+    ['upgrade-probe', 'drain', 'old-id', 'v1.2.7', '["vm-01"]'],
     ['upgrade-probe', 'verify', 'v1.2.7', '["vm-01"]'],
+    ['upgrade-probe', 'resume', 'old-id'],
     ['crag-os-sync', '--dest=/opt/vm2api', '--manifest=/opt/vm2api/deploy/payload.json', '--if-pinned', '--check'],
     ['crag-os-sync', '--dest=/opt/vm2api', '--manifest=/opt/vm2api/deploy/payload.json', '--if-pinned'],
     ['update-crag', '/opt/vm2api'],
@@ -896,7 +965,11 @@ test('an up-to-date image is snapshotted through kin-gateway, and its failures k
 test('downgrading to an image without the subcommands verifies it with Node again', async () => {
   const result = await runUpgrade({ source: false, env: { ...ALL_HELPERS, FAKE_GATEWAY_CLI: 'before' } })
   assert.equal(result.code, 0, result.stderr)
-  assert.deepEqual(cliCalls(result), [['upgrade-probe', 'snapshot', 'v1.2.7']])
+  assert.deepEqual(cliCalls(result), [
+    ['upgrade-probe', 'snapshot', 'v1.2.7'],
+    ['upgrade-probe', 'drain', 'old-id', 'v1.2.7', '["vm-01"]'],
+    ['upgrade-probe', 'resume', 'old-id'],
+  ])
   assert.ok(result.calls.some((args) => args[2] === 'node' && args.includes('verify') && args.includes('["vm-01"]')))
   assert.equal(
     mjsCalls(result).filter((args) => args.includes('/opt/vm2api/legacy/scripts/fleet-services.mjs')).length,

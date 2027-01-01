@@ -4,11 +4,13 @@ use reqwest::header::RETRY_AFTER;
 use serde_json::Value;
 use vm2_slot::env::SlotEnv;
 
-use super::panel_client::Gateway;
+use super::panel_client::{ApiError, Gateway};
 
 const USAGE: &str = "\
 Usage: kin-gateway upgrade-probe snapshot <tag>
        kin-gateway upgrade-probe verify <tag> <baseline>
+       kin-gateway upgrade-probe drain <operation> <tag> <baseline>
+       kin-gateway upgrade-probe resume <operation>
 
 snapshot prints the running slots whose kernel is healthy as a JSON array.
 verify fails unless the panel reports <tag> and every slot of <baseline> is still healthy.
@@ -35,6 +37,12 @@ pub fn run(args: &[String]) -> i32 {
     let mode = match words.as_slice() {
         ["snapshot", _] => Mode::Snapshot,
         ["verify", tag, baseline] => Mode::Verify { tag, baseline },
+        ["drain", owner, target, baseline] => Mode::Drain {
+            owner,
+            target,
+            baseline,
+        },
+        ["resume", owner] => Mode::Resume { owner },
         _ => {
             eprint!("{USAGE}");
             return 64;
@@ -64,7 +72,7 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
-fn process_env() -> SlotEnv {
+pub(crate) fn process_env() -> SlotEnv {
     ENV_KEYS
         .into_iter()
         .fold(SlotEnv::from_process(), |env, key| {
@@ -78,7 +86,18 @@ fn process_env() -> SlotEnv {
 #[derive(Clone, Copy)]
 enum Mode<'a> {
     Snapshot,
-    Verify { tag: &'a str, baseline: &'a str },
+    Verify {
+        tag: &'a str,
+        baseline: &'a str,
+    },
+    Drain {
+        owner: &'a str,
+        target: &'a str,
+        baseline: &'a str,
+    },
+    Resume {
+        owner: &'a str,
+    },
 }
 
 struct Reader {
@@ -161,9 +180,68 @@ fn kernel_healthy(detail: &Value) -> bool {
         })
 }
 
+pub(crate) async fn verify_recovery(
+    env: &SlotEnv,
+    previous: &str,
+    target: &str,
+    baseline: &str,
+) -> Result<(), String> {
+    let version = Reader::new(env)?.json("/api/panel/version").await?;
+    let tag = version["current_tag"].as_str().ok_or("missing version")?;
+    const VERIFIED_RESUME_FAILED: u64 = 75;
+    let rollback = version["upgrade"]["state"] == "failed"
+        && version["upgrade"]["exit_code"] != VERIFIED_RESUME_FAILED;
+    if tag != previous && (tag != target || rollback) {
+        return Err("previous version has not been restored".into());
+    }
+    probe(env, Mode::Verify { tag, baseline }).await.map(|_| ())
+}
+
 async fn probe(env: &SlotEnv, mode: Mode<'_>) -> Result<Option<Vec<String>>, String> {
     let mut reader = Reader::new(env)?;
     match mode {
+        Mode::Drain { owner, .. } | Mode::Resume { owner } => {
+            let (action, target, baseline) = if let Mode::Drain {
+                target, baseline, ..
+            } = mode
+            {
+                ("drain", target, baseline)
+            } else {
+                ("resume", "", "")
+            };
+            let result = reader
+                .gateway
+                .post(
+                    "/api/panel/update",
+                    &serde_json::json!({"maintenance":action, "owner":owner, "confirm":true, "target":target, "baseline":baseline}),
+                    Duration::from_secs(135),
+                )
+                .await
+                .map_err(|error| match error {
+                    ApiError::Unanswered(message) => message,
+                    ApiError::Refused {
+                        status,
+                        message,
+                        data,
+                        ..
+                    } => format!(
+                        "{action}: HTTP {status}: {message}, busy slots: {}",
+                        data["busy_slots"]
+                    ),
+                })?;
+            let expected = if action == "drain" { "upgrade" } else { "off" };
+            if result["maintenance"]["mode"] != expected {
+                return Err(format!("{action}: unexpected maintenance state"));
+            }
+            if action == "drain" {
+                let tag = result["current_tag"]
+                    .as_str()
+                    .filter(|tag| vm2_panel::handlers::release::is_release_tag(tag))
+                    .ok_or("Invalid current release tag")?;
+                println!("{tag}");
+            }
+            Ok(None)
+        }
         Mode::Snapshot => {
             let list = reader.json("/api/panel/vms").await?;
             let vms = list

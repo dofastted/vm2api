@@ -43,6 +43,14 @@ export type ReleaseStatus = {
   target?: string
   command?: string
   message?: string
+  maintenance?: {
+    mode: 'off' | 'manual' | 'upgrade'
+    in_flight: number
+    busy_slots: string[]
+    timed_out: boolean
+    message: string
+    bluegreen?: boolean
+  }
   upgrade?: {
     state: 'running' | 'succeeded' | 'failed'
     target: string

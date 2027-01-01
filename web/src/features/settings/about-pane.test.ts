@@ -105,6 +105,22 @@ function renderStatus(
 }
 
 describe('release check display', () => {
+  it('shows the current drain count, busy slots and the manual maintenance action', () => {
+    const html = renderStatus({
+      maintenance: {
+        mode: 'manual',
+        in_flight: 3,
+        busy_slots: ['vm-01'],
+        message: '请稍后回来',
+        timed_out: false,
+      },
+    })
+    expect(html).toContain('在途 3')
+    expect(html).toContain('vm-01')
+    expect(html).toContain('请稍后回来')
+    expect(html).toContain('恢复放行')
+  })
+
   it('never labels a failed check as up to date (including older API responses)', () => {
     const html = renderStatus({ source_error: 'github_http_503' })
     expect(html).not.toContain('已是最新')

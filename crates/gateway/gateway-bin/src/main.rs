@@ -232,7 +232,13 @@ async fn run_gateway(
     if let Some(cp) = control_plane.as_ref() {
         http_state = http_state.with_control_plane(Arc::clone(cp));
     }
-    let router = build_gateway_router(http_state);
+    let maintenance = gateway_bin::maintenance::Maintenance::open(
+        &cfg.data_dir,
+        Arc::clone(&engine),
+        Arc::clone(&route_ownership),
+        cfg.bluegreen_enabled,
+    )?;
+    let router = Arc::new(maintenance).wrap(build_gateway_router(http_state));
 
     let addr: SocketAddr = format!("{}:{}", cfg.listen_host, cfg.listen_port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
