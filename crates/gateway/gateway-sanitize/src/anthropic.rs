@@ -2509,7 +2509,7 @@ fn cc_memory_dir_for(project: &str, home: &str, target_os: gateway_ir::CwdOsFami
     }
 }
 
-fn record_project_slug_prefixes(draft: &mut AttemptDraft) {
+pub(crate) fn record_project_slug_prefixes(draft: &mut AttemptDraft) {
     use crate::home_path_unify::cc_project_slug;
 
     let Some(state) = &draft.home_path_result else {

@@ -1217,6 +1217,8 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let gem_cap_srv = Arc::clone(&gem_captured);
 
+    const SLOT_MEMORY: &str =
+        "/home/techacc/.claude/projects/-home-techacc-work-demo/memory/中文.md";
     let gem_sse = concat!(
         "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Inspected /home/techacc/gemapp/index.ts\"},{\"functionCall\":{\"id\":\"fc_gem_1\",\"name\":\"read_file\",\"args\":{\"path\":\"/home/techacc/gemapp/index.ts\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":12,\"totalTokenCount\":22}}\n\n",
     );
@@ -1257,14 +1259,18 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
                                     .unwrap(),
                             );
                         }
-                        cap.lock()
-                            .unwrap()
-                            .push(serde_json::from_slice(&body).unwrap_or(Value::Null));
+                        let request: Value = serde_json::from_slice(&body).unwrap();
+                        let reply = if request.to_string().contains("/work/demo/src") {
+                            gem_sse.replace("/home/techacc/gemapp/index.ts", SLOT_MEMORY)
+                        } else {
+                            gem_sse.to_owned()
+                        };
+                        cap.lock().unwrap().push(request);
                         Ok::<_, std::convert::Infallible>(
                             http::Response::builder()
                                 .status(StatusCode::OK)
                                 .header("content-type", "text/event-stream")
-                                .body(Full::new(Bytes::from_static(gem_sse.as_bytes())))
+                                .body(Full::new(Bytes::from(reply)))
                                 .unwrap(),
                         )
                     }
@@ -1330,6 +1336,7 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
                         "craggemini_preserve_thought_signatures": true
                     },
                     "codex": {
+                        "clients": {"claude_code": "allow"},
                         "upstream_transport": "http"
                     }
                 }),
@@ -2383,6 +2390,68 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
         parts[1]["functionCall"]["args"]["path"],
         r"C:\Users\admin\gemapp\index.ts"
     );
+
+    codex_responses
+        .lock()
+        .unwrap()
+        .push_back(codex_sse_t1.replace("/home/techacc/repo/main.rs", SLOT_MEMORY));
+    let mut paths = Vec::new();
+    for (model, pool, captured) in [
+        ("gpt-5.4", "__virtual_codex__", &codex_captured),
+        ("gemini-2.5-flash", "__virtual_gemini__", &gem_captured),
+    ] {
+        let body = json!({
+            "model": model, "stream": false, "max_tokens": 256,
+            "system": [{"type":"text","text":"# Environment\n - Primary working directory: /Users/alice/work/demo/src\n - Platform: darwin"}],
+            "messages": [{"role":"user","content":"Read memory for /Users/alice/work/demo/src"}],
+            "tools": [{"name":"read_file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert("x-app", HeaderValue::from_static("cli"));
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static("claude-cli/2.1.0 (external, cli)"),
+        );
+        let response = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::from(format!("req-memory-{model}")),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers,
+                raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+                api_key: api_key_for(pool),
+                client_ip: None,
+                device_id: None,
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(response) = response else {
+            panic!("expected Messages JSON for {model}");
+        };
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{model}: {:?}",
+            response.body
+        );
+        let sent = captured.lock().unwrap().last().unwrap().to_string();
+        assert!(
+            sent.contains("/home/techacc/work/demo/src"),
+            "{model}: {sent}"
+        );
+        assert!(!sent.contains(SLOT_MEMORY));
+        let message: Value = serde_json::from_slice(&response.body).unwrap();
+        let tool = message["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|block| block["type"] == "tool_use")
+            .unwrap();
+        paths.push(tool["input"]["path"].clone());
+    }
+    let expected = "/Users/alice/.claude/projects/-Users-alice-work-demo/memory/中文.md";
+    assert_eq!(paths, [expected, expected]);
 
     let direct_body = json!({
         "model": "claude-sonnet-4-6",
