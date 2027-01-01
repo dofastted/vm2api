@@ -7,6 +7,7 @@ import type { GeminiSeats } from '@/features/import/gemini-operations'
 import { anthropicFailureText } from '@/features/proxies/proxy-anthropic'
 import {
   proxyBoundIds,
+  vmUsedSeats,
   proxyIsLocal,
   proxyLabel,
 } from '@/features/proxies/proxy-sort'
@@ -54,12 +55,15 @@ export function isProxyFailedOrDead(proxy: VmProxySnap): boolean {
 }
 
 export function isProxyIdleExternal(
-  proxy: VmProxySnap,
+  proxy: ProxyPoolRow,
   gemini?: GeminiSeats | null
 ): boolean {
+  const used = proxy.seats?.gemini?.used
+  if (used === null && gemini !== undefined) return false
   return (
     !proxyIsLocal(proxy) &&
-    proxyBoundIds(proxy).length === 0 &&
+    vmUsedSeats(proxy) === 0 &&
+    !used &&
     (gemini !== null || !proxyTakesGemini(proxy)) &&
     geminiReferences(proxy.id || '', gemini).length === 0
   )

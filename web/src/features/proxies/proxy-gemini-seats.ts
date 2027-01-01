@@ -1,3 +1,6 @@
+import { useEffect, useState } from 'react'
+import type { UseQueryResult } from '@tanstack/react-query'
+import type { ProxyBindingInfo, ProxyPoolRow } from '@/types/panel-proxy'
 import type { VmProxySnap } from '@/types/panel-vm'
 import {
   type GeminiSeats,
@@ -7,8 +10,8 @@ import {
 } from '@/features/import/gemini-operations'
 import {
   type ProxyFilter,
-  proxyBindable,
   proxyHealthKey,
+  proxyIsInvalid,
   proxyIsLocal,
   proxyMatchesQuery,
 } from './proxy-sort'
@@ -51,6 +54,13 @@ export function proxyTakesGemini(prx: VmProxySnap): boolean {
   )
 }
 
+export function canBindGemini(prx: ProxyPoolRow) {
+  return (
+    prx.eligibility?.gemini?.selectable ??
+    (proxyTakesGemini(prx) && !proxyIsInvalid(prx))
+  )
+}
+
 export function geminiNotConfigured(status?: {
   available: boolean
   host_installed?: boolean | null
@@ -69,21 +79,55 @@ export function geminiNotConfigured(status?: {
   )
 }
 
+const retryDelays = [500, 1000, 2000]
+
+export function geminiSeatRetryDelay(
+  rows: readonly ProxyBindingInfo[] | undefined,
+  enabled: boolean,
+  attempts: number
+) {
+  if (!enabled || !rows?.some((row) => row.seats?.gemini?.used === null))
+    return false
+  return attempts < retryDelays.length ? retryDelays[attempts] : 'manual'
+}
+
+export function useGeminiSeatRetry(
+  {
+    data,
+    refetch,
+    isFetching,
+  }: Pick<
+    UseQueryResult<{ proxies?: ProxyBindingInfo[] }>,
+    'data' | 'refetch' | 'isFetching'
+  >,
+  enabled: boolean
+) {
+  const [attempts, setAttempts] = useState(0)
+  const delay = geminiSeatRetryDelay(data?.proxies, enabled, attempts)
+  if (delay === false && attempts) setAttempts(0)
+
+  useEffect(() => {
+    if (isFetching || typeof delay !== 'number') return
+    const timer = setTimeout(() => {
+      setAttempts((n) => n + 1)
+      void refetch({ cancelRefetch: false })
+    }, delay)
+    return () => clearTimeout(timer)
+  }, [delay, isFetching, refetch])
+
+  if (delay === 'manual' && !isFetching)
+    return () => void refetch({ cancelRefetch: false })
+}
+
 export function proxyInGeminiFilter(
-  prx: VmProxySnap,
+  prx: ProxyPoolRow,
   filter: ProxyFilter,
   seats: GeminiSeats
 ): boolean {
   if (filter === 'all') return true
-  const { used, limit } = geminiSeatsOf(prx.id || '', seats)
-  if (filter === 'open')
-    return (
-      proxyTakesGemini(prx) &&
-      proxyBindable(prx) &&
-      prx.status !== 'fail' &&
-      used < limit
-    )
-  if (filter === 'full') return used >= limit
+  const usage = geminiSeatsOf(prx, seats)
+  if (filter === 'open') return !!usage?.free && canBindGemini(prx)
+  if (filter === 'full') return usage?.free === 0
   return proxyHealthKey(prx) === filter
 }
 

@@ -687,7 +687,11 @@ export function OnboardFlow() {
           }
         >
           {current && !pinned ? (
-            <ImportProxyStep vmId={current.id} nodeId={current.node_id} />
+            <ImportProxyStep
+              vmId={current.id}
+              nodeId={current.node_id}
+              platform={isCodexVm(current) ? 'codex' : 'claude'}
+            />
           ) : null}
         </Step>
 

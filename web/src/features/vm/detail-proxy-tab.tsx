@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import type { Vm, VmProxySnap } from '@/types/panel-vm'
 import { cn } from '@/lib/utils'
+import { isCodexVm } from '@/lib/vm-kind'
 import {
   localProxyText,
   localProxyOptsFromProxy,
@@ -69,6 +70,7 @@ export function VmProxyTab(props: VmProxyTabProps) {
   const labelOpts = localProxyOptsFromProxy(proxy, fallbackOpts)
   const localLabel = localProxyText(labelOpts)
   const { choices, actions, options } = vmProxySelection(pool, poolLimit, {
+    platform: isCodexVm(vm) ? 'codex' : 'claude',
     vmId: vm.id,
     owner: vm.owner_user_id,
     nodeId: vm.node_id ?? null,

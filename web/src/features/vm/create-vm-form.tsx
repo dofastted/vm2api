@@ -430,7 +430,10 @@ export function useCreateVmDraft({
     runtimeType === 'kvm' &&
     !placement.nodeId &&
     kvmAvail.status === 'loading'
-  const exit = useCreateExit(platform === 'openai' ? '' : placement.nodeId)
+  const exit = useCreateExit(
+    platform === 'openai' ? '' : placement.nodeId,
+    platform === 'openai' ? 'codex' : 'claude'
+  )
   const customSpecs = (createOptions.data?.custom_specs ?? []).filter(
     (s) => s.os === computerOs
   )
@@ -470,6 +473,7 @@ export function useCreateVmDraft({
           ? resolveAccountProxy(
               exit.value,
               vmProxyOptions(exit.options, exit.poolLimit, {
+                platform: exit.platform,
                 dedicated: exit.dedicated,
               })
             )

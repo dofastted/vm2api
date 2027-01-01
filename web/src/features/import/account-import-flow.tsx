@@ -503,6 +503,7 @@ export function AccountImportFlow({
       : undefined
   const pool = extractBatchProxyPool(proxiesQ.data)
   const selection = vmProxySelection(proxies, pool.poolLimit, {
+    platform: isCodex ? 'codex' : 'claude',
     vmId: existing ? selectedVm?.id : undefined,
     nodeId: existing ? (selectedVm?.node_id ?? null) : state.nodeId || null,
     owner: existing ? selectedVm?.owner_user_id : null,

@@ -29,6 +29,7 @@ import { PageHeader } from '@/components/page-header'
 import { SectionSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
+import { geminiSeatsOf } from '@/features/import/gemini-operations'
 import { maintenanceQueryOptions } from '@/features/settings/gemini-maintenance'
 import { anthropicFailureText } from './proxy-anthropic'
 import { ProxyBatchBar } from './proxy-batch-bar'
@@ -51,6 +52,7 @@ import {
   proxyMatchesAccount,
   proxyInGeminiFilter,
   proxyPageGeminiSeats,
+  useGeminiSeatRetry,
 } from './proxy-gemini-seats'
 import { bindVmDragCleanup, createProxyHover } from './proxy-hover'
 import { ProxyImpact } from './proxy-impact'
@@ -207,22 +209,33 @@ export function ProxiesPage() {
       ? geminiInventory.data
       : undefined
   const checkInstallation =
-    canBatch &&
-    batchMode &&
-    inventory?.available === false &&
-    !inventory.environments?.length
+    canManage &&
+    (batchMode || list.some((row) => row.seats?.gemini?.used === null)) &&
+    !geminiInventory.isPending &&
+    !inventory?.environments?.length &&
+    (!inventory?.available || inventory.payload_state === 'not_configured')
   const maintenance = useQuery({
     ...maintenanceQueryOptions,
     enabled: checkInstallation,
   })
-  const noGeminiHost =
-    checkInstallation &&
-    maintenance.isSuccess &&
-    !maintenance.isFetching &&
-    geminiNotConfigured(maintenance.data)
-  const idleSeats = noGeminiHost ? undefined : inventory ? geminiSeats : null
+  const installation =
+    checkInstallation && maintenance.isSuccess && !maintenance.isFetching
+      ? maintenance.data
+      : undefined
+  const noGeminiHost = geminiNotConfigured(installation)
+  const displayedSeats = noGeminiHost ? undefined : geminiSeats
+  const idleSeats = inventory || noGeminiHost ? displayedSeats : null
+  const retryGemini = useGeminiSeatRetry(
+    px,
+    canManage &&
+      !noGeminiHost &&
+      (checkInstallation
+        ? !!installation &&
+          (installation.available || installation.host_installed === true)
+        : !!inventory?.available || !!inventory?.environments?.length)
+  )
 
-  const geminiFilterSeats = geminiFilter ? geminiSeats : null
+  const geminiFilterSeats = geminiFilter ? displayedSeats : null
   const sorted = useMemo(
     () =>
       sortedProxies(
@@ -230,7 +243,7 @@ export function ProxiesPage() {
         sortKey,
         sortDir,
         geminiFilterSeats
-          ? (p) => geminiFilterSeats.use.get(p.id || '')?.length ?? 0
+          ? (p) => geminiSeatsOf(p, geminiFilterSeats)?.used ?? null
           : undefined
       ),
     [list, sortKey, sortDir, geminiFilterSeats]
@@ -667,7 +680,8 @@ export function ProxiesPage() {
             vms={vms}
             ownerOf={ownerOf}
             poolLimit={bindLimit}
-            gemini={geminiSeats}
+            gemini={displayedSeats}
+            onRetryGemini={retryGemini}
             slotsUsed={slotsUsed}
             slotsCap={slotsCap}
             probeMin={probeMin}
@@ -788,7 +802,7 @@ export function ProxiesPage() {
                 ) : undefined
               }
               selection={batchSelection}
-              gemini={geminiSeats}
+              gemini={displayedSeats}
               geminiFilter={!!geminiFilterSeats}
               onGeminiFilter={setGeminiFilter}
             />
@@ -824,7 +838,7 @@ export function ProxiesPage() {
             drawer.open || manageLoaded ? (
               <Suspense fallback={null}>
                 <LazyProxyManagePanel
-                  gemini={geminiSeats}
+                  gemini={displayedSeats}
                   proxies={list}
                   bindLimit={bindLimit}
                   probeMin={probeMin}
