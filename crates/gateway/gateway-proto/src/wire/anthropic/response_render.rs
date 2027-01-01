@@ -207,19 +207,12 @@ impl AnthropicStreamEncoder {
         write_named_sse(out, "message_start", &payload);
     }
 
-    fn close_open_blocks(
-        &mut self,
-        out: &mut BytesMut,
-        except_upstream: Option<u32>,
-        include_tools: bool,
-    ) {
+    fn close_open_blocks(&mut self, out: &mut BytesMut, include_tools: bool) {
         let mut to_close: Vec<(u32, u32)> = self
             .upstream_to_client
             .iter()
-            .filter(|(u_idx, blk)| {
-                blk.open
-                    && Some(**u_idx) != except_upstream
-                    && (include_tools || blk.kind != AnthropicBlockKind::ToolUse)
+            .filter(|(_, blk)| {
+                blk.open && (include_tools || blk.kind != AnthropicBlockKind::ToolUse)
             })
             .map(|(u_idx, blk)| (blk.client_index, *u_idx))
             .collect();
@@ -267,7 +260,7 @@ impl AnthropicStreamEncoder {
             }
         }
         self.ensure_message_start(out);
-        self.close_open_blocks(out, Some(upstream_index), false);
+        self.close_open_blocks(out, false);
         let c_idx = self.next_client_index;
         self.next_client_index += 1;
 
@@ -309,7 +302,7 @@ impl AnthropicStreamEncoder {
 
     fn emit_signed_thinking_block(&mut self, out: &mut BytesMut, sig: &str) {
         self.ensure_message_start(out);
-        self.close_open_blocks(out, None, false);
+        self.close_open_blocks(out, false);
         let c_idx = self.next_client_index;
         self.next_client_index += 1;
         write_named_sse(
@@ -502,7 +495,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                             record_anthropic_signature_owner(&data, acct);
                         }
                         self.ensure_message_start(out);
-                        self.close_open_blocks(out, None, false);
+                        self.close_open_blocks(out, false);
                         let c_idx = self.next_client_index;
                         self.next_client_index += 1;
                         write_named_sse(
@@ -531,7 +524,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                         payload,
                     } => {
                         self.ensure_message_start(out);
-                        self.close_open_blocks(out, None, false);
+                        self.close_open_blocks(out, false);
                         let c_idx = self.next_client_index;
                         self.next_client_index += 1;
                         let blk_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
@@ -718,7 +711,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 if let Some(pending_sig) = self.pending_gemini_thought_signature.take() {
                     self.attach_or_emit_gemini_thought_signature(out, &pending_sig, true);
                 }
-                self.close_open_blocks(out, None, false);
+                self.close_open_blocks(out, false);
                 let c_idx = self.next_client_index;
                 self.next_client_index += 1;
                 let id = if call_id.trim().is_empty() {
@@ -842,7 +835,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 safeguard_results,
             } => {
                 self.ensure_message_start(out);
-                self.close_open_blocks(out, None, true);
+                self.close_open_blocks(out, true);
                 if let Some(sig) = self.pending_gemini_thought_signature.take()
                     && self.has_tool_call
                 {
