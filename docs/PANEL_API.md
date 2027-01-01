@@ -8,6 +8,14 @@
 
 `/admin/*` 仅 master / admin 角色。恢复备份期间协议口 503。
 
+## 升级维护
+
+沿用面板升级权限。`GET /api/panel/version` 的 `data.maintenance` 包含 `mode`（`off`、`manual`、`upgrade`）、`message`、`in_flight`、`busy_slots`、`timed_out` 和 `bluegreen`。在途数只统计模型入口，包含正在发送的流式响应。`timed_out` 为真时，`busy_slots` 保留超时当时的槽位。
+
+手动开启时向 `POST /api/panel/update` 提交 `{"confirm":true,"maintenance":"enable","message":"系统维护中，请稍后重试"}`。关闭用 `{"confirm":true,"maintenance":"disable"}`。提示最多 200 个字符，留空使用默认提示。正常一键升级请求也可以带 `message`。自动排空和验证期间普通手动操作返回 `409 maintenance_failed`。
+
+管理员人工核实后可向同一接口提交 `{"confirm":true,"maintenance":"force_resume","force_confirm":true}`。服务端重新查询升级助手。助手已结束或失败，或状态未知且 `data.maintenance.lease_expired` 为真时可强制放行。助手仍在运行时拒绝。详见[升级流程](DEPLOY.md#面板一键升级与维护模式)。
+
 ## RBAC
 
 | 角色 | 页面 | 能力 |

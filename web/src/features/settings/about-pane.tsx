@@ -9,6 +9,7 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Input } from '@/components/ui/input'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   changelogQueryOptions,
@@ -27,17 +28,31 @@ const UPGRADE_RESTART_GRACE_MS = 5 * 60 * 1000
 export function AboutPane() {
   const qc = useQueryClient()
   const [upgradeTarget, setUpgradeTarget] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string>()
   const version = useQuery({
     ...versionQueryOptions(),
     refetchInterval: (query) =>
-      upgradeTarget || query.state.data?.upgrade?.state === 'running'
+      upgradeTarget ||
+      query.state.data?.upgrade?.state === 'running' ||
+      (query.state.data?.maintenance &&
+        query.state.data.maintenance.mode !== 'off')
         ? 2000
         : false,
     refetchIntervalInBackground: false,
   })
   const changelog = useQuery(changelogQueryOptions())
   const [confirmOpen, setConfirmOpen] = useState(false)
+  const [forceOpen, setForceOpen] = useState(false)
   const data = version.data
+  const maintenance = data?.maintenance
+  const automatic = maintenance?.mode === 'upgrade'
+  const manual = maintenance?.mode === 'manual'
+  const canForce =
+    automatic &&
+    data?.upgrade?.state !== 'running' &&
+    (data?.upgrade?.state === 'failed' ||
+      data?.upgrade?.state === 'succeeded' ||
+      maintenance.lease_expired)
   const updateRunning = !!upgradeTarget || data?.upgrade?.state === 'running'
   const restartingDuringUpgrade =
     updateRunning &&
@@ -73,6 +88,32 @@ export function AboutPane() {
     },
   })
 
+  const toggle = useMutation({
+    mutationFn: (action: 'enable' | 'disable' | 'force_resume') =>
+      api<Pick<ReleaseStatus, 'maintenance'>>('/api/panel/update', {
+        method: 'POST',
+        body: JSON.stringify({
+          confirm: true,
+          maintenance: action,
+          force_confirm: action === 'force_resume',
+          message: notice,
+        }),
+      }),
+    onSuccess: (result, action) => {
+      if (action === 'force_resume') {
+        setForceOpen(false)
+        setUpgradeTarget(null)
+        toast.success('已强制恢复放行')
+      }
+      qc.setQueryData<ReleaseStatus>(
+        versionQueryOptions().queryKey,
+        (prev) => prev && { ...prev, maintenance: result.maintenance }
+      )
+      setNotice(undefined)
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
+
   const upgrade = useMutation({
     mutationFn: () =>
       api<ReleaseStatus>('/api/panel/update', {
@@ -80,6 +121,7 @@ export function AboutPane() {
         body: JSON.stringify({
           confirm: true,
           version: data?.latest_tag,
+          message: notice,
         }),
       }),
     onSuccess: async (payload) => {
@@ -186,8 +228,8 @@ export function AboutPane() {
               </AlertTitle>
               <AlertDescription>
                 {restartingDuringUpgrade
-                  ? '控制面正在重启（期间出现 502 或连接中断属正常现象），正在自动重连并等待版本验证，请勿关闭页面。'
-                  : '等待后端重启和版本验证。重启期间面板短暂断开或出现 502 属正常现象，请勿关闭页面或重复发起。'}
+                  ? '控制面正在重启，可能短暂出现 502 或连接中断。面板正在自动重连。'
+                  : '升级任务在后台运行。关闭页面不会中断升级，请勿重复发起。'}
               </AlertDescription>
             </Alert>
           ) : data?.upgrade?.state === 'failed' ? (
@@ -257,6 +299,79 @@ export function AboutPane() {
           <CardTitle>一键更新</CardTitle>
         </CardHeader>
         <CardContent className='space-y-3'>
+          {maintenance ? (
+            <section
+              aria-label='升级维护'
+              className='space-y-2 border-b pb-4 text-sm'
+            >
+              <div className='flex flex-wrap items-center justify-between gap-2'>
+                <p role='status'>
+                  {automatic
+                    ? '升级维护中'
+                    : manual
+                      ? '手动维护中'
+                      : '正常放行'}{' '}
+                  · 在途 {maintenance.in_flight}
+                </p>
+                <Button
+                  size='sm'
+                  variant={canForce ? 'destructive' : 'outline'}
+                  loading={toggle.isPending}
+                  disabled={
+                    (automatic ? !canForce : updateRunning) ||
+                    toggle.isPending ||
+                    upgrade.isPending
+                  }
+                  onClick={() =>
+                    canForce
+                      ? setForceOpen(true)
+                      : toggle.mutate(manual ? 'disable' : 'enable')
+                  }
+                >
+                  {canForce
+                    ? '强制恢复放行'
+                    : automatic
+                      ? '升级维护中'
+                      : manual
+                        ? '恢复放行'
+                        : '开启维护'}
+                </Button>
+              </div>
+              {maintenance.timed_out ? (
+                <p role='alert' className='text-destructive'>
+                  排空超时，升级已取消，已恢复放行。
+                </p>
+              ) : canForce ? (
+                <p role='alert' className='text-destructive'>
+                  自动验证尚未通过。请先检查升级日志、运行版本和槽位健康状态，再决定是否恢复放行。
+                </p>
+              ) : null}
+              {maintenance.busy_slots.length > 0 ? (
+                <p className='break-words'>
+                  {maintenance.timed_out ? '超时时仍忙的槽位' : '忙碌槽位'}{' '}
+                  {maintenance.busy_slots.join('、')}
+                </p>
+              ) : null}
+              <label className='grid gap-1.5'>
+                维护时返回给调用方的提示
+                <Input
+                  maxLength={200}
+                  value={notice ?? maintenance.message}
+                  disabled={
+                    automatic || manual || updateRunning || toggle.isPending
+                  }
+                  onChange={(event) => setNotice(event.target.value)}
+                />
+              </label>
+              <p className='text-xs text-muted-foreground'>
+                手动维护 10 分钟后自动结束。维护期间新模型请求返回
+                503，已开始的回复可正常完成。
+                {maintenance.bluegreen
+                  ? '蓝绿部署请使用 bg-deploy.sh，无需手动开启维护。'
+                  : '面板升级会自动开启维护，等待最多 2 分钟。排空超时会取消升级，版本和槽位验证通过后立即放行。'}
+              </p>
+            </section>
+          ) : null}
           <p className='text-sm text-muted-foreground'>
             在宿主机执行。保留 .env / vms / data。本地槽同步 kernel 与
             CLI；集群槽按同一份 kernel、cli-node 与 kin-egress
@@ -284,6 +399,9 @@ export function AboutPane() {
               disabled={
                 checkFailed ||
                 !data?.update_available ||
+                maintenance?.bluegreen ||
+                automatic ||
+                toggle.isPending ||
                 upgrade.isPending ||
                 updateRunning
               }
@@ -330,6 +448,18 @@ export function AboutPane() {
         </CardContent>
       </Card>
 
+      {canForce && (
+        <ConfirmDialog
+          open={forceOpen}
+          onOpenChange={setForceOpen}
+          title='强制恢复放行？'
+          desc='此操作会清除维护记录并立即接受新模型请求。版本或槽位仍有异常时，请求可能失败。请确认已人工检查服务状态。'
+          confirmText='确认强制恢复'
+          destructive
+          isLoading={toggle.isPending}
+          handleConfirm={() => toggle.mutate('force_resume')}
+        />
+      )}
       <ConfirmDialog
         open={confirmOpen}
         onOpenChange={setConfirmOpen}

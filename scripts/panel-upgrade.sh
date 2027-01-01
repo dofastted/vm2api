@@ -259,11 +259,66 @@ operator_config_reset_to_index() {
   done
 }
 
-finish_source_upgrade() {
+maintenance() {
+  docker exec "$CONTAINER" "$GATEWAY_CLI" upgrade-probe "$@"
+}
+
+resume_verified_target() {
+  rc=0
+  maintenance resume "$PREVIOUS_ID" || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    64)
+      help=$(maintenance --help) || return 1
+      case "$help" in
+        *'upgrade-probe resume'*) return 1 ;;
+        *'upgrade-probe verify'*) ;;
+        *) return 1 ;;
+      esac ;;
+    126|127) docker exec "$CONTAINER" test ! -x "$GATEWAY_CLI" || return 1 ;;
+    *) return 1 ;;
+  esac
+  docker exec "$CONTAINER" python3 -c '
+import json, os, pathlib, sys
+path = pathlib.Path(os.environ.get("KIN_DATA_DIR") or "/opt/vm2api/data") / "panel-upgrade.json"
+try:
+    if json.loads(path.read_bytes()).get("owner") != sys.argv[1]:
+        sys.exit("Maintenance record belongs to another operation")
+    path.unlink()
+except (OSError, ValueError, AttributeError):
+    sys.exit("Cannot clear legacy upgrade maintenance record")
+' "$PREVIOUS_ID"
+}
+
+restore_backend() {
+  COMPOSE_FILE_LIST=$ORIGINAL_FILES
+  rollback_image="vm2api-rollback:${OLD_IMAGE#sha256:}"
+  docker image tag "$OLD_IMAGE" "$rollback_image" || return 1
+  export VM2API_IMAGE=vm2api-rollback VM2API_IMAGE_TAG="${OLD_IMAGE#sha256:}" VM2API_ARM64_IMAGE="$rollback_image"
+  compose up -d --no-deps --no-build --pull never --force-recreate -t "$STOP_GRACE_SECONDS" vm2api || return 1
+  [ "$(docker inspect --format '{{.Image}}' "$CONTAINER")" = "$OLD_IMAGE" ] || return 1
+  attempt=0
+  while [ "$attempt" -lt 45 ]; do
+    if probe verify "$OLD_TAG" "$BASELINE"; then
+      maintenance resume "$PREVIOUS_ID" || return 1
+      echo "Rolled back and verified $OLD_TAG" >&2
+      return 0
+    fi
+    attempt=$((attempt + 1))
+    sleep 2
+  done
+  return 1
+}
+
+finish_upgrade() {
   status=$?
-  trap - EXIT
+  trap - EXIT HUP INT TERM
+  if [ "$status" -eq 0 ] || [ "$VERIFIED" = yes ]; then
+    rm -rf "$SOURCE_SNAPSHOT"
+    exit "$status"
+  fi
   restored=yes
-  if [ "$status" -ne 0 ] && [ "$SOURCE_SWITCHED" = yes ] && [ "$RECREATE_ATTEMPTED" = no ]; then
+  if [ "$SOURCE_SWITCHED" = yes ]; then
     if [ "$(git rev-parse HEAD)" != "$SOURCE_TARGET" ] ||
        ! source_staged_checkout_safe "$SOURCE_TARGET" "$SOURCE_HEAD" ||
        ! source_environment_checkout_safe "$SOURCE_TARGET" "$SOURCE_HEAD"; then
@@ -281,15 +336,24 @@ finish_source_upgrade() {
     if [ "$restored" = yes ]; then
       operator_config_put_back || restored=no
     fi
-    if [ "$restored" = yes ]; then
-      if [ -f "$SOURCE_SNAPSHOT/env" ]; then cp -p "$SOURCE_SNAPSHOT/env" .env || restored=no
-      else rm -f .env || restored=no; fi
-    fi
-    if [ "$restored" = yes ]; then echo 'Restored the previous source checkout and .env.' >&2
-    else echo "Could not safely restore source; preserved snapshot: $SOURCE_SNAPSHOT" >&2; fi
-  fi
-  if [ "$status" -ne 0 ] && [ "$SOURCE_SWITCHED" = no ]; then
+  elif [ "$SOURCE_SWITCHED" = no ]; then
     operator_config_put_back || restored=no
+  fi
+  if [ "$restored" = yes ] && [ "$SOURCE_SWITCHED" != no ]; then
+    if [ -f "$SOURCE_SNAPSHOT/env" ]; then cp -p "$SOURCE_SNAPSHOT/env" .env || restored=no
+    else rm -f .env || restored=no; fi
+  fi
+  if [ "$restored" = no ]; then
+    echo "Could not safely restore source; preserved snapshot: $SOURCE_SNAPSHOT" >&2
+  elif [ "$SOURCE_SWITCHED" = yes ]; then
+    echo 'Restored the previous source checkout and .env.' >&2
+  fi
+  if [ "$RECREATE_ATTEMPTED" = yes ]; then
+    if [ "$restored" != yes ] || ! restore_backend; then
+      echo 'Rollback could not be verified. Maintenance not released; check the control plane immediately.' >&2
+    fi
+  elif [ "$DRAIN_ATTEMPTED" = yes ]; then
+    maintenance resume "$PREVIOUS_ID" || echo 'No matching drain could be released; check maintenance status.' >&2
   fi
   [ "$restored" != yes ] || rm -rf "$SOURCE_SNAPSHOT"
   exit "$status"
@@ -298,7 +362,24 @@ finish_source_upgrade() {
 sleep 2
 BASELINE=$(probe snapshot "$TAG")
 echo "Recording healthy slot kernels before upgrade: $BASELINE"
+ORIGINAL_FILES=$COMPOSE_FILE_LIST
+OLD_IMAGE=$(docker inspect --format '{{.Image}}' "$PREVIOUS_ID")
+printf '%s\n' "$OLD_IMAGE" | grep -Eq '^sha256:[a-f0-9]{64}$' || exit 1
+RECREATE_ATTEMPTED=no
+DRAIN_ATTEMPTED=no
+VERIFIED=no
+SOURCE_SWITCHED=image
+SOURCE_SNAPSHOT=$(mktemp -d)
+if [ -e .env ] || [ -L .env ]; then
+  if ! [ -f .env ] || ! cp -pL .env "$SOURCE_SNAPSHOT/env"; then
+    rm -rf "$SOURCE_SNAPSHOT"
+    exit 1
+  fi
+fi
+trap finish_upgrade EXIT
+trap 'exit 1' HUP INT TERM
 if [ -e .git ]; then
+  SOURCE_SWITCHED=no
   if [ "$ARCH" = arm64 ]; then
     case ":$COMPOSE_FILE_LIST:" in
       *":$ROOT/docker-compose.arm64.yml:"*) ;;
@@ -310,13 +391,6 @@ if [ -e .git ]; then
   git config --global --add safe.directory "$ROOT"
   SOURCE_HEAD=$(git rev-parse --verify HEAD)
   SOURCE_BRANCH=$(git symbolic-ref -q --short HEAD || true)
-  SOURCE_SWITCHED=no
-  RECREATE_ATTEMPTED=no
-  SOURCE_SNAPSHOT=$(mktemp -d)
-  trap finish_source_upgrade EXIT
-  if [ -e .env ] || [ -L .env ]; then
-    [ -f .env ] && cp -pL .env "$SOURCE_SNAPSHOT/env" || exit 1
-  fi
   SOURCE_REMOTE=$(git remote get-url origin 2>/dev/null || true)
   [ -n "$SOURCE_REMOTE" ] || SOURCE_REMOTE=https://github.com/dofastted/vm2api.git
   git fetch --no-tags "$SOURCE_REMOTE" "refs/tags/$TAG"
@@ -425,6 +499,9 @@ resolve_stop_grace_seconds() {
 }
 
 STOP_GRACE_SECONDS=$(resolve_stop_grace_seconds)
+DRAIN_ATTEMPTED=yes
+OLD_TAG=$(maintenance drain "$PREVIOUS_ID" "$TAG" "$BASELINE")
+printf '%s\n' "$OLD_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || exit 1
 RECREATE_ATTEMPTED=yes
 compose up -d --no-deps --force-recreate -t "$STOP_GRACE_SECONDS" vm2api
 CURRENT_ID=$(docker inspect --format '{{.Id}}' "$CONTAINER")
@@ -436,6 +513,8 @@ fi
 attempt=0
 while [ "$attempt" -lt 45 ]; do
   if probe verify "$TAG" "$BASELINE"; then
+    VERIFIED=yes
+    resume_verified_target || exit 75
     [ -e .git ] || printf '%s\n' "${TAG#v}" > VERSION
     if [ ! -e .git ]; then
       INSTALLER_URL="https://raw.githubusercontent.com/${VM2API_GITHUB_REPO:-dofastted/vm2api}/$TAG/deploy/install.sh"

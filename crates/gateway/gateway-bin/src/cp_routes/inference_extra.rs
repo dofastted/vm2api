@@ -3020,12 +3020,13 @@ async fn open_codex_realtime_sideband(
             headers: up_headers,
             on_upgrade: upstream_upgrade,
         } => {
+            let maintenance = req.extensions_mut().remove::<Arc<InflightGuard>>();
             let client_upgrade = hyper::upgrade::on(&mut req);
             let registry = Arc::clone(dp.failover.codex_realtime_registry());
             let call_id_owned = call_id;
             let reg_seq = binding.registration_seq;
             tokio::spawn(async move {
-                let _guards = (inflight, conc_permit);
+                let _guards = (inflight, conc_permit, maintenance);
                 if let Ok((client_upgraded, upstream_upgraded)) =
                     tokio::try_join!(client_upgrade, upstream_upgrade)
                 {
