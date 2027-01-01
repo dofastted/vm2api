@@ -273,6 +273,8 @@ pub struct NodeTelemetryUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openai_degraded_restricted: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restrict_images_on_degraded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openai_degraded: Option<bool>,
     #[serde(
         default,

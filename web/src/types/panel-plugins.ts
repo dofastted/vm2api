@@ -97,6 +97,7 @@ export type OpenAiDegradedConfig = {
   passive_detect_enabled: boolean
   scheduled_probe_enabled?: boolean
   restrict_on_degraded: boolean
+  restrict_images_on_degraded?: boolean
   recovery_warmup_concurrency?: number
   recovery_warmup_hours?: number
   test_question_on_normal?: boolean

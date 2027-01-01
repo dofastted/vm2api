@@ -2085,6 +2085,13 @@ impl SchedulerEngine {
                 explain.excluded.extend(excluded);
             }
             explain.admitted_before_rank |= !admitted.is_empty();
+            if req.protocol == "openai.images" && admission::degraded_images_exhausted(&explain) {
+                explain.decide_us = t_total.elapsed().as_micros() as u64;
+                return Err(ScheduleError::PoolExhausted {
+                    retry_after_sec: None,
+                    explain: Box::new(explain),
+                });
+            }
             if req.input_audio
                 && req.is_tool_continuation
                 && continuing_node.is_none()

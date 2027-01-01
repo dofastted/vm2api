@@ -589,16 +589,16 @@ impl SchedulerPersistenceStore {
         &self,
     ) -> Result<Option<OpenAiDegradedTopology>, StoreError> {
         let client = self.topology_client().await?;
-        let rows = match client
-            .query(
+        let (rows, enabled_plugin) = match tokio::try_join!(
+            client.query(
                 "SELECT vm_id, status, restricted, last_signals_json FROM plugin_slot_states \
                  WHERE plugin_id = 'openai-degraded' \
                    AND (restricted OR status = 'degraded' \
                         OR (last_signals_json IS NOT NULL AND last_signals_json LIKE '%recovery_warmup%'))",
                 &[],
-            )
-            .await
-        {
+            ),
+            client.query_opt("SELECT config_json FROM plugins WHERE id = 'openai-degraded' AND enabled", &[]),
+        ) {
             Ok(rows) => rows,
             Err(e)
                 if e.as_db_error()
@@ -616,6 +616,15 @@ impl SchedulerPersistenceStore {
             }
         };
         let mut out = OpenAiDegradedTopology::default();
+        if let Some(plugin) = enabled_plugin {
+            let raw = plugin
+                .try_get::<_, &str>(0)
+                .map_err(|e| StoreError::Database(format!("plugins.config_json: {e}")))?;
+            out.enabled_config = Some(
+                serde_json::from_str(raw)
+                    .map_err(|e| StoreError::Database(format!("openai-degraded config: {e}")))?,
+            );
+        }
         for row in rows {
             let vm_id = row
                 .try_get::<_, &str>(0)
@@ -647,6 +656,7 @@ impl SchedulerPersistenceStore {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OpenAiDegradedTopology {
+    pub enabled_config: Option<Value>,
     pub degraded: HashMap<String, bool>,
     pub recovery_warmup: HashMap<String, scheduler_proto::RecoveryWarmupTelemetry>,
 }

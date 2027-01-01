@@ -716,6 +716,7 @@ struct PushedTelemetryState {
     last_full_at: u64,
     // Plugin decisions committed after this topology read started supersede its PG snapshot.
     degraded_changes: HashMap<CompactString, DegradedChange>,
+    image_policy_change: Option<bool>,
 }
 
 impl PushedTelemetryState {
@@ -724,13 +725,27 @@ impl PushedTelemetryState {
         self.last_full_at = 0;
     }
 
-    fn select(&mut self, mut batch: Vec<Value>, now_ms: u64, diff: bool) -> Vec<Value> {
+    fn select(
+        &mut self,
+        mut batch: Vec<Value>,
+        now_ms: u64,
+        diff: bool,
+        image_policy: Option<bool>,
+    ) -> Vec<Value> {
         if batch.is_empty() {
             self.by_key.clear();
             return batch;
         }
-        if !self.degraded_changes.is_empty() {
+        let image_policy = self.image_policy_change.or(image_policy);
+        if image_policy.is_some() || !self.degraded_changes.is_empty() {
             for row in &mut batch {
+                if let Some(pause) = image_policy
+                    && row["node_key"]
+                        .as_str()
+                        .is_some_and(|k| k.starts_with("codex_vm:"))
+                {
+                    row["restrict_images_on_degraded"] = Value::Bool(pause);
+                }
                 if let Some(key) = row["node_key"].as_str()
                     && let Some(&change) = self.degraded_changes.get(key)
                 {
@@ -1230,6 +1245,7 @@ impl GeminiHostInventory {
 
 struct GatheredTopology {
     routing_snapshot: Arc<gateway_store::RoutingSnapshot>,
+    restrict_images_on_degraded: Option<bool>,
     input: TopologyInput,
     records_fingerprint: u64,
     routing_version: u64,
@@ -1851,7 +1867,11 @@ impl RustTopologyController {
             }
         };
 
-        self.inner.pushed.lock().degraded_changes.clear();
+        {
+            let mut pushed = self.inner.pushed.lock();
+            pushed.degraded_changes.clear();
+            pushed.image_policy_change = None;
+        }
         let (disk_res, pg_reads, gemini_fetch_opt) = tokio::join!(
             disk_fut,
             self.inner.data_port.load_pg(&day_key),
@@ -2092,6 +2112,12 @@ impl RustTopologyController {
         };
         let daily_gate = Some(gate_cfg);
 
+        let restrict_images_on_degraded = pg.openai_degraded.as_ref().map(|topo| {
+            vm2_monitors::openai_degraded::OpenAiDegradedConfig::from_stored(
+                topo.enabled_config.as_ref(),
+            )
+            .restrict_images_on_degraded
+        });
         let (openai_degraded, openai_recovery_warmup) = match pg.openai_degraded {
             Some(topo) => (Some(topo.degraded), Some(topo.recovery_warmup)),
             None => (None, None),
@@ -2125,6 +2151,7 @@ impl RustTopologyController {
 
         Ok(GatheredTopology {
             routing_snapshot: routing_snap,
+            restrict_images_on_degraded,
             input,
             records_fingerprint: disk.records_fingerprint,
             routing_version,
@@ -2394,7 +2421,7 @@ impl RustTopologyController {
         let batch = vm2_schedcfg::telemetry::build_telemetry_batch(&gathered.input, &batch_live);
         // Serialize with engine publication (no I/O under lock) so a newer plugin push is not overwritten.
         let mut pushed = self.inner.pushed.lock();
-        let to_push = pushed.select(batch, now_u64, diff);
+        let to_push = pushed.select(batch, now_u64, diff, gathered.restrict_images_on_degraded);
         let mut nodes = Vec::with_capacity(to_push.len());
         let mut complete = true;
         for row in to_push {
@@ -4638,6 +4665,34 @@ impl WiredGatewayRuntime {
             return Err("standby topology unavailable before scheduler hydration");
         }
         Ok(())
+    }
+
+    pub(crate) fn degraded_image_policy_callback(&self) -> Arc<dyn Fn(bool) + Send + Sync> {
+        let engine = Arc::clone(&self.engine);
+        let controller = self.rust_topology_controller.clone();
+        Arc::new(move |pause| {
+            let mut pushed = controller.as_ref().map(|ctrl| ctrl.inner.pushed.lock());
+            if let Some(state) = &mut pushed {
+                state.image_policy_change = Some(pause);
+                state.reset();
+            }
+            let snapshot = engine.config_snapshot();
+            let nodes = snapshot
+                .raw
+                .nodes
+                .iter()
+                .filter(|node| node.node_type == NodeType::CodexVm)
+                .map(|node| NodeTelemetryUpdate {
+                    node_key: node.node_key.clone(),
+                    restrict_images_on_degraded: Some(pause),
+                    ..Default::default()
+                })
+                .collect();
+            engine.update_telemetry(TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes,
+            });
+        })
     }
 
     pub(crate) fn degraded_update_callback(&self) -> crate::cp_wire::plugins::DegradedUpdate {
@@ -7824,7 +7879,9 @@ mod tests {
                 "openai_degraded_restricted": !restricted,
                 "openai_recovery_warmup": serde_json::json!({"max_concurrency": 2, "until_ms": 99}),
             });
-            let selected = state.select(vec![stale], 1, false);
+            state.image_policy_change = Some(restricted);
+            let selected = state.select(vec![stale], 1, false, Some(!restricted));
+            assert_eq!(selected[0]["restrict_images_on_degraded"], restricted);
             assert_eq!(selected[0]["openai_degraded"], degraded);
             assert_eq!(selected[0]["openai_degraded_restricted"], restricted);
             match w {
@@ -8180,6 +8237,7 @@ mod tests {
                     id: vm2_monitors::openai_degraded::PLUGIN_ID.into(),
                     enabled: true,
                     config: serde_json::json!({
+                        "restrict_images_on_degraded": true,
                         "recovery_warmup_concurrency": 1,
                         "recovery_warmup_hours": 12,
                     }),
@@ -8194,6 +8252,11 @@ mod tests {
                 .await
                 .map_err(|e| e.to_string())?
                 .publish(store.cache().as_ref());
+            let image_policy = || engine.config_snapshot().get_node_rt("codex_vm:vm-codex-pg18")
+                .map(|rt| rt.inner.lock().restrict_images_on_degraded);
+            if image_policy() != Some(false) || !ctrl.sync_topology("resync_wake").await || image_policy() != Some(true) {
+                return Err("PG image policy was not applied to the restricted slot".into());
+            }
             let noop_update: crate::cp_wire::plugins::DegradedUpdate = Arc::new(|_| {});
             crate::cp_wire::p6r::recover_degraded_slot(&store, &record.vm_id, &noop_update)
                 .await

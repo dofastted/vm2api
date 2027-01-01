@@ -1359,6 +1359,19 @@ fn codex_image_response() -> Value {
 }
 
 #[cfg(unix)]
+fn restrict_image_slot(engine: &SchedulerEngine, pause: bool) {
+    engine.update_telemetry(scheduler_proto::TelemetryBatchRequest {
+        source: scheduler_proto::TelemetrySource::ControlPlane,
+        nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+            node_key: "codex_vm:o".into(),
+            openai_degraded_restricted: Some(true),
+            restrict_images_on_degraded: Some(pause),
+            ..Default::default()
+        }],
+    });
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn standard_image_stream_bills_json_only_when_an_image_is_delivered() {
     use axum::{Json, response::IntoResponse, routing::post};
@@ -1412,6 +1425,24 @@ async fn standard_image_stream_bills_json_only_when_an_image_is_delivered() {
         Some(wired.dataplane.clone()),
     ));
 
+    restrict_image_slot(engine, true);
+    for stream in [false, true] {
+        let request = Request::post("/v1/images/generations")
+            .header("x-api-key", STANDARD)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"model":"gpt-image-2","prompt":"draw","stream":stream}).to_string(),
+            ))
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), app.clone().oneshot(request))
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, _, body) = resp_json_and_status(response).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"]["code"], "openai_degraded_images_paused");
+    }
+    restrict_image_slot(engine, false);
     let mut baseline = None;
     for (kind, stream, prompt) in [
         ("generations", false, "draw"),
@@ -2253,6 +2284,75 @@ async fn image_holds_serialize_independent_pools_and_replay_once() {
     other.close();
     wired.stop_background_jobs();
     pg.cleanup().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn degraded_image_pause_rejects_before_dispatch_and_billing() {
+    use axum::{Json, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let Some(gateway) = HoldGateway::open("img_pause").await else {
+        return;
+    };
+    let dir = gateway.tmp.path.join("vms/run");
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = tokio::net::UnixListener::bind(dir.join("codex-shared-kernel.sock")).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let mock = Router::new().route(
+        "/internal/v1/accounts/{slot}/ops/images_generate",
+        post(move || async move {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Json(codex_image_response())
+        }),
+    );
+    let kernel = tokio::spawn(async move { axum::serve(socket, mock).await.unwrap() });
+    let engine = &gateway.wired.dataplane.engine;
+    restrict_image_slot(engine, true);
+    let response = reqwest::Client::new()
+        .post(format!("http://{}/v1/images/generations", gateway.addr))
+        .bearer_auth(IMAGE)
+        .json(&json!({"model":"gpt-image-2","prompt":"draw"}))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.json::<Value>().await.unwrap();
+    let db = gateway.pg.pool.get().await.unwrap();
+    until("image settlement", async || {
+        db.query_opt("SELECT 1 FROM image_billing_holds", &[])
+            .await
+            .unwrap()
+            .is_none()
+    })
+    .await;
+    let row = db
+        .query_one(
+            "SELECT (SELECT count(*) FROM committed), quota_used FROM api_keys WHERE id='images'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let counts = (
+        calls.load(Ordering::SeqCst),
+        row.get::<_, i64>(0),
+        row.get::<_, f64>(1),
+    );
+    assert_eq!(engine.health().active_leases, 0);
+    drop(db);
+    kernel.abort();
+    gateway.close().await;
+    assert_eq!(
+        counts,
+        (0, 0, 0.0),
+        "upstream, committed holds, quota used at {status}"
+    );
+    assert_eq!(status, 503);
+    assert_eq!(body["error"]["code"], "openai_degraded_images_paused");
+    assert!(body["error"]["message"].as_str().unwrap().contains("生图"));
+    assert!(!body.to_string().contains("codex_vm:"));
 }
 
 #[cfg(unix)]
