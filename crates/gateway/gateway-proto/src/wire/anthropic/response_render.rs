@@ -267,7 +267,7 @@ impl AnthropicStreamEncoder {
             }
         }
         self.ensure_message_start(out);
-        self.close_open_blocks(out, Some(upstream_index), false);
+        self.close_open_blocks(out, None, false);
         let c_idx = self.next_client_index;
         self.next_client_index += 1;
 
@@ -460,8 +460,10 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 if signature.raw_signature.is_empty() {
                     return Ok(());
                 }
-                if let Some(ref acct) = signature.origin_account_id {
-                    record_anthropic_signature_owner(&signature.raw_signature, acct);
+                if signature.proto == VendorProto::Anthropic {
+                    if let Some(ref acct) = signature.origin_account_id {
+                        record_anthropic_signature_owner(&signature.raw_signature, acct);
+                    }
                 }
                 let is_open_thinking_at_index = self
                     .upstream_to_client
@@ -1093,8 +1095,10 @@ impl AnthropicResponseRenderer {
                     }
                     let thought_str = text.as_deref().unwrap_or("");
                     if let Some(sig) = signature {
-                        if let Some(ref acct) = sig.origin_account_id {
-                            record_anthropic_signature_owner(&sig.raw_signature, acct);
+                        if sig.proto == VendorProto::Anthropic {
+                            if let Some(ref acct) = sig.origin_account_id {
+                                record_anthropic_signature_owner(&sig.raw_signature, acct);
+                            }
                         }
                     }
                     let lookahead_sig = if signature

@@ -2438,12 +2438,12 @@ fn parse_anthropic_media_block(kind: MediaKind, bobj: &Map<String, Value>) -> Op
         MediaKind::Audio => "audio/wav",
         MediaKind::Video => "video/mp4",
     };
-    let raw_mime = src
+    let explicit_mime = src
         .get("media_type")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_mime);
+        .filter(|s| !s.is_empty());
+    let mut resolved_mime = explicit_mime.unwrap_or(default_mime).to_owned();
     let filename = bobj
         .get("title")
         .or_else(|| src.get("filename"))
@@ -2457,7 +2457,10 @@ fn parse_anthropic_media_block(kind: MediaKind, bobj: &Map<String, Value>) -> Op
             if url.is_empty() {
                 return None;
             }
-            if let Some((_data_mime, data)) = split_data_url(url) {
+            if let Some((data_mime, data)) = split_data_url(url) {
+                if explicit_mime.is_none() && !data_mime.trim().is_empty() {
+                    resolved_mime = data_mime.trim().to_owned();
+                }
                 MediaSource::Base64 { data }
             } else {
                 MediaSource::Url {
@@ -2516,7 +2519,7 @@ fn parse_anthropic_media_block(kind: MediaKind, bobj: &Map<String, Value>) -> Op
     let media_type = if src_type == "text" && src.get("media_type").is_none() {
         CompactString::const_new("text/plain")
     } else {
-        CompactString::from(raw_mime)
+        CompactString::from(resolved_mime)
     };
 
     let detail = bobj

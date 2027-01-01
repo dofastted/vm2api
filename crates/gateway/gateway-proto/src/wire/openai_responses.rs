@@ -1318,19 +1318,39 @@ fn parse_responses_input_items(
                 }
 
                 let text = (!summary_vec.is_empty()).then(|| summary_vec.join("\n"));
-                let sealed =
-                    enc_opt.map(|encrypted_content| SealedBlob::ResponsesEncryptedContent {
-                        item_id,
-                        encrypted_content,
-                        summary: summary_vec,
-                    });
+                let (signature, sealed) = match enc_opt {
+                    Some(encrypted_content) => {
+                        if let Some(owner) =
+                            crate::wire::gemini::lookup_gemini_signature_owner(&encrypted_content)
+                        {
+                            (
+                                Some(gateway_ir::VendorSignature::new(
+                                    VendorProto::Gemini,
+                                    Some(CompactString::from(owner)),
+                                    encrypted_content,
+                                )),
+                                None,
+                            )
+                        } else {
+                            (
+                                None,
+                                Some(SealedBlob::ResponsesEncryptedContent {
+                                    item_id,
+                                    encrypted_content,
+                                    summary: summary_vec,
+                                }),
+                            )
+                        }
+                    }
+                    None => (None, None),
+                };
 
                 req.items.push(FlatItem {
                     turn_index: 0,
                     role: FlatRole::Assistant,
                     block: FlatBlock::Thinking {
                         text,
-                        signature: None,
+                        signature,
                         sealed,
                     },
                     block_boundary: true,
@@ -3924,14 +3944,58 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 name,
                 is_custom,
                 namespace,
-                ..
+                signature,
             } => {
                 if name.trim().is_empty() {
                     self.ignored_indices.insert(index);
                     return Ok(());
                 }
                 self.ensure_preamble(out);
-                self.close_active_item(out);
+                if let Some(sig) = signature.filter(|s| {
+                    s.proto == VendorProto::Gemini
+                        && !s.raw_signature.is_empty()
+                        && !is_mock_thought_signature(&s.raw_signature)
+                }) {
+                    if let Some(ActiveResponsesItem::Reasoning {
+                        encrypted_content: ref mut enc_slot,
+                        ..
+                    }) = self.active_item
+                    {
+                        if enc_slot.is_none() {
+                            *enc_slot = Some(sig.raw_signature);
+                        }
+                        self.close_active_item(out);
+                    } else {
+                        self.close_active_item(out);
+                        let r_output_index = self.next_output_index;
+                        self.next_output_index += 1;
+                        let r_id = self.ids.synth("rs_", r_output_index);
+                        let item_val = json!({
+                            "type": "reasoning",
+                            "id": r_id,
+                            "summary": [],
+                            "encrypted_content": sig.raw_signature,
+                        });
+                        let mut added = Map::new();
+                        added.insert(
+                            "output_index".to_owned(),
+                            Value::Number(r_output_index.into()),
+                        );
+                        added.insert("item".to_owned(), item_val.clone());
+                        self.emit_event(out, "response.output_item.added", added);
+                        let mut done = Map::new();
+                        done.insert(
+                            "output_index".to_owned(),
+                            Value::Number(r_output_index.into()),
+                        );
+                        done.insert("item".to_owned(), item_val.clone());
+                        self.emit_event(out, "response.output_item.done", done);
+                        self.completed_output
+                            .push((r_output_index as usize, item_val));
+                    }
+                } else {
+                    self.close_active_item(out);
+                }
 
                 let effective_custom = is_custom || self.custom_tool_names.contains(name.as_str());
                 let (wire_name, wire_namespace) = resolve_responses_wire_tool_name(

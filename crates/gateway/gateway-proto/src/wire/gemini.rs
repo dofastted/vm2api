@@ -2530,6 +2530,7 @@ fn apply_gemini_generation_config(
     if let Some(raw_tc) = gc
         .get("thinkingConfig")
         .or_else(|| gc.get("thinking_config"))
+        .filter(|v| !v.is_null())
     {
         let Some(tc) = raw_tc.as_object() else {
             req.params.effort = Some(CompactString::const_new("auto"));
@@ -2915,7 +2916,8 @@ impl ClientStreamEncoder for GeminiStreamEncoder {
                 );
             }
             FlatStreamEvent::ThinkingSignature { signature, .. } => {
-                if !signature.raw_signature.is_empty()
+                if signature.proto == VendorProto::Gemini
+                    && !signature.raw_signature.is_empty()
                     && !is_mock_thought_signature(&signature.raw_signature)
                 {
                     let part = json!({
@@ -2936,7 +2938,8 @@ impl ClientStreamEncoder for GeminiStreamEncoder {
                 }
             }
             FlatStreamEvent::TextSignature { signature, .. } => {
-                if !signature.raw_signature.is_empty()
+                if signature.proto == VendorProto::Gemini
+                    && !signature.raw_signature.is_empty()
                     && !is_mock_thought_signature(&signature.raw_signature)
                 {
                     self.emit_parts_chunk(
@@ -2961,7 +2964,9 @@ impl ClientStreamEncoder for GeminiStreamEncoder {
                 }
                 let sig = signature
                     .filter(|s| {
-                        !s.raw_signature.is_empty() && !is_mock_thought_signature(&s.raw_signature)
+                        s.proto == VendorProto::Gemini
+                            && !s.raw_signature.is_empty()
+                            && !is_mock_thought_signature(&s.raw_signature)
                     })
                     .map(|s| s.raw_signature);
                 self.pending_tools.insert(
@@ -3255,6 +3260,7 @@ impl ClientResponseRenderer for GeminiResponseRenderer {
                     let thought_str = text.as_deref().unwrap_or("");
                     let real_sig = signature
                         .as_ref()
+                        .filter(|s| s.proto == VendorProto::Gemini)
                         .map(|s| s.raw_signature.as_str())
                         .filter(|s| !s.is_empty() && !is_mock_thought_signature(s));
                     if thought_str.is_empty() && real_sig.is_none() {
@@ -3276,6 +3282,7 @@ impl ClientResponseRenderer for GeminiResponseRenderer {
                 } => {
                     let real_sig = signature
                         .as_ref()
+                        .filter(|s| s.proto == VendorProto::Gemini)
                         .map(|s| s.raw_signature.as_str())
                         .filter(|s| !s.is_empty() && !is_mock_thought_signature(s));
                     if text.is_empty() && real_sig.is_none() {
@@ -3310,6 +3317,7 @@ impl ClientResponseRenderer for GeminiResponseRenderer {
                     part.insert("functionCall".to_owned(), Value::Object(fc));
                     if let Some(sig) = signature
                         .as_ref()
+                        .filter(|s| s.proto == VendorProto::Gemini)
                         .map(|s| s.raw_signature.as_str())
                         .filter(|s| !s.is_empty() && !is_mock_thought_signature(s))
                     {
@@ -3327,18 +3335,24 @@ impl ClientResponseRenderer for GeminiResponseRenderer {
         }
 
         let finish_reason = gemini_wire_finish_reason(&response.stop_reason);
+        let mut candidate = json!({
+            "content": {
+                "role": "model",
+                "parts": parts,
+            },
+            "finishReason": finish_reason,
+            "index": 0,
+        });
+        if let Some((_, gm)) = response
+            .search_results
+            .iter()
+            .rev()
+            .find(|(_, v)| v.as_object().is_some_and(|o| !o.is_empty()))
+        {
+            candidate["groundingMetadata"] = gm.clone();
+        }
         let mut resp_obj = Map::new();
-        resp_obj.insert(
-            "candidates".to_owned(),
-            json!([{
-                "content": {
-                    "role": "model",
-                    "parts": parts,
-                },
-                "finishReason": finish_reason,
-                "index": 0,
-            }]),
-        );
+        resp_obj.insert("candidates".to_owned(), Value::Array(vec![candidate]));
         if let Some(usage_meta) = build_gemini_usage_metadata(&response.usage) {
             resp_obj.insert("usageMetadata".to_owned(), usage_meta);
         }
