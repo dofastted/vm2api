@@ -1,6 +1,7 @@
 use super::record_anthropic_signature_owner;
 use crate::wire::ResponseIds;
 use crate::wire::error_localize::is_context_length_exceeded_message;
+use crate::wire::gemini::is_real_gemini_thought_signature;
 use crate::wire::{ClientResponseRenderer, ClientStreamEncoder, RenderedClientResponse, WireError};
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
@@ -27,13 +28,6 @@ struct OpenAnthropicBlock {
     open: bool,
     emitted_args: bool,
     emitted_signature: bool,
-}
-
-fn is_real_gemini_thought_signature(sig: &VendorSignature) -> bool {
-    sig.proto == VendorProto::Gemini
-        && !sig.raw_signature.is_empty()
-        && !crate::wire::gemini::is_mock_thought_signature(&sig.raw_signature)
-        && !crate::wire::gemini::is_forged_gemini_thought_signature(&sig.raw_signature)
 }
 
 fn is_anthropic_citation(value: &Value) -> bool {
@@ -453,7 +447,9 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 if signature.raw_signature.is_empty() {
                     return Ok(());
                 }
-                if let Some(ref acct) = signature.origin_account_id {
+                if signature.proto == VendorProto::Anthropic
+                    && let Some(ref acct) = signature.origin_account_id
+                {
                     record_anthropic_signature_owner(&signature.raw_signature, acct);
                 }
                 let is_open_thinking_at_index = self
@@ -1085,10 +1081,11 @@ impl AnthropicResponseRenderer {
                         }
                     }
                     let thought_str = text.as_deref().unwrap_or("");
-                    if let Some(sig) = signature {
-                        if let Some(ref acct) = sig.origin_account_id {
-                            record_anthropic_signature_owner(&sig.raw_signature, acct);
-                        }
+                    if let Some(sig) = signature
+                        && sig.proto == VendorProto::Anthropic
+                        && let Some(ref acct) = sig.origin_account_id
+                    {
+                        record_anthropic_signature_owner(&sig.raw_signature, acct);
                     }
                     let lookahead_sig = if signature
                         .as_ref()
