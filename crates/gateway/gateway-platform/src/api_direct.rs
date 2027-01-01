@@ -1719,6 +1719,8 @@ pub enum OpenAiApiDirectPayload {
         #[serde(skip_serializing_if = "Option::is_none")]
         tool_choice: Option<Value>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        parallel_tool_calls: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         temperature: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         top_p: Option<f64>,
@@ -1890,11 +1892,17 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                     .then(|| prompt_cache_key_for_slot(draft, ctx))
                     .flatten();
 
+                let parallel_tool_calls = if tools.is_empty() {
+                    None
+                } else {
+                    draft.params().parallel_tool_calls
+                };
                 let payload = OpenAiApiDirectPayload::ChatCompletions {
                     model,
                     messages,
                     tools,
                     tool_choice,
+                    parallel_tool_calls,
                     temperature: draft.params().temperature,
                     top_p: draft.params().top_p,
                     max_tokens,
@@ -2015,7 +2023,7 @@ fn resolve_openai_direct_effort(draft: &AttemptDraft) -> Option<String> {
     if draft.params().thinking == ThinkingMode::Disabled {
         return None;
     }
-    draft
+    let raw = draft
         .params()
         .effort
         .as_deref()
@@ -2024,8 +2032,18 @@ fn resolve_openai_direct_effort(draft: &AttemptDraft) -> Option<String> {
             _ => None,
         })
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+        .filter(|s| !s.is_empty())?;
+    let normalized = match raw.to_ascii_lowercase().as_str() {
+        "none" | "off" | "disabled" | "0" => "none",
+        "minimal" => "minimal",
+        "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        "xhigh" | "max" | "ultra" => "xhigh",
+        "auto" | "adaptive" => return None,
+        _ => return None,
+    };
+    Some(normalized.to_owned())
 }
 
 fn build_standard_responses_reasoning(draft: &AttemptDraft) -> Option<Value> {
@@ -3372,14 +3390,27 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
                     });
                     next_idx += 1;
                 }
-                if let Some(content) = msg
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
+                let mut saw_tool_call = false;
+                let content_text: Option<String> = match msg.get("content") {
+                    Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                    Some(Value::Array(arr)) => {
+                        let mut buf = String::new();
+                        for part in arr {
+                            if let Some(t) = part
+                                .as_str()
+                                .or_else(|| part.get("text").and_then(Value::as_str))
+                            {
+                                buf.push_str(t);
+                            }
+                        }
+                        (!buf.is_empty()).then_some(buf)
+                    }
+                    _ => None,
+                };
+                if let Some(content) = content_text {
                     out.push(FlatStreamEvent::TextDelta {
                         index: next_idx,
-                        text: content.to_owned(),
+                        text: content,
                         phase: None,
                     });
                     if let Some(signature) = json_google_extra_signature(msg.get("extra_content")) {
@@ -3392,6 +3423,7 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
                 }
                 if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
                     for tc in tcs {
+                        saw_tool_call = true;
                         let raw_id = tc.get("id").and_then(Value::as_str).unwrap_or_default();
                         let cid = ids.resolve(raw_id, "call_", next_idx as usize);
                         let fn_obj = tc
@@ -3427,9 +3459,49 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
                         });
                         next_idx += 1;
                     }
+                } else if let Some(fc) = msg.get("function_call").and_then(Value::as_object) {
+                    let name = fc
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if !name.is_empty() {
+                        saw_tool_call = true;
+                        let cid = ids.resolve("", "call_", next_idx as usize);
+                        let args = fc
+                            .get("arguments")
+                            .and_then(Value::as_str)
+                            .unwrap_or("{}")
+                            .to_owned();
+                        out.push(FlatStreamEvent::ToolCallStart {
+                            index: next_idx,
+                            call_id: cid.clone(),
+                            name,
+                            signature: None,
+                            is_custom: false,
+                            namespace: None,
+                        });
+                        out.push(FlatStreamEvent::ToolCallArgsDelta {
+                            index: next_idx,
+                            call_id: Some(cid.clone()),
+                            partial_json: args,
+                        });
+                        out.push(FlatStreamEvent::ToolCallEnd {
+                            index: next_idx,
+                            call_id: Some(cid),
+                        });
+                    }
                 }
-            }
-            if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+                if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+                    reason = match fr {
+                        "tool_calls" | "function_call" => FlatStopReason::ToolUse,
+                        "length" => FlatStopReason::MaxTokens,
+                        "content_filter" => FlatStopReason::ContentFilter,
+                        _ if saw_tool_call => FlatStopReason::ToolUse,
+                        _ => FlatStopReason::EndTurn,
+                    };
+                }
+            } else if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
                 reason = match fr {
                     "tool_calls" | "function_call" => FlatStopReason::ToolUse,
                     "length" => FlatStopReason::MaxTokens,

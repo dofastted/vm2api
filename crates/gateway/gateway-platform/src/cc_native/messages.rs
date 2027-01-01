@@ -721,8 +721,13 @@ pub(super) fn assemble_cc_messages(
                         signature: None,
                         phase: phase.clone(),
                     };
-                    let body_block =
-                        serialize_flat_item_block(&body_item, default_ttl, rejected_betas, spec);
+                    let body_block = serialize_flat_item_block(
+                        &body_item,
+                        &draft.id_map,
+                        default_ttl,
+                        rejected_betas,
+                        spec,
+                    );
                     match staged.last_mut() {
                         Some(StagedMessage::Conversation {
                             role,
@@ -831,7 +836,8 @@ pub(super) fn assemble_cc_messages(
         }
 
         let item = item_override.as_ref().unwrap_or(item);
-        if let Some(block_val) = serialize_flat_item_block(item, default_ttl, rejected_betas, spec)
+        if let Some(block_val) =
+            serialize_flat_item_block(item, &draft.id_map, default_ttl, rejected_betas, spec)
         {
             match staged.last_mut() {
                 Some(StagedMessage::Conversation {
@@ -1348,6 +1354,7 @@ pub(super) fn make_text_block_no_global_scope(
 
 fn serialize_flat_item_block(
     item: &gateway_ir::FlatItem,
+    id_map: &gateway_ir::AttemptIdMap,
     default_ttl: CacheTtl,
     rejected_betas: &HashSet<String>,
     spec: &ClaudeCodeSpec,
@@ -1482,8 +1489,14 @@ fn serialize_flat_item_block(
                 .unwrap_or_else(|| json!({}));
             let mut obj = Map::new();
             obj.insert("type".to_owned(), Value::String("tool_use".to_owned()));
-            obj.insert("id".to_owned(), Value::String(call_id.clone()));
-            obj.insert("name".to_owned(), Value::String(name.clone()));
+            obj.insert(
+                "id".to_owned(),
+                Value::String(id_map.to_upstream_tool_id(call_id).to_owned()),
+            );
+            obj.insert(
+                "name".to_owned(),
+                Value::String(id_map.to_upstream_tool_name(name).to_owned()),
+            );
             obj.insert("input".to_owned(), input_val);
             if !rejected_betas.contains(BETA_TOOL_PROVENANCE) {
                 obj.insert("caller".to_owned(), json!({ "type": "direct" }));
@@ -1499,7 +1512,10 @@ fn serialize_flat_item_block(
             ..
         } => {
             let mut obj = Map::new();
-            obj.insert("tool_use_id".to_owned(), Value::String(call_id.clone()));
+            obj.insert(
+                "tool_use_id".to_owned(),
+                Value::String(id_map.to_upstream_tool_id(call_id).to_owned()),
+            );
             obj.insert("type".to_owned(), Value::String("tool_result".to_owned()));
             if attachments.is_empty() && loaded_tools.is_empty() {
                 obj.insert("content".to_owned(), Value::String(output_text.clone()));
@@ -1516,7 +1532,7 @@ fn serialize_flat_item_block(
                 for lt in loaded_tools {
                     inner.push(json!({
                         "type": "tool_reference",
-                        "tool_name": lt,
+                        "tool_name": id_map.to_upstream_tool_name(lt),
                     }));
                 }
                 obj.insert("content".to_owned(), Value::Array(inner));
