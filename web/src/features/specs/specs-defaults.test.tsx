@@ -1,12 +1,108 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { Route as importRoute } from '@/routes/_authenticated/import'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { meQueryOptions } from '@/features/auth/queries'
 import { routingQueryOptions } from '@/features/settings/queries'
 import { resolveCreateVmDefaults } from '@/features/vm/create-vm-form'
 import { normalizeVmConfig } from '@/features/vm/machine-spec'
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
+import { resolveImportSpec } from './import-spec'
 import { SpecsPage } from './index'
+
+vi.mock('@tanstack/react-router', async (original) => ({
+  ...(await original<typeof import('@tanstack/react-router')>()),
+  Link: ({
+    to,
+    search,
+    children,
+  }: {
+    to: string
+    search: Record<string, string>
+    children: string
+  }) => <a href={`${to}?${new URLSearchParams(search)}`}>{children}</a>,
+}))
+
+describe('spec handoff', () => {
+  it('checks the current inventory before applying an explicit choice', () => {
+    const id = 'cs_0123456789abcdef'
+    const options = {
+      vm: {},
+      kvm: { ok: true, accel: 'kvm' as const, error: null },
+      crag_supported: true,
+    }
+    expect(resolveImportSpec(id, options)).toContain('还没有自定义规格')
+    expect(resolveImportSpec('user_db', options)).toContain('还没有 PC')
+    expect(
+      resolveImportSpec(id, {
+        ...options,
+        custom_specs: [{ id, name: 'old', os: 'macos' }],
+      })
+    ).toContain('仅支持 Linux')
+    expect(
+      resolveImportSpec(id, {
+        ...options,
+        custom_specs: [{ id, name: 'current', os: 'linux' }],
+      })
+    ).toEqual({ source: 'custom_spec', specId: id })
+    expect(resolveImportSpec('default', options)).toBeNull()
+  })
+  it('retains a requested spec only on the new slot tab and rejects malformed selections', () => {
+    const parse = importRoute.options.validateSearch
+    if (typeof parse !== 'function')
+      throw new Error('Missing import route validator')
+    const spec = 'cs_0123456789abcdef'
+    expect(parse({ tab: 'onboard', spec })).toEqual({ tab: 'onboard', spec })
+    expect(parse({ tab: 'onboard', spec: [spec] })).toEqual({
+      tab: 'onboard',
+      spec: 'invalid',
+    })
+    expect(parse({ tab: 'onboard', spec: '../unknown' })).toEqual({
+      tab: 'onboard',
+      spec: 'invalid',
+    })
+    for (const tab of ['account', 'package', 'codex', 'siwc', 'gemini']) {
+      expect(parse({ tab, spec })).toEqual({ tab })
+    }
+  })
+
+  it('offers only usable local sources to users who can import', () => {
+    const qc = new QueryClient()
+    const render = (views: string[]) => {
+      qc.setQueryData(meQueryOptions().queryKey, {
+        user: 'member',
+        role: 'user',
+        views,
+      })
+      return renderToStaticMarkup(
+        <QueryClientProvider client={qc}>
+          <SpecsPage />
+        </QueryClientProvider>
+      )
+    }
+    qc.setQueryData(vmCreateOptionsQueryOptions().queryKey, {
+      vm: { default_platform: 'openai' },
+      custom_specs: [
+        { id: 'cs_0123456789abcdef', name: 'Atlas', os: 'linux' },
+        { id: 'cs_123456789abcdef0', name: 'Legacy', os: 'macos' },
+      ],
+      computer_database: {
+        id: 'shared',
+        name: 'PC',
+        entries: 2,
+        kinds: ['macos'],
+        distribution: { pc: 0, macos: 2 },
+      },
+      kvm: { ok: true, accel: 'kvm', error: null },
+      crag_supported: true,
+    })
+    const html = render(['specs', 'import'])
+    expect(html).toContain('/import?tab=onboard&amp;spec=cs_0123456789abcdef')
+    expect(html).not.toContain('spec=cs_123456789abcdef0')
+    expect(html).not.toContain('spec=user_db')
+    expect(render(['specs'])).not.toContain('/import?')
+  })
+})
 
 describe('resolveCreateVmDefaults (Create & Import prefill)', () => {
   it('prefills platform, dataplane, kernel, region, and locale from specs defaults', () => {
