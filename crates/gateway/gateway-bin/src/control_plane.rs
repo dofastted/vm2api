@@ -1308,6 +1308,7 @@ impl ControlPlaneRuntime {
         let plugin_world = Arc::new(GatewayOpenAiDegradedWorld {
             slots: Arc::clone(&slot_plane),
             update_degraded,
+            update_image_policy: wired.degraded_image_policy_callback(),
             monitors_shared: monitors.shared.clone(),
             patch_runtime: panel_parts
                 .state

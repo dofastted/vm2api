@@ -191,6 +191,14 @@
 
 `schedule_level` 是当前有效调度等级，范围 1–10；`schedule_level_mode` 为 `manual` 或 `auto`。`PATCH {"schedule_level": 1..10}` 写入手动等级，`null` 或 `"auto"` 清除手动值。Claude 和 Codex 的自动模式按各自 7D 重置剩余时间滚动分档：不足 24h 为 7，之后每 24h 降一级，144h 及以上或无有效重置时间为 1。有效的会话绑定优先，调高其它 VM 的等级或权重不会迁移续轮。新分配和失去粘性后的换槽先比较可承接请求的 VM 的等级；设备和父会话亲和、Claude 的 `balanced` / `fill`、Codex 的 `weight` 和选槽策略只在同级内生效。显式指定的 VM、仍在使用的 Claude 会话占位及绑定原 VM 的 `previous_response_id` 不重新选槽。整池改等级或权重用 `POST /vms/pool-policy`（只写记录，不重建槽详情）。
 
+### OpenAI 降级受限与生图
+
+`PUT /api/panel/plugins/openai-degraded` 的 `config.restrict_images_on_degraded` 是布尔值，默认 `false`。插件启用且设为 `true` 时，已受限的 Codex 槽位暂停文本和生图请求，保留管理员诊断和恢复探针。仅记录降级、未受限的槽位不受此开关影响。关闭开关或停用插件后，已受限槽位恢复原有的生图豁免。
+
+受限槽的 `image_key_available` 表示降级限制是否放行生图。同池其他账号仍按原有规则排队、等待冷却恢复或报告每日生图限额。当前池仅剩暂停生图的账号时，不转入备用池，但仍尝试密钥显式授权的其他路由。若最终仅因暂停生图而无可用账号，返回 `503 openai_degraded_images_paused`，不扣费。
+
+自动受限的槽位在同一轮通过音频和答题复测后解除限制。若 `recovery_warmup_concurrency` 大于 0，恢复后按它和原并发上限的较小值运行 `recovery_warmup_hours` 小时，随后自动回到原并发。整个过程不修改 `schedulable` 或 `max_concurrency`。
+
 ### 调度状态（四态）
 
 列表与详情的 `schedule_state` 只有四个值，调度与面板读同一个判定（`src/lib/pool/schedule-state.mjs`）：

@@ -107,6 +107,8 @@ pub struct OpenAiDegradedConfig {
     pub scheduled_probe_enabled: bool,
     pub restrict_on_degraded: bool,
     #[serde(default)]
+    pub restrict_images_on_degraded: bool,
+    #[serde(default)]
     pub recovery_warmup_concurrency: u32,
     #[serde(default = "default_recovery_warmup_hours")]
     pub recovery_warmup_hours: u32,
@@ -131,6 +133,7 @@ impl Default for OpenAiDegradedConfig {
             passive_detect_enabled: DEFAULT_PASSIVE_DETECT_ENABLED,
             scheduled_probe_enabled: DEFAULT_SCHEDULED_PROBE_ENABLED,
             restrict_on_degraded: DEFAULT_RESTRICT_ON_DEGRADED,
+            restrict_images_on_degraded: false,
             recovery_warmup_concurrency: DEFAULT_RECOVERY_WARMUP_CONCURRENCY,
             recovery_warmup_hours: DEFAULT_RECOVERY_WARMUP_HOURS,
             test_question_on_normal: false,
@@ -182,6 +185,12 @@ impl OpenAiDegradedConfig {
         }
         if let Some(v) = obj.get("restrict_on_degraded").and_then(Value::as_bool) {
             cfg.restrict_on_degraded = v;
+        }
+        if let Some(v) = obj
+            .get("restrict_images_on_degraded")
+            .and_then(Value::as_bool)
+        {
+            cfg.restrict_images_on_degraded = v;
         }
         if let Some(v) = obj
             .get("recovery_warmup_concurrency")
@@ -285,6 +294,11 @@ impl OpenAiDegradedConfig {
             next.restrict_on_degraded = v
                 .as_bool()
                 .ok_or_else(|| "restrict_on_degraded must be a boolean".to_owned())?;
+        }
+        if let Some(v) = obj.get("restrict_images_on_degraded") {
+            next.restrict_images_on_degraded = v
+                .as_bool()
+                .ok_or_else(|| "restrict_images_on_degraded must be a boolean".to_owned())?;
         }
         if let Some(v) = obj.get("recovery_warmup_concurrency") {
             let n = v
@@ -513,7 +527,7 @@ impl ScheduleContext {
             "scheduled_eligible": eligible,
             "next_scheduled_probe_at": if eligible { self.next_run_at() } else { None },
             "degraded_threshold": self.cfg.degraded_threshold,
-            "image_key_available": st.is_some_and(|r| r.restricted),
+            "image_key_available": st.is_some_and(|r| r.restricted) && !(self.enabled && self.cfg.restrict_images_on_degraded),
             "warmup_max_concurrency": warmup.map(|w| w.max_concurrency),
             "warmup_until": warmup.map(|w| vm2_slot::util::iso_from_ms(w.until_ms)),
             "warmup_until_ms": warmup.map(|w| w.until_ms),
@@ -907,6 +921,7 @@ pub trait OpenAiDegradedWorld: Send + Sync {
         expected: Option<&'a PluginSlotStateRecord>,
     ) -> BoxFut<'a, Result<(), String>>;
     fn publish_degradation(&self, rec: &PluginSlotStateRecord);
+    fn publish_image_policy(&self, pause: bool);
     fn insert_run<'a>(
         &'a self,
         rec: &'a PluginRunRecord,
@@ -1200,6 +1215,7 @@ impl OpenAiDegradedMonitor {
                 }
             };
 
+            let was_paused = cur_enabled && cur_cfg.restrict_images_on_degraded;
             let next_cfg = match obj.get("config") {
                 None | Some(Value::Null) => cur_cfg,
                 Some(patch) => OpenAiDegradedConfig::apply_patch(&cur_cfg, patch)
@@ -1236,6 +1252,10 @@ impl OpenAiDegradedMonitor {
                 .save_plugin(&rec)
                 .await
                 .map_err(PluginRunError::internal)?;
+            let pause = enabled && next_cfg.restrict_images_on_degraded;
+            if pause != was_paused {
+                self.world.publish_image_policy(pause);
+            }
             if !enabled || next_cfg.recovery_warmup_concurrency == 0 {
                 let states = self
                     .world
@@ -2503,6 +2523,7 @@ mod tests {
         refusing_proxies: Vec<String>,
         quota_refresh_calls: Vec<String>,
         restrict_calls: Vec<(String, bool, Option<String>)>,
+        image_policy_changes: Vec<bool>,
         changes: usize,
     }
 
@@ -2616,6 +2637,10 @@ mod tests {
         fn refresh_openai_quota<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, Result<(), String>> {
             self.st.lock().quota_refresh_calls.push(vm_id.to_owned());
             Box::pin(async { Ok(()) })
+        }
+
+        fn publish_image_policy(&self, pause: bool) {
+            self.st.lock().image_policy_changes.push(pause);
         }
 
         fn publish_degradation(&self, rec: &PluginSlotStateRecord) {
@@ -3341,11 +3366,30 @@ mod tests {
         });
         let clock_ms = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
         let mon = zero_delay_monitor(world.clone(), &clock_ms);
-        let _ = mon
-            .update(&json!({ "enabled": true, "config": { "interval_sec": 300 } }))
+        let initial = mon.detail(1).await.unwrap();
+        assert_eq!(initial["slots"][0]["image_key_available"], true);
+        let paused = mon
+            .update(&json!({ "enabled": true, "config": {
+                "interval_sec": 300, "restrict_images_on_degraded": true,
+                "recovery_warmup_concurrency": 1,
+            } }))
             .await
             .unwrap();
-
+        assert_eq!(paused["slots"][0]["image_key_available"], false);
+        assert_eq!(paused["slots"][0]["schedulable"], true);
+        assert_eq!(paused["slots"][1]["restricted"], false);
+        assert_eq!(paused["config"]["restrict_images_on_degraded"], true);
+        assert_eq!(initial["config"]["restrict_images_on_degraded"], false);
+        assert_eq!(world.st.lock().image_policy_changes, [true]);
+        assert!(
+            mon.update(&json!({"config":{"restrict_images_on_degraded":1}}))
+                .await
+                .is_err()
+        );
+        let disabled = mon.update(&json!({"enabled":false})).await.unwrap();
+        assert_eq!(disabled["slots"][0]["image_key_available"], true);
+        mon.update(&json!({"enabled":true})).await.unwrap();
+        assert_eq!(world.st.lock().image_policy_changes, [true, false, true]);
         let res = mon
             .maybe_run_scheduled()
             .await
@@ -3366,6 +3410,13 @@ mod tests {
             assert_eq!(r.restricted_at, None);
             assert_eq!(r.restricted_reason, None);
             assert_eq!(r.last_action.as_deref(), Some("AUTO_RECOVER"));
+            assert!(st.slots[0].schedulable);
+            assert_eq!(
+                active_recovery_warmup(r, clock_ms.load(Ordering::SeqCst))
+                    .unwrap()
+                    .max_concurrency,
+                1
+            );
             assert_eq!(st.restrict_calls.len(), 2);
             for id in ["vm-r", "vm-d"] {
                 assert!(st.restrict_calls.contains(&(id.into(), false, None)));
