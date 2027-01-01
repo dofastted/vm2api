@@ -231,6 +231,20 @@ export function terminalPastePlan(
   }
 }
 
+export function createLoginUrlPublisher(
+  provider: LoginAuthProvider,
+  onUrl: (url: string) => void
+) {
+  let seenUrl = ''
+  return (url: string) => {
+    if (!url || url === seenUrl) return
+    if (provider === 'gemini' && seenUrl.startsWith(url.replace(/…$/, '')))
+      return
+    seenUrl = url
+    onUrl(url)
+  }
+}
+
 export function captureLoginAuthUrl(
   previous = '',
   chunk = '',

@@ -12,6 +12,7 @@ import '@xterm/xterm/css/xterm.css'
 import { api } from '@/lib/api'
 import {
   captureLoginAuthUrl,
+  createLoginUrlPublisher,
   formatTerminalCloseNote,
   isGeminiOfficialLogin,
   loginAuthUrl,
@@ -195,16 +196,14 @@ export const WsTerminal = forwardRef<
   useEffect(() => {
     const host = hostRef.current
     if (!host) return
-    let seenUrl = ''
     let urlTail = ''
     let loginConfirmed = false
     let framedError = false
     const decoder = officialLogin ? new TextDecoder() : null
-    const publishUrl = (url: string) => {
-      if (!url || url === seenUrl || loginConfirmed || framedError) return
-      seenUrl = url
+    const publishUrl = createLoginUrlPublisher(authProvider, (url) => {
+      if (loginConfirmed || framedError) return
       onAuthUrlRef.current?.(url)
-    }
+    })
     const term = new Terminal({
       cursorBlink: true,
       fontSize: fontSize ?? (officialLogin ? 17 : 13),
