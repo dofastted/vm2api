@@ -618,12 +618,19 @@ impl SchedulerPersistenceStore {
         let mut out = OpenAiDegradedTopology::default();
         if let Some(plugin) = enabled_plugin {
             let raw = plugin
-                .try_get::<_, &str>(0)
+                .try_get::<_, Option<&str>>(0)
                 .map_err(|e| StoreError::Database(format!("plugins.config_json: {e}")))?;
-            out.enabled_config = Some(
-                serde_json::from_str(raw)
-                    .map_err(|e| StoreError::Database(format!("openai-degraded config: {e}")))?,
-            );
+            out.restrict_images_on_degraded = raw
+                .and_then(|s| serde_json::from_str::<Map<String, Value>>(s).ok())
+                .and_then(|cfg| match cfg.get("restrict_images_on_degraded") {
+                    None => Some(false),
+                    Some(value) => value.as_bool(),
+                });
+            if out.restrict_images_on_degraded.is_none() {
+                tracing::warn!(
+                    "invalid openai-degraded plugin config, preserving live image policy"
+                );
+            }
         }
         for row in rows {
             let vm_id = row
@@ -654,11 +661,21 @@ impl SchedulerPersistenceStore {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenAiDegradedTopology {
-    pub enabled_config: Option<Value>,
+    pub restrict_images_on_degraded: Option<bool>,
     pub degraded: HashMap<String, bool>,
     pub recovery_warmup: HashMap<String, scheduler_proto::RecoveryWarmupTelemetry>,
+}
+
+impl Default for OpenAiDegradedTopology {
+    fn default() -> Self {
+        Self {
+            restrict_images_on_degraded: Some(false),
+            degraded: HashMap::new(),
+            recovery_warmup: HashMap::new(),
+        }
+    }
 }
 
 fn parse_recovery_warmup_json(raw: &str) -> Option<scheduler_proto::RecoveryWarmupTelemetry> {

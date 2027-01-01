@@ -2112,12 +2112,10 @@ impl RustTopologyController {
         };
         let daily_gate = Some(gate_cfg);
 
-        let restrict_images_on_degraded = pg.openai_degraded.as_ref().map(|topo| {
-            vm2_monitors::openai_degraded::OpenAiDegradedConfig::from_stored(
-                topo.enabled_config.as_ref(),
-            )
-            .restrict_images_on_degraded
-        });
+        let restrict_images_on_degraded = pg
+            .openai_degraded
+            .as_ref()
+            .and_then(|topo| topo.restrict_images_on_degraded);
         let (openai_degraded, openai_recovery_warmup) = match pg.openai_degraded {
             Some(topo) => (Some(topo.degraded), Some(topo.recovery_warmup)),
             None => (None, None),
@@ -8257,6 +8255,25 @@ mod tests {
             if image_policy() != Some(false) || !ctrl.sync_topology("resync_wake").await || image_policy() != Some(true) {
                 return Err("PG image policy was not applied to the restricted slot".into());
             }
+            let client = admin.get().await.map_err(|e| e.to_string())?;
+            let plugin = format!("\"{schema}\".plugins");
+            let original: String = client.query_one(&format!("SELECT config_json FROM {plugin} WHERE id='openai-degraded'"), &[])
+                .await.map_err(|e| e.to_string())?.get(0);
+            client.batch_execute(&format!("ALTER TABLE {plugin} ALTER COLUMN config_json DROP NOT NULL"))
+                .await.map_err(|e| e.to_string())?;
+            for invalid in [Some("{"), Some(""), None, Some("null"), Some(r#"{"restrict_images_on_degraded":"bad"}"#)] {
+                client.execute(&format!("UPDATE {plugin} SET config_json=$1 WHERE id='openai-degraded'"), &[&invalid]).await.map_err(|e| e.to_string())?;
+                if !ctrl.sync_topology("resync_wake").await || image_policy() != Some(true) {
+                    return Err("malformed plugin config must preserve the live image policy without blocking topology sync".into());
+                }
+            }
+            for (enabled, config, expected) in [(false, &original[..], false), (true, &original[..], true), (true, "{}", false), (true, &original[..], true)] {
+                client.execute(&format!("UPDATE {plugin} SET enabled=$1,config_json=$2 WHERE id='openai-degraded'"), &[&enabled, &config]).await.map_err(|e| e.to_string())?;
+                if !ctrl.sync_topology("resync_wake").await || image_policy() != Some(expected) {
+                    return Err("valid plugin config or disable must refresh image policy".into());
+                }
+            }
+            drop(client);
             let noop_update: crate::cp_wire::plugins::DegradedUpdate = Arc::new(|_| {});
             crate::cp_wire::p6r::recover_degraded_slot(&store, &record.vm_id, &noop_update)
                 .await
