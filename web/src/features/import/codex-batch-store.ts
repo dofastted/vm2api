@@ -1,26 +1,22 @@
 import type { QueryClient } from '@tanstack/react-query'
 import { create } from 'zustand'
 import { useAuthStore } from '@/stores/auth-store'
-import { ApiError, api, isApiError } from '@/lib/api'
+import { api, isApiError } from '@/lib/api'
 import { importErrorMessage } from '@/lib/import-errors'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
-import { VM_REGION_AUTO } from '@/features/vm/create-options'
 import { vmDeletePath } from '@/features/vm/delete-vm'
 import { bootOutcome } from '@/features/vm/detail-today'
-import { normalizeVmConfig } from '@/features/vm/machine-spec'
-import {
-  vmCreateOptionsQueryOptions,
-  vmsListQueryOptions,
-} from '@/features/vm/queries'
+import { vmsListQueryOptions } from '@/features/vm/queries'
 import {
   extractBatchProxyPool,
-  formatCreateProxyError,
   NO_RANDOM_PROXY_MESSAGE,
   PROXY_RANDOM,
   resolveBatchProxies,
+  verifyProxy,
   type BatchProxyChoice,
 } from './batch-proxy'
+import { ensureBatchSlot, pendingLogins, verifySlot } from './batch-slot'
 import { trackVmWrite } from './gemini-operations'
 
 export const CODEX_BATCH_MAX = 200
@@ -60,13 +56,43 @@ export type BatchRow = {
 
 type BatchState = { rows: BatchRow[] }
 
-export const useCodexBatch = create<BatchState>()(() => ({ rows: [] }))
+const pending = pendingLogins('codex')
+let nextKey = 0
+export const useCodexBatch = create<BatchState>()(() => ({
+  rows: pending
+    .load()
+    .map(({ vmId, proxyId, source, sessionId, state, expiresAt }, i) => ({
+      key: `codex-${++nextKey}`,
+      method: 'oauth',
+      label: `账号 ${i + 1}`,
+      status: 'waiting',
+      message: '已恢复，可直接粘贴回调',
+      vmId,
+      proxyId,
+      proxyLabel: proxyId,
+      proxyChoice: source === 'random' ? PROXY_RANDOM : proxyId,
+      proxySource: source === 'random' ? 'random' : 'manual',
+      link: { sessionId, state, expiresAt, url: '' },
+    })),
+}))
 
-useAuthStore.subscribe((auth) => {
-  if (!auth.token) useCodexBatch.setState({ rows: [] })
+useCodexBatch.subscribe(({ rows }) => {
+  pending.save(
+    rows.flatMap(({ vmId, proxyId, proxySource, link, status }) =>
+      vmId && proxyId && link && status === 'waiting'
+        ? [{ vmId, proxyId, source: proxySource, ...link }]
+        : []
+    )
+  )
 })
 
-let nextKey = 0
+useAuthStore.subscribe((auth, prev) => {
+  if (
+    !auth.token ||
+    (prev.token && (auth.token !== prev.token || auth.user !== prev.user))
+  )
+    useCodexBatch.setState({ rows: [] })
+})
 
 function rowOf(key: string): BatchRow | undefined {
   return useCodexBatch.getState().rows.find((row) => row.key === key)
@@ -91,6 +117,8 @@ export function previewItemKey(
 }
 
 export function setRowProxyChoice(key: string, choice: BatchProxyChoice) {
+  const row = rowOf(key)
+  if (!row || row.vmId || row.status !== 'failed') return
   patch(key, {
     proxyChoice: choice,
     proxyChanged: true,
@@ -198,59 +226,6 @@ export function previewItemLabel(
   return at ? `${name} #${Number(at[0]) + 1}` : name
 }
 
-async function ensureSlot(client: QueryClient, key: string): Promise<string> {
-  const row = rowOf(key)
-  if (row?.vmId) return row.vmId
-  if (!row?.proxyId) {
-    throw new Error(NO_RANDOM_PROXY_MESSAGE)
-  }
-  patch(key, { message: '建槽' })
-  const options = await client.fetchQuery(vmCreateOptionsQueryOptions())
-  const { default_locale, default_region } = normalizeVmConfig(options.vm)
-  const created = await post<{
-    vm: { id: string }
-    allocated_proxy?: unknown
-    proxy_error?: string
-  }>('/api/panel/vms/create', {
-    locale: default_locale,
-    region: default_region === VM_REGION_AUTO ? undefined : default_region,
-    start: false,
-    auto_allocate_proxy: false,
-    require_proxy: true,
-    activate: false,
-    platform: 'openai',
-    family: 'codex',
-    runtime_type: 'host',
-    proxy_id: row.proxyId,
-  }).catch((error: unknown) => {
-    if (isApiError(error)) {
-      throw new ApiError(
-        formatCreateProxyError(
-          row.proxyLabel,
-          error.code,
-          importErrorMessage(error)
-        ),
-        error.status,
-        { code: error.code }
-      )
-    }
-    throw error
-  })
-  const vmId = created.vm.id
-  patch(key, { vmId })
-  if (!created.allocated_proxy) {
-    await removeEmptySlot(key).catch(() => undefined)
-    throw new Error(
-      formatCreateProxyError(
-        row.proxyLabel,
-        created.proxy_error,
-        '没有分配到出口，请检查代理池'
-      )
-    )
-  }
-  return vmId
-}
-
 async function removeEmptySlot(key: string): Promise<boolean> {
   const vmId = rowOf(key)?.vmId
   if (!vmId) return true
@@ -285,25 +260,40 @@ async function bringOnline(
     message: '开机',
     ...(email ? { label: email } : {}),
   })
-  const boot = bootOutcome(await post(vmPath(vmId, '/start')))
+  const proxyId = rowOf(key)?.proxyId
+  if (!proxyId) throw new Error('无法确认登录代理，已停止开机')
+  await verifySlot(vmId, proxyId, (next) => patch(key, next))
+  const started = await post<{ allocated_proxy?: { id?: string } }>(
+    vmPath(vmId, '/start'),
+    { expected_proxy_id: proxyId }
+  )
+  const boot = bootOutcome(started)
   if (!boot.ok) throw new Error(boot.message)
+  verifyProxy(proxyId, started.allocated_proxy?.id)
   patch(key, { status: 'done', message: '已上线' })
   void post(vmPath(vmId, '/openai-quota/refresh')).catch(() => undefined)
 }
 
 const STEPS = {
   link: async (client: QueryClient, key: string) => {
-    const vmId = await ensureSlot(client, key)
+    const { vmId, proxyId } = await ensureBatchSlot(
+      client,
+      rowOf(key),
+      (next) => patch(key, next)
+    )
     patch(key, { message: '生成链接' })
     const link = await post<{
       auth_url: string
       session_id: string
       state: string
       expires_at: number
+      proxy_id: string
     }>(vmPath(vmId, '/oauth/generate-auth-url'), {
       flavor: 'codex',
       batch: true,
+      expected_proxy_id: proxyId,
     })
+    verifyProxy(proxyId, link.proxy_id)
     patch(key, {
       status: 'waiting',
       message: '',
@@ -316,10 +306,15 @@ const STEPS = {
     })
   },
   file: async (client: QueryClient, key: string) => {
-    const vmId = await ensureSlot(client, key)
+    const { vmId, proxyId } = await ensureBatchSlot(
+      client,
+      rowOf(key),
+      (next) => patch(key, next)
+    )
     patch(key, { message: '写入凭据' })
     const committed = await post<object>('/api/panel/vms/import', {
       vm_id: vmId,
+      expected_proxy_id: proxyId,
       type: 'codex',
       mode: 'json',
       auth_json: rowOf(key)?.auth,
@@ -510,13 +505,15 @@ export function submitCallbacks(client: QueryClient, text: string): string[] {
     jobs.push({
       key: row.key,
       step: async (_client, key) => {
-        const { vmId, link } = rowOf(key) ?? {}
-        if (!vmId || !link) return
+        const { vmId, link, proxyId } = rowOf(key) ?? {}
+        if (!vmId || !link || !proxyId) throw new Error('请重新生成授权链接')
         patch(key, { message: '换票', link: undefined })
+        await verifySlot(vmId, proxyId, (next) => patch(key, next))
         const committed = await post<object>(
           vmPath(vmId, '/oauth/exchange-code'),
           {
             session_id: link.sessionId,
+            expected_proxy_id: proxyId,
             code: line,
             flavor: 'codex',
             skip_existing: true,
@@ -531,9 +528,17 @@ export function submitCallbacks(client: QueryClient, text: string): string[] {
 }
 
 export async function retryRow(client: QueryClient, row: BatchRow) {
-  const current = rowOf(row.key) ?? row
+  const current = rowOf(row.key)
+  if (!current || !['waiting', 'failed'].includes(current.status)) return
+  patch(current.key, { status: 'running', link: undefined })
   if (!current.vmId) {
-    const pool = await fetchFreshProxyPool(client)
+    const pool = await fetchFreshProxyPool(client).catch((error: unknown) => {
+      patch(current.key, {
+        status: 'failed',
+        message: importErrorMessage(error),
+      })
+    })
+    if (!pool) return
     const stickyProxyId = current.proxyChanged ? null : current.proxyId
     const res = resolveBatchProxies(
       [{ key: current.key, choice: current.proxyChoice, stickyProxyId }],

@@ -158,6 +158,7 @@ export function CodexCredentialPanel({
         method: 'POST',
         body: JSON.stringify({
           vm_id: vm.id,
+          expected_proxy_id: vm.proxy_id || vm.proxy?.id,
           type: 'codex',
           mode,
           auth_json: text,
@@ -186,7 +187,10 @@ export function CodexCredentialPanel({
         `/api/panel/vms/${encodeURIComponent(vm.id)}/oauth/generate-auth-url`,
         {
           method: 'POST',
-          body: JSON.stringify({ flavor: 'codex' }),
+          body: JSON.stringify({
+            flavor: 'codex',
+            expected_proxy_id: vm.proxy_id || vm.proxy?.id,
+          }),
         }
       ),
     onSuccess: (data) => {
