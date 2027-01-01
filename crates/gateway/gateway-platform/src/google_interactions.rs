@@ -998,6 +998,30 @@ impl PlatformBuilder for GoogleInteractionsBuilder {
             } else {
                 narrowed
             }
+        } else if let ToolChoice::Allowed { tools, .. } = draft.tool_choice() {
+            if tools.is_empty() {
+                all_tools_out
+            } else {
+                let allowed_wires: Vec<&str> = tools
+                    .iter()
+                    .map(|n| draft.id_map.to_upstream_tool_name(n.trim()))
+                    .filter(|n| !n.is_empty())
+                    .collect();
+                let narrowed: Vec<Value> = all_tools_out
+                    .iter()
+                    .filter(|t| {
+                        t.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| allowed_wires.contains(&name))
+                    })
+                    .cloned()
+                    .collect();
+                if narrowed.is_empty() {
+                    all_tools_out
+                } else {
+                    narrowed
+                }
+            }
         } else {
             all_tools_out
         };

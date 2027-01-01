@@ -3809,3 +3809,84 @@ fn legacy_acp_policy_reject_without_acp_overrides_is_unchanged() {
     let compact = both(1_048_576, 190_000, true).unwrap();
     assert!(measure_acp_prompt_text_bytes(&compact.payload) >= 260_000);
 }
+
+#[test]
+fn sanitize_gemini_schema_inlines_refs_flattens_nullable_unions_and_filters_formats() {
+    let raw = json!({
+        "$defs": {
+            "Filter": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "format": "uri" },
+                    "created_at": { "type": "string", "format": "date-time" }
+                },
+                "required": ["url"]
+            }
+        },
+        "type": "object",
+        "properties": {
+            "filter": { "$ref": "#/$defs/Filter", "description": "Filter criteria" },
+            "optional_tag": {
+                "anyOf": [{ "type": "string" }, { "type": "null" }],
+                "description": "Optional tag"
+            },
+            "union_id": {
+                "oneOf": [{ "type": "string" }, { "type": "integer" }, { "type": "null" }]
+            },
+            "mixed_type": { "type": ["string", "integer", "null"] }
+        }
+    });
+    let cleaned = sanitize_gemini_parameters_schema(&raw, 0);
+    assert!(cleaned.get("$defs").is_none());
+    let filter = &cleaned["properties"]["filter"];
+    assert_eq!(filter["type"], "object");
+    assert_eq!(filter["description"], "Filter criteria");
+    assert!(filter["properties"]["url"].get("format").is_none());
+    assert_eq!(filter["properties"]["created_at"]["format"], "date-time");
+
+    let opt = &cleaned["properties"]["optional_tag"];
+    assert_eq!(opt["type"], "string");
+    assert_eq!(opt["nullable"], true);
+    assert_eq!(opt["description"], "Optional tag");
+    assert!(opt.get("anyOf").is_none());
+
+    let uid = &cleaned["properties"]["union_id"];
+    assert_eq!(uid["nullable"], true);
+    assert_eq!(uid["anyOf"].as_array().unwrap().len(), 2);
+
+    let mixed = &cleaned["properties"]["mixed_type"];
+    assert_eq!(mixed["nullable"], true);
+    assert_eq!(mixed["anyOf"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn gemini25_pro_disabled_thinking_clamps_to_128_and_tool_choice_auto_omits_allowed_names() {
+    let mut req = NormalizedFlatRequest::default();
+    req.facts.requested_model = "gemini-2.5-pro".to_owned();
+    req.params.thinking = ThinkingMode::Disabled;
+    req.params.frequency_penalty = Some(0.5);
+    req.params.presence_penalty = Some(0.25);
+    req.tool_choice = ToolChoice::Allowed {
+        submode: CompactString::const_new("auto"),
+        tools: vec!["get_weather".to_owned()],
+    };
+    req.tools.push(FlatToolDef::function(
+        "get_weather",
+        Some("weather".to_owned()),
+        json!({ "type": "object", "properties": {} }),
+    ));
+    req.items.push(FlatItem::user_text(0, "hi"));
+    req.after_parse();
+
+    let draft = AttemptDraft::from_shared(Arc::new(req));
+    let slot = SlotContext::new(TargetChannel::GoogleAiPlan, "slot-1");
+    let built = GeminiNativeBuilder::default().fill(&draft, &slot).unwrap();
+    let gen_cfg = built.payload.generation_config.as_ref().unwrap();
+    assert_eq!(gen_cfg["thinkingConfig"]["thinkingBudget"], 128);
+    assert_eq!(gen_cfg["thinkingConfig"]["includeThoughts"], false);
+    assert_eq!(gen_cfg["frequencyPenalty"], 0.5);
+    assert_eq!(gen_cfg["presencePenalty"], 0.25);
+    let fcc = &built.payload.tool_config.as_ref().unwrap()["functionCallingConfig"];
+    assert_eq!(fcc["mode"], "AUTO");
+    assert!(fcc.get("allowedFunctionNames").is_none());
+}
