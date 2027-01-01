@@ -3428,6 +3428,105 @@ async fn tier2_full_scan_catches_system_playbook_long_user_nsfw_and_tool_hijack_
 }
 
 #[tokio::test]
+async fn upstream_refusal_on_tool_output_does_not_backfill_the_previous_question() {
+    use serde_json::json;
+
+    let question = "Compare export formats and recommend a default for our reports.";
+    let user = json!({"role": "user", "content": question});
+    let cases = [
+        (
+            "anthropic",
+            "claude",
+            "messages",
+            json!([
+                user,
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "formats", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "CSV"}]}
+            ]),
+        ),
+        (
+            "chat",
+            "gpt",
+            "messages",
+            json!([
+                user,
+                {"role": "assistant", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "formats", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "t1", "content": "CSV"}
+            ]),
+        ),
+        (
+            "responses",
+            "gpt",
+            "input",
+            json!([
+                user,
+                {"type": "function_call", "name": "formats", "call_id": "t1", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "t1", "output": "CSV"}
+            ]),
+        ),
+        (
+            "gemini",
+            "google",
+            "contents",
+            json!([
+                {"role": "user", "parts": [{"text": question}]},
+                {"role": "model", "parts": [{"functionCall": {"name": "formats", "args": {}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "formats", "response": {"format": "CSV"}}}]}
+            ]),
+        ),
+    ];
+    let mut false_hits = Vec::new();
+    let headers = BTreeMap::new();
+    let hash = principal_hash_hex("caller");
+    for (name, platform, field, turns) in cases {
+        let direct = json!({(field): [turns[0]]});
+        let body = json!({(field): turns});
+        let gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(Default::default())));
+        let input = UpstreamRefusalRememberInput {
+            platform,
+            inbound_json: &body,
+            headers: &headers,
+            request_id: name,
+            http_status: 400,
+            error_code: Some("usage_policy"),
+            error_message: "Your request violates our usage policy.",
+            stop_reason: None,
+            device_trusted: false,
+            is_auto_mode_classifier: false,
+            principal_id: Some("caller"),
+        };
+        let hit = || {
+            gate.auto_backfill()
+                .match_tier1_chunks_for_principal(
+                    Some(&direct),
+                    None,
+                    "",
+                    Utc::now().timestamp_millis(),
+                    Some(&hash),
+                    platform,
+                )
+                .is_some()
+        };
+        gate.remember_upstream_refusal_body(&input).await.unwrap();
+        if hit() {
+            false_hits.push(name);
+        }
+        gate.remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
+            inbound_json: &direct,
+            request_id: "direct",
+            ..input
+        })
+        .await
+        .unwrap();
+        assert!(hit(), "direct refusal on {name}");
+    }
+    assert!(
+        false_hits.is_empty(),
+        "previous question blocked on {false_hits:?}"
+    );
+}
+
+#[tokio::test]
 async fn option_a_upstream_policy_refusal_backfills_tier1_chunks_and_skips_format_400_and_continuations()
  {
     let jev_calls = Arc::new(AtomicUsize::new(0));
