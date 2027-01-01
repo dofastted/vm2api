@@ -870,25 +870,6 @@ impl vm2_panel::handlers::slots::SlotDataSource for FileSlotData {
     }
 }
 
-pub struct HostGeminiInventory(
-    pub Arc<std::sync::OnceLock<Arc<dyn vm2_gemini_admin::host_api::HostApi>>>,
-);
-
-#[async_trait::async_trait]
-impl vm2_panel::p7::GeminiInventory for HostGeminiInventory {
-    async fn env_ids(&self) -> Option<Vec<String>> {
-        let host = self.0.get()?.clone();
-        let listed = host.call("list", json!({})).await.ok()?;
-        let list = listed.get("environments")?.as_array()?;
-        Some(
-            list.iter()
-                .filter_map(|e| e.get("id").and_then(Value::as_str))
-                .map(str::to_owned)
-                .collect(),
-        )
-    }
-}
-
 pub struct ResyncHooks {
     pub on_resync: ResyncCallback,
     pub engine: Arc<SchedulerEngine>,
@@ -1374,7 +1355,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     let p7 = Arc::new(vm2_panel::p7::P7Deps {
         store: i.store.clone(),
         slots: dir.clone(),
-        gemini: Arc::new(HostGeminiInventory(gemini_inventory.clone())),
+        gemini: i.gemini_panel.clone(),
         scheduler: Arc::new(ResyncHooks {
             on_resync: i.on_resync.clone(),
             engine: i.engine.clone(),

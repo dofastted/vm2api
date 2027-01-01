@@ -10,7 +10,10 @@ use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
-use vm2_slot::exit::ProxySeats;
+use std::time::Duration;
+use tokio::time::Instant;
+use vm2_slot::exit::{GeminiBinding, ProxySeats};
+use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::proxy_risk::ipv4_slash24;
 
 pub fn normalize_explicit_ip(raw: Option<&Value>) -> Option<String> {
@@ -39,20 +42,15 @@ pub fn normalize_explicit_geo(raw: Option<&Value>) -> Value {
 pub(super) use crate::envview::proxy_geo_of;
 
 pub fn proxy_slash24(proxy: &Value) -> Option<String> {
-    let candidates = [
-        proxy
-            .get("geo")
-            .and_then(|g| g.get("ip"))
-            .and_then(Value::as_str),
-        proxy.get("geo_ip").and_then(Value::as_str),
-        proxy.get("host").and_then(Value::as_str),
-    ];
-    for c in candidates.into_iter().flatten() {
-        if let Some(s24) = ipv4_slash24(c) {
-            return Some(s24);
-        }
-    }
-    None
+    proxy["geo"]["ip"]
+        .as_str()
+        .and_then(ipv4_slash24)
+        .or_else(|| binding_subnet(proxy["geo_ip"].as_str(), proxy["host"].as_str()))
+}
+
+fn binding_subnet(geo: Option<&str>, host: Option<&str>) -> Option<String> {
+    geo.and_then(ipv4_slash24)
+        .or_else(|| host.and_then(ipv4_slash24))
 }
 
 pub fn active_slash24_holders(
@@ -115,7 +113,154 @@ pub fn active_proxy_seat_holders(environments: &[Value], proxy_id: &str) -> Vec<
         .collect()
 }
 
+fn seat_counts(envs: &[Value], pending: &[Arc<PendingSeat>]) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for env in envs {
+        if env["auth_state"].as_str().map(trim) != Some("disabled")
+            && let Some(pid) = env["proxy_id"]
+                .as_str()
+                .map(trim)
+                .filter(|id| !id.is_empty())
+        {
+            *counts.entry(pid.to_owned()).or_default() += 1;
+        }
+    }
+    for hold in pending {
+        *counts.entry(hold.proxy_id.clone()).or_default() += 1;
+    }
+    counts
+}
+
+pub(super) struct ProxyInventory {
+    completed: Instant,
+    usage: Option<Arc<SeatUsage>>,
+}
+
+struct SeatUsage {
+    counts: HashMap<String, usize>,
+    pending_subnets: HashSet<String>,
+}
+
+fn tenant_owned(row: &JsObject) -> bool {
+    row.get("owner_user_id")
+        .and_then(JsValue::as_str)
+        .is_some_and(|id| !trim(id).is_empty())
+}
+
+fn inventory_subnet(row: &JsObject) -> Option<String> {
+    let geo = row
+        .get("geo_ip")
+        .and_then(JsValue::as_str)
+        .filter(|_| !tenant_owned(row));
+    binding_subnet(geo, row.get("host").and_then(JsValue::as_str))
+}
+
+#[async_trait::async_trait]
+impl vm2_panel::p7::GeminiInventory for GeminiPanel {
+    async fn env_ids(&self) -> Option<Vec<String>> {
+        let listed = self
+            .deps
+            .host
+            .call("list", crate::jsv::empty())
+            .await
+            .ok()?;
+        Some(
+            listed["environments"]
+                .as_array()?
+                .iter()
+                .filter_map(|e| e["id"].as_str().map(str::to_owned))
+                .collect(),
+        )
+    }
+
+    async fn proxy_usage(
+        &self,
+        rows: &[JsObject],
+        page: &[Value],
+        limit: usize,
+    ) -> Option<HashMap<String, GeminiBinding>> {
+        let usage = self.proxy_counts().await?;
+        let mut held = HashSet::new();
+        if limit == 1 {
+            held.extend(usage.pending_subnets.iter().cloned());
+            for row in rows {
+                if row
+                    .get("id")
+                    .and_then(JsValue::as_str)
+                    .is_some_and(|id| usage.counts.contains_key(id))
+                    && let Some(net) = inventory_subnet(row)
+                {
+                    held.insert(net);
+                }
+            }
+        }
+        let visible = (page.len() < rows.len()).then(|| {
+            page.iter()
+                .filter_map(|p| p["id"].as_str())
+                .collect::<HashSet<_>>()
+        });
+        let mut bindings = HashMap::with_capacity(page.len());
+        for row in rows {
+            let Some(id) = row.get("id").and_then(JsValue::as_str) else {
+                continue;
+            };
+            if visible.as_ref().is_some_and(|ids| !ids.contains(id)) {
+                continue;
+            }
+            let address_supported = super::valid_id(id)
+                && vm2_slot::socks::socks_proxy_url(Some(&JsValue::Object(row.clone())), "socks5")
+                    .is_ok_and(|raw| crate::envview::binding_url(raw, tenant_owned(row)).is_ok());
+            bindings.insert(
+                id.to_owned(),
+                GeminiBinding {
+                    used: usage.counts.get(id).copied().unwrap_or(0),
+                    address_supported,
+                    subnet_conflict: !held.is_empty()
+                        && inventory_subnet(row).is_some_and(|net| held.contains(&net)),
+                },
+            );
+        }
+        Some(bindings)
+    }
+}
+
 impl GeminiPanel {
+    async fn proxy_counts(&self) -> Option<Arc<SeatUsage>> {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(50);
+        let mut cache = tokio::time::timeout_at(deadline, self.proxy_inventory.lock())
+            .await
+            .ok()?;
+        if let Some(previous) = cache.as_ref()
+            && (previous.completed > start
+                || (previous.usage.is_none()
+                    && previous.completed.elapsed() < Duration::from_secs(1)))
+        {
+            return previous.usage.clone();
+        }
+        let pending = self.pending_seats.lock().clone();
+        let request = self.deps.host.call("list", crate::jsv::empty());
+        let usage = tokio::time::timeout_at(deadline, request)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|v| {
+                let envs = v["environments"].as_array()?;
+                if envs.iter().any(|env| !env.is_object()) {
+                    return None;
+                }
+                Some(Arc::new(SeatUsage {
+                    counts: seat_counts(envs, &pending),
+                    pending_subnets: pending.iter().filter_map(|p| p.subnet.clone()).collect(),
+                }))
+            });
+        *cache = Some(ProxyInventory {
+            completed: Instant::now(),
+            usage: usage.clone(),
+        });
+        usage
+    }
+
     pub async fn release_proxy_seat_for_env(&self, id: &str) -> Result<Value, PanelError> {
         let res = self
             .deps
@@ -189,20 +334,13 @@ impl GeminiPanel {
             .as_array()
             .ok_or_else(PanelError::protocol)?;
         let limit = ProxySeats::new(0, pool.bind_limit_gemini().ok_or_else(unavailable)?).limit;
-        let mut counts = HashMap::new();
+        let counts = seat_counts(envs, &pending);
         let mut ips = HashSet::new();
-        for env in envs
-            .iter()
-            .filter(|e| e["auth_state"].as_str().map(trim) != Some("disabled"))
-        {
-            if let Some(pid) = env["proxy_id"]
-                .as_str()
-                .map(trim)
-                .filter(|id| !id.is_empty())
+        if requested.is_none() && limit == 1 {
+            for env in envs
+                .iter()
+                .filter(|e| e["auth_state"].as_str().map(trim) != Some("disabled"))
             {
-                *counts.entry(pid.to_owned()).or_insert(0) += 1;
-            }
-            if requested.is_none() && limit == 1 {
                 let egress = &env["computer_profile"]["egress"];
                 if let Some(ip) = normalize_explicit_ip(egress.get("request_ip_address"))
                     .or_else(|| normalize_explicit_ip(egress.get("bound_ip")))
@@ -212,7 +350,6 @@ impl GeminiPanel {
             }
         }
         for hold in &pending {
-            *counts.entry(hold.proxy_id.clone()).or_insert(0) += 1;
             ips.extend(hold.ip.lock().clone());
         }
         let proxy_id = if let Some(id) = requested {
@@ -1054,6 +1191,28 @@ mod tests {
         let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(DummyMaint));
         deps.proxy_pool = Some(host.clone());
         (Arc::new(GeminiPanel::new(deps)), host)
+    }
+
+    #[tokio::test]
+    async fn proxy_usage_tracks_holds_and_rejects_an_invalid_inventory() {
+        use vm2_panel::p7::GeminiInventory;
+        let (panel, host) = seat_panel();
+        let rows = [JsObject::new()
+            .with("id", "px-1")
+            .with("host", "relay.example")
+            .with("port", 1080.0)];
+        let page = [json!({"id":"px-1"})];
+        let hold = panel.claim_seat("px-1", None).await.unwrap();
+        let usage = panel.proxy_usage(&rows, &page, 1).await.unwrap();
+        assert_eq!(usage["px-1"].used, 1);
+        assert!(panel.claim_seat("px-1", None).await.is_err());
+        drop(hold);
+        assert_eq!(
+            panel.proxy_usage(&rows, &page, 1).await.unwrap()["px-1"].used,
+            0
+        );
+        host.invalid_list.store(true, Ordering::SeqCst);
+        assert!(panel.proxy_usage(&rows, &page, 1).await.is_none());
     }
 
     #[tokio::test(start_paused = true)]

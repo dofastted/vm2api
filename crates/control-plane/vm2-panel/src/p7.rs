@@ -10,6 +10,15 @@ pub trait SlotViews: Send + Sync {
 #[async_trait]
 pub trait GeminiInventory: Send + Sync {
     async fn env_ids(&self) -> Option<Vec<String>>;
+
+    async fn proxy_usage(
+        &self,
+        _rows: &[vm2_slot::jscompat_local::json::JsObject],
+        _page: &[Value],
+        _limit: usize,
+    ) -> Option<std::collections::HashMap<String, vm2_slot::exit::GeminiBinding>> {
+        None
+    }
 }
 
 #[async_trait]

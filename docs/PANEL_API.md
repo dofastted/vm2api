@@ -818,6 +818,20 @@ Claude 槽测试走官方 CC 入站（`/v1/messages`）。GPT/Codex 槽测试走
 
 Claude 和 Codex 共用代理行的 `bound_vm_ids` 名额。Gemini 宿主环境沿用独立清单，按同一上限计算未禁用的环境和正在分配的名额。手动选择和自动分配（`auto_allocate_proxy`）均可使用尚有空位的代理。Gemini 上限为 1 时，手动选择保留 `/24` 互斥，自动分配要求出口 IP 未被占用。手动绑定已满的代理返回 `409 gemini_proxy_seat_taken`，已在该代理上的环境保留原名额。宿主清单不可用时暂停分配。自动分配跳过宿主不支持的 IPv6 地址。
 
+`GET /api/panel/proxies` 在 `data.proxies[]` 每行保留原字段并补充两组信息。搜索、分页和代理可见范围不变。
+
+| 字段 | 类型与含义 |
+| --- | --- |
+| `seats.claude_codex` | `{used: number, limit: number}`，Claude 与 Codex 共用。满额时两者都不能新绑。 |
+| `seats.gemini` | `{used: number \| null, limit: number}`，只计未停用的宿主环境和在途预留。宿主清单不可用时 `used` 为 `null`，余量未知。 |
+| `eligibility.claude`、`eligibility.codex`、`eligibility.gemini` | 均为 `{selectable: boolean, reason: string \| null}`。可选时 `reason` 为 `null`，不可选时给出可显示的原因。 |
+
+`used` 已知时，剩余名额为 `max(0, limit - used)`。两组独立计数。列表只返回聚合的 Gemini 占用，不返回环境标识、代理账密或认证 URL。租户只能查看自己可见的代理和槽位标识。判断容量时仍计入该代理的实际占用。
+
+`selectable` 表示在归属匹配时，当前快照能否为新账号明确指定该外部代理。单次探测 `fail` 时 Claude 仍可手动选择，Codex 强制代理建槽和 Gemini 新绑拒绝。Gemini 还校验宿主支持的地址和单席时的 `/24` 冲突，清单不可用时暂停选择。列表读取清单最多等待 50 毫秒，并发读取可共享结果，失败后 1 秒内直接显示未知。其他平台的判断不依赖宿主。
+
+此查询不预留名额。既有绑定、本机出口、渠道直连、自定义地址及降智专属池仍按对应入口处理。实际写入还会校验目标槽位、节点、权限、风险策略和最新余量。
+
 重新启用已停用的 Gemini 环境时，原代理探测为 `fail` 仍可按原绑定申请名额并复测。新绑仍拒绝 `fail`。代理已停用、删除、标为 `dead`、指向本机出口或地址不受支持时，启用失败并保留原引用。等待代理分配锁超过 5 秒返回 `503 gemini_host_busy`，可稍后重试。
 
 `PUT /proxies/config` 的 `dns_primary` 保持字符串（默认 `auto`）：远程 SOCKS5 透明出口优先使用的 DNS 上游，可选 `auto`、`https://1.1.1.1/dns-query`、`https://8.8.8.8/dns-query`、`8.8.8.8:53`、`1.1.1.1:53`，或自定义 HTTPS DoH URL（如 `https://cloudflare-dns.com/dns-query`、`https://[2606:4700:4700::1111]/dns-query`）。URL 可包含路径、查询参数和 1–65535 的显式端口，主机须为有效域名或 IP literal；不允许 userinfo、fragment、空白、反斜杠或原始逗号（上游链用逗号分隔，参数中的逗号须编码为 `%2C`）。非法值返回 `invalid_dns_primary`，不改动原设置。所选上游排第一，其余内置上游按默认顺序排在其后作为自动 fallback；自定义 URL 后依次为 `https://1.1.1.1/dns-query`、`https://8.8.8.8/dns-query`、`8.8.8.8:53`、`1.1.1.1:53`，`auto` 直接用 kin-egress 内置顺序。DoH 经 SOCKS5 出口访问，域名由 SOCKS5 代理解析；`IP:53` 为经 SOCKS 转发的 DNS-over-TCP，出口到 DNS 服务器之间明文。变更后重载本机已绑定的 `kin-egress`（先 SIGTERM 等待旧进程退出并释放监听端口，超时后 SIGKILL，再启动新进程；启动失败时 `egress` 数组报告错误），不重建槽位；集群节点出口在下次槽位启动 / 重载时读取新设置。本地直连出口不使用此设置。
