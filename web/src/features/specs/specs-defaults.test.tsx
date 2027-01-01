@@ -80,7 +80,15 @@ describe('spec handoff', () => {
       tab: 'onboard',
       spec: 'invalid',
     })
-    for (const tab of ['account', 'package', 'codex', 'siwc', 'gemini']) {
+    for (const tab of [
+      'account',
+      'package',
+      'codex',
+      'siwc',
+      'gemini',
+      'claude',
+      'manual',
+    ]) {
       expect(parse({ tab, spec })).toEqual({ tab })
     }
   })
