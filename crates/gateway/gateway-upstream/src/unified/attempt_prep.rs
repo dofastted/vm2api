@@ -1539,10 +1539,7 @@ pub(super) struct SlotContextAssemblyInput<'a> {
     pub(super) gpt_model_policy: Option<&'a Value>,
 }
 
-pub(super) fn model_supports_priority_in_gpt_policy(
-    gpt_policy: &Value,
-    model: &str,
-) -> Option<bool> {
+pub fn model_supports_priority_in_gpt_policy(gpt_policy: &Value, model: &str) -> Option<bool> {
     let base = gateway_platform::codex_oauth::resolve_codex_fast_alias(model).0;
     let bare = base
         .split('/')
@@ -1891,10 +1888,15 @@ impl FailoverRunner {
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(facts.requested_model.as_str());
-            if gpt_model_policy
-                .and_then(|p| model_supports_priority_in_gpt_policy(p, effective_model))
-                == Some(false)
-            {
+            let priority_supported = self
+                .gpt_priority_supported
+                .get()
+                .and_then(|resolver| resolver(effective_model))
+                .or_else(|| {
+                    gpt_model_policy
+                        .and_then(|p| model_supports_priority_in_gpt_policy(p, effective_model))
+                });
+            if priority_supported == Some(false) {
                 slot_ctx.service_tier_priority_supported = Some(false);
                 slot_ctx.service_tier_fallback_reason =
                     Some(CompactString::const_new("model_unsupported"));

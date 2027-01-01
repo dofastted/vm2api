@@ -397,6 +397,24 @@ pub(super) fn resolve_effective_billing_service_tier<'a>(
     })
 }
 
+pub(super) fn resolve_effective_billing_fast_mode(
+    policy: gateway_ir::PoolServiceTierPolicy,
+    fast_mode: bool,
+    effective_service_tier: Option<&str>,
+) -> bool {
+    match policy {
+        gateway_ir::PoolServiceTierPolicy::FollowClient => fast_mode,
+        gateway_ir::PoolServiceTierPolicy::ForceStandard => false,
+        gateway_ir::PoolServiceTierPolicy::ForceFast => {
+            fast_mode
+                && effective_service_tier.is_some_and(|st| {
+                    let lower = st.trim().to_ascii_lowercase();
+                    lower == "priority" || lower == "fast"
+                })
+        }
+    }
+}
+
 /// Resolve the cache TTL used by pricing from the final outbound request.
 ///
 /// Anthropic's unsplit `cache_creation_input_tokens` does not identify its write
@@ -693,6 +711,11 @@ pub(super) async fn record_usage_and_billing_impl(
         meta.upstream_service_tier.as_deref(),
         service_tier,
     );
+    let effective_fast_mode = resolve_effective_billing_fast_mode(
+        meta.service_tier_policy,
+        fast_mode,
+        effective_service_tier,
+    );
     let pricing_in = UnifiedPricingInput {
         input_tokens: in_tok,
         output_tokens: out_tok,
@@ -702,7 +725,7 @@ pub(super) async fn record_usage_and_billing_impl(
         cache_creation_1h_tokens: cache_1h,
         cache_ttl: pricing_cache_ttl,
         web_search_requests: extra_billing.web_search_requests,
-        speed: fast_mode.then(|| "fast".to_owned()),
+        speed: effective_fast_mode.then(|| "fast".to_owned()),
         service_tier: effective_service_tier.map(str::to_owned),
         advisor_usage: extra_billing.advisor_usage.clone(),
         image: pricing_image,

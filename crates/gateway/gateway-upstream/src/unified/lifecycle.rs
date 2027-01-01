@@ -977,6 +977,12 @@ pub(super) fn enqueue_client_cancelled_usage_log(
                     b.upstream_service_tier,
                     b.service_tier,
                 );
+            let effective_fast_mode =
+                super::billing_and_logging::resolve_effective_billing_fast_mode(
+                    b.service_tier_policy,
+                    b.fast_mode,
+                    effective_service_tier,
+                );
             let pricing_in = UnifiedPricingInput {
                 input_tokens: in_tok,
                 output_tokens: out_tok,
@@ -986,7 +992,7 @@ pub(super) fn enqueue_client_cancelled_usage_log(
                 cache_creation_1h_tokens: cache_1h,
                 cache_ttl: cache_ttl_for_pricing(b.cache_ttl, cache_5m, cache_1h),
                 web_search_requests: extra.web_search_requests,
-                speed: b.fast_mode.then(|| "fast".to_owned()),
+                speed: effective_fast_mode.then(|| "fast".to_owned()),
                 service_tier: effective_service_tier.map(str::to_owned),
                 advisor_usage: extra.advisor_usage.clone(),
                 image: pricing_image,

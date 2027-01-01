@@ -18,6 +18,7 @@ import {
   normalizePromptMaskMode,
   normalizePromptMaskOverride,
   normalizeProviderScope,
+  normalizeServiceTierPolicy,
   normalizeThinkingSignatureReplaceMode,
   normalizeOptionalIdleFirstWindowSeconds,
   POOL_LOCKED_DEFAULTS,
@@ -155,6 +156,10 @@ function normalizePool(raw: Record<string, unknown>): SchedulerPool {
         : normalizeThinkingSignatureReplaceMode(
             raw.thinking_signature_replace_mode
           ),
+    service_tier_policy:
+      provider_scope === 'openai'
+        ? normalizeServiceTierPolicy(raw.service_tier_policy)
+        : 'follow_client',
     config_version:
       raw.config_version != null ? Number(raw.config_version) : undefined,
     created_at: raw.created_at ? String(raw.created_at) : undefined,

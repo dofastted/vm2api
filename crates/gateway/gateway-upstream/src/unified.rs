@@ -21,6 +21,7 @@
 //!    on truncated streams) or `FlatResultCollector` + `ClientResponseRenderer` + `write_error_as`.
 
 mod attempt_prep;
+pub use attempt_prep::model_supports_priority_in_gpt_policy;
 mod billing_and_logging;
 mod codex_overload;
 mod codex_ws_fallback;
@@ -1959,15 +1960,10 @@ impl FailoverRunner {
             }
             let gpt_model_policy_ref = if acquired.prompt_policy.service_tier_policy
                 == scheduler_proto::ServiceTierPolicy::ForceFast
+                && self.gpt_priority_supported.get().is_none()
             {
                 if cached_gpt_model_policy.is_none() {
-                    cached_gpt_model_policy = Some(
-                        self.auth_store()
-                            .read_setting_json("gpt_model_policy")
-                            .await
-                            .ok()
-                            .flatten(),
-                    );
+                    cached_gpt_model_policy = Some(self.load_gpt_model_policy_fallback().await);
                 }
                 cached_gpt_model_policy.as_ref().and_then(Option::as_ref)
             } else {
@@ -5076,7 +5072,9 @@ impl FailoverRunner {
                         | TargetChannel::ApiDirect(
                             WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
                         )
-                ) {
+                ) && attempt_service_tier_policy
+                    != gateway_ir::PoolServiceTierPolicy::FollowClient
+                {
                     attempt_outbound_service_tier.as_deref().is_some_and(|st| {
                         let lower = st.trim().to_ascii_lowercase();
                         lower == "priority" || lower == "fast"

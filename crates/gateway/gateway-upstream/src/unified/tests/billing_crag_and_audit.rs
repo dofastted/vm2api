@@ -5958,4 +5958,189 @@ pub(super) async fn pool_service_tier_policy_option_b_billing_cancel_and_trace_m
                 .contains("service_tier_trace")
         );
     }
+
+    // 7) Speed-priced model (modes.fast, e.g. claude-opus-5-5) on ApiDirect(OpenAiResponses):
+    //    - follow_client + client service_tier="fast" (sanitized to outbound None) keeps fast billing
+    //    - force_fast + outbound priority + upstream echoes default -> Option B bills standard (normal + cancel)
+    //    - force_standard + client service_tier="fast" -> bills standard
+    let speed_usage = FlatUsage {
+        input_tokens: Some(100_000),
+        output_tokens: Some(10_000),
+        ..Default::default()
+    };
+    let speed_base_input = |speed: Option<&str>| crate::pricing::UnifiedPricingInput {
+        input_tokens: 100_000,
+        output_tokens: 10_000,
+        speed: speed.map(str::to_owned),
+        channel: crate::pricing::PricingChannelContext {
+            via: Some("api_direct".to_owned()),
+            auth_method: Some("api_key".to_owned()),
+        },
+        ..Default::default()
+    };
+    let std_claude_cost = price_catalog
+        .calculate_cost("claude-opus-5-5", &speed_base_input(None), 1.5, 0)
+        .total_cost;
+    let fast_claude_cost = price_catalog
+        .calculate_cost("claude-opus-5-5", &speed_base_input(Some("fast")), 1.5, 0)
+        .total_cost;
+    assert!(
+        fast_claude_cost > std_claude_cost,
+        "claude-opus-5-5 must have distinct modes.fast pricing ({fast_claude_cost} vs {std_claude_cost})"
+    );
+
+    // 7a) follow_client: fast_mode=true preserved even when outbound service_tier is None
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store_dyn,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &make_ctx("req_speed_follow_fast"),
+        None,
+        "claude-opus-5-5",
+        "claude-opus-5-5",
+        "ep-1",
+        "ep-1",
+        TargetChannel::ApiDirect(WireProtocol::OpenAiResponses),
+        &speed_usage,
+        &ExtraBillingUsage::default(),
+        false,
+        None,
+        true,
+        Some("fast"),
+        100,
+        None,
+        UnifiedUsageLogMeta {
+            service_tier_policy: PoolServiceTierPolicy::FollowClient,
+            outbound_service_tier: None,
+            upstream_service_tier: None,
+            ..UnifiedUsageLogMeta::default()
+        },
+    )
+    .await;
+
+    // 7b) force_fast + outbound priority + upstream echoes default -> Option B bills standard
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store_dyn,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &make_ctx("req_speed_ff_echo_default"),
+        None,
+        "claude-opus-5-5",
+        "claude-opus-5-5",
+        "ep-1",
+        "ep-1",
+        TargetChannel::ApiDirect(WireProtocol::OpenAiResponses),
+        &speed_usage,
+        &ExtraBillingUsage::default(),
+        false,
+        None,
+        true,
+        None,
+        100,
+        None,
+        UnifiedUsageLogMeta {
+            service_tier_policy: PoolServiceTierPolicy::ForceFast,
+            outbound_service_tier: Some("priority".to_owned()),
+            upstream_service_tier: Some("default".to_owned()),
+            ..UnifiedUsageLogMeta::default()
+        },
+    )
+    .await;
+
+    // 7c) force_fast + outbound priority + no echo -> bills fast
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store_dyn,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &make_ctx("req_speed_ff_no_echo"),
+        None,
+        "claude-opus-5-5",
+        "claude-opus-5-5",
+        "ep-1",
+        "ep-1",
+        TargetChannel::ApiDirect(WireProtocol::OpenAiResponses),
+        &speed_usage,
+        &ExtraBillingUsage::default(),
+        false,
+        None,
+        true,
+        None,
+        100,
+        None,
+        UnifiedUsageLogMeta {
+            service_tier_policy: PoolServiceTierPolicy::ForceFast,
+            outbound_service_tier: Some("priority".to_owned()),
+            upstream_service_tier: None,
+            ..UnifiedUsageLogMeta::default()
+        },
+    )
+    .await;
+
+    let speed_rows = log_sink.take_usage_rows();
+    assert_eq!(speed_rows.len(), 3);
+    assert_eq!(speed_rows[0].speed.as_deref(), Some("fast"));
+    assert!((speed_rows[0].total_cost.unwrap_or(0.0) - fast_claude_cost).abs() < 1e-6);
+    assert_eq!(speed_rows[1].speed.as_deref(), Some("standard"));
+    assert!((speed_rows[1].total_cost.unwrap_or(0.0) - std_claude_cost).abs() < 1e-6);
+    assert_eq!(speed_rows[2].speed.as_deref(), Some("fast"));
+    assert!((speed_rows[2].total_cost.unwrap_or(0.0) - fast_claude_cost).abs() < 1e-6);
+
+    // 7d) Cancel path under force_fast + upstream echoes default -> also bills standard
+    let cancel_speed_ctx = make_ctx("req_speed_cancel_ff_echo_default");
+    let (cancel_delta, cancel_staged) = enqueue_client_cancelled_usage_log(
+        None,
+        &log_sink_dyn,
+        None,
+        &cancel_speed_ctx,
+        "claude-opus-5-5",
+        Some("claude-opus-5-5"),
+        true,
+        ResolvedRequestLog::default(),
+        Instant::now(),
+        Some("ep-1"),
+        Some("ep-1"),
+        None,
+        Some("api_direct"),
+        1,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        Some(CancelledUsageBilling {
+            auth_store: &auth_store_dyn,
+            price_catalog: &price_catalog,
+            inbound_json: None,
+            target_channel: TargetChannel::ApiDirect(WireProtocol::OpenAiResponses),
+            observed_usage: Some(&speed_usage),
+            extra_billing: None,
+            persona_hide: None,
+            cache_ttl: None,
+            fast_mode: true,
+            service_tier: Some("default"),
+            upstream_service_tier: Some("default"),
+            service_tier_policy: PoolServiceTierPolicy::ForceFast,
+            outbound_service_tier: Some("priority"),
+            service_tier_trace: None,
+        }),
+    )
+    .expect("cancelled speed delta");
+    auth_store_dyn
+        .record_billing_delta_with_stage(cancel_delta.clone(), cancel_staged)
+        .await
+        .unwrap();
+    let cancel_speed_rows = log_sink.take_usage_rows();
+    assert_eq!(cancel_speed_rows.len(), 1);
+    assert_eq!(cancel_speed_rows[0].speed.as_deref(), Some("standard"));
+    assert!((cancel_speed_rows[0].total_cost.unwrap_or(0.0) - std_claude_cost).abs() < 1e-6);
 }

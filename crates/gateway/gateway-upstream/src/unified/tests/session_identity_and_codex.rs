@@ -8024,3 +8024,362 @@ async fn pool_service_tier_policy_e2e_stream_nonstream_ws_cross_pool_and_fallbac
     srv_a.abort();
     srv_b.abort();
 }
+
+#[tokio::test]
+async fn pool_service_tier_policy_e2e_speed_model_parity_and_gpt_policy_cache() {
+    use scheduler_core::{EngineOptions, SchedulerEngine};
+    use scheduler_proto::{BootstrapRequest, ConfigSnapshot, Role};
+
+    struct AllowLicense;
+    impl gateway_risk::CragLicenseVerifier for AllowLicense {
+        fn check_slot(
+            &self,
+            _: &std::path::Path,
+            _: &gateway_store::VmRuntimeRecord,
+            _: i64,
+        ) -> gateway_risk::CragLicenseVerdict {
+            gateway_risk::CragLicenseVerdict::Allowed
+        }
+    }
+
+    struct CountingSlowAuthStore {
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+        delay: Duration,
+    }
+    #[async_trait::async_trait]
+    impl gateway_store::AuthStore for CountingSlowAuthStore {
+        async fn authenticate_api_key(
+            &self,
+            _: &str,
+        ) -> Result<Option<ApiKeyAuthRecord>, gateway_store::StoreError> {
+            Ok(None)
+        }
+        async fn acquire_concurrency(
+            &self,
+            key_id: &str,
+            _: u32,
+        ) -> Result<gateway_store::ConcurrencyPermit, gateway_store::StoreError> {
+            Ok(gateway_store::ConcurrencyPermit::new(
+                key_id, "slot-1", None,
+            ))
+        }
+        async fn record_billing_delta(
+            &self,
+            _: gateway_store::BillingDelta,
+        ) -> Result<(), gateway_store::StoreError> {
+            Ok(())
+        }
+        async fn read_setting_json(
+            &self,
+            key: &str,
+        ) -> Result<Option<Value>, gateway_store::StoreError> {
+            if key == "gpt_model_policy" {
+                self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if !self.delay.is_zero() {
+                    tokio::time::sleep(self.delay).await;
+                }
+            }
+            Ok(None)
+        }
+    }
+
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let seen_srv = Arc::clone(&seen);
+    let echo_default = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let echo_default_srv = Arc::clone(&echo_default);
+
+    let (base, srv) = spawn_qa_mock_server(move |req| {
+        let seen = Arc::clone(&seen_srv);
+        let echo_default = Arc::clone(&echo_default_srv);
+        async move {
+            use http_body_util::BodyExt;
+            let raw = req.into_body().collect().await.unwrap().to_bytes();
+            let parsed: Value = serde_json::from_slice(&raw).unwrap();
+            let model = parsed["model"]
+                .as_str()
+                .unwrap_or("claude-opus-5-5")
+                .to_owned();
+            seen.lock().unwrap().push(parsed);
+            let mut body = json!({
+                "id": "resp_speed_1",
+                "object": "response",
+                "status": "completed",
+                "model": model,
+                "output": [{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],
+                "usage": {"input_tokens": 100_000, "output_tokens": 10_000}
+            });
+            if echo_default.load(std::sync::atomic::Ordering::SeqCst) {
+                body["service_tier"] = json!("default");
+            }
+            http::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(http_body_util::Full::new(Bytes::from(body.to_string())))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let build_runner = |reads: Arc<std::sync::atomic::AtomicUsize>, delay: Duration| {
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
+        let snapshot: ConfigSnapshot = serde_json::from_value(json!({
+            "config_version": 1,
+            "nodes": [{
+                "node_key": "api_endpoint:ep-1", "node_type": "api_endpoint", "node_id": "ep-1",
+                "provider": "openai", "protocol": "openai_responses", "weight_tier_mode": "manual",
+                "weight_tier": 1, "sub_weight": 10, "capacity": {"max_concurrency": 4}, "enabled": true
+            }],
+            "pools": [
+                {
+                    "id": "pool-follow", "slug": "pool-follow", "name": "Follow Pool",
+                    "provider_scope": "openai", "service_tier_policy": "follow_client",
+                    "queue_wait_ms": 1000, "session_overflow_policy": "spill_immediately",
+                    "members": [{
+                        "node_key": "api_endpoint:ep-1", "node_type": "api_endpoint", "node_id": "ep-1",
+                        "enabled": true, "member_role": "active", "member_order": 1
+                    }]
+                },
+                {
+                    "id": "pool-fast", "slug": "pool-fast", "name": "Fast Pool",
+                    "provider_scope": "openai", "service_tier_policy": "force_fast",
+                    "queue_wait_ms": 1000, "session_overflow_policy": "spill_immediately",
+                    "members": [{
+                        "node_key": "api_endpoint:ep-1", "node_type": "api_endpoint", "node_id": "ep-1",
+                        "enabled": true, "member_role": "active", "member_order": 1
+                    }]
+                }
+            ]
+        }))
+        .unwrap();
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: "ep-speed-cache".into(),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: snapshot,
+            ..Default::default()
+        });
+        let mut ep = make_qa_endpoint("ep-1", &base, "openai_responses", true);
+        ep.model_map
+            .insert("gpt-5-speed-alias".to_owned(), "claude-opus-5-5".to_owned());
+        let fleet = Arc::new(QaTestFleetStore {
+            routing: json!({}),
+            endpoints: vec![ep],
+        });
+        let log_sink = Arc::new(super::support::CaptureLogSink::new());
+        let auth_store = Arc::new(CountingSlowAuthStore { reads, delay });
+        let runner = FailoverRunner::new(
+            engine,
+            auth_store,
+            fleet.clone(),
+            log_sink.clone(),
+            Arc::new(QaAllowAllGate),
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                std::path::PathBuf::from("/virtual"),
+                fleet,
+                Arc::new(AllowLicense),
+            )),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+        (runner, log_sink)
+    };
+
+    let price_catalog = PriceCatalog::new();
+    let expected_cost = |speed: Option<&str>| {
+        price_catalog
+            .calculate_cost(
+                "claude-opus-5-5",
+                &crate::pricing::UnifiedPricingInput {
+                    input_tokens: 100_000,
+                    output_tokens: 10_000,
+                    speed: speed.map(str::to_owned),
+                    channel: crate::pricing::PricingChannelContext {
+                        via: Some("api_direct".to_owned()),
+                        auth_method: Some("api_key".to_owned()),
+                    },
+                    ..Default::default()
+                },
+                1.0,
+                0,
+            )
+            .total_cost
+    };
+    let std_cost = expected_cost(None);
+    let fast_cost = expected_cost(Some("fast"));
+    assert!(fast_cost > std_cost);
+
+    let key_follow = ApiKeyAuthRecord {
+        id: "ak-follow".into(),
+        status: "active".into(),
+        rate_multiplier: 1.0,
+        tier_policy: Some(json!({"category": "all", "default_pool_id": "pool-follow"})),
+        allowed_pool_ids: vec!["pool-follow".into()],
+        ..Default::default()
+    };
+    let key_fast = ApiKeyAuthRecord {
+        id: "ak-fast".into(),
+        status: "active".into(),
+        rate_multiplier: 1.0,
+        tier_policy: Some(json!({"category": "all", "default_pool_id": "pool-fast"})),
+        allowed_pool_ids: vec!["pool-fast".into()],
+        ..Default::default()
+    };
+
+    // A) Wired gpt_priority_supported -> 0 DB reads + speed-model parity & Option B
+    let reads_wired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (runner_wired, sink_wired) = build_runner(Arc::clone(&reads_wired), Duration::ZERO);
+    let policy_doc = json!({
+        "models": {
+            "gpt-5-mini": { "catalog": { "service_tiers": [{ "id": "default" }] } }
+        }
+    });
+    let _ = runner_wired.gpt_priority_supported.set(Arc::new(move |m| {
+        crate::model_supports_priority_in_gpt_policy(&policy_doc, m)
+    }));
+
+    // A1) follow_client + client service_tier="fast" on speed-priced model -> outbound stripped,
+    //     yet fast_mode stays true (identical to pre-PR billing)
+    let out1 = runner_wired
+        .execute_unified(UnifiedRequestContext {
+            request_id: "speed-follow-fast".into(),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                json!({"model":"gpt-5-speed-alias","stream":false,"service_tier":"fast","input":"hi"})
+                    .to_string(),
+            ),
+            api_key: key_follow,
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(out1, UnifiedExecutionOutcome::Immediate(r) if r.status.as_u16() == 200));
+    {
+        let cap = seen.lock().unwrap();
+        assert_eq!(cap.len(), 1);
+        assert!(cap[0].get("service_tier").is_none());
+    }
+    let rows1 = sink_wired.take_usage_rows();
+    assert_eq!(rows1.len(), 1);
+    assert_eq!(rows1[0].speed.as_deref(), Some("fast"));
+    assert!((rows1[0].total_cost.unwrap_or(0.0) - fast_cost).abs() < 1e-6);
+    seen.lock().unwrap().clear();
+
+    // A2) force_fast + outbound priority + upstream echoes default -> Option B bills standard
+    echo_default.store(true, std::sync::atomic::Ordering::SeqCst);
+    let out2 = runner_wired
+        .execute_unified(UnifiedRequestContext {
+            request_id: "speed-ff-echo-default".into(),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                json!({"model":"gpt-5-speed-alias","stream":false,"input":"hi"}).to_string(),
+            ),
+            api_key: key_fast.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(out2, UnifiedExecutionOutcome::Immediate(r) if r.status.as_u16() == 200));
+    echo_default.store(false, std::sync::atomic::Ordering::SeqCst);
+    {
+        let cap = seen.lock().unwrap();
+        assert_eq!(cap.len(), 1);
+        assert_eq!(cap[0]["service_tier"], "priority");
+    }
+    let rows2 = sink_wired.take_usage_rows();
+    assert_eq!(rows2.len(), 1);
+    assert_eq!(rows2[0].upstream_service_tier.as_deref(), Some("default"));
+    assert_eq!(rows2[0].speed.as_deref(), Some("standard"));
+    assert!((rows2[0].total_cost.unwrap_or(0.0) - std_cost).abs() < 1e-6);
+    seen.lock().unwrap().clear();
+
+    // A3) Wired resolver blocks unsupported gpt-5-mini with ZERO DB reads
+    let out3 = runner_wired
+        .execute_unified(UnifiedRequestContext {
+            request_id: "wired-zero-db".into(),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                json!({"model":"gpt-5-mini","stream":false,"input":"hi"}).to_string(),
+            ),
+            api_key: key_fast.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(out3, UnifiedExecutionOutcome::Immediate(r) if r.status.as_u16() == 200));
+    assert_eq!(reads_wired.load(std::sync::atomic::Ordering::SeqCst), 0);
+    {
+        let cap = seen.lock().unwrap();
+        assert_eq!(cap.len(), 1);
+        assert!(cap[0].get("service_tier").is_none());
+    }
+    seen.lock().unwrap().clear();
+
+    // B) Unwired slow DB (>250ms) times out boundedly, fails open, and backs off on next call
+    let reads_slow = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (runner_slow, _) = build_runner(Arc::clone(&reads_slow), Duration::from_millis(800));
+    let t0 = Instant::now();
+    let out_slow1 = runner_slow
+        .execute_unified(UnifiedRequestContext {
+            request_id: "slow-db-1".into(),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                json!({"model":"gpt-5.4","stream":false,"input":"hi"}).to_string(),
+            ),
+            api_key: key_fast.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let elapsed1 = t0.elapsed();
+    assert!(matches!(out_slow1, UnifiedExecutionOutcome::Immediate(r) if r.status.as_u16() == 200));
+    assert!(
+        elapsed1 < Duration::from_millis(600),
+        "slow gpt_model_policy read must time out boundedly, took {elapsed1:?}"
+    );
+    assert_eq!(reads_slow.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let t1 = Instant::now();
+    let out_slow2 = runner_slow
+        .execute_unified(UnifiedRequestContext {
+            request_id: "slow-db-2".into(),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                json!({"model":"gpt-5.4","stream":false,"input":"hi"}).to_string(),
+            ),
+            api_key: key_fast,
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let elapsed2 = t1.elapsed();
+    assert!(matches!(out_slow2, UnifiedExecutionOutcome::Immediate(r) if r.status.as_u16() == 200));
+    assert!(
+        elapsed2 < Duration::from_millis(150),
+        "negative backoff must skip slow DB read, took {elapsed2:?}"
+    );
+    assert_eq!(reads_slow.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    srv.abort();
+}
