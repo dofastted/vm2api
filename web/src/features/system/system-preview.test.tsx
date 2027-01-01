@@ -297,19 +297,15 @@ describe('RawJsonDisclosure lazy opt-in & 0注入 guard', () => {
     expect(canShowRawJson('official_full')).toBe(true)
     expect(canShowRawJson('custom')).toBe(true)
 
-    // official (opened) -> official_full (sync collapsed + effect resets openForMode=null) -> official (stays closed)
     expect(resolveRawJsonOpen('official', 'official')).toBe(true)
     expect(resolveRawJsonOpen('official', 'official_full')).toBe(false)
     expect(resolveRawJsonOpen(null, 'official')).toBe(false)
 
-    // official_full (opened) -> zero (sync collapsed + effect resets openForMode=null) -> official_full (stays closed)
     expect(resolveRawJsonOpen('official_full', 'official_full')).toBe(true)
     expect(resolveRawJsonOpen('official_full', 'zero')).toBe(false)
     expect(resolveRawJsonOpen('zero', 'zero')).toBe(false)
     expect(resolveRawJsonOpen(null, 'official_full')).toBe(false)
 
-    // Verify RawJsonDisclosure resets openForMode and copied unconditionally on any [mode] change
-    // so official (open) -> official_full -> official or official_full (open) -> zero -> official_full never leaks open state.
     const panelSrc = readFileSync(
       new URL('./raw-json-panel.tsx', import.meta.url),
       'utf8'
@@ -553,7 +549,6 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
       }
     )
 
-    // Model selector visible even when env is OFF
     const leanDefaultHtml = renderToStaticMarkup(
       <QueryClientProvider client={qc}>
         <SystemPreview preset='official' compat={{}} />
@@ -563,7 +558,6 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
     expect(leanDefaultHtml).toContain('2.1.321 · Lean')
     expect(leanDefaultHtml).not.toContain('You are powered by the model named')
 
-    // A stored model_env_extra_presets adds no text: the kernel ignores it
     const withModelSentenceHtml = renderToStaticMarkup(
       <QueryClientProvider client={qc}>
         <SystemPreview
@@ -576,7 +570,6 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
       'You are powered by the model named'
     )
 
-    // Previewing a 4.x Full model renders 完整官方提示词 (4.x) and drops empty guidance without 零宽占位
     const full4xHtml = renderToStaticMarkup(
       <QueryClientProvider client={qc}>
         <SystemPreview

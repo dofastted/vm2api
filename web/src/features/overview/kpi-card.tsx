@@ -10,7 +10,6 @@ function ringColor(tone: 'good' | 'usage', pct: number): string {
   return 'var(--status-ok)'
 }
 
-/** 小号进度环。对齐 index.html 的 `goodRing`/`quotaRing`（tone='good' 对应 goodRing）。 */
 function KpiRing({
   pct,
   tone,
@@ -56,7 +55,6 @@ function KpiRing({
   )
 }
 
-/** KPI 卡（图标 + 标签 + 数值 + 环）。对齐 index.html 的 `kpi(label, valueHTML, ringPct, tone)`。 */
 export function KpiCard({
   label,
   value,

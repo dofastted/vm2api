@@ -15,7 +15,6 @@ import type { MachineKind } from './queries'
 
 const MiB = 1024 ** 2
 
-/** 几档常用规格，加一个自定义。放不下的档位不能选，并写明原因。KVM 另外要填磁盘。 */
 export function SizePicker({
   draft,
   onChange,
@@ -27,7 +26,6 @@ export function SizePicker({
   onChange: (next: SizeDraft) => void
   host: Host
   kind: MachineKind
-  /** 磁盘只能扩大：改大小时是现在的大小。 */
   diskMin?: number
 }) {
   const custom = draft.preset === 'custom'

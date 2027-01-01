@@ -12,7 +12,6 @@ import {
   summarizeUsageStats,
 } from './vm-stats-model'
 
-// 2026-09-29 20:00 UTC 已是上海 09-30 04:00：日界必须按 +8h 算。
 const NOW = Date.parse('2026-09-29T20:00:00Z')
 
 function day(d: string, over: Partial<VmUsageStatsDay> = {}): VmUsageStatsDay {
@@ -300,7 +299,6 @@ describe('buildCycleComparisonView', () => {
       false
     )
 
-    // Unbound empty slot without credential or archived cycle summary must not render empty cards
     const unboundVm: Vm = {
       id: 'vm-empty',
       platform: 'anthropic',
@@ -439,7 +437,6 @@ describe('buildCycleComparisonView', () => {
     const c7 = view.cycles.find((c) => c.kind === '7d')!
     expect(c5.recentCycles).toHaveLength(2)
     expect(c5.recentCycles[0].estimatedTotalUsd).toBe(20)
-    // unpriced > 0 MUST clear estimatedTotalUsd
     expect(c5.recentCycles[1].estimatedTotalUsd).toBeNull()
     expect(c7.recentCycles).toHaveLength(1)
     expect(c7.recentCycles[0].estimatedTotalUsd).toBe(200)

@@ -67,7 +67,6 @@ type Props = {
   live: boolean
   pol: ModelPolicy
   pricing?: ExtendedPolicyPrice | PolicyPrice | null
-  /** Optional gateway mappings pointing to this model (used by OpenAI cards). */
   mappings?: string[]
   open: boolean
   platform: ModelPlatform
@@ -114,7 +113,6 @@ export function ModelRow({
   const priceSource = pricing?.source ?? null
   const oauthMultiplier =
     pricing && 'oauth_multiplier' in pricing ? pricing.oauth_multiplier : null
-  // GPT rows show upstream catalog facts; Google rows show Gemini default thinking effort & slot scope.
   const claude = platform === 'anthropic'
   const openai = platform === 'openai'
   const google = platform === 'google'

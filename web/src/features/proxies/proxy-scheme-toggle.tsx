@@ -6,7 +6,6 @@ const OPTIONS: { value: ProxyScheme; label: string }[] = [
   { value: 'http', label: 'HTTP' },
 ]
 
-/** 代理协议切换：SOCKS5 / HTTP 分段按钮。 */
 export function ProxySchemeToggle({
   value,
   onChange,

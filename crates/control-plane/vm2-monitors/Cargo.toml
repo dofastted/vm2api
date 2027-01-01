@@ -7,13 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# Own crate instead of vm2-jobports: these monitors read account data (usage_logs, scheduler pools,
-# settings, the quota book), the panel's slot views / tier policy / time zones and the data plane's
-# model policy, while vm2-jobports is the Docker / host side (hostports, kernelops, cluster). No new
-# third-party crates: everything below is already in the workspace / Cargo.lock.
-# - vm2-slotjobs: the port traits implemented here (and the S9 registration that drives them).
-# - vm2-panel: serde JS helpers, tier policy (`resolve_inherit`), time zones, slot summaries.
-# - vm2-slot: slot records (JsObject), naming, kinds.
 [dependencies]
 base64.workspace = true
 futures-util.workspace = true

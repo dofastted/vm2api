@@ -58,7 +58,6 @@ import {
   setAllChecked,
 } from './degraded-pool'
 
-/** 状态、延迟、已绑/上限，名单和选择框共用。 */
 function ProxyFacts({ proxy, limit }: { proxy: VmProxySnap; limit: number }) {
   const tone = proxyStatusTone(proxy)
   return (
@@ -118,7 +117,6 @@ function PickerForm({
   saving: boolean
   onSave: (change: DegradedPoolChange) => void
 }) {
-  // 打开时的名单；保存只提交相对它的增减。
   const [initial] = useState(() => new Set(listed))
   const [selected, setSelected] = useState<ReadonlySet<string>>(initial)
   const [search, setSearch] = useState('')
@@ -211,7 +209,6 @@ function ImportForm({
   onImport,
 }: {
   importing: boolean
-  /** 上次导入里无法识别的行数。 */
   failed: number
   onImport: (text: string, scheme: ProxyScheme) => void
 }) {
@@ -269,13 +266,11 @@ function ImportForm({
   )
 }
 
-/** 降级检测的专属代理池：改动即时保存，不跟随下方的「保存配置」。 */
 export function DegradedProxyPool() {
   const pool = useQuery(proxiesQueryOptions())
   const qc = useQueryClient()
   const refresh = useRefreshProxies()
   const [dialog, setDialog] = useState<'pick' | 'import' | null>(null)
-  // 每批导入各探测各的；探测期间可以继续改名单或再导入。
   const [probes, setProbes] = useState<ReadonlyMap<symbol, ProxyBatchProgress>>(
     new Map()
   )

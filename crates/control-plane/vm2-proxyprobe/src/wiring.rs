@@ -1,9 +1,4 @@
-//! Production adapters: the panel's `ProxyNet` (probe / probe-all / anthropic / geo routes) and the
-//! S9 `ProxyProbePort` (proxy-pool-probe job), both over one [`ProbeLoop`].
-//!
-//! The panel's `ProxyService` is built before the loop (the loop needs the service), so the
-//! service holds a [`LateNet`] that forwards to the loop once it is attached; until then the
-//! routes answer `proxy_probe_unwired` (same as before this package).
+//! `LateNet` breaks the `ProxyService` <-> `ProbeLoop` init cycle; calls before attach return `proxy_probe_unwired`.
 
 use std::sync::{Arc, OnceLock};
 
@@ -14,7 +9,6 @@ use vm2_slot::jscompat_local::json::JsValue;
 
 use crate::probe::ProbeLoop;
 
-/// The panel's network port, attached late.
 #[derive(Default)]
 pub struct LateNet {
     pub inner: OnceLock<Arc<ProbeLoop>>,
@@ -24,7 +18,6 @@ fn unwired() -> Value {
     json!({ "ok": false, "error": "proxy_probe_unwired" })
 }
 
-/// The public view of one row (`this.publicProxy(current || p)`), built like the panel does.
 async fn public_row(
     svc: &ProxyService,
     lp: &ProbeLoop,
@@ -53,7 +46,6 @@ async fn public_row(
 
 #[async_trait]
 impl ProxyNet for LateNet {
-    /// `probeById(id)` → `{ ok, proxy, probe }`.
     async fn probe(&self, svc: &ProxyService, id: &str) -> Value {
         let Some(lp) = self.inner.get() else {
             return unwired();
@@ -65,7 +57,6 @@ impl ProxyNet for LateNet {
         json!({ "ok": true, "proxy": public_row(svc, lp, id, None).await, "probe": r["probe"] })
     }
 
-    /// `probeAll({ onlyEnabled: true })`.
     async fn probe_all(&self, _svc: &ProxyService) -> Value {
         match self.inner.get() {
             Some(lp) => lp.probe_all(true).await,
@@ -73,7 +64,6 @@ impl ProxyNet for LateNet {
         }
     }
 
-    /// `probeAnthropicById(id)` → `{ ok, proxy, anthropic }`.
     async fn anthropic(&self, svc: &ProxyService, id: &str) -> Value {
         let Some(lp) = self.inner.get() else {
             return unwired();
@@ -85,7 +75,6 @@ impl ProxyNet for LateNet {
         json!({ "ok": true, "proxy": public_row(svc, lp, id, None).await, "anthropic": r["anthropic"] })
     }
 
-    /// `detectGeo(id, { force })` → `{ ok, cached?, proxy, geo, geo_v6 }` / `{ ok: false, error, proxy? }`.
     async fn geo(&self, svc: &ProxyService, id: &str, force: bool) -> Value {
         let Some(lp) = self.inner.get() else {
             return unwired();
@@ -97,7 +86,6 @@ impl ProxyNet for LateNet {
             .is_some_and(|v| v == Value::Bool(true));
         if with_proxy {
             let p = public_row(svc, lp, id, None).await;
-            // `{ ok, cached, proxy, geo, geo_v6 }` / `{ ok:false, error, proxy, geo, geo_v6 }` order.
             let mut out = serde_json::Map::new();
             for k in ["ok", "error", "cached"] {
                 if let Some(v) = r.get(k) {
@@ -123,11 +111,9 @@ impl ProxyNet for LateNet {
     }
 }
 
-/// The proxy-pool-probe job port.
 pub struct ProbeJob(pub Arc<ProbeLoop>);
 
 impl vm2_slotjobs::misc::ProxyProbePort for ProbeJob {
-    /// `startScheduler`: off when `config.enabled` is false; `probe_interval_min || 10` minutes.
     fn interval_ms(&self) -> Option<i64> {
         let ctl = self.0.svc.ctl.try_lock().ok()?;
         ctl.pool.probe_interval_ms()
@@ -137,11 +123,6 @@ impl vm2_slotjobs::misc::ProxyProbePort for ProbeJob {
     }
 }
 
-/// `fillVmTimezoneFromExit(projectRoot, proxyPool, vmId)` → the zone to write (`None` = keep).
-/// Only a slot with a bound exit and no valid zone gets one; the zone comes from the bound row's
-/// stored geo, detecting it through the exit when unknown (`syncVmTimezoneFromProxy` with
-/// `force: true`). Node-local exits of node slots without a row are not resolved here (Rust
-/// keeps them unset; see DIFFERENCES PROBE-03).
 pub async fn timezone_from_exit(
     lp: &ProbeLoop,
     vm: &vm2_slot::jscompat_local::json::JsObject,
@@ -163,7 +144,6 @@ pub async fn timezone_from_exit(
         .filter(|v| v.truthy())
         .map(JsValue::to_js_string);
     let local = vm2_slot::naming::is_local_egress_id(&bound);
-    // The row whose geo describes this slot's exit.
     let row_id = match (&node, local) {
         (Some(n), true) => {
             let r = vm2_slot::naming::local_egress_id_for_node(n);

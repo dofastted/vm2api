@@ -495,6 +495,13 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
                             != expected
                                 .as_ref()
                                 .is_some_and(vm2_monitors::openai_degraded::needs_recovery)
+                        || vm2_monitors::openai_degraded::parse_recovery_warmup(
+                            rec.last_signals.as_ref(),
+                        ) != expected.as_ref().and_then(|r| {
+                            vm2_monitors::openai_degraded::parse_recovery_warmup(
+                                r.last_signals.as_ref(),
+                            )
+                        })
                     {
                         world.publish_degradation(&rec);
                     }

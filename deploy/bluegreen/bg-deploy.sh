@@ -1,52 +1,11 @@
 #!/usr/bin/env bash
-# vm2api 蓝绿部署：新请求不挂起，旧实例在后台跑完长流。说明见 docs/BLUEGREEN.md。
-#
-#   bg-deploy.sh --bootstrap   一次性：把单容器部署换成 blue + haproxy（这一次会短暂中断）
-#   bg-deploy.sh               把 compose/.env 当前描述的版本部署到空闲颜色并切流量
-#   bg-deploy.sh --wait        同上，但前台等旧实例排空结束
-#   bg-deploy.sh --status      看颜色、角色、haproxy 状态
-#   bg-deploy.sh --restart     普通重启当前颜色（带非只加型新迁移的版本用；haproxy 挂住请求，会中断一次）
-#   bg-deploy.sh --cutover <old> <new>   新实例已激活但切 haproxy 失败时，修好 haproxy 后从第 4 步续做
-#
-# 顺序（见 src/lib/core/handover.mjs）：
-#   1 新颜色以 standby 启动（不拿锁、不跑后台任务、不改共享文件），预热完报 standby-warm
-#   2 旧实例 SIGUSR1：停后台任务、释放数据目录锁，监听不关
-#   3 新实例 SIGUSR2：拿锁、激活；重叠期内推迟重建出口/gate、重启内核、备份
-#   4 haproxy：新 ready、旧 drain（不断已有连接）
-#   5 旧实例 SIGTERM：最长排空 BG_DRAIN_MS（默认 60 分钟），不阻塞新请求
-#   6 旧实例退出后给新实例 SIGHUP：同步共享二进制、补做推迟的维护
-#
-# 配置（环境变量，或写进 <状态目录>/bg.env）：
-#   （环境变量优先于 bg.env）
-#   BG_PROJECT_DIR      安装目录（默认本脚本上两级）
-#   BG_STATE_DIR        状态目录（默认 $BG_PROJECT_DIR/bluegreen：active、container、draining、deploy.log）
-#   BG_HOST             探活和 haproxy 后端用的地址（默认 127.0.0.1）
-#   BG_BLUE_PORT / BG_GREEN_PORT   两个颜色的监听端口（默认 8788 / 8789）
-#   BG_HAPROXY_SOCK     haproxy admin socket（默认 /run/haproxy/admin.sock）
-#   BG_HAPROXY_BACKEND  haproxy backend 名（默认 app，里面要有 server blue / server green）
-#   BG_HAPROXY_STATE    server-state-file 路径（默认 /var/lib/haproxy/server-state）
-#   BG_HAPROXY_CFG      haproxy 配置文件（默认 /etc/haproxy/haproxy.cfg；--bootstrap 先校验它）
-#   BG_HAPROXY_RELOAD   --bootstrap 启动/重载 haproxy 的命令（默认 systemctl reload-or-restart haproxy）
-#   BG_COMPOSE_FILES    基础 compose 文件，空格分隔（默认 docker-compose.yml [+ docker-compose.override.yml]）
-#   BG_SERVICE          compose 服务名（默认 vm2api）
-#   BG_NAME             容器/项目名前缀（默认 vm2api → vm2api-blue / vm2api-green）
-#   BG_DRAIN_MS         旧实例最长排空毫秒（默认 3600000）
-#   BG_RESTART_GRACE    --restart 和部署失败后重启旧实例时，等旧容器退出的总秒数，超时强杀（默认 100）。先发一次停止信号等请求跑完，
-#                       最后 20 秒发第二次，让网关结束剩余请求并结算。不认第二次信号的旧版网关没有这层保护：
-#                       首次从旧版 --restart 时，到时没跑完的请求仍会被强杀。小于 12 秒不够结算，会打警告
-#   BG_ADDITIVE_MIGRATIONS   1（默认）= PostgreSQL 上只加不改的新迁移照常蓝绿；0 = 有新迁移就要求 --restart
-#   BG_MIGRATION_INDEX_MAX_ROWS   新迁移给已有表建索引时允许的最大行数（默认 100000）
-# 站点自己的额外挂载/环境（补丁、调试开关）放 <状态目录>/override.yml，存在就叠在最后。
 set -euo pipefail
 
 BG_PROJECT_DIR=${BG_PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
 BG_STATE_DIR=${BG_STATE_DIR:-$BG_PROJECT_DIR/bluegreen}
-# 后面会 cd，相对路径到时就找不到了
 SELF=${BASH_SOURCE[0]:-$0}
 SELF=$(cd "$(dirname "$SELF")" && pwd)/$(basename "$SELF")
-# 输出接的管道断了也接着做完：写失败由 log 和 relay 处理
 [[ ${1:-} == --status ]] || trap '' PIPE
-# bg.env 只补环境里没给的：命令行临时 BG_X=... 优先
 if [[ -f $BG_STATE_DIR/bg.env ]]; then
   bg_env_given=$(declare -p $(compgen -v BG_) 2>/dev/null || true)
   # shellcheck disable=SC1091
@@ -68,22 +27,17 @@ BG_RESTART_GRACE=${BG_RESTART_GRACE:-100}
 BG_ADDITIVE_MIGRATIONS=${BG_ADDITIVE_MIGRATIONS:-1}
 BG_MIGRATION_INDEX_MAX_ROWS=${BG_MIGRATION_INDEX_MAX_ROWS:-100000}
 KIT_DIR=$BG_PROJECT_DIR/deploy/bluegreen
-# 第二次停止信号之后留给网关的秒数，要大于 shutdown.rs 的 FINISH_BUDGET
 SETTLE_GRACE=20
-# 少于这个秒数网关来不及结算，等于 shutdown.rs 的 FINISH_BUDGET
 MIN_SETTLE=12
 
 cd "$BG_PROJECT_DIR"
 # 同一个安装目录同时只能有一次改动，replace-db-to-pg.sh --rollback 锁的也是这个目录（不能锁 data/，运行中的控制面锁着它）。
-# 锁跟着描述符 9 走：uninterrupted 里的命令继承它，外层没了也占着，进程都结束后自动释放。常驻的进程要用 9>&- 关掉它。
 lock_install() {
   local rc=0
   if ! command -v flock >/dev/null; then
     echo "WARNING: flock not found; a second run at the same time will not be refused" >&2 || true
     return 0
   fi
-  # 回滚调用 --restart 时已经拿着锁，沿用继承来的描述符；重新打开会被它自己挡住
-  # 打开失败也返回 1，换成 2，和 flock 的“已被占用”分开
   [[ ${VM2API_DEPLOY_LOCKED:-} == 1 ]] || { exec 9<.; } 2>/dev/null || rc=2
   unset VM2API_DEPLOY_LOCKED
   [[ $rc != 0 ]] || flock -n 9 || rc=$?
@@ -98,7 +52,6 @@ lock_install() {
   *) echo "WARNING: could not lock $PWD; a second run at the same time will not be refused" >&2 || true ;;
   esac
 }
-# 在读取当前颜色之前拿锁。--status 和后台的 --finish 不拿
 case ${1:-} in
 "" | --wait | --restart | --cutover | --bootstrap) lock_install ;;
 esac
@@ -111,36 +64,28 @@ compose_args=(-f "$KIT_DIR/compose.bluegreen.yml")
 [[ -f $BG_STATE_DIR/override.yml ]] && compose_args+=(-f "$BG_STATE_DIR/override.yml")
 LOG=$BG_STATE_DIR/deploy.log
 
-# 先写文件再写终端：输出接了管道时，Ctrl-C 会先结束读的一方。写失败不算错，脚本接着做
 log() {
   local line
   line="[bg $(date -u +%FT%TZ)] $*"
   echo "$line" >>"$LOG" || true
   echo "$line" >&2 || true
 }
-# 做完才返回，Ctrl-C 和断开 SSH 都打断不了。只用 trap '' 不够：docker 命令行自己接管 Ctrl-C，
-# 所以放进单独的进程组，终端的信号到不了那里。输出由 relay 转发，终端没了命令也不会因为写不出去而退出。
-# 里面是子 shell：改的变量带不出来，exit 只结束它自己，由返回值带出。
 uninterrupted() {
   local rc=0
-  # TTOU：终端开了 stty tostop 时，别的进程组往终端写会被挂起
   trap '' INT TERM HUP PIPE TTOU
   set -m
   { set +m; { "$@" 2>&1 >&3 3>&- | relay >&2; } 3>&1 | relay; } </dev/null &
   set +m
   wait $! || rc=$?
-  # PIPE 仍然忽略：后面还有结果要写
   trap - INT TERM HUP TTOU
   return "$rc"
 }
 relay() { cat 2>/dev/null || cat >/dev/null; }
-# 只警告、不退出：replace-db-to-pg.sh --rollback 停了控制面才调用 --restart，在这里退出服务就停着
 if [[ ! $BG_RESTART_GRACE =~ ^(0|[1-9][0-9]*)$ ]]; then
   bad_grace="WARNING: BG_RESTART_GRACE=$BG_RESTART_GRACE is not a number of seconds; using 100"
   if [[ ${1:-} == --status ]]; then echo "$bad_grace" >&2; else log "$bad_grace" || true; fi
   BG_RESTART_GRACE=100
 fi
-# 用 here-string 而非 `echo | socat`：--status 不忽略 SIGPIPE，socat 提前退出时 echo 写断开管道会在 pipefail 下返回 141
 hap() { socat - "UNIX-CONNECT:$BG_HAPROXY_SOCK" <<<"$1"; }
 hap_set() {
   # socat can exit 0 even when HAProxy rejects the command. Success is silent.

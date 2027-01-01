@@ -124,7 +124,6 @@ function VmBillingWindowStats({
   )
 }
 
-/** 24h/7d 请求健康脉搏 + 近 30 天用量趋势概览。 */
 function VmOverviewHealthAndTrends({
   vm,
   billing,

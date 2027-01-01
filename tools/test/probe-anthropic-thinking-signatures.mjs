@@ -1,19 +1,4 @@
 #!/usr/bin/env node
-/**
- * Multi-scheme Anthropic thinking-signature probe & pool harvester.
- *
- * Tests how an Anthropic-compatible upstream handles thinking signatures across:
- *   - Signature schema harvesting & classification (v0_legacy / v1_env_k<ver> / v2_cais / omitted thinking)
- *   - Resumed conversations (恢复对话): broken/foreign/1-bit-flipped/empty/missing signatures,
- *     redacted_thinking + thinking mix, mismatched/empty thinking plaintext, cross-model resume
- *   - Continuous conversations (连续对话): rolling multi-turn text prompt cache (sticky vs re-random vs V2 vs strip),
- *     2-step interleaved tool loops, prompt cache hit/miss & token overhead, SSE streaming + Claude Code headers
- *
- * Usage:
- *   ANTHROPIC_BASE_URL=https://example.com ANTHROPIC_API_KEY=sk-... \
- *     node tools/test/probe-anthropic-thinking-signatures.mjs [--suite all] [--harvest-out pool.json] [--json]
- */
-
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -125,16 +110,12 @@ function classifySignatureSchema(sig) {
     const marker = Buffer.from([0x18, 0x02, 0x2a, 0x40])
     const idx = buf.indexOf(marker)
     const keyVer = idx >= 2 && idx <= 20 && buf[idx - 2] === 0x08 ? buf[idx - 1] : null
-    // V2 (Opus 5 / Fable 5): outer field 1 varint = 2 (`08 02 12 ...`), base64 prefix `CAIS`
     if (buf[0] === 0x08 && buf[1] === 0x02 && buf[2] === 0x12) {
       return keyVer !== null ? `v2_cais_k${keyVer}` : 'v2_cais'
     }
-    // V1 envelope: outer field 2 (`0x12`), nested `0x0a ... 0x08 <key_ver> 0x18 0x02 0x2a 0x40`
-    // Note: <key_ver> (e.g. 14/15/16) rotates across backends rather than being fixed per model.
     if (buf[0] === 0x12 && keyVer !== null) {
       return `v1_env_k${keyVer}`
     }
-    // V0 legacy envelope: outer field 2 (`0x12`), without the `18 02 2a 40` header
     if (buf[0] === 0x12) {
       return 'v0_legacy'
     }
@@ -372,7 +353,6 @@ async function harvestSignatures(client, primaryModel, thinkingMode) {
     }
   }
 
-  // Also harvest one deliberately long signature to measure token-bloat impact.
   const rLong = await client.call({
     model: primaryModel,
     max_tokens: 2048,
@@ -489,8 +469,6 @@ async function runContinuousAndToolCacheSuite(client, primaryModel, thinkingMode
 
   const stamp = Math.floor(Date.now() / 1000)
 
-  // Part A: Rolling multi-turn text prompt cache (cache_control placed AFTER replaced historical
-  // thinking block) comparing sticky vs re-randomized V1 vs V2 vs stripped history.
   const bigTurn1Reply = Array.from(
     { length: 140 },
     (_, i) => `Section ${i + 1} (${stamp}): Verified invariant for service alpha-${i} and storage shard beta-${i}.`,
@@ -561,7 +539,6 @@ async function runContinuousAndToolCacheSuite(client, primaryModel, thinkingMode
     rows.push(summarizeResult(scenario, scheme, r, true, false))
   }
 
-  // Part B: 2-step interleaved tool loop + prompt cache + SSE + Claude Code headers.
   const longSys = Array.from(
     { length: 160 },
     (_, i) => `Directive ${i + 1}: Use lookup_metric accurately and keep arithmetic exact for probe ${stamp}.`,

@@ -347,7 +347,6 @@ describe('preview parent channel', () => {
   it('renders the shared default arrangement when the draft carries no layout', () => {
     receive()
     render()
-    // 缺省语义与正式买家页一致：2 列、订单区在下方。
     expect(html).toMatch(/data-plan-grid="" class="[^"]*sm:grid-cols-2"/)
     expect(html).toContain('展开订单与高级工具')
     expect(html).not.toContain('xl:grid-cols-3')
@@ -368,9 +367,6 @@ describe('preview parent channel', () => {
     expect(field?.fallback).toBe('推荐')
     expect(field?.maxLength).toBe(12)
     field?.onSave('最超值')
-    // 父页的 crag-preview:layout 只认 plan_columns / orders_position /
-    // featured_sku，featured_label 必须走 edit 通道的 target:'layout'，
-    // 否则会命中父页的 else return 被静默丢弃。
     expect(parent.postMessage).toHaveBeenLastCalledWith(
       {
         type: 'crag-preview:edit',
@@ -517,7 +513,6 @@ describe('preview parent channel', () => {
     vi.stubGlobal('CSS', { escape: (value: string) => value })
     receive({ ...two, seq: 7 })
     const canvas = render()
-    // 直接取卡片上的移动按钮，走真实的按键处理。
     const tree = PreviewCanvas(canvas.props) as ReactElement<{
       children: ReactElement[]
     }>
@@ -543,7 +538,6 @@ describe('preview parent channel', () => {
     expect(parent.postMessage).not.toHaveBeenCalled()
     grip.props.onKeyDown({ key: 'ArrowRight', preventDefault })
     expect(preventDefault).toHaveBeenCalledOnce()
-    // 只在上架套餐之间排序：移到最后时 before 为 null，不会指向下架套餐。
     expect(parent.postMessage).toHaveBeenCalledExactlyOnceWith(
       { type: 'crag-preview:reorder', sku: 'draft-1', before: null, base: 7 },
       origin

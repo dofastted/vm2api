@@ -1,11 +1,5 @@
 import { cn } from '@/lib/utils'
 
-/**
- * 环形健康度。对齐 index.html 的 `donut(score, label)`：颜色按分档
- * （≥80 ok / ≥50 caution / 其余 bad），中心显示原始分数（非百分号）。
- * `CircularProgress` 不支持自定义中心文案（只会渲染百分比），健康分需要
- * 「纯数字 + 下方标签」两行版式，故这里保留一个专用的小 SVG 而不硬套它。
- */
 export function HealthDonut({
   score,
   label,
@@ -87,7 +81,6 @@ export type HealthBuckets = Record<
   number
 >
 
-/** 分段健康条。对齐 index.html 的 `healthBar(buckets, total)`。 */
 export function HealthBar({
   buckets,
   total,
@@ -121,7 +114,6 @@ export function HealthBar({
   )
 }
 
-/** 分段图例。对齐 index.html 的 `healthLegend(buckets)`。 */
 export function HealthLegend({ buckets }: { buckets: HealthBuckets }) {
   return (
     <div className='flex flex-wrap gap-x-4 gap-y-1.5'>

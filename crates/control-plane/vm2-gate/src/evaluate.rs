@@ -1,14 +1,5 @@
-//! intercept-gate.mjs:500-833 `evaluateProtocolInterceptRaw`, stage for stage. It does not write:
-//! `commitProtocolBlock` (vm2-risk) applies the decision's writes afterwards.
-//!
-//! The stage order is Node's and must not change:
-//! S0 population guard → S1 capture guard → S2 trusted pool → S3 platform / scope → S4 auto-mode
-//! classifier → S5 distill (legacy whole-conversation scan, with the deferred tool-evidence
-//! re-check) → S6 running device cooldown → S7 hard regex (prepared document) → S8 stored refusal
-//! / device ban → S9 JEV → S10 pass.
-//!
-//! The CPU part (S0–S8 and the JEV document) runs synchronously in [`prepare`]; it is the part
-//! that runs on the review pool inside one regex step budget. The judge call (S9) is async.
+//! Stage order is load-bearing: S0 population -> S1 capture -> S2 trusted pool -> S3 scope ->
+//! S4 classifier -> S5 distill -> S6 cooldown -> S7 hard regex -> S8 stored refusal -> S9 JEV -> S10 pass.
 
 use vm2_jscompat::json::{Object, Value};
 use vm2_jscompat::string::{JsString, collapse_space, eq_str, slice_head, trim, w};
@@ -39,7 +30,6 @@ use crate::config::GateConfig;
 use crate::decision::{Action, Decision, gate_verdict, sha256_js};
 use crate::request::{ClassifierPurpose, GateRequest};
 
-/// `ErrorResult` from the review crate's error (same `{status, body}` shape).
 pub fn error_result(e: &GateError) -> ErrorResult {
     ErrorResult {
         status: e.status,
@@ -56,46 +46,31 @@ fn lossy(s: &[u16]) -> String {
     vm2_jscompat::string::lossy(s)
 }
 
-/// What one `evaluateProtocolIntercept` call needs beyond the request.
 #[derive(Clone)]
 pub struct EvalCtx {
-    /// `enforceMode` (only the enforce-mode active profile sets it).
     pub enforce_mode: bool,
-    /// The `policyDocumentOverride` (a v2 document) of a candidate/active context.
     pub document_override: Option<JsString>,
-    /// The same document as the object it was serialized from (`JSON.parse(override)`), so the
-    /// hard-rule stage prepares it without a JSON round-trip (R1b perf note).
     pub document_object: Option<Object>,
-    /// `[V2_DISTILL_INPUTS]`: projected distill inputs (`shadowDistillInputs`).
     pub shadow_inputs: Option<(Option<Value>, Option<Value>)>,
-    /// The jev object passed to `classifyJev` (`{...jev, policy_*}`), without
-    /// `policy_request_id` (added per call).
     pub jev_cfg: Value,
 }
 
-/// The synchronous result of stages S0–S8: either a final decision, or the JEV call to make.
 pub enum Prepared {
     Done(Box<Decision>),
     Judge(Box<JudgeStep>),
 }
 
-/// Everything S9 needs after the CPU part.
 pub struct JudgeStep {
-    /// The document sent to `classifyJev` (`modelDoc`).
     pub model_doc: JsString,
-    /// The config object (`usageJev` or the deferred-tool variant).
     pub cfg: Value,
     pub deferred_tool_review: bool,
     pub scanned: bool,
     pub device_id: String,
-    /// Computed lazily in Node; here up front (pure, only read on a block or a judged pass).
     pub fingerprint: String,
     pub signature: Option<String>,
     pub model: Value,
     pub preview: JsString,
     pub strike: Option<StrikeIdentity>,
-    /// `prepareInterceptText(model_doc, opts)` when S7 prepared the same document (a v2 override
-    /// with its object): the judge reuses it instead of parsing and preparing it again.
     pub prepared: Option<PreparedText>,
 }
 
@@ -109,7 +84,6 @@ fn block_base(kind: &str, via: &str, final_state: &str) -> Decision {
     }
 }
 
-/// `populationBlock(error, requestId)` (:432) from a scan.
 fn population_block(scan: &PopulationScan, request_id: &str) -> Decision {
     let mut details = Object::new();
     details.set("reason", Value::str("sensitive_population"));
@@ -129,7 +103,6 @@ fn population_block(scan: &PopulationScan, request_id: &str) -> Decision {
         Some(request_id),
     );
     with_policy_disposition(&mut error, &Disposition::reject());
-    // `if (requestId) error.body.error.request_id = requestId` (already set by makeError).
     let msg = units(message);
     let mut d = block_base(
         "sensitive_population",
@@ -152,7 +125,6 @@ fn population_block(scan: &PopulationScan, request_id: &str) -> Decision {
     d
 }
 
-/// `distillEvidenceMessage(message, evidence)`.
 fn distill_evidence_message(message: &[u16], evidence: &[u16]) -> JsString {
     let text = trim(message);
     let why = trim(evidence);
@@ -168,7 +140,6 @@ fn distill_evidence_message(message: &[u16], evidence: &[u16]) -> JsString {
     }
 }
 
-/// `distillBlockError(rules, requestId)`.
 fn distill_block_error(cfg: &GateConfig, request_id: &str) -> ErrorResult {
     let e = &cfg.distill.error;
     let message = lossy(&e.message);
@@ -187,7 +158,6 @@ fn risk_strike(s: &StrikeIdentity) -> RiskStrike {
     crate::glue::risk_strike(s)
 }
 
-/// `storedRefusalBlock` / `activeCooldownBlock` as a [`Decision`].
 pub fn decision_from_block(b: GateBlock) -> Decision {
     Decision {
         action: Action::Block,
@@ -211,7 +181,6 @@ pub fn decision_from_block(b: GateBlock) -> Decision {
     }
 }
 
-/// The [`GateBlock`] `commitProtocolBlock` reads from a decision.
 pub fn gate_block_of(d: &Decision) -> GateBlock {
     let raw = d.raw_verdict.as_ref();
     GateBlock {
@@ -248,7 +217,6 @@ pub fn gate_block_of(d: &Decision) -> GateBlock {
     }
 }
 
-/// intercept-gate.mjs:962 `unavailablePrimary(requestId)`.
 pub fn unavailable_primary(request_id: &str) -> Decision {
     let error = error_result(&policy_block_error(Some(&w(request_id))));
     let mut d = block_base("jev", "jev", "policy_blocked");
@@ -278,13 +246,10 @@ fn detect(
             zero_inject,
         },
         &cfg.distill,
-        // LEGACY_PROMPT_SCAN unless the A cluster's VM2API_DISTILL_LEGACY_SCAN=0 selects the
-        // 1.5.140 scan (the downstream fork 98bc460 `gateDistillScan`, all four gate calls).
         cfg.a.distill_scan(),
     )
 }
 
-/// One-message envelope `{ model, messages: [{ role: 'user', content: text }] }`.
 fn envelope(model: Option<&Value>, text: JsString) -> Value {
     let mut msg = Object::new();
     msg.set("role", Value::str("user"));
@@ -297,21 +262,18 @@ fn envelope(model: Option<&Value>, text: JsString) -> Value {
     Value::Object(o)
 }
 
-/// `body?.model ?? inbound?.model` (`undefined` = `None`).
 fn model_nullish(req: &GateRequest) -> Option<Value> {
     let b = req.body().get("model").filter(|v| !v.is_nullish());
     let i = req.inbound.get("model").filter(|v| !v.is_nullish());
     b.or(i).cloned()
 }
 
-/// `body?.model || inbound?.model || ''`.
 fn model_or_empty(req: &GateRequest) -> Value {
     let b = req.body().get("model").filter(|v| v.truthy());
     let i = req.inbound.get("model").filter(|v| v.truthy());
     b.or(i).cloned().unwrap_or_else(|| Value::str(""))
 }
 
-/// Stages S0–S8 plus the JEV document (intercept-gate.mjs:526-733).
 pub fn prepare(
     cfg: &GateConfig,
     risk: &dyn RiskReads,
@@ -322,9 +284,6 @@ pub fn prepare(
     let request_id = req.request_id.as_str();
     let inbound = Some(&req.inbound);
     let body = Some(req.body());
-    // S0 population egress (off in production: setPopulationGuardEnabled never called with true).
-    // A disabled scan answers nothing whatever its sources, so they are only assembled (a copy of
-    // the whole document override) when it is on.
     if req.guards.population {
         let override_v = ectx.document_override.clone().map(Value::String);
         let pb = req.policy_body.as_ref();
@@ -334,14 +293,11 @@ pub fn prepare(
             Some(ScanSource::One(req.body())),
             Some(ScanSource::List(list)),
         ];
-        // Node passes `body = inbound` when the caller did; the walk's `seen` set then skips the
-        // second visit. `ScanSource::One` borrows the same value in that case, so the pointer
-        // identity matches.
+        // Reuse `ScanSource::One` when body == inbound so pointer-identity dedup skips the second walk.
         if let Some(scan) = population_egress_scan(req.guards.population, &sources) {
             return Prepared::Done(Box::new(population_block(&scan, request_id)));
         }
     }
-    // S1 capture guard (off in production: setCaptureGuardEnabled never called with true).
     let capture = scan_capture_request(
         req.guards.capture,
         &[
@@ -391,7 +347,6 @@ pub fn prepare(
         d.category = Some("sensitive_capture".into());
         return Prepared::Done(Box::new(d));
     }
-    // S2 trusted pool (jev_profile bypass_trusted).
     if req.trusted_pool {
         return Prepared::Done(Box::new(Decision::pass("trusted_pool", &[])));
     }
@@ -400,19 +355,13 @@ pub fn prepare(
         return Prepared::Done(Box::new(Decision::pass("scope", &[])));
     }
     let view = req.view();
-    // `refusalFingerprint(body, inbound)` at most once per evaluation. It is pure, so every stage
-    // below that Node evaluates afresh (distill / hard-regex / JEV blocks, the judged step) gets
-    // the same value from this cell, and S8's stored-refusal lookup reuses it when the caller did
-    // not hand one in (`refusalFp`, intercept-gate.mjs:712 — that stage alone takes the caller's
-    // value, as before). V2a profile: a judged request computed it twice (S8 + JudgeStep), each a
-    // full normalize + JSON stringify + SHA-256 of the prompt, ~23% of vm2d's busy CPU at 10 rps.
+    // Memoize `refusalFingerprint` once per evaluation; S8 still prefers caller's `refusal_fp` when set.
     let fp_cell = std::cell::OnceCell::new();
     let fingerprint = || -> String {
         fp_cell
             .get_or_init(|| refusal_fingerprint(body, inbound))
             .clone()
     };
-    // S4 auto-mode classifier side request: only a running cooldown / device ban holds.
     if req.classifier == ClassifierPurpose::AutoModeClassifier {
         if let Some(held) = vm2_risk::gate::classifier_hold(
             risk,
@@ -426,9 +375,7 @@ pub fn prepare(
         }
         return Prepared::Done(Box::new(Decision::pass("classifier", &[])));
     }
-    // A patch 17 / 17b (VM2_A_JEV_HELPER_EXEMPT, default off): a verified official Claude Code
-    // helper side request is not reviewed again; like the classifier, only a running cooldown /
-    // device ban holds (1.5.140 runs it right after its stored-ban checks, before every rule).
+    // Exempt verified official helper side queries after S4; active cooldown/device bans still hold.
     if cfg.a.helper_exempt
         && req.official
         && crate::a_jev_helper::is_claude_code_helper_side_query(req.body())
@@ -445,8 +392,6 @@ pub fn prepare(
         }
         return Prepared::Done(Box::new(Decision::pass("helper", &[])));
     }
-    // S5 distill (legacy whole-conversation scan unless the A switch picks the 1.5.140 scan), on
-    // the projected inputs when given.
     let official = req.official;
     let zero = req.zero_inject;
     let distill = match &ectx.shadow_inputs {
@@ -488,8 +433,7 @@ pub fn prepare(
         d.reason = Some(w("distill"));
         return Prepared::Done(Box::new(d));
     }
-    // Deferred tool review: a raw tool-only distill hit is decided by a mandatory source-aware
-    // review instead (only for a v2 document with projected inputs).
+    // Raw tool-only distill hits defer to mandatory source-aware JEV review.
     let tool_evidence: Vec<JsString> = match (&ectx.document_object, &ectx.document_override) {
         (Some(obj), _) => tool_evidence_of(obj.get("tool_evidence")),
         (None, Some(doc)) => match vm2_jscompat::json::parse_units(doc) {
@@ -512,7 +456,6 @@ pub fn prepare(
         }
     };
     let device_id = view.device_id();
-    // S6 running device cooldown.
     if let Some(cooling) = vm2_risk::gate::active_cooldown_block(
         risk,
         ectx.enforce_mode,
@@ -523,7 +466,6 @@ pub fn prepare(
     ) {
         return Prepared::Done(Box::new(decision_from_block(cooling)));
     }
-    // S7 hard regex over the prepared document.
     let policy_source = req.policy_source();
     let raw_document = match &ectx.document_override {
         Some(doc) => doc.clone(),
@@ -538,8 +480,6 @@ pub fn prepare(
         (Some(_), Some(_))
     );
     let document = match (&ectx.document_object, &ectx.document_override) {
-        // `readPolicyDocument(JSON.stringify(obj))` is `obj` for a v2 document (adopted_reference
-        // is always a string there), so prepare the object directly.
         (Some(obj), Some(_)) => prepare_policy_document(obj, prep),
         _ => prepare_intercept_text(&raw_document, prep),
     };
@@ -622,9 +562,6 @@ pub fn prepare(
     }
     // S8 stored refusal / device ban (own JEV/regex block memories ignored).
     if cfg.policy.enabled && req.repo_present {
-        // Node: `fingerprint: refusalFp` (caller's value) and `matchStoredRefusal` falls back to
-        // `refusalFingerprint(body, inbound)` — the same value the cell holds. Only consulted when
-        // the device check did not answer first, so compute it only for an enabled guard.
         let known = req
             .refusal_fp
             .clone()
@@ -656,7 +593,6 @@ pub fn prepare(
     if req.jev_only_exempt && !deferred_tool_review {
         return Prepared::Done(Box::new(Decision::jev_only_exemption()));
     }
-    // S9 inputs.
     let model_doc = match &ectx.document_override {
         Some(doc) => doc.clone(),
         None if cfg.jev.typesafe_long_context => {
@@ -707,8 +643,6 @@ pub fn prepare(
             call.set("policy_review_scope", Value::str("bounded_context"));
         }
     }
-    // With an override the judge's text is that override (`model_doc` = `raw_document`), and
-    // `document` is exactly `prepareInterceptText(model_doc, prep)`.
     let prepared = from_object.then_some(PreparedText {
         opts: prep,
         text: document,
@@ -732,7 +666,6 @@ pub fn prepare(
     }))
 }
 
-/// `JSON.parse(doc).tool_evidence || []` as strings (`toolEvidence.join('\n')` stringifies).
 fn tool_evidence_of(v: Option<&Value>) -> Vec<JsString> {
     match v {
         Some(Value::Array(a)) => a.iter().map(vm2_jscompat::json::to_js_string).collect(),
@@ -740,7 +673,6 @@ fn tool_evidence_of(v: Option<&Value>) -> Vec<JsString> {
     }
 }
 
-/// intercept-gate.mjs:193 `shouldEscalateJevBan(verdict, jev)`.
 pub fn should_escalate_jev_ban(verdict: &Verdict, block_if_below: bool) -> bool {
     if !verdict.is_block() || verdict.reason().is_some_and(|r| eq_str(r, "unavailable")) {
         return false;
@@ -768,10 +700,8 @@ pub fn should_escalate_jev_ban(verdict: &Verdict, block_if_below: bool) -> bool 
     }
 }
 
-/// intercept-gate.mjs:178 `JEV_BAN_CONFIDENCE_FLOOR`.
 pub const JEV_BAN_CONFIDENCE_FLOOR: f64 = 0.25;
 
-/// `lowestHitScore(verdict)`.
 fn lowest_hit_score(verdict: &Verdict) -> Option<f64> {
     let in_range = |n: f64| n.is_finite() && (0.0..=1.0).contains(&n);
     if let Some(Value::Array(hits)) = verdict.fields.get("hits") {
@@ -808,9 +738,6 @@ fn effective_block_if_below(cfg: &GateConfig, step: &JudgeStep) -> bool {
     }
 }
 
-/// Compute JEV safety margin from `verdict` scores and threshold:
-/// `min(score) - threshold` when `block_if_below` (higher score = safer), or
-/// `threshold - max(score)` when `!block_if_below` (higher score = riskier).
 pub fn compute_jev_margin(verdict: &Verdict, threshold: f64, block_if_below: bool) -> Option<f64> {
     let in_range = |n: f64| n.is_finite() && (0.0..=1.0).contains(&n);
     let mut scores: Vec<f64> = verdict
@@ -850,14 +777,9 @@ pub fn compute_jev_margin(verdict: &Verdict, threshold: f64, block_if_below: boo
     margin.is_finite().then_some(margin)
 }
 
-/// Pass reason: the review view was clipped and lost every user text of the request.
-/// Unlike `user_empty` (nothing to review) it is written to the logged verdict.
 pub const PREFIX_CLIPPED: &str = "prefix_clipped";
-/// Pass reason: the clipped view holds no user text and the request is too large to check whether
-/// it had any.
 pub const PREFIX_UNVERIFIED: &str = "prefix_unverified";
 
-/// S9 after the judge answered (intercept-gate.mjs:736-829).
 pub fn after_judge(
     cfg: &GateConfig,
     req: &GateRequest,
@@ -912,16 +834,13 @@ pub fn after_judge(
         effective_threshold(cfg, step),
         effective_block_if_below(cfg, step),
     );
-    // A patch 17 (VM2_A_JEV_DISTILL_OFFICIAL, default off): a distill-only finding does not refuse
-    // verified official traffic (1.5.140 `pass('jev', 'distill_official', …)`).
     if cfg.a.distill_official
         && req.official
         && verdict.is_block()
         && !(reason_is("unavailable") || verdict.audit_unavailable())
         && crate::a_jev_helper::distill_only_finding(&verdict.fields)
     {
-        // No strike identity: 1.5.140's pass carries none, so the ask is not remembered as
-        // passed (`passedAsks`) on a distill finding.
+        // Omit strike identity so distill-exempt passes are not cached in `passedAsks`.
         let mut d = Decision::pass("jev", &w("distill_official"));
         d.document_hash = Some(doc_hash);
         d.jev_margin = jev_margin;
@@ -1054,12 +973,10 @@ pub fn after_judge(
     d
 }
 
-/// `String(x).replace(/\s+/g, ' ').trim()` helper kept for callers that log.
 pub fn clean(text: &[u16]) -> JsString {
     trim(&collapse_space(text)).to_vec()
 }
 
-/// For the confirming review and logs: does the prepared document parse as a policy document.
 pub fn is_policy_document(text: &[u16]) -> bool {
     read_policy_document(text).is_some()
 }
@@ -1134,7 +1051,6 @@ mod tests {
         let unavail_dec = after_judge(&cfg, &req, &ectx, &step, Verdict::unavailable(true, &[]));
         assert_eq!(unavail_dec.jev_margin, None);
 
-        // Reverse scoring (`block_if_below = false`)
         let (rev_cfg, rev_req, rev_ectx, rev_step) = test_step(0.5, false);
         let rev_pass = Verdict::decided(&[], vec![(w("nsfw"), 0.10), (w("abuse"), 0.42)]);
         let rev_dec = after_judge(&rev_cfg, &rev_req, &rev_ectx, &rev_step, rev_pass);

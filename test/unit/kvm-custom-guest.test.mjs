@@ -213,7 +213,6 @@ unixTest(
     assert.equal(fs.existsSync(slotKey), true, 'ensure_key must generate per-slot id_ed25519 for kin-guest-exec')
     assert.equal(fs.existsSync(slotPub), true, 'ensure_key must generate per-slot id_ed25519.pub')
 
-    // Inspect offline slot-state.ext4 layout when debugfs is installed on the host.
     const dbg = spawnSync('debugfs', ['-R', 'ls -l /home', plan.state_disk], { encoding: 'utf8' })
     if (dbg.status === 0) {
       assert.match(dbg.stdout, /\.claude\b/)
@@ -227,7 +226,6 @@ unixTest(
       assert.equal(authKeys.trim(), fs.readFileSync(slotPub, 'utf8').trim())
     }
 
-    // Second boot with existing slot-state.ext4 must ALSO scrub KIN_AGENT_TOKEN before spawning QEMU/virtiofsd.
     const planReuse = runEntryDryRun(tmp, {
       KIN_KVM_MODE: 'custom-erofs',
       KIN_KVM_STORE_MODE: 'auto',
@@ -266,7 +264,6 @@ unixTest(
     assert.match(plan.socat_kernel.join(' '), /VSOCK-CONNECT:1042:7070/)
     assert.match(plan.socat_agent.join(' '), /VSOCK-CONNECT:1042:7071/)
 
-    // Hardware profile with 16 GiB RAM / 12 vCPU must be clamped to host slot ceiling, dropping its 16 GiB SMBIOS Type 17.
     const bigHw = path.join(tmp, 'big-hardware.json')
     fs.writeFileSync(
       bigHw,
@@ -340,7 +337,6 @@ unixTest('kin-kvm-entry legacy mode stays 100% backward compatible while support
   const plan = runEntryDryRun(tmp, {
     KIN_KVM_MODE: 'legacy',
     KIN_KVM_APPLY_HW_PLAN: '0',
-    // Above the 4096M pruning line the OEM Type 17 DIMMs pass through unchanged.
     KIN_KVM_MEMORY_MB: '8192',
   })
 
@@ -473,9 +469,6 @@ test('Dockerfile, kin-guest-init, and build-custom-debian13-os.sh align with Pha
   assert.match(buildScript, /etc\/resolv\.conf/)
   assert.match(buildScript, /etc\/hosts/)
 
-  // Stage a synthetic EROFS rootfs containing kin-guest-init + kin-slot-agent + kin-kernel-relay + sshd_config.kin
-  // + /usr/local/bin/{claude,kin-oauth-auth} symlinks + managed-settings.json + /etc/hosts placeholder
-  // and verify tools/os-image/verify-os-image-secrets.mjs passes with 0 violations.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-erofs-secret-gate-'))
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
   const rootfs = path.join(tmp, 'rootfs')
@@ -522,7 +515,6 @@ unixTest(
     fs.mkdirSync(fakeBin, { recursive: true })
     fs.writeFileSync(path.join(runKin, 'kernel.json'), '{"rev":1}\n')
 
-    // Pass-through setpriv shim so unprivileged test can run supervise_crag_once directly under /bin/sh.
     const fakeSetpriv = path.join(fakeBin, 'setpriv')
     fs.writeFileSync(
       fakeSetpriv,
@@ -532,7 +524,6 @@ unixTest(
     const stubCrag = path.join(cragDir, 'crag-v2')
     fs.writeFileSync(stubCrag, '#!/bin/sh\ntrap "exit 0" TERM\nwhile :; do sleep 1; done\n', { mode: 0o755 })
 
-    // Extract function definitions from kin-guest-init (everything before trap/main execution).
     const initSrc = fs.readFileSync(GUEST_INIT, 'utf8')
     const markerIdx = initSrc.indexOf('\ntrap shutdown_guest ')
     assert.ok(markerIdx > 0, 'kin-guest-init missing main trap marker')
@@ -599,7 +590,6 @@ unixTest(
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-kvm-state-expand-'))
     t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
 
-    // 1. Seed a legacy 32 MiB slot-state.ext4 via KIN_KVM_STATE_MB=32.
     const boot32 = runEntryDryRun(tmp, {
       KIN_KVM_MODE: 'custom-erofs',
       KIN_KVM_STORE_MODE: 'auto',
@@ -623,7 +613,6 @@ unixTest(
     )
     assert.equal(writeCred.status, 0, `debugfs write failed:\n${writeCred.stderr}`)
 
-    // 2. Boot with default 1 GiB (KIN_KVM_DISK_GB=1, KIN_KVM_STATE_MB unset) -> auto-expands 32 MiB -> 1 GiB.
     const boot1g = runEntryDryRun(tmp, {
       KIN_KVM_MODE: 'custom-erofs',
       KIN_KVM_STORE_MODE: 'auto',
@@ -642,7 +631,6 @@ unixTest(
     const fsck1g = spawnSync('e2fsck', ['-fn', boot1g.state_disk], { encoding: 'utf8', env: envPath })
     assert.equal(fsck1g.status, 0, `e2fsck -fn after 1G expand failed:\n${fsck1g.stdout}\n${fsck1g.stderr}`)
 
-    // 3. Boot with 2 GiB (max tier) -> auto-expands 1 GiB -> 2 GiB and preserves credentials.
     const boot2g = runEntryDryRun(tmp, {
       KIN_KVM_MODE: 'custom-erofs',
       KIN_KVM_STORE_MODE: 'auto',
@@ -661,7 +649,6 @@ unixTest(
     const fsck2g = spawnSync('e2fsck', ['-fn', boot2g.state_disk], { encoding: 'utf8', env: envPath })
     assert.equal(fsck2g.status, 0, `e2fsck -fn after 2G expand failed:\n${fsck2g.stdout}\n${fsck2g.stderr}`)
 
-    // 4. Boot with smaller target (1 GiB) -> never shrinks existing 2 GiB state disk.
     const bootNoShrink = runEntryDryRun(tmp, {
       KIN_KVM_MODE: 'custom-erofs',
       KIN_KVM_STORE_MODE: 'auto',
@@ -734,7 +721,6 @@ unixTest(
     const img = path.join(tmp, 'slot-state.ext4')
     execFileSync('mke2fs', ['-q', '-F', '-t', 'ext4', img, '16M'], { env: envPath, stdio: 'ignore' })
 
-    // Seed leftover macOS persona artifacts on an existing reused state.img.
     const seedFile = path.join(tmp, 'seed')
     fs.writeFileSync(seedFile, '{"macos_product_version":"15.8.2"}\n')
     const cmds = path.join(tmp, 'cmds')
@@ -769,7 +755,6 @@ unixTest(
 
     const fp = path.join(tmp, 'fingerprint')
     fs.mkdirSync(fp, { recursive: true })
-    // Even if a stale macos_persona.json remains on the host, boot scrubs state.img instead of syncing it.
     fs.writeFileSync(path.join(fp, 'macos_persona.json'), '{"macos_product_version":"15.8.2"}')
     const syncDir = fs.mkdtempSync(path.join(tmp, 'sync-'))
     const r = spawnSync(
@@ -809,7 +794,6 @@ unixTest(
     assert.deepEqual(ls('/persona-bin'), [])
     assert.deepEqual(ls('/persona-lib'), [])
 
-    // Fail closed when debugfs cannot inspect /persona-bin on a corrupt disk.
     const garbage = path.join(tmp, 'garbage.ext4')
     fs.writeFileSync(garbage, Buffer.alloc(64 * 1024, 0x5a))
     const bad = spawnSync(
@@ -827,7 +811,6 @@ unixTest(
     assert.notEqual(bad.status, 0)
     assert.match(bad.stderr, /debugfs ls \/persona-bin failed/)
 
-    // kin-guest-init has no macOS persona projection or /Users / /Library / /System mounts.
     const initSrc = fs.readFileSync(GUEST_INIT, 'utf8')
     assert.doesNotMatch(initSrc, /apply_macos_persona|PERSONA_PATH|kin-persona|macos_persona/)
   },
@@ -844,7 +827,6 @@ unixTest('kin-guest-init configure_locale keeps only a compiled KIN_LANG and pin
       return match[0]
     })
     .join('\n')
-  // A guest whose `locale -a` lists only C, C.utf8, POSIX and en_US.utf8.
   const bin = path.join(tmp, 'bin')
   fs.mkdirSync(bin)
   fs.writeFileSync(path.join(bin, 'locale'), '#!/bin/sh\nprintf "C\\nC.utf8\\nPOSIX\\nen_US.utf8\\n"\n', {

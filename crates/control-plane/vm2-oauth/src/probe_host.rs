@@ -1,8 +1,3 @@
-//! Slot-record transforms `buildProbeOne` applies through the slot's record writer
-//! (vm/vm-registry.mjs `persistVmSubscription` :384, `persistVmSubscriptionProfile` :427, `persistAccountTier`
-//! :450) and the tier-concurrency decision of pool/quota-tiers.mjs `syncTierConcurrencyIfInherited` (:155).
-//! Each transform returns whether the record changed (Node's `patchVmRecord` callback returning `false`).
-
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -18,7 +13,6 @@ fn claude_mut(vm: &mut Value) -> &mut serde_json::Map<String, Value> {
     vm["claude"].as_object_mut().expect("claude object")
 }
 
-/// The plan of the saved official profile, when that profile is of the bound account and organization.
 pub fn verified_plan(vm: &Value) -> Option<&'static str> {
     let claude = &vm["claude"];
     let saved = &claude["subscription_profile"];
@@ -29,8 +23,6 @@ pub fn verified_plan(vm: &Value) -> Option<&'static str> {
         .flatten()
 }
 
-/// `persistVmSubscription(project, id, profile, { accountUuid, orgUuid })` on the record →
-/// `(matched, changed)`.
 pub fn subscription_update(
     vm: &mut Value,
     profile: &Value,
@@ -45,11 +37,9 @@ pub fn subscription_update(
 }
 
 thread_local! {
-    /// Test clock for the `updated_at` stamp (golden replays); `None` = wall clock.
     pub static STAMP_CLOCK: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
 }
 
-/// `patchVmRecord` stamps `updated_at = new Date().toISOString()` on every write.
 fn stamp(vm: &mut Value) {
     let ms = STAMP_CLOCK.with(|c| c.get()).unwrap_or_else(js::now_ms);
     vm["updated_at"] = json!(js::iso_from_ms(ms));
@@ -118,7 +108,6 @@ fn subscription_update_inner(
     (true, changed)
 }
 
-/// `persistVmSubscriptionProfile(project, id, profile)` on the record → the saved profile.
 pub fn subscription_profile_update(
     vm: &mut Value,
     profile: &Value,
@@ -232,8 +221,6 @@ fn recover_organization(vm: &mut Value, observed: i64) {
     }
 }
 
-/// `persistAccountTier(project, id, tier, { source })` on the record (with `ensureSlotSubscriptionType`
-/// for profile / usage sources) → changed.
 pub fn account_tier_update(vm: &mut Value, tier: &str, source: &str, home: &Path) -> bool {
     let key = tier.to_lowercase();
     if key != "pro" && key != "max" {
@@ -286,15 +273,11 @@ pub fn account_tier_update(vm: &mut Value, tier: &str, source: &str, home: &Path
     true
 }
 
-/// quota-tiers.mjs:54 `clampConcurrency(n, fallback)` / :61 `clampRpm(n, fallback)` as `normalizeTiers`
-/// applies them to one tier field: `Number(v)` (null → 0, absent → NaN), non-finite or negative →
-/// the tier default, else `Math.min(cap, Math.round(v))`.
 fn clamp_tier_number(v: Option<&Value>, fallback: f64, cap: f64) -> f64 {
     let n = js::to_number(v);
     if !n.is_finite() || n < 0.0 {
         return fallback;
     }
-    // `Math.round` of a non-negative double = round half up = `f64::round` here.
     cap.min(n.round())
 }
 

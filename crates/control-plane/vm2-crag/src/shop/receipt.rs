@@ -1,9 +1,3 @@
-//! Shop receipt keys (`admin/crag-shop-receipt.mjs`): one 32-byte secret in
-//! `<data>/crag-shop-private/receipt.key` (0600 in a 0700 directory, every ancestor owned by
-//! root or us and not group/other writable, on a local POSIX filesystem). Every order the
-//! supplier sees is referenced by `HMAC-SHA256(key, "order-receipt:" + order_id)` (base64url),
-//! never by the order id itself.
-
 use crate::env::HostEnv;
 use crate::fsx;
 use hmac::{Hmac, Mac};
@@ -39,8 +33,7 @@ fn read_key(dir: &OwnedFd, uid: u32) -> std::io::Result<Vec<u8>> {
     Ok(key)
 }
 
-/// `loadOrderReceiptKey(dataDir, hasOrders)`; `has_orders` is only awaited when the key file is
-/// missing (another process may just have published it and reserved the first order).
+/// `has_orders` is only queried when the key file is missing to guard against losing an active receipt key.
 pub async fn load_order_receipt_key<F>(
     data_dir: &Path,
     env: &HostEnv,
@@ -121,7 +114,6 @@ where
     Ok(key)
 }
 
-/// `deriveOrderReceipt(key, orderId)`.
 pub fn derive_order_receipt(key: &[u8], order_id: &str) -> String {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key)
         .unwrap_or_else(|_| unreachable!("hmac takes any key length"));
@@ -129,7 +121,6 @@ pub fn derive_order_receipt(key: &[u8], order_id: &str) -> String {
     crate::js::b64url(&mac.finalize().into_bytes())
 }
 
-/// `HMAC-SHA256(key, "CRAG-SHOP-COUPON\0" + coupon)` hex (the stored coupon digest).
 pub fn coupon_digest(key: &[u8], coupon: &str) -> String {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key)
         .unwrap_or_else(|_| unreachable!("hmac takes any key length"));

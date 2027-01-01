@@ -4,7 +4,6 @@ import { useTheme } from '@/context/theme-provider'
 const THEME_COLOR_DARK = '#0b0c0f'
 const THEME_COLOR_LIGHT = '#fdfdfe'
 
-/** 让浏览器地址栏的颜色（`theme-color`）跟着当前主题走。 */
 export function useThemeColor() {
   const { theme, resolvedTheme } = useTheme()
   useEffect(() => {

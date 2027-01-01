@@ -1,7 +1,3 @@
-//! What counts as one violation for the local device cooldown (policy-strike.mjs
-//! `policyStrikeIdentity`), the title-copy variant the gate uses (intercept-gate.mjs:94
-//! `requestStrikeIdentity`), and the rollout modes and cooldown constants (policy-rollout.mjs).
-
 use vm2_jscompat::json::{Object, Value};
 use vm2_jscompat::string::{JsString, eq_str, join, split_str, trim};
 
@@ -15,7 +11,6 @@ pub const STRIKE_TEXT_MIN: usize = 64;
 pub const FOLDED_ASK_MIN: usize = 8;
 const MAX_HEADS: usize = 32;
 
-/// policy-rollout.mjs `POLICY_MODES`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicyMode {
     Off,
@@ -33,8 +28,6 @@ impl PolicyMode {
     }
 }
 
-/// policy-rollout.mjs `resolvePolicyMode(cfg, env)`: `env` is `VM2_POLICY_MODE` (`None` = unset),
-/// `cfg_mode` is `cfg.policy_mode`.
 pub fn resolve_policy_mode(cfg_mode: Option<&Value>, env: Option<&str>) -> PolicyMode {
     let env_v = env.map(Value::str);
     let value = env_v.as_ref().or(cfg_mode.filter(|v| !v.is_nullish()));
@@ -51,7 +44,6 @@ pub fn resolve_policy_mode(cfg_mode: Option<&Value>, env: Option<&str>) -> Polic
     }
 }
 
-/// policy-rollout.mjs `LOCAL_COOLDOWN_CONFIG`.
 pub mod local_cooldown {
     pub const DISTINCT_FINGERPRINTS_THRESHOLD: u32 = 2;
     pub const WINDOW_MS: i64 = 60 * 60 * 1000;
@@ -60,10 +52,8 @@ pub mod local_cooldown {
     pub const MAX_ROWS: usize = 1000;
 }
 
-/// policy-rollout.mjs `UPSTREAM_REFUSAL_COOLDOWN_MS`.
 pub const UPSTREAM_REFUSAL_COOLDOWN_MS: i64 = 30 * 60 * 1000;
 
-/// `{ fingerprint, signature, grams, ask, heads }` (+ `sessionTitle` for a title copy).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StrikeIdentity {
     pub fingerprint: String,
@@ -97,7 +87,6 @@ fn is_nudge(line: &[u16]) -> bool {
     RETRY_NUDGE.test(trim(line))
 }
 
-/// `distinctLines(text)`.
 fn distinct_lines(text: &[u16]) -> JsString {
     let mut seen: Vec<JsString> = Vec::new();
     let mut kept: Vec<&[u16]> = Vec::new();
@@ -116,7 +105,6 @@ fn distinct_lines(text: &[u16]) -> JsString {
     }
 }
 
-/// `requestLines(doc)`.
 fn request_lines(current: &[u16]) -> Vec<&[u16]> {
     let mut lines = split_str(current, &[0x0A]);
     while lines.len() > 1 {
@@ -134,7 +122,6 @@ fn sha256_hex_units(text: &[u16]) -> String {
     vm2_jscompat::string::sha256_hex(text)
 }
 
-/// `askKey(lines)`.
 fn ask_key(lines: &[&[u16]]) -> Option<String> {
     let text = normalize_text(&distinct_lines(&join(lines, &[0x0A])));
     if text.len() < FOLDED_ASK_MIN || RETRY_NUDGE.test(&text) {
@@ -143,8 +130,6 @@ fn ask_key(lines: &[&[u16]]) -> Option<String> {
     Some(sha256_hex_units(&text)[..32].to_string())
 }
 
-/// `policyStrikeIdentity(policyDocument)`: `None` when the text is not a policy document or the
-/// ask is empty.
 pub fn policy_strike_identity(document: &[u16]) -> Option<StrikeIdentity> {
     let doc = read_policy_document(document)?;
     let current = doc
@@ -195,8 +180,6 @@ pub fn policy_strike_identity(document: &[u16]) -> Option<StrikeIdentity> {
     })
 }
 
-/// intercept-gate.mjs:94 `requestStrikeIdentity(document, source)`: a recognized session-title
-/// copy counts by its description, marked `sessionTitle`.
 pub fn request_strike_identity(document: &[u16], source: Option<&Value>) -> Option<StrikeIdentity> {
     let Some(description) = session_title_description(source) else {
         return policy_strike_identity(document);

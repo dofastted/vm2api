@@ -1,4 +1,3 @@
-// The entrypoint takes the data-dir lock before it replaces any shared binary (kin-gateway holds it for its life).
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'

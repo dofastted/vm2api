@@ -1,13 +1,8 @@
-//! Slots signed in with ChatGPT (SIWC): credentials stay in the slot-local file while the slot
-//! can be explicitly enabled for the OpenAI Responses pool.
-
 use crate::jscompat_local::json::{JsObject, JsValue};
 use std::path::Path;
 
-/// `vms/<id>/siwc-credentials.json` (0600): the only place SIWC tokens are stored.
 pub const CREDENTIAL_FILE: &str = "siwc-credentials.json";
 
-/// The record carries SIWC sign-in metadata (`codex.siwc`, never a token).
 pub fn is_siwc_slot(vm: &JsObject) -> bool {
     matches!(
         vm.get("codex").and_then(|c| c.get("siwc")),
@@ -15,7 +10,6 @@ pub fn is_siwc_slot(vm: &JsObject) -> bool {
     )
 }
 
-/// Whether an administrator explicitly selected SIWC for this slot.
 pub fn is_enabled(vm: &JsObject) -> bool {
     vm.get("codex")
         .and_then(|c| c.get("siwc"))
@@ -24,7 +18,6 @@ pub fn is_enabled(vm: &JsObject) -> bool {
         == Some(true)
 }
 
-/// The slot holds a SIWC account: metadata, or a credential file whose metadata write was lost.
 pub fn holds_credential(slot_dir: &Path, vm: &JsObject) -> bool {
     is_siwc_slot(vm) || slot_dir.join(CREDENTIAL_FILE).symlink_metadata().is_ok()
 }
@@ -71,8 +64,6 @@ mod tests {
         vm.get("unschedulable")?.get("reason")?.as_str()
     }
 
-    /// Restart, recover, exit change, kernel switch and watchdog lift their marker through
-    /// `apply_clear_unschedulable`; the panel switch goes through `apply_schedule_off`.
     #[test]
     fn a_siwc_slot_can_lift_an_old_unschedulable_marker() {
         for by in [
@@ -89,7 +80,6 @@ mod tests {
                 assert_eq!(reason(&vm), None, "{by} lifts {marker}");
                 assert_eq!(vm.get("schedulable"), Some(&JsValue::Bool(true)));
 
-                // The same call on a slot without the sign-in does lift the marker.
                 let mut plain = slot(Value::Null);
                 apply_unschedulable(&mut plain, marker, None, NOW).unwrap();
                 apply_clear_unschedulable(&mut plain, by, NOW).unwrap();
@@ -120,7 +110,6 @@ mod tests {
         assert_eq!(stored["codex"]["has_refresh"], json!(false));
         assert_eq!(stored["codex"]["siwc"], metadata());
 
-        // The reason tokens are kept out of the metadata: one nested token key flips the flags.
         let mut leaky = metadata();
         leaky["refresh_token"] = json!("rt");
         let row = crate::pg_mirror::safe_vm_row(&slot(leaky), None, "", None);

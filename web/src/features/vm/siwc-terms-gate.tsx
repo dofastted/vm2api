@@ -170,7 +170,6 @@ function SiwcTermsConsentCard({
   )
 }
 
-/** 只读重看风险提示弹窗（不包含撤回或重新同意操作）。 */
 export function SiwcTermsDialog({
   open,
   onOpenChange,
@@ -238,11 +237,6 @@ export function SiwcTermsStatusBar({ state }: { state: SiwcTermsState }) {
   )
 }
 
-/**
- * SIWC 一次性风险提示门禁：
- * - 未加载/出错/已关闭/首次未确认时 fail-closed，不展示上号表单；
- * - 确认一次后对单台与批量持续有效，不再重复弹窗，顶部仅保留只读重看入口。
- */
 export function SiwcTermsGate({
   children,
   compact,

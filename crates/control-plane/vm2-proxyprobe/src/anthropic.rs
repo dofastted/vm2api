@@ -1,7 +1,3 @@
-//! `probeAnthropicThroughProxy` / `probeAnthropicDirect` (vm/proxy-anthropic-probe.mjs): one
-//! verified TLS handshake with `api.anthropic.com:443` (the proxy resolves the name: SOCKS5 ATYP 3
-//! / `CONNECT host:443`). Informational only: never touches row health or slots.
-
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -16,7 +12,6 @@ pub const ANTHROPIC_PORT: u16 = 443;
 pub const DEFAULT_TIMEOUT_MS: u64 = 8000;
 const MAX_HTTP_HEAD_BYTES: usize = 16 * 1024;
 
-/// `{ host, port }` (tests point it at a local fake; production is api.anthropic.com:443).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub host: String,
@@ -32,18 +27,15 @@ impl Default for Target {
     }
 }
 
-/// The proxy as the probe dials it.
 #[derive(Clone, Debug, Default)]
 pub struct Exit {
     pub http: bool,
-    /// `normalizeSocksHost(proxy.host)` already applied by the caller.
     pub host: String,
     pub port: u16,
     pub username: String,
     pub password: String,
 }
 
-/// `detailOf(value)`: `String(value?.message || value).slice(0, 200)` (UTF-16 units).
 pub fn detail(s: &str) -> String {
     utf16_slice(s, 200)
 }
@@ -78,7 +70,6 @@ fn answer(
     })
 }
 
-/// `tlsErrorVerdict(err)`.
 fn tls_verdict(code: &str, message: &str) -> (&'static str, String) {
     let cert = is_cert_error_code(code);
     (
@@ -91,7 +82,6 @@ fn tls_verdict(code: &str, message: &str) -> (&'static str, String) {
     )
 }
 
-/// `CERT_ERROR_CODE`.
 fn is_cert_error_code(code: &str) -> bool {
     if matches!(
         code,
@@ -120,14 +110,12 @@ fn is_cert_error_code(code: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && word(rest))
 }
 
-/// Phase of an attempt (`connect` until the tunnel is up, then `tls`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Connect,
     Tls,
 }
 
-/// `probeAnthropicThroughProxy(proxy, { target, timeoutMs, ca })`.
 pub async fn through_proxy(
     dialer: &dyn Dialer,
     trust: &Trust,
@@ -174,7 +162,6 @@ pub async fn through_proxy(
         Ok(Err(e)) => {
             let _ = phase;
             if e.message == crate::tls::DISCONNECTED {
-                // `secure.once('close')` / `error` with ECONNRESET: Node's error event comes first.
                 let (code, err) = tls_verdict(&e.code, &e.message);
                 return fail(code, Some(err));
             }
@@ -186,9 +173,6 @@ pub async fn through_proxy(
 
 type TunnelResult = Result<TcpStream, (&'static str, Option<String>)>;
 
-/// `socksTunnel(...)`: greeting `05 02 00 02`, user/pass, CONNECT ATYP 3 `<host>`; data that
-/// arrives in the same chunk after the reply is consumed with it (Node buffers then switches the
-/// `data` listener off).
 async fn socks_tunnel(mut s: TcpStream, exit: &Exit, target: &Target) -> TunnelResult {
     let closed = || {
         (
@@ -304,7 +288,6 @@ async fn socks_tunnel(mut s: TcpStream, exit: &Exit, target: &Target) -> TunnelR
     }
 }
 
-/// `httpTunnel(...)`: `CONNECT host:port` (+ Basic auth), status first, then the blank line.
 async fn http_tunnel(mut s: TcpStream, exit: &Exit, target: &Target) -> TunnelResult {
     let authority = format!("{}:{}", target.host, target.port);
     let mut lines = vec![
@@ -359,7 +342,6 @@ async fn http_tunnel(mut s: TcpStream, exit: &Exit, target: &Target) -> TunnelRe
     }
 }
 
-/// `probeAnthropicDirect({ target, timeoutMs, ca })`.
 pub async fn direct(
     dialer: &dyn Dialer,
     trust: &Trust,

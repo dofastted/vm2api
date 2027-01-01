@@ -1,5 +1,3 @@
-//! Random UUIDv4 text ids for rows written by this crate.
-
 pub(crate) fn new_uuid() -> String {
     use aes_gcm::aead::OsRng;
     use aes_gcm::aead::rand_core::RngCore;

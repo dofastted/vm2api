@@ -420,7 +420,6 @@ describe('mobile shell primitives', () => {
       defaultOptions: { queries: { retry: 0 } },
     })
 
-    // 1. 冷启动 /me 返回 503：beforeLoad 抛出错误交给 AuthenticatedError，而非跳走或白屏
     const firstErr = await opts
       .beforeLoad?.({
         context: { queryClient },
@@ -450,7 +449,6 @@ describe('mobile shell primitives', () => {
     expect(errorHtml).toContain('upstream 503')
     expect(errorHtml).toContain('重试')
 
-    // 2. 点击重试 -> 清理失败缓存、重置边界、重新执行路由守卫
     const retryBtn = mocks.buttons.find((b) =>
       renderToStaticMarkup(<>{b.children}</>).includes('重试')
     )
@@ -463,7 +461,6 @@ describe('mobile shell primitives', () => {
     expect(reset).toHaveBeenCalledOnce()
     expect(mocks.invalidate).toHaveBeenCalledWith({ forcePending: true })
 
-    // 3. 分包资源加载失败（asset 错误）时给出中文刷新提示并调用 window.location.reload()
     const reload = vi.fn()
     vi.stubGlobal('window', { location: { reload } })
     mocks.captureButtons = true

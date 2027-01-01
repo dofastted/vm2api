@@ -1,18 +1,3 @@
-//! SSOT read-only shared store synchronization for Custom Debian 13 OS (`crag-debian13`)
-//! Docker and KVM slots (`legacy/node/src/lib/vm/wrap-cli-runtime.mjs` `syncSharedStoreCrag`,
-//! `vm-runtime.mjs` `syncSharedStoreGuestBins`, `claude-auth-login.mjs` `verifySharedStoreAuthClaude`).
-//!
-//! Layout under `<storeHost>` (default `<projectRoot>/store`, mounted read-only at
-//! `/opt/kin/store` inside custom-OS Docker containers and KVM guests):
-//! - `claude/versions/<claudeVersion>/claude` (immutable, mode `0555`)
-//! - `claude/current` -> `versions/<claudeVersion>/claude` (atomic relative symlink)
-//! - `claude/previous` -> `versions/<prevVersion>/claude`
-//! - `crag/versions/<cragVersion>/...` (immutable, mode `0555`/`0444`)
-//! - `crag/current` -> `versions/<cragVersion>` (atomic relative symlink)
-//! - `crag/previous` -> `versions/<prevVersion>`
-//! - `bin/kin-oauth-auth` (optional read-only `0555` guest helper; an older control plane also put
-//!   `kin-worker` here, which is left in place)
-
 use crate::fsx::{open_read_nofollow, resolve};
 use crate::package::{DigestCache, VerifiedTree, VerifyOpts, verify_crag_v2_tree};
 use serde_json::Value;
@@ -26,14 +11,10 @@ use std::path::{Component, Path, PathBuf};
 pub const DEFAULT_STORE_CRAG_RETAIN: usize = 3;
 const CRAG_V2_ENTRY: &str = "crag-v2";
 
-/// Options for [`sync_shared_store_crag`].
 #[derive(Clone, Debug)]
 pub struct StoreSyncOptions {
-    /// Create `<storeHost>` (mode `0755`) if missing, ONLY after `src_dir` passes verification.
     pub create_if_missing: bool,
-    /// Allow `previous` Claude symlink during source verification.
     pub allow_previous_claude: bool,
-    /// Number of version directories to keep when pruning (clamped to `>= 2`).
     pub retain_count: usize,
 }
 
@@ -47,7 +28,6 @@ impl Default for StoreSyncOptions {
     }
 }
 
-/// Result of [`sync_shared_store_crag`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StoreSyncOutcome {
     pub changed: bool,
@@ -69,7 +49,6 @@ impl StoreSyncOutcome {
     }
 }
 
-/// Structured error from shared-store sync or verification (Node `{ code, error }` shape).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreSyncError {
     pub code: String,
@@ -106,21 +85,16 @@ fn cached_sha256_hex(path: &Path, digests: &DigestCache) -> Option<String> {
     digests.get(path).ok().map(|d| d.digest)
 }
 
-/// True when `path` (following a symlink only for the store root itself) is a directory
-/// traversable and readable by non-root container slot users (`0o555` bits set).
 fn store_root_world_traversable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_dir() && (m.permissions().mode() & 0o555) == 0o555)
 }
 
-/// True when `path` is a real (non-symlink) directory traversable by non-root slot users (`0o555`).
 fn real_dir_world_traversable(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| {
         !m.file_type().is_symlink() && m.is_dir() && (m.permissions().mode() & 0o555) == 0o555
     })
 }
 
-/// True when `path` is a real (non-symlink) non-writable file readable by non-root
-/// slot users (`(mode & 0o444) == 0o444` and `(mode & 0o222) == 0`).
 fn file_world_read_ro(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| {
         let mode = m.permissions().mode();
@@ -128,8 +102,6 @@ fn file_world_read_ro(path: &Path) -> bool {
     })
 }
 
-/// True when `path` is a real (non-symlink) non-writable file readable & executable by non-root
-/// slot users (`(mode & 0o555) == 0o555` and `(mode & 0o222) == 0`).
 fn file_world_read_exec_ro(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| {
         let mode = m.permissions().mode();
@@ -208,8 +180,7 @@ fn crag_tree_world_accessible(
     true
 }
 
-// Inspect the entire existing prefix before mkdir, chmod or publication. Only
-// current/previous are links, and those are replaced by rename, never followed.
+// Reject symlinks on the entire prefix before mkdir/chmod; only current/previous are replaced via rename.
 pub(crate) fn check_store_path(root: &Path, relative: &Path, file: bool) -> std::io::Result<()> {
     let mut path = root.to_path_buf();
     let mut parts = relative.components().peekable();
@@ -378,7 +349,6 @@ fn remove_staged(dir: &Path) {
     let _ = fs::remove_dir_all(dir);
 }
 
-/// Read `<store>/crag/{current,previous}` relative symlink target (`versions/<ver>`).
 pub fn read_shared_store_crag_symlink(link_path: &Path) -> Option<String> {
     let st = fs::symlink_metadata(link_path).ok()?;
     if !st.file_type().is_symlink() {
@@ -395,7 +365,6 @@ pub fn read_shared_store_crag_symlink(link_path: &Path) -> Option<String> {
     Some(format!("versions/{ver}"))
 }
 
-/// `CRAG_CLAUDE_SEMVER_RE`: `^\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?$`.
 fn is_claude_semver(v: &str) -> bool {
     let (core, pre) = match v.split_once('-') {
         Some((c, p)) => (c, Some(p)),
@@ -411,7 +380,6 @@ fn is_claude_semver(v: &str) -> bool {
         })
 }
 
-/// Read `<store>/claude/{current,previous}` relative symlink target (`versions/<semver>/claude`).
 pub fn read_shared_store_claude_symlink(link_path: &Path) -> Option<String> {
     let st = fs::symlink_metadata(link_path).ok()?;
     if !st.file_type().is_symlink() {
@@ -428,7 +396,6 @@ pub fn read_shared_store_claude_symlink(link_path: &Path) -> Option<String> {
     Some(format!("versions/{mid}/claude"))
 }
 
-/// Resolve `<storeRoot>/crag/current` to its real directory when valid.
 pub fn resolve_shared_store_crag_current_dir(store_root: &Path) -> Option<PathBuf> {
     let crag_dir = store_root.join("crag");
     let current_path = crag_dir.join("current");
@@ -447,9 +414,6 @@ pub fn resolve_shared_store_crag_current_dir(store_root: &Path) -> Option<PathBu
     st.is_dir().then_some(current_path)
 }
 
-/// Strictly validate that `target` lies inside `allowed_prefix` with zero symlink traversal
-/// (`O_NOFOLLOW` on every component under `allowed_prefix`), is a regular file, and meets
-/// executable / non-writable mode invariants.
 pub fn validate_read_only_no_follow(
     target: &Path,
     allowed_prefix: &Path,
@@ -570,7 +534,6 @@ pub fn validate_read_only_no_follow(
     }
 }
 
-/// Safely resolve `<storeRoot>/claude/current` to a verified read-only executable path.
 pub fn resolve_shared_store_claude_current_bin(store_root: &Path) -> Option<PathBuf> {
     let claude_dir = store_root.join("claude");
     let versions_dir = claude_dir.join("versions");
@@ -637,9 +600,6 @@ fn verify_elf64_arch_fast(file_path: &Path, expected_arch: &str) -> Result<(), S
     Ok(())
 }
 
-/// `verifySharedStoreAuthClaude(projectRoot, vm)` (`claude-auth-login.mjs:99`):
-/// verifies `<storeRoot>/claude/current` symlink, read-only no-follow executable, ELF64 arch,
-/// and optional CRAG tree integrity.
 pub fn verify_shared_store_auth_claude(
     store_root: &Path,
     expected_arch: &str,
@@ -1053,7 +1013,6 @@ fn sync_shared_store_claude(
     Ok((true, claude_version))
 }
 
-/// Whether `<storeRoot>` (`crag/current` or `claude/current`) differs from `src`.
 pub fn shared_store_crag_would_change(
     src: &Path,
     store_root: &Path,
@@ -1084,9 +1043,6 @@ pub fn shared_store_crag_would_change(
     !shared_store_claude_matches(store_root, &verified, src, digests)
 }
 
-/// Atomically sync a verified CRAG v2 package into `<storeHost>/crag/versions/<ver>`
-/// and its paired official Claude Code binary into `<storeHost>/claude/versions/<claudeVer>/claude`,
-/// updating relative symlinks `current` / `previous`.
 pub fn sync_shared_store_crag(
     store_host: &Path,
     arch: &str,
@@ -1320,9 +1276,6 @@ pub fn sync_shared_store_crag(
     })
 }
 
-/// `syncSharedStoreGuestBins(projectRoot, { sharedStoreHostDir })` (`vm-runtime.mjs:1355`):
-/// copy present host helper binaries (the gateway passes `kin-oauth-auth`) into `<storeHost>/bin/`
-/// with mode `0555` so read-only `/opt/kin/store:ro` mounts expose them cleanly.
 pub fn sync_shared_store_guest_bins(
     store_host: &Path,
     candidates: &[(&str, &Path)],
@@ -1563,7 +1516,6 @@ mod tests {
         let pkg = root.join("pkg");
         let digests = DigestCache::default();
 
-        // 1. Fresh auto-create sync 5.0.3 + 2.1.321
         seed_crag_package(&pkg, "5.0.3", "2.1.321");
         let out1 = sync_shared_store_crag(
             &store,
@@ -1595,12 +1547,10 @@ mod tests {
         );
         let ino321 = fs::metadata(&bin321).unwrap().ino();
 
-        // Auth verification passes cleanly
         let (ver, _) =
             verify_shared_store_auth_claude(&store, "amd64", Some(&pkg), &digests).unwrap();
         assert_eq!(ver, "2.1.321");
 
-        // Idempotent second sync reports no change
         let mut vopts = VerifyOpts::new("amd64");
         vopts.allow_unbundled_store = true;
         vopts.shared_claude_store_root = store.to_string_lossy().into_owned();
@@ -1608,7 +1558,6 @@ mod tests {
             &pkg, &store, &vopts, &digests
         ));
 
-        // 2. Upgrade to 5.0.4 + 2.1.322 keeps 2.1.321 inode intact
         seed_crag_package(&pkg, "5.0.4", "2.1.322");
         assert!(shared_store_crag_would_change(
             &pkg, &store, &vopts, &digests
@@ -1635,7 +1584,6 @@ mod tests {
         );
         assert_eq!(fs::metadata(&bin321).unwrap().ino(), ino321);
 
-        // 3. Drift in claude/current is detected and healed without rewriting crag/current
         fs::remove_file(store.join("claude/current")).unwrap();
         std::os::unix::fs::symlink("versions/2.1.321/claude", store.join("claude/current"))
             .unwrap();
@@ -1658,7 +1606,6 @@ mod tests {
             Some("versions/2.1.322/claude")
         );
 
-        // 4. verify_shared_store_auth_claude rejects wrong arch and writable binary
         let wrong_arch =
             verify_shared_store_auth_claude(&store, "arm64", None, &digests).unwrap_err();
         assert_eq!(wrong_arch.code, "shared_store_arch_mismatch");
@@ -1670,7 +1617,6 @@ mod tests {
         assert_eq!(writable.code, "shared_store_writable_rejected");
         fs::set_permissions(&bin322, fs::Permissions::from_mode(0o555)).unwrap();
 
-        // 5. Guest bins sync atomically with mode 0555 and are idempotent
         let helper = root.join("kin-oauth-auth");
         fs::write(&helper, b"helper-bytes").unwrap();
         let synced1 = sync_shared_store_guest_bins(&store, &[("kin-oauth-auth", &helper)]).unwrap();
@@ -1696,7 +1642,6 @@ mod tests {
         let digests = DigestCache::default();
         seed_crag_package(&pkg, "5.0.6", "2.1.324");
 
-        // Regular file at store root -> fails inside sync_shared_store_claude
         let store = root.join("store");
         fs::write(&store, b"not-a-dir").unwrap();
         let err1 = sync_shared_store_crag(
@@ -1712,7 +1657,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(err1.code, "crag_v2_store_claude_sync_failed");
 
-        // Regular file at store/crag -> fails inside crag tree sync
         fs::remove_file(&store).unwrap();
         fs::create_dir_all(&store).unwrap();
         fs::write(store.join("crag"), b"not-a-dir").unwrap();
@@ -1729,7 +1673,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(err2.code, "crag_v2_store_sync_failed");
 
-        // Symlink at store/crag or store/claude must be rejected without following or chmodding target.
         let decoy = root.join("decoy-dir");
         fs::create_dir_all(&decoy).unwrap();
         fs::set_permissions(&decoy, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1778,7 +1721,6 @@ mod tests {
         let digests = DigestCache::default();
         seed_crag_package_with_extras(&pkg, "5.0.7", "2.1.325", &[("assets/sub/meta.txt", b"ok")]);
 
-        // Pre-existing store dir with restrictive 0700 (e.g. root umask 077) must be healed to 0755.
         fs::create_dir_all(&store).unwrap();
         fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -1809,7 +1751,6 @@ mod tests {
             &digests
         ));
 
-        // Simulate owner-only binary (0500) and private dirs (0700) that break non-root fthomas10.
         let bin325 = store.join("claude/versions/2.1.325/claude");
         let claude_ver_dir = store.join("claude/versions/2.1.325");
         let crag_ver_dir = store.join("crag/versions/5.0.7");
@@ -1864,8 +1805,6 @@ mod tests {
             &digests
         ));
 
-        // Single-violation checks inside a reused crag/versions/<ver>/ tree: each restrictive
-        // file or subdirectory must individually trigger drift detection and be healed in place.
         let cases: &[(&str, u32, u32)] = &[
             ("manifest.json", 0o600, 0o444),
             ("crag-v2.payload.enc", 0o400, 0o444),
@@ -1911,7 +1850,6 @@ mod tests {
             );
         }
 
-        // Combined nested restrictive + writable drift across the reused tree heals in one pass.
         fs::set_permissions(
             crag_ver_dir.join("manifest.json"),
             fs::Permissions::from_mode(0o644),

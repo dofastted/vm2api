@@ -77,7 +77,6 @@ describe('每把密钥的代理', () => {
     expect(keyProxy({ proxy_id: 'px-gone' }, proxies).kind).toBe('gone')
     expect(keyProxy({ proxy_id: 'px-off' }, proxies).kind).toBe('off')
     expect(keyProxy({ proxy_id: 'px-a' }, undefined).kind).toBe('unknown')
-    // 探测没通的只是标一下，仍然能走、能选。
     expect(keyProxy({ proxy_id: 'px-probed-out' }, proxies).kind).toBe('proxy')
     expect(selectableProxies(proxies).map((p) => [p.id, p.dead])).toEqual([
       ['px-a', true],
@@ -106,7 +105,6 @@ describe('状态', () => {
       id: 'allbad',
       group: 'fix',
     })
-    // 池还没读到时不能说「还没接完」。
     expect(channelHealth(ep([{}]), ctx(), {}).id).toBe('untested')
     expect(channelHealth(ep([{}]), ctx(), { hasCallers: false }).id).toBe(
       'nokey'

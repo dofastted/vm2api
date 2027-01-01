@@ -1,17 +1,11 @@
-//! The request as a Gemini panel handler sees it (after the panel gate: auth, ACL, tenant).
-
 use crate::error::PanelError;
 use crate::gemini_host::GeminiError;
 use serde_json::{Map, Value};
 
-/// `panelIdentity(req)` (admin/panel-acl.mjs): role + user name, plus `req.panelUserId`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PanelIdentity {
-    /// `admin` | `integration` | `user` (tenant) | `buyer`.
     pub role: String,
-    /// Panel user name (`ident.user`).
     pub user: Option<String>,
-    /// `req.panelUserId || req.auth?.userId`.
     pub user_id: Option<String>,
 }
 
@@ -24,7 +18,6 @@ impl PanelIdentity {
         }
     }
 
-    /// `actorFromReq(req)` = `ident.user || ident.role || 'operator'`.
     pub fn actor(&self) -> String {
         match (&self.user, self.role.as_str()) {
             (Some(u), _) if !u.is_empty() => u.clone(),
@@ -37,20 +30,13 @@ impl PanelIdentity {
 #[derive(Clone, Debug, Default)]
 pub struct PanelRequest {
     pub method: String,
-    /// Normalized pathname the router matched.
     pub path: String,
-    /// `req.url` exactly as received (path + query).
     pub raw_url: String,
-    /// Lower-case header names.
     pub headers: Vec<(String, String)>,
-    /// The whole request body (the panel layer buffers it; limits are applied per route here).
     pub body: Vec<u8>,
     pub identity: PanelIdentity,
-    /// `req.apiKeyKind === 'master'` (master key or integration delegation).
     pub api_key_master: bool,
-    /// Integration readers must distinguish a failed refresh from ordinary SWR.
     pub integration: bool,
-    /// `sameOriginPost(req, publicBaseUrl)`, evaluated by the panel gate.
     pub same_origin: bool,
 }
 
@@ -78,13 +64,10 @@ impl PanelRequest {
             .map(|(_, v)| v.as_str())
     }
 
-    /// `new URL(req.url || PANEL_PATH, 'http://127.0.0.1').searchParams.get(name)`.
     pub fn query(&self, name: &str) -> Option<String> {
         query_param(&self.raw_url, name)
     }
 
-    /// `readBody(req, maxBytes)` (http/respond.mjs:265): over the limit -> 413, empty -> `{}`,
-    /// bad JSON -> 400.
     pub fn read_body(&self, max_bytes: usize) -> Result<Value, PanelError> {
         if self.body.len() > max_bytes {
             return Err(GeminiError::with_message(
@@ -98,7 +81,6 @@ impl PanelRequest {
         if raw.is_empty() {
             return Ok(Value::Object(Map::new()));
         }
-        // V8's `JSON.parse` semantics and SyntaxError text (P9: same reader as the panel gate).
         vm2_panel::body::js_json_parse(&raw).map_err(|e| {
             GeminiError::with_message(
                 "invalid_json",
@@ -110,7 +92,6 @@ impl PanelRequest {
     }
 }
 
-/// `URLSearchParams#get` on the query of a request target.
 pub fn query_param(raw_url: &str, name: &str) -> Option<String> {
     let without_fragment = raw_url.split('#').next().unwrap_or("");
     let query = without_fragment.split_once('?').map(|(_, q)| q)?;

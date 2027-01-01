@@ -454,7 +454,6 @@ describe('keys destructive confirmations', () => {
       pendingDialog?.handleConfirm?.()
       expect(apiSpy).not.toHaveBeenCalled()
 
-      // Per-row pending on key-1 (reset-quota) keeps key-1 locked while key-3 remains enabled
       expect(
         keysHarness.buttonClicks.find(
           (b) => b.ariaLabel === '编辑密钥 Prod Key'
@@ -466,7 +465,6 @@ describe('keys destructive confirmations', () => {
         )?.disabled
       ).toBe(false)
 
-      // Settle key-1 reset-quota normally, then test concurrent key-1 + key-2 copy with out-of-order completion
       keysHarness.pendingPredicate = null
       const resetMut = keysHarness.mutations.find((m) =>
         String(m.options.mutationFn).includes('reset-quota')
@@ -501,7 +499,6 @@ describe('keys destructive confirmations', () => {
         return Promise.resolve({ ok: true }) as never
       })
 
-      // Trigger concurrent copy on key-1 (A) and key-2 (B) while key-3 (C) stays idle
       keysHarness.buttonClicks
         .find((b) => b.ariaLabel === '复制密钥 Prod Key')
         ?.onClick?.()
@@ -531,7 +528,6 @@ describe('keys destructive confirmations', () => {
         )?.disabled
       ).toBe(false)
 
-      // Complete B (key-2) BEFORE A (key-1): B unlocks, C stays unlocked, A stays locked
       d2.resolve({ key: 'sk-vm-staging' })
       await new Promise((r) => setTimeout(r, 0))
       await new Promise((r) => setTimeout(r, 0))
@@ -553,7 +549,6 @@ describe('keys destructive confirmations', () => {
         )?.disabled
       ).toBe(true)
 
-      // Complete A (key-1): A unlocks
       d1.resolve({ key: 'sk-vm-prod' })
       await new Promise((r) => setTimeout(r, 0))
       await new Promise((r) => setTimeout(r, 0))

@@ -50,15 +50,12 @@ function splitGroups(secret: string): string {
   return secret.replace(/(.{4})/g, '$1 ').trim()
 }
 
-/** 需要密码再认证的三个入口：绑定、关闭、重新生成恢复码。 */
 type Intent = 'setup' | 'disable' | 'recovery'
 
 type Flow =
   | { step: 'idle' }
   | { step: 'password'; intent: Intent }
-  /** 密钥已生成但未确认，此时登录还不拦。 */
   | { step: 'verify'; setup: TwoFactorSetup }
-  /** 恢复码只在这一步出现，离开后无法再看。 */
   | { step: 'codes'; codes: string[] }
 
 export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
@@ -364,7 +361,6 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
           >
             <h3 className='text-sm font-medium'>扫码绑定验证器</h3>
             <div className='flex flex-wrap items-start gap-4'>
-              {/* 二维码需要浅底才扫得动，深色模式下也保持白底。 */}
               <div className='rounded-lg bg-white p-3'>
                 <QRCodeSVG
                   value={flow.setup.uri}

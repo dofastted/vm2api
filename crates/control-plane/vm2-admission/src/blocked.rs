@@ -1,6 +1,4 @@
-//! `routing.compatibility.blocked_clients`: one operator switch per known third-party client that drives the
-//! official CLI (`src/lib/identity/blocked-clients.mjs`). Detection reads only the client's own `system` and
-//! tool names, never conversation messages.
+//! Inspect only `system` and tool names, never conversation messages.
 
 use crate::js;
 use crate::patterns::*;
@@ -31,7 +29,6 @@ impl fmt::Debug for BlockableClient {
     }
 }
 
-/// `BLOCKABLE_CLIENTS`, in Node's order (it decides which client a request is attributed to).
 pub static BLOCKABLE_CLIENTS: [BlockableClient; 2] = [
     BlockableClient {
         id: "openclaw",
@@ -52,7 +49,6 @@ pub static BLOCKABLE_CLIENTS: [BlockableClient; 2] = [
     },
 ];
 
-/// `tools.map(tool => tool?.name ?? tool?.function?.name).filter(string)`.
 fn tool_names(body: &Value) -> Vec<&str> {
     let Some(tools) = js::as_array(js::prop(Some(body), "tools")) else {
         return Vec::new();
@@ -90,8 +86,7 @@ fn find_blockable_client<'c>(
     })
 }
 
-/// `blockedClientFor(body, routing)` with the switches already read: only enabled signatures are matched, so
-/// a disabled one cannot mask an enabled one.
+/// Match only enabled signatures so a disabled client cannot mask an enabled one.
 pub fn blocked_client_for(
     body: &Value,
     enabled: &[&'static BlockableClient],

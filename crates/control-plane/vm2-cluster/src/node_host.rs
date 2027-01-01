@@ -1,6 +1,3 @@
-//! Node facts read over the link: the SSH user (`node-edit.mjs:88 readNodeHost`) and the host
-//! stats line set of the health check (`node-host.mjs`).
-
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -10,13 +7,11 @@ use crate::ssh::session::{SshSession, exec_collect, shell_quote};
 
 pub const NODE_HOST_TIMEOUT_MS: u64 = 5_000;
 
-/// `{ uid, gid, home, root, sudo, platform }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeHost {
     pub uid: u32,
     pub gid: u32,
     pub home: String,
-    /// `$HOME/.vm2api` — where slot trees live.
     pub root: String,
     pub sudo: bool,
     pub platform: String,
@@ -30,7 +25,6 @@ impl NodeHost {
 
 pub const READ_NODE_HOST_SCRIPT: &str = "id -u; id -g; printf \"%s\\n\" \"$HOME\"; if sudo -n true 2>/dev/null; then echo sudo; else echo nosudo; fi; uname -s";
 
-/// `nodePlatformOf(kernel)`.
 pub fn node_platform_of(kernel: &str) -> &'static str {
     if kernel.trim() == "Darwin" {
         "darwin"
@@ -39,7 +33,6 @@ pub fn node_platform_of(kernel: &str) -> &'static str {
     }
 }
 
-/// Parse the output of [`READ_NODE_HOST_SCRIPT`] (`code` = exit status).
 pub fn parse_node_host(code: Option<i64>, stdout: &str) -> ClusterResult<NodeHost> {
     let mut lines = stdout.split('\n').map(crate::ssh::text::js_trim);
     let uid = lines.next().unwrap_or("");
@@ -65,7 +58,6 @@ pub fn parse_node_host(code: Option<i64>, stdout: &str) -> ClusterResult<NodeHos
     })
 }
 
-/// `readNodeHost(client)`.
 pub async fn read_node_host(s: &dyn SshSession) -> ClusterResult<NodeHost> {
     let r = exec_collect(
         s,
@@ -83,7 +75,6 @@ fn disk_line(target: &str) -> String {
 
 const DISK_MOUNTS_LINUX: &str = "df -Pkl -x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs -x cgroup2   -x proc -x sysfs -x devpts -x securityfs -x pstore -x bpf -x tracefs   -x hugetlbfs -x mqueue -x debugfs -x configfs -x fusectl -x nsfs 2>/dev/null   | awk 'NR>1 && index($1,\"/dev/\")==1 {print \"diskmnt\", $1, $6, $2, $3, $4}'";
 
-/// `NODE_HOST_COMMAND` (Linux; macOS nodes are not supported by the Rust control plane).
 pub fn node_host_command() -> String {
     let script = [
         "grep \"^cpu \" /proc/stat | sed \"s/^cpu /cpustat0 /\" 2>/dev/null || true".to_string(),
@@ -105,7 +96,6 @@ pub fn node_host_command() -> String {
 
 fn num(s: Option<&str>) -> Option<f64> {
     let s = s?;
-    // JS Number(''): 0; Number('x'): NaN.
     let t = s.trim();
     let v = if t.is_empty() {
         0.0
@@ -115,7 +105,6 @@ fn num(s: Option<&str>) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
-/// `diskFigures(total, used, avail)`.
 pub fn disk_figures(
     total: Option<f64>,
     used: Option<f64>,
@@ -135,7 +124,6 @@ fn round1_div(a: f64, b: f64) -> f64 {
     crate::ssh::backoff::js_round(a / b * 1000.0) / 10.0
 }
 
-/// A JS number as JSON (integers without `.0`).
 pub fn num_json(x: f64) -> Value {
     if x.fract() == 0.0 && x.abs() < 9.0e15 {
         json!(x as i64)
@@ -161,7 +149,6 @@ fn parse_cpu_line(line: &str) -> Option<(f64, f64)> {
     (total > 0.0).then_some((idle, total))
 }
 
-/// `parseNodeHost(stdout)`: the health host block, `None` when the essentials are missing.
 pub fn parse_node_stats(stdout: &str) -> Option<Value> {
     let mut cpu_count = None;
     let mut load: Vec<Option<f64>> = Vec::new();
@@ -231,8 +218,6 @@ pub fn parse_node_stats(stdout: &str) -> Option<Value> {
     let mut m = Map::new();
     m.insert("cpu_count".into(), num_json(cpu_count));
     m.insert("load1".into(), num_json(load1));
-    // `[load1, load5, load15] = load`: a missing field is `undefined` (dropped by JSON), a
-    // non-numeric one is `null`.
     if let Some(v) = load.get(1) {
         m.insert("load5".into(), v.map_or(Value::Null, num_json));
     }

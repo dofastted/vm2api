@@ -9,7 +9,6 @@ import { fmtImageRates } from './price-display'
 
 type Props = {
   models: ImageToolModel[]
-  /** Draft switches; a model missing here shows its saved state. */
   enabled: Record<string, { enabled: boolean }> | undefined
   pricing: Record<string, PolicyPrice | null> | undefined
   onToggle: (id: string, on: boolean) => void

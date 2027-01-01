@@ -1,6 +1,3 @@
-//! Errors thrown inside a Gemini panel handler and the catch block that turns them into the
-//! panel answer (routes.mjs:6907-6973), plus `respondUsageProbeFailure` (routes.mjs:3891-3915).
-
 use crate::answer::{PanelAnswer, fail, fail_code, fail_with};
 use crate::gemini_host::GeminiError;
 use crate::gemini_host::host_tables::{AUTH_STAGE_MESSAGES, host_error, is_auth_stage_code};
@@ -10,8 +7,6 @@ pub const FAILURE: &str = "gemini_host_unavailable";
 pub const PROTOCOL_ERROR: &str = "gemini_host_protocol_error";
 pub const FAILURE_MESSAGE: &str = "未检测到可用的 Gemini 宿主机服务";
 
-/// A thrown Node error as the panel catch block reads it: the host client's property bag plus
-/// the two fields only the CRAG subscription layer sets (`recovery`, `authorityRequestId`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PanelError {
     pub inner: GeminiError,
@@ -29,12 +24,10 @@ impl From<GeminiError> for PanelError {
 }
 
 impl PanelError {
-    /// `hostError(code, status)`.
     pub fn host(code: &str, status: u16) -> Self {
         GeminiError::coded(code, status).into()
     }
 
-    /// `hostError(PROTOCOL_ERROR)` (status 503).
     pub fn protocol() -> Self {
         Self::host(PROTOCOL_ERROR, 503)
     }
@@ -47,7 +40,6 @@ impl PanelError {
         self.inner.status
     }
 
-    /// `Object.hasOwn(HOST_ERRORS, error?.code) ? error.code : FAILURE`.
     pub fn host_code(&self) -> &str {
         if host_error(&self.inner.code).is_some() {
             &self.inner.code
@@ -65,7 +57,6 @@ impl std::fmt::Display for PanelError {
 
 impl std::error::Error for PanelError {}
 
-/// `AUTH_STAGE_MESSAGES[stage]`.
 pub fn auth_stage_message(stage: &str) -> Option<&'static str> {
     AUTH_STAGE_MESSAGES
         .iter()
@@ -73,13 +64,11 @@ pub fn auth_stage_message(stage: &str) -> Option<&'static str> {
         .map(|(_, m)| *m)
 }
 
-/// The stage a host error keeps (`AUTH_STAGE_CODES.has(code) && AUTH_STAGE_MESSAGES[stage]`).
 fn kept_stage<'a>(code: &str, stage: Option<&'a str>) -> Option<&'a str> {
     let stage = stage?;
     (is_auth_stage_code(code) && auth_stage_message(stage).is_some()).then_some(stage)
 }
 
-/// Host message, replaced by the stage message for the two authorization codes.
 fn resolved_message(code: &str, message: &'static str, stage: Option<&str>) -> &'static str {
     match stage {
         Some(stage)
@@ -92,7 +81,6 @@ fn resolved_message(code: &str, message: &'static str, stage: Option<&str>) -> &
     }
 }
 
-/// The generic part of the panel catch block (everything but the inventory fallback).
 pub fn catch_answer(error: &PanelError) -> PanelAnswer {
     let code = error.inner.code.as_str();
     if let Some((status, message)) = host_error(code) {
@@ -141,7 +129,6 @@ pub fn catch_answer(error: &PanelError) -> PanelAnswer {
     }
 }
 
-/// `fail(status, code, message)` with the `HOST_ERRORS` row of `code`.
 pub fn host_fail(code: &str) -> PanelAnswer {
     match host_error(code) {
         Some((status, message)) => fail(status, code, message),
@@ -149,7 +136,6 @@ pub fn host_fail(code: &str) -> PanelAnswer {
     }
 }
 
-/// `respondUsageProbeFailure(fail, outcome)`: `code` = `outcome.error`, `stage` = `outcome.stage`.
 pub fn usage_probe_failure(code: Option<&str>, stage: Option<&str>) -> PanelAnswer {
     let code = code
         .filter(|c| !c.is_empty())

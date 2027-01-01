@@ -45,7 +45,8 @@ use gateway_platform::google_interactions::{
 };
 use gateway_store::{ApiKeyAuthRecord, BillingDelta, NO_ELIGIBLE_NODE_SENTINEL, UsageLogRow};
 use gateway_upstream::{
-    GeminiTransportOverride, GoogleAiPlanClient, GoogleAiPlanOAuthError, LeaseGuard,
+    GOOGLE_AI_PLAN_UNCERTAIN, GOOGLE_AI_PLAN_UNCERTAIN_MESSAGE, GeminiTransportOverride,
+    GoogleAiPlanClient, GoogleAiPlanOAuthError, GoogleAiPlanSubmission, LeaseGuard,
     PricingChannelContext, StandaloneGoogleAiPlanEnv, UnifiedPricingInput, api_key_kind_for_log,
     emit_sideband_observability, format_utc_rfc3339_ms, group_id_for_log,
     resolve_gemini_transport_override, should_force_sync_flush, summarize_schedule_error,
@@ -641,6 +642,19 @@ pub async fn handle_native_interactions(
     resp
 }
 
+fn uncertain_interaction_response(status: u16) -> Response {
+    let mut response = localized_error_response(
+        WireProtocol::Gemini,
+        status,
+        GOOGLE_AI_PLAN_UNCERTAIN,
+        GOOGLE_AI_PLAN_UNCERTAIN_MESSAGE,
+    );
+    response
+        .headers_mut()
+        .insert("x-should-retry", HeaderValue::from_static("false"));
+    response
+}
+
 async fn handle_native_interactions_inner(
     state: &GatewayHttpState,
     dp: &GatewayDataPlane,
@@ -1109,6 +1123,7 @@ async fn handle_native_interactions_inner(
         let eff_idle_timeout = std::time::Duration::from_millis(
             cfg.effective_stream_idle_timeout_ms(&routing_snap.raw),
         );
+        let mut submission = GoogleAiPlanSubmission::default();
         let dispatched = match tokio::time::timeout_at(
             dispatch_deadline,
             gap_client.dispatch_prewritten_native_interactions_with_timeouts(
@@ -1119,6 +1134,7 @@ async fn handle_native_interactions_inner(
                 None,
                 Some(eff_fb_timeout),
                 Some(eff_idle_timeout),
+                &mut submission,
             ),
         )
         .await
@@ -1244,6 +1260,7 @@ async fn handle_native_interactions_inner(
                     let mut usage_tuple = (0u64, 0u64, 0u64);
                     let mut final_interaction: Option<Value> = None;
                     let mut stream_err: Option<(u16, String)> = None;
+                    let mut transport_failed = false;
                     let mut total_bytes: usize = 0;
 
                     let process_frame =
@@ -1326,6 +1343,7 @@ async fn handle_native_interactions_inner(
                                 }
                             }
                             Ok(Some(Err(e))) => {
+                                transport_failed = true;
                                 let st = if matches!(
                                     e.kind,
                                     gateway_upstream::UpstreamTransportKind::Timeout
@@ -1340,6 +1358,7 @@ async fn handle_native_interactions_inner(
                             }
                             Ok(None) => break,
                             Err(_) => {
+                                transport_failed = true;
                                 stream_err = Some((
                                     504,
                                     format!(
@@ -1431,6 +1450,9 @@ async fn handle_native_interactions_inner(
                             .await;
                         } else {
                             drop(inflight);
+                        }
+                        if transport_failed || final_state == "truncated" {
+                            return uncertain_interaction_response(err_status);
                         }
                         return localized_error_response(
                             WireProtocol::Gemini,
@@ -1633,6 +1655,26 @@ async fn handle_native_interactions_inner(
             Err(err) => {
                 last_err_status =
                     StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::BAD_GATEWAY);
+                if submission == GoogleAiPlanSubmission::InFlight {
+                    if let Some((guard, _)) = active_lease.take() {
+                        let _ = guard.release_failure(
+                            ReleaseOutcome::Error,
+                            FailureReport {
+                                http_status: last_err_status.as_u16(),
+                                error_class: if err.is_timeout() {
+                                    ErrorClass::Timeout
+                                } else {
+                                    ErrorClass::Transport
+                                },
+                                error_signature: Some(GOOGLE_AI_PLAN_UNCERTAIN.to_owned()),
+                                error_message: Some(GOOGLE_AI_PLAN_UNCERTAIN_MESSAGE.to_owned()),
+                                ..FailureReport::default()
+                            },
+                            None,
+                        );
+                    }
+                    return uncertain_interaction_response(last_err_status.as_u16());
+                }
                 last_err_msg = err.to_string();
                 last_failure_report = FailureReport {
                     http_status: last_err_status.as_u16(),

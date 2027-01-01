@@ -23,7 +23,6 @@ export function ScopeMark({ scope }: { scope: ScopeId }) {
   return <Mark className='set-mark' aria-hidden='true' />
 }
 
-/** 系统页的地址没有前缀，沿用旧地址。 */
 export function settingsTab(scope: ScopeId, page: string): string {
   return scope === 'system' ? page : `${scope}-${page}`
 }
@@ -41,7 +40,6 @@ export function findSettingsPage(tab: string): {
   return { scope: SCOPES[0], page: SCOPES[0].pages[0] }
 }
 
-/** 换厂牌时停在同名的页；那一家没有就到它的第一页。 */
 export function tabInScope(scope: SettingScope, pageId: string): string {
   const page = scope.pages.find((item) => item.id === pageId) ?? scope.pages[0]
   return settingsTab(scope.id, page.id)
@@ -87,7 +85,6 @@ export function PageNav({
   pageId: string
 }) {
   const nav = useRef<HTMLElement>(null)
-  // 手机上是横向滚动的一条，让当前页露出来。
   useEffect(() => {
     const list = nav.current
     const item = list?.querySelector<HTMLElement>('[aria-current]')

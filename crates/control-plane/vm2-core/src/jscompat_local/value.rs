@@ -1,12 +1,9 @@
-//! JS operators over `serde_json::Value`. `Option<&Value>` models a property read: `None` is `undefined`.
-
 use super::json::{js_keys, num};
 use super::number::{number_to_string, string_to_number};
 use serde_json::{Map, Value};
 
 pub type Js<'a> = Option<&'a Value>;
 
-/// `obj.key` for plain objects; arrays/strings/primitives have no such own data property here.
 pub fn prop<'a>(v: Js<'a>, key: &str) -> Js<'a> {
     match v {
         Some(Value::Object(m)) => m.get(key),
@@ -14,7 +11,6 @@ pub fn prop<'a>(v: Js<'a>, key: &str) -> Js<'a> {
     }
 }
 
-/// `Boolean(v)`.
 pub fn truthy(v: Js<'_>) -> bool {
     match v {
         None | Some(Value::Null) => false,
@@ -25,7 +21,6 @@ pub fn truthy(v: Js<'_>) -> bool {
     }
 }
 
-/// `v && typeof v === 'object' && !Array.isArray(v)`.
 pub fn plain_object<'a>(v: Js<'a>) -> Option<&'a Map<String, Value>> {
     match v {
         Some(Value::Object(m)) => Some(m),
@@ -33,27 +28,22 @@ pub fn plain_object<'a>(v: Js<'a>) -> Option<&'a Map<String, Value>> {
     }
 }
 
-/// `v && typeof v === 'object'` (arrays included).
 pub fn object_like(v: Js<'_>) -> bool {
     matches!(v, Some(Value::Object(_) | Value::Array(_)))
 }
 
-/// `v === true`.
 pub fn is_true(v: Js<'_>) -> bool {
     matches!(v, Some(Value::Bool(true)))
 }
 
-/// `v !== false`.
 pub fn not_false(v: Js<'_>) -> bool {
     !matches!(v, Some(Value::Bool(false)))
 }
 
-/// `v == null`.
 pub fn is_nullish(v: Js<'_>) -> bool {
     matches!(v, None | Some(Value::Null))
 }
 
-/// `typeof v === 'string'` → the string.
 pub fn as_str<'a>(v: Js<'a>) -> Option<&'a str> {
     match v {
         Some(Value::String(s)) => Some(s.as_str()),
@@ -61,7 +51,6 @@ pub fn as_str<'a>(v: Js<'a>) -> Option<&'a str> {
     }
 }
 
-/// `typeof v === 'number'` → the number.
 pub fn as_num(v: Js<'_>) -> Option<f64> {
     match v {
         Some(Value::Number(n)) => n.as_f64(),
@@ -69,12 +58,10 @@ pub fn as_num(v: Js<'_>) -> Option<f64> {
     }
 }
 
-/// `v === s` for a string literal.
 pub fn eq_str(v: Js<'_>, s: &str) -> bool {
     as_str(v) == Some(s)
 }
 
-/// `Number(v)`.
 pub fn to_number(v: Js<'_>) -> f64 {
     match v {
         None => f64::NAN,
@@ -87,7 +74,6 @@ pub fn to_number(v: Js<'_>) -> f64 {
     }
 }
 
-/// `String(v)`.
 pub fn to_js_string(v: Js<'_>) -> String {
     match v {
         None => "undefined".to_owned(),
@@ -107,7 +93,6 @@ pub fn to_js_string(v: Js<'_>) -> String {
     }
 }
 
-/// `String(v || '')`.
 pub fn to_js_string_or_empty(v: Js<'_>) -> String {
     if truthy(v) {
         to_js_string(v)
@@ -116,7 +101,6 @@ pub fn to_js_string_or_empty(v: Js<'_>) -> String {
     }
 }
 
-/// `{ ...v }` as an object literal source.
 pub fn spread(v: Js<'_>) -> Map<String, Value> {
     let mut out = Map::new();
     match v {
@@ -147,12 +131,10 @@ pub fn spread(v: Js<'_>) -> Map<String, Value> {
     out
 }
 
-/// `Object.keys(v)` for a plain object, in JS order.
 pub fn keys(m: &Map<String, Value>) -> Vec<String> {
     js_keys(m).into_iter().cloned().collect()
 }
 
-/// Insert keeping JS semantics: an existing key keeps its position.
 pub fn set(m: &mut Map<String, Value>, key: &str, v: Value) {
     if let Some(slot) = m.get_mut(key) {
         *slot = v;
@@ -161,7 +143,6 @@ pub fn set(m: &mut Map<String, Value>, key: &str, v: Value) {
     }
 }
 
-/// `delete m[key]` (order of the remaining keys unchanged).
 pub fn delete(m: &mut Map<String, Value>, key: &str) {
     m.shift_remove(key);
 }

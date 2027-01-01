@@ -1,34 +1,20 @@
-//! JavaScript string semantics over UTF-16 code units.
-//!
-//! Node works on UTF-16: `length`, `slice`, `indexOf` and every regex index count code units, and a
-//! slice may split a surrogate pair (JSON.stringify then writes the lone half as `\udXXX`). Rust
-//! `String` cannot hold a lone surrogate, so every text in this crate is a `Vec<u16>` / `&[u16]`
-//! and these helpers reproduce the `String.prototype` methods the review code uses.
-
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
-/// An owned JS string (UTF-16 code units, lone surrogates allowed).
 pub type JsString = Vec<u16>;
 
-/// UTF-16 encode a Rust string literal.
 pub fn w(s: &str) -> JsString {
     s.encode_utf16().collect()
 }
 
-/// Lossy UTF-8 view (lone surrogates become U+FFFD, like Node's `Buffer.from(str)`).
 pub fn lossy(s: &[u16]) -> String {
-    // [`utf8`] only emits well-formed UTF-8 (pairs combined, lone halves as U+FFFD), so the
-    // check cannot fail; it is the same text as `String::from_utf16_lossy(s)`.
     String::from_utf8(utf8(s)).unwrap_or_else(|_| String::from_utf16_lossy(s))
 }
 
-/// `a === b` against a Rust literal.
 pub fn eq_str(a: &[u16], b: &str) -> bool {
     a.iter().copied().eq(b.encode_utf16())
 }
 
-/// ECMAScript WhiteSpace + LineTerminator (the set `trim()` and `\s` use).
 pub fn is_js_space(c: u32) -> bool {
     matches!(
         c,
@@ -60,7 +46,6 @@ pub fn trim_end(s: &[u16]) -> &[u16] {
     &s[..end]
 }
 
-/// `!s.trim()` — empty after trimming.
 pub fn is_blank(s: &[u16]) -> bool {
     s.iter().all(|&c| is_js_space(c as u32))
 }
@@ -73,7 +58,6 @@ fn rel_index(len: usize, i: i64) -> usize {
     }
 }
 
-/// `s.slice(start, end)` with JS relative-index rules.
 pub fn slice(s: &[u16], start: i64, end: Option<i64>) -> &[u16] {
     let len = s.len();
     let from = rel_index(len, start);
@@ -81,7 +65,6 @@ pub fn slice(s: &[u16], start: i64, end: Option<i64>) -> &[u16] {
     if from >= to { &s[0..0] } else { &s[from..to] }
 }
 
-/// `s.slice(-n)` for `n >= 0` (note `slice(-0)` is the whole string).
 pub fn slice_tail(s: &[u16], n: usize) -> &[u16] {
     if n == 0 {
         s
@@ -90,7 +73,6 @@ pub fn slice_tail(s: &[u16], n: usize) -> &[u16] {
     }
 }
 
-/// `s.slice(0, n)`.
 pub fn slice_head(s: &[u16], n: usize) -> &[u16] {
     &s[..n.min(s.len())]
 }
@@ -114,7 +96,6 @@ pub fn index_of(hay: &[u16], needle: &[u16], from: usize) -> Option<usize> {
     None
 }
 
-/// `hay.lastIndexOf(needle, from)`.
 pub fn last_index_of(hay: &[u16], needle: &[u16], from: usize) -> Option<usize> {
     if needle.len() > hay.len() {
         return None;
@@ -143,7 +124,6 @@ pub fn ends_with(s: &[u16], suffix: &[u16]) -> bool {
     s.len() >= suffix.len() && s[s.len() - suffix.len()..] == *suffix
 }
 
-/// `parts.join(sep)`.
 pub fn join<S: AsRef<[u16]>>(parts: &[S], sep: &[u16]) -> JsString {
     let mut out = Vec::new();
     for (i, p) in parts.iter().enumerate() {
@@ -163,7 +143,6 @@ pub fn concat(parts: &[&[u16]]) -> JsString {
     out
 }
 
-/// `s.split(sep)` with a non-empty string separator.
 pub fn split_str<'a>(s: &'a [u16], sep: &[u16]) -> Vec<&'a [u16]> {
     debug_assert!(!sep.is_empty());
     let mut out = Vec::new();
@@ -178,7 +157,6 @@ pub fn split_str<'a>(s: &'a [u16], sep: &[u16]) -> Vec<&'a [u16]> {
     out
 }
 
-/// Split at lone surrogates: (valid UTF-16 segment, Some(lone unit) | None at the end).
 fn segments(s: &[u16]) -> Vec<(&[u16], Option<u16>)> {
     let mut out = Vec::new();
     let mut start = 0;
@@ -218,7 +196,6 @@ fn map_segments(s: &[u16], f: impl Fn(&str) -> String) -> JsString {
     out
 }
 
-/// `String.prototype.toLowerCase` (full Unicode mapping, final sigma; lone surrogates kept).
 pub fn to_lower(s: &[u16]) -> JsString {
     if s.iter().all(|&c| c < 0x80) {
         return s
@@ -229,7 +206,6 @@ pub fn to_lower(s: &[u16]) -> JsString {
     map_segments(s, |t| t.to_lowercase())
 }
 
-/// `String.prototype.toUpperCase`.
 pub fn to_upper(s: &[u16]) -> JsString {
     if s.iter().all(|&c| c < 0x80) {
         return s
@@ -240,8 +216,6 @@ pub fn to_upper(s: &[u16]) -> JsString {
     map_segments(s, |t| t.to_uppercase())
 }
 
-/// `String.prototype.normalize('NFKC')`. A lone surrogate is a starter that composes with nothing,
-/// so normalizing the valid segments between them separately is exact.
 pub fn nfkc(s: &[u16]) -> JsString {
     if s.iter().all(|&c| c < 0x80) {
         return s.to_vec();
@@ -249,7 +223,6 @@ pub fn nfkc(s: &[u16]) -> JsString {
     map_segments(s, |t| t.nfkc().collect())
 }
 
-/// Code points (`[...s]`): pairs combined, lone surrogates as themselves.
 pub fn code_points(s: &[u16]) -> Vec<u32> {
     let mut out = Vec::with_capacity(s.len());
     let mut i = 0;
@@ -269,15 +242,11 @@ pub fn code_points(s: &[u16]) -> Vec<u32> {
     out
 }
 
-/// Append `s` as UTF-8 the way Node encodes a string (`Buffer.from(s)`, `hash.update(s)`): a
-/// surrogate pair is one 4-byte sequence, an unpaired surrogate becomes U+FFFD (EF BF BD) — the
-/// bytes of `String::from_utf16_lossy(s)`, without the `char` round trip.
 pub fn utf8_into(s: &[u16], out: &mut Vec<u8>) {
     out.reserve(s.len());
     let n = s.len();
     let mut i = 0;
     while i < n {
-        // ASCII runs are the common case: copy them unit by unit without branching per class.
         let run = s[i..].iter().position(|&c| c >= 0x80).unwrap_or(n - i);
         out.extend(s[i..i + run].iter().map(|&c| c as u8));
         i += run;
@@ -312,15 +281,12 @@ pub fn utf8_into(s: &[u16], out: &mut Vec<u8>) {
     }
 }
 
-/// UTF-8 bytes as Node encodes a string (`Buffer.from(s)`, `hash.update(s)`).
 pub fn utf8(s: &[u16]) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     utf8_into(s, &mut out);
     out
 }
 
-/// Feed `s` as UTF-8 ([`utf8`]) to `sink` in bounded chunks: hashing a long text does not build
-/// its whole byte string. A surrogate pair is never split across chunks.
 pub fn utf8_chunks(s: &[u16], mut sink: impl FnMut(&[u8])) {
     const UNITS: usize = 16 * 1024;
     let mut buf = Vec::with_capacity(UNITS * 3 + 4);
@@ -338,22 +304,17 @@ pub fn utf8_chunks(s: &[u16], mut sink: impl FnMut(&[u8])) {
     }
 }
 
-/// `createHash('sha256').update(s)` (the raw digest), streamed.
 pub fn sha256_units(s: &[u16]) -> [u8; 32] {
     let mut h = Sha256::new();
     utf8_chunks(s, |b| h.update(b));
     h.finalize().into()
 }
 
-/// `createHash('sha256').update(s).digest('hex')`.
 pub fn sha256_hex(s: &[u16]) -> String {
     hex::encode(sha256_units(s))
 }
 
-/// `s.replace(/\s+/g, ' ')`.
 pub fn collapse_space(s: &[u16]) -> JsString {
-    // Most words are separated by one ordinary space. Copy across those
-    // boundaries, splitting only when JS would actually rewrite the run.
     let mut out = Vec::with_capacity(s.len());
     let mut start = 0;
     let mut i = 0;
@@ -377,7 +338,6 @@ pub fn collapse_space(s: &[u16]) -> JsString {
     out
 }
 
-/// `[...new Set(list)]`.
 pub fn dedupe(list: Vec<JsString>) -> Vec<JsString> {
     let mut out: Vec<JsString> = Vec::with_capacity(list.len());
     let mut seen = std::collections::HashSet::new();

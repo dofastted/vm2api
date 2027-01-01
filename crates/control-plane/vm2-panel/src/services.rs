@@ -130,9 +130,21 @@ pub struct PanelData {
     pub key_inflight: std::sync::Arc<dyn KeyInflight>,
 }
 
+#[derive(serde::Deserialize)]
+pub struct DispatchHint {
+    pub request_id: String,
+    pub api_key_id: String,
+    pub model: Option<String>,
+    pub vm_id: Option<String>,
+}
+
+#[async_trait]
 pub trait KeyInflight: Send + Sync {
     fn process_inflight(&self, key_id: &str) -> u64;
     fn live_inflight_by_key(&self) -> std::collections::HashMap<String, u64>;
+    async fn dispatch_hints(&self, _ids: &[&str]) -> Vec<DispatchHint> {
+        Vec::new()
+    }
 }
 
 pub struct NoKeyInflight;

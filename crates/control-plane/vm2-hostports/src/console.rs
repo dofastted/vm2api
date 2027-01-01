@@ -1,22 +1,3 @@
-//! vm2-panel's [`SlotConsole`] over the slot's Docker host (`src/lib/vm/slot-shell.mjs`
-//! :408-708 backend half). P2's nine requirements:
-//!
-//! 1. `check_shell` — record missing / GPT / native node / ok (`exit_ready`, `cli_bin`);
-//! 2. `check_claude` — `assertAuthLoginReady` (container running, CLI staged, `test -f/-x`);
-//! 3. `sync_credentials` — skip when the slot moved, else `prepareClaudeClientCredentials`;
-//! 4. `open_tty` — [`crate::shell::panel_shell_launch`] / the native login launcher, session
-//!    marker `KIN_PANEL_SHELL=<token>`, KVM through kin-guest-exec, `openExecTty`;
-//! 5. `resize` — `resizeExec`, errors ignored;
-//! 6. `exit_code` — `inspectExec`; login: 30 s per step inside the 180 s commit budget;
-//! 7. `commit_login` — read back, re-check the slot, import with the actor (one deadline);
-//! 8. `reap` — [`crate::shell::REAP_SCRIPT`] (KVM as root); login waits and removes
-//!    `/tmp/kin-auth-<token>`, a plain session runs it detached;
-//! 9. the slot reaper skips live sessions: vm2-slotjobs `SlotShell::live_tokens` must return
-//!    vm2-panel's `SlotShell::live_tokens()` (wiring, README).
-//!
-//! The slot-layer steps without a Rust port of their own (credential reconcile, OAuth import,
-//! CRAG CLI staging) come in through [`ConsoleSlot`].
-
 use crate::BoxFut;
 use crate::host::{DockerHosts, SlotDocker};
 use async_trait::async_trait;
@@ -38,15 +19,11 @@ use vm2_slot::json_bridge::from_serde;
 use vm2_slot::kind::ModeOpts;
 use vm2_slot::slot_exec::{SlotExecOpts, slot_exec_cmd, slot_exec_container};
 
-/// `LOGIN_STEP_TIMEOUT_MS`.
 pub const LOGIN_STEP_TIMEOUT: Duration = Duration::from_secs(30);
-/// Upper bound of one auth CLI push, so a stuck node cannot hold the slot's push lock for ever.
-/// As long as the push allows its largest single file.
+/// Upper bound per auth CLI push so a stuck node cannot hold the push lock indefinitely.
 const AUTH_PUSH_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-/// `loginCommitDeadlineMs()` default.
 pub const LOGIN_COMMIT_DEADLINE_MS: u64 = 180_000;
 
-/// `loginCommitDeadlineMs()`: `max(1000, Number(KIN_LOGIN_COMMIT_DEADLINE_MS) || 180000)`.
 pub fn login_commit_deadline_ms(raw: Option<&str>) -> u64 {
     let n = raw
         .and_then(|r| r.trim().parse::<f64>().ok())
@@ -55,41 +32,25 @@ pub fn login_commit_deadline_ms(raw: Option<&str>) -> u64 {
     n.max(1000.0) as u64
 }
 
-/// Slot-layer steps of the terminal that live outside this crate.
 pub trait ConsoleSlot: Send + Sync {
-    /// `getVm(projectRoot, id)`.
     fn get(&self, id: &str) -> Option<Value>;
-    /// `slotHost(vm).native`.
     fn native(&self, _vm: &Value) -> bool {
         false
     }
-    /// `slotHost(vm).execUser(vm)` (local `10000+n:987`, node `runtime.user`, custom KVM guest ids).
     fn exec_user(&self, vm: &Value) -> String;
-    /// `slotHost(vm).bakedKernel` (node slots).
     fn baked_kernel(&self, vm: &Value) -> bool {
         crate::host::node_id(vm).is_some()
     }
-    /// `terminalClaudeBin(vm, { projectRoot })` (`resolveActiveCragClaude(...).bin`).
     fn cli_bin(&self, vm: &Value) -> String;
-    /// `inspectContainer(container)?.running` for a local (non-baked) slot.
     fn local_running<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, bool>;
-    /// `stageBundledAuthClaude(projectRoot, vm)` → `Err((code, message))`.
     fn stage_auth_claude(&self, vm: &Value) -> Result<(), (String, String)>;
-    /// Zero-restart push of the verified CRAG v2 tree onto a remote slot's `/opt/kin-live`
-    /// bind mount when `assert_auth_login_ready` finds the bundled Claude binary missing.
-    /// The caller probes again after [`AuthCragPush::Pushed`].
     fn push_remote_auth_cli<'a>(
         &'a self,
         _vm: &'a Value,
     ) -> BoxFut<'a, ClusterResult<AuthCragPush>> {
         Box::pin(async { Ok(AuthCragPush::Unsupported) })
     }
-    /// `prepareClaudeClientCredentials(slotExec(projectRoot, vm))` → `{ ok, error? }`;
-    /// `Err(())` = it threw.
     fn prepare_client_credentials<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Result<Value, ()>>;
-    /// `importOauth({ vmId, existing, oauth, source, fromNativeLogin: true, loadSource:
-    /// 'native_login', actor })` → `{ ok, error?, official_cc_bootstrap? }`; `Err((code, message))`
-    /// = it threw.
     fn import_oauth<'a>(
         &'a self,
         vm_id: &'a str,
@@ -97,11 +58,9 @@ pub trait ConsoleSlot: Send + Sync {
         oauth: Value,
         actor: &'a str,
     ) -> BoxFut<'a, Result<Value, (Option<String>, String)>>;
-    /// The proxy pool's IPv6 switch (`proxy_pool_config.ipv6_enabled`).
     fn ipv6_enabled(&self) -> bool {
         false
     }
-    /// `Date.now()`.
     fn now_ms(&self) -> i64;
 }
 
@@ -114,7 +73,6 @@ struct Session {
     deadline: Option<Instant>,
 }
 
-/// Node, container and generation of a record: a push for one must not land on another.
 type SlotIdentity = (Option<String>, String, Option<String>);
 
 fn slot_identity(vm: &Value) -> SlotIdentity {
@@ -126,7 +84,6 @@ fn slot_identity(vm: &Value) -> SlotIdentity {
     )
 }
 
-/// The last failed auth CLI push of a slot.
 struct PushFailure {
     slot: SlotIdentity,
     finished: Instant,
@@ -135,7 +92,6 @@ struct PushFailure {
 
 type PushGate = Arc<tokio::sync::Mutex<Option<PushFailure>>>;
 
-/// An error code fit for the operator's screen (codes are ours, but some come from a library).
 fn code_token(code: &str) -> &str {
     let ok = (1..=64).contains(&code.len())
         && code
@@ -144,14 +100,12 @@ fn code_token(code: &str) -> &str {
     if ok { code } else { "unknown" }
 }
 
-/// One line, at most 200 characters.
 fn operator_text(text: &str) -> String {
     vm2_core::errors::sanitize_error_summary(Some(&Value::from(text)), Some(&Value::from(200)))
         .unwrap_or_default()
 }
 
-/// `claude_cli_missing` with what to do about it. Only fixed text goes in: raw errors carry hosts,
-/// users and paths, and stay in the log.
+/// Use fixed hint text only; raw errors carry hosts, users, and paths and must stay in logs.
 fn cli_missing(reason: Option<ClaudeCheckReason>, hint: &str) -> ClaudeCheckError {
     ClaudeCheckError {
         reason,
@@ -167,7 +121,6 @@ fn cli_missing(reason: Option<ClaudeCheckReason>, hint: &str) -> ClaudeCheckErro
 fn push_error(e: &ClusterError) -> ClaudeCheckError {
     let code = code_token(&e.code);
     match e.code.as_str() {
-        // Also raised halfway through a push, when a local package file cannot be read.
         "slot_payload_invalid" | "slot_payload_missing" => cli_missing(
             Some(ClaudeCheckReason::CragPackageInvalid),
             &format!("控制面的 CRAG 包已损坏或未通过校验（{code}），请在 /wrap 重新拉取后重试"),
@@ -184,8 +137,6 @@ fn push_error(e: &ClusterError) -> ClaudeCheckError {
     }
 }
 
-/// The node refused the push: its directory belongs to another generation of the slot, or to one
-/// already retired there (`prepare_remote_dir_script` prints the token on stderr).
 fn is_marker_refusal(message: &str) -> bool {
     message.lines().any(|line| {
         let line = line.trim_start();
@@ -200,8 +151,6 @@ fn slot_changed() -> ClaudeCheckError {
     )
 }
 
-/// A local staging failure. The two "no package" messages name only the package or a file in it;
-/// the others may quote host paths.
 fn stage_error(vm: &Value, code: &str, error: &str) -> ClaudeCheckError {
     tracing::warn!(
         vm = %s(vm, "id"),
@@ -219,15 +168,13 @@ fn stage_error(vm: &Value, code: &str, error: &str) -> ClaudeCheckError {
     ClaudeCheckError::new(code, message)
 }
 
-/// The production slot terminal backend.
 pub struct DockerSlotConsole {
     pub slot: Arc<dyn ConsoleSlot>,
     pub docker: Arc<dyn DockerHosts>,
     pub env: SlotEnv,
-    /// `loginCommitDeadlineMs()` (read once; `KIN_LOGIN_COMMIT_DEADLINE_MS`).
     pub commit_deadline: Duration,
     sessions: Mutex<HashMap<String, Session>>,
-    /// Per-VM single-flight lock for zero-restart remote CRAG auth CLI self-heal pushes.
+    /// Per-VM single-flight lock for remote CRAG auth CLI self-heal pushes.
     auth_push_locks: Mutex<HashMap<String, PushGate>>,
 }
 
@@ -304,7 +251,6 @@ impl DockerSlotConsole {
             && (allowed(false) || allowed(self.slot.ipv6_enabled()))
     }
 
-    /// `capture(args, options)`: `slotExecCmd(vm, args, { user: execUser })` + `execCapture`.
     async fn capture(
         &self,
         sess_docker: &SlotDocker,
@@ -332,7 +278,6 @@ impl DockerSlotConsole {
             .await
     }
 
-    /// `assertAuthLoginReady(projectRoot, vm)`.
     async fn assert_auth_login_ready(&self, vm: &Value) -> Result<String, ClaudeCheckError> {
         let container = slot_exec_container(&Self::js(vm));
         let running = if self.slot.baked_kernel(vm) {
@@ -387,8 +332,6 @@ impl DockerSlotConsole {
         })
     }
 
-    /// Push the auth CLI to a remote slot, one push per slot at a time. `seen` is the record the
-    /// binary was found missing with.
     async fn heal_remote_auth_cli(&self, seen: &Value) -> Result<String, ClaudeCheckError> {
         let id = s(seen, "id");
         let slot = slot_identity(seen);
@@ -480,7 +423,6 @@ impl DockerSlotConsole {
             .unwrap_or(Duration::ZERO)
     }
 
-    /// `Math.max(1, Math.min(LOGIN_STEP_TIMEOUT_MS, remainingMs()))`.
     fn step_timeout(deadline: Option<Instant>) -> Duration {
         LOGIN_STEP_TIMEOUT
             .min(Self::remaining(deadline))
@@ -834,13 +776,9 @@ mod tests {
     use crate::test_docker::start_mock_docker;
     use serde_json::json;
 
-    /// The production `ConsoleSlot` wiring (gateway-bin `VmConsoleSlot`) for the path/user
-    /// resolution: `cli_bin` = `active_crag_claude_bin(.., node_id.is_some(), ..)`,
-    /// `exec_user` = `slothost::exec_user`; node slots stage nothing.
     struct PathSlot {
         vm: Value,
         env: SlotEnv,
-        /// `None`: reading the switch fails the test.
         ipv6: Option<bool>,
     }
 
@@ -914,7 +852,6 @@ mod tests {
                 env: SlotEnv::empty(),
                 ipv6,
             };
-            // The old process variable no longer decides.
             let env = SlotEnv::empty().with("VM2API_IPV6_ENABLED", if ready { "0" } else { "1" });
             let console = DockerSlotConsole::new(Arc::new(slot), docker.docker_hosts(), env);
             let SlotShellCheck::Ok { exit_ready, .. } = console.check_shell("vm-6") else {
@@ -934,7 +871,6 @@ mod tests {
             vm2_slot::slot_agent::new_request_id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        // The guest's read-only EROFS root only has the shared-store claude (no /opt/kin-live).
         let docker = start_mock_docker(&dir.join("docker.sock"), |cmd, _| {
             let ok = cmd.last().map(String::as_str) == Some("/opt/kin/store/claude/current");
             (if ok { 0 } else { 1 }, String::new(), String::new())
@@ -1060,8 +996,6 @@ mod tests {
         push_result: ClusterResult<AuthCragPush>,
         reveal_on_push: bool,
         delay: Duration,
-        /// The record (`None`: deleted) once this many reads were answered. A login reads on
-        /// arrival, once it holds the push gate, and after the push.
         moved: Option<(usize, Option<Value>)>,
         reads: std::sync::atomic::AtomicUsize,
     }
@@ -1195,7 +1129,6 @@ mod tests {
     async fn check_claude_names_the_reason_without_leaking_the_raw_error() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-        // What a node error can carry; none of it may reach the operator's screen.
         let raw = "ssh root@203.0.113.7:2222 SHA256:q9Zfp /root/.vm2api/vms/x\npassword=hunter2 sk-ant-oat01-abcdef";
         let secrets = [
             "root",
@@ -1302,7 +1235,6 @@ mod tests {
                 "刷新",
                 0,
             ),
-            // Moved, rebuilt or deleted while the push ran.
             (
                 Ok(AuthCragPush::Pushed),
                 Some((2, other("node_id", "node-2"))),
@@ -1412,7 +1344,6 @@ mod tests {
         let (a, b, c) = tokio::join!(check(), check(), check());
         assert_eq!(push_calls.load(Ordering::SeqCst), 1);
         assert!(a.is_err() && a == b && b == c, "{a:?} {b:?} {c:?}");
-        // A new attempt is not answered from the old failure.
         assert!(check().await.is_err());
         assert_eq!(push_calls.load(Ordering::SeqCst), 2);
         drop(docker);

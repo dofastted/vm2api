@@ -1,12 +1,3 @@
-//! The pure, row-local part of `AccountQuota.ingestOAuthUsage` (pool/account-quota.mjs:1359-1683)
-//! and crs-usage-probe.mjs, lifted byte for byte out of vm2-dataplane `quota::oauth` so the
-//! control plane (usage probe / panel reset-credit path) does not need vm2-dataplane: the probe
-//! result classifiers (`isOrganizationDisabledUsageResult`, `isFableCreditsRequiredMessage`,
-//! `isFableTransportFailure`, `isFablePlanDenied`, `isInventedFableWindow`,
-//! `isOfficialUsageRateLimited`), `checkResetWindowWrite`, `applyOfficialWindow` with
-//! `statusFromProbeWindow`, and `resetGenerations` / `recordQuotaReset`. Values keep JS semantics
-//! on the account JSON (truthiness, `Number()`, `Date.parse`).
-
 use super::window::*;
 use serde_json::{Map, Value, json};
 use vm2_core::jscompat_local::json::num;
@@ -78,12 +69,10 @@ fn is_obj(v: Option<&Value>) -> bool {
     matches!(v, Some(Value::Object(_)) | Some(Value::Array(_)))
 }
 
-/// `rejected` / `rate_limited` (pool/quota-window.mjs).
 fn is_rejected_str(s: &str) -> bool {
     s == "rejected" || s == "rate_limited"
 }
 
-/// `officialUtilToExtra(v)`: a percent reading (> 1.5) becomes a ratio.
 fn official_util_to_extra(v: Option<&Value>) -> Option<f64> {
     match v {
         None | Some(Value::Null) => None,
@@ -101,7 +90,6 @@ fn official_util_to_extra(v: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// `statusFromUtil(u)`.
 fn status_from_util(u: f64) -> &'static str {
     let r = official_util_to_extra(Some(&num(u))).unwrap_or(0.0);
     let r = if r.is_nan() { 0.0 } else { r };
@@ -114,7 +102,6 @@ fn status_from_util(u: f64) -> &'static str {
     }
 }
 
-/// upstream-error-policy.mjs `isOrganizationDisabledText(text)`.
 pub fn is_organization_disabled_text(text: Option<&Value>) -> bool {
     let blob = match text {
         Some(Value::String(s)) => s.clone(),
@@ -123,7 +110,6 @@ pub fn is_organization_disabled_text(text: Option<&Value>) -> bool {
     !blob.is_empty() && ORG_DISABLED.iter().any(|r| m(r, &blob))
 }
 
-/// `isOrganizationDisabledUsageResult(result)`.
 pub fn is_organization_disabled_usage_result(r: &Value) -> bool {
     if r.get("ok") == Some(&Value::Bool(true)) || truthy(r.get("usage_scope_missing")) {
         return false;
@@ -142,13 +128,11 @@ pub fn is_organization_disabled_usage_result(r: &Value) -> bool {
     is_organization_disabled_text(text.or(Some(&json!(""))))
 }
 
-/// `isFableCreditsRequiredMessage(message)`.
 pub fn is_fable_credits_required_message(msg: Option<&Value>) -> bool {
     let t = s_or_empty(msg);
     !m(&FAST_MODE, &t) && FABLE_CREDITS.iter().any(|r| m(r, &t))
 }
 
-/// `isFableTransportFailure(probe)`.
 pub fn is_fable_transport_failure(probe: &Value) -> bool {
     let empty = json!({});
     let fable = probe
@@ -173,7 +157,6 @@ pub fn is_fable_transport_failure(probe: &Value) -> bool {
     (st == 502.0 || st == 0.0) && m(&TRANSPORT502, &err)
 }
 
-/// crs-usage-probe.mjs `isFablePlanDenied(fb)`.
 pub fn is_fable_plan_denied(fb: &Value) -> bool {
     if !is_obj(Some(fb)) {
         return false;
@@ -200,7 +183,6 @@ fn norm_oi_util(u: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// crs-usage-probe.mjs `isInventedFableWindow(fb, quota)`.
 pub fn is_invented_fable_window(fb: &Value, quota: &Value) -> bool {
     let st = num0(at(Some(fb), "status"));
     if truthy(at(Some(fb), "ok")) {
@@ -221,7 +203,6 @@ pub fn is_invented_fable_window(fb: &Value, quota: &Value) -> bool {
     oi.is_some_and(|o| o >= 1.0) && !truthy(reset)
 }
 
-/// crs-usage-probe.mjs `usageErrorText(probe)`.
 fn usage_error_text(probe: &Value) -> String {
     let raw = first(&[
         probe.get("usage_error"),
@@ -242,7 +223,6 @@ fn usage_error_text(probe: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// crs-usage-probe.mjs `isOfficialUsageRateLimited(probe)`.
 pub fn is_official_usage_rate_limited(probe: &Value) -> bool {
     if !is_obj(Some(probe)) {
         return false;
@@ -256,7 +236,6 @@ pub fn is_official_usage_rate_limited(probe: &Value) -> bool {
     m(&RATE_LIMITED_TEXT, &usage_error_text(probe))
 }
 
-/// `checkResetWindowWrite(acc, key, { resetGenerations, startedAtMs, probedAtMs, allowProbedAtFallback })`.
 #[derive(Clone, Copy, Debug)]
 pub struct WriteCheck {
     pub allowed: bool,
@@ -318,7 +297,6 @@ pub fn check_reset_window_write(
     }
 }
 
-/// `statusFromProbeWindow(utilization, incomingStatus)` (`utilization` is the raw number or null).
 fn status_from_probe_window(raw: Option<f64>, incoming: Option<&Value>) -> Value {
     let raw_v = raw.map(num).unwrap_or(Value::Null);
     let ratio = official_util_to_extra(Some(&raw_v));
@@ -342,7 +320,6 @@ fn status_from_probe_window(raw: Option<f64>, incoming: Option<&Value>) -> Value
     or_null(incoming)
 }
 
-/// `applyOfficialWindow(incoming)`.
 pub fn apply_official_window(inc: &Value) -> Option<Value> {
     let g = |k: &str| at(Some(inc), k);
     if nn(g("utilization")).is_none()
@@ -362,7 +339,6 @@ pub fn apply_official_window(inc: &Value) -> Option<Value> {
     } else {
         json!("allowed")
     };
-    // `Number(x)` NaN is passed as-is to statusFromProbeWindow: ratio null → incoming status.
     let status = if raw.is_some_and(f64::is_nan) {
         let s = or_null(g("status"));
         if truthy(Some(&s)) {
@@ -390,7 +366,6 @@ pub fn apply_official_window(inc: &Value) -> Option<Value> {
     Some(Value::Object(o))
 }
 
-/// `resetGenerations(accountId)` from the row (`reset_boundaries.*.generation`).
 pub fn reset_generations(acc: Option<&Map<String, Value>>) -> Value {
     let b = acc.and_then(|a| at(a.get("unified"), "reset_boundaries"));
     let g = |k: &str| {
@@ -404,7 +379,6 @@ pub fn reset_generations(acc: Option<&Map<String, Value>>) -> Value {
     json!({ "5h": g("5h"), "7d": g("7d"), "7d_oi": g("7d_oi") })
 }
 
-/// `RESET_WINDOW_MAP`.
 fn reset_window_key(w: &str) -> Option<&'static str> {
     match w {
         "five_hour" | "5h" => Some("5h"),
@@ -414,8 +388,6 @@ fn reset_window_key(w: &str) -> Option<&'static str> {
     }
 }
 
-/// `recordQuotaReset(accountId, { cleared, at, operationId, now, replayed })` on `acc` (already
-/// `ensure`d) → `(applied, replayed, windows, saved)`; `saved` = the row must be written.
 pub fn record_quota_reset(
     acc: &mut Map<String, Value>,
     cleared: &[String],
@@ -506,16 +478,9 @@ pub fn record_quota_reset(
     (true, replayed, updated, true)
 }
 
-// --------------------------------------------------- official quota → scheduler admission
-
-/// One admission fact derived from the persisted official windows, mirroring what the panel's
-/// `headerHardBlocked` accepts as a hard block: `status` ∈ {rejected, rate_limited} (or
-/// utilization ≥ 100%) while the reset is still in the future.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct OfficialQuotaWindowFact {
-    /// 0..=100 percent utilization to install (100.0 when only the status says rejected).
     pub used_pct: Option<f32>,
-    /// Reset epoch milliseconds of the window, when present and still in the future.
     pub reset_at_ms: Option<u64>,
 }
 
@@ -525,17 +490,7 @@ impl OfficialQuotaWindowFact {
     }
 }
 
-/// Read one official window (`unified.official.<key>`) of an ingested probe row and decide
-/// whether it is a hard admission block at `now_ms`.
-///
-/// Semantics (kept aligned with `header_hard_blocked` and `apply_official_window`):
-/// * only `status` ∈ {rejected, rate_limited} or utilization ≥ 100% blocks;
-/// * the percent reading wins over a non-blocking `status` (the panel treats a percentage
-///   below 100 as authoritative, so does the scheduler gate);
-/// * a reset already elapsed does not block — the scheduler's `effective_quota_*_pct`
-///   re-evaluates the window at that timestamp anyway;
-/// * a stale window (`reset_elapsed` / `stale` markers written by the ingest path) does not
-///   block.
+/// Percent reading wins over non-blocking status; elapsed or stale windows do not block.
 fn official_window_fact(
     unified: Option<&Value>,
     key: &str,
@@ -569,7 +524,6 @@ fn official_window_fact(
     let reset_ms = parse_reset_ms(at(Some(off), "reset"));
     if reset_ms.is_finite() {
         if reset_ms <= now_ms as f64 {
-            // Reset elapsed: the window will read empty again at its own boundary.
             return None;
         }
         fact.reset_at_ms = Some(reset_ms as u64);
@@ -577,11 +531,6 @@ fn official_window_fact(
     Some(fact)
 }
 
-/// The admission-relevant facts of a persisted `unified` snapshot: a hard block is surfaced
-/// only when no *newer* passive `unified.headers` reading of the same window exists. Real
-/// traffic samples (`quota_observed_at.headers.<key>`) reflect live requests and keep winning
-/// over an older official probe; the probe itself refreshes
-/// `quota_observed_at.official.<key>`, so a fresh rejected probe wins over an older header.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct OfficialQuotaAdmission {
     pub util_5h_pct: Option<f32>,
@@ -590,14 +539,6 @@ pub struct OfficialQuotaAdmission {
     pub reset_7d_at_ms: Option<u64>,
 }
 
-/// Derive the scheduler admission facts from an ingested account `unified` snapshot.
-///
-/// A window surfaces when the official probe reads a hard block (≥100% / rejected) and no
-/// newer traffic header sample exists for it; the *same probe* also surfaces the recovery:
-/// once a later probe reads the window healthy again (or its reset elapsed), the fresh
-/// non-blocking utilization replaces the stale 100% in the scheduler. Callers feed the
-/// result to the scheduler as a `DataPlane` telemetry update so the existing quota gates
-/// (`anthropic_quota_gate`) exclude the node until its reset timestamp.
 pub fn official_quota_admission(
     unified: Option<&Value>,
     now_ms: u64,
@@ -611,8 +552,7 @@ pub fn official_quota_admission(
         let observed = at(unified, "quota_observed_at");
         let official_at = parse_timestamp_ms(at(at(observed, "official"), key));
         let header_at = parse_timestamp_ms(at(at(observed, "headers"), key));
-        // A newer traffic header sample is fresher evidence than the official probe: the
-        // window is owned by passive headers, the probe must not touch it.
+        // Newer traffic header sample owns the window; the official probe must not override it.
         if header_at.is_some_and(|h| official_at.is_none_or(|o| h > o)) {
             continue;
         }
@@ -622,9 +562,7 @@ pub fn official_quota_admission(
                 *reset = fact.reset_at_ms;
                 any = true;
             }
-            // Recovery: the probe previously pushed a fact for this window and now reads it
-            // below the line or its reset elapsed. Push the fresh reading (0 once the reset
-            // boundary passed) so the gate reopens instead of waiting the whole window.
+            // Push healthy/zero recovery so the gate reopens instead of waiting out the window.
             _ if official_at.is_some() => {
                 let off = at(at(unified, "official"), key);
                 let reset_ms = parse_reset_ms(at(off, "reset"));
@@ -706,7 +644,6 @@ mod official_admission_tests {
 
     #[test]
     fn fresher_header_traffic_reading_wins_over_stale_rejected_probe() {
-        // The probe said rejected/100%, but a NEWER traffic header sample says 30%.
         let u = json!({
             "official": { "5h": { "utilization": 1.0, "reset": FUTURE_RESET_ISO, "status": "rejected" } },
             "headers": { "5h": { "utilization": 0.30, "reset": FUTURE_RESET_ISO, "status": "allowed" } },
@@ -720,7 +657,6 @@ mod official_admission_tests {
 
     #[test]
     fn older_header_sample_does_not_override_a_fresh_rejected_probe() {
-        // Headers carry an older reading; the newer rejected probe must win.
         let u = json!({
             "official": { "5h": { "utilization": 1.0, "reset": FUTURE_RESET_ISO, "status": "rejected" } },
             "headers": { "5h": { "utilization": 0.30, "reset": FUTURE_RESET_ISO, "status": "allowed" } },
@@ -772,7 +708,6 @@ mod official_admission_tests {
 
     #[test]
     fn recovery_probe_pushes_the_fresh_healthy_reading() {
-        // The probe once said rejected (100% pushed); a later probe now reads 30%.
         let u = json!({
             "official": { "5h": { "utilization": 0.30, "reset": FUTURE_RESET_ISO, "status": "allowed" } },
             "quota_observed_at": { "official": { "5h": "2027-01-15T07:00:00.000Z" } },
@@ -784,7 +719,6 @@ mod official_admission_tests {
 
     #[test]
     fn elapsed_reset_recovery_pushes_zero() {
-        // The probe's window still says 100% but its reset boundary has passed.
         let u = json!({
             "official": { "5h": { "utilization": 1.0, "reset": "2027-01-14T00:00:00.000Z", "status": "rejected" } },
             "quota_observed_at": { "official": { "5h": "2027-01-13T00:00:00.000Z" } },
@@ -796,7 +730,6 @@ mod official_admission_tests {
 
     #[test]
     fn no_official_sample_no_recovery_push() {
-        // Never probed: nothing to recover, nothing to push.
         let u = json!({
             "official": { "5h": { "utilization": 0.30, "reset": FUTURE_RESET_ISO, "status": "allowed" } },
         });

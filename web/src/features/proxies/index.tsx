@@ -5,6 +5,7 @@ import {
   useDeferredValue,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react'
 import { useMutation, useMutationState, useQuery } from '@tanstack/react-query'
@@ -28,7 +29,6 @@ import { PageHeader } from '@/components/page-header'
 import { SectionSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
-import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import { maintenanceQueryOptions } from '@/features/settings/gemini-maintenance'
 import { anthropicFailureText } from './proxy-anthropic'
 import { ProxyBatchBar } from './proxy-batch-bar'
@@ -47,11 +47,12 @@ import { ProxyBulkActions } from './proxy-bulk-actions'
 import { ProxyEditDialog } from './proxy-edit-dialog'
 import {
   geminiNotConfigured,
+  proxiesGeminiInventoryQueryOptions,
   proxyMatchesAccount,
   proxyInGeminiFilter,
   proxyPageGeminiSeats,
 } from './proxy-gemini-seats'
-import { createProxyHover } from './proxy-hover'
+import { bindVmDragCleanup, createProxyHover } from './proxy-hover'
 import { ProxyImpact } from './proxy-impact'
 import { ProxyImportPanel } from './proxy-import-panel'
 import { ProxyList } from './proxy-list'
@@ -108,7 +109,6 @@ function writeRailCollapsed(next: boolean) {
   }
 }
 
-/** 某类单条操作当前在哪些代理上进行中。支持多行同时转圈。 */
 function usePendingIds(mutationKey: readonly string[]): Set<string> {
   const ids = useMutationState({
     filters: { mutationKey, status: 'pending' },
@@ -134,7 +134,6 @@ export function ProxiesPage() {
     ...proxiesQueryOptions(),
     enabled: !!me.data && !tenant,
   })
-  // 测通、测地理、启停、绑定、池设置都是管理员接口。租户不开放代理。
   const canManage = me.data?.role === 'admin'
   const canBatch = canUseProxyBatch(me.data?.role)
   const { list: vms } = useVmIndex()
@@ -146,12 +145,10 @@ export function ProxiesPage() {
   const [query, setQuery] = useState('')
   const [region, setRegion] = useState<ProxyRegionFilter>(REGION_ANY)
   const [railCollapsed, setRailCollapsed] = useState(readRailCollapsed)
-  // 关闭时只收 open，内容保持到滑出动画结束，不会在关的那一刻闪成另一个面板。
   const [drawer, setDrawer] = useState<{
     open: boolean
     kind: 'import' | 'settings'
   }>({ open: false, kind: 'import' })
-  // 池设置改成草稿提交后，关闭抽屉会丢掉未保存的改动，所以要拦一下。
   const [settingsDirty, setSettingsDirty] = useState(false)
   const [discardOpen, setDiscardOpen] = useState(false)
   const [dragVm, setDragVm] = useState('')
@@ -166,16 +163,23 @@ export function ProxiesPage() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [selectAnchor, setSelectAnchor] = useState<string | null>(null)
   const [batchAction, setBatchAction] = useState<ProxyBatchAction | null>(null)
+  const [locateRequest, setLocateRequest] = useState<{
+    id: string
+    seq: number
+  } | null>(null)
   const [manageLoaded, setManageLoaded] = useState(false)
   useEffect(() => {
     if (drawer.open && drawer.kind === 'settings') setManageLoaded(true)
   }, [drawer.open, drawer.kind])
+  useEffect(() => {
+    if (!dragVm) return
+    return bindVmDragCleanup(window, () => setDragVm(''))
+  }, [dragVm])
   const deferredQuery = useDeferredValue(query.trim().toLowerCase())
 
   const list = useMemo(() => px.data?.proxies || [], [px.data?.proxies])
   const tot = px.data?.totals || {}
   const cfg = px.data?.config || {}
-  // 回落序对齐 index.html:7756 的 proxyBindLimit()：totals 先于 config。
   const bindLimit = readPositive(
     tot,
     'bind_limit',
@@ -187,10 +191,11 @@ export function ProxiesPage() {
   const slotsCap = Number(tot.slots_cap ?? total * bindLimit)
   const [geminiFilter, setGeminiFilter] = useState(false)
   const [move, setMove] = useState<{ id: string; vmId: string } | null>(null)
-  const geminiInventory = useQuery({
-    ...geminiInventoryOptions(),
-    enabled: canManage && (cfg.bind_limit != null || batchMode),
-  })
+  const geminiInventory = useQuery(
+    proxiesGeminiInventoryQueryOptions(
+      canManage && (cfg.bind_limit != null || batchMode)
+    )
+  )
   const geminiSeats = useMemo(
     () => proxyPageGeminiSeats(canManage, cfg.bind_limit, geminiInventory.data),
     [canManage, cfg.bind_limit, geminiInventory.data]
@@ -236,8 +241,6 @@ export function ProxiesPage() {
     for (const p of list) for (const id of proxyBoundIds(p)) out.set(id, p)
     return out
   }, [list])
-  // 地区之外的全部筛选；地区栏的计数也按它算，所以单独留一个谓词。
-  // 搜索严格遵循当前选中的筛选档（全部 / 有空位 / 已满 / 健康状态），不再强行藏掉已满、禁用或失效代理。
   const matchesOthers = useCallback(
     (p: VmProxySnap) =>
       (geminiFilterSeats
@@ -460,12 +463,6 @@ export function ProxiesPage() {
     },
     onError: (error: Error) => toast.error(error.message),
   })
-  /**
-   * 取回含账密的 SOCKS5 地址并写入剪贴板。
-   *
-   * URI 只在这个回调里存活，不进 state、不渲染 —— 复制到剪贴板与显示在页面上
-   * 是两个风险级别，后者会进 DOM、DevTools 和截图。见 api-contract.md。
-   */
   const copyUri = useMutation({
     mutationKey: COPY_KEY,
     mutationFn: (id: string) =>
@@ -483,8 +480,6 @@ export function ProxiesPage() {
         await navigator.clipboard.writeText(uri)
         toast.success('已复制 SOCKS5 地址（含账密）')
       } catch {
-        // 剪贴板 API 需要安全上下文（HTTPS 或 localhost），失败要说明白，
-        // 而不是静默什么都没发生。这里也不把 uri 兜底渲染出来。
         toast.error('浏览器拒绝了剪贴板写入，请检查是否在 HTTPS 下访问')
       }
     },
@@ -506,33 +501,78 @@ export function ProxiesPage() {
   const copying = usePendingIds(COPY_KEY)
   const toggling = usePendingIds(TOGGLE_KEY)
 
-  const actions: ProxyRowActions = {
-    onCopy: (id) => copyUri.mutate(id),
-    onEdit: setEditId,
-    onDelete: setDelId,
-    onVmDragChange: setDragVm,
-    ...(canManage
-      ? {
-          onProbe: (id: string) => probeOne.mutate(id),
-          onAnthropicProbe: (id: string) => anthropicOne.mutate(id),
-          onGeo: (id: string) => geoOne.mutate(id),
-          onToggleEnabled: (item: VmProxySnap) => {
-            if (!item.id) return
-            // 禁用会让绑在上面的槽位全部停调度，先确认；启用直接生效。
-            if (item.enabled === false) {
-              setEnabled.mutate({ id: item.id, on: true })
-            } else {
-              setDisableId(item.id)
-            }
-          },
-          onBind: (id: string, vmId: string) =>
-            ownerOf.has(vmId)
-              ? setMove({ id, vmId })
-              : bind.mutate({ id, vmId }),
-          onUnbind: (id: string, vmId: string) => setUnbindTarget({ id, vmId }),
-        }
-      : {}),
+  const probingId = firstOf(probing)
+  const anthropicingId = firstOf(anthropicing)
+  const geoingId = firstOf(geoing)
+  const copyingId = firstOf(copying)
+  const togglingId = firstOf(toggling)
+  const bindingPending = bind.isPending || unbind.isPending
+  const pending = useMemo(
+    () => ({
+      probe: probingId,
+      anthropic: anthropicingId,
+      geo: geoingId,
+      copy: copyingId,
+      toggle: togglingId,
+      binding: bindingPending,
+    }),
+    [probingId, anthropicingId, geoingId, copyingId, togglingId, bindingPending]
+  )
+
+  const actionHandlersRef = useRef({
+    copyUri,
+    probeOne,
+    anthropicOne,
+    geoOne,
+    setEnabled,
+    bind,
+    ownerOf,
+  })
+  actionHandlersRef.current = {
+    copyUri,
+    probeOne,
+    anthropicOne,
+    geoOne,
+    setEnabled,
+    bind,
+    ownerOf,
   }
+
+  const actions: ProxyRowActions = useMemo(
+    () => ({
+      onCopy: (id) => actionHandlersRef.current.copyUri.mutate(id),
+      onEdit: setEditId,
+      onDelete: setDelId,
+      onVmDragChange: setDragVm,
+      ...(canManage
+        ? {
+            onProbe: (id: string) =>
+              actionHandlersRef.current.probeOne.mutate(id),
+            onAnthropicProbe: (id: string) =>
+              actionHandlersRef.current.anthropicOne.mutate(id),
+            onGeo: (id: string) => actionHandlersRef.current.geoOne.mutate(id),
+            onToggleEnabled: (item: VmProxySnap) => {
+              if (!item.id) return
+              if (item.enabled === false) {
+                actionHandlersRef.current.setEnabled.mutate({
+                  id: item.id,
+                  on: true,
+                })
+              } else {
+                setDisableId(item.id)
+              }
+            },
+            onBind: (id: string, vmId: string) =>
+              actionHandlersRef.current.ownerOf.has(vmId)
+                ? setMove({ id, vmId })
+                : actionHandlersRef.current.bind.mutate({ id, vmId }),
+            onUnbind: (id: string, vmId: string) =>
+              setUnbindTarget({ id, vmId }),
+          }
+        : {}),
+    }),
+    [canManage]
+  )
 
   function changeSortKey(next: ProxySortKey) {
     setSortKey(next)
@@ -544,25 +584,18 @@ export function ProxiesPage() {
     else changeSortKey(key)
   }
 
-  function locate(id: string) {
-    // 目标被筛掉时先放开筛选，否则「点列定位」会落空。
-    const target = list.find((p) => p.id === id)
-    if (target && !rows.some((p) => p.id === id)) {
+  const locateStateRef = useRef({ list, visibleIdSet })
+  locateStateRef.current = { list, visibleIdSet }
+  const locate = useCallback((id: string) => {
+    const { list: allList, visibleIdSet: visibleIds } = locateStateRef.current
+    const target = allList.find((p) => p.id === id)
+    if (target && !visibleIds.has(id)) {
       setFilter('all')
       setQuery('')
       setRegion(REGION_ANY)
     }
-    requestAnimationFrame(() => {
-      const el = document.getElementById(`proxy-row-${id}`)
-      if (!el) return
-      const reduce = window.matchMedia('(prefers-reduced-motion: reduce)')
-      el.scrollIntoView({
-        block: 'center',
-        behavior: reduce.matches ? 'auto' : 'smooth',
-      })
-      hover.set(id)
-    })
-  }
+    setLocateRequest((prev) => ({ id, seq: (prev?.seq ?? 0) + 1 }))
+  }, [])
 
   if (tenant) {
     return (
@@ -691,15 +724,9 @@ export function ProxiesPage() {
               }
               hover={hover}
               dragVm={dragVm}
-              pending={{
-                probe: firstOf(probing),
-                anthropic: firstOf(anthropicing),
-                geo: firstOf(geoing),
-                copy: firstOf(copying),
-                toggle: firstOf(toggling),
-                binding: bind.isPending || unbind.isPending,
-              }}
+              pending={pending}
               actions={actions}
+              locateRequest={locateRequest}
               toolbarAction={
                 canBatch ? (
                   <Button
@@ -772,7 +799,6 @@ export function ProxiesPage() {
         open={drawer.open}
         onOpenChange={(open) => {
           if (open) return
-          // 池设置是草稿提交：有未保存的改动就先问一句，别让滑出动画把改动带走。
           if (drawer.kind === 'settings' && settingsDirty) {
             setDiscardOpen(true)
             return
@@ -782,8 +808,6 @@ export function ProxiesPage() {
       >
         <SheetContent
           side='right'
-          // 窄屏不再糊满整屏：留出可见的遮罩边，让「这是一层浮层」看得出来。
-          // p-0 + flex 把滚动交给内容区，底部确认栏才能常驻可见。
           className='flex w-[88vw] max-w-[360px] flex-col gap-0 p-0 sm:max-w-[420px]'
         >
           <SheetHeader className='border-b'>

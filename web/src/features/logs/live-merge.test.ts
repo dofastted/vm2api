@@ -319,7 +319,6 @@ describe('applyLiveLogBatch', () => {
       _live: { phase: 'streaming' },
     })
 
-    // Existing settled row in cache must not be overwritten by late in-flight frame
     const prev = makeCache([
       { logs: [settled], nextCursor: null, hasMore: false },
     ])
@@ -328,7 +327,6 @@ describe('applyLiveLogBatch', () => {
     expect(afterLateStart.data?.pages[0].logs[0].inFlight).toBe(false)
     expect(afterLateStart.data?.pages[0].logs[0].statusCode).toBe(200)
 
-    // Same batch containing settled frame followed by stale start frame keeps settled
     const empty = makeCache([{ logs: [], nextCursor: null, hasMore: false }])
     const sameBatch = applyLiveLogBatchWithMeta(empty, [settled, staleStart])
     expect(sameBatch.data?.pages[0].logs).toHaveLength(1)
@@ -366,7 +364,6 @@ describe('applyLiveLogBatch', () => {
       },
     ])
 
-    // First in-flight row completes -> remaining inFlightB MUST stay at index 0 ahead of completedA
     const completedA = makeRow({
       id: 'log_a',
       requestId: 'req_a',
@@ -384,7 +381,6 @@ describe('applyLiveLogBatch', () => {
     expect(step1.enteredKeys).toEqual([])
     expect(step1.settledKeys).toEqual([{ key: 'req:req_a', kind: 'settle' }])
 
-    // Binary insert after settling still respects descending settled order
     const mid = makeRow({
       id: 'log_mid',
       requestId: 'req_mid',
@@ -411,7 +407,6 @@ describe('applyLiveLogBatch', () => {
       createdAt: '2026-12-19T10:00:10.000Z',
     })
 
-    // Non-empty single page with hasMore=false must keep older row
     const noMorePrev = makeCache([
       { logs: [rNew], nextCursor: null, hasMore: false },
     ])
@@ -421,7 +416,6 @@ describe('applyLiveLogBatch', () => {
       'req_old',
     ])
 
-    // Empty page receiving [newer, older] in one batch must keep both rows
     const emptyPrev = makeCache([
       { logs: [], nextCursor: null, hasMore: false },
     ])
@@ -431,8 +425,6 @@ describe('applyLiveLogBatch', () => {
       'req_old',
     ])
 
-    // Row between lastSettled and nextCursor (not fetchable via nextCursor) is kept;
-    // row strictly older than nextCursor is still discarded.
     const rBetween = makeRow({
       id: 'log_between',
       requestId: 'req_between',
@@ -491,7 +483,6 @@ describe('applyLiveLogBatch', () => {
   })
 
   it('partitions a time-first page 0 snapshot into in-flight DESC then settled DESC when SSE rows interleave (P1-1)', () => {
-    // Backend returns page 0 sorted time-first: settled and in-flight interleaved
     const settledT10 = makeRow({
       id: 'log_10',
       requestId: 'req_10',
@@ -538,7 +529,6 @@ describe('applyLiveLogBatch', () => {
       },
     ])
 
-    // SSE delivers a new in-flight at T09, a new settled at T07, and an update to inFlightT04
     const inFlightT09 = makeRow({
       id: 'live_09',
       requestId: 'req_09',
@@ -577,7 +567,6 @@ describe('applyLiveLogBatch', () => {
       'req_06',
       'req_02',
     ])
-    // All in-flight rows strictly precede all settled rows
     expect(step1.pages[0].logs.map((r) => Boolean(r.inFlight))).toEqual([
       true,
       true,
@@ -614,12 +603,10 @@ describe('applyLiveLogBatch', () => {
     const next = applyLiveLogBatch(prev, [], { removeKeys: ['req_muted'] })!
     expect(next.pages[0].logs.map((r) => r.requestId)).toEqual(['req_keep'])
 
-    // Removing a non-existent key returns the exact same reference
     expect(applyLiveLogBatch(next, [], { removeKeys: ['req_missing'] })).toBe(
       next
     )
 
-    // removeInFlightLogRows clears all in-flight rows on page 0 while keeping settled rows intact
     const cleared = removeInFlightLogRows(prev)!
     expect(cleared.pages[0].logs.map((r) => r.requestId)).toEqual(['req_keep'])
     expect(removeInFlightLogRows(cleared)).toBe(cleared)

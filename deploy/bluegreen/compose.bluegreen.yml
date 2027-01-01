@@ -1,23 +1,16 @@
-# 蓝绿：叠在 docker-compose.yml（+ docker-compose.override.yml）之后，由 bg-deploy.sh 带上。
 # BG_COLOR / BG_PORT / BG_DRAIN_MS 由脚本导出；不要直接 docker compose up 这个文件。
 services:
   vm2api:
     container_name: ${BG_NAME:-vm2api}-${BG_COLOR:?run deploy/bluegreen/bg-deploy.sh}
-    # 旧实例在后台排空，宽限要比排空长
     stop_grace_period: 3700s
     environment:
       PORT: "${BG_PORT}"
-      # kin-gateway 内嵌 Node 按颜色隔离 loopback 端口（由 bg-deploy.sh 安全计算，防止 5 位端口 u16 溢出及冲突）
       KIN_NODE_INTERNAL_PORT: "${BG_NODE_INTERNAL_PORT:?run deploy/bluegreen/bg-deploy.sh}"
       VM2API_CONTAINER_NAME: ${BG_NAME:-vm2api}-${BG_COLOR}
       KIN_BG_COLOR: "${BG_COLOR}"
       KIN_SHUTDOWN_DRAIN_TIMEOUT_MS: "${BG_DRAIN_MS:-3600000}"
       KIN_STANDBY: "1"
       KIN_STANDBY_ACTIVE_FILE: /opt/vm2api/data/run/bg-active-${BG_COLOR}
-      # 按颜色隔离调度器的 token 文件。KIN_SCHEDULER_SOCK、KIN_SCHEDULER_CAP_FILE 当前版本不读，
-      # 只给回滚到仍在 Unix socket 上监听的旧镜像用，避免两个颜色抢同一个路径。
-      # KIN_API_KERNEL_BIN、KIN_SCHEDULER_BIN 只给回滚到带 Node 的旧镜像用：旧镜像的 standby 不同步 bin/，
-      # 而当前版本已从 bin/ 删掉这两个文件，所以要指向旧镜像自己带的那份。
       KIN_SCHEDULER_SOCK: /opt/vm2api/data/run/scheduler-${BG_COLOR}.sock
       KIN_SCHEDULER_TOKEN_FILE: /opt/vm2api/data/run/scheduler-${BG_COLOR}.token
       KIN_SCHEDULER_CAP_FILE: /opt/vm2api/data/run/scheduler-${BG_COLOR}.cap.json

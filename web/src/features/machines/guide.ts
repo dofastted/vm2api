@@ -12,18 +12,15 @@ import {
 import { at, imageName, LOOPBACK, parsePorts, webUrl } from './ports'
 import type { MachineJob, MachineKind } from './queries'
 
-/** 「怎么用」的一步。`copy` 是能直接复制走的命令或地址。 */
 export type GuideStep = {
   icon: 'web' | 'plug' | 'terminal' | 'file' | 'user' | 'off'
   title: string
   text?: string
   copy?: string
-  /** 刚建好时先不说，详情里才有。 */
   later?: boolean
 }
 
 export type Guide = {
-  /** KVM 还不能登录：正在启动、超过 5 分钟没响应、还没读到。 */
   waiting: 'boot' | 'stuck' | 'unread' | null
   steps: GuideStep[]
   help: { q: string; a: string }[]
@@ -89,7 +86,6 @@ export function guideOf({ machine: m, host, usage }: Row): Guide {
     })
   }
   if (!kvm) {
-    // 没读到配置时 ports 是 null，不能说成没开端口。
     if (m.ports?.length === 0) {
       steps.push({
         icon: 'off',
@@ -128,7 +124,6 @@ export function guideOf({ machine: m, host, usage }: Row): Guide {
 
 export type Part = 'logs' | 'size' | 'info'
 
-/** 一台机器有没有问题、先做什么。没有问题为 null。 */
 export type Advice = {
   level: 'bad' | 'caution'
   text: string
@@ -194,11 +189,9 @@ export function adviceOf({ machine: m, job, usage }: Row): Advice | null {
   return null
 }
 
-/** 刚建的一台现在怎么样。任务做成后会消失，靠同一个 id 在列表里找到建好的机器。 */
 export type Phase =
   | { at: 'running' | 'failed'; job: MachineJob }
   | { at: 'ready'; row: Row; notice: MachineJob | null }
-  /** 已经归列表管了：关机了、没建完，或者没清理掉。 */
   | { at: 'listed' }
   | { at: 'missing' }
 
@@ -216,10 +209,6 @@ export function phaseOf(id: string, jobs: MachineJob[], rows: Row[]): Phase {
     : { at: 'listed' }
 }
 
-/**
- * 创建失败后先改哪里。后端只给一句话，没有错误码：只认得它现在会说的这几句，
- * 别的返回 null，由页面原样显示后端的话，不猜原因。
- */
 export function fixOf(
   error: string
 ): { text: string; field?: 'port' | 'image' | 'name' } | null {
@@ -240,7 +229,6 @@ export function fixOf(
   return null
 }
 
-/** 不能建 KVM 时怎么办；不认得的原因为 null。 */
 export function kvmFix(reason: string): string | null {
   if (reason.startsWith('KVM 虚拟机只支持 amd64 宿主机')) {
     return '这是处理器决定的，改不了。换一台 x86 的宿主机，或者改建 Docker 机器。'
@@ -251,7 +239,6 @@ export function kvmFix(reason: string): string | null {
   return null
 }
 
-/** 创建分几段，每段对应后端会说的步骤（按开头认）。 */
 const STAGES: Record<MachineKind, [string, RegExp][]> = {
   docker: [
     ['准备镜像', /^(准备中$|准备镜像 )/],
@@ -269,7 +256,6 @@ const STAGES: Record<MachineKind, [string, RegExp][]> = {
   ],
 }
 
-/** 走到哪一段；不认得这一步时为 null，页面只显示后端的原话。 */
 export function stageOf(kind: MachineKind, step: string) {
   const now = STAGES[kind].findIndex(([, seen]) => seen.test(step))
   if (now < 0) return null

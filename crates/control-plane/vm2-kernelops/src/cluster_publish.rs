@@ -1,9 +1,3 @@
-//! The production [`crate::subhost::ClusterPublisher`]: `publishClusterSubscription(projectRoot,
-//! vm, null, { force })` (cluster/crag-subscription-files.mjs:44) = vm2-cluster's
-//! `crag_publish::Publications::publish` over the node's SSH session, with the files from
-//! `readCragClusterSubscription` (vm/crag-license.mjs:999: only a non-KVM node slot; vm2-crag
-//! `FsLicense::read_subscription_files`).
-
 use crate::remote_grant::NodeSessions;
 use serde_json::Value;
 use std::sync::Arc;
@@ -12,7 +6,6 @@ use vm2_cluster::remote_fs::{NameRng, OsRng};
 use vm2_crag::CragResult;
 use vm2_crag::subscription::BoxFut;
 
-/// `readCragClusterSubscription(projectRoot, vm)`.
 pub trait ClusterFiles: Send + Sync {
     fn files(&self, vm: &Value) -> CragResult<Option<Value>>;
 }

@@ -29,7 +29,6 @@ function TestBody({ vm }: { vm: Vm }) {
   )
 }
 
-/** 连通性测试：向当前实例发一条真实测试对话，验证凭证、代理与内核整条链路。 */
 export function VmTestDialog({
   vm,
   onOpenChange,

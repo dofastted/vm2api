@@ -1,6 +1,7 @@
 import type { VmProxySnap } from '@/types/panel-vm'
 import {
   type GeminiSeats,
+  geminiInventoryOptions,
   geminiSeats,
   geminiSeatsOf,
 } from '@/features/import/gemini-operations'
@@ -11,6 +12,14 @@ import {
   proxyIsLocal,
   proxyMatchesQuery,
 } from './proxy-sort'
+
+export function proxiesGeminiInventoryQueryOptions(enabled: boolean) {
+  return {
+    ...geminiInventoryOptions(),
+    enabled,
+    refetchInterval: false as const,
+  }
+}
 
 export function proxyPageGeminiSeats(
   canManage: boolean,

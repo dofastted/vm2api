@@ -1,16 +1,3 @@
-//! The health probe monitor (admin/health-probe.mjs `createHealthProbeMonitor`) and the pieces it
-//! needs: `normalizeHealthProbeConfig`, `canonicalHealthModelKey`, target selection
-//! (`selectHealthProbeTargets(ForModel)`, `slotAllowsModel`), probe-model resolution, the per-model
-//! snapshot map with its views (`getSnapshot(s)`), and `decide` (the cache / fail-closed decision
-//! the data plane asks before scheduling; the inbound shape match is gateway-proto's port).
-//!
-//! Real probes go through [`HealthWorld::run_chat`] — in vm2d, the in-process data plane entry with
-//! the master key, `x-kin-vm` pin and `x-kin-health-real: 1` (Node `runVmTestChat` loopback). They
-//! are strictly serial across models, slots and platforms (`enqueueSerial`). Google keeps Node's
-//! bookkeeping (catalog, snapshots); its probe request is a [`HealthWorld`] call owned by G7.
-//! OpenAI / Codex is scheduled and probed alongside Anthropic (`health-probe:openai`), using
-//! [`HealthWorld::gpt_models`] for `all_models: true` expansion and [`HealthWorld::run_chat`].
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -36,7 +23,6 @@ const DEFAULT_PROMPT: &str = "hello";
 const DEFAULT_MAX_TOKENS: f64 = 64.0;
 const DEFAULT_TIMEOUT_MS: f64 = 60_000.0;
 
-/// `normalizeHealthPlatform(raw, fallback)`.
 pub fn normalize_platform(raw: &str) -> &'static str {
     match trim(raw).to_lowercase().as_str() {
         "anthropic" | "claude" => "anthropic",
@@ -50,14 +36,12 @@ fn utf16_prefix(s: &str, n: usize) -> String {
     vm2_core::jscompat_local::utf16_prefix(s, n).to_owned()
 }
 
-/// `String(x ?? fb).trim().slice(0, n) || fb`.
 fn text_or(v: Option<&Value>, fb: &str, n: usize) -> String {
     let s = if present(v) { string(v) } else { fb.to_owned() };
     let t = utf16_prefix(trim(&s), n);
     if t.is_empty() { fb.to_owned() } else { t }
 }
 
-/// `String(x || '')`.
 fn str_or_empty(v: Option<&Value>) -> String {
     if truthy(v) { string(v) } else { String::new() }
 }
@@ -84,7 +68,6 @@ fn bare_model_id(raw: &str) -> String {
         .to_owned()
 }
 
-/// `canonicalizeDottedClaudeId(raw)`: `digit.digit` → `digit-digit` in a `claude-` id.
 fn canonicalize_dotted_claude_id(s: &str) -> String {
     if !s.to_lowercase().starts_with("claude-") {
         return s.to_owned();
@@ -108,12 +91,10 @@ fn canonicalize_dotted_claude_id(s: &str) -> String {
     out
 }
 
-/// `stripClaudeCode1mSuffix` (one `[1m]`, case-insensitive).
 fn strip_1m(s: &str) -> &str {
     vm2_sched_helpers::dataplane::model_policy::strip_claude_code_1m_suffix(s)
 }
 
-/// The cleaned / base ids of `parseAntigravityModelSpec` (gemini/model-catalog.mjs:346).
 fn antigravity_spec(raw_id: &str) -> (String, String) {
     let raw = trim(raw_id);
     if raw.is_empty() {
@@ -128,7 +109,6 @@ fn antigravity_spec(raw_id: &str) -> (String, String) {
     if work.to_lowercase().ends_with("[1m]") {
         work.truncate(work.len() - 4);
     }
-    // canonicalizeAntigravityClaudeSlug
     {
         let s = trim(&work).to_owned();
         let has_ag = s.to_lowercase().starts_with("ag-");
@@ -140,7 +120,6 @@ fn antigravity_spec(raw_id: &str) -> (String, String) {
             s
         };
     }
-    // PAREN_EFFORT_RE = /\(([^()]+)\)$/
     if work.ends_with(')') {
         if let Some(open) = work.rfind('(') {
             let inner = &work[open + 1..work.len() - 1];
@@ -215,7 +194,6 @@ fn canonicalize_dotted_claude_id_any(core: &str) -> String {
     out
 }
 
-/// `canonicalHealthModelKey(platform, rawModel)`.
 pub fn canonical_key(policy: &ModelPolicy, platform: &str, raw_model: &str) -> String {
     let p = normalize_platform(platform);
     let raw = trim(raw_model);
@@ -233,7 +211,6 @@ pub fn canonical_key(policy: &ModelPolicy, platform: &str, raw_model: &str) -> S
         return trim(&k).to_lowercase();
     }
     if p == "openai" {
-        // resolveGptFastAlias: no GPT policy here (platform dropped) → plain bare id.
         return bare_model_id(raw).to_lowercase();
     }
     let bare = canonicalize_dotted_claude_id(strip_1m(&bare_model_id(raw)));
@@ -262,7 +239,6 @@ fn strip_google_prefix(raw: &str) -> &str {
     raw
 }
 
-/// `googleBaseModelKey(rawModel)`.
 pub fn google_base_key(raw_model: &str) -> String {
     let raw = trim(raw_model);
     if raw.is_empty() {
@@ -280,7 +256,6 @@ pub fn google_base_key(raw_model: &str) -> String {
     trim(&k).to_lowercase()
 }
 
-/// `normalizeModelList(input, platform)`.
 fn model_list(policy: &ModelPolicy, input: Option<&Value>, platform: Option<&str>) -> Vec<String> {
     let items: Vec<String> = match input {
         Some(Value::String(s)) => s.split([',', '，', '\n']).map(str::to_owned).collect(),
@@ -392,7 +367,6 @@ fn n(x: f64) -> Value {
     crate::js::num(x)
 }
 
-/// `normalizeHealthProbeConfig(raw)`.
 pub fn normalize_config(policy: &ModelPolicy, raw: Option<&Value>) -> Value {
     let mut cfg = normalize_base_config(policy, raw);
     let normalized = vm2_panel::routing::config::normalize_health_probe(raw);
@@ -466,7 +440,6 @@ fn normalize_base_config(policy: &ModelPolicy, raw: Option<&Value>) -> Value {
         Vec::new()
     };
 
-    // anthropic
     let a = obj(g("anthropic")).filter(|v| !v.is_null());
     let ag = |k: &str| a.and_then(|s| s.get(k));
     let a_interval = clamp_int(
@@ -516,7 +489,6 @@ fn normalize_base_config(policy: &ModelPolicy, raw: Option<&Value>) -> Value {
         "vm_ids": a_vm_ids,
     });
 
-    // openai
     let o = obj(g("openai")).filter(|v| !v.is_null());
     let og = |k: &str| o.and_then(|s| s.get(k));
     let o_models = platform_models(
@@ -562,7 +534,6 @@ fn normalize_base_config(policy: &ModelPolicy, raw: Option<&Value>) -> Value {
         "vm_ids": if has_own(o, "vm_ids") { vm_ids(og("vm_ids")) } else { legacy_vm_ids.clone() },
     });
 
-    // google
     let gs = obj(g("google")).filter(|v| !v.is_null());
     let gsg = |k: &str| gs.and_then(|s| s.get(k));
     let g_interval = clamp_int(
@@ -662,7 +633,6 @@ fn normalize_base_config(policy: &ModelPolicy, raw: Option<&Value>) -> Value {
     })
 }
 
-/// `platformConfigOf(cfg, platform)`.
 fn platform_cfg<'a>(cfg: &'a Value, p: &str) -> &'a Value {
     match cfg.get(p) {
         Some(v @ Value::Object(_)) => v,
@@ -671,7 +641,6 @@ fn platform_cfg<'a>(cfg: &'a Value, p: &str) -> &'a Value {
     }
 }
 
-/// `cacheTtlSec(cfg, platform)`.
 pub fn cache_ttl_sec(cfg: &Value, p: &str) -> f64 {
     let direct = number(platform_cfg(cfg, p).get("cache_ttl_sec"));
     if direct.is_finite() && direct > 0.0 {
@@ -693,8 +662,6 @@ pub fn cache_ttl_sec(cfg: &Value, p: &str) -> f64 {
     }
     900.0
 }
-
-// ---- target selection ------------------------------------------------------------------------
 
 const HARD_UNAVAILABLE: [&str; 4] = ["stopped", "dead", "error", "disabled"];
 
@@ -724,7 +691,6 @@ fn auth_park(s: &str) -> bool {
     .any(|p| l.contains(p))
 }
 
-/// `isHealthProbeTarget(vm, now)` (supports both Claude and Codex/OpenAI slots).
 fn is_target(vm: &Value, now: f64) -> bool {
     use vm2_panel::handlers::slots::summary::{
         active_hours_of, evaluate_active_hours, has_access_presence, has_refresh_presence,
@@ -804,7 +770,6 @@ fn vm_platform(vm: &Value) -> &'static str {
     }
 }
 
-/// `selectHealthProbeTargets(vms, cfg, now, platform)`.
 pub fn select_targets(vms: &[Value], cfg: &Value, now: f64, platform: Option<&str>) -> Vec<Value> {
     let p = platform.map(normalize_platform);
     let ids = match p {
@@ -836,7 +801,6 @@ pub fn select_targets(vms: &[Value], cfg: &Value, now: f64, platform: Option<&st
         .collect()
 }
 
-/// `slotAllowsModel({ vm, account, model, fableRequiresMax })` for a Claude slot.
 fn slot_allows_model(
     policy: &ModelPolicy,
     vm: &Value,
@@ -871,7 +835,6 @@ fn slot_allows_model(
     if denied.is_finite() && denied > now {
         return false;
     }
-    // vmForModelGate: the summary's `allowed_models` stands in when the policy has none.
     let allowed = match path(Some(vm), &["policy", "allowed_models"]) {
         Some(v) if !v.is_null() => Some(v.clone()),
         _ => vm.get("allowed_models").filter(|v| v.is_array()).cloned(),
@@ -948,7 +911,6 @@ fn slot_allows_model(
     false
 }
 
-/// `selectHealthProbeTargetsForModel(vms, cfg, platform, model, now, { fableRequiresMax })`.
 pub fn select_targets_for_model(
     policy: &ModelPolicy,
     vms: &[Value],
@@ -970,7 +932,6 @@ pub fn select_targets_for_model(
         .collect()
 }
 
-/// `listPlatformCatalogModels('anthropic')` over the model policy.
 pub fn anthropic_catalog(policy: &ModelPolicy) -> Vec<Value> {
     let Some(models) = policy.doc().get("models").and_then(Value::as_object) else {
         return Vec::new();
@@ -1031,8 +992,6 @@ pub fn anthropic_catalog(policy: &ModelPolicy) -> Vec<Value> {
     out
 }
 
-/// `String.prototype.localeCompare` for model ids (ASCII: ICU puts `-` / digits / letters in the
-/// usual dictionary order; ids differ in letters or digits).
 fn js_locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let key = |s: &str| -> Vec<(u8, u8)> {
         s.bytes()
@@ -1052,7 +1011,6 @@ fn js_locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     key(a).cmp(&key(b))
 }
 
-/// `listPlatformCatalogModels('openai')` over `listGptPolicyModels()` (`health-probe.mjs:1541-1567`).
 pub fn openai_catalog(policy: &ModelPolicy, gpt_models: &[Value]) -> Vec<Value> {
     let mut out = Vec::new();
     let mut seen: Vec<String> = Vec::new();
@@ -1101,7 +1059,6 @@ pub fn openai_catalog(policy: &ModelPolicy, gpt_models: &[Value]) -> Vec<Value> 
     out
 }
 
-/// `resolvePlatformProbeModels(platform, cfg, { geminiCatalog, gptModels })`.
 pub fn resolve_probe_models_with_gpt(
     policy: &ModelPolicy,
     platform: &str,
@@ -1121,7 +1078,6 @@ pub fn resolve_probe_models_with_gpt(
                 .iter()
                 .map(|v| string(v.get("id")))
                 .collect(),
-            // Gemini policy catalog expansion is owned by G7.
             _ => Vec::new(),
         };
     }
@@ -1147,7 +1103,6 @@ pub fn resolve_probe_models_with_gpt(
     Vec::new()
 }
 
-/// `resolvePlatformProbeModels(platform, cfg, { geminiCatalog })` (convenience wrapper without GPT catalog).
 pub fn resolve_probe_models(
     policy: &ModelPolicy,
     platform: &str,
@@ -1157,9 +1112,6 @@ pub fn resolve_probe_models(
     resolve_probe_models_with_gpt(policy, platform, cfg, gemini_catalog, &[])
 }
 
-// ---- snapshots -------------------------------------------------------------------------------
-
-/// `isSnapshotValid(snapshot, cfg, now, platform)`.
 pub fn snapshot_valid(snap: Option<&Value>, cfg: &Value, now: f64, p: &str) -> bool {
     let Some(s) = snap else { return false };
     if s.get("ok") != Some(&Value::Bool(true)) || !truthy(s.get("at")) {
@@ -1172,7 +1124,6 @@ pub fn snapshot_valid(snap: Option<&Value>, cfg: &Value, now: f64, p: &str) -> b
     age >= 0.0 && age <= cache_ttl_sec(cfg, p) * 1000.0
 }
 
-/// `hasCachedMessage(snapshot)`.
 pub fn has_cached_message(snap: Option<&Value>) -> bool {
     let id = trim(&str_or_empty(path(snap, &["body", "id"]))).to_owned();
     !id.is_empty() && snap.and_then(|s| s.get("ok")) == Some(&Value::Bool(true))
@@ -1184,7 +1135,6 @@ fn or_null(v: Option<&Value>) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// `viewSnapshot(snapshot, cfg, now, nextAt, platform)`.
 fn view_snapshot(snap: Option<&Value>, cfg: &Value, now: f64, next_at: &Value, p: &str) -> Value {
     let valid = snapshot_valid(snap, cfg, now, p);
     let g = |k: &str| snap.and_then(|s| s.get(k));
@@ -1224,7 +1174,6 @@ fn view_snapshot(snap: Option<&Value>, cfg: &Value, now: f64, next_at: &Value, p
     })
 }
 
-/// `sanitizeCachedMessage(body, fallback)`.
 fn sanitize_cached_message(body: Option<&Value>, fb: &Value) -> Value {
     let src = body.filter(|b| b.is_object() && !truthy(b.get("error")));
     let sg = |k: &str| src.and_then(|s| s.get(k));
@@ -1268,7 +1217,6 @@ fn sanitize_cached_message(body: Option<&Value>, fb: &Value) -> Value {
 
 #[derive(Default, Clone)]
 struct PlatformState {
-    /// canonical key → snapshot (insertion order kept like a JS Map).
     by_model: Vec<(String, Value)>,
     planned: Vec<String>,
     last_run_at: i64,
@@ -1288,32 +1236,22 @@ impl PlatformState {
     }
 }
 
-/// The world: slot targets and the real probe requests.
 pub trait HealthWorld: Send + Sync {
-    /// `listTargets()` (slot summaries with the account runtime overlay: `_account`,
-    /// `cooldown_until`, `cooldown_reason`).
     fn list_targets(&self) -> Vec<Value>;
-    /// Only an explicit `false` disables the plan gate.
     fn fable_requires_max(&self) -> bool {
         true
     }
-    /// `runChat(vm, real)` → the test-chat result (`Err` = it threw, message).
     fn run_chat<'a>(&'a self, vm: &'a Value, real: &'a Value) -> BoxFut<'a, Result<Value, String>>;
-    /// Whether a Gemini probe is wired (`runGeminiProbe`).
     fn has_gemini(&self) -> bool {
         false
     }
-    /// `listGeminiTargets()` (`None` = not wired).
     fn gemini_catalog(&self) -> BoxFut<'_, Option<Result<Value, String>>> {
         Box::pin(async { None })
     }
-    /// `runGeminiProbe({ model, prompt, timeout_ms })`.
     fn run_gemini<'a>(&'a self, _req: &'a Value) -> BoxFut<'a, Result<Value, String>> {
         Box::pin(async { Err("gemini probe not wired".into()) })
     }
-    /// The model policy (`getModelPolicy()`).
     fn policy(&self) -> Arc<ModelPolicy>;
-    /// `listGptPolicyModels()` for `platform: "openai"` (`all_models: true` expansion).
     fn gpt_models(&self) -> Vec<Value> {
         Vec::new()
     }
@@ -1322,7 +1260,6 @@ pub trait HealthWorld: Send + Sync {
 struct Inner {
     config: Value,
     states: HashMap<&'static str, PlatformState>,
-    /// `setConfig` turned a platform on (fires at once when `run_on_start`).
     kicks: HashMap<&'static str, bool>,
 }
 
@@ -1330,9 +1267,7 @@ pub struct HealthProbeMonitor {
     pub world: Arc<dyn HealthWorld>,
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
     inner: Mutex<Inner>,
-    /// `enqueueSerial`: one real probe at a time across platforms.
     serial: tokio::sync::Mutex<()>,
-    /// Per-platform single flight (`st.inflight`).
     inflight: HashMap<&'static str, tokio::sync::Mutex<()>>,
 }
 
@@ -1370,7 +1305,6 @@ impl HealthProbeMonitor {
         self.inner.lock().config.clone()
     }
 
-    /// `setConfig(next)` (+ `start({ immediatePlatforms })`).
     pub fn set_config(&self, next: Option<&Value>) {
         let policy = self.world.policy();
         let mut g = self.inner.lock();
@@ -1415,7 +1349,6 @@ impl HealthProbeMonitor {
         }
     }
 
-    /// Whether `start()` would arm this platform's timer: `Some(interval_ms)` or `None`.
     pub fn schedule(&self, p: &str) -> Option<i64> {
         let cfg = self.config();
         if cfg[p]["realtime_probe"] == false {
@@ -1431,7 +1364,6 @@ impl HealthProbeMonitor {
         Some((number(pc.get("interval_sec")) * 1000.0) as i64)
     }
 
-    /// One-shot kick of a platform just enabled by `setConfig` (`run_on_start` honored).
     pub fn take_kick(&self, p: &'static str) -> bool {
         let mut g = self.inner.lock();
         let run_on_start = g.config[p]["run_on_start"] != false;
@@ -1499,7 +1431,6 @@ impl HealthProbeMonitor {
         None
     }
 
-    /// `getSnapshot(platform, model)`.
     pub fn snapshot(&self, platform: &str, model: &str) -> Value {
         let p = normalize_platform(platform);
         let policy = self.world.policy();
@@ -1599,7 +1530,6 @@ impl HealthProbeMonitor {
         base
     }
 
-    /// `getSnapshots()`.
     pub fn snapshots(&self) -> Value {
         let a = self.snapshot("anthropic", "");
         let o = self.snapshot("openai", "");
@@ -2059,7 +1989,6 @@ impl HealthProbeMonitor {
         }
     }
 
-    /// `runPlatformProbe(platform, { model, fallbackDefault })` → the platform / model view.
     pub async fn run_platform_probe(
         &self,
         platform: &str,
@@ -2068,7 +1997,6 @@ impl HealthProbeMonitor {
     ) -> Value {
         let p = normalize_platform(platform);
         let single = trim(model).to_owned();
-        // `if (!singleModel && st.inflight) return st.inflight`: a full run joins the running one.
         let _flight = if single.is_empty() {
             match self.inflight[p].try_lock() {
                 Ok(g) => Some(g),
@@ -2100,7 +2028,6 @@ impl HealthProbeMonitor {
         view
     }
 
-    /// `runFleetProbe()`.
     async fn run_fleet(&self) -> Value {
         let cfg = self.config();
         let any = cfg["anthropic"]["enabled"] == true || cfg["openai"]["enabled"] == true;
@@ -2113,7 +2040,6 @@ impl HealthProbeMonitor {
         self.snapshot("anthropic", "")
     }
 
-    /// `runRealProbe({ platform, model })` (the panel's manual probe).
     pub async fn run_real_probe(&self, platform: &str, model: &str) -> Value {
         let raw = trim(platform).to_lowercase();
         let raw = if raw.is_empty() {
@@ -2155,8 +2081,6 @@ impl HealthProbeMonitor {
         }
     }
 
-    /// `decide(headers, body, protocol, { model, officialTraffic })` → `(action, snapshot, via,
-    /// source)`; the shape match is gateway-proto's `is_health_shape`.
     pub fn decide(
         &self,
         headers: &http::HeaderMap,
@@ -2279,14 +2203,12 @@ impl HealthProbeMonitor {
     }
 }
 
-/// What `decide` answers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decision {
     pub action: &'static str,
     pub via: Option<&'static str>,
     pub source: Option<&'static str>,
     pub snapshot: Option<Value>,
-    /// `source: default` built for an explicit pong instruction.
     pub want_pong: bool,
 }
 
@@ -2331,7 +2253,6 @@ fn first_user_text(body: &Value) -> String {
     }
 }
 
-/// `inboundMatchesCacheModels(body, cfg)`.
 fn inbound_matches_cache_models(model: &str, cfg: &Value) -> bool {
     let list = cfg
         .get("cache_models")
@@ -2359,7 +2280,6 @@ fn inbound_matches_cache_models(model: &str, cfg: &Value) -> bool {
     })
 }
 
-/// `healthPlatformOf(body)`.
 pub fn health_platform(model: &str) -> &'static str {
     if gateway_proto::health_probe::is_gemini_series_id(model) {
         return "google";
@@ -2372,8 +2292,6 @@ pub fn health_platform(model: &str) -> &'static str {
     "anthropic"
 }
 
-/// `googleAccountSupportsModel(accounts, model)` without the quota windows (G7 owns Gemini quota):
-/// an account with models serves the model when one of its ids shares the exact or base key.
 fn google_account_supports(accounts: &[Value], model: &str) -> bool {
     if accounts.is_empty() {
         return false;
@@ -2402,7 +2320,6 @@ fn google_account_supports(accounts: &[Value], model: &str) -> bool {
     })
 }
 
-/// The S9 port: scheduled per-platform runs on the monitor's own config.
 impl vm2_slotjobs::misc::HealthProbePort for HealthProbeMonitor {
     fn probe<'a>(&'a self, p: vm2_slotjobs::misc::ProbePlatform) -> BoxFut<'a, ()> {
         Box::pin(async move {
@@ -2442,7 +2359,6 @@ impl vm2_slotjobs::misc::HealthProbePort for HealthProbeMonitor {
     }
 }
 
-/// `isGptSeriesId(id)` (`/^gpt/i` minus the non-chat families).
 fn is_gpt_series_id(id: &str) -> bool {
     let s = trim(id).to_lowercase();
     const SKIP: [&str; 12] = [
@@ -2520,7 +2436,6 @@ mod openai_health_probe_tests {
         let world = Arc::new(MockOpenAiWorld {
             policy: policy.clone(),
             targets: vec![
-                // Valid Codex slot with codex access_token
                 json!({
                     "id": "codex-slot-1",
                     "platform": "openai",
@@ -2529,7 +2444,6 @@ mod openai_health_probe_tests {
                     "schedulable": true,
                     "codex": { "access_token": "tok-1" }
                 }),
-                // Revoked Codex slot must be filtered out by is_target
                 json!({
                     "id": "codex-slot-revoked",
                     "platform": "openai",
@@ -2541,7 +2455,6 @@ mod openai_health_probe_tests {
                         "refresh_error": "oauth_revoked"
                     }
                 }),
-                // Claude slot must not be picked for openai probe
                 json!({
                     "id": "claude-slot-1",
                     "status": "running",
@@ -2568,14 +2481,12 @@ mod openai_health_probe_tests {
         });
         let monitor = HealthProbeMonitor::new(world, Some(&cfg), Arc::new(|| 1_700_000_000_000));
 
-        // 1. Scheduling is enabled for OpenAI both directly and via HealthProbePort
         assert_eq!(monitor.schedule("openai"), Some(180_000));
         assert_eq!(
             HealthProbePort::schedule(monitor.as_ref(), ProbePlatform::OpenAi),
             Some(Some(180_000))
         );
 
-        // 2. all_models=true expands enabled GPT catalog models
         let norm_cfg = monitor.config();
         let expanded = resolve_probe_models_with_gpt(
             &policy,
@@ -2586,7 +2497,6 @@ mod openai_health_probe_tests {
         );
         assert_eq!(expanded, vec!["gpt-5.4", "gpt-5.4-mini"]);
 
-        // 3. Real probe runs against codex-slot-1 and populates openai snapshot view
         let snap = monitor.run_real_probe("openai", "").await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(snap["platform"], "openai");

@@ -8,7 +8,6 @@ import { testModelsQueryOptions } from '@/features/vm/queries'
 import type { TestChatResult } from '@/features/vm/test-chat-types'
 import { useVmPerms } from '@/features/vm/vm-perms'
 
-/** 详情页测试 Tab 与列表弹窗共用：模型列表、参数、发送与结果。 */
 export function useVmTestChat(vm: Vm, enabled = true) {
   const id = vm.id
   const qc = useQueryClient()
@@ -93,8 +92,6 @@ export function useVmTestChat(vm: Vm, enabled = true) {
       ),
     onSuccess: (data) => {
       setResult(data)
-      // 外层 envelope 的 ok 恒为 true（业务成败在剥壳后的 data.ok），
-      // 所以失败也会走到这里 —— 不能只 toast.success。
       if (data?.ok) {
         toast.success(`测试成功 · ${data.duration_ms ?? 0}ms`)
       } else {

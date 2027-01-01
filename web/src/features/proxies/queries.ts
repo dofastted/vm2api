@@ -14,7 +14,6 @@ export function proxiesQueryOptions() {
   })
 }
 
-/** 代理池写操作后同时刷新池与槽位：绑定关系两边都展示。 */
 export function useRefreshProxies() {
   const qc = useQueryClient()
   return () =>

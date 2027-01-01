@@ -117,7 +117,6 @@ export function Resize({
 
 function Facts({ row: { machine: m, host } }: { row: Row }) {
   const kvm = m.kind === 'kvm'
-  // 配置没读到时，空值不能说成「没有」。
   const read = (text: string) => (m.inspected ? text : '读不到')
   const facts: [string, string][] = [
     [kvm ? '系统' : '镜像', sourceOf(m)],
@@ -155,7 +154,6 @@ function Facts({ row: { machine: m, host } }: { row: Row }) {
   )
 }
 
-/** 一台机器的全部信息和操作，居中弹出：左边怎么用和几段能展开的内容，右边用量和操作。 */
 export function DetailDialog({
   row,
   part,
@@ -166,7 +164,6 @@ export function DetailDialog({
   onDismiss,
 }: {
   row: Row
-  /** 打开时直接展开的那一段。 */
   part?: Part
   onClose: () => void
   onPower: (action: 'start' | 'stop' | 'restart') => void
@@ -182,7 +179,6 @@ export function DetailDialog({
   const show = part ?? (adviceOf(row)?.go === 'logs' ? 'logs' : undefined)
   const target = useRef<HTMLDivElement>(null)
   useEffect(() => {
-    // 从「看日志」「改大小」点进来的，直接滚到那一段。
     target.current?.scrollIntoView({ block: 'nearest' })
   }, [])
   return (
@@ -190,7 +186,6 @@ export function DetailDialog({
       <DialogContent
         className='machines outline-none sm:max-w-4xl'
         onOpenAutoFocus={(e) => {
-          // 默认会停在「重启」上，误按回车就弹确认；停在弹窗本身。
           e.preventDefault()
           ;(e.currentTarget as HTMLElement).focus()
         }}

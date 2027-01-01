@@ -34,7 +34,6 @@ export function SupplierTagDialog({
   const [supplierName, setSupplierName] = useState('')
   const [supplierEmail, setSupplierEmail] = useState('')
   const [supplierTier, setSupplierTier] = useState('')
-  // 表单以打开时看到的标记为准，轮询刷新不覆盖草稿；提交前再和最新标记比对。
   const latest = JSON.stringify(existing ?? vm?.owner_user_id ?? null)
   const seen = useRef(latest)
   const vmId = vm?.id
@@ -74,7 +73,6 @@ export function SupplierTagDialog({
 
   if (!vm) return null
 
-  // 别处改过标记时先不提交：说明现状，用户核对后再点一次才执行。
   const changedSinceSeen = () => {
     if (seen.current === latest) return false
     seen.current = latest

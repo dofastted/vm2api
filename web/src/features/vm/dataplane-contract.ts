@@ -32,10 +32,6 @@ export function kernelRouteHint(
   return 'cli-node 兼容路线：使用 cli-node 托管会话，经 wrap 内核与 cli-hop 转发调用。'
 }
 
-/**
- * 状态旁边写的推理内核。Claude 槽的引擎都是 Rust，分不出差别，所以写实际走的内核路线；
- * 引擎和完整路线放悬停提示。
- */
 export function slotKernel(vm: Vm): { label: string; title: string } {
   if (vm.gemini) {
     const version = String(vm.gemini.kernel_version || '').trim()

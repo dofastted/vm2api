@@ -1,12 +1,3 @@
-//! The execution layer of node slots for vm2-slot's lifecycle (`slotHost(vm)` = `nodeHost`,
-//! `vm/slot-host.mjs:376`): [`NodeSlotRuntime`] implements `vm2_slot::lifecycle::SlotRuntime`
-//! for records with a `node_id` — start / reload through [`crate::node_boot`], stop / destroy
-//! through [`crate::remote_slot`] (Engine-404-confirmed teardown) — and persists the node runtime
-//! into the record the way `persistNodeRuntime` does.
-//!
-//! vm2d composes it with the local runtime: `node_id` set → this one, else the local driver.
-//! The parts it does not own (CRAG admission, seeding a fresh home, license checks, timezone,
-//! drain waits) are delegated to the `inner` runtime vm2d passes in.
 #![allow(clippy::result_large_err)]
 
 use std::path::Path;
@@ -34,7 +25,6 @@ use crate::remote_fs::{NameRng, OsRng};
 use crate::remote_slot::{NodeSession, destroy_remote_slot, stop_remote_slot};
 use crate::ssh::session::BoxFut as CBoxFut;
 
-/// `clusterManager().ensureSlotRelays(nodeId, vmId)` as the boot's relay port.
 pub struct ManagerRelays(pub Arc<ClusterManager>);
 
 impl RelayPort for ManagerRelays {
@@ -53,18 +43,15 @@ impl RelayPort for ManagerRelays {
     }
 }
 
-/// `persistVmRuntime(projectRoot, vm.id, boot.runtime)` + the machine backfill.
 pub trait RecordWriter: Send + Sync {
     fn persist_runtime(&self, vm_id: &str, runtime: &JsObject);
 }
 
-/// Node slots' `SlotRuntime`.
 pub struct NodeSlotRuntime {
     pub mgr: Arc<ClusterManager>,
     pub env: Arc<dyn NodeBootEnv>,
     pub images: Arc<dyn ImageSource>,
     pub records: Arc<dyn RecordWriter>,
-    /// What node slots share with local slots (seed, license, timezone, drain).
     pub inner: Arc<dyn SlotRuntime>,
     pub state: BootState,
     pub rng: Arc<dyn NameRng>,
@@ -117,8 +104,6 @@ impl NodeSlotRuntime {
         }
     }
 
-    /// `startRemoteSlot(vm, projectRoot, { recreate, pinnedImageId })` (the record is updated in
-    /// place and the runtime persisted).
     pub async fn start(&self, vm: &JsObject, args: &StartArgs) -> BootResult {
         let ns = match self.session(vm).await {
             Ok(s) => s,
@@ -144,8 +129,6 @@ impl NodeSlotRuntime {
         r
     }
 
-    /// `refreshDockerSlotPayload(vm, projectRoot, { recreate })` (the runtime of a recreated
-    /// container is persisted like a start's).
     pub async fn refresh_payload(&self, vm: &JsObject, recreate: bool) -> serde_json::Value {
         let ns = match self.session(vm).await {
             Ok(s) => s,
@@ -180,9 +163,6 @@ impl NodeSlotRuntime {
         out
     }
 
-    /// The node host's `syncCredentials(vm, slotDir)` (slot-host.mjs:449, `pushSlotCredentials`):
-    /// project the panel's credential (email stripped) to the node and keep the remote
-    /// `.credentials.json` link onto it. `Err` = the node or the push failed.
     pub async fn sync_credentials(&self, vm: &JsObject) -> Result<bool, String> {
         let ns = self
             .session(vm)
@@ -202,9 +182,6 @@ impl NodeSlotRuntime {
         .map_err(|e| e.message)
     }
 
-    /// Zero-restart push of the verified CRAG v2 auth CLI tree onto a running remote slot's
-    /// `slot-bin` (`/opt/kin-live`) bind mount. The control-plane half is settled before the node
-    /// is contacted, so its errors never read as SSH ones.
     pub async fn push_auth_crag_slot(
         &self,
         vm: &JsObject,
@@ -223,11 +200,6 @@ impl NodeSlotRuntime {
         Ok(crate::node_boot::AuthCragPush::Pushed)
     }
 
-    /// Push sanitized credentials to a **remote custom-erofs KVM** slot: first projects `0400`
-    /// credentials onto the node over SFTP (`sync_credentials`), then forwards the NDJSON RPC
-    /// over SSH `direct-streamlocal` into `<host.root>/vms/<id>/kvm/agent.sock` via
-    /// [`KvmSlotAgentClient`] (`SshKvmSlotAgentRpc`). Returns `Skipped("slot_stopped")` when the
-    /// remote container is stopped and fails closed when it is running.
     pub async fn sync_custom_kvm_credentials(
         &self,
         vm: &JsObject,
@@ -278,11 +250,6 @@ impl NodeSlotRuntime {
         .map_err(|e| format!("{}: {}", e.code, e.message))
     }
 
-    /// Genuinely wipe remote node credential, Claude profile, and session/telemetry files for a
-    /// slot (never a log-only stub). For custom-erofs KVM slots, also invokes
-    /// `wipe_slot_credentials` on the guest `kin-slot-agent` over SSH `direct-streamlocal`
-    /// (skipping cleanly when the guest agent is stopped/unreachable, failing closed on real
-    /// agent errors).
     pub async fn wipe_credentials(
         &self,
         vm: &JsObject,
@@ -339,7 +306,6 @@ impl NodeSlotRuntime {
         Ok(cleared)
     }
 
-    /// `reloadRemoteSlot(vm, projectRoot)`.
     pub async fn reload_node(&self, vm: &JsObject) -> BootResult {
         let ns = match self.session(vm).await {
             Ok(s) => s,
@@ -401,8 +367,6 @@ impl SlotRuntime for NodeSlotRuntime {
                 error: r["error"].as_str().map(str::to_string),
                 action: r["action"].as_str().unwrap_or("").to_string(),
                 runtime: None,
-                // P6's panel view of the stopped record is a host-slot detail; node slots answer
-                // without it (the panel falls back to the registry record).
                 public_view: None,
             }
         })
@@ -431,8 +395,7 @@ impl SlotRuntime for NodeSlotRuntime {
             }
             let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
             if !id.is_empty() {
-                // N2: Always invalidate cached prepared-dir entries on teardown so a reset/reboot
-                // on the same SSH connection cannot skip recreating the directory & generation marker.
+                // Invalidate prepared-dir cache on teardown so a reset on the same SSH conn recreates dir and gen marker.
                 self.state.prepared.forget_vm(&id);
             }
             let r = destroy_remote_slot(&self.mgr, vm).await;
@@ -457,8 +420,6 @@ impl SlotRuntime for NodeSlotRuntime {
             if Self::node_of(vm).is_none() {
                 return self.inner.diagnose(vm).await;
             }
-            // The container half of `diagnoseSlotServices` for a node slot; kernel health
-            // through the relay is the inner runtime's (same socket path as a local slot).
             let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
             let running = match self.session(vm).await {
                 Ok(ns) => matches!(
@@ -509,23 +470,15 @@ impl SlotRuntime for NodeSlotRuntime {
     }
 }
 
-/// `(node_id, except_vm) → bytes` booked on a node.
 pub type ReservedOn = Arc<dyn Fn(&str, &str) -> f64 + Send + Sync>;
 
-/// `BootPort` of the cold migration over vm2-slot's lifecycle (`powerOnSlot({ by: 'migration',
-/// runtimeOptions: { pinnedImageId } })` + `diagnoseSlotServices`).
 pub struct LifecycleBootPort {
     pub lifecycle: Arc<vm2_slot::lifecycle::SlotLifecycle>,
     pub runtime: Arc<NodeSlotRuntime>,
-    /// `slotImageSpec(projectRoot, kernel, { runtime: 'kvm' }).ref`.
     pub expected_image: Arc<dyn Fn(&JsObject) -> String + Send + Sync>,
-    /// Other slots booked on a node, bytes (`listVms` filtered, KVM overhead included).
     pub reserved_on: ReservedOn,
     pub allow_tcg: bool,
-    /// `proxy_pool_config.ipv6_enabled`, read when a migration checks its exit.
     pub ipv6_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
-    /// Node architectures slot images exist for: production = amd64 only
-    /// (`preflight::AMD64`); the arm64 throwaway test nodes pass their own (S10-06).
     pub node_arches: &'static [&'static str],
 }
 
@@ -586,12 +539,6 @@ impl crate::node_migration::BootPort for LifecycleBootPort {
     }
 }
 
-// ---------------------------------------------------------------------------
-// SSH direct-streamlocal KVM Slot Agent RPC + RFPUB ClusterRefreshPublisher
-
-/// [`AgentRpc`] transport that forwards `kin-slot-agent` NDJSON RPC calls directly to a remote
-/// node's `<host.root>/vms/<vm_id>/kvm/agent.sock` over SSH `direct-streamlocal`, authenticated
-/// by `<host.root>/vms/<vm_id>/kvm/.agent-token`.
 #[derive(Clone)]
 pub struct SshKvmSlotAgentRpc {
     pub mgr: Arc<ClusterManager>,
@@ -674,9 +621,7 @@ impl AgentRpc for SshKvmSlotAgentRpc {
         {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
-                // Missing socket / ECONNREFUSED on a stopped remote container surface as
-                // `streamlocal_failed` / `unix_bridge_failed` -> map to `agent_unreachable` so
-                // stopped slots skip cleanly while running slots fail closed.
+                // Map missing-socket/refused errors to agent_unreachable so stopped slots skip while running slots fail closed.
                 let code = if matches!(
                     e.code.as_str(),
                     "streamlocal_failed" | "unix_bridge_failed" | "node_not_ready"
@@ -701,18 +646,15 @@ impl AgentRpc for SshKvmSlotAgentRpc {
     }
 }
 
-/// Slot-record lookup seam for [`ClusterRefreshPublisher`].
 pub trait SlotRecordLookup: Send + Sync {
     fn read_vm(&self, vm_id: &str) -> Option<JsObject>;
 }
 
-/// Optional best-effort post-push kernel credentials-sync notification (`POST /internal/credentials-sync`).
 #[async_trait::async_trait]
 pub trait KernelCredentialsNotifier: Send + Sync {
     async fn notify_credentials_sync(&self, vm: &JsObject, slot_dir: &Path);
 }
 
-/// No-op kernel notifier (default when caller handles notifications separately).
 pub struct NoKernelNotifier;
 
 #[async_trait::async_trait]
@@ -720,12 +662,7 @@ impl KernelCredentialsNotifier for NoKernelNotifier {
     async fn notify_credentials_sync(&self, _vm: &JsObject, _slot_dir: &Path) {}
 }
 
-/// Unified RFPUB [`vm2_oauth::worker::RefreshPublisher`] for local standard slots, local
-/// custom-erofs KVM slots, remote standard node slots, and remote custom-erofs KVM node slots.
-///
-/// Replaces the patch `0002` env-var custom-KVM refusal with first-class `KvmSlotAgentClient`
-/// projection (local Unix socket + remote SSH `direct-streamlocal`) and enforces lock-safe
-/// bounded retries (`total_budget <= 12s`, `per_attempt_timeout <= 10s`) inside the 60 s host lock.
+/// Enforces lock-safe bounded retries (`total_budget <= 12s`, `per_attempt_timeout <= 10s`) inside the 60s host lock.
 pub struct ClusterRefreshPublisher {
     pub records: Arc<dyn SlotRecordLookup>,
     pub node_runtime: Option<Arc<NodeSlotRuntime>>,
@@ -756,7 +693,6 @@ impl ClusterRefreshPublisher {
         }
     }
 
-    /// Single-attempt projection for interactive panel syncs (`tries = 1`, no retry backoff).
     pub async fn sync_for_panel(&self, vm_id: &str, slot_dir: &Path) -> Result<(), String> {
         self.publish_with_tries(vm_id, slot_dir, 1).await
     }

@@ -59,14 +59,12 @@ const GeminiEnvironments = lazy(() =>
   }))
 )
 
-// 统计弹窗带 recharts（约 100 KB gzip），只在点开时加载，不拖慢虚拟机列表和密钥页首屏。
 const VmStatsDialog = lazy(() =>
   import('@/features/vm/vm-stats-dialog').then((m) => ({
     default: m.VmStatsDialog,
   }))
 )
 
-// 其余弹窗同理：首次打开时才下载，之后保持挂载以播放关闭动画。
 const SupplierTagDialog = lazy(() =>
   import('@/features/afo/supplier-tag-dialog').then((m) => ({
     default: m.SupplierTagDialog,
@@ -103,7 +101,6 @@ const VmTestDialog = lazy(() =>
   }))
 )
 
-/** 弹窗第一次打开时才下载，之后留在树上，关闭动画和焦点归还照常。 */
 export function OnceOpened({
   open,
   children,
@@ -116,7 +113,6 @@ export function OnceOpened({
   return opened ? <Suspense fallback={null}>{children}</Suspense> : null
 }
 
-// 只读布局不挂载弹窗，也不向行组件下发写请求或打开弹窗的回调。
 const ignoreAction = () => {}
 let readOnlyActionsCache: VmActions | undefined
 const readOnlyActions = (): VmActions =>
@@ -135,10 +131,6 @@ const readOnlyActions = (): VmActions =>
     recoveringId: null,
   })
 
-/**
- * 持有 Gemini 环境与测试 / 统计 / 重新授权 / 恢复服务弹窗的开关，行与抽屉只发「打开哪台」。
- * 弹窗内的 Vm 始终从列表缓存里按 id 取，轮询刷新后卡面数据同步更新。
- */
 export function VmActionsProvider({
   slots,
   accounts,
@@ -154,8 +146,6 @@ export function VmActionsProvider({
 }) {
   const qc = useQueryClient()
   const me = useQuery(meQueryOptions())
-  // 与布局的 PanelCapabilitiesProvider 同源（同一份 `/me`）。路由守卫保证页面渲染前
-  // `/me` 已返回；返回前 perms 本身就全部关闭，这里不再额外收成只读。
   const caps = me.data != null ? capabilitiesFor(me.data) : null
   const readOnly = caps?.readOnly === true
   const isAdmin = me.data?.role === 'admin'
@@ -288,7 +278,6 @@ export function VmActionsProvider({
       toast.error(error.message || '下载原始 JSON 失败'),
   })
   const disableKey = ['panel', 'disable-gemini', disableTarget?.id]
-  // React Query 通知组件更新 isPending 前，也要拦住连续确认和 Esc。
   const isDisabling = () => qc.isMutating({ mutationKey: disableKey }) > 0
   const {
     error: disableError,
@@ -488,7 +477,6 @@ export function VmActionsProvider({
     : null
 
   if (readOnly) {
-    // 子树里读页面能力的共用组件（行展开明细、额度操作、调度开关）同样按只读渲染。
     return (
       <PanelCapabilitiesContext.Provider value={caps}>
         <VmActionsContext.Provider value={readOnlyActions()}>

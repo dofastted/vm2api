@@ -75,7 +75,6 @@ const CHANNELS: readonly { id: ChannelId; group: SettingGroup }[] = [
       T('代理地址', n('telegram.proxy_url'), {
         maxLength: 500,
         placeholder: 'socks5h://127.0.0.1:1080',
-        // 带账号密码的地址回显时是遮住的，不能当成可编辑的值。
         echo: true,
         secretFlag: n('telegram.proxy_url_has_auth'),
         clearWith: n('telegram.clear_proxy_url'),
@@ -149,7 +148,6 @@ const CHANNELS: readonly { id: ChannelId; group: SettingGroup }[] = [
   },
 ]
 
-/** 与后端 NOTIFY_EVENTS 一致；额度的几个放在「额度」里。 */
 const EVENTS: readonly [keyof NotifyEvents, string][] = [
   ['pool_empty', '没有可用账号'],
   ['pool_low', '可用账号不足'],
@@ -320,7 +318,6 @@ addRows(
   NOTIFY_GROUPS.flatMap((group) => group.rows)
 )
 
-/** 用页面上的内容（含未保存的）发一条测试消息。 */
 function ChannelTest({ id, label }: { id: ChannelId; label: string }) {
   const store = useSettings()
   const qc = useQueryClient()

@@ -2,7 +2,6 @@ import type { ClusterApiNode, ClusterLocalStatus } from '@/types/panel-cluster'
 import type { HostStats } from '@/types/panel-overview'
 import { fmtBytes } from '@/lib/format'
 
-/** 连接详情一行：`tone` 有值时前面画状态点，`hint` 是灰色小字。 */
 export type DetailRow = {
   label: string
   value: string
@@ -23,7 +22,6 @@ function ipv4Prefix24(ip: string): string | null {
   return m ? m[1] : null
 }
 
-/** 本机和节点同一个 /24 的地址 = 连节点用的内网口。 */
 export function internalAddresses(
   localIps: string[],
   nodes: ClusterApiNode[]
@@ -145,7 +143,6 @@ export function localDetailRows(input: {
   return rows
 }
 
-/** 折叠时那一行摘要。 */
 export function localDetailSummary(status: ClusterLocalStatus): string {
   const parts: string[] = []
   const net = status.control.network_mode

@@ -119,7 +119,6 @@ type Props = {
   poolsLoading: boolean
   poolsError: boolean
   users?: PanelUser[]
-  /** 字符串 = 还不能保存的原因。 */
   onPolicy: (policy: ImagePolicy | string) => void
 }
 

@@ -1,15 +1,3 @@
-//! `kernel-install-resume` (server.mjs:3514-3540, leader, 15 s) = `resumePendingKernelInstalls`
-//! (vm/kernel-install.mjs:1005-1060):
-//!
-//! * for every slot whose `kernel_operation.phase` is `pending` (a node slot only once its link is
-//!   ready), vm2-slot's `resume_decision` decides (the same rule as Node): park as `failed` with
-//!   `kernel_recovery_requires_explicit_start` / `kernel_recovery_interrupted` (unknown running intent,
-//!   a published rollback package, 3 recovery attempts, 调度关 since), or resume;
-//! * a resume re-runs `installKernelTargets({ targets: [{ id, kernel, expected_tag?, payload_tag?,
-//!   update_existing? }], resumeId: pending.id })` — vm2-kernelops' [`Installer::install`] (S6c, the
-//!   journal owner), with the execution layer I2 built (`HostInstallOps`);
-//! * failed items are logged like Node (`[kernel-install] <id> recovery failed (<code>)`).
-
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
@@ -20,12 +8,10 @@ use vm2_slot::vm_file::Patch;
 use vm2_slotjobs::misc::KernelInstallResumePort;
 use vm2_slotjobs::world::BoxFut;
 
-/// `installKernelTargets(...)` → its report (`{ ok, items: [{ id, ok, code, ... }] }`).
 pub trait InstallTargets: Send + Sync {
     fn install<'a>(&'a self, targets: Value, resume_id: String) -> BoxFut<'a, Value>;
 }
 
-/// The production [`InstallTargets`]: vm2-kernelops' installer with I2's install ops.
 pub struct KernelopsInstall {
     pub installer: Arc<vm2_kernelops::install::Installer>,
     pub ops: Arc<dyn vm2_kernelops::install::InstallOps>,
@@ -48,7 +34,6 @@ impl InstallTargets for KernelopsInstall {
     }
 }
 
-/// The resumed target (kernel-install.mjs:1040-1046: truthy tags only, `update_existing: true` only).
 pub fn resume_target(vm_id: &str, pending: &JsValue) -> Value {
     let mut t = Map::new();
     t.insert("id".into(), json!(vm_id));
@@ -70,12 +55,10 @@ pub fn resume_target(vm_id: &str, pending: &JsValue) -> Value {
 pub struct InstallResume {
     pub lifecycle: Arc<SlotLifecycle>,
     pub install: Arc<dyn InstallTargets>,
-    /// `clusterManager().get(id)?.link?.state === 'ready'`.
     pub node_ready: Arc<dyn Fn(&str) -> bool + Send + Sync>,
 }
 
 impl InstallResume {
-    /// One pass; returns `(id, ok, code)` per slot acted on (parked or resumed).
     pub async fn pass(&self) -> Vec<(String, bool, Option<String>)> {
         let mut out = Vec::new();
         let dir = self.lifecycle.deps.store.vms_dir();

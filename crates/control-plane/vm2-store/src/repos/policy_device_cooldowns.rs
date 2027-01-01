@@ -1,12 +1,4 @@
-//! `policy_device_cooldowns` (fork, migration 900): graduated local cooldowns per client device.
-//! Port of `src/lib/db/repos/policy-device-cooldowns-repo.mjs`.
-//!
-//! Node reads the row, rewrites the `distinct_fingerprints` JSON array in JS and upserts the
-//! whole row with no transaction (safe only on its single thread; data.md 难点 1). Here each
-//! `record_violation` / `start_upstream_cooldown` is one transaction holding the per-device
-//! advisory lock `(hashtext('vm2store:policy_device_cooldowns'), hashtext(device_id))`, so
-//! concurrent strikes for one device are applied one after another and none is lost. The
-//! array logic itself is a line-by-line port (order, de-duplication, truncation to the last 10).
+//! Mutations serialize per `device_id` via `pg_advisory_xact_lock`.
 
 use crate::Store;
 use crate::error::Result;
@@ -23,13 +15,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio_postgres::Row;
 
-/// `LOCAL_COOLDOWN_CONFIG` (`src/lib/protocol/policy-rollout.mjs:24`).
 pub const DISTINCT_FINGERPRINTS_THRESHOLD: i64 = 2;
 pub const WINDOW_MS: i64 = 60 * 60 * 1000;
 pub const COOLDOWN_MS: i64 = 30 * 60 * 1000;
 pub const MAX_FINGERPRINTS_RECORDED: usize = 10;
 pub const MAX_ROWS: i64 = 1000;
-/// `UPSTREAM_REFUSAL_COOLDOWN_MS`.
 pub const UPSTREAM_REFUSAL_COOLDOWN_MS: i64 = 30 * 60 * 1000;
 
 const LOCK_SQL: &str =
@@ -47,8 +37,6 @@ const UPSERT_SQL: &str = "INSERT INTO policy_device_cooldowns (
         last_category = excluded.last_category,
         last_reason = excluded.last_reason";
 
-/// `rowToRec` shape. `distinct_fingerprints` is whatever JSON was stored (normally an array of
-/// `{ fp, ts, sig?, grams?, ask?, upstream? }`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CooldownRecord {
     pub device_id: String,
@@ -92,20 +80,17 @@ impl CooldownRecord {
             .unwrap_or(&[])
     }
 
-    /// `hasUpstreamMarker(rec)`.
     pub fn has_upstream_marker(&self) -> bool {
         self.entries()
             .iter()
             .any(|e| e.get("upstream") == Some(&Value::Bool(true)))
     }
 
-    /// The test `get()` applies (threshold met or upstream marker present).
     fn counts_as_cooldown(&self) -> bool {
         self.strike_count >= DISTINCT_FINGERPRINTS_THRESHOLD || self.has_upstream_marker()
     }
 }
 
-/// Arguments of `recordViolation`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ViolationInput {
     pub device_id: String,
@@ -121,7 +106,6 @@ pub struct ViolationInput {
     pub threshold: Option<i64>,
 }
 
-/// `recordViolation` result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ViolationOutcome {
@@ -137,14 +121,12 @@ pub struct ViolationOutcome {
     pub capacity: Option<bool>,
 }
 
-/// `startUpstreamCooldown` result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UpstreamOutcome {
     pub started: bool,
     pub record: Option<CooldownRecord>,
 }
 
-/// Normalise one stored entry for `recordViolation` (`map` + `filter` in Node).
 fn normalize_entry(item: &Value, now_ms: i64) -> Option<Map<String, Value>> {
     match item {
         Value::String(s) => {
@@ -188,12 +170,10 @@ fn entry_ts(e: &Map<String, Value>) -> f64 {
     e.get("ts").and_then(Value::as_f64).unwrap_or(f64::NAN)
 }
 
-/// `entry.upstream` truthiness (Node tests it loosely everywhere except `hasUpstreamMarker`).
 fn is_upstream(e: &Map<String, Value>) -> bool {
     e.get("upstream").is_some_and(crate::jscompat_local::truthy)
 }
 
-/// `localStrikes(entries)`.
 fn local_strikes(entries: &[Map<String, Value>]) -> i64 {
     entries.iter().filter(|e| !is_upstream(e)).count() as i64
 }
@@ -213,7 +193,6 @@ async fn get_raw<C: GenericClient>(c: &C, id: &str) -> Result<Option<CooldownRec
     .map(CooldownRecord::from_row))
 }
 
-/// `get(deviceId, nowIso)` on a row: active cooldown only.
 fn active_only(rec: Option<CooldownRecord>, now_iso: &str) -> Option<CooldownRecord> {
     let rec = rec?;
     if !rec.cooldown_expires_at.is_empty() && rec.cooldown_expires_at.as_str() <= now_iso {
@@ -243,7 +222,7 @@ async fn prune_lru<C: GenericClient>(c: &C, now_iso: &str, n: i64) -> Result<u64
     .await?)
 }
 
-/// `prune(nowIso, windowMs)`: best effort (wrapped in a savepoint inside transactions).
+/// Best-effort prune wrapped in a SAVEPOINT so failures never abort the caller's tx.
 async fn prune(
     tx: &mut deadpool_postgres::Transaction<'_>,
     now_iso: &str,
@@ -280,7 +259,6 @@ impl PolicyDeviceCooldownsRepo {
         Self { store }
     }
 
-    /// The record only while the device is cooling down right now.
     pub async fn get(&self, device_id: &str) -> Result<Option<CooldownRecord>> {
         let id = js_trim(device_id);
         if id.is_empty() {
@@ -291,7 +269,6 @@ impl PolicyDeviceCooldownsRepo {
         Ok(active_only(get_raw(&c, id).await?, &now_iso))
     }
 
-    /// The row as stored (no cooldown test).
     pub async fn get_raw(&self, device_id: &str) -> Result<Option<CooldownRecord>> {
         let id = js_trim(device_id);
         if id.is_empty() {
@@ -301,7 +278,6 @@ impl PolicyDeviceCooldownsRepo {
         get_raw(&c, id).await
     }
 
-    /// `recordViolation(...)`.
     pub async fn record_violation(&self, input: &ViolationInput) -> Result<ViolationOutcome> {
         let id = js_trim(&input.device_id).to_string();
         if id.is_empty() {
@@ -467,8 +443,7 @@ impl PolicyDeviceCooldownsRepo {
         })
     }
 
-    /// `startUpstreamCooldown(...)`: cool the device down for `cooldown_ms` at once; never shortens
-    /// a running cooldown and never counts as a local strike.
+    /// Never shortens a running cooldown and never counts as a local strike.
     pub async fn start_upstream_cooldown(
         &self,
         device_id: &str,
@@ -578,14 +553,11 @@ impl PolicyDeviceCooldownsRepo {
         }))
     }
 
-    /// `hit(deviceId)`: atomic counter bump, then `get`.
     pub async fn hit(&self, device_id: &str) -> Result<Option<CooldownRecord>> {
         let now = self.store.now_iso();
         self.hit_at(device_id, now).await
     }
 
-    /// [`Self::hit`] with the hit time taken by the caller: a write queued behind other
-    /// writes still records when the hit happened (Node stamps it synchronously).
     pub async fn hit_at(&self, device_id: &str, now: String) -> Result<Option<CooldownRecord>> {
         let id = js_trim(device_id);
         if id.is_empty() {
@@ -602,7 +574,6 @@ impl PolicyDeviceCooldownsRepo {
         self.get(id).await
     }
 
-    /// Devices cooling down right now, latest expiry first (`listActive`).
     pub async fn list_active(&self, limit: Option<i64>) -> Result<Vec<CooldownRecord>> {
         let n = match limit {
             Some(l) if l != 0 => l.clamp(1, 500),

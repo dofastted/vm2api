@@ -1,4 +1,3 @@
-/** RFC4122 UUID v4; works when `crypto.randomUUID` is missing (e.g. HTTP admin UI). */
 export function randomUUID(): string {
   const c = globalThis.crypto
   if (c && typeof c.randomUUID === 'function') {

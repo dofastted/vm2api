@@ -14,7 +14,7 @@ const PAYLOAD = 'deploy/payload.json'
 
 // The bundle content as of release `latestChange`.
 const RECORDED = {
-  latestChange: '2.0.291',
+  latestChange: '2.0.295',
   digests: {
     'config/capacity-defaults.json': '97bc72e36c5ab6b9b39265f141dbbccfceec57dfca69fc6ae35806f150225ab2',
     'deploy/gemini-host.service.example': 'dee23b2fa1d21ff6b9f9aa313e0e31d0d05efb5c270e1874b4241bbb689d0ac9',
@@ -34,7 +34,7 @@ const RECORDED = {
 
 const HOW_TO_FIX = `
 宿主维护组件（deploy/install.sh 复制到宿主的文件）变了，请处理 ${RUST} 里的两个版本号：
-1. LATEST_HOST_BUNDLE_CHANGE 改成会带上这次改动的发行版本，通常是 VERSION 的下一个版本；
+1. LATEST_HOST_BUNDLE_CHANGE 改成会带上这次改动的发行版本，按 VERSION 和同系列最新正式标签中较新者推算；
    这个版本若已在合并前发布，要再往后改一个。
 2. 判断 MIN_HOST_BUNDLE_VERSION 要不要提高。没同步的旧宿主配上新控制面时，只要安装、修复、
    更新 CLI 或更新 CRAGGemini 会失败或换错文件，就提高到同一个版本。例如：
@@ -92,6 +92,20 @@ const compare = (a, b) => {
   return x[0] - y[0] || x[1] - y[1] || x[2] - y[2]
 }
 
+function nextBundleVersion(version, tags) {
+  const [major, minor, patch] = parts(version)
+  const prefix = `v${major}.${minor}.`
+  const released = tags.filter((tag) => tag.startsWith(prefix) && /^v\d+\.\d+\.\d+$/.test(tag))
+  const newest = released.reduce((max, tag) => Math.max(max, Number(tag.slice(prefix.length))), patch)
+  return `${major}.${minor}.${newest + 1}`
+}
+
+test('the next bundle follows the latest stable patch even when dev lags main', () => {
+  assert.equal(nextBundleVersion('2.0.9', ['v2.0.10', 'v2.0.11-rc.1', 'v2.1.0']), '2.0.11')
+  assert.equal(nextBundleVersion('2.0.11', ['v2.0.10']), '2.0.12')
+  assert.equal(nextBundleVersion('2.0.9', []), '2.0.10')
+})
+
 test('a changed Gemini host bundle comes with a decision on its two versions', (t) => {
   const rust = fs.readFileSync(path.join(root, RUST), 'utf8')
   const constant = (name) => {
@@ -110,11 +124,10 @@ test('a changed Gemini host bundle comes with a decision on its two versions', (
 
   assert.ok(compare(minimum, latest) <= 0, '最低可用版本不能高于最新变更版本')
   // A version nobody can install yet would refuse every host after the next release.
-  const [major, minor, patch] = parts(fs.readFileSync(path.join(root, 'VERSION'), 'utf8').trim())
-  assert.ok(
-    compare(latest, `${major}.${minor}.${patch + 1}`) <= 0,
-    `LATEST_HOST_BUNDLE_CHANGE ${latest} 超过了 VERSION 的下一个版本`,
-  )
+  const version = fs.readFileSync(path.join(root, 'VERSION'), 'utf8').trim()
+  const tags = git('tag', '--list', 'v*')
+  const next = nextBundleVersion(version, tags.status === 0 ? tags.stdout.toString().split('\n') : [])
+  assert.ok(compare(latest, next) <= 0, `LATEST_HOST_BUNDLE_CHANGE ${latest} 超过了下一个发行版本 ${next}`)
 
   // Once that release exists it must hold exactly this content; otherwise only the digests were
   // updated, or the change missed the release it was meant for. CI fetches the tags.

@@ -1,5 +1,3 @@
-// The image ships no Node.js; scripts/node-shim.sh answers the `node ...` calls of upgrade scripts
-// already on operators' hosts. Each row is a call shape of a released script.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
@@ -83,7 +81,6 @@ test('node shim never pretends to succeed on a call it does not know', () => {
   const refused = [
     [[], 64],
     [['-v'], 64],
-    // replace-db-to-pg.sh probes its migrator image and PostgreSQL/Redis with `-e <js>`.
     [['-e', 'import("pg")'], 64],
     [['--input-type=module', '-e', 'js'], 64],
     [['-e', 'js', '/opt/vm2api/data/kin.db'], 64],

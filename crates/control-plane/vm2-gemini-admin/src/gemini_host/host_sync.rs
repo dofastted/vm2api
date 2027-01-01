@@ -1,9 +1,3 @@
-//! Keeps the host's maintenance bundle and runtime scripts at this control plane's release.
-//!
-//! The host action `sync_host` takes a version and nothing else. The version always comes from
-//! here, never from a browser. A host without the action does not report `host_sync` in its
-//! status; nothing is sent to it and the panel asks for one last manual sync.
-
 use super::error::GeminiError;
 use super::maintenance::{
     HOST_BUNDLE_OUTDATED, LATEST_HOST_BUNDLE_CHANGE, MIN_HOST_BUNDLE_VERSION, MaintenanceOp,
@@ -20,23 +14,17 @@ use std::time::Duration;
 const SYNC_ACTION: &str = "sync_host";
 const UPDATE_ACTION: &str = "update_native";
 const BUSY: &str = "gemini_maintenance_busy";
-/// Automatic attempts per release. The host counts the runs, so a restarted control plane does
-/// not start over; a click in the panel is not limited.
 const MAX_ATTEMPTS: u64 = 4;
 const BACKOFF_SECONDS: [i64; 3] = [5 * 60, 30 * 60, 2 * 60 * 60];
 const FOLLOW_EVERY: Duration = Duration::from_secs(2);
-/// Longer than the host lets one sync run.
 const FOLLOW_LIMIT_MS: i64 = 25 * 60 * 1000;
-/// How long an unreachable daemon is taken for one that a running sync is restarting.
 const RESTART_GRACE_MS: i64 = 120 * 1000;
 
 #[derive(Default)]
 struct Local {
-    /// Requests the host refused or never answered; it keeps no record of those.
     refusals: u64,
     refused_at: i64,
     refusal_code: Option<String>,
-    /// The CRAGGemini update that waits for a sync.
     queued: bool,
     queue_error: Option<String>,
     syncing_seen_at: Option<i64>,
@@ -44,7 +32,6 @@ struct Local {
 
 pub struct HostSync {
     api: Arc<dyn MaintenanceApi>,
-    /// The official release this process is, the only version it may ask for on its own.
     release: Option<String>,
     control_plane_version: Option<String>,
     minimum: &'static str,
@@ -58,7 +45,6 @@ struct Assessment {
     state: &'static str,
     reason: Option<String>,
     target: Option<String>,
-    /// Failed runs of this very step and seconds since the last one.
     failed: Option<(u64, i64)>,
 }
 
@@ -90,7 +76,6 @@ impl HostSync {
         }
     }
 
-    /// What a host status (raw or as shown to the panel) calls for.
     fn assess(&self, status: &Value) -> Assessment {
         let plain = |state| Assessment {
             state,
@@ -125,8 +110,7 @@ impl HostSync {
         let Some(own) = &self.release else {
             return manual("gemini_host_sync_unofficial_build");
         };
-        // A host newer than this control plane keeps its bundle; only its runtime scripts may
-        // still wait, and those come from that bundle.
+        // A host newer than this control plane keeps its bundle; only its runtime scripts may still wait.
         let target = match normalize_release_version(status.get("host_bundle_version")) {
             Some(host) if compare_release_version(&host, own) == Some(Ordering::Greater) => host,
             _ => own.clone(),
@@ -145,7 +129,6 @@ impl HostSync {
         out
     }
 
-    /// Adds the verdict and this process's own state to the panel's maintenance answer.
     pub fn annotate(&self, body: &mut Value) {
         let now = (self.clock)();
         let Some(data) = body.get("data").filter(|d| d.is_object()) else {
@@ -210,8 +193,6 @@ impl HostSync {
         result
     }
 
-    /// The leader's periodic check. Sends one request when the host needs it, then waits for
-    /// the outcome; failures back off and stop.
     pub async fn tick(&self) {
         if self.release.is_none() {
             return;
@@ -243,7 +224,6 @@ impl HostSync {
         }
     }
 
-    /// Answers the panel requests that need a sync first; `None` = an ordinary job.
     pub async fn intercept(self: &Arc<Self>, body: &Value) -> Option<PanelAnswer> {
         let result = if *body == json!({"action": SYNC_ACTION}) {
             self.sync_now().await
@@ -279,8 +259,7 @@ impl HostSync {
             == Some(HOST_BUNDLE_OUTDATED)
     }
 
-    /// A bundle below the minimum cannot swap the kernel. Sync it first and update after that;
-    /// one that cannot sync is refused. `None` = no sync needed.
+    /// Sync bundles below MIN_HOST_BUNDLE_VERSION before swapping the kernel; refuse unsyncable hosts.
     async fn sync_before_update(
         self: &Arc<Self>,
         body: &Value,
@@ -319,8 +298,6 @@ impl HostSync {
         }
     }
 
-    /// Submits the queued update once the sync has succeeded. Anything else drops it: the
-    /// installed kernel stays as it is.
     async fn follow(&self, body: Value) {
         let deadline = (self.clock)() + FOLLOW_LIMIT_MS;
         let outcome = loop {
@@ -359,7 +336,6 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
 
-    /// A host daemon: its status, and the jobs it was sent.
     struct Host {
         status: Mutex<Value>,
         jobs: Mutex<Vec<Value>>,
@@ -417,7 +393,6 @@ mod tests {
         now: Arc<AtomicI64>,
     }
 
-    /// A host on `version` under control plane 2.0.280, which needs 2.0.275 and prefers 2.0.279.
     fn rig(version: &str, release: Option<&str>) -> Rig {
         let host = Arc::new(Host {
             status: Mutex::new(json!({
@@ -488,7 +463,6 @@ mod tests {
         r.sync.tick().await;
         assert_eq!(r.view()["state"], "current");
 
-        // The runtime scripts follow; a busy host is asked again but nothing counts as failed.
         r.host.status.lock()["host_sync"]["runtime"] = json!("pending");
         *r.host.refuse.lock() = Some(GeminiError::coded(BUSY, 409));
         for _ in 0..10 {
@@ -496,7 +470,6 @@ mod tests {
         }
         assert_eq!(r.host.sent(), vec![sync_job("2.0.280"); 10]);
         assert_eq!(r.view()["state"], "waiting_idle");
-        // After a rollback the newer host keeps its own release.
         r.host.synced("2.0.281");
         r.sync.tick().await;
         assert_eq!(r.host.sent(), vec![sync_job("2.0.281")]);
@@ -528,12 +501,10 @@ mod tests {
         assert_eq!(view["state"], "failed");
         assert_eq!(view["reason"], "gemini_maintenance_sync_download_failed");
         assert_eq!(view["gave_up"], true);
-        // A person may still ask.
         let answer = r.sync.intercept(&json!({"action": "sync_host"})).await;
         assert_eq!(answer.unwrap().status, 200);
         assert_eq!(r.host.sent(), vec![sync_job("2.0.280")]);
 
-        // The host keeps no record of a request it refused.
         let r = Rig::official("2.0.276");
         *r.host.refuse.lock() = Some(GeminiError::coded(
             "gemini_maintenance_sync_version_unknown",
@@ -603,7 +574,6 @@ mod tests {
             "gemini_maintenance_sync_apply_failed"
         );
 
-        // A bundle that can swap the kernel needs no sync first.
         assert!(
             Rig::official("2.0.276")
                 .sync

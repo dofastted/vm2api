@@ -1,8 +1,3 @@
-//! policy-bounded-review.mjs `boundedActiveReview`: the server-selected limited review window
-//! (64,000 UTF-16 units by default) that keeps the current request, the nearest human task, the
-//! adopted reference and the required tool evidence whole, then fills the rest with recent
-//! history. Costs are counted in JSON-escaped UTF-16 units like `JSON.stringify(x).length`.
-
 use std::collections::BTreeMap;
 
 use vm2_jscompat::json::{self, Object, Value, json_string_len};
@@ -10,16 +5,13 @@ use vm2_jscompat::string::{JsString, is_blank, slice_tail};
 
 use super::read::{list_field, read_policy_document, str_field};
 
-/// `ACTIVE_REVIEW_MAX_CHARS`.
 pub const ACTIVE_REVIEW_MAX_CHARS: usize = 64_000;
 
-/// The result of [`bounded_active_review`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveReview {
     pub document: JsString,
     pub required_complete: bool,
     pub coverage_complete: bool,
-    /// `reason` (only on a denial).
     pub reason: Option<&'static str>,
 }
 
@@ -34,11 +26,9 @@ impl ActiveReview {
     }
 }
 
-/// A required tool index as JS sees it (`Number.isInteger(i)` decides validity).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ToolIndex {
     Int(i64),
-    /// A non-integer (or non-number) entry: always invalid.
     Invalid,
 }
 
@@ -46,8 +36,6 @@ fn truthy_field(doc: &Object, key: &str) -> bool {
     doc.get(key).is_some_and(Value::truthy)
 }
 
-/// `boundedActiveReview(value, { requiredToolIndices, maxChars })`. `max_chars = None` is the
-/// default (64,000); `Some(n)` is `Number(maxChars)` (`0`/NaN fall back to the default).
 pub fn bounded_active_review(
     value: &[u16],
     required_tool_indices: &[ToolIndex],
@@ -61,7 +49,6 @@ pub fn bounded_active_review(
     select_active_review(value, required_tool_indices, limit)
 }
 
-/// The caller has validated the configured budget against the selected judge's limits.
 pub(crate) fn select_active_review(
     value: &[u16],
     required_tool_indices: &[ToolIndex],
@@ -84,7 +71,6 @@ pub(crate) fn select_active_review(
     source.remove("omitted");
     let whole = json::stringify(&Value::Object(source.clone()));
     let tools = list_field(&source, "tool_evidence");
-    // `[...new Set(requiredToolIndices)]`
     let mut indices: Vec<ToolIndex> = Vec::new();
     for i in required_tool_indices {
         if !indices.contains(i) {
@@ -210,8 +196,7 @@ pub(crate) fn select_active_review(
             .enumerate()
             .any(|(i, t)| sel_tools.get(&i) != Some(t));
     let document = build(&sel_instructions, &sel_prior, &sel_tools, tools_truncated);
-    // Node throws "bounded review accounting mismatch" here; the accounting is identical, so this
-    // cannot happen. Treat it as a denial rather than panicking on the request path.
+    // Defensive denial rather than panicking on the request path if accounting ever exceeds limit.
     if document.len() > limit {
         return ActiveReview::denied("required_context_over_budget");
     }

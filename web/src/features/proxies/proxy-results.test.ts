@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { proxiesGeminiInventoryQueryOptions } from './proxy-gemini-seats'
 import {
   bindOutcome,
   deleteConfirmText,
@@ -54,5 +55,12 @@ describe('proxy action outcomes', () => {
     expect(deleteConfirmText(2)).toContain(
       '删除将影响 2 个账号。原出口将不可用，需重新绑定代理才能恢复。'
     )
+  })
+
+  it('disables periodic polling for Gemini inventory on the proxies page', () => {
+    const opts = proxiesGeminiInventoryQueryOptions(true)
+    expect(opts.enabled).toBe(true)
+    expect(opts.refetchInterval).toBe(false)
+    expect(proxiesGeminiInventoryQueryOptions(false).enabled).toBe(false)
   })
 })

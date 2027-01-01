@@ -12,7 +12,6 @@ export function usersQueryOptions() {
   })
 }
 
-/** Under `['panel', 'users']`, so user mutations that invalidate the list refresh it too. */
 export function userVmDirectoryQueryOptions({
   page,
   size,

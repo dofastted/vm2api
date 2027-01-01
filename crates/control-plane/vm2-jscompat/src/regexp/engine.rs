@@ -1,8 +1,3 @@
-//! Compiler from the parsed pattern to a small instruction program, and a backtracking executor
-//! with an explicit stack that follows the ECMAScript matcher semantics (leftmost-first, greedy /
-//! lazy order, capture reset per iteration, the empty-iteration check, atomic lookarounds whose
-//! captures survive, lookbehind matched right-to-left, case-insensitive backreferences).
-
 use super::charset::{
     CharSet, DIGIT, DenseSet, LINE_TERMINATORS, Matcher, SPACE, WORD, canon_nonu, canon_unicode,
     case_close,
@@ -22,7 +17,6 @@ pub enum Inst {
         id: usize,
         back: bool,
     },
-    /// Single-character repetition (no captures, width 1).
     Rep1 {
         id: usize,
         min: u32,
@@ -34,14 +28,10 @@ pub enum Inst {
         a: usize,
         b: usize,
     },
-    /// `Split` whose first branch can only match when the next character is in `sets[set]`
-    /// (forward alternation with a known, non-nullable first set): otherwise go straight to `b`
-    /// without a choice point. Same result as trying `a`, failing and backtracking.
     SplitIf {
         a: usize,
         b: usize,
         set: usize,
-        /// The branch also starts with `^`: 1 = at a line start (`m`), 2 = at input start.
         bol: u8,
     },
     Jmp(usize),
@@ -66,8 +56,6 @@ pub enum Inst {
         next: usize,
         negated: bool,
     },
-    /// Repetition of a capture-free, fixed-width (≥ 1) body: every way the body can match one
-    /// iteration ends at the same place, so iterations are atomic.
     Fixed {
         body: usize,
         next: usize,
@@ -108,12 +96,9 @@ pub struct Program {
     pub nregs: usize,
     pub ncaps: usize,
     pub unicode: bool,
-    /// Every match must start at index 0 (pattern begins with `^` without `m`).
     pub anchored: bool,
     pub first: Option<Matcher>,
-    /// Every match starts at a line start (pattern begins with `^` under `m`).
     pub line_start: bool,
-    /// Necessary condition on the first characters of every match (search prefilter).
     pub prefilter: Option<Prefilter>,
 }
 
@@ -165,7 +150,6 @@ impl Compiler {
         }
     }
 
-    /// The set a one-character node matches under `flags`, if the node is one.
     fn single_set(&self, node: &Node, flags: u8) -> Option<CharSet> {
         let icase = flags & FLAG_I != 0;
         match node {
@@ -412,7 +396,6 @@ impl Compiler {
         }
     }
 
-    /// Possible first characters of a forward match: (set, nullable, known).
     fn first(&self, node: &Node, flags: u8) -> (CharSet, bool, bool) {
         match node {
             Node::Empty
@@ -464,7 +447,6 @@ impl Compiler {
     }
 }
 
-/// Width of a capture- and backreference-free node with one fixed length.
 fn simple_width(node: &Node) -> Option<u32> {
     match node {
         Node::Empty | Node::Start | Node::End | Node::WordBoundary { .. } => Some(0),
@@ -491,7 +473,6 @@ fn simple_width(node: &Node) -> Option<u32> {
     }
 }
 
-/// Capture/backreference free (any width): a lookaround body that is safe to treat as opaque.
 fn simple_width_any(node: &Node) -> bool {
     match node {
         Node::Group { cap: Some(_), .. } | Node::Backref(_) => false,
@@ -526,16 +507,8 @@ fn starts_at_line(node: &Node, flags: u8) -> bool {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// prefix prefilter
-
-/// Offsets analysed by the prefilter.
 const PREFIX_K: usize = 8;
 
-/// The characters a node can consume first, by offset, grouped by how many characters the node
-/// consumes: `buckets[l]` (l < K) holds the per-offset sets of paths of exactly `l` characters,
-/// `buckets[K]` those of K or more (truncated to K). Zero-width assertions are ignored, which
-/// only widens the sets, so the result is a necessary condition for a match.
 #[derive(Clone)]
 struct Prefix {
     buckets: Vec<Option<Vec<CharSet>>>,
@@ -560,7 +533,6 @@ impl Prefix {
         p
     }
 
-    /// Anything (a backreference): empty, or any characters.
     fn any(max_char: u32) -> Self {
         let mut p = Self::empty();
         p.buckets[PREFIX_K] = Some(vec![CharSet::from_ranges(&[(0, max_char)]); PREFIX_K]);
@@ -632,7 +604,6 @@ impl Compiler {
                     return Prefix::empty();
                 }
                 let x = self.prefix(node, flags);
-                // Repetitions past K + 1 add nothing (lengths are capped at K).
                 let cap = PREFIX_K as u32 + 1;
                 let mut acc = Prefix::empty();
                 for _ in 0..(*min).min(cap) {
@@ -650,30 +621,18 @@ impl Compiler {
     }
 }
 
-/// A code unit (non-`u` search) or code point (`u` search) the executor runs over.
 pub trait Unit: Copy + Into<u32> {}
 
 impl Unit for u16 {}
 impl Unit for u32 {}
 
-/// Positional prefilter: every match of at least `m` characters starts with characters from
-/// `sets[0..m]`. The scan is V8's Boyer-Moore lookahead: probe the character at offset `hi` of
-/// the window; when it is in none of `sets[lo..=hi]`, no window starting at `s..=s + hi - lo`
-/// can match (each would need it at an offset in `lo..=hi`), so skip `hi - lo + 1` positions.
-/// Otherwise check the window at `s` and move by one. The skip distance is constant, so the
-/// loop runs on branch prediction instead of waiting for each load. `lo..=hi` is chosen for the
-/// cheapest expected scan of code / chat text. Skipped windows cannot match, so the leftmost
-/// match is unchanged.
 pub struct Prefilter {
     sets: Vec<DenseSet>,
     hi: usize,
     skip: usize,
-    /// Union of `sets[lo..=hi]`.
     skip_set: DenseSet,
 }
 
-/// Rough frequency (per 100 characters) of a character in mixed code / chat text; only used to
-/// choose the lookahead range.
 fn text_weight(c: u32) -> f64 {
     match c {
         0x20 => 15.0,
@@ -696,10 +655,8 @@ fn text_weight(c: u32) -> f64 {
     }
 }
 
-/// Weight of non-ASCII text (CJK, emoji, …), spread evenly over U+0080..U+FFFF.
 const OTHER_WEIGHT: f64 = 12.0;
 
-/// Probability that a character of code / chat text is in `set`.
 fn hit_rate(set: &CharSet) -> f64 {
     let ascii_total: f64 = (0..128).map(text_weight).sum();
     let mut hit: f64 = (0..128u32)
@@ -728,8 +685,6 @@ impl Prefilter {
                 acc.add_set(s);
             }
         }
-        // Cost per input character of probing with `lo..=hi`: each probe costs 1 and, when it
-        // hits, a window check (about 2) and an advance of only one.
         let mut best: Option<(f64, usize, usize, CharSet)> = None;
         for hi in 0..m {
             let mut union = CharSet::new();
@@ -760,7 +715,6 @@ impl Prefilter {
             .all(|(j, set)| set.contains(input[s + j].into()))
     }
 
-    /// The first `s' >= s` whose window can start a match, `None` when there is none.
     #[inline]
     pub fn next<T: Unit>(&self, input: &[T], mut s: usize) -> Option<usize> {
         let m = self.sets.len();
@@ -783,7 +737,6 @@ impl Prefilter {
         None
     }
 
-    /// Whether a match can start at `s` (sticky / line-start candidates).
     #[inline]
     pub fn admits<T: Unit>(&self, input: &[T], s: usize) -> bool {
         s + self.sets.len() <= input.len() && self.window(input, s)
@@ -814,9 +767,6 @@ pub fn compile(node: &Node, flags: u8, unicode: bool, ncaps: usize) -> Program {
         prefilter,
     }
 }
-
-// ---------------------------------------------------------------------------------------------
-// executor
 
 enum Frame {
     Choice {
@@ -876,7 +826,6 @@ pub(crate) fn is_lt(c: u32) -> bool {
     matches!(c, 0x0A | 0x0D | 0x2028 | 0x2029)
 }
 
-/// Reusable executor buffers (a match iterator keeps one across matches).
 #[derive(Default)]
 pub struct Scratch {
     caps: Vec<usize>,
@@ -890,10 +839,8 @@ pub struct Vm<'a, T> {
     pub caps: Vec<usize>,
     regs: Vec<(u32, usize)>,
     stack: Vec<Frame>,
-    /// Executed instructions plus characters scanned by single-character loops.
     pub steps: u64,
     budget: u64,
-    /// The step budget ran out; every result after that is a failure.
     pub exceeded: bool,
 }
 
@@ -942,7 +889,6 @@ impl<'a, T: Copy + Into<u32>> Vm<'a, T> {
         }
     }
 
-    /// Try a match starting exactly at `start`; returns the end.
     pub fn match_at(&mut self, start: usize) -> Option<usize> {
         self.caps.fill(NONE);
         self.regs.fill((0, NONE));
@@ -953,7 +899,6 @@ impl<'a, T: Copy + Into<u32>> Vm<'a, T> {
         Some(end)
     }
 
-    /// Pop frames down to `depth` (exclusive), restoring captures and registers.
     fn unwind(&mut self, depth: usize) {
         while self.stack.len() > depth {
             match self.stack.pop() {
@@ -964,7 +909,6 @@ impl<'a, T: Copy + Into<u32>> Vm<'a, T> {
         }
     }
 
-    /// Drop the choice points above the barrier at `depth`, keeping the undo records.
     fn commit(&mut self, depth: usize) {
         let tail = self.stack.split_off(depth);
         for f in tail.into_iter().skip(1) {
@@ -974,7 +918,6 @@ impl<'a, T: Copy + Into<u32>> Vm<'a, T> {
         }
     }
 
-    /// Run a sub-program (lookaround or fixed-repeat body) atomically.
     fn sub(&mut self, body: usize, pos: usize) -> Option<usize> {
         let depth = self.stack.len();
         self.stack.push(Frame::Barrier);
@@ -1110,7 +1053,6 @@ impl<'a, T: Copy + Into<u32>> Vm<'a, T> {
         loop {
             self.steps += 1;
             if self.steps > self.budget {
-                // Out of budget: fail this and every enclosing attempt (no choice points left).
                 self.exceeded = true;
                 self.stack.clear();
                 return None;

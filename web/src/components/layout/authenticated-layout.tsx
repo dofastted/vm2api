@@ -14,9 +14,7 @@ import { BackendModeBanner } from '@/features/afo/backend-mode-banner'
 type AuthenticatedLayoutProps = {
   children?: ReactNode
   headerActions?: ReactNode
-  /** 手机版的顶栏，传了就换掉电脑版那一条。 */
   header?: ReactNode
-  /** 手机版的底部导航。 */
   bottomNav?: ReactNode
 }
 
@@ -35,15 +33,10 @@ export function AuthenticatedLayout({
           <AppSidebar />
           <SidebarInset
             className={cn(
-              // Set content container, so we can use container queries
               '@container/content min-w-0 pt-safe',
 
-              // If layout is fixed, set the height
-              // to 100dvh to match mobile dynamic viewport height
               'has-data-[layout=fixed]:h-dvh',
 
-              // If layout is fixed and sidebar is inset on md+,
-              // subtract the inset outer margins (md:m-2) to prevent overflow
               'md:peer-data-[variant=inset]:has-data-[layout=fixed]:h-[calc(100dvh-(var(--spacing)*4))]'
             )}
           >

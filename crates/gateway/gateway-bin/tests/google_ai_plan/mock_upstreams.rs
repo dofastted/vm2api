@@ -197,6 +197,7 @@ pub(crate) async fn spawn_mock_craggemini_uds(sock_path: &Path) -> Arc<AtomicUsi
 #[derive(Clone, Debug)]
 pub(crate) enum MockInteractionsMode {
     Normal,
+    DisconnectBeforeHeaders,
     TruncatedAfterFirstDelta,
     SseErrorFrame,
     QuotaPerDayExhausted,
@@ -298,16 +299,17 @@ pub(crate) async fn spawn_controllable_google_server(
                         }
                         let current_mode = mode_ref.lock().unwrap().clone();
                         match current_mode {
+                            MockInteractionsMode::DisconnectBeforeHeaders => {
+                                Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+                            }
                             MockInteractionsMode::QuotaPerDayExhausted => {
                                 let raw = r#"{"error":{"code":429,"message":"Resource exhausted.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerUserPerModel","quotaValue":"1000000"}]}]}}"#;
-                                Ok::<_, Infallible>(
-                                    axum::http::Response::builder()
-                                        .status(StatusCode::TOO_MANY_REQUESTS)
-                                        .header("content-type", "application/json")
-                                        .header("retry-after", "3660")
-                                        .body(Full::new(Bytes::from(raw)))
-                                        .unwrap(),
-                                )
+                                Ok(axum::http::Response::builder()
+                                    .status(StatusCode::TOO_MANY_REQUESTS)
+                                    .header("content-type", "application/json")
+                                    .header("retry-after", "3660")
+                                    .body(Full::new(Bytes::from(raw)))
+                                    .unwrap())
                             }
                             MockInteractionsMode::QuotaPerDayZero => {
                                 let raw = r#"{"error":{"code":429,"message":"Resource exhausted.","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerUserPerModel","quotaValue":"0"}]}]}}"#;

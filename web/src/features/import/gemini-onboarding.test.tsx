@@ -532,7 +532,6 @@ test('ignores a second retry click while the first request is still in flight', 
   await new Promise((r) => setTimeout(r, 0))
   expect(fetchMock).toHaveBeenCalledTimes(1)
 
-  // 失败后放开，可以再试
   fail(new Error('offline'))
   await first
   void retry()

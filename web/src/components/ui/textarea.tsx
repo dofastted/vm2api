@@ -3,7 +3,6 @@ import { NO_AUTOFILL_INPUT_PROPS } from '@/lib/autofill'
 import { cn } from '@/lib/utils'
 
 type TextareaProps = React.ComponentProps<'textarea'> & {
-  /** 仅鉴权表单显式开启；其余页面默认禁止 Chrome 自动填充。 */
   allowAutofill?: boolean
 }
 

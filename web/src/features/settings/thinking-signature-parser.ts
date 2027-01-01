@@ -1,8 +1,3 @@
-/**
- * 思考指纹库解析与合并（纯逻辑，不依赖浏览器 API，可直接单测）。
- * 与后端 vm2-core / gateway-sanitize 保持同一上限与字符校验契约。
- */
-
 export const MAX_THINKING_SIGNATURES = 2048
 export const MAX_THINKING_SIGNATURE_CHARS = 32_768
 
@@ -244,7 +239,6 @@ function collectFromJson(
   for (const key of CONTAINER_KEYS) {
     if (!(key in node)) continue
     const child = node[key]
-    // `data` 可能是 redacted_thinking 的字符串载荷，只有数组或对象才继续递归。
     if (key === 'data' && typeof child === 'string') continue
     const childListMode: ListMode =
       !errorOnly && STRING_LIST_CONTAINER_KEYS.has(key) && Array.isArray(child)
@@ -390,7 +384,6 @@ function extractFromFieldSnippets(text: string): string[] {
     out.push(candidate)
   }
 
-  // 优先匹配严格 JSON 双引号键值（避免截断 JSON 正文里出现 signature='...' 时被一并抓取）。
   const strictJsonFieldRe =
     /(?<!\\)"(?:thinking_)?(?:signature|fingerprint)"\s*:\s*"([^"\r\n]+)"/gi
   for (const match of text.matchAll(strictJsonFieldRe)) {
@@ -439,14 +432,11 @@ export function parseThinkingSignatureTextBlock(
     }
   }
 
-  // 1. SSE `data: ...` 事件块（含拆分的 signature_delta）。
   const sseSigs = extractFromSseLines(cleaned)
   if (sseSigs.length) {
     return { ok: true, signatures: sseSigs, source: 'sse' }
   }
 
-  // 2. 完整 JSON（允许复制数组项时带末尾逗号）或不带外层花括号的键值对片段。
-  //    一旦语法本身是合法 JSON 对象/数组但未包含有效签名，直接报错而不再回退到正则误抓正文。
   const noTrailingComma = cleaned.replace(/,\s*$/, '').trim()
   const directJson = tryParseJsonSyntax(noTrailingComma)
   if (directJson.parsed) {
@@ -483,13 +473,11 @@ export function parseThinkingSignatureTextBlock(
     }
   }
 
-  // 3. 文本中的 signature/fingerprint 字段片段。
   const fieldSigs = extractFromFieldSnippets(cleaned)
   if (fieldSigs.length) {
     return { ok: true, signatures: fieldSigs, source: 'field' }
   }
 
-  // 4. 单个原始指纹字符串（允许外层引号和末尾逗号）。
   let token = cleaned.replace(/,\s*$/, '').trim()
   if (
     token.length >= 2 &&

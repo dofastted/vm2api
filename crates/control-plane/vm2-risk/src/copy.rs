@@ -1,14 +1,4 @@
-//! Error bodies, the persisted-punishment disposition Sub2 mirrors, and the refusal-guard texts.
-//!
-//! Ports:
-//! - core/errors.mjs: `makeError` :562, `policyDisposition` :388, `normalizeWireDisposition`
-//!   :414, `withPolicyDisposition` :432, `makeRefusalGuardError` :461, `REFUSAL_GUARD_MESSAGE` :349.
-//! - core/refusal-guard.mjs: `refusalBlockSuffix` :879, `refusalGuardError` :942.
-//! - protocol/intercept-stats.mjs: `gateVerdict` :86.
-//!
-//! Fork 1.4.236.1: no ban is permanent, so every timed ban is reported to Sub2 as
-//! `action: "cooldown"` with its `expires_at`; Sub2 turns a new `cooldown` into a timed user
-//! restriction (a new `device_ban` would be permanent there).
+//! Timed bans are reported to Sub2 as `cooldown` with `expires_at`; `device_ban` is permanent there.
 
 use crate::js::{self, Obj, get, rs, vs};
 use gateway_store::vm2_risk_repo::js_compat::{
@@ -20,12 +10,9 @@ use vm2_jscompat::string::{JsString, collapse_space, slice_head, trim, w};
 
 pub const REFUSAL_GUARD_MESSAGE: &str =
     "Request blocked by the refusal guard. Anthropic's API previously refused this pattern.";
-/// `ErrorType.POLICY`.
 pub const ERROR_TYPE_POLICY: &str = "policy_blocked";
-/// `ErrorCode.REFUSAL_GUARD`.
 pub const ERROR_CODE_REFUSAL_GUARD: &str = "refusal_guard";
 
-/// `REFUSAL_GUARD_MESSAGES[kind]` (errors.mjs:352).
 fn refusal_guard_message(kind: &str) -> String {
     match kind {
         "similar" => format!("{REFUSAL_GUARD_MESSAGE} 当前提示词与曾被拒答的内容相似。"),
@@ -43,18 +30,14 @@ const REFUSAL_GUARD_KINDS: &[&str] = &[
     "exact", "similar", "device", "cooldown", "session", "upstream",
 ];
 
-/// A Node `{ status, body }` error (plus `errorDetails` for refusal-guard errors).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ErrorResult {
     pub status: u16,
-    /// `{ error: { type, code, message, param?, details?, request_id? } }`.
     pub body: Value,
-    /// `errorDetails` (refusal-guard errors only: public details plus internal keys).
     pub error_details: Option<Value>,
 }
 
 impl ErrorResult {
-    /// `body.error`.
     pub fn error(&self) -> Option<&Object> {
         self.body.get("error").and_then(Value::as_object)
     }
@@ -67,7 +50,6 @@ impl ErrorResult {
             _ => None,
         }
     }
-    /// `body.error.message`.
     pub fn message(&self) -> String {
         self.error()
             .and_then(|e| e.get("message"))
@@ -75,7 +57,6 @@ impl ErrorResult {
             .map(rs)
             .unwrap_or_default()
     }
-    /// The Node object (`{status, body[, errorDetails]}`).
     pub fn to_value(&self) -> Value {
         let mut o = Obj::new()
             .num("status", f64::from(self.status))
@@ -87,7 +68,6 @@ impl ErrorResult {
     }
 }
 
-/// errors.mjs:562 `makeError({ type, code, message, param, details, status, request_id })`.
 pub fn make_error(
     error_type: &str,
     code: &str,
@@ -120,8 +100,6 @@ pub fn make_error(
     }
 }
 
-// ------------------------------------------------------------------------------ disposition
-
 const DISPOSITION_ACTIONS: &[&str] = &["reject", "cooldown", "device_ban"];
 const DISPOSITION_BASES: &[&str] = &["jev", "hard_regex", "upstream"];
 const STRIKE_EXEMPTIONS: &[&str] = &[
@@ -132,8 +110,6 @@ const STRIKE_EXEMPTIONS: &[&str] = &[
 ];
 static STRIKE_FINGERPRINT: Re = Re::new(r"^ask:[0-9a-f]{64}$", "");
 
-/// Arguments of `policyDisposition({...})`. Fields that are not strings / numbers in JS behave as
-/// absent, so the typed options cover every input.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DispositionInput {
     pub action: Option<String>,
@@ -147,7 +123,6 @@ pub struct DispositionInput {
     pub strike_exempt: Option<String>,
 }
 
-/// What the gate actually persisted (errors.mjs:388 `policyDisposition`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Disposition {
     pub action: &'static str,
@@ -161,14 +136,12 @@ pub struct Disposition {
     pub strike_exempt: Option<&'static str>,
 }
 
-/// `nullableString(value)`.
 fn nullable_string(v: Option<&str>) -> Option<String> {
     let units = w(v?);
     let t = trim(&units);
     if t.is_empty() { None } else { Some(rs(t)) }
 }
 
-/// `rfc3339OrNull(value)`: `Date.parse` (ISO forms) → `toISOString()`.
 fn rfc3339_or_null(v: Option<&str>) -> Option<String> {
     let raw = v?;
     if trim(&w(raw)).is_empty() {
@@ -182,7 +155,6 @@ fn pick(set: &[&'static str], v: Option<&str>) -> Option<&'static str> {
     set.iter().copied().find(|s| *s == v)
 }
 
-/// errors.mjs:388 `policyDisposition(input)`.
 pub fn policy_disposition(input: &DispositionInput) -> Disposition {
     let kind = pick(DISPOSITION_ACTIONS, input.action.as_deref()).unwrap_or("reject");
     let strikes = input
@@ -222,12 +194,10 @@ pub fn policy_disposition(input: &DispositionInput) -> Disposition {
 }
 
 impl Disposition {
-    /// The plain `reject` with no device (`policyDisposition()`).
     pub fn reject() -> Disposition {
         policy_disposition(&DispositionInput::default())
     }
 
-    /// The wire object, in Node key order.
     pub fn to_value(&self) -> Value {
         let opt = |s: &Option<String>| s.as_deref().map_or(Value::Null, vs);
         let mut o = Obj::new()
@@ -254,7 +224,6 @@ impl Disposition {
     }
 }
 
-/// errors.mjs:414 `normalizeWireDisposition(value)` for a JSON value.
 pub fn normalize_wire_disposition(value: Option<&Value>) -> Disposition {
     let Some(v @ Value::Object(_)) = value else {
         return Disposition::reject();
@@ -276,7 +245,6 @@ pub fn normalize_wire_disposition(value: Option<&Value>) -> Disposition {
     })
 }
 
-/// errors.mjs:432 `withPolicyDisposition(error, disposition)`: merge into `body.error.details`.
 pub fn with_policy_disposition(error: &mut ErrorResult, disposition: &Disposition) {
     let wire = normalize_wire_disposition(Some(&disposition.to_value())).to_value();
     let Some(e) = error.error_mut() else { return };
@@ -290,7 +258,6 @@ pub fn with_policy_disposition(error: &mut ErrorResult, disposition: &Dispositio
 
 static REQUEST_UUID: Re = Re::new(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", "i");
 
-/// errors.mjs:461 `makeRefusalGuardError({ requestId, blockedBy, sourceRequestId, details, message })`.
 pub fn make_refusal_guard_error(
     request_id: Option<&str>,
     blocked_by: &str,
@@ -349,17 +316,12 @@ pub fn make_refusal_guard_error(
     error
 }
 
-// ------------------------------------------------------------------------------ refusal guard text
-
-/// A stored-refusal match (`matchStoredRefusal` result, or `{ kind: 'cooldown' }`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RefusalMatch {
-    /// `device` | `exact` | `similar` | `session` | `cooldown`.
     pub kind: String,
     pub device_id: String,
     pub fingerprint: Option<String>,
     pub score: Option<f64>,
-    /// `match.row` as the Node record object (device ban / guard record / session row).
     pub row: Option<Value>,
 }
 
@@ -384,12 +346,10 @@ struct Suffix {
     details: Option<Object>,
 }
 
-/// `String(x || '').replace(/\s+/g, ' ').trim().slice(0, 80)`.
 fn ban_text(v: Option<&Value>) -> JsString {
     slice_head(trim(&collapse_space(&js::string_or_empty(v))), 80).to_vec()
 }
 
-/// refusal-guard.mjs:879 `refusalBlockSuffix(match)`.
 fn refusal_block_suffix(m: &RefusalMatch) -> Option<Suffix> {
     match m.kind.as_str() {
         "device" => {
@@ -508,7 +468,6 @@ fn refusal_block_suffix(m: &RefusalMatch) -> Option<Suffix> {
 
 const NEW_SESSION_HINT: &str = "请开一个新会话再继续。";
 
-/// refusal-guard.mjs:942 `refusalGuardError(requestId, match)`.
 pub fn refusal_guard_error(request_id: Option<&str>, m: &RefusalMatch) -> ErrorResult {
     let extra = refusal_block_suffix(m);
     let message = match &extra {
@@ -535,7 +494,6 @@ pub fn refusal_guard_error(request_id: Option<&str>, m: &RefusalMatch) -> ErrorR
     )
 }
 
-/// intercept-stats.mjs:86 `gateVerdict({ kind, by, keyword, rule })` (the `intercept` log field).
 pub fn gate_verdict(pass: bool, by: &str, keyword: &str, rule: &str) -> String {
     let v = Obj::new()
         .str("kind", if pass { "pass" } else { "block" })

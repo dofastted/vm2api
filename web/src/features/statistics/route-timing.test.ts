@@ -104,10 +104,7 @@ describe('real TanStack Router timing: parent _authenticated beforeLoad vs child
       expect(events).toContain('fetch:me:start')
     })
 
-    // While /api/panel/me is still in-flight:
-    // 1. Public chart chunk preload SHOULD already have started concurrently with me.
     expect(events).toContain('chart-chunk-import')
-    // 2. Protected statistics API queries MUST NOT fire before ACL (me) resolves.
     expect(events).not.toContain('fetch:overview')
     expect(events).not.toContain('fetch:active-sessions')
     expect(events).not.toContain('fetch:chart')
@@ -122,7 +119,6 @@ describe('real TanStack Router timing: parent _authenticated beforeLoad vs child
     )
     await loadPromise
 
-    // After me resolves, child statistics loader fires all 4 API queries in parallel
     await vi.waitFor(() => {
       expect(events).toContain('fetch:overview')
       expect(events).toContain('fetch:active-sessions')

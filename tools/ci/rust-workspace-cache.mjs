@@ -1,39 +1,4 @@
 #!/usr/bin/env node
-/**
- * Content-addressed mtime restoration and artifact pruning for rolling Rust
- * workspace CI caches.
- *
- * Cargo checks `source_mtime > target/debug/.fingerprint/<crate>/invoked.timestamp`
- * to decide whether a cached workspace crate must be recompiled. On a fresh CI
- * checkout every file gets the current wall-clock mtime, defeating workspace crate
- * caching even when 36 of 38 crates are byte-identical to the cached `dev` build.
- *
- * Soundness protocol (CACHE_VERSION = 4):
- *   1. `stamp` discovers the full workspace package graph via `cargo metadata`
- *      (never hardcoded crate lists) and computes the exact set of packages
- *      verified fresh by THIS build (`--built-workspace` or `--built-closure <pkgs>`,
- *      minus `--drop-crates`, and restricted to library-bearing packages when
- *      `--built-targets lib`).
- *   2. Every unverified workspace package (dropped crates AND any crate outside
- *      this build's dependency closure, such as `proxy-daemon` when stamping
- *      `gateway-bin-unit`, or any future crate) is:
- *      - Purged completely from `target/debug/{deps,.fingerprint,build}` (all its
- *        lib/bin/test/example/bench/build-script targets), AND
- *      - Excluded from `manifest.files` (and its `.fingerprint/` is never
- *        normalized), so subsequent jobs ALWAYS compile it fresh from source.
- *   3. When `--built-targets lib`, any non-library `.fingerprint/` entries
- *      (`test-*`, `bin-*`, `bench-*`, `example-*`) and their matching `deps/*-<hash>*`
- *      files are also purged so stale test/bin targets can never survive a `--lib`
- *      stamp.
- *   4. `restore` validates `version === 4` and `workspaceRoot` (rejecting older v3
- *      or mismatched manifests fail-closed), normalizes ONLY `verifiedPackages`
- *      `.fingerprint/` + `build/` entries to `FINGERPRINT_EPOCH` (2020-01-02Z),
- *      sets unchanged clean files in `manifest.files` to `FIXED_EPOCH` (2020-01-01Z),
- *      sets changed/added/dirty/unverified files to `dirtySec = max(FINGERPRINT_EPOCH + 10,
- *      nowSec - 2)`, and on any file deletion since `manifest.files` marks ancestor
- *      directories + owning package `Cargo.toml`/`build.rs` dirty and purges that
- *      package's cached `.fingerprint/` + `build/` entries.
- */
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -46,7 +11,6 @@ export const FIXED_EPOCH = 1577836800 // 2020-01-01T00:00:00Z
 export const FINGERPRINT_EPOCH = 1577923200 // 2020-01-02T00:00:00Z
 export const DEFAULT_MANIFEST_PATH = '/tmp/vm2api-ws-cache/manifest.json'
 
-// Directories tracked via `cargo:rerun-if-changed=<dir>` in workspace build scripts.
 export const WATCHED_BUILD_DIRS = [
   { dir: 'migrations', buildScript: 'crates/control-plane/vm2-store/build.rs', ownerPackage: 'vm2-store' },
   {
@@ -79,7 +43,6 @@ function listDirtyPaths(root) {
     const xy = entry.slice(0, 2)
     const filePath = normalizeRel(entry.slice(3))
     if (filePath && filePath !== 'target' && !filePath.startsWith('target/')) dirty.add(filePath)
-    // Rename/copy entries emit a second NUL-terminated path for the source.
     if ((xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') && i + 1 < tokens.length) {
       i++
       const orig = normalizeRel(tokens[i])
@@ -169,11 +132,6 @@ function touchAncestorsUpTo(root, relPath, stopRelDir, epochSec) {
   }
 }
 
-/**
- * Inspect workspace packages, target names, root dirs, and inter-package deps
- * using `cargo metadata --format-version 1 --no-deps`. Fails closed (returns null)
- * on error so callers never assume unverified crates are cached.
- */
 export function inspectWorkspacePackages(root = REPO_ROOT, { cargoBin = process.env.CARGO || 'cargo' } = {}) {
   const absRoot = fs.realpathSync(path.resolve(root))
   const args = ['metadata', '--format-version', '1', '--no-deps']
@@ -223,11 +181,6 @@ export function inspectWorkspacePackages(root = REPO_ROOT, { cargoBin = process.
   return packages
 }
 
-/**
- * Compute the exact set of workspace packages verified fresh by a Cargo command.
- * Fail-closed: optional workspace dependencies and packages without a lib target
- * (when `builtTargets === 'lib'`) are never assumed compiled.
- */
 export function resolveVerifiedPackages(
   packages,
   { builtScope = '', builtRoots = [], includeRootDevDeps = false, builtTargets = 'lib', dropCrates = [] } = {},
@@ -249,7 +202,6 @@ export function resolveVerifiedPackages(
       if (!pkg) continue
       for (const dep of pkg.dependencies) {
         if (!packages.has(dep.name)) continue
-        // Fail closed on optional workspace dependencies.
         if (dep.optional) continue
         const isAllowedKind =
           dep.kind === null || dep.kind === 'build' || (isRoot && includeRootDevDeps && dep.kind === 'dev')
@@ -260,7 +212,6 @@ export function resolveVerifiedPackages(
       }
     }
   } else {
-    // Unknown or missing build scope: fail closed.
     return new Set()
   }
 
@@ -416,10 +367,6 @@ export function normalizeTargetFingerprints(
       }
     }
   }
-  // Only normalize verified workspace crates' `.fingerprint/` and `build/` entries.
-  // External registry crates live under `~/.cargo/registry/src/` with 2024+ tarball
-  // mtimes; lowering their fingerprints to 2020 would falsely mark every external
-  // `build.rs` crate (ring, zstd-sys, generic-array, num-traits, ...) dirty on every run.
   for (const sub of ['.fingerprint', 'build']) {
     const subDir = path.join(targetProfileDir, sub)
     if (!fs.existsSync(subDir)) continue
@@ -488,9 +435,6 @@ export function restoreMtimes({
 
   const { files, dirty, watchedDirs } = collectTrackedState(root)
   const packageRoots = manifest.packageRoots && typeof manifest.packageRoots === 'object' ? manifest.packageRoots : {}
-  // Strictly newer than FINGERPRINT_EPOCH (immune to cross-runner clock skew) yet strictly
-  // older than `nowSec` so a second Cargo command in the same job (e.g. `cargo test --doc`)
-  // sees `dirtySec < invoked.timestamp` and never recompiles modified crates twice.
   const dirtySec = Math.max(FINGERPRINT_EPOCH + 10, Math.floor(nowSec) - 2)
 
   let unchanged = 0
@@ -504,8 +448,6 @@ export function restoreMtimes({
       if (safeSetMtime(full, FIXED_EPOCH)) unchanged++
     } else {
       if (safeSetMtime(full, dirtySec)) changed++
-      // If a file was newly added inside a verified package, touch ancestor dirs
-      // and build.rs so directory-scanning build scripts detect the addition.
       if (!(rel in manifest.files)) {
         const owner = findOwningPackage(rel, packageRoots)
         if (owner) {
@@ -529,9 +471,6 @@ export function restoreMtimes({
     }
   }
 
-  // Detect files that existed in the stamped manifest but were deleted in this checkout.
-  // Touch ancestor dirs + owning package Cargo.toml/build.rs and purge the owning
-  // package's cached fingerprints so Cargo is guaranteed to recompile it.
   for (const prevRel of Object.keys(manifest.files)) {
     if (!(prevRel in files)) {
       deleted++
@@ -593,7 +532,6 @@ export function pruneTargetDir(
     removedBytes += res.removedBytes
   }
 
-  // 1. Remove incremental dir and top-level linked binaries/files (e.g. kin-gateway, *.d).
   for (const entry of fs.readdirSync(targetProfileDir, { withFileTypes: true })) {
     const full = path.join(targetProfileDir, entry.name)
     if (entry.name === 'incremental' || entry.isFile()) {
@@ -601,7 +539,6 @@ export function pruneTargetDir(
     }
   }
 
-  // Determine the full set of unverified workspace packages to purge completely.
   const unverifiedNames = new Set(dropCrates.map((s) => s.trim()).filter(Boolean))
   if (packages && verifiedPackages) {
     for (const pkgName of packages.keys()) {
@@ -610,9 +547,6 @@ export function pruneTargetDir(
   }
   const droppedPrefixes = buildPrefixesForPackages(packages, unverifiedNames)
 
-  // 2. When stamping a `--lib` build, purge any non-library `.fingerprint/` entries
-  //    (test-lib, test-bin, test-integration-test, bin, bench, example) belonging to
-  //    workspace crates and record their 16-hex hashes to remove matching `deps/` files.
   let removedNonLibFingerprints = 0
   const staleHashes = new Set()
   const fpRoot = path.join(targetProfileDir, '.fingerprint')
@@ -634,8 +568,6 @@ export function pruneTargetDir(
     }
   }
 
-  // 3. Clean `deps/`: remove linked executables, unverified workspace crates, and
-  //    artifacts matching purged non-lib fingerprint hashes.
   const depsDir = path.join(targetProfileDir, 'deps')
   if (fs.existsSync(depsDir)) {
     for (const entry of fs.readdirSync(depsDir, { withFileTypes: true })) {
@@ -666,7 +598,6 @@ export function pruneTargetDir(
     }
   }
 
-  // 4. Clean `.fingerprint/` and `build/` for all unverified/dropped crates.
   if (droppedPrefixes.size > 0) {
     for (const sub of ['.fingerprint', 'build']) {
       const subDir = path.join(targetProfileDir, sub)
@@ -724,8 +655,6 @@ export function stampCache({
   }
 
   const { files, dirty, watchedDirs } = collectTrackedState(root)
-  // Exclude dirty files and ALL files belonging to unverified workspace packages
-  // (or all workspace files if metadata inspection failed closed).
   const cleanFiles = Object.create(null)
   let unverifiedFilesExcluded = 0
   if (verifiedPackages.size > 0) {
@@ -739,7 +668,6 @@ export function stampCache({
     }
   }
 
-  // Only keep watchedDirs entries whose owning package is verified fresh.
   const keptWatchedDirs = Object.create(null)
   for (const { dir, ownerPackage } of WATCHED_BUILD_DIRS) {
     if (!ownerPackage || verifiedPackages.has(ownerPackage)) {

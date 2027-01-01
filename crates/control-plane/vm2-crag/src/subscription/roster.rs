@@ -1,15 +1,3 @@
-//! The H2 seat roster (`crag-subscription.mjs:1772-1860`, `:1963-2228`, `:2322-2429`, `:2827-2923`):
-//! crash-safe roster intents, deferred releases, bind / reissue, start-time reclaim of a confirmed
-//! stopped seat, guest (re)publication, and teardown.
-//!
-//! **H2 rule**: a slot's seat is released at the Authority only after its teardown is confirmed
-//! (`teardownConfirmed === true`, which the execution layer sets only when the Engine API answers
-//! 404 for the container). A failed destroy returns with the intent still `proven: false` (the host
-//! stays `sync_pending` and the next delete resumes it); an unconfirmed one fails with
-//! `crag_subscription_teardown_unconfirmed`; an error never reaches the release. Start-time reclaim
-//! and the release on a stop (`seats.rs`) take a seat only from a slot whose stop is confirmed, and
-//! (deviation, DIFFERENCES.md) never treat a slot whose permit cannot be read as an orphan.
-
 use super::files::MAX_DEFERRED_RELEASE_BYTES;
 use super::rights::{Confirmed, LocalRights, Previous};
 use super::{
@@ -25,14 +13,10 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 const MAX_DEFERRED_RELEASES: usize = 10_000;
-/// Longest one slot may take in a KVM guest retry pass (a local agent RPC times out at 10 s).
 pub const KVM_SYNC_SLOT_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
-/// Longest a retry pass starts new slots for (the 15 s job is cut at 30 s).
 pub const KVM_SYNC_PASS_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
 
 impl Inner {
-    /// A renewal can be cancelled after the new grant is saved. Transfer the takeover check
-    /// to per-guest entries before the first delivery so the next pass can finish it.
     fn reconcile_kvm_targets(&mut self, targets: &[Value]) {
         self.kvm_sync
             .retain(|id, _| targets.iter().any(|vm| vm_id(vm) == id));
@@ -70,36 +54,28 @@ fn s<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a str> {
     m.get(k).and_then(Value::as_str)
 }
 
-/// `destroy(requireConfirmation)` result (`destroySlot` / `teardownSlot`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TeardownResult {
     pub ok: bool,
-    /// Set only when the container is confirmed gone (Engine API 404).
     pub teardown_confirmed: bool,
     pub reclaim_pending: bool,
-    /// The rest of the result object (action, runtime, error …), passed through.
     pub extra: Map<String, Value>,
 }
 
-/// `{ seat, activated }` of a bind.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bound {
     pub seat: u64,
     pub activated: Option<LicenseView>,
 }
 
-/// Options of `bindTarget`.
 #[derive(Clone, Copy, Default)]
 pub struct BindOpts<'a> {
     pub reissue_seat: Option<u64>,
     pub install: bool,
     pub allow_reissue: bool,
-    /// `checkTarget()` → the re-resolved target (shop activation), run after the Authority's
-    /// bind reply and before the permit is written.
     pub check_target: Option<&'a (dyn Fn() -> BoxFut<'a, CragResult<Value>> + Send + Sync)>,
 }
 
-/// `releaseStoppedBinding` result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Released {
     pub released: bool,
@@ -109,23 +85,18 @@ pub struct Released {
 }
 
 impl HostSubscription {
-    // ------------------------------------------------------------------ intents
-
-    /// `readRosterIntent()`.
     pub fn read_roster_intent(&self) -> CragResult<Option<Map<String, Value>>> {
         let raw = self.load(&self.paths.roster_intent_file, Some(0o600), 1024, None)?;
         match raw {
             None => Ok(None),
             Some(r) => match js::parse(&r) {
                 Some(Value::Object(m)) => Ok(Some(m)),
-                // JSON.parse of a non-object still "succeeds"; property reads on it yield undefined.
                 Some(_) => Ok(Some(Map::new())),
                 None => Err(CragError::raw("SyntaxError", "roster intent is not JSON")),
             },
         }
     }
 
-    /// `checkNoIntent()`.
     pub fn check_no_intent(&self) -> CragResult<()> {
         let p = &self.paths;
         if self.read_roster_intent()?.is_some()
@@ -144,7 +115,6 @@ impl HostSubscription {
         Ok(())
     }
 
-    /// `beginRosterIntent(intent)`.
     pub fn begin_roster_intent(&self, intent: &Map<String, Value>) -> CragResult<()> {
         fsx::publish(
             &self.env,
@@ -157,16 +127,12 @@ impl HostSubscription {
         Ok(())
     }
 
-    /// `clearRosterIntent()`.
     pub fn clear_roster_intent(&self) -> CragResult<()> {
         fsx::remove(&self.paths.marker)?;
         fsx::remove(&self.paths.roster_intent_file)?;
         Ok(())
     }
 
-    // ------------------------------------------------------------------ deferred releases (H1)
-
-    /// `readDeferredReleases(hostId)` → entries `{ vm_id, permit_sha256, proven }`.
     pub fn read_deferred_releases(&self, host_id: &str) -> CragResult<Vec<Map<String, Value>>> {
         let raw = self.load(
             &self.paths.deferred_release_file,
@@ -237,7 +203,6 @@ impl HostSubscription {
         Ok(())
     }
 
-    /// `saveDeferredRelease(hostId, vmId, permit, proven)`.
     pub fn save_deferred_release(
         &self,
         host_id: &str,
@@ -270,7 +235,6 @@ impl HostSubscription {
         self.write_deferred_releases(host_id, entries)
     }
 
-    /// `removeDeferredRelease(hostId, vmId, permit)`.
     pub fn remove_deferred_release(&self, host_id: &str, vm: &str, permit: &str) -> CragResult<()> {
         let entries = self.read_deferred_releases(host_id)?;
         self.write_deferred_releases(
@@ -282,9 +246,6 @@ impl HostSubscription {
         )
     }
 
-    // ------------------------------------------------------------------ roster sync
-
-    /// `publishInstallBinding(vm, slotPermit, seat, { claims, code })`.
     pub(crate) fn publish_install_binding(
         &self,
         vm: &Value,
@@ -313,7 +274,6 @@ impl HostSubscription {
         Ok(self.license.activate_binding(vm, permit, &opts)?)
     }
 
-    /// `syncRoster(hostId, intent, previous, vm)`: apply a roster intent at the Authority.
     pub async fn sync_roster(
         &self,
         host_id: &str,
@@ -467,7 +427,6 @@ impl HostSubscription {
         self.lock().runtime_reservations.contains(id)
     }
 
-    /// `replayDeferredReleases(hostId, previous)`: release seats whose teardown was proven.
     pub async fn replay_deferred_releases(
         &self,
         host_id: &str,
@@ -539,8 +498,6 @@ impl HostSubscription {
         Ok(confirmed)
     }
 
-    /// `reclaimStoppedSeat(vm, rights, runtime)`: take a seat back from a slot whose stop is
-    /// confirmed (or that is confirmed not to run CRAG), else from an orphaned roster entry.
     pub async fn reclaim_stopped_seat(
         &self,
         vm: &Value,
@@ -568,7 +525,6 @@ impl HostSubscription {
         for target in &targets {
             let permit = match self.license.release_candidate(target, Some(host_id), true) {
                 Ok(p) => p,
-                // A permit belonging to a previous controller does not occupy a seat on this host
                 // and must not block orphan cleanup.
                 Err(e) if e.code == "license_binding_mismatch" => None,
                 Err(_) => {
@@ -627,7 +583,6 @@ impl HostSubscription {
         Err(fail("slot_limit_reached", 409))
     }
 
-    /// `bindForStart(vm, previous, hostId, payloadKeyId, options, runtime)`.
     pub async fn bind_for_start(
         &self,
         vm: &Value,
@@ -693,7 +648,6 @@ impl HostSubscription {
         .await
     }
 
-    /// `assertActive(previous)`.
     pub fn assert_active(&self, previous: Option<&Previous>) -> CragResult<()> {
         match previous {
             Some(p) if (self.env.now_s().max(0) as u64) < p.claims.expires_at => Ok(()),
@@ -701,7 +655,6 @@ impl HostSubscription {
         }
     }
 
-    /// `bindTarget(vm, hostId, previous, machineCode, payloadKeyId, opts)`.
     pub async fn bind_target(
         &self,
         vm: &Value,
@@ -887,8 +840,6 @@ impl HostSubscription {
         outcome
     }
 
-    // ------------------------------------------------------------------ guest publication
-
     async fn kvm_bindings(&self) -> CragResult<Vec<Value>> {
         if !self.env.linux {
             return Ok(Vec::new());
@@ -920,7 +871,6 @@ impl HostSubscription {
             .collect())
     }
 
-    /// `blockKvmBindings()`.
     pub(crate) async fn block_kvm_bindings(&self) -> CragResult<()> {
         for vm in self.kvm_bindings().await? {
             self.host.block_kvm_binding(&vm).await?;
@@ -928,8 +878,6 @@ impl HostSubscription {
         Ok(())
     }
 
-    /// `restoreKvmBindings()`. It checks every running local KVM guest, so it also settles a
-    /// pending startup / takeover reconciliation.
     pub(crate) async fn restore_kvm_bindings(&self) -> CragResult<()> {
         let targets = self.kvm_bindings().await?;
         self.lock().reconcile_kvm_targets(&targets);
@@ -945,12 +893,6 @@ impl HostSubscription {
         Ok(())
     }
 
-    /// Deliver the current host grant to one running local KVM guest (or block it when the slot's
-    /// license is not valid) and record the outcome (#4793). Only a delivery the projection
-    /// confirmed (`Ok(true)`: the guest holds the current files and no `sync-pending` fence)
-    /// clears the slot's entry; a delivery that did not reach the guest (`Ok(false)`) or failed
-    /// stays `Failed`, a block stays `Blocked` so the slot is re-delivered once its license is
-    /// valid again.
     async fn sync_kvm_binding(&self, vm: &Value) -> CragResult<bool> {
         let id = vm_id(vm).to_string();
         let lic = self.license.get_license(vm, true);
@@ -993,17 +935,10 @@ impl HostSubscription {
         }
     }
 
-    /// Running local KVM slots whose guest is not confirmed on the current host grant.
     pub fn kvm_sync_pending(&self) -> std::collections::BTreeMap<String, KvmSync> {
         self.lock().kvm_sync.clone()
     }
 
-    /// The 15 s leader job's pass over [`Self::kvm_sync_pending`] (#4793): nothing else touches a
-    /// guest fenced by a failed delivery until the host rights change again. After startup or a
-    /// leader takeover (`recover()`) every running local KVM guest is checked first, since the
-    /// failures another process recorded are gone. Each slot gets at most
-    /// [`KVM_SYNC_SLOT_BUDGET`], the pass [`KVM_SYNC_PASS_BUDGET`]. A guest cut short by the
-    /// pass deadline gets the first full budget next time.
     pub async fn retry_failed_kvm_bindings(&self) -> CragResult<()> {
         {
             let g = self.lock();
@@ -1088,8 +1023,6 @@ impl HostSubscription {
             .collect()
     }
 
-    /// Push the current host grant to one running remote slot and track failed deliveries so the
-    /// 15 s refresh loop can retry once the node returns online.
     async fn sync_remote_binding(&self, vm: &Value) -> CragResult<bool> {
         let id = vm_id(vm).to_string();
         let lic = self.license.get_license(vm, true);
@@ -1118,12 +1051,10 @@ impl HostSubscription {
         r
     }
 
-    /// Running remote node slots whose latest host grant push has not succeeded yet.
     pub fn remote_sync_pending(&self) -> Vec<String> {
         self.lock().remote_sync_pending.iter().cloned().collect()
     }
 
-    /// `pushRemoteOnlineBindings()` (best effort; failures are queued for periodic retry).
     pub(crate) async fn push_remote_online_bindings(&self) -> CragResult<()> {
         let targets = self.remote_bindings().await;
         self.lock().reconcile_remote_targets(&targets);
@@ -1133,9 +1064,6 @@ impl HostSubscription {
         Ok(())
     }
 
-    /// Retry pending or startup-unverified host grant pushes to running remote cluster slots
-    /// (Docker and KVM) so slots on nodes that were offline during a renewal/rebind or across a
-    /// controller restart converge without manual intervention.
     pub async fn retry_failed_remote_bindings(&self) -> CragResult<()> {
         {
             let g = self.lock();
@@ -1183,7 +1111,6 @@ impl HostSubscription {
         Ok(())
     }
 
-    /// `syncOnlineBindings({ throwOnLocalFailure })`.
     pub(crate) async fn sync_online_bindings(
         &self,
         throw_on_local_failure: bool,
@@ -1196,17 +1123,12 @@ impl HostSubscription {
         self.push_remote_online_bindings().await
     }
 
-    // ------------------------------------------------------------------ teardown (H2)
-
-    /// `teardown(vm, destroy)`: destroy a slot; when it holds a host-subscription seat, release
-    /// that seat only after the destroy is confirmed.
     pub async fn teardown<D>(&self, vm: &Value, destroy: D) -> CragResult<TeardownResult>
     where
         D: FnOnce(bool) -> BoxFut<'static, CragResult<TeardownResult>> + Send,
     {
         let result = self.teardown_seat(vm, destroy).await;
         if result.as_ref().is_ok_and(|r| r.ok) {
-            // A slot created later under the same id did not hold the seat.
             self.forget_released(vm_id(vm));
         }
         result
@@ -1238,8 +1160,6 @@ impl HostSubscription {
         };
         let permit = match self.license.release_candidate(vm, Some(&host_id), true) {
             Ok(p) => p,
-            // A slot carrying a permit from another controller does not hold a seat on this host;
-            // allow teardown to proceed cleanly instead of blocking delete with 403.
             Err(e) if e.code == "license_binding_mismatch" => None,
             Err(e) => return Err(e.into()),
         };
@@ -1317,8 +1237,6 @@ impl HostSubscription {
         .await
     }
 
-    /// `releaseStoppedBinding(vm, { stop })`: free a stopped slot's H2 seat (the stop must be
-    /// confirmed by the runtime inventory first).
     pub async fn release_stopped_binding<S>(
         &self,
         vm: &Value,
@@ -1453,7 +1371,6 @@ impl HostSubscription {
     }
 }
 
-/// `{ host_id, action: 'release', vm_id, permit_sha256, proven: true, reclaim: true }`.
 pub(crate) fn release_intent(host_id: &str, vm: &str, permit: &str) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("host_id".into(), Value::String(host_id.into()));
@@ -1465,14 +1382,11 @@ pub(crate) fn release_intent(host_id: &str, vm: &str, permit: &str) -> Map<Strin
     m
 }
 
-/// The teardown intent before the destroy (`proven: false`).
 fn release_intent_unproven(host_id: &str, vm: &str, permit: Option<&str>) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("host_id".into(), Value::String(host_id.into()));
     m.insert("action".into(), Value::String("release".into()));
     m.insert("vm_id".into(), Value::String(vm.into()));
-    // `permit_sha256: permit` with permit null is dropped by JSON.stringify only when undefined;
-    // a null permit is written as null.
     m.insert(
         "permit_sha256".into(),
         permit

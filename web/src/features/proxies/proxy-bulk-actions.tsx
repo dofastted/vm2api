@@ -6,7 +6,6 @@ import { Button } from '@/components/ui/button'
 import { type ProbeAllResult, probeAllOutcome } from './proxy-results'
 import { useRefreshProxies } from './queries'
 
-/** 整池测通 / 测地理。天天用的两下，放在页头而不是收进设置抽屉。 */
 export function ProxyBulkActions({ empty }: { empty: boolean }) {
   const refresh = useRefreshProxies()
   const probeAll = useMutation({

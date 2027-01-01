@@ -21,6 +21,18 @@ use std::time::{Duration, Instant};
 
 const MAX_POOLED_CLIENTS: usize = 256;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GoogleAiPlanSubmission {
+    #[default]
+    NotSent,
+    InFlight,
+    Rejected,
+}
+
+pub const GOOGLE_AI_PLAN_UNCERTAIN: &str = "google_ai_plan_submission_uncertain";
+pub const GOOGLE_AI_PLAN_UNCERTAIN_MESSAGE: &str =
+    "请求可能已经在上游运行，无法确认已停止，请手动重试。";
+
 pub struct GoogleInteractionsHttpResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -129,6 +141,7 @@ impl GoogleAiPlanClient {
         Ok(client)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_interactions(
         &self,
         env_id: &str,
@@ -137,6 +150,7 @@ impl GoogleAiPlanClient {
         proxy_override: Option<&str>,
         first_byte_timeout: Option<Duration>,
         stream_idle_timeout: Option<Duration>,
+        submission: &mut GoogleAiPlanSubmission,
     ) -> Result<GoogleInteractionsHttpResponse, GatewayError> {
         let cfg = config_override
             .cloned()
@@ -154,6 +168,7 @@ impl GoogleAiPlanClient {
             proxy_override,
             first_byte_timeout,
             stream_idle_timeout,
+            submission,
         )
         .await
     }
@@ -168,6 +183,7 @@ impl GoogleAiPlanClient {
         proxy_override: Option<&str>,
         first_byte_timeout: Option<Duration>,
         stream_idle_timeout: Option<Duration>,
+        submission: &mut GoogleAiPlanSubmission,
     ) -> Result<GoogleInteractionsHttpResponse, GatewayError> {
         let cfg = config_override
             .cloned()
@@ -184,6 +200,7 @@ impl GoogleAiPlanClient {
             proxy_override,
             first_byte_timeout,
             stream_idle_timeout,
+            submission,
         )
         .await
     }
@@ -199,7 +216,9 @@ impl GoogleAiPlanClient {
         proxy_override: Option<&str>,
         first_byte_timeout: Option<Duration>,
         stream_idle_timeout: Option<Duration>,
+        submission: &mut GoogleAiPlanSubmission,
     ) -> Result<GoogleInteractionsHttpResponse, GatewayError> {
+        *submission = GoogleAiPlanSubmission::NotSent;
         let routing_raw = self
             .fleet_store
             .routing_for_vendor(self.fleet_store.routing(), "google");
@@ -304,9 +323,13 @@ impl GoogleAiPlanClient {
                 .headers(req_headers)
                 .body(body_bytes.clone())
                 .send();
+            *submission = GoogleAiPlanSubmission::InFlight;
             let resp = match tokio::time::timeout_at(call_deadline, send_fut).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
+                    if e.is_connect() || e.is_builder() {
+                        *submission = GoogleAiPlanSubmission::NotSent;
+                    }
                     return Err(if e.is_timeout() {
                         GatewayError::UpstreamTimeout(format!(
                             "Google Interactions HTTP request timed out: {e}"
@@ -328,6 +351,13 @@ impl GoogleAiPlanClient {
             let status = resp.status();
             let headers = copy_reqwest_headers(resp.headers());
 
+            if status.is_client_error() || status.is_server_error() {
+                *submission = GoogleAiPlanSubmission::Rejected;
+            } else if !status.is_success() {
+                return Err(GatewayError::Upstream(format!(
+                    "Unexpected Google Interactions HTTP status {status}"
+                )));
+            }
             if status == StatusCode::UNAUTHORIZED && attempt == 0 {
                 force_refresh = true;
                 continue;
@@ -536,7 +566,15 @@ impl GoogleAiPlanClient {
         };
 
         let mut resp = match self
-            .dispatch_interactions(env_id, &outbound, Some(&cfg), None, None, None)
+            .dispatch_interactions(
+                env_id,
+                &outbound,
+                Some(&cfg),
+                None,
+                None,
+                None,
+                &mut GoogleAiPlanSubmission::default(),
+            )
             .await
         {
             Ok(r) => r,
@@ -1021,6 +1059,7 @@ mod tests {
                 None,
                 Some(Duration::from_millis(120)),
                 Some(Duration::from_secs(10)),
+                &mut GoogleAiPlanSubmission::default(),
             )
             .await
         {

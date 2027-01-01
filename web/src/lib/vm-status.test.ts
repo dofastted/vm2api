@@ -1,7 +1,9 @@
 import type { Vm } from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
 import {
+  formatRecoveryHint,
   isTrustedActionUrl,
+  reasonCodeLabel,
   verdictPrimaryView,
   vmHasHealthEvidence,
   vmScopePills,
@@ -1376,6 +1378,37 @@ describe('credential-health unified verdict projection', () => {
     ).toBe(true)
     expect(isTrustedActionUrl('https://evil.example.com/phish')).toBe(false)
     expect(isTrustedActionUrl('javascript:alert(1)')).toBe(false)
+  })
+
+  it('shows identity drift and the recovery action only blocks in enforce mode', () => {
+    const vm = liveVm({
+      health_mode: 'enforce',
+      health_verdict: {
+        credential: { kind: 'needs_user_action', action: 'reauth' },
+        capacity: [],
+        path: { kind: 'ok' },
+        schedulability: { kind: 'blocked' },
+        findings: [
+          {
+            axis: 'credential',
+            code: 'identity_drift',
+            severity: 'action_required',
+            scope: { kind: 'account' },
+            since: Date.now(),
+            recovery: { kind: 'user_action', action: 'reauth' },
+          },
+        ],
+      },
+    })
+    expect(availabilityStateOf(vm)).toBe('unavailable')
+    expect(accountStatus(vm).text).toContain('身份漂移')
+    expect(poolStatus(vm).text).toContain('重新授权')
+    const finding = vm.health_verdict!.findings![0]
+    expect(reasonCodeLabel(finding.code)).toBe('身份漂移')
+    expect(formatRecoveryHint(finding.recovery)).toContain('重新授权')
+    expect(availabilityStateOf({ ...vm, health_mode: 'shadow' })).toBe(
+      'available'
+    )
   })
 
   it('preserves legacy projection when health_mode is shadow or off', () => {

@@ -1,14 +1,9 @@
-//! `metadata.user_id` parsing: the lenient `parseUserId` (identity-rewrite.mjs:761) the session check uses,
-//! and the strict `parseStrictOfficialUserId` (official-cc-verifier.mjs:368) behind `isValidOfficialUserId`.
-
 use crate::js;
 use crate::patterns::{
     HEX64_LOWER, LENIENT_LEGACY_USER_ID, STRICT_LEGACY_USER_ID, UUID_ANY_LOWER, UUIDV4_LOWER,
 };
 use serde_json::Value;
 
-/// `parseUserId(raw)` result. Fields keep the JS values (`raw.session_id || raw.sessionId || ''`), which
-/// for the object form can be any truthy JSON value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LenientUserId {
     pub device_id: Value,
@@ -22,7 +17,6 @@ fn empty() -> Value {
     Value::String(String::new())
 }
 
-/// `a || b || ''`.
 fn first_truthy(obj: &Value, keys: &[&str]) -> Value {
     keys.iter()
         .map(|k| js::prop(Some(obj), k))
@@ -42,7 +36,6 @@ fn lenient_from_object(raw: &Value) -> LenientUserId {
     }
 }
 
-/// `parseUserId(raw)`; `None` is JS `null`.
 pub fn parse_user_id(raw: Option<&Value>) -> Option<LenientUserId> {
     if !js::truthy(raw) {
         return None;
@@ -108,7 +101,6 @@ fn strict_object_ok(obj: &Value) -> bool {
         })
 }
 
-/// `isValidStrictOfficialUserId(raw)` (`parseStrictOfficialUserId(raw) !== null`).
 pub fn is_valid_strict_official_user_id(raw: Option<&Value>) -> bool {
     match raw {
         None | Some(Value::Null) => false,

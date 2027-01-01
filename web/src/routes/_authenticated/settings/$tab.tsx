@@ -16,7 +16,6 @@ export const Route = createFileRoute('/_authenticated/settings/$tab')({
     }
   },
   loader: ({ context }) => {
-    // Non-blocking ensureQueryData: preloads routing on hover without blocking non-routing tabs or bypassing QueryGate error UI.
     void context.queryClient
       .ensureQueryData(routingQueryOptions())
       .catch(() => {})

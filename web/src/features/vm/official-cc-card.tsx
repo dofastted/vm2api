@@ -155,7 +155,6 @@ function toneOf(status?: string): StatusTone {
   return { key: 'none', text: '未初装', cls: 'none' }
 }
 
-/** `blockedReason` 非空时禁用「执行官方初装」并在按钮旁给出原因（如远端节点）。 */
 export function OfficialCcCard({
   vmId,
   enabled = true,
@@ -197,7 +196,6 @@ export function OfficialCcCard({
   const cc = q.data?.status || null
   const running = cc?.status === 'running'
 
-  // The poll stopping is the only signal a background job finished — say so.
   const seen = useRef<string>('')
   const mountedRef = useRef(true)
   useEffect(() => {
@@ -217,7 +215,6 @@ export function OfficialCcCard({
     if (awaitingStart) return
     const st = cc?.status
     if (q.isError) {
-      // 状态读取失败（如短暂 503）不代表后台任务结束，保留在途任务的轮询与跨页签跟踪。
       if (st === 'running') {
         seen.current = 'running'
         if (!tracking) updateTracking(true)
@@ -283,7 +280,6 @@ export function OfficialCcCard({
         d.scheduled === false &&
         d.reason === 'credential_mode_unsupported'
       ) {
-        // 与「刷新凭证」的同名 400 语义不同：这里是初装不适用，不是凭证坏了
         toast.info('官方初装只支持完整 OAuth 凭证，当前实例不适用')
       } else if (d.scheduled === false && d.reason) {
         toast.info(`官方初装未排队 · ${d.reason}`)
@@ -298,7 +294,6 @@ export function OfficialCcCard({
       }
       updateTracking(true)
       try {
-        // 取消提交前或提交期间可能残留的在途 GET，确保读取的是 POST 之后的状态。
         await qc.cancelQueries({ queryKey: targetKey, exact: true })
         if (!mountedRef.current || vmIdRef.current !== targetVmId) return
         const fresh = await qc.fetchQuery({
@@ -312,14 +307,12 @@ export function OfficialCcCard({
           nextStatus === 'ok' ||
           nextStatus === 'error'
         ) {
-          // 若后台在首次 GET 返回前已完成，仍保留 running 标记以触发一次终态提示与详情刷新。
           seen.current = 'running'
         } else {
           updateTracking(false)
         }
       } catch {
         if (!mountedRef.current || vmIdRef.current !== targetVmId) return
-        // 已排入后台任务但首次读取失败，保留跟踪状态等待后续轮询恢复。
         seen.current = 'running'
       } finally {
         if (mountedRef.current && vmIdRef.current === targetVmId) {

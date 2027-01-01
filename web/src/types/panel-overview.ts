@@ -2,7 +2,6 @@ import type { HostMemoryPressure } from './panel-cluster'
 import type { ErrorCollection } from './panel-logs'
 import type { Vm } from './panel-vm'
 
-/** `dashboard.host`。宿主进程资源，来自后端的 `host_stats`。 */
 export type HostStats = {
   cpu_count?: number
   load1?: number
@@ -19,7 +18,6 @@ export type HostStats = {
   memory_pressure?: HostMemoryPressure | null
 }
 
-/** 单个模型家族在 `by_model` 聚合后的一行。 */
 export type OpsModelRow = {
   model?: string
   requests?: number
@@ -39,9 +37,7 @@ type LatencySummary = {
   max_ms?: number | null
 }
 
-/** `GET /request-logs/stats` 的 `window`，也是 `dashboard.ops` 的形状。 */
 export type OpsWindow = {
-  /** 窗口起点，ISO 时间。 */
   since?: string | null
   requests?: number
   success?: number
@@ -56,24 +52,17 @@ export type OpsWindow = {
   output_tokens?: number
   cache_read_tokens?: number
   cache_creation_tokens?: number
-  /** 窗口内实扣合计。 */
   total_cost?: number
   cache_hit_rate?: number | null
-  /** 查询失败时为 null。 */
   sticky?: { selections?: number; hits?: number; rate?: number | null } | null
   qps?: { current?: number; peak?: number; avg?: number }
   tps?: { current?: number; peak?: number; avg?: number }
   duration?: LatencySummary
   ttft?: LatencySummary
   by_model?: OpsModelRow[]
-  /** 查询失败时为 null。 */
   error_collection?: ErrorCollection | null
 }
 
-/**
- * `GET /request-logs/stats` 的 `buckets[]` 一行。`bucket=hour` 时形如
- * `2026-08-30T14:00`（**UTC** 小时，strftime 直接切 ISO 字符串），展示需换回本地。
- */
 export type StatsBucket = {
   bucket: string
   requests?: number
@@ -87,7 +76,6 @@ export type StatsBucket = {
   avg_first_token_ms?: number | null
 }
 
-/** `GET /request-logs/stats` 响应（overview 消费的子集）。 */
 export type RequestLogStats = {
   buckets?: StatsBucket[]
   window?: OpsWindow
@@ -100,10 +88,8 @@ export type Dashboard = {
   summary?: Record<string, unknown>
   health?: { base_url?: string }
   host?: HostStats
-  /** 近 1 小时；查询失败时为 null。 */
   ops?: OpsWindow | null
   muted_error_classes?: string[]
-  /** 今日（北京时间）与累计实扣；查询失败时为 null。 */
   billing?: {
     today?: { total_cost?: number }
     total?: { total_cost?: number }

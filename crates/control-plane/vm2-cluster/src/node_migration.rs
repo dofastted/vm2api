@@ -1,11 +1,3 @@
-//! Node-backed migration steps (`slot-migration-remote.mjs` preflightMigration :68,
-//! preserveMigrationContainer :208, copyMigrationTree :184, publishMigrationTree :221,
-//! rollbackMigrationRuntime :227, finishMigration :261) on top of [`ClusterManager`].
-//!
-//! Boot and diagnosis belong to the slot lifecycle (vm2-slot `power_on` / `diagnose`), so they
-//! are supplied by the caller ([`BootPort`]); the integration test supplies a node boot that
-//! recreates the container from the preserved spec.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,7 +17,6 @@ use crate::remote_fs::run_remote;
 use crate::remote_slot::{NodeSession, inspect, release_remote_egress, stop_remote_slot};
 use crate::ssh::session::shell_quote;
 
-/// Boot / diagnosis / clock of the lifecycle the migration runs inside.
 pub trait BootPort: Send + Sync {
     fn power_on<'a>(
         &'a self,
@@ -34,19 +25,14 @@ pub trait BootPort: Send + Sync {
         bind_subscription: bool,
     ) -> BoxFut<'a, BootOutcome>;
     fn diagnose<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, bool>;
-    /// Other slots booked on the target (`listVms` filtered), bytes incl. KVM overhead.
     fn reserved_on(&self, node_id: &str, except_vm: &str) -> f64;
-    /// The image the target must hold (`slotImageSpec(...).ref` for KVM).
     fn expected_image(&self, vm: &JsObject) -> String;
-    /// The pool's IPv6 switch now; a pool that stays busy counts as off.
     fn ipv6_enabled(&self) -> bool {
         false
     }
-    /// `normalizeVmConfig(routing.vm).allow_tcg` (nodes without /dev/kvm).
     fn allow_tcg(&self) -> bool {
         false
     }
-    /// Node architectures slot images exist for (Node: amd64 only).
     fn node_arches(&self) -> &'static [&'static str] {
         crate::preflight::AMD64
     }
@@ -55,7 +41,6 @@ pub trait BootPort: Send + Sync {
 pub struct NodeMigrationOps {
     pub mgr: Arc<ClusterManager>,
     pub boot: Arc<dyn BootPort>,
-    /// `wait(ms)` (3 s polls / settle); tests shorten it.
     pub poll_scale: f64,
 }
 
@@ -92,8 +77,7 @@ impl NodeMigrationOps {
             ));
         }
         let same = source_node == target;
-        // `preflightNode(target, kvm)` and `(target, docker)`: also creates the private
-        // `<root>/vms` tree the receiver stages into.
+        // Preflight both kvm and docker; also initializes the private <root>/vms staging tree.
         for kvm in [true, false] {
             let check = crate::preflight::preflight_node(
                 &self.mgr,
@@ -537,7 +521,6 @@ impl MigrationOps for NodeMigrationOps {
     }
 }
 
-/// vm2-slot's [`vm2_slot::lifecycle::ClusterPort`] over the manager.
 pub struct ManagerClusterPort(pub Arc<ClusterManager>);
 
 fn step_err(e: ClusterError) -> vm2_slot::lifecycle::StepError {
@@ -604,8 +587,6 @@ impl vm2_slot::lifecycle::ClusterPort for ManagerClusterPort {
                     "此机器不支持 CRAG，只安装标准内核",
                 ));
             }
-            // SLOT_CAPS_NODE = Set(['codex']) (placement.mjs:70): Linux Docker/KVM node slots
-            // support Codex (kernel runs on the control plane); macOS native or host runtime do not.
             if codex_create && (native || runtime == "host") {
                 return Err(vm2_slot::lifecycle::StepError::new(
                     400,

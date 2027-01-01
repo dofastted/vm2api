@@ -1,18 +1,6 @@
 #!/bin/sh
-# Installed as /usr/local/bin/node in the control-plane image, which ships no Node.js.
-#
-# Upgrade scripts that predate the removal of Node (the panel-upgrade.sh, deploy/install.sh and
-# bg-deploy.sh already on an operator's host) still run `node ...` inside the new image. This maps
-# exactly those calls to kin-gateway subcommands. It holds no logic of its own and never pretends:
-# a call it does not know exits non-zero. Current scripts call kin-gateway directly, never this.
-#
-# Earliest supported upgrade source: v2.0.0 (PostgreSQL era; its panel-upgrade.sh, install.sh and
-# bg-deploy.sh call shapes are the ones below).
-# Delete this file, the placeholder scripts/*.mjs in the Dockerfiles and `upgrade-probe`'s old
-# call shape once upgrades from v2.0.253 and older are no longer supported.
 GW=/opt/vm2api/image-bin/kin-gateway
 
-# `node -e <js> <url>` is how v2.0.240..v2.0.253 panel-upgrade.sh download the matching install.sh.
 if [ "$#" = 3 ] && [ "$1" = -e ]; then
   case "$3" in
     https://raw.githubusercontent.com/*/deploy/install.sh)
@@ -20,7 +8,6 @@ if [ "$#" = 3 ] && [ "$1" = -e ]; then
   esac
 fi
 
-# `node --input-type=module -e <js> snapshot|verify <tag> [baseline]`: panel-upgrade.sh's probe.
 if [ "${1:-}" = --input-type=module ] && [ "${2:-}" = -e ]; then
   case "${4:-}" in
     snapshot|verify)
@@ -29,7 +16,6 @@ if [ "${1:-}" = --input-type=module ] && [ "${2:-}" = -e ]; then
   esac
 fi
 
-# bg-deploy.sh up to v2.0.212 pipes the migration guard on stdin.
 if [ "${1:-}" = --no-warnings ] && [ "${2:-}" = --input-type=module ] && [ "${3:-}" = - ] &&
   [ "${BG_MIGRATION_GUARD_CLI:-}" = 1 ]; then
   shift 3
@@ -38,8 +24,6 @@ fi
 
 case "${1:-}" in
   /opt/vm2api/scripts/fetch-payload.mjs|/opt/vm2api/legacy/scripts/fetch-payload.mjs)
-    # Only the crag-debian13 OS asset sync the upgrade scripts run; the flags take their value as
-    # the next word there and as `=value` in the subcommand.
     shift
     dest= manifest= check= pinned= crag=
     while [ "$#" -gt 0 ]; do

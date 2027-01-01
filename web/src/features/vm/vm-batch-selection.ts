@@ -13,7 +13,6 @@ export type VmBatchPermissions = {
   delete: boolean
 }
 
-/** 对齐后端 `vm2-panel/src/acl.rs`：admin 全权；super / user 仅可清冷却/熔断与启停调度。 */
 export function batchActionPermissions(
   role: PanelRole | string | null | undefined
 ): VmBatchPermissions {
@@ -33,7 +32,6 @@ export function canUseVmBatch(
   return p.recover || p.schedule || p.reset || p.delete
 }
 
-/** 支持普通单选切换与 Shift+点击区间连选。 */
 export function toggleRangeSelection(
   orderedIds: readonly string[],
   current: ReadonlySet<string>,

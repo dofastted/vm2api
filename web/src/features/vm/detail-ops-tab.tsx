@@ -108,9 +108,7 @@ type VmOpsTabProps = {
   proxy: VmProxySnap
   savingTimezone: boolean
   onAction: (path: string, body?: unknown) => Promise<boolean> | void
-  /** 该路径的操作正在进行。 */
   busy: (path: string) => boolean
-  /** 终端快捷指令执行后刷新详情。 */
   onRefresh: () => void
   onTimezoneSave: (timezone: string) => void
   onTimezoneFollowProxy: () => void

@@ -1,17 +1,3 @@
-//! `runVmTestChat` (admin/vm-test-chat.mjs:1107): the per-slot request the test schedule
-//! (`runTest`) and the health probe (`runChat`, with `x-kin-health-real: 1`) send.
-//!
-//! - Claude slots validate the Claude credential, bound proxy, and Claude model policy, then build
-//!   plain gateway inbound (`POST /v1/messages`, master key, `x-kin-vm: <id>`,
-//!   `kin-console-test/1.0`, stream, thinking off unless the model is adaptive-only).
-//! - Codex/GPT slots validate the Codex credential, bound proxy, and GPT model policy (including
-//!   `-fast` alias resolution), then build OpenAI Responses inbound (`POST /v1/responses`,
-//!   `codex_cli_rs/<version> (linux x86_64)`, `x-codex-installation-id`, `session-id`,
-//!   `reasoning.effort`, `store: false`, `stream: true`) and parse Responses SSE/JSON replies.
-//!
-//! Both paths send through [`ChatTransport`] (vm2d: the in-process data plane entry; Node: a
-//! loopback HTTP request) and turn the reply into Node's result object.
-
 use serde_json::{Map, Value, json};
 use vm2_sched_helpers::dataplane::model_policy::ModelPolicy;
 use vm2_slotjobs::world::BoxFut;
@@ -25,29 +11,23 @@ pub const CODEX_CATALOG_ORIGINATOR: &str = "codex_cli_rs";
 pub const CODEX_CATALOG_DEFAULT_VERSION: &str = "0.180.0";
 pub const DEFAULT_CODEX_REASONING_EFFORT: &str = "medium";
 
-/// One request handed to the transport (Node `postV1Loopback` arguments).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChatRequest {
     pub path: &'static str,
-    /// Header name → value, in Node's spread order (later keys win; names lower-case).
     pub headers: Vec<(String, String)>,
     pub body: Value,
     pub timeout_ms: u64,
 }
 
-/// The reply as `consumeMessagesResponse` sees it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChatReply {
     pub status: u16,
-    /// Lower-cased header names.
     pub headers: Map<String, Value>,
     pub content_type: String,
     pub body: Vec<u8>,
 }
 
-/// The data plane entry (vm2d) or a scripted fake (tests).
 pub trait ChatTransport: Send + Sync {
-    /// `Err` = the request itself failed (`aborted` when the timeout fired).
     fn send<'a>(&'a self, req: &'a ChatRequest) -> BoxFut<'a, Result<ChatReply, TransportError>>;
 }
 
@@ -58,36 +38,26 @@ pub struct TransportError {
     pub message: String,
 }
 
-/// What the run needs from outside the request (all synchronous reads).
 pub struct ChatInputs<'a> {
     pub vm: Option<&'a Value>,
     pub vm_id: &'a str,
     pub routing: &'a Value,
     pub policy: &'a ModelPolicy,
-    /// Live GPT model policy document (`gpt_model_policy`) used by Codex slots.
     pub gpt_policy: Option<&'a Value>,
     pub api_key: &'a str,
     pub model: &'a str,
     pub prompt: &'a str,
     pub max_tokens: Option<&'a Value>,
-    /// Optional Codex reasoning effort (`reasoning_effort` / `effort`).
     pub reasoning_effort: Option<&'a str>,
     pub timeout_ms: Option<&'a Value>,
     pub extra_headers: &'a [(&'a str, &'a str)],
     pub now: &'a (dyn Fn() -> i64 + Send + Sync),
-    /// `listTestableModels(platform)[0]?.id` when no model was given.
     pub default_model: Option<&'a str>,
-    /// Pre-resolved Codex credential presence (`codex-credentials.json` + `vm.codex`).
     pub codex_has_credential: Option<bool>,
-    /// Pre-resolved Codex catalog client version (or error code such as `invalid_catalog_version`).
     pub codex_catalog_version: Option<Result<&'a str, &'a str>>,
-    /// Require terminal `status: completed` / `response.completed` on `/v1/responses` (preheat).
     pub require_codex_terminal: bool,
-    /// Optional extra content blocks appended to the Codex Responses user message (e.g. `input_audio`).
     pub extra_input_content: Option<&'a [Value]>,
-    /// Skip `gpt_model_policy` enabled-list check for internal probe models (still requires `is_gpt`).
     pub skip_model_policy_check: bool,
-    /// Optional cap on returned `text` length in UTF-16 code units (defaults to 4000).
     pub max_text_chars: Option<usize>,
 }
 
@@ -95,7 +65,6 @@ fn str_or_empty(v: Option<&Value>) -> String {
     if truthy(v) { string(v) } else { String::new() }
 }
 
-/// `credentialModeOfVm` / `testChatCredentialMode` (Claude or Codex).
 pub fn credential_mode(vm: &Value) -> &'static str {
     if vm2_slot::kind::is_codex_vm(&vm2_slot::json_bridge::from_serde(vm)) {
         return "codex";
@@ -133,7 +102,6 @@ pub fn credential_mode(vm: &Value) -> &'static str {
     vm2_oauth::mode::normalize_credential_mode(&raw)
 }
 
-/// `isGptTestModel(model)`.
 fn is_gpt(id: &str) -> bool {
     let s = trim(id).to_lowercase();
     s.starts_with("gpt")
@@ -154,8 +122,6 @@ fn is_gpt(id: &str) -> bool {
         .any(|p| s.starts_with(p))
 }
 
-/// `validateOfficialModel(model)` over the policy catalog (`catalog_mode` policy_only / worker
-/// fed through `ids`): `Ok(canonical)` or the error object.
 pub fn validate_official_model(
     policy: &ModelPolicy,
     model: &str,
@@ -319,7 +285,6 @@ fn policy_alias_to_catalog(policy: &ModelPolicy, raw: &str, ids: &[String]) -> O
     None
 }
 
-/// `resolveCatalogModel(raw, ids)` → the catalog id.
 fn resolve_catalog_model(policy: &ModelPolicy, raw: &str, ids: &[String]) -> Option<String> {
     let m = trim(raw);
     let popped = m.split('/').rfind(|p| !p.is_empty()).unwrap_or(m);
@@ -372,7 +337,6 @@ fn has_v_suffix(l: &str) -> bool {
     })
 }
 
-/// `extractText(body)`.
 fn extract_text(body: Option<&Value>) -> String {
     let Some(b) = body.filter(|b| b.is_object()) else {
         return String::new();
@@ -431,7 +395,6 @@ fn has_word(hay: &str, words: &[&str]) -> bool {
     words.iter().any(|w| l.contains(w))
 }
 
-/// `extractError(result, { wrapHop })`.
 fn extract_error(
     status: u16,
     headers: &Map<String, Value>,
@@ -564,7 +527,6 @@ fn extract_error(
     Value::Object(out)
 }
 
-/// `consumeMessagesResponse(res)` → (ok, status, headers, body, text, usage, stop_reason, model, vm_id).
 struct Consumed {
     ok: bool,
     status: u16,
@@ -581,7 +543,6 @@ fn consume(reply: &ChatReply) -> Consumed {
     let text_body = String::from_utf8_lossy(&reply.body).into_owned();
     let st = reply.status;
     if !(200..300).contains(&st) {
-        // Node: `res.json()` fails, the stream is spent, `res.text()` throws → the fixed message.
         let body = serde_json::from_str::<Value>(&text_body)
             .unwrap_or_else(|_| json!({ "error": { "message": "upstream error" } }));
         return Consumed {
@@ -822,7 +783,7 @@ fn terminal_responses_failure(code: &str, message: String, mut base: Consumed) -
     base
 }
 
-// Test chat normally renders all text. A graded probe must exclude intermediate commentary.
+// Graded probes must exclude intermediate commentary.
 fn final_message(item: &Value) -> Option<String> {
     if item["type"].as_str().is_some_and(|t| t != "message")
         || item["role"].as_str().is_some_and(|r| r != "assistant")
@@ -858,7 +819,6 @@ fn final_response_text(response: &Value) -> Option<String> {
     response["output_text"].as_str().map(str::to_owned)
 }
 
-/// `consumeResponsesResponse(res, { requireTerminal })`.
 fn consume_responses(reply: &ChatReply, require_terminal: bool, final_only: bool) -> Consumed {
     let text_body = String::from_utf8_lossy(&reply.body).into_owned();
     let st = reply.status;
@@ -1292,7 +1252,6 @@ fn log_line(log: &mut Vec<Value>, now: i64, level: &str, message: String) {
     log.push(json!({ "at": vm2_slot::util::iso_from_ms(now), "level": level, "message": message }));
 }
 
-/// `runVmTestChat(opts)` for both Claude (`/v1/messages`) and Codex/GPT (`/v1/responses`) slots.
 pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) -> Value {
     let started = (i.now)();
     let mut log: Vec<Value> = Vec::new();
@@ -1327,7 +1286,6 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
     let js_vm = vm2_slot::json_bridge::from_serde(vm);
     let js_routing = vm2_slot::json_bridge::from_serde(i.routing);
     let is_codex = vm2_slot::kind::is_codex_vm(&js_vm);
-    // normalizeInferenceEngine: every Claude value resolves to `rust` → cli-hop.
     let engine = if is_codex {
         None
     } else {
@@ -1954,8 +1912,6 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
     })
 }
 
-/// `listTestableModels('anthropic')[0]?.id` (vm-test-chat.mjs:106): the public catalog (else the
-/// enabled policy models), GPT ids dropped, haiku < sonnet < opus < other, then `localeCompare`.
 pub fn default_test_model(policy: &ModelPolicy) -> Option<String> {
     let mut ids: Vec<String> =
         vm2_sched_helpers::dataplane::catalog::list_official_models(policy, &[], "model-policy")
@@ -2024,8 +1980,6 @@ fn gpt_rank(id: &str) -> i64 {
     mini * 1000 - major * 10 - minor
 }
 
-/// `listTestableModels('openai')[0]?.id` (`vm-test-chat.mjs:99-128`): enabled GPT models in
-/// `gpt_model_policy`, sorted by `gptRank(id)` then `localeCompare`.
 pub fn default_gpt_test_model(gpt_policy: &Value) -> Option<String> {
     let models = gpt_policy.get("models").and_then(Value::as_object)?;
     let mut ids: Vec<String> = models
@@ -2245,7 +2199,6 @@ mod tests {
         let routing = json!({});
         let now = || 1_700_000_000_000_i64;
 
-        // 1. Valid -fast alias sets service_tier=priority and resolves base model
         let transport = FakeTransport {
             seen: Mutex::new(Vec::new()),
             reply: Ok(ChatReply {
@@ -2296,7 +2249,6 @@ mod tests {
             assert_eq!(sent[0].body["reasoning"]["effort"], "high");
         }
 
-        // 2. Disabled model or Claude model is refused by GPT policy
         let disabled_out = run_vm_test_chat(
             ChatInputs {
                 vm: Some(&vm),
@@ -2326,7 +2278,6 @@ mod tests {
         assert_eq!(disabled_out["ok"], false);
         assert_eq!(disabled_out["error"]["code"], "model_not_allowed");
 
-        // 3. require_codex_terminal rejects SSE stream without response.completed
         let no_term = FakeTransport {
             seen: Mutex::new(Vec::new()),
             reply: Ok(ChatReply {
@@ -2400,7 +2351,6 @@ mod tests {
             }),
         };
 
-        // 1. Unavailable fast alias
         let fast_unavail = run_vm_test_chat(
             ChatInputs {
                 vm: Some(&vm),
@@ -2430,7 +2380,6 @@ mod tests {
         assert_eq!(fast_unavail["ok"], false);
         assert_eq!(fast_unavail["error"]["code"], "model_fast_unavailable");
 
-        // 2. Claude model on Codex slot rejected before transport
         let claude_model = run_vm_test_chat(
             ChatInputs {
                 vm: Some(&vm),
@@ -2461,7 +2410,6 @@ mod tests {
         assert_eq!(claude_model["error"]["code"], "model_not_allowed");
         assert!(transport_401.seen.lock().unwrap().is_empty());
 
-        // 3. 401 maps to oauth_unauthorized
         let unauth = run_vm_test_chat(
             ChatInputs {
                 vm: Some(&vm),

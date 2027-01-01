@@ -878,15 +878,15 @@ pub fn request_has_native_document_options(req: &NormalizedFlatRequest) -> bool 
     })
 }
 
-pub fn request_has_heic_images(req: &NormalizedFlatRequest) -> bool {
-    req.items.iter().any(|item| {
+pub fn has_heic_images(items: &[gateway_ir::FlatItem]) -> bool {
+    items.iter().any(|item| {
         let attachments = match &item.block {
             FlatBlock::Media(media) => std::slice::from_ref(media),
             FlatBlock::ToolResult { attachments, .. } => attachments.as_slice(),
             _ => return false,
         };
         attachments.iter().any(|media| {
-            let mime = media.media_type.trim();
+            let mime = normalized_mime(&media.media_type);
             mime.eq_ignore_ascii_case("image/heic") || mime.eq_ignore_ascii_case("image/heif")
         })
     })

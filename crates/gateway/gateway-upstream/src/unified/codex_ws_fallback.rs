@@ -1,26 +1,30 @@
 use super::{
     AnyUpstreamDecoder, AttemptDiagnostics, Duration, FailoverRunner, HashMap, HeaderMap, Instant,
-    NodeKey, StatusCode, Value, response_stream, stream_tasks,
+    NodeKey, PendingAttemptFailure, StatusCode, UnifiedRawStream, Value, response_stream,
+    stream_tasks,
 };
 use crate::codex_degraded::{CodexTransportKind, extract_codex_header_signals};
+use crate::codex_uds::{CodexBodyStream, CodexCancelOutcome, ResolvedCodexTarget};
 use crate::codex_ws::CodexSessionTransportRecovery;
-use crate::error::{GatewayError, UpstreamTransportKind};
+use crate::error::UpstreamTransportKind;
 use gateway_ir::PlatformPassthrough;
 use gateway_platform::codex_oauth::CodexKernelOptions;
 
 const MIN_RETRY_BUDGET: Duration = Duration::from_secs(5);
 const KERNEL_RELEASE_WAIT: Duration = Duration::from_millis(250);
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(super) struct CodexHttpFallback {
     used: bool,
     available: bool,
+    pub(super) kernel_turn: Option<ResolvedCodexTarget>,
     counted_stalls: HashMap<NodeKey, u64>,
 }
 
 impl CodexHttpFallback {
     pub(super) fn begin_attempt(&mut self) {
         self.available = false;
+        self.kernel_turn = None;
     }
 
     pub(super) fn apply(
@@ -55,8 +59,8 @@ impl CodexHttpFallback {
             })
     }
 
-    pub(super) fn is_ws_dispatch_timeout(&self, err: &GatewayError) -> bool {
-        self.available && err.is_timeout() && !err.to_string().contains("connect codex UDS")
+    pub(super) fn is_ws_dispatch_timeout(&self, err: &crate::error::GatewayError) -> bool {
+        self.available && self.kernel_turn.is_some() && err.is_timeout()
     }
 
     pub(super) fn claim(&mut self, deadline: Instant) -> bool {
@@ -69,6 +73,14 @@ impl CodexHttpFallback {
         self.used = true;
         self.available = false;
         true
+    }
+}
+
+impl PendingAttemptFailure {
+    pub(super) fn with_unconfirmed_codex_cancel(mut self) -> Self {
+        self.canonical.code = "codex_submission_uncertain".into();
+        self.canonical.message = "请求可能已经在上游运行，无法确认已停止，请手动重试。".to_owned();
+        self.with_retry_veto(true)
     }
 }
 
@@ -163,15 +175,44 @@ impl FailoverRunner {
         self.codex_client().direct_ws_http().recovery()
     }
 
-    /// Free `request_id` in the kernel before resending; shared kernels reject duplicate active IDs across slots.
     pub(super) async fn release_codex_kernel_turn(
         &self,
+        fallback: &CodexHttpFallback,
         vm: Option<&gateway_store::VmRuntimeRecord>,
         request_id: &str,
-    ) {
-        if let Some(vm) = vm {
-            self.codex_client().cancel_request(vm, request_id).await;
-            tokio::time::sleep(KERNEL_RELEASE_WAIT).await;
+        response: Option<(&AnyUpstreamDecoder, &mut UnifiedRawStream)>,
+    ) -> bool {
+        let Some(target) = fallback.kernel_turn.as_ref() else {
+            return true;
+        };
+        if let Some((decoder, stream)) = response {
+            if matches!(decoder, AnyUpstreamDecoder::Responses(d) if d.received_terminal_event()) {
+                return true;
+            }
+            *stream = UnifiedRawStream::CodexOrGemini(CodexBodyStream::Buffered(None));
+        }
+        let outcome = match vm {
+            Some(vm) => {
+                self.codex_client()
+                    .cancel_request_at(vm, target, request_id)
+                    .await
+            }
+            None => CodexCancelOutcome::NotAttempted,
+        };
+        match outcome {
+            CodexCancelOutcome::AlreadyEnded => true,
+            CodexCancelOutcome::Cancelled => {
+                tokio::time::sleep(KERNEL_RELEASE_WAIT).await;
+                true
+            }
+            CodexCancelOutcome::NotAttempted | CodexCancelOutcome::Unconfirmed => {
+                tracing::warn!(
+                    request_id,
+                    ?outcome,
+                    "codex cancel unconfirmed; stopping failover"
+                );
+                false
+            }
         }
     }
 }

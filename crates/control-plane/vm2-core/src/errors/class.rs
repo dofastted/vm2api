@@ -1,6 +1,3 @@
-//! Request-log error taxonomy (admin/error-class.mjs): derived from status / error_code / message so
-//! historical rows classify without a migration. Rows are JSON objects shaped like usage_logs rows.
-
 use super::{
     is_third_party_client_message, is_unanswerable_prompt_message, is_upstream_billing_message, re,
 };
@@ -13,7 +10,6 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-/// `ERROR_CLASSES` in declaration order: (id, owner, label).
 pub const ERROR_CLASSES: [(&str, &str, &str); 15] = [
     ("auth", "client", "认证"),
     ("request", "client", "请求格式"),
@@ -32,7 +28,6 @@ pub const ERROR_CLASSES: [(&str, &str, &str); 15] = [
     ("refusal", "provider", "拒答拦截"),
 ];
 
-/// `CODE_MAP` in declaration order (the SQL helpers list it in this order).
 pub const CODE_MAP: &[(&str, &str)] = &[
     ("auth_failed", "auth"),
     ("invalid_api_key", "auth"),
@@ -218,12 +213,10 @@ const SLA_OK_EXTRA: &[&str] = &[
     "pool_wait_queue_full",
     "pool_queue_timeout",
     "pool_overload_cooldown",
-    // Codex media: the tool ran and refused what it was asked to do. `mcp_error` stays out: the
-    // kernel turns every upstream JSON-RPC error into one code, real outages included.
+    // Codex media tool refusal; keep `mcp_error` out because it also covers real outages.
     "mcp_tool_error",
 ];
 
-/// `SLA_OK_ERROR_CODES` in Set insertion order.
 pub fn sla_ok_error_codes() -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
     for c in IGNORED_ERROR_CODES
@@ -254,8 +247,7 @@ pub fn sla_ok_error_sql_list() -> String {
     sql_list(&sla_ok_error_codes())
 }
 
-/// `final_state` values on HTTP 2xx rows that denote a successful completion.
-/// Includes historical local 200 short-circuits that wrote `via` into `final_state`.
+/// HTTP 2xx `final_state` values marking success (includes local 200 short-circuits).
 pub const OK_FINAL_STATES: [&str; 4] = [
     "verified",
     "health-cache",
@@ -273,7 +265,6 @@ pub fn ok_final_state_sql_list() -> String {
 
 pub const DEFAULT_MUTED_ERROR_CLASSES: [&str; 1] = ["auth"];
 
-/// `normalizeMutedErrorClasses` / `resolveMutedErrorClasses` (`None` = field missing → default mute).
 pub fn resolve_muted_error_classes(raw: Js<'_>) -> Vec<String> {
     if matches!(raw, None | Some(Value::Null)) {
         return DEFAULT_MUTED_ERROR_CLASSES
@@ -320,7 +311,6 @@ fn muted_auth_sql() -> String {
     )
 }
 
-/// `excludeErrorClassSql(classes)` (SQLite dialect, translated by the store like Node's sql-compat).
 pub fn exclude_error_class_sql(classes: Js<'_>) -> String {
     let list: Vec<String> = match classes {
         Some(Value::Array(items)) => items.iter().map(|v| to_js_string(Some(v))).collect(),
@@ -421,7 +411,6 @@ fn is_oauth_credential_failure(row: Js<'_>, text: &str, c: &str) -> bool {
     OAUTHISH.is_match(text)
 }
 
-/// `isIgnoredClientCancel(row)`.
 pub fn is_ignored_client_cancel(row: Js<'_>) -> bool {
     let status = status_of(row);
     let c = str_field(row, "error_code");
@@ -434,7 +423,6 @@ pub fn is_ignored_client_cancel(row: Js<'_>) -> bool {
     CANCEL_TEXT.is_match(&hay(row))
 }
 
-/// `isErrorRow(row)`.
 pub fn is_error_row(row: Js<'_>) -> bool {
     if is_ignored_client_cancel(row) {
         return false;
@@ -446,7 +434,6 @@ pub fn is_error_row(row: Js<'_>) -> bool {
     status >= 400.0 || truthy(prop(row, "error_code"))
 }
 
-/// `classifyRequestError(row)` → `{ error_class, error_owner, error_label, error_code }` or `None`.
 pub fn classify_request_error(row: Js<'_>) -> Option<Value> {
     if !is_error_row(row) {
         return None;
@@ -593,7 +580,6 @@ pub fn classify_request_error(row: Js<'_>) -> Option<Value> {
     }))
 }
 
-/// `enrichLogRow(row)`.
 pub fn enrich_log_row(row: &Value) -> Value {
     let mut out = spread(Some(row));
     match classify_request_error(Some(row)) {
@@ -631,8 +617,6 @@ fn resolve_vm_code(vm_id: &str, slot_map: &HashMap<String, String>) -> Value {
     Value::Null
 }
 
-/// Approximation of `String#localeCompare` (ICU root) for slot ids: case-insensitive first,
-/// lowercase before uppercase on ties (see DIFFERENCES.md).
 fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
     let key = |s: &str| {
         s.chars()
@@ -642,7 +626,6 @@ fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
     key(a).cmp(&key(b)).then_with(|| b.cmp(a))
 }
 
-/// `collectErrors(rows, { slotMap })` with an already-resolved slot code map.
 pub fn collect_errors(rows: &[Value], slot_map: &HashMap<String, String>) -> Value {
     struct Group {
         g: Map<String, Value>,
@@ -754,7 +737,6 @@ pub fn collect_errors(rows: &[Value], slot_map: &HashMap<String, String>) -> Val
             grp.g.insert("last_vm_code".into(), vm_code.clone());
         }
         if recent.len() < 30 {
-            // `undefined` fields (ts/request_id/status missing on the row) are dropped by JSON.stringify.
             let mut item = Map::new();
             for k in ["ts", "request_id", "status"] {
                 if let Some(v) = prop(r, k) {

@@ -329,7 +329,6 @@ export function Group({
   )
 }
 
-/** A bordered region of the audit page: list or editor under one heading. */
 export function Panel({
   title,
   hint,
@@ -388,7 +387,6 @@ export function EmptyNotice({
   )
 }
 
-/** Label sits in a fixed column so the inputs and their buttons line up. */
 export function FieldLine({
   label,
   htmlFor,
@@ -479,7 +477,6 @@ export function FoldStack({ children }: { children: React.ReactNode }) {
   )
 }
 
-/** Long rule editors stay closed until asked. The summary stays visible. */
 export function Fold({
   title,
   meta,

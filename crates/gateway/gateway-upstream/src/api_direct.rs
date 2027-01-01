@@ -18,13 +18,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 const SIWC_RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
-// A credential partition can go quiet while its host is busy. Evict
-// sockets before a short (5s) peer keep-alive closes them during a POST.
-// This does not change the deadline or idle limit of an active stream.
 const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
 const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 
-/// TLS verification mode included in the `ApiDirectClient` connection pool key.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum UpstreamTlsMode {
     #[default]
@@ -80,8 +76,6 @@ fn credential_partition_key(endpoint: &ApiEndpointRecord, selected: &SelectedSub
 type BoxedReqwestStream =
     Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
 
-// flate2 retains its header, deflate and trailer state across WouldBlock. Only
-// transport EOF ends a member sequence and permits a successful final read.
 #[derive(Default)]
 struct GzipInput {
     chunk: Bytes,
@@ -114,7 +108,6 @@ struct GzipStream {
     output: Box<[u8]>,
 }
 
-/// Streaming HTTP body returned by `ApiDirectClient` with per-chunk idle timeout.
 pub struct ApiDirectBodyStream {
     inner: BoxedReqwestStream,
     gzip: Option<Box<GzipStream>>,
@@ -254,7 +247,6 @@ impl ApiDirectResponse {
     }
 }
 
-/// Selected sub-key credentials and per-key proxy override for an API-Direct attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectedSubKey {
     pub key_id: Option<String>,
@@ -262,9 +254,6 @@ pub struct SelectedSubKey {
     pub proxy_url: Option<String>,
 }
 
-/// Direct HTTP/2 + SOCKS5 connection pool absorbing `kin-api-kernel` (zero UDS hops).
-/// Caches one `reqwest::Client` per `(normalized_proxy_url, tls_mode)` key and maintains
-/// per-endpoint sub-key round-robin cursors, sub-key cooldowns, and multi-target alias cursors.
 pub struct ApiDirectClient {
     clients: DashMap<PoolKey, reqwest::Client>,
     connect_timeout: Duration,
@@ -326,10 +315,6 @@ impl ApiDirectClient {
         self.sub_key_cooldowns.get(key_id).map(|v| *v)
     }
 
-    /// Return all ready sub-keys for `endpoint` at `now_ms`, excluding `excluded_key_ids`.
-    /// When `api_key_entries` is non-empty and none are ready, returns empty (never falls back
-    /// to legacy `endpoint.api_key`). When `api_key_entries` is empty, preserves legacy single-key
-    /// or unauthenticated local mock/bridge dispatch.
     pub fn ready_sub_keys(
         &self,
         endpoint: &ApiEndpointRecord,
@@ -363,7 +348,6 @@ impl ApiDirectClient {
             .collect()
     }
 
-    /// Select the next sub-key for `endpoint` using per-endpoint round-robin parity with Node `subKeyCursor`.
     pub fn select_sub_key(
         &self,
         endpoint: &ApiEndpointRecord,
@@ -398,8 +382,6 @@ impl ApiDirectClient {
             .is_empty()
     }
 
-    /// Cool down a sub-key on 401, non-refusal 403, or 429 (parity with `handle-protocol.mjs:3561-3576`),
-    /// updating both the in-process overlay map and `RuntimeViewStore` (SQLite/PG + memory cache).
     pub async fn mark_sub_key_cooldown(
         &self,
         endpoint: &ApiEndpointRecord,
@@ -429,8 +411,6 @@ impl ApiDirectClient {
         Some(until_ms)
     }
 
-    /// Resolve upstream target model using `prefix` stripping, `model_aliases` pool round-robin,
-    /// and `model_map` fallback.
     pub fn select_upstream_model(
         &self,
         endpoint: &ApiEndpointRecord,
@@ -460,10 +440,6 @@ impl ApiDirectClient {
         build_api_endpoint_telemetry_update(endpoint, now_ms, Some(&self.sub_key_cooldowns))
     }
 
-    /// Build a DataPlane telemetry update without pinning `schedulable = false` when
-    /// all enabled sub-keys are merely in a bounded cooldown window (`all_api_keys_cooling`).
-    /// Keeps the endpoint `Restricted` during cooldown so it recovers automatically once
-    /// `Retry-After` expires instead of staying permanently `Unavailable` ("offline").
     pub fn build_dataplane_endpoint_telemetry_update(
         &self,
         endpoint: &ApiEndpointRecord,
@@ -484,8 +460,6 @@ impl ApiDirectClient {
         upd
     }
 
-    /// Cool down `key_id` and sync bounded `DataPlane` telemetry into `engine` when
-    /// all enabled sub-keys of `endpoint` enter cooldown.
     #[allow(clippy::too_many_arguments)]
     pub async fn mark_sub_key_cooldown_and_sync(
         &self,
@@ -571,8 +545,6 @@ impl ApiDirectClient {
         Ok(client)
     }
 
-    /// Generic multi-protocol HTTP/2 + SOCKS5 dispatch for Anthropic, OpenAI (Chat & Responses),
-    /// and Google Gemini API-Direct endpoints, as well as local `cli-replay serve` HTTP mocks.
     #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_typed_http(
         &self,
@@ -599,10 +571,6 @@ impl ApiDirectClient {
         .await
     }
 
-    /// Send an official SIWC Responses request through the selected slot exit.
-    ///
-    /// This path does not use API-endpoint credentials or caller authorization headers. The
-    /// provider hands it one in-memory access token and the slot's required proxy for this request.
     #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_siwc_http(
         &self,
@@ -709,7 +677,6 @@ impl ApiDirectClient {
         })
     }
 
-    /// Same as `dispatch_typed_http`, additionally excluding sub-key IDs already tried in this request.
     #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_typed_http_with_sub_key(
         &self,
@@ -746,7 +713,6 @@ impl ApiDirectClient {
         .await
     }
 
-    /// Forward a typed HTTP request using an explicit caller-selected [`SelectedSubKey`].
     #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_typed_http_with_selected_key(
         &self,
@@ -892,7 +858,6 @@ fn resolve_effective_endpoint_for_sub_key(
     cloned
 }
 
-/// Public request name used by both the endpoint catalog and the panel price fallback.
 pub fn api_endpoint_model_id(prefix: &str, alias: &str) -> String {
     let alias = alias.trim();
     match prefix.trim() {
@@ -901,7 +866,6 @@ pub fn api_endpoint_model_id(prefix: &str, alias: &str) -> String {
     }
 }
 
-/// Strip an optional `<prefix>/` namespace from `model` (parity with `api-scheduler.mjs:stripPrefix`).
 pub fn strip_model_prefix(model: &str, prefix: Option<&str>) -> String {
     let raw = model.trim();
     let Some(p) = prefix.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -928,8 +892,6 @@ fn push_unique_model_target(out: &mut Vec<String>, seen: &mut HashSet<String>, c
     }
 }
 
-/// Resolve ordered upstream target model names for `requested_model` using `prefix` stripping,
-/// `model_aliases` (multi-target pool), and `model_map` fallback.
 pub fn resolve_upstream_pool(endpoint: &ApiEndpointRecord, requested_model: &str) -> Vec<String> {
     let stripped = strip_model_prefix(requested_model, endpoint.prefix.as_deref());
     if stripped.is_empty() {
@@ -983,7 +945,6 @@ pub fn resolve_upstream_pool(endpoint: &ApiEndpointRecord, requested_model: &str
     out
 }
 
-/// Check sub-key readiness parity with `api-scheduler.mjs:keyReady`.
 pub fn is_sub_key_ready(
     key: &ApiEndpointKeyRecord,
     now_ms: u64,
@@ -1005,7 +966,6 @@ pub fn is_sub_key_ready(
     effective_cooldown.is_none_or(|until| until <= now_ms)
 }
 
-/// Client-facing reason when every key of `endpoint` is bound to a proxy that cannot be used.
 pub fn unusable_proxies_message(endpoint: &ApiEndpointRecord) -> Option<String> {
     let mut reasons: Vec<&'static str> = Vec::new();
     for key in endpoint.api_key_entries.iter().filter(|k| !k.disabled) {
@@ -1023,8 +983,6 @@ pub fn unusable_proxies_message(endpoint: &ApiEndpointRecord) -> Option<String> 
     })
 }
 
-/// Check whether an upstream error snippet represents a content/usage policy refusal
-/// (parity with `handle-protocol.mjs:isApiContentPolicyFailure`).
 pub fn is_api_content_policy_error_text(body_text: &str) -> bool {
     let lower = body_text.to_ascii_lowercase();
     lower.contains("refusal_guard")
@@ -1037,8 +995,6 @@ pub fn is_api_content_policy_error_text(body_text: &str) -> bool {
         || lower.contains("violate our usage policy")
 }
 
-/// Build scheduler telemetry update reflecting sub-key health & earliest cooldown expiry
-/// (parity with `api-scheduler.mjs:buildApiEndpointTelemetryUpdate`).
 pub fn build_api_endpoint_telemetry_update(
     endpoint: &ApiEndpointRecord,
     now_ms: u64,
@@ -1110,7 +1066,6 @@ pub fn build_api_endpoint_telemetry_update(
     }
 }
 
-/// Normalize an endpoint base URL (matching `src/lib/pool/api-presets.mjs:trimBaseUrl`).
 pub fn trim_base_url(base_url: &str) -> &str {
     let trimmed = base_url.trim().trim_end_matches('/');
     if let Some(stripped) = strip_suffix_ignore_ascii_case(trimmed, "/v1beta") {
@@ -1146,9 +1101,6 @@ fn transport_io_kind(err: &reqwest::Error) -> Option<std::io::ErrorKind> {
     None
 }
 
-// Only retry a failed direct connect that could not have delivered a
-// request. No redirects, proxy negotiation, response errors or ambiguous
-// socket writes. Both attempts share the caller's original header timeout.
 async fn send_direct(
     request: reqwest::RequestBuilder,
     direct: bool,
@@ -1196,7 +1148,6 @@ pub fn classify_reqwest_error(err: &reqwest::Error) -> UpstreamStreamError {
     } else if err.is_connect() {
         UpstreamTransportKind::Connect
     } else {
-        // Generic send failures do not establish whether bytes were sent.
         UpstreamTransportKind::StreamReset
     };
     UpstreamStreamError::new(kind, msg)
@@ -1666,7 +1617,6 @@ mod tests {
         assert_eq!(first.key_id.as_deref(), Some("k3"));
         assert_eq!(first.api_key, "sk-3");
 
-        // When disable_cooling = true, k2 is also eligible and rotates with k3 (k1 still skipped).
         ep.disable_cooling = true;
         let a = client.select_sub_key(&ep, &excluded, now).unwrap();
         let b = client.select_sub_key(&ep, &excluded, now).unwrap();
@@ -1674,7 +1624,6 @@ mod tests {
         assert!(matches!(a.key_id.as_deref(), Some("k2") | Some("k3")));
         assert!(matches!(b.key_id.as_deref(), Some("k2") | Some("k3")));
 
-        // When api_key_entries is non-empty and none are ready, NEVER fall back to legacy api_key.
         ep.disable_cooling = false;
         ep.api_key_entries[2].cooldown_until_ms = Some(now + 30_000);
         assert!(client.select_sub_key(&ep, &excluded, now).is_none());
@@ -1716,7 +1665,6 @@ mod tests {
             None
         );
 
-        // A key whose proxy is gone is skipped; the others keep serving.
         ep.api_key_entries[0].proxy_unavailable = Some(gateway_store::ProxyUnavailable::Deleted);
         let ready = client.ready_sub_keys(&ep, &HashSet::new(), 1);
         assert_eq!(ready.len(), 1);
@@ -1739,7 +1687,6 @@ mod tests {
         };
         let client = ApiDirectClient::default();
 
-        // Refusal 403 does NOT cool the key.
         assert_eq!(
             client
                 .mark_sub_key_cooldown(
@@ -1754,7 +1701,6 @@ mod tests {
             None
         );
 
-        // Non-refusal 403 cools for 60s default.
         assert_eq!(
             client
                 .mark_sub_key_cooldown(
@@ -1769,7 +1715,6 @@ mod tests {
             Some(now + 60_000)
         );
 
-        // 429 honors retry_after_sec.
         assert_eq!(
             client
                 .mark_sub_key_cooldown(
@@ -1931,7 +1876,6 @@ mod tests {
 
     #[test]
     fn strip_model_prefix_handles_multibyte_utf8_without_panicking() {
-        // `needle = "openrouter/"` (len = 11), while `'型'` spans bytes 9..12 in `"测试模型名称"`.
         assert_eq!(
             strip_model_prefix("测试模型名称", Some("openrouter")),
             "测试模型名称"
@@ -1973,7 +1917,6 @@ mod tests {
             ""
         );
 
-        // Pooling deduplicates socks5:// and socks5h:// onto one reqwest client.
         let client = ApiDirectClient::default();
         client
             .client_for_proxy(Some("socks5://user:pass@127.0.0.1:1080"))
@@ -1983,7 +1926,6 @@ mod tests {
             .expect("socks5h proxy client reuses pool entry");
         assert_eq!(client.clients.len(), 1);
 
-        // Credential partitioning keeps HTTP/2 connections isolated across distinct accounts/sub-keys.
         client
             .client_for_proxy_with_tls_and_partition(
                 Some("socks5://user:pass@127.0.0.1:1080"),

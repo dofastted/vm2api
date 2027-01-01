@@ -830,3 +830,50 @@ describe('/plugins openai-degraded probe audio', () => {
     expect(html).toContain('试听自定义音频')
   })
 })
+
+describe('/plugins openai-degraded recovery warmup', () => {
+  it('renders warmup config inputs and displays active warmup in slot list and detail', () => {
+    mounted.tabs = ['config', 'slots']
+    const warmingUntil = '2099-01-01T12:00:00.000Z'
+    const warmSlot = slot({
+      vm_id: 'vm-warming',
+      status: 'normal',
+      restricted: false,
+      warmup_max_concurrency: 1,
+      warmup_until: warmingUntil,
+      warmup_until_ms: Date.parse(warmingUntil),
+    })
+    const html = renderPage({
+      ...detail,
+      config: {
+        ...cfg,
+        recovery_warmup_concurrency: 1,
+        recovery_warmup_hours: 24,
+      },
+      slots: [warmSlot],
+    })
+    expect(html).toContain('id="cfg-recovery-warmup-concurrency"')
+    expect(html).toContain('id="cfg-recovery-warmup-hours"')
+    expect(html).toContain('恢复预热中')
+    expect(html).toContain('并发 1')
+
+    const detailHtml = renderToStaticMarkup(
+      <SlotDetail
+        slot={warmSlot}
+        probe={probeText(warmSlot)}
+        labels={{ state: null, weight: 'auto', proxy: '未绑定' }}
+        clock={() => '01-01 12:00:00'}
+        max={3}
+        config={{
+          ...cfg,
+          recovery_warmup_concurrency: 1,
+          recovery_warmup_hours: 24,
+        }}
+        enabled={true}
+        now={Date.parse('2099-01-01T00:00:00.000Z')}
+      />
+    )
+    expect(detailHtml).toContain('恢复预热')
+    expect(detailHtml).toContain('并发上限 1')
+  })
+})

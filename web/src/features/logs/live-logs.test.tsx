@@ -359,7 +359,6 @@ describe('in-flight log row rendering and stable key transitions', () => {
       id: 'live_req_backend_dur',
       requestId: 'req_backend_dur',
       statusCode: null,
-      // 后端对 in-flight 行始终返回当前计算后的 durationMs。
       durationMs: 1200,
       ttftMs: 420,
       costUsd: null,
@@ -405,7 +404,6 @@ describe('in-flight log row rendering and stable key transitions', () => {
     }
 
     const initialHtml = renderTable()
-    // 表格单元格与 Tooltip 两处均应挂载 LiveElapsedDuration，不被非空 durationMs 门控拦截。
     expect(initialHtml.match(/data-live-elapsed="true"/g)).toHaveLength(2)
     expect(
       initialHtml.match(/data-live-elapsed="true"[^>]*>1\.20s<\/span>/g)
@@ -415,7 +413,6 @@ describe('in-flight log row rendering and stable key transitions', () => {
       .map((effect) => effect())
       .filter((cleanup): cleanup is () => void => typeof cleanup === 'function')
 
-    // 即使后端快照 row.durationMs 仍停留在 1200，每秒心跳也应持续递增展示耗时。
     vi.advanceTimersByTime(1000)
     const afterOneSecondHtml = renderTable()
     expect(
@@ -431,7 +428,6 @@ describe('in-flight log row rendering and stable key transitions', () => {
       )
     ).toHaveLength(2)
 
-    // 卸载清理后共享 1s 心跳定时器应停止，不再推进状态。
     for (const cleanup of cleanups) cleanup()
     vi.advanceTimersByTime(3000)
     const afterCleanupHtml = renderTable()
@@ -475,7 +471,6 @@ describe('in-flight log row rendering and stable key transitions', () => {
     expect(html).not.toContain('data-live-elapsed="true"')
     expect(html).toContain('1.20s')
 
-    // LiveElapsedDuration 本身在无 startedAtMs 时亦回退显示 fallbackDurationMs 且不订阅定时器。
     const setIntervalSpy = vi.fn()
     vi.stubGlobal('window', {
       setInterval: setIntervalSpy,
@@ -731,24 +726,20 @@ describe('polling guards, multi-page anti-amplification, and summary decoupling'
       state: { fetchStatus: string; data?: { pages: unknown[] } }
     }) => number | false
 
-    // Single page + idle + poll allowed -> polls at 5000ms
     expect(
       intervalFn({ state: { fetchStatus: 'idle', data: { pages: [{}] } } })
     ).toBe(5000)
 
-    // Overlapping fetch in progress -> pauses
     expect(
       intervalFn({ state: { fetchStatus: 'fetching', data: { pages: [{}] } } })
     ).toBe(false)
 
-    // Multi-page loaded -> disables native infinite cascade refetch (handled by head-only merge)
     expect(
       intervalFn({
         state: { fetchStatus: 'idle', data: { pages: [{}, {}, {}] } },
       })
     ).toBe(false)
 
-    // Auto-refresh off or scrolled >500px -> pauses
     pollAllowed = false
     expect(
       intervalFn({ state: { fetchStatus: 'idle', data: { pages: [{}] } } })
@@ -810,7 +801,6 @@ describe('polling guards, multi-page anti-amplification, and summary decoupling'
     expect(errorHtml).toContain('网络超时')
     expect(errorHtml).toContain('重试')
 
-    // P2-2: pagination error while rows exist (including SSE rows) keeps rows visible AND shows pagination error + retry
     const sseRow = makeLogRow({
       id: 'log_sse_1',
       requestId: 'req_sse_1',
@@ -1077,7 +1067,6 @@ describe('polling guards, multi-page anti-amplification, and summary decoupling'
       hasMore: true,
     })
 
-    // Page 1 preserved untouched; page 0 has new live row + finalized req_3 + overlapping r2 + bridged r1, without vanished in-flight row
     expect(merged.pages).toHaveLength(2)
     expect(merged.pages[0].logs.map((r) => r.requestId)).toEqual([
       'req_4',
@@ -1105,7 +1094,6 @@ describe('polling guards, multi-page anti-amplification, and summary decoupling'
       pageParams: [null, { createdAt: oldRow.createdAt, id: oldRow.id }],
     }
 
-    // Empty filtered scan chunk with hasMore=true preserves existing pages
     const preserved = mergeFirstUsageLogsPage(prev, {
       logs: [],
       nextCursor: { createdAt: oldRow.createdAt, id: oldRow.id },
@@ -1113,7 +1101,6 @@ describe('polling guards, multi-page anti-amplification, and summary decoupling'
     })
     expect(preserved).toBe(prev)
 
-    // Completely newer page with zero overlap resets cleanly to page 0
     const brandNew = makeLogRow({ id: 'log_new_1', requestId: 'req_new_1' })
     const reset = mergeFirstUsageLogsPage(prev, {
       logs: [brandNew],
@@ -1200,8 +1187,6 @@ describe('ActiveSessionsList auto-refresh control and in_progress rendering', ()
   })
 
   it('lists one-offs after conversations itself, keeping the newest-first feed order within each group', () => {
-    // The API is newest first and no longer demotes one-offs (the statistics
-    // panel reads the same feed); this list does the demotion.
     const feed = [
       makeSession({ sessionId: 'side-new', oneOff: true, requests: 1 }),
       makeSession({ sessionId: 'conv-a' }),
@@ -1509,14 +1494,11 @@ describe('request log detail fetch, log stats key, and batch-only reset refresh'
       />
     )
 
-    // The cell reads "写<value>"; the label sits in its own span.
     expect(html).toContain('写</span>0</span>')
     expect(html).toContain('写</span>1.5K</span>')
     expect(html).not.toContain('写</span>-</span>')
-    // Tokens column displays actual total loaded input tokens (uncached + cache write + cache read).
     expect(html).toContain('↑</span>240.95K</span>')
     expect(html).toContain('↑</span>2.5K</span>')
-    // Desktop rows keep status tooltips for both in-flight (phase + attempt) and error rows.
     expect(html).toContain('请求进行中 · 输出中（第 2 次尝试）')
     expect(html).toContain('触发限流（rate_limit_error）')
   })
@@ -1783,15 +1765,11 @@ describe('VirtualizedLogsTable column resize, appearance, and progressive cache-
     expect(claudeHtml).toContain('role="separator"')
     expect(claudeHtml).toContain('aria-orientation="vertical"')
     expect(claudeHtml).toContain('aria-label="调整计费模型列宽"')
-    // Hidden columns should not render handles.
     expect(claudeHtml).not.toContain('aria-label="调整IP列宽"')
-    // ProviderCell must use logs-text-mono instead of hardcoded text-xs so font-size presets scale it.
     expect(claudeHtml).toContain(
       'class="logs-text-mono min-w-0 truncate font-mono">slot-scale-01</span>'
     )
-    // Even non-billing rows should keep their muted background without data-row-even striping override.
     expect(claudeHtml).not.toContain('data-row-even="true"')
-    // Custom width style must apply to both header cell and body row cells for the same column.
     const modelWidthMatches = claudeHtml.match(
       /data-col="model" style="width:260px;min-width:260px;flex:0 0 260px"/g
     )
@@ -1864,7 +1842,6 @@ describe('VirtualizedLogsTable column resize, appearance, and progressive cache-
 
     expect(html).toContain('aria-label="调整端点列宽"')
     expect(html).toContain('title="端点就是这条请求发到号池的地址')
-    // Header + 2 rows share the custom width.
     expect(
       html.match(
         /data-col="endpoint" style="width:320px;min-width:320px;flex:0 0 320px"/g
@@ -1878,7 +1855,6 @@ describe('VirtualizedLogsTable column resize, appearance, and progressive cache-
     expect(html).toContain(
       '<span class="logs-text-mono font-mono text-muted-foreground">-</span>'
     )
-    // Header order: 时间 → 状态 → 计费模型 → 端点.
     const time = html.indexOf('aria-label="调整时间列宽"')
     const status = html.indexOf('aria-label="调整状态列宽"')
     const model = html.indexOf('aria-label="调整计费模型列宽"')

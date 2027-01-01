@@ -39,10 +39,6 @@ function lookupBillingVm(
   return vms.get(`gemini:${vmId}`)
 }
 
-/**
- * 按槽位种类拆 Claude / GPT / Gemini。查不到槽位（还没加载、已删除）时不猜：
- * `gemini:*` 明确归入 Gemini；其余未知槽位不默认 Claude，避免把 GPT 费用算进 Claude。
- */
 export function splitBilling(
   items: BillingItem[],
   groupBy: 'vm' | 'key',

@@ -11,7 +11,6 @@ import unittest
 
 
 INSTALLER = Path(__file__).resolve().parents[2] / "deploy" / "install.sh"
-# Load definitions without running the installer's command dispatch.
 DEFINITIONS, DISPATCH, TAIL = INSTALLER.read_text().partition('\nCOMMAND="install"\n')
 if not DISPATCH:
     raise RuntimeError("Installer command dispatch marker not found")
@@ -54,7 +53,6 @@ TARGET_VERSION=v1.0.0
 
     def test_empty_install_and_upgrade_fail_if_default_crag_download_fails(self):
         for command in ("cmd_install", "cmd_upgrade"):
-            # "node": a running image with the .mjs helper; "cli": one with the subcommands.
             for container, has_cli in ((False, "0"), (True, "0"), (True, "1")):
                 with self.subTest(command=command, container=container, has_cli=has_cli), tempfile.TemporaryDirectory() as tmp:
                     (Path(tmp) / "docker-compose.yml").write_text("services: {}\n")
@@ -79,7 +77,6 @@ node() { echo 'host node must not run' >&2; }
                         extra_env={"TEST_ROOT": tmp, "CONTAINER": str(container).lower(), "HAS_CLI": has_cli},
                     )
                     self.assertEqual(result.returncode, 1, result.stderr)
-                    # A stopped control plane cannot update CRAG; the host has no fallback.
                     self.assertIn(
                         "CRAG supplier download failed" if container else "crag-update 无法离线执行", result.stderr
                     )
@@ -232,7 +229,6 @@ fetch_file() {
                 self.assertEqual(res.returncode, 0, res.stderr)
                 requested = (Path(tmp) / "requested").read_text().split()
                 self.assertIn("deploy/install.sh", requested)
-                # Nothing on the host runs Node, so the .mjs downloader is not shipped to it.
                 self.assertNotIn("scripts/fetch-payload.mjs", requested)
                 self.assertEqual([], [rel for rel in requested if not (repo / rel).is_file()])
 
@@ -261,7 +257,6 @@ fetch_file() {
             self.assertIn("docker-compose.yml.bak", res.stdout)
             self.assertIn("docker-compose.override.yml", res.stdout)
 
-            # Re-running with identical upstream content should not overwrite .bak or warn.
             (root / "docker-compose.yml.bak").unlink()
             res_same = run_installer(
                 'INSTALL_DIR="$TEST_ROOT"; HOST_ARCH=amd64; fetch_release_files v1.5.104',
@@ -365,8 +360,6 @@ class GatewayCliMarkerTests(unittest.TestCase):
 class NodePreflightTests(unittest.TestCase):
     """The target image is asked about old Node settings before the old container is replaced."""
 
-    # PREFLIGHT_EXIT stands for what `compose run` returns: 78 is kin-gateway's refusal.
-    # Keeps the real start_stack: the check sits between its pull and its up.
     mock = ScheduleTests.install_mock.replace("start_stack() { :; }\n", "") + r'''
 prepare_crag_host() { :; }
 prepare_docker_crag_apparmor() { :; }
@@ -480,7 +473,6 @@ docker() {
 class StoppedControlPlaneTests(unittest.TestCase):
     """No host Node: with the control plane stopped, only the image can do the work."""
 
-    # The real `compose run` attaches stdin, which under `curl | bash` is the script itself.
     mock = r'''
 need_root() { :; }
 resolve_host_arch() { HOST_ARCH=amd64; }
@@ -504,7 +496,6 @@ node() { printf 'node %s\n' "$*" >> "$TRACE"; }
             root = Path(tmp)
             (root / "scripts").mkdir()
             (root / "deploy").mkdir()
-            # Left over from an older release; must not be run.
             (root / "scripts" / "fetch-payload.mjs").write_text("// stub\n")
             (root / "scripts" / "update-crag.mjs").write_text("// stub\n")
             (root / "deploy" / "payload.json").write_text("{}\n")
@@ -667,7 +658,6 @@ docker() {
                 res_bad = self.run_cli(bad_args, mock=mock)
                 self.assertEqual(res_bad.returncode, 64, res_bad.stderr)
 
-    # inspect answers "running" per container name; only CLI_HOLDER carries the subcommands.
     stopped_mock = r'''
 need_root() { :; }
 resolve_host_arch() { HOST_ARCH=amd64; }
@@ -731,7 +721,6 @@ node() { printf 'node %s\n' "$*" >> "$TRACE"; }
                 " vm2api vm-maintain /opt/vm2api --dry-run --offline",
             )
 
-            # An image without the subcommand has no offline tool: the host never runs Node.
             result, calls = self.run_stopped(root, ["--offline"], HAS_CLI="0")
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertEqual([c for c in calls if c.startswith("node ")], [])
@@ -789,7 +778,6 @@ TARGET_VERSION=v1.4.304
             (root / "data" / "kin.db").write_text("sqlite")
             trace = Path(tmp) / "trace"
 
-            # 1. --no-start skips maintenance without calling docker
             res_no_start = run_installer(
                 f'INSTALL_DIR="{root}"; NO_START=1; cmd_upgrade',
                 mock=base_mock + '\ndocker() { exit 99; }',
@@ -797,7 +785,6 @@ TARGET_VERSION=v1.4.304
             )
             self.assertEqual(res_no_start.returncode, 0, res_no_start.stderr)
 
-            # 2. bluegreen/active skips maintenance
             (root / "bluegreen").mkdir()
             (root / "bluegreen" / "active").write_text("blue")
             res_bg = run_installer(
@@ -808,7 +795,6 @@ TARGET_VERSION=v1.4.304
             self.assertEqual(res_bg.returncode, 0, res_bg.stderr)
             (root / "bluegreen" / "active").unlink()
 
-            # 3. Normal SQLite upgrade with --no-sync-wrap and --auto-migrate runs db-migrate THEN vm-maintain
             docker_mock = r'''
 docker() {
   case "$1" in
@@ -852,7 +838,6 @@ docker() {
             )
             self.assertIn("VM2API_DB_DRIVER=sqlite", (root / ".env").read_text())
 
-            # 3b. An image with the subcommand is asked to run it instead of Node
             trace.write_text("")
             res_cli = run_installer(
                 f'INSTALL_DIR="{root}"; SYNC_WRAP=0; cmd_upgrade',
@@ -866,7 +851,6 @@ docker() {
                 " --apply --components=inventory,config,disk,runtime,circuit",
             )
 
-            # 4. Older container without vm-maintain.mjs skips gracefully
             trace.write_text("")
             res_old = run_installer(
                 f'INSTALL_DIR="{root}"; cmd_upgrade',
@@ -876,7 +860,6 @@ docker() {
             self.assertEqual(res_old.returncode, 0, res_old.stderr)
             self.assertIn("已更新到", res_old.stdout)
 
-            # 5. Failing vm-maintain.mjs aborts cmd_upgrade before final ok banner
             res_fail = run_installer(
                 f'INSTALL_DIR="{root}"; cmd_upgrade',
                 mock=base_mock + docker_mock,
@@ -906,7 +889,6 @@ fetch_file() {
             self.assertEqual(res_fetch.returncode, 0, res_fetch.stderr)
             self.assertTrue((root / "config" / "claude-code-spec.json").is_file())
 
-            # 1. Fresh install writes Tier-2 protocol-spec.json at 2.1.354.
             res_fresh = run_installer(
                 'INSTALL_DIR="$TEST_ROOT"; sync_crag_protocol_spec',
                 extra_env={"TEST_ROOT": str(root)},
@@ -915,7 +897,6 @@ fetch_file() {
             proto_spec = root / "share" / "crag" / "kernels" / "v2" / "protocol-spec.json"
             self.assertIn('"2.1.354"', proto_spec.read_text())
 
-            # 2. Upgrade overwrites a stale 2.1.348 Tier-2 protocol-spec.json with 2.1.354.
             proto_spec.write_text('{"schema_version":1,"claude_version":"2.1.348"}\n')
             res_upgrade = run_installer(
                 'INSTALL_DIR="$TEST_ROOT"; sync_crag_protocol_spec',
@@ -924,7 +905,6 @@ fetch_file() {
             self.assertEqual(res_upgrade.returncode, 0, res_upgrade.stderr)
             self.assertIn('"2.1.354"', proto_spec.read_text())
 
-            # 3. Monotonic guard: a strictly newer cloud spec (2.1.360) is never downgraded.
             proto_spec.write_text('{"schema_version":1,"claude_version":"2.1.360"}\n')
             res_keep = run_installer(
                 'INSTALL_DIR="$TEST_ROOT"; sync_crag_protocol_spec',

@@ -177,8 +177,6 @@ describe('capacity', () => {
   })
 
   it('counts room by quota, with the system share taken from measured use', () => {
-    // Example capacity: 12 Pro × (2G + 150M) on 31.35G, 0.93G outside containers, 22.59G in use.
-    // The 512M container ceiling used to make this read 「满 · 剩 0.4G」 while about 8G sat free.
     const full = machineCapacity({
       total: 31.35 * G,
       used: 22.59 * G,
@@ -318,7 +316,6 @@ describe('machines', () => {
     expect(local.slots.map((v) => v.id)).toEqual(['slot2001', 'oliva'])
     expect(local.todayUsd).toBeCloseTo(114.96)
     expect(local.disk?.pct).toBe(33.7)
-    // 23.5 − (14 − 6) − (4G + 150M + 2G + 150M) ≈ 9.2G → 4 台（每台约 2.15G）
     expect(local.capacity?.reserve).toBe(8 * G)
     expect(local.capacity?.fit).toBe(4)
   })

@@ -1,12 +1,3 @@
-//! CRAG Authority wire protocol (`vm/crag-subscription.mjs:1561` `authority`): one
-//! `POST <origin>/v1/host-subscriptions/<action>` per call, JSON `{host_id, ...extra}` (for
-//! `migrate` just `extra`), `Authorization: Bearer <credential>` when the host has one, 8 s,
-//! redirects refused, `{ok, data}` / `{ok:false, error:{code}}` envelopes.
-//!
-//! This module is the transport + envelope reading only; the `auth_forbidden` credential
-//! recovery (which needs the host's stored entitlement) lives in
-//! [`crate::subscription::HostSubscription::authority`].
-
 use crate::error::CragError;
 use crate::fetch::{Fetch, FetchRequest};
 use crate::js;
@@ -15,12 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const AUTHORITY: &str = "https://www.vm2api.org";
-/// `MAX_CRAG_HOST_ENTITLEMENT_BYTES` (crag-license.mjs).
 pub const MAX_CRAG_HOST_ENTITLEMENT_BYTES: usize = 1536 * 1024;
 const MAX_REPLY: usize = MAX_CRAG_HOST_ENTITLEMENT_BYTES + 32768;
 const TIMEOUT: Duration = Duration::from_millis(8000);
 
-/// `authorityErrors`: codes the Authority may answer with, and the status each must come with.
 pub fn authority_error_status(code: &str) -> Option<u16> {
     Some(match code {
         "redeem_unavailable" => 404,
@@ -41,7 +30,6 @@ pub fn authority_error_status(code: &str) -> Option<u16> {
     })
 }
 
-/// `/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i`.
 pub fn is_authority_request_id(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() != 36 {
@@ -61,7 +49,6 @@ pub fn is_authority_request_id(s: &str) -> bool {
     true
 }
 
-/// Origin allowed for the Authority: the real one, or `http://127.0.0.1:<port>` (tests/mocks).
 pub fn valid_origin(origin: &str) -> bool {
     if origin == AUTHORITY {
         return true;
@@ -73,7 +60,6 @@ pub fn valid_origin(origin: &str) -> bool {
     !b.is_empty() && b.len() <= 5 && b[0] != b'0' && b.iter().all(u8::is_ascii_digit)
 }
 
-/// The Authority transport.
 #[derive(Clone)]
 pub struct AuthorityClient {
     origin: String,
@@ -103,7 +89,6 @@ impl AuthorityClient {
         &self.origin
     }
 
-    /// The request `authority(action, hostId, key, extra)` sends.
     pub fn request(
         &self,
         action: &str,
@@ -141,7 +126,6 @@ impl AuthorityClient {
         }
     }
 
-    /// One call without credential recovery: the envelope's `data`, or the mapped failure.
     pub async fn call(
         &self,
         action: &str,
@@ -190,14 +174,11 @@ impl AuthorityClient {
     }
 }
 
-/// `responseJson(response)`: JSON content type, a body, ≤ the entitlement cap + 32 KiB, strict
-/// UTF-8 (leading BOM dropped), `JSON.parse`. `None` on any failure.
 pub fn response_json(resp: &crate::fetch::FetchResponse) -> Option<Value> {
     let ct = resp.header("content-type").unwrap_or_default();
     if !js::is_json_content_type(&ct) {
         return None;
     }
-    // A null-body status has no stream (`!response.body`).
     if matches!(resp.status, 101 | 204 | 205 | 304) {
         return None;
     }

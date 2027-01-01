@@ -505,10 +505,12 @@ fn merge_notable_gemini_lineage_telemetry(
     existing: Option<String>,
     diagnostics: &AttemptDiagnostics,
 ) -> Option<String> {
-    let Some(tel) = diagnostics.error_details.get("gemini_lineage_telemetry") else {
-        return existing;
-    };
-    if !is_notable_gemini_lineage_telemetry(tel) {
+    let gem_tel = diagnostics
+        .error_details
+        .get("gemini_lineage_telemetry")
+        .filter(|tel| is_notable_gemini_lineage_telemetry(tel));
+    let ctx_obs = diagnostics.error_details.get("context_limit_observe");
+    if gem_tel.is_none() && ctx_obs.is_none() {
         return existing;
     }
     let mut obj = existing
@@ -516,7 +518,12 @@ fn merge_notable_gemini_lineage_telemetry(
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    obj.insert("gemini_lineage_telemetry".to_owned(), tel.clone());
+    if let Some(tel) = gem_tel {
+        obj.insert("gemini_lineage_telemetry".to_owned(), tel.clone());
+    }
+    if let Some(obs) = ctx_obs {
+        obj.insert("context_limit_observe".to_owned(), obs.clone());
+    }
     serde_json::to_string(&Value::Object(obj)).ok()
 }
 

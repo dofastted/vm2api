@@ -1,18 +1,3 @@
-//! The 238 node gate and the live parts of `buildTelemetryBatch` (TOPO-V1 / V2 / quota):
-//!
-//! - [`claude_node_gate`]: scheduler/node-gates.mjs:107 `claudeNodeGate` with the
-//!   pool/schedule-eligibility.mjs helpers it calls (`slotHasBoundProxy`, `evaluateProxySync`,
-//!   `evaluateCredentialEligibility`, `isCredentialRuntimeBlocked`, `isGrantRevoked`, ...) and the
-//!   transport/rust-kernel-client.mjs health predicates;
-//! - [`gate_reason`]: scheduler-runtime.mjs:3909 `#claudeNodeGateReason` (health-cache freshness,
-//!   `workerUnreachable`, `effectiveMaxConcurrency`) over [`GateLive`];
-//! - [`quota_details`]: scheduler-runtime.mjs:657 `extractQuotaDetailsForVm` (Claude branch), the
-//!   5h / 7d / Fable-7d utilisation and the reset times Node pushes when the data plane is not
-//!   Rust-owned.
-//!
-//! Pure functions: the caller resolves every live input (raw vm.json, account row, runtime state,
-//! cached worker health, `kernelFaults`, worker.json) and hands them in.
-
 use crate::js::{Js, coalesce, or, path, prop, to_js_string, to_number, truthy};
 use regex::Regex;
 use serde_json::Value;
@@ -41,7 +26,6 @@ static GRANT_REVOKED: LazyLock<Regex> = LazyLock::new(|| {
 static INVALID_GRANT: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)oauth_invalid_grant|invalid_grant"));
 
-/// `String(v || '')`.
 fn s_or(v: Js<'_>) -> String {
     if truthy(v) {
         to_js_string(v)
@@ -50,7 +34,6 @@ fn s_or(v: Js<'_>) -> String {
     }
 }
 
-/// `String(v ?? '')`.
 fn s_nullish(v: Js<'_>) -> String {
     match v {
         None | Some(Value::Null) => String::new(),
@@ -58,12 +41,10 @@ fn s_nullish(v: Js<'_>) -> String {
     }
 }
 
-/// `Number(v)` with `undefined` → NaN.
 fn num(v: Js<'_>) -> f64 {
     to_number(v)
 }
 
-/// `expiresAtToMs(v)` (oauth-credentials.mjs:316): `Number(v) || 0`, seconds → ms.
 pub fn expires_at_to_ms(v: Js<'_>) -> f64 {
     let n = num(v);
     let n = if n.is_nan() { 0.0 } else { n };
@@ -73,32 +54,24 @@ pub fn expires_at_to_ms(v: Js<'_>) -> f64 {
     if n < 10_000_000_000.0 { n * 1000.0 } else { n }
 }
 
-/// `hasRefreshPresence(claude)`.
 fn has_refresh_presence(c: Js<'_>) -> bool {
     ["has_refresh", "refresh_token", "refreshToken"]
         .iter()
         .any(|k| truthy(prop(c, k)))
 }
 
-/// `vmHasClaudeCredential(vm)` = `hasCredentialPresence(vm?.claude)` (a missing `claude` is the
-/// `= {}` default: no credential).
 fn vm_has_claude_credential(vm: &Value) -> bool {
     vm2_sched_helpers::oauth::has_credential_presence(vm.get("claude"))
 }
 
-// ------------------------------------------------------------------- rust-kernel-client.mjs
-
-/// `rustKernelProcessUp(health)` (:1050).
 pub fn kernel_process_up(h: Js<'_>) -> bool {
     vm2_sched_helpers::slotjobs::health::process_up(h)
 }
 
-/// `rustKernelBusy(health)` (:1079).
 pub fn kernel_busy(h: Js<'_>) -> bool {
     vm2_sched_helpers::slotjobs::health::busy(h)
 }
 
-/// `rustKernelReachable(health)` (:1093).
 pub fn kernel_reachable(h: Js<'_>) -> bool {
     kernel_process_up(h)
         && prop(h, "healthy") != Some(&Value::Bool(false))
@@ -106,22 +79,16 @@ pub fn kernel_reachable(h: Js<'_>) -> bool {
         && vm2_sched_helpers::slotjobs::health::cli_ready(h)
 }
 
-/// `ready_slots` of the wrap kernel as a whole number, when it reports one. `None` for
-/// anything but a non-negative integer: a missing field, a string, or a negative number all
-/// mean "not reported", which leaves admission to the seat estimate.
 pub fn extract_kernel_ready_slots(h: Js<'_>) -> Option<u32> {
     let Value::Number(n) = prop(h, "ready_slots")? else {
         return None;
     };
     let n = n.as_f64()?;
-    // Reject integers beyond `u32::MAX` (a saturating `as u32` cast would turn them into
-    // misleading values) and keep the "not reported" fallback for them.
+    // Reject > u32::MAX instead of saturating; fall back to "not reported".
     (n.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(&n)).then_some(n as u32)
 }
 
-/// The health gate still treats a live, full CLI as reachable. Only the scheduler's
-/// all-request busy bit needs to exclude pure process-slot exhaustion: that reading is
-/// dropped when a request ends, while the busy bit stays until the next probe.
+/// Exclude pure process-slot exhaustion from admission busy: cleared on request end, unlike health busy.
 pub fn kernel_admission_busy(h: Js<'_>) -> bool {
     kernel_busy(h)
         && (extract_kernel_ready_slots(h) != Some(0)
@@ -133,8 +100,6 @@ pub fn kernel_admission_busy(h: Js<'_>) -> bool {
                 .is_none_or(|pid| pid <= 0.0))
 }
 
-/// `extractKernelMaxConcurrency(health)` (pool-scheduler.mjs:131). CRAG before 6.0.3 and
-/// kin-kernel report no limit, only how many requests they can run (DIFFERENCES TELEM-03).
 pub fn extract_kernel_max_concurrency(h: Js<'_>) -> Option<u32> {
     let Some(Value::Object(_)) = h else {
         return None;
@@ -160,9 +125,6 @@ pub fn extract_kernel_max_concurrency(h: Js<'_>) -> Option<u32> {
     (1.0..=256.0).contains(&r).then_some(r as u32)
 }
 
-// --------------------------------------------------------------- schedule-eligibility.mjs
-
-/// `slotHasBoundProxy(vm)`.
 pub fn slot_has_bound_proxy(vm: &Value) -> bool {
     if !truthy(vm.get("proxy_cli_enabled")) || !truthy(vm.get("proxy")) {
         return false;
@@ -173,9 +135,6 @@ pub fn slot_has_bound_proxy(vm: &Value) -> bool {
     vm2_sched_helpers::slot::naming::has_bound_exit(p.as_ref())
 }
 
-/// What `readWorkerProxyEndpoint(projectRoot, vmId)` answered: `Unknown` (`undefined`: no
-/// project root, worker.json missing / not an object / unreadable), `Empty` (`null`), or the
-/// `host:port` endpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum WorkerProxy {
     #[default]
@@ -184,7 +143,6 @@ pub enum WorkerProxy {
     Endpoint(String),
 }
 
-/// `evaluateProxySync({ vm, workerProxyEndpoint, egressMode })` → the failing reason.
 pub fn evaluate_proxy_sync(
     vm: &Value,
     worker: &WorkerProxy,
@@ -209,7 +167,6 @@ pub fn evaluate_proxy_sync(
     }
 }
 
-/// `isRefreshFailure(workerStatus)`.
 fn is_refresh_failure(ws: Js<'_>) -> bool {
     let class = s_or(or(prop(ws, "last_error_class"), prop(ws, "refresh_class")));
     if class.to_lowercase() == "retryable" {
@@ -231,7 +188,6 @@ fn is_refresh_failure(ws: Js<'_>) -> bool {
     REFRESH_FAILURE.is_match(&err)
 }
 
-/// `isLiveDiskGrant(vm, extras)`.
 fn is_live_disk_grant(vm: &Value, ex: &Value) -> bool {
     let v = Some(vm);
     let e = Some(ex);
@@ -257,7 +213,6 @@ fn is_live_disk_grant(vm: &Value, ex: &Value) -> bool {
         || truthy(path(v, &["claude", "has_refresh"]))
 }
 
-/// `isLeftoverGrantRevokeRuntime(state, vm, extras={})`.
 fn is_leftover_grant_revoke_runtime(state: Js<'_>, vm: &Value) -> bool {
     let empty = Value::Object(Default::default());
     if !truthy(state) || !is_live_disk_grant(vm, &empty) {
@@ -267,7 +222,6 @@ fn is_leftover_grant_revoke_runtime(state: Js<'_>, vm: &Value) -> bool {
     GRANT_REVOKED.is_match(&reason) || FATAL_CREDENTIAL_COOLDOWN.is_match(&reason)
 }
 
-/// `isCredentialRuntimeBlocked(state, now, vm)`.
 pub fn is_credential_runtime_blocked(state: Js<'_>, now: f64, vm: &Value) -> bool {
     if !truthy(state) {
         return false;
@@ -283,8 +237,6 @@ pub fn is_credential_runtime_blocked(state: Js<'_>, now: f64, vm: &Value) -> boo
     until > now && FATAL_CREDENTIAL_COOLDOWN.is_match(&s_or(prop(state, "cooldown_reason")))
 }
 
-/// `currentAccessOutlivesGrantError(vm = {}, extras, now)` — only called with `extras.vm`
-/// missing from `evaluateCredentialEligibility`, i.e. `vm = {}`.
 fn current_access_outlives_grant_error_empty_vm(ex: &Value, now: f64) -> bool {
     let e = Some(ex);
     let reason = s_nullish(prop(e, "schedule_disabled_reason"));
@@ -298,7 +250,6 @@ fn current_access_outlives_grant_error_empty_vm(ex: &Value, now: f64) -> bool {
     truthy(prop(e, "has_token")) || truthy(prop(e, "has_access"))
 }
 
-/// `probeOlderThanRefresh(extras, quota)`.
 fn probe_older_than_refresh(ex: &Value, quota: &Value) -> bool {
     let e = Some(ex);
     let q = Some(quota);
@@ -323,7 +274,6 @@ fn probe_older_than_refresh(ex: &Value, quota: &Value) -> bool {
     }
 }
 
-/// `TEST_PROBE_SOURCES.has(String(probe?.source || source || '').trim().toLowerCase())`.
 fn is_test_probe_source(probe: Js<'_>) -> bool {
     let s = js_trim(&s_or(prop(probe, "source"))).to_lowercase();
     matches!(
@@ -332,7 +282,6 @@ fn is_test_probe_source(probe: Js<'_>) -> bool {
     )
 }
 
-/// `isGrantRevoked(extras, quota)` as `evaluateCredentialEligibility` calls it (no `extras.vm`).
 fn is_grant_revoked(ex: &Value, quota: &Value, now: f64) -> bool {
     let e = Some(ex);
     let q = Some(quota);
@@ -369,7 +318,6 @@ fn is_grant_revoked(ex: &Value, quota: &Value, now: f64) -> bool {
     GRANT_REVOKED.is_match(&joined.join(" "))
 }
 
-/// `evaluateCredentialEligibility({ vm, workerStatus, now })` → `(ok, reason)`.
 pub fn evaluate_credential_eligibility(
     vm: &Value,
     ws: Js<'_>,
@@ -383,7 +331,6 @@ pub fn evaluate_credential_eligibility(
     if !vm_credential && !worker_credential {
         return (false, Some("no_credential"));
     }
-    // accessTtlMs(vm.claude.expires_at, cred) = expiresAtToMs(a) || expiresAtToMs(cred.expires_at)
     let exp_ms = {
         let a = expires_at_to_ms(path(v, &["claude", "expires_at"]));
         if a != 0.0 {
@@ -457,9 +404,6 @@ pub fn evaluate_credential_eligibility(
     (true, None)
 }
 
-// ------------------------------------------------------------------------ node-gates.mjs
-
-/// `vmNodeDataPath(vm)` (cluster/placement.mjs:83).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DataPath {
     #[default]
@@ -469,41 +413,32 @@ pub enum DataPath {
     Offline,
 }
 
-/// `directWorkerAnswered(value)`.
 fn direct_worker_answered(v: Js<'_>) -> bool {
     prop(v, "ok") == Some(&Value::Bool(true))
         || prop(v, "engine").and_then(Value::as_str) == Some("rust")
         || truthy(prop(v, "worker_version"))
 }
 
-/// The inputs of `claudeNodeGate({...})`.
 #[derive(Clone, Copy, Debug)]
 pub struct GateInput<'a> {
-    /// Raw vm.json.
     pub vm: &'a Value,
-    /// accounts row (`status`, `unified`), `None` = null.
     pub account: Option<&'a Value>,
-    /// Merged runtime state (`status`, `cooldown_*`), `None` = null.
     pub state: Option<&'a Value>,
-    /// Last worker health: `None` = never probed / too old (`undefined`), `Some(Null)` = null.
     pub health: Option<&'a Value>,
     pub unreachable: bool,
     pub kernel_faulted: bool,
     pub worker_proxy: &'a WorkerProxy,
     pub egress_mode: &'a str,
-    /// Effective request concurrency (`None` = unknown).
     pub max_concurrency: Option<f64>,
     pub data_path: DataPath,
     pub now: f64,
 }
 
-/// `claudeNodeGate(...)` (node-gates.mjs:107): the 238 rejection reason, `None` when schedulable.
 pub fn claude_node_gate(i: &GateInput<'_>) -> Option<String> {
     let vm = i.vm;
     if !truthy(Some(vm)) {
         return None;
     }
-    // PS238 checkEligibility: accounts row disabled.
     if let Some(a) = i.account.filter(|a| truthy(Some(a))) {
         let st = prop(Some(a), "status");
         if truthy(st) && st.and_then(Value::as_str) != Some("active") {
@@ -519,7 +454,6 @@ pub fn claude_node_gate(i: &GateInput<'_>) -> Option<String> {
     if i.kernel_faulted {
         return Some("kernel_faulted".into());
     }
-    // `health === undefined ? null : health`
     let ws = i.health.filter(|h| !h.is_null());
     let worker_unavailable = i.unreachable
         || (ws.is_some()
@@ -556,48 +490,33 @@ pub fn claude_node_gate(i: &GateInput<'_>) -> Option<String> {
     None
 }
 
-/// `workerStatus?.status === 0` (strict: the number zero).
 fn is_num_zero(v: &Value) -> bool {
     matches!(v, Value::Number(n) if n.as_f64() == Some(0.0))
 }
 
-// --------------------------------------------------------- scheduler-runtime.mjs gate context
-
-/// One cached worker health reading (`poolScheduler.healthCache.get(vmId)`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CachedHealth {
     pub at_ms: f64,
     pub value: Value,
 }
 
-/// The per-slot live inputs `#claudeNodeGateReason` reads besides the records.
 #[derive(Clone, Debug, Default)]
 pub struct GateLive {
-    /// `poolScheduler.healthCache.get(vmId)`.
     pub health: Option<CachedHealth>,
-    /// `poolScheduler.workerUnreachable.get(vmId)?.at` (0 / `None` = not marked).
     pub unreachable_at_ms: Option<f64>,
-    /// `kernelFaults.has(vmId)`.
     pub kernel_faulted: bool,
-    /// `readWorkerProxyEndpoint(projectRoot, vmId)`.
     pub worker_proxy: WorkerProxy,
-    /// `readWorkerEgressMode(projectRoot, vmId)`.
     pub egress_mode: String,
-    /// `vmNodeDataPath(vm)`.
     pub data_path: DataPath,
 }
 
-/// The pool settings `#claudeNodeGateReason` reads (`poolScheduler.config`, `accountQuota`).
 #[derive(Clone, Debug)]
 pub struct PoolCfg {
-    /// `config.worker_health_ttl_ms` (`{ ...DEFAULT_CONFIG, ...routing.pool }`, default 5000).
     pub worker_health_ttl_ms: Value,
     pub capacity: Value,
 }
 
 impl PoolCfg {
-    /// The pool as routing-runtime.mjs:1147 `poolSchedulerConfig()` and the AccountQuota built from
-    /// routing.json see it.
     pub fn from_routing(routing: &Value) -> Self {
         let r = Some(routing);
         let pool = prop(r, "pool");
@@ -610,7 +529,6 @@ impl PoolCfg {
         }
     }
 
-    /// `Math.max(5_000, Number(config.worker_health_ttl_ms) || 5_000)`.
     pub fn gate_ttl_ms(&self) -> f64 {
         let n = num(Some(&self.worker_health_ttl_ms));
         let n = if n.is_nan() || n == 0.0 { 5_000.0 } else { n };
@@ -625,12 +543,10 @@ pub fn effective_max_concurrency(vm: &Value, account: Option<&Value>, cfg: &Pool
         .expect("validated concurrency")
 }
 
-/// Health samples remain usable across six probe intervals, including short misses.
 pub fn worker_health_window_ms(ttl_ms: f64) -> f64 {
     ttl_ms.max(5_000.0) * 6.0
 }
 
-/// `#claudeNodeGateReason(vm, resolved, ctx, now)` (scheduler-runtime.mjs:3909).
 pub fn gate_reason(
     raw: &Value,
     account: Option<&Value>,
@@ -663,9 +579,6 @@ pub fn gate_reason(
     })
 }
 
-// ----------------------------------------------------------- extractQuotaDetailsForVm (Claude)
-
-/// `normalizeQuotaRatioToPct(val)` (scheduler-runtime.mjs:641).
 fn quota_ratio_to_pct(v: Js<'_>) -> Option<f64> {
     match v {
         None | Some(Value::Null) => return None,
@@ -680,7 +593,6 @@ fn quota_ratio_to_pct(v: Js<'_>) -> Option<f64> {
     Some((vm2_core::jscompat_local::math_round(pct * 10.0) / 10.0).clamp(0.0, 100.0))
 }
 
-/// The Claude quota figures of one slot (`extractQuotaDetailsForVm`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct QuotaDetails {
     pub u5: f64,
@@ -690,7 +602,6 @@ pub struct QuotaDetails {
     pub reset_7d_ms: Option<f64>,
 }
 
-/// `extractQuotaDetailsForVm(vm, acct, now)` (scheduler-runtime.mjs:657), Claude branch.
 pub fn quota_details(vm: &Value, acct: Option<&Value>, now: f64) -> QuotaDetails {
     use vm2_sched_helpers::panel::slots::quota::{
         header_hard_blocked, list_quota_from_headers, parse_reset_ms,
@@ -756,22 +667,12 @@ pub fn quota_details(vm: &Value, acct: Option<&Value>, now: f64) -> QuotaDetails
     }
 }
 
-// ------------------------------------------------- #resolveClaudeGateInputs / worker.json
-
-/// One scheduling-snapshot entry (`byAccountId` value): `{ account, state }`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SnapEntry {
     pub account: Option<Value>,
     pub state: Option<Value>,
 }
 
-/// `#resolveClaudeGateInputs(vm, ctx)` (scheduler-runtime.mjs:3895) on an authoritative snapshot:
-/// the account id is `accountIdByVmId.get(vmId)` — `#buildSnapshotFromParts` (:2504) fills it with
-/// `accountIdOf(vm, projectRoot)` (pool-scheduler.mjs:272: the slot credential file's
-/// `account_uuid`, `slot_account_uuid` here), and `normalizeSchedulingSnapshot` (scheduler-cache
-/// .mjs:68) with `claude.account_uuid || account_uuid || vmId` —, then the entry by account id,
-/// else `byAccountVmId` (the first entry, in snapshot order, whose `state.vm_id ?? account.vm_id`
-/// is this slot). Returns `(account, state)`.
 pub fn resolve_gate_entry<'a>(
     vm_id: &str,
     raw: &Value,
@@ -830,10 +731,6 @@ pub fn resolve_gate_entry<'a>(
     }
 }
 
-/// `readWorkerProxyEndpoint(projectRoot, vmId)` + `readWorkerEgressMode(projectRoot, vmId)`
-/// (vm/vm-runtime.mjs:909/:920) over `workerPaths(projectRoot, vmId)`: the run dir is
-/// `<KIN_SLOT_RUN_ROOT>/<id>` when set, else `<project>/vms/<id>/run` (the record's own
-/// `runtime.worker_run_dir` is not consulted: Node passes `{ id }` as the vm).
 pub fn read_worker_files(project_root: &str, vm_id: &str, run_root: &str) -> (WorkerProxy, String) {
     if project_root.is_empty() {
         return (WorkerProxy::Unknown, String::new());
@@ -893,7 +790,6 @@ mod kernel_ready_slots_tests {
             extract_kernel_ready_slots(Some(&json!({"ready_slots": 0}))),
             Some(0)
         );
-        // Not reported: missing, null, string, fractional, negative.
         assert_eq!(extract_kernel_ready_slots(Some(&json!({}))), None);
         assert_eq!(
             extract_kernel_ready_slots(Some(&json!({"ready_slots": null}))),
@@ -911,7 +807,6 @@ mod kernel_ready_slots_tests {
             extract_kernel_ready_slots(Some(&json!({"ready_slots": -1}))),
             None
         );
-        // Beyond `u32::MAX` must stay "not reported" (a saturating cast would lie).
         assert_eq!(
             extract_kernel_ready_slots(Some(&json!({
                 "ready_slots": u32::MAX as i64 + 1

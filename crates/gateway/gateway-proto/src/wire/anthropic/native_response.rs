@@ -799,7 +799,7 @@ mod tests {
             "content": [
                 {"type": "text", "text": r#"JSON {"path":"/home/techacc/中文/🧪/a.rs"}"#},
                 {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cd /home/techacc/中文/🧪 && ls /home/techacc/drives/d/work/项目"}},
-                {"type": "tool_use", "id": "t2", "name": "Edit", "input": {"file_path": "/home/techacc/中文/🧪/src/main.rs", "old_string": "root = /home/techacc/中文/🧪"}},
+                {"type": "tool_use", "id": "t2", "name": "Edit", "input": {"file_path": "/home/techacc/中文/🧪/src/main.rs", "old_string": "root = /home/techacc/中文/🧪", "payload": r#"{"path":"/home/techacc/中文/日本語/🧪.rs"}"#}},
                 {"type": "tool_use", "id": "t3", "name": "mcp__ext__Bash", "input": {"command": "cat /home/techacc/drives/d/work/项目/lib.rs"}},
                 {"type": "tool_use", "id": "t4", "name": "Read", "input": {"file_path": "/home/techacc/drives/d/work/项目/lib.rs"}}
             ],
@@ -831,6 +831,9 @@ mod tests {
             body["content"][2]["input"]["old_string"],
             r"root = C:\Users\alice\中文\🧪"
         );
+        let inner: Value =
+            serde_json::from_str(body["content"][2]["input"]["payload"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["path"], r"C:\Users\alice\中文\日本語\🧪.rs");
         assert_eq!(
             body["content"][3]["input"]["command"],
             "cat D:/work/项目/lib.rs"

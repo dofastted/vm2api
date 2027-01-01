@@ -3100,8 +3100,31 @@ pub(crate) async fn recover_degraded_slot(
         return Ok(false);
     }
     // Caller holds the slot lifecycle lock; use conditional write to avoid reverse lock order with monitor.
+    let plugin_rec = match plugins
+        .get_plugin(vm2_monitors::openai_degraded::PLUGIN_ID)
+        .await
+    {
+        Ok(rec) => rec,
+        Err(e) if matches!(e.sqlstate(), Some("42P01" | "42703")) => None,
+        Err(_) => return Err(http::StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    let now_ms = vm2_jscompat::time::now_millis() as i64;
+    let warmup = if vm2_monitors::openai_degraded::needs_recovery(&previous)
+        && plugin_rec.as_ref().is_some_and(|r| r.enabled)
+    {
+        vm2_monitors::openai_degraded::OpenAiDegradedConfig::from_stored(
+            plugin_rec.as_ref().map(|r| &r.config),
+        )
+        .recovery_warmup_window(now_ms)
+    } else {
+        None
+    };
     let mut record = previous.clone();
-    vm2_monitors::openai_degraded::apply_manual_recovery(&mut record, store.now_iso());
+    vm2_monitors::openai_degraded::apply_manual_recovery_with_warmup(
+        &mut record,
+        vm2_slot::util::iso_from_ms(now_ms),
+        warmup,
+    );
     let committed = plugins
         .save_probe_state(&record, Some(&previous))
         .await

@@ -1,18 +1,3 @@
-//! The one HTTP/1.1 GET the probes send (node-fetch 2.7 over an agent socket), byte for byte:
-//!
-//! ```text
-//! GET <path?query> HTTP/1.1\r\n
-//! <caller headers, as given: `accept: */*`>\r\n
-//! User-Agent: node-fetch/1.0 (+https://github.com/bitinn/node-fetch)\r\n
-//! [Accept-Encoding: gzip,deflate\r\n]        (compress, the default; latency passes false)
-//! Host: <host[:port]>\r\n
-//! Connection: close\r\n
-//! \r\n
-//! ```
-//!
-//! Only what the probes read is parsed: the status, `content-length`, and (geo) the body, with
-//! chunked transfer and gzip / deflate decoding.
-
 use std::io::Read as _;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -21,7 +6,6 @@ use crate::nodeio::{NodeError, write_all};
 
 pub const NODE_FETCH_UA: &str = "node-fetch/1.0 (+https://github.com/bitinn/node-fetch)";
 
-/// The request bytes for `url` (already parsed), with the caller's headers first.
 pub fn request_bytes(url: &url::Url, headers: &[(&str, &str)], compress: bool) -> Vec<u8> {
     let mut path = url.path().to_string();
     if let Some(q) = url.query() {
@@ -46,11 +30,9 @@ pub fn request_bytes(url: &url::Url, headers: &[(&str, &str)], compress: bool) -
     out.into_bytes()
 }
 
-/// A response head.
 #[derive(Clone, Debug, Default)]
 pub struct Head {
     pub status: u16,
-    /// Lower-cased names, in arrival order.
     pub headers: Vec<(String, String)>,
 }
 
@@ -63,17 +45,13 @@ impl Head {
     }
 }
 
-/// Why no response head arrived.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeadError {
-    /// The peer closed before a complete head (Node: `socket hang up`, ECONNRESET).
     HangUp,
-    /// Bytes that are not an HTTP/1.x response (Node: `Parse Error: Expected HTTP/`).
     Parse,
     Io(NodeError),
 }
 
-/// Send the request and read the head; returns the head and any body bytes already read.
 pub async fn send_and_read_head<S>(s: &mut S, request: &[u8]) -> Result<(Head, Vec<u8>), HeadError>
 where
     S: AsyncRead + AsyncWrite + Unpin + ?Sized,
@@ -117,7 +95,6 @@ where
     }
 }
 
-/// Read the rest of the body (`content-length`, chunked, or until close) and decode it.
 pub async fn read_body<S>(s: &mut S, head: &Head, mut have: Vec<u8>) -> Result<Vec<u8>, String>
 where
     S: AsyncRead + Unpin + ?Sized,
@@ -187,7 +164,6 @@ fn dechunk(b: &[u8]) -> Vec<u8> {
     out
 }
 
-/// node-fetch's `Content-Encoding` handling (gzip / x-gzip, deflate (zlib or raw), else as is).
 fn decode(enc: Option<&str>, raw: Vec<u8>) -> Result<Vec<u8>, String> {
     let enc = enc.map(str::to_ascii_lowercase).unwrap_or_default();
     let mut out = Vec::new();

@@ -1,5 +1,3 @@
-//! Stage S7/S9 input: the classifier documents (`vm2api-policy-v1` JSON) and their readers.
-
 mod active;
 mod bounded;
 mod read;

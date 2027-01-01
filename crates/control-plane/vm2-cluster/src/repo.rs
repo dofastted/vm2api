@@ -1,7 +1,3 @@
-//! What the manager needs from `cluster_nodes` / `cluster_node_direct_links`
-//! (`db/repos/cluster-nodes-repo.mjs`). Production: [`crate::store_repo`] over
-//! vm2-store's `ClusterNodesRepo`; tests: [`MemoryRepo`].
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -12,7 +8,6 @@ use crate::direct::GateLink;
 use crate::error::{ClusterError, ClusterResult};
 use crate::ssh::session::BoxFut;
 
-/// A stored node (public columns, `{ ...row }`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeRecord(pub Map<String, Value>);
 
@@ -50,7 +45,6 @@ impl NodeRecord {
     }
 }
 
-/// `getSecrets(id)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NodeSecrets {
     pub password: Option<String>,
@@ -58,7 +52,6 @@ pub struct NodeSecrets {
     pub passphrase: Option<String>,
 }
 
-/// The normalized node of `parseNodeInput` + id.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NodeSpec {
     pub id: String,
@@ -119,15 +112,12 @@ pub trait NodeRepo: Send + Sync {
         })
     }
     fn clear_direct_link<'a>(&'a self, id: &'a str) -> BoxFut<'a, ClusterResult<()>>;
-    /// `update(id, spec, expectedUpdatedAt)`: connection fields + credentials, optimistic
-    /// (`None` = the row changed meanwhile). A unique-endpoint clash is 409 `node_exists`.
     fn update<'a>(
         &'a self,
         id: &'a str,
         spec: &'a NodeSpec,
         expected_updated_at: &'a str,
     ) -> BoxFut<'a, ClusterResult<Option<NodeRecord>>>;
-    /// `updateLabel(id, label, expectedUpdatedAt)`.
     fn update_label<'a>(
         &'a self,
         id: &'a str,
@@ -136,10 +126,8 @@ pub trait NodeRepo: Send + Sync {
     ) -> BoxFut<'a, ClusterResult<Option<NodeRecord>>>;
 }
 
-/// Record, secrets, stored platform.
 type MemNode = (NodeRecord, NodeSecrets, Option<String>);
 
-/// In-memory repo (tests, the throwaway test node).
 #[derive(Default)]
 pub struct MemoryRepo {
     nodes: Mutex<BTreeMap<String, MemNode>>,

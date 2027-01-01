@@ -416,14 +416,10 @@ describe('VM today sort wording and query convergence', () => {
     )
   })
 
-  // 离开列表页再回来（槽位详情的「虚拟机列表」、浏览器后退），视图接着上次离开时的样子：
-  // 搜索词、状态、平台、供应商、排序都从 sessionStorage 里存下的那份恢复。
   describe('VM list view restore', () => {
     const pad = (n: number) => String(n).padStart(2, '0')
     const ids = (from: number, to: number) =>
       Array.from({ length: to - from + 1 }, (_, i) => `vm-${pad(from + i)}`)
-    // 50 台：vm-01..25 是 GPT，vm-26..50 是 Claude；vm-03 不可用（默认排序沉底）；
-    // vm-10、vm-27 挂了号商 vendor-b。
     const items = Array.from({ length: 50 }, (_, i) => ({
       id: `vm-${pad(i + 1)}`,
       name: `slot-${pad(i + 1)}`,
@@ -466,7 +462,6 @@ describe('VM today sort wording and query convergence', () => {
       })
       client.setQueryData(['panel', 'me'], { role: 'admin' })
       client.setQueryData(['panel', 'vms'], { items })
-      // 列表视图按需加载，等流渲染完整后再取 HTML。
       const stream = await renderToReadableStream(
         <QueryClientProvider client={client}>
           <VmListPage platform={platform} />
@@ -487,7 +482,6 @@ describe('VM today sort wording and query convergence', () => {
     it('starts from a blank view when nothing was saved', async () => {
       const view = await renderSaved(null)
       expect(view.search).toBe('')
-      // 默认是简明巡检，需关注置顶；正常组里编号升序，Claude 在前。
       expect(view.html).toContain('data-vm-mode="brief"')
       expect(view.rows.slice(0, 4)).toEqual(['vm-03', ...ids(26, 28)])
     })
@@ -503,7 +497,6 @@ describe('VM today sort wording and query convergence', () => {
       expect(
         (await renderSaved(savedWith({ filter: 'unavailable' }))).rows
       ).toEqual(['vm-03'])
-      // 平台只看网址：存下的是 GPT，打开不带平台的网址仍是全部。
       const gpt = savedWith({ kind: 'gpt' })
       expect((await renderSaved(gpt, 'gpt')).rows).toEqual([
         'vm-03',
@@ -515,7 +508,6 @@ describe('VM today sort wording and query convergence', () => {
       expect(
         (await renderSaved(savedWith({ supplierFilter: 'vendor-b' }))).rows
       ).toEqual(['vm-27', 'vm-10'])
-      // 简明巡检不分页，存下的页码不能截断列表。
       expect((await renderSaved(savedWith({ page: 3 }))).rows).toEqual(
         (await renderSaved(null)).rows
       )
@@ -545,7 +537,6 @@ describe('VM today sort wording and query convergence', () => {
       expect(view.search).toBe('vm-1')
       expect(view.rows).toEqual(ids(10, 19).reverse())
       expect(view.html).toContain('账号降序')
-      // 组内排序只属于简明巡检，表格用自己的表头排序。
       expect(view.html).not.toContain('当前升序，切到降序')
     })
 
@@ -610,7 +601,6 @@ describe('VM today sort wording and query convergence', () => {
         (q) => JSON.stringify(q.queryKey) === JSON.stringify(key)
       )
 
-    // 推送也会改详情缓存，间隔从上次读取算起。
     const detailPoll = findQuery(['panel', 'vm', 'vm-01'])?.refetchInterval as (
       query: unknown
     ) => number | false
@@ -670,10 +660,6 @@ describe('VM today sort wording and query convergence', () => {
     ])
   })
 
-  // #4052 (@dumplin233): the desktop tab follows the server's capability, so a
-  // Docker-backed GPT slot can host a companion. A GPT slot on host runtime —
-  // and an older server that sends no `desktop_supported` at all — must keep
-  // the tab hidden rather than offering an entry that 409s `no_container`.
   it('shows the desktop tab for a GPT slot only when the server reports support', () => {
     const renderTabs = (detail: Record<string, unknown>) => {
       const client = new QueryClient({
@@ -692,13 +678,10 @@ describe('VM today sort wording and query convergence', () => {
     }
     const gpt = { id: 'vm-01', name: 'slot-01', platform: 'openai' }
 
-    // Docker-backed GPT slot, server says supported -> tab is offered.
     expect(renderTabs({ vm: gpt, desktop_supported: true })).toContain('桌面')
-    // Host-runtime GPT slot, server says unsupported -> no tab.
     expect(renderTabs({ vm: gpt, desktop_supported: false })).not.toContain(
       '桌面'
     )
-    // Older server omits the field -> fall back to the pre-#4052 rule.
     expect(renderTabs({ vm: gpt })).not.toContain('桌面')
     expect(
       renderTabs({
@@ -737,7 +720,6 @@ describe('VM today sort wording and query convergence', () => {
         <VmDetailBody id='vm-01' tab='overview' onTabChange={() => {}} />
       </QueryClientProvider>
     )
-    // 账号面板首次打开前尚未挂载，连禁用的订阅也不创建。
     expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])).toBeUndefined()
     expect(findQuery(['panel', 'model-policy', 'anthropic'])).toBeUndefined()
     expect(findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled).toBe(false)
@@ -1004,7 +986,6 @@ describe('VM today sort wording and query convergence', () => {
       dialogBeforeId?.handleConfirm?.()
       expect(apiMock).not.toHaveBeenCalled()
 
-      // Typing a mismatched ID keeps confirm disabled
       const idInput = detailHarness.inputs.find(
         (i) => i.ariaLabel === '确认 ID'
       )
@@ -1016,7 +997,6 @@ describe('VM today sort wording and query convergence', () => {
           ?.disabled
       ).toBe(true)
 
-      // Typing the exact slot ID enables confirm and triggers DELETE on confirm
       detailHarness.inputs
         .find((i) => i.ariaLabel === '确认 ID')
         ?.onChange?.({ target: { value: 'vm-01' } })
@@ -1271,7 +1251,6 @@ async function setupStatefulQueryHarness(opts?: {
 }
 
 describe('OfficialCcCard cross-tab progress tracking', () => {
-  // 前面的用例渲染列表时会触发按需加载；等它们落定再重置模块，否则会混进未 mock 的 react。
   beforeEach(() => vi.dynamicImportSettled())
   afterEach(() => {
     environmentManager.setIsServer(() => defaultIsServer)
@@ -1378,7 +1357,6 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
     const client = new QueryClient({
       defaultOptions: {
         queries: {
-          // 沿用 main.tsx 全局重试策略：非 401 重试 1 次
           retry: (failureCount, error) =>
             error instanceof ApiError && error.status === 401
               ? false
@@ -1396,14 +1374,12 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       expect(apiMock).toHaveBeenCalledTimes(1)
       expect(observer.getCurrentResult().data?.status?.status).toBe('running')
 
-      // 2500ms 触发首次轮询，连遇两次 503（1000ms 重试）耗尽全局重试 -> 进入 isError 但缓存仍为 running
       await vi.advanceTimersByTimeAsync(2500)
       await vi.advanceTimersByTimeAsync(1000)
       expect(apiMock).toHaveBeenCalledTimes(3)
       expect(observer.getCurrentResult().isError).toBe(true)
       expect(observer.getCurrentResult().data?.status?.status).toBe('running')
 
-      // 再过 2500ms 真实轮询计时器仍触发并恢复为终态 ok，随后自动停表
       await vi.advanceTimersByTimeAsync(2500)
       expect(apiMock).toHaveBeenCalledTimes(4)
       expect(observer.getCurrentResult().isError).toBe(false)
@@ -1424,12 +1400,10 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
         status: { status: 'running', step: 'hello' },
       }))
 
-      // 1. 未访问账号页签（enabled=false）：零请求
       await h.flush({ vmId: 'vm-01', enabled: false })
       expect(h.apiMock).not.toHaveBeenCalled()
       expect(h.latestBootstrapQueryOpts()?.enabled).toBe(false)
 
-      // 2. 切入账号页签（enabled=true），观测到 running
       await h.flush({ vmId: 'vm-01', enabled: true })
       await h.advancePoll(0, { vmId: 'vm-01', enabled: true })
       expect(h.apiMock).toHaveBeenCalledTimes(1)
@@ -1442,12 +1416,10 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       ) => number | false
       expect(intervalFn(q)).toBe(2500)
 
-      // 3. 切回概览页签（enabled=false）：因为已观测到 running，仍保持 enabled=true 跟踪
       await h.flush({ vmId: 'vm-01', enabled: false })
       expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
       expect(intervalFn(q)).toBe(2500)
 
-      // 4. 真实 2.5s 轮询计时器触发下一次请求返回终态 ok：发完成提示、失效详情/概览、停止轮询并关闭查询
       h.client.setQueryData(['panel', 'vm', 'vm-01'], { vm: { id: 'vm-01' } })
       h.client.setQueryData(['panel', 'dashboard'], { ok: true })
       h.apiMock.mockImplementation(async () => ({
@@ -1537,12 +1509,10 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
         }
       )
 
-      // 1. 打开账号页签，旧状态为 ok
       await h.flush({ vmId: 'vm-01', enabled: true })
       await h.advancePoll(0, { vmId: 'vm-01', enabled: true })
       expect(h.toastMock.success).not.toHaveBeenCalled()
 
-      // 2. 点击「重新执行官方初装」，POST 尚未返回时就切走页签（enabled=false）
       const buttons = h.findButtons(
         h.getTree(),
         (el) => typeof el.props?.onClick === 'function'
@@ -1553,7 +1523,6 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       await h.flush({ vmId: 'vm-01', enabled: false })
       expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
 
-      // 3. POST 返回已排队，随后 GET 读到 running，再由真实 2.5s 轮询读到 ok
       h.apiMock.mockImplementation(async (path: string) => {
         if (path.endsWith('/official-cc-bootstrap')) {
           return { status: { status: 'running', step: 'hello' } }
@@ -1567,7 +1536,6 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       )
       expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
 
-      // 4. 终态 ok 后提示并停止轮询
       h.client.setQueryData(['panel', 'vm', 'vm-01'], { vm: { id: 'vm-01' } })
       h.apiMock.mockImplementation(async (path: string) => {
         if (path.endsWith('/official-cc-bootstrap')) {
@@ -1625,11 +1593,9 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
         }
       )
 
-      // 1. 打开账号页签：旧 GET 开始并在途（尚未返回）
       await h.flush({ vmId: 'vm-01', enabled: true })
       expect(getCount).toBe(1)
 
-      // 2. 旧 GET 尚在途时点击执行，随后切回概览（enabled=false）
       const findRunBtn = () =>
         h.findButtons(
           h.getTree(),
@@ -1643,7 +1609,6 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       // 再次点击应被拦截，不发起第二次 POST
       ;(findRunBtn().props.onClick as () => void)()
 
-      // 3. POST 返回 scheduled: true，但新 GET 尚未返回，按钮仍应禁用且不会跳过状态读取
       resolvePost({ scheduled: true })
       await h.advancePoll(0, { vmId: 'vm-01', enabled: false })
       expect(getCount).toBe(2)
@@ -1653,14 +1618,12 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
         '已排入官方初装，正在跟踪进度'
       )
 
-      // 4. 提交前的旧 GET 晚于 POST 返回 ok/OLD：不得触发旧任务完成提示或停止跟踪
       resolveOldGet({ status: { status: 'ok', subscription_type: 'OLD' } })
       await h.advancePoll(0, { vmId: 'vm-01', enabled: false })
       expect(h.toastMock.success).toHaveBeenCalledTimes(1)
       expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
       expect(findRunBtn().props.disabled).toBe(true)
 
-      // 5. 提交后的新 GET 返回 running，下一轮 2.5s 轮询返回 ok/NEW：只提示一次新任务终态并停止轮询
       h.client.setQueryData(['panel', 'vm', 'vm-01'], { vm: { id: 'vm-01' } })
       h.client.setQueryData(['panel', 'dashboard'], { ok: true })
       resolveNewGet({ status: { status: 'running', step: 'hello' } })
@@ -1726,13 +1689,11 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
           .mockRejectedValueOnce(new RealApiError('服务暂不可用', 503))
           .mockResolvedValueOnce(terminal)
 
-        // 1. 账号页读取到 running，随后切回概览（enabled=false）
         await h.flush({ vmId: 'vm-01', enabled: true })
         await h.advancePoll(0, { vmId: 'vm-01', enabled: true })
         await h.flush({ vmId: 'vm-01', enabled: false })
         expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
 
-        // 2. 2500ms 轮询遇连续两次 503（1000ms 重试耗尽）-> 展示读取失败、保持跟踪、刷新按钮可用
         await h.advancePoll(2500, { vmId: 'vm-01', enabled: false })
         await h.advancePoll(1000, { vmId: 'vm-01', enabled: false })
         expect(h.apiMock).toHaveBeenCalledTimes(3)
@@ -1747,7 +1708,6 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
         expect(h.textOf(h.getTree())).toContain('状态读取失败')
         expect(h.toastMock.error).not.toHaveBeenCalled()
 
-        // 3. 下一次 2500ms 轮询恢复并返回终态 ok/error -> 提示终态、失效详情/概览、清除读取失败并停止轮询
         h.client.setQueryData(['panel', 'vm', 'vm-01'], { vm: { id: 'vm-01' } })
         h.client.setQueryData(['panel', 'dashboard'], { ok: true })
         await h.advancePoll(2500, { vmId: 'vm-01', enabled: false })
@@ -1795,7 +1755,6 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
           children?: ReactNode
           vm?: { id: string; name?: string } | null
         }>
-        // 弹窗按需加载，按 props 识别：打开着，也就是 vm 有值。
         if (el.props?.vm) return el as never
         return findDialog(el.props?.children)
       }
@@ -1895,7 +1854,6 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       latestDraft = useCreateVmDraft({})
       return null
     }
-    /** 提交一次，返回「已创建」提示上的按钮。 */
     const createdToastAction = async () => {
       h.toastMock.success.mockClear()
       detailHarness.navigateSpy.mockClear()
@@ -1903,7 +1861,6 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       await vi.waitFor(() =>
         expect(h.toastMock.success).toHaveBeenCalledTimes(1)
       )
-      // 提示出现时还停在原页：去不去详情由用户点
       expect(detailHarness.navigateSpy).not.toHaveBeenCalled()
       return h.toastMock.success.mock.calls[0][1]?.action
     }
@@ -1947,7 +1904,6 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       h.render(DraftProbe, {})
       latestDraft.create.mutate()
       await vi.waitFor(() => expect(h.toastMock.warning).toHaveBeenCalled())
-      // 槽已经建出来了，开机失败也要能点过去看
       const [message, options] = h.toastMock.warning.mock.calls[0]
       expect(message).toBe('已创建 vm-new，开机失败：开机超时')
       expect(h.toastMock.success).not.toHaveBeenCalled()
@@ -1998,7 +1954,6 @@ function findAll(
   return match(el) ? [el, ...rest] : rest
 }
 
-/** 渲染器没有 DOM：给列表页够用的 window / document，并收下它登记的键盘监听。 */
 function stubBrowser(options: { mobile?: boolean } = {}) {
   const keydown = new Set<(event: unknown) => void>()
   const local = new Map<string, string>()
@@ -2038,7 +1993,6 @@ function stubBrowser(options: { mobile?: boolean } = {}) {
     session,
     overlay,
     scrollTo,
-    /** 返回这次按键有没有被页面接住。 */
     press: (key: string, target: unknown = null) => {
       const preventDefault = vi.fn()
       for (const fn of keydown) fn({ key, target, preventDefault })
@@ -2187,7 +2141,6 @@ describe('列表页的两种模式、平台和抽屉', () => {
         'g-3',
       ])
       expect(page.browser.scrollTo).toHaveBeenLastCalledWith(0, 0)
-      // 模式是个人偏好，刷新后沿用。
       expect(page.browser.local.get('kin.vm.detail-mode')).toBe('1')
 
       page.act(() => page.browser.press('V'))
@@ -2222,7 +2175,6 @@ describe('列表页的两种模式、平台和抽屉', () => {
       )
       expect(shown()).toEqual(['g-3', 'g-2', 'g-1'])
       expect(prefs().manual).toBe(true)
-      // 没显示出来的 Claude 槽也在存下的顺序里。
       expect(prefs().order).toContain('c-1')
 
       page.act(() => call(tree()!.onCollapse, 'node:'))
@@ -2275,7 +2227,6 @@ describe('列表页的两种模式、平台和抽屉', () => {
       expect(page.search().value).toBe('alpha')
       expect((page.list().selection as Selection).selectedIds.size).toBe(0)
 
-      // 浏览器后退：网址回到不带平台，列表跟着还原。
       page.open(undefined)
       expect(page.tabs().kind).toBe('all')
       expect(page.ids().sort()).toEqual(['c-1', 'g-1', 'g-3'])
@@ -2353,7 +2304,6 @@ describe('列表页的两种模式、平台和抽屉', () => {
         vm: { id: 'g-2' },
         order: ['g-2', 'g-1'],
       })
-      // 抽屉开着时 V 不换模式。
       page.browser.overlay.open = true
       page.act(() => expect(page.browser.press('v')).toBe(false))
       expect(page.mode()).toBe('detail')
@@ -2383,7 +2333,6 @@ describe('列表页的两种模式、平台和抽屉', () => {
       while (h.isRerenderRequested() && guard++ < 10)
       return tree
     }
-    /** 抽屉各段的 key 路径：路径变了，React 才会丢掉上一台的状态。 */
     const sections = (tree: ReactNode) => {
       const out: Record<string, string> = {}
       const walk = (node: ReactNode, path: string) => {
@@ -2497,7 +2446,6 @@ describe('列表页的两种模式、平台和抽屉', () => {
             id: string
           }[]
           expect(columns.some((col) => col.id === 'supplier')).toBe(!readOnly)
-          // 没有插槽的只读视图不看整队合计。
           if (role === 'guest') expect(slot()).toBeNull()
           if (role === 'auditor') expect(slot()?.type).toBe(Summary)
         } finally {
@@ -2629,7 +2577,6 @@ describe('VM destructive action confirmations', () => {
       await new Promise((r) => setTimeout(r, 0))
       expect(patchCount).toBe(1)
 
-      // 请求失败后释放锁并展示错误，可再次确认重试
       rejectFirst(new Error('network fail'))
       await new Promise((r) => setTimeout(r, 0))
       tree = h.render(Host, {})
@@ -2714,7 +2661,6 @@ describe('VM destructive action confirmations', () => {
       typeof import('@tanstack/react-query')
     >('@tanstack/react-query')
     const h = await setupStatefulQueryHarness()
-    // 渲染器不支持 useContext；这里只关心写请求，页面能力取可写。
     vi.doMock('@/features/auth/capabilities', () => ({
       usePanelCapabilities: () => ({ readOnly: false }),
     }))
@@ -2854,7 +2800,6 @@ describe('VM destructive action confirmations', () => {
     }
     const vm2: import('@/types/panel-vm').Vm = { id: 'vm-02', name: 'Beta' }
 
-    // 1) 验证 VmActionMenu 从非末行传入该行 moreBtnRef.current 给 recover / reset / remove
     {
       const recoverSpy = vi.fn()
       const resetSpy = vi.fn()
@@ -2906,7 +2851,6 @@ describe('VM destructive action confirmations', () => {
       }
     }
 
-    // 2) 验证 VmActionsProvider + VmListPage 的确认框把 returnFocusRef 绑定到非末行触发按钮
     const h = await setupStatefulQueryHarness()
     h.client.setQueryData(['panel', 'me'], { role: 'admin' })
     h.client.setQueryData(['panel', 'vms'], { items: [vm1, vm2] })
@@ -3291,7 +3235,6 @@ describe('VM destructive action confirmations', () => {
     const h = await setupStatefulQueryHarness()
     h.client.setQueryData(['panel', 'me'], { role: 'admin' })
     const { VmActionsProvider } = await import('./vm-actions-provider')
-    // 打包弹窗按需加载，按它独有的 props 识别。
     const isPackageDialog = (el: ReactElement<Record<string, unknown>>) =>
       'vmId' in el.props && 'kind' in el.props
     try {
@@ -3299,14 +3242,12 @@ describe('VM destructive action confirmations', () => {
         id: `vm-${idx + 1}`,
         name: `slot-${idx + 1}`,
       }))
-      // 1) Initial closed state: VmActionsProvider mounts ZERO VmPackageDialog instances
       let providerTree = h.render(VmActionsProvider, {
         slots,
         children: null,
       })
       expect(findElements(providerTree, isPackageDialog)).toHaveLength(0)
 
-      // 2) Calling openPackage mounts a single VmPackageDialog on demand for that slot
       const ctxValue = (
         providerTree as ReactElement<{
           value: {
@@ -3337,7 +3278,6 @@ describe('VM destructive action confirmations', () => {
       })
       expect(findElements(providerTree, isPackageDialog)).toHaveLength(0)
 
-      // 4) VmActionMenu never mounts VmPackageDialog and registers zero extra ['panel','me'] observers
       const hMenu = await setupStatefulQueryHarness()
       hMenu.client.setQueryData(['panel', 'me'], { role: 'admin' })
       vi.doMock('./vm-actions-context', () => ({
@@ -3382,7 +3322,6 @@ describe('VM destructive action confirmations', () => {
     const { AutoStopBadge } = await import('./auto-stop-badge')
     const useNowSpy = vi.spyOn(useNowMod, 'useNow')
     try {
-      // 1) AutoStopBadge passes enabled=false for completed/absent and enabled=true only for pending
       const qc = new QueryClient()
       const baseAutoStop = {
         detected_at: new Date().toISOString(),
@@ -3421,11 +3360,9 @@ describe('VM destructive action confirmations', () => {
       expect(useNowSpy).toHaveBeenNthCalledWith(2, 30_000, false)
       expect(useNowSpy).toHaveBeenNthCalledWith(3, 30_000, true)
 
-      // 2) Mounting 60 subscribers with intervalMs=30_000 creates ONLY ONE setInterval
       useNowSpy.mockRestore()
       const unsubscribers: Array<() => void> = []
       const ticks: number[] = []
-      // Drive the real useNow subscription callback via React's useSyncExternalStore contract
       const actualReact = await vi.importActual<typeof import('react')>('react')
       const subSpies: Array<(cb: () => void) => () => void> = []
       vi.resetModules()
@@ -3460,7 +3397,6 @@ describe('VM destructive action confirmations', () => {
         expect(clearIntervalSpy).toHaveBeenCalledTimes(1)
         expect(freshNow.activeSharedClockCount()).toBe(0)
 
-        // 3) Re-enabling from false -> true refreshes initialNowRef, and joining a stale bucket refreshes bucket.now
         const stateSlots: Array<{ current: unknown }> = []
         let refCursor = 0
         vi.resetModules()
@@ -3489,7 +3425,6 @@ describe('VM destructive action confirmations', () => {
         const tReenabled = reenableNow.useNow(30_000, true)
         expect(tReenabled).toBe(tDisabled + 20_000)
 
-        // First subscriber starts bucket at T0; second joins at T0 + 20s (>= 15s = intervalMs/2) -> bucket refreshes
         const unsubA = subSpies[subSpies.length - 1](() => {})
         vi.advanceTimersByTime(20_000)
         const joinSubIdx = subSpies.length

@@ -1,7 +1,3 @@
-//! OAuth re-authorization of an environment (routes.mjs:7405-7578): `PUT .../authorization`
-//! with a refresh token over the same or a new proxy. Legacy `POST .../authorization` and OAuth
-//! authorization-code exchange were removed in v179 in favour of agy terminal login.
-
 use super::GeminiPanel;
 use super::envs::ToEnvOpts;
 use super::proxy::{normalize_explicit_geo, normalize_explicit_ip};
@@ -43,7 +39,6 @@ impl GeminiPanel {
         }
     }
 
-    /// `boundIp = egressIp || computer_profile.egress.request_ip_address || null`.
     fn bound_ip(raw: &Value, egress_ip: Option<String>) -> Option<String> {
         egress_ip.or_else(|| {
             raw.get("computer_profile")
@@ -54,9 +49,6 @@ impl GeminiPanel {
         })
     }
 
-    /// `PUT /environments/:id/authorization` (RT re-authorization only; v179 removed legacy
-    /// `POST /environments/:id/authorization` and OAuth code exchange in favour of agy terminal
-    /// login, returning HTTP 404 for `POST` and 400 for non-RT `PUT` payloads).
     pub(super) async fn authorization_route(
         self: &Arc<Self>,
         req: &PanelRequest,
@@ -79,7 +71,6 @@ impl GeminiPanel {
         ))
     }
 
-    /// The common tail of a successful (re)authorization.
     async fn finish_authorization(
         self: &Arc<Self>,
         req: &PanelRequest,
@@ -153,7 +144,6 @@ impl GeminiPanel {
         Ok(ok(view))
     }
 
-    /// RT re-authorization (`PUT .../authorization` with an import payload).
     async fn reauthorize_rt(
         self: &Arc<Self>,
         req: &PanelRequest,
@@ -271,7 +261,6 @@ impl GeminiPanel {
                             "telemetryEnabled",
                             pref["effective_telemetry_enabled"].clone(),
                         ),
-                        // routes.mjs:6775 telemetryModeOf(pref.telemetry_enabled)
                         (
                             "telemetryMode",
                             Value::from(match pref["telemetry_enabled"].as_bool() {
@@ -358,7 +347,6 @@ impl GeminiPanel {
         .await
     }
 
-    /// `resolveProxyGeoAndIp(..., { autoDetect: false })` (no detection, no await).
     pub(crate) fn proxy_geo_and_ip_static(
         &self,
         proxy_id: &str,

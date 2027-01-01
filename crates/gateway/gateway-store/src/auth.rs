@@ -6,7 +6,7 @@ use crate::config::{
 use crate::crypto::hmac_sha256_hex;
 #[cfg(test)]
 use crate::crypto::sha256_hex;
-use crate::db::StoreDatabase;
+use crate::db::{InUse, StoreDatabase};
 use crate::error::StoreError;
 #[cfg(test)]
 use crate::models::RpmChargeBackend;
@@ -36,6 +36,8 @@ mod lua;
 mod panel_session;
 mod pg;
 mod quota;
+mod request_owner;
+pub use request_owner::{RequestOwnerState, request_owner_id, request_owner_state};
 mod request_quota;
 pub use request_quota::SettlementOutcome;
 mod self_usage;
@@ -270,7 +272,7 @@ impl GatewayAuthStore {
             .unwrap_or_else(resolve_panel_admin_from_env);
         let store = Arc::new(Self {
             request_hold: None,
-            instance_id: uuid::Uuid::new_v4().simple().to_string(),
+            instance_id: request_owner_id(),
             next_op_seq: Arc::new(AtomicU64::new(1)),
             db,
             cache: Arc::clone(&cache),
@@ -465,14 +467,7 @@ impl GatewayAuthStore {
         &self,
         group: Option<&'a PendingCheckout<'_, T>>,
         lane: Option<&request_quota::Lane>,
-    ) -> Result<
-        (
-            deadpool_postgres::Client,
-            Option<tokio::sync::MutexGuard<'a, ()>>,
-            bool,
-        ),
-        StoreError,
-    > {
+    ) -> Result<(InUse, Option<tokio::sync::MutexGuard<'a, ()>>, bool), StoreError> {
         let pool = self.db.pool();
         let mut timeouts = pool.timeouts();
         let start = Instant::now();
@@ -500,7 +495,7 @@ impl GatewayAuthStore {
         };
         tracing::debug!(target:"gateway_auth::checkout",
             cohort_us=waited.as_micros() as u64, pool_us=checkout.elapsed().as_micros() as u64, donated);
-        Ok((client, turn, donated))
+        Ok((InUse::new(client), turn, donated))
     }
 
     fn overlay_key_hint(&self, hash: &str) -> Option<String> {
@@ -566,9 +561,9 @@ impl GatewayAuthStore {
             }
             .await;
             let Ok(read) = read else {
-                drop(deadpool_postgres::Object::take(client));
                 return Err(StoreError::Database("authentication read timed out".into()));
             };
+            let client = client.release();
             let (snapshot, _r, tx, epoch, [connected, begun, locked]) = read?;
             if !donated
                 && snapshot.is_some()
@@ -651,6 +646,21 @@ impl GatewayAuthStore {
         tx: deadpool_postgres::Transaction<'_>,
         key_hash: &str,
     ) -> Result<Option<(ApiKeyAuthRecord, Vec<String>)>, StoreError> {
+        let result = self.read_key_snapshot(&tx, key_hash).await;
+        if result.is_ok() {
+            tx.commit().await
+        } else {
+            tx.rollback().await
+        }
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        result
+    }
+
+    async fn read_key_snapshot(
+        &self,
+        tx: &deadpool_postgres::Transaction<'_>,
+        key_hash: &str,
+    ) -> Result<Option<(ApiKeyAuthRecord, Vec<String>)>, StoreError> {
         // Hint may be stale after rotation; only predicts op_ids, never authorizes a credential.
         let hint = self.overlay_key_hint(key_hash);
         let pending_ids = |id: &str| -> Vec<String> {
@@ -669,15 +679,14 @@ impl GatewayAuthStore {
             biased;
             limit,
             load_api_key_pg_with_client_schema(
-                &tx,
+                tx,
                 key_hash,
                 false,
                 Some(&self.key_read_full_schema)
             ),
-            read_applied_ops(&tx, &predicted)
+            read_applied_ops(tx, &predicted)
         )?;
         let Some(rec) = record else {
-            let _ = tx.commit().await;
             return Ok(None);
         };
         let pending = pending_ids(rec.id.as_str());
@@ -691,13 +700,10 @@ impl GatewayAuthStore {
             (Vec::new(), pending.clone())
         };
         if !missing.is_empty() {
-            applied_op_ids.extend(read_applied_ops(&tx, &missing).await?);
+            applied_op_ids.extend(read_applied_ops(tx, &missing).await?);
         }
         tracing::debug!(target:"gateway_auth::ops", pipelined=hit && !pending.is_empty(),
             retry=!missing.is_empty() && !predicted.is_empty(), ops=pending.len(), queried_again=missing.len());
-        tx.commit()
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
         Ok(Some((rec, applied_op_ids)))
     }
 
@@ -719,18 +725,17 @@ impl GatewayAuthStore {
         let tx = leader.as_ref().map(PendingCheckout::seal);
         let checked_out = Instant::now();
         let read = load_api_key_pg_with_client_schema(
-            &client,
+            &*client,
             key_hash,
             false,
             Some(&self.key_read_full_schema),
         );
         let read = tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, read).await;
         let Ok(record) = read else {
-            crate::db::abandon(client);
             return Err(StoreError::Database("authentication read timed out".into()));
         };
         let record = record?;
-        drop(client);
+        drop(client.release());
         drop(turn);
         if let Some(tx) = tx
             && tx.receiver_count() != 0
@@ -765,14 +770,17 @@ impl AuthStore for GatewayAuthStore {
             .get()
             .await
             .map_err(|e| StoreError::Database(e.to_string()))?;
-        db.query_opt(
-            "SELECT 1 FROM claude_session_trust WHERE session_digest = $1 AND
+        let db = InUse::new(db);
+        let row = db
+            .query_opt(
+                "SELECT 1 FROM claude_session_trust WHERE session_digest = $1 AND
              ($2::int = 0 OR last_success_at > statement_timestamp() - make_interval(days => $2))",
-            &[&digest, &days],
-        )
-        .await
-        .map(|row| row.is_some())
-        .map_err(|e| StoreError::Database(e.to_string()))
+                &[&digest, &days],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        drop(db.release());
+        Ok(row.is_some())
     }
 
     async fn confirm_claude_session(&self, digest: &str, days: i32) -> Result<(), StoreError> {
@@ -782,6 +790,7 @@ impl AuthStore for GatewayAuthStore {
             .get()
             .await
             .map_err(|e| StoreError::Database(e.to_string()))?;
+        let db = InUse::new(db);
         db.execute(
             "WITH expired AS (
                 DELETE FROM claude_session_trust WHERE session_digest IN (
@@ -798,6 +807,7 @@ impl AuthStore for GatewayAuthStore {
         )
         .await
         .map_err(|e| StoreError::Database(e.to_string()))?;
+        drop(db.release());
         Ok(())
     }
 
@@ -1173,8 +1183,10 @@ impl AuthStore for GatewayAuthStore {
             .get()
             .await
             .map_err(|e| StoreError::Database(e.to_string()))?;
+        let client = InUse::new(client);
         let row = client.query_one("SELECT (SELECT value::jsonb FROM settings WHERE key='gpt_model_policy'), (SELECT value::jsonb FROM settings WHERE key='gemini_model_policy')", &[])
             .await.map_err(|_| StoreError::Database("Cannot read image model policies".into()))?;
+        drop(client.release());
         Ok((row.get(0), row.get(1)))
     }
 
@@ -1189,6 +1201,7 @@ impl AuthStore for GatewayAuthStore {
                     .get()
                     .await
                     .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+                let client = InUse::new(client);
                 let row = client
                     .query_opt(
                         "SELECT value FROM settings WHERE key = $1::text LIMIT 1",
@@ -1196,6 +1209,7 @@ impl AuthStore for GatewayAuthStore {
                     )
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;
+                drop(client.release());
                 Ok(row.and_then(|r| {
                     let s: String = r.get(0);
                     serde_json::from_str::<serde_json::Value>(&s).ok()
@@ -1220,6 +1234,7 @@ impl AuthStore for GatewayAuthStore {
                     .get()
                     .await
                     .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+                let client = InUse::new(client);
                 // Prefer current org subscription over pre-upgrade account row; ignore older org rows.
                 if let (Some(key), Some(vm)) = (aid, vid)
                     && let Some((uuid, org)) = vm2_schedcfg::claude::scoped_identity(key)
@@ -1233,6 +1248,7 @@ impl AuthStore for GatewayAuthStore {
                         )
                         .await
                         .map_err(|e| StoreError::Database(e.to_string()))?;
+                    drop(client.release());
                     return Ok(row.and_then(|r| {
                         let raw = r.get::<_, Option<&str>>("extra")?;
                         let mut extra = serde_json::from_str::<serde_json::Value>(raw).ok()?;
@@ -1274,6 +1290,7 @@ impl AuthStore for GatewayAuthStore {
                         }
                     }
                 };
+                drop(client.release());
                 Ok(row.and_then(|r| {
                     let s: String = r.get(0);
                     serde_json::from_str::<serde_json::Value>(&s).ok()

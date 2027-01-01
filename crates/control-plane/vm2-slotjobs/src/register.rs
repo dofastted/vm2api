@@ -1,12 +1,3 @@
-//! Registration of the S9 loops on a [`JobRunner`], with Node's names, leader flags, default intervals
-//! and start behaviour (immediate / delayed / one-shot at activation).
-//!
-//! Loops whose interval comes from routing.json tick at a fixed granularity and run when the configured
-//! interval has passed ([`Gate`]), so a config change applies at the next tick (Node re-arms its
-//! `setInterval` in `setConfig`). One-shot activation tasks (revive, restart-policy sync) run at the
-//! first tick the role gate allows — at boot for a leader, at promotion for a standby (Node's
-//! `runAtActivation`).
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -23,7 +14,6 @@ use crate::revive::{ReviveDeps, revive_down_slots};
 use crate::watchdog::{KernelWatchdog, WatchdogConfig};
 use crate::world::SlotRecords;
 
-/// First run of a gated loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum First {
     Immediate,
@@ -31,7 +21,6 @@ pub enum First {
     After(i64),
 }
 
-/// Runs a loop at a configured interval on top of a fixed job tick.
 pub struct Gate {
     first: First,
     state: parking_lot::Mutex<(Option<i64>, Option<i64>)>,
@@ -61,13 +50,11 @@ impl Gate {
         run
     }
 
-    /// The timer was re-armed at `now` (Node `setInterval` restarted by `setConfig`).
     pub fn reset(&self, now: i64) {
         self.state.lock().0 = Some(now);
     }
 }
 
-/// What vm2d hands over (every loop is optional; absent ones are not registered).
 #[derive(Default)]
 pub struct SlotJobs {
     pub records: Option<Arc<dyn SlotRecords>>,
@@ -89,21 +76,16 @@ pub struct SlotJobs {
     pub refresh: Option<Arc<dyn RefreshPort>>,
     pub restart_policy: Option<Arc<dyn RestartPolicyPort>>,
     pub idle_reload: Option<Arc<IdleReload>>,
-    /// `KIN_CRS_MOCK=1`: no revive, restart-policy sync, kernel-install resume or catalog sync.
     pub crs_mock: bool,
-    /// First credential refresh pass after activation (`VM2D_REFRESH_FIRST_DELAY`, cutover sets 600 s).
     pub refresh_first_delay: Option<Duration>,
 }
 
-/// One registration (checked against the catalog in tests/catalog.rs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Registered {
     pub name: &'static str,
     pub leader_only: bool,
     pub must_finish: bool,
-    /// JobRunner tick.
     pub tick: Duration,
-    /// Node's default interval (`None` for one-shots).
     pub default_interval: Option<Duration>,
 }
 
@@ -117,7 +99,6 @@ fn spec(name: &'static str, leader: bool, tick: Duration) -> JobSpec {
     }
 }
 
-/// Register every present loop. Returns what was registered.
 pub fn register_all(runner: &Arc<JobRunner>, s: SlotJobs) -> Vec<Registered> {
     let mut out = Vec::new();
     let now: Arc<dyn Fn() -> i64 + Send + Sync> =
@@ -133,7 +114,6 @@ pub fn register_all(runner: &Arc<JobRunner>, s: SlotJobs) -> Vec<Registered> {
         runner.register(spec, BoxedJob(j));
     };
 
-    // pool-maintenance: setImmediate kickoff, then every max(1 s, worker_health_ttl_ms).
     if let (Some(records), Some(pool)) = (s.records.clone(), s.pool.clone()) {
         let every = Duration::from_millis(pool.health_ttl_ms().max(1000));
         reg(
@@ -151,7 +131,7 @@ pub fn register_all(runner: &Arc<JobRunner>, s: SlotJobs) -> Vec<Registered> {
         );
     }
 
-    // Capacity first, then the watchdog (server.mjs:3683-3690).
+    // Run capacity reconciler once before starting the watchdog so slots are sized first.
     let capacity_done = Arc::new(AtomicBool::new(s.capacity.is_none()));
     if let Some(cap) = s.capacity.clone() {
         let done = capacity_done.clone();
@@ -281,8 +261,6 @@ pub fn register_all(runner: &Arc<JobRunner>, s: SlotJobs) -> Vec<Registered> {
             Box::new(job(move |_ctx| {
                 let (k, records) = (k.clone(), records.clone());
                 async move {
-                    // Node re-reads every vm.json each 15 s; only slots with a pending journal matter, and
-                    // the registry snapshot already says which (DIFFERENCES S9-5).
                     let pending = records.as_ref().is_none_or(|r| {
                         r.list().iter().any(|vm| {
                             vm.get("kernel_operation")
@@ -321,8 +299,6 @@ pub fn register_all(runner: &Arc<JobRunner>, s: SlotJobs) -> Vec<Registered> {
         );
     }
     if let Some(w) = s.warmup.clone() {
-        // `start()`: one run at activation, then every `interval_sec` (the monitor's live config;
-        // a routing save re-arms it through `setConfig`).
         let gate = Arc::new(Gate::new(First::Immediate));
         let now = now.clone();
         reg(
@@ -331,7 +307,6 @@ pub fn register_all(runner: &Arc<JobRunner>, s: SlotJobs) -> Vec<Registered> {
             Box::new(job(move |_ctx| {
                 let (w, gate, now) = (w.clone(), gate.clone(), now.clone());
                 async move {
-                    // Node's monitor ignores `warmup.enabled` (only slots carrying `policy.warmup` are touched).
                     if !gate.due(now(), w.interval_ms()) {
                         return Ok(JobOutcome::Skipped("not_due".into()));
                     }
@@ -350,7 +325,6 @@ pub fn register_all(runner: &Arc<JobRunner>, s: SlotJobs) -> Vec<Registered> {
             Box::new(job(move |_ctx| {
                 let (t, gate, now) = (t.clone(), gate.clone(), now.clone());
                 async move {
-                    // Per-slot crons fire independently (croner jobs): each run is its own task.
                     for id in t.due_runs(now()) {
                         let t = t.clone();
                         tokio::spawn(async move { t.run(&id).await });
@@ -369,7 +343,6 @@ pub fn register_all(runner: &Arc<JobRunner>, s: SlotJobs) -> Vec<Registered> {
             ("health-probe:openai", ProbePlatform::OpenAi),
             ("health-probe:google", ProbePlatform::Google),
         ] {
-            // `run_on_start` (default true): first probe at activation, else after one interval.
             let run_on_start = hp.run_on_start(p).unwrap_or_else(|| {
                 records.routing().get("health_probe").and_then(|h| {
                     h.get(p.name())
@@ -400,7 +373,6 @@ pub fn register_all(runner: &Arc<JobRunner>, s: SlotJobs) -> Vec<Registered> {
                         let Some(interval) = schedule else {
                             return Ok(JobOutcome::Skipped("disabled".into()));
                         };
-                        // `setConfig` turning a platform on fires it at once (`immediatePlatforms`).
                         let kicked = hp.take_kick(p);
                         if !gate.due(now(), interval) && !kicked {
                             return Ok(JobOutcome::Skipped("not_due".into()));

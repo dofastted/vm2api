@@ -1,14 +1,28 @@
-import { QueryClient } from '@tanstack/react-query'
+import {
+  environmentManager,
+  QueryClient,
+  QueryClientProvider,
+  QueryObserver,
+} from '@tanstack/react-query'
 import type { MeResponse } from '@/types/panel-auth'
+import type { Dashboard } from '@/types/panel-overview'
 import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { switchPhoneView } from '@/lib/phone-view'
-import { LS_TOKEN, LS_USER } from '@/lib/session'
+import { LS_TOKEN, LS_USER, sessionEpoch } from '@/lib/session'
 import { guardPanelRoute } from '@/features/auth/route-guard'
+import type {
+  GeminiEnvironment,
+  GeminiInventory,
+} from '@/features/import/gemini-environments'
+import { geminiInventoryOptions } from '@/features/import/gemini-operations'
+import { QuotaReminder } from '@/features/keys/quota-reconciliation'
 import { LogsAppearanceControls } from '@/features/logs/logs-appearance-popover'
 import { DEFAULT_LOGS_APPEARANCE } from '@/features/logs/logs-display-prefs'
+import { dashboardQueryOptions } from '@/features/overview/queries'
+import { BACKGROUND_POLL_MS } from '@/features/vm/use-vm-slots'
 import { parseTreePrefs } from '@/features/vm/vm-tree-model'
 import indexHtml from '../../../index.html?raw'
 import { CardMore } from './card-more'
@@ -19,11 +33,22 @@ import {
   readMobileVmPrefs,
   writeMobileVmPrefs,
 } from './mobile-prefs'
-import { activeTab, badgeText, mobileTabs } from './mobile-tabs'
+import { DashboardTodoBadge } from './mobile-shell'
+import {
+  activeTab,
+  badgeText,
+  dashboardTodoQueries,
+  mobileTabs,
+  shouldReuseDashboardForTodoBadge,
+} from './mobile-tabs'
 import { todoLists } from './todo-model'
 
 const viewport = vi.hoisted(() => ({ mobile: false }))
 vi.mock('@/hooks/use-mobile', () => ({ useIsMobile: () => viewport.mobile }))
+vi.mock('@/stores/auth-store', () => ({
+  useAuthStore: (selector: (s: { me: null }) => unknown) =>
+    selector({ me: null }),
+}))
 
 const tabs = (role: string | null, views: string[] | null) =>
   mobileTabs(role == null ? null : { role, views }).map((tab) => tab.to)
@@ -84,6 +109,32 @@ const slot = (id: string, over: Partial<Vm> = {}): Vm =>
   }) as Vm
 
 describe('待办', () => {
+  it('only reminds about actionable requests and keeps old holds in key details', () => {
+    const render = (pending: number, keyId?: string) => {
+      const qc = new QueryClient()
+      qc.setQueryData(
+        ['panel', 'quota-reconciliation', sessionEpoch(), keyId, 0, false],
+        {
+          pending,
+          uncertain: 123,
+          items: [],
+          page_size: 30,
+          budget: keyId ? { used: 1, limit: 200, held: 123 } : null,
+        }
+      )
+      return renderToStaticMarkup(
+        <QueryClientProvider client={qc}>
+          <QuotaReminder keyId={keyId} />
+        </QueryClientProvider>
+      )
+    }
+    expect(render(0)).toBe('')
+    const mixed = render(2)
+    expect(mixed).toContain('请求次数待核对 2 条')
+    expect(mixed).not.toContain('还不能确定')
+    expect(render(0, 'key')).toContain('还不能确定 123 次')
+  })
+
   const dead = slot('dead', {
     availability_state: 'unavailable',
     schedule_state: 'unschedulable',
@@ -189,7 +240,6 @@ describe('desktop version on a phone', () => {
   let storage: Map<string, string>
   let meta: { content: string; dataset: Record<string, string> }
   let html: { dataset: Record<string, string> }
-  /** 重新打开页面：跑一遍 index.html 里真正的首屏脚本。 */
   const open = (phone = true) => {
     meta = { content: MOBILE, dataset: { desktop: 'width=1280' } }
     html = { dataset: {} }
@@ -330,5 +380,140 @@ describe('phone-only parts on shared pages', () => {
     expect(html).toContain('aria-expanded="false"')
     expect(html).toContain('第一行')
     expect(html).toContain('后段')
+  })
+})
+
+describe('mobile todo badge dashboard reuse', () => {
+  it('reuses dashboard cache only for admin/super on dashboard-backed routes', () => {
+    expect(shouldReuseDashboardForTodoBadge('/overview', 'admin')).toBe(true)
+    expect(shouldReuseDashboardForTodoBadge('/proxies/', 'admin')).toBe(true)
+    expect(shouldReuseDashboardForTodoBadge('/overview', 'super')).toBe(true)
+    expect(shouldReuseDashboardForTodoBadge('/overview', 'user')).toBe(false)
+    expect(shouldReuseDashboardForTodoBadge('/vm', 'admin')).toBe(false)
+    expect(shouldReuseDashboardForTodoBadge('/todo', 'admin')).toBe(false)
+    expect(shouldReuseDashboardForTodoBadge('/logs', 'admin')).toBe(false)
+  })
+
+  it('computes todo count from dashboard + gemini caches without querying /api/panel/vms', () => {
+    const qc = new QueryClient()
+    qc.setQueryData(dashboardQueryOptions().queryKey, {
+      vms: [
+        {
+          id: 'vm-1',
+          availability_state: 'unavailable',
+          unavailable_reasons: ['auth_dead'],
+        } as Vm,
+        {
+          id: 'vm-2',
+          availability_state: 'available',
+        } as Vm,
+      ],
+    })
+    qc.setQueryData(geminiInventoryOptions().queryKey, {
+      available: true,
+      environments: [],
+    })
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <DashboardTodoBadge isAdmin />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('1')
+    expect(html).toContain('台要处理')
+    expect(
+      qc.getQueryCache().find({ queryKey: ['panel', 'vms'] })
+    ).toBeUndefined()
+  })
+
+  it('refreshes dashboard and gemini every BACKGROUND_POLL_MS while staying on /overview so new todos appear', async () => {
+    expect(shouldReuseDashboardForTodoBadge('/overview', 'admin')).toBe(true)
+    const prevIsServer = environmentManager.isServer()
+    environmentManager.setIsServer(() => false)
+    vi.useFakeTimers()
+    const qc = new QueryClient()
+    const loadDashboard = vi
+      .fn<() => Promise<Dashboard>>()
+      .mockResolvedValueOnce({
+        vms: [{ id: 'vm-1', availability_state: 'available' } as Vm],
+      })
+      .mockResolvedValue({
+        vms: [
+          {
+            id: 'vm-1',
+            availability_state: 'unavailable',
+            unavailable_reasons: ['auth_dead'],
+          } as Vm,
+        ],
+      })
+    const loadGemini = vi
+      .fn<() => Promise<GeminiInventory>>()
+      .mockResolvedValueOnce({
+        available: true,
+        environments: [],
+      })
+      .mockResolvedValue({
+        available: true,
+        environments: [
+          {
+            id: 'gemini-1',
+            name: 'G1',
+            proxy_id: null,
+            auth_state: 'reauth_required',
+            auth_method: 'oauth',
+            runtime_ready: false,
+            billing_ready: false,
+            schedulable: false,
+            kernel_version: '0.6.14',
+            created_at: null,
+            updated_at: null,
+            models: [],
+            account: null,
+          } as GeminiEnvironment,
+        ],
+      })
+    const queries = dashboardTodoQueries(true)
+    const dashObs = new QueryObserver(qc, {
+      ...queries.dashboard,
+      queryFn: loadDashboard,
+    })
+    const geminiObs = new QueryObserver(qc, {
+      ...queries.gemini,
+      queryFn: loadGemini,
+    })
+    const unsubDash = dashObs.subscribe(() => {})
+    const unsubGemini = geminiObs.subscribe(() => {})
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      expect(loadDashboard).toHaveBeenCalledTimes(1)
+      expect(loadGemini).toHaveBeenCalledTimes(1)
+      const initialHtml = renderToStaticMarkup(
+        <QueryClientProvider client={qc}>
+          <DashboardTodoBadge isAdmin />
+        </QueryClientProvider>
+      )
+      expect(initialHtml).toBe('')
+
+      await vi.advanceTimersByTimeAsync(BACKGROUND_POLL_MS + 1000)
+      expect(loadDashboard).toHaveBeenCalledTimes(2)
+      expect(loadGemini).toHaveBeenCalledTimes(2)
+      expect(
+        qc.getQueryCache().find({ queryKey: ['panel', 'vms'] })
+      ).toBeUndefined()
+
+      const updatedHtml = renderToStaticMarkup(
+        <QueryClientProvider client={qc}>
+          <DashboardTodoBadge isAdmin />
+        </QueryClientProvider>
+      )
+      expect(updatedHtml).toContain('<em>2')
+      expect(updatedHtml).toContain('台要处理')
+      expect(dashboardQueryOptions().refetchInterval).toBeUndefined()
+    } finally {
+      unsubDash()
+      unsubGemini()
+      qc.clear()
+      vi.useRealTimers()
+      environmentManager.setIsServer(() => prevIsServer)
+    }
   })
 })

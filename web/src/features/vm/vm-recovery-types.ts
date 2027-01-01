@@ -44,8 +44,6 @@ export type RecoverReport = {
   ok: boolean
   duration_ms: number
   steps: RecoverStep[]
-  // Rust SlotRuntime may return only { ok } here. Detailed checks come from
-  // GET /diagnose and must not be replaced with this compact result.
   diagnosis: Pick<Diagnosis, 'ok'> & Partial<Omit<Diagnosis, 'ok'>>
 }
 

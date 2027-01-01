@@ -48,7 +48,6 @@ describe('local proxy', () => {
     scheme: 'local',
     kind: 'local',
     enabled: true,
-    // Worse on every column: pinning must not depend on health, seats or latency.
     status: 'fail',
     latency_ms: 900,
     bound_vm_ids: ['vm-1', 'vm-2', 'vm-3', 'vm-4', 'vm-5'],
@@ -77,7 +76,6 @@ describe('local proxy', () => {
     expect(
       proxyOptionLabel(local, 5, { revealNode: true, nodeName: '东京-01' })
     ).toContain('出口为该节点本机')
-    // Per-VPS rows: no shared-quota suffix; a node row names its own exit.
     expect(proxyOptionLabel(local, 5)).not.toContain('所有节点共用')
     expect(
       proxyOptionLabel(
@@ -204,24 +202,19 @@ describe('proxyMatchesQuery', () => {
     }
   })
 
-  // Same cases as `proxy_query_terms_follow_the_importer` (vm2-panel).
   it.each<[string, string[]]>([
-    // An IPv6 address without a port searches by host, also in the stored spelling.
     ['[2001:db8::1]', ['2001:db8::1']],
     ['socks5://alice:secret@[2001:db8::1]', ['2001:db8::1']],
     ['2001:0db8::1', ['2001:0db8::1', '2001:db8::1']],
     ['[2001:0db8::1]', ['2001:0db8::1', '2001:db8::1']],
     ['socks5://alice:secret@[2001:0db8::1]', ['2001:0db8::1', '2001:db8::1']],
-    // `user:pass@IP` without a port: an IP is never the domain of an e-mail address.
     ['alice:secret@198.51.100.11', ['198.51.100.11']],
     ['alice:secret@[2001:0db8::1]', ['2001:0db8::1', '2001:db8::1']],
     ['"198.51.100.11"', ['198.51.100.11']],
-    // With a port only the endpoint matches.
     ['[2001:db8::1]:10808', ['[2001:db8::1]:10808']],
     ['[2001:0db8::1]:10808', ['[2001:db8::1]:10808']],
     ['socks5://alice:secret@[2001:db8::1]:9999', ['[2001:db8::1]:9999']],
     ['socks5://alice:secret@[2001:0db8::1]:10808', ['[2001:db8::1]:10808']],
-    // Import lines.
     ['[2001:db8::1]:10808:alice:secret', ['[2001:db8::1]:10808']],
     ['[2001:0DB8:0::1]:10808:alice:secret', ['[2001:db8::1]:10808']],
     ['alice:secret@[2001:db8::1]:10808', ['[2001:db8::1]:10808']],
@@ -235,10 +228,8 @@ describe('proxyMatchesQuery', () => {
     ["'198.51.100.11:1080:alice:secret'", ['198.51.100.11:1080']],
     ['"alice:secret@198.51.100.11:1080"', ['198.51.100.11:1080']],
     ['"[2001:0db8::1]:10808:alice:secret"', ['[2001:db8::1]:10808']],
-    // `host:port:user:pass` wins when both ends fit, as in the importer.
     ['198.51.100.11:1080:relay:9999', ['198.51.100.11:1080']],
     ['alice:1234:198.51.100.11:1080', ['alice:1234']],
-    // Not importable: stays a keyword.
     ['[2001:db8::1]:0:alice:secret', ['[2001:db8::1]:0:alice:secret']],
     ['alice:secret@198.51.100.11:65536', ['alice:secret@198.51.100.11:65536']],
     ['alice:secret:198.51.100.11:0', ['alice:secret:198.51.100.11:0']],
@@ -252,7 +243,6 @@ describe('proxyMatchesQuery', () => {
     ['[jp] tokyo', ['[jp] tokyo']],
     ['ops@tokyo', ['ops@tokyo']],
     ['tom@example.com', ['tom@example.com']],
-    // No address left: the input itself, never an empty term that matches every row.
     ['alice:secret@', ['alice:secret@']],
     ['socks5://', ['socks5://']],
     ['socks5://alice:secret@', ['socks5://alice:secret@']],
@@ -263,7 +253,6 @@ describe('proxyMatchesQuery', () => {
     expect(normalizeProxySearchTerms(query)).toEqual(terms)
   })
 
-  // Same cases as `proxy_list_search_finds_the_pasted_proxy` (vm2-panel).
   it.each<[string, string | null]>([
     ['2001:0db8::1', 'px-2'],
     ['[2001:db8::1]', 'px-2'],

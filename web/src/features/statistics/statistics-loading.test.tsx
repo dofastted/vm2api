@@ -151,7 +151,6 @@ describe('statistics concurrent queries with me (§4.6 ④)', () => {
       )
     ).toBe(true)
 
-    // Shows structured chart + card skeletons instead of the old 2-bar QueryGate default
     expect(html).toContain('data-slot="chart-skeleton"')
     expect(html).toContain('data-slot="skeleton"')
   })
@@ -256,12 +255,10 @@ describe('statistics chunk loader failure recovery & fallback UI (P2⑤)', () =>
       return { default: FakeChart as never }
     })
 
-    // Silent preload must not cause unhandled rejection
     await expect(loader.warmStatisticsAreaChart()).resolves.toBeUndefined()
     expect(calls).toBe(1)
     expect(loader.getResolvedStatisticsAreaChart()).toBeNull()
 
-    // Second attempt retries instead of reusing rejected promise
     const mod = await loader.preloadStatisticsAreaChart()
     expect(calls).toBe(2)
     expect(mod.default).toBe(FakeChart)
@@ -297,7 +294,6 @@ describe('statistics skeleton layout alignment and aria-busy forwarding (P2⑧)'
         <StatisticsPage />
       </QueryClientProvider>
     )
-    // Overview card skeleton must match BentoGrid lg:grid-cols-4 and expose aria-busy="true"
     expect(pageHtml).toContain('lg:grid-cols-4')
     expect(
       pageHtml.match(/aria-busy="true"/g)?.length ?? 0

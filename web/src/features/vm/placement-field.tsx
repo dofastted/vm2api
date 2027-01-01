@@ -44,7 +44,6 @@ import {
   type PreflightMark,
 } from '@/features/vm/placement'
 
-/** Select 里「本机」的哨兵值；提交时不发 node_id。 */
 const LOCAL = '__local__'
 
 const MARK: Record<PreflightMark, { glyph: string; color: string }> = {
@@ -54,20 +53,14 @@ const MARK: Record<PreflightMark, { glyph: string; color: string }> = {
 }
 
 export type Placement = {
-  /** 只有 admin 且集群里至少一个远端节点时为 true。 */
   visible: boolean
   nodes: ClusterApiNode[]
-  /** 空串 = 本机（提交时不发 node_id）。 */
   nodeId: string
   setNodeId: (id: string) => void
   preflight: UseQueryResult<NodePreflight, Error>
-  /** 远端时只有预检明确 `ok === true` 且不在检查中才放行提交。 */
   blocked: boolean
 }
 
-/**
- * 创建槽位的「目标节点」状态。不可见时 `nodeId=''`，创建行为与没有集群时完全一致。
- */
 export function usePlacement(
   kernel: string,
   runtimeType: RuntimeType = 'docker',
@@ -81,7 +74,6 @@ export function usePlacement(
   })
   const items = isAdmin ? nodes.data || [] : []
   const [picked, setPicked] = useState(initialNodeId)
-  // 选中的节点被移除后退回本机，避免发一个已不存在的 node_id。
   const nodeId = items.some((n) => n.id === picked) ? picked : ''
   const preflight = useQuery(
     nodePreflightQueryOptions(nodeId, kernel, runtimeType)
@@ -137,7 +129,6 @@ function NodeOption({ node }: { node: ClusterApiNode }) {
   )
 }
 
-/** 目标节点选择 + 远端预检 + 镜像准备。`placement.visible` 为 false 时不渲染。 */
 export function PlacementField({
   placement,
   kernel,
@@ -245,7 +236,6 @@ function SlotImagePrep({
     onError: (e: Error) => toast.error(importErrorMessage(e)),
   })
 
-  // 轮询停下（running → done / failed）是构建结束的唯一信号。
   const seen = useRef('')
   useEffect(() => {
     const st = job?.status || ''

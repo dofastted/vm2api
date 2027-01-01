@@ -1,5 +1,3 @@
-// node --test test/unit/wt-gc.test.mjs
-// 每个“不可删”条件各配一个只违反它自己的反例（code-standards §2.15）。
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
@@ -107,7 +105,6 @@ test('命令交给登记侧的 git，-C 路径换成那一侧的写法', () => {
     ['-d', 'Debian', '--', 'git', '-C', '/mnt/x/vm2api-wt-a', 'status'],
   ])
   assert.deepEqual(registrarGit('X:/vm2api-wt-a', ['status'], win), ['git', ['-C', 'X:/vm2api-wt-a', 'status']])
-  // remove 在主仓执行：-C 指向主仓（按登记侧写法），被删路径保持登记原样
   assert.deepEqual(
     registrarGit('X:/vm2api-wt-a', ['worktree', 'remove', 'X:/vm2api-wt-a'], { ...wsl, cwd: '/mnt/x/vm2api' }),
     ['git.exe', ['-C', 'X:/vm2api', 'worktree', 'remove', 'X:/vm2api-wt-a']],
@@ -150,7 +147,6 @@ test('canDeleteRemoteBranch 仅在 fetch/push/PR 三方同仓且 MERGED PR headR
   const row = { branch: 'fix/x', head: shaA, pr: 'merged' }
   const repoOpts = { originRepo: 'example-a/project', pushRepo: 'example-a/project', prRepo: 'example-a/project' }
 
-  // 1. 合法：同仓 MERGED + exact headRefOid（忽略大小写）+ fetch/push/pr 三方同仓
   assert.deepEqual(
     canDeleteRemoteBranch(
       row,
@@ -160,7 +156,6 @@ test('canDeleteRemoteBranch 仅在 fetch/push/PR 三方同仓且 MERGED PR headR
     { ok: true, expectedOid: shaA },
   )
 
-  // 2. 拒绝 fetch/pr 与 push 仓库身份错配（如 fetch=A, push=B, PR=A），即便分支名和 SHA 全同
   const pushMismatch = canDeleteRemoteBranch(
     row,
     [{ headRefName: 'fix/x', state: 'MERGED', headRefOid: shaA, isCrossRepository: false }],
@@ -168,7 +163,6 @@ test('canDeleteRemoteBranch 仅在 fetch/push/PR 三方同仓且 MERGED PR headR
   )
   assert.equal(pushMismatch.ok, false)
 
-  // 3. 拒绝跨仓 PR 查询错配
   const prMismatch = canDeleteRemoteBranch(
     row,
     [{ headRefName: 'fix/x', state: 'MERGED', headRefOid: shaA, isCrossRepository: false }],
@@ -176,7 +170,6 @@ test('canDeleteRemoteBranch 仅在 fetch/push/PR 三方同仓且 MERGED PR headR
   )
   assert.equal(prMismatch.ok, false)
 
-  // 4. 拒绝缺少或无法解析的 originRepo / pushRepo / prRepo（fail-closed）
   assert.equal(
     canDeleteRemoteBranch(row, [{ headRefName: 'fix/x', state: 'MERGED', headRefOid: shaA, isCrossRepository: false }])
       .ok,
@@ -199,7 +192,6 @@ test('canDeleteRemoteBranch 仅在 fetch/push/PR 三方同仓且 MERGED PR headR
     false,
   )
 
-  // 5. 拒绝 fork PR（isCrossRepository: true）
   const forkRes = canDeleteRemoteBranch(
     row,
     [{ headRefName: 'fix/x', state: 'MERGED', headRefOid: shaA, isCrossRepository: true }],
@@ -207,7 +199,6 @@ test('canDeleteRemoteBranch 仅在 fetch/push/PR 三方同仓且 MERGED PR headR
   )
   assert.equal(forkRes.ok, false)
 
-  // 6. 拒绝缺少 isCrossRepository 的 PR（fail-closed）
   const missingRepoFlag = canDeleteRemoteBranch(
     row,
     [{ headRefName: 'fix/x', state: 'MERGED', headRefOid: shaA }],
@@ -215,7 +206,6 @@ test('canDeleteRemoteBranch 仅在 fetch/push/PR 三方同仓且 MERGED PR headR
   )
   assert.equal(missingRepoFlag.ok, false)
 
-  // 7. 拒绝 headRefOid 不一致（分支被复用或推了新提交）
   const mismatch = canDeleteRemoteBranch(
     row,
     [{ headRefName: 'fix/x', state: 'MERGED', headRefOid: shaB, isCrossRepository: false }],
@@ -223,7 +213,6 @@ test('canDeleteRemoteBranch 仅在 fetch/push/PR 三方同仓且 MERGED PR headR
   )
   assert.equal(mismatch.ok, false)
 
-  // 8. 拒绝同名同仓 OPEN PR 共存
   const openPr = canDeleteRemoteBranch(
     row,
     [
@@ -270,7 +259,6 @@ test('resolveOriginRepoIdentity 校验 fetch 与 push URL 一致性、防凭据�
     return fetchOut
   }
 
-  // 1. fetch=A, push=B → 拒绝
   const diffRepo = resolveOriginRepoIdentity(
     '/repo',
     mockRun(
@@ -280,7 +268,6 @@ test('resolveOriginRepoIdentity 校验 fetch 与 push URL 一致性、防凭据�
   )
   assert.equal(diffRepo.ok, false)
 
-  // 2. fetch=A, push=A+B（多 pushurl）→ 拒绝
   const multiPush = resolveOriginRepoIdentity(
     '/repo',
     mockRun(
@@ -294,7 +281,6 @@ test('resolveOriginRepoIdentity 校验 fetch 与 push URL 一致性、防凭据�
   )
   assert.equal(multiPush.ok, false)
 
-  // 3. push URL 无法解析 → 拒绝且不泄露内嵌凭据
   const badPush = resolveOriginRepoIdentity(
     '/repo',
     mockRun(
@@ -315,7 +301,6 @@ test('resolveOriginRepoIdentity 校验 fetch 与 push URL 一致性、防凭据�
   assert.equal(badFetch.ok, false)
   assert.equal(badFetch.reason.includes('secret-fetch-tok'), false)
 
-  // 4. fetch 使用 HTTPS、push 使用 SSH 但同一 GitHub 仓库 → 允许并保留准确 pushUrl
   const sameCanonical = resolveOriginRepoIdentity(
     '/repo',
     mockRun(
@@ -339,7 +324,6 @@ test('deleteRemoteBranchIfSafe 结合 resolveOriginRepoIdentity、具体 pushUrl
   const prs = [{ headRefName: 'fix/x', state: 'MERGED', headRefOid: shaA, isCrossRepository: false }]
   const verifiedPushUrl = 'git@github.com:Example-A/Project.git'
 
-  // 1. fetch=A, push=B（分支名与 SHA 完全相同）：拒绝删除且不触发 push
   const idMismatch = resolveOriginRepoIdentity('/repo', (_cmd, args) =>
     args.includes('--push')
       ? { ok: true, out: 'https://github.com/example-b/project.git\n', err: '' }
@@ -361,7 +345,6 @@ test('deleteRemoteBranchIfSafe 结合 resolveOriginRepoIdentity、具体 pushUrl
   assert.equal(mismatchRes.remoteDeleted, false)
   assert.equal(mismatchCalls.length, 0)
 
-  // 2. 未传入 pushUrl 且实时重查 origin 发现 push 已漂移到 example-b → fail-closed 拒绝
   const liveDriftCalls = []
   const liveDriftRes = deleteRemoteBranchIfSafe(row, prs, {
     originRepo: 'example-a/project',
@@ -384,7 +367,6 @@ test('deleteRemoteBranchIfSafe 结合 resolveOriginRepoIdentity、具体 pushUrl
     false,
   )
 
-  // 3. 同仓但 live tip 漂移：ls-remote 后拒绝 push
   const driftCalls = []
   const driftRes = deleteRemoteBranchIfSafe(row, prs, {
     originRepo: 'example-a/project',
@@ -405,8 +387,6 @@ test('deleteRemoteBranchIfSafe 结合 resolveOriginRepoIdentity、具体 pushUrl
   assert.equal(driftRes.remoteDeleted, false)
   assert.equal(driftCalls.filter(([, args]) => args[0] === 'push').length, 0)
 
-  // 4. fetch(HTTPS)=A, push(SSH)=A，PR/HEAD/live tip 完全一致且无重写规则：
-  //    仅在隔离受控 Git 环境中执行只读 ls-remote 校验并清理临时目录，返回 manualDeleteVerified=true，永不自动执行 git push 删除远端分支
   const idOk = resolveOriginRepoIdentity('/repo', (_cmd, args) =>
     args.includes('--push')
       ? { ok: true, out: `${verifiedPushUrl}\n`, err: '' }
@@ -510,7 +490,6 @@ test('parseStrictNullConfigEntries 与 checkTargetUrlNotRewritten 对畸形输�
   const prs = [{ headRefName: 'fix/x', state: 'MERGED', headRefOid: shaA, isCrossRepository: false }]
   const baseOpts = { originRepo: 'example-a/project', pushRepo: 'example-a/project', prRepo: 'example-a/project' }
 
-  // 1. 匹配 pushInsteadOf → 拒绝且不执行 ls-remote/push，也不回显 URL
   const pushRwCalls = []
   const pushRwRes = deleteRemoteBranchIfSafe(row, prs, {
     ...baseOpts,
@@ -531,7 +510,6 @@ test('parseStrictNullConfigEntries 与 checkTargetUrlNotRewritten 对畸形输�
   assert.equal(pushRwCalls.length, 1)
   assert.equal(pushRwRes.remoteSkipReason.includes('github.com'), false)
 
-  // 2. status 0 但空输出、带 stderr 告警（即使规则不匹配）、缺结尾 NUL、空记录、status 1 带 stdout/stderr、128 错误 → 全部 fail-closed
   for (const cfgRes of [
     { ok: true, status: 0, rawOut: '', out: '', err: '' },
     {
@@ -558,7 +536,6 @@ test('parseStrictNullConfigEntries 与 checkTargetUrlNotRewritten 对畸形输�
     true,
   )
 
-  // 3. 无关前缀且无 stderr、完整结尾 NUL → 放行
   const unrelatedOk = checkTargetUrlNotRewritten(sshPushUrl, '/repo', () => ({
     ok: true,
     status: 0,
@@ -567,7 +544,6 @@ test('parseStrictNullConfigEntries 与 checkTargetUrlNotRewritten 对畸形输�
   }))
   assert.deepEqual(unrelatedOk, { ok: true, reason: null })
 
-  // 4. --get-regexp 与 --list 快照之间出现 config 漂移 → 在快照内部拦截，不触发 ls-remote / push
   const snapshotDriftCalls = []
   const snapshotDriftRes = deleteRemoteBranchIfSafe(row, prs, {
     ...baseOpts,
@@ -593,7 +569,6 @@ test('parseStrictNullConfigEntries 与 checkTargetUrlNotRewritten 对畸形输�
     false,
   )
 
-  // 5. buildProbeGitEnv 移除 GIT_CONFIG，但保留其他环境
   const probed = buildProbeGitEnv({ PATH: '/usr/bin', GIT_CONFIG: '/dev/null' })
   assert.equal('GIT_CONFIG' in probed, false)
   assert.equal(probed.PATH, '/usr/bin')
@@ -626,7 +601,6 @@ test('真实 git 仓库：GIT_CONFIG=/dev/null 绕过与 TOCTOU 并发篡改均�
       }
     }
 
-    // Case R1: remote.origin.pushurl + pushInsteadOf 且环境携带 GIT_CONFIG=/dev/null → 依然识别并拒绝删除
     const dir1 = fs.mkdtempSync(path.join(os.tmpdir(), 'wtgc-pushurl-rw-'))
     try {
       assert.equal(gitReal(dir1, ['init', '-q']).ok, true)
@@ -665,7 +639,6 @@ test('真实 git 仓库：GIT_CONFIG=/dev/null 绕过与 TOCTOU 并发篡改均�
       fs.rmSync(dir1, { recursive: true, force: true })
     }
 
-    // Case R2: 链式 insteadOf（alias → example-a → example-b）下，一次展开后命中第二跳规则应被拒绝
     const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'wtgc-chained-rw-'))
     try {
       assert.equal(gitReal(dir2, ['init', '-q']).ok, true)
@@ -702,8 +675,6 @@ test('真实 git 仓库：GIT_CONFIG=/dev/null 绕过与 TOCTOU 并发篡改均�
       fs.rmSync(dir2, { recursive: true, force: true })
     }
 
-    // Case R3: 真实双裸仓 (good.git vs evil.git) + createControlledGitEnv 后并发篡改 .git/config 与环境注入：
-    // 真实 `git ls-remote` 与 `git push --force-with-lease` 只删除 good.git 分支，evil.git 完全不受影响！
     const rootToctou = fs.mkdtempSync(path.join(os.tmpdir(), 'wtgc-toctou-'))
     try {
       const goodRemote = path.join(rootToctou, 'good.git')
@@ -742,7 +713,6 @@ test('真实 git 仓库：GIT_CONFIG=/dev/null 绕过与 TOCTOU 并发篡改均�
       assert.equal('GIT_CONFIG_COUNT' in controlled.env, false)
       assert.equal('GIT_CONFIG_PARAMETERS' in controlled.env, false)
       try {
-        // 在受控环境生成之后、实际执行之前，向工作仓注入 hostile 重写规则（模拟 TOCTOU 竞态）
         assert.equal(gitReal(workDir, ['config', `url.${evilRemote}.pushInsteadOf`, goodRemote]).ok, true)
         assert.equal(gitReal(workDir, ['config', `url.${evilRemote}.insteadOf`, goodRemote]).ok, true)
 
@@ -843,7 +813,6 @@ test('deleteRemoteBranchIfSafe 在 ls-remote 与 push 失败时不将含凭据 s
 })
 
 test('W1/W2：大小写无关剥离 Git 环境变量，严格校验 --null 配置键与空白 stderr', () => {
-  // W1: mixed-case GIT_CONFIG* and repository/override vars must all be stripped in probe env.
   const probed = buildProbeGitEnv({
     PATH: '/usr/bin',
     Git_Config: '/tmp/evil.cfg',
@@ -915,7 +884,6 @@ test('W1/W2：大小写无关剥离 Git 环境变量，严格校验 --null 配�
     ctrl.cleanup()
   }
 
-  // W2: whitespace-only rawErr and malformed keys (empty, no dot, bad syntax, CR, malformed valueless) fail closed.
   for (const badRes of [
     { ok: true, status: 0, rawOut: 'core.bare\nfalse\0', out: 'core.bare\nfalse', err: '', rawErr: '   \n' },
     { ok: false, status: 1, rawOut: '', out: '', err: '', rawErr: ' \t\n' },
@@ -934,7 +902,6 @@ test('W1/W2：大小写无关剥离 Git 环境变量，严格校验 --null 配�
     assert.equal(parsed.ok, false, `expected reject for ${JSON.stringify(badRes)}`)
   }
 
-  // Valid valueless non-URL key is allowed under allowValueless: true, whereas valueless URL rewrite key is still rejected in createControlledGitEnv.
   const validValueless = parseStrictNullConfigEntries(
     { ok: true, status: 0, rawOut: 'core.bare\0http.sslverify\0', out: '', err: '', rawErr: '' },
     { allowValueless: true },
@@ -985,7 +952,6 @@ test('deleteRemoteBranchIfSafe 删远端前实时复核无同分支 OPEN PR 且�
   assert.equal(buildGhOpenPrCheckArgs('bad-slug', 'fix/x'), null)
   assert.equal(buildGhOpenPrCheckArgs('example-a/project', ''), null)
 
-  // 1. Live open PR appears after snapshot -> block before `git push`
   let pushedWhenOpen = false
   const resOpen = deleteRemoteBranchIfSafe(row, prs, {
     ...baseOpts,
@@ -1013,7 +979,6 @@ test('deleteRemoteBranchIfSafe 删远端前实时复核无同分支 OPEN PR 且�
   assert.match(resOpen.remoteSkipReason, /OPEN PR/)
   assert.equal(pushedWhenOpen, false)
 
-  // 2. Live gh check fails, returns malformed JSON, or hits page limit (100) -> fail-closed before `git push`
   const hundredCrossPrs = Array.from({ length: 100 }, (_, i) => ({
     number: i + 1,
     state: 'OPEN',
@@ -1073,7 +1038,6 @@ test('deleteRemoteBranchIfSafe 删远端前实时复核无同分支 OPEN PR 且�
     assert.equal(pushed, false)
   }
 
-  // 3. Cross-repository fork OPEN PR into origin (under limit) does NOT block non-fork cleanup when upstream/fork check passes
   const crossOnly = checkNoLiveOpenPrForBranch({
     repoSlug: 'example-a/project',
     branch: 'fix/x',
@@ -1093,7 +1057,6 @@ test('deleteRemoteBranchIfSafe 删远端前实时复核无同分支 OPEN PR 且�
   })
   assert.equal(crossOnly.ok, true)
 
-  // 3b. Fork with outbound OPEN PR on parent or fork-of-a-fork source or local remote.upstream.url blocks deletion before git push
   assert.equal(buildGhRepoInfoArgs('bad-slug'), null)
   assert.equal(buildGhOutboundOpenPrCheckArgs('upstream/repo', 'fork/repo', ''), null)
   for (const scenario of [
@@ -1214,8 +1177,6 @@ test('deleteRemoteBranchIfSafe 删远端前实时复核无同分支 OPEN PR 且�
     }
   }
 
-  // 3b-reopen-race. Even when tip shaA stays unchanged and a concurrent PR opens/reopens IMMEDIATELY AFTER
-  // checkNoLiveOpenPrForBranch sees [], deleteRemoteBranchIfSafe issues ZERO `git push` commands (manual delete only)
   {
     let reopenedPrPresent = false
     const raceCalls = []
@@ -1254,7 +1215,6 @@ test('deleteRemoteBranchIfSafe 删远端前实时复核无同分支 OPEN PR 且�
     )
   }
 
-  // 3c. Fail-closed on invalid remote.upstream.url, repo info errors/bad fields, outbound pulls errors/page limit/null head.repo, and never echo secrets
   assert.equal(
     resolveUpstreamRepoTargets('/repo', 'fork-owner/project', () => ({
       ok: true,
@@ -1360,8 +1320,6 @@ test('deleteRemoteBranchIfSafe 删远端前实时复核无同分支 OPEN PR 且�
     assert.equal(r.ok, false)
     assert.equal(JSON.stringify(r).includes('api-secret'), false)
   }
-  // 4. Reused branch whose merged PR points to an older commit `shaA` is NOT removable at new commit `shaB` when not in `origin/dev`
-  //    AND malformed non-null `expectedHeadOid` must fail closed (not disable matching).
   const shaB = 'b'.repeat(40)
   assert.equal(prStateFor(prs, 'fix/x', shaB), null)
   assert.equal(prStateFor(prs, 'fix/x', 'invalid'), null)
@@ -1390,7 +1348,6 @@ test('deleteLocalWorktreeAndBranchIfUnchanged 复核实时 HEAD/分支切换/脏
   const shaB = 'b'.repeat(40)
   const porcelainMainAndWt = `worktree /repo\nHEAD ${shaB}\nbranch refs/heads/main\n\nworktree /repo-wt\nHEAD ${shaA}\nbranch refs/heads/fix/x\n`
 
-  // 1. Protected branch rejected without touching worktree
   const prot = deleteLocalWorktreeAndBranchIfUnchanged({
     wtPath: '/repo-wt',
     branch: 'main',
@@ -1403,7 +1360,6 @@ test('deleteLocalWorktreeAndBranchIfUnchanged 复核实时 HEAD/分支切换/脏
   assert.equal(prot.removed, false)
   assert.equal(prot.branchDeleted, false)
 
-  // 1b. Already-staged worktree path rejected with zero git calls
   const stagedProtCalls = []
   const stagedProt = deleteLocalWorktreeAndBranchIfUnchanged({
     wtPath: '/tmp/.wt-gc-staging-123-abcd/',
@@ -1421,7 +1377,6 @@ test('deleteLocalWorktreeAndBranchIfUnchanged 复核实时 HEAD/分支切换/脏
   assert.equal(stagedProt.branchDeleted, false)
   assert.equal(stagedProtCalls.length, 0)
 
-  // 2. Mocked happy path quarantines via `worktree move` + `worktree lock`, never invokes `worktree remove`, `update-ref`, or `branch -d/-D`
   const mockCalls = []
   const okMock = deleteLocalWorktreeAndBranchIfUnchanged({
     wtPath: '/repo-wt',
@@ -1466,7 +1421,6 @@ test('deleteLocalWorktreeAndBranchIfUnchanged 复核实时 HEAD/分支切换/脏
     false,
   )
 
-  // 2b. Mid-flight checkout switch inside staging after `worktree move` + `lock` triggers `unlock` + rollback `worktree move` with ZERO `worktree remove` / `update-ref -d`
   const raceCalls = []
   let symReads = 0
   const raceMock = deleteLocalWorktreeAndBranchIfUnchanged({
@@ -1505,7 +1459,6 @@ test('deleteLocalWorktreeAndBranchIfUnchanged 复核实时 HEAD/分支切换/脏
     false,
   )
 
-  // 2b-lockfail. `worktree lock` failure rolls back `worktree move` without calling `worktree unlock`
   const lockFailCalls = []
   const lockFailMock = deleteLocalWorktreeAndBranchIfUnchanged({
     wtPath: '/repo-wt',
@@ -1536,8 +1489,6 @@ test('deleteLocalWorktreeAndBranchIfUnchanged 复核实时 HEAD/分支切换/脏
   assert.equal(cleanRollbackAct.actualPath, '/repo-wt')
   assert.match(formatApplyActionSummary(cleanRollbackAct), /^\[apply\] status=skipped_kept_original \|/)
 
-  // 2b-rollback-failed. Failed rollback leaving worktree at stagingPath preserves stagingPath, actualPath, locked,
-  // and rollbackFailed across all 3 failure paths and never prints `skipped_kept_original`.
   for (const scenario of [
     {
       name: 'unlock_failed_keeps_locked_staging',
@@ -1639,7 +1590,6 @@ test('deleteLocalWorktreeAndBranchIfUnchanged 复核实时 HEAD/分支切换/脏
     assert.equal(summary.includes(`locked=${scenario.expectLocked}`), true, scenario.name)
   }
 
-  // 2c. Mocked post-probe concurrent checkout race: even if another worktree checks out `fix/x` right after the last probe, local branch deletion is left explicit and staging never calls `worktree remove` / `update-ref` / `branch`
   const postProbeCalls = []
   const postProbeMock = deleteLocalWorktreeAndBranchIfUnchanged({
     wtPath: '/repo-wt',
@@ -1674,7 +1624,6 @@ test('deleteLocalWorktreeAndBranchIfUnchanged 复核实时 HEAD/分支切换/脏
     false,
   )
 
-  // 3. Real-git worktree CAS & symbolic-ref checks
   const isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wtgc-cas-home-'))
   const rootTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wtgc-cas-'))
   try {
@@ -1708,7 +1657,6 @@ test('deleteLocalWorktreeAndBranchIfUnchanged 复核实时 HEAD/分支切换/脏
     assert.equal(g(wtDir, ['commit', '-q', '-m', 'wt commit']).ok, true)
     const wtSha = g(wtDir, ['rev-parse', 'HEAD']).out
 
-    // 3a. Expected OID mismatch (stale snapshot) -> reject before remove or branch delete
     const badHead = deleteLocalWorktreeAndBranchIfUnchanged({
       wtPath: wtDir,
       branch: 'fix/cas',
@@ -1721,7 +1669,6 @@ test('deleteLocalWorktreeAndBranchIfUnchanged 复核实时 HEAD/分支切换/脏
     assert.equal(fs.existsSync(wtDir), true)
     assert.equal(g(repoDir, ['rev-parse', '--verify', 'refs/heads/fix/cas']).out, wtSha)
 
-    // 3b. Branch switched inside worktree at SAME SHA -> reject before remove or branch delete
     assert.equal(g(wtDir, ['checkout', '-q', '-b', 'fix/other']).ok, true)
     const switchedRes = deleteLocalWorktreeAndBranchIfUnchanged({
       wtPath: wtDir,
@@ -1736,7 +1683,6 @@ test('deleteLocalWorktreeAndBranchIfUnchanged 复核实时 HEAD/分支切换/脏
     assert.equal(g(wtDir, ['checkout', '-q', 'fix/cas']).ok, true)
     assert.equal(g(repoDir, ['branch', '-D', 'fix/other']).ok, true)
 
-    // 3c. Dirty untracked file in worktree -> reject before remove or branch delete
     fs.writeFileSync(path.join(wtDir, 'untracked.txt'), 'dirty\n')
     const dirtyRes = deleteLocalWorktreeAndBranchIfUnchanged({
       wtPath: wtDir,
@@ -1750,7 +1696,6 @@ test('deleteLocalWorktreeAndBranchIfUnchanged 复核实时 HEAD/分支切换/脏
     assert.equal(fs.existsSync(wtDir), true)
     fs.rmSync(path.join(wtDir, 'untracked.txt'))
 
-    // 3c-hidden-untracked. `status.showUntrackedFiles=no` + nested untracked file -> still rejected via `--untracked-files=all`
     assert.deepEqual(buildWorktreeStatusArgs(), ['status', '--porcelain', '--untracked-files=all'])
     assert.equal(g(wtDir, ['config', 'status.showUntrackedFiles', 'no']).ok, true)
     fs.mkdirSync(path.join(wtDir, 'nested'), { recursive: true })
@@ -1771,7 +1716,6 @@ test('deleteLocalWorktreeAndBranchIfUnchanged 复核实时 HEAD/分支切换/脏
     fs.rmSync(path.join(wtDir, 'nested'), { recursive: true, force: true })
     assert.equal(g(wtDir, ['config', '--unset', 'status.showUntrackedFiles']).ok, true)
 
-    // 3d. Clean & matching expectedOid -> moves + locks worktree in recoverable `.wt-gc-staging-*` (never calls `worktree remove`), keeping local branch intact
     const cleanRes = deleteLocalWorktreeAndBranchIfUnchanged({
       wtPath: wtDir,
       branch: 'fix/cas',
@@ -1826,7 +1770,6 @@ test('deleteLocalWorktreeAndBranchIfUnchanged 复核实时 HEAD/分支切换/脏
     assert.equal(g(repoDir, ['worktree', 'unlock', cleanRes.stagingPath]).ok, true)
     assert.equal(g(repoDir, ['worktree', 'remove', cleanRes.stagingPath]).ok, true)
 
-    // 3d-post-probe. Real-git concurrent checkout after manual unlock+remove cleanly checks out preserved branch
     const wtOldPost = path.join(rootTmp, 'wt-old-post')
     const wtConcPost = path.join(rootTmp, 'wt-conc-post')
     assert.equal(g(repoDir, ['worktree', 'add', '-b', 'fix/post-probe', wtOldPost]).ok, true)
@@ -1858,7 +1801,6 @@ test('deleteLocalWorktreeAndBranchIfUnchanged 复核实时 HEAD/分支切换/脏
     assert.equal(g(repoDir, ['branch', '-D', 'fix/post-probe']).ok, true)
     assert.equal(g(repoDir, ['branch', '-D', 'fix/cas']).ok, true)
 
-    // 3e. Real-git detached worktree is skipped before any move/lock so post-probe detached commits cannot be orphaned
     const wtDetachedDir = path.join(rootTmp, 'wt-detached')
     const baseSha = g(repoDir, ['rev-parse', 'HEAD']).out
     assert.equal(g(repoDir, ['worktree', 'add', '--detach', wtDetachedDir, baseSha]).ok, true)
@@ -1882,7 +1824,6 @@ test('deleteLocalWorktreeAndBranchIfUnchanged 复核实时 HEAD/分支切换/脏
     assert.equal(g(wtDetachedDir, ['reflog', 'show', '-n', '1', '--format=%H', 'HEAD']).out, newDetachedSha)
     assert.equal(g(repoDir, ['worktree', 'remove', '--force', wtDetachedDir]).ok, true)
 
-    // 3f. Real-git post-verification race: concurrent process detaches HEAD and creates a clean commit IMMEDIATELY AFTER final verification inside staging; worktree stays recoverable+locked (ZERO `worktree remove`)
     const wtPostVerifyDir = path.join(rootTmp, 'wt-post-verify-detach')
     assert.equal(g(repoDir, ['worktree', 'add', '-b', 'fix/post-verify-detach', wtPostVerifyDir]).ok, true)
     fs.writeFileSync(path.join(wtPostVerifyDir, 'pv.txt'), 'orig\n')
@@ -1985,7 +1926,6 @@ test('deleteLocalWorktreeAndBranchIfUnchanged 复核实时 HEAD/分支切换/脏
     fs.rmSync(isolatedHome, { recursive: true, force: true })
   }
 
-  // 4. Mocked post-probe detached HEAD advance: detached candidate refuses immediately with zero git/move/remove commands; attached candidate detaching mid-flight inside quarantine triggers rollback move
   const detPostProbeCalls = []
   const detPostProbeRes = deleteLocalWorktreeAndBranchIfUnchanged({
     wtPath: '/repo-wt',
@@ -2032,7 +1972,6 @@ test('deleteLocalWorktreeAndBranchIfUnchanged 复核实时 HEAD/分支切换/脏
     false,
   )
 
-  // 5. No local branch deletion means no spurious restore on concurrent post-probe checkouts either
   const idleTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wtgc-idle-'))
   try {
     const wtFake = path.join(idleTmp, 'wt-active')
@@ -2079,7 +2018,6 @@ test('deleteLocalWorktreeAndBranchIfUnchanged 复核实时 HEAD/分支切换/脏
   } finally {
     fs.rmSync(idleTmp, { recursive: true, force: true })
   }
-  // 7. Missing/unreadable path under minIdleHours: 6 fails closed before worktree move/remove
   const missingIdleCalls = []
   const missingWtPath = path.join(os.tmpdir(), `wtgc-missing-${Date.now()}-${Math.random().toString(16).slice(2)}`)
   const missingPorcelain = `worktree /repo\nHEAD ${shaB}\nbranch refs/heads/main\n\nworktree ${missingWtPath}\nHEAD ${shaA}\nbranch refs/heads/fix/x\n`
@@ -2147,7 +2085,6 @@ test('resolveWorktreeGitDir 和 idleHours 基于 worktree 目录解析相对 .gi
     const hours = idleHours(wtDir, { failClosed: true, isWin: false })
     assert.ok(hours >= 11, `relative gitdir must resolve against wtDir (got ${hours}h)`)
 
-    // When metadata files are absent at the resolved relative target, failClosed still returns 0
     fs.rmSync(headFile)
     fs.rmSync(logHeadFile)
     assert.equal(idleHours(wtDir, { failClosed: true, isWin: false }), 0)
@@ -2155,7 +2092,6 @@ test('resolveWorktreeGitDir 和 idleHours 基于 worktree 目录解析相对 .gi
     fs.rmSync(tmpRoot, { recursive: true, force: true })
   }
 
-  // Symlink + `..` fixtures: preserve kernel symlink traversal rather than lexical path.resolve/path.join
   const symRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wtgc-symlink-gitdir-'))
   try {
     const twelveHoursAgo = new Date(Date.now() - 12 * 3.6e6)
@@ -2172,7 +2108,6 @@ test('resolveWorktreeGitDir 和 idleHours 基于 worktree 目录解析相对 .gi
       return { h, lh }
     }
 
-    // Fixture 1: `local` itself is a symlink; `../../repo` resolves relative to symlink target, not lexical parent
     const realWt1 = path.join(symRoot, 'real', 'a', 'wt')
     const linkDir1 = path.join(symRoot, 'links')
     const wtLink1 = path.join(linkDir1, 'wt_link')
@@ -2188,7 +2123,6 @@ test('resolveWorktreeGitDir 和 idleHours 基于 worktree 目录解析相对 .gi
     fs.utimesSync(realGit1.lh, twelveHoursAgo, twelveHoursAgo)
     assert.ok(idleHours(wtLink1, { failClosed: true, isWin: false }) >= 11)
 
-    // Fixture 2: relative `rawGitdir` contains `<symlink>/..`
     const wt2 = path.join(symRoot, 'f2', 'wt')
     const sub2 = path.join(symRoot, 'f2', 'other', 'sub')
     fs.mkdirSync(wt2, { recursive: true })
@@ -2203,7 +2137,6 @@ test('resolveWorktreeGitDir 和 idleHours 基于 worktree 目录解析相对 .gi
     fs.utimesSync(realGit2.lh, twelveHoursAgo, twelveHoursAgo)
     assert.ok(idleHours(wt2, { failClosed: true, isWin: false }) >= 11)
 
-    // Fixture 3: absolute `rawGitdir` contains `<symlink>/..` (idleHours must not lexically normalize gitdir via path.join)
     const nowTs = new Date()
     fs.utimesSync(realGit2.h, nowTs, nowTs)
     fs.utimesSync(realGit2.lh, nowTs, nowTs)
@@ -2313,7 +2246,6 @@ test('deleteRemoteBranchIfSafe 在调用 git ls-remote 前拒绝内嵌凭据 URL
     assert.equal(rejHuman.includes('https://'), false, label)
   }
 
-  // Live remote URL read via resolveOriginRepoIdentity with embedded token also stops before ls-remote/config/gh.
   const liveToken = 'ghp_live_remote_secret'
   const liveCalls = []
   const rejectedLive = deleteRemoteBranchIfSafe(row, prs, {
@@ -2342,7 +2274,6 @@ test('deleteRemoteBranchIfSafe 在调用 git ls-remote 前拒绝内嵌凭据 URL
   )
   assert.equal(JSON.stringify(rejectedLive).includes(liveToken), false)
 
-  // Clean credential-free HTTPS URL verifies normally and emits only repoSlug + expectedOid without URLs.
   const remoteRes = deleteRemoteBranchIfSafe(row, prs, {
     originRepo: 'example-a/project',
     pushRepo: 'example-a/project',

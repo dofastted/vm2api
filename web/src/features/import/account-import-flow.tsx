@@ -169,7 +169,6 @@ function PreviewGauge({
   )
 }
 
-/** 右侧实时参考图风格账号预览卡：随着 OAuth 自动回填和表单编辑即时刷新。 */
 function AccountImportPreviewCard({
   state,
   selectedProxy,
@@ -665,9 +664,7 @@ export function AccountImportFlow() {
 
   return (
     <div className='grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1.45fr)_minmax(20rem,0.95fr)]'>
-      {/* 左栏：统一账号导入与配置工作台 */}
       <div className='min-w-0 space-y-4'>
-        {/* 卡片 1：导入方式、平台、目标与出口代理 */}
         <section className='rounded-xl border border-border/80 bg-card p-4 sm:p-5'>
           <div className='flex flex-wrap items-center justify-between gap-2'>
             <div>
@@ -804,7 +801,6 @@ export function AccountImportFlow() {
           </div>
         </section>
 
-        {/* 卡片 2：OAuth 认证自动填充 OR 手动凭证 */}
         <section className='rounded-xl border border-border/80 bg-card p-4 sm:p-5'>
           <div className='flex flex-wrap items-center justify-between gap-2'>
             <div className='flex items-center gap-2'>
@@ -1163,7 +1159,6 @@ export function AccountImportFlow() {
           )}
         </section>
 
-        {/* 卡片 3：账号配置细节（可手输 / 可编辑 OAuth 自动回填值） */}
         <section className='rounded-xl border border-border/80 bg-card p-4 sm:p-5'>
           <div className='flex items-center gap-2'>
             <Wrench className='size-4 text-primary' aria-hidden />
@@ -1173,7 +1168,6 @@ export function AccountImportFlow() {
             </span>
           </div>
 
-          {/* 基础信息 */}
           <div className='mt-4 grid gap-3 sm:grid-cols-2'>
             <div className='space-y-1.5'>
               <Label htmlFor='ai-name'>显示名称</Label>
@@ -1240,7 +1234,6 @@ export function AccountImportFlow() {
             </div>
           </div>
 
-          {/* 工作时段与时区 */}
           <div className='mt-4 space-y-3 border-t border-border/60 pt-4'>
             <div className='flex flex-wrap items-center justify-between gap-2'>
               <div>
@@ -1347,7 +1340,6 @@ export function AccountImportFlow() {
             </div>
           </div>
 
-          {/* 调度容量与配额闸门 */}
           <div className='mt-4 space-y-3 border-t border-border/60 pt-4'>
             <div className='text-xs font-semibold'>调度容量与配额闸门</div>
             <div className='grid gap-3 sm:grid-cols-3'>
@@ -1468,7 +1460,6 @@ export function AccountImportFlow() {
             </div>
           </div>
 
-          {/* 高级运行与上线选项 */}
           <Collapsible
             open={advancedOpen}
             onOpenChange={setAdvancedOpen}
@@ -1579,7 +1570,6 @@ export function AccountImportFlow() {
           </Collapsible>
         </section>
 
-        {/* 提交栏 */}
         <div className='flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/80 bg-card px-4 py-3'>
           <p className='text-xs text-muted-foreground'>
             {state.entryMode === 'oauth'
@@ -1599,7 +1589,6 @@ export function AccountImportFlow() {
         </div>
       </div>
 
-      {/* 右栏：实时参考图风格账号预览卡 */}
       <AccountImportPreviewCard
         state={state}
         selectedProxy={selectedProxy}

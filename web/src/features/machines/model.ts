@@ -12,20 +12,16 @@ import {
 
 const MiB = 1024 ** 2
 
-/** 一项资源：总量和已用；`used` 读不到为 null。 */
 export type Amount = { total: number; used: number | null }
 
 export type Host = {
   id: string
   name: string
   address: string
-  /** 核数。 */
   cpu: Amount | null
   memory: Amount | null
   disk: Amount | null
-  /** 不能用的原因；null = 可以用。 */
   blocked: string | null
-  /** 不能用时先做什么。 */
   fix: string | null
 }
 
@@ -103,25 +99,21 @@ type Round = (n: number) => number
 
 const trim = (n: number, round: Round) => String(round(n * 10) / 10)
 
-/** 剩余量传 `Math.floor`，不让人以为还放得下。 */
 export function cores(n: number, round: Round = Math.round): string {
   return n > 0 && round(n * 10) === 0 ? '不到 0.1 核' : `${trim(n, round)} 核`
 }
 
-/** 字节 → `1.5 GB` / `512 MB`。 */
 export function bytes(n: number, round: Round = Math.round): string {
   if (n >= 100 * GiB) return `${round(n / GiB)} GB`
   if (n >= GiB) return `${trim(n / GiB, round)} GB`
   return n > 0 && round(n / MiB) === 0 ? '不到 1 MB' : `${round(n / MiB)} MB`
 }
 
-/** 剩余一律向下取整，不让人以为还放得下。 */
 export function left(a: Amount, unit: number): number | null {
   if (a.used == null) return null
   return Math.floor((Math.max(0, a.total - a.used) / unit) * 10) / 10
 }
 
-/** 剩余占比低于 15% 提醒，低于 5% 告急。 */
 export function lowLevel(a: Amount): 'low' | 'critical' | null {
   if (a.used == null) return null
   const share = (a.total - a.used) / a.total
@@ -135,16 +127,13 @@ const tone = (cls: string, text: string): StatusTone => ({
   label: text,
 })
 
-/** KVM 可选的系统；`user` 是官方镜像自带的登录用户。 */
 export const SYSTEMS = [
   { id: 'debian-12', name: 'Debian 12', user: 'debian' },
   { id: 'ubuntu-24.04', name: 'Ubuntu 24.04', user: 'ubuntu' },
 ]
 
-/** 「轻便的 Linux 环境」可选的镜像。没填启动命令时，后端会让它们保持运行。 */
 export const LINUX_IMAGES = ['debian:12', 'ubuntu:24.04', 'alpine:3']
 
-/** 重启策略的说法，新建和详情共用。 */
 export const RESTART = [
   { value: 'unless-stopped', label: '自动重启（在页面上关机后除外）' },
   { value: 'always', label: '总是自动重启' },
@@ -156,14 +145,9 @@ export const nameOf = (m: Machine) => m.name || m.id.slice(0, 12)
 
 const systemOf = (m: Machine) => SYSTEMS.find((s) => s.id === m.os)
 
-/** 系统或镜像。 */
 export const sourceOf = (m: Machine) =>
   m.kind === 'kvm' ? (systemOf(m)?.name ?? m.os ?? 'KVM') : m.image
 
-/**
- * 登录命令。SSH 确认有响应之前为 null。删掉的机器的端口会给后来的机器用：主机密钥按机器记，
- * 不按端口记，否则 ssh 会当成密钥被换掉而拒绝登录。
- */
 export function sshCommand(
   m: Machine,
   usage: MachineUsage | null | undefined,
@@ -179,11 +163,9 @@ export function sshCommand(
     : null
 }
 
-/** 没建完的虚拟机没有能用的磁盘，只能删除。 */
 export const isBroken = (m: Machine) =>
   m.kind === 'kvm' && m.state === 'created'
 
-/** 开机这么久 SSH 还没响应，就不再当成正在启动。 */
 const BOOT_MS = 5 * 60_000
 
 export function machineTone(
@@ -201,7 +183,6 @@ export function machineTone(
       }
       return tone('ok', '运行中')
     case 'exited':
-      // 0 正常结束；137 / 143 是关机信号。其余是程序自己挂了。
       return [0, 137, 143, null].includes(m.exit_code)
         ? tone('off', '已关机')
         : tone('bad', `异常退出（${m.exit_code}）`)
@@ -216,7 +197,6 @@ export function machineTone(
   }
 }
 
-/** 已开机多久。 */
 export function uptime(startedAt: string | null, now = Date.now()): string {
   const min = Math.floor((now - Date.parse(startedAt ?? '')) / 60_000)
   if (!Number.isFinite(min)) return '—'
@@ -227,12 +207,10 @@ export function uptime(startedAt: string | null, now = Date.now()): string {
   return `${Math.floor(h / 24)} 天 ${h % 24} 小时`
 }
 
-/** 这台机器正在跑的或失败的任务。 */
 export function jobOf(jobs: MachineJob[], m: Machine): MachineJob | undefined {
   return jobs.find((j) => j.machine === m.id)
 }
 
-/** 一台的用量：`undefined` 还没读到，`null` 读不到。 */
 export function usageOf(
   data: Record<string, MachineUsage | null> | undefined,
   failed: boolean,
@@ -241,24 +219,20 @@ export function usageOf(
   return failed ? null : data?.[id]
 }
 
-/** 按行拆开，去掉空行。 */
 export const lines = (text: string) =>
   text
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean)
 
-/** 启动命令拆成参数，引号里的空格保留（和 `docker run 镜像 …` 后面的写法一样）。 */
 export function splitCommand(text: string): string[] {
   return [...text.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(
     (m) => m[1] ?? m[2] ?? m[3]
   )
 }
 
-/** `disk_gb` 只有 KVM 有。 */
 export type Size = { cpus: number; memory_mb: number; disk_gb?: number }
 
-/** 常用规格。 */
 export const SIZES: Size[] = [
   { cpus: 1, memory_mb: 1024 },
   { cpus: 2, memory_mb: 2048 },
@@ -281,7 +255,6 @@ export const DEFAULT_SIZE: SizeDraft = {
   diskGb: '20',
 }
 
-/** 按现在的上限填；没设上限的不替用户选档位，免得一点就缩小。 */
 export function draftOf(
   m: Pick<Machine, 'cpus' | 'memory' | 'disk_gb'>
 ): SizeDraft {
@@ -297,7 +270,6 @@ export function draftOf(
   }
 }
 
-/** 选中的大小；自定义没填对时为 null。 */
 export function sizeOf(draft: SizeDraft, kind: MachineKind): Size | null {
   const cpus = Number(draft.cpus)
   const memory_mb = Math.round(Number(draft.memoryGb) * 1024)
@@ -309,14 +281,11 @@ export function sizeOf(draft: SizeDraft, kind: MachineKind): Size | null {
   return disk_gb > 0 ? { ...size, disk_gb } : null
 }
 
-/** QEMU 自己要占的内存，和后端一致。 */
 const KVM_OVERHEAD_MB = 256
 
-/** 这个大小最多占宿主机多少内存（MB）。 */
 export const hostMemoryMb = (s: Size) =>
   s.memory_mb + (s.disk_gb == null ? 0 : KVM_OVERHEAD_MB)
 
-/** 这个大小不能用的原因；可以用为 null。总量读不到时交给后端判断。 */
 export function sizeProblem(size: Size, host: Host): string | null {
   if (size.disk_gb != null) {
     if (!Number.isInteger(size.cpus)) return 'KVM 的 CPU 要填整数'
@@ -337,9 +306,6 @@ export function sizeProblem(size: Size, host: Host): string | null {
   return null
 }
 
-/**
- * 没超过总量、但超过现在的剩余量。只提醒，不拦：上限不是一开机就占满，后端也允许建。
- */
 export function tightness(size: Size, host: Host): string[] {
   const rest = (a: Amount) => Math.max(0, a.total - (a.used ?? 0))
   const over = (a: Amount | null, need: number): a is Amount =>
@@ -364,6 +330,5 @@ export function tightness(size: Size, host: Host): string[] {
   return out
 }
 
-/** 名字以英文或数字开头结尾时，和前后的中文之间空一格。 */
 export const spaced = (name: string) =>
   `${/^[\x21-\x7e]/.test(name) ? ' ' : ''}${name}${/[\x21-\x7e]$/.test(name) ? ' ' : ''}`

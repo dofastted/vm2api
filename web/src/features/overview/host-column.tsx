@@ -60,7 +60,6 @@ function relMs(ms: number): string {
 export const HERO_HOST_COL_CLASS =
   'flex w-full shrink-0 flex-col gap-2 border-t pt-3 lg:w-55 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-5'
 
-/** 网关所在宿主的资源。「负载」= 1 分钟 load ÷ 核数；「进程」= 网关进程 RSS 占整机内存。 */
 export function HostColumn({ host }: { host: HostStats | undefined }) {
   const [pressureOpen, setPressureOpen] = useState(false)
   const h = host || {}

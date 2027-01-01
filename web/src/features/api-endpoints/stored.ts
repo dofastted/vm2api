@@ -1,7 +1,6 @@
 import type { ApiEndpointAuthScheme } from '@/types/panel-api-endpoints'
 import { type Protocol, PROTOCOLS, type TestResult } from './channel-model'
 
-/** 只记在这个浏览器里。上游密钥、调用密钥和上游原话都不写进来。 */
 const PREFIX = 'vm2api.api-channels.'
 
 function read<T>(key: string): T | null {
@@ -17,11 +16,10 @@ function write(key: string, value: unknown) {
     if (value == null) localStorage.removeItem(PREFIX + key)
     else localStorage.setItem(PREFIX + key, JSON.stringify(value))
   } catch {
-    /* 隐私模式写不进去，只在当前页面里有效 */
+    // ignore
   }
 }
 
-/** 每把上游密钥的上次测试结果。 */
 export function readResults(): Record<string, TestResult> {
   return read<Record<string, TestResult>>('results') ?? {}
 }
@@ -58,7 +56,6 @@ export function newForm(protocol: Protocol = 'anthropic'): GuideForm {
   }
 }
 
-/** 填了一半的渠道，不含密钥。 */
 export function readDraft(): GuideForm | null {
   const draft = read<GuideForm>('draft')
   return draft && PROTOCOLS[draft.protocol]
@@ -70,7 +67,6 @@ export function writeDraft(form: GuideForm | null) {
   write('draft', form)
 }
 
-/** 引导做到哪了，刷新后接着做。还没存渠道时两项都空。 */
 export type GuideProgress = { epId?: string; keyId?: string }
 
 export function readProgress(): GuideProgress | null {

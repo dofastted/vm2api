@@ -1,8 +1,3 @@
-//! The crs-persona.mjs helpers the review modules call (identity/crs-persona.mjs:246-310,
-//! :495-545, :559-580, :660-678, :729): system-text extraction, the auto-mode security-monitor
-//! prompt, the official identity line and the customer's own ("parkable") system texts. Only the
-//! read-only recognisers are here; the persona rewrite itself belongs to the dataplane.
-
 use vm2_jscompat::json::{Value, to_js_string};
 use vm2_jscompat::regexp::Re;
 use vm2_jscompat::string::{
@@ -24,7 +19,6 @@ static BILLING_LINE: Re = Re::new(r"^\s*x-anthropic-billing-header:", "i");
 static TRAILING_DOT: Re = Re::new(r"\.$", "");
 static LINE_BREAK: Re = Re::new(r"\r?\n", "");
 
-/// `String(x || '')` / `x?.text || ''` for a block text that is not a string.
 fn text_of_truthy(v: Option<&Value>) -> JsString {
     match v {
         Some(v) if v.truthy() => to_js_string(v),
@@ -32,7 +26,6 @@ fn text_of_truthy(v: Option<&Value>) -> JsString {
     }
 }
 
-/// :246 `systemToText(system)`.
 pub fn system_to_text(system: Option<&Value>) -> JsString {
     let Some(system) = system.filter(|s| s.truthy()) else {
         return Vec::new();
@@ -40,8 +33,6 @@ pub fn system_to_text(system: Option<&Value>) -> JsString {
     match system {
         Value::String(s) => s.clone(),
         Value::Array(blocks) => {
-            // `.map(b => typeof b === 'string' ? b : b?.text || '').filter(Boolean)`: the filter
-            // sees the raw values, so a truthy text whose `String()` is empty (`[]`) still counts.
             let parts: Vec<JsString> = blocks
                 .iter()
                 .filter_map(|b| match b {
@@ -55,7 +46,6 @@ pub fn system_to_text(system: Option<&Value>) -> JsString {
     }
 }
 
-/// :258 `eachSystemText(system)`: the non-blank string texts.
 pub fn each_system_text(system: Option<&Value>) -> Vec<&[u16]> {
     let Some(system) = system.filter(|s| s.truthy()) else {
         return Vec::new();
@@ -85,7 +75,6 @@ pub fn each_system_text(system: Option<&Value>) -> Vec<&[u16]> {
     }
 }
 
-/// :280 `findClaudeSecurityMonitorPrompt(system)`: the auto-mode classifier system block.
 pub fn find_claude_security_monitor_prompt(system: Option<&Value>) -> Option<&[u16]> {
     let prefix = w(CLAUDE_CODE_SECURITY_MONITOR_PREFIX);
     let markers: Vec<JsString> = CLAUDE_CODE_SECURITY_MONITOR_MARKERS
@@ -99,19 +88,16 @@ pub fn find_claude_security_monitor_prompt(system: Option<&Value>) -> Option<&[u
     })
 }
 
-/// :299 `hasOfficialClaudeIdentityVariant(text)`.
 pub fn has_official_claude_identity_variant(raw: &[u16]) -> bool {
     contains(raw, &w(CRS_OFFICIAL_SYSTEM))
         || contains(raw, &w(CRS_OFFICIAL_CLI_SYSTEM))
         || OFFICIAL_CC_IDENTITY_VARIANT_RE.test(raw)
 }
 
-/// :305 `hasOfficialClaudeLine(system)`.
 pub fn has_official_claude_line(system: Option<&Value>) -> bool {
     has_official_claude_identity_variant(&system_to_text(system))
 }
 
-/// :495 `extractSystemTexts(system)` (non-string truthy block texts become `String(text)`).
 fn extract_system_texts(system: Option<&Value>) -> Vec<JsString> {
     let Some(system) = system.filter(|s| s.truthy()) else {
         return Vec::new();
@@ -135,19 +121,15 @@ fn extract_system_texts(system: Option<&Value>) -> Vec<JsString> {
     }
 }
 
-/// :505 `isBillingLine(text)`.
 fn is_billing_line(text: &[u16]) -> bool {
     BILLING_LINE.test(text)
 }
 
-/// :524 `isStandaloneClientIdentity(text)`.
 fn is_standalone_client_identity(text: &[u16]) -> bool {
     let t = to_lower(&TRAILING_DOT.replace(trim(text), &[]));
     REPLACED_CLIENT_IDENTITIES.iter().any(|id| t == w(id))
 }
 
-/// :541 `isKnownOfficialSystemText(text)`: blank / billing-only, a client identity line, or a
-/// complete known official block (compared by length + SHA-256).
 pub fn is_known_official_system_text(text: &[u16]) -> bool {
     let t = trim(text);
     if t.is_empty()
@@ -166,7 +148,6 @@ pub fn is_known_official_system_text(text: &[u16]) -> bool {
         .any(|&(len, hash)| t.len() == len && sha256_hex(t) == hash)
 }
 
-/// :568 `stripLeakyClientText(text)`: billing lines and standalone identity lines removed.
 pub fn strip_leaky_client_text(text: &[u16]) -> JsString {
     let stripped = BILLING_LINES.replace(text, &[]);
     let lines: Vec<&[u16]> = split_str(&stripped, &w("\n"))
@@ -176,7 +157,6 @@ pub fn strip_leaky_client_text(text: &[u16]) -> JsString {
     trim(&join(&lines, &w("\n"))).to_vec()
 }
 
-/// :550 `dropRewriteSourceText(text)` with the default options.
 fn drop_rewrite_source_text(text: &[u16]) -> JsString {
     let next = strip_leaky_client_text(text);
     if next.is_empty() || is_known_official_system_text(&next) {
@@ -185,7 +165,6 @@ fn drop_rewrite_source_text(text: &[u16]) -> JsString {
     next
 }
 
-/// :670 `collapseRepeatedBudgetReminders(text, state)`: only the first budget reminder stays.
 fn collapse_repeated_budget_reminders(text: &[u16], seen: &mut bool) -> JsString {
     if !contains(text, &w("total_tokens")) {
         return text.to_vec();
@@ -200,8 +179,6 @@ fn collapse_repeated_budget_reminders(text: &[u16], seen: &mut bool) -> JsString
     })
 }
 
-/// :729 `parkableSystemTexts(system)`: the caller's system texts without billing/identity lines,
-/// known official blocks and repeated budget reminders.
 pub fn parkable_system_texts(system: Option<&Value>) -> Vec<JsString> {
     let mut kept = Vec::new();
     let mut seen = false;

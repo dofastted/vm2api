@@ -4,7 +4,6 @@ import { Network } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { isPromptLockedProvider, SYSTEM_PROMPT_MODE_LABELS } from './pool-rules'
 
-/** 将分组池列表按节点 ID 索引为所属分组池数组（用于 `/vm` 与 `/import` 对齐展示）。 */
 export function buildNodePoolsIndex(
   pools: SchedulerPool[] | undefined
 ): Map<string, PoolBriefRef[]> {

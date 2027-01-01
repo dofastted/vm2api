@@ -27,7 +27,6 @@ export type VmBatchPartition = {
   skipped: { vm: Vm; reason: string }[]
 }
 
-/** 按操作语义拆分可执行槽位与自动跳过槽位，避免向不支持的槽发无意义请求。 */
 export function partitionBatchTargets(
   action: VmBatchAction,
   selected: readonly Vm[]
@@ -86,10 +85,6 @@ function slotProcessUp(vm: Vm): boolean {
   return s === 'running' || s === 'ok' || !s
 }
 
-/**
- * 批量删除时的全局活跃槽接管规划：
- * 候选接管槽必须来自「本次未选中删除的剩余普通槽」，避免切到一个即将被删的槽上。
- */
 export function planBatchDeleteActiveVm(
   targets: readonly Vm[],
   allNormalVms: readonly Vm[]
@@ -124,7 +119,6 @@ export function planBatchDeleteActiveVm(
   return { kind: 'switch', activeVm, replacement }
 }
 
-/** 当全删（sole_active）时把活跃槽放到最后删，避免中途停止时先破坏 active.json。 */
 export function orderBatchDeleteTargets(
   targets: readonly Vm[],
   activePlan: VmBatchActiveDeletePlan
@@ -134,7 +128,6 @@ export function orderBatchDeleteTargets(
   return [...rest, activePlan.activeVm]
 }
 
-/** 仅统计目标中位于失联 / 缺失集群节点的普通槽。 */
 export function nodeGoneMapForTargets(
   targets: readonly Vm[],
   nodes: ClusterApiNode[] | undefined
@@ -149,7 +142,6 @@ export function nodeGoneMapForTargets(
   return map
 }
 
-/** 快捷勾选：返回当前列表中所有受限或异常（不可调度/无效凭证）的槽位 ID。 */
 export function quickSelectIds(
   visible: readonly Vm[],
   kind: 'restricted' | 'dead'
@@ -251,12 +243,6 @@ function deleteWarningOf(
   return notes.length ? notes.join(' ') : undefined
 }
 
-/**
- * 批量执行器：
- * - 轻量操作（恢复状态、启停调度）限流并发 3，避免瞬时打满控制面。
- * - 重操作（重置槽位、删除）严格串行（并发 1），防止并发重建/销毁容器冲击宿主。
- * - 支持中途请求停止剩余项；已启动项等待自然结束，不中断服务端原子步骤。
- */
 export async function runVmBatchOperation(opts: {
   action: VmBatchAction
   targets: readonly Vm[]
@@ -298,7 +284,6 @@ export async function runVmBatchOperation(opts: {
 
   emit(queue[0]?.id ?? null)
 
-  // 删除包含全局活跃槽时，先切活跃槽到剩余可用候选；切换失败则中止整批删除，绝不强删活跃槽。
   if (action === 'delete' && activePlan.kind === 'switch') {
     try {
       await executor.activate(activePlan.replacement.id)

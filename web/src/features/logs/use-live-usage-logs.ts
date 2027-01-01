@@ -33,42 +33,25 @@ export type { LiveLogsStatus, LivePauseReason } from './live-stream'
 const DEFAULT_ROW_HEIGHT = 36
 const MOBILE_SCROLL_IDLE_MS = 300
 const DEFAULT_SNAPSHOT_TIMEOUT_MS = 30_000
-/** 累计非 confirmed-live 超过 45s 后进入轮询降级，同时保留后台退避 SSE 探针。 */
 const NON_LIVE_POLLING_THRESHOLD_MS = 45_000
 
 export type UseLiveUsageLogsOptions = {
   filters: UsageLogFilters
-  /** 总开关：index.tsx 的「实时更新」Switch。 */
   enabled: boolean
-  /** 快照是否就绪（query.data && !query.isPlaceholderData）；未就绪不连接。 */
   snapshotReady: boolean
-  /** 列表分页/拉取是否进行中（配合 QueryClient.getQueryState 判定 fetchStatus）。 */
   isFetching?: boolean
-  /** 写入目标，= usageLogsBatchQueryOptions(...).queryKey。 */
   queryKey: readonly unknown[]
-  /** 暂停判定所需的滚动容器 ref。 */
   scrollRef: React.RefObject<HTMLDivElement | null>
-  /** 可选直接元素引用，便于滚动容器异步挂载或全屏切换时重新绑定监听。 */
   scrollElement?: HTMLDivElement | null
-  /** 当前行高（用于半行滚动阈值判定 `scrollTop > rowHeight / 2`）。 */
   rowHeight?: number
-  /** 是否移动端（合帧窗 400ms、用滚动速度替代 hover 暂停）。 */
   isMobile?: boolean
-  /** 详情弹窗是否打开。 */
   detailOpen: boolean
-  /** 握手/暂停/活跃缓冲区不同行键上限，默认 300。 */
   maxBufferedRows?: number
-  /** 单窗口不同行键超过该阈值进入高频熔断，默认 40。 */
   burstThreshold?: number
-  /** 握手首屏快照 GET 超时时间（毫秒），默认 30_000。 */
   snapshotTimeoutMs?: number
-  /** 单页实时写入超出上限时是否裁剪尾部并锚定游标，默认 true。 */
   allowTrim?: boolean
-  /** 本批新入场或终态转换的行键回调（供表格直接写 DOM 属性，不触发 React 重渲）。 */
   onRowsApplied?: (meta: LiveMergeMeta) => void
-  /** 可选注入流启动函数（便于单测）。 */
   startStream?: typeof startUsageLogsStream
-  /** 可选注入首连快照拉取函数（便于单测）。 */
   fetchSnapshot?: (
     filters: UsageLogFilters,
     signal?: AbortSignal
@@ -77,29 +60,17 @@ export type UseLiveUsageLogsOptions = {
 
 export type UseLiveUsageLogsResult = {
   status: LiveLogsStatus
-  /** 突发熔断中（status 仍为 live）。 */
   bursting: boolean
-  /** 暂停或退出实时期间累积、尚未插入的条数。 */
   pendingCount: number
-  /** 暂停缓冲超过上限溢出，flush 时走重拉快照。 */
   stale: boolean
-  /** 是否处于手动或自动暂停。 */
   paused: boolean
-  /** 当前处于 paused 状态时的具体原因，非 paused 时为 null。 */
   pauseReason: LivePauseReason | null
-  /** 是否已向下滚动超过半行。 */
   scrolledPastHalfRow: boolean
-  /** 回顶 + flush 缓冲（若已退出实时则重取首页并无游标重握手）。 */
   flush: () => void
-  /** 用户手动暂停 / 恢复。 */
   setPaused: (paused: boolean) => void
-  /** 供表格与查询关掉轮询（SSE 健康连接且未握手失败时为 true）。 */
   liveActive: boolean
-  /** 仅在明确降级为轮询（如 /stream 404/不可用）或 SSE 未启用时为 true；建连/重连/握手重试期间恒为 false。 */
   pollingFallback: boolean
-  /** 仅记录 fetchNextPage 失败错误，不把首页 refetch 错误误判为分页错误。 */
   paginationError: Error | null
-  /** 按实际失败的页执行重试：分页失败重拉下一页，首页失败重取首页。 */
   retryLogs: (actions: {
     refetch: () => void
     fetchNextPage: () => void
@@ -265,11 +236,9 @@ export function useLiveUsageLogs(
   const unmountedRef = useRef(false)
   const isOwnCacheWriteRef = useRef(false)
 
-  /** 代次与单一标量游标（规格 3 / 7）。 */
   const generationRef = useRef(0)
   const cursorRef = useRef('')
 
-  /** 实时插入资格状态（规格 1 / 2 / 3）。 */
   const exitedLiveRef = useRef(false)
   const recoveringToSinglePageRef = useRef(false)
   const pendingRecoveryRef = useRef(false)
@@ -277,7 +246,6 @@ export function useLiveUsageLogs(
   const exitedExtraCountRef = useRef(0)
   const paginationErrorRef = useRef<Error | null>(null)
 
-  /** 单一握手快照控制（规格 6）。 */
   const handshakeActiveRef = useRef(false)
   const snapshotAbortRef = useRef<AbortController | null>(null)
   const snapshotTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -285,11 +253,9 @@ export function useLiveUsageLogs(
     null
   )
 
-  /** 溢出单飞退避控制（规格 5）。 */
   const overflowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const overflowStreakRef = useRef(0)
 
-  /** 统一未提交缓冲区（握手 / 暂停 / 合帧共用）。 */
   const bufferRowsRef = useRef<Map<string, UsageLogRow>>(new Map())
   const bufferRemovalsRef = useRef<Set<string>>(new Set())
   const bufferLastIdRef = useRef('')
@@ -441,11 +407,6 @@ export function useLiveUsageLogs(
     [abortActiveSnapshot]
   )
 
-  /**
-   * 单写者交接：当 SSE 快照/实时流接管缓存写入时，先取消已存在页数据的在途单页轮询 GET，
-   * 防止晚到轮询回写旧页覆盖新快照并导致游标回退。
-   * 关键例外：首屏 GET（`pageCount === 0`）与向前翻页绝不取消。
-   */
   const cancelSupersededPoll = useCallback(() => {
     if (typeof qc.cancelQueries !== 'function') return
     const state = qc.getQueryState?.(queryKeyRef.current)
@@ -579,7 +540,6 @@ export function useLiveUsageLogs(
       return
     const { isIdle, eligible, isFallbackPoll } = getCacheEligibility()
     if (isFallbackPoll) {
-      // 降级轮询刷新单页与翻页隔离：保留游标、退避与在途 SSE 探针。
       return
     }
     if (!isIdle) {
@@ -963,7 +923,6 @@ export function useLiveUsageLogs(
     () => {}
   )
 
-  // 监听 QueryCache 状态变化：维护实时资格（单页+idle）、当前 key 数据就绪态与分页错误状态。
   useEffect(() => {
     const cache = qc.getQueryCache?.()
     if (!cache || typeof cache.subscribe !== 'function') return
@@ -976,7 +935,6 @@ export function useLiveUsageLogs(
             action?: { type?: string }
           }
         | undefined
-      // 忽略 added / observer* 等会在子组件渲染期同步触发的事件，避免渲染期更新父组件状态。
       if (ev?.type !== 'updated' && ev?.type !== 'removed') return
       if (ev.query?.queryKey !== undefined) {
         let sameKey = false
@@ -1033,7 +991,6 @@ export function useLiveUsageLogs(
     syncEligibility()
   }, [isFetching, syncEligibility])
 
-  // 暂停状态切换。
   const prevPausedRef = useRef(isPaused)
   useEffect(() => {
     const wasPaused = prevPausedRef.current
@@ -1082,7 +1039,6 @@ export function useLiveUsageLogs(
     }
   }, [isPaused, commitBufferToCache, scheduleBurstCheck])
 
-  // 滚动、聚焦、文字选区监听。
   const activeScrollElRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
     const el = scrollElement ?? scrollRef.current
@@ -1149,7 +1105,6 @@ export function useLiveUsageLogs(
     }
   }, [scrollRef, scrollElement, snapshotReady, rowHeight, isMobile])
 
-  // 焦点停留在表格内时监听 DOM 移除（卸载已获焦节点不触发 focusout）及外部聚焦/指针交互，防止 focusWithin 卡死。
   useEffect(() => {
     if (!focusWithin) return
     const el = scrollElement ?? scrollRef.current
@@ -1196,7 +1151,6 @@ export function useLiveUsageLogs(
     }
   }, [focusWithin, scrollElement, scrollRef])
 
-  // 页签可见性：隐藏超 30s 断连（保留已应用游标并丢弃未提交缓冲），恢复可见时仅在未断连时 flush。
   useEffect(() => {
     if (typeof document === 'undefined') return
     const onVisibilityChange = () => {
@@ -1219,7 +1173,6 @@ export function useLiveUsageLogs(
         hiddenDisconnectedRef.current = false
         setHiddenDisconnected(false)
         if (wasHiddenDisconnected) {
-          // 长隐藏断连后旧未提交缓冲已作废，禁止提前写回，交由保留游标的续传重放。
           clearBuffers(true)
           return
         }
@@ -1250,7 +1203,6 @@ export function useLiveUsageLogs(
     }
   }, [clearBuffers, scheduleBurstCheck, scheduleFlush])
 
-  // 筛选条件变更时清代次、游标、缓冲与非 confirmed-live 累计计时。
   const lastFiltersKeyRef = useRef(filtersKey)
   const resetNonLiveClock = useCallback(() => {
     if (nonLiveTimerRef.current !== null) {
@@ -1324,8 +1276,6 @@ export function useLiveUsageLogs(
     !handshakePending &&
     !handshakeFailed
 
-  // 累计非 confirmed-live 时长超 45s 后进入轮询降级，后台探针继续；
-  // 仅当当前代次已完成快照（新鲜连接）且收到有效数据/回放或健康心跳后，才确认 confirmed-live 并退出轮询。
   useEffect(() => {
     const clearNonLiveTimer = () => {
       if (nonLiveTimerRef.current !== null) {
@@ -1398,7 +1348,6 @@ export function useLiveUsageLogs(
   const abortActiveSnapshotRef = useRef(abortActiveSnapshot)
   abortActiveSnapshotRef.current = abortActiveSnapshot
 
-  // 卸载清理（规格 8）：取消全部定时器、rAF 与在途快照请求。
   useEffect(() => {
     unmountedRef.current = false
     return () => {
@@ -1421,7 +1370,6 @@ export function useLiveUsageLogs(
     }
   }, [])
 
-  // 单一快照拉取（供 SSE 握手与降级轮询恢复共用）：每个请求独占超时器，超时无论卡在响应头还是 body 均 abort 并重试。
   const runSnapshot = useCallback(
     (gen: number, attempt: number) => {
       if (unmountedRef.current || generationRef.current !== gen) {
@@ -1626,7 +1574,6 @@ export function useLiveUsageLogs(
   )
   runSnapshotRef.current = runSnapshot
 
-  // 主 SSE 连接与握手生命周期。
   useEffect(() => {
     if (!enabled || !effectiveSnapshotReady || hiddenDisconnected) {
       const preserveCursor =
@@ -1688,7 +1635,6 @@ export function useLiveUsageLogs(
       signal: controller.signal,
       onStatus: (nextStatus, reason) => {
         if (controller.signal.aborted || unmountedRef.current) return
-        // 瞬时网络/传输异常由 45s 非 confirmed-live 累计超时统一决策降级，不因短断网提前进入轮询。
         const effectiveStatus: LiveLogsStatus =
           nextStatus === 'polling' && reason?.startsWith('transient:')
             ? 'reconnecting'
@@ -1785,7 +1731,6 @@ export function useLiveUsageLogs(
         overflowStreakRef.current = 0
         invalidateGenerationRef.current()
         if (exitedLiveRef.current) {
-          // 多页/非空闲状态下保留「N 条新日志」计数直到用户显式点击。
           clearBuffersRef.current(false)
           return
         }

@@ -1,7 +1,3 @@
-//! `buildProbeOne` / `buildProbeAll` / `queryActiveUsage` against a fake host: the Codex branch
-//! (panel-api.mjs:1739-1785), the GPT-slot guard of the active query
-//! (active-usage-query.mjs:21) and the single-flight cleanup (`finally { flights.delete(key) }`).
-
 use super::*;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -18,13 +14,9 @@ struct FakeHost {
     refresh_calls: AtomicUsize,
     last_probes: Mutex<Vec<(String, Value)>>,
     panic_on_ensure: std::sync::atomic::AtomicBool,
-    /// Milliseconds past `NOW`.
     clock: AtomicI64,
-    /// A record another writer saves just before the queued `mark` / `tier` write runs.
     queued_write: Mutex<Option<(&'static str, Value)>>,
-    /// Account id and plan of every reading written to the quota row.
     ingested: Mutex<Vec<(String, Value)>>,
-    /// Plans applied to the quota row and the RPM limit.
     applied_tiers: Mutex<Vec<String>>,
 }
 
@@ -231,7 +223,6 @@ impl ProbeHost for FakeHost {
     }
 }
 
-/// Official usage over the slot kernel: a complete 5h + 7d reading with future resets.
 struct FakePorts;
 
 #[async_trait]
@@ -275,12 +266,9 @@ impl UsagePorts for FakePorts {
 type During =
     Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
 
-/// [`FakePorts`] with a chosen answer and something happening while the usage read is in flight.
 #[derive(Default)]
 struct ScriptedPorts {
-    /// `None` = the complete reading of [`FakePorts`].
     usage: Option<Value>,
-    /// Profile body, `None` = the profile read fails.
     profile: Option<Value>,
     during: Mutex<Option<During>>,
 }
@@ -356,7 +344,6 @@ fn max_profile() -> Value {
 const ORG_DENIED: &str = "This organization has been disabled.";
 const ENTRIES: [&str; 2] = ["probe", "active"];
 
-/// The HTTP status of one read of `vm-cl` through `POST /probe` or `POST /usage/query`.
 async fn read_usage(entry: &str, host: &Arc<FakeHost>, ports: ScriptedPorts) -> u64 {
     let result = if entry == "probe" {
         build_probe_one(&**host, &ports, &cache(), "vm-cl", true, true).await
@@ -754,7 +741,6 @@ async fn identity_completed_during_the_read_is_the_same_account() {
                     continue;
                 }
                 assert_eq!(status, expected, "{case}");
-                // An incomplete record at the start still can not prove the recovery.
                 assert_eq!(saved["auto_stop"]["state"], "completed", "{case}");
                 if status == 200 {
                     assert_eq!(saved["claude"]["account_tier"], "max", "{case}");
@@ -763,7 +749,6 @@ async fn identity_completed_during_the_read_is_the_same_account() {
                 }
             }
         }
-        // A known value that changed is still another account.
         let vm = restarted_claude();
         let host = Arc::new(FakeHost::with(std::slice::from_ref(&vm)));
         let writer = host.clone();
@@ -817,7 +802,6 @@ async fn an_old_or_partial_profile_cannot_override_the_verified_plan() {
             );
         }
     }
-    // A newer Pro profile saved between the two writes of an older Max probe.
     let host = Arc::new(FakeHost::with(&[restarted_claude()]));
     *host.queued_write.lock() = Some(("tier", pro_at(NOW + 5)));
     let ports = ScriptedPorts {

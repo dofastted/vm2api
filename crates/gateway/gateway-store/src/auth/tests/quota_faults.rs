@@ -709,6 +709,478 @@ async fn authentication_stuck_before_its_snapshot_ends_and_closes_the_connection
 }
 
 #[tokio::test]
+async fn externally_cancelled_reads_never_recycle_a_busy_connection() {
+    let Some(pg) = fixture().await else { return };
+    set_quota(&pg, 1).await;
+    let (url, fault) = relay(&pg).await;
+    let auth = gateway(&url);
+    let pool = auth.db.pool();
+    macro_rules! cancel {
+        ($sql:literal, $read:expr) => {{
+            let next = fault.stuck.load(Ordering::SeqCst) + 1;
+            fault.stick($sql);
+            tokio::select! {
+                _ = fault.until_stuck(next) => {}
+                _ = $read => panic!("read ended before cancellation: {}", $sql),
+            }
+            pool_answers(pool).await;
+            assert_eq!(pool.status().size, 0, "{}", $sql);
+        }};
+    }
+    cancel!(
+        "WHERE k.key_hash IN",
+        auth.authenticate_with_mvcc_reconcile("settled", "settled", 1)
+    );
+    cancel!(
+        "WHERE k.key_hash IN",
+        auth.load_key_by_hash_from_db("settled")
+    );
+    cancel!("WHERE k.id", auth.load_key_by_id_from_db("k"));
+    cancel!("gpt_model_policy", auth.image_model_policies());
+    cancel!(
+        "SELECT value FROM settings",
+        auth.read_setting_json("setting")
+    );
+    let periods = [KeyUsagePeriodSpec::default()];
+    cancel!(
+        "FROM usage_logs",
+        query_key_usage_periods_pg(pool, "k", &periods)
+    );
+    cancel!(
+        "FROM usage_logs",
+        query_key_recent_requests_pg(pool, "k", 1, None)
+    );
+    cancel!(
+        "SELECT 1 FROM claude_session_trust",
+        auth.claude_session_known("digest", 1)
+    );
+    cancel!(
+        "INSERT INTO claude_session_trust",
+        auth.confirm_claude_session("digest", 1)
+    );
+    cancel!(
+        "SELECT extra FROM accounts",
+        auth.load_account_extra_json(Some("a"), None)
+    );
+    assert_eq!(
+        auth.load_key_by_hash_from_db("settled")
+            .await
+            .unwrap()
+            .unwrap()
+            .id
+            .as_str(),
+        "k"
+    );
+    assert_eq!(pool.status().available, 1);
+    pool_answers(pool).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn cancelled_panel_proxy_and_refusal_lift_queries_never_recycle_busy_connections() {
+    let Some(pg) = fixture().await else { return };
+    let token = "kin-panel-cancel-test-token";
+    let token_hash = crate::crypto::sha256_hex(token.as_bytes());
+    {
+        let c = pg.pool.get().await.unwrap();
+        c.batch_execute(
+            "CREATE TABLE IF NOT EXISTS panel_sessions (
+                token_hash TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                role TEXT,
+                user_id TEXT,
+                buyer_json TEXT,
+                expires_at TIMESTAMPTZ NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                role TEXT NOT NULL,
+                status TEXT NOT NULL,
+                deleted_at TIMESTAMPTZ
+            );
+            CREATE TABLE IF NOT EXISTS proxies (
+                id TEXT PRIMARY KEY,
+                protocol TEXT,
+                host TEXT,
+                port INTEGER,
+                username TEXT,
+                password TEXT,
+                raw TEXT,
+                enabled INTEGER DEFAULT 1,
+                last_error TEXT,
+                deleted_at TIMESTAMPTZ
+            );
+            CREATE TABLE IF NOT EXISTS refusal_device_blocks (
+                device_id TEXT PRIMARY KEY,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                hit_count BIGINT NOT NULL DEFAULT 0,
+                source_request_id TEXT,
+                fingerprint TEXT,
+                reason TEXT,
+                subject_kind TEXT NOT NULL DEFAULT 'device',
+                identity_value TEXT,
+                session_id TEXT,
+                violations INTEGER NOT NULL DEFAULT 1,
+                expires_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS risk_device_aliases (
+                alias_key TEXT PRIMARY KEY,
+                device_key TEXT NOT NULL REFERENCES refusal_device_blocks (device_id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS policy_device_cooldowns (
+                device_id TEXT PRIMARY KEY,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                cooldown_expires_at TEXT NOT NULL,
+                hit_count BIGINT NOT NULL DEFAULT 0,
+                strike_count BIGINT NOT NULL DEFAULT 0,
+                distinct_fingerprints TEXT NOT NULL DEFAULT '[]',
+                last_category TEXT,
+                last_reason TEXT
+            );",
+        )
+        .await
+        .unwrap();
+        c.execute(
+            "INSERT INTO panel_sessions (token_hash, username, role, user_id, expires_at)
+             VALUES ($1, 'alice', 'user', 'u-1', NOW() + INTERVAL '1 hour')",
+            &[&token_hash],
+        )
+        .await
+        .unwrap();
+    }
+
+    let (url, fault) = relay(&pg).await;
+    let pool = crate::db::build_pg_pool(&url, 1).unwrap();
+    let db = StoreDatabase::Postgres(pool.clone());
+    let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+    let auth = GatewayAuthStore::new(
+        db.clone(),
+        Arc::clone(&cache),
+        AuthStoreConfig {
+            panel_session_store_mode: Some(crate::config::PanelSessionStoreMode::Redis),
+            ..AuthStoreConfig::default()
+        },
+    );
+    let risk = crate::RiskSnapshotStore::new(db.clone(), cache, crate::RiskStoreConfig::default());
+
+    macro_rules! cancel {
+        ($sql:literal, $fut:expr) => {{
+            let next = fault.stuck.load(Ordering::SeqCst) + 1;
+            fault.stick($sql);
+            tokio::select! {
+                _ = fault.until_stuck(next) => {}
+                _ = $fut => panic!("query ended before cancellation: {}", $sql),
+            }
+            pool_answers(&pool).await;
+            assert_eq!(pool.status().size, 0, "{}", $sql);
+        }};
+    }
+
+    cancel!(
+        "FROM panel_sessions",
+        auth.verify_panel_session(token, 1_700_000_000_000)
+    );
+    cancel!(
+        "FROM users",
+        auth.verify_panel_session(token, 1_700_000_000_000)
+    );
+    cancel!(
+        "FROM proxies",
+        crate::endpoint_proxy::ProxyDirectory::load(&db, std::iter::once("px-1"))
+    );
+
+    let _ = crate::traits::RiskDataStore::record_violation(
+        risk.as_ref(),
+        crate::ViolationEvent {
+            principal: crate::RiskPrincipal {
+                device_id: Some(compact_str::CompactString::const_new("dev-lift-cancel")),
+                ..Default::default()
+            },
+            request_id: compact_str::CompactString::const_new("req-lift-cancel"),
+            kind: compact_str::CompactString::const_new("refusal_guard"),
+            detail: None,
+            rule_id: None,
+            occurred_at_ms: 1_700_000_000_000,
+        },
+    )
+    .await
+    .unwrap();
+    cancel!(
+        "pg_advisory_xact_lock",
+        crate::traits::RiskDataStore::lift_refusal_penalties(
+            risk.as_ref(),
+            "req-lift-cancel",
+            None
+        )
+    );
+
+    let receipt = crate::vm2_risk_repo::policy_device_cooldowns::PolicyDeviceCooldownsRepo::new(
+        crate::vm2_risk_repo::Vm2RiskStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+        ),
+    )
+    .start_upstream_cooldown("dev-cool-cancel", Some("fp-cool-cancel"), None)
+    .await
+    .unwrap()
+    .unwrap()
+    .receipt
+    .unwrap();
+    cancel!(
+        "policy_device_cooldowns",
+        crate::traits::RiskDataStore::lift_refusal_penalties(
+            risk.as_ref(),
+            "req-cool-cancel",
+            Some(&receipt)
+        )
+    );
+
+    fault.stick("FROM proxies");
+    let timed_out = tokio::time::timeout(
+        crate::db::LOCKED_QUERY_TIMEOUT + Duration::from_secs(3),
+        crate::endpoint_proxy::ProxyDirectory::load(&db, std::iter::once("px-1")),
+    )
+    .await
+    .expect("ProxyDirectory::load must time out within LOCKED_QUERY_TIMEOUT");
+    assert!(
+        matches!(timed_out, Err(StoreError::Timeout(_))),
+        "{timed_out:?}"
+    );
+    pool_answers(&pool).await;
+
+    risk.close();
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn lift_ban_row_keeps_journal_on_update_and_commit_faults_and_retries_cleanly() {
+    let Some(pg) = fixture().await else { return };
+    {
+        let c = pg.pool.get().await.unwrap();
+        c.batch_execute(
+            "CREATE TABLE IF NOT EXISTS refusal_device_blocks (
+                device_id TEXT PRIMARY KEY,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                hit_count BIGINT NOT NULL DEFAULT 0,
+                source_request_id TEXT,
+                fingerprint TEXT,
+                reason TEXT,
+                subject_kind TEXT NOT NULL DEFAULT 'device',
+                identity_value TEXT,
+                session_id TEXT,
+                violations INTEGER NOT NULL DEFAULT 1,
+                expires_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS risk_device_aliases (
+                alias_key TEXT PRIMARY KEY,
+                device_key TEXT NOT NULL REFERENCES refusal_device_blocks (device_id) ON DELETE CASCADE
+            );",
+        )
+        .await
+        .unwrap();
+    }
+
+    let (url, fault) = relay(&pg).await;
+    let pool = crate::db::build_pg_pool(&url, 2).unwrap();
+    let db = StoreDatabase::Postgres(pool.clone());
+    let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+    let risk = crate::RiskSnapshotStore::new(
+        db,
+        cache,
+        crate::RiskStoreConfig {
+            refresh_interval: Duration::ZERO,
+            ..crate::RiskStoreConfig::default()
+        },
+    );
+
+    let record = |dev: &'static str, req: &'static str, ts: u64| {
+        let risk = Arc::clone(&risk);
+        async move {
+            crate::traits::RiskDataStore::record_violation(
+                risk.as_ref(),
+                crate::ViolationEvent {
+                    principal: crate::RiskPrincipal {
+                        device_id: Some(compact_str::CompactString::const_new(dev)),
+                        ..Default::default()
+                    },
+                    request_id: compact_str::CompactString::const_new(req),
+                    kind: compact_str::CompactString::const_new("refusal_guard"),
+                    detail: None,
+                    rule_id: None,
+                    occurred_at_ms: ts,
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    let read_row = |key: String| {
+        let pg_pool = pg.pool.clone();
+        async move {
+            let c = pg_pool.get().await.unwrap();
+            c.query_opt(
+                "SELECT source_request_id, violations FROM refusal_device_blocks WHERE device_id = $1",
+                &[&key],
+            )
+            .await
+            .unwrap()
+            .map(|r| (r.get::<_, Option<String>>(0), r.get::<_, i32>(1)))
+        }
+    };
+
+    let key_for = |req: &'static str| {
+        let pg_pool = pg.pool.clone();
+        async move {
+            let c = pg_pool.get().await.unwrap();
+            c.query_one(
+                "SELECT device_id FROM refusal_device_blocks WHERE source_request_id = $1",
+                &[&req],
+            )
+            .await
+            .unwrap()
+            .get::<_, String>(0)
+        }
+    };
+
+    record("dev-upd-fault", "req-upd-1", 1_700_000_000_000).await;
+    let upd_key = key_for("req-upd-1").await;
+    assert_eq!(
+        read_row(upd_key.clone()).await,
+        Some((Some("req-upd-1".to_owned()), 1))
+    );
+    let next = fault.stuck.load(Ordering::SeqCst) + 1;
+    fault.stick("DELETE FROM refusal_device_blocks");
+    tokio::select! {
+        _ = fault.until_stuck(next) => {}
+        _ = crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-upd-1", None) => {
+            panic!("DELETE lift ended before cancellation");
+        }
+    }
+    pool_answers(&pool).await;
+    assert_eq!(
+        read_row(upd_key.clone()).await,
+        Some((Some("req-upd-1".to_owned()), 1))
+    );
+    let retried =
+        crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-upd-1", None)
+            .await
+            .unwrap();
+    assert!(retried, "retry after DELETE cancellation must lift the ban");
+    assert_eq!(read_row(upd_key).await, None);
+
+    record("dev-cmt-fault", "req-cmt-1", 1_700_000_010_000).await;
+    record("dev-cmt-fault", "req-cmt-2", 1_700_000_020_000).await;
+    let cmt_key = key_for("req-cmt-2").await;
+    assert_eq!(
+        read_row(cmt_key.clone()).await,
+        Some((Some("req-cmt-2".to_owned()), 2))
+    );
+
+    let next = fault.stuck.load(Ordering::SeqCst) + 1;
+    fault.stick("SET violations = $2");
+    tokio::select! {
+        _ = fault.until_stuck(next) => {}
+        _ = crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-cmt-1", None) => {
+            panic!("UPDATE lift ended before cancellation");
+        }
+    }
+    pool_answers(&pool).await;
+    assert_eq!(
+        read_row(cmt_key.clone()).await,
+        Some((Some("req-cmt-2".to_owned()), 2))
+    );
+
+    fault.arm("UPDATE 1", Cut::Unsent);
+    let commit_err =
+        crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-cmt-1", None)
+            .await;
+    assert!(
+        commit_err.is_err(),
+        "expected COMMIT failure: {commit_err:?}"
+    );
+    assert_eq!(fault.fired(), 1);
+    assert_eq!(
+        read_row(cmt_key.clone()).await,
+        Some((Some("req-cmt-2".to_owned()), 2))
+    );
+
+    let lifted_2 =
+        crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-cmt-2", None)
+            .await
+            .unwrap();
+    assert!(lifted_2, "lifting req-cmt-2 must succeed cleanly");
+    assert_eq!(
+        read_row(cmt_key.clone()).await,
+        Some((Some("req-cmt-1".to_owned()), 1))
+    );
+
+    let lifted_1 =
+        crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-cmt-1", None)
+            .await
+            .unwrap();
+    assert!(lifted_1, "retrying req-cmt-1 must still lift the ban");
+    assert_eq!(read_row(cmt_key).await, None);
+
+    record("dev-rebase-retry", "req-rb-1", 1_700_000_025_000).await;
+    record("dev-rebase-retry", "req-rb-2", 1_700_000_026_000).await;
+    let rb_key = key_for("req-rb-2").await;
+    fault.arm("UPDATE 1", Cut::Unsent);
+    assert!(
+        crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-rb-1", None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        read_row(rb_key.clone()).await,
+        Some((Some("req-rb-2".to_owned()), 2))
+    );
+    assert!(
+        crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-rb-1", None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        read_row(rb_key.clone()).await,
+        Some((Some("req-rb-2".to_owned()), 1))
+    );
+    assert!(
+        crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-rb-2", None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(read_row(rb_key).await, None);
+
+    record("dev-unack-fault", "req-unack-1", 1_700_000_030_000).await;
+    let unack_key = key_for("req-unack-1").await;
+    fault.arm("DELETE 1", Cut::Unacknowledged);
+    let unack_err =
+        crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-unack-1", None)
+            .await;
+    assert!(
+        unack_err.is_err(),
+        "expected unacknowledged COMMIT error: {unack_err:?}"
+    );
+    assert_eq!(read_row(unack_key).await, None);
+    let retry_unack =
+        crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-unack-1", None)
+            .await
+            .unwrap();
+    assert!(
+        !retry_unack,
+        "retry after committed DELETE must be a clean no-op"
+    );
+    pool_answers(&pool).await;
+
+    risk.close();
+    pg.cleanup().await;
+}
+
+#[tokio::test]
 async fn stuck_key_lookup_is_an_error_and_its_followers_read_again() {
     let Some(pg) = fixture().await else { return };
     set_quota(&pg, 1).await;

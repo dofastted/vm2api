@@ -1,20 +1,3 @@
-//! CRAG rollback copy — port of `vm/kernel-install.mjs` `prepareCragRollback` (:154) and
-//! `restoreCragRollback` (:184), with the pieces they call: `manifestDigest`,
-//! `cragVerifyOptsForVm`, `inspectInstalledCragEntry` (vm-runtime.mjs:1928) and
-//! `stageCragV2Tree` + `restoreDirectoryContents` (wrap-cli-runtime.mjs:818-881).
-//!
-//! Before an install replaces a slot's verified CRAG tree, only the *distribution* files
-//! (`manifest.json` + every file the manifest hashes — never a license, roster or identity) are
-//! copied to `vms/<id>/crag-rollback-XXXXXX/package` and verified (same manifest digest, full
-//! tree verification). If the new kernel then fails, the copy is re-verified, staged back over the
-//! slot tree, the record's kernel selection restored and the slot booted; it is marked running
-//! only after an authenticated kernel health check and an unchanged manifest digest — otherwise
-//! the slot is stopped with its restart policy suspended (the backup is kept for an operator).
-//!
-//! On local custom-OS (`crag-debian13`) slots, rollback also re-syncs the host read-only shared
-//! store (`vm2_crag::shared_store::sync_shared_store_crag`) from the restored backup package.
-//! Tests: `tests/rollback_golden.rs` (Node oracle, `tests/golden/rollback.json`).
-
 use crate::BoxFut;
 use crate::materialize::{CRAG_V2_DIR, copy_tree, publish_tree};
 use serde_json::Value;
@@ -29,14 +12,12 @@ use vm2_slot::json_bridge::{from_serde, to_serde};
 
 pub const UNVERIFIED: &str = "crag_rollback_unverified";
 
-/// `manifestDigest(root)`.
 pub fn manifest_digest(root: &Path) -> std::io::Result<String> {
     Ok(hex::encode(Sha256::digest(fs::read(
         root.join("manifest.json"),
     )?)))
 }
 
-/// `cragVerifyOptsForVm(projectRoot, vm, slotArch)`.
 pub fn verify_opts_for_vm(env: &PackageEnv, vm: &Value) -> VerifyOpts {
     let mut o = VerifyOpts::new(&env.slot_arch(vm));
     if env.is_custom_os_slot(Some(vm)) {
@@ -46,8 +27,6 @@ pub fn verify_opts_for_vm(env: &PackageEnv, vm: &Value) -> VerifyOpts {
     o
 }
 
-/// `inspectInstalledCragEntry(projectRoot, vm).ok`: the slot's CRAG tree exists and its
-/// `kin-kernel` selector is the CRAG wrapper (executable regular file, exact bytes).
 pub fn inspect_installed_crag_entry(env: &PackageEnv, vm: &Value) -> bool {
     let Some(installed) = env.installed_root(vm) else {
         return false;
@@ -61,7 +40,6 @@ pub fn inspect_installed_crag_entry(env: &PackageEnv, vm: &Value) -> bool {
             .is_ok_and(|c| c == crate::node_boot::crag_v2_kernel_wrapper_script())
 }
 
-/// `fs.mkdtempSync(prefix)`: `<prefix>XXXXXX`, mode 0700.
 fn mkdtemp(prefix: &Path) -> std::io::Result<PathBuf> {
     let template = format!("{}XXXXXX", prefix.to_string_lossy());
     let mut buf = std::ffi::CString::new(template)
@@ -76,9 +54,7 @@ fn mkdtemp(prefix: &Path) -> std::io::Result<PathBuf> {
     Ok(PathBuf::from(String::from_utf8_lossy(&buf).into_owned()))
 }
 
-/// `prepareCragRollback(projectRoot, vm, routing, licenseCheck)`: `Ok(None)` when the slot has
-/// no CRAG to fall back to; `Err(crag_rollback_unverified)` when it has one that cannot be
-/// verified (the install must not proceed without a way back).
+/// `Ok(None)` if no CRAG to back up; `Err` if installed CRAG fails verification (block upgrade).
 pub fn prepare_crag_rollback(
     project_root: &Path,
     trust: &FsPackageTrust,
@@ -141,7 +117,6 @@ pub fn prepare_crag_rollback(
     }
 }
 
-/// `restoreDirectoryContents(backup, dest)`.
 fn restore_directory_contents(backup: &Path, dest: &Path) -> std::io::Result<()> {
     for e in fs::read_dir(dest)? {
         let p = e?.path();
@@ -154,8 +129,6 @@ fn restore_directory_contents(backup: &Path, dest: &Path) -> std::io::Result<()>
     copy_tree(backup, dest)
 }
 
-/// `stageCragV2Tree(src, dest, opts)` followed by `commit()`: copy to a sibling, verify, then
-/// publish over the live tree (its contents restored on a failed publish).
 pub fn stage_crag_v2_tree(
     src: &Path,
     dest: &Path,
@@ -187,7 +160,6 @@ pub fn stage_crag_v2_tree(
                 .unwrap_or("crag_v2_stage_failed")
                 .to_owned());
         }
-        // commit(): the published tree stays, the backup goes.
         let _ = fs::remove_dir_all(&backup);
         Ok(())
     })();
@@ -195,37 +167,24 @@ pub fn stage_crag_v2_tree(
     r
 }
 
-/// What `restoreCragRollback` drives (Node's `ops.*` and the module functions it falls back to).
 pub trait RestoreOps: Send + Sync {
-    /// `getVm(projectRoot, id)`.
     fn read_record(&self, id: &str) -> Option<Value>;
-    /// `patchVmRecord(projectRoot, id, fn)` → the saved record (`None` = no record / failed).
     fn patch_record<'a>(
         &'a self,
         id: &'a str,
         f: Box<dyn FnOnce(&mut JsObject) + Send + 'a>,
     ) -> BoxFut<'a, Option<Value>>;
-    /// `stopSlot(vm)`.
     fn stop<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Value>;
-    /// `suspendVmRuntimeRestart(vm)`.
     fn suspend_restart<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Value>;
-    /// `checkCragLicense(projectRoot, vm, routing, { preferInstalled: true })`.
     fn check_license(&self, vm: &Value) -> Value;
-    /// `startSlotReady(vm, projectRoot, { routing, allowMissingCredential, useInstalledCrag })`.
     fn start<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Value>;
-    /// `restartRustKernel(slotExec(projectRoot, vm), { allowMissingCredential: true })`.
     fn restart_kernel<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Value>;
-    /// `rustKernelHealth(slotExec(projectRoot, vm), { requireInternalToken: true })`.
     fn health<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Value>;
-    /// `vmHasSchedulableCredential(record, projectRoot)`.
     fn has_credential(&self, record: &Value) -> bool;
-    /// `isCustomKvmMode({ vm })`.
     fn is_custom_kvm(&self, vm: &Value) -> bool;
     fn now_ms(&self) -> i64;
 }
 
-/// `restoreCragRollback({ projectRoot, vm, rollback, routing, ops, bootAttempted, hotReload })`
-/// → the running record, or `None` (slot left stopped with restarts suspended when it was booted).
 pub async fn restore_crag_rollback(
     trust: &FsPackageTrust,
     ops: &dyn RestoreOps,
@@ -371,7 +330,6 @@ fn truthy(v: &Value) -> bool {
     }
 }
 
-/// `Number(v)`.
 fn js_number(v: &Value) -> f64 {
     match v {
         Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
@@ -499,7 +457,6 @@ mod tests {
             shared_store_dir: String::new(),
         });
 
-        // Seed slot's original crag-v2 tree + kin-kernel wrapper and create a rollback backup.
         let kin_dir = crate::materialize::wrap_cli_home_dir(&root, "vm-rb1");
         let installed = kin_dir.join(CRAG_V2_DIR);
         crate::materialize::copy_tree(&pkg_dir, &installed).unwrap();
@@ -511,7 +468,6 @@ mod tests {
             .expect("prepare_crag_rollback must succeed")
             .expect("prepare_crag_rollback must return Some(Rollback)");
 
-        // Store starts absent/cleared (simulating failed upgrade or cleared store).
         let store = root.join("store");
         assert!(!store.exists());
         let ops = StubRestoreOps {
@@ -535,7 +491,6 @@ mod tests {
             Some("versions/5.0.3")
         );
 
-        // When <root>/store is blocked by a regular file on crag-debian13 Docker, rollback must fail closed.
         fn make_writable_tree(p: &Path) {
             if let Ok(st) = fs::symlink_metadata(p) {
                 if st.is_dir() {
@@ -577,7 +532,6 @@ mod tests {
         });
         let allow_license = |_: &Value| json!({ "ok": true });
 
-        // Wrap slot has .kin/crag-v2 staged only for auth CLI, with wrap kin-kernel wrapper.
         let wrap_vm = json!({
             "id": "vm-wrap-rb",
             "kernel": "ubuntu-24.04",
@@ -596,8 +550,6 @@ mod tests {
             );
         assert!(rb.is_none());
 
-        // Active CRAG slot with non-CRAG wrapper must still fail closed.
-        // Whether CRAG is its own dataplane or the global one it inherits.
         let crag_vm = json!({
             "id": "vm-wrap-rb",
             "kernel": "ubuntu-24.04",

@@ -1,15 +1,3 @@
-//! Kernel release downloads (admin/release-kernel.mjs, admin/kernel-catalog.mjs):
-//! `openKernelReleaseAsset` (:232, GitHub-only redirects, ≤3 hops), `readCappedBody` (:195),
-//! `fetchReleaseJson` (:274), `kernelReleasePages` (:289), `fetchCragPayloadRelease` (:359),
-//! `fetchKernelReleaseMetadata` (:378), `downloadReleaseKernel` (:411), and the cache writer
-//! `pullKernelRelease` (kernel-catalog.mjs:1246) with `PackageTar` (:790), `limitBytes` (:741),
-//! `downloadFile` (:764), `makeReadonly` / `removeStaged` (:965-983), the cache index
-//! (`cachedReleases` / `writeReleaseIndex` / `prunePackages` :985-1100), `pinnedAuthority`
-//! (:1189), `pullFailureMessage` (:50) and the cache lock (:533-551).
-//!
-//! Transport: vm2-crag's [`Fetch`] (production: the undici-compatible client; tests: a fake
-//! release host). Redirects are followed here, as `redirect: 'manual'` in Node.
-
 use crate::install::InstallRegistry;
 use crate::wrap::inspect_linux_amd64_elf;
 use serde_json::{Map, Value, json};
@@ -40,7 +28,6 @@ const MAX_EXPANDED: u64 = 768 * 1024 * 1024;
 const MAX_MEMBERS: usize = 64;
 const MAX_CACHED_RELEASES: usize = 6;
 
-/// A coded failure (`coded(code, message)`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Coded {
     pub code: String,
@@ -56,16 +43,11 @@ fn coded(code: &str, message: impl Into<String>) -> Coded {
 
 type R<T> = Result<T, Coded>;
 
-/// Where the release host lives (`https://api.github.com` / `https://github.com` in production;
-/// tests point both at a fake and rewrite asset URLs).
 #[derive(Clone)]
 pub struct ReleaseSource {
     pub fetch: Arc<dyn Fetch>,
-    /// `https://api.github.com`.
     pub api_origin: String,
-    /// `GITHUB_TOKEN` / `VM2API_GITHUB_TOKEN`.
     pub token: Option<String>,
-    /// Map a vetted public URL to the URL actually requested (identity in production).
     pub transport_url: Arc<dyn Fn(&str) -> String + Send + Sync>,
 }
 
@@ -103,7 +85,6 @@ impl ReleaseSource {
             .await
     }
 
-    /// `fetchReleaseJson(url, fetchImpl, maxBytes)`.
     async fn release_json(&self, url: &str, max: usize) -> R<Value> {
         let res = self
             .get(
@@ -135,7 +116,6 @@ impl ReleaseSource {
             .ok_or_else(|| coded("github_bad_json", "GitHub Release 响应不是 JSON"))
     }
 
-    /// `openKernelReleaseAsset(startUrl, fetchImpl, label)` + `readCappedBody(res, max, label)`.
     pub async fn fetch_asset(&self, start: &str, label: &str, max: u64) -> R<Vec<u8>> {
         let crag = is_crag_archive(label);
         let public = vec![
@@ -208,7 +188,6 @@ impl ReleaseSource {
         Err(coded("kernel_redirect_blocked", "GitHub 下载跳转过多"))
     }
 
-    /// `fetchCragPayloadRelease(version, fetchImpl, { legacy })`.
     async fn crag_payload_release(&self, version: &str, legacy: bool, asset: &str) -> R<Value> {
         let mut incomplete: Option<Value> = None;
         for page in 1..=CRAG_RELEASES_MAX_PAGES {
@@ -262,7 +241,6 @@ impl ReleaseSource {
         ))
     }
 
-    /// `fetchKernelReleaseMetadata({ tag, kernel, cragReleaseTag })`.
     pub async fn metadata(&self, tag: &str, kernel: &str, crag_release_tag: &str) -> R<Value> {
         self.metadata_for_asset(
             tag,
@@ -357,7 +335,6 @@ impl ReleaseSource {
         Ok(payload)
     }
 
-    /// `downloadReleaseKernel({ tag })` → Node's result object; the bytes are returned beside it.
     pub async fn download_release_kernel(&self, tag: &str) -> (Value, Option<Downloaded>) {
         let trimmed = vm2_crag::host_id::js_trim(tag).to_string();
         let releases = self.releases_url();
@@ -557,7 +534,6 @@ impl ReleaseSource {
     }
 }
 
-/// The bytes of a `downloadReleaseKernel` success.
 #[derive(Clone, Debug)]
 pub struct Downloaded {
     pub tag: String,
@@ -580,8 +556,6 @@ fn too_large(label: &str, max: u64) -> Coded {
     )
 }
 
-/// Node maps a thrown fetch error to its `code` or `github_unreachable`; timeouts are
-/// `TimeoutError` (`kernel_pull_timeout` at the pull boundary).
 fn fetch_failure(e: &FetchError) -> Coded {
     match e {
         FetchError::Timeout => coded("__timeout", "The operation was aborted due to timeout"),
@@ -622,8 +596,6 @@ fn unique_crag_asset(rel: &Value, asset: &str) -> bool {
         })
 }
 
-// ---------------------------------------------------------------------------- CRAG tar
-
 const CRAG_TAR_BASE_FILES: [&str; 8] = [
     "manifest.json",
     "crag-v2",
@@ -636,7 +608,6 @@ const CRAG_TAR_BASE_FILES: [&str; 8] = [
 ];
 const CRAG_TAR_CLAUDE_FILES: [&str; 3] = ["claude", "LICENSE.md", "THIRD_PARTY_NOTICES.txt"];
 
-/// `CRAG_CLAUDE_DIR_RE`: `^claude-code-(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)$`.
 fn claude_dir(name: &str) -> bool {
     let Some(v) = name.strip_prefix("claude-code-") else {
         return false;
@@ -859,9 +830,6 @@ fn mkdir_755(p: &Path) -> std::io::Result<()> {
     fs::DirBuilder::new().recursive(true).mode(0o755).create(p)
 }
 
-// ---------------------------------------------------------------------------- the pull
-
-/// `pullFailureMessage(kernel, code, rawMessage)`.
 pub fn pull_failure_message(kernel: &str, code: &str, raw: &str) -> String {
     let crag = kernel == "crag";
     if code == "kernel_override_active" && !raw.is_empty() {
@@ -890,15 +858,11 @@ pub fn pull_failure_message(kernel: &str, code: &str, raw: &str) -> String {
     }
 }
 
-/// What the pull needs besides the release host.
 pub struct PullEnv {
     pub project_root: PathBuf,
     pub package: vm2_crag::package::FsPackageTrust,
-    /// `KIN_CRAG_V2_ROOT` (trimmed).
     pub crag_v2_root: String,
-    /// `KIN_WRAP_CLI_ROOT` (trimmed).
     pub wrap_cli_root: String,
-    /// `KIN_KERNEL_BIN` (trimmed).
     pub kernel_bin: String,
     pub registry: Arc<InstallRegistry>,
     pub now_ms: fn() -> i64,
@@ -917,7 +881,6 @@ fn sha_hex(b: &[u8]) -> String {
     hex::encode(Sha256::digest(b))
 }
 
-/// `releasePayload(projectRoot)` (`deploy/payload.json`; missing → `None`).
 fn release_payload(root: &Path) -> R<Option<Value>> {
     let f = root.join("deploy/payload.json");
     match fs::symlink_metadata(&f) {
@@ -934,7 +897,6 @@ fn release_payload(root: &Path) -> R<Option<Value>> {
     }
 }
 
-/// `makeReadonly(root)`.
 fn make_readonly(root: &Path) -> std::io::Result<()> {
     for e in fs::read_dir(root)? {
         let e = e?;
@@ -952,7 +914,6 @@ fn make_readonly(root: &Path) -> std::io::Result<()> {
     fs::set_permissions(root, fs::Permissions::from_mode(0o555))
 }
 
-/// `removeStaged(root)`.
 fn remove_staged(root: &Path) {
     if !root.exists() {
         return;
@@ -989,7 +950,6 @@ fn release_key(release: &Value) -> String {
 }
 
 impl PullEnv {
-    /// `pinnedAuthority(projectRoot, arch)`: a verifier of the downloaded issuer key.
     fn pinned_authority(&self, arch: &str) -> R<KeyCheck> {
         let factory = if self.crag_v2_root.is_empty() {
             base_for(&self.project_root, "crag").join(arch)
@@ -1013,7 +973,6 @@ impl PullEnv {
         Ok(Box::new(move |p: &[u8]| sha_hex(p) == sha))
     }
 
-    /// `pullKernelRelease(projectRoot, { kernel, tag, latest })`.
     pub async fn pull(&self, src: &ReleaseSource, kernel: &str, tag: &str, latest: bool) -> Value {
         if kernel != "cli-node" && kernel != "crag" {
             return json!({ "ok": false, "code": "kernel_invalid", "error": "请选择 cli-node 或 CRAG" });
@@ -1425,7 +1384,6 @@ impl PullEnv {
                 != vm2_crag::fsx::resolve(&self.project_root.join("bin").join("kin-kernel"))
     }
 
-    /// `acquireKernelCacheLock(projectRoot, kernel)`.
     fn acquire_lock(&self, base: &Path, kernel: &str) -> R<PathBuf> {
         if self.registry.cache_installing(&self.project_root, kernel) {
             return Err(coded("kernel_pull_busy", "正在重装内核，安装包缓存未更改"));
@@ -1448,7 +1406,6 @@ impl PullEnv {
         }
     }
 
-    /// `downloadFile(asset, dest, max, fetchImpl)`.
     async fn download_file(
         &self,
         src: &ReleaseSource,
@@ -1474,7 +1431,6 @@ impl PullEnv {
     }
 }
 
-/// `pinned(pem)`: whether a downloaded issuer key is the trusted one.
 type KeyCheck = Box<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
 #[derive(Default)]
@@ -1485,7 +1441,6 @@ struct PullState {
     lock: Option<PathBuf>,
 }
 
-/// `fs.writeFileSync(p, bytes, { flag: 'wx', mode })`.
 fn write_new(p: &Path, bytes: &[u8], mode: u32) -> R<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut f = fs::OpenOptions::new()
@@ -1498,7 +1453,6 @@ fn write_new(p: &Path, bytes: &[u8], mode: u32) -> R<()> {
         .map_err(|e| coded("kernel_pull_failed", e.to_string()))
 }
 
-/// The DER SPKI of a PEM public key (`createPublicKey(pem).export({ type: 'spki', format: 'der' })`).
 fn spki_der(pem: &[u8]) -> Option<Vec<u8>> {
     use base64::Engine as _;
     let text = std::str::from_utf8(pem).ok()?;
@@ -1512,7 +1466,6 @@ fn spki_der(pem: &[u8]) -> Option<Vec<u8>> {
         .ok()
 }
 
-/// `prunePackages(base, kernel, arch, current, added)`: never fails.
 fn prune_packages(base: &Path, kernel: &str, arch: &str, current: &str, added: &Value) {
     let _ = kernel;
     let index = base.join(format!("releases-{arch}.json"));
@@ -1522,8 +1475,7 @@ fn prune_packages(base: &Path, kernel: &str, arch: &str, current: &str, added: &
         .and_then(|v| v.get("releases").and_then(Value::as_array).cloned())
         .unwrap_or_default();
     if rows.is_empty() && !index.exists() {
-        // Pre-index caches: the pointer as written before this pull is no longer readable here;
-        // Node infers rows from package directories it can recognize. New caches start empty.
+        // New caches start empty without an index file.
     }
     let exists = |r: &Value| {
         r.get("package")

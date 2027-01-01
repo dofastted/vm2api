@@ -103,7 +103,6 @@ import {
   type VmTheme,
 } from './vm-tree-model'
 
-// 表格、抽屉和批量条用到时才下载，默认的简明巡检不等它们。
 const VmTable = lazy(() =>
   import('./vm-list-table').then((m) => ({ default: m.VmTable }))
 )
@@ -125,7 +124,6 @@ const MODES: [VmListMode, string][] = [
   ['detail', '详细运维'],
 ]
 
-/** 排序下拉里的「自定义顺序」：方格树里拖出来的。 */
 const MANUAL_SORT = 'manual'
 
 const renderExtra: SlotExtraRender = (vm, now) => (
@@ -149,7 +147,6 @@ function SyncNote({ at }: { at: number }) {
   )
 }
 
-/** 工具栏上的「正在按这个条件看」，点一下就取消。 */
 function ActiveChip({
   label,
   onClear,
@@ -202,7 +199,6 @@ export function VmListEmptyState({
   )
 }
 
-/** 虚拟机列表。选中哪个平台只看网址（`platform`），页面自己不另存一份。 */
 export function VmListPage({
   platform,
   onPlatformChange,
@@ -228,14 +224,11 @@ export function VmListPage({
     loaded: vmsLoaded,
   } = useVmSlots()
   const VmSummary = extensionForRole(me.data?.role)?.slots?.vmSummary
-  // Google 只对管理员开放：普通账号打开带 gemini 的链接时看全部，并把网址改回来。
   const googleDenied = platform === 'gemini' && !isAdmin
   const kind: VmKindFilter = googleDenied ? 'all' : (platform ?? 'all')
-  // 模式是个人偏好，刷新或新开标签页都沿用上次的。
   const [detail, setDetail] = useBoolFlag(DETAIL_MODE_STORAGE_KEY, false)
   const mode: VmListMode = detail ? 'detail' : 'brief'
   const [savedView] = useState(() => readListViewState(platform ?? 'all', mode))
-  // 窄屏的详细运维也用卡片，表格放不下。
   const isMobile = useIsMobile()
   const [prefs, setPrefs] = useTreePrefs()
   const isTree = prefs.theme === 'tree'
@@ -250,7 +243,6 @@ export function VmListPage({
   const [tableSort, setTableSort] = useState(savedView?.tableSort ?? [])
   const [sort, setSort] = useState<VmSortKey>(savedView?.sort ?? 'slot')
   const [dir, setDir] = useState<'asc' | 'desc'>(savedView?.dir ?? 'asc')
-  // 滚动位置由 trackListViewScroll 边滚边记，卸载时连同这些一起写。
   const currentView: ListViewFilters = {
     mode,
     q,
@@ -265,7 +257,6 @@ export function VmListPage({
   const viewRef = useRef(currentView)
   viewRef.current = currentView
   useEffect(() => trackListViewScroll(() => viewRef.current), [])
-  // 刷新页面不会走卸载，所以选了什么当场就存。
   useEffect(
     () => rememberListView(viewRef.current),
     [mode, q, filter, kind, supplierFilter, page, sort, dir, tableSort]
@@ -276,7 +267,6 @@ export function VmListPage({
       if (me.data) onPlatformChange?.(undefined, { replace: true })
       return
     }
-    // 打开时网址没写平台，就回到上次选的那个。
     if (!platformRestored.current) {
       platformRestored.current = true
       const saved = platform ? undefined : readListPlatform()
@@ -287,14 +277,11 @@ export function VmListPage({
     }
     rememberListPlatform(platform)
   }, [googleDenied, me.data, platform, onPlatformChange])
-  // 回到本页时滚到离开前的位置。等列表拿到数据再滚（页面不够高会被夹掉），并且放到下一帧，
-  // 让过路由器「跳转后回到顶部」的那一次。Gemini 页签的槽来自另一份清单，要一起等。
   const [restoreY, setRestoreY] = useState(savedView?.scrollY ?? 0)
   const scrollRestored = useRef(false)
   const waitingForPools =
     isTree && prefs.groupBy === 'pool' && isAdmin && !poolsReady && !poolsFailed
   useEffect(() => {
-    // 详细表自己滚动，由 VmTable 恢复。
     if (!vmsLoaded || waitingForPools || !cards || restoreY <= 0) return
     const frame = requestAnimationFrame(() => {
       if (scrollRestored.current) return
@@ -325,7 +312,6 @@ export function VmListPage({
     (vm, section) => setOpenSlot({ id: vm.id, section }),
     []
   )
-  /** 换模式只换排版：筛选、搜索、供应商和已选都留着，从第一页顶部看起。 */
   const changeMode = (next: VmListMode) => {
     if (next === mode) return
     setDetail(next === 'detail')
@@ -369,8 +355,6 @@ export function VmListPage({
   const canBatch = canUseVmBatch(me.data?.role)
   const isAfoMode =
     me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
-  // 从存储里恢复出来的供应商筛选，对应的供应商可能已经不在了（那批槽都删了）。下拉对
-  // 不认识的值只会显示「全部供应商」，列表却是空的，所以直接退回「全部」。
   useEffect(() => {
     if (
       !vmsLoaded ||
@@ -399,7 +383,6 @@ export function VmListPage({
     () => sortVms(filterVms(supplierScoped, q, filter, kind), sort, dir),
     [supplierScoped, q, filter, kind, sort, dir]
   )
-  // Google 清单独立加载。全部页已有可见账号时，也可以先显示这一批。
   const showGoogleFirst = kind === 'all' && list.some((vm) => vm.gemini)
   const hasList = showGoogleFirst || vmsQ.data !== undefined
   const listError = kind === 'gemini' ? null : vmsQ.error
@@ -411,7 +394,6 @@ export function VmListPage({
     () => (cards && !isTree ? groupSlots(list, pinAttention) : []),
     [cards, isTree, list, pinAttention]
   )
-  // 看不到节点的账号只能按厂牌分。
   const canGroupByNode =
     me.data != null && capabilitiesFor(me.data).revealNode === true
   const groupBy = visibleTreeGroup(prefs.groupBy, canGroupByNode, poolsReady)
@@ -436,7 +418,6 @@ export function VmListPage({
         move
       )
     )
-  /** 屏幕上从上到下的顺序：Shift 连选和抽屉的上一台、下一台都按它走。 */
   const orderedVisibleIds = useMemo(
     () =>
       isTree
@@ -453,7 +434,6 @@ export function VmListPage({
     orderedIds: orderedVisibleIds,
   })
   const { selection: batchSelection, clear: clearSelection } = batch
-  // 换平台、状态或供应商就是换了一批目标：回到第一页并清空已选，免得误伤看不见的槽位。
   const changeRange = (apply: () => void) => {
     apply()
     setPage(1)
@@ -463,7 +443,6 @@ export function VmListPage({
     changeRange(() => setFilter(next))
   const changeKind = (next: VmKindFilter) =>
     onPlatformChange?.(next === 'all' ? undefined : next)
-  // 平台跟着网址走，浏览器后退、前进也会换；首次进来不算，免得冲掉恢复出来的页码。
   const platformRef = useRef(platform)
   useEffect(() => {
     if (platformRef.current === platform) return
@@ -624,7 +603,6 @@ export function VmListPage({
             kind={kind}
             filter={filter}
             onFilter={changeFilter}
-            // 只读视图不看整队合计，只留状态筛选。
             summary={summary ?? (readOnly ? null : undefined)}
           />
         )}
@@ -771,7 +749,6 @@ export function VmListPage({
               </Button>
             </div>
           ) : null}
-          {/* 详细运维的 KPI 带已经标出当前状态；旧版留下的「可用」不在那排里，要在这里能取消。 */}
           {filter !== 'all' && (mode === 'brief' || filter === 'available') ? (
             <ActiveChip
               label='清除状态筛选'

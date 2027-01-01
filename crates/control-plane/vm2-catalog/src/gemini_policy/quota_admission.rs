@@ -1,6 +1,3 @@
-//! Pure (0 IO) Gemini quota admission and panel summary (`summarizeGeminiQuota`),
-//! ported from `legacy/node/src/lib/gemini/quota-admission.mjs`.
-
 use std::collections::HashSet;
 
 use serde_json::{Map, Value};
@@ -42,8 +39,6 @@ static UNPROBEABLE_PLAN_NAME_RE: LazyJsRegex = js_re!(
     "i"
 );
 
-/// True for IDE autocomplete models (`tab_*`) that are not chat/inference models and must not
-/// stand in for shared Gemini 5h/weekly quotas or mask unprobeable Business/Workspace plans.
 pub fn is_aux_tab_quota_model(model: &str) -> bool {
     let trimmed = js::trim(model);
     trimmed
@@ -52,13 +47,6 @@ pub fn is_aux_tab_quota_model(model: &str) -> bool {
         .is_some_and(|b| b.eq_ignore_ascii_case(b"tab_"))
 }
 
-/// True when a Gemini OAuth account belongs to a plan without proactive quota buckets
-/// (e.g. Workspace / Business / Teams plans such as `ws-gemini-teams-premium-tier`, or an
-/// account whose `agy /usage` probe succeeded with only empty `usage_groups[].buckets: []`)
-/// and currently carries no probeable chat quota windows.
-///
-/// Quota availability for these accounts is reactive-only: determined by actual upstream
-/// responses (such as HTTP 429) rather than proactive bucket probing.
 pub fn is_gemini_quota_unprobeable(account: Option<&Value>) -> bool {
     let Some(obj) = account.and_then(Value::as_object) else {
         return false;
@@ -150,7 +138,6 @@ fn normalize_tier_token(raw: &str) -> String {
     String::new()
 }
 
-/// `parseAntigravityModelSpec(rawId)` (`model-catalog.mjs:362`).
 pub fn parse_antigravity_model_spec(raw_id: &str) -> AntigravityModelSpec {
     let raw = js::trim(raw_id).to_owned();
     if raw.is_empty() {
@@ -460,8 +447,6 @@ fn window_json(entry: &GroupWindowEntry) -> Value {
     Value::Object(m)
 }
 
-/// Parse each account's model names once. A summary checks every public model against
-/// the same quotas, including both its upstream and public names and their effort tiers.
 struct AccountQuotas<'a> {
     models: Vec<(AntigravityModelSpec, &'a Value)>,
     groups: Vec<QuotaWindow>,
@@ -588,7 +573,6 @@ fn superseded_model_quotas_dropped(
         .collect()
 }
 
-/// Shared Gemini 5h / weekly quota windows (`geminiSharedWindowQuotas`).
 pub fn gemini_shared_window_quotas(account: Option<&Value>, now_ms: i64) -> Value {
     let Some(account_obj) = account.filter(|a| a.is_object()) else {
         return serde_json::json!({ "five_hour": null, "weekly": null });
@@ -692,8 +676,6 @@ struct ModelQuotaState {
     known: bool,
 }
 
-/// Account-wide panel view of Gemini model quota admission (`summarizeGeminiQuota`,
-/// `quota-admission.mjs:279-377`).
 pub fn summarize_gemini_quota(
     account: Option<&Value>,
     enabled_models: &[String],
@@ -996,8 +978,6 @@ mod tests {
         let reset_5h = iso(NOW_MS + 3_600_000);
         let reset_weekly = iso(NOW_MS + 86_400_000);
 
-        // 1. Fresh agy_usage OAuth account: 16 variants -> 8 collapsed models, expired per-model
-        // leftover dropped because fresh group windows apply.
         let avail_account = json!({
             "state": "ok",
             "usage_source": "agy_usage",
@@ -1046,7 +1026,6 @@ mod tests {
             json!({ "remaining_fraction": 0.92, "reset_at": reset_weekly })
         );
 
-        // 2. Partial: 3p-5h exhausted (3 models), Gemini 5 models still available.
         let mut partial_account = avail_account.clone();
         partial_account["quota_groups"][2]["windows"][0]["remaining_fraction"] = json!(0);
         let partial = summarize_gemini_quota(Some(&partial_account), &enabled, NOW_MS, None);
@@ -1064,7 +1043,6 @@ mod tests {
         );
         assert_eq!(partial["reset_at"], json!(reset_5h));
 
-        // 3. Exhausted: all applicable buckets at 0 (every model exhausted).
         let mut exhausted_account = partial_account.clone();
         exhausted_account["quota_groups"][0]["windows"][0]["remaining_fraction"] = json!(0);
         let exhausted = summarize_gemini_quota(Some(&exhausted_account), &enabled, NOW_MS, None);
@@ -1075,7 +1053,6 @@ mod tests {
         assert_eq!(exhausted["unknown_count"], json!(0));
         assert_eq!(exhausted["reset_at"], json!(reset_5h));
 
-        // 4. Unknown: stale snapshot (> 1h) with no exhausted windows, or missing timestamp/windows.
         let mut stale_account = avail_account.clone();
         stale_account["usage_probed_at"] = json!(iso(NOW_MS - 3_700_000));
         let stale = summarize_gemini_quota(Some(&stale_account), &enabled, NOW_MS, None);
@@ -1137,11 +1114,9 @@ mod tests {
         assert!(summary.get("unknown_models").is_none());
         assert_eq!(summary["exhausted_models"], json!([]));
 
-        // Shared windows must NOT treat tab_flash_lite_preview as shared 5h chat quota.
         let shared = gemini_shared_window_quotas(Some(&ws_account), NOW_MS);
         assert_eq!(shared, json!({ "five_hour": null, "weekly": null }));
 
-        // Pre-probe ws-* plan (before agy /usage runs) is already recognized as unprobeable.
         let ws_pre_probe = json!({
             "state": "ok",
             "plan_id": "ws-gemini-teams-premium-tier",
@@ -1150,7 +1125,6 @@ mod tests {
         });
         assert!(is_gemini_quota_unprobeable(Some(&ws_pre_probe)));
 
-        // Unknown plan whose agy /usage returned only empty usage_groups buckets is also unprobeable.
         let paygo_empty_buckets = json!({
             "state": "ok",
             "plan_id": "custom-paygo-tier",
@@ -1161,13 +1135,11 @@ mod tests {
         });
         assert!(is_gemini_quota_unprobeable(Some(&paygo_empty_buckets)));
 
-        // Reauth-required ws-* account must still report stale snapshot (never mask auth failure).
         let mut ws_revoked = ws_account.clone();
         ws_revoked["state"] = json!("reauth_required");
         let revoked_summary = summarize_gemini_quota(Some(&ws_revoked), &enabled, NOW_MS, None);
         assert_eq!(revoked_summary["snapshot_state"], json!("stale"));
 
-        // Consumer plans without buckets yet are NOT unprobeable.
         for tier in [
             "g1-pro-tier",
             "g1-ultra-tier",
@@ -1184,7 +1156,6 @@ mod tests {
             assert!(!is_gemini_quota_unprobeable(Some(&consumer)), "{tier}");
         }
 
-        // If a Workspace plan ever starts returning real quota_groups windows, switch back to normal mode.
         let mut ws_with_windows = ws_account.clone();
         ws_with_windows["quota_groups"] = json!([{
             "name": "Gemini",

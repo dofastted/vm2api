@@ -1,10 +1,3 @@
-//! Gemini maintenance socket (`/run/vm2api-gemini-maintenance/control.sock`, Python
-//! `gemini-maintenance.py`, root-only service) and the panel view built on it.
-//!
-//! Ports src/lib/gemini/maintenance.mjs: `callGeminiMaintenance` (:39, `POST /status` with
-//! `{}`, `POST /jobs {action, release_id?, force?}` -> 202, 256 KiB answer cap, 8 s, no retry),
-//! `snapshotView` (:99) and the request validation of `createGeminiMaintenanceHandler` (:221).
-
 use super::error::GeminiError;
 use super::http1::{self, BodyError};
 use serde_json::{Map, Value};
@@ -61,7 +54,6 @@ impl MaintenanceClient {
         }
     }
 
-    /// `KIN_GEMINI_MAINTENANCE_SOCKET || default`.
     pub fn from_env() -> Self {
         let path = std::env::var("KIN_GEMINI_MAINTENANCE_SOCKET")
             .ok()
@@ -80,7 +72,6 @@ impl MaintenanceClient {
         self
     }
 
-    /// `callGeminiMaintenance(operation, body)`.
     pub async fn call(&self, op: MaintenanceOp, body: &Value) -> Result<Value, GeminiError> {
         if self.check_platform && !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             return Err(failure("gemini_maintenance_unsupported_platform"));
@@ -158,12 +149,10 @@ fn socket_code(code: &str) -> &'static str {
     }
 }
 
-/// `codeOf`.
 fn code_of(v: Option<&Value>) -> Value {
     super::host::sanitize_gemini_code(v).map_or(Value::Null, Value::from)
 }
 
-/// `/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/`.
 fn label_ok(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
@@ -180,16 +169,12 @@ fn label(v: Option<&Value>) -> Value {
         .map_or(Value::Null, Value::from)
 }
 
-/// `typeof v === 'string' && v.length <= 64 && Number.isFinite(Date.parse(v))`.
 fn timestamp(v: Option<&Value>) -> Value {
     js::str_of(v)
         .filter(|s| js::utf16_len(s) <= 64 && date_parse_ok(s))
         .map_or(Value::Null, Value::from)
 }
 
-/// `Date.parse` accepts it. Implements the ECMAScript date-time string format and the
-/// `YYYY-MM-DD HH:mm[:ss[.fff]]` form V8 also takes (what the Python host writes);
-/// V8's legacy free-form fallback is not reproduced (DIFFERENCES.md).
 pub fn date_parse_ok(s: &str) -> bool {
     let b = s.as_bytes();
     let mut i = 0usize;
@@ -288,7 +273,6 @@ pub fn date_parse_ok(s: &str) -> bool {
 
 const RELEASE_RE_PARTS: usize = 3;
 
-/// `normalizeReleaseVersion`: trim, drop a leading `v`, `^\d{1,9}\.\d{1,9}\.\d{1,9}(-rc\.\d{1,9})?$`.
 pub fn normalize_release_version(v: Option<&Value>) -> Option<String> {
     let s = js::str_of(v)?;
     let t = js::trim(s);
@@ -321,13 +305,10 @@ fn parse_release(s: &str) -> Option<[u64; 5]> {
     ])
 }
 
-/// `compareReleaseVersion`.
 pub fn compare_release_version(left: &str, right: &str) -> Option<std::cmp::Ordering> {
     Some(parse_release(left)?.cmp(&parse_release(right)?))
 }
 
-/// What `snapshotView` can throw: the protocol error, or a JS TypeError (`null.id`), which
-/// the handler reports as `gemini_maintenance_failed`.
 fn type_error() -> GeminiError {
     GeminiError {
         name: Some("TypeError"),
@@ -337,7 +318,6 @@ fn type_error() -> GeminiError {
     }
 }
 
-/// `snapshotView(raw, { controlPlaneVersion })`.
 pub fn snapshot_view(
     raw: &Value,
     control_plane_version: Option<&str>,
@@ -515,8 +495,7 @@ pub fn snapshot_view(
     let effective_control = control_plane_version
         .and_then(|v| normalize_release_version(Some(&Value::from(v))))
         .or_else(|| raw_control.clone());
-    // The host compares its bundle with its own VERSION file and cannot know what this control
-    // plane needs, so its verdict is always replaced.
+    // Host compares against its own VERSION file and cannot know what this control plane requires; always replace verdict.
     let verdict = host_bundle_verdict(
         js::prop(r, "host_bundle_version"),
         MIN_HOST_BUNDLE_VERSION,
@@ -555,7 +534,6 @@ pub fn snapshot_view(
     if js::is_true(js::prop(r, "supports_remote_releases")) {
         out.insert("supports_remote_releases".into(), Value::Bool(true));
     }
-    // Absent = the host daemon has no `sync_host` action.
     if let Some(sync) = js::prop(r, "host_sync").filter(|v| v.is_object()) {
         out.insert("host_sync".into(), host_sync_view(sync));
     }
@@ -574,7 +552,6 @@ pub fn snapshot_view(
     Ok(Value::Object(out))
 }
 
-/// The host's own account of its last sync, reduced to known shapes.
 fn host_sync_view(sync: &Value) -> Value {
     let last = js::prop(Some(sync), "last").filter(|v| v.is_object());
     let number = |name| {
@@ -600,8 +577,6 @@ fn host_sync_view(sync: &Value) -> Value {
     })
 }
 
-/// The panel answer of the maintenance endpoints: status + JSON body (+ `Cache-Control:
-/// no-store`, always set by the handler).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanelAnswer {
     pub status: u16,
@@ -631,7 +606,6 @@ fn fail(status: u16, code: &str) -> PanelAnswer {
     }
 }
 
-/// A failed socket call as the panel sees it.
 pub(super) fn error_answer(error: &GeminiError) -> PanelAnswer {
     let code = Value::from(error.code.as_str());
     let code =
@@ -644,9 +618,6 @@ pub(super) fn error_answer(error: &GeminiError) -> PanelAnswer {
     fail(status, code)
 }
 
-/// On the "maintenance service unreachable" status answer only, add `host_installed`:
-/// `install.sh` creates `share/gemini` when it sets the Google host up. `false` = plainly
-/// absent; `null` = it could not be read, so nobody knows.
 pub fn note_host_installed(body: &mut Value, install_dir: &std::path::Path) {
     let Some(data) = body.get_mut("data").and_then(Value::as_object_mut) else {
         return;
@@ -662,25 +633,17 @@ pub fn note_host_installed(body: &mut Value, install_dir: &std::path::Path) {
     data.insert("host_installed".into(), installed);
 }
 
-/// Jobs that let the host maintenance bundle fetch or swap the CRAGGemini payload and its `agy`.
-/// An older bundle runs older pairing rules (pre-2.0.232 bundles ignore the payload's
-/// `min_agy_version`), so these jobs need a bundle of at least [`MIN_HOST_BUNDLE_VERSION`].
 const PAYLOAD_ACTIONS: &[&str] = &["install", "repair", "update_cli", "update_native"];
 
-/// Oldest host bundle that can still swap the payload and `agy` for this control plane. Raise it
-/// when an older bundle would do that wrongly or fail, e.g. a new `kin-egress` pin.
-/// `test/unit/gemini-host-bundle-compat.test.mjs` fails when the bundled files change and neither
-/// version was handled.
-pub(super) const MIN_HOST_BUNDLE_VERSION: &str = "2.0.291";
-/// Release that last changed any file of the host bundle. An older bundle that still meets the
-/// minimum keeps working and is synced on its own when it can be ([`super::host_sync`]).
-pub(super) const LATEST_HOST_BUNDLE_CHANGE: &str = "2.0.291";
+/// Oldest host bundle that can safely swap payload and `agy`; bump when older bundles break.
+/// `test/unit/gemini-host-bundle-compat.test.mjs` enforces updates when bundled files change.
+pub(super) const MIN_HOST_BUNDLE_VERSION: &str = "2.0.295";
+/// Release that last changed any host bundle file; compatible older bundles auto-sync via [`super::host_sync`].
+pub(super) const LATEST_HOST_BUNDLE_CHANGE: &str = "2.0.295";
 
 pub(super) const HOST_BUNDLE_OUTDATED: &str = "gemini_host_bundle_outdated";
 const HOST_BUNDLE_UPDATE_AVAILABLE: &str = "gemini_host_bundle_update_available";
 
-/// What to say about the bundle version a host reports: `HOST_BUNDLE_OUTDATED` (below `minimum`,
-/// or no version) refuses payload jobs, `HOST_BUNDLE_UPDATE_AVAILABLE` is only a hint.
 pub(super) fn host_bundle_verdict(
     reported: Option<&Value>,
     minimum: &str,
@@ -700,8 +663,6 @@ pub(super) fn host_bundle_verdict(
     }
 }
 
-/// `{action, release_id?, force?}` with only those keys, a known action, a label release id and
-/// a boolean `force`, which `diagnose` cannot set (the host's `FORCE_ACTIONS`).
 pub fn valid_job_request(body: &Value) -> bool {
     let Value::Object(m) = body else { return false };
     if m.keys()
@@ -723,9 +684,6 @@ pub fn valid_job_request(body: &Value) -> bool {
     }
 }
 
-/// `createGeminiMaintenanceHandler` (maintenance.mjs:221) minus HTTP plumbing. `body` is the
-/// already-read request JSON for `POST .../jobs` (or the read error). `call` performs the
-/// socket call ([`MaintenanceClient::call`] in production).
 pub async fn handle<F, Fut>(
     method: &str,
     pathname: &str,
@@ -805,8 +763,6 @@ mod tests {
     use serde_json::json;
     use std::sync::Mutex;
 
-    // The host daemon's `control_plane_version` is the host's own VERSION file; it can lag
-    // behind (or be missing from) the running image.
     fn snapshot(host_bundle_version: Option<&str>, host_control: Option<&str>) -> Value {
         let mut raw = json!({
             "available": true,
@@ -832,7 +788,7 @@ mod tests {
         host: (Option<&str>, Option<&str>),
     ) -> (PanelAnswer, Vec<MaintenanceOp>) {
         let ops = Mutex::new(Vec::new());
-        let answer = handle(method, path, body.map(Ok), Some("2.0.292"), |op, _body| {
+        let answer = handle(method, path, body.map(Ok), Some("2.0.296"), |op, _body| {
             ops.lock().unwrap().push(op);
             let raw = snapshot(host.0, host.1);
             async move { Ok(raw) }
@@ -847,16 +803,12 @@ mod tests {
         (answer.status, ops)
     }
 
-    // #4773: an older host bundle swapped CRAGGemini 0.6.52 in but kept agy 1.5.27.
-    // #4964: a newer control plane alone must not refuse a bundle that still works.
     #[tokio::test]
     async fn payload_jobs_need_a_host_bundle_of_the_minimum_version() {
         let outdated = json!([{"id": "host_bundle", "state": "warning", "code": "gemini_host_bundle_outdated"}]);
         for host in [
-            (Some("2.0.290"), Some("2.0.292")),
-            // Image-only upgrade: the host VERSION still says 2.0.290 too.
-            (Some("2.0.290"), Some("2.0.290")),
-            // Host daemon too old to report any version.
+            (Some("2.0.294"), Some("2.0.296")),
+            (Some("2.0.294"), Some("2.0.294")),
             (None, None),
         ] {
             let (status, ops) = submit("update_native", host).await;
@@ -866,31 +818,28 @@ mod tests {
                 vec![MaintenanceOp::Status],
                 "no job may reach an outdated bundle"
             );
-            // GET must flag the same host and name the release to sync to.
             let (answer, _) = request("GET", MAINTENANCE_ROOT, None, host).await;
             let data = &answer.body["data"];
-            assert_eq!(data["control_plane_version"], "2.0.292");
+            assert_eq!(data["control_plane_version"], "2.0.296");
             assert_eq!(data["host_bundle_version"], json!(host.0));
             assert_eq!(data["checks"], outdated);
         }
-        let (status, ops) = submit("rollback", (Some("2.0.290"), None)).await;
+        let (status, ops) = submit("rollback", (Some("2.0.294"), None)).await;
         assert_eq!(status, 200);
         assert_eq!(ops, vec![MaintenanceOp::Jobs]);
 
-        let (status, ops) = submit("update_native", (Some("2.0.291"), Some("2.0.292"))).await;
+        let (status, ops) = submit("update_native", (Some("2.0.295"), Some("2.0.296"))).await;
         assert_eq!(status, 200);
         assert_eq!(ops, vec![MaintenanceOp::Status, MaintenanceOp::Jobs]);
-        // A bundle at LATEST_HOST_BUNDLE_CHANGE needs no update even on a newer control plane.
-        let mut raw = snapshot(Some("2.0.291"), Some("2.0.292"));
+        let mut raw = snapshot(Some("2.0.295"), Some("2.0.296"));
         raw["checks"] = outdated;
         assert_eq!(
-            snapshot_view(&raw, Some("2.0.292")).unwrap()["checks"],
+            snapshot_view(&raw, Some("2.0.296")).unwrap()["checks"],
             json!([{"id": "host_bundle", "state": "pass", "code": null}])
         );
-        // Between the two versions a bundle still works and only a hint is shown.
-        let reported = Value::from("2.0.291");
+        let reported = Value::from("2.0.295");
         assert_eq!(
-            host_bundle_verdict(Some(&reported), "2.0.291", "2.0.292"),
+            host_bundle_verdict(Some(&reported), "2.0.295", "2.0.296"),
             Some(HOST_BUNDLE_UPDATE_AVAILABLE)
         );
         let current = snapshot(Some(LATEST_HOST_BUNDLE_CHANGE), None);
@@ -928,7 +877,6 @@ mod tests {
             calls,
             vec![status.clone(), (MaintenanceOp::Jobs, forced.clone())]
         );
-        // Forcing does not get past the host bundle version check.
         let (code, calls) = post(&forced, "2.0.231").await;
         assert_eq!(code, 409);
         assert_eq!(calls, vec![status]);

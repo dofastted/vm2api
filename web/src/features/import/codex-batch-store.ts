@@ -24,14 +24,11 @@ import {
 import { trackVmWrite } from './gemini-operations'
 
 export const CODEX_BATCH_MAX = 200
-/** 同时处理的账号数：建槽、换票、开机都算在内。 */
 const CONCURRENCY = 3
-/** 与后端预检的请求体上限（8 MiB）留出 JSON 转义的余量。 */
 const MAX_TEXT_BYTES = 6 * 1024 * 1024
 
 export type CodexSource = { name: string; text: string }
 
-/** 后端预检的一条结果。`pointer` 指回来源文本里的账号，响应里没有令牌。 */
 export type CodexPreviewItem = {
   source: number
   pointer: string
@@ -51,19 +48,12 @@ export type BatchRow = {
   status: 'running' | 'waiting' | 'done' | 'skipped' | 'failed'
   message: string
   vmId?: string
-  /** 凭据已写入这个槽：重试只需开机，清理空槽时不能删。 */
   credentialed?: boolean
-  /** 用户选择的代理项（PROXY_RANDOM 或指定 proxy_id）。 */
   proxyChoice: BatchProxyChoice
-  /** 实际解析出的代理 ID；重试时若用户未改选则沿用同一个。 */
   proxyId: string | null
-  /** 实际解析出的代理展示名（结果表展示用）。 */
   proxyLabel: string
-  /** 该行代理是随机分配还是手动指定。 */
   proxySource: 'random' | 'manual'
-  /** 用户在结果行里改选了代理，重试时按新选项解析而非沿用旧 proxyId。 */
   proxyChanged?: boolean
-  /** 账号文件里的单个账号，写入成功后立即丢弃。 */
   auth?: unknown
   link?: { sessionId: string; state: string; url: string; expiresAt: number }
 }
@@ -72,7 +62,6 @@ type BatchState = { rows: BatchRow[] }
 
 export const useCodexBatch = create<BatchState>()(() => ({ rows: [] }))
 
-// 退出登录后不把账号数据留给下一个登录的人。
 useAuthStore.subscribe((auth) => {
   if (!auth.token) useCodexBatch.setState({ rows: [] })
 })
@@ -101,7 +90,6 @@ export function previewItemKey(
   return `${item.source}:${item.pointer}`
 }
 
-/** 修改失败行的代理选择，供单行重试使用。 */
 export function setRowProxyChoice(key: string, choice: BatchProxyChoice) {
   patch(key, {
     proxyChoice: choice,
@@ -129,8 +117,6 @@ async function fetchFreshProxyPool(client: QueryClient) {
   return extractBatchProxyPool(payload)
 }
 
-// ------------------------------------------------------------------ 预检与提取
-
 export async function previewCodexAccounts(
   sources: CodexSource[]
 ): Promise<CodexPreview> {
@@ -143,7 +129,6 @@ export async function previewCodexAccounts(
   return { sources, items }
 }
 
-/** 解析空白/换行分隔的多段 JSON 文档（NDJSON），与后端 `parse_preview_documents` 一致。 */
 function parseJsonStream(text: string): unknown[] {
   const s = text.trim()
   const docs: unknown[] = []
@@ -179,7 +164,6 @@ function parseJsonStream(text: string): unknown[] {
       }
       docs.push(JSON.parse(s.slice(start, i)))
     } else {
-      // Primitive token separated by whitespace
       while (i < n && !/\s/.test(s[i])) i += 1
       docs.push(JSON.parse(s.slice(start, i)))
     }
@@ -187,7 +171,6 @@ function parseJsonStream(text: string): unknown[] {
   return docs
 }
 
-/** 按 JSON Pointer 从来源文本里取出单个账号；支持普通 JSON 与 `/__ndjson/N` 多段粘贴。 */
 export function accountAt(source: CodexSource, pointer: string): unknown {
   const parts = pointer ? pointer.split('/').slice(1) : []
   let node: unknown
@@ -214,8 +197,6 @@ export function previewItemLabel(
   const name = sources[item.source]?.name ?? ''
   return at ? `${name} #${Number(at[0]) + 1}` : name
 }
-
-// ------------------------------------------------------------------ 单个账号
 
 async function ensureSlot(client: QueryClient, key: string): Promise<string> {
   const row = rowOf(key)
@@ -270,10 +251,6 @@ async function ensureSlot(client: QueryClient, key: string): Promise<string> {
   return vmId
 }
 
-/**
- * 删掉本批建出来、还没写入账号的槽。上一次写入可能已经成功、只是响应丢了，
- * 所以先读一次记录，有凭据就保留。
- */
 async function removeEmptySlot(key: string): Promise<boolean> {
   const vmId = rowOf(key)?.vmId
   if (!vmId) return true
@@ -295,7 +272,6 @@ async function removeEmptySlot(key: string): Promise<boolean> {
   return true
 }
 
-/** 凭据写入后的公共收尾：记下账号，丢弃令牌，开机。 */
 async function bringOnline(
   key: string,
   vmId: string,
@@ -312,12 +288,10 @@ async function bringOnline(
   const boot = bootOutcome(await post(vmPath(vmId, '/start')))
   if (!boot.ok) throw new Error(boot.message)
   patch(key, { status: 'done', message: '已上线' })
-  // 额度只用于展示，查不到不影响上号。
   void post(vmPath(vmId, '/openai-quota/refresh')).catch(() => undefined)
 }
 
 const STEPS = {
-  /** 建槽并生成授权链接，等主人登录。 */
   link: async (client: QueryClient, key: string) => {
     const vmId = await ensureSlot(client, key)
     patch(key, { message: '生成链接' })
@@ -359,7 +333,6 @@ const STEPS = {
   },
 }
 
-/** 跑一个账号的一步，失败只落在这一行。 */
 async function runRow(
   client: QueryClient,
   key: string,
@@ -406,9 +379,6 @@ async function refreshLists(client: QueryClient) {
   )
 }
 
-// ------------------------------------------------------------------ 批量操作
-
-/** 导入预检结果：逐账号解析代理（默认随机分散），某条代理满了或坏了只影响对应账号。 */
 export async function startFileBatch(
   client: QueryClient,
   preview: CodexPreview,
@@ -513,10 +483,6 @@ export async function startOauthBatch(
   void runAll(client, jobs)
 }
 
-/**
- * 一行一条回调地址，按 `state` 找到各自的槽。返回没用上的行；说明里只写行号，
- * 不回显授权码。
- */
 export function submitCallbacks(client: QueryClient, text: string): string[] {
   const problems: string[] = []
   const jobs: Parameters<typeof runAll>[1] = []
@@ -546,7 +512,6 @@ export function submitCallbacks(client: QueryClient, text: string): string[] {
       step: async (_client, key) => {
         const { vmId, link } = rowOf(key) ?? {}
         if (!vmId || !link) return
-        // 授权码只能用一次，失败后要换新链接。
         patch(key, { message: '换票', link: undefined })
         const committed = await post<object>(
           vmPath(vmId, '/oauth/exchange-code'),
@@ -565,7 +530,6 @@ export function submitCallbacks(client: QueryClient, text: string): string[] {
   return problems
 }
 
-/** 失败行的重试从断开的那一步继续：已建槽沿用原槽；未建槽默认沿用同一代理，除非用户改选。 */
 export async function retryRow(client: QueryClient, row: BatchRow) {
   const current = rowOf(row.key) ?? row
   if (!current.vmId) {
@@ -601,7 +565,6 @@ export async function retryRow(client: QueryClient, row: BatchRow) {
   return runAll(client, [{ key: latest.key, step }])
 }
 
-/** 预检没通过的行没有可用账号，换一个文件再试。 */
 export async function retryRowWithFile(
   client: QueryClient,
   row: BatchRow,
@@ -623,7 +586,6 @@ export async function retryRowWithFile(
   await retryRow(client, row)
 }
 
-/** 建了槽但没上好号的行。 */
 export function leftoverRows(rows: BatchRow[]): BatchRow[] {
   return rows.filter(
     (row) => row.vmId && !row.credentialed && row.status !== 'running'

@@ -7,20 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# Own crate: the probe loop owns pool state (node measurements, control-plane advisory, the
-# api.anthropic.com answers) that neither vm2-slot (pure verdicts, no I/O) nor vm2-panel (routes)
-# should carry, and it needs a TLS client + SOCKS/HTTP tunnels that no slot-side crate has.
-# vm2-hostports / vm2-jobports implement other packages' traits over Docker; this one is the
-# network side of the proxy pool. No new third-party crates (all in the workspace / Cargo.lock):
-# - vm2-slot: Pool + apply_probe_result (S5 verdicts), socks/naming helpers, egress helper status.
-# - vm2-panel: the `ProxyNet` trait and `ProxyService` (the one exit controller) it plugs into.
-# - vm2-slotjobs: `ProxyProbePort` for the proxy-pool-probe job.
-# - vm2-cluster: node link state and SSH exec for node-side measurements.
-# - vm2-core: `validTimezone` (ICU table) for geo answers.
-# - tokio-rustls / rustls / rustls-pki-types / webpki-roots: TLS handshakes through the tunnel
-#   (forwarder liveness without verification; latency / anthropic / geo with verification).
-# - url: WHATWG URL parsing of proxy and target URLs (same as Node's `new URL`).
-# - httparse / flate2: the node-fetch–shaped HTTP/1.1 GET (latency, geo) and gzip bodies.
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true

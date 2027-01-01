@@ -149,10 +149,6 @@ export function ThinkingEffortBadge({
   )
 }
 
-/**
- * 思考强度。调用方传入与实际发往槽位的强度一致时展示单值（含模型缺省）；
- * 发生映射或夹紧时展示「传入/实际」（如 ultra/xhigh、ultra/high）。off 不显示。
- */
 export function ThinkingEffortDisplay({
   effort,
   actualEffort = null,
@@ -274,12 +270,10 @@ export function ModelDisplayWithRedirect({
   )
 }
 
-/** 「端点」表头 title。 */
 export const ENDPOINT_COLUMN_HINT =
   '端点就是这条请求发到号池的地址（请求方式 + 路径）。' +
   '内部通道是号池内部转发这条请求用的线路。'
 
-/** 「端点」表头：文字 + 圆形问号提示。 */
 export function EndpointHeadLabel() {
   return (
     <span className='inline-flex cursor-help items-center gap-1'>
@@ -291,7 +285,6 @@ export function EndpointHeadLabel() {
   )
 }
 
-/** 「端点」单元格：请求方式 + 路径（最多两行），有内部通道时另起一行；没有端点显示 `-`。 */
 export function HrEndpointCell({
   row,
   style,

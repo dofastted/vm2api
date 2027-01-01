@@ -5,10 +5,7 @@ export type ReadState = Pick<
   'fetchStatus' | 'dataUpdatedAt' | 'errorUpdatedAt'
 >
 
-/**
- * 离下次轮询还有多久，从上次读取算起。推送改一次缓存，React Query 就重设一次计时器；
- * 固定间隔会被每秒一次的推送一直往后推。
- */
+// Measure from last fetch: SSE cache updates reset fixed refetchInterval timers.
 export function untilNextPoll(
   state: ReadState,
   interval: number

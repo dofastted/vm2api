@@ -966,6 +966,13 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
         StatusCode::BAD_GATEWAY,
         "truncated non-stream native Interactions MUST return 502, never 200/null"
     );
+    assert_eq!(trunc_nonstream.headers()["x-should-retry"], "false");
+    assert!(
+        json_body(trunc_nonstream)
+            .await
+            .to_string()
+            .contains("手动重试")
+    );
 
     let log_len_before = log_sink.usage.lock().unwrap().len();
     let trunc_stream = app
@@ -1077,6 +1084,35 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
             "auto_fallback MUST NEVER fire after first byte has been committed"
         );
     }
+
+    *mock_mode.lock().unwrap() = MockInteractionsMode::DisconnectBeforeHeaders;
+    let before = interactions_hits.load(Ordering::SeqCst);
+    let disconnected = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1beta/interactions:createPerUserQuota")
+                .header("authorization", "Bearer sk-user-all")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({
+                    "model": "gemini-4-carbon", "stream": false,
+                    "input": [{"type":"user_input","content":[{"type":"text","text":"disconnect"}]}]
+                }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(interactions_hits.load(Ordering::SeqCst) - before, 1);
+    assert_eq!(disconnected.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(disconnected.headers()["x-should-retry"], "false");
+    assert!(
+        json_body(disconnected)
+            .await
+            .to_string()
+            .contains("手动重试")
+    );
+    assert_eq!(engine.health().active_leases, 0);
 
     let panel = vm2_panel::routing::RoutingRuntime::load(
         routing_path.clone(),

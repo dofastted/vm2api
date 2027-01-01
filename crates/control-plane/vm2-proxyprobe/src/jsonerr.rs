@@ -1,14 +1,3 @@
-//! V8's `JSON.parse` error message for a body that is not JSON (node-fetch puts it in
-//! `invalid json response body at <url> reason: <message>`, which the geo lookup stores as
-//! `geo_bad_payload:<first 120 characters>`).
-//!
-//! Covered exactly: empty input, a wrong first token (HTML / text pages — the common case),
-//! trailing data after a complete value. Other syntax errors inside a JSON-looking body report
-//! `Unexpected token` at serde's error position (only reachable past the 120-character cut for the
-//! default endpoint; display text only, never health).
-
-/// `Unexpected token 'c', "<context>" is not valid JSON` context rule (V8 JsonParser): the whole
-/// source up to 20 characters, else 10 characters either side of the position with `...`.
 fn context(src: &[u16], pos: usize) -> String {
     let s = |a: usize, b: usize| String::from_utf16_lossy(&src[a..b]);
     if src.len() <= 20 {
@@ -51,7 +40,6 @@ fn token_at(src: &[u16], pos: usize) -> String {
     }
 }
 
-/// The message `JSON.parse(text)` throws (`text` must not be valid JSON).
 pub fn v8_json_parse_error(text: &str) -> String {
     let src: Vec<u16> = text.encode_utf16().collect();
     let Some(first) = src.iter().position(|c| !is_ws(*c)) else {
@@ -66,7 +54,6 @@ pub fn v8_json_parse_error(text: &str) -> String {
             context(&src, first)
         );
     }
-    // A complete value followed by something else.
     let mut stream = serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>();
     match stream.next() {
         Some(Ok(_)) => {
@@ -85,7 +72,6 @@ pub fn v8_json_parse_error(text: &str) -> String {
         }
         Some(Err(e)) if e.is_eof() => "Unexpected end of JSON input".into(),
         Some(Err(e)) => {
-            // serde: 1-based line / column (bytes); map back to a UTF-16 position.
             let mut byte = 0usize;
             for (i, l) in text.split('\n').enumerate() {
                 if i + 1 == e.line() {

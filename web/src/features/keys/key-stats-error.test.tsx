@@ -47,3 +47,31 @@ describe('key stats error wording', () => {
     expect(empty).not.toContain('密钥统计加载失败')
   })
 })
+
+it('shows missing dispatch evidence without offering a decision for an uncertain owner', async () => {
+  const { QuotaEntry } = await import('./quota-reconciliation')
+  const render = (state: 'pending' | 'uncertain') =>
+    renderToStaticMarkup(
+      <QuotaEntry
+        item={{
+          state,
+          op_id: 'req:sample',
+          api_key_id: 'example',
+          key_name: 'Example',
+          request_id: 'request-1',
+          dispatched_at: '2027-01-01T00:00:00Z',
+          model: null,
+          slot: null,
+        }}
+        onChoose={() => {}}
+      />
+    )
+  const uncertain = render('uncertain')
+  expect(uncertain).toContain('还不能确定')
+  expect(uncertain).toContain('查不到')
+  expect(uncertain).not.toContain('<button')
+  const pending = render('pending')
+  expect(pending).toContain('上游没执行')
+  expect(pending).toContain('上游已执行')
+  expect(pending).toContain('不补扣')
+})
