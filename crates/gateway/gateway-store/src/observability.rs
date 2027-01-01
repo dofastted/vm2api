@@ -1389,10 +1389,16 @@ pub fn is_upstream_refusal_evidence(
     }
     if let Some(raw_details) = error_details_json.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(val) = serde_json::from_str::<Value>(raw_details) {
-            if let Some(blocked_by) = val.get("blocked_by").and_then(Value::as_str) {
-                if matches!(blocked_by, "exact" | "similar" | "device" | "session") {
-                    return false;
+            match val.get("blocked_by").and_then(Value::as_str) {
+                Some("exact" | "similar") => return false,
+                Some("device" | "session") => {
+                    return val.get("is_policy_refusal").and_then(Value::as_bool) == Some(true)
+                        || matches!(
+                            val.get("upstream_status").and_then(Value::as_u64),
+                            Some(200..=599)
+                        );
                 }
+                _ => {}
             }
         }
     }
@@ -2690,6 +2696,39 @@ mod tests {
 
         pg.cleanup().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn refusal_ban_evidence_requires_an_upstream_signal() {
+        let capture = |details: Value| {
+            is_upstream_refusal_evidence(
+                Some(400),
+                Some("refusal_guard"),
+                Some("refusal"),
+                Some(&details.to_string()),
+            )
+        };
+        for scope in ["device", "session"] {
+            assert!(!capture(
+                json!({"blocked_by": scope, "ban_reason": "upstream:usage_policy"})
+            ));
+            for status in [json!(0), json!(199), json!(600), json!("400"), Value::Null] {
+                assert!(!capture(json!({
+                    "blocked_by": scope, "is_policy_refusal": false, "upstream_status": status
+                })));
+            }
+            assert!(capture(
+                json!({"blocked_by": scope, "is_policy_refusal": true})
+            ));
+            assert!(capture(
+                json!({"blocked_by": scope, "upstream_status": 400})
+            ));
+        }
+        for scope in ["exact", "similar"] {
+            assert!(!capture(json!({
+                "blocked_by": scope, "is_policy_refusal": true, "upstream_status": 400
+            })));
+        }
     }
 
     #[tokio::test]

@@ -2041,6 +2041,13 @@ fn successful_requests_leave_a_snapshot_only_when_enabled() {
         status: Some(status),
         ..Default::default()
     };
+    let refusal = |id: &str, details: serde_json::Value| UsageLogRow {
+        error_code: Some("refusal_guard".to_owned()),
+        final_state: Some("refusal".to_owned()),
+        attempt_count: Some(1),
+        error_details: Some(details.to_string()),
+        ..row(id, 400)
+    };
     let rows = [
         row("ok", 200),
         UsageLogRow {
@@ -2048,18 +2055,40 @@ fn successful_requests_leave_a_snapshot_only_when_enabled() {
             ..row("refused", 200)
         },
         UsageLogRow {
+            status: Some(200),
+            stop_reason: Some("refusal".to_owned()),
+            ..refusal(
+                "device",
+                json!({"blocked_by": "device", "is_policy_refusal": true, "upstream_status": 400}),
+            )
+        },
+        refusal(
+            "session",
+            json!({"blocked_by": "session", "is_policy_refusal": true, "upstream_status": 400}),
+        ),
+        UsageLogRow {
             error_code: Some("oauth_revoked".to_owned()),
             ..row("revoked", 401)
         },
     ];
     let body = json!({ "messages": [{ "role": "user", "content": "hi" }] });
     for (snapshots, want) in [
-        (false, vec!["refused:refusal", "revoked:auth_event"]),
+        (
+            false,
+            vec![
+                "refused:refusal",
+                "device:refusal",
+                "session:refusal",
+                "revoked:auth_event",
+            ],
+        ),
         (
             true,
             vec![
                 "ok:session_snapshot",
                 "refused:refusal",
+                "device:refusal",
+                "session:refusal",
                 "revoked:auth_event",
             ],
         ),
@@ -2069,6 +2098,19 @@ fn successful_requests_leave_a_snapshot_only_when_enabled() {
             captured: Mutex::default(),
         });
         let obs: Arc<dyn SidebandObservabilitySink> = sink.clone();
+        for scope in ["device", "session"] {
+            let local = UsageLogRow {
+                attempt_count: Some(0),
+                via: Some("refusal-guard".to_owned()),
+                final_state: Some(format!("refusal_{scope}")),
+                stop_reason: Some("refusal".to_owned()),
+                ..refusal(
+                    "local",
+                    json!({"blocked_by": scope, "ban_reason": "upstream:usage_policy"}),
+                )
+            };
+            crate::failover::emit_sideband_observability(&obs, &local, 0, Some(&body));
+        }
         for row in &rows {
             crate::failover::emit_sideband_observability(&obs, row, 0, Some(&body));
         }
