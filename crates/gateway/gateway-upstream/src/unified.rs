@@ -455,8 +455,8 @@ pub(crate) use request_prep::{
     vm_supports_request_cache_ttl_none,
 };
 use response_stream::{
-    GenericStreamMaskState, MAX_UPSTREAM_JSON_BYTES, UnifiedRawStream,
-    collect_full_response_from_upstream, encode_stream_events, flush_stream_tail,
+    GEMINI_OPENING_GRACE, GenericStreamMaskState, MAX_UPSTREAM_JSON_BYTES, UPSTREAM_EMPTY_REPLY,
+    UnifiedRawStream, collect_full_response_from_upstream, encode_stream_events, flush_stream_tail,
     hold_until_first_stream_commit_with_cancel, new_upstream_sse_framer,
     prepare_stream_terminal_frame, sse_frame_is_substantive_progress, valid_utf8_prefix_len,
 };
@@ -1076,6 +1076,7 @@ impl FailoverRunner {
         let mut queue_recovered = false;
         let mut gemini_model_capacity_nodes: HashSet<NodeKey> = HashSet::new();
         let mut gemini_truncated_nodes_hit: HashSet<NodeKey> = HashSet::new();
+        let mut gemini_empty_replies = 0usize;
         // Retry only needs the prior destination. Do not duplicate the entire
         // ranked candidate list and exclusion diagnostics on every grant.
         let mut active_lease: Option<(LeaseGuard, scheduler_proto::SelectedNodeInfo)> = None;
@@ -6784,6 +6785,8 @@ impl FailoverRunner {
                         // late attempt that only just started.
                         (keepalive_stream && target_channel == TargetChannel::CodexOAuth)
                             .then(|| deadline.saturating_duration_since(started_at) / 2),
+                        (target_channel == TargetChannel::GeminiCrag)
+                            .then_some(GEMINI_OPENING_GRACE),
                         Some(cancel_state),
                     )
                     .await;
@@ -7132,6 +7135,13 @@ impl FailoverRunner {
                                     gemini_abort_outcome.and_then(|o| o.retry_after_sec());
                                 pending.scheduler_signature =
                                     Some(CompactString::const_new("gemini_submission_uncertain"));
+                            }
+                            if pending.canonical.code.as_str() == UPSTREAM_EMPTY_REPLY {
+                                // The input, not the account, draws an empty reply: keep account
+                                // health untouched and try one other account at most.
+                                pending.error_class = ErrorClass::RequestProtocol;
+                                gemini_empty_replies += 1;
+                                force_non_retryable |= gemini_empty_replies >= 2;
                             }
                             pending = pending.with_retry_veto(
                                 force_non_retryable
