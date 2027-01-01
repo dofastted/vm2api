@@ -7,17 +7,16 @@ import { Label } from '@/components/ui/label'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   PROXY_RANDOM,
-  geminiProxyChoices,
+  geminiProxySelection,
   resolveAccountProxy,
 } from '@/features/proxies/account-proxy'
-import { AccountProxySelect } from '@/features/proxies/account-proxy-select'
+import { ProxySelect } from '@/features/proxies/proxy-select'
 import { Field } from '@/features/vm/detail-section-primitives'
 import type { GeminiEnvironment } from './gemini-environments'
 import {
   GEMINI_INVENTORY_KEY,
   geminiError,
   geminiProxyAddress,
-  geminiProxyHasSeat,
   geminiProxyOptions,
   geminiResource,
   type GeminiSeats,
@@ -50,17 +49,15 @@ export function GeminiProxyPanel({
   const boundId = environment.proxy_id
   const envOwnerId = environment.owner_user_id ?? null
   const bound = pool.find((proxy) => proxy.id === boundId)
-  const eligible = pool.filter(
-    (proxy) =>
-      proxy.id !== boundId && isGeminiProxy(proxy, { ownerUserId: envOwnerId })
-  )
-  const candidates = eligible.filter((proxy) =>
-    geminiProxyHasSeat(proxy.id, seats, environment.id)
-  )
-  const options = geminiProxyChoices(
-    candidates,
+  const { choices, actions, options, full } = geminiProxySelection(
+    pool,
     seats,
-    proxies.data?.config?.degraded_pool_ids
+    {
+      envId: environment.id,
+      ownerUserId: envOwnerId,
+      boundId,
+      dedicated: proxies.data?.config?.degraded_pool_ids,
+    }
   )
   const selected = options.some((option) =>
     selection === PROXY_RANDOM ? option.random : option.id === selection
@@ -177,13 +174,16 @@ export function GeminiProxyPanel({
             <Label htmlFor={pickerId}>
               {envOwnerId ? '可用代理（平台 / 租户）' : '平台代理'}
             </Label>
-            <AccountProxySelect
+            <ProxySelect
               id={pickerId}
+              label='选择 Gemini 出口'
               value={selection}
               onChange={setSelection}
-              options={options}
-              gemini
-              disabled={busy || !options.length}
+              choices={choices}
+              actions={actions}
+              currentId={boundId || selection}
+              status={proxies.status}
+              disabled={busy}
             />
           </div>
           {proxies.isError ? (
@@ -194,9 +194,9 @@ export function GeminiProxyPanel({
             <p role='status' className='text-sm text-muted-foreground'>
               正在读取代理列表…
             </p>
-          ) : !candidates.length ? (
+          ) : !options.length ? (
             <p className='text-sm text-muted-foreground'>
-              {seats && eligible.length
+              {seats && full
                 ? geminiSeatsFullText(seats.limit)
                 : '没有其他符合条件的 SOCKS5 / HTTP 代理（支持 IPv4 或域名，不支持 IPv6 / HTTPS）。'}
             </p>

@@ -470,7 +470,50 @@ describe('Codex 批量上号', () => {
     ).toMatchObject({ expected_proxy_id: 'px-1' })
   })
 
+  it('刷新恢复逐项选择的出口，只拦住绑定不一致的账号', async () => {
+    const saved = new Map<string, string>()
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => saved.get(key) ?? null,
+      setItem: (key: string, value: string) => saved.set(key, value),
+      removeItem: (key: string) => saved.delete(key),
+    })
+    useAuthStore.setState({ token: 'sample', user: 'operator' })
+    const panel = fakePanel()
+    await startOauthBatch(client, ['px-2', 'px-1'])
+    await settled()
+    const expected = rows().map(({ vmId, proxyId }) => ({ vmId, proxyId }))
+    expect(expected.map((r) => r.proxyId)).toEqual(['px-2', 'px-1'])
+    for (const row of expected)
+      expect(panel.slotProxy.get(row.vmId!)).toBe(row.proxyId)
+    vi.resetModules()
+    const auth = await import('@/stores/auth-store')
+    auth.useAuthStore.setState({ token: 'sample', user: 'operator' })
+    const restored = await import('./codex-batch-store')
+    panel.slotProxy.set(expected[1].vmId!, 'px-2')
+    const before = panel.calls.length
+    await restored.reconcileCodexBatch()
+    expect(restored.useCodexBatch.getState().rows).toMatchObject([
+      { ...expected[0], status: 'waiting' },
+      {
+        ...expected[1],
+        status: 'failed',
+        message: expect.stringContaining('代理不一致'),
+      },
+    ])
+    expect(
+      panel.calls
+        .slice(before)
+        .some((c) =>
+          /generate-auth-url|exchange|vms\/import|\/start$/.test(c.path)
+        )
+    ).toBe(false)
+    auth.useAuthStore.setState({ token: '', user: '' })
+    useAuthStore.setState({ token: '', user: '' })
+    vi.unstubAllGlobals()
+  })
+
   it('刷新后随机行仍能按原代理提交，不持久化文件或回调，退出即清空', async () => {
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} })
     const saved = new Map<string, string>()
     vi.stubGlobal('sessionStorage', {
       getItem: (k: string) => saved.get(k) ?? null,

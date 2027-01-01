@@ -6,7 +6,8 @@ import { proxyHealthKey } from './proxy-sort'
 export type ProxyChoice = {
   id: string
   row: VmProxySnap
-  remaining: number | null
+  description?: string
+  remaining: number | null | undefined
   reason?: string
 }
 
@@ -35,7 +36,12 @@ export function proxySummary({ row, remaining, reason }: ProxyChoice) {
     address,
     status: proxyHealthText(row),
     capacity:
-      reason || (remaining === null ? '不占名额' : `还能绑 ${remaining} 个`),
+      reason ||
+      (remaining === null
+        ? '不占名额'
+        : remaining === undefined
+          ? '名额未知'
+          : `还能绑 ${remaining} 个`),
   }
 }
 

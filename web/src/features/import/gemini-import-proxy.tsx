@@ -7,46 +7,42 @@ import { Textarea } from '@/components/ui/textarea'
 import { StatusMark } from '@/components/status-mark'
 import {
   PROXY_RANDOM,
-  type AccountProxyOption,
+  type geminiProxySelection,
 } from '@/features/proxies/account-proxy'
-import { AccountProxySelect } from '@/features/proxies/account-proxy-select'
+import { ProxySelect } from '@/features/proxies/proxy-select'
 import {
-  type GeminiProxy,
   type GeminiSeats,
   geminiSeatsFullText,
   importGeminiProxyText,
 } from './gemini-operations'
 
 export function GeminiImportProxy({
-  exits,
-  options,
-  openExits,
+  selection,
   seats,
   proxyId,
   onSelectProxy,
   pasteText,
   onPasteTextChange,
   disabled,
-  proxiesError,
+  status,
   createdId,
 }: {
-  options: AccountProxyOption[]
-  exits: GeminiProxy[]
-  openExits: GeminiProxy[]
+  selection: ReturnType<typeof geminiProxySelection>
   seats: GeminiSeats | null | undefined
   proxyId: string
   onSelectProxy: (proxyId: string) => void
   pasteText: string
   onPasteTextChange: (text: string) => void
   disabled: boolean
-  proxiesError: boolean
+  status: 'pending' | 'error' | 'success'
   createdId?: string | null
 }) {
   const client = useQueryClient()
   const [importing, setImporting] = useState(false)
   const [importError, setImportError] = useState<string | null>(null)
 
-  const selectedProxy = openExits.find((proxy) => proxy.id === proxyId) ?? null
+  const selectedProxy =
+    selection.openExits.find((proxy) => proxy.id === proxyId) ?? null
 
   async function handleImportPaste() {
     if (!pasteText.trim()) return
@@ -115,11 +111,13 @@ export function GeminiImportProxy({
         <Label htmlFor='gemini-proxy' className='text-xs text-muted-foreground'>
           从现有代理池选择（SOCKS5 / HTTP）
         </Label>
-        <AccountProxySelect
+        <ProxySelect
           id='gemini-proxy'
-          ariaLabel='选择 Gemini 出口'
-          options={options}
-          gemini
+          label='选择 Gemini 出口'
+          choices={selection.choices}
+          actions={selection.actions}
+          currentId={proxyId}
+          status={status}
           value={proxyId}
           disabled={busy}
           onChange={(value) => {
@@ -127,7 +125,7 @@ export function GeminiImportProxy({
             onSelectProxy(value)
           }}
         />
-        {seats && exits.length && !openExits.length ? (
+        {seats && selection.full ? (
           <p role='status' className='text-xs text-muted-foreground'>
             {geminiSeatsFullText(seats.limit)}
           </p>
@@ -176,7 +174,7 @@ export function GeminiImportProxy({
         </p>
       </div>
 
-      {proxiesError ? (
+      {status === 'error' ? (
         <p role='alert' className='text-xs text-destructive'>
           读取代理列表失败。
         </p>

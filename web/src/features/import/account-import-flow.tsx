@@ -56,11 +56,11 @@ import { ChoiceTiles, Segmented } from '@/components/choice-tiles'
 import { usePendingLogin } from '@/features/auth/pending-login'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import {
-  vmProxyOptions,
+  vmProxySelection,
   PROXY_RANDOM,
   resolveAccountProxy,
 } from '@/features/proxies/account-proxy'
-import { AccountProxySelect } from '@/features/proxies/account-proxy-select'
+import { ProxySelect } from '@/features/proxies/proxy-select'
 import { proxyLabel } from '@/features/proxies/proxy-sort'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
@@ -502,7 +502,7 @@ export function AccountImportFlow({
         }
       : undefined
   const pool = extractBatchProxyPool(proxiesQ.data)
-  const options = vmProxyOptions(proxies, pool.poolLimit, {
+  const selection = vmProxySelection(proxies, pool.poolLimit, {
     vmId: existing ? selectedVm?.id : undefined,
     nodeId: existing ? (selectedVm?.node_id ?? null) : state.nodeId || null,
     owner: existing ? selectedVm?.owner_user_id : null,
@@ -514,7 +514,7 @@ export function AccountImportFlow({
         throw new Error('目标槽位没有绑定代理，请先选择代理。')
       return currentProxyId
     }
-    return resolveAccountProxy(state.proxyId, options)
+    return resolveAccountProxy(state.proxyId, selection.options)
   }
 
   const startAuth = useMutation({
@@ -796,9 +796,8 @@ export function AccountImportFlow({
     return (
       <ClaudeImport
         state={state}
-        options={options}
-        loading={proxiesQ.isPending}
-        proxyError={proxiesQ.isError}
+        selection={selection}
+        status={proxiesQ.status}
         onRefresh={() => void proxiesQ.refetch()}
         patch={patch}
         link={authSession?.auth_url}
@@ -933,16 +932,30 @@ export function AccountImportFlow({
               <Label htmlFor='ai-proxy'>
                 出口代理（用于 OAuth 换票与账号绑定）
               </Label>
-              <AccountProxySelect
+              <ProxySelect
                 id='ai-proxy'
+                label='选择代理'
                 disabled={
                   startAuth.isPending ||
                   exchangeAuth.isPending ||
                   commit.isPending
                 }
-                value={state.proxyId}
-                options={options}
-                keepCurrent={existing}
+                value={state.proxyId || (existing ? '' : PROXY_RANDOM)}
+                currentId={existing ? currentProxyId : state.proxyId}
+                choices={selection.choices}
+                status={proxiesQ.status}
+                actions={
+                  existing
+                    ? [
+                        {
+                          id: '',
+                          label: '保持当前代理',
+                          reason: currentProxyId ? undefined : '当前未绑定',
+                        },
+                        ...selection.actions,
+                      ]
+                    : selection.actions
+                }
                 onChange={(v) => {
                   changeExit({
                     proxyId: v === PROXY_RANDOM && !existing ? '' : v,
