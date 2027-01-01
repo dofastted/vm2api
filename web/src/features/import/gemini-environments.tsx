@@ -86,6 +86,7 @@ import {
   resolveAccountProxy,
 } from '@/features/proxies/account-proxy'
 import { verifyProxy } from '@/features/proxies/proxy-binding'
+import { useGeminiSeatRetry } from '@/features/proxies/proxy-gemini-seats'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
 import { usersQueryOptions } from '@/features/users/queries'
 import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
@@ -2268,6 +2269,12 @@ export function GeminiEnvironments({
     ...geminiProxyOptions,
     enabled: inventory.data?.available === true,
   })
+  const retryGemini = useGeminiSeatRetry(
+    proxies,
+    isImport &&
+      inventory.data?.available === true &&
+      inventory.data.payload_state !== 'not_configured'
+  )
   const proxyPool = useMemo(
     () => proxies.data?.proxies ?? [],
     [proxies.data?.proxies]
@@ -3292,6 +3299,7 @@ export function GeminiEnvironments({
                   </div>
                 </fieldset>
                 <GeminiImportProxy
+                  onRetry={retryGemini}
                   selection={selection}
                   seats={seats}
                   proxyId={proxyId}

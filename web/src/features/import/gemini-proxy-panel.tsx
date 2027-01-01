@@ -10,6 +10,7 @@ import {
   geminiProxySelection,
   resolveAccountProxy,
 } from '@/features/proxies/account-proxy'
+import { useGeminiSeatRetry } from '@/features/proxies/proxy-gemini-seats'
 import { ProxySelect } from '@/features/proxies/proxy-select'
 import { Field } from '@/features/vm/detail-section-primitives'
 import type { GeminiEnvironment } from './gemini-environments'
@@ -46,6 +47,7 @@ export function GeminiProxyPanel({
   const [next, setNext] = useState('')
   const resource = geminiResource(environment.id)
   const proxies = useQuery({ ...geminiProxyOptions, enabled: active })
+  const retryGemini = useGeminiSeatRetry(proxies, active)
   const pool = proxies.data?.proxies ?? []
   const boundId = environment.proxy_id
   const envOwnerId = environment.owner_user_id ?? null
@@ -180,6 +182,7 @@ export function GeminiProxyPanel({
               actions={actions}
               currentId={boundId || selection}
               status={proxies.status}
+              onRetry={retryGemini}
               disabled={busy}
             />
           </div>

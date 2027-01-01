@@ -205,7 +205,8 @@ export const ProxyRow = memo(function ProxyRow({
   const dragTarget = vmById.get(dragVm)
   const vmReason =
     !local && !bindable ? proxy.eligibility?.claude?.reason : null
-  const geminiReason = local ? null : proxy.eligibility?.gemini?.reason
+  const geminiReason =
+    local || gemini === undefined ? null : proxy.eligibility?.gemini?.reason
   const error =
     proxy.last_error && !proxy.blocked_reason ? proxy.last_error : ''
   const accepts =
@@ -414,7 +415,9 @@ export const ProxyRow = memo(function ProxyRow({
             {local
               ? '不支持'
               : env?.used === null
-                ? '名额未知'
+                ? gemini === undefined
+                  ? '未安装'
+                  : '名额未知'
                 : geminiReason ||
                   (!proxyTakesGemini(proxy)
                     ? '不支持'

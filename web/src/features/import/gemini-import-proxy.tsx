@@ -25,6 +25,7 @@ export function GeminiImportProxy({
   onPasteTextChange,
   disabled,
   status,
+  onRetry,
   createdId,
 }: {
   selection: ReturnType<typeof geminiProxySelection>
@@ -35,6 +36,7 @@ export function GeminiImportProxy({
   onPasteTextChange: (text: string) => void
   disabled: boolean
   status: 'pending' | 'error' | 'success'
+  onRetry?: () => void
   createdId?: string | null
 }) {
   const client = useQueryClient()
@@ -118,6 +120,7 @@ export function GeminiImportProxy({
           actions={selection.actions}
           currentId={proxyId}
           status={status}
+          onRetry={onRetry}
           value={proxyId}
           disabled={busy}
           onChange={(value) => {

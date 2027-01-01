@@ -130,7 +130,7 @@ export function ProxyManagePanel({
     const known = [shared, google].filter((n) => n != null)
     return {
       peak: Math.max(0, ...known),
-      unknown: shared === null || google === null,
+      unknown: shared === null || (gemini !== undefined && google === null),
     }
   })
   const maxUsed = usage.reduce((n, p) => Math.max(n, p.peak), 0)

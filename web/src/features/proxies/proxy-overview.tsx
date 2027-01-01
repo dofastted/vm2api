@@ -37,6 +37,7 @@ const MAX_ROWS = 10
 
 export function ProxyOverview({
   gemini,
+  onRetryGemini,
   proxies,
   vms,
   ownerOf,
@@ -60,6 +61,7 @@ export function ProxyOverview({
   ownerOf: Map<string, VmProxySnap>
   poolLimit: number
   gemini?: GeminiSeats | null
+  onRetryGemini?: () => void
   slotsUsed: number
   slotsCap: number
   probeMin: number
@@ -137,6 +139,7 @@ export function ProxyOverview({
     [proxies, poolLimit]
   )
   const geminiSummary = useMemo(() => {
+    if (gemini === undefined) return null
     let used = 0
     let cap = 0
     let unknown = false
@@ -186,6 +189,15 @@ export function ProxyOverview({
                 )}
               </span>
             </div>
+          )}
+          {onRetryGemini && (
+            <button
+              type='button'
+              className='min-h-11 text-xs font-medium text-primary hover:underline'
+              onClick={onRetryGemini}
+            >
+              重新读取
+            </button>
           )}
           {isMobile && (
             <button

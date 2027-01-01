@@ -1,4 +1,6 @@
-import type { ProxyPoolRow } from '@/types/panel-proxy'
+import { useEffect, useState } from 'react'
+import type { UseQueryResult } from '@tanstack/react-query'
+import type { ProxyBindingInfo, ProxyPoolRow } from '@/types/panel-proxy'
 import type { VmProxySnap } from '@/types/panel-vm'
 import {
   type GeminiSeats,
@@ -75,6 +77,46 @@ export function geminiNotConfigured(status?: {
     status.payload?.state === 'not_configured' &&
     status.job?.status !== 'running'
   )
+}
+
+const retryDelays = [500, 1000, 2000]
+
+export function geminiSeatRetryDelay(
+  rows: readonly ProxyBindingInfo[] | undefined,
+  enabled: boolean,
+  attempts: number
+) {
+  if (!enabled || !rows?.some((row) => row.seats?.gemini?.used === null))
+    return false
+  return attempts < retryDelays.length ? retryDelays[attempts] : 'manual'
+}
+
+export function useGeminiSeatRetry(
+  {
+    data,
+    refetch,
+    isFetching,
+  }: Pick<
+    UseQueryResult<{ proxies?: ProxyBindingInfo[] }>,
+    'data' | 'refetch' | 'isFetching'
+  >,
+  enabled: boolean
+) {
+  const [attempts, setAttempts] = useState(0)
+  const delay = geminiSeatRetryDelay(data?.proxies, enabled, attempts)
+  if (delay === false && attempts) setAttempts(0)
+
+  useEffect(() => {
+    if (isFetching || typeof delay !== 'number') return
+    const timer = setTimeout(() => {
+      setAttempts((n) => n + 1)
+      void refetch({ cancelRefetch: false })
+    }, delay)
+    return () => clearTimeout(timer)
+  }, [delay, isFetching, refetch])
+
+  if (delay === 'manual' && !isFetching)
+    return () => void refetch({ cancelRefetch: false })
 }
 
 export function proxyInGeminiFilter(
