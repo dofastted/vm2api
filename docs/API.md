@@ -638,6 +638,8 @@ Claude Code Usage Policy `API Error`（含内核报成 400 的）不换号、不
 
 `pool_overloaded` 是 HTTP 429，总带 `retry-after`（1–60 秒）。`type` 一般为 `rate_limit_error`，原会话槽忙为 `overloaded_error`。内部原因和节点明细只写请求日志，不返回给客户端。排队时长按设置取值：内置号池为「设置 → 排队 → 最长等待」（按厂商），自定义号池为号池编辑器的「全池满载抢槽等待」。排队已满时立即返回，不入队。密钥范围、模型白名单、停用等原因导致且没有恢复时刻时不排队，直接返回。主 HTTP 入口的面板诊断请求看到原始错误；`strict_pool` 的 Google AI Plan 配置提示保持原样。续接 `previous_response_id` 的 Responses 请求只能在原 GPT 账号上继续；该账号已不可用时返回 `409 response_not_portable`，请带完整上下文重新发起。
 
+Google AI Plan 推理请求发出后，若等待响应头超时或提交给客户端前断流，且未收到上游明确的失败结果，网关返回 502 或 504，并设置 `x-should-retry: false`。请求可能已经在上游运行，请手动重试。此时网关不会换号或自动切到 CRAGGemini。建连失败或上游明确拒绝时，仍可按原配置回退。
+
 客户端断开不计 SLA、不处罚账号。
 
 ### Claude 订阅账号的外来会话检查

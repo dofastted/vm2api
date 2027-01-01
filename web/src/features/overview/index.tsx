@@ -11,6 +11,7 @@ import {
   Server,
   ShieldCheck,
 } from 'lucide-react'
+import { api } from '@/lib/api'
 import { fmtNum } from '@/lib/format'
 import { poolQuota } from '@/lib/pool-quota'
 import {
@@ -44,7 +45,7 @@ import { TrafficOps } from '@/features/overview/traffic-ops'
 import { geminiSlot } from '@/features/vm/gemini-slot'
 
 type AlertTone = 'caution' | 'warn' | 'bad'
-type AlertTarget = '/import' | '/logs' | '/vm'
+type AlertTarget = '/keys' | '/import' | '/logs' | '/vm'
 
 const EMPTY_VMS: Vm[] = []
 const kpiSub = (text: React.ReactNode) => (
@@ -64,6 +65,18 @@ export function OverviewPage() {
   const dash = useQuery(dashboardQueryOptions())
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
+  const reconciliation = useQuery({
+    queryKey: ['panel', 'quota-reconciliation', 'summary'],
+    queryFn: ({ signal }) =>
+      api<{ pending: number }>('/api/panel/quota-reconciliation?summary=true', {
+        signal,
+      }),
+    enabled: isAdmin,
+    refetchInterval: 60000,
+    retry: false,
+    gcTime: 0,
+    meta: { silent: true },
+  })
   const gemini = useQuery({
     ...geminiInventoryOptions(),
     enabled: isAdmin,
@@ -119,6 +132,12 @@ export function OverviewPage() {
     to: AlertTarget
     tone: AlertTone
   }[] = []
+  if (isAdmin && reconciliation.data?.pending)
+    alerts.push({
+      t: `请求次数待核对 ${reconciliation.data.pending} 条`,
+      to: '/keys',
+      tone: 'warn',
+    })
   if (available === 0 && withToken)
     alerts.push({ t: '无可用账号', to: '/import', tone: 'bad' })
   if (vms.length > 0 && withToken === 0)

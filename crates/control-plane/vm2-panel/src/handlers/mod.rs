@@ -19,6 +19,7 @@ pub mod plugins;
 pub mod pricing;
 pub mod proxies;
 pub mod proxy_view;
+mod quota_reconciliation;
 pub mod release;
 pub mod remediation;
 pub mod request_logs;
@@ -75,6 +76,7 @@ pub fn registry() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     out.extend(tickets::handlers());
     out.extend(users::handlers());
     out.extend(keys::handlers());
+    out.extend(quota_reconciliation::handlers());
     out.extend(integration::handlers());
     out.extend(onboarding::handlers());
     out.extend(ws::handlers());

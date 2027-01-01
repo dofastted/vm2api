@@ -520,6 +520,7 @@ impl FailoverRunner {
         hop_request_id: &mut Option<String>,
         codex_http_fallback: &mut super::codex_ws_fallback::CodexHttpFallback,
         gemini_turn_meta: &mut crate::craggemini_client::GeminiTurnDispatchMeta,
+        google_submission: &mut crate::google_ai_plan::GoogleAiPlanSubmission,
         ctx: &UnifiedRequestContext,
         inbound: &ParsedInbound,
         draft: &AttemptDraft,
@@ -1681,6 +1682,7 @@ impl FailoverRunner {
                         Some(Duration::from_millis(
                             gap_cfg.effective_stream_idle_timeout_ms(routing_raw),
                         )),
+                        google_submission,
                     )
                     .await?;
                 let dec = GoogleInteractionsUpstreamEventDecoder::new(upstream_model.clone())

@@ -3,10 +3,11 @@ use super::{
 };
 use crate::PgPool;
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::{Instant, timeout_at};
 
 // Negative hint only; never grant a quota unit from Redis.
@@ -19,19 +20,100 @@ pub(super) use batch::Lane;
 use batch::{Admission, Peer};
 use intent::Checkout;
 
-#[derive(Default)]
-pub(super) struct ReservationLanes(
-    parking_lot::Mutex<std::collections::HashMap<String, std::sync::Weak<Lane>>>,
-    Arc<tokio::sync::Mutex<()>>,
-);
+const WAIT_BUDGET: Duration = Duration::from_secs(12);
+const WAIT_LIMIT: usize = 512;
+
+async fn try_budget_lock(
+    tx: &deadpool_postgres::Transaction<'_>,
+    key: &str,
+) -> Result<bool, StoreError> {
+    let acquired: bool = tx.query_one(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('vm2api:request_budget:'||$1::text,0))",
+        &[&key],
+    ).await.map_err(db_error)?.get(0);
+    if !acquired {
+        return Ok(false);
+    }
+    let row = tx
+        .query_opt(
+            "SELECT 1 FROM api_keys WHERE id=$1 FOR KEY SHARE NOWAIT",
+            &[&key],
+        )
+        .await;
+    match row {
+        Ok(_) => Ok(true),
+        Err(err) if err.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) => {
+            Ok(false)
+        }
+        Err(err) => Err(db_error(err)),
+    }
+}
+
+struct WaitLimits {
+    requests: Semaphore,
+    writers: OnceLock<Arc<Semaphore>>,
+}
+
+impl WaitLimits {
+    async fn writer(&self, pool: &PgPool) -> Result<OwnedSemaphorePermit, StoreError> {
+        self.writers
+            .get_or_init(|| Arc::new(Semaphore::new((pool.status().max_size / 2).max(1))))
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(db_error)
+    }
+}
+
+pub(super) struct ReservationLanes {
+    lanes: parking_lot::Mutex<std::collections::HashMap<String, std::sync::Weak<Lane>>>,
+    resident: Arc<tokio::sync::Mutex<()>>,
+    wait: Option<WaitLimits>,
+}
+
+impl Default for ReservationLanes {
+    fn default() -> Self {
+        Self::new(std::env::var("VM2API_QUOTA_WAIT").as_deref() == Ok("1"))
+    }
+}
 
 impl ReservationLanes {
+    pub(super) fn new(enabled: bool) -> Self {
+        Self {
+            lanes: Default::default(),
+            resident: Arc::default(),
+            wait: enabled.then(|| WaitLimits {
+                requests: Semaphore::new(WAIT_LIMIT),
+                writers: OnceLock::new(),
+            }),
+        }
+    }
+
+    async fn bounded<T>(
+        &self,
+        reservation: impl Future<Output = Result<T, StoreError>>,
+    ) -> Result<T, StoreError> {
+        let Some(limits) = &self.wait else {
+            return reservation.await;
+        };
+        let _slot = limits
+            .requests
+            .try_acquire()
+            .map_err(|_| db_error("quota wait queue full"))?;
+        let deadline = Instant::now() + WAIT_BUDGET;
+        let result = timeout_at(deadline, reservation).await;
+        if Instant::now() >= deadline {
+            return Err(db_error("quota reservation budget expired"));
+        }
+        result.map_err(db_error)?
+    }
+
     pub(super) fn resident_seat(&self) -> Arc<tokio::sync::Mutex<()>> {
-        self.1.clone()
+        self.resident.clone()
     }
 
     pub(super) fn lane(&self, key: &str) -> Option<Arc<Lane>> {
-        let mut lanes = self.0.lock();
+        let mut lanes = self.lanes.lock();
         if let Some(active) = lanes.get(key).and_then(std::sync::Weak::upgrade) {
             return Some(active);
         }
@@ -41,7 +123,7 @@ impl ReservationLanes {
                 return None;
             }
         }
-        let lane = Arc::new(Lane::new());
+        let lane = Arc::new(Lane::new(self.wait.is_some()));
         lanes.insert(key.to_owned(), Arc::downgrade(&lane));
         Some(lane)
     }
@@ -245,15 +327,31 @@ impl GatewayAuthStore {
     ) -> Result<Option<(Self, Checkout)>, StoreError> {
         let live = Arc::new(());
         let result = self
-            .prepare(
-                key_id,
-                request_id,
-                hint_clear,
-                Some(intent::Registration {
-                    scheduler: scheduler.to_owned(),
-                    live: Arc::downgrade(&live),
-                }),
-            )
+            .reservation_lanes
+            .bounded(async {
+                let mut prepared = self
+                    .prepare(
+                        key_id,
+                        request_id,
+                        hint_clear,
+                        Some(intent::Registration {
+                            scheduler: scheduler.to_owned(),
+                            live: Arc::downgrade(&live),
+                        }),
+                    )
+                    .await?;
+                if self.reservation_lanes.wait.is_some()
+                    && let Some((
+                        store,
+                        Checkout::Recorded(id, outcome @ intent::Outcome::Uncertain),
+                    )) = &mut prepared
+                    && id == scheduler
+                {
+                    drop(store.confirm_request_commit(Some(scheduler)).await?);
+                    *outcome = intent::Outcome::Armed;
+                }
+                Ok(prepared)
+            })
             .await;
         drop(live);
         result
@@ -289,6 +387,10 @@ impl GatewayAuthStore {
         let deadline =
             queued_at + batch::LOCAL_WAIT.saturating_add(timeouts.wait.unwrap_or_default());
         let lane = self.reservation_lanes.lane(key_id);
+        let limits = &self.reservation_lanes.wait;
+        if limits.is_some() && lane.is_none() {
+            return Err(db_error("quota wait lanes full"));
+        }
         let turn = if let Some(lane) = &lane {
             match lane.enter(request_id, deadline, &mut registration).await? {
                 Admission::Write(turn) => Some(turn),
@@ -308,6 +410,14 @@ impl GatewayAuthStore {
             None
         };
         let queued = queued_at.elapsed();
+        let writer = if let Some(limits) = limits {
+            if queued >= batch::SLOW_QUEUE {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            Some(limits.writer(pool).await?)
+        } else {
+            None
+        };
         // Tokio can poll a ready semaphore past timeout; recheck deadline before entering pool.
         if let Some(wait) = timeouts.wait {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -347,6 +457,12 @@ impl GatewayAuthStore {
         let scoped = self.clone_handle();
         let key = key_id.to_owned();
         let request = request_id.to_owned();
+        let (wait, _live) = writer
+            .map(|permit| {
+                let (cancel, live) = oneshot::channel();
+                ((permit, cancel), live)
+            })
+            .unzip();
         let result = tokio::spawn(async move {
             let mut next = None;
             let result = scoped
@@ -359,6 +475,7 @@ impl GatewayAuthStore {
                     lane.clone(),
                     donated,
                     registration,
+                    wait,
                     &mut next,
                 )
                 .await;
@@ -450,6 +567,7 @@ impl GatewayAuthStore {
                     Some(lane.clone()),
                     donated,
                     peer.registration,
+                    None,
                     &mut next,
                 )
                 .await;
@@ -488,20 +606,70 @@ impl GatewayAuthStore {
         lane: Option<Arc<Lane>>,
         donated: bool,
         registration: Option<intent::Registration>,
+        mut wait: Option<(OwnedSemaphorePermit, oneshot::Sender<()>)>,
         next: &mut Option<(batch::Writer, deadpool_postgres::Client)>,
     ) -> Result<Option<(Self, Checkout)>, StoreError> {
-        let tx = db.transaction().await.map_err(db_error)?;
-        let setup = tx.batch_execute(
+        let mut backoff_ms = 25;
+        let (tx, writer) = loop {
+            let Some((permit, mut cancel)) = wait.take() else {
+                break (db.transaction().await.map_err(db_error)?, None);
+            };
+            let tx = db
+                .build_transaction()
+                .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+                .start()
+                .await
+                .map_err(db_error)?;
+            let acquired = tokio::select! {
+                biased;
+                _ = cancel.closed() => None,
+                locked = try_budget_lock(&tx, &key) => Some(locked?),
+            };
+            match acquired {
+                Some(true) => break (tx, Some(permit)),
+                Some(false) => tx.rollback().await.map_err(db_error)?,
+                None => {
+                    drop(tx);
+                    crate::db::abandon(db);
+                    return Err(db_error("quota wait cancelled"));
+                }
+            }
+            drop(db);
+            let writers = Arc::clone(permit.semaphore());
+            drop(permit);
+            let delay = backoff_ms + u64::from(uuid::Uuid::new_v4().as_bytes()[0]) % backoff_ms;
+            backoff_ms = (backoff_ms * 2).min(250);
+            let (permit, client) = tokio::select! {
+                biased;
+                _ = cancel.closed() => return Err(db_error("quota wait cancelled")),
+                result = async {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    let permit = writers.acquire_owned().await.map_err(db_error)?;
+                    let db = self.db.pool().get().await.map_err(db_error)?;
+                    Ok::<_, StoreError>((permit, db))
+                } => result?,
+            };
+            wait = Some((permit, cancel));
+            db = client;
+        };
+        let setup = tx.batch_execute(if writer.is_some() {
+            "SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='2s'; SET LOCAL statement_timeout='3s'"
+        } else {
             "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
              SET LOCAL synchronous_commit=on;
              SET LOCAL lock_timeout='2s';
-             SET LOCAL statement_timeout='3s'",
-        );
+             SET LOCAL statement_timeout='3s'"
+        });
         let reserve = async {
             // Prepare all statements first so a cached INSERT cannot overtake a cold lock query.
-            let fence = tx.prepare_cached(
-                "SELECT pg_advisory_xact_lock(hashtextextended('vm2api:request_budget:'||$1::text,0))",
-            );
+            let fence = async {
+                if writer.is_some() {
+                    return Ok(None);
+                }
+                tx.prepare_cached(
+                    "SELECT pg_advisory_xact_lock(hashtextextended('vm2api:request_budget:'||$1::text,0))",
+                ).await.map(Some)
+            };
             let lock = tx.prepare_cached(
                 "SELECT 1 FROM (VALUES ('standard'::text)) AS legacy(key_mode)
                  WHERE EXISTS (
@@ -547,11 +715,16 @@ impl GatewayAuthStore {
             };
             let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
                 &[&ops, &key, &requests, &self.instance_id];
-            let fenced: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&key];
+            let fenced = async {
+                if let Some(fence) = fence {
+                    tx.query_one(&fence, &[&key]).await?;
+                }
+                Ok(())
+            };
             // Never await the fence alone or INSERT would take its snapshot before the row lock.
             let (_, found, written) = tokio::try_join!(
                 biased;
-                tx.query_one(&fence, fenced),
+                fenced,
                 locked,
                 tx.execute(&insert, params)
             )?;
@@ -572,7 +745,8 @@ impl GatewayAuthStore {
         }
         let committed = tx.commit().await;
         let mut continuation = turn.filter(|_| {
-            committed.is_ok()
+            writer.is_none()
+                && committed.is_ok()
                 && written == requests.len() as u64
                 && registration.is_some()
                 && lane.as_ref().is_some_and(|l| l.has_waiters())

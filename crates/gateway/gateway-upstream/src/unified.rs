@@ -141,6 +141,9 @@ use crate::failover::{
     acquired_with_session_pin, build_session_home_slot_busy_payload, emit_sideband_observability,
     extract_rejected_betas_from_error_body, fable_cooldown_scope, is_zero_execution_slot_busy,
 };
+use crate::google_ai_plan::{
+    GOOGLE_AI_PLAN_UNCERTAIN, GOOGLE_AI_PLAN_UNCERTAIN_MESSAGE, GoogleAiPlanSubmission,
+};
 use crate::lease_guard::LeaseGuard;
 use crate::log_fields::{
     api_key_kind_for_log, compute_model_mismatch, extract_device_id_from_body,
@@ -535,6 +538,16 @@ use gateway_proto::convert::{
 };
 
 pub use crate::craggemini_client::GEMINI_FIRST_BYTE_TIMEOUT_CODE;
+
+fn google_plan_uncertain_error(status: u16) -> CanonicalStreamError {
+    CanonicalStreamError {
+        code: CompactString::const_new(GOOGLE_AI_PLAN_UNCERTAIN),
+        message: GOOGLE_AI_PLAN_UNCERTAIN_MESSAGE.to_owned(),
+        status: if status == 504 { 504 } else { 502 },
+        retryable: false,
+        is_context_length_exceeded: false,
+    }
+}
 
 /// Honors the documented `x-kin-queue: off` header (PROTOCOL.md) by skipping the
 /// pool-wide wait queue and home busy-wait. Same-session FIFO serialization is
@@ -2572,12 +2585,14 @@ impl FailoverRunner {
                 // the debug poll frame shared by all unified request paths.
                 let mut gemini_turn_meta =
                     crate::craggemini_client::GeminiTurnDispatchMeta::default();
+                let mut google_submission = GoogleAiPlanSubmission::default();
                 let dispatched = match tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
                     Box::pin(self.dispatch_built_attempt_with_sub_key(
                         &mut diagnostics.hop_request_id,
                         &mut codex_http_fallback,
                         &mut gemini_turn_meta,
+                        &mut google_submission,
                         &ctx,
                         &parsed_inbound,
                         &draft,
@@ -3143,9 +3158,12 @@ impl FailoverRunner {
                                     continue;
                                 }
                             }
+                            let google_uncertain =
+                                google_submission == GoogleAiPlanSubmission::InFlight;
                             let before_deadline = Instant::now() < deadline;
                             if before_deadline
                                 && target_channel == TargetChannel::GoogleAiPlan
+                                && !google_uncertain
                                 && allow_fallback_to_crag
                                 && !auto_fallback_to_crag_used
                             {
@@ -3209,19 +3227,23 @@ impl FailoverRunner {
                             };
                             let pending = PendingAttemptFailure {
                                 scheduler_signature: None,
-                                canonical: CanonicalStreamError {
-                                    code,
-                                    message: err_msg,
-                                    status,
-                                    retryable: true,
-                                    is_context_length_exceeded: false,
+                                canonical: if google_uncertain {
+                                    google_plan_uncertain_error(status)
+                                } else {
+                                    CanonicalStreamError {
+                                        code,
+                                        message: err_msg,
+                                        status,
+                                        retryable: true,
+                                        is_context_length_exceeded: false,
+                                    }
                                 },
                                 error_class,
                                 retry_after_sec: None,
                                 client_retry_after_sec: None,
                                 quota_headers: None,
                                 cooldown_scope: None,
-                                retry_same_account: true,
+                                retry_same_account: !google_uncertain,
                                 wording_only_ban: false,
                                 upstream_reason: None,
                                 action_url: None,
@@ -5539,7 +5561,11 @@ impl FailoverRunner {
                                 );
                                 continue;
                             }
-                            if target_channel == TargetChannel::GoogleAiPlan
+                            let err = if target_channel == TargetChannel::GoogleAiPlan
+                                && !matches!(&decoder, AnyUpstreamDecoder::GoogleInteractions(d) if d.received_terminal_error())
+                            {
+                                google_plan_uncertain_error(err.status)
+                            } else if target_channel == TargetChannel::GoogleAiPlan
                                 && allow_fallback_to_crag
                                 && !auto_fallback_to_crag_used
                                 && !err.is_context_length_exceeded
@@ -5553,7 +5579,9 @@ impl FailoverRunner {
                                 auto_fallback_to_crag_used = true;
                                 target_channel = TargetChannel::GeminiCrag;
                                 continue;
-                            }
+                            } else {
+                                err
+                            };
                             if !panel_diagnostics
                                 && target_channel == TargetChannel::GeminiCrag
                                 && risk_platform.is_some()
@@ -6732,7 +6760,11 @@ impl FailoverRunner {
                                 );
                                 continue;
                             }
-                            if target_channel == TargetChannel::GoogleAiPlan
+                            let err = if target_channel == TargetChannel::GoogleAiPlan
+                                && !matches!(&decoder, AnyUpstreamDecoder::GoogleInteractions(d) if d.received_terminal_error())
+                            {
+                                google_plan_uncertain_error(err.status)
+                            } else if target_channel == TargetChannel::GoogleAiPlan
                                 && allow_fallback_to_crag
                                 && !auto_fallback_to_crag_used
                                 && !err.is_context_length_exceeded
@@ -6746,7 +6778,9 @@ impl FailoverRunner {
                                 auto_fallback_to_crag_used = true;
                                 target_channel = TargetChannel::GeminiCrag;
                                 continue;
-                            }
+                            } else {
+                                err
+                            };
                             if !panel_diagnostics
                                 && target_channel == TargetChannel::GeminiCrag
                                 && risk_platform.is_some()

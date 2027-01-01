@@ -1772,3 +1772,53 @@ async fn pool_mortality_accepts_overview_or_analytics_read_and_denies_other_scop
 
     cleanup.await;
 }
+
+#[tokio::test]
+async fn path_parameters_cannot_leave_the_scoped_panel_route() {
+    let Some(url) = test_pg_url() else { return };
+    let (store, _pool, cleanup) = dispatch_store(&url, "canonpath").await;
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let state = PanelStateBuilder::new(
+        vm2_panel::config::PanelConfig::from_env(PanelEnv::from_process()),
+        Arc::new(MemorySettings::new()),
+        Arc::new(MemoryUsers::new()),
+        Arc::new(MemorySessions::new()),
+    )
+    .data(PanelData::new(store.clone(), Arc::new(NoSlots)))
+    .build();
+    let panel = vm2_panel::app::panel_app_with(state, Vec::new(), move |_| {
+        Router::new().fallback(move |req: Request<Body>| {
+            let sink = Arc::clone(&sink);
+            async move {
+                sink.lock().push(req.uri().path().to_owned());
+                axum::Json(json!({ "ok": true, "data": {} }))
+            }
+        })
+    });
+    let rt = runtime(store.clone(), panel);
+    set_scopes(&store, &["vms:read", "vms:write"]).await;
+
+    let mut reached = Vec::new();
+    for (method, path) in [
+        ("GET", r"vms/..\api-keys"),
+        ("GET", r"pools/..\users"),
+        ("PATCH", r"pools/..\users\u1"),
+        ("DELETE", r"vms/..\api-keys\k1"),
+        ("GET", "vms/%2e%2e"),
+        ("GET", "gemini/environments/%2E%2e/stats"),
+    ] {
+        let (status, _) = send(&rt, method, path, json!({})).await;
+        reached.push((method, path, status.as_u16(), seen.lock().split_off(0)));
+    }
+    let escaped: Vec<_> = reached
+        .iter()
+        .filter(|(_, _, status, paths)| *status != 404 || !paths.is_empty())
+        .collect();
+    assert!(escaped.is_empty(), "{escaped:#?}");
+
+    let (status, _) = send(&rt, "GET", "vms/vm-1", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(seen.lock().split_off(0), ["/api/panel/vms/vm-1"]);
+    cleanup.await;
+}

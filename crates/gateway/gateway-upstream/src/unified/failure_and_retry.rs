@@ -1708,6 +1708,11 @@ pub(super) fn render_pending_terminal_response(
             &pending.canonical,
         ));
     }
+    if pending.canonical.code == crate::google_ai_plan::GOOGLE_AI_PLAN_UNCERTAIN
+        && !pending.canonical.retryable
+    {
+        return with_no_retry_header(write_error_as(inbound_proto, &pending.canonical));
+    }
     if is_pinned_diagnostic {
         let mut rendered = write_error_as(inbound_proto, &pending.canonical);
         if inbound_proto == WireProtocol::Gemini {
