@@ -665,6 +665,7 @@ impl CodexOAuthBuilder {
                 sanitize_native_codex_input_items(
                     items,
                     ctx,
+                    resolved_model,
                     switched_or_purified,
                     self.unfit_cache.as_deref(),
                     target_scope,
@@ -721,6 +722,8 @@ impl CodexOAuthBuilder {
                     obj.remove("include");
                 }
             }
+        } else {
+            normalize_native_codex_minimal(&mut obj, resolved_model);
         }
 
         obj.insert("store".to_owned(), Value::Bool(false));
@@ -1146,13 +1149,47 @@ pub fn mark_unsatisfiable_tools_for_draft(
 }
 
 pub fn normalize_codex_reasoning_effort(raw: Option<&str>) -> Option<&'static str> {
+    normalize_codex_reasoning_effort_for_model(raw, "")
+}
+
+fn codex_minimum_effort(model: &str) -> &'static str {
+    let slug = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    match slug.as_str() {
+        "gpt-5"
+        | "gpt-5-mini"
+        | "gpt-5-nano"
+        | "gpt-5-2025-08-07"
+        | "gpt-5-mini-2025-08-07"
+        | "gpt-5-nano-2025-08-07"
+        | "codex-mini-latest" => "minimal",
+        "gpt-5-codex-mini" | "gpt-5.1-codex-mini" => "medium",
+        _ => "low",
+    }
+}
+
+fn normalize_native_codex_minimal(obj: &mut Map<String, Value>, model: &str) {
+    if let Some(Value::String(effort)) = obj.get_mut("reasoning").and_then(|r| r.get_mut("effort"))
+        && effort.trim().eq_ignore_ascii_case("minimal")
+    {
+        *effort = codex_minimum_effort(model).to_owned();
+    }
+}
+
+fn normalize_codex_reasoning_effort_for_model(
+    raw: Option<&str>,
+    model: &str,
+) -> Option<&'static str> {
     let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Some(DEFAULT_CODEX_REASONING_EFFORT);
     };
     let lower = val.to_ascii_lowercase();
     match lower.as_str() {
         "none" | "off" => None,
-        "minimal" => Some("minimal"),
+        "minimal" => Some(codex_minimum_effort(model)),
         "low" => Some("low"),
         "medium" => Some("medium"),
         "high" => Some("high"),
@@ -2162,6 +2199,7 @@ fn strip_foreign_sealed_content(item: &mut Value, account: &str, foreign_history
 fn sanitize_native_codex_input_items(
     items: &mut Vec<Value>,
     ctx: &SlotContext,
+    resolved_model: &str,
     switched_or_purified: bool,
     unfit_cache: Option<&UnfitFeatureCache>,
     target_scope: &str,
@@ -2200,6 +2238,7 @@ fn sanitize_native_codex_input_items(
             obj.insert("role".to_owned(), Value::String("developer".to_owned()));
         }
         match obj.get("type").and_then(Value::as_str) {
+            Some("configuration_update") => normalize_native_codex_minimal(obj, resolved_model),
             Some("reasoning") => {
                 if let Some(enc) = obj
                     .get("encrypted_content")
@@ -2771,7 +2810,7 @@ fn build_codex_reasoning(
         })
         .or_else(|| extra.get("reasoning_effort").and_then(Value::as_str));
 
-    let effort = normalize_codex_reasoning_effort(raw_effort)?;
+    let effort = normalize_codex_reasoning_effort_for_model(raw_effort, model)?;
 
     let mut obj = extra
         .get("reasoning")
