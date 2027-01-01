@@ -1025,7 +1025,9 @@ pub const DEFAULT_COMPUTER_OS: &str = "linux";
 
 pub fn normalize_computer_os(raw: Option<&str>) -> Option<&'static str> {
     match js_lower(js_trim(raw?)).as_str() {
-        "linux" => Some("linux"),
+        "macos" | "darwin" => Some("macos"),
+        "linux" | "auto" => Some("linux"),
+        "windows" | "win32" => Some("windows"),
         _ => None,
     }
 }
@@ -1378,15 +1380,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vm_config_default_computer_os_coerces_legacy_values_to_linux() {
+    fn vm_config_default_computer_os_normalizes_aliases_and_falls_back_to_linux() {
         let pick = |raw: Value| normalize_vm_config(Some(&raw))["default_computer_os"].clone();
         assert_eq!(normalize_vm_config(None)["default_computer_os"], "linux");
         assert_eq!(pick(json!({})), "linux");
-        assert_eq!(pick(json!({"default_computer_os": "darwin"})), "linux");
-        assert_eq!(pick(json!({"default_computer_os": "macos"})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": "darwin"})), "macos");
+        assert_eq!(pick(json!({"default_computer_os": "macos"})), "macos");
         assert_eq!(pick(json!({"default_computer_os": " Linux "})), "linux");
-        assert_eq!(pick(json!({"default_computer_os": "win32"})), "linux");
-        assert_eq!(pick(json!({"default_computer_os": "windows"})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": "win32"})), "windows");
+        assert_eq!(pick(json!({"default_computer_os": "windows"})), "windows");
         assert_eq!(pick(json!({"default_computer_os": "auto"})), "linux");
         assert_eq!(pick(json!({"default_computer_os": "beos"})), "linux");
         assert_eq!(pick(json!({"default_computer_os": 3})), "linux");

@@ -766,6 +766,8 @@ pub fn create_unified_computer_identity(
                 .map_or_else(|| "docker".into(), JsValue::to_js_string),
             os: platform.clone(),
             os_family: None,
+            arch: None,
+            algorithm: None,
             tz: geo_tz.clone(),
             locale: posix_locale.clone(),
             theme: String::new(),

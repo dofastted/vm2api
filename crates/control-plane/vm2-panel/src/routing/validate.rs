@@ -1738,7 +1738,10 @@ pub fn vm_config(patch: Js<'_>) -> Result<(), String> {
         )
         .is_none()
     {
-        return inv("default_computer_os", "仅支持 linux");
+        return inv(
+            "default_computer_os",
+            "必须是 macos、linux、windows 或 auto",
+        );
     }
     if p.contains_key("allow_tcg") && !is_bool(p.get("allow_tcg")) {
         return inv("allow_tcg", "必须是布尔值");

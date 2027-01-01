@@ -549,7 +549,14 @@ pub fn build_recreated_vm_record(
             Some(mp) => ids.project_profile(mp, &base),
             None => base,
         };
-        projected.remove("macos_persona");
+        let kept_is_darwin = kept_mp
+            .as_ref()
+            .and_then(|mp| mp.get("os_family"))
+            .and_then(JsValue::as_str)
+            == Some("darwin");
+        if !kept_is_darwin {
+            projected.remove("macos_persona");
+        }
         if let Some(g) = prev_fp.get("guest_machine_id").filter(|v| v.truthy()) {
             projected.set("guest_machine_id", g.clone());
         }
@@ -619,6 +626,8 @@ pub fn build_recreated_vm_record(
         "computer_spec_id",
         "computer_db_id",
         "computer_spec_snapshot",
+        "computer_arch",
+        "target_computer_arch",
         "node_id",
         "owner_user_id",
         "origin",
@@ -1029,9 +1038,13 @@ impl SlotLifecycle {
                         .map_err(|e| StepError::new(500, "reset_copy_failed", &e.to_string()))?;
                 }
                 strip_credential_email(&slot_dir.join("cli-home"));
-                crate::identity::computer::scrub_retired_persona_files(
-                    &slot_dir.join("kvm").join("fingerprint"),
-                );
+                if crate::identity::computer::slot_computer_os(&JsValue::Object(prev.clone()), None)
+                    != "macos"
+                {
+                    crate::identity::computer::scrub_retired_persona_files(
+                        &slot_dir.join("kvm").join("fingerprint"),
+                    );
+                }
             }
         }
         let prev_val = JsValue::Object(prev.clone());
@@ -1954,9 +1967,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(done.status, 200);
-        assert!(!fp_dir.join("macos_persona.json").exists());
-        assert!(!fp_dir.join("SystemVersion.plist").exists());
-        assert!(!fp_dir.join("persona").exists());
+        // macOS slot preserves its macOS persona files and darwin os_family across reset_keep.
+        assert!(fp_dir.join("macos_persona.json").exists());
+        assert!(fp_dir.join("SystemVersion.plist").exists());
+        assert!(fp_dir.join("persona").exists());
         assert!(fp_dir.join("identity.json").is_file());
         assert!(fp_dir.join("qemu-smbios.args").is_file());
         assert!(
@@ -1967,14 +1981,38 @@ mod tests {
         let rec = store.read(id).unwrap().expect("record kept");
         assert_eq!(
             rec.get("computer_os").and_then(JsValue::as_str),
-            Some("linux")
+            Some("macos")
         );
         let mp = rec.get("machine_profile").unwrap();
-        assert_eq!(mp.get("os_family").and_then(JsValue::as_str), Some("linux"));
+        assert_eq!(
+            mp.get("os_family").and_then(JsValue::as_str),
+            Some("darwin")
+        );
         assert_eq!(
             mp.get("device_id").and_then(JsValue::as_str),
             Some("dev-keep-123")
         );
+
+        // Switching to a Linux slot scrubs leftover macOS persona artifacts.
+        let mut linux_prev = running_slot_record(id);
+        linux_prev.set("computer_os", "linux");
+        linux_prev.set(
+            "machine_profile",
+            JsObject::new()
+                .with("os_family", "linux")
+                .with("device_id", "dev-keep-linux")
+                .with("machine_id", "0123456789abcdef0123456789abcdef")
+                .with("cwd_seed", "seed-cwd-linux"),
+        );
+        store.write(id, &linux_prev).unwrap();
+        let done2 = lc
+            .reset_route(id, super::super::ResetMode::Keep, "op")
+            .await
+            .unwrap();
+        assert_eq!(done2.status, 200);
+        assert!(!fp_dir.join("macos_persona.json").exists());
+        assert!(!fp_dir.join("SystemVersion.plist").exists());
+        assert!(!fp_dir.join("persona").exists());
         assert_eq!(
             mp.get("machine_id").and_then(JsValue::as_str),
             Some("0123456789abcdef0123456789abcdef")
