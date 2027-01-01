@@ -10,7 +10,7 @@ use crate::state::PanelState;
 use axum::Extension;
 use axum::body::Body;
 use axum::extract::State;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -130,10 +130,62 @@ pub(super) fn may_bind_seat(state: &PanelState, auth: &AuthContext, meta: &Reque
 }
 
 pub async fn start(
+    state: State<PanelState>,
+    meta: Extension<RequestMeta>,
+    auth: Extension<AuthContext>,
+) -> Response {
+    start_request(state, meta, auth, Body::empty()).await
+}
+
+pub(super) async fn start_bound(
+    lc: &Arc<SlotLifecycle>,
+    id: &str,
+    cmd: SlotCmd,
+    expected: Option<String>,
+) -> vm2_slot::lifecycle::CmdResult {
+    let Some(expected) = expected else {
+        return lc.execute(id, cmd).await;
+    };
+    let slot = lc.clone();
+    let vm_id = id.to_owned();
+    lc.exec
+        .run(id, move || async move {
+            let record = slot
+                .deps
+                .store
+                .read(&vm_id)
+                .map_err(|_| StepError::new(500, "vm_read_failed", "读取槽位记录失败"))?
+                .ok_or_else(|| StepError::new(404, "vm_not_found", "槽位不存在"))?;
+            if vm2_slot::exit::bound_proxy_id(&JsValue::Object(record)).as_deref()
+                != Some(&expected)
+            {
+                return Err(StepError::new(
+                    409,
+                    "proxy_mismatch",
+                    "代理与登录时不一致，已停止开机，请核对槽位绑定",
+                ));
+            }
+            slot.run(&vm_id, cmd).await
+        })
+        .await
+        .unwrap_or_else(|e| Err(StepError::new(409, "slot_job_failed", &e.to_string())))
+}
+
+pub async fn start_request(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
     Extension(auth): Extension<AuthContext>,
+    body: Body,
 ) -> Response {
+    let body = match crate::body::read_json_body(body, 8192).await {
+        Ok(body) => body,
+        Err(e) => return e.into_response(),
+    };
+    let expected = match body.get("expected_proxy_id") {
+        Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+        Some(_) => return message_fail(400, "expected_proxy_id must be a non-empty string"),
+        None => None,
+    };
     let Some((svc, lc)) = lifecycle_of(&state) else {
         return if service(&state).is_none() {
             unavailable()
@@ -147,7 +199,7 @@ pub async fn start(
         bind_subscription: may_bind_seat(&state, &auth, &meta),
         actor: actor_of(&auth),
     };
-    match lc.execute(&id, cmd).await {
+    match start_bound(&lc, &id, cmd, expected).await {
         Err(e) => step_fail(&e),
         Ok(done) => {
             let vm = done.vm.as_ref().map(obj_value).unwrap_or(Value::Null);

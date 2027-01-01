@@ -42,7 +42,7 @@ fn or_null(body: &Value, k: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn user_misses(auth: &AuthContext, vm: Option<&Value>) -> bool {
+pub(super) fn user_misses(auth: &AuthContext, vm: Option<&Value>) -> bool {
     let ident = auth.identity();
     if ident.role != PanelRole::User {
         return false;
@@ -327,8 +327,12 @@ pub async fn import(
                 "OPENAI_API_KEY 客户端配置不是 OAuth 账号。请导入 auth.json / AT / RT。",
             );
         }
+        let pinned = body.get("expected_proxy_id").is_some();
+        if pinned && !super::authlink::codex_proxy_matches(&cx, &existing, &body) {
+            return super::authlink::proxy_mismatch();
+        }
         let proxy_res = cx.rt.require_slot_proxy(&existing, &body);
-        if codex_payload_needs_rt_exchange(&body) {
+        if pinned || codex_payload_needs_rt_exchange(&body) {
             if let Err(r) = &proxy_res {
                 let code = r.reason.as_deref().unwrap_or("proxy_required");
                 return err(r.status, code, &r.message);

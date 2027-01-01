@@ -200,7 +200,11 @@ fn callback(state: &str, client_id: &str) -> String {
 impl Fixture {
     async fn generate(&self, vm_id: &str) -> Result<Value, CodexCredError> {
         let body = json!({ "flavor": "siwc" });
-        self.rt.codex_generate_auth_url(vm_id, "", &body).await
+        let proxy = self
+            .rt
+            .require_slot_proxy(&self.vm(vm_id), &body)
+            .map_err(|e| CodexCredError::new(e.status, "proxy_required", e.message))?;
+        self.rt.codex_generate_auth_url(vm_id, &proxy, &body).await
     }
 
     async fn exchange(
@@ -313,6 +317,21 @@ impl Fixture {
             "{why}: metadata written"
         );
     }
+}
+
+#[tokio::test]
+async fn siwc_login_proxy_change_stops_before_jwks_and_token() {
+    let f = fixture().await;
+    let id = "vm-c-01";
+    let link = f.generate(id).await.unwrap();
+    f.set_test_proxy(id);
+    let cb = callback(link["state"].as_str().unwrap(), CLIENT);
+    assert_eq!(
+        code(f.exchange(id, &link, &cb).await),
+        (409, "session_proxy_mismatch".into())
+    );
+    assert!(f.mock.hits.lock().is_empty());
+    f.assert_not_signed_in(id, "proxy changed");
 }
 
 fn code<T>(result: Result<T, CodexCredError>) -> (u16, String) {
@@ -1085,10 +1104,10 @@ async fn reauthorization_clears_user_not_eligible_stop_marker() {
 #[tokio::test]
 async fn a_slot_filled_during_the_sign_in_is_not_overwritten() {
     let f = fixture().await;
+    f.set_test_proxy("vm-c-01");
     let session = f.generate("vm-c-01").await.unwrap();
     let account = json!({ "access_token": "at", "refresh_token": "rt" });
     write_codex_accounts(&f.dir, "vm-c-01", &[account]).unwrap();
-    f.set_test_proxy("vm-c-01");
     let nonce = query(session["auth_url"].as_str().unwrap())["nonce"].clone();
     let claims = claims(Some(&nonce));
     f.mock.push(200, &answer(1, Some(id_token(&claims))));

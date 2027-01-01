@@ -62,6 +62,7 @@ export function isSiwcTermsRequiredError(error: unknown): boolean {
 
 export type SiwcLink = {
   vmId: string
+  proxyId?: string
   sessionId: string
   state: string
   authUrl: string
@@ -70,22 +71,26 @@ export type SiwcLink = {
 
 export async function generateSiwcLink(
   vmId: string,
-  agentName: string
+  agentName: string,
+  proxyId?: string
 ): Promise<SiwcLink> {
   const data = await api<{
     auth_url: string
     session_id: string
     state: string
     expires_at: number
+    proxy_id?: string
   }>(`/api/panel/vms/${encodeURIComponent(vmId)}/oauth/generate-auth-url`, {
     method: 'POST',
     body: JSON.stringify({
       flavor: 'siwc',
       agent_name: agentName.trim() || SIWC_AGENT_NAME,
+      expected_proxy_id: proxyId,
     }),
   })
   return {
     vmId,
+    proxyId: data.proxy_id,
     sessionId: data.session_id,
     state: data.state,
     authUrl: data.auth_url,
@@ -100,6 +105,7 @@ export function exchangeSiwcCallback(link: SiwcLink, callbackUrl: string) {
       method: 'POST',
       body: JSON.stringify({
         session_id: link.sessionId,
+        expected_proxy_id: link.proxyId,
         code: callbackUrl.trim(),
         flavor: 'siwc',
       }),
@@ -154,13 +160,15 @@ export const errorText = (error: unknown) =>
 
 export function submitSiwcCallbacks(
   ready: readonly { text: string; link: SiwcLink }[],
-  onRow: (vmId: string, row: SiwcRow) => void
+  onRow: (vmId: string, row: SiwcRow) => void,
+  verify?: (link: SiwcLink) => Promise<void>
 ): Promise<(SiwcRow & { text: string })[]> {
   return Promise.all(
     ready.map(async ({ text, link }) => {
       onRow(link.vmId, { link, busy: true })
       let row: SiwcRow
       try {
+        if (verify) await verify(link)
         await exchangeSiwcCallback(link, text)
         row = { done: true }
       } catch (error) {

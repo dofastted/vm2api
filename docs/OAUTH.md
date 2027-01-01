@@ -118,6 +118,14 @@ SSH 扩展槽同样由控制面经绑定出口换票。拿到授权后，提交�
 - `/usage`、`/probe`、`/wrap`、`/reload`、`/sync`、`/help`、`/clear` 在 shell 提示符处可用，也支持粘贴后按回车。原生 CC 或其它前台程序运行时，斜杠输入直接交给该程序。
 - `login: true` 票据只打开专用登录终端，不能用于运维 shell。运维终端中的 `claude auth login` / `claude setup-token` 提示回到账号面板。
 
+## Codex 登录与代理
+
+`POST /api/panel/vms/:id/oauth/generate-auth-url` 返回槽位绑定的 `proxy_id` 和 `proxy_hint`。Codex 和 SIWC 的链接在服务端本地生成。浏览器打开授权页时使用自身的网络设置，请让浏览器使用相同出口。服务端换票前会核对生成链接时记录的代理和当前绑定。发生变化时返回 409 `session_proxy_mismatch`，需要核对代理并重新生成链接。
+
+批量建槽使用 `require_proxy: true` 和明确的 `proxy_id`。请核对 `allocated_proxy.id`，并在生成链接、换票、`/api/panel/vms/import` 和 `/api/panel/vms/:id/start` 的请求体传入同一个 `expected_proxy_id`。启动时绑定不符会返回 409 `proxy_mismatch`。刷新后可在原标签页粘贴未过期的回调，恢复记录不含账号文件、授权链接或回调内容。
+
+单个 Codex 账号导入时，`/api/panel/vms/account-import/auth-url` 和 `/api/panel/vms/account-import/exchange` 使用同一个 `proxy_id`。已有槽位可同时传 `target_vm_id` 和 `previous_proxy_id`（原先未绑定传 `null`），在 `/api/panel/vms/account-import/commit` 时也传这两个字段。新建时 `create.proxy_id` 或换绑时 `config.proxy_id` 须与授权草稿一致。
+
 ## Codex OAuth 自动续期
 
 导入或编辑 Codex 凭证时，Access Token 已过期或将在 15 分钟内过期、且文件包含 Refresh Token 的，保存后自动续期，无需再走一次浏览器授权。未提供到期时间且无法从 Access Token 读取 `exp` 时，不猜测到期时间、不额外换票。
