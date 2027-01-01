@@ -19,6 +19,7 @@ use gateway_ir::{
     FlatTextVisitor, ResponseTextPathRestorer, SlotContext, TextSlotKind, TextVisitorScope,
 };
 use regex::{Regex, RegexBuilder};
+use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -233,11 +234,19 @@ struct CompiledCustomEntry {
 }
 
 #[derive(Clone, Debug, Default)]
+enum PlaceholderScope {
+    #[default]
+    Numbered,
+    Request(u128),
+    Session(Box<hmac::Key>),
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct NativeRedactor {
     initialized: bool,
     init_error: Option<String>,
     config: RedactorConfig,
-    request_nonce: Option<u128>,
+    scope: PlaceholderScope,
     compiled_custom: Vec<CompiledCustomEntry>,
     allow_set: HashSet<String>,
     panel_allow: HashSet<String>,
@@ -246,7 +255,12 @@ pub struct NativeRedactor {
 impl NativeRedactor {
     /// Scope placeholders to one request when the upstream retains masked history.
     pub fn with_request_nonce(mut self, nonce: u128) -> Self {
-        self.request_nonce = Some(nonce);
+        self.scope = PlaceholderScope::Request(nonce);
+        self
+    }
+
+    pub fn with_session_key(mut self, key: hmac::Key) -> Self {
+        self.scope = PlaceholderScope::Session(Box::new(key));
         self
     }
 
@@ -259,7 +273,7 @@ impl NativeRedactor {
             initialized: false,
             init_error: None,
             config: RedactorConfig::default(),
-            request_nonce: None,
+            scope: PlaceholderScope::Numbered,
             compiled_custom: Vec::new(),
             allow_set: HashSet::new(),
             panel_allow: HashSet::new(),
@@ -298,7 +312,7 @@ impl NativeRedactor {
                 initialized: true,
                 init_error: Some("redactor max_slice_bytes must be > 0".to_owned()),
                 config,
-                request_nonce: None,
+                scope: PlaceholderScope::Numbered,
                 compiled_custom: Vec::new(),
                 allow_set: HashSet::new(),
                 panel_allow: HashSet::new(),
@@ -450,7 +464,7 @@ impl NativeRedactor {
             initialized: true,
             init_error,
             config,
-            request_nonce: None,
+            scope: PlaceholderScope::Numbered,
             compiled_custom,
             allow_set,
             panel_allow,
@@ -614,7 +628,7 @@ impl NativeRedactor {
             let placeholder = if let Some(existing) = id_map.placeholder_for_secret(secret) {
                 existing.to_owned()
             } else {
-                let p = self.allocate_placeholder(&cand.label, counter, id_map);
+                let p = self.allocate_placeholder(secret, &cand.label, counter, id_map);
                 id_map.record_redaction(p.clone(), secret.to_owned());
                 p
             };
@@ -760,14 +774,25 @@ impl NativeRedactor {
 
     fn allocate_placeholder(
         &self,
+        secret: &str,
         label: &str,
         counter: &mut usize,
         id_map: &AttemptIdMap,
     ) -> String {
+        let mut collision = 0;
+        let (counter, label, nonce) = match &self.scope {
+            PlaceholderScope::Numbered => (counter, label, None),
+            PlaceholderScope::Request(nonce) => (counter, label, Some(*nonce)),
+            PlaceholderScope::Session(key) => {
+                let tag = hmac::sign(key, secret.as_bytes());
+                let prefix = tag.as_ref().first_chunk().expect("SHA-256 has 32 bytes");
+                (&mut collision, "VALUE", Some(u128::from_be_bytes(*prefix)))
+            }
+        };
         loop {
             let n = *counter;
             *counter += 1;
-            let candidate = match (self.config.placeholder_style, self.request_nonce) {
+            let candidate = match (self.config.placeholder_style, nonce) {
                 (PlaceholderStyle::KinDoubleBracket, None) => format!("[[KIN_REDACT_{n:04}]]"),
                 (PlaceholderStyle::BracketLabeled, None) => format!("[REDACTED_{label}_{n}]"),
                 (PlaceholderStyle::KinDoubleBracket, Some(nonce)) => {
