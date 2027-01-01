@@ -3,58 +3,76 @@ import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { routeErrorKind } from './error-kind'
 
-type GeneralErrorProps = React.HTMLAttributes<HTMLDivElement> & {
+type GeneralErrorProps = {
+  className?: string
   minimal?: boolean
   error?: unknown
+  onRetry?: () => void
 }
 
 export function GeneralError({
   className,
-  minimal = false,
+  minimal,
   error,
+  onRetry,
 }: GeneralErrorProps) {
   const navigate = useNavigate()
   const { history } = useRouter()
   const asset = routeErrorKind(error) === 'asset'
   return (
-    <div className={cn('h-svh w-full', className)}>
-      <div className='m-auto flex h-full w-full flex-col items-center justify-center gap-2'>
-        {!minimal && !asset && (
-          <h1 className='text-[7rem] leading-tight font-bold'>500</h1>
-        )}
-        <span className='font-medium'>
+    <main
+      id='main-content'
+      tabIndex={-1}
+      className={cn(
+        'mx-auto flex min-h-[60vh] w-full max-w-2xl items-center justify-center px-4 py-8',
+        className
+      )}
+    >
+      <div
+        role='alert'
+        className='w-full space-y-3 rounded-xl border border-destructive/30 bg-card p-6 text-card-foreground shadow-sm'
+      >
+        <h1 className='text-lg font-semibold text-destructive'>
           {asset
-            ? 'This page could not finish loading'
-            : `Oops! Something went wrong :')`}
-        </span>
-        <p className='text-center text-muted-foreground'>
-          {asset ? (
-            <>
-              A page asset did not load. <br /> Reload to try again.
-            </>
-          ) : (
-            <>
-              We apologize for the inconvenience. <br /> Please try again later.
-            </>
-          )}
+            ? '页面资源加载失败'
+            : onRetry || minimal
+              ? '加载失败'
+              : '500 · 页面加载失败'}
+        </h1>
+        <p className='text-sm text-muted-foreground'>
+          {asset
+            ? '请检查网络连接。若仍无法打开，请保存当前工作后刷新页面。'
+            : onRetry && error instanceof Error
+              ? error.message
+              : '请稍后重试，或返回上一页。'}
         </p>
         {!minimal && (
-          <div className='mt-6 flex gap-4'>
+          <div className='flex flex-wrap gap-2 pt-1'>
             {asset ? (
-              <Button onClick={() => window.location.reload()}>Reload</Button>
+              <Button size='sm' onClick={() => window.location.reload()}>
+                刷新页面
+              </Button>
+            ) : onRetry ? (
+              <Button size='sm' onClick={onRetry}>
+                重试
+              </Button>
             ) : (
-              <>
-                <Button variant='outline' onClick={() => history.go(-1)}>
-                  Go Back
-                </Button>
-                <Button onClick={() => navigate({ to: '/overview' })}>
-                  Back to Home
-                </Button>
-              </>
+              <Button size='sm' onClick={() => navigate({ to: '/overview' })}>
+                返回首页
+              </Button>
             )}
+            <Button
+              size='sm'
+              variant='outline'
+              onClick={() =>
+                onRetry && !asset ? navigate({ to: '/login' }) : history.go(-1)
+              }
+            >
+              {onRetry && !asset ? '返回登录' : '返回上一页'}
+            </Button>
           </div>
         )}
       </div>
-    </div>
+    </main>
   )
 }
