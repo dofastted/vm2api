@@ -5,11 +5,21 @@
 适用于 Messages、Chat Completions、Completions、Responses（含 Responses WebSocket）、Gemini、`/v1/alpha/search` 和 `/v1/images/*` 的推理与生成入口。面板入口是「风险审计」。`count_tokens` 入口（受 `routing.compatibility.count_tokens` 控制，默认开启、显式 `false` 返回 404）在本地估算、不选账号也不请求上游，因此只做选号前的准入检查。
 
 - **前置**：配置蒸馏、硬正则、拒答缓存、封禁和禁用工具。账号范围在这里设置，同时作用于三档风控（封禁、拒答缓存、硬规则与 JEV）。
-- **JEV**：配置决策模型、评分和降级放行，查看模型调用用量。页面仅保留唯一一个「启用 JEV 决策模型」总开关（已移除废弃的「前置小模型预筛」界面及后端死代码，存量 `prescreen` 字段升级后自动忽略不报错）。判定服务商采用单选互斥：支持 `jev`（TypeSafe）、`laya`、`modernbert` 与 `safe_jev`（Safe-JEV 测试用预设，`https://jevtest.tersemind.cn`、默认模型 `M84`、单次最多 16 题）；选了 Safe-JEV 只请求 Safe-JEV，选了其他服务商不请求 Safe-JEV，禁止在同一组地址内混用（前后端同步校验），Safe-JEV 不可用时按「失败放行」处理且不回落至其他服务商。切换服务商时自动保留各自已填的地址、Key 与模型（切回无需重填）；升级前已有的混用配置保留当前所选服务商和拦截开关，自动隔离非当前服务商地址并在面板提示。Safe-JEV 升级不会自动切换默认服务商，启用前须在面板主动阅读并确认数据外发说明且显式携带匹配的 `consent_version`（缺版本视为未确认，后端同步强校验）。可选开启上游内容策略拒绝遥测回传（独立遥测选项，默认关闭，非第二个 JEV 开关，须指定允许回传的 API Key，未选任何 Key 时不回传）：仅在选用 `safe_jev` 且实际返回判定的主机为 `https://jevtest.tersemind.cn` 且随后上游因内容策略拒绝（含非 2xx 内容策略报错及 HTTP 200 结构化 `refusal` / `content_filter` / Gemini 安全阻断，不含模型自身正常文本婉拒及 Gemini `RECITATION` / `LANGUAGE`）时，将原始请求句柄异步入队并在后台 `spawn_blocking` 完成全协议字段脱敏（含 camelCase 归一）与 gzip 压缩，固定发往 `https://jevtest.tersemind.cn/v1/feedbacks`（不跟随跳转）；同一网关请求最多回传一次，队列受条数（64）和总字节数（32 MiB）双重上限保护，关闭开关、切换离开 Safe-JEV 或从白名单移除 Key 后立即丢弃未发项并取消在途请求。
+- **JEV**：配置决策模型、评分和降级放行，查看模型调用用量。页面仅保留唯一一个「启用 JEV 决策模型」总开关（已移除废弃的「前置小模型预筛」界面及后端死代码，存量 `prescreen` 字段升级后自动忽略不报错）。判定服务商采用单选互斥：支持 `jev`（TypeSafe）、`laya`、`modernbert` 与 `safe_jev`（Safe-JEV 免费测试服务，固定指向 `https://jevtest.tersemind.cn`、固定模型 `M84`、单次最多 16 题，使用版本内置密钥，界面不提供地址/密钥/模型输入框，后端自动忽略并清理历史保存的 Safe-JEV 用户地址与密钥）。选了 Safe-JEV 只请求 Safe-JEV，选了其他服务商绝不请求 Safe-JEV，其他服务商的地址与界面保持不变；Safe-JEV 不可用时按「失败放行」处理且不回落至其他服务商。启用 Safe-JEV 仅需一次条款确认（`consent_version = safe-jev-test-v2`）：已将 Anthropic 漏判回传并入使用条款，移除独立回传开关与 API Key 白名单，确认条款并启用后自动生效；升级自旧版 `safe-jev-test-v1` 的配置在重新确认前不向对方发送任何内容（按「失败放行」处理并在面板提示重新确认）；当前版本未内置密钥时拒绝启用，密钥返回 401/403 时面板明确提示内置密钥失效并需升级版本。漏判回传范围严格收窄到经 Safe-JEV 放行且随后被 **Anthropic** 以内容策略拒绝的请求（含非 2xx 内容策略报错及 HTTP 200 结构化 `refusal` / `content_filter`，不含 OpenAI/Gemini、不含模型自身正常文本婉拒），后台 `spawn_blocking` 全协议字段脱敏（含 camelCase 归一）与 gzip 压缩，固定发往 `https://jevtest.tersemind.cn/v1/feedbacks`（不跟随跳转）；同一网关请求最多回传一次，队列受条数（64）和总字节数（32 MiB）双重上限保护，关掉 JEV 或切换服务商后立即停发并丢弃未发项。
 - **封禁文案**：独立页面配置被封锁会话续发的返回文案与默认关闭的商用 400 警告文案（5 组预设风格切换与逐项预览）。
 - **状态**：默认打开，查看今日计数、拦截流水、封禁记录、上游 HTTP 400 与放行统计。
 
 临时会话封锁时长由 `risk_audit.session_block_minutes` 配置，单位为分钟，取值为 1–525600 的整数，缺省 10。它不改变各场景的触发条件、设备封禁阶梯或永久封禁。日志中的 `session_10m` 是兼容标识，实际时长以记录的 `session_block_minutes` 为准。
+
+## JEV 限流恢复
+
+在「风险审计」里打开「限流后自动探测」，即使没有新业务请求，后台也会用固定样本请求判决。探测不带用户正文或自定义题库，不重放原请求。可在「JEV 使用记录」中分开查看探测和业务判决。探测成功后，需等下一条应审查的业务请求取得有效评分，才能确认业务审查已恢复。
+
+`PUT /api/panel/jev-intercept` 支持布尔值 `auto_probe`，默认关闭。关闭时沿用 30、60、120、300 秒冷却，到期后由业务请求重试。开启后优先采用上游 `Retry-After` 的秒数或 HTTP 日期，最长按 1 小时计算，缺失或无效时按原阶梯退避。普通服务至少等 1 秒并加 0 至 3 秒随机延迟，免费 JEV 至少等 300 秒并加 0 至 30 秒随机延迟。后台只发送固定单题到当前判决接口，调用计入 JEV 用量。未获得有效评分时继续退避，401 和免费 JEV 的 403 保持暂停。`fail_open` 不变。
+
+共享同一 PostgreSQL 数据库的实例按 Key 互斥，并复用同一地址、服务商、模型在本轮冷却后产生的探测结果。探测用独立会话持锁，HTTP 期间不占用业务连接池名额，也不保持打开的事务。每个实例最多同时探测一把 Key，需为此预留一个数据库连接。若数据库暂时无法协调，后台不发送探测，5 秒后重试协调。此时或后台任务退出时，冷却到期的 Key 可由下一条业务请求尝试，取得有效评分后才记录业务成功。
+
+`GET /api/panel/jev-usage` 和 `GET /api/panel/jev-intercept/health` 的 `keys[]` 分别返回 `last_probe_success_at`（手动或自动探测成功）、`last_business_success_at`（主审实际取得有效评分）和 `next_retry_at`（下次允许重试的时间）。时间使用 UTC ISO 8601，无记录或无计划为 `null`。顶层 `fail_open_count_since_start` 统计当前进程因判决不可用而放行的次数，按判决计数，排除探测、旁路观察、缓存命中、豁免和取消。重启后实时状态重新统计。
 
 ## 请求怎么处理（严格三级优先级）
 

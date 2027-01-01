@@ -1,18 +1,99 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+  resolveAccountProxy,
+  vmProxySelection,
+  PROXY_RANDOM,
+} from './account-proxy'
+import { matchingProxies, orderedProxies } from './proxy-choices'
+import {
+  localProxyExitText,
   localProxyFitsNode,
   normalizeProxySearchTerms,
-  proxiesForVmBind,
   proxyIsControlLocal,
   proxyIsLocal,
   proxyLabel,
   proxyMatchesQuery,
-  proxyOptionLabel,
   sortedProxies,
-  sortedProxiesByAvailability,
 } from './proxy-sort'
 
 const base = { id: 'px-1', host: '1.2.3.4', port: 1080 }
+
+describe('proxy picker', () => {
+  const rows = [
+    { id: 'full', status: 'ok', bound_vm_ids: ['a', 'b'] },
+    { id: 'untried' },
+    { id: 'one', status: 'ok', bound_vm_ids: ['a'] },
+    { id: 'failed', status: 'fail' },
+    { id: 'off', enabled: false },
+    { id: 'current', status: 'ok', bound_vm_ids: ['me', 'b'] },
+    { id: 'private', owner_user_id: 'other' },
+    { id: 'px-local-remote', node_id: 'remote' },
+    { id: 'px-local' },
+    {
+      id: 'two',
+      label: 'East',
+      status: 'ok',
+      host: 'exit.example.org',
+      port: 1080,
+      geo: {
+        country: 'Japan',
+        country_code: 'JP',
+        city: '东京',
+        ip: 'out.example.org',
+      },
+      geo_v6: { ip: 'v6.example.org' },
+    },
+  ]
+  const { choices, options } = vmProxySelection(rows, 2, {
+    vmId: 'me',
+    nodeId: null,
+    excludeId: 'current',
+    dedicated: new Set(['two']),
+  })
+  it('keeps the bound exit first and unavailable reasons visible without making them bindable', () => {
+    const sorted = orderedProxies(choices, 'current')
+    expect(sorted.slice(0, 4).map((p) => p.id)).toEqual([
+      'current',
+      'two',
+      'one',
+      'untried',
+    ])
+    expect(
+      sorted
+        .slice(4)
+        .map((p) => p.id)
+        .sort()
+    ).toEqual(['failed', 'full', 'off'])
+    for (const p of sorted.filter((p) => p.reason)) {
+      expect(() => resolveAccountProxy(p.id, options)).toThrow('已满或不可用')
+    }
+    expect(options.map((p) => p.id).sort()).toEqual([
+      'one',
+      'px-local',
+      'two',
+      'untried',
+    ])
+    expect(choices.find((p) => p.id === 'full')?.reason).toBe('名额已满')
+    expect(resolveAccountProxy('two', options)).toBe('two')
+    expect(() =>
+      resolveAccountProxy(
+        PROXY_RANDOM,
+        options.filter((p) => p.id === 'two' || p.local)
+      )
+    ).toThrow('不会自动直连')
+  })
+  it('matches every word across endpoint, region and either exit address, including disabled rows', () => {
+    const list = orderedProxies(choices)
+    expect(
+      matchingProxies(
+        list,
+        ' EAST exit.example 1080  Japan 东京 OUT.example V6.example '
+      ).map((p) => p.id)
+    ).toEqual(['two'])
+    expect(matchingProxies(list, 'east 1081')).toHaveLength(0)
+    expect(matchingProxies(list, 'full')[0].reason).toBe('名额已满')
+  })
+})
 
 it('sorts numbered names naturally and leaves blank labels last', () => {
   const rows = ['Tokyo-10', ' ', 'tokyo-2', 'Tokyo-1'].map((label, i) => ({
@@ -73,21 +154,21 @@ describe('local proxy', () => {
     expect(proxyLabel({ ...local, node_name: '东京-01' })).toBe(
       '东京-01local代理'
     )
+    const { actions } = vmProxySelection([local], 5, {
+      labelOpts: { revealNode: true, nodeName: '东京-01' },
+    })
+    expect(actions[1].label).toContain('东京-01local代理（直连）')
+    expect(actions[1].label).not.toContain('所有节点共用')
     expect(
-      proxyOptionLabel(local, 5, { revealNode: true, nodeName: '东京-01' })
-    ).toContain('出口为该节点本机')
-    expect(proxyOptionLabel(local, 5)).not.toContain('所有节点共用')
-    expect(
-      proxyOptionLabel(
-        { ...local, id: 'px-local-node-a', node_id: 'node-a' },
-        5
-      )
-    ).toContain('出口为该节点本机')
+      localProxyExitText({ ...local, id: 'px-local-node-a', node_id: 'node-a' })
+    ).toBe('出口为该节点本机')
   })
 
   it('stays first in every ordering', () => {
     const list = [...socks, local]
-    expect(sortedProxiesByAvailability(list, 'vm-9', 5)[0].id).toBe('px-local')
+    expect(
+      vmProxySelection(list, 5, { vmId: 'vm-9' }).actions.map((a) => a.id)
+    ).toEqual([PROXY_RANDOM, 'px-local'])
     for (const key of ['status', 'latency', 'seats', 'geo', 'host'] as const) {
       for (const dir of ['asc', 'desc'] as const) {
         expect(sortedProxies(list, key, dir)[0].id).toBe('px-local')
@@ -96,7 +177,7 @@ describe('local proxy', () => {
   })
 })
 
-describe('proxiesForVmBind', () => {
+describe('vmProxySelection', () => {
   const local = {
     id: 'px-local',
     host: 'local',
@@ -117,8 +198,12 @@ describe('proxiesForVmBind', () => {
   }
 
   it('keeps the local proxy when this slot already uses it', () => {
-    const list = proxiesForVmBind([socks, local], 'vm-14', 5)
-    expect(list.map((p) => p.id)).toEqual(['px-local', 'px-1'])
+    const { actions, options } = vmProxySelection([socks, local], 5, {
+      vmId: 'vm-14',
+    })
+    expect(actions[1]).toMatchObject({ id: 'px-local', reason: undefined })
+    expect(resolveAccountProxy('px-local', options)).toBe('px-local')
+    expect(resolveAccountProxy('px-1', options)).toBe('px-1')
   })
 
   it('drops a full proxy that belongs to other slots', () => {
@@ -128,8 +213,11 @@ describe('proxiesForVmBind', () => {
       bind_limit: 1,
       bound_vm_ids: ['vm-01'],
     }
-    const list = proxiesForVmBind([full, local], 'vm-03', 5)
-    expect(list.map((p) => p.id)).toEqual(['px-local'])
+    const { choices, options } = vmProxySelection([full, local], 5, {
+      vmId: 'vm-03',
+    })
+    expect(choices[0]).toMatchObject({ id: 'px-full', reason: '名额已满' })
+    expect(options.map((p) => p.id)).toEqual(['px-local'])
   })
 
   it('offers only the local proxy of the slot’s own VPS', () => {
@@ -140,13 +228,10 @@ describe('proxiesForVmBind', () => {
       bound_vm_ids: [] as string[],
     }
     const list = [socks, local, nodeA]
-    expect(
-      proxiesForVmBind(list, 'vm-a', 5, 'node-a').map((p) => p.id)
-    ).toEqual(['px-local-node-a', 'px-1'])
-    expect(proxiesForVmBind(list, 'vm-c', 5, null).map((p) => p.id)).toEqual([
-      'px-local',
-      'px-1',
-    ])
+    const ids = (vmId: string, nodeId: string | null) =>
+      vmProxySelection(list, 5, { vmId, nodeId }).options.map((p) => p.id)
+    expect(ids('vm-a', 'node-a')).toEqual(['px-1', 'px-local-node-a'])
+    expect(ids('vm-c', null)).toEqual(['px-1', 'px-local'])
     expect(localProxyFitsNode(nodeA, undefined)).toBe(true)
     expect(localProxyFitsNode(socks, 'node-a')).toBe(true)
   })

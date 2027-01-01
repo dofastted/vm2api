@@ -331,6 +331,9 @@ impl GeminiPanel {
         }
         let steps: Result<(), PanelError> = async {
             if let Some(p) = proxy_payload.take() {
+                if let Some((id, url, _)) = &bound_proxy_info {
+                    self.check_binding(id, next_owner.as_deref(), url)?;
+                }
                 proxy_attempted = true;
                 host_env = self.deps.host.call("proxy-bind", Value::Object(p)).await?;
                 seat.take();

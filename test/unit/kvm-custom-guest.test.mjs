@@ -711,9 +711,9 @@ unixTest('state disk boot retries a marked resize without truncating and blocks 
 })
 
 unixTest(
-  'retired macOS persona: kin-kvm-entry scrubs leftover state disk files and kin-guest-init never mounts persona paths',
+  'OS-aligned macOS persona: Linux scrubs leftover state disk files, macOS syncs persona tree, and kin-guest-init gates UTS to Linux',
   (t) => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-kvm-persona-scrub-'))
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-kvm-persona-sync-'))
     t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
     const envPath = { ...process.env, PATH: `/usr/sbin:/sbin:${process.env.PATH || '/usr/bin:/bin'}` }
     const realDbg = execFileSync('/bin/sh', ['-c', 'command -v debugfs'], { encoding: 'utf8', env: envPath }).trim()
@@ -741,8 +741,11 @@ unixTest(
     const entry = fs.readFileSync(KVM_ENTRY, 'utf8')
     const functions = [
       'debugfs_path_exists',
+      'debugfs_ensure_dir',
+      'debugfs_replace_file',
       'debugfs_list_dir',
       'debugfs_prune_files',
+      'debugfs_verify_dir_manifest',
       'debugfs_remove_file',
       'sync_state_ext4_macos_persona',
     ]
@@ -754,10 +757,17 @@ unixTest(
       .join('\n')
 
     const fp = path.join(tmp, 'fingerprint')
-    fs.mkdirSync(fp, { recursive: true })
-    fs.writeFileSync(path.join(fp, 'macos_persona.json'), '{"macos_product_version":"15.8.2"}')
+    fs.mkdirSync(path.join(fp, 'persona', 'usr', 'local', 'bin'), { recursive: true })
+    fs.mkdirSync(path.join(fp, 'persona', 'usr', 'local', 'lib', 'kin-persona'), { recursive: true })
+    fs.writeFileSync(path.join(fp, 'macos_persona.json'), '{"macos_product_version":"15.8.2"}\n')
+    fs.writeFileSync(path.join(fp, 'SystemVersion.plist'), '<plist/>\n')
+    fs.writeFileSync(path.join(fp, 'persona', 'usr', 'local', 'bin', 'sw_vers'), '#!/bin/sh\necho 15.8.2\n', { mode: 0o755 })
+    fs.writeFileSync(path.join(fp, 'persona', 'usr', 'local', 'bin', 'ioreg'), '#!/bin/sh\necho IOPlatformUUID\n', { mode: 0o755 })
+    fs.writeFileSync(path.join(fp, 'persona', 'usr', 'local', 'lib', 'kin-persona', 'persona_volume.py'), '# lib\n')
+
     const syncDir = fs.mkdtempSync(path.join(tmp, 'sync-'))
-    const r = spawnSync(
+    // 1. Linux slot scrubs leftover macOS persona files from state.img.
+    const rLinux = spawnSync(
       'bash',
       [
         '-eu',
@@ -766,10 +776,17 @@ unixTest(
       ],
       {
         encoding: 'utf8',
-        env: { ...envPath, REAL_DBG: realDbg, SYNC_DIR: syncDir, STATE_IMG: img, KIN_KVM_FINGERPRINT_DIR: fp },
+        env: {
+          ...envPath,
+          REAL_DBG: realDbg,
+          SYNC_DIR: syncDir,
+          STATE_IMG: img,
+          KIN_KVM_FINGERPRINT_DIR: fp,
+          KIN_TARGET_GUEST_OS: 'linux',
+        },
       },
     )
-    assert.equal(r.status, 0, r.stderr)
+    assert.equal(rLinux.status, 0, rLinux.stderr)
     const exists = (p) =>
       /^Inode:\s+\d+/m.test(
         execFileSync(realDbg, ['-R', `stat ${p}`, img], {
@@ -794,6 +811,31 @@ unixTest(
     assert.deepEqual(ls('/persona-bin'), [])
     assert.deepEqual(ls('/persona-lib'), [])
 
+    const rMac = spawnSync(
+      'bash',
+      [
+        '-eu',
+        '-c',
+        `${functions}\ndie() { echo "FATAL: $*" >&2; exit 1; }\nlog() { :; }\nsync_state_ext4_macos_persona "$REAL_DBG" "$SYNC_DIR"`,
+      ],
+      {
+        encoding: 'utf8',
+        env: {
+          ...envPath,
+          REAL_DBG: realDbg,
+          SYNC_DIR: syncDir,
+          STATE_IMG: img,
+          KIN_KVM_FINGERPRINT_DIR: fp,
+          KIN_TARGET_GUEST_OS: 'macos',
+        },
+      },
+    )
+    assert.equal(rMac.status, 0, rMac.stderr)
+    assert.equal(exists('/etc-override/macos_persona.json'), true)
+    assert.equal(exists('/etc-override/SystemVersion.plist'), true)
+    assert.deepEqual(ls('/persona-bin'), ['ioreg', 'sw_vers'])
+    assert.deepEqual(ls('/persona-lib'), ['persona_volume.py'])
+
     const garbage = path.join(tmp, 'garbage.ext4')
     fs.writeFileSync(garbage, Buffer.alloc(64 * 1024, 0x5a))
     const bad = spawnSync(
@@ -805,16 +847,60 @@ unixTest(
       ],
       {
         encoding: 'utf8',
-        env: { ...envPath, REAL_DBG: realDbg, SYNC_DIR: syncDir, STATE_IMG: garbage, KIN_KVM_FINGERPRINT_DIR: fp },
+        env: {
+          ...envPath,
+          REAL_DBG: realDbg,
+          SYNC_DIR: syncDir,
+          STATE_IMG: garbage,
+          KIN_KVM_FINGERPRINT_DIR: fp,
+          KIN_TARGET_GUEST_OS: 'linux',
+        },
       },
     )
     assert.notEqual(bad.status, 0)
     assert.match(bad.stderr, /debugfs ls \/persona-bin failed/)
 
     const initSrc = fs.readFileSync(GUEST_INIT, 'utf8')
-    assert.doesNotMatch(initSrc, /apply_macos_persona|PERSONA_PATH|kin-persona|macos_persona/)
+    assert.match(initSrc, /apply_macos_persona/)
+    assert.match(initSrc, /\/usr\/sbin\/ioreg/)
+    assert.match(initSrc, /KIN_TARGET_GUEST_OS:-linux.*=.*linux/)
   },
 )
+
+unixTest('load-hw-plan.sh substitutes sibling smbios-type3.bin for type=3 and rejects file= in args', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-smbios-type3-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const binPath = path.join(tmp, 'smbios-type3.bin')
+  fs.writeFileSync(binPath, Buffer.from([3, 21, 0, 3, 1, 3, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x41, 0, 0]))
+  const goodArgs = path.join(tmp, 'good.args')
+  fs.writeFileSync(goodArgs, SAMPLE_SMBIOS_ARGS)
+  const badArgs = path.join(tmp, 'bad.args')
+  fs.writeFileSync(badArgs, ['-uuid', SAMPLE_UUID, '-smbios', 'file=../etc/passwd', ''].join('\n'))
+
+  const out = execFileSync(
+    '/bin/bash',
+    [
+      '-ceu',
+      `
+      source "$1"
+      load_smbios_args "$2"
+      printf '%s\\n' "\${FP_SMBIOS[@]}"
+      if load_smbios_args "$3" 2>/dev/null; then
+        echo "expected file= in args to be rejected" >&2
+        exit 1
+      fi
+      `,
+      '--',
+      LOAD_HW_PLAN,
+      goodArgs,
+      badArgs,
+    ],
+    { encoding: 'utf8' },
+  )
+  const realBinPath = fs.realpathSync(binPath)
+  assert.match(out, new RegExp(`file=${realBinPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
+  assert.doesNotMatch(out, /^type=3,/m)
+})
 
 unixTest('kin-guest-init configure_locale keeps only a compiled KIN_LANG and pins LC_ALL to it', (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-guest-locale-'))

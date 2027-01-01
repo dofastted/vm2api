@@ -7,6 +7,68 @@ use gateway_ir::{
 use std::sync::Arc;
 
 #[test]
+fn openai_builders_translate_effort_parallelism_search_and_schema() {
+    use crate::codex_oauth::CodexOAuthBuilder;
+    use gateway_proto::wire::{
+        InboundParser, anthropic::AnthropicWireParser, openai_chat::OpenAiChatWireParser,
+    };
+    let raw = json!({"model":"gpt-5.4","max_tokens":128,"messages":[{"role":"user","content":"test"}],
+       "tools":[{"name":"ping","input_schema":{"type":"object"}},{"type":"web_search_20260209","name":"web_search"}],
+       "tool_choice":{"type":"auto","disable_parallel_tool_use":true},
+       "output_config":{"effort":"max","format":{"type":"json_schema","schema":{"type":"object"}}}});
+    let req = AnthropicWireParser
+        .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &HeaderMap::new())
+        .unwrap();
+    let draft = AttemptDraft::from_shared(Arc::new(req));
+    for (wire, mode) in [
+        (
+            WireProtocol::OpenAiChat,
+            OpenAiDirectWireMode::ChatCompletions,
+        ),
+        (
+            WireProtocol::OpenAiResponses,
+            OpenAiDirectWireMode::Responses,
+        ),
+    ] {
+        let out = OpenAiApiDirectBuilder::new(mode)
+            .fill(
+                &draft,
+                &SlotContext::new(TargetChannel::ApiDirect(wire), "test"),
+            )
+            .unwrap();
+        let val = serde_json::to_value(out.payload).unwrap();
+        if wire == WireProtocol::OpenAiChat {
+            assert!(val["reasoning_effort"] == "xhigh" && val["parallel_tool_calls"] == false);
+        } else {
+            assert!(
+                val["reasoning"]["effort"] == "xhigh"
+                    && val["text"]["format"]["name"] == "response"
+            );
+        }
+    }
+    let ctx = SlotContext::new(TargetChannel::CodexOAuth, "test");
+    let out = CodexOAuthBuilder::new().fill(&draft, &ctx).unwrap();
+    let val = &out.transport_envelope.unwrap()["body"];
+    assert!(
+        val["text"]["format"]["name"] == "response"
+            && val["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["type"] == "web_search")
+    );
+    let raw = json!({"model":"gpt-5","reasoning_effort":"minimal","messages":[{"role":"user","content":"test"}]});
+    let req = OpenAiChatWireParser
+        .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &HeaderMap::new())
+        .unwrap();
+    let out = CodexOAuthBuilder::new()
+        .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+        .unwrap();
+    let val = &out.transport_envelope.unwrap()["body"];
+    assert!(val["reasoning"]["effort"] == "minimal");
+}
+
+#[test]
 fn openai_api_direct_chat_preserves_wire_specific_fields() {
     use gateway_proto::wire::{InboundParser, openai_chat::OpenAiChatWireParser};
 
@@ -2192,6 +2254,105 @@ fn batch_d_outbound_governance_json_object_xhigh_tool_schema_and_forced_choice()
 }
 
 #[test]
+fn direct_chat_json_recovers_part_arrays_and_legacy_calls() {
+    for (msg, fr, expected_text, expected_calls, reason) in [
+        (
+            json!({"content":[{"type":"text","text":"one"},"two",{"type":"image","text":"hidden"}]}),
+            "stop",
+            "onetwo",
+            0,
+            FlatStopReason::EndTurn,
+        ),
+        (
+            json!({"content":null,"function_call":{"name":"ping","arguments":"{\"x\":1}"}}),
+            "stop",
+            "",
+            1,
+            FlatStopReason::ToolUse,
+        ),
+        (
+            json!({"tool_calls":[{"id":"call_ok","function":{"name":"ping","arguments":"{\"x\":1}"}}]}),
+            "stop",
+            "",
+            1,
+            FlatStopReason::ToolUse,
+        ),
+        (
+            json!({"tool_calls":[],"function_call":{"name":"ping","arguments":"{\"x\":1}"}}),
+            "function_call",
+            "",
+            1,
+            FlatStopReason::ToolUse,
+        ),
+        (
+            json!({"tool_calls":[{"function":{"name":"ping","arguments":"{\"x\":1}"}}]}),
+            "length",
+            "",
+            1,
+            FlatStopReason::MaxTokens,
+        ),
+        (
+            json!({"content":"ok"}),
+            "stop",
+            "ok",
+            0,
+            FlatStopReason::EndTurn,
+        ),
+    ] {
+        let response = OpenAiChatUpstreamEventDecoder::new()
+            .decode_json(&json!({"choices":[{"message":msg,"finish_reason":fr}]}))
+            .unwrap();
+        let mut text = String::new();
+        let mut calls = 0;
+        for block in &response.blocks {
+            match block {
+                FlatBlock::Text { text: t, .. } => text.push_str(t),
+                FlatBlock::ToolCall {
+                    call_id,
+                    name,
+                    args_json,
+                    ..
+                } => {
+                    assert!(!call_id.is_empty());
+                    assert_eq!(name, "ping");
+                    assert_eq!(args_json, "{\"x\":1}");
+                    calls += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(text, expected_text);
+        assert_eq!(calls, expected_calls);
+        assert_eq!(response.stop_reason, reason);
+    }
+}
+
+#[test]
+fn chat_tool_stop_matches_collected_result_before_rendering() {
+    let value = json!({"choices":[{"finish_reason":"stop","message":{"tool_calls":[{"id":"c","function":{"name":"ping","arguments":"{}"}}]}}]});
+    let mut events = Vec::new();
+    OpenAiChatUpstreamEventDecoder::new()
+        .decode_json_events(&value, &mut events)
+        .unwrap();
+    let response = OpenAiChatUpstreamEventDecoder::new()
+        .decode_json(&value)
+        .unwrap();
+    assert_eq!(response.stop_reason, FlatStopReason::ToolUse);
+    assert!(
+        matches!(
+            events.last(),
+            Some(FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                ..
+            })
+        ),
+        "raw={:?} collected={:?}",
+        events.last(),
+        response.stop_reason
+    );
+}
+
+#[test]
 fn direct_chat_decode_render_distinguishes_idless_parallel_calls() {
     use gateway_proto::wire::{
         ClientResponseRenderer, openai_responses::OpenAiResponsesResponseRenderer,
@@ -3025,5 +3186,96 @@ fn openai_direct_sends_no_ciphertext_of_another_account() {
         assert_eq!(codex_ciphertext_claim(&summary).is_some(), responses);
         let sent = fill(mode, "ep-other", false, compaction).unwrap();
         assert!(!responses || !sent.contains(&summary), "{sent}");
+    }
+}
+
+#[test]
+fn openai_api_direct_respects_pool_service_tier_policy_for_chat_and_responses() {
+    use gateway_ir::PoolServiceTierPolicy;
+
+    let make_draft = |model: &str, client_tier: Option<&str>| {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            model,
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "ping"));
+        if let Some(tier) = client_tier {
+            req.params.service_tier = Some(CompactString::new(tier));
+        }
+        req.after_parse();
+        AttemptDraft::from_shared(Arc::new(req))
+    };
+
+    for mode in [
+        OpenAiDirectWireMode::ChatCompletions,
+        OpenAiDirectWireMode::Responses,
+    ] {
+        let target = if mode == OpenAiDirectWireMode::ChatCompletions {
+            TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
+        } else {
+            TargetChannel::ApiDirect(WireProtocol::OpenAiResponses)
+        };
+
+        let mut fast_ctx = SlotContext::new(target, "ep-oai-1");
+        fast_ctx.service_tier_policy = PoolServiceTierPolicy::ForceFast;
+        let fast_out = OpenAiApiDirectBuilder::new(mode)
+            .fill(&make_draft("gpt-5.4", Some("flex")), &fast_ctx)
+            .unwrap();
+        let fast_body = serde_json::to_value(&fast_out.payload).unwrap();
+        assert_eq!(fast_body["model"], "gpt-5.4");
+        assert_eq!(fast_body["service_tier"], "priority");
+
+        let mut unsup_ctx = SlotContext::new(target, "ep-oai-1");
+        unsup_ctx.service_tier_policy = PoolServiceTierPolicy::ForceFast;
+        unsup_ctx.service_tier_priority_supported = Some(false);
+        let unsup_out = OpenAiApiDirectBuilder::new(mode)
+            .fill(&make_draft("gpt-5.4", Some("priority")), &unsup_ctx)
+            .unwrap();
+        let unsup_body = serde_json::to_value(&unsup_out.payload).unwrap();
+        assert!(unsup_body.get("service_tier").is_none());
+
+        let mut std_ctx = SlotContext::new(target, "ep-oai-1");
+        std_ctx.service_tier_policy = PoolServiceTierPolicy::ForceStandard;
+        let std_out = OpenAiApiDirectBuilder::new(mode)
+            .fill(&make_draft("gpt-5.4-fast", Some("priority")), &std_ctx)
+            .unwrap();
+        let std_body = serde_json::to_value(&std_out.payload).unwrap();
+        assert_eq!(std_body["model"], "gpt-5.4");
+        assert!(std_body.get("service_tier").is_none());
+
+        let mut mapped_fast = BTreeMap::new();
+        mapped_fast.insert("gpt-5.4".to_owned(), "gpt-5.4-fast".to_owned());
+        let std_mapped_out = OpenAiApiDirectBuilder::new(mode)
+            .with_model_map(mapped_fast.clone())
+            .fill(&make_draft("gpt-5.4", Some("priority")), &std_ctx)
+            .unwrap();
+        let std_mapped_body = serde_json::to_value(&std_mapped_out.payload).unwrap();
+        assert_eq!(std_mapped_body["model"], "gpt-5.4");
+        assert!(std_mapped_body.get("service_tier").is_none());
+
+        let mut std_override_ctx = std_ctx.clone();
+        std_override_ctx.model_override = Some("gpt-5.4-fast".to_owned());
+        let std_ov_out = OpenAiApiDirectBuilder::new(mode)
+            .fill(&make_draft("gpt-5.4", None), &std_override_ctx)
+            .unwrap();
+        let std_ov_body = serde_json::to_value(&std_ov_out.payload).unwrap();
+        assert_eq!(std_ov_body["model"], "gpt-5.4");
+        assert!(std_ov_body.get("service_tier").is_none());
+
+        let unsup_mapped_out = OpenAiApiDirectBuilder::new(mode)
+            .with_model_map(mapped_fast)
+            .fill(&make_draft("gpt-5.4", None), &unsup_ctx)
+            .unwrap();
+        let unsup_mapped_body = serde_json::to_value(&unsup_mapped_out.payload).unwrap();
+        assert_eq!(unsup_mapped_body["model"], "gpt-5.4");
+        assert!(unsup_mapped_body.get("service_tier").is_none());
+
+        let follow_ctx = SlotContext::new(target, "ep-oai-1");
+        let follow_out = OpenAiApiDirectBuilder::new(mode)
+            .fill(&make_draft("gpt-5.4", Some("flex")), &follow_ctx)
+            .unwrap();
+        let follow_body = serde_json::to_value(&follow_out.payload).unwrap();
+        assert_eq!(follow_body["service_tier"], "flex");
     }
 }

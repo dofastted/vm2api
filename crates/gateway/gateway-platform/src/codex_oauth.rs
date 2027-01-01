@@ -527,6 +527,7 @@ impl CodexOAuthBuilder {
         ctx: &SlotContext,
         resolved_model: &str,
         service_tier: Option<&str>,
+        strip_service_tier: bool,
         target_scope: &str,
         force_compatible_tools: bool,
         responses_lite_header: bool,
@@ -575,7 +576,9 @@ impl CodexOAuthBuilder {
         let switched_or_purified = ctx.slot_switched || ctx.session_purified;
 
         obj.insert("model".to_owned(), Value::String(resolved_model.to_owned()));
-        if let Some(tier) = service_tier.map(str::trim).filter(|s| !s.is_empty()) {
+        if strip_service_tier {
+            obj.remove("service_tier");
+        } else if let Some(tier) = service_tier.map(str::trim).filter(|s| !s.is_empty()) {
             obj.insert("service_tier".to_owned(), Value::String(tier.to_owned()));
         } else if obj
             .get("service_tier")
@@ -665,6 +668,7 @@ impl CodexOAuthBuilder {
                 sanitize_native_codex_input_items(
                     items,
                     ctx,
+                    resolved_model,
                     switched_or_purified,
                     self.unfit_cache.as_deref(),
                     target_scope,
@@ -721,6 +725,8 @@ impl CodexOAuthBuilder {
                     obj.remove("include");
                 }
             }
+        } else {
+            normalize_native_codex_minimal(&mut obj, resolved_model);
         }
 
         obj.insert("store".to_owned(), Value::Bool(false));
@@ -791,7 +797,20 @@ impl CodexOAuthBuilder {
         }
 
         let (resolved_model, fast_tier) = resolve_codex_fast_alias(raw_model);
-        let service_tier = fast_tier.or_else(|| normalize_codex_service_tier(draft));
+        let (service_tier, strip_service_tier) = match ctx.service_tier_policy {
+            gateway_ir::PoolServiceTierPolicy::FollowClient => (
+                fast_tier.or_else(|| normalize_codex_service_tier(draft)),
+                false,
+            ),
+            gateway_ir::PoolServiceTierPolicy::ForceFast => {
+                if ctx.service_tier_priority_supported == Some(false) {
+                    (None, true)
+                } else {
+                    (Some("priority".to_owned()), false)
+                }
+            }
+            gateway_ir::PoolServiceTierPolicy::ForceStandard => (None, true),
+        };
 
         let target_scope = if !ctx.slot_id.is_empty() {
             ctx.slot_id.as_str()
@@ -816,6 +835,7 @@ impl CodexOAuthBuilder {
             ctx,
             &resolved_model,
             service_tier.as_deref(),
+            strip_service_tier,
             target_scope,
             force_compatible_tools,
             responses_lite,
@@ -1146,12 +1166,47 @@ pub fn mark_unsatisfiable_tools_for_draft(
 }
 
 pub fn normalize_codex_reasoning_effort(raw: Option<&str>) -> Option<&'static str> {
+    normalize_codex_reasoning_effort_for_model(raw, "")
+}
+
+fn codex_minimum_effort(model: &str) -> &'static str {
+    let slug = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    match slug.as_str() {
+        "gpt-5"
+        | "gpt-5-mini"
+        | "gpt-5-nano"
+        | "gpt-5-2025-08-07"
+        | "gpt-5-mini-2025-08-07"
+        | "gpt-5-nano-2025-08-07"
+        | "codex-mini-latest" => "minimal",
+        "gpt-5-codex-mini" | "gpt-5.1-codex-mini" => "medium",
+        _ => "low",
+    }
+}
+
+fn normalize_native_codex_minimal(obj: &mut Map<String, Value>, model: &str) {
+    if let Some(Value::String(effort)) = obj.get_mut("reasoning").and_then(|r| r.get_mut("effort"))
+        && effort.trim().eq_ignore_ascii_case("minimal")
+    {
+        *effort = codex_minimum_effort(model).to_owned();
+    }
+}
+
+fn normalize_codex_reasoning_effort_for_model(
+    raw: Option<&str>,
+    model: &str,
+) -> Option<&'static str> {
     let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Some(DEFAULT_CODEX_REASONING_EFFORT);
     };
     let lower = val.to_ascii_lowercase();
     match lower.as_str() {
         "none" | "off" => None,
+        "minimal" => Some(codex_minimum_effort(model)),
         "low" => Some("low"),
         "medium" => Some("medium"),
         "high" => Some("high"),
@@ -1883,6 +1938,7 @@ fn compensate_missing_web_search_tool(obj: &mut Map<String, Value>, is_responses
                 insert_pos,
                 json!({
                     "type": "additional_tools",
+                    "role": "developer",
                     "tools": [{ "type": "web_search" }]
                 }),
             );
@@ -2161,6 +2217,7 @@ fn strip_foreign_sealed_content(item: &mut Value, account: &str, foreign_history
 fn sanitize_native_codex_input_items(
     items: &mut Vec<Value>,
     ctx: &SlotContext,
+    resolved_model: &str,
     switched_or_purified: bool,
     unfit_cache: Option<&UnfitFeatureCache>,
     target_scope: &str,
@@ -2199,6 +2256,7 @@ fn sanitize_native_codex_input_items(
             obj.insert("role".to_owned(), Value::String("developer".to_owned()));
         }
         match obj.get("type").and_then(Value::as_str) {
+            Some("configuration_update") => normalize_native_codex_minimal(obj, resolved_model),
             Some("reasoning") => {
                 if let Some(enc) = obj
                     .get("encrypted_content")
@@ -2770,7 +2828,7 @@ fn build_codex_reasoning(
         })
         .or_else(|| extra.get("reasoning_effort").and_then(Value::as_str));
 
-    let effort = normalize_codex_reasoning_effort(raw_effort)?;
+    let effort = normalize_codex_reasoning_effort_for_model(raw_effort, model)?;
 
     let mut obj = extra
         .get("reasoning")
@@ -2802,7 +2860,7 @@ fn normalize_responses_text_format(rf: &Value) -> Option<Value> {
     match fmt_type {
         "json_object" => Some(json!({ "type": "json_object" })),
         "json_schema" => {
-            if let Some(js) = fmt.get("json_schema").and_then(Value::as_object) {
+            let mut inner = if let Some(js) = fmt.get("json_schema").and_then(Value::as_object) {
                 let mut inner = Map::new();
                 inner.insert("type".to_owned(), Value::String("json_schema".to_owned()));
                 for key in ["name", "description", "schema", "strict"] {
@@ -2810,10 +2868,18 @@ fn normalize_responses_text_format(rf: &Value) -> Option<Value> {
                         inner.insert(key.to_owned(), v.clone());
                     }
                 }
-                Some(Value::Object(inner))
+                inner
             } else {
-                Some(Value::Object(fmt.clone()))
+                fmt.clone()
+            };
+            if inner
+                .get("name")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                inner.insert("name".to_owned(), json!("response"));
             }
+            Some(Value::Object(inner))
         }
         "text" => Some(json!({ "type": "text" })),
         "enum" => None,
@@ -2913,7 +2979,9 @@ pub(crate) fn build_codex_function_tools(
         if let Some(srv_ty) = tool.server_tool_type.as_deref() {
             if srv_ty.starts_with("web_search") {
                 if let Some(raw) = &tool.raw_server_spec {
-                    if !srv_ty.starts_with("web_search_2025") {
+                    if !srv_ty.strip_prefix("web_search_").is_some_and(|date| {
+                        date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit())
+                    }) {
                         out.push(raw.clone());
                         continue;
                     }

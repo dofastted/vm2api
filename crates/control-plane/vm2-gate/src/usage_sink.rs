@@ -8,7 +8,9 @@ use gateway_store::vm2_risk_repo::jev_usage::{JevUsageEvent, JevUsageRepo};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
-use vm2_review::jev::usage::{JevUsageEvent as ReviewEvent, JevUsageSink};
+use vm2_review::jev::usage::{
+    JevUsageEvent as ReviewEvent, JevUsageSink, ProbeAttempt, ProbeFuture, ProbeReceipt,
+};
 
 pub fn store_event(e: &ReviewEvent) -> JevUsageEvent {
     JevUsageEvent {
@@ -35,6 +37,7 @@ const BATCH_WINDOW: Duration = Duration::from_millis(200);
 const BATCH_MAX: usize = 4_096;
 
 pub struct StoreUsageSink {
+    repo: JevUsageRepo,
     tx: mpsc::Sender<ReviewEvent>,
     dropped: Arc<AtomicU64>,
     failed: Arc<AtomicU64>,
@@ -108,9 +111,10 @@ impl StoreUsageSink {
         let (tx, rx) = mpsc::channel::<ReviewEvent>(capacity.max(1));
         let (stop, stopped) = oneshot::channel();
         let failed = Arc::new(AtomicU64::new(0));
-        let handle = tokio::spawn(write_batches(repo, rx, stopped, failed.clone()));
+        let handle = tokio::spawn(write_batches(repo.clone(), rx, stopped, failed.clone()));
         (
             Self {
+                repo,
                 tx,
                 dropped: Arc::new(AtomicU64::new(0)),
                 failed,
@@ -125,6 +129,34 @@ impl StoreUsageSink {
 }
 
 impl JevUsageSink for StoreUsageSink {
+    fn probe_once<'a>(
+        &'a self,
+        fingerprint: &'a str,
+        scope: &'a str,
+        since: &'a str,
+        attempt: ProbeAttempt<'a>,
+    ) -> ProbeFuture<'a> {
+        Box::pin(async move {
+            let event = self
+                .repo
+                .probe_once(fingerprint, scope, since, async {
+                    attempt.await.as_ref().map(store_event)
+                })
+                .await
+                .map_err(|_| {
+                    self.failed.fetch_add(1, Ordering::Relaxed);
+                    "JEV probe coordination failed".to_owned()
+                })?;
+            Ok(event.map(|e| ProbeReceipt {
+                created_at: e.created_at,
+                duration_ms: e.duration_ms,
+                success: e.outcome == "success",
+                status: e.http_status,
+                request_id: e.request_id,
+            }))
+        })
+    }
+
     fn record(&self, event: ReviewEvent) -> Result<(), String> {
         self.tx.try_send(event).map_err(|e| {
             self.dropped.fetch_add(1, Ordering::Relaxed);

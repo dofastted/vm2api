@@ -20,6 +20,8 @@ AGENT_BIN=/usr/local/sbin/kin-slot-agent
 RELAY_BIN=/usr/local/sbin/kin-kernel-relay
 SSHD_BIN=/usr/sbin/sshd
 SSHD_CFG=/etc/ssh/sshd_config.kin
+PERSONA_ROOT=/var/lib/kin-persona
+PERSONA_PATH=''
 AGENT_PID=''
 RELAY_PID=''
 SSHD_PID=''
@@ -40,6 +42,7 @@ KIN_SLOT_GID=''
 KIN_KERNEL_RELEASE=''
 KIN_KERNEL_VERSION=''
 KIN_KERNEL_PROC_MID=''
+KIN_TARGET_GUEST_OS='linux'
 
 log() {
   printf 'kin-guest-init: %s\n' "$*" >&2
@@ -137,6 +140,7 @@ load_boot_env() {
       KIN_KERNEL_RELEASE) KIN_KERNEL_RELEASE=$_v ;;
       KIN_KERNEL_VERSION) KIN_KERNEL_VERSION=$_v ;;
       KIN_KERNEL_PROC_MID) KIN_KERNEL_PROC_MID=$_v ;;
+      KIN_TARGET_GUEST_OS) [ -n "$_v" ] && KIN_TARGET_GUEST_OS=$_v ;;
     esac
   done < "$env_file"
 }
@@ -212,7 +216,9 @@ preload_kernel_drivers() {
 }
 
 apply_kernel_uts_once() {
-  if [ -n "${KIN_KERNEL_RELEASE:-}" ] && command -v python3 >/dev/null 2>&1; then
+  # Only apply Linux kernel UTS release spoofing on Linux target slots; macOS and Windows
+  # guests present their OS via persona tools + CRAG preload instead of mutating Linux UTS.
+  if [ "${KIN_TARGET_GUEST_OS:-linux}" = linux ] && [ -n "${KIN_KERNEL_RELEASE:-}" ] && command -v python3 >/dev/null 2>&1; then
     uts_status=$(python3 - "$KIN_KERNEL_RELEASE" "${KIN_KERNEL_VERSION:-}" "${KIN_KERNEL_PROC_MID:-}" <<'PY' 2>/dev/null || printf 'error'
 import ctypes, errno, struct, sys
 
@@ -360,6 +366,21 @@ apply_slot_identity_binds() {
     if [ -f /usr/lib/os-release ] && [ ! -L /usr/lib/os-release ]; then
       bind_ro "$RUN_KIN/os-release" /usr/lib/os-release
     fi
+  fi
+
+  if [ -f "$STATE_DIR/etc-override/debian_version" ] && [ ! -L "$STATE_DIR/etc-override/debian_version" ]; then
+    cp "$STATE_DIR/etc-override/debian_version" "$RUN_KIN/debian_version"
+    chown 0:0 "$RUN_KIN/debian_version"
+    chmod 0644 "$RUN_KIN/debian_version"
+    if [ -f /etc/debian_version ] && [ ! -L /etc/debian_version ]; then
+      bind_ro "$RUN_KIN/debian_version" /etc/debian_version
+    fi
+  fi
+
+  if [ -f "$STATE_DIR/etc-override/slot-machine-profile.json" ] && [ ! -L "$STATE_DIR/etc-override/slot-machine-profile.json" ]; then
+    cp "$STATE_DIR/etc-override/slot-machine-profile.json" "$RUN_KIN/slot-machine-profile.json"
+    chown 0:0 "$RUN_KIN/slot-machine-profile.json"
+    chmod 0644 "$RUN_KIN/slot-machine-profile.json"
   fi
 
   if [ -z "${KIN_TZ:-}" ] && [ -f "$STATE_DIR/etc-override/timezone" ] && [ ! -L "$STATE_DIR/etc-override/timezone" ]; then
@@ -553,6 +574,76 @@ start_sshd() {
   log "started sshd pid=$SSHD_PID cfg=$SSHD_CFG"
 }
 
+apply_macos_persona() {
+  _amp_root="${KIN_GUEST_ROOT:-}"
+  _amp_state="$_amp_root$STATE_DIR"
+  _amp_run="$_amp_root$RUN_KIN"
+  _amp_src="$_amp_state/etc-override/macos_persona.json"
+  [ -f "$_amp_src" ] && [ ! -L "$_amp_src" ] || return 0
+  if [ -d "$_amp_root$PERSONA_ROOT" ]; then
+    mount_if_needed tmpfs tmpfs "$_amp_root$PERSONA_ROOT" "mode=0755,nosuid,nodev,size=8m"
+  else
+    PERSONA_ROOT="$RUN_KIN/kin-persona"
+    mkdir -p "$_amp_root$PERSONA_ROOT"
+  fi
+  _amp_proot="$_amp_root$PERSONA_ROOT"
+  _amp_tree="$_amp_proot/persona"
+  mkdir -p "$_amp_tree/etc" "$_amp_tree/usr/local/bin" "$_amp_tree/usr/local/lib" "$_amp_tree/System/Library/CoreServices"
+  cp "$_amp_src" "$_amp_proot/macos_persona.json"
+  cp "$_amp_src" "$_amp_tree/etc/macos_persona.json"
+  cp "$_amp_src" "$_amp_run/macos_persona.json"
+  _amp_plist="$_amp_state/etc-override/SystemVersion.plist"
+  if [ -f "$_amp_plist" ] && [ ! -L "$_amp_plist" ]; then
+    cp "$_amp_plist" "$_amp_tree/System/Library/CoreServices/SystemVersion.plist"
+  fi
+  for _amp_f in "$_amp_state"/persona-bin/*; do
+    [ -f "$_amp_f" ] && [ ! -L "$_amp_f" ] || continue
+    cp "$_amp_f" "$_amp_tree/usr/local/bin/${_amp_f##*/}"
+  done
+  for _amp_f in "$_amp_state"/persona-lib/*.py; do
+    [ -f "$_amp_f" ] && [ ! -L "$_amp_f" ] || continue
+    cp "$_amp_f" "$_amp_tree/usr/local/lib/${_amp_f##*/}"
+  done
+  chown -R 0:0 "$_amp_proot"
+  find "$_amp_proot" -type d -exec chmod 0755 {} +
+  find "$_amp_proot" -type f -exec chmod 0644 {} +
+  for _amp_f in "$_amp_tree"/usr/local/bin/*; do
+    [ -f "$_amp_f" ] && chmod 0755 "$_amp_f"
+  done
+  chmod 0644 "$_amp_run/macos_persona.json"
+  _amp_etc="$_amp_root/etc/macos_persona.json"
+  if [ -f "$_amp_etc" ] && [ ! -L "$_amp_etc" ]; then
+    bind_ro "$_amp_proot/macos_persona.json" "$_amp_etc"
+  fi
+  if [ -f "$_amp_tree/usr/local/bin/ioreg" ] && [ -f "$_amp_root/usr/sbin/ioreg" ] && [ ! -L "$_amp_root/usr/sbin/ioreg" ]; then
+    mount --bind "$_amp_tree/usr/local/bin/ioreg" "$_amp_root/usr/sbin/ioreg" \
+      && mount -o remount,bind,ro,nosuid,nodev "$_amp_root/usr/sbin/ioreg" \
+      || log "macOS persona: /usr/sbin/ioreg bind failed"
+  fi
+  if [ -d "$_amp_root/System" ]; then
+    bind_ro "$_amp_tree/System" "$_amp_root/System" || log "macOS persona: /System bind failed"
+  fi
+  if [ -d "$_amp_root/Library" ]; then
+    if mount -t tmpfs -o mode=0755,nosuid,nodev,noexec,size=1m tmpfs "$_amp_root/Library"; then
+      _amp_ms="$_amp_root/Library/Application Support/ClaudeCode/managed-settings.d"
+      mkdir -p "$_amp_ms"
+      bind_ro "$_amp_state/managed-settings.d" "$_amp_ms" \
+        || log "macOS persona: /Library managed settings bind failed"
+    fi
+  fi
+  if [ -d "$_amp_root/Users" ]; then
+    if mount -t tmpfs -o mode=0755,nosuid,nodev,noexec,size=4m tmpfs "$_amp_root/Users"; then
+      _amp_home="$_amp_root/Users/$SLOT_USER"
+      mkdir -p "$_amp_home"
+      chown "${SLOT_UID}:${SLOT_GID}" "$_amp_home"
+      chmod 0750 "$_amp_home"
+      mount --bind "$_amp_state/home" "$_amp_home" || log "macOS persona: /Users/$SLOT_USER bind failed"
+    fi
+  fi
+  PERSONA_PATH="$_amp_tree/usr/local/bin"
+  log "macOS persona projected at $_amp_proot (tools on crag PATH only)"
+}
+
 start_slot_agent() {
   modprobe vsock 2>/dev/null || true
   modprobe vmw_vsock_virtio_transport 2>/dev/null || true
@@ -644,6 +735,7 @@ supervise_crag_once() {
   _eff_gid=${SLOT_GID:-$KINCLI_GID}
   if [ "$KINCLI_UID" != 999 ] && [ "$SLOT_UID" = 999 ]; then _eff_uid=$KINCLI_UID; fi
   if [ "$KINCLI_GID" != 987 ] && [ "$SLOT_GID" = 987 ]; then _eff_gid=$KINCLI_GID; fi
+  PATH="${PERSONA_PATH:+$PERSONA_PATH:}$PATH" \
   HOME="$_eff_home" \
   USER="$_eff_user" \
   LOGNAME="$_eff_user" \
@@ -679,6 +771,11 @@ shutdown_guest() {
   fi
   sleep 1
   sync
+  umount "/Users/$SLOT_USER" 2>/dev/null || true
+  umount /Users 2>/dev/null || true
+  umount "/Library/Application Support/ClaudeCode/managed-settings.d" 2>/dev/null || true
+  umount /Library 2>/dev/null || true
+  umount /System 2>/dev/null || true
   umount "$SLOT_HOME" 2>/dev/null || true
   umount /home 2>/dev/null || true
   umount /etc/claude-code/managed-settings.d 2>/dev/null || true
@@ -704,6 +801,7 @@ preload_kernel_drivers
 apply_kernel_uts_once
 setup_slot_runtime_dirs
 apply_slot_identity_binds
+apply_macos_persona
 configure_locale
 mount_shared_store
 setup_network

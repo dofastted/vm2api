@@ -1802,6 +1802,7 @@ pub(super) fn populate_acp_extra_fields_and_gemini_zero_inject_builder_parity() 
             client_system_policy: None,
             prompt_mask_mode: PromptMaskMode::Inherit,
             thinking_signature_replace_mode: Default::default(),
+            service_tier_policy: Default::default(),
             source: PromptPolicySource::Pool,
         },
     );
@@ -2223,6 +2224,7 @@ pub(super) fn gemini_strict_pure_and_waf_cannot_be_bypassed_by_spoofed_caller_js
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::Inherit,
         thinking_signature_replace_mode: Default::default(),
+        service_tier_policy: Default::default(),
         source: PromptPolicySource::ProviderExempt,
     };
     let slot_ctx = SlotContext {
@@ -2376,6 +2378,7 @@ pub(super) fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::Inherit,
         thinking_signature_replace_mode: Default::default(),
+        service_tier_policy: Default::default(),
         source: PromptPolicySource::ProviderExempt,
     };
     let slot_ctx = SlotContext {
@@ -2964,6 +2967,7 @@ pub(super) fn gemini_pool_override_and_append_stay_in_system_and_never_leak_call
             client_system_policy: Some(merge_policy),
             prompt_mask_mode: PromptMaskMode::Inherit,
             thinking_signature_replace_mode: Default::default(),
+            service_tier_policy: Default::default(),
             source: PromptPolicySource::Pool,
         };
 
@@ -3760,6 +3764,9 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         GatewayTimeout504,
         FirstByteTimeout504,
         Empty200Eof,
+        EmptyReply {
+            both: bool,
+        },
         CompactOverflowOver(usize),
         AdmissionUnavailable,
         HostAdmissionBusy,
@@ -3874,6 +3881,22 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                                     .unwrap(),
                             );
                         }
+                        if let SlotAMode::EmptyReply { both } = mode
+                            && (both || path.contains("/genv-a"))
+                        {
+                            let sse = concat!(
+                                "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]}}]}}\n\n",
+                                "data: {\"response\":{\"usageMetadata\":{\"promptTokenCount\":9000,\"candidatesTokenCount\":0}}}\n\n",
+                                "event: kin_provider_result\ndata: {\"finish_reason\":null,\"provider_complete\":true,\"visible_output\":false}\n\n",
+                            );
+                            return Ok(http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .body(http_body_util::Full::new(Bytes::from_static(
+                                    sse.as_bytes(),
+                                )))
+                                .unwrap());
+                        }
                         if path.contains("/genv-a") {
                             match mode {
                                 SlotAMode::PermissionDenied { wire, reason } => {
@@ -3973,6 +3996,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                                         .unwrap());
                                 }
                                 SlotAMode::CompactOverflowOver(_)
+                                | SlotAMode::EmptyReply { .. }
                                 | SlotAMode::Ok
                                 | SlotAMode::AdmissionUnavailable
                                 | SlotAMode::HostAdmissionBusy
@@ -4996,6 +5020,69 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                 0,
                 "unconfirmed cancellation must block same-session replay: {recorded_hits:?}"
             );
+        }
+    }
+
+    // A streamed reply with opening and usage frames only is never handed to the client as a
+    // 200: one other account is tried, and no account is penalized for the input.
+    for both in [false, true] {
+        *slot_a_mode.lock().unwrap() = SlotAMode::EmptyReply { both };
+        hits.lock().unwrap().clear();
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+        let (runner, engine, _gemini_client, usage, attempts) = build_runner(bindings, true);
+        let out = runner
+            .execute_unified(make_gem_req("req-empty-reply", "sess-empty-reply", true))
+            .await
+            .unwrap();
+        match out {
+            UnifiedExecutionOutcome::Stream(mut stream) if !both => {
+                let mut text = String::new();
+                while let Some(chunk) = stream.body_rx.recv().await {
+                    text.push_str(&String::from_utf8_lossy(&chunk));
+                }
+                assert!(text.contains("hello from genv-b"), "{text}");
+            }
+            UnifiedExecutionOutcome::Immediate(resp) if both => {
+                assert_eq!(resp.status, StatusCode::BAD_GATEWAY);
+                assert!(
+                    usage
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|row| row.actual_cost.unwrap_or(0.0) == 0.0),
+                    "an empty reply must not be billed"
+                );
+            }
+            _ => panic!("unexpected outcome for both={both}"),
+        }
+        for account in ["genv-a", "genv-b"] {
+            let prefix = format!("/internal/v1/accounts/{account}");
+            let sent = hits.lock().unwrap().clone();
+            assert_eq!(
+                sent.iter()
+                    .filter(|p| p.starts_with(&prefix) && p.ends_with("/messages"))
+                    .count(),
+                1,
+                "both={both}: {sent:?}"
+            );
+            let node_key = format!("gemini_env:{account}");
+            assert_eq!(engine.node_health_snapshot(&node_key).0, 0, "{account}");
+            let live = engine.live_snapshot();
+            let node = live.nodes.iter().find(|n| n.node_key == node_key).unwrap();
+            assert!(
+                node.schedulable && node.unschedulable_reason.is_none(),
+                "{account}: {:?}",
+                node.unschedulable_reason
+            );
+        }
+        let rows = attempts.lock().unwrap();
+        assert_eq!(rows[0].error_code.as_deref(), Some("upstream_empty_reply"));
+        assert_eq!(rows[0].action.as_deref(), Some("switch"));
+        if both {
+            assert_eq!(rows[1].error_code.as_deref(), Some("upstream_empty_reply"));
+            assert_ne!(rows[1].action.as_deref(), Some("switch"));
         }
     }
 

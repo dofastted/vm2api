@@ -18,7 +18,7 @@ use vm2_store::error::StoreError;
 use vm2_store::jscompat_local::{js_trim, number_value, to_js_string, to_number, truthy};
 use vm2_store::repos::scheduler_pools::{
     SchedulerPool, default_system_prompt_mode_for_provider, is_prompt_locked_provider,
-    slugify_pool_name,
+    normalize_service_tier_policy, slugify_pool_name,
 };
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
@@ -784,6 +784,20 @@ pub fn validate_pool_input(
     } else {
         parsed_thinking_sig_mode
     };
+    let parsed_service_tier_policy = if has("service_tier_policy") {
+        normalize_service_tier_policy(raw.get("service_tier_policy"))?
+    } else if provider_scope == "openai" {
+        normalize_service_tier_policy(ex("service_tier_policy"))
+            .unwrap_or_else(|_| "follow_client".to_owned())
+    } else {
+        "follow_client".to_owned()
+    };
+    if provider_scope != "openai" && parsed_service_tier_policy != "follow_client" {
+        return Err(bad(
+            "pool_service_tier_unsupported_provider",
+            format!("provider_scope={provider_scope} 仅支持 service_tier_policy=follow_client"),
+        ));
+    }
     let claude_client_policy = if has("claude_client_policy") {
         let v = &raw["claude_client_policy"];
         if v.is_null() {
@@ -812,6 +826,10 @@ pub fn validate_pool_input(
     out.insert(
         "thinking_signature_replace_mode".into(),
         json!(thinking_signature_replace_mode),
+    );
+    out.insert(
+        "service_tier_policy".into(),
+        json!(parsed_service_tier_policy),
     );
     out.insert("claude_client_policy".into(), claude_client_policy);
     let foreign = raw
@@ -3871,6 +3889,94 @@ mod saturation_attribute_tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "invalid_thinking_signature_replace_mode");
+    }
+
+    #[test]
+    fn service_tier_policy_validates_openai_only_and_rejects_non_openai_overrides() {
+        use super::validate_pool_input;
+
+        let created = validate_pool_input(
+            &json!({"name": "OpenAIPool", "provider_scope": "openai"}),
+            None,
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(created["service_tier_policy"], "follow_client");
+
+        for policy in ["follow_client", "force_fast", "force_standard"] {
+            let out = validate_pool_input(
+                &json!({
+                    "name": "OpenAIPool",
+                    "provider_scope": "openai",
+                    "service_tier_policy": policy
+                }),
+                None,
+                &json!({}),
+            )
+            .unwrap();
+            assert_eq!(out["service_tier_policy"], policy);
+        }
+
+        let existing = json!({
+            "name": "OpenAIPool",
+            "slug": "openai-pool",
+            "provider_scope": "openai",
+            "system_prompt_mode": "passthrough",
+            "service_tier_policy": "force_fast"
+        });
+        let renamed =
+            validate_pool_input(&json!({"name": "OpenAIPool2"}), Some(&existing), &json!({}))
+                .unwrap();
+        assert_eq!(renamed["service_tier_policy"], "force_fast");
+
+        for policy in [json!("unknown"), json!(["force_fast"]), json!([])] {
+            let err = validate_pool_input(
+                &json!({ "service_tier_policy": policy }),
+                Some(&existing),
+                &json!({}),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "invalid_service_tier_policy");
+        }
+
+        for scope in ["anthropic", "google", "mixed", "api"] {
+            for policy in ["force_fast", "force_standard"] {
+                let err = validate_pool_input(
+                    &json!({
+                        "name": format!("Pool-{scope}"),
+                        "provider_scope": scope,
+                        "service_tier_policy": policy
+                    }),
+                    None,
+                    &json!({}),
+                )
+                .unwrap_err();
+                assert_eq!(err.code, "pool_service_tier_unsupported_provider");
+            }
+            let default_ok = validate_pool_input(
+                &json!({
+                    "name": format!("Pool-{scope}-ok"),
+                    "provider_scope": scope,
+                    "service_tier_policy": "follow_client"
+                }),
+                None,
+                &json!({}),
+            )
+            .unwrap();
+            assert_eq!(default_ok["service_tier_policy"], "follow_client");
+        }
+
+        let bad = validate_pool_input(
+            &json!({
+                "name": "OpenAIPool",
+                "provider_scope": "openai",
+                "service_tier_policy": "ultra_fast"
+            }),
+            None,
+            &json!({}),
+        )
+        .unwrap_err();
+        assert_eq!(bad.code, "invalid_service_tier_policy");
     }
 
     #[test]

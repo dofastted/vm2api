@@ -1,16 +1,18 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { ImportPage } from '@/features/import'
 
-type ImportTab = 'account' | 'onboard' | 'package' | 'codex' | 'siwc' | 'gemini'
-
-const IMPORT_TABS: readonly ImportTab[] = [
+const IMPORT_TABS = [
+  'claude',
+  'manual',
   'account',
   'onboard',
   'package',
   'codex',
   'siwc',
   'gemini',
-]
+] as const
+
+type ImportTab = (typeof IMPORT_TABS)[number]
 
 export const Route = createFileRoute('/_authenticated/import')({
   validateSearch: (

@@ -76,7 +76,7 @@ export function recoverCopy(vm: Vm): {
     const also = vmCooldown(vm) || vmCircuit(vm)
     return {
       title: '解除受限',
-      desc: `${vm.id} 因降智受限，现在只接测试和图片请求。解除后会重新接普通请求；如果仍然降智，之后检测到会再次受限。${also ? '冷却 / 熔断也会一并清除。' : ''}`,
+      desc: `${vm.id} 因降智受限，已暂停${vm.openai_degradation.image_key_available === false ? '文本和生图' : '文本'}请求。解除后会按预热设置重新接普通请求。如果仍然降智，之后检测到会再次受限。${also ? '冷却 / 熔断也会一并清除。' : ''}`,
       confirmText: '解除受限',
       done: also ? '已解除受限，并清除冷却 / 熔断' : '已解除受限',
     }

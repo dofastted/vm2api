@@ -5,7 +5,7 @@ use crate::wire::anthropic::{
     push_bounded_tail, push_classified_directive, split_data_url,
 };
 use crate::wire::error_localize::is_context_length_exceeded_message;
-use crate::wire::gemini::is_mock_thought_signature;
+use crate::wire::gemini::{is_real_gemini_thought_signature, lookup_gemini_signature_owner};
 use crate::wire::{
     ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse,
     ResponseIds, WireError, parse_inline_document_resource,
@@ -61,18 +61,18 @@ fn extract_google_thought_signature(obj: &Map<String, Value>) -> Option<VendorSi
         .or_else(|| obj.get("thought_signature"))
         .or_else(|| obj.get("thoughtSignature"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !is_mock_thought_signature(s))?;
-    Some(VendorSignature::new(VendorProto::Gemini, None, raw))
+        .map(str::trim)?;
+    Some(VendorSignature::new(
+        VendorProto::Gemini,
+        lookup_gemini_signature_owner(raw),
+        raw,
+    ))
+    .filter(is_real_gemini_thought_signature)
 }
 
 fn gemini_passthrough_sig(sig: Option<&VendorSignature>) -> Option<String> {
-    sig.filter(|s| {
-        s.proto == VendorProto::Gemini
-            && !s.raw_signature.is_empty()
-            && !is_mock_thought_signature(&s.raw_signature)
-    })
-    .map(|s| s.raw_signature.clone())
+    sig.filter(|s| is_real_gemini_thought_signature(s))
+        .map(|s| s.raw_signature.clone())
 }
 
 fn unix_timestamp_secs() -> u64 {
@@ -909,13 +909,24 @@ fn parse_chat_messages(
                     });
                 }
 
-                let texts = extract_chat_text_parts(mobj.get("content"))?;
-                for text_part in texts {
+                let mut msg_sig = if mobj
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+                {
+                    extract_google_thought_signature(mobj)
+                } else {
+                    None
+                };
+                let mut texts = extract_chat_text_parts(mobj.get("content"))?;
+                if texts.is_empty() && msg_sig.is_some() {
+                    texts.push(String::new());
+                }
+                for mut text_part in texts {
                     if !had_explicit_reasoning {
                         if let Some((think_inner, rest_text)) =
                             split_leading_think_outside_fences(&text_part)
                         {
-                            preview.push_assistant_tail_text(rest_text, is_trailing_msg);
                             if !think_inner.is_empty() {
                                 req.items.push(FlatItem {
                                     turn_index: 0,
@@ -932,26 +943,17 @@ fn parse_chat_messages(
                                     readonly_protected: false,
                                 });
                             }
-                            if !rest_text.is_empty() {
-                                req.items
-                                    .push(FlatItem::assistant_text(0, rest_text.to_owned()));
-                            }
-                            continue;
+                            text_part = rest_text.to_owned();
                         }
                     }
                     preview.push_assistant_tail_text(&text_part, is_trailing_msg);
-                    let msg_sig = if mobj.get("tool_calls").and_then(Value::as_array).is_none() {
-                        extract_google_thought_signature(mobj)
-                    } else {
-                        None
-                    };
                     if !text_part.is_empty() || msg_sig.is_some() {
                         req.items.push(FlatItem {
                             turn_index: 0,
                             role: FlatRole::Assistant,
                             block: FlatBlock::Text {
                                 text: text_part,
-                                signature: msg_sig,
+                                signature: msg_sig.take(),
                                 phase: None,
                             },
                             block_boundary: true,
@@ -2054,6 +2056,7 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
             }
             FlatStreamEvent::TextSignature { signature, .. } => {
                 if let Some(sig) = gemini_passthrough_sig(Some(&signature)) {
+                    self.pending_gemini_thought_signature = None;
                     self.emit_delta_chunk(
                         out,
                         json!({
@@ -2110,7 +2113,7 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
                     call_id
                 };
                 let thought_sig = gemini_passthrough_sig(signature.as_ref())
-                    .or_else(|| self.pending_gemini_thought_signature.take());
+                    .or(self.pending_gemini_thought_signature.take());
                 self.has_tool_call = true;
                 self.tool_calls.insert(
                     index,
@@ -2250,7 +2253,13 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
                     reason
                 };
                 let fr = chat_wire_finish_reason(&effective);
-                self.emit_delta_chunk(out, json!({}), Some(fr));
+                let mut delta = json!({});
+                if !self.has_tool_call
+                    && let Some(sig) = self.pending_gemini_thought_signature.take()
+                {
+                    delta["extra_content"] = json!({"google":{"thought_signature":sig}});
+                }
+                self.emit_delta_chunk(out, delta, Some(fr));
 
                 // Emit empty `choices: []` usage chunk before `[DONE]`.
                 let id = self.effective_id();
@@ -3060,6 +3069,67 @@ mod tests {
                     "chat tail_text_8kb must exclude {leaked:?}, got: {tail:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn chat_signature_survives_text_finish_and_empty_history_once() {
+        let sig = "CiQBIx_chat_pending_thought_5577";
+        let mut enc = OpenAiChatStreamEncoder::new();
+        let mut out = BytesMut::new();
+        for ev in [
+            FlatStreamEvent::ThinkingSignature {
+                index: 0,
+                signature: VendorSignature::new(VendorProto::Gemini, None, sig),
+            },
+            FlatStreamEvent::TextDelta {
+                index: 1,
+                text: "ok".into(),
+                phase: None,
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+                safeguard_results: None,
+            },
+        ] {
+            enc.encode(ev, &mut out).unwrap();
+        }
+        let sse = std::str::from_utf8(&out).unwrap();
+        assert_eq!(sse.matches(sig).count(), 1, "{sse}");
+        let end: Value = serde_json::from_str(
+            sse.lines()
+                .find_map(|line| {
+                    line.strip_prefix("data: ")
+                        .filter(|data| data.contains(sig))
+                })
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(end["choices"][0]["finish_reason"], "stop");
+        assert_eq!(
+            end["choices"][0]["delta"]["extra_content"]["google"]["thought_signature"],
+            sig
+        );
+    }
+
+    #[test]
+    fn chat_signature_is_parsed_once_per_assistant_message() {
+        let sig = "CiQBIx_chat_history_5577";
+        for content in [
+            Value::Null,
+            json!(""),
+            json!([{"type":"text","text":"a"},{"type":"text","text":"b"}]),
+        ] {
+            let raw = json!({"model":"gemini-3-pro", "messages":[
+                {"role":"user","content":"test"},
+                {"role":"assistant","content":content,"extra_content":{"google":{"thought_signature":sig}}},
+                {"role":"user","content":"continue"}
+            ]});
+            let req = OpenAiChatWireParser
+                .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &HeaderMap::new())
+                .unwrap();
+            assert_eq!(req.items.iter().filter(|i| matches!(&i.block, FlatBlock::Text { signature:Some(s), .. } if s.raw_signature == sig)).count(), 1, "{content}");
         }
     }
 

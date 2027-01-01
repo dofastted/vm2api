@@ -40,6 +40,12 @@ pub enum UpgradeStart {
 }
 
 #[async_trait]
+pub trait UpgradeMaintenance: Send + Sync {
+    fn status(&self) -> Value;
+    async fn command(&self, action: &str, input: &Value) -> Result<(), &'static str>;
+}
+
+#[async_trait]
 pub trait ReleaseSource: Send + Sync {
     async fn latest(&self, cache_ms: Option<u64>) -> LatestRelease;
     async fn upgrade_status(&self) -> Option<Value>;
@@ -412,6 +418,7 @@ fn no_release() -> Response {
 async fn version(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
+    gate: Option<Extension<Arc<dyn UpgradeMaintenance>>>,
 ) -> Response {
     let Some(r) = release_deps(&state) else {
         return no_release();
@@ -422,7 +429,10 @@ async fn version(
         "1" | "true"
     );
     let upgrade = r.source.upgrade_status().await;
-    let status = build_update_status(&r, upgrade, refresh.then_some(0)).await;
+    let mut status = build_update_status(&r, upgrade, refresh.then_some(0)).await;
+    if let Some(Extension(gate)) = gate {
+        status["maintenance"] = gate.status();
+    }
     json(StatusCode::OK, &ok(status))
 }
 
@@ -439,11 +449,16 @@ async fn changelog(State(state): State<PanelState>) -> Response {
     )
 }
 
-async fn update(State(state): State<PanelState>, body: Body) -> Response {
+async fn update(
+    State(state): State<PanelState>,
+    gate: Option<Extension<Arc<dyn UpgradeMaintenance>>>,
+    auth: Option<Extension<crate::auth::AuthContext>>,
+    body: Body,
+) -> Response {
     let Some(r) = release_deps(&state) else {
         return no_release();
     };
-    let b = read_json_body_or_empty(body, 8192).await;
+    let mut b = read_json_body_or_empty(body, 128 * 1024).await;
     let confirm = b.get("confirm") == Some(&Value::Bool(true));
     let raw_version = b
         .get("version")
@@ -459,6 +474,63 @@ async fn update(State(state): State<PanelState>, body: Body) -> Response {
             &json!({ "ok": false, "error": { "message": message, "code": code }, "data": data }),
         )
     };
+    if b.get("maintenance").is_some() {
+        let Some(Extension(gate)) = gate else {
+            return fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "maintenance_unavailable",
+                "维护模式不可用",
+                None,
+            );
+        };
+        if !confirm {
+            return fail(
+                StatusCode::BAD_REQUEST,
+                "confirmation_required",
+                "请确认维护操作",
+                None,
+            );
+        }
+        if b["maintenance"] == "force_resume" {
+            if !auth.is_some_and(|Extension(ctx)| {
+                matches!(
+                    ctx.kind,
+                    crate::auth::AuthKind::Session | crate::auth::AuthKind::Master
+                ) && ctx.identity().role == crate::acl::PanelRole::Admin
+            }) {
+                return fail(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "仅管理员可强制恢复放行",
+                    None,
+                );
+            }
+            b["helper_state"] = r
+                .source
+                .upgrade_status()
+                .await
+                .and_then(|v| v.get("state").cloned())
+                .unwrap_or(Value::Null);
+        }
+        b["previous"] = json!(format!("v{}", r.running_version));
+        if let Err(message) = gate
+            .command(b["maintenance"].as_str().unwrap_or_default(), &b)
+            .await
+        {
+            return fail(
+                StatusCode::CONFLICT,
+                "maintenance_failed",
+                message,
+                Some(gate.status()),
+            );
+        }
+        return json(
+            StatusCode::OK,
+            &ok(json!({
+                "current_tag": format!("v{}", r.running_version), "maintenance": gate.status()
+            })),
+        );
+    }
     let requested = match given {
         Some(v) => match parse_release_tag(v) {
             Some(p) => Some(p),
@@ -514,6 +586,11 @@ async fn update(State(state): State<PanelState>, body: Body) -> Response {
             StatusCode::OK,
             &ok(with(&[("message", json!("already_latest"))])),
         );
+    }
+    if let Some(Extension(gate)) = &gate
+        && let Err(message) = gate.command("prepare", &b).await
+    {
+        return fail(StatusCode::CONFLICT, "maintenance_failed", message, None);
     }
     match r.source.start_upgrade(&target, &command).await {
         UpgradeStart::NoDeployment => json(

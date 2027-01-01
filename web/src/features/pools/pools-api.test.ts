@@ -493,6 +493,36 @@ describe('listSchedulerPools', () => {
     }
   })
 
+  it('preserves service_tier_policy on openai pools and clamps non-openai pools to follow_client', async () => {
+    for (const policy of [
+      'follow_client',
+      'force_fast',
+      'force_standard',
+    ] as const) {
+      next = (_path?: string, init?: RequestInit) => {
+        const patch = JSON.parse(String(init?.body))
+        expect(patch).toEqual({ service_tier_policy: policy })
+        return {
+          pool: { id: 'p-openai', provider_scope: 'openai', ...patch },
+        }
+      }
+      const saved = await updateSchedulerPool('p-openai', {
+        service_tier_policy: policy,
+      })
+      expect(saved.service_tier_policy).toBe(policy)
+    }
+
+    next = () => ({
+      pool: {
+        id: 'p-mixed',
+        provider_scope: 'mixed',
+        service_tier_policy: 'force_fast',
+      },
+    })
+    const mixed = await updateSchedulerPool('p-mixed', {})
+    expect(mixed.service_tier_policy).toBe('follow_client')
+  })
+
   it('renders 跟随全局 on PoolsListPage for inherit pools while keeping explicit labels', () => {
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: 0 } },

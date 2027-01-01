@@ -92,10 +92,10 @@ export const VM_CONFIG_DEFAULTS: VmRoutingConfig = {
   disk_gb: 1,
   cpu_model: 'host',
   smbios: {
-    manufacturer: 'Dell Inc.',
-    product: 'OptiPlex 7090',
+    manufacturer: 'Standard PC Systems',
+    product: 'Workstation WS-500',
     version: '1.0',
-    family: 'OptiPlex',
+    family: 'Workstation',
   },
   mac_oui: '52:54:00',
   allow_tcg: false,
@@ -107,7 +107,20 @@ export function isRuntimeType(value: unknown): value is RuntimeType {
 
 export function normalizeComputerOs(value: unknown): ComputerOsOption | null {
   if (typeof value !== 'string') return null
-  return value.trim().toLowerCase() === 'linux' ? 'linux' : null
+  switch (value.trim().toLowerCase()) {
+    case 'linux':
+      return 'linux'
+    case 'macos':
+    case 'darwin':
+      return 'macos'
+    case 'windows':
+    case 'win32':
+      return 'windows'
+    case 'auto':
+      return 'linux'
+    default:
+      return null
+  }
 }
 
 export function isDefaultPlatform(value: unknown): value is VmDefaultPlatform {
@@ -301,7 +314,7 @@ export function vmConfigFieldErrors(raw: unknown): VmConfigFieldErrors {
     src.default_computer_os != null &&
     normalizeComputerOs(src.default_computer_os) == null
   ) {
-    errors.default_computer_os = '仅支持 linux'
+    errors.default_computer_os = '须为 linux、macos、windows 或 auto'
   }
   if (src.memory != null && !isMemoryOption(src.memory)) {
     errors.memory = `内存须为 ${VM_MEMORY_OPTIONS.join(' / ')}`

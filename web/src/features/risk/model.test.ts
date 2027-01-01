@@ -730,62 +730,48 @@ describe('Safe-JEV provider label and strict consent version', () => {
       hasValidSafeJevConsent({
         consent_accepted: true,
         consent_version: '',
-        consent_required_version: 'safe-jev-test-v1',
-      })
-    ).toBe(false)
-    expect(
-      hasValidSafeJevConsent({
-        consent_accepted: true,
-        consent_version: 'stale-v0',
-        consent_required_version: 'safe-jev-test-v1',
+        consent_required_version: 'safe-jev-test-v2',
       })
     ).toBe(false)
     expect(
       hasValidSafeJevConsent({
         consent_accepted: true,
         consent_version: 'safe-jev-test-v1',
-        consent_required_version: 'safe-jev-test-v1',
+        consent_required_version: 'safe-jev-test-v2',
+      })
+    ).toBe(false)
+    expect(
+      hasValidSafeJevConsent({
+        consent_accepted: true,
+        consent_version: 'safe-jev-test-v2',
+        consent_required_version: 'safe-jev-test-v2',
       })
     ).toBe(true)
 
     expect(
-      buildSafeJevSavePayload(
-        {
-          consent_accepted: true,
-          consent_version: '',
-          consent_required_version: 'safe-jev-test-v1',
-          feedback_enabled: true,
-          feedback_api_key_ids: ['ak-1'],
-        },
-        true
-      )
+      buildSafeJevSavePayload({
+        consent_accepted: true,
+        consent_version: '',
+        consent_required_version: 'safe-jev-test-v2',
+      })
     ).toEqual({
       consent_accepted: false,
       consent_version: '',
-      feedback_enabled: false,
-      feedback_api_key_ids: ['ak-1'],
     })
 
     expect(
-      buildSafeJevSavePayload(
-        {
-          consent_accepted: true,
-          consent_version: 'safe-jev-test-v1',
-          consent_required_version: 'safe-jev-test-v1',
-          feedback_enabled: true,
-          feedback_api_key_ids: ['ak-1'],
-        },
-        true
-      )
+      buildSafeJevSavePayload({
+        consent_accepted: true,
+        consent_version: 'safe-jev-test-v2',
+        consent_required_version: 'safe-jev-test-v2',
+      })
     ).toEqual({
       consent_accepted: true,
-      consent_version: 'safe-jev-test-v1',
-      feedback_enabled: true,
-      feedback_api_key_ids: ['ak-1'],
+      consent_version: 'safe-jev-test-v2',
     })
   })
 
-  it('rejects mixing Safe-JEV and other JEV providers in endpoint lists and bound keys', () => {
+  it('rejects mixing Safe-JEV host into non-Safe-JEV providers and ignores endpoints for safe_jev', () => {
     expect(isSafeJevHost('https://jevtest.tersemind.cn')).toBe(true)
     expect(isSafeJevHost('https://jevtest.tersemind.cn/v1/systemone')).toBe(
       true
@@ -799,10 +785,9 @@ describe('Safe-JEV provider label and strict consent version', () => {
     expect(defaultModelForProvider('safe_jev')).toBe('M84')
     expect(defaultModelForProvider('jev')).toBe('jev-latest')
 
-    // Valid single-provider configs
     expect(
       validateJevProviderEndpoints('safe_jev', [
-        { base_url: 'https://jevtest.tersemind.cn', keys: ['sk-sj-1'] },
+        { base_url: 'https://api.typesafe.ai', keys: ['sk-ts-1'] },
       ])
     ).toBeNull()
     expect(
@@ -812,39 +797,12 @@ describe('Safe-JEV provider label and strict consent version', () => {
       ])
     ).toBeNull()
 
-    // Invalid: Safe-JEV selected with non-Safe-JEV address
-    expect(
-      validateJevProviderEndpoints('safe_jev', [
-        { base_url: 'https://api.typesafe.ai', keys: ['sk-ts-1'] },
-      ])
-    ).toContain('Safe-JEV')
-
-    // Invalid: Safe-JEV selected with mixed addresses
-    expect(
-      validateJevProviderEndpoints('safe_jev', [
-        { base_url: 'https://jevtest.tersemind.cn', keys: ['sk-sj-1'] },
-        { base_url: 'https://api.typesafe.ai', keys: ['sk-ts-1'] },
-      ])
-    ).toContain('不能混用')
-
-    // Invalid: Safe-JEV selected with bound non-Safe-JEV key line
-    expect(
-      validateJevProviderEndpoints('safe_jev', [
-        {
-          base_url: 'https://jevtest.tersemind.cn',
-          keys: ['https://api.typesafe.ai sk-ts-1'],
-        },
-      ])
-    ).toContain('不能混用')
-
-    // Invalid: non-Safe-JEV selected with Safe-JEV address
     expect(
       validateJevProviderEndpoints('jev', [
         { base_url: 'https://jevtest.tersemind.cn', keys: ['sk-sj-1'] },
       ])
     ).toContain('jevtest.tersemind.cn')
 
-    // Invalid: non-Safe-JEV selected with Safe-JEV bound key line
     expect(
       validateJevProviderEndpoints('laya', [
         {

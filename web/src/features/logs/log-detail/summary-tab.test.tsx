@@ -6,7 +6,18 @@ import { ModelDisplayWithRedirect } from '../log-cells'
 import { SummaryTab } from './summary-tab'
 
 vi.mock('@tanstack/react-router', () => ({
-  Link: ({ children }: { children?: React.ReactNode }) => <a>{children}</a>,
+  Link: ({
+    children,
+    to,
+    search,
+  }: {
+    children?: React.ReactNode
+    to: string
+    search?: Record<string, string>
+  }) => {
+    const query = new URLSearchParams(search).toString()
+    return <a href={query ? `${to}?${query}` : to}>{children}</a>
+  },
 }))
 
 function baseRow(overrides: Partial<UsageLogRow> = {}): UsageLogRow {
@@ -691,6 +702,20 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     )
   }
 
+  it.each(['no_eligible_accounts', 'quota_5h_safety', 'upstream_rate_limit'])(
+    'opens platform selection from %s',
+    (errorCode) => {
+      const statusCode = errorCode === 'no_eligible_accounts' ? 503 : 429
+      const html = renderSummary({
+        statusCode,
+        upstreamStatus: statusCode,
+        errorCode,
+        errorDetails: {},
+      })
+      expect(html).toContain('href="/import">导入新账号')
+    }
+  )
+
   it('hoists error details with next-step resolution actions above metrics and hides zero-cost billing on failed requests', () => {
     const authHtml = renderSummary({
       statusCode: 401,
@@ -964,5 +989,44 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     )
     expect(noSlotMember).toContain('查看虚拟机状态')
     expect(noSlotMember).not.toContain('导入新账号')
+  })
+
+  it('renders serviceTierTrace on a 200 success row without triggering the red error block', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={baseRow({
+            statusCode: 200,
+            upstreamStatus: 200,
+            finalState: 'verified',
+            errorCode: null,
+            errorMessage: null,
+            upstreamType: null,
+            serviceTier: 'standard',
+            upstreamServiceTier: 'default',
+            serviceTierTrace: {
+              policy: 'force_fast',
+              client: null,
+              outbound: 'priority',
+              upstream: 'default',
+              fallbackReason: null,
+              upstreamFallback: true,
+              upstreamUnknown: false,
+            },
+            errorDetails: {
+              service_tier_trace: {
+                policy: 'force_fast',
+                outbound: 'priority',
+              },
+            },
+          })}
+          scrollToRedirect={false}
+        />
+      </TooltipProvider>
+    )
+    expect(html).toContain('推理速度档位核对')
+    expect(html).toContain('强制 Fast (force_fast)')
+    expect(html).toContain('default（上游回显回落）')
+    expect(html).not.toContain('错误信息')
   })
 })

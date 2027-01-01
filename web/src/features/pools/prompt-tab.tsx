@@ -4,17 +4,20 @@ import type {
   ClientSystemPolicy,
   PromptMaskMode,
   SchedulerPool,
+  ServiceTierPolicy,
   SystemPromptMode,
   SystemPromptPreset,
   ThinkingSignatureReplaceMode,
 } from '@/types/panel-pools'
 import {
+  AlertTriangle,
   Info,
   Lock,
   Save,
   ShieldCheck,
   ShieldOff,
   Sparkles,
+  Zap,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
@@ -45,8 +48,10 @@ import {
   normalizePoolAllowedModelsList,
   normalizePoolPromptPreset,
   normalizePromptMaskMode,
+  normalizeServiceTierPolicy,
   normalizeThinkingSignatureReplaceMode,
   PROVIDER_SCOPE_LABELS,
+  SERVICE_TIER_POLICY_LABELS,
   shouldResetPoolDraft,
   SYSTEM_PROMPT_MAX_BYTES,
   SYSTEM_PROMPT_PRESET_LABELS,
@@ -63,6 +68,7 @@ type PromptSnapshot = {
   clientPolicy: ClientSystemPolicy
   promptMaskMode: PromptMaskMode
   thinkingSignatureReplaceMode: ThinkingSignatureReplaceMode
+  serviceTierPolicy: ServiceTierPolicy
   allowedModels: string[]
 }
 
@@ -71,6 +77,7 @@ function promptSnapshotFromPool(
   locked: boolean
 ): PromptSnapshot {
   const mode = locked ? 'passthrough' : pool.system_prompt_mode
+  const isOpenAi = pool.provider_scope === 'openai'
   return {
     mode,
     preset: normalizePoolPromptPreset(pool.system_prompt_preset),
@@ -85,6 +92,9 @@ function promptSnapshotFromPool(
         : normalizeThinkingSignatureReplaceMode(
             pool.thinking_signature_replace_mode
           ),
+    serviceTierPolicy: isOpenAi
+      ? normalizeServiceTierPolicy(pool.service_tier_policy)
+      : 'follow_client',
     allowedModels: normalizePoolAllowedModelsList(pool.allowed_models),
   }
 }
@@ -169,19 +179,25 @@ export function PoolPromptTab({
     useState<ThinkingSignatureReplaceMode>(
       () => baseline.thinkingSignatureReplaceMode
     )
+  const [serviceTierPolicy, setServiceTierPolicy] = useState<ServiceTierPolicy>(
+    () => baseline.serviceTierPolicy
+  )
   const [allowedModels, setAllowedModels] = useState<string[]>(
     () => baseline.allowedModels
   )
   const [zeroConfirmOpen, setZeroConfirmOpen] = useState(false)
 
+  const isOpenAi = pool.provider_scope === 'openai'
   const allowedModelsDirty =
     allowedModels.join('\0') !== baseline.allowedModels.join('\0')
+  const serviceTierDirty =
+    isOpenAi && serviceTierPolicy !== baseline.serviceTierPolicy
 
   const effectiveThinkingSigMode: ThinkingSignatureReplaceMode =
     mode === 'zero_inject' ? thinkingSignatureReplaceMode : 'inherit'
 
   const dirty = locked
-    ? allowedModelsDirty
+    ? allowedModelsDirty || serviceTierDirty
     : allowedModelsDirty ||
       mode !== baseline.mode ||
       preset !== baseline.preset ||
@@ -212,6 +228,7 @@ export function PoolPromptTab({
     setClientPolicy(next.clientPolicy)
     setPromptMaskMode(next.promptMaskMode)
     setThinkingSignatureReplaceMode(next.thinkingSignatureReplaceMode)
+    setServiceTierPolicy(next.serviceTierPolicy)
     setAllowedModels(next.allowedModels)
   }, [pool, locked, dirty])
 
@@ -238,6 +255,9 @@ export function PoolPromptTab({
     mutationFn: (submitted: PromptSnapshot) =>
       updateSchedulerPool(pool.id, {
         allowed_models: submitted.allowedModels,
+        ...(isOpenAi
+          ? { service_tier_policy: submitted.serviceTierPolicy }
+          : {}),
         ...(locked
           ? {}
           : {
@@ -269,6 +289,9 @@ export function PoolPromptTab({
           ? next.allowedModels
           : prev
       )
+      setServiceTierPolicy((prev) =>
+        prev === submitted.serviceTierPolicy ? next.serviceTierPolicy : prev
+      )
       if (savedPool?.id === pool.id) {
         qc.setQueryData(schedulerPoolDetailKey(pool.id), savedPool)
       }
@@ -292,6 +315,7 @@ export function PoolPromptTab({
       locked || mode !== 'zero_inject'
         ? 'inherit'
         : thinkingSignatureReplaceMode,
+    serviceTierPolicy: isOpenAi ? serviceTierPolicy : 'follow_client',
     allowedModels: [...allowedModels],
   })
 
@@ -316,6 +340,88 @@ export function PoolPromptTab({
           providerScope={pool.provider_scope}
           disabled={saveMut.isPending}
         />
+        {isOpenAi ? (
+          <div className='space-y-3 rounded-lg border bg-card p-4'>
+            <div className='flex flex-wrap items-center justify-between gap-2'>
+              <Label
+                htmlFor='pool-service-tier-policy'
+                className='flex items-center gap-1.5 text-sm font-medium'
+              >
+                <Zap className='size-4 text-amber-500' />
+                推理速度（service_tier）
+              </Label>
+              <Badge variant='outline' className='font-mono text-[11px]'>
+                {serviceTierPolicy}
+              </Badge>
+            </div>
+            <Select
+              value={serviceTierPolicy}
+              onValueChange={(v) =>
+                setServiceTierPolicy(normalizeServiceTierPolicy(v))
+              }
+              disabled={saveMut.isPending}
+            >
+              <SelectTrigger
+                id='pool-service-tier-policy'
+                className='w-full sm:w-72'
+              >
+                <SelectValue
+                  placeholder={SERVICE_TIER_POLICY_LABELS[serviceTierPolicy]}
+                />
+              </SelectTrigger>
+              <SelectContent>
+                {(
+                  Object.keys(SERVICE_TIER_POLICY_LABELS) as ServiceTierPolicy[]
+                ).map((policy) => (
+                  <SelectItem key={policy} value={policy}>
+                    {SERVICE_TIER_POLICY_LABELS[policy]}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <p className='text-xs text-muted-foreground'>
+              控制本 OpenAI / Codex 分组池的出站{' '}
+              <code className='font-mono'>service_tier</code>
+              ：HTTP 流式、非流式及 WebSocket 每次{' '}
+              <code className='font-mono'>response.create</code>{' '}
+              均执行同一策略；跨池溢出/重试按最终命中的池重新判断。保存后对新请求热生效，已有生成不中断；如客户端保持长连接，新帧将自动生效。
+            </p>
+            {serviceTierPolicy === 'force_fast' ? (
+              <Alert className='border-amber-300 bg-amber-50/70 dark:border-amber-800 dark:bg-amber-950/30'>
+                <AlertTriangle className='size-4 text-amber-600' />
+                <AlertTitle>强制 Fast 会消耗更多账号额度与积分</AlertTitle>
+                <AlertDescription className='pt-1 text-xs'>
+                  <p>
+                    开启后，即使客户端未指定 Fast 或传入{' '}
+                    <code className='font-mono'>default</code> /{' '}
+                    <code className='font-mono'>auto</code> /{' '}
+                    <code className='font-mono'>flex</code>
+                    ，网关也会对支持的模型与端点统一写入{' '}
+                    <code className='font-mono'>
+                      service_tier: &quot;priority&quot;
+                    </code>
+                    ，会显著加快配额与积分消耗（通常约 2×）。模型或端点不支持
+                    Fast 时会自动回退到标准档并记入请求日志。
+                  </p>
+                </AlertDescription>
+              </Alert>
+            ) : serviceTierPolicy === 'force_standard' ? (
+              <Alert className='border-border bg-muted/40'>
+                <Info className='size-4' />
+                <AlertTitle>强制 Standard（标准档）</AlertTitle>
+                <AlertDescription className='pt-1 text-xs'>
+                  <p>
+                    即使客户端显式传入{' '}
+                    <code className='font-mono'>priority</code> /{' '}
+                    <code className='font-mono'>fast</code> 或使用{' '}
+                    <code className='font-mono'>-fast</code>{' '}
+                    别名，也会按基模型和标准档出站与计价，便于控制额度消耗。
+                  </p>
+                </AlertDescription>
+              </Alert>
+            ) : null}
+          </div>
+        ) : null}
         <Alert className='border-border bg-muted/40'>
           <Lock className='size-4' />
           <AlertTitle>
@@ -338,7 +444,7 @@ export function PoolPromptTab({
           <Button
             type='button'
             size='sm'
-            disabled={!allowedModelsDirty || saveMut.isPending}
+            disabled={!dirty || saveMut.isPending}
             loading={saveMut.isPending}
             onClick={() => saveMut.mutate(buildSnapshot())}
           >

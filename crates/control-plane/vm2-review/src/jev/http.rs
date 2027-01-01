@@ -16,7 +16,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tokio::time::Instant;
 
@@ -98,7 +98,11 @@ pub enum JudgeReply {
         request_id: Option<String>,
     },
     /// Non-2xx. Never propagate response text to a log or the requesting client.
-    Status { status: u16, outcome: &'static str },
+    Status {
+        status: u16,
+        outcome: &'static str,
+        retry_after_ms: Option<i64>,
+    },
     /// 2xx headers arrived, then reading the body failed (deadline or connection lost): Node has
     /// already recorded the status when `response.json()` throws.
     BodyFailed { status: u16, failure: JudgeFailure },
@@ -142,12 +146,39 @@ impl ReqwestTransport {
     }
 }
 
+pub fn retry_after_ms(headers: &reqwest::header::HeaderMap, now: SystemTime) -> Option<i64> {
+    let mut values = headers.get_all(reqwest::header::RETRY_AFTER).iter();
+    let raw = values.next()?.to_str().ok()?.trim();
+    if values.next().is_some() {
+        return None;
+    }
+    if raw.bytes().all(|b| b.is_ascii_digit()) {
+        let secs = raw.parse::<u64>().ok()?;
+        let end = now.checked_add(Duration::from_secs(secs))?;
+        if end.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs() >= 253_402_300_800 {
+            return None;
+        }
+        return i64::try_from(secs.checked_mul(1000)?).ok();
+    }
+    let delay = httpdate::parse_http_date(raw)
+        .ok()?
+        .duration_since(now)
+        .ok()?;
+    i64::try_from(delay.as_millis()).ok()
+}
+
 impl JudgeTransport for ReqwestTransport {
     fn send(&self, req: JudgeRequest) -> JudgeFuture<'_> {
         Box::pin(async move {
             let left = req.deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(JudgeFailure::Timeout);
+            }
+            if let Some(builtin) = super::config::safe_jev_builtin_api_key()
+                && req.api_key == builtin
+                && !super::config::is_safe_jev_verdict_url(&req.url)
+            {
+                return Err(JudgeFailure::Network);
             }
             let mut rb = self
                 .client
@@ -172,8 +203,13 @@ impl JudgeTransport for ReqwestTransport {
             };
             let status = resp.status().as_u16();
             if !resp.status().is_success() {
+                let retry_after_ms = retry_after_ms(resp.headers(), SystemTime::now());
                 let outcome = read_http_error(resp, req.deadline).await;
-                return Ok(JudgeReply::Status { status, outcome });
+                return Ok(JudgeReply::Status {
+                    status,
+                    outcome,
+                    retry_after_ms,
+                });
             }
             let request_id = resp
                 .headers()

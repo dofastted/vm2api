@@ -2247,7 +2247,11 @@ pub(crate) async fn closure_1_6_sideband_observability_evidence_and_atomic_windo
         ev_rows.iter().any(|(_, k, _, _)| k == "session_snapshot"),
         "expected session_snapshot evidence row, got: {ev_rows:?}"
     );
-    for (ev_id, _, _, _) in &ev_rows {
+    assert_eq!(
+        ev_rows.iter().filter(|(_, k, _, _)| k == "refusal").count(),
+        1
+    );
+    for (ev_id, kind, _, _) in &ev_rows {
         let (_row, sha_ok, verified) = wired
             .store
             .observability
@@ -2257,6 +2261,12 @@ pub(crate) async fn closure_1_6_sideband_observability_evidence_and_atomic_windo
             .expect("evidence row and gzip file must exist");
         assert!(sha_ok, "evidence file SHA-256 verification must pass");
         assert!(verified.is_object());
+        if kind == "refusal" {
+            assert_eq!(
+                verified["body"]["messages"][0]["content"],
+                "trigger refusal"
+            );
+        }
     }
 
     // Verify atomic DB-side sliding window columns (`usage_5h`, `usage_1d`, `usage_7d`) were populated

@@ -159,6 +159,226 @@ fn text_req(id: &str) -> AcquireRequest {
     }
 }
 
+fn paused_image_slot(id: &str) -> NodeTelemetryUpdate {
+    NodeTelemetryUpdate {
+        node_key: format!("codex_vm:{id}").into(),
+        openai_degraded_restricted: Some(true),
+        restrict_images_on_degraded: Some(true),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn paused_image_slot_preserves_recovery_wait_for_a_peer() {
+    for reason in ["rate_limit_429", "overloaded_529"] {
+        let clock = Arc::new(ManualClock::new(1_770_000_000_000));
+        let engine = boot_engine_queued(
+            clock.clone(),
+            5,
+            vec![
+                codex_node("paused", None, None),
+                codex_node("peer", None, None),
+            ],
+            vec![paused_image_slot("paused")],
+            2500,
+        );
+        let mut snapshot = engine.config_snapshot().raw.clone();
+        snapshot.config_version += 1;
+        snapshot.pools[0].recovery_wait_ms = 2500;
+        assert!(
+            engine
+                .sync_config(ConfigSyncRequest {
+                    config_version: snapshot.config_version,
+                    config_snapshot: snapshot
+                })
+                .applied
+        );
+        let snap = engine.config_snapshot();
+        let rt = snap.get_node_rt("codex_vm:peer").unwrap();
+        {
+            let mut st = rt.inner.lock();
+            st.node_cooldown_until_ms = engine.now_ms() + 250;
+            st.node_cooldown_reason = Some(reason.into());
+            st.sync_fast(&rt.fast);
+        }
+        let mut req = image_req("recovery", 1);
+        req.no_queue = false;
+        let waiting = engine.acquire(req);
+        tokio::pin!(waiting);
+        let result = tokio::select! {
+            biased;
+            result = &mut waiting => result,
+            _ = tokio::task::yield_now() => {
+                assert_eq!(engine.live_snapshot().pools[0].queue_depth, 1);
+                clock.advance_ms(251);
+                waiting.await
+            }
+        };
+        let acquired = result.expect("a cooling peer should recover in the same pool");
+        assert_eq!(acquired.selected_node.node_key, "codex_vm:peer");
+        assert_eq!(acquired.explain.queue_kind, Some(QueueKind::Recovery));
+        engine.release(ReleaseRequest {
+            lease_id: acquired.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+        assert_eq!(
+            engine.daily_image_counts("codex_vm:paused", "UTC", engine.now_ms()),
+            (0, 0)
+        );
+    }
+}
+
+#[tokio::test]
+async fn paused_image_slot_preserves_capacity_and_transient_retry_queues() {
+    for transient in [false, true] {
+        let mut peer = codex_node("peer", None, None);
+        peer.capacity.max_concurrency = 1;
+        let engine = boot_engine_queued(
+            Arc::new(ManualClock::new(1_770_000_000_000)),
+            5,
+            vec![codex_node("paused", None, None), peer],
+            vec![paused_image_slot("paused")],
+            2500,
+        );
+        let held = engine.acquire(image_req("held", 1)).await.unwrap();
+        let mut req = image_req("waiting", 1);
+        req.no_queue = false;
+        if transient {
+            req.transient_tried_nodes
+                .push(held.selected_node.node_key.clone());
+        }
+        let waiting = engine.acquire(req);
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            result = &mut waiting => panic!("premature response for transient={transient}: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(engine.live_snapshot().pools[0].queue_depth, 1);
+        engine.release(ReleaseRequest {
+            lease_id: held.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+        let won = waiting.await.unwrap();
+        assert_eq!(won.explain.queue_kind, Some(QueueKind::Capacity));
+        assert_eq!(won.selected_node.node_id, "peer");
+        engine.release(ReleaseRequest {
+            lease_id: won.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+    }
+}
+
+#[tokio::test]
+async fn paused_image_slot_preserves_daily_limit() {
+    let engine = boot_engine_queued(
+        Arc::new(ManualClock::new(1_770_000_000_000)),
+        2,
+        vec![
+            codex_node("paused", None, None),
+            codex_node("peer", None, None),
+        ],
+        vec![paused_image_slot("paused"), used_today("peer", 2)],
+        2500,
+    );
+    let mut req = image_req("daily", 1);
+    req.no_queue = false;
+    let error = engine.acquire(req).await.unwrap_err();
+    assert!(error.explain().unwrap().daily_image_limit_exhausted);
+    assert_eq!(error.retry_after_sec(), Some(76_800));
+}
+
+#[tokio::test]
+async fn paused_image_pool_neither_waits_nor_charges_a_fallback_account() {
+    let clock = Arc::new(ManualClock::new(1_770_000_000_000));
+    let nodes = [
+        codex_node("local", None, None),
+        codex_node("other", None, None),
+    ];
+    let engine = boot_engine(clock, 5, nodes.to_vec(), vec![]);
+    let mut origin = pool_for(&nodes[..1]);
+    let mut other = pool_for(&nodes[1..]);
+    other.id = "fallback".into();
+    origin.fallback_pool_id = Some(other.id.clone());
+    origin.queue_wait_ms = 30_000;
+    let mut request = image_req("paused", 1);
+    request.no_queue = false;
+    request
+        .api_key_scope
+        .allowed_pool_ids
+        .push(other.id.clone());
+    let mut snapshot = engine.config_snapshot().raw.clone();
+    snapshot.config_version += 1;
+    snapshot.pools = vec![origin, other];
+    assert!(
+        engine
+            .sync_config(ConfigSyncRequest {
+                config_version: snapshot.config_version,
+                config_snapshot: snapshot,
+            })
+            .applied
+    );
+    engine.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::ControlPlane,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: nodes[0].node_key.clone(),
+            openai_degraded_restricted: Some(true),
+            restrict_images_on_degraded: Some(true),
+            ..Default::default()
+        }],
+    });
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        engine.acquire(request.clone()),
+    )
+    .await
+    .expect("paused account must not enter the queue");
+    assert!(
+        result.is_err(),
+        "a paused pool dispatched to a different pool"
+    );
+    let err = result.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::PoolExhausted);
+    assert!(
+        err.explain()
+            .unwrap()
+            .excluded
+            .iter()
+            .any(|e| e.detail == "openai_degraded_images_paused")
+    );
+    for node in &nodes {
+        assert_eq!(
+            engine.daily_image_counts(&node.node_key, "UTC", engine.now_ms()),
+            (0, 0)
+        );
+    }
+    request.request_id = "routed".into();
+    request.api_key_scope.resource_routes = request
+        .api_key_scope
+        .allowed_pool_ids
+        .iter()
+        .zip(nodes.iter())
+        .map(|(pool, node)| ResourceRoute {
+            pool_id: pool.clone(),
+            node_keys: vec![node.node_key.clone()],
+            preferred: false,
+        })
+        .collect();
+    let acquired = engine
+        .acquire(request)
+        .await
+        .expect("explicitly authorized second pool");
+    assert_eq!(acquired.selected_node.node_id, "other");
+    engine.release(ReleaseRequest {
+        lease_id: acquired.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+}
+
 #[tokio::test]
 async fn global_daily_image_limit_caps_images_spills_to_peer_and_never_blocks_text() {
     let now = 1_770_000_000_000u64;

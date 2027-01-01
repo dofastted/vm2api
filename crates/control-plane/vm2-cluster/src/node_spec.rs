@@ -36,7 +36,8 @@ pub const EGRESS_NOFILE: u64 = 1_048_576;
 pub const CUSTOM_OS_KERNEL_FILENAME: &str = "vmlinuz";
 pub const CUSTOM_OS_INITRD_FILENAME: &str = "initrd.img";
 pub const MANAGED_SETTINGS_D_REL: &str = "etc/claude-code/managed-settings.d";
-pub const OPTIONAL_REGULAR_ETC_FILES: [&str; 3] = ["os-release", "localtime", "timezone"];
+pub const OPTIONAL_REGULAR_ETC_FILES: [&str; 4] =
+    ["os-release", "debian_version", "localtime", "timezone"];
 
 fn trim_str(v: Option<&JsValue>) -> String {
     match v {
@@ -227,11 +228,17 @@ pub fn cluster_runtime_etc_binds(remote_dir: &str) -> Vec<String> {
 }
 
 pub fn cluster_regular_etc_binds(remote_dir: &str, names: &[String]) -> Vec<String> {
-    names
+    let mut out: Vec<String> = names
         .iter()
         .filter(|n| OPTIONAL_REGULAR_ETC_FILES.contains(&n.as_str()))
         .map(|n| format!("{remote_dir}/computer/etc/{n}:/etc/{n}:ro"))
-        .collect()
+        .collect();
+    if names.iter().any(|n| n == "os-release") {
+        out.push(format!(
+            "{remote_dir}/computer/etc/os-release:/usr/lib/os-release:ro"
+        ));
+    }
+    out
 }
 
 pub fn has_cluster_computer_binds(info: &Value, remote_dir: &str) -> bool {
@@ -739,6 +746,10 @@ fn kvm_slot_container_body(vm: &JsValue, o: &BodyOpts, env: &SlotEnv) -> Value {
         format!("KIN_KVM_MACHINE_ID={machine_id}"),
         format!("KIN_KVM_ACCEL={}", o.accel),
         format!("KIN_SLOT_USER={}", slot_user(vm, &mode, env)),
+        format!(
+            "KIN_TARGET_GUEST_OS={}",
+            vm2_slot::identity::computer::slot_computer_os(vm, None)
+        ),
         "KIN_KVM_SMBIOS_ARGS_FILE=/slot/kvm/fingerprint/qemu-smbios.args".into(),
         "KIN_KVM_HW_PLAN_FILE=/slot/kvm/fingerprint/hardware.json".into(),
         "KIN_KVM_SHARES=home,run,claude".into(),

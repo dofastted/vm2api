@@ -4,8 +4,11 @@ import type { VmProxySnap } from '@/types/panel-vm'
 import { localProxyText, type LocalProxyLabelOpts } from '@/lib/vm-status'
 import { Label } from '@/components/ui/label'
 import { meQueryOptions } from '@/features/auth/queries'
-import { PROXY_RANDOM, vmProxyOptions } from '@/features/proxies/account-proxy'
-import { AccountProxySelect } from '@/features/proxies/account-proxy-select'
+import {
+  PROXY_RANDOM,
+  vmProxySelection,
+} from '@/features/proxies/account-proxy'
+import { ProxySelect } from '@/features/proxies/proxy-select'
 import {
   readPositive,
   localProxyFitsNode,
@@ -16,6 +19,7 @@ import { useLocalProxyLabelOpts } from '@/features/proxies/use-vps-ip'
 
 export type CreateExit = {
   visible: boolean
+  status?: 'pending' | 'success' | 'error'
   value: string
   setValue: (id: string) => void
   options: VmProxySnap[]
@@ -50,6 +54,7 @@ export function useCreateExit(nodeId: string): CreateExit {
   const value = isAdmin ? picked : PROXY_RANDOM
   return {
     visible: isAdmin,
+    status: px.status,
     value,
     setValue: setPicked,
     options,
@@ -67,17 +72,21 @@ export function CreateExitField({
   exit: CreateExit
   remote: boolean
 }) {
+  const { choices, actions } = vmProxySelection(exit.options, exit.poolLimit, {
+    dedicated: exit.dedicated,
+    labelOpts: exit.labelOpts,
+  })
   return (
     <div className='space-y-1'>
       <Label>出口</Label>
-      <AccountProxySelect
-        ariaLabel='出口'
+      <ProxySelect
+        label='出口'
+        status={exit.status}
+        actions={actions}
+        choices={choices}
+        currentId={exit.value}
         value={exit.value}
         onChange={exit.setValue}
-        options={vmProxyOptions(exit.options, exit.poolLimit, {
-          dedicated: exit.dedicated,
-          labelOpts: exit.labelOpts,
-        })}
       />
       <p className='text-xs text-muted-foreground'>
         本地代理 = {localProxyText(exit.labelOpts)}

@@ -645,6 +645,9 @@ pub(super) struct ClientCancelDropState {
     pub(super) cache_ttl: Option<ProtoCacheTtl>,
     pub(super) fast_mode: bool,
     pub(super) observed_service_tier: Option<String>,
+    pub(super) service_tier_policy: gateway_ir::PoolServiceTierPolicy,
+    pub(super) outbound_service_tier: Option<String>,
+    pub(super) service_tier_trace: Option<super::billing_and_logging::ServiceTierTrace>,
 }
 
 impl ClientCancelDropState {
@@ -659,6 +662,9 @@ impl ClientCancelDropState {
         self.observed_usage = FlatUsage::default();
         self.extra_billing = ExtraBillingUsage::default();
         self.observed_service_tier = None;
+        self.service_tier_policy = gateway_ir::PoolServiceTierPolicy::FollowClient;
+        self.outbound_service_tier = None;
+        self.service_tier_trace = None;
     }
 
     pub(super) fn observe_usage(&mut self, usage: &FlatUsage) {
@@ -743,6 +749,9 @@ impl ClientCancelDropGuard {
                 cache_ttl: None,
                 fast_mode: false,
                 observed_service_tier: None,
+                service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                outbound_service_tier: None,
+                service_tier_trace: None,
             },
         }
     }
@@ -803,6 +812,9 @@ impl Drop for ClientCancelDropGuard {
                 fast_mode: self.state.fast_mode,
                 service_tier: eff_tier,
                 upstream_service_tier: self.state.observed_service_tier.as_deref(),
+                service_tier_policy: self.state.service_tier_policy,
+                outbound_service_tier: self.state.outbound_service_tier.as_deref(),
+                service_tier_trace: self.state.service_tier_trace.as_ref(),
             }),
             _ => None,
         };
@@ -868,6 +880,9 @@ pub(super) struct CancelledUsageBilling<'a> {
     pub(super) fast_mode: bool,
     pub(super) service_tier: Option<&'a str>,
     pub(super) upstream_service_tier: Option<&'a str>,
+    pub(super) service_tier_policy: gateway_ir::PoolServiceTierPolicy,
+    pub(super) outbound_service_tier: Option<&'a str>,
+    pub(super) service_tier_trace: Option<&'a super::billing_and_logging::ServiceTierTrace>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -919,6 +934,7 @@ pub(super) fn enqueue_client_cancelled_usage_log(
     let mut billed_snapshot: Option<BilledSnapshot> = None;
     let mut cache_metadata = None;
     let mut billing_pending: Option<(BillingDelta, bool)> = None;
+    let cancel_service_tier_trace = billing.as_ref().and_then(|b| b.service_tier_trace.cloned());
 
     if let Some(b) = billing {
         let mut usage = b.observed_usage.copied().unwrap_or_default();
@@ -956,7 +972,16 @@ pub(super) fn enqueue_client_cancelled_usage_log(
                     b.target_channel,
                     requested_model,
                     up_model_str,
+                    b.service_tier_policy,
+                    b.outbound_service_tier,
+                    b.upstream_service_tier,
                     b.service_tier,
+                );
+            let effective_fast_mode =
+                super::billing_and_logging::resolve_effective_billing_fast_mode(
+                    b.service_tier_policy,
+                    b.fast_mode,
+                    effective_service_tier,
                 );
             let pricing_in = UnifiedPricingInput {
                 input_tokens: in_tok,
@@ -967,7 +992,7 @@ pub(super) fn enqueue_client_cancelled_usage_log(
                 cache_creation_1h_tokens: cache_1h,
                 cache_ttl: cache_ttl_for_pricing(b.cache_ttl, cache_5m, cache_1h),
                 web_search_requests: extra.web_search_requests,
-                speed: b.fast_mode.then(|| "fast".to_owned()),
+                speed: effective_fast_mode.then(|| "fast".to_owned()),
                 service_tier: effective_service_tier.map(str::to_owned),
                 advisor_usage: extra.advisor_usage.clone(),
                 image: pricing_image,
@@ -1074,6 +1099,10 @@ pub(super) fn enqueue_client_cancelled_usage_log(
         final_state: Some("cancelled".to_owned()),
         error_code: Some("client_cancelled".to_owned()),
         error_message: Some("Downstream client disconnected before completion".to_owned()),
+        error_details: super::billing_and_logging::merge_service_tier_trace_into_error_details(
+            None,
+            cancel_service_tier_trace.as_ref(),
+        ),
         session_id,
         outbound_session_id,
         scheduler_session_id,

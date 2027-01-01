@@ -1450,10 +1450,32 @@ pub fn parse_vm_runtime_record(
             .or_else(|| {
                 (has_computer_os || has_raw_os_family).then_some(CompactString::const_new("linux"))
             })
-    } else if is_kvm || has_computer_os || has_raw_os_family {
-        Some(CompactString::const_new("linux"))
     } else {
-        None
+        ["target_computer_os", "computer_os"]
+            .iter()
+            .find_map(|k| {
+                obj.get(*k)
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_os_family_token)
+            })
+            .or_else(|| {
+                [
+                    obj.get("machine_profile")
+                        .and_then(|m| m.get("os_family"))
+                        .and_then(|v| v.as_str()),
+                    obj.get("fingerprint")
+                        .and_then(|f| f.get("os_family"))
+                        .and_then(|v| v.as_str()),
+                    obj.get("os_family").and_then(|v| v.as_str()),
+                ]
+                .into_iter()
+                .flatten()
+                .find_map(parse_os_family_token)
+            })
+            .or_else(|| {
+                (is_kvm || has_computer_os || has_raw_os_family)
+                    .then_some(CompactString::const_new("linux"))
+            })
     };
     let siwc = obj.get("codex").and_then(|codex| codex.get("siwc"));
     let siwc_present = siwc.is_some_and(Value::is_object);
@@ -2754,15 +2776,25 @@ mod tests {
             ),
         ] {
             let rec = parse(raw);
-            assert_eq!(rec.slot_os_family.as_deref(), Some("linux"), "{label}");
-            assert_eq!(
-                rec.slot_work_root.as_deref(),
-                Some("/home/macdev/work"),
-                "{label}"
-            );
+            let want_os = if label.contains("macos") {
+                "darwin"
+            } else if label.contains("win32") {
+                "win32"
+            } else {
+                "linux"
+            };
+            let want_work = if want_os == "darwin" {
+                "/Users/macdev/work"
+            } else if want_os == "win32" {
+                r"C:\Users\macdev\work"
+            } else {
+                "/home/macdev/work"
+            };
+            assert_eq!(rec.slot_os_family.as_deref(), Some(want_os), "{label}");
+            assert_eq!(rec.slot_work_root.as_deref(), Some(want_work), "{label}");
         }
 
-        // Legacy non-Linux `work_root` with no username is discarded (`None`), never forwarded.
+        // Non-Linux `work_root` aligned to its OS family is preserved.
         let mac_no_user = parse(json!({
             "id": "vm-docker-mac-nouser",
             "runtime": { "type": "docker" },
@@ -2771,8 +2803,11 @@ mod tests {
                 "work_root": "/Users/ghost/work"
             }
         }));
-        assert_eq!(mac_no_user.slot_os_family.as_deref(), Some("linux"));
-        assert_eq!(mac_no_user.slot_work_root, None);
+        assert_eq!(mac_no_user.slot_os_family.as_deref(), Some("darwin"));
+        assert_eq!(
+            mac_no_user.slot_work_root.as_deref(),
+            Some("/Users/ghost/work")
+        );
 
         let win_no_user = parse(json!({
             "id": "vm-docker-win-nouser",
@@ -2782,8 +2817,11 @@ mod tests {
                 "work_root": r"C:\Users\ghost\work"
             }
         }));
-        assert_eq!(win_no_user.slot_os_family.as_deref(), Some("linux"));
-        assert_eq!(win_no_user.slot_work_root, None);
+        assert_eq!(win_no_user.slot_os_family.as_deref(), Some("win32"));
+        assert_eq!(
+            win_no_user.slot_work_root.as_deref(),
+            Some(r"C:\Users\ghost\work")
+        );
 
         let plain_linux = parse(json!({
             "id": "vm-4806-linux",

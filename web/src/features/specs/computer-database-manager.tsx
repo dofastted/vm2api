@@ -15,8 +15,10 @@ import { Trash2Icon } from './spec-icons'
 const LazyDatabaseImport = lazy(() => import('./computer-database-import'))
 
 const KIND_LABEL: Record<ComputerDatabaseKind, string> = {
+  linux: 'Linux',
   macos: 'macOS',
-  pc: 'PC',
+  windows: 'Windows',
+  pc: 'Linux',
 }
 
 function formatTime(iso: string | null | undefined): string {
@@ -33,8 +35,10 @@ type PendingDelete =
   | { type: 'clear'; kind: ClearTarget }
 
 const CLEAR_LABEL: Record<ClearTarget, string> = {
+  linux: '全部 Linux 模板',
   macos: '全部 macOS 模板',
-  pc: '全部 PC 模板',
+  windows: '全部 Windows 模板',
+  pc: '全部 Linux 模板',
   all: '整个共享真机数据库',
 }
 
@@ -66,9 +70,19 @@ export function ComputerDatabaseManager() {
   })
   const data = db.data
   const total = data?.entries ?? 0
-  const clearKinds = (['macos', 'pc'] as const).filter(
-    (k) => (data?.distribution[k] ?? 0) > 0
+  const linuxCount = data
+    ? (data.distribution.linux ?? data.distribution.pc ?? 0)
+    : 0
+  const macosCount = data?.distribution.macos ?? 0
+  const windowsCount = data?.distribution.windows ?? 0
+  const clearKinds = (['linux', 'macos', 'windows'] as const).filter((k) =>
+    k === 'linux'
+      ? linuxCount > 0
+      : k === 'macos'
+        ? macosCount > 0
+        : windowsCount > 0
   )
+  const caps = data?.capabilities
 
   return (
     <div className='space-y-3'>
@@ -81,10 +95,15 @@ export function ComputerDatabaseManager() {
         <div className='flex flex-wrap items-center gap-x-4 gap-y-1 rounded-md border px-3 py-2 text-sm'>
           <span className='font-medium tabular-nums'>共 {total} 条模板</span>
           <span className='text-xs text-muted-foreground tabular-nums'>
-            {data.distribution.macos > 0
-              ? `PC ${data.distribution.pc} · 旧 macOS ${data.distribution.macos}`
-              : `PC ${data.distribution.pc}`}
+            Linux {linuxCount} · macOS {macosCount} · Windows {windowsCount}
           </span>
+          {caps ? (
+            <span className='text-xs text-muted-foreground tabular-nums'>
+              {caps.builtin_backup_enabled
+                ? `内置备份库：Linux ${caps.builtin_counts.linux} · macOS ${caps.builtin_counts.macos}（arm64 ${caps.builtin_counts.macos_arm64} / x64 ${caps.builtin_counts.macos_x64}）· Windows ${caps.builtin_counts.windows}`
+                : '内置备份库：未启用'}
+            </span>
+          ) : null}
           <span className='text-xs text-muted-foreground'>
             最近更新 {formatTime(data.updated_at)}
             {data.updated_by ? ` · ${data.updated_by}` : ''}
@@ -116,8 +135,8 @@ export function ComputerDatabaseManager() {
               ))}
               {clearKinds.length > 1 ? (
                 <DatabaseClearMenu
-                  secondaryKind={clearKinds[1]}
-                  kindLabel={KIND_LABEL[clearKinds[1]]}
+                  secondaryKinds={clearKinds.slice(1)}
+                  kindLabel={(k) => KIND_LABEL[k]}
                   triggerRef={moreBtnRef}
                   onClear={(kind) => setPending({ type: 'clear', kind })}
                 />
@@ -138,8 +157,12 @@ export function ComputerDatabaseManager() {
       ) : null}
       {data && !total ? (
         <p className='text-sm text-muted-foreground'>
-          共享真机数据库还是空的。导入 PC（Linux）
-          真机规格表后，所有成员建槽时都可选「共享真机数据库」或「合并」。
+          共享真机数据库还是空的。导入 Linux / macOS / Windows
+          真机规格表后，所有成员建槽时都可选
+          {!caps || caps.builtin_backup_enabled
+            ? '「用户自建真机数据库」或「优先用户库，不足回落内置备份」'
+            : '「用户自建真机数据库」'}
+          。
         </p>
       ) : null}
       {showItems && data?.items.length ? (

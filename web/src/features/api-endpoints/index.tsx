@@ -33,7 +33,7 @@ import {
 } from './channel-model'
 import { DiscardDialog } from './dialogs'
 import { ChannelGuide, type GuideStart } from './guide'
-import { ProtocolIcon, Spinner, StatusTag } from './parts'
+import { ChannelProxyProvider, ProtocolIcon, Spinner, StatusTag } from './parts'
 import { apiEndpointsQueryOptions } from './queries'
 import { readDraft, readProgress, writeProgress } from './stored'
 import { useKeyTests } from './use-key-tests'
@@ -87,11 +87,16 @@ export function ApiChannelsPage() {
       className='flex min-h-[calc(100svh-var(--app-header-height))] flex-col p-0 pb-[var(--bottom-inset)] text-[13px] max-md:text-sm sm:p-0 sm:pb-[var(--bottom-inset)]'
     >
       {stored.data ? (
-        <Channels
-          endpoints={stored.data.items ?? []}
+        <ChannelProxyProvider
           proxies={proxies.data?.proxies}
-          proxiesError={proxies.error}
-        />
+          status={proxies.status}
+        >
+          <Channels
+            endpoints={stored.data.items ?? []}
+            proxies={proxies.data?.proxies}
+            proxiesError={proxies.error}
+          />
+        </ChannelProxyProvider>
       ) : stored.error ? (
         <div className='p-4'>
           <h1 className='mb-4 text-lg font-semibold'>API 渠道</h1>

@@ -154,8 +154,9 @@ export default function SlotDetail({
             <Row label='受限'>
               {slot.restricted_at ? at(slot.restricted_at) : '是'}
               <span className='block text-muted-foreground'>
-                常规密钥暂停调度
-                {slot.image_key_available ? '，生图密钥仍可用' : ''}
+                文本暂停
+                {slot.image_key_available != null &&
+                  (slot.image_key_available ? '，生图可用' : '，生图暂停')}
               </span>
             </Row>
           ) : null}

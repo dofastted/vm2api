@@ -10,13 +10,17 @@ import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { ApiError, api } from '@/lib/api'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import {
+  matchingProxies,
+  orderedProxies,
+} from '@/features/proxies/proxy-choices'
+import {
   changeDegradedPool,
   degradedPoolChange,
+  degradedPoolChoices,
   importProbeTargets,
   importOutcome,
   importToDegradedPool,
   leavesNoneToAssign,
-  searchPoolChoices,
   setAllChecked,
 } from './degraded-pool'
 import { DegradedProxyPool } from './degraded-proxy-pool'
@@ -498,9 +502,26 @@ describe('/plugins openai-degraded panel (UI review round 2)', () => {
   })
 
   it('shows 生图可用 only when image_key_available === true (items 5/11)', () => {
+    mounted.tabs = ['config', 'slots']
     const html = renderPage()
     expect(rowOf(html, 'vm-res-deg')).toContain('data-slot-image-key="true"')
     expect(rowOf(html, 'vm-res-zero')).not.toContain('生图可用')
+    const toggle = (page: string) =>
+      page.match(/<button[^>]*id="cfg-restrict-images"[^>]*>/)?.[0]
+    expect(toggle(html)).toContain('aria-checked="false"')
+    const pausedSlot = slot({
+      vm_id: 'vm-paused',
+      restricted: true,
+      image_key_available: false,
+    })
+    const paused = renderPage({
+      ...detail,
+      config: { ...cfg, restrict_images_on_degraded: true },
+      slots: [pausedSlot],
+    })
+    expect(toggle(paused)).toContain('aria-checked="true"')
+    expect(rowOf(paused, 'vm-paused')).toContain('生图暂停')
+    expect(detailOf(pausedSlot)).toContain('生图暂停')
   })
 
   it('gives narrow-screen controls 44px targets and opaque focus rings (items 9/10)', () => {
@@ -579,6 +600,8 @@ describe('/plugins openai-degraded dedicated proxy pool', () => {
     node('px-b', '192.0.2.2', { status: 'unknown' }),
     node('px-v6', '2001:db8::1', { blocked_reason: 'ipv6_disabled' }),
   ]
+  const searchPoolChoices = (rows: typeof proxies, query: string) =>
+    matchingProxies(orderedProxies(degradedPoolChoices(rows, 5)), query)
   const show = (ids: string[]) =>
     renderPage(detail, {
       proxies,
@@ -645,18 +668,22 @@ describe('/plugins openai-degraded dedicated proxy pool', () => {
     })
   })
 
-  it('searches the picker by address or name only', () => {
+  it('searches the dedicated pool by all proxy fields but never by bound account', () => {
     const rows = [
       ...proxies,
       node('px-port', '198.51.100.1', { port: 19201, label: '东京-01' }),
-      node('px-exit', '198.51.100.2', { geo: { ip: '192.0.2.8' } }),
+      node('px-exit', '198.51.100.2', {
+        geo: { ip: '192.0.2.8', country_code: 'JP', city: '东京' },
+      }),
       node('px-bound', '198.51.100.3', { bound_vm_ids: ['vm-192'] }),
     ]
     const ids = (search: string) =>
       searchPoolChoices(rows, search).map((p) => p.id)
-    expect(ids('192')).toEqual(['px-a', 'px-b'])
+    expect(ids('192').sort()).toEqual(['px-a', 'px-b', 'px-exit', 'px-port'])
+    expect(ids('JP 东京 192.0.2.8 1080')).toEqual(['px-exit'])
+    expect(ids('vm-192')).toEqual([])
     expect(ids('198.51.100.2')).toEqual(['px-exit'])
-    expect(ids('东京')).toEqual(['px-port'])
+    expect(ids('东京').sort()).toEqual(['px-exit', 'px-port'])
     expect(ids('192.0.2.1:1080')).toEqual(['px-a'])
     expect(ids('198.51.100.1:19201')).toEqual(['px-port'])
     expect(ids('2001:DB8::1')).toEqual(['px-v6'])

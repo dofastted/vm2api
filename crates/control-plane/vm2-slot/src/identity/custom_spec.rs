@@ -14,13 +14,14 @@ use crate::jscompat_local::json::{JsValue, js_trim};
 pub const MAX_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
 /// kin-computer reads at most 200 profiles from one corpus file.
 pub const MAX_PROFILES_PER_DB: usize = 200;
-pub const MAX_SHARED_DB_ENTRIES: usize = 2 * MAX_PROFILES_PER_DB;
+pub const MAX_SHARED_DB_ENTRIES: usize = 3 * MAX_PROFILES_PER_DB;
 pub const MAX_SHARED_SPECS: usize = 100;
 pub const MAX_DEPTH: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComputerSource {
     Builtin,
+    Synthetic,
     UserDb,
     MergedPreferUser,
     CustomSpec,
@@ -30,6 +31,7 @@ impl ComputerSource {
     pub fn parse(raw: &str) -> Option<Self> {
         match js_trim(raw) {
             "builtin" => Some(Self::Builtin),
+            "synthetic" | "algorithm" => Some(Self::Synthetic),
             "user_db" => Some(Self::UserDb),
             "merged_prefer_user" => Some(Self::MergedPreferUser),
             "custom_spec" => Some(Self::CustomSpec),
@@ -41,6 +43,7 @@ impl ComputerSource {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Builtin => "builtin",
+            Self::Synthetic => "synthetic",
             Self::UserDb => "user_db",
             Self::MergedPreferUser => "merged_prefer_user",
             Self::CustomSpec => "custom_spec",
@@ -460,9 +463,76 @@ fn check_strings(v: &Value, path: &str, placeholders: bool) -> Result<(), String
 enum F {
     Str(usize),
     Int(f64, f64),
+    Bool,
+    StrList(usize, usize),
+    IntList(f64, f64, usize),
     Obj(&'static [(&'static str, F)]),
+    ObjOrNull(&'static [(&'static str, F)]),
     ObjList(&'static [(&'static str, F)], usize),
+    StrMap(usize, usize),
 }
+
+const MAC_CORES: &[(&str, F)] = &[
+    ("total", F::Int(0.0, 64.0)),
+    ("perf", F::Int(0.0, 64.0)),
+    ("eff", F::Int(0.0, 64.0)),
+];
+const MAC_DISPLAY: &[(&str, F)] = &[
+    ("name", F::Str(64)),
+    ("type", F::Str(96)),
+    ("resolution", F::Str(64)),
+];
+const MAC_GPU: &[(&str, F)] = &[
+    ("name", F::Str(96)),
+    ("vram", F::Str(32)),
+    ("vendor", F::Str(32)),
+    ("device_id", F::Str(16)),
+];
+const MAC_PROFILE: &[(&str, F)] = &[
+    ("model_identifier", F::Str(32)),
+    ("arch", F::Str(8)),
+    ("model_name", F::Str(64)),
+    ("marketing_name", F::Str(96)),
+    ("board_id", F::Str(64)),
+    ("target_type", F::Str(32)),
+    ("soc", F::Str(32)),
+    ("chip_id", F::Str(16)),
+    ("kernel_soc", F::Str(32)),
+    ("chip_brand", F::Str(96)),
+    ("cores", F::Obj(MAC_CORES)),
+    ("threads", F::Int(1.0, 128.0)),
+    ("gpu_cores", F::Int(1.0, 128.0)),
+    ("ram_options_gb", F::IntList(8.0, 192.0, 16)),
+    ("memory_type", F::Str(32)),
+    ("memory_vendors", F::StrList(32, 32)),
+    ("memory_speed", F::Str(32)),
+    ("ssd_models", F::StrList(32, 64)),
+    ("ssd_revision", F::Str(32)),
+    ("display", F::ObjOrNull(MAC_DISPLAY)),
+    ("battery", F::Bool),
+    ("en0", F::Str(16)),
+    ("min_macos", F::Str(16)),
+    ("boot_rom_version", F::Str(96)),
+    ("smc_version", F::Str(96)),
+    ("bridge_model", F::Str(32)),
+    ("plant_codes", F::StrList(32, 8)),
+    ("mlb_board_codes", F::StrList(32, 8)),
+    ("ssn_config_codes", F::StrList(32, 8)),
+    ("mfg_years", F::IntList(2010.0, 2035.0, 2)),
+    ("cpu_name", F::Str(96)),
+    ("cpu_speed", F::Str(32)),
+    ("cpu_family", F::Int(0.0, 255.0)),
+    ("cpu_model", F::Int(0.0, 255.0)),
+    ("cpu_stepping", F::Int(0.0, 15.0)),
+    ("cpu_cur_mhz", F::Int(800.0, 6000.0)),
+    ("cpu_max_mhz", F::Int(800.0, 6000.0)),
+    ("l2_per_core_kb", F::Int(64.0, 4096.0)),
+    ("l3_mb", F::Int(1.0, 256.0)),
+    ("socket", F::Str(64)),
+    ("dimm_slots", F::Int(1.0, 12.0)),
+    ("dimm_parts", F::StrMap(8, 64)),
+    ("gpu", F::Obj(MAC_GPU)),
+];
 
 const MAC_VERSION: &[(&str, F)] = &[
     ("product_version", F::Str(16)),
@@ -705,10 +775,41 @@ fn rebuild_val(f: F, v: &Value, path: &str, d: &mut Dropped) -> Result<Value, St
             Some(n) if int_ok(n, lo, hi) => Ok(json!(n as i64)),
             _ => Err(format!("{path} 应为 {lo}–{hi} 的整数")),
         },
+        F::Bool => v
+            .as_bool()
+            .map(Value::Bool)
+            .ok_or_else(|| format!("{path} 应为布尔值")),
+        F::StrList(max_items, max_len) => {
+            let arr = v.as_array().ok_or_else(|| format!("{path} 应为数组"))?;
+            if arr.len() > max_items {
+                return Err(format!("{path} 最多 {max_items} 项"));
+            }
+            arr.iter()
+                .enumerate()
+                .map(|(i, x)| rebuild_val(F::Str(max_len), x, &format!("{path}[{i}]"), d))
+                .collect::<Result<Vec<_>, _>>()
+                .map(Value::Array)
+        }
+        F::IntList(lo, hi, max_items) => {
+            let arr = v.as_array().ok_or_else(|| format!("{path} 应为数组"))?;
+            if arr.len() > max_items {
+                return Err(format!("{path} 最多 {max_items} 项"));
+            }
+            arr.iter()
+                .enumerate()
+                .map(|(i, x)| rebuild_val(F::Int(lo, hi), x, &format!("{path}[{i}]"), d))
+                .collect::<Result<Vec<_>, _>>()
+                .map(Value::Array)
+        }
         F::Obj(schema) => {
             let o = v.as_object().ok_or_else(|| format!("{path} 应为对象"))?;
             rebuild_obj(schema, o, path, d).map(Value::Object)
         }
+        F::ObjOrNull(schema) => match v {
+            Value::Null => Ok(Value::Null),
+            Value::Object(o) => rebuild_obj(schema, o, path, d).map(Value::Object),
+            _ => Err(format!("{path} 应为对象或 null")),
+        },
         F::ObjList(schema, max_items) => {
             let arr = v.as_array().ok_or_else(|| format!("{path} 应为数组"))?;
             if arr.len() > max_items {
@@ -721,6 +822,28 @@ fn rebuild_val(f: F, v: &Value, path: &str, d: &mut Dropped) -> Result<Value, St
                 out.push(Value::Object(rebuild_obj(schema, o, &p, d)?));
             }
             Ok(Value::Array(out))
+        }
+        F::StrMap(max_items, max_len) => {
+            let o = v.as_object().ok_or_else(|| format!("{path} 应为对象"))?;
+            if o.len() > max_items {
+                return Err(format!("{path} 最多 {max_items} 项"));
+            }
+            let mut out = Map::new();
+            for (k, x) in o {
+                if is_identifier_key(k) {
+                    d.note(k, x);
+                    continue;
+                }
+                if k.chars().count() > 32 || is_placeholder(k) {
+                    return Err(format!("{path} 的键名无效"));
+                }
+                check_key_text(k, path)?;
+                out.insert(
+                    k.clone(),
+                    rebuild_val(F::Str(max_len), x, &join_key(path, &key_label(k)), d)?,
+                );
+            }
+            Ok(Value::Object(out))
         }
     }
 }
@@ -742,72 +865,43 @@ static DARWIN: LazyLock<Regex> =
 static DIMM_SIZE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)[0-9]+\s*(?:GB|MB)").expect("static regex"));
 
+static BASE34_3: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9A-HJ-NP-Za-hj-np-z]{3}$").expect("static regex"));
+static BASE34_4: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9A-HJ-NP-Za-hj-np-z]{4}$").expect("static regex"));
+static HEX4: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9A-Fa-f]{4}$").expect("static regex"));
+static SOC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Z][0-9A-Z]{2,15}$").expect("static regex"));
+
 pub const BUNDLED_MACOS_RELEASES: [(&str, &str, &str, &str); 3] = [
     ("15.8.2", "24H232", "24.6.0", "Sequoia"),
     ("15.7.3", "24G419", "24.6.0", "Sequoia"),
     ("14.8.4", "23J319", "23.6.0", "Sonoma"),
 ];
 
-pub const BUNDLED_MAC_PROFILES: [(&str, &str, &str, &str, &str); 23] = [
-    ("Mac14,2", "arm64", "Apple M2", "MacBook Air", "12.4"),
-    ("Mac14,3", "arm64", "Apple M2", "Mac mini", "13.2"),
-    ("Mac14,5", "arm64", "Apple M2 Max", "MacBook Pro", "13.2"),
-    ("Mac14,6", "arm64", "Apple M2 Max", "MacBook Pro", "13.2"),
-    ("Mac14,7", "arm64", "Apple M2", "MacBook Pro", "12.4"),
-    ("Mac14,9", "arm64", "Apple M2 Pro", "MacBook Pro", "13.2"),
-    ("Mac14,10", "arm64", "Apple M2 Pro", "MacBook Pro", "13.2"),
-    ("Mac14,12", "arm64", "Apple M2 Pro", "Mac mini", "13.2"),
-    ("Mac14,13", "arm64", "Apple M2 Max", "Mac Studio", "13.4"),
-    ("Mac14,15", "arm64", "Apple M2", "MacBook Air", "13.4"),
-    ("Mac15,3", "arm64", "Apple M3", "MacBook Pro", "14.1"),
-    ("Mac15,6", "arm64", "Apple M3 Pro", "MacBook Pro", "14.1"),
-    ("Mac15,7", "arm64", "Apple M3 Pro", "MacBook Pro", "14.1"),
-    ("Mac15,8", "arm64", "Apple M3 Max", "MacBook Pro", "14.1"),
-    ("Mac15,12", "arm64", "Apple M3", "MacBook Air", "14.3"),
-    ("Mac15,13", "arm64", "Apple M3", "MacBook Air", "14.3"),
-    ("Mac16,1", "arm64", "Apple M4", "MacBook Pro", "15.1"),
-    ("Mac16,6", "arm64", "Apple M4 Max", "MacBook Pro", "15.1"),
-    ("Mac16,10", "arm64", "Apple M4", "Mac mini", "15.1"),
-    (
-        "Macmini8,1",
-        "x64",
-        "Intel(R) Core(TM) i7-8700B CPU @ 3.20GHz",
-        "Mac mini",
-        "10.14",
-    ),
-    (
-        "iMac20,1",
-        "x64",
-        "Intel(R) Core(TM) i5-10500 CPU @ 3.10GHz",
-        "iMac",
-        "10.15.6",
-    ),
-    (
-        "MacBookPro16,1",
-        "x64",
-        "Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz",
-        "MacBook Pro",
-        "10.15.1",
-    ),
-    (
-        "MacPro7,1",
-        "x64",
-        "Intel(R) Xeon(R) W-3223 CPU @ 3.50GHz",
-        "Mac Pro",
-        "10.15.1",
-    ),
-];
-
+/// Structural arch consistency check without embedding a real Apple OEM hardware catalog.
 fn bundled_arch_conflict(model_identifier: &str, arch: &str) -> Option<String> {
-    BUNDLED_MAC_PROFILES
-        .iter()
-        .find(|p| p.0 == model_identifier && p.1 != arch)
-        .map(|p| {
-            format!(
-                "内置机型 {model_identifier} 属于 {} 架构，与所填 {arch} 冲突",
-                p.1
-            )
-        })
+    let is_arm_id = model_identifier.starts_with("Mac")
+        && model_identifier
+            .as_bytes()
+            .get(3)
+            .is_some_and(u8::is_ascii_digit);
+    let is_x64_legacy = model_identifier.starts_with("iMac")
+        || model_identifier.starts_with("MacPro")
+        || model_identifier.starts_with("Macmini8,")
+        || model_identifier.starts_with("MacBookPro16,");
+    if is_arm_id && arch == "x64" {
+        return Some(format!(
+            "型号标识 {model_identifier} 为 Apple Silicon 格式，与所填 x64 冲突"
+        ));
+    }
+    if is_x64_legacy && arch == "arm64" {
+        return Some(format!(
+            "型号标识 {model_identifier} 为 Intel 架构格式，与所填 arm64 冲突"
+        ));
+    }
+    None
 }
 
 pub fn effective_min_macos<'a>(
@@ -820,32 +914,198 @@ pub fn effective_min_macos<'a>(
     if let Some(m) = explicit.filter(|m| !m.is_empty()) {
         return m;
     }
-    if let Some(p) = BUNDLED_MAC_PROFILES
-        .iter()
-        .find(|p| p.0 == model_identifier)
-    {
-        return p.4;
+    if model_identifier.starts_with("Mac16,") {
+        return "15.1";
     }
-    let first_two = |s: &str| s.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
-    let same_arch = || BUNDLED_MAC_PROFILES.iter().filter(|p| p.1 == arch);
-    // Each rule scans the whole arch before the next fallback rule is tried.
-    let base = chip_brand
-        .and_then(|b| same_arch().find(|p| p.2 == b))
-        .or_else(|| {
-            chip_brand
-                .filter(|_| arch == "arm64")
-                .and_then(|b| same_arch().find(|p| first_two(p.2) == first_two(b)))
+    if matches!(model_identifier, "Mac15,12" | "Mac15,13") {
+        return "14.3";
+    }
+    if model_identifier.starts_with("Mac15,") {
+        return "14.1";
+    }
+    if model_identifier.starts_with("iMac20,") {
+        return "10.15.6";
+    }
+    if model_identifier.starts_with("MacPro") && arch == "x64" {
+        return "10.15.1";
+    }
+    if model_identifier.starts_with("MacBookPro") && arch == "x64" {
+        return "10.15.1";
+    }
+    if model_identifier.starts_with("iMac") && arch == "x64" {
+        return "10.15.6";
+    }
+    if arch == "arm64" {
+        if let Some(b) = chip_brand {
+            if b.contains("M4") {
+                return "15.1";
+            }
+            if b.contains("M3") {
+                return "14.1";
+            }
+            if b.contains("M2") {
+                return "12.4";
+            }
+        }
+        if model_name == Some("Mac Studio") {
+            return "13.4";
+        }
+        if model_name == Some("Mac mini") {
+            return "13.2";
+        }
+        return "14.1";
+    }
+    if let Some(b) = chip_brand {
+        if b.contains("Xeon") {
+            return "10.15.1";
+        }
+        if b.contains("-10") {
+            return "10.15.6";
+        }
+    }
+    if model_name == Some("iMac") {
+        return "10.15.6";
+    }
+    "10.14"
+}
+
+fn check_mac_profile(p: &Map<String, Value>, path: &str) -> Result<(), String> {
+    let text = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("");
+    let int = |o: Option<&Value>| o.and_then(Value::as_i64);
+    if !MODEL_IDENTIFIER.is_match(text("model_identifier")) {
+        return Err(format!(
+            "{path}.model_identifier 应形如 Mac14,2 / MacBookPro18,3"
+        ));
+    }
+    let arch = text("arch");
+    if !matches!(arch, "arm64" | "x64") {
+        return Err(format!("{path}.arch 应为 arm64 或 x64"));
+    }
+    if let Some(m) = bundled_arch_conflict(text("model_identifier"), arch) {
+        return Err(format!("{path}.arch：{m}"));
+    }
+    for k in ["model_name", "marketing_name", "chip_brand"] {
+        if !nonempty_str(p, k) {
+            return Err(format!("{path}.{k} 必填"));
+        }
+    }
+    if !MAC_CHASSIS_NAMES.contains(&text("model_name")) {
+        return Err(format!(
+            "{path}.model_name 应为 {}",
+            MAC_CHASSIS_NAMES.join(" / ")
+        ));
+    }
+    let cores = p.get("cores");
+    let (total, perf, eff) = (
+        int(cores.and_then(|c| c.get("total"))),
+        int(cores.and_then(|c| c.get("perf"))),
+        int(cores.and_then(|c| c.get("eff"))),
+    );
+    let (Some(total), Some(perf), Some(eff)) = (total, perf, eff) else {
+        return Err(format!("{path}.cores 需要 total、perf、eff 三项"));
+    };
+    if !(2..=64).contains(&total) || perf < 1 || perf + eff != total {
+        return Err(format!(
+            "{path}.cores：总核数 2–64，性能核至少 1 个，且性能核 + 能效核 = 总核数"
+        ));
+    }
+    let Some(threads) = int(p.get("threads")) else {
+        return Err(format!("{path}.threads 必填"));
+    };
+    if threads < total || threads > 2 * total {
+        return Err(format!("{path}.threads 应在总核数与其 2 倍之间"));
+    }
+    if arch == "arm64" {
+        if !text("chip_brand").starts_with("Apple M") {
+            return Err(format!(
+                "{path}.chip_brand：arm64 机型应为 Apple M 系列芯片"
+            ));
+        }
+        if eff < 1 {
+            return Err(format!("{path}.cores：Apple 芯片至少有 1 个能效核"));
+        }
+        if p.contains_key("smc_version")
+            && p.contains_key("boot_rom_version")
+            && text("smc_version") != text("boot_rom_version")
+        {
+            return Err(format!(
+                "{path}.smc_version 在 Apple 芯片上应等于 boot_rom_version"
+            ));
+        }
+    } else {
+        if !X64_PART.is_match(text("chip_brand")) {
+            return Err(format!(
+                "{path}.chip_brand：x64 机型应写明 Intel Core iN-xxxx 或 Xeon W-xxxx 型号"
+            ));
+        }
+        if let (Some(max), Some(cur)) = (int(p.get("cpu_max_mhz")), int(p.get("cpu_cur_mhz"))) {
+            if max < cur {
+                return Err(format!("{path}.cpu_max_mhz 不能小于 cpu_cur_mhz"));
+            }
+        }
+    }
+    for k in ["ram_options_gb", "ssd_models"] {
+        if !p
+            .get(k)
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            return Err(format!("{path}.{k} 至少一项"));
+        }
+    }
+    for (i, m) in p["ssd_models"].as_array().into_iter().flatten().enumerate() {
+        if !MAC_SSD.is_match(m.as_str().unwrap_or("")) {
+            return Err(format!(
+                "{path}.ssd_models[{i}] 应为 Apple AP0256–AP4096 部件，如 APPLE SSD AP0512Z"
+            ));
+        }
+    }
+    let list_ok = |k: &str, re: Option<&Regex>| {
+        p.get(k).and_then(Value::as_array).is_none_or(|a| {
+            !a.is_empty()
+                && re.is_none_or(|re| a.iter().all(|x| re.is_match(x.as_str().unwrap_or(""))))
         })
-        .or_else(|| model_name.and_then(|n| same_arch().find(|p| p.3 == n)))
-        .or_else(|| {
-            let default = if arch == "arm64" {
-                "Mac15,3"
-            } else {
-                "MacBookPro16,1"
-            };
-            same_arch().find(|p| p.0 == default)
-        });
-    base.map_or("10.14", |p| p.4)
+    };
+    for (k, re) in [
+        ("memory_vendors", None),
+        ("plant_codes", Some(&*BASE34_3)),
+        ("mlb_board_codes", Some(&*BASE34_4)),
+        ("ssn_config_codes", Some(&*BASE34_4)),
+    ] {
+        if !list_ok(k, re) {
+            return Err(format!("{path}.{k} 为空或格式不对"));
+        }
+    }
+    if let Some(y) = p.get("mfg_years").and_then(Value::as_array) {
+        if y.len() != 2 || y[0].as_i64() > y[1].as_i64() {
+            return Err(format!("{path}.mfg_years 应为 [起始年, 结束年]"));
+        }
+    }
+    if p.get("en0").is_some() && !matches!(text("en0"), "wifi" | "ethernet") {
+        return Err(format!("{path}.en0 应为 wifi 或 ethernet"));
+    }
+    if p.get("chip_id").is_some() && !HEX4.is_match(text("chip_id")) {
+        return Err(format!("{path}.chip_id 应为 4 位十六进制"));
+    }
+    for k in ["soc", "kernel_soc"] {
+        if p.get(k).is_some() && !SOC.is_match(text(k)) {
+            return Err(format!("{path}.{k} 应形如 T8112"));
+        }
+    }
+    if p.get("min_macos").is_some() && !MIN_MACOS.is_match(text("min_macos")) {
+        return Err(format!("{path}.min_macos 应形如 12.4"));
+    }
+    for (k, keys) in [
+        ("display", &["name", "type", "resolution"][..]),
+        ("gpu", &["name", "vram", "vendor", "device_id"][..]),
+    ] {
+        if let Some(o) = p.get(k).and_then(Value::as_object) {
+            if let Some(miss) = keys.iter().find(|x| !nonempty_str(o, x)) {
+                return Err(format!("{path}.{k}.{miss} 必填"));
+            }
+        }
+    }
+    check_strings(&Value::Object(p.clone()), path, true)
 }
 
 fn version_tuple(v: &str) -> Vec<u32> {
@@ -1153,8 +1413,12 @@ fn parse_text(text: &str) -> Result<Value, SpecError> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DbReport {
     pub macos_corpus: Option<Value>,
+    pub linux_corpus: Option<Value>,
+    pub windows_corpus: Option<Value>,
     pub pc_corpus: Option<Value>,
     pub macos_count: usize,
+    pub linux_count: usize,
+    pub windows_count: usize,
     pub pc_count: usize,
     pub total: usize,
     pub dropped: Dropped,
@@ -1164,7 +1428,7 @@ pub struct DbReport {
 
 impl DbReport {
     pub fn entries(&self) -> usize {
-        self.macos_count + self.pc_count
+        self.macos_count + self.linux_count + self.windows_count
     }
 
     pub fn valid(&self) -> bool {
@@ -1173,11 +1437,14 @@ impl DbReport {
 
     pub fn kinds(&self) -> Vec<&'static str> {
         let mut k = Vec::new();
+        if self.linux_count > 0 {
+            k.push("linux");
+        }
+        if self.windows_count > 0 {
+            k.push("windows");
+        }
         if self.macos_count > 0 {
             k.push("macos");
-        }
-        if self.pc_count > 0 {
-            k.push("pc");
         }
         k
     }
@@ -1188,7 +1455,12 @@ impl DbReport {
             "total": self.total,
             "entries": self.entries(),
             "kinds": self.kinds(),
-            "distribution": { "macos": self.macos_count, "pc": self.pc_count },
+            "distribution": {
+                "linux": self.linux_count,
+                "windows": self.windows_count,
+                "macos": self.macos_count,
+                "pc": self.linux_count,
+            },
             "stripped_fields": self.dropped.stripped,
             "ignored_fields": self.dropped.ignored,
             "warnings": self.warnings,
@@ -1198,12 +1470,27 @@ impl DbReport {
 }
 
 pub fn sanitize_database(input: &ParsedInput) -> DbReport {
+    sanitize_database_with_os(input, None)
+}
+
+pub fn sanitize_database_with_os(input: &ParsedInput, target_os_hint: Option<&str>) -> DbReport {
     let mut r = DbReport {
         total: input.profiles.len(),
         ..DbReport::default()
     };
+    let hint_os = target_os_hint
+        .and_then(|s| crate::machine_spec::normalize_computer_os(Some(s)))
+        .or_else(|| {
+            input
+                .root
+                .get("os")
+                .or_else(|| input.root.get("target_os"))
+                .and_then(Value::as_str)
+                .and_then(|s| crate::machine_spec::normalize_computer_os(Some(s)))
+        });
     let mut mac = Vec::new();
-    let mut pc = Vec::new();
+    let mut linux = Vec::new();
+    let mut windows = Vec::new();
     for (i, entry) in input.profiles.iter().enumerate() {
         let path = format!("profiles[{i}]");
         let Some(o) = entry.as_object() else {
@@ -1215,33 +1502,52 @@ pub fn sanitize_database(input: &ParsedInput) -> DbReport {
         let is_pc = ["system", "bios", "processor", "baseboard"]
             .iter()
             .any(|k| o.contains_key(*k));
+        let entry_os = o
+            .get("target_os")
+            .or_else(|| o.get("os"))
+            .or_else(|| o.get("os_release").and_then(|r| r.get("id")))
+            .and_then(Value::as_str)
+            .and_then(|s| crate::machine_spec::normalize_computer_os(Some(s)));
         let mut d = Dropped::default();
-        let rebuilt = if is_mac {
-            Err(format!(
-                "{path} 不再支持 macOS 机型模板，仅支持 PC（Linux）DMI 模板"
-            ))
-        } else if is_pc {
-            rebuild_obj(PC_PROFILE, o, &path, &mut d)
-                .and_then(|p| check_pc_profile(&p, &path).map(|()| p))
-        } else {
-            Err(format!(
-                "{path} 无法识别：不是 PC DMI 模板（缺 system / bios / processor）"
-            ))
-        };
-        match rebuilt {
-            Ok(p) => {
-                r.dropped.merge(d);
-                if is_mac {
+        if is_mac {
+            match rebuild_obj(MAC_PROFILE, o, &path, &mut d)
+                .and_then(|p| check_mac_profile(&p, &path).map(|()| p))
+            {
+                Ok(p) => {
+                    r.dropped.merge(d);
                     mac.push(Value::Object(p));
-                } else {
-                    pc.push(Value::Object(p));
                 }
+                Err(m) => r.errors.push(json!({ "index": i, "message": m })),
             }
-            Err(m) => r.errors.push(json!({ "index": i, "message": m })),
+        } else if is_pc {
+            let mut stripped_entry = o.clone();
+            stripped_entry.remove("os");
+            stripped_entry.remove("target_os");
+            match rebuild_obj(PC_PROFILE, &stripped_entry, &path, &mut d)
+                .and_then(|p| check_pc_profile(&p, &path).map(|()| p))
+            {
+                Ok(p) => {
+                    r.dropped.merge(d);
+                    let bucket = entry_os.or(hint_os).unwrap_or("linux");
+                    if bucket == "windows" {
+                        windows.push(Value::Object(p));
+                    } else {
+                        linux.push(Value::Object(p));
+                    }
+                }
+                Err(m) => r.errors.push(json!({ "index": i, "message": m })),
+            }
+        } else {
+            r.errors.push(json!({
+                "index": i,
+                "message": format!("{path} 无法识别：既不是 macOS 模板（缺 model_identifier），也不是 PC DMI 模板（缺 system / bios / processor）")
+            }));
         }
     }
     r.macos_count = mac.len();
-    r.pc_count = pc.len();
+    r.linux_count = linux.len();
+    r.windows_count = windows.len();
+    r.pc_count = linux.len();
     let mut root = Map::new();
     let mut root_drop = Dropped::default();
     for (k, v) in &input.root {
@@ -1279,7 +1585,7 @@ pub fn sanitize_database(input: &ParsedInput) -> DbReport {
                 }
                 _ => Err("apple_ouis 应为不超过 64 项的数组".to_string()),
             },
-            "schema_version" | "note" => continue,
+            "schema_version" | "note" | "os" | "target_os" => continue,
             _ => {
                 root_drop.note(k, v);
                 continue;
@@ -1305,7 +1611,6 @@ pub fn sanitize_database(input: &ParsedInput) -> DbReport {
                 ouis.push(v);
             }
         }
-        // Cross-entry checks (arch_weights, min_macos) run on the merged DB in check_final_database.
         let mut corpus = Map::new();
         corpus.insert("schema_version".into(), json!(2));
         corpus.insert("profiles".into(), Value::Array(mac));
@@ -1322,8 +1627,12 @@ pub fn sanitize_database(input: &ParsedInput) -> DbReport {
         r.warnings
             .push("没有 macOS 机型模板，macos_versions / apple_ouis 等根字段未使用".into());
     }
-    if !pc.is_empty() {
-        r.pc_corpus = Some(Value::Array(pc));
+    if !linux.is_empty() {
+        r.linux_corpus = Some(Value::Array(linux.clone()));
+        r.pc_corpus = Some(Value::Array(linux));
+    }
+    if !windows.is_empty() {
+        r.windows_corpus = Some(Value::Array(windows));
     }
     r
 }
@@ -1374,8 +1683,8 @@ pub fn sanitize_spec_input(input: &Value) -> Result<SpecBody, SpecError> {
         return Err(field_error("name", "名称里不能含完整 MAC 地址或 UUID"));
     }
     let os = match crate::machine_spec::normalize_computer_os(o.get("os").and_then(Value::as_str)) {
-        Some("linux") => "linux",
-        _ => return Err(field_error("os", "仅支持 linux 系统规格")),
+        Some(os @ ("linux" | "macos" | "windows")) => os,
+        _ => return Err(field_error("os", "仅支持 linux、macos 或 windows 系统规格")),
     };
     let mut dropped = Dropped::default();
     let hw_src = match o.get("hardware") {
@@ -1795,21 +2104,54 @@ pub fn spec_kin_file(doc: &Value) -> Value {
 
 pub fn database_template(kind: &str) -> Option<Value> {
     match kind {
-        "pc" => Some(json!([{
-            "profile_id": "Desktop/Dell/OptiPlex/7010 SFF",
+        "linux" | "pc" => Some(json!([{
+            "profile_id": "Workstation/Example/Linux-WS500",
             "category": "Desktop",
-            "bios": { "Vendor": "Dell Inc.", "Version": "1.11.0", "Release Date": "11/02/2023" },
-            "system": { "Manufacturer": "Dell Inc.", "Product Name": "OptiPlex SFF 7010", "Family": "OptiPlex" },
-            "baseboard": { "Manufacturer": "Dell Inc.", "Product Name": "0P03K2" },
-            "chassis": { "Manufacturer": "Dell Inc.", "Type": "Low Profile Desktop" },
+            "bios": { "Vendor": "Example Firmware Corp.", "Version": "1.0.0", "Release Date": "06/15/2024" },
+            "system": { "Manufacturer": "Example Systems", "Product Name": "Workstation WS-500", "Family": "Workstation" },
+            "baseboard": { "Manufacturer": "Example Systems", "Product Name": "MB-WS500" },
+            "chassis": { "Manufacturer": "Example Systems", "Type": "Desktop" },
             "processor": {
                 "Manufacturer": "Intel(R) Corporation", "Version": "13th Gen Intel(R) Core(TM) i5-13500",
                 "core_count_num": 14, "thread_count_num": 20, "cpuid_vendor": "GenuineIntel",
                 "cpu_model_id": "13th Gen Intel(R) Core(TM) i5-13500"
             },
-            "mem_devices": [{ "Size": "16 GB", "Type": "DDR4", "Speed": "3200 MT/s", "Manufacturer": "SK Hynix" }],
-            "disk_hint": { "bus": "nvme", "model": "PC801 NVMe SK hynix 512GB" }
+            "mem_devices": [{ "Size": "16 GB", "Type": "DDR5", "Speed": "4800 MT/s", "Manufacturer": "Example Memory" }],
+            "disk_hint": { "bus": "nvme", "model": "NVMe SSD 512GB" },
+            "os_release": { "id": "debian", "version_id": "13", "pretty_name": "Debian GNU/Linux 13 (trixie)" }
         }])),
+        "windows" => Some(json!([{
+            "target_os": "windows",
+            "profile_id": "Desktop/Example/Win-WS700",
+            "category": "Desktop",
+            "bios": { "Vendor": "Example Firmware Corp.", "Version": "2.1.0", "Release Date": "09/10/2024" },
+            "system": { "Manufacturer": "Example Systems", "Product Name": "Workstation WS-700", "Family": "Workstation" },
+            "baseboard": { "Manufacturer": "Example Systems", "Product Name": "MB-WS700" },
+            "chassis": { "Manufacturer": "Example Systems", "Type": "Desktop" },
+            "processor": {
+                "Manufacturer": "Intel(R) Corporation", "Version": "13th Gen Intel(R) Core(TM) i7-13700",
+                "core_count_num": 16, "thread_count_num": 24, "cpuid_vendor": "GenuineIntel",
+                "cpu_model_id": "13th Gen Intel(R) Core(TM) i7-13700"
+            },
+            "mem_devices": [{ "Size": "32 GB", "Type": "DDR5", "Speed": "4800 MT/s", "Manufacturer": "Example Memory" }],
+            "disk_hint": { "bus": "nvme", "model": "NVMe SSD 1TB" }
+        }])),
+        "macos" => Some(json!({
+            "schema_version": 2,
+            "profiles": [{
+                "model_identifier": "Mac15,3",
+                "arch": "arm64",
+                "model_name": "MacBook Pro",
+                "marketing_name": "MacBook Pro (14-inch, M3)",
+                "chip_brand": "Apple M3",
+                "cores": { "total": 8, "perf": 4, "eff": 4 },
+                "threads": 8,
+                "ram_options_gb": [16, 24],
+                "ssd_models": ["APPLE SSD AP0512Z"],
+                "en0": "wifi",
+                "min_macos": "14.1"
+            }]
+        })),
         _ => None,
     }
 }
@@ -1826,7 +2168,13 @@ const SHARED_DB_NAME: &str = "共享真机数据库";
 const MAX_MACOS_VERSIONS: usize = 50;
 const MAX_APPLE_OUIS: usize = 64;
 
-const PINNED_FILES: [&str; 3] = ["spec.json", "macos-corpus.json", "pc-corpus.json"];
+const PINNED_FILES: [&str; 5] = [
+    "spec.json",
+    "macos-corpus.json",
+    "pc-corpus.json",
+    "linux-corpus.json",
+    "windows-corpus.json",
+];
 
 pub fn computer_specs_root(project_root: &str, env: &SlotEnv) -> PathBuf {
     let data = env.trimmed("KIN_DATA_DIR");
@@ -1895,25 +2243,31 @@ fn database_shape_ok(doc: &Value) -> bool {
     let Some(o) = doc.as_object() else {
         return false;
     };
-    if !o.contains_key("macos") && !o.contains_key("pc") {
+    if !o.contains_key("macos")
+        && !o.contains_key("pc")
+        && !o.contains_key("linux")
+        && !o.contains_key("windows")
+    {
         return false;
     }
     let counts_ok = o.get("stripped_fields").is_none_or(|v| {
         v.as_object()
             .is_some_and(|m| m.values().all(|n| n.as_u64().is_some()))
     });
-    let sections_ok = ["macos", "pc"].iter().all(|k| match o.get(*k) {
-        None => true,
-        Some(Value::Object(sec)) => match sec.get("entries") {
+    let sections_ok = ["macos", "pc", "linux", "windows"]
+        .iter()
+        .all(|k| match o.get(*k) {
             None => true,
-            Some(Value::Array(items)) => items.iter().all(|e| {
-                e.get("id").is_some_and(Value::is_string)
-                    && e.get("profile").is_some_and(Value::is_object)
-            }),
+            Some(Value::Object(sec)) => match sec.get("entries") {
+                None => true,
+                Some(Value::Array(items)) => items.iter().all(|e| {
+                    e.get("id").is_some_and(Value::is_string)
+                        && e.get("profile").is_some_and(Value::is_object)
+                }),
+                Some(_) => false,
+            },
             Some(_) => false,
-        },
-        Some(_) => false,
-    });
+        });
     let mac = o.get("macos").and_then(Value::as_object);
     let extra_ok = |k: &str, ok: &dyn Fn(&Value) -> bool| mac.and_then(|m| m.get(k)).is_none_or(ok);
     // Validate extras strictly as corruption; otherwise replace/append would silently overwrite damaged data.
@@ -2091,11 +2445,50 @@ impl ImportOutcome {
 }
 
 fn entries_of<'a>(db: &'a Value, kind: &str) -> &'a [Value] {
-    db.get(kind)
-        .and_then(|k| k.get("entries"))
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
+    let slice = |k: &str| {
+        db.get(k)
+            .and_then(|sec| sec.get("entries"))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+    };
+    match kind {
+        "linux" | "pc" => {
+            if let Some(lx) = slice("linux") {
+                if !lx.is_empty() || slice("pc").is_none() {
+                    return lx;
+                }
+            }
+            slice("pc").unwrap_or(&[])
+        }
+        other => slice(other).unwrap_or(&[]),
+    }
+}
+
+fn normalize_loaded_database(mut doc: Value) -> Value {
+    if let Some(o) = doc.as_object_mut() {
+        let has_linux = o
+            .get("linux")
+            .and_then(|v| v.get("entries"))
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        if !has_linux {
+            if let Some(pc) = o.get("pc").cloned() {
+                if pc
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    o.insert("linux".into(), pc);
+                }
+            }
+        }
+        for k in ["linux", "windows", "macos"] {
+            if !o.contains_key(k) {
+                o.insert(k.into(), json!({ "entries": [] }));
+            }
+        }
+    }
+    doc
 }
 
 fn entry_label(kind: &str, p: &Value) -> String {
@@ -2368,29 +2761,28 @@ impl ComputerSpecStore {
     pub fn database(&self) -> Result<Value, SpecError> {
         if let Some(doc) = self.read_store_doc(&self.db_path())? {
             return if database_shape_ok(&doc) {
-                Ok(doc)
+                Ok(normalize_loaded_database(doc))
             } else {
                 Err(storage_corrupt())
             };
         }
-        Ok(self.read_store_doc(&self.db_path())?.unwrap_or_else(|| {
-            json!({
-                "schema_version": 1,
-                "id": SHARED_DB_ID,
-                "name": SHARED_DB_NAME,
-                "macos": { "entries": [] },
-                "pc": { "entries": [] },
-                "stripped_fields": {},
-                "updated_at": null,
-                "updated_by": null,
-            })
+        Ok(json!({
+            "schema_version": 2,
+            "id": SHARED_DB_ID,
+            "name": SHARED_DB_NAME,
+            "linux": { "entries": [] },
+            "windows": { "entries": [] },
+            "macos": { "entries": [] },
+            "stripped_fields": {},
+            "updated_at": null,
+            "updated_by": null,
         }))
     }
 
     pub fn database_summary(&self) -> Result<Value, SpecError> {
         let db = self.database()?;
         let mut items = Vec::new();
-        for kind in ["macos", "pc"] {
+        for kind in ["linux", "windows", "macos"] {
             for e in entries_of(&db, kind) {
                 let p = e.get("profile").cloned().unwrap_or(Value::Null);
                 items.push(json!({
@@ -2401,22 +2793,26 @@ impl ComputerSpecStore {
                 }));
             }
         }
+        let lx = entries_of(&db, "linux").len();
+        let win = entries_of(&db, "windows").len();
         let mac = entries_of(&db, "macos").len();
-        let pc = entries_of(&db, "pc").len();
         let mut kinds = Vec::new();
+        if lx > 0 {
+            kinds.push("linux");
+        }
+        if win > 0 {
+            kinds.push("windows");
+        }
         if mac > 0 {
             kinds.push("macos");
-        }
-        if pc > 0 {
-            kinds.push("pc");
         }
         Ok(json!({
             "id": SHARED_DB_ID,
             "name": SHARED_DB_NAME,
-            "entries": mac + pc,
+            "entries": lx + win + mac,
             "limit": MAX_SHARED_DB_ENTRIES,
             "kinds": kinds,
-            "distribution": { "macos": mac, "pc": pc },
+            "distribution": { "linux": lx, "windows": win, "macos": mac, "pc": lx },
             "stripped_fields": db.get("stripped_fields").cloned().unwrap_or_else(|| json!({})),
             "updated_at": db.get("updated_at").cloned().unwrap_or(Value::Null),
             "updated_by": db.get("updated_by").cloned().unwrap_or(Value::Null),
@@ -2432,9 +2828,13 @@ impl ComputerSpecStore {
         }
         inspect(&envelope, "")?;
         let mode = ImportMode::parse(body.get("mode"))?;
+        let target_os = body
+            .get("os")
+            .or_else(|| body.get("kind"))
+            .and_then(Value::as_str);
         let content = body.get("content").cloned().unwrap_or(Value::Null);
         let parsed = parse_database_input(&content)?;
-        Ok((mode, sanitize_database(&parsed)))
+        Ok((mode, sanitize_database_with_os(&parsed, target_os)))
     }
 
     pub fn import_database(
@@ -2489,7 +2889,7 @@ impl ComputerSpecStore {
         now: &str,
         actor: Option<&str>,
     ) -> Result<(Value, ImportOutcome), SpecError> {
-        let incoming: [(&str, Vec<Value>); 2] = [
+        let incoming: [(&str, Vec<Value>); 3] = [
             (
                 "macos",
                 report
@@ -2501,9 +2901,18 @@ impl ComputerSpecStore {
                     .unwrap_or_default(),
             ),
             (
-                "pc",
+                "linux",
                 report
-                    .pc_corpus
+                    .linux_corpus
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+            (
+                "windows",
+                report
+                    .windows_corpus
                     .as_ref()
                     .and_then(Value::as_array)
                     .cloned()
@@ -2521,8 +2930,7 @@ impl ComputerSpecStore {
             if profiles.is_empty() {
                 continue;
             }
-            let section = db[kind].as_object_mut().cloned().unwrap_or_default();
-            let mut section = section;
+            let mut section = db[kind].as_object().cloned().unwrap_or_default();
             let mut entries: Vec<Value> = section
                 .get("entries")
                 .and_then(Value::as_array)
@@ -2561,8 +2969,12 @@ impl ComputerSpecStore {
             }
             db[kind] = Value::Object(section);
         }
+        if let Some(o) = db.as_object_mut() {
+            o.remove("pc");
+            o.insert("schema_version".into(), json!(2));
+        }
         Self::check_final_database(&db)?;
-        for kind in ["macos", "pc"] {
+        for kind in ["linux", "windows", "macos"] {
             if entries_of(&db, kind).is_empty() {
                 continue;
             }
@@ -2571,7 +2983,11 @@ impl ComputerSpecStore {
                 return Err(corpus_too_large(kind));
             }
         }
-        for (kind, label) in [("macos", "macOS"), ("pc", "PC")] {
+        for (kind, label) in [
+            ("linux", "Linux"),
+            ("windows", "Windows"),
+            ("macos", "macOS"),
+        ] {
             let n = entries_of(&db, kind).len();
             if n > MAX_PROFILES_PER_DB {
                 return Err(SpecError::new(
@@ -2689,8 +3105,12 @@ impl ComputerSpecStore {
         let _g = self.lock();
         let mut db = self.database()?;
         let mut hit = false;
-        for kind in ["macos", "pc"] {
-            if let Some(list) = db[kind].get_mut("entries").and_then(Value::as_array_mut) {
+        for kind in ["linux", "windows", "macos", "pc"] {
+            if let Some(list) = db
+                .get_mut(kind)
+                .and_then(|s| s.get_mut("entries"))
+                .and_then(Value::as_array_mut)
+            {
                 let before = list.len();
                 list.retain(|e| e.get("id").and_then(Value::as_str) != Some(id));
                 hit |= list.len() != before;
@@ -2713,13 +3133,14 @@ impl ComputerSpecStore {
     ) -> Result<usize, SpecError> {
         let kinds: &[&str] = match kind {
             "macos" => &["macos"],
-            "pc" => &["pc"],
-            "all" => &["macos", "pc"],
+            "linux" | "pc" => &["linux"],
+            "windows" => &["windows"],
+            "all" => &["linux", "windows", "macos"],
             _ => {
                 return Err(SpecError::new(
                     400,
                     "invalid_kind",
-                    "kind 应为 macos、pc 或 all",
+                    "kind 应为 linux、windows、macos、pc 或 all",
                 ));
             }
         };
@@ -2729,6 +3150,11 @@ impl ComputerSpecStore {
         for k in kinds {
             removed += entries_of(&db, k).len();
             db[*k] = json!({ "entries": [] });
+            if *k == "linux" {
+                if let Some(o) = db.as_object_mut() {
+                    o.remove("pc");
+                }
+            }
         }
         if kind == "all" {
             db["stripped_fields"] = json!({});
@@ -2741,10 +3167,10 @@ impl ComputerSpecStore {
 
     pub fn resolve(&self, req: &SourceRequest) -> Result<Value, SpecError> {
         match req.source {
-            ComputerSource::Builtin => Err(SpecError::new(
+            ComputerSource::Builtin | ComputerSource::Synthetic => Err(SpecError::new(
                 400,
                 "invalid_computer_source",
-                "内置真机池不需要解析",
+                "内置真机池或算法合成模式不需要解析自定义库",
             )),
             ComputerSource::CustomSpec => {
                 let id = req.spec_id.as_deref().ok_or_else(|| {
@@ -2860,10 +3286,10 @@ impl ComputerSpecStore {
                 (Some("spec.json"), spec_kin_file(doc), 1)
             }
             ComputerSource::UserDb | ComputerSource::MergedPreferUser => {
-                let (file, kind) = if target_os == "macos" {
-                    ("macos-corpus.json", "macos")
-                } else {
-                    ("pc-corpus.json", "pc")
+                let (file, kind) = match target_os {
+                    "macos" => ("macos-corpus.json", "macos"),
+                    "windows" => ("windows-corpus.json", "windows"),
+                    _ => ("linux-corpus.json", "linux"),
                 };
                 let n = entries_of(doc, kind).len();
                 if n == 0 {
@@ -2875,11 +3301,11 @@ impl ComputerSpecStore {
                     (Some(file), corpus_of(doc, kind), n)
                 }
             }
-            ComputerSource::Builtin => {
+            ComputerSource::Builtin | ComputerSource::Synthetic => {
                 return Err(SpecError::new(
                     400,
                     "invalid_computer_source",
-                    "内置真机池不需要固定副本",
+                    "内置真机池或算法合成模式不需要固定副本",
                 ));
             }
         };
@@ -3031,17 +3457,25 @@ fn database_empty_error(os: &str) -> SpecError {
     SpecError::new(
         400,
         "computer_db_empty",
-        if os == "macos" {
-            "共享真机数据库还没有 macOS 机型模板。请先在「规格」页导入，或改选「合并」/ 内置真机池。"
-        } else {
-            "共享真机数据库还没有 PC（Linux / Windows）DMI 模板。请先在「规格」页导入，或改选「合并」/ 内置真机池。"
+        match os {
+            "macos" => {
+                "共享真机数据库还没有 macOS 机型模板。请先在「规格」页导入，或改选算法生成的虚拟机环境。"
+            }
+            "windows" => {
+                "共享真机数据库还没有 Windows 机型模板。请先在「规格」页导入，或改选算法生成的虚拟机环境。"
+            }
+            _ => {
+                "共享真机数据库还没有 Linux DMI 模板。请先在「规格」页导入，或改选算法生成的虚拟机环境。"
+            }
         },
     )
 }
 
 pub fn database_supports(doc: &Value, os: &str) -> bool {
     match os {
-        "linux" => !entries_of(doc, "pc").is_empty(),
+        "linux" => !entries_of(doc, "linux").is_empty(),
+        "windows" => !entries_of(doc, "windows").is_empty(),
+        "macos" => !entries_of(doc, "macos").is_empty(),
         _ => false,
     }
 }
@@ -3081,7 +3515,7 @@ pub fn slot_computer_input(
     vm: &JsValue,
 ) -> Result<Option<ComputerInput>, SpecError> {
     let source = record_computer_source(vm);
-    if source == ComputerSource::Builtin {
+    if matches!(source, ComputerSource::Builtin | ComputerSource::Synthetic) {
         return Ok(None);
     }
     let missing = || {
@@ -3100,9 +3534,6 @@ pub fn slot_computer_input(
     }
     let file = snap.get("file").and_then(JsValue::as_str).unwrap_or("");
     let os = snap.get("os").and_then(JsValue::as_str).unwrap_or("");
-    if os == "macos" || file == "macos-corpus.json" {
-        return Ok(None);
-    }
     let digest = snap.get("sha256").and_then(JsValue::as_str).unwrap_or("");
     if !PINNED_FILES.contains(&file) || digest.is_empty() {
         return Err(missing());
@@ -3120,6 +3551,8 @@ pub fn slot_computer_input(
     let flag = match file {
         "spec.json" => "--spec-file",
         "macos-corpus.json" => "--macos-corpus",
+        "linux-corpus.json" => "--linux-corpus",
+        "windows-corpus.json" => "--windows-corpus",
         _ => "--pc-corpus",
     };
     if (flag == "--spec-file") != (source == ComputerSource::CustomSpec) {
@@ -3203,7 +3636,9 @@ fn pinned_content_ok(file: &str, os: &str, bytes: &[u8]) -> bool {
             doc.get("schema_version").and_then(Value::as_u64) == Some(2)
                 && all(doc.get("profiles").and_then(Value::as_array), &mac)
         }
-        ("pc-corpus.json", false) => all(doc.as_array(), &pc),
+        ("pc-corpus.json" | "linux-corpus.json" | "windows-corpus.json", false) => {
+            all(doc.as_array(), &pc)
+        }
         _ => false,
     }
 }
@@ -3263,7 +3698,7 @@ pub fn export_slot_source(
     vm: &JsValue,
 ) -> Result<Option<Value>, SpecError> {
     let source = record_computer_source(vm);
-    if source == ComputerSource::Builtin {
+    if matches!(source, ComputerSource::Builtin | ComputerSource::Synthetic) {
         return Ok(None);
     }
     let snap = vm
@@ -3315,11 +3750,11 @@ pub fn parse_packaged_source(v: &Value) -> Result<PackagedSource, SpecError> {
         .get("source")
         .and_then(Value::as_str)
         .and_then(ComputerSource::parse)
-        .filter(|s| *s != ComputerSource::Builtin)
+        .filter(|s| !matches!(s, ComputerSource::Builtin | ComputerSource::Synthetic))
         .ok_or_else(|| bad("source 无效"))?;
     let os = match crate::machine_spec::normalize_computer_os(o.get("os").and_then(Value::as_str)) {
-        Some("linux") => "linux",
-        _ => return Err(bad("仅支持 linux 系统规格")),
+        Some(os @ ("linux" | "macos" | "windows")) => os,
+        _ => return Err(bad("仅支持 linux、macos 或 windows 系统规格")),
     };
     let name = o
         .get("name")
@@ -3354,7 +3789,7 @@ pub fn parse_packaged_source(v: &Value) -> Result<PackagedSource, SpecError> {
             doc
         }
         _ => {
-            let kind = if os == "macos" { "macos" } else { "pc" };
+            let kind = os;
             let mut section = Map::new();
             let mut entries = Vec::new();
             if content.is_null() {
@@ -3362,7 +3797,7 @@ pub fn parse_packaged_source(v: &Value) -> Result<PackagedSource, SpecError> {
                     return Err(bad("content 缺失"));
                 }
             } else {
-                let report = sanitize_database(&parse_database_input(&content)?);
+                let report = sanitize_database_with_os(&parse_database_input(&content)?, Some(os));
                 if !report.valid() || report.kinds() != vec![kind] {
                     let first = report
                         .errors
@@ -3373,10 +3808,10 @@ pub fn parse_packaged_source(v: &Value) -> Result<PackagedSource, SpecError> {
                         .to_string();
                     return Err(SpecError::new(400, "invalid_database", first));
                 }
-                let corpus = if kind == "macos" {
-                    report.macos_corpus
-                } else {
-                    report.pc_corpus
+                let corpus = match kind {
+                    "macos" => report.macos_corpus,
+                    "windows" => report.windows_corpus,
+                    _ => report.linux_corpus,
                 }
                 .unwrap_or(Value::Null);
                 let profiles = match &corpus {
@@ -3658,8 +4093,9 @@ mod tests {
     fn the_real_corpus_survives_the_whitelist_unchanged() {
         let mac = parse_database_input(&Value::String(MAC_SAMPLE.into())).unwrap();
         let r = sanitize_database(&mac);
-        assert!(!r.valid());
-        assert!(r.macos_corpus.is_none());
+        assert!(r.valid(), "{:?}", r.errors);
+        assert!(r.macos_corpus.is_some());
+        assert_eq!(r.kinds(), vec!["macos"]);
 
         let pc = parse_database_input(&Value::String(PC_SAMPLE.into())).unwrap();
         let r = sanitize_database(&pc);
@@ -3669,7 +4105,7 @@ mod tests {
             r.pc_corpus.clone().unwrap(),
             serde_json::from_str::<Value>(PC_SAMPLE).unwrap()
         );
-        assert_eq!(r.kinds(), vec!["pc"]);
+        assert_eq!(r.kinds(), vec!["linux"]);
     }
 
     #[test]
@@ -3713,7 +4149,10 @@ mod tests {
                 "{needle} reached the stored corpus"
             );
         }
-        assert_eq!(r.to_json()["distribution"], json!({ "macos": 0, "pc": 3 }));
+        assert_eq!(
+            r.to_json()["distribution"],
+            json!({ "linux": 3, "windows": 0, "macos": 0, "pc": 3 })
+        );
     }
 
     #[test]
@@ -3733,18 +4172,17 @@ mod tests {
 
     #[test]
     fn spec_input_is_validated_and_rebuilt() {
+        let mac = sanitize_spec_input(&mac_spec("Air")).unwrap();
+        assert_eq!(mac.os, "macos");
+        assert_eq!(mac.hardware["model_identifier"], json!("Mac14,2"));
+        let win = json!({ "name": "Workstation", "os": "windows", "hardware": {
+            "manufacturer": "Example Systems Inc.", "product_name": "Workstation W10",
+            "cpu_model": "Intel(R) Core(TM) i5-13500", "ram_gb": 16 } });
+        let win_b = sanitize_spec_input(&win).unwrap();
+        assert_eq!(win_b.os, "windows");
+        let solaris = json!({ "name": "Bad", "os": "solaris", "hardware": {} });
         assert_eq!(
-            sanitize_spec_input(&mac_spec("Air"))
-                .unwrap_err()
-                .path
-                .as_deref(),
-            Some("os")
-        );
-        let win = json!({ "name": "Dell", "os": "windows", "hardware": {
-            "manufacturer": "Dell Inc.", "product_name": "OptiPlex 7010",
-            "cpu_model": "i5-13500", "ram_gb": 16 } });
-        assert_eq!(
-            sanitize_spec_input(&win).unwrap_err().path.as_deref(),
+            sanitize_spec_input(&solaris).unwrap_err().path.as_deref(),
             Some("os")
         );
 
@@ -3823,19 +4261,21 @@ mod tests {
             .import_database(Some("u-a"), &json!({ "content": PC_SAMPLE }), now)
             .unwrap();
         assert_eq!((out.added, out.duplicates), (3, 0));
-        assert!(
-            store
-                .import_database(Some("u-b"), &json!({ "content": MAC_SAMPLE }), now)
-                .is_err()
-        );
+        let out_mac = store
+            .import_database(Some("u-b"), &json!({ "content": MAC_SAMPLE }), now)
+            .unwrap();
+        assert_eq!((out_mac.added, out_mac.duplicates), (2, 0));
 
         assert_eq!(store.list_specs().unwrap().len(), 1);
         let sum = store.database_summary().unwrap();
         assert_eq!(sum["id"], "shared");
-        assert_eq!(sum["distribution"], json!({ "macos": 0, "pc": 3 }));
-        assert_eq!(sum["kinds"], json!(["pc"]));
-        assert_eq!(sum["updated_by"], "u-a");
-        assert_eq!(sum["items"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            sum["distribution"],
+            json!({ "linux": 3, "windows": 0, "macos": 2, "pc": 3 })
+        );
+        assert_eq!(sum["kinds"], json!(["linux", "macos"]));
+        assert_eq!(sum["updated_by"], "u-b");
+        assert_eq!(sum["items"].as_array().unwrap().len(), 5);
         assert!(
             !sum.to_string().contains("\"profile\""),
             "the summary carries no profile content"
@@ -3864,7 +4304,7 @@ mod tests {
         };
         let db_doc = store.resolve(&req).unwrap();
         assert!(database_supports(&db_doc, "linux"));
-        assert!(!database_supports(&db_doc, "macos"));
+        assert!(database_supports(&db_doc, "macos"));
         assert!(!database_supports(&db_doc, "windows"));
         let req = SourceRequest {
             source: ComputerSource::UserDb,
@@ -3895,7 +4335,7 @@ mod tests {
         assert_eq!((out.added, out.replaced), (1, 3));
         assert_eq!(
             store.database_summary().unwrap()["distribution"],
-            json!({ "macos": 0, "pc": 1 })
+            json!({ "linux": 1, "windows": 0, "macos": 2, "pc": 1 })
         );
         assert_eq!(
             store
@@ -3920,7 +4360,7 @@ mod tests {
                 .status,
             404
         );
-        assert_eq!(store.database_summary().unwrap()["entries"], 0);
+        assert_eq!(store.database_summary().unwrap()["entries"], 2);
         store
             .import_database(Some("u-a"), &json!({ "content": PC_SAMPLE }), now)
             .unwrap();
@@ -3929,7 +4369,7 @@ mod tests {
             store.clear_database(None, "bogus", now).unwrap_err().code,
             "invalid_kind"
         );
-        assert_eq!(store.clear_database(None, "all", now).unwrap(), 0);
+        assert_eq!(store.clear_database(None, "all", now).unwrap(), 2);
         store.delete_spec(&a_id).unwrap();
         assert_eq!(store.delete_spec(&a_id).unwrap_err().status, 404);
 
@@ -4084,7 +4524,7 @@ mod tests {
                 now,
             )
             .unwrap();
-        assert_eq!(snap["file"], "pc-corpus.json");
+        assert_eq!(snap["file"], "linux-corpus.json");
         assert_eq!(snap["entries"], 3);
         assert_eq!(snap["corpus_mode"], "merge_prefer_custom");
         assert!(!snap.to_string().contains(&*root.to_string_lossy()));
@@ -4105,9 +4545,9 @@ mod tests {
         let ci = slot_computer_input(&project.to_string_lossy(), &SlotEnv::empty(), &v7)
             .unwrap()
             .unwrap();
-        assert_eq!(ci.flag, "--pc-corpus");
+        assert_eq!(ci.flag, "--linux-corpus");
         assert_eq!(ci.corpus_mode, Some("merge_prefer_custom"));
-        assert_eq!(ci.required_flags(), vec!["--pc-corpus", "--corpus-mode"]);
+        assert_eq!(ci.required_flags(), vec!["--linux-corpus", "--corpus-mode"]);
         let pinned = PathBuf::from(&ci.path);
         assert_eq!(
             fs::metadata(&pinned).unwrap().permissions().mode() & 0o777,
@@ -4179,47 +4619,55 @@ mod tests {
 
     #[test]
     fn downloaded_templates_import_and_pin_cleanly() {
-        assert!(database_template("macos").is_none());
+        assert!(database_template("solaris").is_none());
         let project = scratch("tmpl");
         let p = project.to_string_lossy().to_string();
         let store = ComputerSpecStore::new(computer_specs_root(&p, &SlotEnv::empty()));
         let now = "2026-01-01T00:00:00.000Z";
-        let t = database_template("pc").unwrap();
-        let out = store
-            .import_database(None, &json!({ "content": t.to_string() }), now)
-            .unwrap_or_else(|e| panic!("pc: {e:?}"));
-        assert!(out.added >= 1 && out.report.errors.is_empty());
-        let req = SourceRequest {
-            source: ComputerSource::UserDb,
-            db_id: None,
-            spec_id: None,
-        };
-        let doc = store.resolve(&req).unwrap();
-        let snap = store
-            .pin_for_slot("vm-01", ComputerSource::UserDb, &doc, "linux", now)
-            .unwrap();
-        assert_eq!(snap["file"], "pc-corpus.json");
-        let vm = JsValue::Object(
-            crate::jscompat_local::json::JsObject::new()
-                .with("id", "vm-01")
-                .with("computer_source", "user_db")
-                .with(
-                    "computer_spec_snapshot",
-                    crate::json_bridge::from_serde(&snap),
-                ),
-        );
-        assert!(
-            slot_computer_input(&p, &SlotEnv::empty(), &vm)
-                .unwrap()
-                .is_some()
-        );
+        for (kind, os, want_file) in [
+            ("linux", "linux", "linux-corpus.json"),
+            ("macos", "macos", "macos-corpus.json"),
+            ("windows", "windows", "windows-corpus.json"),
+        ] {
+            let t = database_template(kind).unwrap();
+            let out = store
+                .import_database(None, &json!({ "content": t.to_string() }), now)
+                .unwrap_or_else(|e| panic!("{kind}: {e:?}"));
+            assert!(out.added >= 1 && out.report.errors.is_empty(), "{kind}");
+            let req = SourceRequest {
+                source: ComputerSource::UserDb,
+                db_id: None,
+                spec_id: None,
+            };
+            let doc = store.resolve(&req).unwrap();
+            let snap = store
+                .pin_for_slot(&format!("vm-{os}"), ComputerSource::UserDb, &doc, os, now)
+                .unwrap();
+            assert_eq!(snap["file"], want_file);
+            let vm = JsValue::Object(
+                crate::jscompat_local::json::JsObject::new()
+                    .with("id", format!("vm-{os}"))
+                    .with("computer_os", os)
+                    .with("computer_source", "user_db")
+                    .with(
+                        "computer_spec_snapshot",
+                        crate::json_bridge::from_serde(&snap),
+                    ),
+            );
+            assert!(
+                slot_computer_input(&p, &SlotEnv::empty(), &vm)
+                    .unwrap()
+                    .is_some()
+            );
+        }
         let _ = fs::remove_dir_all(project);
     }
 
     #[test]
     fn database_entries_follow_kin_computer_rules() {
-        let (mac, _) = first_mac();
-        refused(json!([mac]));
+        let (mut bad_mac, _) = first_mac();
+        bad_mac["arch"] = json!("ppc");
+        refused(json!([bad_mac]));
         let pc = first_pc();
         let dimm = pc["mem_devices"][0].clone();
         let mut p = pc.clone();
@@ -4357,7 +4805,7 @@ mod tests {
         store
             .pin_for_slot("vm-01", ComputerSource::UserDb, &doc, "linux", now)
             .unwrap();
-        let bytes = fs::read(root.join("slots/vm-01/pc-corpus.json")).unwrap();
+        let bytes = fs::read(root.join("slots/vm-01/linux-corpus.json")).unwrap();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
             bytes,
@@ -4448,7 +4896,7 @@ mod tests {
         let snap = store
             .pin_for_slot("vm-03", ComputerSource::UserDb, &doc, "linux", now)
             .unwrap();
-        let pinned = root.join("slots/vm-03/pc-corpus.json");
+        let pinned = root.join("slots/vm-03/linux-corpus.json");
         let copy = project.join("copy.json");
         fs::copy(&pinned, &copy).unwrap();
         fs::remove_file(&pinned).unwrap();
@@ -4661,6 +5109,23 @@ mod tests {
             let snap = store.pin_for_slot(&vm, source, &db, "linux", now).unwrap();
             assert!(input(&vm, source, &snap).unwrap().is_some());
         }
+        // Synthetic slots carry no pinned spec/corpus snapshot: export must omit computer_spec
+        // (matching builtin) and packaged synthetic specs must be rejected rather than corrupting import.
+        let synth_vm = crate::jscompat_local::json::JsObject::new()
+            .with("id", "vm-synth-exp")
+            .with("computer_source", "synthetic");
+        assert_eq!(
+            export_slot_source(project.to_str().unwrap(), &env, &JsValue::Object(synth_vm))
+                .unwrap(),
+            None
+        );
+        let err = parse_packaged_source(&json!({
+            "source": "synthetic",
+            "os": "linux",
+            "content": null
+        }))
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_package");
         let _ = fs::remove_dir_all(project);
     }
 
@@ -4928,7 +5393,6 @@ mod tests {
 
     #[test]
     fn r5_effective_min_macos_follows_base_mac_template() {
-        assert_eq!(BUNDLED_MAC_PROFILES.len(), 23);
         let f = effective_min_macos;
         assert_eq!(
             f("Mac99,9", "arm64", Some("Apple M4"), None, Some("14.0")),

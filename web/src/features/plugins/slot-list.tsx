@@ -81,7 +81,6 @@ function StatusPill({ slot }: { slot: PluginSlotState }) {
   )
 }
 
-/** 降智信号 x/阈值，受限时加「生图可用」。 */
 function Signals({
   slot,
   max,
@@ -127,16 +126,16 @@ function Signals({
           ）
         </span>
       ) : null}
-      {slot.restricted && slot.image_key_available === true ? (
+      {slot.restricted && slot.image_key_available != null ? (
         <span
-          data-slot-image-key='true'
+          data-slot-image-key={slot.image_key_available}
           className={cn(
             NOTE,
             'inline-flex items-center gap-1 whitespace-nowrap'
           )}
         >
           <ImageIcon className='size-3' aria-hidden='true' />
-          生图可用
+          {slot.image_key_available ? '生图可用' : '生图暂停'}
         </span>
       ) : null}
     </>

@@ -2,10 +2,17 @@ import type { ProxyPoolRow } from '@/types/panel-proxy'
 import type { LocalProxyLabelOpts } from '@/lib/vm-status'
 import {
   geminiProxyOptionLabel,
+  geminiProxyReason,
+  geminiProxyHasSeat,
   geminiSeatsOf,
   type GeminiProxy,
   type GeminiSeats,
 } from '@/features/import/gemini-operations'
+import {
+  proxyHealthText,
+  type ProxyAction,
+  type ProxyChoice,
+} from './proxy-choices'
 import {
   localProxyFitsNode,
   proxyBindLimit,
@@ -40,7 +47,17 @@ function sorted(options: AccountProxyOption[]) {
   )
 }
 
-export function vmProxyOptions(
+function randomAction(options: readonly AccountProxyOption[]): ProxyAction {
+  return {
+    id: PROXY_RANDOM,
+    label: '随机代理',
+    reason: options.some((p) => p.random)
+      ? undefined
+      : '无可用外部代理，不会直连',
+  }
+}
+
+export function vmProxySelection(
   rows: readonly ProxyPoolRow[],
   limit: number,
   {
@@ -60,11 +77,11 @@ export function vmProxyOptions(
   } = {}
 ) {
   const options: AccountProxyOption[] = []
+  const choices: ProxyChoice[] = []
+  const actions: ProxyAction[] = []
   for (const row of rows) {
     if (
       !row.id ||
-      row.id === excludeId ||
-      proxyIsInvalid(row) ||
       (row.owner_user_id && row.owner_user_id !== owner) ||
       !localProxyFitsNode(row, nodeId)
     )
@@ -72,13 +89,27 @@ export function vmProxyOptions(
     const ids = proxyBoundIds(row)
     const cap = proxyBindLimit(row, limit)
     const current = !!vmId && ids.includes(vmId)
-    if (!current && ids.length >= cap) continue
     const local = proxyIsLocal(row)
+    const remaining = Math.max(0, cap - ids.length)
+    let reason: string | undefined
+    if (row.id === excludeId) reason = '当前使用'
+    else if (proxyIsInvalid(row)) reason = proxyHealthText(row)
+    else if (!current && !remaining) reason = '名额已满'
+    const label = local
+      ? `${proxyLabel(row, labelOpts)}（直连）`
+      : geminiProxyOptionLabel(row)
+    if (local)
+      actions.push({
+        id: row.id,
+        label: `${label} · ${proxyHealthText(row)} · 余 ${remaining}`,
+        reason,
+      })
+    else
+      choices.push({ id: row.id, row, remaining, reason, description: label })
+    if (reason) continue
     options.push({
       id: row.id,
-      label: local
-        ? `${proxyLabel(row, labelOpts)}（直连）`
-        : geminiProxyOptionLabel(row),
+      label,
       used: ids.length,
       limit: cap,
       local,
@@ -86,29 +117,83 @@ export function vmProxyOptions(
       random: !local && !current && !dedicated?.has(row.id),
     })
   }
-  return sorted(options)
+  actions.unshift(randomAction(options))
+  return { options: sorted(options), choices, actions }
 }
 
-export function geminiProxyChoices(
+export function vmProxyOptions(...args: Parameters<typeof vmProxySelection>) {
+  return vmProxySelection(...args).options
+}
+
+export function geminiProxySelection(
   rows: readonly GeminiProxy[],
   seats: GeminiSeats | null | undefined,
-  dedicated: readonly string[] = []
+  {
+    dedicated,
+    ownerUserId,
+    envId,
+    boundId,
+  }: {
+    dedicated?: readonly string[]
+    ownerUserId?: string | null
+    envId?: string | null
+    boundId?: string | null
+  } = {}
 ) {
   const reserved = new Set(dedicated)
-  return sorted(
-    rows.map((row) => {
-      const usage = seats && geminiSeatsOf(row.id, seats)
-      return {
-        id: row.id,
-        label: geminiProxyOptionLabel(row),
-        used: usage?.used ?? 0,
-        limit: usage?.limit ?? null,
-        local: false,
-        latency: row.latency_ms ?? Infinity,
-        random: !reserved.has(row.id) && (!usage || usage.free > 0),
-      }
+  const choices: ProxyChoice[] = []
+  const options: AccountProxyOption[] = []
+  const openExits: GeminiProxy[] = []
+  let eligible = 0
+  for (const proxy of rows) {
+    const { id, host, port, latency_ms, label, geo, kind, enabled, status } =
+      proxy
+    const restriction = geminiProxyReason(proxy, { ownerUserId })
+    if (!id || restriction === 'hidden' || proxyIsLocal({ id, kind })) continue
+    const usage = seats && geminiSeatsOf(id, seats)
+    let reason: string | undefined = id === boundId ? '当前使用' : restriction
+    if (!reason) {
+      eligible++
+      if (!geminiProxyHasSeat(id, seats, envId)) reason = '名额已满'
+    }
+    const description = geminiProxyOptionLabel(proxy)
+    choices.push({
+      id,
+      description,
+      reason,
+      remaining: usage?.free,
+      row: {
+        id,
+        host: host ?? undefined,
+        port: port ?? undefined,
+        latency_ms: latency_ms ?? undefined,
+        label: label || (geo?.ip && geo.ip !== host ? `出口 ${geo.ip}` : id),
+        geo,
+        geo_v6: proxy.geo_v6,
+        scheme: kind,
+        enabled,
+        status,
+      },
     })
-  )
+    if (reason) continue
+    openExits.push(proxy)
+    options.push({
+      id,
+      label: description,
+      used: usage?.used ?? 0,
+      limit: usage?.limit ?? null,
+      local: false,
+      latency: latency_ms ?? Infinity,
+      random: !reserved.has(id) && (!usage || usage.free > 0),
+    })
+  }
+  return {
+    choices,
+    actions: [randomAction(options)],
+    options: sorted(options),
+    openExits,
+    full: eligible > 0 && !openExits.length,
+  }
 }
 
 export function randomProxyIds(

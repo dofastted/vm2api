@@ -659,6 +659,7 @@ export function VmDetailBody({
             proxy={proxy}
             boundId={boundId}
             poolLimit={proxyPool.poolLimit}
+            poolStatus={proxies.status}
             dedicated={proxyPool.degradedPoolIds}
             pool={pool}
             bindId={bindId}

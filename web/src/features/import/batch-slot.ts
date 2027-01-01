@@ -1,10 +1,7 @@
 import type { QueryClient } from '@tanstack/react-query'
-import type { VmProxySnap } from '@/types/panel-vm'
-import { toast } from 'sonner'
-import { useAuthStore } from '@/stores/auth-store'
+import type { Vm, VmProxySnap } from '@/types/panel-vm'
 import { api, ApiError, isApiError } from '@/lib/api'
 import { importErrorMessage } from '@/lib/import-errors'
-import { LS_BASE } from '@/lib/session'
 import { VM_REGION_AUTO } from '@/features/vm/create-options'
 import { normalizeVmConfig } from '@/features/vm/machine-spec'
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
@@ -15,99 +12,40 @@ import {
   verifyProxy,
 } from './batch-proxy'
 
+export type BatchSpec = { locale?: string; region?: string }
+
 type Selection = {
+  spec?: BatchSpec
   vmId?: string
   proxyId: string | null
   proxyLabel: string
   proxyChanged?: boolean
 }
 type Update = (next: {
+  spec?: BatchSpec
+  creating?: boolean
   vmId?: string
   proxyLabel?: string
   message?: string
 }) => void
-
-type PendingLogin = {
-  vmId: string
-  proxyId: string
-  sessionId: string
-  state: string
-  expiresAt: number
-  source: 'manual' | 'random' | 'existing'
-}
-
-export function pendingLogins(kind: 'codex' | 'siwc') {
-  const key = `vm2api.import.${kind}.pending`
-  const owner = () => {
-    const { token, user } = useAuthStore.getState()
-    return token && user ? [localStorage.getItem(LS_BASE), user] : null
-  }
-  function load(): PendingLogin[] {
-    try {
-      if (typeof sessionStorage === 'undefined' || !owner()) return []
-      const saved = JSON.parse(sessionStorage.getItem(key) || 'null')
-      if (
-        !Array.isArray(saved?.links) ||
-        JSON.stringify(saved.owner) !== JSON.stringify(owner())
-      )
-        return []
-      return saved.links.filter(
-        (l: PendingLogin) =>
-          l &&
-          l.expiresAt > Date.now() &&
-          [l.vmId, l.proxyId, l.sessionId, l.state].every(
-            (v) => typeof v === 'string' && v.length > 0
-          ) &&
-          ['manual', 'random', 'existing'].includes(l.source)
-      )
-    } catch {
-      toast.warning('无法恢复本标签页的待登录槽位，请重新生成授权链接')
-      return []
-    }
-  }
-  function save(links: PendingLogin[]) {
-    try {
-      if (typeof sessionStorage === 'undefined') return
-      const user = owner()
-      if (!user || !links.length) sessionStorage.removeItem(key)
-      else
-        sessionStorage.setItem(
-          key,
-          JSON.stringify({
-            owner: user,
-            links: links.map(
-              ({ vmId, proxyId, sessionId, state, expiresAt, source }) => ({
-                vmId,
-                proxyId,
-                sessionId,
-                state,
-                expiresAt,
-                source,
-              })
-            ),
-          })
-        )
-    } catch {
-      toast.warning('浏览器无法保存登录进度，请在刷新前完成授权', { id: key })
-    }
-  }
-  return { load, save }
-}
 
 export async function verifySlot(
   vmId: string,
   expected: string | null,
   update?: Update
 ) {
-  const { vm } = await api<{ vm?: { proxy_id?: string; proxy?: VmProxySnap } }>(
+  const { vm } = await api<{ vm?: Vm }>(
     `/api/panel/vms/${encodeURIComponent(vmId)}?refresh=1`
   )
+  if (!vm || (vm.id && vm.id !== vmId))
+    throw new Error('槽位信息不匹配，请重新核对')
   const id = vm?.proxy_id || vm?.proxy?.id
   update?.({
     proxyLabel: id ? batchProxyDisplayLabel(vm?.proxy, id) : '未绑定代理',
   })
   verifyProxy(expected, id)
   if (vm?.proxy?.id) verifyProxy(expected, vm.proxy.id)
+  return vm
 }
 
 export async function ensureBatchSlot(
@@ -125,6 +63,9 @@ export async function ensureBatchSlot(
   update({ message: '建槽' })
   const options = await client.fetchQuery(vmCreateOptionsQueryOptions())
   const { default_locale, default_region } = normalizeVmConfig(options.vm)
+  const locale = row.spec?.locale || default_locale
+  const region = row.spec?.region || default_region
+  update({ spec: { locale, region }, creating: true })
   const created = await api<{
     vm: { id: string }
     allocated_proxy?: VmProxySnap
@@ -132,8 +73,8 @@ export async function ensureBatchSlot(
   }>('/api/panel/vms/create', {
     method: 'POST',
     body: JSON.stringify({
-      locale: default_locale,
-      region: default_region === VM_REGION_AUTO ? undefined : default_region,
+      locale,
+      region: region === VM_REGION_AUTO ? undefined : region,
       start: false,
       auto_allocate_proxy: false,
       require_proxy: true,
@@ -145,6 +86,7 @@ export async function ensureBatchSlot(
     }),
   }).catch((error: unknown) => {
     if (!isApiError(error)) throw error
+    if (error.status >= 400 && error.status < 500) update({ creating: false })
     throw new ApiError(
       formatCreateProxyError(
         row.proxyLabel,
@@ -159,6 +101,7 @@ export async function ensureBatchSlot(
   const bound = created.allocated_proxy
   update({
     vmId,
+    creating: false,
     proxyLabel: bound?.id
       ? batchProxyDisplayLabel(bound, bound.id)
       : '未绑定代理',

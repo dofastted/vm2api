@@ -1923,6 +1923,7 @@ impl SchedulerPersistenceStore {
 
             let raw_idle_first: Option<i32> = r.try_get::<_, Option<i32>>(30).ok().flatten();
             let raw_thinking_sig_mode: Option<String> = r.try_get(32).ok().flatten();
+            let raw_service_tier_policy: Option<String> = r.try_get(33).ok().flatten();
 
             let members = members_by_pool.remove(&id).unwrap_or_default();
             let unbound_idle_first_window_seconds = resolve_db_pool_idle_first_window_seconds(
@@ -2006,6 +2007,11 @@ impl SchedulerPersistenceStore {
                 thinking_signature_replace_mode: parse_thinking_signature_replace_mode(
                     raw_thinking_sig_mode.as_deref(),
                 ),
+                service_tier_policy: if provider_scope == ProviderScope::Openai {
+                    parse_service_tier_policy(raw_service_tier_policy.as_deref())
+                } else {
+                    scheduler_proto::ServiceTierPolicy::FollowClient
+                },
                 members,
             });
         }
@@ -2151,7 +2157,8 @@ async fn query_scheduler_pool_rows(
                         system_prompt_text, client_system_policy, jev_profile,
                         {caps_col}, {models_col}, {mask_col}, {idle_col},
                         to_jsonb(scheduler_pools)->>'reject_foreign_session',
-                        to_jsonb(scheduler_pools)->>'thinking_signature_replace_mode'
+                        to_jsonb(scheduler_pools)->>'thinking_signature_replace_mode',
+                        to_jsonb(scheduler_pools)->>'service_tier_policy'
                  FROM scheduler_pools
                  ORDER BY sort_order ASC, id ASC"
             );
@@ -2387,6 +2394,14 @@ fn parse_thinking_signature_replace_mode(
         Some("on") => scheduler_proto::ThinkingSignatureReplaceMode::On,
         Some("off") => scheduler_proto::ThinkingSignatureReplaceMode::Off,
         _ => scheduler_proto::ThinkingSignatureReplaceMode::Inherit,
+    }
+}
+
+fn parse_service_tier_policy(raw: Option<&str>) -> scheduler_proto::ServiceTierPolicy {
+    match raw {
+        Some("force_fast") => scheduler_proto::ServiceTierPolicy::ForceFast,
+        Some("force_standard") => scheduler_proto::ServiceTierPolicy::ForceStandard,
+        _ => scheduler_proto::ServiceTierPolicy::FollowClient,
     }
 }
 
@@ -2658,6 +2673,16 @@ pub(crate) fn assemble_proxy_url(
 mod strategy_resolution_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn invalid_stored_service_tier_policy_follows_client() {
+        for raw in [None, Some("unknown"), Some(" FORCE_FAST ")] {
+            assert_eq!(
+                parse_service_tier_policy(raw),
+                scheduler_proto::ServiceTierPolicy::FollowClient
+            );
+        }
+    }
 
     #[test]
     fn routing_strategies_and_db_inherit_resolve_without_hardcoded_balanced() {

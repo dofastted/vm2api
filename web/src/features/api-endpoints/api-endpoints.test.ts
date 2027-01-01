@@ -12,7 +12,7 @@ import {
   keyUsable,
   modelEntries,
   parseKeys,
-  selectableProxies,
+  channelProxyChoices,
   type StatusContext,
 } from './channel-model'
 import { classifyFailure, rowReason, sentence } from './failures'
@@ -78,10 +78,25 @@ describe('每把密钥的代理', () => {
     expect(keyProxy({ proxy_id: 'px-off' }, proxies).kind).toBe('off')
     expect(keyProxy({ proxy_id: 'px-a' }, undefined).kind).toBe('unknown')
     expect(keyProxy({ proxy_id: 'px-probed-out' }, proxies).kind).toBe('proxy')
-    expect(selectableProxies(proxies).map((p) => [p.id, p.dead])).toEqual([
+    const choices = channelProxyChoices(proxies)
+    expect(
+      choices
+        .filter((p) => !p.reason)
+        .map((p) => [p.id, p.row.status === 'dead'])
+    ).toEqual([
       ['px-a', true],
       ['px-probed-out', true],
     ])
+    expect(choices.find((p) => p.id === 'px-off')?.reason).toBe('已停用')
+    expect(choices.some((p) => p.id === 'px-local')).toBe(false)
+  })
+
+  it('渠道走专属出口不受槽位名额影响', () => {
+    const [choice] = channelProxyChoices([
+      { id: 'full', bind_limit: 1, bound_vm_ids: ['vm'] },
+    ])
+    expect(choice.remaining).toBeNull()
+    expect(choice.reason).toBeUndefined()
   })
 })
 

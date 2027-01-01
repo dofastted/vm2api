@@ -625,6 +625,96 @@ fn tail_text_excludes_system_reasoning_tool_output_refusal_and_historical_assist
 }
 
 #[test]
+fn responses_tool_signature_is_present_before_the_call_in_completed_output() {
+    let sig = "CiQBIx_responses_function_sig_5577";
+    crate::wire::gemini::record_gemini_signature_owner(sig, "gemini-tool-owner");
+    let mut enc = OpenAiResponsesStreamEncoder::new_sse();
+    let mut out = BytesMut::new();
+    let mut collector = FlatResultCollector::new();
+    for ev in [
+        FlatStreamEvent::ToolCallStart {
+            index: 0,
+            call_id: "call_ping".into(),
+            name: "ping".into(),
+            signature: Some(gateway_ir::VendorSignature::new(
+                VendorProto::Gemini,
+                None,
+                sig,
+            )),
+            is_custom: false,
+            namespace: None,
+        },
+        FlatStreamEvent::ToolCallArgsDelta {
+            index: 0,
+            call_id: None,
+            partial_json: "{}".into(),
+        },
+        FlatStreamEvent::ToolCallEnd {
+            index: 0,
+            call_id: None,
+        },
+        FlatStreamEvent::Stop {
+            reason: FlatStopReason::ToolUse,
+            stop_sequence: None,
+            safeguard_results: None,
+        },
+    ] {
+        collector.push(ev.clone());
+        enc.encode(ev, &mut out).unwrap();
+    }
+    let frames: Vec<Value> = std::str::from_utf8(&out)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let output = &frames.last().unwrap()["response"]["output"];
+    assert_eq!(output[0]["encrypted_content"], sig, "{output}");
+    assert_eq!(output[1]["call_id"], "call_ping");
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|f| f["type"] == "response.output_item.done" && f["item"] == output[0])
+            .count(),
+        1
+    );
+    let rendered = OpenAiResponsesResponseRenderer
+        .render(&collector.finish().unwrap())
+        .unwrap();
+    let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+    for items in [output, &body["output"]] {
+        let raw = json!({"model":"gemini-3-pro", "input":[
+            {"role":"user","content":"test"},items[0],items[1],
+            {"type":"function_call_output","call_id":"call_ping","output":"ok"}
+        ]});
+        let req = OpenAiResponsesWireParser
+            .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &HeaderMap::new())
+            .unwrap();
+        assert!(req.items.iter().any(|i| matches!(&i.block, FlatBlock::ToolCall {call_id,signature:Some(s), ..} if call_id=="call_ping" && s.raw_signature==sig && s.origin_account_id.as_deref()==Some("gemini-tool-owner"))));
+    }
+}
+
+#[test]
+fn responses_signature_only_restores_known_gemini_history() {
+    let sig = "CiQBIx_responses_known_sig_5577";
+    crate::wire::gemini::record_gemini_signature_owner(sig, "owner-5577");
+    let raw = json!({"model":"gemini-3-pro","input":[
+        {"type":"reasoning","id":"rs_one","encrypted_content":sig,"summary":[{"type":"summary_text","text":"plan"}]},
+        {"type":"reasoning","id":"rs_two","encrypted_content":"opaque_native_5577","summary":[]},
+        {"role":"user","content":"continue"}
+    ]});
+    let req = OpenAiResponsesWireParser
+        .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &HeaderMap::new())
+        .unwrap();
+    assert!(
+        matches!(&req.items[0].block, FlatBlock::Thinking {text:Some(t),signature:Some(s),sealed:None} if t == "plan" && s.proto == VendorProto::Gemini && s.raw_signature == sig && s.origin_account_id.as_deref() == Some("owner-5577"))
+    );
+    assert!(
+        matches!(&req.items[1].block, FlatBlock::Thinking {signature:None,sealed:Some(SealedBlob::ResponsesEncryptedContent{encrypted_content,..}),..} if encrypted_content == "opaque_native_5577")
+    );
+}
+
+#[test]
 fn gemini_thought_signatures_preserved_in_responses_stream_and_render() {
     use gateway_ir::{FlatResultCollector, VendorSignature};
 

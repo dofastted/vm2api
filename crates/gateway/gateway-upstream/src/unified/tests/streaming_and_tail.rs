@@ -117,6 +117,65 @@ fn committed_stream_releases_wire_bytes_and_keeps_billing_input() {
 }
 
 #[tokio::test]
+async fn gemini_opening_frames_are_held_only_for_the_grace_window() {
+    use super::super::response_stream::{
+        UPSTREAM_EMPTY_REPLY, hold_until_first_stream_commit_with_cancel,
+    };
+    const OPENING: &[u8] = b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]}}],\"usageMetadata\":{\"promptTokenCount\":9}}\n\n";
+    const TEXT: &[u8] = b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]}}]}\n\n";
+    const STOP: &[u8] = b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]},\"finishReason\":\"STOP\"}]}\n\n";
+    let grace = Some(Duration::from_millis(200));
+    // (grace, gap before the second frame, second frame) -> Ok(text seen) or the error code
+    for (grace, gap_ms, second, expected) in [
+        (grace, 10, Some(TEXT), Ok(true)),
+        // Slow content: HTTP 200 goes out after the grace window, as it did before.
+        (grace, 1_500, Some(TEXT), Ok(false)),
+        // The model ended the turn itself: a valid, if empty, answer.
+        (grace, 10, Some(STOP), Ok(false)),
+        (grace, 10, None, Err(UPSTREAM_EMPTY_REPLY)),
+        (None, 10, None, Ok(false)),
+    ] {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            let _ = tx.send(Ok(Bytes::from_static(OPENING))).await;
+            tokio::time::sleep(Duration::from_millis(gap_ms)).await;
+            if let Some(frame) = second {
+                let _ = tx.send(Ok(Bytes::from_static(frame))).await;
+            }
+        });
+        let mut stream = UnifiedRawStream::CodexOrGemini(CodexBodyStream::Channel(rx));
+        let mut decoder = AnyUpstreamDecoder::Gemini(Box::new(GeminiUpstreamEventDecoder::new(
+            None,
+            "gemini-4-neon",
+        )));
+        let started = Instant::now();
+        let got = hold_until_first_stream_commit_with_cancel(
+            &mut AttemptDiagnostics::default(),
+            &mut stream,
+            &mut decoder,
+            true,
+            "gemini-4-neon",
+            Instant::now() + Duration::from_secs(5),
+            None,
+            grace,
+            None,
+        )
+        .await
+        .map(|(events, ..)| {
+            events
+                .iter()
+                .any(|e| matches!(e, FlatStreamEvent::TextDelta { .. }))
+        })
+        .map_err(|err| {
+            assert!(err.retryable);
+            err.code.to_string()
+        });
+        assert_eq!(got, expected.map_err(str::to_owned), "gap={gap_ms}");
+        assert!(started.elapsed() < Duration::from_secs(1), "gap={gap_ms}");
+    }
+}
+
+#[tokio::test]
 async fn responses_failure_with_usage_does_not_commit_before_content() {
     for ending in ["\n\n", ""] {
         let payload = json!({"type":"response.failed","response":{
@@ -894,6 +953,7 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::Inherit,
         thinking_signature_replace_mode: Default::default(),
+        service_tier_policy: Default::default(),
     };
 
     for preset in ["official", "official_full"] {
@@ -957,6 +1017,7 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::Inherit,
         thinking_signature_replace_mode: Default::default(),
+        service_tier_policy: Default::default(),
     };
     let (p_pt, pt_flag, fixed_pt) = resolve_slot_prompt_flags(
         TargetChannel::CcNativeCrag,
@@ -1003,6 +1064,7 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
             client_system_policy: None,
             prompt_mask_mode: PromptMaskMode::Inherit,
             thinking_signature_replace_mode: Default::default(),
+            service_tier_policy: Default::default(),
         };
         let (p_g, pt_g, fixed_g) = resolve_slot_prompt_flags(
             TargetChannel::CcNativeCrag,
@@ -1105,6 +1167,7 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
             client_system_policy: None,
             prompt_mask_mode: PromptMaskMode::Inherit,
             thinking_signature_replace_mode: Default::default(),
+            service_tier_policy: Default::default(),
         },
     );
     assert_eq!(pg_zero.as_deref(), Some("zero"));
@@ -1935,6 +1998,7 @@ pub(super) fn resolve_effective_prompt_mask_enabled_precedence_and_exemptions() 
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::On,
         thinking_signature_replace_mode: Default::default(),
+        service_tier_policy: Default::default(),
         source: PromptPolicySource::Pool,
     };
     let routing_true = json!({

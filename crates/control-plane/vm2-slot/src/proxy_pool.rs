@@ -1,6 +1,8 @@
 //! Pool mutations and probes update row state/holds only; they never rebind slots.
 
-use crate::exit::{PoolConfig, ProxyPool, bound_vm_ids_of, clamp_bind_limit};
+use crate::exit::{
+    BindError, PoolConfig, ProxyPool, ProxySeats, bound_vm_ids_of, clamp_bind_limit,
+};
 use crate::jscompat_local::json::{
     self as jsjson, JsObject, JsValue, js_string_to_number, js_trim,
 };
@@ -945,8 +947,26 @@ impl Pool {
     }
 
     pub fn allows_degraded_switch(&self, id: &str) -> bool {
-        let list = degraded_pool_ids_of(&self.config);
+        let list = &self.pool.config.degraded_pool_ids;
         list.is_empty() || list.iter().any(|x| x == id)
+    }
+
+    pub fn degraded_switch_seats(&self, row: &JsObject) -> Result<ProxySeats, BindError> {
+        let id = row.get("id").and_then(JsValue::as_str).unwrap_or("");
+        if id.is_empty() || id.trim() != id {
+            return Err(BindError::NotFound);
+        }
+        if !self.allows_degraded_switch(id) {
+            return Err(BindError::Blocked("degraded_pool_changed".into()));
+        }
+        let state = self.pool.state(row);
+        state.check(false)?;
+        if state.local || state.status != "ok" || trimmed(row.get("host")).is_empty() {
+            return Err(BindError::Disabled);
+        }
+        let seats = self.pool.seats(row);
+        seats.check()?;
+        Ok(seats)
     }
 
     fn set_degraded_pool_ids(&mut self, ids: Vec<String>) {

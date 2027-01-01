@@ -4,7 +4,10 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { meQueryOptions } from '@/features/auth/queries'
 import { routingQueryOptions } from '@/features/settings/queries'
-import { resolveCreateVmDefaults } from '@/features/vm/create-vm-form'
+import {
+  draftSpecRows,
+  resolveCreateVmDefaults,
+} from '@/features/vm/create-vm-form'
 import { normalizeVmConfig } from '@/features/vm/machine-spec'
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
 import { resolveImportSpec } from './import-spec'
@@ -24,6 +27,22 @@ vi.mock('@tanstack/react-router', async (original) => ({
 }))
 
 describe('spec handoff', () => {
+  it('shows the selected machine name alongside the resource summary', () => {
+    const rows = draftSpecRows({
+      platform: 'anthropic',
+      runtimeType: 'docker',
+      placement: {},
+      computerSource: 'custom_spec',
+      computerSpecId: 'cs_0123456789abcdef',
+      customSpecs: [{ id: 'cs_0123456789abcdef', name: 'Atlas', os: 'linux' }],
+      memory: '2g',
+      vcpus: 2,
+      diskGb: 1,
+      kernel: 'ubuntu-24.04',
+    } as Parameters<typeof draftSpecRows>[0])
+    expect(rows.some((row) => row.value === 'Atlas')).toBe(true)
+    expect(rows.some((row) => row.label === '规格')).toBe(true)
+  })
   it('checks the current inventory before applying an explicit choice', () => {
     const id = 'cs_0123456789abcdef'
     const options = {
@@ -32,19 +51,37 @@ describe('spec handoff', () => {
       crag_supported: true,
     }
     expect(resolveImportSpec(id, options)).toContain('还没有自定义规格')
-    expect(resolveImportSpec('user_db', options)).toContain('还没有 PC')
+    expect(resolveImportSpec('user_db', options)).toContain('还没有 Linux 模板')
     expect(
       resolveImportSpec(id, {
         ...options,
-        custom_specs: [{ id, name: 'old', os: 'macos' }],
+        custom_specs: [{ id, name: 'mac', os: 'macos' }],
       })
-    ).toContain('仅支持 Linux')
+    ).toEqual({ source: 'custom_spec', specId: id, computerOs: 'macos' })
+    expect(
+      resolveImportSpec(id, {
+        ...options,
+        custom_specs: [{ id, name: 'bad', os: 'solaris' as never }],
+      })
+    ).toContain('不受支持')
     expect(
       resolveImportSpec(id, {
         ...options,
         custom_specs: [{ id, name: 'current', os: 'linux' }],
       })
-    ).toEqual({ source: 'custom_spec', specId: id })
+    ).toEqual({ source: 'custom_spec', specId: id, computerOs: 'linux' })
+    expect(
+      resolveImportSpec('user_db', {
+        ...options,
+        computer_database: {
+          id: 'shared',
+          name: 'Shared',
+          entries: 2,
+          kinds: ['macos'],
+          distribution: { pc: 0, macos: 2 },
+        },
+      })
+    ).toEqual({ source: 'user_db', specId: '', computerOs: 'macos' })
     expect(resolveImportSpec('default', options)).toBeNull()
   })
   it('retains a requested spec only on the new slot tab and rejects malformed selections', () => {
@@ -61,7 +98,15 @@ describe('spec handoff', () => {
       tab: 'onboard',
       spec: 'invalid',
     })
-    for (const tab of ['account', 'package', 'codex', 'siwc', 'gemini']) {
+    for (const tab of [
+      'account',
+      'package',
+      'codex',
+      'siwc',
+      'gemini',
+      'claude',
+      'manual',
+    ]) {
       expect(parse({ tab, spec })).toEqual({ tab })
     }
   })
@@ -81,24 +126,27 @@ describe('spec handoff', () => {
       )
     }
     qc.setQueryData(vmCreateOptionsQueryOptions().queryKey, {
-      vm: { default_platform: 'openai' },
+      vm: { default_platform: 'openai', default_locale: 'zh_CN.UTF-8' },
       custom_specs: [
         { id: 'cs_0123456789abcdef', name: 'Atlas', os: 'linux' },
-        { id: 'cs_123456789abcdef0', name: 'Legacy', os: 'macos' },
+        { id: 'cs_123456789abcdef0', name: 'MacBook', os: 'macos' },
+        { id: 'cs_223456789abcdef0', name: 'Legacy', os: 'solaris' as never },
       ],
       computer_database: {
         id: 'shared',
-        name: 'PC',
-        entries: 2,
-        kinds: ['macos'],
-        distribution: { pc: 0, macos: 2 },
+        name: 'Shared',
+        entries: 0,
+        kinds: [],
+        distribution: { pc: 0, macos: 0, windows: 0 },
       },
       kvm: { ok: true, accel: 'kvm', error: null },
       crag_supported: true,
     })
     const html = render(['specs', 'import'])
+    expect(html).toContain('GPT · 宿主机 · 中文')
     expect(html).toContain('/import?tab=onboard&amp;spec=cs_0123456789abcdef')
-    expect(html).not.toContain('spec=cs_123456789abcdef0')
+    expect(html).toContain('/import?tab=onboard&amp;spec=cs_123456789abcdef0')
+    expect(html).not.toContain('spec=cs_223456789abcdef0')
     expect(html).not.toContain('spec=user_db')
     expect(render(['specs'])).not.toContain('/import?')
   })
@@ -131,7 +179,7 @@ describe('resolveCreateVmDefaults (Create & Import prefill)', () => {
       kernel: 'debian-12',
       region: 'us-west',
       locale: 'zh_CN.UTF-8',
-      computerOs: 'linux',
+      computerOs: 'windows',
       cragOsSelected: false,
       cragOsDisabledReason: null,
     })

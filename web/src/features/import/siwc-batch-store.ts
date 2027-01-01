@@ -18,6 +18,16 @@ import {
   type SiwcRow,
 } from '@/features/vm/siwc'
 import {
+  batchProgress,
+  checkProgress,
+  liveSession,
+  needsLink,
+  checkRows,
+  restoreRow,
+  saveNewRow,
+  type Progress,
+} from './batch-progress'
+import {
   extractBatchProxyPool,
   NO_RANDOM_PROXY_MESSAGE,
   PROXY_RANDOM,
@@ -25,13 +35,13 @@ import {
   verifyProxy,
   type BatchProxyChoice,
 } from './batch-proxy'
-import { ensureBatchSlot, pendingLogins, verifySlot } from './batch-slot'
+import { ensureBatchSlot, verifySlot, type BatchSpec } from './batch-slot'
 import { trackVmWrite } from './gemini-operations'
 
 export const SIWC_BATCH_MAX = 50
 const CONCURRENCY = 3
 
-export type SiwcNewSlotRow = {
+export type SiwcNewSlotRow = Progress & {
   key: string
   label: string
   status: 'running' | 'waiting' | 'done' | 'failed'
@@ -46,56 +56,139 @@ export type SiwcNewSlotRow = {
   link?: SiwcLink
 }
 
+type ExistingRow = SiwcRow &
+  Progress & {
+    waiting?: boolean
+    proxyId?: string
+    proxyLabel?: string
+    message?: string
+  }
+
 type SiwcBatchState = {
   newRows: SiwcNewSlotRow[]
-  existingRows: Record<string, SiwcRow>
+  existingRows: Record<string, ExistingRow>
 }
 
-const pending = pendingLogins('siwc')
+const progress = batchProgress('siwc')
 let nextSiwcKey = 0
 export const useSiwcBatch = create<SiwcBatchState>()(() => {
   const restored: SiwcBatchState = { newRows: [], existingRows: {} }
-  for (const {
-    vmId,
-    proxyId,
-    source,
-    sessionId,
-    state,
-    expiresAt,
-  } of pending.load()) {
-    const link = { vmId, proxyId, sessionId, state, expiresAt, authUrl: '' }
-    if (source === 'existing') restored.existingRows[vmId] = { link }
-    else
-      restored.newRows.push({
-        key: `siwc-${++nextSiwcKey}`,
-        label: `新建槽位 ${nextSiwcKey}`,
-        status: 'waiting',
-        message: '已恢复，可直接粘贴回调',
-        vmId,
-        proxyId,
-        proxyLabel: proxyId,
-        proxySource: source,
-        proxyChoice: source === 'random' ? PROXY_RANDOM : proxyId,
-        link,
-      })
+  for (const row of progress.load()) {
+    if (row.source === 'existing') {
+      if (row.vmId)
+        restored.existingRows[row.vmId] = {
+          proxyId: row.proxyId ?? undefined,
+          resume: liveSession(row),
+          recovery: 'check',
+          wasComplete: row.complete,
+          wasFailed: row.failed,
+          message: '正在核对原槽位',
+        }
+      continue
+    }
+    const draft = restoreRow(row)
+    restored.newRows.push({
+      ...draft,
+      status: draft.status === 'skipped' ? 'failed' : draft.status,
+      key: `siwc-${++nextSiwcKey}`,
+      label: `新建槽位 ${nextSiwcKey}`,
+      proxyChoice:
+        row.source === 'random' ? PROXY_RANDOM : (row.proxyId ?? PROXY_RANDOM),
+      proxySource: row.source,
+    })
   }
   return restored
 })
-
 useSiwcBatch.subscribe(({ newRows, existingRows }) => {
-  pending.save([
-    ...newRows.flatMap(({ link, proxySource, status }) =>
-      link?.proxyId && status === 'waiting'
-        ? [{ ...link, proxyId: link.proxyId, source: proxySource }]
-        : []
-    ),
-    ...Object.values(existingRows).flatMap(({ link, busy }) =>
-      link?.proxyId && !busy
-        ? [{ ...link, proxyId: link.proxyId, source: 'existing' as const }]
-        : []
-    ),
+  progress.save([
+    ...newRows.map(saveNewRow),
+    ...Object.entries(existingRows).map(([vmId, row]) => ({
+      vmId,
+      ...liveSession(
+        row.busy || row.error ? row.resume : (row.link ?? row.resume)
+      ),
+      proxyId: row.proxyId ?? row.link?.proxyId ?? null,
+      source: 'existing' as const,
+      complete: row.done || row.wasComplete,
+      failed: !!row.error || row.recovery === 'blocked' || row.wasFailed,
+    })),
   ])
 })
+
+export async function reconcileSiwcBatch(key?: string) {
+  const state = useSiwcBatch.getState()
+  const rows = state.newRows.filter((r) =>
+    key ? r.key === key && r.recovery === 'blocked' : r.recovery === 'check'
+  )
+  const existing = Object.entries(state.existingRows).filter(([id, r]) =>
+    key ? id === key && r.recovery === 'blocked' : r.recovery === 'check'
+  )
+  if (!rows.length && !existing.length) return
+  const keys = new Set(rows.map((r) => r.key))
+  const checking = existing.map(([id, r]) => [
+    id,
+    { ...r, busy: true, recovery: undefined, wasComplete: undefined },
+  ])
+  useSiwcBatch.setState({
+    newRows: state.newRows.map((r) =>
+      keys.has(r.key)
+        ? {
+            ...r,
+            status: 'running',
+            recovery: undefined,
+            wasComplete: undefined,
+            message: '正在核对原槽位',
+          }
+        : r
+    ),
+    existingRows: { ...state.existingRows, ...Object.fromEntries(checking) },
+  })
+  await checkRows([
+    ...rows.map((row) => async () => {
+      if (!row.vmId || !newRowOf(row.key)) return
+      const result = await checkProgress('siwc', row.vmId, row.proxyId, {
+        failed: row.wasFailed,
+      })
+      const resume =
+        result.status === 'waiting' ? liveSession(row.resume) : undefined
+      patchNewRow(row.key, {
+        ...result,
+        resume: undefined,
+        wasFailed: undefined,
+        link: resume
+          ? { ...resume, vmId: row.vmId, proxyId: row.proxyId!, authUrl: '' }
+          : undefined,
+        message: resume
+          ? '已核对原槽位，可直接粘贴旧回调或重新生成链接'
+          : result.message,
+      })
+    }),
+    ...existing.map(([id, row]) => async () => {
+      const current = useSiwcBatch.getState().existingRows[id]
+      if (!current) return
+      const result = await checkProgress('siwc', id, row.proxyId ?? null, {
+        failed: row.wasFailed,
+      })
+      if (useSiwcBatch.getState().existingRows[id] !== current) return
+      const resume =
+        result.status === 'waiting' ? liveSession(row.resume) : undefined
+      patchExistingSiwcRow(id, {
+        waiting: result.status === 'waiting',
+        error: result.status === 'failed' ? result.message : undefined,
+        link: resume
+          ? { ...resume, vmId: id, proxyId: row.proxyId, authUrl: '' }
+          : undefined,
+        proxyId: row.proxyId,
+        proxyLabel: result.proxyLabel,
+        done: result.status === 'done',
+        recovery: result.recovery,
+        message: resume
+          ? '已核对原槽位，可直接粘贴旧回调或重新生成链接'
+          : result.message,
+      })
+    }),
+  ])
+}
 
 useAuthStore.subscribe((auth, prev) => {
   if (
@@ -116,7 +209,7 @@ function patchNewRow(key: string, next: Partial<SiwcNewSlotRow>) {
   }))
 }
 
-export function patchExistingSiwcRow(vmId: string, row: SiwcRow) {
+export function patchExistingSiwcRow(vmId: string, row: ExistingRow) {
   useSiwcBatch.setState((state) => ({
     existingRows: { ...state.existingRows, [vmId]: row },
   }))
@@ -124,7 +217,7 @@ export function patchExistingSiwcRow(vmId: string, row: SiwcRow) {
 
 export function setSiwcRowProxyChoice(key: string, choice: BatchProxyChoice) {
   const row = newRowOf(key)
-  if (!row || row.vmId || row.status !== 'failed') return
+  if (!row || row.recovery || row.vmId || row.status !== 'failed') return
   patchNewRow(key, {
     proxyChoice: choice,
     proxyChanged: true,
@@ -176,6 +269,7 @@ async function runCreateAndLink(
     }
     patchNewRow(key, {
       status: 'failed',
+      recovery: newRowOf(key)?.creating ? 'unknown' : undefined,
       message: importErrorMessage(error),
     })
   }
@@ -200,7 +294,8 @@ async function runNewQueue(
 export async function startSiwcCreateBatch(
   client: QueryClient,
   agentName: string,
-  proxyChoices: readonly BatchProxyChoice[]
+  proxyChoices: readonly BatchProxyChoice[],
+  spec?: BatchSpec
 ) {
   if (proxyChoices.length > SIWC_BATCH_MAX) {
     throw new Error(`单次最多新建 ${SIWC_BATCH_MAX} 台槽`)
@@ -214,11 +309,13 @@ export async function startSiwcCreateBatch(
     pool
   )
 
+  const offset = useSiwcBatch.getState().newRows.length
   const added: SiwcNewSlotRow[] = proxyChoices.map((choice, i) => {
     const res = resolved.get(String(i))!
     return {
       key: `siwc-${(nextSiwcKey += 1)}`,
-      label: `新建槽位 ${i + 1}`,
+      label: `新建槽位 ${offset + i + 1}`,
+      spec,
       status: res.error ? 'failed' : 'running',
       message: res.error ?? '排队',
       proxyChoice: choice || PROXY_RANDOM,
@@ -242,7 +339,12 @@ export async function retrySiwcNewRow(
   agentName: string
 ) {
   const current = newRowOf(row.key)
-  if (!current || current.status === 'done' || current.status === 'running')
+  if (
+    !current ||
+    current.recovery ||
+    current.status === 'done' ||
+    current.status === 'running'
+  )
     return
   if (!current.vmId) {
     patchNewRow(current.key, { status: 'running' })
@@ -285,25 +387,78 @@ export async function generateForExistingSlot(
   proxyId?: string
 ) {
   const cur = useSiwcBatch.getState().existingRows[vmId]
-  patchExistingSiwcRow(vmId, { ...cur, busy: true })
+  if (cur?.busy || cur?.recovery || cur?.done) return
+  const expected = cur?.proxyId ?? cur?.link?.proxyId ?? proxyId
+  const working = { proxyId: expected, busy: true }
+  patchExistingSiwcRow(vmId, working)
   try {
-    const link = await generateSiwcLink(vmId, agentName, proxyId)
-    if (proxyId) verifyProxy(proxyId, link.proxyId)
-    patchExistingSiwcRow(vmId, { link })
+    if (!expected) throw new Error('未绑定代理')
+    await verifySlot(vmId, expected)
+    if (useSiwcBatch.getState().existingRows[vmId] !== working) return
+    const link = await generateSiwcLink(vmId, agentName, expected)
+    verifyProxy(expected, link.proxyId)
+    if (useSiwcBatch.getState().existingRows[vmId] === working)
+      patchExistingSiwcRow(vmId, { link, proxyId: expected })
   } catch (error) {
     if (isSiwcTermsRequiredError(error)) {
       void client.invalidateQueries({
         queryKey: siwcTermsQueryOptions().queryKey,
       })
     }
-    patchExistingSiwcRow(vmId, { error: errorText(error) })
+    if (useSiwcBatch.getState().existingRows[vmId] === working)
+      patchExistingSiwcRow(vmId, { proxyId: expected, error: errorText(error) })
   }
 }
 
+export async function regenerateSiwcLinks(
+  client: QueryClient,
+  agentName: string
+) {
+  const { newRows, existingRows } = useSiwcBatch.getState()
+  const now = Date.now()
+  const jobs: (() => Promise<void>)[] = []
+  for (const row of newRows) {
+    if (
+      !row.vmId ||
+      row.recovery ||
+      !needsLink(row.status, row.link?.authUrl, row.link?.expiresAt, now)
+    )
+      continue
+    jobs.push(async () => {
+      if (newRowOf(row.key) !== row) return
+      await runCreateAndLink(client, row.key, agentName)
+    })
+  }
+  for (const [id, row] of Object.entries(existingRows)) {
+    if (
+      row.busy ||
+      row.done ||
+      row.error ||
+      row.recovery ||
+      !(row.waiting || row.link) ||
+      !needsLink('waiting', row.link?.authUrl, row.link?.expiresAt, now)
+    )
+      continue
+    jobs.push(async () => {
+      if (useSiwcBatch.getState().existingRows[id] !== row) return
+      await generateForExistingSlot(
+        client,
+        id,
+        agentName,
+        row.proxyId ?? row.link?.proxyId
+      )
+    })
+  }
+  await checkRows(jobs)
+  await refreshLists(client)
+}
+
 export function allSiwcLinks(state: SiwcBatchState): SiwcLink[] {
-  const fromNew = state.newRows.flatMap((r) => (r.link ? [r.link] : []))
+  const fromNew = state.newRows.flatMap((r) =>
+    r.status === 'waiting' && r.link ? [r.link] : []
+  )
   const fromExisting = Object.values(state.existingRows).flatMap((r) =>
-    r.link ? [r.link] : []
+    !r.busy && !r.done && r.link ? [r.link] : []
   )
   return [...fromNew, ...fromExisting]
 }
@@ -350,7 +505,11 @@ export async function submitAllSiwcCallbacks(
           })
         }
       } else {
-        patchExistingSiwcRow(vmId, row)
+        if (useSiwcBatch.getState().existingRows[vmId])
+          patchExistingSiwcRow(vmId, {
+            ...row,
+            proxyId: state.existingRows[vmId]?.link?.proxyId,
+          })
       }
     },
     async (link) => {
@@ -380,20 +539,68 @@ export function siwcLeftoverRows(
   rows: readonly SiwcNewSlotRow[]
 ): SiwcNewSlotRow[] {
   return rows.filter(
-    (r) => Boolean(r.vmId) && r.status !== 'done' && r.status !== 'running'
+    (r) =>
+      Boolean(r.vmId) &&
+      !r.recovery &&
+      r.status !== 'done' &&
+      r.status !== 'running'
   )
 }
 
-async function removeEmptyNewSlot(key: string): Promise<boolean> {
+export function forgetUnknownSiwcRow(key: string) {
+  useSiwcBatch.setState(({ newRows }) => ({
+    newRows: newRows.filter(
+      (row) => row.key !== key || row.recovery !== 'unknown' || !!row.vmId
+    ),
+  }))
+}
+
+export async function resetSiwcProxy(client: QueryClient, key: string) {
+  const row = newRowOf(key)
+  if (!row?.vmId || row.status !== 'failed' || row.recovery === 'unknown')
+    return
+  patchNewRow(key, {
+    status: 'running',
+    link: undefined,
+    message: '正在核对空槽',
+  })
+  try {
+    if (await removeEmptyNewSlot(key, true))
+      patchNewRow(key, {
+        status: 'failed',
+        recovery: undefined,
+        proxyId: null,
+        proxyLabel: '未分配',
+        proxyChoice: PROXY_RANDOM,
+        proxyChanged: true,
+        proxySource: 'random',
+        message: '已清理本行空槽，请选择代理后重试',
+      })
+  } catch (error) {
+    patchNewRow(key, {
+      status: 'failed',
+      message: `未清理槽位：${importErrorMessage(error)}`,
+    })
+  }
+  await refreshLists(client)
+}
+
+async function removeEmptyNewSlot(
+  key: string,
+  single = false
+): Promise<boolean> {
   const vmId = newRowOf(key)?.vmId
   if (!vmId) return true
   const { vm } = await api<{
     vm?: {
+      id?: string
       has_token?: boolean
       has_refresh?: boolean
       siwc?: { email?: string }
     }
   }>(`/api/panel/vms/${encodeURIComponent(vmId)}?refresh=1`)
+  if (!vm || newRowOf(key)?.vmId !== vmId || (single && vm.id !== vmId))
+    throw new Error('无法确认原槽位，已停止删除')
   if (vm?.has_token || vm?.has_refresh || vm?.siwc) {
     patchNewRow(key, {
       status: 'done',

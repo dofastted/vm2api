@@ -33,7 +33,6 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { StatusMark } from '@/components/status-mark'
-import { apiKeysQueryOptions } from '@/features/keys/queries'
 import { SaveBar } from '@/features/settings/save-bar'
 import {
   ActionConfirm,
@@ -68,12 +67,13 @@ import { formatDurationMinutes } from './upstream-400'
 const KEY_MAX = 999
 const SAFE_JEV_DEFAULT_MODEL = 'M84'
 const SAFE_JEV_MAX_QUESTIONS = 16
-const SAFE_JEV_DEFAULT_CONSENT_VERSION = 'safe-jev-test-v1'
+const SAFE_JEV_DEFAULT_CONSENT_VERSION = 'safe-jev-test-v2'
 const SAFE_JEV_DEFAULT_CONSENT_TEXT =
-  'Safe-JEV 为第三方测试判定服务，启用前请确认：\n' +
+  'Safe-JEV 为内置密钥的免费第三方测试判定服务，启用前请确认：\n' +
   '1. 判定时，待审核文本将发送至 jevtest.tersemind.cn。\n' +
-  '2. 开启回传后，Safe-JEV 判定放行但被上游因内容策略拒绝的请求，会将脱敏后的完整对话、系统提示、工具内容与上游报错发送给对方，对方会保存并用于模型训练。\n' +
-  '3. 已发送的数据无法撤回。'
+  '2. 启用后自动生效：经 Safe-JEV 放行、随后被 Anthropic 以内容策略拒绝的请求，会自动上传脱敏后的完整对话、系统提示、工具内容与上游报错，对方会保存并用于模型训练。\n' +
+  '3. 数据回传是免费使用 Safe-JEV 的必要条件，不能单独关闭；不同意请勿启用。\n' +
+  '4. 以上条款适用于审核范围内的所有请求（含下游用户请求），数据一旦发出无法撤回。'
 
 /** Fields this stage owns. Hard-regex fields on the same config stay untouched. */
 const OWNED = [
@@ -86,6 +86,7 @@ const OWNED = [
   'safety_threshold',
   'block_if_below',
   'fail_open',
+  'auto_probe',
   'dedup_sec',
   'typesafe_long_context',
   'max_state_chars',
@@ -94,16 +95,18 @@ const OWNED = [
 
 function safeJevOf(data: JevInterceptConfig): SafeJevConfig {
   const raw = data.safe_jev
-  const ids = raw?.feedback_api_key_ids ?? []
   return {
     consent_accepted: Boolean(raw?.consent_accepted),
     consent_version: raw?.consent_version ?? '',
     consent_required_version:
       raw?.consent_required_version || SAFE_JEV_DEFAULT_CONSENT_VERSION,
+    consent_reconfirm_required: Boolean(raw?.consent_reconfirm_required),
     consent_text: raw?.consent_text || SAFE_JEV_DEFAULT_CONSENT_TEXT,
-    feedback_enabled: Boolean(raw?.feedback_enabled),
-    feedback_api_key_ids: ids,
-    feedback_api_key_count: raw?.feedback_api_key_count ?? ids.length,
+    feedback_active: Boolean(raw?.feedback_active),
+    builtin_key_configured: raw?.builtin_key_configured ?? true,
+    builtin_key_invalid: Boolean(raw?.builtin_key_invalid),
+    builtin_key_http_status: raw?.builtin_key_http_status ?? null,
+    builtin_key_error_message: raw?.builtin_key_error_message ?? null,
     stats: raw?.stats ?? { sent: 0, failed: 0, dropped: 0, queued: 0 },
   }
 }
@@ -191,8 +194,6 @@ function ownedOf(data: JevInterceptConfig) {
     {
       consent_accepted: sj.consent_accepted,
       consent_version: sj.consent_version,
-      feedback_enabled: sj.feedback_enabled,
-      feedback_api_key_ids: sj.feedback_api_key_ids,
     },
     data.question_bank || [],
   ])
@@ -309,6 +310,7 @@ function endpointsDirty(
 ) {
   if (!forms) return false
   if ((data.provider || 'jev') !== activeProvider) return true
+  if (activeProvider === 'safe_jev') return false
   const current = forms.map((form) => form.base_url.trim())
   if (savedBases(data).join('\n') !== current.join('\n')) return true
   return forms.some(
@@ -348,7 +350,6 @@ export function ModelSettings({
   const qc = useQueryClient()
   const q = useQuery(jevInterceptQueryOptions())
   const guards = useQuery(refusalGuardsQueryOptions())
-  const apiKeys = useQuery(apiKeysQueryOptions())
   // 只同步本块字段：别的块保存会改写同一份缓存，本块有未保存改动时保留草稿。
   const [draftState, setDraft] = useServerDraft(q.data, asDraft, ownedDiffers)
   const draft = draftState ?? q.data ?? null
@@ -382,6 +383,10 @@ export function ModelSettings({
   const [listed, setListed] = useState<string[]>([])
   const [live, setLive] = useState<Record<string, string>>({})
   const [checks, setChecks] = useState<Record<string, CheckState>>({})
+  const [safeJevProbeCheck, setSafeJevProbeCheck] = useState<CheckState | null>(
+    null
+  )
+  const [safeJevProbing, setSafeJevProbing] = useState(false)
   const [pending, setPending] = useState<
     Record<string, 'probe' | 'quota' | ''>
   >({})
@@ -409,6 +414,7 @@ export function ModelSettings({
     setSynced(savedBases(data).join('\n'))
     setLive({})
     setChecks({})
+    setSafeJevProbeCheck(null)
   }
 
   const selectProvider = (nextProvider: JevProviderId) => {
@@ -462,57 +468,56 @@ export function ModelSettings({
   const save = useMutation({
     mutationFn: () => {
       if (!draft || !forms) throw new Error('没有可保存的配置')
+      const usesSafeJev = activeProvider === 'safe_jev'
       const mixError = validateJevProviderEndpoints(activeProvider, forms)
       if (mixError) throw new Error(mixError)
+      const sj = safeJevOf(draft)
+      const consentValid = hasValidSafeJevConsent(sj)
+      if (usesSafeJev && draft.enabled && sj.builtin_key_configured === false) {
+        throw new Error('当前版本未内置 Safe-JEV 密钥，无法启用 Safe-JEV')
+      }
+      if (usesSafeJev && draft.enabled && !consentValid) {
+        throw new Error('启用 Safe-JEV 前，请先阅读并勾选确认条款')
+      }
       const body: Record<string, unknown> = {
         enabled: draft.enabled,
         provider: activeProvider,
-        model: draft.model,
         typesafe_long_context: longContext,
         timeout_ms: Number(timeoutMs),
         safety_instruction: draft.safety_instruction || '',
         safety_threshold: Number(draft.safety_threshold ?? 0.5),
         block_if_below: draft.block_if_below !== false,
         fail_open: draft.fail_open !== false,
+        auto_probe: draft.auto_probe === true,
         dedup_sec: Number(draft.dedup_sec ?? 60),
         max_state_chars: Number(stateChars),
         questions: draft.question_bank || [],
+        safe_jev: buildSafeJevSavePayload(sj),
       }
-      const usesSafeJev = activeProvider === 'safe_jev'
-      const sj = safeJevOf(draft)
-      const consentValid = hasValidSafeJevConsent(sj)
-      if (
-        usesSafeJev &&
-        (draft.enabled || sj.feedback_enabled) &&
-        !consentValid
-      ) {
-        throw new Error('启用 Safe-JEV 或开启回传前，请先阅读并勾选确认说明')
-      }
-      body.safe_jev = buildSafeJevSavePayload(
-        sj,
-        usesSafeJev && filled.length > 0
-      )
-      if (!filled.length) {
-        body.base_url = ''
-        body.api_keys = []
-        body.endpoints = []
-      } else {
-        body.base_url = filled[0].base_url.trim()
-        body.endpoints = filled.map((form) => {
-          const typed = form.keys.map((key) => key.trim()).filter(Boolean)
-          const row: Record<string, unknown> = {
-            base_url: form.base_url.trim(),
-          }
-          if (form.from_base_url) row.from_base_url = form.from_base_url
-          if (form.clearSaved) {
-            row.api_keys = typed
-            row.append = false
-          } else if (typed.length) {
-            row.api_keys = typed
-            row.append = true
-          }
-          return row
-        })
+      if (!usesSafeJev) {
+        body.model = draft.model
+        if (!filled.length) {
+          body.base_url = ''
+          body.api_keys = []
+          body.endpoints = []
+        } else {
+          body.base_url = filled[0].base_url.trim()
+          body.endpoints = filled.map((form) => {
+            const typed = form.keys.map((key) => key.trim()).filter(Boolean)
+            const row: Record<string, unknown> = {
+              base_url: form.base_url.trim(),
+            }
+            if (form.from_base_url) row.from_base_url = form.from_base_url
+            if (form.clearSaved) {
+              row.api_keys = typed
+              row.append = false
+            } else if (typed.length) {
+              row.api_keys = typed
+              row.append = true
+            }
+            return row
+          })
+        }
       }
       return api<JevInterceptConfig>('/api/panel/jev-intercept', {
         method: 'PUT',
@@ -526,6 +531,48 @@ export function ModelSettings({
     },
     onError: (error: Error) => toast.error(error.message),
   })
+
+  const runSafeJevProbe = async () => {
+    if (!draft) return
+    setSafeJevProbing(true)
+    try {
+      const data = await api<{ results: ProbeRow[]; omitted: number }>(
+        '/api/panel/jev-intercept/probe',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            provider: 'safe_jev',
+            timeout_ms: Number(timeoutMs) || 4000,
+          }),
+        }
+      )
+      const results = data.results || []
+      const lines = results.map((r) => {
+        const name = r.masked_key || '内置密钥'
+        const scores =
+          r.safe_score == null && r.unsafe_score == null
+            ? ''
+            : `（安全 ${scoreOf(r.safe_score)}，违规 ${scoreOf(r.unsafe_score)}）`
+        return `${name}：${r.message}${scores}`
+      })
+      const ok =
+        results.length > 0 && results.every((row) => row.baseline_ok === true)
+      setSafeJevProbeCheck({
+        ok,
+        text: lines.join('\n') || '未返回测试结果',
+      })
+      void qc.invalidateQueries({ queryKey: ['panel', 'jev-usage'] })
+      void qc.invalidateQueries({
+        queryKey: jevInterceptQueryOptions().queryKey,
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '测试失败'
+      setSafeJevProbeCheck({ ok: false, text: message })
+      toast.error(message)
+    } finally {
+      setSafeJevProbing(false)
+    }
+  }
 
   const runCheck = async (form: EndpointForm, kind: 'probe' | 'quota') => {
     if (!draft) return
@@ -693,6 +740,7 @@ export function ModelSettings({
       safety_threshold: defaults?.safety_threshold ?? 0.5,
       block_if_below: defaults?.block_if_below !== false,
       fail_open: defaults?.fail_open !== false,
+      auto_probe: defaults?.auto_probe === true,
       dedup_sec: defaults?.dedup_sec ?? 60,
       max_state_chars: defaults?.max_state_chars ?? 16000,
     })
@@ -724,43 +772,34 @@ export function ModelSettings({
   const legacyMixedNotice = q.data?.legacy_mixed_notice ?? null
   const models = onlyTypeSafe
     ? [...new Set(['jev-latest', 'jev-1.16.0', ...listed])]
-    : usesSafeJev
-      ? [...new Set([SAFE_JEV_DEFAULT_MODEL, 'jev-latest', ...listed])]
-      : listed
+    : listed
   const modelPlaceholder =
     activeProvider === 'jev'
       ? 'jev-latest'
-      : usesSafeJev
-        ? SAFE_JEV_DEFAULT_MODEL
-        : activeProvider === 'modernbert'
-          ? 'english'
-          : '留空则由上游路由'
+      : activeProvider === 'modernbert'
+        ? 'english'
+        : '留空则由上游路由'
   const sessionBlockLabel = formatDurationMinutes(
     guards.data?.risk_audit?.session_block_minutes
   )
   const saveBlockedReason =
     providerMixError ||
-    (usesSafeJev &&
-    (draft.enabled || safeJev.feedback_enabled) &&
-    !hasValidSafeJevConsent(safeJev)
-      ? '启用 Safe-JEV 或开启回传前，请先阅读并勾选确认说明'
+    (usesSafeJev && draft.enabled && safeJev.builtin_key_configured === false
+      ? '当前版本未内置 Safe-JEV 密钥，无法启用 Safe-JEV'
+      : null) ||
+    (usesSafeJev && draft.enabled && !hasValidSafeJevConsent(safeJev)
+      ? '启用 Safe-JEV 前，请先阅读并勾选确认条款'
       : null) ||
     (usesSafeJev && askedQuestionsCount > SAFE_JEV_MAX_QUESTIONS
       ? `Safe-JEV 单次最多支持 ${SAFE_JEV_MAX_QUESTIONS} 题，请减少启用题目`
       : null)
 
-  const toggleFeedbackKey = (keyId: string) => {
-    const exists = safeJev.feedback_api_key_ids.includes(keyId)
-    const next = exists
-      ? safeJev.feedback_api_key_ids.filter((id) => id !== keyId)
-      : [...safeJev.feedback_api_key_ids, keyId]
-    setSafeJev({
-      feedback_api_key_ids: next,
-      feedback_api_key_count: next.length,
-    })
-  }
-
   const providerBadgeText = (pid: JevProviderId) => {
+    if (pid === 'safe_jev') {
+      if (savedSafeJev.builtin_key_configured === false) return '未内置密钥'
+      if (savedSafeJev.builtin_key_invalid) return '密钥已失效'
+      return '内置密钥'
+    }
     const cached = providerDrafts[pid]
     if (cached && providerDraftDiffers(pid, cached, q.data)) {
       const count = cached.forms.filter((f) => f.base_url.trim()).length
@@ -782,7 +821,7 @@ export function ModelSettings({
   return (
     <div className='space-y-8'>
       <div
-        className='grid grid-cols-2 gap-3 rounded-xl border bg-muted/20 p-3.5 text-xs sm:grid-cols-4'
+        className='grid grid-cols-1 gap-3 rounded-xl border bg-muted/20 p-3.5 text-xs sm:grid-cols-3'
         data-testid='jev-provider-telemetry-summary'
       >
         <div className='min-w-0 space-y-1'>
@@ -797,21 +836,14 @@ export function ModelSettings({
           </div>
         </div>
         <div className='min-w-0 space-y-1'>
-          <div className='text-muted-foreground'>漏判回传（非审核开关）</div>
+          <div className='text-muted-foreground'>Anthropic 漏判回传</div>
           <div className='font-medium text-foreground'>
-            {savedSafeJev.feedback_enabled ? '已开启' : '已关闭'}
-          </div>
-        </div>
-        <div className='min-w-0 space-y-1'>
-          <div className='text-muted-foreground'>回传生效 Key 数</div>
-          <div className='font-medium text-foreground tabular-nums'>
-            {savedSafeJev.feedback_api_key_count} 把
-            {savedSafeJev.feedback_enabled &&
-            savedSafeJev.feedback_api_key_count === 0 ? (
-              <span className='ml-1 text-amber-600 dark:text-amber-400'>
-                （未选 Key，不回传）
-              </span>
-            ) : null}
+            {savedSafeJev.feedback_active
+              ? '已生效（随 Safe-JEV 自动开启）'
+              : q.data?.provider === 'safe_jev' &&
+                  savedSafeJev.consent_reconfirm_required
+                ? '待重新确认条款'
+                : '未开启'}
           </div>
         </div>
         <div className='min-w-0 space-y-1'>
@@ -822,6 +854,47 @@ export function ModelSettings({
           </div>
         </div>
       </div>
+
+      {q.data?.provider === 'safe_jev' &&
+      savedSafeJev.consent_reconfirm_required ? (
+        <div
+          role='alert'
+          data-testid='safe-jev-reconfirm-notice'
+          className='flex items-start gap-2.5 rounded-xl border border-amber-500/50 bg-amber-500/10 p-3.5 text-xs leading-5 text-foreground'
+        >
+          <AlertTriangle
+            className='mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400'
+            aria-hidden='true'
+          />
+          <div className='min-w-0 space-y-1'>
+            <p className='font-medium'>Safe-JEV 条款已更新，需要重新确认</p>
+            <p className='text-muted-foreground'>
+              新版条款已将 Anthropic
+              漏判回传并入使用条件。重新勾选确认并保存前，不会向对方发送任何内容，请求将按「失败放行」设置处理。
+            </p>
+          </div>
+        </div>
+      ) : null}
+
+      {savedSafeJev.builtin_key_invalid ? (
+        <div
+          role='alert'
+          data-testid='safe-jev-invalid-key-notice'
+          className='flex items-start gap-2.5 rounded-xl border border-destructive/50 bg-destructive/10 p-3.5 text-xs leading-5 text-destructive'
+        >
+          <AlertTriangle
+            className='mt-0.5 size-4 shrink-0'
+            aria-hidden='true'
+          />
+          <div className='min-w-0 space-y-1'>
+            <p className='font-medium'>Safe-JEV 内置密钥已失效</p>
+            <p>
+              {savedSafeJev.builtin_key_error_message ||
+                'Safe-JEV 内置密钥已被服务端停用（401/403），请升级 vm2api 版本。'}
+            </p>
+          </div>
+        </div>
+      ) : null}
 
       {legacyMixedNotice ? (
         <div
@@ -883,6 +956,16 @@ export function ModelSettings({
               aria-label='失败放行'
               checked={draft.fail_open !== false}
               onCheckedChange={(v) => setDraft({ ...draft, fail_open: v })}
+            />
+          </ToggleItem>
+          <ToggleItem
+            label='限流后自动探测'
+            desc='遇到 429 或 529，冷却结束后用固定样本探测一次，收到有效评分后恢复。探测可能产生用量，不发送用户内容。免费 JEV 至少间隔 5 分钟。'
+          >
+            <Switch
+              aria-label='限流后自动探测'
+              checked={draft.auto_probe === true}
+              onCheckedChange={(v) => setDraft({ ...draft, auto_probe: v })}
             />
           </ToggleItem>
           <ToggleItem label='低于阈值拦截' desc='关掉则高于阈值才拦'>
@@ -976,270 +1059,286 @@ export function ModelSettings({
             </div>
           </div>
 
-          {forms.map((form, index) => {
-            const saved = providerEndpoints.find(
-              (endpoint) => endpoint.base_url === form.from_base_url
-            )?.keys
-            const savedKeys = saved || []
-            const shownSaved = form.expanded ? savedKeys : savedKeys.slice(0, 1)
-            const hidden = form.expanded ? [] : savedKeys.slice(1)
-            const hiddenSummary = hidden
-              .map(
-                (row) =>
-                  jevKeyStatusTone(live[row.key_fingerprint] || row.status, row)
-                    .text
-              )
-              .join('、')
-            const adding = savedKeys.length > 0
-            const extra = adding ? form.keys : form.keys.slice(1)
-            const check = checks[form.uid]
-            return (
-              <div key={form.uid} className='space-y-3 rounded-xl border p-4'>
-                <FieldLine label='地址' htmlFor={`jev-base-${form.uid}`}>
-                  <div className='flex flex-wrap gap-2'>
-                    <Input
-                      id={`jev-base-${form.uid}`}
-                      className='min-w-0 flex-1 font-mono text-xs sm:min-w-48 sm:text-sm'
-                      value={form.base_url}
-                      placeholder={defaultBaseUrl}
-                      onChange={(e) =>
-                        patchForm(form.uid, { base_url: e.target.value })
-                      }
-                    />
-                    {index === 0 ? (
-                      <Button
-                        type='button'
-                        variant='outline'
-                        className='shrink-0 cursor-pointer'
-                        onClick={() =>
-                          patchForm(form.uid, {
-                            base_url: defaultBaseUrl,
-                          })
-                        }
-                      >
-                        默认
-                      </Button>
-                    ) : null}
-                    {forms.length > 1 ? (
-                      <TrashButton
-                        size='default'
-                        className='shrink-0'
-                        aria-label={`移除地址 ${form.base_url || index + 1}`}
-                        onClick={() =>
-                          setPendingAction({
-                            title: `移除地址 ${form.base_url || `#${index + 1}`}？`,
-                            desc: '将从草稿移除该地址及密钥（保存后生效）。',
-                            confirmText: '移除地址',
-                            run: () =>
-                              setForms((prev) =>
-                                prev
-                                  ? prev.filter((item) => item.uid !== form.uid)
-                                  : prev
-                              ),
-                          })
-                        }
-                      >
-                        移除地址
-                      </TrashButton>
-                    ) : null}
-                  </div>
-                </FieldLine>
-                <FieldLine label='Key' htmlFor={`jev-key-${form.uid}`}>
-                  <div className='space-y-2'>
-                    <div className='flex flex-wrap gap-2'>
-                      {adding ? (
-                        <SavedKey
-                          row={shownSaved[0]}
-                          live={live}
-                          placeholder='还没有 Key'
-                          resuming={resumeKeys.isPending}
-                          onResume={(fp) => resumeKeys.mutate(fp)}
-                        />
-                      ) : (
+          {!usesSafeJev
+            ? forms.map((form, index) => {
+                const saved = providerEndpoints.find(
+                  (endpoint) => endpoint.base_url === form.from_base_url
+                )?.keys
+                const savedKeys = saved || []
+                const shownSaved = form.expanded
+                  ? savedKeys
+                  : savedKeys.slice(0, 1)
+                const hidden = form.expanded ? [] : savedKeys.slice(1)
+                const hiddenSummary = hidden
+                  .map(
+                    (row) =>
+                      jevKeyStatusTone(
+                        live[row.key_fingerprint] || row.status,
+                        row
+                      ).text
+                  )
+                  .join('、')
+                const adding = savedKeys.length > 0
+                const extra = adding ? form.keys : form.keys.slice(1)
+                const check = checks[form.uid]
+                return (
+                  <div
+                    key={form.uid}
+                    className='space-y-3 rounded-xl border p-4'
+                  >
+                    <FieldLine label='地址' htmlFor={`jev-base-${form.uid}`}>
+                      <div className='flex flex-wrap gap-2'>
                         <Input
-                          id={`jev-key-${form.uid}`}
-                          type='password'
-                          autoComplete='off'
-                          className='min-w-0 flex-1 sm:min-w-40'
-                          value={form.keys[0] || ''}
-                          placeholder={
-                            usesSafeJev
-                              ? '填写 Safe-JEV API Key'
-                              : '本地服务可留空'
-                          }
+                          id={`jev-base-${form.uid}`}
+                          className='min-w-0 flex-1 font-mono text-xs sm:min-w-48 sm:text-sm'
+                          value={form.base_url}
+                          placeholder={defaultBaseUrl}
                           onChange={(e) =>
-                            patchForm(form.uid, {
-                              keys: form.keys.map((key, i) =>
-                                i === 0 ? e.target.value : key
-                              ),
-                              clearSaved: e.target.value
-                                ? false
-                                : form.clearSaved,
-                            })
+                            patchForm(form.uid, { base_url: e.target.value })
                           }
                         />
-                      )}
-                      <Button
-                        type='button'
-                        variant='outline'
-                        className='cursor-pointer'
-                        aria-expanded={form.expanded}
-                        onClick={() =>
-                          patchForm(form.uid, { expanded: !form.expanded })
-                        }
-                      >
-                        {form.expanded ? '收起' : '展开更多'}
-                      </Button>
-                      <Button
-                        type='button'
-                        variant='outline'
-                        className='cursor-pointer'
-                        loading={pending[form.uid] === 'probe'}
-                        disabled={!!pending[form.uid]}
-                        onClick={() => void runCheck(form, 'probe')}
-                      >
-                        一键测试
-                      </Button>
-                      <DropdownMenu>
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <DropdownMenuTrigger asChild>
-                              <Button
-                                type='button'
-                                variant='outline'
-                                size='icon'
-                                aria-label={`更多 ${form.base_url || `地址 ${index + 1}`} 操作`}
-                              >
-                                <MoreDotsIcon />
-                              </Button>
-                            </DropdownMenuTrigger>
-                          </TooltipTrigger>
-                          <TooltipContent>更多连接与额度操作</TooltipContent>
-                        </Tooltip>
-                        <DropdownMenuContent align='end'>
-                          <DropdownMenuItem
-                            disabled={
-                              activeProvider !== (q.data?.provider || 'jev') ||
-                              !savedKeys.length ||
-                              resumeKeys.isPending
-                            }
-                            onSelect={() => resumeKeys.mutate(undefined)}
-                          >
-                            恢复调用
-                          </DropdownMenuItem>
-                          <DropdownMenuItem
-                            disabled={!!pending[form.uid]}
-                            onSelect={() => void runCheck(form, 'quota')}
-                          >
-                            检查剩余额度
-                          </DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    </div>
-                    {shownSaved.length ? (
-                      <KeyList
-                        rows={shownSaved}
-                        live={live}
-                        resuming={resumeKeys.isPending}
-                        onResume={(fp) => resumeKeys.mutate(fp)}
-                      />
-                    ) : null}
-                    {form.expanded ? (
-                      <div className='space-y-2 border-t pt-2'>
-                        {extra.map((value, keyIndex) => {
-                          const realIndex = adding ? keyIndex : keyIndex + 1
-                          return (
-                            <div key={realIndex} className='flex gap-2'>
-                              <Input
-                                type='password'
-                                autoComplete='off'
-                                className='min-w-0 flex-1'
-                                aria-label={`追加 Key ${realIndex + 1}`}
-                                value={value}
-                                placeholder='再添加一把'
-                                onChange={(e) =>
-                                  patchForm(form.uid, {
-                                    keys: form.keys.map((key, i) =>
-                                      i === realIndex ? e.target.value : key
-                                    ),
-                                  })
-                                }
-                              />
-                              <TrashButton
-                                aria-label={`删除追加 Key ${realIndex + 1}`}
-                                onClick={() =>
-                                  setPendingAction({
-                                    title: `删除第 ${realIndex + 1} 把追加 Key？`,
-                                    desc: '将移除未保存的追加密钥。',
-                                    confirmText: '删除密钥',
-                                    run: () =>
-                                      patchForm(form.uid, {
-                                        keys: form.keys.filter(
-                                          (_, i) => i !== realIndex
-                                        ),
-                                      }),
-                                  })
-                                }
-                              >
-                                删除密钥
-                              </TrashButton>
-                            </div>
-                          )
-                        })}
-                        <div className='flex flex-wrap items-center justify-between gap-2'>
+                        {index === 0 ? (
                           <Button
                             type='button'
                             variant='outline'
-                            size='sm'
-                            className='cursor-pointer'
-                            disabled={form.keys.length >= KEY_MAX}
+                            className='shrink-0 cursor-pointer'
                             onClick={() =>
-                              patchForm(form.uid, { keys: [...form.keys, ''] })
+                              patchForm(form.uid, {
+                                base_url: defaultBaseUrl,
+                              })
                             }
                           >
-                            <Plus aria-hidden='true' />
-                            再加一把
+                            默认
                           </Button>
-                          {savedKeys.length ? (
-                            <ToggleItem
-                              label='清除已存 Key'
-                              desc='保存后换成这次填写的；没填就是删掉'
-                            >
-                              <Switch
-                                checked={form.clearSaved}
-                                onCheckedChange={(v) =>
-                                  patchForm(form.uid, { clearSaved: v })
-                                }
-                              />
-                            </ToggleItem>
-                          ) : null}
-                        </div>
+                        ) : null}
+                        {forms.length > 1 ? (
+                          <TrashButton
+                            size='default'
+                            className='shrink-0'
+                            aria-label={`移除地址 ${form.base_url || index + 1}`}
+                            onClick={() =>
+                              setPendingAction({
+                                title: `移除地址 ${form.base_url || `#${index + 1}`}？`,
+                                desc: '将从草稿移除该地址及密钥（保存后生效）。',
+                                confirmText: '移除地址',
+                                run: () =>
+                                  setForms((prev) =>
+                                    prev
+                                      ? prev.filter(
+                                          (item) => item.uid !== form.uid
+                                        )
+                                      : prev
+                                  ),
+                              })
+                            }
+                          >
+                            移除地址
+                          </TrashButton>
+                        ) : null}
                       </div>
-                    ) : null}
-                    {check ? (
-                      <p
-                        className={cn(
-                          'text-xs whitespace-pre-wrap',
-                          check.ok ? 'text-foreground' : 'text-destructive'
+                    </FieldLine>
+                    <FieldLine label='Key' htmlFor={`jev-key-${form.uid}`}>
+                      <div className='space-y-2'>
+                        <div className='flex flex-wrap gap-2'>
+                          {adding ? (
+                            <SavedKey
+                              row={shownSaved[0]}
+                              live={live}
+                              placeholder='还没有 Key'
+                              resuming={resumeKeys.isPending}
+                              onResume={(fp) => resumeKeys.mutate(fp)}
+                            />
+                          ) : (
+                            <Input
+                              id={`jev-key-${form.uid}`}
+                              type='password'
+                              autoComplete='off'
+                              className='min-w-0 flex-1 sm:min-w-40'
+                              value={form.keys[0] || ''}
+                              placeholder={
+                                usesSafeJev
+                                  ? '填写 Safe-JEV API Key'
+                                  : '本地服务可留空'
+                              }
+                              onChange={(e) =>
+                                patchForm(form.uid, {
+                                  keys: form.keys.map((key, i) =>
+                                    i === 0 ? e.target.value : key
+                                  ),
+                                  clearSaved: e.target.value
+                                    ? false
+                                    : form.clearSaved,
+                                })
+                              }
+                            />
+                          )}
+                          <Button
+                            type='button'
+                            variant='outline'
+                            className='cursor-pointer'
+                            aria-expanded={form.expanded}
+                            onClick={() =>
+                              patchForm(form.uid, { expanded: !form.expanded })
+                            }
+                          >
+                            {form.expanded ? '收起' : '展开更多'}
+                          </Button>
+                          <Button
+                            type='button'
+                            variant='outline'
+                            className='cursor-pointer'
+                            loading={pending[form.uid] === 'probe'}
+                            disabled={!!pending[form.uid]}
+                            onClick={() => void runCheck(form, 'probe')}
+                          >
+                            一键测试
+                          </Button>
+                          <DropdownMenu>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <DropdownMenuTrigger asChild>
+                                  <Button
+                                    type='button'
+                                    variant='outline'
+                                    size='icon'
+                                    aria-label={`更多 ${form.base_url || `地址 ${index + 1}`} 操作`}
+                                  >
+                                    <MoreDotsIcon />
+                                  </Button>
+                                </DropdownMenuTrigger>
+                              </TooltipTrigger>
+                              <TooltipContent>
+                                更多连接与额度操作
+                              </TooltipContent>
+                            </Tooltip>
+                            <DropdownMenuContent align='end'>
+                              <DropdownMenuItem
+                                disabled={
+                                  activeProvider !==
+                                    (q.data?.provider || 'jev') ||
+                                  !savedKeys.length ||
+                                  resumeKeys.isPending
+                                }
+                                onSelect={() => resumeKeys.mutate(undefined)}
+                              >
+                                恢复调用
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                disabled={!!pending[form.uid]}
+                                onSelect={() => void runCheck(form, 'quota')}
+                              >
+                                检查剩余额度
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        </div>
+                        {shownSaved.length ? (
+                          <KeyList
+                            rows={shownSaved}
+                            live={live}
+                            resuming={resumeKeys.isPending}
+                            onResume={(fp) => resumeKeys.mutate(fp)}
+                          />
+                        ) : null}
+                        {form.expanded ? (
+                          <div className='space-y-2 border-t pt-2'>
+                            {extra.map((value, keyIndex) => {
+                              const realIndex = adding ? keyIndex : keyIndex + 1
+                              return (
+                                <div key={realIndex} className='flex gap-2'>
+                                  <Input
+                                    type='password'
+                                    autoComplete='off'
+                                    className='min-w-0 flex-1'
+                                    aria-label={`追加 Key ${realIndex + 1}`}
+                                    value={value}
+                                    placeholder='再添加一把'
+                                    onChange={(e) =>
+                                      patchForm(form.uid, {
+                                        keys: form.keys.map((key, i) =>
+                                          i === realIndex ? e.target.value : key
+                                        ),
+                                      })
+                                    }
+                                  />
+                                  <TrashButton
+                                    aria-label={`删除追加 Key ${realIndex + 1}`}
+                                    onClick={() =>
+                                      setPendingAction({
+                                        title: `删除第 ${realIndex + 1} 把追加 Key？`,
+                                        desc: '将移除未保存的追加密钥。',
+                                        confirmText: '删除密钥',
+                                        run: () =>
+                                          patchForm(form.uid, {
+                                            keys: form.keys.filter(
+                                              (_, i) => i !== realIndex
+                                            ),
+                                          }),
+                                      })
+                                    }
+                                  >
+                                    删除密钥
+                                  </TrashButton>
+                                </div>
+                              )
+                            })}
+                            <div className='flex flex-wrap items-center justify-between gap-2'>
+                              <Button
+                                type='button'
+                                variant='outline'
+                                size='sm'
+                                className='cursor-pointer'
+                                disabled={form.keys.length >= KEY_MAX}
+                                onClick={() =>
+                                  patchForm(form.uid, {
+                                    keys: [...form.keys, ''],
+                                  })
+                                }
+                              >
+                                <Plus aria-hidden='true' />
+                                再加一把
+                              </Button>
+                              {savedKeys.length ? (
+                                <ToggleItem
+                                  label='清除已存 Key'
+                                  desc='保存后换成这次填写的；没填就是删掉'
+                                >
+                                  <Switch
+                                    checked={form.clearSaved}
+                                    onCheckedChange={(v) =>
+                                      patchForm(form.uid, { clearSaved: v })
+                                    }
+                                  />
+                                </ToggleItem>
+                              ) : null}
+                            </div>
+                          </div>
+                        ) : null}
+                        {check ? (
+                          <p
+                            className={cn(
+                              'text-xs whitespace-pre-wrap',
+                              check.ok ? 'text-foreground' : 'text-destructive'
+                            )}
+                            role={check.ok ? undefined : 'alert'}
+                          >
+                            {check.text}
+                          </p>
+                        ) : (
+                          <p className='text-xs text-muted-foreground'>
+                            {savedKeys.length
+                              ? `已存 ${savedKeys.length} 把${hiddenSummary ? `，未展开 ${hiddenSummary}` : ''}。展开后可继续添加。`
+                              : '还没有 Key。'}
+                            一键测试先看模型是否可连，再用一句普通说明和一句入侵请求核对判断基准。官方
+                            TypeSafe 没有余额接口，用尽时调用会返回 402。
+                          </p>
                         )}
-                        role={check.ok ? undefined : 'alert'}
-                      >
-                        {check.text}
-                      </p>
-                    ) : (
-                      <p className='text-xs text-muted-foreground'>
-                        {savedKeys.length
-                          ? `已存 ${savedKeys.length} 把${hiddenSummary ? `，未展开 ${hiddenSummary}` : ''}。展开后可继续添加。`
-                          : '还没有 Key。'}
-                        一键测试先看模型是否可连，再用一句普通说明和一句入侵请求核对判断基准。官方
-                        TypeSafe 没有余额接口，用尽时调用会返回 402。
-                      </p>
-                    )}
+                      </div>
+                    </FieldLine>
                   </div>
-                </FieldLine>
-              </div>
-            )
-          })}
+                )
+              })
+            : null}
           {providerMixError ? (
             <p
               className='rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive'
@@ -1264,11 +1363,13 @@ export function ModelSettings({
               </Button>
             </div>
           ) : null}
-          <p className='text-xs text-muted-foreground'>
-            {usesSafeJev
-              ? 'Safe-JEV（测试用）固定发往 jevtest.tersemind.cn（默认模型 M84，单次最多 16 题）；如需配置多把 Key，点击「展开更多」追加。'
-              : 'TypeSafe 常用 jev-latest，ModernBERT 常用 english，Laya 可以留空；如需切换到 Safe-JEV，请点击上方服务商单选卡片。'}
-          </p>
+          {!usesSafeJev ? (
+            <p className='text-xs text-muted-foreground'>
+              TypeSafe 常用 jev-latest，ModernBERT 常用 english，Laya
+              可以留空；如需切换到内置密钥的
+              Safe-JEV，请点击上方服务商单选卡片。
+            </p>
+          ) : null}
         </div>
         {usesSafeJev ? (
           <div
@@ -1276,17 +1377,92 @@ export function ModelSettings({
             data-testid='safe-jev-section'
           >
             <div className='flex flex-wrap items-center justify-between gap-2'>
-              <div className='flex items-center gap-2'>
+              <div className='flex flex-wrap items-center gap-2'>
                 <span className='text-sm font-medium'>
-                  Safe-JEV 接入确认与漏判回传
+                  Safe-JEV 免费内置接入与使用条款
                 </span>
                 <Badge variant='secondary'>测试用</Badge>
               </div>
               <span className='text-xs text-muted-foreground'>
-                默认不切换，需手动确认后才可启用
+                内置密钥 · 无需配置地址和密钥
               </span>
             </div>
-            <div className='rounded-lg border bg-background/80 p-3 text-xs leading-5 whitespace-pre-line text-foreground'>
+            <div className='flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-background/60 px-3 py-2 text-xs text-muted-foreground'>
+              <div className='flex flex-wrap items-center gap-x-3 gap-y-1'>
+                <span>
+                  服务地址：
+                  <span className='font-mono text-foreground'>
+                    jevtest.tersemind.cn
+                  </span>
+                </span>
+                <span>
+                  模型：
+                  <span className='font-mono text-foreground'>
+                    {SAFE_JEV_DEFAULT_MODEL}
+                  </span>
+                  （最多 {SAFE_JEV_MAX_QUESTIONS} 题）
+                </span>
+                <span>
+                  密钥：
+                  <span className='text-foreground'>
+                    {safeJev.builtin_key_configured === false
+                      ? '当前版本未内置'
+                      : safeJev.builtin_key_invalid
+                        ? '已失效（需升级版本）'
+                        : '内置密钥'}
+                  </span>
+                </span>
+              </div>
+              <Button
+                type='button'
+                variant='outline'
+                size='sm'
+                className='shrink-0 cursor-pointer'
+                loading={safeJevProbing}
+                disabled={
+                  safeJevProbing || safeJev.builtin_key_configured === false
+                }
+                onClick={() => void runSafeJevProbe()}
+              >
+                一键测试
+              </Button>
+            </div>
+            {safeJevProbeCheck ? (
+              <p
+                className={cn(
+                  'text-xs whitespace-pre-wrap',
+                  safeJevProbeCheck.ok ? 'text-foreground' : 'text-destructive'
+                )}
+                role={safeJevProbeCheck.ok ? undefined : 'alert'}
+              >
+                {safeJevProbeCheck.text}
+              </p>
+            ) : null}
+            {safeJev.builtin_key_configured === false ? (
+              <p
+                className='text-xs text-destructive'
+                role='alert'
+                data-testid='safe-jev-missing-key-alert'
+              >
+                当前版本未内置 Safe-JEV 密钥，无法启用 Safe-JEV。
+              </p>
+            ) : null}
+            {safeJev.builtin_key_invalid ? (
+              <p className='text-xs text-destructive' role='alert'>
+                {safeJev.builtin_key_error_message ||
+                  'Safe-JEV 内置密钥已失效，请升级版本。'}
+              </p>
+            ) : null}
+            {safeJev.consent_reconfirm_required &&
+            !hasValidSafeJevConsent(safeJev) ? (
+              <p className='text-xs text-amber-700 dark:text-amber-300'>
+                条款已更新，旧版同意不再有效。重新确认并保存前不会向对方发送任何内容，请求将按「失败放行」设置处理。
+              </p>
+            ) : null}
+            <div
+              className='rounded-lg border bg-background/80 p-3 text-xs leading-5 whitespace-pre-line text-foreground'
+              data-testid='safe-jev-consent-text'
+            >
               {safeJev.consent_text}
             </div>
             <label className='flex cursor-pointer items-start gap-2.5 text-xs leading-5'>
@@ -1300,19 +1476,17 @@ export function ModelSettings({
                     consent_version: accepted
                       ? safeJev.consent_required_version
                       : '',
-                    feedback_enabled: accepted
-                      ? safeJev.feedback_enabled
-                      : false,
                   })
                 }}
               />
               <span>
-                我已阅读上述说明，确认允许按上述规则使用 Safe-JEV（测试用）
+                我已阅读并同意上述 Safe-JEV 使用条款（启用后自动开启 Anthropic
+                漏判回传，关闭 JEV 或切换服务商后立即停止）
               </span>
             </label>
             {draft.enabled && !hasValidSafeJevConsent(safeJev) ? (
               <p className='text-xs text-destructive' role='alert'>
-                未勾选确认说明前，后端将拒绝启用 Safe-JEV。
+                未勾选确认条款前，后端将拒绝启用 Safe-JEV。
               </p>
             ) : null}
             {askedQuestionsCount > SAFE_JEV_MAX_QUESTIONS ? (
@@ -1321,113 +1495,55 @@ export function ModelSettings({
                 {SAFE_JEV_MAX_QUESTIONS} 题限制，请减少启用题目。
               </p>
             ) : null}
-            <div className='space-y-3 border-t pt-3'>
-              <div className='flex flex-wrap items-center justify-between gap-2'>
-                <span className='text-xs font-medium text-foreground'>
-                  漏判样本回传设置
-                </span>
-                <Badge variant='outline' className='text-[10px] font-normal'>
-                  独立遥测选项 · 非 JEV 审核开关
-                </Badge>
-              </div>
-              <p className='text-xs leading-5 text-muted-foreground'>
-                此开关仅控制上游拒答后是否回传脱敏样本，不会开启或关闭 JEV
-                拦截；启用或停用审核请使用上方唯一的「启用 JEV
-                决策模型」总开关。
-              </p>
-              <ToggleList>
-                <ToggleItem
-                  label='开启上游内容策略拒绝回传（/v1/feedbacks）'
-                  desc='默认关闭。仅在 Safe-JEV 判定放行、随后上游因内容策略拒绝时异步脱敏 gzip 回传；关闭后立即停止并丢弃队列中未发送数据。'
-                >
-                  <Switch
-                    aria-label='开启 Safe-JEV 漏判回传'
-                    checked={safeJev.feedback_enabled}
-                    disabled={!hasValidSafeJevConsent(safeJev)}
-                    onCheckedChange={(checked) =>
-                      setSafeJev({ feedback_enabled: checked })
-                    }
-                  />
-                </ToggleItem>
-              </ToggleList>
-              <div className='space-y-2'>
-                <div className='flex items-center justify-between gap-2'>
-                  <span className='text-xs font-medium'>
-                    允许回传的 API Key（仅对勾选的 Key 生效，未选则不回传）
-                  </span>
-                  <span className='text-xs text-muted-foreground tabular-nums'>
-                    已选 {safeJev.feedback_api_key_ids.length} 把
-                  </span>
-                </div>
-                {(apiKeys.data?.keys || []).length === 0 ? (
-                  <p className='text-xs text-muted-foreground'>
-                    暂无可选 API Key。未选择任何 Key 时不会发送回传。
-                  </p>
-                ) : (
-                  <div className='grid max-h-40 gap-1.5 overflow-y-auto rounded-lg border bg-background p-2.5 sm:grid-cols-2'>
-                    {(apiKeys.data?.keys || []).map((key) => {
-                      const checked = safeJev.feedback_api_key_ids.includes(
-                        key.id
-                      )
-                      return (
-                        <label
-                          key={key.id}
-                          className='flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-xs hover:bg-muted/50'
-                        >
-                          <Checkbox
-                            checked={checked}
-                            onCheckedChange={() => toggleFeedbackKey(key.id)}
-                          />
-                          <span className='truncate font-mono'>
-                            {key.name || key.id}
-                          </span>
-                        </label>
-                      )
-                    })}
-                  </div>
-                )}
-                {safeJev.feedback_enabled &&
-                safeJev.feedback_api_key_ids.length === 0 ? (
-                  <p className='text-xs text-amber-600 dark:text-amber-400'>
-                    当前未选择任何 API Key，不会发送回传数据。
-                  </p>
-                ) : null}
-              </div>
-            </div>
           </div>
         ) : null}
-        <div className='grid gap-3 sm:grid-cols-[minmax(0,1fr)_9rem]'>
-          <FieldLine label='模型' htmlFor='jev-model'>
-            <div className='flex gap-2'>
-              <Input
-                id='jev-model'
-                className='font-mono'
-                value={draft.model}
-                placeholder={modelPlaceholder}
-                onChange={(e) => setDraft({ ...draft, model: e.target.value })}
-              />
-              <Button
-                type='button'
-                variant='outline'
-                className='shrink-0 cursor-pointer'
-                loading={fetchModels.isPending}
-                disabled={fetchModels.isPending || !forms[0]?.base_url.trim()}
-                onClick={() => fetchModels.mutate()}
-              >
-                获取模型
-              </Button>
-            </div>
-          </FieldLine>
-          <NumField
-            id='jev-timeout'
-            label='超时 ms'
-            min={200}
-            max={longContext ? 30000 : 8000}
-            value={timeoutMs ?? ''}
-            onCommit={(v) => setDraft({ ...draft, timeout_ms: v })}
-          />
-        </div>
-        {models.length ? (
+        {usesSafeJev ? (
+          <div className='max-w-36'>
+            <NumField
+              id='jev-timeout'
+              label='超时 ms'
+              min={200}
+              max={8000}
+              value={timeoutMs ?? ''}
+              onCommit={(v) => setDraft({ ...draft, timeout_ms: v })}
+            />
+          </div>
+        ) : (
+          <div className='grid gap-3 sm:grid-cols-[minmax(0,1fr)_9rem]'>
+            <FieldLine label='模型' htmlFor='jev-model'>
+              <div className='flex gap-2'>
+                <Input
+                  id='jev-model'
+                  className='font-mono'
+                  value={draft.model}
+                  placeholder={modelPlaceholder}
+                  onChange={(e) =>
+                    setDraft({ ...draft, model: e.target.value })
+                  }
+                />
+                <Button
+                  type='button'
+                  variant='outline'
+                  className='shrink-0 cursor-pointer'
+                  loading={fetchModels.isPending}
+                  disabled={fetchModels.isPending || !forms[0]?.base_url.trim()}
+                  onClick={() => fetchModels.mutate()}
+                >
+                  获取模型
+                </Button>
+              </div>
+            </FieldLine>
+            <NumField
+              id='jev-timeout'
+              label='超时 ms'
+              min={200}
+              max={longContext ? 30000 : 8000}
+              value={timeoutMs ?? ''}
+              onCommit={(v) => setDraft({ ...draft, timeout_ms: v })}
+            />
+          </div>
+        )}
+        {!usesSafeJev && models.length ? (
           <div className='flex flex-wrap gap-1.5'>
             {models.map((id) => (
               <button

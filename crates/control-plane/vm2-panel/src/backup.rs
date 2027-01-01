@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use vm2_store::Store;
+use vm2_store::repos::scheduler_pools::valid_stored_service_tier_policy;
 
 pub const SCHEDULE_KEY: &str = "backup_schedule";
 
@@ -896,6 +897,37 @@ impl BackupService {
         }
     }
 
+    async fn check_pool_archive(&self, runner: &PgRunner, db_file: &Path) -> Result<()> {
+        let mut cmd = match runner {
+            PgRunner::Docker { container, .. } => command(
+                &self.tools,
+                "docker",
+                &[
+                    "exec".into(),
+                    "-i".into(),
+                    container.clone(),
+                    "pg_restore".into(),
+                ],
+            ),
+            PgRunner::Binary { bin, .. } => command(&self.tools, bin, &[]),
+        };
+        cmd.args(["--data-only", "--table=scheduler_pools", "--file=-"]);
+        if let Some(schema) = self.current_schema().await {
+            cmd.arg(format!("--schema={schema}"));
+        }
+        let mut child = cmd
+            .stdin(Stdio::from(std::fs::File::open(db_file)?))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let out = child.stdout.take().ok_or_else(incompatible_pool_policy)?;
+        check_pool_copy(tokio::io::BufReader::new(out)).await?;
+        if !child.wait().await?.success() {
+            return Err(coded("backup_incompatible", "无法检查备份中的分组池"));
+        }
+        Ok(())
+    }
+
     async fn exec_pg_restore(
         &self,
         runner: &PgRunner,
@@ -1265,6 +1297,7 @@ impl BackupService {
                     ),
                 ));
             };
+            self.check_pool_archive(&runner, db_file).await?;
             let mut args: Vec<String> = [
                 "--clean",
                 "--if-exists",
@@ -1678,6 +1711,54 @@ fn pg_array_literal(a: &[Value]) -> String {
     out
 }
 
+fn incompatible_pool_policy() -> BackupError {
+    coded("backup_incompatible", "备份中的分组池推理速度策略无效")
+}
+
+// pg_restore commits its own transaction. Check the COPY stream before --clean.
+async fn check_pool_copy(reader: impl tokio::io::AsyncBufRead + Unpin) -> Result<()> {
+    let mut lines = reader.lines();
+    while let Some(line) = lines.next_line().await? {
+        if line.starts_with("INSERT INTO ") {
+            return Err(coded("backup_incompatible", "分组池备份必须使用 COPY 格式"));
+        }
+        if !line.starts_with("COPY ") {
+            continue;
+        }
+        let columns = line
+            .strip_suffix(") FROM stdin;")
+            .and_then(|s| s.rsplit_once(" ("))
+            .ok_or_else(incompatible_pool_policy)?
+            .1;
+        let index = |name| {
+            columns
+                .split(',')
+                .position(|c| c.trim().trim_matches('"') == name)
+        };
+        let tier = index("service_tier_policy");
+        let scope = index("provider_scope");
+        loop {
+            let row = lines
+                .next_line()
+                .await?
+                .ok_or_else(incompatible_pool_policy)?;
+            if row == r"\." {
+                break;
+            }
+            if let Some(tier) = tier {
+                let field = |i| row.split('\t').nth(i).unwrap_or_default();
+                if !valid_stored_service_tier_policy(
+                    scope.map(field).unwrap_or_default(),
+                    field(tier),
+                ) {
+                    return Err(incompatible_pool_policy());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn insert_restore_rows(
     tx: &tokio_postgres::Transaction<'_>,
     table: &str,
@@ -1698,6 +1779,22 @@ async fn insert_restore_rows(
     let active: Vec<&String> = cols.iter().filter(|c| type_of(c).is_some()).collect();
     if rows.is_empty() || active.is_empty() {
         return Ok(());
+    }
+    if table == "scheduler_pools" && active.iter().any(|c| c.as_str() == "service_tier_policy") {
+        let has_scope = active.iter().any(|c| c.as_str() == "provider_scope");
+        for row in rows {
+            let scope = row
+                .get("provider_scope")
+                .and_then(Value::as_str)
+                .filter(|_| has_scope);
+            let policy = row.get("service_tier_policy").and_then(Value::as_str);
+            if !valid_stored_service_tier_policy(
+                scope.unwrap_or_default(),
+                policy.unwrap_or_default(),
+            ) {
+                return Err(incompatible_pool_policy());
+            }
+        }
     }
     let batch = (30_000 / active.len().max(1)).clamp(1, 200);
     let is_cluster = table == "cluster_nodes"
@@ -1969,4 +2066,107 @@ fn async_gunzip(file: tokio::fs::File) -> impl tokio::io::AsyncRead + Unpin {
         let _ = rt.block_on(w.shutdown());
     });
     r
+}
+
+#[tokio::test]
+async fn service_tier_policy_checks_custom_dump_before_restore() {
+    let header =
+        "COPY public.scheduler_pools (name, service_tier_policy, provider_scope) FROM stdin;\n";
+    for (row, valid) in [
+        ("a\\tb\tforce_fast\topenai", true),
+        ("b\tfollow_client\tmixed", true),
+        ("b\tforce_standard\tgoogle", false),
+        ("b\tinvalid\topenai", false),
+    ] {
+        let copy = format!("{header}{row}\n\\.\n");
+        assert_eq!(check_pool_copy(copy.as_bytes()).await.is_ok(), valid);
+    }
+    let old = "COPY public.scheduler_pools (name) FROM stdin;\np\n\\.\n";
+    check_pool_copy(old.as_bytes()).await.unwrap();
+    assert!(check_pool_copy(header.as_bytes()).await.is_err());
+}
+
+#[tokio::test]
+async fn service_tier_policy_rejects_invalid_pool_writes_and_rolls_back_restore() {
+    let Some(url) = gateway_store::test_pg_url() else {
+        return;
+    };
+    let schema = format!(
+        "pool_tier_{}",
+        std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+    );
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let url = format!("{url}{sep}options=-csearch_path%3D{schema}");
+    let pool = gateway_store::build_pg_pool(&url, 4).unwrap();
+    let db = pool.get().await.unwrap();
+    db.batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    vm2_store::migrations::apply_migrations(
+        &gateway_store::StoreConfig {
+            database_url: Some(url),
+            ..Default::default()
+        },
+        &vm2_store::migrations::MigrateOptions {
+            source: vm2_store::migrations::MigrationSource::Embedded,
+            lock_scope: vm2_store::migrations::LockScope::Schema,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let store = Store::new(
+        vm2_store::pool::Db::from_pool(pool.clone()),
+        Arc::new(vm2_store::time::SystemClock),
+        vm2_store::config::CacheConfig {
+            disabled: true,
+            ..vm2_store::config::CacheConfig::from_env()
+        },
+        vm2_store::secure::SecretBox::new(None),
+    );
+    let repo = store.scheduler_pools();
+    let mut row = json!({"id":"p", "name":"P", "provider_scope":"openai", "service_tier_policy":["force_fast"]});
+    let err = repo.insert(row.as_object().unwrap()).await.err().unwrap();
+    assert_eq!(err.code(), Some("invalid_service_tier_policy"));
+    row["service_tier_policy"] = json!("force_fast");
+    repo.insert(row.as_object().unwrap())
+        .await
+        .unwrap()
+        .publish(store.cache().as_ref());
+    let patch = json!({"service_tier_policy":"invalid"});
+    let err = repo
+        .update("p", patch.as_object().unwrap())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), Some("invalid_service_tier_policy"));
+    db.execute(
+        "UPDATE scheduler_pools SET service_tier_policy='invalid' WHERE id='p'",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get("p").await.unwrap().unwrap().service_tier_policy,
+        "follow_client"
+    );
+    let path = std::env::temp_dir().join(format!("{schema}.pg.ndjson.gz"));
+    dump_pg_logical_ndjson_gz(&store, &path, 0).await.unwrap();
+    db.execute(
+        "UPDATE scheduler_pools SET service_tier_policy='force_standard' WHERE id='p'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let result = restore_pg_logical_ndjson_gz(&store, &path).await;
+    std::fs::remove_file(path).unwrap();
+    let current = repo.get("p").await.unwrap().unwrap();
+    db.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("backup_incompatible")
+    );
+    assert_eq!(current.service_tier_policy, "force_standard");
 }

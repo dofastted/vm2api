@@ -167,7 +167,7 @@ export const JEV_PROVIDER_OPTIONS: ReadonlyArray<{
     badge: '测试用',
     defaultBaseUrl: 'https://jevtest.tersemind.cn',
     defaultModel: 'M84',
-    hint: '第三方测试服务，默认 M84（最多 16 题）',
+    hint: '内置密钥免费测试服务，无需配置地址和密钥',
   },
 ]
 
@@ -209,6 +209,9 @@ export function validateJevProviderEndpoints(
   provider: JevProviderId,
   endpoints: ReadonlyArray<{ base_url: string; keys?: ReadonlyArray<string> }>
 ): string | null {
+  if (provider === 'safe_jev') {
+    return null
+  }
   let hasSafeJev = false
   let hasOther = false
 
@@ -235,10 +238,7 @@ export function validateJevProviderEndpoints(
   if (hasSafeJev && hasOther) {
     return '同一组地址不能混用 Safe-JEV 与其他 JEV 服务商，请分开配置'
   }
-  if (provider === 'safe_jev' && hasOther) {
-    return '已选择 Safe-JEV（测试用），所有地址必须指向 jevtest.tersemind.cn，不能混用其他 JEV 服务商'
-  }
-  if (provider !== 'safe_jev' && hasSafeJev) {
+  if (hasSafeJev) {
     return '当前未选择 Safe-JEV，地址中不能包含 jevtest.tersemind.cn；如需使用 Safe-JEV 请先切换判定服务商'
   }
   return null
@@ -248,11 +248,8 @@ export interface SafeJevConsentInput {
   consent_accepted: boolean
   consent_version: string
   consent_required_version: string
-  feedback_enabled: boolean
-  feedback_api_key_ids: string[]
 }
 
-/** Strict Safe-JEV consent check: requires both opt-in and an explicit matching version. */
 export function hasValidSafeJevConsent(
   sj: Pick<
     SafeJevConsentInput,
@@ -266,17 +263,11 @@ export function hasValidSafeJevConsent(
   )
 }
 
-/** Build the PUT `safe_jev` payload, always sending an explicit `consent_version`. */
-export function buildSafeJevSavePayload(
-  sj: SafeJevConsentInput,
-  usesSafeJev: boolean
-) {
+export function buildSafeJevSavePayload(sj: SafeJevConsentInput) {
   const accepted = hasValidSafeJevConsent(sj)
   return {
     consent_accepted: accepted,
     consent_version: accepted ? sj.consent_required_version : '',
-    feedback_enabled: usesSafeJev && accepted && sj.feedback_enabled,
-    feedback_api_key_ids: sj.feedback_api_key_ids,
   }
 }
 

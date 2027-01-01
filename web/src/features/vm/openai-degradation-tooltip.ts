@@ -36,7 +36,8 @@ export function degradationReason(
     return RESTRICTED_CLEARED_TEXT
   }
   return [
-    key === 'restricted' ? '常规密钥暂停调度' : '仍在接单',
+    key === 'restricted' ? '文本请求暂停' : '仍在接单',
+    key === 'restricted' && deg.image_key_available === false && '生图暂停',
     sourceLabel(deg.detection_source),
     deg.last_probe_detail,
   ]
@@ -72,9 +73,13 @@ export function degradationTooltip(
   }
   if (deg.restricted) {
     if (deg.consecutive_degraded === 0) lines.push(RESTRICTED_CLEARED_TEXT)
-    lines.push('常规密钥暂停调度，同轮通过音频和答题后自动解除，也可手动恢复')
+    lines.push('文本请求暂停，同轮通过音频和答题后自动解除，也可手动恢复')
     lines.push(
-      deg.image_key_available === true ? '生图专属密钥仍可用' : '生图可用性未知'
+      deg.image_key_available === true
+        ? '生图专属密钥仍可用'
+        : deg.image_key_available === false
+          ? '生图暂停'
+          : '生图可用性未知'
     )
   }
   const warmup = activeRecoveryWarmup(deg, now)

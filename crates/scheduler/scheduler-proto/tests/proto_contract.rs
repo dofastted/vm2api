@@ -521,6 +521,7 @@ fn resolved_prompt_policy_omits_none_fields() {
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::Inherit,
         thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
+        service_tier_policy: ServiceTierPolicy::FollowClient,
         source: PromptPolicySource::Pool,
     };
     let val = serde_json::to_value(&pol).unwrap();
@@ -1139,6 +1140,7 @@ fn prompt_mask_mode_and_policy_serde_roundtrip() {
         client_system_policy: Some(ClientSystemPolicy::PrependPool),
         prompt_mask_mode: PromptMaskMode::On,
         thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
+        service_tier_policy: ServiceTierPolicy::FollowClient,
         source: PromptPolicySource::Pool,
     };
     let policy_val = serde_json::to_value(&policy).unwrap();
@@ -1189,6 +1191,30 @@ fn prompt_mask_mode_and_policy_serde_roundtrip() {
         decoded_zero.thinking_signature_replace_mode,
         ThinkingSignatureReplaceMode::Off
     );
+
+    for (variant, wire) in [
+        (ServiceTierPolicy::FollowClient, "follow_client"),
+        (ServiceTierPolicy::ForceFast, "force_fast"),
+        (ServiceTierPolicy::ForceStandard, "force_standard"),
+    ] {
+        let encoded = serde_json::to_value(variant).unwrap();
+        assert_eq!(encoded, serde_json::json!(wire));
+        let decoded: ServiceTierPolicy = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, variant);
+    }
+    assert_eq!(
+        pool_default.service_tier_policy,
+        ServiceTierPolicy::FollowClient
+    );
+    let pool_fast: PoolConfig = serde_json::from_value(serde_json::json!({
+        "id": "pool-oai-fast",
+        "slug": "pool-oai-fast",
+        "name": "OpenAI Fast Pool",
+        "provider_scope": "openai",
+        "service_tier_policy": "force_fast"
+    }))
+    .unwrap();
+    assert_eq!(pool_fast.service_tier_policy, ServiceTierPolicy::ForceFast);
 }
 
 #[test]
