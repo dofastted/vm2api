@@ -94,7 +94,11 @@ export function ClaudeImport({
       <section className='space-y-4 rounded-xl border bg-card p-4 sm:p-5'>
         <div className='flex flex-wrap items-center justify-between gap-3'>
           <div className='min-w-0 space-y-1 wrap-anywhere'>
-            <h2 ref={title} tabIndex={-1} className='font-semibold'>
+            <h2
+              ref={title}
+              tabIndex={-1}
+              className='font-semibold focus-visible:outline-none'
+            >
               {draft
                 ? '确认导入 Claude 账号'
                 : link
