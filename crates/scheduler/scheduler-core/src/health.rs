@@ -318,11 +318,13 @@ pub fn apply_quota_headers(node_rt: &NodeRuntimeState, headers: &QuotaHeaders) {
     let mut st = node_rt.inner.lock();
     if let Some(p5) = headers.quota_util_5h_pct {
         st.quota_util_5h_pct = p5.clamp(0.0, 100.0);
+        st.quota_observed[0] = p5.is_finite();
         st.quota_5h_fallback_expires_at_ms = None;
         st.dataplane_reported_quota_5h = true;
     }
     if let Some(p7) = headers.quota_util_7d_pct {
         st.quota_util_7d_pct = p7.clamp(0.0, 100.0);
+        st.quota_observed[1] = p7.is_finite();
         st.quota_7d_fallback_expires_at_ms = None;
         st.dataplane_reported_quota_7d = true;
     }

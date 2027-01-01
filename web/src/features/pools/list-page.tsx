@@ -747,9 +747,11 @@ export function PoolsListPage() {
                               ? '填充'
                               : pool.intra_tier_strategy === 'cache_first'
                                 ? '缓存优先'
-                                : pool.intra_tier_strategy === 'ordered'
-                                  ? '顺序'
-                                  : '平衡'}{' '}
+                                : pool.intra_tier_strategy === 'quota_balanced'
+                                  ? '按剩余额度平衡'
+                                  : pool.intra_tier_strategy === 'ordered'
+                                    ? '顺序'
+                                    : '平衡'}{' '}
                           · {fmtRatePct(metrics.spillRate)}{' '}
                           {pool.session_overflow_policy === 'spill_immediately'
                             ? '满了就换'
