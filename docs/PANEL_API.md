@@ -802,6 +802,8 @@ Claude 槽测试走官方 CC 入站（`/v1/messages`）。GPT/Codex 槽测试走
 
 Claude 和 Codex 共用代理行的 `bound_vm_ids` 名额。Gemini 宿主环境沿用独立清单，按同一上限计算未禁用的环境和正在分配的名额。手动选择和自动分配（`auto_allocate_proxy`）均可使用尚有空位的代理。Gemini 上限为 1 时，手动选择保留 `/24` 互斥，自动分配要求出口 IP 未被占用。手动绑定已满的代理返回 `409 gemini_proxy_seat_taken`，已在该代理上的环境保留原名额。宿主清单不可用时暂停分配。自动分配跳过宿主不支持的 IPv6 地址。
 
+重新启用已停用的 Gemini 环境时，原代理探测为 `fail` 仍可按原绑定申请名额并复测。新绑仍拒绝 `fail`。代理已停用、删除、标为 `dead`、指向本机出口或地址不受支持时，启用失败并保留原引用。等待代理分配锁超过 5 秒返回 `503 gemini_host_busy`，可稍后重试。
+
 `PUT /proxies/config` 的 `dns_primary` 保持字符串（默认 `auto`）：远程 SOCKS5 透明出口优先使用的 DNS 上游，可选 `auto`、`https://1.1.1.1/dns-query`、`https://8.8.8.8/dns-query`、`8.8.8.8:53`、`1.1.1.1:53`，或自定义 HTTPS DoH URL（如 `https://cloudflare-dns.com/dns-query`、`https://[2606:4700:4700::1111]/dns-query`）。URL 可包含路径、查询参数和 1–65535 的显式端口，主机须为有效域名或 IP literal；不允许 userinfo、fragment、空白、反斜杠或原始逗号（上游链用逗号分隔，参数中的逗号须编码为 `%2C`）。非法值返回 `invalid_dns_primary`，不改动原设置。所选上游排第一，其余内置上游按默认顺序排在其后作为自动 fallback；自定义 URL 后依次为 `https://1.1.1.1/dns-query`、`https://8.8.8.8/dns-query`、`8.8.8.8:53`、`1.1.1.1:53`，`auto` 直接用 kin-egress 内置顺序。DoH 经 SOCKS5 出口访问，域名由 SOCKS5 代理解析；`IP:53` 为经 SOCKS 转发的 DNS-over-TCP，出口到 DNS 服务器之间明文。变更后重载本机已绑定的 `kin-egress`（先 SIGTERM 等待旧进程退出并释放监听端口，超时后 SIGKILL，再启动新进程；启动失败时 `egress` 数组报告错误），不重建槽位；集群节点出口在下次槽位启动 / 重载时读取新设置。本地直连出口不使用此设置。
 
 SVCB（64）/ HTTPS（65）覆写**按单条代理生效**。开启后向该代理的 SOCKS5 透明出口下发 `dns_empty_types: [64, 65]`：SVCB 与 HTTPS 查询返回 `NOERROR` 空答案，不访问上游；A、AAAA 等其它查询正常转发。关闭后移除覆写参数，恢复正常查询。本地直连出口没有独立的 kin-egress helper，不支持此设置。

@@ -181,7 +181,7 @@ impl GeminiPanel {
             self.seat_selection.lock(),
         )
         .await
-        .map_err(|_| unavailable())?;
+        .map_err(|_| PanelError::host("gemini_host_busy", 503))?;
         // A hold can finish while the host is returning a pre-commit list.
         let pending = self.pending_seats.lock().clone();
         let listed = self.deps.host.call("list", crate::jsv::empty()).await?;
@@ -987,6 +987,7 @@ mod tests {
         active: AtomicBool,
         creating: AtomicBool,
         pause_list: AtomicBool,
+        slow_list: AtomicBool,
         invalid_list: AtomicBool,
         other_ip: AtomicBool,
     }
@@ -1014,6 +1015,9 @@ mod tests {
         async fn call(&self, op: &str, body: Value) -> Result<Value, PanelError> {
             match op {
                 "list" => {
+                    if self.slow_list.swap(false, Ordering::SeqCst) {
+                        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                    }
                     if self.invalid_list.load(Ordering::SeqCst) {
                         return Ok(json!({}));
                     }
@@ -1050,6 +1054,37 @@ mod tests {
         let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(DummyMaint));
         deps.proxy_pool = Some(host.clone());
         (Arc::new(GeminiPanel::new(deps)), host)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_inventory_reports_host_busy_to_queued_creates_without_spending_a_seat() {
+        let (panel, host) = seat_panel();
+        host.slow_list.store(true, Ordering::SeqCst);
+        let mut first = Box::pin(panel.claim_seat("px-1", None));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let start = tokio::time::Instant::now();
+        let requests = [
+            r#"{"name":"auto","auto_allocate_proxy":true}"#,
+            r#"{"name":"manual","proxy_id":"px-1"}"#,
+        ]
+        .map(|body| PanelRequest::new("POST", "/api/panel/gemini/environments").with_body(body));
+        let replies =
+            futures_util::future::join_all((0..8).map(|i| panel.handle(&requests[i % 2]))).await;
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(5));
+        let statuses: Vec<_> = replies.iter().map(|r| r.as_ref().unwrap().status).collect();
+        assert_eq!(statuses, [503; 8]);
+        for answer in replies {
+            let error = &answer.unwrap().body.unwrap()["error"];
+            assert_eq!(error["code"], "gemini_host_busy");
+            assert!(error["message"].as_str().unwrap().contains("稍后重试"));
+        }
+        assert!(!host.creating.load(Ordering::SeqCst));
+        let held = first.await.unwrap();
+        assert!(
+            matches!(panel.claim_seat("px-1", None).await, Err(e) if e.code() == "gemini_proxy_seat_taken")
+        );
+        drop(held);
+        assert!(panel.claim_seat("px-1", None).await.is_ok());
     }
 
     #[tokio::test]

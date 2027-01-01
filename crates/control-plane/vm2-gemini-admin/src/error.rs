@@ -117,6 +117,9 @@ pub fn catch_answer(error: &PanelError) -> PanelAnswer {
             return fail(409, code, "需要绑定可用的 SOCKS5 / HTTP 代理");
         }
         "gemini_no_unique_proxy" => return fail(409, code, "没有可用的 Gemini 代理名额"),
+        "gemini_host_busy" => {
+            return fail(503, code, "Gemini 宿主忙，等待分配代理超时，请稍后重试");
+        }
         "gemini_environment_not_found" => return fail(404, code, "Gemini 环境不存在"),
         "gemini_environment_conflict" => {
             return fail(409, code, "Gemini 环境状态已变化，请刷新后重试");
