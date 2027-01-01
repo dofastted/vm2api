@@ -94,6 +94,10 @@
 
 ## 总览 / 槽位
 
+VM 列表、详情和创建响应可同时返回 `display_slot_code` 和 `display_slot_seq`。例如 Claude 的 `vm-70` 显示为 `vm-a-70`，Codex 显示为 `vm-c-70`。两项缺一时沿用 `slot_code` 和 `slot_seq`。Gemini 仍用 `g-NN`。显示号和原号可能分别指向不同槽，也可能同号，筛选和写操作请传实际 `id`。
+
+日志可在 `vmCode` 旁返回 `displayVmCode`，筛选选项可在 `code` 旁返回 `displayCode`。生命周期和事件保留记录的 `slot_code`，能核对到当前凭证时另附 `display_slot_code`。不能确认归属的历史记录不补当前号。
+
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/dashboard` | 总览：健康、KPI、`proxy_pool`、`ops`（近 1h SLA/TTFT）、`billing`。`summary` 的请求数、Token、缓存与费用都是 `usage_logs` 累计；用量查询失败时这些字段、`billing` 为 `null`，近 1h 查询失败时 `ops` 为 `null` |

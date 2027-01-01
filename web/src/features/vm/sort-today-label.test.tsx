@@ -930,6 +930,7 @@ describe('VM today sort wording and query convergence', () => {
   })
 
   it('requires typing the slot ID before deleting from VmDetailBody and disables confirm while isLoading', () => {
+    const title = '删除 vm-a-01 · slot-01 · vm-01'
     const apiMock = vi.mocked(api)
     apiMock.mockReset()
     apiMock.mockResolvedValue({ ok: true })
@@ -941,7 +942,13 @@ describe('VM today sort wording and query convergence', () => {
       items: [{ id: 'vm-01', name: 'slot-01' }],
     })
     client.setQueryData(['panel', 'vm', 'vm-01'], {
-      vm: { id: 'vm-01', name: 'slot-01' },
+      vm: {
+        id: 'vm-01',
+        name: 'slot-01',
+        slot_code: 'vm-a-19',
+        display_slot_code: 'vm-a-01',
+        display_slot_seq: 1,
+      },
     })
     detailHarness.hooks = { values: [], cursor: 0 }
 
@@ -969,7 +976,7 @@ describe('VM today sort wording and query convergence', () => {
 
       renderOps()
       const dialogBeforeId = detailHarness.confirmDialogs.find(
-        (d) => d.title === '删除 vm-01'
+        (d) => d.title === title
       )
       expect(dialogBeforeId?.open).toBe(true)
       expect(dialogBeforeId?.disabled).toBe(true)
@@ -983,8 +990,7 @@ describe('VM today sort wording and query convergence', () => {
       idInput?.onChange?.({ target: { value: 'wrong-id' } })
       renderOps()
       expect(
-        detailHarness.confirmDialogs.find((d) => d.title === '删除 vm-01')
-          ?.disabled
+        detailHarness.confirmDialogs.find((d) => d.title === title)?.disabled
       ).toBe(true)
 
       detailHarness.inputs
@@ -992,7 +998,7 @@ describe('VM today sort wording and query convergence', () => {
         ?.onChange?.({ target: { value: 'vm-01' } })
       renderOps()
       const dialogAfterId = detailHarness.confirmDialogs.find(
-        (d) => d.title === '删除 vm-01'
+        (d) => d.title === title
       )
       expect(dialogAfterId?.confirmText).toBe('删除槽位')
       expect(dialogAfterId?.disabled).toBe(false)
@@ -1006,7 +1012,7 @@ describe('VM today sort wording and query convergence', () => {
       apiMock.mockClear()
       const pendingHtml = renderOps()
       const pendingDialog = detailHarness.confirmDialogs.find(
-        (d) => d.title === '删除 vm-01'
+        (d) => d.title === title
       )
       expect(pendingDialog?.isLoading).toBe(true)
       const dialogHtml =
@@ -2805,7 +2811,7 @@ describe('VM destructive action confirmations', () => {
     }
   })
 
-  it('抽屉里不经弹窗的写操作也算在途写入', async () => {
+  it('调度开关标明实际 ID，单击暂停直接写入并阻止在途离开', async () => {
     const { VmWriteGuard } = await import('./vm-write-guard')
     const { QueryClientProvider } = await vi.importActual<
       typeof import('@tanstack/react-query')
@@ -2830,14 +2836,26 @@ describe('VM destructive action confirmations', () => {
     }
     try {
       const tree = h.render(SchedulableSwitch, {
-        vmId: 'vm-01',
+        vmId: 'vm-70',
         schedulable: true,
       })
       expect(blocked()).toBe(false)
-      const toggle = findAll(tree, (el) => 'onCheckedChange' in el.props)[0]
-        .props.onCheckedChange as (next: boolean) => void
+      const control = findAll(tree, (el) => 'onCheckedChange' in el.props)[0]
+      const label = control.props['aria-label']
+      expect.soft(label).toContain('vm-70')
+      expect
+        .soft(findAll(tree, (el) => el.props.children === label))
+        .toHaveLength(1)
+      const toggle = control.props.onCheckedChange as (next: boolean) => void
       toggle(false)
       await vi.waitFor(() => expect(h.apiMock).toHaveBeenCalledTimes(1))
+      expect(h.apiMock).toHaveBeenCalledWith(
+        '/api/panel/vms/vm-70/schedulable',
+        {
+          method: 'POST',
+          body: JSON.stringify({ schedulable: false }),
+        }
+      )
       expect(blocked()).toBe(true)
       finish({ ok: true })
       await vi.waitFor(() => expect(h.client.isMutating()).toBe(0))

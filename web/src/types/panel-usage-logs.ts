@@ -34,6 +34,7 @@ export type ProviderChainItem = {
   /** 槽位展示名（`vms.name`），缺失回落 vmId。 */
   vmName: string | null
   /** 槽位短编号（`vm-a-01` / `vm-c-01` / `g-01`）。 */
+  displayVmCode?: string | null
   vmCode?: string | null
   /** 槽位对应账号邮箱。 */
   vmEmail?: string | null
@@ -194,6 +195,7 @@ export type UsageLogLiveMeta = {
   vm_id?: string | null
   vmId?: string | null
   vm_code?: string | null
+  displayVmCode?: string | null
   vmCode?: string | null
   account_id?: string | null
   accountId?: string | null
@@ -233,6 +235,7 @@ export type UsageLogRow = {
   accountId: string | null
   vmId: string | null
   vmName: string | null
+  displayVmCode?: string | null
   vmCode?: string | null
   vmEmail?: string | null
   vmDisplayName?: string | null
@@ -438,6 +441,7 @@ export type UsageLogFilterOptions = {
   vms: {
     id: string
     name: string
+    displayCode?: string | null
     code?: string | null
     email?: string | null
     provider?: string | null
@@ -466,6 +470,7 @@ export type ActiveSession = {
   providerName: string | null
   vmId: string | null
   vmName: string | null
+  displayVmCode?: string | null
   vmCode?: string | null
   vmEmail?: string | null
   vmDisplayName?: string | null

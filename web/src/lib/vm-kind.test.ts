@@ -24,6 +24,40 @@ import {
 } from '@/lib/vm-kind'
 import { parseSlotCode, parseVmNum, vmIdOf } from '@/lib/vm-name'
 
+it('编号和序号成对读取，兼容 297、非数字 ID 和 Gemini', () => {
+  const old: Vm = { id: 'vm-70', slot_code: 'vm-a-19', slot_seq: 19 }
+  const aligned: Vm = {
+    ...old,
+    display_slot_code: 'vm-a-70',
+    display_slot_seq: 70,
+  }
+  const pair = (vm: Vm) => [slotCodeOf(vm), slotSeqOf(vm)]
+  expect(pair(aligned)).toEqual(['vm-a-70', 70])
+  expect(pair(old)).toEqual(['vm-a-19', 19])
+  expect(pair({ ...aligned, display_slot_seq: undefined })).toEqual([
+    'vm-a-19',
+    19,
+  ])
+  expect(pair({ ...old, id: 'vm-t227b' })).toEqual(['vm-a-19', 19])
+  expect(pair({ id: 'gemini:abc', slot_code: 'g-04', slot_seq: 4 })).toEqual([
+    'g-04',
+    4,
+  ])
+  const codex = {
+    platform: 'openai',
+    display_slot_code: 'vm-c-01',
+    display_slot_seq: 1,
+  }
+  expect(
+    [
+      { ...codex, id: 'vm-codex-01' },
+      { ...codex, id: 'vm-01' },
+    ]
+      .sort(compareSlotOrder)
+      .map((v) => v.id)
+  ).toEqual(['vm-01', 'vm-codex-01'])
+})
+
 describe('vmKindOf', () => {
   it('defaults unmarked slots to Claude', () => {
     expect(vmKindOf({ id: 'vm-01', inference_engine: 'rust' })).toBe('claude')

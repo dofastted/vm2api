@@ -9,6 +9,7 @@ import {
   lifecycleActorLabel,
   lifecycleEndReasonLabel,
   lifecycleLoadSourceLabel,
+  lifecycleSlotLabel,
   lifecycleStatusMeta,
   resolveActiveLifecycleHealth,
 } from '@/features/lifecycles/labels'
@@ -207,7 +208,7 @@ export function CredentialLifecyclePanel({
           ) : null}
           {lifecycle?.slot_code ? (
             <span className='rounded border border-border/70 bg-muted/60 px-1.5 py-0.5 font-mono text-[11px] leading-none text-muted-foreground tabular-nums'>
-              {lifecycle.slot_code}
+              {lifecycleSlotLabel(lifecycle)}
             </span>
           ) : null}
           {loadSource ? (

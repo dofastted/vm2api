@@ -12,6 +12,7 @@ import {
 } from '@/features/afo/types'
 import { GeminiListNotice } from '@/features/vm/gemini-list-notice'
 import { VmListSkeleton } from '@/features/vm/list-skeleton'
+import { SlotNumberNotice, SlotNumbers } from '@/features/vm/slot-number'
 import { useVmSlots, useVmSortRevision } from '@/features/vm/use-vm-slots'
 import { useVmBatch, VmBatchToolbar } from '@/features/vm/vm-batch'
 import { canUseVmBatch } from '@/features/vm/vm-batch-selection'
@@ -153,7 +154,7 @@ export function MobileVmPage({
     onClick: () => changeRange({ filter: filter === key ? 'all' : key }),
   })
 
-  return (
+  const content = (
     <Main fluid className='vm-ed ve-page m-page m-vms grow'>
       <h1 className='sr-only'>虚拟机</h1>
       <HeaderActions>
@@ -177,6 +178,7 @@ export function MobileVmPage({
           <SlidersHorizontal aria-hidden />
         </button>
       </HeaderActions>
+      <SlotNumberNotice vms={slots} />
       <QueryGate
         loading={
           kind === 'gemini'
@@ -318,5 +320,10 @@ export function MobileVmPage({
         />
       </QueryGate>
     </Main>
+  )
+  return (
+    <SlotNumbers vms={rows} query={q}>
+      {content}
+    </SlotNumbers>
   )
 }

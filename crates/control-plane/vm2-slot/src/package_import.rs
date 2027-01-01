@@ -2784,6 +2784,13 @@ impl PackageCommit<'_> {
             });
         }
         let pkg_provider = if pkg_is_codex { "openai" } else { "anthropic" };
+        if create
+            && pkg_is_codex
+            && !explicit_name
+            && let Some((name, _)) = crate::slot_code::display_slot_number(&id, pkg_provider)
+        {
+            spec.vm.set("name", name);
+        }
         let create_runtime = or(&[spec.vm.get("runtime_type"), env.get("runtime_type")])
             .filter(|v| v.truthy())
             .map(JsValue::to_js_string)

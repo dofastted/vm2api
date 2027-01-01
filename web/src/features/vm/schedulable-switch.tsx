@@ -129,7 +129,7 @@ export function SchedulableSwitch({
   })
 
   const untilText = formatRestrictionUntil(restrictionUntil)
-  const tooltip = disabled
+  const action = disabled
     ? '环境已停用，请先在详情中重新授权'
     : scheduleState === 'unschedulable' && !checked
       ? `不可调度：${unschedulableText || '错误'}。处理后点击重新开启调度`
@@ -142,6 +142,7 @@ export function SchedulableSwitch({
           : '点击开启调度'
 
   if (readOnly) return null
+  const tooltip = `${action} · ${vmId}`
   return (
     <Tooltip>
       <TooltipTrigger asChild>

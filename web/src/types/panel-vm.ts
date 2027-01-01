@@ -656,6 +656,7 @@ export type CredentialLifecycleSummary = {
   provider: string
   auth_method?: string | null
   slot_id?: string | null
+  display_slot_code?: string | null
   slot_code?: string | null
   email?: string | null
   owner_user_id?: string | null
@@ -711,6 +712,7 @@ export type CredentialLifecycleEvent = {
   credential_key: string | null
   provider: string
   slot_id: string
+  display_slot_code?: string | null
   slot_code: string | null
   email: string | null
   owner_user_id: string | null
@@ -750,6 +752,8 @@ export type Vm = {
   id: string
   /** 服务端隐藏了订阅类型（受限视图），档位一律不显示。 */
   plan_hidden?: boolean
+  display_slot_code?: string | null
+  display_slot_seq?: number | null
   slot_code?: string | null
   slot_seq?: number | null
   gemini?: GeminiEnvironment

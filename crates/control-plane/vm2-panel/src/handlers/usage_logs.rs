@@ -358,8 +358,9 @@ pub fn build_vm_filter_options(vm_ids: &[String], names: &Names) -> Vec<Value> {
                 .or_else(|| slot.and_then(|s| s.display_name.clone()).filter(|n| !n.is_empty()))
                 .or_else(|| code.clone())
                 .unwrap_or_else(|| id.clone());
-            let seq = slot.map(|s| s.slot_seq as f64).unwrap_or(f64::INFINITY);
-            let v = json!({ "id": id, "name": name, "code": code, "email": email, "provider": provider });
+            let display=slot.filter(|s|s.active && s.raw_id==*id).and_then(|s|vm2_slot::slot_code::display_slot_number(id,&s.provider));
+            let seq = display.as_ref().map(|(_,n)|f64::from(*n)).or_else(||slot.map(|s| s.slot_seq as f64)).unwrap_or(f64::INFINITY);
+            let v = json!({ "id": id, "name": name, "code": code,"displayCode":display.map(|(code,_)|code), "email": email, "provider": provider });
             (order(provider.as_deref()), seq, id.clone(), v)
         })
         .collect();
@@ -501,7 +502,6 @@ pub async fn filter_options_data(d: &UsageDeps, owner: Option<&str>) -> Result<V
             .map(|r| r.get("id").cloned().unwrap_or(Value::Null))
             .collect();
         all.extend(gem);
-        all.extend(bucket("vm_id"));
         vm_ids = uniq_ids(all.iter().map(Some));
         let mut accs = bucket("final_account_id");
         accs.extend(bucket("account_id"));
@@ -892,7 +892,8 @@ fn active_sessions_sql(owner: bool, keys: bool, key_scope: bool) -> String {
 }
 
 fn map_active_session(r: &Value, names: &Names) -> Value {
-    let sv = logview::resolve_log_slot_view(r.get("vm_id"), r.get("account"), names);
+    let sv =
+        logview::resolve_log_slot_at(r.get("vm_id"), r.get("account"), names, r.get("last_at"));
     let name_of = |k: &str, map: &std::collections::HashMap<String, String>| match r.get(k) {
         Some(v) if vm2_store::jscompat_local::truthy(v) => map
             .get(&to_js_string(v))
@@ -915,6 +916,7 @@ fn map_active_session(r: &Value, names: &Names) -> Value {
         "vmId": logview::or_null(r, "vm_id"),
         "vmName": sv.vm_name,
         "vmCode": sv.vm_code,
+        "displayVmCode": sv.display_vm_code,
         "vmEmail": sv.vm_email,
         "vmDisplayName": sv.vm_display_name,
         "model": logview::or_null(r, "model"),

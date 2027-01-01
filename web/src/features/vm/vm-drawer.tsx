@@ -33,6 +33,7 @@ import {
 } from '@/lib/vm-health'
 import {
   isCodexVm,
+  originalSlotLabel,
   slotCodeOf,
   slotCustomName,
   slotListName,
@@ -1193,6 +1194,11 @@ export function VmDrawerHead({
     <>
       <div className='mt-1.5 flex flex-wrap items-center gap-1.5 text-[12.5px] text-muted-foreground'>
         {code ? <SlotCodeBadge code={code} /> : null}
+        {originalSlotLabel(vm) && (
+          <span className='text-xs text-muted-foreground'>
+            {originalSlotLabel(vm)} · ID {vm.id}
+          </span>
+        )}
         <TierBadge vm={vm} />
         <ActiveVmBadge vm={vm} />
         {vm.gemini ? null : <RuntimeChip vm={vm} />}

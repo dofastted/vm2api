@@ -22,7 +22,12 @@ import {
 import { concInfo, rpmInfo, vmCost, weeklySplitInfo } from '@/lib/fable-status'
 import { untilNextPoll } from '@/lib/query-poll'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
-import { isCodexVm, slotCodeOf, slotDisplayTitle } from '@/lib/vm-kind'
+import {
+  isCodexVm,
+  slotActionLabel,
+  slotCodeOf,
+  slotDisplayTitle,
+} from '@/lib/vm-kind'
 import {
   accountStatus,
   claudeTier,
@@ -655,7 +660,7 @@ export function VmDetailBody({
             </Suspense>
           )}
           <VmProxyTab
-            vm={vm}
+            vm={{ ...vm, name: slotActionLabel(vm) }}
             proxy={proxy}
             boundId={boundId}
             poolLimit={proxyPool.poolLimit}
@@ -811,7 +816,7 @@ export function VmDetailBody({
               setForceDel(false)
             }
           }}
-          title={confirmDel ? `删除 ${id}` : ''}
+          title={confirmDel ? `删除 ${slotActionLabel(vm)}` : ''}
           desc={
             confirmDel ? (
               <DeleteActiveVmHint
@@ -861,10 +866,7 @@ export function VmDetailBody({
           title='重建槽位'
           desc={
             <>
-              <p>
-                {vm.name && vm.name !== id ? `${vm.name} · ` : ''}
-                {id}
-              </p>
+              <p>{slotActionLabel(vm)}</p>
               <p className='mt-2'>换用当前 kernel 与 cli-node 重建容器。</p>
             </>
           }

@@ -53,6 +53,7 @@ import {
   lifecycleLoadSourceLabel,
   lifecycleProviderKind,
   lifecycleProviderLabel,
+  lifecycleSlotLabel,
   lifecycleStatusMeta,
   lifecycleVmRouteId,
   resolveActiveLifecycleHealth,
@@ -526,7 +527,7 @@ function LedgerTable({
                     >
                       <SlotCodeCell
                         slotId={item.slot_id}
-                        slotCode={item.slot_code}
+                        slotCode={lifecycleSlotLabel(item)}
                         provider={item.provider}
                       />
                     </td>
@@ -703,7 +704,7 @@ function LedgerTable({
                         variant='ghost'
                         size='sm'
                         className='h-7 px-2 text-xs'
-                        aria-label={`查看 ${item.email || item.slot_code || item.lifecycle_id} 详情`}
+                        aria-label={`查看 ${item.email || item.display_slot_code || item.slot_code || item.lifecycle_id} 详情`}
                         onClick={() => onSelect(item)}
                       >
                         <Eye aria-hidden='true' className='size-3.5' />
@@ -711,7 +712,12 @@ function LedgerTable({
                       </Button>
                     </td>
                     <CardMore
-                      label={item.email || item.slot_code || item.lifecycle_id}
+                      label={
+                        item.email ||
+                        item.display_slot_code ||
+                        item.slot_code ||
+                        item.lifecycle_id
+                      }
                     />
                   </tr>
                 )
@@ -851,7 +857,7 @@ function EventsTable({
                     >
                       <SlotCodeCell
                         slotId={ev.slot_id}
-                        slotCode={ev.slot_code}
+                        slotCode={lifecycleSlotLabel(ev)}
                         provider={ev.provider}
                       />
                     </td>

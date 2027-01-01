@@ -8,6 +8,7 @@ import {
 } from '@/types/panel-plugins'
 import { Languages, RefreshCw, RotateCcw, Save } from 'lucide-react'
 import { toast } from 'sonner'
+import { slotActionLabel } from '@/lib/vm-kind'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -243,7 +244,7 @@ function RuleList({
         )
         .map((vm) => ({
           id: vm.id,
-          name: vm.name || vm.slot_code || vm.id,
+          name: slotActionLabel(vm),
           detail: vm.email || vm.id,
         }))
     : (keys.data?.keys ?? []).map((item) => ({

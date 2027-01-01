@@ -188,6 +188,7 @@ export function filterVms(
     if (!needle) return true
     const hay = [
       slotCodeOf(vm),
+      vm.slot_code,
       slotRawEmail(vm),
       vm.name,
       vm.id,
