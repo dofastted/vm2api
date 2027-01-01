@@ -2811,7 +2811,7 @@ describe('VM destructive action confirmations', () => {
     }
   })
 
-  it('暂停前核对显示号和实际 ID，确认后才计入在途写入', async () => {
+  it('调度开关标明实际 ID，单击暂停直接写入并阻止在途离开', async () => {
     const { VmWriteGuard } = await import('./vm-write-guard')
     const { QueryClientProvider } = await vi.importActual<
       typeof import('@tanstack/react-query')
@@ -2835,25 +2835,27 @@ describe('VM destructive action confirmations', () => {
       return detailHarness.blockers.length > 0
     }
     try {
-      const renderSwitch = () =>
-        h.render(SchedulableSwitch, {
-          vmId: 'vm-70',
-          targetLabel: 'vm-a-70 · vm-70',
-          schedulable: true,
-        })
-      const tree = renderSwitch()
+      const tree = h.render(SchedulableSwitch, {
+        vmId: 'vm-70',
+        schedulable: true,
+      })
       expect(blocked()).toBe(false)
-      const toggle = findAll(tree, (el) => 'onCheckedChange' in el.props)[0]
-        .props.onCheckedChange as (next: boolean) => void
+      const control = findAll(tree, (el) => 'onCheckedChange' in el.props)[0]
+      const label = control.props['aria-label']
+      expect.soft(label).toContain('vm-70')
+      expect
+        .soft(findAll(tree, (el) => el.props.children === label))
+        .toHaveLength(1)
+      const toggle = control.props.onCheckedChange as (next: boolean) => void
       toggle(false)
-      expect(h.apiMock).not.toHaveBeenCalled()
-      const dialog = findAll(
-        renderSwitch(),
-        (el) => el.props.title === '暂停调度'
-      )[0]
-      expect(dialog.props.desc).toContain('vm-a-70 · vm-70')
-      ;(dialog.props.handleConfirm as () => void)()
       await vi.waitFor(() => expect(h.apiMock).toHaveBeenCalledTimes(1))
+      expect(h.apiMock).toHaveBeenCalledWith(
+        '/api/panel/vms/vm-70/schedulable',
+        {
+          method: 'POST',
+          body: JSON.stringify({ schedulable: false }),
+        }
+      )
       expect(blocked()).toBe(true)
       finish({ ok: true })
       await vi.waitFor(() => expect(h.client.isMutating()).toBe(0))
