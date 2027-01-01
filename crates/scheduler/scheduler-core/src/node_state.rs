@@ -619,6 +619,34 @@ impl NodeMutable {
         }
     }
 
+    pub(crate) fn gemini_needs_user_action(&self) -> bool {
+        self.permanent_unschedulable
+            || self.gemini_health.as_ref().is_some_and(|health| {
+                matches!(health.status, "account_banned" | "reauth_required")
+                    && health.next_probe_at_ms.is_none()
+            })
+            || (!self.schedulable
+                && matches!(
+                    self.unschedulable_reason.as_deref(),
+                    Some(
+                        "manual_off"
+                            | "manual_disabled"
+                            | "schedulable_false"
+                            | "disabled"
+                            | "account_suspended"
+                            | "account_tos_disabled"
+                            | "permanent_ban"
+                            | "account_banned"
+                            | "oauth_revoked"
+                            | "reauth_required"
+                            | "verification_required"
+                            | "location_unsupported"
+                            | "client_unsupported"
+                            | "account_ineligible"
+                    )
+                ))
+    }
+
     pub fn effective_reason(&self) -> Option<CompactString> {
         if let Some(health) = &self.gemini_health {
             if let Some(reason) = health.reason.as_deref().or(health.runtime_fault.as_deref()) {

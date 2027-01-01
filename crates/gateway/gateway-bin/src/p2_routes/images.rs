@@ -44,6 +44,68 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub(super) fn gemini_image_attempts(
+    cfg: &gateway_upstream::FailoverConfig,
+    routing: &Value,
+) -> usize {
+    cfg.resolve_gemini_max_switches(routing)
+        .saturating_add(1)
+        .min(cfg.max_total_attempts.max(1))
+        .min(cfg.effective_account_cap())
+        .clamp(1, 16)
+}
+
+pub(super) fn gemini_image_quota_failure(
+    headers: &HeaderMap,
+    raw: &str,
+    now: u64,
+) -> Option<scheduler_proto::FailureReport> {
+    let class = gateway_upstream::quota_headers::classify_gemini_upstream_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        headers,
+        Some(raw),
+        now,
+    );
+    if class.reason != scheduler_core::health::GEMINI_MODEL_QUOTA_EXHAUSTED {
+        return None;
+    }
+    Some(scheduler_proto::FailureReport {
+        http_status: 429,
+        error_class: class.error_class,
+        error_signature: Some(class.reason.to_string()),
+        retry_after_sec: Some(class.retry_after_sec?),
+        ..Default::default()
+    })
+}
+
+pub(super) fn image_quota_response(reset: Option<u64>, now: u64) -> Response {
+    let (payload, retry) = image_quota_payload(reset, now);
+    let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(payload)).into_response();
+    response.headers_mut().insert(header::RETRY_AFTER, retry);
+    response
+}
+
+fn image_quota_payload(reset: Option<u64>, now: u64) -> (Value, HeaderValue) {
+    let (error, delay) = gateway_upstream::gemini_pool_quota_error(reset, now);
+    (
+        json!({"error":{"type":"rate_limit_error", "code":error.code, "message":error.message}}),
+        HeaderValue::from(delay),
+    )
+}
+
+pub(super) fn image_schedule_error(
+    dp: &GatewayDataPlane,
+    model: &str,
+    err: scheduler_proto::ScheduleError,
+) -> Response {
+    if let Some(until) =
+        gateway_upstream::quota_headers::gemini_pool_reset_ms(&dp.engine, model, &err)
+    {
+        return image_quota_response(Some(until), dp.engine.now_ms());
+    }
+    schedule_error_to_response(err)
+}
+
 pub(super) fn gemini_host_error(proto: WireProtocol, code: &str) -> Response {
     let error = gateway_ir::CanonicalStreamError {
         code: code.into(),
@@ -413,6 +475,12 @@ async fn handle_images_inner(
         Ok(dispatch) => dispatch,
         Err(resp) => return resp,
     };
+    let gemini_stream = body["stream"] == true
+        && dispatch.wants_gemini_images
+        && parts
+            .headers
+            .get(header::ACCEPT)
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"text/event-stream"));
     let streams = body["stream"] == true && !model.is_empty() && !dispatch.wants_gemini_images;
     let keepalive = if streams {
         let routing = dp.fleet_store.routing_for_vendor(routing.clone(), "openai");
@@ -447,6 +515,16 @@ async fn handle_images_inner(
                 headers: up_headers,
                 payload,
             } => {
+                if gemini_stream && status.is_success() {
+                    return match super::image_only::delivery::render_json_stream(payload, kind) {
+                        Ok((frames, _)) => (
+                            [(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")],
+                            frames,
+                        )
+                            .into_response(),
+                        Err(err) => err,
+                    };
+                }
                 let mut resp = (status, Json(payload)).into_response();
                 if let Some(ra) = parse_retry_after_header(&up_headers) {
                     if let Ok(hv) = HeaderValue::from_str(&ra.to_string()) {
@@ -847,12 +925,7 @@ async fn execute_images_authorized(
             gateway_upstream::effective_image_timeout(Duration::from_millis(fb_ms.max(1)));
         let idle_timeout =
             gateway_upstream::effective_image_timeout(Duration::from_millis(idle_ms.max(1)));
-        let max_switches = eff_cfg.resolve_gemini_max_switches(&routing.raw);
-        let max_attempts = max_switches
-            .saturating_add(1)
-            .min(eff_cfg.max_total_attempts.max(1))
-            .min(eff_cfg.effective_account_cap())
-            .clamp(1, 16);
+        let max_attempts = gemini_image_attempts(&eff_cfg, &routing.raw);
 
         let dp = &match dp
             .for_billable_dispatch(&api_key, &req_id, error_proto, action_deadline)
@@ -877,6 +950,9 @@ async fn execute_images_authorized(
             Option<scheduler_proto::QuotaHeaders>,
         )> = None;
         let mut attempts_done: u32 = 0;
+        let mut pool_reset = None;
+        let mut quota_failure = None;
+        let mut last_was_quota = false;
 
         let mut host_wait = GeminiHostWait::default();
         let mut attempt_idx = 0;
@@ -885,27 +961,32 @@ async fn execute_images_authorized(
             let attempt_rem =
                 action_deadline.saturating_duration_since(tokio::time::Instant::now());
             let attempt_rem_ms = attempt_rem.as_millis().min(u64::MAX as u128) as u64;
-            let req_acq = match build_action_acquire_request(
-                dp,
-                &api_key,
-                &parts.headers,
-                ActionAcquireSpec {
-                    image_route: None,
-                    request_id: risk.scheduler_request_id(),
-                    codex_body: None,
-                    attempt_no: host_wait.scheduler_attempt(attempt_idx as u32),
-                    model_family: ModelFamily::Gemini,
-                    protocol: "openai.images",
-                    model: &effective_model,
-                    default_pool: "__virtual_gemini__",
-                    jev_downgrade_pool_id: risk.downgrade_pool_id(),
-                    exclude_nodes: hard_exclude_nodes.clone(),
-                    transient_tried_nodes: transient_tried_nodes.clone(),
-                    force_no_queue: queue_recovered || queue.spent(),
-                    session_id_override: None,
-                    max_wait_ms: Some(queue.wait_ms(attempt_rem_ms)),
-                },
-            ) {
+            let max_wait_ms = Some(queue.wait_ms(attempt_rem_ms));
+            let force_no_queue = queue_recovered || queue.spent();
+            let build_request = |risk: &ActionRisk<'_>| {
+                build_action_acquire_request(
+                    dp,
+                    &api_key,
+                    &parts.headers,
+                    ActionAcquireSpec {
+                        image_route: None,
+                        request_id: risk.scheduler_request_id(),
+                        codex_body: None,
+                        attempt_no: host_wait.scheduler_attempt(attempt_idx as u32),
+                        model_family: ModelFamily::Gemini,
+                        protocol: "openai.images",
+                        model: &effective_model,
+                        default_pool: "__virtual_gemini__",
+                        jev_downgrade_pool_id: risk.downgrade_pool_id(),
+                        exclude_nodes: hard_exclude_nodes.clone(),
+                        transient_tried_nodes: transient_tried_nodes.clone(),
+                        force_no_queue,
+                        session_id_override: None,
+                        max_wait_ms,
+                    },
+                )
+            };
+            let req_acq = match build_request(&risk) {
                 Ok(req) => req,
                 Err(err) => return ImagesAuthorizedOutcome::DirectResponse(err.into_response()),
             };
@@ -938,16 +1019,23 @@ async fn execute_images_authorized(
                         None,
                     ));
                 let prev_exit_id = prev_guard.exit_id().map(str::to_owned);
-                let fail = action_failure_report(
-                    st_code,
-                    fail_code.as_deref(),
-                    fail_msg.as_deref(),
-                    ra,
-                    prev_exit_id,
-                    prev_qh,
-                );
+                let fail = quota_failure.take().unwrap_or_else(|| {
+                    action_failure_report(
+                        st_code,
+                        fail_code.as_deref(),
+                        fail_msg.as_deref(),
+                        ra,
+                        prev_exit_id,
+                        prev_qh,
+                    )
+                });
                 if attempt_rem_ms == 0 {
                     prev_guard.release_failure(scheduler_proto::ReleaseOutcome::Error, fail, None);
+                    if last_was_quota {
+                        pool_reset =
+                            gateway_upstream::gemini_pool_reset_after_release(&dp.engine, req_acq)
+                                .await;
+                    }
                     if last_outcome.is_some() {
                         break;
                     }
@@ -968,6 +1056,13 @@ async fn execute_images_authorized(
                     }
                     Err(sched_err) => {
                         if last_outcome.is_some() {
+                            if last_was_quota {
+                                pool_reset = gateway_upstream::gemini_pool_reset_ms(
+                                    &dp.engine,
+                                    &effective_model,
+                                    &sched_err,
+                                );
+                            }
                             break;
                         }
                         return ImagesAuthorizedOutcome::DirectResponse(
@@ -1012,9 +1107,11 @@ async fn execute_images_authorized(
                         ));
                     }
                     Err(sched_err) => {
-                        return ImagesAuthorizedOutcome::DirectResponse(
-                            schedule_error_to_response(sched_err),
-                        );
+                        return ImagesAuthorizedOutcome::DirectResponse(image_schedule_error(
+                            dp,
+                            &effective_model,
+                            sched_err,
+                        ));
                     }
                 }
             };
@@ -1211,14 +1308,35 @@ async fn execute_images_authorized(
                     } else {
                         None
                     };
-                    let can_failover = is_failoverable_gemini_image_response(
-                        resp.status,
-                        &resp.headers,
-                        &raw_text,
-                    );
+                    if resp.status == StatusCode::TOO_MANY_REQUESTS {
+                        quota_failure = gemini_image_quota_failure(
+                            &resp.headers,
+                            &raw_text,
+                            dp.engine.now_ms(),
+                        );
+                    }
+                    last_was_quota = quota_failure.is_some();
+                    let can_failover = payload_image_count(&parsed) == 0
+                        && is_failoverable_gemini_image_response(
+                            resp.status,
+                            &resp.headers,
+                            &raw_text,
+                        );
                     if !can_failover || attempt_idx == max_attempts {
                         if let Some(guard) = active_lease.take() {
-                            if resp.status.is_success()
+                            if let Some(fail) = quota_failure.take() {
+                                guard.release_failure(
+                                    scheduler_proto::ReleaseOutcome::Error,
+                                    fail,
+                                    None,
+                                );
+                                if let Ok(req) = build_request(&risk) {
+                                    pool_reset = gateway_upstream::gemini_pool_reset_after_release(
+                                        &dp.engine, req,
+                                    )
+                                    .await;
+                                }
+                            } else if resp.status.is_success()
                                 || !is_failoverable_action_status(resp.status)
                             {
                                 guard.commit();
@@ -1246,6 +1364,12 @@ async fn execute_images_authorized(
                         last_outcome =
                             Some((resp.status, resp.headers, parsed, vm_id, acct_id, qh));
                         break;
+                    }
+                    if last_was_quota {
+                        hard_exclude_nodes.push(node.node_key.clone());
+                        last_outcome =
+                            Some((resp.status, resp.headers, parsed, vm_id, acct_id, qh));
+                        continue;
                     }
                     classify_action_failed_node(
                         node.node_key.clone(),
@@ -1309,7 +1433,7 @@ async fn execute_images_authorized(
                 Err(e) => {
                     let is_to = e.is_timeout();
                     let st = if is_to { 504 } else { 502 };
-                    if attempt_idx == max_attempts {
+                    if is_to || attempt_idx == max_attempts {
                         if let Some(guard) = active_lease.take() {
                             guard.release_failure(
                                 scheduler_proto::ReleaseOutcome::Error,
@@ -1375,12 +1499,18 @@ async fn execute_images_authorized(
         }
         let panel_diagnostics =
             gateway_upstream::unified::is_panel_diagnostics_request(&api_key, &parts.headers);
-        status = desensitize_action_terminal_outcome(
-            status,
-            &mut up_headers,
-            &mut payload,
-            panel_diagnostics,
-        );
+        if status == StatusCode::TOO_MANY_REQUESTS && last_was_quota {
+            let (body, retry) = image_quota_payload(pool_reset, dp.engine.now_ms());
+            payload = body;
+            up_headers.insert(header::RETRY_AFTER, retry);
+        } else {
+            status = desensitize_action_terminal_outcome(
+                status,
+                &mut up_headers,
+                &mut payload,
+                panel_diagnostics,
+            );
+        }
         let usage_val = payload
             .get("usageMetadata")
             .or_else(|| payload.get("usage"))

@@ -9,7 +9,7 @@ use super::{
     image_routes::{ImageSnapshot, eligible_image_routes},
     images_request_from_turn, map_remote_image_materialize_error, materialize_images_request_body,
     normalize_gemini_image_outbound_body, prepare_image_acquire, prepare_redacted_action_body,
-    render_image_model_answer, resolve_codex_env_generation, schedule_error_to_response,
+    render_image_model_answer, resolve_codex_env_generation,
 };
 use crate::handover::InflightGuard;
 use crate::image_transport::GatewayConnection;
@@ -353,11 +353,12 @@ impl ImageRequest {
                     no_queue: true,
                     ..acquire.clone()
                 });
-        let selected = dp
+        let mut next_image = google.then(|| acquire.clone());
+        let mut selected = dp
             .engine
             .acquire_with_deadline(acquire, Some(deadline))
             .await
-            .map_err(schedule_error_to_response)?;
+            .map_err(|err| super::images::image_schedule_error(dp, self.model.id, err))?;
         let lease = LeaseGuard::with_node(
             dp.engine.clone(),
             selected.lease_id.clone(),
@@ -392,30 +393,105 @@ impl ImageRequest {
             effective_image_timeout(idle),
         );
         let mut signature = None;
-        let upstream = if google {
+        let upstream = if let Some(ref mut next) = next_image {
+            let cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+            let cap = super::images::gemini_image_attempts(&cfg, &routing.raw)
+                .min(next.api_key_scope.allowed_node_keys.len());
             let mut headers = HeaderMap::new();
             headers.insert(
                 "x-request-id",
                 HeaderValue::from_str(id).map_err(|_| invalid())?,
             );
-            headers.insert(
-                "x-account-id",
-                HeaderValue::from_str(&target.account_id).map_err(|_| invalid())?,
-            );
-            bill.outcome = "cancelled";
-            dp.failover
-                .gemini_client()
-                .dispatch_images(
-                    target.vm.as_deref(),
-                    self.kind,
-                    &self.body,
-                    &headers,
-                    first,
-                    idle,
-                    selected.selected_node.gemini_binding.as_deref(),
-                )
-                .await
-                .map(|r| (r.status, r.headers, r.body))
+            loop {
+                headers.insert(
+                    "x-account-id",
+                    HeaderValue::from_str(&target.account_id).map_err(|_| invalid())?,
+                );
+                bill.outcome = "cancelled";
+                let response = dp
+                    .failover
+                    .gemini_client()
+                    .dispatch_images(
+                        target.vm.as_deref(),
+                        self.kind,
+                        &self.body,
+                        &headers,
+                        first,
+                        idle,
+                        selected.selected_node.gemini_binding.as_deref(),
+                    )
+                    .await
+                    .map(|r| (r.status, r.headers, r.body));
+                let (headers, mut body) = match response {
+                    Ok((StatusCode::TOO_MANY_REQUESTS, headers, body)) => (headers, body),
+                    other => break other,
+                };
+                bill.outcome = "failed";
+                bill.row.upstream_status = Some(429);
+                let bytes = tokio::time::timeout_at(deadline, body.collect_bounded(64 * 1024))
+                    .await
+                    .map_err(|_| error(504, "image_upstream_failed"))?
+                    .map_err(|_| error(502, "image_upstream_failed"))?;
+                let raw = String::from_utf8_lossy(&bytes);
+                let Some(failure) =
+                    super::images::gemini_image_quota_failure(&headers, &raw, dp.engine.now_ms())
+                else {
+                    lease.release_failure(
+                        ReleaseOutcome::Error,
+                        action_failure_report(
+                            429,
+                            None,
+                            None,
+                            super::parse_retry_after_header(&headers),
+                            None,
+                            None,
+                        ),
+                        None,
+                    );
+                    return Err(error(429, "image_upstream_failed"));
+                };
+                next.exclude_nodes
+                    .push(selected.selected_node.node_key.clone());
+                if next.attempt_no as usize >= cap
+                    || Instant::now() >= deadline
+                    || should_failover_header_or_body(&headers, Some(&raw)) == Some(false)
+                    || serde_json::from_slice::<Value>(&bytes)
+                        .is_ok_and(|v| super::payload_image_count(&v) > 0)
+                {
+                    lease.release_failure(ReleaseOutcome::Error, failure, None);
+                    let reset =
+                        gateway_upstream::gemini_pool_reset_after_release(&dp.engine, next.clone())
+                            .await;
+                    return Err(super::images::image_quota_response(
+                        reset,
+                        dp.engine.now_ms(),
+                    ));
+                }
+                next.attempt_no += 1;
+                let (acquired, guard) = lease
+                    .switch_to_before(failure, next.clone(), deadline)
+                    .await
+                    .map_err(|err| {
+                        let reset = gateway_upstream::quota_headers::gemini_pool_reset_ms(
+                            &dp.engine,
+                            self.model.id,
+                            &err,
+                        );
+                        super::images::image_quota_response(reset, dp.engine.now_ms())
+                    })?;
+                selected = acquired;
+                (target, lease) = self
+                    .checked_target(
+                        dp,
+                        &key,
+                        &parts.headers,
+                        &mut risk,
+                        (&selected, guard),
+                        deadline,
+                    )
+                    .await?;
+                target.record_attempt(dp, &mut bill.row, true, next.attempt_no as i32);
+            }
         } else {
             let op = if self.kind == "edits" {
                 "images_edit"

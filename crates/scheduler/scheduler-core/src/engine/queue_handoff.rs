@@ -18,6 +18,50 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 impl SchedulerEngine {
+    pub fn gemini_pool_model_reset(&self, model: &str, explain: &DecisionExplain) -> Option<u64> {
+        use scheduler_proto::ExcludeReason as R;
+        if !explain.order.is_empty() || explain.admitted_before_rank {
+            return None;
+        }
+        let now = self.now_ms();
+        let mut earliest = None;
+        for excluded in &explain.excluded {
+            match excluded.reason {
+                R::QuotaExhausted
+                | R::ExplicitExclude
+                | R::PermanentUnschedulable
+                | R::NotSchedulable
+                    if excluded.node.starts_with("gemini_env:") =>
+                {
+                    let rt = self.nodes.get(&excluded.node)?;
+                    let state = rt.inner.lock();
+                    if state.gemini_needs_user_action() {
+                        continue;
+                    }
+                    if matches!(
+                        excluded.reason,
+                        R::PermanentUnschedulable | R::NotSchedulable
+                    ) {
+                        return None;
+                    }
+                    let cd = state.model_cooldowns.get(model)?;
+                    if cd.until_ms <= now || cd.reason != "quota_exhausted" {
+                        return None;
+                    }
+                    earliest = Some(earliest.map_or(cd.until_ms, |at: u64| at.min(cd.until_ms)));
+                }
+                R::NodeMissing
+                | R::MemberDisabled
+                | R::NodeDisabled
+                | R::KeyScopeFiltered
+                | R::TenantMismatch
+                | R::ModelUnsupported => {}
+                _ => return None,
+            }
+        }
+        earliest
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn wait_single_node_queue(
         &self,
@@ -87,7 +131,10 @@ impl SchedulerEngine {
         is_slot_switch: bool,
         req_deadline: Option<tokio::time::Instant>,
     ) -> Result<(QueueKind, Option<(usize, ReservedSlot)>), ScheduleError> {
-        if remaining_deadline_ms(req_deadline) == Some(0) {
+        if remaining_deadline_ms(req_deadline) == Some(0)
+            || (req.model_family == ModelFamily::Gemini
+                && self.gemini_pool_model_reset(&req.model, explain).is_some())
+        {
             return Ok((plans[0].queue_kind, None));
         }
         let mut queued_req = req.clone();

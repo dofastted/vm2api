@@ -412,6 +412,7 @@ fn parse_go_duration_ms(raw: &str) -> Option<u64> {
             "s" => 1_000.0,
             "m" => 60_000.0,
             "h" => 3_600_000.0,
+            "d" => 86_400_000.0,
             _ => return None,
         };
         total_ms += val * mult_ms;
@@ -1996,12 +1997,106 @@ pub fn classify_upstream_http_response(
     }
 }
 
+const GOOGLE_MAX_RETRY_SEC: u64 = 30 * 86_400;
+
+pub fn gemini_pool_quota_error(
+    reset_ms: Option<u64>,
+    now_ms: u64,
+) -> (gateway_ir::CanonicalStreamError, u64) {
+    let Some(until_ms) = reset_ms.filter(|at| *at > now_ms) else {
+        return (crate::pool_busy_canonical(), 1);
+    };
+    let message = format!(
+        "当前可用账号的 Gemini 模型额度已用完，最早恢复时间为 {}（UTC）。",
+        crate::error::format_utc_rfc3339_ms(until_ms)
+    );
+    (
+        gateway_ir::CanonicalStreamError {
+            code: scheduler_core::health::GEMINI_MODEL_QUOTA_EXHAUSTED.into(),
+            message,
+            status: 429,
+            retryable: true,
+            is_context_length_exceeded: false,
+        },
+        (until_ms - now_ms).div_ceil(1000),
+    )
+}
+
+pub async fn gemini_pool_reset_after_release(
+    engine: &SchedulerEngine,
+    mut req: scheduler_proto::AcquireRequest,
+) -> Option<u64> {
+    req.no_queue = true;
+    req.max_wait_ms = Some(0);
+    let result = Box::pin(engine.explain(req)).await.ok()?;
+    if result.error_code != Some(scheduler_proto::ErrorCode::PoolExhausted) {
+        return None;
+    }
+    engine.gemini_pool_model_reset(&result.explain.model, &result.explain)
+}
+
+pub fn gemini_pool_reset_ms(
+    engine: &SchedulerEngine,
+    model: &str,
+    err: &scheduler_proto::ScheduleError,
+) -> Option<u64> {
+    let scheduler_proto::ScheduleError::PoolExhausted { explain, .. } = err else {
+        return None;
+    };
+    engine.gemini_pool_model_reset(model, explain)
+}
+
+fn google_quota_reset_delay(lower: &str) -> Option<u64> {
+    let (_, rest) = lower.split_once("your quota will reset after ")?;
+    let token = rest
+        .trim_start()
+        .split([' ', '\t', '\n', '\r', '"', '\\', ',', ')'])
+        .next()?;
+    let ms = parse_go_duration_ms(token.strip_suffix('.').unwrap_or(token))?;
+    Some(ms.div_ceil(1000).min(GOOGLE_MAX_RETRY_SEC))
+}
+
+fn gemini_model_quota_delay(raw: &str, lower: &str, now_ms: u64) -> Option<u64> {
+    let named = lower.contains("exhausted your capacity on this model");
+    if !named && !lower.contains("quota_exhausted") {
+        return None;
+    }
+    if let Ok(body) = serde_json::from_str::<serde_json::Value>(raw) {
+        let err = &body["error"];
+        let scoped = [err, &body, &err["upstream_error"], &body["upstream_error"]]
+            .iter()
+            .flat_map(|source| source["details"].as_array().into_iter().flatten())
+            .any(|detail| {
+                detail["reason"] == "QUOTA_EXHAUSTED"
+                    && detail["metadata"]["model"]
+                        .as_str()
+                        .is_some_and(|m| !m.is_empty())
+            });
+        if (named || scoped)
+            && let Some(at) = gemini_test_quota_reset_ms(&body, now_ms)
+        {
+            return Some(
+                at.saturating_sub(now_ms)
+                    .div_ceil(1000)
+                    .clamp(1, GOOGLE_MAX_RETRY_SEC),
+            );
+        }
+    }
+    if !named {
+        return None;
+    }
+    google_quota_reset_delay(lower)
+}
+
 pub fn parse_google_retry_after_sec(text: &str) -> Option<u64> {
     if text.is_empty() {
         return None;
     }
-    const MAX_RETRY_SEC: u64 = 30 * 86_400;
+    const MAX_RETRY_SEC: u64 = GOOGLE_MAX_RETRY_SEC;
     let lower = text.to_ascii_lowercase();
+    if let Some(delay) = google_quota_reset_delay(&lower) {
+        return Some(delay);
+    }
 
     for marker in [
         "retry-after-ms=",
@@ -2565,6 +2660,19 @@ pub(crate) fn classify_gemini_provider_response(
             && (is_gemini_account_quota_exhausted_text(&text_lower)
                 || is_gemini_capacity_or_rate_limit_text(&text_lower)))
     {
+        if code == 429
+            && let Some(delay) = gemini_model_quota_delay(raw, &text_lower, now_ms)
+        {
+            return UpstreamHttpClassification {
+                error_class: ErrorClass::QuotaExhausted,
+                retryable: true,
+                reason: CompactString::const_new(
+                    scheduler_core::health::GEMINI_MODEL_QUOTA_EXHAUSTED,
+                ),
+                retry_after_sec: Some(delay),
+                ..Default::default()
+            };
+        }
         let account_exhausted = is_gemini_account_quota_exhausted_text(&text_lower);
         return UpstreamHttpClassification {
             error_class: if account_exhausted {
@@ -3212,6 +3320,74 @@ mod tests {
                 "{rejected_window}"
             );
         }
+    }
+
+    #[test]
+    fn gemini_model_quota_reset_is_distinct_from_transient_rate_limits() {
+        for (delay, seconds) in [
+            ("3h55m24s", 14124),
+            ("55h37m48s", 200268),
+            ("45s", 45),
+            ("1m0.1s", 61),
+            ("1d2h3m4.5s", 93785),
+            ("90d", 30 * 86400),
+        ] {
+            let text = format!(
+                "You have exhausted your capacity on this model. Your quota will reset after {delay}."
+            );
+            assert_eq!(parse_google_retry_after_sec(&text), Some(seconds), "{text}");
+            let class = classify_gemini_upstream_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                &HeaderMap::new(),
+                Some(&text),
+                1000,
+            );
+            assert_eq!(class.error_class, ErrorClass::QuotaExhausted);
+            assert_eq!(class.retry_after_sec, Some(seconds));
+            assert!(class.retryable && !class.retry_same_account);
+            assert!(!gateway_risk::pre_dispatch::is_gemini_ban_eligible_429(
+                429,
+                Some(&class.reason),
+                &text,
+            ));
+        }
+        for bad in ["", "-1s", "3h55bad", "0s", "1h.5oops"] {
+            assert_eq!(
+                parse_google_retry_after_sec(&format!("Your quota will reset after {bad}.")),
+                None
+            );
+        }
+        let transient = classify_gemini_upstream_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &HeaderMap::new(),
+            Some(r#"{"error":"rate_limit_exceeded","retryDelay":"2s"}"#),
+            1000,
+        );
+        assert_eq!(transient.error_class, ErrorClass::RateLimit429);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::RETRY_AFTER,
+            http::HeaderValue::from_static("5"),
+        );
+        let scoped = classify_gemini_upstream_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &headers,
+            Some(
+                r#"{"error":{"details":[{"reason":"QUOTA_EXHAUSTED","metadata":{"model":"gemini-nano-banana-3","quotaResetDelay":"1d0.5s"}}]}}"#,
+            ),
+            1000,
+        );
+        assert_eq!(scoped.error_class, ErrorClass::QuotaExhausted);
+        assert_eq!(scoped.retry_after_sec, Some(86401));
+        let unscoped = classify_gemini_upstream_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &headers,
+            Some(
+                r#"{"error":{"details":[{"reason":"QUOTA_EXHAUSTED","metadata":{"quotaResetDelay":"1d"}}]}}"#,
+            ),
+            1000,
+        );
+        assert_eq!(unscoped.error_class, ErrorClass::RateLimit429);
     }
 
     #[test]
