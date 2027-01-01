@@ -713,6 +713,12 @@ attempts：每次选中的 VM/账号、错误域、cooldown、提交边界、终
 以上是网关观测的流式时序，不是上游模型内部逐 token 的计算时间。迁移 043 之前的记录没有实测输出窗口；同一接收批次内完成、未收到生成内容/进度或流未正常终结时，速率不可测，页面不显示估算 tok/s。详情「总令牌数」=`inputTokens + outputTokens + cacheReadInputTokens + (cacheCreationInputTokens ?? 0)`，输入为不含缓存的互斥口径。OpenAI `reasoning_tokens` 已在 output 内，不能再累加。升级需同时更新 Node / web 和重新构建的 API 内核（SSE flush），无需更新 native CLI payload；历史写入 0 不自动改写为未知。
 
 
+### 分组池推理速度
+
+`POST /api/panel/pools` 和 `PATCH /api/panel/pools/:id` 接受字符串字段 `service_tier_policy`。新建时省略该字段默认 `follow_client`，修改时省略会保留原来的有效策略。只有 OpenAI 分组池可选 `force_fast` 和 `force_standard`。传入其他值、数组或 `null` 时返回 400 `invalid_service_tier_policy`。其他平台强制指定速度时返回 400 `pool_service_tier_unsupported_provider`。
+
+恢复备份时，旧备份可以缺少这一列。包含非法策略的备份会被拒绝。若数据库已有非法值，读取时按 `follow_client` 处理。
+
 ### 账号池
 
 | 方法 | 路径 |

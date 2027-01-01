@@ -94,6 +94,16 @@ async fn migration_guard_separates_blue_green_from_downtime_on_live_postgres() {
     };
     let pg = Fixture::open(base_url).await;
 
+    let name = "074_pool_service_tier_policy.sql";
+    let (code, verdict) = pg.guard(
+        name,
+        include_str!("../../../../migrations/074_pool_service_tier_policy.sql"),
+        "0",
+    );
+    assert_eq!(verdict["additive"], true, "{verdict}");
+    assert_eq!(code, 0, "{verdict}");
+    assert_eq!(verdict["files"][0]["name"], name, "{verdict}");
+
     let additive = "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS note TEXT NOT NULL DEFAULT '';\n\
                     CREATE INDEX idx_guard_note ON api_keys (note);\n";
     let (code, verdict) = pg.guard("900_add.sql", additive, "50");
