@@ -14,6 +14,9 @@ import {
 import {
   previewCodexAccounts,
   removeLeftovers,
+  regenerateCodexLinks,
+  resetCodexProxy,
+  forgetUnknownCodexRow,
   retryRow,
   retryRowWithFile,
   setRowProxyChoice,
@@ -371,6 +374,82 @@ describe('Codex 批量上号', () => {
     expect(panel.slotProxy.get(rows()[0].vmId!)).toBe('px-2')
   })
 
+  it('全部重发仅核对无可用地址的待登录行，单行换绑不影响其他行', async () => {
+    const panel = fakePanel()
+    await startOauthBatch(client, ['px-1', 'px-1', 'px-1', 'px-1', 'px-1'])
+    await settled()
+    const [kept, expired, missing, rebound, failed] = rows()
+    useCodexBatch.setState({
+      rows: [
+        kept,
+        { ...expired, link: { ...expired.link!, expiresAt: Date.now() - 1 } },
+        { ...missing, link: undefined },
+        { ...rebound, link: undefined },
+        { ...failed, status: 'failed', link: undefined },
+      ],
+    })
+    panel.slotProxy.set(rebound.vmId!, 'px-2')
+    expect(
+      submitCallbacks(client, callback(expired.vmId!, 'late'))
+    ).toHaveLength(1)
+    await Promise.all([
+      regenerateCodexLinks(client),
+      regenerateCodexLinks(client),
+    ])
+    expect(
+      panel.calls.filter((c) => c.path.endsWith('/generate-auth-url'))
+    ).toHaveLength(7)
+    expect(panel.calls.some((c) => c.path.endsWith('/exchange-code'))).toBe(
+      false
+    )
+    expect(rows().map((r) => r.status)).toEqual([
+      'waiting',
+      'waiting',
+      'waiting',
+      'failed',
+      'failed',
+    ])
+    expect(rows()[0].link).toEqual(kept.link)
+    expect(panel.state.created).toBe(5)
+  })
+
+  it('单行换代理只清理指定空槽，凭据和其他链接保持，未知结果仅移除记录', async () => {
+    const panel = fakePanel()
+    await startOauthBatch(client, ['px-1', 'px-1', 'px-1'])
+    await settled()
+    const [first, protectedRow, kept] = rows()
+    panel.slots.set(protectedRow.vmId!, 'existing')
+    useCodexBatch.setState({
+      rows: [
+        { ...first, status: 'failed' },
+        { ...protectedRow, status: 'failed' },
+        kept,
+        {
+          ...kept,
+          key: 'unknown',
+          vmId: undefined,
+          status: 'failed',
+          recovery: 'unknown',
+        },
+      ],
+    })
+    await resetCodexProxy(client, first.key)
+    await resetCodexProxy(client, protectedRow.key)
+    forgetUnknownCodexRow('unknown')
+    forgetUnknownCodexRow(kept.key)
+    expect(rows()).toHaveLength(3)
+    expect(rows()[2]).toEqual(kept)
+    expect(rows()[1].credentialed).toBe(true)
+    expect(
+      panel.calls.filter((c) => c.method === 'DELETE').map((c) => c.path)
+    ).toEqual([`/api/panel/vms/${first.vmId}`])
+    expect(rows()[0].vmId).toBeUndefined()
+    setRowProxyChoice(first.key, 'px-2')
+    await retryRow(client, rows()[0])
+    expect(rows()[0].proxyId).toBe('px-2')
+    expect(rows()[2]).toEqual(kept)
+  })
+
   it('换票后换绑不启动，恢复原代理后只开机', async () => {
     const panel = fakePanel()
     panel.state.reboundAfterWrite = 'px-2'
@@ -411,22 +490,146 @@ describe('Codex 批量上号', () => {
     const { vmId, proxyId } = rows()[0]
     expect(rows()[0].proxyLabel).toContain('服务端出口')
     expect([...saved.values()].join('')).not.toMatch(
-      /rt-secret|panel-test|auth_json/
+      /rt-secret|panel-test|auth_json|"url"|"code"|https:|@|\.json/
     )
     vi.resetModules()
     const auth = await import('@/stores/auth-store')
     auth.useAuthStore.setState({ token: 'panel-test', user: 'operator' })
     const refreshed = await import('./codex-batch-store')
+    const { hasPendingBatches } = await import('../auth/pending-batches')
+    expect(hasPendingBatches()).toBe(true)
+    const created = panel.state.created
+    expect(
+      refreshed.submitCallbacks(client, callback(vmId!, 'before-check'))
+    ).toHaveLength(1)
+    await refreshed.reconcileCodexBatch()
+    expect(refreshed.useCodexBatch.getState().rows).toHaveLength(2)
     const restored = () => refreshed.useCodexBatch.getState().rows[0]
     expect(restored()).toMatchObject({ vmId, proxyId, status: 'waiting' })
+    expect(restored().link).toEqual({ ...rows()[0].link, url: '' })
+    expect(restored().message).toContain('粘贴')
+    const fileRow = refreshed.useCodexBatch.getState().rows[1]
+    expect(fileRow.status).toBe('failed')
+    expect(fileRow.auth).toBeUndefined()
+    expect(fileRow.message).toContain('重新选择账号文件')
+    const calls = panel.calls.length
+    await refreshed.retryRow(client, fileRow)
+    expect(panel.calls).toHaveLength(calls)
+    expect(
+      panel.calls.filter((c) => c.path.endsWith('/generate-auth-url'))
+    ).toHaveLength(1)
+    expect(panel.state.created).toBe(created)
     expect(
       refreshed.submitCallbacks(client, callback(vmId!, 'after-refresh'))
     ).toEqual([])
     await vi.waitFor(() => expect(restored().status).toBe('done'))
     expect(panel.slotProxy.get(vmId!)).toBe(proxyId)
+    expect(hasPendingBatches()).toBe(false)
+    refreshed.useCodexBatch.setState({ rows: [restored()] })
+    expect(hasPendingBatches()).toBe(false)
     expect([...saved.values()].join('')).not.toContain('after-refresh')
+    vi.resetModules()
+    const completedAuth = await import('@/stores/auth-store')
+    completedAuth.useAuthStore.setState({
+      token: 'panel-test',
+      user: 'operator',
+    })
+    expect((await import('../auth/pending-batches')).hasPendingBatches()).toBe(
+      false
+    )
     auth.useAuthStore.setState({ token: '', user: '' })
     expect(saved.size).toBe(0)
+    useAuthStore.setState({ token: '', user: '' })
+    vi.unstubAllGlobals()
+  })
+
+  it('本批语言与区域只随新建请求发送，失败重试不重复建槽', async () => {
+    const panel = fakePanel()
+    await startOauthBatch(client, ['px-1'], {
+      locale: 'ja_JP.UTF-8',
+      region: 'ap-east',
+    })
+    await settled()
+    expect(rows()[0].spec).toEqual({ locale: 'ja_JP.UTF-8', region: 'ap-east' })
+    await retryRow(client, rows()[0])
+    const requests = panel.calls.filter((c) => c.path.endsWith('/vms/create'))
+    expect(requests).toHaveLength(1)
+    expect(requests[0].body).toMatchObject({
+      locale: 'ja_JP.UTF-8',
+      region: 'ap-east',
+      proxy_id: 'px-1',
+    })
+    expect(panel.calls.some((c) => c.path.includes('routing'))).toBe(false)
+  })
+
+  it('刷新先核对已上线、待开机、换绑和建槽结果不明的行，隔离用户', async () => {
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} })
+    const saved = new Map<string, string>()
+    vi.stubGlobal('sessionStorage', {
+      getItem: (k: string) => saved.get(k) ?? null,
+      setItem: (k: string, v: string) => saved.set(k, v),
+      removeItem: (k: string) => saved.delete(k),
+    })
+    useAuthStore.setState({ token: 'sample', user: 'operator' })
+    const panel = fakePanel()
+    await startOauthBatch(client, ['px-1', 'px-2', 'px-2'])
+    await settled()
+    const [first, second, third] = rows()
+    useCodexBatch.setState({
+      rows: [
+        { ...first, status: 'done' },
+        { ...second, status: 'running' },
+        third,
+        {
+          ...third,
+          key: 'new',
+          status: 'running',
+          vmId: undefined,
+          message: '建槽',
+          creating: true,
+          link: undefined,
+        },
+      ],
+    })
+    vi.resetModules()
+    const auth = await import('@/stores/auth-store')
+    auth.useAuthStore.setState({ token: 'sample', user: 'operator' })
+    const store = await import('./codex-batch-store')
+    const { hasPendingBatches } = await import('../auth/pending-batches')
+    expect(hasPendingBatches()).toBe(true)
+    const requests: string[] = []
+    vi.mocked(api).mockImplementation(async (path) => {
+      requests.push(path)
+      const id = path.split('/')[4].split('?')[0]
+      return {
+        vm: {
+          id,
+          proxy_id: id === third.vmId ? 'another' : panel.slotProxy.get(id),
+          has_token: true,
+          status: id === first.vmId ? 'running' : 'stopped',
+        },
+      }
+    })
+    await store.reconcileCodexBatch()
+    const restored = store.useCodexBatch.getState().rows
+    expect(restored.map((r) => r.status)).toEqual([
+      'done',
+      'failed',
+      'failed',
+      'failed',
+    ])
+    expect(restored[1].credentialed).toBe(true)
+    expect(restored[2].message).toContain('代理不一致')
+    await store.retryRow(client, restored[3])
+    expect(requests).toHaveLength(3)
+    expect(requests.every((path) => path.endsWith('?refresh=1'))).toBe(true)
+    expect(hasPendingBatches()).toBe(false)
+    vi.resetModules()
+    const other = await import('@/stores/auth-store')
+    other.useAuthStore.setState({ token: 'other', user: 'reader' })
+    expect(
+      (await import('./codex-batch-store')).useCodexBatch.getState().rows
+    ).toEqual([])
     useAuthStore.setState({ token: '', user: '' })
     vi.unstubAllGlobals()
   })
