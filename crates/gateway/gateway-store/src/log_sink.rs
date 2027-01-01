@@ -3008,15 +3008,21 @@ mod tests {
         .unwrap();
         assert!(stats.timed_out);
         assert_eq!(stats.unconfirmed, 4);
-        let blocked: bool = lock
-            .query_one(
-                "SELECT EXISTS (SELECT FROM pg_locks WHERE relation = 'usage_logs'::regclass AND NOT granted)",
-                &[],
-            )
-            .await
-            .unwrap()
-            .get(0);
-        assert!(blocked, "the batch must have reached the locked table");
+        // The writer goes on after the flush has given up.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let blocked = "SELECT EXISTS (SELECT FROM pg_locks
+                            WHERE relation = 'usage_logs'::regclass AND NOT granted)";
+            while !lock
+                .query_one(blocked, &[])
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the batch must have reached the locked table");
         lock.commit().await.unwrap();
 
         let recovered = sink.flush_pending(Duration::from_secs(5)).await.unwrap();
@@ -3031,20 +3037,19 @@ mod tests {
             .await
             .unwrap()
             .get(0);
+        // Not `xact_start`. An idle backend briefly opens a transaction of its own to catch up with
+        // the tables other tests create and drop.
         let row = admin
             .query_one(
                 "SELECT count(*), sum(duration_ms)::bigint, (SELECT count(*) FROM reuse_probe),
-                        (SELECT xact_start IS NULL FROM pg_stat_activity WHERE pid = $1)
+                        (SELECT state FROM pg_stat_activity WHERE pid = $1)
                  FROM usage_logs",
                 &[&pid],
             )
             .await
             .unwrap();
         assert_eq!(row.get::<_, i64>(2), 1, "pooled write left uncommitted");
-        assert!(
-            row.get::<_, bool>(3),
-            "pooled connection still in transaction"
-        );
+        assert_eq!(row.get::<_, &str>(3), "idle", "pooled connection");
         assert_eq!(row.get::<_, i64>(0), 3);
         assert_eq!(row.get::<_, i64>(1), 7);
         assert_eq!(sink.stats().flushed_usage, 3);
