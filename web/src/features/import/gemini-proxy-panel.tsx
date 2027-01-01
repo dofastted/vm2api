@@ -19,6 +19,7 @@ import {
   geminiProxyAddress,
   geminiProxyOptions,
   geminiResource,
+  rebindGeminiProxy,
   type GeminiSeats,
   geminiSeatsFullText,
   isGeminiProxy,
@@ -49,7 +50,7 @@ export function GeminiProxyPanel({
   const boundId = environment.proxy_id
   const envOwnerId = environment.owner_user_id ?? null
   const bound = pool.find((proxy) => proxy.id === boundId)
-  const { choices, actions, options, full } = geminiProxySelection(
+  const { choices, actions, options, fullLimit } = geminiProxySelection(
     pool,
     seats,
     {
@@ -75,11 +76,7 @@ export function GeminiProxyPanel({
       client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY }),
   })
   const rebind = useGeminiMutation({
-    mutationFn: (proxyId: string) =>
-      api<GeminiEnvironment>(`${resource}/proxy`, {
-        method: 'PUT',
-        body: JSON.stringify({ proxy_id: proxyId }),
-      }),
+    mutationFn: (proxyId: string) => rebindGeminiProxy(environment.id, proxyId),
     onSuccess: async (updated) => {
       await syncGeminiEnvironment(client, updated)
       setSelection(PROXY_RANDOM)
@@ -196,9 +193,10 @@ export function GeminiProxyPanel({
             </p>
           ) : !options.length ? (
             <p className='text-sm text-muted-foreground'>
-              {seats && full
-                ? geminiSeatsFullText(seats.limit)
-                : '没有其他符合条件的 SOCKS5 / HTTP 代理（支持 IPv4 或域名，不支持 IPv6 / HTTPS）。'}
+              {fullLimit
+                ? geminiSeatsFullText(fullLimit)
+                : choices.find((p) => p.id !== boundId)?.reason ||
+                  '没有其他符合条件的 SOCKS5 / HTTP 代理（支持 IPv4 或域名，不支持 IPv6 / HTTPS）。'}
             </p>
           ) : null}
           <Button

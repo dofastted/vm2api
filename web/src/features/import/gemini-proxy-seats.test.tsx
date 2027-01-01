@@ -27,8 +27,9 @@ import {
 import { ProxySelect } from '@/features/proxies/proxy-select'
 import { GeminiEnvironments } from './gemini-environments'
 import {
+  ensureGeminiOAuthImport,
   geminiBatchProxyIds,
-  geminiProxyHasSeat,
+  geminiProxyReason,
   geminiSeats,
   geminiSeatsOf,
   type GeminiProxy,
@@ -119,18 +120,191 @@ vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children: ReactNode }) => <a>{children}</a>,
 }))
 
-function row(id: string): GeminiProxy {
+function row(id: string) {
   return {
     id,
     label: id,
     enabled: true,
     status: 'ok',
     kind: 'socks5',
-    address_family: 4,
-  }
+    address_family: 4 as const,
+  } satisfies GeminiProxy
 }
 
 const env = (id: string, proxy_id: string) => ({ id, name: id, proxy_id })
+
+function geminiProxyHasSeat(
+  id: string,
+  seats: ReturnType<typeof geminiSeats>,
+  envId?: string
+) {
+  return !geminiProxyReason(row(id), { seats, envId })
+}
+
+const allowed = { selectable: true, reason: null }
+const denied = (reason: string) => ({ selectable: false, reason })
+const reported = {
+  ...row('shared'),
+  seats: { claude_codex: { used: 4, limit: 5 }, gemini: { used: 1, limit: 3 } },
+  eligibility: {
+    claude: allowed,
+    codex: denied('代理探测失败'),
+    gemini: allowed,
+  },
+}
+
+test.each([null, { id: 'env', proxyId: 'previous' }])(
+  'stops Gemini before updating a draft on a binding mismatch (%j)',
+  async (draft) => {
+    const onDraft = vi.fn()
+    vi.mocked(api).mockResolvedValueOnce({ id: 'env', proxy_id: 'changed' })
+    await expect(
+      ensureGeminiOAuthImport({
+        client: client([reported], []),
+        proxy: reported,
+        draft,
+        onDraft,
+      })
+    ).rejects.toThrow('代理不一致')
+    expect(onDraft).not.toHaveBeenCalled()
+  }
+)
+
+test('panel seats override hidden VM ids and eligibility follows the selected platform', () => {
+  const proxy = { ...reported, bound_vm_ids: [], status: 'fail' }
+  const claude = vmProxySelection([proxy], 9, { platform: 'claude' })
+  expect(claude.choices[0]).toMatchObject({ remaining: 1, reason: undefined })
+  expect(resolveAccountProxy('shared', claude.options)).toBe('shared')
+  expect(randomProxyIds(claude.options, 1)).toEqual([null])
+  const codex = vmProxySelection([proxy], 9, { platform: 'codex' })
+  expect(codex.choices[0].reason).toBe('代理探测失败')
+  expect(codex.options).toEqual([])
+  const legacy = vmProxySelection([row('old')], 2, { platform: 'codex' })
+  expect(legacy.choices[0].remaining).toBe(2)
+  expect(resolveAccountProxy(PROXY_RANDOM, legacy.options)).toBe('old')
+  const off = {
+    ...proxy,
+    enabled: false,
+    last_error: 'timeout',
+    eligibility: { ...proxy.eligibility, claude: denied('代理已停用') },
+  }
+  expect(orderedProxies(vmProxySelection([off], 5).choices)[0]).toMatchObject({
+    status: '已停用',
+    reason: '代理已停用',
+  })
+})
+
+test('panel seats preserve current, local and reserved choices without enabling random direct', () => {
+  const full = {
+    ...reported,
+    seats: { ...reported.seats, claude_codex: { used: 5, limit: 5 } },
+    eligibility: { ...reported.eligibility, claude: denied('代理名额已满') },
+    bound_vm_ids: ['mine'],
+  }
+  const local = {
+    ...reported,
+    id: 'px-local',
+    kind: 'local',
+    eligibility: full.eligibility,
+  }
+  const privateRow = { ...reported, id: 'other', owner_user_id: 'another' }
+  const reserved = { ...reported, id: 'reserved' }
+  const { options, choices, actions } = vmProxySelection(
+    [full, local, privateRow, reserved],
+    2,
+    {
+      platform: 'claude',
+      vmId: 'mine',
+      nodeId: null,
+      dedicated: new Set(['reserved']),
+    }
+  )
+  expect(choices[0]).toMatchObject({ remaining: 0, reason: undefined })
+  expect(choices.map((r) => r.id)).toEqual(['shared', 'reserved'])
+  expect(actions[1].label).toContain('余 1')
+  expect(resolveAccountProxy('px-local', options)).toBe('px-local')
+  expect(randomProxyIds(options, 1)).toEqual([null])
+  expect(
+    vmProxySelection([full], 2, { excludeId: 'shared' }).choices[0].reason
+  ).toBe('当前使用')
+})
+
+test('panel Gemini seats take precedence in the menu and batch, including without legacy inventory', () => {
+  const taken = [env('legacy', 'shared')]
+  const html = renderCreateForm(client([reported], taken))
+  expect(option(html, 'shared', false)).toContain('还能绑 2 个')
+  const selection = geminiProxySelection([reported], geminiSeats(1, taken))
+  expect(randomProxyIds(selection.options, 3)).toEqual([
+    'shared',
+    'shared',
+    null,
+  ])
+  expect(geminiBatchProxyIds('shared', [reported], 3, null)).toEqual([
+    'shared',
+    'shared',
+    null,
+  ])
+  const held = {
+    ...reported,
+    seats: { ...reported.seats, gemini: { used: 3, limit: 3 } },
+    eligibility: { ...reported.eligibility, gemini: denied('代理名额已满') },
+  }
+  expect(
+    geminiProxySelection([held], geminiSeats(1, taken), { envId: 'legacy' })
+      .openExits
+  ).toEqual([held])
+  expect(
+    geminiProxySelection([held], null, { boundId: 'shared' }).choices[0].reason
+  ).toBe('当前使用')
+})
+
+test('panel unknown Gemini usage keeps the server reason and never borrows legacy capacity', () => {
+  const reason = 'Gemini 宿主清单不可用，请稍后重试'
+  const unknown = {
+    ...reported,
+    seats: { ...reported.seats, gemini: { used: null, limit: 5 } },
+    eligibility: { ...reported.eligibility, gemini: denied(reason) },
+  }
+  const blocked = {
+    ...reported,
+    id: 'subnet',
+    label: 'subnet',
+    eligibility: {
+      ...reported.eligibility,
+      gemini: denied('Gemini 同一 /24 网段已有占用'),
+    },
+  }
+  const html = renderCreateForm(client([unknown, blocked], []))
+  const disabled = option(html, 'shared', true)
+  expect(disabled).toContain('名额未知')
+  expect(disabled).toContain(reason)
+  expect(disabled).not.toContain('余 0 个')
+  expect(quickSelectProxyIds([unknown], 'idle', geminiSeats(5, []))).toEqual([])
+  expect(option(html, 'subnet', true)).toContain('Gemini 同一 /24 网段已有占用')
+  expect(option(html, '随机代理', true)).toContain('不会直连')
+  expect(
+    geminiProxySelection([unknown, blocked], geminiSeats(5, [])).options
+  ).toEqual([])
+  expect(
+    geminiBatchProxyIds('shared', [unknown, blocked], 2, geminiSeats(5, []))
+  ).toEqual([null, null])
+})
+
+test('unavailable inventory is not reported as a full pool alongside another full proxy', () => {
+  const full = {
+    ...reported,
+    seats: { ...reported.seats, gemini: { used: 3, limit: 3 } },
+    eligibility: { ...reported.eligibility, gemini: denied('代理名额已满') },
+  }
+  const unknown = {
+    ...row('unknown'),
+    seats: { ...reported.seats, gemini: { used: null, limit: 3 } },
+    eligibility: { ...reported.eligibility, gemini: denied('清单不可用') },
+  }
+  const html = renderCreateForm(client([full, unknown], [], 3))
+  expect(html).not.toContain('Gemini 环境名额都已占用')
+  expect(html).toContain('名额未知')
+})
 
 test('Gemini shows unavailable reasons without exposing local or foreign exits', () => {
   const dual = {
@@ -271,7 +445,7 @@ test('seats count the environments on each row; the one already there keeps its 
   expect(geminiProxyHasSeat('px-full', seats, 'gemini-b')).toBe(false)
   expect(geminiProxyHasSeat('px-full', seats, 'gemini-a')).toBe(true)
   expect(geminiProxyHasSeat('px-free', seats)).toBe(true)
-  expect(geminiSeatsOf('px-full', seats!)).toEqual({
+  expect(geminiSeatsOf(row('px-full'), seats)).toEqual({
     ids: ['gemini-a'],
     used: 1,
     limit: 1,

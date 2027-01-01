@@ -4,6 +4,7 @@ import type { ProxyPoolRow } from '@/types/panel-proxy'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { geminiSeats } from '@/features/import/gemini-operations'
+import { isProxyIdleExternal } from './proxy-batch-model'
 import {
   geminiNotConfigured,
   proxyMatchesAccount,
@@ -13,7 +14,8 @@ import {
 } from './proxy-gemini-seats'
 import { createProxyHover } from './proxy-hover'
 import { ProxyList } from './proxy-list'
-import type { ProxyFilter } from './proxy-sort'
+import { regionGroups } from './proxy-region'
+import { type ProxyFilter, proxyInFilter } from './proxy-sort'
 
 vi.mock('./proxy-hover', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./proxy-hover')>()
@@ -81,12 +83,15 @@ const seats = geminiSeats(1, [
 
 const noop = () => undefined
 
-function render(gemini?: Parameters<typeof ProxyList>[0]['gemini']) {
+function render(
+  gemini?: Parameters<typeof ProxyList>[0]['gemini'],
+  list = rows
+) {
   return renderToStaticMarkup(
     <QueryClientProvider client={new QueryClient()}>
       <ProxyList
-        all={rows}
-        rows={rows}
+        all={list}
+        rows={list}
         vms={[]}
         vmById={new Map()}
         ownerOf={new Map()}
@@ -125,6 +130,44 @@ function render(gemini?: Parameters<typeof ProxyList>[0]['gemini']) {
 }
 
 describe('two independent allowances in one proxy list', () => {
+  it('uses panel counts for hidden bindings, regional totals and filters', () => {
+    const deny = { selectable: false, reason: '代理名额已满' }
+    const proxy = {
+      ...rows[2],
+      seats: {
+        claude_codex: { used: 4, limit: 4 },
+        gemini: { used: null, limit: 4 },
+      },
+      eligibility: {
+        claude: deny,
+        codex: deny,
+        gemini: { selectable: false, reason: '清单不可用' },
+      },
+    }
+    expect(proxyInFilter(proxy, 'full', 5)).toBe(true)
+    expect(proxyInGeminiFilter(proxy, 'open', seats)).toBe(false)
+    expect(proxyInGeminiFilter(proxy, 'full', seats)).toBe(false)
+    expect(regionGroups([proxy], 5, () => true)[0].free).toBe(0)
+    const html = render(seats, [proxy])
+    expect(html).toContain('Claude 和 Codex 共用 4 / 4')
+    expect(html).toContain('名额未知')
+    expect(html).toContain('清单不可用')
+    expect(
+      isProxyIdleExternal(
+        { ...proxy, seats: { ...proxy.seats, gemini: { used: 0, limit: 4 } } },
+        seats
+      )
+    ).toBe(false)
+    const occupied = {
+      ...proxy,
+      address_family: 6 as const,
+      seats: {
+        claude_codex: { used: 0, limit: 4 },
+        gemini: { used: 1, limit: 4 },
+      },
+    }
+    expect(isProxyIdleExternal(occupied, seats)).toBe(false)
+  })
   it('requires explicit installation state before treating Gemini as not configured', () => {
     expect(geminiNotConfigured()).toBe(false)
     const unavailable = { available: false }

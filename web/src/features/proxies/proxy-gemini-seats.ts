@@ -1,3 +1,4 @@
+import type { ProxyPoolRow } from '@/types/panel-proxy'
 import type { VmProxySnap } from '@/types/panel-vm'
 import {
   type GeminiSeats,
@@ -7,8 +8,8 @@ import {
 } from '@/features/import/gemini-operations'
 import {
   type ProxyFilter,
-  proxyBindable,
   proxyHealthKey,
+  proxyIsInvalid,
   proxyIsLocal,
   proxyMatchesQuery,
 } from './proxy-sort'
@@ -51,6 +52,13 @@ export function proxyTakesGemini(prx: VmProxySnap): boolean {
   )
 }
 
+export function canBindGemini(prx: ProxyPoolRow) {
+  return (
+    prx.eligibility?.gemini?.selectable ??
+    (proxyTakesGemini(prx) && !proxyIsInvalid(prx))
+  )
+}
+
 export function geminiNotConfigured(status?: {
   available: boolean
   host_installed?: boolean | null
@@ -70,20 +78,14 @@ export function geminiNotConfigured(status?: {
 }
 
 export function proxyInGeminiFilter(
-  prx: VmProxySnap,
+  prx: ProxyPoolRow,
   filter: ProxyFilter,
   seats: GeminiSeats
 ): boolean {
   if (filter === 'all') return true
-  const { used, limit } = geminiSeatsOf(prx.id || '', seats)
-  if (filter === 'open')
-    return (
-      proxyTakesGemini(prx) &&
-      proxyBindable(prx) &&
-      prx.status !== 'fail' &&
-      used < limit
-    )
-  if (filter === 'full') return used >= limit
+  const usage = geminiSeatsOf(prx, seats)
+  if (filter === 'open') return !!usage?.free && canBindGemini(prx)
+  if (filter === 'full') return usage?.free === 0
   return proxyHealthKey(prx) === filter
 }
 

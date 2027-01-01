@@ -1,12 +1,7 @@
 import type { VmProxySnap } from '@/types/panel-vm'
-import type { GeminiSeats } from '../import/gemini-operations'
-import { proxyInGeminiFilter } from './proxy-gemini-seats'
-import {
-  proxyBindLimit,
-  proxyBindable,
-  proxyBoundIds,
-  proxyIsLocal,
-} from './proxy-sort'
+import { type GeminiSeats, geminiSeatsOf } from '../import/gemini-operations'
+import { canBindGemini } from './proxy-gemini-seats'
+import { vmFreeSeats, proxyIsLocal } from './proxy-sort'
 
 export const REGION_LOCAL = 'local'
 export const REGION_NONE = 'none'
@@ -76,11 +71,6 @@ export type RegionGroup = RegionTally & {
   cities: RegionCity[]
 }
 
-function freeSeats(prx: VmProxySnap, poolLimit: number): number {
-  if (!proxyBindable(prx)) return 0
-  return Math.max(0, proxyBindLimit(prx, poolLimit) - proxyBoundIds(prx).length)
-}
-
 export function regionGroups(
   list: VmProxySnap[],
   poolLimit: number,
@@ -114,10 +104,10 @@ export function regionGroups(
     }
     if (!matches(prx)) continue
     const free = gemini
-      ? proxyInGeminiFilter(prx, 'open', gemini)
-        ? gemini.limit - (gemini.use.get(prx.id || '')?.length ?? 0)
+      ? canBindGemini(prx)
+        ? (geminiSeatsOf(prx, gemini)?.free ?? 0)
         : 0
-      : freeSeats(prx, poolLimit)
+      : vmFreeSeats(prx, poolLimit)
     g.count += 1
     g.free += free
     if (c) {

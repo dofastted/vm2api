@@ -25,6 +25,7 @@ import {
 } from 'lucide-react'
 import { fmtAgo } from '@/lib/format'
 import { cn } from '@/lib/utils'
+import { isCodexVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
@@ -44,7 +45,11 @@ import { geminiSeatsOf, type GeminiSeats } from '../import/gemini-operations'
 import { anthropicBadgeView } from './proxy-anthropic'
 import { codexIds } from './proxy-batch-model'
 import { ProxyBindPicker } from './proxy-bind-picker'
-import { geminiReferences, proxyTakesGemini } from './proxy-gemini-seats'
+import {
+  canBindGemini,
+  geminiReferences,
+  proxyTakesGemini,
+} from './proxy-gemini-seats'
 import { type ProxyHover, useProxyHovered } from './proxy-hover'
 import { proxySchemeText } from './proxy-scheme'
 import {
@@ -52,13 +57,14 @@ import {
   localProxyExitText,
   localProxyFitsNode,
   localProxyProbeText,
-  proxyBindLimit,
   proxyBindable,
   proxyBoundIds,
   proxyHealthKey,
   proxyHostText,
   proxyIsInvalid,
   proxyIsLocal,
+  vmSeatsOf,
+  vmUsedSeats,
 } from './proxy-sort'
 import {
   proxyFieldClass,
@@ -67,6 +73,13 @@ import {
   proxyStatusTone,
 } from './proxy-tone'
 import { VM_DRAG_TYPE, VmChip } from './vm-chip'
+
+function canBindSlot(proxy: ProxyPoolRow, vm: Vm) {
+  return (
+    localProxyFitsNode(proxy, vm.node_id ?? null) &&
+    proxyBindable(proxy, isCodexVm(vm) ? 'codex' : 'claude')
+  )
+}
 
 export type ProxyRowActions = {
   onProbe?: (id: string) => void
@@ -182,22 +195,25 @@ export const ProxyRow = memo(function ProxyRow({
   const ids = proxyBoundIds(proxy)
   const codex = proxy.bound_codex_count ?? codexIds(proxy, vmById).size
   const claude = proxy.bound_claude_count ?? Math.max(0, ids.length - codex)
-  const env = gemini && geminiSeatsOf(id, gemini)
-  const limit = proxyBindLimit(proxy, poolLimit)
+  const env = geminiSeatsOf(proxy, gemini)
+  const { used, limit, free: remaining } = vmSeatsOf(proxy, poolLimit)
   const health = proxyHealthKey(proxy)
   const dead = proxyIsInvalid(proxy) && !proxy.blocked_reason
   const local = proxyIsLocal(proxy)
   const bindable = proxyBindable(proxy)
-  const free = Math.max(0, limit - ids.length)
+  const free = remaining ?? 0
+  const dragTarget = vmById.get(dragVm)
+  const vmReason =
+    !local && !bindable ? proxy.eligibility?.claude?.reason : null
+  const geminiReason = local ? null : proxy.eligibility?.gemini?.reason
   const error =
     proxy.last_error && !proxy.blocked_reason ? proxy.last_error : ''
   const accepts =
     !!onBind &&
-    !!dragVm &&
-    bindable &&
+    !!dragTarget &&
+    canBindSlot(proxy, dragTarget) &&
     free > 0 &&
     !ids.includes(dragVm) &&
-    localProxyFitsNode(proxy, vmById.get(dragVm)?.node_id ?? null) &&
     !pending.binding
   const alreadyHere = !!dragVm && ids.includes(dragVm)
   const detailId = `proxy-detail-${id}`
@@ -238,7 +254,7 @@ export const ProxyRow = memo(function ProxyRow({
         setOver(false)
         actions.onVmDragChange('')
         const vmId = e.dataTransfer.getData(VM_DRAG_TYPE)
-        if (!accepts || !vmId || !onBind) return
+        if (!accepts || vmId !== dragVm || !onBind) return
         e.preventDefault()
         onBind(id, vmId)
       }}
@@ -378,23 +394,33 @@ export const ProxyRow = memo(function ProxyRow({
             Claude <b>{claude}</b> · Codex <b>{codex}</b>
           </span>
           <span
-            aria-label={`Claude 和 Codex 共用 ${ids.length} / ${limit}`}
+            aria-label={`Claude 和 Codex 共用 ${used ?? '名额未知'} / ${limit}`}
             className='text-end whitespace-nowrap text-muted-foreground'
           >
-            {ids.length}/{limit} · {bindable ? `余 ${free}` : '不可绑'}
+            {used == null
+              ? '名额未知'
+              : `${used}/${limit} · ${vmReason || (bindable ? `余 ${free}` : '不可绑')}`}
           </span>
           <span>
             Gemini{' '}
-            {env && (proxyTakesGemini(proxy) || env.used > 0) ? (
+            {env?.used != null && (proxyTakesGemini(proxy) || env.used > 0) ? (
               <b>{env.used}</b>
             ) : null}
           </span>
-          <span className='text-end whitespace-nowrap text-muted-foreground'>
-            {!proxyTakesGemini(proxy)
+          <span
+            className='truncate text-end text-muted-foreground'
+            title={geminiReason || undefined}
+          >
+            {local
               ? '不支持'
-              : !env
-                ? '占用未知'
-                : `${env.used}/${env.limit} · ${bindable && proxy.status !== 'fail' ? `余 ${env.free}` : '不可绑'}`}
+              : env?.used === null
+                ? '名额未知'
+                : geminiReason ||
+                  (!proxyTakesGemini(proxy)
+                    ? '不支持'
+                    : !env
+                      ? '占用未知'
+                      : `${env.used}/${env.limit} · ${canBindGemini(proxy) ? `余 ${env.free}` : '不可绑'}`)}
           </span>
         </div>
 
@@ -442,7 +468,7 @@ export const ProxyRow = memo(function ProxyRow({
           ) : onBind && bindable && free > 0 ? (
             <ProxyBindPicker
               compact
-              vms={vms}
+              vms={vms.filter((v) => canBindSlot(proxy, v))}
               boundHere={ids}
               ownerOf={ownerOf}
               free={free}
@@ -451,7 +477,14 @@ export const ProxyRow = memo(function ProxyRow({
             />
           ) : !ids.length ? (
             <span className='truncate text-xs text-muted-foreground'>
-              {!bindable ? (health === 'off' ? '已禁用' : '已失效') : '无空位'}
+              {vmReason ||
+                (used === null
+                  ? '名额未知'
+                  : !bindable
+                    ? health === 'off'
+                      ? '已禁用'
+                      : '已失效'
+                    : '无空位')}
             </span>
           ) : null}
         </div>
@@ -663,7 +696,7 @@ export function ProxyDetail({
   actions,
 }: {
   id: string
-  proxy: VmProxySnap
+  proxy: ProxyPoolRow
   gemini?: GeminiSeats | null
   vms: Vm[]
   vmById: Map<string, Vm>
@@ -678,14 +711,13 @@ export function ProxyDetail({
   actions: ProxyRowActions
 }) {
   const pxId = proxy.id || ''
+  const reason = !local && !bindable ? proxy.eligibility?.claude?.reason : null
   const environments = geminiReferences(pxId, gemini)
   const inactive = new Set(gemini?.inactive.get(pxId))
   const { onBind, onUnbind, onGeo, onAnthropicProbe } = actions
   const geo = proxy.geo
   const anthropic = anthropicBadgeView(proxy)
-  const pickable = local
-    ? vms.filter((vm) => localProxyFitsNode(proxy, vm.node_id ?? null))
-    : vms
+  const pickable = vms.filter((v) => canBindSlot(proxy, v))
   const chip = (vmId: string) => (
     <VmChip
       key={vmId}
@@ -811,11 +843,14 @@ export function ProxyDetail({
               />
             ) : (
               <p className='text-muted-foreground'>
-                {!bindable
-                  ? proxyHealthKey(proxy) === 'off'
-                    ? '已禁用，不接新槽位'
-                    : '已失效，不接新槽位'
-                  : '已满，不接新槽位；把槽位拖到别的代理行可以换绑'}
+                {reason ||
+                  (vmUsedSeats(proxy) === null
+                    ? '名额未知'
+                    : !bindable
+                      ? proxyHealthKey(proxy) === 'off'
+                        ? '已禁用，不接新槽位'
+                        : '已失效，不接新槽位'
+                      : '已满，不接新槽位；把槽位拖到别的代理行可以换绑')}
               </p>
             )}
           </div>

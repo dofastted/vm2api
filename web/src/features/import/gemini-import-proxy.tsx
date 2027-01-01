@@ -125,9 +125,9 @@ export function GeminiImportProxy({
             onSelectProxy(value)
           }}
         />
-        {seats && selection.full ? (
+        {selection.fullLimit ? (
           <p role='status' className='text-xs text-muted-foreground'>
-            {geminiSeatsFullText(seats.limit)}
+            {geminiSeatsFullText(selection.fullLimit)}
           </p>
         ) : null}
       </div>

@@ -65,7 +65,9 @@ function parseSocksHint(text: string): { host: string; port: string } | null {
 export function ImportProxyStep({
   vmId,
   nodeId,
+  platform,
 }: {
+  platform?: 'claude' | 'codex'
   vmId: string
   nodeId?: string | null
 }) {
@@ -87,6 +89,7 @@ export function ImportProxyStep({
   const labelOpts = useLocalProxyLabelOpts(nodeId)
 
   const { choices, actions, options } = vmProxySelection(proxies, poolLimit, {
+    platform,
     vmId,
     nodeId,
     labelOpts,

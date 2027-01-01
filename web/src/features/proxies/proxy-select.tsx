@@ -275,12 +275,19 @@ export function ProxyMenu({
                       <Health status={p.status} />
                     </div>
                   </div>
-                  <span className='shrink-0 text-end text-xs font-medium tabular-nums'>
+                  <span className='max-w-[46%] shrink-0 text-end text-xs font-medium tabular-nums'>
                     {multiple && p.remaining === 0
                       ? '名额已满'
                       : p.reason === p.status
                         ? '不可选'
                         : p.capacity}
+                    {p.reason &&
+                      p.remaining === undefined &&
+                      p.reason !== '名额未知' && (
+                        <span className='block text-muted-foreground'>
+                          名额未知
+                        </span>
+                      )}
                     {p.reason && p.remaining != null && (
                       <span className='block text-muted-foreground'>
                         余 {p.remaining} 个
@@ -402,6 +409,9 @@ export function ProxySelect(props: Props) {
           <span className='flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground'>
             <span>{selected.region}</span>
             <Health status={selected.status} />
+            {chosen?.reason &&
+              chosen.remaining === undefined &&
+              selected.capacity !== '名额未知' && <span>名额未知</span>}
             {selected.status !== selected.capacity && (
               <span>{selected.capacity}</span>
             )}

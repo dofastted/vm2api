@@ -7,9 +7,15 @@ import {
   type QueryClient,
   type UseMutationOptions,
 } from '@tanstack/react-query'
+import type { ProxyBindingInfo } from '@/types/panel-proxy'
 import type { ProxyGeo } from '@/types/panel-vm'
 import { api, isApiError } from '@/lib/api'
 import { untilNextPoll } from '@/lib/query-poll'
+import {
+  bindingReason,
+  seatUsage,
+  verifyProxy,
+} from '@/features/proxies/proxy-binding'
 import { PROXIES_QUERY_KEY } from '@/features/proxies/queries'
 import type { GeminiOAuthImportPayload } from './gemini-account-import'
 import type { GeminiEnvironment, GeminiInventory } from './gemini-environments'
@@ -71,7 +77,7 @@ export function geminiResource(id: string) {
   return `${GEMINI_ROOT}/environments/${encodeURIComponent(id)}`
 }
 
-export type GeminiProxy = {
+export type GeminiProxy = ProxyBindingInfo & {
   id: string
   label?: string | null
   host?: string | null
@@ -103,7 +109,12 @@ const GEMINI_PROXY_KINDS = new Set(['socks5', 'socks5h', 'http'])
 
 export function geminiProxyReason(
   proxy: GeminiProxy,
-  options?: { ownerUserId?: string | null; allowFail?: boolean }
+  options?: {
+    ownerUserId?: string | null
+    allowFail?: boolean
+    seats?: GeminiSeats | null
+    envId?: string | null
+  }
 ) {
   const kind = String(proxy.kind || '')
     .trim()
@@ -114,6 +125,10 @@ export function geminiProxyReason(
     ? !proxyOwner || proxyOwner === targetOwner
     : !proxyOwner
   if (!ownerAllowed || kind === 'local') return 'hidden'
+  const usage = geminiSeatsOf(proxy, options?.seats)
+  const current = options?.envId && usage?.ids.includes(options.envId)
+  if (!current && !options?.allowFail && proxy.eligibility?.gemini)
+    return bindingReason(proxy, 'gemini')
   if (proxy.address_family === 6) return '不支持 IPv6'
   if (!GEMINI_PROXY_KINDS.has(kind)) return '协议不支持'
   if (proxy.blocked_reason) return '出口受限'
@@ -123,6 +138,10 @@ export function geminiProxyReason(
     (!options?.allowFail && proxy.status === 'fail')
   )
     return '不通'
+  if (!current && !options?.allowFail && usage) {
+    if (usage.used === null) return '名额未知'
+    if (!usage.free) return '名额已满'
+  }
 }
 
 export function isGeminiProxy(...args: Parameters<typeof geminiProxyReason>) {
@@ -202,25 +221,15 @@ export function geminiSeats(
   return { limit: cap, use, inactive, names }
 }
 
-export function geminiSeatsOf(proxyId: string, seats: GeminiSeats) {
-  const ids = seats.use.get(proxyId) ?? []
-  return {
-    ids,
-    used: ids.length,
-    limit: seats.limit,
-    free: Math.max(0, seats.limit - ids.length),
-  }
-}
-
-export function geminiProxyHasSeat(
-  proxyId: string,
-  seats: GeminiSeats | null | undefined,
-  envId?: string | null
+export function geminiSeatsOf(
+  proxy: ProxyBindingInfo & { id?: string },
+  seats?: GeminiSeats | null
 ) {
-  if (!seats) return true
-  const holders = seats.use.get(proxyId) ?? []
-  if (envId && holders.includes(envId)) return true
-  return holders.length < seats.limit
+  const reported = proxy.seats?.gemini
+  const ids = seats?.use.get(proxy.id || '') ?? []
+  if (reported) return { ids, ...seatUsage(reported) }
+  if (!seats) return null
+  return { ids, ...seatUsage({ used: ids.length, limit: seats.limit }) }
 }
 
 export function geminiSeatsFullText(limit: number) {
@@ -229,21 +238,25 @@ export function geminiSeatsFullText(limit: number) {
 
 export function geminiBatchProxyIds(
   chosenId: string,
-  rows: readonly { id: string }[],
+  rows: readonly GeminiProxy[],
   count: number,
   seats: GeminiSeats | null | undefined,
   dedicatedIds: readonly string[] = []
 ): (string | null)[] {
-  if (!seats) return Array.from({ length: count }, () => chosenId || null)
   const chosen = rows.find((proxy) => proxy.id === chosenId)
+  if (!chosen || bindingReason(chosen, 'gemini'))
+    return Array.from({ length: count }, () => null)
+  if (!seats && !chosen.seats?.gemini)
+    return Array.from({ length: count }, () => chosenId)
   const others = rows.filter(
     (proxy) => proxy.id !== chosenId && !dedicatedIds.includes(proxy.id)
   )
-  const ordered = chosen ? [chosen, ...others] : others
   const out: (string | null)[] = []
-  for (const proxy of ordered) {
-    const free = geminiSeatsOf(proxy.id, seats).free
-    for (let taken = 0; taken < free && out.length < count; taken += 1) {
+  for (const proxy of [chosen, ...others]) {
+    if (bindingReason(proxy, 'gemini')) continue
+    const usage = geminiSeatsOf(proxy, seats)
+    if (!usage?.free) continue
+    for (let taken = 0; taken < usage.free && out.length < count; taken += 1) {
       out.push(proxy.id)
     }
   }
@@ -301,7 +314,10 @@ export async function syncGeminiEnvironment(
         ),
       }
   )
-  await client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
+  await Promise.all([
+    client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY }),
+    client.invalidateQueries({ queryKey: PROXIES_QUERY_KEY }),
+  ])
 }
 
 export type GeminiEnvironmentMutationResponse =
@@ -543,6 +559,14 @@ export async function importGeminiProxyText({
   }
 
   const addedItem = resp.items?.[0]
+  function verifyImported(proxy: GeminiProxy) {
+    const reason = geminiProxyReason(proxy, { seats, envId: createdId })
+    if (!reason) return
+    if (reason === 'hidden') throw new Error('该代理不可用于 Gemini。')
+    if (!proxy.eligibility?.gemini && reason === '名额已满')
+      throw new Error('该代理的 Gemini 环境名额已满，请更换代理。')
+    throw new Error(reason)
+  }
   if (addedItem?.id) {
     const resolved = pool.find((p) => p.id === addedItem.id) ?? addedItem
     if (!pool.some((p) => p.id === resolved.id)) {
@@ -555,14 +579,7 @@ export async function importGeminiProxyText({
           : { proxies: [resolved] }
       )
     }
-    if (!isGeminiProxy(resolved)) {
-      throw new Error(
-        '该代理不可用于 Gemini（仅支持启用的 IPv4 或域名 SOCKS5 / HTTP 平台代理）。'
-      )
-    }
-    if (!geminiProxyHasSeat(resolved.id, seats, createdId)) {
-      throw new Error('该代理的 Gemini 环境名额已满，请更换代理。')
-    }
+    verifyImported(resolved)
     return { proxy: resolved, reused: false }
   }
 
@@ -578,14 +595,7 @@ export async function importGeminiProxyText({
     : undefined
 
   if (existing) {
-    if (!isGeminiProxy(existing)) {
-      throw new Error(
-        '该代理已在池中，但当前不可用于 Gemini（需启用的 IPv4 或域名 SOCKS5 / HTTP 平台代理）。'
-      )
-    }
-    if (!geminiProxyHasSeat(existing.id, seats, createdId)) {
-      throw new Error('该代理已在池中，但 Gemini 环境名额已满。')
-    }
+    verifyImported(existing)
     return { proxy: existing, reused: true }
   }
 
@@ -600,11 +610,13 @@ export async function importGeminiProxyText({
   )
 }
 
-export function rebindGeminiProxy(id: string, proxyId: string) {
-  return api<GeminiEnvironment>(`${geminiResource(id)}/proxy`, {
+export async function rebindGeminiProxy(id: string, proxyId: string) {
+  const updated = await api<GeminiEnvironment>(`${geminiResource(id)}/proxy`, {
     method: 'PUT',
     body: JSON.stringify({ proxy_id: proxyId }),
   })
+  verifyProxy(proxyId, updated?.proxy_id)
+  return updated
 }
 
 export type GeminiOAuthDraft = {
@@ -654,6 +666,7 @@ export async function ensureGeminiOAuthImport({
         }),
       }
     )
+    verifyProxy(proxy.id, environment?.proxy_id)
     envId = environment.id
     onDraft({ id: envId, proxyId: proxy.id })
     client.setQueryData<GeminiInventory>(
