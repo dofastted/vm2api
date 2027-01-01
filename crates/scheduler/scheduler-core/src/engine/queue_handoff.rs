@@ -27,11 +27,23 @@ impl SchedulerEngine {
         let mut earliest = None;
         for excluded in &explain.excluded {
             match excluded.reason {
-                R::QuotaExhausted | R::ExplicitExclude
+                R::QuotaExhausted
+                | R::ExplicitExclude
+                | R::PermanentUnschedulable
+                | R::NotSchedulable
                     if excluded.node.starts_with("gemini_env:") =>
                 {
                     let rt = self.nodes.get(&excluded.node)?;
                     let state = rt.inner.lock();
+                    if state.gemini_needs_user_action() {
+                        continue;
+                    }
+                    if matches!(
+                        excluded.reason,
+                        R::PermanentUnschedulable | R::NotSchedulable
+                    ) {
+                        return None;
+                    }
                     let cd = state.model_cooldowns.get(model)?;
                     if cd.until_ms <= now || cd.reason != "quota_exhausted" {
                         return None;

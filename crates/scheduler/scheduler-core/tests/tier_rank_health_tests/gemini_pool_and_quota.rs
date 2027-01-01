@@ -2300,6 +2300,129 @@ pub(super) async fn gemini_host_unbrick_via_credential_replaced_unrest_and_gener
 }
 
 #[tokio::test]
+async fn gemini_pool_quota_distinguishes_operator_stops_from_recoverable_blocks() {
+    const MODEL: &str = "gemini-nano-banana-3";
+    const KEY: &str = "gemini_env:a";
+    let mut config = gemini_health_pool(&["a", "b", "c", "d"])
+        .config_snapshot()
+        .raw
+        .clone();
+    config
+        .gemini_turn_bindings
+        .insert(KEY.into(), GeminiTurnBinding::default());
+    let clock = Arc::new(ManualClock::new(BAN_T0));
+    let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "ep1".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: config,
+        active_penalties: [("b", 7200), ("c", 3600), ("d", 14400)]
+            .map(|(id, sec)| NodePenaltyDto {
+                node_key: format!("gemini_env:{id}").into(),
+                node_type: NodeType::GeminiEnv,
+                node_id: id.into(),
+                model_scope: MODEL.into(),
+                reason: "quota_exhausted".into(),
+                cooldown_until_ms: BAN_T0 + sec * 1000,
+                ladder_step: 0,
+                permanent: false,
+                updated_at_ms: BAN_T0,
+                codex_grant: Default::default(),
+            })
+            .into(),
+        ..Default::default()
+    });
+    let check = async |reason: ExcludeReason, expected: Option<u64>| {
+        let req = AcquireRequest {
+            model: MODEL.into(),
+            no_queue: true,
+            ..gemini_health_req("check")
+        };
+        let result = engine.explain(req).await.unwrap();
+        assert_eq!(
+            result.error_code,
+            Some(ErrorCode::PoolExhausted),
+            "{reason:?} {expected:?} {result:?}"
+        );
+        let entry = result
+            .explain
+            .excluded
+            .iter()
+            .find(|e| e.node == KEY)
+            .unwrap();
+        assert_eq!(entry.reason, reason, "{entry:?}");
+        assert_eq!(
+            engine.gemini_pool_model_reset(MODEL, &result.explain),
+            expected,
+            "{entry:?}"
+        );
+        result.explain
+    };
+    let update = |telemetry: NodeTelemetryUpdate| {
+        engine.update_telemetry_from(
+            TelemetrySource::ControlPlane,
+            TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: KEY.into(),
+                    ..telemetry
+                }],
+            },
+        );
+    };
+    check(ExcludeReason::NotSchedulable, None).await;
+    model_result(&engine, 200, "");
+    update(NodeTelemetryUpdate {
+        proxy_ready: Some(false),
+        ..Default::default()
+    });
+    check(ExcludeReason::ProxyNotReady, None).await;
+    update(NodeTelemetryUpdate {
+        proxy_ready: Some(true),
+        crag_license_ok: Some(false),
+        ..Default::default()
+    });
+    check(ExcludeReason::LicenseInvalid, None).await;
+    update(NodeTelemetryUpdate {
+        crag_license_ok: Some(true),
+        active_hours_ok: Some(false),
+        ..Default::default()
+    });
+    check(ExcludeReason::InactiveHours, None).await;
+    for (reason, needs_action) in [
+        ("ban_suspected", false),
+        ("env_not_ready", false),
+        ("auth_error", false),
+        ("auth_dead", false),
+        ("unknown", false),
+        ("manual_off", true),
+        ("account_banned", true),
+        ("verification_required", true),
+    ] {
+        update(NodeTelemetryUpdate {
+            active_hours_ok: Some(true),
+            schedulable: Some(false),
+            unschedulable_reason: Some(Some(reason.into())),
+            ..Default::default()
+        });
+        let expected = needs_action.then_some(BAN_T0 + 3_600_000);
+        let decision = check(ExcludeReason::NotSchedulable, expected).await;
+        update(NodeTelemetryUpdate {
+            schedulable: Some(true),
+            unschedulable_reason: Some(None),
+            ..Default::default()
+        });
+        assert_eq!(engine.gemini_pool_model_reset(MODEL, &decision), None);
+    }
+    clock.advance_ms(1);
+    model_result(&engine, 401, "invalid_grant");
+    let mut decision = check(ExcludeReason::NotSchedulable, Some(BAN_T0 + 3_600_000)).await;
+    decision.excluded.retain(|entry| entry.node == KEY);
+    assert_eq!(engine.gemini_pool_model_reset(MODEL, &decision), None);
+}
+
+#[tokio::test]
 async fn gemini_model_quota_survives_restart_until_expiry_or_explicit_recovery() {
     const MODEL: &str = "gemini-nano-banana-3";
     const KEY: &str = "gemini_env:a";

@@ -2708,6 +2708,9 @@ async fn gemini_image_quota_parallel_routes() {
     enum Case {
         Draw(usize),
         Exhausted,
+        Banned,
+        ManualOff,
+        ShortCooldown,
         QueueTimeout,
         NoQueue,
         SwitchLimit,
@@ -2735,6 +2738,9 @@ async fn gemini_image_quota_parallel_routes() {
             .into_iter()
             .chain([
                 Case::Exhausted,
+                Case::Banned,
+                Case::ManualOff,
+                Case::ShortCooldown,
                 Case::QueueTimeout,
                 Case::NoQueue,
                 Case::SwitchLimit,
@@ -2744,6 +2750,8 @@ async fn gemini_image_quota_parallel_routes() {
         {
             let count = if let Case::Draw(n) = case { n } else { 0 };
             let occupied = matches!(case, Case::QueueTimeout | Case::NoQueue);
+            let fourth_unavailable =
+                matches!(case, Case::Banned | Case::ManualOff | Case::ShortCooldown);
             let Some(pg) = TestPg::open("gem_img").await else {
                 return;
             };
@@ -2786,7 +2794,7 @@ async fn gemini_image_quota_parallel_routes() {
                             );
                             return ([("content-type", "text/event-stream")], sse).into_response();
                         }
-                        if i < 2 || case == Case::Exhausted {
+                        if i < 2 || case == Case::Exhausted || (fourth_unavailable && i == 2) {
                             let delay = ["3h55m24s", "55h37m48s", "45s", "1d"][i];
                             let denial = json!({
                                 "code":"rate_limit_exceeded", "retryable":true,
@@ -2837,7 +2845,7 @@ async fn gemini_image_quota_parallel_routes() {
                 "pools":[{"id":"p1","provider_scope":"google","members":nodes}]
             });
             let queue_ms = if case == Case::NoQueue { 2_000 } else { 100 };
-            if occupied {
+            if occupied || fourth_unavailable {
                 config["pools"][0]["queue_wait_ms"] = json!(queue_ms);
                 config["pools"][0]["recovery_wait_ms"] = json!(queue_ms);
             } else if case == Case::SwitchDeadline {
@@ -2851,30 +2859,74 @@ async fn gemini_image_quota_parallel_routes() {
                     })
                     .applied
             );
+            let reserve = async |node: &str, id: String| {
+                let lease = engine
+                    .acquire(AcquireRequest {
+                        request_id: id.into(),
+                        attempt_no: 1,
+                        origin_pool_id: "p1".into(),
+                        model: MODEL.into(),
+                        model_family: ModelFamily::Gemini,
+                        protocol: "openai.images".into(),
+                        api_key_scope: ApiKeyScope {
+                            default_pool_id: Some("p1".into()),
+                            allowed_node_keys: vec![node.into()],
+                            ..Default::default()
+                        },
+                        no_queue: true,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(lease.selected_node.node_key, node);
+                lease
+            };
+            let short_until = engine.now_ms() + 10_000;
+            if fourth_unavailable {
+                use scheduler_proto::{
+                    ErrorClass, NodeTelemetryUpdate, ReleaseOutcome, ReleaseRequest,
+                    TelemetryBatchRequest, TelemetrySource,
+                };
+                let node = "gemini_env:g4";
+                if case == Case::Banned {
+                    let lease = reserve(node, "ban".into()).await;
+                    engine.release(ReleaseRequest {
+                        lease_id: lease.lease_id,
+                        outcome: ReleaseOutcome::Error,
+                        http_status: Some(403),
+                        error_class: Some(ErrorClass::PermanentBan),
+                        error_signature: Some("gemini_account_suspended".into()),
+                        upstream_reason: Some("TOS_VIOLATION".into()),
+                        ..Default::default()
+                    });
+                    assert!(engine.node_health_snapshot(node).2);
+                } else {
+                    let mut update = NodeTelemetryUpdate {
+                        node_key: node.into(),
+                        ..Default::default()
+                    };
+                    if case == Case::ManualOff {
+                        update.schedulable = Some(false);
+                        update.unschedulable_reason = Some(Some("manual_off".into()));
+                    } else {
+                        update.temp_unschedulable_until_ms = Some(Some(short_until));
+                        update.temp_unschedulable_reason = Some(Some("short_pause".into()));
+                    }
+                    engine.update_telemetry_from(
+                        TelemetrySource::ControlPlane,
+                        TelemetryBatchRequest {
+                            source: TelemetrySource::ControlPlane,
+                            nodes: vec![update],
+                        },
+                    );
+                }
+            }
             let mut blockers = Vec::new();
             if occupied {
                 for i in [3, 4] {
                     for slot in 0..2 {
                         let node = format!("gemini_env:g{i}");
-                        let lease = engine
-                            .acquire(AcquireRequest {
-                                request_id: format!("occupied-{i}-{slot}").into(),
-                                attempt_no: 1,
-                                origin_pool_id: "p1".into(),
-                                model: MODEL.into(),
-                                model_family: ModelFamily::Gemini,
-                                protocol: "openai.images".into(),
-                                api_key_scope: ApiKeyScope {
-                                    default_pool_id: Some("p1".into()),
-                                    allowed_node_keys: vec![node.clone().into()],
-                                    ..Default::default()
-                                },
-                                no_queue: true,
-                                ..Default::default()
-                            })
-                            .await
-                            .unwrap();
-                        assert_eq!(lease.selected_node.node_key, node);
+                        let lease = reserve(&node, format!("occupied-{i}-{slot}")).await;
                         blockers.push(gateway_upstream::LeaseGuard::with_node(
                             engine.clone(),
                             lease.lease_id,
@@ -2933,7 +2985,7 @@ async fn gemini_image_quota_parallel_routes() {
                     .bearer_auth(if dedicated { IMAGE } else { STANDARD })
                     .json(&body)
                     .timeout(Duration::from_secs(15));
-                if count == 0 && case != Case::Exhausted {
+                if count == 0 && case != Case::Exhausted && !fourth_unavailable {
                     let req = if case == Case::NoQueue {
                         req.header("x-no-queue", "1")
                     } else {
@@ -3007,8 +3059,9 @@ async fn gemini_image_quota_parallel_routes() {
                     }
                     break;
                 }
-                if case == Case::Exhausted {
+                if case == Case::Exhausted || fourth_unavailable {
                     for pass in 0..2 {
+                        let start = engine.now_ms();
                         let res = req.try_clone().unwrap().send().await.unwrap();
                         let status = res.status();
                         let delay = res
@@ -3019,13 +3072,28 @@ async fn gemini_image_quota_parallel_routes() {
                         let text = res.text().await.unwrap();
                         let dist = hits.by_account.each_ref().map(|v| v.load(SeqCst));
                         let result = format!(
-                            "empty {route} stream={stream} dedicated={dedicated} pass={pass} status={status} delay={delay:?} dist={dist:?} body={text}"
+                            "{case:?} {route} stream={stream} dedicated={dedicated} pass={pass} status={status} delay={delay:?} dist={dist:?} body={text}"
                         );
                         eprintln!("{result}");
+                        let expected = if case == Case::ShortCooldown {
+                            let remaining =
+                                |now| short_until.saturating_sub(now).div_ceil(1000).max(1);
+                            text.contains(gateway_upstream::CLIENT_POOL_BUSY_MESSAGE)
+                                && !text.contains("最早恢复")
+                                && if pass == 0 {
+                                    delay == Some(1)
+                                } else {
+                                    delay.is_some_and(|sec| {
+                                        (remaining(engine.now_ms())..=remaining(start))
+                                            .contains(&sec)
+                                    })
+                                }
+                        } else {
+                            text.contains("最早恢复") && matches!(delay, Some(43..=45))
+                        };
                         if status != 429
-                            || !matches!(delay, Some(43..=45))
-                            || !text.contains("最早恢复")
-                            || dist != [1; 4]
+                            || !expected
+                            || dist != [1, 1, 1, usize::from(case == Case::Exhausted)]
                         {
                             failures.push(result);
                         }
