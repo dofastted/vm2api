@@ -33,6 +33,7 @@ use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use vm2_slot::exit::ProxySeats;
 use vm2_slotjobs::world::BoxFut;
 use vm2_store::repos::plugins::{PluginRecord, PluginRunRecord, PluginSlotStateRecord};
 
@@ -833,32 +834,18 @@ pub fn pick_next_proxy<'a>(
     tried_proxies: &[String],
 ) -> Option<&'a ProxyCandidate> {
     let cur = current_proxy_id.unwrap_or("");
-    let mut candidates: Vec<&ProxyCandidate> = proxies
+    proxies
         .iter()
         .filter(|p| {
             p.id != cur
                 && !p.host.is_empty()
                 && !p.host.eq_ignore_ascii_case("local")
-                && (p.bind_limit == 0 || p.bound_count < p.bind_limit)
+                && ProxySeats::new(p.bound_count as usize, f64::from(p.bind_limit)).remaining() > 0
         })
-        .collect();
-    if candidates.is_empty() {
-        return None;
-    }
-    candidates.sort_by(|a, b| {
-        let rank_of = |pid: &str| -> usize {
-            match tried_proxies.iter().rposition(|x| x == pid) {
-                Some(idx) => idx + 1,
-                None => 0,
-            }
-        };
-        (rank_of(&a.id), a.running_vms, a.host.as_str()).cmp(&(
-            rank_of(&b.id),
-            b.running_vms,
-            b.host.as_str(),
-        ))
-    });
-    candidates.first().copied()
+        .min_by_key(|p| {
+            let last_tried = tried_proxies.iter().rposition(|id| id == &p.id);
+            (last_tried, p.running_vms, p.host.as_str())
+        })
 }
 
 /// External world port for [`OpenAiDegradedMonitor`].
@@ -2440,6 +2427,26 @@ mod tests {
     }
 
     #[test]
+    fn pick_next_proxy_observes_the_shared_vm_limit_bounds() {
+        for (limit, capacity) in [(0, 1), (1, 1), (5, 5), (33, 32)] {
+            let mut proxy = ProxyCandidate {
+                id: "px-1".into(),
+                host: "proxy.example".into(),
+                port: 1080,
+                bind_limit: limit,
+                bound_count: capacity - 1,
+                ..Default::default()
+            };
+            assert!(pick_next_proxy(None, std::slice::from_ref(&proxy), &[]).is_some());
+            proxy.bound_count = capacity;
+            assert!(
+                pick_next_proxy(None, &[proxy], &[]).is_none(),
+                "limit {limit}"
+            );
+        }
+    }
+
+    #[test]
     fn pick_next_proxy_prefers_untried_then_least_recently_tried_and_least_loaded() {
         let proxies = vec![
             ProxyCandidate {
@@ -2496,6 +2503,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(picked3.id, "px-3");
+
+        let tried = ["px-3".into(), "px-2".into(), "px-3".into()];
+        assert_eq!(
+            pick_next_proxy(Some("px-1"), &proxies, &tried).unwrap().id,
+            "px-2"
+        );
     }
 
     #[derive(Default)]
