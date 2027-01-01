@@ -8381,5 +8381,194 @@ async fn pool_service_tier_policy_e2e_speed_model_parity_and_gpt_policy_cache() 
     );
     assert_eq!(reads_slow.load(std::sync::atomic::Ordering::SeqCst), 1);
 
+    // C) Self-check 2a + 2b:
+    //    C1) JEV downgrade from gpt-5.4 (supports priority) -> gpt-5-mini (unsupported) on force_fast
+    //        MUST evaluate priority support against downgraded gpt-5-mini (no priority, model_unsupported).
+    //    C2) Explicit model_map ("gpt-5.4-mapped-fast" -> "gpt-5.4-fast") on force_standard pool
+    //        MUST strip -fast outbound so upstream runs standard matching standard billing.
+    struct DowngradeGate;
+    #[async_trait::async_trait]
+    impl gateway_risk::PreDispatchGate for DowngradeGate {
+        async fn evaluate(
+            &self,
+            _: &gateway_risk::PreDispatchInput<'_>,
+        ) -> Result<gateway_risk::PreDispatchDecision, gateway_risk::RiskError> {
+            Ok(gateway_risk::PreDispatchDecision::Downgrade {
+                pool_id: None,
+                model: Some(CompactString::const_new("gpt-5-mini")),
+                reason: CompactString::const_new("test_jev_downgrade"),
+            })
+        }
+    }
+
+    let engine_c = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine_c.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
+    let snap_c: ConfigSnapshot = serde_json::from_value(json!({
+        "config_version": 1,
+        "nodes": [{
+            "node_key": "api_endpoint:ep-1", "node_type": "api_endpoint", "node_id": "ep-1",
+            "provider": "openai", "protocol": "openai_responses", "weight_tier_mode": "manual",
+            "weight_tier": 1, "sub_weight": 10, "capacity": {"max_concurrency": 4}, "enabled": true
+        }],
+        "pools": [
+            {
+                "id": "pool-fast", "slug": "pool-fast", "name": "Fast Pool",
+                "provider_scope": "openai", "service_tier_policy": "force_fast",
+                "queue_wait_ms": 1000, "session_overflow_policy": "spill_immediately",
+                "members": [{
+                    "node_key": "api_endpoint:ep-1", "node_type": "api_endpoint", "node_id": "ep-1",
+                    "enabled": true, "member_role": "active", "member_order": 1
+                }]
+            },
+            {
+                "id": "pool-std", "slug": "pool-std", "name": "Standard Pool",
+                "provider_scope": "openai", "service_tier_policy": "force_standard",
+                "queue_wait_ms": 1000, "session_overflow_policy": "spill_immediately",
+                "members": [{
+                    "node_key": "api_endpoint:ep-1", "node_type": "api_endpoint", "node_id": "ep-1",
+                    "enabled": true, "member_role": "active", "member_order": 1
+                }]
+            }
+        ]
+    }))
+    .unwrap();
+    engine_c.bootstrap(BootstrapRequest {
+        controller_epoch: "ep-selfcheck".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap_c,
+        ..Default::default()
+    });
+    let mut ep_c = make_qa_endpoint("ep-1", &base, "openai_responses", true);
+    ep_c.model_map
+        .insert("gpt-5.4-mapped-fast".to_owned(), "gpt-5.4-fast".to_owned());
+    let fleet_c = Arc::new(QaTestFleetStore {
+        routing: json!({}),
+        endpoints: vec![ep_c],
+    });
+    let sink_c = Arc::new(super::support::CaptureLogSink::new());
+    let runner_jev = FailoverRunner::new(
+        Arc::clone(&engine_c),
+        Arc::new(CountingSlowAuthStore {
+            reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            delay: Duration::ZERO,
+        }),
+        fleet_c.clone(),
+        sink_c.clone(),
+        Arc::new(DowngradeGate),
+        Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet_c.clone(),
+            Arc::new(AllowLicense),
+        )),
+        Arc::new(crate::api_direct::ApiDirectClient::new(
+            Duration::from_secs(5),
+        )),
+    );
+    let policy_c = json!({
+        "models": {
+            "gpt-5.4": { "catalog": { "service_tiers": [{ "id": "priority" }] } },
+            "gpt-5-mini": { "catalog": { "service_tiers": [{ "id": "default" }] } }
+        }
+    });
+    let _ = runner_jev.gpt_priority_supported.set(Arc::new(move |m| {
+        crate::model_supports_priority_in_gpt_policy(&policy_c, m)
+    }));
+
+    seen.lock().unwrap().clear();
+    let out_jev = runner_jev
+        .execute_unified(UnifiedRequestContext {
+            request_id: "jev-downgrade-tier".into(),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                json!({"model":"gpt-5.4","stream":false,"input":"hi"}).to_string(),
+            ),
+            api_key: ApiKeyAuthRecord {
+                id: "ak-jev".into(),
+                status: "active".into(),
+                rate_multiplier: 1.0,
+                tier_policy: Some(json!({"category": "all", "default_pool_id": "pool-fast"})),
+                allowed_pool_ids: vec!["pool-fast".into()],
+                ..Default::default()
+            },
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(out_jev, UnifiedExecutionOutcome::Immediate(r) if r.status.as_u16() == 200));
+    {
+        let cap = seen.lock().unwrap();
+        assert_eq!(cap.len(), 1);
+        assert_eq!(cap[0]["model"], "gpt-5-mini");
+        assert!(cap[0].get("service_tier").is_none());
+    }
+    let rows_jev = sink_c.take_usage_rows();
+    assert_eq!(rows_jev.len(), 1);
+    let det_jev: Value =
+        serde_json::from_str(rows_jev[0].error_details.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        det_jev["service_tier_trace"]["fallback_reason"],
+        "model_unsupported"
+    );
+
+    let runner_std_map = FailoverRunner::new(
+        engine_c,
+        Arc::new(CountingSlowAuthStore {
+            reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            delay: Duration::ZERO,
+        }),
+        fleet_c.clone(),
+        sink_c.clone(),
+        Arc::new(QaAllowAllGate),
+        Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet_c,
+            Arc::new(AllowLicense),
+        )),
+        Arc::new(crate::api_direct::ApiDirectClient::new(
+            Duration::from_secs(5),
+        )),
+    );
+    seen.lock().unwrap().clear();
+    let out_mapped = runner_std_map
+        .execute_unified(UnifiedRequestContext {
+            request_id: "std-mapped-fast".into(),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                json!({"model":"gpt-5.4-mapped-fast","stream":false,"input":"hi"}).to_string(),
+            ),
+            api_key: ApiKeyAuthRecord {
+                id: "ak-std-map".into(),
+                status: "active".into(),
+                rate_multiplier: 1.0,
+                tier_policy: Some(json!({"category": "all", "default_pool_id": "pool-std"})),
+                allowed_pool_ids: vec!["pool-std".into()],
+                ..Default::default()
+            },
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(out_mapped, UnifiedExecutionOutcome::Immediate(r) if r.status.as_u16() == 200)
+    );
+    {
+        let cap = seen.lock().unwrap();
+        assert_eq!(cap.len(), 1);
+        assert_eq!(cap[0]["model"], "gpt-5.4");
+        assert!(cap[0].get("service_tier").is_none());
+    }
+    let rows_mapped = sink_c.take_usage_rows();
+    assert_eq!(rows_mapped.len(), 1);
+    assert_eq!(rows_mapped[0].service_tier.as_deref(), Some("standard"));
+
     srv.abort();
 }

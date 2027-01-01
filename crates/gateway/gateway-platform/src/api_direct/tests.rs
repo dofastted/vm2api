@@ -3244,6 +3244,33 @@ fn openai_api_direct_respects_pool_service_tier_policy_for_chat_and_responses() 
         assert_eq!(std_body["model"], "gpt-5.4");
         assert!(std_body.get("service_tier").is_none());
 
+        let mut mapped_fast = BTreeMap::new();
+        mapped_fast.insert("gpt-5.4".to_owned(), "gpt-5.4-fast".to_owned());
+        let std_mapped_out = OpenAiApiDirectBuilder::new(mode)
+            .with_model_map(mapped_fast.clone())
+            .fill(&make_draft("gpt-5.4", Some("priority")), &std_ctx)
+            .unwrap();
+        let std_mapped_body = serde_json::to_value(&std_mapped_out.payload).unwrap();
+        assert_eq!(std_mapped_body["model"], "gpt-5.4");
+        assert!(std_mapped_body.get("service_tier").is_none());
+
+        let mut std_override_ctx = std_ctx.clone();
+        std_override_ctx.model_override = Some("gpt-5.4-fast".to_owned());
+        let std_ov_out = OpenAiApiDirectBuilder::new(mode)
+            .fill(&make_draft("gpt-5.4", None), &std_override_ctx)
+            .unwrap();
+        let std_ov_body = serde_json::to_value(&std_ov_out.payload).unwrap();
+        assert_eq!(std_ov_body["model"], "gpt-5.4");
+        assert!(std_ov_body.get("service_tier").is_none());
+
+        let unsup_mapped_out = OpenAiApiDirectBuilder::new(mode)
+            .with_model_map(mapped_fast)
+            .fill(&make_draft("gpt-5.4", None), &unsup_ctx)
+            .unwrap();
+        let unsup_mapped_body = serde_json::to_value(&unsup_mapped_out.payload).unwrap();
+        assert_eq!(unsup_mapped_body["model"], "gpt-5.4");
+        assert!(unsup_mapped_body.get("service_tier").is_none());
+
         let follow_ctx = SlotContext::new(target, "ep-oai-1");
         let follow_out = OpenAiApiDirectBuilder::new(mode)
             .fill(&make_draft("gpt-5.4", Some("flex")), &follow_ctx)

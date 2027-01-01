@@ -1815,9 +1815,14 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
         } else {
             gateway_proto::normalize_claude_dotted_model_alias(&raw_model).into_owned()
         };
-        let model = if !explicitly_mapped
-            && ctx.service_tier_policy != gateway_ir::PoolServiceTierPolicy::FollowClient
-        {
+        let strip_fast_alias = match ctx.service_tier_policy {
+            gateway_ir::PoolServiceTierPolicy::FollowClient => false,
+            gateway_ir::PoolServiceTierPolicy::ForceStandard => true,
+            gateway_ir::PoolServiceTierPolicy::ForceFast => {
+                !explicitly_mapped || ctx.service_tier_priority_supported == Some(false)
+            }
+        };
+        let model = if strip_fast_alias {
             crate::codex_oauth::resolve_codex_fast_alias(&normalized_model).0
         } else {
             normalized_model

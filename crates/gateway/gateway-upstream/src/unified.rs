@@ -1996,12 +1996,10 @@ impl FailoverRunner {
                     &routing_snap.raw,
                 ),
                 codex_mapped_model: &codex_mapped_model,
+                jev_downgrade_model: jev_downgrade.get().and_then(|d| d.model.as_deref()),
                 ciphertext_scope: &ciphertext_scope,
                 gpt_model_policy: gpt_model_policy_ref,
             });
-            if let Some(model) = jev_downgrade.get().and_then(|d| d.model.as_ref()) {
-                slot_ctx.model_override = Some(model.to_string());
-            }
 
             // Step 2: Parse & normalize once into `Arc<NormalizedFlatRequest>` (+ C4 async image materialization).
             tracing::debug!(target: "gateway_dispatch::slot_ready", request_id = %ctx.request_id);

@@ -1535,6 +1535,7 @@ pub(super) struct SlotContextAssemblyInput<'a> {
     pub(super) redaction_enabled: bool,
     pub(super) home_path_unify: bool,
     pub(super) codex_mapped_model: &'a Option<String>,
+    pub(super) jev_downgrade_model: Option<&'a str>,
     pub(super) ciphertext_scope: &'a CompactString,
     pub(super) gpt_model_policy: Option<&'a Value>,
 }
@@ -1631,6 +1632,7 @@ impl FailoverRunner {
             redaction_enabled,
             home_path_unify,
             codex_mapped_model,
+            jev_downgrade_model,
             ciphertext_scope,
             gpt_model_policy,
         } = input;
@@ -1787,15 +1789,17 @@ impl FailoverRunner {
                     TargetChannel::ApiDirect(
                         WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
                     )
-                ) && !explicit_pool
-                    && resolved_service_tier_policy
-                        != gateway_ir::PoolServiceTierPolicy::FollowClient
+                ) && (resolved_service_tier_policy
+                    == gateway_ir::PoolServiceTierPolicy::ForceStandard
+                    || (!explicit_pool
+                        && resolved_service_tier_policy
+                            == gateway_ir::PoolServiceTierPolicy::ForceFast))
                 {
                     let base = gateway_platform::codex_oauth::resolve_codex_fast_alias(&selected).0;
-                    if base != selected {
+                    if base != selected && !explicit_pool {
                         self.api_direct_client().select_upstream_model(ep, &base)
                     } else {
-                        selected
+                        base
                     }
                 } else {
                     selected
@@ -1882,6 +1886,9 @@ impl FailoverRunner {
             ciphertext_scope: ciphertext_scope.clone(),
         };
         let mut slot_ctx = slot_ctx;
+        if let Some(model) = jev_downgrade_model {
+            slot_ctx.model_override = Some(model.to_owned());
+        }
         if slot_ctx.service_tier_policy == gateway_ir::PoolServiceTierPolicy::ForceFast {
             let effective_model = slot_ctx
                 .model_override
