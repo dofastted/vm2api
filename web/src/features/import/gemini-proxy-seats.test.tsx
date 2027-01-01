@@ -170,6 +170,34 @@ test.each([null, { id: 'env', proxyId: 'previous' }])(
   }
 )
 
+test('ranks selectable Claude proxies by reachability before remaining seats', () => {
+  const choices = vmProxySelection(
+    [
+      {
+        ...reported,
+        id: 'failed',
+        status: 'fail',
+        seats: { ...reported.seats, claude_codex: { used: 0, limit: 5 } },
+      },
+      { ...reported, id: 'untested', status: 'unknown' },
+      { ...reported, id: 'ok' },
+      {
+        ...reported,
+        id: 'more',
+        seats: { ...reported.seats, claude_codex: { used: 1, limit: 5 } },
+      },
+    ],
+    5
+  ).choices
+  expect(orderedProxies(choices).map((p) => p.id)).toEqual([
+    'more',
+    'ok',
+    'untested',
+    'failed',
+  ])
+  expect(orderedProxies(choices, 'failed')[0].id).toBe('failed')
+})
+
 test('panel seats override hidden VM ids and eligibility follows the selected platform', () => {
   const proxy = { ...reported, bound_vm_ids: [], status: 'fail' }
   const claude = vmProxySelection([proxy], 9, { platform: 'claude' })

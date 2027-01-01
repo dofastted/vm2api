@@ -77,6 +77,9 @@ export function orderedProxies(
         Number(b.id === currentId) - Number(a.id === currentId) ||
         Number(!!a.reason) - Number(!!b.reason) ||
         Number(b.status === '连通') - Number(a.status === '连通') ||
+        (a.reason
+          ? 0
+          : Number(b.status === '未测') - Number(a.status === '未测')) ||
         (b.remaining ?? 0) - (a.remaining ?? 0) ||
         (a.row.latency_ms ?? Infinity) - (b.row.latency_ms ?? Infinity) ||
         a.id.localeCompare(b.id)
