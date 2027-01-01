@@ -2042,13 +2042,13 @@ mod tests {
     fn wrap_slot_with_a_computer_system_emits_profile_before_capabilities() {
         let c = plan_for(&slot(&[("target_computer_os", "macos".into())]), false);
         let mp = c.get("machine_profile").expect("machine_profile");
-        assert_eq!(mp.get("os_family"), Some(&JsValue::from("linux")));
+        assert_eq!(mp.get("os_family"), Some(&JsValue::from("darwin")));
         let id = c
             .get("telemetry")
             .and_then(|t| t.get("identity"))
             .expect("telemetry.identity");
-        assert_eq!(id.get("platform"), Some(&JsValue::from("linux")));
-        assert_eq!(id.get("platform_raw"), Some(&JsValue::from("linux")));
+        assert_eq!(id.get("platform"), Some(&JsValue::from("macos")));
+        assert_eq!(id.get("platform_raw"), Some(&JsValue::from("darwin")));
 
         let legacy = plan_for(&slot(&[]), false);
         assert!(legacy.get("machine_profile").is_none());
@@ -2076,7 +2076,7 @@ mod tests {
             .get("telemetry")
             .and_then(|t| t.get("identity"))
             .expect("telemetry.identity");
-        assert_eq!(id.get("platform_raw"), Some(&JsValue::from("linux")));
+        assert_eq!(id.get("platform_raw"), Some(&JsValue::from("darwin")));
         assert!(c.get("machine_profile").is_some());
 
         let switch = |on: bool| {

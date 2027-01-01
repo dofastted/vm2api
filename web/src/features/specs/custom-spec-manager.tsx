@@ -18,9 +18,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { Segmented } from '@/components/choice-tiles'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { VM_LOCALES } from '@/features/vm/create-options'
 import {
+  SPEC_OS_OPTIONS,
   draftFromSpec,
   emptySpecDraft,
   fieldsFor,
@@ -38,9 +40,9 @@ export { strippedSummary } from './custom-spec-model'
 const NONE = '__none__'
 
 function osLabel(os: CustomSpecOs): string {
-  if (os === 'linux') return 'Linux'
-  if (os === 'macos') return 'macOS（已停用）'
-  if (os === 'windows') return 'Windows（已停用）'
+  if (os === 'linux') return 'Linux (PC)'
+  if (os === 'macos') return 'macOS'
+  if (os === 'windows') return 'Windows (PC)'
   return os
 }
 
@@ -203,13 +205,28 @@ function SpecEditor({
             >
               系统
             </span>
-            <p className='text-sm text-muted-foreground'>Linux (PC)</p>
+            <Segmented
+              label='系统'
+              value={d.os}
+              onChange={(next) =>
+                set({
+                  os: next as CustomSpecOs,
+                  hardware: {},
+                })
+              }
+              options={SPEC_OS_OPTIONS.map(([value, label]) => ({
+                value,
+                label,
+              }))}
+            />
           </div>
         </div>
 
         <fieldset className='space-y-2'>
           <legend className='text-xs font-medium text-muted-foreground'>
-            PC 真机硬件（SMBIOS / DMI）
+            {d.os === 'macos'
+              ? 'macOS 真机硬件（IOKit / Sysctl）'
+              : `${osLabel(d.os)} 真机硬件（SMBIOS / DMI）`}
           </legend>
           <div className='grid gap-3 sm:grid-cols-2 xl:grid-cols-3'>
             {fieldsFor(d.os).map((f) => {
@@ -457,19 +474,17 @@ export function CustomSpecManager() {
                 </span>
               ) : null}
               <span className='flex gap-1.5'>
-                {s.os === 'linux' ? (
-                  <Button
-                    type='button'
-                    size='sm'
-                    variant='ghost'
-                    onClick={() =>
-                      setEditing({ id: s.id, draft: draftFromSpec(s) })
-                    }
-                  >
-                    <PencilIcon className='size-3.5' />
-                    编辑
-                  </Button>
-                ) : null}
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='ghost'
+                  onClick={() =>
+                    setEditing({ id: s.id, draft: draftFromSpec(s) })
+                  }
+                >
+                  <PencilIcon className='size-3.5' />
+                  编辑
+                </Button>
                 <Button
                   type='button'
                   size='sm'

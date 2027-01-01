@@ -141,17 +141,62 @@ impl ComputerTool for RecordingTool {
 }
 
 #[test]
-fn linux_spec_is_stored_pinned_and_non_linux_spec_is_rejected() {
+fn macos_and_linux_specs_are_stored_pinned_and_invoked_with_matching_os() {
     let tmp = TempRoot::new("spec-effect");
     let root_str = tmp.0.to_string_lossy().to_string();
     let env = SlotEnv::empty();
     let store = ComputerSpecStore::new(computer_specs_root(&root_str, &env));
 
-    let err = store
+    // macOS custom spec stores, pins, and drives kin-computer with --os macos --spec-file.
+    let (mac_doc, mac_dropped) = store
         .create_spec(Some("u-synthetic"), &web_spec_body(), NOW)
-        .unwrap_err();
-    assert_eq!(err.status, 400);
-    assert_eq!(err.path.as_deref(), Some("os"));
+        .expect("后端接受 macOS 自定义规格");
+    assert!(
+        mac_dropped.stripped.is_empty() && mac_dropped.ignored.is_empty(),
+        "{mac_dropped:?}"
+    );
+    assert_eq!(mac_doc["os"], "macos");
+    let mac_id = mac_doc["id"].as_str().unwrap().to_string();
+    let mac_snap = store
+        .pin_for_slot(
+            "vm-a-06",
+            ComputerSource::CustomSpec,
+            &mac_doc,
+            "macos",
+            NOW,
+        )
+        .unwrap();
+    let mac_pinned = store.slot_dir("vm-a-06").unwrap().join("spec.json");
+    let mac_vm = JsObject::new()
+        .with("id", "vm-a-06")
+        .with("platform", "anthropic")
+        .with("computer_os", "macos")
+        .with("target_computer_os", "macos")
+        .with("computer_source", "custom_spec")
+        .with("computer_spec_id", mac_id.as_str())
+        .with("computer_spec_snapshot", from_serde(&mac_snap))
+        .with("runtime", JsObject::new().with("type", "docker"));
+    let tool_mac = RecordingTool::new();
+    let host_env = SlotEnv::empty().with("KIN_KVM_HOST_CPU_VENDOR", "amd");
+    let ce_mac = ComputerEnv {
+        tool: &tool_mac,
+        random: &SystemRandom,
+        env: &host_env,
+        cpuinfo_path: "/nonexistent/cpuinfo",
+    };
+    let (_, mac_argv) = ensure_slot_computer(
+        &root_str,
+        &JsValue::Object(mac_vm),
+        &SlotComputerOpts::default(),
+        &ce_mac,
+    )
+    .expect("按 macOS 自定义规格建计算机");
+    assert_eq!(arg(&mac_argv, "--os"), Some("macos"), "{mac_argv:?}");
+    assert_eq!(
+        arg(&mac_argv, "--spec-file").map(PathBuf::from),
+        Some(mac_pinned),
+        "{mac_argv:?}"
+    );
 
     let linux_spec = json!({
         "name": "合成 PC",
@@ -197,7 +242,6 @@ fn linux_spec_is_stored_pinned_and_non_linux_spec_is_rejected() {
         .with("computer_spec_snapshot", from_serde(&snap))
         .with("runtime", JsObject::new().with("type", "docker"));
     let tool = RecordingTool::new();
-    let host_env = SlotEnv::empty().with("KIN_KVM_HOST_CPU_VENDOR", "amd");
     let ce = ComputerEnv {
         tool: &tool,
         random: &SystemRandom,
@@ -221,18 +265,19 @@ fn linux_spec_is_stored_pinned_and_non_linux_spec_is_rejected() {
 }
 
 #[test]
-fn backend_rejects_non_linux_specs_and_accepts_linux_pc_spec() {
-    for os in ["macos", "windows"] {
-        let mut bad = web_spec_body();
-        bad["os"] = json!(os);
-        let err = sanitize_spec_input(&bad).unwrap_err();
-        assert_eq!(err.status, 400);
-        assert_eq!(err.path.as_deref(), Some("os"));
+fn backend_accepts_3os_specs_and_rejects_unknown_os() {
+    assert_eq!(sanitize_spec_input(&web_spec_body()).unwrap().os, "macos");
+    for os in ["linux", "windows"] {
+        let pc = json!({ "name": "合成 PC", "os": os, "hardware": {
+            "manufacturer": "Synthetic Inc.", "product_name": "Model 1", "cpu_model": "i5-13500",
+            "ram_gb": 16 } });
+        assert_eq!(sanitize_spec_input(&pc).unwrap().os, os);
     }
-    let pc = json!({ "name": "合成 PC", "os": "linux", "hardware": {
-        "manufacturer": "Synthetic Inc.", "product_name": "Model 1", "cpu_model": "i5-13500",
-        "ram_gb": 16 } });
-    assert_eq!(sanitize_spec_input(&pc).unwrap().os, "linux");
+    let mut bad = web_spec_body();
+    bad["os"] = json!("solaris");
+    let err = sanitize_spec_input(&bad).unwrap_err();
+    assert_eq!(err.status, 400);
+    assert_eq!(err.path.as_deref(), Some("os"));
 }
 
 fn web_package(vm_extra: Value) -> JsValue {
@@ -244,7 +289,7 @@ fn web_package(vm_extra: Value) -> JsValue {
 }
 
 #[test]
-fn package_import_coerces_legacy_os_to_linux_and_rejects_unknown_os() {
+fn package_import_preserves_3os_and_rejects_unknown_os() {
     let named = |doc: &JsValue| {
         let spec = parse_vm_package(doc, false, true, 0).expect("后端接受导入包");
         (
@@ -262,7 +307,13 @@ fn package_import_coerces_legacy_os_to_linux_and_rejects_unknown_os() {
         named(&web_package(
             json!({ "computer_os": "macos", "target_computer_os": "macos" })
         )),
-        (Some("linux".into()), Some("linux".into()))
+        (Some("macos".into()), Some("macos".into()))
+    );
+    assert_eq!(
+        named(&web_package(
+            json!({ "computer_os": "windows", "target_computer_os": "windows" })
+        )),
+        (Some("windows".into()), Some("windows".into()))
     );
     assert_eq!(
         named(&web_package(

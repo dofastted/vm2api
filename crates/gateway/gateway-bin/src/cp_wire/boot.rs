@@ -255,7 +255,7 @@ fn ensure_outer_socks(vm: &JsValue) -> Result<(), Value> {
     Ok(())
 }
 
-const ETC_TARGETS: [&str; 3] = ["os-release", "localtime", "timezone"];
+const ETC_TARGETS: [&str; 4] = ["os-release", "debian_version", "localtime", "timezone"];
 
 pub const REGULAR_ETC_TARGETS_LABEL: &str = "org.vm2api.regular-etc-targets";
 
@@ -1263,29 +1263,32 @@ impl LocalSlots {
                 }
             }
         }
-        let worker = match self.worker_files(
-            vm,
-            &routing,
-            kvm.then_some(accel.as_str()),
-            None,
-            host.vhost_vsock_usable,
-            crate::cp_wire::egress::ipv6_enabled(pool_config.as_ref()),
-        ) {
-            Ok(w) => w,
-            Err(r) => return r,
-        };
         if let (Some(u), Some(g)) = (uid, gid) {
             let _ = std::os::unix::fs::chown(&home, Some(u), Some(g));
         }
-        vm2_slot::identity::computer::scrub_retired_persona_files(
-            &self
-                .project_root
-                .join("vms")
-                .join(&id)
-                .join("kvm")
-                .join("fingerprint"),
-        );
+        if vm2_slot::identity::computer::slot_computer_os(&js, None) != "macos" {
+            vm2_slot::identity::computer::scrub_retired_persona_files(
+                &self
+                    .project_root
+                    .join("vms")
+                    .join(&id)
+                    .join("kvm")
+                    .join("fingerprint"),
+            );
+        }
+        let ipv6 = crate::cp_wire::egress::ipv6_enabled(pool_config.as_ref());
         if let Some(ex) = existing.as_ref().filter(|_| !replace) {
+            let worker = match self.worker_files(
+                vm,
+                &routing,
+                kvm.then_some(accel.as_str()),
+                None,
+                host.vhost_vsock_usable,
+                ipv6,
+            ) {
+                Ok(w) => w,
+                Err(r) => return r,
+            };
             if let Err(e) = ensure_restart_policy(ex).await {
                 return refuse(e.to_string());
             }
@@ -1321,6 +1324,19 @@ impl LocalSlots {
         if !kvm && computer.mac.is_empty() {
             return refuse("computer MAC missing");
         }
+        // Write kernel.json AFTER `prepare_start` so any legacy auto-rebuild or SSOT merge
+        // into `vm.machine_profile` / `vm.fingerprint` is reflected on the very first boot.
+        let worker = match self.worker_files(
+            vm,
+            &routing,
+            kvm.then_some(accel.as_str()),
+            None,
+            host.vhost_vsock_usable,
+            ipv6,
+        ) {
+            Ok(w) => w,
+            Err(r) => return r,
+        };
         let mut choice = match vm2_slot::runner_image::resolve_runner_image(
             self.engine.as_ref(),
             &js,
@@ -1537,9 +1553,11 @@ impl LocalSlots {
                 vm2_slot::spec::PhysicalPersonaFacts {
                     sys_dmi_id: fp_dir.join("system").join("dmi").join("id").is_dir(),
                     usr_lib_os_release: is_reg(&etc_dir.join("os-release")),
+                    etc_debian_version: is_reg(&etc_dir.join("debian_version")),
                     etc_timezone: is_reg(&etc_dir.join("timezone")),
                     proc_cpuinfo,
                     proc_meminfo,
+                    usr_sbin_ioreg: is_reg(&fp_dir.join("persona/usr/local/bin/ioreg")),
                     host_alias: !computer.hostname.trim().is_empty(),
                 }
             } else {
@@ -3556,5 +3574,147 @@ mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn start_writes_kernel_json_after_prepare_start_rebuilds_legacy_slot() {
+        struct RebuildTool;
+        impl ComputerTool for RebuildTool {
+            fn bin(&self) -> String {
+                "/fake/oss-kin-computer".into()
+            }
+            fn exists(&self) -> bool {
+                true
+            }
+            fn create_flags(&self) -> Option<BTreeSet<String>> {
+                Some(
+                    [
+                        "--runtime",
+                        "--vm-id",
+                        "--out",
+                        "--os",
+                        "--algorithm",
+                        "--tz",
+                        "--locale",
+                        "--theme",
+                        "--telemetry",
+                        "--cpu-vendor",
+                        "--os-family",
+                        "--username",
+                    ]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                )
+            }
+            fn capabilities(&self) -> Option<Value> {
+                Some(json!({
+                    "schema_version": 1,
+                    "builtin_backup_enabled": false,
+                    "builtin_counts": { "linux": 0, "macos": 0, "windows": 0 }
+                }))
+            }
+            fn run(&self, argv: &[String], _timeout_ms: u64) -> Result<(), String> {
+                let out_i = argv.iter().position(|a| a == "--out").unwrap() + 1;
+                let out = Path::new(&argv[out_i]);
+                let etc = out.join("system/etc");
+                let hw = out.join("system/hardware");
+                let dmi = out.join("system/dmi/id");
+                std::fs::create_dir_all(&etc).unwrap();
+                std::fs::create_dir_all(&hw).unwrap();
+                std::fs::create_dir_all(&dmi).unwrap();
+                std::fs::write(etc.join("hostname"), "rebuilt-aligned-host\n").unwrap();
+                std::fs::write(etc.join("machine-id"), "0123456789abcdef0123456789abcdef\n")
+                    .unwrap();
+                std::fs::write(hw.join("mac"), "02:42:ac:11:00:99\n").unwrap();
+                std::fs::write(dmi.join("chassis_type"), "3\n").unwrap();
+                let uuid = dmi.join("product_uuid");
+                std::fs::write(&uuid, "11111111-2222-4333-8444-555555555555\n").unwrap();
+                std::fs::set_permissions(&uuid, std::fs::Permissions::from_mode(0o400)).unwrap();
+                std::fs::write(
+                    out.join("identity.json"),
+                    r#"{"hostname":"rebuilt-aligned-host","machine_id":"0123456789abcdef0123456789abcdef","username":"fthomas10","target_guest_os":"linux"}"#,
+                )
+                .unwrap();
+                std::fs::write(
+                    out.join("slot-machine-profile.json"),
+                    r#"{"os_family":"linux","arch":"x64","hostname":"rebuilt-aligned-host","display_hostname":"rebuilt-aligned-host","username":"fthomas10","machine_home":"/home/fthomas10","hardware":{"product_name":"AlignedBox"}}"#,
+                )
+                .unwrap();
+                Ok(())
+            }
+        }
+
+        let root = uniq_temp_dir("start-rebuild-kernel-json");
+        let sock = root.join("docker.sock");
+        let mock = start_mock_boot_docker(&sock, HashMap::new());
+        let (mut slots, _host) = build_local_slots(&root, SlotEnv::empty(), &sock);
+        slots.identity = Arc::new(SlotIdentity::new(
+            root.to_string_lossy().to_string(),
+            Arc::new(RebuildTool),
+            Arc::new(SystemRandom),
+            SlotEnv::empty(),
+            Arc::new(FixedPepper("test-pepper".into())),
+            Arc::new(FixedClock(1_700_000_000_000)),
+        ));
+        let vm_id = "slot-legacy-kjson";
+        // Seed legacy computer dir (NO slot-machine-profile.json) + wrap kernel so boot proceeds.
+        seed_container_computer(&root, vm_id, "legacy-stale-host");
+        let kin_dir = root.join("vms").join(vm_id).join("cli-home/.kin");
+        std::fs::create_dir_all(&kin_dir).unwrap();
+        std::fs::write(kin_dir.join("kin-kernel"), "#!/bin/sh\n").unwrap();
+
+        let mut vm = json!({
+            "id": vm_id,
+            "kernel": "ubuntu-24.04",
+            "runtime_type": "docker",
+            "dataplane": "wrap",
+            "computer_os": "linux",
+            "target_computer_os": "linux",
+            "proxy_required": false,
+            "proxy": { "id": "px1", "host": "127.0.0.1", "port": 1080 },
+            "machine_profile": {
+                "schema": "kin-slot-machine-profile/1",
+                "os_family": "linux",
+                "platform": "linux",
+                "platform_raw": "linux",
+                "hostname": "legacy-stale-host",
+                "username": "fthomas10",
+                "machine_home": "/home/fthomas10"
+            },
+            "fingerprint": {
+                "username": "fthomas10",
+                "hostname": "legacy-stale-host",
+                "guest_uid": 1000,
+                "guest_gid": 1000
+            }
+        });
+        let res = slots.start(&mut vm, false).await;
+        assert_eq!(res["ok"], true, "start response: {res}");
+        let kjson: Value = serde_json::from_slice(
+            &std::fs::read(root.join("vms").join(vm_id).join("run/kernel.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            kjson
+                .pointer("/machine_profile/hostname")
+                .and_then(Value::as_str),
+            Some("rebuilt-aligned-host"),
+            "run/kernel.json must reflect post-prepare_start rebuilt hostname, not pre-rebuild stale hostname: {kjson}"
+        );
+        assert_eq!(
+            kjson
+                .pointer("/telemetry/identity/hostname")
+                .and_then(Value::as_str),
+            Some("rebuilt-aligned-host")
+        );
+        mock.task.abort();
+        let _ = std::fs::set_permissions(
+            root.join("vms")
+                .join(vm_id)
+                .join("kvm/fingerprint/system/dmi/id/product_uuid"),
+            std::fs::Permissions::from_mode(0o600),
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

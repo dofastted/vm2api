@@ -298,9 +298,11 @@ pub struct SlotFacts {
 pub struct PhysicalPersonaFacts {
     pub sys_dmi_id: bool,
     pub usr_lib_os_release: bool,
+    pub etc_debian_version: bool,
     pub etc_timezone: bool,
     pub proc_cpuinfo: bool,
     pub proc_meminfo: bool,
+    pub usr_sbin_ioreg: bool,
     pub host_alias: bool,
 }
 
@@ -370,11 +372,28 @@ pub fn ensure_persona_proc_files(fingerprint_dir: &std::path::Path) -> (bool, bo
     let stepping = read_trimmed(&hw.join("cpu_stepping"))
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(0);
-    let (mhz, cache_kb, bogomips, flags, bugs) = if is_amd {
+    let custom_mhz = read_trimmed(&hw.join("cpu_mhz"))
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&m| (400..=10_000).contains(&m));
+    let (
+        default_mhz,
+        cache_kb,
+        bogomips,
+        microcode,
+        cpuid_level,
+        tlb_line,
+        addr_sizes,
+        flags,
+        bugs,
+    ) = if is_amd {
         (
             "3400.000",
             "512 KB",
             "7785.40",
+            "0xa50000d",
+            "16",
+            "TLB size\t: 2560 4K pages\n",
+            "48 bits physical, 48 bits virtual",
             "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good nopl nonstop_tsc cpuid extd_apicid aperfmperf rapl pni pclmulqdq monitor ssse3 fma cx16 sse4_1 sse4_2 movbe popcnt aes xsave avx f16c rdrand lahf_lm cmp_legacy svm extapic cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw ibs skinit wdt tce topoext perfctr_core perfctr_nb bpext perfctr_llc mwaitx cpb cat_l3 cdp_l3 hw_pstate ssbd mba ibrs ibpb stibp vmmcall fsgsbase bmi1 avx2 smep bmi2 erms invpcid cqm rdt_a rdseed adx smap clflushopt clwb sha_ni xsaveopt xsavec xgetbv1 xsaves clzero irperf xsaveerptr rdpru wbnoinvd cppc arat npt lbrv svm_lock nrip_save tsc_scale vmcb_clean flushbyasid decodeassists pausefilter pfthreshold avic v_vmsave_vmload vgif v_spec_ctrl umip pku ospke vaes vpclmulqdq rdpid overflow_recov succor smca fsrm",
             "sysret_ss_attrs spectre_v1 spectre_v2 spec_store_bypass srso",
         )
@@ -383,43 +402,22 @@ pub fn ensure_persona_proc_files(fingerprint_dir: &std::path::Path) -> (bool, bo
             "2600.000",
             "18432 KB",
             "5200.00",
+            "0x430",
+            "32",
+            "",
+            "39 bits physical, 48 bits virtual",
             "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts acpi mmx fxsr sse sse2 ss ht tm pbe syscall nx pdpe1gb rdtscp lm constant_tsc art arch_perfmon pebs bts rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq dtes64 monitor ds_cpl vmx smx est tm2 ssse3 sdbg fma cx16 xtpr pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand lahf_lm abm 3dnowprefetch cpuid_fault epb invpcid_single ssbd ibrs ibpb stibp ibrs_enhanced tpr_shadow vnmi flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid rdseed adx smap clflushopt clwb intel_pt sha_ni xsaveopt xsavec xgetbv1 xsaves split_lock_detect avx_vnni dtherm ida arat pln pts hwp hwp_notify hwp_act_window hwp_epp hwp_pkg_req hfi umip pku ospke waitpkg gfni vaes vpclmulqdq rdpid movdiri movdir64b fsrm md_clear serialize arch_lbr ibt flush_l1d arch_capabilities",
             "spectre_v1 spectre_v2 spec_store_bypass swapgs eibrs_pbrsb bhi",
         )
     };
+    let mhz = custom_mhz
+        .map(|m| format!("{m}.000"))
+        .unwrap_or_else(|| default_mhz.to_string());
     let mut cpuinfo = String::new();
     for i in 0..logical {
         let core_id = i % cores;
         cpuinfo.push_str(&format!(
-            "processor	: {i}
-vendor_id	: {vendor_id}
-cpu family	: {family}
-model		: {model}
-model name	: {brand}
-stepping	: {stepping}
-microcode	: 0xa50000d
-cpu MHz		: {mhz}
-cache size	: {cache_kb}
-physical id	: 0
-siblings	: {logical}
-core id		: {core_id}
-cpu cores	: {cores}
-apicid		: {i}
-initial apicid	: {i}
-fpu		: yes
-fpu_exception	: yes
-cpuid level	: 22
-wp		: yes
-flags		: {flags}
-bugs		: {bugs}
-bogomips	: {bogomips}
-TLB size	: 2560 4K pages
-clflush size	: 64
-cache_alignment	: 64
-address sizes	: 48 bits physical, 48 bits virtual
-power management:
-
-"
+            "processor\t: {i}\nvendor_id\t: {vendor_id}\ncpu family\t: {family}\nmodel\t\t: {model}\nmodel name\t: {brand}\nstepping\t: {stepping}\nmicrocode\t: {microcode}\ncpu MHz\t\t: {mhz}\ncache size\t: {cache_kb}\nphysical id\t: 0\nsiblings\t: {logical}\ncore id\t\t: {core_id}\ncpu cores\t: {cores}\napicid\t\t: {i}\ninitial apicid\t: {i}\nfpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: {cpuid_level}\nwp\t\t: yes\nflags\t\t: {flags}\nbugs\t\t: {bugs}\nbogomips\t: {bogomips}\n{tlb_line}clflush size\t: 64\ncache_alignment\t: 64\naddress sizes\t: {addr_sizes}\npower management:\n\n"
         ));
     }
 
@@ -932,7 +930,7 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
         true,
     ));
     if s.regular_etc_targets {
-        for name in ["os-release", "localtime", "timezone"] {
+        for name in ["os-release", "debian_version", "localtime", "timezone"] {
             if s.etc_regular_files.iter().any(|f| f == name) {
                 a.push(vol(
                     h.host_of(&jspath::join(&[&etc, name])),
@@ -941,11 +939,30 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
                 ));
             }
         }
+        // Also bind /usr/lib/os-release alongside /etc/os-release so tools probing either path match.
+        if s.physical_persona.usr_lib_os_release
+            || s.etc_regular_files.iter().any(|f| f == "os-release")
+        {
+            a.push(vol(
+                h.host_of(&jspath::join(&[&etc, "os-release"])),
+                "/usr/lib/os-release",
+                true,
+            ));
+        }
     } else {
         if s.physical_persona.usr_lib_os_release {
             a.push(vol(
                 h.host_of(&jspath::join(&[&etc, "os-release"])),
                 "/usr/lib/os-release",
+                true,
+            ));
+        }
+        if s.physical_persona.etc_debian_version
+            || s.etc_regular_files.iter().any(|f| f == "debian_version")
+        {
+            a.push(vol(
+                h.host_of(&jspath::join(&[&etc, "debian_version"])),
+                "/etc/debian_version",
                 true,
             ));
         }
@@ -956,6 +973,22 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
                 true,
             ));
         }
+    }
+    if s.physical_persona.usr_sbin_ioreg
+        && crate::identity::computer::slot_computer_os(vm, None) == "macos"
+    {
+        a.push(vol(
+            h.host_of(&jspath::join(&[
+                &computer_dir,
+                "persona",
+                "usr",
+                "local",
+                "bin",
+                "ioreg",
+            ])),
+            "/usr/sbin/ioreg",
+            true,
+        ));
     }
     if s.physical_persona.sys_dmi_id && h.sys_dmi_id {
         a.push(vol(
@@ -1397,6 +1430,10 @@ fn kvm_runner_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
         format!("KIN_KVM_MACHINE_ID={machine_id}"),
         format!("KIN_KVM_ACCEL={}", s.accel),
         format!("KIN_SLOT_USER={}", slot_user(vm, &mode, env)),
+        format!(
+            "KIN_TARGET_GUEST_OS={}",
+            crate::identity::computer::slot_computer_os(vm, None)
+        ),
         "KIN_KVM_SMBIOS_ARGS_FILE=/slot/kvm/fingerprint/qemu-smbios.args".into(),
         "KIN_KVM_HW_PLAN_FILE=/slot/kvm/fingerprint/hardware.json".into(),
         "KIN_KVM_SHARES=home,run".to_string(),
@@ -1746,9 +1783,11 @@ mod tests {
             physical_persona: PhysicalPersonaFacts {
                 sys_dmi_id: true,
                 usr_lib_os_release: true,
+                etc_debian_version: false,
                 etc_timezone: true,
                 proc_cpuinfo: true,
                 proc_meminfo: true,
+                usr_sbin_ioreg: false,
                 host_alias: true,
             },
             ..SlotFacts::default()
@@ -1801,5 +1840,55 @@ mod tests {
             .filter(|a| !matches!(a, RunArg::Volume { target, .. } if target == SYS_DMI_ID))
             .collect();
         assert_eq!(without_dmi.args.iter().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn ensure_persona_proc_files_separates_intel_and_amd_cpuinfo() {
+        let tmp = std::env::temp_dir().join(format!("vm2-proc-cpuinfo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let hw = tmp.join("system").join("hardware");
+        std::fs::create_dir_all(&hw).unwrap();
+
+        std::fs::write(
+            hw.join("cpu_brand"),
+            "13th Gen Intel(R) Core(TM) i7-13700\n",
+        )
+        .unwrap();
+        std::fs::write(hw.join("logical_cpus"), "4\n").unwrap();
+        std::fs::write(hw.join("physical_cores"), "4\n").unwrap();
+        std::fs::write(hw.join("cpu_family"), "6\n").unwrap();
+        std::fs::write(hw.join("cpu_model"), "183\n").unwrap();
+        std::fs::write(hw.join("cpu_stepping"), "1\n").unwrap();
+        std::fs::write(hw.join("ram_bytes"), "17179869184\n").unwrap();
+        let intel_res = ensure_persona_proc_files(&tmp);
+        assert!(intel_res.0 && intel_res.1);
+        let intel_txt = std::fs::read_to_string(tmp.join("system/proc/cpuinfo")).unwrap();
+        assert!(intel_txt.contains("vendor_id\t: GenuineIntel"));
+        assert!(intel_txt.contains("microcode\t: 0x430"));
+        assert!(intel_txt.contains("cpuid level\t: 32"));
+        assert!(
+            !intel_txt.contains("TLB size"),
+            "Intel cpuinfo must not emit AMD TLB size"
+        );
+        assert!(!intel_txt.contains("hypervisor"));
+
+        std::fs::write(
+            hw.join("cpu_brand"),
+            "AMD Ryzen 7 7800X3D 8-Core Processor\n",
+        )
+        .unwrap();
+        std::fs::write(hw.join("cpu_family"), "25\n").unwrap();
+        std::fs::write(hw.join("cpu_model"), "97\n").unwrap();
+        std::fs::write(hw.join("cpu_stepping"), "2\n").unwrap();
+        let _ = std::fs::remove_file(tmp.join("system/proc/cpuinfo"));
+        let amd_res = ensure_persona_proc_files(&tmp);
+        assert!(amd_res.0);
+        let amd_txt = std::fs::read_to_string(tmp.join("system/proc/cpuinfo")).unwrap();
+        assert!(amd_txt.contains("vendor_id\t: AuthenticAMD"));
+        assert!(amd_txt.contains("TLB size\t: 2560 4K pages"));
+        assert!(amd_txt.contains("microcode\t: 0xa50000d"));
+        assert!(!amd_txt.contains("hypervisor"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

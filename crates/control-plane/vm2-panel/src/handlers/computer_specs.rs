@@ -185,10 +185,56 @@ async fn delete_spec(State(state): State<PanelState>, Path(id): Path<String>) ->
     }
 }
 
+fn computer_capabilities_for(state: &PanelState, st: &ComputerSpecStore) -> Value {
+    let repo_root = state
+        .slots
+        .as_ref()
+        .and_then(|s| {
+            s.lifecycle
+                .as_ref()
+                .map(|lc| lc.deps.store.project_root().to_string())
+                .or_else(|| s.data.project())
+        })
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| {
+            st.root()
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+    let env = vm2_slot::env::SlotEnv::from_process();
+    vm2_slot::identity::computer::probe_kin_computer_capabilities(&env, &repo_root).unwrap_or_else(
+        || {
+            json!({
+                "schema_version": 1,
+                "builtin_backup_enabled": false,
+                "builtin_counts": {
+                    "linux": 0,
+                    "macos": 0,
+                    "macos_arm64": 0,
+                    "macos_x64": 0,
+                    "windows": 0,
+                },
+                "supported_os": ["linux", "macos", "windows"],
+                "algorithms": ["auto", "real_db", "synthetic"],
+            })
+        },
+    )
+}
+
 async fn database_summary(State(state): State<PanelState>) -> Response {
     let st = try_resp!(store(&state));
     match st.database_summary() {
-        Ok(v) => ok(v),
+        Ok(mut v) => {
+            if let Some(o) = v.as_object_mut() {
+                o.insert(
+                    "capabilities".into(),
+                    computer_capabilities_for(&state, &st),
+                );
+            }
+            ok(v)
+        }
         Err(e) => err(&e),
     }
 }
@@ -245,7 +291,7 @@ async fn template(Extension(meta): Extension<RequestMeta>) -> Response {
     let kind = url::form_urlencoded::parse(meta.search.trim_start_matches('?').as_bytes())
         .find(|(k, _)| k == "kind")
         .map(|(_, v)| v.into_owned())
-        .unwrap_or_else(|| "pc".into());
+        .unwrap_or_else(|| "linux".into());
     match database_template(&kind) {
         Some(t) => {
             let name = format!("computer-db-{kind}-template.json");
@@ -266,13 +312,21 @@ async fn template(Extension(meta): Extension<RequestMeta>) -> Response {
             )
                 .into_response()
         }
-        None => err(&SpecError::new(400, "invalid_kind", "kind 应为 pc")),
+        None => err(&SpecError::new(
+            400,
+            "invalid_kind",
+            "kind 应为 linux、windows、macos 或 pc",
+        )),
     }
 }
 
 pub fn create_options_sources(state: &PanelState) -> Value {
     let Some(st) = state.slots.as_ref().and_then(|s| s.computer_specs.clone()) else {
-        return json!({ "custom_specs": [], "computer_database": null });
+        return json!({
+            "custom_specs": [],
+            "computer_database": null,
+            "computer_capabilities": null,
+        });
     };
     // Unreadable spec list must surface as null (unavailable), never empty.
     let specs = st.list_specs().ok().map(|list| {
@@ -287,7 +341,12 @@ pub fn create_options_sources(state: &PanelState) -> Value {
             "kinds": db["kinds"], "distribution": db["distribution"],
         })
     });
-    json!({ "custom_specs": specs, "computer_database": database })
+    let capabilities = computer_capabilities_for(state, &st);
+    json!({
+        "custom_specs": specs,
+        "computer_database": database,
+        "computer_capabilities": capabilities,
+    })
 }
 
 #[cfg(test)]
@@ -435,7 +494,7 @@ mod tests {
                 "chip_brand": "Apple M2", "cores_total": 8, "cores_perf": 4, "cores_eff": 4, "ram_gb": 16 } }),
         )
         .await;
-        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(s, StatusCode::OK);
 
         let (s, body) = call(
             &st,
@@ -464,7 +523,7 @@ mod tests {
         assert_eq!(body["data"]["report"]["added"], 3);
         assert_eq!(
             body["data"]["database"]["distribution"],
-            json!({ "macos": 0, "pc": 3 })
+            json!({ "linux": 3, "windows": 0, "macos": 0, "pc": 3 })
         );
         assert!(
             !body.to_string().contains("\"profile\""),
@@ -480,7 +539,13 @@ mod tests {
                 Value::Null,
             )
             .await;
-            assert_eq!(list["data"]["items"][0]["id"], spec_id.as_str());
+            assert!(
+                list["data"]["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|it| it["id"] == spec_id.as_str())
+            );
             let (_, db) = call(
                 &st,
                 who.clone(),
@@ -491,7 +556,13 @@ mod tests {
             .await;
             assert_eq!(db["data"]["entries"], 3);
             let opts = super::create_options_sources(&st);
-            assert_eq!(opts["custom_specs"][0]["id"], spec_id.as_str());
+            assert!(
+                opts["custom_specs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|it| it["id"] == spec_id.as_str())
+            );
             assert_eq!(opts["computer_database"]["distribution"]["pc"], 3);
         }
         let mut edited = pc_spec();
@@ -627,7 +698,10 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(body["data"]["valid"], true);
-        assert_eq!(body["data"]["distribution"], json!({ "macos": 0, "pc": 3 }));
+        assert_eq!(
+            body["data"]["distribution"],
+            json!({ "linux": 3, "windows": 0, "macos": 0, "pc": 3 })
+        );
         assert!(!root.exists() || std::fs::read_dir(&root).unwrap().next().is_none());
 
         let big = json!({ "content": "x".repeat(2 * 1024 * 1024 + 16) });
@@ -643,16 +717,18 @@ mod tests {
             (s, body["error"]["code"].as_str()),
             (StatusCode::PAYLOAD_TOO_LARGE, Some("payload_too_large"))
         );
-        let (s, _) = call(
-            &st,
-            a.clone(),
-            "GET",
-            "/api/panel/computer-databases/template?kind=pc",
-            Value::Null,
-        )
-        .await;
-        assert_eq!(s, StatusCode::OK);
-        for bad in ["macos", "../x"] {
+        for ok_kind in ["pc", "linux", "macos", "windows"] {
+            let (s, _) = call(
+                &st,
+                a.clone(),
+                "GET",
+                &format!("/api/panel/computer-databases/template?kind={ok_kind}"),
+                Value::Null,
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "{ok_kind}");
+        }
+        for bad in ["solaris", "../x"] {
             let (s, _) = call(
                 &st,
                 a.clone(),
@@ -667,7 +743,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn macos_database_templates_are_rejected_without_writing() {
+    async fn macos_database_templates_validate_and_import_cleanly() {
         const MAC_SAMPLE: &str = include_str!(
             "../../../vm2-slot/tests/fixtures/computer-corpus/macos_machine_profiles.sample.json"
         );
@@ -683,9 +759,10 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::OK);
-        assert_eq!(body["data"]["valid"], false, "{body}");
+        assert_eq!(body["data"]["valid"], true, "{body}");
+        assert_eq!(body["data"]["distribution"]["macos"], 2);
         assert!(!root.exists() || std::fs::read_dir(&root).unwrap().next().is_none());
-        let (s, _) = call(
+        let (s, body) = call(
             &st,
             a,
             "POST",
@@ -693,8 +770,8 @@ mod tests {
             json!({ "content": MAC_SAMPLE }),
         )
         .await;
-        assert_eq!(s, StatusCode::BAD_REQUEST);
-        assert!(!root.exists() || std::fs::read_dir(&root).unwrap().next().is_none());
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["database"]["distribution"]["macos"], 2);
         let _ = std::fs::remove_dir_all(root);
     }
 

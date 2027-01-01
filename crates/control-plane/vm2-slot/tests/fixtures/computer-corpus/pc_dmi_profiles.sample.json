@@ -1,39 +1,39 @@
 [
  {
-  "profile_id": "Desktop/Dell/OptiPlex/OptiPlex 7010 SFF/D7010SFF",
+  "profile_id": "Desktop/Example/Workstation/WS-500",
   "category": "Desktop",
-  "vendor_key": "dell",
+  "vendor_key": "example",
   "smbios_version": "3.5",
   "bios": {
-   "Vendor": "Dell Inc.",
+   "Vendor": "Example Firmware Corp.",
    "Version": "1.11.0",
    "Release Date": "11/02/2023",
    "BIOS Revision": "1.11"
   },
   "system": {
-   "Manufacturer": "Dell Inc.",
-   "Product Name": "OptiPlex SFF 7010",
+   "Manufacturer": "Example Systems Inc.",
+   "Product Name": "Workstation WS-500",
    "Version": "A01",
-   "SKU Number": "0BDF",
-   "Family": "OptiPlex"
+   "SKU Number": "EX-WS500",
+   "Family": "Workstation"
   },
   "baseboard": {
-   "Manufacturer": "Dell Inc.",
-   "Product Name": "0P03K2",
+   "Manufacturer": "Example Systems Inc.",
+   "Product Name": "MB-WS500",
    "Version": "A00",
    "Location In Chassis": "Chassis Interior"
   },
   "chassis": {
-   "Manufacturer": "Dell Inc.",
+   "Manufacturer": "Example Systems Inc.",
    "Type": "Low Profile Desktop",
    "Version": "A01",
-   "SKU Number": "0BDF-SFF"
+   "SKU Number": "EX-WS500-SFF"
   },
   "processor": {
    "Socket Designation": "LGA1700",
    "Manufacturer": "Intel(R) Corporation",
    "Version": "13th Gen Intel(R) Core(TM) i5-13500",
-   "Part Number": "BX8071513500",
+   "Part Number": "EX-CPU-13500",
    "cpu_family_num": 6,
    "cpu_model_num": 191,
    "cpu_stepping_num": 2,
@@ -52,8 +52,8 @@
     "Bank Locator": "BANK 0",
     "Type": "DDR4",
     "Speed": "3200 MT/s",
-    "Manufacturer": "SK Hynix",
-    "Part Number": "HMAA2GU6CJR8N-XN"
+    "Manufacturer": "Example Memory",
+    "Part Number": "EX-DDR4-16G"
    },
    {
     "Size": "16 GB",
@@ -61,18 +61,18 @@
     "Bank Locator": "BANK 2",
     "Type": "DDR4",
     "Speed": "3200 MT/s",
-    "Manufacturer": "SK Hynix",
-    "Part Number": "HMAA2GU6CJR8N-XN"
+    "Manufacturer": "Example Memory",
+    "Part Number": "EX-DDR4-16G"
    }
   ],
   "disk_hint": {
    "bus": "nvme",
-   "model": "PC801 NVMe SK hynix 512GB",
-   "firmware": "HPS0"
+   "model": "Example NVMe SSD 512GB",
+   "firmware": "FW01"
   },
   "acpi": {
-   "oem_id": "DELL",
-   "oem_table_id": "CBX3"
+   "oem_id": "EXMP",
+   "oem_table_id": "EXWS"
   },
   "os_release": {
    "id": "ubuntu",
@@ -91,40 +91,40 @@
   }
  },
  {
-  "profile_id": "Mini Pc/Dell/OptiPlex/OptiPlex 3090 Micro/D3090MFF",
+  "profile_id": "Mini Pc/Example/Compact/M300",
   "category": "Mini PC",
-  "vendor_key": "dell",
+  "vendor_key": "example",
   "smbios_version": "3.3",
   "bios": {
-   "Vendor": "Dell Inc.",
+   "Vendor": "Example Firmware Corp.",
    "Version": "2.14.0",
    "Release Date": "08/15/2023",
    "BIOS Revision": "2.14"
   },
   "system": {
-   "Manufacturer": "Dell Inc.",
-   "Product Name": "OptiPlex 3090 Micro",
+   "Manufacturer": "Example Systems Inc.",
+   "Product Name": "Compact M300",
    "Version": "A00",
-   "SKU Number": "0A61",
-   "Family": "OptiPlex"
+   "SKU Number": "EX-M300",
+   "Family": "Compact"
   },
   "baseboard": {
-   "Manufacturer": "Dell Inc.",
-   "Product Name": "0H4J7C",
+   "Manufacturer": "Example Systems Inc.",
+   "Product Name": "MB-M300",
    "Version": "A00",
    "Location In Chassis": "System Board"
   },
   "chassis": {
-   "Manufacturer": "Dell Inc.",
+   "Manufacturer": "Example Systems Inc.",
    "Type": "Mini PC",
    "Version": "A00",
-   "SKU Number": "0A61-MFF"
+   "SKU Number": "EX-M300-MINI"
   },
   "processor": {
    "Socket Designation": "LGA1200",
    "Manufacturer": "Intel(R) Corporation",
    "Version": "Intel(R) Core(TM) i5-10500T CPU @ 2.30GHz",
-   "Part Number": "CM8070104290311",
+   "Part Number": "EX-CPU-10500T",
    "cpu_family_num": 6,
    "cpu_model_num": 165,
    "cpu_stepping_num": 3,
@@ -138,138 +138,129 @@
   "mem_array_max_gb": 64,
   "mem_devices": [
    {
-    "Size": "8 GB",
-    "Locator": "DIMM A",
+    "Size": "16 GB",
+    "Locator": "DIMM1",
     "Bank Locator": "BANK 0",
     "Type": "DDR4",
     "Speed": "2666 MT/s",
-    "Manufacturer": "Micron",
-    "Part Number": "8ATF1G64HZ-3G2J1"
-   },
-   {
-    "Size": "8 GB",
-    "Locator": "DIMM B",
-    "Bank Locator": "BANK 2",
-    "Type": "DDR4",
-    "Speed": "2666 MT/s",
-    "Manufacturer": "Micron",
-    "Part Number": "8ATF1G64HZ-3G2J1"
+    "Manufacturer": "Example Memory",
+    "Part Number": "EX-DDR4-16G-SO"
    }
   ],
   "disk_hint": {
    "bus": "nvme",
-   "model": "KBG40ZNS256G NVMe KIOXIA 256GB",
-   "firmware": "10410105"
+   "model": "Example NVMe SSD 512GB",
+   "firmware": "FW02"
   },
   "acpi": {
-   "oem_id": "DELL",
-   "oem_table_id": "CBX3"
+   "oem_id": "EXMP",
+   "oem_table_id": "EXMN"
   },
   "os_release": {
-   "id": "ubuntu",
-   "name": "Ubuntu",
-   "version_id": "24.04",
-   "version": "24.04.1 LTS (Noble Numbat)",
-   "version_codename": "noble",
-   "pretty_name": "Ubuntu 24.04.1 LTS",
+   "id": "debian",
+   "name": "Debian GNU/Linux",
+   "version_id": "12",
+   "version": "12 (bookworm)",
+   "version_codename": "bookworm",
+   "pretty_name": "Debian GNU/Linux 12 (bookworm)",
    "id_like": "debian",
-   "home_url": "https://www.ubuntu.com/"
+   "home_url": "https://www.debian.org/"
   },
   "kernel_profile": {
-   "release": "6.11.0-19-generic",
-   "version": "#19-Ubuntu SMP PREEMPT_DYNAMIC Fri Feb 14 13:18:22 UTC 2025",
-   "proc_mid": "(buildd@lcy02-amd64-043) (x86_64-linux-gnu-gcc-13 (Ubuntu 13.3.0-6ubuntu2~24.04) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42)"
+   "release": "6.1.0-32-amd64",
+   "version": "#1 SMP PREEMPT_DYNAMIC Debian 6.1.129-1 (2025-03-06)",
+   "proc_mid": "(debian-kernel@lists.debian.org) (gcc-12 (Debian 12.2.0-14) 12.2.0, GNU ld (GNU Binutils for Debian) 2.40)"
   }
  },
  {
-  "profile_id": "Workstation/Dell/Precision/Precision 3660 Tower/DP3660T",
+  "profile_id": "Workstation/Example/Tower/T700",
   "category": "Workstation",
-  "vendor_key": "dell",
+  "vendor_key": "example",
   "smbios_version": "3.5",
   "bios": {
-   "Vendor": "Dell Inc.",
+   "Vendor": "Example Firmware Corp.",
    "Version": "2.12.1",
-   "Release Date": "12/18/2023",
+   "Release Date": "04/18/2024",
    "BIOS Revision": "2.12"
   },
   "system": {
-   "Manufacturer": "Dell Inc.",
-   "Product Name": "Precision 3660",
+   "Manufacturer": "Example Systems Inc.",
+   "Product Name": "Tower T700",
    "Version": "A02",
-   "SKU Number": "0B27",
-   "Family": "Precision"
+   "SKU Number": "EX-T700",
+   "Family": "Tower"
   },
   "baseboard": {
-   "Manufacturer": "Dell Inc.",
-   "Product Name": "0PR88G",
+   "Manufacturer": "Example Systems Inc.",
+   "Product Name": "MB-T700",
    "Version": "A01",
-   "Location In Chassis": "Mainboard Bay"
+   "Location In Chassis": "Main Chassis"
   },
   "chassis": {
-   "Manufacturer": "Dell Inc.",
+   "Manufacturer": "Example Systems Inc.",
    "Type": "Tower",
    "Version": "A02",
-   "SKU Number": "0B27-TWR"
+   "SKU Number": "EX-T700-TWR"
   },
   "processor": {
-   "Socket Designation": "LGA1700",
-   "Manufacturer": "Intel(R) Corporation",
-   "Version": "13th Gen Intel(R) Core(TM) i7-13700K",
-   "Part Number": "BX8071513700K",
-   "cpu_family_num": 6,
-   "cpu_model_num": 183,
-   "cpu_stepping_num": 1,
-   "core_count_num": 16,
-   "thread_count_num": 24,
-   "max_speed_mhz": 5400,
+   "Socket Designation": "AM4",
+   "Manufacturer": "Advanced Micro Devices, Inc.",
+   "Version": "AMD Ryzen 7 5700X 8-Core Processor",
+   "Part Number": "EX-CPU-5700X",
+   "cpu_family_num": 25,
+   "cpu_model_num": 33,
+   "cpu_stepping_num": 2,
+   "core_count_num": 8,
+   "thread_count_num": 16,
+   "max_speed_mhz": 4600,
    "current_speed_mhz": 3400,
-   "cpuid_vendor": "GenuineIntel",
-   "cpu_model_id": "13th Gen Intel(R) Core(TM) i7-13700K"
+   "cpuid_vendor": "AuthenticAMD",
+   "cpu_model_id": "AMD Ryzen 7 5700X 8-Core Processor"
   },
   "mem_array_max_gb": 128,
   "mem_devices": [
    {
-    "Size": "32 GB",
-    "Locator": "DIMM1",
-    "Bank Locator": "BANK 0",
-    "Type": "DDR5",
-    "Speed": "4800 MT/s",
-    "Manufacturer": "Samsung",
-    "Part Number": "M323R4GA3BB0-CQKOD"
+    "Size": "16 GB",
+    "Locator": "DIMM_A2",
+    "Bank Locator": "P0 CHANNEL A",
+    "Type": "DDR4",
+    "Speed": "3200 MT/s",
+    "Manufacturer": "Example Memory",
+    "Part Number": "EX-DDR4-16G-2"
    },
    {
-    "Size": "32 GB",
-    "Locator": "DIMM2",
-    "Bank Locator": "BANK 2",
-    "Type": "DDR5",
-    "Speed": "4800 MT/s",
-    "Manufacturer": "Samsung",
-    "Part Number": "M323R4GA3BB0-CQKOD"
+    "Size": "16 GB",
+    "Locator": "DIMM_B2",
+    "Bank Locator": "P0 CHANNEL B",
+    "Type": "DDR4",
+    "Speed": "3200 MT/s",
+    "Manufacturer": "Example Memory",
+    "Part Number": "EX-DDR4-16G-2"
    }
   ],
   "disk_hint": {
    "bus": "nvme",
-   "model": "PM9A1 NVMe Samsung 1024GB",
-   "firmware": "GXA7801Q"
+   "model": "Example NVMe SSD 1TB",
+   "firmware": "FW03"
   },
   "acpi": {
-   "oem_id": "DELL",
-   "oem_table_id": "CBX3"
+   "oem_id": "EXMP",
+   "oem_table_id": "EXTW"
   },
   "os_release": {
-   "id": "ubuntu",
-   "name": "Ubuntu",
-   "version_id": "22.04",
-   "version": "22.04.5 LTS (Jammy Jellyfish)",
-   "version_codename": "jammy",
-   "pretty_name": "Ubuntu 22.04.5 LTS",
+   "id": "debian",
+   "name": "Debian GNU/Linux",
+   "version_id": "13",
+   "version": "13 (trixie)",
+   "version_codename": "trixie",
+   "pretty_name": "Debian GNU/Linux 13 (trixie)",
    "id_like": "debian",
-   "home_url": "https://www.ubuntu.com/"
+   "home_url": "https://www.debian.org/"
   },
   "kernel_profile": {
-   "release": "6.8.0-52-generic",
-   "version": "#53~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC Wed Jan 15 19:18 UTC",
-   "proc_mid": "(buildd@lcy02-amd64-061) (x86_64-linux-gnu-gcc-12 (Ubuntu 12.3.0-1ubuntu1~22.04) 12.3.0, GNU ld (GNU Binutils for Ubuntu) 2.38)"
+   "release": "6.12.21-amd64",
+   "version": "#1 SMP PREEMPT_DYNAMIC Debian 6.12.21-1 (2025-03-30)",
+   "proc_mid": "(debian-kernel@lists.debian.org) (gcc-14 (Debian 14.2.0-19) 14.2.0, GNU ld (GNU Binutils for Debian) 2.44)"
   }
  }
 ]
