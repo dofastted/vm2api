@@ -70,6 +70,48 @@ fn soonest_reset_tiebreak(sa: &NodeMetricsSnapshot, sb: &NodeMetricsSnapshot) ->
     }
 }
 
+pub(crate) fn apply_quota_weights(pool: &PoolConfig, candidates: &mut [AdmittedCandidate<'_>]) {
+    if pool.intra_tier_strategy != IntraTierStrategy::QuotaBalanced {
+        return;
+    }
+    let bucket = |c: &AdmittedCandidate<'_>| (role_ordinal(c.member_role), c.effective_weight_tier);
+    let mut samples = BTreeMap::<_, Vec<u32>>::new();
+    for c in candidates
+        .iter()
+        .filter(|c| c.restricted_band == 0 && !c.metrics.quota_observed)
+    {
+        samples.entry(bucket(c)).or_default();
+    }
+    if !samples.is_empty() {
+        for c in candidates
+            .iter()
+            .filter(|c| c.restricted_band == 0 && c.metrics.quota_observed)
+        {
+            if let Some(values) = samples.get_mut(&bucket(c)) {
+                values.push(c.metrics.quota_headroom_bps());
+            }
+        }
+        for values in samples.values_mut() {
+            values.sort_unstable();
+        }
+    }
+    for c in candidates.iter_mut().filter(|c| c.restricted_band == 0) {
+        let remaining = if c.metrics.quota_observed {
+            c.metrics.quota_headroom_bps()
+        } else {
+            let values = &samples[&bucket(c)];
+            let n = values.len();
+            if n == 0 {
+                10_000
+            } else {
+                (values[(n - 1) / 2] + values[n / 2]) / 2
+            }
+        };
+        let factor = (remaining * remaining / 10_000).max(500);
+        c.sub_weight = ((c.sub_weight.max(1) * factor + 5_000) / 10_000).max(1);
+    }
+}
+
 pub fn rank_candidates_with_context<'a, 'b>(
     pool: &PoolConfig,
     eligible: &[&'a AdmittedCandidate<'b>],
@@ -153,7 +195,9 @@ pub fn rank_candidates_with_context<'a, 'b>(
                 Ordering::Equal
             };
             match strategy {
-                IntraTierStrategy::Balanced | IntraTierStrategy::LeastInflightSwrr => sb
+                IntraTierStrategy::Balanced
+                | IntraTierStrategy::QuotaBalanced
+                | IntraTierStrategy::LeastInflightSwrr => sb
                     .has_free_slot()
                     .cmp(&sa.has_free_slot())
                     .then(timeout_sink_ord)
@@ -211,12 +255,7 @@ pub fn rank_candidates_with_context<'a, 'b>(
             }
         });
 
-        if band == 0
-            && matches!(
-                strategy,
-                IntraTierStrategy::Balanced | IntraTierStrategy::CacheFirst
-            )
-        {
+        if band == 0 && (strategy.is_balanced() || strategy == IntraTierStrategy::CacheFirst) {
             let front_len = eligible_swrr_prefix_len(&group, strategy, machine_home, occupancy);
             if front_len > 1 {
                 sort_swrr_prefix(
@@ -431,10 +470,7 @@ pub fn commit_swrr_pick(
     swrr_states: &DashMap<TierBucketKey, Mutex<SwrrRound>>,
 ) {
     let strategy = pool.intra_tier_strategy.canonical();
-    if !matches!(
-        strategy,
-        IntraTierStrategy::Balanced | IntraTierStrategy::CacheFirst
-    ) {
+    if !strategy.is_balanced() && strategy != IntraTierStrategy::CacheFirst {
         return;
     }
     if picked.restricted_band != 0 {
@@ -491,9 +527,10 @@ pub fn commit_swrr_pick(
                     .currents
                     .entry(cand.node_key.clone())
                     .or_insert(baseline);
-                *cur = cur
-                    .saturating_add(cand.sub_weight.max(1) as i64)
-                    .clamp(-max_credit, max_credit);
+                *cur = cur.saturating_add(cand.sub_weight.max(1) as i64);
+                if !is_picked || strategy != IntraTierStrategy::QuotaBalanced {
+                    *cur = (*cur).clamp(-max_credit, max_credit);
+                }
             }
         }
         let picked_cur = round

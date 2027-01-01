@@ -2241,6 +2241,7 @@ fn parse_intra_tier_strategy(raw: &str) -> IntraTierStrategy {
         "fill" => IntraTierStrategy::Fill,
         "cache_first" | "cache-first" => IntraTierStrategy::CacheFirst,
         "ordered" => IntraTierStrategy::Ordered,
+        "quota_balanced" => IntraTierStrategy::QuotaBalanced,
         "least_inflight_swrr" => IntraTierStrategy::LeastInflightSwrr,
         _ => IntraTierStrategy::Balanced,
     }
@@ -2694,6 +2695,14 @@ mod strategy_resolution_tests {
         assert_eq!(
             resolve_db_pool_intra_tier_strategy("ordered", ProviderScope::Anthropic, resolved),
             IntraTierStrategy::Ordered
+        );
+        assert_eq!(
+            json!(resolve_db_pool_intra_tier_strategy(
+                "quota_balanced",
+                ProviderScope::Openai,
+                resolved
+            )),
+            "quota_balanced"
         );
         assert_eq!(
             resolve_db_pool_intra_tier_strategy(

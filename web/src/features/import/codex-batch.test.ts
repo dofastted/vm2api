@@ -2,8 +2,10 @@ import { QueryClient } from '@tanstack/react-query'
 import type { ProxyPoolPayload } from '@/types/panel-proxy'
 import type { VmProxySnap } from '@/types/panel-vm'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { useAuthStore } from '@/stores/auth-store'
 import { ApiError, api } from '@/lib/api'
 import {
+  currentBatchProxy,
   extractBatchProxyPool,
   PROXY_RANDOM,
   resolveBatchProxies,
@@ -67,6 +69,8 @@ function fakePanel(initialProxies?: VmProxySnap[], poolBindLimit = 5) {
   ).map((p) => ({ ...p, bound_vm_ids: [...(p.bound_vm_ids ?? [])] }))
   const state = {
     created: 0,
+    allocated: '',
+    reboundAfterWrite: '',
     badImport: '',
     badStart: '',
     degradedPoolIds: [] as string[],
@@ -77,6 +81,7 @@ function fakePanel(initialProxies?: VmProxySnap[], poolBindLimit = 5) {
       throw new ApiError(`账号已在槽位`, 409, 'account_exists')
     }
     slots.set(id, who)
+    if (state.reboundAfterWrite) slotProxy.set(id, state.reboundAfterWrite)
     return { vm: { email: `${who}@x.io` } }
   }
   vi.mocked(api).mockImplementation(async (path, opts = {}) => {
@@ -168,11 +173,16 @@ function fakePanel(initialProxies?: VmProxySnap[], poolBindLimit = 5) {
       state.created += 1
       const vm = `vm-${state.created}`
       slots.set(vm, null)
-      slotProxy.set(vm, pid)
+      slotProxy.set(vm, state.allocated || pid)
       row.bound_vm_ids = [...(row.bound_vm_ids ?? []), vm]
       return {
         vm: { id: vm },
-        allocated_proxy: { id: pid, host: row.host, port: row.port },
+        allocated_proxy: {
+          id: slotProxy.get(vm),
+          label: '服务端出口',
+          host: row.host,
+          port: row.port,
+        },
       }
     }
     if (path.endsWith('/vms/import')) {
@@ -180,6 +190,7 @@ function fakePanel(initialProxies?: VmProxySnap[], poolBindLimit = 5) {
     }
     if (path.endsWith('/generate-auth-url')) {
       return {
+        proxy_id: slotProxy.get(id),
         auth_url: `https://login/${id}`,
         session_id: `session-${id}`,
         state: `state-${id}`,
@@ -197,7 +208,10 @@ function fakePanel(initialProxies?: VmProxySnap[], poolBindLimit = 5) {
           boot: { rust_ok: false, rust: { error: 'kernel boot failed' } },
         }
       }
-      return { boot: { rust_ok: true } }
+      return {
+        boot: { rust_ok: true },
+        allocated_proxy: { id: slotProxy.get(id) },
+      }
     }
     if (path.endsWith('/openai-quota/refresh')) return {}
     if (method === 'DELETE') {
@@ -213,7 +227,14 @@ function fakePanel(initialProxies?: VmProxySnap[], poolBindLimit = 5) {
     }
     const held = slots.get(id)
     if (held === 'siwc') return { vm: { has_token: false, siwc: {} } }
-    return { vm: { has_token: Boolean(held) } }
+    return {
+      vm: {
+        id,
+        has_token: Boolean(held),
+        proxy_id: slotProxy.get(id),
+        proxy: { id: slotProxy.get(id), label: '服务端出口' },
+      },
+    }
   })
   return { slots, slotProxy, proxies, calls, state }
 }
@@ -234,6 +255,16 @@ const callback = (vm: string, who: string) =>
   `http://localhost:1455/auth/callback?code=${who}&state=state-${vm}`
 
 describe('批量代理选择与随机分散', () => {
+  it('显示服务端绑定，换绑和解绑都不回显旧代理', () => {
+    const row = { vmId: 'vm-a', proxyId: 'px-old', proxyLabel: '旧线路' }
+    const pool = extractBatchProxyPool({
+      proxies: [mkProxy('px-new', { label: '新线路', bound_vm_ids: ['vm-a'] })],
+    })
+    expect(currentBatchProxy(row, pool)).toContain('新线路')
+    expect(currentBatchProxy(row, pool)).toContain('不一致')
+    pool.proxies[0].bound_vm_ids = []
+    expect(currentBatchProxy(row, pool)).toBe('未绑定代理')
+  })
   it('随机只选可用、对 Codex 开放、非本地、有空位的代理并尽量分散', () => {
     const pool = extractBatchProxyPool({
       proxies: [
@@ -295,6 +326,109 @@ describe('Codex 批量上号', () => {
   beforeEach(() => {
     client = new QueryClient()
     useCodexBatch.setState({ rows: [] })
+  })
+
+  it('建槽分配了别的代理时停下，文件和授权都不继续', async () => {
+    const panel = fakePanel()
+    panel.state.allocated = 'px-2'
+    await startOauthBatch(client, ['px-1'])
+    await startFileBatch(client, await previewCodexAccounts([file('a', 'a')]), {
+      '0:/accounts/0': 'px-1',
+    })
+    await settled()
+    expect(rows().map((r) => r.status)).toEqual(['failed', 'failed'])
+    expect(rows().every((r) => r.message.includes('代理'))).toBe(true)
+    expect(
+      panel.calls.filter((c) =>
+        /generate-auth-url|vms\/import|\/start$/.test(c.path)
+      )
+    ).toHaveLength(0)
+  })
+
+  it('等待中换绑不换票，失败后清理空槽改选新代理，只用新链接上线', async () => {
+    const panel = fakePanel()
+    await startOauthBatch(client, ['px-1'])
+    await settled()
+    const original = rows()[0]
+    panel.slotProxy.set(original.vmId!, 'px-2')
+    submitCallbacks(client, callback(original.vmId!, 'a'))
+    await settled()
+    expect(rows()[0]).toMatchObject({ status: 'failed', link: undefined })
+    expect(rows()[0].message).toContain('重新生成')
+    expect(panel.calls.some((c) => c.path.endsWith('/exchange-code'))).toBe(
+      false
+    )
+    await retryRow(client, rows()[0])
+    expect(rows()[0].status).toBe('failed')
+    await removeLeftovers(client)
+    setRowProxyChoice(original.key, 'px-2')
+    await retryRow(client, rows()[0])
+    expect(rows()[0]).toMatchObject({ status: 'waiting', proxyId: 'px-2' })
+    expect(rows()[0].vmId).not.toBe(original.vmId)
+    submitCallbacks(client, callback(rows()[0].vmId!, 'a'))
+    await settled()
+    expect(rows()[0].status).toBe('done')
+    expect(panel.slotProxy.get(rows()[0].vmId!)).toBe('px-2')
+  })
+
+  it('换票后换绑不启动，恢复原代理后只开机', async () => {
+    const panel = fakePanel()
+    panel.state.reboundAfterWrite = 'px-2'
+    await startOauthBatch(client, ['px-1'])
+    await settled()
+    submitCallbacks(client, callback(rows()[0].vmId!, 'a'))
+    await settled()
+    expect(rows()[0]).toMatchObject({ status: 'failed', credentialed: true })
+    expect(panel.calls.some((c) => c.path.endsWith('/start'))).toBe(false)
+    panel.slotProxy.set(rows()[0].vmId!, 'px-1')
+    await retryRow(client, rows()[0])
+    expect(rows()[0].status).toBe('done')
+    expect(
+      panel.calls.filter((c) => c.path.endsWith('/exchange-code'))
+    ).toHaveLength(1)
+    expect(
+      panel.calls.find((c) => c.path.endsWith('/start'))?.body
+    ).toMatchObject({ expected_proxy_id: 'px-1' })
+  })
+
+  it('刷新后随机行仍能按原代理提交，不持久化文件或回调，退出即清空', async () => {
+    const saved = new Map<string, string>()
+    vi.stubGlobal('sessionStorage', {
+      getItem: (k: string) => saved.get(k) ?? null,
+      setItem: (k: string, v: string) => saved.set(k, v),
+      removeItem: (k: string) => saved.delete(k),
+    })
+    useAuthStore.setState({ token: 'panel-test', user: 'operator' })
+    const panel = fakePanel()
+    panel.state.badImport = 'b'
+    await startOauthBatch(client, [PROXY_RANDOM])
+    await startFileBatch(
+      client,
+      await previewCodexAccounts([file('b', 'b')]),
+      {}
+    )
+    await settled()
+    const { vmId, proxyId } = rows()[0]
+    expect(rows()[0].proxyLabel).toContain('服务端出口')
+    expect([...saved.values()].join('')).not.toMatch(
+      /rt-secret|panel-test|auth_json/
+    )
+    vi.resetModules()
+    const auth = await import('@/stores/auth-store')
+    auth.useAuthStore.setState({ token: 'panel-test', user: 'operator' })
+    const refreshed = await import('./codex-batch-store')
+    const restored = () => refreshed.useCodexBatch.getState().rows[0]
+    expect(restored()).toMatchObject({ vmId, proxyId, status: 'waiting' })
+    expect(
+      refreshed.submitCallbacks(client, callback(vmId!, 'after-refresh'))
+    ).toEqual([])
+    await vi.waitFor(() => expect(restored().status).toBe('done'))
+    expect(panel.slotProxy.get(vmId!)).toBe(proxyId)
+    expect([...saved.values()].join('')).not.toContain('after-refresh')
+    auth.useAuthStore.setState({ token: '', user: '' })
+    expect(saved.size).toBe(0)
+    useAuthStore.setState({ token: '', user: '' })
+    vi.unstubAllGlobals()
   })
 
   it('三个文件坏一个：两个上线并记录选中的随机代理，坏的写明原因并能换文件单独重试', async () => {

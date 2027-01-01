@@ -75,7 +75,11 @@ import {
   type ClaudeManualKind,
   type CodexManualKind,
 } from './account-import-model'
-import { extractBatchProxyPool } from './batch-proxy'
+import {
+  batchProxyDisplayLabel,
+  extractBatchProxyPool,
+  verifyProxy,
+} from './batch-proxy'
 
 const WEEKDAYS = [
   [0, '日'],
@@ -446,8 +450,9 @@ export function AccountImportFlow() {
   const [state, setState] = useState<AccountImportFormState>(
     INITIAL_ACCOUNT_IMPORT_FORM
   )
-  const [authSession, setAuthSession] =
-    useState<AccountImportAuthUrlResponse | null>(null)
+  const [authSession, setAuthSession] = useState<
+    (AccountImportAuthUrlResponse & { previousProxyId?: string | null }) | null
+  >(null)
   const [callbackInput, setCallbackInput] = useState('')
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [commitResult, setCommitResult] =
@@ -469,9 +474,22 @@ export function AccountImportFlow() {
   const patch = (partial: Partial<AccountImportFormState>) =>
     setState((prev) => ({ ...prev, ...partial }))
 
+  const changeExit = (partial: Partial<AccountImportFormState>) => {
+    setAuthSession(null)
+    setCallbackInput('')
+    patch(state.platform === 'openai' ? { ...partial, draft: null } : partial)
+  }
+
   const isCodex = state.platform === 'openai'
 
   const existing = state.targetMode === 'existing'
+  const target =
+    isCodex && existing
+      ? {
+          target_vm_id: state.targetVmId,
+          previous_proxy_id: currentProxyId ?? null,
+        }
+      : undefined
   const pool = extractBatchProxyPool(proxiesQ.data)
   const options = vmProxyOptions(proxies, pool.poolLimit, {
     vmId: existing ? selectedVm?.id : undefined,
@@ -490,19 +508,26 @@ export function AccountImportFlow() {
 
   const startAuth = useMutation({
     meta: { vmWrite: true },
-    mutationFn: () =>
-      api<AccountImportAuthUrlResponse>(
+    mutationFn: async () => {
+      const proxyId = resolveExit()
+      if (isCodex && existing && !selectedVm) throw new Error('请选择目标槽位')
+      const session = await api<AccountImportAuthUrlResponse>(
         '/api/panel/vms/account-import/auth-url',
         {
           method: 'POST',
           body: JSON.stringify({
             platform: state.platform,
             flavor: isCodex ? undefined : state.oauthFlavor,
-            proxy_id: resolveExit(),
+            proxy_id: proxyId,
+            ...target,
           }),
         }
-      ),
+      )
+      if (isCodex) verifyProxy(proxyId, session.proxy_id)
+      return { ...session, previousProxyId: target?.previous_proxy_id }
+    },
     onSuccess: (res) => {
+      if (isCodex && res.proxy_id) patch({ proxyId: res.proxy_id })
       setAuthSession(res)
       setCallbackInput('')
       toast.success('已生成 OAuth 授权链接，请在浏览器登录后粘贴回调链接')
@@ -512,10 +537,13 @@ export function AccountImportFlow() {
 
   const exchangeAuth = useMutation({
     meta: { vmWrite: true },
-    mutationFn: () => {
+    mutationFn: async () => {
       const code = callbackInput.trim()
       if (!code) throw new Error('请先粘贴授权回调链接或授权码')
-      return api<AccountImportExchangeResponse>(
+      if (isCodex) verifyProxy(state.proxyId, authSession?.proxy_id)
+      if (target && target.previous_proxy_id !== authSession?.previousProxyId)
+        throw new Error('目标槽位已换绑，请重新生成授权链接')
+      const exchanged = await api<AccountImportExchangeResponse>(
         '/api/panel/vms/account-import/exchange',
         {
           method: 'POST',
@@ -525,10 +553,13 @@ export function AccountImportFlow() {
             draft_scope_id: authSession?.draft_scope_id,
             session_id: authSession?.session_id,
             proxy_id: authSession?.proxy_id || resolveExit(),
+            ...target,
             code,
           }),
         }
       )
+      if (isCodex) verifyProxy(state.proxyId, exchanged.profile.proxy_id)
+      return exchanged
     },
     onSuccess: (res) => {
       setState((prev) =>
@@ -552,6 +583,12 @@ export function AccountImportFlow() {
     mutationFn: async () => {
       const valid = validateAccountImportForm(state, Date.now())
       if (!valid.ok) throw new Error(valid.error)
+      if (
+        target &&
+        state.entryMode === 'oauth' &&
+        target.previous_proxy_id !== authSession?.previousProxyId
+      )
+        throw new Error('目标槽位已换绑，请重新认证')
       const payload = buildAccountImportCommitPayload(
         existing && !state.proxyId
           ? state
@@ -561,7 +598,7 @@ export function AccountImportFlow() {
         '/api/panel/vms/account-import/commit',
         {
           method: 'POST',
-          body: JSON.stringify(payload),
+          body: JSON.stringify({ ...payload, ...target }),
         }
       )
     },
@@ -617,6 +654,9 @@ export function AccountImportFlow() {
 
   if (commitResult) {
     const vm = commitResult.vm
+    const bound = commitResult.created_new
+      ? commitResult.allocated_proxy
+      : vm.proxy
     return (
       <div className='max-w-2xl rounded-xl border border-[color:var(--status-ok-border)] bg-card p-6'>
         <div className='flex items-start gap-3'>
@@ -639,6 +679,15 @@ export function AccountImportFlow() {
                 ? ' · 凭证已安全写入'
                 : ' · 已创建配置（未写凭证）'}
             </p>
+            {isCodex && (bound || vm.proxy_id) ? (
+              <p className='mt-1 text-sm text-muted-foreground'>
+                已绑定代理{' '}
+                {batchProxyDisplayLabel(
+                  bound ?? undefined,
+                  vm.proxy_id ?? null
+                )}
+              </p>
+            ) : null}
             {commitResult.start_error ? (
               <p className='mt-2 rounded-md border border-[color:var(--status-caution-border)] bg-[color:var(--status-caution-bg)] px-3 py-2 text-xs text-[color:var(--status-caution)]'>
                 自动开机未完成：{commitResult.start_error}
@@ -722,7 +771,7 @@ export function AccountImportFlow() {
               <ChoiceTiles<AccountImportTargetMode>
                 label='落地目标'
                 value={state.targetMode}
-                onChange={(targetMode) => patch({ targetMode })}
+                onChange={(targetMode) => changeExit({ targetMode })}
                 choices={[
                   {
                     value: 'new',
@@ -745,7 +794,7 @@ export function AccountImportFlow() {
                 <Label htmlFor='ai-target-vm'>选择目标槽位</Label>
                 <Select
                   value={state.targetVmId}
-                  onValueChange={(v) => patch({ targetVmId: v })}
+                  onValueChange={(v) => changeExit({ targetVmId: v })}
                 >
                   <SelectTrigger id='ai-target-vm'>
                     <SelectValue placeholder='请选择匹配平台的槽位' />
@@ -780,12 +829,18 @@ export function AccountImportFlow() {
               </Label>
               <AccountProxySelect
                 id='ai-proxy'
+                disabled={
+                  startAuth.isPending ||
+                  exchangeAuth.isPending ||
+                  commit.isPending
+                }
                 value={state.proxyId}
                 options={options}
                 keepCurrent={existing}
                 onChange={(v) => {
-                  setAuthSession(null)
-                  patch({ proxyId: v === PROXY_RANDOM && !existing ? '' : v })
+                  changeExit({
+                    proxyId: v === PROXY_RANDOM && !existing ? '' : v,
+                  })
                 }}
               />
               {existing &&

@@ -1,26 +1,11 @@
-import { lazy, Suspense } from 'react'
 import { createFileRoute, Navigate } from '@tanstack/react-router'
 import { useIsMobile } from '@/hooks/use-mobile'
-import { VmListSkeleton } from '@/features/vm/list-skeleton'
+import { TodoPage } from '@/features/mobile/todo-page'
 import { vmsListQueryOptions } from '@/features/vm/queries'
-
-const TodoPage = lazy(() =>
-  import('@/features/mobile/todo-page').then((m) => ({ default: m.TodoPage }))
-)
 
 function TodoRoute() {
   if (!useIsMobile()) return <Navigate to='/vm' replace />
-  return (
-    <Suspense
-      fallback={
-        <div className='p-4'>
-          <VmListSkeleton />
-        </div>
-      }
-    >
-      <TodoPage />
-    </Suspense>
-  )
+  return <TodoPage />
 }
 
 export const Route = createFileRoute('/_authenticated/todo')({

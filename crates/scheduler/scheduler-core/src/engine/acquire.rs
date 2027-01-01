@@ -2957,7 +2957,7 @@ impl SchedulerEngine {
                         for index in tier_first..tier_end {
                             let _pending = if !dry_run
                                 && !allow_lru_evict
-                                && strategy == IntraTierStrategy::Balanced
+                                && strategy.is_balanced()
                                 && matches!(
                                     ranked[index].node_type,
                                     NodeType::CodexVm | NodeType::GeminiEnv

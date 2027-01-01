@@ -20,6 +20,7 @@ import {
 } from '@/features/system/zero-inject-warning'
 import {
   CLIENT_SYSTEM_POLICY_LABELS,
+  INTRA_STRATEGIES,
   INTRA_TIER_STRATEGY_LABELS,
   MACHINE_TTL_MAX_SECONDS,
   MACHINE_TTL_MIN_SECONDS,
@@ -51,14 +52,6 @@ const CLIENT_POLICIES = [
   'replace_client',
 ] as const
 const MASK_MODES = ['inherit', 'on', 'off'] as const
-const INTRA_STRATEGIES = [
-  'inherit',
-  'balanced',
-  'fill',
-  'cache_first',
-  'ordered',
-  'least_inflight_swrr',
-] as const
 const OVERFLOW_POLICIES = [
   'spill_immediately',
   'wait_then_spill',

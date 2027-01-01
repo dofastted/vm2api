@@ -10,6 +10,7 @@ export type PoolRole =
 export type IntraTierStrategy =
   | 'inherit'
   | 'balanced'
+  | 'quota_balanced'
   | 'fill'
   | 'cache_first'
   | 'ordered'
