@@ -1407,11 +1407,11 @@ export type AccountImportAuthUrlResponse = {
   auth_url: string
   session_id: string
   draft_scope_id: string
+  expires_at: number
   platform: 'anthropic' | 'openai'
   flavor?: string
   proxy_id?: string | null
   proxy_hint?: string | null
-  expires_in?: number
 }
 
 export type AccountImportExchangeResponse = {
