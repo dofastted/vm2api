@@ -16,6 +16,7 @@ import {
   SheetTitle,
   SheetTrigger,
 } from '@/components/ui/sheet'
+import { PROXY_RANDOM } from './account-proxy'
 import {
   matchingProxies,
   orderedProxies,
@@ -177,14 +178,14 @@ function ProxyMenu({
         <div role='group' aria-label='出口方式' className='shrink-0'>
           {actions.map((action, index) => (
             <div key={action.id} {...option(index)}>
-              <span className='min-w-0 truncate font-medium'>
+              <span className='min-w-0 flex-1 truncate font-medium'>
                 {action.label}
               </span>
               {action.reason && (
-                <span className='ms-auto text-xs'>{action.reason}</span>
+                <span className='text-end text-xs'>{action.reason}</span>
               )}
               {action.id === value && (
-                <Check aria-hidden className='ms-auto size-4 shrink-0' />
+                <Check aria-hidden className='size-4 shrink-0' />
               )}
             </div>
           ))}
@@ -268,7 +269,7 @@ function ProxyMenu({
 }
 
 export function ProxySelect(props: Props) {
-  const { value, actions, choices, status, label, disabled } = props
+  const { value, choices, status, label, disabled } = props
   const mobile = useIsMobile()
   const summaryId = useId()
   const [open, setOpen] = useState(false)
@@ -295,13 +296,19 @@ export function ProxySelect(props: Props) {
   }, [mobile, open])
   const chosen = choices.find((p) => p.id === value)
   const selected = chosen && proxySummary(chosen)
-  const action = actions.find((a) => a.id === value)
   const fallback =
     status === 'pending'
       ? '正在加载代理…'
       : status === 'error'
         ? '代理加载失败'
         : '已满或不可用，请重新选择'
+  const actions =
+    status === 'pending' || status === 'error'
+      ? props.actions.map((a) =>
+          a.id === PROXY_RANDOM ? { ...a, reason: fallback } : a
+        )
+      : props.actions
+  const action = actions.find((a) => a.id === value)
   const trigger = (
     <button
       type='button'
@@ -338,7 +345,7 @@ export function ProxySelect(props: Props) {
           {action?.label ?? fallback}
           {action?.reason && (
             <span className='ms-2 text-xs text-muted-foreground'>
-              {status && status !== 'success' ? fallback : action.reason}
+              {action.reason}
             </span>
           )}
         </span>
@@ -352,6 +359,7 @@ export function ProxySelect(props: Props) {
   const menu = (
     <ProxyMenu
       {...props}
+      actions={actions}
       onChange={(next) => {
         setOpen(false)
         if (next !== value && !disabled) props.onChange(next)

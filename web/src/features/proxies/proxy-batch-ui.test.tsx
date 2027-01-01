@@ -3,8 +3,10 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ProxyAnthropicProbe, VmProxySnap } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import * as popover from '@/components/ui/popover'
 import { geminiSeats } from '@/features/import/gemini-operations'
 import { CreateExitField } from '@/features/vm/create-exit-field'
+import { PROXY_RANDOM } from './account-proxy'
 import { ProxyBatchBar } from './proxy-batch-bar'
 import { ProxyBatchDialog } from './proxy-batch-dialog'
 import { proxyBatchPermissions } from './proxy-batch-model'
@@ -137,6 +139,44 @@ it('shows the chosen exit, region, health and remaining shared seats in a single
   for (const text of ['US-East-01', '波士顿', '连通', '还能绑 3 个'])
     expect(html).toContain(text)
 })
+
+it.each([
+  ['pending', '正在加载代理…', []],
+  ['error', '代理加载失败', []],
+  ['error', '代理加载失败', [sampleProxies[1]]],
+  ['success', '无可用外部代理，不会直连', []],
+] as const)(
+  'disables random selection with the pool state in the menu (%s, %s)',
+  (status, reason, rows) => {
+    const portal = vi
+      .spyOn(popover, 'PopoverContent')
+      .mockImplementation(({ children }) => <>{children}</>)
+    try {
+      const html = wrap(
+        <CreateExitField
+          remote={false}
+          exit={{
+            visible: true,
+            status,
+            value: PROXY_RANDOM,
+            proxyId: null,
+            options: [...rows],
+            setValue: vi.fn(),
+            poolLimit: 5,
+            labelOpts: {},
+          }}
+        />
+      )
+      const action = html.split('aria-label="出口方式"')[1].split('</div>')[0]
+      expect(action).toContain('随机代理')
+      expect(action).toContain('aria-disabled="true"')
+      expect(action).toContain(reason)
+      if (status !== 'success') expect(html).not.toContain('无可用外部代理')
+    } finally {
+      portal.mockRestore()
+    }
+  }
+)
 
 describe('Proxy batch UI components', () => {
   it.each([false, true])(
