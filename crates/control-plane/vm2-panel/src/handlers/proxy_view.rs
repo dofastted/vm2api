@@ -1,5 +1,6 @@
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
+use vm2_slot::exit::{BindPlatform, GeminiBinding, ProxySeats, ProxyState};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{obj_to_serde, to_serde};
 use vm2_slot::naming::{is_local_egress_proxy, local_egress_node_id};
@@ -103,8 +104,8 @@ pub fn vm_owner(vm: &Value) -> Option<String> {
     (!t.is_empty()).then(|| t.to_owned())
 }
 
-fn latency_view(p: &JsObject, out: &mut Map<String, Value>) {
-    if is_local(p) {
+fn latency_view(p: &JsObject, local: bool, out: &mut Map<String, Value>) {
+    if local {
         out.insert("latency_ms".into(), json!(0));
         out.insert("latency_kind".into(), json!(LATENCY_KIND_DIRECT));
         out.insert("latency_target".into(), Value::Null);
@@ -165,15 +166,13 @@ fn geo_of(p: &JsObject, prefix: &str) -> Value {
     })
 }
 
-fn row_site(p: &JsObject, site: &str, vm_ids: &[String]) -> Value {
+fn row_site(p: &JsObject, site: &str, vm_ids: &[String], latency: &Value) -> Value {
     let st = p.get("status").and_then(JsValue::as_str).unwrap_or("");
     let status = match st {
         "dead" => "fail",
         "ok" | "fail" => st,
         _ => "unknown",
     };
-    let mut lat = Map::new();
-    latency_view(p, &mut lat);
     let last_error = p
         .get("last_error")
         .filter(|v| v.truthy())
@@ -185,7 +184,7 @@ fn row_site(p: &JsObject, site: &str, vm_ids: &[String]) -> Value {
         "in_use": !vm_ids.is_empty(),
         "vm_ids": vm_ids,
         "status": status,
-        "latency_ms": lat.remove("latency_ms").unwrap_or(Value::Null),
+        "latency_ms": latency,
         "error": or_null(p.get("last_error")),
         "consecutive_failures": consecutive_failures(p),
         "held": held,
@@ -214,16 +213,21 @@ fn consecutive_failures(p: &JsObject) -> Value {
     }
 }
 
-fn probe_sites(p: &JsObject, facts: &SlotFacts<'_>) -> Value {
-    let ids = bound_ids(p);
-    if is_local(p) {
+fn probe_sites(
+    p: &JsObject,
+    facts: &SlotFacts<'_>,
+    ids: &[String],
+    local: bool,
+    latency: &Value,
+) -> Value {
+    if local {
         let site = local_egress_node_id(&str_of(p.get("id"))).unwrap_or_else(|| "control".into());
-        return json!([row_site(p, &site, &ids)]);
+        return Value::Array(vec![row_site(p, &site, ids, latency)]);
     }
     let mut control = Vec::new();
     let mut nodes: Vec<(String, Vec<String>)> = Vec::new();
     let mut in_use = 0;
-    for vm in &ids {
+    for vm in ids {
         let Some(site) = facts.node_of(vm) else {
             continue;
         };
@@ -238,7 +242,7 @@ fn probe_sites(p: &JsObject, facts: &SlotFacts<'_>) -> Value {
     }
     let mut sites = Vec::new();
     if !control.is_empty() || in_use == 0 {
-        sites.push(row_site(p, "control", &control));
+        sites.push(row_site(p, "control", &control, latency));
     } else {
         sites.push(node_site("control", &[]));
     }
@@ -274,8 +278,9 @@ pub fn public_proxy(
 ) -> Value {
     let ids = bound_ids(p);
     let limit = bind_limit_of(config);
-    let local = is_local(p);
-    let family = socks_proxy_family(Some(&JsValue::Object(p.clone())));
+    let proxy = JsValue::Object(p.clone());
+    let local = is_local_egress_proxy(Some(&proxy));
+    let family = socks_proxy_family(Some(&proxy));
     let mut o = Map::new();
     o.insert("id".into(), js(p.get("id")));
     o.insert("host".into(), js(p.get("host")));
@@ -289,7 +294,7 @@ pub fn public_proxy(
     o.insert("enabled".into(), js(p.get("enabled")));
     o.insert(
         "blocked_reason".into(),
-        blocked(p, config).map_or(Value::Null, |b| json!(b)),
+        proxy_blocked_reason(Some(&proxy), ipv6_enabled(config)).map_or(Value::Null, Value::from),
     );
     o.insert(
         "address_family".into(),
@@ -318,9 +323,12 @@ pub fn public_proxy(
     o.insert("bind_limit_codex".into(), num(limit));
     o.insert("bind_limit_gemini".into(), num(limit));
     o.insert("consecutive_failures".into(), consecutive_failures(p));
-    latency_view(p, &mut o);
+    latency_view(p, local, &mut o);
     o.insert("node_latency".into(), Value::Null);
-    o.insert("probe_sites".into(), probe_sites(p, facts));
+    o.insert(
+        "probe_sites".into(),
+        probe_sites(p, facts, &ids, local, &o["latency_ms"]),
+    );
     o.insert("last_probe_at".into(), or_null(p.get("last_probe_at")));
     o.insert("last_error".into(), or_null(p.get("last_error")));
     o.insert("created_at".into(), js(p.get("created_at")));
@@ -438,17 +446,25 @@ fn annotate_public_local_proxy(
     nodes: &[Value],
     owner_vm_ids: Option<&HashSet<String>>,
 ) -> Option<Value> {
-    let mut out = proxy.as_object().cloned().unwrap_or_default();
-    let local = {
-        let jsv = vm2_slot::json_bridge::from_serde(&proxy);
-        is_local_egress_proxy(Some(&jsv))
+    let local = ProxyState::from_public(&proxy).local;
+    let Value::Object(mut out) = proxy else {
+        return None;
     };
     if !local {
-        if let Some(s) = out.get("probe_sites").cloned() {
+        if let Some(owned) = owner_vm_ids {
+            for key in ["bound_vm_ids", "bound_codex_vm_ids"] {
+                if let Some(Value::Array(ids)) = out.get_mut(key) {
+                    ids.retain(|id| id.as_str().is_some_and(|id| owned.contains(id)));
+                }
+            }
+            let first = out["bound_vm_ids"][0].clone();
+            out.insert("bound_vm_id".into(), first);
+        }
+        if let Some(s) = out.get("probe_sites") {
             if s.is_array() {
                 out.insert(
                     "probe_sites".into(),
-                    annotate_probe_sites(&s, reveal, nodes, owner_vm_ids),
+                    annotate_probe_sites(s, reveal, nodes, owner_vm_ids),
                 );
             }
         }
@@ -458,7 +474,7 @@ fn annotate_public_local_proxy(
         }
         return Some(Value::Object(out));
     }
-    let mut ids: Vec<String> = match proxy.get("bound_vm_ids").and_then(Value::as_array) {
+    let mut ids: Vec<String> = match out.get("bound_vm_ids").and_then(Value::as_array) {
         Some(a) if !a.is_empty() => a
             .iter()
             .map(|v| {
@@ -471,7 +487,7 @@ fn annotate_public_local_proxy(
             .filter(|s| !s.is_empty())
             .collect(),
         _ => {
-            let single = proxy
+            let single = out
                 .get("bound_vm_id")
                 .filter(|v| !v.is_null())
                 .map(value_string)
@@ -480,7 +496,7 @@ fn annotate_public_local_proxy(
             if s.is_empty() { vec![] } else { vec![s] }
         }
     };
-    let mut codex: Vec<String> = proxy
+    let mut codex: Vec<String> = out
         .get("bound_codex_vm_ids")
         .and_then(Value::as_array)
         .map(|a| {
@@ -514,7 +530,7 @@ fn annotate_public_local_proxy(
             );
         }
     }
-    let node_id = local_egress_node_id(proxy.get("id").and_then(Value::as_str).unwrap_or(""));
+    let node_id = local_egress_node_id(out.get("id").and_then(Value::as_str).unwrap_or(""));
     out.insert(
         "node_id".into(),
         node_id.clone().map_or(Value::Null, Value::String),
@@ -660,10 +676,10 @@ pub fn panel_snapshot(
             .map(|vm| vm.get("id").map(value_string).unwrap_or_default())
             .collect()
     });
-    let mut proxies: Vec<Value> = snap
-        .remove("proxies")
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
+    let mut proxies = match snap.remove("proxies") {
+        Some(Value::Array(rows)) => rows,
+        _ => Vec::new(),
+    };
     if let Some(owned) = owner_vm_ids.as_ref() {
         let shown: HashSet<String> = proxies
             .iter()
@@ -722,4 +738,25 @@ pub fn panel_snapshot(
         .collect();
     snap.insert("machines".into(), Value::Array(machines));
     snap
+}
+
+pub(super) fn add_binding_options(row: &mut Value, limit: usize, gemini: Option<&GeminiBinding>) {
+    let state = ProxyState::from_public(row);
+    let vm = ProxySeats::new(
+        row["bound_count"].as_u64().unwrap_or_default() as usize,
+        limit as f64,
+    );
+    let choice = |platform| {
+        let reason = state.new_binding_reason(platform, vm, gemini);
+        json!({"selectable": reason.is_none(), "reason": reason})
+    };
+    row["eligibility"] = json!({
+        "claude": choice(BindPlatform::Claude),
+        "codex": choice(BindPlatform::Codex),
+        "gemini": choice(BindPlatform::Gemini),
+    });
+    row["seats"] = json!({
+        "claude_codex": {"used":vm.used, "limit":vm.limit},
+        "gemini": {"used":gemini.map(|g| g.used), "limit":vm.limit},
+    });
 }
