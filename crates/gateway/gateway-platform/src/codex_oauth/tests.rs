@@ -931,6 +931,92 @@ fn codex_oauth_builder_enforces_c2_field_omissions_fast_alias_mid_turn_developer
 }
 
 #[test]
+fn codex_minimal_tracks_the_resolved_model_in_both_envelopes() {
+    use gateway_proto::wire::{InboundParser, openai_responses::OpenAiResponsesWireParser};
+
+    let raw = json!({
+        "model": "gpt-5", "stream": true,
+        "reasoning": {"effort": "minimal", "summary": "auto"},
+        "input": [
+            {"type": "configuration_update", "reasoning": {"effort": "minimal"}},
+            {"type": "message", "role": "user", "content": "test"}
+        ]
+    });
+    let request = OpenAiResponsesWireParser
+        .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &HeaderMap::new())
+        .unwrap();
+    let draft = AttemptDraft::from_shared(Arc::new(request));
+    let mut ctx = SlotContext::new(TargetChannel::CodexOAuth, "model-test");
+    for (model, expected) in [
+        ("gpt-5", "minimal"),
+        ("openai/gpt-5-fast", "minimal"),
+        ("gpt-5-mini", "minimal"),
+        ("gpt-5-nano", "minimal"),
+        ("gpt-5-2025-08-07", "minimal"),
+        ("codex-mini-latest", "minimal"),
+        ("gpt-5.4", "low"),
+        ("gpt-5-codex", "low"),
+        ("gpt-5.1", "low"),
+        ("gpt-5.2", "low"),
+        ("gpt-5-codex-mini", "medium"),
+        ("gpt-5.1-codex-mini", "medium"),
+        ("openai/gpt-6.3-astra-fast", "low"),
+        ("gpt-5.4-mini", "low"),
+        ("gpt-5.3-codex", "low"),
+        ("gpt-5.5", "low"),
+        ("gpt-6.2-sol", "low"),
+        ("unknown", "low"),
+    ] {
+        ctx.model_override = Some(model.to_owned());
+        for native in [true, false] {
+            let out = CodexOAuthBuilder::new()
+                .with_envelope_config(CodexKernelEnvelopeConfig {
+                    raw_inbound_body: native.then(|| raw.clone()),
+                    ..Default::default()
+                })
+                .fill(&draft, &ctx)
+                .unwrap();
+            assert_eq!(out.payload.is_raw_passthrough(), native);
+            let env = out.transport_envelope.unwrap();
+            assert_eq!(
+                env["body"]["reasoning"],
+                json!({"effort":expected,"summary":"auto"}),
+                "{model} native={native}"
+            );
+            if native {
+                assert_eq!(
+                    env["body"]["input"][0]["reasoning"],
+                    json!({"effort": expected}),
+                    "{model}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn codex_minimal_from_gemini_uses_the_target_model() {
+    use gateway_proto::wire::{InboundParser, gemini::GeminiWireParser};
+
+    let raw = json!({
+        "contents": [{"role": "user", "parts": [{"text": "test"}]}],
+        "generationConfig": {"thinkingConfig": {"thinkingLevel": "minimal"}}
+    });
+    let req = GeminiWireParser::new(Some("gemini-3-flash".to_owned()), false)
+        .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &HeaderMap::new())
+        .unwrap();
+    let mut ctx = SlotContext::new(TargetChannel::CodexOAuth, "model-test");
+    ctx.model_override = Some("gpt-5.4".to_owned());
+    let out = CodexOAuthBuilder::new()
+        .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+        .unwrap();
+    assert_eq!(
+        out.transport_envelope.unwrap()["body"]["reasoning"]["effort"],
+        "low"
+    );
+}
+
+#[test]
 fn native_responses_preserves_persistent_effort_in_codex_kernel_envelope() {
     use gateway_proto::wire::{InboundParser, openai_responses::OpenAiResponsesWireParser};
 
