@@ -1,18 +1,10 @@
-import { lazy, Suspense } from 'react'
 import { createFileRoute, Navigate } from '@tanstack/react-router'
 import { useIsMobile } from '@/hooks/use-mobile'
-
-const MorePage = lazy(() =>
-  import('@/features/mobile/more-page').then((m) => ({ default: m.MorePage }))
-)
+import { MorePage } from '@/features/mobile/more-page'
 
 function MoreRoute() {
   if (!useIsMobile()) return <Navigate to='/' replace />
-  return (
-    <Suspense fallback={null}>
-      <MorePage />
-    </Suspense>
-  )
+  return <MorePage />
 }
 
 export const Route = createFileRoute('/_authenticated/more')({

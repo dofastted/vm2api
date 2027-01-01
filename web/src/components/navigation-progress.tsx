@@ -1,18 +1,20 @@
 import { useEffect, useRef } from 'react'
 import { useRouterState } from '@tanstack/react-router'
 import LoadingBar, { type LoadingBarRef } from 'react-top-loading-bar'
+import { usePreparingPage } from '@/stores/navigation-store'
 
 export function NavigationProgress() {
   const ref = useRef<LoadingBarRef>(null)
-  const state = useRouterState()
+  const pending = useRouterState({ select: (s) => s.status === 'pending' })
+  const preparing = usePreparingPage()
 
   useEffect(() => {
-    if (state.status === 'pending') {
+    if (pending || preparing) {
       ref.current?.continuousStart()
     } else {
       ref.current?.complete()
     }
-  }, [state.status])
+  }, [pending, preparing])
 
   return (
     <LoadingBar

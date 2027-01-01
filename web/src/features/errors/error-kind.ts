@@ -1,7 +1,7 @@
 export type RouteErrorKind = 'asset' | 'app'
 
 const ASSET_ERROR =
-  /failed to fetch dynamically imported module|error loading dynamically imported module|importing a module script failed|loading chunk \S+ failed|chunkloaderror/i
+  /failed to fetch dynamically imported module|error loading dynamically imported module|importing a module script failed|loading chunk \S+ failed|chunkloaderror|unable to preload css for/i
 
 function textOf(error: unknown, key: 'name' | 'message'): string {
   const value = (error as Record<string, unknown> | null | undefined)?.[key]
