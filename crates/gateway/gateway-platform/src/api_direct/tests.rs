@@ -2254,6 +2254,105 @@ fn batch_d_outbound_governance_json_object_xhigh_tool_schema_and_forced_choice()
 }
 
 #[test]
+fn direct_chat_json_recovers_part_arrays_and_legacy_calls() {
+    for (msg, fr, expected_text, expected_calls, reason) in [
+        (
+            json!({"content":[{"type":"text","text":"one"},"two",{"type":"image","text":"hidden"}]}),
+            "stop",
+            "onetwo",
+            0,
+            FlatStopReason::EndTurn,
+        ),
+        (
+            json!({"content":null,"function_call":{"name":"ping","arguments":"{\"x\":1}"}}),
+            "stop",
+            "",
+            1,
+            FlatStopReason::ToolUse,
+        ),
+        (
+            json!({"tool_calls":[{"id":"call_ok","function":{"name":"ping","arguments":"{\"x\":1}"}}]}),
+            "stop",
+            "",
+            1,
+            FlatStopReason::ToolUse,
+        ),
+        (
+            json!({"tool_calls":[],"function_call":{"name":"ping","arguments":"{\"x\":1}"}}),
+            "function_call",
+            "",
+            1,
+            FlatStopReason::ToolUse,
+        ),
+        (
+            json!({"tool_calls":[{"function":{"name":"ping","arguments":"{\"x\":1}"}}]}),
+            "length",
+            "",
+            1,
+            FlatStopReason::MaxTokens,
+        ),
+        (
+            json!({"content":"ok"}),
+            "stop",
+            "ok",
+            0,
+            FlatStopReason::EndTurn,
+        ),
+    ] {
+        let response = OpenAiChatUpstreamEventDecoder::new()
+            .decode_json(&json!({"choices":[{"message":msg,"finish_reason":fr}]}))
+            .unwrap();
+        let mut text = String::new();
+        let mut calls = 0;
+        for block in &response.blocks {
+            match block {
+                FlatBlock::Text { text: t, .. } => text.push_str(t),
+                FlatBlock::ToolCall {
+                    call_id,
+                    name,
+                    args_json,
+                    ..
+                } => {
+                    assert!(!call_id.is_empty());
+                    assert_eq!(name, "ping");
+                    assert_eq!(args_json, "{\"x\":1}");
+                    calls += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(text, expected_text);
+        assert_eq!(calls, expected_calls);
+        assert_eq!(response.stop_reason, reason);
+    }
+}
+
+#[test]
+fn chat_tool_stop_matches_collected_result_before_rendering() {
+    let value = json!({"choices":[{"finish_reason":"stop","message":{"tool_calls":[{"id":"c","function":{"name":"ping","arguments":"{}"}}]}}]});
+    let mut events = Vec::new();
+    OpenAiChatUpstreamEventDecoder::new()
+        .decode_json_events(&value, &mut events)
+        .unwrap();
+    let response = OpenAiChatUpstreamEventDecoder::new()
+        .decode_json(&value)
+        .unwrap();
+    assert_eq!(response.stop_reason, FlatStopReason::ToolUse);
+    assert!(
+        matches!(
+            events.last(),
+            Some(FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                ..
+            })
+        ),
+        "raw={:?} collected={:?}",
+        events.last(),
+        response.stop_reason
+    );
+}
+
+#[test]
 fn direct_chat_decode_render_distinguishes_idless_parallel_calls() {
     use gateway_proto::wire::{
         ClientResponseRenderer, openai_responses::OpenAiResponsesResponseRenderer,

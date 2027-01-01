@@ -3374,30 +3374,29 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
             .and_then(|c| c.first())
         {
             if let Some(msg) = choice.get("message").and_then(Value::as_object) {
-                if let Some(rc) = msg
+                let (content, part_thinking) = extract_delta_content(msg.get("content"));
+                let mut reasoning = msg
                     .get("reasoning_content")
                     .or_else(|| msg.get("reasoning"))
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
+                    .unwrap_or_default()
+                    .to_owned();
+                reasoning.push_str(&part_thinking);
+                if !reasoning.is_empty() {
                     out.push(FlatStreamEvent::ThinkingStart {
                         index: next_idx,
                         item_id: None,
                     });
                     out.push(FlatStreamEvent::ThinkingDelta {
                         index: next_idx,
-                        text: rc.to_owned(),
+                        text: reasoning,
                     });
                     next_idx += 1;
                 }
-                if let Some(content) = msg
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
+                if !content.is_empty() {
                     out.push(FlatStreamEvent::TextDelta {
                         index: next_idx,
-                        text: content.to_owned(),
+                        text: content,
                         phase: None,
                     });
                     if let Some(signature) = json_google_extra_signature(msg.get("extra_content")) {
@@ -3408,7 +3407,17 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
                     }
                     next_idx += 1;
                 }
-                if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+                if let Some(tcs) = msg
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .filter(|calls| !calls.is_empty())
+                    .map(Vec::as_slice)
+                    .or_else(|| {
+                        msg.get("function_call")
+                            .filter(|call| call.is_object())
+                            .map(std::slice::from_ref)
+                    })
+                {
                     for tc in tcs {
                         let raw_id = tc.get("id").and_then(Value::as_str).unwrap_or_default();
                         let cid = ids.resolve(raw_id, "call_", next_idx as usize);
@@ -3421,6 +3430,10 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_owned();
+                        if name.trim().is_empty() {
+                            continue;
+                        }
+                        reason = FlatStopReason::ToolUse;
                         let args = fn_obj
                             .and_then(|f| f.get("arguments"))
                             .and_then(Value::as_str)
@@ -3452,7 +3465,7 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
                     "tool_calls" | "function_call" => FlatStopReason::ToolUse,
                     "length" => FlatStopReason::MaxTokens,
                     "content_filter" => FlatStopReason::ContentFilter,
-                    _ => FlatStopReason::EndTurn,
+                    _ => reason,
                 };
             }
         }
@@ -3507,6 +3520,10 @@ fn extract_delta_content(raw: Option<&Value>) -> (String, String) {
     let mut text = String::new();
     let mut thinking = String::new();
     for part in arr {
+        if let Some(s) = part.as_str() {
+            text.push_str(s);
+            continue;
+        }
         let ptype = part.get("type").and_then(Value::as_str).unwrap_or("");
         match ptype {
             "thinking" | "reasoning" => {
@@ -3518,6 +3535,7 @@ fn extract_delta_content(raw: Option<&Value>) -> (String, String) {
                     thinking.push_str(t);
                 }
             }
+            "image" | "image_url" | "input_image" | "audio" | "input_audio" => {}
             _ => {
                 if let Some(t) = part.get("text").and_then(Value::as_str) {
                     text.push_str(t);

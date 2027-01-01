@@ -1,5 +1,6 @@
 import { useCodexBatch } from '@/features/import/codex-batch-store'
 import { useSiwcBatch } from '@/features/import/siwc-batch-store'
+import { hasPendingLogin } from './pending-login'
 
 export function hasPendingBatches() {
   const pending = ({
@@ -11,6 +12,7 @@ export function hasPendingBatches() {
   }) => !wasComplete && (status === 'running' || status === 'waiting')
   const siwc = useSiwcBatch.getState()
   return (
+    hasPendingLogin() ||
     useCodexBatch.getState().rows.some(pending) ||
     siwc.newRows.some(pending) ||
     Object.values(siwc.existingRows).some(
