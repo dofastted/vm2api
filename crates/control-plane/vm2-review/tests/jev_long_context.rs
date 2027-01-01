@@ -181,6 +181,7 @@ impl JudgeTransport for ContextLimit {
         assert_eq!(state.matches("tail-marker").count(), 1);
         Box::pin(async {
             Ok(JudgeReply::Status {
+                retry_after_ms: None,
                 status: 400,
                 outcome: MAX_TOKENS_EXCEEDED,
             })
@@ -262,6 +263,7 @@ impl JudgeTransport for Rotate {
         self.0.lock().unwrap().push(req.deadline);
         Box::pin(async {
             Ok(JudgeReply::Status {
+                retry_after_ms: None,
                 status: 429,
                 outcome: "http_error",
             })

@@ -46,6 +46,8 @@ use crate::js::is_true;
 use crate::prepare::{PrepareOptions, PreparedText, prepare_intercept_text};
 use crate::sensitive::population::{ScanSource, population_egress_scan};
 
+mod recovery;
+
 // ------------------------------------------------------------------------------------- abort
 
 /// A parent `AbortSignal` (`cfg.policy_signal`): once aborted, the call stops at the next check
@@ -393,6 +395,7 @@ pub struct JevClient {
     caches: LaneCaches<Shared>,
     state: Arc<State>,
     feedback: Arc<SafeJevFeedbackService>,
+    recovery: parking_lot::Mutex<Option<recovery::Worker>>,
     opts: ClientOptions,
 }
 
@@ -448,6 +451,7 @@ impl JevClient {
                 transport,
             }),
             feedback: Arc::new(SafeJevFeedbackService::new()),
+            recovery: parking_lot::Mutex::default(),
             opts,
         }
     }
@@ -478,7 +482,7 @@ impl JevClient {
             .iter()
             .map(Target::health_target)
             .collect();
-        self.state.health.configure(&health, api_keys_changed);
+        self.configure_recovery(config, &health, api_keys_changed);
         let has_builtin = builtin_key.is_some_and(|k| !k.trim().is_empty());
         self.feedback
             .configure_with_builtin_key(config, has_builtin);
@@ -772,6 +776,12 @@ impl JevClient {
             v
         };
         let unavailable_verdict = |detail: &[u16], aborted: bool| {
+            if config.fail_open && !aborted && !opts.observation_only {
+                self.state
+                    .health
+                    .fail_open_count
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             finish(
                 Verdict::unavailable(config.fail_open, detail),
                 &[],
@@ -1085,6 +1095,7 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
         };
         let mut result: Option<Shared> = None;
         let mut health: Option<Result<(), ErrorClass>> = None;
+        let mut retry_after = None;
         match sent {
             None => result = Some(unavailable(Vec::new())),
             Some(Err(failure)) => {
@@ -1126,13 +1137,19 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
                         super::http::JudgeReply::Status {
                             status: 400,
                             outcome,
+                            ..
                         } if outcome == super::http::MAX_TOKENS_EXCEEDED
                             || plan.typesafe_long_context =>
                         {
                             // Record the attempt, but do not try another target with the same input.
                             result = Some(Shared::ReviewIncomplete);
                         }
-                        super::http::JudgeReply::Status { status, .. } => {
+                        super::http::JudgeReply::Status {
+                            status,
+                            retry_after_ms,
+                            ..
+                        } => {
+                            retry_after = retry_after_ms;
                             health = Some(Err(ErrorClass::Http(status)));
                             let safe_jev_auth =
                                 plan.provider == SAFE_JEV_PROVIDER && matches!(status, 401 | 403);
@@ -1210,17 +1227,19 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
         // success, on the client's clock.
         let now_ms = state.clock.now_ms();
         match health {
-            Some(Ok(())) => {
-                state
-                    .health
-                    .record_success_at(&health_target, started.elapsed(), now_ms)
-            }
-            Some(Err(class)) => state.health.record_failure_at(
+            Some(Ok(())) => state.health.record_decision(
+                &health_target,
+                started.elapsed(),
+                now_ms,
+                plan.observation_only,
+            ),
+            Some(Err(class)) => state.health.record_error(
                 &health_target,
                 class,
                 started.elapsed(),
                 plan.observation_only,
                 now_ms,
+                retry_after,
             ),
             None => {}
         }

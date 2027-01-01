@@ -37,6 +37,9 @@ type KeyUsage = {
   retired: boolean
   paused_reason?: 'auth' | 'rate_limited' | 'overloaded' | null
   seconds_left?: number | null
+  last_probe_success_at?: string | null
+  last_business_success_at?: string | null
+  next_retry_at?: string | null
   requests: number
   successful: number
   estimated_cost_nano_usd: number
@@ -55,6 +58,7 @@ type UsagePage = {
   has_more: boolean
   next_cursor: Cursor | null
   storage_errors_since_start: number
+  fail_open_count_since_start?: number
 }
 const tokens = (value: number | null) =>
   value === null ? '未返回' : value.toLocaleString('zh-CN')
@@ -141,6 +145,12 @@ export function JevUsagePanel({
               aria-label='当前 Key 用量'
             >
               <h3 className='text-sm font-medium'>当前 Key · 已消耗估算费用</h3>
+              {summary.fail_open_count_since_start != null && (
+                <p className='text-sm'>
+                  本进程启动以来，故障放行{' '}
+                  {tokens(summary.fail_open_count_since_start)} 次
+                </p>
+              )}
               <p className='text-xs text-muted-foreground'>
                 按当前已保存明细统计（30 天保留策略），金额为
                 USD，不是账户余额。需查实时额度请使用下方「检查剩余额度」（官方
@@ -184,6 +194,35 @@ export function JevUsagePanel({
                       key.status !== 'cooling'
                         ? '（已暂停轮询）'
                         : ''}
+                      <div className='mt-1 space-y-1 text-xs text-muted-foreground'>
+                        <p>
+                          上次探测成功 ·{' '}
+                          {key.last_probe_success_at
+                            ? time(key.last_probe_success_at)
+                            : '暂无记录'}
+                        </p>
+                        <p>
+                          上次业务判决成功 ·{' '}
+                          {key.last_business_success_at
+                            ? time(key.last_business_success_at)
+                            : '暂无记录'}
+                        </p>
+                        <p>
+                          下次重试 ·{' '}
+                          {key.next_retry_at
+                            ? time(key.next_retry_at)
+                            : '无计划'}
+                        </p>
+                        {key.last_probe_success_at &&
+                          !key.retired &&
+                          (!key.last_business_success_at ||
+                            key.last_business_success_at <
+                              key.last_probe_success_at) && (
+                            <p className='font-medium text-foreground'>
+                              探测成功，等待业务判决确认
+                            </p>
+                          )}
+                      </div>
                     </td>
                     <td data-label='调用 / 成功' className='p-2'>
                       {tokens(key.requests)} / {tokens(key.successful)}

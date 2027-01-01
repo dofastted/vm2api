@@ -664,7 +664,9 @@ pub async fn run_openai_fallback(
             };
         }
         Some(Ok(reply)) => match reply {
-            JudgeReply::Status { status, outcome } => {
+            JudgeReply::Status {
+                status, outcome, ..
+            } => {
                 usage_rec.http_status = (status != 0).then_some(f64::from(status));
                 usage_rec.outcome = outcome;
             }

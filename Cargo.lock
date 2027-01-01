@@ -4516,6 +4516,7 @@ dependencies = [
  "bytes",
  "flate2",
  "hex",
+ "httpdate",
  "parking_lot",
  "regex",
  "reqwest",

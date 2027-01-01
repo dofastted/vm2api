@@ -2311,6 +2311,9 @@ struct ConfiguredJevKey {
     retired: bool,
     paused_reason: Option<&'static str>,
     seconds_left: Option<i64>,
+    last_probe_success_at: Option<String>,
+    last_business_success_at: Option<String>,
+    next_retry_at: Option<String>,
 }
 
 fn jev_endpoint_base(raw: &str) -> String {
@@ -2368,6 +2371,15 @@ fn configured_jev_keys(
             retired,
             paused_reason,
             seconds_left: snap.and_then(|s| s.seconds_left),
+            last_probe_success_at: snap
+                .and_then(|s| s.last_probe_success_at_ms)
+                .map(vm2_store::jscompat_local::iso_from_ms),
+            last_business_success_at: snap
+                .and_then(|s| s.last_business_success_at_ms)
+                .map(vm2_store::jscompat_local::iso_from_ms),
+            next_retry_at: snap
+                .and_then(|s| s.next_retry_at_ms)
+                .map(vm2_store::jscompat_local::iso_from_ms),
         }];
     }
     configured_jev_endpoints(cfg, health)
@@ -2461,6 +2473,15 @@ fn configured_jev_endpoints_for(
             retired,
             paused_reason,
             seconds_left: snap.and_then(|s| s.seconds_left),
+            last_probe_success_at: snap
+                .and_then(|s| s.last_probe_success_at_ms)
+                .map(vm2_store::jscompat_local::iso_from_ms),
+            last_business_success_at: snap
+                .and_then(|s| s.last_business_success_at_ms)
+                .map(vm2_store::jscompat_local::iso_from_ms),
+            next_retry_at: snap
+                .and_then(|s| s.next_retry_at_ms)
+                .map(vm2_store::jscompat_local::iso_from_ms),
         });
     }
     groups
@@ -2582,6 +2603,9 @@ fn merge_jev_key_usage(
                 "retired": k.retired,
                 "paused_reason": k.paused_reason,
                 "seconds_left": k.seconds_left,
+                "last_probe_success_at": k.last_probe_success_at,
+                "last_business_success_at": k.last_business_success_at,
+                "next_retry_at": k.next_retry_at,
                 "requests": t.map_or(0, |v| v.requests),
                 "successful": t.map_or(0, |v| v.successful),
                 "estimated_cost_nano_usd": t.map_or(0, |v| v.estimated_cost_nano_usd),
@@ -2675,6 +2699,10 @@ async fn jev_usage(
     out.insert("keys".into(), Value::Array(keys));
     let errors = d.jev.as_ref().map_or(0, |j| j.usage_storage_errors());
     out.insert("storage_errors_since_start".into(), json!(errors));
+    out.insert(
+        "fail_open_count_since_start".into(),
+        json!(d.jev.as_ref().map_or(0, |j| j.fail_open_count())),
+    );
     json(StatusCode::OK, &ok(Value::Object(out)))
 }
 
@@ -3053,6 +3081,9 @@ async fn jev_health(State(state): State<PanelState>) -> Response {
                 "retired_reason": t.retired_reason,
                 "retired_at": iso(t.retired_at_ms),
                 "last_success_at": iso(t.last_success_at_ms),
+                "last_probe_success_at": iso(t.last_probe_success_at_ms),
+                "last_business_success_at": iso(t.last_business_success_at_ms),
+                "next_retry_at": iso(t.next_retry_at_ms),
                 "last_error_at": iso(t.last_error_at_ms),
                 "last_error_class": t.last_error_class,
                 "window_15m": w(&t.window_15m),
@@ -3061,7 +3092,12 @@ async fn jev_health(State(state): State<PanelState>) -> Response {
             })
         })
         .collect();
-    json(StatusCode::OK, &ok(json!({ "keys": keys })))
+    json(
+        StatusCode::OK,
+        &ok(
+            json!({ "keys": keys, "fail_open_count_since_start": d.jev.as_ref().map_or(0, |j| j.fail_open_count()) }),
+        ),
+    )
 }
 
 fn distill_file(d: &P5Deps) -> std::path::PathBuf {
@@ -3976,6 +4012,8 @@ mod jev_usage_key_tests {
         let live = JudgeHealth::new();
         live.configure(std::slice::from_ref(&t_beta), true);
         let start = 1_700_000_000_000;
+        live.record_success_at(&t_beta, std::time::Duration::from_millis(1), start - 2000);
+        live.manual_probe_success(&t_beta, start - 1000);
         live.mark_retired(&t_beta, 529, start);
         let health = live.snapshot_at(start + 1_001);
         let keys = configured_jev_keys(&cfg, &health, None);
@@ -4028,6 +4066,15 @@ mod jev_usage_key_tests {
         assert_eq!(merged[1]["status"], "unrequested");
         assert_eq!(merged[2]["status"], "cooling");
         assert_eq!(merged[2]["seconds_left"], 29);
+        assert_eq!(
+            merged[2]["last_business_success_at"],
+            "2023-11-14T22:13:18.000Z"
+        );
+        assert_eq!(
+            merged[2]["last_probe_success_at"],
+            "2023-11-14T22:13:19.000Z"
+        );
+        assert_eq!(merged[2]["next_retry_at"], "2023-11-14T22:13:50.000Z");
         assert!(merged[0]["seconds_left"].is_null());
 
         let at = |ms| configured_jev_keys(&cfg, &live.snapshot_at(start + ms), None).remove(2);

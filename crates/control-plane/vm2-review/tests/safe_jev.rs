@@ -180,6 +180,7 @@ fn safe_jev_preset_defaults_do_not_change_existing_default_and_consent_text_matc
     let cfg = JevConfig::from_raw(&builtins, None);
     assert_eq!(cfg.provider, "jev");
     assert!(!cfg.enabled);
+    assert!(!cfg.auto_probe);
     assert!(!cfg.safe_jev.consent_accepted);
 
     let preset = POLICY_PROVIDERS
@@ -417,6 +418,7 @@ async fn safe_jev_decision_covers_pass_block_errors_timeout_invalid_and_request_
         (
             "401",
             Ok(JudgeReply::Status {
+                retry_after_ms: None,
                 status: 401,
                 outcome: "http_error",
             }),
@@ -424,6 +426,7 @@ async fn safe_jev_decision_covers_pass_block_errors_timeout_invalid_and_request_
         (
             "422",
             Ok(JudgeReply::Status {
+                retry_after_ms: None,
                 status: 422,
                 outcome: "http_error",
             }),
@@ -431,6 +434,7 @@ async fn safe_jev_decision_covers_pass_block_errors_timeout_invalid_and_request_
         (
             "429",
             Ok(JudgeReply::Status {
+                retry_after_ms: None,
                 status: 429,
                 outcome: "http_error",
             }),
@@ -438,6 +442,7 @@ async fn safe_jev_decision_covers_pass_block_errors_timeout_invalid_and_request_
         (
             "500",
             Ok(JudgeReply::Status {
+                retry_after_ms: None,
                 status: 500,
                 outcome: "http_error",
             }),
@@ -445,6 +450,7 @@ async fn safe_jev_decision_covers_pass_block_errors_timeout_invalid_and_request_
         (
             "503",
             Ok(JudgeReply::Status {
+                retry_after_ms: None,
                 status: 503,
                 outcome: "http_error",
             }),
@@ -1708,6 +1714,7 @@ async fn safe_jev_unavailable_honors_fail_open_and_never_falls_back_to_other_pro
     //    and MUST make only 1 call (to Safe-JEV, NEVER to fallback!).
     let judge_fo = ScriptedJudge::new(vec![
         Ok(JudgeReply::Status {
+            retry_after_ms: None,
             status: 503,
             outcome: "http_error",
         }),
@@ -1808,6 +1815,7 @@ async fn selected_provider_exclusively_routes_requests_to_matching_hosts() {
     // 1. Selected Safe-JEV with a legacy mixed config: ONLY calls jevtest.tersemind.cn, NEVER api.typesafe.ai!
     let judge_sj = ScriptedJudge::new(vec![
         Ok(JudgeReply::Status {
+            retry_after_ms: None,
             status: 503,
             outcome: "http_error",
         }),
@@ -1849,6 +1857,7 @@ async fn selected_provider_exclusively_routes_requests_to_matching_hosts() {
     // 2. Selected Jev (TypeSafe) with a legacy mixed config: ONLY calls api.typesafe.ai, NEVER jevtest.tersemind.cn!
     let judge_ts = ScriptedJudge::new(vec![
         Ok(JudgeReply::Status {
+            retry_after_ms: None,
             status: 503,
             outcome: "http_error",
         }),
@@ -1981,6 +1990,7 @@ async fn fallback_url_cannot_target_safe_jev_in_patch_or_runtime() {
     .unwrap();
     let judge = ScriptedJudge::new(vec![
         Ok(JudgeReply::Status {
+            retry_after_ms: None,
             status: 503,
             outcome: "http_error",
         }),
@@ -2146,6 +2156,7 @@ async fn builtin_safe_jev_missing_key_honors_fail_open_and_401_403_retire_with_u
 
     for status in [401u16, 403u16] {
         let judge = ScriptedJudge::new(vec![Ok(JudgeReply::Status {
+            retry_after_ms: None,
             status,
             outcome: "http_error",
         })]);
@@ -2162,6 +2173,31 @@ async fn builtin_safe_jev_missing_key_honors_fail_open_and_401_403_retire_with_u
         assert!(!snaps[0].label.contains("only"));
         assert_eq!(snaps[0].retired_reason, Some(status));
     }
+}
+
+#[tokio::test]
+async fn free_jev_probes_respect_the_longer_cooldown_and_consent() {
+    let judge = ScriptedJudge::new(vec![Ok(JudgeReply::Status {
+        status: 529,
+        outcome: "http_error",
+        retry_after_ms: Some(1000),
+    })]);
+    let client = make_client(judge.clone());
+    let raw = safe_jev_enabled_config(SAFE_JEV_DEFAULT_BASE_URL, 0);
+    let mut cfg = JevConfig::from_raw(client.builtins(), Some(&raw));
+    cfg.auto_probe = true;
+    client.configure(&cfg, true);
+    let _ = client
+        .classify(&w("sample"), &cfg, &PolicyOptions::default())
+        .await;
+    let start = 1_700_000_000_000;
+    let snap = client.health().snapshot_at(start);
+    let retry = snap[0].next_retry_at_ms.unwrap() - start;
+    assert!((300_000..330_000).contains(&retry));
+    cfg.safe_jev.consent_accepted = false;
+    client.configure(&cfg, false);
+    assert!(client.health().snapshot_at(start + retry).is_empty());
+    assert_eq!(judge.captured().len(), 1);
 }
 
 #[test]

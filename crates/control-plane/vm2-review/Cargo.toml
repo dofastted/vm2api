@@ -15,6 +15,7 @@ aho-corasick.workspace = true
 bytes.workspace = true
 flate2.workspace = true
 hex.workspace = true
+httpdate.workspace = true
 parking_lot.workspace = true
 regex.workspace = true
 reqwest.workspace = true

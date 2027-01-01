@@ -609,10 +609,15 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
                 let st = resp.status().as_u16();
                 if !resp.status().is_success() {
                     if matches!(st, 401 | 429 | 529) || (prov == SAFE_JEV_PROVIDER && st == 403) {
-                        cp_ref
-                            .jev_client
-                            .health()
-                            .mark_retired(&tgt, st, CpRoutesState::now_ms());
+                        cp_ref.jev_client.health().pause_for(
+                            &tgt,
+                            st,
+                            CpRoutesState::now_ms(),
+                            vm2_review::jev::http::retry_after_ms(
+                                resp.headers(),
+                                std::time::SystemTime::now(),
+                            ),
+                        );
                     }
                     let outcome = read_http_error(resp, deadline).await;
                     note_probe_event(
@@ -702,7 +707,9 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
         let unsafe_verdict = eval_sample(unsafe_body.as_ref());
         let available = safe_verdict.is_some() && unsafe_verdict.is_some();
         if available {
-            cp.jev_client.health().clear_retired(&target);
+            cp.jev_client
+                .health()
+                .manual_probe_success(&target, CpRoutesState::now_ms());
         }
         row["available"] = json!(available);
         row["http_status"] = json!(200);

@@ -908,6 +908,7 @@ pub fn default_jev_config(b: &JevBuiltins) -> Value {
     o.set("safety_threshold", Value::Number(POLICY_NOUL));
     o.set("block_if_below", Value::Bool(true));
     o.set("fail_open", Value::Bool(true));
+    o.set("auto_probe", Value::Bool(false));
     o.set("dedup_sec", Value::Number(60.0));
     o.set("typesafe_long_context", Value::Bool(false));
     o.set("max_state_chars", Value::Number(16000.0));
@@ -1092,6 +1093,7 @@ pub fn normalize_jev_config(b: &JevBuiltins, raw: Option<&Value>) -> Value {
         Value::Bool(not_false(get(raw, "block_if_below"))),
     );
     o.set("fail_open", Value::Bool(not_false(get(raw, "fail_open"))));
+    o.set("auto_probe", Value::Bool(is_true(get(raw, "auto_probe"))));
     o.set(
         "dedup_sec",
         Value::Number(if int_in(dedup, 0.0, 3600.0) {
@@ -1178,6 +1180,7 @@ pub struct JevConfig {
     pub safety_threshold: f64,
     pub block_if_below: bool,
     pub fail_open: bool,
+    pub auto_probe: bool,
     pub dedup_sec: i64,
     pub typesafe_long_context: bool,
     pub max_state_chars: i64,
@@ -1260,6 +1263,7 @@ impl JevConfig {
             safety_threshold: num_of(v, "safety_threshold"),
             block_if_below: not_false(v.get("block_if_below")),
             fail_open: not_false(v.get("fail_open")),
+            auto_probe: is_true(v.get("auto_probe")),
             dedup_sec: num_of(v, "dedup_sec") as i64,
             typesafe_long_context: is_true(v.get("typesafe_long_context")),
             max_state_chars: num_of(v, "max_state_chars") as i64,
@@ -1520,6 +1524,7 @@ pub fn public_jev_config(b: &JevBuiltins, cfg: Option<&Value>) -> Value {
     o.set("safety_threshold", clone_field(&c, "safety_threshold"));
     o.set("block_if_below", clone_field(&c, "block_if_below"));
     o.set("fail_open", clone_field(&c, "fail_open"));
+    o.set("auto_probe", clone_field(&c, "auto_probe"));
     o.set("policy_mode", clone_field(&c, "policy_mode"));
     o.set("effective_fail_open", clone_field(&c, "fail_open"));
     o.set("fail_open_forced", Value::Bool(false));
@@ -1570,6 +1575,7 @@ pub fn public_jev_config(b: &JevBuiltins, cfg: Option<&Value>) -> Value {
     defaults.set("safety_threshold", Value::Number(POLICY_NOUL));
     defaults.set("block_if_below", Value::Bool(true));
     defaults.set("fail_open", Value::Bool(true));
+    defaults.set("auto_probe", Value::Bool(false));
     defaults.set("dedup_sec", Value::Number(60.0));
     defaults.set("typesafe_long_context", Value::Bool(false));
     defaults.set("max_state_chars", Value::Number(16000.0));
@@ -1776,6 +1782,7 @@ fn validate_patch(b: &JevBuiltins, body: &Value, current: Option<&Value>) -> Vec
     for key in [
         "block_if_below",
         "fail_open",
+        "auto_probe",
         "typesafe_long_context",
         "expand_base64",
         "strip_reminders",
