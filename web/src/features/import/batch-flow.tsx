@@ -1,5 +1,10 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import {
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type QueryClient,
+} from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import {
   Check,
@@ -16,10 +21,12 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { useRefreshProxies } from '@/features/proxies/queries'
 import { VM_LOCALES, VM_REGIONS } from '@/features/vm/create-options'
 import { normalizeVmConfig } from '@/features/vm/machine-spec'
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
+import { needsLink, type Progress } from './batch-progress'
 import { PROXY_RANDOM, type BatchProxyChoice } from './batch-proxy'
 import {
   BatchApplyAllProxyBar,
@@ -284,6 +291,66 @@ export function BatchSetup({
   )
 }
 
+export function BatchRepair({
+  row,
+  reset,
+  forget,
+  disabled,
+}: {
+  row: Progress & { key: string; vmId?: string; label: string }
+  reset: (client: QueryClient, key: string) => Promise<void>
+  forget: (key: string) => void
+  disabled?: boolean
+}) {
+  const client = useQueryClient()
+  const [confirming, setConfirming] = useState(false)
+  if (row.recovery === 'unknown' && !row.vmId)
+    return (
+      <div className='flex flex-wrap items-center gap-2'>
+        <Link to='/vm' className='underline'>
+          去虚拟机列表核对
+        </Link>
+        <Button
+          type='button'
+          size='sm'
+          variant='outline'
+          onClick={() => forget(row.key)}
+        >
+          从列表移除
+        </Button>
+        <span className='text-xs text-muted-foreground'>
+          仅移除此行记录，不删除槽位。
+        </span>
+      </div>
+    )
+  if (!row.vmId) return null
+  return (
+    <>
+      <Button
+        type='button'
+        size='sm'
+        variant='outline'
+        disabled={disabled}
+        onClick={() => setConfirming(true)}
+      >
+        换代理重试
+      </Button>
+      <ConfirmDialog
+        open={confirming}
+        onOpenChange={setConfirming}
+        destructive
+        title={`更换 ${row.label} 的代理`}
+        desc={`仅在确认 ${row.vmId} 没有凭据后删除这个空槽，再为这一行选择代理并重试。其他账号和链接不受影响。`}
+        confirmText='仅清理这一行'
+        handleConfirm={() => {
+          setConfirming(false)
+          void reset(client, row.key)
+        }}
+      />
+    </>
+  )
+}
+
 const labels = {
   all: '全部',
   waiting: '待登录',
@@ -312,6 +379,7 @@ export function BatchResults<T extends FlowRow>({
   tools,
   complete,
   showTerms = false,
+  regenerate,
 }: {
   rows: T[]
   actions: (row: T, follow: () => void) => ReactNode
@@ -319,6 +387,7 @@ export function BatchResults<T extends FlowRow>({
   tools: ReactNode
   complete: string
   showTerms?: boolean
+  regenerate: () => Promise<void>
 }) {
   const [filter, setFilter] = useState<Filter>('all')
   const [page, setPage] = useState(0)
@@ -328,6 +397,13 @@ export function BatchResults<T extends FlowRow>({
   const pending = rows.filter((r) => r.status === 'waiting')
   const now = useNow(1000)
   const usable = (r: T) => !!r.url && (!r.expiresAt || r.expiresAt > now)
+  const missing = pending.filter(
+    (row) => row.vmId && needsLink(row.status, row.url, row.expiresAt, now)
+  ).length
+  const bulk = useMutation({
+    mutationFn: regenerate,
+    onError: (error: Error) => toast.error(error.message),
+  })
   const urls = pending.flatMap((r) => (usable(r) ? [r.url!] : []))
   const current =
     visible.find(
@@ -456,6 +532,25 @@ export function BatchResults<T extends FlowRow>({
         </p>
       )}
       <div className='flex flex-wrap gap-2'>
+        {missing || bulk.isPending ? (
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            disabled={
+              bulk.isPending || rows.some((row) => row.status === 'running')
+            }
+            onClick={() => {
+              setFilter('all')
+              select(undefined)
+              bulk.mutate()
+            }}
+          >
+            {bulk.isPending
+              ? '正在重新生成…'
+              : `重新生成全部 ${missing} 条链接`}
+          </Button>
+        ) : null}
         {urls.length > 1 ? (
           <Button
             type='button'

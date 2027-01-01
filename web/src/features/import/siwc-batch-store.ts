@@ -20,6 +20,8 @@ import {
 import {
   batchProgress,
   checkProgress,
+  liveSession,
+  needsLink,
   checkRows,
   restoreRow,
   saveNewRow,
@@ -55,7 +57,12 @@ export type SiwcNewSlotRow = Progress & {
 }
 
 type ExistingRow = SiwcRow &
-  Progress & { proxyId?: string; proxyLabel?: string; message?: string }
+  Progress & {
+    waiting?: boolean
+    proxyId?: string
+    proxyLabel?: string
+    message?: string
+  }
 
 type SiwcBatchState = {
   newRows: SiwcNewSlotRow[]
@@ -71,8 +78,10 @@ export const useSiwcBatch = create<SiwcBatchState>()(() => {
       if (row.vmId)
         restored.existingRows[row.vmId] = {
           proxyId: row.proxyId ?? undefined,
+          resume: liveSession(row),
           recovery: 'check',
           wasComplete: row.complete,
+          wasFailed: row.failed,
           message: '正在核对原槽位',
         }
       continue
@@ -95,9 +104,13 @@ useSiwcBatch.subscribe(({ newRows, existingRows }) => {
     ...newRows.map(saveNewRow),
     ...Object.entries(existingRows).map(([vmId, row]) => ({
       vmId,
+      ...liveSession(
+        row.busy || row.error ? row.resume : (row.link ?? row.resume)
+      ),
       proxyId: row.proxyId ?? row.link?.proxyId ?? null,
       source: 'existing' as const,
       complete: row.done || row.wasComplete,
+      failed: !!row.error || row.recovery === 'blocked' || row.wasFailed,
     })),
   ])
 })
@@ -133,19 +146,45 @@ export async function reconcileSiwcBatch(key?: string) {
   await checkRows([
     ...rows.map((row) => async () => {
       if (!row.vmId || !newRowOf(row.key)) return
-      patchNewRow(row.key, await checkProgress('siwc', row.vmId, row.proxyId))
+      const result = await checkProgress('siwc', row.vmId, row.proxyId, {
+        failed: row.wasFailed,
+      })
+      const resume =
+        result.status === 'waiting' ? liveSession(row.resume) : undefined
+      patchNewRow(row.key, {
+        ...result,
+        resume: undefined,
+        wasFailed: undefined,
+        link: resume
+          ? { ...resume, vmId: row.vmId, proxyId: row.proxyId!, authUrl: '' }
+          : undefined,
+        message: resume
+          ? '已核对原槽位，可直接粘贴旧回调或重新生成链接'
+          : result.message,
+      })
     }),
     ...existing.map(([id, row]) => async () => {
       const current = useSiwcBatch.getState().existingRows[id]
       if (!current) return
-      const result = await checkProgress('siwc', id, row.proxyId ?? null)
+      const result = await checkProgress('siwc', id, row.proxyId ?? null, {
+        failed: row.wasFailed,
+      })
       if (useSiwcBatch.getState().existingRows[id] !== current) return
+      const resume =
+        result.status === 'waiting' ? liveSession(row.resume) : undefined
       patchExistingSiwcRow(id, {
+        waiting: result.status === 'waiting',
+        error: result.status === 'failed' ? result.message : undefined,
+        link: resume
+          ? { ...resume, vmId: id, proxyId: row.proxyId, authUrl: '' }
+          : undefined,
         proxyId: row.proxyId,
         proxyLabel: result.proxyLabel,
         done: result.status === 'done',
         recovery: result.recovery,
-        message: result.message,
+        message: resume
+          ? '已核对原槽位，可直接粘贴旧回调或重新生成链接'
+          : result.message,
       })
     }),
   ])
@@ -371,10 +410,55 @@ export async function generateForExistingSlot(
   }
 }
 
+export async function regenerateSiwcLinks(
+  client: QueryClient,
+  agentName: string
+) {
+  const { newRows, existingRows } = useSiwcBatch.getState()
+  const now = Date.now()
+  const jobs: (() => Promise<void>)[] = []
+  for (const row of newRows) {
+    if (
+      !row.vmId ||
+      row.recovery ||
+      !needsLink(row.status, row.link?.authUrl, row.link?.expiresAt, now)
+    )
+      continue
+    jobs.push(async () => {
+      if (newRowOf(row.key) !== row) return
+      await runCreateAndLink(client, row.key, agentName)
+    })
+  }
+  for (const [id, row] of Object.entries(existingRows)) {
+    if (
+      row.busy ||
+      row.done ||
+      row.error ||
+      row.recovery ||
+      !(row.waiting || row.link) ||
+      !needsLink('waiting', row.link?.authUrl, row.link?.expiresAt, now)
+    )
+      continue
+    jobs.push(async () => {
+      if (useSiwcBatch.getState().existingRows[id] !== row) return
+      await generateForExistingSlot(
+        client,
+        id,
+        agentName,
+        row.proxyId ?? row.link?.proxyId
+      )
+    })
+  }
+  await checkRows(jobs)
+  await refreshLists(client)
+}
+
 export function allSiwcLinks(state: SiwcBatchState): SiwcLink[] {
-  const fromNew = state.newRows.flatMap((r) => (r.link ? [r.link] : []))
+  const fromNew = state.newRows.flatMap((r) =>
+    r.status === 'waiting' && r.link ? [r.link] : []
+  )
   const fromExisting = Object.values(state.existingRows).flatMap((r) =>
-    r.link ? [r.link] : []
+    !r.busy && !r.done && r.link ? [r.link] : []
   )
   return [...fromNew, ...fromExisting]
 }
@@ -463,16 +547,60 @@ export function siwcLeftoverRows(
   )
 }
 
-async function removeEmptyNewSlot(key: string): Promise<boolean> {
+export function forgetUnknownSiwcRow(key: string) {
+  useSiwcBatch.setState(({ newRows }) => ({
+    newRows: newRows.filter(
+      (row) => row.key !== key || row.recovery !== 'unknown' || !!row.vmId
+    ),
+  }))
+}
+
+export async function resetSiwcProxy(client: QueryClient, key: string) {
+  const row = newRowOf(key)
+  if (!row?.vmId || row.status !== 'failed' || row.recovery === 'unknown')
+    return
+  patchNewRow(key, {
+    status: 'running',
+    link: undefined,
+    message: '正在核对空槽',
+  })
+  try {
+    if (await removeEmptyNewSlot(key, true))
+      patchNewRow(key, {
+        status: 'failed',
+        recovery: undefined,
+        proxyId: null,
+        proxyLabel: '未分配',
+        proxyChoice: PROXY_RANDOM,
+        proxyChanged: true,
+        proxySource: 'random',
+        message: '已清理本行空槽，请选择代理后重试',
+      })
+  } catch (error) {
+    patchNewRow(key, {
+      status: 'failed',
+      message: `未清理槽位：${importErrorMessage(error)}`,
+    })
+  }
+  await refreshLists(client)
+}
+
+async function removeEmptyNewSlot(
+  key: string,
+  single = false
+): Promise<boolean> {
   const vmId = newRowOf(key)?.vmId
   if (!vmId) return true
   const { vm } = await api<{
     vm?: {
+      id?: string
       has_token?: boolean
       has_refresh?: boolean
       siwc?: { email?: string }
     }
   }>(`/api/panel/vms/${encodeURIComponent(vmId)}?refresh=1`)
+  if (!vm || newRowOf(key)?.vmId !== vmId || (single && vm.id !== vmId))
+    throw new Error('无法确认原槽位，已停止删除')
   if (vm?.has_token || vm?.has_refresh || vm?.siwc) {
     patchNewRow(key, {
       status: 'done',

@@ -8,15 +8,18 @@ export function hasPendingBatches() {
   }: {
     status: string
     wasComplete?: boolean
-  }) =>
-    !wasComplete &&
-    (status === 'running' || status === 'waiting' || status === 'failed')
+  }) => !wasComplete && (status === 'running' || status === 'waiting')
   const siwc = useSiwcBatch.getState()
   return (
     useCodexBatch.getState().rows.some(pending) ||
     siwc.newRows.some(pending) ||
     Object.values(siwc.existingRows).some(
-      (row) => !row.done && !row.wasComplete
+      (row) =>
+        !row.done &&
+        !row.wasComplete &&
+        (row.busy ||
+          row.recovery === 'check' ||
+          (!row.error && !row.recovery && (row.waiting || !!row.link)))
     )
   )
 }

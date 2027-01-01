@@ -20,6 +20,7 @@ import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StatusMark } from '@/components/status-mark'
 import {
   BatchResults,
+  BatchRepair,
   BatchSteps,
   BatchSetup,
   BatchSettings,
@@ -43,6 +44,9 @@ import {
   previewItemKey,
   previewItemLabel,
   reconcileCodexBatch,
+  regenerateCodexLinks,
+  resetCodexProxy,
+  forgetUnknownCodexRow,
   removeLeftovers,
   retryRow,
   retryRowWithFile,
@@ -436,6 +440,19 @@ export function ProxyCell({
   row: BatchRow
   proxyState: BatchProxyOptionsState
 }) {
+  if (
+    row.status === 'failed' &&
+    !row.credentialed &&
+    (row.vmId || row.recovery === 'unknown')
+  )
+    return (
+      <BatchRepair
+        key={row.key}
+        row={row}
+        reset={resetCodexProxy}
+        forget={forgetUnknownCodexRow}
+      />
+    )
   if (row.status === 'failed' && !row.vmId) {
     return (
       <div className='space-y-1'>
@@ -465,11 +482,6 @@ export function ProxyCell({
         {currentBatchProxy(row, proxyState.pool) || '—'}
         {row.proxyId && row.proxySource === 'random' ? ' · 随机' : ''}
       </span>
-      {row.status === 'failed' && row.vmId && !row.credentialed ? (
-        <p className='text-[11px] whitespace-normal text-amber-700 dark:text-amber-300'>
-          如需换代理，请先清理空槽再重试
-        </p>
-      ) : null}
     </div>
   )
 }
@@ -500,6 +512,7 @@ function Results({
     <>
       <BatchResults
         rows={items}
+        regenerate={() => regenerateCodexLinks(client)}
         complete='已上线'
         actions={(row, follow) => (
           <div className='space-y-2 text-sm'>
@@ -508,7 +521,7 @@ function Results({
                 {row.message}
               </p>
             ) : null}
-            {row.status === 'failed' && !row.recovery ? (
+            {row.status === 'failed' ? (
               <ProxyCell row={row} proxyState={proxyState} />
             ) : null}
             <RowActions row={row} follow={follow} />

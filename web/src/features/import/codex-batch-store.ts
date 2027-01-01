@@ -11,6 +11,8 @@ import { vmsListQueryOptions } from '@/features/vm/queries'
 import {
   batchProgress,
   checkProgress,
+  liveSession,
+  needsLink,
   checkRows,
   restoreRow,
   saveNewRow,
@@ -105,15 +107,21 @@ export async function reconcileCodexBatch(key?: string) {
   await checkRows(
     rows.map((row) => async () => {
       if (!row.vmId || !rowOf(row.key)) return
-      patch(
-        row.key,
-        await checkProgress(
-          'codex',
-          row.vmId,
-          row.proxyId,
-          row.method === 'file'
-        )
-      )
+      const result = await checkProgress('codex', row.vmId, row.proxyId, {
+        file: row.method === 'file',
+        failed: row.wasFailed,
+      })
+      const resume =
+        result.status === 'waiting' ? liveSession(row.resume) : undefined
+      patch(row.key, {
+        ...result,
+        resume: undefined,
+        wasFailed: undefined,
+        link: resume ? { ...resume, url: '' } : undefined,
+        message: resume
+          ? '已核对原槽位，可直接粘贴旧回调或重新生成链接'
+          : result.message,
+      })
     })
   )
 }
@@ -258,12 +266,58 @@ export function previewItemLabel(
   return at ? `${name} #${Number(at[0]) + 1}` : name
 }
 
-async function removeEmptySlot(key: string): Promise<boolean> {
+export function forgetUnknownCodexRow(key: string) {
+  useCodexBatch.setState(({ rows }) => ({
+    rows: rows.filter(
+      (row) => row.key !== key || row.recovery !== 'unknown' || !!row.vmId
+    ),
+  }))
+}
+
+export async function resetCodexProxy(client: QueryClient, key: string) {
+  const row = rowOf(key)
+  if (
+    !row?.vmId ||
+    row.status !== 'failed' ||
+    row.recovery === 'unknown' ||
+    row.credentialed
+  )
+    return
+  patch(key, { status: 'running', link: undefined, message: '正在核对空槽' })
+  try {
+    if (await removeEmptySlot(key, true))
+      patch(key, {
+        status: 'failed',
+        recovery: undefined,
+        proxyId: null,
+        proxyLabel: '未分配',
+        proxyChoice: PROXY_RANDOM,
+        proxyChanged: true,
+        proxySource: 'random',
+        message: '已清理本行空槽，请选择代理后重试',
+      })
+  } catch (error) {
+    patch(key, {
+      status: 'failed',
+      message: `未清理槽位：${importErrorMessage(error)}`,
+    })
+  }
+  await refreshLists(client)
+}
+
+async function removeEmptySlot(key: string, single = false): Promise<boolean> {
   const vmId = rowOf(key)?.vmId
   if (!vmId) return true
   const { vm } = await api<{
-    vm?: { has_token?: boolean; has_refresh?: boolean; siwc?: object }
+    vm?: {
+      id?: string
+      has_token?: boolean
+      has_refresh?: boolean
+      siwc?: object
+    }
   }>(vmPath(vmId, '?refresh=1'))
+  if (!vm || rowOf(key)?.vmId !== vmId || (single && vm.id !== vmId))
+    throw new Error('无法确认原槽位，已停止删除')
   if (vm?.has_token || vm?.has_refresh || vm?.siwc) {
     patch(key, {
       credentialed: true,
@@ -541,9 +595,11 @@ export function submitBatchCallbacks(client: QueryClient, text: string) {
         ? '找不到对应的授权链接'
         : rowOf(row.key)?.status === 'running'
           ? '重复或正在处理'
-          : !params.get('code')
-            ? `${row.label} 没有完成授权，可用原链接重新登录`
-            : ''
+          : row.status !== 'waiting' || !liveSession(row.link)
+            ? '授权链接已过期，请重新生成'
+            : !params.get('code')
+              ? `${row.label} 没有完成授权，可用原链接重新登录`
+              : ''
     if (problem || !row) {
       remaining.push(raw)
       problems.push(`第 ${i + 1} 行：${problem}`)
@@ -554,7 +610,8 @@ export function submitBatchCallbacks(client: QueryClient, text: string) {
       key: row.key,
       step: async (_client, key) => {
         const { vmId, link, proxyId } = rowOf(key) ?? {}
-        if (!vmId || !link || !proxyId) throw new Error('请重新生成授权链接')
+        if (!vmId || !link || !proxyId || !liveSession(link))
+          throw new Error('请重新生成授权链接')
         patch(key, { message: '换票', link: undefined })
         await verifySlot(vmId, proxyId, (next) => patch(key, next))
         const committed = await post<object>(
@@ -573,6 +630,35 @@ export function submitBatchCallbacks(client: QueryClient, text: string) {
   })
   void runAll(client, jobs)
   return { problems, remainingText: remaining.join('\n') }
+}
+
+export async function regenerateCodexLinks(client: QueryClient) {
+  const now = Date.now()
+  const jobs = useCodexBatch
+    .getState()
+    .rows.filter(
+      (row) =>
+        row.method === 'oauth' &&
+        row.vmId &&
+        !row.recovery &&
+        needsLink(row.status, row.link?.url, row.link?.expiresAt, now)
+    )
+    .map((row) => ({ key: row.key, step: STEPS.link }))
+  if (!jobs.length) return
+  const keys = new Set(jobs.map((j) => j.key))
+  useCodexBatch.setState(({ rows }) => ({
+    rows: rows.map((row) =>
+      keys.has(row.key)
+        ? {
+            ...row,
+            status: 'running',
+            link: undefined,
+            message: '排队重新生成',
+          }
+        : row
+    ),
+  }))
+  await runAll(client, jobs)
 }
 
 export async function retryRow(client: QueryClient, row: BatchRow) {

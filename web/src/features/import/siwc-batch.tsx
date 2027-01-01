@@ -23,6 +23,7 @@ import { SiwcLinkActions } from '@/features/vm/siwc-panel'
 import { SiwcTermsGate } from '@/features/vm/siwc-terms-gate'
 import {
   BatchResults,
+  BatchRepair,
   BatchSetup,
   BatchSteps,
   type FlowRow,
@@ -37,6 +38,9 @@ import {
   allSiwcLinks,
   generateForExistingSlot,
   reconcileSiwcBatch,
+  regenerateSiwcLinks,
+  resetSiwcProxy,
+  forgetUnknownSiwcRow,
   removeSiwcLeftovers,
   retrySiwcNewRow,
   setSiwcRowProxyChoice,
@@ -237,6 +241,7 @@ function SiwcFlow() {
       ) : (
         <BatchResults
           rows={items}
+          regenerate={() => regenerateSiwcLinks(qc, agentName)}
           complete='已上号'
           showTerms
           actions={(item, follow) => {
@@ -473,10 +478,15 @@ export function NewSlotRow({
             </span>
           ) : null}
         </div>
-      ) : row.status === 'failed' && row.vmId ? (
-        <p className='text-[11px] text-amber-700 dark:text-amber-300'>
-          如需换代理，请先清理空槽再重试
-        </p>
+      ) : null}
+      {row.status === 'failed' ? (
+        <BatchRepair
+          key={row.key}
+          row={row}
+          reset={resetSiwcProxy}
+          forget={forgetUnknownSiwcRow}
+          disabled={disabled}
+        />
       ) : null}
 
       {!current && row.link?.authUrl ? (

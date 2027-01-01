@@ -6,14 +6,42 @@ import { VM_LOCALES, VM_REGIONS } from '@/features/vm/create-options'
 import { PROXY_RANDOM } from './batch-proxy'
 import { verifySlot, type BatchSpec } from './batch-slot'
 
+type Resume = { sessionId: string; state: string; expiresAt: number }
+
+export function liveSession(value?: Partial<Resume>): Resume | undefined {
+  if (!value) return
+  const { sessionId, state, expiresAt } = value
+  if (
+    typeof sessionId === 'string' &&
+    sessionId &&
+    typeof state === 'string' &&
+    state &&
+    typeof expiresAt === 'number' &&
+    Number.isFinite(expiresAt) &&
+    expiresAt > Date.now()
+  )
+    return { sessionId, state, expiresAt }
+}
+
+export function needsLink(
+  status: string,
+  url: string | undefined,
+  expiresAt: number | undefined,
+  now: number
+) {
+  return status === 'waiting' && (!url || !expiresAt || expiresAt <= now)
+}
+
 export type Progress = {
+  resume?: Resume
   wasComplete?: boolean
+  wasFailed?: boolean
   spec?: BatchSpec
   creating?: boolean
   recovery?: 'check' | 'blocked' | 'unknown'
 }
 
-type Snapshot = {
+type Snapshot = Partial<Resume> & {
   vmId?: string
   proxyId: string | null
   source: 'random' | 'manual' | 'existing'
@@ -21,17 +49,27 @@ type Snapshot = {
   creating?: boolean
   skipped?: boolean
   complete?: boolean
+  failed?: boolean
   spec?: BatchSpec
 }
 
 function snapshot(row: Snapshot): Snapshot {
   return {
+    ...(!row.failed &&
+    !row.complete &&
+    !row.file &&
+    !row.skipped &&
+    row.vmId &&
+    row.proxyId
+      ? liveSession(row)
+      : undefined),
     vmId: row.vmId,
     proxyId: row.proxyId,
     source: row.source,
     file: row.file === true || undefined,
     creating: row.creating === true || undefined,
     complete: row.complete === true || undefined,
+    failed: row.failed === true || undefined,
     skipped: row.skipped === true || undefined,
     spec: row.spec
       ? {
@@ -51,17 +89,20 @@ export function saveNewRow(
     proxySource: 'manual' | 'random'
     status: string
     method?: 'file' | 'oauth'
+    link?: Resume
   }
 ): Snapshot {
   const choice = row.proxyChoice === PROXY_RANDOM ? null : row.proxyChoice
   return {
     vmId: row.vmId,
+    ...liveSession(row.status === 'waiting' ? row.link : row.resume),
     proxyId: row.proxyChanged ? choice : (row.proxyId ?? choice),
     source: row.proxySource,
     creating: row.creating,
     file: row.method === 'file',
     skipped: row.status === 'skipped',
     complete: row.status === 'done' || row.wasComplete,
+    failed: row.status === 'failed' || row.wasFailed,
     spec: row.spec,
   }
 }
@@ -132,7 +173,9 @@ export function restoreRow(row: Snapshot) {
     creating,
     spec,
     status,
+    resume: liveSession(row),
     wasComplete: row.complete,
+    wasFailed: row.failed,
     recovery: vmId ? 'check' : creating ? 'unknown' : undefined,
     message: vmId
       ? '正在核对原槽位'
@@ -151,7 +194,7 @@ export async function checkProgress(
   kind: 'codex' | 'siwc',
   vmId: string,
   proxyId: string | null,
-  file = false
+  { file = false, failed = false }: { file?: boolean; failed?: boolean } = {}
 ) {
   let proxyLabel = '正在核对'
   try {
@@ -178,8 +221,12 @@ export async function checkProgress(
     return {
       proxyLabel,
       recovery: undefined,
-      status: file ? 'failed' : 'waiting',
-      message: file ? '请重新选择账号文件' : '已核对原槽位，请重新生成链接',
+      status: file || failed ? 'failed' : 'waiting',
+      message: file
+        ? '请重新选择账号文件'
+        : failed
+          ? '已核对原槽位，上次未完成，请重试'
+          : '已核对原槽位，请重新生成链接',
     } as const
   } catch (error) {
     return {
