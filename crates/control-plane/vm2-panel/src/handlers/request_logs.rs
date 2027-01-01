@@ -1048,7 +1048,12 @@ async fn enrich_export_rows(d: &UsageDeps, items: Vec<Value>) -> Result<Vec<Valu
         .zip(accounts)
         .map(|(row, acc)| {
             let acc = acc.filter(truthy).unwrap_or(Value::Null);
-            let sv = logview::resolve_log_slot_view(row.get("vm_id"), Some(&acc), &names);
+            let sv = logview::resolve_log_slot_at(
+                row.get("vm_id"),
+                Some(&acc),
+                &names,
+                row.get("created_at"),
+            );
             let mut o = row.as_object().cloned().unwrap_or_default();
             o.insert("vm_name".into(), sv.vm_name);
             o.insert("vm_code".into(), sv.vm_code);
@@ -1827,14 +1832,39 @@ pub async fn window_stats(
                     .map(|r| r.get("vm_id"))
                     .filter(|v| v.is_some_and(truthy)),
             );
-            if !vm_ids.is_empty()
-                && let Ok(m) = d.store.slot_identities().list_by_ids(&vm_ids).await
-            {
-                for (k, v) in m {
-                    slot_map.insert(k, v.slot_code);
+            let names = logview::lookup_names(
+                &d.store,
+                &logview::NameIds {
+                    vm_ids,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let mut displays = std::collections::HashMap::new();
+            let mut seen = std::collections::HashSet::new();
+            for row in errors.iter().rev() {
+                let Some(id) = row["vm_id"].as_str().filter(|id| seen.insert(*id)) else {
+                    continue;
+                };
+                let sv =
+                    logview::resolve_log_slot_at(row.get("vm_id"), None, &names, row.get("ts"));
+                if let Value::String(code) = sv.vm_code {
+                    slot_map.insert(id.to_owned(), code);
+                }
+                if !sv.display_vm_code.is_null() {
+                    displays.insert(id, sv.display_vm_code);
                 }
             }
             let mut c = ec::collect_errors(&errors, &slot_map);
+            if let Some(groups) = c["by_code"].as_array_mut() {
+                for group in groups {
+                    if let Some(code) = group["last_vm_id"].as_str().and_then(|id| displays.get(id))
+                    {
+                        group["last_display_vm_code"] = code.clone();
+                    }
+                }
+            }
             if let Some(o) = c.as_object_mut() {
                 o.insert("ingress_hits".into(), Value::Array(ingress_hits));
             }

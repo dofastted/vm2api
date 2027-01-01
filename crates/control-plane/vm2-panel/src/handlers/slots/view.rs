@@ -2124,6 +2124,8 @@ pub fn enrich_vm_with(
 
     let mut o = Obj::new();
     o.set("id", v.get("id").cloned().unwrap_or(Value::Null))
+        .opt("display_slot_code", v.get("display_slot_code").cloned())
+        .opt("display_slot_seq", v.get("display_slot_seq").cloned())
         .set(
             "slot_code",
             coalesce(&[at(slot_ident, "slot_code"), v.get("slot_code")])

@@ -2325,6 +2325,10 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
             "slot_seq",
             chain(&[si.and_then(|s| s.get("slot_seq")), vp(&["slot_seq"])]).unwrap_or(Value::Null),
         );
+        if let Some((code, seq)) = vm2_slot::slot_code::display_slot_number(&id, provider) {
+            put("display_slot_code", json!(code));
+            put("display_slot_seq", json!(seq));
+        }
         put(
             "name",
             vp(&["name"])

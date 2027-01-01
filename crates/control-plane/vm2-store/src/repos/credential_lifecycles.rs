@@ -801,8 +801,15 @@ impl Ph {
 }
 
 fn slot_ids_or(f: &Map<String, Value>, ph: &mut Ph) -> String {
+    let mut extra = String::new();
+    if let Some(Value::Array(a)) = f.get("qLifecycleIds") {
+        let ids: Vec<String> = a.iter().filter_map(|v| clean(Some(v))).collect();
+        if !ids.is_empty() {
+            extra = format!(" OR lifecycle_id = ANY({}::text[])", ph.add(ids));
+        }
+    }
     let Some(Value::Array(a)) = f.get("qSlotIds") else {
-        return String::new();
+        return extra;
     };
     let mut ids: Vec<String> = Vec::new();
     for v in a {
@@ -814,9 +821,12 @@ fn slot_ids_or(f: &Map<String, Value>, ph: &mut Ph) -> String {
     }
     ids.truncate(500);
     if ids.is_empty() {
-        return String::new();
+        return extra;
     }
-    format!(" OR slot_id = ANY({}::text[])", ph.add(ids))
+    format!(
+        "{extra} OR (provider='gemini' AND slot_id = ANY({}::text[]))",
+        ph.add(ids)
+    )
 }
 
 /// Access is separate from URL filters. A tenant must own both the recorded
