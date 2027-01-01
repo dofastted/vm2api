@@ -1633,7 +1633,7 @@ impl FailoverRunner {
             // A shared prompt does not identify a returning session. In balanced
             // pools leave the caller's own v1 fallback intact for sticky migration.
             && self.engine().config_snapshot().get_vendor_pool(&origin_pool_id, model_family)
-                .is_some_and(|pool| pool.intra_tier_strategy.canonical() != scheduler_proto::IntraTierStrategy::Balanced)
+                .is_some_and(|pool| !pool.intra_tier_strategy.is_balanced())
         {
             gateway_proto::session_identity::static_system_prefix_affinity_key(eff_body).map(
                 |sys_fp| {
