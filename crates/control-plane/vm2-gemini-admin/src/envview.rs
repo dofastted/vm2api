@@ -868,7 +868,8 @@ pub fn proxy_for(
     };
     let state = vm2_slot::exit::ProxyState::from_public(&proxy);
     if !owner_allowed
-        || (opts.for_binding && (state.local || state.check(false).is_err()))
+        || state.local
+        || (opts.for_binding && state.check(false).is_err())
         || (!opts.for_binding
             && (!state.enabled
                 || (!opts.allow_unhealthy && state.status == "dead")

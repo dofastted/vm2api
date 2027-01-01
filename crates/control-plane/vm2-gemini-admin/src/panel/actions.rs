@@ -1250,7 +1250,6 @@ impl GeminiPanel {
                     proxy_id,
                     ProxyForOpts {
                         owner: owner.as_deref(),
-                        for_binding: true,
                         ..Default::default()
                     },
                 )?;

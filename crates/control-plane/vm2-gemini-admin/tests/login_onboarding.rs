@@ -2077,6 +2077,7 @@ mod enable_seats {
 
     struct Host {
         envs: Mutex<[Value; 2]>,
+        proxy: Mutex<Option<Value>>,
         enables: Mutex<Vec<String>>,
         lists: AtomicUsize,
         fail_once: AtomicBool,
@@ -2086,14 +2087,21 @@ mod enable_seats {
 
     impl ProxyPoolView for Host {
         fn proxies(&self, _: Option<&str>) -> Vec<Value> {
-            let mut proxy =
-                json!({"id":"px-1", "enabled":true, "status":"ok", "bound_vm_ids":["vm-a"]});
+            let Some(mut proxy) = self.proxy.lock().clone() else {
+                return Vec::new();
+            };
             if self.subnet.load(Ordering::SeqCst) {
                 proxy["host"] = json!(url::Url::parse(PROXY_URL).unwrap().host_str());
             }
             vec![proxy]
         }
         fn with_auth(&self, id: &str) -> Option<Value> {
+            if let Some(row) = self.proxy.lock().as_ref()
+                && row["id"] == id
+                && row["url"].is_string()
+            {
+                return Some(json!({"url":row["url"]}));
+            }
             Pool.with_auth(id)
         }
         fn bind_limit_gemini(&self) -> Option<f64> {
@@ -2173,6 +2181,9 @@ mod enable_seats {
         }
         let host = Arc::new(Host {
             envs: Mutex::new(envs),
+            proxy: Mutex::new(Some(
+                json!({"id":"px-1", "enabled":true, "status":"ok", "bound_vm_ids":["vm-a"]}),
+            )),
             enables: Mutex::default(),
             lists: AtomicUsize::new(0),
             fail_once: AtomicBool::new(false),
@@ -2196,6 +2207,66 @@ mod enable_seats {
             .handle(&PanelRequest::new("POST", &path))
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn enable_keeps_a_failed_probe_but_new_bindings_still_refuse_it() {
+        let (panel, host) = fixture("disabled", "disabled");
+        host.proxy.lock().as_mut().unwrap()["status"] = json!("fail");
+        let req = PanelRequest::new("POST", "/api/panel/gemini/environments")
+            .with_body(r#"{"name":"new","proxy_id":"px-1"}"#);
+        let refused = panel.handle(&req).await.unwrap();
+        assert_eq!(refused.status, 409);
+        assert_eq!(
+            refused.body.unwrap()["error"]["code"],
+            "gemini_proxy_unavailable"
+        );
+        let answer = enable(&panel, ENV).await;
+        assert_eq!(answer.status, 200);
+        assert_eq!(*host.enables.lock(), [ENV]);
+        assert_eq!(host.envs.lock()[0]["proxy_id"], "px-1");
+        assert_eq!(host.envs.lock()[0]["auth_state"], "authorized");
+        let full = enable(&panel, OTHER).await;
+        assert_eq!(
+            full.body.unwrap()["error"]["code"],
+            "gemini_proxy_seat_taken"
+        );
+        assert_eq!(*host.enables.lock(), [ENV]);
+    }
+
+    #[tokio::test]
+    async fn enable_refuses_an_invalid_exit_without_touching_the_existing_reference() {
+        for proxy in [
+            None,
+            Some(json!({"id":"px-1","enabled":false,"status":"ok"})),
+            Some(json!({"id":"px-1","enabled":true,"status":"dead"})),
+            Some(
+                json!({"id":"px-1","enabled":true,"status":"fail","blocked_reason":"ipv6_disabled"}),
+            ),
+            Some(
+                json!({"id":"px-1","enabled":true,"status":"fail","url":"socks5://[2001:db8::1]:1080"}),
+            ),
+            Some(json!({"id":"px-1","enabled":true,"status":"ok","owner_user_id":"other"})),
+            Some(json!({"id":"px-local","enabled":true,"kind":"local","status":"ok","url":""})),
+            Some(
+                json!({"id":"px-local-node","enabled":true,"kind":"local","status":"ok","url":"socks5://relay.example.org:1080"}),
+            ),
+        ] {
+            let (panel, host) = fixture("disabled", "disabled");
+            if let Some(row) = &proxy {
+                host.envs.lock()[0]["proxy_id"] = row["id"].clone();
+            }
+            *host.proxy.lock() = proxy;
+            let before = host.envs.lock().clone();
+            let answer = enable(&panel, ENV).await;
+            assert_eq!(answer.status, 409);
+            assert_eq!(
+                answer.body.unwrap()["error"]["code"],
+                "gemini_proxy_unavailable"
+            );
+            assert!(host.enables.lock().is_empty());
+            assert_eq!(*host.envs.lock(), before);
+        }
     }
 
     #[tokio::test]
