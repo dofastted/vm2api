@@ -22,7 +22,11 @@ import {
 } from '@/features/vm/siwc'
 import { SiwcLinkActions } from '@/features/vm/siwc-panel'
 import { SiwcTermsGate } from '@/features/vm/siwc-terms-gate'
-import { PROXY_RANDOM, type BatchProxyChoice } from './batch-proxy'
+import {
+  currentBatchProxy,
+  PROXY_RANDOM,
+  type BatchProxyChoice,
+} from './batch-proxy'
 import {
   BatchApplyAllProxyBar,
   BatchProxyPoolBanner,
@@ -107,6 +111,7 @@ export function SiwcBatch() {
   )
 
   const links = allSiwcLinks({ newRows, existingRows })
+  const urls = links.map((l) => l.authUrl).filter(Boolean)
   const lines = matchSiwcCallbacks(text, links, now)
   const ready = lines.flatMap((line) => (line.link ? [line] : []))
   const issues = lines.filter((line) => line.issue)
@@ -119,8 +124,7 @@ export function SiwcBatch() {
   }
 
   async function copyAllLinks() {
-    if (!links.length) return
-    const urls = links.map((l) => l.authUrl)
+    if (!urls.length) return
     if (await copyText(urls.join('\n'))) {
       toast.success(
         urls.length > 1 ? `已复制 ${urls.length} 条授权链接` : '已复制授权链接'
@@ -153,6 +157,7 @@ export function SiwcBatch() {
           <p className='text-sm text-muted-foreground'>
             用 ChatGPT 登录给多台 GPT
             槽上号。可填数量从零新建槽并逐个选代理，也可直接给已有空槽生成链接。
+            打开链接前请将浏览器切到对应出口，浏览器不会自动使用槽位代理。
           </p>
           <div className='max-w-xs space-y-1'>
             <Label htmlFor='siwc-batch-agent'>应用名</Label>
@@ -175,7 +180,7 @@ export function SiwcBatch() {
             <h2 id='siwc-batch-create' className='text-sm font-semibold'>
               1. 从零新建槽并生成链接
             </h2>
-            {links.length ? (
+            {urls.length ? (
               <Button
                 type='button'
                 size='sm'
@@ -183,7 +188,7 @@ export function SiwcBatch() {
                 onClick={() => void copyAllLinks()}
               >
                 <Copy className='size-3.5' aria-hidden='true' />
-                复制全部 {links.length} 条链接
+                复制全部 {urls.length} 条链接
               </Button>
             ) : null}
           </div>
@@ -328,7 +333,12 @@ export function SiwcBatch() {
                   row={existingRows[vm.id] ?? {}}
                   disabled={submitting}
                   onGenerate={() =>
-                    void generateForExistingSlot(qc, vm.id, agentName)
+                    void generateForExistingSlot(
+                      qc,
+                      vm.id,
+                      agentName,
+                      vm.proxy_id || vm.proxy?.id
+                    )
                   }
                 />
               ))}
@@ -424,7 +434,7 @@ export function NewSlotRow({
         </span>
         <StatusMark tone={NEW_ROW_TONE[row.status]} />
         <span className='text-xs text-muted-foreground'>
-          代理：{row.proxyLabel || '—'}
+          代理：{currentBatchProxy(row, proxyState.pool) || '—'}
           {row.proxyId && row.proxySource === 'random' ? ' · 随机' : ''}
         </span>
         <div className='ms-auto flex flex-wrap items-center gap-1'>
@@ -469,11 +479,11 @@ export function NewSlotRow({
         </div>
       ) : row.status === 'failed' && row.vmId ? (
         <p className='text-[11px] text-amber-700 dark:text-amber-300'>
-          槽已建好并绑定此代理，如需换代理请先清理空槽再重试
+          如需换代理，请先清理空槽再重试
         </p>
       ) : null}
 
-      {row.link ? <SiwcLinkActions link={row.link} /> : null}
+      {row.link?.authUrl ? <SiwcLinkActions link={row.link} /> : null}
       {row.message && row.status !== 'done' ? (
         <p
           className={
@@ -537,7 +547,11 @@ function ExistingSlotRow({
           )}
         </div>
       </div>
-      {row.link ? <SiwcLinkActions link={row.link} /> : null}
+      {row.link?.authUrl ? (
+        <SiwcLinkActions link={row.link} />
+      ) : row.link ? (
+        '可直接粘贴回调'
+      ) : null}
       {row.error ? (
         <p className='text-xs break-words text-[color:var(--status-bad)]'>
           {row.error}

@@ -20,7 +20,11 @@ import { Textarea } from '@/components/ui/textarea'
 import { Segmented } from '@/components/choice-tiles'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StatusMark } from '@/components/status-mark'
-import { PROXY_RANDOM, type BatchProxyChoice } from './batch-proxy'
+import {
+  currentBatchProxy,
+  PROXY_RANDOM,
+  type BatchProxyChoice,
+} from './batch-proxy'
 import {
   BatchApplyAllProxyBar,
   BatchProxyPoolBanner,
@@ -160,7 +164,7 @@ function OauthPanel({ proxyState }: { proxyState: BatchProxyOptionsState }) {
   const [callbacks, setCallbacks] = useState('')
   const [problems, setProblems] = useState<string[]>([])
   const links = useCodexBatch((state) => state.rows).flatMap((row) =>
-    row.status === 'waiting' && row.link ? [row.link.url] : []
+    row.status === 'waiting' && row.link?.url ? [row.link.url] : []
   )
   const n = Number(count)
   const valid = Number.isInteger(n) && n >= 1 && n <= CODEX_BATCH_MAX
@@ -181,6 +185,9 @@ function OauthPanel({ proxyState }: { proxyState: BatchProxyOptionsState }) {
   }
   return (
     <div className='space-y-4'>
+      <p className='text-xs text-muted-foreground'>
+        打开授权链接前，请将浏览器切到该行显示的出口。浏览器不会自动使用槽位代理。
+      </p>
       <form
         autoComplete='off'
         className='space-y-3'
@@ -545,12 +552,12 @@ export function ProxyCell({
   return (
     <div className='space-y-0.5'>
       <span className='text-xs text-muted-foreground'>
-        {row.proxyLabel || '—'}
+        {currentBatchProxy(row, proxyState.pool) || '—'}
         {row.proxyId && row.proxySource === 'random' ? ' · 随机' : ''}
       </span>
       {row.status === 'failed' && row.vmId && !row.credentialed ? (
         <p className='text-[11px] whitespace-normal text-amber-700 dark:text-amber-300'>
-          槽已建好并绑定此代理，如需换代理请先清理空槽再重试
+          如需换代理，请先清理空槽再重试
         </p>
       ) : null}
     </div>
@@ -710,21 +717,27 @@ function RowActions({
     const { url } = row.link
     return (
       <div className={`flex flex-wrap gap-1 ${align}`}>
-        <Button
-          size='sm'
-          variant='ghost'
-          aria-label={`复制 ${row.label} 的链接`}
-          onClick={() => void copyLinks([url])}
-        >
-          <Copy className='size-3.5' aria-hidden='true' />
-          复制
-        </Button>
-        <Button size='sm' variant='ghost' asChild>
-          <a href={url} target='_blank' rel='noreferrer'>
-            <ExternalLink className='size-3.5' aria-hidden='true' />
-            打开
-          </a>
-        </Button>
+        {url ? (
+          <>
+            <Button
+              size='sm'
+              variant='ghost'
+              aria-label={`复制 ${row.label} 的链接`}
+              onClick={() => void copyLinks([url])}
+            >
+              <Copy className='size-3.5' aria-hidden='true' />
+              复制
+            </Button>
+            <Button size='sm' variant='ghost' asChild>
+              <a href={url} target='_blank' rel='noreferrer'>
+                <ExternalLink className='size-3.5' aria-hidden='true' />
+                打开
+              </a>
+            </Button>
+          </>
+        ) : (
+          <span className='text-xs'>可直接粘贴回调</span>
+        )}
         <Button
           size='sm'
           variant='ghost'
