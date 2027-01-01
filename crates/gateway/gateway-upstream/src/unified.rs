@@ -592,6 +592,30 @@ mod kin_queue_header_tests {
     }
 }
 
+fn is_native_compaction_item(item: &FlatItem) -> bool {
+    use gateway_proto::wire::openai_responses::{SELF_COMPACTION_PREFIX, is_compaction_block_type};
+
+    let FlatBlock::Thinking {
+        sealed:
+            Some(SealedBlob::Opaque {
+                proto: VendorProto::OpenAiResponses,
+                payload,
+            }),
+        ..
+    } = &item.block
+    else {
+        return false;
+    };
+    match payload["type"].as_str() {
+        Some("compaction_trigger") => payload.as_object().is_some_and(|fields| fields.len() == 1),
+        Some(kind) if is_compaction_block_type(kind) => payload["encrypted_content"]
+            .as_str()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && !s.starts_with(SELF_COMPACTION_PREFIX)),
+        _ => false,
+    }
+}
+
 fn previous_response_not_found(protocol: WireProtocol) -> UnifiedExecutionOutcome {
     UnifiedExecutionOutcome::Immediate(write_error_as(
         protocol,
@@ -2098,6 +2122,21 @@ impl FailoverRunner {
             }
             let shared_flat = Arc::clone(shared_flat_opt.as_ref().unwrap());
             tracing::debug!(target:"gateway_dispatch::materialized", request_id = %ctx.request_id);
+            // Chat can't request or replay a native checkpoint. Check the expanded history
+            // here so a previous_response_id continuation also keeps the Responses wire.
+            if inbound_proto == WireProtocol::OpenAiResponses
+                && target_channel == TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
+                && ep_rec
+                    .as_ref()
+                    .is_some_and(|ep| ep.protocol.eq_ignore_ascii_case("openai"))
+                && shared_flat
+                    .items
+                    .iter()
+                    .rev()
+                    .any(is_native_compaction_item)
+            {
+                target_channel = TargetChannel::ApiDirect(WireProtocol::OpenAiResponses);
+            }
             let raw_previous = shared_flat.passthrough.previous_response_id.as_deref();
             // A text session may have borrowed another slot for this response.
             // Only an explicit pin or a single configured VM permits a cold raw ID.
@@ -3129,6 +3168,16 @@ impl FailoverRunner {
                             return Ok(UnifiedExecutionOutcome::Immediate(rendered_err));
                         }
                         Err(e) => {
+                            let codex_cancel_unconfirmed = target_channel
+                                == TargetChannel::CodexOAuth
+                                && !self
+                                    .release_codex_kernel_turn(
+                                        &codex_http_fallback,
+                                        vm_rec.as_deref(),
+                                        ctx.request_id.as_str(),
+                                        None,
+                                    )
+                                    .await;
                             if target_channel == TargetChannel::CodexOAuth
                                 && codex_http_fallback.is_ws_dispatch_timeout(&e)
                             {
@@ -3137,18 +3186,14 @@ impl FailoverRunner {
                                     slot_ctx.slot_id.as_str(),
                                     Instant::now(),
                                 );
-                                if codex_http_fallback.claim(deadline) {
+                                if !codex_cancel_unconfirmed && codex_http_fallback.claim(deadline)
+                                {
                                     tracing::warn!(
                                         request_id = %ctx.request_id,
                                         vm_id = %node.node_id,
                                         error = %e,
                                         "codex upstream websocket gave no first event; resending once over http"
                                     );
-                                    self.release_codex_kernel_turn(
-                                        vm_rec.as_deref(),
-                                        ctx.request_id.as_str(),
-                                    )
-                                    .await;
                                     continue;
                                 }
                             }
@@ -3245,6 +3290,11 @@ impl FailoverRunner {
                                 quota_exhausted_confirmed: None,
                                 auth_dead: false,
                                 auth_dead_reason: None,
+                            };
+                            let pending = if codex_cancel_unconfirmed {
+                                pending.with_unconfirmed_codex_cancel()
+                            } else {
+                                pending
                             };
                             let attempt_log =
                                 make_attempt_log(&diagnostics, None, None, "transport", None);
@@ -5474,7 +5524,18 @@ impl FailoverRunner {
                                 .flatten();
                             let codex_stall_cooldown_sec =
                                 codex_zero_output.and_then(|f| f.stall_cooldown_sec);
-                            if codex_zero_output.is_some()
+                            let codex_cancel_unconfirmed = target_channel
+                                == TargetChannel::CodexOAuth
+                                && !self
+                                    .release_codex_kernel_turn(
+                                        &codex_http_fallback,
+                                        vm_rec.as_deref(),
+                                        ctx.request_id.as_str(),
+                                        Some((&decoder, &mut up_stream)),
+                                    )
+                                    .await;
+                            if !codex_cancel_unconfirmed
+                                && codex_zero_output.is_some()
                                 && codex_ws_hop
                                 && codex_http_fallback.claim(deadline)
                             {
@@ -5484,12 +5545,6 @@ impl FailoverRunner {
                                     error = %err.message,
                                     "codex upstream websocket failed before any output; resending once over http"
                                 );
-                                drop(up_stream);
-                                self.release_codex_kernel_turn(
-                                    vm_rec.as_deref(),
-                                    ctx.request_id.as_str(),
-                                )
-                                .await;
                                 continue;
                             }
                             let image_failure = PendingAttemptFailure::from_craggemini_image_error(
@@ -5766,6 +5821,9 @@ impl FailoverRunner {
                             );
                             if let Some(sec) = codex_stall_cooldown_sec {
                                 pending = pending.with_codex_zero_output_stall(sec);
+                            }
+                            if codex_cancel_unconfirmed {
+                                pending = pending.with_unconfirmed_codex_cancel();
                             }
                             push_pre_commit_auth_dead_telemetry_with_hook(
                                 self.engine(),
@@ -6661,7 +6719,17 @@ impl FailoverRunner {
                                 .flatten();
                             let codex_stall_cooldown_sec =
                                 codex_zero_output.and_then(|f| f.stall_cooldown_sec);
-                            if codex_zero_output.is_some() {
+                            let codex_cancel_unconfirmed = target_channel
+                                == TargetChannel::CodexOAuth
+                                && !self
+                                    .release_codex_kernel_turn(
+                                        &codex_http_fallback,
+                                        vm_rec.as_deref(),
+                                        ctx.request_id.as_str(),
+                                        Some((&decoder, &mut up_stream)),
+                                    )
+                                    .await;
+                            if !codex_cancel_unconfirmed && codex_zero_output.is_some() {
                                 // A stall follows the account: leave the slot when another one is free.
                                 let leave_slot = codex_stall_cooldown_sec.is_some()
                                     && has_backup_candidate
@@ -6675,20 +6743,7 @@ impl FailoverRunner {
                                         error = %err.message,
                                         "codex upstream websocket failed before any output; resending once over http"
                                     );
-                                    drop(up_stream);
-                                    self.release_codex_kernel_turn(
-                                        vm_rec.as_deref(),
-                                        ctx.request_id.as_str(),
-                                    )
-                                    .await;
                                     continue;
-                                }
-                                if leave_slot {
-                                    self.release_codex_kernel_turn(
-                                        vm_rec.as_deref(),
-                                        ctx.request_id.as_str(),
-                                    )
-                                    .await;
                                 }
                             }
                             let image_failure = PendingAttemptFailure::from_craggemini_image_error(
@@ -6988,6 +7043,9 @@ impl FailoverRunner {
                             );
                             if let Some(sec) = codex_stall_cooldown_sec {
                                 pending = pending.with_codex_zero_output_stall(sec);
+                            }
+                            if codex_cancel_unconfirmed {
+                                pending = pending.with_unconfirmed_codex_cancel();
                             }
                             push_pre_commit_auth_dead_telemetry_with_hook(
                                 self.engine(),

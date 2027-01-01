@@ -7,6 +7,20 @@ import { fileURLToPath } from 'node:url'
 
 export default defineConfig({
   plugins: [
+    {
+      name: 'panel-route-assets',
+      apply: 'build',
+      enforce: 'post',
+      transform(code, id) {
+        if (id !== '\0vite/preload-helper.js') return
+        const declaration = 'export const __vitePreload ='
+        if (!code.includes(declaration))
+          this.error('Unsupported Vite preload helper')
+        return `import { withAssetRetry } from '@/features/errors/route-assets'
+          ${code.replace(declaration, 'const preloadAssets =')}
+          export const __vitePreload = withAssetRetry(preloadAssets)`
+      },
+    },
     tanstackRouter({
       target: 'react',
       autoCodeSplitting: true,
@@ -20,6 +34,10 @@ export default defineConfig({
     },
   },
   build: {
+    modulePreload: {
+      resolveDependencies: (file, deps, { hostType }) =>
+        hostType === 'js' && !deps.length ? [file] : deps,
+    },
     rolldownOptions: {
       output: {
         codeSplitting: {

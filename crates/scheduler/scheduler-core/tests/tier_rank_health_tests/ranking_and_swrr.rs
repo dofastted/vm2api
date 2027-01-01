@@ -217,6 +217,195 @@ pub(super) async fn swrr_distributes_proportionally_by_sub_weight() {
     assert_eq!(counts["claude_vm:b"], 10);
 }
 
+fn codex_pool(
+    strategy: IntraTierStrategy,
+    weights: &[u32],
+) -> (SchedulerEngine, Arc<scheduler_core::ManualClock>) {
+    let clock = Arc::new(scheduler_core::ManualClock::new(BAN_T0));
+    let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    let mut pool = PoolConfig {
+        id: "quota".into(),
+        intra_tier_strategy: strategy,
+        unbound_idle_first_window_seconds: 0,
+        ..Default::default()
+    };
+    let mut nodes = vec![];
+    for (i, &weight) in weights.iter().enumerate() {
+        let id = i.to_string();
+        let key = format!("codex_vm:{i}");
+        let mut m = member(&key, &id, MemberRole::Active, i as i32);
+        m.node_type = NodeType::CodexVm;
+        pool.members.push(m);
+        let mut node = node_cfg(&key, &id, 5, weight, weight / 10, 0);
+        node.node_type = NodeType::CodexVm;
+        node.provider = Provider::Openai;
+        node.protocol = Some("openai".into());
+        nodes.push(node);
+    }
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "ep1".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    (engine, clock)
+}
+
+fn report_usage(eng: &SchedulerEngine, used: &[f32]) {
+    eng.update_telemetry_from(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: used
+                .iter()
+                .enumerate()
+                .map(|(i, &pct)| NodeTelemetryUpdate {
+                    node_key: format!("codex_vm:{i}").into(),
+                    quota_util_5h_pct: Some(pct),
+                    ..Default::default()
+                })
+                .collect(),
+        },
+    );
+}
+
+async fn codex_turn(eng: &SchedulerEngine, session: usize, turn: usize) -> usize {
+    let mut request = req(
+        &format!("r{session}-{turn}"),
+        "quota",
+        "gpt-6",
+        &format!("s{session}"),
+    );
+    request.model_family = ModelFamily::Openai;
+    request.protocol = "openai".into();
+    let r = eng.acquire(request).await.unwrap();
+    if turn > 0 {
+        assert_eq!(r.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    }
+    assert!(
+        eng.commit(CommitRequest {
+            lease_id: r.lease_id.clone()
+        })
+        .ok
+    );
+    release_ok(eng, &r.lease_id);
+    r.selected_node.node_id.parse().unwrap()
+}
+
+#[tokio::test]
+async fn quota_balanced_rotates_within_one_telemetry_window() {
+    for (weights, used, expected) in [
+        (vec![100, 100], vec![10., 75.], vec![81, 6]),
+        (vec![80, 50], vec![50., 5.], vec![20, 45]),
+        (vec![100, 100, 100], vec![0., 60.], vec![100, 16, 49]),
+        (vec![80, 50], vec![], vec![80, 50]),
+        (vec![100, 100], vec![0., 85.], vec![100, 5]),
+    ] {
+        let (eng, _) = codex_pool(IntraTierStrategy::QuotaBalanced, &weights);
+        let mut counts = vec![0; weights.len()];
+        report_usage(&eng, &used);
+        let mut live = eng.live_snapshot().pools.remove(0).ranked_nodes;
+        live.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        assert_eq!(
+            live.iter()
+                .map(|n| n.effective_sub_weight)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        for session in 0..expected.iter().sum::<u32>() {
+            counts[codex_turn(&eng, session as usize, 0).await] += 1;
+        }
+        assert_eq!(counts, expected, "weights={weights:?} used={used:?}");
+    }
+}
+
+#[tokio::test]
+async fn quota_balanced_uses_the_tighter_window_without_crossing_roles_or_tiers() {
+    let (eng, _) = codex_pool(IntraTierStrategy::QuotaBalanced, &[100; 4]);
+    let mut cfg = eng.config_snapshot().raw.clone();
+    cfg.pools[0].members[3].member_role = MemberRole::Standby;
+    assert!(
+        eng.sync_config(ConfigSyncRequest {
+            config_version: 2,
+            config_snapshot: cfg
+        })
+        .applied
+    );
+    eng.update_telemetry_from(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: [Some(75.), None, Some(0.), Some(0.)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, weekly)| NodeTelemetryUpdate {
+                    node_key: format!("codex_vm:{i}").into(),
+                    quota_reset_7d_at_ms: Some(Some(
+                        BAN_T0 + (if i == 2 { 36 } else { 12 }) * 3_600_000,
+                    )),
+                    quota_util_5h_pct: weekly.map(|_| 0.),
+                    quota_util_7d_pct: weekly,
+                    ..Default::default()
+                })
+                .collect(),
+        },
+    );
+    let ranked = eng.live_snapshot().pools.remove(0).ranked_nodes;
+    assert_eq!(
+        ranked
+            .iter()
+            .map(|n| (n.tier, n.effective_sub_weight))
+            .collect::<Vec<_>>(),
+        [(7, 6), (7, 6), (6, 100), (7, 100)]
+    );
+    for i in 0..8 {
+        assert!(codex_turn(&eng, i, 0).await < 2);
+    }
+}
+
+#[tokio::test]
+async fn quota_balanced_mixed_plans_keep_heavy_sessions_pinned() {
+    let weights = [100, 100, 80, 50];
+    for sessions in [10, 15, 20] {
+        let mut spreads = vec![];
+        for strategy in [
+            IntraTierStrategy::Balanced,
+            IntraTierStrategy::QuotaBalanced,
+        ] {
+            let (eng, clock) = codex_pool(strategy, &weights);
+            let mut usage = [0u32; 4];
+            let mut counts = [0; 4];
+            let mut used = [0.0f32; 4];
+            for session in 0..sessions {
+                let node = codex_turn(&eng, session, 0).await;
+                counts[node] += 1;
+                for turn in 0..5 {
+                    if turn > 0 {
+                        assert_eq!(codex_turn(&eng, session, turn).await, node);
+                    }
+                    usage[node] += if session == 0 { 120 } else { 6 };
+                    used[node] = usage[node] as f32 * 10. / weights[node] as f32;
+                    clock.advance_ms(3_600_000 / sessions as u64 / 5);
+                    report_usage(&eng, &used);
+                }
+            }
+            let spread = used.iter().copied().reduce(f32::max).unwrap()
+                - used.iter().copied().reduce(f32::min).unwrap();
+            println!(
+                "{sessions}/h {strategy:?} sessions={counts:?} units={usage:?} used_pct={used:?} spread={spread}"
+            );
+            spreads.push(spread);
+        }
+        assert!(spreads[1] < spreads[0], "{sessions}/h {spreads:?}");
+    }
+}
+
 pub(super) async fn explain_dry_run_never_mutates_swrr_or_inflight() {
     let pool = PoolConfig {
         id: CompactString::const_new("p1"),

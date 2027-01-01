@@ -7231,6 +7231,137 @@ fn assert_history_missing(outcome: UnifiedExecutionOutcome, runner: &FailoverRun
 }
 
 #[tokio::test]
+async fn openai_api_keeps_responses_compaction_and_checkpoint_replay() {
+    use gateway_proto::wire::openai_responses::encode_compaction_summary;
+    use http_body_util::{BodyExt, Full};
+
+    let checkpoint = json!({
+        "type": "compaction", "id": "cmp_api", "encrypted_content": "gAAAAA-api-compact"
+    });
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let captured = seen.clone();
+    let reply = checkpoint.clone();
+    let (url, server) = spawn_qa_mock_server(move |req| {
+        let captured = captured.clone();
+        let reply = reply.clone();
+        async move {
+            let path = req.uri().path().to_owned();
+            let bytes = req.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let sse = if path == "/v1/chat/completions" {
+                let chunk = json!({"id": "chatcmpl_test", "choices": [{
+                    "index": 0, "delta": {"content": "OK"}, "finish_reason": "stop"
+                }]});
+                format!("data: {chunk}\n\ndata: [DONE]\n\n")
+            } else {
+                let last = body["input"].as_array().unwrap().last().unwrap();
+                let (id, item) = if last["type"] == "compaction_trigger" {
+                    ("resp_compact", reply)
+                } else {
+                    let message = json!({"type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": "continued"}]});
+                    ("resp_replay", message)
+                };
+                let created =
+                    json!({"type": "response.created", "response": {"id": id, "model": "gpt-5.4"}});
+                let done =
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": item});
+                let completed = json!({"type": "response.completed", "response": {
+                    "id": id, "status": "completed", "output": [item],
+                    "usage": {"input_tokens": 42, "output_tokens": 4}
+                }});
+                format!("data: {created}\n\ndata: {done}\n\ndata: {completed}\n\n")
+            };
+            captured.lock().unwrap().push((path, body));
+            http::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Full::new(Bytes::from(sse)))
+                .unwrap()
+        }
+    })
+    .await;
+    let key = ApiKeyAuthRecord {
+        id: "api-compact".into(),
+        status: "active".into(),
+        tier_policy: Some(json!({"category":"api"})),
+        allowed_pool_ids: vec!["__virtual_api__".into()],
+        ..Default::default()
+    };
+    let runner = openai_api_runner(&url, "openai", json!({}));
+    let trigger = json!({"type": "compaction_trigger"});
+    let mut turn = history_turn(&key, "compact", None);
+    turn.endpoint_kind = InboundEndpointKind::OpenAiResponsesWs;
+    turn.method = "WS".into();
+    let compact = json!({
+        "model": "gpt-5.4", "stream": true, "input": [
+            {"type": "message", "role": "user", "content": "Check the result"},
+            {"type": "custom_tool_call", "name": "sample", "input": "go", "call_id": "call_1"},
+            {"type": "custom_tool_call_output", "call_id": "call_1", "output": "done"},
+            trigger
+        ]
+    });
+    turn.raw_body =
+        Bytes::from(json!({"type": "response.create", "response": compact}).to_string());
+    let response = history_success(runner.execute_unified(turn).await.unwrap()).await;
+    let (path, body) = seen.lock().unwrap().remove(0);
+    assert_eq!(path, "/v1/responses");
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(input.last(), Some(&trigger));
+    assert_eq!(input.iter().filter(|i| **i == trigger).count(), 1);
+    let frames: Vec<Value> = response
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let done: Vec<_> = frames
+        .iter()
+        .filter(|v| v["type"] == "response.output_item.done")
+        .collect();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0]["item"], checkpoint);
+    let completed = frames.last().unwrap();
+    assert_eq!(completed["type"], "response.completed");
+    assert_eq!(completed["response"]["output"], json!([checkpoint]));
+
+    let mut replay = history_turn(&key, "replay", None);
+    let replay_body = json!({"model": "gpt-5.4", "stream": true,
+        "input": [checkpoint, {"role": "user", "content": "continue"}]});
+    replay.raw_body = Bytes::from(replay_body.to_string());
+    let response = history_success(runner.execute_unified(replay).await.unwrap()).await;
+    let (path, body) = seen.lock().unwrap().remove(0);
+    assert_eq!(path, "/v1/responses");
+    assert_eq!(body["input"][0], checkpoint);
+    assert!(response.contains("continued"));
+
+    let next = history_turn(&key, "next", Some("resp_replay"));
+    history_success(runner.execute_unified(next).await.unwrap()).await;
+    let (path, body) = seen.lock().unwrap().remove(0);
+    assert_eq!(path, "/v1/responses");
+    assert_eq!(body["input"][0], checkpoint);
+
+    let summary = json!([
+        {"type": "compaction", "encrypted_content": encode_compaction_summary("ok")},
+        {"role": "user", "content": "continue"}
+    ]);
+    for (id, input) in [
+        ("ordinary", json!("Explain compaction_trigger")),
+        ("local-summary", summary),
+    ] {
+        let mut ordinary = history_turn(&key, id, None);
+        let body = json!({"model": "gpt-5.4", "stream": true, "input": input});
+        ordinary.raw_body = Bytes::from(body.to_string());
+        history_success(runner.execute_unified(ordinary).await.unwrap()).await;
+        assert_eq!(seen.lock().unwrap().remove(0).0, "/v1/chat/completions");
+    }
+
+    let chat = openai_api_runner(&url, "openai_chat", json!({}));
+    let mut explicit = history_turn(&key, "chat", None);
+    explicit.raw_body = Bytes::from(compact.to_string());
+    history_success(chat.execute_unified(explicit).await.unwrap()).await;
+    assert_eq!(seen.lock().unwrap().remove(0).0, "/v1/chat/completions");
+    server.abort();
+}
+
+#[tokio::test]
 async fn openai_redaction_single_vm_requires_local_history() {
     let seen = Arc::default();
     let (url, server) = history_server(Arc::clone(&seen)).await;

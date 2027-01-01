@@ -46,7 +46,7 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
         (
             Method::Post,
             "/api/panel/vms/:id/start",
-            post(lifecycle::start),
+            post(lifecycle::start_request),
         ),
         (
             Method::Post,

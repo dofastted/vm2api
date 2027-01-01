@@ -12,6 +12,7 @@ import '@xterm/xterm/css/xterm.css'
 import { api } from '@/lib/api'
 import {
   captureLoginAuthUrl,
+  createLoginUrlPublisher,
   formatTerminalCloseNote,
   isGeminiOfficialLogin,
   loginAuthUrl,
@@ -195,18 +196,14 @@ export const WsTerminal = forwardRef<
   useEffect(() => {
     const host = hostRef.current
     if (!host) return
-    let seenUrl = ''
     let urlTail = ''
     let loginConfirmed = false
     let framedError = false
     const decoder = officialLogin ? new TextDecoder() : null
-    const publishUrl = (url: string) => {
-      if (!url || url === seenUrl || loginConfirmed || framedError) return
-      seenUrl = url
+    const publishUrl = createLoginUrlPublisher(authProvider, (url) => {
+      if (loginConfirmed || framedError) return
       onAuthUrlRef.current?.(url)
-      if (isGeminiOfficialLogin(officialLogin, authProvider))
-        termRef.current?.focus()
-    }
+    })
     const term = new Terminal({
       cursorBlink: true,
       fontSize: fontSize ?? (officialLogin ? 17 : 13),
@@ -446,6 +443,8 @@ export const WsTerminal = forwardRef<
           onConnectionRef.current?.(false)
           pendingMessagesRef.current = []
           if (!framedError && !(officialLogin && loginConfirmed)) {
+            if (isGeminiOfficialLogin(officialLogin, authProvider))
+              onAuthErrorRef.current?.('授权终端已断开，请重启终端生成新链接。')
             const closeNote = formatTerminalCloseNote(event, !!officialLogin)
             if (closeNote) {
               setNote((previous) => previous || closeNote)
@@ -457,6 +456,10 @@ export const WsTerminal = forwardRef<
       .catch((err: Error) => {
         if (disposed) return
         pendingMessagesRef.current = []
+        if (isGeminiOfficialLogin(officialLogin, authProvider))
+          onAuthErrorRef.current?.(
+            '无法连接授权终端。请检查代理、宿主服务和终端名额后重试。'
+          )
         setNote(err.message)
         setPhase('closed')
       })

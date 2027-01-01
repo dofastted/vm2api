@@ -1,6 +1,7 @@
 use super::CpRoutesState;
 use super::codex_cred_runtime::{
-    credential_proxy, normalize_proxy_url, random_b64url_32, sha256_b64url, topology_resync,
+    LoginProxy, credential_proxy, normalize_proxy_url, proxy_changed, random_b64url_32,
+    sha256_b64url, topology_resync,
 };
 use super::vm_codex::has_codex_credential;
 use base64::Engine as _;
@@ -445,6 +446,7 @@ fn host_id(data_dir: &Path) -> std::io::Result<Uuid> {
 #[derive(Clone)]
 struct Session {
     vm_id: String,
+    proxy: LoginProxy,
     state: String,
     nonce: String,
     code_verifier: String,
@@ -798,8 +800,18 @@ impl SiwcRuntime {
         serde_json::from_value(answer).map_err(|_| Failure::Rejected)
     }
 
-    pub(super) fn generate(&self, vm_id: &str, body: &Value) -> Result<Value, CodexCredError> {
-        let bound = self.bound_account(vm_id, &self.read_vm(vm_id)?)?;
+    pub(super) fn generate(
+        &self,
+        vm_id: &str,
+        proxy_url: &str,
+        body: &Value,
+    ) -> Result<Value, CodexCredError> {
+        let vm = self.read_vm(vm_id)?;
+        let bound = self.bound_account(vm_id, &vm)?;
+        let proxy = LoginProxy::for_slot(&to_serde(&JsValue::Object(vm)))?;
+        if !proxy.matches_url(proxy_url) {
+            return Err(proxy_changed());
+        }
         let agent_name = body
             .get("agent_name")
             .and_then(Value::as_str)
@@ -820,6 +832,7 @@ impl SiwcRuntime {
         let now_ms = CpRoutesState::now_ms();
         let session = Session {
             vm_id: vm_id.to_owned(),
+            proxy,
             state: random_b64url_32(),
             nonce: random_b64url_32(),
             code_verifier: random_b64url_32(),
@@ -905,6 +918,10 @@ impl SiwcRuntime {
         let vm_id = session.vm_id.as_str();
         let _guard = self.lock(vm_id).await;
         let vm = self.read_vm(vm_id)?;
+        if LoginProxy::for_slot(&to_serde(&JsValue::Object(vm.clone())))? != session.proxy {
+            self.sessions.0.lock().remove(session_id);
+            return Err(proxy_changed());
+        }
         let bound = self.bound_account(vm_id, &vm)?;
         if bound.as_ref().map(|a| &a.client_id) != session.client_id.as_ref() {
             return Err(conflict("该槽的凭证已变化，请重新生成授权链接"));
@@ -958,6 +975,10 @@ impl SiwcRuntime {
             return Err(conflict(
                 "登录的 ChatGPT 账号与该槽已有账号不一致，请先清除凭证",
             ));
+        }
+        if LoginProxy::for_slot(&to_serde(&JsValue::Object(self.read_vm(vm_id)?)))? != session.proxy
+        {
+            return Err(proxy_changed());
         }
         let answer = self.save(
             vm_id,

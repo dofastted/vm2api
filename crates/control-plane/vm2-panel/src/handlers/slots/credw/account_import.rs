@@ -1,4 +1,4 @@
-use super::authlink::{codex_err_response, normalize_oauth_flavor};
+use super::authlink::{codex_err_response, normalize_oauth_flavor, proxy_mismatch};
 use super::commit::{CommitArgs, commit_imported_oauth};
 use super::edit::{is_sub2api_account_export, sub2api_account_to_oauth};
 use super::import::finalize_codex_credential_commit;
@@ -10,7 +10,7 @@ use crate::body::read_json_body;
 use crate::handlers::RequestMeta;
 use crate::handlers::slots::js::{path, string_or_empty, trim, truthy};
 use crate::handlers::slots::lifecycle::{
-    attach_supplier, public_allocated_proxy, public_vm_boot_view,
+    attach_supplier, public_allocated_proxy, public_vm_boot_view, start_bound,
 };
 use crate::handlers::slots::list::service;
 use crate::handlers::slots::patch::{
@@ -98,6 +98,34 @@ fn random_hex_16() -> String {
     hex::encode(bytes)
 }
 
+fn codex_scope(scope: &str, proxy_id: Option<&str>, target: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let key = json!([scope, proxy_id, target]).to_string();
+    format!("draft-{}", hex::encode(Sha256::digest(key.as_bytes())))
+}
+
+fn codex_target(
+    cx: &super::CommitCtx,
+    auth: &AuthContext,
+    body: &Value,
+) -> Result<Value, Response> {
+    let Some(id) = opt_str(body.get("target_vm_id")) else {
+        return Ok(Value::Null);
+    };
+    let Some(vm) = read_existing(cx, &id) else {
+        return Err(super::vm_not_found());
+    };
+    if super::import::user_misses(auth, Some(&vm)) || !vm2_slot::kind::is_codex_vm(&from_serde(&vm))
+    {
+        return Err(super::vm_not_found());
+    }
+    let bound = vm.pointer("/proxy/id").cloned().unwrap_or(Value::Null);
+    if body.get("previous_proxy_id") != Some(&bound) {
+        return Err(proxy_mismatch());
+    }
+    Ok(json!([id, bound]))
+}
+
 #[derive(Clone, Debug)]
 pub enum DraftSecret {
     Claude { grant: Grant, source: String },
@@ -112,6 +140,7 @@ pub struct AuthDraft {
     pub owner_user_id: Option<String>,
     pub caller_role: String,
     pub proxy_id: Option<String>,
+    pub target: Value,
     pub proxy_url: String,
     pub profile: Value,
     pub secret: DraftSecret,
@@ -565,7 +594,11 @@ fn extract_patch_body(config: &Map<String, Value>, is_codex: bool) -> Map<String
     out
 }
 
-pub async fn auth_url(State(state): State<PanelState>, body: Body) -> Response {
+pub async fn auth_url(
+    State(state): State<PanelState>,
+    Extension(auth): Extension<AuthContext>,
+    body: Body,
+) -> Response {
     let cx = match commit_ctx(&state) {
         Ok(c) => c,
         Err(r) => return r,
@@ -594,13 +627,19 @@ pub async fn auth_url(State(state): State<PanelState>, body: Body) -> Response {
     };
     let scope_id = format!("draft-{}", random_hex_16());
     if platform == "openai" {
+        let target = match codex_target(&cx, &auth, &body) {
+            Ok(target) => target,
+            Err(e) => return e,
+        };
+        let scope = codex_scope(&scope_id, resolved.proxy_id.as_deref(), &target);
         return match cx
             .rt
-            .codex_generate_auth_url(&scope_id, &resolved.proxy_url, &body)
+            .codex_generate_auth_url(&scope, &resolved.proxy_url, &body)
             .await
         {
             Ok(generated) => {
                 let mut out = generated.as_object().cloned().unwrap_or_default();
+                out.insert("vm_id".into(), json!(scope_id));
                 out.insert("draft_scope_id".into(), json!(scope_id));
                 out.insert("platform".into(), json!("openai"));
                 out.insert("flavor".into(), json!("codex"));
@@ -703,12 +742,18 @@ pub async fn exchange(
                 "缺少授权会话信息，请重新生成授权链接",
             );
         }
+        let target = match codex_target(&cx, &auth, &body) {
+            Ok(target) => target,
+            Err(e) => return e,
+        };
+        let scope = codex_scope(&draft_scope_id, resolved.proxy_id.as_deref(), &target);
         let exchanged = match cx
             .rt
-            .draft_exchange_codex(&draft_scope_id, &session_id, &code, &resolved.proxy_url)
+            .draft_exchange_codex(&scope, &session_id, &code, &resolved.proxy_url)
             .await
         {
             Ok(v) => v,
+            Err(e) if e.code == "session_vm_mismatch" => return proxy_mismatch(),
             Err(e) => return codex_err_response(e),
         };
         let tokens_json = exchanged.get("tokens_json").cloned().unwrap_or(Value::Null);
@@ -727,6 +772,7 @@ pub async fn exchange(
             owner_user_id,
             caller_role,
             proxy_id: resolved.proxy_id.clone(),
+            target,
             proxy_url: resolved.proxy_url,
             profile: profile.clone(),
             secret: DraftSecret::Codex {
@@ -828,6 +874,7 @@ pub async fn exchange(
         owner_user_id,
         caller_role,
         proxy_id: resolved.proxy_id.clone(),
+        target: Value::Null,
         proxy_url: resolved.proxy_url,
         profile: profile.clone(),
         secret: DraftSecret::Claude { grant, source },
@@ -1091,6 +1138,44 @@ pub async fn commit(
         None
     };
 
+    let requested = if existing_target.is_some() {
+        config_obj.get("proxy_id")
+    } else {
+        create_obj.get("proxy_id")
+    };
+    let draft_proxy = peeked_draft.as_ref().and_then(|d| d.proxy_id.as_deref());
+    if is_codex
+        && let Some(draft) = &peeked_draft
+        && !draft.target.is_null()
+        && draft.target
+            != json!([
+                target_vm_id,
+                existing_target
+                    .as_ref()
+                    .and_then(|vm| vm.pointer("/proxy/id"))
+            ])
+    {
+        return proxy_mismatch();
+    }
+    if is_codex
+        && let Some(target) = &existing_target
+        && let Some(previous) = body.get("previous_proxy_id")
+        && target.pointer("/proxy/id").unwrap_or(&Value::Null) != previous
+    {
+        return proxy_mismatch();
+    }
+    if is_codex
+        && draft_proxy.is_some()
+        && requested.is_some()
+        && opt_str(requested).as_deref() != draft_proxy
+    {
+        return proxy_mismatch();
+    }
+    let expected = if is_codex {
+        opt_str(requested).or_else(|| draft_proxy.map(str::to_owned))
+    } else {
+        None
+    };
     let mut created_new = false;
     let mut allocated_proxy = Value::Null;
     let mut start_error = Value::Null;
@@ -1107,6 +1192,10 @@ pub async fn commit(
         };
         let mut create_body = create_obj.clone();
         create_body.insert("platform".into(), json!(platform));
+        if expected.is_some() {
+            create_body.insert("require_proxy".into(), json!(true));
+            create_body.insert("auto_allocate_proxy".into(), json!(false));
+        }
         if let Some(name) = config_obj.get("name").filter(|v| truthy(Some(v))) {
             create_body
                 .entry("name".to_owned())
@@ -1302,6 +1391,17 @@ pub async fn commit(
         }
     }
 
+    if let Some(id) = expected.as_deref()
+        && (existing.pointer("/proxy/id").and_then(Value::as_str) != Some(id)
+            || cx.rt.proxy_desynced(&existing)
+            || (created_new && allocated_proxy.get("id").and_then(Value::as_str) != Some(id)))
+    {
+        if created_new {
+            rollback_new_slot(cx.lc.clone(), vm_id, rollback_actor.clone()).await;
+        }
+        return proxy_mismatch();
+    }
+
     if let Some(did) = draft_id {
         let draft = match AUTH_DRAFTS.take_verified(
             &did,
@@ -1374,6 +1474,13 @@ pub async fn commit(
                     "auth_json": tokens_json,
                 });
                 let proxy_url = match cx.rt.require_slot_proxy(&existing, &import_body) {
+                    Ok(u) if u != draft_backup.proxy_url => {
+                        AUTH_DRAFTS.restore(draft_backup, cx.now());
+                        if created_new {
+                            rollback_new_slot(cx.lc.clone(), vm_id, rollback_actor.clone()).await;
+                        }
+                        return proxy_mismatch();
+                    }
                     Ok(u) => u,
                     Err(r) => {
                         AUTH_DRAFTS.restore(draft_backup, cx.now());
@@ -1645,17 +1752,17 @@ pub async fn commit(
                 && role == PanelRole::Admin
                 && ident.user.as_deref().is_some_and(|u| !u.is_empty())
                 && meta.same_origin_post(state.config.base_url.as_deref()));
-        if let Err(e) = cx
-            .lc
-            .execute(
-                &vm_id,
-                SlotCmd::Start {
-                    by: StartBy::Start,
-                    bind_subscription: bind_sub,
-                    actor: rollback_actor,
-                },
-            )
-            .await
+        if let Err(e) = start_bound(
+            &cx.lc,
+            &vm_id,
+            SlotCmd::Start {
+                by: StartBy::Start,
+                bind_subscription: bind_sub,
+                actor: rollback_actor,
+            },
+            expected,
+        )
+        .await
         {
             start_error = json!(e.message);
         }
@@ -1700,6 +1807,7 @@ mod tests {
             owner_user_id: owner.map(str::to_owned),
             caller_role: role.into(),
             proxy_id: Some("px-1".into()),
+            target: Value::Null,
             proxy_url: "socks5://127.0.0.1:1080".into(),
             profile: json!({ "email": "alice@example.com" }),
             secret: DraftSecret::Claude {
@@ -2370,20 +2478,23 @@ mod tests {
         .build();
         let app = panel_app(state);
 
-        let post_json = |app: axum::Router, uri: &'static str, payload: Value| async move {
-            let req = Request::builder()
-                .method("POST")
-                .uri(uri)
-                .header("content-type", "application/json")
-                .extension(IntegrationDelegated)
-                .body(Body::from(payload.to_string()))
-                .unwrap();
-            let res = app.oneshot(req).await.unwrap();
-            let status = res.status();
-            let bytes = res.into_body().collect().await.unwrap().to_bytes();
-            let text = String::from_utf8(bytes.to_vec()).unwrap();
-            let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            (status, text, val)
+        let post_json = |app: axum::Router, uri: &str, payload: Value| {
+            let uri = uri.to_owned();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .extension(IntegrationDelegated)
+                    .body(Body::from(payload.to_string()))
+                    .unwrap();
+                let res = app.oneshot(req).await.unwrap();
+                let status = res.status();
+                let bytes = res.into_body().collect().await.unwrap().to_bytes();
+                let text = String::from_utf8(bytes.to_vec()).unwrap();
+                let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                (status, text, val)
+            }
         };
 
         let (st1, _, v1) = post_json(
@@ -2511,6 +2622,18 @@ mod tests {
                 .len()
         };
         let slots_before_fail = count_slots();
+        let (status, _, rejected) = post_json(
+            app.clone(),
+            "/api/panel/vms/account-import/commit",
+            json!({
+                "platform": "openai", "draft_id": cx_draft_id,
+                "create": { "platform": "openai", "proxy_id": "px-other", "start": false }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(rejected["error"]["code"], "session_proxy_mismatch");
+        assert_eq!(count_slots(), slots_before_fail);
         cred_rt.refuse_slot_proxy.store(true, Ordering::SeqCst);
         let (st_cx_fail, _, v_cx_fail) = post_json(
             app.clone(),
@@ -2554,6 +2677,35 @@ mod tests {
         );
         assert_eq!(v_cx_retry["data"]["created_new"], json!(true));
         assert_eq!(v_cx_retry["data"]["credential_committed"], json!(true));
+        let id = v_cx_retry["data"]["vm"]["id"].as_str().unwrap();
+        for action in ["oauth/generate-auth-url", "oauth/exchange-code", "start"] {
+            let (status, _, rejected) = post_json(
+                app.clone(),
+                &format!("/api/panel/vms/{id}/{action}"),
+                json!({"expected_proxy_id":"px-other", "flavor":"codex"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{action}: {rejected}");
+            assert_eq!(
+                rejected["error"]["code"],
+                if action == "start" {
+                    "proxy_mismatch"
+                } else {
+                    "session_proxy_mismatch"
+                }
+            );
+        }
+        let (status, _, rejected) = post_json(
+            app.clone(),
+            "/api/panel/vms/import",
+            json!({"vm_id":id, "type":"codex", "expected_proxy_id":"px-other"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(rejected["error"]["code"], "session_proxy_mismatch");
+        let (status, _, rejected) = post_json(app.clone(), "/api/panel/vms/account-import/exchange", json!({"platform":"openai", "target_vm_id":id, "previous_proxy_id":"px-other", "session_id":"s", "draft_scope_id":"d", "code":"code"})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(rejected["error"]["code"], "session_proxy_mismatch");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
