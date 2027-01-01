@@ -257,6 +257,9 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
 
         if ctx.home_path_unify && ctx.channel == TargetChannel::GeminiCrag {
             crate::home_path_unify::apply_home_path_unification(draft, ctx);
+            if draft.facts().inbound_proto == gateway_ir::WireProtocol::Anthropic {
+                crate::anthropic::record_project_slug_prefixes(draft);
+            }
         }
 
         if cfg.escape_slashes != SlashEscapeMode::None {

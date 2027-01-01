@@ -306,6 +306,9 @@ impl PlatformPreSanitizer for CodexPreSanitizer {
         self.apply_session_normalization(draft, ctx);
         if ctx.home_path_unify {
             crate::home_path_unify::apply_home_path_unification(draft, ctx);
+            if draft.facts().inbound_proto == gateway_ir::WireProtocol::Anthropic {
+                crate::anthropic::record_project_slug_prefixes(draft);
+            }
         }
         Ok(())
     }
