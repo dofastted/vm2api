@@ -21,23 +21,20 @@ pub const DEFAULT_PROMPT_MASK_MODE: &str = "inherit";
 pub const DEFAULT_THINKING_SIGNATURE_REPLACE_MODE: &str = "inherit";
 pub const DEFAULT_SERVICE_TIER_POLICY: &str = "follow_client";
 
-pub fn normalize_service_tier_policy(raw: Option<&Value>) -> Result<String> {
-    let s = match raw {
-        None | Some(Value::Null) => String::new(),
-        Some(v) => js_trim(&to_js_string(v)).to_lowercase(),
-    };
-    match s.as_str() {
-        "" | "follow_client" => Ok(DEFAULT_SERVICE_TIER_POLICY.to_string()),
-        "force_fast" | "force_standard" => Ok(s),
-        other => Err(StoreError::rejected(
-            "invalid_service_tier_policy",
-            format!("不支持的 service_tier_policy: {other}"),
-        )),
-    }
+pub fn valid_stored_service_tier_policy(scope: &str, policy: &str) -> bool {
+    policy == DEFAULT_SERVICE_TIER_POLICY
+        || (scope == "openai" && matches!(policy, "force_fast" | "force_standard"))
 }
 
-fn normalize_service_tier_policy_lossy(raw: Option<&Value>) -> String {
-    normalize_service_tier_policy(raw).unwrap_or_else(|_| DEFAULT_SERVICE_TIER_POLICY.to_string())
+pub fn normalize_service_tier_policy(raw: Option<&Value>) -> Result<String> {
+    match raw {
+        None => Ok(DEFAULT_SERVICE_TIER_POLICY.to_owned()),
+        Some(Value::String(s)) if valid_stored_service_tier_policy("openai", s) => Ok(s.clone()),
+        _ => Err(StoreError::rejected(
+            "invalid_service_tier_policy",
+            "service_tier_policy 仅支持 follow_client、force_fast 或 force_standard",
+        )),
+    }
 }
 
 fn assert_service_tier_policy(provider_scope: &str, policy: &str) -> Result<()> {
@@ -331,8 +328,10 @@ impl SchedulerPool {
             .try_get::<_, Option<String>>("service_tier_policy")
             .ok()
             .flatten();
-        let service_tier_policy =
-            normalize_service_tier_policy_lossy(service_tier_raw.map(Value::String).as_ref());
+        let provider_scope: String = r.get("provider_scope");
+        let service_tier_policy = service_tier_raw
+            .filter(|policy| valid_stored_service_tier_policy(&provider_scope, policy))
+            .unwrap_or_else(|| DEFAULT_SERVICE_TIER_POLICY.to_owned());
         let claude_client_policy: Option<String> = r
             .try_get::<_, Option<String>>("claude_client_policy")
             .ok()
@@ -345,7 +344,7 @@ impl SchedulerPool {
             description: r.get("description"),
             enabled: b("enabled"),
             exclusive_members: b("exclusive_members"),
-            provider_scope: r.get("provider_scope"),
+            provider_scope,
             plan_tags: parse_json_array(Some(&plan_tags_json)),
             plan_tags_json,
             pool_role: r.get("pool_role"),
@@ -1018,9 +1017,7 @@ impl SchedulerPoolsRepo {
         } else if provider_scope != "openai" {
             DEFAULT_SERVICE_TIER_POLICY.to_string()
         } else {
-            normalize_service_tier_policy_lossy(Some(&Value::String(
-                ex.service_tier_policy.clone(),
-            )))
+            ex.service_tier_policy.clone()
         };
         assert_service_tier_policy(&provider_scope, &service_tier_policy)?;
         let claude_client_policy = if p.defined("claude_client_policy") {
