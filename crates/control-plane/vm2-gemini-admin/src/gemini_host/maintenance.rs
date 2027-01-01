@@ -639,7 +639,7 @@ const PAYLOAD_ACTIONS: &[&str] = &["install", "repair", "update_cli", "update_na
 /// `test/unit/gemini-host-bundle-compat.test.mjs` enforces updates when bundled files change.
 pub(super) const MIN_HOST_BUNDLE_VERSION: &str = "2.0.295";
 /// Release that last changed any host bundle file; compatible older bundles auto-sync via [`super::host_sync`].
-pub(super) const LATEST_HOST_BUNDLE_CHANGE: &str = "2.0.296";
+pub(super) const LATEST_HOST_BUNDLE_CHANGE: &str = "2.0.298";
 
 pub(super) const HOST_BUNDLE_OUTDATED: &str = "gemini_host_bundle_outdated";
 const HOST_BUNDLE_UPDATE_AVAILABLE: &str = "gemini_host_bundle_update_available";
