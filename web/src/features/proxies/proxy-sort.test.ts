@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+  resolveAccountProxy,
+  vmProxySelection,
+  PROXY_RANDOM,
+} from './account-proxy'
+import { matchingProxies, orderedProxies } from './proxy-choices'
+import {
   localProxyFitsNode,
   normalizeProxySearchTerms,
   proxiesForVmBind,
@@ -13,6 +19,83 @@ import {
 } from './proxy-sort'
 
 const base = { id: 'px-1', host: '1.2.3.4', port: 1080 }
+
+describe('proxy picker', () => {
+  const rows = [
+    { id: 'full', status: 'ok', bound_vm_ids: ['a', 'b'] },
+    { id: 'untried' },
+    { id: 'one', status: 'ok', bound_vm_ids: ['a'] },
+    { id: 'failed', status: 'fail' },
+    { id: 'off', enabled: false },
+    { id: 'current', status: 'ok', bound_vm_ids: ['me', 'b'] },
+    { id: 'private', owner_user_id: 'other' },
+    { id: 'px-local-remote', node_id: 'remote' },
+    { id: 'px-local' },
+    {
+      id: 'two',
+      label: 'East',
+      status: 'ok',
+      host: 'exit.example.org',
+      port: 1080,
+      geo: {
+        country: 'Japan',
+        country_code: 'JP',
+        city: '东京',
+        ip: 'out.example.org',
+      },
+      geo_v6: { ip: 'v6.example.org' },
+    },
+  ]
+  const { choices, options } = vmProxySelection(rows, 2, {
+    vmId: 'me',
+    nodeId: null,
+    excludeId: 'current',
+    dedicated: new Set(['two']),
+  })
+  it('keeps the bound exit first and unavailable reasons visible without making them bindable', () => {
+    const sorted = orderedProxies(choices, 'current')
+    expect(sorted.slice(0, 4).map((p) => p.id)).toEqual([
+      'current',
+      'two',
+      'one',
+      'untried',
+    ])
+    expect(
+      sorted
+        .slice(4)
+        .map((p) => p.id)
+        .sort()
+    ).toEqual(['failed', 'full', 'off'])
+    for (const p of sorted.filter((p) => p.reason)) {
+      expect(() => resolveAccountProxy(p.id, options)).toThrow('已满或不可用')
+    }
+    expect(options.map((p) => p.id).sort()).toEqual([
+      'one',
+      'px-local',
+      'two',
+      'untried',
+    ])
+    expect(choices.find((p) => p.id === 'full')?.reason).toBe('名额已满')
+    expect(resolveAccountProxy('two', options)).toBe('two')
+    expect(() =>
+      resolveAccountProxy(
+        PROXY_RANDOM,
+        options.filter((p) => p.id === 'two' || p.local)
+      )
+    ).toThrow('不会自动直连')
+  })
+  it('matches every word across endpoint, region and either exit address, including disabled rows', () => {
+    const list = orderedProxies(choices)
+    expect(
+      matchingProxies(
+        list,
+        ' EAST exit.example 1080  Japan 东京 OUT.example V6.example '
+      ).map((p) => p.id)
+    ).toEqual(['two'])
+    expect(matchingProxies(list, 'east 1081')).toHaveLength(0)
+    expect(matchingProxies(list, 'full')[0].reason).toBe('名额已满')
+  })
+})
 
 it('sorts numbered names naturally and leaves blank labels last', () => {
   const rows = ['Tokyo-10', ' ', 'tokyo-2', 'Tokyo-1'].map((label, i) => ({

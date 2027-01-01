@@ -7,6 +7,11 @@ import {
   type GeminiSeats,
 } from '@/features/import/gemini-operations'
 import {
+  proxyHealthText,
+  type ProxyAction,
+  type ProxyChoice,
+} from './proxy-choices'
+import {
   localProxyFitsNode,
   proxyBindLimit,
   proxyBoundIds,
@@ -40,7 +45,7 @@ function sorted(options: AccountProxyOption[]) {
   )
 }
 
-export function vmProxyOptions(
+export function vmProxySelection(
   rows: readonly ProxyPoolRow[],
   limit: number,
   {
@@ -60,11 +65,11 @@ export function vmProxyOptions(
   } = {}
 ) {
   const options: AccountProxyOption[] = []
+  const choices: ProxyChoice[] = []
+  const actions: ProxyAction[] = []
   for (const row of rows) {
     if (
       !row.id ||
-      row.id === excludeId ||
-      proxyIsInvalid(row) ||
       (row.owner_user_id && row.owner_user_id !== owner) ||
       !localProxyFitsNode(row, nodeId)
     )
@@ -72,13 +77,26 @@ export function vmProxyOptions(
     const ids = proxyBoundIds(row)
     const cap = proxyBindLimit(row, limit)
     const current = !!vmId && ids.includes(vmId)
-    if (!current && ids.length >= cap) continue
     const local = proxyIsLocal(row)
+    const remaining = Math.max(0, cap - ids.length)
+    let reason: string | undefined
+    if (row.id === excludeId) reason = '当前使用'
+    else if (proxyIsInvalid(row)) reason = proxyHealthText(row)
+    else if (!current && !remaining) reason = '名额已满'
+    const label = local
+      ? `${proxyLabel(row, labelOpts)}（直连）`
+      : geminiProxyOptionLabel(row)
+    if (local)
+      actions.push({
+        id: row.id,
+        label: `${label} · ${proxyHealthText(row)} · 余 ${remaining}`,
+        reason,
+      })
+    else choices.push({ id: row.id, row, remaining, reason })
+    if (reason) continue
     options.push({
       id: row.id,
-      label: local
-        ? `${proxyLabel(row, labelOpts)}（直连）`
-        : geminiProxyOptionLabel(row),
+      label,
       used: ids.length,
       limit: cap,
       local,
@@ -86,7 +104,18 @@ export function vmProxyOptions(
       random: !local && !current && !dedicated?.has(row.id),
     })
   }
-  return sorted(options)
+  actions.unshift({
+    id: PROXY_RANDOM,
+    label: '随机代理',
+    reason: options.some((p) => p.random)
+      ? undefined
+      : '无可用外部代理，不会直连',
+  })
+  return { options: sorted(options), choices, actions }
+}
+
+export function vmProxyOptions(...args: Parameters<typeof vmProxySelection>) {
+  return vmProxySelection(...args).options
 }
 
 export function geminiProxyChoices(
