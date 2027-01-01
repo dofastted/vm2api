@@ -987,6 +987,7 @@ impl PlatformBuilder for GoogleInteractionsBuilder {
             );
             all_tools_out.push(Value::Object(t));
         }
+        crate::gemini_native::retain_allowed_functions(draft, &mut all_tools_out, None);
         let tools_out: Vec<Value> = if let Some(ref forced_name) = forced_tool_wire_name {
             let narrowed: Vec<Value> = all_tools_out
                 .iter()
