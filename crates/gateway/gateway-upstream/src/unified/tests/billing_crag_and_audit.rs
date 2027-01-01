@@ -6,6 +6,209 @@ use super::support::{
 use gateway_proto::convert::parse_inbound_normalized;
 use gateway_proto::wire::anthropic::record_anthropic_signature_owner;
 
+#[tokio::test]
+async fn crag_redaction_preserves_five_turn_history() {
+    if std::env::var_os("REDACTION_TEST_CHILD").is_none() {
+        let run = |secret: &str| {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["crag_redaction_preserves_five_turn_history", "--nocapture"])
+                .env("REDACTION_TEST_CHILD", "1")
+                .env("VM2API_DB_SECRET", secret)
+                .output()
+                .unwrap();
+            eprint!("{}", String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success());
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            stdout
+                .split_once("history digest ")
+                .unwrap()
+                .1
+                .lines()
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        let secret = uuid::Uuid::new_v4().to_string();
+        let first = run(&secret);
+        assert_eq!(first, run(&secret));
+        assert_ne!(first, run(&uuid::Uuid::new_v4().to_string()));
+        return;
+    }
+
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    let mut results = Vec::new();
+    for channel in [
+        TargetChannel::CcNativeCrag,
+        TargetChannel::CcNativeShm,
+        TargetChannel::GeminiCrag,
+    ] {
+        let gemini = channel == TargetChannel::GeminiCrag;
+        for on in [false, true] {
+            let routing = gateway_store::RoutingSnapshot {
+                raw: json!({"redaction":{"enabled":on}}),
+                ..Default::default()
+            };
+            let runner = super::thinking_signature_repair::build_single_anthropic_runner(
+                "https://example.invalid",
+                None,
+                routing.raw.clone(),
+            );
+            let (enabled, engine) = build_redactor_from_routing(&routing.raw);
+            assert_eq!(enabled, on);
+            let mut messages = Vec::new();
+            let mut history = Vec::new();
+            let mut matches = 0;
+            let mut lengths = Vec::new();
+            let message = |role: &str, text: &str| {
+                if gemini {
+                    json!({"role":role,"parts":[{"text":text}]})
+                } else {
+                    json!({"role":role,"content":text})
+                }
+            };
+            for turn in 1..=5 {
+                messages.push(message(
+                    "user",
+                    &format!("Turn {turn}\n```text\nuser{turn}@fixture.invalid\n```"),
+                ));
+                let (endpoint_kind, path, body) = if gemini {
+                    let path = "/v1beta/models/gemini-2.5-pro:generateContent";
+                    (
+                        InboundEndpointKind::Gemini {
+                            path_and_query: path.into(),
+                        },
+                        path,
+                        json!({"contents":messages}),
+                    )
+                } else {
+                    (
+                        InboundEndpointKind::AnthropicMessages,
+                        "/v1/messages",
+                        json!({"model":"claude-sonnet-4-6","max_tokens":256,
+                            "cache_control":{"type":"ephemeral","ttl":"1h"},"messages":messages}),
+                    )
+                };
+                let mut headers = HeaderMap::new();
+                headers.insert("x-session-id", HeaderValue::from_static("history-session"));
+                let ctx = UnifiedRequestContext {
+                    request_id: format!("request-{turn}").into(),
+                    endpoint_kind,
+                    path: path.into(),
+                    method: "POST".into(),
+                    headers,
+                    raw_body: Bytes::from(body.to_string()),
+                    api_key: ApiKeyAuthRecord {
+                        id: "history-key".into(),
+                        ..Default::default()
+                    },
+                    client_ip: None,
+                    device_id: None,
+                };
+                let parsed = ParsedInbound::from_raw(
+                    ctx.endpoint_kind.clone(),
+                    ctx.raw_body.clone(),
+                    &ctx.headers,
+                )
+                .unwrap();
+                let shared = parsed.normalized(&ctx.headers).unwrap();
+                let pool = PoolId::const_new("history-pool");
+                let session = resolve_unified_scheduler_identity(
+                    &ctx,
+                    &shared.facts,
+                    &pool,
+                    None,
+                    &body,
+                    None,
+                    false,
+                );
+                assert_eq!(
+                    session.effective_pre_session_id.as_deref(),
+                    Some("history-session")
+                );
+                let mut slot = SlotContext::new(channel, "history-slot");
+                slot.redaction_enabled = enabled;
+                let prepared = runner
+                    .prepare_attempt_draft(
+                        attempt_prep::AttemptPrepInput {
+                            explicit_history_session: session.effective_pre_session_id.as_deref(),
+                            ctx: &ctx,
+                            parsed_inbound: &parsed,
+                            inbound_proto: ctx.endpoint_kind.wire_protocol(),
+                            facts: &shared.facts,
+                            routing_snap: &routing,
+                            origin_pool_id: &pool,
+                            shared_flat: &shared,
+                            ep_rec: &None,
+                            vm_rec: &None,
+                            target_channel: channel,
+                            prompt_policy: &ResolvedPromptPolicy::default(),
+                            is_official_aux: false,
+                            is_auxiliary_or_side_call: session.is_auxiliary_or_side_call,
+                            is_ephemeral_probe: session.is_ephemeral_probe,
+                            has_stable_scheduler_session: session.has_stable_session,
+                            sticky_switched: false,
+                            gemini_compact_trim_pass: 0,
+                            gemini_state_mismatch_retry_salt: None,
+                            gemini_owner_scope_str: &None,
+                            effective_pre_session_id: &session.effective_pre_session_id,
+                            direct_continuation_binding: &None,
+                            conflicting_continuation_binding: &None,
+                            continuation_call_ids: &[],
+                            trailing_tool_result_count: 0,
+                            has_trailing_tool_results: false,
+                            turn_binding_is_api_key: false,
+                            anthropic_sanitizer_cfg: &AnthropicSanitizerConfig::default(),
+                            gemini_waf_cfg: &GeminiWafConfig::default(),
+                            native_redactor: &engine,
+                        },
+                        &mut slot,
+                        &mut None,
+                    )
+                    .await
+                    .unwrap();
+                let draft = &prepared.draft;
+                let items = if gemini {
+                    GeminiNativeBuilder::default()
+                        .fill(draft, &slot)
+                        .unwrap()
+                        .payload
+                        .contents
+                } else {
+                    CcNativeBuilder::new()
+                        .fill(draft, &slot)
+                        .unwrap()
+                        .payload
+                        .messages
+                };
+                assert_eq!(items.len(), messages.len());
+                let wire = serde_json::to_string(&items).unwrap();
+                assert_eq!(
+                    wire.matches("@fixture.invalid").count(),
+                    if on { 0 } else { turn }
+                );
+                assert_eq!(
+                    wire.matches("[[KIN_REDACT_").count(),
+                    if on { turn } else { 0 }
+                );
+                if turn > 1 {
+                    matches += usize::from(
+                        history == serde_json::to_vec(&items[..items.len() - 2]).unwrap(),
+                    );
+                }
+                history = wire.into_bytes();
+                lengths.push(history.len());
+                digest.update(&history);
+                messages.push(message(if gemini { "model" } else { "assistant" }, "ack"));
+            }
+            eprintln!("{channel:?} enabled={on} bytes={lengths:?} stable={matches}/4");
+            results.push(matches);
+        }
+    }
+    assert_eq!(results, [4; 6]);
+    println!("history digest {:x}", digest.finalize());
+}
+
 pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemini() {
     let log_sink = Arc::new(CaptureLogSink::new());
     let log_sink_dyn: Arc<dyn gateway_store::LogSink> = log_sink.clone();
