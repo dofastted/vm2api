@@ -1246,6 +1246,11 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
     expect(normalizeIntraTierStrategy('inherit')).toBe('inherit')
     expect(normalizeIntraTierStrategy(' INHERIT ')).toBe('inherit')
     expect(normalizeIntraTierStrategy('balanced')).toBe('balanced')
+    const quota = poolToDraft(
+      makePool({ intra_tier_strategy: 'quota_balanced' })
+    )
+    expect(buildPoolPayload(quota).intra_tier_strategy).toBe('quota_balanced')
+    expect(INTRA_TIER_STRATEGY_LABELS.quota_balanced).toContain('剩余额度')
     expect(normalizeIntraTierStrategy('round_robin')).toBe('balanced')
     expect(normalizeIntraTierStrategy('least_inflight_swrr')).toBe(
       'least_inflight_swrr'
@@ -1300,6 +1305,7 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
 
     for (const nonCacheStrat of [
       'balanced',
+      'quota_balanced',
       'fill',
       'ordered',
       'least_inflight_swrr',

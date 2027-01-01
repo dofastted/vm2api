@@ -1289,6 +1289,7 @@ pub fn classify_node_with_state(
             max_primary_sessions: node.capacity.max_primary_sessions.unwrap_or(0),
             recent_rpm: 0,
             max_rpm: node.capacity.max_rpm.unwrap_or(0),
+            quota_observed: false,
             quota_util_5h_pct: 0.0,
             quota_util_7d_pct: 0.0,
             soonest_reset_at_ms: None,
@@ -2619,6 +2620,7 @@ pub(crate) fn filter_members_for_selection<'a>(
         }
     }
 
+    crate::tier_rank::apply_quota_weights(pool, &mut admitted);
     (admitted, excluded, earliest_until_ms)
 }
 

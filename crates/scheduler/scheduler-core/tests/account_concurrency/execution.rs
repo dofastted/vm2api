@@ -58,8 +58,18 @@ fn fixture() -> (SchedulerEngine, Arc<Board>, Arc<ManualClock>) {
 }
 
 fn five_accounts(family: ModelFamily, sticky: bool, weights: [u32; 5]) -> SchedulerEngine {
+    five_accounts_with_strategy(family, sticky, weights, IntraTierStrategy::Balanced)
+}
+
+fn five_accounts_with_strategy(
+    family: ModelFamily,
+    sticky: bool,
+    weights: [u32; 5],
+    strategy: IntraTierStrategy,
+) -> SchedulerEngine {
     let mut cfg = snapshot(0, false, 8);
     let pool = &mut cfg.pools[0];
+    pool.intra_tier_strategy = strategy;
     pool.session_sticky_enabled = sticky;
     pool.provider_scope = ProviderScope::Mixed;
     pool.members.clear();
@@ -177,12 +187,14 @@ async fn balanced_five_codex_accounts_keep_weekly_priority_until_capacity() {
 
 #[tokio::test]
 async fn balanced_five_queued_turns_share_capacity_restored_in_one_batch() {
-    for (family, mixed) in [
-        (ModelFamily::Gemini, false),
-        (ModelFamily::Openai, false),
-        (ModelFamily::Openai, true),
+    for (family, mixed, strategy) in [
+        (ModelFamily::Gemini, false, IntraTierStrategy::Balanced),
+        (ModelFamily::Openai, false, IntraTierStrategy::Balanced),
+        (ModelFamily::Openai, true, IntraTierStrategy::Balanced),
+        (ModelFamily::Openai, false, IntraTierStrategy::QuotaBalanced),
+        (ModelFamily::Gemini, false, IntraTierStrategy::QuotaBalanced),
     ] {
-        let engine = five_accounts(family, false, [10; 5]);
+        let engine = five_accounts_with_strategy(family, false, [10; 5], strategy);
         if mixed {
             let mut cfg = engine.config_snapshot().raw.clone();
             cfg.pools[0].id = "__virtual_codex__".into();
@@ -246,8 +258,13 @@ async fn balanced_five_queued_turns_share_capacity_restored_in_one_batch() {
 
 #[tokio::test]
 async fn balanced_five_overlapping_claims_spread_before_board_replies() {
-    for family in [ModelFamily::Gemini, ModelFamily::Openai] {
-        let engine = five_accounts(family, true, [10; 5]);
+    for (family, strategy) in [
+        (ModelFamily::Gemini, IntraTierStrategy::Balanced),
+        (ModelFamily::Openai, IntraTierStrategy::Balanced),
+        (ModelFamily::Gemini, IntraTierStrategy::QuotaBalanced),
+        (ModelFamily::Openai, IntraTierStrategy::QuotaBalanced),
+    ] {
+        let engine = five_accounts_with_strategy(family, true, [10; 5], strategy);
         let board = Arc::new(Board {
             events: broadcast::channel(8).0,
             claims: AtomicUsize::new(0),

@@ -45,6 +45,7 @@ import {
   updateSchedulerPool,
 } from './api'
 import {
+  INTRA_STRATEGIES,
   INTRA_TIER_STRATEGY_LABELS,
   isPromptLockedProvider,
   MACHINE_TTL_MAX_SECONDS,
@@ -691,16 +692,7 @@ export function PoolStickyTab({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {(
-                  [
-                    'inherit',
-                    'balanced',
-                    'fill',
-                    'cache_first',
-                    'ordered',
-                    'least_inflight_swrr',
-                  ] as const
-                ).map((s) => (
+                {INTRA_STRATEGIES.map((s) => (
                   <SelectItem key={s} value={s}>
                     {INTRA_TIER_STRATEGY_LABELS[s]}
                   </SelectItem>

@@ -550,6 +550,7 @@ impl SchedulerEngine {
                 }
             }
 
+            tier_rank::apply_quota_weights(pool, &mut available);
             let available_refs: Vec<&AdmittedCandidate<'_>> = available.iter().collect();
             let empty_occ = Occupancy::none();
             let ranked = tier_rank::rank_candidates_with_context(
