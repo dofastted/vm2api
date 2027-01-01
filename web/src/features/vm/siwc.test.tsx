@@ -268,6 +268,8 @@ describe('批量提交', () => {
     expect(html).toContain('未绑出口')
     expect(html).toContain('从零新建槽并生成链接')
     expect(html).toContain('建槽并生成链接')
+    expect(html).toContain('代理和规格')
+    expect(html).toContain('上线验证')
     expect(html.match(/>生成链接</g)).toHaveLength(1)
     for (const name of ['已上号', '有凭证', 'Claude 槽'])
       expect(html).not.toContain(name)
@@ -358,17 +360,51 @@ describe('SIWC 批量从零建槽与逐槽选代理', () => {
       ],
       existingRows: { [existing.vmId]: { link: existing } },
     })
-    expect([...saved.values()].join('')).not.toMatch(/https:|panel-test/)
+    expect([...saved.values()].join('')).not.toMatch(
+      /https:|panel-test|sessionId|"state"|authUrl/
+    )
     vi.resetModules()
     const auth = await import('@/stores/auth-store')
     auth.useAuthStore.setState({ token: 'panel-test', user: 'operator' })
     const restored = await import('@/features/import/siwc-batch-store')
+    const { hasPendingBatches } =
+      await import('@/features/auth/pending-batches')
+    expect(hasPendingBatches()).toBe(true)
     const sent: string[] = []
+    let rebound = false
     vi.mocked(api).mockImplementation(async (path) => {
-      if (path.includes('?refresh=1')) return { vm: { proxy_id: 'px-a' } }
+      const slot = path.includes(`/${existing.vmId}`) ? existing : newLink
+      if (path.includes('?refresh=1'))
+        return {
+          vm: { id: slot.vmId, proxy_id: rebound ? 'px-a' : slot.proxyId },
+        }
+      if (path.endsWith('/generate-auth-url'))
+        return {
+          auth_url: slot.authUrl,
+          proxy_id: slot.proxyId,
+          session_id: slot.sessionId,
+          state: slot.state,
+          expires_at: slot.expiresAt,
+        }
       if (path.endsWith('/oauth/exchange-code')) sent.push(path)
       return {}
     })
+    await restored.reconcileSiwcBatch()
+    expect(restored.allSiwcLinks(restored.useSiwcBatch.getState())).toEqual([])
+    expect(hasPendingBatches()).toBe(true)
+    const client = new QueryClient()
+    await restored.retrySiwcNewRow(
+      client,
+      restored.useSiwcBatch.getState().newRows[0],
+      'sample'
+    )
+    await restored.generateForExistingSlot(
+      client,
+      existing.vmId,
+      'sample',
+      existing.proxyId
+    )
+    rebound = true
     const result = await restored.submitAllSiwcCallbacks(
       new QueryClient(),
       [callback(existing.state), callback(newLink.state)].join('\n'),
@@ -379,6 +415,9 @@ describe('SIWC 批量从零建槽与逐槽选代理', () => {
     expect(
       restored.useSiwcBatch.getState().existingRows[existing.vmId].error
     ).toContain('重新生成')
+    expect(hasPendingBatches()).toBe(true)
+    restored.useSiwcBatch.setState({ existingRows: {} })
+    expect(hasPendingBatches()).toBe(false)
     auth.useAuthStore.setState({ token: '', user: '' })
     useAuthStore.setState({ token: '', user: '' })
     expect(saved.size).toBe(0)

@@ -9,6 +9,14 @@ import { vmDeletePath } from '@/features/vm/delete-vm'
 import { bootOutcome } from '@/features/vm/detail-today'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import {
+  batchProgress,
+  checkProgress,
+  checkRows,
+  restoreRow,
+  saveNewRow,
+  type Progress,
+} from './batch-progress'
+import {
   extractBatchProxyPool,
   NO_RANDOM_PROXY_MESSAGE,
   PROXY_RANDOM,
@@ -16,7 +24,7 @@ import {
   verifyProxy,
   type BatchProxyChoice,
 } from './batch-proxy'
-import { ensureBatchSlot, pendingLogins, verifySlot } from './batch-slot'
+import { ensureBatchSlot, verifySlot, type BatchSpec } from './batch-slot'
 import { trackVmWrite } from './gemini-operations'
 
 export const CODEX_BATCH_MAX = 200
@@ -37,7 +45,7 @@ export type CodexPreview = { sources: CodexSource[]; items: CodexPreviewItem[] }
 
 type BatchMethod = 'oauth' | 'file'
 
-export type BatchRow = {
+export type BatchRow = Progress & {
   key: string
   method: BatchMethod
   label: string
@@ -56,35 +64,59 @@ export type BatchRow = {
 
 type BatchState = { rows: BatchRow[] }
 
-const pending = pendingLogins('codex')
+const progress = batchProgress('codex')
 let nextKey = 0
 export const useCodexBatch = create<BatchState>()(() => ({
-  rows: pending
-    .load()
-    .map(({ vmId, proxyId, source, sessionId, state, expiresAt }, i) => ({
-      key: `codex-${++nextKey}`,
-      method: 'oauth',
-      label: `账号 ${i + 1}`,
-      status: 'waiting',
-      message: '已恢复，可直接粘贴回调',
-      vmId,
-      proxyId,
-      proxyLabel: proxyId,
-      proxyChoice: source === 'random' ? PROXY_RANDOM : proxyId,
-      proxySource: source === 'random' ? 'random' : 'manual',
-      link: { sessionId, state, expiresAt, url: '' },
-    })),
+  rows: progress.load().map((row, i) => ({
+    ...restoreRow(row),
+    key: `codex-${++nextKey}`,
+    method: row.file ? 'file' : 'oauth',
+    label: `账号 ${i + 1}`,
+    proxyChoice:
+      row.source === 'random' ? PROXY_RANDOM : (row.proxyId ?? PROXY_RANDOM),
+    proxySource: row.source === 'random' ? 'random' : 'manual',
+  })),
 }))
-
 useCodexBatch.subscribe(({ rows }) => {
-  pending.save(
-    rows.flatMap(({ vmId, proxyId, proxySource, link, status }) =>
-      vmId && proxyId && link && status === 'waiting'
-        ? [{ vmId, proxyId, source: proxySource, ...link }]
-        : []
-    )
-  )
+  progress.save(rows.map(saveNewRow))
 })
+
+export async function reconcileCodexBatch(key?: string) {
+  const rows = useCodexBatch
+    .getState()
+    .rows.filter((r) =>
+      key ? r.key === key && r.recovery === 'blocked' : r.recovery === 'check'
+    )
+  if (!rows.length) return
+  const keys = new Set(rows.map((r) => r.key))
+  useCodexBatch.setState((state) => ({
+    rows: state.rows.map((r) =>
+      keys.has(r.key)
+        ? {
+            ...r,
+            status: 'running',
+            recovery: undefined,
+            wasComplete: undefined,
+            message: '正在核对原槽位',
+          }
+        : r
+    ),
+  }))
+  await checkRows(
+    rows.map((row) => async () => {
+      if (!row.vmId || !rowOf(row.key)) return
+      patch(
+        row.key,
+        await checkProgress(
+          'codex',
+          row.vmId,
+          row.proxyId,
+          row.method === 'file'
+        )
+      )
+    })
+  )
+}
 
 useAuthStore.subscribe((auth, prev) => {
   if (
@@ -118,7 +150,7 @@ export function previewItemKey(
 
 export function setRowProxyChoice(key: string, choice: BatchProxyChoice) {
   const row = rowOf(key)
-  if (!row || row.vmId || row.status !== 'failed') return
+  if (!row || row.recovery || row.vmId || row.status !== 'failed') return
   patch(key, {
     proxyChoice: choice,
     proxyChanged: true,
@@ -345,7 +377,11 @@ async function runRow(
       )
       return
     }
-    patch(key, { status: 'failed', message })
+    patch(key, {
+      status: 'failed',
+      message,
+      ...(rowOf(key)?.creating ? { recovery: 'unknown' as const } : {}),
+    })
   }
 }
 
@@ -377,7 +413,8 @@ async function refreshLists(client: QueryClient) {
 export async function startFileBatch(
   client: QueryClient,
   preview: CodexPreview,
-  proxyChoices: Record<string, BatchProxyChoice>
+  proxyChoices: Record<string, BatchProxyChoice>,
+  spec?: BatchSpec
 ) {
   const readyItems = preview.items.filter((item) => item.status === 'ready')
   if (readyItems.length > CODEX_BATCH_MAX) {
@@ -404,6 +441,7 @@ export async function startFileBatch(
       if (ready && res?.error) {
         return {
           method: 'file' as const,
+          spec,
           label: previewItemLabel(preview, item),
           status: 'failed' as const,
           message: res.error,
@@ -416,6 +454,7 @@ export async function startFileBatch(
       }
       return {
         method: 'file' as const,
+        spec,
         label: previewItemLabel(preview, item),
         status: ready
           ? ('running' as const)
@@ -442,7 +481,8 @@ export async function startFileBatch(
 
 export async function startOauthBatch(
   client: QueryClient,
-  proxyChoices: readonly BatchProxyChoice[]
+  proxyChoices: readonly BatchProxyChoice[],
+  spec?: BatchSpec
 ) {
   if (proxyChoices.length > CODEX_BATCH_MAX) {
     throw new Error(`单次最多 ${CODEX_BATCH_MAX} 个账号`)
@@ -456,12 +496,14 @@ export async function startOauthBatch(
     pool
   )
 
+  const offset = useCodexBatch.getState().rows.length
   const keys = addRows(
     proxyChoices.map((choice, i) => {
       const res = resolved.get(String(i))!
       return {
         method: 'oauth' as const,
-        label: `账号 ${i + 1}`,
+        spec,
+        label: `账号 ${offset + i + 1}`,
         status: res.error ? ('failed' as const) : ('running' as const),
         message: res.error ?? '排队',
         proxyChoice: choice || PROXY_RANDOM,
@@ -479,6 +521,11 @@ export async function startOauthBatch(
 }
 
 export function submitCallbacks(client: QueryClient, text: string): string[] {
+  return submitBatchCallbacks(client, text).problems
+}
+
+export function submitBatchCallbacks(client: QueryClient, text: string) {
+  const remaining: string[] = []
   const problems: string[] = []
   const jobs: Parameters<typeof runAll>[1] = []
   const { rows } = useCodexBatch.getState()
@@ -498,6 +545,7 @@ export function submitCallbacks(client: QueryClient, text: string): string[] {
             ? `${row.label} 没有完成授权，可用原链接重新登录`
             : ''
     if (problem || !row) {
+      remaining.push(raw)
       problems.push(`第 ${i + 1} 行：${problem}`)
       return
     }
@@ -524,12 +572,19 @@ export function submitCallbacks(client: QueryClient, text: string): string[] {
     })
   })
   void runAll(client, jobs)
-  return problems
+  return { problems, remainingText: remaining.join('\n') }
 }
 
 export async function retryRow(client: QueryClient, row: BatchRow) {
   const current = rowOf(row.key)
-  if (!current || !['waiting', 'failed'].includes(current.status)) return
+  if (
+    !current ||
+    current.recovery ||
+    !['waiting', 'failed'].includes(current.status)
+  )
+    return
+  if (current.method === 'file' && !current.auth && !current.credentialed)
+    return
   patch(current.key, { status: 'running', link: undefined })
   if (!current.vmId) {
     const pool = await fetchFreshProxyPool(client).catch((error: unknown) => {
@@ -575,6 +630,7 @@ export async function retryRowWithFile(
   row: BatchRow,
   source: CodexSource
 ) {
+  if (rowOf(row.key)?.recovery) return
   const preview = await previewCodexAccounts([source])
   if (preview.items.length !== 1) throw new Error('请选择只含一个账号的文件')
   const [item] = preview.items
@@ -593,7 +649,8 @@ export async function retryRowWithFile(
 
 export function leftoverRows(rows: BatchRow[]): BatchRow[] {
   return rows.filter(
-    (row) => row.vmId && !row.credentialed && row.status !== 'running'
+    (row) =>
+      row.vmId && !row.recovery && !row.credentialed && row.status !== 'running'
   )
 }
 
