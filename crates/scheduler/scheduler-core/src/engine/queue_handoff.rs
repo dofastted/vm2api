@@ -9,9 +9,8 @@ use crate::pool_queue::{
 use crate::snapshot::IndexedSnapshot;
 use crate::tier_rank;
 use scheduler_proto::{
-    AcquireRequest, DecisionExplain, IntraTierStrategy, ModelFamily, NodeKey, NodeType,
-    PoolAvailabilityState, PoolConfig, PoolId, PoolMemberConfig, QueueKind, ScheduleError,
-    ScopedSessionKey,
+    AcquireRequest, DecisionExplain, ModelFamily, NodeKey, NodeType, PoolAvailabilityState,
+    PoolConfig, PoolId, PoolMemberConfig, QueueKind, ScheduleError, ScopedSessionKey,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -477,8 +476,9 @@ impl SchedulerEngine {
         if candidates.is_empty() {
             return false;
         }
-        let admitted_only: Vec<AdmittedCandidate<'_>> =
+        let mut admitted_only: Vec<AdmittedCandidate<'_>> =
             candidates.iter().map(|(_, c, _)| c.clone()).collect();
+        tier_rank::apply_quota_weights(pool, &mut admitted_only);
         let cand_refs: Vec<&AdmittedCandidate<'_>> = admitted_only.iter().collect();
         let empty_occ = Occupancy::none();
         let ranked = tier_rank::rank_candidates_with_context(
@@ -697,7 +697,7 @@ impl SchedulerEngine {
 fn balanced_account(pool: &PoolConfig, member: &PoolMemberConfig) -> bool {
     pool.members.len() > 1
         && matches!(member.node_type, NodeType::CodexVm | NodeType::GeminiEnv)
-        && pool.intra_tier_strategy.canonical() == IntraTierStrategy::Balanced
+        && pool.intra_tier_strategy.is_balanced()
 }
 
 fn queue_policy<'a>(
