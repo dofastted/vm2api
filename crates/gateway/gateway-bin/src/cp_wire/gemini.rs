@@ -286,6 +286,21 @@ impl ServiceProxyView {
 }
 
 impl ProxyPoolView for ServiceProxyView {
+    fn proxy_row(&self, owner: Option<&str>, id: &str) -> Option<Value> {
+        let ctl = self.ctl()?;
+        let row = ctl.pool.pool.row(id)?;
+        let public = vm2_panel::handlers::proxy_view::public_proxy(
+            row,
+            &ctl.pool.config,
+            &vm2_panel::handlers::proxy_view::SlotFacts {
+                vms: &[],
+                nodes: &[],
+            },
+            None,
+        );
+        (owner_of_row(&public).as_deref() == owner).then_some(public)
+    }
+
     fn proxies(&self, owner: Option<&str>) -> Vec<Value> {
         let Some(ctl) = self.ctl() else {
             return Vec::new();
@@ -2667,6 +2682,52 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[tokio::test]
+    async fn gemini_creation_uses_its_own_seats_on_a_full_vm_proxy() {
+        let row = make_proxy_row(
+            "px-mixed",
+            "socks5",
+            "relay.example.org",
+            1080.0,
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+            &[],
+        );
+        let (svc, _) = make_proxy_service(vec![row]);
+        {
+            let mut ctl = svc.write_pool().await;
+            ctl.pool
+                .update_config(&JsObject::new().with("bind_limit", 2.0))
+                .unwrap();
+            ctl.pool.pool.bind("px-mixed", "claude", false).unwrap();
+            ctl.pool.pool.bind("px-mixed", "codex", false).unwrap();
+            assert_eq!(ctl.pool.pool.open_seats(None), 0);
+        }
+        let host = Arc::new(FakeGeminiHost {
+            env: None,
+            credential: None,
+            fail_create: false,
+            created_payloads: Default::default(),
+        });
+        let panel = make_gemini_panel(svc.clone(), host.clone());
+        let req = vm2_gemini_admin::PanelRequest::new("POST", "/api/panel/gemini/environments")
+            .with_body(r#"{"name":"mixed","auto_allocate_proxy":true}"#);
+        let answer = panel.handle(&req).await.unwrap();
+        assert_eq!(answer.status, 200);
+        assert_eq!(host.created_payloads.lock()[0]["proxy_id"], "px-mixed");
+        let view = ServiceProxyView::new(svc);
+        let public = view.proxy_row(None, "px-mixed").unwrap();
+        assert_eq!(public["bound_vm_ids"], json!(["claude", "codex"]));
+        assert!(view.proxy_row(Some("other"), "px-mixed").is_none());
+        for field in ["username", "password", "url", "raw"] {
+            assert!(public.get(field).is_none());
+        }
     }
 
     #[tokio::test]

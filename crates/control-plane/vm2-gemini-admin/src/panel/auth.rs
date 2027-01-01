@@ -303,6 +303,9 @@ impl GeminiPanel {
                 );
             }
             payload.insert("oauth_account".into(), oi::format_for_host(&normalized));
+            if changed {
+                self.check_binding(&target, owner.as_deref(), &url)?;
+            }
             self.deps
                 .host
                 .call("authorize-rt", Value::Object(payload))

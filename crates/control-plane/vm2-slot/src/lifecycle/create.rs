@@ -1334,6 +1334,18 @@ impl SlotLifecycle {
         }
     }
 
+    async fn rollback_bound_create(&self, id: &str, vm: &JsObject) {
+        self.deps.exit.release_create(id);
+        let _ = std::fs::remove_file(self.deps.store.record_path(id));
+        if self.deps.mirror.delete(id).await.is_err() {
+            self.mirror_failures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.deps
+            .scheduler
+            .mark_slot_inactive(id, Self::provider_of(vm));
+    }
+
     async fn create_after_write(&self, id: &str, spec: &AfterWrite) -> Result<Done, StepError> {
         let mut extra = JsObject::new();
         let vm = self
@@ -1386,34 +1398,43 @@ impl SlotLifecycle {
                     }
                     None => StepError::new(409, "proxy_required", "没有可用代理，未创建槽位"),
                 });
-            } else if crate::kind::is_codex_vm(&JsValue::Object(cur_vm.clone()))
-                && !is_local_egress_proxy(cur_vm.get("proxy"))
-            {
+            } else if !is_local_egress_proxy(cur_vm.get("proxy")) {
                 let row = crate::exit::bound_proxy_id(&JsValue::Object(cur_vm.clone()))
                     .and_then(|pid| self.deps.exit.proxy_row(&pid));
-                let row_status = row
-                    .as_ref()
-                    .and_then(|r| r.get("status"))
-                    .and_then(JsValue::as_str);
-                let vm_status = cur_vm
-                    .get("proxy")
-                    .and_then(|p| p.get("status"))
-                    .and_then(JsValue::as_str);
-                if matches!(row_status.or(vm_status), Some("fail" | "dead")) {
-                    reject = Some(StepError::new(
-                        409,
-                        "proxy_unavailable",
-                        "所选代理探测失败，暂不可用于导入凭证，请更换代理或重新探测",
-                    ));
-                }
+                reject = match row {
+                    None => Some(StepError::new(
+                        404,
+                        "proxy_not_found",
+                        "所选出口不存在或不能绑到此槽位",
+                    )),
+                    Some(row) => {
+                        let status = row
+                            .get("status")
+                            .or_else(|| cur_vm.get("proxy").and_then(|p| p.get("status")))
+                            .and_then(JsValue::as_str);
+                        let codex = crate::kind::is_codex_vm(&JsValue::Object(cur_vm.clone()));
+                        if row.get("enabled") == Some(&JsValue::Bool(false))
+                            || status == Some("dead")
+                        {
+                            Some(StepError::new(
+                                409,
+                                "proxy_unavailable",
+                                "所选代理已禁用或失效，请更换代理",
+                            ))
+                        } else if codex && status == Some("fail") {
+                            Some(StepError::new(
+                                409,
+                                "proxy_unavailable",
+                                "所选代理探测失败，暂不可用于导入凭证，请更换代理或重新探测",
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                };
             }
             if let Some(err) = reject {
-                self.deps.exit.release_create(id);
-                let _ = std::fs::remove_file(self.deps.store.record_path(id));
-                let _ = self.deps.mirror.delete(id).await;
-                self.deps
-                    .scheduler
-                    .mark_slot_inactive(id, Self::provider_of(&cur_vm));
+                self.rollback_bound_create(id, &cur_vm).await;
                 return Err(err);
             }
         }
@@ -1424,6 +1445,7 @@ impl SlotLifecycle {
             let run_dir =
                 crate::jscompat_local::path::join(&[&self.deps.project_root, "vms", id, "run"]);
             if let Err(e) = std::fs::create_dir_all(&run_dir) {
+                self.rollback_bound_create(id, &vm).await;
                 return Err(StepError::new(
                     500,
                     "codex_dir_init_failed",
@@ -1479,8 +1501,7 @@ impl SlotLifecycle {
                                 id,
                             ]);
                             let _ = std::fs::remove_dir_all(&comp_dir);
-                            self.deps.exit.release_create(id);
-                            let _ = std::fs::remove_file(self.deps.store.record_path(id));
+                            self.rollback_bound_create(id, &vm).await;
                             return Err(StepError::new(
                                 400,
                                 e.code.as_deref().unwrap_or("computer_create_failed"),
@@ -1497,8 +1518,7 @@ impl SlotLifecycle {
                         id,
                     ]);
                     let _ = std::fs::remove_dir_all(&comp_dir);
-                    self.deps.exit.release_create(id);
-                    let _ = std::fs::remove_file(self.deps.store.record_path(id));
+                    self.rollback_bound_create(id, &vm).await;
                     return Err(e);
                 }
             };
@@ -3589,6 +3609,9 @@ pub(crate) mod codex_lifecycle_tests {
             NoneAvailable,
             BindLimit,
             FailStatus,
+            RunDirBlocked,
+            Deleted,
+            Disabled,
         }
         struct ModeExit {
             store: Arc<VmStore>,
@@ -3622,12 +3645,24 @@ pub(crate) mod codex_lifecycle_tests {
                 match *self.mode.lock().unwrap() {
                     ExitMode::NoneAvailable => Ok(None),
                     ExitMode::BindLimit => Err(ControlError::Pool("proxy_bind_limit".into())),
-                    ExitMode::FailStatus => {
+                    mode => {
+                        if matches!(mode, ExitMode::RunDirBlocked) {
+                            let dir = std::path::Path::new(&self.store.vms_dir()).join(vm_id);
+                            std::fs::create_dir_all(&dir).unwrap();
+                            std::fs::write(dir.join("run"), b"blocked").unwrap();
+                        }
                         if let Ok(Some(mut r)) = self.store.read(vm_id) {
                             let mut p = JsObject::new();
                             p.set("id", proxy_id);
                             p.set("url", "socks5://198.51.100.1:1080");
-                            p.set("status", "fail");
+                            p.set(
+                                "status",
+                                if matches!(mode, ExitMode::FailStatus) {
+                                    "fail"
+                                } else {
+                                    "ok"
+                                },
+                            );
                             r.set("proxy", p);
                             let _ = self.store.write_exit(vm_id, &r);
                         }
@@ -3649,10 +3684,14 @@ pub(crate) mod codex_lifecycle_tests {
                 self.released.lock().unwrap().push(vm_id.to_owned());
             }
             fn proxy_row(&self, proxy_id: &str) -> Option<JsObject> {
+                let mode = *self.mode.lock().unwrap();
+                if matches!(mode, ExitMode::Deleted) {
+                    return None;
+                }
                 let mut r = JsObject::new();
                 r.set("id", proxy_id);
                 r.set("host", "198.51.100.1");
-                r.set("enabled", true);
+                r.set("enabled", !matches!(mode, ExitMode::Disabled));
                 r.set(
                     "status",
                     match *self.mode.lock().unwrap() {
@@ -3793,6 +3832,31 @@ pub(crate) mod codex_lifecycle_tests {
         );
         assert!(exit.released.lock().unwrap().iter().any(|id| id == "vm-01"));
 
+        let mut outcomes = Vec::new();
+        for mode in [
+            ExitMode::RunDirBlocked,
+            ExitMode::Disabled,
+            ExitMode::Deleted,
+        ] {
+            exit.released.lock().unwrap().clear();
+            *exit.mode.lock().unwrap() = mode;
+            let result = lc.create(CreateSpec::default(), &f_full).await;
+            outcomes.push((
+                result.err().map(|err| err.code),
+                exit.released.lock().unwrap().clone(),
+                lc.live_records().len(),
+            ));
+        }
+
         let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(
+            outcomes,
+            [
+                "codex_dir_init_failed",
+                "proxy_unavailable",
+                "proxy_not_found"
+            ]
+            .map(|code| (Some(code.into()), vec!["vm-01".into()], 0))
+        );
     }
 }

@@ -866,12 +866,13 @@ pub fn proxy_for(
     let Some(proxy) = proxy else {
         return Err(proxy_unavailable());
     };
-    let status = proxy.get("status").and_then(Value::as_str);
-    if !proxy.get("enabled").is_some_and(truthy)
-        || (!opts.allow_unhealthy && status == Some("dead"))
-        || (opts.for_binding && status == Some("fail"))
-        || !owner_allowed
-        || proxy.get("blocked_reason").is_some_and(truthy)
+    let state = vm2_slot::exit::ProxyState::from_public(&proxy);
+    if !owner_allowed
+        || (opts.for_binding && (state.local || state.check(false).is_err()))
+        || (!opts.for_binding
+            && (!state.enabled
+                || (!opts.allow_unhealthy && state.status == "dead")
+                || state.blocked.is_some()))
     {
         return Err(proxy_unavailable());
     }
