@@ -7,6 +7,68 @@ use gateway_ir::{
 use std::sync::Arc;
 
 #[test]
+fn openai_builders_translate_effort_parallelism_search_and_schema() {
+    use crate::codex_oauth::CodexOAuthBuilder;
+    use gateway_proto::wire::{
+        InboundParser, anthropic::AnthropicWireParser, openai_chat::OpenAiChatWireParser,
+    };
+    let raw = json!({"model":"gpt-5.4","max_tokens":128,"messages":[{"role":"user","content":"test"}],
+       "tools":[{"name":"ping","input_schema":{"type":"object"}},{"type":"web_search_20260209","name":"web_search"}],
+       "tool_choice":{"type":"auto","disable_parallel_tool_use":true},
+       "output_config":{"effort":"max","format":{"type":"json_schema","schema":{"type":"object"}}}});
+    let req = AnthropicWireParser
+        .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &HeaderMap::new())
+        .unwrap();
+    let draft = AttemptDraft::from_shared(Arc::new(req));
+    for (wire, mode) in [
+        (
+            WireProtocol::OpenAiChat,
+            OpenAiDirectWireMode::ChatCompletions,
+        ),
+        (
+            WireProtocol::OpenAiResponses,
+            OpenAiDirectWireMode::Responses,
+        ),
+    ] {
+        let out = OpenAiApiDirectBuilder::new(mode)
+            .fill(
+                &draft,
+                &SlotContext::new(TargetChannel::ApiDirect(wire), "test"),
+            )
+            .unwrap();
+        let val = serde_json::to_value(out.payload).unwrap();
+        if wire == WireProtocol::OpenAiChat {
+            assert!(val["reasoning_effort"] == "xhigh" && val["parallel_tool_calls"] == false);
+        } else {
+            assert!(
+                val["reasoning"]["effort"] == "xhigh"
+                    && val["text"]["format"]["name"] == "response"
+            );
+        }
+    }
+    let ctx = SlotContext::new(TargetChannel::CodexOAuth, "test");
+    let out = CodexOAuthBuilder::new().fill(&draft, &ctx).unwrap();
+    let val = &out.transport_envelope.unwrap()["body"];
+    assert!(
+        val["text"]["format"]["name"] == "response"
+            && val["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["type"] == "web_search")
+    );
+    let raw = json!({"model":"gpt-5","reasoning_effort":"minimal","messages":[{"role":"user","content":"test"}]});
+    let req = OpenAiChatWireParser
+        .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &HeaderMap::new())
+        .unwrap();
+    let out = CodexOAuthBuilder::new()
+        .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+        .unwrap();
+    let val = &out.transport_envelope.unwrap()["body"];
+    assert!(val["reasoning"]["effort"] == "minimal");
+}
+
+#[test]
 fn openai_api_direct_chat_preserves_wire_specific_fields() {
     use gateway_proto::wire::{InboundParser, openai_chat::OpenAiChatWireParser};
 

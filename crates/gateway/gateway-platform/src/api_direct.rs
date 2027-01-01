@@ -1719,6 +1719,8 @@ pub enum OpenAiApiDirectPayload {
         #[serde(skip_serializing_if = "Option::is_none")]
         tool_choice: Option<Value>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        parallel_tool_calls: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         temperature: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         top_p: Option<f64>,
@@ -1893,6 +1895,10 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                 let payload = OpenAiApiDirectPayload::ChatCompletions {
                     model,
                     messages,
+                    parallel_tool_calls: draft
+                        .params()
+                        .parallel_tool_calls
+                        .filter(|_| !tools.is_empty()),
                     tools,
                     tool_choice,
                     temperature: draft.params().temperature,
@@ -2015,7 +2021,7 @@ fn resolve_openai_direct_effort(draft: &AttemptDraft) -> Option<String> {
     if draft.params().thinking == ThinkingMode::Disabled {
         return None;
     }
-    draft
+    let raw = draft
         .params()
         .effort
         .as_deref()
@@ -2024,8 +2030,20 @@ fn resolve_openai_direct_effort(draft: &AttemptDraft) -> Option<String> {
             _ => None,
         })
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+        .filter(|s| !s.is_empty())?;
+    if matches!(
+        draft.facts().inbound_proto,
+        WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses
+    ) {
+        return Some(raw.to_owned());
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "auto" | "adaptive" => None,
+        "max" | "ultra" => Some("xhigh".to_owned()),
+        "off" | "disabled" | "0" => Some("none".to_owned()),
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" => Some(raw.to_ascii_lowercase()),
+        _ => None,
+    }
 }
 
 fn build_standard_responses_reasoning(draft: &AttemptDraft) -> Option<Value> {

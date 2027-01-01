@@ -1152,6 +1152,7 @@ pub fn normalize_codex_reasoning_effort(raw: Option<&str>) -> Option<&'static st
     let lower = val.to_ascii_lowercase();
     match lower.as_str() {
         "none" | "off" => None,
+        "minimal" => Some("minimal"),
         "low" => Some("low"),
         "medium" => Some("medium"),
         "high" => Some("high"),
@@ -2802,7 +2803,7 @@ fn normalize_responses_text_format(rf: &Value) -> Option<Value> {
     match fmt_type {
         "json_object" => Some(json!({ "type": "json_object" })),
         "json_schema" => {
-            if let Some(js) = fmt.get("json_schema").and_then(Value::as_object) {
+            let mut inner = if let Some(js) = fmt.get("json_schema").and_then(Value::as_object) {
                 let mut inner = Map::new();
                 inner.insert("type".to_owned(), Value::String("json_schema".to_owned()));
                 for key in ["name", "description", "schema", "strict"] {
@@ -2810,10 +2811,18 @@ fn normalize_responses_text_format(rf: &Value) -> Option<Value> {
                         inner.insert(key.to_owned(), v.clone());
                     }
                 }
-                Some(Value::Object(inner))
+                inner
             } else {
-                Some(Value::Object(fmt.clone()))
+                fmt.clone()
+            };
+            if inner
+                .get("name")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                inner.insert("name".to_owned(), json!("response"));
             }
+            Some(Value::Object(inner))
         }
         "text" => Some(json!({ "type": "text" })),
         "enum" => None,
@@ -2913,7 +2922,9 @@ pub(crate) fn build_codex_function_tools(
         if let Some(srv_ty) = tool.server_tool_type.as_deref() {
             if srv_ty.starts_with("web_search") {
                 if let Some(raw) = &tool.raw_server_spec {
-                    if !srv_ty.starts_with("web_search_2025") {
+                    if !srv_ty.strip_prefix("web_search_").is_some_and(|date| {
+                        date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit())
+                    }) {
                         out.push(raw.clone());
                         continue;
                     }
