@@ -5588,7 +5588,7 @@ pub(super) async fn codex_billing_canonicalizes_openai_usage_account_and_fast_al
 }
 
 pub(super) async fn pool_service_tier_policy_option_b_billing_cancel_and_trace_merge() {
-    use super::billing_and_logging::{
+    use super::super::billing_and_logging::{
         build_service_tier_trace, record_usage_and_billing_standalone,
     };
     use gateway_ir::PoolServiceTierPolicy;

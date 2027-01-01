@@ -1,288 +1,75 @@
 // Every file of migrations/ (001..073; 069..071 reserved), embedded byte for byte from the single
 // source of truth. build.rs fails the build when this list and that directory disagree.
 pub const EMBEDDED_MIGRATIONS: &[(&str, &str)] = &[
-    (
-        "001_init.sql",
-        include_str!("../../../../migrations/001_init.sql"),
-    ),
-    (
-        "002_dashboard_aggregation.sql",
-        include_str!("../../../../migrations/002_dashboard_aggregation.sql"),
-    ),
-    (
-        "003_outbox_and_cache.sql",
-        include_str!("../../../../migrations/003_outbox_and_cache.sql"),
-    ),
-    (
-        "004_usage_logs_partitioning_helpers.sql",
-        include_str!("../../../../migrations/004_usage_logs_partitioning_helpers.sql"),
-    ),
-    (
-        "005_multi_tier_key_permissions.sql",
-        include_str!("../../../../migrations/005_multi_tier_key_permissions.sql"),
-    ),
-    (
-        "006_log_error_details_and_hop_correlation.sql",
-        include_str!("../../../../migrations/006_log_error_details_and_hop_correlation.sql"),
-    ),
-    (
-        "007_usage_logs_advisor_billing.sql",
-        include_str!("../../../../migrations/007_usage_logs_advisor_billing.sql"),
-    ),
-    (
-        "008_scheduler_center.sql",
-        include_str!("../../../../migrations/008_scheduler_center.sql"),
-    ),
-    (
-        "009_scheduler_pool_prompt_default.sql",
-        include_str!("../../../../migrations/009_scheduler_pool_prompt_default.sql"),
-    ),
-    (
-        "010_api_endpoint_body_policy_default.sql",
-        include_str!("../../../../migrations/010_api_endpoint_body_policy_default.sql"),
-    ),
-    (
-        "011_drop_duplicate_usage_logs_indexes.sql",
-        include_str!("../../../../migrations/011_drop_duplicate_usage_logs_indexes.sql"),
-    ),
-    (
-        "012_optimize_usage_logs_and_attempts_indexes.sql",
-        include_str!("../../../../migrations/012_optimize_usage_logs_and_attempts_indexes.sql"),
-    ),
-    (
-        "013_codex_slot_runtime.sql",
-        include_str!("../../../../migrations/013_codex_slot_runtime.sql"),
-    ),
-    (
-        "014_scheduler_pool_required_capabilities.sql",
-        include_str!("../../../../migrations/014_scheduler_pool_required_capabilities.sql"),
-    ),
-    (
-        "015_pg_perf_indexes_notx.sql",
-        include_str!("../../../../migrations/015_pg_perf_indexes_notx.sql"),
-    ),
-    (
-        "016_dashboard_agg_metrics.sql",
-        include_str!("../../../../migrations/016_dashboard_agg_metrics.sql"),
-    ),
-    (
-        "017_optimize_risk_and_jev_indexes.sql",
-        include_str!("../../../../migrations/017_optimize_risk_and_jev_indexes.sql"),
-    ),
-    (
-        "018_vm_daily_session_creations.sql",
-        include_str!("../../../../migrations/018_vm_daily_session_creations.sql"),
-    ),
-    (
-        "019_slot_identities_and_credential_lifecycles.sql",
-        include_str!("../../../../migrations/019_slot_identities_and_credential_lifecycles.sql"),
-    ),
-    (
-        "020_refusal_evidence_logs.sql",
-        include_str!("../../../../migrations/020_refusal_evidence_logs.sql"),
-    ),
-    (
-        "021_notify_audit.sql",
-        include_str!("../../../../migrations/021_notify_audit.sql"),
-    ),
-    (
-        "022_usage_logs_scheduler_session.sql",
-        include_str!("../../../../migrations/022_usage_logs_scheduler_session.sql"),
-    ),
-    (
-        "023_evidence_files.sql",
-        include_str!("../../../../migrations/023_evidence_files.sql"),
-    ),
-    (
-        "024_usage_logs_scheduler_session_index_notx.sql",
-        include_str!("../../../../migrations/024_usage_logs_scheduler_session_index_notx.sql"),
-    ),
-    (
-        "025_credential_lifecycle_events_and_meta.sql",
-        include_str!("../../../../migrations/025_credential_lifecycle_events_and_meta.sql"),
-    ),
-    (
-        "026_vms_proxy_id_index_notx.sql",
-        include_str!("../../../../migrations/026_vms_proxy_id_index_notx.sql"),
-    ),
-    (
-        "027_dashboard_cost_breakdown_and_account_rollup.sql",
-        include_str!("../../../../migrations/027_dashboard_cost_breakdown_and_account_rollup.sql"),
-    ),
-    (
-        "028_panel_sessions.sql",
-        include_str!("../../../../migrations/028_panel_sessions.sql"),
-    ),
-    (
-        "029_scheduler_pool_idle_first_window.sql",
-        include_str!("../../../../migrations/029_scheduler_pool_idle_first_window.sql"),
-    ),
-    (
-        "030_cluster_node_creator.sql",
-        include_str!("../../../../migrations/030_cluster_node_creator.sql"),
-    ),
-    (
-        "031_scheduler_pool_allowed_models.sql",
-        include_str!("../../../../migrations/031_scheduler_pool_allowed_models.sql"),
-    ),
-    (
-        "032_prompt_mask_controls.sql",
-        include_str!("../../../../migrations/032_prompt_mask_controls.sql"),
-    ),
-    (
-        "033_usage_logs_actual_reasoning_effort.sql",
-        include_str!("../../../../migrations/033_usage_logs_actual_reasoning_effort.sql"),
-    ),
-    (
-        "034_credential_health_states.sql",
-        include_str!("../../../../migrations/034_credential_health_states.sql"),
-    ),
-    (
-        "035_credential_lifecycle_last_health.sql",
-        include_str!("../../../../migrations/035_credential_lifecycle_last_health.sql"),
-    ),
-    (
-        "036_api_keys_device_id_trust.sql",
-        include_str!("../../../../migrations/036_api_keys_device_id_trust.sql"),
-    ),
-    (
-        "037_client_policy_and_device_cooldowns.sql",
-        include_str!("../../../../migrations/037_client_policy_and_device_cooldowns.sql"),
-    ),
-    (
-        "038_codex_overload_window_notx.sql",
-        include_str!("../../../../migrations/038_codex_overload_window_notx.sql"),
-    ),
-    (
-        "039_plugins.sql",
-        include_str!("../../../../migrations/039_plugins.sql"),
-    ),
-    (
-        "040_risk_dynamic_rules.sql",
-        include_str!("../../../../migrations/040_risk_dynamic_rules.sql"),
-    ),
-    (
-        "041_billing_split_and_penalty_indexes_notx.sql",
-        include_str!("../../../../migrations/041_billing_split_and_penalty_indexes_notx.sql"),
-    ),
-    (
-        "042_api_keys_image_policy.sql",
-        include_str!("../../../../migrations/042_api_keys_image_policy.sql"),
-    ),
-    (
-        "043_codex_slot_revision.sql",
-        include_str!("../../../../migrations/043_codex_slot_revision.sql"),
-    ),
-    (
-        "044_image_billing.sql",
-        include_str!("../../../../migrations/044_image_billing.sql"),
-    ),
-    (
-        "045_plugin_slot_states_passive.sql",
-        include_str!("../../../../migrations/045_plugin_slot_states_passive.sql"),
-    ),
-    (
-        "046_codex_grant.sql",
-        include_str!("../../../../migrations/046_codex_grant.sql"),
-    ),
-    (
-        "047_codex_penalty_grant.sql",
-        include_str!("../../../../migrations/047_codex_penalty_grant.sql"),
-    ),
-    (
-        "048_codex_health_grant.sql",
-        include_str!("../../../../migrations/048_codex_health_grant.sql"),
-    ),
-    (
-        "049_remove_system_refusal_chunks.sql",
-        include_str!("../../../../migrations/049_remove_system_refusal_chunks.sql"),
-    ),
-    (
-        "050_scheduler_session_seats.sql",
-        include_str!("../../../../migrations/050_scheduler_session_seats.sql"),
-    ),
-    (
-        "051_scheduler_sticky_callers.sql",
-        include_str!("../../../../migrations/051_scheduler_sticky_callers.sql"),
-    ),
-    (
-        "052_scheduler_stand_in.sql",
-        include_str!("../../../../migrations/052_scheduler_stand_in.sql"),
-    ),
-    (
-        "053_scheduler_seat_retirement.sql",
-        include_str!("../../../../migrations/053_scheduler_seat_retirement.sql"),
-    ),
-    (
-        "054_scheduler_seat_generations.sql",
-        include_str!("../../../../migrations/054_scheduler_seat_generations.sql"),
-    ),
-    (
-        "055_codex_drain_order.sql",
-        include_str!("../../../../migrations/055_codex_drain_order.sql"),
-    ),
-    (
-        "056_scheduler_admission.sql",
-        include_str!("../../../../migrations/056_scheduler_admission.sql"),
-    ),
-    (
-        "057_request_quota_holds.sql",
-        include_str!("../../../../migrations/057_request_quota_holds.sql"),
-    ),
-    (
-        "058_proxies_retired_for.sql",
-        include_str!("../../../../migrations/058_proxies_retired_for.sql"),
-    ),
-    (
-        "059_image_key_all_resources.sql",
-        include_str!("../../../../migrations/059_image_key_all_resources.sql"),
-    ),
-    (
-        "060_claude_session_trust.sql",
-        include_str!("../../../../migrations/060_claude_session_trust.sql"),
-    ),
-    (
-        "061_key_resource_scope.sql",
-        include_str!("../../../../migrations/061_key_resource_scope.sql"),
-    ),
-    (
-        "062_gemini_model_test.sql",
-        include_str!("../../../../migrations/062_gemini_model_test.sql"),
-    ),
-    (
-        "063_request_recovery.sql",
-        include_str!("../../../../migrations/063_request_recovery.sql"),
-    ),
-    (
-        "064_execution_board_epochs.sql",
-        include_str!("../../../../migrations/064_execution_board_epochs.sql"),
-    ),
-    (
-        "065_account_remediation.sql",
-        include_str!("../../../../migrations/065_account_remediation.sql"),
-    ),
-    (
-        "066_api_endpoint_max_concurrency.sql",
-        include_str!("../../../../migrations/066_api_endpoint_max_concurrency.sql"),
-    ),
-    (
-        "067_request_commit_order.sql",
-        include_str!("../../../../migrations/067_request_commit_order.sql"),
-    ),
-    (
-        "068_pool_zero_inject_thinking_signature.sql",
-        include_str!("../../../../migrations/068_pool_zero_inject_thinking_signature.sql"),
-    ),
-    (
-        "072_credential_window_summaries.sql",
-        include_str!("../../../../migrations/072_credential_window_summaries.sql"),
-    ),
-    (
-        "073_request_quota_reconciliation.sql",
-        include_str!("../../../../migrations/073_request_quota_reconciliation.sql"),
-    ),
-    (
-        "074_pool_service_tier_policy.sql",
-        include_str!("../../../../migrations/074_pool_service_tier_policy.sql"),
-    ),
+    ("001_init.sql", include_str!("../../../../migrations/001_init.sql")),
+    ("002_dashboard_aggregation.sql", include_str!("../../../../migrations/002_dashboard_aggregation.sql")),
+    ("003_outbox_and_cache.sql", include_str!("../../../../migrations/003_outbox_and_cache.sql")),
+    ("004_usage_logs_partitioning_helpers.sql", include_str!("../../../../migrations/004_usage_logs_partitioning_helpers.sql")),
+    ("005_multi_tier_key_permissions.sql", include_str!("../../../../migrations/005_multi_tier_key_permissions.sql")),
+    ("006_log_error_details_and_hop_correlation.sql", include_str!("../../../../migrations/006_log_error_details_and_hop_correlation.sql")),
+    ("007_usage_logs_advisor_billing.sql", include_str!("../../../../migrations/007_usage_logs_advisor_billing.sql")),
+    ("008_scheduler_center.sql", include_str!("../../../../migrations/008_scheduler_center.sql")),
+    ("009_scheduler_pool_prompt_default.sql", include_str!("../../../../migrations/009_scheduler_pool_prompt_default.sql")),
+    ("010_api_endpoint_body_policy_default.sql", include_str!("../../../../migrations/010_api_endpoint_body_policy_default.sql")),
+    ("011_drop_duplicate_usage_logs_indexes.sql", include_str!("../../../../migrations/011_drop_duplicate_usage_logs_indexes.sql")),
+    ("012_optimize_usage_logs_and_attempts_indexes.sql", include_str!("../../../../migrations/012_optimize_usage_logs_and_attempts_indexes.sql")),
+    ("013_codex_slot_runtime.sql", include_str!("../../../../migrations/013_codex_slot_runtime.sql")),
+    ("014_scheduler_pool_required_capabilities.sql", include_str!("../../../../migrations/014_scheduler_pool_required_capabilities.sql")),
+    ("015_pg_perf_indexes_notx.sql", include_str!("../../../../migrations/015_pg_perf_indexes_notx.sql")),
+    ("016_dashboard_agg_metrics.sql", include_str!("../../../../migrations/016_dashboard_agg_metrics.sql")),
+    ("017_optimize_risk_and_jev_indexes.sql", include_str!("../../../../migrations/017_optimize_risk_and_jev_indexes.sql")),
+    ("018_vm_daily_session_creations.sql", include_str!("../../../../migrations/018_vm_daily_session_creations.sql")),
+    ("019_slot_identities_and_credential_lifecycles.sql", include_str!("../../../../migrations/019_slot_identities_and_credential_lifecycles.sql")),
+    ("020_refusal_evidence_logs.sql", include_str!("../../../../migrations/020_refusal_evidence_logs.sql")),
+    ("021_notify_audit.sql", include_str!("../../../../migrations/021_notify_audit.sql")),
+    ("022_usage_logs_scheduler_session.sql", include_str!("../../../../migrations/022_usage_logs_scheduler_session.sql")),
+    ("023_evidence_files.sql", include_str!("../../../../migrations/023_evidence_files.sql")),
+    ("024_usage_logs_scheduler_session_index_notx.sql", include_str!("../../../../migrations/024_usage_logs_scheduler_session_index_notx.sql")),
+    ("025_credential_lifecycle_events_and_meta.sql", include_str!("../../../../migrations/025_credential_lifecycle_events_and_meta.sql")),
+    ("026_vms_proxy_id_index_notx.sql", include_str!("../../../../migrations/026_vms_proxy_id_index_notx.sql")),
+    ("027_dashboard_cost_breakdown_and_account_rollup.sql", include_str!("../../../../migrations/027_dashboard_cost_breakdown_and_account_rollup.sql")),
+    ("028_panel_sessions.sql", include_str!("../../../../migrations/028_panel_sessions.sql")),
+    ("029_scheduler_pool_idle_first_window.sql", include_str!("../../../../migrations/029_scheduler_pool_idle_first_window.sql")),
+    ("030_cluster_node_creator.sql", include_str!("../../../../migrations/030_cluster_node_creator.sql")),
+    ("031_scheduler_pool_allowed_models.sql", include_str!("../../../../migrations/031_scheduler_pool_allowed_models.sql")),
+    ("032_prompt_mask_controls.sql", include_str!("../../../../migrations/032_prompt_mask_controls.sql")),
+    ("033_usage_logs_actual_reasoning_effort.sql", include_str!("../../../../migrations/033_usage_logs_actual_reasoning_effort.sql")),
+    ("034_credential_health_states.sql", include_str!("../../../../migrations/034_credential_health_states.sql")),
+    ("035_credential_lifecycle_last_health.sql", include_str!("../../../../migrations/035_credential_lifecycle_last_health.sql")),
+    ("036_api_keys_device_id_trust.sql", include_str!("../../../../migrations/036_api_keys_device_id_trust.sql")),
+    ("037_client_policy_and_device_cooldowns.sql", include_str!("../../../../migrations/037_client_policy_and_device_cooldowns.sql")),
+    ("038_codex_overload_window_notx.sql", include_str!("../../../../migrations/038_codex_overload_window_notx.sql")),
+    ("039_plugins.sql", include_str!("../../../../migrations/039_plugins.sql")),
+    ("040_risk_dynamic_rules.sql", include_str!("../../../../migrations/040_risk_dynamic_rules.sql")),
+    ("041_billing_split_and_penalty_indexes_notx.sql", include_str!("../../../../migrations/041_billing_split_and_penalty_indexes_notx.sql")),
+    ("042_api_keys_image_policy.sql", include_str!("../../../../migrations/042_api_keys_image_policy.sql")),
+    ("043_codex_slot_revision.sql", include_str!("../../../../migrations/043_codex_slot_revision.sql")),
+    ("044_image_billing.sql", include_str!("../../../../migrations/044_image_billing.sql")),
+    ("045_plugin_slot_states_passive.sql", include_str!("../../../../migrations/045_plugin_slot_states_passive.sql")),
+    ("046_codex_grant.sql", include_str!("../../../../migrations/046_codex_grant.sql")),
+    ("047_codex_penalty_grant.sql", include_str!("../../../../migrations/047_codex_penalty_grant.sql")),
+    ("048_codex_health_grant.sql", include_str!("../../../../migrations/048_codex_health_grant.sql")),
+    ("049_remove_system_refusal_chunks.sql", include_str!("../../../../migrations/049_remove_system_refusal_chunks.sql")),
+    ("050_scheduler_session_seats.sql", include_str!("../../../../migrations/050_scheduler_session_seats.sql")),
+    ("051_scheduler_sticky_callers.sql", include_str!("../../../../migrations/051_scheduler_sticky_callers.sql")),
+    ("052_scheduler_stand_in.sql", include_str!("../../../../migrations/052_scheduler_stand_in.sql")),
+    ("053_scheduler_seat_retirement.sql", include_str!("../../../../migrations/053_scheduler_seat_retirement.sql")),
+    ("054_scheduler_seat_generations.sql", include_str!("../../../../migrations/054_scheduler_seat_generations.sql")),
+    ("055_codex_drain_order.sql", include_str!("../../../../migrations/055_codex_drain_order.sql")),
+    ("056_scheduler_admission.sql", include_str!("../../../../migrations/056_scheduler_admission.sql")),
+    ("057_request_quota_holds.sql", include_str!("../../../../migrations/057_request_quota_holds.sql")),
+    ("058_proxies_retired_for.sql", include_str!("../../../../migrations/058_proxies_retired_for.sql")),
+    ("059_image_key_all_resources.sql", include_str!("../../../../migrations/059_image_key_all_resources.sql")),
+    ("060_claude_session_trust.sql", include_str!("../../../../migrations/060_claude_session_trust.sql")),
+    ("061_key_resource_scope.sql", include_str!("../../../../migrations/061_key_resource_scope.sql")),
+    ("062_gemini_model_test.sql", include_str!("../../../../migrations/062_gemini_model_test.sql")),
+    ("063_request_recovery.sql", include_str!("../../../../migrations/063_request_recovery.sql")),
+    ("064_execution_board_epochs.sql", include_str!("../../../../migrations/064_execution_board_epochs.sql")),
+    ("065_account_remediation.sql", include_str!("../../../../migrations/065_account_remediation.sql")),
+    ("066_api_endpoint_max_concurrency.sql", include_str!("../../../../migrations/066_api_endpoint_max_concurrency.sql")),
+    ("067_request_commit_order.sql", include_str!("../../../../migrations/067_request_commit_order.sql")),
+    ("068_pool_zero_inject_thinking_signature.sql", include_str!("../../../../migrations/068_pool_zero_inject_thinking_signature.sql")),
+    ("072_credential_window_summaries.sql", include_str!("../../../../migrations/072_credential_window_summaries.sql")),
+    ("073_request_quota_reconciliation.sql", include_str!("../../../../migrations/073_request_quota_reconciliation.sql")),
+    ("074_pool_service_tier_policy.sql", include_str!("../../../../migrations/074_pool_service_tier_policy.sql")),
 ];

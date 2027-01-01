@@ -1751,16 +1751,55 @@ impl FailoverRunner {
         let crag_caller_paths_verbatim = vm_rec.as_ref().is_some_and(|v| {
             super::request_prep::vm_supports_caller_paths_verbatim(self.engine(), v)
         });
+        let resolved_service_tier_policy = if matches!(
+            target_channel,
+            TargetChannel::CodexOAuth
+                | TargetChannel::Siwc
+                | TargetChannel::ApiDirect(
+                    WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
+                )
+        ) {
+            match acquired.prompt_policy.service_tier_policy {
+                scheduler_proto::ServiceTierPolicy::FollowClient => {
+                    gateway_ir::PoolServiceTierPolicy::FollowClient
+                }
+                scheduler_proto::ServiceTierPolicy::ForceFast => {
+                    gateway_ir::PoolServiceTierPolicy::ForceFast
+                }
+                scheduler_proto::ServiceTierPolicy::ForceStandard => {
+                    gateway_ir::PoolServiceTierPolicy::ForceStandard
+                }
+            }
+        } else {
+            gateway_ir::PoolServiceTierPolicy::FollowClient
+        };
         let api_model_override = if matches!(target_channel, TargetChannel::ApiDirect(_)) {
             ep_rec.as_ref().map(|ep| {
+                let explicit_pool =
+                    !super::resolve_upstream_pool(ep, facts.requested_model.as_str()).is_empty();
                 let selected = self
                     .api_direct_client()
                     .select_upstream_model(ep, facts.requested_model.as_str());
                 let normalized = if target_channel
                     == TargetChannel::ApiDirect(WireProtocol::Anthropic)
-                    && super::resolve_upstream_pool(ep, facts.requested_model.as_str()).is_empty()
+                    && !explicit_pool
                 {
                     gateway_proto::normalize_claude_dotted_model_alias(&selected).into_owned()
+                } else if matches!(
+                    target_channel,
+                    TargetChannel::ApiDirect(
+                        WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
+                    )
+                ) && !explicit_pool
+                    && resolved_service_tier_policy
+                        != gateway_ir::PoolServiceTierPolicy::FollowClient
+                {
+                    let base = gateway_platform::codex_oauth::resolve_codex_fast_alias(&selected).0;
+                    if base != selected {
+                        self.api_direct_client().select_upstream_model(ep, &base)
+                    } else {
+                        selected
+                    }
                 } else {
                     selected
                 };
@@ -1840,28 +1879,7 @@ impl FailoverRunner {
             } else {
                 None
             },
-            service_tier_policy: if matches!(
-                target_channel,
-                TargetChannel::CodexOAuth
-                    | TargetChannel::Siwc
-                    | TargetChannel::ApiDirect(
-                        WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
-                    )
-            ) {
-                match acquired.prompt_policy.service_tier_policy {
-                    scheduler_proto::ServiceTierPolicy::FollowClient => {
-                        gateway_ir::PoolServiceTierPolicy::FollowClient
-                    }
-                    scheduler_proto::ServiceTierPolicy::ForceFast => {
-                        gateway_ir::PoolServiceTierPolicy::ForceFast
-                    }
-                    scheduler_proto::ServiceTierPolicy::ForceStandard => {
-                        gateway_ir::PoolServiceTierPolicy::ForceStandard
-                    }
-                }
-            } else {
-                gateway_ir::PoolServiceTierPolicy::FollowClient
-            },
+            service_tier_policy: resolved_service_tier_policy,
             service_tier_priority_supported: None,
             service_tier_fallback_reason: None,
             ciphertext_scope: ciphertext_scope.clone(),

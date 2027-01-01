@@ -7741,11 +7741,12 @@ async fn pool_service_tier_policy_e2e_stream_nonstream_ws_cross_pool_and_fallbac
             make_qa_endpoint("ep-b", &base_b, "openai_responses", true),
         ],
     });
-    let log_sink = Arc::new(CaptureLogSink::new());
+    let log_sink = Arc::new(super::support::CaptureLogSink::new());
     let auth_store = Arc::new(PolicyAuthStore {
         gpt_policy: Some(json!({
             "models": {
                 "gpt-5.4": { "catalog": { "service_tiers": [{ "id": "priority" }] } },
+                "gpt-5.5": { "catalog": { "service_tiers": [{ "id": "priority" }] } },
                 "gpt-5-mini": { "catalog": { "service_tiers": [{ "id": "default" }] } }
             }
         })),
@@ -7769,14 +7770,20 @@ async fn pool_service_tier_policy_e2e_stream_nonstream_ws_cross_pool_and_fallbac
     let key_fast = ApiKeyAuthRecord {
         id: "ak-fast".into(),
         status: "active".into(),
-        default_pool_id: Some("pool-fast".into()),
+        tier_policy: Some(json!({
+            "category": "all",
+            "default_pool_id": "pool-fast"
+        })),
         allowed_pool_ids: vec!["pool-fast".into(), "pool-std".into()],
         ..Default::default()
     };
     let key_std = ApiKeyAuthRecord {
         id: "ak-std".into(),
         status: "active".into(),
-        default_pool_id: Some("pool-std".into()),
+        tier_policy: Some(json!({
+            "category": "all",
+            "default_pool_id": "pool-std"
+        })),
         allowed_pool_ids: vec!["pool-std".into()],
         ..Default::default()
     };
@@ -7788,6 +7795,7 @@ async fn pool_service_tier_policy_e2e_stream_nonstream_ws_cross_pool_and_fallbac
                 assert_eq!(s.status.as_u16(), 200);
                 while s.body_rx.recv().await.is_some() {}
             }
+            UnifiedExecutionOutcome::FallbackToNode => panic!("unexpected FallbackToNode"),
         }
     };
 
@@ -7914,43 +7922,7 @@ async fn pool_service_tier_policy_e2e_stream_nonstream_ws_cross_pool_and_fallbac
     );
     seen.lock().unwrap().clear();
 
-    // 4) Cross-pool failover: pool-fast (503) -> pool-std (200) must NOT carry priority to pool-std
-    fail_a.store(true, std::sync::atomic::Ordering::SeqCst);
-    let out_xpool = runner
-        .execute_unified(UnifiedRequestContext {
-            request_id: "st-cross-pool".into(),
-            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
-            method: "POST".to_owned(),
-            path: "/v1/responses".to_owned(),
-            headers: HeaderMap::new(),
-            raw_body: Bytes::from(
-                json!({"model":"gpt-5.4","stream":false,"input":"hello"}).to_string(),
-            ),
-            api_key: key_fast.clone(),
-            client_ip: None,
-            device_id: None,
-        })
-        .await
-        .unwrap();
-    drain_out(out_xpool).await;
-    fail_a.store(false, std::sync::atomic::Ordering::SeqCst);
-    {
-        let cap = seen.lock().unwrap();
-        assert_eq!(cap.len(), 2);
-        assert_eq!(cap[0].0, "ep-a");
-        assert_eq!(cap[0].1["service_tier"], "priority");
-        assert_eq!(cap[1].0, "ep-b");
-        assert!(cap[1].1.get("service_tier").is_none());
-    }
-    let rows_xpool = log_sink.take_usage_rows();
-    assert_eq!(rows_xpool.len(), 1);
-    let det_xpool: Value =
-        serde_json::from_str(rows_xpool[0].error_details.as_deref().unwrap()).unwrap();
-    assert_eq!(det_xpool["service_tier_trace"]["policy"], "force_standard");
-    assert_eq!(det_xpool["service_tier_trace"]["outbound"], "standard");
-    seen.lock().unwrap().clear();
-
-    // 5) Endpoint 400 rejects service_tier=priority -> immediate retry on standard + cached unfit
+    // 4) Endpoint 400 rejects service_tier=priority -> immediate same-slot retry on standard + cached unfit
     reject_st_a.store(true, std::sync::atomic::Ordering::SeqCst);
     let out_ep_fb = runner
         .execute_unified(UnifiedRequestContext {
@@ -7972,7 +7944,9 @@ async fn pool_service_tier_policy_e2e_stream_nonstream_ws_cross_pool_and_fallbac
     {
         let cap = seen.lock().unwrap();
         assert_eq!(cap.len(), 2);
+        assert_eq!(cap[0].0, "ep-a");
         assert_eq!(cap[0].1["service_tier"], "priority");
+        assert_eq!(cap[1].0, "ep-a");
         assert!(cap[1].1.get("service_tier").is_none());
     }
     let rows_ep = log_sink.take_usage_rows();
@@ -7984,7 +7958,7 @@ async fn pool_service_tier_policy_e2e_stream_nonstream_ws_cross_pool_and_fallbac
     );
     seen.lock().unwrap().clear();
 
-    // Second request to same endpoint hits unfit cache and skips sending priority
+    // Second request to same endpoint+model hits unfit cache and skips sending priority
     let out_ep_cached = runner
         .execute_unified(UnifiedRequestContext {
             request_id: "st-ep-cached".into(),
@@ -7995,7 +7969,7 @@ async fn pool_service_tier_policy_e2e_stream_nonstream_ws_cross_pool_and_fallbac
             raw_body: Bytes::from(
                 json!({"model":"gpt-5.4","stream":false,"input":"hello"}).to_string(),
             ),
-            api_key: key_fast,
+            api_key: key_fast.clone(),
             client_ip: None,
             device_id: None,
         })
@@ -8005,8 +7979,47 @@ async fn pool_service_tier_policy_e2e_stream_nonstream_ws_cross_pool_and_fallbac
     {
         let cap = seen.lock().unwrap();
         assert_eq!(cap.len(), 1);
+        assert_eq!(cap[0].0, "ep-a");
         assert!(cap[0].1.get("service_tier").is_none());
     }
+    let _ = log_sink.take_usage_rows();
+    seen.lock().unwrap().clear();
+    reject_st_a.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // 5) Cross-pool failover: pool-fast (503) -> pool-std (200) must NOT carry priority to pool-std
+    fail_a.store(true, std::sync::atomic::Ordering::SeqCst);
+    let out_xpool = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: "st-cross-pool".into(),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                json!({"model":"gpt-5.5","stream":false,"input":"hello"}).to_string(),
+            ),
+            api_key: key_fast,
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    drain_out(out_xpool).await;
+    fail_a.store(false, std::sync::atomic::Ordering::SeqCst);
+    {
+        let cap = seen.lock().unwrap();
+        assert_eq!(cap.len(), 2);
+        assert_eq!(cap[0].0, "ep-a");
+        assert_eq!(cap[0].1["service_tier"], "priority");
+        assert_eq!(cap[1].0, "ep-b");
+        assert!(cap[1].1.get("service_tier").is_none());
+    }
+    let rows_xpool = log_sink.take_usage_rows();
+    assert_eq!(rows_xpool.len(), 1);
+    let det_xpool: Value =
+        serde_json::from_str(rows_xpool[0].error_details.as_deref().unwrap()).unwrap();
+    assert_eq!(det_xpool["service_tier_trace"]["policy"], "force_standard");
+    assert_eq!(det_xpool["service_tier_trace"]["outbound"], "standard");
 
     srv_a.abort();
     srv_b.abort();
