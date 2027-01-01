@@ -196,6 +196,9 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) slot_id_str: String,
     pub(super) outbound_epoch_str: String,
     pub(super) req_service_tier_clone: Option<String>,
+    pub(super) service_tier_policy: gateway_ir::PoolServiceTierPolicy,
+    pub(super) outbound_service_tier: Option<String>,
+    pub(super) service_tier_trace: Option<super::billing_and_logging::ServiceTierTrace>,
     pub(super) raw_outbound_capture: Option<DebugOutboundCapture>,
     pub(super) resp_headers_for_debug: HeaderMap,
     pub(super) auth_store: Arc<dyn gateway_store::AuthStore>,
@@ -272,6 +275,9 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         slot_id_str,
         outbound_epoch_str,
         req_service_tier_clone,
+        service_tier_policy,
+        outbound_service_tier,
+        service_tier_trace,
         mut raw_outbound_capture,
         resp_headers_for_debug,
         auth_store,
@@ -378,6 +384,9 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                                 fast_mode: effective_fast_mode,
                                 service_tier: cancel_eff_tier,
                                 upstream_service_tier: telemetry.observed_service_tier.as_deref(),
+                                service_tier_policy,
+                                outbound_service_tier: outbound_service_tier.as_deref(),
+                                service_tier_trace: service_tier_trace.as_ref(),
                             }),
                         ) {
                             let _ = auth_store
@@ -433,6 +442,9 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                         fast_mode: effective_fast_mode,
                         service_tier: cancel_eff_tier,
                         upstream_service_tier: telemetry.observed_service_tier.as_deref(),
+                        service_tier_policy,
+                        outbound_service_tier: outbound_service_tier.as_deref(),
+                        service_tier_trace: service_tier_trace.as_ref(),
                     }),
                 ) {
                     let _ = auth_store
@@ -500,6 +512,9 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                             fast_mode: effective_fast_mode,
                             service_tier: cancel_eff_tier,
                             upstream_service_tier: telemetry.observed_service_tier.as_deref(),
+                            service_tier_policy,
+                            outbound_service_tier: outbound_service_tier.as_deref(),
+                            service_tier_trace: service_tier_trace.as_ref(),
                         }),
                     ) {
                         let _ = auth_store
@@ -824,6 +839,9 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
             error_code,
             error_message,
             upstream_service_tier: raw_upstream_service_tier,
+            service_tier_policy,
+            outbound_service_tier,
+            service_tier_trace,
             log_cfg,
             outbound_capture: raw_outbound_capture,
             response_capture,
@@ -920,6 +938,9 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) outbound_epoch_str: String,
     pub(super) initial_upstream_service_tier: Option<String>,
     pub(super) req_service_tier_conv: Option<String>,
+    pub(super) service_tier_policy: gateway_ir::PoolServiceTierPolicy,
+    pub(super) outbound_service_tier: Option<String>,
+    pub(super) service_tier_trace: Option<super::billing_and_logging::ServiceTierTrace>,
     pub(super) stream_session_id_for_cont: String,
     pub(super) stream_continuation_binding: Option<GeminiToolContinuationEntry>,
     pub(super) stream_has_trailing_tool_results: bool,
@@ -1320,6 +1341,9 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         outbound_epoch_str,
         initial_upstream_service_tier,
         req_service_tier_conv,
+        service_tier_policy,
+        outbound_service_tier,
+        service_tier_trace,
         stream_session_id_for_cont,
         stream_continuation_binding,
         stream_has_trailing_tool_results,
@@ -1402,6 +1426,9 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 fast_mode: effective_fast_mode,
                 service_tier: eff_tier,
                 upstream_service_tier: up_tier,
+                service_tier_policy,
+                outbound_service_tier: outbound_service_tier.as_deref(),
+                service_tier_trace: service_tier_trace.as_ref(),
             }),
         )
     };
@@ -2661,6 +2688,9 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         .responses_tier()
                         .map(|s| s.to_string())
                         .or(final_upstream_service_tier),
+                    service_tier_policy,
+                    outbound_service_tier,
+                    service_tier_trace,
                     log_cfg,
                     outbound_capture: stream_outbound_capture,
                     response_capture: debug_resp_tap,

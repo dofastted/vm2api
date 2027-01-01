@@ -594,10 +594,76 @@ fn special_settings(row: &Value) -> Value {
         }
         _ => {}
     }
-    if matches!(s("service_tier"), Some("priority" | "fast" | "ultrafast"))
-        && row.get("upstream_service_tier").is_some_and(truthy)
-    {
-        out.push(json!({ "key": "upstream_service_tier", "label": "上游档位回显", "value": row["upstream_service_tier"] }));
+    let error_details = parse_error_details(row.get("error_details"));
+    let st_trace = error_details
+        .get("service_tier_trace")
+        .and_then(Value::as_object);
+    let trace_outbound = st_trace
+        .and_then(|t| t.get("outbound"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let trace_policy = st_trace
+        .and_then(|t| t.get("policy"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let trace_fallback_reason = st_trace
+        .and_then(|t| t.get("fallback_reason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let upstream_echo = s("upstream_service_tier");
+    let outbound_is_priority = matches!(trace_outbound, Some("priority" | "fast"))
+        || matches!(s("service_tier"), Some("priority" | "fast" | "ultrafast"));
+    if let Some(policy) = trace_policy {
+        match policy {
+            "force_fast" => out.push(json!({
+                "key": "pool_service_tier_policy",
+                "label": "池策略: 强制 Fast",
+                "value": "force_fast"
+            })),
+            "force_standard" => out.push(json!({
+                "key": "pool_service_tier_policy",
+                "label": "池策略: 强制 Standard",
+                "value": "force_standard"
+            })),
+            _ => {}
+        }
+    }
+    if let Some(reason) = trace_fallback_reason {
+        let label = match reason {
+            "model_unsupported" => "模型不支持 Fast，已回退标准档",
+            "endpoint_unsupported" => "端点不支持 Fast，已回退标准档",
+            "account_unsupported" => "账号不支持 Fast，已回退标准档",
+            _ => "不支持 Fast，已回退标准档",
+        };
+        out.push(json!({
+            "key": "service_tier_fallback",
+            "label": label,
+            "value": reason
+        }));
+    }
+    if outbound_is_priority {
+        if let Some(up) = upstream_echo {
+            let up_lower = up.to_ascii_lowercase();
+            let val = if up_lower == "default" || up_lower == "standard" {
+                format!("{up}（上游回显回落）")
+            } else {
+                up.to_owned()
+            };
+            out.push(json!({
+                "key": "upstream_service_tier",
+                "label": "上游档位回显",
+                "value": val
+            }));
+        } else if st_trace.is_some() {
+            out.push(json!({
+                "key": "upstream_service_tier",
+                "label": "上游档位回显",
+                "value": "未知"
+            }));
+        }
     }
     if row
         .get("long_context")
@@ -605,7 +671,6 @@ fn special_settings(row: &Value) -> Value {
     {
         out.push(json!({ "key": "context1m", "label": "1M 上下文" }));
     }
-    let error_details = parse_error_details(row.get("error_details"));
     if error_details.get("codex_degraded") == Some(&Value::Bool(true)) {
         let mut item = Map::new();
         item.insert("key".into(), json!("codex_degraded"));
@@ -1207,6 +1272,39 @@ pub fn to_usage_log_row(
     } else {
         Value::Null
     };
+    let service_tier_trace = error_details
+        .get("service_tier_trace")
+        .and_then(Value::as_object)
+        .map(|t| {
+            let outbound = t
+                .get("outbound")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            let upstream = row
+                .get("upstream_service_tier")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            let outbound_priority = outbound.is_some_and(|v| {
+                v.eq_ignore_ascii_case("priority") || v.eq_ignore_ascii_case("fast")
+            });
+            let upstream_fallback = outbound_priority
+                && upstream.is_some_and(|v| {
+                    v.eq_ignore_ascii_case("default") || v.eq_ignore_ascii_case("standard")
+                });
+            json!({
+                "policy": t.get("policy").cloned().unwrap_or(Value::Null),
+                "client": t.get("client").cloned().unwrap_or(Value::Null),
+                "outbound": t.get("outbound").cloned().unwrap_or(Value::Null),
+                "upstream": upstream.map(Value::from).unwrap_or(Value::Null),
+                "fallbackReason": t.get("fallback_reason").cloned().unwrap_or(Value::Null),
+                "upstreamFallback": upstream_fallback,
+                "upstreamUnknown": upstream.is_none(),
+            })
+        })
+        .unwrap_or(Value::Null);
+    o.insert("serviceTierTrace".into(), service_tier_trace);
     o.insert("codexDegradation".into(), codex_degradation);
     o.insert(
         "cooldown".into(),
@@ -1475,5 +1573,65 @@ mod tests {
         });
         let hydrated = to_usage_log_row(&row, &Names::default(), Vec::new(), &[], &[&attempt]);
         assert!(hydrated["cooldown"].is_null());
+    }
+
+    #[test]
+    fn to_usage_log_row_projects_service_tier_trace_and_upstream_fallback() {
+        let row = json!({
+            "id": "log_st_1",
+            "request_id": "req_st_1",
+            "created_at": "2027-01-01T10:00:00.000Z",
+            "status": 200,
+            "service_tier": "standard",
+            "upstream_service_tier": "default",
+            "error_details": json!({
+                "service_tier_trace": {
+                    "policy": "force_fast",
+                    "outbound": "priority"
+                }
+            }).to_string(),
+        });
+        let hydrated = to_usage_log_row(&row, &Names::default(), Vec::new(), &[], &[]);
+        assert_eq!(hydrated["serviceTierTrace"]["policy"], "force_fast");
+        assert!(hydrated["serviceTierTrace"]["client"].is_null());
+        assert_eq!(hydrated["serviceTierTrace"]["outbound"], "priority");
+        assert_eq!(hydrated["serviceTierTrace"]["upstream"], "default");
+        assert_eq!(hydrated["serviceTierTrace"]["upstreamFallback"], true);
+        assert_eq!(hydrated["serviceTierTrace"]["upstreamUnknown"], false);
+        let settings = hydrated["specialSettings"].as_array().unwrap();
+        assert!(
+            settings
+                .iter()
+                .any(|s| s["key"] == "pool_service_tier_policy")
+        );
+        assert!(settings.iter().any(
+            |s| s["key"] == "upstream_service_tier" && s["value"] == "default（上游回显回落）"
+        ));
+
+        let unknown_echo_row = json!({
+            "id": "log_st_2",
+            "request_id": "req_st_2",
+            "created_at": "2027-01-01T10:00:01.000Z",
+            "status": 200,
+            "service_tier": "fast",
+            "error_details": json!({
+                "service_tier_trace": {
+                    "policy": "force_fast",
+                    "client": "default",
+                    "outbound": "priority"
+                }
+            }).to_string(),
+        });
+        let hydrated2 =
+            to_usage_log_row(&unknown_echo_row, &Names::default(), Vec::new(), &[], &[]);
+        assert_eq!(hydrated2["serviceTierTrace"]["upstreamUnknown"], true);
+        assert_eq!(hydrated2["serviceTierTrace"]["upstreamFallback"], false);
+        assert!(
+            hydrated2["specialSettings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["key"] == "upstream_service_tier" && s["value"] == "未知")
+        );
     }
 }

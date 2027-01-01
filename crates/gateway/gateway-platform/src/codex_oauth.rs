@@ -527,6 +527,7 @@ impl CodexOAuthBuilder {
         ctx: &SlotContext,
         resolved_model: &str,
         service_tier: Option<&str>,
+        strip_service_tier: bool,
         target_scope: &str,
         force_compatible_tools: bool,
         responses_lite_header: bool,
@@ -575,7 +576,9 @@ impl CodexOAuthBuilder {
         let switched_or_purified = ctx.slot_switched || ctx.session_purified;
 
         obj.insert("model".to_owned(), Value::String(resolved_model.to_owned()));
-        if let Some(tier) = service_tier.map(str::trim).filter(|s| !s.is_empty()) {
+        if strip_service_tier {
+            obj.remove("service_tier");
+        } else if let Some(tier) = service_tier.map(str::trim).filter(|s| !s.is_empty()) {
             obj.insert("service_tier".to_owned(), Value::String(tier.to_owned()));
         } else if obj
             .get("service_tier")
@@ -791,7 +794,20 @@ impl CodexOAuthBuilder {
         }
 
         let (resolved_model, fast_tier) = resolve_codex_fast_alias(raw_model);
-        let service_tier = fast_tier.or_else(|| normalize_codex_service_tier(draft));
+        let (service_tier, strip_service_tier) = match ctx.service_tier_policy {
+            gateway_ir::PoolServiceTierPolicy::FollowClient => (
+                fast_tier.or_else(|| normalize_codex_service_tier(draft)),
+                false,
+            ),
+            gateway_ir::PoolServiceTierPolicy::ForceFast => {
+                if ctx.service_tier_priority_supported == Some(false) {
+                    (None, true)
+                } else {
+                    (Some("priority".to_owned()), false)
+                }
+            }
+            gateway_ir::PoolServiceTierPolicy::ForceStandard => (None, true),
+        };
 
         let target_scope = if !ctx.slot_id.is_empty() {
             ctx.slot_id.as_str()
@@ -816,6 +832,7 @@ impl CodexOAuthBuilder {
             ctx,
             &resolved_model,
             service_tier.as_deref(),
+            strip_service_tier,
             target_scope,
             force_compatible_tools,
             responses_lite,

@@ -3027,3 +3027,67 @@ fn openai_direct_sends_no_ciphertext_of_another_account() {
         assert!(!responses || !sent.contains(&summary), "{sent}");
     }
 }
+
+#[test]
+fn openai_api_direct_respects_pool_service_tier_policy_for_chat_and_responses() {
+    use gateway_ir::PoolServiceTierPolicy;
+
+    let make_draft = |model: &str, client_tier: Option<&str>| {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            model,
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "ping"));
+        if let Some(tier) = client_tier {
+            req.params.service_tier = Some(CompactString::new(tier));
+        }
+        req.after_parse();
+        AttemptDraft::from_shared(Arc::new(req))
+    };
+
+    for mode in [
+        OpenAiDirectWireMode::ChatCompletions,
+        OpenAiDirectWireMode::Responses,
+    ] {
+        let target = if mode == OpenAiDirectWireMode::ChatCompletions {
+            TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
+        } else {
+            TargetChannel::ApiDirect(WireProtocol::OpenAiResponses)
+        };
+
+        let mut fast_ctx = SlotContext::new(target, "ep-oai-1");
+        fast_ctx.service_tier_policy = PoolServiceTierPolicy::ForceFast;
+        let fast_out = OpenAiApiDirectBuilder::new(mode)
+            .fill(&make_draft("gpt-5.4", Some("flex")), &fast_ctx)
+            .unwrap();
+        let fast_body = serde_json::to_value(&fast_out.payload).unwrap();
+        assert_eq!(fast_body["model"], "gpt-5.4");
+        assert_eq!(fast_body["service_tier"], "priority");
+
+        let mut unsup_ctx = SlotContext::new(target, "ep-oai-1");
+        unsup_ctx.service_tier_policy = PoolServiceTierPolicy::ForceFast;
+        unsup_ctx.service_tier_priority_supported = Some(false);
+        let unsup_out = OpenAiApiDirectBuilder::new(mode)
+            .fill(&make_draft("gpt-5.4", Some("priority")), &unsup_ctx)
+            .unwrap();
+        let unsup_body = serde_json::to_value(&unsup_out.payload).unwrap();
+        assert!(unsup_body.get("service_tier").is_none());
+
+        let mut std_ctx = SlotContext::new(target, "ep-oai-1");
+        std_ctx.service_tier_policy = PoolServiceTierPolicy::ForceStandard;
+        let std_out = OpenAiApiDirectBuilder::new(mode)
+            .fill(&make_draft("gpt-5.4-fast", Some("priority")), &std_ctx)
+            .unwrap();
+        let std_body = serde_json::to_value(&std_out.payload).unwrap();
+        assert_eq!(std_body["model"], "gpt-5.4");
+        assert!(std_body.get("service_tier").is_none());
+
+        let follow_ctx = SlotContext::new(target, "ep-oai-1");
+        let follow_out = OpenAiApiDirectBuilder::new(mode)
+            .fill(&make_draft("gpt-5.4", Some("flex")), &follow_ctx)
+            .unwrap();
+        let follow_body = serde_json::to_value(&follow_out.payload).unwrap();
+        assert_eq!(follow_body["service_tier"], "flex");
+    }
+}

@@ -3417,6 +3417,9 @@ pub(super) async fn client_cancelled_499_retains_observed_usage_applies_persona_
             fast_mode: false,
             service_tier: Some("standard"),
             upstream_service_tier: Some("standard"),
+            service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+            outbound_service_tier: None,
+            service_tier_trace: None,
         }),
     );
     let (delta, staged) = pending.expect("499 with observed usage must emit billing delta");
@@ -3499,6 +3502,9 @@ pub(super) async fn client_cancelled_499_retains_observed_usage_applies_persona_
             fast_mode: false,
             service_tier: None,
             upstream_service_tier: None,
+            service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+            outbound_service_tier: None,
+            service_tier_trace: None,
         }),
     )
     .expect("unsplit cancellation with observed usage must emit billing delta");
@@ -3562,6 +3568,9 @@ pub(super) async fn client_cancelled_499_retains_observed_usage_applies_persona_
             fast_mode: false,
             service_tier: None,
             upstream_service_tier: None,
+            service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+            outbound_service_tier: None,
+            service_tier_trace: None,
         }),
     )
     .expect("Google cancellation with observed usage bills once");
@@ -3612,6 +3621,9 @@ pub(super) async fn client_cancelled_499_retains_observed_usage_applies_persona_
             fast_mode: false,
             service_tier: None,
             upstream_service_tier: None,
+            service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+            outbound_service_tier: None,
+            service_tier_trace: None,
         }),
     );
     assert!(
@@ -5535,6 +5547,9 @@ pub(super) async fn codex_billing_canonicalizes_openai_usage_account_and_fast_al
         fast_mode: false,
         service_tier: None,
         upstream_service_tier: None,
+        service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+        outbound_service_tier: None,
+        service_tier_trace: None,
     };
     let _ = enqueue_client_cancelled_usage_log(
         None,
@@ -5570,4 +5585,377 @@ pub(super) async fn codex_billing_canonicalizes_openai_usage_account_and_fast_al
     );
     assert_eq!(cancel_rows[0].service_tier.as_deref(), Some("fast"));
     assert!((cancel_rows[0].total_cost.unwrap_or(0.0) - 2.025).abs() < 1e-6);
+}
+
+pub(super) async fn pool_service_tier_policy_option_b_billing_cancel_and_trace_merge() {
+    use super::billing_and_logging::{
+        build_service_tier_trace, record_usage_and_billing_standalone,
+    };
+    use gateway_ir::PoolServiceTierPolicy;
+
+    let price_catalog = Arc::new(PriceCatalog::new());
+    let auth_store = Arc::new(CaptureBillingAuthStore::new());
+    let auth_store_dyn: Arc<dyn gateway_store::AuthStore> = auth_store.clone();
+    let log_sink = Arc::new(CaptureLogSink::new());
+    let log_sink_dyn: Arc<dyn LogSink> = log_sink.clone();
+
+    let usage = FlatUsage {
+        input_tokens: Some(100_000),
+        output_tokens: Some(10_000),
+        cache_read_input_tokens: Some(20_000),
+        ..Default::default()
+    };
+    let make_ctx = |req_id: &str| UnifiedRequestContext {
+        request_id: CompactString::new(req_id),
+        endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+        method: "POST".to_owned(),
+        path: "/v1/responses".to_owned(),
+        headers: HeaderMap::new(),
+        raw_body: Bytes::new(),
+        api_key: ApiKeyAuthRecord {
+            id: CompactString::const_new("key_tier_optb"),
+            status: CompactString::const_new("active"),
+            rate_multiplier: 1.5,
+            ..Default::default()
+        },
+        client_ip: None,
+        device_id: None,
+    };
+
+    // 1) force_fast sends priority, upstream echoes default -> Option B bills standard
+    let trace_opt_b = build_service_tier_trace(
+        PoolServiceTierPolicy::ForceFast,
+        "gpt-5.5",
+        None,
+        Some("priority"),
+        None,
+    );
+    let mut diag_with_ctx = AttemptDiagnostics::default();
+    diag_with_ctx
+        .error_details
+        .insert("context_limit_observe".into(), json!({"observed": 123}));
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store_dyn,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &make_ctx("req_ff_echo_default"),
+        None,
+        "gpt-5.5",
+        "gpt-5.5",
+        "vm-01",
+        "acct-1",
+        TargetChannel::CodexOAuth,
+        &usage,
+        &ExtraBillingUsage::default(),
+        true,
+        None,
+        true,
+        None,
+        150,
+        None,
+        UnifiedUsageLogMeta {
+            diagnostics: diag_with_ctx,
+            upstream_service_tier: Some("default".to_owned()),
+            service_tier_policy: PoolServiceTierPolicy::ForceFast,
+            outbound_service_tier: Some("priority".to_owned()),
+            service_tier_trace: trace_opt_b,
+            ..UnifiedUsageLogMeta::default()
+        },
+    )
+    .await;
+
+    // 2) force_fast sends priority, no upstream echo -> bills fast (priority)
+    let trace_no_echo = build_service_tier_trace(
+        PoolServiceTierPolicy::ForceFast,
+        "gpt-5.5",
+        Some("default"),
+        Some("priority"),
+        None,
+    );
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store_dyn,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &make_ctx("req_ff_no_echo"),
+        None,
+        "gpt-5.5",
+        "gpt-5.5",
+        "vm-01",
+        "acct-1",
+        TargetChannel::CodexOAuth,
+        &usage,
+        &ExtraBillingUsage::default(),
+        true,
+        None,
+        true,
+        None,
+        150,
+        None,
+        UnifiedUsageLogMeta {
+            upstream_service_tier: None,
+            service_tier_policy: PoolServiceTierPolicy::ForceFast,
+            outbound_service_tier: Some("priority".to_owned()),
+            service_tier_trace: trace_no_echo,
+            ..UnifiedUsageLogMeta::default()
+        },
+    )
+    .await;
+
+    // 3) force_fast + client -fast alias + upstream echoes default -> bills fast (unchanged)
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store_dyn,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &make_ctx("req_ff_alias_echo_default"),
+        None,
+        "gpt-5.5-fast",
+        "gpt-5.5",
+        "vm-01",
+        "acct-1",
+        TargetChannel::CodexOAuth,
+        &usage,
+        &ExtraBillingUsage::default(),
+        true,
+        None,
+        true,
+        None,
+        150,
+        None,
+        UnifiedUsageLogMeta {
+            upstream_service_tier: Some("default".to_owned()),
+            service_tier_policy: PoolServiceTierPolicy::ForceFast,
+            outbound_service_tier: Some("priority".to_owned()),
+            service_tier_trace: build_service_tier_trace(
+                PoolServiceTierPolicy::ForceFast,
+                "gpt-5.5-fast",
+                None,
+                Some("priority"),
+                None,
+            ),
+            ..UnifiedUsageLogMeta::default()
+        },
+    )
+    .await;
+
+    // 4) force_standard + client -fast alias -> MUST bill standard (plugs pricing.rs fallback too)
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store_dyn,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &make_ctx("req_fs_alias"),
+        None,
+        "gpt-5.5-fast",
+        "gpt-5.5",
+        "vm-01",
+        "acct-1",
+        TargetChannel::CodexOAuth,
+        &usage,
+        &ExtraBillingUsage::default(),
+        false,
+        None,
+        false,
+        Some("priority"),
+        120,
+        None,
+        UnifiedUsageLogMeta {
+            upstream_service_tier: None,
+            service_tier_policy: PoolServiceTierPolicy::ForceStandard,
+            outbound_service_tier: None,
+            service_tier_trace: build_service_tier_trace(
+                PoolServiceTierPolicy::ForceStandard,
+                "gpt-5.5-fast",
+                Some("priority"),
+                None,
+                None,
+            ),
+            ..UnifiedUsageLogMeta::default()
+        },
+    )
+    .await;
+
+    // 5) follow_client with no client tier -> MUST NOT bloat error_details with service_tier_trace
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store_dyn,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &make_ctx("req_follow_plain"),
+        None,
+        "gpt-5.5",
+        "gpt-5.5",
+        "vm-01",
+        "acct-1",
+        TargetChannel::CodexOAuth,
+        &usage,
+        &ExtraBillingUsage::default(),
+        false,
+        None,
+        false,
+        None,
+        100,
+        None,
+        UnifiedUsageLogMeta {
+            service_tier_policy: PoolServiceTierPolicy::FollowClient,
+            outbound_service_tier: None,
+            service_tier_trace: build_service_tier_trace(
+                PoolServiceTierPolicy::FollowClient,
+                "gpt-5.5",
+                None,
+                None,
+                None,
+            ),
+            ..UnifiedUsageLogMeta::default()
+        },
+    )
+    .await;
+
+    let rows = log_sink.take_usage_rows();
+    let deltas = auth_store.take_deltas();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(deltas.len(), 5);
+    for (row, delta) in rows.iter().zip(deltas.iter()) {
+        assert!(
+            (delta.cost_usd - row.actual_cost.unwrap_or(0.0)).abs() < 1e-12,
+            "BillingDelta must match UsageLogRow actual_cost"
+        );
+    }
+
+    assert_eq!(rows[0].service_tier.as_deref(), Some("standard"));
+    assert_eq!(rows[0].upstream_service_tier.as_deref(), Some("default"));
+    assert!((rows[0].total_cost.unwrap_or(0.0) - 0.81).abs() < 1e-6);
+    let err0: Value = serde_json::from_str(rows[0].error_details.as_deref().unwrap()).unwrap();
+    assert_eq!(err0["context_limit_observe"]["observed"], 123);
+    assert_eq!(err0["service_tier_trace"]["policy"], "force_fast");
+    assert_eq!(err0["service_tier_trace"]["outbound"], "priority");
+
+    assert_eq!(rows[1].service_tier.as_deref(), Some("fast"));
+    assert!((rows[1].total_cost.unwrap_or(0.0) - 2.025).abs() < 1e-6);
+
+    assert_eq!(rows[2].service_tier.as_deref(), Some("fast"));
+    assert!((rows[2].total_cost.unwrap_or(0.0) - 2.025).abs() < 1e-6);
+
+    assert_eq!(rows[3].service_tier.as_deref(), Some("standard"));
+    assert!((rows[3].total_cost.unwrap_or(0.0) - 0.81).abs() < 1e-6);
+    let err3: Value = serde_json::from_str(rows[3].error_details.as_deref().unwrap()).unwrap();
+    assert_eq!(err3["service_tier_trace"]["policy"], "force_standard");
+    assert_eq!(err3["service_tier_trace"]["outbound"], "standard");
+
+    assert_eq!(rows[4].service_tier.as_deref(), Some("standard"));
+    assert!(
+        rows[4].error_details.is_none(),
+        "plain follow_client request must not write service_tier_trace"
+    );
+
+    // 6) Cancel billing under force_standard (-fast alias) and force_fast (no echo vs default echo)
+    let cancel_cases = [
+        (
+            "req_cancel_fs",
+            "gpt-5.5-fast",
+            PoolServiceTierPolicy::ForceStandard,
+            None,
+            None,
+            "standard",
+            0.81,
+        ),
+        (
+            "req_cancel_ff_no_echo",
+            "gpt-5.5",
+            PoolServiceTierPolicy::ForceFast,
+            Some("priority"),
+            None,
+            "fast",
+            2.025,
+        ),
+        (
+            "req_cancel_ff_echo_default",
+            "gpt-5.5",
+            PoolServiceTierPolicy::ForceFast,
+            Some("priority"),
+            Some("default"),
+            "standard",
+            0.81,
+        ),
+    ];
+    for (req_id, req_model, policy, out_tier, up_tier, expect_tier, expect_cost) in cancel_cases {
+        let trace = build_service_tier_trace(policy, req_model, None, out_tier, None);
+        let cancel_ctx = make_ctx(req_id);
+        let (delta, staged) = enqueue_client_cancelled_usage_log(
+            None,
+            &log_sink_dyn,
+            None,
+            &cancel_ctx,
+            req_model,
+            Some("gpt-5.5"),
+            true,
+            ResolvedRequestLog::default(),
+            Instant::now(),
+            Some("vm-01"),
+            Some("acct-1"),
+            Some("openai:acct-1"),
+            Some("codex-uds"),
+            1,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(CancelledUsageBilling {
+                auth_store: &auth_store_dyn,
+                price_catalog: &price_catalog,
+                inbound_json: None,
+                target_channel: TargetChannel::CodexOAuth,
+                observed_usage: Some(&usage),
+                extra_billing: None,
+                persona_hide: None,
+                cache_ttl: None,
+                fast_mode: out_tier == Some("priority"),
+                service_tier: up_tier.or(out_tier),
+                upstream_service_tier: up_tier,
+                service_tier_policy: policy,
+                outbound_service_tier: out_tier,
+                service_tier_trace: trace.as_ref(),
+            }),
+        )
+        .expect("cancelled usage delta");
+        auth_store_dyn
+            .record_billing_delta_with_stage(delta.clone(), staged)
+            .await
+            .unwrap();
+        let rows = log_sink.take_usage_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].service_tier.as_deref(),
+            Some(expect_tier),
+            "{req_id}"
+        );
+        assert!(
+            (rows[0].total_cost.unwrap_or(0.0) - expect_cost).abs() < 1e-6,
+            "{req_id}: {:?}",
+            rows[0].total_cost
+        );
+        assert!(
+            (delta.cost_usd - rows[0].actual_cost.unwrap_or(0.0)).abs() < 1e-12,
+            "{req_id}: cancel delta must match row actual_cost"
+        );
+        assert!(
+            rows[0]
+                .error_details
+                .as_deref()
+                .unwrap_or("")
+                .contains("service_tier_trace")
+        );
+    }
 }

@@ -7534,3 +7534,480 @@ async fn unknown_file_ids_still_reach_api_endpoints() {
         seen[0]
     );
 }
+
+#[tokio::test]
+async fn pool_service_tier_policy_e2e_stream_nonstream_ws_cross_pool_and_fallbacks() {
+    use scheduler_core::{EngineOptions, SchedulerEngine};
+    use scheduler_proto::{BootstrapRequest, ConfigSnapshot, Role};
+
+    struct AllowLicense;
+    impl gateway_risk::CragLicenseVerifier for AllowLicense {
+        fn check_slot(
+            &self,
+            _: &std::path::Path,
+            _: &gateway_store::VmRuntimeRecord,
+            _: i64,
+        ) -> gateway_risk::CragLicenseVerdict {
+            gateway_risk::CragLicenseVerdict::Allowed
+        }
+    }
+
+    struct PolicyAuthStore {
+        gpt_policy: Option<Value>,
+    }
+    #[async_trait::async_trait]
+    impl gateway_store::AuthStore for PolicyAuthStore {
+        async fn authenticate_api_key(
+            &self,
+            _: &str,
+        ) -> Result<Option<ApiKeyAuthRecord>, gateway_store::StoreError> {
+            Ok(None)
+        }
+        async fn acquire_concurrency(
+            &self,
+            key_id: &str,
+            _: u32,
+        ) -> Result<gateway_store::ConcurrencyPermit, gateway_store::StoreError> {
+            Ok(gateway_store::ConcurrencyPermit::new(
+                key_id, "slot-1", None,
+            ))
+        }
+        async fn record_billing_delta(
+            &self,
+            _: gateway_store::BillingDelta,
+        ) -> Result<(), gateway_store::StoreError> {
+            Ok(())
+        }
+        async fn read_setting_json(
+            &self,
+            key: &str,
+        ) -> Result<Option<Value>, gateway_store::StoreError> {
+            if key == "gpt_model_policy" {
+                return Ok(self.gpt_policy.clone());
+            }
+            Ok(None)
+        }
+    }
+
+    let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let seen_a = Arc::clone(&seen);
+    let fail_a = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_a_srv = Arc::clone(&fail_a);
+    let reject_st_a = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reject_st_a_srv = Arc::clone(&reject_st_a);
+
+    let (base_a, srv_a) = spawn_qa_mock_server(move |req| {
+        let seen = Arc::clone(&seen_a);
+        let fail_a = Arc::clone(&fail_a_srv);
+        let reject_st_a = Arc::clone(&reject_st_a_srv);
+        async move {
+            use http_body_util::BodyExt;
+            let raw = req.into_body().collect().await.unwrap().to_bytes();
+            let parsed: Value = serde_json::from_slice(&raw).unwrap();
+            let is_stream = parsed.get("stream").and_then(Value::as_bool).unwrap_or(false);
+            seen.lock().unwrap().push(("ep-a".to_owned(), parsed.clone()));
+            if fail_a.load(std::sync::atomic::Ordering::SeqCst) {
+                return http::Response::builder()
+                    .status(503)
+                    .header("content-type", "application/json")
+                    .body(http_body_util::Full::new(Bytes::from_static(
+                        br#"{"error":{"type":"server_error","message":"temporarily unavailable"}}"#,
+                    )))
+                    .unwrap();
+            }
+            if reject_st_a.load(std::sync::atomic::Ordering::SeqCst)
+                && parsed.get("service_tier").is_some()
+            {
+                return http::Response::builder()
+                    .status(400)
+                    .header("content-type", "application/json")
+                    .body(http_body_util::Full::new(Bytes::from_static(
+                        br#"{"error":{"type":"invalid_request_error","message":"Unsupported parameter: 'service_tier' value 'priority'"}}"#,
+                    )))
+                    .unwrap();
+            }
+            if is_stream {
+                let sse = concat!(
+                    "event: response.created\n",
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_a\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "event: response.output_text.delta\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok-a\"}\n\n",
+                    "event: response.completed\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_a\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n",
+                );
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(http_body_util::Full::new(Bytes::from_static(sse.as_bytes())))
+                    .unwrap()
+            } else {
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(http_body_util::Full::new(Bytes::from_static(
+                        br#"{"id":"resp_a_ns","object":"response","status":"completed","model":"gpt-5.4","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok-a"}]}],"usage":{"input_tokens":10,"output_tokens":5}}"#,
+                    )))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
+
+    let seen_b = Arc::clone(&seen);
+    let (base_b, srv_b) = spawn_qa_mock_server(move |req| {
+        let seen = Arc::clone(&seen_b);
+        async move {
+            use http_body_util::BodyExt;
+            let raw = req.into_body().collect().await.unwrap().to_bytes();
+            let parsed: Value = serde_json::from_slice(&raw).unwrap();
+            let is_stream = parsed.get("stream").and_then(Value::as_bool).unwrap_or(false);
+            seen.lock().unwrap().push(("ep-b".to_owned(), parsed));
+            if is_stream {
+                let sse = concat!(
+                    "event: response.created\n",
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_b\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "event: response.completed\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_b\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n",
+                );
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(http_body_util::Full::new(Bytes::from_static(sse.as_bytes())))
+                    .unwrap()
+            } else {
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(http_body_util::Full::new(Bytes::from_static(
+                        br#"{"id":"resp_b_ns","object":"response","status":"completed","model":"gpt-5.4","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok-b"}]}],"usage":{"input_tokens":10,"output_tokens":5}}"#,
+                    )))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
+
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
+    let snapshot: ConfigSnapshot = serde_json::from_value(json!({
+        "config_version": 1,
+        "nodes": [
+            {
+                "node_key": "api_endpoint:ep-a", "node_type": "api_endpoint", "node_id": "ep-a",
+                "provider": "openai", "protocol": "openai_responses", "weight_tier_mode": "manual",
+                "weight_tier": 1, "sub_weight": 10, "capacity": {"max_concurrency": 4}, "enabled": true
+            },
+            {
+                "node_key": "api_endpoint:ep-b", "node_type": "api_endpoint", "node_id": "ep-b",
+                "provider": "openai", "protocol": "openai_responses", "weight_tier_mode": "manual",
+                "weight_tier": 1, "sub_weight": 10, "capacity": {"max_concurrency": 4}, "enabled": true
+            }
+        ],
+        "pools": [
+            {
+                "id": "pool-fast", "slug": "pool-fast", "name": "Fast Pool",
+                "provider_scope": "openai", "service_tier_policy": "force_fast",
+                "fallback_pool_id": "pool-std", "queue_wait_ms": 1000,
+                "session_overflow_policy": "spill_immediately",
+                "members": [{
+                    "node_key": "api_endpoint:ep-a", "node_type": "api_endpoint", "node_id": "ep-a",
+                    "enabled": true, "member_role": "active", "member_order": 1
+                }]
+            },
+            {
+                "id": "pool-std", "slug": "pool-std", "name": "Standard Pool",
+                "provider_scope": "openai", "service_tier_policy": "force_standard",
+                "queue_wait_ms": 1000, "session_overflow_policy": "spill_immediately",
+                "members": [{
+                    "node_key": "api_endpoint:ep-b", "node_type": "api_endpoint", "node_id": "ep-b",
+                    "enabled": true, "member_role": "active", "member_order": 1
+                }]
+            }
+        ]
+    }))
+    .unwrap();
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "ep-service-tier".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snapshot,
+        ..Default::default()
+    });
+
+    let fleet = Arc::new(QaTestFleetStore {
+        routing: json!({}),
+        endpoints: vec![
+            make_qa_endpoint("ep-a", &base_a, "openai_responses", true),
+            make_qa_endpoint("ep-b", &base_b, "openai_responses", true),
+        ],
+    });
+    let log_sink = Arc::new(CaptureLogSink::new());
+    let auth_store = Arc::new(PolicyAuthStore {
+        gpt_policy: Some(json!({
+            "models": {
+                "gpt-5.4": { "catalog": { "service_tiers": [{ "id": "priority" }] } },
+                "gpt-5-mini": { "catalog": { "service_tiers": [{ "id": "default" }] } }
+            }
+        })),
+    });
+    let runner = FailoverRunner::new(
+        engine,
+        auth_store,
+        fleet.clone(),
+        log_sink.clone(),
+        Arc::new(QaAllowAllGate),
+        Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet,
+            Arc::new(AllowLicense),
+        )),
+        Arc::new(crate::api_direct::ApiDirectClient::new(
+            Duration::from_secs(5),
+        )),
+    );
+
+    let key_fast = ApiKeyAuthRecord {
+        id: "ak-fast".into(),
+        status: "active".into(),
+        default_pool_id: Some("pool-fast".into()),
+        allowed_pool_ids: vec!["pool-fast".into(), "pool-std".into()],
+        ..Default::default()
+    };
+    let key_std = ApiKeyAuthRecord {
+        id: "ak-std".into(),
+        status: "active".into(),
+        default_pool_id: Some("pool-std".into()),
+        allowed_pool_ids: vec!["pool-std".into()],
+        ..Default::default()
+    };
+
+    let drain_out = |out: UnifiedExecutionOutcome| async move {
+        match out {
+            UnifiedExecutionOutcome::Immediate(r) => assert_eq!(r.status.as_u16(), 200),
+            UnifiedExecutionOutcome::Stream(mut s) => {
+                assert_eq!(s.status.as_u16(), 200);
+                while s.body_rx.recv().await.is_some() {}
+            }
+        }
+    };
+
+    // 1) force_fast: HTTP non-stream, HTTP stream, and WS response.create all send priority
+    for (req_id, kind, method, raw_body) in [
+        (
+            "st-ff-ns",
+            InboundEndpointKind::OpenAiResponsesHttp,
+            "POST",
+            json!({"model":"gpt-5.4","stream":false,"input":"hello"}),
+        ),
+        (
+            "st-ff-sse",
+            InboundEndpointKind::OpenAiResponsesHttp,
+            "POST",
+            json!({"model":"gpt-5.4","stream":true,"input":"hello"}),
+        ),
+        (
+            "st-ff-ws",
+            InboundEndpointKind::OpenAiResponsesWs,
+            "WS",
+            json!({"type":"response.create","model":"gpt-5.4","input":"hello"}),
+        ),
+    ] {
+        let out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: req_id.into(),
+                endpoint_kind: kind,
+                method: method.to_owned(),
+                path: "/v1/responses".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(raw_body.to_string()),
+                api_key: key_fast.clone(),
+                client_ip: None,
+                device_id: None,
+            })
+            .await
+            .unwrap();
+        drain_out(out).await;
+    }
+    {
+        let cap = seen.lock().unwrap();
+        assert_eq!(cap.len(), 3);
+        for (ep, body) in cap.iter() {
+            assert_eq!(ep, "ep-a");
+            assert_eq!(body["service_tier"], "priority");
+        }
+    }
+    seen.lock().unwrap().clear();
+
+    // 2) force_standard: strips -fast and priority on HTTP non-stream, stream, and WS
+    for (req_id, kind, method, raw_body) in [
+        (
+            "st-fs-ns",
+            InboundEndpointKind::OpenAiResponsesHttp,
+            "POST",
+            json!({"model":"gpt-5.4-fast","stream":false,"service_tier":"priority","input":"hello"}),
+        ),
+        (
+            "st-fs-ws",
+            InboundEndpointKind::OpenAiResponsesWs,
+            "WS",
+            json!({"type":"response.create","model":"gpt-5.4-fast","service_tier":"priority","input":"hello"}),
+        ),
+    ] {
+        let out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: req_id.into(),
+                endpoint_kind: kind,
+                method: method.to_owned(),
+                path: "/v1/responses".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(raw_body.to_string()),
+                api_key: key_std.clone(),
+                client_ip: None,
+                device_id: None,
+            })
+            .await
+            .unwrap();
+        drain_out(out).await;
+    }
+    {
+        let cap = seen.lock().unwrap();
+        assert_eq!(cap.len(), 2);
+        for (ep, body) in cap.iter() {
+            assert_eq!(ep, "ep-b");
+            assert_eq!(body["model"], "gpt-5.4");
+            assert!(body.get("service_tier").is_none());
+        }
+    }
+    seen.lock().unwrap().clear();
+    let _ = log_sink.take_usage_rows();
+
+    // 3) Model unsupported in gpt_model_policy -> falls back to standard with model_unsupported
+    let out_unsup_model = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: "st-unsup-model".into(),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                json!({"model":"gpt-5-mini","stream":false,"input":"hello"}).to_string(),
+            ),
+            api_key: key_fast.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    drain_out(out_unsup_model).await;
+    {
+        let cap = seen.lock().unwrap();
+        assert_eq!(cap.len(), 1);
+        assert!(cap[0].1.get("service_tier").is_none());
+    }
+    let rows_model = log_sink.take_usage_rows();
+    assert_eq!(rows_model.len(), 1);
+    let det_model: Value =
+        serde_json::from_str(rows_model[0].error_details.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        det_model["service_tier_trace"]["fallback_reason"],
+        "model_unsupported"
+    );
+    seen.lock().unwrap().clear();
+
+    // 4) Cross-pool failover: pool-fast (503) -> pool-std (200) must NOT carry priority to pool-std
+    fail_a.store(true, std::sync::atomic::Ordering::SeqCst);
+    let out_xpool = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: "st-cross-pool".into(),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                json!({"model":"gpt-5.4","stream":false,"input":"hello"}).to_string(),
+            ),
+            api_key: key_fast.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    drain_out(out_xpool).await;
+    fail_a.store(false, std::sync::atomic::Ordering::SeqCst);
+    {
+        let cap = seen.lock().unwrap();
+        assert_eq!(cap.len(), 2);
+        assert_eq!(cap[0].0, "ep-a");
+        assert_eq!(cap[0].1["service_tier"], "priority");
+        assert_eq!(cap[1].0, "ep-b");
+        assert!(cap[1].1.get("service_tier").is_none());
+    }
+    let rows_xpool = log_sink.take_usage_rows();
+    assert_eq!(rows_xpool.len(), 1);
+    let det_xpool: Value =
+        serde_json::from_str(rows_xpool[0].error_details.as_deref().unwrap()).unwrap();
+    assert_eq!(det_xpool["service_tier_trace"]["policy"], "force_standard");
+    assert_eq!(det_xpool["service_tier_trace"]["outbound"], "standard");
+    seen.lock().unwrap().clear();
+
+    // 5) Endpoint 400 rejects service_tier=priority -> immediate retry on standard + cached unfit
+    reject_st_a.store(true, std::sync::atomic::Ordering::SeqCst);
+    let out_ep_fb = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: "st-ep-fallback".into(),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                json!({"model":"gpt-5.4","stream":false,"input":"hello"}).to_string(),
+            ),
+            api_key: key_fast.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    drain_out(out_ep_fb).await;
+    {
+        let cap = seen.lock().unwrap();
+        assert_eq!(cap.len(), 2);
+        assert_eq!(cap[0].1["service_tier"], "priority");
+        assert!(cap[1].1.get("service_tier").is_none());
+    }
+    let rows_ep = log_sink.take_usage_rows();
+    assert_eq!(rows_ep.len(), 1);
+    let det_ep: Value = serde_json::from_str(rows_ep[0].error_details.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        det_ep["service_tier_trace"]["fallback_reason"],
+        "endpoint_unsupported"
+    );
+    seen.lock().unwrap().clear();
+
+    // Second request to same endpoint hits unfit cache and skips sending priority
+    let out_ep_cached = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: "st-ep-cached".into(),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                json!({"model":"gpt-5.4","stream":false,"input":"hello"}).to_string(),
+            ),
+            api_key: key_fast,
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    drain_out(out_ep_cached).await;
+    {
+        let cap = seen.lock().unwrap();
+        assert_eq!(cap.len(), 1);
+        assert!(cap[0].1.get("service_tier").is_none());
+    }
+
+    srv_a.abort();
+    srv_b.abort();
+}

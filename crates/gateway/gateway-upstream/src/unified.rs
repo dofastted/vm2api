@@ -1056,6 +1056,7 @@ impl FailoverRunner {
         let mut sched_model = sched_model_owned.as_ref();
         let mut shared_flat_opt: Option<Arc<NormalizedFlatRequest>> = None;
         let mut shared_flat_direction: Option<&'static str> = None;
+        let mut cached_gpt_model_policy: Option<Option<Value>> = None;
         // The response side of `claude-translation`, set when the rewritten request promised
         // a bilingual transcript: the stream task and the non-streaming finaliser append each
         // block's Chinese segment through it.
@@ -1956,6 +1957,22 @@ impl FailoverRunner {
                 }
                 return Ok(previous_response_not_found(inbound_proto));
             }
+            let gpt_model_policy_ref = if acquired.prompt_policy.service_tier_policy
+                == scheduler_proto::ServiceTierPolicy::ForceFast
+            {
+                if cached_gpt_model_policy.is_none() {
+                    cached_gpt_model_policy = Some(
+                        self.auth_store()
+                            .read_setting_json("gpt_model_policy")
+                            .await
+                            .ok()
+                            .flatten(),
+                    );
+                }
+                cached_gpt_model_policy.as_ref().and_then(Option::as_ref)
+            } else {
+                None
+            };
             let attempt_prep::AssembledAttemptSlotContext {
                 sticky_switched,
                 session_purified,
@@ -1984,6 +2001,7 @@ impl FailoverRunner {
                 ),
                 codex_mapped_model: &codex_mapped_model,
                 ciphertext_scope: &ciphertext_scope,
+                gpt_model_policy: gpt_model_policy_ref,
             });
             if let Some(model) = jev_downgrade.get().and_then(|d| d.model.as_ref()) {
                 slot_ctx.model_override = Some(model.to_string());
@@ -2194,6 +2212,7 @@ impl FailoverRunner {
             // `ApiEndpoint` multi-subkey rotation on retryable errors!
             let mut codex_schema_retried = false;
             let mut codex_enc_retried = false;
+            let mut service_tier_fallback_retried = false;
             let mut codex_401_refreshed = false;
             let mut siwc_401_refreshed = false;
             let mut siwc_refresh_rejected = false;
@@ -3441,6 +3460,9 @@ impl FailoverRunner {
                 let attempt_persona_hide = attempt_meta.persona_hide;
                 let attempt_persona_mask = attempt_meta.persona_mask;
                 let attempt_codex_interrupt_transport = attempt_meta.codex_interrupt_transport;
+                let attempt_service_tier_policy = attempt_meta.service_tier_policy;
+                let attempt_outbound_service_tier = attempt_meta.outbound_service_tier;
+                let attempt_service_tier_trace = attempt_meta.service_tier_trace;
                 macro_rules! gemini_429_stop_loss_ctx {
                     ($outbound_cap:expr) => {
                         Gemini429StopLossLogCtx {
@@ -3523,6 +3545,9 @@ impl FailoverRunner {
                 cancel_state.persona_hide = attempt_persona_hide.clone();
                 cancel_state.cache_ttl = attempt_meta.effective_cache_ttl;
                 cancel_state.fast_mode = false;
+                cancel_state.service_tier_policy = attempt_service_tier_policy;
+                cancel_state.outbound_service_tier = attempt_outbound_service_tier.clone();
+                cancel_state.service_tier_trace = attempt_service_tier_trace.clone();
 
                 // #4496: WebSocket turns report the account windows in-stream
                 // (`codex.rate_limits`), not in per-turn response headers. Observe the body for
@@ -4029,6 +4054,49 @@ impl FailoverRunner {
                             marked_invalid = marked,
                             "anthropic advisor tool result unprocessable; retrying once on same slot with advisor history stripped"
                         );
+                        continue;
+                    }
+
+                    if matches!(
+                        target_channel,
+                        TargetChannel::CodexOAuth
+                            | TargetChannel::Siwc
+                            | TargetChannel::ApiDirect(
+                                WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
+                            )
+                    ) && attempt_service_tier_policy
+                        == gateway_ir::PoolServiceTierPolicy::ForceFast
+                        && attempt_outbound_service_tier.as_deref() == Some("priority")
+                        && !service_tier_fallback_retried
+                        && attempt_prep::is_unsupported_service_tier_400(up_status, &err_text)
+                    {
+                        service_tier_fallback_retried = true;
+                        let scope = if !slot_ctx.slot_id.is_empty() {
+                            slot_ctx.slot_id.as_str()
+                        } else if target_channel.is_api_direct() {
+                            "openai_api_direct"
+                        } else {
+                            "codex_vm"
+                        };
+                        let base_model = gateway_platform::codex_oauth::resolve_codex_fast_alias(
+                            &upstream_model,
+                        )
+                        .0;
+                        self.unfit_cache().mark_unfit(
+                            gateway_platform::UnfitFeatureKey::UnsupportedField {
+                                target_scope: CompactString::new(scope),
+                                model: CompactString::new(base_model),
+                                field_name: CompactString::const_new("service_tier:priority"),
+                            },
+                        );
+                        slot_ctx.service_tier_priority_supported = Some(false);
+                        slot_ctx.service_tier_fallback_reason = Some(CompactString::const_new(
+                            if target_channel.is_api_direct() {
+                                "endpoint_unsupported"
+                            } else {
+                                "account_unsupported"
+                            },
+                        ));
                         continue;
                     }
 
@@ -5000,11 +5068,24 @@ impl FailoverRunner {
                 let effective_cache_ttl = attempt_meta
                     .effective_cache_ttl
                     .or_else(|| Some(resolve_proto_cache_ttl(&draft, &routing_snap.raw)));
-                let effective_fast_mode =
+                let effective_fast_mode = if matches!(
+                    target_channel,
+                    TargetChannel::CodexOAuth
+                        | TargetChannel::Siwc
+                        | TargetChannel::ApiDirect(
+                            WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
+                        )
+                ) {
+                    attempt_outbound_service_tier.as_deref().is_some_and(|st| {
+                        let lower = st.trim().to_ascii_lowercase();
+                        lower == "priority" || lower == "fast"
+                    })
+                } else {
                     draft.params().service_tier.as_deref().is_some_and(|st| {
                         let lower = st.trim().to_ascii_lowercase();
                         lower == "priority" || lower == "fast"
-                    });
+                    })
+                };
                 cancel_state.cache_ttl = effective_cache_ttl;
                 cancel_state.fast_mode = effective_fast_mode;
                 cancel_state.persona_hide = attempt_persona_hide.clone();
@@ -5493,6 +5574,10 @@ impl FailoverRunner {
                                             .as_deref(),
                                         effective_cache_ttl,
                                         effective_fast_mode,
+                                        service_tier_policy: attempt_service_tier_policy,
+                                        outbound_service_tier: attempt_outbound_service_tier
+                                            .clone(),
+                                        service_tier_trace: attempt_service_tier_trace.clone(),
                                         jev_state: &jev_state,
                                         intercept: &attempt_intercept,
                                         started_at,
@@ -6064,6 +6149,13 @@ impl FailoverRunner {
                                                             .as_ref(),
                                                         effective_cache_ttl,
                                                         effective_fast_mode,
+                                                        service_tier_policy:
+                                                            attempt_service_tier_policy,
+                                                        outbound_service_tier:
+                                                            attempt_outbound_service_tier
+                                                                .as_deref(),
+                                                        service_tier_trace:
+                                                            attempt_service_tier_trace.as_ref(),
                                                     },
                                                     &mut telemetry,
                                                     &mut diagnostics,
@@ -6192,6 +6284,10 @@ impl FailoverRunner {
                                             attempt_persona_hide: attempt_persona_hide.as_ref(),
                                             effective_cache_ttl,
                                             effective_fast_mode,
+                                            service_tier_policy: attempt_service_tier_policy,
+                                            outbound_service_tier: attempt_outbound_service_tier
+                                                .as_deref(),
+                                            service_tier_trace: attempt_service_tier_trace.as_ref(),
                                         },
                                         &mut telemetry,
                                         &mut diagnostics,
@@ -6647,6 +6743,9 @@ impl FailoverRunner {
                                 slot_id_str,
                                 outbound_epoch_str,
                                 req_service_tier_clone,
+                                service_tier_policy: attempt_service_tier_policy,
+                                outbound_service_tier: attempt_outbound_service_tier.clone(),
+                                service_tier_trace: attempt_service_tier_trace.clone(),
                                 raw_outbound_capture,
                                 resp_headers_for_debug,
                                 auth_store,
@@ -7431,6 +7530,9 @@ impl FailoverRunner {
                             outbound_epoch_str,
                             initial_upstream_service_tier,
                             req_service_tier_conv,
+                            service_tier_policy: attempt_service_tier_policy,
+                            outbound_service_tier: attempt_outbound_service_tier.clone(),
+                            service_tier_trace: attempt_service_tier_trace.clone(),
                             stream_session_id_for_cont,
                             stream_continuation_binding,
                             stream_has_trailing_tool_results,

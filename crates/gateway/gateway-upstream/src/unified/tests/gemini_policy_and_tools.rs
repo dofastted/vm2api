@@ -1802,6 +1802,7 @@ pub(super) fn populate_acp_extra_fields_and_gemini_zero_inject_builder_parity() 
             client_system_policy: None,
             prompt_mask_mode: PromptMaskMode::Inherit,
             thinking_signature_replace_mode: Default::default(),
+            service_tier_policy: Default::default(),
             source: PromptPolicySource::Pool,
         },
     );
@@ -2219,6 +2220,7 @@ pub(super) fn gemini_strict_pure_and_waf_cannot_be_bypassed_by_spoofed_caller_js
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::Inherit,
         thinking_signature_replace_mode: Default::default(),
+        service_tier_policy: Default::default(),
         source: PromptPolicySource::ProviderExempt,
     };
     let slot_ctx = SlotContext {
@@ -2372,6 +2374,7 @@ pub(super) fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::Inherit,
         thinking_signature_replace_mode: Default::default(),
+        service_tier_policy: Default::default(),
         source: PromptPolicySource::ProviderExempt,
     };
     let slot_ctx = SlotContext {
@@ -2960,6 +2963,7 @@ pub(super) fn gemini_pool_override_and_append_stay_in_system_and_never_leak_call
             client_system_policy: Some(merge_policy),
             prompt_mask_mode: PromptMaskMode::Inherit,
             thinking_signature_replace_mode: Default::default(),
+            service_tier_policy: Default::default(),
             source: PromptPolicySource::Pool,
         };
 

@@ -394,6 +394,25 @@ pub enum ThinkingSignatureReplaceMode {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ServiceTierPolicy {
+    #[default]
+    FollowClient,
+    ForceFast,
+    ForceStandard,
+}
+
+impl ServiceTierPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FollowClient => "follow_client",
+            Self::ForceFast => "force_fast",
+            Self::ForceStandard => "force_standard",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PoolBindingMode {
     #[default]
     StrictPool,

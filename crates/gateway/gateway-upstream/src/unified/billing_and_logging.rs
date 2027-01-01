@@ -274,15 +274,106 @@ pub(super) fn canonical_logged_usage_account_id(
     }
 }
 
-/// Align billed `service_tier` with outbound Codex `-fast` alias rewriting
-/// (`codex_oauth.rs:resolve_codex_fast_alias` sends `service_tier: "priority"` whenever the
-/// target model ends with `-fast`, overriding any omitted/default inbound `service_tier`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct ServiceTierTrace {
+    pub(super) policy: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) client: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) outbound: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) fallback_reason: Option<String>,
+}
+
+pub(super) fn extract_client_requested_service_tier(
+    req_model: &str,
+    inbound_service_tier: Option<&str>,
+) -> Option<String> {
+    if let Some(raw) = inbound_service_tier
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(raw.to_ascii_lowercase());
+    }
+    if gateway_platform::codex_oauth::resolve_codex_fast_alias(req_model)
+        .1
+        .is_some()
+    {
+        return Some("fast_alias".to_owned());
+    }
+    None
+}
+
+pub(super) fn build_service_tier_trace(
+    policy: gateway_ir::PoolServiceTierPolicy,
+    req_model: &str,
+    inbound_service_tier: Option<&str>,
+    outbound_service_tier: Option<&str>,
+    fallback_reason: Option<&str>,
+) -> Option<ServiceTierTrace> {
+    let client = extract_client_requested_service_tier(req_model, inbound_service_tier);
+    let fallback_reason = fallback_reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if policy == gateway_ir::PoolServiceTierPolicy::FollowClient
+        && client.is_none()
+        && fallback_reason.is_none()
+    {
+        return None;
+    }
+    let outbound = outbound_service_tier
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .or_else(|| Some("standard".to_owned()));
+    Some(ServiceTierTrace {
+        policy: policy.as_str(),
+        client,
+        outbound,
+        fallback_reason,
+    })
+}
+
+pub(super) fn merge_service_tier_trace_into_error_details(
+    existing: Option<String>,
+    trace: Option<&ServiceTierTrace>,
+) -> Option<String> {
+    let Some(trace) = trace else {
+        return existing;
+    };
+    let Ok(val) = serde_json::to_value(trace) else {
+        return existing;
+    };
+    let mut obj = existing
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    obj.insert("service_tier_trace".to_owned(), val);
+    serde_json::to_string(&Value::Object(obj)).ok()
+}
+
 pub(super) fn resolve_effective_billing_service_tier<'a>(
     target_channel: TargetChannel,
     req_model: &str,
     up_model: &str,
-    service_tier: Option<&'a str>,
+    policy: gateway_ir::PoolServiceTierPolicy,
+    outbound_service_tier: Option<&'a str>,
+    observed_service_tier: Option<&'a str>,
+    fallback_req_service_tier: Option<&'a str>,
 ) -> Option<&'a str> {
+    if policy == gateway_ir::PoolServiceTierPolicy::ForceStandard {
+        return Some("default");
+    }
+    let outbound_norm = outbound_service_tier
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let observed_norm = observed_service_tier
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let outbound_is_priority = outbound_norm
+        .is_some_and(|s| s.eq_ignore_ascii_case("priority") || s.eq_ignore_ascii_case("fast"));
     if matches!(
         target_channel,
         TargetChannel::CodexOAuth | TargetChannel::Siwc
@@ -292,10 +383,18 @@ pub(super) fn resolve_effective_billing_service_tier<'a>(
         || gateway_platform::codex_oauth::resolve_codex_fast_alias(up_model)
             .1
             .is_some())
+        && (policy == gateway_ir::PoolServiceTierPolicy::FollowClient || outbound_is_priority)
     {
         return Some("priority");
     }
-    service_tier
+    if policy == gateway_ir::PoolServiceTierPolicy::ForceFast {
+        return observed_norm.or(outbound_norm).or(Some("default"));
+    }
+    observed_norm.or(outbound_norm).or_else(|| {
+        fallback_req_service_tier
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
 }
 
 /// Resolve the cache TTL used by pricing from the final outbound request.
@@ -327,6 +426,9 @@ pub(super) struct DispatchedAttemptMeta {
     pub(super) persona_mask: Option<PersonaResponseMaskConfig>,
     pub(super) codex_interrupt_transport: Option<super::stream_tasks::CodexInterruptTransport>,
     pub(super) codex_kernel_account: Option<gateway_platform::codex_oauth::CodexKernelAccount>,
+    pub(super) service_tier_policy: gateway_ir::PoolServiceTierPolicy,
+    pub(super) outbound_service_tier: Option<String>,
+    pub(super) service_tier_trace: Option<ServiceTierTrace>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -352,6 +454,9 @@ pub(super) struct UnifiedUsageLogMeta {
     pub(super) error_code: Option<String>,
     pub(super) error_message: Option<String>,
     pub(super) upstream_service_tier: Option<String>,
+    pub(super) service_tier_policy: gateway_ir::PoolServiceTierPolicy,
+    pub(super) outbound_service_tier: Option<String>,
+    pub(super) service_tier_trace: Option<ServiceTierTrace>,
     pub(super) log_cfg: ResolvedRequestLog,
     pub(super) outbound_capture: Option<DebugOutboundCapture>,
     pub(super) response_capture: Option<DebugResponseCapture>,
@@ -579,8 +684,15 @@ pub(super) async fn record_usage_and_billing_impl(
         }
         cloned
     });
-    let effective_service_tier =
-        resolve_effective_billing_service_tier(target_channel, req_model, up_model, service_tier);
+    let effective_service_tier = resolve_effective_billing_service_tier(
+        target_channel,
+        req_model,
+        up_model,
+        meta.service_tier_policy,
+        meta.outbound_service_tier.as_deref(),
+        meta.upstream_service_tier.as_deref(),
+        service_tier,
+    );
     let pricing_in = UnifiedPricingInput {
         input_tokens: in_tok,
         output_tokens: out_tok,
@@ -765,17 +877,20 @@ pub(super) async fn record_usage_and_billing_impl(
                     .clone()
                     .filter(|_| meta.diagnostics.refusal_details.is_some()),
                 error_message: meta.error_message,
-                error_details: merge_notable_gemini_lineage_telemetry(
-                    meta.codex_degradation
-                        .as_ref()
-                        .and_then(|obs| obs.merge_into_error_details_json(None))
-                        .or_else(|| {
-                            meta.diagnostics
-                                .refusal_details
-                                .as_ref()
-                                .map(Value::to_string)
-                        }),
-                    &meta.diagnostics,
+                error_details: merge_service_tier_trace_into_error_details(
+                    merge_notable_gemini_lineage_telemetry(
+                        meta.codex_degradation
+                            .as_ref()
+                            .and_then(|obs| obs.merge_into_error_details_json(None))
+                            .or_else(|| {
+                                meta.diagnostics
+                                    .refusal_details
+                                    .as_ref()
+                                    .map(Value::to_string)
+                            }),
+                        &meta.diagnostics,
+                    ),
+                    meta.service_tier_trace.as_ref(),
                 ),
                 input_tokens: in_tok as i64,
                 output_tokens: out_tok as i64,
@@ -923,6 +1038,9 @@ pub(super) struct PreCommitRawSseCancelCtx<'a> {
     pub(super) attempt_persona_hide: Option<&'a PersonaHideConfig>,
     pub(super) effective_cache_ttl: Option<ProtoCacheTtl>,
     pub(super) effective_fast_mode: bool,
+    pub(super) service_tier_policy: gateway_ir::PoolServiceTierPolicy,
+    pub(super) outbound_service_tier: Option<&'a str>,
+    pub(super) service_tier_trace: Option<&'a ServiceTierTrace>,
 }
 
 impl FailoverRunner {
@@ -975,6 +1093,9 @@ impl FailoverRunner {
                 fast_mode: cancel.effective_fast_mode,
                 service_tier: pre_eff_tier.as_deref(),
                 upstream_service_tier: telemetry.observed_service_tier.as_deref(),
+                service_tier_policy: cancel.service_tier_policy,
+                outbound_service_tier: cancel.outbound_service_tier,
+                service_tier_trace: cancel.service_tier_trace,
             }),
         ) {
             let _ = cancel

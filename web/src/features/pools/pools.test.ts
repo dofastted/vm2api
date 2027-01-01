@@ -1010,6 +1010,99 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
     ).toBe('inherit')
   })
 
+  it('normalizes service_tier_policy, scopes it to openai pools, and renders force_fast quota warning', async () => {
+    const {
+      SERVICE_TIER_POLICY_LABELS,
+      normalizeServiceTierPolicy,
+      createDefaultPoolDraft,
+      poolToDraft,
+      buildPoolPayload,
+    } = await import('./pool-rules')
+    const { PoolPromptTab } = await import('./prompt-tab')
+    const React = await import('react')
+    const { renderToStaticMarkup } = await import('react-dom/server')
+    const { QueryClient, QueryClientProvider } =
+      await import('@tanstack/react-query')
+
+    expect(Object.keys(SERVICE_TIER_POLICY_LABELS)).toEqual([
+      'follow_client',
+      'force_fast',
+      'force_standard',
+    ])
+    expect(normalizeServiceTierPolicy('force_fast')).toBe('force_fast')
+    expect(normalizeServiceTierPolicy('FORCE_STANDARD')).toBe('force_standard')
+    expect(normalizeServiceTierPolicy('ultra_fast')).toBe('follow_client')
+
+    const oaiFast = createDefaultPoolDraft({
+      provider_scope: 'openai',
+      service_tier_policy: 'force_fast',
+    })
+    expect(oaiFast.service_tier_policy).toBe('force_fast')
+    expect(
+      buildPoolPayload({ ...oaiFast, name: 'oai-fast' }).service_tier_policy
+    ).toBe('force_fast')
+
+    const anthDraft = createDefaultPoolDraft({
+      provider_scope: 'anthropic',
+      service_tier_policy: 'force_fast',
+    })
+    expect(anthDraft.service_tier_policy).toBe('follow_client')
+    expect(
+      buildPoolPayload({ ...anthDraft, name: 'anth-pool' }).service_tier_policy
+    ).toBe('follow_client')
+
+    const fromOai = poolToDraft(
+      makePool({
+        id: 'p-oai-std',
+        slug: 'p-oai-std',
+        name: 'OpenAI Std',
+        provider_scope: 'openai',
+        system_prompt_mode: 'passthrough',
+        service_tier_policy: 'force_standard',
+      })
+    )
+    expect(fromOai.service_tier_policy).toBe('force_standard')
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const oaiHtml = renderToStaticMarkup(
+      React.createElement(
+        QueryClientProvider,
+        { client: qc },
+        React.createElement(PoolPromptTab, {
+          pool: makePool({
+            id: 'p-oai-fast-ui',
+            slug: 'p-oai-fast-ui',
+            name: 'OpenAI Fast',
+            provider_scope: 'openai',
+            system_prompt_mode: 'passthrough',
+            service_tier_policy: 'force_fast',
+          }),
+        })
+      )
+    )
+    expect(oaiHtml).toContain('推理速度（service_tier）')
+    expect(oaiHtml).toContain('强制 Fast 会消耗更多账号额度与积分')
+
+    const googleHtml = renderToStaticMarkup(
+      React.createElement(
+        QueryClientProvider,
+        { client: qc },
+        React.createElement(PoolPromptTab, {
+          pool: makePool({
+            id: 'p-google-ui',
+            slug: 'p-google-ui',
+            name: 'Google Pool',
+            provider_scope: 'google',
+            system_prompt_mode: 'passthrough',
+          }),
+        })
+      )
+    )
+    expect(googleHtml).not.toContain('推理速度（service_tier）')
+  })
+
   it('lists the affected key and its change before unbinding, and spells out an empty scope', async () => {
     const calls: string[] = []
     const apiSpy = vi

@@ -11,6 +11,7 @@ import type {
   SchedulerPoolDraft,
   SchedulerPoolMember,
   SchedulerPoolMemberInput,
+  ServiceTierPolicy,
   SessionOverflowPolicy,
   SystemPromptMode,
   SystemPromptPreset,
@@ -45,6 +46,7 @@ export const POOL_LOCKED_DEFAULTS = {
   jev_profile: 'inherit_global' as JevProfile,
   prompt_mask_mode: 'inherit' as PromptMaskMode,
   thinking_signature_replace_mode: 'inherit' as ThinkingSignatureReplaceMode,
+  service_tier_policy: 'follow_client' as ServiceTierPolicy,
   allowed_models: [] as string[],
 } as const
 
@@ -194,6 +196,21 @@ export const THINKING_SIGNATURE_REPLACE_MODE_LABELS: Record<
   off: '本池关闭（即使全局开启也不替换）',
 }
 
+export const SERVICE_TIER_POLICY_LABELS: Record<ServiceTierPolicy, string> = {
+  follow_client: '跟随客户端（默认）',
+  force_fast: '强制 Fast（priority）',
+  force_standard: '强制 Standard（标准档）',
+}
+
+export function normalizeServiceTierPolicy(raw: unknown): ServiceTierPolicy {
+  const s = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+  if (s === 'force_fast') return 'force_fast'
+  if (s === 'force_standard') return 'force_standard'
+  return 'follow_client'
+}
+
 export function normalizePromptMaskMode(raw: unknown): PromptMaskMode {
   const s = String(raw ?? '')
     .trim()
@@ -319,6 +336,7 @@ export function createDefaultPoolDraft(
     prompt_mask_mode: POOL_LOCKED_DEFAULTS.prompt_mask_mode,
     thinking_signature_replace_mode:
       POOL_LOCKED_DEFAULTS.thinking_signature_replace_mode,
+    service_tier_policy: POOL_LOCKED_DEFAULTS.service_tier_policy,
     allowed_models: [...POOL_LOCKED_DEFAULTS.allowed_models],
   }
   const mergedMode = locked
@@ -346,6 +364,12 @@ export function createDefaultPoolDraft(
             overrides.thinking_signature_replace_mode ??
               base.thinking_signature_replace_mode
           ),
+    service_tier_policy:
+      provider_scope === 'openai'
+        ? normalizeServiceTierPolicy(
+            overrides.service_tier_policy ?? base.service_tier_policy
+          )
+        : 'follow_client',
   }
   if (locked) {
     merged.system_prompt_mode = 'passthrough'
@@ -414,6 +438,10 @@ export function poolToDraft(pool: SchedulerPool): SchedulerPoolDraft {
         : normalizeThinkingSignatureReplaceMode(
             pool.thinking_signature_replace_mode
           ),
+    service_tier_policy:
+      scope === 'openai'
+        ? normalizeServiceTierPolicy(pool.service_tier_policy)
+        : 'follow_client',
     allowed_models: normalizePoolAllowedModelsList(pool.allowed_models),
   }
 }
@@ -586,6 +614,10 @@ export function buildPoolPayload(
         : normalizeThinkingSignatureReplaceMode(
             draft.thinking_signature_replace_mode
           ),
+    service_tier_policy:
+      scope === 'openai'
+        ? normalizeServiceTierPolicy(draft.service_tier_policy)
+        : 'follow_client',
     allowed_models: normalizePoolAllowedModelsList(draft.allowed_models),
   }
 }

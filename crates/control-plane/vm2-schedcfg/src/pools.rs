@@ -321,6 +321,19 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value 
             },
         ),
     );
+    m.insert(
+        "service_tier_policy".into(),
+        s(
+            if m.get("provider_scope").and_then(Value::as_str) == Some("openai") {
+                match prop(pv, "service_tier_policy").and_then(Value::as_str) {
+                    Some(policy @ ("force_fast" | "force_standard")) => policy,
+                    _ => "follow_client",
+                }
+            } else {
+                "follow_client"
+            },
+        ),
+    );
     m.insert("members".into(), Value::Array(members));
     Value::Object(m)
 }
