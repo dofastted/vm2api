@@ -147,16 +147,22 @@ export const CLIENT_SYSTEM_POLICY_LABELS: Record<ClientSystemPolicy, string> = {
 export const INTRA_TIER_STRATEGY_LABELS: Record<IntraTierStrategy, string> = {
   inherit: '跟随全局（inherit · 沿用全局或对应平台默认策略）',
   balanced: '平衡（balanced · 同级按权重平滑分配）',
+  quota_balanced: '按剩余额度平衡（同级优先把新会话分给余量多的账号）',
   fill: '填充（fill · 同级按高权重优先填满）',
   cache_first: '缓存优先（cache_first · 同级复用热缓存）',
   ordered: '固定顺序（ordered）',
   least_inflight_swrr: '平衡（旧 least_inflight_swrr 别名）',
 }
 
+export const INTRA_STRATEGIES = Object.keys(
+  INTRA_TIER_STRATEGY_LABELS
+) as IntraTierStrategy[]
+
 export function normalizeIntraTierStrategy(raw: unknown): IntraTierStrategy {
   if (raw == null) return 'inherit'
   const s = String(raw).trim().toLowerCase()
   if (!s || s === 'inherit') return 'inherit'
+  if (s === 'quota_balanced') return 'quota_balanced'
   if (s === 'fill') return 'fill'
   if (s === 'cache_first' || s === 'cache-first') return 'cache_first'
   if (s === 'ordered') return 'ordered'

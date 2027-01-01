@@ -45,6 +45,7 @@ import {
 } from '@/features/vm/official-cc-card'
 import { officialCcBootstrapQueryOptions } from '@/features/vm/queries'
 import { RuntimeChip } from '@/features/vm/runtime-chip'
+import { verifyProxy } from './batch-proxy'
 import { ImportProxyStep } from './import-proxy-step'
 
 type Bootstrap = { scheduled?: boolean; reason?: string } | null
@@ -340,6 +341,7 @@ export function OnboardFlow() {
   const [source, setSource] = useState<Source>('new')
   const [vmId, setVmId] = useState('')
   const [pinnedId, setPinnedId] = useState('')
+  const [loginProxy, setLoginProxy] = useState<string>()
   const [backTo, setBackTo] = useState<number | null>(null)
   const [pendingBootstrap, setPendingBootstrap] = useState('')
   const bootSeen = useRef('')
@@ -432,10 +434,18 @@ export function OnboardFlow() {
   })
 
   const start = useMutation({
-    mutationFn: (target: string) =>
-      api(`/api/panel/vms/${encodeURIComponent(target)}/start`, {
-        method: 'POST',
-      }),
+    mutationFn: async (target: string) => {
+      const result = await api<{ allocated_proxy?: { id?: string } }>(
+        `/api/panel/vms/${encodeURIComponent(target)}/start`,
+        {
+          method: 'POST',
+          body: loginProxy
+            ? JSON.stringify({ expected_proxy_id: loginProxy })
+            : undefined,
+        }
+      )
+      if (loginProxy) verifyProxy(loginProxy, result.allocated_proxy?.id)
+    },
     onSuccess: async () => {
       toast.success('已开机')
       await qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey })
@@ -448,6 +458,7 @@ export function OnboardFlow() {
     setBackTo(null)
     setPinnedId(target)
     if (isCodexVm(vm ?? undefined)) {
+      setLoginProxy(vm?.proxy_id || vm?.proxy?.id)
       setPendingBootstrap('')
       toast.success(ok)
       await qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey })
@@ -472,6 +483,7 @@ export function OnboardFlow() {
 
   function restart() {
     setPinnedId('')
+    setLoginProxy(undefined)
     setVmId('')
     setBackTo(null)
     setPendingBootstrap('')

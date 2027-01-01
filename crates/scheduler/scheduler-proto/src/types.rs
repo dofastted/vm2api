@@ -320,9 +320,14 @@ pub enum IntraTierStrategy {
     Fill,
     CacheFirst,
     Ordered,
+    QuotaBalanced,
 }
 
 impl IntraTierStrategy {
+    pub fn is_balanced(self) -> bool {
+        matches!(self.canonical(), Self::Balanced | Self::QuotaBalanced)
+    }
+
     #[inline]
     pub fn canonical(self) -> Self {
         match self {

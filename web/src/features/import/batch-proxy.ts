@@ -8,6 +8,7 @@ import {
   vmProxyOptions,
 } from '@/features/proxies/account-proxy'
 import {
+  proxyBoundIds,
   proxyIsLocal,
   proxyLabel,
   readPositive,
@@ -16,6 +17,14 @@ import {
 export { PROXY_RANDOM, NO_RANDOM_PROXY_MESSAGE }
 
 export type BatchProxyChoice = typeof PROXY_RANDOM | string
+
+export function verifyProxy(expected: string | null, actual?: string | null) {
+  if (!expected || expected !== actual) {
+    throw new Error(
+      `代理不一致（所选 ${expected || '未知'}，实际 ${actual || '未绑定'}），已停止。请核对绑定后重新生成链接或重试。`
+    )
+  }
+}
 
 export type BatchProxySnap = ProxyPoolRow
 
@@ -59,7 +68,21 @@ export function batchProxyDisplayLabel(
 ): string {
   if (!prx) return fallbackId || '—'
   if (proxyIsLocal(prx)) return `${proxyLabel(prx, labelOpts)}（直连）`
+  if (!prx.host) return prx.label || prx.id || fallbackId || '—'
   return proxyLabel(prx, labelOpts) || prx.id || fallbackId || '—'
+}
+
+export function currentBatchProxy(
+  row: { vmId?: string; proxyLabel: string; proxyId: string | null },
+  pool: BatchProxyPool
+) {
+  const { vmId } = row
+  if (!vmId) return row.proxyLabel
+  const bound = pool.proxies.filter((p) => proxyBoundIds(p).includes(vmId))
+  if (!bound.length) return pool.proxies.length ? '未绑定代理' : row.proxyLabel
+  if (bound.length > 1) return '代理绑定冲突，请核对'
+  const label = batchProxyDisplayLabel(bound[0], bound[0].id ?? null)
+  return bound[0].id === row.proxyId ? label : `${label}（与所选代理不一致）`
 }
 
 export type BatchProxyRequest = {

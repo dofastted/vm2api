@@ -153,9 +153,10 @@ const SYSTEM_PROMPT_MAX_BYTES: usize = 64 * 1024;
 const MAX_FALLBACK_DEPTH: usize = 3;
 const VALID_PROVIDER_SCOPES: [&str; 5] = ["anthropic", "openai", "google", "api", "mixed"];
 const VALID_POOL_ROLES: [&str; 5] = ["primary", "standard", "overflow", "downgrade", "dedicated"];
-const VALID_INTRA_TIER: [&str; 6] = [
+const VALID_INTRA_TIER: [&str; 7] = [
     "least_inflight_swrr",
     "balanced",
+    "quota_balanced",
     "fill",
     "cache_first",
     "ordered",
@@ -4020,6 +4021,7 @@ mod saturation_attribute_tests {
         for explicit in [
             "least_inflight_swrr",
             "balanced",
+            "quota_balanced",
             "fill",
             "cache_first",
             "ordered",

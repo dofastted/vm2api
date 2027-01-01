@@ -1516,6 +1516,7 @@ pub(super) async fn pre_dispatch_context_limit_middle_zone_prior_turn_delta_and_
         serde_json::to_vec(&serde_json::json!({
             "model": "claude-opus-5-6",
             "max_tokens": 1024,
+            "system": [{"type":"text", "text":"x-anthropic-billing-header: cc_version=2.1.321; cch=abcde;"}],
             "messages": [
                 {
                     "role": "user",
@@ -1552,6 +1553,7 @@ pub(super) async fn pre_dispatch_context_limit_middle_zone_prior_turn_delta_and_
         serde_json::to_vec(&serde_json::json!({
             "model": "claude-opus-5-6",
             "max_tokens": 1024,
+            "system": [{"type":"text", "text":"x-anthropic-billing-header: cc_version=2.1.321; cch=12345;"}],
             "messages": [
                 { "role": "user", "content": [{ "type": "text", "text": &base_chunk }] },
                 { "role": "assistant", "content": "Ack turn 1" },
@@ -1581,7 +1583,9 @@ pub(super) async fn pre_dispatch_context_limit_middle_zone_prior_turn_delta_and_
         panic!("expected turn 2 local 400 via prior-turn baseline + delta");
     };
     assert_eq!(r2.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r2.headers["x-should-retry"], "false");
     let r2_v: serde_json::Value = serde_json::from_slice(&r2.body).unwrap();
+    assert_eq!(r2_v["error"]["type"], "invalid_request_error");
     let r2_msg = r2_v["error"]["message"].as_str().unwrap_or("");
     assert!(
         r2_msg.starts_with("prompt is too long: ") && r2_msg.contains(" > 970000 maximum"),

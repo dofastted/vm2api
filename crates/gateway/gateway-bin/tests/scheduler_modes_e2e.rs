@@ -356,6 +356,65 @@ fn fable_plan_gate_uses_verified_seats_and_allows_explicit_promotion() {
 }
 
 #[tokio::test]
+async fn codex_pool_quota_balanced_overrides_default_for_new_sessions_only() {
+    let routing = json!({"pool": {"strategy": "balanced"}});
+    let mut pool = db_pool_row(
+        "db-quota",
+        "openai",
+        Some("quota_balanced"),
+        &[("codex_vm", "codex-hi"), ("codex_vm", "codex-lo")],
+        &routing,
+    );
+    pool["unbound_idle_first_window_seconds"] = json!(0);
+    let input = build_input(1, routing, vec![pool], now_ms());
+    let snapshot = build_config_snapshot(&input).config_snapshot().unwrap();
+    assert_eq!(
+        pool_strategy(&snapshot, "__virtual_codex__"),
+        IntraTierStrategy::Balanced
+    );
+    assert_eq!(
+        json!(pool_strategy(&snapshot, "db-quota")),
+        "quota_balanced"
+    );
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "quota".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snapshot,
+        ..Default::default()
+    });
+    let turn = |session, request| {
+        acquire_commit_release(
+            &engine,
+            "db-quota",
+            ModelFamily::Openai,
+            "gpt-6",
+            session,
+            None,
+            request,
+        )
+    };
+    let (first, _) = turn("s1", "r1").await;
+    assert_eq!(first, "codex_vm:codex-hi");
+    let mut batch = telemetry_with_headroom(0., 0., 75., 10., 0., 0.);
+    batch.source = TelemetrySource::DataPlane;
+    engine.update_telemetry_from(TelemetrySource::DataPlane, batch);
+    let (kept, exp) = turn("s1", "r2").await;
+    assert_eq!(kept, first);
+    assert_eq!(
+        exp.affinity.why,
+        Some(scheduler_proto::AffinityWhy::SessionHit)
+    );
+    let (next, exp) = turn("s2", "r3").await;
+    assert_eq!(next, "codex_vm:codex-lo");
+    assert_eq!(
+        exp.order.iter().map(|c| c.sub_weight).collect::<Vec<_>>(),
+        [8, 2]
+    );
+}
+
+#[tokio::test]
 async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_scheduler_engine() {
     let dir = std::env::temp_dir().join(format!("vm2-sched-modes-e2e-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();

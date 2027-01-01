@@ -73,8 +73,8 @@ fn normalize_intra_tier_strategy(raw: Js<'_>, fallback: &str) -> String {
         Some(Value::String(x)) => js_trim(x).to_lowercase(),
         _ => String::new(),
     };
-    if v == "ordered" {
-        return "ordered".into();
+    if matches!(v.as_str(), "ordered" | "quota_balanced") {
+        return v;
     }
     if v.is_empty() || v == "inherit" {
         return fallback.into();
@@ -1129,6 +1129,7 @@ fn db_pools_and_virtual_pools_resolve_global_and_provider_strategy_inheritance()
 
     for (raw, expected) in [
         ("balanced", "balanced"),
+        ("quota_balanced", "quota_balanced"),
         ("least_inflight_swrr", "balanced"),
         ("fill", "fill"),
         ("cache_first", "cache_first"),

@@ -330,6 +330,60 @@ describe('SIWC 批量从零建槽与逐槽选代理', () => {
     useSiwcBatch.setState({ newRows: [], existingRows: {} })
   })
 
+  it('刷新后新槽和已有槽都保留原绑定，回调前重新核对', async () => {
+    const saved = new Map<string, string>()
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => saved.get(key) ?? null,
+      setItem: (key: string, value: string) => saved.set(key, value),
+      removeItem: (key: string) => saved.delete(key),
+    })
+    const { useAuthStore } = await import('@/stores/auth-store')
+    useAuthStore.setState({ token: 'panel-test', user: 'operator' })
+    const newLink = { ...link(1, Date.now() + 60000), proxyId: 'px-a' }
+    const existing = { ...link(2, Date.now() + 60000), proxyId: 'px-b' }
+    useSiwcBatch.setState({
+      newRows: [
+        {
+          key: 'a',
+          label: 'a',
+          status: 'waiting',
+          message: '',
+          vmId: newLink.vmId,
+          proxyChoice: 'px-a',
+          proxyId: 'px-a',
+          proxyLabel: 'A',
+          proxySource: 'manual',
+          link: newLink,
+        },
+      ],
+      existingRows: { [existing.vmId]: { link: existing } },
+    })
+    expect([...saved.values()].join('')).not.toMatch(/https:|panel-test/)
+    vi.resetModules()
+    const auth = await import('@/stores/auth-store')
+    auth.useAuthStore.setState({ token: 'panel-test', user: 'operator' })
+    const restored = await import('@/features/import/siwc-batch-store')
+    const sent: string[] = []
+    vi.mocked(api).mockImplementation(async (path) => {
+      if (path.includes('?refresh=1')) return { vm: { proxy_id: 'px-a' } }
+      if (path.endsWith('/oauth/exchange-code')) sent.push(path)
+      return {}
+    })
+    const result = await restored.submitAllSiwcCallbacks(
+      new QueryClient(),
+      [callback(existing.state), callback(newLink.state)].join('\n'),
+      Date.now()
+    )
+    expect(result).toMatchObject({ done: 1, failed: 1 })
+    expect(sent).toEqual([`/api/panel/vms/${newLink.vmId}/oauth/exchange-code`])
+    expect(
+      restored.useSiwcBatch.getState().existingRows[existing.vmId].error
+    ).toContain('重新生成')
+    auth.useAuthStore.setState({ token: '', user: '' })
+    useAuthStore.setState({ token: '', user: '' })
+    expect(saved.size).toBe(0)
+  })
+
   it('从零新建多槽：随机分散代理、单槽满额不影响其他槽、重试不重复建槽', async () => {
     const client = new QueryClient()
     let created = 0
@@ -339,6 +393,9 @@ describe('SIWC 批量从零建槽与逐槽选代理', () => {
       'px-b': [],
     }
     const deleted: string[] = []
+    const exchanges: string[] = []
+    const binding = (id: string) =>
+      Object.keys(bound).find((pid) => bound[pid].includes(id))
     vi.mocked(api).mockImplementation(async (path, opts = {}) => {
       const method = opts.method ?? 'GET'
       const body = opts.body ? JSON.parse(String(opts.body)) : undefined
@@ -399,6 +456,7 @@ describe('SIWC 批量从零建槽与逐槽选代理', () => {
         const id = String(path).split('/')[4]
         return {
           auth_url: `https://auth.example.invalid/${id}`,
+          proxy_id: binding(id),
           session_id: `sess-${id}`,
           state: `st-${id}`,
           expires_at: NOW + 600_000,
@@ -406,6 +464,7 @@ describe('SIWC 批量从零建槽与逐槽选代理', () => {
       }
       if (String(path).endsWith('/oauth/exchange-code')) {
         const id = String(path).split('/')[4]
+        exchanges.push(id)
         return { vm: { id, siwc: { email: `${id}@example.invalid` } } }
       }
       if (method === 'DELETE') {
@@ -414,7 +473,15 @@ describe('SIWC 批量从零建槽与逐槽选代理', () => {
         return {}
       }
       if (String(path).includes('?refresh=1')) {
-        return { vm: { has_token: false, has_refresh: false } }
+        const id = String(path).split('/')[4].split('?')[0]
+        return {
+          vm: {
+            id,
+            proxy_id: binding(id),
+            has_token: false,
+            has_refresh: false,
+          },
+        }
       }
       return {}
     })
@@ -457,6 +524,16 @@ describe('SIWC 批量从零建槽与逐槽选代理', () => {
     const cb = `http://127.0.0.1:1455/auth/callback?code=c1&state=${after[1].link!.state}&client_id=app_1`
     await submitAllSiwcCallbacks(client, cb, NOW)
     expect(useSiwcBatch.getState().newRows[1].status).toBe('done')
+    const old = after[2].proxyId!
+    const next = old === 'px-a' ? 'px-b' : 'px-a'
+    bound[old] = bound[old].filter((id) => id !== after[2].vmId)
+    bound[next].push(after[2].vmId!)
+    await submitAllSiwcCallbacks(client, callback(after[2].link!.state), NOW)
+    expect(exchanges).toEqual([after[1].vmId])
+    expect(useSiwcBatch.getState().newRows[2]).toMatchObject({
+      status: 'failed',
+      link: undefined,
+    })
     await removeSiwcLeftovers(client)
     expect(deleted).toContain(after[2].vmId)
     expect(deleted).toContain(retried.vmId)

@@ -1002,9 +1002,10 @@ def test_sync_payload_agy_check_only_exit_codes():
 
 def test_kernel_driven_160_vs_161_upgrade_reuse_and_downgrade_protection():
     """0.6.65 upgrades 1.6.0 -> 1.6.1 and keeps 1.6.1; 0.6.64 stays on 1.6.0 and rejects 1.6.1."""
+    pin_167, archive_167, raw_167, expected_167 = _agy_fixture("1.6.7")
     pin_161, archive_161, raw_161, expected_161 = _agy_fixture("1.6.1")
     pin_160, archive_160, raw_160, expected_160 = _agy_fixture("1.6.0")
-    assert raw_161 == expected_161 and raw_160 == expected_160
+    assert raw_167 == expected_167 and raw_161 == expected_161 and raw_160 == expected_160
     pubkey_bytes = b"test-pubkey-pem"
     pubkey_pin = {"size": len(pubkey_bytes), "sha256": _sha256_hex(pubkey_bytes)}
 
@@ -1115,6 +1116,51 @@ def test_kernel_driven_160_vs_161_upgrade_reuse_and_downgrade_protection():
         )
         assert ver == "0.6.65" and (dest65 / "agy").read_bytes() == raw_161
         assert pin_161["url"] in op_remote.requests
+
+        # 7. Upgrade 0.6.65 (1.6.1) -> 0.6.66 (agy_1_6_7_canonical_gate_v1) upgrades 1.6.1 -> 1.6.7
+        #    and rolling back to 0.6.65 aligns back to 1.6.1 cleanly.
+        m66 = {
+            "family": "crag",
+            "encrypted": True,
+            "software_version": "0.6.66",
+            "min_agy_version": "1.6.0",
+            "capabilities": [
+                "agy_1_6_0_canonical_gate_v1",
+                "agy_1_6_1_canonical_gate_v1",
+                "agy_1_6_7_canonical_gate_v1",
+                "request_body_gzip_v1",
+                "native_heic_images_v1",
+            ],
+            "protocol_capabilities": {
+                "agy_1_6_0_canonical_gate_v1": True,
+                "agy_1_6_1_canonical_gate_v1": True,
+                "agy_1_6_7_canonical_gate_v1": True,
+                "request_body_gzip_v1": True,
+                "native_heic_images_min_agy_version": "1.6.5",
+                "min_agy_version": "1.6.0",
+            },
+            "sha256": {
+                "craggemini": _sha256_hex(b"k-0.6.66"),
+                "craggemini.payload.enc": _sha256_hex(b"e-0.6.66"),
+                "libagy_bridge.so": _sha256_hex(b"b-0.6.66"),
+                "crag-license-public.pem": _sha256_hex(pubkey_bytes),
+                "agy": pin_167["unpatched_sha256"],
+            },
+        }
+        m66_path = root / "m66.json"
+        m66_path.write_text(json.dumps(m66), encoding="utf-8")
+        with _using_pins(pin_167, pin_161, pin_160):
+            live_agy.write_bytes(raw_161)
+            chk66 = impl.sync_payload_agy(live_agy, payload_manifest=m66_path, check_only=True)
+            assert chk66["ok"] is False and chk66["action"] == "needs_upgrade" and chk66["target_version"] == "1.6.7"
+            op66 = _FakeOpener({pin_167["url"]: archive_167})
+            res66 = impl.sync_payload_agy(live_agy, payload_manifest=m66_path, reuse_agy=live_agy, opener=op66, patch_agy=fail_patch)
+            assert res66["ok"] and res66["action"] == "upgraded" and res66["previous_version"] == "1.6.1" and res66["version"] == "1.6.7"
+            assert live_agy.read_bytes() == raw_167
+            chk66_ok = impl.sync_payload_agy(live_agy, payload_manifest=m66_path, check_only=True)
+            assert chk66_ok["ok"] is True and chk66_ok["action"] == "reused" and chk66_ok["version"] == "1.6.7"
+            chk65_back = impl.sync_payload_agy(live_agy, payload_manifest=m65_path, check_only=True)
+            assert chk65_back["ok"] is False and chk65_back["target_version"] == "1.6.1"
 
 
 def load_tests(loader, tests, pattern):

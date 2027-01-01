@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   captureLoginAuthUrl,
+  createLoginUrlPublisher,
   GEMINI_AUTH_LINK_TIMEOUT_MS,
   geminiAuthWaitMessage,
   formatTerminalCloseNote,
@@ -22,6 +23,8 @@ describe('login terminal shortcuts', () => {
   it('shows a recovery action when a connected Gemini login never emits a link', () => {
     expect(GEMINI_AUTH_LINK_TIMEOUT_MS).toBe(30_000)
     expect(geminiAuthWaitMessage(false, false)).toContain('正在连接')
+    expect(geminiAuthWaitMessage(false, true)).toContain('30 秒')
+    expect(geminiAuthWaitMessage(false, true)).toContain('重启终端')
     expect(geminiAuthWaitMessage(true, false)).toContain('正在等待')
     expect(geminiAuthWaitMessage(true, true)).toContain('30 秒')
     expect(geminiAuthWaitMessage(true, true)).toContain('重启终端')
@@ -405,6 +408,38 @@ describe('login terminal shortcuts', () => {
       result: { environment: { id: 'gemini-1', auth_state: 'authorized' } },
     })
   })
+
+  it.each([66, 27])(
+    'keeps a Gemini callback draft when an 80-column terminal repaints at %i columns',
+    (cols) => {
+      const full =
+        'https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&code_challenge=sample&state=sample-end'
+      let draft = ''
+      const onUrl = vi.fn(() => {
+        draft = ''
+      })
+      const publish = createLoginUrlPublisher('gemini', onUrl)
+      let tail = ''
+      const receive = (chunk: string) => {
+        const result = captureLoginAuthUrl(tail, chunk, 'gemini')
+        tail = result.pending
+        publish(result.url)
+      }
+      receive(`\x1b]8;;${full}\x07Open\x1b]8;;\x07`)
+      draft = 'https://antigravity.google/oauth-callback?code=sample-pending'
+      receive(`\x1b[2J\x1b[H${' '.repeat(cols * 200)}\x1b[H`)
+      receive(`${full.slice(0, -5)}\r\n${full.slice(-5)}\r\n`)
+      receive(`\x1b]8;;${full}\x07Open\x1b]8;;\x07`)
+      expect(onUrl.mock.calls).toEqual([[full]])
+      expect(draft).toBe(
+        'https://antigravity.google/oauth-callback?code=sample-pending'
+      )
+      const next = full.replace('sample-end', 'another-attempt')
+      receive(`\x1b]8;;${next}\x07`)
+      expect(onUrl).toHaveBeenLastCalledWith(next)
+      expect(draft).toBe('')
+    }
+  )
 
   it('extracts Gemini OAuth URLs from the v2 endpoint across frames and OSC-8', () => {
     const geminiV2Url =

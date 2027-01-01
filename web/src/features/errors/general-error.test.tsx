@@ -8,15 +8,16 @@ vi.mock('@tanstack/react-router', () => ({
 }))
 
 describe('GeneralError', () => {
-  it('keeps the application error page on its status code and emoticon', () => {
+  it('keeps application errors separate from asset recovery', () => {
     const html = renderToStaticMarkup(
       <GeneralError error={new Error('boom')} />
     )
 
     expect(html).toContain('<h1')
     expect(html).toContain('500')
-    expect(html).toContain('Something went wrong :')
-    expect(html).not.toContain('{:')
+    expect(html).toContain('加载失败')
+    expect(html).not.toContain('刷新页面')
+    expect(html).not.toContain('boom')
   })
 
   it('drops the status code for a failed page chunk and hides the asset URL', () => {
@@ -30,8 +31,10 @@ describe('GeneralError', () => {
       />
     )
 
-    expect(html).not.toContain('<h1')
-    expect(html).toContain('This page could not finish loading')
+    expect(html).not.toContain('500')
+    expect(html).toContain('页面资源加载失败')
+    expect(html).toContain('刷新页面')
+    expect(html).not.toContain('Reload')
     expect(html).not.toContain('panel.example')
   })
 })
