@@ -25,6 +25,8 @@ pub const FLAG_PROBE_IN_FLIGHT: u16 = 1 << 8;
 pub const FLAG_COLD_INSPECT: u16 = 1 << 9;
 pub const FLAG_SINK_RATE_LIMIT: u16 = 1 << 10;
 pub const FLAG_RECOVERY_WARMUP: u16 = 1 << 11;
+const FLAG_QUOTA_5H_OBSERVED: u16 = 1 << 12;
+const FLAG_QUOTA_7D_OBSERVED: u16 = 1 << 13;
 
 const DEFAULT_KERNEL_HEALTH_WINDOW_MS: u64 = 6 * 5_000;
 const GEMINI_KERNEL_LIMIT: u32 = 64;
@@ -246,6 +248,10 @@ impl AtomicNodeFast {
             .occupied_seats_count
             .load(Ordering::Acquire)
             .max(active_sessions);
+        let reset_5h = self.quota_reset_5h_at_ms.load(Ordering::Acquire);
+        let reset_7d = self.quota_reset_7d_at_ms.load(Ordering::Acquire);
+        let valid_5h = reset_5h == 0 || reset_5h > now_ms;
+        let valid_7d = reset_7d == 0 || reset_7d > now_ms;
         NodeMetricsSnapshot {
             in_flight: (in_f as u32).saturating_add(ext as u32),
             max_concurrency: eff_max,
@@ -259,29 +265,23 @@ impl AtomicNodeFast {
             max_primary_sessions: cap.max_primary_sessions.unwrap_or(0),
             recent_rpm: self.rpm_count.load(Ordering::Acquire),
             max_rpm: cap.max_rpm.unwrap_or(0),
-            quota_util_5h_pct: {
-                let reset_5h = self.quota_reset_5h_at_ms.load(Ordering::Acquire);
-                if reset_5h > 0 && reset_5h <= now_ms {
-                    0.0
-                } else {
-                    (self.quota_5h_bps.load(Ordering::Acquire) as f32) / 100.0
-                }
+            quota_observed: (valid_5h && flags & FLAG_QUOTA_5H_OBSERVED != 0)
+                || (valid_7d && flags & FLAG_QUOTA_7D_OBSERVED != 0),
+            quota_util_5h_pct: if valid_5h {
+                (self.quota_5h_bps.load(Ordering::Acquire) as f32) / 100.0
+            } else {
+                0.0
             },
-            quota_util_7d_pct: {
-                let reset_7d = self.quota_reset_7d_at_ms.load(Ordering::Acquire);
-                if reset_7d > 0 && reset_7d <= now_ms {
-                    0.0
-                } else {
-                    (self.quota_7d_bps.load(Ordering::Acquire) as f32) / 100.0
-                }
+            quota_util_7d_pct: if valid_7d {
+                (self.quota_7d_bps.load(Ordering::Acquire) as f32) / 100.0
+            } else {
+                0.0
             },
             soonest_reset_at_ms: {
                 let stored_soonest = self.soonest_reset_at_ms.load(Ordering::Acquire);
                 if stored_soonest > now_ms {
                     Some(stored_soonest)
                 } else {
-                    let reset_5h = self.quota_reset_5h_at_ms.load(Ordering::Acquire);
-                    let reset_7d = self.quota_reset_7d_at_ms.load(Ordering::Acquire);
                     [reset_5h, reset_7d]
                         .into_iter()
                         .filter(|&ts| ts > now_ms)
@@ -327,6 +327,7 @@ pub struct NodeMutable {
     /// Preserves operator stop reason independently while DataPlane owns the displayed lock.
     pub gemini_operator_stop: Option<CompactString>,
     pub active_hours_ok: bool,
+    pub quota_observed: [bool; 2],
     pub quota_util_5h_pct: f32,
     pub quota_util_7d_pct: f32,
     pub quota_fable_util_7d_pct: f32,
@@ -475,6 +476,7 @@ impl Default for NodeMutable {
             credential_lock_generation: 0,
             gemini_operator_stop: None,
             active_hours_ok: true,
+            quota_observed: [false; 2],
             quota_util_5h_pct: 0.0,
             quota_util_7d_pct: 0.0,
             quota_fable_util_7d_pct: 0.0,
@@ -728,6 +730,12 @@ impl NodeMutable {
 
     pub fn compute_flags(&self) -> u16 {
         let mut f = 0u16;
+        if self.quota_observed[0] {
+            f |= FLAG_QUOTA_5H_OBSERVED;
+        }
+        if self.quota_observed[1] {
+            f |= FLAG_QUOTA_7D_OBSERVED;
+        }
         if self.kernel_busy {
             f |= FLAG_KERNEL_BUSY;
         }
@@ -1135,6 +1143,7 @@ impl NodeMutable {
                     became_freer = true;
                 }
                 self.quota_util_5h_pct = v.clamp(0.0, 100.0);
+                self.quota_observed[0] = v.is_finite() && !upd.codex_5h_absent;
                 self.quota_5h_fallback_expires_at_ms = None;
             }
             if let Some(v) = &upd.quota_reset_5h_at_ms {
@@ -1156,6 +1165,7 @@ impl NodeMutable {
                     became_freer = true;
                 }
                 self.quota_util_7d_pct = v.clamp(0.0, 100.0);
+                self.quota_observed[1] = v.is_finite();
                 self.quota_7d_fallback_expires_at_ms = None;
             }
             if let Some(v) = &upd.quota_reset_7d_at_ms {
@@ -1932,6 +1942,14 @@ impl NodeMutable {
             max_primary_sessions: cap.max_primary_sessions.unwrap_or(0),
             recent_rpm: self.recent_rpm_at(now_ms),
             max_rpm: cap.max_rpm.unwrap_or(0),
+            quota_observed: (self.quota_observed[0]
+                && self
+                    .effective_quota_5h_reset_at_ms()
+                    .is_none_or(|t| t > now_ms))
+                || (self.quota_observed[1]
+                    && self
+                        .effective_quota_7d_reset_at_ms()
+                        .is_none_or(|t| t > now_ms)),
             quota_util_5h_pct: self.effective_quota_5h_pct(now_ms),
             quota_util_7d_pct: self.effective_quota_7d_pct(now_ms),
             soonest_reset_at_ms: self.compute_soonest_reset_at(now_ms),
@@ -1956,6 +1974,7 @@ impl NodeMutable {
             max_primary_sessions: cap.max_primary_sessions.unwrap_or(0),
             recent_rpm: self.rpm_ring.len() as u32,
             max_rpm: cap.max_rpm.unwrap_or(0),
+            quota_observed: self.quota_observed.contains(&true),
             quota_util_5h_pct: self.quota_util_5h_pct,
             quota_util_7d_pct: self.quota_util_7d_pct,
             soonest_reset_at_ms: self.compute_soonest_reset_unfiltered(),
@@ -2063,6 +2082,7 @@ impl NodeRuntimeState {
             if st.dataplane_locked_unschedulable {
                 st.clear_credential_lock();
             }
+            st.quota_observed = [false, refresh];
             st.quota_util_5h_pct = 0.0;
             st.quota_reset_5h_at_ms = None;
             st.quota_5h_fallback_expires_at_ms = None;
@@ -2120,6 +2140,7 @@ impl NodeRuntimeState {
             }
             if switched {
                 st.codex_held_week_sample_ms = None;
+                st.quota_observed = [false; 2];
                 st.quota_util_5h_pct = 0.0;
                 st.quota_util_7d_pct = 0.0;
                 st.quota_reset_5h_at_ms = None;
@@ -2181,6 +2202,7 @@ impl NodeRuntimeState {
             let expired = st.effective_quota_7d_pct(now_ms) < 100.0;
             if expired || fresh.is_some_and(|(_, p)| p < 100.0) {
                 if expired {
+                    st.quota_observed[1] = false;
                     st.quota_util_7d_pct = 0.0;
                 }
                 st.quota_reset_7d_at_ms = None;
@@ -2353,6 +2375,7 @@ pub struct NodeMetricsSnapshot {
     pub max_primary_sessions: u32,
     pub recent_rpm: u32,
     pub max_rpm: u32,
+    pub quota_observed: bool,
     pub quota_util_5h_pct: f32,
     pub quota_util_7d_pct: f32,
     pub soonest_reset_at_ms: Option<u64>,
@@ -2892,6 +2915,7 @@ mod saturation_split_tests {
                 max_primary_sessions: self.max_primary,
                 recent_rpm: self.recent_rpm,
                 max_rpm: self.max_rpm,
+                quota_observed: false,
                 quota_util_5h_pct: 0.0,
                 quota_util_7d_pct: 0.0,
                 soonest_reset_at_ms: None,
@@ -3062,6 +3086,31 @@ mod fast_snapshot_quota_tests {
     use super::*;
 
     #[test]
+    fn quota_balanced_distinguishes_zero_percent_headers_from_missing_samples() {
+        let rt = NodeRuntimeState::new();
+        let cap = NodeCapacityConfig::default();
+        assert!(!rt.fast.snapshot_metrics_fast(&cap, 1).quota_observed);
+        crate::health::apply_quota_headers(
+            &rt,
+            &scheduler_proto::QuotaHeaders {
+                quota_util_5h_pct: Some(0.),
+                reset_5h_at_ms: Some(10),
+                ..Default::default()
+            },
+        );
+        assert!(rt.fast.snapshot_metrics_fast(&cap, 1).quota_observed);
+        assert!(!rt.fast.snapshot_metrics_fast(&cap, 10).quota_observed);
+        crate::health::apply_quota_headers(
+            &rt,
+            &scheduler_proto::QuotaHeaders {
+                quota_util_7d_pct: Some(50.),
+                ..Default::default()
+            },
+        );
+        assert!(rt.inner.lock().snapshot_metrics_at(&cap, 10).quota_observed);
+    }
+
+    #[test]
     fn snapshot_metrics_fast_decays_expired_quotas_and_unexpired_soonest_reset() {
         let cap = NodeCapacityConfig {
             max_concurrency: 4,
@@ -3069,6 +3118,7 @@ mod fast_snapshot_quota_tests {
         };
         let fast = AtomicNodeFast::default();
         let node = NodeMutable {
+            quota_observed: [true; 2],
             quota_util_5h_pct: 82.5,
             quota_util_7d_pct: 64.0,
             quota_reset_5h_at_ms: Some(10_000),
@@ -3076,6 +3126,14 @@ mod fast_snapshot_quota_tests {
             ..Default::default()
         };
         node.sync_fast(&fast);
+
+        for (now, observed) in [(5_000, true), (10_000, true), (50_000, false)] {
+            assert_eq!(
+                fast.snapshot_metrics_fast(&cap, now).quota_observed,
+                observed
+            );
+            assert_eq!(node.snapshot_metrics_at(&cap, now).quota_observed, observed);
+        }
 
         let before = fast.snapshot_metrics_fast(&cap, 5_000);
         assert_eq!(before.quota_util_5h_pct, 82.5);

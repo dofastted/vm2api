@@ -154,10 +154,27 @@ class _FakeOpener:
 
 class AgyCliPatchTests(unittest.TestCase):
     def test_supported_table_is_ordered_immutable_and_self_consistent(self):
-        self.assertEqual(list(patcher.AGY_SUPPORTED), ["1.6.1", "1.6.0", "1.5.31", "1.5.27", "1.5.20"])
-        self.assertEqual(patcher.AGY_DEFAULT_VERSION, "1.6.1")
-        self.assertEqual(patcher.AGY_DEFAULT_BUILD, ("1.6.1", "1048171266"))
+        self.assertEqual(list(patcher.AGY_SUPPORTED), ["1.6.7", "1.6.1", "1.6.0", "1.5.31", "1.5.27", "1.5.20"])
+        self.assertEqual(patcher.AGY_DEFAULT_VERSION, "1.6.7")
+        self.assertEqual(patcher.AGY_DEFAULT_BUILD, ("1.6.7", "1055525670"))
         self.assertIn(patcher.AGY_DEFAULT_VERSION, patcher.AGY_SUPPORTED)
+        pin_167 = patcher.AGY_SUPPORTED["1.6.7"]
+        self.assertEqual(
+            pin_167["url"],
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.7-6098544143237120/linux-x64/cli_linux_x64.tar.gz",
+        )
+        self.assertEqual(pin_167["archive_size"], 134345772)
+        self.assertEqual(
+            pin_167["archive_sha512"],
+            "2de21550d8eebf98b21e7c5bbb430dadece3dc66a1ae021cab3feeab2fe42b76fc5729f446f4d7158f645225034b78465dcbdbcda4b7cab20500744de58fba6b",
+        )
+        self.assertEqual(pin_167["binary_size"], 378856448)
+        self.assertEqual(
+            pin_167["unpatched_sha256"],
+            "aecc6f5f38c7b8176a3b8ce4e5bf43f400a07a23d81cd892cb24cfcf73ab2eb6",
+        )
+        self.assertEqual(pin_167["patched_sha256"], pin_167["unpatched_sha256"])
+        self.assertFalse(patcher.pin_requires_patch(pin_167))
         pin_161 = patcher.AGY_SUPPORTED["1.6.1"]
         self.assertEqual(
             pin_161["url"],
@@ -634,7 +651,7 @@ class AgyCliPatchTests(unittest.TestCase):
             info.size = len(raw)
             archive.addfile(info, io.BytesIO(raw))
         archive_bytes = tar_buf.getvalue()
-        version = "1.6.1"
+        version = "1.6.7"
         pin = dict(
             fetcher.AGY_SUPPORTED[version],
             archive_size=len(archive_bytes),
@@ -657,7 +674,7 @@ class AgyCliPatchTests(unittest.TestCase):
                 fetcher.install_pinned_agy(
                     dest,
                     opener=opener,
-                    patch_agy=Mock(side_effect=AssertionError("stock 1.6.1 must never be patched")),
+                    patch_agy=Mock(side_effect=AssertionError("stock 1.6.7 must never be patched")),
                 ),
                 version,
             )
@@ -665,11 +682,11 @@ class AgyCliPatchTests(unittest.TestCase):
             classified = patcher.classify_agy(dest)
             self.assertEqual(
                 (classified["version"], classified["supported"], classified["patched"], classified["issue"]),
-                ("1.6.1", True, False, None),
+                ("1.6.7", True, False, None),
             )
             status = patcher.inspect_agy_patch(dest)
             self.assertEqual(status["state"], "stock")
-            self.assertEqual(status["version"], "1.6.1")
+            self.assertEqual(status["version"], "1.6.7")
             self.assertEqual(status["sha256"], raw_sha)
             self.assertEqual(patcher.main(["status", "--require-patched", "--path", str(dest)]), 0)
             self.assertEqual(patcher.main(["status", "--require-verified", "--path", str(dest)]), 0)
@@ -750,6 +767,39 @@ class AgyCliPatchTests(unittest.TestCase):
         self.assertEqual(pol_161["allowed_versions"], ("1.6.1", "1.6.0"))
         self.assertTrue(pol_161["require_target"])
 
+        # 0.6.66-like kernel: 1.6.7 canonical gate + request gzip + HEIC -> prefers 1.6.7.
+        manifest_167_cap = {
+            "family": "crag",
+            "encrypted": True,
+            "software_version": "0.6.66",
+            "min_agy_version": "1.6.0",
+            "capabilities": [
+                "agy_1_6_0_canonical_gate_v1",
+                "agy_1_6_1_canonical_gate_v1",
+                "agy_1_6_7_canonical_gate_v1",
+                "request_body_gzip_v1",
+                "native_heic_images_v1",
+            ],
+            "protocol_capabilities": {
+                "agy_1_6_0_canonical_gate_v1": True,
+                "agy_1_6_1_canonical_gate_v1": True,
+                "agy_1_6_7_canonical_gate_v1": True,
+                "request_body_gzip_v1": True,
+                "request_gzip_min_bytes": 1024,
+                "native_heic_images_min_agy_version": "1.6.5",
+                "min_agy_version": "1.6.0",
+            },
+            "sha256": {
+                "agy": patcher.AGY_SUPPORTED["1.6.7"]["unpatched_sha256"],
+            },
+        }
+        pol_167 = patcher.resolve_payload_agy_policy(manifest_167_cap)
+        self.assertEqual(pol_167["min_version"], "1.6.0")
+        self.assertEqual(pol_167["max_version"], "1.6.7")
+        self.assertEqual(pol_167["target_version"], "1.6.7")
+        self.assertEqual(pol_167["allowed_versions"], ("1.6.7", "1.6.1", "1.6.0"))
+        self.assertTrue(pol_167["require_target"])
+
     def test_agy_1531_pinned_install_and_v2_4b_eligibility_patch(self):
         import tarfile
 
@@ -818,7 +868,7 @@ class AgyCliPatchTests(unittest.TestCase):
                 host._log_agy_patch_status()
                 host._log_agy_patch_status()
                 self.assertEqual(output.getvalue().count("WARNING:"), 1)
-                for text in ("按摘要严格匹配", "推理时会被拒绝", "prepare-gemini", "默认 1.6.1"):
+                for text in ("按摘要严格匹配", "推理时会被拒绝", "prepare-gemini", "默认 1.6.7"):
                     self.assertIn(text, output.getvalue())
                 agy.write_bytes(b"new fixture")
                 host._log_agy_patch_status()

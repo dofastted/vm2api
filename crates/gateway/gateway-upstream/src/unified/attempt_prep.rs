@@ -1004,17 +1004,29 @@ impl FailoverRunner {
                 },
             ));
         }
-        if target_channel == TargetChannel::GeminiCrag
-            && (gemini_attempt_is_zero_mode(slot_ctx, &draft, gemini_waf_cfg)
-                || has_pdf_media
-                || has_office_documents
-                || has_native_media_options)
-        {
-            let caps_path = if slot_ctx.account_id.is_empty() {
+        let has_heic_images = target_channel == TargetChannel::GeminiCrag
+            && gateway_proto::wire::has_heic_images(&shared_flat.items);
+        let live_caps = async || {
+            let path = if slot_ctx.account_id.is_empty() {
                 "/internal/v1/messages".to_owned()
             } else {
                 format!("/internal/v1/accounts/{}/messages", slot_ctx.account_id)
             };
+            self.gemini_client()
+                .resolve_target_capabilities(
+                    vm_rec.as_deref(),
+                    &path,
+                    facts.requested_model.as_str(),
+                )
+                .await
+        };
+        if target_channel == TargetChannel::GeminiCrag
+            && (gemini_attempt_is_zero_mode(slot_ctx, &draft, gemini_waf_cfg)
+                || has_pdf_media
+                || has_office_documents
+                || has_native_media_options
+                || has_heic_images)
+        {
             let session_keyed = freeze_session_key.is_some() || freeze_conv_id.is_some();
             let presets = self.gemini_session_presets();
             // Per-session freeze: a session keeps the ACP decision of its first zero-mode
@@ -1031,14 +1043,7 @@ impl FailoverRunner {
             let worker_caps = match frozen {
                 Some(caps) => caps,
                 None => {
-                    let live = self
-                        .gemini_client()
-                        .resolve_target_capabilities(
-                            vm_rec.as_deref(),
-                            &caps_path,
-                            facts.requested_model.as_str(),
-                        )
-                        .await;
+                    let live = live_caps().await;
                     if session_keyed {
                         presets.freeze_acp(
                             freeze_session_key.as_deref(),
@@ -1342,6 +1347,29 @@ impl FailoverRunner {
                 return Err(("sanitize_rejected", err));
             }
         };
+        if target_channel == TargetChannel::GeminiCrag
+            && (has_heic_images || gateway_proto::wire::has_heic_images(draft.items()))
+        {
+            let caps = match &session_acp {
+                Some(session) => session.caps,
+                None => live_caps().await,
+            };
+            if !caps.is_some_and(|c| {
+                c.native_heic_images_v1 == Some(true)
+                    && c.native_heic_images_runtime_ready == Some(true)
+            }) {
+                return Err((
+                    "unsupported_media_type",
+                    CanonicalStreamError {
+                        code: "unsupported_media_type".into(),
+                        message: "unsupported_media_type: HEIC/HEIF images require a CRAGGemini worker with native_heic_images_v1 and native_heic_images_runtime_ready (agy 1.6.5+)".to_owned(),
+                        status: 400,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    },
+                ));
+            }
+        }
         let pending_home_path_commit =
             draft
                 .home_path_result

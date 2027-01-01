@@ -291,6 +291,22 @@ describe('Stateless v2 and Gemini package facts & progress', () => {
 describe('Account-first unified import model (OAuth auto-fill & manual config)', () => {
   const NOW = Date.parse('2026-12-30T10:00:00Z')
 
+  it('Codex 授权后改选代理必须重新认证', () => {
+    const filled = applyAuthExchangeToForm(INITIAL_ACCOUNT_IMPORT_FORM, {
+      draft_id: 'draft_codex',
+      expires_at: NOW + 60000,
+      platform: 'openai',
+      credential_kind: 'codex',
+      profile: { proxy_id: 'px-a' },
+    })
+    const changed = validateAccountImportForm(
+      { ...filled, entryMode: 'oauth', proxyId: 'px-b' },
+      NOW
+    )
+    expect(changed.ok).toBe(false)
+    if (!changed.ok) expect(changed.error).toContain('重新')
+  })
+
   it('auto-fills empty form fields from OAuth exchange while preserving operator edits', () => {
     const preset = {
       ...INITIAL_ACCOUNT_IMPORT_FORM,
