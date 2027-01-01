@@ -763,7 +763,7 @@ describe('SIWC 一次性风险提示门禁与接口对接', () => {
       isLoading: false,
       isError: false,
       pool: { proxies: [], poolLimit: 5, degradedPoolIds: new Set<string>() },
-      selectable: [],
+      selection: { choices: [], actions: [], options: [] },
       randomEligible: [],
       randomSeats: 0,
       labelOpts: {},

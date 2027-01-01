@@ -208,7 +208,7 @@ function ProxyMenu({
                     index + actions.length,
                     'absolute inset-x-0 top-0 justify-between'
                   )}
-                  title={`${p.name} · ${p.address}`}
+                  title={p.description ?? `${p.name} · ${p.address}`}
                   style={{
                     height: size,
                     transform: `translateY(${start}px)`,
@@ -236,7 +236,7 @@ function ProxyMenu({
                   </div>
                   <span className='shrink-0 text-end text-xs font-medium tabular-nums'>
                     {p.reason === p.status ? '不可选' : p.capacity}
-                    {p.reason && p.remaining !== null && (
+                    {p.reason && p.remaining != null && (
                       <span className='block text-muted-foreground'>
                         余 {p.remaining} 个
                       </span>

@@ -9,11 +9,11 @@ import { Textarea } from '@/components/ui/textarea'
 import { StatusMark } from '@/components/status-mark'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import {
-  vmProxyOptions,
+  vmProxySelection,
   PROXY_RANDOM,
   resolveAccountProxy,
 } from '@/features/proxies/account-proxy'
-import { AccountProxySelect } from '@/features/proxies/account-proxy-select'
+import { ProxySelect } from '@/features/proxies/proxy-select'
 import {
   proxyBoundIds,
   proxyIsInvalid,
@@ -86,7 +86,7 @@ export function ImportProxyStep({
   const bound = proxies.find((p) => proxyBoundIds(p).includes(vmId)) || null
   const labelOpts = useLocalProxyLabelOpts(nodeId)
 
-  const options = vmProxyOptions(proxies, poolLimit, {
+  const { choices, actions, options } = vmProxySelection(proxies, poolLimit, {
     vmId,
     nodeId,
     labelOpts,
@@ -172,12 +172,15 @@ export function ImportProxyStep({
   return (
     <div className='space-y-3'>
       <div className='flex flex-wrap items-center gap-2'>
-        <AccountProxySelect
+        <ProxySelect
           className='min-w-0 flex-1'
-          options={options}
+          choices={choices}
+          actions={actions}
+          currentId={bound?.id || choice}
+          status={px.status}
           value={choice}
           onChange={setChoice}
-          ariaLabel='选择出口'
+          label='选择出口'
           disabled={pending}
         />
         <Button

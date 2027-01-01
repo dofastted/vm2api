@@ -81,7 +81,7 @@ import { WeightTierBadge } from '@/features/pools/pool-badges'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import {
   PROXY_RANDOM,
-  geminiProxyChoices,
+  geminiProxySelection,
   randomProxyIds,
   resolveAccountProxy,
 } from '@/features/proxies/account-proxy'
@@ -116,7 +116,6 @@ import {
   geminiBatchProxyIds,
   geminiInventoryOptions,
   geminiPayloadIssue,
-  geminiProxyHasSeat,
   geminiProxyOptionLabel,
   geminiProxyOptions,
   type GeminiOAuthDraft,
@@ -125,7 +124,6 @@ import {
   type GeminiSeats,
   geminiError,
   importGeminiProxyText,
-  isGeminiProxy,
   probeGeminiEnvironmentUsage,
   reauthorizeGeminiWithRt,
   syncGeminiEnvironment,
@@ -2273,10 +2271,6 @@ export function GeminiEnvironments({
     () => proxies.data?.proxies ?? [],
     [proxies.data?.proxies]
   )
-  const exits = useMemo(
-    () => proxyPool.filter((proxy) => isGeminiProxy(proxy)),
-    [proxyPool]
-  )
   const seats = useMemo(
     () =>
       geminiSeats(
@@ -2336,19 +2330,15 @@ export function GeminiEnvironments({
     isImport && createdDraft && environment?.auth_state !== 'authorized'
       ? createdDraft.id
       : null
-  const openExits = useMemo(
+  const selection = useMemo(
     () =>
-      exits.filter((proxy) =>
-        geminiProxyHasSeat(proxy.id, seats, retrySeatEnvId)
-      ),
-    [exits, seats, retrySeatEnvId]
+      geminiProxySelection(proxyPool, seats, {
+        envId: retrySeatEnvId,
+        dedicated: proxies.data?.config?.degraded_pool_ids,
+      }),
+    [proxyPool, seats, retrySeatEnvId, proxies.data?.config?.degraded_pool_ids]
   )
-
-  const proxyOptions = geminiProxyChoices(
-    openExits,
-    seats,
-    proxies.data?.config?.degraded_pool_ids
-  )
+  const { openExits, options: proxyOptions } = selection
   const randomReady = proxyOptions.some((option) => option.random)
   const batchCount = batchImport ? (accountImport?.accounts.length ?? 0) : 0
   const randomSeats = proxyOptions.reduce(
@@ -3292,16 +3282,14 @@ export function GeminiEnvironments({
                   </div>
                 </fieldset>
                 <GeminiImportProxy
-                  options={proxyOptions}
-                  exits={exits}
-                  openExits={openExits}
+                  selection={selection}
                   seats={seats}
                   proxyId={proxyId}
                   onSelectProxy={handleSelectProxy}
                   pasteText={proxyPasteText}
                   onPasteTextChange={setProxyPasteText}
                   disabled={busy}
-                  proxiesError={proxies.isError}
+                  status={proxies.status}
                   createdId={createdId}
                 />
               </>

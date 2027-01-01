@@ -120,6 +120,11 @@ vi.mock('react', async (importOriginal) => {
   }
 })
 
+vi.mock('@/components/ui/popover', async (load) => ({
+  ...(await load<typeof import('@/components/ui/popover')>()),
+  PopoverContent: ({ children }: { children: ReactNode }) => <>{children}</>,
+}))
+
 vi.mock('@/components/ui/input', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/ui/input')>()
   return {

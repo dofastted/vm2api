@@ -7,6 +7,7 @@ import {
   type QueryClient,
   type UseMutationOptions,
 } from '@tanstack/react-query'
+import type { ProxyGeo } from '@/types/panel-vm'
 import { api, isApiError } from '@/lib/api'
 import { untilNextPoll } from '@/lib/query-poll'
 import { PROXIES_QUERY_KEY } from '@/features/proxies/queries'
@@ -76,11 +77,8 @@ export type GeminiProxy = {
   host?: string | null
   port?: number | string | null
   latency_ms?: number | null
-  geo?: {
-    ip?: string | null
-    country?: string | null
-    country_code?: string | null
-  } | null
+  geo?: ProxyGeo | null
+  geo_v6?: ProxyGeo | null
   enabled: boolean
   kind: string
   address_family?: number | null
@@ -103,7 +101,7 @@ export const geminiProxyOptions = queryOptions({
 
 const GEMINI_PROXY_KINDS = new Set(['socks5', 'socks5h', 'http'])
 
-export function isGeminiProxy(
+export function geminiProxyReason(
   proxy: GeminiProxy,
   options?: { ownerUserId?: string | null; allowFail?: boolean }
 ) {
@@ -115,15 +113,20 @@ export function isGeminiProxy(
   const ownerAllowed = targetOwner
     ? !proxyOwner || proxyOwner === targetOwner
     : !proxyOwner
-  return (
-    proxy.enabled &&
-    GEMINI_PROXY_KINDS.has(kind) &&
-    proxy.address_family !== 6 &&
-    ownerAllowed &&
-    !proxy.blocked_reason &&
-    proxy.status !== 'dead' &&
-    (options?.allowFail ? true : proxy.status !== 'fail')
+  if (!ownerAllowed || kind === 'local') return 'hidden'
+  if (proxy.address_family === 6) return '不支持 IPv6'
+  if (!GEMINI_PROXY_KINDS.has(kind)) return '协议不支持'
+  if (proxy.blocked_reason) return '出口受限'
+  if (!proxy.enabled) return '已停用'
+  if (
+    proxy.status === 'dead' ||
+    (!options?.allowFail && proxy.status === 'fail')
   )
+    return '不通'
+}
+
+export function isGeminiProxy(...args: Parameters<typeof geminiProxyReason>) {
+  return !geminiProxyReason(...args)
 }
 
 export function geminiProxyAddress(

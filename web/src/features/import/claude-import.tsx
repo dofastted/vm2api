@@ -11,9 +11,9 @@ import { Textarea } from '@/components/ui/textarea'
 import { meQueryOptions } from '@/features/auth/queries'
 import {
   PROXY_RANDOM,
-  type AccountProxyOption,
+  type vmProxySelection,
 } from '@/features/proxies/account-proxy'
-import { AccountProxySelect } from '@/features/proxies/account-proxy-select'
+import { ProxySelect } from '@/features/proxies/proxy-select'
 import {
   normalizeVmConfig,
   VM_MEMORY_LABELS,
@@ -26,9 +26,8 @@ import { AddProxy, BatchSteps } from './import-setup'
 type Props = {
   state: AccountImportFormState
   patch: (fields: Partial<AccountImportFormState>) => void
-  options: AccountProxyOption[]
-  loading: boolean
-  proxyError: boolean
+  selection: ReturnType<typeof vmProxySelection>
+  status: 'pending' | 'error' | 'success'
   onRefresh: () => void
   link?: string
   busy: boolean
@@ -45,9 +44,8 @@ type Props = {
 export function ClaudeImport({
   state,
   patch,
-  options,
-  loading,
-  proxyError,
+  selection,
+  status,
   onRefresh,
   link,
   busy,
@@ -70,6 +68,9 @@ export function ClaudeImport({
       : runtime === 'docker'
         ? '容器 (Docker)'
         : '跟随默认规格'
+  const { options, choices, actions } = selection
+  const loading = status === 'pending'
+  const proxyError = status === 'error'
   const proxy = options.find((p) => p.id === state.proxyId)
   const random = options.some((p) => p.random)
   const available =
@@ -150,11 +151,15 @@ export function ClaudeImport({
               <div className='grid gap-3 sm:grid-cols-[minmax(0,1fr)_12rem]'>
                 <div className='min-w-0 space-y-1.5'>
                   <Label htmlFor='claude-proxy'>出口代理</Label>
-                  <AccountProxySelect
+                  <ProxySelect
                     id='claude-proxy'
-                    value={state.proxyId}
-                    options={options}
-                    disabled={busy || loading}
+                    label='出口代理'
+                    value={state.proxyId || PROXY_RANDOM}
+                    currentId={state.proxyId}
+                    choices={choices}
+                    actions={actions}
+                    status={status}
+                    disabled={busy}
                     onChange={(value) => {
                       setEditing(true)
                       patch({ proxyId: value === PROXY_RANDOM ? '' : value })
