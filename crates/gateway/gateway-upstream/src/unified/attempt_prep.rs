@@ -27,6 +27,7 @@ use super::{
     restore_gemini_idless_continuation_call_ids, run_sanitizer_with_prefix_cache,
     trim_compact_flat_draft, validate_gemini_tool_history_strictly_paired,
 };
+use ring::hmac;
 use scheduler_core::engine::CodexTurn;
 
 pub(super) fn is_model_only_from_overlay(
@@ -509,6 +510,131 @@ pub(super) struct AcquireRequestBuildCtx<'a> {
     pub(super) is_tool_continuation: bool,
     pub(super) has_trailing_tool_results: bool,
     pub(super) deadline: Instant,
+}
+
+static CRAG_REDACTION_KEY: std::sync::LazyLock<Option<hmac::Key>> =
+    std::sync::LazyLock::new(|| {
+        [
+            "VM2API_DB_SECRET",
+            "KIN_DB_SECRET",
+            "VM2API_API_KEY_HASH_SECRET",
+            "KIN_API_KEY_HASH_SECRET",
+        ]
+        .into_iter()
+        .find_map(|name| {
+            let secret = zeroize::Zeroizing::new(std::env::var(name).ok()?);
+            if secret.trim().is_empty() {
+                return None;
+            }
+            let root = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+            let key = hmac::sign(&root, b"vm2api/crag/redaction/v1");
+            Some(hmac::Key::new(hmac::HMAC_SHA256, key.as_ref()))
+        })
+    });
+
+fn crag_redactor(
+    engine: NativeRedactor,
+    server_key: Option<&hmac::Key>,
+    caller: &gateway_store::ApiKeyAuthRecord,
+    session: Option<&str>,
+) -> NativeRedactor {
+    let session = session
+        .and_then(gateway_proto::session_identity::sanitize_explicit_session_id)
+        .filter(|s| !s.starts_with("gcache:") && !caller.id.trim().is_empty());
+    let Some((key, session)) = server_key.zip(session) else {
+        return engine.with_request_nonce(uuid::Uuid::new_v4().as_u128());
+    };
+    let mut scope = hmac::Context::with_key(key);
+    for field in [
+        caller.owner_id.as_deref().unwrap_or(""),
+        caller.id.as_str(),
+        session,
+    ] {
+        scope.update(&(field.len() as u64).to_be_bytes());
+        scope.update(field.as_bytes());
+    }
+    engine.with_session_key(hmac::Key::new(hmac::HMAC_SHA256, scope.sign().as_ref()))
+}
+
+#[test]
+fn crag_redaction_restores_only_values_in_the_current_attempt() {
+    use gateway_ir::AttemptIdMap;
+    use gateway_sanitize::redactor::{PlaceholderStyle, RedactorConfig, SseRedactionRestorer};
+    use serde_json::json;
+
+    let root = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, uuid::Uuid::new_v4().as_bytes());
+    for style in [
+        PlaceholderStyle::KinDoubleBracket,
+        PlaceholderStyle::BracketLabeled,
+    ] {
+        let engine = NativeRedactor::new(RedactorConfig {
+            words: vec!["value-a".into(), "value-b".into(), "REDACT".into()],
+            placeholder_style: style,
+            ..Default::default()
+        });
+        let mask = |key, owner: &str, caller: &str, session, mut body: Value| {
+            let mut ids = AttemptIdMap::new();
+            let api_key = gateway_store::ApiKeyAuthRecord {
+                id: caller.into(),
+                owner_id: Some(owner.into()),
+                ..Default::default()
+            };
+            crag_redactor(engine.clone(), key, &api_key, session)
+                .redact_json_value(&mut body, &mut ids)
+                .unwrap();
+            (body, ids)
+        };
+        let current = |body| mask(Some(&root), "tenant", "key", Some("session"), body);
+        let (previous, _) = current(json!(["value-a", "value-b"]));
+        let (reordered, _) = current(json!(["value-b", "value-a", "value-b"]));
+        assert_eq!(previous[0], reordered[1]);
+        assert_eq!(previous[1], reordered[0]);
+        assert_eq!(reordered[0], reordered[2]);
+        assert_ne!(previous[0], previous[1]);
+        let token = previous[1].as_str().unwrap();
+        let mut forged = token.as_bytes().to_vec();
+        let pos = token.trim_end_matches(']').len() - 1;
+        forged[pos] = if forged[pos] == b'F' { b'0' } else { b'F' };
+        let mut stale = vec![
+            previous[0].clone(),
+            json!(String::from_utf8(forged).unwrap()),
+            json!("[[KIN_REDACT_0001]]"),
+            json!("[[KIN_REDACT_0001_0123456789ABCDEF0123456789ABCDEF]]"),
+        ];
+        for (owner, caller, session) in [
+            ("tenant", "key", "other"),
+            ("tenant", "other", "session"),
+            ("other", "key", "session"),
+        ] {
+            let (foreign, _) = mask(Some(&root), owner, caller, Some(session), json!("value-b"));
+            assert_ne!(foreign, previous[1]);
+            stale.push(foreign);
+        }
+        let original = json!([stale, "value-b"]);
+        let (mut echo, ids) = current(original.clone());
+        assert_eq!(echo, json!([stale, token]));
+        NativeRedactor::restore_json_value(&mut echo, &ids);
+        assert_eq!(echo, original);
+        for value in stale.iter().chain([&previous[1]]) {
+            let text = value.as_str().unwrap();
+            for split in 1..text.len() {
+                let mut sse = SseRedactionRestorer::new();
+                let restored = sse.push_chunk(&text[..split], &ids)
+                    + &sse.push_chunk(&text[split..], &ids)
+                    + &sse.flush(&ids);
+                assert_eq!(restored, if text == token { "value-b" } else { text });
+            }
+        }
+        for (key, caller, session) in [
+            (None, "key", Some("session")),
+            (Some(&root), "", Some("session")),
+            (Some(&root), "key", None),
+            (Some(&root), "key", Some("gcache:shared")),
+        ] {
+            let anonymous = || mask(key, "tenant", caller, session, json!("value-b")).0;
+            assert_ne!(anonymous(), anonymous());
+        }
+    }
 }
 
 pub(super) struct AttemptPrepInput<'a> {
@@ -1394,9 +1520,12 @@ impl FailoverRunner {
                     | TargetChannel::GeminiCrag
             ))
         .then(|| {
-            native_redactor
-                .clone()
-                .with_request_nonce(uuid::Uuid::new_v4().as_u128())
+            crag_redactor(
+                native_redactor.clone(),
+                CRAG_REDACTION_KEY.as_ref(),
+                &ctx.api_key,
+                home_path_seed_id,
+            )
         });
         let native_redactor = scoped_redactor.as_ref().unwrap_or(native_redactor);
         if let Err(red_err) = native_redactor.sanitize(&mut draft, slot_ctx) {

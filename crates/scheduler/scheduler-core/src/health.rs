@@ -1955,6 +1955,8 @@ pub fn apply_c_class_stepped_backoff(
     Some(dur_ms)
 }
 
+pub const GEMINI_MODEL_QUOTA_EXHAUSTED: &str = "gemini_model_quota_exhausted";
+
 #[allow(clippy::too_many_arguments)]
 pub fn apply_gemini_host_scoped_cooldown(
     lease: &ActiveLease,
@@ -1971,8 +1973,10 @@ pub fn apply_gemini_host_scoped_cooldown(
     let is_last_dispatchable = !is_quota
         && !lease.is_probe_one
         && is_last_dispatchable_node_in_pool(lease, snap, nodes, now_ms);
+    let model_quota =
+        is_quota && failure.error_signature.as_deref() == Some(GEMINI_MODEL_QUOTA_EXHAUSTED);
     let raw_scope = resolve_cooldown_scope(lease, failure, true);
-    let scope = if raw_scope.as_str() == "*" {
+    let scope = if model_quota || raw_scope.as_str() == "*" {
         lease.model.clone()
     } else {
         raw_scope
@@ -1990,12 +1994,15 @@ pub fn apply_gemini_host_scoped_cooldown(
         .and_then(effective_rate_limit_reset_ms)
         .filter(|&r| r > now_ms)
         .map(|r| r.saturating_sub(now_ms).max(1_000));
-    let retry_ms = header_reset_ms.or_else(|| {
-        failure
-            .retry_after_sec
-            .filter(|&s| s > 0)
-            .map(|s| s.saturating_mul(1000))
-    });
+    let delay = failure
+        .retry_after_sec
+        .filter(|&s| s > 0)
+        .map(|s| s.saturating_mul(1000));
+    let retry_ms = if model_quota {
+        delay.or(header_reset_ms)
+    } else {
+        header_reset_ms.or(delay)
+    };
     let ladder = if is_quota {
         NODE_COOLDOWN_LADDER_MS
     } else {
@@ -2045,7 +2052,7 @@ pub fn apply_gemini_host_scoped_cooldown(
                 entry.reason = reason.clone();
             }
         }
-        if is_quota && dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+        if is_quota && (model_quota || dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS) {
             penalty_to_persist = Some(NodePenaltyDto {
                 codex_grant: lease.codex_grant.clone(),
                 node_key: lease.node_key.clone(),

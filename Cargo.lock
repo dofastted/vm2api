@@ -1326,6 +1326,7 @@ dependencies = [
  "gateway-proto",
  "parking_lot",
  "regex",
+ "ring",
  "serde",
  "serde_json",
  "thiserror",
