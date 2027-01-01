@@ -22,6 +22,8 @@ describe('login terminal shortcuts', () => {
   it('shows a recovery action when a connected Gemini login never emits a link', () => {
     expect(GEMINI_AUTH_LINK_TIMEOUT_MS).toBe(30_000)
     expect(geminiAuthWaitMessage(false, false)).toContain('正在连接')
+    expect(geminiAuthWaitMessage(false, true)).toContain('30 秒')
+    expect(geminiAuthWaitMessage(false, true)).toContain('重启终端')
     expect(geminiAuthWaitMessage(true, false)).toContain('正在等待')
     expect(geminiAuthWaitMessage(true, true)).toContain('30 秒')
     expect(geminiAuthWaitMessage(true, true)).toContain('重启终端')

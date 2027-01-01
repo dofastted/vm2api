@@ -204,8 +204,6 @@ export const WsTerminal = forwardRef<
       if (!url || url === seenUrl || loginConfirmed || framedError) return
       seenUrl = url
       onAuthUrlRef.current?.(url)
-      if (isGeminiOfficialLogin(officialLogin, authProvider))
-        termRef.current?.focus()
     }
     const term = new Terminal({
       cursorBlink: true,
@@ -446,6 +444,8 @@ export const WsTerminal = forwardRef<
           onConnectionRef.current?.(false)
           pendingMessagesRef.current = []
           if (!framedError && !(officialLogin && loginConfirmed)) {
+            if (isGeminiOfficialLogin(officialLogin, authProvider))
+              onAuthErrorRef.current?.('授权终端已断开，请重启终端生成新链接。')
             const closeNote = formatTerminalCloseNote(event, !!officialLogin)
             if (closeNote) {
               setNote((previous) => previous || closeNote)
@@ -457,6 +457,10 @@ export const WsTerminal = forwardRef<
       .catch((err: Error) => {
         if (disposed) return
         pendingMessagesRef.current = []
+        if (isGeminiOfficialLogin(officialLogin, authProvider))
+          onAuthErrorRef.current?.(
+            '无法连接授权终端。请检查代理、宿主服务和终端名额后重试。'
+          )
         setNote(err.message)
         setPhase('closed')
       })

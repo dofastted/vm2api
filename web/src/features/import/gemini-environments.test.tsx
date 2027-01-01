@@ -717,6 +717,15 @@ test('GeminiLogin exposes terminal OAuth instructions, backfill code form, and c
   expect(html).toContain('粘贴回调链接或授权码')
   expect(html).toContain('使用此环境绑定代理的浏览器')
   expect(html).toContain('agy')
+  expect(html).toContain('<details')
+  expect(html).not.toMatch(/<details[^>]* open/)
+  expect(html).toContain('查看终端')
+  expect(html).toMatch(
+    /<textarea[^>]*readonly=""[^>]*>https:\/\/accounts\.google\.com/i
+  )
+  expect(html.indexOf('打开 Google 授权页')).toBeLessThan(
+    html.indexOf('查看终端')
+  )
 })
 
 test('GeminiOperationError renders remediation guidance and maintenance link for host launch failures', () => {
