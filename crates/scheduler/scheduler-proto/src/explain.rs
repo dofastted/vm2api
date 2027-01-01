@@ -203,6 +203,8 @@ pub struct DecisionExplain {
     /// Daily image limit stopped this request and no other account can recover before day reset.
     #[serde(skip)]
     pub daily_image_limit_exhausted: bool,
+    #[serde(skip)]
+    pub degraded_images_exhausted: bool,
     pub decide_us: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_switch: Option<SlotSwitchExplain>,
@@ -271,6 +273,7 @@ impl DecisionExplain {
             concurrency_only_exhausted: false,
             admitted_before_rank: false,
             daily_image_limit_exhausted: false,
+            degraded_images_exhausted: false,
             decide_us: 0,
             slot_switch: None,
             sticky_escape: None,

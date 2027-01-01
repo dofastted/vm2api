@@ -1553,7 +1553,11 @@ pub fn classify_node_with_state(
         cls.probe_eligible_until_ms = None;
         if cls.exclude_reason.is_none() {
             cls.exclude_reason = Some(ExcludeReason::NotSchedulable);
-            cls.exclude_detail = Some("openai_degraded".to_owned());
+            cls.exclude_detail = Some(if req_opt.is_some_and(|r| r.protocol == "openai.images") {
+                DEGRADED_IMAGES_PAUSED.to_owned()
+            } else {
+                "openai_degraded".to_owned()
+            });
         }
     }
 
@@ -1915,6 +1919,30 @@ pub fn classify_node_with_state(
     (cls, metrics)
 }
 
+pub const DEGRADED_IMAGES_PAUSED: &str = "openai_degraded_images_paused";
+
+pub(crate) fn only_paused_image_slots(req: &AcquireRequest, excluded: &[ExcludedEntry]) -> bool {
+    use ExcludeReason as R;
+    let mut paused = false;
+    for entry in excluded {
+        match entry.reason {
+            R::NotSchedulable if entry.detail == DEGRADED_IMAGES_PAUSED => paused = true,
+            R::ExplicitExclude if req.exclude_nodes.contains(&entry.node) => {}
+            R::MemberDisabled
+            | R::NodeDisabled
+            | R::NodeMissing
+            | R::KeyScopeFiltered
+            | R::TenantMismatch
+            | R::ModelUnsupported
+            | R::CapabilityMismatch
+            | R::PermanentUnschedulable
+            | R::NotSchedulable => {}
+            _ => return false,
+        }
+    }
+    paused
+}
+
 pub(crate) fn openai_degraded_blocks(
     node: &BackendNodeConfig,
     st: &NodeMutable,
@@ -1922,7 +1950,10 @@ pub(crate) fn openai_degraded_blocks(
 ) -> bool {
     node.node_type == NodeType::CodexVm
         && st.openai_degraded_restricted
-        && !req.is_some_and(|r| r.is_admin_diagnostic || r.protocol == "openai.images")
+        && !req.is_some_and(|r| {
+            r.is_admin_diagnostic
+                || (r.protocol == "openai.images" && !st.restrict_images_on_degraded)
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4580,9 +4611,48 @@ mod api_endpoint_protocol_tests {
         img_req.api_key_scope.strict_tenant_only = true;
         img_req.api_key_scope.owner_id = Some(CompactString::const_new(PLATFORM_OWNER_SENTINEL));
         img_req.api_key_scope.allowed_node_keys = vec![deg_node.node_key.clone()];
-        let resp_img = engine.acquire(img_req).await.expect("image key allowed");
+        let resp_img = engine
+            .acquire(img_req.clone())
+            .await
+            .expect("image key allowed");
         assert_eq!(resp_img.selected_node.node_key, deg_node.node_key);
         release_ok(resp_img.lease_id);
+
+        let set_image_policy = |pause: bool| {
+            engine.update_telemetry(TelemetryBatchRequest {
+                source: TelemetrySource::Full,
+                nodes: vec![
+                    serde_json::from_value(serde_json::json!({
+                        "node_key": deg_node.node_key,
+                        "restrict_images_on_degraded": pause,
+                    }))
+                    .unwrap(),
+                ],
+            });
+        };
+        set_image_policy(true);
+        img_req.request_id = "req-img-paused".into();
+        img_req.requested_image_count = 1;
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            engine.acquire(img_req.clone()),
+        )
+        .await
+        .expect("a restricted slot is not a queue target");
+        assert!(blocked.is_err(), "image key received a lease while paused");
+        assert_eq!(engine.health().active_leases, 0);
+        let mut regular_image = img_req.clone();
+        regular_image.request_id = "req-img-other".into();
+        regular_image.api_key_scope = reg.api_key_scope.clone();
+        let other = engine.acquire(regular_image).await.unwrap();
+        assert_eq!(other.selected_node.node_key, ok_node.node_key);
+        release_ok(other.lease_id);
+        set_image_policy(false);
+        img_req.request_id = "req-img-enabled".into();
+        let resumed = engine.acquire(img_req.clone()).await.unwrap();
+        assert_eq!(resumed.selected_node.node_key, deg_node.node_key);
+        release_ok(resumed.lease_id);
+        set_image_policy(true);
 
         let live = engine.live_snapshot();
         let live_deg = live
@@ -4625,6 +4695,10 @@ mod api_endpoint_protocol_tests {
         assert!(engine.acquire(reg.clone()).await.is_err());
 
         push_restriction(Some(false));
+        img_req.request_id = "req-img-recovered".into();
+        let recovered_image = engine.acquire(img_req).await.unwrap();
+        assert_eq!(recovered_image.selected_node.node_key, deg_node.node_key);
+        release_ok(recovered_image.lease_id);
         reg.request_id = "req-after-recovery".into();
         let recovered = engine.acquire(reg).await.expect("plugin recovered");
         assert_eq!(recovered.selected_node.node_key, deg_node.node_key);

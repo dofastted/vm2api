@@ -3193,9 +3193,19 @@ impl SchedulerEngine {
                 cur_pool = next;
                 continue;
             }
+            let paused_only = req.protocol == "openai.images"
+                && admitted.is_empty()
+                && pool_earliest_until.is_none()
+                && admission::only_paused_image_slots(
+                    req,
+                    &explain.excluded[pool_excluded_start..],
+                );
             let mut advanced_fallback = false;
             if let Some(next_id) = cur_pool.fallback_pool_id.as_ref().filter(|_| {
-                routes.is_empty() && !bound_here && req.api_key_scope.image_model_ids.is_none()
+                !paused_only
+                    && routes.is_empty()
+                    && !bound_here
+                    && req.api_key_scope.image_model_ids.is_none()
             }) {
                 if !is_downgraded && visited_pools.len() < 3 && !visited_pools.contains(next_id) {
                     if let Ok(next_pool) = snap.resolve_authorized_pool(next_id, &req.api_key_scope)
@@ -3297,6 +3307,12 @@ impl SchedulerEngine {
                 });
             explain.decide_us = t_total.elapsed().as_micros() as u64;
             explain.daily_image_limit_exhausted = image_limited;
+            explain.degraded_images_exhausted = paused_only
+                && !image_limited
+                && !explain.admitted_before_rank
+                && explain.queue_kind.is_none()
+                && earliest_restricted_until_ms.is_none()
+                && admission::only_paused_image_slots(req, &explain.excluded);
             let now = self.now_ms();
             let retry_after_sec = compute_dynamic_retry_after(
                 if image_limited {
