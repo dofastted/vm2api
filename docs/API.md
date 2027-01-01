@@ -64,7 +64,8 @@ Images 接口按计价目录识别后缀。`gpt-image-2-fast`、`gpt-image-2-pre
 
 - **GPT** 默认用 `gpt-image-2.6-flare`。此前省略 `model` 或传空白时，网关原样转发，未检查 `image_tools`。现在这两种请求也按 `image_tools` 选择并明确发送启用的模型。点名已关闭的 GPT 生图模型仍返回 `400 model_disabled`。
 - **流式保活** 请求设置 `stream: true`、`model` 非空且实际走 Codex 时，网关按配置在等待期间发送 SSE 注释保活。绑定号池、限定资源范围或携带 `x-vm2api-pool` 请求头不影响这条规则。省略或空白 `model` 时不发保活。
-- **Gemini** 默认用 `gemini-nano-banana-3`。直接生图时，点名已注册的生图模型或其别名、省略 `model` 或传空白，均不受面板模型开关影响。只有替换非空的非生图名时才跳过已关闭的模型。`stream: true` 仍返回 JSON。
+- **Gemini** 默认用 `gemini-nano-banana-3`。直接生图时，点名已注册的生图模型或其别名、省略 `model` 或传空白，均不受面板模型开关影响。只有替换非空的非生图名时才跳过已关闭的模型。普通密钥同时指定 `stream: true` 和 `Accept: text/event-stream` 时，网关收到完整图片后逐张发送 SSE 完成事件，不提供生成中的预览。只传 `stream: true` 仍返回 JSON。生图专用密钥使用 Gemini 时请用非流式请求。
+- Gemini 明确返回当前模型额度耗尽和恢复时间后，网关只暂停该账号的这个模型。出图前可按密钥权限、换号上限和请求时限换到其他可用账号。账号并发已满时沿用号池排队设置。额度全部耗尽时返回 HTTP 429，提示最早恢复时间（UTC），`Retry-After` 表示还需等待的秒数。失败不收取出图费用。面板账号的模型状态提示按浏览器本地时间显示预计恢复时间。
 - 密钥的可用模型、号池和平台限制仍然生效。未绑定号池的 API-only 密钥不能调用 OAuth 生图。绑定号池后，替换模型与直接点名该生图模型受相同的授权限制，原请求名也须符合密钥的可用模型规则。
 
 使用记录的 `requested_model` 保留传入的名称，`upstream_model` 记录实际发出的模型，`pricing_model` 和 `actual_cost` 记录计价依据与实扣金额。出图后缺少足以核价的用量时仍计一次请求，标记 `unpriced` 和 `image_usage_incomplete`，金额留空。生图专用密钥仍按其独立的授权和计价方式处理。

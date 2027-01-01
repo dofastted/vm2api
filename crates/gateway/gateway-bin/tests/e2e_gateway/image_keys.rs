@@ -34,7 +34,7 @@ impl FleetSnapshotStore for ImageFleet {
     }
     fn get_vm(&self, id: &str) -> Option<Arc<VmRuntimeRecord>> {
         let kind = match id {
-            "g" => "gemini_env",
+            "g" | "g1" | "g2" | "g3" | "g4" => "gemini_env",
             "o" | "free" | "plat" => "codex_vm",
             _ => return None,
         };
@@ -2686,6 +2686,290 @@ async fn check_image_rejections(spare: bool, cases: &[(u16, &str, Option<&str>, 
     drop(db);
     kernel.abort();
     gateway.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gemini_image_quota_parallel_routes() {
+    use axum::{Json, response::IntoResponse, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    const MODEL: &str = "gemini-nano-banana-3";
+    #[derive(Default)]
+    struct Hits {
+        by_account: [AtomicUsize; 4],
+        active: AtomicUsize,
+        peak: AtomicUsize,
+        rejected: AtomicUsize,
+        successful: std::sync::Mutex<Vec<String>>,
+    }
+    let mut failures = Vec::new();
+    for (route, stream, dedicated) in [
+        ("images", false, true),
+        ("images", false, false),
+        ("images", true, false),
+        ("native", false, false),
+        ("native", true, false),
+    ] {
+        for count in [1, 2, 4, 8, 0] {
+            let Some(pg) = TestPg::open("gem_img").await else {
+                return;
+            };
+            seed(&pg).await;
+            let db = pg.pool.get().await.unwrap();
+            db.batch_execute(
+                r#"UPDATE api_keys SET rpm=0,max_concurrency=16,allowed_models='["gemini-nano-banana-3"]';
+                UPDATE api_key_pool_bindings SET pool_id='p1' WHERE api_key_id='ak_e2e_1'"#,
+            ).await.unwrap();
+            let tmp = TempDir::new("gi");
+            let dir = tmp.path.join("data/run");
+            std::fs::create_dir_all(&dir).unwrap();
+            let socket = tokio::net::UnixListener::bind(dir.join("craggemini.sock")).unwrap();
+            let hits = Arc::new(Hits::default());
+            let log = hits.clone();
+            let mock = Router::new()
+                .route("/infer-admit", post(|| async { Json(json!({"allowed":true})) }))
+                .fallback(post(move |uri: axum::http::Uri, Json(body): Json<Value>| {
+                    let log = log.clone();
+                    async move {
+                        if let Some(reason @ ("partial" | "veto")) = body["prompt"].as_str() {
+                            log.rejected.fetch_add(1, SeqCst);
+                            let mut denial = json!({
+                                "error":"You have exhausted your capacity on this model. Your quota will reset after 1h.",
+                                "failoverable":reason != "veto"
+                            });
+                            if reason == "partial" {
+                                denial["data"] = json!([{"b64_json":PNG}]);
+                            }
+                            return (StatusCode::TOO_MANY_REQUESTS, Json(denial)).into_response();
+                        }
+                        let i = (1..=4).find(|i| uri.path().contains(&format!("g{i}/")))
+                            .unwrap_or_else(|| panic!("{uri}")) - 1;
+                        log.by_account[i].fetch_add(1, SeqCst);
+                        if i < 2 || count == 0 {
+                            let delay = ["3h55m24s", "55h37m48s", "45s", "1d"][i];
+                            let denial = json!({
+                                "code":"rate_limit_exceeded", "retryable":true,
+                                "failoverable":true, "source":"upstream_http",
+                                "error":format!("You have exhausted your capacity on this model. Your quota will reset after {delay}."),
+                            });
+                            return (StatusCode::TOO_MANY_REQUESTS, Json(denial)).into_response();
+                        }
+                        let active = log.active.fetch_add(1, SeqCst) + 1;
+                        log.peak.fetch_max(active, SeqCst);
+                        tokio::time::sleep(Duration::from_millis(90)).await;
+                        log.active.fetch_sub(1, SeqCst);
+                        let text = body.to_string();
+                        let prompt = (0..count).map(|j| format!("draw-{j}"))
+                            .find(|p| text.contains(p)).unwrap();
+                        log.successful.lock().unwrap().push(prompt);
+                        if uri.path().contains("/images/") {
+                            return Json(json!({
+                                "data":[{"b64_json":PNG}],
+                                "usage":{"input_tokens":5,"output_tokens":40,"total_tokens":45}
+                            })).into_response();
+                        }
+                        let frame = json!({
+                            "candidates":[{"content":{"role":"model", "parts":[
+                                {"inlineData":{"mimeType":"image/png","data":PNG}}
+                            ]},"finishReason":"STOP"}],
+                            "usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":40,"totalTokenCount":45}
+                        });
+                        ([("content-type", "text/event-stream")], format!("data: {frame}\n\n")).into_response()
+                    }
+                }));
+            let server = tokio::spawn(async move { axum::serve(socket, mock).await.unwrap() });
+            let mut wired = image_runtime(&pg, &tmp).await;
+            wire_image_clients(&mut wired, &tmp);
+            let engine = &wired.dataplane.engine;
+            let nodes: Vec<_> = (1..=4).map(|i| json!({
+                "node_key":format!("gemini_env:g{i}"),"node_type":"gemini_env",
+                "node_id":format!("g{i}"),"provider":"google", "weight_tier":100-i*10,
+                "weight_tier_mode":"manual","capacity":{"max_concurrency":2},"supported_models":[MODEL]
+            })).collect();
+            let version = engine.config_snapshot().config_version() + 1;
+            let config = json!({
+                "config_version":version, "nodes":nodes,
+                "pools":[{"id":"p1","provider_scope":"google","members":nodes}]
+            });
+            assert!(
+                engine
+                    .sync_config(scheduler_proto::ConfigSyncRequest {
+                        config_version: version,
+                        config_snapshot: serde_json::from_value(config).unwrap()
+                    })
+                    .applied
+            );
+            let state = GatewayHttpState::new(
+                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+                Some(wired.dataplane.clone()),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            use gateway_bin::image_transport::{GatewayConnection, GatewayListener};
+            let gateway = tokio::spawn(async move {
+                axum::serve(
+                    GatewayListener(listener),
+                    build_gateway_router(state)
+                        .into_make_service_with_connect_info::<GatewayConnection>(),
+                )
+                .await
+                .unwrap()
+            });
+            let client = reqwest::Client::new();
+            let mut calls = tokio::task::JoinSet::new();
+            for j in 0..count.max(1) {
+                let prompt = format!("draw-{j}");
+                let (path, body) = if route == "images" {
+                    (
+                        "/v1/images/generations".to_owned(),
+                        json!({"model":MODEL,"prompt":prompt,"stream":stream}),
+                    )
+                } else {
+                    let op = if stream {
+                        "streamGenerateContent?alt=sse"
+                    } else {
+                        "generateContent"
+                    };
+                    (
+                        format!("/v1beta/models/{MODEL}:{op}"),
+                        json!({"contents":[{"role":"user","parts":[{"text":prompt}]}],"generationConfig":{"responseModalities":["TEXT","IMAGE"]}}),
+                    )
+                };
+                let req = client
+                    .post(format!("http://{addr}{path}"))
+                    .header(
+                        "accept",
+                        if stream {
+                            "text/event-stream"
+                        } else {
+                            "application/json"
+                        },
+                    )
+                    .bearer_auth(if dedicated { IMAGE } else { STANDARD })
+                    .json(&body)
+                    .timeout(Duration::from_secs(15));
+                if count == 0 {
+                    for pass in 0..2 {
+                        let res = req.try_clone().unwrap().send().await.unwrap();
+                        let status = res.status();
+                        let delay = res
+                            .headers()
+                            .get("retry-after")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| v.parse::<u64>().ok());
+                        let text = res.text().await.unwrap();
+                        let dist = hits.by_account.each_ref().map(|v| v.load(SeqCst));
+                        let result = format!(
+                            "empty {route} stream={stream} dedicated={dedicated} pass={pass} status={status} delay={delay:?} dist={dist:?} body={text}"
+                        );
+                        eprintln!("{result}");
+                        if status != 429
+                            || !matches!(delay, Some(43..=45))
+                            || !text.contains("最早恢复")
+                            || dist != [1; 4]
+                        {
+                            failures.push(result);
+                        }
+                    }
+                    break;
+                }
+                calls.spawn(async move {
+                    let res = req.send().await.unwrap();
+                    let status = res.status();
+                    let is_sse = res
+                        .headers()
+                        .get("content-type")
+                        .is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"));
+                    let text = res.text().await.unwrap();
+                    (status, text, is_sse)
+                });
+            }
+            let mut delivered = 0;
+            let mut error = None;
+            while let Some(call) = calls.join_next().await {
+                let (status, text, is_sse) = call.unwrap();
+                if status == 200 && text.matches(PNG).count() == 1 {
+                    delivered += 1;
+                    if is_sse != stream {
+                        failures.push(format!("{route} stream={stream} got sse={is_sse}"));
+                    }
+                } else {
+                    error = Some((status, text.chars().take(220).collect::<String>()));
+                }
+            }
+            if count == 1 && route == "images" {
+                for (index, reason) in ["partial", "veto"].into_iter().enumerate() {
+                    let denial = client
+                        .post(format!("http://{addr}/v1/images/generations"))
+                        .bearer_auth(if dedicated { IMAGE } else { STANDARD })
+                        .json(&json!({"model":MODEL, "prompt":reason, "stream":stream}))
+                        .timeout(Duration::from_secs(5))
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(denial.status(), 429);
+                    assert_eq!(hits.rejected.load(SeqCst), index + 1);
+                    assert!(!denial.text().await.unwrap().contains(PNG));
+                }
+            }
+            if dedicated {
+                until("image settlement", async || {
+                    db.query_one("SELECT NOT EXISTS (SELECT FROM image_billing_holds)", &[])
+                        .await
+                        .unwrap()
+                        .get(0)
+                })
+                .await;
+            }
+            wired
+                .dataplane
+                .log_sink
+                .drain(Duration::from_secs(3))
+                .await
+                .unwrap();
+            let row = db
+                .query_one(
+                    "SELECT (SELECT count(*) FROM billing_applied_ops),
+                        (SELECT count(*) FROM image_billing_holds),
+                        (SELECT count(*) FROM usage_logs WHERE status=200),
+                        (SELECT max(attempt_count) FROM usage_logs)",
+                    &[],
+                )
+                .await
+                .unwrap();
+            let (ops, holds, usage, attempts) = (
+                row.get::<_, i64>(0),
+                row.get::<_, i64>(1),
+                row.get::<_, i64>(2),
+                row.get::<_, Option<i32>>(3),
+            );
+            let dist = hits.by_account.each_ref().map(|x| x.load(SeqCst));
+            let peak = hits.peak.load(SeqCst);
+            let mut successful = hits.successful.lock().unwrap().clone();
+            successful.sort();
+            let result = format!(
+                "{route} stream={stream} dedicated={dedicated} n={count} delivered={delivered} dist={dist:?} peak={peak} ops={ops} holds={holds} usage={usage} attempts={attempts:?} error={error:?}"
+            );
+            eprintln!("{result}");
+            if delivered != count
+                || successful != (0..count).map(|j| format!("draw-{j}")).collect::<Vec<_>>()
+                || holds != 0
+                || ops != count as i64
+                || usage != count as i64
+                || (count == 1 && (attempts != Some(3) || dist != [1, 1, 1, 0]))
+                || (count >= 4 && (peak < 2 || dist[2] == 0 || dist[3] == 0))
+                || peak > 4
+            {
+                failures.push(result);
+            }
+            server.abort();
+            gateway.abort();
+            wired.stop_background_jobs();
+            drop(db);
+            pg.cleanup().await;
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[cfg(unix)]

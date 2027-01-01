@@ -2299,6 +2299,67 @@ pub(super) async fn gemini_host_unbrick_via_credential_replaced_unrest_and_gener
     assert!(eng.live_snapshot().nodes[0].schedulable);
 }
 
+#[tokio::test]
+async fn gemini_model_quota_survives_restart_until_expiry_or_explicit_recovery() {
+    const MODEL: &str = "gemini-nano-banana-3";
+    const KEY: &str = "gemini_env:a";
+    let clock = Arc::new(ManualClock::new(BAN_T0));
+    let config = gemini_host().config_snapshot().raw.clone();
+    let boot = |active_penalties| {
+        let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: "image-quota".into(),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: config.clone(),
+            active_penalties,
+            ..Default::default()
+        });
+        model_result(&engine, 200, "");
+        engine
+    };
+    let image = |id| AcquireRequest {
+        model: MODEL.into(),
+        no_queue: true,
+        ..gemini_health_req(id)
+    };
+    for seconds in [45, 200268] {
+        let engine = boot(vec![]);
+        let lease = engine.acquire(image("draw")).await.unwrap();
+        let until = clock.now_ms() + seconds * 1000;
+        engine.release(ReleaseRequest {
+            lease_id: lease.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(429),
+            error_class: Some(ErrorClass::QuotaExhausted),
+            error_signature: Some("gemini_model_quota_exhausted".into()),
+            retry_after_sec: Some(seconds),
+            ..Default::default()
+        });
+        assert_eq!(engine.model_cooldown_until_ms(KEY, MODEL), until);
+        let batch = engine.drain_persistence(DrainRequest::default()).unwrap();
+        assert_eq!(batch.penalty_upserts.len(), 1);
+        let restored = boot(batch.penalty_upserts.clone());
+        assert_eq!(restored.model_cooldown_until_ms(KEY, MODEL), until);
+        let text = restored.acquire(gemini_health_req("text")).await.unwrap();
+        release_ok(&restored, &text.lease_id);
+        assert!(restored.acquire(image("blocked")).await.is_err());
+        let live = restored.live_snapshot();
+        assert_eq!(live.nodes[0].model_cooldowns[0].cooldown_until_ms, until);
+        let cleared = engine.unrest(UnrestRequest {
+            node_key: KEY.into(),
+            model_scope: Some(MODEL.into()),
+            ..Default::default()
+        });
+        assert_eq!(cleared.cleared_cooldowns, 1);
+        let early = engine.acquire(image("early")).await.unwrap();
+        release_ok(&engine, &early.lease_id);
+        clock.advance_ms(seconds * 1000);
+        let again = restored.acquire(image("after")).await.unwrap();
+        release_ok(&restored, &again.lease_id);
+    }
+}
+
 pub(super) async fn gemini_host_429_529_model_scoped_and_c_class_anti_avalanche_and_no_recheck() {
     let clock = Arc::new(ManualClock::new(BAN_T0));
     let mut config = gemini_health_pool(&["a", "b"])

@@ -306,6 +306,25 @@ impl SchedulerEngine {
         snap: &IndexedSnapshot,
         now: u64,
     ) -> FailureVerdict {
+        if lease.node_type == NodeType::GeminiEnv
+            && failure.http_status == 429
+            && failure.error_class == ErrorClass::QuotaExhausted
+            && failure.error_signature.as_deref() == Some(health::GEMINI_MODEL_QUOTA_EXHAUSTED)
+            && failure.retry_after_sec.is_some_and(|delay| delay > 0)
+        {
+            health::apply_gemini_host_scoped_cooldown(
+                lease,
+                failure,
+                failure.error_class,
+                Some(snap),
+                &self.nodes,
+                &self.delta_ring,
+                &self.events,
+                now,
+            );
+            self.persistence_wake.notify_one();
+            return FailureVerdict::Recorded;
+        }
         if self.health_tracker.uses_gemini_model_test(&lease.node_key) {
             let _guard = self.health_tracker.lock_codex(&lease.node_key);
             let eff_class = health::infer_error_class(failure);

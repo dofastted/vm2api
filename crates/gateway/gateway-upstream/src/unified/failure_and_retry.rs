@@ -1696,6 +1696,18 @@ pub(super) fn render_pending_terminal_response(
     panel_diagnostics: bool,
     is_pinned_diagnostic: bool,
 ) -> RenderedClientResponse {
+    if pending.canonical.code == scheduler_core::health::GEMINI_MODEL_QUOTA_EXHAUSTED
+        && let Some(seconds) = pending.client_retry_after_sec
+    {
+        let mut response = gateway_proto::wire::error_localize::write_error_verbatim(
+            inbound_proto,
+            &pending.canonical,
+        );
+        response
+            .headers
+            .insert(http::header::RETRY_AFTER, HeaderValue::from(seconds));
+        return response;
+    }
     if pending.canonical.code == "codex_submission_uncertain" && !pending.canonical.retryable {
         return with_no_retry_header(write_error_as(inbound_proto, &pending.canonical));
     }

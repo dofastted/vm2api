@@ -1066,6 +1066,7 @@ impl FailoverRunner {
         > = None;
         let mut distinct_nodes: HashSet<NodeKey> = HashSet::new();
         let mut gemini_429_nodes_hit: HashSet<NodeKey> = HashSet::new();
+        let mut gemini_model_reset: Option<u64> = None;
         // Distinct nodes that answered this request with the Codex account-level "model not
         // supported" wording; a second one stops the failover (see
         // `resolve_unified_pre_commit_failure`).
@@ -1361,7 +1362,23 @@ impl FailoverRunner {
                                 &cids,
                             );
                         }
-                        if let Some(fail) = last_attempt_failure.take() {
+                        if let Some(mut fail) = last_attempt_failure.take() {
+                            if fail.canonical.code
+                                == scheduler_core::health::GEMINI_MODEL_QUOTA_EXHAUSTED
+                                && let Some(at) = crate::quota_headers::gemini_pool_reset_ms(
+                                    self.engine(),
+                                    sched_model,
+                                    &sched_err,
+                                )
+                            {
+                                fail.canonical.message =
+                                    crate::quota_headers::gemini_model_quota_message(at);
+                                fail.client_retry_after_sec = Some(
+                                    at.saturating_sub(self.engine().now_ms())
+                                        .div_ceil(1000)
+                                        .max(1),
+                                );
+                            }
                             let resp = render_pending_terminal_response(
                                 inbound_proto,
                                 &fail,
@@ -1458,7 +1475,20 @@ impl FailoverRunner {
                                 self.engine(),
                                 &sched_err,
                             );
-                        let guard = if withdrawn {
+                        let reset = crate::quota_headers::gemini_pool_reset_ms(
+                            self.engine(),
+                            sched_model,
+                            &sched_err,
+                        );
+                        let guard = if let Some(until) = reset {
+                            Some(CanonicalStreamError {
+                                code: scheduler_core::health::GEMINI_MODEL_QUOTA_EXHAUSTED.into(),
+                                message: crate::quota_headers::gemini_model_quota_message(until),
+                                status: 429,
+                                retryable: true,
+                                is_context_length_exceeded: false,
+                            })
+                        } else if withdrawn {
                             if host_wait
                                 .recovered(
                                     self.gemini_client(),
@@ -1495,6 +1525,23 @@ impl FailoverRunner {
                             guard.as_ref(),
                         );
                         if let Some(canonical) = guard {
+                            if let Some(until) = reset {
+                                let mut response =
+                                    gateway_proto::wire::error_localize::write_error_verbatim(
+                                        inbound_proto,
+                                        &canonical,
+                                    );
+                                response.headers.insert(
+                                    http::header::RETRY_AFTER,
+                                    HeaderValue::from(
+                                        until
+                                            .saturating_sub(self.engine().now_ms())
+                                            .div_ceil(1000)
+                                            .max(1),
+                                    ),
+                                );
+                                return Ok(UnifiedExecutionOutcome::Immediate(response));
+                            }
                             let mut response = write_error_as(inbound_proto, &canonical);
                             if withdrawn {
                                 response.headers.insert(
@@ -4831,6 +4878,20 @@ impl FailoverRunner {
                             class.error_class
                         };
                     let siwc_auth_dead = target_channel == TargetChannel::Siwc && class.auth_dead;
+                    let client_retry_after_sec = if target_channel == TargetChannel::GeminiCrag
+                        && class.reason == scheduler_core::health::GEMINI_MODEL_QUOTA_EXHAUSTED
+                        && let Some(seconds) = class.retry_after_sec
+                    {
+                        let now = self.engine().now_ms();
+                        let until = now.saturating_add(seconds.saturating_mul(1000));
+                        let earliest = gemini_model_reset.map_or(until, |at| at.min(until));
+                        gemini_model_reset = Some(earliest);
+                        canonical.message =
+                            crate::quota_headers::gemini_model_quota_message(earliest);
+                        Some(earliest.saturating_sub(now).div_ceil(1000).max(1))
+                    } else {
+                        None
+                    };
                     let pending = PendingAttemptFailure {
                         scheduler_signature: if image_blocked {
                             Some(class.reason.clone())
@@ -4850,7 +4911,7 @@ impl FailoverRunner {
                         canonical: canonical.clone(),
                         error_class: failure_error_class,
                         retry_after_sec: local_cooldown_sec.or(class.retry_after_sec),
-                        client_retry_after_sec: None,
+                        client_retry_after_sec,
                         quota_headers: non_2xx_quota_headers,
                         cooldown_scope: gap_cooldown_scope
                             .or_else(|| fable_cooldown_scope(class.reason.as_str())),
@@ -7583,10 +7644,11 @@ impl FailoverRunner {
             home_node_key = None;
             pinned_anthropic_cache_ttl = None;
             let hard_exclude_last = last_attempt_failure.as_ref().is_some_and(|f| {
-                matches!(
-                    f.error_class,
-                    ErrorClass::PermanentBan | ErrorClass::AuthError | ErrorClass::Client4xx
-                )
+                f.canonical.code == scheduler_core::health::GEMINI_MODEL_QUOTA_EXHAUSTED
+                    || matches!(
+                        f.error_class,
+                        ErrorClass::PermanentBan | ErrorClass::AuthError | ErrorClass::Client4xx
+                    )
             });
             let repeat_exhausted = queue_recovered
                 || node_attempt_counts
