@@ -3554,9 +3554,45 @@ fn native_passthrough_compensates_web_search_history_in_lite_and_standard_modes(
     let input = body["input"].as_array().unwrap();
     assert_eq!(input.len(), 4);
     assert_eq!(input[2]["type"], "additional_tools");
+    assert_eq!(input[2]["role"], "developer");
     assert_eq!(input[2]["tools"][0]["type"], "web_search");
     assert_eq!(input[3]["type"], "compaction_trigger");
     assert_eq!(body["tools"], json!([]));
+
+    let non_lite_additional_raw = json!({
+        "model": "gpt-6.3-astra",
+        "input": [
+            {"type": "additional_tools", "role": "developer", "tools": []},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "search"}]},
+            {"type": "web_search_call", "id": "ws_2", "status": "completed", "action": {"type": "search", "query": "rust"}},
+            {"type": "compaction_trigger"}
+        ],
+        "tools": []
+    });
+    let non_lite_req = OpenAiResponsesWireParser
+        .parse_normalized(
+            &serde_json::to_vec(&non_lite_additional_raw).unwrap(),
+            &HeaderMap::new(),
+        )
+        .unwrap();
+    let non_lite_out = CodexOAuthBuilder::new()
+        .with_envelope_config(CodexKernelEnvelopeConfig {
+            raw_inbound_body: Some(non_lite_additional_raw),
+            ..CodexKernelEnvelopeConfig::default()
+        })
+        .fill(
+            &AttemptDraft::from_shared(Arc::new(non_lite_req)),
+            &SlotContext::new(TargetChannel::CodexOAuth, "vm-search-non-lite"),
+        )
+        .unwrap();
+    let non_lite_body = non_lite_out.transport_envelope.unwrap()["body"].clone();
+    let non_lite_input = non_lite_body["input"].as_array().unwrap();
+    assert_eq!(non_lite_input.len(), 5);
+    assert_eq!(non_lite_input[3]["type"], "additional_tools");
+    assert_eq!(non_lite_input[3]["role"], "developer");
+    assert_eq!(non_lite_input[3]["tools"][0]["type"], "web_search");
+    assert_eq!(non_lite_input[4]["type"], "compaction_trigger");
+    assert_eq!(non_lite_body["tools"], json!([]));
 }
 
 #[test]
