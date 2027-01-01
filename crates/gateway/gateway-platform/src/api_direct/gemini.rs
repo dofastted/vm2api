@@ -571,6 +571,7 @@ fn build_gemini_direct_tools_and_config(
         fn_decls.push(Value::Object(decl));
     }
 
+    crate::gemini_native::retain_allowed_functions(draft, &mut fn_decls, None);
     let mut tools_arr: Vec<Value> = Vec::new();
     if !fn_decls.is_empty() {
         tools_arr.push(json!({ "functionDeclarations": fn_decls }));
@@ -593,24 +594,15 @@ fn build_gemini_direct_tools_and_config(
                 }
             })),
             ToolChoice::Allowed { submode, tools } => {
-                let mode = if submode.eq_ignore_ascii_case("any")
-                    || submode.eq_ignore_ascii_case("required")
-                {
-                    "ANY"
-                } else {
-                    "AUTO"
-                };
-                let allowed: Vec<&str> = tools
+                let allowed = tools
                     .iter()
                     .map(|n| draft.id_map.to_upstream_tool_name(n.trim()))
                     .filter(|n| !n.is_empty())
+                    .map(str::to_owned)
                     .collect();
-                Some(json!({
-                    "functionCallingConfig": {
-                        "mode": mode,
-                        "allowedFunctionNames": allowed,
-                    }
-                }))
+                Some(crate::gemini_native::allowed_function_config(
+                    submode, allowed,
+                ))
             }
         }
     } else {
@@ -652,6 +644,7 @@ fn build_gemini_direct_generation_config(
     if let Some(seed) = params.seed {
         cfg.insert("seed".to_owned(), json!(seed));
     }
+    crate::gemini_native::apply_gemini_penalties(&mut cfg, params);
     if let Some(img_cfg) = &draft.passthrough().gemini_image_config {
         cfg.insert(
             "imageConfig".to_owned(),
@@ -675,7 +668,10 @@ fn build_gemini_direct_generation_config(
                 .and_then(|js| js.get("schema"))
                 .or_else(|| rf.get("schema"))
             {
-                cfg.insert("responseJsonSchema".to_owned(), schema.clone());
+                cfg.insert(
+                    "responseJsonSchema".to_owned(),
+                    gateway_proto::wire::gemini::lower_openapi_schema_types(schema),
+                );
             }
         } else if let Some(enum_values) = crate::enum_response_format_values(rf) {
             cfg.insert(
@@ -696,7 +692,13 @@ fn build_gemini_direct_generation_config(
         if let Some(think_cfg) =
             build_gemini_direct_thinking_config(draft, bare_model, implied_effort)
         {
-            cfg.insert("thinkingConfig".to_owned(), think_cfg);
+            cfg.insert(
+                "thinkingConfig".to_owned(),
+                crate::gemini_native::apply_gemini_thinking_minimum(
+                    &bare_model.to_ascii_lowercase(),
+                    think_cfg,
+                ),
+            );
         }
     }
 

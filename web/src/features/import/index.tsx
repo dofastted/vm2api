@@ -2,7 +2,17 @@ import { lazy, Suspense, useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useSearch } from '@tanstack/react-router'
 import { VIEW_TITLES, hasPanelView } from '@/config/nav'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import {
+  ArrowLeft,
+  ArrowRight,
+  ChevronDown,
+  FileJson,
+  ListOrdered,
+  SlidersHorizontal,
+  Wrench,
+} from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import { ModelVendorIcon } from '@/components/model-vendor-icon'
 import { PageHeader } from '@/components/page-header'
 import { SectionSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
@@ -35,7 +45,80 @@ const SiwcBatch = lazy(() =>
   import('./siwc-batch').then((m) => ({ default: m.SiwcBatch }))
 )
 
-const ADMIN_TABS = ['account', 'gemini', 'codex', 'siwc']
+const platforms = [
+  ['claude', 'Claude', '浏览器授权，确认后新建槽位', 'claude-sonnet-4'],
+  ['codex', 'Codex', '批量授权、账号文件或 ChatGPT 登录', 'gpt-5'],
+  ['gemini', 'Gemini', '登录 Google 或导入账号文件', 'gemini-2.5-pro'],
+] as const
+
+function ImportChoices() {
+  return (
+    <div className='space-y-5'>
+      <nav aria-label='选择账号平台' className='grid gap-3 lg:grid-cols-3'>
+        {platforms.map(([tab, title, detail, model]) => (
+          <Link
+            key={tab}
+            to='/import'
+            search={{ tab }}
+            className='group flex min-w-0 items-center gap-3 rounded-xl border bg-card p-4 transition-colors hover:border-primary/60 hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-ring lg:flex-wrap lg:p-5'
+          >
+            <span
+              aria-hidden='true'
+              className='grid size-11 shrink-0 place-items-center rounded-lg border bg-background'
+            >
+              <ModelVendorIcon modelId={model} className='size-6' />
+            </span>
+            <span className='min-w-0 flex-1 space-y-1 lg:order-last lg:basis-full'>
+              <span className='block font-semibold'>{title}</span>
+              <span className='block text-sm text-muted-foreground'>
+                {detail}
+              </span>
+            </span>
+            <ArrowRight
+              aria-hidden
+              className='ms-auto size-4 shrink-0 text-muted-foreground group-hover:text-foreground'
+            />
+          </Link>
+        ))}
+      </nav>
+      <details className='group rounded-xl border bg-card'>
+        <summary className='flex min-h-12 cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-sm font-medium'>
+          更多方式
+          <ChevronDown
+            aria-hidden
+            className='size-4 transition-transform group-open:rotate-180'
+          />
+        </summary>
+        <div className='grid gap-1 border-t p-2 sm:grid-cols-2 lg:grid-cols-4'>
+          {(
+            [
+              ['package', '导入 JSON 包', FileJson],
+              ['manual', '手动配置', Wrench],
+              ['onboard', '按步骤建槽', ListOrdered],
+              ['account', '高级参数', SlidersHorizontal],
+            ] as const
+          ).map(([tab, label, Icon]) => (
+            <Button
+              key={tab}
+              asChild
+              variant='ghost'
+              className='min-h-11 justify-start'
+            >
+              <Link to='/import' search={{ tab }}>
+                <Icon aria-hidden />
+                {label}
+              </Link>
+            </Button>
+          ))}
+        </div>
+      </details>
+    </div>
+  )
+}
+
+function ImportSkeleton() {
+  return <SectionSkeleton titleWidth='w-28' showDescription={false} rows={8} />
+}
 
 function OnboardWithSpec({
   spec,
@@ -94,101 +177,113 @@ export function ImportPage() {
     from: '/_authenticated/import',
     select: (search) => search.spec,
   })
-  const [selected, setSelected] = useState<{
-    requested?: string
-    tab: string
-  }>()
-  const defaultTab = isAdmin ? 'account' : 'onboard'
-  const tab =
-    selected && selected.requested === requested
-      ? selected.tab
-      : requested || defaultTab
-  const activeTab =
-    ADMIN_TABS.includes(tab) && meResolved && !isAdmin ? 'onboard' : tab
+  const activeTab = isAdmin
+    ? requested
+    : requested === 'package'
+      ? 'package'
+      : meResolved
+        ? 'onboard'
+        : undefined
   const onboardActive = activeTab === 'onboard'
-  const [onboardVisited, setOnboardVisited] = useState(onboardActive)
-  useEffect(() => {
-    if (onboardActive && !onboardVisited) {
-      setOnboardVisited(true)
-    }
-  }, [onboardActive, onboardVisited])
-  const onboardMounted = onboardVisited || onboardActive
   const siwcActive = activeTab === 'siwc'
-  const [siwcVisited, setSiwcVisited] = useState(siwcActive)
+  const accountActive = activeTab === 'account' || activeTab === 'manual'
+  const [onboard, setOnboard] = useState<{ spec?: string }>()
+  const [siwcVisited, setSiwcVisited] = useState(false)
+  const [account, setAccount] = useState<'account' | 'manual'>()
   useEffect(() => {
-    if (siwcActive && !siwcVisited) {
-      setSiwcVisited(true)
-    }
-  }, [siwcActive, siwcVisited])
-  const siwcMounted = siwcVisited || siwcActive
-  const accountActive = activeTab === 'account'
-  const [accountVisited, setAccountVisited] = useState(accountActive)
-  useEffect(() => {
-    if (accountActive && !accountVisited) {
-      setAccountVisited(true)
-    }
-  }, [accountActive, accountVisited])
-  const accountMounted = accountVisited || accountActive
-  const dash = useQuery({
-    ...dashboardQueryOptions(),
-    enabled: onboardMounted,
-  })
+    if (onboardActive) setOnboard({ spec })
+    if (siwcActive) setSiwcVisited(true)
+    if (activeTab === 'account' || activeTab === 'manual') setAccount(activeTab)
+  }, [activeTab, onboardActive, siwcActive, spec])
+  const onboardMounted = onboardActive || !!onboard
+  const onboardSpec = onboardActive ? spec : onboard?.spec
+  const accountMode = accountActive ? activeTab : account
+  const dash = useQuery({ ...dashboardQueryOptions(), enabled: onboardMounted })
   return (
     <PageHeader
       title={VIEW_TITLES.import}
-      description='支持账号级 OAuth 自动回填或全项手动配置导入，以及按步骤上线一台槽位。'
+      description={isAdmin && !activeTab ? '选择要导入的账号平台。' : undefined}
     >
-      <Tabs
-        value={activeTab}
-        onValueChange={(nextTab) => {
-          if (nextTab === 'onboard') setOnboardVisited(true)
-          if (nextTab === 'siwc') setSiwcVisited(true)
-          if (nextTab === 'account') setAccountVisited(true)
-          setSelected({ requested, tab: nextTab })
-        }}
-        className='max-w-6xl gap-6'
-      >
-        <TabsList className='h-auto flex-wrap justify-start'>
-          {isAdmin ? <TabsTrigger value='account'>账号导入</TabsTrigger> : null}
-          <TabsTrigger value='onboard'>按步骤建槽</TabsTrigger>
-          <TabsTrigger value='package'>导入 JSON 包</TabsTrigger>
-          {isAdmin ? <TabsTrigger value='codex'>Codex 批量</TabsTrigger> : null}
-          {isAdmin ? (
-            <TabsTrigger value='siwc'>ChatGPT 批量 (SIWC)</TabsTrigger>
-          ) : null}
-          {isAdmin ? <TabsTrigger value='gemini'>Gemini</TabsTrigger> : null}
-        </TabsList>
-        <TabsContent
-          value='onboard'
-          forceMount={onboardMounted || undefined}
-          className='data-[state=inactive]:hidden'
-        >
-          {onboardMounted ? (
+      <div className='max-w-6xl space-y-4'>
+        {!meResolved ? (
+          <ImportSkeleton />
+        ) : !isAdmin ? (
+          <nav aria-label='导入方式' className='flex flex-wrap gap-2'>
+            {(
+              [
+                ['onboard', '按步骤建槽'],
+                ['package', '导入 JSON 包'],
+              ] as const
+            ).map(([tab, label]) => (
+              <Button
+                key={tab}
+                variant={activeTab === tab ? 'secondary' : 'ghost'}
+                asChild
+              >
+                <Link
+                  to='/import'
+                  search={{ tab }}
+                  aria-current={activeTab === tab ? 'page' : undefined}
+                >
+                  {label}
+                </Link>
+              </Button>
+            ))}
+          </nav>
+        ) : !activeTab ? (
+          <ImportChoices />
+        ) : (
+          <nav
+            aria-label='导入方式'
+            className='flex flex-wrap items-center gap-2'
+          >
+            <Button asChild variant='outline' className='max-sm:min-h-11'>
+              <Link to='/import' search={{ tab: undefined }}>
+                <ArrowLeft aria-hidden />
+                切换平台
+              </Link>
+            </Button>
+            {activeTab === 'codex' || activeTab === 'siwc' ? (
+              <div className='flex flex-wrap items-center gap-1 rounded-lg bg-muted p-1'>
+                {(
+                  [
+                    ['codex', 'Codex 授权 / 文件'],
+                    ['siwc', 'ChatGPT 登录'],
+                  ] as const
+                ).map(([tab, label]) => (
+                  <Button
+                    key={tab}
+                    size='sm'
+                    variant={activeTab === tab ? 'outline' : 'ghost'}
+                    className='max-sm:min-h-11'
+                    asChild
+                  >
+                    <Link
+                      to='/import'
+                      search={{ tab }}
+                      aria-current={activeTab === tab ? 'page' : undefined}
+                    >
+                      {label}
+                    </Link>
+                  </Button>
+                ))}
+              </div>
+            ) : null}
+          </nav>
+        )}
+        {onboardMounted ? (
+          <div hidden={!onboardActive}>
             <QueryGate
               loading={dash.isLoading}
               error={dash.error}
               onRetry={() => void dash.refetch()}
-              skeleton={
-                <SectionSkeleton
-                  titleWidth='w-28'
-                  showDescription={false}
-                  rows={8}
-                />
-              }
+              skeleton={<ImportSkeleton />}
             >
-              <Suspense
-                fallback={
-                  <SectionSkeleton
-                    titleWidth='w-28'
-                    showDescription={false}
-                    rows={8}
-                  />
-                }
-              >
-                {spec ? (
+              <Suspense fallback={<ImportSkeleton />}>
+                {onboardSpec ? (
                   <OnboardWithSpec
-                    key={spec}
-                    spec={spec}
+                    key={onboardSpec}
+                    spec={onboardSpec}
                     canViewSpecs={hasPanelView(me.data?.views, 'specs')}
                   />
                 ) : (
@@ -196,88 +291,37 @@ export function ImportPage() {
                 )}
               </Suspense>
             </QueryGate>
-          ) : null}
-        </TabsContent>
-        {isAdmin ? (
-          <TabsContent
-            value='account'
-            forceMount={accountMounted || undefined}
-            className='data-[state=inactive]:hidden'
-          >
-            {accountMounted ? (
-              <Suspense
-                fallback={
-                  <SectionSkeleton
-                    titleWidth='w-28'
-                    showDescription={false}
-                    rows={8}
-                  />
-                }
-              >
-                <AccountImportFlow />
-              </Suspense>
-            ) : null}
-          </TabsContent>
+          </div>
         ) : null}
-        <TabsContent value='package' className='max-w-2xl'>
-          {activeTab === 'package' ? <VmPackageImportCard /> : null}
-        </TabsContent>
-        {isAdmin ? (
-          <TabsContent value='codex'>
-            {activeTab === 'codex' ? (
-              <Suspense
-                fallback={
-                  <SectionSkeleton
-                    titleWidth='w-28'
-                    showDescription={false}
-                    rows={8}
-                  />
-                }
-              >
-                <CodexBatch />
-              </Suspense>
-            ) : null}
-          </TabsContent>
+        {activeTab === 'package' ? (
+          <div className='max-w-2xl'>
+            <VmPackageImportCard />
+          </div>
         ) : null}
         {isAdmin ? (
-          <TabsContent
-            value='siwc'
-            forceMount={siwcMounted || undefined}
-            className='data-[state=inactive]:hidden'
-          >
-            {siwcMounted ? (
-              <Suspense
-                fallback={
-                  <SectionSkeleton
-                    titleWidth='w-28'
-                    showDescription={false}
-                    rows={8}
-                  />
-                }
-              >
+          <Suspense fallback={<ImportSkeleton />}>
+            {accountMode ? (
+              <div hidden={!accountActive}>
+                <AccountImportFlow
+                  key={accountMode}
+                  mode={accountMode}
+                  active={accountActive}
+                />
+              </div>
+            ) : null}
+            {activeTab === 'claude' ? (
+              <AccountImportFlow mode='claude' />
+            ) : null}
+            {activeTab === 'codex' ? <CodexBatch /> : null}
+            {siwcActive || siwcVisited ? (
+              <div hidden={!siwcActive}>
                 <SiwcBatch />
-              </Suspense>
+              </div>
             ) : null}
-          </TabsContent>
+            {activeTab === 'gemini' ? <GeminiEnvironments /> : null}
+          </Suspense>
         ) : null}
-        {isAdmin ? (
-          <TabsContent value='gemini'>
-            {activeTab === 'gemini' ? (
-              <Suspense
-                fallback={
-                  <SectionSkeleton
-                    titleWidth='w-28'
-                    showDescription={false}
-                    rows={8}
-                  />
-                }
-              >
-                <GeminiEnvironments />
-              </Suspense>
-            ) : null}
-          </TabsContent>
-        ) : null}
-      </Tabs>
+      </div>
     </PageHeader>
   )
 }

@@ -30,12 +30,9 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
-use vm2_jscompat::string::lossy;
 
-use super::client::jev_targets_for_provider;
 use super::config::{
-    JevConfig, SAFE_JEV_CONSENT_VERSION, SAFE_JEV_FEEDBACK_ENDPOINT, SAFE_JEV_PROVIDER,
-    is_safe_jev_verdict_url,
+    JevConfig, SAFE_JEV_FEEDBACK_ENDPOINT, SAFE_JEV_PROVIDER, safe_jev_builtin_api_key,
 };
 
 pub const DEFAULT_FEEDBACK_QUEUE_CAPACITY: usize = 64;
@@ -258,11 +255,9 @@ pub struct SafeJevRejectionReport {
 #[derive(Clone, Debug, Default)]
 struct ActiveFeedbackConfig {
     active: bool,
-    allowed_api_key_ids: HashSet<String>,
 }
 
 struct QueuedFeedbackJob {
-    api_key_id: String,
     jev_request_id: Option<String>,
     original_protocol: String,
     upstream_provider: String,
@@ -430,48 +425,20 @@ impl SafeJevFeedbackService {
         }
     }
 
-    /// Reconfigure from the normalized `JevConfig`.
-    /// - Activates only when an actual `https://jevtest.tersemind.cn` target is configured
-    ///   (via `base_url` or any `api_keys` / `endpoints` line), consent version matches,
-    ///   `feedback_enabled` is true, and `feedback_api_key_ids` is non-empty.
-    /// - Disabling stops in-flight sends immediately and discards all queued items (`dropped`).
-    /// - Removing an API key from `feedback_api_key_ids` immediately purges queued items for that
-    ///   key (`dropped`) and cancels any in-flight job belonging to that key.
     pub fn configure(&self, cfg: &JevConfig) {
-        let base_str = lossy(&cfg.base_url);
-        let targets = jev_targets_for_provider(cfg.provider, &cfg.api_keys, &cfg.base_url);
-        let has_safe_jev_target = cfg.provider == SAFE_JEV_PROVIDER
-            && (is_safe_jev_verdict_url(&base_str)
-                || targets
-                    .iter()
-                    .any(|t| is_safe_jev_verdict_url(&lossy(&t.url))));
-        let consent_ok = cfg.safe_jev.consent_accepted
-            && lossy(&cfg.safe_jev.consent_version) == SAFE_JEV_CONSENT_VERSION;
-        let allowed_keys: HashSet<String> = cfg
-            .safe_jev
-            .feedback_api_key_ids
-            .iter()
-            .map(|id| lossy(id))
-            .filter(|id| !id.is_empty())
-            .collect();
+        self.configure_with_builtin_key(cfg, safe_jev_builtin_api_key().is_some());
+    }
+
+    pub fn configure_with_builtin_key(&self, cfg: &JevConfig, builtin_key_configured: bool) {
         let active = cfg.enabled
             && cfg.provider == SAFE_JEV_PROVIDER
-            && has_safe_jev_target
-            && consent_ok
-            && cfg.safe_jev.feedback_enabled
-            && !allowed_keys.is_empty();
+            && builtin_key_configured
+            && cfg.safe_jev.has_valid_consent();
 
-        // Acquire `config` -> `queue` atomically so enqueue cannot slip a removed-key or
-        // post-disable item past the purge.
         let mut notify_stop = false;
         {
             let mut cfg_guard = self.shared.config.lock();
-            let removed_any_key = cfg_guard
-                .allowed_api_key_ids
-                .iter()
-                .any(|old| !allowed_keys.contains(old));
             cfg_guard.active = active;
-            cfg_guard.allowed_api_key_ids = allowed_keys;
 
             let was_active = self.shared.active.swap(active, Ordering::SeqCst);
             if !active {
@@ -500,33 +467,6 @@ impl SafeJevFeedbackService {
                 if was_active || discarded > 0 {
                     notify_stop = true;
                 }
-            } else if removed_any_key {
-                let purged = {
-                    let mut q = self.shared.queue.lock();
-                    let before = q.items.len();
-                    q.items
-                        .retain(|job| cfg_guard.allowed_api_key_ids.contains(&job.api_key_id));
-                    q.queued_bytes = q
-                        .items
-                        .iter()
-                        .fold(0usize, |acc, j| acc.saturating_add(j.estimated_bytes));
-                    before.saturating_sub(q.items.len())
-                };
-                if purged > 0 {
-                    let total_dropped = self
-                        .shared
-                        .dropped
-                        .fetch_add(purged as u64, Ordering::Relaxed)
-                        + purged as u64;
-                    tracing::info!(
-                        target: "vm2_review::safe_jev_feedback",
-                        result = "dropped_key_removed",
-                        purged,
-                        dropped = total_dropped,
-                        "Safe-JEV feedback allowlist updated; purged queued items for removed keys"
-                    );
-                }
-                notify_stop = true;
             }
         }
 
@@ -550,17 +490,16 @@ impl SafeJevFeedbackService {
         self.shared.tracker.lock().clear_pass(gateway_request_id);
     }
 
-    /// Attempt to enqueue an upstream policy-rejection feedback item.
-    /// Runs only eligibility, dedup, and bounded enqueue on the request path; sanitization,
-    /// JSON serialization, and gzip compression execute in background `spawn_blocking`.
-    /// Returns `true` if enqueued; `false` if skipped or dropped. Never blocks.
     pub fn report_upstream_policy_rejection(&self, report: SafeJevRejectionReport) -> bool {
-        if !self.shared.active.load(Ordering::Acquire) || report.api_key_id.is_empty() {
+        if !self.shared.active.load(Ordering::Acquire) {
+            return false;
+        }
+        if !report.upstream_provider.eq_ignore_ascii_case("anthropic") {
             return false;
         }
         {
             let guard = self.shared.config.lock();
-            if !guard.active || !guard.allowed_api_key_ids.contains(&report.api_key_id) {
+            if !guard.active {
                 return false;
             }
         }
@@ -590,7 +529,6 @@ impl SafeJevFeedbackService {
         };
 
         let job = QueuedFeedbackJob {
-            api_key_id: report.api_key_id,
             jev_request_id: jev_request_id.clone(),
             original_protocol: report.original_protocol,
             upstream_provider: report.upstream_provider,
@@ -601,12 +539,8 @@ impl SafeJevFeedbackService {
         };
 
         {
-            // Lock order: `config` -> `queue` (matches `configure()`).
             let cfg_guard = self.shared.config.lock();
-            if !cfg_guard.active
-                || !self.shared.active.load(Ordering::Acquire)
-                || !cfg_guard.allowed_api_key_ids.contains(&job.api_key_id)
-            {
+            if !cfg_guard.active || !self.shared.active.load(Ordering::Acquire) {
                 return false;
             }
             let mut q = self.shared.queue.lock();
@@ -737,12 +671,11 @@ fn prepare_feedback_http_request(
     })
 }
 
-fn is_job_permitted(shared: &SharedState, api_key_id: &str) -> bool {
+fn is_job_permitted(shared: &SharedState) -> bool {
     if !shared.active.load(Ordering::Acquire) {
         return false;
     }
-    let cfg = shared.config.lock();
-    cfg.active && cfg.allowed_api_key_ids.contains(api_key_id)
+    shared.config.lock().active
 }
 
 async fn worker_loop(shared: Arc<SharedState>) {
@@ -765,16 +698,13 @@ async fn worker_loop(shared: Arc<SharedState>) {
             continue;
         };
 
-        // Register & enable stop_notify BEFORE reading generation/active/allowed_keys so a
-        // concurrent `notify_waiters()` from `configure()` can never slip through the gap.
         let mut stop_fut = Box::pin(shared.stop_notify.notified());
         stop_fut.as_mut().enable();
 
         let epoch = shared.generation.load(Ordering::Acquire);
-        let job_api_key_id = job.api_key_id.clone();
         let req_id = job.jev_request_id.clone().unwrap_or_default();
 
-        if !is_job_permitted(&shared, &job_api_key_id) {
+        if !is_job_permitted(&shared) {
             tracing::info!(
                 target: "vm2_review::safe_jev_feedback",
                 jev_request_id = %req_id,
@@ -784,8 +714,6 @@ async fn worker_loop(shared: Arc<SharedState>) {
             continue;
         }
 
-        // Offload JSON parsing, recursive regex sanitization, serialization, and gzip compression
-        // to the blocking pool, while racing against disable / key-removal cancellation.
         let blocking = tokio::task::spawn_blocking(move || prepare_feedback_http_request(job));
         tokio::pin!(blocking);
 
@@ -794,7 +722,7 @@ async fn worker_loop(shared: Arc<SharedState>) {
                 biased;
                 () = &mut stop_fut => {
                     if shared.generation.load(Ordering::Acquire) != epoch
-                        || !is_job_permitted(&shared, &job_api_key_id)
+                        || !is_job_permitted(&shared)
                     {
                         tracing::info!(
                             target: "vm2_review::safe_jev_feedback",
@@ -807,7 +735,7 @@ async fn worker_loop(shared: Arc<SharedState>) {
                     stop_fut.set(shared.stop_notify.notified());
                     stop_fut.as_mut().enable();
                     if shared.generation.load(Ordering::Acquire) != epoch
-                        || !is_job_permitted(&shared, &job_api_key_id)
+                        || !is_job_permitted(&shared)
                     {
                         break None;
                     }
@@ -881,13 +809,9 @@ async fn worker_loop(shared: Arc<SharedState>) {
             }
         };
 
-        // Re-register & enable stop_notify BEFORE re-checking active/generation/allowlist right
-        // prior to handing the request to the HTTP transport.
         stop_fut.set(shared.stop_notify.notified());
         stop_fut.as_mut().enable();
-        if shared.generation.load(Ordering::Acquire) != epoch
-            || !is_job_permitted(&shared, &job_api_key_id)
-        {
+        if shared.generation.load(Ordering::Acquire) != epoch || !is_job_permitted(&shared) {
             tracing::info!(
                 target: "vm2_review::safe_jev_feedback",
                 jev_request_id = %req_id,
@@ -909,7 +833,7 @@ async fn worker_loop(shared: Arc<SharedState>) {
                 biased;
                 () = &mut stop_fut => {
                     if shared.generation.load(Ordering::Acquire) != epoch
-                        || !is_job_permitted(&shared, &job_api_key_id)
+                        || !is_job_permitted(&shared)
                     {
                         tracing::info!(
                             target: "vm2_review::safe_jev_feedback",
@@ -924,7 +848,7 @@ async fn worker_loop(shared: Arc<SharedState>) {
                     stop_fut.set(shared.stop_notify.notified());
                     stop_fut.as_mut().enable();
                     if shared.generation.load(Ordering::Acquire) != epoch
-                        || !is_job_permitted(&shared, &job_api_key_id)
+                        || !is_job_permitted(&shared)
                     {
                         break None;
                     }
@@ -937,9 +861,7 @@ async fn worker_loop(shared: Arc<SharedState>) {
             continue;
         };
 
-        if shared.generation.load(Ordering::Acquire) != epoch
-            || !is_job_permitted(&shared, &job_api_key_id)
-        {
+        if shared.generation.load(Ordering::Acquire) != epoch || !is_job_permitted(&shared) {
             continue;
         }
 

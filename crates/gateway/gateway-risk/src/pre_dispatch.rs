@@ -4835,7 +4835,9 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         &self,
         input: &UpstreamRefusalRememberInput<'_>,
     ) -> Result<Option<String>, RiskError> {
-        if input.is_auto_mode_classifier {
+        if input.is_auto_mode_classifier
+            || trailing_user_turn_is_tool_output_or_low_signal(input.inbound_json)
+        {
             return Ok(None);
         }
         let model = input

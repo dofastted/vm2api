@@ -2054,6 +2054,17 @@ fn filter_allowed_keys(val: Value, allowed: &[&str]) -> Value {
 }
 
 pub(crate) fn sanitize_gemini_parameters_schema(schema: &Value, depth: usize) -> Value {
+    let mut remaining_refs = 32;
+    clean_tool_schema(schema, schema, depth, &mut Vec::new(), &mut remaining_refs)
+}
+
+fn clean_tool_schema<'a>(
+    schema: &'a Value,
+    root: &'a Value,
+    depth: usize,
+    resolving: &mut Vec<&'a str>,
+    remaining_refs: &mut usize,
+) -> Value {
     if depth > 24 {
         return json!({ "type": "object" });
     }
@@ -2094,19 +2105,24 @@ pub(crate) fn sanitize_gemini_parameters_schema(schema: &Value, depth: usize) ->
                 if let Some(t_str) = v.as_str() {
                     out.insert("type".to_owned(), Value::String(t_str.to_owned()));
                 } else if let Some(arr) = v.as_array() {
-                    let mut primary: Option<String> = None;
+                    let mut types = Vec::new();
                     let mut nullable = false;
                     for item in arr {
                         if let Some(s) = item.as_str() {
                             if s.eq_ignore_ascii_case("null") {
                                 nullable = true;
-                            } else if primary.is_none() {
-                                primary = Some(s.to_owned());
+                            } else if !types.contains(&s) {
+                                types.push(s);
                             }
                         }
                     }
-                    if let Some(p) = primary {
-                        out.insert("type".to_owned(), Value::String(p));
+                    if types.len() == 1 {
+                        out.insert("type".to_owned(), json!(types[0]));
+                    } else if !types.is_empty() {
+                        out.insert(
+                            "anyOf".to_owned(),
+                            Value::Array(types.into_iter().map(|ty| json!({"type":ty})).collect()),
+                        );
                     }
                     if nullable {
                         out.insert("nullable".to_owned(), Value::Bool(true));
@@ -2117,8 +2133,10 @@ pub(crate) fn sanitize_gemini_parameters_schema(schema: &Value, depth: usize) ->
                 if let Some(props) = v.as_object() {
                     let mut clean_props = Map::with_capacity(props.len());
                     for (pk, pv) in props {
-                        clean_props
-                            .insert(pk.clone(), sanitize_gemini_parameters_schema(pv, depth + 1));
+                        clean_props.insert(
+                            pk.clone(),
+                            clean_tool_schema(pv, root, depth + 1, resolving, remaining_refs),
+                        );
                     }
                     out.insert("properties".to_owned(), Value::Object(clean_props));
                 }
@@ -2127,29 +2145,75 @@ pub(crate) fn sanitize_gemini_parameters_schema(schema: &Value, depth: usize) ->
                 if v.is_object() {
                     out.insert(
                         "items".to_owned(),
-                        sanitize_gemini_parameters_schema(v, depth + 1),
+                        clean_tool_schema(v, root, depth + 1, resolving, remaining_refs),
                     );
                 } else if let Some(first) = v.as_array().and_then(|a| a.first()) {
                     out.insert(
                         "items".to_owned(),
-                        sanitize_gemini_parameters_schema(first, depth + 1),
+                        clean_tool_schema(first, root, depth + 1, resolving, remaining_refs),
                     );
                 }
             }
-            "anyOf" => {
-                if let Some(arr) = v.as_array() {
-                    let cleaned: Vec<Value> = arr
-                        .iter()
-                        .map(|elem| sanitize_gemini_parameters_schema(elem, depth + 1))
-                        .collect();
-                    if !cleaned.is_empty() {
-                        out.insert("anyOf".to_owned(), Value::Array(cleaned));
-                    }
-                }
-            }
+            "anyOf" => {}
             _ => {
                 out.insert(k.clone(), v.clone());
             }
+        }
+    }
+    if let Some(path) = obj
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|s| s.strip_prefix('#'))
+        && (path.starts_with("/$defs/") || path.starts_with("/definitions/"))
+        && *remaining_refs > 0
+        && !resolving.contains(&path)
+        && let Some(target) = root.pointer(path)
+    {
+        *remaining_refs -= 1;
+        resolving.push(path);
+        if let Value::Object(base) =
+            clean_tool_schema(target, root, depth + 1, resolving, remaining_refs)
+        {
+            for (key, value) in base {
+                out.entry(key).or_insert(value);
+            }
+        }
+        resolving.pop();
+    }
+    if let Some(branches) = obj.get("allOf").and_then(Value::as_array) {
+        for branch in branches {
+            if let Value::Object(part) =
+                clean_tool_schema(branch, root, depth + 1, resolving, remaining_refs)
+            {
+                crate::merge_object_schema_into(&mut out, &part, true);
+            }
+        }
+    }
+    if let Some(branches) = obj
+        .get("anyOf")
+        .or_else(|| obj.get("oneOf"))
+        .and_then(Value::as_array)
+    {
+        let mut variants = Vec::new();
+        for branch in branches {
+            let part = clean_tool_schema(branch, root, depth + 1, resolving, remaining_refs);
+            if part["type"]
+                .as_str()
+                .is_some_and(|t| t.eq_ignore_ascii_case("null"))
+            {
+                out.insert("nullable".into(), Value::Bool(true));
+            } else {
+                variants.push(part);
+            }
+        }
+        if variants.len() == 1
+            && let Some(Value::Object(part)) = variants.pop()
+        {
+            for (key, value) in part {
+                out.entry(key).or_insert(value);
+            }
+        } else if !variants.is_empty() {
+            out.insert("anyOf".into(), Value::Array(variants));
         }
     }
     if !out.contains_key("type") && out.contains_key("properties") && !out.contains_key("anyOf") {
@@ -2510,6 +2574,41 @@ pub(crate) fn responses_builtin_opaque_to_gemini_output(
     Some((call_id, name, final_out))
 }
 
+pub(crate) fn retain_allowed_functions(
+    draft: &AttemptDraft,
+    declarations: &mut Vec<Value>,
+    name_limit: Option<usize>,
+) {
+    let ToolChoice::Allowed { tools, .. } = draft.tool_choice() else {
+        return;
+    };
+    let allowed: HashSet<String> = tools
+        .iter()
+        .map(|name| {
+            let name = draft.id_map.to_upstream_tool_name(name.trim());
+            match name_limit {
+                Some(limit) => gemini_wire_func_name_with_limit(name, limit),
+                None => name.to_owned(),
+            }
+        })
+        .collect();
+    declarations.retain(|decl| {
+        decl["name"]
+            .as_str()
+            .is_some_and(|name| allowed.contains(name))
+    });
+}
+
+pub(crate) fn allowed_function_config(submode: &str, names: Vec<String>) -> Value {
+    match submode.trim().to_ascii_uppercase().as_str() {
+        "ANY" | "REQUIRED" if !names.is_empty() => {
+            json!({"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":names}})
+        }
+        "NONE" => json!({"functionCallingConfig":{"mode":"NONE"}}),
+        _ => json!({"functionCallingConfig":{"mode":"AUTO"}}),
+    }
+}
+
 fn build_gemini_tools(
     draft: &AttemptDraft,
     wire_tool_name_limit: usize,
@@ -2564,6 +2663,7 @@ fn build_gemini_tools(
         extra_google_tools.push(json!({ "googleSearch": {} }));
     }
 
+    retain_allowed_functions(draft, &mut func_decls, Some(wire_tool_name_limit));
     let has_func_decls = !func_decls.is_empty();
     let mut tools_out: Vec<Value> = Vec::new();
     if has_func_decls {
@@ -2600,11 +2700,6 @@ fn build_gemini_tool_config(
             }))
         }
         ToolChoice::Allowed { submode, tools } => {
-            let mode = match submode.to_ascii_uppercase().as_str() {
-                "ANY" | "REQUIRED" => "ANY",
-                "NONE" => "NONE",
-                _ => "AUTO",
-            };
             let names: Vec<String> = tools
                 .iter()
                 .map(|n| {
@@ -2615,12 +2710,7 @@ fn build_gemini_tool_config(
                 })
                 .filter(|n| !n.is_empty())
                 .collect();
-            Some(json!({
-                "functionCallingConfig": {
-                    "mode": mode,
-                    "allowedFunctionNames": names
-                }
-            }))
+            Some(allowed_function_config(submode, names))
         }
     }
 }
@@ -2802,6 +2892,30 @@ struct BuiltGeminiGenerationConfig {
     enum_directive: Option<String>,
 }
 
+pub(crate) fn apply_gemini_penalties(
+    cfg: &mut Map<String, Value>,
+    params: &gateway_ir::GenerationParams,
+) {
+    for (key, value) in [
+        ("frequencyPenalty", params.frequency_penalty),
+        ("presencePenalty", params.presence_penalty),
+    ] {
+        if let Some(value) = value.filter(|v| v.is_finite()) {
+            cfg.insert(key.to_owned(), Value::from(value));
+        }
+    }
+}
+
+pub(crate) fn apply_gemini_thinking_minimum(model: &str, mut config: Value) -> Value {
+    if (model == "gemini-2.5-pro" || model.starts_with("gemini-2.5-pro-"))
+        && config["thinkingBudget"] == 0
+    {
+        config["thinkingBudget"] = json!(128);
+        config["includeThoughts"] = Value::Bool(false);
+    }
+    config
+}
+
 fn build_gemini_generation_config(
     draft: &AttemptDraft,
     base_model: &str,
@@ -2843,8 +2957,9 @@ fn build_gemini_generation_config(
             ),
         );
     }
-    if let Some(seed) = params.seed {
-        if !is_crag {
+    if !is_crag {
+        apply_gemini_penalties(&mut cfg, params);
+        if let Some(seed) = params.seed {
             cfg.insert("seed".to_owned(), Value::from(seed));
         }
     }
@@ -2967,7 +3082,10 @@ fn build_gemini_generation_config(
             supports_xhigh,
             supports_minimal,
         ) {
-            cfg.insert("thinkingConfig".to_owned(), thinking_cfg);
+            cfg.insert(
+                "thinkingConfig".to_owned(),
+                apply_gemini_thinking_minimum(&lower_model, thinking_cfg),
+            );
         }
     }
 

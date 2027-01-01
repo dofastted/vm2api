@@ -149,6 +149,12 @@ impl JudgeTransport for ReqwestTransport {
             if left.is_zero() {
                 return Err(JudgeFailure::Timeout);
             }
+            if let Some(builtin) = super::config::safe_jev_builtin_api_key()
+                && req.api_key == builtin
+                && !super::config::is_safe_jev_verdict_url(&req.url)
+            {
+                return Err(JudgeFailure::Network);
+            }
             let mut rb = self
                 .client
                 .post(&req.url)
