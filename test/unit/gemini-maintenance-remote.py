@@ -321,7 +321,7 @@ def test_agy_snapshot_and_sync_respect_kernel_max_and_target_version():
             "patched_sha256": hashlib.sha256(f"{version} stock".encode()).hexdigest(),
             "patch_required": False,
         }
-        for version in ("1.6.1", "1.6.0")
+        for version in ("1.6.7", "1.6.1", "1.6.0")
     }
     manifest_64 = {
         "family": "crag",
@@ -401,6 +401,44 @@ def test_agy_snapshot_and_sync_respect_kernel_max_and_target_version():
 
             # 0.6.65 + 1.6.1 -> pass, no sync needed (no downgrade)
             agy.write_bytes(b"1.6.1 stock")
+            agy.chmod(0o755)
+            assert agy_check() == ("pass", None)
+            assert daemon.agy_needs_payload_sync() is False
+
+            # 0.6.65 + 1.6.7 -> warning (above 1.6.1 gate ceiling), sync needed
+            agy.write_bytes(b"1.6.7 stock")
+            agy.chmod(0o755)
+            assert agy_check() == ("warning", "gemini_maintenance_agy_unsupported")
+            assert daemon.agy_needs_payload_sync() is True
+
+            # 0.6.66 + 1.6.1 -> pass, sync needed to upgrade to 1.6.7; 0.6.66 + 1.6.7 -> pass, no sync
+            manifest_66 = {
+                "family": "crag",
+                "encrypted": True,
+                "software_version": "0.6.66",
+                "min_agy_version": "1.6.0",
+                "capabilities": [
+                    "agy_1_6_0_canonical_gate_v1",
+                    "agy_1_6_1_canonical_gate_v1",
+                    "agy_1_6_7_canonical_gate_v1",
+                    "request_body_gzip_v1",
+                    "native_heic_images_v1",
+                ],
+                "protocol_capabilities": {
+                    "agy_1_6_0_canonical_gate_v1": True,
+                    "agy_1_6_1_canonical_gate_v1": True,
+                    "agy_1_6_7_canonical_gate_v1": True,
+                    "native_heic_images_min_agy_version": "1.6.5",
+                    "min_agy_version": "1.6.0",
+                },
+                "sha256": {"agy": pins["1.6.7"]["unpatched_sha256"]},
+            }
+            manifest_file.write_text(json.dumps(manifest_66), encoding="utf-8")
+            agy.write_bytes(b"1.6.1 stock")
+            agy.chmod(0o755)
+            assert agy_check() == ("pass", None)
+            assert daemon.agy_needs_payload_sync() is True
+            agy.write_bytes(b"1.6.7 stock")
             agy.chmod(0o755)
             assert agy_check() == ("pass", None)
             assert daemon.agy_needs_payload_sync() is False

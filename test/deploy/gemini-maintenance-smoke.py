@@ -48,17 +48,27 @@ def verify_default_agy_pin():
     patcher = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(patcher)
 
-    assert patcher.AGY_DEFAULT_VERSION == "1.6.1"
-    pin = patcher.AGY_SUPPORTED["1.6.1"]
-    assert pin["version"] == "1.6.1"
-    assert pin["archive_size"] == 130971707
+    assert patcher.AGY_DEFAULT_VERSION == "1.6.7"
+    pin = patcher.AGY_SUPPORTED["1.6.7"]
+    assert pin["version"] == "1.6.7"
+    assert pin["archive_size"] == 134345772
     assert pin["archive_sha512"] == (
+        "2de21550d8eebf98b21e7c5bbb430dadece3dc66a1ae021cab3feeab2fe42b76fc5729f446f4d7158f645225034b78465dcbdbcda4b7cab20500744de58fba6b"
+    )
+    assert pin["binary_size"] == 378856448
+    assert pin["unpatched_sha256"] == "aecc6f5f38c7b8176a3b8ce4e5bf43f400a07a23d81cd892cb24cfcf73ab2eb6"
+    assert pin["patched_sha256"] == "aecc6f5f38c7b8176a3b8ce4e5bf43f400a07a23d81cd892cb24cfcf73ab2eb6"
+    assert patcher.pin_requires_patch(pin) is False
+    pin_161 = patcher.AGY_SUPPORTED["1.6.1"]
+    assert pin_161["version"] == "1.6.1"
+    assert pin_161["archive_size"] == 130971707
+    assert pin_161["archive_sha512"] == (
         "30b9f46b8d3574f6b264ea4599d98ef026e32b46e0bcb1605221d8e2796968adf7ab5e5fafefde73719bca5fc3cc481fdc2716061d0463c76961533e3ebcf2c0"
     )
-    assert pin["binary_size"] == 369959912
-    assert pin["unpatched_sha256"] == "93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57"
-    assert pin["patched_sha256"] == "93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57"
-    assert patcher.pin_requires_patch(pin) is False
+    assert pin_161["binary_size"] == 369959912
+    assert pin_161["unpatched_sha256"] == "93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57"
+    assert pin_161["patched_sha256"] == "93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57"
+    assert patcher.pin_requires_patch(pin_161) is False
     pin_160 = patcher.AGY_SUPPORTED["1.6.0"]
     assert pin_160["version"] == "1.6.0"
     assert pin_160["archive_size"] == 129748436

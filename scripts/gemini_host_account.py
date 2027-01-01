@@ -115,7 +115,7 @@ def _load_agy_default_build():
             return AGY_DEFAULT_BUILD
     except ImportError:
         pass
-    return ("1.6.1", "1048171266")
+    return ("1.6.7", "1055525670")
 
 
 AGY_CLI_DEFAULT_BUILD = _load_agy_default_build()

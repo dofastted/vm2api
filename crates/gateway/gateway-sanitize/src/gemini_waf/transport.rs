@@ -245,7 +245,7 @@ fn normalize_data_url_mime(raw_mime: &str) -> String {
 fn validate_and_canonicalize_image_base64(mime: &str, raw_b64: &str) -> Option<String> {
     if !matches!(
         mime,
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/heic" | "image/heif"
     ) {
         return None;
     }
@@ -343,6 +343,24 @@ fn validate_and_canonicalize_image_base64(mime: &str, raw_b64: &str) -> Option<S
                 && tail_slice.last() == Some(&0x3B)
         }
         "image/webp" => decoded_len >= 30 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP",
+        "image/heic" | "image/heif" => {
+            decoded_len >= 12
+                && &head[4..8] == b"ftyp"
+                && matches!(
+                    &head[8..12],
+                    b"heic"
+                        | b"heix"
+                        | b"hevc"
+                        | b"hevx"
+                        | b"mif1"
+                        | b"msf1"
+                        | b"heif"
+                        | b"heim"
+                        | b"heis"
+                        | b"hevm"
+                        | b"hevs"
+                )
+        }
         _ => false,
     };
 
@@ -491,5 +509,23 @@ fn extract_or_fold_user_data_urls<'a>(
             (Cow::Owned(buf), promoted)
         }
         None => (Cow::Borrowed(text), promoted),
+    }
+}
+
+#[cfg(test)]
+mod heic_magic_tests {
+    use super::validate_and_canonicalize_image_base64;
+
+    #[test]
+    fn validates_heic_and_heif_ftyp_magic_and_rejects_spoofed_bytes() {
+        // Minimal valid ISO BMFF `ftyp` headers (`heic` and `mif1`).
+        let heic_b64 = "AAAAGGZ0eXBoZWljAAAAAAAAAAAA"; // \x00\x00\x00\x18ftypheic\x00...
+        let heif_b64 = "AAAAGGZ0eXBtaWYxAAAAAAAAAAAA"; // \x00\x00\x00\x18ftypmif1\x00...
+        let bogus_b64 = "bm90LWEtaGVpYy1maWxlLWF0LWFsbA=="; // "not-a-heic-file-at-all"
+
+        assert!(validate_and_canonicalize_image_base64("image/heic", heic_b64).is_some());
+        assert!(validate_and_canonicalize_image_base64("image/heif", heif_b64).is_some());
+        assert!(validate_and_canonicalize_image_base64("image/heic", bogus_b64).is_none());
+        assert!(validate_and_canonicalize_image_base64("image/heif", bogus_b64).is_none());
     }
 }

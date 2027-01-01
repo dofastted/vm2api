@@ -62,6 +62,8 @@ pub struct WorkerAcpCapabilities {
     pub native_office_documents_runtime_ready: Option<bool>,
     pub native_media_options_v1: Option<bool>,
     pub native_media_options_runtime_ready: Option<bool>,
+    pub native_heic_images_v1: Option<bool>,
+    pub native_heic_images_runtime_ready: Option<bool>,
 }
 
 impl WorkerAcpCapabilities {
@@ -90,6 +92,9 @@ impl WorkerAcpCapabilities {
             native_media_options_v1: flag("native_media_options_v1")
                 .or_else(|| flag("supports_media_options")),
             native_media_options_runtime_ready: flag("native_media_options_runtime_ready"),
+            native_heic_images_v1: flag("native_heic_images_v1")
+                .or_else(|| flag("supports_heic_images")),
+            native_heic_images_runtime_ready: flag("native_heic_images_runtime_ready"),
         }
     }
 
@@ -102,6 +107,8 @@ impl WorkerAcpCapabilities {
             && self.native_office_documents_runtime_ready.is_none()
             && self.native_media_options_v1.is_none()
             && self.native_media_options_runtime_ready.is_none()
+            && self.native_heic_images_v1.is_none()
+            && self.native_heic_images_runtime_ready.is_none()
     }
 }
 
@@ -4600,6 +4607,15 @@ mod tests {
             native_media_options.native_media_options_runtime_ready,
             Some(true)
         );
+        let native_heic = WorkerAcpCapabilities::from_worker_json(
+            Some(&serde_json::json!(["native_heic_images_v1"])),
+            Some(&serde_json::json!({
+                "native_heic_images_runtime_ready": true,
+                "supports_heic_images": true
+            })),
+        );
+        assert_eq!(native_heic.native_heic_images_v1, Some(true));
+        assert_eq!(native_heic.native_heic_images_runtime_ready, Some(true));
         let office_disabled = WorkerAcpCapabilities::from_worker_json(
             None,
             Some(&serde_json::json!({"native_office_documents_v1": false})),
@@ -4643,6 +4659,8 @@ mod tests {
                 native_office_documents_runtime_ready: None,
                 native_media_options_v1: None,
                 native_media_options_runtime_ready: None,
+                native_heic_images_v1: None,
+                native_heic_images_runtime_ready: None,
             })
         );
     }
@@ -4729,6 +4747,8 @@ mod tests {
                 native_office_documents_runtime_ready: None,
                 native_media_options_v1: None,
                 native_media_options_runtime_ready: None,
+                native_heic_images_v1: None,
+                native_heic_images_runtime_ready: None,
             })
         );
         assert_eq!(ctrl_hits.load(Ordering::SeqCst), 1);
@@ -4806,6 +4826,8 @@ mod tests {
                 native_office_documents_runtime_ready: None,
                 native_media_options_v1: None,
                 native_media_options_runtime_ready: None,
+                native_heic_images_v1: None,
+                native_heic_images_runtime_ready: None,
             })
         );
         let _ = client
@@ -4920,6 +4942,8 @@ mod tests {
                 native_office_documents_runtime_ready: None,
                 native_media_options_v1: None,
                 native_media_options_runtime_ready: None,
+                native_heic_images_v1: None,
+                native_heic_images_runtime_ready: None,
             })
         );
         assert_eq!(hits.load(Ordering::SeqCst), 1);

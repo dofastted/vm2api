@@ -1858,6 +1858,8 @@ pub(super) fn auto_negotiated_acp_custom_agent_drives_zero_profile_with_preceden
         native_office_documents_runtime_ready: None,
         native_media_options_v1: None,
         native_media_options_runtime_ready: None,
+        native_heic_images_v1: None,
+        native_heic_images_runtime_ready: None,
     });
     let routing_noflag = json!({
         "compatibility": {
@@ -1963,6 +1965,8 @@ pub(super) fn auto_negotiated_acp_custom_agent_drives_zero_profile_with_preceden
                 native_office_documents_runtime_ready: None,
                 native_media_options_v1: None,
                 native_media_options_runtime_ready: None,
+                native_heic_images_v1: None,
+                native_heic_images_runtime_ready: None,
             }),
         ] {
             let env = envelope_for(ep, &routing_noflag, caps, false);
@@ -6810,6 +6814,8 @@ pub(super) fn gemini_session_preset_store_freezes_existing_session_and_uses_late
         native_office_documents_runtime_ready: None,
         native_media_options_v1: None,
         native_media_options_runtime_ready: None,
+        native_heic_images_v1: None,
+        native_heic_images_runtime_ready: None,
     });
     let admission_only = Some(WorkerAcpCapabilities {
         acp_admission_v1: Some(true),
@@ -6820,6 +6826,8 @@ pub(super) fn gemini_session_preset_store_freezes_existing_session_and_uses_late
         native_office_documents_runtime_ready: None,
         native_media_options_v1: None,
         native_media_options_runtime_ready: None,
+        native_heic_images_v1: None,
+        native_heic_images_runtime_ready: None,
     });
     let sk_c = Some("k1:pool1:0:sess-c");
     store.resolve_or_freeze(sk_c, None, Some("zero"));
