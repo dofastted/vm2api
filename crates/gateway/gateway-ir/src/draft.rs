@@ -988,7 +988,12 @@ impl AttemptIdMap {
                 if abs_start >= pos {
                     break;
                 }
-                if abs_end > pos {
+                if abs_end > pos
+                    || (abs_end == pos
+                        && text[pos..].starts_with(|c: char| {
+                            c.is_alphanumeric() || matches!(c, '.' | '_' | '-')
+                        }))
+                {
                     pos = abs_start;
                     break;
                 }

@@ -2511,33 +2511,62 @@ fn cc_memory_dir_for(project: &str, home: &str, target_os: gateway_ir::CwdOsFami
 
 pub(crate) fn record_project_slug_prefixes(draft: &mut AttemptDraft) {
     use crate::home_path_unify::cc_project_slug;
+    use gateway_ir::HomePathBindingKind;
+
+    fn slot_spellings(native: &str) -> impl Iterator<Item = String> {
+        let path = native.replace('\\', "/");
+        let lower = (path.as_bytes().get(1) == Some(&b':')
+            && path.as_bytes()[0].is_ascii_uppercase())
+        .then(|| {
+            let mut lower = path.clone();
+            lower[..1].make_ascii_lowercase();
+            lower
+        });
+        std::iter::once(path).chain(lower)
+    }
 
     let Some(state) = &draft.home_path_result else {
         return;
     };
-    let homes = state
+    let primary = state
         .bindings
         .iter()
-        .filter(|b| b.kind == gateway_ir::HomePathBindingKind::Home);
-    let primary = homes
-        .clone()
-        .find(|b| b.slot_native == state.target_slot_home);
-    for home in homes {
-        let slot = format!(".claude/projects/{}", cc_project_slug(&home.slot_native));
-        let client = format!(".claude/projects/{}", cc_project_slug(&home.client_native));
-        for root in
-            std::iter::once(home).chain(primary.filter(|b| b.slot_native != home.slot_native))
-        {
-            let target = if root.client_uses_backslash {
-                format!(r"{}\{}", root.client_native, client.replace('/', "\\"))
-            } else {
-                format!("{}/{}", root.client_native, client)
-            };
-            draft
-                .id_map
-                .record_project_slug_prefix(format!("{}/{}", root.slot_native, slot), target);
+        .find(|b| b.kind == HomePathBindingKind::Home && b.slot_native == state.target_slot_home);
+    let windows = state.target_slot_home.contains('\\');
+    let mut register = |slot: String, client: &str| {
+        if windows {
+            for sep in [r"\", r"\\", r"\\\\", r"\\\\\\\\"] {
+                draft
+                    .id_map
+                    .record_project_slug_prefix(slot.replace('/', sep), client.to_owned());
+            }
         }
-        draft.id_map.record_project_slug_prefix(slot, client);
+        draft
+            .id_map
+            .record_project_slug_prefix(slot, client.to_owned());
+    };
+    for binding in &state.bindings {
+        let client = format!(
+            ".claude/projects/{}",
+            cc_project_slug(&binding.client_native)
+        );
+        for spelling in slot_spellings(&binding.slot_native) {
+            let slot = format!(".claude/projects/{}", cc_project_slug(&spelling));
+            let own = (binding.kind == HomePathBindingKind::Home
+                && binding.slot_native != state.target_slot_home)
+                .then_some(binding);
+            for root in primary.into_iter().chain(own) {
+                let target = if root.client_uses_backslash {
+                    format!(r"{}\{}", root.client_native, client.replace('/', "\\"))
+                } else {
+                    format!("{}/{}", root.client_native, client)
+                };
+                for home in slot_spellings(&root.slot_native) {
+                    register(format!("{home}/{slot}"), &target);
+                }
+            }
+            register(slot, &client);
+        }
     }
 }
 

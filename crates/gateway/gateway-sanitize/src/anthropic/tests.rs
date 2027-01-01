@@ -2896,6 +2896,10 @@ fn cross_os_cwd_b1_b2_b3_b4_and_lowercase_users_regressions() {
 }
 
 fn project_slug_draft(cwd: &str, message: &str) -> AttemptDraft {
+    project_slug_draft_for_slot(cwd, message, "/home/slot")
+}
+
+fn project_slug_draft_for_slot(cwd: &str, message: &str, slot_home: &str) -> AttemptDraft {
     let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-4-6",
@@ -2913,11 +2917,105 @@ fn project_slug_draft(cwd: &str, message: &str) -> AttemptDraft {
     req.items.push(FlatItem::user_text(0, message));
     req.after_parse();
     let mut draft = AttemptDraft::from_shared(Arc::new(req));
-    let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-linux");
+    let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-project");
     ctx.home_path_unify = true;
-    ctx.slot_guest_home = Some("/home/slot".to_owned());
+    ctx.slot_guest_home = Some(slot_home.to_owned());
     AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
     draft
+}
+
+#[test]
+fn project_slug_prefers_drive_and_wsl_bindings_under_primary_home() {
+    let draft = project_slug_draft(
+        r"C:\Users\alice\repo",
+        r"D:\work\src and \\wsl$\Ubuntu\opt\src",
+    );
+    let map = &draft.id_map;
+    assert_eq!(map.to_client_path("/home/slot/drives/d"), "D:");
+    assert_eq!(
+        map.to_client_path("/home/slot/mounts/ubuntu"),
+        r"\\wsl$\Ubuntu"
+    );
+    let input = "/home/slot/.claude/projects/-home-slot-drives-d-work/memory/中文.md /home/slot/.claude/projects/-home-slot-mounts-ubuntu-opt/memory/中文.md";
+    assert_eq!(
+        map.restore_virtual_paths_in_text(input),
+        r"C:\Users\alice\.claude\projects\D--work\memory\中文.md C:\Users\alice\.claude\projects\--wsl--Ubuntu-opt\memory\中文.md"
+    );
+    let relative =
+        ".claude/projects/-home-slot-drives-d-work .claude/projects/-home-slot-mounts-ubuntu-opt";
+    assert_eq!(
+        map.restore_virtual_paths_in_text(relative),
+        ".claude/projects/D--work .claude/projects/--wsl--Ubuntu-opt"
+    );
+}
+
+#[test]
+fn project_slug_windows_slot_restores_native_and_escaped_aliases() {
+    let wrap = |path: &str| json!({"path":path}).to_string();
+    for home in ["/Users/alice", "/home/alice"] {
+        let draft = project_slug_draft_for_slot(
+            &format!("{home}/repo/src"),
+            "Read memory",
+            r"C:\Users\slot",
+        );
+        let map = &draft.id_map;
+        let slug = crate::home_path_unify::cc_project_slug(home);
+        for root in [r"C:\Users\slot\", r"c:\Users\slot\", ""] {
+            for letter in ['C', 'c'] {
+                let path =
+                    format!(r"{root}.claude\projects\{letter}--Users-slot-repo\memory\中文.md");
+                let prefix = if root.is_empty() {
+                    String::new()
+                } else {
+                    format!("{home}/")
+                };
+                let mut expected = format!("{prefix}.claude/projects/{slug}-repo/memory/中文.md");
+                assert_eq!(
+                    map.restore_virtual_paths_in_text(&path.replace('\\', "/")),
+                    expected
+                );
+                let mut input = path;
+                for depth in 0..=3 {
+                    let restored = if depth == 0 {
+                        map.restore_virtual_paths_in_text(&input)
+                    } else {
+                        map.restore_virtual_paths_in_json(&input)
+                    };
+                    assert_eq!(restored, expected, "depth={depth}");
+                    let mut stream = gateway_ir::StreamingPathAndShaRestorer::new();
+                    let mut output = String::new();
+                    for ch in input.chars() {
+                        output.push_str(&stream.push(&ch.to_string(), map, depth > 0));
+                    }
+                    output.push_str(&stream.flush(map, depth > 0));
+                    assert_eq!(output, expected, "stream depth={depth}");
+                    input = wrap(&input);
+                    expected = wrap(&expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn project_slug_keeps_extension_boundary_when_split_after_dot_c() {
+    let draft = project_slug_draft("/Users/alice/repo", "Read memory");
+    for args in [false, true] {
+        let path = ".claude/projects/-home-slot.config/memory/";
+        let input = if args {
+            json!({"path":path}).to_string()
+        } else {
+            path.to_owned()
+        };
+        assert_eq!(draft.id_map.restore_virtual_paths_in_text(&input), input);
+        for (cut, _) in input.char_indices() {
+            let mut stream = gateway_ir::StreamingPathAndShaRestorer::new();
+            let mut output = stream.push(&input[..cut], &draft.id_map, args);
+            output.push_str(&stream.push(&input[cut..], &draft.id_map, args));
+            output.push_str(&stream.flush(&draft.id_map, args));
+            assert_eq!(output, input, "cut={cut}");
+        }
+    }
 }
 
 #[test]
