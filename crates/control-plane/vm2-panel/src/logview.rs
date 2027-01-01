@@ -405,26 +405,34 @@ pub fn resolve_log_slot_at(
     at: Option<&Value>,
 ) -> SlotView {
     let id = vm_id.and_then(Value::as_str).unwrap_or_default();
-    let slot = lookup_slot(&names.slots, Some(id), None);
-    if !id.is_empty() && !is_gemini_raw_id(id) && !slot.is_some_and(|s| s.provider == "gemini") {
-        let when = at.and_then(Value::as_str).and_then(parse_date_ms);
-        if names
-            .vm_created
-            .get(id)
-            .zip(when)
-            .is_none_or(|(start, t)| t < *start)
-            || slot.is_some_and(|s| {
-                !s.active
-                    || s.raw_id != id
-                    || parse_date_ms(&s.created_at)
-                        .zip(when)
-                        .is_none_or(|(start, t)| t < start)
-            })
-        {
-            return resolve_log_slot_view(vm_id, account_id, &Names::default());
-        }
+    let time = at.and_then(Value::as_str).and_then(parse_date_ms);
+    let dates = names.vm_created.get(id).zip(time);
+    if dates.is_some_and(|(start, t)| t < *start)
+        && !is_gemini_raw_id(id)
+        && !lookup_slot(&names.slots, Some(id), None).is_some_and(|s| s.provider == "gemini")
+    {
+        let account = account_id.filter(|v| truthy(v)).map(to_js_string);
+        let provider = account
+            .as_ref()
+            .filter(|key| key.as_str() != id)
+            .and_then(|key| names.accounts.get(key))
+            .filter(|name| !name.is_empty())
+            .cloned()
+            .or(account);
+        return SlotView {
+            vm_name: json!(id),
+            provider_name: json!(provider),
+            vm_code: Value::Null,
+            display_vm_code: Value::Null,
+            vm_email: Value::Null,
+            vm_display_name: Value::Null,
+        };
     }
-    resolve_log_slot_view(vm_id, account_id, names)
+    let mut view = resolve_log_slot_view(vm_id, account_id, names);
+    if dates.is_none() {
+        view.display_vm_code = Value::Null;
+    }
+    view
 }
 
 pub fn resolve_log_slot_view(
@@ -1501,17 +1509,29 @@ mod tests {
         );
         assert!(old["displayVmCode"].is_null());
         assert_eq!(old["vmId"], "vm-70");
+        assert_eq!(old["vmCode"], "vm-a-19");
         names.vm_created.insert(
             "vm-70".into(),
             parse_date_ms("2026-12-23T00:00:00Z").unwrap(),
         );
         names.vms.insert("vm-70".into(), "new tenant".into());
+        names.accounts.insert("vm-70".into(), "new account".into());
+        names
+            .accounts
+            .insert("other".into(), "separate account".into());
         let before = to_provider_chain_item(
-            &json!({"vm_id":"vm-70","started_at":"2026-12-22T00:00:00Z"}),
+            &json!({"vm_id":"vm-70","account_id":"vm-70","started_at":"2026-12-22T00:00:00Z"}),
             &names,
         );
         assert!(before["vmCode"].is_null());
         assert_eq!(before["vmName"], "vm-70");
+        assert_eq!(before["providerName"], "vm-70");
+        let independent = to_provider_chain_item(
+            &json!({"vm_id":"vm-70","account_id":"other","started_at":"2026-12-22T00:00:00Z"}),
+            &names,
+        );
+        assert_eq!(independent["providerName"], "separate account");
+        assert_eq!(independent["vmName"], "vm-70");
         let after = to_provider_chain_item(
             &json!({"vm_id":"vm-70","started_at":"2026-12-24T00:00:00Z"}),
             &names,
