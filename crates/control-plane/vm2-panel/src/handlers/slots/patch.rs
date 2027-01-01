@@ -1525,16 +1525,11 @@ fn validate_afo(
                     .unwrap_or_default();
                 let vid = string_or_empty(cur.get("id"));
                 let already = bound.contains(&vid);
-                let limit = row
-                    .get("bind_limit")
-                    .map(|v| number(Some(v)))
-                    .filter(|n| *n > 0.0)
-                    .unwrap_or(5.0);
                 if !already
-                    && (!truthy(row.get("enabled"))
-                        || row.get("status").and_then(Value::as_str) == Some("dead")
-                        || truthy(row.get("blocked_reason"))
-                        || bound.len() as f64 >= limit)
+                    && (vm2_slot::exit::ProxyState::from_public(&row)
+                        .check(true)
+                        .is_err()
+                        || vm2_slot::exit::public_vm_seats(&row).remaining() == 0)
                 {
                     return Err(err(
                         StatusCode::CONFLICT,
