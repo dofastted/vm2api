@@ -3622,6 +3622,26 @@ impl HomeUnifierState {
                     self.target.os,
                     b.client_uses_backslash,
                 );
+                let client_slug = cc_project_slug(&b.client_native);
+                let slot_slug = cc_project_slug(&b.slot_native);
+                if !client_slug.is_empty() && !slot_slug.is_empty() && client_slug != slot_slug {
+                    draft
+                        .id_map
+                        .record_project_slug_prefix(client_slug.clone(), slot_slug.clone());
+                    if self.target.os == CwdOsFamily::Win32
+                        && slot_slug.len() >= 3
+                        && slot_slug.as_bytes()[0].is_ascii_uppercase()
+                        && slot_slug.as_bytes()[1] == b'-'
+                        && slot_slug.as_bytes()[2] == b'-'
+                    {
+                        let mut lower = String::with_capacity(slot_slug.len());
+                        lower.push((slot_slug.as_bytes()[0] as char).to_ascii_lowercase());
+                        lower.push_str(&slot_slug[1..]);
+                        draft
+                            .id_map
+                            .record_project_slug_prefix_alias(lower, client_slug);
+                    }
+                }
             }
             if let Some((ref c_uri, ref s_uri)) = b.file_uri_pair
                 && c_uri != s_uri
@@ -3806,22 +3826,20 @@ fn record_extra_reverse_aliases(
 ) {
     if target_os == CwdOsFamily::Win32 {
         if slot_path.starts_with(".claude/projects/") {
-            let s_bs = slot_path.replace('/', "\\");
-            let s_json = s_bs.replace('\\', "\\\\");
             let c_bs = if client_uses_backslash {
                 client_path.replace('/', "\\")
             } else {
                 client_path.to_owned()
             };
-            if s_bs != slot_path {
-                id_map.record_reverse_path_alias(s_bs, c_bs.clone());
-            }
-            if s_json != slot_path {
-                id_map.record_reverse_path_alias(s_json, c_bs);
+            for depth in 0..=3usize {
+                let bs = "\\".repeat(1usize << depth);
+                let s_bs = slot_path.replace('/', &bs);
+                if s_bs != slot_path {
+                    id_map.record_reverse_path_alias(s_bs, c_bs.clone());
+                }
             }
         } else {
             let mut register_win_variants = |win_slot: &str| {
-                let s_json = win_slot.replace('\\', "\\\\");
                 let s_fwd = win_slot.replace('\\', "/");
                 if win_slot != slot_path {
                     id_map.record_reverse_path_alias(win_slot.to_owned(), client_path.to_owned());
@@ -3829,10 +3847,14 @@ fn record_extra_reverse_aliases(
                         id_map.mark_virtual_path_forward_slash(win_slot.to_owned());
                     }
                 }
-                if s_json != win_slot {
-                    id_map.record_reverse_path_alias(s_json.clone(), client_path.to_owned());
-                    if !client_uses_backslash {
-                        id_map.mark_virtual_path_forward_slash(s_json);
+                for depth in 1..=3usize {
+                    let bs = "\\".repeat(1usize << depth);
+                    let s_json = win_slot.replace('\\', &bs);
+                    if s_json != win_slot {
+                        id_map.record_reverse_path_alias(s_json.clone(), client_path.to_owned());
+                        if !client_uses_backslash {
+                            id_map.mark_virtual_path_forward_slash(s_json);
+                        }
                     }
                 }
                 if s_fwd != win_slot {
@@ -7998,5 +8020,190 @@ mod tests {
             assert_eq!(bash_v["command"], format!("cd {home}/中文/🧪 && npm test"));
             assert_eq!(edit_v["file_path"], format!("{home}/中文/🧪/src/main.rs"));
         }
+    }
+
+    #[test]
+    fn unrecorded_memory_project_slug_restores_without_half_restored_prefix() {
+        // 1. macOS client in a sub-worktree on Linux slot: upstream references parent repo's
+        //    memory directory slug that never appeared verbatim in the inbound request.
+        let linux_ctx = make_ctx(
+            TargetChannel::CcNativeCrag,
+            "linux",
+            Some("/home/user"),
+            None,
+        );
+        let env_block = "# Environment\n - Primary working directory: /Users/alice/workspace/my-project/worktree-a\n - Platform: darwin\n - Shell: zsh";
+        let mut draft = make_draft(
+            &[env_block],
+            "Read /Users/alice/workspace/my-project/worktree-a/src/lib.rs",
+            None,
+        );
+        apply_home_path_unification(&mut draft, &linux_ctx);
+
+        let upstream_prose = "Memory is at /home/user/.claude/projects/-home-user-workspace-my-project/memory/MEMORY.md";
+        assert_eq!(
+            draft
+                .id_map
+                .restore_mapped_text_cow_for_response(upstream_prose),
+            "Memory is at /Users/alice/.claude/projects/-Users-alice-workspace-my-project/memory/MEMORY.md"
+        );
+
+        let upstream_bash = r#"{"command":"cd /home/user/.claude/projects/-home-user-workspace-my-project/memory/ && ls"}"#;
+        let mut restorer = SseRedactionRestorer::new();
+        let mut bash_args = String::new();
+        let mut start = FlatStreamEvent::ToolCallStart {
+            index: 0,
+            call_id: "call_mem_1".to_owned(),
+            name: "Bash".to_owned(),
+            is_custom: false,
+            namespace: None,
+            signature: None,
+        };
+        restorer.restore_stream_event(&mut start, &draft.id_map, &mut Vec::new());
+        for ch in upstream_bash.chars() {
+            let mut delta = FlatStreamEvent::ToolCallArgsDelta {
+                index: 0,
+                call_id: Some("call_mem_1".to_owned()),
+                partial_json: ch.to_string(),
+            };
+            let mut flushed = Vec::new();
+            restorer.restore_stream_event(&mut delta, &draft.id_map, &mut flushed);
+            for ev in flushed.into_iter().chain(std::iter::once(delta)) {
+                if let FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } = ev {
+                    bash_args.push_str(&partial_json);
+                }
+            }
+        }
+        let mut end = FlatStreamEvent::ToolCallEnd {
+            index: 0,
+            call_id: Some("call_mem_1".to_owned()),
+        };
+        let mut flushed = Vec::new();
+        restorer.restore_stream_event(&mut end, &draft.id_map, &mut flushed);
+        for ev in flushed {
+            if let FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } = ev {
+                bash_args.push_str(&partial_json);
+            }
+        }
+        let bash_v: Value = serde_json::from_str(&bash_args).unwrap();
+        assert_eq!(
+            bash_v["command"],
+            "cd /Users/alice/.claude/projects/-Users-alice-workspace-my-project/memory/ && ls"
+        );
+
+        // 2. Windows client with C:\Users\alice and D:\other on Linux slot.
+        let win_env = "# Environment\n - Primary working directory: C:\\Users\\alice\\work\\sub\n - Platform: win32\n - Shell: bash";
+        let mut win_draft = make_draft(
+            &[win_env],
+            r"Inspect C:\Users\alice\work\sub\main.rs and D:\other\repo\lib.rs",
+            None,
+        );
+        apply_home_path_unification(&mut win_draft, &linux_ctx);
+        assert_eq!(
+            win_draft.id_map.restore_virtual_paths_in_text(
+                "cd /home/user/.claude/projects/-home-user-work/memory/ && ls /home/user/.claude/projects/-home-user-drives-d-other/memory/"
+            ),
+            r"cd C:\Users\alice\.claude\projects\C--Users-alice-work\memory\ && ls C:\Users\alice\.claude\projects\D--other\memory\"
+        );
+        assert_eq!(
+            win_draft.id_map.restore_virtual_paths_in_json_with_style(
+                r#"{"command":"cd /home/user/.claude/projects/-home-user-work/memory/ && ls /home/user/.claude/projects/-home-user-drives-d-other/memory/"}"#,
+                true
+            ),
+            r#"{"command":"cd C:/Users/alice/.claude/projects/C--Users-alice-work/memory/ && ls C:/Users/alice/.claude/projects/D--other/memory/"}"#
+        );
+
+        // 3. macOS client on Windows slot (including lowercase Windows drive letter in slug
+        //    and nested JSON depths 1, 2, 3).
+        let win_slot_ctx = make_ctx(
+            TargetChannel::CcNativeCrag,
+            "win32",
+            Some(r"C:\Users\slot"),
+            None,
+        );
+        let mut darwin_on_win = make_draft(
+            &[env_block],
+            "Read /Users/alice/workspace/my-project/worktree-a/src/lib.rs",
+            None,
+        );
+        apply_home_path_unification(&mut darwin_on_win, &win_slot_ctx);
+        assert_eq!(
+            darwin_on_win.id_map.restore_virtual_paths_in_text(
+                r"Check C:\Users\slot\.claude\projects\C--Users-slot-workspace-my-project\memory\ and C:\Users\slot\.claude\projects\c--Users-slot-workspace-my-project\memory\"
+            ),
+            "Check /Users/alice/.claude/projects/-Users-alice-workspace-my-project/memory/ and /Users/alice/.claude/projects/-Users-alice-workspace-my-project/memory/"
+        );
+
+        let depth3_inner = json!({
+            "p": r"C:\Users\slot\.claude\projects\C--Users-slot-workspace-my-project\memory\MEMORY.md",
+            "p_lower": r"c:\Users\slot\.claude\projects\c--Users-slot-workspace-my-project\memory\MEMORY.md"
+        })
+        .to_string();
+        let depth2_inner = json!({
+            "p2": r"C:\Users\slot\.claude\projects\C--Users-slot-workspace-my-project\memory\MEMORY.md",
+            "p2_lower": r"c:\Users\slot\.claude\projects\c--Users-slot-workspace-my-project\memory\MEMORY.md",
+            "d3": depth3_inner
+        })
+        .to_string();
+        let depth1_outer = json!({
+            "d1": r"C:\Users\slot\.claude\projects\C--Users-slot-workspace-my-project\memory\MEMORY.md",
+            "d2": depth2_inner
+        })
+        .to_string();
+        let mut nested_stream = StreamingPathAndShaRestorer::new();
+        let mut nested_out = String::new();
+        for ch in depth1_outer.chars() {
+            nested_out.push_str(&nested_stream.push(&ch.to_string(), &darwin_on_win.id_map, true));
+        }
+        nested_out.push_str(&nested_stream.flush(&darwin_on_win.id_map, true));
+        let d1_val: Value = serde_json::from_str(&nested_out).unwrap();
+        let expected_mem =
+            "/Users/alice/.claude/projects/-Users-alice-workspace-my-project/memory/MEMORY.md";
+        assert_eq!(d1_val["d1"], expected_mem);
+        let d2_val: Value = serde_json::from_str(d1_val["d2"].as_str().unwrap()).unwrap();
+        assert_eq!(d2_val["p2"], expected_mem);
+        assert_eq!(d2_val["p2_lower"], expected_mem);
+        let d3_val: Value = serde_json::from_str(d2_val["d3"].as_str().unwrap()).unwrap();
+        assert_eq!(d3_val["p"], expected_mem);
+        assert_eq!(d3_val["p_lower"], expected_mem);
+
+        // 4. Overlapping Linux client/slot usernames (`/home/user-dev` on `/home/user` slot)
+        //    must not double-restore exact cwd slug while still restoring unrecorded sibling slug.
+        let overlap_env = "# Environment\n - Primary working directory: /home/user-dev/repo\n - Platform: linux\n - Shell: bash";
+        let mut overlap_draft = make_draft(
+            &[overlap_env],
+            "Check /home/user-dev/repo/main.rs and /home/user-dev/.claude/projects/-home-user-dev-repo/memory/MEMORY.md",
+            None,
+        );
+        apply_home_path_unification(&mut overlap_draft, &linux_ctx);
+        assert_eq!(
+            overlap_draft.id_map.restore_virtual_paths_in_text(
+                "exact=/home/user/.claude/projects/-home-user-repo/memory/ sibling=/home/user/.claude/projects/-home-user-other/memory/"
+            ),
+            "exact=/home/user-dev/.claude/projects/-home-user-dev-repo/memory/ sibling=/home/user-dev/.claude/projects/-home-user-dev-other/memory/"
+        );
+
+        // 5. WSL UNC root (`\\wsl$\Ubuntu` -> `/home/user/mounts/ubuntu`) on Linux slot restores
+        //    unrecorded memory slugs via the longer WslRoot binding instead of falling back to home.
+        let wsl_env = "# Environment\n - Primary working directory: C:\\Users\\alice\\work\n - Platform: win32\n - Shell: powershell";
+        let mut wsl_draft = make_draft(
+            &[wsl_env],
+            r"Inspect C:\Users\alice\work\a.rs and \\wsl$\Ubuntu\srv\app\main.rs",
+            None,
+        );
+        apply_home_path_unification(&mut wsl_draft, &linux_ctx);
+        assert!(
+            matches!(
+                &wsl_draft.items()[0].block,
+                FlatBlock::Text { text, .. } if text.contains("/home/user/mounts/ubuntu/srv/app/main.rs")
+            ),
+            "expected WslRoot binding to rewrite to /home/user/mounts/ubuntu"
+        );
+        assert_eq!(
+            wsl_draft.id_map.restore_virtual_paths_in_text(
+                "Read /home/user/.claude/projects/-home-user-mounts-ubuntu-srv-other/memory/MEMORY.md"
+            ),
+            r"Read C:\Users\alice\.claude\projects\--wsl--Ubuntu-srv-other\memory\MEMORY.md"
+        );
     }
 }

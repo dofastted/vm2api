@@ -75,6 +75,12 @@ struct CompiledAcTable {
     replacements: Vec<String>,
 }
 
+struct CompiledProjectSlugAcTable {
+    ac: AhoCorasick,
+    patterns: Vec<String>,
+    replacements: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TailSepMode {
     /// Same OS family, `file://` URI, or `.claude/projects/<slug>` — leave trailing separators intact.
@@ -90,7 +96,7 @@ struct CompiledPathAcTable {
     patterns: Vec<String>,
     replacements: Vec<String>,
     tail_modes: Vec<TailSepMode>,
-    pattern_is_json_escaped: Vec<bool>,
+    pattern_json_depth: Vec<usize>,
     has_cross_os: bool,
     depth: usize,
 }
@@ -102,6 +108,7 @@ type PathTables = [[Option<Arc<CompiledPathAcTable>>; 2]; MAX_JSON_ESCAPE_DEPTH 
 struct TextRewriteAcCache {
     redactions: Option<Arc<CompiledAcTable>>,
     virtual_paths: PathTables,
+    project_slug_prefixes: Option<Arc<CompiledProjectSlugAcTable>>,
     tool_dirs: Option<Arc<CompiledAcTable>>,
     brand_aliases: Option<Arc<CompiledAcTable>>,
     git_shas: Option<Arc<CompiledAcTable>>,
@@ -128,6 +135,10 @@ pub struct AttemptIdMap {
     /// Slot virtual paths whose client-side separator style is explicitly forward-slash
     /// (e.g. `D:/work` or Git Bash `Shell: bash` Windows drives where `client_path` is bare `D:`).
     virtual_path_forward_slash_slots: HashSet<String>,
+    /// Reversible `.claude/projects/<home_slug>` prefix mappings (e.g. `.claude/projects/-home-user`
+    /// -> `.claude/projects/-Users-alice`), applied after `virtual_paths` so project/memory slugs
+    /// under mapped roots restore even when the exact full slug never appeared inbound.
+    project_slug_prefixes: BidirectionalMap,
     /// Reversible third-party tool directory segment mappings (e.g. `.claude/ext/d1` <-> `.cursor`),
     /// applied right after home/drive/WSL path restoration so cross-OS tails are also restored.
     tool_dir_aliases: BidirectionalMap,
@@ -152,6 +163,7 @@ impl Clone for AttemptIdMap {
             tool_params_to_client: self.tool_params_to_client.clone(),
             virtual_paths: self.virtual_paths.clone(),
             virtual_path_forward_slash_slots: self.virtual_path_forward_slash_slots.clone(),
+            project_slug_prefixes: self.project_slug_prefixes.clone(),
             tool_dir_aliases: self.tool_dir_aliases.clone(),
             brand_aliases: self.brand_aliases.clone(),
             git_shas: self.git_shas.clone(),
@@ -171,6 +183,7 @@ impl PartialEq for AttemptIdMap {
             && self.tool_params_to_client == other.tool_params_to_client
             && self.virtual_paths == other.virtual_paths
             && self.virtual_path_forward_slash_slots == other.virtual_path_forward_slash_slots
+            && self.project_slug_prefixes == other.project_slug_prefixes
             && self.tool_dir_aliases == other.tool_dir_aliases
             && self.brand_aliases == other.brand_aliases
             && self.git_shas == other.git_shas
@@ -189,6 +202,10 @@ impl fmt::Debug for AttemptIdMap {
             .field("tool_names_count", &self.tool_names.len())
             .field("tool_params_count", &self.tool_params_to_upstream.len())
             .field("virtual_paths_count", &self.virtual_paths.len())
+            .field(
+                "project_slug_prefixes_count",
+                &self.project_slug_prefixes.len(),
+            )
             .field("tool_dir_aliases_count", &self.tool_dir_aliases.len())
             .field("brand_aliases_count", &self.brand_aliases.len())
             .field("git_shas_count", &self.git_shas.len())
@@ -212,6 +229,8 @@ impl AttemptIdMap {
             && self.tool_params_to_upstream.is_empty()
             && self.virtual_paths.is_empty()
             && self.virtual_paths.upstream_to_client.is_empty()
+            && self.project_slug_prefixes.is_empty()
+            && self.project_slug_prefixes.upstream_to_client.is_empty()
             && self.tool_dir_aliases.is_empty()
             && self.tool_dir_aliases.upstream_to_client.is_empty()
             && self.brand_aliases.is_empty()
@@ -288,6 +307,8 @@ impl AttemptIdMap {
     pub fn has_text_path_rewrites(&self) -> bool {
         !self.virtual_paths.is_empty()
             || !self.virtual_paths.upstream_to_client.is_empty()
+            || !self.project_slug_prefixes.is_empty()
+            || !self.project_slug_prefixes.upstream_to_client.is_empty()
             || !self.tool_dir_aliases.is_empty()
             || !self.tool_dir_aliases.upstream_to_client.is_empty()
             || !self.brand_aliases.is_empty()
@@ -362,6 +383,8 @@ impl AttemptIdMap {
     pub fn has_text_rewrites(&self) -> bool {
         !self.virtual_paths.is_empty()
             || !self.virtual_paths.upstream_to_client.is_empty()
+            || !self.project_slug_prefixes.is_empty()
+            || !self.project_slug_prefixes.upstream_to_client.is_empty()
             || !self.tool_dir_aliases.is_empty()
             || !self.tool_dir_aliases.upstream_to_client.is_empty()
             || !self.brand_aliases.is_empty()
@@ -397,13 +420,34 @@ impl AttemptIdMap {
                 cur = Cow::Owned(replaced);
             }
         }
-        if !self.virtual_paths.upstream_to_client.is_empty() {
-            let table = self.get_or_compile_virtual_paths_ac_with_style(0, false);
+        if !self.virtual_paths.upstream_to_client.is_empty()
+            || !self.project_slug_prefixes.upstream_to_client.is_empty()
+        {
             let replaced = if detect_embedded_json {
                 self.restore_virtual_paths_in_response_text(&cur)
             } else {
-                apply_compiled_path_ac_with_prefix("", &cur, &table)
-                    .unwrap_or_else(|| cur.to_string())
+                let (mut next, protected_spans) =
+                    if !self.virtual_paths.upstream_to_client.is_empty() {
+                        let table = self.get_or_compile_virtual_paths_ac_with_style(0, false);
+                        let (replaced, spans) =
+                            apply_compiled_path_ac_with_prefix_and_spans("", &cur, &table);
+                        (replaced.unwrap_or_else(|| cur.to_string()), spans)
+                    } else {
+                        (cur.to_string(), Vec::new())
+                    };
+                if !self.project_slug_prefixes.upstream_to_client.is_empty() {
+                    let table = self.get_or_compile_project_slug_prefixes_ac();
+                    if let Some(slug_replaced) = apply_compiled_project_slug_prefix_ac(
+                        "",
+                        &next,
+                        &table,
+                        false,
+                        &protected_spans,
+                    ) {
+                        next = slug_replaced;
+                    }
+                }
+                next
             };
             if replaced != cur {
                 cur = Cow::Owned(replaced);
@@ -460,6 +504,18 @@ impl AttemptIdMap {
         compiled
     }
 
+    fn get_or_compile_project_slug_prefixes_ac(&self) -> Arc<CompiledProjectSlugAcTable> {
+        let mut guard = self.ac_cache.lock();
+        if let Some(ref existing) = guard.project_slug_prefixes {
+            return Arc::clone(existing);
+        }
+        let compiled = Arc::new(compile_project_slug_ac_table(
+            &self.project_slug_prefixes.upstream_to_client,
+        ));
+        guard.project_slug_prefixes = Some(Arc::clone(&compiled));
+        compiled
+    }
+
     fn get_or_compile_tool_dirs_ac(&self) -> Arc<CompiledAcTable> {
         let mut guard = self.ac_cache.lock();
         if let Some(ref existing) = guard.tool_dirs {
@@ -488,6 +544,72 @@ impl AttemptIdMap {
         let compiled = Arc::new(compile_ac_table(&self.git_shas.upstream_to_client));
         guard.git_shas = Some(Arc::clone(&compiled));
         compiled
+    }
+
+    /// Records a reversible `.claude/projects/<root_slug>` prefix mapping (e.g.
+    /// `"-Users-alice"` <-> `"-home-user"`, `"C--Users-alice"` <-> `"-home-user"`, or
+    /// `"D-"` <-> `"-home-user-drives-d"`), registering POSIX and nested JSON-escaped backslash
+    /// forms so unrecorded child/worktree memory slugs restore cleanly.
+    pub fn record_project_slug_prefix(
+        &mut self,
+        client_root_slug: impl Into<String>,
+        slot_root_slug: impl Into<String>,
+    ) {
+        let c = client_root_slug.into();
+        let u = slot_root_slug.into();
+        if c.is_empty()
+            || u.is_empty()
+            || c == u
+            || c.contains(['/', '\\'])
+            || u.contains(['/', '\\'])
+        {
+            return;
+        }
+        self.project_slug_prefixes.insert(
+            format!(".claude/projects/{c}"),
+            format!(".claude/projects/{u}"),
+        );
+        self.insert_project_slug_prefix_backslash_aliases(&c, &u);
+        self.ac_cache.get_mut().project_slug_prefixes = None;
+    }
+
+    /// Records a reverse-only `.claude/projects/<slot_root_slug>` prefix alias (e.g. lowercase
+    /// Windows drive letter `c--Users-slot` -> `-Users-alice`) without clobbering the forward map.
+    pub fn record_project_slug_prefix_alias(
+        &mut self,
+        slot_root_slug: impl Into<String>,
+        client_root_slug: impl Into<String>,
+    ) {
+        let u = slot_root_slug.into();
+        let c = client_root_slug.into();
+        if c.is_empty()
+            || u.is_empty()
+            || c == u
+            || c.contains(['/', '\\'])
+            || u.contains(['/', '\\'])
+        {
+            return;
+        }
+        self.project_slug_prefixes
+            .upstream_to_client
+            .entry(format!(".claude/projects/{u}"))
+            .or_insert_with(|| format!(".claude/projects/{c}"));
+        self.insert_project_slug_prefix_backslash_aliases(&c, &u);
+        self.ac_cache.get_mut().project_slug_prefixes = None;
+    }
+
+    fn insert_project_slug_prefix_backslash_aliases(
+        &mut self,
+        client_root_slug: &str,
+        slot_root_slug: &str,
+    ) {
+        for depth in 0..=MAX_JSON_ESCAPE_DEPTH {
+            let bs = "\\".repeat(1usize << depth);
+            self.project_slug_prefixes
+                .upstream_to_client
+                .entry(format!(".claude{bs}projects{bs}{slot_root_slug}"))
+                .or_insert_with(|| format!(".claude{bs}projects{bs}{client_root_slug}"));
+        }
     }
 
     /// Records a bidirectional third-party tool directory segment mapping (e.g. `.cursor` <->
@@ -716,19 +838,33 @@ impl AttemptIdMap {
         force_win_forward_slash: bool,
     ) -> String {
         if (self.virtual_paths.upstream_to_client.is_empty()
+            && self.project_slug_prefixes.upstream_to_client.is_empty()
             && self.tool_dir_aliases.upstream_to_client.is_empty())
             || text.is_empty()
         {
             return text.to_owned();
         }
-        let mut cur = if !self.virtual_paths.upstream_to_client.is_empty() {
+        let (mut cur, protected_spans) = if !self.virtual_paths.upstream_to_client.is_empty() {
             let table =
                 self.get_or_compile_virtual_paths_ac_with_style(depth, force_win_forward_slash);
-            apply_compiled_path_ac_with_prefix(prev_context, text, &table)
-                .unwrap_or_else(|| text.to_owned())
+            let (replaced, spans) =
+                apply_compiled_path_ac_with_prefix_and_spans(prev_context, text, &table);
+            (replaced.unwrap_or_else(|| text.to_owned()), spans)
         } else {
-            text.to_owned()
+            (text.to_owned(), Vec::new())
         };
+        if !self.project_slug_prefixes.upstream_to_client.is_empty() {
+            let table = self.get_or_compile_project_slug_prefixes_ac();
+            if let Some(replaced) = apply_compiled_project_slug_prefix_ac(
+                prev_context,
+                &cur,
+                &table,
+                depth > 0,
+                &protected_spans,
+            ) {
+                cur = replaced;
+            }
+        }
         if !self.tool_dir_aliases.upstream_to_client.is_empty() {
             let table = self.get_or_compile_tool_dirs_ac();
             if let Some(replaced) =
@@ -779,6 +915,7 @@ impl AttemptIdMap {
     ) -> String {
         if !json_text.contains('\\')
             || (self.virtual_paths.upstream_to_client.is_empty()
+                && self.project_slug_prefixes.upstream_to_client.is_empty()
                 && self.tool_dir_aliases.upstream_to_client.is_empty())
         {
             return self.restore_paths_at_depth(
@@ -877,7 +1014,7 @@ impl AttemptIdMap {
             if tail.len() > MAX_TAIL_HOLD {
                 continue;
             }
-            let depth = depth.max(usize::from(table.pattern_is_json_escaped[pat]));
+            let depth = depth.max(table.pattern_json_depth[pat]);
             if is_unterminated_path_tail(tail, depth) {
                 candidate = Some(abs_start);
             }
@@ -937,6 +1074,12 @@ impl AttemptIdMap {
             .keys()
             .map(|k| (k, true))
             .chain(
+                self.project_slug_prefixes
+                    .upstream_to_client
+                    .keys()
+                    .map(|k| (k, true)),
+            )
+            .chain(
                 self.tool_dir_aliases
                     .upstream_to_client
                     .keys()
@@ -963,22 +1106,65 @@ impl AttemptIdMap {
             return None;
         }
         let mut pos = bytes.len() - longest;
-        if pos > 0 && !self.virtual_paths.upstream_to_client.is_empty() {
-            let table = self.get_or_compile_virtual_paths_ac_with_style(0, false);
+        let max_backtrack_hold = max_hold.saturating_mul(2).saturating_add(2);
+        while pos > 0 {
+            let prev_pos = pos;
+            let boundary_ambiguous_at_pos = bytes[pos..]
+                .first()
+                .is_some_and(|&b| b == b'.' || b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
             let mut ac_start = pos.saturating_sub(max_hold);
             while ac_start < pos && !text.is_char_boundary(ac_start) {
                 ac_start += 1;
             }
-            for m in table.ac.find_iter(&text[ac_start..]) {
-                let abs_start = ac_start + m.start();
-                let abs_end = ac_start + m.end();
-                if abs_start >= pos {
-                    break;
+            let should_backup = |abs_start: usize, abs_end: usize| -> bool {
+                let needs_backup =
+                    abs_end > prev_pos || (abs_end == prev_pos && boundary_ambiguous_at_pos);
+                needs_backup && bytes.len() - abs_start <= max_backtrack_hold
+            };
+            if !self.virtual_paths.upstream_to_client.is_empty() {
+                let table = self.get_or_compile_virtual_paths_ac_with_style(0, false);
+                for m in table.ac.find_iter(&text[ac_start..]) {
+                    let abs_start = ac_start + m.start();
+                    let abs_end = ac_start + m.end();
+                    if abs_start >= pos {
+                        break;
+                    }
+                    if should_backup(abs_start, abs_end) {
+                        pos = abs_start;
+                        break;
+                    }
                 }
-                if abs_end > pos {
-                    pos = abs_start;
-                    break;
+            }
+            if pos == prev_pos && !self.project_slug_prefixes.upstream_to_client.is_empty() {
+                let table = self.get_or_compile_project_slug_prefixes_ac();
+                for m in table.ac.find_iter(&text[ac_start..]) {
+                    let abs_start = ac_start + m.start();
+                    let abs_end = ac_start + m.end();
+                    if abs_start >= pos {
+                        break;
+                    }
+                    if should_backup(abs_start, abs_end) {
+                        pos = abs_start;
+                        break;
+                    }
                 }
+            }
+            if pos == prev_pos && !self.tool_dir_aliases.upstream_to_client.is_empty() {
+                let table = self.get_or_compile_tool_dirs_ac();
+                for m in table.ac.find_iter(&text[ac_start..]) {
+                    let abs_start = ac_start + m.start();
+                    let abs_end = ac_start + m.end();
+                    if abs_start >= pos {
+                        break;
+                    }
+                    if should_backup(abs_start, abs_end) {
+                        pos = abs_start;
+                        break;
+                    }
+                }
+            }
+            if pos == prev_pos {
+                break;
             }
         }
         Some(pos)
@@ -1006,10 +1192,18 @@ impl AttemptIdMap {
         }
     }
 
-    /// Maximum byte length of any recorded slot-side `virtual_path` or `tool_dir` token.
+    /// Maximum byte length of any recorded slot-side `virtual_path`, `project_slug_prefix`, or
+    /// `tool_dir` token.
     pub fn max_virtual_path_hold_bytes(&self) -> usize {
         let vp = self
             .virtual_paths
+            .upstream_to_client
+            .keys()
+            .map(String::len)
+            .max()
+            .unwrap_or(0);
+        let psp = self
+            .project_slug_prefixes
             .upstream_to_client
             .keys()
             .map(String::len)
@@ -1022,12 +1216,12 @@ impl AttemptIdMap {
             .map(String::len)
             .max()
             .unwrap_or(0);
-        vp.max(td)
+        vp.max(psp).max(td)
     }
 
-    /// True if `tail` equals or is a non-empty prefix of any recorded slot `virtual_path`
-    /// or `tool_dir` alias (or an exact `virtual_path` followed by a lone `.`, whose boundary
-    /// depends on the next byte).
+    /// True if `tail` equals or is a non-empty prefix of any recorded slot `virtual_path`,
+    /// `project_slug_prefix`, or `tool_dir` alias (or an exact `virtual_path` /
+    /// `project_slug_prefix` followed by a lone `.`, whose boundary depends on the next byte).
     pub fn is_incomplete_virtual_path_prefix(&self, tail: &str) -> bool {
         if tail.is_empty() {
             return false;
@@ -1037,10 +1231,18 @@ impl AttemptIdMap {
             (k.len() >= tail.len() && k.starts_with(tail))
                 || exact_dot.is_some_and(|without_dot| k == without_dot)
         }) || self
-            .tool_dir_aliases
+            .project_slug_prefixes
             .upstream_to_client
             .keys()
-            .any(|k| k.len() >= tail.len() && k.starts_with(tail))
+            .any(|k| {
+                (k.len() >= tail.len() && k.starts_with(tail))
+                    || exact_dot.is_some_and(|without_dot| k == without_dot)
+            })
+            || self
+                .tool_dir_aliases
+                .upstream_to_client
+                .keys()
+                .any(|k| k.len() >= tail.len() && k.starts_with(tail))
     }
 
     /// True if `tail` (a non-empty trailing hex run) equals or is a prefix of any recorded slot `git_sha`.
@@ -1289,11 +1491,35 @@ fn escape_path(mut path: Cow<'_, str>, depth: usize) -> String {
     path.into_owned()
 }
 
-fn is_json_escaped_win_path(path: &str) -> bool {
+fn json_escape_depth_of_win_path(path: &str) -> usize {
     let b = path.as_bytes();
-    (b.len() >= 4 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' && b[3] == b'\\')
-        || path.starts_with(r"\\\\")
-        || path.starts_with(r".claude\\")
+    let bs_start = if b.len() >= 4 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+        2
+    } else if path.starts_with(r"\\") {
+        0
+    } else if path.starts_with(r".claude\") {
+        ".claude".len()
+    } else {
+        return 0;
+    };
+    let mut run = 0usize;
+    while bs_start + run < b.len() && b[bs_start + run] == b'\\' {
+        run += 1;
+    }
+    let base = if bs_start == 0 { 2 } else { 1 };
+    if run >= base * 8 {
+        3
+    } else if run >= base * 4 {
+        2
+    } else if run >= base * 2 {
+        1
+    } else {
+        0
+    }
+}
+
+fn is_json_escaped_win_path(path: &str) -> bool {
+    json_escape_depth_of_win_path(path) > 0
 }
 
 fn brand_boundary_before_ok(before: &str) -> bool {
@@ -1334,6 +1560,128 @@ fn apply_compiled_brand_ac(text: &str, table: &CompiledAcTable, is_json: bool) -
             buf.push_str(replacement);
         }
         last = end;
+    }
+    if let Some(mut buf) = out {
+        buf.push_str(&text[last..]);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+fn compile_project_slug_ac_table(map: &HashMap<String, String>) -> CompiledProjectSlugAcTable {
+    let mut pairs: Vec<(&str, &str)> = map
+        .iter()
+        .filter(|(k, v)| !k.is_empty() && k.as_str() != v.as_str())
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+    let patterns: Vec<String> = pairs.iter().map(|(k, _)| (*k).to_owned()).collect();
+    let replacements: Vec<String> = pairs.iter().map(|(_, v)| (*v).to_owned()).collect();
+    let ac = AhoCorasick::builder()
+        .match_kind(MatchKind::LeftmostLongest)
+        .build(&patterns)
+        .expect("AhoCorasick build for AttemptIdMap project_slug_prefixes");
+    CompiledProjectSlugAcTable {
+        ac,
+        patterns,
+        replacements,
+    }
+}
+
+fn project_slug_prefix_boundary_before_ok(
+    prev_context: &str,
+    local_before: &str,
+    is_json: bool,
+) -> bool {
+    let before: Cow<'_, str> =
+        if prev_context.is_empty() || slice_has_token_delimiter(local_before, is_json) {
+            Cow::Borrowed(local_before)
+        } else {
+            let mut combined = String::with_capacity(prev_context.len() + local_before.len());
+            combined.push_str(prev_context);
+            combined.push_str(local_before);
+            Cow::Owned(combined)
+        };
+    if ends_with_unicode_delimiter_escape(&before) || ends_with_json_whitespace_escape(&before) {
+        return true;
+    }
+    if before_starts_remote_url(&before) {
+        return false;
+    }
+    before
+        .as_bytes()
+        .last()
+        .is_none_or(|&b| !b.is_ascii_alphanumeric() && !matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn project_slug_prefix_boundary_after_ok(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    match chars.next() {
+        None => true,
+        Some('-') => true,
+        Some(c) if c.is_ascii_alphanumeric() || c == '_' => false,
+        Some('.') => !chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+        Some(_) => true,
+    }
+}
+
+fn apply_compiled_project_slug_prefix_ac(
+    prev_context: &str,
+    text: &str,
+    table: &CompiledProjectSlugAcTable,
+    is_json: bool,
+    protected_spans: &[std::ops::Range<usize>],
+) -> Option<String> {
+    if table.replacements.is_empty() || text.is_empty() {
+        return None;
+    }
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    for m in table.ac.find_iter(text) {
+        let start = m.start();
+        let end = m.end();
+        if start < last {
+            continue;
+        }
+        let pat = m.pattern().as_usize();
+        let matched = &text[start..end];
+        let pat_is_json = is_json || is_json_escaped_win_path(matched);
+        if !project_slug_prefix_boundary_before_ok(prev_context, &text[..start], pat_is_json) {
+            continue;
+        }
+        let resolved = if project_slug_prefix_boundary_after_ok(&text[end..]) {
+            Some((pat, end))
+        } else {
+            let mut fallback = None;
+            for alt_pat in (pat + 1)..table.patterns.len() {
+                let shorter = table.patterns[alt_pat].as_str();
+                if shorter.len() >= matched.len() || !matched.starts_with(shorter) {
+                    continue;
+                }
+                let alt_end = start + shorter.len();
+                if project_slug_prefix_boundary_after_ok(&text[alt_end..]) {
+                    fallback = Some((alt_pat, alt_end));
+                    break;
+                }
+            }
+            fallback
+        };
+        let Some((chosen_pat, chosen_end)) = resolved else {
+            continue;
+        };
+        if protected_spans
+            .iter()
+            .any(|span| start < span.end && chosen_end > span.start)
+        {
+            continue;
+        }
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.push_str(&text[last..start]);
+        buf.push_str(&table.replacements[chosen_pat]);
+        last = chosen_end;
     }
     if let Some(mut buf) = out {
         buf.push_str(&text[last..]);
@@ -1507,7 +1855,7 @@ fn compile_path_ac_table(
     let patterns: Vec<String> = pairs.iter().map(|(k, _)| (*k).to_owned()).collect();
     let mut replacements = Vec::with_capacity(pairs.len());
     let mut tail_modes = Vec::with_capacity(pairs.len());
-    let mut pattern_is_json_escaped = Vec::with_capacity(pairs.len());
+    let mut pattern_json_depth = Vec::with_capacity(pairs.len());
     let mut has_cross_os = false;
     for &(slot_key, client_val) in &pairs {
         let raw_client_kind = classify_path_sep_kind(client_val);
@@ -1534,13 +1882,10 @@ fn compile_path_ac_table(
         if mode != TailSepMode::None {
             has_cross_os = true;
         }
-        let pat_json_escaped = is_json_escaped_win_path(slot_key);
+        let pat_depth = json_escape_depth_of_win_path(slot_key);
         tail_modes.push(mode);
-        pattern_is_json_escaped.push(pat_json_escaped);
-        replacements.push(escape_path(
-            normalized_client,
-            depth.max(usize::from(pat_json_escaped)),
-        ));
+        pattern_json_depth.push(pat_depth);
+        replacements.push(escape_path(normalized_client, depth.max(pat_depth)));
     }
     let ac = AhoCorasick::builder()
         .match_kind(MatchKind::LeftmostLongest)
@@ -1551,7 +1896,7 @@ fn compile_path_ac_table(
         patterns,
         replacements,
         tail_modes,
-        pattern_is_json_escaped,
+        pattern_json_depth,
         has_cross_os,
         depth,
     }
@@ -1725,32 +2070,77 @@ fn boundary_after_ok(rest: &str) -> bool {
     }
 }
 
-fn token_contains_remote_scheme(token: &str) -> bool {
+fn starts_with_local_path_root(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.is_empty()
+        || matches!(b[0], b'/' | b'\\')
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/'))
+}
+
+fn remote_url_active_paren_depth(after_scheme: &str) -> Option<usize> {
+    let mut in_path_or_query = false;
+    let mut paren_depth = 0usize;
+    for (i, ch) in after_scheme.char_indices() {
+        match ch {
+            '/' | '?' | '#' => in_path_or_query = true,
+            '(' => {
+                if in_path_or_query {
+                    paren_depth += 1;
+                } else {
+                    return None;
+                }
+            }
+            ')' => {
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                } else {
+                    return None;
+                }
+            }
+            ',' | ';' => {
+                if !in_path_or_query || starts_with_local_path_root(&after_scheme[i + 1..]) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(paren_depth)
+}
+
+fn active_remote_scheme_paren_depth(token: &str) -> Option<usize> {
     const REMOTE_SCHEMES: &[&str] = &[
         "http://", "https://", "ws://", "wss://", "ftp://", "ssh://", "s3://", "gs://", "oss://",
         "cos://",
     ];
     let bytes = token.as_bytes();
-    REMOTE_SCHEMES.iter().any(|scheme| {
+    let mut best: Option<(usize, usize)> = None;
+    for scheme in REMOTE_SCHEMES {
         let sb = scheme.as_bytes();
         if bytes.len() < sb.len() {
-            return false;
+            continue;
         }
-        bytes.windows(sb.len()).enumerate().any(|(i, w)| {
-            w.eq_ignore_ascii_case(sb)
+        for (i, w) in bytes.windows(sb.len()).enumerate() {
+            if w.eq_ignore_ascii_case(sb)
                 && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_'))
-        })
-    })
+                && let Some(depth) = remote_url_active_paren_depth(&token[i + sb.len()..])
+                && best.is_none_or(|(best_idx, _)| i > best_idx)
+            {
+                best = Some((i, depth));
+            }
+        }
+    }
+    best.map(|(_, depth)| depth)
 }
 
-fn before_starts_remote_url(before: &str) -> bool {
+fn active_remote_url_paren_depth_before(before: &str) -> Option<usize> {
     let mut token_start = 0usize;
     for (idx, ch) in before.char_indices().rev() {
         if ch.is_whitespace()
-            || matches!(
-                ch,
-                '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '{' | '}' | ',' | ';'
-            )
+            || matches!(ch, '"' | '\'' | '`' | '<' | '>' | '{' | '}')
             || is_cjk_path_terminator(ch)
         {
             token_start = idx + ch.len_utf8();
@@ -1765,7 +2155,11 @@ fn before_starts_remote_url(before: &str) -> bool {
             break;
         }
     }
-    token_contains_remote_scheme(&before[token_start..])
+    active_remote_scheme_paren_depth(&before[token_start..])
+}
+
+fn before_starts_remote_url(before: &str) -> bool {
+    active_remote_url_paren_depth_before(before).is_some()
 }
 
 #[inline]
@@ -1879,10 +2273,7 @@ fn is_url_or_mid_word_before(
 fn slice_has_token_delimiter(s: &str, _is_json: bool) -> bool {
     for (idx, ch) in s.char_indices() {
         if ch.is_whitespace()
-            || matches!(
-                ch,
-                '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '{' | '}' | ',' | ';'
-            )
+            || matches!(ch, '"' | '\'' | '`' | '<' | '>' | '{' | '}')
             || is_cjk_path_terminator(ch)
         {
             return true;
@@ -1909,10 +2300,7 @@ pub fn advance_stream_boundary_context(ctx: &mut String, emitted: &str, _is_json
     let mut last_delim: Option<(usize, &'static str)> = None;
     for (idx, ch) in emitted.char_indices().rev() {
         if ch.is_whitespace()
-            || matches!(
-                ch,
-                '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '{' | '}' | ',' | ';'
-            )
+            || matches!(ch, '"' | '\'' | '`' | '<' | '>' | '{' | '}')
             || is_cjk_path_terminator(ch)
         {
             let marker = if matches!(ch, '\n' | '\r') {
@@ -1964,9 +2352,17 @@ pub fn advance_stream_boundary_context(ctx: &mut String, emitted: &str, _is_json
             tail_start += 1;
         }
         let tail = ctx[tail_start..].to_owned();
-        let is_remote = before_starts_remote_url(ctx);
+        let prefix_remote_parens = active_remote_url_paren_depth_before(&ctx[..tail_start]);
+        let straddled_remote = prefix_remote_parens.is_none()
+            && before_starts_remote_url(ctx)
+            && !before_starts_remote_url(&tail);
         ctx.clear();
-        if is_remote {
+        if let Some(open_parens) = prefix_remote_parens {
+            ctx.push_str("https://x/");
+            for _ in 0..open_parens.min(16) {
+                ctx.push('(');
+            }
+        } else if straddled_remote {
             ctx.push_str("https://x/");
         } else {
             ctx.push(' ');
@@ -1986,7 +2382,7 @@ fn resolve_path_ac_match_with_prefix(
 ) -> Option<(usize, usize)> {
     let local_before = &text[..start];
     let matched = &text[start..end];
-    let pat_is_json = is_json || table.pattern_is_json_escaped[pat];
+    let pat_is_json = is_json || table.pattern_json_depth[pat] > 0;
     let before: Cow<'_, str> =
         if prev_context.is_empty() || slice_has_token_delimiter(local_before, pat_is_json) {
             Cow::Borrowed(local_before)
@@ -2007,7 +2403,7 @@ fn resolve_path_ac_match_with_prefix(
         if shorter.len() >= matched.len() || !matched.starts_with(shorter) {
             continue;
         }
-        let alt_is_json = is_json || table.pattern_is_json_escaped[alt_pat];
+        let alt_is_json = is_json || table.pattern_json_depth[alt_pat] > 0;
         let alt_before: Cow<'_, str> = if alt_is_json == pat_is_json {
             Cow::Borrowed(before.as_ref())
         } else if prev_context.is_empty() || slice_has_token_delimiter(local_before, alt_is_json) {
@@ -2814,15 +3210,16 @@ fn push_embedded_segment(
     segments.push(EmbeddedJsonSegment { text, kind });
 }
 
-fn apply_compiled_path_ac_with_prefix(
+fn apply_compiled_path_ac_with_prefix_and_spans(
     prev_context: &str,
     text: &str,
     table: &CompiledPathAcTable,
-) -> Option<String> {
+) -> (Option<String>, Vec<std::ops::Range<usize>>) {
     if table.replacements.is_empty() || text.is_empty() {
-        return None;
+        return (None, Vec::new());
     }
     let mut out: Option<String> = None;
+    let mut protected_spans = Vec::new();
     let mut last = 0usize;
     for m in table.ac.find_iter(text) {
         let start = m.start();
@@ -2843,21 +3240,24 @@ fn apply_compiled_path_ac_with_prefix(
         };
         let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
         buf.push_str(&text[last..start]);
-        let pattern_is_json = table.pattern_is_json_escaped[chosen_pat];
+        let pat_depth = table.pattern_json_depth[chosen_pat];
+        let rep_start = buf.len();
         buf.push_str(&table.replacements[chosen_pat]);
+        let rep_end = buf.len();
+        protected_spans.push(rep_start..rep_end);
         let consumed = append_normalized_path_tail(
             &text[chosen_end..],
             table.tail_modes[chosen_pat],
-            table.depth.max(usize::from(pattern_is_json)),
+            table.depth.max(pat_depth),
             buf,
         );
         last = chosen_end + consumed;
     }
     if let Some(mut buf) = out {
         buf.push_str(&text[last..]);
-        Some(buf)
+        (Some(buf), protected_spans)
     } else {
-        None
+        (None, Vec::new())
     }
 }
 
@@ -3418,7 +3818,9 @@ impl ResponseTextPathRestorer {
     }
 
     pub fn push(&mut self, chunk: &str, id_map: &AttemptIdMap) -> String {
-        if id_map.virtual_paths.upstream_to_client.is_empty() {
+        if id_map.virtual_paths.upstream_to_client.is_empty()
+            && id_map.project_slug_prefixes.upstream_to_client.is_empty()
+        {
             self.buf.push_str(chunk);
             return self.drain_path_buffer(id_map);
         }
@@ -3427,7 +3829,9 @@ impl ResponseTextPathRestorer {
     }
 
     pub fn flush(&mut self, id_map: &AttemptIdMap) -> String {
-        if id_map.virtual_paths.upstream_to_client.is_empty() {
+        if id_map.virtual_paths.upstream_to_client.is_empty()
+            && id_map.project_slug_prefixes.upstream_to_client.is_empty()
+        {
             return self.flush_path_buffer(id_map);
         }
         let segments = self.scanner.finish();

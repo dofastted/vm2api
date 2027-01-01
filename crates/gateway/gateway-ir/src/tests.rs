@@ -2522,3 +2522,257 @@ fn virtual_path_mutations_invalidate_forward_slash_ac_caches_for_text_and_json()
         r#"{"command":"cd F:/文档/🔥"}"#
     );
 }
+
+#[test]
+fn project_slug_prefix_restores_unrecorded_memory_slugs_with_strict_boundaries_and_streaming() {
+    let mut id_map = AttemptIdMap::default();
+    id_map.record_path_mapping("/Users/alice", "/home/user");
+    id_map.record_path_mapping("/Users/Shared", "/home/user/shared");
+    id_map.record_project_slug_prefix("-Users-alice", "-home-user");
+    id_map.record_project_slug_prefix("-Users-Shared", "-home-user-shared");
+
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text(
+            "cd /home/user/.claude/projects/-home-user-workspace-my-project/memory/ && ls"
+        ),
+        "cd /Users/alice/.claude/projects/-Users-alice-workspace-my-project/memory/ && ls"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text(
+            "Check /home/user/.claude/projects/-home-user/memory/MEMORY.md and .claude/projects/-home-user."
+        ),
+        "Check /Users/alice/.claude/projects/-Users-alice/memory/MEMORY.md and .claude/projects/-Users-alice."
+    );
+    // Longest prefix wins for `-home-user-shared`, and shorter `-home-user` fallback applies for `-home-user-shared2`.
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text(
+            ".claude/projects/-home-user-shared-repo/memory/ .claude/projects/-home-user-shared2-repo/memory/"
+        ),
+        ".claude/projects/-Users-Shared-repo/memory/ .claude/projects/-Users-alice-shared2-repo/memory/"
+    );
+    // Boundary guards prevent false positives on sibling usernames, extensions, mid-word tokens, and remote URLs.
+    for untouched in [
+        ".claude/projects/-home-user2-workspace/memory/",
+        ".claude/projects/-home-user_alt-workspace/memory/",
+        ".claude/projects/-home-user.bak/memory/",
+        "foo.claude/projects/-home-user-workspace/memory/",
+        "https://example.com/.claude/projects/-home-user-workspace/memory/",
+    ] {
+        assert_eq!(
+            id_map.restore_virtual_paths_in_text(untouched),
+            untouched,
+            "unexpectedly modified: {untouched}"
+        );
+    }
+
+    // 1-byte streaming for both plain prose (with remote URL guard) and JSON tool arguments.
+    let plain_input = "cd /home/user/.claude/projects/-home-user-workspace-my-project/memory/ && echo https://example.com/.claude/projects/-home-user-workspace/memory/ .claude/projects/-home-user2-workspace/memory/";
+    let plain_expected = "cd /Users/alice/.claude/projects/-Users-alice-workspace-my-project/memory/ && echo https://example.com/.claude/projects/-home-user-workspace/memory/ .claude/projects/-home-user2-workspace/memory/";
+    let mut plain_stream = StreamingPathAndShaRestorer::new();
+    let mut plain_out = String::new();
+    for ch in plain_input.chars() {
+        plain_out.push_str(&plain_stream.push(&ch.to_string(), &id_map, false));
+    }
+    plain_out.push_str(&plain_stream.flush(&id_map, false));
+    assert_eq!(plain_out, plain_expected);
+
+    let json_input =
+        r#"{"command":"cd /home/user/.claude/projects/-home-user-workspace-my-project/memory/"}"#;
+    let json_expected = r#"{"command":"cd /Users/alice/.claude/projects/-Users-alice-workspace-my-project/memory/"}"#;
+    let mut json_stream = StreamingPathAndShaRestorer::new();
+    let mut json_out = String::new();
+    for ch in json_input.chars() {
+        json_out.push_str(&json_stream.push(&ch.to_string(), &id_map, true));
+    }
+    json_out.push_str(&json_stream.flush(&id_map, true));
+    assert_eq!(json_out, json_expected);
+
+    // Cross-OS Linux slot -> Windows client (backslash prose, JSON depth 1 & depth 2, Bash forward-slash, Drive priority).
+    let mut win_map = AttemptIdMap::default();
+    win_map.record_path_mapping(r"C:\Users\alice", "/home/user");
+    win_map.record_path_mapping("D:", "/home/user/drives/d");
+    win_map.record_project_slug_prefix("C--Users-alice", "-home-user");
+    win_map.record_project_slug_prefix("D-", "-home-user-drives-d");
+
+    assert_eq!(
+        win_map.restore_virtual_paths_in_text(
+            "Read /home/user/.claude/projects/-home-user-work-app/memory/MEMORY.md"
+        ),
+        r"Read C:\Users\alice\.claude\projects\C--Users-alice-work-app\memory\MEMORY.md"
+    );
+    assert_eq!(
+        win_map.restore_virtual_paths_in_text(
+            "Read /home/user/.claude/projects/-home-user-drives-d-repo/memory/MEMORY.md"
+        ),
+        r"Read C:\Users\alice\.claude\projects\D--repo\memory\MEMORY.md"
+    );
+    let win_json_in = r#"{"file_path":"/home/user/.claude/projects/-home-user-work-app/memory/MEMORY.md","nested":"{\"p\":\"/home/user/.claude/projects/-home-user-drives-d-repo/memory/MEMORY.md\"}"}"#;
+    let mut win_stream = StreamingPathAndShaRestorer::new();
+    let mut win_json_out = String::new();
+    for ch in win_json_in.chars() {
+        win_json_out.push_str(&win_stream.push(&ch.to_string(), &win_map, true));
+    }
+    win_json_out.push_str(&win_stream.flush(&win_map, true));
+    let parsed: serde_json::Value = serde_json::from_str(&win_json_out).unwrap();
+    assert_eq!(
+        parsed["file_path"],
+        r"C:\Users\alice\.claude\projects\C--Users-alice-work-app\memory\MEMORY.md"
+    );
+    let inner: serde_json::Value =
+        serde_json::from_str(parsed["nested"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        inner["p"],
+        r"C:\Users\alice\.claude\projects\D--repo\memory\MEMORY.md"
+    );
+
+    let win_bash_in =
+        r#"{"command":"cd /home/user/.claude/projects/-home-user-work-app/memory/ && ls"}"#;
+    let mut bash_stream = StreamingPathAndShaRestorer::new();
+    let mut win_bash_out = String::new();
+    for ch in win_bash_in.chars() {
+        win_bash_out.push_str(&bash_stream.push_with_win_forward_slash(
+            &ch.to_string(),
+            &win_map,
+            true,
+            true,
+        ));
+    }
+    win_bash_out.push_str(&bash_stream.flush_with_win_forward_slash(&win_map, true, true));
+    assert_eq!(
+        win_bash_out,
+        r#"{"command":"cd C:/Users/alice/.claude/projects/C--Users-alice-work-app/memory/ && ls"}"#
+    );
+
+    // P1 regression: overlapping client/slot usernames (`/home/user-dev` vs `/home/user`) must
+    // NOT double-restore exact slug mappings while still restoring unrecorded sibling slugs.
+    let mut overlap_map = AttemptIdMap::default();
+    overlap_map.record_path_mapping("/home/user-dev", "/home/user");
+    overlap_map.record_path_mapping(
+        ".claude/projects/-home-user-dev-repo",
+        ".claude/projects/-home-user-repo",
+    );
+    overlap_map.record_reverse_path_alias(
+        "/home/user/.claude/projects/-home-user-repo",
+        "/home/user-dev/.claude/projects/-home-user-dev-repo",
+    );
+    overlap_map.record_project_slug_prefix("-home-user-dev", "-home-user");
+
+    assert_eq!(
+        overlap_map.restore_virtual_paths_in_text(
+            "exact=.claude/projects/-home-user-repo/memory/ full=/home/user/.claude/projects/-home-user-repo/memory/ fallback=/home/user/.claude/projects/-home-user-other/memory/"
+        ),
+        "exact=.claude/projects/-home-user-dev-repo/memory/ full=/home/user-dev/.claude/projects/-home-user-dev-repo/memory/ fallback=/home/user-dev/.claude/projects/-home-user-dev-other/memory/"
+    );
+    assert_eq!(
+        overlap_map.restore_mapped_text_cow(
+            ".claude/projects/-home-user-repo/memory/ .claude/projects/-home-user-other/memory/"
+        ),
+        ".claude/projects/-home-user-dev-repo/memory/ .claude/projects/-home-user-dev-other/memory/"
+    );
+
+    // P2 regression: every chunk split of `.config`, `.claude`, `.csv` extensions must stay
+    // identical to batch restoration in both prose and JSON tool arguments.
+    for ext_case in [
+        ".claude/projects/-home-user.config/memory/",
+        ".claude/projects/-home-user.claude/memory/",
+        ".claude/projects/-home-user.csv/memory/",
+        "/home/user.config/settings.json",
+    ] {
+        assert_eq!(id_map.restore_virtual_paths_in_text(ext_case), ext_case);
+        for split in 1..ext_case.len() {
+            let mut s = StreamingPathAndShaRestorer::new();
+            let mut out = s.push(&ext_case[..split], &id_map, false);
+            out.push_str(&s.push(&ext_case[split..], &id_map, false));
+            out.push_str(&s.flush(&id_map, false));
+            assert_eq!(
+                out, ext_case,
+                "prose split={split} corrupted extension guard on {ext_case}"
+            );
+        }
+        let json_case = format!(r#"{{"p":"{ext_case}"}}"#);
+        assert_eq!(id_map.restore_virtual_paths_in_json(&json_case), json_case);
+        for split in 1..json_case.len() {
+            let mut s = StreamingPathAndShaRestorer::new();
+            let mut out = s.push(&json_case[..split], &id_map, true);
+            out.push_str(&s.push(&json_case[split..], &id_map, true));
+            out.push_str(&s.flush(&id_map, true));
+            assert_eq!(
+                out, json_case,
+                "json split={split} corrupted extension guard on {json_case}"
+            );
+        }
+    }
+
+    // P2 regression: remote URLs containing RFC 3986 path punctuation (`,`, `;`, `(...)`,
+    // including URLs longer than MAX_CTX = 256 with open parens) must stay untouched in both
+    // batch and 1-byte streaming, while list/link/command delimiters still restore both root
+    // and memory slug consistently.
+    let long_paren_url = format!(
+        "https://example.com/a({})/.claude/projects/-home-user-repo/memory/",
+        "x".repeat(300)
+    );
+    let url_punct_input = format!(
+        "https://example.com/a,b/.claude/projects/-home-user-repo/memory/ https://example.com/a;v=1/.claude/projects/-home-user-repo/memory/ https://en.wikipedia.org/wiki/Foo_(bar)/.claude/projects/-home-user-repo/memory/ {long_paren_url} [link](https://example.com)/home/user/ok func(https://example.com,/home/user/ok) https://example.com/api;/home/user/.claude/projects/-home-user-repo/memory/"
+    );
+    let url_punct_expected = format!(
+        "https://example.com/a,b/.claude/projects/-home-user-repo/memory/ https://example.com/a;v=1/.claude/projects/-home-user-repo/memory/ https://en.wikipedia.org/wiki/Foo_(bar)/.claude/projects/-home-user-repo/memory/ {long_paren_url} [link](https://example.com)/Users/alice/ok func(https://example.com,/Users/alice/ok) https://example.com/api;/Users/alice/.claude/projects/-Users-alice-repo/memory/"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text(&url_punct_input),
+        url_punct_expected
+    );
+    let mut url_stream = StreamingPathAndShaRestorer::new();
+    let mut url_stream_out = String::new();
+    for ch in url_punct_input.chars() {
+        url_stream_out.push_str(&url_stream.push(&ch.to_string(), &id_map, false));
+    }
+    url_stream_out.push_str(&url_stream.flush(&id_map, false));
+    assert_eq!(url_stream_out, url_punct_expected);
+
+    // Same semicolon + unrecorded memory slug test for cross-OS Windows client.
+    let win_semi_in = "https://example.com/api;/home/user/.claude/projects/-home-user-work/memory/";
+    let win_semi_expected =
+        r"https://example.com/api;C:\Users\alice\.claude\projects\C--Users-alice-work\memory\";
+    assert_eq!(
+        win_map.restore_virtual_paths_in_text(win_semi_in),
+        win_semi_expected
+    );
+    let mut win_semi_stream = StreamingPathAndShaRestorer::new();
+    let mut win_semi_out = String::new();
+    for ch in win_semi_in.chars() {
+        win_semi_out.push_str(&win_semi_stream.push(&ch.to_string(), &win_map, false));
+    }
+    win_semi_out.push_str(&win_semi_stream.flush(&win_map, false));
+    assert_eq!(win_semi_out, win_semi_expected);
+
+    // P2 regression: repeated adjacent matches must emit incrementally without unbounded hold.
+    let mut adj_stream = StreamingPathAndShaRestorer::new();
+    let mut emitted_before_flush = 0usize;
+    let mut adj_out = String::new();
+    for _ in 0..40 {
+        let piece = adj_stream.push("/home/user", &id_map, false);
+        emitted_before_flush += piece.len();
+        adj_out.push_str(&piece);
+    }
+    assert!(
+        emitted_before_flush > 200,
+        "expected incremental emission for repeated adjacent matches, got only {emitted_before_flush} bytes"
+    );
+    adj_out.push_str(&adj_stream.flush(&id_map, false));
+    assert_eq!(
+        adj_out,
+        "/Users/alice".to_owned() + &"/home/user".repeat(39)
+    );
+
+    // Prefix-only map (no `virtual_paths`) works across text, response text, JSON, and streaming.
+    let mut prefix_only = AttemptIdMap::default();
+    prefix_only.record_project_slug_prefix("-Users-alice", "-home-user");
+    assert!(prefix_only.has_text_path_rewrites());
+    assert!(prefix_only.has_text_rewrites());
+    assert_eq!(
+        prefix_only.restore_mapped_text_cow_for_response(
+            r#"prefix .claude/projects/-home-user-demo/memory/ {"p":".claude/projects/-home-user-demo/memory/"}"#
+        ),
+        r#"prefix .claude/projects/-Users-alice-demo/memory/ {"p":".claude/projects/-Users-alice-demo/memory/"}"#
+    );
+}
