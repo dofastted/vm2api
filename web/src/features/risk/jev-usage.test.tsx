@@ -876,4 +876,100 @@ describe('JEV single enable switch, provider single-select, and prescreen remova
       client.clear()
     }
   })
+
+  it('shows discoverable Free JEV banner on RiskAuditPage when JEV is disabled and hides it once enabled', () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    })
+    const prevJev = jevInterceptState.data
+    const prevRefusal = refusalGuardsState.data
+    jevInterceptState.isLoading = false
+    jevInterceptState.isError = false
+    jevInterceptState.error = null
+    refusalGuardsState.isLoading = false
+    refusalGuardsState.isError = false
+    refusalGuardsState.error = null
+    refusalGuardsState.data = {
+      enabled: true,
+      count: 0,
+      items: [],
+      device_count: 0,
+      devices: [],
+      session_count: 0,
+      sessions: [],
+      risk_audit: {
+        ban_steps: [10, 30, 1440, 0],
+        blocked_tools: [],
+        upstream_policy_phrases: [],
+        hard_rules_enabled: true,
+      },
+    }
+    const disabledJev = {
+      enabled: false,
+      hard_regex_enabled: true,
+      provider: 'jev',
+      base_url: '',
+      model: 'jev-latest',
+      timeout_ms: 4000,
+      safety_instruction: '',
+      safety_threshold: 0.5,
+      block_if_below: true,
+      fail_open: true,
+      dedup_sec: 60,
+      max_state_chars: 16000,
+      expand_base64: true,
+      strip_reminders: true,
+      openai_platform_enabled: false,
+      account_platform_plans: [],
+      account_types: [],
+      account_plan_types: [],
+      account_ids: [],
+      api_key_set: false,
+      api_key_count: 0,
+      question_ids: ['usage_policy', 'nsfw', 'abuse', 'distill'],
+      categories: [],
+      patterns: [],
+      safe_jev: {
+        consent_accepted: false,
+        consent_version: '',
+        consent_required_version: 'safe-jev-test-v2',
+        consent_reconfirm_required: false,
+        consent_text:
+          'Safe-JEV 为内置密钥的免费第三方测试判定服务，启用前请确认：\n1. 判定时，待审核文本将发送至 jevtest.tersemind.cn。\n2. 启用后自动生效：经 Safe-JEV 放行、随后被 Anthropic 以内容策略拒绝的请求，会自动上传脱敏后的完整对话、系统提示、工具内容与上游报错，对方会保存并用于模型训练。\n3. 数据回传是免费使用 Safe-JEV 的必要条件，不能单独关闭；不同意请勿启用。\n4. 以上条款适用于审核范围内的所有请求（含下游用户请求），数据一旦发出无法撤回。',
+        feedback_active: false,
+        builtin_key_configured: true,
+        builtin_key_invalid: false,
+        stats: { sent: 0, failed: 0, dropped: 0, queued: 0 },
+      },
+    }
+
+    try {
+      jevInterceptState.data = disabledJev
+      const disabledHtml = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <RiskAuditPage />
+        </QueryClientProvider>
+      )
+      expect(disabledHtml).toContain('data-testid="free-jev-banner"')
+      expect(disabledHtml).toContain('免费 JEV')
+      expect(disabledHtml).toContain('免填地址与密钥')
+      expect(disabledHtml).toContain('确认条款')
+
+      jevInterceptState.data = {
+        ...disabledJev,
+        enabled: true,
+        provider: 'safe_jev',
+      }
+      const enabledHtml = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <RiskAuditPage />
+        </QueryClientProvider>
+      )
+      expect(enabledHtml).not.toContain('data-testid="free-jev-banner"')
+    } finally {
+      jevInterceptState.data = prevJev
+      refusalGuardsState.data = prevRefusal
+      client.clear()
+    }
+  })
 })
