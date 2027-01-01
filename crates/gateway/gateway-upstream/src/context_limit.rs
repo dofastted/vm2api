@@ -47,6 +47,7 @@ pub const CALIBRATION_OBSERVATION_MAX: f64 = 4.00;
 pub const CALIBRATION_FACTOR_MIN: f64 = 0.50;
 pub const CALIBRATION_FACTOR_MAX: f64 = 2.50;
 const CALIBRATION_RING_LEN: usize = 32;
+const MAX_TRIMMED_RATIO_SPREAD: f32 = 1.06;
 const MAX_CALIBRATION_MODELS: usize = 512;
 const MAX_CALIBRATION_MODEL_KEYS: usize = 4_096;
 
@@ -1480,10 +1481,10 @@ impl CalibrationBucket {
         self.updated_at = now;
     }
 
-    fn median_factor(&self) -> f64 {
+    fn lookup(&self, small_samples: u64, scope: &'static str) -> CalibrationLookup {
         let n = usize::from(self.len);
         if n == 0 {
-            return 1.0;
+            return CalibrationLookup::default();
         }
         let mut buf = [0.0f32; CALIBRATION_RING_LEN];
         buf[..n].copy_from_slice(&self.ring[..n]);
@@ -1493,7 +1494,14 @@ impl CalibrationBucket {
         } else {
             f64::from(buf[n / 2 - 1] + buf[n / 2]) * 0.5
         };
-        med.clamp(CALIBRATION_FACTOR_MIN, CALIBRATION_FACTOR_MAX)
+        CalibrationLookup {
+            factor: med.clamp(CALIBRATION_FACTOR_MIN, CALIBRATION_FACTOR_MAX),
+            samples: self.samples,
+            small_samples,
+            ready: true,
+            dispersed: n >= 4 && buf[n - 2] > buf[1] * MAX_TRIMMED_RATIO_SPREAD,
+            scope,
+        }
     }
 }
 
@@ -1503,7 +1511,14 @@ pub struct CalibrationLookup {
     pub samples: u64,
     pub small_samples: u64,
     pub ready: bool,
+    pub dispersed: bool,
     pub scope: &'static str,
+}
+
+impl CalibrationLookup {
+    fn ready_for_blocking(self) -> bool {
+        self.ready && !self.dispersed
+    }
 }
 
 impl Default for CalibrationLookup {
@@ -1513,6 +1528,7 @@ impl Default for CalibrationLookup {
             samples: 0,
             small_samples: 0,
             ready: false,
+            dispersed: false,
             scope: "uncalibrated_large",
         }
     }
@@ -1646,34 +1662,18 @@ impl ContextCalibrationStore {
             ))
             && kb.samples >= MIN_KEY_CALIBRATION_SAMPLES
         {
-            return CalibrationLookup {
-                factor: kb.median_factor(),
-                samples: kb.samples,
-                small_samples,
-                ready: true,
-                scope: "large_model_key",
-            };
+            return kb.lookup(small_samples, "large_model_key");
         }
-        if let Some(mb) = guard.large_by_model.get(canonical_model) {
-            let ready = mb.samples >= MIN_MODEL_CALIBRATION_SAMPLES;
-            return CalibrationLookup {
-                factor: if ready { mb.median_factor() } else { 1.0 },
-                samples: mb.samples,
-                small_samples,
-                ready,
-                scope: if ready {
-                    "large_model"
-                } else {
-                    "uncalibrated_large"
-                },
-            };
+        let model_bucket = guard.large_by_model.get(canonical_model);
+        if let Some(mb) = model_bucket
+            && mb.samples >= MIN_MODEL_CALIBRATION_SAMPLES
+        {
+            return mb.lookup(small_samples, "large_model");
         }
         CalibrationLookup {
-            factor: 1.0,
-            samples: 0,
+            samples: model_bucket.map_or(0, |b| b.samples),
             small_samples,
-            ready: false,
-            scope: "uncalibrated_large",
+            ..CalibrationLookup::default()
         }
     }
 
@@ -1706,24 +1706,12 @@ impl ContextCalibrationStore {
             ))
             && kb.samples >= MIN_KEY_CALIBRATION_SAMPLES
         {
-            return CalibrationLookup {
-                factor: kb.median_factor(),
-                samples: kb.samples,
-                small_samples: kb.samples,
-                ready: true,
-                scope: "small_model_key",
-            };
+            return kb.lookup(kb.samples, "small_model_key");
         }
         if let Some(mb) = guard.small_by_model.get(canonical_model)
             && mb.samples >= MIN_MODEL_CALIBRATION_SAMPLES
         {
-            return CalibrationLookup {
-                factor: mb.median_factor(),
-                samples: mb.samples,
-                small_samples: mb.samples,
-                ready: true,
-                scope: "small_model",
-            };
+            return mb.lookup(mb.samples, "small_model");
         }
         if !api_key_id.is_empty()
             && let Some(kb) = guard.large_by_model_key.get(&(
@@ -1732,36 +1720,23 @@ impl ContextCalibrationStore {
             ))
             && kb.samples >= MIN_KEY_CALIBRATION_SAMPLES
         {
-            return CalibrationLookup {
-                factor: kb.median_factor(),
-                samples: kb.samples,
-                small_samples: small_model_samples,
-                ready: true,
-                scope: "large_model_key",
-            };
+            return kb.lookup(small_model_samples, "large_model_key");
         }
         if let Some(mb) = guard.large_by_model.get(canonical_model)
             && mb.samples >= MIN_MODEL_CALIBRATION_SAMPLES
         {
-            return CalibrationLookup {
-                factor: mb.median_factor(),
-                samples: mb.samples,
-                small_samples: small_model_samples,
-                ready: true,
-                scope: "large_model",
-            };
+            return mb.lookup(small_model_samples, "large_model");
         }
         CalibrationLookup {
-            factor: 1.0,
             samples: small_model_samples,
             small_samples: small_model_samples,
-            ready: false,
             scope: "uncalibrated",
+            ..CalibrationLookup::default()
         }
     }
 }
 
-fn hash_canonical_value(hasher: &mut Sha256, val: &Value) {
+fn hash_canonical_value(hasher: &mut Sha256, val: &Value, system: bool) {
     match val {
         Value::Null => hasher.update(b"N;"),
         Value::Bool(b) => hasher.update(if *b { b"T;" } else { b"F;" }),
@@ -1773,6 +1748,19 @@ fn hash_canonical_value(hasher: &mut Sha256, val: &Value) {
         Value::String(s) => {
             hasher.update(b"S:");
             hasher.update((s.len() as u64).to_le_bytes());
+            if system
+                && s.starts_with("x-anthropic-billing-header:")
+                && let Some((before, tail)) = s.split_once(" cch=")
+                && !before.contains(['\r', '\n'])
+                && let Some((code, after)) = tail.split_once(';')
+                && code.len() == 5
+                && code.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                hasher.update(before.as_bytes());
+                hasher.update(b" cch=00000;");
+                hasher.update(after.as_bytes());
+                return;
+            }
             hasher.update(s.as_bytes());
         }
         Value::Array(arr) => {
@@ -1783,7 +1771,7 @@ fn hash_canonical_value(hasher: &mut Sha256, val: &Value) {
                 {
                     continue;
                 }
-                hash_canonical_value(hasher, el);
+                hash_canonical_value(hasher, el, system);
             }
             hasher.update(b"]");
         }
@@ -1805,7 +1793,7 @@ fn hash_canonical_value(hasher: &mut Sha256, val: &Value) {
                 hasher.update(b"K:");
                 hasher.update((k.len() as u64).to_le_bytes());
                 hasher.update(k.as_bytes());
-                hash_canonical_value(hasher, &map[k]);
+                hash_canonical_value(hasher, &map[k], system && k == "text");
             }
             hasher.update(b"}");
         }
@@ -1832,12 +1820,12 @@ pub fn compute_prefix_fingerprint(body: &Value, prefix_len: usize) -> Option<[u8
         if let Some(v) = root.get(header_key) {
             hasher.update(b"|H:");
             hasher.update(header_key.as_bytes());
-            hash_canonical_value(&mut hasher, v);
+            hash_canonical_value(&mut hasher, v, header_key == "system");
         }
     }
     hasher.update(b"|M:");
     for msg in &arr[..prefix_len] {
-        hash_canonical_value(&mut hasher, msg);
+        hash_canonical_value(&mut hasher, msg, false);
     }
     Some(hasher.finalize().into())
 }
@@ -1857,7 +1845,7 @@ fn compute_responses_header_fingerprint(body: &Value) -> [u8; 32] {
             if let Some(v) = root.get(header_key) {
                 hasher.update(b"|H:");
                 hasher.update(header_key.as_bytes());
-                hash_canonical_value(&mut hasher, v);
+                hash_canonical_value(&mut hasher, v, false);
             }
         }
     }
@@ -1867,6 +1855,7 @@ fn compute_responses_header_fingerprint(body: &Value) -> [u8; 32] {
 #[derive(Clone, Debug)]
 struct SessionContextBaseline {
     prev_input_tokens: u64,
+    prev_raw_tokens: u64,
     prev_message_count: usize,
     trailing_thinking_tokens: u64,
     prefix_fingerprint: Option<[u8; 32]>,
@@ -2028,12 +2017,13 @@ impl PendingContextBaseline {
         upstream_real_tokens: Option<u64>,
         outcome: &'static str,
     ) -> Option<Value> {
-        let should_log = matches!(
+        let should_persist = matches!(
             self.action,
             ContextLimitAction::Observe | ContextLimitAction::Compress
         ) || self.would_block
-            || self.compaction_bypass.is_some();
-        if !should_log {
+            || (self.effective_action == "observe_dispersed"
+                && self.raw_estimated_tokens >= self.calibration_min_raw_tokens);
+        if !should_persist && self.compaction_bypass.is_none() {
             return None;
         }
         tracing::info!(
@@ -2048,7 +2038,7 @@ impl PendingContextBaseline {
             threshold_tokens = self.threshold_tokens,
             max_context_tokens = self.model_window,
             would_block = self.would_block,
-            calibration_ready = self.calibration.ready,
+            calibration_ready = self.calibration.ready_for_blocking(),
             calibration_factor = self.calibration.factor,
             calibration_samples = self.calibration.samples,
             calibration_small_samples = self.calibration.small_samples,
@@ -2058,10 +2048,6 @@ impl PendingContextBaseline {
             outcome = outcome,
             "context limit reconciliation"
         );
-        let should_persist = matches!(
-            self.action,
-            ContextLimitAction::Observe | ContextLimitAction::Compress
-        ) || self.would_block;
         should_persist.then(|| {
             json!({
                 "action": self.action.as_str(),
@@ -2074,7 +2060,7 @@ impl PendingContextBaseline {
                 "threshold_tokens": self.threshold_tokens,
                 "max_context_tokens": self.model_window,
                 "would_block": self.would_block,
-                "calibration_ready": self.calibration.ready,
+                "calibration_ready": self.calibration.ready_for_blocking(),
                 "calibration_factor": (self.calibration.factor * 10000.0).round() / 10000.0,
                 "calibration_samples": self.calibration.samples,
                 "calibration_small_samples": self.calibration.small_samples,
@@ -2113,6 +2099,7 @@ impl PendingContextBaseline {
             if self.allow_session_baseline && total_input <= self.model_window {
                 let entry = SessionContextBaseline {
                     prev_input_tokens: total_input,
+                    prev_raw_tokens: self.raw_estimated_tokens,
                     prev_message_count: self.message_count,
                     trailing_thinking_tokens: self.trailing_thinking_tokens,
                     prefix_fingerprint: self.prefix_fingerprint,
@@ -2249,7 +2236,7 @@ pub(crate) fn evaluate_pre_dispatch_context_limit(
 
     let est = estimate_request_context_tokens(input.body, input.family);
     let cal_min_raw = large_calibration_min_raw_tokens(threshold);
-    let cal = input
+    let mut cal = input
         .calibration_store
         .lookup_for_blocking(win.canonical_model.as_str(), input.api_key_id);
     let calibrated_tokens = ((est.raw_tokens as f64) * cal.factor).round() as u64;
@@ -2269,7 +2256,11 @@ pub(crate) fn evaluate_pre_dispatch_context_limit(
         && baseline.responses_header_fingerprint == cur_resp_hdr_fp
     {
         let raw_delta = estimate_responses_input_only_tokens(input.body, input.family);
-        let cal_delta = ((raw_delta as f64) * cal.factor).round() as u64;
+        let cal_delta = if cal.ready_for_blocking() {
+            ((raw_delta as f64) * cal.factor).round() as u64
+        } else {
+            raw_delta
+        };
         effective_tokens = baseline
             .prev_input_tokens
             .saturating_sub(baseline.trailing_thinking_tokens)
@@ -2291,6 +2282,15 @@ pub(crate) fn evaluate_pre_dispatch_context_limit(
             == Some(expected_hash)
     {
         let raw_delta = estimate_tail_tokens(input.body, input.family, baseline.prev_message_count);
+        cal = CalibrationLookup {
+            factor: (baseline.prev_input_tokens as f64 / baseline.prev_raw_tokens as f64)
+                .clamp(CALIBRATION_FACTOR_MIN, CALIBRATION_FACTOR_MAX),
+            samples: 1,
+            small_samples: 0,
+            scope: "session",
+            ready: true,
+            dispersed: false,
+        };
         let cal_delta = ((raw_delta as f64) * cal.factor).round() as u64;
         effective_tokens = baseline
             .prev_input_tokens
@@ -2303,7 +2303,7 @@ pub(crate) fn evaluate_pre_dispatch_context_limit(
     }
 
     let would_block = effective_tokens > threshold;
-    let ready_to_block = cal.ready || has_exact_prior;
+    let ready_to_block = cal.ready_for_blocking() || has_exact_prior;
 
     if compaction_bypass.is_none()
         && cfg.action == ContextLimitAction::Block
@@ -2319,7 +2319,7 @@ pub(crate) fn evaluate_pre_dispatch_context_limit(
             canonical_model: win.canonical_model,
             limit_source: win.source,
             decision_method,
-            calibration_ready: cal.ready,
+            calibration_ready: cal.ready_for_blocking(),
             calibration_factor: cal.factor,
             calibration_samples: cal.samples,
             calibration_small_samples: cal.small_samples,
@@ -2336,18 +2336,18 @@ pub(crate) fn evaluate_pre_dispatch_context_limit(
         match cfg.action {
             ContextLimitAction::Observe => "observe",
             ContextLimitAction::Compress => "observe_compress_unimplemented",
+            ContextLimitAction::Block if !ready_to_block && cal.dispersed => "observe_dispersed",
             ContextLimitAction::Block if !ready_to_block => "observe_uncalibrated",
             ContextLimitAction::Block => "allow",
             ContextLimitAction::Off => "off",
         }
     };
 
-    let baseline_record_floor = (threshold.saturating_mul(45)) / 100;
     let should_hash_session = allow_session_baseline
         && !est.had_compaction_cut
         && est.message_count > 0
         && input.session_id.is_some_and(|s| !s.trim().is_empty())
-        && effective_tokens >= baseline_record_floor;
+        && est.raw_tokens >= cal_min_raw;
 
     let need_pending = allow_calibration
         || should_hash_session
@@ -2794,6 +2794,98 @@ mod tests {
         }
         let l_clamp = cal.lookup_for_blocking("claude-extreme", "k2");
         assert!((l_clamp.factor - CALIBRATION_FACTOR_MAX).abs() < 0.001);
+    }
+
+    #[test]
+    fn dispersed_large_samples_observe_but_a_matching_session_uses_its_own_delta() {
+        let usage = Arc::new(SessionContextUsageStore::new());
+        let cal = Arc::new(ContextCalibrationStore::new());
+        let model = "claude-opus-5-6";
+        let headers = HeaderMap::new();
+        let routing = json!({"context_limit":{"action":"block","threshold_tokens":970_000}});
+        let evaluate = |body: &Value, key: &str, sid: &str| {
+            evaluate_pre_dispatch_context_limit(ContextLimitEvalInput {
+                endpoint_kind: &InboundEndpointKind::AnthropicMessages,
+                family: ModelFamily::Claude,
+                raw_model: model,
+                headers: &headers,
+                raw_body_len: serde_json::to_vec(body).unwrap().len(),
+                body,
+                api_key_id: key,
+                session_id: Some(sid),
+                previous_response_id: None,
+                track_response_id: false,
+                live_resolver: None,
+                routing_raw: &routing,
+                usage_store: &usage,
+                calibration_store: &cal,
+            })
+        };
+        for real in [
+            196_000, 250_000, 300_000, 334_000, 334_000, 334_000, 334_000, 334_000,
+        ] {
+            assert!(cal.record_sample(model, "k", 200_000, real, 145_500, false));
+        }
+        let count = cal.lookup_for_count_tokens(model, "k", 600_000, 145_500);
+        assert!(count.ready && (count.factor - 1.67).abs() < 0.001);
+        let text = "alpha beta gamma delta 12345 ";
+        let mut body = json!({"model":model,"system":"stable", "messages":[
+            {"role":"user","content":text.repeat(100_000)}
+        ]});
+        for key in ["other", "k"] {
+            let ContextLimitDecision::Allow {
+                pending_baseline: Some(pending),
+            } = evaluate(&body, key, "a")
+            else {
+                panic!("dispersed calibration must not reject a new session");
+            };
+            let obs = pending
+                .commit(
+                    FlatUsage {
+                        input_tokens: Some(100_000),
+                        cache_read_input_tokens: Some(650_000),
+                        ..FlatUsage::default()
+                    },
+                    None,
+                    false,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(obs["would_block"], true);
+            assert_eq!(obs["calibration_ready"], false);
+            assert_eq!(obs["effective_action"], "observe_dispersed");
+        }
+        body["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"assistant", "content":text.repeat(24_000)}));
+        let ContextLimitDecision::Allow {
+            pending_baseline: Some(pending),
+        } = evaluate(&body, "k", "a")
+        else {
+            panic!("the shared median must not inflate the session increment");
+        };
+        assert_eq!(pending.decision_method, "prior_turn_delta");
+        assert!((925_000..935_000).contains(&pending.calibrated_tokens));
+        body["messages"][1]["content"] = json!(text.repeat(36_000));
+        assert!(
+            matches!(evaluate(&body, "k", "a"), ContextLimitDecision::Reject(r) if r.decision_method == "prior_turn_delta")
+        );
+        assert!(matches!(
+            evaluate(&body, "k", "b"),
+            ContextLimitDecision::Allow { .. }
+        ));
+        body["system"] = json!("changed");
+        assert!(matches!(
+            evaluate(&body, "k", "a"),
+            ContextLimitDecision::Allow { .. }
+        ));
+        for _ in 0..CALIBRATION_RING_LEN {
+            assert!(cal.record_sample(model, "k", 200_000, 334_000, 145_500, false));
+        }
+        assert!(
+            matches!(evaluate(&body, "k", "b"), ContextLimitDecision::Reject(r) if r.decision_method == "calibrated_estimate")
+        );
     }
 
     #[test]
