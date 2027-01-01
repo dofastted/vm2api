@@ -871,6 +871,7 @@ export function SummaryTab({
     ([key]) =>
       !isRiskAuditDetailKey(key) &&
       !isCodexDegradedDetailKey(key) &&
+      key !== 'service_tier_trace' &&
       !(cooldown && COOLDOWN_DETAIL_KEYS.has(key)) &&
       !(
         key === 'gemini_lineage_telemetry' &&
@@ -1533,6 +1534,66 @@ export function SummaryTab({
                 {formatCurrency(totalCost, 8)}
               </span>
             </div>
+          </div>
+        </div>
+      ) : null}
+
+      {row.serviceTierTrace ? (
+        <div className='space-y-2'>
+          <SectionTitle icon={Settings2} color='text-amber-600'>
+            推理速度档位核对
+          </SectionTitle>
+          <div className='space-y-1.5 rounded-lg border bg-card p-3 text-xs'>
+            <div className='flex flex-wrap items-center justify-between gap-2'>
+              <span className='text-muted-foreground'>分组池策略</span>
+              <Badge variant='outline' className='font-mono text-[11px]'>
+                {row.serviceTierTrace.policy === 'force_fast'
+                  ? '强制 Fast (force_fast)'
+                  : row.serviceTierTrace.policy === 'force_standard'
+                    ? '强制 Standard (force_standard)'
+                    : '跟随客户端 (follow_client)'}
+              </Badge>
+            </div>
+            <div className='flex flex-wrap items-center justify-between gap-2'>
+              <span className='text-muted-foreground'>客户端原始档位</span>
+              <span className='font-mono'>
+                {row.serviceTierTrace.client === 'fast_alias'
+                  ? 'Fast (-fast 别名)'
+                  : row.serviceTierTrace.client || '未指定'}
+              </span>
+            </div>
+            <div className='flex flex-wrap items-center justify-between gap-2'>
+              <span className='text-muted-foreground'>网关实际出站</span>
+              <span className='font-mono'>
+                {row.serviceTierTrace.outbound || 'standard'}
+              </span>
+            </div>
+            <div className='flex flex-wrap items-center justify-between gap-2'>
+              <span className='text-muted-foreground'>上游档位回显</span>
+              <span className='font-mono'>
+                {row.serviceTierTrace.upstreamUnknown
+                  ? '未知'
+                  : row.serviceTierTrace.upstreamFallback
+                    ? `${row.serviceTierTrace.upstream}（上游回显回落）`
+                    : row.serviceTierTrace.upstream}
+              </span>
+            </div>
+            {row.serviceTierTrace.fallbackReason ? (
+              <div className='flex flex-wrap items-center justify-between gap-2'>
+                <span className='text-muted-foreground'>回退原因</span>
+                <span className='font-mono text-amber-700 dark:text-amber-300'>
+                  {row.serviceTierTrace.fallbackReason === 'model_unsupported'
+                    ? '模型不支持 Fast (model_unsupported)'
+                    : row.serviceTierTrace.fallbackReason ===
+                        'endpoint_unsupported'
+                      ? '端点不支持 Fast (endpoint_unsupported)'
+                      : row.serviceTierTrace.fallbackReason ===
+                          'account_unsupported'
+                        ? '账号不支持 Fast (account_unsupported)'
+                        : row.serviceTierTrace.fallbackReason}
+                </span>
+              </div>
+            ) : null}
           </div>
         </div>
       ) : null}

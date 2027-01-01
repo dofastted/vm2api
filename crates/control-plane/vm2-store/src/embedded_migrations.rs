@@ -71,4 +71,5 @@ pub const EMBEDDED_MIGRATIONS: &[(&str, &str)] = &[
     ("068_pool_zero_inject_thinking_signature.sql", include_str!("../../../../migrations/068_pool_zero_inject_thinking_signature.sql")),
     ("072_credential_window_summaries.sql", include_str!("../../../../migrations/072_credential_window_summaries.sql")),
     ("073_request_quota_reconciliation.sql", include_str!("../../../../migrations/073_request_quota_reconciliation.sql")),
+    ("074_pool_service_tier_policy.sql", include_str!("../../../../migrations/074_pool_service_tier_policy.sql")),
 ];

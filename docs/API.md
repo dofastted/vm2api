@@ -56,7 +56,7 @@ x-api-key: sk-vm-…
 | `GET` | `/health` · `/` · `/v1/meta` | 无鉴权 | 能力 / 限制 / 计数 |
 
 上游 hop **永远** `stream: true`。客户端 `stream: true` 收 SSE；`stream: false` 或 `x-kin-delivery: verified` 由网关聚合成 JSON。
-OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 `service_tiers[].id = "priority"` 的模型生效。客户端使用 `<model>-fast` 时，网关在调度前还原基模型并发送 `service_tier: "priority"`；普通模型 ID 和普通档位不改写。图像目录包含启用的 `gpt-image-2`（及 `gpt-image-2-2026-04-21` 快照）、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst`；Images 请求直连 Codex Images 槽位，Free 套餐槽位不参与。
+OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 `service_tiers[].id = "priority"` 的模型生效。客户端使用 `<model>-fast` 时，网关在调度前还原基模型并发送 `service_tier: "priority"`；普通模型 ID 和普通档位不改写。OpenAI 分组池（`provider_scope = "openai"`）另支持配置池级推理速度策略 `service_tier_policy`（`follow_client` 默认跟随客户端、`force_fast` 强制 Fast 写入 `service_tier: "priority"`、`force_standard` 强制 Standard 还原基模型并剥离 Fast 档位），统一作用于 HTTP 流式、非流式及 WebSocket 每次 `response.create`，跨池溢出/重试按最终命中的池重新求值；模型或端点不支持 Fast 时自动回退到标准档并记入请求日志，计费遵循实际档位且不改动既有单价规则。图像目录包含启用的 `gpt-image-2`（及 `gpt-image-2-2026-04-21` 快照）、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst`；Images 请求直连 Codex Images 槽位，Free 套餐槽位不参与。
 
 普通密钥调用 `/v1/images/generations`（JSON）或 `/v1/images/edits`（JSON 或 multipart）时，网关按名称最后一段识别生图模型、别名、快照和精确配置了图片费率的自定义模型。`openai/gpt-image-2` 和 `openai/gpt-image-studio`（已配置图片费率）保留原名发给 Codex，分别按 `gpt-image-2` 和 `gpt-image-studio` 计价。`google/gemini-3.1-flash-image` 和 `google/nano-banana-2` 都发送并按 `gemini-3.1-flash-image` 计价。
 

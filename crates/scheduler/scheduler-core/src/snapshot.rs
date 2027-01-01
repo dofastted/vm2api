@@ -4,7 +4,7 @@ use dashmap::DashMap;
 use scheduler_proto::{
     ApiKeyScope, BackendNodeConfig, ConfigSnapshot, NodeKey, PoolBindingMode, PoolConfig, PoolId,
     PoolRole, PromptMaskMode, PromptPolicySource, ProviderScope, ResolvedPromptPolicy,
-    ScheduleError, SystemPromptMode, ThinkingSignatureReplaceMode,
+    ScheduleError, ServiceTierPolicy, SystemPromptMode, ThinkingSignatureReplaceMode,
 };
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
@@ -462,6 +462,11 @@ impl IndexedSnapshot {
                 client_system_policy: None,
                 prompt_mask_mode,
                 thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
+                service_tier_policy: if pool.provider_scope == ProviderScope::Openai {
+                    pool.service_tier_policy
+                } else {
+                    ServiceTierPolicy::FollowClient
+                },
                 source: PromptPolicySource::ProviderExempt,
             };
         }
@@ -554,6 +559,7 @@ fn build_prompt_policy(
             client_system_policy: None,
             prompt_mask_mode,
             thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
+            service_tier_policy: ServiceTierPolicy::FollowClient,
             source,
         },
         SystemPromptMode::ZeroInject | SystemPromptMode::Passthrough => ResolvedPromptPolicy {
@@ -567,6 +573,7 @@ fn build_prompt_policy(
             } else {
                 ThinkingSignatureReplaceMode::Inherit
             },
+            service_tier_policy: ServiceTierPolicy::FollowClient,
             source,
         },
         SystemPromptMode::Custom => ResolvedPromptPolicy {
@@ -580,6 +587,7 @@ fn build_prompt_policy(
             client_system_policy: None,
             prompt_mask_mode,
             thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
+            service_tier_policy: ServiceTierPolicy::FollowClient,
             source,
         },
         SystemPromptMode::Override => ResolvedPromptPolicy {
@@ -589,6 +597,7 @@ fn build_prompt_policy(
             client_system_policy: Some(client_policy),
             prompt_mask_mode,
             thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
+            service_tier_policy: ServiceTierPolicy::FollowClient,
             source,
         },
         SystemPromptMode::Append => ResolvedPromptPolicy {
@@ -599,6 +608,7 @@ fn build_prompt_policy(
             client_system_policy: None,
             prompt_mask_mode,
             thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
+            service_tier_policy: ServiceTierPolicy::FollowClient,
             source,
         },
     }
@@ -906,5 +916,41 @@ mod tests {
                 .thinking_signature_replace_mode,
             ThinkingSignatureReplaceMode::Inherit
         );
+
+        for policy in [
+            ServiceTierPolicy::FollowClient,
+            ServiceTierPolicy::ForceFast,
+            ServiceTierPolicy::ForceStandard,
+        ] {
+            let oai = PoolConfig {
+                id: CompactString::const_new("p-oai-tier"),
+                provider_scope: ProviderScope::Openai,
+                service_tier_policy: policy,
+                ..Default::default()
+            };
+            assert_eq!(
+                snap.resolve_prompt_policy(&oai, &anth_node)
+                    .service_tier_policy,
+                policy
+            );
+        }
+        for scope in [
+            ProviderScope::Anthropic,
+            ProviderScope::Google,
+            ProviderScope::Mixed,
+            ProviderScope::Api,
+        ] {
+            let non_oai = PoolConfig {
+                id: CompactString::const_new("p-non-oai"),
+                provider_scope: scope,
+                service_tier_policy: ServiceTierPolicy::ForceFast,
+                ..Default::default()
+            };
+            assert_eq!(
+                snap.resolve_prompt_policy(&non_oai, &anth_node)
+                    .service_tier_policy,
+                ServiceTierPolicy::FollowClient
+            );
+        }
     }
 }

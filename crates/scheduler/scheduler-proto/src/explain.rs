@@ -94,6 +94,8 @@ pub struct ResolvedPromptPolicy {
     pub prompt_mask_mode: PromptMaskMode,
     #[serde(default)]
     pub thinking_signature_replace_mode: ThinkingSignatureReplaceMode,
+    #[serde(default)]
+    pub service_tier_policy: ServiceTierPolicy,
     pub source: PromptPolicySource,
 }
 
@@ -106,6 +108,7 @@ impl Default for ResolvedPromptPolicy {
             client_system_policy: None,
             prompt_mask_mode: PromptMaskMode::Inherit,
             thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
+            service_tier_policy: ServiceTierPolicy::FollowClient,
             source: PromptPolicySource::ProviderExempt,
         }
     }

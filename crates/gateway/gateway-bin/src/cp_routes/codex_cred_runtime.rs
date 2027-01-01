@@ -125,6 +125,10 @@ impl GptPolicyCache {
         self.doc.read().clone()
     }
 
+    pub fn with_policy<R>(&self, f: impl FnOnce(&Value) -> R) -> R {
+        f(&self.doc.read())
+    }
+
     pub fn models(&self) -> Value {
         let p = self.doc.read();
         Value::Array(list_gpt_policy_models(&p))

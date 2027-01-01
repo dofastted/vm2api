@@ -12,7 +12,10 @@
  */
 
 /** 安全脱敏后的标量错误诊断字段（upstream_type / #1705 续传恢复字段 / 410 reason / 风控 JEV 分数）。 */
-export type LogErrorDetails = Record<string, string | number | boolean>
+export type LogErrorDetails = Record<
+  string,
+  string | number | boolean | Record<string, unknown>
+>
 
 /** 拦截网关单次裁决结构（usage_logs.intercept）。 */
 export type InterceptVerdict = {
@@ -125,6 +128,16 @@ export type SpecialSetting = {
 }
 
 /** 上游 Codex 实时被动检测到的模型降级指纹。 */
+export type ServiceTierTraceLogMeta = {
+  policy: string | null
+  client: string | null
+  outbound: string | null
+  upstream: string | null
+  fallbackReason: string | null
+  upstreamFallback: boolean
+  upstreamUnknown: boolean
+}
+
 export type CodexDegradationLogMeta = {
   degraded: boolean
   reason?: string | null
@@ -281,6 +294,7 @@ export type UsageLogRow = {
   serviceTier: string | null
   /** 上游 `response.service_tier` 回显；与 serviceTier 不同即档位被上游改写。 */
   upstreamServiceTier: string | null
+  serviceTierTrace?: ServiceTierTraceLogMeta | null
   /** Anthropic speed：`fast` | `standard`。 */
   speed: string | null
   /** 长上下文（1M）计价档是否生效；null = 未计价。 */

@@ -19,6 +19,37 @@ pub const DEFAULT_JEV_PROFILE: &str = "inherit_global";
 pub const DEFAULT_POOL_ROLE: &str = "standard";
 pub const DEFAULT_PROMPT_MASK_MODE: &str = "inherit";
 pub const DEFAULT_THINKING_SIGNATURE_REPLACE_MODE: &str = "inherit";
+pub const DEFAULT_SERVICE_TIER_POLICY: &str = "follow_client";
+
+pub fn normalize_service_tier_policy(raw: Option<&Value>) -> Result<String> {
+    let s = match raw {
+        None | Some(Value::Null) => String::new(),
+        Some(v) => js_trim(&to_js_string(v)).to_lowercase(),
+    };
+    match s.as_str() {
+        "" | "follow_client" => Ok(DEFAULT_SERVICE_TIER_POLICY.to_string()),
+        "force_fast" | "force_standard" => Ok(s),
+        other => Err(StoreError::rejected(
+            "invalid_service_tier_policy",
+            format!("不支持的 service_tier_policy: {other}"),
+        )),
+    }
+}
+
+fn normalize_service_tier_policy_lossy(raw: Option<&Value>) -> String {
+    normalize_service_tier_policy(raw).unwrap_or_else(|_| DEFAULT_SERVICE_TIER_POLICY.to_string())
+}
+
+fn assert_service_tier_policy(provider_scope: &str, policy: &str) -> Result<()> {
+    let scope = normalize_provider_scope(Some(&Value::String(provider_scope.to_string())));
+    if scope != "openai" && policy != DEFAULT_SERVICE_TIER_POLICY {
+        return Err(StoreError::rejected(
+            "pool_service_tier_unsupported_provider",
+            format!("provider_scope={scope} 仅支持 service_tier_policy=follow_client"),
+        ));
+    }
+    Ok(())
+}
 
 pub fn normalize_prompt_mask_mode(raw: Option<&Value>) -> String {
     let s = match raw {
@@ -264,6 +295,7 @@ pub struct SchedulerPool {
     pub allowed_models_json: String,
     pub prompt_mask_mode: String,
     pub thinking_signature_replace_mode: String,
+    pub service_tier_policy: String,
     pub claude_client_policy: Option<String>,
     pub reject_foreign_session: Option<String>,
     pub config_version: i64,
@@ -295,6 +327,12 @@ impl SchedulerPool {
             .flatten();
         let thinking_signature_replace_mode =
             normalize_thinking_signature_replace_mode(thinking_sig_raw.map(Value::String).as_ref());
+        let service_tier_raw: Option<String> = r
+            .try_get::<_, Option<String>>("service_tier_policy")
+            .ok()
+            .flatten();
+        let service_tier_policy =
+            normalize_service_tier_policy_lossy(service_tier_raw.map(Value::String).as_ref());
         let claude_client_policy: Option<String> = r
             .try_get::<_, Option<String>>("claude_client_policy")
             .ok()
@@ -339,6 +377,7 @@ impl SchedulerPool {
             allowed_models_json,
             prompt_mask_mode,
             thinking_signature_replace_mode,
+            service_tier_policy,
             claude_client_policy,
             reject_foreign_session: r.try_get("reject_foreign_session").unwrap_or(None),
             config_version: if cv == 0 { 1 } else { cv },
@@ -803,6 +842,8 @@ impl SchedulerPoolsRepo {
             } else {
                 normalize_thinking_signature_replace_mode(js.get("thinking_signature_replace_mode"))
             };
+        let service_tier_policy = normalize_service_tier_policy(js.get("service_tier_policy"))?;
+        assert_service_tier_policy(&provider_scope, &service_tier_policy)?;
         let claude_client_policy = normalize_claude_client_policy(js.get("claude_client_policy"))?;
         let flag = |k: &str, d: bool| -> i32 { js.nn(k).map(truthy).unwrap_or(d) as i32 };
         let num = |k: &str, d: f64| -> f64 { js.nn(k).map(to_number).unwrap_or(d) };
@@ -867,6 +908,7 @@ impl SchedulerPoolsRepo {
                     .map(str::to_owned),
             ),
             Box::new(thinking_signature_replace_mode),
+            Box::new(service_tier_policy),
         ];
         let sql = "INSERT INTO scheduler_pools (id, slug, name, description, enabled, exclusive_members, provider_scope, \
              plan_tags_json, pool_role, sort_order, fallback_pool_id, allow_cross_prompt_fallback, intra_tier_strategy, \
@@ -875,9 +917,9 @@ impl SchedulerPoolsRepo {
              session_overflow_policy, unbound_idle_first_window_seconds, system_prompt_mode, system_prompt_preset, \
              system_prompt_text, client_system_policy, jev_profile, required_runtime_capabilities_json, \
              allowed_models_json, prompt_mask_mode, claude_client_policy, config_version, created_at, updated_at, \
-             reject_foreign_session, thinking_signature_replace_mode) \
+             reject_foreign_session, thinking_signature_replace_mode, service_tier_policy) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, \
-             $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38)";
+             $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39)";
         {
             let c = self.store.db().write().await?;
             c.execute(sql, &refs(&params))
@@ -971,6 +1013,16 @@ impl SchedulerPoolsRepo {
                     ex.thinking_signature_replace_mode.clone(),
                 )))
             };
+        let service_tier_policy = if p.defined("service_tier_policy") {
+            normalize_service_tier_policy(p.get("service_tier_policy"))?
+        } else if provider_scope != "openai" {
+            DEFAULT_SERVICE_TIER_POLICY.to_string()
+        } else {
+            normalize_service_tier_policy_lossy(Some(&Value::String(
+                ex.service_tier_policy.clone(),
+            )))
+        };
+        assert_service_tier_policy(&provider_scope, &service_tier_policy)?;
         let claude_client_policy = if p.defined("claude_client_policy") {
             normalize_claude_client_policy(p.get("claude_client_policy"))?
         } else {
@@ -1043,6 +1095,7 @@ impl SchedulerPoolsRepo {
                 ex.reject_foreign_session.clone()
             }),
             Box::new(thinking_signature_replace_mode),
+            Box::new(service_tier_policy),
         ];
         let sql = "UPDATE scheduler_pools SET slug = $1, name = $2, description = $3, enabled = $4, \
              exclusive_members = $5, provider_scope = $6, plan_tags_json = $7, pool_role = $8, sort_order = $9, \
@@ -1054,7 +1107,7 @@ impl SchedulerPoolsRepo {
              system_prompt_text = $26, client_system_policy = $27, jev_profile = $28, \
              required_runtime_capabilities_json = $29, allowed_models_json = $30, prompt_mask_mode = $31, \
              claude_client_policy = $32, reject_foreign_session = $35, thinking_signature_replace_mode = $36, \
-             config_version = config_version + 1, updated_at = $33 \
+             service_tier_policy = $37, config_version = config_version + 1, updated_at = $33 \
              WHERE id = $34";
         tx.execute(sql, &refs(&params))
             .await

@@ -990,4 +990,43 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     expect(noSlotMember).toContain('查看虚拟机状态')
     expect(noSlotMember).not.toContain('导入新账号')
   })
+
+  it('renders serviceTierTrace on a 200 success row without triggering the red error block', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={baseRow({
+            statusCode: 200,
+            upstreamStatus: 200,
+            finalState: 'verified',
+            errorCode: null,
+            errorMessage: null,
+            upstreamType: null,
+            serviceTier: 'standard',
+            upstreamServiceTier: 'default',
+            serviceTierTrace: {
+              policy: 'force_fast',
+              client: null,
+              outbound: 'priority',
+              upstream: 'default',
+              fallbackReason: null,
+              upstreamFallback: true,
+              upstreamUnknown: false,
+            },
+            errorDetails: {
+              service_tier_trace: {
+                policy: 'force_fast',
+                outbound: 'priority',
+              },
+            },
+          })}
+          scrollToRedirect={false}
+        />
+      </TooltipProvider>
+    )
+    expect(html).toContain('推理速度档位核对')
+    expect(html).toContain('强制 Fast (force_fast)')
+    expect(html).toContain('default（上游回显回落）')
+    expect(html).not.toContain('错误信息')
+  })
 })

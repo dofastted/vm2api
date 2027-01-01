@@ -5421,3 +5421,113 @@ fn codex_decoder_records_nested_encrypted_content_parts_owner() {
     let err = codex_next_turn(&history, &other).unwrap_err().to_string();
     assert!(err.contains("start a new conversation"), "{err}");
 }
+
+#[test]
+fn codex_oauth_pool_service_tier_policy_governs_standard_and_native_passthrough_paths() {
+    use gateway_ir::PoolServiceTierPolicy;
+
+    let build_draft = |model: &str, client_tier: Option<&str>| {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            model,
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "hello"));
+        req.params.effort = Some(CompactString::const_new("high"));
+        if let Some(t) = client_tier {
+            req.params.service_tier = Some(CompactString::new(t));
+        }
+        req.after_parse();
+        AttemptDraft::from_shared(Arc::new(req))
+    };
+
+    for client_tier in [None, Some("auto"), Some("default"), Some("flex")] {
+        let draft = build_draft("gpt-5.4", client_tier);
+        let mut ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-slot-1");
+        ctx.service_tier_policy = PoolServiceTierPolicy::ForceFast;
+        let payload = CodexOAuthBuilder::new().fill_payload(&draft, &ctx).unwrap();
+        assert_eq!(payload.model, "gpt-5.4");
+        assert_eq!(payload.service_tier.as_deref(), Some("priority"));
+        assert_eq!(
+            payload
+                .reasoning
+                .as_ref()
+                .and_then(|r| r["effort"].as_str()),
+            Some("high")
+        );
+    }
+
+    let unsupported_draft = build_draft("gpt-5.4", None);
+    let mut unsupported_ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-slot-1");
+    unsupported_ctx.service_tier_policy = PoolServiceTierPolicy::ForceFast;
+    unsupported_ctx.service_tier_priority_supported = Some(false);
+    let unsupported_payload = CodexOAuthBuilder::new()
+        .fill_payload(&unsupported_draft, &unsupported_ctx)
+        .unwrap();
+    assert_eq!(unsupported_payload.service_tier, None);
+
+    for (model, client_tier) in [
+        ("gpt-5.4-fast", None),
+        ("gpt-5.4", Some("priority")),
+        ("gpt-5.4", Some("fast")),
+        ("gpt-5.4-fast", Some("priority")),
+    ] {
+        let draft = build_draft(model, client_tier);
+        let mut ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-slot-1");
+        ctx.service_tier_policy = PoolServiceTierPolicy::ForceStandard;
+        let payload = CodexOAuthBuilder::new().fill_payload(&draft, &ctx).unwrap();
+        assert_eq!(payload.model, "gpt-5.4");
+        assert_eq!(payload.service_tier, None);
+    }
+
+    let raw_passthrough_body = json!({
+        "model": "gpt-5.4-fast",
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+        "reasoning": {"effort": "high"},
+        "service_tier": "priority",
+        "stream": true
+    });
+    let pt_draft = build_draft("gpt-5.4-fast", Some("priority"));
+    let mut pt_std_ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-slot-pt");
+    pt_std_ctx.service_tier_policy = PoolServiceTierPolicy::ForceStandard;
+    let pt_builder = CodexOAuthBuilder::new().with_envelope_config(CodexKernelEnvelopeConfig {
+        raw_inbound_body: Some(raw_passthrough_body.clone()),
+        ..Default::default()
+    });
+    let pt_std = pt_builder.fill_payload(&pt_draft, &pt_std_ctx).unwrap();
+    let pt_std_json = serde_json::to_value(&pt_std).unwrap();
+    assert_eq!(pt_std_json["model"], "gpt-5.4");
+    assert!(pt_std_json.get("service_tier").is_none());
+    assert_eq!(pt_std.service_tier, None);
+
+    let raw_default_body = json!({
+        "model": "gpt-5.4",
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+        "reasoning": {"effort": "high"},
+        "service_tier": "default",
+        "stream": true
+    });
+    let pt_fast_draft = build_draft("gpt-5.4", Some("default"));
+    let mut pt_fast_ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-slot-pt");
+    pt_fast_ctx.service_tier_policy = PoolServiceTierPolicy::ForceFast;
+    let pt_fast_builder =
+        CodexOAuthBuilder::new().with_envelope_config(CodexKernelEnvelopeConfig {
+            raw_inbound_body: Some(raw_default_body),
+            ..Default::default()
+        });
+    let pt_fast = pt_fast_builder
+        .fill_payload(&pt_fast_draft, &pt_fast_ctx)
+        .unwrap();
+    let pt_fast_json = serde_json::to_value(&pt_fast).unwrap();
+    assert_eq!(pt_fast_json["model"], "gpt-5.4");
+    assert_eq!(pt_fast_json["service_tier"], "priority");
+    assert_eq!(pt_fast.service_tier.as_deref(), Some("priority"));
+
+    let mut pt_unsup_ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-slot-pt");
+    pt_unsup_ctx.service_tier_policy = PoolServiceTierPolicy::ForceFast;
+    pt_unsup_ctx.service_tier_priority_supported = Some(false);
+    let pt_unsup = pt_builder.fill_payload(&pt_draft, &pt_unsup_ctx).unwrap();
+    let pt_unsup_json = serde_json::to_value(&pt_unsup).unwrap();
+    assert!(pt_unsup_json.get("service_tier").is_none());
+    assert_eq!(pt_unsup.service_tier, None);
+}

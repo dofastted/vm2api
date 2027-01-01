@@ -491,6 +491,16 @@ impl ControlPlaneRuntime {
                     scheduler_proto::ModelFamily::Other => None,
                 },
             ));
+            let gpt_for_tier = Arc::clone(&gpt_policy);
+            let _ = wired
+                .dataplane
+                .failover
+                .gpt_priority_supported
+                .set(Arc::new(move |raw_model| {
+                    gpt_for_tier.with_policy(|doc| {
+                        gateway_upstream::model_supports_priority_in_gpt_policy(doc, raw_model)
+                    })
+                }));
         }
         let codex_supervisor = Arc::new(CodexKernelSupervisor::for_gateway(cfg));
 

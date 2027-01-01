@@ -159,6 +159,25 @@ impl TargetChannel {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolServiceTierPolicy {
+    #[default]
+    FollowClient,
+    ForceFast,
+    ForceStandard,
+}
+
+impl PoolServiceTierPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FollowClient => "follow_client",
+            Self::ForceFast => "force_fast",
+            Self::ForceStandard => "force_standard",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SlotContext {
     pub channel: TargetChannel,
@@ -199,6 +218,12 @@ pub struct SlotContext {
     #[serde(default)]
     pub thinking_signature_replace_override: Option<bool>,
     #[serde(default)]
+    pub service_tier_policy: PoolServiceTierPolicy,
+    #[serde(default)]
+    pub service_tier_priority_supported: Option<bool>,
+    #[serde(default)]
+    pub service_tier_fallback_reason: Option<CompactString>,
+    #[serde(default)]
     pub ciphertext_scope: CompactString,
 }
 
@@ -231,6 +256,9 @@ impl Default for SlotContext {
             model_override: None,
             previous_message_id: None,
             thinking_signature_replace_override: None,
+            service_tier_policy: PoolServiceTierPolicy::FollowClient,
+            service_tier_priority_supported: None,
+            service_tier_fallback_reason: None,
             ciphertext_scope: CompactString::default(),
         }
     }
