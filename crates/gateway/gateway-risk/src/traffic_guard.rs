@@ -7,13 +7,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub const DEFAULT_HARD_RULES_ENABLED: bool = true;
-pub const DEFAULT_MAX_RPM: usize = 120;
+pub const DEFAULT_MAX_RPM: usize = 10_000;
 pub const MAX_CONFIGURABLE_RPM: usize = 100_000;
 pub const DEFAULT_HIGH_RISK_RPM_ENABLED: bool = false;
 pub const DEFAULT_HIGH_RISK_MAX_RPM: usize = 20;
 pub const DEFAULT_HIGH_RISK_RPM_WINDOW_SEC: u64 = 60;
 pub const MAX_HIGH_RISK_RPM_WINDOW_SEC: u64 = 3_600;
-pub const DEFAULT_MAX_CONCURRENCY: usize = 16;
+pub const DEFAULT_MAX_CONCURRENCY: usize = 1000;
 pub const MAX_CONFIGURABLE_CONCURRENCY: usize = 10_000;
 pub const DEFAULT_DUPLICATE_WINDOW_SEC: u64 = 60;
 pub const MAX_DUPLICATE_WINDOW_SEC: u64 = 3_600;
@@ -1254,8 +1254,8 @@ mod tests {
         assert!(default_p.is_rpm_active());
         assert!(default_p.is_concurrency_active());
         assert!(default_p.is_duplicate_active());
-        assert_eq!(default_p.max_rpm, 120);
-        assert_eq!(default_p.max_concurrency, 16);
+        assert_eq!(default_p.max_rpm, 10_000);
+        assert_eq!(default_p.max_concurrency, 1000);
         assert_eq!(default_p.duplicate_window_sec, 60);
         assert_eq!(default_p.duplicate_max_repeats, 5);
 
