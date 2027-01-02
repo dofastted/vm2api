@@ -189,12 +189,13 @@ impl GeminiPanel {
             .map(|s| trim(s).to_owned())
             .unwrap_or_else(|| current.clone());
         let changed = target != current;
+        let needs_seat = changed || env["auth_state"] == "disabled";
         let url = proxy_for(
             self.deps.proxy_pool.as_deref(),
             &target,
             ProxyForOpts {
                 owner: owner.as_deref(),
-                for_binding: changed,
+                for_binding: needs_seat,
                 ..ProxyForOpts::default()
             },
         )?;
@@ -207,7 +208,7 @@ impl GeminiPanel {
         let identity = self.deps.identity.clone();
         let mut synced: Option<(Value, Value, Option<String>, bool)> = None;
         let mut backfilled: Option<Value> = None;
-        let seat = if changed {
+        let seat = if needs_seat {
             Some(self.claim_seat(&target, Some(id)).await?)
         } else {
             None
@@ -303,7 +304,7 @@ impl GeminiPanel {
                 );
             }
             payload.insert("oauth_account".into(), oi::format_for_host(&normalized));
-            if changed {
+            if needs_seat {
                 self.check_binding(&target, owner.as_deref(), &url)?;
             }
             self.deps
