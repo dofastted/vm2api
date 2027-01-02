@@ -1,4 +1,5 @@
 use crate::body_prep::{is_wrapped_system_reminder, strip_billing_lines_from_text};
+use crate::inbound::find_ascii_case_insensitive;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
 
@@ -308,15 +309,6 @@ pub struct PersonaResponseMaskConfig {
     first_chars: BTreeSet<char>,
     pub include_billing_regex: bool,
     pub zero_replacement: String,
-}
-
-fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return None;
-    }
-    (0..=(h.len() - n.len())).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
 }
 
 fn match_reminder_open_tag(s: &str) -> Option<(usize, Option<&str>)> {
