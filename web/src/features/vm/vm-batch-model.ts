@@ -14,7 +14,7 @@ import {
   type NodeGone,
   type VmDeleteResult,
 } from '@/features/vm/delete-vm'
-import { resetNotice } from '@/features/vm/reset-start-copy'
+import { resetNotice } from '@/features/vm/lifecycle/start-and-reset'
 import { vmSchedulableProps } from '@/features/vm/schedulable-switch'
 
 export type VmBatchAction =

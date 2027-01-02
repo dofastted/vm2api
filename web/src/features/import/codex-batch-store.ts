@@ -6,7 +6,7 @@ import { importErrorMessage } from '@/lib/import-errors'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { vmDeletePath } from '@/features/vm/delete-vm'
-import { bootOutcome } from '@/features/vm/detail-today'
+import { bootOutcome } from '@/features/vm/lifecycle/start-and-reset'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import {
   batchProgress,
