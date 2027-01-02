@@ -1,14 +1,14 @@
 {
   "repo": "dofastted/vm2api",
-  "release": "payload-2027.01.01-kin-computer-4",
+  "release": "payload-2027.01.02-kin-computer-5",
   "crag_release": "payload-2027.01.02-crag-6.0.50",
   "crag_debian13_release": {
-    "tag": "payload-2026.11.28-crag-debian13-1.1.0",
+    "tag": "payload-2027.01.02-crag-debian13-1.2.0",
     "dest_dir": "share/os/crag-debian13",
     "assets": {
       "kin-kvm-debian-13.erofs": {
-        "size": 338132992,
-        "sha256": "40698c1e840092021e215abde6b9a68a7df2d97783da384a58c1ad47c708a7e7"
+        "size": 338141184,
+        "sha256": "d9d6650e15e282b155eaf09c93d4b714da9282a380e3fd8e3cc1ed8a0d4d22c1"
       },
       "vmlinuz": {
         "size": 12171200,
@@ -71,8 +71,8 @@
     {
       "path": "bin/kin-computer",
       "asset": "kin-computer",
-      "size": 5445264,
-      "sha256": "5e3e1e4400b5709bc9dac68b3c6cdd49bb0d31b05d59241a028394ce195219a5"
+      "size": 5453456,
+      "sha256": "1f0849acab1936e90bce3fdc51326bc74bebd0f81a59aeb989e84306943bef56"
     },
     {
       "path": "bin/kin-egress",

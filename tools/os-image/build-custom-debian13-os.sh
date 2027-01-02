@@ -389,7 +389,11 @@ EOF
     "${ROOTFS_DIR}/usr/local/sbin" \
     "${ROOTFS_DIR}/usr/local/bin" \
     "${ROOTFS_DIR}/var/lib/kin-slot" \
+    "${ROOTFS_DIR}/var/lib/kin-persona" \
     "${ROOTFS_DIR}/var/lib/dbus" \
+    "${ROOTFS_DIR}/System" \
+    "${ROOTFS_DIR}/Library" \
+    "${ROOTFS_DIR}/Users" \
     "${ROOTFS_DIR}/run/kin" \
     "${ROOTFS_DIR}/run/sshd" \
     "${ROOTFS_DIR}/run/vm2api-crag"
@@ -400,13 +404,16 @@ EOF
   ln -sfn /opt/kin/store/bin/kin-oauth-auth "${ROOTFS_DIR}/usr/local/bin/kin-oauth-auth"
   : > "${ROOTFS_DIR}/etc/machine-id"
   : > "${ROOTFS_DIR}/var/lib/dbus/machine-id"
-  rm -f "${ROOTFS_DIR}/etc/resolv.conf" "${ROOTFS_DIR}/etc/hosts"
+  rm -f "${ROOTFS_DIR}/etc/resolv.conf" "${ROOTFS_DIR}/etc/hosts" "${ROOTFS_DIR}/etc/hostname" "${ROOTFS_DIR}/etc/macos_persona.json" "${ROOTFS_DIR}/usr/sbin/ioreg"
   : > "${ROOTFS_DIR}/etc/resolv.conf"
   : > "${ROOTFS_DIR}/etc/hosts"
+  : > "${ROOTFS_DIR}/etc/hostname"
+  : > "${ROOTFS_DIR}/etc/macos_persona.json"
+  : > "${ROOTFS_DIR}/usr/sbin/ioreg"
   chmod 0444 "${ROOTFS_DIR}/etc/machine-id" "${ROOTFS_DIR}/var/lib/dbus/machine-id"
-  chmod 0644 "${ROOTFS_DIR}/etc/resolv.conf" "${ROOTFS_DIR}/etc/hosts"
+  chmod 0644 "${ROOTFS_DIR}/etc/resolv.conf" "${ROOTFS_DIR}/etc/hosts" "${ROOTFS_DIR}/etc/hostname" "${ROOTFS_DIR}/etc/macos_persona.json" "${ROOTFS_DIR}/usr/sbin/ioreg"
   ensure_regular_etc_targets "$ROOTFS_DIR"
-  for etc_reg in etc/os-release usr/lib/os-release etc/localtime etc/timezone etc/passwd etc/group etc/shadow; do
+  for etc_reg in etc/os-release usr/lib/os-release etc/debian_version etc/hostname etc/macos_persona.json usr/sbin/ioreg etc/localtime etc/timezone etc/passwd etc/group etc/shadow; do
     if [ -L "${ROOTFS_DIR}/${etc_reg}" ] || [ ! -f "${ROOTFS_DIR}/${etc_reg}" ]; then
       die "EROFS mountpoint target /${etc_reg} must be a regular non-symlink file"
     fi

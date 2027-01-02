@@ -519,21 +519,23 @@ load_identity_boot_metadata() {
   [ -f "$KIN_KVM_IDENTITY_FILE" ] || return 0
   local meta_json
   meta_json=$(mktemp "${TMPDIR:-/tmp}/kin-id-meta.XXXXXX")
-  python3 - "$KIN_KVM_IDENTITY_FILE" "$meta_json" <<'PY'
+  python3 - "$KIN_KVM_IDENTITY_FILE" "$meta_json" "${KIN_TARGET_GUEST_OS:-}" <<'PY'
 import json
 import sys
 from pathlib import Path
 
 src = Path(sys.argv[1])
 dst = Path(sys.argv[2])
+os_override = sys.argv[3].strip().lower()
 out = {}
 try:
     data = json.loads(src.read_text(encoding="utf-8"))
 except Exception:
     data = {}
 if isinstance(data, dict):
+    eff_os = (os_override or str(data.get("target_guest_os") or "linux")).strip().lower()
     kp = data.get("kernel_profile")
-    if isinstance(kp, dict):
+    if eff_os == "linux" and isinstance(kp, dict):
         for k in ("release", "version", "proc_mid"):
             val = kp.get(k)
             if isinstance(val, str) and val.strip():
@@ -837,6 +839,8 @@ PY
     if [ -r "$src_file" ] && [ -f "$src_file" ]; then
       cp -L "$src_file" "$sync_dir/$rel"
       debugfs_replace_file "$debugfs_bin" "$STATE_IMG" "$sync_dir/$rel" "$target" 0100644
+    else
+      debugfs_remove_file "$debugfs_bin" "$STATE_IMG" "$target"
     fi
   done
 
@@ -844,12 +848,16 @@ PY
   if [ -r "$src_file" ] && [ -f "$src_file" ] && [ ! -L "$src_file" ]; then
     cp -L "$src_file" "$sync_dir/slot-machine-profile.json"
     debugfs_replace_file "$debugfs_bin" "$STATE_IMG" "$sync_dir/slot-machine-profile.json" /etc-override/slot-machine-profile.json 0100644
+  else
+    debugfs_remove_file "$debugfs_bin" "$STATE_IMG" /etc-override/slot-machine-profile.json
   fi
 
   src_file="$KIN_KVM_SYSTEM_ETC_DIR/claude-code/managed-settings.d/10-slot-preset.json"
   if [ -r "$src_file" ] && [ -f "$src_file" ]; then
     cp -L "$src_file" "$sync_dir/10-slot-preset.json"
     debugfs_replace_file "$debugfs_bin" "$STATE_IMG" "$sync_dir/10-slot-preset.json" /managed-settings.d/10-slot-preset.json 0100644
+  else
+    debugfs_remove_file "$debugfs_bin" "$STATE_IMG" /managed-settings.d/10-slot-preset.json
   fi
 
   sync_state_ext4_macos_persona "$debugfs_bin" "$sync_dir"

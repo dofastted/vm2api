@@ -466,18 +466,34 @@ test('Dockerfile, kin-guest-init, and build-custom-debian13-os.sh align with Pha
   )
   assert.doesNotMatch(buildScript, /kin-worker/)
   assert.match(buildScript, /home\/kincli\/\.claude/)
+  assert.match(buildScript, /var\/lib\/kin-persona/)
+  assert.match(buildScript, /\/System"/)
+  assert.match(buildScript, /\/Library"/)
+  assert.match(buildScript, /\/Users"/)
   assert.match(buildScript, /etc\/resolv\.conf/)
   assert.match(buildScript, /etc\/hosts/)
+  assert.match(buildScript, /etc\/hostname/)
+  assert.match(buildScript, /etc\/macos_persona\.json/)
+  assert.match(buildScript, /usr\/sbin\/ioreg/)
+  assert.match(buildScript, /chmod 0644[^\n]*usr\/sbin\/ioreg/)
+  for (const reg of ['etc/debian_version', 'etc/hostname', 'etc/macos_persona.json', 'usr/sbin/ioreg']) {
+    assert.match(buildScript, new RegExp(`for etc_reg in[^\\n]*\\b${reg.replace('/', '\\/')}\\b`))
+  }
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-erofs-secret-gate-'))
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
   const rootfs = path.join(tmp, 'rootfs')
   fs.mkdirSync(path.join(rootfs, 'usr', 'local', 'sbin'), { recursive: true })
   fs.mkdirSync(path.join(rootfs, 'usr', 'local', 'bin'), { recursive: true })
+  fs.mkdirSync(path.join(rootfs, 'usr', 'sbin'), { recursive: true })
   fs.mkdirSync(path.join(rootfs, 'etc', 'ssh'), { recursive: true })
   fs.mkdirSync(path.join(rootfs, 'home', 'kincli', '.claude'), { recursive: true })
   fs.mkdirSync(path.join(rootfs, 'etc', 'claude-code', 'managed-settings.d'), { recursive: true })
   fs.mkdirSync(path.join(rootfs, 'var', 'lib', 'kin-slot'), { recursive: true })
+  fs.mkdirSync(path.join(rootfs, 'var', 'lib', 'kin-persona'), { recursive: true })
+  fs.mkdirSync(path.join(rootfs, 'System'), { recursive: true })
+  fs.mkdirSync(path.join(rootfs, 'Library'), { recursive: true })
+  fs.mkdirSync(path.join(rootfs, 'Users'), { recursive: true })
   fs.mkdirSync(path.join(rootfs, 'run', 'kin'), { recursive: true })
   fs.mkdirSync(path.join(rootfs, 'run', 'sshd'), { recursive: true })
   fs.mkdirSync(path.join(rootfs, 'run', 'vm2api-crag'), { recursive: true })
@@ -494,6 +510,9 @@ test('Dockerfile, kin-guest-init, and build-custom-debian13-os.sh align with Pha
   fs.writeFileSync(path.join(rootfs, 'etc', 'machine-id'), '')
   fs.writeFileSync(path.join(rootfs, 'etc', 'resolv.conf'), '')
   fs.writeFileSync(path.join(rootfs, 'etc', 'hosts'), '')
+  fs.writeFileSync(path.join(rootfs, 'etc', 'hostname'), '')
+  fs.writeFileSync(path.join(rootfs, 'etc', 'macos_persona.json'), '')
+  fs.writeFileSync(path.join(rootfs, 'usr', 'sbin', 'ioreg'), '', { mode: 0o644 })
 
   const scan = scanDirectoryForSecrets(rootfs)
   assert.equal(scan.ok, true, `secret gate failed: ${JSON.stringify(scan.violations)}`)
@@ -761,8 +780,12 @@ unixTest(
     fs.mkdirSync(path.join(fp, 'persona', 'usr', 'local', 'lib', 'kin-persona'), { recursive: true })
     fs.writeFileSync(path.join(fp, 'macos_persona.json'), '{"macos_product_version":"15.8.2"}\n')
     fs.writeFileSync(path.join(fp, 'SystemVersion.plist'), '<plist/>\n')
-    fs.writeFileSync(path.join(fp, 'persona', 'usr', 'local', 'bin', 'sw_vers'), '#!/bin/sh\necho 15.8.2\n', { mode: 0o755 })
-    fs.writeFileSync(path.join(fp, 'persona', 'usr', 'local', 'bin', 'ioreg'), '#!/bin/sh\necho IOPlatformUUID\n', { mode: 0o755 })
+    fs.writeFileSync(path.join(fp, 'persona', 'usr', 'local', 'bin', 'sw_vers'), '#!/bin/sh\necho 15.8.2\n', {
+      mode: 0o755,
+    })
+    fs.writeFileSync(path.join(fp, 'persona', 'usr', 'local', 'bin', 'ioreg'), '#!/bin/sh\necho IOPlatformUUID\n', {
+      mode: 0o755,
+    })
     fs.writeFileSync(path.join(fp, 'persona', 'usr', 'local', 'lib', 'kin-persona', 'persona_volume.py'), '# lib\n')
 
     const syncDir = fs.mkdtempSync(path.join(tmp, 'sync-'))
@@ -966,4 +989,229 @@ unixTest('load-hw-plan strips retired Apple CPU brand from QEMU model-id on x86 
   )
   assert.doesNotMatch(out, /Apple|model-id=/i)
   assert.match(out, /^max,kvm=off,-hypervisor,-svm$/)
+})
+
+unixTest('kin-kvm-entry scrubs stale etc-override files and skips KIN_KERNEL_RELEASE for non-Linux targets', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-kvm-boot-sync-scrub-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const envPath = { ...process.env, PATH: `/usr/sbin:/sbin:${process.env.PATH || '/usr/bin:/bin'}` }
+  const realDbg = execFileSync('/bin/sh', ['-c', 'command -v debugfs'], { encoding: 'utf8', env: envPath }).trim()
+  const realFsck = execFileSync('/bin/sh', ['-c', 'command -v e2fsck'], { encoding: 'utf8', env: envPath }).trim()
+  assert.ok(realDbg && realFsck, 'debugfs and e2fsck are required')
+
+  const img = path.join(tmp, 'slot-state.ext4')
+  execFileSync('mke2fs', ['-q', '-F', '-t', 'ext4', img, '16M'], { env: envPath, stdio: 'ignore' })
+  const seed = path.join(tmp, 'seed')
+  fs.writeFileSync(seed, 'stale-value\n')
+  const cmds = path.join(tmp, 'cmds')
+  fs.writeFileSync(
+    cmds,
+    [
+      'mkdir /etc-override',
+      'mkdir /managed-settings.d',
+      `write ${seed} /etc-override/debian_version`,
+      `write ${seed} /etc-override/os-release`,
+      `write ${seed} /etc-override/slot-machine-profile.json`,
+    ].join('\n') + '\n',
+  )
+  execFileSync(realDbg, ['-w', '-f', cmds, img], { env: envPath, stdio: 'ignore' })
+
+  const fp = path.join(tmp, 'fp')
+  const etcDir = path.join(fp, 'system', 'etc')
+  fs.mkdirSync(etcDir, { recursive: true })
+  const idPath = path.join(fp, 'identity.json')
+  fs.writeFileSync(
+    idPath,
+    JSON.stringify({
+      target_guest_os: 'windows',
+      kernel_profile: { release: '10.0.22631', version: 'Windows 11 Pro', proc_mid: '' },
+    }),
+  )
+
+  const entry = fs.readFileSync(KVM_ENTRY, 'utf8')
+  const functions = [
+    'load_identity_boot_metadata',
+    'debugfs_path_exists',
+    'debugfs_ensure_dir',
+    'debugfs_replace_file',
+    'debugfs_list_dir',
+    'debugfs_prune_files',
+    'debugfs_verify_dir_manifest',
+    'debugfs_remove_file',
+    'sync_state_ext4_macos_persona',
+    'sync_state_ext4_boot_files',
+  ]
+    .map((name) => {
+      const match = entry.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'm'))
+      assert.ok(match, name)
+      return match[0]
+    })
+    .join('\n')
+
+  const run = (targetOs, extraEnv = {}) => {
+    const r = spawnSync(
+      'bash',
+      [
+        '-eu',
+        '-c',
+        `
+${functions}
+find_e2fs_tool() { if [ "$1" = debugfs ]; then printf '%s' "$REAL_DBG"; else printf '%s' "$REAL_FSCK"; fi; }
+die() { echo "FATAL: $*" >&2; exit 1; }
+log() { :; }
+load_identity_boot_metadata
+sync_state_ext4_boot_files
+`,
+      ],
+      {
+        encoding: 'utf8',
+        env: {
+          ...envPath,
+          REAL_DBG: realDbg,
+          REAL_FSCK: realFsck,
+          STATE_IMG: img,
+          KIN_KVM_IDENTITY_FILE: idPath,
+          KIN_KVM_FINGERPRINT_DIR: fp,
+          KIN_KVM_SYSTEM_ETC_DIR: etcDir,
+          KIN_VM_ID: 'vm-scrub-test',
+          KIN_KVM_HOSTNAME: 'win-box',
+          EFFECTIVE_STORE_MODE: 'virtiofs',
+          EFFECTIVE_TRANSPORT: 'vsock',
+          KIN_KVM_VSOCK_PORT: '7070',
+          KIN_KVM_AGENT_VSOCK_PORT: '7071',
+          TZ: 'UTC',
+          LANG: 'en_US.UTF-8',
+          KIN_SLOT_USER: 'kincli',
+          KIN_SLOT_UID: '999',
+          KIN_SLOT_GID: '987',
+          UID_NUM: String(process.getuid?.() ?? 0),
+          GID_NUM: String(process.getgid?.() ?? 0),
+          KIN_TARGET_GUEST_OS: targetOs,
+          ...extraEnv,
+        },
+      },
+    )
+    assert.equal(r.status, 0, r.stderr)
+  }
+
+  run('windows')
+  const exists = (p) =>
+    /^Inode:\s+\d+/m.test(
+      execFileSync(realDbg, ['-R', `stat ${p}`, img], {
+        encoding: 'utf8',
+        env: envPath,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    )
+  assert.equal(exists('/etc-override/debian_version'), false, 'stale debian_version must be removed')
+  assert.equal(exists('/etc-override/os-release'), false, 'stale os-release must be removed')
+  assert.equal(
+    exists('/etc-override/slot-machine-profile.json'),
+    false,
+    'stale slot-machine-profile.json must be removed',
+  )
+  const winBoot = execFileSync(realDbg, ['-R', 'cat /boot.env', img], { encoding: 'utf8', env: envPath })
+  assert.match(winBoot, /^KIN_KERNEL_RELEASE=$/m)
+  assert.match(winBoot, /^KIN_TARGET_GUEST_OS=windows$/m)
+
+  fs.writeFileSync(
+    idPath,
+    JSON.stringify({
+      target_guest_os: 'macos',
+      kernel_profile: { release: '24.6.0', version: 'Darwin 24.6.0', proc_mid: '' },
+    }),
+  )
+  run('macos')
+  const macBoot = execFileSync(realDbg, ['-R', 'cat /boot.env', img], { encoding: 'utf8', env: envPath })
+  assert.match(macBoot, /^KIN_KERNEL_RELEASE=$/m)
+  assert.match(macBoot, /^KIN_TARGET_GUEST_OS=macos$/m)
+
+  fs.writeFileSync(
+    idPath,
+    JSON.stringify({
+      target_guest_os: 'linux',
+      kernel_profile: { release: '6.12.21-amd64', version: '#1 SMP Debian', proc_mid: '' },
+    }),
+  )
+  run('linux')
+  const linBoot = execFileSync(realDbg, ['-R', 'cat /boot.env', img], { encoding: 'utf8', env: envPath })
+  assert.match(linBoot, /^KIN_KERNEL_RELEASE=6\.12\.21-amd64$/m)
+})
+
+unixTest('kin-guest-init masks /etc/debian_version for non-Linux targets while preserving legacy Linux', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-guest-debver-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const initSrc = fs.readFileSync(GUEST_INIT, 'utf8')
+  const match = initSrc.match(/^apply_slot_identity_binds\(\) \{[\s\S]*?^\}/m)
+  assert.ok(match, 'apply_slot_identity_binds missing')
+  const fnBlock = match[0]
+    .replaceAll('"$STATE_DIR', '"$ROOT$STATE_DIR')
+    .replaceAll('"$RUN_KIN', '"$ROOT$RUN_KIN')
+    .replaceAll('"$ETC_TZ_DIR', '"$ROOT$ETC_TZ_DIR')
+    .replaceAll(' /etc/', ' $ROOT/etc/')
+    .replaceAll(' /usr/lib/', ' $ROOT/usr/lib/')
+    .replaceAll(' /var/lib/', ' $ROOT/var/lib/')
+    .replaceAll(' /home', ' $ROOT/home')
+    .replaceAll('"$SLOT_HOME"', '"$ROOT$SLOT_HOME"')
+    .replaceAll('/proc/sys/kernel/hostname', '$ROOT/proc/sys/kernel/hostname')
+
+  const runCase = (targetOs, { hasOsRelease = false, hasDebVer = false } = {}) => {
+    const root = path.join(tmp, `${targetOs}-${hasOsRelease}-${hasDebVer}`)
+    const state = path.join(root, 'var/lib/kin-slot')
+    const runKin = path.join(root, 'run/kin')
+    const etcTz = path.join(root, 'run/kin/etc-tz')
+    fs.mkdirSync(path.join(state, 'etc-override'), { recursive: true })
+    fs.mkdirSync(runKin, { recursive: true })
+    fs.mkdirSync(etcTz, { recursive: true })
+    fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
+    fs.mkdirSync(path.join(root, 'proc/sys/kernel'), { recursive: true })
+    fs.writeFileSync(path.join(state, 'machine-id'), '0123456789abcdef0123456789abcdef\n')
+    fs.writeFileSync(path.join(root, 'etc/debian_version'), '13.8\n')
+    if (hasOsRelease) fs.writeFileSync(path.join(state, 'etc-override/os-release'), 'ID=windows\n')
+    if (hasDebVer) fs.writeFileSync(path.join(state, 'etc-override/debian_version'), '12.9\n')
+    const logFile = path.join(root, 'binds.log')
+    const script = `
+ROOT="$1"
+STATE_DIR=/var/lib/kin-slot
+RUN_KIN=/run/kin
+ETC_TZ_DIR=/run/kin/etc-tz
+SLOT_USER=kincli
+SLOT_UID="$(id -u)"
+SLOT_GID="$(id -g)"
+SLOT_HOME=/home/kincli
+KIN_TZ=UTC
+KIN_HOSTNAME=""
+KIN_TARGET_GUEST_OS="$2"
+LOG_FILE="$3"
+chown() { :; }
+mount() { :; }
+bind_ro() { printf '%s -> %s\\n' "$1" "$2" >> "$LOG_FILE"; }
+synthesize_slot_accounts() { :; }
+die() { echo "FATAL: $*" >&2; exit 1; }
+${fnBlock}
+apply_slot_identity_binds
+`
+    const res = spawnSync('/bin/sh', ['-eu', '-c', script, '--', root, targetOs, logFile], { encoding: 'utf8' })
+    assert.equal(res.status, 0, res.stderr)
+    const binds = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : ''
+    const debFile = path.join(runKin, 'debian_version')
+    const debContent = fs.existsSync(debFile) ? fs.readFileSync(debFile, 'utf8') : null
+    return { binds, debContent }
+  }
+
+  const win = runCase('windows')
+  assert.match(win.binds, /debian_version -> .*\/etc\/debian_version/)
+  assert.equal(win.debContent, '')
+
+  const mac = runCase('macos')
+  assert.match(mac.binds, /debian_version -> .*\/etc\/debian_version/)
+  assert.equal(mac.debContent, '')
+
+  const legacyLinux = runCase('linux')
+  assert.doesNotMatch(legacyLinux.binds, /debian_version/)
+  assert.equal(legacyLinux.debContent, null)
+
+  const customLinux = runCase('linux', { hasDebVer: true })
+  assert.match(customLinux.binds, /debian_version -> .*\/etc\/debian_version/)
+  assert.equal(customLinux.debContent, '12.9\n')
 })
