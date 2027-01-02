@@ -315,6 +315,13 @@ pub struct CodexPanelSample {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct PendingGeminiTest {
+    pub model: CompactString,
+    pub group_scope: Option<CompactString>,
+    pub superseded: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct NodeMutable {
     pub schedulable: bool,
     pub unschedulable_reason: Option<CompactString>,
@@ -322,6 +329,7 @@ pub struct NodeMutable {
     pub dataplane_locked_unschedulable: bool,
     pub gemini_health: Option<std::sync::Arc<credential_health::GeminiHealth>>,
     pub gemini_recheck: Option<CompactString>,
+    pub(crate) pending_gemini_test: Option<Box<PendingGeminiTest>>,
     /// Repeated writes of the same reason must invalidate an in-flight success verdict.
     pub credential_lock_generation: u64,
     /// Preserves operator stop reason independently while DataPlane owns the displayed lock.
@@ -474,6 +482,7 @@ impl Default for NodeMutable {
             dataplane_locked_unschedulable: false,
             gemini_health: None,
             gemini_recheck: None,
+            pending_gemini_test: None,
             credential_lock_generation: 0,
             gemini_operator_stop: None,
             active_hours_ok: true,

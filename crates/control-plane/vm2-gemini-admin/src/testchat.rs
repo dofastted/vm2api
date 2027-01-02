@@ -510,6 +510,7 @@ impl TestRuns {
                 return Err(crate::error::PanelError::host("gemini_operation_busy", 409));
             }
         }
+        test.scheduler.model_test_started(env_id, model);
         let (done, completion) = tokio::sync::watch::channel(false);
         let run = Arc::new(Mutex::new(Run::new(
             run_id.clone(),

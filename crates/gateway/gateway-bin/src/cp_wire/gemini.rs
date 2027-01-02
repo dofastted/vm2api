@@ -665,6 +665,14 @@ impl SchedulerView for DispatchSchedulerView {
         gateway_upstream::gemini_test_group(model)
     }
 
+    fn model_test_started(&self, id: &str, model: &str) {
+        self.engine.begin_gemini_model_test(
+            &format!("gemini_env:{id}"),
+            model,
+            self.quota_group(model).as_deref(),
+        );
+    }
+
     fn model_result(&self, id: &str, model: &str, result: &Value) {
         let status = result["http_status"]
             .as_u64()
@@ -2363,17 +2371,13 @@ mod tests {
     }
 
     /// Needs `VM2API_TEST_PG_URL`.
-    #[tokio::test]
-    async fn pg_auto_stop_yields_to_a_manual_enable_until_new_evidence() {
+    async fn gemini_test_db() -> Option<(deadpool_postgres::Pool, String, deadpool_postgres::Pool)>
+    {
         let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
-            return;
+            return None;
         };
-        let schema = format!(
-            "auto_stop_{}_{}",
-            std::process::id(),
-            vm2_jscompat::time::now_millis() as i64 % 1_000_000
-        );
+        let schema = format!("gemini_{}", uuid::Uuid::new_v4().simple());
         let admin = gateway_store::build_pg_pool(&base_url, 1).expect("admin pool");
         admin
             .get()
@@ -2398,6 +2402,14 @@ mod tests {
         .await
         .expect("migrate");
         let pool = gateway_store::build_pg_pool(&url, 4).expect("pool");
+        Some((admin, schema, pool))
+    }
+
+    #[tokio::test]
+    async fn pg_auto_stop_yields_to_a_manual_enable_until_new_evidence() {
+        let Some((admin, schema, pool)) = gemini_test_db().await else {
+            return;
+        };
         let store = vm2_store::Store::new(
             vm2_store::pool::Db::from_pool(pool.clone()),
             Arc::new(vm2_store::time::SystemClock),
@@ -3913,6 +3925,254 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn gemini_quota_retest_manual_recover() {
+        check_gemini_quota_retest(Retest::Manual).await;
+    }
+
+    #[tokio::test]
+    async fn gemini_quota_retest_background_during_cooldown() {
+        check_gemini_quota_retest(Retest::Background).await;
+    }
+
+    #[tokio::test]
+    async fn gemini_quota_retest_success_cannot_erase_concurrent_429() {
+        check_gemini_quota_retest(Retest::Concurrent429).await;
+    }
+
+    enum Retest {
+        Manual,
+        Background,
+        Concurrent429,
+    }
+
+    async fn check_gemini_quota_retest(case: Retest) {
+        use gateway_store::{SchedulerPersistenceStore, StoreDatabase};
+        use scheduler_proto::*;
+
+        struct Host;
+        #[async_trait]
+        impl HostApi for Host {
+            async fn call(&self, op: &str, _: Value) -> Result<Value, PanelError> {
+                let env = json!({
+                    "id":"gem-test", "proxy_id":"proxy-test", "auth_state":"authorized",
+                    "auth_method":"oauth", "models_discovered":true, "models":["gemini-4-neon"]
+                });
+                Ok(match op {
+                    "list" => json!({"environments":[env]}),
+                    "get" => env,
+                    _ => panic!("unexpected host call {op}"),
+                })
+            }
+        }
+
+        let Some((admin, schema, pool)) = gemini_test_db().await else {
+            return;
+        };
+        let store = SchedulerPersistenceStore::new(StoreDatabase::Postgres(pool.clone()));
+        let clock = Arc::new(scheduler_core::ManualClock::new(
+            vm2_jscompat::time::now_millis() as u64,
+        ));
+        let engine = Arc::new(SchedulerEngine::with_clock(
+            Default::default(),
+            clock.clone(),
+        ));
+        let node = json!({"node_type":"gemini_env", "node_key":"gemini_env:gem-test",
+            "node_id":"gem-test", "provider":"google", "capacity":{"max_concurrency":4}});
+        let boot = BootstrapRequest {
+            controller_epoch: "retest".into(),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: serde_json::from_value(json!({
+                "config_version":1, "nodes":[node], "gemini_turn_bindings":{"gemini_env:gem-test":{}},
+                "pools":[{"id":"google", "provider_scope":"google", "members":[node]}]
+            })).unwrap(),
+            ..Default::default()
+        };
+        engine.bootstrap(boot.clone());
+        let request = |id: &str| AcquireRequest {
+            request_id: id.into(),
+            session_id: id.into(),
+            origin_pool_id: "google".into(),
+            api_key_scope: ApiKeyScope {
+                api_key_id: "test".into(),
+                allowed_pool_ids: vec!["google".into()],
+                ..Default::default()
+            },
+            model: "gemini-2.5-pro".into(),
+            model_family: ModelFamily::Gemini,
+            protocol: "gemini".into(),
+            quota_group: Some("gemini".into()),
+            no_queue: true,
+            ..Default::default()
+        };
+        let view = Arc::new(DispatchSchedulerView {
+            engine: engine.clone(),
+            on_resync: Arc::new(|_| {}),
+            routing: Arc::new(|| json!({})),
+        });
+        view.model_result("gem-test", "gemini-2.5-pro", &json!({"http_status":200}));
+        clock.advance_ms(1);
+        let background = matches!(case, Retest::Background);
+        let mut initial = request("first");
+        if background {
+            initial.model = "gemini-4-neon".into();
+        }
+        let first = engine.acquire(initial).await.unwrap();
+        let concurrent = if matches!(case, Retest::Concurrent429) {
+            Some(
+                engine
+                    .acquire(request("concurrent"))
+                    .await
+                    .unwrap()
+                    .lease_id,
+            )
+        } else {
+            None
+        };
+        let quota = |lease_id| ReleaseRequest {
+            lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(429),
+            error_class: Some(ErrorClass::QuotaExhausted),
+            retry_after_sec: Some(200_000),
+            ..Default::default()
+        };
+        assert!(engine.release(quota(first.lease_id)).ok);
+        assert!(engine.acquire(request("blocked")).await.is_err());
+        let persist = || async {
+            let batch = engine.drain_persistence(DrainRequest::default()).unwrap();
+            store.persist_drain_batch(&batch).await.unwrap();
+            engine
+                .drain_persistence(DrainRequest {
+                    ack_batch_id: batch.batch_id,
+                    ack_only: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        };
+        persist().await;
+        let penalties = store
+            .load_active_node_penalties(engine.now_ms())
+            .await
+            .unwrap();
+        assert_eq!(penalties.len(), 1);
+        assert_eq!(penalties[0].model_scope, "group:gemini");
+        assert_eq!(penalties[0].reason, "quota_exhausted");
+
+        let mut deps = GeminiPanelDeps::new(Arc::new(Host), Arc::new(StubMaintenance));
+        let proxy = make_proxy_row(
+            "proxy-test",
+            "http",
+            "proxy.invalid",
+            8080.,
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            &[],
+        );
+        deps.proxy_pool = Some(Arc::new(ServiceProxyView::new(
+            make_proxy_service(vec![proxy]).0,
+        )));
+        deps.scheduler = view.clone();
+        let loopback = Arc::new(InProcessGeminiLoopback::default());
+        let during_test = engine.clone();
+        let router = axum::Router::new().route("/v1beta/models/gemini-4-neon:streamGenerateContent",
+            axum::routing::post(move || async move {
+                if let Some(lease) = concurrent {
+                    assert!(during_test.release(quota(lease)).ok);
+                }
+                ([("content-type", "text/event-stream")], "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"OK\"}]},\"finishReason\":\"STOP\"}]}\n\n")
+            }));
+        loopback.bind(
+            router,
+            Arc::new(vm2_catalog::Live::new(
+                vm2_catalog::gemini_policy::policy::ModelPolicy::seed(),
+            )),
+        );
+        deps.loopback = loopback_target("localhost", 8080, Some("test"));
+        deps.loopback_post = Some(loopback.clone());
+        deps.test_chat_models = Some(Arc::new(PolicyTestChatModels {
+            policy: Arc::new(move || loopback.policy()),
+        }));
+        let panel = Arc::new(GeminiPanel::new(deps));
+        if background {
+            vm2_gemini_admin::background::Background { panel }
+                .check_models()
+                .await
+                .unwrap();
+        } else {
+            let path = "/api/panel/gemini/environments/gem-test/recover";
+            let (status, body) = resp_json(
+                vm2_gemini_admin::axum_routes::dispatch_buffered(
+                    &panel,
+                    &panel_meta("POST", path),
+                    Some(&admin_auth()),
+                    "POST",
+                    path,
+                    b"{}".to_vec(),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["data"]["result"]["state"], "completed", "{body}");
+        }
+        let resumed = engine.acquire(request("resumed")).await;
+        persist().await;
+        let rows: i64 = pool
+            .get()
+            .await
+            .unwrap()
+            .query_one("SELECT count(*) FROM scheduler_node_penalties", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let restarted = SchedulerEngine::new(Default::default());
+        restarted.bootstrap(BootstrapRequest {
+            active_penalties: store
+                .load_active_node_penalties(engine.now_ms())
+                .await
+                .unwrap(),
+            credential_health_states: store
+                .load_credential_health_states(engine.now_ms())
+                .await
+                .unwrap(),
+            ..boot
+        });
+        let after_restart = restarted.acquire(request("restart")).await;
+        admin
+            .get()
+            .await
+            .unwrap()
+            .batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .await
+            .unwrap();
+        if matches!(case, Retest::Concurrent429) {
+            assert_eq!((resumed.is_err(), rows), (true, 1));
+            assert_eq!(
+                view.recheck_model("gem-test").as_deref(),
+                Some("gemini-2.5-pro")
+            );
+            return;
+        }
+        let live = view.environment_restriction("gem-test");
+        let last = &live["liveNode"]["health_verdict"]["gemini"]["last_test"];
+        assert_eq!(last["model"], "gemini-4-neon", "{live}");
+        assert_eq!(last["http_status"], 200);
+        assert_eq!(
+            (resumed.is_ok(), rows, after_restart.is_ok()),
+            (true, 0, true)
+        );
+        assert_eq!(
+            resumed.unwrap().selected_node.node_key,
+            first.selected_node.node_key
+        );
     }
 
     #[tokio::test]
