@@ -207,7 +207,7 @@ impl SchedulerEngine {
             rt.inner.lock().pending_gemini_test = Some(Box::new(PendingGeminiTest {
                 model: model.into(),
                 group_scope: group.and_then(format_quota_group_scope),
-                superseded: false,
+                concurrent_quota_until_ms: None,
             }));
         }
     }
@@ -300,44 +300,37 @@ impl SchedulerEngine {
         changed && retry.is_none()
     }
 
-    pub fn observe_health(&self, req: HealthObserveRequest) -> HealthObserveResponse {
+    pub fn observe_health(&self, mut req: HealthObserveRequest) -> HealthObserveResponse {
         let guard = self.health_tracker.lock_codex(&req.node_key);
         let host = self.uses_gemini_model_test(&req.node_key);
         let model_test = host && req.source == "model_test";
         let now = self.now_ms();
         let reject_test = model_test
             && self.nodes.get(&req.node_key).is_some_and(|rt| {
-                let st = rt.inner.lock();
+                let mut st = rt.inner.lock();
                 let last = st.gemini_health.as_ref().and_then(|h| h.last_test.as_ref());
                 if let (Some(at), Some(last)) = (req.observed_at_ms, last)
                     && at < last.observed_at_ms
                 {
                     return true;
                 }
-                if req.http_status != Some(200) {
-                    return false;
-                }
-                if st
+                let model = req.raw_json.as_ref().and_then(|raw| raw["model"].as_str());
+                let Some(until) = st
                     .pending_gemini_test
                     .as_ref()
-                    .is_some_and(|test| test.superseded)
-                {
+                    .filter(|test| Some(test.model.as_str()) == model)
+                    .and_then(|test| test.concurrent_quota_until_ms)
+                else {
+                    return false;
+                };
+                if req.http_status == Some(200) {
+                    st.pending_gemini_test = None;
                     return true;
                 }
-                let verification = matches!(
-                    st.gemini_health.as_ref().and_then(|h| h.reason.as_deref()),
-                    Some(
-                        "VALIDATION_REQUIRED"
-                            | "verification_required"
-                            | "gemini_account_verification_required"
-                    )
-                );
-                (verification || st.gemini_needs_user_action())
-                    && st
-                        .model_cooldowns
-                        .values()
-                        .chain(st.model_group_cooldowns.values())
-                        .any(|entry| entry.until_ms > now && is_gemini_quota_cooldown(entry))
+                if req.http_status == Some(429) {
+                    req.retry_at_ms = req.retry_at_ms.max(Some(until));
+                }
+                false
             });
         if reject_test || !self.health_tracker.accepts(&req.node_key, &req.codex_grant) {
             return HealthObserveResponse {

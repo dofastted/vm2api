@@ -318,7 +318,7 @@ pub struct CodexPanelSample {
 pub(crate) struct PendingGeminiTest {
     pub model: CompactString,
     pub group_scope: Option<CompactString>,
-    pub superseded: bool,
+    pub concurrent_quota_until_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug)]

@@ -172,6 +172,141 @@ fn gemini_quota_retest_only_reconciles_the_tested_model_and_group() {
     assert_eq!(deleted, [model, "group:gemini"]);
 }
 
+fn gemini_quota_test_requests(
+    key: &NodeKey,
+) -> (scheduler_proto::HealthObserveRequest, AcquireRequest) {
+    let success = scheduler_proto::HealthObserveRequest {
+        node_key: key.clone(),
+        source: "model_test".into(),
+        http_status: Some(200),
+        raw_json: Some(serde_json::json!({"model":"gemini-4-neon"})),
+        quota_scope_kind: Some("quota_group".into()),
+        quota_scope_id: Some("gemini".into()),
+        ..Default::default()
+    };
+    let mut req = minimal_acquire_req("google", "gemini-4-neon");
+    req.protocol = "gemini".into();
+    req.model_family = ModelFamily::Gemini;
+    req.quota_group = Some("gemini".into());
+    (success, req)
+}
+
+#[tokio::test]
+async fn gemini_quota_retest_recovers_upstream_validation_without_clearing_image() {
+    let (engine, clock, key) = gemini_test_engine();
+    let (success, mut req) = gemini_quota_test_requests(&key);
+    engine.observe_health(success.clone());
+    let image = "gemini-nano-banana-3";
+    for (model, signature) in [
+        (image, Some("gemini_model_quota_exhausted")),
+        ("gemini-2.5-pro", None),
+    ] {
+        let lease = engine
+            .acquire(AcquireRequest {
+                model: model.into(),
+                request_id: model.into(),
+                ..req.clone()
+            })
+            .await
+            .unwrap();
+        engine.release(ReleaseRequest {
+            lease_id: lease.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(429),
+            error_class: Some(scheduler_proto::ErrorClass::QuotaExhausted),
+            error_signature: signature.map(str::to_owned),
+            retry_after_sec: Some(200_000),
+            ..Default::default()
+        });
+    }
+    let until = engine.now_ms() + 200_000_000;
+    assert_eq!(engine.model_cooldown_until_ms(&key, image), until);
+    assert_eq!(engine.model_cooldown_until_ms(&key, "group:gemini"), until);
+    clock.advance_ms(1);
+    let response = engine.observe_health(scheduler_proto::HealthObserveRequest {
+        http_status: Some(403),
+        upstream_reason: Some("VALIDATION_REQUIRED".into()),
+        error_code: Some("gemini_account_verification_required".into()),
+        ..success.clone()
+    });
+    assert!(response.accepted > 0);
+    assert_eq!(
+        engine.live_snapshot().nodes[0]
+            .unschedulable_reason
+            .as_deref(),
+        Some("VALIDATION_REQUIRED")
+    );
+    clock.advance_ms(1);
+    engine.begin_gemini_model_test(&key, &req.model, Some("gemini"));
+    assert!(engine.observe_health(success).ok);
+    assert!(engine.live_snapshot().nodes[0].schedulable);
+    assert_eq!(engine.model_cooldown_until_ms(&key, image), until);
+    assert_eq!(engine.model_cooldown_until_ms(&key, "group:gemini"), 0);
+    req.request_id = "recovered".into();
+    assert_eq!(
+        engine.acquire(req).await.unwrap().selected_node.node_key,
+        key
+    );
+}
+
+#[tokio::test]
+async fn gemini_quota_retest_concurrent_429_fences_only_the_inflight_result() {
+    check_gemini_concurrent_quota(200, None).await;
+}
+
+#[tokio::test]
+async fn gemini_quota_retest_concurrent_429_cannot_shorten_new_limit() {
+    for retry in [90_000, 7_200_000] {
+        check_gemini_concurrent_quota(429, Some(retry)).await;
+    }
+}
+
+async fn check_gemini_concurrent_quota(status: u16, retry: Option<u64>) {
+    let (engine, clock, key) = gemini_test_engine();
+    let (success, req) = gemini_quota_test_requests(&key);
+    engine.observe_health(success.clone());
+    let first = engine.acquire(req.clone()).await.unwrap();
+    engine.begin_gemini_model_test(&key, &req.model, Some("gemini"));
+    engine.release(ReleaseRequest {
+        lease_id: first.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(scheduler_proto::ErrorClass::QuotaExhausted),
+        retry_after_sec: Some(3600),
+        ..Default::default()
+    });
+    let expected = clock.current_ms() + 3_600_000;
+    clock.advance_ms(1);
+    let response = engine.observe_health(scheduler_proto::HealthObserveRequest {
+        http_status: Some(status),
+        retry_at_ms: retry.map(|ms| clock.current_ms() + ms),
+        ..success.clone()
+    });
+    let expected = expected.max(retry.map_or(0, |ms| clock.current_ms() + ms));
+    assert_eq!(
+        engine.model_cooldown_until_ms(&key, "group:gemini"),
+        expected
+    );
+    let batch = engine.drain_persistence(DrainRequest::default()).unwrap();
+    assert_eq!(batch.penalty_upserts[0].cooldown_until_ms, expected);
+    assert!(batch.penalty_deletes.is_empty());
+    if status == 200 {
+        assert!(!response.ok);
+        assert!(engine.gemini_recheck_model(&key).is_some());
+    } else {
+        assert_eq!(
+            engine.live_snapshot().nodes[0]
+                .health_verdict
+                .as_ref()
+                .unwrap()["gemini"]["next_probe_at_ms"],
+            expected
+        );
+    }
+    clock.advance_ms(1);
+    assert!(engine.observe_health(success).ok);
+    assert_eq!(engine.model_cooldown_until_ms(&key, "group:gemini"), 0);
+}
+
 #[tokio::test]
 async fn gemini_quota_retest_preserves_operator_and_credential_blocks() {
     for reason in [
@@ -179,23 +314,10 @@ async fn gemini_quota_retest_preserves_operator_and_credential_blocks() {
         "verification_required",
         "account_banned",
         "invalid_grant",
-        "VALIDATION_REQUIRED",
     ] {
         let (engine, clock, key) = gemini_test_engine();
-        let success = scheduler_proto::HealthObserveRequest {
-            node_key: key.clone(),
-            source: "model_test".into(),
-            http_status: Some(200),
-            raw_json: Some(serde_json::json!({"model":"gemini-4-neon"})),
-            quota_scope_kind: Some("quota_group".into()),
-            quota_scope_id: Some("gemini".into()),
-            ..Default::default()
-        };
+        let (success, mut req) = gemini_quota_test_requests(&key);
         engine.observe_health(success.clone());
-        let mut req = minimal_acquire_req("google", "gemini-4-neon");
-        req.protocol = "gemini".into();
-        req.model_family = ModelFamily::Gemini;
-        req.quota_group = Some("gemini".into());
         let first = engine.acquire(req.clone()).await.unwrap();
         engine.release(ReleaseRequest {
             lease_id: first.lease_id,
@@ -207,15 +329,6 @@ async fn gemini_quota_retest_preserves_operator_and_credential_blocks() {
         });
         clock.advance_ms(1);
         match reason {
-            "VALIDATION_REQUIRED" => {
-                let response = engine.observe_health(scheduler_proto::HealthObserveRequest {
-                    http_status: Some(403),
-                    upstream_reason: Some(reason.into()),
-                    error_code: Some("gemini_account_verification_required".into()),
-                    ..success.clone()
-                });
-                assert!(response.accepted > 0);
-            }
             "invalid_grant" => {
                 engine.observe_health(scheduler_proto::HealthObserveRequest {
                     node_key: key.clone(),
@@ -252,7 +365,7 @@ async fn gemini_quota_retest_preserves_operator_and_credential_blocks() {
             "{reason}"
         );
         clock.advance_ms(1);
-        engine.observe_health(success);
+        engine.observe_health(success.clone());
         let after = engine.live_snapshot().nodes.remove(0);
         assert_eq!(
             before.unschedulable_reason, after.unschedulable_reason,
@@ -263,6 +376,11 @@ async fn gemini_quota_retest_preserves_operator_and_credential_blocks() {
             "{reason}"
         );
         req.request_id = "after".into();
+        assert!(engine.acquire(req.clone()).await.is_err(), "{reason}");
+        assert!(engine.model_cooldown_until_ms(&key, "group:gemini") > engine.now_ms());
+        clock.advance_ms(3_600_000);
+        engine.observe_health(success);
+        req.request_id = "expired".into();
         assert!(engine.acquire(req).await.is_err(), "{reason}");
     }
 }
