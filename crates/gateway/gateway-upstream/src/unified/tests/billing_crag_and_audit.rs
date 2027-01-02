@@ -5634,6 +5634,163 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
     srv_handle.abort();
 }
 
+#[tokio::test]
+async fn zero_usage_request_quota_requires_success() {
+    let store = Arc::new(CaptureBillingAuthStore::new());
+    let auth: Arc<dyn gateway_store::AuthStore> = store.clone();
+    let sink = Arc::new(CaptureLogSink::new());
+    let logs: Arc<dyn LogSink> = sink.clone();
+    let catalog = Arc::new(PriceCatalog::new());
+    let ctx = UnifiedRequestContext {
+        request_id: "stream-zero".into(),
+        endpoint_kind: InboundEndpointKind::AnthropicMessages,
+        method: "POST".to_owned(),
+        path: "/v1/messages".to_owned(),
+        headers: HeaderMap::new(),
+        raw_body: Bytes::new(),
+        api_key: ApiKeyAuthRecord {
+            id: "key-zero".into(),
+            quota_requests: 1,
+            rate_multiplier: 1.0,
+            ..Default::default()
+        },
+        client_ip: None,
+        device_id: None,
+    };
+    for (state, error, expected) in [
+        ("", None, 1),
+        ("verified", None, 1),
+        ("incomplete", Some("stream_timeout"), 0),
+        ("incomplete", None, 0),
+        ("verified", Some("upstream_stream_error"), 0),
+    ] {
+        record_usage_and_billing_standalone(
+            None,
+            &auth,
+            &logs,
+            &catalog,
+            None,
+            &ctx,
+            None,
+            "claude-sonnet-4-6",
+            "claude-sonnet-4-6",
+            "vm-zero",
+            "account-zero",
+            TargetChannel::CcNativeCrag,
+            &FlatUsage::default(),
+            &ExtraBillingUsage::default(),
+            true,
+            None,
+            false,
+            None,
+            150,
+            None,
+            UnifiedUsageLogMeta {
+                final_state: state,
+                error_code: error.map(str::to_owned),
+                ..Default::default()
+            },
+        )
+        .await;
+        let rows = sink.take_usage_rows();
+        let deltas = store.take_deltas();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].error_code.as_deref(), error);
+        eprintln!(
+            "state={state:?} error={error:?} deltas={} cost={:?}",
+            deltas.len(),
+            rows[0].actual_cost
+        );
+        assert_eq!(deltas.len(), expected);
+        for delta in deltas {
+            assert_eq!(delta.requests, 1);
+            assert_eq!(delta.cost_usd, 0.0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn follow_client_fast_alias_bills_the_outbound_codex_tier() {
+    let store = Arc::new(CaptureBillingAuthStore::new());
+    let auth: Arc<dyn gateway_store::AuthStore> = store.clone();
+    let sink = Arc::new(CaptureLogSink::new());
+    let logs: Arc<dyn LogSink> = sink.clone();
+    let catalog = Arc::new(PriceCatalog::new());
+    let ctx = UnifiedRequestContext {
+        request_id: "codex-tier".into(),
+        endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+        method: "POST".to_owned(),
+        path: "/v1/responses".to_owned(),
+        headers: HeaderMap::new(),
+        raw_body: Bytes::from_static(br#"{"model":"gpt-5.4-fast","input":"hello"}"#),
+        api_key: ApiKeyAuthRecord {
+            id: "codex-tier-key".into(),
+            rate_multiplier: 1.0,
+            ..Default::default()
+        },
+        client_ip: None,
+        device_id: None,
+    };
+    let parsed = parse_inbound_normalized(&ctx.endpoint_kind, &ctx.raw_body, &ctx.headers).unwrap();
+    let draft = AttemptDraft::from_shared(Arc::new(parsed));
+    let mut slot = SlotContext::new(TargetChannel::CodexOAuth, "codex-tier");
+    for (mapped, outbound, observed, expected, cost) in [
+        (None, Some("priority"), Some("default"), "fast", 0.8),
+        (Some("gpt-5.4"), None, Some("default"), "standard", 0.4),
+        (Some("gpt-5.4"), None, None, "standard", 0.4),
+    ] {
+        slot.model_override = mapped.map(str::to_owned);
+        let payload = CodexOAuthBuilder::new()
+            .fill_payload(&draft, &slot)
+            .unwrap();
+        assert_eq!(payload.model, "gpt-5.4");
+        assert_eq!(payload.service_tier.as_deref(), outbound);
+        record_usage_and_billing_standalone(
+            None,
+            &auth,
+            &logs,
+            &catalog,
+            None,
+            &ctx,
+            None,
+            "gpt-5.4-fast",
+            &payload.model,
+            "vm-tier",
+            "account-tier",
+            TargetChannel::CodexOAuth,
+            &FlatUsage {
+                input_tokens: Some(100_000),
+                output_tokens: Some(10_000),
+                ..Default::default()
+            },
+            &ExtraBillingUsage::default(),
+            true,
+            None,
+            false,
+            None,
+            150,
+            None,
+            UnifiedUsageLogMeta {
+                upstream_service_tier: observed.map(str::to_owned),
+                service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                outbound_service_tier: payload.service_tier,
+                ..Default::default()
+            },
+        )
+        .await;
+        let rows = sink.take_usage_rows();
+        let deltas = store.take_deltas();
+        assert_eq!((rows.len(), deltas.len()), (1, 1));
+        eprintln!(
+            "outbound={outbound:?} tier={:?} cost={}",
+            rows[0].service_tier, deltas[0].cost_usd
+        );
+        assert_eq!(rows[0].service_tier.as_deref(), Some(expected));
+        assert_eq!(rows[0].actual_cost, Some(cost));
+        assert_eq!(deltas[0].cost_usd, cost);
+    }
+}
+
 pub(super) async fn codex_billing_canonicalizes_openai_usage_account_and_fast_alias_priority() {
     let auth_store = Arc::new(CaptureBillingAuthStore::new());
     let auth_store_dyn: Arc<dyn gateway_store::AuthStore> = auth_store.clone();
@@ -5689,7 +5846,10 @@ pub(super) async fn codex_billing_canonicalizes_openai_usage_account_and_fast_al
             inbound_tier,
             420,
             None,
-            UnifiedUsageLogMeta::default(),
+            UnifiedUsageLogMeta {
+                outbound_service_tier: Some("priority".to_owned()),
+                ..Default::default()
+            },
         )
         .await;
     }
@@ -5752,7 +5912,7 @@ pub(super) async fn codex_billing_canonicalizes_openai_usage_account_and_fast_al
         service_tier: None,
         upstream_service_tier: None,
         service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
-        outbound_service_tier: None,
+        outbound_service_tier: Some("priority"),
         service_tier_trace: None,
     };
     let _ = enqueue_client_cancelled_usage_log(

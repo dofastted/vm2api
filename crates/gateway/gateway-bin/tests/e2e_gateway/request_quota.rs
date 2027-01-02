@@ -206,6 +206,80 @@ fn request(client: &reqwest::Client, url: &str, id: &str) -> reqwest::RequestBui
 }
 
 #[tokio::test]
+async fn committed_stream_without_usage_refunds_on_timeout() {
+    let Some(pg) = TestPg::open_own_database("stream_no_usage").await else {
+        return;
+    };
+    let upstream = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                concat!(
+                    "event: message_start\n",
+                    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_zero\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n",
+                    "event: error\n",
+                    "data: {\"type\":\"error\",\"error\":{\"type\":\"timeout_error\",\"message\":\"Request timed out\"}}\n\n"
+                ),
+            )
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    seed_e2e_pg(
+        &pg.pool,
+        KEY,
+        &format!("http://{}", listener.local_addr().unwrap()),
+    )
+    .await;
+    let up = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute("UPDATE api_keys SET quota_requests=1 WHERE id='ak_e2e_1'")
+        .await
+        .unwrap();
+    let dir = TempDir::new("stream-no-usage");
+    let (mut child, url) = launch(&pg, &dir).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let resp = request(&client, &url, "timeout").send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("message_start") && body.contains("error"),
+        "{body}"
+    );
+    let ledger = timeout(Duration::from_secs(5), async {
+        loop {
+            let row = db.query_one(
+                "SELECT quota_requests_used, quota_used, (SELECT count(*) FROM request_quota_holds),
+                    (SELECT count(*) FROM usage_logs),
+                    (SELECT count(*) FROM usage_logs WHERE final_state='incomplete'
+                       AND error_code='stream_timeout' AND input_tokens=0 AND output_tokens=0)
+                 FROM api_keys WHERE id='ak_e2e_1'", &[],
+            ).await.unwrap();
+            let holds: i64 = row.get(2);
+            let logs: i64 = row.get(3);
+            if holds == 0 && logs > 0 {
+                break (
+                    row.get::<_, i64>(0),
+                    row.get::<_, f64>(1),
+                    holds,
+                    logs,
+                    row.get::<_, i64>(4),
+                );
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("settlement and audit log");
+    child.kill().await.unwrap();
+    up.abort();
+    drop(db);
+    pg.cleanup().await;
+    eprintln!("PG (used, cost, holds, logs, incomplete)={ledger:?}");
+    assert_eq!(ledger, (0, 0.0, 0, 1, 1));
+}
+
+#[tokio::test]
 async fn failed_admission_never_dispatches_and_unbilled_failure_releases() {
     let Some(pg) = TestPg::open_own_database("stream_refund").await else {
         return;

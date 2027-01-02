@@ -378,7 +378,9 @@ pub(super) fn resolve_effective_billing_service_tier<'a>(
     if matches!(
         target_channel,
         TargetChannel::CodexOAuth | TargetChannel::Siwc
-    ) && (gateway_platform::codex_oauth::resolve_codex_fast_alias(req_model)
+    ) && outbound_norm.is_some_and(|tier| {
+        tier.eq_ignore_ascii_case("priority") || tier.eq_ignore_ascii_case("fast")
+    }) && (gateway_platform::codex_oauth::resolve_codex_fast_alias(req_model)
         .1
         .is_some()
         || gateway_platform::codex_oauth::resolve_codex_fast_alias(up_model)
@@ -753,8 +755,9 @@ pub(super) async fn record_usage_and_billing_impl(
     let billing_pending = if cost.actual_cost > 0.0
         || in_tok > 0
         || out_tok > 0
-        || ctx.api_key.effective_quota_requests() > 0
-        || auth_store.has_request_reservation()
+        || (matches!(meta.final_state, "" | "verified")
+            && meta.error_code.is_none()
+            && (ctx.api_key.effective_quota_requests() > 0 || auth_store.has_request_reservation()))
     {
         let force_sync =
             should_force_sync_flush_for_request(&ctx.api_key, cost.actual_cost, 1, now_ms);
