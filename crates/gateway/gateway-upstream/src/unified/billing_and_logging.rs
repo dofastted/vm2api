@@ -1041,6 +1041,7 @@ pub(super) async fn record_usage_and_billing_impl(
 }
 
 pub(super) struct PreCommitRawSseCancelCtx<'a> {
+    pub(super) inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
     pub(super) auth_store: &'a Arc<dyn gateway_store::AuthStore>,
     pub(super) ctx: &'a UnifiedRequestContext,
     pub(super) parsed_inbound: &'a ParsedInbound,
@@ -1121,10 +1122,14 @@ impl FailoverRunner {
                 service_tier_trace: cancel.service_tier_trace,
             }),
         ) {
-            let _ = cancel
-                .auth_store
-                .record_billing_delta_with_stage(delta, staged)
-                .await;
+            let store = Arc::clone(cancel.auth_store);
+            let flush = tokio::spawn(async move {
+                let _inflight = cancel.inflight_token;
+                store.record_billing_delta_with_stage(delta, staged).await
+            });
+            if !matches!(flush.await, Ok(Ok(()))) {
+                tracing::warn!(request_id = %cancel.ctx.request_id, "raw SSE cancellation billing flush failed");
+            }
         }
     }
 

@@ -2,7 +2,10 @@ use super::js::{
     Obj, at, coalesce, date_parse, iso, num, number, or, or_null, path, string, string_or_empty,
     trim, truthy,
 };
-use super::quota::{is_pro_rate_limit_tier, manual_schedule_level_of, vm_quota_override_of};
+use super::quota::{
+    codex_manual_schedule_level_of, is_pro_rate_limit_tier, manual_schedule_level_of,
+    vm_quota_override_of,
+};
 use serde_json::{Map, Value, json};
 
 pub fn has_access_presence(c: Option<&Value>) -> bool {
@@ -1285,10 +1288,13 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
         .set("weight", effective_slot_weight(policy))
         .set(
             "schedule_level_manual",
-            manual_schedule_level_of(Some(vm))
-                .filter(|_| !is_codex)
-                .map(num)
-                .unwrap_or(Value::Null),
+            if is_codex {
+                codex_manual_schedule_level_of(Some(vm))
+            } else {
+                manual_schedule_level_of(Some(vm))
+            }
+            .map(num)
+            .unwrap_or(Value::Null),
         )
         .set("active_hours", active_hours_of(vm))
         .set("timezone", or_null(&[vm.get("timezone")]))

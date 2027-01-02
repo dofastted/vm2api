@@ -334,6 +334,19 @@ test('unavailable inventory is not reported as a full pool alongside another ful
   expect(html).toContain('名额未知')
 })
 
+test('unnamed Gemini proxies show the endpoint first and keep the id on the second line', () => {
+  const proxy = {
+    ...row('px-unnamed'),
+    label: '',
+    host: '203.0.113.47',
+    port: 1080,
+    geo: { ip: '203.0.113.50' },
+  }
+  const html = renderCreateForm(client([proxy], []))
+  const item = option(html, '203.0.113.47:1080', false)
+  expect(item).toContain('>px-unnamed</span>')
+})
+
 test('Gemini shows unavailable reasons without exposing local or foreign exits', () => {
   const dual = {
     ...row('dual'),

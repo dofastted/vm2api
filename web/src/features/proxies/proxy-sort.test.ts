@@ -13,6 +13,7 @@ import {
   proxyIsLocal,
   proxyLabel,
   proxyMatchesQuery,
+  proxySearchEndpoint,
   sortedProxies,
 } from './proxy-sort'
 
@@ -92,6 +93,112 @@ describe('proxy picker', () => {
     ).toEqual(['two'])
     expect(matchingProxies(list, 'east 1081')).toHaveLength(0)
     expect(matchingProxies(list, 'full')[0].reason).toBe('名额已满')
+  })
+
+  const endpoint = '203.0.113.47:1080'
+  const target = {
+    id: 'px-shared',
+    host: '203.0.113.47',
+    port: 1080,
+    label: '  ',
+    status: 'ok',
+    bound_vm_ids: ['claude-slot'],
+  }
+  const pool = vmProxySelection(
+    [
+      target,
+      { ...target, id: 'px-longer', port: 10808 },
+      {
+        ...target,
+        id: 'px-label',
+        label: endpoint,
+        host: '203.0.113.48',
+        geo: { ip: target.host },
+      },
+      { ...target, id: 'px-v6', host: '2001:0db8:0::47' },
+      {
+        ...target,
+        id: 'px-http',
+        host: 'relay.example.org',
+        port: 80,
+        enabled: false,
+      },
+    ],
+    8,
+    { platform: 'codex' }
+  )
+  const entries = orderedProxies(pool.choices)
+  const ids = (text: string, source: 'typed' | 'paste' = 'typed') =>
+    matchingProxies(entries, text, source).map((p) => p.id)
+  const fields = ['sample', 'example'].join(':')
+
+  it.each(['socks5', 'socks5h', 'http'])(
+    'uses only the exact endpoint from a pasted %s URL',
+    (scheme) => {
+      expect(ids(`${scheme}://${endpoint}`, 'paste')).toEqual([target.id])
+      expect(ids(`${scheme}://${fields}@${endpoint}`, 'paste')).toEqual([
+        target.id,
+      ])
+      expect(proxySearchEndpoint(`${scheme}://${fields}@${endpoint}`)).toBe(
+        endpoint
+      )
+      expect(
+        ids(` ${scheme.toUpperCase()}://${fields}%40x@${endpoint}/ `, 'paste')
+      ).toEqual([target.id])
+    }
+  )
+
+  it('keeps the host visible before the first port digit of a typed URL', () => {
+    expect(ids(`socks5://${fields}@203.0.113.47:`)).toContain(target.id)
+    expect(ids('http://[2001:db8::47]:')).toEqual(['px-v6'])
+  })
+
+  it('keeps typed port prefixes on the same host and ranks an exact match first', () => {
+    for (const prefix of ['', 'socks5://', `socks5h://${fields}@`, 'http://']) {
+      for (const port of ['1', '10', '108']) {
+        expect(ids(`${prefix}203.0.113.47:${port}`)).toEqual([
+          'px-longer',
+          target.id,
+        ])
+      }
+      expect(ids(`${prefix}${endpoint}`)).toEqual([target.id, 'px-longer'])
+      expect(ids(`${prefix}203.0.113.47:1081`)).toEqual([])
+    }
+  })
+
+  it('never expands a pasted port to a longer port, label or exit IP', () => {
+    expect(ids(`${endpoint}:${fields}`, 'paste')).toEqual([target.id])
+    expect(proxySearchEndpoint(`${endpoint}:${fields}`)).toBe(endpoint)
+    expect(
+      ids(`${endpoint}:${fields}@other.example.org:8080`, 'paste')
+    ).toEqual([target.id])
+    expect(ids(endpoint, 'paste')).toEqual([target.id])
+    expect(ids('203.0.113.47:108', 'paste')).toEqual([])
+    expect(ids(`socks5://${fields}@203.0.113.47:108`, 'paste')).toEqual([])
+    expect(ids('203.0.113.99:1080', 'paste')).toEqual([])
+    expect(
+      matchingProxies(entries, 'http://RELAY.example.org:80/')[0]?.reason
+    ).toBe('已停用')
+  })
+
+  it('matches canonical bracketed IPv6 endpoints in URLs and import lines', () => {
+    const v6 = '[2001:db8::47]:1080'
+    expect(ids(v6)).toEqual(['px-v6'])
+    expect(ids(`socks5h://${fields}@${v6}`)).toEqual(['px-v6'])
+    expect(ids(`${v6}:${fields}`)).toEqual(['px-v6'])
+    expect(ids('[2001:db8::47]:108', 'paste')).toEqual([])
+    expect(ids('[2001:db8::47]:108')).toEqual(['px-v6'])
+    expect(ids(`socks5://${fields}@[2001:db8::47]:1`)).toEqual(['px-v6'])
+  })
+
+  it('leads with the unnamed address and keeps its searchable id and shared seats', () => {
+    const [entry] = matchingProxies(entries, 'px-shared 1080')
+    expect(entry).toMatchObject({
+      name: endpoint,
+      remaining: 7,
+      reason: undefined,
+    })
+    expect(resolveAccountProxy(entry.id, pool.options)).toBe(target.id)
   })
 })
 

@@ -657,7 +657,7 @@ impl SchedulerEngine {
             .unwrap_or(node.sub_weight)
             .clamp(1, 1000);
 
-        let (lease_id, daily_check_info, root_online) = {
+        let (lease_id, daily_check_info, root_online, credential_epoch) = {
             let mut st = rt.inner.lock();
             let overflow = overflow.min(st.usable_overflow_at(node, now));
             // Read before this lease marks the root online itself.
@@ -937,6 +937,7 @@ impl SchedulerEngine {
                 lease_id,
                 (daily_limit, node_daily_used, daily_image_limit),
                 root_online,
+                st.credential_epoch,
             )
         }; // `NodeMutable` lock released!
 
@@ -1104,6 +1105,7 @@ impl SchedulerEngine {
             daily_image_account_key: reserved_daily_image_account,
             account_key: reserved_account_key,
             reserved_at_ms: now,
+            credential_epoch,
         })
     }
 

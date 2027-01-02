@@ -153,6 +153,19 @@ async fn balanced_five_accounts_respect_weights_and_sticky_sessions() {
 #[tokio::test]
 async fn balanced_five_codex_accounts_keep_weekly_priority_until_capacity() {
     let engine = five_accounts(ModelFamily::Openai, false, [10; 5]);
+    let mut cfg = engine.config_snapshot().raw.clone();
+    cfg.config_version += 1;
+    for node in &mut cfg.nodes {
+        node.weight_tier_mode = WeightTierMode::Auto7dReset;
+    }
+    assert!(
+        engine
+            .sync_config(ConfigSyncRequest {
+                config_version: cfg.config_version,
+                config_snapshot: cfg,
+            })
+            .ok
+    );
     let now = engine.now_ms();
     engine.update_telemetry(TelemetryBatchRequest {
         nodes: engine

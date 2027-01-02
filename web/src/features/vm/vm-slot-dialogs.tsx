@@ -22,7 +22,7 @@ import {
   type VmDeleteResult,
 } from '@/features/vm/delete-vm'
 import { vmsListQueryOptions } from '@/features/vm/queries'
-import { resetNotice, VM_RESET_CHOICES } from './reset-start-copy'
+import { resetNotice, VM_RESET_CHOICES } from './lifecycle/start-and-reset'
 
 type SlotDialogProps = {
   target: Vm | null

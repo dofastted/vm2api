@@ -175,7 +175,7 @@ export function geminiProxySelection(
         host: host ?? undefined,
         port: port ?? undefined,
         latency_ms: latency_ms ?? undefined,
-        label: label || (geo?.ip && geo.ip !== host ? `出口 ${geo.ip}` : id),
+        label,
         geo,
         geo_v6: proxy.geo_v6,
         scheme: kind,

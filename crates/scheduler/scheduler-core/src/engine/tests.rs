@@ -3,7 +3,7 @@ mod seats;
 use compact_str::CompactString;
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, BackendNodeConfig, BootstrapRequest, ConfigSnapshot, DrainRequest,
-    MainPoolKind, MemberRole, ModelFamily, NodeCapacityConfig, NodeKey, NodePenaltyDto,
+    ErrorClass, MainPoolKind, MemberRole, ModelFamily, NodeCapacityConfig, NodeKey, NodePenaltyDto,
     NodeTelemetryUpdate, NodeType, PoolConfig, PoolId, PoolMemberConfig, Provider, ProviderScope,
     ReleaseOutcome, ReleaseRequest, Role, ScheduleError, StickyBindingDto, StickyQuery,
     StickyScopeKind, SystemPromptMode, TelemetryBatchRequest, TelemetrySource, UnrestRequest,
@@ -53,8 +53,7 @@ fn minimal_acquire_req(pool_id: &str, model: &str) -> AcquireRequest {
     }
 }
 
-#[tokio::test]
-async fn gemini_requires_model_test_and_business_errors_do_not_replace_it() {
+fn gemini_test_engine() -> (SchedulerEngine, Arc<crate::ManualClock>, NodeKey) {
     let clock = Arc::new(crate::ManualClock::new(1_790_000_000_000));
     let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
     let key = NodeKey::from("gemini_env:g1");
@@ -72,6 +71,323 @@ async fn gemini_requires_model_test_and_business_errors_do_not_replace_it() {
         })).unwrap(),
         ..Default::default()
     });
+    (engine, clock, key)
+}
+
+#[test]
+fn gemini_quota_retest_only_reconciles_the_tested_model_and_group() {
+    use crate::node_state::ModelCooldownEntry;
+
+    let (engine, clock, key) = gemini_test_engine();
+    let model = "gemini-4-neon";
+    let image = "gemini-nano-banana-3";
+    let node = engine.nodes.get(&key).unwrap().clone();
+    let original = engine.now_ms() + 200_000_000;
+    {
+        let mut st = node.inner.lock();
+        let quota = ModelCooldownEntry {
+            until_ms: original,
+            reason: "quota_exhausted".into(),
+            ladder_step: 2,
+        };
+        for scope in [
+            model,
+            image,
+            "group:gemini",
+            "group:3p",
+            "group:gemini-argon-wtu",
+        ] {
+            st.model_cooldowns.insert(scope.into(), quota.clone());
+        }
+        for group in ["gemini", "3p"] {
+            st.model_group_cooldowns.insert(group.into(), quota.clone());
+        }
+        st.sync_fast(&node.fast);
+    }
+    let test = |status, retry| scheduler_proto::HealthObserveRequest {
+        node_key: key.clone(),
+        source: "model_test".into(),
+        raw_json: Some(serde_json::json!({"model":model})),
+        quota_scope_kind: Some("quota_group".into()),
+        quota_scope_id: Some("gemini".into()),
+        http_status: Some(status),
+        retry_at_ms: retry,
+        ..Default::default()
+    };
+    let mut stale = test(200, None);
+    stale.raw_json = Some(serde_json::json!({"model":model,"credential_generation":"old"}));
+    assert!(!engine.observe_health(stale).ok);
+    for status in [503, 429] {
+        clock.advance_ms(1);
+        engine.observe_health(test(status, None));
+        assert_eq!(
+            engine.model_cooldown_until_ms(&key, "group:gemini"),
+            original
+        );
+    }
+    for retry in [original + 10_000, original - 10_000] {
+        clock.advance_ms(1);
+        assert!(engine.observe_health(test(429, Some(retry))).ok);
+        assert_eq!(engine.model_cooldown_until_ms(&key, "group:gemini"), retry);
+        assert_eq!(
+            node.inner.lock().model_group_cooldowns["gemini"].until_ms,
+            retry
+        );
+        let batch = engine.drain_persistence(DrainRequest::default()).unwrap();
+        assert!(batch.penalty_deletes.is_empty());
+        assert!(
+            batch
+                .penalty_upserts
+                .iter()
+                .any(|p| p.model_scope == "group:gemini" && p.cooldown_until_ms == retry)
+        );
+        engine
+            .drain_persistence(DrainRequest {
+                ack_batch_id: batch.batch_id,
+                ack_only: true,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    clock.advance_ms(1);
+    assert!(engine.observe_health(test(200, None)).ok);
+    assert_eq!(
+        engine.attempt_cooldown_until(&key, model, None, Some("gemini")),
+        None
+    );
+    for scope in [image, "group:3p", "group:gemini-argon-wtu"] {
+        assert_eq!(engine.model_cooldown_until_ms(&key, scope), original);
+    }
+    assert_eq!(
+        node.inner.lock().model_group_cooldowns["3p"].until_ms,
+        original
+    );
+    let batch = engine.drain_persistence(DrainRequest::default()).unwrap();
+    let mut deleted: Vec<_> = batch
+        .penalty_deletes
+        .iter()
+        .map(|p| p.model_scope.as_str())
+        .collect();
+    deleted.sort_unstable();
+    assert_eq!(deleted, [model, "group:gemini"]);
+}
+
+fn gemini_quota_test_requests(
+    key: &NodeKey,
+) -> (scheduler_proto::HealthObserveRequest, AcquireRequest) {
+    let success = scheduler_proto::HealthObserveRequest {
+        node_key: key.clone(),
+        source: "model_test".into(),
+        http_status: Some(200),
+        raw_json: Some(serde_json::json!({"model":"gemini-4-neon"})),
+        quota_scope_kind: Some("quota_group".into()),
+        quota_scope_id: Some("gemini".into()),
+        ..Default::default()
+    };
+    let mut req = minimal_acquire_req("google", "gemini-4-neon");
+    req.protocol = "gemini".into();
+    req.model_family = ModelFamily::Gemini;
+    req.quota_group = Some("gemini".into());
+    (success, req)
+}
+
+#[tokio::test]
+async fn gemini_quota_retest_recovers_upstream_validation_without_clearing_image() {
+    let (engine, clock, key) = gemini_test_engine();
+    let (success, mut req) = gemini_quota_test_requests(&key);
+    engine.observe_health(success.clone());
+    let image = "gemini-nano-banana-3";
+    for (model, signature) in [
+        (image, Some("gemini_model_quota_exhausted")),
+        ("gemini-2.5-pro", None),
+    ] {
+        let lease = engine
+            .acquire(AcquireRequest {
+                model: model.into(),
+                request_id: model.into(),
+                ..req.clone()
+            })
+            .await
+            .unwrap();
+        engine.release(ReleaseRequest {
+            lease_id: lease.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(429),
+            error_class: Some(scheduler_proto::ErrorClass::QuotaExhausted),
+            error_signature: signature.map(str::to_owned),
+            retry_after_sec: Some(200_000),
+            ..Default::default()
+        });
+    }
+    let until = engine.now_ms() + 200_000_000;
+    assert_eq!(engine.model_cooldown_until_ms(&key, image), until);
+    assert_eq!(engine.model_cooldown_until_ms(&key, "group:gemini"), until);
+    clock.advance_ms(1);
+    let response = engine.observe_health(scheduler_proto::HealthObserveRequest {
+        http_status: Some(403),
+        upstream_reason: Some("VALIDATION_REQUIRED".into()),
+        error_code: Some("gemini_account_verification_required".into()),
+        ..success.clone()
+    });
+    assert!(response.accepted > 0);
+    assert_eq!(
+        engine.live_snapshot().nodes[0]
+            .unschedulable_reason
+            .as_deref(),
+        Some("VALIDATION_REQUIRED")
+    );
+    clock.advance_ms(1);
+    engine.begin_gemini_model_test(&key, &req.model, Some("gemini"));
+    assert!(engine.observe_health(success).ok);
+    assert!(engine.live_snapshot().nodes[0].schedulable);
+    assert_eq!(engine.model_cooldown_until_ms(&key, image), until);
+    assert_eq!(engine.model_cooldown_until_ms(&key, "group:gemini"), 0);
+    req.request_id = "recovered".into();
+    assert_eq!(
+        engine.acquire(req).await.unwrap().selected_node.node_key,
+        key
+    );
+}
+
+#[tokio::test]
+async fn gemini_quota_retest_concurrent_429_fences_only_the_inflight_result() {
+    check_gemini_concurrent_quota(200, None).await;
+}
+
+#[tokio::test]
+async fn gemini_quota_retest_concurrent_429_cannot_shorten_new_limit() {
+    for retry in [90_000, 7_200_000] {
+        check_gemini_concurrent_quota(429, Some(retry)).await;
+    }
+}
+
+async fn check_gemini_concurrent_quota(status: u16, retry: Option<u64>) {
+    let (engine, clock, key) = gemini_test_engine();
+    let (success, req) = gemini_quota_test_requests(&key);
+    engine.observe_health(success.clone());
+    let first = engine.acquire(req.clone()).await.unwrap();
+    engine.begin_gemini_model_test(&key, &req.model, Some("gemini"));
+    engine.release(ReleaseRequest {
+        lease_id: first.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(scheduler_proto::ErrorClass::QuotaExhausted),
+        retry_after_sec: Some(3600),
+        ..Default::default()
+    });
+    let expected = clock.current_ms() + 3_600_000;
+    clock.advance_ms(1);
+    let response = engine.observe_health(scheduler_proto::HealthObserveRequest {
+        http_status: Some(status),
+        retry_at_ms: retry.map(|ms| clock.current_ms() + ms),
+        ..success.clone()
+    });
+    let expected = expected.max(retry.map_or(0, |ms| clock.current_ms() + ms));
+    assert_eq!(
+        engine.model_cooldown_until_ms(&key, "group:gemini"),
+        expected
+    );
+    let batch = engine.drain_persistence(DrainRequest::default()).unwrap();
+    assert_eq!(batch.penalty_upserts[0].cooldown_until_ms, expected);
+    assert!(batch.penalty_deletes.is_empty());
+    if status == 200 {
+        assert!(!response.ok);
+        assert!(engine.gemini_recheck_model(&key).is_some());
+    } else {
+        assert_eq!(
+            engine.live_snapshot().nodes[0]
+                .health_verdict
+                .as_ref()
+                .unwrap()["gemini"]["next_probe_at_ms"],
+            expected
+        );
+    }
+    clock.advance_ms(1);
+    assert!(engine.observe_health(success).ok);
+    assert_eq!(engine.model_cooldown_until_ms(&key, "group:gemini"), 0);
+}
+
+#[tokio::test]
+async fn gemini_quota_retest_preserves_operator_and_credential_blocks() {
+    for reason in [
+        "manual_off",
+        "verification_required",
+        "account_banned",
+        "invalid_grant",
+    ] {
+        let (engine, clock, key) = gemini_test_engine();
+        let (success, mut req) = gemini_quota_test_requests(&key);
+        engine.observe_health(success.clone());
+        let first = engine.acquire(req.clone()).await.unwrap();
+        engine.release(ReleaseRequest {
+            lease_id: first.lease_id,
+            http_status: Some(429),
+            error_class: Some(scheduler_proto::ErrorClass::QuotaExhausted),
+            retry_after_sec: Some(3600),
+            outcome: ReleaseOutcome::Error,
+            ..Default::default()
+        });
+        clock.advance_ms(1);
+        match reason {
+            "invalid_grant" => {
+                engine.observe_health(scheduler_proto::HealthObserveRequest {
+                    node_key: key.clone(),
+                    source: "refresh".into(),
+                    error_code: Some(reason.into()),
+                    ..Default::default()
+                });
+            }
+            "account_banned" => {
+                let node = engine.nodes.get(&key).unwrap();
+                let mut st = node.inner.lock();
+                st.permanent_unschedulable = true;
+                st.permanent_reason = Some(reason.into());
+                st.sync_fast(&node.fast);
+            }
+            _ => {
+                engine.update_telemetry_from(
+                    TelemetrySource::ControlPlane,
+                    TelemetryBatchRequest {
+                        source: TelemetrySource::ControlPlane,
+                        nodes: vec![NodeTelemetryUpdate {
+                            node_key: key.clone(),
+                            schedulable: Some(false),
+                            unschedulable_reason: Some(Some(reason.into())),
+                            ..Default::default()
+                        }],
+                    },
+                );
+            }
+        }
+        let before = engine.live_snapshot().nodes.remove(0);
+        assert!(
+            !before.schedulable || before.permanent_unschedulable,
+            "{reason}"
+        );
+        clock.advance_ms(1);
+        engine.observe_health(success.clone());
+        let after = engine.live_snapshot().nodes.remove(0);
+        assert_eq!(
+            before.unschedulable_reason, after.unschedulable_reason,
+            "{reason}"
+        );
+        assert_eq!(
+            before.permanent_unschedulable, after.permanent_unschedulable,
+            "{reason}"
+        );
+        req.request_id = "after".into();
+        assert!(engine.acquire(req.clone()).await.is_err(), "{reason}");
+        assert!(engine.model_cooldown_until_ms(&key, "group:gemini") > engine.now_ms());
+        clock.advance_ms(3_600_000);
+        engine.observe_health(success);
+        req.request_id = "expired".into();
+        assert!(engine.acquire(req).await.is_err(), "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn gemini_requires_model_test_and_business_errors_do_not_replace_it() {
+    let (engine, _, key) = gemini_test_engine();
     let mut req = minimal_acquire_req("google", "gemini-2.5-pro");
     req.model_family = ModelFamily::Gemini;
     req.protocol = "gemini".into();
@@ -1587,5 +1903,309 @@ async fn codex_single_model_turn_rate_limit_cools_only_that_model_while_real_quo
             outcome: ReleaseOutcome::Ok,
             ..Default::default()
         });
+    }
+}
+
+fn credential_engine(
+    node: NodeType,
+    host: bool,
+) -> (
+    SchedulerEngine,
+    Arc<crate::ManualClock>,
+    AcquireRequest,
+    NodeKey,
+) {
+    let (provider, family, model, protocol) = match node {
+        NodeType::ClaudeVm => (
+            "anthropic",
+            ModelFamily::Claude,
+            "claude-sonnet-4",
+            "anthropic",
+        ),
+        NodeType::CodexVm => ("openai", ModelFamily::Openai, "gpt-5.4", "openai.responses"),
+        NodeType::GeminiEnv => ("google", ModelFamily::Gemini, "gemini-2.5-pro", "gemini"),
+        _ => unreachable!(),
+    };
+    let key = NodeKey::from(format!("{}:test", node.as_str()));
+    let clock = Arc::new(crate::ManualClock::new(1_790_000_000_000));
+    let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    let mut config: ConfigSnapshot = serde_json::from_value(serde_json::json!({
+        "config_version":1,
+        "pools":[{"id":"p", "provider_scope":provider, "main_pool":provider,
+            "members":[{"node_key":key,"node_type":node,"node_id":"test"}]}],
+        "nodes":[{"node_key":key,"node_type":node,"node_id":"test","provider":provider}]
+    }))
+    .unwrap();
+    if node == NodeType::CodexVm {
+        config.codex_grant_versions.insert(key.clone(), 1);
+    }
+    if host {
+        config
+            .gemini_turn_bindings
+            .insert(key.clone(), Default::default());
+    }
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "ep-1".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: config,
+        ..Default::default()
+    });
+    if host {
+        engine.observe_health(scheduler_proto::HealthObserveRequest {
+            node_key: key.clone(),
+            source: "model_test".into(),
+            http_status: Some(200),
+            ..Default::default()
+        });
+    }
+    let mut req = minimal_acquire_req("p", model);
+    req.model_family = family;
+    req.protocol = protocol.into();
+    (engine, clock, req, key)
+}
+
+#[tokio::test]
+async fn explicit_gemini_bans_reach_both_channels_and_breaker() {
+    for host in [false, true] {
+        for code in [
+            "permanent_ban",
+            "gemini_account_tos_disabled",
+            "TOS_VIOLATION",
+            "account_suspended",
+            " Account_Banned ",
+            "GEMINI_ACCOUNT_SUSPENDED",
+        ] {
+            let (engine, clock, mut req, key) = credential_engine(NodeType::GeminiEnv, host);
+            let lease = engine.acquire(req.clone()).await.unwrap();
+            clock.advance_ms(1);
+            engine.release(ReleaseRequest {
+                lease_id: lease.lease_id,
+                outcome: ReleaseOutcome::Error,
+                http_status: Some(403),
+                error_class: Some(ErrorClass::PermanentBan),
+                error_signature: Some(code.into()),
+                ..Default::default()
+            });
+            let verdict = engine
+                .health_tracker
+                .verdict_for(&key, engine.now_ms())
+                .unwrap();
+            assert_eq!(
+                verdict.credential,
+                credential_health::CredentialState::Banned,
+                "{host} {code}"
+            );
+            assert!(
+                verdict
+                    .findings
+                    .iter()
+                    .any(|f| f.code == credential_health::ReasonCode::AccountBanned)
+            );
+            assert_eq!(
+                engine.health_tracker.breaker_snapshot_json(engine.now_ms())["gemini"]["incident_count"],
+                1
+            );
+            assert!(engine.live_snapshot().nodes[0].permanent_unschedulable);
+            req.request_id = "after-ban".into();
+            assert!(engine.acquire(req).await.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_revocation_blocks_first_failure_until_replacement() {
+    for node in [NodeType::CodexVm, NodeType::ClaudeVm] {
+        for (class, code) in [
+            (ErrorClass::AuthError, "oauth_revoked"),
+            (
+                ErrorClass::PermanentBan,
+                if node == NodeType::ClaudeVm {
+                    "oauth_invalid_grant"
+                } else {
+                    "token_invalidated"
+                },
+            ),
+        ] {
+            let (engine, clock, mut req, key) = credential_engine(node, false);
+            let lease = engine.acquire(req.clone()).await.unwrap();
+            engine.release(ReleaseRequest {
+                lease_id: lease.lease_id,
+                outcome: ReleaseOutcome::Error,
+                http_status: Some(401),
+                error_class: Some(class),
+                error_signature: Some(code.into()),
+                ..Default::default()
+            });
+            let live = &engine.live_snapshot().nodes[0];
+            assert_eq!(
+                live.unschedulable_reason.as_deref(),
+                Some("oauth_revoked"),
+                "{node:?} {class:?}"
+            );
+            assert!(!live.schedulable && !live.permanent_unschedulable);
+            clock.advance_ms(120_000);
+            req.request_id = "blocked".into();
+            assert!(engine.acquire(req.clone()).await.is_err());
+            assert!(
+                engine
+                    .credential_replaced(scheduler_proto::HealthCredentialReplacedRequest {
+                        node_key: key,
+                        ..Default::default()
+                    })
+                    .cleared
+            );
+            req.request_id = "replaced".into();
+            engine.acquire(req).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_revocation_from_old_lease_does_not_lock_new_credentials() {
+    for node in [NodeType::GeminiEnv, NodeType::CodexVm, NodeType::ClaudeVm] {
+        let host = node == NodeType::GeminiEnv;
+        let (engine, clock, mut req, key) = credential_engine(node, host);
+        let lease = engine.acquire(req.clone()).await.unwrap();
+        clock.advance_ms(10);
+        if node == NodeType::ClaudeVm {
+            engine.update_telemetry_from(
+                TelemetrySource::ControlPlane,
+                TelemetryBatchRequest {
+                    source: TelemetrySource::ControlPlane,
+                    nodes: vec![NodeTelemetryUpdate {
+                        node_key: key.clone(),
+                        credential_rotated_at_ms: Some(engine.now_ms()),
+                        ..Default::default()
+                    }],
+                },
+            );
+        } else {
+            let mut config = engine.config_snapshot().raw.clone();
+            config.config_version = 2;
+            if host {
+                config
+                    .gemini_turn_bindings
+                    .get_mut(&key)
+                    .unwrap()
+                    .credential_generation = Some("new".into());
+            } else {
+                config.codex_grant_versions.insert(key.clone(), 2);
+            }
+            engine.sync_config(scheduler_proto::ConfigSyncRequest {
+                config_version: 2,
+                config_snapshot: config,
+            });
+            if host {
+                engine.observe_health(scheduler_proto::HealthObserveRequest {
+                    node_key: key.clone(),
+                    source: "model_test".into(),
+                    http_status: Some(200),
+                    raw_json: Some(serde_json::json!({"credential_generation":"new"})),
+                    ..Default::default()
+                });
+            }
+        }
+        clock.advance_ms(10);
+        engine.release(ReleaseRequest {
+            lease_id: lease.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(403),
+            error_class: Some(if host {
+                ErrorClass::PermanentBan
+            } else {
+                ErrorClass::AuthError
+            }),
+            error_signature: Some(
+                if host {
+                    "gemini_account_suspended"
+                } else {
+                    "oauth_revoked"
+                }
+                .into(),
+            ),
+            ..Default::default()
+        });
+        assert!(
+            !engine
+                .health_tracker
+                .verdict_for(&key, engine.now_ms())
+                .is_some_and(|v| v.quarantined),
+            "{node:?}"
+        );
+        req.request_id = "fresh".into();
+        engine.acquire(req).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn explicit_revocation_does_not_include_transient_errors() {
+    for (node, host) in [
+        (NodeType::CodexVm, false),
+        (NodeType::ClaudeVm, false),
+        (NodeType::GeminiEnv, false),
+        (NodeType::GeminiEnv, true),
+    ] {
+        for (status, class, code) in [
+            (401, ErrorClass::AuthError, None),
+            (401, ErrorClass::AuthError, Some("access_token_expired")),
+            (403, ErrorClass::Client4xx, Some("permission_denied")),
+            (
+                403,
+                ErrorClass::Client4xx,
+                Some("account_banned_temporarily"),
+            ),
+            (502, ErrorClass::Transport, Some("network_error")),
+        ] {
+            let (engine, _, req, key) = credential_engine(node, host);
+            let lease = engine.acquire(req).await.unwrap();
+            engine.release(ReleaseRequest {
+                lease_id: lease.lease_id,
+                outcome: ReleaseOutcome::Error,
+                http_status: Some(status),
+                error_class: Some(class),
+                error_signature: code.map(str::to_owned),
+                ..Default::default()
+            });
+            let live = &engine.live_snapshot().nodes[0];
+            assert!(!live.permanent_unschedulable, "{key} {code:?}");
+            if node == NodeType::GeminiEnv && !host && status == 401 {
+                assert_eq!(
+                    live.unschedulable_reason.as_deref(),
+                    Some("reauth_required")
+                );
+            } else {
+                assert!(live.schedulable, "{key} {code:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_relogin_fences_pending_revocation_even_in_same_millisecond() {
+    for node in [NodeType::ClaudeVm, NodeType::CodexVm, NodeType::GeminiEnv] {
+        let (engine, _, mut req, key) = credential_engine(node, false);
+        let lease = engine.acquire(req.clone()).await.unwrap();
+        engine.credential_replaced(scheduler_proto::HealthCredentialReplacedRequest {
+            node_key: key.clone(),
+            ..Default::default()
+        });
+        engine.release(ReleaseRequest {
+            lease_id: lease.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(403),
+            error_class: Some(ErrorClass::PermanentBan),
+            error_signature: Some(
+                if node == NodeType::GeminiEnv {
+                    "account_banned"
+                } else {
+                    "oauth_revoked"
+                }
+                .into(),
+            ),
+            ..Default::default()
+        });
+        req.request_id = "after-relogin".into();
+        engine.acquire(req).await.unwrap();
     }
 }

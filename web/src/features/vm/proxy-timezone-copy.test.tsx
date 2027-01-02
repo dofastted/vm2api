@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   VM_TIMEZONE_CUSTOM,
+  isPresetTimezone,
   resolveTimezonePickerState,
 } from './create-options'
 import { VmEnvironmentCard } from './environment-card'
@@ -222,5 +223,14 @@ describe('TimezonePicker custom mode transitions', () => {
     html = renderPicker('UTC', onChange)
     expect(captured.select?.value).toBe('UTC')
     expect(html).not.toContain('aria-label="自定义时区"')
+  })
+})
+
+describe('timezone presets', () => {
+  it('treats custom as a sentinel, not a real zone', () => {
+    expect(isPresetTimezone('Asia/Tokyo')).toBe(true)
+    expect(isPresetTimezone('UTC')).toBe(true)
+    expect(isPresetTimezone(VM_TIMEZONE_CUSTOM)).toBe(false)
+    expect(isPresetTimezone('Pacific/Auckland')).toBe(false)
   })
 })

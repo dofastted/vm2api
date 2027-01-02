@@ -470,6 +470,9 @@ pub fn build_recreated_vm_record(
     }
     if let Some(p) = manual_level(policy) {
         pol.set("priority", p);
+        if policy.get("priorityPinned") == Some(&JsValue::Bool(true)) {
+            pol.set("priorityPinned", true);
+        }
     }
     pol.set("inflight", 0.0);
     if !allowed.is_empty() {

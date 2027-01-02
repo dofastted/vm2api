@@ -28,6 +28,7 @@ pub struct ActiveLease {
     /// Serialize sticky publication with release/switch without holding a DashMap shard.
     pub(crate) lifecycle: std::sync::Arc<parking_lot::Mutex<SessionPublication>>,
     pub codex_grant: scheduler_proto::CodexGrant,
+    pub(crate) credential_epoch: u64,
     pub image_scope: Option<Box<scheduler_proto::ApiKeyScope>>,
     pub lease_id: LeaseId,
     pub request_id: RequestId,

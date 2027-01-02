@@ -586,11 +586,7 @@ mod tests {
 
     #[tokio::test]
     async fn p1_3_redis_watermark_resets_epoch_on_unseen_remote_short_disconnect_gap() {
-        let Some(redis_url) = ["TEST_REDIS_URL", "VM2API_TEST_REDIS_URL"]
-            .iter()
-            .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
-        else {
-            eprintln!("skip: TEST_REDIS_URL not set");
+        let Some(redis_url) = gateway_store::test_redis_url() else {
             return;
         };
 
@@ -674,16 +670,7 @@ mod tests {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
-        let Some(redis_url) = ["VM2API_TEST_REDIS_URL", "TEST_REDIS_URL"]
-            .iter()
-            .find_map(|k| {
-                std::env::var(k)
-                    .ok()
-                    .map(|v| v.trim().to_owned())
-                    .filter(|v| !v.is_empty())
-            })
-        else {
-            eprintln!("skip: VM2API_TEST_REDIS_URL not set");
+        let Some(redis_url) = gateway_store::test_redis_url() else {
             return;
         };
 
@@ -729,6 +716,7 @@ mod tests {
             .await,
         );
 
+        assert!(cache_a.has_redis() && cache_b.has_redis());
         let sink_a = gateway_store::GatewayLogSink::new_with_cache(
             gateway_store::StoreDatabase::Postgres(pool.clone()),
             Some(Arc::clone(&cache_a)),
@@ -834,16 +822,7 @@ mod tests {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
-        let Some(redis_url) = ["VM2API_TEST_REDIS_URL", "TEST_REDIS_URL"]
-            .iter()
-            .find_map(|k| {
-                std::env::var(k)
-                    .ok()
-                    .map(|v| v.trim().to_owned())
-                    .filter(|v| !v.is_empty())
-            })
-        else {
-            eprintln!("skip: VM2API_TEST_REDIS_URL not set");
+        let Some(redis_url) = gateway_store::test_redis_url() else {
             return;
         };
 
@@ -1042,11 +1021,7 @@ mod tests {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
-        let Some(redis_url) = ["VM2API_TEST_REDIS_URL", "TEST_REDIS_URL"]
-            .iter()
-            .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
-        else {
-            eprintln!("skip: VM2API_TEST_REDIS_URL not set");
+        let Some(redis_url) = gateway_store::test_redis_url() else {
             return;
         };
 

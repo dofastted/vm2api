@@ -2137,12 +2137,18 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
                 ctx.now_ms as f64,
             );
             put("weight_tier_override", Value::Null);
+            put(
+                "schedule_level_manual",
+                crate::handlers::slots::quota::codex_manual_schedule_level_of(vm)
+                    .map(n)
+                    .unwrap_or(Value::Null),
+            );
             (
                 tier,
-                if mode == "fixed" {
-                    "fixed"
-                } else {
-                    "auto_7d_reset"
+                match mode {
+                    "fixed" => "fixed",
+                    "manual" => "manual",
+                    _ => "auto_7d_reset",
                 },
                 n(tier),
             )
@@ -4129,13 +4135,22 @@ mod saturation_attribute_tests {
             enrich_member(&overridden, &ctx, &NoPoolLive)["effective_weight_tier"],
             5
         );
+        ctx.vm_by_id.get_mut("vm-c1").unwrap()["policy"] =
+            json!({"priority":10,"priorityPinned":true});
+        let pinned = enrich_member(&overridden, &ctx, &NoPoolLive);
+        assert_eq!(pinned["weight_tier_mode"], json!("manual"));
+        assert_eq!(pinned["base_weight_tier"], 10);
+        assert_eq!(pinned["effective_weight_tier"], 10);
+        assert_eq!(pinned["schedule_level_manual"], 10);
         ctx.live_nodes.insert(
             "codex_vm:vm-c1".into(),
             json!({"openai_degraded":true,"weight_tier":7}),
         );
         let fixed = enrich_member(&overridden, &ctx, &NoPoolLive);
+        assert_eq!(fixed["weight_tier_mode"], json!("fixed"));
         assert_eq!(fixed["effective_weight_tier"], 1);
         assert_eq!(fixed["base_weight_tier"], 1);
+        assert_eq!(fixed["schedule_level_manual"], 10);
         assert_eq!(fixed["effective_sub_weight"], 17);
 
         let gem_m = enrich_member(

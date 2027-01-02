@@ -391,11 +391,7 @@ fn active_set_owner_guard_drop_records_write_seq_and_clears_owner() {
 
 #[tokio::test]
 async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
-    let Some(redis_url) = std::env::var("VM2API_TEST_REDIS_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(redis_url) = crate::test_redis_url() else {
         return;
     };
     let prefix = format!("vm2test:gen:{}:", uuid::Uuid::new_v4().simple());

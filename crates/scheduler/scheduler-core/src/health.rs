@@ -2066,6 +2066,14 @@ pub fn apply_gemini_host_scoped_cooldown(
                 updated_at_ms: now_ms,
             });
         }
+        let until = entry.until_ms;
+        if failure.http_status == 429
+            && !lease.is_ephemeral_probe
+            && let Some(test) = &mut st.pending_gemini_test
+            && (test.model == scope || test.group_scope.as_ref() == Some(&scope))
+        {
+            test.concurrent_quota_until_ms = test.concurrent_quota_until_ms.max(Some(until));
+        }
         st.sync_fast(&node_rt.fast);
         dur_ms
     };
@@ -2540,6 +2548,7 @@ mod tests {
             lifecycle: Default::default(),
             unverified_parent: false,
             codex_grant: Default::default(),
+            credential_epoch: 0,
             image_scope: None,
             lease_id: CompactString::const_new("lease_1"),
             request_id: CompactString::const_new("req_busy"),
@@ -2703,6 +2712,7 @@ mod tests {
             lifecycle: Default::default(),
             unverified_parent: false,
             codex_grant: Default::default(),
+            credential_epoch: 0,
             image_scope: None,
             lease_id: CompactString::const_new("lease_auth_1"),
             request_id: CompactString::const_new("req_auth_1"),
@@ -2863,6 +2873,7 @@ mod tests {
             lifecycle: Default::default(),
             unverified_parent: false,
             codex_grant: Default::default(),
+            credential_epoch: 0,
             image_scope: None,
             lease_id: CompactString::const_new("lease_1"),
             request_id: CompactString::const_new("req_model_unsupported"),
@@ -3086,6 +3097,7 @@ mod tests {
             lifecycle: Default::default(),
             unverified_parent: false,
             codex_grant: Default::default(),
+            credential_epoch: 0,
             image_scope: None,
             lease_id: CompactString::from(format!("ls_{node_id}_{req_id}")),
             request_id: CompactString::from(req_id),
@@ -3304,6 +3316,7 @@ mod tests {
             lifecycle: Default::default(),
             unverified_parent: false,
             codex_grant: Default::default(),
+            credential_epoch: 0,
             image_scope: None,
             lease_id: CompactString::from(format!("l_{id}")),
             request_id: CompactString::const_new("req_gem_timeout_poison"),
@@ -3445,6 +3458,7 @@ mod tests {
             lifecycle: Default::default(),
             unverified_parent: false,
             codex_grant: Default::default(),
+            credential_epoch: 0,
             image_scope: None,
             lease_id: CompactString::const_new("lease_step"),
             request_id: CompactString::const_new("req_step"),
@@ -3614,6 +3628,7 @@ mod tests {
             lifecycle: Default::default(),
             unverified_parent: false,
             codex_grant: Default::default(),
+            credential_epoch: 0,
             image_scope: None,
             lease_id: CompactString::const_new("lease_api_429"),
             request_id: CompactString::const_new("req_api_429"),

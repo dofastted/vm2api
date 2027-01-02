@@ -1,3 +1,27 @@
+type StartResponse = {
+  vm?: { schedulable?: boolean }
+  boot?: {
+    rust_ok?: boolean
+    rust?: { error?: unknown; reason?: unknown; code?: unknown }
+  }
+}
+
+export function bootOutcome(data: unknown): { ok: boolean; message: string } {
+  const res = (data || {}) as StartResponse
+  if (res.boot?.rust_ok === false) {
+    const r = res.boot.rust || {}
+    const why = r.error || r.reason || r.code
+    return {
+      ok: false,
+      message: `已开机，但内核未就绪${why ? `：${String(why)}` : ''}`,
+    }
+  }
+  return {
+    ok: true,
+    message: res.vm?.schedulable === true ? '已开机，调度已开启' : '已开机',
+  }
+}
+
 export const VM_RESET_CHOICES: {
   value: 'keep' | 'traits'
   title: string

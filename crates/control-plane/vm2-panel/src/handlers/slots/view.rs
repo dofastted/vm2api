@@ -1529,9 +1529,6 @@ pub fn enrich_vm_with(
     }
     let vid = string(v.get("id"));
     let is_codex = super::summary::is_codex_vm_val(&v);
-    if is_codex {
-        v["schedule_level_manual"] = Value::Null;
-    }
     let mut open_ai_global =
         super::summary::normalize_openai_quota_policy(path(Some(routing), &["codex", "quota"]));
     open_ai_global["max_concurrency"] = vm2_core::routing::capacity::row(
@@ -1613,6 +1610,11 @@ pub fn enrich_vm_with(
         v.get("schedule_level_manual"),
         path(Some(&v), &["policy", "priority"]),
     ]);
+    let manual_level_out = if is_codex {
+        super::quota::codex_manual_schedule_level_of(Some(&v))
+    } else {
+        super::quota::normalized_manual_level(manual_level_v)
+    };
     let (level, level_mode) = if is_codex {
         super::quota::codex_weight(Some(&v), i.openai_degradation.get(&vid), live_node, now)
     } else {
@@ -2480,6 +2482,10 @@ pub fn enrich_vm_with(
     )
     .set("schedule_level", num(level))
     .set("schedule_level_mode", level_mode)
+    .set(
+        "schedule_level_manual",
+        manual_level_out.map(num).unwrap_or(Value::Null),
+    )
     .set("active_hours", active_hours.clone().unwrap_or(Value::Null))
     .set(
         "active_hours_timezone",
@@ -3410,6 +3416,41 @@ mod codex_computer_profile_tests {
                 assert_eq!(row["weight"], 17);
             }
         }
+        let pinned_raw = json!({"id":"cx", "platform":"openai", "codex":{}, "policy":{"priority":10,"priorityPinned":true,"weight":17}});
+        for (status, tier, mode) in [
+            ("unknown", 10, "manual"),
+            ("degraded", 1, "fixed"),
+            ("normal", 10, "manual"),
+        ] {
+            inputs
+                .openai_degradation
+                .insert("cx".into(), json!({"status":status,"restricted":false}));
+            let list = list::build_vm_list(
+                std::slice::from_ref(&pinned_raw),
+                &inputs,
+                crate::acl::PanelRole::Admin,
+                None,
+                now,
+            );
+            let detail = detail::build_vm_detail(
+                "cx",
+                Some(&pinned_raw),
+                &[],
+                &inputs,
+                &detail::DetailFacts::default(),
+                "admin",
+                None,
+                false,
+                now,
+            )
+            .unwrap();
+            for row in [&list["data"]["items"][0], &detail["data"]["vm"]] {
+                assert_eq!(row["schedule_level"], tier);
+                assert_eq!(row["schedule_level_mode"], mode);
+                assert_eq!(row["schedule_level_manual"], 10);
+                assert_eq!(row["weight"], 17);
+            }
+        }
     }
 
     #[test]
@@ -3441,17 +3482,29 @@ mod codex_computer_profile_tests {
         assert_eq!(out_live["schedule_level"], json!(7));
         assert_eq!(out_live["schedule_level_mode"], json!("auto"));
 
+        let codex_legacy = json!({
+            "id": "vm-c-legacy",
+            "platform": "openai",
+            "codex": {},
+            "policy": { "priority": 9 },
+            "codex_usage": { "limits": { "reset_7d_at": reset_2d } }
+        });
+        let out_legacy = enrich_vm(&codex_legacy, &i, "admin", now);
+        assert_eq!(out_legacy["schedule_level"], json!(5));
+        assert_eq!(out_legacy["schedule_level_mode"], json!("auto"));
+        assert!(out_legacy["schedule_level_manual"].is_null());
+
         let codex_manual = json!({
             "id": "vm-c-man",
             "platform": "openai",
             "codex": {},
-            "schedule_level_manual": 9,
+            "policy": { "priority": 9, "priorityPinned": true },
             "codex_usage": { "limits": { "reset_7d_at": reset_2d } }
         });
         let out_man = enrich_vm(&codex_manual, &i, "admin", now);
-        assert_eq!(out_man["schedule_level"], json!(5));
-        assert_eq!(out_man["schedule_level_mode"], json!("auto"));
-        assert!(out_man["schedule_level_manual"].is_null());
+        assert_eq!(out_man["schedule_level"], json!(9));
+        assert_eq!(out_man["schedule_level_mode"], json!("manual"));
+        assert_eq!(out_man["schedule_level_manual"], json!(9));
 
         i.routing = json!({ "pool": { "reset_priority": false } });
         let out_off = enrich_vm(&codex, &i, "admin", now);

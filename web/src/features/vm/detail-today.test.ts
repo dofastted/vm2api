@@ -1,6 +1,6 @@
 import type { Vm } from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
-import { bootOutcome, vmTodayCounts } from './detail-today'
+import { vmTodayCounts } from './detail-today'
 
 function vm(fields: Partial<Vm>): Vm {
   return { id: 'vm-1', ...fields } as Vm
@@ -54,31 +54,5 @@ describe('vmTodayCounts', () => {
       input: 0,
       output: 0,
     })
-  })
-})
-
-describe('bootOutcome', () => {
-  it('warns when the container started but the kernel did not', () => {
-    const out = bootOutcome({
-      vm: { schedulable: true },
-      boot: { ok: true, rust_ok: false, rust: { error: 'health timeout' } },
-    })
-    expect(out.ok).toBe(false)
-    expect(out.message).toContain('内核未就绪')
-    expect(out.message).toContain('health timeout')
-  })
-
-  it('reports success and whether scheduling came back on', () => {
-    expect(
-      bootOutcome({ vm: { schedulable: true }, boot: { rust_ok: true } })
-    ).toEqual({ ok: true, message: '已开机，调度已开启' })
-    expect(
-      bootOutcome({ vm: { schedulable: false }, boot: { rust_ok: true } })
-    ).toEqual({ ok: true, message: '已开机' })
-  })
-
-  it('treats a skipped kernel (rust_ok missing) as success', () => {
-    expect(bootOutcome({}).ok).toBe(true)
-    expect(bootOutcome(undefined).ok).toBe(true)
   })
 })

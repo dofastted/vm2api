@@ -644,6 +644,17 @@ fn accept(
         });
         return;
     }
+    if state.channel == Channel::GeminiHost
+        && source == Source::ModelTest
+        && signal.code == CredentialValidated
+        && state.entries.get(&key).is_some_and(|entry| {
+            entry.current.code == Reauth
+                && (entry.current.source == Source::Refresh
+                    || entry.message.as_deref() == Some("invalid_grant"))
+        })
+    {
+        return;
+    }
     // An in-flight success may clear a passive latch, never an explicit rejection.
     if state.channel == Channel::GeminiNative
         && matches!(signal.code, InferenceSucceeded | CredentialValidated)
@@ -988,7 +999,7 @@ pub fn hydrate_from_persisted(
                     && slot.code == Reauth
                     && matches!(
                         slot.message.as_deref(),
-                        Some("invalid_grant" | "host_reauth_required")
+                        Some("invalid_grant" | "host_reauth_required" | "oauth_reauth_required")
                     ))
             {
                 continue;

@@ -931,11 +931,7 @@ async fn redis_timeout_duplicate_fallback_and_unacked_expired_lease_replay_never
     let Some(pg) = IsolatedPgSchema::open("auth_idemp_replay", 4).await else {
         return;
     };
-    let redis_url = std::env::var("VM2API_TEST_REDIS_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let Some(redis_url) = redis_url else {
+    let Some(redis_url) = crate::test_redis_url() else {
         pg.cleanup().await;
         return;
     };
@@ -967,6 +963,7 @@ async fn redis_timeout_duplicate_fallback_and_unacked_expired_lease_replay_never
         })
         .await,
     );
+    assert!(cache.has_state_redis());
     let auth_a = GatewayAuthStore::new(
         pg.db(),
         Arc::clone(&cache),
@@ -1069,11 +1066,7 @@ async fn foreign_redis_flush_does_not_erase_newly_staged_local_overlay() {
     let Some(pg) = IsolatedPgSchema::open("auth_foreign_overlay", 4).await else {
         return;
     };
-    let redis_url = std::env::var("VM2API_TEST_REDIS_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let Some(redis_url) = redis_url else {
+    let Some(redis_url) = crate::test_redis_url() else {
         pg.cleanup().await;
         return;
     };
@@ -1112,6 +1105,7 @@ async fn foreign_redis_flush_does_not_erase_newly_staged_local_overlay() {
         })
         .await,
     );
+    assert!(cache.has_state_redis());
     let auth_foreign =
         GatewayAuthStore::new(pg.db(), Arc::clone(&cache), AuthStoreConfig::default());
     let auth_local = GatewayAuthStore::new(pg.db(), Arc::clone(&cache), AuthStoreConfig::default());
@@ -1280,11 +1274,7 @@ async fn p1_1_redis_lua_claim_and_reclaim_prevent_duplicate_counter_amplificatio
     let Some(pg) = IsolatedPgSchema::open("auth_p1_1_lua", 4).await else {
         return;
     };
-    let redis_url = std::env::var("VM2API_TEST_REDIS_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let Some(redis_url) = redis_url else {
+    let Some(redis_url) = crate::test_redis_url() else {
         pg.cleanup().await;
         return;
     };
@@ -1416,11 +1406,7 @@ async fn p1_2_foreign_flusher_retires_originating_overlay_via_pubsub_and_mvcc_pg
     let Some(pg) = IsolatedPgSchema::open("auth_p1_2_foreign_retire", 4).await else {
         return;
     };
-    let redis_url = std::env::var("VM2API_TEST_REDIS_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let Some(redis_url) = redis_url else {
+    let Some(redis_url) = crate::test_redis_url() else {
         pg.cleanup().await;
         return;
     };
@@ -1466,6 +1452,7 @@ async fn p1_2_foreign_flusher_retires_originating_overlay_via_pubsub_and_mvcc_pg
         })
         .await,
     );
+    assert!(cache_a.has_state_redis() && cache_b.has_state_redis());
     let auth_a = GatewayAuthStore::new(pg.db(), Arc::clone(&cache_a), AuthStoreConfig::default());
     let auth_b = GatewayAuthStore::new(pg.db(), Arc::clone(&cache_b), AuthStoreConfig::default());
 
@@ -1634,11 +1621,7 @@ async fn p1_5_two_cache_workers_propagate_l2_bypass_so_peer_avoids_stale_redis_l
     let Some(pg) = IsolatedPgSchema::open("auth_p1_5_peer_l2", 4).await else {
         return;
     };
-    let redis_url = std::env::var("VM2API_TEST_REDIS_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let Some(redis_url) = redis_url else {
+    let Some(redis_url) = crate::test_redis_url() else {
         pg.cleanup().await;
         return;
     };
@@ -1678,6 +1661,7 @@ async fn p1_5_two_cache_workers_propagate_l2_bypass_so_peer_avoids_stale_redis_l
         })
         .await,
     );
+    assert!(cache_b.has_redis());
     let auth_b = GatewayAuthStore::new(pg.db(), Arc::clone(&cache_b), AuthStoreConfig::default());
     let pre_b = auth_b.authenticate_api_key(raw_key).await.unwrap().unwrap();
     assert_eq!(pre_b.status.as_str(), "active");
@@ -1902,20 +1886,19 @@ async fn acquire_key_and_user_concurrency_cancel_mid_user_slot_releases_key_slot
 
 #[tokio::test]
 async fn check_and_incr_rpm_atomic_limit_and_rollback_with_optional_redis() {
-    let redis_url = std::env::var("VM2API_TEST_REDIS_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let redis_url = crate::test_redis_url();
     let prefix = format!("test_rpm_lua_{}:", uuid::Uuid::new_v4().simple());
     let cache = if let Some(url) = redis_url {
-        Arc::new(
+        let cache = Arc::new(
             GatewayCache::connect(GatewayCacheConfig {
                 key_prefix: prefix,
                 redis_url: Some(url),
                 ..GatewayCacheConfig::default()
             })
             .await,
-        )
+        );
+        assert!(cache.has_state_redis());
+        cache
     } else {
         Arc::new(GatewayCache::new(GatewayCacheConfig::default()))
     };
@@ -1962,7 +1945,7 @@ async fn rpm_test_store(url: &str, prefix: String) -> (Arc<GatewayAuthStore>, Ar
 
 #[tokio::test]
 async fn redis_slot_release_retries_after_disconnect_and_preserves_other_tokens() {
-    let Ok(url) = std::env::var("VM2API_TEST_REDIS_STATE_URL") else {
+    let Some(url) = crate::test_redis_state_url() else {
         return;
     };
     let prefix = format!("release_retry_{}:", uuid::Uuid::new_v4().simple());
@@ -2966,7 +2949,7 @@ async fn ingress_pair_has_one_winner_no_half_slot_and_exact_rpm_rollback() {
 
 #[tokio::test]
 async fn two_redis_clients_share_one_rpm_charge_even_with_skew() {
-    let Ok(url) = std::env::var("VM2API_TEST_REDIS_STATE_URL") else {
+    let Some(url) = crate::test_redis_state_url() else {
         return;
     };
     let prefix = format!("test_rpm_race_{}:", uuid::Uuid::new_v4().simple());
@@ -3001,7 +2984,7 @@ async fn two_redis_clients_share_one_rpm_charge_even_with_skew() {
 
 #[tokio::test]
 async fn redis_rpm_uses_server_minute_for_skewed_charges_peeks_and_rollback() {
-    let Ok(url) = std::env::var("VM2API_TEST_REDIS_STATE_URL") else {
+    let Some(url) = crate::test_redis_state_url() else {
         return;
     };
     let prefix = format!("test_rpm_window_{}:", uuid::Uuid::new_v4().simple());
@@ -3073,11 +3056,7 @@ async fn redis_rpm_uses_server_minute_for_skewed_charges_peeks_and_rollback() {
 
 #[tokio::test]
 async fn rpm_rollback_targets_charging_backend_when_redis_recovers() {
-    let redis_url = std::env::var("VM2API_TEST_REDIS_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let Some(redis_url) = redis_url else {
+    let Some(redis_url) = crate::test_redis_url() else {
         return;
     };
 

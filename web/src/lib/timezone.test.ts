@@ -4,10 +4,6 @@ import {
   validTimezone,
   zoneNowLabel,
 } from '@/lib/timezone'
-import {
-  VM_TIMEZONE_CUSTOM,
-  isPresetTimezone,
-} from '@/features/vm/create-options'
 
 describe('validTimezone', () => {
   it('keeps named IANA zones and drops offsets', () => {
@@ -26,13 +22,6 @@ describe('validTimezone', () => {
 })
 
 describe('timezone presets', () => {
-  it('treats custom as a sentinel, not a real zone', () => {
-    expect(isPresetTimezone('Asia/Tokyo')).toBe(true)
-    expect(isPresetTimezone('UTC')).toBe(true)
-    expect(isPresetTimezone(VM_TIMEZONE_CUSTOM)).toBe(false)
-    expect(isPresetTimezone('Pacific/Auckland')).toBe(false)
-  })
-
   it('labels the three timezone sources', () => {
     expect(TIMEZONE_SOURCE_LABELS.manual).toBe('手动')
     expect(TIMEZONE_SOURCE_LABELS.proxy_geo).toBe('跟随代理')

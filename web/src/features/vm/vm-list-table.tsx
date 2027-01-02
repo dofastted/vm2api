@@ -493,6 +493,17 @@ function PriorityText({ vm }: { vm: Vm }) {
   if (!Number.isInteger(level) || level < 1 || level > 10) {
     return <span title='没有调度优先级'>P—</span>
   }
+  const savedManual = Number(vm.schedule_level_manual)
+  const hasSavedManual =
+    Number.isInteger(savedManual) && savedManual >= 1 && savedManual <= 10
+  if (vm.schedule_level_mode === 'fixed' && hasSavedManual) {
+    const text = `已设 P${savedManual}，降智期间按 1`
+    return (
+      <span title={text}>
+        <b>P1</b> <small>{text}</small>
+      </span>
+    )
+  }
   const mode =
     vm.schedule_level_mode === 'fixed'
       ? '降智固定'

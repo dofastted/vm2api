@@ -1,6 +1,6 @@
 use super::GeminiPanel;
 use super::envs::ToEnvOpts;
-use super::proxy::{normalize_explicit_geo, normalize_explicit_ip};
+use super::proxy::{normalize_explicit_geo, normalize_explicit_ip, proxy_slash24};
 use crate::answer::{PanelAnswer, fail, fail_code, obj, ok};
 use crate::envview::{EnvViewInput, ProxyForOpts, environment_view, parse_concurrency, proxy_for};
 use crate::error::PanelError;
@@ -10,7 +10,7 @@ use crate::oauth_import as oi;
 use crate::prefs::{parse_telemetry_enabled, resolve_effective_telemetry};
 use crate::request::PanelRequest;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 fn telemetry_mode(v: Option<bool>) -> &'static str {
@@ -34,7 +34,8 @@ pub(super) fn pick_auto_proxy(
     owner: Option<&str>,
     allow_platform_fallback: bool,
     counts: &HashMap<String, usize>,
-    ips: &mut std::collections::HashSet<String>,
+    ips: &mut HashSet<String>,
+    subnets: &HashSet<String>,
     limit: usize,
 ) -> Option<String> {
     use vm2_slot::exit::{ProxySeats, ProxyState, public_vm_seats};
@@ -68,7 +69,9 @@ pub(super) fn pick_auto_proxy(
                     || row["scheme"]
                         .as_str()
                         .is_some_and(|s| !matches!(s, "socks5" | "socks5h" | "http"))
-                    || (seats.limit == 1 && row_ip(row).is_some_and(|ip| ips.contains(&ip)))
+                    || (seats.limit == 1
+                        && (row_ip(row).is_some_and(|ip| ips.contains(&ip))
+                            || proxy_slash24(row).is_some_and(|net| subnets.contains(&net))))
                 {
                     return None;
                 }
@@ -512,12 +515,13 @@ impl GeminiPanel {
             .map(|s| trim(s).to_owned())
             .unwrap_or_else(|| current_proxy.clone());
         let changed = target != current_proxy;
+        let needs_seat = changed || existing["auth_state"] == "disabled";
         let url = proxy_for(
             self.deps.proxy_pool.as_deref(),
             &target,
             ProxyForOpts {
                 owner: prev_owner.as_deref(),
-                for_binding: changed,
+                for_binding: needs_seat,
                 ..ProxyForOpts::default()
             },
         )?;
@@ -540,7 +544,7 @@ impl GeminiPanel {
         }
         let effective =
             resolve_effective_telemetry(tel_override, Some(&self.deps.prefs.get_config()));
-        let seat = if changed {
+        let seat = if needs_seat {
             Some(self.claim_seat(&target, Some(id)).await?)
         } else {
             None
@@ -577,7 +581,7 @@ impl GeminiPanel {
             let (geo, egress_ip) = self
                 .proxy_geo_and_ip(&target, prev_owner.as_deref(), explicit.as_ref())
                 .await;
-            if changed {
+            if needs_seat {
                 self.check_binding(&target, prev_owner.as_deref(), &url)?;
             }
             let candidate = (self.deps.id_gen)();

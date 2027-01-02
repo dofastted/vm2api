@@ -387,6 +387,21 @@ test('findVerifiedPass reuses only complete same-repo successes and rejects fail
   )
 })
 
+test('Redis integration tests require live services in their workspace shards', () => {
+  const workflow = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/test.yml'), 'utf8')
+  const job = workflow.split('\n  rust-test:\n')[1].split('\n  rust-test-quota:\n')[0]
+  for (const name of ['pg-stores', 'gateway-bin-unit', 'gateway-bin-e2e']) {
+    const shard = job.split(`- shard: ${name}\n`)[1].split('- shard:')[0]
+    assert.match(shard, /redis: redis:8-alpine/, `${name} needs Redis 8`)
+    if (name === 'pg-stores') assert.match(shard, /redis_state: redis:8-alpine/)
+  }
+  assert.match(job, /image: \$\{\{ matrix\.redis \|\| '' \}\}[\s\S]*?- 6379:6379/)
+  assert.match(job, /image: \$\{\{ matrix\.redis_state \|\| '' \}\}[\s\S]*?- 6380:6379/)
+  assert.ok(job.includes('VM2API_TEST_REDIS_URL=redis://127.0.0.1:6379/0'))
+  assert.ok(job.includes('VM2API_TEST_REDIS_STATE_URL=redis://127.0.0.1:6380/0'))
+  assert.ok(job.includes('VM2API_REQUIRE_REDIS_TESTS=1'))
+})
+
 test('Rust jobs share rolling caches and keep cache warming and the PR quick check outside ci.needs', () => {
   const ciYml = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/test.yml'), 'utf8')
   const extractJob = (jobId) => {

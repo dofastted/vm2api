@@ -105,6 +105,7 @@ pub struct AtomicNodeFast {
     pub quota_reset_5h_at_ms: AtomicU64,
     pub quota_reset_7d_at_ms: AtomicU64,
     pub codex_weight_reset_ms: AtomicU64,
+    pub codex_degraded: std::sync::atomic::AtomicBool,
     pub daily_sessions_used: AtomicU32,
     pub last_recent_session_ms: AtomicU64,
     pub last_success_at_ms: AtomicU64,
@@ -133,6 +134,7 @@ impl Default for AtomicNodeFast {
             quota_reset_5h_at_ms: AtomicU64::new(0),
             quota_reset_7d_at_ms: AtomicU64::new(0),
             codex_weight_reset_ms: AtomicU64::new(0),
+            codex_degraded: std::sync::atomic::AtomicBool::new(false),
             daily_sessions_used: AtomicU32::new(0),
             last_recent_session_ms: AtomicU64::new(0),
             last_success_at_ms: AtomicU64::new(0),
@@ -315,6 +317,13 @@ pub struct CodexPanelSample {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct PendingGeminiTest {
+    pub model: CompactString,
+    pub group_scope: Option<CompactString>,
+    pub concurrent_quota_until_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
 pub struct NodeMutable {
     pub schedulable: bool,
     pub unschedulable_reason: Option<CompactString>,
@@ -322,6 +331,7 @@ pub struct NodeMutable {
     pub dataplane_locked_unschedulable: bool,
     pub gemini_health: Option<std::sync::Arc<credential_health::GeminiHealth>>,
     pub gemini_recheck: Option<CompactString>,
+    pub(crate) pending_gemini_test: Option<Box<PendingGeminiTest>>,
     /// Repeated writes of the same reason must invalidate an in-flight success verdict.
     pub credential_lock_generation: u64,
     /// Preserves operator stop reason independently while DataPlane owns the displayed lock.
@@ -351,6 +361,7 @@ pub struct NodeMutable {
     pub host_memory_pressure: bool,
     pub new_sessions_blocked: bool,
     pub credential_rotated_at_ms: Option<u64>,
+    pub(crate) credential_epoch: u64,
     pub openai_degraded_restricted: bool,
     pub restrict_images_on_degraded: bool,
     pub openai_degraded: bool,
@@ -474,6 +485,7 @@ impl Default for NodeMutable {
             dataplane_locked_unschedulable: false,
             gemini_health: None,
             gemini_recheck: None,
+            pending_gemini_test: None,
             credential_lock_generation: 0,
             gemini_operator_stop: None,
             active_hours_ok: true,
@@ -500,6 +512,7 @@ impl Default for NodeMutable {
             host_memory_pressure: false,
             new_sessions_blocked: false,
             credential_rotated_at_ms: None,
+            credential_epoch: 0,
             openai_degraded_restricted: false,
             restrict_images_on_degraded: false,
             openai_degraded: false,
@@ -899,6 +912,8 @@ impl NodeMutable {
             .store(self.quota_reset_7d_at_ms.unwrap_or(0), Ordering::Release);
         fast.codex_weight_reset_ms
             .store(self.codex_weight_reset_ms().unwrap_or(0), Ordering::Release);
+        fast.codex_degraded
+            .store(self.codex_degraded(), Ordering::Release);
         fast.daily_sessions_used
             .store(self.daily_sessions_used, Ordering::Release);
         fast.kernel_full_until_ms

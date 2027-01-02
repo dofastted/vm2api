@@ -430,8 +430,8 @@ pub fn to_percent_used(v: Option<&Value>) -> Option<f64> {
 }
 
 pub use vm2_sched_helpers::panel::slots::quota::{
-    GATE_DRAINING, GATE_GATED, GATE_OPEN, Gate, critical_band_of, gate_overshoot_of, gate_zone,
-    quota_gate_of,
+    GATE_DRAINING, GATE_GATED, GATE_OPEN, Gate, codex_manual_schedule_level_of, critical_band_of,
+    gate_overshoot_of, gate_zone, quota_gate_of,
 };
 
 fn tier_defaults(key: &str) -> Value {
@@ -837,7 +837,7 @@ pub fn infer_claude_tier(vm: &Value, quota: &Value) -> &'static str {
     "pro"
 }
 
-fn normalized_manual_level(v: Option<&Value>) -> Option<f64> {
+pub(crate) fn normalized_manual_level(v: Option<&Value>) -> Option<f64> {
     match v {
         None | Some(Value::Null) => return None,
         Some(Value::String(s)) if s.is_empty() => return None,
@@ -899,6 +899,9 @@ pub(crate) fn codex_weight(
         .unwrap_or_else(|| live.is_some_and(|n| n["openai_degraded"] == true));
     if degraded {
         return (1.0, "fixed");
+    }
+    if let Some(manual) = codex_manual_schedule_level_of(vm) {
+        return (manual, "manual");
     }
     let reset = live
         .and_then(|n| n["quota_reset_7d_at_ms"].as_f64())

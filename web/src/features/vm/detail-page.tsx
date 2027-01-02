@@ -86,7 +86,11 @@ import { VmOpsTab } from '@/features/vm/detail-ops-tab'
 import { VmOverviewTab } from '@/features/vm/detail-overview-tab'
 import { VmProxyTab } from '@/features/vm/detail-proxy-tab'
 import { VmDetailSkeleton } from '@/features/vm/detail-skeleton'
-import { bootOutcome, vmTodayCounts } from '@/features/vm/detail-today'
+import { vmTodayCounts } from '@/features/vm/detail-today'
+import {
+  bootOutcome,
+  resetNotice,
+} from '@/features/vm/lifecycle/start-and-reset'
 import { NodeChip } from '@/features/vm/node-chip'
 import { OpenAiDegradationBadge } from '@/features/vm/openai-degradation-badge'
 import { probeOutcome, type ProbeCheck } from '@/features/vm/probe-status'
@@ -109,7 +113,6 @@ import { VmNameField } from '@/features/vm/vm-name-field'
 import { useVmPerms, visibleTab, vmDetailTabs } from '@/features/vm/vm-perms'
 import { readListPlatform } from '@/features/vm/vm-platform'
 import { VmWriteGuard } from '@/features/vm/vm-write-guard'
-import { resetNotice } from './reset-start-copy'
 
 function postVm<T = unknown>(id: string, path: string, body?: unknown) {
   return api<T>(`/api/panel/vms/${encodeURIComponent(id)}${path}`, {

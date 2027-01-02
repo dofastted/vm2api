@@ -488,9 +488,16 @@ describe('Account-first unified import model (OAuth auto-fill & manual config)',
       manualSecret: '{"tokens":{"access_token":"at","refresh_token":"rt"}}',
       maxSessions: '10',
       dailyImageLimit: '5',
+      scheduleLevel: '10',
       schedulable: false,
     }
     expect(validateAccountImportForm(manualCodex, NOW)).toEqual({ ok: true })
+    for (const bad of ['0', '11', '2.5']) {
+      expect(
+        validateAccountImportForm({ ...manualCodex, scheduleLevel: bad }, NOW)
+          .ok
+      ).toBe(false)
+    }
     const cxPayload = buildAccountImportCommitPayload(manualCodex)
     expect(cxPayload.target_vm_id).toBe('vm-cx-02')
     expect(cxPayload.create).toBeUndefined()
@@ -504,6 +511,7 @@ describe('Account-first unified import model (OAuth auto-fill & manual config)',
       schedulable: false,
       proxy_id: 'px-us-09',
       max_sessions: 10,
+      schedule_level: 10,
       quota_override: { daily_image_limit: 5 },
     })
   })

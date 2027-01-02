@@ -653,6 +653,7 @@ it('updates Codex weekly tiers across verdicts and preserves Gemini manual mode'
     id: 'vm-cx-man',
     schedule_level: 9,
     schedule_level_mode: 'manual',
+    schedule_level_manual: 9,
   } as Vm
   const snap: PoolSeatSnapshot = {
     seats: {},
@@ -702,8 +703,23 @@ it('updates Codex weekly tiers across verdicts and preserves Gemini manual mode'
   expect(nextAuto.seats_max).toBeNull()
 
   const nextManual = mergeSeatVm(codexManual, snap)
-  expect(nextManual.schedule_level).toBe(3)
-  expect(nextManual.schedule_level_mode).toBe('auto')
+  expect(nextManual.schedule_level).toBe(9)
+  expect(nextManual.schedule_level_mode).toBe('manual')
+  expect(nextManual.schedule_level_manual).toBe(9)
+  const manSeat = snap.codex_seats!['vm-cx-man']
+  Object.assign(manSeat, { openai_degraded: true, weight_tier: 1 })
+  const fixedManual = mergeSeatVm(nextManual, snap)
+  expect(fixedManual).toMatchObject({
+    schedule_level: 1,
+    schedule_level_mode: 'fixed',
+    schedule_level_manual: 9,
+  })
+  Object.assign(manSeat, { openai_degraded: false, weight_tier: 9 })
+  expect(mergeSeatVm(fixedManual, snap)).toMatchObject({
+    schedule_level: 9,
+    schedule_level_mode: 'manual',
+    schedule_level_manual: 9,
+  })
   const seat = snap.codex_seats!['vm-cx']
   Object.assign(seat, { openai_degraded: true })
   const fixed = mergeSeatVm(nextAuto, snap)

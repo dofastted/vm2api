@@ -148,28 +148,57 @@ pub(crate) fn parse_active_hours(raw: &Value) -> Result<Value, String> {
     Ok(Value::Object(o))
 }
 
-pub(crate) fn parse_schedule_level(v: &Value, is_codex: bool) -> Result<Value, String> {
+pub(crate) fn parse_schedule_level(v: &Value, _is_codex: bool) -> Result<Value, String> {
     if v.is_null() || trim(&super::js::string(Some(v))).to_lowercase() == "auto" {
         return Ok(Value::Null);
     }
-    if is_codex {
-        return Err("Codex schedule_level is managed automatically".into());
+    if !matches!(v, Value::Number(_) | Value::String(_)) {
+        return Err("schedule_level must be an integer from 1 to 10, null, or \"auto\"".into());
+    }
+    if matches!(v, Value::String(s) if trim(s).is_empty()) {
+        return Err("schedule_level must be an integer from 1 to 10, null, or \"auto\"".into());
     }
     let n = number(Some(v));
-    if n.fract() != 0.0 || !(1.0..=10.0).contains(&n) {
+    if !n.is_finite() || n.fract() != 0.0 || !(1.0..=10.0).contains(&n) {
         return Err("schedule_level must be an integer from 1 to 10, null, or \"auto\"".into());
     }
     Ok(num(n))
 }
 
 #[test]
-fn single_slot_priorities_are_read_only_for_codex() {
-    for level in [json!(1), json!(7), json!("10")] {
-        assert!(parse_schedule_level(&level, true).is_err());
-        assert!(parse_schedule_level(&level, false).is_ok());
+fn single_slot_priorities_accept_manual_and_auto_and_reject_invalid() {
+    for is_codex in [true, false] {
+        for (raw, expected) in [
+            (json!(1), json!(1)),
+            (json!(7), json!(7)),
+            (json!(10), json!(10)),
+            (json!("10"), json!(10)),
+            (Value::Null, Value::Null),
+            (json!("auto"), Value::Null),
+        ] {
+            assert_eq!(parse_schedule_level(&raw, is_codex), Ok(expected));
+        }
+        for invalid in [
+            json!(0),
+            json!(11),
+            json!(5.5),
+            json!("5.5"),
+            json!(""),
+            json!(true),
+        ] {
+            assert!(
+                parse_schedule_level(&invalid, is_codex).is_err(),
+                "{invalid:?}"
+            );
+        }
     }
-    for level in [Value::Null, json!("auto")] {
-        assert_eq!(parse_schedule_level(&level, true), Ok(Value::Null));
+    assert!(crate::acl::authorize_panel_route("PATCH", "/api/panel/vms/vm-c1", Some("admin")).ok);
+    assert!(
+        crate::acl::authorize_panel_route("POST", "/api/panel/vms/pool-policy", Some("admin")).ok
+    );
+    for role in [Some("user"), Some("super"), None] {
+        assert!(!crate::acl::authorize_panel_route("PATCH", "/api/panel/vms/vm-c1", role).ok);
+        assert!(!crate::acl::authorize_panel_route("POST", "/api/panel/vms/pool-policy", role).ok);
     }
 }
 
@@ -611,7 +640,6 @@ pub(crate) async fn run_patch(
     }
     let level = if has_level {
         match parse_schedule_level(b.get("schedule_level").unwrap_or(&Value::Null), is_codex) {
-            Ok(_) if is_codex => None,
             Ok(v) => Some(v),
             Err(m) => return bad(&m),
         }
@@ -1004,8 +1032,12 @@ pub(crate) async fn run_patch(
         policy_patch(lc, id, |p| {
             if l.is_null() {
                 p.remove("priority");
+                p.remove("priorityPinned");
             } else {
                 p.set("priority", from_serde(&l));
+                if is_codex {
+                    p.set("priorityPinned", true);
+                }
             }
         });
         if let Some(r) = rt {
@@ -1670,4 +1702,230 @@ async fn apply_afo(
 
 pub fn inherit_tier_limits(routing: &Value, vm: &Value) -> (f64, f64) {
     resolve_inherit(routing, vm)
+}
+
+#[cfg(test)]
+mod codex_patch_e2e_tests {
+    use super::*;
+    use crate::auth::AuthContext;
+    use crate::handlers::slots::credw::refresh::admin_refresh_tests::{NoopRt, test_lifecycle_on};
+    use crate::handlers::slots::{ListInputs, SlotDataSource, SlotsService};
+    use http_body_util::BodyExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DiskSource {
+        vms_dir: std::path::PathBuf,
+        degraded: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Value>>>,
+    }
+
+    #[async_trait]
+    impl SlotDataSource for DiskSource {
+        async fn records(&self) -> Vec<Value> {
+            vm2_slot::vm_file::scan_vm_records(self.vms_dir.to_str().unwrap())
+                .0
+                .into_iter()
+                .map(|(_, o)| obj_value(&o))
+                .collect()
+        }
+        async fn inputs(&self, _: &[Value], _: bool) -> ListInputs {
+            ListInputs {
+                openai_degradation: self.degraded.lock().unwrap().clone(),
+                ..ListInputs::default()
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct StubPatchRt {
+        changed: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl SlotPatchRuntime for StubPatchRt {
+        fn routing(&self) -> Value {
+            json!({})
+        }
+        fn account_limits_changed(&self, _: &Value) {}
+        fn resolve_model(&self, m: &str) -> Option<String> {
+            Some(m.to_owned())
+        }
+        async fn sync_auth_scheme(&self, _: &Value, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn project_kernel_config(&self, _: &Value) -> bool {
+            false
+        }
+        async fn push_live_timezone(&self, _: &Value) {}
+        async fn timezone_from_exit(&self, _: &str, _: bool) -> Result<(String, bool), String> {
+            Err("none".into())
+        }
+        async fn raise_memory(&self, _: &Value, _: &Value) -> Value {
+            json!({"ok": false})
+        }
+        fn proxy_row(&self, _: &str) -> Option<Value> {
+            None
+        }
+        async fn rebind_exit(&self, _: &str, _: Option<&str>, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn user_exists(&self, _: &str) -> bool {
+            true
+        }
+        fn afo_config(&self) -> Value {
+            json!({})
+        }
+        fn apply_supplier(&self, _: &str, _: &Value, _: Option<&str>) {}
+        fn scheduler_changed(&self) {
+            self.changed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    async fn read_resp(resp: Response) -> (StatusCode, Value) {
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn codex_patch_saves_pinned_priority_during_normal_and_degraded_and_rejects_invalid() {
+        let root = std::env::temp_dir().join(vm2_slot::lifecycle::power::uuid_v4());
+        let vms_dir = root.join("vms");
+        std::fs::create_dir_all(&vms_dir).unwrap();
+        std::fs::write(
+            vms_dir.join("vm-c1.json"),
+            r#"{"id":"vm-c1","platform":"openai","family":"codex","status":"running","codex":{},"policy":{"priority":8}}"#,
+        )
+        .unwrap();
+        let degraded = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let lc = test_lifecycle_on(&root, Arc::new(NoopRt::default()));
+        let patch_rt = Arc::new(StubPatchRt::default());
+        let slots = Arc::new(
+            SlotsService::new(
+                Arc::new(DiskSource {
+                    vms_dir: vms_dir.clone(),
+                    degraded: degraded.clone(),
+                }),
+                Arc::new(|| 1_800_000_000_000),
+            )
+            .with_lifecycle(lc.clone())
+            .with_patch_runtime(patch_rt.clone()),
+        );
+        let state = crate::state::PanelStateBuilder::new(
+            crate::config::PanelConfig::from_env(crate::config::Env::from_pairs([(
+                "VM2API_ADMIN_USER",
+                "admin",
+            )])),
+            Arc::new(crate::store::MemorySettings::new()),
+            Arc::new(crate::store::MemoryUsers::new()),
+            Arc::new(crate::store::MemorySessions::new()),
+        )
+        .slots(slots.clone())
+        .build();
+        let meta = RequestMeta {
+            method: "PATCH".into(),
+            raw_url: "/api/panel/vms/vm-c1".into(),
+            path: "/api/panel/vms/vm-c1".into(),
+            search: String::new(),
+            headers: crate::node_headers::NodeHeaders::default(),
+            remote_addr: None,
+            encrypted: true,
+        };
+        let auth = AuthContext::master();
+
+        let (st, body) = read_resp(
+            run_patch(
+                &state,
+                &slots,
+                &lc,
+                Some(patch_rt.as_ref()),
+                "vm-c1",
+                json!({"schedule_level": 10}),
+                PanelRole::Admin,
+                &meta,
+                &auth,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["data"]["vm"]["schedule_level"], 10);
+        assert_eq!(body["data"]["vm"]["schedule_level_mode"], "manual");
+        assert_eq!(body["data"]["vm"]["schedule_level_manual"], 10);
+        assert_eq!(patch_rt.changed.load(Ordering::SeqCst), 1);
+        let stored = obj_value(&lc.deps.store.read("vm-c1").unwrap().unwrap());
+        assert_eq!(stored["policy"]["priority"], 10);
+        assert_eq!(stored["policy"]["priorityPinned"], true);
+
+        degraded.lock().unwrap().insert(
+            "vm-c1".into(),
+            json!({"status":"degraded","restricted":false}),
+        );
+        let (st_deg, body_deg) = read_resp(
+            run_patch(
+                &state,
+                &slots,
+                &lc,
+                Some(patch_rt.as_ref()),
+                "vm-c1",
+                json!({"schedule_level": 9}),
+                PanelRole::Admin,
+                &meta,
+                &auth,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st_deg, StatusCode::OK);
+        assert_eq!(body_deg["data"]["vm"]["schedule_level"], 1);
+        assert_eq!(body_deg["data"]["vm"]["schedule_level_mode"], "fixed");
+        assert_eq!(body_deg["data"]["vm"]["schedule_level_manual"], 9);
+        assert_eq!(patch_rt.changed.load(Ordering::SeqCst), 2);
+
+        for invalid in [json!(0), json!(11), json!(5.5)] {
+            let (st_bad, _) = read_resp(
+                run_patch(
+                    &state,
+                    &slots,
+                    &lc,
+                    Some(patch_rt.as_ref()),
+                    "vm-c1",
+                    json!({"schedule_level": invalid}),
+                    PanelRole::Admin,
+                    &meta,
+                    &auth,
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+        }
+        let still_stored = obj_value(&lc.deps.store.read("vm-c1").unwrap().unwrap());
+        assert_eq!(still_stored["policy"]["priority"], 9);
+        assert_eq!(still_stored["policy"]["priorityPinned"], true);
+
+        degraded.lock().unwrap().clear();
+        let (st_auto, body_auto) = read_resp(
+            run_patch(
+                &state,
+                &slots,
+                &lc,
+                Some(patch_rt.as_ref()),
+                "vm-c1",
+                json!({"schedule_level": "auto"}),
+                PanelRole::Admin,
+                &meta,
+                &auth,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st_auto, StatusCode::OK);
+        assert_eq!(body_auto["data"]["vm"]["schedule_level_mode"], "auto");
+        assert!(body_auto["data"]["vm"]["schedule_level_manual"].is_null());
+        let cleared = obj_value(&lc.deps.store.read("vm-c1").unwrap().unwrap());
+        assert!(cleared["policy"].get("priority").is_none());
+        assert!(cleared["policy"].get("priorityPinned").is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
