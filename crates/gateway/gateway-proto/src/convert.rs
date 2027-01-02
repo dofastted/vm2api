@@ -298,6 +298,8 @@ pub struct ClientWireOptions<'a> {
     pub service_tier: Option<&'a str>,
     pub custom_tool_names: &'a BTreeSet<String>,
     pub namespaced_tools: &'a BTreeMap<String, (CompactString, String)>,
+    pub thinking_sig_cipher:
+        Option<&'a std::sync::Arc<crate::thinking_sig_cipher::ThinkingSigCipher>>,
 }
 
 impl Default for ClientWireOptions<'_> {
@@ -307,6 +309,7 @@ impl Default for ClientWireOptions<'_> {
             service_tier: None,
             custom_tool_names: &NO_CUSTOM_TOOL_NAMES,
             namespaced_tools: &NO_NAMESPACED_TOOLS,
+            thinking_sig_cipher: None,
         }
     }
 }
@@ -317,7 +320,11 @@ pub fn build_client_stream_encoder(
 ) -> Box<dyn ClientStreamEncoder> {
     let mut encoder: Box<dyn ClientStreamEncoder> = match endpoint_kind {
         InboundEndpointKind::AnthropicMessages | InboundEndpointKind::AnthropicCountTokens => {
-            Box::new(AnthropicStreamEncoder::new().with_user_agent(opts.user_agent))
+            Box::new(
+                AnthropicStreamEncoder::new()
+                    .with_user_agent(opts.user_agent)
+                    .with_thinking_sig_cipher(opts.thinking_sig_cipher.cloned()),
+            )
         }
         InboundEndpointKind::OpenAiChatCompletions => Box::new(OpenAiChatStreamEncoder::new()),
         InboundEndpointKind::OpenAiResponsesHttp
@@ -377,9 +384,11 @@ impl ClientResponseRenderer for EndpointResponseRenderer<'_> {
         response: &CollectedFlatResponse,
     ) -> Result<RenderedClientResponse, WireError> {
         match self.flavor {
-            RendererFlavor::Anthropic => {
-                AnthropicResponseRenderer.render_with_service_tier(response, self.opts.service_tier)
-            }
+            RendererFlavor::Anthropic => AnthropicResponseRenderer.render_with_options(
+                response,
+                self.opts.service_tier,
+                self.opts.thinking_sig_cipher.map(std::sync::Arc::as_ref),
+            ),
             RendererFlavor::OpenAiChat => OpenAiChatResponseRenderer.render(response),
             RendererFlavor::OpenAiResponses => OpenAiResponsesResponseRenderer
                 .render_with_responses_context(

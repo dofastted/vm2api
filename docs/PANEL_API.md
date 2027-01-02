@@ -211,6 +211,23 @@ VM 列表、详情和创建响应可同时返回 `display_slot_code` 和 `displa
 
 自动受限的槽位在同一轮通过音频和答题复测后解除限制。若 `recovery_warmup_concurrency` 大于 0，恢复后按它和原并发上限的较小值运行 `recovery_warmup_hours` 小时，随后自动回到原并发。整个过程不修改 `schedulable` 或 `max_concurrency`。
 
+### Anthropic 思考签名加密插件
+
+内置插件 ID 为 `anthropic-thinking-signature`（仅管理员可访问），复用 `/api/panel/plugins` 动态路由：
+
+- `GET /api/panel/plugins/anthropic-thinking-signature`：返回插件配置（`active_key_id`、`strip_unencrypted_inbound`、`key_rotated_at`）及实时状态 `stats`：
+  - `status`：`active` / `disabled` / `key_missing`
+  - `effective_enabled`、`algorithm`（`AES-256-GCM`）、`envelope_version`（`v2sig1`）、`nonce_scheme`（`64b-epoch-32b-counter`）、`key_storage`
+  - `active_key` / `retired_keys`：仅含 `key_id`、`fingerprint_sha256`、`created_at`（及 `retired_at`），绝不返回任何密钥材料
+  - `routing_compat`：当前 `preserve_thinking_signatures`、`preserve_thinking_signatures_on_switch`、`thinking_signature_pool_enabled` 状态
+  - `today`：当日（`Asia/Shanghai` `UTC+8`）统计快照，含思考维度（`outbound_thinking_responses`、`outbound_thinking_blocks`、`outbound_redacted_thinking_blocks`、`inbound_thinking_requests`、`inbound_thinking_blocks`）、签名维度（`outbound_signatures`、`inbound_encrypted_signatures`、`inbound_plaintext_signatures`）与加解密维度（`encrypted_count`、`encrypted_stream_count`、`encrypted_non_stream_count`、`decrypted_count`、`decrypted_active_key_count`、`decrypted_retired_key_count`、`decrypt_failed_count`、`plaintext_passthrough_count`、`plaintext_stripped_count`、`plain_signature_bytes`、`encrypted_signature_bytes`、`last_encrypt_at_ms`、`last_decrypt_at_ms`、`last_op_duration_ns`）
+  - `last_self_test`：最近一次无损往返自检报告
+- `PUT /api/panel/plugins/anthropic-thinking-signature`：
+  - 支持 `{ enabled?: boolean, strip_unencrypted_inbound?: boolean }` 更新开关与入站策略；首次开启且本机从未初始化密钥时自动生成首把本地 256-bit 密钥；若数据库已记录 `active_key_id` 但本机缺失对应密钥文件，返回 `409 thinking_sig_key_missing`
+  - 支持 `{ action: "generate_key" | "rotate_key" | "prune_retired_keys" }` 管理本地密钥环（平滑轮换保留最近 3 把旧密钥）
+- `POST /api/panel/plugins/anthropic-thinking-signature/run`：执行一次本机无损往返 + 篡改拦截自检并返回 `{ plugin_id, report }`（不污染当日真实流量计数）。
+- `POST /api/panel/plugins/anthropic-thinking-signature/recover`：返回 `400 unsupported`。
+
 ### 调度状态（四态）
 
 列表与详情的 `schedule_state` 只有四个值，调度与面板读同一个判定（`src/lib/pool/schedule-state.mjs`）：

@@ -42,6 +42,8 @@ use vm2_store::repos::plugins::{PluginRecord, PluginRunRecord, PluginSlotStateRe
 use crate::cp_routes::CpRoutesState;
 use crate::cp_wire::monitors::Shared as MonitorShared;
 use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
+use crate::cp_wire::thinking_sig_plugin::ThinkingSignaturePlugin;
+use gateway_proto::thinking_sig_cipher::PLUGIN_ID as THINKING_SIG_PLUGIN_ID;
 
 pub(crate) type DegradedUpdate = Arc<dyn Fn(&PluginSlotStateRecord) + Send + Sync>;
 
@@ -1101,6 +1103,7 @@ pub struct GatewayPlugins {
     pub pelican_bicycle: Arc<PelicanBicycleMonitor>,
     pub dubias_fingerprint: Arc<DubiasFingerprintMonitor>,
     pub claude_translation: Arc<TranslationPlugin>,
+    pub thinking_signature: Arc<ThinkingSignaturePlugin>,
     routing: Arc<dyn Fn() -> serde_json::Value + Send + Sync>,
 }
 
@@ -1109,6 +1112,8 @@ impl GatewayPlugins {
         world: Arc<GatewayOpenAiDegradedWorld>,
         translation_world: Arc<GatewayTranslationWorld>,
         translation: Arc<Engine>,
+        thinking_sig_cipher: Arc<gateway_proto::thinking_sig_cipher::ThinkingSigCipher>,
+        data_dir: std::path::PathBuf,
         routing: Arc<dyn Fn() -> serde_json::Value + Send + Sync>,
     ) -> Self {
         let now: Arc<dyn Fn() -> i64 + Send + Sync> =
@@ -1116,6 +1121,12 @@ impl GatewayPlugins {
         let degraded = Arc::new(OpenAiDegradedMonitor::new(
             Arc::clone(&world) as Arc<dyn OpenAiDegradedWorld>,
             Arc::clone(&now),
+        ));
+        let thinking_signature = Arc::new(ThinkingSignaturePlugin::new(
+            thinking_sig_cipher,
+            world.store.clone(),
+            data_dir,
+            Arc::clone(&routing),
         ));
         let probe_world = Arc::new(ProbePluginWorld {
             base: world,
@@ -1133,7 +1144,87 @@ impl GatewayPlugins {
                 translation_world,
                 std::env::var("DEEPSEEK_API_KEY").ok(),
             )),
+            thinking_signature,
             routing,
+        }
+    }
+
+    pub async fn load_thinking_signature(&self, at_promotion: bool) {
+        let plugin = Arc::clone(&self.thinking_signature);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), plugin.load()).await;
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                self.thinking_signature.mark_load_failed();
+                tracing::warn!(
+                    %error,
+                    at_promotion,
+                    "[plugin:anthropic-thinking-signature] settings load failed; fail-safe disabled until reload succeeds"
+                );
+                self.spawn_thinking_signature_reload_loop();
+            }
+            Err(_) => {
+                self.thinking_signature.mark_load_failed();
+                tracing::warn!(
+                    at_promotion,
+                    "[plugin:anthropic-thinking-signature] settings load timed out after 5s; fail-safe disabled until reload succeeds"
+                );
+                self.spawn_thinking_signature_reload_loop();
+            }
+        }
+    }
+
+    fn spawn_thinking_signature_reload_loop(&self) {
+        if !self.thinking_signature.try_start_reload_loop() {
+            return;
+        }
+        let plugin = Arc::clone(&self.thinking_signature);
+        tokio::spawn(async move {
+            struct LoopReset(Arc<ThinkingSignaturePlugin>);
+            impl Drop for LoopReset {
+                fn drop(&mut self) {
+                    self.0.finish_reload_loop();
+                }
+            }
+            let _reset = LoopReset(Arc::clone(&plugin));
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                if !plugin.cipher().snapshot().load_error {
+                    break;
+                }
+                let reloaded = matches!(
+                    tokio::time::timeout(std::time::Duration::from_secs(5), plugin.load()).await,
+                    Ok(Ok(()))
+                );
+                if reloaded {
+                    tracing::info!(
+                        "[plugin:anthropic-thinking-signature] settings re-read; stored settings back in force"
+                    );
+                    break;
+                }
+            }
+        });
+    }
+
+    pub async fn flush_thinking_signature_stats(&self) {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.thinking_signature.flush_stats(),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    %error,
+                    "[plugin:anthropic-thinking-signature] stats flush failed"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "[plugin:anthropic-thinking-signature] stats flush timed out after 5s"
+                );
+            }
         }
     }
 
@@ -1210,6 +1301,7 @@ impl PluginRuntime for GatewayPlugins {
             .summary()
             .await
             .map_err(map_translation)?;
+        let thinking_sig = self.thinking_signature.summary().await?;
         let pelican = self.pelican_bicycle.summary().await.map_err(map_err)?;
         let dubias = self.dubias_fingerprint.summary().await.map_err(map_err)?;
         Ok(plugins_list_payload(vec![
@@ -1217,10 +1309,14 @@ impl PluginRuntime for GatewayPlugins {
             pelican,
             dubias,
             translation,
+            thinking_sig,
         ]))
     }
 
     async fn get_plugin(&self, id: &str, runs_limit: i64) -> Result<Value, PluginApiError> {
+        if id == THINKING_SIG_PLUGIN_ID {
+            return self.thinking_signature.summary().await;
+        }
         if id == TRANSLATION_PLUGIN_ID {
             return self
                 .claude_translation
@@ -1252,6 +1348,9 @@ impl PluginRuntime for GatewayPlugins {
     }
 
     async fn update_plugin(&self, id: &str, body: &Value) -> Result<Value, PluginApiError> {
+        if id == THINKING_SIG_PLUGIN_ID {
+            return self.thinking_signature.update(body).await;
+        }
         if id == TRANSLATION_PLUGIN_ID {
             return self
                 .claude_translation
@@ -1272,6 +1371,9 @@ impl PluginRuntime for GatewayPlugins {
     }
 
     async fn run_plugin(&self, id: &str, body: &Value) -> Result<Value, PluginApiError> {
+        if id == THINKING_SIG_PLUGIN_ID {
+            return self.thinking_signature.run_self_test().await;
+        }
         if id == TRANSLATION_PLUGIN_ID {
             let redaction = self.translation_redaction();
             return self
@@ -1326,7 +1428,7 @@ impl PluginRuntime for GatewayPlugins {
     }
 
     async fn recover_plugin_slot(&self, id: &str, body: &Value) -> Result<Value, PluginApiError> {
-        if id == TRANSLATION_PLUGIN_ID {
+        if id == TRANSLATION_PLUGIN_ID || id == THINKING_SIG_PLUGIN_ID {
             return Err(PluginApiError::bad_request(
                 "unsupported",
                 "该插件没有槽位可恢复",
@@ -1511,6 +1613,22 @@ pub fn register_jobs(runner: &Arc<JobRunner>, plugins: Arc<GatewayPlugins>) {
                 match mon.maybe_run_scheduled().await {
                     Some(_) => Ok(JobOutcome::Done),
                     None => Ok(JobOutcome::Skipped("not_due_or_disabled".into())),
+                }
+            }
+        }),
+    );
+    let sig_plugin = Arc::clone(&plugins.thinking_signature);
+    runner.register(
+        JobSpec::leader("plugin-thinking-signature-stats", Duration::from_secs(15))
+            .initial_delay(Duration::from_secs(15))
+            .timeout(Duration::from_secs(10)),
+        job(move |_ctx| {
+            let sig_plugin = Arc::clone(&sig_plugin);
+            async move {
+                match sig_plugin.flush_stats().await {
+                    Ok(true) => Ok(JobOutcome::Done),
+                    Ok(false) => Ok(JobOutcome::Skipped("clean".into())),
+                    Err(e) => Err(e),
                 }
             }
         }),
@@ -1946,12 +2064,14 @@ mod translation_store_tests {
     const PLUGIN_TABLES: &str = include_str!("../../../../../migrations/039_plugins.sql");
 
     async fn pg_pool() -> Option<(String, deadpool_postgres::Pool)> {
+        static NEXT_SCHEMA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let base_url = gateway_store::test_pg_url()?;
+        let seq = NEXT_SCHEMA.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_micros() % 1_000_000)
             .unwrap_or_default();
-        let schema = format!("xt_plugins_{}_{unique}", std::process::id());
+        let schema = format!("xt_plugins_{}_{unique}_{seq}", std::process::id());
         let admin = gateway_store::build_pg_pool(&base_url, 2).expect("admin pg pool");
         admin
             .get()
@@ -2105,6 +2225,206 @@ mod translation_store_tests {
         );
         assert!(transport.keys().is_empty());
 
+        pool.get()
+            .await
+            .expect("client")
+            .batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .await
+            .expect("drop schema");
+    }
+
+    #[tokio::test]
+    async fn thinking_sig_plugin_persists_local_0600_key_without_leaking_to_pg_and_detects_missing_key()
+     {
+        let Some((schema, pool)) = pg_pool().await else {
+            return;
+        };
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "vm2api-tsig-test-{}-{}",
+            std::process::id(),
+            vm2_jscompat::time::now_millis() as u64
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let st = store(&pool, Some("secret-tsig"));
+        let cipher = Arc::new(gateway_proto::thinking_sig_cipher::ThinkingSigCipher::new());
+        let routing: Arc<dyn Fn() -> Value + Send + Sync> = Arc::new(|| {
+            json!({
+                "compatibility": { "preserve_thinking_signatures": true }
+            })
+        });
+        let plugin = Arc::new(ThinkingSignaturePlugin::new(
+            Arc::clone(&cipher),
+            st.clone(),
+            tmp_dir.clone(),
+            Arc::clone(&routing),
+        ));
+        plugin.load().await.unwrap();
+        let initial = plugin.summary().await.unwrap();
+        assert_eq!(initial["stats"]["status"], "disabled");
+
+        // First enable auto-generates 0600 local key file and stores only key_id in PG.
+        let enabled = plugin.update(&json!({ "enabled": true })).await.unwrap();
+        assert_eq!(enabled["stats"]["status"], "active");
+        let active_kid = enabled["stats"]["active_key"]["key_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let key_file = tmp_dir.join(crate::cp_wire::thinking_sig_plugin::KEY_FILE_NAME);
+        assert!(key_file.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "local key file must be 0600");
+        }
+        let disk_raw = std::fs::read_to_string(&key_file).unwrap();
+        let disk_val: Value = serde_json::from_str(&disk_raw).unwrap();
+        let raw_b64 = disk_val["active"]["key_b64"].as_str().unwrap();
+        assert!(
+            !enabled.to_string().contains(raw_b64),
+            "API must never return raw key"
+        );
+
+        let pg_row: String = pool
+            .get()
+            .await
+            .unwrap()
+            .query_one(
+                "SELECT config_json FROM plugins WHERE id = $1",
+                &[&THINKING_SIG_PLUGIN_ID],
+            )
+            .await
+            .unwrap()
+            .get("config_json");
+        assert!(
+            !pg_row.contains(raw_b64),
+            "PG config_json must never contain key material"
+        );
+
+        // Rotate key and prune retired keys.
+        let rotated = plugin
+            .update(&json!({ "action": "rotate_key" }))
+            .await
+            .unwrap();
+        assert_ne!(
+            rotated["stats"]["active_key"]["key_id"].as_str().unwrap(),
+            active_kid
+        );
+        assert_eq!(
+            rotated["stats"]["retired_keys"].as_array().unwrap().len(),
+            1
+        );
+        let pruned = plugin
+            .update(&json!({ "action": "prune_retired_keys" }))
+            .await
+            .unwrap();
+        let pruned_kid = pruned["stats"]["active_key"]["key_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(pruned["stats"]["retired_keys"].as_array().unwrap().len(), 0);
+
+        // P2-9: Record pending traffic BEFORE self-test; self-test drains & persists once,
+        // so subsequent flush_stats() returns false and restarted count stays 1 (no double-count).
+        let _ = cipher.encrypt_outbound(
+            "sig_for_flush",
+            gateway_ir::VendorProto::Anthropic,
+            Some("vm-1"),
+            true,
+        );
+        let test_res = plugin.run_self_test().await.unwrap();
+        assert_eq!(test_res["report"]["ok"], true);
+        assert!(
+            !plugin.flush_stats().await.unwrap(),
+            "run_self_test must already drain pending deltas so flush_stats does not double-count"
+        );
+
+        let cipher2 = Arc::new(gateway_proto::thinking_sig_cipher::ThinkingSigCipher::new());
+        let restarted = ThinkingSignaturePlugin::new(
+            Arc::clone(&cipher2),
+            st.clone(),
+            tmp_dir.clone(),
+            Arc::clone(&routing),
+        );
+        restarted.load().await.unwrap();
+        assert!(cipher2.is_enabled());
+        assert_eq!(
+            restarted.summary().await.unwrap()["stats"]["today"]["encrypted_stream_count"],
+            json!(1)
+        );
+
+        // P1-3: Rotate so disk holds active=K3, retired=[K2], then rewind PG config_json to K2
+        // to simulate a restored DB whose expected key is only in retired -> prune must be rejected.
+        let rotated_k3 = plugin
+            .update(&json!({ "action": "rotate_key" }))
+            .await
+            .unwrap();
+        let k3_kid = rotated_k3["stats"]["active_key"]["key_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(k3_kid, pruned_kid);
+        pool.get()
+            .await
+            .unwrap()
+            .execute(
+                "UPDATE plugins SET config_json = $2 WHERE id = $1",
+                &[
+                    &THINKING_SIG_PLUGIN_ID,
+                    &json!({ "active_key_id": pruned_kid }).to_string(),
+                ],
+            )
+            .await
+            .unwrap();
+        let cipher_mm = Arc::new(gateway_proto::thinking_sig_cipher::ThinkingSigCipher::new());
+        let mismatch = Arc::new(ThinkingSignaturePlugin::new(
+            Arc::clone(&cipher_mm),
+            st.clone(),
+            tmp_dir.clone(),
+            Arc::clone(&routing),
+        ));
+        mismatch.load().await.unwrap();
+        assert!(!cipher_mm.is_enabled());
+        assert_eq!(
+            mismatch.summary().await.unwrap()["stats"]["status"],
+            "key_missing"
+        );
+        assert_eq!(
+            mismatch
+                .update(&json!({ "action": "prune_retired_keys" }))
+                .await
+                .unwrap_err()
+                .code,
+            "thinking_sig_key_missing"
+        );
+
+        // Remove local key file to simulate cross-VPS restore -> fail-safe key_missing.
+        std::fs::remove_file(&key_file).unwrap();
+        let cipher3 = Arc::new(gateway_proto::thinking_sig_cipher::ThinkingSigCipher::new());
+        let missing = Arc::new(ThinkingSignaturePlugin::new(
+            Arc::clone(&cipher3),
+            st,
+            tmp_dir.clone(),
+            routing,
+        ));
+        missing.load().await.unwrap();
+        assert!(!cipher3.is_enabled());
+        assert_eq!(
+            missing.summary().await.unwrap()["stats"]["status"],
+            "key_missing"
+        );
+        assert_eq!(
+            missing
+                .update(&json!({ "enabled": true }))
+                .await
+                .unwrap_err()
+                .code,
+            "thinking_sig_key_missing"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         pool.get()
             .await
             .expect("client")

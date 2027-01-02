@@ -81,6 +81,7 @@ vm2-slot.workspace = true
 vm2-slotjobs.workspace = true
 vm2-store.workspace = true
 webpki-roots.workspace = true
+zeroize.workspace = true
 zstd.workspace = true
 
 [build-dependencies]

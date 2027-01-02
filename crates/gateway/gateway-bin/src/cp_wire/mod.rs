@@ -34,5 +34,6 @@ pub mod slots;
 pub mod smtp;
 pub mod telegram;
 pub mod telemetry;
+pub mod thinking_sig_plugin;
 pub mod usage;
 pub mod usage_log_bridge;

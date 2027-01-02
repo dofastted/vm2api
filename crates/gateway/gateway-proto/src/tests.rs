@@ -7303,3 +7303,446 @@ fn is_anthropic_claude_model_accepts_only_anthropic_models() {
         );
     }
 }
+
+fn make_enabled_thinking_sig_cipher(
+    seed: u8,
+) -> std::sync::Arc<crate::thinking_sig_cipher::ThinkingSigCipher> {
+    let raw = crate::thinking_sig_cipher::RawKeyBytes::from_bytes([seed; 32]);
+    let key_id = raw.key_id();
+    let fingerprint_sha256 = raw.fingerprint_sha256();
+    let cipher = std::sync::Arc::new(crate::thinking_sig_cipher::ThinkingSigCipher::new());
+    cipher
+        .apply_config(crate::thinking_sig_cipher::CipherConfigInput {
+            configured_enabled: true,
+            strip_unencrypted_inbound: false,
+            key_missing: false,
+            active_key: Some(crate::thinking_sig_cipher::ActiveKeyMaterial {
+                key_id,
+                fingerprint_sha256,
+                created_at: "2027-01-02T00:00:00.000Z".to_owned(),
+                raw,
+            }),
+            retired_keys: Vec::new(),
+        })
+        .unwrap();
+    cipher
+}
+
+#[tokio::test]
+async fn o1_sse_merges_and_encrypts_thinking_sig_after_persona_tail_and_on_max_tokens_recovery() {
+    let cipher = make_enabled_thinking_sig_cipher(0x31);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+    let cfg = SseProcessorConfig {
+        origin_account_id: Some(CompactString::const_new("slot-o1")),
+        persona_mask: PersonaResponseMaskConfig::build(
+            &["hello Claude!".to_owned()],
+            &std::collections::HashSet::new(),
+            "Assistant",
+            false,
+        ),
+        ..Default::default()
+    };
+    let mut proc =
+        SseStreamProcessor::with_config(SseMode::Realtime, SseTransformPlan::RawFastPath, cfg, tx)
+            .with_thinking_sig_cipher(Some(cipher.clone()));
+
+    let stream = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_o1\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"init_\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hello Claude\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"part1_\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"part2\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"REDACTED_KEEP\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+    proc.push_chunk(stream.as_bytes()).await.unwrap();
+    let _outcome = proc.finish().await.unwrap();
+
+    let mut out = String::new();
+    while let Ok(chunk) = rx.try_recv() {
+        out.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    assert!(
+        !out.contains("init_"),
+        "inline start signature must not leak"
+    );
+    assert!(!out.contains("part1_"), "raw delta signature must not leak");
+    assert!(
+        out.contains("REDACTED_KEEP"),
+        "redacted_thinking must stay intact"
+    );
+
+    // Verify ordering: last thinking_delta MUST precede the encrypted signature_delta.
+    let last_thinking_pos = out.rfind("\"thinking_delta\"").expect("thinking_delta");
+    let sig_pos = out
+        .find("\"signature_delta\"")
+        .expect("encrypted signature_delta");
+    assert!(
+        last_thinking_pos < sig_pos,
+        "flushed thinking_delta tail must precede encrypted signature_delta:\n{out}"
+    );
+    assert_eq!(out.matches("\"signature_delta\"").count(), 1);
+
+    let sig_line = out
+        .lines()
+        .find(|l| l.contains("\"signature_delta\""))
+        .unwrap()
+        .strip_prefix("data:")
+        .unwrap()
+        .trim();
+    let sig_ev: serde_json::Value = serde_json::from_str(sig_line).unwrap();
+    let env = sig_ev["delta"]["signature"].as_str().unwrap();
+    let dec = cipher.open_envelope_unchecked(env).unwrap();
+    assert_eq!(dec.raw_signature, "init_part1_part2");
+    assert_eq!(dec.origin_account_id.as_deref(), Some("slot-o1"));
+
+    // Recoverable thinking-only max_tokens stream without content_block_stop must still emit encrypted sig.
+    let (tx2, mut rx2) = tokio::sync::mpsc::channel::<Bytes>(64);
+    let mut proc2 = SseStreamProcessor::with_config(
+        SseMode::Realtime,
+        SseTransformPlan::RawFastPath,
+        SseProcessorConfig {
+            native_handoff: true,
+            origin_account_id: Some(CompactString::const_new("slot-rec")),
+            ..Default::default()
+        },
+        tx2,
+    )
+    .with_thinking_sig_cipher(Some(cipher.clone()));
+    let truncated = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_rec\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"still thinking\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"rec_sig_raw\"}}\n\n",
+        "event: kin_provider_result\ndata: {\"type\":\"kin_provider_result\",\"schema_version\":2,\"http_status\":200,\"provider_complete\":true,\"usage_complete\":true,\"stop_reason\":\"max_tokens\",\"message_id\":\"msg_rec\",\"model\":\"claude-sonnet-4-6\",\"validation_error\":{\"message\":\"native request completed without response content\"},\"usage\":{\"input_tokens\":5,\"output_tokens\":100}}\n\n",
+    );
+    proc2.push_chunk(truncated.as_bytes()).await.unwrap();
+    let out2_meta = proc2.finish().await.unwrap();
+    assert_eq!(out2_meta.stop_reason.as_deref(), Some("max_tokens"));
+    let mut out2 = String::new();
+    while let Ok(chunk) = rx2.try_recv() {
+        out2.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    assert!(!out2.contains("rec_sig_raw"));
+    let rec_sig_line = out2
+        .lines()
+        .find(|l| l.contains("\"signature_delta\""))
+        .expect("recovery stream must flush encrypted signature_delta")
+        .strip_prefix("data:")
+        .unwrap()
+        .trim();
+    let rec_ev: serde_json::Value = serde_json::from_str(rec_sig_line).unwrap();
+    let rec_env = rec_ev["delta"]["signature"].as_str().unwrap();
+    assert_eq!(
+        cipher
+            .open_envelope_unchecked(rec_env)
+            .unwrap()
+            .raw_signature,
+        "rec_sig_raw"
+    );
+
+    let today = cipher.today_stats(crate::thinking_sig_cipher::now_epoch_ms());
+    assert_eq!(today.outbound_thinking_responses, 2);
+    assert_eq!(today.outbound_thinking_blocks, 2);
+    assert_eq!(today.outbound_redacted_thinking_blocks, 1);
+    assert_eq!(today.encrypted_stream_count, 2);
+}
+
+#[test]
+fn o2_o3_o4_encrypt_thinking_signatures_only_and_leave_ir_clean() {
+    let cipher = make_enabled_thinking_sig_cipher(0x52);
+
+    // O2: AnthropicStreamEncoder (both standard and `with_cc_echo` construction paths)
+    let caller_id = crate::cc_identity::CcIdentity::capture(
+        &json!({ "metadata": { "user_id": { "sessionId": "cc-sess", "deviceId": "cc-dev" } } }),
+        &HeaderMap::new(),
+    );
+    let echo = caller_id
+        .project(
+            json!({ "metadata": { "user_id": { "session_id": "slot-sess", "device_id": "slot-dev" } } })
+                .as_object()
+                .unwrap(),
+        )
+        .expect("cc echo projection");
+    use crate::wire::ClientStreamEncoder as _;
+    let mut enc = crate::wire::anthropic::AnthropicStreamEncoder::new()
+        .with_cc_echo(echo)
+        .with_thinking_sig_cipher(Some(cipher.clone()));
+    let mut sse_buf = bytes::BytesMut::new();
+    enc.encode(
+        gateway_ir::FlatStreamEvent::ThinkingDelta {
+            index: 0,
+            text: "reason".to_owned(),
+        },
+        &mut sse_buf,
+    )
+    .unwrap();
+    enc.encode(
+        gateway_ir::FlatStreamEvent::ThinkingSignature {
+            index: 0,
+            signature: gateway_ir::VendorSignature::new(
+                gateway_ir::VendorProto::Anthropic,
+                Some(CompactString::const_new("vm-o2")),
+                "o2_raw_sig",
+            ),
+        },
+        &mut sse_buf,
+    )
+    .unwrap();
+    enc.encode(
+        gateway_ir::FlatStreamEvent::Stop {
+            reason: gateway_ir::FlatStopReason::EndTurn,
+            stop_sequence: None,
+            safeguard_results: None,
+        },
+        &mut sse_buf,
+    )
+    .unwrap();
+    let sse_str = std::str::from_utf8(&sse_buf).unwrap();
+    assert!(!sse_str.contains("o2_raw_sig"));
+    let o2_line = sse_str
+        .lines()
+        .find(|l| l.contains("\"signature_delta\""))
+        .unwrap()
+        .strip_prefix("data:")
+        .unwrap()
+        .trim();
+    let o2_val: serde_json::Value = serde_json::from_str(o2_line).unwrap();
+    let o2_dec = cipher
+        .open_envelope_unchecked(o2_val["delta"]["signature"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(o2_dec.raw_signature, "o2_raw_sig");
+    assert_eq!(o2_dec.origin_account_id.as_deref(), Some("vm-o2"));
+
+    // O3: finalize_native_anthropic_json_with_cipher leaves server_tool_use and redacted_thinking untouched.
+    let raw_json = json!({
+        "id": "msg_o3",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4-6",
+        "content": [
+            {"type": "thinking", "thinking": "t", "signature": "o3_sig_raw"},
+            {"type": "redacted_thinking", "data": "o3_redacted_keep"},
+            {"type": "server_tool_use", "id": "srv_1", "name": "web_search", "input": {}, "signature": "o3_srv_keep"}
+        ],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 1, "output_tokens": 1}
+    })
+    .to_string();
+    let o3 = crate::wire::anthropic::finalize_native_anthropic_json_with_cipher(
+        raw_json.as_bytes(),
+        Some("vm-o3"),
+        None,
+        None,
+        None,
+        None,
+        Some(cipher.as_ref()),
+    )
+    .unwrap();
+    let o3_val: serde_json::Value = serde_json::from_slice(&o3.body_bytes).unwrap();
+    let o3_env = o3_val["content"][0]["signature"].as_str().unwrap();
+    assert_ne!(o3_env, "o3_sig_raw");
+    assert_eq!(
+        cipher
+            .open_envelope_unchecked(o3_env)
+            .unwrap()
+            .raw_signature,
+        "o3_sig_raw"
+    );
+    assert_eq!(o3_val["content"][1]["data"], "o3_redacted_keep");
+    assert_eq!(o3_val["content"][2]["signature"], "o3_srv_keep");
+
+    // Disabled cipher keeps raw bytes verbatim.
+    let off = crate::thinking_sig_cipher::ThinkingSigCipher::new();
+    let o3_off = crate::wire::anthropic::finalize_native_anthropic_json_with_cipher(
+        raw_json.as_bytes(),
+        Some("vm-o3"),
+        None,
+        None,
+        None,
+        None,
+        Some(&off),
+    )
+    .unwrap();
+    assert_eq!(o3_off.body_bytes.as_ref(), raw_json.as_bytes());
+
+    // O4: AnthropicResponseRenderer encrypts output JSON without mutating CollectedFlatResponse.
+    let collected = gateway_ir::CollectedFlatResponse {
+        message_id: "msg_o4".to_owned(),
+        model: "claude-sonnet-4-6".to_owned(),
+        blocks: vec![gateway_ir::FlatBlock::Thinking {
+            text: Some("plan".to_owned()),
+            signature: Some(gateway_ir::VendorSignature::new(
+                gateway_ir::VendorProto::Gemini,
+                Some(CompactString::const_new("gem-o4")),
+                "o4_gem_raw_sig",
+            )),
+            sealed: None,
+        }],
+        ..Default::default()
+    };
+    let o4 = crate::wire::anthropic::AnthropicResponseRenderer
+        .render_with_options(&collected, None, Some(cipher.as_ref()))
+        .unwrap();
+    let o4_val: serde_json::Value = serde_json::from_slice(&o4.body).unwrap();
+    let o4_env = o4_val["content"][0]["signature"].as_str().unwrap();
+    let o4_dec = cipher.open_envelope_unchecked(o4_env).unwrap();
+    assert_eq!(o4_dec.proto, gateway_ir::VendorProto::Gemini);
+    assert_eq!(o4_dec.raw_signature, "o4_gem_raw_sig");
+    assert_eq!(o4_dec.origin_account_id.as_deref(), Some("gem-o4"));
+    // Verify original IR untouched.
+    match &collected.blocks[0] {
+        gateway_ir::FlatBlock::Thinking {
+            signature: Some(sig),
+            ..
+        } => assert_eq!(sig.raw_signature, "o4_gem_raw_sig"),
+        _ => panic!("expected thinking block"),
+    }
+
+    let today = cipher.today_stats(crate::thinking_sig_cipher::now_epoch_ms());
+    assert_eq!(today.encrypted_stream_count, 1);
+    assert_eq!(today.encrypted_non_stream_count, 2);
+}
+
+#[tokio::test]
+async fn thinking_sig_sse_message_start_content_and_pinned_hot_toggle() {
+    // 1. Standalone message_start.message.content thinking block encrypted before message_delta.
+    let cipher = make_enabled_thinking_sig_cipher(0x71);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    let mut proc = SseStreamProcessor::with_config(
+        SseMode::Realtime,
+        SseTransformPlan::RawFastPath,
+        SseProcessorConfig {
+            origin_account_id: Some(CompactString::const_new("vm-ms")),
+            ..Default::default()
+        },
+        tx,
+    )
+    .with_thinking_sig_cipher(Some(cipher.clone()));
+
+    let standalone = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ms1\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"init plan\",\"signature\":\"MS_INIT_SIG_ONLY\"}]}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+    proc.push_chunk(standalone.as_bytes()).await.unwrap();
+    let outcome = proc.finish().await.unwrap();
+    assert!(outcome.terminal_verified);
+
+    let mut out1 = String::new();
+    while let Ok(chunk) = rx.try_recv() {
+        out1.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    assert!(
+        !out1.contains("MS_INIT_SIG_ONLY"),
+        "message_start.message.content leaked plaintext signature: {out1}"
+    );
+    let env_idx = out1
+        .find("v2sig1.")
+        .expect("encrypted signature_delta emitted");
+    let env_end = out1[env_idx..].find('"').unwrap() + env_idx;
+    let dec = cipher
+        .open_envelope_unchecked(&out1[env_idx..env_end])
+        .unwrap();
+    assert_eq!(dec.raw_signature, "MS_INIT_SIG_ONLY");
+    assert_eq!(dec.origin_account_id.as_deref(), Some("vm-ms"));
+    let delta_pos = out1.find("event: message_delta").unwrap();
+    assert!(
+        env_idx < delta_pos,
+        "encrypted signature_delta must precede message_delta: {out1}"
+    );
+
+    // 2. message_start initial signature + signature_delta + content_block_stop coalesce into one envelope.
+    let (tx2, mut rx2) = tokio::sync::mpsc::channel(32);
+    let mut proc2 = SseStreamProcessor::with_config(
+        SseMode::Realtime,
+        SseTransformPlan::RawFastPath,
+        SseProcessorConfig {
+            origin_account_id: Some(CompactString::const_new("vm-ms")),
+            ..Default::default()
+        },
+        tx2,
+    )
+    .with_thinking_sig_cipher(Some(cipher.clone()));
+    let partial = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ms2\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"init\",\"signature\":\"PART_A_\"}]}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"PART_B\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+    proc2.push_chunk(partial.as_bytes()).await.unwrap();
+    proc2.finish().await.unwrap();
+    let mut out2 = String::new();
+    while let Ok(chunk) = rx2.try_recv() {
+        out2.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    assert!(!out2.contains("PART_A_") && !out2.contains("PART_B"));
+    assert_eq!(out2.matches("v2sig1.").count(), 1);
+    let idx2 = out2.find("v2sig1.").unwrap();
+    let end2 = out2[idx2..].find('"').unwrap() + idx2;
+    assert_eq!(
+        cipher
+            .open_envelope_unchecked(&out2[idx2..end2])
+            .unwrap()
+            .raw_signature,
+        "PART_A_PART_B"
+    );
+
+    // 3. Disabling cipher mid-stream after start keeps the stream pinned until flush.
+    let toggle_cipher = make_enabled_thinking_sig_cipher(0x82);
+    let (tx3, mut rx3) = tokio::sync::mpsc::channel(32);
+    let mut proc3 = SseStreamProcessor::with_config(
+        SseMode::Realtime,
+        SseTransformPlan::RawFastPath,
+        SseProcessorConfig {
+            origin_account_id: Some(CompactString::const_new("vm-pin")),
+            ..Default::default()
+        },
+        tx3,
+    )
+    .with_thinking_sig_cipher(Some(toggle_cipher.clone()));
+    let head = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_pin\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[]}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"pin\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"PINNED_HALF_1_\"}}\n\n",
+    );
+    proc3.push_chunk(head.as_bytes()).await.unwrap();
+
+    // Hot-disable plugin mid-block before the second delta and stop event.
+    toggle_cipher
+        .apply_config(crate::thinking_sig_cipher::CipherConfigInput {
+            configured_enabled: false,
+            strip_unencrypted_inbound: false,
+            key_missing: false,
+            active_key: None,
+            retired_keys: Vec::new(),
+        })
+        .unwrap();
+    assert!(!toggle_cipher.is_enabled());
+
+    let tail = concat!(
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"PINNED_HALF_2\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+    proc3.push_chunk(tail.as_bytes()).await.unwrap();
+    proc3.finish().await.unwrap();
+
+    let mut out3 = String::new();
+    while let Ok(chunk) = rx3.try_recv() {
+        out3.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    assert!(!out3.contains("PINNED_HALF_1_") && !out3.contains("PINNED_HALF_2"));
+    let idx3 = out3
+        .find("v2sig1.")
+        .expect("pinned snapshot must still flush encrypted signature after hot disable");
+    let end3 = out3[idx3..].find('"').unwrap() + idx3;
+    // Open with a fresh cipher holding the original key since toggle_cipher was disabled.
+    let verifier = make_enabled_thinking_sig_cipher(0x82);
+    let dec3 = verifier.open_envelope_unchecked(&out3[idx3..end3]).unwrap();
+    assert_eq!(dec3.raw_signature, "PINNED_HALF_1_PINNED_HALF_2");
+    assert_eq!(dec3.origin_account_id.as_deref(), Some("vm-pin"));
+}

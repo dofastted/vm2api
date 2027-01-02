@@ -3896,6 +3896,7 @@ pub struct WiredGatewayRuntime {
     pub agent_sessions: Arc<AgentSessionClient>,
     pub(crate) codex_per_slot_refresher: Arc<CodexPerSlotRefresher>,
     pub translation: Arc<gateway_translation::engine::Engine>,
+    pub thinking_sig_cipher: Arc<gateway_proto::thinking_sig_cipher::ThinkingSigCipher>,
     engine: Arc<SchedulerEngine>,
     vm2_risk_engine: Arc<Vm2RiskEngine>,
     rust_topology_controller: Option<RustTopologyController>,
@@ -4090,6 +4091,8 @@ impl WiredGatewayRuntime {
         translation.attach_store(Arc::new(crate::cp_wire::plugins::GatewaySentStore(
             Arc::clone(&store.cache),
         )));
+        let thinking_sig_cipher =
+            Arc::new(gateway_proto::thinking_sig_cipher::ThinkingSigCipher::new());
 
         let mut failover_builder = FailoverRunner::new(
             Arc::clone(&engine),
@@ -4110,9 +4113,10 @@ impl WiredGatewayRuntime {
         .with_anthropic_quota_persist_hook(anthropic_quota_persist_hook)
         .with_codex_per_slot_refresh_hook(Arc::clone(&codex_per_slot_refresher).as_hook())
         .with_codex_degraded_passive_hook(codex_degraded_passive_hook)
-        .with_prompt_translator(Arc::new(
-            crate::cp_wire::plugins::GatewayPromptTranslator(Arc::clone(&translation)),
-        ));
+        .with_prompt_translator(Arc::new(crate::cp_wire::plugins::GatewayPromptTranslator(
+            Arc::clone(&translation),
+        )))
+        .with_thinking_sig_cipher(Arc::clone(&thinking_sig_cipher));
         if let Some(ref gap_cli) = google_ai_plan_client {
             failover_builder = failover_builder.with_google_ai_plan_client(Arc::clone(gap_cli));
         }
@@ -4629,6 +4633,7 @@ impl WiredGatewayRuntime {
             agent_sessions,
             codex_per_slot_refresher,
             translation,
+            thinking_sig_cipher,
             engine,
             vm2_risk_engine,
             rust_topology_controller,

@@ -249,13 +249,101 @@ export type ClaudeTranslationPlugin = PluginSummary<
   ClaudeTranslationStats
 >
 
+export type ThinkingSignatureKeyMeta = {
+  key_id: string
+  fingerprint_sha256: string
+  created_at: string
+}
+
+export type ThinkingSignatureRetiredKeyMeta = ThinkingSignatureKeyMeta & {
+  retired_at: string
+}
+
+export type ThinkingSignatureTodayStats = {
+  date: string
+  timezone: string
+  outbound_thinking_responses: number
+  outbound_thinking_blocks: number
+  outbound_redacted_thinking_blocks: number
+  inbound_thinking_requests: number
+  inbound_thinking_blocks: number
+  outbound_signatures: number
+  inbound_encrypted_signatures: number
+  inbound_plaintext_signatures: number
+  encrypted_count: number
+  encrypted_stream_count: number
+  encrypted_non_stream_count: number
+  decrypted_count: number
+  decrypted_active_key_count: number
+  decrypted_retired_key_count: number
+  decrypt_failed_count: number
+  plaintext_passthrough_count: number
+  plaintext_stripped_count: number
+  plain_signature_bytes: number
+  encrypted_signature_bytes: number
+  last_encrypt_at_ms: number | null
+  last_decrypt_at_ms: number | null
+  last_op_duration_ns: number | null
+}
+
+export type ThinkingSignatureSelfTestReport = {
+  ok: boolean
+  key_id: string
+  sample_plain_bytes: number
+  sample_encrypted_bytes: number
+  lossless_verified: boolean
+  tamper_rejected: boolean
+  encrypt_us: number
+  decrypt_us: number
+  tested_at: string
+}
+
+export type ThinkingSignatureRoutingCompat = {
+  preserve_thinking_signatures: boolean
+  preserve_thinking_signatures_on_switch: boolean
+  thinking_signature_pool_enabled: boolean
+}
+
+export type ThinkingSignaturePluginConfig = {
+  active_key_id: string | null
+  strip_unencrypted_inbound: boolean
+  key_rotated_at: string | null
+}
+
+export type ThinkingSignaturePluginStats = {
+  status: 'active' | 'disabled' | 'key_missing' | 'load_error'
+  effective_enabled: boolean
+  algorithm: string
+  envelope_version: string
+  nonce_scheme: string
+  key_storage: string
+  active_key: ThinkingSignatureKeyMeta | null
+  retired_keys: ThinkingSignatureRetiredKeyMeta[]
+  routing_compat: ThinkingSignatureRoutingCompat
+  today: ThinkingSignatureTodayStats
+  last_self_test: ThinkingSignatureSelfTestReport | null
+}
+
+export type ThinkingSignaturePlugin = PluginSummary<
+  ThinkingSignaturePluginConfig,
+  ThinkingSignaturePluginStats
+>
+
 export type AnyPluginSummary =
-  PluginSummary<OpenAiDegradedConfig, PluginStats> | ClaudeTranslationPlugin
+  | PluginSummary<OpenAiDegradedConfig, PluginStats>
+  | ClaudeTranslationPlugin
+  | ThinkingSignaturePlugin
 
 export function isClaudeTranslation(
   plugin: AnyPluginSummary | null | undefined
 ): plugin is ClaudeTranslationPlugin {
   return plugin?.id === 'claude-translation'
+}
+
+export function isThinkingSignaturePlugin(
+  plugin: AnyPluginSummary | null | undefined
+): plugin is ThinkingSignaturePlugin {
+  return plugin?.id === 'anthropic-thinking-signature'
 }
 
 export type PluginListResponse = {
@@ -337,8 +425,9 @@ export type PluginDetail<
   runs: PluginRunRecord[]
 }
 
-/** What `GET /api/panel/plugins/:id` returns: `claude-translation` has no slots and no runs. */
-export type PluginDetailResponse = PluginDetail | ClaudeTranslationPlugin
+/** What `GET /api/panel/plugins/:id` returns: `claude-translation` and `anthropic-thinking-signature` have no slots and no runs. */
+export type PluginDetailResponse =
+  PluginDetail | ClaudeTranslationPlugin | ThinkingSignaturePlugin
 
 export type PluginRunSlotResult = {
   vm_id: string

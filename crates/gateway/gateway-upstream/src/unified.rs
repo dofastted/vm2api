@@ -209,9 +209,11 @@ use gateway_proto::health_probe::{
     render_health_probe_ws_frames,
 };
 use gateway_proto::sse::{SseEventData, Utf8SseFrameDecoder, parse_sse_frame_event};
+#[cfg(test)]
+use gateway_proto::wire::anthropic::assemble_native_anthropic_message_from_sse_with_id_map;
 use gateway_proto::wire::anthropic::{
-    assemble_native_anthropic_message_from_sse_with_id_map, detect_warmup_intercept,
-    finalize_native_anthropic_json_with_id_map, format_warmup_sse,
+    assemble_native_anthropic_message_from_sse_with_cipher, detect_warmup_intercept,
+    finalize_native_anthropic_json_with_cipher, format_warmup_sse,
     mark_advisor_encrypted_content_invalid, render_anthropic_count_tokens, warmup_mock_message,
 };
 use gateway_proto::wire::error_localize::{is_context_length_exceeded_message, write_error_as};
@@ -1057,6 +1059,7 @@ impl FailoverRunner {
         let mut sched_model = sched_model_owned.as_ref();
         let mut shared_flat_opt: Option<Arc<NormalizedFlatRequest>> = None;
         let mut shared_flat_direction: Option<&'static str> = None;
+        let mut recorded_inbound_sig_stats = false;
         let mut cached_gpt_model_policy: Option<Option<Value>> = None;
         // The response side of `claude-translation`, set when the rewritten request promised
         // a bilingual transcript: the stream task and the non-streaming finaliser append each
@@ -2089,6 +2092,7 @@ impl FailoverRunner {
                         redaction_enabled,
                         &mut reply_injection,
                         reply_filter,
+                        !std::mem::replace(&mut recorded_inbound_sig_stats, true),
                     )
                     .await
                 {
@@ -5249,6 +5253,7 @@ impl FailoverRunner {
                                     .id_map
                                     .has_text_path_rewrites()
                                     .then_some(&draft.id_map),
+                                thinking_sig_cipher: self.thinking_sig_cipher().map(Arc::as_ref),
                             },
                         )
                         .await;
@@ -6141,6 +6146,7 @@ impl FailoverRunner {
                             native_handoff_v1: self.config().native_handoff_v1,
                             log_cfg,
                             cc_identity,
+                            thinking_sig_cipher: self.thinking_sig_cipher(),
                         },
                     ) {
                         #[cfg(test)]
@@ -7413,6 +7419,7 @@ impl FailoverRunner {
                         service_tier: upstream_service_tier.as_deref(),
                         custom_tool_names: &stream_custom_tool_names,
                         namespaced_tools: &stream_namespaced_tools,
+                        thinking_sig_cipher: self.thinking_sig_cipher(),
                     };
                     let mut encoder: Box<dyn ClientStreamEncoder> =
                         if let AnyUpstreamDecoder::Anthropic(dec) = &mut decoder
@@ -7421,7 +7428,8 @@ impl FailoverRunner {
                             let mut enc =
                                 gateway_proto::wire::anthropic::AnthropicStreamEncoder::new()
                                     .with_user_agent(opts.user_agent)
-                                    .with_cc_echo(echo);
+                                    .with_cc_echo(echo)
+                                    .with_thinking_sig_cipher(self.thinking_sig_cipher().cloned());
                             enc.set_service_tier(upstream_service_tier);
                             Box::new(enc)
                         } else {

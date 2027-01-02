@@ -692,6 +692,9 @@ pub struct SseStreamProcessor {
     bad_request_mapper: Option<BadRequestMapper>,
     cc_identity: Option<std::sync::Arc<crate::cc_identity::CcIdentity>>,
     text_path_id_map: Option<std::sync::Arc<gateway_ir::AttemptIdMap>>,
+    thinking_sig_cipher: Option<std::sync::Arc<crate::thinking_sig_cipher::ThinkingSigCipher>>,
+    pinned_sig_snapshot: Option<std::sync::Arc<crate::thinking_sig_cipher::CipherSnapshot>>,
+    recorded_thinking_response: bool,
     mode: SseMode,
     plan: SseTransformPlan,
     config: SseProcessorConfig,
@@ -712,7 +715,7 @@ pub struct SseStreamProcessor {
     outbound_headers: Option<Value>,
     tool_indices: HashSet<usize>,
     tool_json: HashMap<usize, String>,
-    thinking_sig_bufs: HashMap<usize, String>,
+    thinking_sig_bufs: BTreeMap<usize, String>,
     saw_message_stop: bool,
     saw_error: bool,
     recovered_thinking_only: bool,
@@ -752,6 +755,9 @@ impl SseStreamProcessor {
             decoder: Utf8SseFrameDecoder::new(max_buf),
             cc_identity: None,
             text_path_id_map: None,
+            thinking_sig_cipher: None,
+            pinned_sig_snapshot: None,
+            recorded_thinking_response: false,
             outcome: StreamOutcome::default(),
             handoff,
             tracker: AnthropicStreamTracker::default(),
@@ -767,7 +773,7 @@ impl SseStreamProcessor {
             outbound_headers: None,
             tool_indices: HashSet::new(),
             tool_json: HashMap::new(),
-            thinking_sig_bufs: HashMap::new(),
+            thinking_sig_bufs: BTreeMap::new(),
             saw_message_stop: false,
             saw_error: false,
             recovered_thinking_only: false,
@@ -805,6 +811,66 @@ impl SseStreamProcessor {
     ) -> Self {
         self.text_path_id_map = id_map.filter(|m| m.has_text_path_rewrites());
         self
+    }
+
+    pub fn with_thinking_sig_cipher(
+        mut self,
+        cipher: Option<std::sync::Arc<crate::thinking_sig_cipher::ThinkingSigCipher>>,
+    ) -> Self {
+        self.pinned_sig_snapshot = cipher.as_ref().map(|c| c.pin_stream_snapshot());
+        self.thinking_sig_cipher = cipher;
+        self
+    }
+
+    #[inline]
+    fn sig_cipher_active(&self) -> bool {
+        self.pinned_sig_snapshot
+            .as_ref()
+            .is_some_and(|s| s.effective_enabled)
+    }
+
+    fn flush_thinking_sig_entry(&mut self, idx: usize) -> Option<Bytes> {
+        let sig = self.thinking_sig_bufs.remove(&idx)?;
+        if sig.is_empty() {
+            return None;
+        }
+        if let Some(acct) = self.config.origin_account_id.as_deref() {
+            crate::wire::anthropic::record_anthropic_signature_owner(&sig, acct);
+        }
+        let snap = self.pinned_sig_snapshot.as_deref()?;
+        if !snap.effective_enabled {
+            return None;
+        }
+        let cipher = self.thinking_sig_cipher.as_deref()?;
+        let enc = cipher.encrypt_outbound_with_snapshot(
+            snap,
+            &sig,
+            gateway_ir::VendorProto::Anthropic,
+            self.config.origin_account_id.as_deref(),
+            true,
+        );
+        Some(serialize_sse_frame(
+            "content_block_delta",
+            &serde_json::json!({
+                "type": "content_block_delta",
+                "index": idx,
+                "delta": {
+                    "type": "signature_delta",
+                    "signature": enc,
+                }
+            }),
+        ))
+    }
+
+    fn drain_all_thinking_sig_entries(&mut self) -> Vec<Bytes> {
+        let indices: Vec<usize> = self.thinking_sig_bufs.keys().copied().collect();
+        let mut out = Vec::new();
+        for idx in indices {
+            if let Some(frame) = self.flush_thinking_sig_entry(idx) {
+                out.push(frame);
+            }
+        }
+        out
     }
 
     async fn send_downstream(&mut self, chunk: Bytes) -> Result<(), ProtoError> {
@@ -947,6 +1013,7 @@ impl SseStreamProcessor {
             && !self.saw_error
             && !self.config.native_handoff
             && self.cc_identity.is_none()
+            && !self.sig_cipher_active()
             && !self.has_delta_transforms()
     }
 
@@ -991,6 +1058,10 @@ impl SseStreamProcessor {
                     self.emit_public_frame(f, false, false).await?;
                 }
             }
+            let sig_frames = self.drain_all_thinking_sig_entries();
+            for f in sig_frames {
+                self.emit_public_frame(f, true, false).await?;
+            }
         }
 
         // Check `recoverThinkingOnlyMaxTokens` before native handoff failure or truncation.
@@ -1025,6 +1096,10 @@ impl SseStreamProcessor {
                 self.outcome.committed && self.tracker.has_started(),
                 self.tracker.open_indices(),
             ) {
+                let sig_frames = self.drain_all_thinking_sig_entries();
+                for f in sig_frames {
+                    self.send_downstream(f).await?;
+                }
                 self.send_downstream(recovery_bytes).await?;
                 self.outcome.committed = true;
                 self.outcome.terminal_verified = true;
@@ -1254,8 +1329,10 @@ impl SseStreamProcessor {
             if meta.event_name == Some("ping") {
                 return self.emit_public_frame(raw_frame, false, true).await;
             }
-            let needs_sig_track = self.config.origin_account_id.is_some()
-                && frame_str.contains("\"signature_delta\"");
+            let sig_cipher_active = self.sig_cipher_active();
+            let needs_sig_track = (self.config.origin_account_id.is_some() || sig_cipher_active)
+                && (frame_str.contains("\"signature_delta\"")
+                    || (sig_cipher_active && frame_str.contains("\\u")));
             if meta.event_name == Some("content_block_delta")
                 && !needs_sig_track
                 && (!self.config.native_handoff || self.tool_indices.is_empty())
@@ -1339,6 +1416,11 @@ impl SseStreamProcessor {
         }
 
         let mut mapped_bad_request = false;
+        let mut sig_start_cleared = false;
+        let mut suppress_sig_delta = false;
+        let mut sig_stop_idx: Option<usize> = None;
+        let mut sig_flush_all = false;
+        let sig_cipher_active = self.sig_cipher_active();
         // 2. Observe lifecycle, usage, tool accumulation, and native handoff facts.
         match event_type.as_str() {
             "message_start" => {
@@ -1371,6 +1453,96 @@ impl SseStreamProcessor {
                         self.merge_observed_token_usage(u);
                     }
                 }
+                if (self.config.origin_account_id.is_some() || sig_cipher_active)
+                    && let Some(content_arr) = event
+                        .get_mut("message")
+                        .and_then(Value::as_object_mut)
+                        .and_then(|m| m.get_mut("content"))
+                        .and_then(Value::as_array_mut)
+                {
+                    for (idx, cb_val) in content_arr.iter_mut().enumerate() {
+                        let Some(cb) = cb_val.as_object_mut() else {
+                            continue;
+                        };
+                        let cb_type = cb
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        if cb_type == "tool_use" {
+                            self.tool_indices.insert(idx);
+                            self.tool_json.entry(idx).or_default();
+                        }
+                        if sig_cipher_active
+                            && let (Some(cipher), Some(snap)) = (
+                                self.thinking_sig_cipher.as_deref(),
+                                self.pinned_sig_snapshot.as_deref(),
+                            )
+                        {
+                            match cb_type.as_str() {
+                                "thinking" => {
+                                    cipher.record_outbound_thinking_block_with_snapshot(
+                                        snap,
+                                        &mut self.recorded_thinking_response,
+                                    );
+                                }
+                                "redacted_thinking" => {
+                                    cipher.record_outbound_redacted_thinking_block_with_snapshot(
+                                        snap,
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        if cb_type == "thinking" {
+                            let sig = cb
+                                .get("signature")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            if sig_cipher_active && !sig.is_empty() {
+                                cb.insert("signature".to_owned(), Value::String(String::new()));
+                                sig_start_cleared = true;
+                            }
+                            self.thinking_sig_bufs.insert(idx, sig);
+                        }
+                        if let Some(ref acct) = self.config.origin_account_id {
+                            match cb_type.as_str() {
+                                "redacted_thinking" => {
+                                    if let Some(data) = cb
+                                        .get("data")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        crate::wire::anthropic::record_anthropic_signature_owner(
+                                            data,
+                                            acct.as_str(),
+                                        );
+                                    }
+                                }
+                                "tool_use" | "server_tool_use" | "mcp_tool_use" => {
+                                    if let Some(sig) = cb
+                                        .get("signature")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        crate::wire::anthropic::record_anthropic_signature_owner(
+                                            sig,
+                                            acct.as_str(),
+                                        );
+                                    }
+                                }
+                                "advisor_tool_result" | "advisor_redacted_result" => {
+                                    crate::wire::anthropic::record_advisor_block_owner(
+                                        &Value::Object(cb.clone()),
+                                        acct.as_str(),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
             }
             "content_block_start" => {
                 if let Some(idx) = event
@@ -1378,22 +1550,56 @@ impl SseStreamProcessor {
                     .and_then(Value::as_u64)
                     .and_then(|v| usize::try_from(v).ok())
                 {
-                    if let Some(cb) = event.get("content_block").and_then(Value::as_object) {
-                        let cb_type = cb.get("type").and_then(Value::as_str).unwrap_or("");
+                    if let Some(cb) = event
+                        .get_mut("content_block")
+                        .and_then(Value::as_object_mut)
+                    {
+                        let cb_type = cb
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
                         if cb_type == "tool_use" {
                             self.tool_indices.insert(idx);
                             self.tool_json.insert(idx, String::new());
                         }
-                        if let Some(ref acct) = self.config.origin_account_id {
-                            match cb_type {
+                        if sig_cipher_active
+                            && let (Some(cipher), Some(snap)) = (
+                                self.thinking_sig_cipher.as_deref(),
+                                self.pinned_sig_snapshot.as_deref(),
+                            )
+                        {
+                            match cb_type.as_str() {
                                 "thinking" => {
-                                    let sig = cb
-                                        .get("signature")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("")
-                                        .to_owned();
-                                    self.thinking_sig_bufs.insert(idx, sig);
+                                    cipher.record_outbound_thinking_block_with_snapshot(
+                                        snap,
+                                        &mut self.recorded_thinking_response,
+                                    );
                                 }
+                                "redacted_thinking" => {
+                                    cipher.record_outbound_redacted_thinking_block_with_snapshot(
+                                        snap,
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        if cb_type == "thinking"
+                            && (self.config.origin_account_id.is_some() || sig_cipher_active)
+                        {
+                            let sig = cb
+                                .get("signature")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            if sig_cipher_active && !sig.is_empty() {
+                                cb.insert("signature".to_owned(), Value::String(String::new()));
+                                sig_start_cleared = true;
+                            }
+                            self.thinking_sig_bufs.insert(idx, sig);
+                        }
+                        if let Some(ref acct) = self.config.origin_account_id {
+                            match cb_type.as_str() {
                                 "redacted_thinking" => {
                                     if let Some(data) = cb
                                         .get("data")
@@ -1448,7 +1654,7 @@ impl SseStreamProcessor {
                         {
                             self.tool_json.entry(idx).or_default().push_str(partial);
                         }
-                    } else if self.config.origin_account_id.is_some()
+                    } else if (self.config.origin_account_id.is_some() || sig_cipher_active)
                         && delta_type == Some("signature_delta")
                     {
                         if let Some(sig_part) = event
@@ -1462,25 +1668,23 @@ impl SseStreamProcessor {
                                 .or_default()
                                 .push_str(sig_part);
                         }
-                    }
-                }
-            }
-            "content_block_stop" => {
-                if let (Some(acct), Some(idx)) = (
-                    self.config.origin_account_id.as_deref(),
-                    event
-                        .get("index")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| usize::try_from(v).ok()),
-                ) {
-                    if let Some(sig) = self.thinking_sig_bufs.remove(&idx) {
-                        if !sig.is_empty() {
-                            crate::wire::anthropic::record_anthropic_signature_owner(&sig, acct);
+                        if sig_cipher_active {
+                            suppress_sig_delta = true;
                         }
                     }
                 }
             }
+            "content_block_stop" => {
+                if let Some(idx) = event
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                {
+                    sig_stop_idx = Some(idx);
+                }
+            }
             "message_delta" => {
+                sig_flush_all = true;
                 let stop_reason = event
                     .get("delta")
                     .and_then(|d| d.get("stop_reason"))
@@ -1515,13 +1719,7 @@ impl SseStreamProcessor {
             }
             "message_stop" => {
                 self.saw_message_stop = true;
-                if let Some(acct) = self.config.origin_account_id.as_deref() {
-                    for (_, sig) in self.thinking_sig_bufs.drain() {
-                        if !sig.is_empty() {
-                            crate::wire::anthropic::record_anthropic_signature_owner(&sig, acct);
-                        }
-                    }
-                }
+                sig_flush_all = true;
             }
             "error" => {
                 self.saw_error = true;
@@ -1555,9 +1753,9 @@ impl SseStreamProcessor {
         }
 
         // 3. Apply single-pass stateful output transforms in-place.
-        let mut modified = mapped_bad_request;
+        let mut modified = mapped_bad_request || sig_start_cleared;
         let mut extra_prefix_frames: Vec<Bytes> = Vec::new();
-        let mut suppress_frame = false;
+        let mut suppress_frame = suppress_sig_delta;
 
         if let SseTransformPlan::StatefulTransform(ref opts) = self.plan {
             if !opts.tool_name_restore.is_empty() {
@@ -1612,6 +1810,17 @@ impl SseStreamProcessor {
 
         if let Some(identity) = &self.cc_identity {
             modified |= identity.restore_event(&event_type, &mut event);
+        }
+
+        // Flush buffered thinking signatures AFTER path-restore and persona-mask tails so
+        // `thinking_delta` always precedes the encrypted `signature_delta`.
+        if let Some(idx) = sig_stop_idx {
+            if let Some(sig_frame) = self.flush_thinking_sig_entry(idx) {
+                extra_prefix_frames.push(sig_frame);
+            }
+        }
+        if sig_flush_all {
+            extra_prefix_frames.extend(self.drain_all_thinking_sig_entries());
         }
 
         // 4. Update stream tracker & keepalive state.

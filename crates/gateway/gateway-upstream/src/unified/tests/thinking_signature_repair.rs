@@ -3192,3 +3192,482 @@ async fn compat_mode_preserves_genuine_retries_unknown_via_pool_and_falls_back_t
 
     server.abort();
 }
+
+#[tokio::test]
+async fn thinking_sig_cipher_round_trip_cc_echo_and_api_direct_tamper_demotion() {
+    use gateway_proto::thinking_sig_cipher::{
+        ActiveKeyMaterial, CipherConfigInput, RawKeyBytes, ThinkingSigCipher, now_epoch_ms,
+    };
+
+    let raw = RawKeyBytes::from_bytes([0x63; 32]);
+    let cipher = Arc::new(ThinkingSigCipher::new());
+    cipher
+        .apply_config(CipherConfigInput {
+            configured_enabled: true,
+            strip_unencrypted_inbound: false,
+            key_missing: false,
+            active_key: Some(ActiveKeyMaterial {
+                key_id: raw.key_id(),
+                fingerprint_sha256: raw.fingerprint_sha256(),
+                created_at: "2027-01-02T00:00:00.000Z".to_owned(),
+                raw,
+            }),
+            retired_keys: Vec::new(),
+        })
+        .unwrap();
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_srv = Arc::clone(&seen);
+    let (base_url, server) = spawn_qa_mock_server(move |req| {
+        let seen_srv = Arc::clone(&seen_srv);
+        async move {
+            let body = http_body_util::BodyExt::collect(req.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            seen_srv
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&body).into_owned());
+            let reply = json!({
+                "id": "msg_sig_cipher_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "content": [
+                    { "type": "thinking", "thinking": "deep plan", "signature": "UPSTREAM_REAL_SIG_987" },
+                    { "type": "text", "text": "done" }
+                ],
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+                "usage": { "input_tokens": 12, "output_tokens": 8 }
+            });
+            http::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(http_body_util::Full::new(Bytes::from(reply.to_string())))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let runner = build_single_anthropic_runner(
+        &base_url,
+        None,
+        json!({
+            "compatibility": { "preserve_thinking_signatures": true },
+            "anthropic": { "official_cc_passthrough_enabled": false }
+        }),
+    )
+    .with_thinking_sig_cipher(Arc::clone(&cipher));
+
+    // Turn 1: outbound thinking signature encrypted.
+    let (st1, body1) = exec_anthropic_json_or_sse(
+        &runner,
+        "cipher-turn-1",
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 512,
+            "thinking": { "type": "enabled", "budget_tokens": 256 },
+            "messages": [{ "role": "user", "content": "hi" }]
+        }),
+    )
+    .await;
+    assert_eq!(st1, 200);
+    assert!(!body1.contains("UPSTREAM_REAL_SIG_987"));
+    let v1: Value = serde_json::from_str(&body1).unwrap();
+    let env_sig = v1["content"][0]["signature"].as_str().unwrap().to_owned();
+    assert!(ThinkingSigCipher::is_envelope(&env_sig));
+
+    // Turn 2: client echoes back encrypted envelope; inbound decrypts losslessly for upstream.
+    let (st2, _) = exec_anthropic_json_or_sse(
+        &runner,
+        "cipher-turn-2",
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 512,
+            "thinking": { "type": "enabled", "budget_tokens": 256 },
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": [
+                    { "type": "thinking", "thinking": "deep plan", "signature": env_sig },
+                    { "type": "text", "text": "done" }
+                ]},
+                { "role": "user", "content": "continue" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st2, 200);
+
+    // Turn 3: sole thinking block with tampered `v2sig1.` envelope must be stripped and demoted to text in ApiDirect.
+    let mut tampered = env_sig.into_bytes();
+    let idx = tampered.len() - 4;
+    tampered[idx] = if tampered[idx] == b'A' { b'B' } else { b'A' };
+    let tampered_env = String::from_utf8(tampered).unwrap();
+    let (st3, _) = exec_anthropic_json_or_sse(
+        &runner,
+        "cipher-turn-3-tampered",
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 512,
+            "thinking": { "type": "enabled", "budget_tokens": 256 },
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": [
+                    { "type": "thinking", "thinking": "sole thought kept as text", "signature": tampered_env }
+                ]},
+                { "role": "user", "content": "follow up" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st3, 200);
+
+    // Turn 4: signature never registered in process-local ANTHROPIC_SIG_OWNERS (simulates restart / blue-green switch).
+    let slot_owner =
+        gateway_proto::wire::anthropic::lookup_anthropic_signature_owner("UPSTREAM_REAL_SIG_987")
+            .expect("turn 1 recorded owner");
+    let restart_raw = "RESTART_SURVIVING_SIG_42";
+    assert!(
+        gateway_proto::wire::anthropic::lookup_anthropic_signature_owner(restart_raw).is_none()
+    );
+    let restart_env = cipher.encrypt_outbound(
+        restart_raw,
+        gateway_ir::VendorProto::Anthropic,
+        Some(slot_owner.as_str()),
+        false,
+    );
+    let (st4, _) = exec_anthropic_json_or_sse(
+        &runner,
+        "cipher-turn-4-restart",
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 512,
+            "thinking": { "type": "enabled", "budget_tokens": 256 },
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": [
+                    { "type": "thinking", "thinking": "cross restart", "signature": restart_env },
+                    { "type": "text", "text": "done" }
+                ]},
+                { "role": "user", "content": "after restart" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st4, 200);
+    assert_eq!(
+        gateway_proto::wire::anthropic::lookup_anthropic_signature_owner(restart_raw).as_deref(),
+        Some(slot_owner.as_str()),
+        "inbound decryption must recover origin_account_id from AEAD payload and warm process cache"
+    );
+
+    {
+        let hops = seen.lock().unwrap();
+        assert_eq!(hops.len(), 4);
+        assert_eq!(
+            extract_wire_thinking_signatures(&hops[1]),
+            vec!["UPSTREAM_REAL_SIG_987".to_owned()]
+        );
+        // Tampered turn must NOT forward any signature or drop the assistant turn.
+        assert!(extract_wire_thinking_signatures(&hops[2]).is_empty());
+        let hop2_json: Value = serde_json::from_str(&hops[2]).unwrap();
+        let msgs = hop2_json["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "assistant turn must stay via text demotion");
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert!(msgs[1].to_string().contains("sole thought kept as text"));
+        assert_eq!(
+            extract_wire_thinking_signatures(&hops[3]),
+            vec![restart_raw.to_owned()]
+        );
+    }
+
+    let today = cipher.today_stats(now_epoch_ms());
+    assert_eq!(today.outbound_thinking_responses, 4);
+    assert_eq!(today.encrypted_non_stream_count, 5);
+    assert_eq!(today.decrypted_active_key_count, 2);
+    assert_eq!(today.decrypt_failed_count, 1);
+    assert_eq!(today.inbound_encrypted_signatures, 3);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn thinking_sig_cipher_codex_review_regressions() {
+    use gateway_proto::thinking_sig_cipher::{
+        ActiveKeyMaterial, CipherConfigInput, RawKeyBytes, ThinkingSigCipher,
+    };
+
+    let make_cipher = |seed: u8| {
+        let raw = RawKeyBytes::from_bytes([seed; 32]);
+        let c = Arc::new(ThinkingSigCipher::new());
+        c.apply_config(CipherConfigInput {
+            configured_enabled: true,
+            strip_unencrypted_inbound: false,
+            key_missing: false,
+            active_key: Some(ActiveKeyMaterial {
+                key_id: raw.key_id(),
+                fingerprint_sha256: raw.fingerprint_sha256(),
+                created_at: "2027-01-02T00:00:00.000Z".to_owned(),
+                raw,
+            }),
+            retired_keys: Vec::new(),
+        })
+        .unwrap();
+        c
+    };
+
+    // P1-1: Streaming /v1/messages encrypts thinking.signature inside message_start.message.content.
+    let cipher = make_cipher(0x91);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_srv = Arc::clone(&seen);
+    let (base_url, server) = spawn_qa_mock_server(move |req| {
+        let seen_srv = Arc::clone(&seen_srv);
+        async move {
+            let body = http_body_util::BodyExt::collect(req.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            seen_srv
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&body).into_owned());
+            let sse = concat!(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ms_e2e\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"init plan\",\"signature\":\"MS_STREAM_SECRET_777\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            );
+            http::Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(http_body_util::Full::new(Bytes::from(sse)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let stream_runner = build_single_anthropic_runner(
+        &base_url,
+        None,
+        json!({
+            "compatibility": { "preserve_thinking_signatures": true },
+            "anthropic": { "official_cc_passthrough_enabled": false }
+        }),
+    )
+    .with_thinking_sig_cipher(Arc::clone(&cipher));
+    let (st_sse, body_sse) = exec_anthropic_json_or_sse(
+        &stream_runner,
+        "cipher-ms-sse",
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 512,
+            "stream": true,
+            "thinking": { "type": "enabled", "budget_tokens": 256 },
+            "messages": [{ "role": "user", "content": "hi" }]
+        }),
+    )
+    .await;
+    assert_eq!(st_sse, 200);
+    assert!(
+        !body_sse.contains("MS_STREAM_SECRET_777"),
+        "streaming message_start.message.content leaked plaintext signature: {body_sse}"
+    );
+    let env_idx = body_sse
+        .find("v2sig1.")
+        .expect("stream must emit encrypted v2sig1. signature");
+    let env_end = body_sse[env_idx..].find('"').unwrap() + env_idx;
+    let dec = cipher
+        .open_envelope_unchecked(&body_sse[env_idx..env_end])
+        .unwrap();
+    assert_eq!(dec.raw_signature, "MS_STREAM_SECRET_777");
+    let slot_owner = dec
+        .origin_account_id
+        .clone()
+        .expect("envelope carries origin account owner");
+
+    // P2-6: Tampered v2sig1. envelope must NEVER be replaced by thinking_signature_pool (Always or Compat).
+    let mut tampered = body_sse.as_bytes()[env_idx..env_end].to_vec();
+    let flip = tampered.len() - 4;
+    tampered[flip] = if tampered[flip] == b'A' { b'B' } else { b'A' };
+    let tampered_env = String::from_utf8(tampered).unwrap();
+
+    for mode in ["always", "compat"] {
+        let pool_runner = build_single_anthropic_runner(
+            &base_url,
+            None,
+            json!({
+                "compatibility": { "preserve_thinking_signatures": true },
+                "anthropic": {
+                    "official_cc_passthrough_enabled": false,
+                    "thinking_signature_pool": {
+                        "enabled": true,
+                        "mode": mode,
+                        "signatures": ["POOL_SUBSTITUTE_SIG_MUST_NOT_APPEAR"]
+                    }
+                }
+            }),
+        )
+        .with_thinking_sig_cipher(Arc::clone(&cipher));
+        let (st_pool, _) = exec_anthropic_json_or_sse(
+            &pool_runner,
+            &format!("cipher-pool-reject-{mode}"),
+            json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 512,
+                "thinking": { "type": "enabled", "budget_tokens": 256 },
+                "messages": [
+                    { "role": "user", "content": "hi" },
+                    { "role": "assistant", "content": [
+                        { "type": "thinking", "thinking": "tampered thought", "signature": tampered_env }
+                    ]},
+                    { "role": "user", "content": "continue" }
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(st_pool, 200);
+        let hops = seen.lock().unwrap();
+        let last = hops.last().unwrap();
+        assert!(
+            !last.contains("POOL_SUBSTITUTE_SIG_MUST_NOT_APPEAR"),
+            "pool mode={mode} must never replace a cipher-rejected signature: {last}"
+        );
+        assert!(
+            extract_wire_thinking_signatures(last).is_empty(),
+            "pool mode={mode} must strip rejected signature: {last}"
+        );
+    }
+
+    // P2-7: AEAD-authenticated origin_account_id beats mutable process cache, while FOREIGN poison still wins.
+    let cache_battle_raw = "CACHE_BATTLE_RAW_SIG_888";
+    let cache_battle_env = cipher.encrypt_outbound(
+        cache_battle_raw,
+        gateway_ir::VendorProto::Anthropic,
+        Some(slot_owner.as_str()),
+        false,
+    );
+    gateway_proto::wire::anthropic::record_anthropic_signature_owner(
+        cache_battle_raw,
+        "acct-other-spoofed",
+    );
+    let (st_owner, _) = exec_anthropic_json_or_sse(
+        &stream_runner,
+        "cipher-envelope-owner-wins",
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 512,
+            "thinking": { "type": "enabled", "budget_tokens": 256 },
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": [
+                    { "type": "thinking", "thinking": "keep owner", "signature": cache_battle_env },
+                    { "type": "text", "text": "ok" }
+                ]},
+                { "role": "user", "content": "next" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st_owner, 200);
+    {
+        let hops = seen.lock().unwrap();
+        let last = hops.last().unwrap();
+        assert_eq!(
+            extract_wire_thinking_signatures(last),
+            vec![cache_battle_raw.to_owned()],
+            "authenticated envelope owner must override conflicting mutable cache entry"
+        );
+    }
+
+    gateway_proto::wire::anthropic::record_anthropic_signature_owner(
+        cache_battle_raw,
+        gateway_proto::wire::anthropic::FOREIGN_ANTHROPIC_SIG_OWNER,
+    );
+    let (st_poison, _) = exec_anthropic_json_or_sse(
+        &stream_runner,
+        "cipher-foreign-poison-wins",
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 512,
+            "thinking": { "type": "enabled", "budget_tokens": 256 },
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": [
+                    { "type": "thinking", "thinking": "poisoned", "signature": cache_battle_env },
+                    { "type": "text", "text": "ok" }
+                ]},
+                { "role": "user", "content": "next" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st_poison, 200);
+    {
+        let hops = seen.lock().unwrap();
+        let last = hops.last().unwrap();
+        assert!(
+            extract_wire_thinking_signatures(last).is_empty(),
+            "FOREIGN poison marker must still strip signature even when envelope carried owner"
+        );
+    }
+
+    // P2-8: Disabled plugin preserves origin/dev ApiDirect behavior on ordinary foreign sole-thinking turn
+    // (signature stripped, block NOT demoted to text when `is_api_direct` and not cipher-rejected).
+    let off_cipher = Arc::new(ThinkingSigCipher::new());
+    let foreign_raw = "ORDINARY_FOREIGN_API_DIRECT_SIG";
+    gateway_proto::wire::anthropic::record_anthropic_signature_owner(
+        foreign_raw,
+        "acct-completely-different",
+    );
+    let off_runner = build_single_anthropic_runner(
+        &base_url,
+        None,
+        json!({
+            "compatibility": { "preserve_thinking_signatures": true },
+            "anthropic": { "official_cc_passthrough_enabled": false }
+        }),
+    )
+    .with_thinking_sig_cipher(off_cipher);
+    let (st_off, _) = exec_anthropic_json_or_sse(
+        &off_runner,
+        "cipher-disabled-api-direct",
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 512,
+            "thinking": { "type": "enabled", "budget_tokens": 256 },
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": [
+                    { "type": "thinking", "thinking": "api direct kept as thinking", "signature": foreign_raw }
+                ]},
+                { "role": "user", "content": "next" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st_off, 200);
+    {
+        let hops = seen.lock().unwrap();
+        let last_json: Value = serde_json::from_str(hops.last().unwrap()).unwrap();
+        // origin/dev ApiDirect skips text demotion here, so the outbound encoder drops the
+        // unsigned thinking block and merges the surrounding user turns.
+        assert_eq!(
+            last_json["messages"].as_array().unwrap().len(),
+            1,
+            "disabled plugin must preserve origin/dev ApiDirect behavior (not demote ordinary foreign thinking): {last_json}"
+        );
+        assert!(
+            !last_json
+                .to_string()
+                .contains("api direct kept as thinking"),
+            "ordinary foreign thinking block must not be demoted to text when plugin is disabled: {last_json}"
+        );
+        assert!(
+            extract_wire_thinking_signatures(&last_json.to_string()).is_empty(),
+            "foreign signature itself must still be stripped"
+        );
+    }
+
+    server.abort();
+}

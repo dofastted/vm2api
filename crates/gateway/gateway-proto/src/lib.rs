@@ -16,6 +16,7 @@ pub mod sanitizer_prefix_cache;
 pub mod session_identity;
 pub mod spec;
 pub mod sse;
+pub mod thinking_sig_cipher;
 pub mod tool_id;
 pub mod truncation;
 pub mod wire;

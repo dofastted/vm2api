@@ -3,7 +3,11 @@ import {
   QueryClientProvider,
   type UseMutationOptions,
 } from '@tanstack/react-query'
-import type { PluginDetail, PluginSlotState } from '@/types/panel-plugins'
+import type {
+  PluginDetail,
+  PluginSlotState,
+  ThinkingSignaturePlugin,
+} from '@/types/panel-plugins'
 import type { ProxyPoolPayload } from '@/types/panel-proxy'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
@@ -24,7 +28,7 @@ import {
   setAllChecked,
 } from './degraded-pool'
 import { DegradedProxyPool } from './degraded-proxy-pool'
-import { PluginsPage } from './index'
+import { PluginsPage, readInitialPluginId } from './index'
 import { probeText } from './probe-text'
 import SlotDetail from './slot-detail'
 
@@ -902,5 +906,156 @@ describe('/plugins openai-degraded recovery warmup', () => {
     )
     expect(detailHtml).toContain('恢复预热')
     expect(detailHtml).toContain('并发上限 1')
+  })
+
+  it('renders anthropic-thinking-signature daily stats, key ring, and key_missing alert', () => {
+    const tsig: ThinkingSignaturePlugin = {
+      id: 'anthropic-thinking-signature',
+      name: 'Anthropic 思考签名加密',
+      description: '本地 VPS 密钥加密思考签名',
+      version: '1.0.0',
+      category: 'security',
+      builtin: true,
+      enabled: true,
+      running: true,
+      config: {
+        active_key_id: 'a1b2c3d4',
+        strip_unencrypted_inbound: false,
+        key_rotated_at: '2027-01-02T01:00:00.000Z',
+      },
+      default_config: {
+        active_key_id: null,
+        strip_unencrypted_inbound: false,
+        key_rotated_at: null,
+      },
+      last_run_at: '2027-01-02T02:00:00.000Z',
+      last_run_summary: null,
+      updated_at: '2027-01-02T02:00:00.000Z',
+      stats: {
+        status: 'active',
+        effective_enabled: true,
+        algorithm: 'AES-256-GCM',
+        envelope_version: 'v2sig1',
+        nonce_scheme: '64b-epoch-32b-counter',
+        key_storage:
+          'data/.thinking-signature-keys.json (0600 · 本地 VPS 独占)',
+        active_key: {
+          key_id: 'a1b2c3d4',
+          fingerprint_sha256: '0011223344556677',
+          created_at: '2027-01-02T00:00:00.000Z',
+        },
+        retired_keys: [
+          {
+            key_id: 'deadbeef',
+            fingerprint_sha256: '8899aabbccddeeff',
+            created_at: '2027-01-01T00:00:00.000Z',
+            retired_at: '2027-01-02T01:00:00.000Z',
+          },
+        ],
+        routing_compat: {
+          preserve_thinking_signatures: true,
+          preserve_thinking_signatures_on_switch: false,
+          thinking_signature_pool_enabled: false,
+        },
+        today: {
+          date: '2027-01-02',
+          timezone: 'Asia/Shanghai',
+          outbound_thinking_responses: 42,
+          outbound_thinking_blocks: 88,
+          outbound_redacted_thinking_blocks: 3,
+          inbound_thinking_requests: 35,
+          inbound_thinking_blocks: 70,
+          outbound_signatures: 85,
+          inbound_encrypted_signatures: 64,
+          inbound_plaintext_signatures: 6,
+          encrypted_count: 85,
+          encrypted_stream_count: 60,
+          encrypted_non_stream_count: 25,
+          decrypted_count: 63,
+          decrypted_active_key_count: 59,
+          decrypted_retired_key_count: 4,
+          decrypt_failed_count: 1,
+          plaintext_passthrough_count: 6,
+          plaintext_stripped_count: 0,
+          plain_signature_bytes: 51200,
+          encrypted_signature_bytes: 73400,
+          last_encrypt_at_ms: Date.parse('2027-01-02T02:00:00.000Z'),
+          last_decrypt_at_ms: Date.parse('2027-01-02T02:00:00.000Z'),
+          last_op_duration_ns: 850,
+        },
+        last_self_test: {
+          ok: true,
+          key_id: 'a1b2c3d4',
+          sample_plain_bytes: 672,
+          sample_encrypted_bytes: 936,
+          lossless_verified: true,
+          tamper_rejected: true,
+          encrypt_us: 2,
+          decrypt_us: 1,
+          tested_at: '2027-01-02T02:00:00.000Z',
+        },
+      },
+    }
+
+    const renderTsig = (p: ThinkingSignaturePlugin) => {
+      const qc = new QueryClient()
+      qc.setQueryData(['panel', 'plugins'], { plugins: [p] })
+      qc.setQueryData(['panel', 'plugins', p.id, 50], p)
+      return renderToStaticMarkup(
+        <QueryClientProvider client={qc}>
+          <TooltipProvider>
+            <PluginsPage />
+          </TooltipProvider>
+        </QueryClientProvider>
+      )
+    }
+
+    const html = renderTsig(tsig)
+    expect(html).toContain('已开启 · 实时加密保护中')
+    expect(html).toContain('今日统计 · 2027-01-02（Asia/Shanghai）')
+    expect(html).toContain('88')
+    expect(html).toContain('85')
+    expect(html).toContain('60')
+    expect(html).toContain('25')
+    expect(html).toContain('a1b2c3d4')
+    expect(html).toContain('0011223344556677')
+    expect(html).toContain('deadbeef')
+    expect(html).toContain('最近无损自检通过')
+    expect(html).toContain('id="thinking-signature-enabled"')
+    expect(html).toContain('id="thinking-signature-strip-unencrypted"')
+
+    const missingHtml = renderTsig({
+      ...tsig,
+      running: false,
+      stats: {
+        ...tsig.stats,
+        status: 'key_missing',
+        effective_enabled: false,
+        active_key: null,
+      },
+    })
+    expect(missingHtml).toContain('密钥缺失 · 已安全降级直通')
+    expect(missingHtml).toContain('重新生成本地密钥')
+
+    const loadErrHtml = renderTsig({
+      ...tsig,
+      running: false,
+      stats: {
+        ...tsig.stats,
+        status: 'load_error',
+        effective_enabled: false,
+      },
+    })
+    expect(loadErrHtml).toContain('配置加载异常 · 已安全降级直通')
+    expect(loadErrHtml).toContain('自动重试加载')
+
+    // Hash-router query parsing for deep links like #/plugins?plugin=anthropic-thinking-signature
+    expect(
+      readInitialPluginId('#/plugins?plugin=anthropic-thinking-signature', '')
+    ).toBe('anthropic-thinking-signature')
+    expect(readInitialPluginId('#/plugins', '?plugin=claude-translation')).toBe(
+      'claude-translation'
+    )
+    expect(readInitialPluginId('#/plugins', '')).toBe('openai-degraded')
   })
 })

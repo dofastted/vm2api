@@ -7,7 +7,10 @@ import type {
   PluginRunRecord,
   ProbeQuestion,
 } from '@/types/panel-plugins'
-import { isClaudeTranslation } from '@/types/panel-plugins'
+import {
+  isClaudeTranslation,
+  isThinkingSignaturePlugin,
+} from '@/types/panel-plugins'
 import {
   AlertTriangle,
   CheckCircle2,
@@ -78,6 +81,7 @@ import {
   type IntervalChoice,
   type SlotFilter,
 } from './slot-view'
+import { ThinkingSignaturePanel } from './thinking-signature'
 
 function PluginsPageSkeleton() {
   return (
@@ -1262,9 +1266,27 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
   )
 }
 
+export function readInitialPluginId(hash: string, search: string): string {
+  const qIdx = hash.indexOf('?')
+  if (qIdx >= 0) {
+    const fromHash = new URLSearchParams(hash.slice(qIdx + 1))
+      .get('plugin')
+      ?.trim()
+    if (fromHash) return fromHash
+  }
+  const fromSearch = new URLSearchParams(search).get('plugin')?.trim()
+  if (fromSearch) return fromSearch
+  return 'openai-degraded'
+}
+
 export function PluginsPage() {
   const list = useQuery(pluginsListQueryOptions())
-  const [selectedId, setSelectedId] = useState<string>('openai-degraded')
+  const [selectedId, setSelectedId] = useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      return readInitialPluginId(window.location.hash, window.location.search)
+    }
+    return 'openai-degraded'
+  })
   const activeId =
     list.data?.plugins.find((p) => p.id === selectedId)?.id ??
     list.data?.plugins[0]?.id ??
@@ -1302,6 +1324,8 @@ export function PluginsPage() {
           {detail.data ? (
             isClaudeTranslation(detail.data) ? (
               <ClaudeTranslationPanel plugin={detail.data} />
+            ) : isThinkingSignaturePlugin(detail.data) ? (
+              <ThinkingSignaturePanel plugin={detail.data} />
             ) : detail.data.id === 'pelican-bicycle' ? (
               <PelicanBicyclePanel plugin={detail.data} />
             ) : detail.data.id === 'dubias-fingerprint' ? (

@@ -219,6 +219,16 @@ CRAG 声明 `provider_managed_tools_v1` 且支持对应工具时使用独立的 
 
 未指定展示方式时（包括仅传 `reasoning_effort`、摘要为 `null` 或网关自动补上思考），面板设为 `summarized` 就填 `summarized`，设为 `passthrough` 则沿用 `updates`。仅当最终使用 `updates` 时发送 `thinking-display-updates-2026-08-18`，上游拒绝该 beta 时保留原有降级。关闭思考、分类器请求和 `count_tokens` 不受此设置影响。
 
+#### Anthropic 思考签名加密插件（`anthropic-thinking-signature`）
+
+内置插件「Anthropic 思考签名加密」默认关闭，关闭时出入站热路径仅做一次无锁快照读取并保持原始字节直通。开启后，对所有 Anthropic 客户端协议入口（`/v1/messages`、`/v1/google-ai-plan/v1/messages`）回传的 `thinking` 块签名执行本地 VPS 密钥 AES-256-GCM 无损加密，信封格式为 `v2sig1.<8hex_kid>.<base64url_no_pad(12B_nonce || ciphertext || 16B_tag)>`；入站请求在解析后、进入翻译与 `AnthropicPreSanitizer` 前自动解密还原明文字节与原归属 `(VendorProto, origin_account_id)`。
+
+- **正交职责**：该插件仅保护网关与客户端之间的思考签名传输与存储安全；入站还原明文后，上游是否保留、随机池替换或切槽剥离仍严格由上文 `preserve_thinking_signatures`、`preserve_thinking_signatures_on_switch` 与 `thinking_signature_pool` 决定。
+- **不触碰字段**：`redacted_thinking.data`、`compaction`、`advisor_*` 与 `server_tool_use`/`mcp_tool_use` 等非思考签名字段保持原样。
+- **未加密入站兼容**：`strip_unencrypted_inbound` 默认 `false`（平滑放行开启插件前存量明文签名交下游清洗）；设为 `true` 时视为外部未授信签名剥离。
+- **密钥隔离与安全降级**：密钥仅保存在本地 VPS `data/.thinking-signature-keys.json`（`0600`），不写入数据库或备份包、不支持面板导出明文；若数据库启用了插件但本机缺失匹配密钥，网关自动降级为不加密直通并在面板告警。
+- **密文验签失败**：带 `v2sig1.` 前缀但验签失败/被篡改/使用已销毁旧密钥的入站思考签名会被标记为不兼容并交下游剥离（单思考块 Assistant 轮次在 `ApiDirect` 下同样降级为 `text` 以保持角色交替）。
+
 ## Codex 模型与运行环境
 
 `routing.codex.skip_session_gate` 为布尔开关，缺省 `false`，可通过 `PUT /api/panel/routing` 局部保存（例如 `{"codex":{"skip_session_gate":true}}`），热生效；非布尔保存值返回 400，旧配置文件的非法值归一为 `false`。启用后，Codex Responses 及转换到 Responses 的兼容入口（Chat、Completions，以及已允许的跨协议入口）仅在请求 body 与内部会话均未携带 `previous_response_id` 时跳过 Rust SessionGate 的单会话 FIFO；任一处携带该字段仍串行。会话粘性选槽、出站 `outbound_session_id` 与缓存复用保持原样，席位计数、节点并发及子代理上限仍生效。独立搜索和图片入口不受此开关影响。

@@ -510,6 +510,7 @@ pub struct FailoverRunner {
     codex_per_slot_refresh_hook: Option<CodexPerSlotRefreshHook>,
     codex_degraded_passive_hook: Option<crate::codex_degraded::CodexDegradedPassiveHook>,
     prompt_translator: Option<Arc<dyn crate::prompt_translation::PromptTranslator>>,
+    thinking_sig_cipher: Option<Arc<gateway_proto::thinking_sig_cipher::ThinkingSigCipher>>,
     siwc_provider: Arc<parking_lot::RwLock<Option<Arc<dyn crate::siwc::SiwcCredentialProvider>>>>,
     config: FailoverConfig,
 }
@@ -746,6 +747,7 @@ impl FailoverRunner {
             codex_per_slot_refresh_hook: None,
             codex_degraded_passive_hook: None,
             prompt_translator: None,
+            thinking_sig_cipher: None,
             siwc_provider: Arc::new(parking_lot::RwLock::new(None)),
             config,
         }
@@ -860,6 +862,21 @@ impl FailoverRunner {
         &self,
     ) -> Option<&Arc<dyn crate::prompt_translation::PromptTranslator>> {
         self.prompt_translator.as_ref()
+    }
+
+    /// Attach the `anthropic-thinking-signature` cipher shared with the panel plugin.
+    pub fn with_thinking_sig_cipher(
+        mut self,
+        cipher: Arc<gateway_proto::thinking_sig_cipher::ThinkingSigCipher>,
+    ) -> Self {
+        self.thinking_sig_cipher = Some(cipher);
+        self
+    }
+
+    pub fn thinking_sig_cipher(
+        &self,
+    ) -> Option<&Arc<gateway_proto::thinking_sig_cipher::ThinkingSigCipher>> {
+        self.thinking_sig_cipher.as_ref()
     }
 
     pub fn codex_degraded_passive_hook(
