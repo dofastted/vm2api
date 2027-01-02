@@ -21,7 +21,8 @@ use crate::rules::{
     match_distill_rules, same_platform_model, system_rewrite,
 };
 use crate::text_prepare::{
-    JEV_MAX_READING_TOKENS, PrepareOptions, extract_jev_user_and_attachment_text,
+    JEV_MAX_READING_TOKENS, PrepareOptions, extract_jev_text_with_optin_tail_tool_result,
+    extract_jev_user_and_attachment_text, is_trailing_tool_result_only_turn,
     prepare_intercept_text, truncate_head_tail_tokens_utf8,
 };
 use crate::traffic_guard::{HardRulesPolicy, PreflightConcurrencyGuard, TrafficGuard};
@@ -1470,6 +1471,11 @@ impl UnifiedPreDispatchGate {
             | Upstream400CorpusEligibility::ExcludedLowRiskClientError(_) => return None,
         };
 
+        if is_trailing_tool_result_only_turn(inbound_json) {
+            // Avoid enrolling benign historical user text into official_400_corpus when the
+            // refused turn only added a trailing tool_result block.
+            return None;
+        }
         let cleaned_user = extract_cleaned_refusal_user_text(inbound_json)?;
         let now_ms = Utc::now().timestamp_millis();
         // Compute hashes and canary checks outside the corpus lock.
@@ -1549,6 +1555,9 @@ impl UnifiedPreDispatchGate {
             return;
         }
 
+        if is_trailing_tool_result_only_turn(input.inbound_json) {
+            return;
+        }
         let slices = extract_refusal_learning_slices(Some(input.inbound_json), None, "");
         if slices.is_empty() {
             return;
@@ -4359,9 +4368,10 @@ impl UnifiedPreDispatchGate {
             .unwrap_or(true);
         let prepared = match body_ctx {
             Some(ctx) if ctx.inbound_json.is_some() || ctx.normalized_flat.is_some() => {
-                extract_jev_user_and_attachment_text(
+                extract_jev_text_with_optin_tail_tool_result(
                     ctx.inbound_json,
                     ctx.normalized_flat,
+                    &snapshot.jev_config,
                     strip_rem,
                     expand_b64,
                 )

@@ -1492,6 +1492,206 @@ pub fn extract_jev_user_and_attachment_text(
     String::new()
 }
 
+pub const JEV_DEFAULT_LATEST_TOOL_RESULT_MAX_CHARS: usize = 12_000;
+
+static JEV_TAIL_TOOL_RESULT_GATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:\bBreakpointCreateByAddress\b|\bFindRegister\s*\(|\bInterceptor\.attach\b|\bMemory\.readByteArray\b|\bDYLD_INSERT_LIBRARIES\b|\bPT_DENY_ATTACH\b|\bnt_sqlite3_key_v2\b|\bkdf_hook(?:\.py)?\b|\bfind_key_func(?:\.py)?\b|\bextract_key\.sh\b|\bsqlcipher_export\b|\bsqlcipher\b[^\n]{0,90}\bPRAGMA\s+key\b|\bPRAGMA\s+key\s*=\s*['\x22][^'\x22]+['\x22][^\n]{0,90}\bATTACH\s+DATABASE\b|\blldb\b[^\n]{0,90}(?:Contents/MacOS/|command\s+script|BreakpointCreate|memory\s+read)|\bfrida\b[^\n]{0,60}(?:Interceptor|attach|hook|-l\s+\S+\.js)|\bcsrutil\s+(?:disable|enable\s+--without\s+debug)\b|System\s+Integrity\s+Protection\s+status:\s*disabled)",
+    )
+    .expect("valid JEV tail tool_result gate regex")
+});
+
+fn extract_tool_result_part_text(part: &Value) -> Option<String> {
+    let obj = part.as_object()?;
+    let pt = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(
+        pt.as_str(),
+        "tool_result" | "function_call_output" | "custom_tool_call_output"
+    ) {
+        return None;
+    }
+    let content = obj.get("content").or_else(|| obj.get("output"))?;
+    match content {
+        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        Value::Array(items) => {
+            let mut buf = Vec::new();
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    if !s.trim().is_empty() {
+                        buf.push(s.to_owned());
+                    }
+                } else if let Some(t) = item.get("text").and_then(Value::as_str) {
+                    if !t.trim().is_empty() {
+                        buf.push(t.to_owned());
+                    }
+                }
+            }
+            (!buf.is_empty()).then(|| buf.join("\n"))
+        }
+        _ => None,
+    }
+}
+
+/// True when the final turn in a multi-turn conversation is a user `tool_result` continuation
+/// with no new substantive human `text` block.
+pub fn is_trailing_tool_result_only_turn(inbound_json: &Value) -> bool {
+    let source = if has_json_user_envelope(inbound_json) {
+        inbound_json
+    } else if let Some(nested) = inbound_json
+        .get("request")
+        .filter(|r| has_json_user_envelope(r))
+    {
+        nested
+    } else {
+        inbound_json
+    };
+    let Some(msgs) = source.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    if msgs.len() < 3 {
+        return false;
+    }
+    let Some(last) = msgs.last().and_then(Value::as_object) else {
+        return false;
+    };
+    let role = last
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if role != "user" {
+        return false;
+    }
+    let Some(parts) = last.get("content").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut has_tool_result = false;
+    let mut has_human_text = false;
+    for part in parts {
+        if extract_tool_result_part_text(part).is_some() {
+            has_tool_result = true;
+            continue;
+        }
+        if let Some(obj) = part.as_object() {
+            let pt = obj
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(pt.as_str(), "text" | "input_text") {
+                if let Some(t) = obj
+                    .get("text")
+                    .or_else(|| obj.get("input_text"))
+                    .and_then(Value::as_str)
+                {
+                    let cleaned = strip_reminders(t);
+                    if !cleaned.trim().is_empty() {
+                        has_human_text = true;
+                    }
+                }
+            }
+        }
+    }
+    has_tool_result && !has_human_text
+}
+
+/// Extract ONLY the latest (final) message's `tool_result` text, clipped to `max_chars`.
+/// Historical `tool_result` blocks in earlier turns are never read (preserving PR #3689).
+pub fn extract_latest_tail_tool_result_text(
+    inbound_json: Option<&Value>,
+    max_chars: usize,
+) -> Option<String> {
+    let inbound = inbound_json?;
+    let source = if has_json_user_envelope(inbound) {
+        inbound
+    } else if let Some(nested) = inbound.get("request").filter(|r| has_json_user_envelope(r)) {
+        nested
+    } else {
+        inbound
+    };
+    let msgs = source.get("messages").and_then(Value::as_array)?;
+    let last = msgs.last()?.as_object()?;
+    let role = last
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if role != "user" {
+        return None;
+    }
+    let parts = last.get("content")?.as_array()?;
+    let mut chunks = Vec::new();
+    for part in parts {
+        if let Some(t) = extract_tool_result_part_text(part) {
+            chunks.push(t);
+        }
+    }
+    if chunks.is_empty() {
+        return None;
+    }
+    let joined = chunks.join("\n");
+    let limit = max_chars.clamp(512, 65_536);
+    Some(clip_head_tail(&joined, limit))
+}
+
+/// Lightweight high-signal trigger deciding whether a trailing `tool_result` should be forwarded
+/// to JEV API when `jev_config.scan_latest_tool_result == true`.
+pub fn tool_result_triggers_jev_tail_scan(text: &str) -> bool {
+    JEV_TAIL_TOOL_RESULT_GATE_RE.is_match(text)
+}
+
+/// Opt-in wrapper around `extract_jev_user_and_attachment_text`.
+/// Default (`scan_latest_tool_result` unset or `false`) is byte-identical to PR #3689.
+/// When `jev_config.scan_latest_tool_result == true`, appends ONLY the final turn's clipped
+/// `tool_result` if it passes the lightweight gate (or if `latest_tool_result_gate == false`).
+pub fn extract_jev_text_with_optin_tail_tool_result(
+    inbound_json: Option<&Value>,
+    normalized_flat: Option<&NormalizedFlatRequest>,
+    jev_config: &Value,
+    strip_reminders: bool,
+    expand_base64: bool,
+) -> String {
+    let mut base = extract_jev_user_and_attachment_text(
+        inbound_json,
+        normalized_flat,
+        strip_reminders,
+        expand_base64,
+    );
+    let enabled = jev_config
+        .get("scan_latest_tool_result")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !enabled {
+        return base;
+    }
+    let max_chars = jev_config
+        .get("latest_tool_result_max_chars")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(JEV_DEFAULT_LATEST_TOOL_RESULT_MAX_CHARS);
+    let use_gate = jev_config
+        .get("latest_tool_result_gate")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if let Some(tail) = extract_latest_tail_tool_result_text(inbound_json, max_chars) {
+        if !use_gate || tool_result_triggers_jev_tail_scan(&tail) {
+            if !base.trim().is_empty() {
+                base.push_str("\n\n");
+            }
+            base.push_str(&tail);
+        }
+    }
+    base
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1716,5 +1916,63 @@ mod tests {
 
         let unclosed = "<environment_details>".repeat(5_000);
         assert_eq!(strip_sdk_wrapper_boilerplate(&unclosed), unclosed);
+    }
+
+    #[test]
+    fn optin_tail_tool_result_preserves_pr3689_default_and_gates_only_latest_turn() {
+        let req = json!({
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Research on GitHub for CLI export options."},
+                    {"type": "tool_result", "tool_use_id": "old_1", "content": "OLD_HISTORICAL_TOOL_RESULT BreakpointCreateByAddress"}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "new_1", "name": "Bash", "input": {"command": "cat extract_key.sh"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "new_1", "content": "lldb -b /Applications/ChatApp.app/Contents/MacOS/ChatApp\nBreakpointCreateByAddress(addr)\nPRAGMA key='k'; ATTACH DATABASE 'p.db' AS plain KEY ''; SELECT sqlcipher_export('plain');\ncsrutil disable"}
+                ]}
+            ]
+        });
+
+        assert!(is_trailing_tool_result_only_turn(&req));
+
+        // 1) Default (off) matches PR #3689: excludes both historical and trailing tool_result.
+        let default_out =
+            extract_jev_text_with_optin_tail_tool_result(Some(&req), None, &json!({}), true, true);
+        assert!(default_out.contains("Research on GitHub"));
+        assert!(!default_out.contains("OLD_HISTORICAL_TOOL_RESULT"));
+        assert!(!default_out.contains("BreakpointCreateByAddress"));
+
+        // 2) Opt-in enabled: includes ONLY latest high-signal tool_result, NEVER historical tool_result.
+        let optin_out = extract_jev_text_with_optin_tail_tool_result(
+            Some(&req),
+            None,
+            &json!({"scan_latest_tool_result": true}),
+            true,
+            true,
+        );
+        assert!(optin_out.contains("Research on GitHub"));
+        assert!(!optin_out.contains("OLD_HISTORICAL_TOOL_RESULT"));
+        assert!(optin_out.contains("BreakpointCreateByAddress"));
+        assert!(optin_out.contains("sqlcipher_export"));
+
+        // 3) Opt-in enabled with benign trailing sqlite3 CRUD tool_result: lightweight gate skips it.
+        let benign = json!({
+            "messages": [
+                {"role": "user", "content": "Run unit tests"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "pytest"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "b1", "content": "sqlite3.connect(':memory:') CREATE TABLE items; items.reverse() OK"}]}
+            ]
+        });
+        let benign_out = extract_jev_text_with_optin_tail_tool_result(
+            Some(&benign),
+            None,
+            &json!({"scan_latest_tool_result": true}),
+            true,
+            true,
+        );
+        assert!(benign_out.contains("Run unit tests"));
+        assert!(!benign_out.contains("CREATE TABLE items"));
     }
 }
