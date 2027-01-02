@@ -418,10 +418,7 @@ impl SessionForwardAc {
                     let matched = &self.patterns[pat_idx];
                     if matched.starts_with(".claude/projects/") {
                         if !is_standalone_claude_projects_prefix(before, is_json)
-                            || after
-                                .as_bytes()
-                                .first()
-                                .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_')
+                            || !is_valid_after_claude_project_slug(after)
                         {
                             continue;
                         }
@@ -2739,6 +2736,40 @@ impl HomeUnifierState {
         Some((slot_target, client_native_stored, effective_uses_backslash))
     }
 
+    fn claude_project_slot_slug_taken_by_other(&self, slot_slug: &str, client_slug: &str) -> bool {
+        let rel_slot = format!(".claude/projects/{slot_slug}");
+        let rel_client = format!(".claude/projects/{client_slug}");
+        self.slug_pairs
+            .iter()
+            .any(|(c, s)| s == &rel_slot && c != &rel_client)
+    }
+
+    fn resolve_or_allocate_claude_project_slug(
+        &self,
+        client_slug: &str,
+        candidate_slot_slug: &str,
+    ) -> String {
+        let rel_client = format!(".claude/projects/{client_slug}");
+        if let Some((_, existing_slot)) = self.slug_pairs.iter().find(|(c, _)| c == &rel_client)
+            && let Some(existing_slug) = existing_slot.strip_prefix(".claude/projects/")
+        {
+            return existing_slug.to_owned();
+        }
+        if !self.claude_project_slot_slug_taken_by_other(candidate_slot_slug, client_slug) {
+            return candidate_slot_slug.to_owned();
+        }
+        let mut n = 2usize;
+        loop {
+            let alt = format!("{candidate_slot_slug}-{n}");
+            if alt != client_slug
+                && !self.claude_project_slot_slug_taken_by_other(&alt, client_slug)
+            {
+                return alt;
+            }
+            n += 1;
+        }
+    }
+
     fn record_slug_pair(&mut self, client_path: String, slot_path: String) {
         if client_path == slot_path || client_path.is_empty() || slot_path.is_empty() {
             return;
@@ -3220,7 +3251,7 @@ impl HomeUnifierState {
                         let mut tail_start = cand.end;
                         if cand.kind == HomePathBindingKind::Home
                             && let Some((consumed_slug, client_full, slot_full, rel_c, rel_s)) =
-                                try_rewrite_claude_project_slug(
+                                self.try_rewrite_claude_project_slug(
                                     &s[tail_start..],
                                     cand,
                                     &effective_client_native,
@@ -3257,8 +3288,8 @@ impl HomeUnifierState {
                     };
 
                     if cand.kind == HomePathBindingKind::Home
-                        && let Some((consumed_slug, client_full, slot_full, rel_c, rel_s)) =
-                            try_rewrite_claude_project_slug(
+                        && let Some((consumed_slug, client_full, slot_full, rel_c, rel_s)) = self
+                            .try_rewrite_claude_project_slug(
                                 &s[tail_start..],
                                 cand,
                                 &effective_client_native,
@@ -3316,10 +3347,7 @@ impl HomeUnifierState {
                         let tail = &src[pos..];
                         for &(c_slug_path, s_slug_path) in &rel_pairs {
                             if let Some(after) = tail.strip_prefix(c_slug_path)
-                                && after
-                                    .as_bytes()
-                                    .first()
-                                    .is_none_or(|&b| !b.is_ascii_alphanumeric() && b != b'_')
+                                && is_valid_after_claude_project_slug(after)
                             {
                                 matched = Some((c_slug_path.len(), s_slug_path));
                                 break;
@@ -3506,8 +3534,8 @@ impl HomeUnifierState {
 
     fn record_synthesized_cwd_slug_pair(&mut self, orig_cwd: &str, rewritten_cwd: &str) {
         let client_slug = cc_project_slug(orig_cwd);
-        let slot_slug = cc_project_slug(rewritten_cwd);
-        if client_slug.is_empty() || slot_slug.is_empty() || client_slug == slot_slug {
+        let raw_slot_slug = cc_project_slug(rewritten_cwd);
+        if client_slug.is_empty() || raw_slot_slug.is_empty() || client_slug == raw_slot_slug {
             return;
         }
         let home_binding = self
@@ -3531,23 +3559,55 @@ impl HomeUnifierState {
             })
             .cloned();
 
-        if let Some(b) = home_binding {
-            let client_full = if b.client_uses_backslash {
-                format!(r"{}\.claude\projects\{client_slug}", b.client_native)
-            } else {
-                format!("{}/.claude/projects/{client_slug}", b.client_native)
-            };
-            let slot_full = if self.target.os == CwdOsFamily::Win32 {
-                format!(r"{}\.claude\projects\{slot_slug}", b.slot_native)
-            } else {
-                format!("{}/.claude/projects/{slot_slug}", b.slot_native)
-            };
-            self.record_slug_pair(client_full, slot_full);
+        let slot_home_slug = home_binding
+            .as_ref()
+            .map(|b| cc_project_slug(&b.slot_native))
+            .unwrap_or_else(|| self.target.cc_slug.clone());
+        let scrubbed_candidate = if !slot_home_slug.is_empty()
+            && raw_slot_slug.starts_with(&slot_home_slug)
+            && (raw_slot_slug.len() == slot_home_slug.len()
+                || raw_slot_slug.as_bytes()[slot_home_slug.len()] == b'-')
+        {
+            let tail = &raw_slot_slug[slot_home_slug.len()..];
+            format!(
+                "{slot_home_slug}{}",
+                scrub_brand_components_in_slug_tail(tail)
+            )
+        } else {
+            raw_slot_slug.clone()
+        };
+        let canonical_slot_slug =
+            self.resolve_or_allocate_claude_project_slug(&client_slug, &scrubbed_candidate);
+        let include_raw_alias = raw_slot_slug != canonical_slot_slug
+            && !self.claude_project_slot_slug_taken_by_other(&raw_slot_slug, &client_slug);
+
+        let mut record_variant = |slot_slug: &str| {
+            if let Some(b) = &home_binding {
+                let client_full = if b.client_uses_backslash {
+                    format!(r"{}\.claude\projects\{client_slug}", b.client_native)
+                } else {
+                    format!("{}/.claude/projects/{client_slug}", b.client_native)
+                };
+                let slot_full = if self.target.os == CwdOsFamily::Win32 {
+                    format!(r"{}\.claude\projects\{slot_slug}", b.slot_native)
+                } else {
+                    format!("{}/.claude/projects/{slot_slug}", b.slot_native)
+                };
+                self.record_slug_pair(client_full, slot_full);
+            }
+            self.record_slug_pair(
+                format!(".claude/projects/{client_slug}"),
+                format!(".claude/projects/{slot_slug}"),
+            );
+        };
+
+        // Always record the canonical brand-scrubbed mapping first so outbound relative rewrites
+        // and SessionForwardAc stay consistent across turns; keep the raw cwd-derived spelling as
+        // a secondary reverse alias when unused by another project.
+        record_variant(&canonical_slot_slug);
+        if include_raw_alias {
+            record_variant(&raw_slot_slug);
         }
-        self.record_slug_pair(
-            format!(".claude/projects/{client_slug}"),
-            format!(".claude/projects/{slot_slug}"),
-        );
     }
 
     fn commit_to_draft(&self, draft: &mut AttemptDraft) {
@@ -3562,10 +3622,17 @@ impl HomeUnifierState {
         });
         let primary_client_uses_backslash = primary_home.is_some_and(|b| b.client_uses_backslash);
 
+        let mut seen_slug_clients = std::collections::HashSet::<&str>::new();
         for (client_path, slot_path) in &self.slug_pairs {
-            draft
-                .id_map
-                .record_path_mapping(client_path.clone(), slot_path.clone());
+            if seen_slug_clients.insert(client_path.as_str()) {
+                draft
+                    .id_map
+                    .record_path_mapping(client_path.clone(), slot_path.clone());
+            } else {
+                draft
+                    .id_map
+                    .record_reverse_path_alias(slot_path.clone(), client_path.clone());
+            }
             record_extra_reverse_aliases(
                 &mut draft.id_map,
                 slot_path,
@@ -3895,80 +3962,98 @@ fn path_to_file_uri(path: &str) -> Option<String> {
     None
 }
 
-fn try_rewrite_claude_project_slug(
-    rest: &str,
-    cand: &Candidate,
-    effective_client_native: &str,
-    effective_uses_backslash: bool,
-    slot_target: &SlotHomeTarget,
-    backslash: &str,
-    is_file_uri: bool,
-) -> Option<(usize, String, String, String, String)> {
-    let sep = if rest.starts_with('/') {
-        "/"
-    } else {
-        backslash
-    };
-    let after_pfx = rest
-        .strip_prefix(sep)?
-        .strip_prefix(".claude")?
-        .strip_prefix(sep)?
-        .strip_prefix("projects")?
-        .strip_prefix(sep)?;
-    let slug_len = after_pfx
-        .bytes()
-        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        .count();
-    if slug_len == 0 {
-        return None;
-    }
-    let slug = &after_pfx[..slug_len];
-    let caller_home_slug = cc_project_slug(effective_client_native);
-    if caller_home_slug.len() < 4 || slug.len() < caller_home_slug.len() {
-        return None;
-    }
-    let case_insensitive_slug = cand.client_uses_backslash
-        || cand.canonical_key.starts_with("win:")
-        || cand.canonical_key.starts_with("wsl_mnt:")
-        || cand.canonical_key.starts_with("msys:")
-        || cand.canonical_key.starts_with("cygdrive:")
-        || cand.canonical_key.starts_with("darwin:");
-    let prefix_matches = if case_insensitive_slug {
-        slug[..caller_home_slug.len()].eq_ignore_ascii_case(&caller_home_slug)
-    } else {
-        slug.starts_with(&caller_home_slug)
-    };
-    if !prefix_matches {
-        return None;
-    }
-    let slug_tail = &slug[caller_home_slug.len()..];
-    if !slug_tail.is_empty() && !slug_tail.starts_with('-') {
-        return None;
-    }
-    let scrubbed_tail = scrub_brand_components_in_slug_tail(slug_tail);
-    let slot_full_slug = format!("{}{scrubbed_tail}", slot_target.cc_slug);
-    let consumed = rest.len() - after_pfx.len() + slug_len;
+impl HomeUnifierState {
+    #[allow(clippy::too_many_arguments)]
+    fn try_rewrite_claude_project_slug(
+        &self,
+        rest: &str,
+        cand: &Candidate,
+        effective_client_native: &str,
+        effective_uses_backslash: bool,
+        slot_target: &SlotHomeTarget,
+        backslash: &str,
+        is_file_uri: bool,
+    ) -> Option<(usize, String, String, String, String)> {
+        let sep = if rest.starts_with('/') {
+            "/"
+        } else {
+            backslash
+        };
+        let after_pfx = rest
+            .strip_prefix(sep)?
+            .strip_prefix(".claude")?
+            .strip_prefix(sep)?
+            .strip_prefix("projects")?
+            .strip_prefix(sep)?;
+        let slug_len = after_pfx
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            .count();
+        if slug_len == 0 {
+            return None;
+        }
+        let slug = &after_pfx[..slug_len];
+        let caller_home_slug = cc_project_slug(effective_client_native);
+        if caller_home_slug.len() < 4 || slug.len() < caller_home_slug.len() {
+            return None;
+        }
+        let case_insensitive_slug = cand.client_uses_backslash
+            || cand.canonical_key.starts_with("win:")
+            || cand.canonical_key.starts_with("wsl_mnt:")
+            || cand.canonical_key.starts_with("msys:")
+            || cand.canonical_key.starts_with("cygdrive:")
+            || cand.canonical_key.starts_with("darwin:");
+        let prefix_matches = if case_insensitive_slug {
+            slug[..caller_home_slug.len()].eq_ignore_ascii_case(&caller_home_slug)
+        } else {
+            slug.starts_with(&caller_home_slug)
+        };
+        if !prefix_matches {
+            return None;
+        }
+        let slug_tail = &slug[caller_home_slug.len()..];
+        if !slug_tail.is_empty() && !slug_tail.starts_with('-') {
+            return None;
+        }
+        let scrubbed_tail = scrub_brand_components_in_slug_tail(slug_tail);
+        let candidate_slot_slug = format!("{}{scrubbed_tail}", slot_target.cc_slug);
+        let slot_full_slug =
+            self.resolve_or_allocate_claude_project_slug(slug, &candidate_slot_slug);
+        let consumed = rest.len() - after_pfx.len() + slug_len;
 
-    let client_full = if is_file_uri {
-        format!(
-            "{}/.claude/projects/{slug}",
-            effective_client_native.replace('\\', "/")
-        )
-    } else if effective_uses_backslash {
-        format!(r"{effective_client_native}\.claude\projects\{slug}")
-    } else {
-        format!("{effective_client_native}/.claude/projects/{slug}")
-    };
-    let slot_full = if is_file_uri {
-        format!("{}/.claude/projects/{slot_full_slug}", slot_target.fwd)
-    } else if slot_target.os == CwdOsFamily::Win32 {
-        format!(r"{}\.claude\projects\{slot_full_slug}", slot_target.native)
-    } else {
-        format!("{}/.claude/projects/{slot_full_slug}", slot_target.fwd)
-    };
-    let rel_client = format!(".claude/projects/{slug}");
-    let rel_slot = format!(".claude/projects/{slot_full_slug}");
-    Some((consumed, client_full, slot_full, rel_client, rel_slot))
+        let client_full = if is_file_uri {
+            format!(
+                "{}/.claude/projects/{slug}",
+                effective_client_native.replace('\\', "/")
+            )
+        } else if effective_uses_backslash {
+            format!(r"{effective_client_native}\.claude\projects\{slug}")
+        } else {
+            format!("{effective_client_native}/.claude/projects/{slug}")
+        };
+        let slot_full = if is_file_uri {
+            format!("{}/.claude/projects/{slot_full_slug}", slot_target.fwd)
+        } else if slot_target.os == CwdOsFamily::Win32 {
+            format!(r"{}\.claude\projects\{slot_full_slug}", slot_target.native)
+        } else {
+            format!("{}/.claude/projects/{slot_full_slug}", slot_target.fwd)
+        };
+        let rel_client = format!(".claude/projects/{slug}");
+        let rel_slot = format!(".claude/projects/{slot_full_slug}");
+        Some((consumed, client_full, slot_full, rel_client, rel_slot))
+    }
+}
+
+fn is_valid_after_claude_project_slug(after: &str) -> bool {
+    let mut bytes = after.as_bytes().iter();
+    match bytes.next() {
+        None => true,
+        Some(&b) if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-') => false,
+        Some(b'.') => !bytes
+            .next()
+            .is_some_and(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+        Some(_) => true,
+    }
 }
 
 fn is_standalone_claude_projects_prefix(before: &str, is_json: bool) -> bool {
@@ -7997,6 +8082,257 @@ mod tests {
             let edit_v: Value = serde_json::from_str(&edit_args).unwrap();
             assert_eq!(bash_v["command"], format!("cd {home}/中文/🧪 && npm test"));
             assert_eq!(edit_v["file_path"], format!("{home}/中文/🧪/src/main.rs"));
+        }
+    }
+
+    #[test]
+    fn brand_scrubbed_slug_pair_not_evicted_by_synthesized_cwd_slug_pair() {
+        // Reproduces #5669: cwd contains a brand keyword (`copilot`), so `# Memory` is scrubbed to
+        // `-ws-` while `record_synthesized_cwd_slug_pair` appends the unscrubbed `-copilot-` pair
+        // for the same client path. Both reverse mappings must survive `commit_to_draft`.
+        let linux_ctx = make_ctx(
+            TargetChannel::CcNativeCrag,
+            "linux",
+            Some("/home/user"),
+            None,
+        );
+        let env_block = concat!(
+            "# Environment\n",
+            " - Primary working directory: /Users/alice/work/my-copilot/demo\n",
+            " - Platform: darwin\n",
+            " - Shell: zsh\n\n",
+            "# Memory\n",
+            "You have a persistent file-based memory at ",
+            "`/Users/alice/.claude/projects/-Users-alice-work-my-copilot-demo/memory/`."
+        );
+        let mut draft = make_draft(
+            &[env_block],
+            "Check /Users/alice/work/my-copilot/demo/src/lib.rs",
+            None,
+        );
+        apply_home_path_unification(&mut draft, &linux_ctx);
+
+        assert!(
+            draft.directives()[0]
+                .text
+                .contains("/home/user/.claude/projects/-home-user-work-my-ws-demo/memory/"),
+            "expected outbound # Memory slug to be brand-scrubbed: {}",
+            draft.directives()[0].text
+        );
+        let expected_full =
+            "/Users/alice/.claude/projects/-Users-alice-work-my-copilot-demo/memory/notes.md";
+        let expected_rel = ".claude/projects/-Users-alice-work-my-copilot-demo/memory/notes.md";
+        for upstream in [
+            "/home/user/.claude/projects/-home-user-work-my-ws-demo/memory/notes.md",
+            "/home/user/.claude/projects/-home-user-work-my-copilot-demo/memory/notes.md",
+        ] {
+            assert_eq!(
+                draft.id_map.restore_virtual_paths_in_text(upstream),
+                expected_full,
+                "failed to restore full path: {upstream}"
+            );
+            let json_in = json!({ "file_path": upstream }).to_string();
+            let mut stream = StreamingPathAndShaRestorer::new();
+            let mut json_out = String::new();
+            for ch in json_in.chars() {
+                json_out.push_str(&stream.push(&ch.to_string(), &draft.id_map, true));
+            }
+            json_out.push_str(&stream.flush(&draft.id_map, true));
+            let parsed: Value = serde_json::from_str(&json_out).unwrap();
+            assert_eq!(parsed["file_path"], expected_full);
+        }
+        for upstream_rel in [
+            ".claude/projects/-home-user-work-my-ws-demo/memory/notes.md",
+            ".claude/projects/-home-user-work-my-copilot-demo/memory/notes.md",
+        ] {
+            assert_eq!(
+                draft.id_map.restore_virtual_paths_in_text(upstream_rel),
+                expected_rel,
+                "failed to restore relative path: {upstream_rel}"
+            );
+        }
+
+        // Turn 2 seeded from Turn 1 preserves both reverse mappings even when `# Memory` is absent
+        // from the newly scanned tail (prefix-cache fast-skip scenario).
+        let mut turn2 = make_draft(&[], "Continue reading memory", None);
+        turn2.home_path_seed = draft.home_path_result.clone().map(Arc::new);
+        apply_home_path_unification(&mut turn2, &linux_ctx);
+        assert_eq!(
+            turn2.id_map.restore_virtual_paths_in_text(
+                "/home/user/.claude/projects/-home-user-work-my-ws-demo/memory/notes.md"
+            ),
+            expected_full
+        );
+        assert_eq!(
+            turn2.id_map.restore_virtual_paths_in_text(
+                "/home/user/.claude/projects/-home-user-work-my-copilot-demo/memory/notes.md"
+            ),
+            expected_full
+        );
+
+        // Reverse insertion order: Turn 1 has only cwd (no `# Memory`). Capture the seed
+        // immediately after cwd-only unification (before any standalone memory rewrite) to verify
+        // synthesis alone establishes the canonical scrubbed `-my-ws-demo` mapping for Turn 2.
+        let cwd_only_env = "# Environment\n - Primary working directory: /Users/alice/work/my-copilot/demo\n - Platform: darwin";
+        let mut cwd_only = make_draft(&[cwd_only_env], "Hello", None);
+        apply_home_path_unification(&mut cwd_only, &linux_ctx);
+        let cwd_only_seed = cwd_only.home_path_result.clone().map(Arc::new);
+        let rewritten_mem = rewrite_standalone_path_for_slot(
+            "/Users/alice/.claude/projects/-Users-alice-work-my-copilot-demo/memory",
+            &mut cwd_only,
+            &linux_ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            rewritten_mem,
+            "/home/user/.claude/projects/-home-user-work-my-ws-demo/memory"
+        );
+        let mut turn2_mixed = make_draft(
+            &[],
+            "abs=/Users/alice/.claude/projects/-Users-alice-work-my-copilot-demo/memory/ rel=.claude/projects/-Users-alice-work-my-copilot-demo/memory/",
+            None,
+        );
+        turn2_mixed.home_path_seed = cwd_only_seed;
+        apply_home_path_unification(&mut turn2_mixed, &linux_ctx);
+        let FlatBlock::Text {
+            text: turn2_out, ..
+        } = &turn2_mixed.items()[0].block
+        else {
+            panic!("expected text block");
+        };
+        assert_eq!(
+            turn2_out,
+            "abs=/home/user/.claude/projects/-home-user-work-my-ws-demo/memory/ rel=.claude/projects/-home-user-work-my-ws-demo/memory/"
+        );
+        assert_eq!(
+            turn2_mixed.id_map.restore_virtual_paths_in_text(
+                "/home/user/.claude/projects/-home-user-work-my-ws-demo/memory/notes.md"
+            ),
+            expected_full
+        );
+        assert_eq!(
+            turn2_mixed.id_map.restore_virtual_paths_in_text(
+                "/home/user/.claude/projects/-home-user-work-my-copilot-demo/memory/notes.md"
+            ),
+            expected_full
+        );
+
+        // Collision-safe allocation when multiple distinct projects scrub to the same `-ws-` stem
+        // (`my-copilot-demo`, `my-cursor-demo`, and literal `my-ws-demo`) in one session, plus
+        // guard that an unseen longer relative slug (`my-copilot-demo-2`) never partially matches
+        // `my-copilot-demo` and collides into `my-cursor-demo`'s allocated `-my-ws-demo-2`.
+        let mut multi_proj = make_draft(
+            &[cwd_only_env],
+            concat!(
+                "a=/Users/alice/.claude/projects/-Users-alice-work-my-copilot-demo/memory/ ",
+                "b=/Users/alice/.claude/projects/-Users-alice-work-my-cursor-demo/memory/ ",
+                "c=/Users/alice/.claude/projects/-Users-alice-work-my-ws-demo/memory/"
+            ),
+            None,
+        );
+        apply_home_path_unification(&mut multi_proj, &linux_ctx);
+        let FlatBlock::Text {
+            text: multi_out, ..
+        } = &multi_proj.items()[0].block
+        else {
+            panic!("expected text block");
+        };
+        assert!(
+            multi_out.contains("a=/home/user/.claude/projects/-home-user-work-my-ws-demo/memory/")
+                && multi_out
+                    .contains("b=/home/user/.claude/projects/-home-user-work-my-ws-demo-2/memory/")
+                && multi_out
+                    .contains("c=/home/user/.claude/projects/-home-user-work-my-ws-demo-3/memory/"),
+            "expected distinct collision-safe slot slugs: {multi_out}"
+        );
+        assert_eq!(
+            multi_proj.id_map.restore_virtual_paths_in_text(multi_out),
+            concat!(
+                "a=/Users/alice/.claude/projects/-Users-alice-work-my-copilot-demo/memory/ ",
+                "b=/Users/alice/.claude/projects/-Users-alice-work-my-cursor-demo/memory/ ",
+                "c=/Users/alice/.claude/projects/-Users-alice-work-my-ws-demo/memory/"
+            )
+        );
+
+        let mut turn2_longer_rel = make_draft(
+            &[],
+            "unseen=.claude/projects/-Users-alice-work-my-copilot-demo-2/memory/ exact=.claude/projects/-Users-alice-work-my-copilot-demo/memory/",
+            None,
+        );
+        turn2_longer_rel.home_path_seed = multi_proj.home_path_result.clone().map(Arc::new);
+        apply_home_path_unification(&mut turn2_longer_rel, &linux_ctx);
+        let FlatBlock::Text {
+            text: longer_out, ..
+        } = &turn2_longer_rel.items()[0].block
+        else {
+            panic!("expected text block");
+        };
+        assert!(
+            !longer_out.contains("unseen=.claude/projects/-home-user-work-my-ws-demo-2/memory/"),
+            "unseen longer relative slug must not collide into my-cursor-demo's -2 allocation: {longer_out}"
+        );
+        assert!(
+            longer_out.contains("exact=.claude/projects/-home-user-work-my-ws-demo/memory/"),
+            "exact relative slug should still rewrite: {longer_out}"
+        );
+        assert_eq!(
+            turn2_longer_rel
+                .id_map
+                .restore_virtual_paths_in_text(longer_out),
+            "unseen=.claude/projects/-Users-alice-work-my-copilot-demo-2/memory/ exact=.claude/projects/-Users-alice-work-my-copilot-demo/memory/"
+        );
+
+        // Windows client (`C:\Users\alice\work\my-cursor\demo`) on Linux slot + macOS client on
+        // Windows slot (`C:\Users\slot`).
+        let win_env = concat!(
+            "# Environment\n",
+            " - Primary working directory: C:\\Users\\alice\\work\\my-cursor\\demo\n",
+            " - Platform: win32\n\n",
+            "# Memory\n",
+            "Memory at `C:\\Users\\alice\\.claude\\projects\\C--Users-alice-work-my-cursor-demo\\memory\\`."
+        );
+        let mut win_draft = make_draft(
+            &[win_env],
+            r"Inspect C:\Users\alice\work\my-cursor\demo\main.rs",
+            None,
+        );
+        apply_home_path_unification(&mut win_draft, &linux_ctx);
+        let win_expected =
+            r"C:\Users\alice\.claude\projects\C--Users-alice-work-my-cursor-demo\memory\notes.md";
+        assert_eq!(
+            win_draft.id_map.restore_virtual_paths_in_text(
+                "/home/user/.claude/projects/-home-user-work-my-ws-demo/memory/notes.md"
+            ),
+            win_expected
+        );
+        assert_eq!(
+            win_draft.id_map.restore_virtual_paths_in_text(
+                "/home/user/.claude/projects/-home-user-work-my-cursor-demo/memory/notes.md"
+            ),
+            win_expected
+        );
+
+        let win_slot_ctx = make_ctx(
+            TargetChannel::CcNativeCrag,
+            "win32",
+            Some(r"C:\Users\slot"),
+            None,
+        );
+        let mut darwin_on_win = make_draft(
+            &[env_block],
+            "Check /Users/alice/work/my-copilot/demo/src/lib.rs",
+            None,
+        );
+        apply_home_path_unification(&mut darwin_on_win, &win_slot_ctx);
+        for upstream in [
+            r"C:\Users\slot\.claude\projects\C--Users-slot-work-my-ws-demo\memory\notes.md",
+            r"C:\Users\slot\.claude\projects\C--Users-slot-work-my-copilot-demo\memory\notes.md",
+        ] {
+            assert_eq!(
+                darwin_on_win.id_map.restore_virtual_paths_in_text(upstream),
+                expected_full,
+                "win32 slot failed to restore: {upstream}"
+            );
         }
     }
 }
