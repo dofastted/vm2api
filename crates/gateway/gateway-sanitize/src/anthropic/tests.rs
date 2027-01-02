@@ -3142,6 +3142,60 @@ fn project_slug_uses_longest_bound_home_only_in_project_directories() {
 }
 
 #[test]
+fn project_slug_restores_brand_scrubbed_memory_slug_when_cwd_matches() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        true,
+    ));
+    req.directives.push(SystemDirective {
+        origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock),
+        role_hint: DirectiveRole::System,
+        position: DirectivePos::Leading,
+        wrapper: ReminderWrapper::Plain,
+        text: concat!(
+            "# Environment\n",
+            " - Primary working directory: /Users/alice/work/my-copilot/demo\n\n",
+            "# Memory\n",
+            "You have a persistent file-based memory at ",
+            "`/Users/alice/.claude/projects/-Users-alice-work-my-copilot-demo/memory/`."
+        )
+        .to_owned(),
+        cache_control: None,
+        turn_controls: None,
+    });
+    req.items.push(FlatItem::user_text(0, "Read memory"));
+    req.after_parse();
+    let mut draft = AttemptDraft::from_shared(Arc::new(req));
+    let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-linux");
+    ctx.home_path_unify = true;
+    ctx.crag_caller_paths_verbatim = true;
+    ctx.slot_guest_home = Some("/home/slot".to_owned());
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+    assert_eq!(
+        draft.outbound_client_memory_dir.as_deref(),
+        Some("/home/slot/.claude/projects/-home-slot-work-my-ws-demo/memory")
+    );
+    let expected =
+        "/Users/alice/.claude/projects/-Users-alice-work-my-copilot-demo/memory/notes.md";
+    // Both the brand-scrubbed `-ws-` path and any cwd-synthesized `-copilot-` path must restore
+    // cleanly without falling back to the home-slug prefix (which would leave `-my-ws-demo`).
+    assert_eq!(
+        draft.id_map.restore_virtual_paths_in_text(
+            "/home/slot/.claude/projects/-home-slot-work-my-ws-demo/memory/notes.md"
+        ),
+        expected
+    );
+    assert_eq!(
+        draft.id_map.restore_virtual_paths_in_text(
+            "/home/slot/.claude/projects/-home-slot-work-my-copilot-demo/memory/notes.md"
+        ),
+        expected
+    );
+}
+
+#[test]
 fn windows_home_with_multibyte_virtual_cwd_uses_default_home() {
     let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
