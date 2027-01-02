@@ -375,6 +375,13 @@ apply_slot_identity_binds() {
     if [ -f /etc/debian_version ] && [ ! -L /etc/debian_version ]; then
       bind_ro "$RUN_KIN/debian_version" /etc/debian_version
     fi
+  elif [ "${KIN_TARGET_GUEST_OS:-linux}" != linux ] || { [ -f "$STATE_DIR/etc-override/os-release" ] && [ ! -L "$STATE_DIR/etc-override/os-release" ]; }; then
+    : > "$RUN_KIN/debian_version"
+    chown 0:0 "$RUN_KIN/debian_version"
+    chmod 0644 "$RUN_KIN/debian_version"
+    if [ -f /etc/debian_version ] && [ ! -L /etc/debian_version ]; then
+      bind_ro "$RUN_KIN/debian_version" /etc/debian_version
+    fi
   fi
 
   if [ -f "$STATE_DIR/etc-override/slot-machine-profile.json" ] && [ ! -L "$STATE_DIR/etc-override/slot-machine-profile.json" ]; then
@@ -776,6 +783,9 @@ shutdown_guest() {
   umount "/Library/Application Support/ClaudeCode/managed-settings.d" 2>/dev/null || true
   umount /Library 2>/dev/null || true
   umount /System 2>/dev/null || true
+  umount /usr/sbin/ioreg 2>/dev/null || true
+  umount /etc/macos_persona.json 2>/dev/null || true
+  umount "$PERSONA_ROOT" 2>/dev/null || true
   umount "$SLOT_HOME" 2>/dev/null || true
   umount /home 2>/dev/null || true
   umount /etc/claude-code/managed-settings.d 2>/dev/null || true

@@ -348,13 +348,10 @@ pub fn ensure_persona_proc_files(fingerprint_dir: &std::path::Path) -> (bool, bo
 
     let brand = read_trimmed(&hw.join("cpu_brand"))
         .unwrap_or_else(|| "12th Gen Intel(R) Core(TM) i5-12400".into());
-    let is_amd =
-        brand.to_ascii_lowercase().contains("amd") || brand.to_ascii_lowercase().contains("ryzen");
-    let vendor_id = if is_amd {
-        "AuthenticAMD"
-    } else {
-        "GenuineIntel"
-    };
+    let brand_lower = brand.to_ascii_lowercase();
+    let is_apple_silicon = brand_lower.starts_with("apple m")
+        || (brand_lower.contains("apple") && !brand_lower.contains("intel"));
+    let is_amd = brand_lower.contains("amd") || brand_lower.contains("ryzen");
     let logical = read_trimmed(&hw.join("logical_cpus"))
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(8)
@@ -363,62 +360,87 @@ pub fn ensure_persona_proc_files(fingerprint_dir: &std::path::Path) -> (bool, bo
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or((logical / 2).max(1))
         .clamp(1, logical);
-    let family = read_trimmed(&hw.join("cpu_family"))
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(if is_amd { 25 } else { 6 });
-    let model = read_trimmed(&hw.join("cpu_model"))
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(if is_amd { 80 } else { 154 });
-    let stepping = read_trimmed(&hw.join("cpu_stepping"))
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(0);
-    let custom_mhz = read_trimmed(&hw.join("cpu_mhz"))
-        .and_then(|v| v.parse::<u32>().ok())
-        .filter(|&m| (400..=10_000).contains(&m));
-    let (
-        default_mhz,
-        cache_kb,
-        bogomips,
-        microcode,
-        cpuid_level,
-        tlb_line,
-        addr_sizes,
-        flags,
-        bugs,
-    ) = if is_amd {
-        (
-            "3400.000",
-            "512 KB",
-            "7785.40",
-            "0xa50000d",
-            "16",
-            "TLB size\t: 2560 4K pages\n",
-            "48 bits physical, 48 bits virtual",
-            "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good nopl nonstop_tsc cpuid extd_apicid aperfmperf rapl pni pclmulqdq monitor ssse3 fma cx16 sse4_1 sse4_2 movbe popcnt aes xsave avx f16c rdrand lahf_lm cmp_legacy svm extapic cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw ibs skinit wdt tce topoext perfctr_core perfctr_nb bpext perfctr_llc mwaitx cpb cat_l3 cdp_l3 hw_pstate ssbd mba ibrs ibpb stibp vmmcall fsgsbase bmi1 avx2 smep bmi2 erms invpcid cqm rdt_a rdseed adx smap clflushopt clwb sha_ni xsaveopt xsavec xgetbv1 xsaves clzero irperf xsaveerptr rdpru wbnoinvd cppc arat npt lbrv svm_lock nrip_save tsc_scale vmcb_clean flushbyasid decodeassists pausefilter pfthreshold avic v_vmsave_vmload vgif v_spec_ctrl umip pku ospke vaes vpclmulqdq rdpid overflow_recov succor smca fsrm",
-            "sysret_ss_attrs spectre_v1 spectre_v2 spec_store_bypass srso",
-        )
-    } else {
-        (
-            "2600.000",
-            "18432 KB",
-            "5200.00",
-            "0x430",
-            "32",
-            "",
-            "39 bits physical, 48 bits virtual",
-            "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts acpi mmx fxsr sse sse2 ss ht tm pbe syscall nx pdpe1gb rdtscp lm constant_tsc art arch_perfmon pebs bts rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq dtes64 monitor ds_cpl vmx smx est tm2 ssse3 sdbg fma cx16 xtpr pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand lahf_lm abm 3dnowprefetch cpuid_fault epb invpcid_single ssbd ibrs ibpb stibp ibrs_enhanced tpr_shadow vnmi flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid rdseed adx smap clflushopt clwb intel_pt sha_ni xsaveopt xsavec xgetbv1 xsaves split_lock_detect avx_vnni dtherm ida arat pln pts hwp hwp_notify hwp_act_window hwp_epp hwp_pkg_req hfi umip pku ospke waitpkg gfni vaes vpclmulqdq rdpid movdiri movdir64b fsrm md_clear serialize arch_lbr ibt flush_l1d arch_capabilities",
-            "spectre_v1 spectre_v2 spec_store_bypass swapgs eibrs_pbrsb bhi",
-        )
-    };
-    let mhz = custom_mhz
-        .map(|m| format!("{m}.000"))
-        .unwrap_or_else(|| default_mhz.to_string());
     let mut cpuinfo = String::new();
-    for i in 0..logical {
-        let core_id = i % cores;
-        cpuinfo.push_str(&format!(
-            "processor\t: {i}\nvendor_id\t: {vendor_id}\ncpu family\t: {family}\nmodel\t\t: {model}\nmodel name\t: {brand}\nstepping\t: {stepping}\nmicrocode\t: {microcode}\ncpu MHz\t\t: {mhz}\ncache size\t: {cache_kb}\nphysical id\t: 0\nsiblings\t: {logical}\ncore id\t\t: {core_id}\ncpu cores\t: {cores}\napicid\t\t: {i}\ninitial apicid\t: {i}\nfpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: {cpuid_level}\nwp\t\t: yes\nflags\t\t: {flags}\nbugs\t\t: {bugs}\nbogomips\t: {bogomips}\n{tlb_line}clflush size\t: 64\ncache_alignment\t: 64\naddress sizes\t: {addr_sizes}\npower management:\n\n"
-        ));
+    if is_apple_silicon {
+        let cpu_part = if brand_lower.contains("m4") {
+            "0x053"
+        } else if brand_lower.contains("m3") {
+            "0x043"
+        } else if brand_lower.contains("m2") {
+            "0x033"
+        } else if brand_lower.contains("m1") {
+            "0x023"
+        } else {
+            "0x033"
+        };
+        let features = "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 asimddp sha512 asimdfhm dit uscat ilrcpc flagm ssbs sb paca pacg dcpodp flagm2 frint";
+        for i in 0..logical {
+            cpuinfo.push_str(&format!(
+                "processor\t: {i}\nmodel name\t: {brand}\nBogoMIPS\t: 48.00\nFeatures\t: {features}\nCPU implementer\t: 0x61\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: {cpu_part}\nCPU revision\t: 0\n\n"
+            ));
+        }
+    } else {
+        let vendor_id = if is_amd {
+            "AuthenticAMD"
+        } else {
+            "GenuineIntel"
+        };
+        let family = read_trimmed(&hw.join("cpu_family"))
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(if is_amd { 25 } else { 6 });
+        let model = read_trimmed(&hw.join("cpu_model"))
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(if is_amd { 80 } else { 154 });
+        let stepping = read_trimmed(&hw.join("cpu_stepping"))
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0);
+        let custom_mhz = read_trimmed(&hw.join("cpu_mhz"))
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&m| (400..=10_000).contains(&m));
+        let (
+            default_mhz,
+            cache_kb,
+            bogomips,
+            microcode,
+            cpuid_level,
+            tlb_line,
+            addr_sizes,
+            flags,
+            bugs,
+        ) = if is_amd {
+            (
+                "3400.000",
+                "512 KB",
+                "7785.40",
+                "0xa50000d",
+                "16",
+                "TLB size\t: 2560 4K pages\n",
+                "48 bits physical, 48 bits virtual",
+                "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good nopl nonstop_tsc cpuid extd_apicid aperfmperf rapl pni pclmulqdq monitor ssse3 fma cx16 sse4_1 sse4_2 movbe popcnt aes xsave avx f16c rdrand lahf_lm cmp_legacy svm extapic cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw ibs skinit wdt tce topoext perfctr_core perfctr_nb bpext perfctr_llc mwaitx cpb cat_l3 cdp_l3 hw_pstate ssbd mba ibrs ibpb stibp vmmcall fsgsbase bmi1 avx2 smep bmi2 erms invpcid cqm rdt_a rdseed adx smap clflushopt clwb sha_ni xsaveopt xsavec xgetbv1 xsaves clzero irperf xsaveerptr rdpru wbnoinvd cppc arat npt lbrv svm_lock nrip_save tsc_scale vmcb_clean flushbyasid decodeassists pausefilter pfthreshold avic v_vmsave_vmload vgif v_spec_ctrl umip pku ospke vaes vpclmulqdq rdpid overflow_recov succor smca fsrm",
+                "sysret_ss_attrs spectre_v1 spectre_v2 spec_store_bypass srso",
+            )
+        } else {
+            (
+                "2600.000",
+                "18432 KB",
+                "5200.00",
+                "0x430",
+                "32",
+                "",
+                "39 bits physical, 48 bits virtual",
+                "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts acpi mmx fxsr sse sse2 ss ht tm pbe syscall nx pdpe1gb rdtscp lm constant_tsc art arch_perfmon pebs bts rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq dtes64 monitor ds_cpl vmx smx est tm2 ssse3 sdbg fma cx16 xtpr pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand lahf_lm abm 3dnowprefetch cpuid_fault epb invpcid_single ssbd ibrs ibpb stibp ibrs_enhanced tpr_shadow vnmi flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid rdseed adx smap clflushopt clwb intel_pt sha_ni xsaveopt xsavec xgetbv1 xsaves split_lock_detect avx_vnni dtherm ida arat pln pts hwp hwp_notify hwp_act_window hwp_epp hwp_pkg_req hfi umip pku ospke waitpkg gfni vaes vpclmulqdq rdpid movdiri movdir64b fsrm md_clear serialize arch_lbr ibt flush_l1d arch_capabilities",
+                "spectre_v1 spectre_v2 spec_store_bypass swapgs eibrs_pbrsb bhi",
+            )
+        };
+        let mhz = custom_mhz
+            .map(|m| format!("{m}.000"))
+            .unwrap_or_else(|| default_mhz.to_string());
+        for i in 0..logical {
+            let core_id = i % cores;
+            cpuinfo.push_str(&format!(
+                "processor\t: {i}\nvendor_id\t: {vendor_id}\ncpu family\t: {family}\nmodel\t\t: {model}\nmodel name\t: {brand}\nstepping\t: {stepping}\nmicrocode\t: {microcode}\ncpu MHz\t\t: {mhz}\ncache size\t: {cache_kb}\nphysical id\t: 0\nsiblings\t: {logical}\ncore id\t\t: {core_id}\ncpu cores\t: {cores}\napicid\t\t: {i}\ninitial apicid\t: {i}\nfpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: {cpuid_level}\nwp\t\t: yes\nflags\t\t: {flags}\nbugs\t\t: {bugs}\nbogomips\t: {bogomips}\n{tlb_line}clflush size\t: 64\ncache_alignment\t: 64\naddress sizes\t: {addr_sizes}\npower management:\n\n"
+            ));
+        }
     }
 
     let ram_bytes = read_trimmed(&hw.join("ram_bytes"))
@@ -1888,6 +1910,19 @@ mod tests {
         assert!(amd_txt.contains("TLB size\t: 2560 4K pages"));
         assert!(amd_txt.contains("microcode\t: 0xa50000d"));
         assert!(!amd_txt.contains("hypervisor"));
+
+        std::fs::write(hw.join("cpu_brand"), "Apple M3 Pro\n").unwrap();
+        let _ = std::fs::remove_file(tmp.join("system/proc/cpuinfo"));
+        let apple_res = ensure_persona_proc_files(&tmp);
+        assert!(apple_res.0);
+        let apple_txt = std::fs::read_to_string(tmp.join("system/proc/cpuinfo")).unwrap();
+        assert!(apple_txt.contains("CPU implementer\t: 0x61"));
+        assert!(apple_txt.contains("CPU part\t: 0x043"));
+        assert!(apple_txt.contains("model name\t: Apple M3 Pro"));
+        assert!(!apple_txt.contains("GenuineIntel"));
+        assert!(!apple_txt.contains("AuthenticAMD"));
+        assert!(!apple_txt.contains("cpu family"));
+        assert!(!apple_txt.contains("hypervisor"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
