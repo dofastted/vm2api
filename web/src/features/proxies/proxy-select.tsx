@@ -31,6 +31,7 @@ import {
   type ProxyAction,
   type ProxyChoice,
 } from './proxy-choices'
+import { proxySearchEndpoint } from './proxy-sort'
 
 type Props = {
   id?: string
@@ -91,6 +92,7 @@ export function ProxyMenu({
     [choices, currentId]
   )
   const rows = useMemo(() => matchingProxies(ordered, query), [ordered, query])
+  const missingEndpoint = !rows.length && !!proxySearchEndpoint(query)
   const selectable = multiple ? rows.filter((row) => !row.reason) : []
   const allChecked =
     selectable.length > 0 &&
@@ -117,11 +119,19 @@ export function ProxyMenu({
       ? '正在加载代理…'
       : status === 'error'
         ? '代理加载失败，请刷新重试'
-        : !choices.length
-          ? '还没有代理'
-          : !rows.length
-            ? '没有匹配的代理，试试其他关键词'
-            : ''
+        : missingEndpoint
+          ? '代理池里没有这条'
+          : !choices.length
+            ? '还没有代理'
+            : !rows.length
+              ? '没有匹配的代理，试试其他关键词'
+              : ''
+
+  function updateQuery(text: string) {
+    setQuery(text)
+    setCursor(undefined)
+    if (scroll.current) scroll.current.scrollTop = 0
+  }
 
   function move(step: number) {
     const from = active === -1 && step < 0 ? items.length : active
@@ -179,11 +189,15 @@ export function ProxyMenu({
           className='h-11 ps-9'
           placeholder='搜名称、地址、端口、地区或出口 IP'
           value={query}
-          onChange={(e) => {
-            setQuery(e.target.value)
-            setCursor(undefined)
-            if (scroll.current) scroll.current.scrollTop = 0
+          onPaste={(e) => {
+            const address = proxySearchEndpoint(
+              e.clipboardData.getData('text/plain')
+            )
+            if (!address) return
+            e.preventDefault()
+            updateQuery(address)
           }}
+          onChange={(e) => updateQuery(e.target.value)}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return
             if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -269,7 +283,7 @@ export function ProxyMenu({
                     index + actions.length,
                     'absolute inset-x-0 top-0 justify-between'
                   )}
-                  title={p.description ?? `${p.name} · ${p.address}`}
+                  title={p.description ?? `${p.name} · ${p.detail}`}
                   style={{
                     height: size,
                     transform: `translateY(${start}px)`,
@@ -287,7 +301,7 @@ export function ProxyMenu({
                       </span>
                     </div>
                     <div className='flex items-center gap-2 text-xs text-muted-foreground'>
-                      <span className='truncate'>{p.address}</span>
+                      <span className='truncate'>{p.detail}</span>
                       <span className='shrink-0 tabular-nums'>
                         {p.row.latency_ms == null
                           ? '— ms'
@@ -327,14 +341,16 @@ export function ProxyMenu({
           className='px-4 py-5 text-center text-sm text-muted-foreground'
         >
           {message}
-          {!choices.length && status !== 'pending' && status !== 'error' && (
-            <Link
-              className='ms-3 inline-flex min-h-11 items-center text-select-fg underline'
-              to='/proxies'
-            >
-              去代理页添加
-            </Link>
-          )}
+          {(!choices.length || missingEndpoint) &&
+            status !== 'pending' &&
+            status !== 'error' && (
+              <Link
+                className='ms-3 inline-flex min-h-11 items-center text-select-fg underline'
+                to='/proxies'
+              >
+                去代理页添加
+              </Link>
+            )}
         </div>
       )}
     </>
@@ -428,6 +444,9 @@ export function ProxySelect(props: Props) {
             {selected.name}
           </span>
           <span className='flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground'>
+            {selected.detail === chosen?.id && (
+              <span className='truncate'>{selected.detail}</span>
+            )}
             <span>{selected.region}</span>
             <Health status={selected.status} />
             {chosen?.reason &&

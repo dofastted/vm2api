@@ -13,6 +13,7 @@ import {
   proxyIsLocal,
   proxyLabel,
   proxyMatchesQuery,
+  proxySearchEndpoint,
   sortedProxies,
 } from './proxy-sort'
 
@@ -92,6 +93,88 @@ describe('proxy picker', () => {
     ).toEqual(['two'])
     expect(matchingProxies(list, 'east 1081')).toHaveLength(0)
     expect(matchingProxies(list, 'full')[0].reason).toBe('名额已满')
+  })
+
+  const endpoint = '203.0.113.47:1080'
+  const target = {
+    id: 'px-shared',
+    host: '203.0.113.47',
+    port: 1080,
+    label: '  ',
+    status: 'ok',
+    bound_vm_ids: ['claude-slot'],
+  }
+  const pool = vmProxySelection(
+    [
+      target,
+      { ...target, id: 'px-longer', port: 10808 },
+      {
+        ...target,
+        id: 'px-label',
+        label: endpoint,
+        host: '203.0.113.48',
+        geo: { ip: target.host },
+      },
+      { ...target, id: 'px-v6', host: '2001:0db8:0::47' },
+      {
+        ...target,
+        id: 'px-http',
+        host: 'relay.example.org',
+        port: 80,
+        enabled: false,
+      },
+    ],
+    8,
+    { platform: 'codex' }
+  )
+  const entries = orderedProxies(pool.choices)
+  const ids = (text: string) => matchingProxies(entries, text).map((p) => p.id)
+  const fields = ['sample', 'example'].join(':')
+
+  it.each(['socks5', 'socks5h', 'http'])(
+    'uses only the exact endpoint from a pasted %s URL',
+    (scheme) => {
+      expect(ids(`${scheme}://${endpoint}`)).toEqual([target.id])
+      expect(ids(`${scheme}://${fields}@${endpoint}`)).toEqual([target.id])
+      expect(proxySearchEndpoint(`${scheme}://${fields}@${endpoint}`)).toBe(
+        endpoint
+      )
+      expect(
+        ids(` ${scheme.toUpperCase()}://${fields}%40x@${endpoint}/ `)
+      ).toEqual([target.id])
+    }
+  )
+
+  it('ignores trailing import fields and never selects a port prefix, label or exit IP', () => {
+    expect(ids(`${endpoint}:${fields}`)).toEqual([target.id])
+    expect(proxySearchEndpoint(`${endpoint}:${fields}`)).toBe(endpoint)
+    expect(ids(`${endpoint}:${fields}@other.example.org:8080`)).toEqual([
+      target.id,
+    ])
+    expect(ids(endpoint)).toEqual([target.id])
+    expect(ids('203.0.113.47:108')).toEqual([])
+    expect(ids('203.0.113.99:1080')).toEqual([])
+    expect(
+      matchingProxies(entries, 'http://RELAY.example.org:80/')[0]?.reason
+    ).toBe('已停用')
+  })
+
+  it('matches canonical bracketed IPv6 endpoints in URLs and import lines', () => {
+    const v6 = '[2001:db8::47]:1080'
+    expect(ids(v6)).toEqual(['px-v6'])
+    expect(ids(`socks5h://${fields}@${v6}`)).toEqual(['px-v6'])
+    expect(ids(`${v6}:${fields}`)).toEqual(['px-v6'])
+    expect(ids('[2001:db8::47]:108')).toEqual([])
+  })
+
+  it('leads with the unnamed address and keeps its searchable id and shared seats', () => {
+    const [entry] = matchingProxies(entries, 'px-shared 1080')
+    expect(entry).toMatchObject({
+      name: endpoint,
+      remaining: 7,
+      reason: undefined,
+    })
+    expect(resolveAccountProxy(entry.id, pool.options)).toBe(target.id)
   })
 })
 

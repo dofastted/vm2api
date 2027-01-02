@@ -1,7 +1,7 @@
 import type { ProxyPoolRow } from '@/types/panel-proxy'
 import { proxyHostLabel } from '@/lib/vm-status'
 import { regionLabel } from './proxy-region'
-import { proxyHealthKey } from './proxy-sort'
+import { proxyHealthKey, proxySearchEndpoint } from './proxy-sort'
 
 export type ProxyChoice = {
   id: string
@@ -22,7 +22,7 @@ export function proxyHealthText(row: ProxyPoolRow) {
   return health === 'ok' ? '连通' : '未测'
 }
 
-export function proxySummary({ row, remaining, reason }: ProxyChoice) {
+export function proxySummary({ id, row, remaining, reason }: ProxyChoice) {
   const geo = row.geo ?? row.geo_v6
   const country = geo?.country_code
     ? regionLabel(geo.country_code)
@@ -31,8 +31,10 @@ export function proxySummary({ row, remaining, reason }: ProxyChoice) {
     ...new Set([country, geo?.city || geo?.region].filter(Boolean)),
   ].join(' · ')
   const address = proxyHostLabel(row)
+  const label = row.label?.trim()
   return {
-    name: row.label?.trim() || row.id || address,
+    name: label || address,
+    detail: label ? address : row.host ? id : '',
     region: region || '地区未知',
     address,
     status: proxyHealthText(row),
@@ -90,6 +92,14 @@ export function matchingProxies(
   rows: ReturnType<typeof orderedProxies>,
   query: string
 ) {
+  const endpoint = proxySearchEndpoint(query)
+  if (endpoint)
+    return rows.filter(
+      ({ row, address }) =>
+        row.host &&
+        row.port != null &&
+        proxySearchEndpoint(address) === endpoint
+    )
   const words = query.trim().toLowerCase().split(/\s+/)
   return words[0]
     ? rows.filter((row) => words.every((word) => row.search.includes(word)))
