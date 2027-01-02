@@ -334,15 +334,19 @@ jobs:
           - shard: gateway-bin-unit
             cmd: 'cargo nextest run --locked --features scheduler-proto/ci-feature-unify -p gateway-bin --lib --no-fail-fast --retries 0 --test-threads 6'
             save_cache: 'true'
+            redis: redis:8-alpine
           - shard: gateway-bin-e2e
             cmd: 'cargo nextest run --locked --features scheduler-proto/ci-feature-unify -p gateway-bin --test e2e_gateway_integration --no-fail-fast --retries 0 --test-threads 6'
             save_cache: 'false'
+            redis: redis:8-alpine
           - shard: panel-cp
             cmd: 'cargo nextest run --locked --features scheduler-proto/ci-feature-unify -p vm2-panel -p vm2-gemini-admin -p vm2-hostports -p vm2-jobports -p vm2-kernelops -p vm2-monitors -p vm2-notify -p vm2-proxyprobe --no-fail-fast --retries 0 --test-threads 6'
             save_cache: 'false'
           - shard: pg-stores
             cmd: 'cargo nextest run --locked --features scheduler-proto/ci-feature-unify -p gateway-store -p vm2-store -p proxy-daemon --no-fail-fast --retries 0 --test-threads 6'
             save_cache: 'false'
+            redis: redis:8-alpine
+            redis_state: redis:8-alpine
           - shard: workspace-core
             cmd: 'cargo test --locked --features scheduler-proto/ci-feature-unify -p gateway-upstream -p scheduler-core --lib --bins --tests --no-fail-fast'
             save_cache: 'false'
@@ -350,6 +354,16 @@ jobs:
             cmd: 'cargo test --workspace --exclude gateway-bin --exclude vm2-panel --exclude vm2-gemini-admin --exclude vm2-hostports --exclude vm2-jobports --exclude vm2-kernelops --exclude vm2-monitors --exclude vm2-notify --exclude vm2-proxyprobe --exclude gateway-store --exclude vm2-store --exclude proxy-daemon --exclude gateway-upstream --exclude scheduler-core --features scheduler-proto/ci-feature-unify --lib --bins --tests --locked --no-fail-fast'
             save_cache: 'false'
     services:
+      redis:
+        image: ${{ matrix.redis || '' }}
+        ports:
+          - 6379:6379
+        options: &redis-health --health-cmd="redis-cli ping" --health-interval=2s --health-timeout=3s --health-retries=10
+      redis-state:
+        image: ${{ matrix.redis_state || '' }}
+        ports:
+          - 6380:6379
+        options: *redis-health
       postgres:
         image: postgres:18-alpine
         # Every test builds its own migrated schema; the default 64 runs out of shared memory.
@@ -398,6 +412,12 @@ jobs:
           locks=$(psql "${VM2API_TEST_PG_URL:?}" -X -tAc 'SHOW max_locks_per_transaction')
           echo "max_locks_per_transaction=$locks"
           test "$locks" = 512
+          if [[ -n '${{ matrix.redis }}' ]]; then
+            export VM2API_REQUIRE_REDIS_TESTS=1 VM2API_TEST_REDIS_URL=redis://127.0.0.1:6379/0
+          fi
+          if [[ -n '${{ matrix.redis_state }}' ]]; then
+            export VM2API_TEST_REDIS_STATE_URL=redis://127.0.0.1:6380/0
+          fi
           ${{ matrix.cmd }}
           psql "$VM2API_TEST_PG_URL" -X -c "SELECT n_tup_ins AS schemas_created, n_tup_del AS schemas_dropped
             FROM pg_stat_sys_tables WHERE relname = 'pg_namespace'"

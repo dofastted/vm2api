@@ -690,6 +690,32 @@ pub fn test_pg_url() -> Option<String> {
     url
 }
 
+fn redis_test_url(key: &str, legacy: &str) -> Option<String> {
+    let url = [key, legacy].into_iter().find_map(|name| {
+        std::env::var(name)
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    });
+    if url.is_none() {
+        assert!(
+            std::env::var_os("CI").is_none()
+                && std::env::var("VM2API_REQUIRE_REDIS_TESTS").as_deref() != Ok("1"),
+            "{key} is required for Redis tests"
+        );
+        eprintln!("skip Redis checks: {key} not set");
+    }
+    url
+}
+
+pub fn test_redis_url() -> Option<String> {
+    redis_test_url("VM2API_TEST_REDIS_URL", "TEST_REDIS_URL")
+}
+
+pub fn test_redis_state_url() -> Option<String> {
+    redis_test_url("VM2API_TEST_REDIS_STATE_URL", "TEST_REDIS_STATE_URL")
+}
+
 #[cfg(test)]
 pub(crate) mod test_pg {
     use super::*;

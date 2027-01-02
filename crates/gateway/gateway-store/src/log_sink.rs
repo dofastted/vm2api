@@ -3856,10 +3856,7 @@ mod tests {
             ]
         );
 
-        let Some(redis_url) = ["TEST_REDIS_URL", "VM2API_TEST_REDIS_URL"]
-            .iter()
-            .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
-        else {
+        let Some(redis_url) = crate::test_redis_url() else {
             return;
         };
         let prefix = format!("test-ul-sse-{}:", std::process::id());
@@ -3960,11 +3957,7 @@ mod tests {
 
     #[tokio::test]
     async fn p1_6_redis_live_recent_write_completes_before_pubsub_hint() {
-        let Some(redis_url) = ["TEST_REDIS_URL", "VM2API_TEST_REDIS_URL"]
-            .iter()
-            .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
-        else {
-            eprintln!("skip: TEST_REDIS_URL not set");
+        let Some(redis_url) = crate::test_redis_url() else {
             return;
         };
         let prefix = format!("test-p1-6-order-{}:", std::process::id());
