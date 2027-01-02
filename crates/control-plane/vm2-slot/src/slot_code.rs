@@ -45,6 +45,25 @@ pub fn format_slot_code(provider: &str, seq: f64) -> Option<String> {
     ))
 }
 
+pub fn display_slot_number(id: &str, provider: &str) -> Option<(String, i32)> {
+    let provider = normalize_slot_provider_str(provider);
+    let id = id.to_ascii_lowercase();
+    let suffix = id.strip_prefix("vm-").unwrap_or(&id);
+    let digits = match provider {
+        "anthropic" => id.strip_prefix("vm-a-").unwrap_or(suffix),
+        "openai" => id
+            .strip_prefix("vm-codex-")
+            .or_else(|| id.strip_prefix("vm-c-"))
+            .unwrap_or(suffix),
+        _ => return None,
+    };
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seq = digits.parse::<i32>().ok()?;
+    Some((format_slot_code(provider, f64::from(seq))?, seq))
+}
+
 pub fn parse_slot_code(code: &str) -> Option<(&'static str, u64)> {
     let s = js_trim(code).to_lowercase();
     for (p, pre) in [

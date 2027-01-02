@@ -4,12 +4,7 @@ import { ChevronRight, GripVertical, Layers, Server } from 'lucide-react'
 import { fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { fmtHealthPct, healthSummary } from '@/lib/vm-health'
-import {
-  slotCodeOf,
-  slotDisplayTitle,
-  slotListName,
-  slotListTip,
-} from '@/lib/vm-kind'
+import { slotCodeOf, slotDisplayTitle, slotListTip } from '@/lib/vm-kind'
 import { seatTitle, vmManuallyOff, vmSessionOccupancy } from '@/lib/vm-status'
 import { vmTodayStats } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
@@ -19,6 +14,7 @@ import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { degradationReason } from './openai-degradation-tooltip'
 import { PoolMembershipSummary } from './pool-membership-summary'
 import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
+import { SlotListLabel } from './slot-number'
 import { useTreeDrag } from './use-tree-drag'
 import { PlatformMark } from './vm-account-identity'
 import { VmActionMenu } from './vm-action-menu'
@@ -192,7 +188,6 @@ const Tile = memo(function Tile({
   const poolView = poolNames !== undefined
   const state = vmListState(vm)
   const code = slotCodeOf(vm)
-  const name = slotListName(vm)
   const degraded = openAiDegradedState(vm)
   const reason = [
     degraded && degradationOnly(vm) && !vm.warmup
@@ -270,7 +265,7 @@ const Tile = memo(function Tile({
           }
           onClick={() => onOpen(vm)}
         >
-          {name}
+          <SlotListLabel vm={vm} />
         </button>
         {poolNames && poolNames.length > 1 ? (
           <span
@@ -515,7 +510,10 @@ export function VmTree({
               : branch.groups.map((group) => {
                   const key = groupKey(branch, group)
                   const shut = collapsed.includes(key)
-                  const label = VM_STATES[group.state].label
+                  const label =
+                    group.state === 'all'
+                      ? '全部'
+                      : VM_STATES[group.state].label
                   const picked = selection
                     ? group.vms.filter((vm) => selection.selectedIds.has(vm.id))
                         .length
@@ -529,7 +527,11 @@ export function VmTree({
                             checked={
                               all ? true : picked ? 'indeterminate' : false
                             }
-                            aria-label={`选择${branch.label}的${label}组`}
+                            aria-label={
+                              group.state === 'all'
+                                ? `全选${branch.label}的槽位`
+                                : `选择${branch.label}的${label}组`
+                            }
                             onCheckedChange={() =>
                               selection.onToggleMany?.(
                                 group.vms.map((vm) => vm.id),
@@ -545,7 +547,9 @@ export function VmTree({
                             onClick={() => onCollapse(key)}
                           >
                             <ChevronRight aria-hidden className='chev' />
-                            <StateMark state={group.state} />
+                            {group.state !== 'all' && (
+                              <StateMark state={group.state} />
+                            )}
                             {label} <b>{group.vms.length}</b>
                           </button>
                         </h3>

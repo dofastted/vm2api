@@ -511,10 +511,14 @@ async fn names_for(
     d: &UsageDeps,
     dim: &str,
     ids: &[String],
-) -> Result<HashMap<String, String>, String> {
+    rows: &[Value],
+) -> Result<(HashMap<String, String>, HashMap<String, logview::SlotView>), String> {
     let real: Vec<String> = ids.iter().filter(|i| *i != NONE_ID).cloned().collect();
     if dim == "model" {
-        return Ok(real.into_iter().map(|i| (i.clone(), i)).collect());
+        return Ok((
+            real.into_iter().map(|i| (i.clone(), i)).collect(),
+            HashMap::new(),
+        ));
     }
     let n = logview::lookup_names(
         &d.store,
@@ -535,47 +539,56 @@ async fn names_for(
     )
     .await
     .map_err(|e| e.to_string())?;
-    Ok(match dim {
-        "user" => n.users,
-        "key" => n.keys,
-        _ => n.vms,
-    })
-}
-
-async fn vm_slot_meta(d: &UsageDeps, ids: &[String]) -> HashMap<String, (Value, Value)> {
-    let real: Vec<String> = ids
-        .iter()
-        .filter(|i| !i.is_empty() && *i != NONE_ID)
-        .cloned()
-        .collect();
-    let mut out = HashMap::new();
-    if real.is_empty() {
-        return out;
+    if dim != "vm" {
+        return Ok((if dim == "user" { n.users } else { n.keys }, HashMap::new()));
     }
-    let lookup = logview::expand_slot_lookup_ids(&real);
-    let slots = d
-        .store
-        .slot_identities()
-        .list_by_ids(&lookup)
-        .await
-        .unwrap_or_default();
-    for id in real {
-        if let Some(s) = logview::lookup_slot(&slots, Some(&id), None) {
-            let code = if s.slot_code.is_empty() {
-                Value::Null
-            } else {
-                json!(s.slot_code)
-            };
-            let email = s
-                .email
-                .clone()
-                .filter(|e| !e.is_empty())
-                .map(Value::String)
-                .unwrap_or(Value::Null);
-            out.insert(id, (code, email));
+    let mut earliest = HashMap::<&str, &str>::new();
+    for row in rows {
+        if let (Some(id), Some(t)) = (row["sid"].as_str(), row["first_at"].as_str()) {
+            earliest
+                .entry(id)
+                .and_modify(|v| *v = (*v).min(t))
+                .or_insert(t);
         }
     }
-    out
+    let mut labels = HashMap::new();
+    let mut meta = HashMap::new();
+    for id in ids.iter().filter(|id| *id != NONE_ID) {
+        let value = json!(id);
+        let slot = if rows.is_empty() {
+            logview::resolve_log_slot_view(Some(&value), None, &n)
+        } else {
+            logview::resolve_log_slot_at(
+                Some(&value),
+                None,
+                &n,
+                Some(&json!(earliest.get(id.as_str()))),
+            )
+        };
+        let label = slot
+            .display_vm_code
+            .as_str()
+            .or(slot.vm_code.as_str())
+            .or(slot.vm_name.as_str())
+            .unwrap_or(id);
+        labels.insert(id.clone(), label.to_owned());
+        meta.insert(id.clone(), slot);
+    }
+    Ok((labels, meta))
+}
+
+fn insert_slot_meta(row: &mut Map<String, Value>, slot: Option<&logview::SlotView>) {
+    row.insert(
+        "vm_code".into(),
+        slot.map(|s| s.vm_code.clone()).unwrap_or(Value::Null),
+    );
+    row.insert(
+        "email".into(),
+        slot.map(|s| s.vm_email.clone()).unwrap_or(Value::Null),
+    );
+    if let Some(s) = slot.filter(|s| !s.display_vm_code.is_null()) {
+        row.insert("display_vm_code".into(), s.display_vm_code.clone());
+    }
 }
 
 fn name_of(names: &HashMap<String, String>, id: &str, none: &str) -> String {
@@ -626,7 +639,7 @@ pub async fn statistics_data(
             let (cond, mut p) = scope_pg(since, until, owner);
             let col = dimension_sql(d, dim, owner, &mut p).await;
             let sql = format!(
-                "SELECT {col} AS sid, {PG_SLOT_SQL} AS slot,
+                "SELECT {col} AS sid, {PG_SLOT_SQL} AS slot, MIN(created_at) AS first_at,
                 COUNT(*) AS requests,
                 COALESCE(SUM(actual_cost), 0) AS actual_cost,
                 COALESCE(SUM({TOKENS_SQL}), 0) AS tokens
@@ -667,35 +680,18 @@ pub async fn statistics_data(
         .take(MAX_SERIES)
         .map(|s| s.0.clone())
         .collect();
-    let (names, meta) = tokio::join!(names_for(d, dim, &kept), async {
-        if dim == "vm" {
-            vm_slot_meta(d, &kept).await
-        } else {
-            HashMap::new()
-        }
-    });
-    let names = names?;
+    let (names, meta) = names_for(d, dim, &kept, &rows).await?;
     let mut series: Vec<Value> = kept
         .iter()
         .enumerate()
         .map(|(i, id)| {
-            let m = meta.get(id);
-            let name = m
-                .and_then(|(c, _)| c.as_str().map(str::to_owned))
-                .unwrap_or_else(|| name_of(&names, id, none));
+            let name = name_of(&names, id, none);
             let mut o = Map::new();
             o.insert("id".into(), json!(id));
             o.insert("name".into(), json!(name));
             o.insert("dataKey".into(), json!(format!("s{i}")));
             if dim == "vm" && id != NONE_ID {
-                o.insert(
-                    "vm_code".into(),
-                    m.map(|x| x.0.clone()).unwrap_or(Value::Null),
-                );
-                o.insert(
-                    "email".into(),
-                    m.map(|x| x.1.clone()).unwrap_or(Value::Null),
-                );
+                insert_slot_meta(&mut o, meta.get(id));
             }
             Value::Object(o)
         })
@@ -1069,7 +1065,7 @@ pub async fn leaderboard_data(
             format!("LIMIT ${}", p.len())
         };
         let sql = format!(
-            "SELECT COALESCE({col}, '') AS sid,
+            "SELECT COALESCE({col}, '') AS sid, MIN(created_at) AS first_at,
                 COUNT(*) AS requests,
                 COALESCE(SUM(CASE WHEN {} THEN 1 ELSE 0 END), 0) AS errors,
                 COALESCE(SUM(input_tokens), 0) AS input_tokens,
@@ -1100,32 +1096,15 @@ pub async fn leaderboard_data(
             Some(v) => to_js_string(v),
         })
         .collect();
-    let (names, meta) = tokio::join!(names_for(d, scope, &ids), async {
-        if scope == "vm" {
-            vm_slot_meta(d, &ids).await
-        } else {
-            HashMap::new()
-        }
-    });
-    let names = names?;
+    let (names, meta) = names_for(d, scope, &ids, &rows).await?;
     let mut entries: Vec<Map<String, Value>> = rows
         .iter()
         .zip(&ids)
         .map(|(r, id)| {
-            let m = meta.get(id);
-            let name = m
-                .and_then(|(c, _)| c.as_str().map(str::to_owned))
-                .unwrap_or_else(|| name_of(&names, id, none));
+            let name = name_of(&names, id, none);
             let mut e = leaderboard_entry(r, id, &name);
             if scope == "vm" && id != NONE_ID {
-                e.insert(
-                    "vm_code".into(),
-                    m.map(|x| x.0.clone()).unwrap_or(Value::Null),
-                );
-                e.insert(
-                    "email".into(),
-                    m.map(|x| x.1.clone()).unwrap_or(Value::Null),
-                );
+                insert_slot_meta(&mut e, meta.get(id));
             }
             e
         })
@@ -1150,53 +1129,10 @@ pub async fn leaderboard_data(
             .filter(|i| !present.contains(i))
             .collect();
         missing.extend(gem.iter().filter(|i| !present.contains(*i)).cloned());
-        let mm = if missing.is_empty() {
-            HashMap::new()
-        } else {
-            vm_slot_meta(d, &missing).await
-        };
-        for vm in &owned {
-            let id = to_js_string(&vm["id"]);
-            if present.contains(&id) {
-                continue;
-            }
-            let m = mm.get(&id);
-            let vm_name = vm
-                .get("name")
-                .filter(|v| vm2_store::jscompat_local::truthy(v))
-                .map(to_js_string);
-            let name = m
-                .and_then(|(c, _)| c.as_str().map(str::to_owned))
-                .or(vm_name)
-                .unwrap_or_else(|| id.clone());
-            let mut e = zero_entry(&id, &name);
-            e.insert(
-                "vm_code".into(),
-                m.map(|x| x.0.clone()).unwrap_or(Value::Null),
-            );
-            e.insert(
-                "email".into(),
-                m.map(|x| x.1.clone()).unwrap_or(Value::Null),
-            );
-            entries.push(e);
-        }
-        for id in &gem {
-            if present.contains(id) {
-                continue;
-            }
-            let m = mm.get(id);
-            let name = m
-                .and_then(|(c, _)| c.as_str().map(str::to_owned))
-                .unwrap_or_else(|| id.clone());
-            let mut e = zero_entry(id, &name);
-            e.insert(
-                "vm_code".into(),
-                m.map(|x| x.0.clone()).unwrap_or(Value::Null),
-            );
-            e.insert(
-                "email".into(),
-                m.map(|x| x.1.clone()).unwrap_or(Value::Null),
-            );
+        let (names, meta) = names_for(d, "vm", &missing, &[]).await?;
+        for id in missing {
+            let mut e = zero_entry(&id, &name_of(&names, &id, none));
+            insert_slot_meta(&mut e, meta.get(&id));
             entries.push(e);
         }
         entries.sort_by(|a, b| {

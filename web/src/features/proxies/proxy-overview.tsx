@@ -3,7 +3,7 @@ import type { Vm, VmProxySnap } from '@/types/panel-vm'
 import { fmtAgo } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useIsMobile } from '@/hooks/use-mobile'
-import type { GeminiSeats } from '../import/gemini-operations'
+import { type GeminiSeats, geminiSeatsOf } from '../import/gemini-operations'
 import { proxyTakesGemini } from './proxy-gemini-seats'
 import {
   type ProxyHover,
@@ -22,7 +22,8 @@ import {
   type ProxyFilter,
   proxyBindLimit,
   proxyBindable,
-  proxyBoundIds,
+  vmFreeSeats,
+  vmUsedSeats,
   proxyHealthKey,
   proxyIsLocal,
   proxyLabel,
@@ -36,6 +37,7 @@ const MAX_ROWS = 10
 
 export function ProxyOverview({
   gemini,
+  onRetryGemini,
   proxies,
   vms,
   ownerOf,
@@ -59,6 +61,7 @@ export function ProxyOverview({
   ownerOf: Map<string, VmProxySnap>
   poolLimit: number
   gemini?: GeminiSeats | null
+  onRetryGemini?: () => void
   slotsUsed: number
   slotsCap: number
   probeMin: number
@@ -132,18 +135,23 @@ export function ProxyOverview({
     [loose]
   )
   const freeSeats = useMemo(
-    () => proxies.reduce((n, p) => n + freeOf(p, poolLimit), 0),
+    () => proxies.reduce((n, p) => n + vmFreeSeats(p, poolLimit), 0),
     [proxies, poolLimit]
   )
   const geminiSummary = useMemo(() => {
-    if (!gemini) return null
+    if (gemini === undefined) return null
     let used = 0
-    let eligible = 0
+    let cap = 0
+    let unknown = false
     for (const p of proxies) {
-      used += gemini.use.get(p.id || '')?.length ?? 0
-      if (proxyTakesGemini(p)) eligible += 1
+      const usage = geminiSeatsOf(p, gemini)
+      if (!usage) continue
+      const supported = proxyTakesGemini(p)
+      if (supported) cap += usage.limit
+      if (usage.used !== null) used += usage.used
+      else if (supported) unknown = true
     }
-    return { used, cap: eligible * gemini.limit }
+    return gemini || cap || used ? { used: unknown ? null : used, cap } : null
   }, [gemini, proxies])
 
   return (
@@ -169,12 +177,27 @@ export function ProxyOverview({
             <div className='flex items-baseline gap-2 text-sm font-semibold'>
               Gemini 独立名额
               <span className='text-xs font-normal text-muted-foreground tabular-nums'>
-                <b className='text-base text-foreground'>
-                  {geminiSummary.used}
-                </b>{' '}
-                / {geminiSummary.cap} 已绑
+                {geminiSummary.used === null ? (
+                  '名额未知'
+                ) : (
+                  <>
+                    <b className='text-base text-foreground'>
+                      {geminiSummary.used}
+                    </b>{' '}
+                    / {geminiSummary.cap} 已绑
+                  </>
+                )}
               </span>
             </div>
+          )}
+          {onRetryGemini && (
+            <button
+              type='button'
+              className='min-h-11 text-xs font-medium text-primary hover:underline'
+              onClick={onRetryGemini}
+            >
+              重新读取
+            </button>
           )}
           {isMobile && (
             <button
@@ -366,11 +389,6 @@ export function ProxyOverview({
   )
 }
 
-function freeOf(prx: VmProxySnap, poolLimit: number): number {
-  if (!proxyBindable(prx)) return 0
-  return Math.max(0, proxyBindLimit(prx, poolLimit) - proxyBoundIds(prx).length)
-}
-
 function Figure({
   label,
   value,
@@ -412,7 +430,7 @@ const ProxyDots = memo(function ProxyDots({
 }) {
   const id = proxy.id || ''
   const lit = useProxyHovered(hover, id)
-  const used = proxyBoundIds(proxy).length
+  const used = vmUsedSeats(proxy)
   const bindable = proxyBindable(proxy)
   const color = PROXY_HEALTH_SOLID[proxyHealthKey(proxy)]
   const cols = Math.max(1, Math.ceil(limit / rows))
@@ -423,11 +441,13 @@ const ProxyDots = memo(function ProxyDots({
       cells.push(
         seat >= limit
           ? 'pad'
-          : seat < used
-            ? 'bound'
-            : bindable
-              ? 'free'
-              : 'void'
+          : used === null
+            ? 'void'
+            : seat < used
+              ? 'bound'
+              : bindable
+                ? 'free'
+                : 'void'
       )
     }
   }
@@ -491,7 +511,7 @@ function SeatReadout({
             {proxyLabel(p)}
           </span>
           <span className='shrink-0 tabular-nums'>
-            {proxyBoundIds(p).length}/{proxyBindLimit(p, poolLimit)}
+            {vmUsedSeats(p) ?? '名额未知'}/{proxyBindLimit(p, poolLimit)}
           </span>
           <span className='shrink-0'>
             {PROXY_HEALTH_LABEL[proxyHealthKey(p)]}

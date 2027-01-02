@@ -630,8 +630,8 @@ pub(super) struct OpenLoopThinkingState {
 
 pub(super) fn build_cc_thinking_value(
     model_lower: &str,
-    mode: &ThinkingMode,
-    effort_hint: Option<&str>,
+    params: &gateway_ir::GenerationParams,
+    passthrough: bool,
     max_tokens: u32,
     is_official_cc_inbound: bool,
     open_loop: OpenLoopThinkingState,
@@ -642,7 +642,14 @@ pub(super) fn build_cc_thinking_value(
     }
     let legacy_haiku = is_legacy_haiku_model(model_lower);
     let adaptive_supported = supports_adaptive_thinking(model_lower);
-    let candidate = match mode {
+    let default_display = match params.include_thoughts {
+        Some(true) => "summarized",
+        Some(false) => "omitted",
+        None if passthrough => "updates",
+        None => "summarized",
+    };
+    let effort_hint = params.effort.as_deref();
+    let candidate = match &params.thinking {
         ThinkingMode::Disabled => None,
         ThinkingMode::Adaptive { display } => {
             if !adaptive_supported {
@@ -657,11 +664,14 @@ pub(super) fn build_cc_thinking_value(
                 if let Some(d) = display {
                     obj.insert("display".to_owned(), Value::String(d.to_string()));
                 } else if !legacy_haiku {
-                    obj.insert("display".to_owned(), Value::String("updates".to_owned()));
+                    obj.insert(
+                        "display".to_owned(),
+                        Value::String(default_display.to_owned()),
+                    );
                 }
                 Some(Value::Object(obj))
             } else {
-                let disp = display.as_deref().unwrap_or("updates");
+                let disp = display.as_deref().unwrap_or(default_display);
                 Some(json!({
                     "type": "adaptive",
                     "display": disp,
@@ -674,7 +684,7 @@ pub(super) fn build_cc_thinking_value(
         } => {
             // Anthropic rejects `clear_thinking_20251015` with `between_tools`; normalize to `adaptive` or `enabled`.
             if adaptive_supported {
-                let disp = display.as_deref().unwrap_or("updates");
+                let disp = display.as_deref().unwrap_or(default_display);
                 Some(json!({
                     "type": "adaptive",
                     "display": disp,
@@ -691,7 +701,10 @@ pub(super) fn build_cc_thinking_value(
                 if let Some(d) = display {
                     obj.insert("display".to_owned(), Value::String(d.to_string()));
                 } else if !legacy_haiku {
-                    obj.insert("display".to_owned(), Value::String("updates".to_owned()));
+                    obj.insert(
+                        "display".to_owned(),
+                        Value::String(default_display.to_owned()),
+                    );
                 }
                 Some(Value::Object(obj))
             }
@@ -703,7 +716,7 @@ pub(super) fn build_cc_thinking_value(
             if adaptive_supported
                 && (budget_tokens.is_none() || gateway_proto::is_claude_56_model_id(model_lower))
             {
-                let disp = display.as_deref().unwrap_or("updates");
+                let disp = display.as_deref().unwrap_or(default_display);
                 Some(json!({
                     "type": "adaptive",
                     "display": disp,
@@ -720,7 +733,10 @@ pub(super) fn build_cc_thinking_value(
                 if let Some(d) = display {
                     obj.insert("display".to_owned(), Value::String(d.to_string()));
                 } else if !legacy_haiku {
-                    obj.insert("display".to_owned(), Value::String("updates".to_owned()));
+                    obj.insert(
+                        "display".to_owned(),
+                        Value::String(default_display.to_owned()),
+                    );
                 }
                 Some(Value::Object(obj))
             }
@@ -729,7 +745,7 @@ pub(super) fn build_cc_thinking_value(
             if adaptive_supported {
                 Some(json!({
                     "type": "adaptive",
-                    "display": "updates",
+                    "display": default_display,
                 }))
             } else {
                 let budget = gateway_ir::effort_to_budget_tokens(level.as_str())
@@ -740,7 +756,10 @@ pub(super) fn build_cc_thinking_value(
                 obj.insert("budget_tokens".to_owned(), Value::from(budget));
                 obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
                 if !legacy_haiku {
-                    obj.insert("display".to_owned(), Value::String("updates".to_owned()));
+                    obj.insert(
+                        "display".to_owned(),
+                        Value::String(default_display.to_owned()),
+                    );
                 }
                 Some(Value::Object(obj))
             }
@@ -749,7 +768,7 @@ pub(super) fn build_cc_thinking_value(
             if !is_official_cc_inbound && adaptive_supported {
                 Some(json!({
                     "type": "adaptive",
-                    "display": "updates",
+                    "display": default_display,
                 }))
             } else if !is_official_cc_inbound
                 && is_haiku_4_5_model(model_lower)
@@ -759,7 +778,10 @@ pub(super) fn build_cc_thinking_value(
                 let mut obj = Map::new();
                 obj.insert("budget_tokens".to_owned(), Value::from(budget));
                 obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
-                obj.insert("display".to_owned(), Value::String("updates".to_owned()));
+                obj.insert(
+                    "display".to_owned(),
+                    Value::String(default_display.to_owned()),
+                );
                 Some(Value::Object(obj))
             } else {
                 None

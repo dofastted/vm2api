@@ -185,6 +185,21 @@ fn opt_trim(body: &Value, k: &str) -> Option<String> {
         .map(|v| js_trim(&to_js_string(v)).to_owned())
 }
 
+fn display_number(row: &mut Map<String, Value>, key: &Value) {
+    let Some((kind, id)) = key.as_str().and_then(parse_node_key) else {
+        return;
+    };
+    let provider = match kind.as_str() {
+        "codex_vm" => "openai",
+        "claude_vm" => "anthropic",
+        _ => return,
+    };
+    if let Some((code, seq)) = vm2_slot::slot_code::display_slot_number(&id, provider) {
+        row.insert("display_slot_code".into(), json!(code));
+        row.insert("display_slot_seq".into(), json!(seq));
+    }
+}
+
 fn node_meta(ctx: &LiveCtx, nk: &Value) -> (Value, Value, Value) {
     let raw = if nk.is_null() {
         String::new()
@@ -467,6 +482,7 @@ async fn explain(State(state): State<PanelState>, body: Body) -> Response {
     let selected_node = selected.map(|s| {
         let (name, slot, email) = node_meta(&ctx, s.get("node_key").unwrap_or(&Value::Null));
         let mut o = s.as_object().cloned().unwrap_or_default();
+        display_number(&mut o, &s["node_key"]);
         o.insert("name".into(), name);
         o.insert("slot_code".into(), slot);
         o.insert("email".into(), email);
@@ -552,6 +568,7 @@ async fn explain(State(state): State<PanelState>, body: Body) -> Response {
             }
             m.insert("name".into(), name);
             m.insert("slot_code".into(), slot);
+            display_number(&mut m, &node);
             m.insert("email".into(), email);
             for (k, src) in [
                 ("effective_weight_tier", "tier"),

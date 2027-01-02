@@ -189,6 +189,8 @@ function ByCodeTable({
           <tbody>
             {codes.map((row) => {
               const classLabel = row.error_label || row.error_class
+              const code =
+                row.last_display_vm_code || row.last_vm_code || row.last_vm_id
               return (
                 <tr
                   key={`${row.error_class}:${row.error_code}`}
@@ -211,19 +213,19 @@ function ByCodeTable({
                   </td>
                   <td className='max-w-[320px] px-3 text-muted-foreground'>
                     <div className='flex items-center gap-1.5 overflow-hidden'>
-                      {row.last_vm_code ? (
+                      {code ? (
                         onSelectVm && row.last_vm_id ? (
                           <button
                             type='button'
                             onClick={() => onSelectVm(row.last_vm_id!)}
-                            title={`点击按槽位 ${row.last_vm_code} 筛选日志`}
+                            title={`点击按槽位 ${code} 筛选日志 · ${row.last_vm_id}`}
                             className={`relative inline-flex min-h-6 shrink-0 cursor-pointer items-center rounded border border-border/70 bg-muted/60 px-1.5 py-px font-mono text-[10.5px] leading-[1.4] text-foreground transition-colors hover:border-primary/50 hover:text-primary pointer-coarse:after:absolute pointer-coarse:after:-inset-2 ${LOG_FOCUS_RING}`}
                           >
-                            {row.last_vm_code}
+                            {code}
                           </button>
                         ) : (
                           <span className='shrink-0 rounded border border-border/70 bg-muted/60 px-1 py-px font-mono text-[10.5px] leading-[1.4] text-foreground'>
-                            {row.last_vm_code}
+                            {code}
                           </span>
                         )
                       ) : null}

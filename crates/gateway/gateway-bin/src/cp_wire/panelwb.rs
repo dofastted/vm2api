@@ -28,12 +28,83 @@ fn clean(v: Option<&Value>) -> Option<String> {
     }
 }
 
+struct CurrentLifecycle {
+    slot_id: String,
+    provider: String,
+    original: String,
+    code: Option<String>,
+    name: Option<String>,
+}
+
+async fn current_lifecycles(
+    store: &vm2_store::Store,
+    ids: Option<&[String]>,
+) -> vm2_store::Result<BTreeMap<String, CurrentLifecycle>> {
+    use vm2_store::jscompat_local::parse_date_ms;
+    let c = store.db().heavy().await?;
+    let sql = "SELECT l.lifecycle_id, l.loaded_at, s.slot_id, s.provider, s.slot_code, s.display_name, v.created_at
+        FROM credential_lifecycles l
+        JOIN slot_identities s ON s.slot_id = l.slot_id AND s.provider = l.provider AND s.slot_code = l.slot_code
+        JOIN vms v ON v.id = s.raw_id AND v.id = l.slot_id
+        WHERE l.status = 'active' AND s.active = 1 AND l.provider IN ('anthropic', 'openai')
+          AND ($1::text[] IS NULL OR l.lifecycle_id = ANY($1))";
+    let statement = c.prepare_cached(sql).await?;
+    let mut current = BTreeMap::new();
+    for r in c.query(&statement, &[&ids]).await? {
+        let start = r
+            .get::<_, Option<&str>>("created_at")
+            .and_then(parse_date_ms);
+        let loaded = parse_date_ms(r.get("loaded_at"));
+        if start
+            .zip(loaded)
+            .is_none_or(|(start, loaded)| loaded < start)
+        {
+            continue;
+        }
+        let slot_id: String = r.get("slot_id");
+        let provider: String = r.get("provider");
+        let code =
+            vm2_slot::slot_code::display_slot_number(&slot_id, &provider).map(|(code, _)| code);
+        current.insert(
+            r.get("lifecycle_id"),
+            CurrentLifecycle {
+                slot_id,
+                provider,
+                original: r.get("slot_code"),
+                code,
+                name: r.get("display_name"),
+            },
+        );
+    }
+    Ok(current)
+}
+
 pub async fn with_name_search(store: &vm2_store::Store, filters: &Value) -> Map<String, Value> {
     let mut f = filters.as_object().cloned().unwrap_or_default();
+    f.remove("qLifecycleIds");
+    f.remove("qSlotIds");
     let Some(q) = clean(f.get("q")).map(|q| q.to_lowercase()) else {
         return f;
     };
-    let Ok(all) = store.slot_identities().list(None, false).await else {
+    if let Ok(current) = current_lifecycles(store, None)
+        .await
+        .inspect_err(|_| tracing::warn!("[lifecycle] current VM labels unavailable for search"))
+    {
+        let ids = current
+            .into_iter()
+            .filter(|(_, l)| {
+                [l.code.as_deref(), l.name.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|s| s.to_lowercase().contains(&q))
+            })
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        if !ids.is_empty() {
+            f.insert("qLifecycleIds".into(), json!(ids));
+        }
+    }
+    let Ok(all) = store.slot_identities().list(Some("gemini"), false).await else {
         return f;
     };
     let ids: Vec<Value> = all
@@ -95,17 +166,50 @@ pub async fn lifecycle_rows(
     let now = vm2_jscompat::time::now_millis();
     let ids: Vec<String> = rows
         .iter()
+        .filter(|r| r["provider"] == "gemini")
         .filter_map(|r| clean(r.get("slot_id")))
         .collect();
     let names = slot_names(store, &ids).await;
+    let lifecycle_ids = rows
+        .iter()
+        .filter(|r| r["provider"] != "gemini")
+        .filter_map(|r| clean(r.get("lifecycle_id")))
+        .collect::<Vec<_>>();
+    let current = if lifecycle_ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        current_lifecycles(store, Some(&lifecycle_ids))
+            .await
+            .inspect_err(|_| {
+                tracing::warn!("[lifecycle] current VM labels unavailable for this page")
+            })
+            .unwrap_or_default()
+    };
     rows.into_iter()
         .filter_map(|r| {
-            let r = if format {
+            let mut r = if format {
                 vm2_panel::handlers::slots::lifecycle_view::format_lifecycle_summary(&r, now)?
             } else {
                 r
             };
-            let name = clean(r.get("slot_id")).and_then(|id| names.get(&id).cloned().flatten());
+            let name = if r["provider"] == "gemini" {
+                clean(r.get("slot_id")).and_then(|id| names.get(&id).cloned().flatten())
+            } else if let Some(l) = r["lifecycle_id"]
+                .as_str()
+                .and_then(|id| current.get(id))
+                .filter(|l| {
+                    r["slot_id"] == l.slot_id
+                        && r["provider"] == l.provider
+                        && r["slot_code"] == l.original
+                })
+            {
+                if let Some(code) = &l.code {
+                    r["display_slot_code"] = json!(code);
+                }
+                l.name.clone()
+            } else {
+                None
+            };
             Some(vm2_panel::handlers::slots::lifecycle_view::with_slot_name(
                 r,
                 name.as_deref(),

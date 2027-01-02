@@ -643,6 +643,9 @@ fn extract_openai_text_parts(val: &JsonValue) -> String {
                     return Some(s.to_owned());
                 }
                 let obj = part.as_object()?;
+                if obj.get("type").and_then(JsonValue::as_str) == Some("reasoning_text") {
+                    return None;
+                }
                 obj.get("text")
                     .and_then(JsonValue::as_str)
                     .or_else(|| obj.get("input_text").and_then(JsonValue::as_str))
@@ -653,6 +656,11 @@ fn extract_openai_text_parts(val: &JsonValue) -> String {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n"),
+        JsonValue::Object(obj)
+            if obj.get("type").and_then(JsonValue::as_str) == Some("reasoning_text") =>
+        {
+            String::new()
+        }
         JsonValue::Object(obj) => obj
             .get("text")
             .and_then(JsonValue::as_str)
@@ -735,30 +743,38 @@ fn openai_json_to_review_body(v: &JsonValue, model: &str) -> JsValue {
                     continue;
                 };
                 let item_type = obj.get("type").and_then(JsonValue::as_str).unwrap_or("");
-                if item_type == "function_call" {
+                if item_type == "compaction" {
+                    continue;
+                }
+                if item_type == "reasoning" {
+                    if let Some(thinking) = ["summary", "content", "text"]
+                        .into_iter()
+                        .filter_map(|key| obj.get(key).map(extract_openai_text_parts))
+                        .find(|s| !s.is_empty())
+                    {
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": [{ "type": "thinking", "thinking": thinking }],
+                        }));
+                    }
+                    continue;
+                }
+                if matches!(item_type, "function_call" | "custom_tool_call") {
                     let call_id = obj.get("call_id").and_then(JsonValue::as_str).unwrap_or("");
                     let name = obj.get("name").and_then(JsonValue::as_str).unwrap_or("");
-                    let args = obj
-                        .get("arguments")
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("");
-                    let parsed = serde_json::from_str::<JsonValue>(args)
-                        .unwrap_or_else(|_| JsonValue::String(args.to_owned()));
+                    let parsed = if item_type == "custom_tool_call" {
+                        json!({"input": obj.get("input").and_then(JsonValue::as_str).unwrap_or("")})
+                    } else {
+                        let args = obj
+                            .get("arguments")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("");
+                        serde_json::from_str::<JsonValue>(args)
+                            .unwrap_or_else(|_| JsonValue::String(args.to_owned()))
+                    };
                     messages.push(json!({
                         "role": "assistant",
                         "content": [{ "type": "tool_use", "id": call_id, "name": name, "input": parsed }],
-                    }));
-                    continue;
-                }
-                if item_type == "function_call_output" {
-                    let call_id = obj.get("call_id").and_then(JsonValue::as_str).unwrap_or("");
-                    let output = obj
-                        .get("output")
-                        .map(extract_openai_text_parts)
-                        .unwrap_or_default();
-                    messages.push(json!({
-                        "role": "user",
-                        "content": [{ "type": "tool_result", "tool_use_id": call_id, "content": output }],
                     }));
                     continue;
                 }
@@ -767,6 +783,24 @@ fn openai_json_to_review_body(v: &JsonValue, model: &str) -> JsValue {
                     .and_then(JsonValue::as_str)
                     .unwrap_or("user")
                     .to_ascii_lowercase();
+                if item_type.ends_with("_call_output") || role == "tool" {
+                    let call_id = obj
+                        .get("call_id")
+                        .or_else(|| obj.get("tool_call_id"))
+                        .or_else(|| obj.get("id"))
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("");
+                    let output = obj
+                        .get("output")
+                        .or_else(|| obj.get("content"))
+                        .map(extract_openai_text_parts)
+                        .unwrap_or_default();
+                    messages.push(json!({
+                        "role": "user",
+                        "content": [{ "type": "tool_result", "tool_use_id": call_id, "content": output }],
+                    }));
+                    continue;
+                }
                 let text = obj
                     .get("content")
                     .map(extract_openai_text_parts)
@@ -2065,6 +2099,34 @@ mod tests {
     }
 
     #[test]
+    fn responses_review_projects_reasoning_and_tools_without_flat_ir() {
+        let body = json!({"input":[
+            {"role":"user","content":[{"type":"input_text","text":"build"},{"type":"reasoning_text","text":"trace"}]},
+            {"type":"reasoning","summary":[{"type":"summary_text","text":"plan"}],"content":"trace"},
+            {"type":"compaction","content":"checkpoint"},
+            {"type":"custom_tool_call","call_id":"one","name":"build","input":"project"},
+            {"role":"tool","tool_call_id":"one","content":"log"},
+            {"type":"custom_tool_call_output","call_id":"two","output":"report"},
+            {"type":"shell_call_output","call_id":"three","output":[{"type":"text","text":"ok"}]}
+        ]});
+        let review = from_js(&openai_json_to_review_body(&body, "gpt-5.4"));
+        assert_eq!(
+            review["messages"],
+            json!([
+                {"role":"user","content":"build"},
+                {"role":"assistant","content":[{"type":"thinking","thinking":"plan"}]},
+                {"role":"assistant","content":[{"type":"tool_use","id":"one","name":"build","input":{"input":"project"}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"one","content":"log"}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"two","content":"report"}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"three","content":"ok"}]}
+            ])
+        );
+        assert!(crate::trailing_user_turn_is_tool_output_or_low_signal(
+            &review
+        ));
+    }
+
+    #[test]
     fn prepared_review_preserves_trust_boundary_and_protocol_projection() {
         let headers =
             BTreeMap::from([("x-kin-device-id".to_owned(), "device-0123456789".to_owned())]);
@@ -2304,6 +2366,45 @@ mod tests {
             v_non_official.block,
             "non-official distill harvest marker must still be blocked"
         );
+    }
+
+    #[test]
+    fn responses_review_excludes_tool_messages_from_user_document() {
+        let (raw, factory) = factory_host_403_rules();
+        let cfg = build_gate_config_from_snapshot(
+            &RefusalPolicySnapshot::default(),
+            &JevBuiltins::fallback_graceful(),
+            Some(&raw),
+            &factory,
+            None,
+        );
+        let body = json!({"input":[
+            {"role":"user","content":"Check the build"},
+            {"role":"tool","tool_call_id":"one","content":"build log"},
+            {"type":"shell_call_output","call_id":"two","content":"shell log"}
+        ]});
+        let ctx = PreDispatchBodyContext {
+            inbound_json: Some(&body),
+            raw_body: None,
+            method: "POST",
+            path: "/v1/responses",
+            official_client: false,
+            zero_inject: false,
+            panel_diagnostics: false,
+            routing_raw: None,
+            normalized_flat: None,
+        };
+        let review = PreparedReview::new(
+            "openai.responses",
+            "gpt-5.4",
+            &BTreeMap::new(),
+            false,
+            "",
+            Some(&ctx),
+        );
+        let text = vm2_jscompat::string::lossy(&review.user_document(&cfg, Some(&ctx)));
+        assert!(text.contains("Check the build"));
+        assert!(!text.contains("log"), "{text}");
     }
 
     #[test]

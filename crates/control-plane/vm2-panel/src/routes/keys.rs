@@ -80,7 +80,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quota_reconciliation_requires_admin_and_proven_exit() {
+    async fn quota_reconciliation_requires_admin_and_checks_owner() {
         let Some(url) = gateway_store::test_pg_url() else {
             return;
         };
@@ -131,7 +131,7 @@ mod tests {
                 Arc::new(MemoryUsers::new()),
                 Arc::new(MemorySessions::new()),
             )
-            .data(PanelData::new(store, Arc::new(NoSlots)))
+            .data(PanelData::new(store.clone(), Arc::new(NoSlots)))
             .build(),
         );
         let session = |role: &str| AuthContext {
@@ -166,12 +166,115 @@ mod tests {
             3
         );
         #[cfg(target_os = "linux")]
-        check_exit_and_replay(&app, &c, admin, pool).await;
+        {
+            check_exit_and_replay(&app, &c, admin.clone(), pool).await;
+            check_uncertain_owner(&app, &c, admin, &store).await;
+        }
         setup
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .await
             .unwrap();
     }
+
+    #[cfg(target_os = "linux")]
+    async fn check_uncertain_owner(
+        app: &Router,
+        c: &deadpool_postgres::Client,
+        admin: AuthContext,
+        store: &vm2_store::Store,
+    ) {
+        let live = gateway_store::request_owner_id();
+        let foreign = format!(
+            "q1.{}.{}",
+            "0".repeat(32),
+            live.splitn(3, '.').nth(2).unwrap()
+        );
+        assert_eq!(
+            gateway_store::request_owner_state(Some(&foreign)),
+            gateway_store::RequestOwnerState::Unknown
+        );
+        c.batch_execute("INSERT INTO api_keys(id,name,key,status,quota_requests,quota_requests_used,quota_used,requests,created_at,updated_at)
+            VALUES('key-b','Other','synthetic-b','active',7,3,1.25,3,'','')").await.unwrap();
+        c.execute("INSERT INTO request_quota_holds(op_id,api_key_id,request_id,owner_id,dispatch_intent_at)
+            VALUES ('req:foreign-a','key-b','a',$1,now()-interval '30 min'),
+                   ('req:foreign-b','key-b','b',$1,now()-interval '31 min'),
+                   ('req:recent','key-b','recent',$1,now()-interval '28 min'),
+                   ('req:running','key-b','running',$2,now()-interval '2 days')", &[&foreign,&live]).await.unwrap();
+        let list = call(app, admin.clone(), Value::Null).await.1;
+        let summary = vm2_store::repos::quota_reconciliation::list(store, None, 0, true)
+            .await
+            .unwrap();
+        assert_eq!(summary["pending"], 1);
+        assert_eq!(summary["uncertain"], 4);
+        assert_eq!(summary["uncertain_ready"], 2, "{summary}");
+        let choose = |op: &str, decision: &str| json!({"op_id":op,"decision":decision,"allow_uncertain":true});
+        let release = choose("req:foreign-a", "release");
+        assert_eq!(
+            call(app, AuthContext::integration(), release.clone())
+                .await
+                .0,
+            403
+        );
+        let act = |body| call(app, admin.clone(), body);
+        assert_eq!(
+            act(json!({"op_id":"req:foreign-a","decision":"release"}))
+                .await
+                .0,
+            409
+        );
+        assert_eq!(
+            act(json!({"op_id":"req:foreign-a","decision":"release","allow_uncertain":false}))
+                .await
+                .0,
+            409
+        );
+        let items = list["items"].as_array().unwrap();
+        let item = |op: &str| items.iter().find(|i| i["op_id"] == op).unwrap();
+        assert_eq!(list["uncertain"], 4);
+        assert_eq!(item("req:foreign-a")["uncertain_resolvable"], true);
+        assert_eq!(item("req:recent")["uncertain_resolvable"], false);
+        assert!((1..=120).contains(&item("req:recent")["wait_seconds"].as_i64().unwrap()));
+        assert!(items.iter().all(|i| i["op_id"] != "req:running"));
+        for decision in ["release", "used"] {
+            for op in ["req:recent", "req:running"] {
+                assert_eq!(act(choose(op, decision)).await.0, 409);
+            }
+        }
+        let counts = || async {
+            let row = c.query_one("SELECT quota_requests_used,requests,quota_used=1.25,
+                (SELECT count(*) FROM request_quota_holds WHERE api_key_id='key-b'),
+                (SELECT count(*) FROM request_quota_reconciliation WHERE api_key_id='key-b' AND actor='operator'),
+                (SELECT count(*) FROM billing_applied_ops WHERE api_key_id='key-b') FROM api_keys WHERE id='key-b'", &[]).await.unwrap();
+            assert!(row.get::<_, bool>(2));
+            let actual = (
+                row.get::<_, i64>(0),
+                row.get::<_, i64>(1),
+                row.get::<_, i64>(3),
+                row.get::<_, i64>(4),
+                row.get::<_, i64>(5),
+            );
+            eprintln!("used, requests, held, receipts, billed = {actual:?}, quota_used=1.25");
+            actual
+        };
+        assert_eq!(counts().await, (3, 3, 4, 0, 0));
+        let first = act(release.clone()).await;
+        assert_eq!(first.0, 200, "{first:?}");
+        assert_eq!(act(release).await.1["replayed"], true);
+        assert_eq!(act(choose("req:foreign-a", "used")).await.0, 409);
+        assert_eq!(counts().await, (3, 3, 3, 1, 0));
+        let used = choose("req:foreign-b", "used");
+        let (a, b) = tokio::join!(act(used.clone()), act(used));
+        assert_eq!((a.0, b.0), (200, 200));
+        assert_ne!(a.1["replayed"], b.1["replayed"]);
+        assert_eq!(counts().await, (4, 4, 2, 2, 1));
+        let summary = vm2_store::repos::quota_reconciliation::list(store, Some("key-b"), 0, true)
+            .await
+            .unwrap();
+        assert_eq!(summary["pending"], 0);
+        assert_eq!(summary["uncertain"], 1);
+        assert_eq!(summary["uncertain_ready"], 0);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn record_quota_owner() {

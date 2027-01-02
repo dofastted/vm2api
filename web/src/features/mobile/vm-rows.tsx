@@ -1,9 +1,10 @@
 import { memo } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import { Check } from 'lucide-react'
-import { slotCodeOf, slotListName } from '@/lib/vm-kind'
+import { slotCodeOf } from '@/lib/vm-kind'
 import { useNow } from '@/hooks/use-now'
 import { degradationReason } from '@/features/vm/openai-degradation-tooltip'
+import { SlotListLabel } from '@/features/vm/slot-number'
 import { PlatformMark } from '@/features/vm/vm-account-identity'
 import type { VmBatchSelection } from '@/features/vm/vm-batch-selection'
 import {
@@ -93,7 +94,7 @@ const Row = memo(function Row({
 }: RowProps) {
   const state = vmListState(vm)
   const code = showCode ? slotCodeOf(vm) : ''
-  const name = slotListName(vm)
+  const name = <SlotListLabel vm={vm} />
   const reason = rowReason(vm, now)
   return (
     <div

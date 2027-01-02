@@ -436,35 +436,37 @@ impl FailoverRunner {
         fb_timeout: Duration,
         idle_timeout: Duration,
         selected_sub_key: Option<&SelectedSubKey>,
+        submission: &mut crate::error::SubmissionState,
     ) -> Result<crate::api_direct::ApiDirectResponse, crate::error::UpstreamStreamError> {
-        if let Some(sub_key) = selected_sub_key {
-            self.api_direct_client()
-                .dispatch_typed_http_with_selected_key(
-                    ep,
-                    endpoint_path,
-                    upstream_model,
-                    body_bytes,
-                    headers,
-                    self.config().tls_mode,
-                    fb_timeout,
-                    idle_timeout,
-                    sub_key,
-                )
-                .await
+        let fallback;
+        let sub_key = if let Some(key) = selected_sub_key {
+            key
         } else {
-            self.api_direct_client()
-                .dispatch_typed_http(
-                    ep,
-                    endpoint_path,
-                    upstream_model,
-                    body_bytes,
-                    headers,
-                    self.config().tls_mode,
-                    fb_timeout,
-                    idle_timeout,
-                )
-                .await
-        }
+            fallback = self
+                .api_direct_client()
+                .select_sub_key(ep, &Default::default(), self.engine().now_ms())
+                .ok_or_else(|| {
+                    UpstreamStreamError::new(
+                        crate::error::UpstreamTransportKind::Protocol,
+                        "api endpoint has no ready sub-keys",
+                    )
+                })?;
+            &fallback
+        };
+        self.api_direct_client()
+            .dispatch_selected_http_tracked(
+                ep,
+                endpoint_path,
+                upstream_model,
+                body_bytes,
+                headers,
+                self.config().tls_mode,
+                fb_timeout,
+                idle_timeout,
+                sub_key,
+                submission,
+            )
+            .await
     }
 
     pub(super) fn resolve_pinned_cache_ttl_for_attempt(
@@ -521,6 +523,7 @@ impl FailoverRunner {
         codex_http_fallback: &mut super::codex_ws_fallback::CodexHttpFallback,
         gemini_turn_meta: &mut crate::craggemini_client::GeminiTurnDispatchMeta,
         google_submission: &mut crate::google_ai_plan::GoogleAiPlanSubmission,
+        submission: &mut crate::error::SubmissionState,
         ctx: &UnifiedRequestContext,
         inbound: &ParsedInbound,
         draft: &AttemptDraft,
@@ -716,6 +719,9 @@ impl FailoverRunner {
                         || (draft.semantics().is_count_tokens && !supports_ct_prompt_spec),
                     crag_count_tokens_prompt_spec_v1: supports_ct_prompt_spec,
                     eager_tool_streaming: Some(eager_tool_streaming_enabled(routing_raw)),
+                    thinking_display_passthrough: routing_raw["compatibility"]["thinking_display"]
+                        .as_str()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("passthrough")),
                     prompt_sections: Some(resolved_sections),
                     zero_billing: Some(CcZeroBillingConfig::from_routing_compat(routing_raw)),
                     outbound_session_mode: Some(outbound_session_mode.to_owned()),
@@ -737,7 +743,7 @@ impl FailoverRunner {
                     cache_breakpoints_none,
                     ..CcNativeBuildOptions::default()
                 };
-                let outbound = CcNativeBuilder::new()
+                let mut outbound = CcNativeBuilder::new()
                     .fill_with_options(draft, slot_ctx, &build_opts)
                     .map_err(|e| {
                         GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
@@ -856,16 +862,16 @@ impl FailoverRunner {
                         ..ApiEndpointRecord::default()
                     };
                     let resp = self
-                        .api_direct_client()
-                        .dispatch_typed_http(
+                        .dispatch_api_direct_http(
                             &ep,
                             outbound.endpoint_path.as_str(),
                             upstream_model,
                             body_bytes,
                             outbound.headers,
-                            self.config().tls_mode,
                             fb_timeout,
                             idle_timeout,
+                            None,
+                            submission,
                         )
                         .await?;
                     let dec =
@@ -913,6 +919,11 @@ impl FailoverRunner {
                     },
                     None => None,
                 };
+                if !draft.semantics().is_count_tokens
+                    && matches!(draft.params().thinking, gateway_ir::ThinkingMode::Disabled)
+                {
+                    outbound.payload.thinking = Some(serde_json::json!({"type":"disabled"}));
+                }
                 let body_bytes = crate::crag_uds::serialize_crag_body_once_with_rolling_compat(
                     &outbound.payload,
                     clean_prompt_spec.as_ref(),
@@ -1026,7 +1037,13 @@ impl FailoverRunner {
                 *hop_request_id = correlation_id(&req.request_id);
                 let resp = self
                     .crag_client()
-                    .dispatch_messages_with_prompt_spec(vm, &req, clean_prompt_spec.as_ref(), None)
+                    .dispatch_messages_tracked(
+                        vm,
+                        &req,
+                        clean_prompt_spec.as_ref(),
+                        None,
+                        submission,
+                    )
                     .await?;
                 if let Some(flag_val) = resp
                     .headers
@@ -1458,7 +1475,7 @@ impl FailoverRunner {
                 };
                 let resp = self
                     .api_direct_client()
-                    .dispatch_siwc_http(
+                    .dispatch_siwc_http_tracked(
                         &credential.proxy_url,
                         &credential.access_token,
                         upstream_model,
@@ -1469,6 +1486,7 @@ impl FailoverRunner {
                         })?),
                         fb_timeout,
                         idle_timeout,
+                        submission,
                     )
                     .await?;
                 Ok((
@@ -1858,6 +1876,7 @@ impl FailoverRunner {
                                 fb_timeout,
                                 idle_timeout,
                                 selected_sub_key,
+                                submission,
                             )
                             .await?;
                         if native_caller {
@@ -1961,6 +1980,7 @@ impl FailoverRunner {
                                 fb_timeout,
                                 idle_timeout,
                                 selected_sub_key,
+                                submission,
                             )
                             .await?;
                         Ok((
@@ -2072,6 +2092,7 @@ impl FailoverRunner {
                                 fb_timeout,
                                 idle_timeout,
                                 selected_sub_key,
+                                submission,
                             )
                             .await?;
                         Ok((
@@ -2148,6 +2169,7 @@ impl FailoverRunner {
                                 fb_timeout,
                                 idle_timeout,
                                 selected_sub_key,
+                                submission,
                             )
                             .await?;
                         let dec = GeminiUpstreamEventDecoder::new(

@@ -187,6 +187,7 @@ export function resolveLiveMeta(
     | 'ttftMs'
     | 'vmId'
     | 'vmCode'
+    | 'displayVmCode'
     | 'accountId'
     | '_live'
   >
@@ -217,7 +218,12 @@ export function resolveLiveMeta(
     finiteNumberOrNull(live?.ttft_ms) ??
     finiteNumberOrNull(live?.ttftMs)
   const vmId = live?.vm_id ?? live?.vmId ?? row.vmId ?? null
-  const vmCode = live?.vm_code ?? live?.vmCode ?? null
+  const vmCode =
+    live?.displayVmCode ??
+    (vmId === row.vmId ? row.displayVmCode : null) ??
+    live?.vm_code ??
+    live?.vmCode ??
+    null
   const accountId = live?.account_id ?? live?.accountId ?? row.accountId ?? null
   const activeProvider = live?.active_provider ?? live?.activeProvider ?? null
   return {
@@ -789,12 +795,13 @@ export function viaLabel(via: string | null): string | null {
 }
 
 export function slotCodeFromLog(input: {
+  displayVmCode?: string | null
   vmCode?: string | null
   vmId?: string | null
   vmName?: string | null
   providerName?: string | null
 }): string {
-  const code = String(input.vmCode || '').trim()
+  const code = String(input.displayVmCode || input.vmCode || '').trim()
   if (code) return code
   const vmId = String(input.vmId || '').trim()
   const vmName = String(input.vmName || '').trim()
@@ -870,6 +877,8 @@ export function finalChainItem(
 export function finalProviderName(row: UsageLogRow): string {
   const last = finalChainItem(row.providerChain ?? [])
   if (last) {
+    if (last.displayVmCode) return last.displayVmCode
+    if (row.displayVmCode && last.vmId === row.vmId) return row.displayVmCode
     if (last.vmCode) return last.vmCode
     if (row.vmCode && (!last.vmId || last.vmId === row.vmId)) return row.vmCode
     return chainItemName(last)

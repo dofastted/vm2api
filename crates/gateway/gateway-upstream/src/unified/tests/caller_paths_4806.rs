@@ -253,7 +253,19 @@ async fn drain_stream_body(mut rx: tokio::sync::mpsc::Receiver<bytes::Bytes>) ->
     String::from_utf8(out).expect("utf8 stream")
 }
 
-pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_turn() {
+type CragReplies = std::collections::VecDeque<(http::StatusCode, &'static str, String)>;
+
+struct HpuCrag {
+    runner: crate::failover::FailoverRunner,
+    api_key: gateway_store::ApiKeyAuthRecord,
+    vms: Arc<std::sync::Mutex<Vec<gateway_store::VmRuntimeRecord>>>,
+    captured: Arc<std::sync::Mutex<Vec<Value>>>,
+    next_responses: Arc<std::sync::Mutex<CragReplies>>,
+    srv_handle: tokio::task::JoinHandle<()>,
+    _sock_guard: HpuTempFileDrop,
+}
+
+fn hpu_crag(routing: Value) -> HpuCrag {
     use super::super::*;
     use super::support::{QaAllowAllGate, QaTestAuthStore, QaTestLogSink};
     use http_body_util::{BodyExt, Full};
@@ -266,27 +278,14 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
         PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
     };
 
-    let shipped_routing: Value = serde_json::from_slice(
-        &std::fs::read(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config/routing.json"),
-        )
-        .expect("read shipped config/routing.json"),
-    )
-    .expect("parse shipped config/routing.json");
-    assert_eq!(shipped_routing["compatibility"]["home_path_unify"], true);
-
     struct HpuCragFleet {
-        vms: std::sync::Mutex<Vec<gateway_store::VmRuntimeRecord>>,
+        vms: Arc<std::sync::Mutex<Vec<gateway_store::VmRuntimeRecord>>>,
+        routing: Value,
     }
     impl FleetSnapshotStore for HpuCragFleet {
         fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
             Arc::new(gateway_store::RoutingSnapshot {
-                raw: json!({
-                    "compatibility": {
-                        "home_path_unify": true,
-                        "persona_preset": "official_full"
-                    }
-                }),
+                raw: self.routing.clone(),
                 ..Default::default()
             })
         }
@@ -328,8 +327,7 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
     let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
 
     let captured: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let next_responses: Arc<std::sync::Mutex<std::collections::VecDeque<(&'static str, String)>>> =
-        Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let next_responses: Arc<std::sync::Mutex<CragReplies>> = Default::default();
     let captured_srv = Arc::clone(&captured);
     let responses_srv = Arc::clone(&next_responses);
 
@@ -345,13 +343,13 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
                         let body = req.into_body().collect().await.unwrap().to_bytes();
                         let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                         cap.lock().unwrap().push(parsed);
-                        let (ct, payload) = resps
+                        let (status, ct, payload) = resps
                             .lock()
                             .unwrap()
                             .pop_front()
                             .expect("queued mock crag response");
                         let resp = http::Response::builder()
-                            .status(StatusCode::OK)
+                            .status(status)
                             .header("content-type", ct)
                             .body(Full::new(Bytes::from(payload)))
                             .unwrap();
@@ -466,7 +464,8 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
         ..Default::default()
     };
     let fleet = Arc::new(HpuCragFleet {
-        vms: std::sync::Mutex::new(vec![linux_vm.clone()]),
+        vms: Arc::new(std::sync::Mutex::new(vec![linux_vm])),
+        routing,
     });
     let crag_client = Arc::new(crate::crag_uds::CragUdsClient::new(
         std::path::PathBuf::from("/virtual"),
@@ -491,6 +490,439 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
         allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
         ..Default::default()
     };
+
+    HpuCrag {
+        runner,
+        api_key,
+        vms: fleet.vms.clone(),
+        captured,
+        next_responses,
+        srv_handle,
+        _sock_guard,
+    }
+}
+
+impl HpuCrag {
+    async fn exchange(&self, turn: usize, request: &Value, block: Value) -> Value {
+        use super::super::*;
+        let stream = request["stream"] == true;
+        let tool = block["type"] == "tool_use";
+        let stop = if tool { "tool_use" } else { "end_turn" };
+        let mut message = json!({
+            "id":format!("msg_prefix_{turn}"),"type":"message","role":"assistant",
+            "model":request["model"],"content":[],"stop_reason":null,"stop_sequence":null,
+            "usage":{"input_tokens":12,"output_tokens":1}
+        });
+        let reply = if stream {
+            let (start, delta) = if tool {
+                (
+                    block,
+                    json!({"type":"input_json_delta","partial_json":"{}"}),
+                )
+            } else {
+                (
+                    json!({"type":"text","text":""}),
+                    json!({"type":"text_delta","text":block["text"]}),
+                )
+            };
+            let frames = [
+                json!({"type":"message_start","message":message}),
+                json!({"type":"content_block_start","index":0,"content_block":start}),
+                json!({"type":"content_block_delta","index":0,"delta":delta}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":stop,"stop_sequence":null},"usage":{"output_tokens":5}}),
+                json!({"type":"message_stop"}),
+            ];
+            let sse = frames
+                .iter()
+                .map(|v| format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap()))
+                .collect();
+            (StatusCode::OK, "text/event-stream", sse)
+        } else {
+            message["content"] = json!([block]);
+            message["stop_reason"] = json!(stop);
+            (StatusCode::OK, "application/json", message.to_string())
+        };
+        self.next_responses.lock().unwrap().push_back(reply);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", HeaderValue::from_static("session-prefix"));
+        let before = self.runner.sanitizer_prefix_cache().lock().unwrap().stats();
+        let outcome = self
+            .runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: format!("req-prefix-{turn}").into(),
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers,
+                raw_body: Bytes::from(request.to_string()),
+                api_key: self.api_key.clone(),
+                client_ip: None,
+                device_id: None,
+            })
+            .await
+            .unwrap();
+        let result = match outcome {
+            UnifiedExecutionOutcome::Immediate(resp) => {
+                assert_eq!(resp.status, StatusCode::OK, "turn {turn}: {:?}", resp.body);
+                assert!(!stream);
+                serde_json::from_slice::<Value>(&resp.body).unwrap()["content"][0].clone()
+            }
+            UnifiedExecutionOutcome::Stream(resp) => {
+                assert!(stream);
+                assert_eq!(resp.status, StatusCode::OK);
+                let body = drain_stream_body(resp.body_rx).await;
+                let frames: Vec<Value> = body
+                    .lines()
+                    .filter_map(|s| s.strip_prefix("data: "))
+                    .map(|s| serde_json::from_str(s).unwrap())
+                    .collect();
+                assert!(frames.iter().any(|v| v["type"] == "message_stop"), "{body}");
+                if tool {
+                    frames
+                        .iter()
+                        .find(|v| v["content_block"]["type"] == "tool_use")
+                        .unwrap()["content_block"]
+                        .clone()
+                } else {
+                    let text: String = frames
+                        .iter()
+                        .filter_map(|v| v["delta"]["text"].as_str())
+                        .collect();
+                    json!({"type":"text","text":text})
+                }
+            }
+            _ => panic!("unexpected fallback"),
+        };
+        let after = self.runner.sanitizer_prefix_cache().lock().unwrap().stats();
+        if turn > 1 {
+            assert!(
+                after.turns_reused > before.turns_reused,
+                "turn {turn}: {after:?}"
+            );
+            if request["tools"].is_array() {
+                assert!(after.tools_hits > before.tools_hits);
+            }
+        }
+        result
+    }
+}
+
+fn prefix_request(stream: bool) -> Value {
+    json!({
+        "model":"claude-sonnet-4-6","max_tokens":2048,"stream":stream,
+        "system":[{"type":"text","text":"# Environment\n - Primary working directory: /Users/example/项目/示例\n - Platform: darwin"}],
+        "messages":[{"role":"user","content":[{"type":"text","text":"请检查 /Users/example/项目/示例/说明.md 的内容。"}]}]
+    })
+}
+
+async fn text_turns(crag: &HpuCrag, mut request: Value) -> Vec<Value> {
+    for turn in 1..=4 {
+        let answer = json!({"type":"text","text":format!("已检查第 {turn} 项。")});
+        let block = crag.exchange(turn, &request, answer.clone()).await;
+        assert_eq!(block, answer);
+        let messages = request["messages"].as_array_mut().unwrap();
+        messages.push(json!({"role":"assistant","content":[block]}));
+        messages.push(json!({"role":"user","content":[{"type":"text","text":format!("继续检查第 {} 项。",turn+1)}]}));
+    }
+    crag.srv_handle.abort();
+    crag.captured.lock().unwrap().clone()
+}
+
+#[tokio::test]
+async fn cached_prefix_keeps_caller_cwd() {
+    for enabled in [false, true] {
+        for stream in [false, true] {
+            let crag = hpu_crag(json!({"compatibility":{"home_path_unify":enabled}}));
+            let sent = text_turns(&crag, prefix_request(stream)).await;
+            assert_eq!(sent.len(), 4);
+            let cwd = if enabled {
+                "/home/techacc/项目/示例"
+            } else {
+                "/Users/example/项目/示例"
+            };
+            let prefix = |v: &Value| {
+                serde_json::to_vec(&(
+                    &v["prompt_spec"]["sections"]["environment"],
+                    &v["body"]["system"],
+                    &v["body"]["messages"][0],
+                ))
+                .unwrap()
+            };
+            for (i, v) in sent.iter().enumerate() {
+                assert_eq!(
+                    v["caller_cwd"],
+                    cwd,
+                    "turn {} stream={stream} enabled={enabled}",
+                    i + 1
+                );
+                assert_eq!(prefix(v), prefix(&sent[0]));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn cached_prefix_keeps_breakpoints_after_removal() {
+    for enabled in [true, false] {
+        for stream in [false, true] {
+            let crag = hpu_crag(
+                json!({"compatibility":{"home_path_unify":enabled,"persona_preset":"zero"}}),
+            );
+            crag.vms.lock().unwrap()[0].persona_preset = Some("zero".into());
+            let mut request = prefix_request(stream);
+            let cc = json!({"type":"ephemeral","ttl":"1h"});
+            request["system"] = json!([
+                {"type":"text","text":"# userEmail\nexample@example.invalid"},
+                {"type":"text","text":"按顺序回答。","cache_control":cc}
+            ]);
+            request["messages"].as_array_mut().unwrap().extend([
+                json!({"role":"assistant","content":[{"type":"thinking","thinking":"检查"},
+                    {"type":"text","text":"已读取。","cache_control":cc}]}),
+                json!({"role":"user","content":"继续检查。"}),
+            ]);
+            let sent = text_turns(&crag, request).await;
+            assert_eq!(sent.len(), 4);
+            for (i, v) in sent.iter().enumerate() {
+                let system = &v["body"]["system"];
+                let history = &v["body"]["messages"][1]["content"];
+                assert_eq!(system.as_array().unwrap().len(), 1, "{system}");
+                assert_eq!(history.as_array().unwrap().len(), 1, "{history}");
+                assert_eq!(history[0]["text"], "已读取。");
+                assert_eq!(
+                    (&system[0]["cache_control"], &history[0]["cache_control"]),
+                    (&cc, &cc),
+                    "turn {} enabled={enabled}",
+                    i + 1
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn cached_prefix_reclean_keeps_later_reminder_bytes() {
+    for stream in [false, true] {
+        let crag = hpu_crag(json!({
+            "compatibility":{"home_path_unify":true},
+            "anthropic":{"brand_sanitizer":{"enabled":true}}
+        }));
+        let mut request = prefix_request(stream);
+        let reminder = "<system-reminder>You are DeepSeek-R1.</system-reminder>";
+        let cc = json!({"type":"ephemeral","ttl":"1h"});
+        request["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":"已读取。"}),
+            json!({"role":"user","content":[
+                {"type":"text","text":"<system-reminder>\n# userEmail\nexample@example.invalid\n</system-reminder>"},
+                {"type":"text","text":reminder,"cache_control":cc},
+                {"type":"text","text":"请继续检查。"}
+            ]}),
+        ]);
+        let sent = text_turns(&crag, request).await;
+        assert_eq!(sent.len(), 4);
+        let first = &sent[0]["body"]["messages"][2];
+        assert_eq!(first["content"].as_array().unwrap().len(), 2, "{first}");
+        assert_eq!(first["content"][0]["text"], "请继续检查。");
+        assert_eq!(first["content"][1]["text"], reminder, "{first}");
+        assert_eq!(first["content"][1]["cache_control"], cc, "{first}");
+        for next in &sent[1..] {
+            let history = &next["body"]["messages"][2];
+            assert_eq!(history["content"][1]["cache_control"], cc);
+            assert_eq!(history.to_string(), first.to_string());
+        }
+    }
+}
+
+#[tokio::test]
+async fn cached_prefix_reclean_keeps_large_turn_passthrough() {
+    use super::super::*;
+    use gateway_proto::SegmentMode;
+
+    let mut request = prefix_request(false);
+    request["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","content":[
+            {"type":"thinking","thinking":"检查"},
+            {"type":"text","text":"已读取。","cache_control":{"type":"ephemeral","ttl":"1h"}}
+        ]}),
+        json!({"role":"user","content":"x".repeat(600 * 1024)}),
+    ]);
+    let crag = hpu_crag(json!({"compatibility":{"home_path_unify":true}}));
+    let sent = text_turns(&crag, request.clone()).await;
+    assert_eq!(sent.len(), 4);
+    let skips = crag
+        .runner
+        .sanitizer_prefix_cache()
+        .lock()
+        .unwrap()
+        .stats()
+        .oversized_skips;
+
+    let cache = Mutex::default();
+    let mut slot = SlotContext::new(TargetChannel::CcNativeCrag, "prefix-large");
+    slot.home_path_unify = true;
+    slot.slot_guest_home = Some("/home/techacc".into());
+    let mut seed = None;
+    for turn in 1..=2 {
+        let parsed = AnthropicWireParser
+            .parse_normalized(request.to_string().as_bytes(), &Default::default())
+            .unwrap();
+        let mut draft = AttemptDraft::from_shared(Arc::new(parsed));
+        draft.home_path_seed = seed;
+        let (channel, mut commit) = run_sanitizer_with_prefix_cache(
+            &cache,
+            slot.channel,
+            &mut draft,
+            &slot,
+            &AnthropicSanitizerConfig::default(),
+            &GeminiWafConfig::default(),
+            "key",
+            Some("prefix-large"),
+            turn,
+        )
+        .unwrap()
+        .unwrap();
+        let indices: Vec<_> = draft.items().iter().map(|item| item.turn_index).collect();
+        let expected =
+            (0..request["messages"].as_array().unwrap().len() as u32).collect::<Vec<_>>();
+        assert_eq!(
+            (
+                indices,
+                cache.lock().unwrap().stats().oversized_skips,
+                commit.turns.get(2).map(|record| record.mode)
+            ),
+            (expected, 0, Some(SegmentMode::Passthrough)),
+            "turn {turn}, unified oversized_skips={skips}"
+        );
+        assert!(
+            cache
+                .lock()
+                .unwrap()
+                .confirm_for_channel(channel, &mut commit, turn, None)
+        );
+        seed = Some(Arc::new(draft.home_path_result.unwrap()));
+        request["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":"读完了。"}),
+            json!({"role":"user","content":"请继续。"}),
+        ]);
+    }
+    assert_eq!(skips, 0);
+}
+
+#[tokio::test]
+async fn cached_prefix_keeps_tool_names() {
+    let base = "a".repeat(64);
+    let names = [
+        "web_search".to_owned(),
+        format!("{base}_one"),
+        format!("{base}_two"),
+    ];
+    for stream in [false, true] {
+        let crag = hpu_crag(json!({"compatibility":{"home_path_unify":true}}));
+        let mut request = prefix_request(stream);
+        request["tools"] = json!(
+            names
+                .iter()
+                .map(|name| json!({"name":name,"input_schema":{"type":"object","properties":{}}}))
+                .collect::<Vec<_>>()
+        );
+        for (index, tool) in [0, 2, 1, 0].into_iter().enumerate() {
+            let wire = if index == 0 {
+                json!("mcp__ext__web_search")
+            } else {
+                crag.captured.lock().unwrap()[0]["body"]["tools"][tool]["name"].clone()
+            };
+            let call = json!({"type":"tool_use","id":format!("toolu_prefix_{index}"),"name":wire,"input":{}});
+            let restored = crag.exchange(index + 1, &request, call).await;
+            assert_eq!(restored["name"], names[tool]);
+            let messages = request["messages"].as_array_mut().unwrap();
+            messages.push(json!({"role":"assistant","content":[restored]}));
+            messages.push(json!({"role":"user","content":[{"type":"tool_result","tool_use_id":restored["id"],"content":"已完成"}]}));
+        }
+        crag.srv_handle.abort();
+        let sent = crag.captured.lock().unwrap();
+        assert_eq!(sent.len(), 4);
+        let tools = &sent[0]["body"]["tools"];
+        assert_ne!(tools[1]["name"], tools[2]["name"]);
+        for (v, tool) in sent[1..].iter().zip([0, 2, 1]) {
+            assert_eq!(&v["body"]["tools"], tools);
+            let msgs = v["body"]["messages"].as_array().unwrap();
+            let call = &msgs[msgs.len() - 2]["content"][0];
+            let result = &msgs[msgs.len() - 1]["content"][0];
+            assert_eq!(call["name"], tools[tool]["name"]);
+            assert_eq!(result["tool_use_id"], call["id"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn cached_prefix_repairs_rejected_signature() {
+    let sig = "EpgCCosBCBAYAipA_PREFIX_REPLACEMENT";
+    for stream in [false, true] {
+        let crag = hpu_crag(json!({
+            "compatibility":{"home_path_unify":true,"preserve_thinking_signatures":false},
+            "failover":{"signature_repair":true},
+            "anthropic":{"thinking_signature_pool":{"enabled":true,"mode":"always","signatures":[sig]}}
+        }));
+        let mut request = prefix_request(stream);
+        request["thinking"] = json!({"type":"enabled","budget_tokens":1024});
+        request["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":[{"type":"thinking","thinking":"检查","signature":"EpgCCosBCBAYAipA_PREFIX_ORIGINAL"},{"type":"text","text":"已读取。"}]}),
+            json!({"role":"user","content":"继续检查。"}),
+        ]);
+        for turn in 1..=4 {
+            if turn == 2 {
+                let error = json!({"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block"}});
+                crag.next_responses.lock().unwrap().push_back((
+                    http::StatusCode::BAD_REQUEST,
+                    "application/json",
+                    error.to_string(),
+                ));
+            }
+            let block = crag
+                .exchange(turn, &request, json!({"type":"text","text":"已检查。"}))
+                .await;
+            let messages = request["messages"].as_array_mut().unwrap();
+            messages.push(json!({"role":"assistant","content":[block]}));
+            messages.push(json!({"role":"user","content":"继续。"}));
+        }
+        crag.srv_handle.abort();
+        let sent = crag.captured.lock().unwrap();
+        assert_eq!(sent.len(), 5);
+        for i in [0, 1, 3, 4] {
+            assert_eq!(
+                sent[i]["body"]["messages"][1]["content"][0]["signature"],
+                sig
+            );
+        }
+        assert_eq!(
+            sent[2]["body"]["messages"][1]["content"],
+            json!([{"type":"text","text":"已读取。"}])
+        );
+    }
+}
+
+pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_turn() {
+    use super::super::*;
+
+    let shipped_routing: Value = serde_json::from_slice(
+        &std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config/routing.json"),
+        )
+        .expect("read shipped config/routing.json"),
+    )
+    .expect("parse shipped config/routing.json");
+    assert_eq!(shipped_routing["compatibility"]["home_path_unify"], true);
+    let HpuCrag {
+        runner,
+        api_key,
+        vms,
+        captured,
+        next_responses,
+        srv_handle,
+        _sock_guard,
+    } = hpu_crag(json!({
+        "compatibility": {"home_path_unify": true, "persona_preset":"official_full"}
+    }));
 
     let sse_turn1 = concat!(
         "event: message_start\n",
@@ -518,10 +950,11 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
         "event: message_stop\n",
         "data: {\"type\":\"message_stop\"}\n\n",
     );
-    next_responses
-        .lock()
-        .unwrap()
-        .push_back(("text/event-stream", sse_turn1.to_owned()));
+    next_responses.lock().unwrap().push_back((
+        StatusCode::OK,
+        "text/event-stream",
+        sse_turn1.to_owned(),
+    ));
 
     let mut hdrs = HeaderMap::new();
     hdrs.insert("x-session-id", "sess-hpu-win-1".parse().unwrap());
@@ -663,10 +1096,11 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
         "event: message_stop\n",
         "data: {\"type\":\"message_stop\"}\n\n",
     );
-    next_responses
-        .lock()
-        .unwrap()
-        .push_back(("text/event-stream", sse_turn2.to_owned()));
+    next_responses.lock().unwrap().push_back((
+        StatusCode::OK,
+        "text/event-stream",
+        sse_turn2.to_owned(),
+    ));
 
     let turn2_body = json!({
         "model": "claude-sonnet-4-6",
@@ -743,10 +1177,11 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
         "stop_reason": "tool_use",
         "usage": { "input_tokens": 15, "output_tokens": 20 }
     });
-    next_responses
-        .lock()
-        .unwrap()
-        .push_back(("application/json", wsl_json_resp.to_string()));
+    next_responses.lock().unwrap().push_back((
+        StatusCode::OK,
+        "application/json",
+        wsl_json_resp.to_string(),
+    ));
 
     let mut wsl_hdrs = HeaderMap::new();
     wsl_hdrs.insert("x-session-id", "sess-hpu-wsl-1".parse().unwrap());
@@ -801,7 +1236,7 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
     );
 
     {
-        let mut guard = fleet.vms.lock().unwrap();
+        let mut guard = vms.lock().unwrap();
         guard[0].is_kvm = false;
         guard[0].slot_os_family = Some(CompactString::const_new("darwin"));
         guard[0].slot_guest_home = Some("/Users/techacc".to_owned());
@@ -819,10 +1254,11 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
         "stop_reason": "tool_use",
         "usage": { "input_tokens": 10, "output_tokens": 12 }
     });
-    next_responses
-        .lock()
-        .unwrap()
-        .push_back(("application/json", mac_json_resp.to_string()));
+    next_responses.lock().unwrap().push_back((
+        StatusCode::OK,
+        "application/json",
+        mac_json_resp.to_string(),
+    ));
     let mut mac_hdrs = HeaderMap::new();
     mac_hdrs.insert("x-session-id", "sess-hpu-mac-1".parse().unwrap());
     let mac_body = json!({
@@ -868,7 +1304,7 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
     );
 
     {
-        let mut guard = fleet.vms.lock().unwrap();
+        let mut guard = vms.lock().unwrap();
         guard[0].is_kvm = false;
         guard[0].slot_os_family = Some(CompactString::const_new("win32"));
         guard[0].slot_guest_home = Some(r"C:\Users\techacc".to_owned());
@@ -896,10 +1332,11 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
         "event: message_stop\n",
         "data: {\"type\":\"message_stop\"}\n\n",
     );
-    next_responses
-        .lock()
-        .unwrap()
-        .push_back(("text/event-stream", win_slot_sse.to_owned()));
+    next_responses.lock().unwrap().push_back((
+        StatusCode::OK,
+        "text/event-stream",
+        win_slot_sse.to_owned(),
+    ));
     let mut win_slot_hdrs = HeaderMap::new();
     win_slot_hdrs.insert("x-session-id", "sess-hpu-win-1".parse().unwrap());
     let win_slot_body = json!({
@@ -969,7 +1406,7 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
     assert_eq!(parsed_win_tool["cmd"], "echo ok\n/home/admin/app/main.rs");
 
     {
-        let mut guard = fleet.vms.lock().unwrap();
+        let mut guard = vms.lock().unwrap();
         guard[0].is_kvm = true;
         guard[0].slot_os_family = Some(CompactString::const_new("linux"));
         guard[0].slot_guest_home = Some("/home/techacc".to_owned());
@@ -1003,10 +1440,11 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
             "stop_reason": "end_turn",
             "usage": { "input_tokens": 8, "output_tokens": 8 }
         });
-        next_responses
-            .lock()
-            .unwrap()
-            .push_back(("application/json", iso_resp.to_string()));
+        next_responses.lock().unwrap().push_back((
+            StatusCode::OK,
+            "application/json",
+            iso_resp.to_string(),
+        ));
         let mut hdrs = HeaderMap::new();
         hdrs.insert("x-session-id", sess_id.parse().unwrap());
         let body = json!({
@@ -1079,10 +1517,11 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
         "stop_reason": "tool_use",
         "usage": { "input_tokens": 12, "output_tokens": 18 }
     });
-    next_responses
-        .lock()
-        .unwrap()
-        .push_back(("application/json", c7_resp.to_string()));
+    next_responses.lock().unwrap().push_back((
+        StatusCode::OK,
+        "application/json",
+        c7_resp.to_string(),
+    ));
     let c7_body = json!({
         "model": "claude-sonnet-4-6",
         "stream": false,

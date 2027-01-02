@@ -11,12 +11,7 @@ import { fmtNum, fmtUsd } from '@/lib/format'
 import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
 import { fmtHealthPct, healthSummary } from '@/lib/vm-health'
-import {
-  slotCodeOf,
-  slotDisplayTitle,
-  slotListName,
-  slotListTip,
-} from '@/lib/vm-kind'
+import { slotCodeOf, slotDisplayTitle, slotListTip } from '@/lib/vm-kind'
 import { seatTitle, vmManuallyOff, vmSessionOccupancy } from '@/lib/vm-status'
 import { vmTodayStats } from '@/lib/vm-usage'
 import { useIsMobile } from '@/hooks/use-mobile'
@@ -32,6 +27,7 @@ import { ActiveVmBadge } from './active-vm-badge'
 import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { degradationKey } from './openai-degradation-state'
 import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
+import { SlotListLabel } from './slot-number'
 import { SubscriptionExpiryBadge } from './subscription-expiry-badge'
 import { PlatformMark, SlotCodeBadge } from './vm-account-identity'
 import { VmActionMenu } from './vm-action-menu'
@@ -158,7 +154,7 @@ const BriefRow = memo(function BriefRow({
             title={slotListTip(vm)}
             onClick={() => onOpen(vm)}
           >
-            {slotListName(vm)}
+            <SlotListLabel vm={vm} />
           </button>
           <TierBadge vm={vm} />
           <KernelTag vm={vm} />
@@ -280,6 +276,7 @@ const BriefRow = memo(function BriefRow({
 })
 
 function groupNote({ state, attention }: SlotGroup, readOnly: boolean): string {
+  if (state === 'all') return ''
   if (state === 'normal') return '正在参与调度'
   if (state === 'restricted') {
     return readOnly ? '多数会自动恢复' : '多数会自动恢复，也可手动解除'
@@ -296,7 +293,7 @@ function GroupHead({
 }) {
   const readOnly = useVmActions().readOnly === true
   const { state, vms } = group
-  const label = VM_STATES[state].label
+  const label = state === 'all' ? '全部' : VM_STATES[state].label
   const picked = selection
     ? vms.filter((vm) => selection.selectedIds.has(vm.id)).length
     : 0
@@ -307,7 +304,7 @@ function GroupHead({
         <span className='flex'>
           <Checkbox
             checked={all ? true : picked ? 'indeterminate' : false}
-            aria-label={`选择${label}组`}
+            aria-label={state === 'all' ? '全选当前列表槽位' : `选择${label}组`}
             onCheckedChange={() =>
               selection.onToggleMany?.(
                 vms.map((vm) => vm.id),
@@ -318,7 +315,7 @@ function GroupHead({
         </span>
       ) : null}
       <span className='flex'>
-        <StateMark state={state} />
+        {state !== 'all' && <StateMark state={state} />}
       </span>
       <h2>
         {label} {vms.length}
@@ -397,7 +394,10 @@ export function VmBriefList({
           ) : null
         }
         return (
-          <section key={state} aria-label={VM_STATES[state].label}>
+          <section
+            key={state}
+            aria-label={state === 'all' ? '全部' : VM_STATES[state].label}
+          >
             <GroupHead group={group} selection={selection} />
             {count > LIST_VIRTUALIZE_THRESHOLD ? (
               <Suspense

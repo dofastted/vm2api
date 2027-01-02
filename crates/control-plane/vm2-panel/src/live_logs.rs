@@ -1103,6 +1103,7 @@ pub fn live_entry_to_row(raw: &Value, names: &Names, now: i64, row: &Value) -> V
     o.insert("vmId".into(), vm_id.clone());
     o.insert("vmName".into(), sv.vm_name);
     o.insert("vmCode".into(), sv.vm_code);
+    o.insert("displayVmCode".into(), sv.display_vm_code.clone());
     o.insert("vmEmail".into(), sv.vm_email);
     o.insert("vmDisplayName".into(), sv.vm_display_name);
     o.insert("accountId".into(), account_id.clone());
@@ -1117,6 +1118,7 @@ pub fn live_entry_to_row(raw: &Value, names: &Names, now: i64, row: &Value) -> V
             "started_at": vm2_store::jscompat_local::number_value(started),
             "ttft_ms": ttft,
             "vm_id": vm_id,
+            "displayVmCode": sv.display_vm_code,
             "account_id": account_id,
             "active_provider": active,
         }),
@@ -1454,6 +1456,7 @@ pub async fn overlay_active_sessions(
                 "vmId": vm_id,
                 "vmName": sv.vm_name,
                 "vmCode": sv.vm_code,
+                "displayVmCode": sv.display_vm_code,
                 "vmEmail": sv.vm_email,
                 "vmDisplayName": sv.vm_display_name,
                 "model": newest.get("model").filter(|v| !v.is_null()).or(newest.get("requested_model")).cloned().unwrap_or(Value::Null),

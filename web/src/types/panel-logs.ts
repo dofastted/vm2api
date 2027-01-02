@@ -88,6 +88,7 @@ export type ErrorCodeBucket = {
   last_model?: string | null
   last_vm_id?: string | null
   last_vm_code?: string | null
+  last_display_vm_code?: string | null
   top_vms?: Array<{
     vm_id: string
     vm_code?: string | null

@@ -1048,7 +1048,12 @@ async fn enrich_export_rows(d: &UsageDeps, items: Vec<Value>) -> Result<Vec<Valu
         .zip(accounts)
         .map(|(row, acc)| {
             let acc = acc.filter(truthy).unwrap_or(Value::Null);
-            let sv = logview::resolve_log_slot_view(row.get("vm_id"), Some(&acc), &names);
+            let sv = logview::resolve_log_slot_at(
+                row.get("vm_id"),
+                Some(&acc),
+                &names,
+                row.get("created_at"),
+            );
             let mut o = row.as_object().cloned().unwrap_or_default();
             o.insert("vm_name".into(), sv.vm_name);
             o.insert("vm_code".into(), sv.vm_code);
@@ -1827,14 +1832,39 @@ pub async fn window_stats(
                     .map(|r| r.get("vm_id"))
                     .filter(|v| v.is_some_and(truthy)),
             );
-            if !vm_ids.is_empty()
-                && let Ok(m) = d.store.slot_identities().list_by_ids(&vm_ids).await
-            {
-                for (k, v) in m {
-                    slot_map.insert(k, v.slot_code);
+            let names = logview::lookup_names(
+                &d.store,
+                &logview::NameIds {
+                    vm_ids,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let mut displays = std::collections::HashMap::new();
+            let mut seen = std::collections::HashSet::new();
+            for row in errors.iter().rev() {
+                let Some(id) = row["vm_id"].as_str().filter(|id| seen.insert(*id)) else {
+                    continue;
+                };
+                let sv =
+                    logview::resolve_log_slot_at(row.get("vm_id"), None, &names, row.get("ts"));
+                if let Value::String(code) = sv.vm_code {
+                    slot_map.insert(id.to_owned(), code);
+                }
+                if !sv.display_vm_code.is_null() {
+                    displays.insert(id, sv.display_vm_code);
                 }
             }
             let mut c = ec::collect_errors(&errors, &slot_map);
+            if let Some(groups) = c["by_code"].as_array_mut() {
+                for group in groups {
+                    if let Some(code) = group["last_vm_id"].as_str().and_then(|id| displays.get(id))
+                    {
+                        group["last_display_vm_code"] = code.clone();
+                    }
+                }
+            }
             if let Some(o) = c.as_object_mut() {
                 o.insert("ingress_hits".into(), Value::Array(ingress_hits));
             }
@@ -1977,6 +2007,192 @@ async fn stats(
         Err(e) => {
             tracing::warn!(error = %e, "request-logs stats failed");
             crate::response::internal_error()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pg_slot_history_preserves_original_identity_and_tenant_rows() {
+        let Some(base) = gateway_store::test_pg_url() else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let schema = format!("slot_history_{}", std::process::id());
+        let sep = if base.contains('?') { '&' } else { '?' };
+        let url = format!("{base}{sep}options=-csearch_path%3D{schema}");
+        let pool = gateway_store::build_pg_pool(&url, 8).unwrap();
+        let c = pool.get().await.unwrap();
+        c.batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .unwrap();
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(url),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig::from_env(),
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let d = UsageDeps::new(store.clone());
+        c.batch_execute("INSERT INTO vms(id,name,vm_json,created_at,owner_user_id) VALUES
+          ('vm-70','removed','{}','2026-12-19T00:00:00Z','a'),
+          ('vm-71','null created','{}',NULL,'a'),
+          ('vm-72','bad created','{}','bad','a'),
+          ('vm-73','late registration','{}','2026-12-19T00:00:00Z','a'),
+          ('vm-74','successor','{}','2026-12-22T00:00:00Z','b'),
+          ('vm-75','another','{}','2026-12-19T00:00:00Z','b');
+          INSERT INTO accounts(id,name) VALUES ('independent','separate account'),('vm-74','successor account');
+          INSERT INTO slot_identities(slot_id,raw_id,provider,slot_code,slot_seq,email,display_name,created_at,updated_at)
+            SELECT id,id,'anthropic','vm-a-'||(substring(id from 4)::int-51),substring(id from 4)::int-51,id||'@example.invalid',name,
+            CASE WHEN id='vm-73' THEN '2026-12-22T00:00:00Z' ELSE '2026-12-19T00:00:00Z' END,'2026-12-22T00:00:00Z' FROM vms;
+          INSERT INTO usage_logs(id,request_id,created_at,vm_id,user_id,account_id,status,error_code)
+            SELECT id,'request-'||id,'2026-12-21T10:00:00Z',id,CASE WHEN id='vm-75' THEN 'b' ELSE 'a' END,CASE WHEN id='vm-74' THEN 'independent' END,CASE WHEN id='vm-70' THEN 500 ELSE 200 END,CASE WHEN id='vm-70' THEN 'upstream_error' END FROM vms;
+          INSERT INTO request_attempts(request_id,attempt_no,started_at,vm_id,account_id) SELECT request_id,1,created_at,vm_id,account_id FROM usage_logs;").await.unwrap();
+        let gone = store.vms().remove("vm-70").await.unwrap();
+        assert!(*gone.value());
+        gone.publish(store.cache().as_ref());
+        let off = store
+            .slot_identities()
+            .mark_inactive("vm-70", Some("2026-12-22T00:00:00Z"))
+            .await
+            .unwrap();
+        assert!(*off.value());
+        off.publish(store.cache().as_ref());
+        let opts = crate::handlers::usage_logs::filter_options_data(&d, Some("a"))
+            .await
+            .unwrap();
+        let logs = crate::handlers::logs::list_batch(
+            &d,
+            json!({"owner_user_id":"a"}).as_object().unwrap(),
+        )
+        .await
+        .unwrap();
+        let raw = rows_json(
+            &c.query(
+                "SELECT * FROM usage_logs WHERE user_id='a' ORDER BY id",
+                &[],
+            )
+            .await
+            .unwrap(),
+        );
+        let exports = enrich_export_rows(&d, raw).await.unwrap();
+        let now = parse_date_ms("2026-12-23T00:00:00Z").unwrap();
+        use crate::handlers::statistics::{leaderboard_data, statistics_data};
+        let stats = statistics_data(&d, "7days", "vm", "UTC", None, now)
+            .await
+            .unwrap();
+        let leaders = leaderboard_data(&d, "7days", "vm", 100, "UTC", None, now)
+            .await
+            .unwrap();
+        let errors = window_stats(
+            &d,
+            Some("2026-12-18T00:00:00Z"),
+            Some("2026-12-23T00:00:00Z"),
+            None,
+        )
+        .await
+        .unwrap();
+        c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
+
+        let ids = |rows: &Value, key: &str| {
+            let mut ids: Vec<_> = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r[key].as_str().unwrap().to_owned())
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids(&opts["vms"], "id"), ["vm-71", "vm-72", "vm-73"]);
+        assert_eq!(
+            ids(&logs["logs"], "vmId"),
+            ["vm-70", "vm-71", "vm-72", "vm-73", "vm-74"]
+        );
+        fn find<'a>(rows: &'a Value, key: &str, id: &str) -> &'a Value {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r[key] == id)
+                .unwrap()
+        }
+        for (id, code) in [
+            ("vm-70", "vm-a-19"),
+            ("vm-71", "vm-a-20"),
+            ("vm-72", "vm-a-21"),
+            ("vm-73", "vm-a-22"),
+        ] {
+            let email = format!("{id}@example.invalid");
+            let log = find(&logs["logs"], "vmId", id);
+            for row in [log, &log["providerChain"][0]] {
+                assert_eq!(row["vmCode"], code, "{id}");
+                assert_eq!(row["vmEmail"], email, "{id}");
+                if id == "vm-70" {
+                    assert!(row["displayVmCode"].is_null());
+                }
+            }
+            let export = exports.iter().find(|r| r["vm_id"] == id).unwrap();
+            assert_eq!(export["vm_code"], code);
+            assert_eq!(export["account_email"], email);
+            for rows in [&stats["series"], &leaders["entries"]] {
+                let group = find(rows, "id", id);
+                assert_eq!(group["vm_code"], code);
+                assert_eq!(group["email"], email);
+                if id == "vm-70" {
+                    assert_eq!(group["name"], code);
+                    assert!(group["display_vm_code"].is_null());
+                }
+            }
+        }
+        let previous = find(&logs["logs"], "vmId", "vm-74");
+        for row in [previous, &previous["providerChain"][0]] {
+            assert_eq!(row["providerName"], "separate account");
+            assert_eq!(row["vmName"], "vm-74");
+            for field in ["vmEmail", "vmDisplayName", "vmCode", "displayVmCode"] {
+                assert!(row[field].is_null(), "{field}");
+            }
+        }
+        let export = exports.iter().find(|r| r["vm_id"] == "vm-74").unwrap();
+        assert_eq!(export["vm_name"], "vm-74");
+        assert!(export["account_email"].is_null());
+        assert!(export["vm_code"].is_null());
+        for rows in [&stats["series"], &leaders["entries"]] {
+            let group = find(rows, "id", "vm-74");
+            assert_eq!(group["name"], "vm-74");
+            assert!(group["email"].is_null());
+            assert!(group["vm_code"].is_null());
+        }
+        let collection = &errors["error_collection"];
+        let group = &collection["by_code"][0];
+        assert_eq!(group["last_vm_code"], "vm-a-19");
+        assert!(group.get("last_display_vm_code").is_none());
+        assert_eq!(group["top_vms"][0]["vm_code"], "vm-a-19");
+        assert_eq!(collection["recent"][0]["vm_code"], "vm-a-19");
+        for item in [group, &group["top_vms"][0], &collection["recent"][0]] {
+            assert!(
+                !item
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .any(|key| key.contains("email"))
+            );
         }
     }
 }

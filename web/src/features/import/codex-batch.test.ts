@@ -258,6 +258,41 @@ const callback = (vm: string, who: string) =>
   `http://localhost:1455/auth/callback?code=${who}&state=state-${vm}`
 
 describe('批量代理选择与随机分散', () => {
+  it('按面板给的 Codex 名额分配，指定代理被拒后不换成其他代理', () => {
+    const allowed = { selectable: true, reason: null }
+    const shared = {
+      ...mkProxy('last'),
+      seats: {
+        claude_codex: { used: 4, limit: 5 },
+        gemini: { used: 0, limit: 5 },
+      },
+      eligibility: { claude: allowed, codex: allowed, gemini: allowed },
+    }
+    const blocked = {
+      ...shared,
+      id: 'blocked',
+      eligibility: {
+        ...shared.eligibility,
+        codex: { selectable: false, reason: '代理探测失败' },
+      },
+    }
+    const pool = extractBatchProxyPool({ proxies: [blocked, shared] })
+    const result = resolveBatchProxies(
+      [
+        { key: 'manual', choice: 'blocked' },
+        { key: 'first', choice: PROXY_RANDOM },
+        { key: 'second', choice: PROXY_RANDOM },
+      ],
+      pool,
+      { rng: () => 0 }
+    )
+    expect(result.get('manual')).toMatchObject({
+      proxyId: null,
+      error: '代理探测失败',
+    })
+    expect(result.get('first')?.proxyId).toBe('last')
+    expect(result.get('second')?.proxyId).toBeNull()
+  })
   it('显示服务端绑定，换绑和解绑都不回显旧代理', () => {
     const row = { vmId: 'vm-a', proxyId: 'px-old', proxyLabel: '旧线路' }
     const pool = extractBatchProxyPool({

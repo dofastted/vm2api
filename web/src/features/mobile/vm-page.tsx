@@ -12,7 +12,8 @@ import {
 } from '@/features/afo/types'
 import { GeminiListNotice } from '@/features/vm/gemini-list-notice'
 import { VmListSkeleton } from '@/features/vm/list-skeleton'
-import { useVmSlots } from '@/features/vm/use-vm-slots'
+import { SlotNumberNotice, SlotNumbers } from '@/features/vm/slot-number'
+import { useVmSlots, useVmSortRevision } from '@/features/vm/use-vm-slots'
 import { useVmBatch, VmBatchToolbar } from '@/features/vm/vm-batch'
 import { canUseVmBatch } from '@/features/vm/vm-batch-selection'
 import { fleetSummary, groupSlots } from '@/features/vm/vm-brief-model'
@@ -24,7 +25,7 @@ import {
 } from '@/features/vm/vm-platform'
 import { POOLS } from '@/features/vm/vm-posture'
 import { VM_STATES, type VmListState } from '@/features/vm/vm-rack-model'
-import { filterVms, matchesKind, sortVms } from '@/features/vm/vm-table'
+import { filterVms, matchesKind, useSortedVms } from '@/features/vm/vm-table'
 import { VendorIcon } from '@/features/vm/vm-vendor-icon'
 import { HeaderActions } from './header-slot'
 import { MOBILE_VM_DEFAULTS, useMobileVmPrefs } from './mobile-prefs'
@@ -72,7 +73,8 @@ export function MobileVmPage({
   const canCreate =
     role === 'admin' || (role === 'user' && (me.data?.vm_create_quota || 0) > 0)
   const canBatch = canUseVmBatch(role)
-  const sorted = useMemo(() => sortVms(slots, sort, dir), [slots, sort, dir])
+  const sortRevision = useVmSortRevision(loaded)
+  const sorted = useSortedVms(slots, sort, dir, sortRevision)
   const scoped = useMemo(
     () =>
       readOnly
@@ -152,7 +154,7 @@ export function MobileVmPage({
     onClick: () => changeRange({ filter: filter === key ? 'all' : key }),
   })
 
-  return (
+  const content = (
     <Main fluid className='vm-ed ve-page m-page m-vms grow'>
       <h1 className='sr-only'>虚拟机</h1>
       <HeaderActions>
@@ -176,6 +178,7 @@ export function MobileVmPage({
           <SlidersHorizontal aria-hidden />
         </button>
       </HeaderActions>
+      <SlotNumberNotice vms={slots} />
       <QueryGate
         loading={
           kind === 'gemini'
@@ -317,5 +320,10 @@ export function MobileVmPage({
         />
       </QueryGate>
     </Main>
+  )
+  return (
+    <SlotNumbers vms={rows} query={q}>
+      {content}
+    </SlotNumbers>
   )
 }

@@ -192,6 +192,11 @@ pub async fn create(
     let nullish = |v: Value| if v.is_null() { Value::Null } else { v };
     view["slot_code"] = nullish(g("slot_code"));
     view["slot_seq"] = nullish(g("slot_seq"));
+    for field in ["display_slot_code", "display_slot_seq"] {
+        if let Some(value) = summary.get(field) {
+            view[field] = value.clone();
+        }
+    }
     view["kernel"] = super::js::or_null(&[summary.get("kernel")]);
     view["dataplane"] = super::js::or_null(&[summary.get("dataplane")]);
     view["owner_user_id"] = nullish(g("owner_user_id"));

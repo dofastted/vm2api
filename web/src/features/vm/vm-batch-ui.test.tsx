@@ -202,10 +202,10 @@ describe('VM batch UI components', () => {
     expect(batchTable).toContain('aria-label="选择 Alpha"')
     expect(batchTable).toContain('aria-selected="true"')
 
-    const list = (picking: boolean) =>
+    const list = (picking: boolean, pin = false) =>
       wrap(
         <VmBriefList
-          groups={groupSlots(sampleVms, false)}
+          groups={groupSlots(sampleVms, pin)}
           showSlotCode
           openId={null}
           onOpen={() => undefined}
@@ -215,8 +215,9 @@ describe('VM batch UI components', () => {
     expect(list(false)).not.toContain('role="checkbox"')
     const batchList = list(true)
     expect(batchList).toContain('aria-label="选择 Alpha"')
-    expect(batchList).toContain('aria-label="选择受限组"')
-    expect(batchList).toContain('aria-label="选择不可用组"')
+    expect(batchList).toContain('aria-label="全选当前列表槽位"')
+    expect(list(true, true)).toContain('aria-label="选择受限组"')
+    expect(list(true, true)).toContain('aria-label="选择不可用组"')
     expect(batchList.match(/data-selected=""/g)).toHaveLength(1)
   })
 

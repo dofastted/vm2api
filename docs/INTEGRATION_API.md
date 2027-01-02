@@ -59,7 +59,7 @@
 |---|---|---|---|
 | `GET` | `/api/integration/v1/ping` | 任意有效令牌 | 连通性与鉴权探活，返回当前令牌名称、已授予 Scopes 与网络策略 |
 | `GET` | `/api/integration/v1/overview` | `overview:read` | 系统总览实时指标（别名 `/dashboard`） |
-| `GET` | `/api/integration/v1/vms` | `vms:read` | 列出 VM 槽位（支持 `?supplier_id=` 过滤） |
+| `GET` | `/api/integration/v1/vms` | `vms:read` | 列出 VM 槽位（支持 `?supplier_id=` 过滤）。列表、详情和创建响应保留 `slot_code`、`slot_seq`，可选的 `display_slot_code`、`display_slot_seq` 成对用于展示。客户端应允许新增字段。编号可重复，路径参数仍用实际 `id`。 |
 | `GET` | `/api/integration/v1/vms/:id` | `vms:read` | 获取单个 VM 槽位详情 |
 | `POST` | `/api/integration/v1/vms` | `vms:write` | 创建 VM 槽位（仅接受安全白名单参数，支持 `supplier` 归属标记） |
 | `PATCH` | `/api/integration/v1/vms/:id` | `vms:write` | 更新 VM 槽位元数据/调度状态 |

@@ -710,6 +710,56 @@ mod tests {
     use crate::handlers::slots::detail::{DetailFacts, build_vm_detail};
 
     #[test]
+    fn display_slot_numbers_keep_legacy_codes_and_tenant_boundaries() {
+        let inputs = ListInputs::default();
+        let records = [
+            json!({"id":"vm-70","platform":"anthropic","owner_user_id":"a","slot_code":"vm-a-19","slot_seq":19,"name":"custom"}),
+            json!({"id":"vm-19","platform":"anthropic","owner_user_id":"b","slot_code":"vm-a-07","slot_seq":7}),
+            json!({"id":"vm-01","platform":"openai","slot_code":"vm-c-11"}),
+            json!({"id":"vm-codex-01","platform":"openai","slot_code":"vm-c-12"}),
+        ];
+        let all = build_vm_list(&records, &inputs, PanelRole::Admin, None, 0.);
+        let items = all["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        for (vm, code) in items
+            .iter()
+            .zip(["vm-a-70", "vm-a-19", "vm-c-01", "vm-c-01"])
+        {
+            assert_eq!(vm["display_slot_code"], code);
+        }
+        let mine = build_vm_list(&records, &inputs, PanelRole::User, Some("a"), 0.);
+        assert_eq!(mine["data"]["items"].as_array().unwrap().len(), 1);
+        let detail = build_vm_detail(
+            "vm-70",
+            Some(&records[0]),
+            &[],
+            &inputs,
+            &DetailFacts::default(),
+            "admin",
+            None,
+            false,
+            0.,
+        )
+        .unwrap();
+        for vm in [&mine["data"]["items"][0], &detail["data"]["vm"]] {
+            assert_eq!(vm["id"], "vm-70");
+            assert_eq!(vm["name"], "custom");
+            assert_eq!(vm["slot_code"], "vm-a-19");
+            assert_eq!(vm["slot_seq"], 19);
+            assert_eq!(vm["display_slot_code"], "vm-a-70");
+            assert_eq!(vm["display_slot_seq"], 70);
+        }
+        for id in ["vm-t227b", "vm-00", "vm-2147483648", "vm-codex-01"] {
+            let v = json!({"id":id,"platform":"anthropic","slot_code":"vm-a-22","slot_seq":22});
+            let list = build_vm_list(&[v], &inputs, PanelRole::Admin, None, 0.);
+            let vm = &list["data"]["items"][0];
+            assert_eq!(vm["slot_code"], "vm-a-22");
+            assert!(vm["display_slot_code"].is_null());
+            assert!(vm["display_slot_seq"].is_null());
+        }
+    }
+
+    #[test]
     fn codex_warm_policy_shows_plan_target_and_tightest_limit() {
         let inputs = ListInputs {
             routing: json!({"codex":{"ws_limits":{"warm_target":30},"quota":{"max_sessions":5}}}),

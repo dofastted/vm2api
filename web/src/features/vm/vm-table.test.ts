@@ -13,6 +13,33 @@ function vm(over: Partial<Vm> = {}): Vm {
 }
 
 describe('filterVms fleet chips', () => {
+  it('同时列出原号和现号，默认按现号定位，旧接口仍按原号', () => {
+    const a = vm({
+      id: 'vm-70',
+      slot_seq: 19,
+      slot_code: 'vm-a-19',
+      display_slot_code: 'vm-a-70',
+      display_slot_seq: 70,
+    })
+    const b = vm({
+      id: 'vm-19',
+      slot_seq: 71,
+      slot_code: 'vm-a-71',
+      display_slot_code: 'vm-a-19',
+      display_slot_seq: 19,
+    })
+    const find = (items: Vm[]) =>
+      sortVms(filterVms(items, 'VM-A-19', 'all'), 'slot', 'asc').map(
+        (v) => v.id
+      )
+    expect(find([a, b])).toEqual(['vm-19', 'vm-70'])
+    expect(find([a])).toEqual(['vm-70'])
+    expect(find([b])).toEqual(['vm-19'])
+    expect(
+      find([vm({ id: 'vm-70', slot_seq: 19, slot_code: 'vm-a-19' })])
+    ).toEqual(['vm-70'])
+  })
+
   it('sorts total spend key by lifetime cost', () => {
     const high = vm({
       id: 'high',
@@ -122,7 +149,7 @@ describe('filterVms fleet chips', () => {
     ).toEqual(['off', 'bad', 'revoked'])
   })
 
-  it('automatically sinks restricted accounts to the bottom of available across sort keys and restores them on recovery', () => {
+  it('按编号或花费排序时不再把受限和暂停的槽排到后面', () => {
     const a1Restricted = vm({
       id: 'vm-1',
       slot_code: 'vm-a-01',
@@ -156,12 +183,12 @@ describe('filterVms fleet chips', () => {
       sortVms([a3Unavailable, a1Restricted, a2Healthy], 'slot', 'asc').map(
         (r) => r.id
       )
-    ).toEqual(['vm-2', 'vm-1', 'vm-3'])
+    ).toEqual(['vm-1', 'vm-2', 'vm-3'])
     expect(
       sortVms([a3Unavailable, a1Restricted, a2Healthy], 'today', 'desc').map(
         (r) => r.id
       )
-    ).toEqual(['vm-2', 'vm-1', 'vm-3'])
+    ).toEqual(['vm-3', 'vm-1', 'vm-2'])
     const a1Recovered = {
       ...a1Restricted,
       restricted: false,
@@ -193,7 +220,7 @@ describe('filterVms fleet chips', () => {
     ])
   })
 
-  it('sorts by subscription expiry and keeps slots without expiry or dead credentials at the bottom', () => {
+  it('sorts by subscription expiry and keeps slots without expiry at the bottom', () => {
     const soon = vm({
       id: 'soon',
       subscription_expires_at: '2026-12-05',
@@ -219,16 +246,16 @@ describe('filterVms fleet chips', () => {
     })
     const items = [unknown, later, dead, soon]
     expect(sortVms(items, 'expiry', 'asc').map((row) => row.id)).toEqual([
+      'dead',
       'soon',
       'later',
       'unknown',
-      'dead',
     ])
     expect(sortVms(items, 'expiry', 'desc').map((row) => row.id)).toEqual([
       'later',
       'soon',
-      'unknown',
       'dead',
+      'unknown',
     ])
   })
 

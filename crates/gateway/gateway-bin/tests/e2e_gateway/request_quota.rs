@@ -205,6 +205,327 @@ fn request(client: &reqwest::Client, url: &str, id: &str) -> reqwest::RequestBui
         }))
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn submission_uncertainty_stops_replay_and_refunds() {
+    use axum::{body::Body, http::Request, response::IntoResponse};
+    use futures_util::{StreamExt, stream};
+    use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier};
+    use gateway_store::{
+        ApiEndpointRecord, FleetSnapshotStore, RoutingSnapshot, StoreError, VmRuntimeRecord,
+    };
+    use gateway_upstream::{ApiDirectClient, CragUdsClient, FailoverRunner};
+    use serde_json::json;
+    use std::path::{Path, PathBuf};
+    use tower::ServiceExt;
+
+    struct Fleet(Arc<dyn FleetSnapshotStore>, PathBuf, bool);
+    impl CragLicenseVerifier for Fleet {
+        fn check_slot(&self, _: &Path, _: &VmRuntimeRecord, _: i64) -> CragLicenseVerdict {
+            CragLicenseVerdict::Allowed
+        }
+    }
+    impl FleetSnapshotStore for Fleet {
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            Arc::new(RoutingSnapshot {
+                raw: json!({"claude_code_only":false, "failover":{
+                    "first_byte_timeout_ms":250, "max_account_switches":1,"max_total_attempts":4
+                }}),
+                ..Default::default()
+            })
+        }
+        fn get_vm(&self, id: &str) -> Option<Arc<VmRuntimeRecord>> {
+            let missing = self.2 && id == "ep1";
+            Some(Arc::new(VmRuntimeRecord {
+                vm_id: id.into(),
+                node_key: format!("claude_vm:{id}").into(),
+                account_id: Some(format!("account-{id}").into()),
+                dataplane: "crag".into(),
+                status: "running".into(),
+                schedulable: true,
+                kernel_socket: Some(if missing {
+                    self.1.with_extension("missing")
+                } else {
+                    self.1.clone()
+                }),
+                worker_token_file: Some(self.1.with_extension("token")),
+                ..Default::default()
+            }))
+        }
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            ["ep1", "ep2"]
+                .into_iter()
+                .filter_map(|id| self.get_vm(id))
+                .collect()
+        }
+        fn get_api_endpoint(&self, id: &str) -> Option<Arc<ApiEndpointRecord>> {
+            self.0.get_api_endpoint(id)
+        }
+        fn read_token_cached(&self, _: &Path) -> Result<Arc<str>, StoreError> {
+            Ok(Arc::from("test"))
+        }
+    }
+
+    let mut failures = Vec::new();
+    for kind in ["api_endpoint", "claude_vm"] {
+        for (fault, streaming) in [
+            ("unsent", true),
+            ("timeout", true),
+            ("reset", true),
+            ("reset", false),
+            ("decoded", true),
+            ("decoded", false),
+            ("eof", true),
+        ] {
+            let Some(pg) = TestPg::open_own_database("submission").await else {
+                return;
+            };
+            let dir = TempDir::new("submission");
+            let socket = dir.path.join("up.sock");
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", tcp.local_addr().unwrap());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let cancels = Arc::new(AtomicUsize::new(0));
+            let seen = calls.clone();
+            let cancelled = cancels.clone();
+            let upstream = Router::new().fallback(post(move |uri: http::Uri, body: bytes::Bytes| {
+                assert!(!body.is_empty());
+                let cancel = uri.path().ends_with("/cancel");
+                if cancel {
+                    cancelled.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+                async move {
+                    if cancel {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    if fault == "unsent" {
+                        let body = json!({"type":"error","error":{"type":"invalid_request_error","message":"bad input"}});
+                        return (StatusCode::BAD_REQUEST, axum::Json(body)).into_response();
+                    }
+                    if fault == "timeout" {
+                        std::future::pending::<()>().await;
+                    }
+                    let sse = [(header::CONTENT_TYPE, "text/event-stream")];
+                    if fault == "eof" {
+                        return (sse, ": ping\n\n").into_response();
+                    }
+                    let ping = stream::once(async { Ok(bytes::Bytes::from_static(b": ping\n\n")) });
+                    let reset = stream::once(async {
+                        sleep(Duration::from_millis(15)).await;
+                        Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+                    });
+                    (sse, Body::from_stream(ping.chain(reset))).into_response()
+                }
+            }));
+            let up = if kind == "claude_vm" {
+                let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+                tokio::spawn(async move { axum::serve(uds, upstream).await.unwrap() })
+            } else {
+                tokio::spawn(async move { axum::serve(tcp, upstream).await.unwrap() })
+            };
+            let unsent = fault == "unsent";
+            seed_e2e_pg(
+                &pg.pool,
+                KEY,
+                if unsent { "http://127.0.0.1:0" } else { &url },
+            )
+            .await;
+            let db = pg.pool.get().await.unwrap();
+            db.execute(
+                "INSERT INTO api_endpoints(id,base_url) VALUES('ep2',$1)",
+                &[&url],
+            )
+            .await
+            .unwrap();
+            db.batch_execute("UPDATE api_keys SET quota_requests=1;
+                INSERT INTO api_endpoint_keys(id,endpoint_id,api_key) VALUES ('second','ep1','second'),('backup','ep2','backup')").await.unwrap();
+            let (_, mut wired, engine) =
+                wired_app(&dir.path, pg.url.clone(), pg.schema.clone()).await;
+            let members = ["ep1", "ep2"].map(|id| {
+                json!({
+                    "node_id":id,"node_type":kind,"node_key":format!("{kind}:{id}"),"enabled":true
+                })
+            });
+            let mut nodes = members.clone();
+            for (i, node) in nodes.iter_mut().enumerate() {
+                node["provider"] = json!("anthropic");
+                node["protocol"] = json!("anthropic");
+                node["weight_tier_mode"] = json!("manual");
+                node["weight_tier"] = json!(9 - i);
+            }
+            let topology = json!({"config_version":2, "nodes":nodes,
+                "pools":[{"id":"__virtual_claude__","members":members}]
+            });
+            assert!(
+                engine
+                    .sync_config(scheduler_proto::ConfigSyncRequest {
+                        config_version: 2,
+                        config_snapshot: serde_json::from_value(topology).unwrap(),
+                    })
+                    .applied
+            );
+            let dp = &mut wired.dataplane;
+            let fleet = Arc::new(Fleet(dp.fleet_store.clone(), socket, unsent));
+            dp.fleet_store = fleet.clone();
+            dp.failover = Arc::new(FailoverRunner::new(
+                engine.clone(),
+                dp.auth_store.clone(),
+                fleet.clone(),
+                dp.log_sink.clone(),
+                dp.pre_dispatch.clone(),
+                Arc::new(CragUdsClient::new(dir.path.clone(), fleet.clone(), fleet)),
+                Arc::new(ApiDirectClient::default()),
+            ));
+            let app = build_gateway_router(GatewayHttpState::new(
+                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+                Some(dp.clone()),
+            ));
+            let path = if fault == "decoded" {
+                "/v1/chat/completions"
+            } else {
+                "/v1/messages"
+            };
+            let payload = json!({"model":"claude-sonnet-4-6", "max_tokens":128000,
+                "stream":streaming, "messages":[{"role":"user","content":"hello"}]
+            });
+            let request = Request::post(path)
+                .header("x-api-key", KEY)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let resp = timeout(Duration::from_secs(8), app.oneshot(request))
+                .await
+                .unwrap()
+                .unwrap();
+            let status = resp.status().as_u16();
+            let veto = resp
+                .headers()
+                .get("x-should-retry")
+                .is_some_and(|v| v == "false");
+            let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+            let attempts = if unsent { 2 } else { 1 };
+            let expected_cancel = usize::from(kind == "claude_vm" && !unsent);
+            let ledger = timeout(Duration::from_secs(5), async {
+                loop {
+                    let row = db.query_one(
+                        "SELECT quota_requests_used, requests, (SELECT count(*) FROM request_quota_holds),
+                         (SELECT count(*) FROM usage_logs), (SELECT count(*) FROM request_attempts),
+                         quota_used FROM api_keys WHERE id='ak_e2e_1'", &[]
+                    ).await.unwrap();
+                    let counts: [i64; 5] = std::array::from_fn(|i| row.get(i));
+                    if counts[2] == 0 && counts[3] > 0 && counts[4] >= attempts
+                        && cancels.load(Ordering::SeqCst) >= expected_cancel {
+                        break (counts, row.get::<_, f64>(5));
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+            let hits = calls.load(Ordering::SeqCst);
+            let cancelled = cancels.load(Ordering::SeqCst);
+            let msg = format!(
+                "{kind} {fault} stream={streaming} hits={hits} cancel={cancelled} status={status} veto={veto} ledger={ledger:?}"
+            );
+            eprintln!("{msg}");
+            let expected = if unsent {
+                400
+            } else if fault == "timeout" {
+                504
+            } else {
+                502
+            };
+            if hits != 1
+                || status != expected
+                || (!unsent && !veto)
+                || ledger != ([0, 0, 0, 1, attempts], 0.0)
+                || cancelled != expected_cancel
+            {
+                failures.push(format!("{msg} {}", String::from_utf8_lossy(&body)));
+            }
+            wired.stop_background_jobs();
+            up.abort();
+            drop((wired, db));
+            pg.cleanup().await;
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test]
+async fn committed_stream_without_usage_refunds_on_timeout() {
+    let Some(pg) = TestPg::open_own_database("stream_no_usage").await else {
+        return;
+    };
+    let upstream = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                concat!(
+                    "event: message_start\n",
+                    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_zero\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n",
+                    "event: error\n",
+                    "data: {\"type\":\"error\",\"error\":{\"type\":\"timeout_error\",\"message\":\"Request timed out\"}}\n\n"
+                ),
+            )
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    seed_e2e_pg(
+        &pg.pool,
+        KEY,
+        &format!("http://{}", listener.local_addr().unwrap()),
+    )
+    .await;
+    let up = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute("UPDATE api_keys SET quota_requests=1 WHERE id='ak_e2e_1'")
+        .await
+        .unwrap();
+    let dir = TempDir::new("stream-no-usage");
+    let (mut child, url) = launch(&pg, &dir).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let resp = request(&client, &url, "timeout").send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("message_start") && body.contains("error"),
+        "{body}"
+    );
+    let ledger = timeout(Duration::from_secs(5), async {
+        loop {
+            let row = db.query_one(
+                "SELECT quota_requests_used, quota_used, (SELECT count(*) FROM request_quota_holds),
+                    (SELECT count(*) FROM usage_logs),
+                    (SELECT count(*) FROM usage_logs WHERE final_state='incomplete'
+                       AND error_code='stream_timeout' AND input_tokens=0 AND output_tokens=0)
+                 FROM api_keys WHERE id='ak_e2e_1'", &[],
+            ).await.unwrap();
+            let holds: i64 = row.get(2);
+            let logs: i64 = row.get(3);
+            if holds == 0 && logs > 0 {
+                break (
+                    row.get::<_, i64>(0),
+                    row.get::<_, f64>(1),
+                    holds,
+                    logs,
+                    row.get::<_, i64>(4),
+                );
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("settlement and audit log");
+    child.kill().await.unwrap();
+    up.abort();
+    drop(db);
+    pg.cleanup().await;
+    eprintln!("PG (used, cost, holds, logs, incomplete)={ledger:?}");
+    assert_eq!(ledger, (0, 0.0, 0, 1, 1));
+}
+
 #[tokio::test]
 async fn failed_admission_never_dispatches_and_unbilled_failure_releases() {
     let Some(pg) = TestPg::open_own_database("stream_refund").await else {

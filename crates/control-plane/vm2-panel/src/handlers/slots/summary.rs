@@ -1349,6 +1349,13 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
         },
     );
     let mut out = o.build();
+    if let Some((code, seq)) = vm2_slot::slot_code::display_slot_number(
+        &string_or_empty(vm.get("id")),
+        if is_codex { "openai" } else { "anthropic" },
+    ) {
+        out["display_slot_code"] = json!(code);
+        out["display_slot_seq"] = json!(seq);
+    }
     limits.project(&mut out, is_codex);
     if is_codex {
         let routing = routing.unwrap_or(&Value::Null);

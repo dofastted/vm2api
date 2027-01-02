@@ -913,12 +913,14 @@ fn prefix_cache_re_randomizes_thinking_signatures_on_every_inbound_request() {
         Arc::new(req)
     };
     let big_cache = std::sync::Mutex::new(gateway_proto::SanitizerPrefixCache::default());
+    let mut big_ctx = ctx.clone();
+    big_ctx.home_path_unify = true;
     let mut big_d2 = AttemptDraft::from_shared(make_big_req(false));
     let mut big_pending = run_sanitizer_with_prefix_cache(
         &big_cache,
         TargetChannel::CcNativeCrag,
         &mut big_d2,
-        &ctx,
+        &big_ctx,
         &cfg,
         &GeminiWafConfig::default(),
         "ak-big",
@@ -939,11 +941,12 @@ fn prefix_cache_re_randomizes_thinking_signatures_on_every_inbound_request() {
         "deferred signature replacement must keep unchanged >512KiB thinking turn as Passthrough"
     );
     let mut big_d3 = AttemptDraft::from_shared(make_big_req(true));
+    big_d3.home_path_seed = Some(Arc::new(big_d2.home_path_result.unwrap()));
     let _ = run_sanitizer_with_prefix_cache(
         &big_cache,
         TargetChannel::CcNativeCrag,
         &mut big_d3,
-        &ctx,
+        &big_ctx,
         &cfg,
         &GeminiWafConfig::default(),
         "ak-big",
@@ -955,6 +958,7 @@ fn prefix_cache_re_randomizes_thinking_signatures_on_every_inbound_request() {
         big_cache.lock().unwrap().stats().turns_reused >= 3,
         "prefix turns including >512KiB thinking turn must be reused on Turn 3"
     );
+    assert!(big_d3.preserve_thinking_signatures);
     let big_sig = big_d3
         .items()
         .iter()

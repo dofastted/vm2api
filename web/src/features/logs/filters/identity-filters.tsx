@@ -120,13 +120,17 @@ export function IdentityFilters({
     (key) => !filters.userId || key.userId === filters.userId
   )
   const vmOptions = (options?.vms ?? []).map((vm) => {
-    const code = vm.code?.trim()
+    const code = vm.displayCode?.trim() || vm.code?.trim()
+    const original = vm.code && vm.code !== code ? `原号 ${vm.code}` : ''
     const email = vm.email?.trim()
     const baseName = vm.name?.trim()
     const label = code
       ? email
         ? `${code} (${email})`
-        : baseName && baseName !== code
+        : baseName &&
+            baseName !== code &&
+            baseName !== vm.code &&
+            baseName !== vm.id
           ? `${code} · ${baseName}`
           : code
       : email
@@ -136,8 +140,12 @@ export function IdentityFilters({
         : baseName || vm.id
     return {
       id: vm.id,
-      name: label,
-      searchText: [code, email, baseName, vm.id].filter(Boolean).join(' '),
+      name: vm.displayCode
+        ? [label, original, vm.id].filter(Boolean).join(' · ')
+        : label,
+      searchText: [code, vm.code, email, baseName, vm.id]
+        .filter(Boolean)
+        .join(' '),
     }
   })
   const id = useId()

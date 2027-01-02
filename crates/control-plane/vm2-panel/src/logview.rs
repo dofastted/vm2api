@@ -202,6 +202,7 @@ pub struct Names {
     pub users: HashMap<String, String>,
     pub keys: HashMap<String, String>,
     pub vms: HashMap<String, String>,
+    pub vm_created: HashMap<String, i64>,
     pub accounts: HashMap<String, String>,
     pub slots: BTreeMap<String, SlotIdentity>,
 }
@@ -265,10 +266,6 @@ async fn load_entity_names(
             "SELECT id, name FROM api_keys WHERE id = ANY($1::text[])",
             &["name"],
         ),
-        "vms" => (
-            "SELECT id, name FROM vms WHERE id = ANY($1::text[])",
-            &["name"],
-        ),
         _ => (
             "SELECT id, email, name FROM accounts WHERE id = ANY($1::text[])",
             &["email", "name"],
@@ -292,6 +289,35 @@ async fn load_entity_names(
     Ok(map)
 }
 
+async fn load_vm_names(
+    store: &Store,
+    ids: &[String],
+) -> vm2_store::Result<(HashMap<String, String>, HashMap<String, i64>)> {
+    let mut names = HashMap::new();
+    let mut created = HashMap::new();
+    if !ids.is_empty() {
+        let c = store.db().heavy().await?;
+        let st = c
+            .prepare_cached("SELECT id, name, created_at FROM vms WHERE id = ANY($1::text[])")
+            .await?;
+        for row in c.query(&st, &[&ids]).await? {
+            let id: String = row.get("id");
+            if let Some(ms) = row
+                .get::<_, Option<&str>>("created_at")
+                .and_then(parse_date_ms)
+            {
+                created.insert(id.clone(), ms);
+            }
+            let name = row
+                .get::<_, Option<String>>("name")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| id.clone());
+            names.insert(id, name);
+        }
+    }
+    Ok((names, created))
+}
+
 pub async fn lookup_names(store: &Store, ids: &NameIds) -> vm2_store::Result<Names> {
     let mut slot_query: Vec<String> = ids.vm_ids.clone();
     slot_query.extend(
@@ -304,7 +330,7 @@ pub async fn lookup_names(store: &Store, ids: &NameIds) -> vm2_store::Result<Nam
     let (users, keys, vms, accounts, slots) = tokio::join!(
         load_entity_names(store, "users", &ids.user_ids),
         load_entity_names(store, "api_keys", &ids.key_ids),
-        load_entity_names(store, "vms", &ids.vm_ids),
+        load_vm_names(store, &ids.vm_ids),
         load_entity_names(store, "accounts", &ids.account_ids),
         async {
             if slot_ids.is_empty() {
@@ -318,10 +344,12 @@ pub async fn lookup_names(store: &Store, ids: &NameIds) -> vm2_store::Result<Nam
             }
         }
     );
+    let (vms, vm_created) = vms?;
     Ok(Names {
         users: users?,
         keys: keys?,
-        vms: vms?,
+        vms,
+        vm_created,
         accounts: accounts?,
         slots,
     })
@@ -358,6 +386,7 @@ pub fn lookup_slot<'a>(
 }
 
 pub struct SlotView {
+    pub display_vm_code: Value,
     pub vm_code: Value,
     pub vm_email: Value,
     pub vm_display_name: Value,
@@ -367,6 +396,43 @@ pub struct SlotView {
 
 fn nonempty(s: Option<&str>) -> Option<&str> {
     s.filter(|s| !s.is_empty())
+}
+
+pub fn resolve_log_slot_at(
+    vm_id: Option<&Value>,
+    account_id: Option<&Value>,
+    names: &Names,
+    at: Option<&Value>,
+) -> SlotView {
+    let id = vm_id.and_then(Value::as_str).unwrap_or_default();
+    let time = at.and_then(Value::as_str).and_then(parse_date_ms);
+    let dates = names.vm_created.get(id).zip(time);
+    if dates.is_some_and(|(start, t)| t < *start)
+        && !is_gemini_raw_id(id)
+        && !lookup_slot(&names.slots, Some(id), None).is_some_and(|s| s.provider == "gemini")
+    {
+        let account = account_id.filter(|v| truthy(v)).map(to_js_string);
+        let provider = account
+            .as_ref()
+            .filter(|key| key.as_str() != id)
+            .and_then(|key| names.accounts.get(key))
+            .filter(|name| !name.is_empty())
+            .cloned()
+            .or(account);
+        return SlotView {
+            vm_name: json!(id),
+            provider_name: json!(provider),
+            vm_code: Value::Null,
+            display_vm_code: Value::Null,
+            vm_email: Value::Null,
+            vm_display_name: Value::Null,
+        };
+    }
+    let mut view = resolve_log_slot_view(vm_id, account_id, names);
+    if dates.is_none() {
+        view.display_vm_code = Value::Null;
+    }
+    view
 }
 
 pub fn resolve_log_slot_view(
@@ -436,6 +502,10 @@ pub fn resolve_log_slot_view(
     };
     let s = |v: Option<String>| v.map(Value::String).unwrap_or(Value::Null);
     SlotView {
+        display_vm_code: s(slot
+            .filter(|i| i.active && Some(&i.raw_id) == vm_s.as_ref())
+            .and_then(|i| vm2_slot::slot_code::display_slot_number(&i.raw_id, &i.provider))
+            .map(|(code, _)| code)),
         vm_code: s(vm_code),
         vm_email: s(vm_email),
         vm_display_name: s(vm_display_name),
@@ -928,7 +998,12 @@ pub fn attempt_within_row(attempt: &Value, row: &Value) -> bool {
 
 pub fn to_provider_chain_item(r: &Value, names: &Names) -> Value {
     let error_details = parse_error_details(r.get("error_details_json"));
-    let sv = resolve_log_slot_view(r.get("vm_id"), r.get("account_id"), names);
+    let sv = resolve_log_slot_at(
+        r.get("vm_id"),
+        r.get("account_id"),
+        names,
+        r.get("started_at"),
+    );
     let upstream_type = match r.get("upstream_type") {
         Some(v) if !v.is_null() => v.clone(),
         _ => error_details
@@ -941,6 +1016,7 @@ pub fn to_provider_chain_item(r: &Value, names: &Names) -> Value {
         "vmId": or_null(r, "vm_id"),
         "vmName": sv.vm_name,
         "vmCode": sv.vm_code,
+        "displayVmCode": sv.display_vm_code,
         "vmEmail": sv.vm_email,
         "vmDisplayName": sv.vm_display_name,
         "accountId": or_null(r, "account_id"),
@@ -1124,7 +1200,12 @@ pub fn to_usage_log_row(
     let actual_input = billed.max(from_live).max(from_attempt);
     let blocked = blocked_by(row);
     let error_details = parse_error_details(row.get("error_details"));
-    let sv = resolve_log_slot_view(row.get("vm_id"), Some(&account_id), names);
+    let sv = resolve_log_slot_at(
+        row.get("vm_id"),
+        Some(&account_id),
+        names,
+        row.get("created_at"),
+    );
     let name_of = |k: &str, map: &HashMap<String, String>| -> Value {
         match row.get(k) {
             Some(v) if truthy(v) => map
@@ -1177,6 +1258,7 @@ pub fn to_usage_log_row(
     o.insert("vmId".into(), or_null(row, "vm_id"));
     o.insert("vmName".into(), sv.vm_name);
     o.insert("vmCode".into(), sv.vm_code);
+    o.insert("displayVmCode".into(), sv.display_vm_code);
     o.insert("vmEmail".into(), sv.vm_email);
     o.insert("vmDisplayName".into(), sv.vm_display_name);
     o.insert("model".into(), or_null(row, "model"));
@@ -1398,6 +1480,65 @@ pub fn page_name_ids(rows: &[Value], attempts: &[Value]) -> NameIds {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_slot_log_preserves_recorded_code_and_skips_unknown_generations() {
+        let mut names = Names::default();
+        names.slots.insert(
+            "vm-70".into(),
+            SlotIdentity {
+                slot_id: "vm-70".into(),
+                raw_id: "vm-70".into(),
+                provider: "anthropic".into(),
+                slot_seq: 19,
+                slot_code: "vm-a-19".into(),
+                active: true,
+                email: None,
+                display_name: None,
+                created_at: "2026-12-21T00:00:00Z".into(),
+                updated_at: "2026-12-21T00:00:00Z".into(),
+            },
+        );
+        let options =
+            crate::handlers::usage_logs::build_vm_filter_options(&["vm-70".into()], &names);
+        assert_eq!(options[0]["code"], "vm-a-19");
+        assert_eq!(options[0]["displayCode"], "vm-a-70");
+        let old = to_provider_chain_item(
+            &json!({"vm_id":"vm-70","started_at":"2026-12-20T00:00:00Z"}),
+            &names,
+        );
+        assert!(old["displayVmCode"].is_null());
+        assert_eq!(old["vmId"], "vm-70");
+        assert_eq!(old["vmCode"], "vm-a-19");
+        names.vm_created.insert(
+            "vm-70".into(),
+            parse_date_ms("2026-12-23T00:00:00Z").unwrap(),
+        );
+        names.vms.insert("vm-70".into(), "new tenant".into());
+        names.accounts.insert("vm-70".into(), "new account".into());
+        names
+            .accounts
+            .insert("other".into(), "separate account".into());
+        let before = to_provider_chain_item(
+            &json!({"vm_id":"vm-70","account_id":"vm-70","started_at":"2026-12-22T00:00:00Z"}),
+            &names,
+        );
+        assert!(before["vmCode"].is_null());
+        assert_eq!(before["vmName"], "vm-70");
+        assert_eq!(before["providerName"], "vm-70");
+        let independent = to_provider_chain_item(
+            &json!({"vm_id":"vm-70","account_id":"other","started_at":"2026-12-22T00:00:00Z"}),
+            &names,
+        );
+        assert_eq!(independent["providerName"], "separate account");
+        assert_eq!(independent["vmName"], "vm-70");
+        let after = to_provider_chain_item(
+            &json!({"vm_id":"vm-70","started_at":"2026-12-24T00:00:00Z"}),
+            &names,
+        );
+        assert_eq!(after["vmCode"], "vm-a-19");
+        assert_eq!(after["displayVmCode"], "vm-a-70");
+    }
 
     #[test]
     fn to_usage_log_row_projects_codex_degradation_and_special_setting() {

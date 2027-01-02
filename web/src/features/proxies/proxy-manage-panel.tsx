@@ -15,8 +15,8 @@ import {
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import type { GeminiSeats } from '../import/gemini-operations'
-import { proxyBoundIds, proxyIsLocal } from './proxy-sort'
+import { type GeminiSeats, geminiSeatsOf } from '../import/gemini-operations'
+import { vmUsedSeats, proxyIsLocal } from './proxy-sort'
 import { useRefreshProxies } from './queries'
 
 const BIND_LIMITS = [1, 2, 3, 4, 5, 8, 10, 16, 20, 32]
@@ -120,13 +120,20 @@ export function ProxyManagePanel({
     [proxies]
   )
   const blocked = outlets.filter((p) => p.dns_disable_svcb_https === true)
-  const blockedBound = blocked.filter((p) => proxyBoundIds(p).length).length
+  const blockedBound = blocked.some((p) => vmUsedSeats(p) !== 0)
   const allBlocked = outlets.length > 0 && blocked.length === outlets.length
   const [bulkTarget, setBulkTarget] = useState<boolean | null>(null)
 
-  const peak = (p: VmProxySnap) =>
-    Math.max(proxyBoundIds(p).length, gemini?.use.get(p.id || '')?.length ?? 0)
-  const maxUsed = proxies.reduce((n, p) => Math.max(n, peak(p)), 0)
+  const usage = proxies.map((p) => {
+    const shared = vmUsedSeats(p)
+    const google = proxyIsLocal(p) ? undefined : geminiSeatsOf(p, gemini)?.used
+    const known = [shared, google].filter((n) => n != null)
+    return {
+      peak: Math.max(0, ...known),
+      unknown: shared === null || (gemini !== undefined && google === null),
+    }
+  })
+  const maxUsed = usage.reduce((n, p) => Math.max(n, p.peak), 0)
 
   const save = useMutation({
     mutationFn: () => {
@@ -172,7 +179,7 @@ export function ProxyManagePanel({
   const customShown =
     customOpen ??
     !DNS_CHOICES.some((choice) => choice.value === draft.dns_primary)
-  const over = proxies.filter((p) => peak(p) > draft.bind_limit)
+  const over = usage.filter((p) => p.peak > draft.bind_limit)
   const dnsInvalid = customShown && !/^https:\/\/.+/.test(draft.dns_primary)
   const showDnsError = dnsInvalid && dnsTouched
 
@@ -213,6 +220,8 @@ export function ProxyManagePanel({
             className='mt-2 grid-cols-5'
           />
           <p className='mt-1.5 text-[11px] text-muted-foreground'>
+            {usage.some((p) => p.unknown) &&
+              '部分代理名额未知，以下只统计已知占用。'}
             {over.length
               ? `有 ${over.length} 条代理的占用超过 ${draft.bind_limit}，保留原绑定，已满的那份不能再新增。`
               : maxUsed
@@ -443,7 +452,7 @@ export function ProxyManagePanel({
         }}
       >
         {blockedBound ||
-        (bulkTarget && outlets.some((p) => proxyBoundIds(p).length)) ? (
+        (bulkTarget && outlets.some((p) => vmUsedSeats(p) !== 0)) ? (
           <p className='text-xs text-[color:var(--status-caution)]'>
             带着机器的代理会重启出口，期间它们的网络会断一下。
           </p>

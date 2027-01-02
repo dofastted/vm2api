@@ -1211,6 +1211,10 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
                     }
                     let it = Some(item);
                     if in_set(it, "type", TOOL_TYPES)
+                        || crate::js::is(it, "role", "tool")
+                        || item.get_str("type").is_some_and(|ty| {
+                            vm2_jscompat::string::lossy(ty).ends_with("_call_output")
+                        })
                         || in_set(
                             it,
                             "type",

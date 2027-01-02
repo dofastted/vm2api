@@ -1837,6 +1837,9 @@ fn ensure_slot_code(
     let args = vm2_slot::slot_code::EnsureSlot {
         raw_id: Some(vm_id.to_owned()),
         provider: provider.to_owned(),
+        preferred_seq: vm2_slot::slot_code::display_slot_number(vm_id, provider)
+            .filter(|(_, seq)| *seq < i32::MAX)
+            .map(|(_, seq)| f64::from(seq)),
         email: email.map(str::to_owned),
         display_name: display_name.map(str::to_owned),
         created_at: created_at.map(str::to_owned),
@@ -5891,6 +5894,133 @@ mod slot_release_tests {
 
     fn pg_down(_: &str) -> Result<(), String> {
         Err("pg connection refused".into())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pg_display_slot_concurrent_create_collision_and_reuse() {
+        let Some(base) = gateway_store::test_pg_url() else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let schema = format!("slot_number_{}", uuid::Uuid::new_v4().simple());
+        let sep = if base.contains('?') { '&' } else { '?' };
+        let url = format!("{base}{sep}options=-csearch_path%3D{schema}");
+        let pool = gateway_store::build_pg_pool(&url, 4).unwrap();
+        let c = pool.get().await.unwrap();
+        c.batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .unwrap();
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(url),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig::from_env(),
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let create = |id: &'static str| {
+            let store = store.clone();
+            tokio::task::spawn_blocking(move || {
+                super::ensure_slot_code(
+                    &store,
+                    id,
+                    "openai",
+                    None,
+                    None,
+                    Some("2026-12-21T00:00:00Z"),
+                )
+                .unwrap()
+            })
+        };
+        let (a, b, other) = tokio::join!(create("vm-01"), create("vm-codex-01"), create("vm-70"));
+        let (a, b, other) = (a.unwrap(), b.unwrap(), other.unwrap());
+        assert_ne!(a.slot_code, b.slot_code);
+        assert!(a.slot_code == "vm-c-01" || b.slot_code == "vm-c-01");
+        assert_eq!(other.slot_code, "vm-c-70");
+        c.batch_execute("UPDATE slot_identities SET active=0, email='previous@example.invalid', display_name='previous' WHERE slot_id='vm-70'").await.unwrap();
+        let reused = create("vm-70").await.unwrap();
+        assert_eq!(reused.slot_code, other.slot_code);
+        assert_eq!((reused.email, reused.display_name), (None, None));
+        assert_eq!(
+            store
+                .slot_identities()
+                .list(None, false)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        use crate::cp_wire::panelwb::{lifecycle_rows, with_name_search};
+        use serde_json::json;
+        use vm2_store::repos::credential_lifecycles::LifecycleScope;
+        c.batch_execute("INSERT INTO slot_identities(slot_id,raw_id,provider,slot_code,slot_seq,created_at,updated_at) VALUES
+          ('vm-19','vm-19','anthropic','vm-a-07',7,'2026-12-20','2026-12-20');
+          UPDATE slot_identities SET provider='anthropic',slot_code='vm-a-19',slot_seq=19 WHERE slot_id='vm-70';
+          INSERT INTO vms (id,vm_json,created_at,owner_user_id) VALUES ('vm-19','{}','2026-12-21T00:00:00Z','b'),('vm-70','{}','2026-12-21T00:00:00Z','a');
+          INSERT INTO usage_logs(id,request_id,created_at,vm_id,user_id) VALUES ('u','r','2026-12-22T12:00:00Z','vm-70','a'),('old','r2','2026-12-20T12:00:00Z','vm-19','a');
+          INSERT INTO credential_lifecycles(lifecycle_id,credential_key,provider,slot_id,slot_code,loaded_at,created_at,updated_at,owner_user_id,status) VALUES
+          ('one','k1','anthropic','vm-70','vm-a-19','2026-12-22','2026-12-22','2026-12-22','a','active'),
+          ('two','k2','anthropic','vm-19','vm-a-07','2026-12-22','2026-12-22','2026-12-22','b','active'),
+          ('previous','k3','anthropic','vm-19','vm-a-07','2026-12-19','2026-12-19','2026-12-20','b','deleted');
+          INSERT INTO credential_lifecycle_events(event_id,lifecycle_id,provider,slot_id,slot_code,event_type,created_at,owner_user_id)
+          SELECT lifecycle_id,lifecycle_id,provider,slot_id,slot_code,'loaded',loaded_at,owner_user_id FROM credential_lifecycles").await.unwrap();
+        let f = with_name_search(&store, &json!({"q":"vm-a-19"})).await;
+        let repo = store.credential_lifecycles();
+        let admin = LifecycleScope::Operator(None);
+        assert_eq!(repo.list(&f, &admin).await.unwrap().1, 2);
+        for (owner, id, code) in [("a", "vm-70", "vm-a-70"), ("b", "vm-19", "vm-a-19")] {
+            let scope = LifecycleScope::Tenant {
+                owner: owner.into(),
+                vm_ids: vec![id.into()],
+                gemini_env_ids: vec![],
+            };
+            let (rows, n) = repo.list(&f, &scope).await.unwrap();
+            assert_eq!(n, 1);
+            assert_eq!(rows[0].slot_id, id);
+            let (events, n, _) = repo.query_events(&f, &scope).await.unwrap();
+            assert_eq!(n, 1);
+            let view = lifecycle_rows(&store, vec![json!(events[0])], false).await;
+            assert_eq!(view[0]["display_slot_code"], code);
+            let view = lifecycle_rows(&store, vec![json!(rows[0])], true).await;
+            assert_eq!(view[0]["display_slot_code"], code);
+        }
+        let deps = vm2_panel::usage::UsageDeps::new(store.clone());
+        let opts = vm2_panel::handlers::usage_logs::filter_options_data(&deps, Some("a"))
+            .await
+            .unwrap();
+        assert_eq!(opts["vms"].as_array().unwrap().len(), 1);
+        assert_eq!(opts["vms"][0]["displayCode"], "vm-a-70");
+        let now = vm2_store::jscompat_local::parse_date_ms("2026-12-23T00:00:00Z").unwrap();
+        use vm2_panel::handlers::statistics::{leaderboard_data, statistics_data};
+        let stats = statistics_data(&deps, "7days", "vm", "UTC", None, now)
+            .await
+            .unwrap();
+        let leaders = leaderboard_data(&deps, "7days", "vm", 100, "UTC", None, now)
+            .await
+            .unwrap();
+        for list in [&stats["series"], &leaders["entries"]] {
+            let list = list.as_array().unwrap();
+            let current = list.iter().find(|r| r["id"] == "vm-70").unwrap();
+            assert_eq!(current["name"], "vm-a-70");
+            assert_eq!(current["vm_code"], "vm-a-19");
+            let old = list.iter().find(|r| r["id"] == "vm-19").unwrap();
+            assert_eq!(old["name"], "vm-19");
+            assert!(old["vm_code"].is_null());
+        }
+        c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
     }
 
     #[test]

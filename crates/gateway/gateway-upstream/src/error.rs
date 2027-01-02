@@ -52,6 +52,21 @@ impl GatewayError {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum SubmissionState {
+    #[default]
+    NotSent,
+    HttpInFlight,
+    CragSubmitted,
+    Rejected,
+}
+
+impl SubmissionState {
+    pub(crate) fn in_flight(self) -> bool {
+        matches!(self, Self::HttpInFlight | Self::CragSubmitted)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpstreamTransportKind {
     Connect,

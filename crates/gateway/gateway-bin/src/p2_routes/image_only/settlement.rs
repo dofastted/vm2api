@@ -303,6 +303,11 @@ impl Settlement {
         let Some(tx) = self.terminal.take() else {
             return;
         };
+        // A request is dropped when its client leaves, or with a 504 at its deadline.
+        let late = self.dropped.unwrap_or_else(Instant::now) >= self.deadline;
+        if self.outcome == "cancelled" && late && self.dropped.is_some() {
+            self.outcome = "failed";
+        }
         let cancelled = self.outcome == "cancelled";
         let mut amount = ImageAmount::default();
         // A fixed price is owed for every confirmed image, even if the stream
@@ -318,11 +323,6 @@ impl Settlement {
             } else {
                 self.outcome = "usage_incomplete";
             }
-        }
-        // A request is dropped when its client leaves, or with a 504 at its deadline.
-        let late = self.dropped.unwrap_or_else(Instant::now) >= self.deadline;
-        if self.outcome == "cancelled" && late && self.dropped.is_some() {
-            self.outcome = "failed";
         }
         let row = &mut self.row;
         let known = self.outcome != "usage_incomplete";
@@ -385,6 +385,52 @@ mod tests {
     use axum::serve::Listener;
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn actual_image_drop_distinguishes_client_cancel_from_deadline() {
+        let catalog = gateway_upstream::PriceCatalog::new();
+        let model = gateway_ir::resolve_image_model("gpt-image-2.6-flare").unwrap();
+        let key = ApiKeyAuthRecord {
+            image_billing: Some(serde_json::from_value(json!({"mode":"actual"})).unwrap()),
+            rate_multiplier: 1.0,
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(1);
+        for (dropped, state, cost) in [(started, "cancelled", 0.00305), (deadline, "failed", 0.0)] {
+            let (tx, mut rx) = oneshot::channel();
+            drop(Settlement {
+                quote: catalog.image_quote(&key, model, 1, 0).unwrap(),
+                row: UsageLogRow {
+                    stream: Some(1),
+                    image_billing_snapshot: Some(json!({})),
+                    ..Default::default()
+                },
+                usage: Some(ImageTokens {
+                    input: 10,
+                    image_input: Some(0),
+                    output: 100,
+                    image_output: 100,
+                    cached_image: Some(0),
+                    ..Default::default()
+                }),
+                reserved: None,
+                terminal: Some(tx),
+                outcome: "cancelled",
+                started,
+                deadline,
+                dropped: Some(dropped),
+            });
+            let row = rx.try_recv().unwrap();
+            let snapshot = row.image_billing_snapshot.unwrap();
+            eprintln!("{snapshot}");
+            assert_eq!(row.final_state.as_deref(), Some(state));
+            assert_eq!(snapshot["delivered_images"], 0);
+            assert_eq!(snapshot["charged_requests"], 0);
+            assert_eq!(row.actual_cost, Some(cost));
+            assert_eq!(row.total_cost, Some(cost));
+        }
+    }
 
     #[tokio::test]
     async fn deadline_charges_only_complete_images_even_with_a_pending_receipt() {

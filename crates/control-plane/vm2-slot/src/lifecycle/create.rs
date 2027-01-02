@@ -1133,16 +1133,21 @@ impl BodyFactory<'_> {
         }
         let display = explicit_name.then(|| label.clone());
         let create_provider = if codex_create { "openai" } else { "anthropic" };
-        if let Some((code, seq)) =
+        let identity =
             self.env
-                .ensure_slot_for_provider(id, create_provider, display.as_deref(), &now_iso)
-        {
+                .ensure_slot_for_provider(id, create_provider, display.as_deref(), &now_iso);
+        if let Some((code, seq)) = &identity {
             vm.set("slot_code", code.as_str());
-            vm.set("slot_seq", seq);
-            if codex_create && !explicit_name {
-                vm.set("name", code.as_str());
-                self.env.sync_slot_display_name(id, create_provider, &code);
-            }
+            vm.set("slot_seq", *seq);
+        }
+        if codex_create
+            && !explicit_name
+            && let Some(name) = crate::slot_code::display_slot_number(id, create_provider)
+                .map(|(code, _)| code)
+                .or_else(|| identity.map(|(code, _)| code))
+        {
+            vm.set("name", name.as_str());
+            self.env.sync_slot_display_name(id, create_provider, &name);
         }
         let require_proxy = body.get("require_proxy") == Some(&JsValue::Bool(true));
         let want_proxy = body.get("auto_allocate_proxy") == Some(&JsValue::Bool(true))
@@ -2488,7 +2493,13 @@ pub(crate) mod codex_lifecycle_tests {
             defaults: CreateDefaults::default(),
         };
         let done = lc
-            .create(CreateSpec::default(), &f)
+            .create(
+                CreateSpec {
+                    requested_id: Some("vm-70".into()),
+                    ..Default::default()
+                },
+                &f,
+            )
             .await
             .expect("create codex slot");
         let vm = done.vm.expect("vm record");
@@ -2507,7 +2518,8 @@ pub(crate) mod codex_lifecycle_tests {
             vm.get("slot_code").and_then(JsValue::as_str),
             Some("vm-c-01")
         );
-        assert_eq!(vm.get("name").and_then(JsValue::as_str), Some("vm-c-01"));
+        assert_eq!(id, "vm-70");
+        assert_eq!(vm.get("name").and_then(JsValue::as_str), Some("vm-c-70"));
         assert_eq!(vm.get("status").and_then(JsValue::as_str), Some("running"));
         assert!(vm.get("claude").is_none());
         assert!(vm.get("machine").is_none());

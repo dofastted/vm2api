@@ -345,6 +345,69 @@ async fn long_request_checks_only_the_prefix_even_with_a_full_tail_fallback() {
     }
 }
 
+#[tokio::test]
+async fn responses_review_keeps_user_text_separate_across_prefix_limit() {
+    use gateway_proto::wire::{InboundParser, openai_responses::OpenAiResponsesWireParser};
+    use serde_json::json;
+
+    let gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(
+        RefusalPolicySnapshot::default(),
+    )));
+    let key = base_api_key();
+    let ask = "Summarize the build results";
+    let mut input = base_input(&key, ask);
+    input.protocol = "openai.responses".into();
+    input.model = "gpt-5.4".into();
+    input.account = landed_on("openai");
+    for large in [false, true] {
+        let body = json!({"model":"gpt-5.4","input":[
+            {"role":"user","content":[{"type":"input_text","text":ask}]},
+            {"type":"reasoning","content":[{"type":"text","text":"lab_policy_marker"}]},
+            {"type":"compaction","content":"lab_policy_marker"},
+            {"role":"tool","tool_call_id":"one","content":"lab_policy_marker"},
+            {"type":"custom_tool_call","call_id":"two","name":"build","input":"project"},
+            {"type":"custom_tool_call_output","call_id":"two","output":
+                format!("lab_policy_marker {}", "x".repeat(if large {review_prefix::LIMIT} else {1}))}
+        ]});
+        let raw = serde_json::to_vec(&body).unwrap();
+        let flat = OpenAiResponsesWireParser
+            .parse(&raw, &http::HeaderMap::new())
+            .unwrap();
+        let ctx = PreDispatchBodyContext {
+            inbound_json: Some(&body),
+            raw_body: Some(&raw),
+            method: "POST",
+            path: "/v1/responses",
+            official_client: false,
+            zero_inject: false,
+            panel_diagnostics: false,
+            routing_raw: None,
+            normalized_flat: Some(&flat),
+        };
+        assert_eq!(
+            gate.evaluate_with_context(&input, Some(&ctx))
+                .await
+                .unwrap(),
+            PreDispatchDecision::Allow
+        );
+        let prefix = review_prefix::limited(&body);
+        assert_eq!(prefix.is_some(), large);
+        let inbound = prefix.as_ref().unwrap_or(&body);
+        assert!(trailing_user_turn_is_tool_output_or_low_signal(inbound));
+        let view = crate::build_review_body_for_protocol(
+            &input.protocol,
+            &input.model,
+            Some(inbound),
+            prefix.is_none().then_some(&flat),
+            "",
+        );
+        let doc = vm2_review::document::jev_user_only_document(Some(&view), Some(&view));
+        let text = vm2_jscompat::string::lossy(&doc);
+        assert!(text.contains(ask), "large={large}");
+        assert!(!text.contains("lab_policy_marker"), "large={large}");
+    }
+}
+
 fn oversized_prefix_bodies(ask: &str) -> Vec<serde_json::Value> {
     let system = "s".repeat(review_prefix::LIMIT - 1_000);
     let tools = serde_json::json!([{"name":"Bash","description":"d".repeat(2_000)}]);

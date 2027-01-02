@@ -8,6 +8,7 @@ import {
   type KeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
+  type RefObject,
 } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import { ArrowDown, ArrowUp, ExternalLink, RotateCcw } from 'lucide-react'
@@ -26,19 +27,16 @@ import {
   slotCodeOf,
   slotCustomName,
   slotDisplayTitle,
-  slotListName,
   slotListTip,
   slotProviderOrder,
   slotRawEmail,
   slotSeqOf,
 } from '@/lib/vm-kind'
 import {
-  availabilityStateOf,
   requestLimit,
   requestLimitNote,
   seatTitle,
   slotNodeLabel,
-  vmCredDead,
   vmManuallyOff,
   vmRequestingCount,
   vmSessionOccupancy,
@@ -84,6 +82,7 @@ import {
 import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { degradationReason } from './openai-degradation-tooltip'
 import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
+import { SlotListLabel } from './slot-number'
 import { SubscriptionExpiryBadge } from './subscription-expiry-badge'
 import { PlatformMark, SlotCodeBadge } from './vm-account-identity'
 import { VmActionMenu } from './vm-action-menu'
@@ -115,6 +114,7 @@ import {
 import { VmRentedMark } from './vm-owner-line'
 import { useVmPerms } from './vm-perms'
 import { VM_STATES, vmListState, vmWindows } from './vm-rack-model'
+import { sortVms, useVmOrder, type VmOrder } from './vm-table'
 import {
   buildVmTableGridTemplate,
   colLabel,
@@ -188,12 +188,11 @@ const leftOf = (key: string) => (r: RowData) =>
     ? null
     : (r.windows.find((w) => w.key === key)?.left ?? null)
 
-/** 能排序的列。没有读数返回 null，排在同状态的最后。 */
 const SORT_VALUE = {
   /** 先分厂牌再按序号，和「编号顺序」一致。 */
   code: (r: RowData) => {
     const seq = slotSeqOf(r.vm)
-    return seq == null ? null : slotProviderOrder(r.vm) * 1e9 + seq
+    return seq == null ? null : slotProviderOrder(r.vm) * 2 ** 31 + seq
   },
   name: (r: RowData) => slotDisplayTitle(r.vm).toLowerCase(),
   health: (r: RowData) => r.health,
@@ -266,30 +265,17 @@ export function nextColSort(
   )
 }
 
-/**
- * 可用在前、受限沉底、不可用最后（凭证失效的再往后）；排序只在同状态内生效。
- * 按编号排是为了按号找槽，要整张表连号，不分状态。
- */
-function stateRank(vm: Vm): number {
-  if (availabilityStateOf(vm) !== 'unavailable')
-    return vmListState(vm) === 'restricted' ? 1 : 0
-  return vmCredDead(vm) ? 3 : 2
-}
-
 function sortRows(rows: RowData[], sort: readonly VmTableSort[]): RowData[] {
   const by = sort.flatMap(({ key, dir }) =>
     isSortKey(key) ? [{ read: SORT_VALUE[key], dir }] : []
   )
   if (!by.length) return rows
-  const byCode = sort[0].key === 'code'
   return rows
     .map((r) => ({
       r,
-      rank: byCode ? 0 : stateRank(r.vm),
       v: by.map((s) => s.read(r)),
     }))
     .sort((a, b) => {
-      if (a.rank !== b.rank) return a.rank - b.rank
       for (const [n, { dir }] of by.entries()) {
         const x = a.v[n]
         const y = b.v[n]
@@ -411,7 +397,7 @@ function IdentityCell({
           title={slotListTip(vm)}
           onClick={() => onOpen(vm)}
         >
-          {slotListName(vm)}
+          <SlotListLabel vm={vm} />
         </button>
         <div className='sub'>
           <TierBadge vm={vm} />
@@ -1222,6 +1208,9 @@ const VmTableRow = memo(function VmTableRow({
 /** 详细运维的表格。排序和列布局由页面持有，工具栏上才能一起显示和清除。 */
 export function VmTable({
   vms,
+  allVms = vms,
+  sortRevision = 0,
+  savedOrder,
   scope = 'all',
   columns,
   sort,
@@ -1236,6 +1225,9 @@ export function VmTable({
   initialScroll = 0,
 }: {
   vms: Vm[]
+  allVms?: Vm[]
+  sortRevision?: number | null
+  savedOrder?: RefObject<VmOrder | null>
   /** 当前平台，决定平台专属列的表头。 */
   scope?: string
   columns: TableColumns
@@ -1271,14 +1263,33 @@ export function VmTable({
   const stopResize = useRef<(() => void) | null>(null)
   useEffect(() => () => stopResize.current?.(), [])
 
-  const rows = useMemo(
-    () =>
-      sortRows(
-        vms.map((vm) => rowData(vm, now)),
-        sort.filter(({ key }) => colAllowed(key, readOnly))
-      ),
-    [vms, sort, now, readOnly]
+  const active = sort.filter(
+    ({ key }) => colAllowed(key, readOnly) && isSortKey(key)
   )
+  const byCode = active.length === 1 && active[0].key === 'code'
+  const ordered = useVmOrder(
+    allVms,
+    active.length && sortRevision != null && !byCode
+      ? JSON.stringify([active, sortRevision])
+      : null,
+    () => {
+      if (!active.length) return allVms
+      if (byCode)
+        return sortVms(allVms, 'slot', active[0].dir === 1 ? 'asc' : 'desc')
+      return sortRows(
+        allVms.map((vm) => rowData(vm, now)),
+        active
+      ).map((r) => r.vm)
+    },
+    savedOrder
+  )
+  const rows = useMemo(() => {
+    if (ordered === allVms) return vms.map((vm) => rowData(vm, now))
+    const visible = new Set(vms.map((vm) => vm.id))
+    return ordered
+      .filter((vm) => visible.has(vm.id))
+      .map((vm) => rowData(vm, now))
+  }, [ordered, allVms, vms, now])
   const pages = Math.max(1, Math.ceil(rows.length / VM_TABLE_PAGE_SIZE))
   const current = Math.min(page, pages)
   const start = (current - 1) * VM_TABLE_PAGE_SIZE
