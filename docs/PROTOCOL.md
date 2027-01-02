@@ -215,7 +215,9 @@ CRAG 声明 `provider_managed_tools_v1` 且支持对应工具时使用独立的 
 
 `routing.failover.signature_repair`（`vendors.anthropic.scheduler.signature_repair`，设置 → Anthropic → 会话 → 签名报错时自动修复）是独立的错误恢复开关，默认开启（`true`）。开启后，当本次请求保留了思考签名（正常入站保留或切槽保留）且上游返回 `400 Invalid signature in thinking` 时，在同一槽位强制剥离全部历史签名重试一次，最终结果取决于重试。已全量剥离的请求不会重复修复。`cli-node` 自身行为不受该面板开关改变。
 
-`routing.compatibility.thinking_display` 默认 `summarized`（设置 → Anthropic → 接入 → 隐藏的思考过程；缺省即开，显式 `passthrough` 关闭）。只改已经打开的 thinking（`adaptive` / `enabled`）：`omitted`、`updates`，以及 Opus 4.7+、5 系列、Haiku 5.5、Fable、Mythos 上没写 display 的请求，出站改成 `summarized`。其它值、`disabled`、没开 thinking 不动。改写在 beta 计算之前，所以被改掉的 `updates` 不再带 `thinking-display-updates-2026-08-18`。`passthrough` 时 `updates` 仍只在出站 beta 声明该 token 时保留，否则降成 `omitted`。分类器请求不经过这条出站改写。
+`routing.compatibility.thinking_display` 默认 `summarized`（设置 → Anthropic → 接入 → 隐藏的思考过程）。发往 CRAG 时，调用方指定的 `thinking.display` 原样保留，包括 `summarized`、`omitted` 和 `updates`。Responses 的 `reasoning.summary` 为 `auto`、`concise` 或 `detailed` 时使用 `summarized`，仅传摘要也开启思考。Gemini 的 `includeThoughts` 为 `true` 时使用 `summarized`，为 `false` 时使用 `omitted`，与档位或预算同时传入时也生效。
+
+未指定展示方式时（包括仅传 `reasoning_effort`、摘要为 `null` 或网关自动补上思考），面板设为 `summarized` 就填 `summarized`，设为 `passthrough` 则沿用 `updates`。仅当最终使用 `updates` 时发送 `thinking-display-updates-2026-08-18`，上游拒绝该 beta 时保留原有降级。关闭思考、分类器请求和 `count_tokens` 不受此设置影响。
 
 ## Codex 模型与运行环境
 

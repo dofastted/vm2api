@@ -2544,7 +2544,7 @@ fn apply_gemini_generation_config(
             req.params.thinking = ThinkingMode::Adaptive { display: None };
             return Ok(());
         };
-        let include_thoughts = tc
+        req.params.include_thoughts = tc
             .get("includeThoughts")
             .or_else(|| tc.get("include_thoughts"))
             .and_then(Value::as_bool);
@@ -2651,12 +2651,12 @@ fn apply_gemini_generation_config(
                 req.params.effort = Some(CompactString::const_new("auto"));
                 req.params.thinking = ThinkingMode::Adaptive { display: None };
             }
-        } else if include_thoughts == Some(false) {
-            req.params.effort = Some(CompactString::const_new("none"));
-            req.params.thinking = ThinkingMode::Disabled;
         } else {
             req.params.effort = Some(CompactString::const_new("auto"));
-            req.params.thinking = ThinkingMode::Adaptive { display: None };
+            req.params.thinking = ThinkingMode::Adaptive {
+                display: (req.params.include_thoughts == Some(false))
+                    .then_some(CompactString::const_new("omitted")),
+            };
         }
     }
     Ok(())
@@ -4283,7 +4283,6 @@ mod tests {
                 json!({ "thinkingLevel": "THINKING_LEVEL_NONE" }),
             ),
             ("thinkingBudget 0", json!({ "thinkingBudget": 0 })),
-            ("includeThoughts false", json!({ "includeThoughts": false })),
         ] {
             let raw = serde_json::to_vec(&json!({
                 "contents": [{"role": "user", "parts": [{"text": "hi"}]}],

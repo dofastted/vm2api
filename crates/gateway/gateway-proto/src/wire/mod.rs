@@ -1163,6 +1163,9 @@ pub(crate) fn apply_google_thinking_config_to_params(
     } else {
         None
     };
+    if include_thoughts.is_some() {
+        req.params.include_thoughts = include_thoughts;
+    }
     if let Some(level_str) = tc
         .get("thinkingLevel")
         .or_else(|| tc.get("thinking_level"))
@@ -1240,10 +1243,10 @@ pub(crate) fn apply_google_thinking_config_to_params(
                 }
             }
         }
-    } else if include_thoughts == Some(true)
+    } else if include_thoughts.is_some()
         && req.params.thinking == gateway_ir::ThinkingMode::Unspecified
     {
-        req.params.thinking = gateway_ir::ThinkingMode::Adaptive { display: None };
+        req.params.thinking = gateway_ir::ThinkingMode::Adaptive { display };
     }
     Ok(())
 }

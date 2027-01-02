@@ -9,7 +9,7 @@ use super::super::protocol::{
     resolve_cc_max_tokens, sanitize_turn_output_config, supports_adaptive_thinking,
 };
 use super::super::{
-    CC_2_1_337_SYSTEM_2_HARNESS, CcNativeBuilder, CcNativeMessagesPayload,
+    CC_2_1_337_SYSTEM_2_HARNESS, CcNativeBuildOptions, CcNativeBuilder, CcNativeMessagesPayload,
     build_ordered_anthropic_betas,
 };
 use crate::PlatformBuilder;
@@ -24,6 +24,125 @@ use http::HeaderMap;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
+
+#[test]
+fn thinking_display_follows_the_caller_before_the_panel_and_beta() {
+    use gateway_proto::wire::{
+        InboundParser, anthropic::AnthropicWireParser, gemini::GeminiWireParser,
+        openai_chat::OpenAiChatWireParser, openai_responses::OpenAiResponsesWireParser,
+    };
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
+    let check = |parser: &dyn InboundParser, mut body: Value, display: Option<&str>| {
+        if body.get("model").is_none() {
+            body["model"] = json!("claude-sonnet-5-5");
+        }
+        let raw = serde_json::to_vec(&body).unwrap();
+        let req = parser.parse_normalized(&raw, &HeaderMap::new()).unwrap();
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        for passthrough in [true, false] {
+            let opts = CcNativeBuildOptions {
+                thinking_display_passthrough: passthrough,
+                ..Default::default()
+            };
+            let out = CcNativeBuilder
+                .fill_with_options(&draft, &ctx, &opts)
+                .unwrap();
+            let beta = out.headers["anthropic-beta"]
+                .to_str()
+                .unwrap()
+                .contains(BETA_THINKING_DISPLAY_UPDATES);
+            let expected = display.unwrap_or(if passthrough { "updates" } else { "summarized" });
+            let actual = out
+                .payload
+                .thinking
+                .as_ref()
+                .and_then(|t| t["display"].as_str())
+                .unwrap_or("off");
+            assert_eq!(actual, expected, "{body}, passthrough={passthrough}");
+            assert_eq!(beta, expected == "updates", "{body}");
+            if beta {
+                let mut rejected = ctx.clone();
+                rejected
+                    .sticky_rejected_betas
+                    .push(BETA_THINKING_DISPLAY_UPDATES.to_owned());
+                let retry = CcNativeBuilder
+                    .fill_with_options(&draft, &rejected, &opts)
+                    .unwrap();
+                assert_eq!(retry.payload.thinking.unwrap()["display"], "omitted");
+                assert!(
+                    !retry.headers["anthropic-beta"]
+                        .to_str()
+                        .unwrap()
+                        .contains(BETA_THINKING_DISPLAY_UPDATES)
+                );
+            }
+        }
+    };
+    let messages = json!([{"role":"user","content":"hi"}]);
+    check(
+        &OpenAiResponsesWireParser,
+        json!({"model":"claude-sonnet-4-5","input":"hi","reasoning":{"summary":"auto"}}),
+        Some("summarized"),
+    );
+    for display in [
+        Some("summarized"),
+        Some("omitted"),
+        Some("updates"),
+        Some("custom"),
+        None,
+    ] {
+        let mut body =
+            json!({"max_tokens":4096,"messages":messages,"thinking":{"type":"adaptive"}});
+        if let Some(value) = display {
+            body["thinking"]["display"] = json!(value);
+        }
+        check(&AnthropicWireParser, body, display);
+    }
+    for (reasoning, expected) in [
+        (json!({"summary":"auto"}), Some("summarized")),
+        (
+            json!({"effort":"high","summary":"concise"}),
+            Some("summarized"),
+        ),
+        (json!({"summary":"detailed"}), Some("summarized")),
+        (json!({"summary":null}), None),
+        (json!({"effort":"none","summary":"auto"}), Some("off")),
+    ] {
+        check(
+            &OpenAiResponsesWireParser,
+            json!({"input":"hi","reasoning":reasoning}),
+            expected,
+        );
+        check(
+            &OpenAiResponsesWireParser,
+            json!({"input":[{"type":"configuration_update","configuration":{"reasoning":reasoning}},{"role":"user","content":"hi"}]}),
+            expected,
+        );
+    }
+    check(
+        &OpenAiChatWireParser,
+        json!({"messages":messages,"reasoning_effort":"high"}),
+        None,
+    );
+    for (include, expected) in [(false, "omitted"), (true, "summarized")] {
+        for config in [
+            json!({"includeThoughts":include}),
+            json!({"thinkingLevel":"high","includeThoughts":include}),
+            json!({"thinking_budget":4096,"include_thoughts":include}),
+        ] {
+            check(
+                &GeminiWireParser::default(),
+                json!({"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":config}}),
+                Some(expected),
+            );
+            check(
+                &OpenAiResponsesWireParser,
+                json!({"input":"hi","google":{"thinking_config":config}}),
+                Some(expected),
+            );
+        }
+    }
+}
 
 pub(super) fn count_tokens_excludes_tool_provenance_without_changing_messages() {
     let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
@@ -182,7 +301,8 @@ pub(super) fn turn2_dynamic_tool_headers_beta_variants_sticky_rejection_and_crag
         .to_str()
         .unwrap();
     let betas: Vec<&str> = beta_str.split(',').collect();
-    assert_eq!(betas.len(), 14);
+    assert_eq!(betas.len(), 13);
+    assert!(!betas.contains(&BETA_THINKING_DISPLAY_UPDATES));
     assert_eq!(betas[4], "claude-code-20250219");
     assert!(!betas.contains(&"cache-diagnosis-2026-04-07"));
 
@@ -242,9 +362,12 @@ pub(super) fn outbound_parity_haiku_4_5_11_betas_13_wire_fields_conditional_beta
     ));
     req_h45.after_parse();
     let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
-    let out_h45 = CcNativeBuilder
-        .fill(&AttemptDraft::from_shared(Arc::new(req_h45)), &ctx)
-        .unwrap();
+    let out_h45 = CcNativeBuilder::configured(CcNativeBuildOptions {
+        thinking_display_passthrough: true,
+        ..Default::default()
+    })
+    .fill(&AttemptDraft::from_shared(Arc::new(req_h45)), &ctx)
+    .unwrap();
     let h45_betas: Vec<&str> = out_h45
         .headers
         .get("anthropic-beta")
@@ -441,7 +564,7 @@ pub(super) fn claude_4_5_does_not_inject_adaptive_thinking_or_clear_thinking_whi
         Some(json!({
             "budget_tokens": 31999,
             "type": "enabled",
-            "display": "updates",
+            "display": "summarized",
         })),
         "haiku-4-5 must inject CC 2.1.337 enabled thinking (never adaptive): {:?}",
         out.payload.thinking
@@ -730,7 +853,7 @@ pub(super) fn cc_2_1_337_outbound_parity_1m_order_non_main_classes_and_enabled_t
         .unwrap();
     let thinking_keys: Vec<&str> = thinking_obj.keys().map(String::as_str).collect();
     assert_eq!(thinking_keys, vec!["budget_tokens", "type", "display"]);
-    assert_eq!(thinking_obj["display"], json!("updates"));
+    assert_eq!(thinking_obj["display"], json!("summarized"));
 
     let mut cmp_hdrs = HeaderMap::new();
     cmp_hdrs.insert("x-claude-code-request-class", "compaction".parse().unwrap());
@@ -1214,7 +1337,7 @@ pub(super) fn cc_native_normalizes_between_tools_thinking_and_dotted_claude_mode
             .unwrap();
         assert_eq!(
             out.payload.thinking,
-            Some(json!({ "type": "adaptive", "display": "updates" })),
+            Some(json!({ "type": "adaptive", "display": "summarized" })),
             "between_tools on adaptive-capable model must normalize to adaptive"
         );
         assert_eq!(
@@ -1228,7 +1351,7 @@ pub(super) fn cc_native_normalizes_between_tools_thinking_and_dotted_claude_mode
             Some(json!({ "effort": expected_effort }))
         );
         let betas = out.headers["anthropic-beta"].to_str().unwrap();
-        assert!(betas.contains(BETA_THINKING_DISPLAY_UPDATES));
+        assert!(!betas.contains(BETA_THINKING_DISPLAY_UPDATES));
     }
 
     let raw_45 = serde_json::to_vec(&json!({
@@ -1287,7 +1410,7 @@ pub(super) fn cc_native_normalizes_between_tools_thinking_and_dotted_claude_mode
         .unwrap();
     assert_eq!(
         out_unk.payload.thinking,
-        Some(json!({ "type": "adaptive", "display": "updates" }))
+        Some(json!({ "type": "adaptive", "display": "summarized" }))
     );
 
     for (raw_model, expected_model, expected_max_tokens) in [
