@@ -68,7 +68,7 @@ export function OverviewPage() {
   const reconciliation = useQuery({
     queryKey: ['panel', 'quota-reconciliation', 'summary'],
     queryFn: ({ signal }) =>
-      api<{ pending: number; uncertain: number }>(
+      api<{ pending: number; uncertain_ready?: number }>(
         '/api/panel/quota-reconciliation?summary=true',
         {
           signal,
@@ -136,7 +136,8 @@ export function OverviewPage() {
     tone: AlertTone
   }[] = []
   const holds =
-    (reconciliation.data?.pending ?? 0) + (reconciliation.data?.uncertain ?? 0)
+    (reconciliation.data?.pending ?? 0) +
+    (reconciliation.data?.uncertain_ready ?? 0)
   if (isAdmin && holds > 0)
     alerts.push({
       t: `请求次数待核对 ${holds} 条`,

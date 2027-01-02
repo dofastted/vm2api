@@ -131,7 +131,7 @@ mod tests {
                 Arc::new(MemoryUsers::new()),
                 Arc::new(MemorySessions::new()),
             )
-            .data(PanelData::new(store, Arc::new(NoSlots)))
+            .data(PanelData::new(store.clone(), Arc::new(NoSlots)))
             .build(),
         );
         let session = |role: &str| AuthContext {
@@ -168,7 +168,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             check_exit_and_replay(&app, &c, admin.clone(), pool).await;
-            check_uncertain_owner(&app, &c, admin).await;
+            check_uncertain_owner(&app, &c, admin, &store).await;
         }
         setup
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
@@ -181,6 +181,7 @@ mod tests {
         app: &Router,
         c: &deadpool_postgres::Client,
         admin: AuthContext,
+        store: &vm2_store::Store,
     ) {
         let live = gateway_store::request_owner_id();
         let foreign = format!(
@@ -200,6 +201,12 @@ mod tests {
                    ('req:recent','key-b','recent',$1,now()-interval '28 min'),
                    ('req:running','key-b','running',$2,now()-interval '2 days')", &[&foreign,&live]).await.unwrap();
         let list = call(app, admin.clone(), Value::Null).await.1;
+        let summary = vm2_store::repos::quota_reconciliation::list(store, None, 0, true)
+            .await
+            .unwrap();
+        assert_eq!(summary["pending"], 1);
+        assert_eq!(summary["uncertain"], 4);
+        assert_eq!(summary["uncertain_ready"], 2, "{summary}");
         let choose = |op: &str, decision: &str| json!({"op_id":op,"decision":decision,"allow_uncertain":true});
         let release = choose("req:foreign-a", "release");
         assert_eq!(
@@ -260,6 +267,12 @@ mod tests {
         assert_eq!((a.0, b.0), (200, 200));
         assert_ne!(a.1["replayed"], b.1["replayed"]);
         assert_eq!(counts().await, (4, 4, 2, 2, 1));
+        let summary = vm2_store::repos::quota_reconciliation::list(store, Some("key-b"), 0, true)
+            .await
+            .unwrap();
+        assert_eq!(summary["pending"], 0);
+        assert_eq!(summary["uncertain"], 1);
+        assert_eq!(summary["uncertain_ready"], 0);
     }
 
     #[cfg(target_os = "linux")]

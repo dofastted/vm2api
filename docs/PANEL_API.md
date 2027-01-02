@@ -703,7 +703,7 @@ Claude `routing.quota` 的 5h/7d 闸分三段。`critical_band` 和 `gate_oversh
 
 `GET /api-keys/:id/stats` 是该密钥近 30 天用量：上海日桶、模型分布、VM 分布。不是 VM 的上游额度窗口。
 
-`GET /quota-reconciliation` 仅供管理员会话核对请求次数。`pending` 统计已确认网关退出的预占，`uncertain` 统计无法确认原网关状态的预占。后者从派发起满 30 分钟才可人工处理，清单逐条返回 `uncertain_resolvable` 和剩余等待秒数 `wait_seconds`。到时不会自动退回。
+`GET /quota-reconciliation` 仅供管理员会话核对请求次数。`pending` 统计已确认网关退出的预占，`uncertain` 统计无法确认原网关状态的全部预占，其中从派发起满 30 分钟的数量为 `uncertain_ready`。总览只提醒 `pending` 和 `uncertain_ready`，密钥页仍列出全部未决记录，逐条返回 `uncertain_resolvable` 和剩余等待秒数 `wait_seconds`。到时不会自动退回。
 
 管理员须先确认请求已经结束并核实上游执行结果，再同源 `POST /quota-reconciliation`，每次只提交一个 `op_id` 和一个 `decision`。`release` 释放一次预占，`used` 将一次预占记为已用，均不调整金额。处理 `uncertain` 记录还须显式提交 `allow_uncertain: true`，省略时按 `false` 处理。持有进程仍在运行、未满足处理条件或核对结果冲突时返回 409。相同决定重复提交返回 `replayed: true`，不会重复计次。
 

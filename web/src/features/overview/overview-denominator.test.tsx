@@ -53,7 +53,7 @@ vi.mock('@/components/layout/authenticated-layout', async () => {
 
 const mockQueryState = vi.hoisted(() => ({
   useRealQuery: false,
-  reconciliation: { pending: 0, uncertain: 0 },
+  reconciliation: { pending: 0, uncertain: 0, uncertain_ready: 0 },
   role: 'user' as 'admin' | 'super' | 'user',
   geminiEnvironments: [] as Array<Record<string, unknown>>,
   geminiCalls: [] as Array<{ enabled?: boolean; refetchInterval?: unknown }>,
@@ -165,10 +165,18 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
   }
 })
 
-it('alerts only administrators to pending and uncertain quota holds', () => {
+it('alerts only administrators to pending and aged uncertain quota holds', () => {
   mockQueryState.role = 'admin'
   try {
-    mockQueryState.reconciliation = { pending: 0, uncertain: 2 }
+    mockQueryState.reconciliation = {
+      pending: 0,
+      uncertain: 3,
+      uncertain_ready: 0,
+    }
+    expect(renderToStaticMarkup(<OverviewPage />)).not.toContain(
+      '请求次数待核对'
+    )
+    mockQueryState.reconciliation.uncertain_ready = 2
     expect(renderToStaticMarkup(<OverviewPage />)).toContain(
       '请求次数待核对 2 条'
     )
@@ -181,7 +189,11 @@ it('alerts only administrators to pending and uncertain quota holds', () => {
       '请求次数待核对'
     )
   } finally {
-    mockQueryState.reconciliation = { pending: 0, uncertain: 0 }
+    mockQueryState.reconciliation = {
+      pending: 0,
+      uncertain: 0,
+      uncertain_ready: 0,
+    }
     mockQueryState.role = 'user'
   }
 })

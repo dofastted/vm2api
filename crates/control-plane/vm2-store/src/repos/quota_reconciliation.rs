@@ -35,7 +35,9 @@ pub async fn list(store: &Store, key: Option<&str>, offset: i64, summary: bool) 
     let rows = tx
         .query(
             &format!(
-                "SELECT h.owner_id, count(*) FROM request_quota_holds h
+                "SELECT h.owner_id, count(*),
+                        count(*) FILTER (WHERE h.dispatch_intent_at + {UNCERTAIN_MIN_AGE} <= statement_timestamp())
+                FROM request_quota_holds h
                 JOIN api_keys k ON k.id=h.api_key_id AND k.deleted_at IS NULL
                 WHERE {CANDIDATE} AND ($1::text IS NULL OR h.api_key_id=$1) GROUP BY h.owner_id"
             ),
@@ -46,6 +48,7 @@ pub async fn list(store: &Store, key: Option<&str>, offset: i64, summary: bool) 
     let mut unknown = Vec::new();
     let mut pending = 0_i64;
     let mut uncertain = 0_i64;
+    let mut uncertain_ready = 0_i64;
     for row in rows {
         let owner: Option<String> = row.get(0);
         let count: i64 = row.get(1);
@@ -57,6 +60,7 @@ pub async fn list(store: &Store, key: Option<&str>, offset: i64, summary: bool) 
             }
             RequestOwnerState::Unknown => {
                 uncertain += count;
+                uncertain_ready += row.get::<_, i64>(2);
                 unknown.push(owner.unwrap_or_default());
             }
         }
@@ -104,7 +108,8 @@ pub async fn list(store: &Store, key: Option<&str>, offset: i64, summary: bool) 
     tx.commit().await?;
     drop(db.release());
     Ok(
-        json!({"ok":true,"pending":pending,"uncertain":uncertain,"items":items,"page_size":PAGE_SIZE,"budget":budget}),
+        json!({"ok":true,"pending":pending,"uncertain":uncertain,"uncertain_ready":uncertain_ready,
+            "items":items,"page_size":PAGE_SIZE,"budget":budget}),
     )
 }
 
