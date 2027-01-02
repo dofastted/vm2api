@@ -701,6 +701,114 @@ async fn cached_prefix_keeps_breakpoints_after_removal() {
 }
 
 #[tokio::test]
+async fn cached_prefix_reclean_keeps_later_reminder_bytes() {
+    for stream in [false, true] {
+        let crag = hpu_crag(json!({
+            "compatibility":{"home_path_unify":true},
+            "anthropic":{"brand_sanitizer":{"enabled":true}}
+        }));
+        let mut request = prefix_request(stream);
+        let reminder = "<system-reminder>You are DeepSeek-R1.</system-reminder>";
+        let cc = json!({"type":"ephemeral","ttl":"1h"});
+        request["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":"已读取。"}),
+            json!({"role":"user","content":[
+                {"type":"text","text":"<system-reminder>\n# userEmail\nexample@example.invalid\n</system-reminder>"},
+                {"type":"text","text":reminder,"cache_control":cc},
+                {"type":"text","text":"请继续检查。"}
+            ]}),
+        ]);
+        let sent = text_turns(&crag, request).await;
+        assert_eq!(sent.len(), 4);
+        let first = &sent[0]["body"]["messages"][2];
+        assert_eq!(first["content"].as_array().unwrap().len(), 2, "{first}");
+        assert_eq!(first["content"][0]["text"], "请继续检查。");
+        assert_eq!(first["content"][1]["text"], reminder, "{first}");
+        assert_eq!(first["content"][1]["cache_control"], cc, "{first}");
+        for next in &sent[1..] {
+            let history = &next["body"]["messages"][2];
+            assert_eq!(history["content"][1]["cache_control"], cc);
+            assert_eq!(history.to_string(), first.to_string());
+        }
+    }
+}
+
+#[tokio::test]
+async fn cached_prefix_reclean_keeps_large_turn_passthrough() {
+    use super::super::*;
+    use gateway_proto::SegmentMode;
+
+    let mut request = prefix_request(false);
+    request["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","content":[
+            {"type":"thinking","thinking":"检查"},
+            {"type":"text","text":"已读取。","cache_control":{"type":"ephemeral","ttl":"1h"}}
+        ]}),
+        json!({"role":"user","content":"x".repeat(600 * 1024)}),
+    ]);
+    let crag = hpu_crag(json!({"compatibility":{"home_path_unify":true}}));
+    let sent = text_turns(&crag, request.clone()).await;
+    assert_eq!(sent.len(), 4);
+    let skips = crag
+        .runner
+        .sanitizer_prefix_cache()
+        .lock()
+        .unwrap()
+        .stats()
+        .oversized_skips;
+
+    let cache = Mutex::default();
+    let mut slot = SlotContext::new(TargetChannel::CcNativeCrag, "prefix-large");
+    slot.home_path_unify = true;
+    slot.slot_guest_home = Some("/home/techacc".into());
+    let mut seed = None;
+    for turn in 1..=2 {
+        let parsed = AnthropicWireParser
+            .parse_normalized(request.to_string().as_bytes(), &Default::default())
+            .unwrap();
+        let mut draft = AttemptDraft::from_shared(Arc::new(parsed));
+        draft.home_path_seed = seed;
+        let (channel, mut commit) = run_sanitizer_with_prefix_cache(
+            &cache,
+            slot.channel,
+            &mut draft,
+            &slot,
+            &AnthropicSanitizerConfig::default(),
+            &GeminiWafConfig::default(),
+            "key",
+            Some("prefix-large"),
+            turn,
+        )
+        .unwrap()
+        .unwrap();
+        let indices: Vec<_> = draft.items().iter().map(|item| item.turn_index).collect();
+        let expected =
+            (0..request["messages"].as_array().unwrap().len() as u32).collect::<Vec<_>>();
+        assert_eq!(
+            (
+                indices,
+                cache.lock().unwrap().stats().oversized_skips,
+                commit.turns.get(2).map(|record| record.mode)
+            ),
+            (expected, 0, Some(SegmentMode::Passthrough)),
+            "turn {turn}, unified oversized_skips={skips}"
+        );
+        assert!(
+            cache
+                .lock()
+                .unwrap()
+                .confirm_for_channel(channel, &mut commit, turn, None)
+        );
+        seed = Some(Arc::new(draft.home_path_result.unwrap()));
+        request["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":"读完了。"}),
+            json!({"role":"user","content":"请继续。"}),
+        ]);
+    }
+    assert_eq!(skips, 0);
+}
+
+#[tokio::test]
 async fn cached_prefix_keeps_tool_names() {
     let base = "a".repeat(64);
     let names = [

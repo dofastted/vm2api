@@ -3955,6 +3955,7 @@ impl AnthropicPreSanitizer {
         let mut open_loop_stripped_turns: HashSet<u32> = HashSet::new();
         let mut open_loop_surviving_thinking_turns: HashSet<u32> = HashSet::new();
         let old_items = std::mem::take(draft.items_mut());
+        let base_turn = old_items.first().map_or(0, |item| item.turn_index);
         let old_len = old_items.len();
         let mut staged: Vec<(usize, FlatItem)> = Vec::with_capacity(old_len);
 
@@ -4065,7 +4066,7 @@ impl AnthropicPreSanitizer {
         }
 
         *draft.items_mut() = kept;
-        remap_draft_after_item_removal(draft, &old_to_new_last);
+        remap_draft_after_item_removal(draft, &old_to_new_last, base_turn);
 
         if open_loop_thinking_broken && !matches!(draft.params().thinking, ThinkingMode::Disabled) {
             draft.params_mut().thinking = ThinkingMode::Disabled;
@@ -4259,6 +4260,7 @@ impl AnthropicPreSanitizer {
         });
         if need_drop_items {
             let old_items = std::mem::take(draft.items_mut());
+            let base_turn = old_items.first().map_or(0, |item| item.turn_index);
             let old_len = old_items.len();
             let mut old_to_new_last = vec![None; old_len];
             let mut kept_items = Vec::with_capacity(old_len);
@@ -4277,7 +4279,7 @@ impl AnthropicPreSanitizer {
                 }
             }
             *draft.items_mut() = kept_items;
-            remap_draft_after_item_removal(draft, &old_to_new_last);
+            remap_draft_after_item_removal(draft, &old_to_new_last, base_turn);
         }
     }
 
@@ -5725,6 +5727,7 @@ fn strip_unreplayable_advisor_history(draft: &mut AttemptDraft, ctx: &SlotContex
         return;
     };
     let old_items = std::mem::take(draft.items_mut());
+    let base_turn = old_items.first().map_or(0, |item| item.turn_index);
     let mut old_to_new_last: Vec<Option<usize>> = vec![None; old_items.len()];
     let mut kept: Vec<FlatItem> = Vec::with_capacity(old_items.len());
     for (idx, item) in old_items.into_iter().enumerate() {
@@ -5735,7 +5738,7 @@ fn strip_unreplayable_advisor_history(draft: &mut AttemptDraft, ctx: &SlotContex
         kept.push(item);
     }
     *draft.items_mut() = kept;
-    remap_draft_after_item_removal(draft, &old_to_new_last);
+    remap_draft_after_item_removal(draft, &old_to_new_last, base_turn);
 }
 
 fn compute_open_tool_loop_start(items: &[FlatItem]) -> usize {
@@ -5765,8 +5768,12 @@ fn compute_open_tool_loop_start(items: &[FlatItem]) -> usize {
         .unwrap_or(items.len())
 }
 
-fn remap_draft_after_item_removal(draft: &mut AttemptDraft, old_to_new_last: &[Option<usize>]) {
-    let mut current_turn = 0u32;
+fn remap_draft_after_item_removal(
+    draft: &mut AttemptDraft,
+    old_to_new_last: &[Option<usize>],
+    base_turn: u32,
+) {
+    let mut current_turn = base_turn;
     let mut prev_role: Option<FlatRole> = None;
     for item in draft.items_mut() {
         if let Some(prev) = prev_role {
