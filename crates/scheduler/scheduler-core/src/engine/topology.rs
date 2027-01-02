@@ -688,6 +688,7 @@ impl SchedulerEngine {
                         .bind_gemini(&node.node_key, binding, now);
                 let mut st = rt.inner.lock();
                 if generation_changed || st.gemini_health.is_some() != verdict.is_some() {
+                    st.credential_epoch = st.credential_epoch.wrapping_add(1);
                     st.gemini_recheck = None;
                     st.permanent_unschedulable = false;
                     st.permanent_reason = None;

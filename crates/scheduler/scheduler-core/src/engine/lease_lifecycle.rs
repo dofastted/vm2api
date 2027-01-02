@@ -120,6 +120,7 @@ impl SchedulerEngine {
                     .is_some_and(|prior| prior != slot.node_key));
         let lease = ActiveLease {
             lifecycle: std::sync::Arc::new(parking_lot::Mutex::new(slot.publication)),
+            credential_epoch: slot.credential_epoch,
             codex_grant: snap.codex_grant(&slot.node_key).unwrap_or_default(),
             image_scope: req
                 .api_key_scope

@@ -60,7 +60,10 @@ pub struct CredentialHealthTracker {
 impl CredentialHealthTracker {
     // Stripe lock precedes both tracker and node locks; never held during handoff or I/O.
     pub(crate) fn lock_codex(&self, key: &str) -> Option<parking_lot::MutexGuard<'_, ()>> {
-        (key.starts_with("codex_vm:") || key.starts_with("gemini_env:")).then(|| {
+        (key.starts_with("codex_vm:")
+            || key.starts_with("gemini_env:")
+            || key.starts_with("claude_vm:"))
+        .then(|| {
             let mut hash = DefaultHasher::new();
             key.hash(&mut hash);
             self.codex_locks[hash.finish() as usize % self.codex_locks.len()].lock()
@@ -467,6 +470,15 @@ impl CredentialHealthTracker {
             Some("ban_suspected".to_owned())
         } else {
             match effective_class {
+                ErrorClass::PermanentBan if channel.platform() == Platform::Gemini => {
+                    Some(sig.unwrap_or_else(|| "permanent_ban".to_owned()))
+                }
+                ErrorClass::PermanentBan
+                    if channel.platform() == Platform::Claude
+                        && sig.as_deref() == Some("oauth_invalid_grant") =>
+                {
+                    sig
+                }
                 ErrorClass::PermanentBan => match sig.as_deref() {
                     Some(
                         "deactivated_workspace"
