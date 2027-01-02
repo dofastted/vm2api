@@ -20,6 +20,7 @@ impl Decision {
 }
 
 const PAGE_SIZE: i64 = 30;
+const UNCERTAIN_MIN_AGE: &str = "interval '30 minutes'";
 const CANDIDATE: &str = "h.dispatch_intent_at IS NOT NULL AND h.prepare_until IS NULL
                         AND h.terminal_delta IS NULL AND h.recover_after IS NULL";
 
@@ -71,17 +72,22 @@ pub async fn list(store: &Store, key: Option<&str>, offset: i64, summary: bool) 
             ORDER BY exited DESC,h.dispatch_intent_at,h.op_id LIMIT $4 OFFSET $5)
             SELECT p.op_id,p.api_key_id,p.name,p.request_id,
                    to_char(p.dispatch_intent_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
-                   p.exited,u.model,u.vm_id
+                   p.exited,u.model,u.vm_id,
+                   GREATEST(0,ceil(extract(epoch FROM p.dispatch_intent_at + {UNCERTAIN_MIN_AGE} - clock_timestamp())))::bigint
               FROM page p
               LEFT JOIN usage_logs u ON u.request_id=p.request_id AND u.api_key_id=p.api_key_id
              ORDER BY p.exited DESC,p.dispatch_intent_at,p.op_id"),
             &[&exited,&unknown,&key,&PAGE_SIZE,&offset]).await?;
         for row in rows {
+            let exited = row.get::<_, bool>(5);
+            let wait_seconds = row.get::<_, i64>(8);
             items.push(json!({
                 "op_id":row.get::<_,&str>(0), "api_key_id":row.get::<_,&str>(1),
                 "key_name":row.get::<_,Option<&str>>(2),"request_id":row.get::<_,&str>(3),
                 "dispatched_at":row.get::<_,&str>(4),
-                "state":if row.get::<_,bool>(5) { "pending" } else { "uncertain" },
+                "state":if exited { "pending" } else { "uncertain" },
+                "uncertain_resolvable":!exited && wait_seconds == 0,
+                "wait_seconds":if exited { 0 } else { wait_seconds },
                 "model":row.get::<_,Option<&str>>(6),"slot":row.get::<_,Option<&str>>(7)
             }));
         }
@@ -113,13 +119,23 @@ pub async fn resolve(
     store: &Store,
     op: &str,
     choice: Decision,
+    allow_uncertain: bool,
     actor: &str,
     actor_id: Option<&str>,
 ) -> Result<Resolution> {
     let mut db = InUse::new(store.db().write().await?);
     let tx = db.transaction().await?;
     tx.batch_execute("SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='1s'; SET LOCAL statement_timeout='3s'").await?;
-    let result = resolve_locked(&tx, op, choice, actor, actor_id, &store.now_iso()).await?;
+    let result = resolve_locked(
+        &tx,
+        op,
+        choice,
+        allow_uncertain,
+        actor,
+        actor_id,
+        &store.now_iso(),
+    )
+    .await?;
     if result == Resolution::Applied {
         tx.commit().await?;
         store.cache().on_tables_mutated(&["api_keys"]);
@@ -134,6 +150,7 @@ async fn resolve_locked(
     tx: &tokio_postgres::Transaction<'_>,
     op: &str,
     choice: Decision,
+    allow_uncertain: bool,
     actor: &str,
     actor_id: Option<&str>,
     now: &str,
@@ -142,7 +159,7 @@ async fn resolve_locked(
     let row = tx
         .query_opt(
             &format!(
-                "SELECT api_key_id,owner_id FROM request_quota_holds h
+                "SELECT api_key_id,owner_id,dispatch_intent_at + {UNCERTAIN_MIN_AGE} <= clock_timestamp() FROM request_quota_holds h
         WHERE h.op_id=$1 AND {CANDIDATE} FOR UPDATE"
             ),
             &[&op],
@@ -161,8 +178,10 @@ async fn resolve_locked(
             Resolution::Conflict
         });
     };
-    if request_owner_state(row.get(1)) != RequestOwnerState::Exited {
-        return Ok(Resolution::Conflict);
+    match request_owner_state(row.get(1)) {
+        RequestOwnerState::Exited => {}
+        RequestOwnerState::Unknown if allow_uncertain && row.get::<_, bool>(2) => {}
+        _ => return Ok(Resolution::Conflict),
     }
     let key: &str = row.get(0);
     if tx

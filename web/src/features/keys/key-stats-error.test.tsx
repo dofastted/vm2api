@@ -48,13 +48,16 @@ describe('key stats error wording', () => {
   })
 })
 
-it('shows missing dispatch evidence without offering a decision for an uncertain owner', async () => {
+it('offers uncertain decisions only when the server confirms eligibility', async () => {
   const { QuotaEntry } = await import('./quota-reconciliation')
-  const render = (state: 'pending' | 'uncertain') =>
+  const render = (state: 'pending' | 'uncertain', wait?: number) =>
     renderToStaticMarkup(
       <QuotaEntry
         item={{
           state,
+          ...(wait == null
+            ? {}
+            : { uncertain_resolvable: wait === 0, wait_seconds: wait }),
           op_id: 'req:sample',
           api_key_id: 'example',
           key_name: 'Example',
@@ -70,6 +73,14 @@ it('shows missing dispatch evidence without offering a decision for an uncertain
   expect(uncertain).toContain('还不能确定')
   expect(uncertain).toContain('查不到')
   expect(uncertain).not.toContain('<button')
+  const eligible = render('uncertain', 0)
+  expect(eligible).toContain('上游没执行')
+  expect(eligible).toContain('上游已执行')
+  expect(eligible).toContain('无法确认原网关是否退出')
+  expect(eligible).not.toContain('disabled=""')
+  const recent = render('uncertain', 61)
+  expect(recent).toContain('还需等待约 2 分钟')
+  expect(recent.match(/disabled=""/g)).toHaveLength(2)
   const pending = render('pending')
   expect(pending).toContain('上游没执行')
   expect(pending).toContain('上游已执行')

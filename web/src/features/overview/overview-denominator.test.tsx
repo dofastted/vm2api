@@ -165,16 +165,21 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
   }
 })
 
-it('only alerts administrators to actionable quota holds on the overview', () => {
+it('alerts only administrators to pending and uncertain quota holds', () => {
   mockQueryState.role = 'admin'
   try {
-    mockQueryState.reconciliation = { pending: 0, uncertain: 123 }
-    const old = renderToStaticMarkup(<OverviewPage />)
-    expect(old).not.toMatch(/请求次数待核对|还不能确定/)
+    mockQueryState.reconciliation = { pending: 0, uncertain: 2 }
+    expect(renderToStaticMarkup(<OverviewPage />)).toContain(
+      '请求次数待核对 2 条'
+    )
     mockQueryState.reconciliation.pending = 2
-    const mixed = renderToStaticMarkup(<OverviewPage />)
-    expect(mixed).toContain('请求次数待核对 2 条')
-    expect(mixed).not.toContain('还不能确定')
+    expect(renderToStaticMarkup(<OverviewPage />)).toContain(
+      '请求次数待核对 4 条'
+    )
+    mockQueryState.role = 'user'
+    expect(renderToStaticMarkup(<OverviewPage />)).not.toContain(
+      '请求次数待核对'
+    )
   } finally {
     mockQueryState.reconciliation = { pending: 0, uncertain: 0 }
     mockQueryState.role = 'user'
