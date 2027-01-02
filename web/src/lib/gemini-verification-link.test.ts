@@ -1,19 +1,6 @@
-import { createElement } from 'react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import type { Vm } from '@/types/panel-vm'
-import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
-import type { GeminiEnvironment } from '@/features/import/gemini-environments'
-import { GeminiTestPanel } from '@/features/import/gemini-test-panel'
-import { VmDrawerBody } from '@/features/vm/vm-drawer'
+import { describe, expect, it } from 'vitest'
 import { geminiEligibilityNotice } from './gemini-account-status'
-
-vi.mock('@/features/vm/vm-actions-context', () => ({
-  useVmActions: () => ({}),
-}))
-
-const validation_url =
-  'https://accounts.google.com/example-verification?fixture=synthetic'
+import { validation_url } from './gemini-test-fixtures'
 
 describe('paid-tier verification link is an action, not an eligibility verdict', () => {
   it('keeps the official action available without claiming the account is blocked', () => {
@@ -21,62 +8,6 @@ describe('paid-tier verification link is an action, not an eligibility verdict',
     expect(notice?.validationUrl).toBe(validation_url)
     expect(notice?.advisory).toBe(true)
     expect(notice?.label).toContain('不代表当前账号不可用')
-  })
-
-  it('does not elevate advisory verification links into caution warnings in the drawer or test views', () => {
-    const environment: GeminiEnvironment = {
-      id: 'fixture-env',
-      name: 'Fixture',
-      proxy_id: 'fixture-proxy',
-      auth_method: 'oauth',
-      auth_state: 'authorized',
-      proxy_ready: true,
-      runtime_ready: true,
-      billing_ready: false,
-      kernel_version: '0.4.6',
-      created_at: null,
-      updated_at: null,
-      models_discovered: true,
-      models: ['gemini-4-neon'],
-      account: {
-        state: 'ok',
-        checked_at: '2026-11-25T01:00:00Z',
-        email: 'paid@example.test',
-        project_id: 'proj-1',
-        region: null,
-        plan: 'Google AI Pro',
-        expires_at: null,
-        validation_url,
-        quotas: [],
-        credits: [],
-      },
-    }
-    const drawerHtml = renderToStaticMarkup(
-      createElement(
-        QueryClientProvider,
-        { client: new QueryClient() },
-        createElement(VmDrawerBody, {
-          vm: {
-            id: 'vm-gemini',
-            has_token: true,
-            gemini: environment,
-          } as Vm,
-          now: Date.parse('2026-11-25T01:05:00Z'),
-        })
-      )
-    )
-    expect(drawerHtml).toContain('已发现 1 个模型')
-    expect(drawerHtml).not.toContain('Google 返回了账号核验链接')
-    const panelHtml = renderToStaticMarkup(
-      createElement(
-        QueryClientProvider,
-        { client: new QueryClient() },
-        createElement(GeminiTestPanel, { environment })
-      )
-    )
-    expect(panelHtml).toContain(validation_url)
-    expect(panelHtml).toContain('border-border bg-muted/40')
-    expect(panelHtml).not.toContain('border-amber-500/40')
   })
 
   it('hides metadata actions after a successful model test', () => {

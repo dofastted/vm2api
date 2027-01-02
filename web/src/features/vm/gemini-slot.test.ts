@@ -1,7 +1,25 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  geminiAccountStatus,
+  geminiInferenceErrorLabel,
+  geminiUnschedulableLabel,
+} from '@/lib/gemini-account-status'
+import {
+  candidate,
+  evidence,
+  slot,
+  type Environment,
+} from '@/lib/gemini-test-fixtures'
 import { vmScopePills } from '@/lib/health-verdict'
+import {
+  accountStatus,
+  credentialStatus,
+  fleetCounts,
+  poolStatus,
+  vmCredDead,
+} from '@/lib/vm-status'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import { GeminiRowDetailQuota } from './gemini-account-quota'
 import {
@@ -744,5 +762,201 @@ describe('Gemini quota window freshness', () => {
     expect(vm.restricted).toBe(false)
     expect(vm.utilization_5h).toBeNull()
     expect(vm.utilization_7d).toBeNull()
+  })
+})
+
+describe('Gemini account presentation', () => {
+  it('projects model health independently of the runtime and operator switch', () => {
+    const environment = {
+      ...candidate,
+      availability_state: 'unavailable' as const,
+      schedulable: false,
+      schedule_state: 'unschedulable' as const,
+      runtime_ready: true,
+    }
+    for (const [status, text] of [
+      ['initializing', '初始化中'],
+      ['restricted', '受限'],
+      ['reauth_required', '需重新登录'],
+    ] as const) {
+      const vm = geminiSlot({ ...environment, account_health: { status } })
+      expect(vm.schedulable).toBe(false)
+      expect(vm.status).toBe('running')
+      expect(poolStatus(vm).text).toBe(text)
+    }
+    expect(
+      geminiAccountStatus({ ...environment, operator_disabled: true }).tone.text
+    ).toBe('调度关')
+    expect(
+      geminiInferenceErrorLabel('gemini_inference_failed', 'PERMISSION_DENIED')
+    ).not.toContain('地区')
+  })
+
+  it('does not mistake a failed host request for an invalidated credential', () => {
+    const failed = slot({
+      ...candidate,
+      last_inference: evidence('failed', 'gemini_api_key_invalid'),
+    })
+    expect(credentialStatus(failed)).toMatchObject({
+      cls: 'none',
+      text: '已完成官方 Google 授权',
+    })
+    expect(accountStatus(failed)).toMatchObject({
+      cls: 'ok',
+      text: '可用',
+    })
+    expect(vmCredDead(failed)).toBe(false)
+    expect(
+      vmCredDead(
+        slot({ ...candidate, account_health: { status: 'reauth_required' } })
+      )
+    ).toBe(true)
+    expect(geminiInferenceErrorLabel('gemini_location_unsupported')).toBe(
+      'Google 403：地区不受支持或账号受限'
+    )
+    expect(
+      geminiInferenceErrorLabel('gemini_account_verification_required')
+    ).toBe('Google 账号需完成身份验证')
+    expect(geminiInferenceErrorLabel('gemini_account_ineligible')).toBe(
+      'Google 账号不符合资格或可能已停用'
+    )
+    expect(geminiInferenceErrorLabel('license_required')).toBe(
+      '未绑定 CRAGGemini 订阅授权名额'
+    )
+    expect(geminiInferenceErrorLabel('gemini_native_worker_unavailable')).toBe(
+      'CRAGGemini 常驻内核未就绪'
+    )
+    expect(geminiInferenceErrorLabel('gemini_authorization_unavailable')).toBe(
+      'Google 授权服务暂不可用'
+    )
+    expect(geminiInferenceErrorLabel('gemini_native_tty_unavailable')).toBe(
+      '宿主机虚拟终端资源不足'
+    )
+    expect(geminiInferenceErrorLabel('gemini_native_bridge_timeout')).toBe(
+      'CRAGGemini 通道握手超时'
+    )
+    expect(geminiInferenceErrorLabel('gemini_inference_start_failed')).toBe(
+      '本地运行进程启动失败'
+    )
+    expect(geminiInferenceErrorLabel('gemini_host_unavailable')).toBe(
+      'Gemini 宿主服务暂不可用'
+    )
+    expect(geminiInferenceErrorLabel('gemini_host_protocol_error')).toBe(
+      'Gemini 宿主服务协议不兼容'
+    )
+    expect(geminiInferenceErrorLabel('gemini_terminal_unavailable')).toBe(
+      '宿主机终端服务不可用'
+    )
+    expect(geminiInferenceErrorLabel('gemini_host_socket_missing')).toBe(
+      '找不到 Gemini 控制 socket'
+    )
+    expect(geminiUnschedulableLabel('env_not_ready')).toBe(
+      '宿主环境未就绪 · 已暂停调度'
+    )
+    expect(geminiUnschedulableLabel('quota_restricted')).toBe(
+      '配额受限 · 已暂停调度'
+    )
+    expect(geminiUnschedulableLabel('client_unsupported')).toBe(
+      '客户端版本不受支持 · 已暂停调度'
+    )
+    expect(geminiUnschedulableLabel('error')).toBe('账号检查失败 · 已暂停调度')
+    expect(geminiUnschedulableLabel('partial')).toBe(
+      '账号信息不完整 · 已暂停调度'
+    )
+    expect(geminiInferenceErrorLabel('gemini_inference_failed')).toBe(
+      '上游请求失败'
+    )
+    expect(geminiInferenceErrorLabel('gemini_upstream_unavailable')).toBe(
+      'Google 上游暂时不可用（503）'
+    )
+    expect(geminiInferenceErrorLabel('gemini_pool_overloaded')).toBe(
+      'Google 号池暂无可用账号（429）'
+    )
+    expect(geminiInferenceErrorLabel('raw upstream failure or secret')).toBe(
+      '未知原因'
+    )
+    expect(geminiInferenceErrorLabel(null)).toBe('未知原因')
+
+    const parked502 = geminiSlot({
+      ...candidate,
+      unschedulable: {
+        reason: 'upstream_502',
+        detail: '502 bad gateway',
+        at: '2026-11-26T12:00:00Z',
+        upstream_status: 502,
+      },
+    })
+    expect(parked502.schedule_state).toBe('on')
+    expect(parked502.unschedulable_reason).toBeUndefined()
+  })
+})
+
+describe('Gemini quota and business completion evidence', () => {
+  const success = () => ({
+    model: 'gemini-4-neon-high',
+    source: 'business' as const,
+    finished_at: new Date(Date.now() - 1000).toISOString(),
+    expires_at: new Date(Date.now() + 60000).toISOString(),
+    valid: true,
+  })
+  const quota = (state: 'available' | 'partial' | 'exhausted' | 'unknown') => ({
+    state,
+    model_count: 2,
+    exhausted_models: state === 'partial' ? ['gemini-4-neon-high'] : [],
+    unknown_count: 0,
+    reset_at: null,
+    checked_at: null,
+  })
+  it('only the model test releases a restriction, including after business success', () => {
+    const env: Environment = {
+      ...candidate,
+      last_business_success: success(),
+      account_health: {
+        status: 'restricted',
+        reason: 'HTTP_429',
+        next_probe_at_ms: 1,
+      },
+      schedulable: false,
+      availability_state: 'unavailable',
+      restricted: true,
+      schedule_state: 'unschedulable',
+    }
+    expect(geminiAccountStatus(env).tone.text).toBe('受限')
+    expect(geminiSlot(env).schedulable).toBe(false)
+  })
+  it('preserves missing request count as unknown and projects exhausted quota as available + restricted', () => {
+    expect(
+      geminiSlot({ ...candidate, max_concurrency: 10 }).seats_used
+    ).toBeNull()
+    expect(
+      geminiSlot({
+        ...candidate,
+        max_concurrency: 10,
+        inflight: 0,
+        active_slots: 7,
+      }).seats_used
+    ).toBe(0)
+    expect(
+      geminiSlot({
+        ...candidate,
+        max_concurrency: 10,
+        inflight: 4,
+        active_slots: 0,
+      }).seats_used
+    ).toBe(4)
+    expect(
+      geminiSlot({
+        ...candidate,
+        max_concurrency: 10,
+        inflight: -1,
+        active_slots: -2,
+      }).seats_used
+    ).toBeNull()
+    const vm = geminiSlot({ ...candidate, quota_status: quota('exhausted') })
+    expect(vm.main_pool).toBe('google')
+    expect(vm.availability_state).toBe('available')
+    expect(vm.restricted).toBe(false)
+    expect(vm.schedule_state).toBe('on')
+    expect(fleetCounts([vm])).toEqual({ all: 1, available: 1, unavailable: 0 })
   })
 })
