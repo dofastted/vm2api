@@ -594,6 +594,9 @@ fn parse_policy(raw: Option<&JsValue>) -> Result<JsObject, PkgError> {
                 ));
             }
             v.set("priority", n);
+            if raw.get("priorityPinned") == Some(&JsValue::Bool(true)) {
+                v.set("priorityPinned", true);
+            }
         }
     }
     if raw.contains_key("quota") {
@@ -1758,8 +1761,17 @@ fn apply_policy(vm: &mut JsObject, p: &JsObject) {
             }
         }
     }
-    if p.contains_key("priority") && p.get("priority") == Some(&JsValue::Number(0.0)) {
-        policy.set("priority", 0.0);
+    if p.contains_key("priority") {
+        if p.get("priority") == Some(&JsValue::Number(0.0)) {
+            policy.set("priority", 0.0);
+        }
+        if p.get("priorityPinned") == Some(&JsValue::Bool(true))
+            && p.get("priority").is_some_and(JsValue::truthy)
+        {
+            policy.set("priorityPinned", true);
+        } else {
+            policy.remove("priorityPinned");
+        }
     }
     if p.contains_key("allowed_models") {
         match p.get("allowed_models") {
@@ -4805,5 +4817,54 @@ mod computer_system_import_tests {
             out_def.get("source").and_then(JsValue::as_str),
             Some("sub2api-account-export")
         );
+    }
+
+    #[test]
+    fn codex_manual_priority_pin_roundtrips_without_reviving_legacy_priority() {
+        let mut pinned = JsObject::new();
+        pinned.set("id", "vm-cx-pin");
+        pinned.set("platform", "openai");
+        pinned.set("family", "codex");
+        let mut pol = JsObject::new();
+        pol.set("priority", 10.0);
+        pol.set("priorityPinned", true);
+        pinned.set("policy", pol);
+
+        let exported_pin = crate::package::policy_from_vm_kind(&pinned, true);
+        assert_eq!(exported_pin.get("priority"), Some(&JsValue::Number(10.0)));
+        assert_eq!(
+            exported_pin.get("priorityPinned"),
+            Some(&JsValue::Bool(true))
+        );
+        let parsed_pin = parse_policy(Some(&JsValue::Object(exported_pin))).unwrap();
+        let mut dst_pin = JsObject::new();
+        apply_policy(&mut dst_pin, &parsed_pin);
+        let dst_pin_pol = dst_pin.get("policy").and_then(JsValue::as_object).unwrap();
+        assert_eq!(dst_pin_pol.get("priority"), Some(&JsValue::Number(10.0)));
+        assert_eq!(
+            dst_pin_pol.get("priorityPinned"),
+            Some(&JsValue::Bool(true))
+        );
+
+        let mut legacy = JsObject::new();
+        legacy.set("id", "vm-cx-legacy");
+        legacy.set("platform", "openai");
+        legacy.set("family", "codex");
+        let mut lpol = JsObject::new();
+        lpol.set("priority", 8.0);
+        legacy.set("policy", lpol);
+
+        let exported_legacy = crate::package::policy_from_vm_kind(&legacy, true);
+        assert_eq!(exported_legacy.get("priority"), Some(&JsValue::Number(8.0)));
+        assert_eq!(exported_legacy.get("priorityPinned"), None);
+        let parsed_legacy = parse_policy(Some(&JsValue::Object(exported_legacy))).unwrap();
+        let mut dst_legacy = JsObject::new();
+        apply_policy(&mut dst_legacy, &parsed_legacy);
+        let dst_legacy_pol = dst_legacy
+            .get("policy")
+            .and_then(JsValue::as_object)
+            .unwrap();
+        assert_eq!(dst_legacy_pol.get("priority"), Some(&JsValue::Number(8.0)));
+        assert_eq!(dst_legacy_pol.get("priorityPinned"), None);
     }
 }

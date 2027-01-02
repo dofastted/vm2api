@@ -284,7 +284,7 @@ export function validateAccountImportForm(
       ? parseOptionalInt(state.dailyImageLimit, 0, 100_000, '每日生图上限')
       : parseOptionalInt(state.dailySessionLimit, 0, 100_000, '每日新会话上限'),
     parseOptionalInt(state.weight, 1, 100, '同级权重'),
-    !isCodex && state.scheduleLevel.trim()
+    state.scheduleLevel.trim()
       ? parseOptionalInt(state.scheduleLevel, 1, 10, '调度优先级')
       : { ok: true as const, value: undefined },
     parseOptionalPercent(state.limit5h, '5H 配额闸门'),
@@ -341,10 +341,11 @@ export function buildAccountImportCommitPayload(
   } else {
     const ss = parseOptionalInt(state.sessionSlots, 1, 20, 'session_slots')
     if (ss.ok && ss.value !== undefined) config.session_slots = ss.value
-    const lvl = parseOptionalInt(state.scheduleLevel, 1, 10, 'schedule_level')
-    if (lvl.ok && lvl.value !== undefined) config.schedule_level = lvl.value
     if (state.authScheme) config.auth_scheme = state.authScheme
   }
+
+  const lvl = parseOptionalInt(state.scheduleLevel, 1, 10, 'schedule_level')
+  if (lvl.ok && lvl.value !== undefined) config.schedule_level = lvl.value
 
   const w = parseOptionalInt(state.weight, 1, 100, 'weight')
   if (w.ok && w.value !== undefined && w.value !== 10) {

@@ -219,16 +219,24 @@ export function PromptModeBadge({
 export function WeightTierBadge({
   tier,
   mode,
+  manualTier,
   override = false,
   className,
 }: {
   tier: number | null | undefined
   mode?: WeightTierMode | null
+  manualTier?: number | null
   override?: boolean
   className?: string
 }) {
   const n = Number(tier)
   const valid = Number.isInteger(n) && n >= 1 && n <= 10
+  const savedManual = Number(manualTier)
+  const fixedWithManual =
+    mode === 'fixed' &&
+    Number.isInteger(savedManual) &&
+    savedManual >= 1 &&
+    savedManual <= 10
   const isManual = override || mode === 'manual'
   const high = valid && n >= 8
   const mid = valid && n >= 5 && n < 8
@@ -244,21 +252,25 @@ export function WeightTierBadge({
         className
       )}
       title={
-        valid
-          ? `有效权重等级 ${n}（${mode === 'fixed' ? '降智固定' : override ? '池成员覆盖' : isManual ? '手动 manual' : '自动 auto'}，1–10 数值越高越优先）`
-          : '未设置权重等级'
+        fixedWithManual
+          ? `已设 P${savedManual}，降智期间按 1`
+          : valid
+            ? `有效权重等级 ${n}（${mode === 'fixed' ? '降智固定' : override ? '池成员覆盖' : isManual ? '手动 manual' : '自动 auto'}，1–10 数值越高越优先）`
+            : '未设置权重等级'
       }
     >
       <span>有效 {valid ? n : '—'}</span>
       <span className='font-sans text-[10px] font-normal opacity-80'>
         (
-        {mode === 'fixed'
-          ? '降智固定'
-          : override
-            ? '池覆写'
-            : isManual
-              ? 'manual'
-              : 'auto'}
+        {fixedWithManual
+          ? `已设 P${savedManual}，降智期间按 1`
+          : mode === 'fixed'
+            ? '降智固定'
+            : override
+              ? '池覆写'
+              : isManual
+                ? 'manual'
+                : 'auto'}
         )
       </span>
     </span>

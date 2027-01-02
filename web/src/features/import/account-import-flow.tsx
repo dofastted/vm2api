@@ -1611,20 +1611,18 @@ export function AccountImportFlow({
                   placeholder='跟随全局'
                 />
               </div>
-              {!isCodex ? (
-                <div className='space-y-1'>
-                  <Label htmlFor='ai-level' className='text-xs'>
-                    调度优先级 (1–10)
-                  </Label>
-                  <Input
-                    id='ai-level'
-                    inputMode='numeric'
-                    value={state.scheduleLevel}
-                    onChange={(e) => patch({ scheduleLevel: e.target.value })}
-                    placeholder='留空按 7D 自动'
-                  />
-                </div>
-              ) : null}
+              <div className='space-y-1'>
+                <Label htmlFor='ai-level' className='text-xs'>
+                  调度优先级 (1–10)
+                </Label>
+                <Input
+                  id='ai-level'
+                  inputMode='numeric'
+                  value={state.scheduleLevel}
+                  onChange={(e) => patch({ scheduleLevel: e.target.value })}
+                  placeholder='留空按 7D 自动'
+                />
+              </div>
               <div className='space-y-1'>
                 <Label htmlFor='ai-weight' className='text-xs'>
                   同级权重 (1–100)

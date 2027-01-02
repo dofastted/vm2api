@@ -329,6 +329,9 @@ async fn quota_balanced_rotates_within_one_telemetry_window() {
 async fn quota_balanced_uses_the_tighter_window_without_crossing_roles_or_tiers() {
     let (eng, _) = codex_pool(IntraTierStrategy::QuotaBalanced, &[100; 4]);
     let mut cfg = eng.config_snapshot().raw.clone();
+    for node in &mut cfg.nodes {
+        node.weight_tier_mode = WeightTierMode::Auto7dReset;
+    }
     cfg.pools[0].members[3].member_role = MemberRole::Standby;
     assert!(
         eng.sync_config(ConfigSyncRequest {

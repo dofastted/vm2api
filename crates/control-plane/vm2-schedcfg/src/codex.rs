@@ -16,7 +16,7 @@ use vm2_core::jscompat_local::time::{date_parse, iso_millis};
 use vm2_core::jscompat_local::value::{
     delete as js_delete, object_like, set as js_set, spread as js_spread,
 };
-use vm2_sched_helpers::panel::slots::quota::parse_reset_ms;
+use vm2_sched_helpers::panel::slots::quota::{codex_manual_schedule_level_of, parse_reset_ms};
 
 pub struct CodexOut {
     pub node: Value,
@@ -1183,6 +1183,9 @@ pub fn codex_schedule_level(
     if vm.get("openai_degradation").is_some_and(needs_recovery) {
         return (1.0, false);
     }
+    if let Some(manual) = codex_manual_schedule_level_of(Some(vm)) {
+        return (manual, false);
+    }
     let reset = live_reset_at.or_else(|| quota_reset_7d_at(vm, now));
     (
         automatic_schedule_level(Some(&opt_num(reset)), now, true),
@@ -1607,7 +1610,9 @@ pub fn build_codex_node(
     let allowlist = normalize_model_allowlist(vm);
     let active_hours = build_active_hours_window(vm, ctx.now);
 
-    let auto_reset = auto;
+    let degraded = vm.get("openai_degradation").is_some_and(needs_recovery);
+    let has_manual = codex_manual_schedule_level_of(Some(vm)).is_some();
+    let auto_reset = auto || (degraded && !has_manual);
     let mut node = Map::new();
     node.insert("node_key".into(), json!(node_key));
     node.insert("node_type".into(), json!("codex_vm"));
@@ -2442,6 +2447,34 @@ mod codex_credits_tests {
                 json!({"status":status,"restricted":restricted,"last_probe_result":"degraded"});
             assert_eq!(codex_schedule_level(&vm, now, false, None).0, expected);
         }
+
+        vm["policy"]["priorityPinned"] = json!(true);
+        vm["openai_degradation"] = json!({"status":"normal","restricted":false});
+        assert_eq!(
+            codex_schedule_level(&vm, now, true, Some(now + day)),
+            (10.0, false)
+        );
+        vm["openai_degradation"] = json!({"status":"degraded","restricted":false});
+        assert_eq!(
+            codex_schedule_level(&vm, now, true, Some(now + day)),
+            (1.0, false)
+        );
+        vm["openai_degradation"] = json!({"status":"normal","restricted":true});
+        assert_eq!(
+            codex_schedule_level(&vm, now, true, Some(now + day)),
+            (1.0, false)
+        );
+        vm["openai_degradation"] = json!({"status":"normal","restricted":false});
+        assert_eq!(
+            codex_schedule_level(&vm, now, true, Some(now + day)),
+            (10.0, false)
+        );
+
+        let summarized = json!({"id":"cx-sum","platform":"openai","schedule_level_manual":10,"reset_7d":now + day});
+        assert_eq!(
+            codex_schedule_level(&summarized, now, true, None),
+            (10.0, false)
+        );
     }
 
     #[test]

@@ -2164,6 +2164,13 @@ pub(crate) fn resolve_live_effective_weight_tier(
     now_ms: u64,
 ) -> u16 {
     if node.node_type == NodeType::CodexVm {
+        if node_rt.is_some_and(|rt| {
+            rt.fast
+                .codex_degraded
+                .load(std::sync::atomic::Ordering::Acquire)
+        }) {
+            return 1;
+        }
         let reset = node_rt.map(|rt| {
             rt.fast
                 .codex_weight_reset_ms
@@ -4139,7 +4146,7 @@ mod api_endpoint_protocol_tests {
             protocol: Some(CompactString::const_new("openai_responses")),
             owner_id: None,
             plan_tier: Some(CompactString::const_new("plus")),
-            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier_mode: WeightTierMode::Auto7dReset,
             weight_tier: 5,
             auto_weight_tier: None,
             sub_weight: 10,
@@ -4404,7 +4411,7 @@ mod api_endpoint_protocol_tests {
             protocol: Some(CompactString::const_new("openai_responses")),
             owner_id: None,
             plan_tier: Some(CompactString::const_new("plus")),
-            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier_mode: WeightTierMode::Auto7dReset,
             weight_tier: 5,
             auto_weight_tier: None,
             sub_weight: 10,
@@ -4716,6 +4723,240 @@ mod api_endpoint_protocol_tests {
                 .restrict_reasons
                 .contains(&RestrictReason::OpenaiDegraded)
         );
+    }
+
+    #[tokio::test]
+    async fn codex_manual_priority_overrides_auto_order_preserves_inflight_and_pins_when_degraded()
+    {
+        use scheduler_proto::{
+            CommitRequest, ConfigSyncRequest, ReleaseOutcome, ReleaseRequest,
+            TelemetryBatchRequest, TelemetrySource,
+        };
+        let make_codex = |id: &str, mode: WeightTierMode, tier: u16| BackendNodeConfig {
+            node_key: CompactString::from(format!("codex_vm:{id}")),
+            node_type: NodeType::CodexVm,
+            node_id: CompactString::from(id),
+            provider: Provider::Openai,
+            protocol: Some(CompactString::const_new("openai")),
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: mode,
+            weight_tier: tier,
+            auto_weight_tier: (mode == WeightTierMode::Auto7dReset).then_some(tier),
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                max_sessions: 8,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+        };
+        let pool = PoolConfig {
+            id: CompactString::const_new("pool-codex-manual"),
+            name: "Codex Manual".into(),
+            provider_scope: ProviderScope::Openai,
+            enabled: true,
+            members: vec![
+                PoolMemberConfig {
+                    node_key: CompactString::const_new("codex_vm:cx-a"),
+                    node_type: NodeType::CodexVm,
+                    node_id: CompactString::const_new("cx-a"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 0,
+                },
+                PoolMemberConfig {
+                    node_key: CompactString::const_new("codex_vm:cx-b"),
+                    node_type: NodeType::CodexVm,
+                    node_id: CompactString::const_new("cx-b"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                },
+            ],
+            ..Default::default()
+        };
+        let engine = crate::SchedulerEngine::new(crate::EngineOptions::default());
+        let node_a = make_codex("cx-a", WeightTierMode::Auto7dReset, 7);
+        let mut node_b = make_codex("cx-b", WeightTierMode::Auto7dReset, 2);
+        let sync_nodes = |ver: u64, a: &BackendNodeConfig, b: &BackendNodeConfig| {
+            assert!(
+                engine
+                    .sync_config(ConfigSyncRequest {
+                        config_version: ver,
+                        config_snapshot: ConfigSnapshot {
+                            config_version: ver,
+                            pools: vec![pool.clone()],
+                            nodes: vec![a.clone(), b.clone()],
+                            ..Default::default()
+                        },
+                    })
+                    .ok
+            );
+        };
+        sync_nodes(1, &node_a, &node_b);
+        let now = engine.now_ms();
+        let hour = 3_600_000;
+        engine.update_telemetry(TelemetryBatchRequest {
+            source: TelemetrySource::Full,
+            nodes: vec![
+                scheduler_proto::NodeTelemetryUpdate {
+                    node_key: node_a.node_key.clone(),
+                    quota_reset_7d_at_ms: Some(Some(now + 12 * hour)),
+                    ..Default::default()
+                },
+                scheduler_proto::NodeTelemetryUpdate {
+                    node_key: node_b.node_key.clone(),
+                    quota_reset_7d_at_ms: Some(Some(now + 120 * hour)),
+                    ..Default::default()
+                },
+            ],
+        });
+        let make_req = |rid: &str, sid: &str| {
+            let mut r = acq_req("gpt-5.4", ModelFamily::Openai, "openai.responses");
+            r.request_id = CompactString::from(rid);
+            r.session_id = CompactString::from(sid);
+            r.origin_pool_id = pool.id.clone();
+            r.api_key_scope.default_pool_id = Some(pool.id.clone());
+            r.api_key_scope.allowed_pool_ids = vec![pool.id.clone()];
+            r
+        };
+        let release_ok = |lease_id| {
+            let _ = engine.release(ReleaseRequest {
+                lease_id,
+                outcome: ReleaseOutcome::Ok,
+                http_status: Some(200),
+                error_class: None,
+                error_signature: None,
+                error_message: None,
+                retry_after_sec: None,
+                quota_headers: None,
+                upstream_reason: None,
+                action_url: None,
+                wording_only_ban: false,
+                exit_id: None,
+                cooldown_scope: None,
+                ttft_ms: None,
+                tokens_used: None,
+                html_or_edge_403: false,
+                quota_exhausted_confirmed: None,
+            });
+        };
+
+        let active_a = engine
+            .acquire(make_req("r-active-1", "sess-stay"))
+            .await
+            .unwrap();
+        assert_eq!(active_a.selected_node.node_key, node_a.node_key);
+        assert_eq!(active_a.selected_node.effective_weight_tier, 7);
+        engine.commit(CommitRequest {
+            lease_id: active_a.lease_id.clone(),
+        });
+
+        node_b.weight_tier_mode = WeightTierMode::Manual;
+        node_b.weight_tier = 10;
+        node_b.auto_weight_tier = None;
+        sync_nodes(2, &node_a, &node_b);
+
+        let fresh_manual = engine
+            .acquire(make_req("r-new-manual", "sess-new-1"))
+            .await
+            .unwrap();
+        assert_eq!(fresh_manual.selected_node.node_key, node_b.node_key);
+        assert_eq!(fresh_manual.selected_node.effective_weight_tier, 10);
+        let mid_live = engine.live_snapshot();
+        let mid_a = mid_live
+            .nodes
+            .iter()
+            .find(|n| n.node_key == node_a.node_key)
+            .unwrap();
+        assert_eq!(mid_a.in_flight, 1);
+        assert!(mid_a.sessions.iter().any(|s| s.session_id == "sess-stay"));
+        release_ok(fresh_manual.lease_id);
+
+        release_ok(active_a.lease_id);
+        let cont_a = engine
+            .acquire(make_req("r-active-2", "sess-stay"))
+            .await
+            .unwrap();
+        assert_eq!(cont_a.selected_node.node_key, node_a.node_key);
+        release_ok(cont_a.lease_id);
+
+        engine.update_telemetry(TelemetryBatchRequest {
+            source: TelemetrySource::Full,
+            nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+                node_key: node_b.node_key.clone(),
+                openai_degraded: Some(true),
+                ..Default::default()
+            }],
+        });
+        let live_deg = engine.live_snapshot();
+        let b_deg = live_deg
+            .nodes
+            .iter()
+            .find(|n| n.node_key == node_b.node_key)
+            .unwrap();
+        assert_eq!(b_deg.weight_tier, 1);
+        assert_eq!(b_deg.openai_degraded, Some(true));
+        let fresh_deg = engine
+            .acquire(make_req("r-new-deg", "sess-new-2"))
+            .await
+            .unwrap();
+        assert_eq!(fresh_deg.selected_node.node_key, node_a.node_key);
+        assert_eq!(fresh_deg.selected_node.effective_weight_tier, 7);
+        release_ok(fresh_deg.lease_id);
+
+        engine.update_telemetry(TelemetryBatchRequest {
+            source: TelemetrySource::Full,
+            nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+                node_key: node_b.node_key.clone(),
+                openai_degraded: Some(false),
+                ..Default::default()
+            }],
+        });
+        let live_rec = engine.live_snapshot();
+        let b_rec = live_rec
+            .nodes
+            .iter()
+            .find(|n| n.node_key == node_b.node_key)
+            .unwrap();
+        assert_eq!(b_rec.weight_tier, 10);
+        assert_eq!(b_rec.openai_degraded, Some(false));
+        let fresh_rec = engine
+            .acquire(make_req("r-new-rec", "sess-new-3"))
+            .await
+            .unwrap();
+        assert_eq!(fresh_rec.selected_node.node_key, node_b.node_key);
+        assert_eq!(fresh_rec.selected_node.effective_weight_tier, 10);
+        release_ok(fresh_rec.lease_id);
+
+        node_b.weight_tier_mode = WeightTierMode::Auto7dReset;
+        node_b.weight_tier = 2;
+        node_b.auto_weight_tier = Some(2);
+        sync_nodes(3, &node_a, &node_b);
+        let fresh_auto = engine
+            .acquire(make_req("r-new-auto", "sess-new-4"))
+            .await
+            .unwrap();
+        assert_eq!(fresh_auto.selected_node.node_key, node_a.node_key);
+        assert_eq!(fresh_auto.selected_node.effective_weight_tier, 7);
+        release_ok(fresh_auto.lease_id);
     }
 
     #[test]

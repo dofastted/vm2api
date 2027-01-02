@@ -1820,10 +1820,10 @@ fn patch_pool_weights(
     weight: Option<f64>,
     weight_unpin: bool,
 ) -> Patch {
-    let level = level.filter(|_| !vm2_slot::kind::is_codex_vm(&JsValue::Object(cur.clone())));
     if weight.is_none() && level.is_none() {
         return Patch::Skip;
     }
+    let is_codex = vm2_slot::kind::is_codex_vm(&JsValue::Object(cur.clone()));
     let mut p = cur
         .get("policy")
         .and_then(JsValue::as_object)
@@ -1840,8 +1840,12 @@ fn patch_pool_weights(
     if let Some(l) = level {
         if l.is_null() {
             p.remove("priority");
+            p.remove("priorityPinned");
         } else {
             p.set("priority", from_serde(l));
+            if is_codex {
+                p.set("priorityPinned", true);
+            }
         }
     }
     cur.set("policy", p);
@@ -2023,23 +2027,30 @@ pub async fn pool_policy(State(state): State<PanelState>, body: Body) -> Respons
                 }
                 let policy = fresh.get("policy").cloned().unwrap_or(json!({}));
                 let codex = is_codex(&fresh);
-                let level = if codex {
-                    rt2.codex_degraded(&id2).then_some(1.0)
+                let (level, level_mode, manual_level) = if codex {
+                    let manual = super::quota::codex_manual_schedule_level_of(Some(&fresh));
+                    if rt2.codex_degraded(&id2) {
+                        (Some(1.0), "fixed", manual)
+                    } else if let Some(m) = manual {
+                        (Some(m), "manual", Some(m))
+                    } else {
+                        (None, "auto", None)
+                    }
                 } else {
-                    super::quota::manual_schedule_level_of(Some(&fresh))
+                    let manual = super::quota::manual_schedule_level_of(Some(&fresh));
+                    (manual, if manual.is_some() { "manual" } else { "auto" }, manual)
                 };
-                let mut item = json!({
+                let item = json!({
                     "id": id2,
                     "weight": super::summary::effective_slot_weight(Some(&policy)),
                     "schedule_level": level.map(super::js::num).unwrap_or(json!("auto")),
+                    "schedule_level_mode": level_mode,
+                    "schedule_level_manual": manual_level.map(super::js::num).unwrap_or(Value::Null),
                     "max_concurrency": super::js::coalesce_null(&[policy.get("maxConcurrency")]),
                     "concurrency_override": truthy(policy.get("concurrencyOverride")),
                     "max_rpm": super::js::coalesce_null(&[policy.get("maxRpm")]),
                     "max_sessions": super::js::coalesce_null(&[policy.get("maxSessions")]),
                 });
-                if codex && hl {
-                    item["schedule_level_ignored"] = json!(true);
-                }
                 Some(item)
             })
             .await;
@@ -2052,14 +2063,7 @@ pub async fn pool_policy(State(state): State<PanelState>, body: Body) -> Respons
             }
         }
     }
-    let n = if hl && !(hw || hc || hr || hs) {
-        items
-            .iter()
-            .filter(|item| item["schedule_level_ignored"] != true)
-            .count()
-    } else {
-        items.len()
-    };
+    let n = items.len();
     if n > 0 && (hw || hl || sessions.is_some()) {
         rt.scheduler_config_changed("pool_policy");
     }
@@ -2260,7 +2264,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn batch_priority_preserves_codex_history_and_other_policy_fields() {
+    fn batch_priority_sets_pinned_codex_level_and_preserves_other_policy_fields() {
         use super::{Patch, obj_value, patch_pool_weights};
         use vm2_slot::json_bridge::object_from_serde;
         for platform in ["openai", "anthropic"] {
@@ -2269,23 +2273,24 @@ mod tests {
             )
             .unwrap();
             let result = patch_pool_weights(&mut vm, Some(&json!(10)), None, false);
-            assert_eq!(matches!(result, Patch::Skip), platform == "openai");
+            assert!(matches!(result, Patch::Mutated));
+            let after_set = obj_value(&vm);
+            assert_eq!(after_set["policy"]["priority"], 10);
             assert_eq!(
-                obj_value(&vm)["policy"]["priority"],
-                if platform == "openai" { 8 } else { 10 }
-            );
-            patch_pool_weights(&mut vm, Some(&serde_json::Value::Null), Some(23.), false);
-            let value = obj_value(&vm);
-            assert_eq!(value["policy"]["weight"], 23);
-            assert_eq!(value["policy"]["weightPinned"], true);
-            assert_eq!(
-                value["policy"]["priority"],
+                after_set["policy"]["priorityPinned"],
                 if platform == "openai" {
-                    json!(8)
+                    json!(true)
                 } else {
                     json!(null)
                 }
             );
+            assert_eq!(after_set["policy"]["weight"], 12);
+            patch_pool_weights(&mut vm, Some(&serde_json::Value::Null), Some(23.), false);
+            let value = obj_value(&vm);
+            assert_eq!(value["policy"]["weight"], 23);
+            assert_eq!(value["policy"]["weightPinned"], true);
+            assert_eq!(value["policy"]["priority"], json!(null));
+            assert_eq!(value["policy"]["priorityPinned"], json!(null));
         }
     }
 

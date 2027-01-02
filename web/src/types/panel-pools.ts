@@ -118,6 +118,7 @@ export type SchedulerPoolMember = {
   sink_seq?: number
   prompt_mask_override?: PromptMaskMode | null
   slot_prompt_mask_override?: PromptMaskMode | null
+  schedule_level_manual?: number | null
 }
 
 export type SchedulerPoolMemberInput = {

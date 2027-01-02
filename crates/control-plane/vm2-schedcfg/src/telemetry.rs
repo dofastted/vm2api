@@ -676,6 +676,18 @@ mod tests {
             Some([("c".to_string(), active_warmup)].into_iter().collect());
         let warming_cfg = crate::build_config_snapshot(&input).snapshot;
         assert_eq!(warming_cfg["nodes"][0]["weight_tier"], 6);
+        assert_eq!(warming_cfg["nodes"][0]["weight_tier_mode"], "auto7d_reset");
+        input.vms[0]["policy"]["priorityPinned"] = json!(true);
+        let pinned_cfg = crate::build_config_snapshot(&input).snapshot;
+        assert_eq!(pinned_cfg["nodes"][0]["weight_tier"], 10);
+        assert_eq!(pinned_cfg["nodes"][0]["weight_tier_mode"], "manual");
+        input.openai_degraded = Some([("c".to_string(), false)].into_iter().collect());
+        let pinned_deg = crate::build_config_snapshot(&input).snapshot;
+        assert_eq!(pinned_deg["nodes"][0]["weight_tier"], 1);
+        input.openai_degraded = Some(std::collections::HashMap::new());
+        let pinned_rec = crate::build_config_snapshot(&input).snapshot;
+        assert_eq!(pinned_rec["nodes"][0]["weight_tier"], 10);
+        assert_eq!(pinned_rec["nodes"][0]["weight_tier_mode"], "manual");
         let warming_row: scheduler_proto::NodeTelemetryUpdate =
             serde_json::from_value(build_telemetry_batch(&input, &live).remove(0)).unwrap();
         assert_eq!(warming_row.openai_degraded, Some(false));

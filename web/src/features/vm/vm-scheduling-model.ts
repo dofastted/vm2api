@@ -204,12 +204,23 @@ export function draftOf(vm: Vm): Draft {
       own: vm.max_sessions_override === true,
       value: Number(vm.max_sessions ?? inherited?.max_sessions ?? 0),
     },
-    level:
-      !isCodexVm(vm) &&
-      vm.schedule_level_mode === 'manual' &&
-      Number(vm.schedule_level) >= 1
-        ? Number(vm.schedule_level)
-        : 'auto',
+    level: (() => {
+      const savedManual = Number(vm.schedule_level_manual)
+      if (
+        Number.isInteger(savedManual) &&
+        savedManual >= 1 &&
+        savedManual <= 10
+      ) {
+        return savedManual
+      }
+      const current = Number(vm.schedule_level)
+      return vm.schedule_level_mode === 'manual' &&
+        Number.isInteger(current) &&
+        current >= 1 &&
+        current <= 10
+        ? current
+        : 'auto'
+    })(),
     weight: (() => {
       const raw = Number(vm.weight)
       const valid =
@@ -287,7 +298,7 @@ export function patchOf(vm: Vm, draft: Draft): VmPatch {
   knob('max_rpm', draft.rpm, before.rpm)
   if (isCodexVm(vm)) knob('max_sessions', draft.sessions, before.sessions)
   if (isCodexVm(vm)) knob('ws_warm_target', draft.warm, before.warm)
-  if (!isCodexVm(vm) && draft.level !== before.level) {
+  if (draft.level !== before.level) {
     body.schedule_level = draft.level === 'auto' ? null : draft.level
   }
   if (
